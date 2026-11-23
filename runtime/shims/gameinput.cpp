@@ -29,8 +29,9 @@
 //
 // Nothing here goes online. docs/gameinput.md has the mapping, the environment variables and the VERIFY list.
 //
-// ASSUMPTION: the console executable is not available, so the DLL it imports GameInputCreate from is unknown. The PC
-// API lives in gameinput.dll; on console the GDK links it through xgameruntime. Both names are registered.
+// The retail executable imports GameInputCreate from GameInput.dll by ordinal 1, with no name. Its caller then calls
+// RegisterDeviceCallback(gamepad, connected, blocking) on the result. The name and the xgameruntime.dll entry stay
+// for the PC API and for titles that link it through xgameruntime.
 #include <windows.h>
 
 #include <SDL3/SDL.h>
@@ -2669,5 +2670,6 @@ void set_hid_backend(const HidBackend* backend) { g_hid = backend ? backend : &k
 
 SHIM_TABLE(gameinput,
     {"gameinput.dll", "GameInputCreate", reinterpret_cast<void*>(&GameInputCreate)},
+    {"gameinput.dll", "#1", reinterpret_cast<void*>(&GameInputCreate)},
     {"xgameruntime.dll", "GameInputCreate", reinterpret_cast<void*>(&GameInputCreate)},
 );
