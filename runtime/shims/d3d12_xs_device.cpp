@@ -1071,7 +1071,31 @@ struct Probe {
     IID iid;  // the interface slot 73 was asked for; QueryInterface answers it too
     ID3D12GraphicsCommandList* real = nullptr;  // what the console methods are forwarded to (forward() below)
     bool open = false;                          // recording, so a Reset must close it first
+    // GPU label writes recorded this time (slots 71 and 74: address, value, bytes; slot 72: timestamp address),
+    // performed by the CPU when the list is submitted (perform_writes).
+    struct LabelWrite {
+        std::uint64_t address;
+        std::uint64_t value;
+        unsigned bytes;
+    };
+    std::vector<LabelWrite> labels;
 };
+
+// The labels a submitted list wrote: on the console the GPU writes them as it reaches them; here the CPU writes them
+// as the list is submitted, which can be early. Timestamps take a rising 100 MHz count.
+void perform_writes(Probe& probe) {
+    for (const Probe::LabelWrite& w : probe.labels) {
+        std::uint64_t value = w.value;
+        if (w.bytes == 0) {
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            value = static_cast<std::uint64_t>(now.QuadPart);
+        }
+        if (w.bytes == 4) *reinterpret_cast<volatile std::uint32_t*>(w.address) = static_cast<std::uint32_t>(value);
+        else *reinterpret_cast<volatile std::uint64_t*>(w.address) = value;
+    }
+    probe.labels.clear();
+}
 static_assert(offsetof(Probe, title_fields) == 0x10 && sizeof(Probe) >= 0x1000, "the title's fields come first");
 
 enum class Mode { log, stop, off };
@@ -1197,6 +1221,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         auto* allocator = allocator_proxy_real_allocator(reinterpret_cast<void*>(a1));
         if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(a1);
         const HRESULT hr = l->Reset(allocator, reinterpret_cast<ID3D12PipelineState*>(a2));
+        self->labels.clear();
         self->open = SUCCEEDED(hr);
         return hr_to_u64(hr);
     }
@@ -1249,6 +1274,9 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         }
         l->IASetVertexBuffers(UINT(a1), UINT(a2), reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3));
         break;
+    case 71: self->labels.push_back({a1, a2, 4}); break;  // (address, value): a 32-bit label
+    case 72: self->labels.push_back({a1, 0, 0}); break;   // (address in a timestamp array, ...)
+    case 74: self->labels.push_back({a1, a3, 8}); break;  // (address, 7, value, 1): end-of-pipe label
     case 50:
         l->OMSetRenderTargets(UINT(a1), reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a2), BOOL(a3),
                               reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a4));
@@ -1493,6 +1521,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                     if (list_probe::is_probe(lists[i])) {
                         ++probes;
                         const auto* probe = static_cast<const list_probe::Probe*>(lists[i]);
+                        perform_writes(*const_cast<list_probe::Probe*>(probe));
                         if (probe->real && !probe->open && n < std::size(kept))
                             kept[n++] = reinterpret_cast<std::uint64_t>(probe->real);
                     } else if (n < std::size(kept)) {
