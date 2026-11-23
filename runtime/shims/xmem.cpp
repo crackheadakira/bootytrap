@@ -511,8 +511,11 @@ BOOL WINAPI XMemTransferMemory(uint32_t type, SIZE_T size) {
 // it with a view. A page can be mapped at several addresses at once, as on the console. Unmapping restores the
 // placeholder.
 //
-// ASSUMPTIONS: the attribute word (cacheability, GPU access) has no host meaning and is ignored; page numbers are
-// opaque to the title (they start at kFirstPageNumber and increase; GPU physical addresses are not modelled); pages are
+// Page numbers count 4 KiB frames, as on the console: a 64 KiB page's number is a multiple of 16. The retail title
+// relies on it, storing page >> 4 in 21 bits and mapping (stored << 4) (RVA 0xf2cb10..0xf2cc43); consecutive numbers
+// collapsed 16 pages into one there. GPU physical addresses are not modelled.
+//
+// ASSUMPTIONS: the attribute word (cacheability, GPU access) has no host meaning and is ignored; pages are
 // zeroed when allocated, as AllocateUserPhysicalPages does; a mapping is always PAGE_READWRITE for the CPU. Not done:
 // releasing a region that holds views (VirtualFree on it fails while views remain) and committing ordinary pages into
 // a region that was converted to placeholders.
@@ -520,6 +523,9 @@ namespace physical {
 
 constexpr SIZE_T kPage = kXmemPageSize64k;
 constexpr ULONG_PTR kFirstPageNumber = 0x100;  // so that 0 is never a valid page
+constexpr unsigned kFrameShift = 4;            // 64 KiB page = 16 frames of 4 KiB
+
+constexpr ULONG_PTR page_number(size_t index) { return (kFirstPageNumber + index) << kFrameShift; }
 
 struct Frame {
     HANDLE section = nullptr;
@@ -530,7 +536,7 @@ struct Frame {
 
 struct State {
     std::mutex mutex;
-    std::vector<Frame> frames;                   // page number - kFirstPageNumber
+    std::vector<Frame> frames;                   // (page number >> kFrameShift) - kFirstPageNumber
     std::vector<ULONG_PTR> free_pages;           // freed pages with no mapping, reused (zeroed) first
     std::map<uintptr_t, uintptr_t> regions;      // placeholder regions: base -> end
     std::unordered_map<uintptr_t, ULONG_PTR> views;  // mapped address -> page number
@@ -542,8 +548,8 @@ State& state() {
 }
 
 Frame* frame(State& s, ULONG_PTR page) {
-    if (page < kFirstPageNumber) return nullptr;
-    const ULONG_PTR index = page - kFirstPageNumber;
+    if ((page & ((ULONG_PTR{1} << kFrameShift) - 1)) != 0 || (page >> kFrameShift) < kFirstPageNumber) return nullptr;
+    const ULONG_PTR index = (page >> kFrameShift) - kFirstPageNumber;
     if (index >= s.frames.size()) return nullptr;
     Frame& f = s.frames[index];
     return f.allocated ? &f : nullptr;
@@ -611,7 +617,7 @@ bool unmap_page(State& s, uintptr_t va) {
     if (!unmap_view_of_file2()(GetCurrentProcess(), reinterpret_cast<void*>(va), MEM_PRESERVE_PLACEHOLDER)) {
         return false;
     }
-    const ULONG_PTR index = it->second - kFirstPageNumber;
+    const ULONG_PTR index = (it->second >> kFrameShift) - kFirstPageNumber;
     if (index < s.frames.size()) {
         Frame& f = s.frames[index];
         if (f.mappings) --f.mappings;
@@ -721,7 +727,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
     while (got < wanted && !s.free_pages.empty()) {
         const ULONG_PTR page = s.free_pages.back();
         s.free_pages.pop_back();
-        physical::Frame& f = s.frames[page - physical::kFirstPageNumber];
+        physical::Frame& f = s.frames[(page >> physical::kFrameShift) - physical::kFirstPageNumber];
         if (f.allocated || f.mappings) continue;
         if (!physical::zero_frame(f)) continue;
         f.allocated = true;
@@ -751,7 +757,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
             f.offset = static_cast<ULONG64>(i) * physical::kPage;
             f.allocated = true;
             s.frames.push_back(f);
-            pages[got++] = physical::kFirstPageNumber + s.frames.size() - 1;
+            pages[got++] = physical::page_number(s.frames.size() - 1);
         }
     }
     *count = got;
