@@ -1069,6 +1069,8 @@ struct Probe {
     std::uint64_t title_fields[(0x1000 - 0x10) / 8];
     std::uint32_t desc[4];
     IID iid;  // the interface slot 73 was asked for; QueryInterface answers it too
+    ID3D12GraphicsCommandList* real = nullptr;  // what the console methods are forwarded to (forward() below)
+    bool open = false;                          // recording, so a Reset must close it first
 };
 static_assert(offsetof(Probe, title_fields) == 0x10 && sizeof(Probe) >= 0x1000, "the title's fields come first");
 
@@ -1176,6 +1178,73 @@ void record(unsigned slot, const Probe* self, const std::uint64_t (&a)[8], const
     }
 }
 
+// The console list's methods, by slot, on the PC list behind the probe (identified from the retail title's call sites,
+// RVAs 0x32130, 0x32520, 0xbfa70, 0x7270 and 0x2474cc0). Slots not listed are not forwarded yet: depth bounds (70,
+// float arguments in XMM registers), GPU label and timestamp writes (71, 72, 74), the barrier batch (146) and the
+// console-only states 52, 75, 126 and 142.
+std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
+                      std::uint64_t a4, std::uint64_t a5) {
+    ID3D12GraphicsCommandList* l = self->real;
+    if (!l) return 0;
+    switch (slot) {
+    case 9: {  // Close
+        if (!self->open) return hr_to_u64(S_OK);
+        self->open = false;
+        return hr_to_u64(l->Close());
+    }
+    case 139: {  // Reset(allocator, initial state)
+        if (self->open) l->Close();
+        auto* allocator = allocator_proxy_real_allocator(reinterpret_cast<void*>(a1));
+        if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(a1);
+        const HRESULT hr = l->Reset(allocator, reinterpret_cast<ID3D12PipelineState*>(a2));
+        self->open = SUCCEEDED(hr);
+        return hr_to_u64(hr);
+    }
+    }
+    if (!self->open) return 0;
+    switch (slot) {
+    case 12: l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4)); break;
+    case 13: l->DrawIndexedInstanced(UINT(a1), UINT(a2), UINT(a3), INT(a4), UINT(a5)); break;
+    case 20: {
+        auto topology = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(a1);
+        if (a1 > D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ && a1 < D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true))
+                std::fprintf(stderr, "[rt] console list: topology %llu is console-only, drawn as a triangle list\n",
+                             static_cast<unsigned long long>(a1));
+            topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        }
+        l->IASetPrimitiveTopology(topology);
+        break;
+    }
+    case 21: l->RSSetViewports(UINT(a1), reinterpret_cast<const D3D12_VIEWPORT*>(a2)); break;
+    case 22: l->RSSetScissorRects(UINT(a1), reinterpret_cast<const D3D12_RECT*>(a2)); break;
+    case 23: l->OMSetBlendFactor(reinterpret_cast<const FLOAT*>(a1)); break;
+    case 24: l->OMSetStencilRef(UINT(a1)); break;
+    case 25: l->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(a1)); break;
+    case 32: {
+        ID3D12DescriptorHeap* heaps[2] = {};
+        const auto* in = reinterpret_cast<const std::uint64_t*>(a2);
+        const UINT n = UINT(a1) > 2 ? 2 : UINT(a1);
+        for (UINT i = 0; i < n; ++i) heaps[i] = reinterpret_cast<ID3D12DescriptorHeap*>(unwrap_object(in[i]));
+        l->SetDescriptorHeaps(n, heaps);
+        break;
+    }
+    case 34: l->SetGraphicsRootSignature(reinterpret_cast<ID3D12RootSignature*>(a1)); break;
+    case 36: l->SetGraphicsRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2}); break;  // 32-bit on the console
+    case 40: l->SetGraphicsRoot32BitConstants(UINT(a1), UINT(a2), reinterpret_cast<const void*>(a3), UINT(a4)); break;
+    case 44: l->SetGraphicsRootConstantBufferView(UINT(a1), a2); break;  // a root descriptor's 64-bit VA
+    case 47: l->IASetIndexBuffer(reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1)); break;
+    case 48: l->IASetVertexBuffers(UINT(a1), UINT(a2), reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3)); break;
+    case 50:
+        l->OMSetRenderTargets(UINT(a1), reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a2), BOOL(a3),
+                              reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a4));
+        break;
+    default: break;
+    }
+    return 0;
+}
+
 template <unsigned Slot>
 std::uint64_t WINAPI probe_slot(Probe* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                                 std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7,
@@ -1201,7 +1270,7 @@ std::uint64_t WINAPI probe_slot(Probe* self, std::uint64_t a1, std::uint64_t a2,
         const unsigned long left = self->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
         return left;  // probes are never freed: a stale pointer must still find the vtable
     } else {
-        return 0;
+        return forward(Slot, self, a1, a2, a3, a4, a5);
     }
 }
 
@@ -1219,12 +1288,23 @@ void** get_vtable() {
     return vtable;
 }
 
-HRESULT create(const std::uint32_t* desc, REFIID iid, void** out) {
+HRESULT create(const std::uint32_t* desc, REFIID iid, void** out, ID3D12Device* device, void* allocator_word) {
     if (!out) return E_POINTER;
     auto* probe = new (std::nothrow) Probe{get_vtable(), {1}, 0, {}, {}, iid};
     if (!probe) return E_OUTOFMEMORY;
     probe->id = g_next_id.fetch_add(1, std::memory_order_relaxed);
     if (desc) std::memcpy(probe->desc, desc, sizeof(probe->desc));
+    if (device) {
+        auto type = static_cast<D3D12_COMMAND_LIST_TYPE>(probe->desc[0]);
+        if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+            type != D3D12_COMMAND_LIST_TYPE_COPY)
+            type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        auto* allocator = allocator_proxy_real_allocator(allocator_word);
+        if (!allocator) allocator = static_cast<ID3D12CommandAllocator*>(allocator_word);
+        const HRESULT hr = device->CreateCommandList(0, type, allocator, nullptr, IID_PPV_ARGS(&probe->real));
+        probe->open = SUCCEEDED(hr) && probe->real;
+        if (FAILED(hr)) std::fprintf(stderr, "[rt] console list %u: no PC list (0x%08lx)\n", probe->id, static_cast<unsigned long>(hr));
+    }
     static std::atomic<bool> registered{false};
     if (!registered.exchange(true)) std::atexit([] { print_summary("exit"); });
     std::fprintf(stderr, "[rt] list-probe: device slot 73 -> probe list %u (%s, desc %08x %08x %08x %08x)\n",
@@ -1399,6 +1479,9 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                 for (std::uint32_t i = 0; i < count; ++i) {
                     if (list_probe::is_probe(lists[i])) {
                         ++probes;
+                        const auto* probe = static_cast<const list_probe::Probe*>(lists[i]);
+                        if (probe->real && !probe->open && n < std::size(kept))
+                            kept[n++] = reinterpret_cast<std::uint64_t>(probe->real);
                     } else if (n < std::size(kept)) {
                         kept[n++] = reinterpret_cast<std::uint64_t>(lists[i]);
                     }
@@ -2327,7 +2410,8 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             (*riid == list_probe::kConsoleListIid || *riid == __uuidof(ID3D12GraphicsCommandList))) {
             note_slot(73);
             return hr_to_u64(list_probe::create(reinterpret_cast<const std::uint32_t*>(a1), *riid,
-                                                reinterpret_cast<void**>(a5)));
+                                                reinterpret_cast<void**>(a5), self->real,
+                                                reinterpret_cast<void*>(a2)));
         }
         {
             char where[48];
