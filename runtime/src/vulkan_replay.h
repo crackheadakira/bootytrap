@@ -772,6 +772,11 @@ struct GraphicsPipeline {
     // and stencil. Null when it cannot be built.
     static constexpr std::uint32_t unbound_depth = 1u << 8;
     std::function<VkPipeline(std::uint32_t unbound)> variant;
+    // A console pipeline (device slot 57) names no attachment formats: every draw takes the formats of the targets
+    // it binds, through format_variant (colours by slot, VK_FORMAT_UNDEFINED where unbound; depth and its aspects).
+    bool formats_from_targets = false;
+    std::function<VkPipeline(const std::vector<VkFormat>& colors, VkFormat depth, VkImageAspectFlags aspects)>
+        format_variant;
     std::uint32_t samples = 1;  // rasterizationSamples; every bound attachment must have this count
 };
 
@@ -2118,12 +2123,13 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         if (a.binding.samples != pipeline->samples) return ReplayResult::invalid_subresource;
         if (!view_range(a.binding, target, VK_IMAGE_ASPECT_COLOR_BIT, a.range)) return ReplayResult::invalid_subresource;
         ResourceBinding viewed = a.binding;
-        if (pipeline->color_formats[slot] != VK_FORMAT_UNDEFINED) viewed.format = pipeline->color_formats[slot];
+        if (pipeline->color_formats[slot] != VK_FORMAT_UNDEFINED && !pipeline->formats_from_targets)
+            viewed.format = pipeline->color_formats[slot];
         a.view = vk.image_view(viewed, a.range);
         if (!a.view) return ReplayResult::unsupported;
         shrink(a.binding, target, a.range);
     }
-    if (draw.depth.resource && pipeline->depth_format != VK_FORMAT_UNDEFINED) {
+    if (draw.depth.resource && (pipeline->depth_format != VK_FORMAT_UNDEFINED || pipeline->formats_from_targets)) {
         const ResourceBinding* binding = resolve(draw.depth.resource);
         if (!binding) return ReplayResult::unresolved_resource;
         auto& a = p.depth;
@@ -2133,7 +2139,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         if (a.binding.samples != pipeline->samples) return ReplayResult::invalid_subresource;
         if (!view_range(a.binding, draw.depth, a.binding.aspects, a.range)) return ReplayResult::invalid_subresource;
         ResourceBinding viewed = a.binding;
-        viewed.format = pipeline->depth_format;
+        if (!pipeline->formats_from_targets) viewed.format = pipeline->depth_format;
         a.view = vk.image_view(viewed, a.range);
         if (!a.view) return ReplayResult::unsupported;
         shrink(a.binding, draw.depth, a.range);
@@ -2146,10 +2152,20 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
 
     // Slots the pipeline has a format for but the draw leaves unbound take a variant whose format there is
     // VK_FORMAT_UNDEFINED: D3D12 discards those writes, Vulkan wants the formats to match the attachments.
+    if (pipeline->formats_from_targets) {
+        std::vector<VkFormat> colors(p.colors.size(), VK_FORMAT_UNDEFINED);
+        for (std::size_t slot = 0; slot < p.colors.size(); ++slot)
+            if (p.colors[slot].id) colors[slot] = p.colors[slot].binding.format;
+        const VkFormat depth = p.depth.id ? p.depth.binding.format : VK_FORMAT_UNDEFINED;
+        const VkImageAspectFlags aspects = p.depth.id ? p.depth.binding.aspects : 0;
+        p.pipeline = pipeline->format_variant ? pipeline->format_variant(colors, depth, aspects) : VK_NULL_HANDLE;
+        if (!p.pipeline) return ReplayResult::unsupported;
+    }
     std::uint32_t unbound = 0;
-    for (std::size_t slot = 0; slot < p.colors.size(); ++slot)
+    for (std::size_t slot = 0; slot < p.colors.size() && !pipeline->formats_from_targets; ++slot)
         if (pipeline->color_formats[slot] != VK_FORMAT_UNDEFINED && !p.colors[slot].id) unbound |= 1u << slot;
-    if (pipeline->depth_format != VK_FORMAT_UNDEFINED && !p.depth.id) unbound |= GraphicsPipeline::unbound_depth;
+    if (pipeline->depth_format != VK_FORMAT_UNDEFINED && !p.depth.id && !pipeline->formats_from_targets)
+        unbound |= GraphicsPipeline::unbound_depth;
     if (unbound) {
         p.pipeline = pipeline->variant ? pipeline->variant(unbound) : VK_NULL_HANDLE;
         if (!p.pipeline) return ReplayResult::unsupported;
