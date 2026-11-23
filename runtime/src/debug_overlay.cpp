@@ -1,0 +1,361 @@
+#include "debug_overlay.h"
+
+#include "overlay_stats.h"
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#define PSAPI_VERSION 2
+#include <psapi.h>
+
+#include "imgui.h"
+#include "imgui_impl_vulkan.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace leonida {
+
+namespace {
+
+PFN_vkVoidFunction load(const char* name, void* user) {
+    const auto* d = static_cast<const OverlayDevice*>(user);
+    auto find = [&](const char* n) -> PFN_vkVoidFunction {
+        if (PFN_vkVoidFunction f = d->get_device_proc(d->device, n)) return f;
+        return d->get_instance_proc(d->instance, n);
+    };
+    if (PFN_vkVoidFunction f = find(name)) return f;
+    // Dynamic rendering is core in Vulkan 1.3, where the KHR names are not exposed without the extension.
+    const std::size_t length = std::strlen(name);
+    if (length > 3 && std::strcmp(name + length - 3, "KHR") == 0) return find(std::string(name, length - 3).c_str());
+    return nullptr;
+}
+
+double ms(std::int64_t ns) { return static_cast<double>(ns) / 1e6; }
+
+struct Rates {
+    std::int64_t at_ns = 0;
+    std::unordered_map<const char*, std::uint64_t> calls;
+};
+
+struct Row {
+    const char* method;
+    stats::MethodCount count;
+    double per_second;
+};
+
+}  // namespace
+
+struct DebugOverlay::State {
+    bool ready = false;
+    bool failed = false;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    PFN_vkCreateImageView create_view = nullptr;
+    PFN_vkCmdPipelineBarrier barrier = nullptr;
+    PFN_vkCmdBeginRendering begin = nullptr;
+    PFN_vkCmdEndRendering end = nullptr;
+    std::unordered_map<VkImage, VkImageView> views;  // views of replaced swapchains are not destroyed (debug tool)
+
+    std::int64_t last_ns = 0;
+    std::array<float, 240> frame_ms{};
+    std::size_t frame_slot = 0;
+    std::uint64_t frames = 0;
+
+    // Per-frame deltas of the GPU work counters.
+    std::uint64_t prev_draws = 0, prev_mesh = 0, prev_indirect = 0, prev_dispatch = 0, prev_indirect_dispatch = 0,
+                  prev_lists = 0, prev_calls = 0;
+    std::uint64_t frame_draws = 0, frame_mesh = 0, frame_indirect = 0, frame_dispatch = 0,
+                  frame_indirect_dispatch = 0, frame_lists = 0, frame_calls = 0;
+
+    // Per-second method rates, refreshed twice a second.
+    Rates rates;
+    std::vector<Row> rows;
+    std::int64_t dstorage_prev_bytes = 0;
+    double dstorage_mb_s = 0.0;
+    std::uint64_t calls_prev_total = 0;
+    double calls_per_second = 0.0;
+};
+
+bool DebugOverlay::enabled() {
+    static const bool on = [] {
+        const char* value = std::getenv("LEONIDA_OVERLAY");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, const OverlayFrame& frame) {
+    if (!state_) state_ = new State;
+    State& s = *state_;
+    if (s.failed || !frame.image || frame.extent.width == 0 || frame.extent.height == 0) return;
+
+    if (!s.ready) {
+        s.format = frame.format;
+        s.create_view = reinterpret_cast<PFN_vkCreateImageView>(device.get_device_proc(device.device, "vkCreateImageView"));
+        s.barrier =
+            reinterpret_cast<PFN_vkCmdPipelineBarrier>(device.get_device_proc(device.device, "vkCmdPipelineBarrier"));
+        s.begin = reinterpret_cast<PFN_vkCmdBeginRendering>(load("vkCmdBeginRendering", const_cast<OverlayDevice*>(&device)));
+        s.end = reinterpret_cast<PFN_vkCmdEndRendering>(load("vkCmdEndRendering", const_cast<OverlayDevice*>(&device)));
+        if (!s.create_view || !s.barrier || !s.begin || !s.end) {
+            std::fprintf(stderr, "[rt] overlay: Vulkan entry points missing, overlay off\n");
+            s.failed = true;
+            return;
+        }
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.LogFilename = nullptr;
+        ImGui::StyleColorsDark();
+        if (frame.extent.height >= 1440) io.FontGlobalScale = 1.5f;
+        if (!ImGui_ImplVulkan_LoadFunctions(load, const_cast<OverlayDevice*>(&device))) {
+            std::fprintf(stderr, "[rt] overlay: ImGui could not load its Vulkan functions, overlay off\n");
+            s.failed = true;
+            return;
+        }
+        ImGui_ImplVulkan_InitInfo init{};
+        init.Instance = device.instance;
+        init.PhysicalDevice = device.physical;
+        init.Device = device.device;
+        init.QueueFamily = device.queue_family;
+        init.Queue = device.queue;
+        init.DescriptorPoolSize = 16;
+        init.MinImageCount = 2;
+        init.ImageCount = std::max<std::uint32_t>(2, frame.image_count);
+        init.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+        init.UseDynamicRendering = true;
+        init.PipelineRenderingCreateInfo = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR};
+        init.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+        init.PipelineRenderingCreateInfo.pColorAttachmentFormats = &s.format;
+        if (!ImGui_ImplVulkan_Init(&init)) {
+            std::fprintf(stderr, "[rt] overlay: ImGui_ImplVulkan_Init failed, overlay off\n");
+            s.failed = true;
+            return;
+        }
+        {
+            // The font upload submits on the presenter's queue and waits for it.
+            std::lock_guard lock(*device.submit_mutex);
+            ImGui_ImplVulkan_CreateFontsTexture();
+        }
+        s.last_ns = stats::now_ns();
+        s.ready = true;
+        std::fprintf(stderr, "[rt] overlay: on (LEONIDA_OVERLAY=0 turns it off)\n");
+    }
+    if (frame.format != s.format) return;  // the pipeline was made for the first swapchain's format
+
+    VkImageView& view = s.views[frame.image];
+    if (!view) {
+        VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        info.image = frame.image;
+        info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        info.format = frame.format;
+        info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (s.create_view(device.device, &info, nullptr, &view) != VK_SUCCESS) {
+            view = VK_NULL_HANDLE;
+            return;
+        }
+    }
+
+    // ---- Numbers -----------------------------------------------------------------------------------------------
+    const std::int64_t now = stats::now_ns();
+    const float frame_time = static_cast<float>(ms(now - s.last_ns));
+    s.last_ns = now;
+    s.frame_ms[s.frame_slot++ % s.frame_ms.size()] = frame_time;
+    ++s.frames;
+    auto delta = [](std::uint64_t value, std::uint64_t& prev, std::uint64_t& out) {
+        out = value - prev;
+        prev = value;
+    };
+    delta(stats::draws.count.load(), s.prev_draws, s.frame_draws);
+    delta(stats::mesh_draws.count.load(), s.prev_mesh, s.frame_mesh);
+    delta(stats::indirect_draws.count.load(), s.prev_indirect, s.frame_indirect);
+    delta(stats::dispatches.count.load(), s.prev_dispatch, s.frame_dispatch);
+    delta(stats::indirect_dispatches.count.load(), s.prev_indirect_dispatch, s.frame_indirect_dispatch);
+    delta(stats::execute_lists.count.load(), s.prev_lists, s.frame_lists);
+
+    std::vector<stats::Call> recent;
+    std::uint64_t total_calls = 0;
+    {
+        stats::Calls& c = stats::calls();
+        std::lock_guard lock(c.mutex);
+        total_calls = c.total;
+        const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(c.total, 28));
+        for (std::size_t i = 0; i < n; ++i) recent.push_back(c.recent[(c.total - 1 - i) % c.recent.size()]);
+        if (now - s.rates.at_ns >= 500'000'000) {
+            const double seconds = s.rates.at_ns ? ms(now - s.rates.at_ns) / 1000.0 : 0.0;
+            s.rows.clear();
+            for (const auto& [method, count] : c.methods) {
+                const auto it = s.rates.calls.find(method);
+                const std::uint64_t before = it == s.rates.calls.end() ? count.calls : it->second;
+                s.rows.push_back({method, count, seconds > 0 ? double(count.calls - before) / seconds : 0.0});
+                s.rates.calls[method] = count.calls;
+            }
+            std::sort(s.rows.begin(), s.rows.end(), [](const Row& a, const Row& b) {
+                return a.per_second != b.per_second ? a.per_second > b.per_second : a.count.calls > b.count.calls;
+            });
+            const std::int64_t bytes = static_cast<std::int64_t>(stats::dstorage_bytes.count.load());
+            if (seconds > 0) {
+                s.dstorage_mb_s = double(bytes - s.dstorage_prev_bytes) / (1024.0 * 1024.0) / seconds;
+                s.calls_per_second = double(total_calls - s.calls_prev_total) / seconds;
+            }
+            s.dstorage_prev_bytes = bytes;
+            s.calls_prev_total = total_calls;
+            s.rates.at_ns = now;
+        }
+    }
+    delta(total_calls, s.prev_calls, s.frame_calls);
+
+    float avg = 0, lo = 1e9f, hi = 0;
+    const std::size_t filled = static_cast<std::size_t>(std::min<std::uint64_t>(s.frames, s.frame_ms.size()));
+    for (std::size_t i = 0; i < filled; ++i) {
+        avg += s.frame_ms[i];
+        lo = std::min(lo, s.frame_ms[i]);
+        hi = std::max(hi, s.frame_ms[i]);
+    }
+    avg = filled ? avg / float(filled) : 0;
+
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    memory.cb = sizeof(memory);
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
+
+    // ---- Window ------------------------------------------------------------------------------------------------
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(float(frame.extent.width), float(frame.extent.height));
+    io.DeltaTime = std::max(frame_time / 1000.0f, 1e-4f);
+    ImGui_ImplVulkan_NewFrame();
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.78f);
+    ImGui::Begin("Leonida", nullptr,
+                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);
+
+    const auto since = [&](const stats::Counter& counter) {
+        const std::int64_t last = counter.last_ns.load();
+        return last ? ms(now - last) / 1000.0 : -1.0;
+    };
+    const auto stall_text = [&](const char* label, const stats::Counter& counter) {
+        const double seconds = since(counter);
+        const ImVec4 colour = seconds < 0 ? ImVec4(0.6f, 0.6f, 0.6f, 1) : seconds > 1.0 ? ImVec4(1, 0.35f, 0.3f, 1)
+                                                                                         : ImVec4(0.5f, 1, 0.5f, 1);
+        if (seconds < 0)
+            ImGui::TextColored(colour, "%-18s never", label);
+        else
+            ImGui::TextColored(colour, "%-18s %8llu   %.2fs ago", label,
+                               static_cast<unsigned long long>(counter.count.load()), seconds);
+    };
+
+    ImGui::Text("FPS %.1f   frame %.2f ms (min %.2f, max %.2f)", avg > 0 ? 1000.0f / avg : 0.0f, avg, lo, hi);
+    char overlay_text[32];
+    std::snprintf(overlay_text, sizeof(overlay_text), "%.2f ms", frame_time);
+    ImGui::PlotLines("##frames", s.frame_ms.data(), int(s.frame_ms.size()), int(s.frame_slot % s.frame_ms.size()),
+                     overlay_text, 0.0f, std::max(33.4f, hi), ImVec2(420, 70));
+    ImGui::Text("Swapchain %ux%u  format %d%s  images %u  presented %llu", frame.extent.width, frame.extent.height,
+                int(frame.format), frame.hdr ? " (HDR10)" : "", frame.image_count,
+                static_cast<unsigned long long>(frame.presented));
+    ImGui::Text("Memory: working set %.0f MiB, private %.0f MiB", memory.WorkingSetSize / 1048576.0,
+                memory.PrivateUsage / 1048576.0);
+
+    if (ImGui::CollapsingHeader("This frame", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Text("draws %llu   mesh %llu   indirect %llu", static_cast<unsigned long long>(s.frame_draws),
+                    static_cast<unsigned long long>(s.frame_mesh), static_cast<unsigned long long>(s.frame_indirect));
+        ImGui::Text("dispatches %llu   indirect %llu", static_cast<unsigned long long>(s.frame_dispatch),
+                    static_cast<unsigned long long>(s.frame_indirect_dispatch));
+        ImGui::Text("ExecuteCommandLists %llu   D3D12 calls %llu", static_cast<unsigned long long>(s.frame_lists),
+                    static_cast<unsigned long long>(s.frame_calls));
+    }
+    if (ImGui::CollapsingHeader("Activity (count, last)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        stall_text("PresentX", stats::present_x);
+        ImGui::SameLine();
+        ImGui::Text("  last 0x%08x", stats::present_x_last_hr.load());
+        stall_text("ExecuteCommandLists", stats::execute_lists);
+        stall_text("Fence signals", stats::fence_signals);
+        ImGui::SameLine();
+        ImGui::Text("  value %llu", static_cast<unsigned long long>(stats::fence_last_value.load()));
+        stall_text("Draws", stats::draws);
+        stall_text("Dispatches", stats::dispatches);
+        stall_text("DirectStorage", stats::dstorage_requests);
+        ImGui::SameLine();
+        ImGui::Text("  %.1f MiB/s", s.dstorage_mb_s);
+        ImGui::Text("D3D12 calls %llu total, %.0f/s", static_cast<unsigned long long>(total_calls), s.calls_per_second);
+    }
+    if (ImGui::CollapsingHeader("D3D12 calls by method", ImGuiTreeNodeFlags_DefaultOpen) &&
+        ImGui::BeginTable("methods", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("method");
+        ImGui::TableSetupColumn("/s");
+        ImGui::TableSetupColumn("total");
+        ImGui::TableSetupColumn("failed");
+        ImGui::TableSetupColumn("unsupported");
+        ImGui::TableHeadersRow();
+        for (std::size_t i = 0; i < s.rows.size() && i < 18; ++i) {
+            const Row& r = s.rows[i];
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(r.method);
+            ImGui::TableNextColumn();
+            ImGui::Text("%.0f", r.per_second);
+            ImGui::TableNextColumn();
+            ImGui::Text("%llu", static_cast<unsigned long long>(r.count.calls));
+            ImGui::TableNextColumn();
+            if (r.count.failed) ImGui::TextColored(ImVec4(1, 0.5f, 0.3f, 1), "%llu", static_cast<unsigned long long>(r.count.failed));
+            ImGui::TableNextColumn();
+            if (r.count.unsupported)
+                ImGui::TextColored(ImVec4(1, 0.35f, 0.3f, 1), "%llu", static_cast<unsigned long long>(r.count.unsupported));
+        }
+        ImGui::EndTable();
+    }
+    if (ImGui::CollapsingHeader("Recent D3D12 calls", ImGuiTreeNodeFlags_DefaultOpen)) {
+        for (const stats::Call& call : recent) {
+            const bool bad = call.outcome && (call.outcome[0] == 'f' || call.outcome[0] == 'u');
+            const ImVec4 colour = bad ? ImVec4(1, 0.45f, 0.35f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1);
+            ImGui::TextColored(colour, "-%7.3fs  %s  %s", ms(now - call.ns) / 1000.0, call.method ? call.method : "?",
+                               call.outcome ? call.outcome : "");
+        }
+    }
+    ImGui::End();
+    ImGui::Render();
+
+    // ---- Recording ---------------------------------------------------------------------------------------------
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageMemoryBarrier to_target{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    to_target.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_target.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    to_target.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_target.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    to_target.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_target.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_target.image = frame.image;
+    to_target.subresourceRange = range;
+    s.barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr,
+              0, nullptr, 1, &to_target);
+
+    VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    attachment.imageView = view;
+    attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    rendering.renderArea = {{0, 0}, frame.extent};
+    rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachments = &attachment;
+    s.begin(commands, &rendering);
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commands);
+    s.end(commands);
+
+    VkImageMemoryBarrier back = to_target;
+    back.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    back.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    back.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    back.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    s.barrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+              nullptr, 1, &back);
+}
+
+}  // namespace leonida

@@ -1547,11 +1547,31 @@ if(TARGET Vulkan::Headers)
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_d3d12_stubs.py ${LEONIDA_D3D12_HEADER}
       COMMENT "Generating D3D12 COM stubs"
       VERBATIM)
+    # Dear ImGui for the debug overlay (src/debug_overlay.cpp): the core and the Vulkan backend, loaded through the
+    # device like the rest of the layer.
+    include(FetchContent)
+    FetchContent_Declare(leonida_imgui
+      URL https://github.com/ocornut/imgui/archive/refs/tags/v1.91.8.tar.gz
+      URL_HASH SHA256=db3a2e02bfd6c269adf0968950573053d002f40bdfb9ef2e4a90bce804b0f286
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      SOURCE_SUBDIR no-cmake)
+    FetchContent_MakeAvailable(leonida_imgui)
+    add_library(gta6rt_imgui STATIC
+      ${leonida_imgui_SOURCE_DIR}/imgui.cpp
+      ${leonida_imgui_SOURCE_DIR}/imgui_draw.cpp
+      ${leonida_imgui_SOURCE_DIR}/imgui_tables.cpp
+      ${leonida_imgui_SOURCE_DIR}/imgui_widgets.cpp
+      ${leonida_imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
+    target_include_directories(gta6rt_imgui PUBLIC ${leonida_imgui_SOURCE_DIR} ${leonida_imgui_SOURCE_DIR}/backends)
+    target_compile_definitions(gta6rt_imgui PUBLIC VK_NO_PROTOTYPES IMGUI_IMPL_VULKAN_NO_PROTOTYPES
+                               IMGUI_DISABLE_WIN32_FUNCTIONS)
+    target_link_libraries(gta6rt_imgui PUBLIC Vulkan::Headers)
+
     add_library(gta6rt_d3d12_com STATIC shims/d3d12_com.cpp shims/d3d12_vulkan_device.cpp shims/d3d12_xs_device.cpp shims/xbox_present.cpp
-                shims/dxgi_com.cpp ${LEONIDA_STUBS})   # d3d12_vulkan_device.cpp reads the PC device behind the proxy (#224)
+                shims/dxgi_com.cpp src/debug_overlay.cpp ${LEONIDA_STUBS})   # d3d12_vulkan_device.cpp reads the PC device behind the proxy (#224)
     target_include_directories(gta6rt_d3d12_com PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    target_link_libraries(gta6rt_d3d12_com PUBLIC Vulkan::Headers gta6rt_root_signature)
-    target_compile_definitions(gta6rt_d3d12_com PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(gta6rt_d3d12_com PUBLIC Vulkan::Headers gta6rt_root_signature PRIVATE gta6rt_imgui)
+    target_compile_definitions(gta6rt_d3d12_com PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX LEONIDA_DEBUG_OVERLAY)
     # /bigobj: a Debug build of d3d12_vulkan_device.cpp has more sections than a COFF object holds by default
     # (fatal error C1128), because without optimisation every inline function keeps its own COMDAT.
     target_compile_options(gta6rt_d3d12_com PRIVATE /W4 /permissive- /utf-8 /bigobj)

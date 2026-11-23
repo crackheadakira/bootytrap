@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <mutex>
 
+#include "../src/overlay_stats.h"
+
 namespace rt::d3d12_trace {
 
 inline std::atomic<bool> tracing{false};
@@ -20,6 +22,7 @@ inline bool enabled() noexcept {
 
 // Callers supply fixed method names and outcomes only. Keep one ordered record per call across threads.
 inline void record(const char* method, const char* outcome = "called") noexcept {
+    leonida::stats::note_call(method, outcome);
     if (!enabled()) return;
     static std::mutex mutex;
     static unsigned long long sequence = 0;

@@ -27,6 +27,7 @@
 
 #include "vulkan_backend.h"
 #include "vulkan_present_compose.h"
+#include "debug_overlay.h"
 
 // Use the original EXT spellings. They are aliases of the promoted KHR types and are available in older headers.
 #if defined(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) && defined(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
@@ -111,7 +112,8 @@ public:
                     bool swapchain_maintenance1 = false,
                     std::function<VkExtent2D()> extent_fn = nullptr,
                     std::function<VkSurfaceKHR()> recreate_surface_fn = nullptr)
-        : context_(context), instance_(instance), physical_(physical), queue_(queue), surface_(surface),
+        : context_(context), instance_(instance), physical_(physical), queue_(queue), queue_family_(family),
+          get_instance_(get_instance), surface_(surface),
           maintenance1_(swapchain_maintenance1), extent_fn_(std::move(extent_fn)),
           recreate_surface_fn_(std::move(recreate_surface_fn)) {
 #define LEONIDA_INSTANCE_FN(name) name##_ = reinterpret_cast<PFN_##name>(get_instance(instance, #name));
@@ -911,6 +913,15 @@ private:
     // The swapchain image is written (TRANSFER_DST): optionally copy it to the capture buffer, then hand it to
     // the presentation engine.
     void finish_image(VkCommandBuffer commands, std::uint32_t image) {
+#ifdef LEONIDA_DEBUG_OVERLAY
+        if (DebugOverlay::enabled()) {
+            const OverlayDevice device{instance_, physical_, context_.device(), queue_family_, queue_,
+                                       get_instance_, vkGetDeviceProcAddr_, &context_.submit_mutex()};
+            const OverlayFrame frame{images_[image], format_, extent_, std::uint32_t(images_.size()),
+                                     presented_.load(), hdr_active_};
+            overlay_.draw(device, commands, frame);
+        }
+#endif
         const ReplayFunctions& fn = context_.replay_;
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         VkImageLayout layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1265,6 +1276,9 @@ private:
     VkInstance instance_;
     VkPhysicalDevice physical_;
     VkQueue queue_;
+    std::uint32_t queue_family_ = 0;
+    PFN_vkGetInstanceProcAddr get_instance_ = nullptr;
+    DebugOverlay overlay_;
     mutable std::recursive_mutex present_mutex_;  // all presenter state: submit(), a deferred present, the accessors
     mutable std::mutex abort_mutex_;               // abort_ alone: set_abort() must work while a present waits
     std::deque<PendingPresent> deferred_;  // presents queued behind held work, in call order
