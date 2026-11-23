@@ -46,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1203,6 +1204,46 @@ HRESULT create(const std::uint32_t* desc, REFIID iid, void** out) {
 
 }  // namespace list_probe
 
+// Fence slot 12 on the console returns the address of the fence's value: the title spins on it with MONITORX/MWAITX
+// until it reaches the target, and UINT64_MAX there means device lost. The PC fence has no such word, so one per fence
+// is kept current by a thread that sleeps on SetEventOnCompletion(value + 1). The mirror and its thread hold a
+// reference on the fence and live as long as the process.
+struct FenceMirror {
+    std::atomic<std::uint64_t> value{0};
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+};
+
+DWORD WINAPI fence_mirror_thread(void* param) {
+    auto* m = static_cast<FenceMirror*>(param);
+    for (;;) {
+        const std::uint64_t v = m->fence->GetCompletedValue();
+        m->value.store(v, std::memory_order_release);
+        if (v == UINT64_MAX) return 0;
+        if (SUCCEEDED(m->fence->SetEventOnCompletion(v + 1, m->event))) WaitForSingleObject(m->event, 100);
+        else Sleep(1);
+    }
+}
+
+std::uint64_t* fence_value_address(ChildProxy* self) {
+    static std::mutex mutex;
+    static std::unordered_map<ChildProxy*, FenceMirror*> mirrors;
+    std::lock_guard lock(mutex);
+    if (auto it = mirrors.find(self); it != mirrors.end())
+        return reinterpret_cast<std::uint64_t*>(&it->second->value);
+    ID3D12Fence* fence = nullptr;
+    if (FAILED(self->real->QueryInterface(IID_PPV_ARGS(&fence))) || !fence) return nullptr;
+    auto* m = new FenceMirror;
+    m->fence = fence;
+    m->value.store(fence->GetCompletedValue(), std::memory_order_relaxed);
+    m->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (HANDLE t = CreateThread(nullptr, 0, fence_mirror_thread, m, 0, nullptr)) CloseHandle(t);
+    mirrors.emplace(self, m);
+    std::fprintf(stderr, "[rt] d3d12_xs: fence slot 12: value address %p for fence %p (mirror #%zu)\n",
+                 static_cast<void*>(&m->value), static_cast<void*>(self), mirrors.size());
+    return reinterpret_cast<std::uint64_t*>(&m->value);
+}
+
 template <ChildKind K, unsigned Slot>
 std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                                 std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7,
@@ -1220,6 +1261,10 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         d3d12_trace::record(child_trace_name<K>(Slot));
         return hr_to_u64(child_get_device<K>(self, reinterpret_cast<const IID*>(a1),
                                              reinterpret_cast<void**>(a2)));
+    } else if constexpr (K == ChildKind::fence && Slot == 12) {
+        note_child_slot<K>(Slot);
+        d3d12_trace::record(child_trace_name<K>(Slot));
+        return reinterpret_cast<std::uint64_t>(fence_value_address(self));
     } else {
         note_child_slot<K>(Slot);
         // Queue slot 35 is the console's ExecuteCommandLists(count, lists, ...) (PR #7286; the retail title submits
