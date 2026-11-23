@@ -742,6 +742,8 @@ public:
             if (std::ifstream(dir / "fspx/index.json", std::ios::binary)) load_index(dir / "fspx", "fspx/", ignore);
             // XboxBvhBuilder.dll's embedded FSSM programs (docs/embedded_shaders.md), translated into <dir>/bvh.
             if (std::ifstream(dir / "bvh/index.json", std::ios::binary)) load_index(dir / "bvh", "bvh/", ignore);
+            // The executable's own containers (its built-in clear and blit programs), translated into <dir>/exe.
+            if (std::ifstream(dir / "exe/index.json", std::ios::binary)) load_index(dir / "exe", "exe/", ignore);
         } catch (...) {
         }
         return true;
