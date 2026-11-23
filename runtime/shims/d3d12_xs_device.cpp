@@ -1062,9 +1062,15 @@ struct Probe {
     void** vtable;
     std::atomic<unsigned long> refs;
     unsigned id;
+    // The title's inline command-buffer state lives in the list object: the write pointer at +0x18, the ends it is
+    // compared with at +0x28 (draws) and +0x30 (state), flags at +0x140..+0x143, a register table at +0x144 and cached
+    // pipeline words at +0x544 (RVAs 0x32520, 0xbfa70). All stay zero here, so no command fits inline and every one
+    // reaches the list's methods.
+    std::uint64_t title_fields[(0x1000 - 0x10) / 8];
     std::uint32_t desc[4];
     IID iid;  // the interface slot 73 was asked for; QueryInterface answers it too
 };
+static_assert(offsetof(Probe, title_fields) == 0x10 && sizeof(Probe) >= 0x1000, "the title's fields come first");
 
 enum class Mode { log, stop, off };
 
@@ -1215,7 +1221,7 @@ void** get_vtable() {
 
 HRESULT create(const std::uint32_t* desc, REFIID iid, void** out) {
     if (!out) return E_POINTER;
-    auto* probe = new (std::nothrow) Probe{get_vtable(), {1}, 0, {}, iid};
+    auto* probe = new (std::nothrow) Probe{get_vtable(), {1}, 0, {}, {}, iid};
     if (!probe) return E_OUTOFMEMORY;
     probe->id = g_next_id.fetch_add(1, std::memory_order_relaxed);
     if (desc) std::memcpy(probe->desc, desc, sizeof(probe->desc));
@@ -2497,6 +2503,22 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             reinterpret_cast<const D3D12_RESOURCE_DESC*>(a3), static_cast<std::uint32_t>(a4),
             reinterpret_cast<const D3D12_CLEAR_VALUE*>(a5), a6, static_cast<std::uint32_t>(a7),
             reinterpret_cast<const DXGI_FORMAT*>(a8), reinterpret_cast<const IID*>(a9), reinterpret_cast<void**>(a10)));
+    } else if constexpr (Slot == 86) {
+        // Console slot 86 is CreatePipelineState(stream desc, riid, out): the retail title's graphics pipeline compile
+        // (RVA 0x2479a7f) passes a {size, pointer} stream. Forwarded to PC slot 86 it reached an unrelated method and
+        // every graphics pipeline failed, so no draw was ever issued.
+        note_slot(Slot);
+        constexpr unsigned kPcCreatePipelineState = 47;  // ID3D12Device2
+        using CreateFn = HRESULT(STDMETHODCALLTYPE*)(void*, const void*, const IID*, void**);
+        const HRESULT hr = reinterpret_cast<CreateFn>(self->real_vtable[kPcCreatePipelineState])(
+            self->real, reinterpret_cast<const void*>(a1), reinterpret_cast<const IID*>(a2), reinterpret_cast<void**>(a3));
+        static std::atomic<int> logged{0}, failed{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 3 ||
+            (FAILED(hr) && failed.fetch_add(1, std::memory_order_relaxed) < 10))
+            std::fprintf(stderr, "[rt] d3d12_xs: device slot 86 CreatePipelineState (stream of %llu bytes) -> 0x%08lx\n",
+                         a1 ? static_cast<unsigned long long>(*reinterpret_cast<const std::uint64_t*>(a1)) : 0ull,
+                         static_cast<unsigned long>(hr));
+        return hr_to_u64(d3d12_trace::result("Xbox CreatePipelineState (device slot 86)", hr));
     } else if constexpr (Slot == 70) {
         proxy_buffer_view_at_address(self, reinterpret_cast<const D3D12_RESOURCE_DESC*>(a1),
                                      reinterpret_cast<const std::uint8_t*>(a2), a3);
