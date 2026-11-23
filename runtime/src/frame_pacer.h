@@ -254,6 +254,11 @@ public:
     // caller); null, stale (older than the last presented) and repeated tokens return ok and say which kind they
     // were in `issue`, so the caller can log it. invalid_state while suspended.
     enum class TokenIssue { none, null_token, stale, repeated };
+    // A token handed out elsewhere (the device proxy's WaitFrameEventX) counts as issued.
+    void note_issued(std::uint64_t token) {
+        std::lock_guard guard(mutex_);
+        if (token > issued_) issued_ = token;
+    }
     std::int32_t check_present_token(std::uint64_t token, TokenIssue* issue = nullptr) {
         std::lock_guard guard(mutex_);
         if (issue) *issue = TokenIssue::none;

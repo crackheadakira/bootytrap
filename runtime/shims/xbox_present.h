@@ -136,6 +136,8 @@ public:
     // `params` may be null (threshold 0). ImmediateThresholdPercent: see XboxPresentParameters; a frame that was shown
     // at once has its display statistic's percent_scanned set and is counted in immediate_presents().
     HRESULT PresentX(UINT plane_count, const XboxPresentPlaneParameters* planes, const XboxPresentParameters* params);
+    // A frame token the device proxy handed out (its WaitFrameEventX), so PresentX accepts it.
+    void note_issued_token(std::uint64_t token) { pacer_.note_issued(token); }
     // SuspendX drops the interval, the origin event and the frames in flight, and refuses presents. ResumeX allows
     // presents again; SetFrameIntervalX and ScheduleFrameEventX must be called again before the next wait.
     HRESULT SuspendX(UINT flags);
