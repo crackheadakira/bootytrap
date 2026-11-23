@@ -1123,10 +1123,35 @@ bool should_log(std::uint64_t n) {
     return n == 1;
 }
 
+// LEONIDA_LIST_TRACE=<first>,<count>: every list call whose global sequence number is in that window is logged,
+// so whole frames can be read in order.
+bool in_trace_window(std::uint64_t total) {
+    static const std::pair<std::uint64_t, std::uint64_t> window = [] {
+        char value[64] = {};
+        std::uint64_t first = 0, count = 0;
+        if (GetEnvironmentVariableA("LEONIDA_LIST_TRACE", value, sizeof(value)))
+            std::sscanf(value, "%llu,%llu", reinterpret_cast<unsigned long long*>(&first),
+                        reinterpret_cast<unsigned long long*>(&count));
+        return std::pair{first, count};
+    }();
+    return window.second && total >= window.first && total < window.first + window.second;
+}
+
 void record(unsigned slot, const Probe* self, const std::uint64_t (&a)[8], const void* caller) {
     const std::uint64_t n = g_hits[slot].fetch_add(1, std::memory_order_relaxed) + 1;
     const std::uint64_t total = g_total.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (should_log(n)) {
+    if (in_trace_window(total)) {
+        char where[48];
+        format_caller(caller, where, sizeof(where));
+        std::fprintf(stderr,
+                     "[rt] list-trace #%llu list %u slot %u from %s args 0x%llx 0x%llx 0x%llx | 0x%llx 0x%llx 0x%llx "
+                     "0x%llx 0x%llx\n",
+                     static_cast<unsigned long long>(total), is_probe(self) ? self->id : ~0u, slot, where,
+                     static_cast<unsigned long long>(a[0]), static_cast<unsigned long long>(a[1]),
+                     static_cast<unsigned long long>(a[2]), static_cast<unsigned long long>(a[3]),
+                     static_cast<unsigned long long>(a[4]), static_cast<unsigned long long>(a[5]),
+                     static_cast<unsigned long long>(a[6]), static_cast<unsigned long long>(a[7]));
+    } else if (should_log(n)) {
         char where[48];
         format_caller(caller, where, sizeof(where));
         std::fprintf(stderr,
