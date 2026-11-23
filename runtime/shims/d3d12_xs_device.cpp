@@ -1278,6 +1278,7 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
         }
     }
     const auto* plane = reinterpret_cast<const d3d12::XboxPresentPlaneParameters*>(planes);
+    if (plane && count) presentation->note_issued_token(plane->Token);
     HRESULT hr = presentation->PresentX(static_cast<UINT>(count), plane,
                                         reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
     leonida::stats::present_x.hit();
