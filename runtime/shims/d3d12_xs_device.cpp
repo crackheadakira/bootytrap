@@ -24,6 +24,7 @@
 // behind the device before a presenter exists, so WaitFrameEventX returns at once with a fresh non-zero token.
 #include "d3d12_xs_device.h"
 #include "d3d12_trace.h"
+#include "xbox_present.h"
 #include "../src/shader_library.h"  // leonida::fspx_payload_from_parts for slot 67
 
 #include <windows.h>
@@ -1244,6 +1245,55 @@ std::uint64_t* fence_value_address(ChildProxy* self) {
     return reinterpret_cast<std::uint64_t*>(&m->value);
 }
 
+// Queue slot 32 is PresentX(plane count, planes, parameters) on the console: the retail title calls it once per frame
+// with (1, planes, parameters), as often as allocator slot 9. The presenter is made on the first call that finds the
+// title's window, which the title creates itself before the device.
+HWND find_title_window() {
+    HWND found = nullptr;
+    EnumWindows(
+        [](HWND h, LPARAM out) -> BOOL {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(h, &pid);
+            if (pid != GetCurrentProcessId() || !IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+            *reinterpret_cast<HWND*>(out) = h;
+            return FALSE;
+        },
+        reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t planes, std::uint64_t params) {
+    static std::mutex mutex;
+    static std::unique_ptr<d3d12::XboxPresentation> presentation;
+    {
+        std::lock_guard lock(mutex);
+        if (!presentation) {
+            const HWND window = find_title_window();
+            if (!window) return S_OK;
+            auto presenter = d3d12::create_window_presenter(reinterpret_cast<ID3D12Device*>(self->device), window);
+            if (!presenter) return E_FAIL;
+            presentation = std::make_unique<d3d12::XboxPresentation>(std::move(presenter));
+            std::fprintf(stderr, "[rt] d3d12_xs: queue slot 32 is PresentX: presenting to window %p\n",
+                         static_cast<void*>(window));
+        }
+    }
+    const auto* plane = reinterpret_cast<const d3d12::XboxPresentPlaneParameters*>(planes);
+    HRESULT hr = presentation->PresentX(static_cast<UINT>(count), plane,
+                                        reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
+    leonida::stats::present_x.hit();
+    leonida::stats::present_x_last_hr.store(static_cast<std::uint32_t>(hr), std::memory_order_relaxed);
+    // A refused frame still shows something (and the debug overlay with it): a blank present.
+    if (FAILED(hr)) presentation->PresentX(0, nullptr, reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
+        std::fprintf(stderr, "[rt] d3d12_xs: PresentX(%llu) token %llu resources %u first %p -> 0x%08lx\n",
+                     static_cast<unsigned long long>(count), plane ? static_cast<unsigned long long>(plane->Token) : 0ull,
+                     plane ? plane->ResourceCount : 0u,
+                     plane && plane->ppResources ? static_cast<void*>(plane->ppResources[0]) : nullptr,
+                     static_cast<unsigned long>(hr));
+    return hr;
+}
+
 template <ChildKind K, unsigned Slot>
 std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                                 std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7,
@@ -1261,6 +1311,10 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         d3d12_trace::record(child_trace_name<K>(Slot));
         return hr_to_u64(child_get_device<K>(self, reinterpret_cast<const IID*>(a1),
                                              reinterpret_cast<void**>(a2)));
+    } else if constexpr (K == ChildKind::queue && Slot == 32) {
+        note_child_slot<K>(Slot);
+        d3d12_trace::record("XboxID3D12CommandQueue::PresentX");
+        return hr_to_u64(queue_present_x(self, a1, a2, a3));
     } else if constexpr (K == ChildKind::fence && Slot == 12) {
         note_child_slot<K>(Slot);
         d3d12_trace::record(child_trace_name<K>(Slot));
@@ -1296,6 +1350,11 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             return hr_to_u64(E_NOTIMPL);
         }
         d3d12_trace::record(child_trace_name<K>(Slot));  // "called": the real object's result is not inspected
+        if constexpr (K == ChildKind::queue && Fwd == kQueueSignal) {
+            leonida::stats::fence_signals.hit();
+            leonida::stats::fence_last_value.store(a2, std::memory_order_relaxed);
+        }
+        if constexpr (K == ChildKind::queue && Fwd == 10) leonida::stats::execute_lists.hit();
         if constexpr (K == ChildKind::queue && (Fwd == kQueueSignal || Fwd == kQueueWait)) a1 = unwrap_object(a1);
         // ExecuteCommandLists(count, lists): command-list probes never reach the real queue.
         std::uint64_t kept[64];

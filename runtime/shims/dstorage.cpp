@@ -31,6 +31,7 @@
 
 #include "dstorage_xs_abi.h"
 #include "zlib.h"
+#include "../src/overlay_stats.h"
 #include "shims.h"
 
 using namespace dsx;
@@ -805,6 +806,8 @@ private:
     HRESULT execute_request(const Entry& e) {
         const DSTORAGE_REQUEST& r = e.request;
         const uint64_t o = r.Options.AsUINT64;
+        leonida::stats::dstorage_requests.hit();
+        leonida::stats::dstorage_bytes.hit(r.DestinationSize);
         if (o & options::kReservedMask) return E_DSTORAGE_RESERVED_FIELDS;
         if (options::source_type(o) != desc_.SourceType) return E_DSTORAGE_INVALID_SOURCE_TYPE;
         if (options::bcpack(o) > DSTORAGE_BCPACK_MODE_BC7) return E_DSTORAGE_INVALID_BCPACK_MODE;
