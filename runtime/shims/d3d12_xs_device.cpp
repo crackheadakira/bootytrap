@@ -33,6 +33,7 @@
 #include "../src/frame_pacer.h"
 #include "d3d12_xs_alloc_size.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -52,6 +53,11 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace rt::xg {
+bool linear_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std::uint64_t& offset,
+                        std::uint32_t& row_pitch, std::uint32_t& slice_pitch, std::uint64_t& total);
+}
 
 namespace rt::d3d12_xs {
 namespace {
@@ -154,6 +160,8 @@ const char* slot_name(unsigned slot) {
         case 46: return "SetResidencyPriority (proxies unwrapped)";
         case 48: return "Xbox CreateCommandQueueX -> queue proxy";
         case 50: return "EnqueueMakeResident (proxies unwrapped)";
+        case 55: return "Xbox derived pipeline (state records)";
+        case 57: return "Xbox console graphics pipeline";
         case 62: return "Xbox CreateComputePipelineState";
         case 67: return "Xbox DeserializeComputePipelineStateX";
         case 73: return "Xbox CreateCommandListX -> PC CreateCommandList";
@@ -1053,6 +1061,79 @@ HRESULT xs_schedule_frame_event(std::uint32_t event, std::uint32_t offset_us, st
 // Logged per slot: the first 4 calls, then the 10th, 100th, 1000th, ... A summary of every slot's count is printed
 // at process exit and every 4096 probe calls. Queue slot 10 (ExecuteCommandLists) drops probes from its array and
 // logs them; with only probes in it, nothing reaches the real queue.
+// The input layout a console pipeline was made with (slot 57/55), for RECTLIST draws (list slot 12).
+bool console_pipeline_layout(void* pipeline, std::vector<D3D12_INPUT_ELEMENT_DESC>& out);
+
+// RECTLIST (console topology 0x11): three corners per rectangle, the fourth made by the hardware. Drawn as two
+// triangles from a copy of the vertices with v3 = v0 + v2 - v1 per input element, right for vertex shaders affine in
+// their inputs (full-screen and UI rectangles). The copies go to an upload ring.
+struct RectRing {
+    std::mutex mutex;
+    ID3D12Resource* buffer = nullptr;
+    std::uint8_t* mapped = nullptr;
+    std::uint64_t gpu = 0, size = 16u << 20, at = 0;
+};
+RectRing g_rect_ring;
+
+bool rect_ring_alloc(ID3D12GraphicsCommandList* list, std::uint64_t bytes, std::uint8_t*& cpu, std::uint64_t& gpu) {
+    std::lock_guard lock(g_rect_ring.mutex);
+    if (!g_rect_ring.buffer) {
+        ID3D12Device* device = nullptr;
+        if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
+        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = g_rect_ring.size;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc = {1, 0};
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                           D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                           IID_PPV_ARGS(&g_rect_ring.buffer));
+        device->Release();
+        if (FAILED(hr)) return false;
+        void* p = nullptr;
+        if (FAILED(g_rect_ring.buffer->Map(0, nullptr, &p))) return false;
+        g_rect_ring.mapped = static_cast<std::uint8_t*>(p);
+        g_rect_ring.gpu = g_rect_ring.buffer->GetGPUVirtualAddress();
+    }
+    bytes = (bytes + 255) & ~std::uint64_t(255);
+    if (bytes > g_rect_ring.size) return false;
+    if (g_rect_ring.at + bytes > g_rect_ring.size) g_rect_ring.at = 0;
+    cpu = g_rect_ring.mapped + g_rect_ring.at;
+    gpu = g_rect_ring.gpu + g_rect_ring.at;
+    g_rect_ring.at += bytes;
+    return true;
+}
+
+// v3 = v0 + v2 - v1 for one element; formats not handled take v0's bytes.
+void rect_corner(const D3D12_INPUT_ELEMENT_DESC& e, const std::uint8_t* v0, const std::uint8_t* v1,
+                 const std::uint8_t* v2, std::uint8_t* v3) {
+    const auto floats = [&](unsigned n) {
+        for (unsigned i = 0; i < n; ++i) {
+            float a, b, c;
+            std::memcpy(&a, v0 + 4 * i, 4);
+            std::memcpy(&b, v1 + 4 * i, 4);
+            std::memcpy(&c, v2 + 4 * i, 4);
+            const float r = a + c - b;
+            std::memcpy(v3 + 4 * i, &r, 4);
+        }
+    };
+    switch (e.Format) {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: floats(4); break;
+    case DXGI_FORMAT_R32G32B32_FLOAT: floats(3); break;
+    case DXGI_FORMAT_R32G32_FLOAT: floats(2); break;
+    case DXGI_FORMAT_R32_FLOAT: floats(1); break;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+        for (int i = 0; i < 4; ++i) v3[i] = std::uint8_t(std::clamp(int(v0[i]) + int(v2[i]) - int(v1[i]), 0, 255));
+        break;
+    default: break;  // v0's bytes, already there
+    }
+}
+
 namespace list_probe {
 
 // {c3827890-4024-474c-98cf-645b51dc4874}
@@ -1081,6 +1162,11 @@ struct Probe {
         unsigned bytes;
     };
     std::vector<LabelWrite> labels;
+    // Descriptor tables bound this time: the buffers their descriptors name are brought up to date on submit.
+    std::vector<std::uint32_t> tables;
+    bool rect = false;                 // topology 0x11 (RECTLIST) is set
+    void* pipeline = nullptr;          // the last SetPipelineState
+    D3D12_VERTEX_BUFFER_VIEW vb0{};    // the vertex buffer in slot 0
 };
 
 // The labels a submitted list wrote: on the console the GPU writes them as it reaches them; here the CPU writes them
@@ -1208,6 +1294,51 @@ void record(unsigned slot, const Probe* self, const std::uint64_t (&a)[8], const
 // RVAs 0x32130, 0x32520, 0xbfa70, 0x7270 and 0x2474cc0). Slots not listed are not forwarded yet: depth bounds (70,
 // float arguments in XMM registers), GPU label and timestamp writes (71, 72, 74), the barrier batch (146) and the
 // console-only states 52, 75, 126 and 142.
+// A RECTLIST draw from vertex buffer slot 0 as two triangles per rectangle (RectRing above). False when it cannot
+// be emulated (no layout, another slot, a count not a multiple of 3): the caller draws the triangles as given.
+bool draw_rects(Probe* self, ID3D12GraphicsCommandList* l, UINT count, UINT instances, UINT first, UINT first_instance) {
+    std::vector<D3D12_INPUT_ELEMENT_DESC> layout;
+    const D3D12_VERTEX_BUFFER_VIEW& vb = self->vb0;
+    if (!count || count % 3 || !vb.BufferLocation || !vb.StrideInBytes ||
+        !console_pipeline_layout(self->pipeline, layout))
+        return false;
+    for (const auto& e : layout)
+        if (e.InputSlot != 0 || e.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA) return false;
+    const UINT stride = vb.StrideInBytes;
+    if (std::uint64_t(first + count) * stride > vb.SizeInBytes) return false;
+    const auto* src = reinterpret_cast<const std::uint8_t*>(vb.BufferLocation) + std::uint64_t(first) * stride;
+    const UINT rects = count / 3;
+    std::uint8_t* cpu = nullptr;
+    std::uint64_t gpu = 0;
+    if (!rect_ring_alloc(l, std::uint64_t(rects) * 6 * stride, cpu, gpu)) return false;
+    for (UINT r = 0; r < rects; ++r) {
+        const std::uint8_t* v0 = src + (3 * r + 0) * stride;
+        const std::uint8_t* v1 = src + (3 * r + 1) * stride;
+        const std::uint8_t* v2 = src + (3 * r + 2) * stride;
+        std::uint8_t* o = cpu + std::uint64_t(r) * 6 * stride;
+        std::memcpy(o, v0, stride);
+        std::memcpy(o + stride, v1, stride);
+        std::memcpy(o + 2 * stride, v2, stride);
+        std::memcpy(o + 3 * stride, v0, stride);
+        std::memcpy(o + 4 * stride, v2, stride);
+        std::uint8_t* v3 = o + 5 * stride;
+        std::memcpy(v3, v0, stride);
+        for (const auto& e : layout) {
+            if (e.AlignedByteOffset >= stride) continue;
+            const UINT at = e.AlignedByteOffset;
+            rect_corner(e, v0 + at, v1 + at, v2 + at, v3 + at);
+        }
+    }
+    const D3D12_VERTEX_BUFFER_VIEW copy{gpu, rects * 6 * stride, stride};
+    l->IASetVertexBuffers(0, 1, &copy);
+    l->DrawInstanced(rects * 6, instances, 0, first_instance);
+    l->IASetVertexBuffers(0, 1, &vb);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true))
+        std::fprintf(stderr, "[rt] console list: RECTLIST draws are drawn as two triangles per rectangle\n");
+    return true;
+}
+
 std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                       std::uint64_t a4, std::uint64_t a5) {
     ID3D12GraphicsCommandList* l = self->real;
@@ -1224,13 +1355,20 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(a1);
         const HRESULT hr = l->Reset(allocator, reinterpret_cast<ID3D12PipelineState*>(a2));
         self->labels.clear();
+        self->tables.clear();
+        self->rect = false;
+        self->pipeline = nullptr;
+        self->vb0 = {};
         self->open = SUCCEEDED(hr);
         return hr_to_u64(hr);
     }
     }
     if (!self->open) return 0;
     switch (slot) {
-    case 12: l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4)); break;
+    case 12:
+        if (self->rect && draw_rects(self, l, UINT(a1), UINT(a2), UINT(a3), UINT(a4))) break;
+        l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4));
+        break;
     case 13: l->DrawIndexedInstanced(UINT(a1), UINT(a2), UINT(a3), INT(a4), UINT(a5)); break;
     case 20: {
         auto topology = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(a1);
@@ -1241,6 +1379,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
                              static_cast<unsigned long long>(a1));
             topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         }
+        self->rect = a1 == 0x11;
         l->IASetPrimitiveTopology(topology);
         break;
     }
@@ -1248,7 +1387,10 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 22: l->RSSetScissorRects(UINT(a1), reinterpret_cast<const D3D12_RECT*>(a2)); break;
     case 23: l->OMSetBlendFactor(reinterpret_cast<const FLOAT*>(a1)); break;
     case 24: l->OMSetStencilRef(UINT(a1)); break;
-    case 25: l->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(a1)); break;
+    case 25:
+        self->pipeline = reinterpret_cast<void*>(a1);
+        l->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(a1));
+        break;
     case 32: {
         ID3D12DescriptorHeap* heaps[2] = {};
         const auto* in = reinterpret_cast<const std::uint64_t*>(a2);
@@ -1258,7 +1400,10 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         break;
     }
     case 34: l->SetGraphicsRootSignature(reinterpret_cast<ID3D12RootSignature*>(a1)); break;
-    case 36: l->SetGraphicsRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2}); break;  // 32-bit on the console
+    case 36:  // 32-bit on the console
+        self->tables.push_back(std::uint32_t(a2));
+        l->SetGraphicsRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2});
+        break;
     case 40: l->SetGraphicsRoot32BitConstants(UINT(a1), UINT(a2), reinterpret_cast<const void*>(a3), UINT(a4)); break;
     case 44:  // a root descriptor's 64-bit VA
         d3d12::sync_title_mirror(a2, 64 * 1024);
@@ -1274,6 +1419,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
             const auto& v = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3)[i];
             d3d12::sync_title_mirror(v.BufferLocation, v.SizeInBytes);
         }
+        if (UINT(a1) == 0 && a2 && a3) self->vb0 = *reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3);
         l->IASetVertexBuffers(UINT(a1), UINT(a2), reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3));
         break;
     case 71: self->labels.push_back({a1, a2, 4}); break;  // (address, value): a 32-bit label
@@ -1449,6 +1595,8 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
     return hr;
 }
 
+void refresh_title_textures();
+
 template <ChildKind K, unsigned Slot>
 std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                                 std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7,
@@ -1490,6 +1638,26 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                                  : (K == ChildKind::queue && Slot == 16) ? kQueueSignal
                                  : (K == ChildKind::queue && Slot == 17) ? kQueueWait
                                                                          : Slot;
+        // Queue slot 31 (count, ?, base VA, pages): the retail title passes 1 and the page pool device slot 74
+        // registered (0xe09a00000, 99,776 pages). ASSUMPTION: it makes the pool's pages available to the GPU; they
+        // are mapped on the host already, so it succeeds without work.
+        // Allocator slot 9 (callback, context, 0, ?): the retail title hands its command allocators an allocation
+        // function (RVA 0x555df10: allocates size R9 at an alignment, frees the previous block and keeps the new one
+        // at context+0x12798), for the console runtime to take command memory from. Command lists here never record
+        // into title memory (the probe's inline-packet fields stay zero), so the callback is accepted and never called.
+        if constexpr (K == ChildKind::allocator && Slot == 9) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed))
+                std::fprintf(stderr, "[rt] d3d12_xs: allocator slot 9: allocation callback 0x%llx (context 0x%llx) "
+                             "accepted; command memory stays the layer's\n",
+                             static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2));
+            d3d12_trace::record(child_trace_name<K>(Slot), "ok");
+            return hr_to_u64(S_OK);
+        }
+        if constexpr (K == ChildKind::queue && Slot == 31) {
+            d3d12_trace::record(child_trace_name<K>(Slot), "ok");
+            return hr_to_u64(S_OK);
+        }
         if (Fwd >= self->slot_count) {
             bool expected = false;
             if (ChildStats<K>::beyond_warned[Slot].compare_exchange_strong(expected, true,
@@ -1515,6 +1683,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         std::uint64_t kept[64];
         if constexpr (K == ChildKind::queue && Fwd == 10) {
             if (const auto hook = g_before_execute.load(std::memory_order_acquire)) hook();  // placed heaps -> arena
+            refresh_title_textures();
             const auto count = static_cast<std::uint32_t>(a1);
             const auto* lists = reinterpret_cast<void* const*>(a2);
             if (lists && count) {
@@ -1524,6 +1693,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         ++probes;
                         const auto* probe = static_cast<const list_probe::Probe*>(lists[i]);
                         perform_writes(*const_cast<list_probe::Probe*>(probe));
+                        for (const std::uint32_t table : probe->tables) d3d12::sync_table_buffers(table, 16);
                         if (probe->real && !probe->open && n < std::size(kept))
                             kept[n++] = reinterpret_cast<std::uint64_t>(probe->real);
                     } else if (n < std::size(kept)) {
@@ -2143,6 +2313,39 @@ bool input_layout(const Desc& d, std::vector<D3D12_INPUT_ELEMENT_DESC>& out, std
 
 }  // namespace console_pipeline
 
+// The PC description each console pipeline was made from (slots 57 and 55), so slot 55 can derive others from it.
+struct SavedPipeline {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+    std::vector<std::string> names;
+
+    void fix() {  // the pointers into this object's own storage
+        for (std::size_t i = 0; i < elements.size(); ++i) elements[i].SemanticName = names[i].c_str();
+        desc.InputLayout = {elements.empty() ? nullptr : elements.data(), UINT(elements.size())};
+    }
+};
+std::mutex g_saved_pipelines_mutex;
+std::unordered_map<void*, std::shared_ptr<SavedPipeline>> g_saved_pipelines;
+
+void save_pipeline(void* pipeline, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                   const std::vector<D3D12_INPUT_ELEMENT_DESC>& elements, const std::vector<std::string>& names) {
+    auto saved = std::make_shared<SavedPipeline>();
+    saved->desc = desc;
+    saved->elements = elements;
+    saved->names = names;
+    saved->fix();
+    std::lock_guard lock(g_saved_pipelines_mutex);
+    g_saved_pipelines[pipeline] = std::move(saved);
+}
+
+bool console_pipeline_layout(void* pipeline, std::vector<D3D12_INPUT_ELEMENT_DESC>& out) {
+    std::lock_guard lock(g_saved_pipelines_mutex);
+    const auto it = g_saved_pipelines.find(pipeline);
+    if (it == g_saved_pipelines.end()) return false;
+    out = it->second->elements;
+    return true;
+}
+
 HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* raw, const IID* riid, void** out) {
     note_slot(57);
     using namespace console_pipeline;
@@ -2228,9 +2431,74 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
     rt::d3d12::t_formats_from_targets = true;
     const HRESULT hr = self->real->CreateGraphicsPipelineState(&pc, *riid, out);
     rt::d3d12::t_formats_from_targets = false;
+    if (SUCCEEDED(hr) && *out) save_pipeline(*out, pc, elements, names);
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
         std::fprintf(stderr, "[rt] d3d12_xs: slot 57 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
+    return hr;
+}
+
+// Console slot 55 (base pipeline, record count, records, riid, out): a pipeline derived from one slot 57 or 55 made
+// (the retail title's FUN_142479f40, call at RVA 0x247a5c8). Each record is 0x14c bytes, a u32 kind and a D3D12
+// structure from the title's state tables, read from their logged fields: kind 0 a D3D12_DEPTH_STENCIL_DESC (depth
+// off, ALWAYS, masks 0xff/0x00, KEEP/KEEP/KEEP/ALWAYS), kind 1 a D3D12_RASTERIZER_DESC (SOLID, BACK, CCW, depth clip),
+// kind 2 a D3D12_BLEND_DESC (enable, SRC_ALPHA, INV_SRC_ALPHA, ADD, ...). Kind 5 is not decoded yet: it is logged and
+// the base's state kept.
+HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32_t count, const std::uint8_t* records,
+                                      const IID* riid, void** out) {
+    note_slot(55);
+    if (!out || !riid) return E_POINTER;
+    *out = nullptr;
+    if (!base || (count && !records) || count > 8) return E_INVALIDARG;
+    std::shared_ptr<SavedPipeline> saved;
+    {
+        std::lock_guard lock(g_saved_pipelines_mutex);
+        if (const auto it = g_saved_pipelines.find(base); it != g_saved_pipelines.end()) saved = it->second;
+    }
+    if (!saved) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
+            std::fprintf(stderr, "[rt] d3d12_xs: slot 55 base %p is not a console pipeline; the base is returned\n", base);
+        return static_cast<IUnknown*>(base)->QueryInterface(*riid, out);
+    }
+    SavedPipeline derived = *saved;
+    derived.fix();
+    constexpr std::size_t kRecord = 0x14c;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint8_t* r = records + i * kRecord;
+        std::uint32_t kind;
+        std::memcpy(&kind, r, 4);
+        if (kind == 0) {
+            std::memcpy(&derived.desc.DepthStencilState, r + 4, sizeof(D3D12_DEPTH_STENCIL_DESC));
+            continue;
+        }
+        if (kind == 1) {
+            std::memcpy(&derived.desc.RasterizerState, r + 4, sizeof(D3D12_RASTERIZER_DESC));
+            continue;
+        }
+        if (kind == 2) {
+            static_assert(4 + sizeof(D3D12_BLEND_DESC) == kRecord);
+            std::memcpy(&derived.desc.BlendState, r + 4, sizeof(D3D12_BLEND_DESC));
+            continue;
+        }
+        static std::atomic<int> logged[8]{};
+        if (kind < 8 && logged[kind].fetch_add(1, std::memory_order_relaxed) < 3) {
+            std::fprintf(stderr, "[rt] d3d12_xs: slot 55 record kind %u kept as the base's:", kind);
+            for (int w = 1; w < 24; ++w) {
+                std::uint32_t v;
+                std::memcpy(&v, r + 4 * w, 4);
+                std::fprintf(stderr, " %08x", v);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+    rt::d3d12::t_formats_from_targets = true;
+    const HRESULT hr = self->real->CreateGraphicsPipelineState(&derived.desc, *riid, out);
+    rt::d3d12::t_formats_from_targets = false;
+    if (SUCCEEDED(hr) && *out) save_pipeline(*out, derived.desc, derived.elements, derived.names);
+    static std::atomic<int> failures{0};
+    if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
+        std::fprintf(stderr, "[rt] d3d12_xs: slot 55 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
     return hr;
 }
 
@@ -2308,6 +2576,115 @@ std::uint32_t buffer_view_element_size(const D3D12_SHADER_RESOURCE_VIEW_DESC& v)
     }
 }
 
+// Textures the title lays out itself in its own memory (through xg_xs, linear) and views with device slot 70. Each is
+// a CPU-writable layer texture filled from the title's bytes, again whenever they change by the next submit.
+struct TitleTexture {
+    std::uint64_t va;
+    std::uint64_t size;
+    D3D12_RESOURCE_DESC desc;
+    ID3D12Resource* resource;
+    std::uint64_t hash;
+};
+std::mutex g_title_textures_mutex;
+std::vector<TitleTexture> g_title_textures;
+
+std::uint64_t title_bytes_hash(std::uint64_t va, std::uint64_t size) {
+    const auto* w = reinterpret_cast<const std::uint64_t*>(va);
+    std::uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (std::uint64_t i = 0; i < size / 8; ++i) h = (h ^ w[i]) * 0x100000001b3ull + (h >> 29);
+    return h;
+}
+
+unsigned subresource_count(const D3D12_RESOURCE_DESC& d) {
+    const unsigned slices = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : std::max<unsigned>(d.DepthOrArraySize, 1);
+    return std::max<unsigned>(d.MipLevels, 1) * slices;
+}
+
+void upload_title_texture(const TitleTexture& t) {
+    for (unsigned sub = 0; sub < subresource_count(t.desc); ++sub) {
+        std::uint64_t offset = 0, total = 0;
+        std::uint32_t row = 0, slice = 0;
+        if (!rt::xg::linear_subresource(t.desc, sub, offset, row, slice, total) || offset >= t.size) break;
+        t.resource->WriteToSubresource(sub, nullptr, reinterpret_cast<const void*>(t.va + offset), row, slice);
+    }
+}
+
+// Called before every ExecuteCommandLists: textures under 16 MiB whose bytes changed are filled again.
+void refresh_title_textures() {
+    std::lock_guard lock(g_title_textures_mutex);
+    for (TitleTexture& t : g_title_textures) {
+        if (t.size > (16u << 20)) continue;
+        const std::uint64_t h = title_bytes_hash(t.va, t.size);
+        if (h == t.hash) continue;
+        t.hash = h;
+        upload_title_texture(t);
+    }
+}
+
+// A slot-133 texture: kept (a reference) and filled like a slot-70 one.
+void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc, ID3D12Resource* resource) {
+    D3D12_RESOURCE_DESC desc = title_desc;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    std::uint64_t offset = 0, size = 0;
+    std::uint32_t row = 0, slice = 0;
+    if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        va + size > reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize)
+        return;
+    resource->AddRef();
+    TitleTexture t{va, size, desc, resource, title_bytes_hash(va, size)};
+    upload_title_texture(t);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
+        std::fprintf(stderr, "[rt] d3d12_xs: slot 133 texture at 0x%llx: %llux%u format %u mips %u, filled from the title\n",
+                     static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
+                     static_cast<unsigned>(desc.Format), desc.MipLevels);
+    std::lock_guard lock(g_title_textures_mutex);
+    g_title_textures.push_back(t);
+}
+
+bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title_desc,
+                             const D3D12_SHADER_RESOURCE_VIEW_DESC& srv, std::uint64_t va, std::uint64_t handle) {
+    D3D12_RESOURCE_DESC desc = title_desc;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Alignment = 0;
+    desc.Flags = D3D12_RESOURCE_FLAGS(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    std::uint64_t offset = 0, size = 0;
+    std::uint32_t row = 0, slice = 0;
+    if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        va + size > reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize)
+        return false;
+    std::lock_guard lock(g_title_textures_mutex);
+    ID3D12Resource* resource = nullptr;
+    for (const TitleTexture& t : g_title_textures)
+        if (t.va == va && t.desc.Width == desc.Width && t.desc.Height == desc.Height && t.desc.Format == desc.Format &&
+            t.desc.MipLevels == desc.MipLevels && t.desc.DepthOrArraySize == desc.DepthOrArraySize)
+            resource = t.resource;
+    if (!resource) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+        heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+        heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        const HRESULT hr = self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                               D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                               IID_PPV_ARGS(&resource));
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
+            std::fprintf(stderr, "[rt] d3d12_xs: slot 70 texture at 0x%llx: %llux%u format %u mips %u -> 0x%08lx\n",
+                         static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
+                         static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned long>(hr));
+        if (FAILED(hr)) return false;
+        TitleTexture t{va, size, desc, resource, title_bytes_hash(va, size)};
+        upload_title_texture(t);
+        g_title_textures.push_back(t);
+    }
+    self->real->CreateShaderResourceView(resource, &srv, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
+    return true;
+}
+
 // Device slot 70: a shader-resource view of a buffer named by address, with no resource object (measured: the retail
 // executable's wrapper at RVA 0x4ecc800, called from 0x5bdba67 and five other sites, passes RCX = a buffer
 // D3D12_RESOURCE_DESC {BUFFER, width = stride * count}, RDX = a 0x40-byte view description that is a
@@ -2325,6 +2702,9 @@ void proxy_buffer_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC* 
     std::memcpy(&va, view + 0x28, sizeof(va));
     static std::atomic<unsigned> logged{0};
     const bool log = logged.fetch_add(1, std::memory_order_relaxed) < 12;
+    if (srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER && resource_desc && va &&
+        texture_view_at_address(self, *resource_desc, srv, va, handle))
+        return;
     PlacedRange range{};
     const std::uint32_t element = buffer_view_element_size(srv);
     if (srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && va && find_placed_range(va, range) && element &&
@@ -2609,6 +2989,13 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
                          static_cast<unsigned>(pc_desc.Format), pc_desc.SampleDesc.Count,
                          static_cast<unsigned>(xbox_desc->Layout), xbox_flags);
     }
+    // A texture the GPU only reads is filled from the title's bytes now and whenever they change (TitleTexture):
+    // movie frames, streamed textures and glyph atlases the title writes itself.
+    constexpr std::uint32_t kGpuWritten = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (SUCCEEDED(hr) && *out && pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        !(static_cast<std::uint32_t>(pc_desc.Flags) & kGpuWritten))
+        track_title_texture(reinterpret_cast<std::uint64_t>(va), pc_desc, static_cast<ID3D12Resource*>(*out));
     // Slot 70 makes buffer views from addresses in this range (proxy_buffer_view_at_address).
     if (SUCCEEDED(hr) && *out && pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         auto* const resource = static_cast<ID3D12Resource*>(*out);  // riid is IID_ID3D12Resource
@@ -2855,6 +3242,10 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             reinterpret_cast<const D3D12_RESOURCE_DESC*>(a3), static_cast<std::uint32_t>(a4),
             reinterpret_cast<const D3D12_CLEAR_VALUE*>(a5), a6, static_cast<std::uint32_t>(a7),
             reinterpret_cast<const DXGI_FORMAT*>(a8), reinterpret_cast<const IID*>(a9), reinterpret_cast<void**>(a10)));
+    } else if constexpr (Slot == 55) {
+        return hr_to_u64(proxy_create_derived_pipeline(self, reinterpret_cast<void*>(a1), static_cast<std::uint32_t>(a2),
+                                                       reinterpret_cast<const std::uint8_t*>(a3),
+                                                       reinterpret_cast<const IID*>(a4), reinterpret_cast<void**>(a5)));
     } else if constexpr (Slot == 57) {
         return hr_to_u64(proxy_create_console_graphics_pipeline(self, reinterpret_cast<const void*>(a1),
                                                                 reinterpret_cast<const IID*>(a2),

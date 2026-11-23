@@ -317,6 +317,27 @@ HRESULT __stdcall XGSuggestSwizzleMode(const D3D12_RESOURCE_DESC* /*desc*/, std:
 
 }  // namespace
 
+namespace rt::xg {
+
+// Where subresource `sub` of a texture described by `desc` lies in the layout the texture computer reports: the
+// title writes its texels there, so device slot 70 reads them from there.
+bool linear_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std::uint64_t& offset,
+                        std::uint32_t& row_pitch, std::uint32_t& slice_pitch, std::uint64_t& total) {
+    Computer c{};
+    c.desc = desc;
+    build_layout(c);
+    const std::uint32_t mips = c.layout.mip_levels;
+    if (!mips || sub >= mips * c.array_slices) return false;
+    const MipRecord& r = c.layout.plane[0].mip[sub % mips];
+    offset = r.offset_bytes + std::uint64_t{sub / mips} * r.slice2d_size_bytes;
+    row_pitch = r.pitch_bytes;
+    slice_pitch = static_cast<std::uint32_t>(r.slice2d_size_bytes);
+    total = c.layout.size_bytes;
+    return true;
+}
+
+}  // namespace rt::xg
+
 SHIM_TABLE(xg_xs,
     {"xg_xs.dll", "XGCreateTextureComputer", reinterpret_cast<void*>(&XGCreateTextureComputer)},
     {"xg_xs.dll", "XGSuggestSwizzleMode", reinterpret_cast<void*>(&XGSuggestSwizzleMode)},
