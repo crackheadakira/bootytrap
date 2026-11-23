@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "dstorage_xs_abi.h"
+#include "zlib.h"
 #include "shims.h"
 
 using namespace dsx;
@@ -763,6 +764,44 @@ private:
         }
     }
 
+    // A request with ZlibDecompress alone: SourceSize compressed bytes (RFC 1950) inflate to exactly DestinationSize.
+    HRESULT execute_zlib_request(const Entry& e) {
+        const DSTORAGE_REQUEST& r = e.request;
+        if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
+        if (r.DestinationSize > kMax4kPageDestinationSize || r.SourceSize > kMaxRequestBytes)
+            return E_DSTORAGE_REQUEST_TOO_LARGE;
+        if (!r.Destination) return E_INVALIDARG;
+        if (r.DestinationSize == 0) return S_OK;
+        const bool memory = desc_.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY;
+        std::vector<uint8_t> packed(r.SourceSize);
+        if (memory) {
+            if (!r.Source) return E_INVALIDARG;
+            if (!guarded_move(packed.data(), r.Source, packed.size())) return E_DSTORAGE_ACCESS_VIOLATION;
+        } else {
+            if (!r.File) return E_INVALIDARG;
+            if (!e.file_counted) return E_DSTORAGE_FILE_NOT_OPEN;
+            if (const HRESULT hr = read_file_range(e.file->handle(), r.FileOffset, packed.data(), r.SourceSize);
+                FAILED(hr))
+                return hr;
+        }
+        std::vector<uint8_t> plain(r.DestinationSize);
+        z_stream z{};
+        if (inflateInit(&z) != Z_OK) return E_OUTOFMEMORY;
+        z.next_in = packed.data();
+        z.avail_in = static_cast<uInt>(packed.size());
+        z.next_out = plain.data();
+        z.avail_out = static_cast<uInt>(plain.size());
+        const int result = inflate(&z, Z_FINISH);
+        const uLong produced = z.total_out;
+        inflateEnd(&z);
+        if (result != Z_STREAM_END || produced != r.DestinationSize) {
+            log_once("zlib-error", "a zlib request did not inflate to its destination size (E_FAIL)");
+            return E_FAIL;
+        }
+        log_once("zlib", "zlib requests are inflated on the CPU");
+        return guarded_move(r.Destination, plain.data(), plain.size()) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
+    }
+
     HRESULT execute_request(const Entry& e) {
         const DSTORAGE_REQUEST& r = e.request;
         const uint64_t o = r.Options.AsUINT64;
@@ -770,6 +809,9 @@ private:
         if (options::source_type(o) != desc_.SourceType) return E_DSTORAGE_INVALID_SOURCE_TYPE;
         if (options::bcpack(o) > DSTORAGE_BCPACK_MODE_BC7) return E_DSTORAGE_INVALID_BCPACK_MODE;
         if (options::swizzle(o) > DSTORAGE_SWIZZLE_MODE_4K_12K_4K_12K) return E_DSTORAGE_INVALID_SWIZZLE_MODE;
+        if (options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0 &&
+            !(o & (options::kDestinationPages | options::kSourcePages)))
+            return execute_zlib_request(e);
         if (options::zlib(o) || options::bcpack(o) != 0 || options::swizzle(o) != 0) {
             log_once("decompress", "zlib, BCPack and swizzle requests are not implemented yet (E_NOTIMPL)");
             return E_NOTIMPL;

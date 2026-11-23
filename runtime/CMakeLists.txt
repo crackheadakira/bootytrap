@@ -124,6 +124,27 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   # __try. MSVC always catches it; clang-cl only with asynchronous exceptions (as for tiny_dll below). A source file
   # property, so gta6rt and dstorage_test both get it.
   set_source_files_properties(shims/dstorage.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:Clang>:/EHa>")
+  # zlib's inflate for DirectStorage requests with ZlibDecompress (RFC 1950). Only the decoder's sources are built, and
+  # SOURCE_SUBDIR keeps zlib's own CMakeLists out of the build.
+  enable_language(C)
+  include(FetchContent)
+  FetchContent_Declare(leonida_zlib
+    URL https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz
+    URL_HASH SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR no-cmake)
+  FetchContent_MakeAvailable(leonida_zlib)
+  add_library(gta6rt_zlib STATIC
+    ${leonida_zlib_SOURCE_DIR}/adler32.c
+    ${leonida_zlib_SOURCE_DIR}/crc32.c
+    ${leonida_zlib_SOURCE_DIR}/inffast.c
+    ${leonida_zlib_SOURCE_DIR}/inflate.c
+    ${leonida_zlib_SOURCE_DIR}/inftrees.c
+    ${leonida_zlib_SOURCE_DIR}/zutil.c)
+  target_include_directories(gta6rt_zlib PUBLIC ${leonida_zlib_SOURCE_DIR})
+  target_compile_definitions(gta6rt_zlib PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
+  target_link_libraries(gta6rt PRIVATE gta6rt_zlib)
+
   add_dependencies(gta6rt gta6rt_tls_host)
   target_compile_definitions(gta6rt PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
   target_compile_options(gta6rt PRIVATE /W4 /permissive- /utf-8)
@@ -251,6 +272,7 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
     shims/registry.cpp
   )
   target_include_directories(dstorage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_link_libraries(dstorage_test PRIVATE gta6rt_zlib)
   target_compile_definitions(dstorage_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(dstorage_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(dstorage_test PRIVATE /OPT:NOREF)
