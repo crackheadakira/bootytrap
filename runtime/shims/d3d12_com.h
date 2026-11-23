@@ -373,6 +373,9 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
 
 // Copies [va, va + size) of a mirrored title-placed buffer from the title's pages into the memory the GPU reads.
 void sync_title_mirror(std::uint64_t va, std::uint64_t size);
+// Set while device slot 57 creates a console pipeline: the graphics pipeline made on this thread takes its attachment
+// formats from the targets each draw binds (leonida::GraphicsPipeline::formats_from_targets).
+extern thread_local bool t_formats_from_targets;
 
 // Where each root parameter's arguments go in the 32 user-data dwords the translated shaders read (docs section
 // 3.5). Built when a Vulkan device creates the root signature. A signature can be bound at either bind point, so it

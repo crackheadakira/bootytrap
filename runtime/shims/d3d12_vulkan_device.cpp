@@ -73,6 +73,8 @@ std::shared_mutex g_mirrors_mutex;
 std::vector<TitleMirror> g_mirrors;
 }  // namespace
 
+thread_local bool t_formats_from_targets = false;
+
 void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint8_t* title, std::uint8_t* mirror) {
     std::unique_lock lock(g_mirrors_mutex);
     g_mirrors.push_back({va, size, title, mirror});
@@ -3337,6 +3339,8 @@ public:
         if (module_) vk.vkDestroyShaderModule(dev, module_, nullptr);
         if (graphics_.pipeline) vk.vkDestroyPipeline(dev, graphics_.pipeline, nullptr);
         for (const auto& [unbound, built] : variants_) vk.vkDestroyPipeline(dev, built, nullptr);
+        for (const auto& [formats, built] : format_variants_)
+            if (built) vk.vkDestroyPipeline(dev, built, nullptr);
         if (graphics_.layout) vk.vkDestroyPipelineLayout(dev, graphics_.layout, nullptr);
         for (VkShaderModule module : modules_) vk.vkDestroyShaderModule(dev, module, nullptr);
         if (code_bytes_) device_.arena_release(code_base_, code_bytes_, DeviceState::arena_shader);
@@ -3956,6 +3960,11 @@ public:
         graphics_.pipeline = build(0);
         if (!graphics_.pipeline) return E_FAIL;
         graphics_.variant = [this](std::uint32_t unbound) { return variant(unbound); };
+        if (t_formats_from_targets) {
+            graphics_.formats_from_targets = true;
+            graphics_.format_variant = [this](const std::vector<VkFormat>& colors, VkFormat depth,
+                                              VkImageAspectFlags aspects) { return format_variant(colors, depth, aspects); };
+        }
 
         if (code_stage) {
             VkDeviceSize offset = 0;
@@ -4104,6 +4113,16 @@ private:
 
     // The graphics pipeline with the formats of the `unbound` slots (leonida::GraphicsPipeline::variant) undefined.
     VkPipeline build(std::uint32_t unbound) const {
+        std::vector<VkFormat> colors = graphics_.color_formats;
+        for (std::size_t slot = 0; slot < colors.size(); ++slot)
+            if (unbound & (1u << slot)) colors[slot] = VK_FORMAT_UNDEFINED;
+        const bool depth_bound = !(unbound & leonida::GraphicsPipeline::unbound_depth);
+        return build_formats(colors, depth_bound ? graphics_.depth_format : VK_FORMAT_UNDEFINED,
+                             depth_bound ? graphics_.depth_aspects : 0);
+    }
+
+    VkPipeline build_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
+                             VkImageAspectFlags depth_aspects) const {
         // The stride state is last: a pipeline without vertex bindings (a full-screen pass that builds its vertices
         // from SV_VertexID) leaves it out, since no vkCmdBindVertexBuffers2 would ever set it
         // (VUID-vkCmdDraw-pStrides-04913).
@@ -4113,17 +4132,11 @@ private:
             VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
             VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
         const Recipe& r = recipe_;
-        std::vector<VkFormat> colors = graphics_.color_formats;
-        for (std::size_t slot = 0; slot < colors.size(); ++slot)
-            if (unbound & (1u << slot)) colors[slot] = VK_FORMAT_UNDEFINED;
-        const bool depth_bound = !(unbound & leonida::GraphicsPipeline::unbound_depth);
         VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         rendering.colorAttachmentCount = std::uint32_t(colors.size());
         rendering.pColorAttachmentFormats = colors.data();
-        if (depth_bound && (graphics_.depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT))
-            rendering.depthAttachmentFormat = graphics_.depth_format;
-        if (depth_bound && (graphics_.depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT))
-            rendering.stencilAttachmentFormat = graphics_.depth_format;
+        if (depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) rendering.depthAttachmentFormat = depth_format;
+        if (depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) rendering.stencilAttachmentFormat = depth_format;
 
         VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineVertexInputDivisorStateCreateInfoEXT divisor_state{
@@ -4187,6 +4200,19 @@ private:
         return pipeline;
     }
 
+    // A console pipeline's pipeline for the formats a draw binds (leonida::GraphicsPipeline::format_variant).
+    VkPipeline format_variant(const std::vector<VkFormat>& colors, VkFormat depth, VkImageAspectFlags aspects) {
+        std::vector<std::uint32_t> key(colors.begin(), colors.end());
+        key.push_back(std::uint32_t(depth));
+        key.push_back(std::uint32_t(aspects));
+        std::lock_guard lock(variants_mutex_);
+        if (const auto it = format_variants_.find(key); it != format_variants_.end()) return it->second;
+        const VkPipeline pipeline = build_formats(colors, depth, aspects);
+        if (!pipeline) log_once("a console pipeline could not be built for the bound formats; colour 0", int(colors.empty() ? 0 : colors[0]));
+        format_variants_.emplace(std::move(key), pipeline);
+        return pipeline;
+    }
+
     // Built on first use and kept until the PSO is released (replay may call this from any queue).
     VkPipeline variant(std::uint32_t unbound) {
         std::lock_guard lock(variants_mutex_);
@@ -4206,6 +4232,7 @@ private:
     Recipe recipe_;
     std::mutex variants_mutex_;
     std::map<std::uint32_t, VkPipeline> variants_;
+    std::map<std::vector<std::uint32_t>, VkPipeline> format_variants_;
     VkShaderModule module_ = VK_NULL_HANDLE;
     std::vector<VkShaderModule> modules_;
     VkDeviceSize code_base_ = 0;

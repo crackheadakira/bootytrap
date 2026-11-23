@@ -41,6 +41,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <intrin.h>
 #include <iterator>
 #include <new>
@@ -2008,6 +2010,230 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
     return hr;
 }
 
+// The Xbox slot 57 creates a graphics pipeline from the console's own description, which the game builds for every
+// pipeline it draws with (FUN_1424774c0, call at RVA 0x247757e). Thirteen qwords, pointer/size pairs after the root
+// signature:
+//   +0x00 root signature (this layer's)
+//   +0x08/+0x10 register state, 0x17c + 8 * k bytes (k = PS inputs over two)
+//   +0x18/+0x20 input layout: element count at +0x4c, then per element {u32 name length, name, u32 semantic index,
+//               u32 DXGI format, u32 slot, u32 offset, u32 class, u32 step rate}
+//   +0x28/+0x30 PS code at its GPU address, +0x38/+0x40 its records
+//   +0x48/+0x50 VS code, +0x58/+0x60 its records
+// The programs are the console's own compiles; their first 24 bytes (two VOP3 words with literals) are the shader's
+// 128-bit hash, which the FSSM blob the translator read starts with too (tools/fssm_program_keys.py). So each stage
+// becomes that FSSM blob and the state becomes a PC description. The state holds no attachment formats (the console
+// takes them from the bound views), so the pipeline takes the formats of the targets each draw binds.
+namespace console_pipeline {
+
+struct Desc {
+    ID3D12RootSignature* root_signature;
+    const std::uint8_t* state;
+    std::uint64_t state_size;
+    const std::uint8_t* layout;
+    std::uint64_t layout_size;
+    const std::uint8_t* ps;
+    std::uint64_t ps_size;
+    const void* ps_records;
+    std::uint64_t ps_records_size;
+    const std::uint8_t* vs;
+    std::uint64_t vs_size;
+    const void* vs_records;
+    std::uint64_t vs_records_size;
+};
+
+std::filesystem::path fssm_directory() {
+    if (const char* dir = std::getenv("LEONIDA_FSSM")) return dir;
+    if (const char* shaders = std::getenv("LEONIDA_SHADERS"))
+        return std::filesystem::path(shaders).parent_path() / "dxbc" / "fssm";
+    return {};
+}
+
+// The FSSM blob whose program starts with the same 24 bytes as `code`, or null. Blobs stay loaded: pipelines keep
+// pointers into them through the layer's recipe.
+const std::vector<std::uint8_t>* fssm_for(const std::uint8_t* code, std::uint64_t size) {
+    static std::mutex mutex;
+    static bool loaded = false;
+    static std::unordered_map<std::string, std::string> names;
+    static std::unordered_map<std::string, std::unique_ptr<std::vector<std::uint8_t>>> blobs;
+    if (!code || size < 24) return nullptr;
+    std::lock_guard lock(mutex);
+    const std::filesystem::path dir = fssm_directory();
+    if (!loaded) {
+        loaded = true;
+        std::ifstream table(dir / "program_keys.tsv");
+        std::string line;
+        while (std::getline(table, line))
+            if (const auto tab = line.find('\t'); tab == 48) names.emplace(line.substr(0, 48), line.substr(49));
+        std::fprintf(stderr, "[rt] d3d12_xs: slot 57 program keys: %zu from %s\n", names.size(),
+                     (dir / "program_keys.tsv").string().c_str());
+    }
+    char key[49];
+    for (int i = 0; i < 24; ++i) std::snprintf(key + 2 * i, 3, "%02x", code[i]);
+    const auto name = names.find(key);
+    if (name == names.end()) return nullptr;
+    auto& blob = blobs[name->second];
+    if (!blob) {
+        std::ifstream file(dir / (name->second + ".fssm"), std::ios::binary);
+        blob = std::make_unique<std::vector<std::uint8_t>>(std::istreambuf_iterator<char>(file),
+                                                           std::istreambuf_iterator<char>());
+    }
+    return blob->empty() ? nullptr : blob.get();
+}
+
+std::uint32_t reg(const Desc& d, std::size_t offset) {
+    std::uint32_t v = 0;
+    if (offset + 4 <= d.state_size) std::memcpy(&v, d.state + offset, 4);
+    return v;
+}
+
+D3D12_BLEND blend_factor(std::uint32_t amd) {
+    static constexpr D3D12_BLEND table[] = {
+        D3D12_BLEND_ZERO,           D3D12_BLEND_ONE,           D3D12_BLEND_SRC_COLOR,     D3D12_BLEND_INV_SRC_COLOR,
+        D3D12_BLEND_SRC_ALPHA,      D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_DEST_ALPHA,    D3D12_BLEND_INV_DEST_ALPHA,
+        D3D12_BLEND_DEST_COLOR,     D3D12_BLEND_INV_DEST_COLOR, D3D12_BLEND_SRC_ALPHA_SAT, D3D12_BLEND_ONE,
+        D3D12_BLEND_ONE,            D3D12_BLEND_BLEND_FACTOR,  D3D12_BLEND_INV_BLEND_FACTOR, D3D12_BLEND_SRC1_COLOR,
+        D3D12_BLEND_INV_SRC1_COLOR, D3D12_BLEND_SRC1_ALPHA,    D3D12_BLEND_INV_SRC1_ALPHA, D3D12_BLEND_ALPHA_FACTOR,
+        D3D12_BLEND_INV_ALPHA_FACTOR};
+    return amd < std::size(table) ? table[amd] : D3D12_BLEND_ONE;
+}
+
+D3D12_BLEND_OP blend_op(std::uint32_t amd) {
+    static constexpr D3D12_BLEND_OP table[] = {D3D12_BLEND_OP_ADD, D3D12_BLEND_OP_SUBTRACT, D3D12_BLEND_OP_MIN,
+                                               D3D12_BLEND_OP_MAX, D3D12_BLEND_OP_REV_SUBTRACT};
+    return amd < std::size(table) ? table[amd] : D3D12_BLEND_OP_ADD;
+}
+
+D3D12_STENCIL_OP stencil_op(std::uint32_t amd) {
+    switch (amd) {
+    case 1: return D3D12_STENCIL_OP_ZERO;
+    case 3: case 4: return D3D12_STENCIL_OP_REPLACE;
+    case 5: return D3D12_STENCIL_OP_INCR_SAT;
+    case 6: return D3D12_STENCIL_OP_DECR_SAT;
+    case 7: return D3D12_STENCIL_OP_INVERT;
+    case 8: return D3D12_STENCIL_OP_INCR;
+    case 9: return D3D12_STENCIL_OP_DECR;
+    default: return D3D12_STENCIL_OP_KEEP;
+    }
+}
+
+// The serialized input layout, or false when it does not parse. Names point into `names`.
+bool input_layout(const Desc& d, std::vector<D3D12_INPUT_ELEMENT_DESC>& out, std::vector<std::string>& names) {
+    if (!d.layout || d.layout_size < 0x50) return d.layout_size == 0;
+    std::uint32_t count;
+    std::memcpy(&count, d.layout + 0x4c, 4);
+    std::size_t at = 0x50;
+    const auto u32 = [&](std::uint32_t& v) {
+        if (at + 4 > d.layout_size) return false;
+        std::memcpy(&v, d.layout + at, 4);
+        at += 4;
+        return true;
+    };
+    names.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::uint32_t length, index, format, slot, offset, klass, step;
+        if (!u32(length) || !length || at + length > d.layout_size) return false;
+        names.emplace_back(reinterpret_cast<const char*>(d.layout + at), length - 1);
+        at += length;
+        if (!u32(index) || !u32(format) || !u32(slot) || !u32(offset) || !u32(klass) || !u32(step)) return false;
+        out.push_back({nullptr, index, DXGI_FORMAT(format), slot, offset, D3D12_INPUT_CLASSIFICATION(klass), step});
+    }
+    for (std::size_t i = 0; i < out.size(); ++i) out[i].SemanticName = names[i].c_str();
+    return true;
+}
+
+}  // namespace console_pipeline
+
+HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* raw, const IID* riid, void** out) {
+    note_slot(57);
+    using namespace console_pipeline;
+    if (!out || !riid) return E_POINTER;
+    *out = nullptr;
+    if (!raw) return E_INVALIDARG;
+    const Desc& d = *static_cast<const Desc*>(raw);
+    static std::atomic<int> logged{0};
+    const auto refuse = [&](const char* why) {
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+            std::fprintf(stderr, "[rt] d3d12_xs: slot 57 refused: %s\n", why);
+        return E_INVALIDARG;
+    };
+    if (d.state_size < 0x17c || d.state_size > 0x1000) return refuse("register state size");
+    const std::vector<std::uint8_t>* vs = fssm_for(d.vs, d.vs_size);
+    const std::vector<std::uint8_t>* ps = fssm_for(d.ps, d.ps_size);
+    if (!vs) return refuse("no FSSM blob for the VS");
+    if (d.ps && !ps) return refuse("no FSSM blob for the PS");
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pc{};
+    pc.pRootSignature = d.root_signature;
+    pc.VS = {vs->data(), vs->size()};
+    if (ps) pc.PS = {ps->data(), ps->size()};
+    std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+    std::vector<std::string> names;
+    if (!input_layout(d, elements, names)) return refuse("input layout");
+    pc.InputLayout = {elements.data(), UINT(elements.size())};
+
+    // CB_TARGET_MASK: four bits per target; the highest target written sets the count.
+    const std::uint32_t target_mask = reg(d, 0x78);
+    UINT targets = 0;
+    for (UINT i = 0; i < 8; ++i)
+        if (target_mask >> (4 * i) & 0xf) targets = i + 1;
+    pc.NumRenderTargets = targets;
+    for (UINT i = 0; i < targets; ++i) pc.RTVFormats[i] = DXGI_FORMAT_R8G8B8A8_UNORM;  // placeholder, see above
+    pc.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;                                   // placeholder too
+
+    pc.BlendState.IndependentBlendEnable = TRUE;
+    for (UINT i = 0; i < 8; ++i) {
+        const std::uint32_t c = reg(d, 0xd0 + 4 * i);  // CB_BLENDi_CONTROL
+        auto& rt = pc.BlendState.RenderTarget[i];
+        rt.BlendEnable = (c >> 30 & 1) != 0;
+        rt.SrcBlend = blend_factor(c & 0x1f);
+        rt.BlendOp = blend_op(c >> 5 & 7);
+        rt.DestBlend = blend_factor(c >> 8 & 0x1f);
+        const bool separate = (c >> 29 & 1) != 0;
+        rt.SrcBlendAlpha = separate ? blend_factor(c >> 16 & 0x1f) : rt.SrcBlend;
+        rt.BlendOpAlpha = separate ? blend_op(c >> 21 & 7) : rt.BlendOp;
+        rt.DestBlendAlpha = separate ? blend_factor(c >> 24 & 0x1f) : rt.DestBlend;
+        rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+        rt.RenderTargetWriteMask = UINT8(target_mask >> (4 * i) & 0xf);
+    }
+    pc.SampleMask = reg(d, 0xf0);
+
+    const std::uint32_t mode = reg(d, 0xa0);  // PA_SU_SC_MODE_CNTL
+    pc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pc.RasterizerState.CullMode = (mode & 2) ? D3D12_CULL_MODE_BACK : (mode & 1) ? D3D12_CULL_MODE_FRONT
+                                                                                 : D3D12_CULL_MODE_NONE;
+    pc.RasterizerState.FrontCounterClockwise = (mode & 4) ? FALSE : TRUE;
+    pc.RasterizerState.DepthClipEnable = TRUE;
+
+    const std::uint32_t depth = reg(d, 0xb8);    // DB_DEPTH_CONTROL
+    const std::uint32_t stencil = reg(d, 0xbc);  // DB_STENCIL_CONTROL
+    const std::uint32_t masks = reg(d, 0xc0);    // DB_STENCILREFMASK
+    auto& ds = pc.DepthStencilState;
+    ds.DepthEnable = (depth >> 1 & 1) != 0;
+    ds.DepthWriteMask = (depth >> 2 & 1) ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+    ds.DepthFunc = D3D12_COMPARISON_FUNC((depth >> 4 & 7) + 1);
+    ds.StencilEnable = (depth & 1) != 0;
+    ds.StencilReadMask = UINT8(masks >> 8);
+    ds.StencilWriteMask = UINT8(masks >> 16);
+    ds.FrontFace = {stencil_op(stencil & 0xf), stencil_op(stencil >> 8 & 0xf), stencil_op(stencil >> 4 & 0xf),
+                    D3D12_COMPARISON_FUNC((depth >> 8 & 7) + 1)};
+    ds.BackFace = (depth >> 7 & 1)
+                      ? D3D12_DEPTH_STENCILOP_DESC{stencil_op(stencil >> 12 & 0xf), stencil_op(stencil >> 20 & 0xf),
+                                                   stencil_op(stencil >> 16 & 0xf),
+                                                   D3D12_COMPARISON_FUNC((depth >> 20 & 7) + 1)}
+                      : ds.FrontFace;
+
+    pc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pc.SampleDesc = {1, 0};
+
+    rt::d3d12::t_formats_from_targets = true;
+    const HRESULT hr = self->real->CreateGraphicsPipelineState(&pc, *riid, out);
+    rt::d3d12::t_formats_from_targets = false;
+    static std::atomic<int> failures{0};
+    if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
+        std::fprintf(stderr, "[rt] d3d12_xs: slot 57 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
+    return hr;
+}
+
 HRESULT proxy_create_resource(DeviceProxy* self, const D3D12_HEAP_PROPERTIES* heap_properties,
                               D3D12_HEAP_FLAGS heap_flags, const D3D12_RESOURCE_DESC* xbox_desc,
                               D3D12_RESOURCE_STATES initial_state, const D3D12_CLEAR_VALUE* clear_value,
@@ -2629,6 +2855,10 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             reinterpret_cast<const D3D12_RESOURCE_DESC*>(a3), static_cast<std::uint32_t>(a4),
             reinterpret_cast<const D3D12_CLEAR_VALUE*>(a5), a6, static_cast<std::uint32_t>(a7),
             reinterpret_cast<const DXGI_FORMAT*>(a8), reinterpret_cast<const IID*>(a9), reinterpret_cast<void**>(a10)));
+    } else if constexpr (Slot == 57) {
+        return hr_to_u64(proxy_create_console_graphics_pipeline(self, reinterpret_cast<const void*>(a1),
+                                                                reinterpret_cast<const IID*>(a2),
+                                                                reinterpret_cast<void**>(a3)));
     } else if constexpr (Slot == 86) {
         // Console slot 86 is CreatePipelineState(stream desc, riid, out): the retail title's graphics pipeline compile
         // (RVA 0x2479a7f) passes a {size, pointer} stream. Forwarded to PC slot 86 it reached an unrelated method and
