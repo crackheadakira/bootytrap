@@ -373,6 +373,9 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
 
 // Copies [va, va + size) of a mirrored title-placed buffer from the title's pages into the memory the GPU reads.
 void sync_title_mirror(std::uint64_t va, std::uint64_t size);
+// The buffers the first `count` descriptors of a table at arena offset `table` name, brought up to date from title
+// memory (sync_title_mirror).
+void sync_table_buffers(std::uint64_t table, unsigned count);
 // Set while device slot 57 creates a console pipeline: the graphics pipeline made on this thread takes its attachment
 // formats from the targets each draw binds (leonida::GraphicsPipeline::formats_from_targets).
 extern thread_local bool t_formats_from_targets;

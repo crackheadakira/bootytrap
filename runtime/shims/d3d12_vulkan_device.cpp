@@ -80,15 +80,20 @@ void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint
     g_mirrors.push_back({va, size, title, mirror});
 }
 
+bool sync_title_arena(std::uint64_t va, std::uint64_t size);
+
 void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
     if (!va || !size) return;
-    std::shared_lock lock(g_mirrors_mutex);
-    for (const TitleMirror& m : g_mirrors) {
-        if (va < m.va || va >= m.va + m.size) continue;
-        const std::uint64_t offset = va - m.va;
-        std::memcpy(m.mirror + offset, m.title + offset, std::min(size, m.size - offset));
-        return;
+    {
+        std::shared_lock lock(g_mirrors_mutex);
+        for (const TitleMirror& m : g_mirrors) {
+            if (va < m.va || va >= m.va + m.size) continue;
+            const std::uint64_t offset = va - m.va;
+            std::memcpy(m.mirror + offset, m.title + offset, std::min(size, m.size - offset));
+            return;
+        }
     }
+    sync_title_arena(va, size);
 }
 
 namespace {
@@ -1415,6 +1420,56 @@ struct DeviceState {
         return VK_NULL_HANDLE;
     }
 };
+
+DeviceState* g_arena_state = nullptr;  // the device whose arena stands for the console's GPU address space
+
+}  // namespace
+
+// Title memory the GPU reads that no layer resource covers (a constant ring in an XMem allocation, say) is copied
+// to the same VA in the arena, where shaders read it. Its 64 KiB pages are taken out of the arena's free list on first
+// use; a page the layer already handed out is left alone.
+bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->arena.mapped || va >= state->arena.size) return false;
+    size = std::min<std::uint64_t>(size, state->arena.size - va);
+    static std::mutex mutex;
+    static std::unordered_map<std::uint64_t, bool> pages;  // 64 KiB page -> ours
+    constexpr std::uint64_t kPage = 64 * 1024;
+    std::lock_guard lock(mutex);
+    for (std::uint64_t page = va / kPage; page <= (va + size - 1) / kPage; ++page) {
+        auto [it, fresh] = pages.emplace(page, false);
+        if (fresh) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            const bool readable = VirtualQuery(reinterpret_cast<void*>(page * kPage), &mbi, sizeof(mbi)) &&
+                                  mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+            it->second = readable && state->arena_reserve(page * kPage, kPage);
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                std::fprintf(stderr, "[rt] d3d12: title page 0x%llx copied into the arena: %s\n",
+                             static_cast<unsigned long long>(page * kPage), it->second ? "yes" : "no (taken or unreadable)");
+        }
+        if (!it->second) continue;
+        const std::uint64_t from = std::max(va, page * kPage), to = std::min(va + size, (page + 1) * kPage);
+        std::memcpy(state->arena.mapped + from, reinterpret_cast<const void*>(from), std::size_t(to - from));
+    }
+    return true;
+}
+
+void sync_table_buffers(std::uint64_t table, unsigned count) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->arena.mapped || !table || table + count * descriptor_size > state->arena.size) return;
+    for (unsigned i = 0; i < count; ++i) {
+        std::uint32_t d[4];
+        std::memcpy(d, state->arena.mapped + table + i * descriptor_size, sizeof(d));
+        if (!d[0] || (d[3] >> 30) != 0 || !d[2]) continue;  // empty, or not a buffer V#
+        const std::uint64_t base = d[0] | std::uint64_t(d[1] & 0xffff) << 32;
+        const std::uint64_t stride = (d[1] >> 16) & 0x3fff;
+        const std::uint64_t bytes = stride ? stride * d[2] : d[2];
+        sync_title_mirror(base, std::min<std::uint64_t>(bytes, 4u << 20));
+    }
+}
+
+namespace {
 
 // The Vulkan format for a texture this layer can create, with the D24 fallback; VK_FORMAT_UNDEFINED, after a log
 // line, when it cannot. Committed and placed textures share it so both refuse the same formats for the same reason.
@@ -5474,6 +5529,7 @@ public:
         arena.address = vk.vkGetBufferDeviceAddress(state_.info.device, &address);
         arena.size = info.size;
         arena.free[kArenaReserved] = arena.size - kArenaReserved;
+        g_arena_state = &state_;
         arena.peak_end = kArenaReserved;
         char log[4] = {};
         length = 0;
@@ -7111,13 +7167,18 @@ public:
         constexpr auto method = "Xbox CreatePlacedResourceX (device slot 133)";
         if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
             // A texture cannot take the title's pages as its memory: the title writes them in its own layout (through
-            // xg_xs, linear here) and an image's memory is in the driver's. It is an ordinary DEFAULT texture of the
-            // same description; the title's writes at `address` do not reach it yet (an upload from that layout is
-            // still to do).
-            log_once("a title-placed texture (device slot 133) is an ordinary texture the title's writes do not "
-                     "reach yet; dimension",
-                     int(desc.Dimension));
-            const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+            // xg_xs, linear here) and an image's memory is in the driver's. It is a texture of the same description,
+            // filled from `address` by the caller.
+            // One the GPU only reads is CPU-writable, so device slot 133's caller can fill it from the title's bytes
+            // (refresh_title_textures in d3d12_xs_device.cpp); one the GPU writes stays in DEFAULT.
+            constexpr auto gpu_written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+            if (!(desc.Flags & gpu_written)) {
+                heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+                heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+                heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+            }
             return d3d12_trace::result(method, create_committed(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                                                                 D3D12_RESOURCE_STATE_COMMON, 0, nullptr, riid, out));
         }
