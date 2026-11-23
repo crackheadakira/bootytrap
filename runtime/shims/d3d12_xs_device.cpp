@@ -1228,8 +1228,13 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         // Queue slot 18 is GetTimestampFrequency(UINT64*) on the console, not GetDesc (measured at the retail
         // executable's RVA 0x24841a6: an 8-byte out and an HRESULT, the value used as 1 / frequency); PC GetDesc
         // wrote 16 bytes there, over the caller's saved RBX. It goes to the PC's slot 16.
+        // Queue slots 16 and 17 are Signal and Wait (fence, value) on the console. The retail title signals a fence
+        // through slot 16 with 1, 2, ... and then waits on it. Forwarded to PC slot 16 (GetTimestampFrequency), the
+        // frequency overwrote the fence's vtable pointer and the wait crashed at RVA 0x4fb0aec.
         constexpr unsigned Fwd = (K == ChildKind::queue && Slot == 35)   ? 10u
                                  : (K == ChildKind::queue && Slot == 18) ? 16u
+                                 : (K == ChildKind::queue && Slot == 16) ? kQueueSignal
+                                 : (K == ChildKind::queue && Slot == 17) ? kQueueWait
                                                                          : Slot;
         if (Fwd >= self->slot_count) {
             bool expected = false;
@@ -1246,7 +1251,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             return hr_to_u64(E_NOTIMPL);
         }
         d3d12_trace::record(child_trace_name<K>(Slot));  // "called": the real object's result is not inspected
-        if constexpr (K == ChildKind::queue && (Slot == kQueueSignal || Slot == kQueueWait)) a1 = unwrap_object(a1);
+        if constexpr (K == ChildKind::queue && (Fwd == kQueueSignal || Fwd == kQueueWait)) a1 = unwrap_object(a1);
         // ExecuteCommandLists(count, lists): command-list probes never reach the real queue.
         std::uint64_t kept[64];
         if constexpr (K == ChildKind::queue && Fwd == 10) {
