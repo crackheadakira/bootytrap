@@ -371,6 +371,9 @@ bool device_has_swapchain_colorspace(ID3D12Device* device);
 // Null when `device` is not a Vulkan device created with presentation, or the window cannot be presented to.
 std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, HWND window);
 
+// Copies [va, va + size) of a mirrored title-placed buffer from the title's pages into the memory the GPU reads.
+void sync_title_mirror(std::uint64_t va, std::uint64_t size);
+
 // Where each root parameter's arguments go in the 32 user-data dwords the translated shaders read (docs section
 // 3.5). Built when a Vulkan device creates the root signature. A signature can be bound at either bind point, so it
 // carries both layouts:
@@ -388,6 +391,7 @@ struct RootArgumentLayout {
     std::vector<Parameter> parameters;
     bool graphics_ok = true;
     bool compute_ok = true;
+    bool graphics_console = false;  // user_offset is the console layout (from s8, one dword per table)
 };
 
 // For the command list: the argument layout of a root signature from a Vulkan device, and the id it records for a

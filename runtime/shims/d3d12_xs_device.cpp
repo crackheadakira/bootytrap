@@ -1233,9 +1233,22 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 34: l->SetGraphicsRootSignature(reinterpret_cast<ID3D12RootSignature*>(a1)); break;
     case 36: l->SetGraphicsRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2}); break;  // 32-bit on the console
     case 40: l->SetGraphicsRoot32BitConstants(UINT(a1), UINT(a2), reinterpret_cast<const void*>(a3), UINT(a4)); break;
-    case 44: l->SetGraphicsRootConstantBufferView(UINT(a1), a2); break;  // a root descriptor's 64-bit VA
-    case 47: l->IASetIndexBuffer(reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1)); break;
-    case 48: l->IASetVertexBuffers(UINT(a1), UINT(a2), reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3)); break;
+    case 44:  // a root descriptor's 64-bit VA
+        d3d12::sync_title_mirror(a2, 64 * 1024);
+        l->SetGraphicsRootConstantBufferView(UINT(a1), a2);
+        break;
+    case 47:
+        if (const auto* v = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1))
+            d3d12::sync_title_mirror(v->BufferLocation, v->SizeInBytes);
+        l->IASetIndexBuffer(reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1));
+        break;
+    case 48:
+        for (UINT i = 0; a3 && i < UINT(a2); ++i) {
+            const auto& v = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3)[i];
+            d3d12::sync_title_mirror(v.BufferLocation, v.SizeInBytes);
+        }
+        l->IASetVertexBuffers(UINT(a1), UINT(a2), reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3));
+        break;
     case 50:
         l->OMSetRenderTargets(UINT(a1), reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a2), BOOL(a3),
                               reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a4));
@@ -2594,8 +2607,29 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         note_slot(Slot);
         constexpr unsigned kPcCreatePipelineState = 47;  // ID3D12Device2
         using CreateFn = HRESULT(STDMETHODCALLTYPE*)(void*, const void*, const IID*, void**);
+        // A stream the layer refused is refused again without another attempt: the title asks for the same pipelines
+        // every frame until they exist.
+        std::uint64_t key = 0xcbf29ce484222325ull;
+        if (a1) {
+            const auto* d = reinterpret_cast<const std::uint64_t*>(a1);
+            const auto* bytes = reinterpret_cast<const std::uint8_t*>(d[1]);
+            for (std::uint64_t i = 0; bytes && i < d[0]; ++i) key = (key ^ bytes[i]) * 0x100000001b3ull;
+        }
+        static std::mutex refused_mutex;
+        static std::unordered_map<std::uint64_t, HRESULT> refused;
+        {
+            std::lock_guard lock(refused_mutex);
+            if (const auto it = refused.find(key); it != refused.end()) {
+                if (a3) *reinterpret_cast<void**>(a3) = nullptr;
+                return hr_to_u64(it->second);
+            }
+        }
         const HRESULT hr = reinterpret_cast<CreateFn>(self->real_vtable[kPcCreatePipelineState])(
             self->real, reinterpret_cast<const void*>(a1), reinterpret_cast<const IID*>(a2), reinterpret_cast<void**>(a3));
+        if (FAILED(hr)) {
+            std::lock_guard lock(refused_mutex);
+            refused.emplace(key, hr);
+        }
         static std::atomic<int> logged{0}, failed{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 3 ||
             (FAILED(hr) && failed.fetch_add(1, std::memory_order_relaxed) < 10))
