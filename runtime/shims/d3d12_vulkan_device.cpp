@@ -54,10 +54,41 @@
 #include <string>
 #include <type_traits>
 #include <cwchar>
+#include <shared_mutex>
 #include <thread>
 #include <vector>
 
 namespace rt::d3d12 {
+
+// Title-placed buffers whose pages could not be imported (Resource::create_mirror_buffer): the title's range, the
+// mirror the GPU reads, and the copy between them.
+namespace {
+struct TitleMirror {
+    std::uint64_t va;
+    std::uint64_t size;
+    const std::uint8_t* title;
+    std::uint8_t* mirror;
+};
+std::shared_mutex g_mirrors_mutex;
+std::vector<TitleMirror> g_mirrors;
+}  // namespace
+
+void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint8_t* title, std::uint8_t* mirror) {
+    std::unique_lock lock(g_mirrors_mutex);
+    g_mirrors.push_back({va, size, title, mirror});
+}
+
+void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
+    if (!va || !size) return;
+    std::shared_lock lock(g_mirrors_mutex);
+    for (const TitleMirror& m : g_mirrors) {
+        if (va < m.va || va >= m.va + m.size) continue;
+        const std::uint64_t offset = va - m.va;
+        std::memcpy(m.mirror + offset, m.title + offset, std::min(size, m.size - offset));
+        return;
+    }
+}
+
 namespace {
 
 // Every descriptor slot is this many bytes; an RTV or DSV slot holds a leonida::TargetView. The console's own
@@ -695,6 +726,24 @@ struct DeviceState {
     // What an arena range holds, for the high-water report (D3D-55).
     enum ArenaUse { arena_buffer, arena_descriptor_heap, arena_shader, arena_heap };
     static constexpr const char* kArenaUseNames[4] = {"buffer", "descriptor heap", "shader", "heap"};
+
+    // Takes exactly [start, start + bytes) out of the free list, for a range whose VA the title chose (a title-placed
+    // buffer mirrored in the arena). False unless one free block holds the whole range.
+    bool arena_reserve(VkDeviceSize start, VkDeviceSize bytes) {
+        if (!bytes || start > arena.size || bytes > arena.size - start) return false;
+        std::lock_guard lock(arena.mutex);
+        auto it = arena.free.upper_bound(start);
+        if (it == arena.free.begin()) return false;
+        --it;
+        const VkDeviceSize block = it->first, end = it->first + it->second;
+        if (start < block || start + bytes > end) return false;
+        arena.free.erase(it);
+        if (start > block) arena.free[block] = start - block;
+        if (start + bytes < end) arena.free[start + bytes] = end - (start + bytes);
+        arena.in_use += bytes;
+        arena.peak_end = std::max(arena.peak_end, start + bytes);
+        return true;
+    }
 
     // A zero-size range is refused: it would share its offset with the next range, and its release would collide
     // with that range's free entry. The fit test cannot wrap: free blocks lie inside the arena (below 4 GiB).
@@ -1996,6 +2045,87 @@ public:
         binding.host_readable = true;
         binding.va = va_;
         device_.context->add_resource(id(), binding);
+        return S_OK;
+    }
+
+    // The title's pages could not be imported (create_host_buffer): a host-visible buffer of the same size at the same
+    // GPU addresses stands in, and the ranges the GPU reads are copied into it from the title's pages
+    // (sync_title_mirror, called as the console list binds them).
+    HRESULT create_mirror_buffer(void* address) {
+        auto& vk = device_.context->vk;
+        const auto start = reinterpret_cast<std::uintptr_t>(address);
+        if (!address || !desc_.Width) return E_INVALIDARG;
+        // In the arena at the title's own VA when it reaches that far (LEONIDA_ARENA_MB): shaders address memory as
+        // heap base + VA, so only there do their loads find the mirrored bytes.
+        if (device_.arena.mapped && device_.arena_reserve(start, desc_.Width)) {
+            mapped_ = device_.arena.mapped + start;
+            va_ = start;
+            leonida::ResourceBinding binding{};
+            binding.size = desc_.Width;
+            binding.va = va_;
+            binding.buffer = device_.arena.buffer;
+            binding.buffer_offset = start;
+            binding.host = static_cast<const std::uint8_t*>(mapped_);
+            binding.host_readable = true;
+            device_.log_va("title-placed buffer (mirrored in the arena)", va_, desc_.Width);
+            device_.context->add_resource(id(), binding);
+            register_title_mirror(start, desc_.Width, static_cast<const std::uint8_t*>(address),
+                                  static_cast<std::uint8_t*>(mapped_));
+            return S_OK;
+        }
+        const bool need_bda = device_.info.buffer_device_address || device_.arena.buffer != VK_NULL_HANDLE;
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = desc_.Width;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+        if (device_.info.conditional_rendering) info.usage |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
+        if (need_bda) info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        device_.share(info);
+        if (vk.vkCreateBuffer(device_.info.device, &info, nullptr, &buffer_) != VK_SUCCESS) return E_OUTOFMEMORY;
+        VkMemoryRequirements requirements{};
+        vk.vkGetBufferMemoryRequirements(device_.info.device, buffer_, &requirements);
+        VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (const VkMemoryPropertyFlags want : {host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, host}) {
+            for (std::uint32_t i = 0; i < device_.memory.memoryTypeCount && !memory_; ++i) {
+                if (!(requirements.memoryTypeBits & (1u << i)) ||
+                    (device_.memory.memoryTypes[i].propertyFlags & want) != want)
+                    continue;
+                VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, need_bda ? &flags : nullptr};
+                allocate.allocationSize = requirements.size;
+                allocate.memoryTypeIndex = i;
+                if (vk.vkAllocateMemory(device_.info.device, &allocate, nullptr, &memory_) == VK_SUCCESS)
+                    memory_flags_ = device_.memory.memoryTypes[i].propertyFlags;
+                else
+                    memory_ = VK_NULL_HANDLE;
+            }
+            if (memory_) break;
+        }
+        if (!memory_) return E_OUTOFMEMORY;
+        if (vk.vkBindBufferMemory(device_.info.device, buffer_, memory_, 0) != VK_SUCCESS) return E_OUTOFMEMORY;
+        void* mirror = nullptr;
+        if (vk.vkMapMemory(device_.info.device, memory_, 0, VK_WHOLE_SIZE, 0, &mirror) != VK_SUCCESS) return E_OUTOFMEMORY;
+        mapped_ = mirror;
+        va_ = start;
+        if (need_bda && vk.vkGetBufferDeviceAddress) {
+            VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            bda.buffer = buffer_;
+            buffer_va_ = vk.vkGetBufferDeviceAddress(device_.info.device, &bda);
+            gpu_va_ = buffer_va_;
+        }
+        device_.log_va("title-placed buffer (mirrored)", va_, desc_.Width);
+        leonida::ResourceBinding binding{};
+        binding.buffer = buffer_;
+        binding.size = desc_.Width;
+        binding.host = static_cast<const std::uint8_t*>(mirror);
+        binding.host_readable = true;
+        binding.va = va_;
+        device_.context->add_resource(id(), binding);
+        register_title_mirror(start, desc_.Width, static_cast<const std::uint8_t*>(address),
+                              static_cast<std::uint8_t*>(mirror));
         return S_OK;
     }
 
@@ -5879,6 +6009,9 @@ public:
         // layout pack_stage() measured (D3D-448). The signature is refused only when neither can place it.
         const rt::rootsig::PackResult packed = rt::rootsig::pack(parsed.sig);
         const rt::rootsig::StagePackResult compute = rt::rootsig::pack_stage(parsed.sig, rt::rootsig::Stage::Compute);
+        // Graphics stages take the console layout from s8 (stage_base), as measured on the retail executable's
+        // full-screen VS: its one root descriptor is read from s[8:9]. pack() stays as the fallback.
+        const rt::rootsig::StagePackResult vertex = rt::rootsig::pack_stage(parsed.sig, rt::rootsig::Stage::Vertex);
         if (!packed.ok && !compute.ok) {
             std::fprintf(stderr, "[rt] d3d12: root signature refused: %s (compute: %s)\n", packed.error.c_str(),
                          compute.error.c_str());
@@ -5889,7 +6022,8 @@ public:
         if (!compute.ok)
             std::fprintf(stderr, "[rt] d3d12: root signature usable for graphics only: %s\n", compute.error.c_str());
         RootArgumentLayout layout;
-        layout.graphics_ok = packed.ok;
+        layout.graphics_ok = packed.ok || vertex.ok;
+        layout.graphics_console = vertex.ok;
         layout.compute_ok = compute.ok;
         for (std::size_t i = 0; i < parsed.sig.params.size(); ++i) {
             std::uint32_t first = UINT32_MAX;
@@ -5898,6 +6032,7 @@ public:
                     first = d;
                     break;
                 }
+            if (vertex.ok) first = vertex.first_sgpr[i];
             layout.parameters.push_back({parsed.sig.params[i].type, first, parsed.sig.params[i].num_values,
                                          compute.ok ? compute.first_sgpr[i] : rt::rootsig::kNoSgpr});
         }
@@ -6969,6 +7104,17 @@ public:
         if (hr == E_INVALIDARG) {
             resource->Release();
             return d3d12_trace::result(method, hr);
+        }
+        if (FAILED(hr)) {
+            resource->Release();
+            resource = new Resource(state_, desc, heap, D3D12_HEAP_FLAG_NONE);
+            resource->attach_device(identity());
+            if (SUCCEEDED(resource->create_mirror_buffer(address))) {
+                log_once("a title-placed buffer (device slot 133) could not import its pages; it is mirrored, the ranges "
+                         "the GPU reads copied in as they are bound; HRESULT",
+                         int(hr));
+                return d3d12_trace::result(method, hand_out(resource, riid, out));
+            }
         }
         if (FAILED(hr)) {
             // The driver would not import these pages: RADV refuses a view of a pagefile-backed section, the form
