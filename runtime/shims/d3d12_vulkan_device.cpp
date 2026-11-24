@@ -50,6 +50,7 @@
 #include <map>
 #include <cstring>
 #include <memory>
+#include <unordered_map>
 #include <mutex>
 #include <chrono>
 #include <functional>
@@ -57,6 +58,7 @@
 #include <deque>
 #include <set>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <cwchar>
 #include <shared_mutex>
@@ -717,6 +719,101 @@ struct DeviceState {
         });
         // Without EXTERNALLY_SYNCHRONIZED_BIT the driver synchronizes concurrent pipeline creation using this cache.
         return pipeline_cache_handle;
+    }
+
+    // The pipeline cache a creation uses, held until it is done. By default a fresh in-memory cache that is replaced
+    // every kPipelinesPerCache creations: RADV keeps every shader a cache has seen until the cache is destroyed, and
+    // the title creates 25,000+ pipelines at boot and more variants in play, so one cache for the whole run grew the
+    // process past 27 GiB in two minutes (run mem6; 5.9 GiB flat with RADV_DEBUG=nocache, run mem7). A replaced
+    // cache is destroyed when its last creation returns, and RADV frees the shaders no live pipeline holds. Runs
+    // reuse compiles through Mesa's disk cache. LEONIDA_PIPELINE_CACHE=file keeps the one cache seeded from and saved
+    // to pipeline_cache.bin instead.
+    // Compute pipelines that compile on use, swept every 30 s: one no dispatch needed for kEvictIdle (default 180 s,
+    // LEONIDA_PIPELINE_EVICT_S, 0 off) is destroyed and compiled again if it is needed later, from Mesa's disk cache.
+    std::mutex compute_tracked_mutex;
+    std::vector<std::weak_ptr<leonida::DeferredCompile>> compute_tracked;
+    std::thread compute_sweeper;
+    std::atomic<bool> compute_sweeper_stop{false};
+
+    static std::int64_t evict_idle_ms() {
+        static const std::int64_t ms = [] {
+            const char* v = std::getenv("LEONIDA_PIPELINE_EVICT_S");
+            return std::int64_t(v ? std::strtoll(v, nullptr, 10) : 180) * 1000;
+        }();
+        return ms;
+    }
+
+    void track_compute_pipeline(const std::shared_ptr<leonida::DeferredCompile>& deferred) {
+        if (evict_idle_ms() <= 0) return;
+        std::lock_guard lock(compute_tracked_mutex);
+        compute_tracked.push_back(deferred);
+        if (!compute_sweeper.joinable())
+            compute_sweeper = std::thread([this] {
+                while (!compute_sweeper_stop.load()) {
+                    for (int i = 0; i < 300 && !compute_sweeper_stop.load(); ++i) Sleep(100);
+                    sweep_compute_pipelines();
+                }
+            });
+    }
+
+    void sweep_compute_pipelines() {
+        std::vector<std::shared_ptr<leonida::DeferredCompile>> live;
+        {
+            std::lock_guard lock(compute_tracked_mutex);
+            std::erase_if(compute_tracked, [](const auto& w) { return w.expired(); });
+            for (const auto& w : compute_tracked)
+                if (auto d = w.lock()) live.push_back(std::move(d));
+        }
+        const std::int64_t now = leonida::DeferredCompile::now_ms();
+        std::size_t compiled = 0, evicted = 0;
+        for (const auto& d : live) {
+            if (const VkPipeline p = d->evict_if_idle(now, evict_idle_ms())) {
+                context->vk.vkDestroyPipeline(info.device, p, nullptr);
+                ++evicted;
+            } else {
+                std::lock_guard lock(d->mutex);
+                compiled += d->done && d->pipeline;
+            }
+        }
+        std::fprintf(stderr, "[rt] d3d12: compute pipelines: %zu described, %zu compiled, %zu evicted now\n",
+                     live.size(), compiled, evicted);
+    }
+
+    void stop_compute_sweeper() {
+        compute_sweeper_stop = true;
+        if (compute_sweeper.joinable()) compute_sweeper.join();
+    }
+
+    using PipelineCacheRef = std::shared_ptr<std::remove_pointer_t<VkPipelineCache>>;
+    static constexpr unsigned kPipelinesPerCache = 2048;
+    std::mutex pipeline_cache_mutex;
+    PipelineCacheRef pipeline_cache_current;
+    unsigned pipeline_cache_uses = 0;
+
+    static bool pipeline_cache_from_file() {
+        static const bool file = [] {
+            const char* v = std::getenv("LEONIDA_PIPELINE_CACHE");
+            return v && std::string_view(v) == "file";
+        }();
+        return file;
+    }
+
+    PipelineCacheRef lease_pipeline_cache() {
+        if (pipeline_cache_from_file()) return PipelineCacheRef(pipeline_cache(), [](VkPipelineCache) {});
+        const auto& vk = context->vk;
+        if (!vk.vkCreatePipelineCache || !vk.vkDestroyPipelineCache) return {};
+        std::lock_guard lock(pipeline_cache_mutex);
+        if (!pipeline_cache_current || pipeline_cache_uses >= kPipelinesPerCache) {
+            const VkPipelineCacheCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            VkPipelineCache cache = VK_NULL_HANDLE;
+            if (vk.vkCreatePipelineCache(info.device, &create, nullptr, &cache) != VK_SUCCESS) return pipeline_cache_current;
+            const auto destroy = vk.vkDestroyPipelineCache;
+            const VkDevice dev = info.device;
+            pipeline_cache_current = PipelineCacheRef(cache, [destroy, dev](VkPipelineCache c) { destroy(dev, c, nullptr); });
+            pipeline_cache_uses = 0;
+        }
+        ++pipeline_cache_uses;
+        return pipeline_cache_current;
     }
 
     // The pipeline cache goes back to pipeline_cache.bin (where it was seeded from) once a minute while it grows, so
@@ -2037,6 +2134,29 @@ const char* barrier_layout_refusal(const D3D12_RESOURCE_DESC& desc, D3D12_BARRIE
     default:
         return nullptr;
     }
+}
+
+// Patched SPIR-V (the D24 depth patch, the f16 VS/PS link, built-in stages), one copy per distinct module: pipeline
+// recipes keep their stages' code to build format variants later, and the title describes ~25,000 pipelines of about
+// 1 MiB of SPIR-V each, mostly the same few patched shaders. A private copy per recipe grew the process by gigabytes
+// over a boot (run mem3: anonymous memory past 14 GiB at 85 s). Entries go when the last recipe holding them does.
+std::shared_ptr<const std::vector<std::uint32_t>> intern_spirv(std::vector<std::uint32_t>&& words) {
+    static std::mutex mutex;
+    static std::unordered_multimap<std::uint64_t, std::weak_ptr<const std::vector<std::uint32_t>>> table;
+    static std::uint64_t since_prune = 0;
+    std::uint64_t hash = 1469598103934665603ull;
+    for (const std::uint32_t w : words) hash = (hash ^ w) * 1099511628211ull;
+    std::lock_guard lock(mutex);
+    auto [first, last] = table.equal_range(hash);
+    for (auto it = first; it != last; ++it)
+        if (auto have = it->second.lock(); have && *have == words) return have;
+    auto made = std::make_shared<const std::vector<std::uint32_t>>(std::move(words));
+    table.emplace(hash, made);
+    if (++since_prune >= 4096) {
+        since_prune = 0;
+        std::erase_if(table, [](const auto& e) { return e.second.expired(); });
+    }
+    return made;
 }
 
 // Title-placed shader-visible heaps (set_descriptor_heap_placement): CPU bytes in title memory, mirrored to the arena.
@@ -3775,6 +3895,14 @@ private:
     std::size_t in_flight_ = 0;
 };
 
+bool compute_eager() {
+    static const bool eager = [] {
+        const char* v = std::getenv("LEONIDA_COMPUTE_EAGER");
+        return v && v[0] == '1';
+    }();
+    return eager;
+}
+
 CompileBudget& compile_budget() {
     static CompileBudget* budget = new CompileBudget;
     return *budget;
@@ -4118,7 +4246,7 @@ public:
             info.pName = "main";
             subgroup_size_for(*stage.entry, required_sizes[stage_infos.size()], info);
             stage_infos.push_back(info);
-            recipe_.codes.push_back({stage.entry, stage.patched ? std::move(stage.words) : std::vector<std::uint32_t>{}});
+            recipe_.codes.push_back({stage.entry, stage.patched ? intern_spirv(std::move(stage.words)) : nullptr});
         }
         if (depth24_fragment && !ps_stage.entry) {  // no pixel shader: a built-in one writes the depth
             std::vector<std::uint32_t> words = leonida::depth24_depth_only_fragment(depth24_bias);
@@ -4127,7 +4255,7 @@ public:
             info.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             info.pName = "main";
             stage_infos.push_back(info);
-            recipe_.codes.push_back({nullptr, std::move(words)});
+            recipe_.codes.push_back({nullptr, intern_spirv(std::move(words))});
         }
 
         // Input layout -> vertex input, by semantic. A mesh pipeline has none.
@@ -4562,7 +4690,8 @@ public:
         pipeline_.deferred = std::make_shared<leonida::DeferredCompile>();
         {
             auto deferred = pipeline_.deferred;
-            const VkPipelineCache cache = device_.pipeline_cache();
+            const std::weak_ptr<leonida::DeferredCompile> owner = deferred;  // the kept recipe must not keep it alive
+            DeviceState* const device_state = &device_;
             const auto create = vk.vkCreateComputePipelines;
             const auto create_module = vk.vkCreateShaderModule;
             const auto destroy_module = vk.vkDestroyShaderModule;
@@ -4582,17 +4711,25 @@ public:
                 if (!words->empty() &&
                     create_module(dev, &module_info, nullptr, &info.stage.module) == VK_SUCCESS) {
                     const CompileBudget::Hold hold(compile_budget(), module_info.codeSize);
-                    if (create(dev, cache, 1, &info, nullptr, &built) != VK_SUCCESS) built = VK_NULL_HANDLE;
+                    const DeviceState::PipelineCacheRef cache = device_state->lease_pipeline_cache();
+                    if (create(dev, cache.get(), 1, &info, nullptr, &built) != VK_SUCCESS) built = VK_NULL_HANDLE;
                     destroy_module(dev, info.stage.module, nullptr);
                 }
                 const ULONGLONG took = GetTickCount64() - start;
                 if (took > 2000 || !built)
                     std::fprintf(stderr, "[rt] d3d12: compute pipeline %s compiled in %llu ms%s\n", name.c_str(),
                                  static_cast<unsigned long long>(took), built ? "" : " (failed)");
-                deferred->finish(built);
+                if (const auto d = owner.lock()) d->finish(built);
+                else if (built) device_state->context->vk.vkDestroyPipeline(dev, built, nullptr);
             };
             // A worker compiles it in turn, unless a dispatch that needs it got there first (DeferredCompile::wait).
-            compile_pool().post([deferred] { deferred->run_if_unclaimed(); });
+            deferred->recipe = deferred->job;
+            deferred->last_used_ms = leonida::DeferredCompile::now_ms();
+            device_.track_compute_pipeline(deferred);
+            // Compiled when a dispatch first needs it: the title describes tens of thousands of pipelines at boot and
+            // RADV keeps host memory for every compiled one (heaptrack, run heap1: 5.3 GiB under vkCreateComputePipelines,
+            // 61,000 pipeline objects alive at 150 s). LEONIDA_COMPUTE_EAGER=1 compiles each in the background at once.
+            if (compute_eager()) compile_pool().post([deferred] { deferred->run_if_unclaimed(); });
         }
 
         // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
@@ -4616,7 +4753,7 @@ private:
         std::vector<VkPipelineShaderStageCreateInfo> stages;  // modules left null, made per build from `codes`
         struct Code {
             const leonida::ShaderEntry* entry = nullptr;  // the library's module, unless `words` holds the code
-            std::vector<std::uint32_t> words;             // a patched or built-in stage's own code
+            std::shared_ptr<const std::vector<std::uint32_t>> words;  // a patched or built-in stage's code (intern_spirv)
         };
         std::vector<Code> codes;  // one per stage
         // One per entry of create_graphics's stage table (VS, GS, PS), static_assert there; what `stages` chain.
@@ -4715,8 +4852,8 @@ private:
         for (std::size_t i = 0; i < stages.size(); ++i) {
             const Recipe::Code& code = r.codes[i];
             std::shared_ptr<const std::vector<std::uint32_t>> loaded;
-            const std::vector<std::uint32_t>* words = &code.words;
-            if (code.words.empty()) {
+            const std::vector<std::uint32_t>* words = code.words.get();
+            if (!words) {
                 if (!library || !code.entry) break;
                 loaded = library->spirv_shared(*code.entry);
                 words = loaded.get();
@@ -4735,8 +4872,8 @@ private:
         }
         std::size_t spirv_bytes = 0;
         for (std::size_t i = 0; i < stages.size(); ++i)
-            spirv_bytes += r.codes[i].words.empty() && r.codes[i].entry ? library->spirv_shared(*r.codes[i].entry)->size() * 4
-                                                                         : r.codes[i].words.size() * 4;
+            spirv_bytes += !r.codes[i].words && r.codes[i].entry ? library->spirv_shared(*r.codes[i].entry)->size() * 4
+                                                                  : r.codes[i].words ? r.codes[i].words->size() * 4 : 0;
 
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rendering};
         info.stageCount = std::uint32_t(stages.size());
@@ -4753,7 +4890,8 @@ private:
         VkPipeline pipeline = VK_NULL_HANDLE;
         {
             const CompileBudget::Hold hold(compile_budget(), spirv_bytes);
-            if (vk.vkCreateGraphicsPipelines(dev, device_.pipeline_cache(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
+            const DeviceState::PipelineCacheRef cache = device_.lease_pipeline_cache();
+            if (vk.vkCreateGraphicsPipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
                 pipeline = VK_NULL_HANDLE;
         }
         destroy_modules();
@@ -6074,6 +6212,8 @@ public:
             if (state_.arena.memory) vk.vkFreeMemory(state_.info.device, state_.arena.memory, nullptr);
         }
         state_.stop_cache_saver();
+        state_.stop_compute_sweeper();
+        state_.pipeline_cache_current.reset();
         if (state_.pipeline_cache_handle)
             state_.context->vk.vkDestroyPipelineCache(state_.info.device, state_.pipeline_cache_handle, nullptr);
         state_.context.reset();
