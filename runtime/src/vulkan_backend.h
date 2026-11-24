@@ -1523,6 +1523,16 @@ public:
     // Vulkan requires external synchronisation of a VkQueue; every D3D12 queue of the device may share one.
     std::mutex& submit_mutex() { return submit_mutex_; }
 
+    // The sparse GPU window (docs/sparse_gpu_va.md): `flush` binds the page changes since its last call on the queue
+    // it is given and returns the value of `progress` a submit waits for (0: none). Called with submit_mutex held.
+    void set_window_flush(std::function<std::uint64_t(VkQueue)> flush, VkSemaphore progress) {
+        std::lock_guard lock(submit_mutex_);
+        window_flush_ = std::move(flush);
+        window_progress_ = progress;
+    }
+    std::uint64_t flush_window_locked(VkQueue queue) { return window_flush_ ? window_flush_(queue) : 0; }
+    VkSemaphore window_progress() const { return window_progress_; }
+
     void mark_device_lost() noexcept {
         device_lost_.store(true, std::memory_order_release);
         if (fence_dispatcher_) {
@@ -1670,6 +1680,8 @@ private:
     alignas(64) std::mutex tracker_mutex_;
     alignas(64) std::mutex views_mutex_;
     alignas(64) std::mutex submit_mutex_;
+    std::function<std::uint64_t(VkQueue)> window_flush_;  // set_window_flush
+    VkSemaphore window_progress_ = VK_NULL_HANDLE;
     RetireTickets<VkSemaphore> retire_tickets_;
     std::atomic<std::uint64_t> submitted_ticket_{0};
     DeferredDeletionQueue deletion_queue_;
@@ -3086,10 +3098,21 @@ private:
             semaphores = sparse_waits;
             values = sparse_values;
         }
-        const std::vector<VkPipelineStageFlags> stages(semaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         VkResult res = VK_SUCCESS;
         {
             std::lock_guard lock(context_.submit_mutex());
+            // Page changes in the sparse GPU window since the last submit are bound first; this work waits for them.
+            std::vector<VkSemaphore> window_waits;
+            std::vector<std::uint64_t> window_values;
+            if (const std::uint64_t window = context_.flush_window_locked(queue_)) {
+                window_waits.assign(semaphores.begin(), semaphores.end());
+                window_values.assign(values.begin(), values.end());
+                window_waits.push_back(context_.window_progress());
+                window_values.push_back(window);
+                semaphores = window_waits;
+                values = window_values;
+            }
+            const std::vector<VkPipelineStageFlags> stages(semaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
             VkSemaphore signals[2]{progress_, VK_NULL_HANDLE};
             std::uint64_t signal_values[2]{ticket, 0};
             std::uint32_t signal_count = 1;

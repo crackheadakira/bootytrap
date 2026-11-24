@@ -874,6 +874,14 @@ private:
         set_pending(-1);
         if (hr == E_NOTIMPL) bootytrap::stats::ds_unimplemented.hit();
         else if (FAILED(hr)) bootytrap::stats::ds_failed.hit();
+        if (FAILED(hr)) {  // DEBUG, uncommitted: which requests fail
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 60)
+                std::fprintf(stderr, "[rt] dstorage: request failed 0x%08lx: options 0x%016llx source %u bytes "
+                             "destination %u bytes intermediate %u\n", static_cast<unsigned long>(hr),
+                             static_cast<unsigned long long>(e.request.Options.AsUINT64), e.request.SourceSize,
+                             e.request.DestinationSize, e.request.IntermediateSize);
+        }
         return hr;
     }
 
