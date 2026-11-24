@@ -2,8 +2,9 @@
 //! `branch` reproduces every condition in that order, and `translate_insn` runs the body of the branch that
 //! matched. A branch whose body is not ported yet refuses the program as "not ported (B<n>)".
 
+use super::alu::{MASK_SOP2_B32, Nan};
 use super::{Gen, NOOPS, R, unsupported};
-use crate::ir::Insn;
+use crate::ir::{Insn, Operand};
 use crate::prelude::base_op;
 
 const IMG_SAMPLE: &[&str] = &[
@@ -970,6 +971,7 @@ impl Gen {
     pub(super) fn translate_insn(&mut self, ins: &Insn) -> R<()> {
         let op = base_op(&ins.op).to_string();
         let a = &ins.args;
+        let mods = &ins.mods;
         let b = self.branch(ins);
         match b {
             1 => Ok(()),
@@ -1007,8 +1009,219 @@ impl Gen {
                 self.exec_half_write(half, val.as_deref(), konst)
             }
             10 => self.mov64(&a[0], &a[1]),
+            11 => {
+                let (x, y, z) = (self.src_f(&a[1])?, self.src_f(&a[2])?, self.src_f(&a[3])?);
+                let f = if op.contains("max") { "NMax" } else { "NMin" };
+                let m = self.nminmax_f32(f, &x, &y, Some(&a[2]), Nan::Ask)?;
+                let r = self.nminmax_f32(f, &m, &z, Some(&a[3]), Nan::Ask)?;
+                let r = self.clamp_mods(r, mods, true)?;
+                let u = self.tou(&r)?;
+                self.dst(&a[0], u)
+            }
+            12 => {
+                let (x, y, z) = (self.src_u(&a[1])?, self.src_u(&a[2])?, self.src_u(&a[3])?);
+                let (m, r) = (self.tmp(), self.tmp());
+                self.emit(format!("{m} = OpBitwiseAnd %uint {x} {y}"))?;
+                self.emit(format!("{r} = OpBitwiseOr %uint {m} {z}"))?;
+                self.dst(&a[0], r)
+            }
+            169 => {
+                let (x, y) = (self.src_f(&a[1])?, self.src_f(&a[2])?);
+                let mut r = self.tmp();
+                match op.as_str() {
+                    "v_max_f32" => r = self.nminmax_f32("NMax", &x, &y, Some(&a[2]), Nan::Ask)?,
+                    "v_min_f32" => r = self.nminmax_f32("NMin", &x, &y, Some(&a[2]), Nan::Ask)?,
+                    _ => {
+                        let f = match op.as_str() {
+                            "v_add_f32" => "OpFAdd",
+                            "v_sub_f32" => "OpFSub",
+                            _ => "OpFMul",
+                        };
+                        self.emit(format!("{r} = {f} %float {x} {y}"))?;
+                    }
+                }
+                let r = self.clamp_mods(r, mods, true)?;
+                let u = self.tou(&r)?;
+                self.dst(&a[0], u)
+            }
+            170 => {
+                let (x, y) = (self.src_f(&a[1])?, self.src_f(&a[2])?);
+                let r = self.tmp();
+                self.emit(format!("{r} = OpFSub %float {y} {x}"))?;
+                let r = self.clamp_mods(r, mods, true)?;
+                let u = self.tou(&r)?;
+                self.dst(&a[0], u)
+            }
+            171 => {
+                let (x, y, z) = if op == "v_fmac_f32" {
+                    (self.src_f(&a[1])?, self.src_f(&a[2])?, self.src_f(&a[0])?)
+                } else if op == "v_med3_f32" {
+                    let vals = vec![self.src_f(&a[1])?, self.src_f(&a[2])?, self.src_f(&a[3])?];
+                    let r = self.med3_f(&vals, &a[1..4], None)?;
+                    let r = self.clamp_mods(r, mods, true)?;
+                    let u = self.tou(&r)?;
+                    return self.dst(&a[0], u);
+                } else {
+                    (self.src_f(&a[1])?, self.src_f(&a[2])?, self.src_f(&a[3])?)
+                };
+                let r = self.tmp();
+                self.emit_fma(&r, &x, &y, &z)?;
+                let r = self.clamp_mods(r, mods, true)?;
+                let u = self.tou(&r)?;
+                self.dst(&a[0], u)
+            }
+            172 => {
+                let x = self.src_f(&a[1])?;
+                let mut r = self.tmp();
+                let f = match op.as_str() {
+                    "v_rcp_f32" => "rcp",
+                    "v_rsq_f32" => "InverseSqrt",
+                    "v_sqrt_f32" => "Sqrt",
+                    "v_exp_f32" => "Exp2",
+                    "v_log_f32" => "Log2",
+                    "v_floor_f32" => "Floor",
+                    "v_fract_f32" => "Fract",
+                    "v_ceil_f32" => "Ceil",
+                    _ => "Trunc",
+                };
+                if f == "rcp" {
+                    self.emit(format!("{r} = OpFDiv %float %f1 {x}"))?;
+                } else if ["Floor", "Ceil", "Fract"].contains(&f) {
+                    r = self.round_f32_flushed(f, &x)?;
+                } else {
+                    self.emit(format!("{r} = OpExtInst %float %glsl {f} {x}"))?;
+                }
+                let r = self.clamp_mods(r, mods, true)?;
+                let u = self.tou(&r)?;
+                self.dst(&a[0], u)
+            }
+            181 => self.sop2_u2(&op, a),
+            182 => {
+                let m = match self.imm_val(&a[1]) {
+                    Some(v) => self.cu(i128::from(v & 31)),
+                    None => {
+                        let sh = self.src_u(&a[1])?;
+                        let m = self.tmp();
+                        let c = self.cu(31);
+                        self.emit(format!("{m} = OpBitwiseAnd %uint {sh} {c}"))?;
+                        m
+                    }
+                };
+                let x = self.src_u(&a[2])?;
+                let r = self.tmp();
+                let f = match op.as_str() {
+                    "v_lshlrev_b32" => "OpShiftLeftLogical",
+                    "v_lshrrev_b32" => "OpShiftRightLogical",
+                    _ => "OpShiftRightArithmetic",
+                };
+                self.emit(format!("{r} = {f} %uint {x} {m}"))?;
+                self.dst(&a[0], r)
+            }
+            188 => {
+                let (x, y) = (self.src_u_sign_mods(&a[1])?, self.src_u_sign_mods(&a[2])?);
+                let c = if a.len() > 3 {
+                    self.mask_src(&a[3], true)?
+                } else {
+                    let vcc = Operand {
+                        k: "special".into(),
+                        t: Some("vcc".into()),
+                        ..Default::default()
+                    };
+                    self.mask_src(&vcc, true)?
+                };
+                let (b, r) = (self.tmp(), self.tmp());
+                let z = self.cu(0);
+                self.emit(format!("{b} = OpINotEqual %bool {c} {z}"))?;
+                self.emit(format!("{r} = OpSelect %uint {b} {y} {x}"))?;
+                self.dst(&a[0], r)
+            }
             190 => unsupported(op),
             _ => unsupported(format!("not ported: {op} (B{b})")),
+        }
+    }
+}
+
+impl Gen {
+    /// `op in U2 or op in S2` (B181).
+    fn sop2_u2(&mut self, op: &str, a: &[Operand]) -> R<()> {
+        let (to_mask, half) = if MASK_SOP2_B32.contains(&op) {
+            self.mask_b32_dst_half(&a[0], &a[1..3])
+        } else {
+            (false, None)
+        };
+        if S2.contains(&op) {
+            let (xv, yv) = (self.imm_val(&a[1]), self.imm_val(&a[2]));
+            let is_mask = to_mask
+                || (MASK_SOP2_B32.contains(&op)
+                    && (self.holds_lane_mask(&a[1]) || self.holds_lane_mask(&a[2])));
+            if let (Some(x), Some(y), false) = (xv, yv, is_mask) {
+                let (x, y) = (u64::from(x), u64::from(y));
+                let folded = match op {
+                    "s_and_b32" => Some(x & y),
+                    "s_or_b32" => Some(x | y),
+                    "s_lshl_b32" => Some((x << (y & 31)) & 0xFFFF_FFFF),
+                    "s_lshr_b32" => Some((x >> (y & 31)) & 0xFFFF_FFFF),
+                    "s_mul_i32" => Some((x * y) & 0xFFFF_FFFF),
+                    _ => None,
+                };
+                if let Some(f) = folded {
+                    let r = self.cu(i128::from(f));
+                    self.dst(&a[0], r)?;
+                    if a[0].k == "sgpr" && a[0].nn() == 1 && op != "s_or_b32" {
+                        self.sgpr_imm.insert(a[0].r1(), f as u32);
+                    }
+                    if ["s_and_b32", "s_or_b32", "s_lshl_b32", "s_lshr_b32"].contains(&op) {
+                        let c = self.cu(i128::from(f != 0));
+                        self.emit(format!("OpStore %scc {c}"))?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let r = self.tmp();
+        let kind = match op {
+            "v_add_nc_u32" => "OpIAdd",
+            "v_sub_nc_u32" => "OpISub",
+            "v_and_b32" | "s_and_b32" => "OpBitwiseAnd",
+            "v_or_b32" | "s_or_b32" => "OpBitwiseOr",
+            "v_xor_b32" => "OpBitwiseXor",
+            "v_mul_u32_u24" => "mul24",
+            "s_lshl_b32" => "OpShiftLeftLogical",
+            "s_lshr_b32" => "OpShiftRightLogical",
+            _ => "OpIMul",
+        };
+        if kind == "mul24" {
+            let (x, y) = (self.src_u(&a[1])?, self.src_u(&a[2])?);
+            let (xm, ym) = (self.tmp(), self.tmp());
+            let c = self.cu(0xFF_FFFF);
+            self.emit(format!("{xm} = OpBitwiseAnd %uint {x} {c}"))?;
+            self.emit(format!("{ym} = OpBitwiseAnd %uint {y} {c}"))?;
+            self.emit(format!("{r} = OpIMul %uint {xm} {ym}"))?;
+        } else {
+            let (x, y) = if op == "s_lshl_b32" || op == "s_lshr_b32" {
+                let y = match self.imm_val(&a[2]) {
+                    Some(v) => self.cu(i128::from(v & 31)),
+                    None => {
+                        let raw = self.src_u(&a[2])?;
+                        let m = self.tmp();
+                        let c = self.cu(31);
+                        self.emit(format!("{m} = OpBitwiseAnd %uint {raw} {c}"))?;
+                        m
+                    }
+                };
+                (self.src_u(&a[1])?, y)
+            } else {
+                self.sop2_b32_srcs(op, a)?
+            };
+            self.emit(format!("{r} = {kind} %uint {x} {y}"))?;
+        }
+        self.store_b32_mask_dst(&a[0], &r, to_mask, half)?;
+        if op == "s_and_b32" || op == "s_or_b32" {
+            self.scc_logic(a, &r)
+        } else if op == "s_lshl_b32" || op == "s_lshr_b32" {
+            self.scc_nonzero(&r)
+        } else {
+            Ok(())
         }
     }
 }
