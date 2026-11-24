@@ -956,8 +956,9 @@ public:
         replay_.compute_pipeline = [this](std::uintptr_t id) -> const ComputePipeline* {
             const auto it = pipelines_.find(id);
             if (it == pipelines_.end()) return nullptr;
-            // A pipeline first used while its compile is still running waits for it here.
-            if (!it->second.pipeline && it->second.deferred) it->second.pipeline = it->second.deferred->wait();
+            // A deferred pipeline is compiled on its first use (or again after an eviction), and waited for when its
+            // compile is running; the record holds what it has now.
+            if (it->second.deferred) it->second.pipeline = it->second.deferred->acquire();
             return &it->second;
         };
         replay_.bind_vertex_buffers2 = vk.vkCmdBindVertexBuffers2;

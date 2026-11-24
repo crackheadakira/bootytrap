@@ -762,6 +762,39 @@ struct DeferredCompile {
     // the pipeline before a worker took it, so a pipeline a dispatch needs never waits behind the rest of the queue.
     std::function<void()> job;
     bool started = false;
+    // The job again, so an evicted pipeline can be compiled anew when a dispatch needs it (evict_if_idle), and when the
+    // pipeline was last needed (acquire), in steady_clock milliseconds.
+    std::function<void()> recipe;
+    std::int64_t last_used_ms = 0;
+
+    static std::int64_t now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    // The pipeline for a dispatch: compiled now if it is not (on first use, or after an eviction).
+    VkPipeline acquire() {
+        {
+            std::lock_guard lock(mutex);
+            last_used_ms = now_ms();
+            if (done) return pipeline;
+        }
+        return wait();
+    }
+
+    // An idle compiled pipeline is taken out (returned, for the caller to destroy) and the job made ready to run again.
+    // Only a pipeline no dispatch has asked for in `idle_ms`, so no command buffer still in flight uses it.
+    VkPipeline evict_if_idle(std::int64_t now, std::int64_t idle_ms) {
+        std::lock_guard lock(mutex);
+        if (!done || !pipeline || !recipe || now - last_used_ms < idle_ms) return VK_NULL_HANDLE;
+        const VkPipeline evicted = pipeline;
+        pipeline = VK_NULL_HANDLE;
+        done = false;
+        started = false;
+        job = recipe;
+        return evicted;
+    }
 
     // Runs the job unless it already ran or is running. True when this call ran it.
     bool run_if_unclaimed() {
