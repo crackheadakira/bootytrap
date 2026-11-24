@@ -5,6 +5,7 @@
 
 pub mod assemble;
 mod insn;
+pub mod setup;
 pub mod translate;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -260,6 +261,7 @@ pub struct Gen {
     pub block_label: String,
     pub build_meta: Json,
     pub nesting: Option<usize>,
+    pub v_interp_copy: HashMap<i64, (i64, i64)>,
     pub control_flow: String,
 }
 
@@ -385,6 +387,7 @@ impl Gen {
             block_label: "%entry".into(),
             build_meta: Json::Map(vec![]),
             nesting: None,
+            v_interp_copy: HashMap::new(),
             control_flow: String::new(),
         }
     }

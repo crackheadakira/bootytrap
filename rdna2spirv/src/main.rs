@@ -172,9 +172,14 @@ fn digest(dir: &str, jobs: usize, what: &str) -> ExitCode {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(path) = files.get(i) else { break };
                     let name = rdna2spirv::pystr::stem(path).to_string();
-                    if what == "module" {
-                        let line = match rdna2spirv::codegen::translate::translate(path) {
-                            Ok((text, _)) => Sha256::digest(text.as_bytes())
+                    if what == "module" || what == "ctx" {
+                        let res = if what == "ctx" {
+                            rdna2spirv::codegen::translate::context(path)
+                        } else {
+                            rdna2spirv::codegen::translate::translate(path).map(|r| r.0)
+                        };
+                        let line = match res {
+                            Ok(text) => Sha256::digest(text.as_bytes())
                                 .iter()
                                 .map(|b| format!("{b:02x}"))
                                 .collect(),
@@ -191,7 +196,12 @@ fn digest(dir: &str, jobs: usize, what: &str) -> ExitCode {
                         }
                         continue;
                     }
-                    let json = if what == "ir" {
+                    let json = if what == "meta" {
+                        match rdna2spirv::codegen::translate::meta(path) {
+                            Ok(j) => j,
+                            Err(e) => Json::Map(vec![("error".into(), Json::Str(e.0))]),
+                        }
+                    } else if what == "ir" {
                         match rdna2spirv::ir::parse_file(path) {
                             Ok(info) => info.to_json(),
                             Err(e) => Json::Str(format!("ERROR {e}")),
@@ -253,6 +263,21 @@ fn digest(dir: &str, jobs: usize, what: &str) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("synth") if args.len() >= 3 => {
+            let n = args
+                .iter()
+                .position(|a| a == "--per-form")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3);
+            match rdna2spirv::synth::run(&args[1], &args[2], n) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("ERROR: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Some("translate") if args.len() == 2 => {
             match rdna2spirv::codegen::translate::translate(&args[1]) {
                 Ok((text, _)) => {
@@ -266,8 +291,8 @@ fn main() -> ExitCode {
             }
         }
         Some(
-            cmd
-            @ ("ir-digest" | "prelude-digest" | "masks-digest" | "cfg-digest" | "module-digest"),
+            cmd @ ("ir-digest" | "prelude-digest" | "masks-digest" | "cfg-digest" | "module-digest"
+            | "ctx-digest" | "meta-digest"),
         ) if args.len() >= 2 => {
             let jobs = args
                 .iter()
@@ -279,7 +304,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rdna2spirv ir-digest|prelude-digest|masks-digest|cfg-digest|module-digest <dir> [--jobs N] | translate <file.s>"
+                "usage: rdna2spirv ir-digest|prelude-digest|masks-digest|cfg-digest|module-digest|ctx-digest <dir> [--jobs N] | translate <file.s>"
             );
             ExitCode::from(2)
         }

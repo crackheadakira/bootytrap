@@ -281,6 +281,8 @@ pub fn fold_far_branches(insns: Vec<Insn>) -> Vec<Insn> {
                     pc: g.pc,
                     target: Some(g.pc as i128 + 4 + k),
                     normalized: None,
+                    seq: None,
+                    ij: None,
                 });
                 i += 4;
                 continue;

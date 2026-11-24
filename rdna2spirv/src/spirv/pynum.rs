@@ -346,7 +346,7 @@ fn ldexp(x: f64, e: i32) -> f64 {
 }
 
 /// `struct.pack` of `x` in `width` bits, as unsigned bits; None = OverflowError.
-fn pack(x: f64, width: i128) -> Option<u64> {
+pub fn pack(x: f64, width: i128) -> Option<u64> {
     match width {
         16 => pack2(x).map(u64::from),
         32 => {

@@ -3,9 +3,12 @@
 
 pub mod cfg_structure;
 pub mod codegen;
+pub mod dxbc;
 pub mod fssm;
 pub mod ir;
 pub mod lane_masks;
 pub mod prelude;
 pub mod pystr;
+pub mod shader_meta;
 pub mod spirv;
+pub mod synth;

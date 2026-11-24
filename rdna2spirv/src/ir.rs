@@ -44,6 +44,24 @@ pub struct Operand {
 }
 
 impl Operand {
+    /// `x["r"]` of a single-register operand.
+    pub fn r1(&self) -> i64 {
+        match &self.r {
+            Some(Reg::One(r)) => *r,
+            _ => panic!("operand without a register number: {self:?}"),
+        }
+    }
+
+    /// `x.get("n", 1)`.
+    pub fn nn(&self) -> i64 {
+        self.n.unwrap_or(1)
+    }
+
+    /// `x.get("t", "")`.
+    pub fn tt(&self) -> &str {
+        self.t.as_deref().unwrap_or("")
+    }
+
     fn kind(k: &str) -> Operand {
         Operand {
             k: k.to_string(),
@@ -122,6 +140,19 @@ pub struct Insn {
     pub target: Option<i128>,
     /// Re-anchoring could not find the printed bytes in the blob (`translate`).
     pub normalized: Option<bool>,
+    /// Program order in a PS (`interp_copy_sources`).
+    pub seq: Option<i64>,
+    /// A computed-I/J v_interp site (`interp_ij_analysis`).
+    pub ij: Option<IjTag>,
+}
+
+/// `ins["ij"] = (kind, (p1 vdst, attr, chan), i VGPR, j VGPR)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IjTag {
+    pub p1: bool,
+    pub key: (i64, i64, i64),
+    pub i: i64,
+    pub j: i64,
 }
 
 impl Insn {
@@ -645,6 +676,8 @@ pub fn parse_line(line: &str) -> Option<Insn> {
         pc: 0,
         target: None,
         normalized: None,
+        seq: None,
+        ij: None,
     })
 }
 
