@@ -14,6 +14,11 @@ Next: the generator's spine. Straight-line programs first (3,249 of the corpus: 
 instruction families; a program the Rust side cannot translate yet is refused as "not ported", every other one is
 compared module for module.
 
+Scope first: the configuration the build uses (`shards.json`: `wave64_emulate: false`, no fallback flags,
+`STRUCTURED` on, `--opt` off). `--wave64-emulate` (`wave64_emulate_opt.py`, the generator's `x_*` methods), the
+fallback flags (`--bary-fallback`, `--f16-interp-fallback`, `--no-float-controls`, `--pc-tail-ubo`), `--dispatch-loop`
+and `--opt` come after parity on that configuration; until then the Rust side refuses them as not ported.
+
 Checks: `rdna2spirv/parity/compare.sh <ir|prelude> <dir of .s> [scratch]` runs `rdna2spirv <what>-digest` and the
 Python reference (`parity/py_<what>_digest.py`, which runs the tools' own code) and prints how many programs
 differ. The Python scripts there live only as long as the port does.
