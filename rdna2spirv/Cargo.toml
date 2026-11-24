@@ -1,0 +1,18 @@
+[package]
+name = "rdna2spirv"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "RDNA2 to SPIR-V shader translator (port of tools/rdna2spirv.py)"
+
+[lib]
+name = "rdna2spirv"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "spirv-asm"
+path = "src/bin/spirv_asm.rs"
+
+[profile.release]
+panic = "unwind"
