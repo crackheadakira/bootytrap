@@ -1,5 +1,5 @@
 //! `rdna2spirv`: the translator's command line. Subcommands while the port is in progress:
-//!   ir-digest <dir> [--jobs N]   parse every .s listing in <dir>; print "<name>\t<sha256 of the IR as Python's
+//!   ir-digest | prelude-digest <dir> [--jobs N]   parse every .s listing in <dir>; print "<name>\t<sha256 of the IR as Python's
 //!                                json.dumps(sort_keys=True)>" per file, sorted by name, progress on stderr
 
 use std::io::Write;
@@ -7,9 +7,10 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rdna2spirv::pystr::Json;
 use sha2::{Digest, Sha256};
 
-fn ir_digest(dir: &str, jobs: usize) -> ExitCode {
+fn digest(dir: &str, jobs: usize, what: &str) -> ExitCode {
     let mut files: Vec<String> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
             .filter_map(|e| e.ok())
@@ -33,27 +34,33 @@ fn ir_digest(dir: &str, jobs: usize) -> ExitCode {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(path) = files.get(i) else { break };
-                    let line = match rdna2spirv::ir::parse_file(path) {
-                        Ok(info) => {
-                            let digest = Sha256::digest(info.to_json().dumps().as_bytes());
-                            (
-                                info.name.clone(),
-                                digest
-                                    .iter()
-                                    .map(|b| format!("{b:02x}"))
-                                    .collect::<String>(),
-                            )
+                    let name = rdna2spirv::pystr::stem(path).to_string();
+                    let json = if what == "ir" {
+                        match rdna2spirv::ir::parse_file(path) {
+                            Ok(info) => info.to_json(),
+                            Err(e) => Json::Str(format!("ERROR {e}")),
                         }
-                        Err(e) => (
-                            rdna2spirv::pystr::stem(path).to_string(),
-                            format!("ERROR {e}"),
-                        ),
+                    } else {
+                        match rdna2spirv::prelude::prelude(path) {
+                            Ok(p) => p.to_json(),
+                            Err(e) => Json::Map(vec![
+                                ("name".into(), Json::Str(name.clone())),
+                                ("error".into(), Json::Str(e.0)),
+                            ]),
+                        }
                     };
+                    let text = json.dumps();
+                    let digest: String = Sha256::digest(text.as_bytes())
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    let keep_text = std::env::var_os("RDNA2SPIRV_DIGEST_TEXT").is_some();
+                    let line = (name, if keep_text { text } else { digest });
                     results.lock().unwrap().push(line);
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if n % 2000 == 0 || n == files.len() {
                         eprintln!(
-                            "ir-digest: {n}/{} files, {:.1} s",
+                            "{what}-digest: {n}/{} files, {:.1} s",
                             files.len(),
                             start.elapsed().as_secs_f64()
                         );
@@ -74,17 +81,17 @@ fn ir_digest(dir: &str, jobs: usize) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("ir-digest") if args.len() >= 2 => {
+        Some(cmd @ ("ir-digest" | "prelude-digest")) if args.len() >= 2 => {
             let jobs = args
                 .iter()
                 .position(|a| a == "--jobs")
                 .and_then(|i| args.get(i + 1))
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-            ir_digest(&args[1], jobs)
+            digest(&args[1], jobs, cmd.trim_end_matches("-digest"))
         }
         _ => {
-            eprintln!("usage: rdna2spirv ir-digest <dir> [--jobs N]");
+            eprintln!("usage: rdna2spirv ir-digest|prelude-digest <dir> [--jobs N]");
             ExitCode::from(2)
         }
     }
