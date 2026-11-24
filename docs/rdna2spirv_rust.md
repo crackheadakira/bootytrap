@@ -1,6 +1,22 @@
 # rdna2spirv in Rust
 
-Status: plan, 2026-11-24. Nothing is ported yet.
+Status: in progress. Ported and identical to the Python (2026-11-24):
+
+| Stage | Python | Rust | Checked on |
+|---|---|---|---|
+| SPIR-V assembler | `spirv_asm.py` + tables | `src/spirv/` | 800 corpus modules, 20,079 literal edge cases |
+| Disassembly → IR | `shader_ir.py` | `src/ir.rs` | all 26,503 game + 29 FSPX listings (`ir`) |
+| FSSM readers | `fssm_header.py` (the parts the translator reads) | `src/fssm.rs` | through the prelude |
+| `translate()` up to `Gen` | `rdna2spirv.py` | `src/prelude.rs` | all 26,503 + 29 listings (`prelude`) |
+
+Next: the generator's spine. Straight-line programs first (3,249 of the corpus: `park_masks`, `shader_meta.collect`,
+`Gen.insns`, `assemble`), then the branching path (basic blocks, `cfg_structure`, the dispatch loop), then the
+instruction families; a program the Rust side cannot translate yet is refused as "not ported", every other one is
+compared module for module.
+
+Checks: `rdna2spirv/parity/compare.sh <ir|prelude> <dir of .s> [scratch]` runs `rdna2spirv <what>-digest` and the
+Python reference (`parity/py_<what>_digest.py`, which runs the tools' own code) and prints how many programs
+differ. The Python scripts there live only as long as the port does.
 
 The RDNA2 → SPIR-V translator (`tools/rdna2spirv.py` and the modules it imports, 27,264 lines of Python) moves to
 a Rust crate, `rdna2spirv/`, with two faces:
