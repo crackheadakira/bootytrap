@@ -229,6 +229,8 @@ bool device_supports_ray_tracing(ID3D12Device* device);
 // extension, or for a texture.
 HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const D3D12_RESOURCE_DESC& desc,
                                       REFIID riid, void** out);
+// Gives a layer texture its console address (what its GetGPUVirtualAddress returns), for device slot 127.
+void set_resource_title_va(ID3D12Resource* resource, std::uint64_t va);
 // The VkAccelerationStructureKHR registered for `va` on `device`, or VK_NULL_HANDLE. For tests.
 VkAccelerationStructureKHR vulkan_acceleration_structure(ID3D12Device* device, D3D12_GPU_VIRTUAL_ADDRESS va);
 
@@ -271,11 +273,11 @@ std::uint64_t device_arena_size(ID3D12Device* device);
 // XMemAlloc, which a title may hook to put the heap at an address of its own and then checks that
 // GetCPUDescriptorHandleForHeapStart returns it (the retail executable, RVA 0x1cf336a). When a placement function is
 // set, a shader-visible heap asks it for its CPU storage (NumDescriptors * descriptor size bytes); a null result keeps
-// the heap in the arena as before. Such a heap keeps its GPU half in the arena, and sync_placed_descriptor_heaps()
-// copies every placed heap's CPU bytes there: call it before work that reads descriptors is submitted.
+// the heap in the arena as before. Such a heap keeps its GPU half in the arena, and sync_table_descriptors() copies
+// the tables a submitted list binds there. The title's heap memory is a mapped section view whose protection cannot
+// change (VirtualProtect: error 87), so its writes cannot be tracked by page faults (src/write_tracker.h).
 using DescriptorHeapPlacement = void* (*)(std::size_t bytes);
 void set_descriptor_heap_placement(DescriptorHeapPlacement placement);
-void sync_placed_descriptor_heaps();
 
 // The bindless set 0 a device with VulkanDeviceInfo::bindless keeps (vulkan_bindless.h), and its layout: what a
 // pipeline whose shader declares set-0 bindings is created with and binds. Null without such a set. The set is
@@ -381,6 +383,13 @@ void sync_table_buffers(std::uint64_t table, unsigned count);
 std::string diag_describe_va(std::uint64_t va);
 int diag_tsharp_status(const std::uint32_t words[8]);
 bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes);
+// A descriptor table about to be submitted (console list slots 35/36): its `count` descriptors at arena VA `table`
+// are copied from the title-placed heap holding them, whose CPU half the title writes. Nothing for a heap in the arena.
+void sync_table_descriptors(std::uint64_t table, std::uint32_t count);
+// The descriptors a table parameter of `signature` reaches (RootArgumentLayout), or 0 when not known.
+std::uint32_t root_table_descriptors(ID3D12RootSignature* signature, unsigned parameter);
+bool diag_read_placed_title(std::uint64_t va, void* out, std::size_t bytes, std::uint64_t* heap_va,
+                            std::uint64_t* heap_bytes, const void** title);
 bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary);
 // Set while device slot 57 creates a console pipeline: the graphics pipeline made on this thread takes its attachment
 // formats from the targets each draw binds (leonida::GraphicsPipeline::formats_from_targets).
@@ -399,7 +408,11 @@ struct RootArgumentLayout {
         std::uint32_t user_offset;     // graphics: first dword; unused for a parameter with no dwords
         std::uint32_t constant_count;  // constants only
         std::uint32_t compute_offset = rt::rootsig::kNoSgpr;  // compute: first user SGPR
+        // A table: how many descriptors from its start its ranges reach (an unbounded range counts
+        // kUnboundedTableDescriptors), the bytes copied from a title-placed heap when the table is submitted.
+        std::uint32_t table_descriptors = 0;
     };
+    static constexpr std::uint32_t kUnboundedTableDescriptors = 4096;
     std::vector<Parameter> parameters;
     bool graphics_ok = true;
     bool compute_ok = true;

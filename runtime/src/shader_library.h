@@ -529,6 +529,7 @@ inline std::vector<std::uint8_t> fssm_program(std::span<const std::uint8_t> byte
     std::uint32_t unpacked;
     std::memcpy(&unpacked, blob.data() + 16, 4);
     std::vector<std::uint8_t> out;
+    out.reserve(unpacked);
     if (!zlib_inflate(blob.subspan(24), out, unpacked) || out.size() != unpacked) return {};
     return out;
 }
@@ -796,12 +797,28 @@ public:
             return all;
         }
         if (all.size() > 1) {
-            const auto first = spirv(*all.front());
-            for (std::size_t i = 1; i < all.size(); ++i) {
-                if (first.empty() || spirv(*all[i]) != first) {
+            // Whether these modules agree is fixed per program: decided once (it reads every candidate's module).
+            {
+                std::lock_guard lock(cache_mutex_);
+                if (const auto it = ambiguous_.find(hash); it != ambiguous_.end()) {
+                    if (!it->second) return all;
                     if (ambiguous) *ambiguous = true;
                     return {};
                 }
+            }
+            bool differ = false;
+            const auto first = spirv_shared(*all.front());
+            for (std::size_t i = 1; i < all.size() && !differ; ++i) {
+                const auto other = spirv_shared(*all[i]);
+                differ = first->empty() || (other != first && *other != *first);
+            }
+            {
+                std::lock_guard lock(cache_mutex_);
+                ambiguous_.emplace(hash, differ);
+            }
+            if (differ) {
+                if (ambiguous) *ambiguous = true;
+                return {};
             }
         }
         return all;
@@ -810,10 +827,12 @@ public:
     // The module's words, or empty when <dir>/<name>.spv is missing or not SPIR-V. Read in one piece (an ifstream
     // read here went through MSVC's per-character _Fgetc, and pipelines created on the title's job workers waited
     // minutes on multi-megabyte modules), and kept: derived and per-format pipelines reuse the same modules.
-    std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const {
+    // Shared, not copied: the title creates compute pipelines on a dozen job workers at once, and a copy of a
+    // multi-megabyte module made under cache_mutex_ queued them all behind each other.
+    std::shared_ptr<const std::vector<std::uint32_t>> spirv_shared(const ShaderEntry& entry) const {
         {
             std::lock_guard lock(cache_mutex_);
-            if (const auto it = cache_.find(entry.name); it != cache_.end()) return *it->second;
+            if (const auto it = cache_.find(entry.name); it != cache_.end()) return it->second;
         }
         auto path = dir_;
         path += "/" + entry.name + ".spv";
@@ -829,15 +848,20 @@ public:
             }
             std::fclose(f);
         }
-        if (words.empty()) return words;
+        auto shared = std::make_shared<const std::vector<std::uint32_t>>(std::move(words));
+        if (shared->empty()) return shared;
         std::lock_guard lock(cache_mutex_);
-        const std::size_t bytes = words.size() * 4;
+        const std::size_t bytes = shared->size() * 4;
+        if (const auto it = cache_.find(entry.name); it != cache_.end()) return it->second;  // read twice at once
         if (cache_bytes_ + bytes <= kCacheLimit) {
             cache_bytes_ += bytes;
-            cache_.emplace(entry.name, std::make_shared<const std::vector<std::uint32_t>>(words));
+            cache_.emplace(entry.name, shared);
         }
-        return words;
+        return shared;
     }
+
+    // A copy, for a caller that patches the words.
+    std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const { return *spirv_shared(entry); }
 
 private:
     static std::FILE* open_binary(const std::filesystem::path& path) {
@@ -851,6 +875,7 @@ private:
     mutable std::mutex cache_mutex_;
     mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<std::uint32_t>>> cache_;
     mutable std::size_t cache_bytes_ = 0;
+    mutable std::unordered_map<std::string, bool> ambiguous_;  // program_candidates: fspx code sha256 -> modules differ
 
     // A non-negative integer field, or 0 when it is missing, not a number or out of range.
     static std::uint32_t u32(const Json* value) {

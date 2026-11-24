@@ -99,6 +99,10 @@ ID3D12Device* device_proxy_real_device(const void* device);
 using PlacedAtVaHandler = HRESULT (*)(ID3D12Device* real, void* va, const D3D12_RESOURCE_DESC& desc, REFIID riid,
                                       void** out);
 void set_placed_at_va_handler(PlacedAtVaHandler handler);
+// Gives a layer texture the console address of its memory (its GetGPUVirtualAddress then), for device slot 127's
+// committed textures; the Vulkan layer registers it (rt::d3d12::set_resource_title_va).
+using TitleVaHandler = void (*)(ID3D12Resource* resource, std::uint64_t va);
+void set_title_va_handler(TitleVaHandler handler);
 
 // True for slots the proxy handles itself rather than forwarding verbatim: IUnknown (0-2), 8 and 75 (queue
 // proxies), 9 (allocator proxies), 14, 31/34/35/45/46/50 (proxies unwrapped), 32 and 36 (fence proxies), 48/73 and
@@ -168,9 +172,6 @@ std::uint64_t heap_slot_hits(unsigned slot);
 bool heap_slot_first_call_seen(unsigned slot);
 void reset_device_proxy_stats();
 
-// A function the Xbox queue proxy calls in ExecuteCommandLists before submitting (gta6rt sets it to
-// rt::d3d12::sync_placed_descriptor_heaps). Null by default.
-void set_before_execute_hook(void (*hook)());
 
 // The title's XMemAlloc hook (its __XMemAllocationHooks__ export), which committed resources made through the
 // proxy report their console size to (gta6rt sets it). Null by default.

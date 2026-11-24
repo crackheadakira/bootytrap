@@ -209,6 +209,15 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
                 const auto op = r.ExceptionInformation[0];
                 f += ",\"access\":" + quote(op == 0 ? "read" : op == 1 ? "write" : "execute") +
                      ",\"address\":" + quote(hex(r.ExceptionInformation[1]));
+                // What the faulting address is: committed or not, its protection now and at allocation, the kind of
+                // memory (image, mapped view, private) and the allocation it belongs to.
+                MEMORY_BASIC_INFORMATION m{};
+                if (VirtualQuery(reinterpret_cast<const void*>(r.ExceptionInformation[1]), &m, sizeof(m)))
+                    f += ",\"memory\":" + quote("state=" + hex(m.State) + " protect=" + hex(m.Protect) + " type=" +
+                                                 hex(m.Type) + " base=" + hex(reinterpret_cast<uint64_t>(m.BaseAddress)) +
+                                                 " size=" + hex(m.RegionSize) + " allocation=" +
+                                                 hex(reinterpret_cast<uint64_t>(m.AllocationBase)) +
+                                                 " allocation_protect=" + hex(m.AllocationProtect));
                 // A call through a null or bad pointer leaves no frame to unwind from; the return address is the
                 // word at RSP, which names the call site.
                 if (op == 8 && info.ContextRecord) {

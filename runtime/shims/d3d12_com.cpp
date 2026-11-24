@@ -1471,8 +1471,11 @@ public:
         last_result_ = queue_.execute(recorded, [&graphics] { return pin_lists(graphics); });
         d3d12_trace::record(method, last_result_ == leonida::ReplayResult::success ? "ok" : "failed");
         if (last_result_ != leonida::ReplayResult::success)
-            std::fprintf(stderr, "[rt] d3d12: ExecuteCommandLists failed: %s; nothing was submitted\n",
-                         name(last_result_));
+            std::fprintf(stderr, "[rt] d3d12: ExecuteCommandLists failed: %s%s%s; nothing was submitted\n",
+                         name(last_result_),
+                         last_result_ == leonida::ReplayResult::unresolved_resource ? ": " : "",
+                         last_result_ == leonida::ReplayResult::unresolved_resource
+                             ? leonida::unresolved_what().c_str() : "");
     }
 
     // A copy list's timestamps go to COPY_QUEUE_TIMESTAMP heaps and every other list's to TIMESTAMP heaps.
