@@ -11,8 +11,11 @@ Status: in progress. Ported and identical to the Python (2026-11-24/25):
 | `lane_masks` | `lane_masks.py` | `src/lane_masks.rs` | all 26,503 listings as one block each (`masks`) |
 | Basic blocks, `cfg_structure` | `rdna2spirv.py`, `cfg_structure.py` | `src/prelude.rs`, `src/cfg_structure.rs` | all 26,503 (`cfg`) |
 | `Gen` foundation, `assemble` + finishing passes, CS set-up, straight-line `translate()` | `rdna2spirv.py` | `src/codegen/` | 4,608 synthetic no-op CS programs (`module`, phase 1) |
+| Stage set-up (PS/VS/GS/MS/CS), DXBC readers | `rdna2spirv.py` | `src/codegen/{translate,setup}.rs`, `src/dxbc.rs` | all 26,503 + 29 contexts with an empty body (`ctx`) |
+| `shader_meta` | `shader_meta.py` | `src/shader_meta.rs` | all 26,503 + 29 (`meta`) |
 
-Next: phase 2 of the plan below (stage set-up, `shader_meta`, every corpus context with an empty body).
+Next: phase 3, the `_insn` chain in chain order (its families are interleaved and the first match wins), chunk by
+chunk, each checked on `rdna2spirv synth <disasm> <out> [--per-form N]` programs with `compare.sh module`.
 
 Phase 1 notes: the generator lives in `src/codegen/` (`gen` is a reserved word in Rust 2024). `assemble` still
 refuses, as not ported, the barrier rounds (phase 4) and the buffer-format tables (`uses_fmt_size`, typed store views,
@@ -25,7 +28,7 @@ Scope first: the configuration the build uses (`shards.json`: `wave64_emulate: f
 fallback flags (`--bary-fallback`, `--f16-interp-fallback`, `--no-float-controls`, `--pc-tail-ubo`), `--dispatch-loop`
 and `--opt` come after parity on that configuration; until then the Rust side refuses them as not ported.
 
-Checks: `rdna2spirv/parity/compare.sh <ir|prelude|masks|cfg|module> <dir of .s> [scratch]` runs `rdna2spirv <what>-digest` and the
+Checks: `rdna2spirv/parity/compare.sh <ir|prelude|masks|cfg|module|ctx|meta> <dir of .s> [scratch]` runs `rdna2spirv <what>-digest` and the
 Python reference (`parity/py_<what>_digest.py`, which runs the tools' own code) and prints how many programs
 differ. The Python scripts there live only as long as the port does.
 
