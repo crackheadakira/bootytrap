@@ -5,6 +5,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+
+#include <cfloat>
 #define PSAPI_VERSION 2
 #include <psapi.h>
 
@@ -228,13 +230,31 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(frame.extent.width), float(frame.extent.height));
     io.DeltaTime = std::max(frame_time / 1000.0f, 1e-4f);
+    {  // The mouse, while the title's window (this process's foreground window) has focus. The title hides the OS
+       // cursor, so ImGui draws its own while the pointer is over the overlay.
+        HWND window = GetForegroundWindow();
+        DWORD process = 0;
+        if (window) GetWindowThreadProcessId(window, &process);
+        POINT cursor{};
+        RECT client{};
+        if (window && process == GetCurrentProcessId() && GetCursorPos(&cursor) && ScreenToClient(window, &cursor) &&
+            GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
+            io.AddMousePosEvent(float(cursor.x) * float(frame.extent.width) / float(client.right),
+                                float(cursor.y) * float(frame.extent.height) / float(client.bottom));
+            io.AddMouseButtonEvent(0, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+        } else {
+            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+            io.AddMouseButtonEvent(0, false);
+        }
+        io.MouseDrawCursor = io.WantCaptureMouse;  // last frame's: over or dragging the overlay
+    }
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
-    ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.78f);
     ImGui::Begin("Leonida", nullptr,
-                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);
+                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
 
     const auto since = [&](const stats::Counter& counter) {
         const std::int64_t last = counter.last_ns.load();
@@ -251,6 +271,15 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
                                static_cast<unsigned long long>(counter.count.load()), seconds);
     };
 
+    {  // time since the process started, which is when the title's own boot clock starts too
+        FILETIME created{}, exited{}, kernel{}, user{}, now_time{};
+        GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+        GetSystemTimeAsFileTime(&now_time);
+        const auto ticks = [](const FILETIME& t) { return (std::uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+        const double seconds = double(ticks(now_time) - ticks(created)) / 1e7;
+        ImGui::Text("Time %d:%04.1f since launch   frame %llu", int(seconds / 60), seconds - 60.0 * int(seconds / 60),
+                    static_cast<unsigned long long>(stats::present_x.count.load()));
+    }
     ImGui::Text("FPS %.1f   frame %.2f ms (min %.2f, max %.2f)", avg > 0 ? 1000.0f / avg : 0.0f, avg, lo, hi);
     char overlay_text[32];
     std::snprintf(overlay_text, sizeof(overlay_text), "%.2f ms", frame_time);
@@ -309,6 +338,60 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
                 ImGui::TextColored(ImVec4(1, 0.35f, 0.3f, 1), "%llu", static_cast<unsigned long long>(r.count.unsupported));
         }
         ImGui::EndTable();
+    }
+    if (ImGui::CollapsingHeader("Failures", ImGuiTreeNodeFlags_DefaultOpen)) {
+        // Methods with failed or unsupported calls, most first, then the latest such calls.
+        std::vector<const Row*> bad;
+        for (const Row& r : s.rows)
+            if (r.count.failed || r.count.unsupported) bad.push_back(&r);
+        std::sort(bad.begin(), bad.end(), [](const Row* a, const Row* b) {
+            return a->count.failed + a->count.unsupported > b->count.failed + b->count.unsupported;
+        });
+        if (bad.empty()) ImGui::TextUnformatted("none");
+        for (const Row* r : bad)
+            ImGui::TextColored(ImVec4(1, 0.5f, 0.35f, 1), "%6llu failed  %6llu unsupported  %s",
+                               static_cast<unsigned long long>(r->count.failed),
+                               static_cast<unsigned long long>(r->count.unsupported), r->method);
+        std::array<stats::Call, 16> latest{};
+        std::uint64_t latest_total = 0;
+        {
+            stats::Calls& c = stats::calls();
+            std::lock_guard lock(c.mutex);
+            latest = c.failures;
+            latest_total = c.failure_total;
+        }
+        for (std::uint64_t i = 0; i < latest.size() && i < latest_total && i < 8; ++i) {
+            const stats::Call& call = latest[(latest_total - 1 - i) % latest.size()];
+            ImGui::TextColored(ImVec4(0.9f, 0.6f, 0.5f, 1), "  -%7.2fs  %s  %s", ms(now - call.ns) / 1000.0,
+                               call.method ? call.method : "?", call.outcome ? call.outcome : "");
+        }
+    }
+    if (ImGui::CollapsingHeader("Files", ImGuiTreeNodeFlags_DefaultOpen)) {
+        stats::Files& files = stats::files();
+        std::array<stats::FileEvent, 12> opened{};
+        stats::FileEvent read{};
+        std::uint64_t opened_total = 0, reads = 0;
+        {
+            std::lock_guard lock(files.mutex);
+            opened = files.recent;
+            opened_total = files.total;
+            read = files.last_read;
+            reads = files.reads;
+        }
+        if (reads)
+            ImGui::Text("last read  -%7.1fs  %s  (%llu DirectStorage requests)", ms(now - read.ns) / 1000.0, read.path,
+                        static_cast<unsigned long long>(reads));
+        else
+            ImGui::TextUnformatted("last read  none yet");
+        // newest first
+        for (std::uint64_t i = 0; i < opened.size() && i < opened_total; ++i) {
+            const stats::FileEvent& e = opened[(opened_total - 1 - i) % opened.size()];
+            if (e.error)
+                ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "-%7.1fs  %s  (error %lu)", ms(now - e.ns) / 1000.0,
+                                   e.path, e.error);
+            else
+                ImGui::Text("-%7.1fs  %s", ms(now - e.ns) / 1000.0, e.path);
+        }
     }
     if (ImGui::CollapsingHeader("Recent D3D12 calls", ImGuiTreeNodeFlags_DefaultOpen)) {
         for (const stats::Call& call : recent) {

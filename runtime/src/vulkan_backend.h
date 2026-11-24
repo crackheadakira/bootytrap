@@ -955,7 +955,10 @@ public:
         replay_.dispatch = vk.vkCmdDispatch;
         replay_.compute_pipeline = [this](std::uintptr_t id) -> const ComputePipeline* {
             const auto it = pipelines_.find(id);
-            return it == pipelines_.end() ? nullptr : &it->second;
+            if (it == pipelines_.end()) return nullptr;
+            // A pipeline first used while its compile is still running waits for it here.
+            if (!it->second.pipeline && it->second.deferred) it->second.pipeline = it->second.deferred->wait();
+            return &it->second;
         };
         replay_.bind_vertex_buffers2 = vk.vkCmdBindVertexBuffers2;
         replay_.bind_index_buffer = vk.vkCmdBindIndexBuffer;
@@ -1119,6 +1122,20 @@ public:
         replay_.end_label = labels.cmd_end;
     }
     bool debug_labels() const { return labels_.complete(); }
+
+    // The buffer resource whose range holds `va` (diagnostics): its id and where its range starts, or false.
+    bool buffer_resource_at(std::uint64_t va, ResourceId& id, std::uint64_t& start, std::uint64_t& size) {
+        std::shared_lock lock(resource_mutex_);
+        BufferVaIndex<ResourceId>::Hit hit{};
+        std::uint64_t left = 1;
+        if (!buffer_vas_.find(va, hit, left)) return false;
+        const auto it = resources_.find(hit.id);
+        if (it == resources_.end()) return false;
+        id = hit.id;
+        start = it->second.va;
+        size = it->second.size;
+        return true;
+    }
 
     // Registers a resource in its D3D12 initial state (a legacy state; images get the matching layout).
     // The image must already be in that layout, e.g. transitioned from UNDEFINED at creation.

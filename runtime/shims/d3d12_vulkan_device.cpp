@@ -50,6 +50,9 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <functional>
+#include <condition_variable>
+#include <deque>
 #include <set>
 #include <string>
 #include <type_traits>
@@ -1422,6 +1425,8 @@ struct DeviceState {
 };
 
 DeviceState* g_arena_state = nullptr;  // the device whose arena stands for the console's GPU address space
+std::mutex g_title_arena_mutex;
+std::unordered_map<std::uint64_t, bool> g_title_arena_pages;  // 64 KiB page -> copied into the arena (sync_title_arena)
 
 }  // namespace
 
@@ -1432,10 +1437,9 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || va >= state->arena.size) return false;
     size = std::min<std::uint64_t>(size, state->arena.size - va);
-    static std::mutex mutex;
-    static std::unordered_map<std::uint64_t, bool> pages;  // 64 KiB page -> ours
+    auto& pages = g_title_arena_pages;
     constexpr std::uint64_t kPage = 64 * 1024;
-    std::lock_guard lock(mutex);
+    std::lock_guard lock(g_title_arena_mutex);
     for (std::uint64_t page = va / kPage; page <= (va + size - 1) / kPage; ++page) {
         auto [it, fresh] = pages.emplace(page, false);
         if (fresh) {
@@ -1452,6 +1456,108 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
         const std::uint64_t from = std::max(va, page * kPage), to = std::min(va + size, (page + 1) * kPage);
         std::memcpy(state->arena.mapped + from, reinterpret_cast<const void*>(from), std::size_t(to - from));
     }
+    return true;
+}
+
+// ---- the diagnostic run (src/diag_log.h) ----
+
+std::string diag_describe_va(std::uint64_t va) {
+    char text[160];
+    {
+        std::shared_lock lock(g_mirrors_mutex);
+        for (const TitleMirror& m : g_mirrors)
+            if (va >= m.va && va < m.va + m.size) {
+                std::snprintf(text, sizeof(text), "mirror 0x%llx+0x%llx", (unsigned long long)m.va,
+                              (unsigned long long)(va - m.va));
+                return text;
+            }
+    }
+    {
+        std::lock_guard lock(g_title_arena_mutex);
+        if (const auto it = g_title_arena_pages.find(va / (64 * 1024)); it != g_title_arena_pages.end())
+            return it->second ? "title page copied into the arena" : "title page the arena could not take";
+    }
+    DeviceState* state = g_arena_state;
+    if (state && state->context) {
+        leonida::ResourceId id = 0;
+        std::uint64_t start = 0, size = 0;
+        if (state->context->buffer_resource_at(va, id, start, size)) {
+            std::snprintf(text, sizeof(text), "layer buffer %p +0x%llx of 0x%llx", reinterpret_cast<void*>(id),
+                          (unsigned long long)(va - start), (unsigned long long)size);
+            return text;
+        }
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    const bool title = VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT;
+    return title ? "UNBACKED (title memory the GPU never sees)" : "UNBACKED (not even title memory)";
+}
+
+bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->arena.mapped || va + bytes > state->arena.size) return false;
+    std::memcpy(out, state->arena.mapped + va, bytes);
+    return true;
+}
+
+int diag_tsharp_status(const std::uint32_t words[8]) {
+    DeviceState* state = g_arena_state;
+    if (!state) return -1;
+    leonida::DescriptorKey key{};
+    std::memcpy(key.data(), words, sizeof(key));
+    std::lock_guard lock(state->descriptor_mutex);
+    return state->image_entries.count(key) ? 1 : 0;
+}
+
+bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary) {
+    if (!resource) return false;
+    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    char text[256];
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        std::snprintf(text, sizeof(text), "buffer of %llu bytes (not dumped)", (unsigned long long)desc.Width);
+        summary = text;
+        return false;
+    }
+    ID3D12Device* device = nullptr;
+    if (FAILED(resource->GetDevice(IID_PPV_ARGS(&device)))) return false;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT rows = 0;
+    UINT64 row_bytes = 0, total = 0;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &rows, &row_bytes, &total);
+    device->Release();
+    if (!rows || !row_bytes || row_bytes * rows > (256ull << 20)) return false;
+    std::vector<std::uint8_t> bytes(std::size_t(row_bytes * rows));
+    const HRESULT hr = resource->ReadFromSubresource(bytes.data(), UINT(row_bytes), UINT(row_bytes * rows), 0, nullptr);
+    if (FAILED(hr)) {
+        std::snprintf(text, sizeof(text), "%llux%u format %u: ReadFromSubresource failed 0x%08lx",
+                      (unsigned long long)desc.Width, desc.Height, unsigned(desc.Format), (unsigned long)hr);
+        summary = text;
+        return false;
+    }
+    std::uint64_t sum = 1469598103934665603ull, nonzero = 0;
+    for (const std::uint8_t b : bytes) {
+        sum = (sum ^ b) * 1099511628211ull;
+        nonzero += b != 0;
+    }
+    const std::size_t texel = std::max<std::size_t>(1, std::size_t(row_bytes / std::max<UINT64>(1, desc.Width)));
+    bool uniform = true;
+    for (std::size_t i = texel; i < bytes.size() && uniform; i += texel)
+        uniform = std::memcmp(bytes.data(), bytes.data() + i, texel) == 0;
+    if (std::FILE* f = std::fopen(file.c_str(), "wb")) {
+        std::fwrite(bytes.data(), 1, bytes.size(), f);
+        std::fclose(f);
+    }
+    std::string first;
+    for (std::size_t i = 0; i < std::min<std::size_t>(texel, 16); ++i) {
+        char b[4];
+        std::snprintf(b, sizeof(b), "%02x", bytes[i]);
+        first += b;
+    }
+    std::snprintf(text, sizeof(text),
+                  "%llux%u format %u row %llu rows %u: checksum %016llx, %.1f%% nonzero bytes, %s (first texel %s)",
+                  (unsigned long long)desc.Width, desc.Height, unsigned(desc.Format), (unsigned long long)row_bytes,
+                  rows, (unsigned long long)sum, 100.0 * double(nonzero) / double(bytes.size()),
+                  uniform ? "UNIFORM" : "varied", first.c_str());
+    summary = text;
     return true;
 }
 
@@ -3377,6 +3483,45 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
     return S_OK;
 }
 
+// The threads that compile pipelines in the background (PipelineState::create_compute): half the cores, at least two.
+class CompilePool {
+public:
+    CompilePool() {
+        const unsigned n = std::max(2u, std::thread::hardware_concurrency() / 2);
+        for (unsigned i = 0; i < n; ++i)
+            threads_.emplace_back([this] {
+                for (;;) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock lock(mutex_);
+                        wake_.wait(lock, [&] { return !tasks_.empty(); });
+                        task = std::move(tasks_.front());
+                        tasks_.pop_front();
+                    }
+                    task();
+                }
+            });
+    }
+    void post(std::function<void()> task) {
+        {
+            std::lock_guard lock(mutex_);
+            tasks_.push_back(std::move(task));
+        }
+        wake_.notify_one();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::deque<std::function<void()>> tasks_;
+    std::vector<std::thread> threads_;
+};
+
+CompilePool& compile_pool() {
+    static CompilePool* pool = new CompilePool;  // never destroyed: its threads live as long as the process
+    return *pool;
+}
+
 class PipelineState final
     : public Child<PipelineState, XboxPipelineStateStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable,
                    ID3D12PipelineState> {
@@ -3389,6 +3534,7 @@ public:
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
         if (registered_) device_.context->remove_pipeline(id());
+        if (pipeline_.deferred) pipeline_.pipeline = pipeline_.deferred->wait();  // the compile uses module_ and layout
         if (pipeline_.pipeline) vk.vkDestroyPipeline(dev, pipeline_.pipeline, nullptr);
         if (pipeline_.layout) vk.vkDestroyPipelineLayout(dev, pipeline_.layout, nullptr);
         if (module_) vk.vkDestroyShaderModule(dev, module_, nullptr);
@@ -4012,8 +4158,11 @@ public:
         recipe_.depth = depth;
         recipe_.blends = std::move(blends);
         recipe_.blend = blend;
-        graphics_.pipeline = build(0);
-        if (!graphics_.pipeline) return E_FAIL;
+        // A console pipeline (device slot 57/55) is built per draw for the formats it binds (format_variant), so it
+        // has no base pipeline: compiling one here held the title's job workers in the driver (its slot-57 jobs create
+        // pipelines during boot, and the UI could not start until they finished).
+        graphics_.pipeline = t_formats_from_targets ? VK_NULL_HANDLE : build(0);
+        if (!graphics_.pipeline && !t_formats_from_targets) return E_FAIL;
         graphics_.variant = [this](std::uint32_t unbound) { return variant(unbound); };
         if (t_formats_from_targets) {
             graphics_.formats_from_targets = true;
@@ -4128,9 +4277,32 @@ public:
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_size{};
         subgroup_size_for(*entry, required_size, pipeline_info.stage);
         pipeline_info.layout = pipeline_.layout;
-        if (vk.vkCreateComputePipelines(dev, device_.pipeline_cache(), 1, &pipeline_info, nullptr, &pipeline_.pipeline) !=
-            VK_SUCCESS)
-            return E_FAIL;
+        // Compiled in the background (compile_pool): the driver takes minutes over some translated shaders (the
+        // title's RaytracingResolve compute programs: 85-106 s each on RADV, some longer), and the title creates its
+        // compute pipelines on its job workers during boot, so a synchronous compile held every worker and stalled the
+        // boot. A dispatch that needs the pipeline first waits for it (VulkanContext's compute_pipeline lookup).
+        pipeline_.deferred = std::make_shared<leonida::DeferredCompile>();
+        {
+            auto deferred = pipeline_.deferred;
+            const VkPipelineCache cache = device_.pipeline_cache();
+            const auto create = vk.vkCreateComputePipelines;
+            const std::string name = entry->name;
+            const void* const size_here = &required_size;  // what pipeline_info's stage chains, on this stack
+            compile_pool().post([=]() mutable {
+                VkComputePipelineCreateInfo info = pipeline_info;
+                VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size = required_size;
+                size.pNext = nullptr;
+                if (info.stage.pNext == size_here) info.stage.pNext = &size;
+                const ULONGLONG start = GetTickCount64();
+                VkPipeline built = VK_NULL_HANDLE;
+                if (create(dev, cache, 1, &info, nullptr, &built) != VK_SUCCESS) built = VK_NULL_HANDLE;
+                const ULONGLONG took = GetTickCount64() - start;
+                if (took > 2000 || !built)
+                    std::fprintf(stderr, "[rt] d3d12: compute pipeline %s compiled in %llu ms%s\n", name.c_str(),
+                                 static_cast<unsigned long long>(took), built ? "" : " (failed)");
+                deferred->finish(built);
+            });
+        }
 
         // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
         // translator's code offsets are into the bytes the key hashes (the FSSM blob, or the kind-6 program).

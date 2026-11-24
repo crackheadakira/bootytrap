@@ -31,6 +31,7 @@
 #include <dxgi1_4.h>
 
 #include "../src/frame_pacer.h"
+#include "../src/diag_log.h"
 #include "d3d12_xs_alloc_size.h"
 
 #include <algorithm>
@@ -1063,6 +1064,7 @@ HRESULT xs_schedule_frame_event(std::uint32_t event, std::uint32_t offset_us, st
 // logs them; with only probes in it, nothing reaches the real queue.
 // The input layout a console pipeline was made with (slot 57/55), for RECTLIST draws (list slot 12).
 bool console_pipeline_layout(void* pipeline, std::vector<D3D12_INPUT_ELEMENT_DESC>& out);
+std::string pipeline_origin(void* pipeline);
 
 // RECTLIST (console topology 0x11): three corners per rectangle, the fourth made by the hardware. Drawn as two
 // triangles from a copy of the vertices with v3 = v0 + v2 - v1 per input element, right for vertex shaders affine in
@@ -1167,6 +1169,7 @@ struct Probe {
     bool rect = false;                 // topology 0x11 (RECTLIST) is set
     void* pipeline = nullptr;          // the last SetPipelineState
     D3D12_VERTEX_BUFFER_VIEW vb0{};    // the vertex buffer in slot 0
+    bool diag = false;                 // recorded during a frame the diagnostic run logs (src/diag_log.h)
 };
 
 // The labels a submitted list wrote: on the console the GPU writes them as it reaches them; here the CPU writes them
@@ -1294,6 +1297,207 @@ void record(unsigned slot, const Probe* self, const std::uint64_t (&a)[8], const
 // RVAs 0x32130, 0x32520, 0xbfa70, 0x7270 and 0x2474cc0). Slots not listed are not forwarded yet: depth bounds (70,
 // float arguments in XMM registers), GPU label and timestamp writes (71, 72, 74), the barrier batch (146) and the
 // console-only states 52, 75, 126 and 142.
+// ---- the diagnostic run: command lists of the selected frames, call by call ----
+
+struct DiagDump {
+    ID3D12Resource* resource;  // a reference
+    std::string name;
+    std::uint64_t due;  // the present count at which it is read back
+};
+std::mutex g_diag_mutex;
+std::vector<DiagDump> g_diag_dumps;
+std::vector<void*> g_diag_queued;  // resources queued for the current selected frame
+
+std::string diag_resource(ID3D12Resource* r) {
+    if (!r) return "null";
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    char text[128];
+    std::snprintf(text, sizeof(text), "%p %s %llux%ux%u fmt %u mips %u flags 0x%x", static_cast<void*>(r),
+                  d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? "buffer" : "texture",
+                  (unsigned long long)d.Width, d.Height, unsigned(d.DepthOrArraySize), unsigned(d.Format), d.MipLevels,
+                  unsigned(d.Flags));
+    return text;
+}
+
+void diag_queue_dump(ID3D12Resource* r, const char* kind) {
+    if (!r) return;
+    std::lock_guard lock(g_diag_mutex);
+    for (void* q : g_diag_queued)
+        if (q == r) return;
+    g_diag_queued.push_back(r);
+    r->AddRef();
+    char name[96];
+    std::snprintf(name, sizeof(name), "f%llu_%s_%p", (unsigned long long)leonida::diag::frame(), kind,
+                  static_cast<void*>(r));
+    g_diag_dumps.push_back({r, name, leonida::diag::frame() + 3});
+}
+
+ID3D12Resource* diag_target(std::uint64_t handle) {
+    if (!handle) return nullptr;
+    leonida::TargetView view{};
+    std::memcpy(&view, reinterpret_cast<const void*>(handle), sizeof(view));
+    return reinterpret_cast<ID3D12Resource*>(view.resource);
+}
+
+void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3, std::uint64_t a4,
+               std::uint64_t a5) {
+    namespace dg = leonida::diag;
+    switch (slot) {
+    case 139: dg::log("L%u reset", self->id); break;
+    case 9: dg::log("L%u close", self->id); break;
+    case 12: dg::log("L%u DRAW %llu verts x %llu inst (first %llu)%s", self->id, a1, a2, a3, self->rect ? " RECTLIST" : ""); break;
+    case 13: dg::log("L%u DRAW INDEXED %llu idx x %llu inst", self->id, a1, a2); break;
+    case 20: dg::log("L%u topology %llu", self->id, a1); break;
+    case 21: {
+        const auto* v = reinterpret_cast<const D3D12_VIEWPORT*>(a2);
+        if (v) dg::log("L%u viewport %.0f,%.0f %.0fx%.0f depth %.2f..%.2f", self->id, v->TopLeftX, v->TopLeftY, v->Width,
+                       v->Height, v->MinDepth, v->MaxDepth);
+        break;
+    }
+    case 22: {
+        const auto* r = reinterpret_cast<const D3D12_RECT*>(a2);
+        if (r) dg::log("L%u scissor %ld,%ld..%ld,%ld", self->id, r->left, r->top, r->right, r->bottom);
+        break;
+    }
+    case 23: dg::log("L%u blend factor", self->id); break;
+    case 24: dg::log("L%u stencil ref %llu", self->id, a1); break;
+    case 25: dg::log("L%u PIPELINE %p: %s", self->id, reinterpret_cast<void*>(a1), pipeline_origin(reinterpret_cast<void*>(a1)).c_str()); break;
+    case 32: dg::log("L%u descriptor heaps x%llu", self->id, a1); break;
+    case 34: dg::log("L%u root signature %p", self->id, reinterpret_cast<void*>(a1)); break;
+    case 36: dg::log("L%u table [%llu] = 0x%llx", self->id, a1, a2 & 0xffffffffull); break;
+    case 40: dg::log("L%u constants [%llu] x%llu", self->id, a1, a2); break;
+    case 44: dg::log("L%u root CBV [%llu] = 0x%llx: %s", self->id, a1, a2, rt::d3d12::diag_describe_va(a2).c_str()); break;
+    case 47: {
+        const auto* v = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1);
+        if (v) dg::log("L%u index buffer 0x%llx size %u fmt %u: %s", self->id, (unsigned long long)v->BufferLocation,
+                       v->SizeInBytes, unsigned(v->Format), v->BufferLocation ? rt::d3d12::diag_describe_va(v->BufferLocation).c_str() : "-");
+        else dg::log("L%u index buffer null", self->id);
+        break;
+    }
+    case 48:
+        for (UINT i = 0; a3 && i < UINT(a2); ++i) {
+            const auto& v = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3)[i];
+            dg::log("L%u vertex buffer [%llu] 0x%llx stride %u size %u: %s", self->id, a1 + i,
+                    (unsigned long long)v.BufferLocation, v.StrideInBytes, v.SizeInBytes,
+                    v.BufferLocation ? rt::d3d12::diag_describe_va(v.BufferLocation).c_str() : "-");
+        }
+        break;
+    case 50: {
+        const auto* handles = reinterpret_cast<const std::uint64_t*>(a2);
+        for (UINT i = 0; handles && i < UINT(a1); ++i) {
+            const std::uint64_t h = BOOL(a3) ? handles[0] + i * rt::d3d12::descriptor_size : handles[i];
+            ID3D12Resource* r = diag_target(h);
+            dg::log("L%u RENDER TARGET %u: %s", self->id, i, diag_resource(r).c_str());
+            diag_queue_dump(r, "rt");
+        }
+        if (a4) {
+            ID3D12Resource* r = diag_target(*reinterpret_cast<const std::uint64_t*>(a4));
+            dg::log("L%u DEPTH: %s", self->id, diag_resource(r).c_str());
+            diag_queue_dump(r, "ds");
+        }
+        break;
+    }
+    case 52: {
+        const auto* c = reinterpret_cast<const float*>(a2);
+        dg::log("L%u slot 52 (ignored; ClearRenderTargetView?) on %s color %.3f %.3f %.3f %.3f", self->id,
+                diag_resource(diag_target(a1)).c_str(), c ? c[0] : 0.f, c ? c[1] : 0.f, c ? c[2] : 0.f, c ? c[3] : 0.f);
+        break;
+    }
+    case 71: dg::log("L%u label32 @0x%llx = 0x%llx", self->id, a1, a2); break;
+    case 72: dg::log("L%u timestamp @0x%llx", self->id, a1); break;
+    case 74: dg::log("L%u label64 @0x%llx = 0x%llx", self->id, a1, a3); break;
+    default:
+        dg::log("L%u slot %u (not forwarded) args 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx", self->id, slot, a1, a2, a3, a4, a5);
+        break;
+    }
+}
+
+// The tables a selected frame's list bound: every descriptor of their first 16 slots, decoded, with what backs it.
+void diag_tables(const Probe& probe) {
+    namespace dg = leonida::diag;
+    static std::mutex mutex;
+    static std::uint64_t seen_frame = ~0ull;
+    static std::vector<std::uint32_t> seen;
+    std::lock_guard lock(mutex);
+    if (seen_frame != dg::frame()) seen.clear(), seen_frame = dg::frame();
+    for (const std::uint32_t table : probe.tables) {
+        if (std::find(seen.begin(), seen.end(), table) != seen.end()) continue;
+        seen.push_back(table);
+        for (unsigned i = 0; i < 16; ++i) {
+            std::uint32_t w[8];
+            if (!rt::d3d12::diag_read_arena(table + i * rt::d3d12::descriptor_size, w, sizeof(w))) break;
+            if (!w[0] && !w[1] && !w[2] && !w[3]) continue;
+            if ((w[3] >> 28) >= 8) {
+                const std::uint64_t base = (std::uint64_t(w[0]) | std::uint64_t(w[1] & 0xff) << 32) << 8;
+                const unsigned format = (w[1] >> 20) & 0x1ff;
+                const unsigned width = ((w[1] >> 30) | ((w[2] & 0xfff) << 2)) + 1, height = ((w[2] >> 14) & 0x3fff) + 1;
+                const int status = rt::d3d12::diag_tsharp_status(w);
+                dg::log("  table 0x%x[%u] T# type %u fmt %u %ux%u base 0x%llx: %s", table, i, w[3] >> 28, format,
+                        width, height, (unsigned long long)base,
+                        status == 1 ? "registered image" : status == 0 ? "NOT REGISTERED (samples the zero fallback)" : "?");
+            } else {
+                const std::uint64_t base = std::uint64_t(w[0]) | std::uint64_t(w[1] & 0xffff) << 32;
+                const unsigned stride = (w[1] >> 16) & 0x3fff;
+                dg::log("  table 0x%x[%u] V# 0x%llx stride %u records %u: %s", table, i, (unsigned long long)base,
+                        stride, w[2], rt::d3d12::diag_describe_va(base).c_str());
+            }
+        }
+    }
+}
+
+void diag_queue_title_textures();
+
+// DEBUG, uncommitted: the 1.0.2.1 executable's movie manager (FUN_143a1ac50): instances at 0x149165b98, 0x940
+// bytes each, their count at 0x149187418; per instance the player (+8), active (+0x694), request (+0x698, the movie
+// name at +0x100 in it) and the player's state byte (+0x1c4).
+void diag_movies() {
+    namespace dg = leonida::diag;
+    const int count = *reinterpret_cast<const volatile int*>(0x149187418ull);
+    dg::log("MOVIES count %d", count);
+    for (int i = 0; i < count && i < 8; ++i) {
+        const auto* m = reinterpret_cast<const std::uint8_t*>(0x149165b98ull + std::uint64_t(i) * 0x940);
+        std::uint64_t player = 0;
+        std::memcpy(&player, m + 8, 8);
+        char name[65] = {};
+        std::memcpy(name, m + 0x698 + 0x100, 64);
+        for (char& c : name) if (c && (c < 32 || c > 126)) c = '?';
+        int f5f4 = 0;
+        std::memcpy(&f5f4, m + 0x5f4, 4);
+        dg::log("  movie %d: player 0x%llx active %u name \"%s\" +0x5f4 %d +0x520 %u +0x50e %u +0x5f0 %u state %d", i,
+                (unsigned long long)player, m[0x694], name, f5f4, unsigned(*reinterpret_cast<const std::uint16_t*>(m + 0x520)),
+                m[0x50e], m[0x5f0], player ? int(*reinterpret_cast<const std::uint8_t*>(player + 0x1c4)) : -1);
+    }
+}
+
+// At each present: the dumps that are due are read back and summarised.
+void diag_after_present() {
+    namespace dg = leonida::diag;
+    if (!dg::on()) return;
+    if (dg::frame() % 300 == 0) diag_movies();
+    std::vector<DiagDump> due;
+    {
+        std::lock_guard lock(g_diag_mutex);
+        const std::uint64_t now = dg::frame();
+        if (!dg::selected(now)) g_diag_queued.clear();
+        static bool titles = false;
+        if (dg::selected(now) && !titles) {
+            titles = true;
+            g_diag_mutex.unlock();
+            diag_queue_title_textures();
+            g_diag_mutex.lock();
+        }
+        for (auto it = g_diag_dumps.begin(); it != g_diag_dumps.end();)
+            if (it->due <= now) due.push_back(*it), it = g_diag_dumps.erase(it);
+            else ++it;
+    }
+    for (const DiagDump& d : due) {
+        std::string summary;
+        rt::d3d12::diag_dump_resource(d.resource, dg::path(d.name + ".raw"), summary);
+        dg::log("DUMP %s: %s", d.name.c_str(), summary.c_str());
+        d.resource->Release();
+    }
+}
+
 // A RECTLIST draw from vertex buffer slot 0 as two triangles per rectangle (RectRing above). False when it cannot
 // be emulated (no layout, another slot, a count not a multiple of 3): the caller draws the triangles as given.
 bool draw_rects(Probe* self, ID3D12GraphicsCommandList* l, UINT count, UINT instances, UINT first, UINT first_instance) {
@@ -1341,6 +1545,7 @@ bool draw_rects(Probe* self, ID3D12GraphicsCommandList* l, UINT count, UINT inst
 
 std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                       std::uint64_t a4, std::uint64_t a5) {
+    if (self->diag && slot != 139) diag_call(self, slot, a1, a2, a3, a4, a5);
     ID3D12GraphicsCommandList* l = self->real;
     if (!l) return 0;
     switch (slot) {
@@ -1359,6 +1564,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->rect = false;
         self->pipeline = nullptr;
         self->vb0 = {};
+        self->diag = leonida::diag::frame_active();
+        if (self->diag) leonida::diag::log("L%u reset", self->id);
         self->open = SUCCEEDED(hr);
         return hr_to_u64(hr);
     }
@@ -1370,6 +1577,26 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4));
         break;
     case 13: l->DrawIndexedInstanced(UINT(a1), UINT(a2), UINT(a3), INT(a4), UINT(a5)); break;
+    // The compute group (docs/d3d12_command_objects.md, "the compute root-binding group keeps its PC order four slots
+    // later"): console 33/35/37/39/41/43/45 are PC 29/31/33/35/37/39/41. Console 80 is a Dispatch with one more word.
+    case 14:
+    case 80: l->Dispatch(UINT(a1), UINT(a2), UINT(a3)); break;
+    case 33: l->SetComputeRootSignature(reinterpret_cast<ID3D12RootSignature*>(a1)); break;
+    case 35:  // 32-bit on the console, as the graphics table (slot 36)
+        self->tables.push_back(std::uint32_t(a2));
+        l->SetComputeRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2 & 0xffffffffull});
+        break;
+    case 37: l->SetComputeRoot32BitConstant(UINT(a1), UINT(a2), UINT(a3)); break;
+    case 39: l->SetComputeRoot32BitConstants(UINT(a1), UINT(a2), reinterpret_cast<const void*>(a3), UINT(a4)); break;
+    case 41:
+        d3d12::sync_title_mirror(a2, 64 * 1024);
+        l->SetComputeRootConstantBufferView(UINT(a1), a2);
+        break;
+    case 43:
+        d3d12::sync_title_mirror(a2, 64 * 1024);
+        l->SetComputeRootShaderResourceView(UINT(a1), a2);
+        break;
+    case 45: l->SetComputeRootUnorderedAccessView(UINT(a1), a2); break;
     case 20: {
         auto topology = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(a1);
         if (a1 > D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ && a1 < D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) {
@@ -1617,7 +1844,9 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
     } else if constexpr (K == ChildKind::queue && Slot == 32) {
         note_child_slot<K>(Slot);
         d3d12_trace::record("XboxID3D12CommandQueue::PresentX");
-        return hr_to_u64(queue_present_x(self, a1, a2, a3));
+        const HRESULT presented = queue_present_x(self, a1, a2, a3);
+        list_probe::diag_after_present();
+        return hr_to_u64(presented);
     } else if constexpr (K == ChildKind::fence && Slot == 12) {
         note_child_slot<K>(Slot);
         d3d12_trace::record(child_trace_name<K>(Slot));
@@ -1679,6 +1908,18 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         }
         if constexpr (K == ChildKind::queue && Fwd == 10) leonida::stats::execute_lists.hit();
         if constexpr (K == ChildKind::queue && (Fwd == kQueueSignal || Fwd == kQueueWait)) a1 = unwrap_object(a1);
+        if constexpr (K == ChildKind::queue && (Fwd == kQueueSignal || Fwd == kQueueWait)) {  // DEBUG, uncommitted
+            if (leonida::diag::on() && a1) {
+                static std::atomic<unsigned> logged{0};
+                const std::uint64_t done = reinterpret_cast<ID3D12Fence*>(a1)->GetCompletedValue();
+                const bool waits_ahead = Fwd == kQueueWait && a2 > done;
+                if (logged.fetch_add(1) < 400 || waits_ahead)
+                    leonida::diag::log("QUEUE %p %s fence %p value %llu (completed %llu)%s", static_cast<void*>(self),
+                                       Fwd == kQueueSignal ? "signal" : "WAIT", reinterpret_cast<void*>(a1),
+                                       static_cast<unsigned long long>(a2), static_cast<unsigned long long>(done),
+                                       waits_ahead ? "  <- waits for a value not reached yet" : "");
+            }
+        }
         // ExecuteCommandLists(count, lists): command-list probes never reach the real queue.
         std::uint64_t kept[64];
         if constexpr (K == ChildKind::queue && Fwd == 10) {
@@ -1694,6 +1935,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         const auto* probe = static_cast<const list_probe::Probe*>(lists[i]);
                         perform_writes(*const_cast<list_probe::Probe*>(probe));
                         for (const std::uint32_t table : probe->tables) d3d12::sync_table_buffers(table, 16);
+                        if (probe->diag) diag_tables(*probe);
                         if (probe->real && !probe->open && n < std::size(kept))
                             kept[n++] = reinterpret_cast<std::uint64_t>(probe->real);
                     } else if (n < std::size(kept)) {
@@ -2220,7 +2462,7 @@ std::filesystem::path fssm_directory() {
 
 // The FSSM blob whose program starts with the same 24 bytes as `code`, or null. Blobs stay loaded: pipelines keep
 // pointers into them through the layer's recipe.
-const std::vector<std::uint8_t>* fssm_for(const std::uint8_t* code, std::uint64_t size) {
+const std::vector<std::uint8_t>* fssm_for(const std::uint8_t* code, std::uint64_t size, std::string* found = nullptr) {
     static std::mutex mutex;
     static bool loaded = false;
     static std::unordered_map<std::string, std::string> names;
@@ -2241,6 +2483,7 @@ const std::vector<std::uint8_t>* fssm_for(const std::uint8_t* code, std::uint64_
     for (int i = 0; i < 24; ++i) std::snprintf(key + 2 * i, 3, "%02x", code[i]);
     const auto name = names.find(key);
     if (name == names.end()) return nullptr;
+    if (found) *found = name->second;
     auto& blob = blobs[name->second];
     if (!blob) {
         std::ifstream file(dir / (name->second + ".fssm"), std::ios::binary);
@@ -2315,6 +2558,7 @@ bool input_layout(const Desc& d, std::vector<D3D12_INPUT_ELEMENT_DESC>& out, std
 
 // The PC description each console pipeline was made from (slots 57 and 55), so slot 55 can derive others from it.
 struct SavedPipeline {
+    std::string origin;  // for the diagnostic run: which slot made it, from what
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::vector<std::string> names;
@@ -2328,14 +2572,22 @@ std::mutex g_saved_pipelines_mutex;
 std::unordered_map<void*, std::shared_ptr<SavedPipeline>> g_saved_pipelines;
 
 void save_pipeline(void* pipeline, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
-                   const std::vector<D3D12_INPUT_ELEMENT_DESC>& elements, const std::vector<std::string>& names) {
+                   const std::vector<D3D12_INPUT_ELEMENT_DESC>& elements, const std::vector<std::string>& names,
+                   std::string origin) {
     auto saved = std::make_shared<SavedPipeline>();
+    saved->origin = std::move(origin);
     saved->desc = desc;
     saved->elements = elements;
     saved->names = names;
     saved->fix();
     std::lock_guard lock(g_saved_pipelines_mutex);
     g_saved_pipelines[pipeline] = std::move(saved);
+}
+
+std::string pipeline_origin(void* pipeline) {
+    std::lock_guard lock(g_saved_pipelines_mutex);
+    const auto it = g_saved_pipelines.find(pipeline);
+    return it == g_saved_pipelines.end() ? "not slot 57/55 (slot 86 stream or built-in)" : it->second->origin;
 }
 
 bool console_pipeline_layout(void* pipeline, std::vector<D3D12_INPUT_ELEMENT_DESC>& out) {
@@ -2360,8 +2612,9 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
         return E_INVALIDARG;
     };
     if (d.state_size < 0x17c || d.state_size > 0x1000) return refuse("register state size");
-    const std::vector<std::uint8_t>* vs = fssm_for(d.vs, d.vs_size);
-    const std::vector<std::uint8_t>* ps = fssm_for(d.ps, d.ps_size);
+    std::string vs_name, ps_name;
+    const std::vector<std::uint8_t>* vs = fssm_for(d.vs, d.vs_size, &vs_name);
+    const std::vector<std::uint8_t>* ps = fssm_for(d.ps, d.ps_size, &ps_name);
     if (!vs) return refuse("no FSSM blob for the VS");
     if (d.ps && !ps) return refuse("no FSSM blob for the PS");
 
@@ -2431,7 +2684,8 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
     rt::d3d12::t_formats_from_targets = true;
     const HRESULT hr = self->real->CreateGraphicsPipelineState(&pc, *riid, out);
     rt::d3d12::t_formats_from_targets = false;
-    if (SUCCEEDED(hr) && *out) save_pipeline(*out, pc, elements, names);
+    if (SUCCEEDED(hr) && *out)
+        save_pipeline(*out, pc, elements, names, "slot57 vs=" + vs_name + " ps=" + (ps ? ps_name : std::string("-")));
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
         std::fprintf(stderr, "[rt] d3d12_xs: slot 57 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
@@ -2495,7 +2749,11 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
     rt::d3d12::t_formats_from_targets = true;
     const HRESULT hr = self->real->CreateGraphicsPipelineState(&derived.desc, *riid, out);
     rt::d3d12::t_formats_from_targets = false;
-    if (SUCCEEDED(hr) && *out) save_pipeline(*out, derived.desc, derived.elements, derived.names);
+    if (SUCCEEDED(hr) && *out) {
+        char from[64];
+        std::snprintf(from, sizeof(from), "slot55 from %p (%u records): ", base, count);
+        save_pipeline(*out, derived.desc, derived.elements, derived.names, from + saved->origin);
+    }
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
         std::fprintf(stderr, "[rt] d3d12_xs: slot 55 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
@@ -2642,6 +2900,19 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
                      static_cast<unsigned>(desc.Format), desc.MipLevels);
     std::lock_guard lock(g_title_textures_mutex);
     g_title_textures.push_back(t);
+}
+
+void list_probe::diag_queue_title_textures() {
+    std::vector<ID3D12Resource*> textures;
+    {
+        std::lock_guard lock(g_title_textures_mutex);
+        for (const TitleTexture& t : g_title_textures) textures.push_back(t.resource);
+    }
+    leonida::diag::log("title textures: %zu", textures.size());
+    for (ID3D12Resource* r : textures) {
+        leonida::diag::log("  title texture %s", diag_resource(r).c_str());
+        diag_queue_dump(r, "title");
+    }
 }
 
 bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title_desc,

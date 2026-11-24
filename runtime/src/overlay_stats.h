@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <cwchar>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -49,6 +50,8 @@ struct Calls {
     std::unordered_map<const char*, MethodCount> methods;
     std::array<Call, 64> recent{};
     std::uint64_t total = 0;
+    std::array<Call, 16> failures{};  // the most recent failed or unsupported calls
+    std::uint64_t failure_total = 0;
 };
 
 inline Calls& calls() {
@@ -66,6 +69,54 @@ inline void note_call(const char* method, const char* outcome) {
     if (outcome && outcome[0] == 'u') ++m.unsupported;
     c.recent[c.total % c.recent.size()] = {method, outcome, t};
     ++c.total;
+    if (outcome && (outcome[0] == 'f' || outcome[0] == 'u')) c.failures[c.failure_total++ % c.failures.size()] = {method, outcome, t};
+}
+
+// The files the title opened most recently (file_system.cpp), and the file DirectStorage last read from (dstorage.cpp).
+struct FileEvent {
+    char path[160] = {};
+    unsigned long error = 0;  // 0: opened
+    std::int64_t ns = 0;
+};
+struct Files {
+    std::mutex mutex;
+    std::array<FileEvent, 12> recent{};
+    std::uint64_t total = 0;
+    FileEvent last_read;
+    std::uint64_t reads = 0;
+};
+
+inline Files& files() {
+    static Files f;
+    return f;
+}
+
+inline void copy_path(char (&to)[160], const wchar_t* path) {
+    std::size_t i = 0;
+    const std::size_t len = std::wcslen(path);
+    const wchar_t* from = len > 150 ? path + (len - 150) : path;  // keep the end: the file name matters most
+    for (; from[i] && i + 1 < sizeof(to); ++i) to[i] = from[i] < 128 ? char(from[i]) : '?';
+    to[i] = 0;
+}
+
+inline void note_file_open(const wchar_t* path, unsigned long error) {
+    if (!path) return;
+    Files& f = files();
+    std::lock_guard lock(f.mutex);
+    FileEvent& e = f.recent[f.total % f.recent.size()];
+    copy_path(e.path, path);
+    e.error = error;
+    e.ns = now_ns();
+    ++f.total;
+}
+
+inline void note_file_read(const wchar_t* path) {
+    if (!path) return;
+    Files& f = files();
+    std::lock_guard lock(f.mutex);
+    copy_path(f.last_read.path, path);
+    f.last_read.ns = now_ns();
+    ++f.reads;
 }
 
 }  // namespace leonida::stats

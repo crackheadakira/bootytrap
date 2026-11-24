@@ -22,6 +22,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <new>
 #include <set>
 #include <string>
@@ -437,6 +438,86 @@ HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint3
     return S_OK;
 }
 
+// ---- The reader pool ------------------------------------------------------------------------------------------------
+//
+// The threads every queue's requests run on, so reads overlap (one queue read synchronously, one request at a time, and
+// the title's boot took ~10x as long as on hardware; VIctory measured ~10 busy readers). run(n, f) calls f(0..n-1) on
+// the pool and the calling thread and returns when all have returned.
+constexpr size_t kParallelBatch = 64;
+constexpr unsigned kReaderThreads = 8;
+
+class ReaderPool {
+public:
+    ReaderPool() {
+        for (unsigned i = 0; i < kReaderThreads; ++i) threads_.emplace_back([this] { loop(); });
+    }
+
+    template <class F> void run(size_t n, F&& f) {
+        if (n <= 1) {
+            if (n) f(0);
+            return;
+        }
+        Job job;
+        job.n = n;
+        job.call = [&f](size_t i) { f(i); };
+        {
+            std::lock_guard lock(mutex_);
+            jobs_.push_back(&job);
+        }
+        wake_.notify_all();
+        work(job);
+        std::unique_lock lock(mutex_);
+        jobs_.erase(std::find(jobs_.begin(), jobs_.end(), &job));  // no pool thread joins it from here on
+        done_.wait(lock, [&] { return job.finished == job.n && job.helpers == 0; });
+    }
+
+private:
+    struct Job {
+        size_t n = 0;
+        std::function<void(size_t)> call;
+        std::atomic<size_t> next{0};
+        size_t finished = 0;  // under mutex_
+        unsigned helpers = 0;  // pool threads inside work(*this), under mutex_
+    };
+
+    void work(Job& job) {
+        for (size_t i; (i = job.next.fetch_add(1)) < job.n;) {
+            job.call(i);
+            std::lock_guard lock(mutex_);
+            if (++job.finished == job.n) done_.notify_all();
+        }
+    }
+
+    void loop() {
+        for (;;) {
+            Job* job = nullptr;
+            {
+                std::unique_lock lock(mutex_);
+                wake_.wait(lock, [&] {
+                    for (Job* j : jobs_)
+                        if (j->next.load() < j->n) return (job = j) != nullptr;
+                    return false;
+                });
+                ++job->helpers;
+            }
+            work(*job);
+            std::lock_guard lock(mutex_);
+            --job->helpers;
+            done_.notify_all();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable wake_, done_;
+    std::vector<Job*> jobs_;
+    std::vector<std::thread> threads_;
+};
+
+ReaderPool& reader_pool() {
+    static ReaderPool* pool = new ReaderPool;  // never destroyed: its threads live as long as the process
+    return *pool;
+}
+
 // ---- Queues -------------------------------------------------------------------------------------------------------
 
 struct Entry {
@@ -702,20 +783,36 @@ private:
         }
     }
 
+    // Takes the submitted entries in order. A run of consecutive requests (up to kParallelBatch) executes in parallel on
+    // the shared reader pool, with this thread helping, and finishes in order; a status, fence or event entry is
+    // processed alone, after everything before it. Requests between two notifications may complete in any order, as
+    // DirectStorage allows; a notification never passes a request submitted before it.
     void run() {
+        std::vector<Entry> batch;
+        std::vector<HRESULT> results;
         for (;;) {
-            Entry e;
+            batch.clear();
             {
                 std::unique_lock lock(mutex_);
                 work_.wait(lock, [&] { return submitted_ > 0 || closed_; });
                 if (submitted_ == 0) return;  // closed and drained
-                e = std::move(entries_.front());
-                entries_.pop_front();
-                --submitted_;
+                const bool requests = entries_.front().type == Entry::Type::Request;
+                do {
+                    batch.push_back(std::move(entries_.front()));
+                    entries_.pop_front();
+                    --submitted_;
+                } while (requests && submitted_ > 0 && batch.size() < kParallelBatch &&
+                         entries_.front().type == Entry::Type::Request);
                 in_flight_ = true;
             }
-            process(e);
-            release_references(e);
+            if (batch.front().type == Entry::Type::Request) {
+                results.assign(batch.size(), S_OK);
+                reader_pool().run(batch.size(), [&](size_t i) { results[i] = run_request(batch[i]); });
+                for (size_t i = 0; i < batch.size(); ++i) process(batch[i], &results[i]);
+            } else {
+                process(batch.front());
+            }
+            for (Entry& e : batch) release_references(e);
             {
                 std::lock_guard lock(mutex_);
                 in_flight_ = false;
@@ -727,19 +824,24 @@ private:
 
     // Runs on the worker. since_notify_ is the first failure since the last status entry or fence signal: the
     // HRESULT a status entry reports.
-    void process(Entry& e) {
+    // The part of a request that may run on any thread (run() executes a run of requests in parallel): its result.
+    HRESULT run_request(Entry& e) {
+        // A cancelled request is a success whatever else is wrong with it (the GDK: not counted as a failure).
+        if (e.cancelled) return S_OK;
+        if (FAILED(e.enqueue_error)) return e.enqueue_error;
+        // Pending: processing has started and not completed (DSTORAGE_PRIORITY_STATS).
+        set_pending(+1);
+        const HRESULT hr = execute_request(e);
+        set_pending(-1);
+        return hr;
+    }
+
+    // On the queue's worker, in submission order. `executed`: a request's result when run_request already ran.
+    void process(Entry& e, const HRESULT* executed = nullptr) {
         HRESULT hr = e.enqueue_error;
         switch (e.type) {
             case Entry::Type::Request:
-                // A cancelled request is a success whatever else is wrong with it (the GDK: not counted as a failure).
-                if (e.cancelled) {
-                    hr = S_OK;
-                } else if (SUCCEEDED(hr)) {
-                    // Pending: processing has started and not completed (DSTORAGE_PRIORITY_STATS).
-                    set_pending(+1);
-                    hr = execute_request(e);
-                    set_pending(-1);
-                }
+                hr = executed ? *executed : run_request(e);
                 if (e.file && e.file_counted) e.file->finish_pending();
                 if (FAILED(hr) && SUCCEEDED(since_notify_)) since_notify_ = hr;
                 break;
@@ -807,6 +909,7 @@ private:
         const DSTORAGE_REQUEST& r = e.request;
         const uint64_t o = r.Options.AsUINT64;
         leonida::stats::dstorage_requests.hit();
+        if (e.file) leonida::stats::note_file_read(e.file->path().c_str());
         leonida::stats::dstorage_bytes.hit(r.DestinationSize);
         if (o & options::kReservedMask) return E_DSTORAGE_RESERVED_FIELDS;
         if (options::source_type(o) != desc_.SourceType) return E_DSTORAGE_INVALID_SOURCE_TYPE;

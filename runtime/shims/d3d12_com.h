@@ -376,6 +376,12 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size);
 // The buffers the first `count` descriptors of a table at arena offset `table` name, brought up to date from title
 // memory (sync_title_mirror).
 void sync_table_buffers(std::uint64_t table, unsigned count);
+// The diagnostic run (src/diag_log.h): what backs a GPU VA, whether a T#'s words are registered as a bindless image
+// (1, 0, -1 without a device), and a texture's mip 0 written to `file` with a one-line summary.
+std::string diag_describe_va(std::uint64_t va);
+int diag_tsharp_status(const std::uint32_t words[8]);
+bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes);
+bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary);
 // Set while device slot 57 creates a console pipeline: the graphics pipeline made on this thread takes its attachment
 // formats from the targets each draw binds (leonida::GraphicsPipeline::formats_from_targets).
 extern thread_local bool t_formats_from_targets;

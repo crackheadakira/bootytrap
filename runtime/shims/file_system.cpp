@@ -22,6 +22,8 @@
 //     title cannot reach outside the package and the overlay.
 // Only images mapped by the loader see these: they are bound through the registry, the runtime's own code calls the
 // host directly.
+#include "../src/diag_log.h"
+#include "../src/overlay_stats.h"
 #include <windows.h>
 #include <intrin.h>
 
@@ -663,6 +665,8 @@ HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_
     const Target t = open_target(name, access, disposition);
     if (t.error) {
         note_open_failure("CreateFileW", name, t.error, _ReturnAddress());
+        leonida::diag::note_file("CreateFileW", name, t.error, _ReturnAddress());
+        leonida::stats::note_file_open(name, t.error);
         SetLastError(t.error);
         return INVALID_HANDLE_VALUE;
     }
@@ -670,7 +674,12 @@ HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
         note_open_failure("CreateFileW", name, error, _ReturnAddress());
+        leonida::diag::note_file("CreateFileW", name, error, _ReturnAddress());
+        leonida::stats::note_file_open(name, error);
         SetLastError(error);
+    } else {
+        leonida::diag::note_file("CreateFileW", name, 0, _ReturnAddress());
+        leonida::stats::note_file_open(name, 0);
     }
     return h;
 }
@@ -698,6 +707,7 @@ HANDLE WINAPI create_file2(LPCWSTR name, DWORD access, DWORD share, DWORD dispos
         return INVALID_HANDLE_VALUE;
     }
     const HANDLE h = ::CreateFile2(t.path.c_str(), access, share, disposition, params);
+    if (h != INVALID_HANDLE_VALUE) leonida::diag::note_open(name, _ReturnAddress());
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
         note_open_failure("CreateFile2", name, error, _ReturnAddress());
@@ -713,10 +723,14 @@ DWORD WINAPI get_file_attributes_w(LPCWSTR name) {
     }
     const Target t = read_target(name);
     if (t.error) {
+        leonida::diag::note_file("GetFileAttributesW", name, t.error, _ReturnAddress());
         SetLastError(t.error);
         return INVALID_FILE_ATTRIBUTES;
     }
-    return ::GetFileAttributesW(t.path.c_str());
+    const DWORD attributes = ::GetFileAttributesW(t.path.c_str());
+    leonida::diag::note_file("GetFileAttributesW", name, attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0,
+                             _ReturnAddress());
+    return attributes;
 }
 
 DWORD WINAPI get_file_attributes_a(LPCSTR name) {
