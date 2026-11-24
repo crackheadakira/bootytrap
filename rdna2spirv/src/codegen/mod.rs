@@ -3,6 +3,7 @@
 //! (docs/rdna2spirv_rust.md, phase 7). Instruction identity is the position (block, index) where the Python used
 //! `id(ins)`.
 
+pub mod alu;
 pub mod assemble;
 mod insn;
 pub mod ops;
