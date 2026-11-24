@@ -230,29 +230,101 @@ std::uintptr_t xg_copy_from(Computer* c, std::uintptr_t linear, std::uintptr_t p
                                static_cast<std::uint32_t>(row_pitch), static_cast<std::uint32_t>(slice_pitch), false));
 }
 
+// The console's 64 KiB tiling of a 2D texture (single-sample, array or not): the D3D12 standard tile shapes, which are
+// RDNA2's 64 KiB block, and its mip tail. The retail streamer reads a texture from its archive by these numbers
+// (FUN_1403441f0 -> FUN_1451fb680: a mip is WidthInTiles * HeightInTiles tiles at StartTileIndex, the packed mips one
+// tile after the standard ones), and the archive's compressed chunks were cut by the console's XG: a size from any
+// other layout ended a read inside a chunk, and the streamer asserted (game+0x4ffd879, the intro after A).
+struct Tiling {
+    bool standard = false;          // a standard tile shape exists (else every mip is reported packed)
+    std::uint32_t tile_w = 0, tile_h = 0;  // elements (pixels, or 4x4 blocks) per 64 KiB tile
+    std::uint32_t standard_mips = 0;
+    std::uint32_t tiles_per_slice = 0;     // standard mips' tiles plus one for the tail
+    std::uint32_t width_tiles[kMaxMips] = {}, height_tiles[kMaxMips] = {}, start[kMaxMips] = {};
+};
+
+Tiling console_tiling(const Computer& c) {
+    Tiling t;
+    const D3D12_RESOURCE_DESC& d = c.desc;
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count > 1) return t;
+    const FormatShape shape = format_shape(static_cast<std::uint32_t>(d.Format));
+    switch (shape.block_bytes) {
+    case 1: t.tile_w = 256, t.tile_h = 256; break;
+    case 2: t.tile_w = 256, t.tile_h = 128; break;
+    case 4: t.tile_w = 128, t.tile_h = 128; break;
+    case 8: t.tile_w = 128, t.tile_h = 64; break;
+    case 16: t.tile_w = 64, t.tile_h = 64; break;
+    default: return t;  // 12-byte formats have no standard shape
+    }
+    t.standard = true;
+    const std::uint32_t mips = c.layout.mip_levels;
+    std::uint32_t at = 0;
+    for (std::uint32_t m = 0; m < mips; ++m) {
+        const std::uint64_t w = std::max<std::uint64_t>(d.Width >> m, 1);
+        const std::uint32_t h = std::max<std::uint32_t>(d.Height >> m, 1);
+        const std::uint32_t we = static_cast<std::uint32_t>((w + shape.block_dim - 1) / shape.block_dim);
+        const std::uint32_t he = (h + shape.block_dim - 1) / shape.block_dim;
+        // The mip tail starts at the first mip that fits in one tile. The retail streamer refuses an answer of seven
+        // or more standard-plus-tail entries (FUN_1403441f0), which a 4096-texel 4-byte texture reaches with any
+        // earlier-ending rule (half a tile's width, or D3D12's "smaller than a tile").
+        if (we <= t.tile_w && he <= t.tile_h) break;
+        t.width_tiles[m] = (we + t.tile_w - 1) / t.tile_w;
+        t.height_tiles[m] = (he + t.tile_h - 1) / t.tile_h;
+        t.start[m] = at;
+        at += t.width_tiles[m] * t.height_tiles[m];
+        t.standard_mips = m + 1;
+    }
+    t.tiles_per_slice = at + (t.standard_mips < mips ? 1 : 0);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+        std::fprintf(stderr, "[rt] xg_xs: tiling of %llux%u format %d, %u mips, %u slices: %u standard mips, tile %ux%u "
+                     "elements, %u tiles a slice\n", (unsigned long long)d.Width, d.Height, int(d.Format), mips,
+                     c.array_slices, t.standard_mips, t.tile_w, t.tile_h, t.tiles_per_slice);
+    return t;
+}
+
 // +0x50: the arguments of ID3D12Device::GetResourceTiling: (UINT* tiles, D3D12_PACKED_MIP_INFO*, D3D12_TILE_SHAPE*,
-// UINT* subresource count (in/out), UINT first, D3D12_SUBRESOURCE_TILING*). The linear layout has no standard tile
-// shape, so every mip is reported packed into the resource's 64 KiB tiles.
+// UINT* subresource count (in/out), UINT first, D3D12_SUBRESOURCE_TILING*), from console_tiling. A texture without a
+// standard tile shape (3D, multisampled, 12-byte formats) is reported packed whole into its 64 KiB tiles.
 std::uintptr_t xg_get_resource_tiling(Computer* c, std::uintptr_t tiles, std::uintptr_t packed, std::uintptr_t shape,
                                       std::uintptr_t count, std::uintptr_t first, std::uintptr_t out) {
-    const auto total = static_cast<UINT>(c->layout.size_bytes / kResourceAlign);
-    if (tiles) *reinterpret_cast<UINT*>(tiles) = total;
+    const Tiling t = console_tiling(*c);
+    const std::uint32_t mips = c->layout.mip_levels, slices = c->array_slices;
+    const auto whole = static_cast<UINT>(c->layout.size_bytes / kResourceAlign);
+    if (!t.standard) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "[rt] xg_xs: GetResourceTiling of a texture without a standard tile shape (dimension %d, "
+                         "format %d): reported packed whole\n", int(c->desc.Dimension), int(c->desc.Format));
+    }
+    if (tiles) *reinterpret_cast<UINT*>(tiles) = t.standard ? t.tiles_per_slice * slices : whole;
     if (packed) {
         auto* p = reinterpret_cast<D3D12_PACKED_MIP_INFO*>(packed);
-        p->NumStandardMips = 0;
-        p->NumPackedMips = static_cast<UINT8>(c->layout.mip_levels);
-        p->NumTilesForPackedMips = total;
-        p->StartTileIndexInOverallResource = 0;
+        p->NumStandardMips = static_cast<UINT8>(t.standard ? t.standard_mips : 0);
+        p->NumPackedMips = static_cast<UINT8>(mips - (t.standard ? t.standard_mips : 0));
+        p->NumTilesForPackedMips = t.standard ? (p->NumPackedMips ? 1u : 0u) : whole;
+        p->StartTileIndexInOverallResource = t.standard ? t.tiles_per_slice - p->NumTilesForPackedMips : 0;
     }
-    if (shape) *reinterpret_cast<D3D12_TILE_SHAPE*>(shape) = {0, 0, 0};
+    if (shape) {
+        const FormatShape f = format_shape(static_cast<std::uint32_t>(c->desc.Format));
+        *reinterpret_cast<D3D12_TILE_SHAPE*>(shape) =
+            t.standard ? D3D12_TILE_SHAPE{t.tile_w * f.block_dim, t.tile_h * f.block_dim, 1} : D3D12_TILE_SHAPE{0, 0, 0};
+    }
     if (count) {
         auto& n = *reinterpret_cast<UINT*>(count);
-        const UINT subresources = c->layout.mip_levels * c->array_slices;
+        const UINT subresources = mips * slices;
         const UINT start = static_cast<UINT>(first);
         const UINT available = start < subresources ? subresources - start : 0;
         n = std::min(n, available);
         auto* tilings = reinterpret_cast<D3D12_SUBRESOURCE_TILING*>(out);
-        for (UINT i = 0; tilings && i < n; ++i) tilings[i] = {0, 0, 0, D3D12_PACKED_TILE};
+        for (UINT i = 0; tilings && i < n; ++i) {
+            const UINT sub = start + i, mip = sub % mips, slice = sub / mips;
+            if (!t.standard || mip >= t.standard_mips)
+                tilings[i] = {0, 0, 0, D3D12_PACKED_TILE};
+            else
+                tilings[i] = {t.width_tiles[mip], static_cast<UINT16>(t.height_tiles[mip]), 1,
+                              slice * t.tiles_per_slice + t.start[mip]};
+        }
     }
     return hr(S_OK);
 }
