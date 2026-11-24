@@ -10,6 +10,54 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rdna2spirv::pystr::Json;
 use sha2::{Digest, Sha256};
 
+/// The lane-mask analysis of a program's whole instruction list as one block, sorted for comparison.
+fn masks_json(p: &rdna2spirv::prelude::Prelude) -> Json {
+    use rdna2spirv::lane_masks::{self, Key};
+    let key = |k: &Key| match k {
+        Key::Sgpr(r) => format!("s{r}"),
+        Key::Vcc => "vcc".into(),
+        Key::Lane(v, l) => format!("lane:{v}:{l}"),
+        Key::V(v) => format!("v:{v}"),
+    };
+    let blocks = vec![p.insns.clone()];
+    let a = lane_masks::analyse(&blocks, &[vec![]], p.wave64);
+    let mut per = Vec::new();
+    for i in 0..p.insns.len() {
+        let mut m: Vec<(String, String)> = a.masks[&(0, i)]
+            .iter()
+            .map(|(k, v)| (key(k), v.name().to_string()))
+            .collect();
+        m.sort();
+        let mut e: Vec<String> = a.either[&(0, i)].iter().map(key).collect();
+        e.sort();
+        per.push(Json::List(vec![
+            Json::List(
+                m.into_iter()
+                    .map(|(k, v)| Json::List(vec![Json::Str(k), Json::Str(v)]))
+                    .collect(),
+            ),
+            Json::List(e.into_iter().map(Json::Str).collect()),
+            Json::Bool(a.writes.contains(&(0, i))),
+        ]));
+    }
+    let parked = lane_masks::parked(&blocks, &a);
+    Json::Map(vec![
+        ("name".into(), Json::Str(p.name.clone())),
+        ("per".into(), Json::List(per)),
+        (
+            "parked".into(),
+            Json::List(
+                parked
+                    .iter()
+                    .map(|(v, l)| {
+                        Json::List(vec![Json::Int(i128::from(*v)), Json::Int(i128::from(*l))])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
 fn digest(dir: &str, jobs: usize, what: &str) -> ExitCode {
     let mut files: Vec<String> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
@@ -39,6 +87,14 @@ fn digest(dir: &str, jobs: usize, what: &str) -> ExitCode {
                         match rdna2spirv::ir::parse_file(path) {
                             Ok(info) => info.to_json(),
                             Err(e) => Json::Str(format!("ERROR {e}")),
+                        }
+                    } else if what == "masks" {
+                        match rdna2spirv::prelude::prelude(path) {
+                            Ok(p) => masks_json(&p),
+                            Err(e) => Json::Map(vec![
+                                ("name".into(), Json::Str(name.clone())),
+                                ("error".into(), Json::Str(e.0)),
+                            ]),
                         }
                     } else {
                         match rdna2spirv::prelude::prelude(path) {
@@ -81,7 +137,7 @@ fn digest(dir: &str, jobs: usize, what: &str) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some(cmd @ ("ir-digest" | "prelude-digest")) if args.len() >= 2 => {
+        Some(cmd @ ("ir-digest" | "prelude-digest" | "masks-digest")) if args.len() >= 2 => {
             let jobs = args
                 .iter()
                 .position(|a| a == "--jobs")
