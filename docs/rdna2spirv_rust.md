@@ -1,6 +1,6 @@
 # rdna2spirv in Rust
 
-Status: in progress. Ported and identical to the Python (2026-11-24):
+Status: in progress. Ported and identical to the Python (2026-11-24/25):
 
 | Stage | Python | Rust | Checked on |
 |---|---|---|---|
@@ -10,15 +10,22 @@ Status: in progress. Ported and identical to the Python (2026-11-24):
 | `translate()` up to `Gen` | `rdna2spirv.py` | `src/prelude.rs` | all 26,503 + 29 listings (`prelude`) |
 | `lane_masks` | `lane_masks.py` | `src/lane_masks.rs` | all 26,503 listings as one block each (`masks`) |
 | Basic blocks, `cfg_structure` | `rdna2spirv.py`, `cfg_structure.py` | `src/prelude.rs`, `src/cfg_structure.rs` | all 26,503 (`cfg`) |
+| `Gen` foundation, `assemble` + finishing passes, CS set-up, straight-line `translate()` | `rdna2spirv.py` | `src/codegen/` | 4,608 synthetic no-op CS programs (`module`, phase 1) |
 
-Next: phase 1 of the plan below (generator foundation and `assemble`).
+Next: phase 2 of the plan below (stage set-up, `shader_meta`, every corpus context with an empty body).
+
+Phase 1 notes: the generator lives in `src/codegen/` (`gen` is a reserved word in Rust 2024). `assemble` still
+refuses, as not ported, the barrier rounds (phase 4) and the buffer-format tables (`uses_fmt_size`, typed store views,
+int fetch, d16 images: families 5 and 7, with `GFX10_FORMATS`); `s_setreg*`, `s_round_mode` and `s_denorm_mode` go
+with family 1. `module` parity compares the SHA-256 of the module text; the `.spv` follows from the assembler's own
+parity, and a sample is run through spirv-as + spirv-val. `parity/synth_noop.py <out>` writes the phase 1 programs.
 
 Scope first: the configuration the build uses (`shards.json`: `wave64_emulate: false`, no fallback flags,
 `STRUCTURED` on, `--opt` off). `--wave64-emulate` (`wave64_emulate_opt.py`, the generator's `x_*` methods), the
 fallback flags (`--bary-fallback`, `--f16-interp-fallback`, `--no-float-controls`, `--pc-tail-ubo`), `--dispatch-loop`
 and `--opt` come after parity on that configuration; until then the Rust side refuses them as not ported.
 
-Checks: `rdna2spirv/parity/compare.sh <ir|prelude> <dir of .s> [scratch]` runs `rdna2spirv <what>-digest` and the
+Checks: `rdna2spirv/parity/compare.sh <ir|prelude|masks|cfg|module> <dir of .s> [scratch]` runs `rdna2spirv <what>-digest` and the
 Python reference (`parity/py_<what>_digest.py`, which runs the tools' own code) and prints how many programs
 differ. The Python scripts there live only as long as the port does.
 
@@ -97,11 +104,11 @@ Each phase ends with its check at 0 differences and a commit; no phase starts be
 clean. Long runs print progress (see memory: plan-before-runs).
 
 ### Phase 1 — generator foundation + `assemble` (first modules)
-- `src/gen/mod.rs`: `Gen` struct (all ~150 fields of `Gen.__init__`, typed; `IndexMap` where Python dicts feed
+- `src/codegen/mod.rs`: `Gen` struct (all ~150 fields of `Gen.__init__`, typed; `IndexMap` where Python dicts feed
   output order), `tmp`, `cu`, `emit` (with its wave32 `%vcc` side effect), `reg_ptr`/register load-store helpers,
   `active_b`, the `insns` driver (active runs, `lane_local`, `check_lane_local`), `insn` (SDWA wrapping),
   `park_masks` (reuse `src/lane_masks.rs`), `fit_shared_memory`, `may_write_exec`.
-- `src/gen/assemble.rs`: `assemble(gen)` (`rdna2spirv.py:14590-15616`) for the production configuration; emulate,
+- `src/codegen/assemble.rs`: `assemble(gen)` (`rdna2spirv.py:14590-15616`) for the production configuration; emulate,
   mesh-compute and fallback branches return `Unsupported("not ported: …")`. Plus `dedupe_types`,
   `insert_late_constants`, `no_contraction`, `split_big_switch`.
 - `_insn` skeleton: the full branch order with every branch body `Unsupported("not ported: <op>")`, then the trivial
