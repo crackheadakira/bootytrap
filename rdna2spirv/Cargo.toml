@@ -16,3 +16,12 @@ path = "src/bin/spirv_asm.rs"
 
 [profile.release]
 panic = "unwind"
+
+[dependencies]
+fancy-regex = "0.14"
+regex = "1"
+sha2 = "0.10"
+
+[[bin]]
+name = "rdna2spirv"
+path = "src/main.rs"

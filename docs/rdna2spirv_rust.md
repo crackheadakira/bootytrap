@@ -48,6 +48,14 @@ deliberate differences), so parity is never weakened to hide them.
 6. Whole-corpus parity, then `make_game.py` switches to the crate and the Python stays only as the reference.
 7. New work happens in Rust only: first the 276 compute programs the title refuses today (below).
 
+## After parity
+
+Once the whole corpus matches and `make_game.py` uses the crate, the Python stops being the reference: output no
+longer has to match it, only be correct. From then on the translator and the SPIR-V it writes can be optimized freely
+(fewer instructions and registers through memory, better control flow, faster translation), checked by `spirv-val`,
+the semantic tests and the game itself instead of by byte comparison. Until then nothing is "improved" in the port:
+a change that alters output is a parity failure, however good it is.
+
 ## Refusals waiting for the port (2026-11-24)
 
 The 276 FSPX compute programs the title's pipelines fail on (run sp8), translated alone with the Python:
