@@ -21,6 +21,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "log.h"
 
 namespace bootytrap {
 
@@ -105,7 +106,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         s.begin = reinterpret_cast<PFN_vkCmdBeginRendering>(load("vkCmdBeginRendering", const_cast<OverlayDevice*>(&device)));
         s.end = reinterpret_cast<PFN_vkCmdEndRendering>(load("vkCmdEndRendering", const_cast<OverlayDevice*>(&device)));
         if (!s.create_view || !s.barrier || !s.begin || !s.end) {
-            std::fprintf(stderr, "[rt] overlay: Vulkan entry points missing, overlay off\n");
+            BT_INFO("overlay", "Vulkan entry points missing, overlay off\n");
             s.failed = true;
             return;
         }
@@ -117,7 +118,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         ImGui::StyleColorsDark();
         if (frame.extent.height >= 1440) io.FontGlobalScale = 1.5f;
         if (!ImGui_ImplVulkan_LoadFunctions(load, const_cast<OverlayDevice*>(&device))) {
-            std::fprintf(stderr, "[rt] overlay: ImGui could not load its Vulkan functions, overlay off\n");
+            BT_WARN("overlay", "ImGui could not load its Vulkan functions, overlay off\n");
             s.failed = true;
             return;
         }
@@ -136,7 +137,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         init.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
         init.PipelineRenderingCreateInfo.pColorAttachmentFormats = &s.format;
         if (!ImGui_ImplVulkan_Init(&init)) {
-            std::fprintf(stderr, "[rt] overlay: ImGui_ImplVulkan_Init failed, overlay off\n");
+            BT_WARN("overlay", "ImGui_ImplVulkan_Init failed, overlay off\n");
             s.failed = true;
             return;
         }
@@ -147,7 +148,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         }
         s.last_ns = stats::now_ns();
         s.ready = true;
-        std::fprintf(stderr, "[rt] overlay: on (BOOTYTRAP_OVERLAY=0 turns it off)\n");
+        BT_INFO("overlay", "on (BOOTYTRAP_OVERLAY=0 turns it off)\n");
     }
     if (frame.format != s.format) return;  // the pipeline was made for the first swapchain's format
 

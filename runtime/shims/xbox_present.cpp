@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "../src/log.h"
 
 namespace rt::d3d12 {
 
@@ -21,7 +22,7 @@ HRESULT from_pacer(std::int32_t value) { return HRESULT(value); }
 void log_once(bool& done, const char* text) {
     if (done) return;
     done = true;
-    std::fprintf(stderr, "[rt] present: %s\n", text);
+    BT_INFO("present", "%s\n", text);
 }
 
 }  // namespace
@@ -40,9 +41,9 @@ XboxPresentation::XboxPresentation(std::unique_ptr<WindowPresenter> presenter, b
     if (env == 0 && eotf_length > 1) {
         if (!_stricmp(eotf, "gamma22") || !_stricmp(eotf, "2.2")) sdr_eotf_ = bootytrap::PresentPlanes::SdrEotf::gamma22;
         else if (_stricmp(eotf, "srgb") != 0)
-            std::fprintf(stderr, "[rt] present: BOOTYTRAP_SDR_EOTF=%s is not srgb, gamma22 or 2.2: piecewise sRGB used\n", eotf);
+            BT_INFO("present", "BOOTYTRAP_SDR_EOTF=%s is not srgb, gamma22 or 2.2: piecewise sRGB used\n", eotf);
     } else if (env == ERANGE) {
-        std::fprintf(stderr, "[rt] present: BOOTYTRAP_SDR_EOTF is too long to be srgb, gamma22 or 2.2: piecewise sRGB used\n");
+        BT_INFO("present", "BOOTYTRAP_SDR_EOTF is too long to be srgb, gamma22 or 2.2: piecewise sRGB used\n");
     }
     display_white_thread_ = std::thread([this] { display_white_worker(); });
 }

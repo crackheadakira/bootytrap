@@ -38,6 +38,7 @@
 #include "../src/bcpack.h"
 #include "../src/write_tracker.h"
 #include "shims.h"
+#include "../src/log.h"
 
 using namespace dsx;
 
@@ -64,7 +65,7 @@ void log_once(const std::string& key, const std::string& line) {
     static auto* seen = new std::set<std::string>;
     std::lock_guard lock(log_mutex());
     if (!seen->insert(key).second) return;
-    std::fprintf(stderr, "[rt] dstorage: %s\n", line.c_str());
+    BT_INFO("dstorage", "%s\n", line.c_str());
 }
 
 std::string guid_text(const GUID& g) {
@@ -877,7 +878,7 @@ private:
         if (FAILED(hr)) {  // DEBUG, uncommitted: which requests fail
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 60)
-                std::fprintf(stderr, "[rt] dstorage: request failed 0x%08lx: options 0x%016llx source %u bytes "
+                BT_DEBUG("dstorage", "request failed 0x%08lx: options 0x%016llx source %u bytes "
                              "destination %u bytes intermediate %u\n", static_cast<unsigned long>(hr),
                              static_cast<unsigned long long>(e.request.Options.AsUINT64), e.request.SourceSize,
                              e.request.DestinationSize, e.request.IntermediateSize);
@@ -982,7 +983,7 @@ private:
         static const bootytrap::bcpack::Bc7History* loaded = [] () -> const bootytrap::bcpack::Bc7History* {
             const char* dir = std::getenv("BOOTYTRAP_BCPACK_HISTORY");
             if (!dir || !*dir) {
-                std::fprintf(stderr, "[rt] dstorage: no BOOTYTRAP_BCPACK_HISTORY: BC7 decodes without its built-in history\n");
+                BT_INFO("dstorage", "no BOOTYTRAP_BCPACK_HISTORY: BC7 decodes without its built-in history\n");
                 return nullptr;
             }
             const std::string path = std::string(dir) + "\\bc7_history.bin";
@@ -994,11 +995,11 @@ private:
             if (f) std::fclose(f);
             if (!read) {
                 delete history;
-                std::fprintf(stderr, "[rt] dstorage: %s could not be read: BC7 decodes without its built-in history\n",
+                BT_WARN("dstorage", "%s could not be read: BC7 decodes without its built-in history\n",
                              path.c_str());
                 return nullptr;
             }
-            std::fprintf(stderr, "[rt] dstorage: BC7 history from %s\n", path.c_str());
+            BT_INFO("dstorage", "BC7 history from %s\n", path.c_str());
             return history;
         }();
         return loaded;
@@ -1012,7 +1013,7 @@ private:
         if (codec != 1 && codec != 3 && codec != 4 && codec != 5 && codec != 7) {
             static std::atomic<unsigned> said{0};
             if (!(said.fetch_or(1u << codec) & (1u << codec)))
-                std::fprintf(stderr, "[rt] dstorage: BCPack mode %d (BC6H/BC2) is not decoded yet (E_NOTIMPL)\n", codec);
+                BT_INFO("dstorage", "BCPack mode %d (BC6H/BC2) is not decoded yet (E_NOTIMPL)\n", codec);
             return E_NOTIMPL;
         }
         if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;

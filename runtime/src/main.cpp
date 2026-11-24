@@ -100,7 +100,7 @@ void* place_descriptor_heap(std::size_t bytes) {
     static int logged = 0;
     if (logged < 8) {
         ++logged;
-        std::fprintf(stderr, "[rt] d3d12: shader-visible descriptor heap of %zu bytes placed by the title's XMemAlloc "
+        BT_INFO("d3d12", "shader-visible descriptor heap of %zu bytes placed by the title's XMemAlloc "
                      "hook at %p\n", bytes, p);
     }
     return p;
@@ -132,7 +132,7 @@ void install_clzero_emulation() {
         if (regs[1] & 1) return;  // the CPU has CLZERO
     }
     AddVectoredExceptionHandler(1, &emulate_clzero);
-    std::fprintf(stderr, "[rt] this CPU has no CLZERO; the title's CLZERO instructions are emulated\n");
+    BT_INFO("cpu", "this CPU has no CLZERO; the title's CLZERO instructions are emulated");
 }
 
 void install_title_heap_placement(const rt::Module& module) {
@@ -146,7 +146,7 @@ void install_title_heap_placement(const rt::Module& module) {
     rt::d3d12_xs::set_title_xmem_alloc([](std::size_t size, std::uint64_t attributes) -> void* {
         return g_title_xmem_alloc(size, attributes);
     });
-    std::fprintf(stderr, "[rt] d3d12: %s exports __XMemAllocationHooks__; shader-visible descriptor heaps take their "
+    BT_INFO("d3d12", "%s exports __XMemAllocationHooks__; shader-visible descriptor heaps take their "
                  "memory from its XMemAlloc hook\n", module.name.c_str());
 #else
     (void)module;
@@ -157,6 +157,7 @@ void install_title_heap_placement(const rt::Module& module) {
 // VIctory's VICTORY_STACKS does). Each thread is unwound while suspended (RtlVirtualUnwind over the registered .pdata
 // tables) into fixed arrays; nothing is printed until it is resumed.
 #include <tlhelp32.h>
+#include "log.h"
 // Unwinds thread `id` while it is suspended into `frames` (at most 32); the frame count.
 static int unwind_thread(DWORD id, std::uint64_t* frames) {
     int depth = 0;
@@ -188,15 +189,22 @@ static int unwind_thread(DWORD id, std::uint64_t* frames) {
 
 static bool in_runtime(std::uint64_t r) { return r >= 0x10000000000ull && r < 0x10100000000ull; }
 
-static void print_stack(const char* tag, DWORD id, const std::uint64_t* frames, int depth) {
-    std::fprintf(stderr, "[rt] %s tid %lu:", tag, id);
+// " game+X rt+Y Z": a stack's return addresses, the game's and the runtime's relative to their images.
+static std::string frame_list(const std::uint64_t* frames, int depth) {
+    std::string out;
+    char word[32];
     for (int f = 0; f < depth; ++f) {
         const std::uint64_t r = frames[f];
-        if (r >= 0x140000000ull && r < 0x14b06d000ull) std::fprintf(stderr, " game+%llx", (unsigned long long)(r - 0x140000000ull));
-        else if (in_runtime(r)) std::fprintf(stderr, " rt+%llx", (unsigned long long)(r - 0x10000000000ull));
-        else std::fprintf(stderr, " %llx", (unsigned long long)r);
+        if (r >= 0x140000000ull && r < 0x14b06d000ull) std::snprintf(word, sizeof(word), " game+%llx", (unsigned long long)(r - 0x140000000ull));
+        else if (in_runtime(r)) std::snprintf(word, sizeof(word), " rt+%llx", (unsigned long long)(r - 0x10000000000ull));
+        else std::snprintf(word, sizeof(word), " %llx", (unsigned long long)r);
+        out += word;
     }
-    std::fprintf(stderr, "\n");
+    return out;
+}
+
+static void print_stack(const char* tag, DWORD id, const std::uint64_t* frames, int depth) {
+    BT_INFO(tag, "tid %lu:%s", id, frame_list(frames, depth).c_str());
 }
 
 static int process_threads(DWORD* ids, int max) {
@@ -228,7 +236,7 @@ static DWORD WINAPI debug_stacks(void* list) {
         if (when > now) Sleep(DWORD(when - now));
         const int n = process_threads(ids, 1024);
         for (int i = 0; i < n; ++i) depth[i] = unwind_thread(ids[i], frames[i]);
-        std::fprintf(stderr, "[rt] STACKS at %llus: %d threads\n", (unsigned long long)((GetTickCount64() - start) / 1000), n);
+        BT_DEBUG("STACKS", "at %llus: %d threads", (unsigned long long)((GetTickCount64() - start) / 1000), n);
         for (int i = 0; i < n; ++i) print_stack("STACK", ids[i], frames[i], depth[i]);
     }
     return 0;
@@ -249,7 +257,7 @@ static DWORD WINAPI hitch_watch(void* threshold) {
         if (!last) continue;
         const std::int64_t now = bootytrap::stats::now_ns();
         if (hitch_last && last != hitch_last) {
-            std::fprintf(stderr, "[rt] HITCH end: frame %llu came %.0f ms after the one before\n",
+            BT_DEBUG("HITCH end", "frame %llu came %.0f ms after the one before\n",
                          (unsigned long long)bootytrap::stats::present_x.count.load(), double(last - hitch_last) / 1e6);
             hitch_last = 0;
         }
@@ -264,7 +272,7 @@ static DWORD WINAPI hitch_watch(void* threshold) {
         const DWORD presenter = bootytrap::stats::present_x_thread.load(std::memory_order_relaxed);
         const int n = process_threads(ids, 1024);
         for (int i = 0; i < n; ++i) depth[i] = unwind_thread(ids[i], frames[i]);
-        std::fprintf(stderr, "[rt] HITCH after frame %llu: %.0f ms without a present (sample %d)\n",
+        BT_DEBUG("HITCH", "after frame %llu: %.0f ms without a present (sample %d)",
                      (unsigned long long)bootytrap::stats::present_x.count.load(), double(now - last) / 1e6, samples);
         for (int i = 0; i < n; ++i) {
             bool runtime = ids[i] == presenter;
@@ -283,7 +291,7 @@ static void patch_code(std::uint8_t* base, std::uint32_t rva, std::initializer_l
                        std::initializer_list<std::uint8_t> with, const char* what) {
     std::uint8_t* at = base + rva;
     if (!std::equal(expect.begin(), expect.end(), at)) {
-        std::fprintf(stderr, "[rt] hang watchdog: unexpected bytes at RVA 0x%x, %s left as is\n", rva, what);
+        BT_WARN("hang watchdog", "unexpected bytes at RVA 0x%x, %s left as is\n", rva, what);
         return;
     }
     DWORD old = 0;
@@ -291,7 +299,7 @@ static void patch_code(std::uint8_t* base, std::uint32_t rva, std::initializer_l
     std::copy(with.begin(), with.end(), at);
     VirtualProtect(at, with.size(), old, &old);
     FlushInstructionCache(GetCurrentProcess(), at, with.size());
-    std::fprintf(stderr, "[rt] hang watchdog: %s disabled (BOOTYTRAP_HANG_WATCHDOG=1 keeps it)\n", what);
+    BT_INFO("hang watchdog", "%s disabled (BOOTYTRAP_HANG_WATCHDOG=1 keeps it)\n", what);
 }
 
 // DEBUG, uncommitted: BOOTYTRAP_WATCH_IMAGES=1 watches the title's CPU image objects (vtable at RVA 0x6631b10, made by
@@ -315,14 +323,7 @@ std::unordered_map<std::uintptr_t, Death> g_deaths;  // object -> who destroyed 
 std::atomic<int> g_reports{0};
 
 void print_frames(const char* tag, const std::uint64_t* frames, int depth) {
-    std::fprintf(stderr, "[rt] image watch: %s:", tag);
-    for (int f = 0; f < depth; ++f) {
-        const std::uint64_t r = frames[f];
-        if (r >= 0x140000000ull && r < 0x14b06d000ull) std::fprintf(stderr, " game+%llx", (unsigned long long)(r - 0x140000000ull));
-        else if (r >= 0x10000000000ull && r < 0x10100000000ull) std::fprintf(stderr, " rt+%llx", (unsigned long long)(r - 0x10000000000ull));
-        else std::fprintf(stderr, " %llx", (unsigned long long)r);
-    }
-    std::fprintf(stderr, "\n");
+    BT_DEBUG("image watch", "%s:%s", tag, frame_list(frames, depth).c_str());
 }
 
 void* dtor_hook(void* object, int flags) {
@@ -342,13 +343,13 @@ std::uint64_t release_hook(void* object) {
     if (object && (first != g_vtable || refs <= 0) && g_reports.fetch_add(1) < 16) {
         std::uint64_t frames[24];
         const int depth = RtlCaptureStackBackTrace(1, 24, reinterpret_cast<void**>(frames), nullptr);
-        std::fprintf(stderr, "[rt] image watch: Release of %p on thread %lu, which is no longer a live image: first "
+        BT_DEBUG("image watch", "Release of %p on thread %lu, which is no longer a live image: first "
                      "qword 0x%llx (image vtable 0x%llx), refcount %d\n", object, GetCurrentThreadId(),
                      (unsigned long long)first, (unsigned long long)g_vtable, refs);
         print_frames("this release", frames, depth);
         std::lock_guard lock(g_mutex);
         if (const auto it = g_deaths.find(reinterpret_cast<std::uintptr_t>(object)); it != g_deaths.end()) {
-            std::fprintf(stderr, "[rt] image watch: destroyed before on thread %lu\n", it->second.thread);
+            BT_DEBUG("image watch", "destroyed before on thread %lu\n", it->second.thread);
             print_frames("destroyed by", it->second.frames, it->second.depth);
         }
     }
@@ -360,7 +361,7 @@ void install(std::uint8_t* base) {
     auto* vtable = reinterpret_cast<std::uint64_t*>(base + kVtableRva);
     if (vtable[0] != reinterpret_cast<std::uintptr_t>(base) + 0x455a6b0 ||
         vtable[2] != reinterpret_cast<std::uintptr_t>(base) + 0x183930) {
-        std::fprintf(stderr, "[rt] image watch: unexpected vtable at RVA 0x%x, not installed\n", kVtableRva);
+        BT_DEBUG("image watch", "unexpected vtable at RVA 0x%x, not installed\n", kVtableRva);
         return;
     }
     g_vtable = reinterpret_cast<std::uintptr_t>(vtable);
@@ -371,7 +372,7 @@ void install(std::uint8_t* base) {
     vtable[0] = reinterpret_cast<std::uintptr_t>(&dtor_hook);
     vtable[2] = reinterpret_cast<std::uintptr_t>(&release_hook);
     VirtualProtect(vtable, 3 * sizeof(std::uint64_t), old, &old);
-    std::fprintf(stderr, "[rt] image watch: installed on the image vtable at %p\n", static_cast<void*>(vtable));
+    BT_INFO("image watch", "installed on the image vtable at %p\n", static_cast<void*>(vtable));
 }
 }  // namespace image_watch
 
@@ -442,16 +443,9 @@ LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
                 }
                 if (f > 1 || copy.Rip != p.rip) frames[depth++] = copy.Rip;
             }
-            std::fprintf(stderr, "[rt] write watch: vtable 0x%llx overwritten with 0x%llx at %p by thread %lu:",
-                         (unsigned long long)p.before, (unsigned long long)value, reinterpret_cast<void*>(p.address),
-                         GetCurrentThreadId());
-            for (int f = 0; f < depth; ++f) {
-                const std::uint64_t a = frames[f];
-                if (a >= 0x140000000ull && a < 0x14b06d000ull) std::fprintf(stderr, " game+%llx", (unsigned long long)(a - 0x140000000ull));
-                else if (a >= 0x10000000000ull && a < 0x10100000000ull) std::fprintf(stderr, " rt+%llx", (unsigned long long)(a - 0x10000000000ull));
-                else std::fprintf(stderr, " %llx", (unsigned long long)a);
-            }
-            std::fprintf(stderr, "\n");
+            BT_INFO("write watch", "vtable 0x%llx overwritten with 0x%llx at %p by thread %lu:%s",
+                    (unsigned long long)p.before, (unsigned long long)value, reinterpret_cast<void*>(p.address),
+                    GetCurrentThreadId(), frame_list(frames, depth).c_str());
         }
         DWORD old = 0;
         VirtualProtect(reinterpret_cast<void*>(p.page), 4096, PAGE_READONLY, &old);
@@ -476,7 +470,7 @@ void install() {
     g_end = g_begin + ((colon && *colon == ':') ? std::strtoull(colon + 1, nullptr, 16) : 0x10000);
     AddVectoredExceptionHandler(1, &handler);
     CloseHandle(CreateThread(nullptr, 0, keeper, nullptr, 0, nullptr));
-    std::fprintf(stderr, "[rt] write watch: %p..%p read-only, writes of 0x%llx logged\n",
+    BT_INFO("write watch", "%p..%p read-only, writes of 0x%llx logged\n",
                  reinterpret_cast<void*>(g_begin), reinterpret_cast<void*>(g_end), (unsigned long long)kPattern);
 }
 }  // namespace write_watch
@@ -515,7 +509,7 @@ std::uint64_t gen_hook(void* source, void* desc, void* a3, void* a4) {
             std::memcpy(&size, e + 0x10, 8);
             std::memcpy(&data, e + 0x18, 8);
         }
-        std::fprintf(stderr, "[rt] gen watch: source %p %ux%u mode %p extra %u -> desc format 0x%x mips %u mip0 %ux%u "
+        BT_DEBUG("gen watch", "source %p %ux%u mode %p extra %u -> desc format 0x%x mips %u mip0 %ux%u "
                      "pitch %llu size %llu data 0x%llx; rows*width*16 = %llu%s\n", source, width, height,
                      reinterpret_cast<void*>(mode_ptr), extra, format, mips, mw, mh, (unsigned long long)pitch,
                      (unsigned long long)size, (unsigned long long)data,
@@ -529,7 +523,7 @@ void install(std::uint8_t* base) {
     if (!base || !std::getenv("BOOTYTRAP_WATCH_GEN")) return;
     auto* slot = reinterpret_cast<std::uint64_t*>(base + kSlotRva);
     if (*slot != reinterpret_cast<std::uintptr_t>(base) + 0x550e2d0) {
-        std::fprintf(stderr, "[rt] gen watch: unexpected entry at RVA 0x%x, not installed\n", kSlotRva);
+        BT_DEBUG("gen watch", "unexpected entry at RVA 0x%x, not installed\n", kSlotRva);
         return;
     }
     g_gen = reinterpret_cast<GenFn>(*slot);
@@ -537,7 +531,7 @@ void install(std::uint8_t* base) {
     if (!VirtualProtect(slot, 8, PAGE_READWRITE, &old)) return;
     *slot = reinterpret_cast<std::uintptr_t>(&gen_hook);
     VirtualProtect(slot, 8, old, &old);
-    std::fprintf(stderr, "[rt] gen watch: installed\n");
+    BT_DEBUG("gen watch", "installed\n");
 }
 }  // namespace gen_watch
 
@@ -574,11 +568,11 @@ std::uint64_t loader_hook(void* texture) {
             b0 = reinterpret_cast<const std::uint64_t*>(mgr_vt)[0xb0 / 8];
             b8 = reinterpret_cast<const std::uint64_t*>(mgr_vt)[0xb8 / 8];
         }
-        std::fprintf(stderr, "[rt] loader watch: manager %p vtable 0x%llx, +0xb0 0x%llx, +0xb8 0x%llx; texture +0x50 "
+        BT_DEBUG("loader watch", "manager %p vtable 0x%llx, +0xb0 0x%llx, +0xb8 0x%llx; texture +0x50 "
                      "0x%llx, +0x58 format word 0x%llx\n", reinterpret_cast<void*>(mgr), (unsigned long long)mgr_vt,
                      (unsigned long long)b0, (unsigned long long)b8, (unsigned long long)field10,
                      (unsigned long long)words[1]);
-        std::fprintf(stderr, "[rt] loader watch: texture %p vtable 0x%llx (%s); +0x58 %p vtable 0x%llx (%s), vtable[1] "
+        BT_DEBUG("loader watch", "texture %p vtable 0x%llx (%s); +0x58 %p vtable 0x%llx (%s), vtable[1] "
                      "0x%llx (%s); +0x58 words %llx %llx %llx %llx\n", texture, (unsigned long long)vt, where(vt),
                      reinterpret_cast<void*>(sub), (unsigned long long)sub_vt, where(sub_vt), (unsigned long long)slot1,
                      where(slot1), (unsigned long long)words[0], (unsigned long long)words[1],
@@ -593,7 +587,7 @@ void install(std::uint8_t* base) {
     std::int32_t rel = 0;
     std::memcpy(&rel, call + 1, 4);
     if (call[0] != 0xe8 || call + 5 + rel != base + 0x1335a20) {
-        std::fprintf(stderr, "[rt] loader watch: unexpected call at RVA 0x18641f, not installed\n");
+        BT_DEBUG("loader watch", "unexpected call at RVA 0x18641f, not installed\n");
         return;
     }
     g_loader = reinterpret_cast<LoaderFn>(base + 0x1335a20);
@@ -612,7 +606,7 @@ void install(std::uint8_t* base) {
     std::memcpy(call + 1, &to_thunk, 4);
     VirtualProtect(call, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), call, 5);
-    std::fprintf(stderr, "[rt] loader watch: installed\n");
+    BT_INFO("loader watch", "installed\n");
 }
 }  // namespace loader_watch
 
@@ -639,7 +633,7 @@ static void log_terminate() {
     }
     std::uint64_t frames[32];
     const int depth = RtlCaptureStackBackTrace(0, 32, reinterpret_cast<void**>(frames), nullptr);
-    std::fprintf(stderr, "[rt] std::terminate on thread %lu (%s)\n", GetCurrentThreadId(), what);
+    BT_ERROR("std", "terminate on thread %lu (%s)", GetCurrentThreadId(), what);
     print_stack("terminate", GetCurrentThreadId(), frames, depth);
     std::fflush(stderr);
     std::abort();
@@ -733,24 +727,23 @@ int wmain(int argc, wchar_t** argv) {
     }
     {
         const bootytrap::mods::LoadResult mods = bootytrap::mods::load_mods(mods_dir);
-        for (const std::string& e : mods.errors) std::fprintf(stderr, "[rt] mods: skipped %s\n", e.c_str());
+        for (const std::string& e : mods.errors) BT_INFO("mods", "skipped %s\n", e.c_str());
         for (const auto& m : mods.mods) {
-            std::fprintf(stderr, "[rt] mods: %s%s\n", m.name.c_str(), m.enabled ? "" : " (disabled)");
+            BT_INFO("mods", "%s%s\n", m.name.c_str(), m.enabled ? "" : " (disabled)");
             for (const auto& sw : m.archetype_swaps)
-                std::fprintf(stderr, "[rt] mods:   archetype %s (0x%08X) -> %s (0x%08X)\n", sw.from_name.c_str(),
+                BT_INFO("mods", "  archetype %s (0x%08X) -> %s (0x%08X)\n", sw.from_name.c_str(),
                              sw.from, sw.to_name.c_str(), sw.to);
         }
         bootytrap::mods::set_active(bootytrap::mods::ArchetypeSwaps(mods.mods));
         const bootytrap::mods::CameraView camera = bootytrap::mods::camera_of(mods.mods);
         bootytrap::mods::set_active_camera(camera);
         if (camera.first_person)
-            std::fprintf(stderr, "[rt] mods: first-person view (value %u) for %s%s\n", camera.first_person_value,
+            BT_INFO("mods", "first-person view (value %u) for %s%s\n", camera.first_person_value,
                          camera.contexts.empty() ? "every context" : "the listed contexts",
                          view_mode_getter_rva ? "" : "; not applied: no --view-mode-getter RVA for this executable");
         if (bootytrap::mods::active().size())
-            std::fprintf(stderr, archetype_lookup_rva ? "[rt] mods: %zu archetype swap(s) loaded\n"
-                                 : "[rt] mods: %zu archetype swap(s) loaded; not applied: no --archetype-lookup RVA for "
-                                   "this executable (docs/modding.md)\n", bootytrap::mods::active().size());
+            BT_INFO("mods", "%zu archetype swap(s) loaded%s", bootytrap::mods::active().size(),
+                    archetype_lookup_rva ? "" : "; not applied: no --archetype-lookup RVA for this executable (docs/modding.md)");
     }
     rt::d3d12_trace::set_enabled(trace_d3d12);
     if (int trace_error = 0; !trace_file.empty() && !rt::startup_trace::open(trace_file.c_str(), &trace_error)) {
@@ -784,10 +777,10 @@ int wmain(int argc, wchar_t** argv) {
             const auto r = bootytrap::hooks::hook_image_results(main_module.base, view_mode_getter_rva,
                                                               &bootytrap::mods::override_view_mode);
             if (r.ok)
-                std::fprintf(stderr, "[rt] mods: view-mode getter at RVA 0x%X hooked: %zu direct call(s) redirected\n",
+                BT_INFO("mods", "view-mode getter at RVA 0x%X hooked: %zu direct call(s) redirected\n",
                              view_mode_getter_rva, r.redirected);
             else
-                std::fprintf(stderr, "[rt] mods: view-mode getter at RVA 0x%X not hooked: %s\n", view_mode_getter_rva,
+                BT_INFO("mods", "view-mode getter at RVA 0x%X not hooked: %s\n", view_mode_getter_rva,
                              r.error);
         }
         if (archetype_lookup_rva) {
@@ -795,10 +788,10 @@ int wmain(int argc, wchar_t** argv) {
                 main_module.base, archetype_lookup_rva,
                 [](uint32_t hash) { return bootytrap::mods::active().remap(hash); }, archetype_lookup_arg);
             if (r.ok)
-                std::fprintf(stderr, "[rt] mods: archetype lookup at RVA 0x%X hooked (argument %d): %zu direct "
+                BT_INFO("mods", "archetype lookup at RVA 0x%X hooked (argument %d): %zu direct "
                                      "call(s) redirected\n", archetype_lookup_rva, archetype_lookup_arg, r.redirected);
             else
-                std::fprintf(stderr, "[rt] mods: archetype lookup at RVA 0x%X not hooked: %s\n", archetype_lookup_rva,
+                BT_INFO("mods", "archetype lookup at RVA 0x%X not hooked: %s\n", archetype_lookup_rva,
                              r.error);
         }
         if (run) rt::process::set_command_line(image.filename().wstring(), game_args);

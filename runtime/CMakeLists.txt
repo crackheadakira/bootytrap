@@ -12,6 +12,21 @@ if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
 endif()
 
+# The lowest log level compiled in (src/log.h): error, warn, info or debug. Lower levels' calls compile to nothing.
+set(BOOTYTRAP_LOG_LEVEL "debug" CACHE STRING "Lowest runtime log level compiled in: error, warn, info or debug")
+set_property(CACHE BOOTYTRAP_LOG_LEVEL PROPERTY STRINGS error warn info debug)
+if(BOOTYTRAP_LOG_LEVEL STREQUAL "error")
+  add_compile_definitions(BOOTYTRAP_LOG_MIN=0)
+elseif(BOOTYTRAP_LOG_LEVEL STREQUAL "warn")
+  add_compile_definitions(BOOTYTRAP_LOG_MIN=1)
+elseif(BOOTYTRAP_LOG_LEVEL STREQUAL "info")
+  add_compile_definitions(BOOTYTRAP_LOG_MIN=2)
+elseif(BOOTYTRAP_LOG_LEVEL STREQUAL "debug")
+  add_compile_definitions(BOOTYTRAP_LOG_MIN=3)
+else()
+  message(FATAL_ERROR "BOOTYTRAP_LOG_LEVEL must be error, warn, info or debug, not '${BOOTYTRAP_LOG_LEVEL}'")
+endif()
+
 # Frame pointers, so perf under Wine walks the runtime's stacks (it cannot read PE unwind tables). Costs about 1%.
 option(BOOTYTRAP_FRAME_POINTERS "Keep frame pointers in the runtime for profiling" ON)
 if(MSVC AND BOOTYTRAP_FRAME_POINTERS)

@@ -60,6 +60,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "../src/log.h"
 
 namespace rt::xg {
 bool linear_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std::uint64_t& offset,
@@ -191,9 +192,9 @@ void note_slot(unsigned slot) {
     count_hit(g_hits[slot]);
     const bool first = first_call(g_first[slot]);
     if (first) {
-        std::fprintf(stderr, "[rt] d3d12_xs: device slot %u (%s) first call\n", slot, slot_name(slot));
+        BT_INFO("d3d12_xs", "device slot %u (%s) first call\n", slot, slot_name(slot));
     } else if (slot >= 3 && trace_enabled()) {
-        std::fprintf(stderr, "[rt] d3d12_xs: device slot %u (%s) call\n", slot, slot_name(slot));
+        BT_INFO("d3d12_xs", "device slot %u (%s) call\n", slot, slot_name(slot));
     }
 }
 
@@ -214,14 +215,14 @@ unsigned env_device_slot(const char* name, unsigned fallback) {
     const DWORD length = GetEnvironmentVariableA(name, value, sizeof(value));
     if (length == 0) return fallback;
     if (length >= sizeof(value)) {
-        std::fprintf(stderr, "[rt] d3d12_xs: %s is too long for a device slot; the default is kept\n", name);
+        BT_INFO("d3d12_xs", "%s is too long for a device slot; the default is kept\n", name);
         return fallback;
     }
     errno = 0;
     char* end = nullptr;
     const unsigned long slot = std::strtoul(value, &end, 0);
     if (errno != 0 || end == value || *end != '\0' || slot < 3 || slot > 127) {
-        std::fprintf(stderr, "[rt] d3d12_xs: %s=%s is not a device slot in 3..127; the default is kept\n", name,
+        BT_INFO("d3d12_xs", "%s=%s is not a device slot in 3..127; the default is kept\n", name,
                      value);
         return fallback;
     }
@@ -244,8 +245,7 @@ const XboxDeviceSlotRoutes& xbox_device_slot_routes() {
         r.queue_x = queue_x;
         r.list_x = list_x;
         if (moved)
-            std::fprintf(stderr,
-                         "[rt] d3d12_xs: Xbox device slots: SetFrameIntervalX=%u ScheduleFrameEventX=%u "
+            BT_INFO("d3d12_xs", "Xbox device slots: SetFrameIntervalX=%u ScheduleFrameEventX=%u "
                          "WaitFrameEventX=%u CreateCommandQueueX=%u CreateCommandListX=%u\n",
                          r.frame_interval, r.schedule_event, r.wait_event, r.queue_x, r.list_x);
         return r;
@@ -262,8 +262,7 @@ void log_xbox_route_once(unsigned slot, const char* name, std::uint64_t a1, std:
     if (slot >= kMaxSlots) return;
     bool expected = false;
     if (!logged[slot].compare_exchange_strong(expected, true, std::memory_order_relaxed)) return;
-    std::fprintf(stderr,
-                 "[rt] d3d12_xs: device slot %u routed to %s (args 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx)\n", slot,
+    BT_INFO("d3d12_xs", "device slot %u routed to %s (args 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx)\n", slot,
                  name, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
                  static_cast<unsigned long long>(a3), static_cast<unsigned long long>(a4),
                  static_cast<unsigned long long>(a5));
@@ -287,9 +286,9 @@ void note_heap_slot(unsigned slot) {
     count_hit(g_heap_hits[slot]);
     const bool first = first_call(g_heap_first[slot]);
     if (first) {
-        std::fprintf(stderr, "[rt] d3d12_xs: heap slot %u (%s) first call\n", slot, heap_slot_name(slot));
+        BT_INFO("d3d12_xs", "heap slot %u (%s) first call\n", slot, heap_slot_name(slot));
     } else if (slot >= 3 && trace_enabled()) {
-        std::fprintf(stderr, "[rt] d3d12_xs: heap slot %u (%s) call\n", slot, heap_slot_name(slot));
+        BT_INFO("d3d12_xs", "heap slot %u (%s) call\n", slot, heap_slot_name(slot));
     }
 }
 
@@ -455,15 +454,14 @@ HRESULT WINAPI dxgi_create_surface(void*, const DXGI_SURFACE_DESC*, UINT, DXGI_U
                                    IDXGISurface** out) {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed))
-        std::fprintf(stderr, "[rt] d3d12_xs: IDXGIDevice::CreateSurface is not implemented; returning E_NOTIMPL\n");
+        BT_INFO("d3d12_xs", "IDXGIDevice::CreateSurface is not implemented; returning E_NOTIMPL\n");
     if (out) *out = nullptr;
     return E_NOTIMPL;
 }
 HRESULT WINAPI dxgi_query_resource_residency(void*, IUnknown* const*, DXGI_RESIDENCY*, UINT) {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed))
-        std::fprintf(stderr,
-                     "[rt] d3d12_xs: IDXGIDevice::QueryResourceResidency is not implemented; returning E_NOTIMPL\n");
+        BT_INFO("d3d12_xs", "IDXGIDevice::QueryResourceResidency is not implemented; returning E_NOTIMPL\n");
     return E_NOTIMPL;
 }
 // The priority and the frame latency are kept and read back; nothing acts on them (the Xbox presenter's latency is
@@ -645,7 +643,7 @@ HRESULT create_heap_proxy(ID3D12DescriptorHeap* real, DeviceProxy* device, REFII
         return hr;
     }
     if (!d3d12_trace::enabled())
-        std::fprintf(stderr, "[rt] d3d12_xs: heap proxy %p wraps PC heap %p (device proxy %p)\n",
+        BT_INFO("d3d12_xs", "heap proxy %p wraps PC heap %p (device proxy %p)\n",
                      static_cast<void*>(proxy), static_cast<void*>(real), static_cast<void*>(device));
     heap_release(proxy);
     return S_OK;
@@ -788,10 +786,10 @@ void note_child_slot(unsigned slot) {
     const bool first = first_call(S::first[slot]);
     const char* method = child_public_name<K>(slot);
     if (first) {
-        std::fprintf(stderr, "[rt] d3d12_xs: %s slot %u (%s) first call\n", child_kind_name<K>(), slot,
+        BT_INFO("d3d12_xs", "%s slot %u (%s) first call\n", child_kind_name<K>(), slot,
                      method ? method : "past the public chain");
     } else if (slot >= 3 && trace_enabled()) {
-        std::fprintf(stderr, "[rt] d3d12_xs: %s slot %u (%s) call\n", child_kind_name<K>(), slot,
+        BT_INFO("d3d12_xs", "%s slot %u (%s) call\n", child_kind_name<K>(), slot,
                      method ? method : "past the public chain");
     }
 }
@@ -869,8 +867,7 @@ void log_refused_iid(const char* kind, const IID& iid) {
     if (log) seen[count++] = iid;
     ReleaseSRWLockExclusive(&lock);
     if (!log) return;
-    std::fprintf(stderr,
-                 "[rt] d3d12_xs: %s proxy refuses {%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}, which the real "
+    BT_INFO("d3d12_xs", "%s proxy refuses {%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}, which the real "
                  "object implements; E_NOINTERFACE\n",
                  kind, iid.Data1, iid.Data2, iid.Data3, iid.Data4[0], iid.Data4[1], iid.Data4[2], iid.Data4[3],
                  iid.Data4[4], iid.Data4[5], iid.Data4[6], iid.Data4[7]);
@@ -1028,7 +1025,7 @@ HRESULT xs_set_frame_interval(std::uint64_t output, std::uint32_t period_us, std
     const HRESULT hr = HRESULT(device_pacer().set_frame_interval(period_us, latency, flags));
     static std::atomic<bool> shown{false};
     if (!shown.exchange(true)) {
-        std::fprintf(stderr, "[rt] d3d12_xs: SetFrameIntervalX (slot 78) output 0x%llx period %u us latency %u flags "
+        BT_INFO("d3d12_xs", "SetFrameIntervalX (slot 78) output 0x%llx period %u us latency %u flags "
                      "0x%x -> 0x%08lx\n", static_cast<unsigned long long>(output), period_us, latency, flags,
                      static_cast<unsigned long>(hr));
     }
@@ -1045,7 +1042,7 @@ HRESULT xs_schedule_frame_event(std::uint32_t event, std::uint32_t offset_us, st
         hr = HRESULT(device_pacer().schedule_frame_event(event, offset_us, flags));
     }
     if (first || FAILED(hr)) {
-        std::fprintf(stderr, "[rt] d3d12_xs: ScheduleFrameEventX (slot 79) event %u offset %u us reserved 0x%llx flags "
+        BT_INFO("d3d12_xs", "ScheduleFrameEventX (slot 79) event %u offset %u us reserved 0x%llx flags "
                      "0x%x -> 0x%08lx%s\n", event, offset_us, static_cast<unsigned long long>(reserved), flags,
                      static_cast<unsigned long>(hr),
                      event == bootytrap::frame_event_origin ? "" : " (not the origin event: recorded, not paced)");
@@ -1263,7 +1260,7 @@ void print_summary(const char* when) {
         std::snprintf(item, sizeof(item), " %u:%llu", s, static_cast<unsigned long long>(n));
         line += item;
     }
-    std::fprintf(stderr, "[rt] list-probe summary (%s, %llu calls, %u lists): slot:count%s\n", when,
+    BT_INFO("list-probe", "summary (%s, %llu calls, %u lists): slot:count%s", when,
                  static_cast<unsigned long long>(g_total.load(std::memory_order_relaxed)),
                  g_next_id.load(std::memory_order_relaxed), line.c_str());
     std::fflush(stderr);
@@ -1295,9 +1292,9 @@ void record(unsigned slot, const Probe* self, const std::uint64_t (&a)[8], const
     if (in_trace_window(total)) {
         char where[48];
         format_caller(caller, where, sizeof(where));
-        std::fprintf(stderr,
-                     "[rt] list-trace #%llu list %u slot %u from %s args 0x%llx 0x%llx 0x%llx | 0x%llx 0x%llx 0x%llx "
-                     "0x%llx 0x%llx\n",
+        BT_INFO("list-trace",
+                     "#%llu list %u slot %u from %s args 0x%llx 0x%llx 0x%llx | 0x%llx 0x%llx 0x%llx "
+                     "0x%llx 0x%llx",
                      static_cast<unsigned long long>(total), is_probe(self) ? self->id : ~0u, slot, where,
                      static_cast<unsigned long long>(a[0]), static_cast<unsigned long long>(a[1]),
                      static_cast<unsigned long long>(a[2]), static_cast<unsigned long long>(a[3]),
@@ -1306,8 +1303,7 @@ void record(unsigned slot, const Probe* self, const std::uint64_t (&a)[8], const
     } else if (should_log(n)) {
         char where[48];
         format_caller(caller, where, sizeof(where));
-        std::fprintf(stderr,
-                     "[rt] list-probe: list %u slot %u (+0x%x) call %llu from %s args 0x%llx 0x%llx 0x%llx "
+        BT_INFO("list-probe", "list %u slot %u (+0x%x) call %llu from %s args 0x%llx 0x%llx 0x%llx "
                      "| stack 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
                      is_probe(self) ? self->id : ~0u, slot, slot * 8u, static_cast<unsigned long long>(n), where,
                      static_cast<unsigned long long>(a[0]), static_cast<unsigned long long>(a[1]),
@@ -1602,7 +1598,7 @@ void diag_image_store() {
     if (!peek(0x14ab42f18ull, buckets) || !peek(0x14ab42f20ull, bucket_count) || !peek(0x14ab42f08ull, entries) ||
         !peek(0x14ab42e88ull + 0x38, store_entries) || !peek(0x14ab42e88ull + 0x40, stride) ||
         !peek(0x14ab42e88ull + 0x60, bitmap) || bucket_count > (1u << 24)) {
-        std::fprintf(stderr, "[rt] image store: unreadable\n");
+        BT_DEBUG("image store", "unreadable\n");
         return;
     }
     unsigned keys = 0, no_slot = 0, unoccupied = 0, unloaded = 0, loaded = 0, gpu_view_textures = 0;
@@ -1652,7 +1648,7 @@ void diag_image_store() {
                         std::snprintf(word, sizeof(word), "%s%llx", w % 4 ? " " : " | ", (unsigned long long)words[w]);
                         text += word;
                     }
-                    std::fprintf(stderr, "[rt] image store: texture %p (dictionary %p #%u):%s\n", (void*)tex, (void*)dict,
+                    BT_DEBUG("image store", "texture %p (dictionary %p #%u):%s\n", (void*)tex, (void*)dict,
                                  t, text.c_str());
                 }
                 // A full address, or one shifted right by 8 in a 32-bit word (an image descriptor's base).
@@ -1669,7 +1665,7 @@ void diag_image_store() {
                     ++gpu_view_textures;
                     const bool logo = (va & ~0xffffull) == kLogo;
                     if (logo || gpu_view_textures <= 6)
-                        std::fprintf(stderr, "[rt] image store: id 0x%llx slot %u dictionary %p texture %u name 0x%08x at "
+                        BT_DEBUG("image store", "id 0x%llx slot %u dictionary %p texture %u name 0x%08x at "
                                      "%p +0x%x -> 0x%llx%s\n", (unsigned long long)key, slot, (void*)dict, t, name,
                                      (void*)tex, w * 4, (unsigned long long)va, logo ? "  <== the logo" : "");
                     break;
@@ -1700,13 +1696,13 @@ void diag_image_store() {
                                 ++textures_seen;
                             if (buffer[i] == 0x1461ecdb0ull && (buffer[i + 3] & ~0xffffull) == kLogo) {
                                 g_logo_objects.push_back(p + i * 8);
-                                std::fprintf(stderr, "[rt] image store: texture object %p: %llx %llx data 0x%llx%s\n",
+                                BT_DEBUG("image store", "texture object %p: %llx %llx data 0x%llx%s\n",
                                              (void*)(p + i * 8), (unsigned long long)buffer[i + 1],
                                              (unsigned long long)buffer[i + 2], (unsigned long long)buffer[i + 3],
                                              (buffer[i + 3] & ~0xffffull) == kLogo ? "  <== the logo" : "");
                             }
                             if (p + 8 * buffer.size() >= end && i + 5 >= got / 8 && base == 0)
-                                std::fprintf(stderr, "[rt] image store: %u GPU-view texture objects\n", textures_seen);
+                                BT_DEBUG("image store", "%u GPU-view texture objects\n", textures_seen);
                         }
                         for (std::size_t i = 0; i < got / 8; ++i) {
                             if (buffer[i] != kLogo || hits >= 12) continue;
@@ -1716,7 +1712,7 @@ void diag_image_store() {
                             std::uint64_t head[16] = {};
                             SIZE_T n = 0;
                             ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(object), head, sizeof(head), &n);
-                            std::fprintf(stderr, "[rt] image store: logo address at %p (region %p+0x%llx, type 0x%lx): "
+                            BT_DEBUG("image store", "logo address at %p (region %p+0x%llx, type 0x%lx): "
                                          "%llx %llx %llx %llx %llx %llx %llx %llx\n", (void*)(p + i * 8),
                                          mbi.AllocationBase, (unsigned long long)(p + i * 8 - base), mbi.Type,
                                          (unsigned long long)head[0], (unsigned long long)head[1],
@@ -1732,7 +1728,7 @@ void diag_image_store() {
                                     continue;
                                 for (std::size_t j = 0; j < g2 / 8; ++j)
                                     if (b2[j] == object)
-                                        std::fprintf(stderr, "[rt] image store:   object %p is named at %p\n", (void*)object,
+                                        BT_DEBUG("image store", "  object %p is named at %p\n", (void*)object,
                                                      (void*)(q + j * 8));
                             }
                         }
@@ -1757,7 +1753,7 @@ void diag_image_store() {
                         std::snprintf(word, sizeof(word), "%s%llx%s", w % 4 ? " " : " | ", (unsigned long long)obj[w], image ? "*" : "");
                         text += word;
                     }
-                    std::fprintf(stderr, "[rt] image store: record %p field %d -> %p:%s\n", (void*)record, f, (void*)target, text.c_str());
+                    BT_DEBUG("image store", "record %p field %d -> %p:%s\n", (void*)record, f, (void*)target, text.c_str());
                 }
             }
             {  // the record's second address against the GPU view's page: the same physical page?
@@ -1773,20 +1769,20 @@ void diag_image_store() {
                     const bool cpu_mapped = diag_xmem_backing(cpu, cpu_section, cpu_offset);
                     std::pair<void*, std::uint64_t> gpu_backing{nullptr, 0};
                     diag_gpu_view_backing(gpu, gpu_backing.first, gpu_backing.second);
-                    std::fprintf(stderr, "[rt] image store: page 0x%llx (GPU view: section %p +0x%llx) vs 0x%llx (state 0x%lx "
+                    BT_DEBUG("image store", "page 0x%llx (GPU view: section %p +0x%llx) vs 0x%llx (state 0x%lx "
                                  "type 0x%lx protect 0x%lx, allocation %p; XMem: %s section %p +0x%llx)\n",
                                  (unsigned long long)gpu, gpu_backing.first, (unsigned long long)gpu_backing.second,
                                  (unsigned long long)cpu, m.State, m.Type, m.Protect, m.AllocationBase,
                                  cpu_mapped ? "mapped" : "not mapped", cpu_section, (unsigned long long)cpu_offset);
                 }
             }
-            std::fprintf(stderr, "[rt] image store: logo scan done, %llu hit(s), %zu logo texture object(s)\n",
+            BT_DEBUG("image store", "logo scan done, %llu hit(s), %zu logo texture object(s)\n",
                          (unsigned long long)hits, g_logo_objects.size());
             for (const std::uint64_t object : g_logo_objects) {  // who names the object: its dictionary's texture array
                 std::uint64_t head[14] = {};
                 SIZE_T n = 0;
                 ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(object), head, sizeof(head), &n);
-                std::fprintf(stderr, "[rt] image store: logo object %p: %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                BT_DEBUG("image store", "logo object %p: %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
                              (void*)object, (unsigned long long)head[0], (unsigned long long)head[1], (unsigned long long)head[2],
                              (unsigned long long)head[3], (unsigned long long)head[4], (unsigned long long)head[5],
                              (unsigned long long)head[6], (unsigned long long)head[7], (unsigned long long)head[8],
@@ -1808,7 +1804,7 @@ void diag_image_store() {
                                 if (buffer[j] != object) continue;
                                 // a dictionary's array: the dictionary has the array pointer at +0x30
                                 const std::uint64_t at = r + j * 8;
-                                std::fprintf(stderr, "[rt] image store:   named at %p\n", (void*)at);
+                                BT_DEBUG("image store", "  named at %p\n", (void*)at);
                             }
                         }
                     q = e2;
@@ -1834,13 +1830,13 @@ void diag_image_store() {
                 auto& pt = patterns[std::string(obj ? "L " : "- ") + key];
                 if (!pt.first++) pt.second = slot;
             }
-            std::fprintf(stderr, "[rt] image store: entry size %u, %zu patterns\n", stride, patterns.size());
+            BT_DEBUG("image store", "entry size %u, %zu patterns\n", stride, patterns.size());
             unsigned shown = 0;
             for (const auto& [k, v] : patterns)
-                if (shown++ < 40) std::fprintf(stderr, "[rt] image store:   %4u x %s (e.g. slot %u)\n", v.first, k.c_str(), v.second);
+                if (shown++ < 40) BT_DEBUG("image store", "  %4u x %s (e.g. slot %u)\n", v.first, k.c_str(), v.second);
         }
     }
-    std::fprintf(stderr, "[rt] image store: %u ids: %u without a slot, %u slots unoccupied, %u dictionaries not loaded, "
+    BT_DEBUG("image store", "%u ids: %u without a slot, %u slots unoccupied, %u dictionaries not loaded, "
                  "%u loaded; %u textures in the GPU-only view\n", keys, no_slot, unoccupied, unloaded, loaded,
                  gpu_view_textures);
 }
@@ -1889,10 +1885,10 @@ void diag_capture_key() {
         if (dg::begin_capture(first)) {
             g_diag_titles_dumped = false;
             g_diag_draw_bytes = 0;
-            std::fprintf(stderr, "[rt] capture: frames %llu and %llu into %s\n", (unsigned long long)first,
+            BT_INFO("capture", "frames %llu and %llu into %s\n", (unsigned long long)first,
                          (unsigned long long)first + 1, dg::state().dir.c_str());
         } else {
-            std::fprintf(stderr, "[rt] capture: not started (no BOOTYTRAP_CAPTURE_DIR, or one still open)\n");
+            BT_INFO("capture", "not started (no BOOTYTRAP_CAPTURE_DIR, or one still open)\n");
         }
     }
     down = pressed;
@@ -1903,17 +1899,21 @@ std::atomic<int> g_diag_dumps_pending{0};
 void diag_after_present() {
     diag_capture_key();
     if (bootytrap::diag::end_capture_if_done(g_diag_dumps_pending.load() != 0)) {
-        std::fprintf(stderr, "[rt] capture: complete\n");
+        BT_INFO("capture", "complete\n");
         // BOOTYTRAP_CAPTURE_EXIT=1: the run ends with its first capture.
         if (const char* v = std::getenv("BOOTYTRAP_CAPTURE_EXIT"); v && *v == '1') {
-            std::fprintf(stderr, "[rt] capture: exiting (BOOTYTRAP_CAPTURE_EXIT=1)\n");
+            BT_INFO("capture", "exiting (BOOTYTRAP_CAPTURE_EXIT=1)\n");
             std::fflush(stderr);
             TerminateProcess(GetCurrentProcess(), 0);
         }
     }
-    {  // DEBUG, uncommitted: every 15 s
+    if constexpr (BT_DEBUG_ON) {  // BOOTYTRAP_DIAG_IMAGES=1: the image store, every 15 s
+        static const bool images = [] {
+            const char* v = std::getenv("BOOTYTRAP_DIAG_IMAGES");
+            return v && *v == '1';
+        }();
         static ULONGLONG last = GetTickCount64();
-        if (GetTickCount64() - last >= 15000) {
+        if (images && GetTickCount64() - last >= 15000) {
             last = GetTickCount64();
             diag_image_store();
         }
@@ -2037,7 +2037,7 @@ bool draw_rects(Probe* self, ID3D12GraphicsCommandList* l, UINT count, UINT inst
     l->IASetVertexBuffers(0, 1, &vb);
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true))
-        std::fprintf(stderr, "[rt] console list: RECTLIST draws are drawn as two triangles per rectangle\n");
+        BT_DEBUG("console list", "RECTLIST draws are drawn as two triangles per rectangle\n");
     return true;
 }
 
@@ -2234,7 +2234,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         if (a1 > D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ && a1 < D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true))
-                std::fprintf(stderr, "[rt] console list: topology %llu is console-only, drawn as a triangle list\n",
+                BT_INFO("console list", "topology %llu is console-only, drawn as a triangle list\n",
                              static_cast<unsigned long long>(a1));
             topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         }
@@ -2354,11 +2354,11 @@ HRESULT create(const std::uint32_t* desc, REFIID iid, void** out, ID3D12Device* 
         if (!allocator) allocator = static_cast<ID3D12CommandAllocator*>(allocator_word);
         const HRESULT hr = device->CreateCommandList(0, type, allocator, nullptr, IID_PPV_ARGS(&probe->real));
         probe->open = SUCCEEDED(hr) && probe->real;
-        if (FAILED(hr)) std::fprintf(stderr, "[rt] console list %u: no PC list (0x%08lx)\n", probe->id, static_cast<unsigned long>(hr));
+        if (FAILED(hr)) BT_WARN("console list", "%u: no PC list (0x%08lx)", probe->id, static_cast<unsigned long>(hr));
     }
     static std::atomic<bool> registered{false};
     if (!registered.exchange(true)) std::atexit([] { print_summary("exit"); });
-    std::fprintf(stderr, "[rt] list-probe: device slot 73 -> probe list %u (%s, desc %08x %08x %08x %08x)\n",
+    BT_INFO("list-probe", "device slot 73 -> probe list %u (%s, desc %08x %08x %08x %08x)\n",
                  probe->id, iid == kConsoleListIid ? "console list IID" : "IID_ID3D12GraphicsCommandList",
                  probe->desc[0], probe->desc[1], probe->desc[2], probe->desc[3]);
     *out = probe;
@@ -2402,7 +2402,7 @@ std::uint64_t* fence_value_address(ChildProxy* self) {
     m->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (HANDLE t = CreateThread(nullptr, 0, fence_mirror_thread, m, 0, nullptr)) CloseHandle(t);
     mirrors.emplace(self, m);
-    std::fprintf(stderr, "[rt] d3d12_xs: fence slot 12: value address %p for fence %p (mirror #%zu)\n",
+    BT_INFO("d3d12_xs", "fence slot 12: value address %p for fence %p (mirror #%zu)\n",
                  static_cast<void*>(&m->value), static_cast<void*>(self), mirrors.size());
     return reinterpret_cast<std::uint64_t*>(&m->value);
 }
@@ -2435,7 +2435,7 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
             auto presenter = d3d12::create_window_presenter(reinterpret_cast<ID3D12Device*>(self->device), window);
             if (!presenter) return E_FAIL;
             presentation = std::make_unique<d3d12::XboxPresentation>(std::move(presenter));
-            std::fprintf(stderr, "[rt] d3d12_xs: queue slot 32 is PresentX: presenting to window %p\n",
+            BT_INFO("d3d12_xs", "queue slot 32 is PresentX: presenting to window %p\n",
                          static_cast<void*>(window));
         }
     }
@@ -2450,7 +2450,7 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
     if (FAILED(hr)) presentation->PresentX(0, nullptr, reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
-        std::fprintf(stderr, "[rt] d3d12_xs: PresentX(%llu) token %llu resources %u first %p -> 0x%08lx\n",
+        BT_INFO("d3d12_xs", "PresentX(%llu) token %llu resources %u first %p -> 0x%08lx\n",
                      static_cast<unsigned long long>(count), plane ? static_cast<unsigned long long>(plane->Token) : 0ull,
                      plane ? plane->ResourceCount : 0u,
                      plane && plane->ppResources ? static_cast<void*>(plane->ppResources[0]) : nullptr,
@@ -2543,7 +2543,7 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
     if (mapped || unmapped) g_gpu_view_epoch.fetch_add(1, std::memory_order_release);
     static std::atomic<int> logged{0}, odd{0};
     if (missing ? odd.fetch_add(1, std::memory_order_relaxed) < 20 : logged.fetch_add(1, std::memory_order_relaxed) < 4)
-        std::fprintf(stderr, "[rt] d3d12_xs: queue slot 31: %llu pages mapped, %llu unmapped, %llu not understood\n",
+        BT_INFO("d3d12_xs", "queue slot 31: %llu pages mapped, %llu unmapped, %llu not understood\n",
                          (unsigned long long)mapped, (unsigned long long)unmapped, (unsigned long long)missing);
 }
 
@@ -2632,7 +2632,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             const std::uint64_t count = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
             if (now - before >= 2000 && last.compare_exchange_strong(before, now)) {
                 const std::uint64_t previous = at_last.exchange(count);
-                std::fprintf(stderr, "[rt] presents: %llu in total, %.1f per second\n", (unsigned long long)count,
+                BT_DEBUG("presents", "%llu in total, %.1f per second\n", (unsigned long long)count,
                              before ? double(count - previous) * 1000.0 / double(now - before) : 0.0);
             }
         }
@@ -2667,7 +2667,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         if constexpr (K == ChildKind::allocator && Slot == 9) {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true, std::memory_order_relaxed))
-                std::fprintf(stderr, "[rt] d3d12_xs: allocator slot 9: allocation callback 0x%llx (context 0x%llx) "
+                BT_DEBUG("d3d12_xs", "allocator slot 9: allocation callback 0x%llx (context 0x%llx) "
                              "accepted; command memory stays the layer's\n",
                              static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2));
             d3d12_trace::record(child_trace_name<K>(Slot), "ok");
@@ -2684,8 +2684,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             bool expected = false;
             if (ChildStats<K>::beyond_warned[Slot].compare_exchange_strong(expected, true,
                                                                             std::memory_order_relaxed)) {
-                std::fprintf(stderr,
-                             "[rt] d3d12_xs: %s slot %u is beyond the PC %s vtable (%u slots); returning E_NOTIMPL "
+                BT_DEBUG("d3d12_xs", "%s slot %u is beyond the PC %s vtable (%u slots); returning E_NOTIMPL "
                              "(args 0x%llx 0x%llx 0x%llx 0x%llx)\n",
                              child_kind_name<K>(), Slot, child_kind_name<K>(), self->slot_count,
                              static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
@@ -2741,7 +2740,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                     static std::atomic<std::uint64_t> executes{0};
                     const std::uint64_t e = executes.fetch_add(1, std::memory_order_relaxed) + 1;
                     if (e <= 4 || e % 1000 == 0) {
-                        std::fprintf(stderr, "[rt] list-probe: queue ExecuteCommandLists #%llu with %u probe list(s) "
+                        BT_INFO("list-probe", "queue ExecuteCommandLists #%llu with %u probe list(s) "
                                      "of %u: not submitted\n", static_cast<unsigned long long>(e), probes, count);
                     }
                     if (n == 0) return 0;
@@ -2773,7 +2772,7 @@ void fill_child_vtable(void** vtable, std::index_sequence<I...>) {
 bool install_table_overrun_handler() {
     static const bool installed = [] {
         if (AddVectoredExceptionHandler(0, &table_overrun_handler)) return true;
-        std::fprintf(stderr, "[rt] d3d12_xs: AddVectoredExceptionHandler failed (error %lu); a slot past a queue or "
+        BT_WARN("d3d12_xs", "AddVectoredExceptionHandler failed (error %lu); a slot past a queue or "
                      "fence proxy table faults without being named\n", GetLastError());
         return false;
     }();
@@ -2794,7 +2793,7 @@ void** get_child_vtable() {
                 fill_child_vtable<K>(table, std::make_index_sequence<S::kSlots>{});
                 DWORD old = 0;
                 if (!VirtualProtect(base, page, PAGE_READONLY, &old))  // the table works, but stays writable
-                    std::fprintf(stderr, "[rt] d3d12_xs: %s proxy table stays writable (VirtualProtect error %lu)\n",
+                    BT_WARN("d3d12_xs", "%s proxy table stays writable (VirtualProtect error %lu)\n",
                                  child_kind_name<K>(), GetLastError());
                 S::table_begin.store(reinterpret_cast<std::uintptr_t>(table), std::memory_order_release);
                 S::region_end.store(reinterpret_cast<std::uintptr_t>(base) + kTableRegion, std::memory_order_release);
@@ -2807,7 +2806,7 @@ void** get_child_vtable() {
             VirtualFree(base, 0, MEM_RELEASE);
         }
         // No reservation: the table still works, but a slot past it is not caught.
-        std::fprintf(stderr, "[rt] d3d12_xs: %s proxy table without a guard region\n", child_kind_name<K>());
+        BT_INFO("d3d12_xs", "%s proxy table without a guard region\n", child_kind_name<K>());
         static void* storage[S::kSlots];
         fill_child_vtable<K>(storage, std::make_index_sequence<S::kSlots>{});
         return storage;
@@ -2847,7 +2846,7 @@ HRESULT wrap_child(IUnknown* created, DeviceProxy* device, const IID* riid, void
     // Titles create fences at run time: the first proxy of each kind is logged, every one only with XS_TRACE.
     static std::atomic<bool> logged{false};
     if (!d3d12_trace::enabled() && (!logged.exchange(true, std::memory_order_relaxed) || trace_enabled()))
-        std::fprintf(stderr, "[rt] d3d12_xs: %s proxy %p wraps %p (device proxy %p, %u public slots)\n",
+        BT_INFO("d3d12_xs", "%s proxy %p wraps %p (device proxy %p, %u public slots)\n",
                      child_kind_name<K>(), static_cast<void*>(proxy), static_cast<void*>(created),
                      static_cast<void*>(device), proxy->slot_count);
     proxy->refs.fetch_sub(1, std::memory_order_relaxed);  // drop the creation reference; `out` holds the caller's
@@ -2869,8 +2868,7 @@ std::uint64_t forward_device(DeviceProxy* self, std::uint64_t a1, std::uint64_t 
 HRESULT refuse_beyond_device(unsigned slot, unsigned slot_count) {
     bool expected = false;
     if (slot < kMaxSlots && g_beyond_warned[slot].compare_exchange_strong(expected, true, std::memory_order_relaxed))
-        std::fprintf(stderr,
-                     "[rt] d3d12_xs: device slot %u (%s) is beyond the PC device vtable (%u slots); returning "
+        BT_INFO("d3d12_xs", "device slot %u (%s) is beyond the PC device vtable (%u slots); returning "
                      "E_NOTIMPL\n",
                      slot, slot_name(slot), slot_count);
     return E_NOTIMPL;
@@ -2898,7 +2896,7 @@ HRESULT proxy_create_command_queue(DeviceProxy* self, const D3D12_COMMAND_QUEUE_
         if (console_flags) {
             static std::atomic<unsigned> logged{0};
             if ((logged.fetch_or(console_flags, std::memory_order_relaxed) & console_flags) != console_flags) {
-                std::fprintf(stderr, "[rt] d3d12_xs: CreateCommandQueue: dropping console queue flags 0x%x (type %d)\n",
+                BT_INFO("d3d12_xs", "CreateCommandQueue: dropping console queue flags 0x%x (type %d)\n",
                              console_flags, static_cast<int>(desc->Type));
             }
             pc_desc.Flags = static_cast<D3D12_COMMAND_QUEUE_FLAGS>(static_cast<unsigned>(desc->Flags) & ~console_flags);
@@ -2951,7 +2949,7 @@ HRESULT proxy_wait_frame_event_x(DeviceProxy* self, std::uint64_t event, std::ui
         std::lock_guard lock(mutex);
         const std::uint64_t n = ++calls[(event << 32) | (flags & 0xffffffffu)];
         if ((n & (n - 1)) == 0)
-            std::fprintf(stderr, "[rt] d3d12_xs: WaitFrameEventX event %llu flags 0x%llx timeout %llu: call %llu\n",
+            BT_INFO("d3d12_xs", "WaitFrameEventX event %llu flags 0x%llx timeout %llu: call %llu\n",
                          static_cast<unsigned long long>(event), static_cast<unsigned long long>(flags),
                          static_cast<unsigned long long>(timeout_ms), static_cast<unsigned long long>(n));
     }
@@ -2988,8 +2986,7 @@ HRESULT proxy_create_command_list_x(DeviceProxy* self, std::uint64_t desc_word, 
 
     static std::atomic<bool> logged{false};
     if (first_call(logged))
-        std::fprintf(stderr,
-                     "[rt] d3d12_xs: slot 73 CreateCommandListX desc words 0x%08x 0x%08x -> node mask 0, type %d\n",
+        BT_INFO("d3d12_xs", "slot 73 CreateCommandListX desc words 0x%08x 0x%08x -> node mask 0, type %d\n",
                      words[0], words[1], static_cast<int>(type));
 
     // Bootytrap wraps its Vulkan allocators; a PC allocator comes back unwrapped and is passed as it is. Pipeline states
@@ -3059,7 +3056,7 @@ HRESULT proxy_create_command_allocator(DeviceProxy* self, std::uint64_t type, co
     if (!resolves_allocator_proxies(allocator)) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true, std::memory_order_relaxed))
-            std::fprintf(stderr, "[rt] d3d12_xs: allocators of this device are not wrapped: its command lists "
+            BT_INFO("d3d12_xs", "allocators of this device are not wrapped: its command lists "
                                  "cannot resolve an allocator proxy\n");
         const HRESULT asked = allocator->QueryInterface(*riid, out);
         allocator->Release();
@@ -3146,7 +3143,7 @@ HRESULT proxy_create_compute_pipeline_state(DeviceProxy* self, const D3D12_COMPU
     if (w2 || w3) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true, std::memory_order_relaxed))
-            std::fprintf(stderr, "[rt] d3d12_xs: slot 62 extra words 0x%llx 0x%llx (ignored)\n",
+            BT_INFO("d3d12_xs", "slot 62 extra words 0x%llx 0x%llx (ignored)\n",
                          static_cast<unsigned long long>(w2), static_cast<unsigned long long>(w3));
     }
     if (!out) return E_POINTER;
@@ -3177,7 +3174,7 @@ D3D12_RESOURCE_FLAGS pc_resource_flags(std::uint32_t xbox_flags) {
         flags &= ~std::uint32_t(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true))
-            std::fprintf(stderr, "[rt] d3d12_xs: a depth-stencil resource that also allows UAVs is made without UAV use\n");
+            BT_DEBUG("d3d12_xs", "a depth-stencil resource that also allows UAVs is made without UAV use\n");
     }
     return static_cast<D3D12_RESOURCE_FLAGS>(flags);
 }
@@ -3189,12 +3186,12 @@ void dump_native_store(const std::wstring& dir) {
     };
     const auto store = *reinterpret_cast<const std::uint8_t* const*>(0x1475ddb90ull);
     if (!store) {
-        std::fprintf(stderr, "[rt] native store: not created yet\n");
+        BT_DEBUG("native store", "not created yet\n");
         return;
     }
     const auto head = *reinterpret_cast<const std::uint8_t* const*>(store + 0x128);
     const auto count = *reinterpret_cast<const std::uint64_t*>(store + 0x130);
-    std::fprintf(stderr, "[rt] native store at %p: %llu programs\n", static_cast<const void*>(store),
+    BT_DEBUG("native store", "at %p: %llu programs", static_cast<const void*>(store),
                  static_cast<unsigned long long>(count));
     if (!head || count > 1000000) return;
     CreateDirectoryW((dir + L"\\store").c_str(), nullptr);
@@ -3227,7 +3224,7 @@ void dump_native_store(const std::wstring& dir) {
         node = *reinterpret_cast<const std::uint8_t* const*>(node);
     }
     if (tsv) std::fclose(tsv);
-    std::fprintf(stderr, "[rt] native store: %llu programs written to store\\, %llu refused\n",
+    BT_INFO("native store", "%llu programs written to store\\, %llu refused\n",
                  static_cast<unsigned long long>(written), static_cast<unsigned long long>(refused));
 }
 
@@ -3272,8 +3269,7 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
         if (payload.empty()) {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true, std::memory_order_relaxed))
-                std::fprintf(stderr,
-                             "[rt] d3d12_xs: slot 67 refused: a pointer/size pair is inconsistent or too large "
+                BT_INFO("d3d12_xs", "slot 67 refused: a pointer/size pair is inconsistent or too large "
                              "(kind0 %llu B, kind1 %llu B, kind6 %llu B, kind7 %llu B)\n",
                              static_cast<unsigned long long>(xbox_desc->kind0_size),
                              static_cast<unsigned long long>(xbox_desc->kind1_size),
@@ -3377,8 +3373,7 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
     const std::uint64_t call = calls.fetch_add(1, std::memory_order_relaxed) + 1;
     const HRESULT hr = self->real->CreateComputePipelineState(&pc_desc, *riid, out);
     if (FAILED(hr))
-        std::fprintf(stderr,
-                     "[rt] d3d12_xs: slot 67 call %llu failed with 0x%08lx (kind 0 %llu B, kind 1 %llu B, kind 6 %llu B, "
+        BT_WARN("d3d12_xs", "slot 67 call %llu failed with 0x%08lx (kind 0 %llu B, kind 1 %llu B, kind 6 %llu B, "
                      "kind 7 %llu B)\n",
                      static_cast<unsigned long long>(call), static_cast<unsigned long>(hr),
                      static_cast<unsigned long long>(xbox_desc->kind0_size),
@@ -3457,7 +3452,7 @@ const std::vector<std::uint8_t>* fssm_for(const std::uint8_t* code, std::uint64_
         std::string line;
         while (std::getline(table, line))
             if (const auto tab = line.find('\t'); tab == 48) names.emplace(line.substr(0, 48), line.substr(49));
-        std::fprintf(stderr, "[rt] d3d12_xs: slot 57 program keys: %zu from %s\n", names.size(),
+        BT_INFO("d3d12_xs", "slot 57 program keys: %zu from %s\n", names.size(),
                      (dir / "program_keys.tsv").string().c_str());
     });
     char key[49];
@@ -3635,8 +3630,7 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
             std::lock_guard lock(g_slot57.mutex);
             distinct = g_slot57.seen.size();
         }
-        std::fprintf(stderr,
-                     "[rt] slot57 profile: %llu calls (%llu repeats, %zu distinct) over %.1f s wall; thread-summed "
+        BT_DEBUG("slot57 profile", "%llu calls (%llu repeats, %zu distinct) over %.1f s wall; thread-summed "
                      "%.1f s: fssm %.1f, create %.1f, save %.1f\n",
                      (unsigned long long)n, (unsigned long long)g_slot57.repeats.load(), distinct,
                      double(qpc_ns() - g_slot57.first.load()) / 1e9, double(g_slot57.total_ns.load()) / 1e9,
@@ -3656,7 +3650,7 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
     static std::atomic<int> logged{0};
     const auto refuse = [&](const char* why) {
         if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-            std::fprintf(stderr, "[rt] d3d12_xs: slot 57 refused: %s\n", why);
+            BT_INFO("d3d12_xs", "slot 57 refused: %s\n", why);
         return E_INVALIDARG;
     };
     if (d.state_size < 0x17c || d.state_size > 0x1000) return refuse("register state size");
@@ -3742,7 +3736,7 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
     g_slot57.save_ns += std::uint64_t(qpc_ns() - t2);
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
-        std::fprintf(stderr, "[rt] d3d12_xs: slot 57 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
+        BT_WARN("d3d12_xs", "slot 57 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
     return hr;
 }
 
@@ -3766,7 +3760,7 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
     if (!saved) {
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
-            std::fprintf(stderr, "[rt] d3d12_xs: slot 55 base %p is not a console pipeline; the base is returned\n", base);
+            BT_INFO("d3d12_xs", "slot 55 base %p is not a console pipeline; the base is returned\n", base);
         return static_cast<IUnknown*>(base)->QueryInterface(*riid, out);
     }
     SavedPipeline derived = *saved;
@@ -3791,13 +3785,15 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
         }
         static std::atomic<int> logged[8]{};
         if (kind < 8 && logged[kind].fetch_add(1, std::memory_order_relaxed) < 3) {
-            std::fprintf(stderr, "[rt] d3d12_xs: slot 55 record kind %u kept as the base's:", kind);
+            std::string words;
+            char word[12];
             for (int w = 1; w < 24; ++w) {
                 std::uint32_t v;
                 std::memcpy(&v, r + 4 * w, 4);
-                std::fprintf(stderr, " %08x", v);
+                std::snprintf(word, sizeof(word), " %08x", v);
+                words += word;
             }
-            std::fprintf(stderr, "\n");
+            BT_INFO("d3d12_xs", "slot 55 record kind %u kept as the base's:%s", kind, words.c_str());
         }
     }
     rt::d3d12::t_formats_from_targets = true;
@@ -3810,7 +3806,7 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
     }
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
-        std::fprintf(stderr, "[rt] d3d12_xs: slot 55 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
+        BT_WARN("d3d12_xs", "slot 55 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
     return hr;
 }
 
@@ -3834,8 +3830,7 @@ HRESULT proxy_create_resource(DeviceProxy* self, const D3D12_HEAP_PROPERTIES* he
 
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr,
-                     "[rt] d3d12_xs: slot 76 resource: dimension=%d xbox layout=0x%x -> PC layout=0x%x\n",
+        BT_INFO("d3d12_xs", "slot 76 resource: dimension=%d xbox layout=0x%x -> PC layout=0x%x\n",
                      static_cast<int>(pc_desc.Dimension), xbox_layout, static_cast<unsigned>(pc_desc.Layout));
     }
     return self->real->CreateCommittedResource(heap_properties, heap_flags, &pc_desc, initial_state, clear_value,
@@ -3971,7 +3966,7 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr) {
         upload_title_texture(t);
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
-            std::fprintf(stderr, "[rt] d3d12_xs: title texture at 0x%llx (%llux%u format %u) filled from slot 31's GPU "
+            BT_INFO("d3d12_xs", "title texture at 0x%llx (%llux%u format %u) filled from slot 31's GPU "
                          "view, %zu pages\n", static_cast<unsigned long long>(t.va),
                          static_cast<unsigned long long>(t.desc.Width), t.desc.Height, unsigned(t.desc.Format),
                          t.gpu_pages.size());
@@ -3984,7 +3979,7 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr) {
     if (t.made_ms && GetTickCount64() - t.made_ms > 1000) {  // DEBUG, uncommitted: a texture that had to wait
         static std::atomic<int> said{0};
         if (said.fetch_add(1) < 40)
-            std::fprintf(stderr, "[rt] title texture ready after %.1f s: slot %u at 0x%llx %llux%u format %u mips %u\n",
+            BT_DEBUG("d3d12_xs", "title texture ready after %.1f s: slot %u at 0x%llx %llux%u format %u mips %u",
                          double(GetTickCount64() - t.made_ms) / 1000.0, t.origin, (unsigned long long)t.va,
                          (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format), t.desc.MipLevels);
     }
@@ -4021,7 +4016,11 @@ void upload_title_texture(const TitleTexture& t) {
             if (!rt::xg::tiled_subresource(t.desc, t.swizzle, sub, bytes, t.size, linear, row, slice))
                 break;
             t.resource->WriteToSubresource(sub, nullptr, linear.data(), row, slice);
-            if (sub == 0 && !t.gpu_pages.empty() && t.desc.Width == 512 && t.desc.Height == 512) {  // DEBUG, uncommitted
+            static const bool dump = [] {  // BOOTYTRAP_TEXDUMP=1: the first 512x512 GPU-view textures, detiled
+                const char* v = std::getenv("BOOTYTRAP_TEXDUMP");
+                return BT_DEBUG_ON && v && *v == '1';
+            }();
+            if (dump && sub == 0 && !t.gpu_pages.empty() && t.desc.Width == 512 && t.desc.Height == 512) {
                 static std::atomic<int> dumped{0};
                 const int n = dumped.fetch_add(1, std::memory_order_relaxed);
                 if (n < 24) {
@@ -4083,7 +4082,7 @@ void refresh_title_textures() {
         ready += t.ready;
     }
     bootytrap::stats::title_textures_ready = ready;
-    {  // DEBUG, uncommitted: the textures still waiting for their pages, grouped, every 10 s
+    if constexpr (BT_DEBUG_ON) {  // the textures still waiting for their pages, grouped, every 10 s
         static ULONGLONG reported = now;
         if (now - reported >= 10000) {
             reported = now;
@@ -4112,7 +4111,7 @@ void refresh_title_textures() {
                         else if (!missing) missing = pg;
                     }
                 }
-                std::fprintf(stderr, "[rt] waiting title textures: %d x %s, e.g. 0x%llx size 0x%llx (state 0x%lx, "
+                BT_DEBUG("waiting title textures", "%d x %s, e.g. 0x%llx size 0x%llx (state 0x%lx, "
                              "allocation %p), %llu of %llu pages in slot 31's view, first missing 0x%llx, %zu mapped there\n",
                              top[i].first, top[i].second.c_str(), (unsigned long long)va, (unsigned long long)size,
                              mbi.State, mbi.AllocationBase, (unsigned long long)have, (unsigned long long)total,
@@ -4135,7 +4134,7 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
     t.origin = 133;
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
-        std::fprintf(stderr, "[rt] d3d12_xs: slot 133 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x%s, %s\n",
+        BT_DEBUG("d3d12_xs", "slot 133 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x%s, %s\n",
                      static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
                      static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned>(title_desc.Layout),
                      t.swizzle ? " (detiled)" : "", t.ready ? "filled from the title" : "filled once its pages are mapped");
@@ -4212,7 +4211,7 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                                                                IID_PPV_ARGS(&resource));
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 24)
-            std::fprintf(stderr, "[rt] d3d12_xs: slot 70 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x -> 0x%08lx\n",
+            BT_INFO("d3d12_xs", "slot 70 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x -> 0x%08lx\n",
                          static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
                          static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned>(title_desc.Layout),
                          static_cast<unsigned long>(hr));
@@ -4222,7 +4221,7 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
         if (!t.ready) {
             static std::atomic<int> waiting{0};
             if (waiting.fetch_add(1, std::memory_order_relaxed) < 12)
-                std::fprintf(stderr, "[rt] d3d12_xs: slot 70 texture at 0x%llx (%llu bytes): pages not all mapped yet, "
+                BT_INFO("d3d12_xs", "slot 70 texture at 0x%llx (%llu bytes): pages not all mapped yet, "
                              "filled once they are\n", static_cast<unsigned long long>(va),
                              static_cast<unsigned long long>(size));
         }
@@ -4259,7 +4258,7 @@ void proxy_buffer_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC* 
         srv.Buffer.FirstElement += (va - range.base) / element;
         self->real->CreateShaderResourceView(range.resource, &srv, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
         if (log)
-            std::fprintf(stderr, "[rt] d3d12_xs: slot 70 buffer view at 0x%llx (+0x%llx in a slot-133 range), format "
+            BT_INFO("d3d12_xs", "slot 70 buffer view at 0x%llx (+0x%llx in a slot-133 range), format "
                          "%u, %u elements of %u bytes\n", static_cast<unsigned long long>(va),
                          static_cast<unsigned long long>(va - range.base), static_cast<unsigned>(srv.Format),
                          srv.Buffer.NumElements, element);
@@ -4272,7 +4271,7 @@ void proxy_buffer_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC* 
         null_desc.Format = DXGI_FORMAT_R32_UINT;
     self->real->CreateShaderResourceView(nullptr, &null_desc, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
     if (log)
-        std::fprintf(stderr, "[rt] d3d12_xs: slot 70 view at 0x%llx (dimension %u, format %u, width %llu): not in a "
+        BT_INFO("d3d12_xs", "slot 70 view at 0x%llx (dimension %u, format %u, width %llu): not in a "
                      "slot-133 range, null view written\n", static_cast<unsigned long long>(va),
                      static_cast<unsigned>(srv.ViewDimension), static_cast<unsigned>(srv.Format),
                      resource_desc ? static_cast<unsigned long long>(resource_desc->Width) : 0ull);
@@ -4306,7 +4305,7 @@ HRESULT proxy_register_page_pool(DeviceProxy* /*self*/, std::uint64_t va, std::u
         if (g_gpu_pages_listening)  // in case a flush took the pool's mapping before this call
             for (std::uint64_t page = 0; page < pages; ++page) g_gpu_view_events.push_back({va + page * 0x10000, nullptr, 0});
     }
-    std::fprintf(stderr, "[rt] d3d12_xs: slot 74 page pool at 0x%llx, %llu pages, recorded\n",
+    BT_INFO("d3d12_xs", "slot 74 page pool at 0x%llx, %llu pages, recorded\n",
                  static_cast<unsigned long long>(va), static_cast<unsigned long long>(pages));
     return S_OK;
 }
@@ -4349,8 +4348,7 @@ HRESULT proxy_create_sampler_x(DeviceProxy* self, const std::uint8_t* x, D3D12_C
     self->real->CreateSampler(&desc, handle);
     static std::atomic<unsigned> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
-        std::fprintf(stderr,
-                     "[rt] d3d12_xs: slot 61 sampler: filters %u/%u/%u/%u reduction %u address %u/%u/%u lod %g..%g "
+        BT_INFO("d3d12_xs", "slot 61 sampler: filters %u/%u/%u/%u reduction %u address %u/%u/%u lod %g..%g "
                      "bias %g aniso %u cmp %u -> filter 0x%x\n",
                      u32(0x04), u32(0x08), u32(0x0c), u32(0x10), reduction_word, u32(0x18), u32(0x1c), u32(0x20),
                      f32(0x24), f32(0x28), f32(0x30), u32(0x34), cmp, static_cast<unsigned>(desc.Filter));
@@ -4382,7 +4380,7 @@ HRESULT proxy_create_command_signature(DeviceProxy* self, const D3D12_COMMAND_SI
     const HRESULT hr = self->real->CreateCommandSignature(&pc, root, *riid, out);
     static std::atomic<unsigned> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 16 || FAILED(hr))
-        std::fprintf(stderr, "[rt] d3d12_xs: slot 41 CreateCommandSignature: stride %u types [%s] -> 0x%08lx\n",
+        BT_INFO("d3d12_xs", "slot 41 CreateCommandSignature: stride %u types [%s] -> 0x%08lx\n",
                      desc->ByteStride, types.c_str(), static_cast<unsigned long>(hr));
     return hr;
 }
@@ -4437,7 +4435,7 @@ HRESULT proxy_create_committed_resource3(DeviceProxy* self, const D3D12_HEAP_PRO
         void* const block = title_alloc(static_cast<std::size_t>(size), (std::uint64_t{0x80} << 16) | 0x8000);
         static std::atomic<unsigned> shown{0};
         if (shown.fetch_add(1, std::memory_order_relaxed) < 8)
-            std::fprintf(stderr, "[rt] d3d12_xs: slot 127 accounted %llu bytes through the title's XMemAlloc "
+            BT_DEBUG("d3d12_xs", "slot 127 accounted %llu bytes through the title's XMemAlloc "
                          "hook -> %p\n", static_cast<unsigned long long>(size), block);
         return block;
     };
@@ -4483,8 +4481,7 @@ HRESULT proxy_create_committed_resource3(DeviceProxy* self, const D3D12_HEAP_PRO
     device10->Release();
     static std::atomic<unsigned> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 8 || FAILED(hr)) {
-        std::fprintf(stderr,
-                     "[rt] d3d12_xs: slot 127 CreateCommittedResource3: heap %d flags 0x%x dimension %d %llux%ux%u "
+        BT_DEBUG("d3d12_xs", "slot 127 CreateCommittedResource3: heap %d flags 0x%x dimension %d %llux%ux%u "
                      "format %u mips %u xbox layout 0x%x xbox flags 0x%x barrier layout 0x%x -> 0x%08lx\n",
                      static_cast<int>(heap->Type), heap_flags, static_cast<int>(desc.Dimension),
                      static_cast<unsigned long long>(desc.Width), desc.Height, static_cast<unsigned>(desc.DepthOrArraySize),
@@ -4531,7 +4528,7 @@ void note_struct_return_order(unsigned slot, bool xbox_order) {
     static std::atomic<bool> logged[2][2];
     const unsigned which = slot == 25 ? 0 : 1;
     if (!logged[which][xbox_order ? 1 : 0].exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr, "[rt] d3d12_xs: device slot %u called in %s struct-return order\n", slot,
+        BT_INFO("d3d12_xs", "device slot %u called in %s struct-return order\n", slot,
                      xbox_order ? "the Xbox (RCX = return, RDX = this)" : "the PC (RCX = this, RDX = return)");
     }
 }
@@ -4558,8 +4555,7 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
     if (pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) pc_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr,
-                     "[rt] d3d12_xs: slot 133 CreatePlacedResourceX: va=%p dimension=%d width=%llu xbox flags=0x%x "
+        BT_INFO("d3d12_xs", "slot 133 CreatePlacedResourceX: va=%p dimension=%d width=%llu xbox flags=0x%x "
                      "state=0x%x -> a buffer on the title's pages\n",
                      va, static_cast<int>(pc_desc.Dimension), static_cast<unsigned long long>(pc_desc.Width),
                      xbox_flags, state);
@@ -4568,8 +4564,7 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
     if (FAILED(hr)) {
         static std::atomic<unsigned> failed{0};
         if (failed.fetch_add(1, std::memory_order_relaxed) < 8)
-            std::fprintf(stderr,
-                         "[rt] d3d12_xs: slot 133 failed 0x%08lx: va=%p dimension %d %llux%ux%u mips %u format %u "
+            BT_WARN("d3d12_xs", "slot 133 failed 0x%08lx: va=%p dimension %d %llux%ux%u mips %u format %u "
                          "samples %u xbox layout 0x%x xbox flags 0x%x\n",
                          static_cast<unsigned long>(hr), va, static_cast<int>(pc_desc.Dimension),
                          static_cast<unsigned long long>(pc_desc.Width), pc_desc.Height,
@@ -4625,8 +4620,7 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true, std::memory_order_relaxed)) {
                 const auto* desc = reinterpret_cast<const D3D12_COMMAND_QUEUE_DESC*>(a1);
-                std::fprintf(stderr,
-                             "[rt] d3d12_xs: device slot 48 with IID_ID3D12CommandQueue: creating a queue "
+                BT_INFO("d3d12_xs", "device slot 48 with IID_ID3D12CommandQueue: creating a queue "
                              "(type %d, priority %d, flags 0x%x, node mask 0x%x)\n",
                              static_cast<int>(desc->Type), desc->Priority, static_cast<unsigned>(desc->Flags),
                              desc->NodeMask);
@@ -4662,13 +4656,13 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         {
             char where[48];
             list_probe::format_caller(_ReturnAddress(), where, sizeof(where));
-            std::fprintf(stderr, "[rt] list-probe: device slot 73 not a console list, from %s, args 0x%llx 0x%llx "
+            BT_INFO("list-probe", "device slot 73 not a console list, from %s, args 0x%llx 0x%llx "
                          "0x%llx 0x%llx 0x%llx 0x%llx: forwarded\n", where,
                          static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
                          static_cast<unsigned long long>(a3), static_cast<unsigned long long>(a4),
                          static_cast<unsigned long long>(a5), static_cast<unsigned long long>(a6));
             if (riid && !IsBadReadPtr(riid, sizeof(IID))) {
-                std::fprintf(stderr, "[rt] list-probe:   a4 as IID {%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\n",
+                BT_INFO("list-probe", "  a4 as IID {%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\n",
                              riid->Data1, riid->Data2, riid->Data3, riid->Data4[0], riid->Data4[1], riid->Data4[2],
                              riid->Data4[3], riid->Data4[4], riid->Data4[5], riid->Data4[6], riid->Data4[7]);
             }
@@ -4746,7 +4740,7 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         if (info->SizeInBytes == ~0ull) {
             static std::atomic<unsigned> refused{0};
             if (refused.fetch_add(1, std::memory_order_relaxed) < 8)
-                std::fprintf(stderr, "[rt] d3d12_xs: slot 25 refused: dimension %d %llux%ux%u mips %u format %u samples %u "
+                BT_INFO("d3d12_xs", "slot 25 refused: dimension %d %llux%ux%u mips %u format %u samples %u "
                                      "xbox layout 0x%x xbox flags 0x%x\n",
                              static_cast<int>(xbox_descs[0].Dimension),
                              static_cast<unsigned long long>(xbox_descs[0].Width), xbox_descs[0].Height,
@@ -4810,7 +4804,7 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         if (info->SizeInBytes == ~0ull) {
             static std::atomic<unsigned> refused{0};
             if (refused.fetch_add(1, std::memory_order_relaxed) < 8)
-                std::fprintf(stderr, "[rt] d3d12_xs: slot 108 refused: dimension %d %llux%ux%u mips %u format %u samples %u "
+                BT_INFO("d3d12_xs", "slot 108 refused: dimension %d %llux%ux%u mips %u format %u samples %u "
                                      "flags 0x%x\n",
                              static_cast<int>(xbox_descs[0].Dimension), static_cast<unsigned long long>(xbox_descs[0].Width),
                              xbox_descs[0].Height, static_cast<unsigned>(xbox_descs[0].DepthOrArraySize),
@@ -4819,7 +4813,7 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         }
         static std::atomic<unsigned> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
-            std::fprintf(stderr, "[rt] d3d12_xs: slot 108 GetResourceAllocationInfo1 (%s order): %u desc(s), first "
+            BT_INFO("d3d12_xs", "slot 108 GetResourceAllocationInfo1 (%s order): %u desc(s), first "
                                  "dimension %d width %llu alignment 0x%llx -> %llu bytes, alignment 0x%llx\n",
                          xbox_order ? "Xbox" : "PC", count, static_cast<int>(xbox_descs[0].Dimension),
                          static_cast<unsigned long long>(xbox_descs[0].Width),
@@ -4901,7 +4895,7 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         static std::atomic<int> logged{0}, failed{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 3 ||
             (FAILED(hr) && failed.fetch_add(1, std::memory_order_relaxed) < 10))
-            std::fprintf(stderr, "[rt] d3d12_xs: device slot 86 CreatePipelineState (stream of %llu bytes) -> 0x%08lx\n",
+            BT_INFO("d3d12_xs", "device slot 86 CreatePipelineState (stream of %llu bytes) -> 0x%08lx\n",
                          a1 ? static_cast<unsigned long long>(*reinterpret_cast<const std::uint64_t*>(a1)) : 0ull,
                          static_cast<unsigned long>(hr));
         return hr_to_u64(d3d12_trace::result("Xbox CreatePipelineState (device slot 86)", hr));
@@ -4931,7 +4925,7 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             if (!shown.exchange(true, std::memory_order_relaxed)) {
                 char where[48];
                 list_probe::format_caller(_ReturnAddress(), where, sizeof(where));
-                std::fprintf(stderr, "[rt] d3d12_xs: device slot %u forwarded, from %s, rcx %p args 0x%llx 0x%llx "
+                BT_INFO("d3d12_xs", "device slot %u forwarded, from %s, rcx %p args 0x%llx 0x%llx "
                              "0x%llx | stack 0x%llx 0x%llx 0x%llx 0x%llx\n", Slot, where, static_cast<void*>(self),
                              static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
                              static_cast<unsigned long long>(a3), static_cast<unsigned long long>(a4),
@@ -5060,7 +5054,7 @@ HRESULT create_device_proxy(ID3D12Device* real, REFIID riid, void** out) {
         return hr;
     }
     if (!d3d12_trace::enabled())
-        std::fprintf(stderr, "[rt] d3d12_xs: device proxy %p wraps PC device %p (%u PC vtable slots)\n",
+        BT_INFO("d3d12_xs", "device proxy %p wraps PC device %p (%u PC vtable slots)\n",
                      static_cast<void*>(proxy), static_cast<void*>(real), slot_count);
     proxy_release(proxy);  // drop the creation reference; `out` holds the caller's reference
     return S_OK;
@@ -5084,7 +5078,7 @@ bool set_device_adapter_provider(void* device, DxgiAdapterProvider provider) {
     auto* proxy = static_cast<DeviceProxy*>(device_proxy_primary(device));
     if (!proxy) {
         // Not installing one silently would leave the host's adapter in its place.
-        std::fprintf(stderr, "[rt] d3d12_xs: set_device_adapter_provider: %p is not a device proxy; no provider set\n",
+        BT_INFO("d3d12_xs", "set_device_adapter_provider: %p is not a device proxy; no provider set\n",
                      device);
         return false;
     }

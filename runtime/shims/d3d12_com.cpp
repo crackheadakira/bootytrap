@@ -23,6 +23,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "../src/log.h"
 
 namespace rt::d3d12 {
 
@@ -67,7 +68,7 @@ void stub(const char* method) {
     static std::mutex mutex;
     static std::set<std::string> seen;
     std::lock_guard lock(mutex);
-    if (seen.insert(method).second) std::fprintf(stderr, "[rt] d3d12: unimplemented %s\n", method);
+    if (seen.insert(method).second) BT_INFO("d3d12", "unimplemented %s\n", method);
 }
 
 namespace {
@@ -77,7 +78,7 @@ void note_once(const char* what) {
     static std::mutex mutex;
     static std::set<std::string> seen;
     std::lock_guard lock(mutex);
-    if (seen.insert(what).second) std::fprintf(stderr, "[rt] d3d12: %s\n", what);
+    if (seen.insert(what).second) BT_INFO("d3d12", "%s\n", what);
 }
 
 const char* name(bootytrap::ReplayResult result) {
@@ -1355,7 +1356,7 @@ public:
 private:
     bool claim_locked(UINT64 value, bool queue) {
         if (value <= highest_) {
-            std::fprintf(stderr, "[rt] d3d12: fence signal %llu is not above %llu; Vulkan timelines cannot go back\n",
+            BT_WARN("d3d12", "fence signal %llu is not above %llu; Vulkan timelines cannot go back\n",
                          static_cast<unsigned long long>(value), static_cast<unsigned long long>(highest_));
             return false;
         }
@@ -1445,7 +1446,7 @@ public:
         for (UINT i = 0; i < count; ++i) {
             const GraphicsCommandList* list = GraphicsCommandList::from(lists[i]);
             if (!list || list->type() == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
-                std::fprintf(stderr, "[rt] d3d12: ExecuteCommandLists: list %u is not a direct command list\n", i);
+                BT_INFO("d3d12", "ExecuteCommandLists: list %u is not a direct command list\n", i);
                 last_result_ = bootytrap::ReplayResult::unsupported;
                 d3d12_trace::record(method, "failed");
                 return;
@@ -1454,7 +1455,7 @@ public:
             // message 836): a DIRECT list's draws would otherwise be recorded for a COPY queue's transfer-only
             // Vulkan family. The whole batch is refused, as for the other checks here.
             if (list->type() != desc_.Type) {
-                std::fprintf(stderr, "[rt] d3d12: ExecuteCommandLists: list %u has type %d, the queue type %d\n", i,
+                BT_INFO("d3d12", "ExecuteCommandLists: list %u has type %d, the queue type %d\n", i,
                              int(list->type()), int(desc_.Type));
                 last_result_ = bootytrap::ReplayResult::unsupported;
                 d3d12_trace::record(method, "failed");
@@ -1471,7 +1472,7 @@ public:
         last_result_ = queue_.execute(recorded, [&graphics] { return pin_lists(graphics); });
         d3d12_trace::record(method, last_result_ == bootytrap::ReplayResult::success ? "ok" : "failed");
         if (last_result_ != bootytrap::ReplayResult::success)
-            std::fprintf(stderr, "[rt] d3d12: ExecuteCommandLists failed: %s%s%s (at command %zu, Command kind %zu); "
+            BT_WARN("d3d12", "ExecuteCommandLists failed: %s%s%s (at command %zu, Command kind %zu); "
                          "nothing was submitted\n",
                          name(last_result_),
                          last_result_ == bootytrap::ReplayResult::unresolved_resource ? ": " : "",

@@ -54,6 +54,7 @@
 
 #include "shims.h"
 #include "startup_trace.h"
+#include "../src/log.h"
 
 namespace {
 
@@ -167,7 +168,7 @@ HRESULT __stdcall XApuConnect(const ApuConnectInput* input, ApuConnectOutput* ou
     note("XApuConnect", input ? input->process : ~0ull, _ReturnAddress());
     if (!input || !output || !handle) return E_INVALIDARG;
     *handle = nullptr;
-    std::fprintf(stderr, "[rt] xapu: connect request: process %u, %u streams, %u commands each, %u bytes, %u frames per "
+    BT_INFO("xapu", "connect request: process %u, %u streams, %u commands each, %u bytes, %u frames per "
                  "output, options 0x%x\n", input->process, input->streams, input->commands_per_stream, input->memory,
                  input->frames_per_output, input->options);
     if (input->streams < 1 || input->streams > 500 || input->commands_per_stream < 1 ||
@@ -192,7 +193,7 @@ HRESULT __stdcall XApuConnect(const ApuConnectInput* input, ApuConnectOutput* ou
     c->options = input->options;
     c->per_stream = input->commands_per_stream;
     if (input->options & kApuResultEvent) c->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    std::fprintf(stderr, "[rt] xapu: connected for processing %u: %u streams, %u commands each, %u bytes, options 0x%x "
+    BT_INFO("xapu", "connected for processing %u: %u streams, %u commands each, %u bytes, options 0x%x "
                  "(Opus decoding is silence for now)\n", input->process, input->streams, input->commands_per_stream,
                  input->memory, input->options);
     output->memory = memory;

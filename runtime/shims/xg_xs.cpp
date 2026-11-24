@@ -33,6 +33,7 @@
 
 #include "shims.h"
 #include "../src/gfx10_tiling.h"
+#include "../src/log.h"
 
 namespace {
 
@@ -227,7 +228,7 @@ std::uintptr_t xg_copy_into(Computer* c, std::uintptr_t base, std::uintptr_t pla
 // mirror of +0x40 (not seen called).
 std::uintptr_t xg_copy_from(Computer* c, std::uintptr_t linear, std::uintptr_t plane, std::uintptr_t sub,
                             std::uintptr_t base, std::uintptr_t row_pitch, std::uintptr_t slice_pitch) {
-    std::fprintf(stderr, "[rt] xg_xs: texture computer slot 9 (CopyFromSubresource?) called\n");
+    BT_INFO("xg_xs", "texture computer slot 9 (CopyFromSubresource?) called\n");
     return hr(copy_subresource(c, reinterpret_cast<std::uint8_t*>(base), static_cast<std::uint32_t>(plane),
                                static_cast<std::uint32_t>(sub), reinterpret_cast<std::uint8_t*>(linear),
                                static_cast<std::uint32_t>(row_pitch), static_cast<std::uint32_t>(slice_pitch), false));
@@ -280,7 +281,7 @@ Tiling console_tiling(const Computer& c) {
     t.tiles_per_slice = at + (t.standard_mips < mips ? 1 : 0);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-        std::fprintf(stderr, "[rt] xg_xs: tiling of %llux%u format %d, %u mips, %u slices: %u standard mips, tile %ux%u "
+        BT_INFO("xg_xs", "tiling of %llux%u format %d, %u mips, %u slices: %u standard mips, tile %ux%u "
                      "elements, %u tiles a slice\n", (unsigned long long)d.Width, d.Height, int(d.Format), mips,
                      c.array_slices, t.standard_mips, t.tile_w, t.tile_h, t.tiles_per_slice);
     return t;
@@ -297,7 +298,7 @@ std::uintptr_t xg_get_resource_tiling(Computer* c, std::uintptr_t tiles, std::ui
     if (!t.standard) {
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
-            std::fprintf(stderr, "[rt] xg_xs: GetResourceTiling of a texture without a standard tile shape (dimension %d, "
+            BT_INFO("xg_xs", "GetResourceTiling of a texture without a standard tile shape (dimension %d, "
                          "format %d): reported packed whole\n", int(c->desc.Dimension), int(c->desc.Format));
     }
     if (tiles) *reinterpret_cast<UINT*>(tiles) = t.standard ? t.tiles_per_slice * slices : whole;
@@ -337,7 +338,7 @@ std::uintptr_t xg_unknown(Computer*, std::uintptr_t, std::uintptr_t, std::uintpt
                           std::uintptr_t) {
     static std::atomic<bool> said{false};
     if (!said.exchange(true))
-        std::fprintf(stderr, "[rt] xg_xs: texture computer slot %d (+0x%x) is not implemented; E_NOTIMPL\n", N, N * 8);
+        BT_INFO("xg_xs", "texture computer slot %d (+0x%x) is not implemented; E_NOTIMPL\n", N, N * 8);
     return hr(E_NOTIMPL);
 }
 
@@ -373,7 +374,7 @@ HRESULT __stdcall XGCreateTextureComputer(const D3D12_RESOURCE_DESC* desc, void*
     build_layout(*c);
     static std::atomic<unsigned> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 6)
-        std::fprintf(stderr, "[rt] xg_xs: texture computer: dimension %d %llux%ux%u mips %u format %u -> %llu bytes "
+        BT_INFO("xg_xs", "texture computer: dimension %d %llux%ux%u mips %u format %u -> %llu bytes "
                              "(linear)\n",
                      static_cast<int>(desc->Dimension), static_cast<unsigned long long>(desc->Width), desc->Height,
                      static_cast<unsigned>(desc->DepthOrArraySize), c->layout.mip_levels,

@@ -58,6 +58,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "log.h"
 
 namespace bootytrap {
 
@@ -858,7 +859,7 @@ struct DeferredCompile {
             std::chrono::duration_cast<std::chrono::milliseconds>(end.time_since_epoch()).count();
         std::int64_t last = stats.last_report.load();
         if (now_ms - last >= 2000 && stats.last_report.compare_exchange_strong(last, now_ms))
-            std::fprintf(stderr, "[rt] compile waits: %llu waits, %.0f ms waited; %llu compiled inline, %.0f ms\n",
+            BT_DEBUG("compile waits", "%llu waits, %.0f ms waited; %llu compiled inline, %.0f ms\n",
                          (unsigned long long)stats.waits.load(), double(stats.waited_ns.load()) / 1e6,
                          (unsigned long long)stats.inline_runs.load(), double(stats.inline_ns.load()) / 1e6);
         return result;

@@ -49,6 +49,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include "log.h"
 
 namespace bootytrap {
 
@@ -387,7 +388,7 @@ private:
             }
             if (!logged) {
                 logged = true;
-                std::fprintf(stderr, "[rt] d3d12: %zu Presents are queued behind held work; this one waits for it\n",
+                BT_INFO("d3d12", "%zu Presents are queued behind held work; this one waits for it\n",
                              max_deferred_presents);
             }
             if (should_abort()) return;
@@ -417,7 +418,7 @@ private:
                                            p.has_rect ? &p.rect : nullptr, p.srgb, p.tear,
                                            p.has_planes ? &p.planes : nullptr);
         if (result != VK_SUCCESS)
-            std::fprintf(stderr, "[rt] d3d12: a Present held behind queued work failed when it was released (%d)\n",
+            BT_WARN("d3d12", "a Present held behind queued work failed when it was released (%d)\n",
                          int(result));
     }
 
@@ -1086,7 +1087,7 @@ private:
             }
             if (!found && !warned_hdr_) {
                 warned_hdr_ = true;
-                std::fprintf(stderr, "[rt] present: the surface has no HDR10 (ST.2084) format; HDR10 planes are converted to "
+                BT_INFO("present", "the surface has no HDR10 (ST.2084) format; HDR10 planes are converted to "
                                      "SDR by tone mapping\n");
             }
         }
@@ -1102,7 +1103,7 @@ private:
             if (found) break;
         }
         if (!found && srgb) {
-            if (!warned_srgb_) std::fprintf(stderr, "[rt] present: the surface has no sRGB 8-bit format; an sRGB back buffer is shown darker\n");
+            if (!warned_srgb_) BT_INFO("present", "the surface has no sRGB 8-bit format; an sRGB back buffer is shown darker\n");
             warned_srgb_ = true;
             for (const auto& f : formats)
                 if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&

@@ -34,6 +34,7 @@
 #include "shims.h"
 #include "startup_trace.h"
 #include "xmem_gpu.h"
+#include "../src/log.h"
 
 namespace {
 
@@ -98,8 +99,7 @@ SIZE_T __stdcall XMemVirtualQuery(HANDLE process, const void* address, void* out
 
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr,
-                     "[rt] xmem: XMemVirtualQuery: fields after MEMORY_BASIC_INFORMATION are unknown; "
+        BT_INFO("xmem", "XMemVirtualQuery: fields after MEMORY_BASIC_INFORMATION are unknown; "
                      "the 64-byte output is zero-filled there\n");
     }
 
@@ -126,7 +126,7 @@ BOOL __stdcall XMemGetWorkingSetStatistics(uint32_t /*kind*/, void* stats) {
     if (!stats) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr, "[rt] xmem: XMemGetWorkingSetStatistics(nullptr) -> FALSE\n");
+            BT_INFO("xmem", "XMemGetWorkingSetStatistics(nullptr) -> FALSE\n");
         }
         return FALSE;
     }
@@ -391,7 +391,7 @@ void note_virtual_alloc(ULONGLONG attributes, DWORD allocation_type, DWORD prote
         const std::lock_guard lock(mutex);
         if (!seen.insert({attributes, allocation_type, protect}).second) return;
     }
-    std::fprintf(stderr, "[rt] xmem: XMemVirtualAlloc attributes 0x%llx type 0x%lx protect 0x%lx (%zu bytes)\n",
+    BT_INFO("xmem", "XMemVirtualAlloc attributes 0x%llx type 0x%lx protect 0x%lx (%zu bytes)\n",
                  static_cast<unsigned long long>(attributes), static_cast<unsigned long>(allocation_type),
                  static_cast<unsigned long>(protect), static_cast<size_t>(size));
     if (!rt::startup_trace::enabled()) return;
@@ -463,8 +463,7 @@ UINT WINAPI XMemResetWriteWatch(void* base_address, SIZE_T region_size) {
 BOOL WINAPI XMemTransferMemory(uint32_t type, SIZE_T size) {
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true, std::memory_order_relaxed)) {
-        std::fprintf(stderr,
-                     "[rt] xmem: XMemTransferMemory(type %u, %zu bytes): a PC has no title/system memory partition; "
+        BT_INFO("xmem", "XMemTransferMemory(type %u, %zu bytes): a PC has no title/system memory partition; "
                      "returning TRUE without moving anything (logged once)\n",
                      type, static_cast<size_t>(size));
     }
@@ -608,7 +607,7 @@ LONG CALLBACK remap_fault(EXCEPTION_POINTERS* info) {
     if (!s.views.count(address & ~(uintptr_t(kPage) - 1))) return EXCEPTION_CONTINUE_SEARCH;
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-        std::fprintf(stderr, "[rt] xmem: a %s at %p met a page being remapped; retried after the remap\n",
+        BT_INFO("xmem", "a %s at %p met a page being remapped; retried after the remap\n",
                      r->ExceptionInformation[0] == 1 ? "write" : "read", reinterpret_cast<void*>(address));
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -667,7 +666,7 @@ bool ensure_placeholder(State& s, uintptr_t va) {
                            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
     if (p != reinterpret_cast<void*>(base)) {
         // Another thread took the range in the gap; nothing can be done about it here.
-        std::fprintf(stderr, "[rt] xmem: could not re-reserve 0x%llx..0x%llx as a placeholder (error %lu)\n",
+        BT_WARN("xmem", "could not re-reserve 0x%llx..0x%llx as a placeholder (error %lu)\n",
                      static_cast<unsigned long long>(base), static_cast<unsigned long long>(end), GetLastError());
         if (p) VirtualFree(p, 0, MEM_RELEASE);
         SetLastError(ERROR_INVALID_ADDRESS);
@@ -733,7 +732,7 @@ void note_physical(const char* api, ULONG64 attributes, ULONG_PTR count, const v
         const std::lock_guard lock(mutex);
         if (!seen.insert({api, attributes}).second) return;
     }
-    std::fprintf(stderr, "[rt] xmem: %s attributes 0x%llx, %llu pages (logged once per value)\n", api,
+    BT_INFO("xmem", "%s attributes 0x%llx, %llu pages (logged once per value)\n", api,
                  static_cast<unsigned long long>(attributes), static_cast<unsigned long long>(count));
     if (!rt::startup_trace::enabled()) return;
     rt::startup_trace::event(
@@ -812,7 +811,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
         HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
                                             static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes), nullptr);
         if (!section) {
-            std::fprintf(stderr, "[rt] xmem: XMemAllocatePhysicalPages: no section for %llu pages (error %lu)\n",
+            BT_WARN("xmem", "XMemAllocatePhysicalPages: no section for %llu pages (error %lu)\n",
                          static_cast<unsigned long long>(rest), GetLastError());
             *count = got;
             SetLastError(ERROR_NOT_ENOUGH_MEMORY);
@@ -976,7 +975,7 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
         const ULONGLONG now = GetTickCount64();
         if (now - m.last_report >= 2000) {
             m.last_report = now;
-            std::fprintf(stderr, "[rt] xmem map stats: %llu calls, %llu pages, %llu unchanged (%.0f%%), %.0f ms in all; "
+            BT_DEBUG("xmem map stats", "%llu calls, %llu pages, %llu unchanged (%.0f%%), %.0f ms in all; "
                          "%zu views\n",
                          (unsigned long long)m.calls, (unsigned long long)m.pages, (unsigned long long)m.unchanged,
                          m.pages ? 100.0 * double(m.unchanged) / double(m.pages) : 0.0, double(m.ns) / 1e6,
@@ -1036,12 +1035,12 @@ PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, const ULONG_PT
     if (base >= 0x7800E0000ull && base < 0x7800E0000ull + (24ull << 30)) {  // DEBUG, uncommitted: the UI texture range
         static std::atomic<int> shown{0};
         if (shown.fetch_add(1) < 20)
-            std::fprintf(stderr, "[rt] xmem: map %llu pages at 0x%llx (24 GiB range at 0x7800E0000) from %p\n",
+            BT_DEBUG("xmem", "map %llu pages at 0x%llx (24 GiB range at 0x7800E0000) from %p\n",
                          static_cast<unsigned long long>(count), static_cast<unsigned long long>(base), _ReturnAddress());
     }
     if (!physical::map_pages(s, vas.data(), pages, count)) {
         const DWORD error = GetLastError();
-        std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPages(0x%llx, %llu) failed (error %lu)\n",
+        BT_DEBUG("xmem", "XMemMapPhysicalPages(0x%llx, %llu) failed (error %lu)\n",
                      static_cast<unsigned long long>(base), static_cast<unsigned long long>(count), error);
         SetLastError(error);
         return nullptr;
@@ -1060,7 +1059,7 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count, const
         if (va >= 0x7800E0000ull && va < 0x7800E0000ull + (24ull << 30)) {
             static std::atomic<int> shown{0};
             if (shown.fetch_add(1) < 20)
-                std::fprintf(stderr, "[rt] xmem: scatter map of %llu pages touches 0x%llx (24 GiB range) from %p\n",
+                BT_DEBUG("xmem", "scatter map of %llu pages touches 0x%llx (24 GiB range) from %p\n",
                              static_cast<unsigned long long>(count), static_cast<unsigned long long>(va), _ReturnAddress());
             break;
         }
@@ -1069,7 +1068,7 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count, const
     const physical::Locked lock(s);
     if (!physical::map_pages(s, reinterpret_cast<const uintptr_t*>(addresses), pages, count)) {
         const DWORD error = GetLastError();
-        std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPagesScatter(%llu pages) failed (error %lu)\n",
+        BT_DEBUG("xmem", "XMemMapPhysicalPagesScatter(%llu pages) failed (error %lu)\n",
                      static_cast<unsigned long long>(count), error);
         SetLastError(error);
         return FALSE;
