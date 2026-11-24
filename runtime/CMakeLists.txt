@@ -12,6 +12,12 @@ if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
 endif()
 
+# Frame pointers, so perf under Wine walks the runtime's stacks (it cannot read PE unwind tables). Costs about 1%.
+option(BOOTYTRAP_FRAME_POINTERS "Keep frame pointers in the runtime for profiling" ON)
+if(MSVC AND BOOTYTRAP_FRAME_POINTERS)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Oy->)
+endif()
+
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "gta6rt must be built for x64 (run from an x64 Native Tools prompt or vcvars64.bat)")
 endif()
