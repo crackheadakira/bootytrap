@@ -947,6 +947,17 @@ struct DeviceState {
     std::uint32_t sparse_buffer_memory_types = 0;
     bool sparse_image_tiles = false;
 
+    // The sparse GPU window (docs/sparse_gpu_va.md): the console's GPU address space from VA 0 as sparse buffers of
+    // kWindowBuffer bytes at consecutive device addresses (bufferDeviceAddressCaptureReplay), so console VA v is at
+    // base + v and one pointer reaches across the buffers. BOOTYTRAP_WINDOW=1 creates it; BOOTYTRAP_WINDOW_GB sizes it
+    // (default 72: the retail title reserves up to about 0x1100000000). Nothing is bound in it yet.
+    struct Window {
+        static constexpr VkDeviceSize kBuffer = 0xFFC00000;  // below maxBufferSize, a multiple of the 4 MiB RADV needs
+        std::vector<VkBuffer> buffers;
+        VkDeviceAddress base = 0;
+        VkDeviceSize size = 0;
+    } window;
+
     bool tiles_share_arena() const { return (sparse_buffer_memory_types & (1u << arena.memory_type)) != 0; }
 
     VkBufferCreateInfo sparse_buffer_info(VkDeviceSize bytes) const {
@@ -5870,6 +5881,8 @@ public:
         }
         if (info.buffer_device_address && state_.context->loaded() && !create_arena())
             std::fprintf(stderr, "[rt] d3d12: the GPU address arena could not be created\n");
+        if (const char* w = std::getenv("BOOTYTRAP_WINDOW"); w && w[0] == '1' && state_.context->loaded())
+            create_window();
         if (info.conditional_rendering) {
             const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
                 info.get_instance_proc(info.instance, "vkGetPhysicalDeviceProperties"));
@@ -6122,6 +6135,56 @@ public:
     // BOOTYTRAP_ARENA_MB sets its size (default 256, at most 4095, and no more than the device's maxBufferSize and
     // maxMemoryAllocationSize allow: src/arena_size.h): it holds every default-heap buffer, shader-visible
     // descriptor heap and shader program. M0-M3 keep it host-visible (section 3.3, memory type policy).
+    bool create_window() {
+        auto& vk = state_.context->vk;
+        auto& window = state_.window;
+        const VkDevice dev = state_.info.device;
+        if (!state_.info.capture_replay || !vk.vkGetBufferOpaqueCaptureAddress || !vk.vkQueueBindSparse ||
+            !state_.info.features.sparseResidencyBuffer || !state_.info.features.sparseResidencyAliased) {
+            std::fprintf(stderr, "[rt] d3d12: GPU window: the device lacks capture/replay addresses or sparse buffers\n");
+            return false;
+        }
+        const char* gb = std::getenv("BOOTYTRAP_WINDOW_GB");
+        const VkDeviceSize want = VkDeviceSize(gb ? std::strtoull(gb, nullptr, 10) : 72) << 30;
+        const std::size_t count = std::size_t((want + DeviceState::Window::kBuffer - 1) / DeviceState::Window::kBuffer);
+        VkBufferCreateInfo info = state_.sparse_buffer_info(DeviceState::Window::kBuffer);
+        info.flags |= VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+        VkBufferOpaqueCaptureAddressCreateInfo at{VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO};
+        const auto address_of = [&](VkBuffer b) {
+            VkBufferDeviceAddressInfo a{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            a.buffer = b;
+            return vk.vkGetBufferDeviceAddress(dev, &a);
+        };
+        // A probe buffer gives the top of the driver's replay range; the window ends where it was.
+        VkBuffer probe = VK_NULL_HANDLE;
+        if (vk.vkCreateBuffer(dev, &info, nullptr, &probe) != VK_SUCCESS) return false;
+        VkBufferDeviceAddressInfo pa{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        pa.buffer = probe;
+        const std::uint64_t top = vk.vkGetBufferOpaqueCaptureAddress(dev, &pa);
+        vk.vkDestroyBuffer(dev, probe, nullptr);
+        const VkDeviceAddress base = (top - (count - 1) * DeviceState::Window::kBuffer) & ~VkDeviceAddress(0x3FFFFF);
+        info.pNext = &at;
+        for (std::size_t k = 0; k < count; ++k) {
+            at.opaqueCaptureAddress = base + k * DeviceState::Window::kBuffer;
+            VkBuffer b = VK_NULL_HANDLE;
+            if (vk.vkCreateBuffer(dev, &info, nullptr, &b) != VK_SUCCESS || address_of(b) != at.opaqueCaptureAddress) {
+                std::fprintf(stderr, "[rt] d3d12: GPU window: buffer %zu not placed at 0x%llx\n", k,
+                             static_cast<unsigned long long>(at.opaqueCaptureAddress));
+                if (b) vk.vkDestroyBuffer(dev, b, nullptr);
+                for (VkBuffer made : window.buffers) vk.vkDestroyBuffer(dev, made, nullptr);
+                window.buffers.clear();
+                return false;
+            }
+            window.buffers.push_back(b);
+        }
+        window.base = base;
+        window.size = count * DeviceState::Window::kBuffer;
+        std::fprintf(stderr, "[rt] d3d12: GPU window: %zu sparse buffers, %.1f GiB from 0x%llx (console VA 0)%s\n",
+                     count, double(window.size) / double(1ull << 30), static_cast<unsigned long long>(base),
+                     state_.info.map_memory_placed ? ", placed CPU mapping available" : ", no placed CPU mapping");
+        return true;
+    }
+
     bool create_arena() {
         auto& vk = state_.context->vk;
         if (!vk.vkGetBufferDeviceAddress) return false;
@@ -6226,6 +6289,8 @@ public:
             state_.bindless.reset();
         }
         state_.report_arena();
+        if (state_.context)
+            for (VkBuffer b : state_.window.buffers) state_.context->vk.vkDestroyBuffer(state_.info.device, b, nullptr);
         if (state_.context && state_.arena.buffer) {
             auto& vk = state_.context->vk;
             vk.vkDestroyBuffer(state_.info.device, state_.arena.buffer, nullptr);
@@ -10327,6 +10392,8 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         std::fprintf(stderr, "[rt] d3d12: the GPU lacks a descriptor-indexing feature the bindless set needs\n");
     enable12.bufferDeviceAddress = VK_TRUE;
     info.buffer_device_address = true;
+    info.capture_replay = chosen12.bufferDeviceAddressCaptureReplay == VK_TRUE;
+    enable12.bufferDeviceAddressCaptureReplay = info.capture_replay;
     std::uint32_t family_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(info.physical, &family_count, nullptr);
     std::vector<VkQueueFamilyProperties> families(family_count);
@@ -10488,6 +10555,18 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
             interlock.fragmentShaderShadingRateInterlock = VK_FALSE;
             interlock.pNext = *v13.next();
             *v13.next() = &interlock;
+        }
+    }
+    VkPhysicalDeviceMapMemoryPlacedFeaturesEXT map_placed{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
+    if (has_device_extension(VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
+        has_device_extension(VK_KHR_MAP_MEMORY_2_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &map_placed};
+        vkGetPhysicalDeviceFeatures2(info.physical, &query);
+        info.map_memory_placed = map_placed.memoryMapPlaced == VK_TRUE && map_placed.memoryUnmapReserve == VK_TRUE;
+        if (info.map_memory_placed) {
+            map_placed.memoryMapRangePlaced = VK_FALSE;
+            map_placed.pNext = *v13.next();
+            *v13.next() = &map_placed;
         }
     }
     VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
@@ -10663,6 +10742,10 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
 #ifdef VK_KHR_MAINTENANCE_8_EXTENSION_NAME
     if (info.maintenance8) device_extensions.push_back(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     if (info.maintenance5) device_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    if (info.map_memory_placed) {
+        device_extensions.push_back(VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
+        device_extensions.push_back(VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME);
+    }
 #endif
 #ifdef VK_KHR_SHADER_FMA_EXTENSION_NAME
     if (info.shader_fma) device_extensions.push_back(VK_KHR_SHADER_FMA_EXTENSION_NAME);
