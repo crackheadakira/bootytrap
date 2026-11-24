@@ -26,12 +26,14 @@
 #include "d3d12_trace.h"
 #include "xbox_present.h"
 #include "../src/shader_library.h"  // leonida::fspx_payload_from_parts for slot 67
+#include "../src/dstorage_trace.h"
 
 #include <windows.h>
 #include <dxgi1_4.h>
 
 #include "../src/frame_pacer.h"
 #include "../src/diag_log.h"
+#include "../src/write_tracker.h"
 #include "d3d12_xs_alloc_size.h"
 
 #include <algorithm>
@@ -49,7 +51,9 @@
 #include <iterator>
 #include <new>
 #include <memory>
+#include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -998,8 +1002,6 @@ LONG CALLBACK table_overrun_handler(EXCEPTION_POINTERS* info) {
 // The title's XMemAlloc (its __XMemAllocationHooks__ entry), set by gta6rt (set_title_xmem_alloc). Null otherwise.
 std::atomic<void* (*)(std::size_t, std::uint64_t)> g_title_xmem_alloc{nullptr};
 
-// Called by queue slot 10 before anything is submitted (set_before_execute_hook).
-std::atomic<void (*)()> g_before_execute{nullptr};
 
 // ---- Frame events on the device (measured slots) ---------------------------------------------------------------
 //
@@ -1164,8 +1166,15 @@ struct Probe {
         unsigned bytes;
     };
     std::vector<LabelWrite> labels;
-    // Descriptor tables bound this time: the buffers their descriptors name are brought up to date on submit.
-    std::vector<std::uint32_t> tables;
+    // Descriptor tables bound this time, with the descriptors their root parameter reaches: on submit they are copied
+    // from the title-placed heap and the buffers their descriptors name are brought up to date.
+    struct Table {
+        std::uint32_t va;
+        std::uint32_t count;
+    };
+    std::vector<Table> tables;
+    ID3D12RootSignature* graphics_root = nullptr;  // the last slot 34
+    ID3D12RootSignature* compute_root = nullptr;   // the last slot 33
     bool rect = false;                 // topology 0x11 (RECTLIST) is set
     void* pipeline = nullptr;          // the last SetPipelineState
     D3D12_VERTEX_BUFFER_VIEW vb0{};    // the vertex buffer in slot 0
@@ -1174,6 +1183,15 @@ struct Probe {
 
 // The labels a submitted list wrote: on the console the GPU writes them as it reaches them; here the CPU writes them
 // as the list is submitted, which can be early. Timestamps take a rising 100 MHz count.
+// The descriptors copied for a table `parameter` of `root` binds: what its ranges reach, and at least
+// kMinTableDescriptors. A console shader reads its table at offsets compiled into it, past what the root signature
+// declares (the UI and blit shaders read 4-6 descriptors from a table whose signature holds one CBV), and the arena is
+// a mirror of the title's heap, so copying past a table's end is never wrong.
+constexpr std::uint32_t kMinTableDescriptors = 64;
+std::uint32_t table_count(ID3D12RootSignature* root, UINT parameter) {
+    return std::max(d3d12::root_table_descriptors(root, parameter), kMinTableDescriptors);
+}
+
 void perform_writes(Probe& probe) {
     for (const Probe::LabelWrite& w : probe.labels) {
         std::uint64_t value = w.value;
@@ -1364,7 +1382,10 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
     case 25: dg::log("L%u PIPELINE %p: %s", self->id, reinterpret_cast<void*>(a1), pipeline_origin(reinterpret_cast<void*>(a1)).c_str()); break;
     case 32: dg::log("L%u descriptor heaps x%llu", self->id, a1); break;
     case 34: dg::log("L%u root signature %p", self->id, reinterpret_cast<void*>(a1)); break;
-    case 36: dg::log("L%u table [%llu] = 0x%llx", self->id, a1, a2 & 0xffffffffull); break;
+    case 36:
+        dg::log("L%u table [%llu] = 0x%llx (%u descriptors from root signature %p)", self->id, a1, a2 & 0xffffffffull,
+                table_count(self->graphics_root, UINT(a1)), static_cast<void*>(self->graphics_root));
+        break;
     case 40: dg::log("L%u constants [%llu] x%llu", self->id, a1, a2); break;
     case 44: dg::log("L%u root CBV [%llu] = 0x%llx: %s", self->id, a1, a2, rt::d3d12::diag_describe_va(a2).c_str()); break;
     case 47: {
@@ -1420,9 +1441,33 @@ void diag_tables(const Probe& probe) {
     static std::vector<std::uint32_t> seen;
     std::lock_guard lock(mutex);
     if (seen_frame != dg::frame()) seen.clear(), seen_frame = dg::frame();
-    for (const std::uint32_t table : probe.tables) {
+    for (const auto& [table, count] : probe.tables) {
         if (std::find(seen.begin(), seen.end(), table) != seen.end()) continue;
         seen.push_back(table);
+        {  // DEBUG, uncommitted: both sides of the table's first 16 descriptors
+            std::uint32_t arena[16 * 8] = {}, title[16 * 8] = {};
+            const std::size_t bytes = 16 * rt::d3d12::descriptor_size;
+            const bool have_arena = bytes <= sizeof(arena) && rt::d3d12::diag_read_arena(table, arena, bytes);
+            std::uint64_t heap_va = 0, heap_bytes = 0;
+            const void* title_base = nullptr;
+            const bool placed = bytes <= sizeof(title) &&
+                                rt::d3d12::diag_read_placed_title(table, title, bytes, &heap_va, &heap_bytes, &title_base);
+            unsigned arena_nonzero = 0, title_nonzero = 0, differ = 0;
+            for (std::size_t w = 0; w < bytes / 4; ++w) {
+                arena_nonzero += arena[w] != 0;
+                title_nonzero += title[w] != 0;
+                differ += arena[w] != title[w];
+            }
+            std::string nonzero;  // DEBUG: which words of the 16 descriptors the title wrote
+            for (std::size_t w = 0; w < bytes / 4; ++w)
+                if (title[w]) nonzero += " " + std::to_string(w / 8) + "." + std::to_string(w % 8);
+            dg::log("  table 0x%x: title nonzero words (descriptor.word):%s", table, nonzero.c_str());
+            dg::log("  table 0x%x: arena %s, %u nonzero words; %s heap 0x%llx+0x%llx (title %p): %u nonzero words, %u differ;"
+                    " title words %08x %08x %08x %08x %08x %08x %08x %08x",
+                    table, have_arena ? "read" : "unreadable", arena_nonzero, placed ? "placed" : "NO placed",
+                    (unsigned long long)heap_va, (unsigned long long)(table - heap_va), title_base, title_nonzero,
+                    differ, title[0], title[1], title[2], title[3], title[4], title[5], title[6], title[7]);
+        }
         for (unsigned i = 0; i < 16; ++i) {
             std::uint32_t w[8];
             if (!rt::d3d12::diag_read_arena(table + i * rt::d3d12::descriptor_size, w, sizeof(w))) break;
@@ -1561,6 +1606,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         const HRESULT hr = l->Reset(allocator, reinterpret_cast<ID3D12PipelineState*>(a2));
         self->labels.clear();
         self->tables.clear();
+        self->graphics_root = self->compute_root = nullptr;
         self->rect = false;
         self->pipeline = nullptr;
         self->vb0 = {};
@@ -1581,9 +1627,12 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     // later"): console 33/35/37/39/41/43/45 are PC 29/31/33/35/37/39/41. Console 80 is a Dispatch with one more word.
     case 14:
     case 80: l->Dispatch(UINT(a1), UINT(a2), UINT(a3)); break;
-    case 33: l->SetComputeRootSignature(reinterpret_cast<ID3D12RootSignature*>(a1)); break;
+    case 33:
+        self->compute_root = reinterpret_cast<ID3D12RootSignature*>(a1);
+        l->SetComputeRootSignature(self->compute_root);
+        break;
     case 35:  // 32-bit on the console, as the graphics table (slot 36)
-        self->tables.push_back(std::uint32_t(a2));
+        self->tables.push_back({std::uint32_t(a2), table_count(self->compute_root, UINT(a1))});
         l->SetComputeRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2 & 0xffffffffull});
         break;
     case 37: l->SetComputeRoot32BitConstant(UINT(a1), UINT(a2), UINT(a3)); break;
@@ -1626,9 +1675,12 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->SetDescriptorHeaps(n, heaps);
         break;
     }
-    case 34: l->SetGraphicsRootSignature(reinterpret_cast<ID3D12RootSignature*>(a1)); break;
+    case 34:
+        self->graphics_root = reinterpret_cast<ID3D12RootSignature*>(a1);
+        l->SetGraphicsRootSignature(self->graphics_root);
+        break;
     case 36:  // 32-bit on the console
-        self->tables.push_back(std::uint32_t(a2));
+        self->tables.push_back({std::uint32_t(a2), table_count(self->graphics_root, UINT(a1))});
         l->SetGraphicsRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2});
         break;
     case 40: l->SetGraphicsRoot32BitConstants(UINT(a1), UINT(a2), reinterpret_cast<const void*>(a3), UINT(a4)); break;
@@ -1809,6 +1861,7 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
     HRESULT hr = presentation->PresentX(static_cast<UINT>(count), plane,
                                         reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
     leonida::stats::present_x.hit();
+    leonida::stats::present_x_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
     leonida::stats::present_x_last_hr.store(static_cast<std::uint32_t>(hr), std::memory_order_relaxed);
     // A refused frame still shows something (and the debug overlay with it): a blank present.
     if (FAILED(hr)) presentation->PresentX(0, nullptr, reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
@@ -1923,7 +1976,6 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         // ExecuteCommandLists(count, lists): command-list probes never reach the real queue.
         std::uint64_t kept[64];
         if constexpr (K == ChildKind::queue && Fwd == 10) {
-            if (const auto hook = g_before_execute.load(std::memory_order_acquire)) hook();  // placed heaps -> arena
             refresh_title_textures();
             const auto count = static_cast<std::uint32_t>(a1);
             const auto* lists = reinterpret_cast<void* const*>(a2);
@@ -1934,7 +1986,10 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         ++probes;
                         const auto* probe = static_cast<const list_probe::Probe*>(lists[i]);
                         perform_writes(*const_cast<list_probe::Probe*>(probe));
-                        for (const std::uint32_t table : probe->tables) d3d12::sync_table_buffers(table, 16);
+                        for (const auto& [table, count] : probe->tables) {
+                            d3d12::sync_table_descriptors(table, count);
+                            d3d12::sync_table_buffers(table, 16);
+                        }
                         if (probe->diag) diag_tables(*probe);
                         if (probe->real && !probe->open && n < std::size(kept))
                             kept[n++] = reinterpret_cast<std::uint64_t>(probe->real);
@@ -2138,16 +2193,36 @@ HRESULT proxy_schedule_frame_event_x(DeviceProxy* self, std::uint64_t event, std
     return S_OK;
 }
 
-// Xbox device slot 80 (public HLE): WaitFrameEventX(event, timeout_ms, pEvent, flags, &token). It returns at once with
-// a fresh non-zero token (the first-frame choice): there is no vblank source behind the device before a presenter, and
-// a zero wait cannot stall the title. A null token pointer is E_POINTER, as a _Out_ parameter.
+// Xbox device slot 80: WaitFrameEventX(event, timeout_ms, reserved, flags, &token). The retail executable calls it in
+// its present function (FUN_142481e90) twice: right after PresentX for the next frame's token, as (0 = the origin
+// event, timeout 0, 0, flags 2, &token) with an int3 on a failed HRESULT (RVA 0x2482448); and on another path as
+// (2, INFINITE, 0, 0, &local) (RVA 0x2482405). So the origin call must succeed, and it is where the frame is paced: it
+// waits on the device pacer (SetFrameIntervalX's period, 33333 us from the title, so 30 frames a second) for the next
+// origin and hands out that token. Without an interval yet, or for any other event, it returns at once with a fresh
+// token as before. A null token pointer is E_POINTER, as a _Out_ parameter.
 HRESULT proxy_wait_frame_event_x(DeviceProxy* self, std::uint64_t event, std::uint64_t timeout_ms,
                                  std::uint64_t flags, std::uint64_t token_word) {
-    (void)event;
     (void)timeout_ms;
-    (void)flags;
     auto* token = reinterpret_cast<std::uint64_t*>(token_word);
     if (!token) return E_POINTER;
+    {   // which waits the title makes, by (event, flags): logged at 1, 2, 4, ... calls of each
+        static std::mutex mutex;
+        static std::map<std::uint64_t, std::uint64_t> calls;
+        std::lock_guard lock(mutex);
+        const std::uint64_t n = ++calls[(event << 32) | (flags & 0xffffffffu)];
+        if ((n & (n - 1)) == 0)
+            std::fprintf(stderr, "[rt] d3d12_xs: WaitFrameEventX event %llu flags 0x%llx timeout %llu: call %llu\n",
+                         static_cast<unsigned long long>(event), static_cast<unsigned long long>(flags),
+                         static_cast<unsigned long long>(timeout_ms), static_cast<unsigned long long>(n));
+    }
+    if (event == leonida::frame_event_origin && device_pacer().registered()) {
+        std::uint64_t paced = 0;
+        if (device_pacer().wait_frame_event(leonida::frame_event_origin, leonida::infinite_timeout_ms,
+                                            static_cast<std::uint32_t>(flags), &paced) == leonida::pacer_hr::ok) {
+            *token = paced;
+            return S_OK;
+        }
+    }
     std::uint64_t value = self->frame_next_token.fetch_add(1, std::memory_order_relaxed);
     if (value == 0) value = self->frame_next_token.fetch_add(1, std::memory_order_relaxed);  // skip the null token
     *token = value;
@@ -2347,6 +2422,75 @@ HRESULT proxy_create_compute_pipeline_state(DeviceProxy* self, const D3D12_COMPU
 // kind 7 (records) at +0x38/+0x40. Translates the console description to a standard D3D12_COMPUTE_PIPELINE_STATE_DESC
 // with CS bytecode pointing at kind 6 and routes it to CreateComputePipelineState on the PC device (slot 11), which
 // on the Vulkan device resolves through the translator. The PC slot 67 is CreateProtectedResourceSession1.
+// DEBUG, uncommitted: with LEONIDA_FSPX_DUMP, the title's whole native compute program store, once: the
+// std::unordered_map whose pointer is at 0x1475ddb90 (made by FUN_140938790, read by FUN_142480050), list sentinel at
+// +0x128 and size at +0x130, each node {next, prev, key, description at +0x18}. Every program is written as
+// <dir>\store\<sha256>.fspx, and <dir>\store.tsv lists key, payload name and the parts' sizes: what a static extractor
+// of shaders.rpf must reproduce.
+// A console resource's flags as PC D3D12 flags: the PC bits only (the console's above 0x400 are not PC flags), and
+// without ALLOW_UNORDERED_ACCESS on a depth-stencil resource. The console allows both on one texture (a 768x768x6 D16
+// shadow cube at boot); PC D3D12 refuses the pair and a Vulkan depth image cannot be a storage image, so the depth use
+// is kept and a UAV of it, if the title makes one, is what fails.
+D3D12_RESOURCE_FLAGS pc_resource_flags(std::uint32_t xbox_flags) {
+    std::uint32_t flags = xbox_flags & 0x7ffu;
+    if ((flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+        flags &= ~std::uint32_t(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+            std::fprintf(stderr, "[rt] d3d12_xs: a depth-stencil resource that also allows UAVs is made without UAV use\n");
+    }
+    return static_cast<D3D12_RESOURCE_FLAGS>(flags);
+}
+
+void dump_native_store(const std::wstring& dir) {
+    struct Desc {
+        void* root_signature;
+        const void* part[8];  // kind0, size, kind1, size, kind6, size, kind7, size
+    };
+    const auto store = *reinterpret_cast<const std::uint8_t* const*>(0x1475ddb90ull);
+    if (!store) {
+        std::fprintf(stderr, "[rt] native store: not created yet\n");
+        return;
+    }
+    const auto head = *reinterpret_cast<const std::uint8_t* const*>(store + 0x128);
+    const auto count = *reinterpret_cast<const std::uint64_t*>(store + 0x130);
+    std::fprintf(stderr, "[rt] native store at %p: %llu programs\n", static_cast<const void*>(store),
+                 static_cast<unsigned long long>(count));
+    if (!head || count > 1000000) return;
+    CreateDirectoryW((dir + L"\\store").c_str(), nullptr);
+    std::FILE* tsv = _wfopen((dir + L"\\store.tsv").c_str(), L"w");
+    std::uint64_t written = 0, refused = 0;
+    const std::uint8_t* node = *reinterpret_cast<const std::uint8_t* const*>(head);
+    for (std::uint64_t i = 0; node && node != head && i < count + 1; ++i) {
+        const std::uint64_t key = *reinterpret_cast<const std::uint64_t*>(node + 0x10);
+        const auto* d = reinterpret_cast<const Desc*>(node + 0x18);
+        const auto size = [&](int k) { return reinterpret_cast<std::uint64_t>(d->part[2 * k + 1]); };
+        const leonida::FspxPart parts[] = {{0, d->part[0], size(0)}, {1, d->part[2], size(1)},
+                                           {6, d->part[4], size(2)}, {7, d->part[6], size(3)}};
+        const std::vector<std::uint8_t> payload = leonida::fspx_payload_from_parts(parts);
+        if (payload.empty()) {
+            ++refused;
+        } else {
+            const std::string name = leonida::sha256_hex(payload);
+            const std::wstring path = dir + L"\\store\\" + std::wstring(name.begin(), name.end()) + L".fspx";
+            if (std::FILE* f = _wfopen(path.c_str(), L"wb")) {
+                std::fwrite(payload.data(), 1, payload.size(), f);
+                std::fclose(f);
+                ++written;
+            }
+            if (tsv)
+                std::fprintf(tsv, "%016llx\t%s\t%llu\t%llu\t%llu\t%llu\n", static_cast<unsigned long long>(key),
+                             name.c_str(), static_cast<unsigned long long>(size(0)),
+                             static_cast<unsigned long long>(size(1)), static_cast<unsigned long long>(size(2)),
+                             static_cast<unsigned long long>(size(3)));
+        }
+        node = *reinterpret_cast<const std::uint8_t* const*>(node);
+    }
+    if (tsv) std::fclose(tsv);
+    std::fprintf(stderr, "[rt] native store: %llu programs written to store\\, %llu refused\n",
+                 static_cast<unsigned long long>(written), static_cast<unsigned long long>(refused));
+}
+
 HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const void* desc,
                                                        const IID* riid, void** out) {
     note_slot(67);
@@ -2399,6 +2543,88 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
         }
         pc_desc.CS.pShaderBytecode = payload.data();
         pc_desc.CS.BytecodeLength = payload.size();
+        // LEONIDA_FSPX_DUMP=<dir>: each distinct payload as <dir>/<sha256>.fspx, for tools/fspx_unpack.py: the title
+        // passes native programs from its data files here, which the build's corpus does not see.
+        static const std::wstring dump_dir = [] {
+            wchar_t text[MAX_PATH] = {};
+            const DWORD n = GetEnvironmentVariableW(L"LEONIDA_FSPX_DUMP", text, MAX_PATH);
+            return n && n < MAX_PATH ? std::wstring(text) : std::wstring();
+        }();
+        if (!dump_dir.empty()) {
+            static std::once_flag store_once;
+            std::call_once(store_once, [] {
+                wchar_t text[MAX_PATH] = {};
+                if (GetEnvironmentVariableW(L"LEONIDA_FSPX_DUMP", text, MAX_PATH)) dump_native_store(text);
+            });
+            static std::mutex dumped_mutex;
+            static std::set<std::string> dumped;
+            const std::string name = leonida::sha256_hex(payload);
+            bool fresh = false;
+            {
+                std::lock_guard lock(dumped_mutex);
+                fresh = dumped.insert(name).second;
+            }
+            if (fresh) {
+                const std::wstring path = dump_dir + L"\\" + std::wstring(name.begin(), name.end()) + L".fspx";
+                if (std::FILE* f = _wfopen(path.c_str(), L"wb")) {
+                    std::fwrite(payload.data(), 1, payload.size(), f);
+                    std::fclose(f);
+                }
+            }
+            if (fresh) {
+                // Where the program's code was loaded from: the request whose destination holds it, and for a request
+                // that copied from memory, the one that filled that memory.
+                static std::mutex sources_mutex;
+                std::lock_guard lock(sources_mutex);
+                static std::FILE* sources = _wfopen((dump_dir + L"\\sources.tsv").c_str(), L"w");
+                if (sources) {
+                    const auto code = reinterpret_cast<std::uintptr_t>(xbox_desc->kind6);
+                    leonida::dstorage_trace::Record hit, from;
+                    const auto narrow = [](const std::wstring& w) {
+                        char text[520] = {};
+                        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, text, sizeof(text) - 1, nullptr, nullptr);
+                        return std::string(text);
+                    };
+                    if (leonida::dstorage_trace::find(code, hit)) {
+                        std::string origin = "-";
+                        if (hit.source && leonida::dstorage_trace::find(hit.source, from))
+                            origin = narrow(from.file) + "@0x" + std::to_string(from.offset) + "+" +
+                                     std::to_string(hit.source - from.dest) + " opt 0x" + std::to_string(from.options);
+                        std::fprintf(sources, "%s\t%s\t%llu\t%u\t%llu\t0x%llx\t%llu\t%s\n", name.c_str(),
+                                     hit.file.empty() ? "memory" : narrow(hit.file).c_str(),
+                                     static_cast<unsigned long long>(hit.offset), hit.source_size,
+                                     static_cast<unsigned long long>(hit.dest_end - hit.dest),
+                                     static_cast<unsigned long long>(hit.options),
+                                     static_cast<unsigned long long>(code - hit.dest), origin.c_str());
+                    } else {
+                        std::fprintf(sources, "%s\tnot-from-dstorage\t0x%llx\n", name.c_str(),
+                                     static_cast<unsigned long long>(code));
+                    }
+                    // The other parts: kind 0 (dispatch state), 1 and 7, each as file@offset+within, size.
+                    const std::pair<int, std::pair<const void*, std::uint64_t>> others[] = {
+                        {0, {xbox_desc->kind0, xbox_desc->kind0_size}},
+                        {1, {xbox_desc->kind1, xbox_desc->kind1_size}},
+                        {7, {xbox_desc->kind7, xbox_desc->kind7_size}}};
+                    for (const auto& [kind, part] : others) {
+                        const auto at = reinterpret_cast<std::uintptr_t>(part.first);
+                        leonida::dstorage_trace::Record r;
+                        if (at && leonida::dstorage_trace::find(at, r))
+                            std::fprintf(sources, "%s\tkind%d\t%s\t%llu\t%u\t%llu\t0x%llx\t%llu\t%llu\n",
+                                         name.c_str(), kind, r.file.empty() ? "memory" : narrow(r.file).c_str(),
+                                         static_cast<unsigned long long>(r.offset), r.source_size,
+                                         static_cast<unsigned long long>(r.dest_end - r.dest),
+                                         static_cast<unsigned long long>(r.options),
+                                         static_cast<unsigned long long>(at - r.dest),
+                                         static_cast<unsigned long long>(part.second));
+                        else
+                            std::fprintf(sources, "%s\tkind%d\tnot-from-dstorage\t0x%llx\t%llu\n", name.c_str(), kind,
+                                         static_cast<unsigned long long>(at),
+                                         static_cast<unsigned long long>(part.second));
+                    }
+                    std::fflush(sources);
+                }
+            }
+        }
     }
 
     pc_desc.NodeMask = 0;
@@ -2460,37 +2686,54 @@ std::filesystem::path fssm_directory() {
     return {};
 }
 
+// The whole file in one read; an istreambuf_iterator read goes through MSVC's per-character _Fgetc.
+std::vector<std::uint8_t> read_file(const std::filesystem::path& path) {
+    std::vector<std::uint8_t> data;
+    std::FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return data;
+    if (std::fseek(f, 0, SEEK_END) == 0) {
+        const long size = std::ftell(f);
+        if (size > 0 && std::fseek(f, 0, SEEK_SET) == 0) {
+            data.resize(std::size_t(size));
+            if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+        }
+    }
+    std::fclose(f);
+    return data;
+}
+
 // The FSSM blob whose program starts with the same 24 bytes as `code`, or null. Blobs stay loaded: pipelines keep
-// pointers into them through the layer's recipe.
+// pointers into them through the layer's recipe. Read outside the lock: the title creates these pipelines on several
+// job workers at once, and a read under it queued them all.
 const std::vector<std::uint8_t>* fssm_for(const std::uint8_t* code, std::uint64_t size, std::string* found = nullptr) {
     static std::mutex mutex;
-    static bool loaded = false;
+    static std::once_flag loaded;
     static std::unordered_map<std::string, std::string> names;
     static std::unordered_map<std::string, std::unique_ptr<std::vector<std::uint8_t>>> blobs;
     if (!code || size < 24) return nullptr;
-    std::lock_guard lock(mutex);
     const std::filesystem::path dir = fssm_directory();
-    if (!loaded) {
-        loaded = true;
+    std::call_once(loaded, [&] {
         std::ifstream table(dir / "program_keys.tsv");
         std::string line;
         while (std::getline(table, line))
             if (const auto tab = line.find('\t'); tab == 48) names.emplace(line.substr(0, 48), line.substr(49));
         std::fprintf(stderr, "[rt] d3d12_xs: slot 57 program keys: %zu from %s\n", names.size(),
                      (dir / "program_keys.tsv").string().c_str());
-    }
+    });
     char key[49];
     for (int i = 0; i < 24; ++i) std::snprintf(key + 2 * i, 3, "%02x", code[i]);
     const auto name = names.find(key);
     if (name == names.end()) return nullptr;
     if (found) *found = name->second;
-    auto& blob = blobs[name->second];
-    if (!blob) {
-        std::ifstream file(dir / (name->second + ".fssm"), std::ios::binary);
-        blob = std::make_unique<std::vector<std::uint8_t>>(std::istreambuf_iterator<char>(file),
-                                                           std::istreambuf_iterator<char>());
+    {
+        std::lock_guard lock(mutex);
+        if (const auto it = blobs.find(name->second); it != blobs.end()) return it->second->empty() ? nullptr : it->second.get();
     }
-    return blob->empty() ? nullptr : blob.get();
+    auto blob = std::make_unique<std::vector<std::uint8_t>>(read_file(dir / (name->second + ".fssm")));
+    std::lock_guard lock(mutex);
+    auto& slot = blobs[name->second];
+    if (!slot) slot = std::move(blob);  // else another thread read it first
+    return slot->empty() ? nullptr : slot.get();
 }
 
 std::uint32_t reg(const Desc& d, std::size_t offset) {
@@ -2598,7 +2841,72 @@ bool console_pipeline_layout(void* pipeline, std::vector<D3D12_INPUT_ELEMENT_DES
     return true;
 }
 
+// DEBUG, uncommitted: where slot 57's time goes. Thread-summed seconds per phase, wall time since the first call, and
+// how many calls repeat a description already seen (same root signature, state, layout and program keys).
+struct Slot57Profile {
+    std::atomic<std::uint64_t> calls{0}, repeats{0}, fssm_ns{0}, create_ns{0}, save_ns{0}, total_ns{0};
+    std::atomic<std::int64_t> first{0};
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, int> seen;
+};
+Slot57Profile g_slot57;
+
+std::int64_t qpc_ns() {
+    static const std::int64_t freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return std::int64_t(double(c.QuadPart) * 1e9 / double(freq));
+}
+
+std::uint64_t fnv(std::uint64_t h, const void* data, std::size_t size) {
+    const auto* b = static_cast<const std::uint8_t*>(data);
+    for (std::size_t i = 0; i < size; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+
+HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const void* raw, const IID* riid, void** out);
+
 HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* raw, const IID* riid, void** out) {
+    const std::int64_t start = qpc_ns();
+    std::int64_t expected = 0;
+    g_slot57.first.compare_exchange_strong(expected, start);
+    bool repeat = false;
+    if (raw) {
+        const auto& d = *static_cast<const console_pipeline::Desc*>(raw);
+        std::uint64_t h = fnv(0xcbf29ce484222325ull, &d.root_signature, 8);
+        if (d.state && d.state_size <= 0x1000) h = fnv(h, d.state, d.state_size);
+        if (d.layout && d.layout_size <= 0x10000) h = fnv(h, d.layout, d.layout_size);
+        if (d.vs && d.vs_size >= 24) h = fnv(h, d.vs, 24);
+        if (d.ps && d.ps_size >= 24) h = fnv(h, d.ps, 24);
+        std::lock_guard lock(g_slot57.mutex);
+        repeat = g_slot57.seen[h]++ > 0;
+    }
+    const HRESULT hr = proxy_create_console_graphics_pipeline_inner(self, raw, riid, out);
+    g_slot57.total_ns += std::uint64_t(qpc_ns() - start);
+    if (repeat) ++g_slot57.repeats;
+    const std::uint64_t n = ++g_slot57.calls;
+    if (n % 1000 == 0) {
+        std::size_t distinct;
+        {
+            std::lock_guard lock(g_slot57.mutex);
+            distinct = g_slot57.seen.size();
+        }
+        std::fprintf(stderr,
+                     "[rt] slot57 profile: %llu calls (%llu repeats, %zu distinct) over %.1f s wall; thread-summed "
+                     "%.1f s: fssm %.1f, create %.1f, save %.1f\n",
+                     (unsigned long long)n, (unsigned long long)g_slot57.repeats.load(), distinct,
+                     double(qpc_ns() - g_slot57.first.load()) / 1e9, double(g_slot57.total_ns.load()) / 1e9,
+                     double(g_slot57.fssm_ns.load()) / 1e9, double(g_slot57.create_ns.load()) / 1e9,
+                     double(g_slot57.save_ns.load()) / 1e9);
+    }
+    return hr;
+}
+
+HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const void* raw, const IID* riid, void** out) {
     note_slot(57);
     using namespace console_pipeline;
     if (!out || !riid) return E_POINTER;
@@ -2613,8 +2921,10 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
     };
     if (d.state_size < 0x17c || d.state_size > 0x1000) return refuse("register state size");
     std::string vs_name, ps_name;
+    const std::int64_t t0 = qpc_ns();
     const std::vector<std::uint8_t>* vs = fssm_for(d.vs, d.vs_size, &vs_name);
     const std::vector<std::uint8_t>* ps = fssm_for(d.ps, d.ps_size, &ps_name);
+    g_slot57.fssm_ns += std::uint64_t(qpc_ns() - t0);
     if (!vs) return refuse("no FSSM blob for the VS");
     if (d.ps && !ps) return refuse("no FSSM blob for the PS");
 
@@ -2682,10 +2992,14 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
     pc.SampleDesc = {1, 0};
 
     rt::d3d12::t_formats_from_targets = true;
+    const std::int64_t t1 = qpc_ns();
     const HRESULT hr = self->real->CreateGraphicsPipelineState(&pc, *riid, out);
+    const std::int64_t t2 = qpc_ns();
+    g_slot57.create_ns += std::uint64_t(t2 - t1);
     rt::d3d12::t_formats_from_targets = false;
     if (SUCCEEDED(hr) && *out)
         save_pipeline(*out, pc, elements, names, "slot57 vs=" + vs_name + " ps=" + (ps ? ps_name : std::string("-")));
+    g_slot57.save_ns += std::uint64_t(qpc_ns() - t2);
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
         std::fprintf(stderr, "[rt] d3d12_xs: slot 57 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
@@ -2841,16 +3155,25 @@ struct TitleTexture {
     std::uint64_t size;
     D3D12_RESOURCE_DESC desc;
     ID3D12Resource* resource;
-    std::uint64_t hash;
+    // The title's writes to its bytes (src/write_tracker.h): a texture is filled again only when one of its pages was
+    // written since the last fill.
+    std::shared_ptr<leonida::write_tracker::Cursor> written;
 };
 std::mutex g_title_textures_mutex;
 std::vector<TitleTexture> g_title_textures;
 
-std::uint64_t title_bytes_hash(std::uint64_t va, std::uint64_t size) {
-    const auto* w = reinterpret_cast<const std::uint64_t*>(va);
-    std::uint64_t h = 0x9e3779b97f4a7c15ull;
-    for (std::uint64_t i = 0; i < size / 8; ++i) h = (h ^ w[i]) * 0x100000001b3ull + (h >> 29);
-    return h;
+// Guards the texture's bytes and says whether any page was written since the last call (true on the first).
+bool title_texture_written(TitleTexture& t) {
+    if (!t.written || t.written->region < 0) return true;
+    return leonida::write_tracker::sync(*t.written, t.va, t.va + t.size, [](std::uintptr_t, std::uintptr_t) {});
+}
+
+TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D12_RESOURCE_DESC& desc,
+                                ID3D12Resource* resource) {
+    namespace wt = leonida::write_tracker;
+    TitleTexture t{va, size, desc, resource, std::make_shared<wt::Cursor>(wt::cursor(wt::track(va, size)))};
+    title_texture_written(t);  // guarded before the first fill, so a write during it is seen
+    return t;
 }
 
 unsigned subresource_count(const D3D12_RESOURCE_DESC& d) {
@@ -2867,15 +3190,11 @@ void upload_title_texture(const TitleTexture& t) {
     }
 }
 
-// Called before every ExecuteCommandLists: textures under 16 MiB whose bytes changed are filled again.
+// Called before every ExecuteCommandLists: textures whose bytes the title wrote are filled again.
 void refresh_title_textures() {
     std::lock_guard lock(g_title_textures_mutex);
     for (TitleTexture& t : g_title_textures) {
-        if (t.size > (16u << 20)) continue;
-        const std::uint64_t h = title_bytes_hash(t.va, t.size);
-        if (h == t.hash) continue;
-        t.hash = h;
-        upload_title_texture(t);
+        if (title_texture_written(t)) upload_title_texture(t);
     }
 }
 
@@ -2891,7 +3210,7 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
         va + size > reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize)
         return;
     resource->AddRef();
-    TitleTexture t{va, size, desc, resource, title_bytes_hash(va, size)};
+    TitleTexture t = make_title_texture(va, size, desc, resource);
     upload_title_texture(t);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
@@ -2948,7 +3267,7 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                          static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
                          static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned long>(hr));
         if (FAILED(hr)) return false;
-        TitleTexture t{va, size, desc, resource, title_bytes_hash(va, size)};
+        TitleTexture t = make_title_texture(va, size, desc, resource);
         upload_title_texture(t);
         g_title_textures.push_back(t);
     }
@@ -3111,6 +3430,9 @@ HRESULT proxy_create_command_signature(DeviceProxy* self, const D3D12_COMMAND_SI
 // the out pointer: ten arguments, as ID3D12Device10::CreateCommittedResource3). The description is the console's
 // 56-byte one (as slot 76's), copied into a D3D12_RESOURCE_DESC1 with no sampler-feedback region and the layout word
 // made ROW_MAJOR for buffers and UNKNOWN otherwise; Xbox resource flag bits above the PC ones are dropped.
+std::atomic<PlacedAtVaHandler> g_placed_at_va{nullptr};
+std::atomic<TitleVaHandler> g_title_va{nullptr};
+
 HRESULT proxy_create_committed_resource3(DeviceProxy* self, const D3D12_HEAP_PROPERTIES* heap,
                                          std::uint32_t heap_flags, const D3D12_RESOURCE_DESC* xbox_desc,
                                          std::uint32_t layout, const D3D12_CLEAR_VALUE* clear, std::uint64_t session,
@@ -3125,7 +3447,42 @@ HRESULT proxy_create_committed_resource3(DeviceProxy* self, const D3D12_HEAP_PRO
     desc.Layout = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
                                                                      : D3D12_TEXTURE_LAYOUT_UNKNOWN;
     const auto xbox_flags = static_cast<std::uint32_t>(desc.Flags);
-    desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(xbox_flags & 0x7ffu);
+    desc.Flags = pc_resource_flags(xbox_flags);
+    // A texture's memory on the console is the block the title's XMemAlloc hook hands out (below), and the title uses
+    // that address: GetGPUVirtualAddress is a CPU pointer to it there. One the GPU only reads is made at the block the
+    // way device slot 133 makes a texture at a title address (filled from the block's bytes whenever the title writes
+    // them); one the GPU writes is made as before and only reports the block as its address.
+    constexpr std::uint32_t kGpuWritten = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const bool texture = desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
+    const auto title_alloc = g_title_xmem_alloc.load(std::memory_order_acquire);
+    const auto account = [&]() -> void* {
+        if (!title_alloc) return nullptr;
+        D3D12_RESOURCE_DESC pc{};
+        std::memcpy(&pc, &desc, sizeof(pc));
+        UINT64 size = console_render_target_size(pc);
+        if (!size) size = self->real->GetResourceAllocationInfo(0, 1, &pc).SizeInBytes;
+        if (size == ~0ull) return nullptr;
+        size = (size + 0xffff) & ~UINT64{0xffff};
+        void* const block = title_alloc(static_cast<std::size_t>(size), (std::uint64_t{0x80} << 16) | 0x8000);
+        static std::atomic<unsigned> shown{0};
+        if (shown.fetch_add(1, std::memory_order_relaxed) < 8)
+            std::fprintf(stderr, "[rt] d3d12_xs: slot 127 accounted %llu bytes through the title's XMemAlloc "
+                         "hook -> %p\n", static_cast<unsigned long long>(size), block);
+        return block;
+    };
+    const PlacedAtVaHandler placed = g_placed_at_va.load(std::memory_order_acquire);
+    if (texture && placed && title_alloc && !(static_cast<std::uint32_t>(desc.Flags) & kGpuWritten)) {
+        if (void* const block = account()) {
+            D3D12_RESOURCE_DESC pc{};
+            std::memcpy(&pc, &desc, sizeof(pc));
+            const HRESULT at = placed(self->real, block, pc, *riid, out);
+            if (SUCCEEDED(at) && *out) {
+                track_title_texture(reinterpret_cast<std::uint64_t>(block), pc, static_cast<ID3D12Resource*>(*out));
+                return at;
+            }
+        }
+    }
     ID3D12Device10* device10 = nullptr;
     if (FAILED(self->real->QueryInterface(IID_PPV_ARGS(&device10))) || !device10) return E_NOTIMPL;
     HRESULT hr = device10->CreateCommittedResource3(heap, static_cast<D3D12_HEAP_FLAGS>(heap_flags), &desc,
@@ -3146,18 +3503,10 @@ HRESULT proxy_create_committed_resource3(DeviceProxy* self, const D3D12_HEAP_PRO
     // console's size (d3d12_xs_alloc_size.h; the PC size when that rule does not apply), and the block is not used.
     // ASSUMPTION: attribute bits other than the id and 0x8000 are unknown and passed as 0.
     if (SUCCEEDED(hr)) {
-        if (const auto title_alloc = g_title_xmem_alloc.load(std::memory_order_acquire)) {
-            D3D12_RESOURCE_DESC pc{};
-            std::memcpy(&pc, &desc, sizeof(pc));
-            UINT64 size = console_render_target_size(pc);
-            if (!size) size = self->real->GetResourceAllocationInfo(0, 1, &pc).SizeInBytes;
-            size = (size + 0xffff) & ~UINT64{0xffff};
-            void* const block = title_alloc(static_cast<std::size_t>(size), (std::uint64_t{0x80} << 16) | 0x8000);
-            static std::atomic<unsigned> shown{0};
-            if (shown.fetch_add(1, std::memory_order_relaxed) < 8)
-                std::fprintf(stderr, "[rt] d3d12_xs: slot 127 accounted %llu bytes through the title's XMemAlloc "
-                             "hook -> %p\n", static_cast<unsigned long long>(size), block);
-        }
+        void* const block = account();
+        if (block && texture && *out)
+            if (const TitleVaHandler set_va = g_title_va.load(std::memory_order_acquire))
+                set_va(static_cast<ID3D12Resource*>(*out), reinterpret_cast<std::uint64_t>(block));
     }
     device10->Release();
     static std::atomic<unsigned> logged{0};
@@ -3221,7 +3570,6 @@ void note_struct_return_order(unsigned slot, bool xbox_order) {
 // `state` is 0xFFFFFFFF, which is no PC state. The resource is a buffer on those pages, made by the handler the
 // device behind the proxy registered (set_placed_at_va_handler), with the PC flags kept and the layout made
 // ROW_MAJOR, as slot 76 does.
-std::atomic<PlacedAtVaHandler> g_placed_at_va{nullptr};
 
 HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_RESOURCE_DESC* xbox_desc,
                                        std::uint32_t state, const IID* riid, void** out) {
@@ -3232,12 +3580,9 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
     const PlacedAtVaHandler handler = g_placed_at_va.load(std::memory_order_acquire);
     if (!handler) return E_NOTIMPL;
     if (!out || !xbox_desc || !riid) return E_POINTER;
-    // An integer mask: a D3D12_RESOURCE_FLAGS constant past the SDK's last enumerator is not a constant expression
-    // for clang-cl with SDK 10.0.26100 (found in review). The cast is applied to the masked value at run time.
-    constexpr std::uint32_t kPcResourceFlags = 0x7ff;
     D3D12_RESOURCE_DESC pc_desc = *xbox_desc;
     const auto xbox_flags = static_cast<std::uint32_t>(pc_desc.Flags);
-    pc_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(xbox_flags & kPcResourceFlags);
+    pc_desc.Flags = pc_resource_flags(xbox_flags);
     if (pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) pc_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
@@ -3408,7 +3753,7 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
                                      : D3D12_TEXTURE_LAYOUT_UNKNOWN;
             // Console flag bits above the PC's (0x100000, 0x200000, ... as slot 127 sees) are not PC flags.
             pc_descs[i].Flags =
-                static_cast<D3D12_RESOURCE_FLAGS>(static_cast<std::uint32_t>(pc_descs[i].Flags) & 0x7ffu);
+                pc_resource_flags(static_cast<std::uint32_t>(pc_descs[i].Flags));
         }
         *info = device->real->GetResourceAllocationInfo(static_cast<UINT>(args[0]), count, pc_descs.get());
         if (info->SizeInBytes == ~0ull) {
@@ -3438,11 +3783,14 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         }
         return reinterpret_cast<std::uint64_t>(ret);
     } else if constexpr (Slot == 108) {
-        // GetResourceAllocationInfo1(visibleMask, numResourceDescs, pResourceDescs, pResourceAllocationInfo1), a struct
-        // return in the Xbox order (measured at the retail executable's RVA 0xabfda9/0xabfe07: RCX = a 16-byte return,
-        // RDX = the device, R8 = 1, R9 = 1, then the description and a D3D12_RESOURCE_ALLOCATION_INFO1 out). The title
-        // first asks with Alignment 0x1000 and asks again with 0 when the answer is not 4 KiB aligned. The
-        // descriptions are the console's 0x38-byte ones, converted as slot 25 does.
+        // ID3D12Device8::GetResourceAllocationInfo2(visibleMask, numResourceDescs, pResourceDescs,
+        // pResourceAllocationInfo1), a struct return in the Xbox order (measured at the retail executable's RVA
+        // 0xabfda9/0xabfe07: RCX = a 16-byte return, RDX = the device, R8 = 1, R9 = 1, then the descriptions and a
+        // D3D12_RESOURCE_ALLOCATION_INFO1 out). The title first asks with Alignment 0x1000 and asks again with 0 when
+        // the answer is not 4 KiB aligned. The descriptions are D3D12_RESOURCE_DESC1, 72 bytes each (the 0x38-byte
+        // description, then a sampler-feedback mip region), as VIctory's device method 0x360 has them: read at that
+        // stride, a second description was garbage and the size came back invalid (the title's int3 at RVA 0xabfe1b).
+        // Each description's first 0x38 bytes are converted as slot 25 does.
         note_slot(108);
         void* ret = nullptr;
         std::uint64_t args[3] = {};
@@ -3457,18 +3805,42 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             *info = {0, 0};
             return reinterpret_cast<std::uint64_t>(ret);
         }
-        std::vector<D3D12_RESOURCE_DESC> pc_descs(xbox_descs, xbox_descs + count);
+        constexpr std::size_t kDesc1Size = 72;  // sizeof(D3D12_RESOURCE_DESC1)
+        std::vector<D3D12_RESOURCE_DESC> pc_descs(count);
+        for (UINT i = 0; i < count; ++i)
+            std::memcpy(&pc_descs[i], reinterpret_cast<const std::uint8_t*>(xbox_descs) + kDesc1Size * i,
+                        sizeof(D3D12_RESOURCE_DESC));
         for (auto& d : pc_descs) {
             d.Layout = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
                                                                       : D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            d.Flags = static_cast<D3D12_RESOURCE_FLAGS>(static_cast<std::uint32_t>(d.Flags) & 0x7ffu);
+            d.Flags = pc_resource_flags(static_cast<std::uint32_t>(d.Flags));
         }
         ID3D12Device4* device4 = nullptr;
         if (FAILED(device->real->QueryInterface(IID_PPV_ARGS(&device4))) || !device4) {
             *info = device->real->GetResourceAllocationInfo(static_cast<UINT>(args[0]), count, pc_descs.data());
         } else {
             *info = device4->GetResourceAllocationInfo1(static_cast<UINT>(args[0]), count, pc_descs.data(), each);
+            if (info->SizeInBytes == ~0ull) {
+                // As slot 25: a console texture format the device cannot make a UAV of is asked for again without UAV.
+                bool any = false;
+                for (auto& d : pc_descs)
+                    if (d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+                        d.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                        any = true;
+                    }
+                if (any) *info = device4->GetResourceAllocationInfo1(static_cast<UINT>(args[0]), count, pc_descs.data(), each);
+            }
             device4->Release();
+        }
+        if (info->SizeInBytes == ~0ull) {
+            static std::atomic<unsigned> refused{0};
+            if (refused.fetch_add(1, std::memory_order_relaxed) < 8)
+                std::fprintf(stderr, "[rt] d3d12_xs: slot 108 refused: dimension %d %llux%ux%u mips %u format %u samples %u "
+                                     "flags 0x%x\n",
+                             static_cast<int>(xbox_descs[0].Dimension), static_cast<unsigned long long>(xbox_descs[0].Width),
+                             xbox_descs[0].Height, static_cast<unsigned>(xbox_descs[0].DepthOrArraySize),
+                             static_cast<unsigned>(xbox_descs[0].MipLevels), static_cast<unsigned>(xbox_descs[0].Format),
+                             xbox_descs[0].SampleDesc.Count, static_cast<unsigned>(xbox_descs[0].Flags));
         }
         static std::atomic<unsigned> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
@@ -3759,6 +4131,8 @@ unsigned device_proxy_slot_count(const void* device) {
     return static_cast<const DeviceProxy*>(device)->slot_count;
 }
 
+void set_title_va_handler(TitleVaHandler handler) { g_title_va.store(handler, std::memory_order_release); }
+
 void set_placed_at_va_handler(PlacedAtVaHandler handler) {
     g_placed_at_va.store(handler, std::memory_order_release);
 }
@@ -3914,7 +4288,6 @@ void reset_device_proxy_stats() {
     reset_child_stats<ChildKind::allocator>();
 }
 
-void set_before_execute_hook(void (*hook)()) { g_before_execute.store(hook, std::memory_order_release); }
 
 void set_title_xmem_alloc(void* (*alloc)(std::size_t, std::uint64_t)) {
     g_title_xmem_alloc.store(alloc, std::memory_order_release);

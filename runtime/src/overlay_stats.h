@@ -29,6 +29,7 @@ struct Counter {
 inline Counter draws, mesh_draws, indirect_draws, dispatches, indirect_dispatches;
 inline Counter execute_lists, present_x, fence_signals, dstorage_requests, dstorage_bytes;
 inline std::atomic<std::uint32_t> present_x_last_hr{0};
+inline std::atomic<std::uint32_t> present_x_thread{0};  // the thread that presented last (main.cpp's hitch watch)
 inline std::atomic<std::uint64_t> fence_last_value{0};
 
 struct Call {

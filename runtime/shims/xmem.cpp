@@ -9,6 +9,7 @@
 // ASSUMPTION: the attribute word is not decoded by the measured call sites (one passes 0x5e50000). Until a call
 // site shows the alignment/type fields, every block is 64-byte aligned (covers cache lines and SIMD) and a size of
 // zero is rounded up to one byte so the result is a stable, non-null pointer that XMemFree can release.
+#include "../src/diag_log.h"
 #include <windows.h>
 #include <intrin.h>
 #include <malloc.h>
@@ -21,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <iterator>
 #include <set>
 #include <string>
 #include <tuple>
@@ -539,12 +541,62 @@ struct State {
     std::vector<Frame> frames;                   // (page number >> kFrameShift) - kFirstPageNumber
     std::vector<ULONG_PTR> free_pages;           // freed pages with no mapping, reused (zeroed) first
     std::map<uintptr_t, uintptr_t> regions;      // placeholder regions: base -> end
-    std::unordered_map<uintptr_t, ULONG_PTR> views;  // mapped address -> page number
+    std::unordered_map<uintptr_t, ULONG_PTR> views;  // mapped address -> page number (every page of every run)
+    // Views map runs of pages: consecutive addresses showing consecutive pages of one section, one view each (a view
+    // per page made Wine's address-space bookkeeping slower with every mapping: 4,136 pages took 20 s late in boot).
+    std::map<uintptr_t, uintptr_t> runs;    // view base -> end
+    std::map<uintptr_t, uintptr_t> pieces;  // unmapped placeholder pieces: base -> end
+    std::atomic<DWORD> owner{0};            // the thread holding `mutex` (Locked), for remap_fault
 };
 
+LONG CALLBACK remap_fault(EXCEPTION_POINTERS* info);
+
 State& state() {
-    static State s;
-    return s;
+    static State* s = [] {
+        auto* created = new State;  // never destroyed: remap_fault may run during process exit
+        AddVectoredExceptionHandler(1, &remap_fault);
+        return created;
+    }();
+    return *s;
+}
+
+// The state mutex, with its owner recorded for remap_fault.
+class Locked {
+public:
+    explicit Locked(State& s) : s_(s) {
+        s_.mutex.lock();
+        s_.owner.store(GetCurrentThreadId(), std::memory_order_release);
+    }
+    ~Locked() {
+        s_.owner.store(0, std::memory_order_release);
+        s_.mutex.unlock();
+    }
+    Locked(const Locked&) = delete;
+    Locked& operator=(const Locked&) = delete;
+
+private:
+    State& s_;
+};
+
+// Changing part of a run unmaps the run's whole view and maps the parts that stay again (unmap_range): a view cannot
+// be unmapped in part, and a view per page made Wine slow. For that moment pages whose mapping does not change are
+// gone, and another thread touching one (a DirectStorage worker inflating into its destination, run rd3) faults. On the
+// console those pages never leave, so such a fault waits for the remap to finish and retries when the page is mapped.
+LONG CALLBACK remap_fault(EXCEPTION_POINTERS* info) {
+    const EXCEPTION_RECORD* r = info ? info->ExceptionRecord : nullptr;
+    if (!r || r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t address = r->ExceptionInformation[1];
+    State& s = state();
+    if (s.owner.load(std::memory_order_acquire) == GetCurrentThreadId()) return EXCEPTION_CONTINUE_SEARCH;
+    const Locked lock(s);
+    auto region = s.regions.upper_bound(address);
+    if (region == s.regions.begin() || std::prev(region)->second <= address) return EXCEPTION_CONTINUE_SEARCH;
+    if (!s.views.count(address & ~(uintptr_t(kPage) - 1))) return EXCEPTION_CONTINUE_SEARCH;
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+        std::fprintf(stderr, "[rt] xmem: a %s at %p met a page being remapped; retried after the remap\n",
+                     r->ExceptionInformation[0] == 1 ? "write" : "read", reinterpret_cast<void*>(address));
+    return EXCEPTION_CONTINUE_EXECUTION;
 }
 
 Frame* frame(State& s, ULONG_PTR page) {
@@ -608,6 +660,7 @@ bool ensure_placeholder(State& s, uintptr_t va) {
         return false;
     }
     s.regions[base] = end;
+    s.pieces[base] = end;
     return true;
 }
 
@@ -695,14 +748,15 @@ void* reserve_placeholder(void* address, SIZE_T size, DWORD allocation_type) {
                            PAGE_NOACCESS, nullptr, 0);
     if (!p) return nullptr;
     State& s = state();
-    const std::lock_guard lock(s.mutex);
+    const Locked lock(s);
     s.regions[reinterpret_cast<uintptr_t>(p)] = reinterpret_cast<uintptr_t>(p) + rounded;
+    s.pieces[reinterpret_cast<uintptr_t>(p)] = reinterpret_cast<uintptr_t>(p) + rounded;
     return p;
 }
 
 bool inside_placeholder(uintptr_t va, SIZE_T size) {
     State& s = state();
-    const std::lock_guard lock(s.mutex);
+    const Locked lock(s);
     auto it = s.regions.upper_bound(va);
     if (it == s.regions.begin()) return false;
     --it;
@@ -721,7 +775,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
     if (wanted == 0) return TRUE;
 
     physical::State& s = physical::state();
-    const std::lock_guard lock(s.mutex);
+    const physical::Locked lock(s);
     ULONG_PTR got = 0;
     // Freed pages first, zeroed as fresh ones are.
     while (got < wanted && !s.free_pages.empty()) {
@@ -770,7 +824,7 @@ BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, const ULONG_PTR* pages) {
         return FALSE;
     }
     physical::State& s = physical::state();
-    const std::lock_guard lock(s.mutex);
+    const physical::Locked lock(s);
     BOOL ok = TRUE;
     for (ULONG_PTR i = 0; i < count; ++i) {
         physical::Frame* f = physical::frame(s, pages[i]);
@@ -785,43 +839,164 @@ BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, const ULONG_PTR* pages) {
     return ok;
 }
 
+// DEBUG: how long a mapping call takes (the boot waited minutes between two steps that map pages)
+struct MapTimer {
+    const char* what;
+    ULONG_PTR count;
+    ULONGLONG start = GetTickCount64();
+    ~MapTimer() {
+        const ULONGLONG ms = GetTickCount64() - start;
+        static std::atomic<ULONGLONG> total_ms{0}, calls{0};
+        total_ms += ms;
+        const ULONGLONG n = ++calls;
+        if (ms >= 50 || n % 200 == 0)
+            leonida::diag::log("XMEM %s %llu pages: %llu ms (%llu calls, %llu ms in all)", what,
+                               static_cast<unsigned long long>(count), ms, n, total_ms.load());
+    }
+};
+
+namespace physical {
+
+// Unmaps every run that overlaps [begin, end); the parts of those runs outside it are mapped again. Each unmapped run
+// leaves a placeholder piece of its own size.
+bool map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n);
+
+bool unmap_range(State& s, uintptr_t begin, uintptr_t end) {
+    for (;;) {
+        auto it = s.runs.upper_bound(begin);
+        if (it != s.runs.begin() && std::prev(it)->second > begin) --it;
+        if (it == s.runs.end() || it->first >= end) return true;
+        const uintptr_t run_begin = it->first, run_end = it->second;
+        std::vector<ULONG_PTR> keep_before, keep_after;
+        for (uintptr_t a = run_begin; a < run_end; a += kPage) {
+            const ULONG_PTR page = s.views[a];
+            if (a < begin) keep_before.push_back(page);
+            else if (a >= end) keep_after.push_back(page);
+        }
+        if (!unmap_view_of_file2()(GetCurrentProcess(), reinterpret_cast<void*>(run_begin), MEM_PRESERVE_PLACEHOLDER))
+            return false;
+        for (uintptr_t a = run_begin; a < run_end; a += kPage) {
+            const auto v = s.views.find(a);
+            const ULONG_PTR index = (v->second >> kFrameShift) - kFirstPageNumber;
+            if (index < s.frames.size()) {
+                Frame& f = s.frames[index];
+                if (f.mappings) --f.mappings;
+                if (!f.allocated && f.mappings == 0 && f.section) s.free_pages.push_back(v->second);
+            }
+            s.views.erase(v);
+        }
+        s.runs.erase(it);
+        s.pieces[run_begin] = run_end;
+        if (!keep_before.empty() && !map_run(s, run_begin, keep_before.data(), keep_before.size())) return false;
+        if (!keep_after.empty() && !map_run(s, end, keep_after.data(), keep_after.size())) return false;
+    }
+}
+
+// Maps pages[0..n) at va, va + kPage, ... as few views as the sections and placeholder pieces allow. The range must
+// be unmapped (unmap_range) and inside a placeholder region.
+bool map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        const uintptr_t at = va + done * kPage;
+        Frame* first = frame(s, pages[done]);
+        if (!first) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        auto piece = s.pieces.upper_bound(at);
+        if (piece == s.pieces.begin() || std::prev(piece)->second <= at) {
+            SetLastError(ERROR_INVALID_ADDRESS);
+            return false;
+        }
+        --piece;
+        const uintptr_t piece_begin = piece->first, piece_end = piece->second;
+        // The longest stretch of consecutive offsets in one section, inside this piece.
+        size_t m = 1;
+        while (done + m < n && at + m * kPage < piece_end) {
+            Frame* f = frame(s, pages[done + m]);
+            if (!f || f->section != first->section || f->offset != first->offset + m * kPage) break;
+            ++m;
+        }
+        const uintptr_t run_end = at + m * kPage;
+        if (at != piece_begin || run_end != piece_end)
+            VirtualFree(reinterpret_cast<void*>(at), run_end - at, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+        void* const view = map_view_of_file3()(first->section, GetCurrentProcess(), reinterpret_cast<void*>(at),
+                                               first->offset, run_end - at, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
+                                               nullptr, 0);
+        if (view != reinterpret_cast<void*>(at)) {
+            if (view) UnmapViewOfFile(view);
+            return false;
+        }
+        s.pieces.erase(piece);
+        if (piece_begin < at) s.pieces[piece_begin] = at;
+        if (run_end < piece_end) s.pieces[run_end] = piece_end;
+        s.runs[at] = run_end;
+        for (size_t i = 0; i < m; ++i) {
+            ++frame(s, pages[done + i])->mappings;
+            s.views[at + i * kPage] = pages[done + i];
+        }
+        done += m;
+    }
+    return true;
+}
+
+// Maps (or, where pages[i] is 0, unmaps) each pages[i] at vas[i], grouping consecutive addresses into runs.
+bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t count) {
+    for (size_t i = 0; i < count;) {
+        size_t j = i + 1;
+        const bool unmap = !pages || pages[i] == 0;
+        while (j < count && vas[j] == vas[j - 1] + kPage && (!pages || pages[j] == 0) == unmap) ++j;
+        const uintptr_t begin = vas[i], end = vas[j - 1] + kPage;
+        if (begin == 0 || (begin & (kPage - 1)) != 0) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        for (uintptr_t a = begin; a < end; a += kPage)
+            if (!ensure_placeholder(s, a)) return false;
+        if (!unmap_range(s, begin, end)) return false;
+        if (!unmap && !map_run(s, begin, pages + i, j - i)) return false;
+        i = j;
+    }
+    return true;
+}
+
+}  // namespace physical
+
 PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, const ULONG_PTR* pages) {
+    const MapTimer timer{"MapPhysicalPages", count};
     const uintptr_t base = reinterpret_cast<uintptr_t>(address);
     if (!address || count > ((std::numeric_limits<uintptr_t>::max)() - base) / physical::kPage) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     physical::State& s = physical::state();
-    const std::lock_guard lock(s.mutex);
-    for (ULONG_PTR i = 0; i < count; ++i) {
-        if (!physical::map_page(s, base + i * physical::kPage, pages ? pages[i] : 0)) {
-            const DWORD error = GetLastError();
-            std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPages(0x%llx, %llu): page %llu failed (error %lu)\n",
-                         static_cast<unsigned long long>(base), static_cast<unsigned long long>(count),
-                         static_cast<unsigned long long>(i), error);
-            SetLastError(error);
-            return nullptr;
-        }
+    const physical::Locked lock(s);
+    std::vector<uintptr_t> vas(count);
+    for (ULONG_PTR i = 0; i < count; ++i) vas[i] = base + i * physical::kPage;
+    if (!physical::map_pages(s, vas.data(), pages, count)) {
+        const DWORD error = GetLastError();
+        std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPages(0x%llx, %llu) failed (error %lu)\n",
+                     static_cast<unsigned long long>(base), static_cast<unsigned long long>(count), error);
+        SetLastError(error);
+        return nullptr;
     }
     return address;
 }
 
 BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count, const ULONG_PTR* pages) {
+    const MapTimer timer{"MapPhysicalPagesScatter", count};
     if (count != 0 && !addresses) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     physical::State& s = physical::state();
-    const std::lock_guard lock(s.mutex);
-    for (ULONG_PTR i = 0; i < count; ++i) {
-        if (!physical::map_page(s, reinterpret_cast<uintptr_t>(addresses[i]), pages ? pages[i] : 0)) {
-            const DWORD error = GetLastError();
-            std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPagesScatter: page %llu at 0x%llx failed (error %lu)\n",
-                         static_cast<unsigned long long>(i),
-                         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(addresses[i])), error);
-            SetLastError(error);
-            return FALSE;
-        }
+    const physical::Locked lock(s);
+    if (!physical::map_pages(s, reinterpret_cast<const uintptr_t*>(addresses), pages, count)) {
+        const DWORD error = GetLastError();
+        std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPagesScatter(%llu pages) failed (error %lu)\n",
+                     static_cast<unsigned long long>(count), error);
+        SetLastError(error);
+        return FALSE;
     }
     return TRUE;
 }

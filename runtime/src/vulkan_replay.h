@@ -46,6 +46,8 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <cstdio>
+#include <string>
 #include <condition_variable>
 #include <limits>
 #include <map>
@@ -754,8 +756,41 @@ struct DeferredCompile {
     std::condition_variable ready;
     bool done = false;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    // The compile, which calls finish(). It runs once: on a compile-pool worker, or on the first thread that waits for
+    // the pipeline before a worker took it, so a pipeline a dispatch needs never waits behind the rest of the queue.
+    std::function<void()> job;
+    bool started = false;
 
+    // Runs the job unless it already ran or is running. True when this call ran it.
+    bool run_if_unclaimed() {
+        std::function<void()> run;
+        {
+            std::lock_guard lock(mutex);
+            if (started || !job) return false;
+            started = true;
+            run = std::move(job);
+        }
+        run();
+        return true;
+    }
+    // For a pipeline that is going away: a compile not started yet is dropped (null result), a started one waited for.
+    VkPipeline cancel_or_wait() {
+        std::function<void()> dropped;  // destroyed outside the lock: it holds a reference to this object
+        {
+            std::lock_guard lock(mutex);
+            if (!started) {
+                started = true;
+                dropped = std::move(job);
+                done = true;
+                pipeline = VK_NULL_HANDLE;
+            }
+        }
+        std::unique_lock lock(mutex);
+        ready.wait(lock, [&] { return done; });
+        return pipeline;
+    }
     VkPipeline wait() {
+        run_if_unclaimed();
         std::unique_lock lock(mutex);
         ready.wait(lock, [&] { return done; });
         return pipeline;
@@ -818,10 +853,16 @@ static_assert(sizeof(ShaderUserData) == 144);
 // capability limit, not bad contents: DEFAULT and READBACK bytes may still be stale while replay prepares a command.
 enum class HostReadStatus { ok, absent, not_cpu_written };
 
+// What the last ReplayResult::unresolved_resource on this thread was about, for the error message.
+inline std::string& unresolved_what() {
+    thread_local std::string what;
+    return what;
+}
+
 enum class ReplayResult {
     success,
     list_open,
-    unresolved_resource,
+    unresolved_resource,  // unresolved_what() names it
     invalid_subresource,
     invalid_clear,
     invalid_copy,
@@ -2119,7 +2160,10 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         return ReplayResult::unsupported;
     const GraphicsPipeline* pipeline = vk.graphics_pipeline(draw.pipeline);
     // A console pipeline has no base pipeline: format_variant below builds the one this draw uses.
-    if (!pipeline || (!pipeline->pipeline && !pipeline->formats_from_targets)) return ReplayResult::unresolved_resource;
+    if (!pipeline || (!pipeline->pipeline && !pipeline->formats_from_targets)) {
+        unresolved_what() = pipeline ? "draw with a graphics pipeline that was never built" : "draw with an unknown graphics pipeline";
+        return ReplayResult::unresolved_resource;
+    }
     if (pipeline->mesh != draw.mesh) return ReplayResult::invalid_draw;
     if (draw.mesh && !vk.draw_mesh_tasks) return ReplayResult::unsupported;
     if (pipeline->bindless_set && !vk.bind_descriptor_sets) return ReplayResult::unsupported;
@@ -2140,7 +2184,10 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         const TargetView& target = draw.views->render_targets[slot];
         if (!target.resource) continue;
         const ResourceBinding* binding = resolve(target.resource);
-        if (!binding) return ReplayResult::unresolved_resource;
+        if (!binding) {
+            unresolved_what() = "draw's render target " + std::to_string(slot) + " is not a known resource";
+            return ReplayResult::unresolved_resource;
+        }
         auto& a = p.colors[slot];
         a.binding = *binding;
         a.id = target.resource;
@@ -2158,7 +2205,10 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
     }
     if (draw.depth.resource && (pipeline->depth_format != VK_FORMAT_UNDEFINED || pipeline->formats_from_targets)) {
         const ResourceBinding* binding = resolve(draw.depth.resource);
-        if (!binding) return ReplayResult::unresolved_resource;
+        if (!binding) {
+            unresolved_what() = "draw's depth target is not a known resource";
+            return ReplayResult::unresolved_resource;
+        }
         auto& a = p.depth;
         a.binding = *binding;
         a.id = draw.depth.resource;
@@ -2218,8 +2268,13 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         }
         const VertexBufferView& view = draw.views->vertex_buffers[slot];
         std::uint64_t size = view.size;
-        if (!vk.buffer_at(view.va, size, p.vertex_buffers[slot], p.vertex_offsets[slot]))
+        if (!vk.buffer_at(view.va, size, p.vertex_buffers[slot], p.vertex_offsets[slot])) {
+            char what[96];
+            std::snprintf(what, sizeof(what), "vertex buffer %u at VA 0x%llx (+0x%llx) is in no buffer", slot,
+                          static_cast<unsigned long long>(view.va), static_cast<unsigned long long>(view.size));
+            unresolved_what() = what;
             return ReplayResult::unresolved_resource;
+        }
         p.vertex_sizes[slot] = size;
         p.vertex_strides[slot] = (pipeline->zero_step_slots & (1u << slot)) ? 0 : view.stride;
     }
@@ -2233,8 +2288,13 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
             p.index_offset = vk.zero_offset;
         } else {
             std::uint64_t size = draw.index.size;
-            if (!vk.buffer_at(draw.index.va, size, p.index_buffer, p.index_offset))
+            if (!vk.buffer_at(draw.index.va, size, p.index_buffer, p.index_offset)) {
+                char what[96];
+                std::snprintf(what, sizeof(what), "index buffer at VA 0x%llx (+0x%llx) is in no buffer",
+                              static_cast<unsigned long long>(draw.index.va), static_cast<unsigned long long>(draw.index.size));
+                unresolved_what() = what;
                 return ReplayResult::unresolved_resource;
+            }
         }
     }
     return ReplayResult::success;
@@ -2625,6 +2685,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
         const auto bind = [&](ResourceId id) {
             const ResourceBinding* binding = resolve(id);
             if (binding) p.binding = *binding;
+            else unresolved_what() = "resource id " + std::to_string(id) + " in a list command";
             return binding != nullptr;
         };
         const auto rect_view = [&](std::span<const Rect> rects, const TargetView& target, VkImageAspectFlags view_aspects) {

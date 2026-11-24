@@ -32,7 +32,10 @@
 
 #include "dstorage_xs_abi.h"
 #include "zlib.h"
+#include "../src/dstorage_trace.h"
 #include "../src/overlay_stats.h"
+#include "../src/diag_log.h"
+#include "../src/write_tracker.h"
 #include "shims.h"
 
 using namespace dsx;
@@ -655,6 +658,7 @@ public:
 
     void STDMETHODCALLTYPE Submit() override {
         std::lock_guard lock(mutex_);
+        leonida::diag::log("DSTORAGE queue %p submit %zu entries", static_cast<void*>(this), entries_.size() - submitted_);
         submit_locked();
     }
 
@@ -842,10 +846,19 @@ private:
         switch (e.type) {
             case Entry::Type::Request:
                 hr = executed ? *executed : run_request(e);
+                if (FAILED(hr))
+                    leonida::diag::log("DSTORAGE request failed 0x%08lx: options 0x%llx offset 0x%llx source %u dest %u "
+                                       "dest-type %llu", static_cast<unsigned long>(hr),
+                                       static_cast<unsigned long long>(e.request.Options.AsUINT64),
+                                       static_cast<unsigned long long>(e.request.FileOffset), e.request.SourceSize,
+                                       e.request.DestinationSize,
+                                       static_cast<unsigned long long>((e.request.Options.AsUINT64 >> 1) & 0x7f));
                 if (e.file && e.file_counted) e.file->finish_pending();
                 if (FAILED(hr) && SUCCEEDED(since_notify_)) since_notify_ = hr;
                 break;
             case Entry::Type::Status:
+                leonida::diag::log("DSTORAGE queue %p status [%u] reports 0x%08lx", static_cast<void*>(this), e.index,
+                                   static_cast<unsigned long>(SUCCEEDED(hr) ? since_notify_ : hr));
                 if (SUCCEEDED(hr)) {
                     e.status->complete(e.index, since_notify_);
                     since_notify_ = S_OK;
@@ -853,6 +866,8 @@ private:
                 break;
             case Entry::Type::Signal:
                 if (SUCCEEDED(hr)) hr = e.fence->Signal(e.value);
+                leonida::diag::log("DSTORAGE queue %p signal %llu -> 0x%08lx", static_cast<void*>(this),
+                                   static_cast<unsigned long long>(e.value), static_cast<unsigned long>(hr));
                 since_notify_ = S_OK;
                 break;
             case Entry::Type::Event:
@@ -911,6 +926,17 @@ private:
         leonida::stats::dstorage_requests.hit();
         if (e.file) leonida::stats::note_file_read(e.file->path().c_str());
         leonida::stats::dstorage_bytes.hit(r.DestinationSize);
+        if (leonida::dstorage_trace::on()) {
+            leonida::dstorage_trace::Record t;
+            t.dest = reinterpret_cast<std::uintptr_t>(r.Destination);
+            t.dest_end = t.dest + r.DestinationSize;
+            if (e.file) t.file = e.file->path();
+            t.offset = r.FileOffset;
+            t.source_size = r.SourceSize;
+            t.options = o;
+            if (desc_.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY) t.source = reinterpret_cast<std::uintptr_t>(r.Source);
+            leonida::dstorage_trace::note(std::move(t));
+        }
         if (o & options::kReservedMask) return E_DSTORAGE_RESERVED_FIELDS;
         if (options::source_type(o) != desc_.SourceType) return E_DSTORAGE_INVALID_SOURCE_TYPE;
         if (options::bcpack(o) > DSTORAGE_BCPACK_MODE_BC7) return E_DSTORAGE_INVALID_BCPACK_MODE;
@@ -943,6 +969,8 @@ private:
         }
         if (r.SourceSize == 0) return S_OK;  // nothing to move; the reference does not say this fails
         if (memory) return guarded_move(r.Destination, r.Source, r.SourceSize) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
+        // ReadFile writes the destination from the kernel, which a guarded page would refuse (src/write_tracker.h).
+        leonida::write_tracker::prepare_write(r.Destination, r.SourceSize);
         return read_file_range(e.file->handle(), r.FileOffset, r.Destination, r.SourceSize);
     }
 

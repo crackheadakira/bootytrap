@@ -16,6 +16,7 @@
 #include "d3d12_xs_device.h"
 #include "dxgi_com.h"
 #include "../src/arena_size.h"
+#include "../src/write_tracker.h"
 #include "../src/gfx10_descriptors.h"
 #include "../src/depth24_fragment.h"
 #include "../src/uav_clear.h"
@@ -50,6 +51,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <chrono>
 #include <functional>
 #include <condition_variable>
 #include <deque>
@@ -84,6 +86,7 @@ void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint
 }
 
 bool sync_title_arena(std::uint64_t va, std::uint64_t size);
+void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_t size);
 
 void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
     if (!va || !size) return;
@@ -92,7 +95,8 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
         for (const TitleMirror& m : g_mirrors) {
             if (va < m.va || va >= m.va + m.size) continue;
             const std::uint64_t offset = va - m.va;
-            std::memcpy(m.mirror + offset, m.title + offset, std::min(size, m.size - offset));
+            copy_readable(m.mirror + offset, reinterpret_cast<std::uint64_t>(m.title) + offset,
+                          std::min(size, m.size - offset));
             return;
         }
     }
@@ -296,6 +300,13 @@ constexpr Format rgb96_format(VkFormat wide, bool typeless = false) {
 // DXGI -> Vulkan for the formats render targets, depth buffers and common textures use. R32 and R16 typeless become
 // depth formats when the resource allows depth-stencil; R32G8X24 and R24G8 always do, as Vulkan has no colour format
 // with their layout.
+// The console's own depth-stencil family (Xbox One/Series DXGI values past the PC ones): 16-bit depth with 8-bit
+// stencil, its depth plane as a shader resource and its stencil plane. PC D3D12 has no such format and AMD Vulkan
+// drivers no D16_UNORM_S8_UINT, so the layer treats them as the D24S8 family (D24_UNORM_S8_UINT,
+// R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT), which it stores as D32_SFLOAT_S8_UINT where D24 is not usable. Depth
+// stays a [0, 1] value; only its precision and the reported sizes differ.
+constexpr DXGI_FORMAT kXboxD16S8 = DXGI_FORMAT(118), kXboxR16X8 = DXGI_FORMAT(119), kXboxX16G8 = DXGI_FORMAT(120);
+
 Format vulkan_format(DXGI_FORMAT format, bool depth) {
     constexpr VkImageAspectFlags color = VK_IMAGE_ASPECT_COLOR_BIT, d = VK_IMAGE_ASPECT_DEPTH_BIT,
                                  ds = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -396,7 +407,8 @@ Format vulkan_format(DXGI_FORMAT format, bool depth) {
     case DXGI_FORMAT_D32_FLOAT: return {VK_FORMAT_D32_SFLOAT, d};
     case DXGI_FORMAT_D16_UNORM: return {VK_FORMAT_D16_UNORM, d};
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return {VK_FORMAT_D32_SFLOAT_S8_UINT, ds};
-    case DXGI_FORMAT_D24_UNORM_S8_UINT: return {VK_FORMAT_D24_UNORM_S8_UINT, ds};
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case kXboxD16S8: return {VK_FORMAT_D24_UNORM_S8_UINT, ds};
     case DXGI_FORMAT_R32_TYPELESS:
         return depth ? Format{VK_FORMAT_D32_SFLOAT, d, true} : Format{VK_FORMAT_R32_SFLOAT, color, true};
     case DXGI_FORMAT_R16_TYPELESS:
@@ -527,6 +539,38 @@ UINT view_slices(const D3D12_RESOURCE_DESC& resource, UINT first_layer, UINT lay
 // texture creation and GetResourceAllocationInfo, so the sizes reported are the sizes later allocated.
 // Keeps the optional VkImageFormatListCreateInfo alongside VkImageCreateInfo so info.pNext stays valid.
 // attachment_usable: the GPU can render to `format`. A UAV texture then also gets COLOR_ATTACHMENT usage, because
+// The program kind a DXBC container's DXIL part declares (its second u16: 13 mesh, 14 amplification, 5 compute,
+// ...), or -1 when it has none.
+int dxil_program_kind(const D3D12_SHADER_BYTECODE& code) {
+    const auto* bytes = static_cast<const std::uint8_t*>(code.pShaderBytecode);
+    const std::size_t size = code.BytecodeLength;
+    if (!bytes || size < 32 || std::memcmp(bytes, "DXBC", 4) != 0) return -1;
+    std::uint32_t count = 0;
+    std::memcpy(&count, bytes + 28, 4);
+    for (std::uint32_t i = 0; i < count && 32 + 4 * std::size_t(i) + 4 <= size; ++i) {
+        std::uint32_t off = 0;
+        std::memcpy(&off, bytes + 32 + 4 * i, 4);
+        if (std::size_t(off) + 12 > size) return -1;
+        if (std::memcmp(bytes + off, "DXIL", 4) == 0) {
+            std::uint16_t kind = 0;
+            std::memcpy(&kind, bytes + off + 10, 2);
+            return kind;
+        }
+    }
+    return -1;
+}
+
+// The UNORM twin of an 8-bit sRGB format, the format its storage views take (no GPU stores to sRGB, and D3D12 names
+// the UNORM format for a UAV of an sRGB texture); any other format is its own.
+constexpr VkFormat srgb_storage_format(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+    default: return format;
+    }
+}
+
 // ClearUnorderedAccessView* with rectangles clears through an attachment (vkCmdClearAttachments).
 struct TextureCreateInfo {
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -556,6 +600,16 @@ struct TextureCreateInfo {
                 info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }
         if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        // An sRGB texture with unordered access (the console allows it; render targets made at boot): the image is
+        // mutable with its UNORM twin, which its storage views use, so it keeps its sRGB format everywhere else.
+        if ((info.usage & VK_IMAGE_USAGE_STORAGE_BIT) && srgb_storage_format(format.format) != format.format &&
+            !format.r9g9b9e5_as_r32_uint) {
+            info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            view_formats = {format.format, srgb_storage_format(format.format)};
+            format_list.viewFormatCount = 2;
+            format_list.pViewFormats = view_formats.data();
+            info.pNext = &format_list;
+        }
         if (format.r9g9b9e5_as_r32_uint) {
             // R32_UINT owns storage and attachment usages; E5B9G9R9 views restrict usage to SAMPLED_BIT.
             info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -651,13 +705,75 @@ struct DeviceState {
             const auto& vk = context->vk;
             if (!vk.vkCreatePipelineCache || !vk.vkDestroyPipelineCache) return;
             pipeline_cache_handle = create_seeded_pipeline_cache(vk.vkCreatePipelineCache, info.device, pso_identity);
-            if (pipeline_cache_handle) return;
+            if (pipeline_cache_handle) {
+                start_cache_saver();
+                return;
+            }
             const VkPipelineCacheCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
             if (vk.vkCreatePipelineCache(info.device, &create, nullptr, &pipeline_cache_handle) != VK_SUCCESS)
                 pipeline_cache_handle = VK_NULL_HANDLE;
+            else
+                start_cache_saver();
         });
         // Without EXTERNALLY_SYNCHRONIZED_BIT the driver synchronizes concurrent pipeline creation using this cache.
         return pipeline_cache_handle;
+    }
+
+    // The pipeline cache goes back to pipeline_cache.bin (where it was seeded from) once a minute while it grows, so
+    // the pipelines a run compiled are cache hits in the next one. Written to a temporary file and moved over the old
+    // one, so a run that is killed mid-write keeps the previous cache. LEONIDA_PIPELINE_CACHE_SAVE=0 turns it off.
+    std::thread cache_saver;
+    std::mutex cache_saver_mutex;
+    std::condition_variable cache_saver_wake;
+    bool cache_saver_stop = false;
+
+    void start_cache_saver() {
+        const char* off = std::getenv("LEONIDA_PIPELINE_CACHE_SAVE");
+        if ((off && off[0] == '0') || !context->vk.vkGetPipelineCacheData || pipeline_cache_path().empty()) return;
+        cache_saver = std::thread([this] {
+            std::size_t saved = 0;
+            std::unique_lock lock(cache_saver_mutex);
+            while (!cache_saver_wake.wait_for(lock, std::chrono::seconds(60), [this] { return cache_saver_stop; })) {
+                lock.unlock();
+                saved = save_pipeline_cache(saved);
+                lock.lock();
+            }
+        });
+    }
+
+    void stop_cache_saver() {
+        if (!cache_saver.joinable()) return;
+        {
+            std::lock_guard lock(cache_saver_mutex);
+            cache_saver_stop = true;
+        }
+        cache_saver_wake.notify_all();
+        cache_saver.join();
+    }
+
+    // Writes the cache when it is larger than `saved` bytes; returns the size it now has on disk.
+    std::size_t save_pipeline_cache(std::size_t saved) {
+        const auto& vk = context->vk;
+        std::size_t size = 0;
+        if (vk.vkGetPipelineCacheData(info.device, pipeline_cache_handle, &size, nullptr) != VK_SUCCESS || size <= saved)
+            return saved;
+        std::vector<std::uint8_t> data(size);
+        const VkResult got = vk.vkGetPipelineCacheData(info.device, pipeline_cache_handle, &size, data.data());
+        if (got != VK_SUCCESS && got != VK_INCOMPLETE) return saved;
+        data.resize(size);
+        const std::filesystem::path path = pipeline_cache_path();
+        std::filesystem::path temp = path;
+        temp += L".tmp";
+        if (std::FILE* f = _wfopen(temp.c_str(), L"wb")) {
+            const bool written = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+            const bool closed = std::fclose(f) == 0;
+            if (written && closed && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                std::fprintf(stderr, "[rt] d3d12: pipeline cache saved (%zu MiB)\n", data.size() >> 20);
+                return data.size();
+            }
+            DeleteFileW(temp.c_str());
+        }
+        return saved;
     }
 
     QueueClock clock;  // what every queue's GetClockCalibration uses
@@ -1262,8 +1378,8 @@ struct DeviceState {
             VkImageViewCreateInfo storage_info = view_info;
             storage_info.components = {};
             VkImageViewUsageCreateInfo storage_usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
-            const VkFormat storage_format = r9g9b9e5_as_r32_uint ? VK_FORMAT_R32_UINT : view_format;
-            if (r9g9b9e5_as_r32_uint) {
+            const VkFormat storage_format = r9g9b9e5_as_r32_uint ? VK_FORMAT_R32_UINT : srgb_storage_format(view_format);
+            if (r9g9b9e5_as_r32_uint || storage_format != view_format) {
                 storage_info.format = storage_format;
                 storage_usage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
                 storage_info.pNext = &storage_usage;
@@ -1430,6 +1546,35 @@ std::unordered_map<std::uint64_t, bool> g_title_arena_pages;  // 64 KiB page -> 
 
 }  // namespace
 
+// memcpy that turns an access violation into false: title memory a stale descriptor names may have been released since
+// it was first seen. No C++ objects here: a function with __try cannot have any that need unwinding.
+static bool guarded_copy(void* destination, const void* source, std::size_t size) {
+    __try {
+        std::memcpy(destination, source, size);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+// Copies the committed, readable parts of title memory [source, source + size) to the same offsets at `destination`,
+// looked up at every copy: a range can be partly committed, and the title frees memory a stale descriptor still names.
+// A fault would not be survivable: the title's vectored handler takes every access violation as its crash before
+// guarded_copy's __except sees it (a sync_title_arena read past a committed page, run rd3).
+void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_t size) {
+    const std::uint64_t to = source + size;
+    for (std::uint64_t at = source; at < to;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return;
+        const std::uint64_t end =
+            std::min<std::uint64_t>(to, reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+        if (end <= at) return;
+        if (mbi.State == MEM_COMMIT && mbi.Protect && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            guarded_copy(destination + (at - source), reinterpret_cast<const void*>(at), std::size_t(end - at));
+        at = end;
+    }
+}
+
 // Title memory the GPU reads that no layer resource covers (a constant ring in an XMem allocation, say) is copied
 // to the same VA in the arena, where shaders read it. Its 64 KiB pages are taken out of the arena's free list on first
 // use; a page the layer already handed out is left alone.
@@ -1454,7 +1599,7 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
         }
         if (!it->second) continue;
         const std::uint64_t from = std::max(va, page * kPage), to = std::min(va + size, (page + 1) * kPage);
-        std::memcpy(state->arena.mapped + from, reinterpret_cast<const void*>(from), std::size_t(to - from));
+        copy_readable(state->arena.mapped + from, from, to - from);
     }
     return true;
 }
@@ -1632,7 +1777,7 @@ DXGI_FORMAT format_family(DXGI_FORMAT format) {
     if (in(27, 32)) return DXGI_FORMAT_R8G8B8A8_TYPELESS;
     if (in(33, 38)) return DXGI_FORMAT_R16G16_TYPELESS;
     if (in(39, 43)) return DXGI_FORMAT_R32_TYPELESS;
-    if (in(44, 47)) return DXGI_FORMAT_R24G8_TYPELESS;
+    if (in(44, 47) || in(118, 120)) return DXGI_FORMAT_R24G8_TYPELESS;
     if (in(48, 52)) return DXGI_FORMAT_R8G8_TYPELESS;
     if (in(53, 59)) return DXGI_FORMAT_R16_TYPELESS;
     if (in(60, 64)) return DXGI_FORMAT_R8_TYPELESS;
@@ -2192,6 +2337,7 @@ public:
         }
         if (!memory_) return E_OUTOFMEMORY;
         if (vk.vkBindBufferMemory(device_.info.device, buffer_, memory_, offset) != VK_SUCCESS) return E_OUTOFMEMORY;
+        leonida::write_tracker::exclude(import_address, std::size_t(bytes));  // the GPU now has these pages
         mapped_ = address;
         va_ = start;
         if (need_bda && vk.vkGetBufferDeviceAddress) {
@@ -2518,7 +2664,10 @@ public:
     // Buffers only, as on D3D12; textures have no GPU VA (images are reached through descriptors). An acceleration
     // structure reports its real device address (instance descriptors and builds hand it to the driver); other
     // buffers report their console VA into the GPU address arena.
-    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return accel_ ? gpu_va_ : va_; }
+    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override {
+        return accel_ ? gpu_va_ : (va_ ? va_ : title_va_);
+    }
+    void set_title_va(std::uint64_t va) { title_va_ = va; }
 
     //
     // The node masks read back as the one node of a single adapter (0 becomes 1), and the heap flags as the runtime
@@ -2829,6 +2978,10 @@ private:
     leonida::ResourceBinding binding_{};  // a texture's, as registered with the context
     bool host_transfer_ = false;          // created with VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT
     D3D12_GPU_VIRTUAL_ADDRESS va_ = 0;
+    // A texture's console address (set_title_va): where the title has its memory. The console's CPU and GPU share
+    // one address space and the title uses a texture's GetGPUVirtualAddress as a CPU pointer (it clears a 256x256
+    // R32_FLOAT texture through it at boot, FUN_144fd2980). 0 for a PC texture, which has no GPU address.
+    std::uint64_t title_va_ = 0;
     VkDeviceSize arena_offset_ = 0;
     bool in_arena_ = false;
 };
@@ -3522,6 +3675,55 @@ CompilePool& compile_pool() {
     return *pool;
 }
 
+// Bounds the SPIR-V being compiled at once. The driver's memory during a compile grows with the module (RADV took
+// gigabytes over the 4-5 MiB translated modules: RaytracingResolve, the largest FSPX programs), and six of those at
+// once filled the process's memory during boot and sent it into swap. A compile always starts when none is running.
+// LEONIDA_COMPILE_BUDGET_MB sets the budget (default 6 MiB of SPIR-V, 0 for no limit).
+class CompileBudget {
+public:
+    class Hold {
+    public:
+        Hold(CompileBudget& budget, std::size_t bytes) : budget_(budget), bytes_(budget.acquire(bytes)) {}
+        ~Hold() { budget_.release(bytes_); }
+        Hold(const Hold&) = delete;
+        Hold& operator=(const Hold&) = delete;
+
+    private:
+        CompileBudget& budget_;
+        std::size_t bytes_;
+    };
+
+private:
+    std::size_t acquire(std::size_t bytes) {
+        if (!limit_) return 0;
+        std::unique_lock lock(mutex_);
+        freed_.wait(lock, [&] { return in_flight_ == 0 || in_flight_ + bytes <= limit_; });
+        in_flight_ += bytes;
+        return bytes;
+    }
+    void release(std::size_t bytes) {
+        if (!bytes) return;
+        {
+            std::lock_guard lock(mutex_);
+            in_flight_ -= bytes;
+        }
+        freed_.notify_all();
+    }
+
+    std::size_t limit_ = [] {
+        const char* v = std::getenv("LEONIDA_COMPILE_BUDGET_MB");
+        return std::size_t(v ? std::strtoull(v, nullptr, 10) : 6) << 20;
+    }();
+    std::mutex mutex_;
+    std::condition_variable freed_;
+    std::size_t in_flight_ = 0;
+};
+
+CompileBudget& compile_budget() {
+    static CompileBudget* budget = new CompileBudget;
+    return *budget;
+}
+
 class PipelineState final
     : public Child<PipelineState, XboxPipelineStateStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable,
                    ID3D12PipelineState> {
@@ -3534,16 +3736,14 @@ public:
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
         if (registered_) device_.context->remove_pipeline(id());
-        if (pipeline_.deferred) pipeline_.pipeline = pipeline_.deferred->wait();  // the compile uses module_ and layout
+        if (pipeline_.deferred) pipeline_.pipeline = pipeline_.deferred->cancel_or_wait();  // a running compile uses the layout
         if (pipeline_.pipeline) vk.vkDestroyPipeline(dev, pipeline_.pipeline, nullptr);
         if (pipeline_.layout) vk.vkDestroyPipelineLayout(dev, pipeline_.layout, nullptr);
-        if (module_) vk.vkDestroyShaderModule(dev, module_, nullptr);
         if (graphics_.pipeline) vk.vkDestroyPipeline(dev, graphics_.pipeline, nullptr);
         for (const auto& [unbound, built] : variants_) vk.vkDestroyPipeline(dev, built, nullptr);
         for (const auto& [formats, built] : format_variants_)
             if (built) vk.vkDestroyPipeline(dev, built, nullptr);
         if (graphics_.layout) vk.vkDestroyPipelineLayout(dev, graphics_.layout, nullptr);
-        for (VkShaderModule module : modules_) vk.vkDestroyShaderModule(dev, module, nullptr);
         if (code_bytes_) device_.arena_release(code_base_, code_bytes_, DeviceState::arena_shader);
     }
 
@@ -3624,9 +3824,23 @@ public:
                             const D3D12_SHADER_BYTECODE* as = nullptr) {
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
+        // The console's pipeline stream puts the mesh shader where the PC's amplification subobject is: every one
+        // the title passes there declares DXIL program kind 13 (mesh; 14 is amplification) and is in the corpus as
+        // "ms". Taken by what the container says it is, not by the subobject it came in.
+        D3D12_SHADER_BYTECODE mesh_code{}, amp_code{};
+        if (ms) mesh_code = *ms;
+        if (as) amp_code = *as;
+        if (amp_code.pShaderBytecode && amp_code.BytecodeLength && dxil_program_kind(amp_code) == 13 &&
+            (!mesh_code.pShaderBytecode || !mesh_code.BytecodeLength || dxil_program_kind(mesh_code) == 14)) {
+            std::swap(mesh_code, amp_code);
+            log_once("a mesh shader in the stream's amplification subobject is taken as the mesh stage; bytes",
+                     int(mesh_code.BytecodeLength));
+        }
+        ms = mesh_code.pShaderBytecode ? &mesh_code : nullptr;
+        as = amp_code.pShaderBytecode ? &amp_code : nullptr;
         const bool mesh = ms && ms->pShaderBytecode && ms->BytecodeLength;
         if (as && as->pShaderBytecode && as->BytecodeLength) {
-            log_once("amplification shaders are not supported (the game has none); bytes", int(as->BytecodeLength));
+            log_once("amplification shaders are not supported yet; bytes", int(as->BytecodeLength));
             return E_NOTIMPL;
         }
         if (mesh && (desc.VS.BytecodeLength || desc.HS.BytecodeLength || desc.DS.BytecodeLength ||
@@ -3692,6 +3906,7 @@ public:
             const leonida::ShaderEntry* entry = nullptr;
             std::vector<std::uint8_t> fssm;
             std::vector<std::uint32_t> words;
+            bool patched = false;  // words differ from the library's module, so the recipe keeps them
         };
         Stage stages[3] = {mesh ? Stage{"ms", VK_SHADER_STAGE_MESH_BIT_EXT, *ms}
                                 : Stage{"vs", VK_SHADER_STAGE_VERTEX_BIT, desc.VS},
@@ -3804,6 +4019,7 @@ public:
                 std::fprintf(stderr, "[rt] d3d12: %s\n", link_error.c_str());
                 return E_FAIL;
             }
+            vs_stage.patched = ps_stage.patched = true;
         }
         // A stage that declares a storage image or buffer it may write needs a device feature outside compute
         // (src/spirv_stores.h). Without it the pipeline would be created all the same and break
@@ -3833,35 +4049,27 @@ public:
                     depth24_fragment = false;
                 } else {
                     stage.words = std::move(patched);
+                    stage.patched = true;
                 }
             }
-            VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            module_info.codeSize = stage.words.size() * 4;
-            module_info.pCode = stage.words.data();
-            VkShaderModule module = VK_NULL_HANDLE;
-            if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) return E_FAIL;
-            modules_.push_back(module);
+            // The module is made when a pipeline is built from the recipe (build_formats) and destroyed after: a
+            // module kept per pipeline held the driver's copy of its SPIR-V, and the title describes ~25,000 console
+            // pipelines during boot (about 1 MiB of SPIR-V each), which pushed the process into swap.
             VkPipelineShaderStageCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             info.stage = stage.bit;
-            info.module = module;
             info.pName = "main";
             subgroup_size_for(*stage.entry, required_sizes[stage_infos.size()], info);
             stage_infos.push_back(info);
+            recipe_.codes.push_back({stage.entry, stage.patched ? std::move(stage.words) : std::vector<std::uint32_t>{}});
         }
         if (depth24_fragment && !ps_stage.entry) {  // no pixel shader: a built-in one writes the depth
-            const std::vector<std::uint32_t> words = leonida::depth24_depth_only_fragment(depth24_bias);
-            VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            module_info.codeSize = words.size() * 4;
-            module_info.pCode = words.data();
-            VkShaderModule module = VK_NULL_HANDLE;
-            if (words.empty() || vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS)
-                return E_FAIL;
-            modules_.push_back(module);
+            std::vector<std::uint32_t> words = leonida::depth24_depth_only_fragment(depth24_bias);
+            if (words.empty()) return E_FAIL;
             VkPipelineShaderStageCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
             info.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-            info.module = module;
             info.pName = "main";
             stage_infos.push_back(info);
+            recipe_.codes.push_back({nullptr, std::move(words)});
         }
 
         // Input layout -> vertex input, by semantic. A mesh pipeline has none.
@@ -3951,7 +4159,11 @@ public:
             if (r.FillMode != D3D12_FILL_MODE_SOLID ||
                 desc.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) return E_INVALIDARG;
             // Target-independent rasterization is a separate pipeline path; do not silently ignore its count.
-            if (r.ForcedSampleCount) return E_NOTIMPL;
+            if (r.ForcedSampleCount) {
+                log_once("ForcedSampleCount (target-independent rasterization) not supported yet; count",
+                         int(r.ForcedSampleCount));
+                return E_NOTIMPL;
+            }
         }
         VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         raster.polygonMode = r.FillMode == D3D12_FILL_MODE_WIREFRAME ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
@@ -4064,6 +4276,12 @@ public:
             graphics_.color_formats[i] = vulkan_format(desc.RTVFormats[i], false).format;
             if (graphics_.color_formats[i] == VK_FORMAT_UNDEFINED) {
                 log_once("render-target format not supported yet:", desc.RTVFormats[i]);
+                // DEBUG, uncommitted: which pipelines the unsupported target format refuses.
+                static std::atomic<int> named{0};
+                if (named.fetch_add(1, std::memory_order_relaxed) < 40)
+                    std::fprintf(stderr, "[rt] d3d12: RT format %d refused for vs=%s ps=%s (target %u of %u)\n",
+                                 int(desc.RTVFormats[i]), stages[0].entry ? stages[0].entry->name.c_str() : "-",
+                                 stages[2].entry ? stages[2].entry->name.c_str() : "-", i, desc.NumRenderTargets);
                 return E_INVALIDARG;
             }
         }
@@ -4247,16 +4465,18 @@ public:
                 }
             }
         }
-        const std::vector<std::uint32_t> words = library->spirv(*entry);
-        if (words.empty()) {
+        {   // DEBUG, uncommitted: compute pipeline creation progress during boot.
+            static std::atomic<std::uint64_t> created{0};
+            static const ULONGLONG first = GetTickCount64();
+            const std::uint64_t n = created.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n % 250 == 0)
+                std::fprintf(stderr, "[rt] d3d12: %llu compute pipelines created in %.1f s\n",
+                             static_cast<unsigned long long>(n), double(GetTickCount64() - first) / 1000.0);
+        }
+        if (library->spirv_shared(*entry)->empty()) {
             std::fprintf(stderr, "[rt] d3d12: %s.spv is missing or not SPIR-V\n", entry->name.c_str());
             return E_FAIL;
         }
-
-        VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        module_info.codeSize = words.size() * 4;
-        module_info.pCode = words.data();
-        if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module_) != VK_SUCCESS) return E_FAIL;
         const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(leonida::ShaderUserData)};
         VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         layout_info.pushConstantRangeCount = 1;
@@ -4272,7 +4492,7 @@ public:
         VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pipeline_info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        pipeline_info.stage.module = module_;
+        // The module is made by the compile and destroyed after it, as for graphics pipelines (build_formats).
         pipeline_info.stage.pName = "main";
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_size{};
         subgroup_size_for(*entry, required_size, pipeline_info.stage);
@@ -4286,22 +4506,35 @@ public:
             auto deferred = pipeline_.deferred;
             const VkPipelineCache cache = device_.pipeline_cache();
             const auto create = vk.vkCreateComputePipelines;
+            const auto create_module = vk.vkCreateShaderModule;
+            const auto destroy_module = vk.vkDestroyShaderModule;
             const std::string name = entry->name;
             const void* const size_here = &required_size;  // what pipeline_info's stage chains, on this stack
-            compile_pool().post([=]() mutable {
+            deferred->job = [=]() mutable {
                 VkComputePipelineCreateInfo info = pipeline_info;
                 VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size = required_size;
                 size.pNext = nullptr;
                 if (info.stage.pNext == size_here) info.stage.pNext = &size;
                 const ULONGLONG start = GetTickCount64();
                 VkPipeline built = VK_NULL_HANDLE;
-                if (create(dev, cache, 1, &info, nullptr, &built) != VK_SUCCESS) built = VK_NULL_HANDLE;
+                const auto words = library->spirv_shared(*entry);
+                VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                module_info.codeSize = words->size() * 4;
+                module_info.pCode = words->data();
+                if (!words->empty() &&
+                    create_module(dev, &module_info, nullptr, &info.stage.module) == VK_SUCCESS) {
+                    const CompileBudget::Hold hold(compile_budget(), module_info.codeSize);
+                    if (create(dev, cache, 1, &info, nullptr, &built) != VK_SUCCESS) built = VK_NULL_HANDLE;
+                    destroy_module(dev, info.stage.module, nullptr);
+                }
                 const ULONGLONG took = GetTickCount64() - start;
                 if (took > 2000 || !built)
                     std::fprintf(stderr, "[rt] d3d12: compute pipeline %s compiled in %llu ms%s\n", name.c_str(),
                                  static_cast<unsigned long long>(took), built ? "" : " (failed)");
                 deferred->finish(built);
-            });
+            };
+            // A worker compiles it in turn, unless a dispatch that needs it got there first (DeferredCompile::wait).
+            compile_pool().post([deferred] { deferred->run_if_unclaimed(); });
         }
 
         // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
@@ -4322,7 +4555,12 @@ private:
     // What a graphics pipeline is made from, so variants can be built at draw time.
     struct Recipe {
         bool mesh = false;  // no vertex input or input assembly state, and no dynamic topology or strides
-        std::vector<VkPipelineShaderStageCreateInfo> stages;
+        std::vector<VkPipelineShaderStageCreateInfo> stages;  // modules left null, made per build from `codes`
+        struct Code {
+            const leonida::ShaderEntry* entry = nullptr;  // the library's module, unless `words` holds the code
+            std::vector<std::uint32_t> words;             // a patched or built-in stage's own code
+        };
+        std::vector<Code> codes;  // one per stage
         // One per entry of create_graphics's stage table (VS, GS, PS), static_assert there; what `stages` chain.
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_sizes[3]{};
         std::vector<VkVertexInputAttributeDescription> attributes;
@@ -4408,9 +4646,43 @@ private:
             dynamic.pDynamicStates = dynamic_states;
         }
 
+        auto& vk = device_.context->vk;
+        const VkDevice dev = device_.info.device;
+        std::vector<VkPipelineShaderStageCreateInfo> stages = r.stages;
+        std::vector<VkShaderModule> modules;
+        const auto destroy_modules = [&] {
+            for (VkShaderModule module : modules) vk.vkDestroyShaderModule(dev, module, nullptr);
+        };
+        const leonida::ShaderLibrary* library = device_.library();
+        for (std::size_t i = 0; i < stages.size(); ++i) {
+            const Recipe::Code& code = r.codes[i];
+            std::shared_ptr<const std::vector<std::uint32_t>> loaded;
+            const std::vector<std::uint32_t>* words = &code.words;
+            if (code.words.empty()) {
+                if (!library || !code.entry) break;
+                loaded = library->spirv_shared(*code.entry);
+                words = loaded.get();
+            }
+            VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            module_info.codeSize = words->size() * 4;
+            module_info.pCode = words->data();
+            VkShaderModule module = VK_NULL_HANDLE;
+            if (words->empty() || vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) break;
+            modules.push_back(module);
+            stages[i].module = module;
+        }
+        if (modules.size() != stages.size()) {
+            destroy_modules();
+            return VK_NULL_HANDLE;
+        }
+        std::size_t spirv_bytes = 0;
+        for (std::size_t i = 0; i < stages.size(); ++i)
+            spirv_bytes += r.codes[i].words.empty() && r.codes[i].entry ? library->spirv_shared(*r.codes[i].entry)->size() * 4
+                                                                         : r.codes[i].words.size() * 4;
+
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rendering};
-        info.stageCount = std::uint32_t(r.stages.size());
-        info.pStages = r.stages.data();
+        info.stageCount = std::uint32_t(stages.size());
+        info.pStages = stages.data();
         info.pVertexInputState = r.mesh ? nullptr : &vertex_input;  // ignored with a mesh stage; null for clarity
         info.pInputAssemblyState = r.mesh ? nullptr : &r.assembly;
         info.pViewportState = &viewport;
@@ -4421,9 +4693,12 @@ private:
         info.pDynamicState = &dynamic;
         info.layout = graphics_.layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
-        if (device_.context->vk.vkCreateGraphicsPipelines(device_.info.device, device_.pipeline_cache(), 1,
-                                                          &info, nullptr, &pipeline) != VK_SUCCESS)
-            return VK_NULL_HANDLE;
+        {
+            const CompileBudget::Hold hold(compile_budget(), spirv_bytes);
+            if (vk.vkCreateGraphicsPipelines(dev, device_.pipeline_cache(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
+                pipeline = VK_NULL_HANDLE;
+        }
+        destroy_modules();
         return pipeline;
     }
 
@@ -4460,8 +4735,6 @@ private:
     std::mutex variants_mutex_;
     std::map<std::uint32_t, VkPipeline> variants_;
     std::map<std::vector<std::uint32_t>, VkPipeline> format_variants_;
-    VkShaderModule module_ = VK_NULL_HANDLE;
-    std::vector<VkShaderModule> modules_;
     VkDeviceSize code_base_ = 0;
     VkDeviceSize code_bytes_ = 0;
     bool registered_ = false;
@@ -4933,8 +5206,9 @@ bool image_descriptor(const Resource& resource, const TextureView& view, leonida
     // Each stencil view format belongs to its own DXGI family only, as in D3D12: the family is the texture's DXGI
     // format, not the Vulkan format behind it (a D24 texture may be D32_SFLOAT_S8_UINT underneath).
     const bool stencil_format_fits =
-        (view.format == DXGI_FORMAT_X24_TYPELESS_G8_UINT &&
-         (desc.Format == DXGI_FORMAT_R24G8_TYPELESS || desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT)) ||
+        ((view.format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || view.format == kXboxX16G8) &&
+         (desc.Format == DXGI_FORMAT_R24G8_TYPELESS || desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+          desc.Format == kXboxD16S8)) ||
         (view.format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT &&
          (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS || desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT));
     if (stencil && !stencil_format_fits) {
@@ -4992,9 +5266,11 @@ bool image_descriptor(const Resource& resource, const TextureView& view, leonida
             (desc.Format == DXGI_FORMAT_D32_FLOAT &&
              (view.format == DXGI_FORMAT_UNKNOWN || view.format == DXGI_FORMAT_R32_FLOAT)) ||
             (desc.Format == DXGI_FORMAT_R32_TYPELESS && view.format == DXGI_FORMAT_R32_FLOAT) ||
-            (desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT &&
-             (view.format == DXGI_FORMAT_UNKNOWN || view.format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS)) ||
-            (desc.Format == DXGI_FORMAT_R24G8_TYPELESS && view.format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS) ||
+            ((desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || desc.Format == kXboxD16S8) &&
+             (view.format == DXGI_FORMAT_UNKNOWN || view.format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
+              view.format == kXboxR16X8)) ||
+            (desc.Format == DXGI_FORMAT_R24G8_TYPELESS &&
+             (view.format == DXGI_FORMAT_R24_UNORM_X8_TYPELESS || view.format == kXboxR16X8)) ||
             (desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT &&
              (view.format == DXGI_FORMAT_UNKNOWN || view.format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)) ||
             (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS && view.format == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
@@ -5269,6 +5545,7 @@ public:
         // standalone device gta6rt --run uses both come through here (found in review: registering only in
         // create_vulkan_device left the retail path without it).
         rt::d3d12_xs::set_placed_at_va_handler(&create_buffer_at_host_address);
+        rt::d3d12_xs::set_title_va_handler(&set_resource_title_va);
         state_.info = info;
         library_preload_ = std::thread([this] { state_.library(); });
         queue_users_.resize(info.command_queues.size(), 0);
@@ -5737,6 +6014,7 @@ public:
             vk.vkDestroyBuffer(state_.info.device, state_.arena.buffer, nullptr);
             if (state_.arena.memory) vk.vkFreeMemory(state_.info.device, state_.arena.memory, nullptr);
         }
+        state_.stop_cache_saver();
         if (state_.pipeline_cache_handle)
             state_.context->vk.vkDestroyPipelineCache(state_.info.device, state_.pipeline_cache_handle, nullptr);
         state_.context.reset();
@@ -6290,10 +6568,45 @@ public:
             if (vertex.ok) first = vertex.first_sgpr[i];
             layout.parameters.push_back({parsed.sig.params[i].type, first, parsed.sig.params[i].num_values,
                                          compute.ok ? compute.first_sgpr[i] : rt::rootsig::kNoSgpr});
+            std::uint32_t end = 0, reach = 0;
+            for (const rt::rootsig::DescriptorRange& range : parsed.sig.params[i].ranges) {
+                const std::uint32_t start = range.offset_in_table == rt::rootsig::kRangeOffsetAppend
+                                                ? end : range.offset_in_table;
+                const std::uint32_t count = range.num_descriptors == UINT32_MAX
+                                                ? RootArgumentLayout::kUnboundedTableDescriptors
+                                                : range.num_descriptors;
+                end = start + count;
+                reach = std::max(reach, end);
+                if (range.num_descriptors == UINT32_MAX)
+                    log_once("a root signature table has an unbounded range; descriptors copied per submit:",
+                             int(RootArgumentLayout::kUnboundedTableDescriptors));
+            }
+            layout.parameters.back().table_descriptors = reach;
+            static const bool describe = std::getenv("LEONIDA_DIAG_DIR") != nullptr;  // DEBUG, uncommitted
+            if (describe && parsed.sig.params[i].type == rt::rootsig::ParamType::Table) {
+                std::string ranges;
+                for (const rt::rootsig::DescriptorRange& range : parsed.sig.params[i].ranges)
+                    ranges += " {type " + std::to_string(range.range_type) + " n " +
+                              std::to_string(int(range.num_descriptors)) + " reg " +
+                              std::to_string(range.base_shader_register) + " space " +
+                              std::to_string(range.register_space) + " offset " +
+                              std::to_string(int(range.offset_in_table)) + "}";
+                std::fprintf(stderr, "[rt] d3d12: root signature (%zu params) param %zu table, reach %u:%s\n",
+                             parsed.sig.params.size(), i, reach, ranges.c_str());
+            }
         }
         register_static_samplers(parsed.sig);
         auto* signature = new RootSignature(
             std::move(layout), leonida::sha256_hex({static_cast<const std::uint8_t*>(blob), size}));
+        if (std::getenv("LEONIDA_DIAG_DIR")) {  // DEBUG, uncommitted: which object the lines above describe
+            std::string tables;
+            for (std::size_t i = 0; i < signature->layout().parameters.size(); ++i)
+                tables += " p" + std::to_string(i) + ":" +
+                          std::to_string(int(signature->layout().parameters[i].type)) + "/" +
+                          std::to_string(signature->layout().parameters[i].table_descriptors);
+            std::fprintf(stderr, "[rt] d3d12: root signature object %p: params (type/table descriptors)%s\n",
+                         static_cast<void*>(static_cast<ID3D12RootSignature*>(signature)), tables.c_str());
+        }
         signature->attach_device(identity());
         return hand_out(signature, riid, out);
     }
@@ -7301,6 +7614,7 @@ public:
             log_once("OpenExistingHeapFromAddress: importing the host range failed; size in KiB", int(size / 1024));
             return d3d12_trace::result(method, E_OUTOFMEMORY);
         }
+        leonida::write_tracker::exclude(address, std::size_t(size));  // the GPU now has these pages
         D3D12_HEAP_DESC desc{};
         desc.SizeInBytes = size;
         desc.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
@@ -7351,8 +7665,12 @@ public:
                 heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
                 heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
             }
-            return d3d12_trace::result(method, create_committed(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                                D3D12_RESOURCE_STATE_COMMON, 0, nullptr, riid, out));
+            const HRESULT made = create_committed(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, 0,
+                                                  nullptr, riid, out);
+            if (SUCCEEDED(made) && out && *out)
+                if (auto* r = Resource::from<Resource>(static_cast<ID3D12Resource*>(*out)))
+                    r->set_title_va(reinterpret_cast<std::uint64_t>(address));
+            return d3d12_trace::result(method, made);
         }
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_CUSTOM;
@@ -8010,6 +8328,9 @@ public:
             case DXGI_FORMAT_D24_UNORM_S8_UINT:
             case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
             case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+            case kXboxD16S8:
+            case kXboxR16X8:
+            case kXboxX16G8:
             case DXGI_FORMAT_NV12:
             case DXGI_FORMAT_P010:
             case DXGI_FORMAT_P016:
@@ -9003,6 +9324,13 @@ const RootArgumentLayout* root_signature_layout(ID3D12RootSignature* signature) 
     return s ? &s->layout() : nullptr;
 }
 
+std::uint32_t root_table_descriptors(ID3D12RootSignature* signature, unsigned parameter) {
+    const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
+    if (!layout || parameter >= layout->parameters.size()) return 0;
+    const RootArgumentLayout::Parameter& p = layout->parameters[parameter];
+    return p.type == rt::rootsig::ParamType::Table ? p.table_descriptors : 0;
+}
+
 std::uintptr_t compute_pipeline_id(ID3D12PipelineState* pipeline) {
     const PipelineState* p = PipelineState::from<PipelineState>(pipeline);
     return p && p->compute() ? p->id() : 0;
@@ -9048,6 +9376,11 @@ HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const
     auto* d = Device::from<Device>(real ? real : device);
     if (!d) return E_NOTIMPL;
     return d->create_at_host_address(address, desc, riid, out);
+}
+
+// A layer texture's console address (Resource::set_title_va), for device slot 127's committed textures.
+void set_resource_title_va(ID3D12Resource* resource, std::uint64_t va) {
+    if (auto* r = Resource::from<Resource>(resource)) r->set_title_va(va);
 }
 
 bool device_supports_ray_tracing(ID3D12Device* device) {
@@ -9097,6 +9430,9 @@ bool depth_stencil_resolve_supported(DXGI_FORMAT format, ID3D12Resource* dst, UI
     case DXGI_FORMAT_R32_FLOAT: family = DXGI_FORMAT_D32_FLOAT, named_plane = 0; break;
     case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: family = DXGI_FORMAT_D24_UNORM_S8_UINT, named_plane = 0; break;
     case DXGI_FORMAT_X24_TYPELESS_G8_UINT: family = DXGI_FORMAT_D24_UNORM_S8_UINT, named_plane = 1; break;
+    case kXboxR16X8: family = DXGI_FORMAT_D24_UNORM_S8_UINT, named_plane = 0; break;
+    case kXboxX16G8: family = DXGI_FORMAT_D24_UNORM_S8_UINT, named_plane = 1; break;
+    case kXboxD16S8: family = DXGI_FORMAT_D24_UNORM_S8_UINT; break;
     case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: family = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, named_plane = 0; break;
     case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: family = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, named_plane = 1; break;
     default: break;
@@ -9160,9 +9496,37 @@ void set_descriptor_heap_placement(DescriptorHeapPlacement placement) {
     g_heap_placement.store(placement, std::memory_order_release);
 }
 
-void sync_placed_descriptor_heaps() {
+// DEBUG, uncommitted: the title-side bytes of a placed heap at arena VA `va` (what sync_placed_descriptor_heaps copies
+// from), and the heap's arena range; false when no placed heap covers it.
+bool diag_read_placed_title(std::uint64_t va, void* out, std::size_t bytes, std::uint64_t* heap_va, std::uint64_t* heap_bytes,
+                            const void** title) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->arena.mapped) return false;
     std::lock_guard lock(g_placed_heaps_mutex);
-    for (const PlacedHeap& h : g_placed_heaps) std::memcpy(h.arena, h.cpu, h.bytes);
+    for (const PlacedHeap& h : g_placed_heaps) {
+        const std::uint64_t start = std::uint64_t(h.arena - state->arena.mapped);
+        if (va < start || va + bytes > start + h.bytes) continue;
+        std::memcpy(out, h.cpu + (va - start), bytes);
+        *heap_va = start;
+        *heap_bytes = h.bytes;
+        *title = h.cpu;
+        return true;
+    }
+    return false;
+}
+
+void sync_table_descriptors(std::uint64_t table, std::uint32_t count) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->arena.mapped || !table || !count) return;
+    std::lock_guard lock(g_placed_heaps_mutex);
+    for (const PlacedHeap& h : g_placed_heaps) {
+        const std::uint64_t start = std::uint64_t(h.arena - state->arena.mapped);
+        if (table < start || table >= start + h.bytes) continue;
+        const std::uint64_t offset = table - start;
+        const std::size_t bytes = std::size_t(std::min<std::uint64_t>(std::uint64_t(count) * descriptor_size, h.bytes - offset));
+        std::memcpy(h.arena + offset, h.cpu + offset, bytes);
+        return;
+    }
 }
 
 std::uint64_t device_arena_size(ID3D12Device* device) {

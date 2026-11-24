@@ -25,6 +25,8 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <initializer_list>
+#include <algorithm>
 #include <map>
 #include <string>
 #include <system_error>
@@ -137,7 +139,6 @@ void install_title_heap_placement(const rt::Module& module) {
     if (!table[0]) return;
     g_title_xmem_alloc = reinterpret_cast<TitleXMemAlloc>(table[0]);
     rt::d3d12::set_descriptor_heap_placement(&place_descriptor_heap);
-    rt::d3d12_xs::set_before_execute_hook(&rt::d3d12::sync_placed_descriptor_heaps);
     rt::d3d12_xs::set_title_xmem_alloc([](std::size_t size, std::uint64_t attributes) -> void* {
         return g_title_xmem_alloc(size, attributes);
     });
@@ -152,6 +153,63 @@ void install_title_heap_placement(const rt::Module& module) {
 // VIctory's VICTORY_STACKS does). Each thread is unwound while suspended (RtlVirtualUnwind over the registered .pdata
 // tables) into fixed arrays; nothing is printed until it is resumed.
 #include <tlhelp32.h>
+// Unwinds thread `id` while it is suspended into `frames` (at most 32); the frame count.
+static int unwind_thread(DWORD id, std::uint64_t* frames) {
+    int depth = 0;
+    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, id);
+    if (!t) return 0;
+    if (SuspendThread(t) != DWORD(-1)) {
+        CONTEXT c{};
+        c.ContextFlags = CONTEXT_FULL;
+        if (GetThreadContext(t, &c)) {
+            for (int f = 0; f < 32 && c.Rip; ++f) {
+                frames[depth++] = c.Rip;
+                DWORD64 image = 0;
+                PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &image, nullptr);
+                if (!fn) {  // a leaf: the return address is at RSP
+                    c.Rip = *reinterpret_cast<const DWORD64*>(c.Rsp);
+                    c.Rsp += 8;
+                    continue;
+                }
+                void* handler_data = nullptr;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, fn, &c, &handler_data, &establisher, nullptr);
+            }
+        }
+        ResumeThread(t);
+    }
+    CloseHandle(t);
+    return depth;
+}
+
+static bool in_runtime(std::uint64_t r) { return r >= 0x10000000000ull && r < 0x10100000000ull; }
+
+static void print_stack(const char* tag, DWORD id, const std::uint64_t* frames, int depth) {
+    std::fprintf(stderr, "[rt] %s tid %lu:", tag, id);
+    for (int f = 0; f < depth; ++f) {
+        const std::uint64_t r = frames[f];
+        if (r >= 0x140000000ull && r < 0x14b06d000ull) std::fprintf(stderr, " game+%llx", (unsigned long long)(r - 0x140000000ull));
+        else if (in_runtime(r)) std::fprintf(stderr, " rt+%llx", (unsigned long long)(r - 0x10000000000ull));
+        else std::fprintf(stderr, " %llx", (unsigned long long)r);
+    }
+    std::fprintf(stderr, "\n");
+}
+
+static int process_threads(DWORD* ids, int max) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    THREADENTRY32 te{sizeof(te)};
+    const DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    int n = 0;
+    for (BOOL ok = Thread32First(snap, &te); ok && n < max; ok = Thread32Next(snap, &te))
+        if (te.th32OwnerProcessID == pid && te.th32ThreadID != self) ids[n++] = te.th32ThreadID;
+    CloseHandle(snap);
+    return n;
+}
+
+// DEBUG, uncommitted: LEONIDA_STACKS=60,120,180 prints every thread's unwound stack at those seconds after launch (as
+// VIctory's VICTORY_STACKS does). Each thread is unwound while suspended (RtlVirtualUnwind over the registered .pdata
+// tables) into fixed arrays; nothing is printed until it is resumed.
 static DWORD WINAPI debug_stacks(void* list) {
     static DWORD ids[1024];
     static std::uint64_t frames[1024][32];
@@ -164,58 +222,86 @@ static DWORD WINAPI debug_stacks(void* list) {
         at = comma == std::string::npos ? spec.size() : comma + 1;
         const ULONGLONG now = GetTickCount64() - start;
         if (when > now) Sleep(DWORD(when - now));
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap == INVALID_HANDLE_VALUE) continue;
-        THREADENTRY32 te{sizeof(te)};
-        const DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
-        int n = 0;
-        for (BOOL ok = Thread32First(snap, &te); ok && n < 1024; ok = Thread32Next(snap, &te))
-            if (te.th32OwnerProcessID == pid && te.th32ThreadID != self) ids[n++] = te.th32ThreadID;
-        CloseHandle(snap);
-        for (int i = 0; i < n; ++i) {
-            depth[i] = 0;
-            HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, ids[i]);
-            if (!t) continue;
-            if (SuspendThread(t) != DWORD(-1)) {
-                CONTEXT c{};
-                c.ContextFlags = CONTEXT_FULL;
-                if (GetThreadContext(t, &c)) {
-                    for (int f = 0; f < 32 && c.Rip; ++f) {
-                        frames[i][depth[i]++] = c.Rip;
-                        DWORD64 image = 0;
-                        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &image, nullptr);
-                        if (!fn) {  // a leaf: the return address is at RSP
-                            c.Rip = *reinterpret_cast<const DWORD64*>(c.Rsp);
-                            c.Rsp += 8;
-                            continue;
-                        }
-                        void* handler_data = nullptr;
-                        DWORD64 establisher = 0;
-                        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, fn, &c, &handler_data, &establisher, nullptr);
-                    }
-                }
-                ResumeThread(t);
-            }
-            CloseHandle(t);
-        }
+        const int n = process_threads(ids, 1024);
+        for (int i = 0; i < n; ++i) depth[i] = unwind_thread(ids[i], frames[i]);
         std::fprintf(stderr, "[rt] STACKS at %llus: %d threads\n", (unsigned long long)((GetTickCount64() - start) / 1000), n);
-        for (int i = 0; i < n; ++i) {
-            std::fprintf(stderr, "[rt] STACK tid %lu:", ids[i]);
-            for (int f = 0; f < depth[i]; ++f) {
-                const std::uint64_t r = frames[i][f];
-                if (r >= 0x140000000ull && r < 0x14b06d000ull) std::fprintf(stderr, " game+%llx", (unsigned long long)(r - 0x140000000ull));
-                else if (r >= 0x10000000000ull && r < 0x10100000000ull) std::fprintf(stderr, " rt+%llx", (unsigned long long)(r - 0x10000000000ull));
-                else std::fprintf(stderr, " %llx", (unsigned long long)r);
-            }
-            std::fprintf(stderr, "\n");
-        }
+        for (int i = 0; i < n; ++i) print_stack("STACK", ids[i], frames[i], depth[i]);
     }
     return 0;
+}
+
+// DEBUG, uncommitted: LEONIDA_HITCH_MS=N. When no frame has been presented for N ms, the presenting thread's stack and
+// those of the threads inside the runtime are printed (again at 3N), and the gap's length once the frame comes.
+static DWORD WINAPI hitch_watch(void* threshold) {
+    static DWORD ids[1024];
+    static std::uint64_t frames[1024][32];
+    static int depth[1024];
+    const std::int64_t limit = std::int64_t(reinterpret_cast<std::uintptr_t>(threshold)) * 1000000;
+    std::int64_t hitch_last = 0;  // present_x.last_ns of the frame a hitch started after
+    int samples = 0, reports = 0;
+    for (;;) {
+        Sleep(5);
+        const std::int64_t last = leonida::stats::present_x.last_ns.load(std::memory_order_relaxed);
+        if (!last) continue;
+        const std::int64_t now = leonida::stats::now_ns();
+        if (hitch_last && last != hitch_last) {
+            std::fprintf(stderr, "[rt] HITCH end: frame %llu came %.0f ms after the one before\n",
+                         (unsigned long long)leonida::stats::present_x.count.load(), double(last - hitch_last) / 1e6);
+            hitch_last = 0;
+        }
+        if (now - last < limit * (samples ? 3 : 1) || reports >= 400) continue;
+        if (last != hitch_last) {
+            hitch_last = last;
+            samples = 0;
+        }
+        if (samples >= 2) continue;
+        ++samples;
+        ++reports;
+        const DWORD presenter = leonida::stats::present_x_thread.load(std::memory_order_relaxed);
+        const int n = process_threads(ids, 1024);
+        for (int i = 0; i < n; ++i) depth[i] = unwind_thread(ids[i], frames[i]);
+        std::fprintf(stderr, "[rt] HITCH after frame %llu: %.0f ms without a present (sample %d)\n",
+                     (unsigned long long)leonida::stats::present_x.count.load(), double(now - last) / 1e6, samples);
+        for (int i = 0; i < n; ++i) {
+            bool runtime = ids[i] == presenter;
+            for (int f = 0; f < depth[i] && !runtime; ++f) runtime = in_runtime(frames[i][f]);
+            if (runtime) print_stack(ids[i] == presenter ? "HITCH presenter" : "HITCH thread", ids[i], frames[i], depth[i]);
+        }
+    }
+}
+
+// The title's hang watchdog (FUN_142215a60 in 1.0.2.1) writes to address 0 (`mov dword [0], 0; int3`) on either of two
+// checks, which pipeline compiles of many seconds trip here: a thread slot past its time limit (the `je` past that
+// check at RVA 0x2215bd6 becomes a `jmp`), and a main-loop heartbeat unchanged for 30 one-second rounds (the `je` at
+// RVA 0x2215c70 taken when the count runs out becomes two NOPs). Each only when its bytes are as expected; set
+// LEONIDA_HANG_WATCHDOG=1 to keep both.
+static void patch_code(std::uint8_t* base, std::uint32_t rva, std::initializer_list<std::uint8_t> expect,
+                       std::initializer_list<std::uint8_t> with, const char* what) {
+    std::uint8_t* at = base + rva;
+    if (!std::equal(expect.begin(), expect.end(), at)) {
+        std::fprintf(stderr, "[rt] hang watchdog: unexpected bytes at RVA 0x%x, %s left as is\n", rva, what);
+        return;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(at, with.size(), PAGE_EXECUTE_READWRITE, &old)) return;
+    std::copy(with.begin(), with.end(), at);
+    VirtualProtect(at, with.size(), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, with.size());
+    std::fprintf(stderr, "[rt] hang watchdog: %s disabled (LEONIDA_HANG_WATCHDOG=1 keeps it)\n", what);
+}
+
+static void disable_hang_watchdog(std::uint8_t* base) {
+    if (!base || std::getenv("LEONIDA_HANG_WATCHDOG")) return;
+    patch_code(base, 0x2215bd6, {0x74, 0x06}, {0xEB}, "thread time limit");
+    patch_code(base, 0x2215c70, {0x74, 0x04}, {0x66, 0x90}, "main-loop heartbeat");
 }
 
 int wmain(int argc, wchar_t** argv) {
     if (const char* stacks = std::getenv("LEONIDA_STACKS"))
         CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(stacks), 0, nullptr));
+    if (const char* hitch = std::getenv("LEONIDA_HITCH_MS"); hitch && std::atoi(hitch) > 0)
+        CloseHandle(CreateThread(nullptr, 0, hitch_watch, reinterpret_cast<void*>(std::uintptr_t(std::atoi(hitch))), 0,
+                                 nullptr));
     std::filesystem::path image, game_dir, overlay_dir, mods_dir;
     uint32_t archetype_lookup_rva = 0;  // --archetype-lookup RVA[,ARG]: the game's archetype lookup by hash
     int archetype_lookup_arg = 0;
@@ -416,6 +502,7 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("running %s\n", main_module.name.c_str());
         std::fflush(stdout);
         leonida::diag::install_bink_hooks(main_module.base);
+        disable_hang_watchdog(main_module.base);
         const int code = rt::process::run_entry(main_module.base + main_module.entry_rva);
         std::fflush(stdout);
         std::printf("game exited with code %d\n", code);
