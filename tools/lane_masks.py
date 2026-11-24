@@ -60,6 +60,14 @@ def base_op(op):
     return op
 
 
+# Wave32: s106 is VCC itself (rdna2spirv stores both in %vcc), so a write to s106 is a write to VCC.
+_wave32 = False
+
+
+def _key(r):
+    return "vcc" if _wave32 and r == 106 else r
+
+
 def kind(state, a):
     if a["k"] == "special":
         t = a.get("t", "")
@@ -79,7 +87,7 @@ def kind(state, a):
         return None
     if a["k"] == "sgpr":
         n = a.get("n", 1)
-        ks = [state.get(a["r"] + i) for i in range(n)]
+        ks = [state.get(_key(a["r"] + i)) for i in range(n)]
         if None in ks:
             return None
         if n == 2 and any(k in MASK_KINDS for k in ks):
@@ -96,12 +104,12 @@ def put(state, a, k):
     if a["k"] == "sgpr":
         n = a.get("n", 1)
         if k == MASK and n == 2:
-            state[a["r"]] = MASK_LO
-            state[a["r"] + 1] = MASK_HI
+            state[_key(a["r"])] = MASK_LO
+            state[_key(a["r"] + 1)] = MASK_HI
             return
-        regs = [a["r"] + i for i in range(n)]
+        regs = [_key(a["r"] + i) for i in range(n)]
     elif a["k"] == "slist":
-        regs = [r if isinstance(r, int) else "vcc" for r in a["r"]]
+        regs = [_key(r) if isinstance(r, int) else "vcc" for r in a["r"]]
     elif a["k"] == "special" and a.get("t") == "vcc":
         regs = ["vcc"]
     elif a["k"] == "special" and a.get("t") in ("vcc_lo", "vcc_hi"):
@@ -140,6 +148,8 @@ def step(state, ins, wave64=True):
     """Update `state` (register -> MASK | MASK_LO | MASK_HI | EITHER) for one instruction. True if it writes a mask to a VGPR.
 
     `wave64` False: the program runs in 32-lane waves, where a 64-bit s_bfm_b64 result can't be a lane mask."""
+    global _wave32
+    _wave32 = not wave64
     op, a = base_op(ins["op"]), ins["args"]
     if not a or op.startswith(NO_DESTINATION):
         return

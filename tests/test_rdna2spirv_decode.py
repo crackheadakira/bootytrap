@@ -236,7 +236,8 @@ class TestFormatDecoderBoundary(unittest.TestCase):
         comps = self.gen.decode_any_format("%run_fmt", words)
         self.assertEqual(len(comps), 4)
         emitted = "\n".join(self.gen.body[initial_lines:])
-        self.assertIn("OpIEqual %bool %run_fmt", emitted)
+        self.assertIn("OpShiftLeftLogical %uint %run_fmt", emitted)
+        self.assertIn("OpAccessChain %_ptr_Private_uint %fmt_desc_tab", emitted)
         self.assertIn("OpSelect %uint", emitted)
 
     def test_format_decode_call_builds_and_caches_function(self):

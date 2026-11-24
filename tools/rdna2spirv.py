@@ -100,6 +100,7 @@ PC_TAIL_SET, PC_TAIL_BINDING = 1, 0
 F16_HALVES = False
 F16_HALF_TOP = 29
 OPT_SPIRV = False       # --opt: run tools/spirv_opt.py basic-block peephole pass on emitted SPIR-V (#884)
+FMT_LOAD_LOOP = True    # dynamic-format buffer_load_format through format_load_call (False: the unrolled form before)
 
 
 # The heap base as one %ulong, in the entry block of %main: the push constants don't change during the invocation, and
@@ -228,6 +229,25 @@ DPP_MODS = ("quad_perm", "row_", "wave_", "dpp8", "bank_mask", "bound_ctrl", "fi
 MIN_ACTIVE_RUN = 2
 
 
+# In a 32-lane wave VCC is VCC_LO (s106) alone and VCC_HI is s107, an ordinary SGPR (RDNA2 ISA, 3.2): llvm-mc prints
+# both names, and FSPX programs use vcc_hi as data, as a compare's lane mask (v_cmp_*_e64 vcc_hi, then v_cndmask) and
+# in the S# lists of image instructions. Naming it s107 sends every use through the SGPR paths, lane_masks.py's
+# analysis included, and Gen.reg_ptr keeps s106 and s107 the same storage as %vcc and %vcc_hi (s_load_dwordx4
+# s[104:107] then [s104,s105,vcc_lo,vcc_hi] read the words it loaded).
+VCC_LO_SGPR, VCC_HI_SGPR = 106, 107
+
+
+def wave32_vcc_hi_as_sgpr(insns):
+    """Rename every vcc_hi operand of a wave32 program s107, in place."""
+    for ins in insns:
+        for i, x in enumerate(ins["args"]):
+            if x.get("k") == "special" and x.get("t") == "vcc_hi":
+                ins["args"][i] = {"k": "sgpr", "r": VCC_HI_SGPR, "n": 1,
+                                  "neg": x.get("neg", False), "abs": x.get("abs", False)}
+            elif x.get("k") == "slist":
+                x["r"] = [VCC_HI_SGPR if slot == "vcc_hi" else slot for slot in x["r"]]
+
+
 def base_op(op):
     for suf in ("_e32", "_e64", "_sdwa", "_dpp"):
         if op.endswith(suf):
@@ -283,6 +303,7 @@ class Gen:
         self.uses_int_fetch = set()    # typed image_load dims (index into STORE_DIMS): uint/sint sampled aliases
         self.uses_d16_image = False    # a d16 image result is narrowed: needs the normalized / 32-bit-float tables
         self.uses_fmt_size = False    # %fmt_size_tab: byte size of each 7-bit buffer FORMAT code (0 = not in FORMATS)
+        self.uses_fmt_desc = False    # %fmt_desc_tab: decode_any_format's component entries and norm factors
         self.reads_store_views = False  # a coherent image_load reads a storage view (StorageImageReadWithoutFormat)
         self.coherent_images = False    # a glc image_load/image_store: the storage views are decorated Coherent
         self.writes_depth = False
@@ -374,6 +395,7 @@ class Gen:
         self.desc_fn = None   # lines of the descriptor-lookup function, once an instruction needs it
         self.tbuffer_norm_fns: dict[int, list[str]] = {}  # one exact quotient per used magnitude width
         self.fmt_fn = None    # lines of the typed-buffer format-decode function, once a dynamic-format load needs it
+        self.fmt_load_fn = None   # lines of format_load_call's function, once a dynamic-format load needs it
         self.fmt_enc_fn = None    # lines of the format-encode and element-size functions, once a typed store needs them
         self.x_round_fns: dict[str, list[str]] = {}       # emulate_inline: helper functions for x_round pre-barrier setup
         self.x_round_fn_types: dict[int, str] = {}        # emulate_inline: arity -> OpTypeFunction id for x_round_fns
@@ -395,6 +417,11 @@ class Gen:
 
     def emit(self, s):
         self.body.append("         " + s)
+        if not self.wave64 and s.startswith(("OpStore %vcc ", "OpStore %vcc_hi ")):
+            r = VCC_LO_SGPR if s.startswith("OpStore %vcc ") else VCC_HI_SGPR
+            self.sgpr_imm.pop(r, None)
+            if self.desc_cache:
+                self.desc_cache = {k: v for k, v in self.desc_cache.items() if not (k[0] <= r < k[0] + k[1])}
         if s.startswith("OpStore %active "):
             if self.exec_static_true:
                 raise RuntimeError(f"OpStore %active emitted with exec_static_true: {s}")
@@ -416,6 +443,8 @@ class Gen:
         `OpAccessChain` per distinct register in `%entry` (in `assemble()`) instead of
         repeating it at every load/store; direct `Gen()` callers keep inline chains."""
         arr = "%vgpr" if kind == "vgpr" else "%sgpr"
+        if kind == "sgpr" and not self.wave64 and r in (VCC_LO_SGPR, VCC_HI_SGPR):
+            return "%vcc" if r == VCC_LO_SGPR else "%vcc_hi"
         if self.hoist_reg_ptrs:
             key = (kind, r)
             p = self.reg_ptrs.get(key)
@@ -3019,11 +3048,347 @@ class Gen:
                 self.dst({"k": "vgpr", "r": vdata["r"] + out, "n": 1}, self.tou(comp))
                 out += 1
 
-    def decode_any_format(self, fmt, words):
-        """Decode 4 packed dwords by the run-time FORMAT (0 for one outside FORMATS), executing only that format's
-        decode: a binary search over the codes, marked DontFlatten (decoding every format to select one was about
-        770 VALU instructions on every lane). Plain conditional branches, which the test interpreters run too."""
-        return self.decode_format_search(fmt, words, sorted(self.FORMATS))[0]
+    # Kinds of a %fmt_desc_tab entry. Each output component of each FORMAT code has one entry,
+    # offset | width << 7 | kind << 13, with the missing channels repeating the format's own (c mod n).
+    FD_NONE, FD_RAW, FD_SINT, FD_UNORM, FD_SNORM, FD_USCALED, FD_SSCALED, FD_F16, FD_UFLOAT = range(9)
+    FD_KINDS = {"f32": FD_RAW, "u32": FD_RAW, "i32": FD_RAW, "uint": FD_RAW, "sint": FD_SINT, "unorm": FD_UNORM,
+                "snorm": FD_SNORM, "uscaled": FD_USCALED, "sscaled": FD_SSCALED, "f16": FD_F16, "ufloat": FD_UFLOAT}
+    FD_REP = 4 * 128      # where norm_rep's 64-bit factors start in the table: lo, hi for n = 0..16
+
+    @classmethod
+    def fmt_desc_table(cls):
+        """%fmt_desc_tab's words: 4 component entries per FORMAT code (0 outside FORMATS), then norm_bits' repeat
+        factor for each width."""
+        tab = []
+        for code in range(128):
+            if code not in cls.FORMATS:
+                tab += [0] * 4
+                continue
+            _, kind, widths = cls.FORMATS[code]
+            offs = [sum(widths[:i]) for i in range(len(widths))]
+            for c in range(4):
+                i = c % len(widths)
+                tab.append(offs[i] | widths[i] << 7 | cls.FD_KINDS[kind] << 13)
+        for n in range(17):
+            rep = sum(1 << (64 - n * (k + 1)) for k in range(64 // n)) if n else 0
+            tab += [rep & 0xFFFFFFFF, rep >> 32]
+        return tab
+
+    def fd_branch(self, cond, body, defaults):
+        """if (cond) { ids = body() } as a DontFlatten selection: the ids where it ran, `defaults` where it didn't.
+        Starts in the block labelled self.fd_label and leaves the merge block's label there."""
+        yes, end, pre = self.tmp() + "_fy", self.tmp() + "_fe", self.fd_label
+        self.emit(f"OpSelectionMerge {end} DontFlatten")
+        self.emit(f"OpBranchConditional {cond} {yes} {end}")
+        self.emit(f"{yes} = OpLabel")
+        self.fd_label = yes
+        got = body()
+        self.emit(f"OpBranch {end}")
+        self.emit(f"{end} = OpLabel")
+        out = []
+        for g, d in zip(got, defaults):
+            o = self.tmp()
+            self.emit(f"{o} = OpPhi %uint {g} {self.fd_label} {d} {pre}")
+            out.append(o)
+        self.fd_label = end
+        return out
+
+    def norm_bits_dyn(self, m, n):
+        """norm_bits with the width n an id (1..16): the repeat factor comes from %fmt_desc_tab."""
+        ni, i0, i1, p0, p1, lo, hi, lo64, hi64, hs, rep = (self.tmp() for _ in range(11))
+        self.emit(f"{ni} = OpExtInst %uint %glsl UMin {n} {self.cu(16)}")
+        self.emit(f"{i0} = OpIMul %uint {ni} {self.cu(2)}")
+        self.emit(f"{i1} = OpIAdd %uint {i0} {self.cu(self.FD_REP)}")
+        self.emit(f"{p0} = OpAccessChain %_ptr_Private_uint %fmt_desc_tab {i1}")
+        self.emit(f"{lo} = OpLoad %uint {p0}")
+        i2 = self.tmp()
+        self.emit(f"{i2} = OpIAdd %uint {i1} {self.cu(1)}")
+        self.emit(f"{p1} = OpAccessChain %_ptr_Private_uint %fmt_desc_tab {i2}")
+        self.emit(f"{hi} = OpLoad %uint {p1}")
+        self.emit(f"{lo64} = OpUConvert %ulong {lo}")
+        self.emit(f"{hi64} = OpUConvert %ulong {hi}")
+        self.emit(f"{hs} = OpShiftLeftLogical %ulong {hi64} {self.cl(32)}")
+        self.emit(f"{rep} = OpBitwiseOr %ulong {hs} {lo64}")
+        m64, t, h64, hih, pi, p, s, s64, q64, q, s1, s164, r64, rb, e, eb, b0, b1, b2, b3, z, top, sh, one, b4 = \
+            (self.tmp() for _ in range(25))
+        self.emit(f"{m64} = OpUConvert %ulong {m}")
+        self.emit(f"{t} = OpIMul %ulong {m64} {rep}")
+        self.emit(f"{h64} = OpShiftRightLogical %ulong {t} {self.cl(32)}")
+        self.emit(f"{hih} = OpUConvert %uint {h64}")
+        self.emit(f"{pi} = OpExtInst %int %glsl FindUMsb {hih}")
+        self.emit(f"{p} = OpBitcast %uint {pi}")
+        self.emit(f"{s} = OpIAdd %uint {p} {self.cu(9)}")
+        self.emit(f"{s64} = OpUConvert %ulong {s}")
+        self.emit(f"{q64} = OpShiftRightLogical %ulong {t} {s64}")
+        self.emit(f"{q} = OpUConvert %uint {q64}")
+        self.emit(f"{s1} = OpISub %uint {s} {self.cu(1)}")
+        self.emit(f"{s164} = OpUConvert %ulong {s1}")
+        self.emit(f"{r64} = OpShiftRightLogical %ulong {t} {s164}")
+        self.emit(f"{rb} = OpUConvert %uint {r64}")
+        self.emit(f"{e} = OpIAdd %uint {p} {self.cu(95)}")
+        self.emit(f"{eb} = OpShiftLeftLogical %uint {e} {self.cu(23)}")
+        self.emit(f"{b0} = OpISub %uint {q} {self.cu(0x800000)}")
+        self.emit(f"{b1} = OpIAdd %uint {eb} {b0}")
+        self.emit(f"{b2} = OpBitwiseAnd %uint {rb} {self.cu(1)}")
+        self.emit(f"{b3} = OpIAdd %uint {b1} {b2}")
+        self.emit(f"{z} = OpIEqual %bool {m} {self.cu(0)}")
+        self.emit(f"{sh} = OpISub %uint {self.cu(32)} {ni}")
+        self.emit(f"{top} = OpShiftRightLogical %uint {self.cu(0xFFFFFFFF)} {sh}")
+        self.emit(f"{one} = OpIEqual %bool {m} {top}")
+        self.emit(f"{b4} = OpSelect %uint {one} {self.cu(0x3F800000)} {b3}")
+        res = self.tmp()
+        self.emit(f"{res} = OpSelect %uint {z} {self.cu(0)} {b4}")
+        return res
+
+    def ufloat_decode_dyn(self, f, mb):
+        """ufloat_decode_bits with the mantissa width mb an id (5..10): 5 exponent bits above it."""
+        e0, e, mk_sh, mk, m, eb, es, msh, ms, nrm, pi, p, pb0, pb, db, dsh, dm, dmk, dn, mz, dres, isz, r0, inf, r1, r2 = \
+            (self.tmp() for _ in range(26))
+        self.emit(f"{e0} = OpShiftRightLogical %uint {f} {mb}")
+        self.emit(f"{e} = OpBitwiseAnd %uint {e0} {self.cu(31)}")
+        self.emit(f"{mk_sh} = OpISub %uint {self.cu(32)} {mb}")
+        self.emit(f"{mk} = OpShiftRightLogical %uint {self.cu(0xFFFFFFFF)} {mk_sh}")
+        self.emit(f"{m} = OpBitwiseAnd %uint {f} {mk}")
+        self.emit(f"{eb} = OpIAdd %uint {e} {self.cu(112)}")
+        self.emit(f"{es} = OpShiftLeftLogical %uint {eb} {self.cu(23)}")
+        self.emit(f"{msh} = OpISub %uint {self.cu(23)} {mb}")
+        self.emit(f"{ms} = OpShiftLeftLogical %uint {m} {msh}")
+        self.emit(f"{nrm} = OpBitwiseOr %uint {es} {ms}")
+        self.emit(f"{pi} = OpExtInst %int %glsl FindUMsb {m}")
+        self.emit(f"{p} = OpBitcast %uint {pi}")
+        self.emit(f"{pb0} = OpIAdd %uint {p} {self.cu(113)}")
+        self.emit(f"{pb} = OpISub %uint {pb0} {mb}")
+        self.emit(f"{db} = OpShiftLeftLogical %uint {pb} {self.cu(23)}")
+        self.emit(f"{dsh} = OpISub %uint {self.cu(23)} {p}")
+        self.emit(f"{dm} = OpShiftLeftLogical %uint {m} {dsh}")
+        self.emit(f"{dmk} = OpBitwiseAnd %uint {dm} {self.cu(0x7FFFFF)}")
+        self.emit(f"{dn} = OpBitwiseOr %uint {db} {dmk}")
+        self.emit(f"{mz} = OpIEqual %bool {m} {self.cu(0)}")
+        self.emit(f"{dres} = OpSelect %uint {mz} {self.cu(0)} {dn}")
+        self.emit(f"{isz} = OpIEqual %bool {e} {self.cu(0)}")
+        self.emit(f"{r0} = OpSelect %uint {isz} {dres} {nrm}")
+        self.emit(f"{inf} = OpIEqual %bool {e} {self.cu(31)}")
+        self.emit(f"{r1} = OpBitwiseOr %uint {ms} {self.cu(0x7F800000)}")
+        self.emit(f"{r2} = OpSelect %uint {inf} {r1} {r0}")
+        return r2
+
+    def decode_any_format(self, fmt, words, label="%fd_entry"):
+        """Decode 4 packed dwords by the run-time FORMAT (0 for one outside FORMATS), from the block `label`.
+
+        Table-driven: %fmt_desc_tab gives each output component its offset, width and kind, and one decode per kind
+        handles every width, so the code is the same few hundred instructions for all formats. RADV inlines the
+        decode function at each dynamic-format load: the binary search over every format's own decode it replaced
+        (decode_format_search) was about 4,100 instructions a load, 90% of ScreenProbes_ActivateProbes' 3,281 loads
+        and a 100 s compile. The quotient and small-float decodes sit in DontFlatten branches on the (normally wave-
+        uniform) kind, so a lane runs only its format's. Results are the same bits as decode_format's."""
+        self.fd_register()
+        self.fd_label = label
+        base = self.tmp()
+        self.emit(f"{base} = OpShiftLeftLogical %uint {fmt} {self.cu(2)}")
+        out = []
+        for c in range(4):
+            i = self.tmp()
+            self.emit(f"{i} = OpIAdd %uint {base} {self.cu(c)}")
+            out.append(self.fd_component(i, words))
+        return out
+
+    def fd_register(self):
+        """%fmt_desc_tab and %fmt_size_tab are used: register their lengths and words, which are constants, while the
+        constant section can still take them."""
+        self.uses_fmt_desc = self.uses_fmt_size = True
+        desc = self.fmt_desc_table()
+        for v in {128, 0, len(desc), *desc, *(f[0] for f in self.FORMATS.values())}:
+            self.cu(v)
+
+    def format_load_call(self, fmt, d3, bsh, in_b, ncomp, words):
+        """The first `ncomp` results of a dynamic-format buffer_load_format from its 5 loaded dwords (0 where the
+        load was skipped): the window shift to the element's first byte, then for each result its DST_SEL (0 -> 0,
+        1 -> 1.0 or integer 1, 4..7 -> that source component, decoded only if in bounds). One function per module,
+        which RADV inlines at every load: the results are a DontUnroll loop, so a load carries one component's
+        decode, and only as many iterations run as the instruction has results. Same bits as the unrolled form it
+        replaced (decode_any_format for all four components, then the swizzle at the load)."""
+        if self.fmt_load_fn is None:
+            self.fd_register()
+            for v in (0, 1, 2, 3, 4, 5, 8, 31, 32, 0x3F800000):
+                self.cu(v)
+            params = ["%fl_fmt", "%fl_d3", "%fl_bsh", "%fl_inb", "%fl_n"] + [f"%fl_w{i}" for i in range(5)]
+            fmt_p, d3_p, bsh_p, inb_p, n_p = params[:5]
+            wins = params[5:]
+            saved, self.body = self.body, []
+            packed = []
+            for i in range(4):
+                w0s, w1sh0, w1sh, w1s, nz, merged, bw = (self.tmp() for _ in range(7))
+                self.emit(f"{w0s} = OpShiftRightLogical %uint {wins[i]} {bsh_p}")
+                self.emit(f"{w1sh0} = OpISub %uint {self.cu(32)} {bsh_p}")
+                self.emit(f"{w1sh} = OpBitwiseAnd %uint {w1sh0} {self.cu(31)}")
+                self.emit(f"{w1s} = OpShiftLeftLogical %uint {wins[i + 1]} {w1sh}")
+                self.emit(f"{nz} = OpINotEqual %bool {bsh_p} {self.cu(0)}")
+                self.emit(f"{merged} = OpBitwiseOr %uint {w0s} {w1s}")
+                self.emit(f"{bw} = OpSelect %uint {nz} {merged} {wins[i]}")
+                packed.append(bw)
+            grp, bit, fmask = self.tmp(), self.tmp(), self.cu(0)
+            self.emit(f"{grp} = OpShiftRightLogical %uint {fmt_p} {self.cu(5)}")
+            self.emit(f"{bit} = OpBitwiseAnd %uint {fmt_p} {self.cu(31)}")
+            for g_idx, mask_val in enumerate(_FLOAT_FMT_MASKS):
+                eq, nxt = self.tmp(), self.tmp()
+                self.emit(f"{eq} = OpIEqual %bool {grp} {self.cu(g_idx)}")
+                self.emit(f"{nxt} = OpSelect %uint {eq} {self.cu(mask_val)} {fmask}")
+                fmask = nxt
+            fsh, fbit, is_int_fmt, dst1, base, inb = (self.tmp() for _ in range(6))
+            self.emit(f"{fsh} = OpShiftRightLogical %uint {fmask} {bit}")
+            self.emit(f"{fbit} = OpBitwiseAnd %uint {fsh} {self.cu(1)}")
+            self.emit(f"{is_int_fmt} = OpIEqual %bool {fbit} {self.cu(0)}")
+            self.emit(f"{dst1} = OpSelect %uint {is_int_fmt} {self.cu(1)} {self.cu(0x3F800000)}")
+            self.emit(f"{base} = OpShiftLeftLogical %uint {fmt_p} {self.cu(2)}")
+            self.emit(f"{inb} = OpINotEqual %bool {inb_p} {self.cu(0)}")
+            hdr, body, cont, merge = (self.tmp() + s for s in ("_flh", "_flb", "_flc", "_flm"))
+            i, i1, more = self.tmp(), self.tmp(), self.tmp()
+            self.emit(f"OpBranch {hdr}")
+            self.emit(f"{hdr} = OpLabel")
+            self.emit(f"{i} = OpPhi %uint {self.cu(0)} %fl_entry {i1} {cont}")
+            self.emit(f"{more} = OpULessThan %bool {i} {n_p}")
+            self.emit(f"OpLoopMerge {merge} {cont} DontUnroll")
+            self.emit(f"OpBranchConditional {more} {body} {merge}")
+            self.emit(f"{body} = OpLabel")
+            sh3, sel, hi, ci0, ci, idx = (self.tmp() for _ in range(6))
+            self.emit(f"{sh3} = OpIMul %uint {i} {self.cu(3)}")
+            self.emit(f"{sel} = OpBitFieldUExtract %uint {d3_p} {sh3} {self.cu(3)}")
+            self.emit(f"{hi} = OpUGreaterThanEqual %bool {sel} {self.cu(4)}")
+            self.emit(f"{ci0} = OpISub %uint {sel} {self.cu(4)}")
+            self.emit(f"{ci} = OpSelect %uint {hi} {ci0} {self.cu(0)}")
+            self.emit(f"{idx} = OpIAdd %uint {base} {ci}")
+            self.fd_label = body
+            dec = self.fd_component(idx, packed)
+            bounded, one, r0, r, ptr = (self.tmp() for _ in range(5))
+            self.emit(f"{bounded} = OpSelect %uint {inb} {dec} {self.cu(0)}")
+            self.emit(f"{one} = OpIEqual %bool {sel} {self.cu(1)}")
+            self.emit(f"{r0} = OpSelect %uint {hi} {bounded} {self.cu(0)}")
+            self.emit(f"{r} = OpSelect %uint {one} {dst1} {r0}")
+            self.emit(f"{ptr} = OpAccessChain %_ptr_Function_uint %fl_out {i}")
+            self.emit(f"OpStore {ptr} {r}")
+            self.emit(f"OpBranch {cont}")
+            self.emit(f"{cont} = OpLabel")
+            self.emit(f"{i1} = OpIAdd %uint {i} {self.cu(1)}")
+            self.emit(f"OpBranch {hdr}")
+            self.emit(f"{merge} = OpLabel")
+            got = []
+            for c in range(4):
+                pc, x = self.tmp(), self.tmp()
+                self.emit(f"{pc} = OpAccessChain %_ptr_Function_uint %fl_out {self.cu(c)}")
+                self.emit(f"{x} = OpLoad %uint {pc}")
+                got.append(x)
+            res = self.tmp()
+            self.emit(f"{res} = OpCompositeConstruct %v4uint_fmt " + " ".join(got))
+            lines, self.body = self.body, saved
+            self.fmt_load_fn = (["%fmt_load_fn = OpFunction %v4uint_fmt None %fn_fmt_load"] +
+                                [f"{q} = OpFunctionParameter %uint" for q in params] +
+                                ["%fl_entry = OpLabel", "%fl_out = OpVariable %_ptr_Function_fl_arr Function"] +
+                                [f"%fl_z{c} = OpAccessChain %_ptr_Function_uint %fl_out {self.cu(c)}" for c in range(4)] +
+                                [f"         OpStore %fl_z{c} {self.cu(0)}" for c in range(4)] +
+                                lines + [f"         OpReturnValue {res}", "OpFunctionEnd"])
+        inb_u, r = self.tmp(), self.tmp()
+        self.emit(f"{inb_u} = OpSelect %uint {in_b} {self.cu(1)} {self.cu(0)}")
+        self.emit(f"{r} = OpFunctionCall %v4uint_fmt %fmt_load_fn {fmt} {d3} {bsh} {inb_u} {self.cu(ncomp)} " +
+                  " ".join(words[:5]))
+        comps = []
+        for c in range(ncomp):
+            x = self.tmp()
+            self.emit(f"{x} = OpCompositeExtract %uint {r} {c}")
+            comps.append(x)
+        return comps
+
+    def fd_component(self, i, words):
+        """One component of decode_any_format: entry `i` of %fmt_desc_tab (FORMAT * 4 + component) decoded from the 4
+        packed words, starting in the block labelled self.fd_label and leaving the label of the block it ends in."""
+        p, d, off, w0, w, kind, wi, sh = (self.tmp() for _ in range(8))
+        self.emit(f"{p} = OpAccessChain %_ptr_Private_uint %fmt_desc_tab {i}")
+        self.emit(f"{d} = OpLoad %uint {p}")
+        self.emit(f"{off} = OpBitwiseAnd %uint {d} {self.cu(127)}")
+        self.emit(f"{w0} = OpShiftRightLogical %uint {d} {self.cu(7)}")
+        self.emit(f"{w} = OpBitwiseAnd %uint {w0} {self.cu(63)}")
+        self.emit(f"{kind} = OpShiftRightLogical %uint {d} {self.cu(13)}")
+        self.emit(f"{wi} = OpShiftRightLogical %uint {off} {self.cu(5)}")
+        self.emit(f"{sh} = OpBitwiseAnd %uint {off} {self.cu(31)}")
+        word = words[3]
+        for k in (2, 1, 0):
+            eq, s = self.tmp(), self.tmp()
+            self.emit(f"{eq} = OpIEqual %bool {wi} {self.cu(k)}")
+            self.emit(f"{s} = OpSelect %uint {eq} {words[k]} {word}")
+            word = s
+        # The field, zero- and sign-extended (an entry of kind NONE has width 0: shifts stay below 32).
+        t, wc, msh, mask, x, lsh, xl, xi, si, s_u = (self.tmp() for _ in range(10))
+        self.emit(f"{t} = OpShiftRightLogical %uint {word} {sh}")
+        self.emit(f"{wc} = OpExtInst %uint %glsl UMax {w} {self.cu(1)}")
+        self.emit(f"{msh} = OpISub %uint {self.cu(32)} {wc}")
+        self.emit(f"{mask} = OpShiftRightLogical %uint {self.cu(0xFFFFFFFF)} {msh}")
+        self.emit(f"{x} = OpBitwiseAnd %uint {t} {mask}")
+        self.emit(f"{lsh} = OpShiftLeftLogical %uint {x} {msh}")
+        self.emit(f"{xi} = OpBitcast %int {lsh}")
+        self.emit(f"{si} = OpShiftRightArithmetic %int {xi} {msh}")
+        self.emit(f"{s_u} = OpBitcast %uint {si}")
+        is_ = {}
+        for name, k in (("raw", self.FD_RAW), ("sint", self.FD_SINT), ("unorm", self.FD_UNORM),
+                        ("snorm", self.FD_SNORM), ("uscaled", self.FD_USCALED), ("sscaled", self.FD_SSCALED),
+                        ("f16", self.FD_F16), ("ufloat", self.FD_UFLOAT)):
+            b = self.tmp()
+            self.emit(f"{b} = OpIEqual %bool {kind} {self.cu(k)}")
+            is_[name] = b
+        uf, sf, ufu, sfu = (self.tmp() for _ in range(4))
+        self.emit(f"{uf} = OpConvertUToF %float {x}")
+        self.emit(f"{sf} = OpConvertSToF %float {si}")
+        self.emit(f"{ufu} = OpBitcast %uint {uf}")
+        self.emit(f"{sfu} = OpBitcast %uint {sf}")
+        # UNORM: x / (2^w - 1). SNORM: |s| / (2^(w-1) - 1) with the sign, the most negative code -1.0.
+        is_norm = self.tmp()
+        self.emit(f"{is_norm} = OpLogicalOr %bool {is_['unorm']} {is_['snorm']}")
+
+        def norm():
+            neg, ab, au, wm1, mag_in, n, q, sg, sel, lim, lo, sres, r = (self.tmp() for _ in range(13))
+            self.emit(f"{neg} = OpSLessThan %bool {si} {self.as_int(self.cu(0))}")
+            self.emit(f"{ab} = OpExtInst %int %glsl SAbs {si}")
+            self.emit(f"{au} = OpBitcast %uint {ab}")
+            self.emit(f"{wm1} = OpISub %uint {w} {self.cu(1)}")
+            self.emit(f"{mag_in} = OpSelect %uint {is_['snorm']} {au} {x}")
+            self.emit(f"{n} = OpSelect %uint {is_['snorm']} {wm1} {w}")
+            q = self.norm_bits_dyn(mag_in, n)
+            self.emit(f"{sg} = OpBitwiseOr %uint {q} {self.cu(0x80000000)}")
+            self.emit(f"{sel} = OpSelect %uint {neg} {sg} {q}")
+            self.emit(f"{lim} = OpShiftLeftLogical %uint {self.cu(1)} {wm1}")
+            self.emit(f"{lo} = OpULessThan %bool {au} {lim}")
+            self.emit(f"{sres} = OpSelect %uint {lo} {sel} {self.cu(0xBF800000)}")
+            self.emit(f"{r} = OpSelect %uint {is_['snorm']} {sres} {q}")
+            return [r]
+
+        nres, = self.fd_branch(is_norm, norm, [self.cu(0)])
+        # F16: sign, then 5 exponent and 10 mantissa bits; UFLOAT: no sign, 5 exponent bits over w - 5.
+        is_flt = self.tmp()
+        self.emit(f"{is_flt} = OpLogicalOr %bool {is_['f16']} {is_['ufloat']}")
+
+        def small_float():
+            mag, wm5, mb, sgn, sgs, sign, r = (self.tmp() for _ in range(7))
+            self.emit(f"{mag} = OpBitwiseAnd %uint {x} {self.cu(0x7FFF)}")
+            self.emit(f"{wm5} = OpISub %uint {w} {self.cu(5)}")
+            self.emit(f"{mb} = OpSelect %uint {is_['ufloat']} {wm5} {self.cu(10)}")
+            fbits = self.tmp()
+            self.emit(f"{fbits} = OpSelect %uint {is_['ufloat']} {x} {mag}")
+            v = self.ufloat_decode_dyn(fbits, mb)
+            self.emit(f"{sgn} = OpBitwiseAnd %uint {x} {self.cu(0x8000)}")
+            self.emit(f"{sgs} = OpShiftLeftLogical %uint {sgn} {self.cu(16)}")
+            self.emit(f"{sign} = OpSelect %uint {is_['f16']} {sgs} {self.cu(0)}")
+            self.emit(f"{r} = OpBitwiseOr %uint {v} {sign}")
+            return [r]
+
+        fres, = self.fd_branch(is_flt, small_float, [self.cu(0)])
+        r = self.cu(0)
+        for name, v in (("raw", x), ("sint", s_u), ("uscaled", ufu), ("sscaled", sfu)):
+            s = self.tmp()
+            self.emit(f"{s} = OpSelect %uint {is_[name]} {v} {r}")
+            r = s
+        s1, s2 = self.tmp(), self.tmp()
+        self.emit(f"{s1} = OpSelect %uint {is_norm} {nres} {r}")
+        self.emit(f"{s2} = OpSelect %uint {is_flt} {fres} {s1}")
+        return s2
+
 
     def decode_format_search(self, fmt, words, codes):
         """decode_any_format over the sorted ``codes`` -> (4 ids, the label of the block that defines them, or None
@@ -3172,6 +3537,10 @@ class Gen:
             v = self.tmp()
             self.emit(f"{v} = OpPhi %uint {v_do} {lbl_do} {self.cu(0)} {pre_label}")
             words.append(v)
+        if fixed_fmt is None and not d16 and FMT_LOAD_LOOP:
+            for c, x in enumerate(self.format_load_call(fmt, d3, bsh, in_b, ncomp, words)):
+                self.dst({"k": "vgpr", "r": vd["r"] + c, "n": 1}, x)
+            return
         # Shift the whole window so dword 0 starts at the element. (32 - bsh) & 31
         # keeps the left shift below 32 when bsh is 0; that result is discarded.
         packed = []
@@ -14274,6 +14643,7 @@ def assemble(gen):
          [("%gs_out_pos" if sv == 1 else f"%gs_out{r}") for r, sv in gen.gs["out"]]) if gsx else []) +         (["%fmt_uint_mask", "%fmt_sint_mask"] if gen.uses_store_views or gen.uses_int_fetch else []) + \
          (["%fmt_norm_mask", "%fmt_f32_mask"] if gen.uses_d16_image else []) + \
         (["%fmt_size_tab"] if gen.uses_fmt_size else []) + \
+        (["%fmt_desc_tab"] if gen.uses_fmt_desc else []) + \
         [f"%stv{c}_{d}" for d in sorted(gen.uses_store_views) for c in range(3)] + \
         [f"%itx{c}_{d}" for d in sorted(gen.uses_int_fetch) for c in (1, 2)]
     psb = gen.uses_psb
@@ -14586,8 +14956,12 @@ def assemble(gen):
         types.append("%fn_desc_lookup = OpTypeFunction %uint " + " ".join(["%uint"] * 8))
     if gen.tbuffer_norm_fns or gen.fmt_enc_fn:
         types.append("%fn_tbuffer_norm = OpTypeFunction %uint %uint")      # also the element-size function's type
-    if gen.fmt_fn or gen.fmt_enc_fn:
+    if gen.fmt_fn or gen.fmt_enc_fn or gen.fmt_load_fn:
         types.append("%v4uint_fmt = OpTypeVector %uint 4")      # dedupe_types merges it with any other uvec4
+    if gen.fmt_load_fn:
+        types.append("%fn_fmt_load = OpTypeFunction %v4uint_fmt " + " ".join(["%uint"] * 10))
+        types.append(f"%fl_arr = OpTypeArray %uint {gen.cu(4)}")
+        types.append("%_ptr_Function_fl_arr = OpTypePointer Function %fl_arr")
     if gen.fmt_fn:
         types.append("%fn_fmt_decode = OpTypeFunction %v4uint_fmt " + " ".join(["%uint"] * 5))
     if gen.fmt_enc_fn:
@@ -14639,6 +15013,12 @@ def assemble(gen):
             types += ["%_ptr_Private_uint = OpTypePointer Private %uint"]
         types += ["%fmt_size_init = OpConstantComposite %fmt_size_arr " + " ".join(gen.cu(v) for v in sizes)]
         gvars += ["%fmt_size_tab = OpVariable %_ptr_Private_fmt_size Private %fmt_size_init"]
+        if gen.uses_fmt_desc:
+            desc = Gen.fmt_desc_table()
+            types += [f"%fmt_desc_arr = OpTypeArray %uint {gen.cu(len(desc))}",
+                      "%_ptr_Private_fmt_desc = OpTypePointer Private %fmt_desc_arr",
+                      "%fmt_desc_init = OpConstantComposite %fmt_desc_arr " + " ".join(gen.cu(v) for v in desc)]
+            gvars += ["%fmt_desc_tab = OpVariable %_ptr_Private_fmt_desc Private %fmt_desc_init"]
     if gen.uses_store_views or gen.uses_int_fetch or gen.uses_d16_image:
         u, si = Gen.int_format_masks()
         types += ["%v4uint_st = OpTypeVector %uint 4", "%v4int_st = OpTypeVector %int 4",
@@ -14962,7 +15342,7 @@ def assemble(gen):
         fn.append(f"{p} = OpAccessChain %_ptr_Function_uint {arr} {gen.cu(r)}")
     # Spill pointers last: a spilled value's type may be declared anywhere above.
     types += [f"{ptr} = OpTypePointer Function {t}" for t, ptr in gen.x_ptr_types.items()]
-    helpers = (gen.desc_fn or []) + (gen.fmt_fn or []) + (gen.fmt_enc_fn or [])
+    helpers = (gen.desc_fn or []) + (gen.fmt_fn or []) + (gen.fmt_enc_fn or []) + (gen.fmt_load_fn or [])
     for function in gen.tbuffer_norm_fns.values():
         helpers.extend(function)
     for function in gen.x_round_fns.values():
@@ -16199,6 +16579,8 @@ def translate(path):
         g.wave64 = fspx_ws == 64
     else:
         g.wave64 = code_w64 or stage == "ms"   # NGG mesh shaders here are wave64 (thread = wave id * 64 + lane)
+    if not g.wave64:
+        wave32_vcc_hi_as_sgpr(insns)
     if stage == "gs":
         ins_by_reg = {}
         for reg, mask, sv, ctype in input_signature(path, info["name"]):

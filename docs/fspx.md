@@ -6,6 +6,11 @@ The package's FSR upscaler, `amd_fidelityfx_upscaler_xbox.dll`, carries 29 compu
 `XBCH`/`FSSM` format of the game's own shaders ([design.md](design.md)), but it holds the same kind of program, and
 `tools/fspx_unpack.py` lays it out so `tools/rdna2spirv.py` translates it like a game compute shader.
 
+The title passes far more of them itself: `shaders.rpf` ends with a native program store, 2,693 compute programs
+(2,684 distinct payloads) that the title hands to device slot 67 by the same four parts. `tools/fspx_rpf_extract.py`
+extracts them as bare FSPX payloads; its docstring describes the store's layout. Matched against the title's own
+store, walked in memory on 1.0.2.1, every payload was identical.
+
 Everything below was measured on the 1.0.2.1 package's DLL (SHA-256 `faff02f2…a75fa`). "Read from the DLL" means
 Ghidra 12.2 output (through REA) for the named function; "measured" means checked on all 29 programs unless a count is
 given; anything else is marked as inferred.
@@ -165,8 +170,9 @@ program whose kind 0 is too short for word 4 keeps the code heuristic.
 
 ## Build and run-time lookup
 
-**Build.** `make_game.py`'s `shaders` stage, after the game's own shaders, runs `tools/fspx_unpack.py --disasm` on
-the package's `amd_fidelityfx_upscaler_xbox.dll` into `<work>/shaders/fspx/` and `tools/rdna2spirv.py` on that
+**Build.** `make_game.py`'s `shaders` stage, after the game's own shaders, runs `tools/fspx_rpf_extract.py` on
+`shaders.rpf` into `<work>/shaders/fspx-rpf/` and `tools/fspx_unpack.py --disasm` on the package's
+`amd_fidelityfx_upscaler_xbox.dll` and those payloads into `<work>/shaders/fspx/` and `tools/rdna2spirv.py` on that
 disassembly into `<work>/shaders/spirv/fspx/`, with the same `--wave64-emulate` and fallback flags. Each index entry
 of a program without an FSSM blob gets two keys (`tools/shader_meta.py`):
 
