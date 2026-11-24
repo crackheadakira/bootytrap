@@ -41,6 +41,10 @@ pub struct Operand {
     pub abs: Option<bool>,
     pub sext: Option<bool>,
     pub f64_literal: Option<bool>,
+    /// Set by the translator: SDWA source select, SDWA destination (sel, unused), a value already in SSA form.
+    pub sdwa_sel: Option<String>,
+    pub sdwa_dst: Option<(String, String)>,
+    pub ssa: Option<String>,
 }
 
 impl Operand {
