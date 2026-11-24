@@ -5,6 +5,7 @@
 
 pub mod assemble;
 mod insn;
+pub mod ops;
 pub mod setup;
 pub mod translate;
 
@@ -261,6 +262,9 @@ pub struct Gen {
     pub block_label: String,
     pub build_meta: Json,
     pub nesting: Option<usize>,
+    pub cur_insn: Option<Insn>,
+    pub scan: (u64, usize, Vec<String>),
+    pub body_gen: u64,
     pub v_interp_copy: HashMap<i64, (i64, i64)>,
     pub control_flow: String,
 }
@@ -387,6 +391,9 @@ impl Gen {
             block_label: "%entry".into(),
             build_meta: Json::Map(vec![]),
             nesting: None,
+            cur_insn: None,
+            scan: (0, 0, Vec::new()),
+            body_gen: 0,
             v_interp_copy: HashMap::new(),
             control_flow: String::new(),
         }
@@ -650,6 +657,7 @@ impl Gen {
     /// `insn(ins)`: per-instruction state, then DPP, SDWA or the plain translation.
     pub fn insn(&mut self, ins: &Insn, at: At) -> R<()> {
         self.cur_ins = Some(at);
+        self.cur_insn = Some(ins.clone());
         self.cur_masks = self.lane_masks.get(&at).cloned().unwrap_or_default();
         self.write_all_lanes = self.mask_writes.contains(&at);
         self.cur_uniform_readlane = self.has_w64g && self.w64_uniform_readlane.contains(&at);
