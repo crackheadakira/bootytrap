@@ -47,6 +47,8 @@
 #include <functional>
 #include <mutex>
 #include <cstdio>
+#include <chrono>
+#include <atomic>
 #include <string>
 #include <condition_variable>
 #include <limits>
@@ -790,10 +792,41 @@ struct DeferredCompile {
         return pipeline;
     }
     VkPipeline wait() {
-        run_if_unclaimed();
-        std::unique_lock lock(mutex);
-        ready.wait(lock, [&] { return done; });
-        return pipeline;
+        // DEBUG, uncommitted: how long replay waits for compiles (logged every 2 s while waits happen).
+        struct WaitStats {
+            std::atomic<std::uint64_t> waits{0}, waited_ns{0}, inline_runs{0}, inline_ns{0};
+            std::atomic<std::int64_t> last_report{0};
+        };
+        static WaitStats stats;
+        {
+            std::lock_guard lock(mutex);
+            if (done) return pipeline;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        const bool ran = run_if_unclaimed();
+        const auto after_run = std::chrono::steady_clock::now();
+        VkPipeline result;
+        {
+            std::unique_lock lock(mutex);
+            ready.wait(lock, [&] { return done; });
+            result = pipeline;
+        }
+        const auto end = std::chrono::steady_clock::now();
+        const auto ns = [](auto d) { return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()); };
+        ++stats.waits;
+        stats.waited_ns += ns(end - start);
+        if (ran) {
+            ++stats.inline_runs;
+            stats.inline_ns += ns(after_run - start);
+        }
+        const std::int64_t now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(end.time_since_epoch()).count();
+        std::int64_t last = stats.last_report.load();
+        if (now_ms - last >= 2000 && stats.last_report.compare_exchange_strong(last, now_ms))
+            std::fprintf(stderr, "[rt] compile waits: %llu waits, %.0f ms waited; %llu compiled inline, %.0f ms\n",
+                         (unsigned long long)stats.waits.load(), double(stats.waited_ns.load()) / 1e6,
+                         (unsigned long long)stats.inline_runs.load(), double(stats.inline_ns.load()) / 1e6);
+        return result;
     }
     void finish(VkPipeline result) {
         {
@@ -857,6 +890,17 @@ enum class HostReadStatus { ok, absent, not_cpu_written };
 inline std::string& unresolved_what() {
     thread_local std::string what;
     return what;
+}
+
+// The command a list's preparation was at on this thread (index in the list, Command variant index), for the error
+// message of any failure: an unsupported command does not say which it was otherwise.
+struct ReplayPosition {
+    std::size_t command = 0;
+    std::size_t kind = 0;
+};
+inline ReplayPosition& replay_position() {
+    thread_local ReplayPosition position;
+    return position;
 }
 
 enum class ReplayResult {
@@ -934,6 +978,10 @@ struct ReplayFunctions {
     // cut to what the buffer holds from there: vertex and index views use what fits, WriteBufferImmediate needs all
     // of it.
     std::function<bool(std::uint64_t va, std::uint64_t& size, VkBuffer&, VkDeviceSize&)> buffer_at;
+    // The GPU address arena (set_arena): what buffer_at answers for a console VA no buffer holds, as shaders read
+    // every VA there (heap_base + VA) and title memory the GPU reads is mirrored into it at its own VA.
+    VkBuffer arena_buffer = VK_NULL_HANDLE;
+    VkDeviceSize arena_size = 0;
     // Host bytes for a whole console VA range; `not_cpu_written` when it names GPU-writable memory. For small
     // CPU-written inputs, such as the pointer list of an ARRAY_OF_POINTERS TLAS build.
     std::function<HostReadStatus(std::uint64_t va, std::uint64_t bytes, const std::uint8_t*&)> host_at;
@@ -2682,6 +2730,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
         auto& p = out.commands[i];
+        replay_position() = {i, command.index()};
         const auto bind = [&](ResourceId id) {
             const ResourceBinding* binding = resolve(id);
             if (binding) p.binding = *binding;

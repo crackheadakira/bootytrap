@@ -816,7 +816,10 @@ struct DeviceState {
         VkDeviceSize size = 0;
         std::uint32_t memory_type = 0;
         std::mutex mutex;
-        std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> size
+        std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> size, inside `runtime` only
+        // The layer's own ranges (reserve_runtime_blocks): process address space reserved so the title's allocator
+        // never maps there. Every other arena offset is a title VA, which mirrors the title's memory at that address.
+        std::vector<std::pair<VkDeviceSize, VkDeviceSize>> runtime;  // offset, size
 
         // The high-water mark (D3D-55, open question 5): the arena's size is a guess until a run measures it.
         // `peak_end` is the highest end offset ever handed out, the size the arena must have; `peak_in_use` is the
@@ -853,22 +856,53 @@ struct DeviceState {
     enum ArenaUse { arena_buffer, arena_descriptor_heap, arena_shader, arena_heap };
     static constexpr const char* kArenaUseNames[4] = {"buffer", "descriptor heap", "shader", "heap"};
 
-    // Takes exactly [start, start + bytes) out of the free list, for a range whose VA the title chose (a title-placed
-    // buffer mirrored in the arena). False unless one free block holds the whole range.
+    bool in_runtime_block(VkDeviceSize start, VkDeviceSize bytes) const {
+        for (const auto& [offset, size] : arena.runtime)
+            if (start < offset + size && start + bytes > offset) return true;
+        return false;
+    }
+
+    // A range whose VA the title chose (a title-placed buffer or title page mirrored in the arena): it is the title's
+    // wherever it lies outside the layer's own blocks, which the title's allocator can never hand out. False inside
+    // one (not title memory), or outside the arena.
     bool arena_reserve(VkDeviceSize start, VkDeviceSize bytes) {
         if (!bytes || start > arena.size || bytes > arena.size - start) return false;
         std::lock_guard lock(arena.mutex);
-        auto it = arena.free.upper_bound(start);
-        if (it == arena.free.begin()) return false;
-        --it;
-        const VkDeviceSize block = it->first, end = it->first + it->second;
-        if (start < block || start + bytes > end) return false;
-        arena.free.erase(it);
-        if (start > block) arena.free[block] = start - block;
-        if (start + bytes < end) arena.free[start + bytes] = end - (start + bytes);
-        arena.in_use += bytes;
+        if (in_runtime_block(start, bytes)) return false;
         arena.peak_end = std::max(arena.peak_end, start + bytes);
         return true;
+    }
+
+    // The layer's arena ranges come from process address space it reserves, so no title VA ever lands on them (a
+    // runtime range at a title VA hid the title's bytes there: the UI's vertex and index buffers read the layer's
+    // shader code and drew as giant flat shapes). Free regions inside the arena, highest first, up to `want` bytes.
+    void reserve_runtime_blocks(VkDeviceSize want) {
+        constexpr VkDeviceSize kGranule = 64 * 1024;
+        VkDeviceSize got = 0;
+        std::vector<std::pair<VkDeviceSize, VkDeviceSize>> free_regions;
+        for (VkDeviceSize at = kArenaReserved; at < arena.size;) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
+            const VkDeviceSize base = reinterpret_cast<VkDeviceSize>(mbi.BaseAddress);
+            const VkDeviceSize end = std::min<VkDeviceSize>(base + mbi.RegionSize, arena.size);
+            if (mbi.State == MEM_FREE) {
+                const VkDeviceSize b = (std::max(base, at) + kGranule - 1) / kGranule * kGranule;
+                const VkDeviceSize e = end / kGranule * kGranule;
+                if (e > b && e - b >= (1u << 20)) free_regions.push_back({b, e - b});
+            }
+            if (end <= at) break;
+            at = end;
+        }
+        for (auto it = free_regions.rbegin(); it != free_regions.rend() && got < want; ++it) {
+            const VkDeviceSize size = std::min(it->second, want - got);
+            const VkDeviceSize offset = it->first + it->second - size;  // the top of the region
+            if (!VirtualAlloc(reinterpret_cast<void*>(offset), size, MEM_RESERVE, PAGE_NOACCESS)) continue;
+            arena.runtime.push_back({offset, size});
+            arena.free[offset] = size;
+            got += size;
+        }
+        std::fprintf(stderr, "[rt] d3d12: GPU address arena: %llu MiB of process address space reserved for the layer's "
+                     "own ranges in %zu block(s)\n", (unsigned long long)(got >> 20), arena.runtime.size());
     }
 
     // A zero-size range is refused: it would share its offset with the next range, and its release would collide
@@ -928,6 +962,7 @@ struct DeviceState {
     void arena_release(VkDeviceSize offset, VkDeviceSize bytes, ArenaUse use) {
         if (!bytes) return;
         std::lock_guard lock(arena.mutex);
+        if (!in_runtime_block(offset, bytes)) return;  // a title range (arena_reserve): never layer space
         arena.in_use -= bytes;
         arena.use_in_use[use] -= bytes;
         auto it = arena.free.emplace(offset, bytes).first;
@@ -1715,7 +1750,8 @@ void sync_table_buffers(std::uint64_t table, unsigned count) {
         if (!d[0] || (d[3] >> 30) != 0 || !d[2]) continue;  // empty, or not a buffer V#
         const std::uint64_t base = d[0] | std::uint64_t(d[1] & 0xffff) << 32;
         const std::uint64_t stride = (d[1] >> 16) & 0x3fff;
-        const std::uint64_t bytes = stride ? stride * d[2] : d[2];
+        const bool raw = ((d[3] >> 28) & 3) == 3;  // OOB_SELECT raw: NUM_RECORDS is bytes, whatever the stride
+        const std::uint64_t bytes = stride && !raw ? stride * d[2] : d[2];
         sync_title_mirror(base, std::min<std::uint64_t>(bytes, 4u << 20));
     }
 }
@@ -2705,6 +2741,20 @@ public:
     // no pointer to give (its layout is the driver's), so D3D12 only lets it be mapped with a null pointer, before
     // WriteToSubresource/ReadFromSubresource.
     HRESULT STDMETHODCALLTYPE Map(UINT subresource, const D3D12_RANGE* read, void** data) override {
+        // A console texture is CPU-mappable: Map gives its memory, which the title then writes in its own layout (the
+        // retail texture uploader, FUN_145121690, maps subresource 0 and adds the subresource offsets it computes).
+        // A texture made at a title address has that memory (title_va_), which refresh_title_textures uploads when
+        // the title writes it. Refused, the uploader fell back to a CPU image its format table could not size
+        // (format 0x0a, an RGBA32F ramp) and the generator wrote 4 KiB into a 0-byte block: the heap corruption
+        // behind the asserts at game+0x187fb and the 1.0f vtables at game+0x13360a3.
+        if (image_ && data && title_va_) {
+            if (subresource == 0) {
+                *data = reinterpret_cast<void*>(title_va_);
+                return S_OK;
+            }
+            log_once("Map of a title-backed texture's subresource other than 0 (not done yet); subresource",
+                     int(subresource));
+        }
         if (image_) {
             VkImageSubresourceRange range{};
             return !data && cpu_visible() && subresource != leonida::all_subresources &&
@@ -3636,11 +3686,17 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
     return S_OK;
 }
 
-// The threads that compile pipelines in the background (PipelineState::create_compute): half the cores, at least two.
+// The threads that compile pipelines in the background (PipelineState::create_compute): LEONIDA_COMPILE_THREADS, by
+// default a quarter of the hardware threads (at least one). Six workers over the large translated modules held ~70% of
+// a six-core CPU (perf, run ssd62) and the title ran at 6 fps; Wine gives below-normal threads the title's own nice
+// value, so a priority does not keep them out of the title's way, only their number does.
 class CompilePool {
 public:
     CompilePool() {
-        const unsigned n = std::max(2u, std::thread::hardware_concurrency() / 2);
+        const char* v = std::getenv("LEONIDA_COMPILE_THREADS");
+        const unsigned asked = v ? unsigned(std::strtoul(v, nullptr, 10)) : 0;
+        const unsigned n = asked ? asked : std::max(1u, std::thread::hardware_concurrency() / 4);
+        std::fprintf(stderr, "[rt] d3d12: %u pipeline compile threads\n", n);
         for (unsigned i = 0; i < n; ++i)
             threads_.emplace_back([this] {
                 for (;;) {
@@ -5977,7 +6033,7 @@ public:
         address.buffer = arena.buffer;
         arena.address = vk.vkGetBufferDeviceAddress(state_.info.device, &address);
         arena.size = info.size;
-        arena.free[kArenaReserved] = arena.size - kArenaReserved;
+        state_.reserve_runtime_blocks(std::min<VkDeviceSize>(arena.size / 4, VkDeviceSize(512) << 20));
         g_arena_state = &state_;
         arena.peak_end = kArenaReserved;
         char log[4] = {};
@@ -5985,6 +6041,7 @@ public:
         arena.log = getenv_s(&length, log, "LEONIDA_ARENA_LOG") == 0 && length > 1 && log[0] != '0';
         state_.context->set_heap_base(arena.address);
         state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
+        state_.context->set_arena(arena.buffer, arena.size);
         return true;
     }
 
@@ -6945,7 +7002,12 @@ public:
         if (!desc || !desc->BufferLocation || !desc->SizeInBytes) return;
         leonida::gfx10::Buffer buffer{};
         buffer.address = desc->BufferLocation;
-        buffer.stride = 0;
+        // A constant buffer is an array of float4 rows, and console shaders index it by row: the retail Scaleform
+        // batch shaders (VBatchVertexCxformEAlpha) load rows with buffer_load_dwordx4 idxen, so the V# strides 16
+        // bytes per index. With stride 0 every index read row 0 and the UI collapsed to a point. NUM_RECORDS stays in
+        // bytes with OOB_SELECT raw: the bound is offset + index * stride + read size <= SizeInBytes for indexed,
+        // offset and scalar loads alike.
+        buffer.stride = 16;
         buffer.num_records = desc->SizeInBytes;
         buffer.format = leonida::gfx10::format_from_vulkan(VK_FORMAT_R32_UINT);
         buffer.oob_select = leonida::gfx10::OobSelect::raw;

@@ -983,7 +983,13 @@ public:
         // buffer as out of bounds, which is no reason to drop the submission.
         replay_.buffer_at = [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset) {
             BufferVaIndex<ResourceId>::Hit hit{};
-            if (!buffer_vas_.find(va, hit, size)) return false;  // prefers an aliasing buffer that holds all of it
+            if (!buffer_vas_.find(va, hit, size)) {  // prefers an aliasing buffer that holds all of it
+                if (!replay_.arena_buffer || va >= replay_.arena_size) return false;
+                buffer = replay_.arena_buffer;
+                offset = va;
+                size = std::min<std::uint64_t>(size, replay_.arena_size - va);
+                return true;
+            }
             const ResourceBinding* b = resolve(hit.id);
             if (!b) return false;
             buffer = b->buffer;
@@ -1256,6 +1262,13 @@ public:
     void set_heap_base(std::uint64_t heap_base) {
         std::unique_lock lock(resource_mutex_);
         replay_.heap_base = heap_base;
+    }
+
+    // The GPU address arena, for console VAs no buffer holds (ReplayFunctions::arena_buffer).
+    void set_arena(VkBuffer buffer, VkDeviceSize size) {
+        std::unique_lock lock(resource_mutex_);
+        replay_.arena_buffer = buffer;
+        replay_.arena_size = size;
     }
 
     // Zeroed memory for unbound vertex and index buffers to read (ReplayFunctions::zero_buffer).
