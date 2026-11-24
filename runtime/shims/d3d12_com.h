@@ -163,6 +163,10 @@ struct VulkanDeviceInfo {
     // arena and have console VAs (docs section 3.3), and GetGPUVirtualAddress returns those addresses; ray tracing
     // needs it too. Without it, GetGPUVirtualAddress returns 0 and pipelines cannot be created.
     bool buffer_device_address = false;
+    // Buffers at chosen device addresses (bufferDeviceAddressCaptureReplay) and memory mapped at chosen CPU addresses
+    // (VK_EXT_map_memory_placed, exposed by patches/wine): the sparse GPU window, docs/sparse_gpu_va.md.
+    bool capture_replay = false;
+    bool map_memory_placed = false;
     // Optional VK_KHR_acceleration_structure + VK_KHR_deferred_host_operations + VK_KHR_ray_query are enabled:
     // GetRaytracingAccelerationStructurePrebuildInfo and BuildRaytracingAccelerationStructure (BLAS + TLAS) work.
     bool ray_tracing = false;
