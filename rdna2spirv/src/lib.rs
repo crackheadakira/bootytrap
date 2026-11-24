@@ -2,6 +2,7 @@
 //! every stage writes what the Python writes, byte for byte.
 
 pub mod cfg_structure;
+pub mod codegen;
 pub mod fssm;
 pub mod ir;
 pub mod lane_masks;
