@@ -40,8 +40,8 @@ RX 6750 XT, Mesa 26.2.7 RADV:
 | one pointer across buffers | a compute shader writing through one `buffer_reference` pointer across the boundary between two of them: 16 of 16 words land in the pages bound on either side |
 | placed CPU mapping | `VK_EXT_map_memory_placed`: `memoryMapPlaced`, `memoryUnmapReserve`, 4 KiB alignment (whole allocations only: no `memoryMapRangePlaced`) |
 | host memory import | `VK_EXT_external_memory_host`, 4 KiB alignment |
-
-Not yet tried under Wine: placed mapping and host-pointer import.
+| placed mapping under Wine | hidden by stock Wine (`UNEXPOSED_EXTENSIONS`, `VK_ERROR_EXTENSION_NOT_PRESENT` when requested); with patches/wine/0001 Vulkan memory maps at a `VirtualAlloc(MEM_RESERVE)`d address, Wine keeps the range reserved, and GPU writes through the sparse window appear there |
+| host import under Wine | `VirtualAlloc`'d memory imports and works in the window; a file-mapping view does not (`VK_ERROR_OUT_OF_HOST_MEMORY`) |
 
 ## Design
 
@@ -66,7 +66,8 @@ Every physical page the title allocates (`XMemAllocatePhysicalPages`) becomes Vu
   (`XMemMapPhysicalPages`, `...Scatter`, and the GPU-only mapping calls below), with `vkQueueBindSparse`.
 - **CPU:** the same memory is mapped at the title's VA, so the title's own writes are the GPU's data.
 
-Two ways to make one page both, to be decided by the Wine test:
+Two ways were considered; placed mapping is the one (2026-11-24): host import refuses file-mapping views, which XMem
+needs for aliasing and remaps, and placed mapping works with a one-line Wine patch (patches/wine).
 
 1. **Allocate in Vulkan, map placed.** XMem allocates each physical page (or run of pages) as `VkDeviceMemory` from a
    host-visible type and maps it with `vkMapMemory2` + `VkMemoryMapPlacedInfoEXT` at the title VA. Whole-allocation
@@ -110,7 +111,8 @@ allocations bound on creation. `arena_allocate`'s free list becomes the window's
 Each step keeps the arena for whatever has not moved, so the game runs after every step.
 
 1. Window creation next to the arena (behind `BOOTYTRAP_WINDOW=1`), `heap_base` still the arena's.
-2. Placed mapping or host import under Wine: a throwaway test like the address-placement one.
+2. ~~Placed mapping or host import under Wine.~~ Done: placed mapping, with patches/wine/0001 (Proton copy built
+   per patches/wine/README.md).
 3. Decode queue slot 31 and slot 74 in Ghidra; log every slot 31 call with its range.
 4. XMem physical pages backed by Vulkan memory and bound into the window; `heap_base` switches to the window when
    `BOOTYTRAP_WINDOW=1`; the arena keeps only the layer's own ranges.
@@ -134,7 +136,7 @@ From a survey of the D3D12 layer (2026-11-24), by function:
 
 ## Open questions
 
-- Placed mapping or host import through winevulkan (step 2).
+- Fallback on an unpatched Wine: the window with copies for CPU-used memory, or refuse to run.
 - What slot 31 and slot 74 do exactly, and whether other calls map pages for the GPU.
 - Where the title's VA ranges can collide with RADV's replay range: the window's device addresses are RADV's, the
   console VAs are offsets in it, so they cannot, but the window's size must cover the highest console VA the title
