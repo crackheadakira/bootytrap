@@ -1,0 +1,13 @@
+diff --git a/amdgpu/amdgpu_bo.c b/amdgpu/amdgpu_bo.c
+index 74e6398..5267ccd 100644
+--- a/amdgpu/amdgpu_bo.c
++++ b/amdgpu/amdgpu_bo.c
+@@ -584,7 +584,7 @@ drm_public int amdgpu_create_bo_from_user_mem(amdgpu_device_handle dev,
+ 	struct drm_amdgpu_gem_userptr args;
+ 
+ 	args.addr = (uintptr_t)cpu;
+-	args.flags = AMDGPU_GEM_USERPTR_ANONONLY | AMDGPU_GEM_USERPTR_REGISTER |
++	args.flags = AMDGPU_GEM_USERPTR_REGISTER |
+ 		AMDGPU_GEM_USERPTR_VALIDATE;
+ 	args.size = size;
+ 	r = drmCommandWriteRead(dev->fd, DRM_AMDGPU_GEM_USERPTR,
