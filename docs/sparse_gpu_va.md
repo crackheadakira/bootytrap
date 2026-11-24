@@ -1,6 +1,7 @@
 # Sparse GPU address space (replacing the GPU address arena)
 
-Status: design, 2026-11-24. The window (step 1) is implemented; the memory design of section 3a is open.
+Status: 2026-11-24. Steps 1-3 done; step 4 (title pages imported and bound, the arena inside the window) implemented
+behind `BOOTYTRAP_WINDOW=1`, first run pending.
 
 ## Why the arena goes
 
@@ -120,12 +121,21 @@ Import (section 2, option 2) keeps XMem's sections, which already alias, and giv
 host-pointer import of a view the layer keeps: a page is `(section's import, offset)`, bound into the window at
 every VA the title maps it to for the GPU. It needs libdrm without `AMDGPU_GEM_USERPTR_ANONONLY` (a one-line patch,
 loaded for the game only with `LD_LIBRARY_PATH`); the Wine patch is then not needed. To keep the number of imports
-small, XMem would carve pages out of large sections (for example 256 MiB) instead of one section per call, and
-import a section when its first page gets a GPU mapping (an import faults in every page of the view).
+small, the window imports a section a slice at a time,
+when a page of the slice first gets a GPU mapping (an import faults in every page of the view).
 
-Risks: imported pages are system memory (GTT), so the GPU reads title memory over PCIe; and GPU writes to an
+Chosen 2026-11-24 (patches/libdrm). Risks: imported pages are system memory (GTT), so the GPU reads title memory over PCIe; and GPU writes to an
 imported shmem page do not mark it dirty, so a page that was swapped out, read back, written by the GPU and then
 reclaimed again could lose the GPU's write. The UI textures and streamed data are read-only for the GPU.
+
+**Measured 2026-11-24 (runs prof2-prof4): imports do not scale.** amdgpu validates every page of every user-pointer
+allocation at each command submission (`hmm_range_fault`; RADV lists them all in every submission), and that took 85%
+of the game's CPU time in the kernel once the pool's slices were imported. So the window binds copies instead: plain
+host-visible memory in 64 MiB slices (VRAM where it is host-visible), a page copied in when slot 31 binds it and again
+when DirectStorage writes it. XMem's CPU mappings are not bound (the arena keeps copying them below 4 GiB), and slot 133
+buffers on XMem pages are mirrored again unless `BOOTYTRAP_HOST_IMPORT=1`. Not covered: the title's CPU writes through
+the pool's CPU view (allocator ops 0 and 1) to pages the GPU reads through slot 31's. The libdrm patch is no longer
+needed by the default path.
 
 ### 4. Textures
 
@@ -150,13 +160,21 @@ allocations bound on creation. `arena_allocate`'s free list becomes the window's
 
 Each step keeps the arena for whatever has not moved, so the game runs after every step.
 
-1. Window creation next to the arena (behind `BOOTYTRAP_WINDOW=1`), `heap_base` still the arena's.
-2. ~~Placed mapping or host import under Wine.~~ Done: placed mapping, with patches/wine/0001 (Proton copy built
-   per patches/wine/README.md).
+1. ~~Window creation next to the arena (behind `BOOTYTRAP_WINDOW=1`).~~ Done.
+2. ~~Placed mapping or host import under Wine.~~ Host import of XMem's sections, with patches/libdrm (section 3a).
 3. ~~Decode queue slot 31 and slot 74 in Ghidra.~~ Done: section 3.
-4. XMem physical pages backed by Vulkan memory and bound into the window; `heap_base` switches to the window when
-   `BOOTYTRAP_WINDOW=1`; the arena keeps only the layer's own ranges.
-5. Slot 31 as sparse binds; title textures filled by GPU copies from the window. The logo is the first check.
+4. With `BOOTYTRAP_WINDOW=1` (implemented, first run pending):
+   - the arena is capped at one window buffer, its memory bound at `[0, arena size)` and its buffer replaced by the
+     window's first, so every `arena.buffer + offset` use and every `heap_base + VA` reach the same pages;
+     `heap_base` is the window's base;
+   - XMem reports every mapping change (`rt::xmem::take_gpu_events`), queue slot 31 its GPU-only ones; before each
+     submit, under the submit lock, the layer binds them (`DeviceState::flush_window`), importing each section in
+     64 MiB slices on first use (an import commits every page of its slice); slot 74's pool range itself is not
+     bound, its pages reach the GPU through slot 31's view, and the submit waits for the binds' timeline value;
+   - title textures in slot 31's view read their bytes through the section views and are filled again when
+     DirectStorage writes one of their pages (`pages_io`) or slot 31 remaps one. The logo is the first check.
+5. Title textures filled by GPU copies from the window; `sync_title_arena` and the write tracker's GPU role dropped
+   for pages the window binds.
 6. Descriptor heaps and the layer's buffers into the window; the arena removed.
 
 ## Arena uses to move
@@ -176,7 +194,9 @@ From a survey of the D3D12 layer (2026-11-24), by function:
 
 ## Open questions
 
-- Fallback on an unpatched Wine: the window with copies for CPU-used memory, or refuse to run.
+- Fallback without the libdrm patch: the window with copies for CPU-used memory, or refuse to run.
+- Ordering: binds are made before the next submit on whichever queue submits, and unbinds do not wait for earlier GPU
+  work that may still read the page; the console's slot 31 is ordered on its queue.
 - Whether calls other than slot 31 map pages for the GPU only.
 - Where the title's VA ranges can collide with RADV's replay range: the window's device addresses are RADV's, the
   console VAs are offsets in it, so they cannot, but the window's size must cover the highest console VA the title
