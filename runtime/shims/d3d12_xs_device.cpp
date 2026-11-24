@@ -1581,7 +1581,19 @@ bool g_diag_titles_dumped = false;  // this diagnostic run's or capture's title 
 void diag_capture_key() {
     namespace dg = leonida::diag;
     static bool down = false;
-    const bool pressed = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+    bool pressed = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+    // LEONIDA_CAPTURE_AT=<seconds>: one capture that many seconds after the first present, as if F11 were pressed.
+    static const ULONGLONG first_present = GetTickCount64();
+    static const double capture_at = [] {
+        const char* v = std::getenv("LEONIDA_CAPTURE_AT");
+        return v ? std::atof(v) : -1.0;
+    }();
+    static bool timed_done = false;
+    if (!timed_done && capture_at >= 0 && double(GetTickCount64() - first_present) / 1000.0 >= capture_at) {
+        timed_done = true;
+        pressed = true;
+        down = false;
+    }
     if (pressed && !down) {
         const std::uint64_t first = dg::frame() + 1;
         if (dg::begin_capture(first)) {
