@@ -64,6 +64,10 @@
 namespace rt::xg {
 bool linear_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std::uint64_t& offset,
                         std::uint32_t& row_pitch, std::uint32_t& slice_pitch, std::uint64_t& total);
+std::uint64_t tiled_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle);
+bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t sub,
+                       const std::uint8_t* base, std::uint64_t size, std::vector<std::uint8_t>& linear,
+                       std::uint32_t& row_pitch, std::uint32_t& slice_pitch);
 }
 
 namespace rt::d3d12_xs {
@@ -3481,7 +3485,16 @@ struct TitleTexture {
     // Its bytes were all mapped once and it was filled. The title makes views of textures whose pages it maps later
     // (XMem), so until then the texture waits, unfilled, and refresh_title_textures looks again at each submit.
     bool ready = false;
+    // The swizzle mode of the title's layout word (0x100 | mode): its bytes are in the console's tiled layout
+    // (rt::xg::tiled_subresource) and are detiled on upload. 0: linear rows.
+    std::uint32_t swizzle = 0;
 };
+
+// The swizzle mode of a title texture's layout word, 0x100 | mode (FUN_144ecc940); 0 for any other word.
+std::uint32_t title_swizzle(const D3D12_RESOURCE_DESC& title_desc) {
+    const auto word = static_cast<std::uint32_t>(title_desc.Layout);
+    return (word & ~0xFFu) == 0x100 ? word & 0xFF : 0;
+}
 std::mutex g_title_textures_mutex;
 std::vector<TitleTexture> g_title_textures;
 
@@ -3538,8 +3551,11 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr) {
 }
 
 TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D12_RESOURCE_DESC& desc,
-                                ID3D12Resource* resource) {
+                                ID3D12Resource* resource, std::uint32_t swizzle) {
+    if (const std::uint64_t tiled = rt::xg::tiled_size(desc, swizzle)) size = tiled;
+    else swizzle = 0;
     TitleTexture t{va, size, desc, resource, nullptr};
+    t.swizzle = swizzle;
     make_title_texture_ready(t);
     return t;
 }
@@ -3550,6 +3566,17 @@ unsigned subresource_count(const D3D12_RESOURCE_DESC& d) {
 }
 
 void upload_title_texture(const TitleTexture& t) {
+    if (t.swizzle) {
+        std::vector<std::uint8_t> linear;
+        for (unsigned sub = 0; sub < subresource_count(t.desc); ++sub) {
+            std::uint32_t row = 0, slice = 0;
+            if (!rt::xg::tiled_subresource(t.desc, t.swizzle, sub, reinterpret_cast<const std::uint8_t*>(t.va), t.size,
+                                           linear, row, slice))
+                break;
+            t.resource->WriteToSubresource(sub, nullptr, linear.data(), row, slice);
+        }
+        return;
+    }
     for (unsigned sub = 0; sub < subresource_count(t.desc); ++sub) {
         std::uint64_t offset = 0, total = 0;
         std::uint32_t row = 0, slice = 0;
@@ -3588,13 +3615,13 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
     std::uint32_t row = 0, slice = 0;
     if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return;
     resource->AddRef();
-    TitleTexture t = make_title_texture(va, size, desc, resource);
+    TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
-        std::fprintf(stderr, "[rt] d3d12_xs: slot 133 texture at 0x%llx: %llux%u format %u mips %u, %s\n",
+        std::fprintf(stderr, "[rt] d3d12_xs: slot 133 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x%s, %s\n",
                      static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
-                     static_cast<unsigned>(desc.Format), desc.MipLevels,
-                     t.ready ? "filled from the title" : "filled once its pages are mapped");
+                     static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned>(title_desc.Layout),
+                     t.swizzle ? " (detiled)" : "", t.ready ? "filled from the title" : "filled once its pages are mapped");
     std::lock_guard lock(g_title_textures_mutex);
     g_title_textures.push_back(t);
 }
@@ -3667,12 +3694,13 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                                                                D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                                IID_PPV_ARGS(&resource));
         static std::atomic<int> logged{0};
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
-            std::fprintf(stderr, "[rt] d3d12_xs: slot 70 texture at 0x%llx: %llux%u format %u mips %u -> 0x%08lx\n",
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 24)
+            std::fprintf(stderr, "[rt] d3d12_xs: slot 70 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x -> 0x%08lx\n",
                          static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
-                         static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned long>(hr));
+                         static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned>(title_desc.Layout),
+                         static_cast<unsigned long>(hr));
         if (FAILED(hr)) return false;
-        TitleTexture t = make_title_texture(va, size, desc, resource);
+        TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
         if (!t.ready) {
             static std::atomic<int> waiting{0};
             if (waiting.fetch_add(1, std::memory_order_relaxed) < 12)
