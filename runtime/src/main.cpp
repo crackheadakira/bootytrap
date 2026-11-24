@@ -28,6 +28,7 @@
 #include <initializer_list>
 #include <algorithm>
 #include <map>
+#include <typeinfo>
 #include <atomic>
 #include <unordered_map>
 #include <mutex>
@@ -621,7 +622,31 @@ static void disable_hang_watchdog(std::uint8_t* base) {
     patch_code(base, 0x2215c70, {0x74, 0x04}, {0x66, 0x90}, "main-loop heartbeat");
 }
 
+// A C++ exception that escapes one of the runtime's own threads ends the run through std::terminate, which exits with
+// code 3 and no message (run menu1): say what it was and where.
+static void log_terminate() {
+    const char* what = "no exception";
+    std::string text;
+    if (const std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            text = std::string(typeid(x).name()) + ": " + x.what();
+            what = text.c_str();
+        } catch (...) {
+            what = "a non-std exception";
+        }
+    }
+    std::uint64_t frames[32];
+    const int depth = RtlCaptureStackBackTrace(0, 32, reinterpret_cast<void**>(frames), nullptr);
+    std::fprintf(stderr, "[rt] std::terminate on thread %lu (%s)\n", GetCurrentThreadId(), what);
+    print_stack("terminate", GetCurrentThreadId(), frames, depth);
+    std::fflush(stderr);
+    std::abort();
+}
+
 int wmain(int argc, wchar_t** argv) {
+    std::set_terminate(&log_terminate);
     if (const char* stacks = std::getenv("LEONIDA_STACKS"))
         CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(stacks), 0, nullptr));
     if (const char* hitch = std::getenv("LEONIDA_HITCH_MS"); hitch && std::atoi(hitch) > 0)
