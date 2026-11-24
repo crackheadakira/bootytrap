@@ -168,6 +168,8 @@ rt::gameinput::Config read_config() {
     if (env("LEONIDA_RUMBLE") == "0") c.rumble = false;
     if (env("LEONIDA_GAMEINPUT_THREAD") == "0") c.background_thread = false;
     const std::string k = env("LEONIDA_KEYBOARD_PAD");
+    // LEONIDA_AUTO_PRESS scripts presses through the keyboard pad, with or without focus.
+    if (!env("LEONIDA_AUTO_PRESS").empty() && k.empty()) c.keyboard_pad = rt::gameinput::KeyboardPadMode::Always;
     if (k == "1" || k == "on" || k == "focus") c.keyboard_pad = rt::gameinput::KeyboardPadMode::Focused;
     else if (k == "always") c.keyboard_pad = rt::gameinput::KeyboardPadMode::Always;
     else if (!k.empty() && k != "0" && k != "off")
@@ -1813,6 +1815,43 @@ void update_keyboard_pad() {
     bool down[SDL_GAMEPAD_BUTTON_COUNT] = {};
     int lx = 0, ly = 0;
     bool aim = false, fire = false;
+    // LEONIDA_AUTO_PRESS=A@60,START@75: each button held for 200 ms at that many seconds after launch, so test runs
+    // get past the title's prompts unattended. A, B, X, Y, START, BACK.
+    {
+        struct Press { SDL_GamepadButton button; ULONGLONG at_ms; };
+        static const std::vector<Press> presses = [] {
+            std::vector<Press> out;
+            const char* v = std::getenv("LEONIDA_AUTO_PRESS");
+            for (std::string spec = v ? v : ""; !spec.empty();) {
+                const std::size_t comma = spec.find(',');
+                const std::string item = spec.substr(0, comma);
+                spec = comma == std::string::npos ? "" : spec.substr(comma + 1);
+                const std::size_t at = item.find('@');
+                if (at == std::string::npos) continue;
+                const std::string name = item.substr(0, at);
+                static const std::pair<const char*, SDL_GamepadButton> kNames[] = {
+                    {"A", SDL_GAMEPAD_BUTTON_SOUTH}, {"B", SDL_GAMEPAD_BUTTON_EAST}, {"X", SDL_GAMEPAD_BUTTON_WEST},
+                    {"Y", SDL_GAMEPAD_BUTTON_NORTH}, {"START", SDL_GAMEPAD_BUTTON_START},
+                    {"BACK", SDL_GAMEPAD_BUTTON_BACK}};
+                for (const auto& [n, b] : kNames)
+                    if (name == n) out.push_back({b, ULONGLONG(std::atof(item.c_str() + at + 1) * 1000.0)});
+            }
+            if (!out.empty()) std::fprintf(stderr, "[rt] gameinput: %zu scripted press(es) (LEONIDA_AUTO_PRESS)\n", out.size());
+            return out;
+        }();
+        static const ULONGLONG start = GetTickCount64();
+        const ULONGLONG now = GetTickCount64() - start;
+        for (const Press& p : presses) {
+            if (now < p.at_ms || now >= p.at_ms + 200) continue;
+            down[p.button] = true;
+            static ULONGLONG logged_at = ~0ull;
+            if (logged_at != p.at_ms) {
+                logged_at = p.at_ms;
+                std::fprintf(stderr, "[rt] gameinput: scripted press of button %d at %.1f s\n", int(p.button),
+                             double(now) / 1000.0);
+            }
+        }
+    }
     // Out of focus every button, stick and trigger is released, so a key held while switching windows does not stay
     // pressed, and the cursor is read afresh on return, so moving it in another window does not swing the stick.
     const bool active = mode == rt::gameinput::KeyboardPadMode::Always || g_has_focus.load()();
