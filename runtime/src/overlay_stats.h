@@ -32,6 +32,19 @@ inline std::atomic<std::uint32_t> present_x_last_hr{0};
 inline std::atomic<std::uint32_t> present_x_thread{0};  // the thread that presented last (main.cpp's hitch watch)
 inline std::atomic<std::uint64_t> fence_last_value{0};
 
+// Pipelines (d3d12_vulkan_device.cpp): pipeline state objects alive, the compute ones the last sweep saw described and
+// compiled, evictions, and the compiles a dispatch had to wait for (on first use or after an eviction).
+inline std::atomic<std::int64_t> pipelines_alive{0};
+inline std::atomic<std::int64_t> compute_described{0}, compute_compiled{0};
+inline Counter compute_evictions, compile_waits;
+inline std::atomic<std::uint64_t> compile_wait_ns{0};
+
+// DirectStorage requests by kind, and the ones that failed or are not implemented (dstorage.cpp).
+inline Counter ds_plain, ds_zlib, ds_bcpack, ds_pages, ds_unimplemented, ds_failed;
+
+// Textures filled from title memory: filled, and waiting for their pages to be mapped (d3d12_xs_device.cpp).
+inline std::atomic<std::int64_t> title_textures_ready{0}, title_textures_waiting{0};
+
 struct Call {
     const char* method = nullptr;
     const char* outcome = nullptr;

@@ -848,6 +848,8 @@ struct DeferredCompile {
         const auto ns = [](auto d) { return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()); };
         ++stats.waits;
         stats.waited_ns += ns(end - start);
+        leonida::stats::compile_waits.hit();
+        leonida::stats::compile_wait_ns += ns(end - start);
         if (ran) {
             ++stats.inline_runs;
             stats.inline_ns += ns(after_run - start);
