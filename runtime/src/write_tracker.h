@@ -34,7 +34,7 @@
 namespace leonida::write_tracker {
 
 inline constexpr std::uintptr_t kPage = 4096;
-inline constexpr int kMaxRegions = 256;
+inline constexpr int kMaxRegions = 4096;  // every title texture takes one (run fps6: 256 ran out in the menus)
 
 struct Region {
     std::uintptr_t base = 0;  // page-aligned
@@ -64,19 +64,26 @@ inline LONG CALLBACK handle_fault(EXCEPTION_POINTERS* info) {
     const std::uintptr_t address = r->ExceptionInformation[1];
     State& s = state();
     const int n = s.count.load(std::memory_order_acquire);
+    // Regions are widened to whole pages, so two can share a page (small textures side by side): every region holding
+    // the page records the write, and the page is made writable once. Two threads can fault on the same page: the
+    // second finds it unguarded everywhere and only retries the write.
+    bool ours = false, guarded = false;
     for (int i = 0; i < n; ++i) {
         Region& g = s.regions[i];
         if (address < g.base || address >= g.base + g.pages * kPage) continue;
+        ours = true;
         const std::size_t page = (address - g.base) / kPage;
-        // Two threads can fault on the same page: the second finds it unguarded and only retries the write.
         if (g.guarded[page].exchange(0, std::memory_order_acq_rel)) {
             g.version[page].fetch_add(1, std::memory_order_acq_rel);
-            DWORD old = 0;
-            VirtualProtect(reinterpret_cast<void*>(g.base + page * kPage), kPage, PAGE_READWRITE, &old);
+            guarded = true;
         }
-        return EXCEPTION_CONTINUE_EXECUTION;
     }
-    return EXCEPTION_CONTINUE_SEARCH;
+    if (!ours) return EXCEPTION_CONTINUE_SEARCH;
+    if (guarded) {
+        DWORD old = 0;
+        VirtualProtect(reinterpret_cast<void*>(address & ~(std::uintptr_t(kPage) - 1)), kPage, PAGE_READWRITE, &old);
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
 }
 
 // Registers [base, base + size) (widened to whole pages); -1 when full. Nothing is guarded until a consumer copies.
@@ -172,6 +179,8 @@ template <class Copy> bool sync(Cursor& c, std::uintptr_t from, std::uintptr_t t
             for (std::size_t i = p; i < q; ++i) {
                 g.guarded[i].store(0, std::memory_order_release);
                 g.excluded[i].store(1, std::memory_order_release);
+                // The failed call may have changed part of the range (it spans several XMem views): undo page by page.
+                VirtualProtect(reinterpret_cast<void*>(g.base + i * kPage), kPage, PAGE_READWRITE, &old);
             }
         }
         copy(std::max(from, g.base + p * kPage), std::min(to, g.base + q * kPage));

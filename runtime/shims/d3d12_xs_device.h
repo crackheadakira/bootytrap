@@ -104,6 +104,10 @@ void set_placed_at_va_handler(PlacedAtVaHandler handler);
 using TitleVaHandler = void (*)(ID3D12Resource* resource, std::uint64_t va);
 void set_title_va_handler(TitleVaHandler handler);
 
+// Whether title memory is mapped (1), not (0), or unknown to XMem (-1): rt::xmem::range_mapped, registered by main.
+using MappedQuery = int (*)(std::uint64_t va, std::uint64_t size);
+void set_mapped_query(MappedQuery query);
+
 // True for slots the proxy handles itself rather than forwarding verbatim: IUnknown (0-2), 8 and 75 (queue
 // proxies), 9 (allocator proxies), 14, 31/34/35/45/46/50 (proxies unwrapped), 32 and 36 (fence proxies), 48/73 and
 // 78/79/80 (the Xbox slots above, at their configured indices), 62, 67 and 76. Slot 10 is intentionally false: the

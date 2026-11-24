@@ -1061,6 +1061,25 @@ LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_ty
 
 }  // namespace
 
+namespace rt::xmem {
+
+// 1: every page of [va, va + size) is mapped; 0: one is not; -1: the range is not inside one of the title's physical
+// page regions, so only the system can say. From the shim's own records: VirtualQuery on a large reservation walks
+// all of it in Wine (get_vprot_range_size, 3 fps in run checkbox3 when asked at every submit).
+int range_mapped(std::uint64_t va, std::uint64_t size) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    auto region = s.regions.upper_bound(uintptr_t(va));
+    if (region == s.regions.begin()) return -1;
+    --region;
+    if (va + size > region->second) return -1;
+    for (uintptr_t page = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1); page < va + size; page += physical::kPage)
+        if (!s.views.count(page)) return 0;
+    return 1;
+}
+
+}  // namespace rt::xmem
+
 #define TITLE_VIRTUAL_ALLOC(dll) {dll, "VirtualAlloc", reinterpret_cast<void*>(&TitleVirtualAlloc)}
 
 // The classic libraries and the memory api sets a title's imports name.
