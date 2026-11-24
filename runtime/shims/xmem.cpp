@@ -33,6 +33,7 @@
 
 #include "shims.h"
 #include "startup_trace.h"
+#include "xmem_gpu.h"
 
 namespace {
 
@@ -548,6 +549,18 @@ struct State {
     std::map<uintptr_t, uintptr_t> runs;    // view base -> end
     std::map<uintptr_t, uintptr_t> pieces;  // unmapped placeholder pieces: base -> end
     std::atomic<DWORD> owner{0};            // the thread holding `mutex` (Locked), for remap_fault
+
+    // For the D3D12 layer's sparse GPU window (rt::xmem::take_gpu_events): every section's size and a view of all of
+    // it, mapped on first request and kept, which the layer imports; and the mapping changes since its last call,
+    // recorded once it has asked.
+    struct Section {
+        ULONG64 size = 0;
+        void* view = nullptr;
+    };
+    std::unordered_map<HANDLE, Section> sections;
+    bool gpu_listening = false;
+    std::vector<rt::xmem::GpuPageEvent> gpu_events;
+    std::vector<rt::xmem::GpuPageEvent> gpu_written;  // pages pages_io wrote (va 0)
 };
 
 LONG CALLBACK remap_fault(EXCEPTION_POINTERS* info);
@@ -806,6 +819,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
             return got != 0;
         }
         // The section stays open for the life of the process: its pages are reused after XMemFreePhysicalPages.
+        s.sections[section].size = bytes;
         for (ULONG_PTR i = 0; i < rest; ++i) {
             physical::Frame f;
             f.section = section;
@@ -995,6 +1009,12 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
             if (!ensure_placeholder(s, a)) return false;
         if (!unmap_range(s, begin, end)) return false;
         if (!unmap && !map_run(s, begin, pages + i, j - i)) return false;
+        if (s.gpu_listening) {
+            for (size_t k = i; k < j; ++k) {
+                const Frame* f = unmap ? nullptr : frame(s, pages[k]);
+                s.gpu_events.push_back({vas[k], f ? f->section : nullptr, f ? f->offset : 0});
+            }
+        }
         i = j;
     }
     return true;
@@ -1013,6 +1033,12 @@ PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, const ULONG_PT
     const physical::Locked lock(s);
     std::vector<uintptr_t> vas(count);
     for (ULONG_PTR i = 0; i < count; ++i) vas[i] = base + i * physical::kPage;
+    if (base >= 0x7800E0000ull && base < 0x7800E0000ull + (24ull << 30)) {  // DEBUG, uncommitted: the UI texture range
+        static std::atomic<int> shown{0};
+        if (shown.fetch_add(1) < 20)
+            std::fprintf(stderr, "[rt] xmem: map %llu pages at 0x%llx (24 GiB range at 0x7800E0000) from %p\n",
+                         static_cast<unsigned long long>(count), static_cast<unsigned long long>(base), _ReturnAddress());
+    }
     if (!physical::map_pages(s, vas.data(), pages, count)) {
         const DWORD error = GetLastError();
         std::fprintf(stderr, "[rt] xmem: XMemMapPhysicalPages(0x%llx, %llu) failed (error %lu)\n",
@@ -1028,6 +1054,16 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count, const
     if (count != 0 && !addresses) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
+    }
+    for (ULONG_PTR i = 0; i < count; ++i) {  // DEBUG, uncommitted: the UI texture range
+        const auto va = reinterpret_cast<uintptr_t>(addresses[i]);
+        if (va >= 0x7800E0000ull && va < 0x7800E0000ull + (24ull << 30)) {
+            static std::atomic<int> shown{0};
+            if (shown.fetch_add(1) < 20)
+                std::fprintf(stderr, "[rt] xmem: scatter map of %llu pages touches 0x%llx (24 GiB range) from %p\n",
+                             static_cast<unsigned long long>(count), static_cast<unsigned long long>(va), _ReturnAddress());
+            break;
+        }
     }
     physical::State& s = physical::state();
     const physical::Locked lock(s);
@@ -1082,6 +1118,56 @@ int range_mapped(std::uint64_t va, std::uint64_t size) {
 // Copies `size` bytes between `data` and the physical pages `pages` (64 KiB each, as XMemAllocatePhysicalPages numbers
 // them), starting `offset` bytes into the first: DirectStorage requests whose destination or source is a page array.
 // False for a page that is not allocated.
+void take_gpu_events(std::vector<GpuPageEvent>& out) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    if (!s.gpu_listening) {
+        s.gpu_listening = true;
+        for (const auto& [va, page] : s.views) {
+            const physical::Frame* f = physical::frame(s, page);
+            if (!f) {
+                // Freed while mapped: the view still shows the page.
+                const ULONG_PTR index = (page >> physical::kFrameShift) - physical::kFirstPageNumber;
+                if (index >= s.frames.size()) continue;
+                f = &s.frames[index];
+            }
+            out.push_back({va, f->section, f->offset});
+        }
+        return;
+    }
+    out.insert(out.end(), s.gpu_events.begin(), s.gpu_events.end());
+    s.gpu_events.clear();
+}
+
+void take_gpu_written(std::vector<GpuPageEvent>& out) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    out.insert(out.end(), s.gpu_written.begin(), s.gpu_written.end());
+    s.gpu_written.clear();
+}
+
+void* section_view(void* section, std::uint64_t& size) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    const auto it = s.sections.find(static_cast<HANDLE>(section));
+    if (it == s.sections.end()) return nullptr;
+    if (!it->second.view) it->second.view = MapViewOfFile(it->first, FILE_MAP_WRITE, 0, 0, 0);
+    size = it->second.size;
+    return it->second.view;
+}
+
+bool backing(std::uint64_t va, void*& section, std::uint64_t& offset) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    const auto v = s.views.find(uintptr_t(va));
+    if (v == s.views.end()) return false;
+    const ULONG_PTR index = (v->second >> physical::kFrameShift) - physical::kFirstPageNumber;
+    if (index >= s.frames.size()) return false;
+    section = s.frames[index].section;
+    offset = s.frames[index].offset;
+    return true;
+}
+
 bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write) {
     physical::State& s = physical::state();
     const physical::Locked lock(s);
@@ -1094,6 +1180,7 @@ bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_
                                    static_cast<DWORD>(f->offset), physical::kPage);
         if (!view) return false;
         if (write) std::memcpy(static_cast<std::uint8_t*>(view) + at, bytes + done, n);
+        if (write && s.gpu_listening) s.gpu_written.push_back({0, f->section, f->offset});
         else std::memcpy(bytes + done, static_cast<const std::uint8_t*>(view) + at, n);
         UnmapViewOfFile(view);
         done += n;

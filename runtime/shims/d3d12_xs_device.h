@@ -48,9 +48,11 @@
 #pragma once
 
 #include <d3d12.h>
+#include "xmem_gpu.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include <cstdint>
 
@@ -107,6 +109,16 @@ void set_title_va_handler(TitleVaHandler handler);
 // Whether title memory is mapped (1), not (0), or unknown to XMem (-1): rt::xmem::range_mapped, registered by main.
 using MappedQuery = int (*)(std::uint64_t va, std::uint64_t size);
 void set_mapped_query(MappedQuery query);
+int query_mapped(std::uint64_t va, std::uint64_t size);  // the registered query; -1 without one
+
+// The sparse GPU window's pages (docs/sparse_gpu_va.md): XMem's mappings (registered by main) and the pages queue
+// slot 31 maps for the GPU alone. Nothing is recorded until listen_gpu_pages (the window's creation);
+// take_gpu_page_events then appends slot 31's changes since its last call, and the pages DirectStorage wrote as events
+// with va ~0.
+void set_gpu_pages(const rt::xmem::GpuPages& pages);
+bool listen_gpu_pages();
+void take_gpu_page_events(std::vector<rt::xmem::GpuPageEvent>& out);
+void* gpu_section_view(void* section, std::uint64_t& size);
 
 // True for slots the proxy handles itself rather than forwarding verbatim: IUnknown (0-2), 8 and 75 (queue
 // proxies), 9 (allocator proxies), 14, 31/34/35/45/46/50 (proxies unwrapped), 32 and 36 (fence proxies), 48/73 and

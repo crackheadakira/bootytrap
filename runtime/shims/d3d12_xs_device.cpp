@@ -1144,6 +1144,8 @@ void rect_corner(const D3D12_INPUT_ELEMENT_DESC& e, const std::uint8_t* v0, cons
     }
 }
 
+bool diag_xmem_backing(std::uint64_t va, void*& section, std::uint64_t& offset);
+bool diag_gpu_view_backing(std::uint64_t va, void*& section, std::uint64_t& offset);
 namespace list_probe {
 
 // {c3827890-4024-474c-98cf-645b51dc4874}
@@ -1581,6 +1583,268 @@ void diag_queue_title_textures();
 // DEBUG, uncommitted: the 1.0.2.1 executable's movie manager (FUN_143a1ac50): instances at 0x149165b98, 0x940
 // bytes each, their count at 0x149187418; per instance the player (+8), active (+0x694), request (+0x698, the movie
 // name at +0x100 in it) and the player's state byte (+0x1c4).
+// DEBUG, uncommitted: the image lookup behind Scaleform's img:// URLs (FUN_141a2fed0 in 1.0.2.1). An image id is a
+// 64-bit key in a hash map (buckets 0x14ab42f18, bucket count 0x14ab42f20, 16-byte entries at 0x14ab42f08: key, slot,
+// next), the slot an entry of the store at 0x14ab42e88 (+0x38 entries, +0x40 entry size, +0x60 occupancy bitmap; the
+// entry's first qword the dictionary), and a dictionary +0x20 sorted name hashes, +0x28 count, +0x30 textures. Every
+// read goes through ReadProcessMemory: a fault would reach the title's crash handler.
+template <typename T>
+bool peek(std::uint64_t at, T& out) {
+    SIZE_T got = 0;
+    return at && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), &out, sizeof(T), &got) &&
+           got == sizeof(T);
+}
+std::vector<std::uint64_t> g_logo_objects, g_logo_records;
+void diag_image_store() {
+    constexpr std::uint64_t kLogo = 0xbc02a0000ull, kViewBegin = 0x7800E0000ull, kViewEnd = 0x7800E0000ull + (24ull << 30);
+    std::uint64_t buckets = 0, entries = 0, store_entries = 0, bitmap = 0;
+    std::uint32_t bucket_count = 0, stride = 0;
+    if (!peek(0x14ab42f18ull, buckets) || !peek(0x14ab42f20ull, bucket_count) || !peek(0x14ab42f08ull, entries) ||
+        !peek(0x14ab42e88ull + 0x38, store_entries) || !peek(0x14ab42e88ull + 0x40, stride) ||
+        !peek(0x14ab42e88ull + 0x60, bitmap) || bucket_count > (1u << 24)) {
+        std::fprintf(stderr, "[rt] image store: unreadable\n");
+        return;
+    }
+    unsigned keys = 0, no_slot = 0, unoccupied = 0, unloaded = 0, loaded = 0, gpu_view_textures = 0;
+    for (std::uint32_t b = 0; b < bucket_count; ++b) {
+        std::uint32_t index = 0;
+        if (!peek(buckets + b * 4ull, index)) break;
+        for (int guard = 0; index != 0xffffffffu && guard < 4096; ++guard) {
+            std::uint64_t key = 0;
+            std::uint32_t slot = 0, next = 0;
+            const std::uint64_t e = entries + std::uint64_t(index) * 16;
+            if (!peek(e, key) || !peek(e + 8, slot) || !peek(e + 12, next)) break;
+            ++keys;
+            index = next;
+            slot &= 0x3fffff;
+            if (slot == 0x3fffff) {
+                ++no_slot;
+                continue;
+            }
+            std::uint8_t bits = 0;
+            if (!peek(bitmap + (slot >> 3), bits) || !((bits >> (slot & 7)) & 1)) {
+                ++unoccupied;
+                continue;
+            }
+            std::uint64_t dict = 0;
+            if (!peek(store_entries + std::uint64_t(slot) * stride, dict) || !dict) {
+                ++unloaded;
+                continue;
+            }
+            ++loaded;
+            std::uint16_t count = 0;
+            std::uint64_t textures = 0, hashes = 0;
+            if (!peek(dict + 0x28, count) || !peek(dict + 0x30, textures) || !peek(dict + 0x20, hashes)) continue;
+            for (unsigned t = 0; t < count && t < 4096; ++t) {
+                std::uint64_t tex = 0;
+                std::uint32_t name = 0;
+                if (!peek(textures + t * 8ull, tex) || !tex) continue;
+                peek(hashes + t * 4ull, name);
+                std::uint64_t words[64] = {};
+                SIZE_T got = 0;
+                ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(tex), words, sizeof(words), &got);
+                static int layouts = 0;  // the first textures' first 0x100 bytes, to learn the layout
+                if (layouts < 4 && got >= 0x100) {
+                    ++layouts;
+                    std::string text;
+                    char word[24];
+                    for (unsigned w = 0; w < 32; ++w) {
+                        std::snprintf(word, sizeof(word), "%s%llx", w % 4 ? " " : " | ", (unsigned long long)words[w]);
+                        text += word;
+                    }
+                    std::fprintf(stderr, "[rt] image store: texture %p (dictionary %p #%u):%s\n", (void*)tex, (void*)dict,
+                                 t, text.c_str());
+                }
+                // A full address, or one shifted right by 8 in a 32-bit word (an image descriptor's base).
+                const auto* dwords = reinterpret_cast<const std::uint32_t*>(words);
+                for (unsigned w = 0; w < got / 4; ++w) {
+                    std::uint64_t va = 0;
+                    if (w % 2 == 0 && w + 1 < got / 4) {
+                        const std::uint64_t q = words[w / 2] & ~0xffull;
+                        if (q >= kViewBegin && q < kViewEnd) va = q;
+                    }
+                    if (!va && dwords[w] >= (kViewBegin >> 8) && dwords[w] < (kViewEnd >> 8))
+                        va = std::uint64_t(dwords[w]) << 8;
+                    if (!va) continue;
+                    ++gpu_view_textures;
+                    const bool logo = (va & ~0xffffull) == kLogo;
+                    if (logo || gpu_view_textures <= 6)
+                        std::fprintf(stderr, "[rt] image store: id 0x%llx slot %u dictionary %p texture %u name 0x%08x at "
+                                     "%p +0x%x -> 0x%llx%s\n", (unsigned long long)key, slot, (void*)dict, t, name,
+                                     (void*)tex, w * 4, (unsigned long long)va, logo ? "  <== the logo" : "");
+                    break;
+                }
+            }
+        }
+    }
+    {  // the logo's texture object anywhere in committed memory below 64 GiB: +0x18 holds its data address
+        static bool scanned = false;
+        static ULONGLONG first = GetTickCount64();
+        if (!scanned && GetTickCount64() - first > 75000) {
+            scanned = true;
+            std::vector<std::uint64_t> buffer(1 << 17);
+            std::uint64_t hits = 0;
+            for (std::uint64_t at = 0x10000; at < (64ull << 30);) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
+                const std::uint64_t base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress), end = base + mbi.RegionSize;
+                if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && mbi.RegionSize < (8ull << 30))
+                    for (std::uint64_t p = base; p < end; p += buffer.size() * 8) {
+                        SIZE_T got = 0;
+                        const std::size_t want = std::size_t(std::min<std::uint64_t>(buffer.size() * 8, end - p));
+                        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(p), buffer.data(), want, &got))
+                            continue;
+                        for (std::size_t i = 0; i + 4 < got / 8; ++i) {  // texture objects with data in the GPU-only view
+                            static unsigned textures_seen = 0;
+                            if (buffer[i] == 0x1461ecdb0ull && buffer[i + 3] >= kViewBegin && buffer[i + 3] < kViewEnd)
+                                ++textures_seen;
+                            if (buffer[i] == 0x1461ecdb0ull && (buffer[i + 3] & ~0xffffull) == kLogo) {
+                                g_logo_objects.push_back(p + i * 8);
+                                std::fprintf(stderr, "[rt] image store: texture object %p: %llx %llx data 0x%llx%s\n",
+                                             (void*)(p + i * 8), (unsigned long long)buffer[i + 1],
+                                             (unsigned long long)buffer[i + 2], (unsigned long long)buffer[i + 3],
+                                             (buffer[i + 3] & ~0xffffull) == kLogo ? "  <== the logo" : "");
+                            }
+                            if (p + 8 * buffer.size() >= end && i + 5 >= got / 8 && base == 0)
+                                std::fprintf(stderr, "[rt] image store: %u GPU-view texture objects\n", textures_seen);
+                        }
+                        for (std::size_t i = 0; i < got / 8; ++i) {
+                            if (buffer[i] != kLogo || hits >= 12) continue;
+                            ++hits;
+                            const std::uint64_t object = p + i * 8 - 0x18;
+                            if (mbi.AllocationBase != reinterpret_cast<void*>(0x101900000ull)) g_logo_records.push_back(object);
+                            std::uint64_t head[16] = {};
+                            SIZE_T n = 0;
+                            ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(object), head, sizeof(head), &n);
+                            std::fprintf(stderr, "[rt] image store: logo address at %p (region %p+0x%llx, type 0x%lx): "
+                                         "%llx %llx %llx %llx %llx %llx %llx %llx\n", (void*)(p + i * 8),
+                                         mbi.AllocationBase, (unsigned long long)(p + i * 8 - base), mbi.Type,
+                                         (unsigned long long)head[0], (unsigned long long)head[1],
+                                         (unsigned long long)head[2], (unsigned long long)head[3],
+                                         (unsigned long long)head[4], (unsigned long long)head[5],
+                                         (unsigned long long)head[6], (unsigned long long)head[7]);
+                            // who points at that object: a dictionary's texture array
+                            for (std::uint64_t q = base; q < end && hits < 12; q += buffer.size() * 8) {
+                                std::vector<std::uint64_t> b2(buffer.size());
+                                SIZE_T g2 = 0;
+                                const std::size_t w2 = std::size_t(std::min<std::uint64_t>(b2.size() * 8, end - q));
+                                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(q), b2.data(), w2, &g2))
+                                    continue;
+                                for (std::size_t j = 0; j < g2 / 8; ++j)
+                                    if (b2[j] == object)
+                                        std::fprintf(stderr, "[rt] image store:   object %p is named at %p\n", (void*)object,
+                                                     (void*)(q + j * 8));
+                            }
+                        }
+                    }
+                if (end <= at) break;
+                at = end;
+            }
+            for (const std::uint64_t record : g_logo_records) {  // the allocator record: dump what it points at
+                std::uint64_t rec[8] = {};
+                SIZE_T n = 0;
+                ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(record), rec, sizeof(rec), &n);
+                for (int f = 1; f < 8; ++f) {
+                    const std::uint64_t target = rec[f];
+                    if (target < 0x10000 || target >= (64ull << 30) || (target & 7)) continue;
+                    std::uint64_t obj[32] = {};
+                    SIZE_T got = 0;
+                    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(target), obj, sizeof(obj), &got)) continue;
+                    std::string text;
+                    char word[40];
+                    for (unsigned w = 0; w < got / 8; ++w) {
+                        const bool image = obj[w] >= 0x140000000ull && obj[w] < 0x14b000000ull;
+                        std::snprintf(word, sizeof(word), "%s%llx%s", w % 4 ? " " : " | ", (unsigned long long)obj[w], image ? "*" : "");
+                        text += word;
+                    }
+                    std::fprintf(stderr, "[rt] image store: record %p field %d -> %p:%s\n", (void*)record, f, (void*)target, text.c_str());
+                }
+            }
+            {  // the record's second address against the GPU view's page: the same physical page?
+                for (const std::uint64_t record : g_logo_records) {
+                    std::uint64_t rec[6] = {};
+                    SIZE_T n = 0;
+                    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(record), rec, sizeof(rec), &n);
+                    const std::uint64_t cpu = rec[5], gpu = rec[3];
+                    MEMORY_BASIC_INFORMATION m{};
+                    VirtualQuery(reinterpret_cast<void*>(cpu), &m, sizeof(m));
+                    void* cpu_section = nullptr;
+                    std::uint64_t cpu_offset = 0;
+                    const bool cpu_mapped = diag_xmem_backing(cpu, cpu_section, cpu_offset);
+                    std::pair<void*, std::uint64_t> gpu_backing{nullptr, 0};
+                    diag_gpu_view_backing(gpu, gpu_backing.first, gpu_backing.second);
+                    std::fprintf(stderr, "[rt] image store: page 0x%llx (GPU view: section %p +0x%llx) vs 0x%llx (state 0x%lx "
+                                 "type 0x%lx protect 0x%lx, allocation %p; XMem: %s section %p +0x%llx)\n",
+                                 (unsigned long long)gpu, gpu_backing.first, (unsigned long long)gpu_backing.second,
+                                 (unsigned long long)cpu, m.State, m.Type, m.Protect, m.AllocationBase,
+                                 cpu_mapped ? "mapped" : "not mapped", cpu_section, (unsigned long long)cpu_offset);
+                }
+            }
+            std::fprintf(stderr, "[rt] image store: logo scan done, %llu hit(s), %zu logo texture object(s)\n",
+                         (unsigned long long)hits, g_logo_objects.size());
+            for (const std::uint64_t object : g_logo_objects) {  // who names the object: its dictionary's texture array
+                std::uint64_t head[14] = {};
+                SIZE_T n = 0;
+                ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(object), head, sizeof(head), &n);
+                std::fprintf(stderr, "[rt] image store: logo object %p: %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
+                             (void*)object, (unsigned long long)head[0], (unsigned long long)head[1], (unsigned long long)head[2],
+                             (unsigned long long)head[3], (unsigned long long)head[4], (unsigned long long)head[5],
+                             (unsigned long long)head[6], (unsigned long long)head[7], (unsigned long long)head[8],
+                             (unsigned long long)head[9], (unsigned long long)head[10], (unsigned long long)head[11],
+                             (unsigned long long)head[12], (unsigned long long)head[13]);
+                MEMORY_BASIC_INFORMATION mbi{};
+                VirtualQuery(reinterpret_cast<void*>(object), &mbi, sizeof(mbi));
+                const std::uint64_t rb = reinterpret_cast<std::uint64_t>(mbi.AllocationBase);
+                for (std::uint64_t q = rb; q < rb + (256ull << 20);) {
+                    MEMORY_BASIC_INFORMATION m2{};
+                    if (!VirtualQuery(reinterpret_cast<void*>(q), &m2, sizeof(m2)) || m2.AllocationBase != mbi.AllocationBase) break;
+                    const std::uint64_t e2 = reinterpret_cast<std::uint64_t>(m2.BaseAddress) + m2.RegionSize;
+                    if (m2.State == MEM_COMMIT)
+                        for (std::uint64_t r = q; r < e2; r += buffer.size() * 8) {
+                            SIZE_T g = 0;
+                            const std::size_t w = std::size_t(std::min<std::uint64_t>(buffer.size() * 8, e2 - r));
+                            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(r), buffer.data(), w, &g)) continue;
+                            for (std::size_t j = 0; j < g / 8; ++j) {
+                                if (buffer[j] != object) continue;
+                                // a dictionary's array: the dictionary has the array pointer at +0x30
+                                const std::uint64_t at = r + j * 8;
+                                std::fprintf(stderr, "[rt] image store:   named at %p\n", (void*)at);
+                            }
+                        }
+                    q = e2;
+                }
+            }
+            // raw store entries of every slot, grouped by their non-pointer fields
+            std::map<std::string, std::pair<unsigned, unsigned>> patterns;
+            for (std::uint32_t slot = 0; slot < 4096; ++slot) {
+                std::uint8_t bits = 0;
+                if (!peek(bitmap + (slot >> 3), bits) || !((bits >> (slot & 7)) & 1)) continue;
+                std::uint8_t raw[64] = {};
+                SIZE_T n = 0;
+                ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(store_entries + std::uint64_t(slot) * stride),
+                                  raw, std::min<std::uint32_t>(stride, 64), &n);
+                std::string key;
+                char hex[4];
+                for (std::uint32_t b = 8; b < std::min<std::uint32_t>(stride, 64); ++b) {
+                    std::snprintf(hex, sizeof(hex), "%02x", raw[b]);
+                    key += hex;
+                }
+                std::uint64_t obj = 0;
+                std::memcpy(&obj, raw, 8);
+                auto& pt = patterns[std::string(obj ? "L " : "- ") + key];
+                if (!pt.first++) pt.second = slot;
+            }
+            std::fprintf(stderr, "[rt] image store: entry size %u, %zu patterns\n", stride, patterns.size());
+            unsigned shown = 0;
+            for (const auto& [k, v] : patterns)
+                if (shown++ < 40) std::fprintf(stderr, "[rt] image store:   %4u x %s (e.g. slot %u)\n", v.first, k.c_str(), v.second);
+        }
+    }
+    std::fprintf(stderr, "[rt] image store: %u ids: %u without a slot, %u slots unoccupied, %u dictionaries not loaded, "
+                 "%u loaded; %u textures in the GPU-only view\n", keys, no_slot, unoccupied, unloaded, loaded,
+                 gpu_view_textures);
+}
+
 void diag_movies() {
     namespace dg = bootytrap::diag;
     const int count = *reinterpret_cast<const volatile int*>(0x149187418ull);
@@ -1645,6 +1909,13 @@ void diag_after_present() {
             std::fprintf(stderr, "[rt] capture: exiting (BOOTYTRAP_CAPTURE_EXIT=1)\n");
             std::fflush(stderr);
             TerminateProcess(GetCurrentProcess(), 0);
+        }
+    }
+    {  // DEBUG, uncommitted: every 15 s
+        static ULONGLONG last = GetTickCount64();
+        if (GetTickCount64() - last >= 15000) {
+            last = GetTickCount64();
+            diag_image_store();
         }
     }
     namespace dg = bootytrap::diag;
@@ -2189,6 +2460,148 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
 
 void refresh_title_textures();
 
+// Queue slot 31's arguments (game+0xF2C470 builds them): a batch maps consecutive 64 KiB pages from `va`, range by
+// range. Range kind 1 maps `count` pool pages from `pool_page`; kind 2 unmaps `count` pages.
+struct GpuPageRange {
+    std::uint32_t kind;
+    std::uint32_t pool_page;
+    std::uint32_t count;
+};
+static_assert(sizeof(GpuPageRange) == 12);
+struct GpuPageBatch {
+    std::uint64_t va;
+    std::uint32_t range_count;
+    const GpuPageRange* ranges;
+};
+static_assert(sizeof(GpuPageBatch) == 24);
+
+std::mutex g_gpu_pages_mutex;
+rt::xmem::GpuPages g_gpu_pages{};
+bool g_gpu_pages_listening = false;
+std::vector<rt::xmem::GpuPageEvent> g_gpu_view_events;  // slot 31's, in call order
+// What slot 31 maps now, page VA -> (section, offset), for title textures in the GPU-only view, and a count of its
+// changes so a texture over them knows to look again.
+std::unordered_map<std::uint64_t, std::pair<void*, std::uint64_t>> g_gpu_view_pages;
+bool diag_xmem_backing(std::uint64_t va, void*& section, std::uint64_t& offset) {  // DEBUG, uncommitted
+    return g_gpu_pages.backing && g_gpu_pages.backing(va, section, offset);
+}
+bool diag_gpu_view_backing(std::uint64_t va, void*& section, std::uint64_t& offset) {  // DEBUG, uncommitted
+    std::lock_guard lock(g_gpu_pages_mutex);
+    const auto it = g_gpu_view_pages.find(va);
+    if (it == g_gpu_view_pages.end()) return false;
+    section = it->second.first;
+    offset = it->second.second;
+    return true;
+}
+std::atomic<std::uint64_t> g_gpu_view_epoch{0};
+// Pages DirectStorage wrote (rt::xmem::take_gpu_written), for the two that need them: the window's copies of GPU-view
+// pages and the title textures read from them.
+std::vector<rt::xmem::GpuPageEvent> g_written_for_window, g_written_for_textures;
+void pull_written_locked() {
+    if (!g_gpu_pages_listening || !g_gpu_pages.take_written) return;
+    const std::size_t first = g_written_for_window.size();
+    g_gpu_pages.take_written(g_written_for_window);
+    g_written_for_textures.insert(g_written_for_textures.end(), g_written_for_window.begin() + std::ptrdiff_t(first),
+                                  g_written_for_window.end());
+}
+// Device slot 74's page pools: the title maps the whole pool there for the CPU, and the GPU reads its pages through
+// slot 31's view, so the window does not bind it (binding imports, and an import commits every page of the slice).
+std::vector<std::pair<std::uint64_t, std::uint64_t>> g_gpu_unbound_ranges;  // begin, end
+
+// A pool page is the page the title maps at pool_va + index * 64 KiB (it maps the whole pool there at setup), so the
+// GPU-only mapping shows that page's memory.
+void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::uint64_t pool_va,
+                   std::uint32_t pool_pages) {
+    constexpr std::uint64_t kPage = 0x10000;
+    std::lock_guard lock(g_gpu_pages_mutex);
+    if (!g_gpu_pages_listening || !g_gpu_pages.backing || !batches) return;
+    std::uint64_t mapped = 0, unmapped = 0, missing = 0;
+    for (std::uint32_t b = 0; b < batch_count; ++b) {
+        std::uint64_t va = batches[b].va;
+        for (std::uint32_t r = 0; r < batches[b].range_count; ++r) {
+            const GpuPageRange range = batches[b].ranges[r];
+            for (std::uint32_t i = 0; i < range.count; ++i, va += kPage) {
+                if (range.kind == 2) {
+                    g_gpu_view_events.push_back({va, nullptr, 0});
+                    g_gpu_view_pages.erase(va);
+                    ++unmapped;
+                    continue;
+                }
+                void* section = nullptr;
+                std::uint64_t offset = 0;
+                const std::uint64_t page = std::uint64_t(range.pool_page) + i;
+                if (range.kind != 1 || page >= pool_pages || !g_gpu_pages.backing(pool_va + page * kPage, section, offset)) {
+                    ++missing;
+                    continue;
+                }
+                g_gpu_view_events.push_back({va, section, offset});
+                g_gpu_view_pages[va] = {section, offset};
+                ++mapped;
+            }
+        }
+    }
+    if (mapped || unmapped) g_gpu_view_epoch.fetch_add(1, std::memory_order_release);
+    static std::atomic<int> logged{0}, odd{0};
+    if (missing ? odd.fetch_add(1, std::memory_order_relaxed) < 20 : logged.fetch_add(1, std::memory_order_relaxed) < 4)
+        std::fprintf(stderr, "[rt] d3d12_xs: queue slot 31: %llu pages mapped, %llu unmapped, %llu not understood\n",
+                         (unsigned long long)mapped, (unsigned long long)unmapped, (unsigned long long)missing);
+}
+
+using GpuBacking = std::pair<void*, std::uint64_t>;  // (section, offset) of a 64 KiB page
+
+// The page behind every 64 KiB of [va, va + size) in slot 31's view, {null, 0} where none is; false when none at all
+// is. Streamed textures are partly resident: the title maps the pages of the small mips (first in the console's
+// layout) and maps the large ones later, sampling what is there.
+bool gpu_view_backings(std::uint64_t va, std::uint64_t size, std::vector<GpuBacking>& out) {
+    constexpr std::uint64_t kPage = 0x10000;
+    std::lock_guard lock(g_gpu_pages_mutex);
+    out.clear();
+    if (g_gpu_view_pages.empty()) return false;
+    bool any = false;
+    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage) {
+        const auto it = g_gpu_view_pages.find(page);
+        out.push_back(it == g_gpu_view_pages.end() ? GpuBacking{nullptr, 0} : it->second);
+        any |= it != g_gpu_view_pages.end();
+    }
+    return any;
+}
+
+// The pages DirectStorage wrote since the last call.
+void take_streamed_writes(std::vector<rt::xmem::GpuPageEvent>& out) {
+    std::lock_guard lock(g_gpu_pages_mutex);
+    pull_written_locked();
+    out.insert(out.end(), g_written_for_textures.begin(), g_written_for_textures.end());
+    g_written_for_textures.clear();
+}
+
+// [va, va + size) read out of the pages `backings` names, through XMem's section views: the bytes a texture in the
+// GPU-only view has, which no CPU address shows.
+bool read_gpu_view(std::uint64_t va, std::uint64_t size, const std::vector<GpuBacking>& backings,
+                   std::vector<std::uint8_t>& out) {
+    constexpr std::uint64_t kPage = 0x10000;
+    out.resize(std::size_t(size));
+    std::map<void*, const std::uint8_t*> views;
+    std::uint64_t done = 0, at = va % kPage;
+    for (std::size_t i = 0; done < size; ++i, at = 0) {
+        if (i >= backings.size()) return false;
+        const std::uint64_t n = std::min(kPage - at, size - done);
+        if (!backings[i].first) {  // not resident: zeros
+            std::memset(out.data() + done, 0, std::size_t(n));
+            done += n;
+            continue;
+        }
+        auto [it, fresh] = views.try_emplace(backings[i].first, nullptr);
+        if (fresh) {
+            std::uint64_t section_size = 0;
+            it->second = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(backings[i].first, section_size));
+        }
+        if (!it->second) return false;
+        std::memcpy(out.data() + done, it->second + backings[i].second + at, std::size_t(n));
+        done += n;
+    }
+    return true;
+}
+
 template <ChildKind K, unsigned Slot>
 std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                                 std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7,
@@ -2261,6 +2674,9 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             return hr_to_u64(S_OK);
         }
         if constexpr (K == ChildKind::queue && Slot == 31) {
+            // The console's batched GPU page mapping (docs/sparse_gpu_va.md section 3): (batch count, batches, pool
+            // VA, pool pages, flags), the pool being device slot 74's. The sparse GPU window binds the pages.
+            map_gpu_pages(std::uint32_t(a1), reinterpret_cast<const GpuPageBatch*>(a2), a3, std::uint32_t(a4));
             d3d12_trace::record(child_trace_name<K>(Slot), "ok");
             return hr_to_u64(S_OK);
         }
@@ -3488,6 +3904,12 @@ struct TitleTexture {
     // The swizzle mode of the title's layout word (0x100 | mode): its bytes are in the console's tiled layout
     // (rt::xg::tiled_subresource) and are detiled on upload. 0: linear rows.
     std::uint32_t swizzle = 0;
+    // Its pages are mapped only in queue slot 31's GPU view: their backing, read through XMem's section views, and
+    // the slot 31 epoch it was taken at. Empty for a texture in CPU-mapped memory.
+    std::vector<GpuBacking> gpu_pages;
+    std::uint64_t gpu_epoch = 0;
+    std::uint32_t origin = 0;   // DEBUG, uncommitted: the device slot that made it (70 or 133)
+    ULONGLONG made_ms = 0;      // DEBUG, uncommitted: when
 };
 
 // The swizzle mode of a title texture's layout word, 0x100 | mode (FUN_144ecc940); 0 for any other word.
@@ -3542,11 +3964,30 @@ bool title_range_mapped(std::uint64_t va, std::uint64_t size, Holes* holes = nul
 bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr) {
     namespace wt = bootytrap::write_tracker;
     if (t.ready) return true;
-    if (!title_range_mapped(t.va, t.size, holes)) return false;
+    if (!title_range_mapped(t.va, t.size, holes)) {
+        if (!gpu_view_backings(t.va, t.size, t.gpu_pages)) return false;
+        t.gpu_epoch = g_gpu_view_epoch.load(std::memory_order_acquire);
+        t.ready = true;
+        upload_title_texture(t);
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
+            std::fprintf(stderr, "[rt] d3d12_xs: title texture at 0x%llx (%llux%u format %u) filled from slot 31's GPU "
+                         "view, %zu pages\n", static_cast<unsigned long long>(t.va),
+                         static_cast<unsigned long long>(t.desc.Width), t.desc.Height, unsigned(t.desc.Format),
+                         t.gpu_pages.size());
+        return true;
+    }
     t.written = std::make_shared<wt::Cursor>(wt::cursor(wt::track(t.va, t.size)));
     title_texture_written(t);  // guarded before the first fill, so a write during it is seen
     t.ready = true;
     upload_title_texture(t);
+    if (t.made_ms && GetTickCount64() - t.made_ms > 1000) {  // DEBUG, uncommitted: a texture that had to wait
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 40)
+            std::fprintf(stderr, "[rt] title texture ready after %.1f s: slot %u at 0x%llx %llux%u format %u mips %u\n",
+                         double(GetTickCount64() - t.made_ms) / 1000.0, t.origin, (unsigned long long)t.va,
+                         (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format), t.desc.MipLevels);
+    }
     return true;
 }
 
@@ -3556,6 +3997,7 @@ TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D1
     else swizzle = 0;
     TitleTexture t{va, size, desc, resource, nullptr};
     t.swizzle = swizzle;
+    t.made_ms = GetTickCount64();
     make_title_texture_ready(t);
     return t;
 }
@@ -3566,14 +4008,32 @@ unsigned subresource_count(const D3D12_RESOURCE_DESC& d) {
 }
 
 void upload_title_texture(const TitleTexture& t) {
+    std::vector<std::uint8_t> gathered;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(t.va);
+    if (!t.gpu_pages.empty()) {
+        if (!read_gpu_view(t.va, t.size, t.gpu_pages, gathered)) return;
+        bytes = gathered.data();
+    }
     if (t.swizzle) {
         std::vector<std::uint8_t> linear;
         for (unsigned sub = 0; sub < subresource_count(t.desc); ++sub) {
             std::uint32_t row = 0, slice = 0;
-            if (!rt::xg::tiled_subresource(t.desc, t.swizzle, sub, reinterpret_cast<const std::uint8_t*>(t.va), t.size,
-                                           linear, row, slice))
+            if (!rt::xg::tiled_subresource(t.desc, t.swizzle, sub, bytes, t.size, linear, row, slice))
                 break;
             t.resource->WriteToSubresource(sub, nullptr, linear.data(), row, slice);
+            if (sub == 0 && !t.gpu_pages.empty() && t.desc.Width == 512 && t.desc.Height == 512) {  // DEBUG, uncommitted
+                static std::atomic<int> dumped{0};
+                const int n = dumped.fetch_add(1, std::memory_order_relaxed);
+                if (n < 24) {
+                    char path[160];
+                    std::snprintf(path, sizeof(path), "Z:\\home\\akira\\Games\\leonida-work\\runs\\texdump\\%02d_%llx_f%u_r%u.bin", n,
+                                  (unsigned long long)t.va, unsigned(t.desc.Format), row);
+                    if (FILE* f = std::fopen(path, "wb")) {
+                        std::fwrite(linear.data(), 1, linear.size(), f);
+                        std::fclose(f);
+                    }
+                }
+            }
         }
         return;
     }
@@ -3581,7 +4041,7 @@ void upload_title_texture(const TitleTexture& t) {
         std::uint64_t offset = 0, total = 0;
         std::uint32_t row = 0, slice = 0;
         if (!rt::xg::linear_subresource(t.desc, sub, offset, row, slice, total) || offset >= t.size) break;
-        t.resource->WriteToSubresource(sub, nullptr, reinterpret_cast<const void*>(t.va + offset), row, slice);
+        t.resource->WriteToSubresource(sub, nullptr, bytes + offset, row, slice);
     }
 }
 
@@ -3595,15 +4055,71 @@ void refresh_title_textures() {
     if (poll) polled = now;
     Holes holes;
     std::int64_t ready = 0;
+    // GPU-view textures are filled again when DirectStorage wrote one of their pages, or slot 31 remapped one.
+    std::vector<rt::xmem::GpuPageEvent> written_events;
+    take_streamed_writes(written_events);
+    std::set<GpuBacking> written;
+    for (const auto& e : written_events) written.insert({e.section, e.offset});
+    const std::uint64_t epoch = g_gpu_view_epoch.load(std::memory_order_acquire);
+    std::vector<GpuBacking> now_pages;
     for (TitleTexture& t : g_title_textures) {
         if (!t.ready) {
             if (poll) make_title_texture_ready(t, &holes);
+        } else if (!t.gpu_pages.empty()) {
+            bool again = false;
+            if (poll && t.gpu_epoch != epoch) {
+                t.gpu_epoch = epoch;
+                if (gpu_view_backings(t.va, t.size, now_pages) && now_pages != t.gpu_pages) {
+                    t.gpu_pages = now_pages;
+                    again = true;
+                }
+            }
+            for (std::size_t i = 0; !again && !written.empty() && i < t.gpu_pages.size(); ++i)
+                again = written.count(t.gpu_pages[i]) != 0;
+            if (again) upload_title_texture(t);
         } else if (title_texture_written(t)) {
             upload_title_texture(t);
         }
         ready += t.ready;
     }
     bootytrap::stats::title_textures_ready = ready;
+    {  // DEBUG, uncommitted: the textures still waiting for their pages, grouped, every 10 s
+        static ULONGLONG reported = now;
+        if (now - reported >= 10000) {
+            reported = now;
+            std::map<std::string, std::pair<int, std::uint64_t>> groups;
+            for (const TitleTexture& t : g_title_textures) {
+                if (t.ready) continue;
+                char key[96];
+                std::snprintf(key, sizeof(key), "slot %u %llux%u format %u mips %u", t.origin,
+                              (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format), t.desc.MipLevels);
+                auto& g = groups[key];
+                if (!g.first++) g.second = t.va;
+            }
+            std::vector<std::pair<int, std::string>> top;
+            for (const auto& [k, v] : groups) top.emplace_back(v.first, k);
+            std::sort(top.rbegin(), top.rend());
+            for (std::size_t i = 0; i < top.size() && i < 8; ++i) {
+                const std::uint64_t va = groups[top[i].second].second;
+                MEMORY_BASIC_INFORMATION mbi{};
+                VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi));
+                std::uint64_t size = 0, have = 0, total = 0, missing = 0;
+                for (const TitleTexture& t : g_title_textures) if (t.va == va) size = t.size;
+                {
+                    std::lock_guard gl(g_gpu_pages_mutex);
+                    for (std::uint64_t pg = va & ~0xFFFFull; pg < va + size; pg += 0x10000, ++total) {
+                        if (g_gpu_view_pages.count(pg)) ++have;
+                        else if (!missing) missing = pg;
+                    }
+                }
+                std::fprintf(stderr, "[rt] waiting title textures: %d x %s, e.g. 0x%llx size 0x%llx (state 0x%lx, "
+                             "allocation %p), %llu of %llu pages in slot 31's view, first missing 0x%llx, %zu mapped there\n",
+                             top[i].first, top[i].second.c_str(), (unsigned long long)va, (unsigned long long)size,
+                             mbi.State, mbi.AllocationBase, (unsigned long long)have, (unsigned long long)total,
+                             (unsigned long long)missing, g_gpu_view_pages.size());
+            }
+        }
+    }
     bootytrap::stats::title_textures_waiting = std::int64_t(g_title_textures.size()) - ready;
 }
 
@@ -3616,6 +4132,7 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
     if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return;
     resource->AddRef();
     TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
+    t.origin = 133;
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
         std::fprintf(stderr, "[rt] d3d12_xs: slot 133 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x%s, %s\n",
@@ -3701,6 +4218,7 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                          static_cast<unsigned long>(hr));
         if (FAILED(hr)) return false;
         TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
+        t.origin = 70;
         if (!t.ready) {
             static std::atomic<int> waiting{0};
             if (waiting.fetch_add(1, std::memory_order_relaxed) < 12)
@@ -3782,6 +4300,12 @@ HRESULT proxy_register_page_pool(DeviceProxy* /*self*/, std::uint64_t va, std::u
         g_page_pools.push_back({va, pages});
     }
     if (out) *out = va;
+    {
+        std::lock_guard lock(g_gpu_pages_mutex);
+        g_gpu_unbound_ranges.push_back({va, va + pages * 0x10000});
+        if (g_gpu_pages_listening)  // in case a flush took the pool's mapping before this call
+            for (std::uint64_t page = 0; page < pages; ++page) g_gpu_view_events.push_back({va + page * 0x10000, nullptr, 0});
+    }
     std::fprintf(stderr, "[rt] d3d12_xs: slot 74 page pool at 0x%llx, %llu pages, recorded\n",
                  static_cast<unsigned long long>(va), static_cast<unsigned long long>(pages));
     return S_OK;
@@ -4584,6 +5108,42 @@ unsigned device_proxy_slot_count(const void* device) {
 
 void set_title_va_handler(TitleVaHandler handler) { g_title_va.store(handler, std::memory_order_release); }
 void set_mapped_query(MappedQuery query) { g_mapped_query.store(query, std::memory_order_release); }
+
+int query_mapped(std::uint64_t va, std::uint64_t size) {
+    const MappedQuery query = g_mapped_query.load(std::memory_order_acquire);
+    return query ? query(va, size) : -1;
+}
+
+void set_gpu_pages(const rt::xmem::GpuPages& pages) {
+    std::lock_guard lock(g_gpu_pages_mutex);
+    g_gpu_pages = pages;
+}
+
+bool listen_gpu_pages() {
+    std::lock_guard lock(g_gpu_pages_mutex);
+    g_gpu_pages_listening = g_gpu_pages.take != nullptr;
+    return g_gpu_pages_listening;
+}
+
+void take_gpu_page_events(std::vector<rt::xmem::GpuPageEvent>& out) {
+    std::lock_guard lock(g_gpu_pages_mutex);
+    if (!g_gpu_pages_listening) return;
+    // XMem's CPU mappings are not bound: the window's pages are copies, and the title's CPU writes through them would
+    // go unseen (the arena keeps copying those below 4 GiB). Taking them keeps XMem recording DirectStorage's writes.
+    static std::vector<rt::xmem::GpuPageEvent> cpu_mappings;
+    cpu_mappings.clear();
+    g_gpu_pages.take(cpu_mappings);
+    out.insert(out.end(), g_gpu_view_events.begin(), g_gpu_view_events.end());
+    g_gpu_view_events.clear();
+    pull_written_locked();
+    for (const auto& e : g_written_for_window) out.push_back({~std::uint64_t(0), e.section, e.offset});
+    g_written_for_window.clear();
+}
+
+void* gpu_section_view(void* section, std::uint64_t& size) {
+    std::lock_guard lock(g_gpu_pages_mutex);
+    return g_gpu_pages.section_view ? g_gpu_pages.section_view(section, size) : nullptr;
+}
 
 void set_placed_at_va_handler(PlacedAtVaHandler handler) {
     g_placed_at_va.store(handler, std::memory_order_release);

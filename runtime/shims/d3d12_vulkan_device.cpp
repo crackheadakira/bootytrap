@@ -948,15 +948,180 @@ struct DeviceState {
     bool sparse_image_tiles = false;
 
     // The sparse GPU window (docs/sparse_gpu_va.md): the console's GPU address space from VA 0 as sparse buffers of
-    // kWindowBuffer bytes at consecutive device addresses (bufferDeviceAddressCaptureReplay), so console VA v is at
-    // base + v and one pointer reaches across the buffers. BOOTYTRAP_WINDOW=1 creates it; BOOTYTRAP_WINDOW_GB sizes it
-    // (default 72: the retail title reserves up to about 0x1100000000). Nothing is bound in it yet.
+    // kBuffer bytes at consecutive device addresses (bufferDeviceAddressCaptureReplay), so console VA v is at base + v
+    // and one pointer reaches across the buffers. BOOTYTRAP_WINDOW=1 creates it; BOOTYTRAP_WINDOW_GB sizes it (default
+    // 72: the retail title reserves up to about 0x1100000000). The arena's memory is bound at [0, arena size) and its
+    // buffer becomes buffers[0], so every arena use and every heap_base + VA reach the same pages; the title's physical
+    // pages queue slot 31 maps for the GPU are bound over it, and above it, as copies of XMem's pages in slices
+    // (window_slice), kept current from DirectStorage's writes.
+    struct WindowSlice {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        std::uint8_t* mapped = nullptr;
+    };
     struct Window {
         static constexpr VkDeviceSize kBuffer = 0xFFC00000;  // below maxBufferSize, a multiple of the 4 MiB RADV needs
+        static constexpr VkDeviceSize kPage = 0x10000;
+        static constexpr VkDeviceSize kSlice = VkDeviceSize(64) << 20;
         std::vector<VkBuffer> buffers;
         VkDeviceAddress base = 0;
         VkDeviceSize size = 0;
+        std::uint32_t memory_types = 0;              // what its buffers can bind
+        VkSemaphore progress = VK_NULL_HANDLE;       // timeline: one value per vkQueueBindSparse
+        std::uint64_t value = 0;
+        VkDeviceSize arena_bound = 0;                // [0, arena_bound) shows the arena's memory where no title page is
+        bool arena_pending = false;                  // the arena's bind, made by the first flush
+        VkBuffer arena_own_buffer = VK_NULL_HANDLE;  // the arena's own buffer, replaced by buffers[0]
+        std::map<std::pair<void*, std::uint64_t>, WindowSlice> slices;  // (section, slice index) -> its copy
+        std::vector<rt::xmem::GpuPageEvent> events;
+        std::uint64_t pages_bound = 0, pages_unbound = 0, pages_copied = 0, bind_calls = 0, failed = 0;
     } window;
+
+    // The window's copy of the kSlice-sized slice of `section` that holds `offset`: plain host-visible memory (VRAM
+    // when the device has it host-visible), made on first use. Imports of the sections themselves were tried first
+    // (run prof2): amdgpu validates every page of a user-pointer allocation at each submission, which took 85% of the
+    // game's time in the kernel. Null if it cannot be made.
+    WindowSlice* window_slice(void* section, std::uint64_t offset, bool create) {
+        const std::uint64_t index = offset / Window::kSlice;
+        const auto found = window.slices.find({section, index});
+        if (found != window.slices.end()) return found->second.memory ? &found->second : nullptr;
+        if (!create) return nullptr;
+        WindowSlice& slice = window.slices[{section, index}];
+        auto& vk = context->vk;
+        std::uint64_t size = 0;
+        rt::d3d12_xs::gpu_section_view(section, size);
+        if (index * Window::kSlice >= size) return nullptr;
+        const VkDeviceSize bytes = std::min<VkDeviceSize>(Window::kSlice, size - index * Window::kSlice);
+        VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
+        for (const VkMemoryPropertyFlags want :
+             {VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+              VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)}) {
+            for (std::uint32_t i = 0; i < memory.memoryTypeCount && !slice.memory; ++i) {
+                if (!(window.memory_types & (1u << i)) || (memory.memoryTypes[i].propertyFlags & want) != want) continue;
+                VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                allocate.allocationSize = bytes;
+                allocate.memoryTypeIndex = i;
+                result = vk.vkAllocateMemory(info.device, &allocate, nullptr, &slice.memory);
+                if (result != VK_SUCCESS) slice.memory = VK_NULL_HANDLE;
+            }
+            if (slice.memory) break;
+        }
+        void* mapped = nullptr;
+        if (slice.memory && vk.vkMapMemory(info.device, slice.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+            vk.vkFreeMemory(info.device, slice.memory, nullptr);
+            slice.memory = VK_NULL_HANDLE;
+        }
+        slice.mapped = static_cast<std::uint8_t*>(mapped);
+        static std::atomic<int> logged{0};
+        if (!slice.memory || logged.fetch_add(1, std::memory_order_relaxed) < 8)
+            std::fprintf(stderr, "[rt] d3d12: GPU window: %s slice %llu of section %p (%llu MiB)%s%d\n",
+                         slice.memory ? "allocated" : "could not allocate", static_cast<unsigned long long>(index),
+                         section, static_cast<unsigned long long>(bytes >> 20), slice.memory ? "" : ": ",
+                         slice.memory ? 0 : int(result));
+        return slice.memory ? &slice : nullptr;
+    }
+
+    // Copies the title's page at (section, offset) into the window's slice.
+    void copy_window_page(WindowSlice& slice, void* section, std::uint64_t offset) {
+        std::uint64_t size = 0;
+        const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(section, size));
+        if (!view || offset + Window::kPage > size) return;
+        std::memcpy(slice.mapped + offset % Window::kSlice, view + offset, Window::kPage);
+        ++window.pages_copied;
+    }
+
+    // Binds the page changes since the last call (queue slot 31's and XMem's) into the window on `queue`; the
+    // caller holds the submit mutex. Returns the progress value a submit waits for.
+    std::uint64_t flush_window(VkQueue queue) {
+        auto& vk = context->vk;
+        const auto bind = [&](const std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>>& pages) {
+            std::vector<std::vector<VkSparseMemoryBind>> per_buffer(window.buffers.size());
+            for (const auto& [va, backing] : pages) {
+                const std::size_t k = std::size_t(va / Window::kBuffer);
+                const VkDeviceSize at = va % Window::kBuffer;
+                auto& binds = per_buffer[k];
+                if (!binds.empty()) {
+                    auto& last = binds.back();
+                    if (last.resourceOffset + last.size == at && last.memory == backing.first &&
+                        (!last.memory || last.memoryOffset + last.size == backing.second)) {
+                        last.size += Window::kPage;
+                        continue;
+                    }
+                }
+                binds.push_back({at, Window::kPage, backing.first, backing.second, 0});
+            }
+            std::vector<VkSparseBufferMemoryBindInfo> infos;
+            for (std::size_t k = 0; k < per_buffer.size(); ++k)
+                if (!per_buffer[k].empty())
+                    infos.push_back({window.buffers[k], std::uint32_t(per_buffer[k].size()), per_buffer[k].data()});
+            if (infos.empty()) return;
+            const std::uint64_t wait = window.value, signal = window.value + 1;
+            VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+            timeline.waitSemaphoreValueCount = wait ? 1 : 0;
+            timeline.pWaitSemaphoreValues = &wait;
+            timeline.signalSemaphoreValueCount = 1;
+            timeline.pSignalSemaphoreValues = &signal;
+            VkBindSparseInfo sparse{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, &timeline};
+            sparse.waitSemaphoreCount = wait ? 1 : 0;
+            sparse.pWaitSemaphores = &window.progress;
+            sparse.bufferBindCount = std::uint32_t(infos.size());
+            sparse.pBufferBinds = infos.data();
+            sparse.signalSemaphoreCount = 1;
+            sparse.pSignalSemaphores = &window.progress;
+            const VkResult result = vk.vkQueueBindSparse(queue, 1, &sparse, VK_NULL_HANDLE);
+            ++window.bind_calls;
+            if (result == VK_SUCCESS) {
+                window.value = signal;
+            } else {
+                ++window.failed;
+                if (result == VK_ERROR_DEVICE_LOST) context->mark_device_lost();
+                static std::atomic<int> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                    std::fprintf(stderr, "[rt] d3d12: GPU window: vkQueueBindSparse of %zu pages failed (%d)\n",
+                                 pages.size(), int(result));
+            }
+        };
+        if (window.arena_pending) {
+            window.arena_pending = false;
+            std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> arena_pages;
+            // One entry per page coalesces into one bind; the map keeps the code path single.
+            for (VkDeviceSize va = 0; va < window.arena_bound; va += Window::kPage)
+                arena_pages[va] = {arena.memory, va};
+            bind(arena_pages);
+        }
+        window.events.clear();
+        rt::d3d12_xs::take_gpu_page_events(window.events);
+        if (!window.events.empty()) {
+            std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> pages;  // the last change of each page
+            for (const auto& e : window.events) {
+                if (e.va == ~std::uint64_t(0)) {  // DirectStorage wrote the page: its copy, if any, follows
+                    if (WindowSlice* slice = window_slice(e.section, e.offset, false))
+                        copy_window_page(*slice, e.section, e.offset);
+                    continue;
+                }
+                if (e.va % Window::kPage || e.va >= window.size) {
+                    static std::atomic<int> logged{0};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                        std::fprintf(stderr, "[rt] d3d12: GPU window: page 0x%llx is outside it\n",
+                                     static_cast<unsigned long long>(e.va));
+                    continue;
+                }
+                std::pair<VkDeviceMemory, VkDeviceSize> backing{VK_NULL_HANDLE, 0};
+                if (e.section) {
+                    if (WindowSlice* slice = window_slice(e.section, e.offset, true)) {
+                        copy_window_page(*slice, e.section, e.offset);
+                        backing = {slice->memory, e.offset % Window::kSlice};
+                    }
+                    ++window.pages_bound;
+                } else {
+                    ++window.pages_unbound;
+                }
+                if (!backing.first && e.va < window.arena_bound) backing = {arena.memory, e.va};
+                pages[e.va] = backing;
+            }
+            bind(pages);
+        }
+        return window.value;
+    }
 
     bool tiles_share_arena() const { return (sparse_buffer_memory_types & (1u << arena.memory_type)) != 0; }
 
@@ -1722,6 +1887,23 @@ static bool guarded_copy(void* destination, const void* source, std::size_t size
 // A fault would not be survivable: the title's vectored handler takes every access violation as its crash before
 // guarded_copy's __except sees it (a sync_title_arena read past a committed page, run rd3).
 void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_t size) {
+    // XMem's records first: VirtualQuery inside one of its large reservations walks all of it in Wine
+    // (get_vprot_range_size, 13% of the menu's CPU time in run prof3).
+    constexpr std::uint64_t kPage = 64 * 1024;
+    const int mapped = rt::d3d12_xs::query_mapped(source, size);
+    if (mapped == 1) {
+        guarded_copy(destination, reinterpret_cast<const void*>(source), std::size_t(size));
+        return;
+    }
+    if (mapped == 0) {
+        for (std::uint64_t at = source; at < source + size;) {
+            const std::uint64_t end = std::min(source + size, (at / kPage + 1) * kPage);
+            if (rt::d3d12_xs::query_mapped(at, end - at) == 1)
+                guarded_copy(destination + (at - source), reinterpret_cast<const void*>(at), std::size_t(end - at));
+            at = end;
+        }
+        return;
+    }
     const std::uint64_t to = source + size;
     for (std::uint64_t at = source; at < to;) {
         MEMORY_BASIC_INFORMATION mbi{};
@@ -5879,10 +6061,11 @@ public:
                     return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
                 });
         }
-        if (info.buffer_device_address && state_.context->loaded() && !create_arena())
-            std::fprintf(stderr, "[rt] d3d12: the GPU address arena could not be created\n");
         if (const char* w = std::getenv("BOOTYTRAP_WINDOW"); w && w[0] == '1' && state_.context->loaded())
             create_window();
+        if (info.buffer_device_address && state_.context->loaded() && !create_arena())
+            std::fprintf(stderr, "[rt] d3d12: the GPU address arena could not be created\n");
+        if (!state_.window.buffers.empty()) attach_window();
         if (info.conditional_rendering) {
             const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
                 info.get_instance_proc(info.instance, "vkGetPhysicalDeviceProperties"));
@@ -6149,6 +6332,10 @@ public:
         const std::size_t count = std::size_t((want + DeviceState::Window::kBuffer - 1) / DeviceState::Window::kBuffer);
         VkBufferCreateInfo info = state_.sparse_buffer_info(DeviceState::Window::kBuffer);
         info.flags |= VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+        // It stands in for the arena's buffer, which acceleration structures are made in.
+        if (state_.info.ray_tracing)
+            info.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                          VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
         VkBufferOpaqueCaptureAddressCreateInfo at{VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO};
         const auto address_of = [&](VkBuffer b) {
             VkBufferDeviceAddressInfo a{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -6163,6 +6350,7 @@ public:
         const std::uint64_t top = vk.vkGetBufferOpaqueCaptureAddress(dev, &pa);
         vk.vkDestroyBuffer(dev, probe, nullptr);
         const VkDeviceAddress base = (top - (count - 1) * DeviceState::Window::kBuffer) & ~VkDeviceAddress(0x3FFFFF);
+        at.pNext = info.pNext;
         info.pNext = &at;
         for (std::size_t k = 0; k < count; ++k) {
             at.opaqueCaptureAddress = base + k * DeviceState::Window::kBuffer;
@@ -6175,13 +6363,53 @@ public:
                 window.buffers.clear();
                 return false;
             }
+            if (window.buffers.empty()) {
+                VkMemoryRequirements requirements{};
+                vk.vkGetBufferMemoryRequirements(dev, b, &requirements);
+                window.memory_types = requirements.memoryTypeBits;
+            }
             window.buffers.push_back(b);
         }
         window.base = base;
         window.size = count * DeviceState::Window::kBuffer;
-        std::fprintf(stderr, "[rt] d3d12: GPU window: %zu sparse buffers, %.1f GiB from 0x%llx (console VA 0)%s\n",
-                     count, double(window.size) / double(1ull << 30), static_cast<unsigned long long>(base),
-                     state_.info.map_memory_placed ? ", placed CPU mapping available" : ", no placed CPU mapping");
+        std::fprintf(stderr, "[rt] d3d12: GPU window: %zu sparse buffers, %.1f GiB from 0x%llx (console VA 0)\n",
+                     count, double(window.size) / double(1ull << 30), static_cast<unsigned long long>(base));
+        return true;
+    }
+
+    // The arena moves into the window: its memory bound at [0, its size) by the first flush, its buffer replaced by
+    // the window's first, heap_base the window's base. Then title pages are bound as XMem and queue slot 31 map them.
+    bool attach_window() {
+        auto& vk = state_.context->vk;
+        auto& window = state_.window;
+        auto& arena = state_.arena;
+        const auto give_up = [&](const char* why) {
+            std::fprintf(stderr, "[rt] d3d12: GPU window: not used: %s\n", why);
+            for (VkBuffer b : window.buffers) vk.vkDestroyBuffer(state_.info.device, b, nullptr);
+            window.buffers.clear();
+            return false;
+        };
+        if (!arena.buffer || !arena.memory) return give_up("no arena");
+        if (arena.size > DeviceState::Window::kBuffer) return give_up("the arena is larger than a window buffer");
+        if (!(window.memory_types & (1u << arena.memory_type))) return give_up("the arena's memory type cannot be bound");
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+        if (vk.vkCreateSemaphore(state_.info.device, &semaphore, nullptr, &window.progress) != VK_SUCCESS)
+            return give_up("no timeline semaphore");
+        window.arena_bound = arena.size / DeviceState::Window::kPage * DeviceState::Window::kPage;
+        window.arena_pending = true;
+        window.arena_own_buffer = arena.buffer;
+        arena.buffer = window.buffers[0];
+        arena.address = window.base;
+        state_.context->set_heap_base(window.base);
+        state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
+        state_.context->set_arena(arena.buffer, arena.size);
+        state_.context->set_window_flush([this](VkQueue queue) { return state_.flush_window(queue); }, window.progress);
+        const bool listening = rt::d3d12_xs::listen_gpu_pages();
+        std::fprintf(stderr, "[rt] d3d12: GPU window: heap_base 0x%llx, arena bound at [0, 0x%llx)%s\n",
+                     static_cast<unsigned long long>(window.base), static_cast<unsigned long long>(window.arena_bound),
+                     listening ? ", title pages bound as they are mapped" : ", no XMem page source");
         return true;
     }
 
@@ -6191,7 +6419,12 @@ public:
         char text[16] = {};
         size_t length = 0;
         const bool set = getenv_s(&length, text, "BOOTYTRAP_ARENA_MB") == 0 && length > 1;
-        const bootytrap::ArenaLimits limits{state_.info.max_buffer_size, state_.info.max_memory_allocation_size};
+        bootytrap::ArenaLimits limits{state_.info.max_buffer_size, state_.info.max_memory_allocation_size};
+        // With the window the arena's memory is bound in its first buffer, so it fits there.
+        if (!state_.window.buffers.empty())
+            limits.max_buffer_size = limits.max_buffer_size
+                                         ? std::min<VkDeviceSize>(limits.max_buffer_size, DeviceState::Window::kBuffer)
+                                         : DeviceState::Window::kBuffer;
         bootytrap::ArenaSize size = bootytrap::decide_arena_size(set ? text : nullptr, limits);
         auto& arena = state_.arena;
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -6289,8 +6522,23 @@ public:
             state_.bindless.reset();
         }
         state_.report_arena();
-        if (state_.context)
-            for (VkBuffer b : state_.window.buffers) state_.context->vk.vkDestroyBuffer(state_.info.device, b, nullptr);
+        if (state_.context) {
+            auto& vk = state_.context->vk;
+            auto& window = state_.window;
+            std::fprintf(stderr, "[rt] d3d12: GPU window: %llu pages bound, %llu unbound, %llu bind calls (%llu failed), "
+                         "%zu slices\n", static_cast<unsigned long long>(window.pages_bound),
+                         static_cast<unsigned long long>(window.pages_unbound),
+                         static_cast<unsigned long long>(window.bind_calls),
+                         static_cast<unsigned long long>(window.failed), window.slices.size());
+            for (VkBuffer b : window.buffers) vk.vkDestroyBuffer(state_.info.device, b, nullptr);
+            if (window.arena_own_buffer) {
+                state_.arena.buffer = window.arena_own_buffer;
+                window.arena_own_buffer = VK_NULL_HANDLE;
+            }
+            for (const auto& [key, slice] : window.slices)
+                if (slice.memory) vk.vkFreeMemory(state_.info.device, slice.memory, nullptr);
+            if (window.progress) vk.vkDestroySemaphore(state_.info.device, window.progress, nullptr);
+        }
         if (state_.context && state_.arena.buffer) {
             auto& vk = state_.context->vk;
             vk.vkDestroyBuffer(state_.info.device, state_.arena.buffer, nullptr);
@@ -7972,7 +8220,14 @@ public:
         heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
         auto* resource = new Resource(state_, desc, heap, D3D12_HEAP_FLAG_NONE);
         resource->attach_device(identity());
-        const HRESULT hr = resource->create_host_buffer(address);
+        // Mirrored unless BOOTYTRAP_HOST_IMPORT=1: an imported user-pointer allocation costs a walk of all its pages at
+        // every submission (amdgpu validates them), and with the patched libdrm XMem's pages import too: 18 fps menus
+        // in run prof3, 30 mirrored (prof4).
+        static const bool import_pages = [] {
+            const char* v = std::getenv("BOOTYTRAP_HOST_IMPORT");
+            return v && *v == '1';
+        }();
+        const HRESULT hr = import_pages ? resource->create_host_buffer(address) : E_NOTIMPL;
         if (hr == E_INVALIDARG) {
             resource->Release();
             return d3d12_trace::result(method, hr);
