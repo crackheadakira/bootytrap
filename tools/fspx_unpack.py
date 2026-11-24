@@ -17,7 +17,7 @@ as the DLL skips it. The DLL does not check the version word.
 
 Usage:
     python -I fspx_unpack.py <file> [<file> ...] --out DIR [--disasm] [--mcpu gfx1030]
-<file> is the DLL, a .dxbc container or a bare FSPX payload. Writes, per shader, the same layout the game's shader
+<file> is the DLL, a .dxbc container, a bare FSPX payload or a folder of .fspx payloads (tools/fspx_rpf_extract.py). Writes, per shader, the same layout the game's shader
 corpus uses, so tools/rdna2spirv.py can read it:
     DIR/<name>.dxbc          the container (absent for a bare payload)
     DIR/index.json           [{"file": "<name>.dxbc", "stage": "cs", ...}]
@@ -177,7 +177,7 @@ def unpack_payload(payload: bytes):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Unpack the FSPX compute programs in FidelityFX shader containers.")
-    ap.add_argument("files", nargs="+", help="the DLL, .dxbc containers or bare FSPX payloads")
+    ap.add_argument("files", nargs="+", help="the DLL, .dxbc containers, bare FSPX payloads or folders of .fspx payloads")
     ap.add_argument("--out", required=True)
     ap.add_argument("--disasm", action="store_true", help="also write disasm/<name>.s (needs llvm-mc, see LLVM_MC)")
     ap.add_argument("--mcpu", default="gfx1030",
@@ -212,7 +212,14 @@ def main(argv=None) -> int:
             return 2
     index, bad = [], 0
     used_names = set()
+    # A folder stands for the .fspx payloads in it (tools/fspx_rpf_extract.py's output), in name order.
+    files = []
     for path in a.files:
+        if os.path.isdir(path):
+            files += sorted(os.path.join(path, n) for n in os.listdir(path) if n.endswith(".fspx"))
+        else:
+            files.append(path)
+    for path in files:
         try:
             with open(path, "rb") as f:
                 data = f.read()
