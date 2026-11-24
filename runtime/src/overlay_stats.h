@@ -10,7 +10,7 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace leonida::stats {
+namespace bootytrap::stats {
 
 inline std::int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -133,4 +133,4 @@ inline void note_file_read(const wchar_t* path) {
     ++f.reads;
 }
 
-}  // namespace leonida::stats
+}  // namespace bootytrap::stats

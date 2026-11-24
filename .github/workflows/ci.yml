@@ -177,7 +177,7 @@ jobs:
           python-version: "3.12"
       # Some semantic tests assemble and validate the translator's output with spirv-as / spirv-val and skip without
       # them (test_fma_khr, test_bary_fallback, test_image_coherent...). The runner images have neither, so a skip
-      # here reads as a pass. The Linux leg installs SPIRV-Tools and LEONIDA_REQUIRE_SPIRV_TOOLS=1 makes
+      # here reads as a pass. The Linux leg installs SPIRV-Tools and BOOTYTRAP_REQUIRE_SPIRV_TOOLS=1 makes
       # tests/semantic/test_spirv_tools_required.py fail when they are missing, so those tests cannot go quiet again.
       # The Windows leg has no SPIRV-Tools and still skips them.
       - name: Install SPIRV-Tools
@@ -190,7 +190,7 @@ jobs:
           spirv-val --version
       - name: Translator semantic tests
         env:
-          LEONIDA_REQUIRE_SPIRV_TOOLS: ${{ runner.os == 'Linux' && '1' || '0' }}
+          BOOTYTRAP_REQUIRE_SPIRV_TOOLS: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: python -I scripts/run_semantic_tests.py tests/semantic -v
 
   # The Python suites on an Apple Silicon Mac: the standard-library loop of the check job, the translator semantic

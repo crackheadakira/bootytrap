@@ -30,7 +30,7 @@ part identical. The counts are checked here, so a store laid out differently sto
 Usage:
     python -I fspx_rpf_extract.py <shaders.rpf> --out DIR [--check DIR2]
 Writes DIR/<sha256 of the payload>.fspx per distinct payload and DIR/keys.tsv (key, payload name). --check DIR2
-compares with payloads dumped from the title (LEONIDA_FSPX_DUMP): every .fspx there must be among the extracted ones.
+compares with payloads dumped from the title (BOOTYTRAP_FSPX_DUMP): every .fspx there must be among the extracted ones.
 """
 
 import argparse
@@ -155,7 +155,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Extract the native compute programs from shaders.rpf as FSPX payloads.")
     ap.add_argument("rpf", help="the shaders.rpf archive")
     ap.add_argument("--out", required=True, help="folder for the .fspx payloads and keys.tsv")
-    ap.add_argument("--check", help="folder of payloads dumped from the title (LEONIDA_FSPX_DUMP) to compare with")
+    ap.add_argument("--check", help="folder of payloads dumped from the title (BOOTYTRAP_FSPX_DUMP) to compare with")
     a = ap.parse_args(argv)
     with open(a.rpf, "rb") as f:
         rpf = f.read()

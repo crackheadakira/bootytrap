@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "../src/active_input.h"  // leonida::InputFamily (and std::optional) for Config::prompts and active_input()
+#include "../src/active_input.h"  // bootytrap::InputFamily (and std::optional) for Config::prompts and active_input()
 
 namespace rt::gameinput {
 
@@ -28,19 +28,19 @@ enum class DsTriggerMode { Off, Rumble, Resistance };
 enum class KeyboardPadMode { Off, Focused, Always };
 
 struct Config {
-    // LEONIDA_PROMPTS=auto|xbox|playstation|ps5|ps4|ps3|nintendo|keyboard: a family that active_input() reports
+    // BOOTYTRAP_PROMPTS=auto|xbox|playstation|ps5|ps4|ps3|nintendo|keyboard: a family that active_input() reports
     // whatever is in use; unset or auto follows the devices.
-    std::optional<leonida::InputFamily> prompts;
-    uint32_t prompts_switch_ms = 300;  // LEONIDA_PROMPTS_SWITCH_MS, 0..2000: shortest time between two changes
-    DsTriggerMode ds_triggers = DsTriggerMode::Rumble;  // LEONIDA_DS_TRIGGERS=off|rumble|resistance
-    float ds_trigger_gain = 1.0f;                       // LEONIDA_DS_TRIGGER_GAIN, 0..4, scales the effect strength
-    float mouse_sensitivity = 1.0f;                     // LEONIDA_MOUSE_SENSITIVITY, 0.1..10, scales mouse movement
-    uint8_t ds_trigger_frequency = 30;                  // LEONIDA_DS_TRIGGER_FREQ, Hz for the rumble mode, 1..255
-    bool lightbar_set = false;                          // LEONIDA_DS_LIGHTBAR=RRGGBB|off; unset keeps SDL's
+    std::optional<bootytrap::InputFamily> prompts;
+    uint32_t prompts_switch_ms = 300;  // BOOTYTRAP_PROMPTS_SWITCH_MS, 0..2000: shortest time between two changes
+    DsTriggerMode ds_triggers = DsTriggerMode::Rumble;  // BOOTYTRAP_DS_TRIGGERS=off|rumble|resistance
+    float ds_trigger_gain = 1.0f;                       // BOOTYTRAP_DS_TRIGGER_GAIN, 0..4, scales the effect strength
+    float mouse_sensitivity = 1.0f;                     // BOOTYTRAP_MOUSE_SENSITIVITY, 0.1..10, scales mouse movement
+    uint8_t ds_trigger_frequency = 30;                  // BOOTYTRAP_DS_TRIGGER_FREQ, Hz for the rumble mode, 1..255
+    bool lightbar_set = false;                          // BOOTYTRAP_DS_LIGHTBAR=RRGGBB|off; unset keeps SDL's
     uint8_t lightbar[3] = {0, 0, 0};                    //   player colour
-    bool rumble = true;                                 // LEONIDA_RUMBLE=0 turns all rumble off
-    bool background_thread = true;                      // LEONIDA_GAMEINPUT_THREAD=0: poll only from poll()
-    KeyboardPadMode keyboard_pad = KeyboardPadMode::Off;  // LEONIDA_KEYBOARD_PAD=1|focus|always|off
+    bool rumble = true;                                 // BOOTYTRAP_RUMBLE=0 turns all rumble off
+    bool background_thread = true;                      // BOOTYTRAP_GAMEINPUT_THREAD=0: poll only from poll()
+    KeyboardPadMode keyboard_pad = KeyboardPadMode::Off;  // BOOTYTRAP_KEYBOARD_PAD=1|focus|always|off
 };
 
 // The configuration in use. Read from the environment on the first GameInputCreate.
@@ -51,20 +51,20 @@ void reload_config();
 // One step of the backend, on the calling thread: initialise SDL if needed, open new gamepads, close removed ones,
 // take a reading from each, apply pending rumble/trigger output, and deliver queued callbacks unless a dispatcher
 // owns them. With the background thread on (the default) this runs every 2 ms by itself; with it off
-// (LEONIDA_GAMEINPUT_THREAD=0) a test calls it, always from the same thread, because SDL's joystick calls must be.
+// (BOOTYTRAP_GAMEINPUT_THREAD=0) a test calls it, always from the same thread, because SDL's joystick calls must be.
 void poll();
 
 // Number of gamepads currently open by the backend (tests, gameinput_probe).
 int connected_count();
 
-// The kind of device the player used last (src/active_input.h has the rules), or the one LEONIDA_PROMPTS forces.
+// The kind of device the player used last (src/active_input.h has the rules), or the one BOOTYTRAP_PROMPTS forces.
 // The title is told every pad is an Xbox One pad; this is for the runtime's own use, such as button prompt glyphs.
 // Safe from any thread. `generation` goes up by one with each change of `family`, so a reader can check it every
 // frame and act only when it moved. Xbox, generation 0, until the first deliberate input.
 struct ActiveInput {
-    leonida::InputFamily family = leonida::InputFamily::Xbox;
+    bootytrap::InputFamily family = bootytrap::InputFamily::Xbox;
     uint64_t generation = 0;
-    bool forced = false;  // LEONIDA_PROMPTS set the family
+    bool forced = false;  // BOOTYTRAP_PROMPTS set the family
 };
 ActiveInput active_input();
 

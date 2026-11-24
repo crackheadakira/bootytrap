@@ -1,6 +1,6 @@
 // A Dear ImGui window drawn into each presented swapchain image (vulkan_present.h, finish_image): frame timing, GPU
 // work, D3D12 calls by method and the most recent ones, from overlay_stats.h. Display only, no input.
-// LEONIDA_OVERLAY=0 turns it off.
+// BOOTYTRAP_OVERLAY=0 turns it off.
 #pragma once
 
 #ifndef VK_NO_PROTOTYPES
@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <mutex>
 
-namespace leonida {
+namespace bootytrap {
 
 struct OverlayDevice {
     VkInstance instance = VK_NULL_HANDLE;
@@ -43,4 +43,4 @@ private:
     State* state_ = nullptr;
 };
 
-}  // namespace leonida
+}  // namespace bootytrap

@@ -5,7 +5,7 @@
 // __declspec(thread) access in mapped code reads a valid TEB slot. The anchor itself is never used; the loader saves
 // and restores the helper's own block, so the helper's CRT TLS state is not disturbed.
 //
-// One more clone, leonida_tls_host_<pid>_home.dll, is made at process start by reserve_tls_index0: its TLS directory
+// One more clone, bootytrap_tls_host_<pid>_home.dll, is made at process start by reserve_tls_index0: its TLS directory
 // is pointed at gta6rt_tls_home_template below, filled with a copy of the runtime EXE's template, and the runtime EXE
 // moves its TLS from index 0 (which Windows gave it) to that clone's index, so a mapped executable can take index 0.
 // That clone stays loaded until the process ends, and its slot then holds the runtime's live TLS, so nothing in this

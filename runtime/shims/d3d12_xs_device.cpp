@@ -19,13 +19,13 @@
 //
 // The public HLE Freminet/ScarlettX reports five more Xbox device slots (a third-party observation, not a Microsoft
 // ABI); the generic thunk routes them before it forwards anything: 48 CreateCommandQueueX, 73 CreateCommandListX,
-// 78 SetFrameIntervalX, 79 ScheduleFrameEventX and 80 WaitFrameEventX. The slots can be moved with LEONIDA_XS_*_SLOT
+// 78 SetFrameIntervalX, 79 ScheduleFrameEventX and 80 WaitFrameEventX. The slots can be moved with BOOTYTRAP_XS_*_SLOT
 // for a trace that disagrees. The frame-event calls answer from a per-device token counter: there is no vblank source
 // behind the device before a presenter exists, so WaitFrameEventX returns at once with a fresh non-zero token.
 #include "d3d12_xs_device.h"
 #include "d3d12_trace.h"
 #include "xbox_present.h"
-#include "../src/shader_library.h"  // leonida::fspx_payload_from_parts for slot 67
+#include "../src/shader_library.h"  // bootytrap::fspx_payload_from_parts for slot 67
 #include "../src/dstorage_trace.h"
 #include "../src/overlay_stats.h"
 
@@ -231,11 +231,11 @@ unsigned env_device_slot(const char* name, unsigned fallback) {
 const XboxDeviceSlotRoutes& xbox_device_slot_routes() {
     static const XboxDeviceSlotRoutes routes = [] {
         XboxDeviceSlotRoutes r;
-        const unsigned frame_interval = env_device_slot("LEONIDA_XS_FRAME_INTERVAL_SLOT", r.frame_interval);
-        const unsigned schedule_event = env_device_slot("LEONIDA_XS_SCHEDULE_EVENT_SLOT", r.schedule_event);
-        const unsigned wait_event = env_device_slot("LEONIDA_XS_WAIT_EVENT_SLOT", r.wait_event);
-        const unsigned queue_x = env_device_slot("LEONIDA_XS_QUEUE_X_SLOT", r.queue_x);
-        const unsigned list_x = env_device_slot("LEONIDA_XS_LIST_X_SLOT", r.list_x);
+        const unsigned frame_interval = env_device_slot("BOOTYTRAP_XS_FRAME_INTERVAL_SLOT", r.frame_interval);
+        const unsigned schedule_event = env_device_slot("BOOTYTRAP_XS_SCHEDULE_EVENT_SLOT", r.schedule_event);
+        const unsigned wait_event = env_device_slot("BOOTYTRAP_XS_WAIT_EVENT_SLOT", r.wait_event);
+        const unsigned queue_x = env_device_slot("BOOTYTRAP_XS_QUEUE_X_SLOT", r.queue_x);
+        const unsigned list_x = env_device_slot("BOOTYTRAP_XS_LIST_X_SLOT", r.list_x);
         const bool moved = frame_interval != r.frame_interval || schedule_event != r.schedule_event ||
                            wait_event != r.wait_event || queue_x != r.queue_x || list_x != r.list_x;
         r.frame_interval = frame_interval;
@@ -684,11 +684,11 @@ HRESULT create_heap_proxy(ID3D12DescriptorHeap* real, DeviceProxy* device, REFII
 //
 // QueryInterface answers only the interfaces the proxy models (the base chain and its own interface, Fence1 when
 // the real fence has it), like the device and heap proxies, so the COM identity holds and no real object leaks to
-// the title. Leonida's own code reaches the real object through queue_proxy_real_queue / fence_proxy_real_fence /
+// the title. Bootytrap's own code reaches the real object through queue_proxy_real_queue / fence_proxy_real_fence /
 // allocator_proxy_real_allocator.
 //
 // Command allocators (device slot 9) are the third kind: their public chain is 9 slots (Reset at 8). Slot 9 wraps
-// only an allocator that answers kLeonidaCommandAllocatorTag, because a list takes the title's allocator in
+// only an allocator that answers kBootytrapCommandAllocatorTag, because a list takes the title's allocator in
 // CreateCommandList and Reset and only the Vulkan layer's lists resolve a proxy there (CommandAllocator::from);
 // a PC runtime allocator is handed out unchanged until a command-list proxy unwraps it at Reset.
 
@@ -1017,9 +1017,9 @@ std::atomic<void* (*)(std::size_t, std::uint64_t)> g_title_xmem_alloc{nullptr};
 // right after slot 78) and event 2 with offset 0 (RVA 0x2478dea); four arguments as in docs/d3d12_vulkan.md 4.5.
 // Both go to one device-wide FramePacer, the model the Xbox presentation core uses. The pacer only models the origin
 // event (0); other events are recorded and accepted, logged once per value.
-leonida::FramePacer& device_pacer() {
-    static leonida::SteadyFrameClock clock;
-    static leonida::FramePacer pacer(clock);
+bootytrap::FramePacer& device_pacer() {
+    static bootytrap::SteadyFrameClock clock;
+    static bootytrap::FramePacer pacer(clock);
     return pacer;
 }
 
@@ -1041,14 +1041,14 @@ HRESULT xs_schedule_frame_event(std::uint32_t event, std::uint32_t offset_us, st
     const std::uint32_t bit = event < 32 ? (1u << event) : 0u;
     const bool first = bit && !(seen.fetch_or(bit) & bit);
     HRESULT hr = S_OK;
-    if (event == leonida::frame_event_origin) {
+    if (event == bootytrap::frame_event_origin) {
         hr = HRESULT(device_pacer().schedule_frame_event(event, offset_us, flags));
     }
     if (first || FAILED(hr)) {
         std::fprintf(stderr, "[rt] d3d12_xs: ScheduleFrameEventX (slot 79) event %u offset %u us reserved 0x%llx flags "
                      "0x%x -> 0x%08lx%s\n", event, offset_us, static_cast<unsigned long long>(reserved), flags,
                      static_cast<unsigned long>(hr),
-                     event == leonida::frame_event_origin ? "" : " (not the origin event: recorded, not paced)");
+                     event == bootytrap::frame_event_origin ? "" : " (not the origin event: recorded, not paced)");
     }
     return hr;
 }
@@ -1064,9 +1064,9 @@ HRESULT xs_schedule_frame_event(std::uint32_t event, std::uint32_t offset_us, st
 // nothing drawn, which is what the measurement needs; a slot whose result the title uses (a pointer, a count) will
 // still stop it, at a place the log names.
 //
-//   LEONIDA_LIST_PROBE=stop   end the process (exit code 0x4C495354, "LIST") at the first call of a slot not seen
+//   BOOTYTRAP_LIST_PROBE=stop   end the process (exit code 0x4C495354, "LIST") at the first call of a slot not seen
 //                             before past IUnknown, after logging it: one new slot per run.
-//   LEONIDA_LIST_PROBE=off    slot 73 goes to the PC method as before.
+//   BOOTYTRAP_LIST_PROBE=off    slot 73 goes to the PC method as before.
 // Logged per slot: the first 4 calls, then the 10th, 100th, 1000th, ... A summary of every slot's count is printed
 // at process exit and every 4096 probe calls. Queue slot 10 (ExecuteCommandLists) drops probes from its array and
 // logs them; with only probes in it, nothing reaches the real queue.
@@ -1221,7 +1221,7 @@ enum class Mode { log, stop, off };
 Mode mode() {
     static const Mode m = [] {
         char value[16] = {};
-        const DWORD n = GetEnvironmentVariableA("LEONIDA_LIST_PROBE", value, sizeof(value));
+        const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_LIST_PROBE", value, sizeof(value));
         if (n == 0 || n >= sizeof(value)) return Mode::log;
         if (_stricmp(value, "stop") == 0) return Mode::stop;
         if (_stricmp(value, "off") == 0) return Mode::off;
@@ -1273,13 +1273,13 @@ bool should_log(std::uint64_t n) {
     return n == 1;
 }
 
-// LEONIDA_LIST_TRACE=<first>,<count>: every list call whose global sequence number is in that window is logged,
+// BOOTYTRAP_LIST_TRACE=<first>,<count>: every list call whose global sequence number is in that window is logged,
 // so whole frames can be read in order.
 bool in_trace_window(std::uint64_t total) {
     static const std::pair<std::uint64_t, std::uint64_t> window = [] {
         char value[64] = {};
         std::uint64_t first = 0, count = 0;
-        if (GetEnvironmentVariableA("LEONIDA_LIST_TRACE", value, sizeof(value)))
+        if (GetEnvironmentVariableA("BOOTYTRAP_LIST_TRACE", value, sizeof(value)))
             std::sscanf(value, "%llu,%llu", reinterpret_cast<unsigned long long*>(&first),
                         reinterpret_cast<unsigned long long*>(&count));
         return std::pair{first, count};
@@ -1411,21 +1411,21 @@ void diag_queue_dump(ID3D12Resource* r, const char* kind) {
     g_diag_queued.push_back(r);
     r->AddRef();
     char name[96];
-    std::snprintf(name, sizeof(name), "f%llu_%s_%p", (unsigned long long)leonida::diag::frame(), kind,
+    std::snprintf(name, sizeof(name), "f%llu_%s_%p", (unsigned long long)bootytrap::diag::frame(), kind,
                   static_cast<void*>(r));
-    g_diag_dumps.push_back({r, name, leonida::diag::frame() + 3});
+    g_diag_dumps.push_back({r, name, bootytrap::diag::frame() + 3});
 }
 
 ID3D12Resource* diag_target(std::uint64_t handle) {
     if (!handle) return nullptr;
-    leonida::TargetView view{};
+    bootytrap::TargetView view{};
     std::memcpy(&view, reinterpret_cast<const void*>(handle), sizeof(view));
     return reinterpret_cast<ID3D12Resource*>(view.resource);
 }
 
 void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3, std::uint64_t a4,
                std::uint64_t a5) {
-    namespace dg = leonida::diag;
+    namespace dg = bootytrap::diag;
     switch (slot) {
     case 139: dg::log("L%u reset", self->id); break;
     case 9: dg::log("L%u close", self->id); break;
@@ -1517,7 +1517,7 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
 
 // The tables a selected frame's list bound: every descriptor of their first 16 slots, decoded, with what backs it.
 void diag_tables(const Probe& probe) {
-    namespace dg = leonida::diag;
+    namespace dg = bootytrap::diag;
     static std::mutex mutex;
     static std::uint64_t seen_frame = ~0ull;
     static std::vector<std::uint32_t> seen;
@@ -1582,7 +1582,7 @@ void diag_queue_title_textures();
 // bytes each, their count at 0x149187418; per instance the player (+8), active (+0x694), request (+0x698, the movie
 // name at +0x100 in it) and the player's state byte (+0x1c4).
 void diag_movies() {
-    namespace dg = leonida::diag;
+    namespace dg = bootytrap::diag;
     const int count = *reinterpret_cast<const volatile int*>(0x149187418ull);
     dg::log("MOVIES count %d", count);
     for (int i = 0; i < count && i < 8; ++i) {
@@ -1603,15 +1603,15 @@ void diag_movies() {
 bool g_diag_titles_dumped = false;  // this diagnostic run's or capture's title textures are queued
 
 // At each present: the dumps that are due are read back and summarised; F11 starts a capture of the next two frames
-// (leonida::diag::begin_capture), whose folder closes once their dumps are written.
+// (bootytrap::diag::begin_capture), whose folder closes once their dumps are written.
 void diag_capture_key() {
-    namespace dg = leonida::diag;
+    namespace dg = bootytrap::diag;
     static bool down = false;
     bool pressed = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
-    // LEONIDA_CAPTURE_AT=<seconds>: one capture that many seconds after the first present, as if F11 were pressed.
+    // BOOTYTRAP_CAPTURE_AT=<seconds>: one capture that many seconds after the first present, as if F11 were pressed.
     static const ULONGLONG first_present = GetTickCount64();
     static const double capture_at = [] {
-        const char* v = std::getenv("LEONIDA_CAPTURE_AT");
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_AT");
         return v ? std::atof(v) : -1.0;
     }();
     static bool timed_done = false;
@@ -1628,7 +1628,7 @@ void diag_capture_key() {
             std::fprintf(stderr, "[rt] capture: frames %llu and %llu into %s\n", (unsigned long long)first,
                          (unsigned long long)first + 1, dg::state().dir.c_str());
         } else {
-            std::fprintf(stderr, "[rt] capture: not started (no LEONIDA_CAPTURE_DIR, or one still open)\n");
+            std::fprintf(stderr, "[rt] capture: not started (no BOOTYTRAP_CAPTURE_DIR, or one still open)\n");
         }
     }
     down = pressed;
@@ -1638,16 +1638,16 @@ std::atomic<int> g_diag_dumps_pending{0};
 
 void diag_after_present() {
     diag_capture_key();
-    if (leonida::diag::end_capture_if_done(g_diag_dumps_pending.load() != 0)) {
+    if (bootytrap::diag::end_capture_if_done(g_diag_dumps_pending.load() != 0)) {
         std::fprintf(stderr, "[rt] capture: complete\n");
-        // LEONIDA_CAPTURE_EXIT=1: the run ends with its first capture.
-        if (const char* v = std::getenv("LEONIDA_CAPTURE_EXIT"); v && *v == '1') {
-            std::fprintf(stderr, "[rt] capture: exiting (LEONIDA_CAPTURE_EXIT=1)\n");
+        // BOOTYTRAP_CAPTURE_EXIT=1: the run ends with its first capture.
+        if (const char* v = std::getenv("BOOTYTRAP_CAPTURE_EXIT"); v && *v == '1') {
+            std::fprintf(stderr, "[rt] capture: exiting (BOOTYTRAP_CAPTURE_EXIT=1)\n");
             std::fflush(stderr);
             TerminateProcess(GetCurrentProcess(), 0);
         }
     }
-    namespace dg = leonida::diag;
+    namespace dg = bootytrap::diag;
     if (!dg::on()) return;
     if (dg::frame() % 300 == 0) diag_movies();
     std::vector<DiagDump> due;
@@ -1736,11 +1736,11 @@ bool draw_rects(Probe* self, ID3D12GraphicsCommandList* l, UINT count, UINT inst
             for (const auto& e : layout) text += std::string(" ") + (e.SemanticName ? e.SemanticName : "?") +
                                                  std::to_string(e.SemanticIndex) + "@" + std::to_string(e.AlignedByteOffset) +
                                                  "/f" + std::to_string(int(e.Format));
-            leonida::diag::log("L%u RECT %u of %u: layout%s; corner %d", self->id, r, rects, text.c_str(), k);
+            bootytrap::diag::log("L%u RECT %u of %u: layout%s; corner %d", self->id, r, rects, text.c_str(), k);
             for (int i = 0; i < 3; ++i) {
                 float f[6] = {};
                 std::memcpy(f, given[i], std::min<std::size_t>(sizeof(f), stride));
-                leonida::diag::log("L%u   v%d: %g %g %g %g %g %g", self->id, i, f[0], f[1], f[2], f[3], f[4], f[5]);
+                bootytrap::diag::log("L%u   v%d: %g %g %g %g %g %g", self->id, i, f[0], f[1], f[2], f[3], f[4], f[5]);
             }
         }
         const std::uint8_t* v0 = given[(k + 2) % 3];
@@ -1806,10 +1806,10 @@ void diag_snapshot_targets(Probe* self, ID3D12GraphicsCommandList* l) {
         d.resource = target;
         const bool depth = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
         char name[96];
-        std::snprintf(name, sizeof(name), "f%llu_L%u_%s_%p", (unsigned long long)leonida::diag::frame(), self->id,
+        std::snprintf(name, sizeof(name), "f%llu_L%u_%s_%p", (unsigned long long)bootytrap::diag::frame(), self->id,
                       depth ? "ds" : "rt", static_cast<void*>(target));
         d.name = name;
-        d.due = leonida::diag::frame() + 3;
+        d.due = bootytrap::diag::frame() + 3;
         std::lock_guard lock(g_diag_mutex);
         g_diag_dumps.push_back(std::move(d));
     }
@@ -1817,21 +1817,21 @@ void diag_snapshot_targets(Probe* self, ID3D12GraphicsCommandList* l) {
 }
 
 // DEBUG: a captured list's render target 0 after each of its draws, copied by the list itself like
-// diag_snapshot_targets. LEONIDA_CAPTURE_RECT=x,y,w,h crops it (default the whole target) and LEONIDA_CAPTURE_DRAW_MB
+// diag_snapshot_targets. BOOTYTRAP_CAPTURE_RECT=x,y,w,h crops it (default the whole target) and BOOTYTRAP_CAPTURE_DRAW_MB
 // (default 768, 0 off) caps the readback memory one capture's draw snapshots take.
 void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l) {
-    namespace dg = leonida::diag;
+    namespace dg = bootytrap::diag;
     const unsigned draw = self->diag_draws++;
     ID3D12Resource* target = self->diag_rt0;
     if (!target) return;
     static const std::uint64_t budget = [] {
-        const char* v = std::getenv("LEONIDA_CAPTURE_DRAW_MB");
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_DRAW_MB");
         return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 768) << 20;
     }();
     static const D3D12_BOX rect = [] {
         D3D12_BOX b{0, 0, 0, ~0u, ~0u, 1};
         unsigned x = 0, y = 0, w = 0, h = 0;
-        if (const char* v = std::getenv("LEONIDA_CAPTURE_RECT"); v && std::sscanf(v, "%u,%u,%u,%u", &x, &y, &w, &h) == 4)
+        if (const char* v = std::getenv("BOOTYTRAP_CAPTURE_RECT"); v && std::sscanf(v, "%u,%u,%u,%u", &x, &y, &w, &h) == 4)
             b = {x, y, 0, x + w, y + h, 1};
         return b;
     }();
@@ -1854,7 +1854,7 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l) {
     if (!total || g_diag_draw_bytes.fetch_add(total) + total > budget) {
         device->Release();
         static std::atomic<bool> said{false};
-        if (!said.exchange(true)) dg::log("L%u draw %u: draw snapshots over LEONIDA_CAPTURE_DRAW_MB, no more", self->id, draw);
+        if (!said.exchange(true)) dg::log("L%u draw %u: draw snapshots over BOOTYTRAP_CAPTURE_DRAW_MB, no more", self->id, draw);
         return;
     }
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
@@ -1918,8 +1918,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->rect = false;
         self->pipeline = nullptr;
         self->vb0 = {};
-        self->diag = leonida::diag::frame_active();
-        if (self->diag) leonida::diag::log("L%u reset", self->id);
+        self->diag = bootytrap::diag::frame_active();
+        if (self->diag) bootytrap::diag::log("L%u reset", self->id);
         self->open = SUCCEEDED(hr);
         return hr_to_u64(hr);
     }
@@ -2172,9 +2172,9 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
     if (plane && count) presentation->note_issued_token(plane->Token);
     HRESULT hr = presentation->PresentX(static_cast<UINT>(count), plane,
                                         reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
-    leonida::stats::present_x.hit();
-    leonida::stats::present_x_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    leonida::stats::present_x_last_hr.store(static_cast<std::uint32_t>(hr), std::memory_order_relaxed);
+    bootytrap::stats::present_x.hit();
+    bootytrap::stats::present_x_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    bootytrap::stats::present_x_last_hr.store(static_cast<std::uint32_t>(hr), std::memory_order_relaxed);
     // A refused frame still shows something (and the debug overlay with it): a blank present.
     if (FAILED(hr)) presentation->PresentX(0, nullptr, reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
     static std::atomic<int> logged{0};
@@ -2216,7 +2216,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             static std::atomic<std::uint64_t> at_last{0};
             const ULONGLONG now = GetTickCount64();
             ULONGLONG before = last.load();
-            const std::uint64_t count = leonida::stats::present_x.count.load(std::memory_order_relaxed);
+            const std::uint64_t count = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
             if (now - before >= 2000 && last.compare_exchange_strong(before, now)) {
                 const std::uint64_t previous = at_last.exchange(count);
                 std::fprintf(stderr, "[rt] presents: %llu in total, %.1f per second\n", (unsigned long long)count,
@@ -2280,18 +2280,18 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         }
         d3d12_trace::record(child_trace_name<K>(Slot));  // "called": the real object's result is not inspected
         if constexpr (K == ChildKind::queue && Fwd == kQueueSignal) {
-            leonida::stats::fence_signals.hit();
-            leonida::stats::fence_last_value.store(a2, std::memory_order_relaxed);
+            bootytrap::stats::fence_signals.hit();
+            bootytrap::stats::fence_last_value.store(a2, std::memory_order_relaxed);
         }
-        if constexpr (K == ChildKind::queue && Fwd == 10) leonida::stats::execute_lists.hit();
+        if constexpr (K == ChildKind::queue && Fwd == 10) bootytrap::stats::execute_lists.hit();
         if constexpr (K == ChildKind::queue && (Fwd == kQueueSignal || Fwd == kQueueWait)) a1 = unwrap_object(a1);
         if constexpr (K == ChildKind::queue && (Fwd == kQueueSignal || Fwd == kQueueWait)) {  // DEBUG, uncommitted
-            if (leonida::diag::on() && a1) {
+            if (bootytrap::diag::on() && a1) {
                 static std::atomic<unsigned> logged{0};
                 const std::uint64_t done = reinterpret_cast<ID3D12Fence*>(a1)->GetCompletedValue();
                 const bool waits_ahead = Fwd == kQueueWait && a2 > done;
                 if (logged.fetch_add(1) < 400 || waits_ahead)
-                    leonida::diag::log("QUEUE %p %s fence %p value %llu (completed %llu)%s", static_cast<void*>(self),
+                    bootytrap::diag::log("QUEUE %p %s fence %p value %llu (completed %llu)%s", static_cast<void*>(self),
                                        Fwd == kQueueSignal ? "signal" : "WAIT", reinterpret_cast<void*>(a1),
                                        static_cast<unsigned long long>(a2), static_cast<unsigned long long>(done),
                                        waits_ahead ? "  <- waits for a value not reached yet" : "");
@@ -2539,10 +2539,10 @@ HRESULT proxy_wait_frame_event_x(DeviceProxy* self, std::uint64_t event, std::ui
                          static_cast<unsigned long long>(event), static_cast<unsigned long long>(flags),
                          static_cast<unsigned long long>(timeout_ms), static_cast<unsigned long long>(n));
     }
-    if (event == leonida::frame_event_origin && device_pacer().registered()) {
+    if (event == bootytrap::frame_event_origin && device_pacer().registered()) {
         std::uint64_t paced = 0;
-        if (device_pacer().wait_frame_event(leonida::frame_event_origin, leonida::infinite_timeout_ms,
-                                            static_cast<std::uint32_t>(flags), &paced) == leonida::pacer_hr::ok) {
+        if (device_pacer().wait_frame_event(bootytrap::frame_event_origin, bootytrap::infinite_timeout_ms,
+                                            static_cast<std::uint32_t>(flags), &paced) == bootytrap::pacer_hr::ok) {
             *token = paced;
             return S_OK;
         }
@@ -2576,7 +2576,7 @@ HRESULT proxy_create_command_list_x(DeviceProxy* self, std::uint64_t desc_word, 
                      "[rt] d3d12_xs: slot 73 CreateCommandListX desc words 0x%08x 0x%08x -> node mask 0, type %d\n",
                      words[0], words[1], static_cast<int>(type));
 
-    // Leonida wraps its Vulkan allocators; a PC allocator comes back unwrapped and is passed as it is. Pipeline states
+    // Bootytrap wraps its Vulkan allocators; a PC allocator comes back unwrapped and is passed as it is. Pipeline states
     // are not wrapped by this proxy, so initial_state is already the real object (a proxy there is passed through too).
     auto* allocator = allocator_proxy_real_allocator(reinterpret_cast<void*>(allocator_word));
     if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(allocator_word);
@@ -2615,12 +2615,12 @@ HRESULT proxy_create_fence(DeviceProxy* self, std::uint64_t initial_value, std::
     return wrap_child<ChildKind::fence>(static_cast<IUnknown*>(created), self, riid, out);
 }
 
-// True when `allocator` is one whose consumers resolve allocator proxies: Leonida's own Vulkan-layer allocator,
+// True when `allocator` is one whose consumers resolve allocator proxies: Bootytrap's own Vulkan-layer allocator,
 // whose lists (CreateCommandList, Reset) find the real allocator through allocator_proxy_real_allocator. A PC
 // runtime allocator does not answer the tag, and its lists would take a proxy for their own allocator.
 bool resolves_allocator_proxies(IUnknown* allocator) {
     void* found = nullptr;
-    if (FAILED(allocator->QueryInterface(kLeonidaCommandAllocatorTag, &found)) || !found) return false;
+    if (FAILED(allocator->QueryInterface(kBootytrapCommandAllocatorTag, &found)) || !found) return false;
     static_cast<IUnknown*>(found)->Release();  // the implementation pointer starts with its IUnknown chain
     return true;
 }
@@ -2746,7 +2746,7 @@ HRESULT proxy_create_compute_pipeline_state(DeviceProxy* self, const D3D12_COMPU
 // kind 7 (records) at +0x38/+0x40. Translates the console description to a standard D3D12_COMPUTE_PIPELINE_STATE_DESC
 // with CS bytecode pointing at kind 6 and routes it to CreateComputePipelineState on the PC device (slot 11), which
 // on the Vulkan device resolves through the translator. The PC slot 67 is CreateProtectedResourceSession1.
-// DEBUG, uncommitted: with LEONIDA_FSPX_DUMP, the title's whole native compute program store, once: the
+// DEBUG, uncommitted: with BOOTYTRAP_FSPX_DUMP, the title's whole native compute program store, once: the
 // std::unordered_map whose pointer is at 0x1475ddb90 (made by FUN_140938790, read by FUN_142480050), list sentinel at
 // +0x128 and size at +0x130, each node {next, prev, key, description at +0x18}. Every program is written as
 // <dir>\store\<sha256>.fspx, and <dir>\store.tsv lists key, payload name and the parts' sizes: what a static extractor
@@ -2789,13 +2789,13 @@ void dump_native_store(const std::wstring& dir) {
         const std::uint64_t key = *reinterpret_cast<const std::uint64_t*>(node + 0x10);
         const auto* d = reinterpret_cast<const Desc*>(node + 0x18);
         const auto size = [&](int k) { return reinterpret_cast<std::uint64_t>(d->part[2 * k + 1]); };
-        const leonida::FspxPart parts[] = {{0, d->part[0], size(0)}, {1, d->part[2], size(1)},
+        const bootytrap::FspxPart parts[] = {{0, d->part[0], size(0)}, {1, d->part[2], size(1)},
                                            {6, d->part[4], size(2)}, {7, d->part[6], size(3)}};
-        const std::vector<std::uint8_t> payload = leonida::fspx_payload_from_parts(parts);
+        const std::vector<std::uint8_t> payload = bootytrap::fspx_payload_from_parts(parts);
         if (payload.empty()) {
             ++refused;
         } else {
-            const std::string name = leonida::sha256_hex(payload);
+            const std::string name = bootytrap::sha256_hex(payload);
             const std::wstring path = dir + L"\\store\\" + std::wstring(name.begin(), name.end()) + L".fspx";
             if (std::FILE* f = _wfopen(path.c_str(), L"wb")) {
                 std::fwrite(payload.data(), 1, payload.size(), f);
@@ -2844,15 +2844,15 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
     // With kind 0 (the DLL always passes it: its reader refuses a payload without one), the four pairs go on as one
     // FSPX payload, so the device matches the program by its kind-6 and kind-0 keys (docs/fspx.md, "Build and run-time
     // lookup"): two programs with the same code and different dispatch state stay apart. Every pair is checked before
-    // it is read (leonida::fspx_payload_from_parts); an inconsistent one refuses the call. Without kind 0 the kind-6
+    // it is read (bootytrap::fspx_payload_from_parts); an inconsistent one refuses the call. Without kind 0 the kind-6
     // bytes go on alone, as before.
     std::vector<std::uint8_t> payload;
     if (xbox_desc->kind0 || xbox_desc->kind0_size) {
-        const leonida::FspxPart parts[] = {{0, xbox_desc->kind0, xbox_desc->kind0_size},
+        const bootytrap::FspxPart parts[] = {{0, xbox_desc->kind0, xbox_desc->kind0_size},
                                            {1, xbox_desc->kind1, xbox_desc->kind1_size},
                                            {6, xbox_desc->kind6, xbox_desc->kind6_size},
                                            {7, xbox_desc->kind7, xbox_desc->kind7_size}};
-        payload = leonida::fspx_payload_from_parts(parts);
+        payload = bootytrap::fspx_payload_from_parts(parts);
         if (payload.empty()) {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true, std::memory_order_relaxed))
@@ -2867,22 +2867,22 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
         }
         pc_desc.CS.pShaderBytecode = payload.data();
         pc_desc.CS.BytecodeLength = payload.size();
-        // LEONIDA_FSPX_DUMP=<dir>: each distinct payload as <dir>/<sha256>.fspx, for tools/fspx_unpack.py: the title
+        // BOOTYTRAP_FSPX_DUMP=<dir>: each distinct payload as <dir>/<sha256>.fspx, for tools/fspx_unpack.py: the title
         // passes native programs from its data files here, which the build's corpus does not see.
         static const std::wstring dump_dir = [] {
             wchar_t text[MAX_PATH] = {};
-            const DWORD n = GetEnvironmentVariableW(L"LEONIDA_FSPX_DUMP", text, MAX_PATH);
+            const DWORD n = GetEnvironmentVariableW(L"BOOTYTRAP_FSPX_DUMP", text, MAX_PATH);
             return n && n < MAX_PATH ? std::wstring(text) : std::wstring();
         }();
         if (!dump_dir.empty()) {
             static std::once_flag store_once;
             std::call_once(store_once, [] {
                 wchar_t text[MAX_PATH] = {};
-                if (GetEnvironmentVariableW(L"LEONIDA_FSPX_DUMP", text, MAX_PATH)) dump_native_store(text);
+                if (GetEnvironmentVariableW(L"BOOTYTRAP_FSPX_DUMP", text, MAX_PATH)) dump_native_store(text);
             });
             static std::mutex dumped_mutex;
             static std::set<std::string> dumped;
-            const std::string name = leonida::sha256_hex(payload);
+            const std::string name = bootytrap::sha256_hex(payload);
             bool fresh = false;
             {
                 std::lock_guard lock(dumped_mutex);
@@ -2903,15 +2903,15 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
                 static std::FILE* sources = _wfopen((dump_dir + L"\\sources.tsv").c_str(), L"w");
                 if (sources) {
                     const auto code = reinterpret_cast<std::uintptr_t>(xbox_desc->kind6);
-                    leonida::dstorage_trace::Record hit, from;
+                    bootytrap::dstorage_trace::Record hit, from;
                     const auto narrow = [](const std::wstring& w) {
                         char text[520] = {};
                         WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, text, sizeof(text) - 1, nullptr, nullptr);
                         return std::string(text);
                     };
-                    if (leonida::dstorage_trace::find(code, hit)) {
+                    if (bootytrap::dstorage_trace::find(code, hit)) {
                         std::string origin = "-";
-                        if (hit.source && leonida::dstorage_trace::find(hit.source, from))
+                        if (hit.source && bootytrap::dstorage_trace::find(hit.source, from))
                             origin = narrow(from.file) + "@0x" + std::to_string(from.offset) + "+" +
                                      std::to_string(hit.source - from.dest) + " opt 0x" + std::to_string(from.options);
                         std::fprintf(sources, "%s\t%s\t%llu\t%u\t%llu\t0x%llx\t%llu\t%s\n", name.c_str(),
@@ -2931,8 +2931,8 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
                         {7, {xbox_desc->kind7, xbox_desc->kind7_size}}};
                     for (const auto& [kind, part] : others) {
                         const auto at = reinterpret_cast<std::uintptr_t>(part.first);
-                        leonida::dstorage_trace::Record r;
-                        if (at && leonida::dstorage_trace::find(at, r))
+                        bootytrap::dstorage_trace::Record r;
+                        if (at && bootytrap::dstorage_trace::find(at, r))
                             std::fprintf(sources, "%s\tkind%d\t%s\t%llu\t%u\t%llu\t0x%llx\t%llu\t%llu\n",
                                          name.c_str(), kind, r.file.empty() ? "memory" : narrow(r.file).c_str(),
                                          static_cast<unsigned long long>(r.offset), r.source_size,
@@ -3004,8 +3004,8 @@ struct Desc {
 };
 
 std::filesystem::path fssm_directory() {
-    if (const char* dir = std::getenv("LEONIDA_FSSM")) return dir;
-    if (const char* shaders = std::getenv("LEONIDA_SHADERS"))
+    if (const char* dir = std::getenv("BOOTYTRAP_FSSM")) return dir;
+    if (const char* shaders = std::getenv("BOOTYTRAP_SHADERS"))
         return std::filesystem::path(shaders).parent_path() / "dxbc" / "fssm";
     return {};
 }
@@ -3481,7 +3481,7 @@ struct TitleTexture {
     ID3D12Resource* resource;
     // The title's writes to its bytes (src/write_tracker.h): a texture is filled again only when one of its pages was
     // written since the last fill.
-    std::shared_ptr<leonida::write_tracker::Cursor> written;
+    std::shared_ptr<bootytrap::write_tracker::Cursor> written;
     // Its bytes were all mapped once and it was filled. The title makes views of textures whose pages it maps later
     // (XMem), so until then the texture waits, unfilled, and refresh_title_textures looks again at each submit.
     bool ready = false;
@@ -3501,7 +3501,7 @@ std::vector<TitleTexture> g_title_textures;
 // Guards the texture's bytes and says whether any page was written since the last call (true on the first).
 bool title_texture_written(TitleTexture& t) {
     if (!t.written || t.written->region < 0) return true;
-    return leonida::write_tracker::sync(*t.written, t.va, t.va + t.size, [](std::uintptr_t, std::uintptr_t) {});
+    return bootytrap::write_tracker::sync(*t.written, t.va, t.va + t.size, [](std::uintptr_t, std::uintptr_t) {});
 }
 
 void upload_title_texture(const TitleTexture& t);
@@ -3540,7 +3540,7 @@ bool title_range_mapped(std::uint64_t va, std::uint64_t size, Holes* holes = nul
 
 // Guards the texture's bytes and fills it once they are all mapped; false while they are not.
 bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr) {
-    namespace wt = leonida::write_tracker;
+    namespace wt = bootytrap::write_tracker;
     if (t.ready) return true;
     if (!title_range_mapped(t.va, t.size, holes)) return false;
     t.written = std::make_shared<wt::Cursor>(wt::cursor(wt::track(t.va, t.size)));
@@ -3603,8 +3603,8 @@ void refresh_title_textures() {
         }
         ready += t.ready;
     }
-    leonida::stats::title_textures_ready = ready;
-    leonida::stats::title_textures_waiting = std::int64_t(g_title_textures.size()) - ready;
+    bootytrap::stats::title_textures_ready = ready;
+    bootytrap::stats::title_textures_waiting = std::int64_t(g_title_textures.size()) - ready;
 }
 
 // A slot-133 texture: kept (a reference) and filled like a slot-70 one.
@@ -3632,9 +3632,9 @@ void list_probe::diag_queue_title_textures() {
         std::lock_guard lock(g_title_textures_mutex);
         for (const TitleTexture& t : g_title_textures) textures.push_back(t.resource);
     }
-    leonida::diag::log("title textures: %zu", textures.size());
+    bootytrap::diag::log("title textures: %zu", textures.size());
     for (ID3D12Resource* r : textures) {
-        leonida::diag::log("  title texture %s", diag_resource(r).c_str());
+        bootytrap::diag::log("  title texture %s", diag_resource(r).c_str());
         diag_queue_dump(r, "title");
     }
 }
@@ -3900,10 +3900,10 @@ HRESULT proxy_create_committed_resource3(DeviceProxy* self, const D3D12_HEAP_PRO
         D3D12_RESOURCE_DESC pc{};
         std::memcpy(&pc, &desc, sizeof(pc));
         UINT64 size = console_render_target_size(pc);
-        // DEBUG, uncommitted: LEONIDA_ACCOUNT_DOUBLE=1 takes twice the PC size and 64 KiB more (render targets keep
+        // DEBUG, uncommitted: BOOTYTRAP_ACCOUNT_DOUBLE=1 takes twice the PC size and 64 KiB more (render targets keep
         // their console size: the title's budget check counts them), to test whether the title writes a texture's
         // console layout past a block sized by the PC (the heap assert at game+0x187fb).
-        static const bool doubled = std::getenv("LEONIDA_ACCOUNT_DOUBLE") != nullptr;
+        static const bool doubled = std::getenv("BOOTYTRAP_ACCOUNT_DOUBLE") != nullptr;
         if (!size) {
             size = self->real->GetResourceAllocationInfo(0, 1, &pc).SizeInBytes;
             if (doubled && size != ~0ull) size = size * 2 + 0x10000;

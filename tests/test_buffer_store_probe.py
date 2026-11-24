@@ -30,8 +30,8 @@ class BufferStoreProbeTests(unittest.TestCase):
 
     def test_non_gfx10_or_missing_oracle_exits_77(self):
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith("LEONIDA_HW_") and k != "LEONIDA_AMD_CLANG"}
-        env["LEONIDA_AMD_CLANG"] = os.path.join(REPO, "does_not_exist_clang")
+               if not k.startswith("BOOTYTRAP_HW_") and k != "BOOTYTRAP_AMD_CLANG"}
+        env["BOOTYTRAP_AMD_CLANG"] = os.path.join(REPO, "does_not_exist_clang")
         proc = subprocess.run([sys.executable, "-I", PROBE], env=env,
                               capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 77, proc.stderr or proc.stdout)

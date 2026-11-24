@@ -105,7 +105,7 @@ python -I tools/wave64_pipeline_audit.py <spirv>/index.json
 python -I tools/wave64_pipeline_audit.py <spirv>/index.json --manifest pairs.json --strict --report wave64-summary.json
 ```
 
-The audit checks the Vulkan device selected on this PC and respects `LEONIDA_VK_DEVICE`. To assess
+The audit checks the Vulkan device selected on this PC and respects `BOOTYTRAP_VK_DEVICE`. To assess
 another device, save `python -I tools/vk_subgroup_info.py --stage-caps` as UTF-8 JSON on that system and pass the file
 with `--device-info`. The report counts each shader once and each pipeline by its worst stage. It
 contains aggregate counts, capability masks and reason categories. Shader and pipeline names are
@@ -131,7 +131,7 @@ measure shader compile time and reproduce compiler failures on a machine without
 Readback and dispatch correctness still require a Vulkan device that executes commands.
 See the [Mesa DRM shim guide](https://docs.mesa3d.org/ci/drm-shim.html).
 
-From the Leonida root, build the checker and translate a synthetic fixture. The fixture build needs
+From the Bootytrap root, build the checker and translate a synthetic fixture. The fixture build needs
 `spirv-as`, `spirv-val` and LLVM 21 or later with the AMDGPU target. Set `LLVM_MC` if the assembler
 has a versioned name.
 
@@ -182,7 +182,7 @@ VK_DRIVER_FILES="$intel_icd" MESA_SHADER_CACHE_DISABLE=true \
 
 The example selects a Battlemage profile. Use `dg2` for an Alchemist profile or `adl` for Alder Lake.
 On Mesa 26.1.6 all three compiled the example, including when it was rebuilt with
-`LEONIDA_PC_TAIL_UBO=1` to move the push-constant tail to a uniform buffer.
+`BOOTYTRAP_PC_TAIL_UBO=1` to move the push-constant tail to a uniform buffer.
 
 ## Corpus
 

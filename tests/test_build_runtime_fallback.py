@@ -67,12 +67,12 @@ class FallbackBuildsTheHarnesses(unittest.TestCase):
 
     def test_the_pipeline_checker_gets_the_stack_reserve_cmake_gives_it(self):
         """BUILD-1457: a driver compiles on vk_pipeline_check's threads, and AMD's Windows compiler overflows the
-        1 MB PE default. CMake links the checker with /STACK:<LEONIDA_PIPELINE_CHECK_STACK>; the fallback has to pass
+        1 MB PE default. CMake links the checker with /STACK:<BOOTYTRAP_PIPELINE_CHECK_STACK>; the fallback has to pass
         the same number on the checker's own cl line (a /link option applies to that one program)."""
         cmake = (ROOT / "runtime" / "CMakeLists.txt").read_text(encoding="utf-8")
-        reserve = re.search(r"set\(LEONIDA_PIPELINE_CHECK_STACK (\d+)\)", cmake).group(1)
+        reserve = re.search(r"set\(BOOTYTRAP_PIPELINE_CHECK_STACK (\d+)\)", cmake).group(1)
         self.assertGreaterEqual(int(reserve), 8 * 1024 * 1024)
-        self.assertIn("target_link_options(vk_pipeline_check PRIVATE /STACK:${LEONIDA_PIPELINE_CHECK_STACK})", cmake)
+        self.assertIn("target_link_options(vk_pipeline_check PRIVATE /STACK:${BOOTYTRAP_PIPELINE_CHECK_STACK})", cmake)
         lines = [line for line in self.body.splitlines() if "/Fe:vk_pipeline_check.exe" in line]
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], rf"/Fe:vk_pipeline_check\.exe /link (\S+ )*/STACK:{reserve}( |$)")
@@ -111,11 +111,11 @@ class FallbackBuildsTheHarnesses(unittest.TestCase):
         def run_probe(vs_dir: Path, path_dirs: list[Path]) -> tuple[str, str]:
             ps = (
                 "$ErrorActionPreference = 'Stop'\n"
-                "$vs = $env:LEONIDA_VS_DIR\n"
+                "$vs = $env:BOOTYTRAP_VS_DIR\n"
                 + snippet
                 + "\nWrite-Output \"CMAKE=$cmake\"\nWrite-Output \"NINJA=$ninja\"\n"
             )
-            env = dict(os.environ, PATH=";".join(str(p) for p in path_dirs), LEONIDA_VS_DIR=str(vs_dir))
+            env = dict(os.environ, PATH=";".join(str(p) for p in path_dirs), BOOTYTRAP_VS_DIR=str(vs_dir))
             res = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
                 env=env, capture_output=True, text=True, check=True, timeout=30,

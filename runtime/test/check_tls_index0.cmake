@@ -28,7 +28,7 @@ foreach(mode run init)
   file(REMOVE "${trace}")
 endforeach()
 
-set(missing "${TRACE_DIR}/leonida_no_such_temp")
+set(missing "${TRACE_DIR}/bootytrap_no_such_temp")
 file(REMOVE_RECURSE "${missing}")
 foreach(mode run init dry-run)
   execute_process(

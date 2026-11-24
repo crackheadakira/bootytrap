@@ -219,7 +219,7 @@ DWORD host_protection(DWORD protect) {
 }
 
 // VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2 (Windows 10 1803 and later; Wine has them too) are looked up
-// rather than imported so the runtime still loads where they are missing. LEONIDA_XMEM_NO_VIRTUALALLOC2 (any value)
+// rather than imported so the runtime still loads where they are missing. BOOTYTRAP_XMEM_NO_VIRTUALALLOC2 (any value)
 // makes the shim behave as if VirtualAlloc2 were missing, so the test suite runs the fallback below as well
 // (xmem_probe).
 using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
@@ -234,13 +234,13 @@ FARPROC kernelbase_proc(const char* name) {
 
 VirtualAlloc2Fn virtual_alloc2() {
     static const VirtualAlloc2Fn fn = []() -> VirtualAlloc2Fn {
-        if (GetEnvironmentVariableW(L"LEONIDA_XMEM_NO_VIRTUALALLOC2", nullptr, 0) != 0) return nullptr;
+        if (GetEnvironmentVariableW(L"BOOTYTRAP_XMEM_NO_VIRTUALALLOC2", nullptr, 0) != 0) return nullptr;
         return reinterpret_cast<VirtualAlloc2Fn>(reinterpret_cast<void*>(kernelbase_proc("VirtualAlloc2")));
     }();
     return fn;
 }
 
-// The physical-page mapper needs VirtualAlloc2 even when LEONIDA_XMEM_NO_VIRTUALALLOC2 hides it from the aligned
+// The physical-page mapper needs VirtualAlloc2 even when BOOTYTRAP_XMEM_NO_VIRTUALALLOC2 hides it from the aligned
 // reservation path: placeholders have no fallback.
 VirtualAlloc2Fn placeholder_alloc2() {
     static const VirtualAlloc2Fn fn =
@@ -851,7 +851,7 @@ struct MapTimer {
         total_ms += ms;
         const ULONGLONG n = ++calls;
         if (ms >= 50 || n % 200 == 0)
-            leonida::diag::log("XMEM %s %llu pages: %llu ms (%llu calls, %llu ms in all)", what,
+            bootytrap::diag::log("XMEM %s %llu pages: %llu ms (%llu calls, %llu ms in all)", what,
                                static_cast<unsigned long long>(count), ms, n, total_ms.load());
     }
 };

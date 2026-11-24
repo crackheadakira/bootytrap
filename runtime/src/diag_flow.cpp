@@ -1,6 +1,6 @@
 // The diagnostic run's game-flow probes (src/diag_log.h): every call the title makes into Bink2Scarlett.dll, every
 // method it calls on an object xgameruntime's QueryApiImpl hands out, and the files it opens. All of it is off unless
-// LEONIDA_DIAG_DIR is set.
+// BOOTYTRAP_DIAG_DIR is set.
 //
 // The Bink probe forwards six integer arguments, the runtime proxy eight, and log after the call returns, so nothing between the caller and
 // the callee touches the floating-point argument registers. A callee that takes more than six arguments still reads
@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace leonida::diag {
+namespace bootytrap::diag {
 namespace {
 
 using Fn6 = std::uint64_t (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
@@ -159,4 +159,4 @@ void note_open(const wchar_t* path, const void* caller) {
     log("OPEN %s (caller %p)", utf8, caller);
 }
 
-}  // namespace leonida::diag
+}  // namespace bootytrap::diag

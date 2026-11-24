@@ -208,9 +208,9 @@ void cleanup_tls_clones_internal() {
 
 void cleanup_tls_clones_at_exit() { cleanup_tls_clones_internal(); }
 
-// The owner process named by "leonida_tls_host_<pid>_<slot>.dll"; 0 when the name does not carry one.
+// The owner process named by "bootytrap_tls_host_<pid>_<slot>.dll"; 0 when the name does not carry one.
 DWORD clone_owner_pid(const wchar_t* name) {
-    constexpr wchar_t prefix[] = L"leonida_tls_host_";
+    constexpr wchar_t prefix[] = L"bootytrap_tls_host_";
     const wchar_t* p = name;
     for (size_t i = 0; i < sizeof(prefix) / sizeof(wchar_t) - 1; ++i)
         if (*p++ != prefix[i]) return 0;
@@ -242,7 +242,7 @@ bool process_alive(DWORD pid) {
 // (or DeleteFileW fails harmlessly), and a concurrent process between CopyFileW and LoadLibraryExW keeps its file.
 void sweep_stale_tls_clones(const std::filesystem::path& dir) {
     WIN32_FIND_DATAW fd{};
-    const std::filesystem::path pattern = dir / L"leonida_tls_host_*.dll";
+    const std::filesystem::path pattern = dir / L"bootytrap_tls_host_*.dll";
     HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
@@ -315,7 +315,7 @@ bool ensure_primary_tls_host() {
     return host.index != TLS_OUT_OF_INDEXES;
 }
 
-// Copies gta6rt_tls_host.dll (or writes `image`, a changed copy of it) to "leonida_tls_host_<pid>_<tag>.dll" in the
+// Copies gta6rt_tls_host.dll (or writes `image`, a changed copy of it) to "bootytrap_tls_host_<pid>_<tag>.dll" in the
 // clone directory and loads it, so the OS gives the copy an index of its own. On failure the file is gone again and
 // the result has no index. The caller records the clone (g_tls_clones) if it is to be freed at exit. Same locking rule
 // as ensure_primary_tls_host.
@@ -330,7 +330,7 @@ TlsHostModule load_tls_host_clone(const std::wstring& tag, std::filesystem::path
         swept = true;
         sweep_stale_tls_clones(dir);
     }
-    const std::wstring name = L"leonida_tls_host_" + std::to_wstring(GetCurrentProcessId()) + L"_" + tag + L".dll";
+    const std::wstring name = L"bootytrap_tls_host_" + std::to_wstring(GetCurrentProcessId()) + L"_" + tag + L".dll";
     clone_path = dir / name;
     // The staging name must not match the sweep pattern, which only covers final clone names ending in .dll.
     const std::filesystem::path staging = clone_path.wstring() + L".new";

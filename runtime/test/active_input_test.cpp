@@ -7,7 +7,7 @@
 #include <iterator>
 #include <string_view>
 
-using namespace leonida;
+using namespace bootytrap;
 
 #define EXPECT(condition) do { \
     if (!(condition)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } \

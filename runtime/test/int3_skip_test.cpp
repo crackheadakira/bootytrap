@@ -1,4 +1,4 @@
-// LEONIDA_SKIP_INT3 (shims/startup_trace.h): with the variable set and a trace open, an int3 is logged once per
+// BOOTYTRAP_SKIP_INT3 (shims/startup_trace.h): with the variable set and a trace open, an int3 is logged once per
 // address and stepped over, so execution continues. A separate executable because the variable is read once.
 #include <windows.h>
 
@@ -38,7 +38,7 @@ __declspec(noinline) void site_b(int& reached) {
 }  // namespace
 
 int main() {
-    SetEnvironmentVariableW(L"LEONIDA_SKIP_INT3", L"1");  // before the first exception: the flag is read once
+    SetEnvironmentVariableW(L"BOOTYTRAP_SKIP_INT3", L"1");  // before the first exception: the flag is read once
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
     const std::wstring path = std::wstring(temp) + L"int3_skip_test_" + std::to_wstring(GetCurrentProcessId()) + L".jsonl";

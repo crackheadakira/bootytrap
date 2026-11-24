@@ -2,7 +2,7 @@
 // glslang -V --target-env vulkan1.1 -Os --spirv-val predicate_reduce.comp -o predicate_reduce.spv
 #pragma once
 #include <cstdint>
-namespace leonida {
+namespace bootytrap {
 inline constexpr std::uint32_t predicate_reduce_spirv[] = {
     0x07230203u, 0x00010300u, 0x0008000bu, 0x00000024u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
     0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,

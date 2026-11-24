@@ -1,4 +1,4 @@
-# Leonida — Guide de démarrage (`fr`)
+# Bootytrap — Guide de démarrage (`fr`)
 
 > [!NOTE]
 > La documentation en anglais ([`README.md`](../../../README.md), [`CONTRIBUTING.md`](../../../CONTRIBUTING.md) et
@@ -6,9 +6,9 @@
 > et de compilation (synchronisé avec le commit `aa2988cc`). Pour l'état d'avancement du projet, qui change tous les
 > jours, consultez le [`README.md`](../../../README.md).
 
-## Ce qu'est Leonida
+## Ce qu'est Bootytrap
 
-Leonida est un projet de recompilation statique de Grand Theft Auto VI (version Xbox Series) pour le faire tourner
+Bootytrap est un projet de recompilation statique de Grand Theft Auto VI (version Xbox Series) pour le faire tourner
 nativement sous Windows. Il se construit **sur votre PC, à partir de votre propre copie du jeu**. Les shaders RDNA2 de
 la console sont traduits en SPIR-V (Vulkan), les ressources sont lues directement dans votre paquet et le logiciel
 système de la console est réimplémenté sous forme de shims.
@@ -91,7 +91,7 @@ niveaux de dossiers. Il reconnaît la version à la taille de quelques fichiers,
 trouve plusieurs copies, il demande
 laquelle utiliser ; s'il n'en trouve aucune, il vous demande de coller le chemin du dossier. Avant de commencer, il
 vérifie les prérequis et l'espace libre, et liste d'un coup tout ce qui manque. Le résultat va dans
-`Documents\Leonida`. Une compilation interrompue reprend là où elle s'était arrêtée.
+`Documents\Bootytrap`. Une compilation interrompue reprend là où elle s'était arrêtée.
 
 ### Peu d'espace disque
 
@@ -109,7 +109,7 @@ python -I make_game.py --find                          # liste les copies trouv�
 python -I make_game.py --pick                          # ouvre une fenêtre pour choisir le dossier du jeu
 python -I make_game.py --check                         # vérifie votre copie, sans rien compiler
 python -I make_game.py --check --full-check            # vérifie aussi le SHA-256 de chaque fichier (lent)
-python -I make_game.py --game "D:\chemin\vers\le\paquet" --out "D:\Games\Leonida" --work "E:\leonida-work"
+python -I make_game.py --game "D:\chemin\vers\le\paquet" --out "D:\Games\Bootytrap" --work "E:\bootytrap-work"
 python -I make_game.py --stages shaders,assets         # seulement certaines étapes
 python -I make_game.py --game "D:\chemin\vers\le\paquet" --wav  # décode aussi l'Opus en WAV PCM (volumineux)
 python -I make_game.py --wave64-emulate off            # auto (par défaut), on ou off
@@ -156,7 +156,7 @@ encore ce cache.
   membre de `D3D12_VERSIONED_ROOT_SIGNATURE_DESC` : mettez à jour le SDK Windows en `10.0.26100` ou plus récent, par
   le Visual Studio Installer ou avec `winget install Microsoft.WindowsSDK.10.0.26100`, puis supprimez
   `runtime/build` et relancez la configuration.
-- **Plus de place sur `C:`** : passez `--work "D:\leonida-work"` pour placer les fichiers temporaires sur un autre
+- **Plus de place sur `C:`** : passez `--work "D:\bootytrap-work"` pour placer les fichiers temporaires sur un autre
   disque.
 - **Windows refuse de lancer les programmes de test tout juste compilés** (« An Application Control policy has
   blocked this file ») : c'est le Contrôle intelligent des applications de Windows 11. Voir

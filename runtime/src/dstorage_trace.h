@@ -1,6 +1,6 @@
 #pragma once
 
-// DEBUG, uncommitted: where the bytes at an address came from. With LEONIDA_FSPX_DUMP set, every DirectStorage request
+// DEBUG, uncommitted: where the bytes at an address came from. With BOOTYTRAP_FSPX_DUMP set, every DirectStorage request
 // is recorded (file, offset, sizes, options, destination range, or the source address of a memory request), so the
 // slot-67 dump can name the file and offset each native program was loaded from.
 
@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace leonida::dstorage_trace {
+namespace bootytrap::dstorage_trace {
 
 struct Record {
     std::uintptr_t dest = 0, dest_end = 0;
@@ -33,7 +33,7 @@ inline State& state() {
 }
 
 inline bool on() {
-    static const bool enabled = GetEnvironmentVariableW(L"LEONIDA_FSPX_DUMP", nullptr, 0) > 0;
+    static const bool enabled = GetEnvironmentVariableW(L"BOOTYTRAP_FSPX_DUMP", nullptr, 0) > 0;
     return enabled;
 }
 
@@ -56,4 +56,4 @@ inline bool find(std::uintptr_t address, Record& out) {
     return false;
 }
 
-}  // namespace leonida::dstorage_trace
+}  // namespace bootytrap::dstorage_trace

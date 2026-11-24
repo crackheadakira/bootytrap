@@ -5,11 +5,11 @@
 #include <array>
 #include <cstring>
 struct PredicatedCopyControl {
-    static constexpr leonida::ResourceId source_id = 0x10001, destination_id = 0x10002;
+    static constexpr bootytrap::ResourceId source_id = 0x10001, destination_id = 0x10002;
     bool active = false;
     void* mapped = nullptr;
     std::array<unsigned char, 16> input{};
-    bool create(vktest::Device& d, leonida::VulkanContext& context, const VkPhysicalDeviceLimits& limits) {
+    bool create(vktest::Device& d, bootytrap::VulkanContext& context, const VkPhysicalDeviceLimits& limits) {
         active = d.conditional_rendering && d.storage_buffer_8bit;
         if (!active) {
             std::puts("occlusion copy controls: skipped (requires conditional rendering and storageBuffer8BitAccess)");
@@ -23,14 +23,14 @@ struct PredicatedCopyControl {
         for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<unsigned char>(37 * i + 11);
         std::memcpy(source, input.data(), input.size());
         std::memset(mapped, 0xcd, 32);
-        leonida::ResourceBinding a{}, b{};
+        bootytrap::ResourceBinding a{}, b{};
         a.buffer = src; a.size = 16;
         b.buffer = dst; b.size = 32; b.host_readable = true;
         context.add_resource(source_id, a); context.add_resource(destination_id, b);
         return true;
     }
     // Caller has a false predicate set; the first half stays untouched, the second copies after reset.
-    bool record(leonida::CommandList& list) const {
+    bool record(bootytrap::CommandList& list) const {
         return !active || (list.copy_buffer({destination_id, 0, source_id, 0, 16}) &&
             list.set_predication({0, 0, 0}) && list.copy_buffer({destination_id, 16, source_id, 0, 16}));
     }

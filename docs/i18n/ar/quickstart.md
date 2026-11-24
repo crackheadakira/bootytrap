@@ -1,13 +1,13 @@
 <div dir="rtl" lang="ar">
 
-# دليل البدء السريع لمشروع Leonida
+# دليل البدء السريع لمشروع Bootytrap
 
 الوثائق الإنجليزية هي المرجع المعتمد. يستند هذا الدليل إلى المراجعة `561b65a` ويغطي خطوات البدء الأساسية.
 راجع [ملف README بالإنجليزية](../../../README.md#project-status) لمعرفة حالة المشروع الحالية، و[فهرس الوثائق](../../README.md) للمزيد من التفاصيل.
 
-## ما هو Leonida؟
+## ما هو Bootytrap؟
 
-Leonida مشروع لإعادة ترجمة إصدار Xbox Series من Grand Theft Auto VI لتشغيله مباشرةً على Windows.
+Bootytrap مشروع لإعادة ترجمة إصدار Xbox Series من Grand Theft Auto VI لتشغيله مباشرةً على Windows.
 يُبنى المشروع على جهازك من نسختك الخاصة من اللعبة. تُترجم برامج التظليل من RDNA2 إلى SPIR-V لاستخدامها مع Vulkan،
 وتُقرأ الموارد من حزمة اللعبة المحلية، ويُعيد المشروع تنفيذ واجهات النظام التي تحتاجها اللعبة.
 
@@ -40,12 +40,12 @@ Leonida مشروع لإعادة ترجمة إصدار Xbox Series من Grand The
 
 ```powershell
 git clone --recursive https://github.com/ItsNotRexed/Leonida
-cd Leonida
+cd Bootytrap
 ```
 
 انقر نقرًا مزدوجًا على `Build.bat`. يبحث البرنامج عن نسختك على الجهاز. إذا وجد أكثر من نسخة فسيطلب منك الاختيار،
 وإذا لم يجد أي نسخة فسيطلب مسار المجلد. يتحقق من الأدوات والمساحة المتاحة قبل بدء البناء. تُحفظ النتيجة افتراضيًا
-في `Documents\Leonida`، ويمكن استئناف البناء إذا توقف.
+في `Documents\Bootytrap`، ويمكن استئناف البناء إذا توقف.
 
 ### البناء من PowerShell
 
@@ -57,7 +57,7 @@ python -I make_game.py --find
 python -I make_game.py --pick
 python -I make_game.py --check
 python -I make_game.py --check --full-check
-python -I make_game.py --game "D:\path\to\package" --out "D:\Games\Leonida" --work "E:\leonida-work"
+python -I make_game.py --game "D:\path\to\package" --out "D:\Games\Bootytrap" --work "E:\bootytrap-work"
 ```
 
 ترتيب المراحل هو `check` ثم `shaders` ثم `assets` ثم `runtime` ثم `pipelines`.

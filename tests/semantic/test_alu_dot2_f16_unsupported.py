@@ -31,7 +31,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-TOOLS_DIR = os.environ.get("LEONIDA_TOOLS_DIR") or os.path.join(ROOT, "tools")
+TOOLS_DIR = os.environ.get("BOOTYTRAP_TOOLS_DIR") or os.path.join(ROOT, "tools")
 
 for path in (ROOT, TOOLS_DIR, HERE):
     if path not in sys.path:

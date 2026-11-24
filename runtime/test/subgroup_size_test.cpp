@@ -18,7 +18,7 @@
     }                                                            \
 } while (0)
 
-using namespace leonida;
+using namespace bootytrap;
 
 namespace {
 

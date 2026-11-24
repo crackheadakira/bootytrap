@@ -214,7 +214,7 @@ translator's code offsets are into `fspx/<name>.code`.
 
 **Slot 67.** The proxy maps slot 67's description onto `CreateComputePipelineState` (#1714). When kind 0 is in the
 description, which the DLL always passes (its reader refuses a payload without one), the proxy builds one FSPX
-payload from the four pointer and size pairs (`leonida::fspx_payload_from_parts`) and passes that as `CS`, the
+payload from the four pointer and size pairs (`bootytrap::fspx_payload_from_parts`) and passes that as `CS`, the
 bare-payload row above. Two programs with the same code and different dispatch state therefore stay apart at slot 67
 too. Each pair is checked before it is read: a pointer without a size or a size without a pointer, a size over
 16 MiB, or a missing kind 6 refuses the call with `E_INVALIDARG`. Only a description without kind 0 still passes the

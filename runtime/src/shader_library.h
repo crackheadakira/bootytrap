@@ -30,7 +30,7 @@
 #include <mutex>
 #include <cstdio>
 
-namespace leonida {
+namespace bootytrap {
 
 // ---------------------------------------------------------------------------------------------------------------
 // zlib inflate
@@ -998,4 +998,4 @@ private:
     Entries fspx_entries_;
 };
 
-} // namespace leonida
+} // namespace bootytrap

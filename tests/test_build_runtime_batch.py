@@ -16,8 +16,8 @@ class BuildRuntimeBatchTest(unittest.TestCase):
         start = text.index('$bat = Join-Path $out "_build.cmd"')
         writer = text[start:text.index("$p = Start-Process", start)]
 
-        with tempfile.TemporaryDirectory(prefix="leonida & batch ") as directory:
-            checkout = Path(directory) / "Leonida 東京"
+        with tempfile.TemporaryDirectory(prefix="bootytrap & batch ") as directory:
+            checkout = Path(directory) / "Bootytrap 東京"
             checkout.mkdir()
             (checkout / "vcvars64.bat").write_bytes(b"@exit /b 0\r\n")
             driver = Path(directory) / "write-build.ps1"

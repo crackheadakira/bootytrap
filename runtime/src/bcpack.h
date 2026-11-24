@@ -16,7 +16,7 @@
 #include <cstring>
 #include <vector>
 
-namespace leonida::bcpack {
+namespace bootytrap::bcpack {
 
 // BC7's built-in history as tools/bcpack_tables_bptc.load_bc7 resolves the calibrated bc7.json: per entry the 24
 // endpoint values (3 subsets x 2 endpoints x RGBA, 8-bit scaled) and the 32 index values (2 sets x 16 pixels).
@@ -655,4 +655,4 @@ inline Result decode(const std::uint8_t* raw, std::size_t raw_size, int codec, s
     return result;
 }
 
-}  // namespace leonida::bcpack
+}  // namespace bootytrap::bcpack

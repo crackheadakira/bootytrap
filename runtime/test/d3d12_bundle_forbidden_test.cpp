@@ -7,7 +7,7 @@
 // layer (every one of them fails the bundle's Close with E_FAIL, on both adapters, and executing such a bundle
 // crashes the PC runtime, so the parent is only closed for bundles that closed). The layer is held to the same
 // verdict for every call where both host adapters agree; its code for a refused bundle is E_INVALIDARG.
-// Both host adapters always run (LEONIDA_HOST_ADAPTER is not read), except under Wine, where the host is skipped.
+// Both host adapters always run (BOOTYTRAP_HOST_ADAPTER is not read), except under Wine, where the host is skipped.
 // No game data.
 #include "vk_test_device.h"
 #include "d3d12_test_shaders.h"
