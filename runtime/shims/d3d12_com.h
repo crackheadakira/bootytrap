@@ -154,6 +154,8 @@ struct VulkanDeviceInfo {
     bool fragment_shader_barycentric = false;
     bool fragment_shader_interlock = false;
     bool maintenance8 = false;
+    // VK_KHR_maintenance5: VK_FORMAT_A8_UNORM_KHR, which A8_UNORM render targets are drawn in (a_unorm_attachments).
+    bool maintenance5 = false;
     // The instance enabled VK_EXT_debug_utils: SetMarker/BeginEvent/EndEvent become debug labels. Otherwise they
     // do nothing.
     bool debug_utils = false;

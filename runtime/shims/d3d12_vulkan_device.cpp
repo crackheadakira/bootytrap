@@ -573,6 +573,11 @@ constexpr VkFormat srgb_storage_format(VkFormat format) {
     }
 }
 
+// A8_UNORM render targets are drawn in VK_FORMAT_A8_UNORM_KHR (VK_KHR_maintenance5), on the image's R8_UNORM storage
+// (texture_storage_format), so the pixel shader's alpha lands in the one channel and blends with the alpha factors,
+// as on D3D12. Without it an A8 render target is refused, and Scaleform's mask passes with it.
+std::atomic<bool> a_unorm_attachments{false};
+
 // ClearUnorderedAccessView* with rectangles clears through an attachment (vkCmdClearAttachments).
 struct TextureCreateInfo {
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -608,6 +613,14 @@ struct TextureCreateInfo {
             !format.r9g9b9e5_as_r32_uint) {
             info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             view_formats = {format.format, srgb_storage_format(format.format)};
+            format_list.viewFormatCount = 2;
+            format_list.pViewFormats = view_formats.data();
+            info.pNext = &format_list;
+        }
+        if (desc.Format == DXGI_FORMAT_A8_UNORM && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+            a_unorm_attachments.load(std::memory_order_relaxed)) {
+            info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            view_formats = {VK_FORMAT_R8_UNORM, VK_FORMAT_A8_UNORM_KHR};
             format_list.viewFormatCount = 2;
             format_list.pViewFormats = view_formats.data();
             info.pNext = &format_list;
@@ -4464,7 +4477,9 @@ public:
         graphics_.color_formats.assign(desc.NumRenderTargets, VK_FORMAT_UNDEFINED);
         for (UINT i = 0; i < desc.NumRenderTargets; ++i) {
             if (desc.RTVFormats[i] == DXGI_FORMAT_UNKNOWN) continue;
-            graphics_.color_formats[i] = vulkan_format(desc.RTVFormats[i], false).format;
+            graphics_.color_formats[i] = desc.RTVFormats[i] == DXGI_FORMAT_A8_UNORM && a_unorm_attachments.load()
+                                             ? VK_FORMAT_A8_UNORM_KHR
+                                             : vulkan_format(desc.RTVFormats[i], false).format;
             if (graphics_.color_formats[i] == VK_FORMAT_UNDEFINED) {
                 log_once("render-target format not supported yet:", desc.RTVFormats[i]);
                 // DEBUG, uncommitted: which pipelines the unsupported target format refuses.
@@ -7006,7 +7021,12 @@ public:
             const bool typed_bgra8_listed = r && !typed_rgba8 && rgba8_any_order(rd.Format) &&
                                             r->has_castable_formats();
             if (rd.Format == DXGI_FORMAT_A8_UNORM || (desc && desc->Format == DXGI_FORMAT_A8_UNORM)) {
-                view = {};
+                if (rd.Format == DXGI_FORMAT_A8_UNORM && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+                    (!desc || desc->Format == DXGI_FORMAT_UNKNOWN || desc->Format == DXGI_FORMAT_A8_UNORM) &&
+                    a_unorm_attachments.load())
+                    view.format = static_cast<bootytrap::ColorViewFormat>(VK_FORMAT_A8_UNORM_KHR);
+                else
+                    view = {};
             } else if (rd.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
                        (desc && desc->Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
                 if (rd.Format != DXGI_FORMAT_R9G9B9E5_SHAREDEXP || !(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
@@ -10110,6 +10130,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     BOOTYTRAP_INSTANCE(vkGetPhysicalDeviceProperties);
     BOOTYTRAP_INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
     BOOTYTRAP_INSTANCE(vkGetPhysicalDeviceFeatures2);
+    BOOTYTRAP_INSTANCE(vkGetPhysicalDeviceFormatProperties);
     BOOTYTRAP_INSTANCE(vkGetPhysicalDeviceProperties2);
     BOOTYTRAP_INSTANCE(vkEnumerateDeviceExtensionProperties);
     BOOTYTRAP_INSTANCE(vkCreateDevice);
@@ -10469,6 +10490,16 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
             *v13.next() = &interlock;
         }
     }
+    VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    if (has_device_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance5};
+        vkGetPhysicalDeviceFeatures2(info.physical, &query);
+        info.maintenance5 = maintenance5.maintenance5 == VK_TRUE;
+        if (info.maintenance5) {
+            maintenance5.pNext = *v13.next();
+            *v13.next() = &maintenance5;
+        }
+    }
 #ifdef VK_KHR_MAINTENANCE_8_EXTENSION_NAME
     VkPhysicalDeviceMaintenance8FeaturesKHR maintenance8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR};
     if (has_device_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME)) {
@@ -10631,6 +10662,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     if (info.fragment_shader_interlock) device_extensions.push_back(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
 #ifdef VK_KHR_MAINTENANCE_8_EXTENSION_NAME
     if (info.maintenance8) device_extensions.push_back(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    if (info.maintenance5) device_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
 #endif
 #ifdef VK_KHR_SHADER_FMA_EXTENSION_NAME
     if (info.shader_fma) device_extensions.push_back(VK_KHR_SHADER_FMA_EXTENSION_NAME);
@@ -10656,6 +10688,11 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     if (vkCreateDevice(info.physical, &device_info, nullptr, &owned.device) != VK_SUCCESS)
         return fail("vkCreateDevice failed");
     info.device = owned.device;
+    if (info.maintenance5) {
+        VkFormatProperties a8{};
+        vkGetPhysicalDeviceFormatProperties(info.physical, VK_FORMAT_A8_UNORM_KHR, &a8);
+        a_unorm_attachments = (a8.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    }
     owned.destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(owned.device, "vkDestroyDevice"));
     info.command_queues.resize(command_queue_count);
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(vkGetDeviceProcAddr(owned.device, "vkGetDeviceQueue"));
