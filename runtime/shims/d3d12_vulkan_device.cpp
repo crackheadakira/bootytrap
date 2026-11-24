@@ -4007,7 +4007,9 @@ public:
                 return !vertex || layout_feeds(e, desc.InputLayout);
             });
             if (!stage.entry) {
-                std::fprintf(stderr, "[rt] d3d12: no translated %s for FSSM sha256 %s\n", stage.name, hash.c_str());
+                std::fprintf(stderr, "[rt] d3d12: no translated %s for FSSM sha256 %s (vs %s, %u targets, format %u)\n",
+                             stage.name, hash.c_str(), stages[0].entry ? stages[0].entry->name.c_str() : "-",
+                             desc.NumRenderTargets, unsigned(desc.RTVFormats[0]));
                 return E_INVALIDARG;
             }
             if (stage.entry->binding_count) {

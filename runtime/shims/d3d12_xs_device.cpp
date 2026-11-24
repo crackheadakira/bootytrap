@@ -3610,8 +3610,9 @@ void list_probe::diag_queue_title_textures() {
 // Textures the GPU writes that have a console address (slot 127's committed targets, slot 133's placed ones): a view
 // the title makes at that address (slot 70) is a view of the texture itself, as on the console, where both are the
 // same memory. A texture filled from the title's bytes would be overwritten by the CPU's view of that memory (run
-// fps8: bloom targets re-uploaded every frame, 1.4 GiB per 2 s, 2 fps menus). Held; a later texture at the same
-// address replaces it.
+// fps8: bloom targets re-uploaded every frame, 1.4 GiB per 2 s, 2 fps menus). Held for good: a later texture at the
+// same address takes its place here, but descriptors may still name the earlier one, and releasing it then lost the
+// device (run ds1, a submission naming a destroyed buffer object).
 std::mutex g_gpu_textures_mutex;
 std::unordered_map<std::uint64_t, ID3D12Resource*> g_gpu_textures;
 
@@ -3619,9 +3620,7 @@ void register_gpu_texture(std::uint64_t va, ID3D12Resource* resource) {
     if (!va || !resource) return;
     resource->AddRef();
     std::lock_guard lock(g_gpu_textures_mutex);
-    ID3D12Resource*& slot = g_gpu_textures[va];
-    if (slot) slot->Release();
-    slot = resource;
+    g_gpu_textures[va] = resource;
 }
 
 ID3D12Resource* gpu_texture_at(std::uint64_t va, const D3D12_RESOURCE_DESC& desc) {
@@ -3629,7 +3628,10 @@ ID3D12Resource* gpu_texture_at(std::uint64_t va, const D3D12_RESOURCE_DESC& desc
     const auto it = g_gpu_textures.find(va);
     if (it == g_gpu_textures.end()) return nullptr;
     const D3D12_RESOURCE_DESC have = it->second->GetDesc();
-    return have.Width == desc.Width && have.Height == desc.Height ? it->second : nullptr;
+    return have.Dimension == desc.Dimension && have.Width == desc.Width && have.Height == desc.Height &&
+                   have.DepthOrArraySize == desc.DepthOrArraySize
+               ? it->second
+               : nullptr;
 }
 
 bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title_desc,
