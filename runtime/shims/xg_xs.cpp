@@ -28,8 +28,11 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <span>
+#include <vector>
 
 #include "shims.h"
+#include "../src/gfx10_tiling.h"
 
 namespace {
 
@@ -405,6 +408,142 @@ bool linear_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std:
     row_pitch = r.pitch_bytes;
     slice_pitch = static_cast<std::uint32_t>(r.slice2d_size_bytes);
     total = c.layout.size_bytes;
+    return true;
+}
+
+// ---- The console layout of textures the title streams into its own memory ---------------------------------------
+//
+// Streamed texture data lands in the texture's memory in the console's own layout (DirectStorage writes each archive
+// chunk at its offset in the allocation): the AMD Gfx10 compact mip chain of tools/tex_headers.py
+// (compact_surface_layout), validated byte-exact against all 57 retail pools in docs/textures.md. Mips are padded to
+// whole tiles and stored smallest first; the mips that fit half a tile's width and one tile's height, among the last 8
+// (4 KiB tiles) or 12 (64 KiB), share one tile at offset 0. Each mip is tiled with the RDNA2 patterns of
+// src/gfx10_tiling.h. The swizzle mode is the low byte of the title's layout word (0x100 | mode, FUN_144ecc940):
+// 5 SW_4KB_S, 9 and 10 the 64 KiB block (SW_64KB_D in addrlib's naming, the pattern the pools were validated with).
+// Single 2D textures only: arrays, cubemaps and volumes have other layouts (docs/textures_arrays.md).
+
+struct ConsoleMip {
+    std::uint32_t blocks_w = 0, blocks_h = 0;  // elements (pixels, or 4x4 blocks)
+    std::uint64_t offset = 0;                  // of its tiles, or of the tail tile
+    bool in_tail = false;
+    std::uint32_t tile_x = 0, tile_y = 0;      // its origin inside the tail tile, in elements
+};
+
+struct ConsoleLayout {
+    leonida::gfx10::TileMode mode{};
+    std::uint32_t element_bytes = 0, tile_bytes = 0, block_w = 0, block_h = 0;
+    std::uint64_t size = 0;
+    std::vector<ConsoleMip> mips;
+};
+
+bool console_layout(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, ConsoleLayout& out) {
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count > 1)
+        return false;
+    const bool four_k = swizzle == 5;
+    if (!four_k && swizzle != 9 && swizzle != 10) return false;
+    const FormatShape shape = format_shape(static_cast<std::uint32_t>(desc.Format));
+    unsigned log = 0;
+    switch (shape.block_bytes) {
+    case 1: log = 0; break;
+    case 2: log = 1; break;
+    case 4: log = 2; break;
+    case 8: log = 3; break;
+    case 16: log = 4; break;
+    default: return false;
+    }
+    const std::uint64_t width = desc.Width, height = desc.Height;
+    unsigned levels = 0;
+    while ((std::max(width, height) >> levels) > 0) ++levels;
+    const unsigned mips = desc.MipLevels ? desc.MipLevels : levels;
+    if (!width || !height || mips > levels) return false;
+    static constexpr std::uint32_t kOrigin[5][2] = {{16, 16}, {16, 8}, {8, 8}, {8, 4}, {4, 4}};
+    const unsigned half_bits = four_k ? 6 : 8, max_tail = four_k ? 8 : 12;
+    out = {};
+    out.mode = four_k ? leonida::gfx10::TileMode::sw_4kb_s : leonida::gfx10::TileMode::sw_64kb_d;
+    out.element_bytes = shape.block_bytes;
+    out.tile_bytes = four_k ? 4096 : 65536;
+    out.block_w = 1u << (half_bits - log / 2);
+    out.block_h = 1u << (half_bits - (log + 1) / 2);
+    const std::uint64_t ew = (width + shape.block_dim - 1) / shape.block_dim;
+    const std::uint64_t eh = (height + shape.block_dim - 1) / shape.block_dim;
+    unsigned tail = mips;
+    std::vector<std::uint64_t> sizes;
+    for (unsigned i = 0; i < mips; ++i) {
+        const std::uint64_t wc = std::max<std::uint64_t>(1, (ew + (std::uint64_t{1} << i) - 1) >> i);
+        const std::uint64_t hc = std::max<std::uint64_t>(1, (eh + (std::uint64_t{1} << i) - 1) >> i);
+        if (mips > 1 && wc <= out.block_w / 2 && hc <= out.block_h && mips - i <= max_tail) {
+            tail = i;
+            break;
+        }
+        const std::uint64_t pw = (wc + out.block_w - 1) / out.block_w * out.block_w;
+        const std::uint64_t ph = (hc + out.block_h - 1) / out.block_h * out.block_h;
+        sizes.push_back(pw * ph * shape.block_bytes);
+        out.mips.push_back({std::uint32_t(wc), std::uint32_t(hc)});
+    }
+    std::uint64_t at = tail < mips ? out.tile_bytes : 0;
+    for (unsigned i = tail; i-- > 0;) {
+        out.mips[i].offset = at;
+        at += sizes[i];
+    }
+    for (unsigned i = tail; i < mips; ++i) {
+        const unsigned entry = max_tail - 1 - (i - tail);
+        const std::uint32_t moff = entry > 6 ? (16u << entry) : (entry << 8);
+        std::uint32_t x = 0, y = 0;
+        for (unsigned bit = 0; bit < 6; ++bit) {
+            x |= ((moff >> (9 + 2 * bit)) & 1) << bit;
+            y |= ((moff >> (8 + 2 * bit)) & 1) << bit;
+        }
+        ConsoleMip m;
+        m.blocks_w = std::uint32_t(std::max<std::uint64_t>(1, (ew + (std::uint64_t{1} << i) - 1) >> i));
+        m.blocks_h = std::uint32_t(std::max<std::uint64_t>(1, (eh + (std::uint64_t{1} << i) - 1) >> i));
+        m.in_tail = true;
+        m.tile_x = x * kOrigin[log][0];
+        m.tile_y = y * kOrigin[log][1];
+        out.mips.push_back(m);
+    }
+    out.size = at;
+    return true;
+}
+
+// The bytes a texture with this layout word takes in title memory: the console layout's size, or 0 when it has none.
+std::uint64_t tiled_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle) {
+    ConsoleLayout layout;
+    return console_layout(desc, swizzle, layout) ? layout.size : 0;
+}
+
+// Mip `sub` of a tiled texture at `base` (`size` bytes) as linear rows of elements into `linear`. False when the
+// texture has no console layout here (the caller copies it as linear rows).
+bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t sub,
+                       const std::uint8_t* base, std::uint64_t size, std::vector<std::uint8_t>& linear,
+                       std::uint32_t& row_pitch, std::uint32_t& slice_pitch) {
+    ConsoleLayout layout;
+    if (!console_layout(desc, swizzle, layout) || sub >= layout.mips.size() || size < layout.size) return false;
+    const ConsoleMip& m = layout.mips[sub];
+    const std::size_t eb = layout.element_bytes;
+    row_pitch = std::uint32_t(m.blocks_w * eb);
+    slice_pitch = row_pitch * m.blocks_h;
+    linear.assign(std::size_t(slice_pitch), std::uint8_t{0});
+    leonida::gfx10::TiledSurface2D surface;
+    if (!m.in_tail) {
+        if (!leonida::gfx10::TiledSurface2D::make(layout.mode, eb, m.blocks_w, m.blocks_h, surface) ||
+            surface.tile_width() != layout.block_w || surface.tile_height() != layout.block_h ||
+            m.offset + surface.tiled_size() > size)
+            return false;
+        return surface.detile(std::as_bytes(std::span(base + m.offset, surface.tiled_size())),
+                              std::as_writable_bytes(std::span(linear)), row_pitch);
+    }
+    // A tail mip: the whole tail tile detiled, then the mip's rectangle taken from its origin.
+    if (!leonida::gfx10::TiledSurface2D::make(layout.mode, eb, layout.block_w, layout.block_h, surface) ||
+        surface.tiled_size() != layout.tile_bytes || m.tile_x + m.blocks_w > layout.block_w ||
+        m.tile_y + m.blocks_h > layout.block_h)
+        return false;
+    std::vector<std::uint8_t> tile(std::size_t(layout.block_w) * layout.block_h * eb);
+    if (!surface.detile(std::as_bytes(std::span(base, layout.tile_bytes)), std::as_writable_bytes(std::span(tile)),
+                        layout.block_w * eb))
+        return false;
+    for (std::uint32_t y = 0; y < m.blocks_h; ++y)
+        std::memcpy(linear.data() + std::size_t(y) * row_pitch,
+                    tile.data() + (std::size_t(m.tile_y + y) * layout.block_w + m.tile_x) * eb, row_pitch);
     return true;
 }
 
