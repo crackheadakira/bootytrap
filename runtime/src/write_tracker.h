@@ -30,6 +30,7 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+#include "log.h"
 
 namespace bootytrap::write_tracker {
 
@@ -172,7 +173,7 @@ template <class Copy> bool sync(Cursor& c, std::uintptr_t from, std::uintptr_t t
             VirtualQuery(reinterpret_cast<void*>(g.base + p * kPage), &mbi, sizeof(mbi));
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
-                std::fprintf(stderr, "[rt] write tracker: pages at %p (+%zu) cannot be made read-only (error %lu, "
+                BT_WARN("write tracker", "pages at %p (+%zu) cannot be made read-only (error %lu, "
                              "protect 0x%lx, type 0x%lx); they are copied at every sync\n",
                              reinterpret_cast<void*>(g.base + p * kPage), (q - p) * kPage, error, mbi.Protect,
                              mbi.Type);

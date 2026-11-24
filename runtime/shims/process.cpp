@@ -34,6 +34,7 @@
 
 #include "process_shim.h"
 #include "shims.h"
+#include "../src/log.h"
 
 namespace rt::process {
 namespace {
@@ -169,7 +170,7 @@ void __cdecl game_cexit() {
 void __cdecl game_c_exit() {}
 void __stdcall game_exit_process(UINT code) { end_run(static_cast<int>(code)); }
 void __cdecl game_abort() {
-    std::fprintf(stderr, "[rt] process: the game called abort()\n");
+    BT_INFO("process", "the game called abort()\n");
     // The game's signal() import is not shimmed: its handler goes into the host CRT's process-wide table, which
     // std::signal here reads too. UCRT's abort() raises SIGABRT before it terminates; do the same only when a
     // handler is installed, because raising it with the default action would terminate the host process. A handler

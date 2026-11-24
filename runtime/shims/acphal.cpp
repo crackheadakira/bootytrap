@@ -31,6 +31,7 @@
 #include <mutex>
 
 #include "shims.h"
+#include "../src/log.h"
 
 namespace {
 
@@ -49,7 +50,7 @@ uint32_t g_heap_size = 0;
 std::map<uint32_t, uint32_t> g_blocks;  // offset -> size of each live ApuAlloc block
 
 void warn_once(std::atomic<bool>& flag, const char* text) {
-    if (!flag.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[rt] acphal: %s\n", text);
+    if (!flag.exchange(true, std::memory_order_relaxed)) BT_INFO("acphal", "%s\n", text);
 }
 
 // One region for both sizes: a PC has no cached/non-cached split. The single call site's second size is the first

@@ -52,6 +52,7 @@
 #include "gameinput.h"
 #include "gameinput_abi.h"
 #include "shims.h"
+#include "../src/log.h"
 
 using namespace gi;
 
@@ -145,7 +146,7 @@ rt::gameinput::Config read_config() {
     const std::string t = env("BOOTYTRAP_DS_TRIGGERS");
     if (t == "off" || t == "0") c.ds_triggers = rt::gameinput::DsTriggerMode::Off;
     else if (t == "resistance") c.ds_triggers = rt::gameinput::DsTriggerMode::Resistance;
-    else if (!t.empty() && t != "rumble") std::fprintf(stderr, "[rt] gameinput: BOOTYTRAP_DS_TRIGGERS=%s unknown, using rumble\n", t.c_str());
+    else if (!t.empty() && t != "rumble") BT_INFO("gameinput", "BOOTYTRAP_DS_TRIGGERS=%s unknown, using rumble\n", t.c_str());
     if (const std::string g = env("BOOTYTRAP_DS_TRIGGER_GAIN"); !g.empty())
         c.ds_trigger_gain = std::clamp(static_cast<float>(std::atof(g.c_str())), 0.0f, 4.0f);
     if (const std::string g = env("BOOTYTRAP_MOUSE_SENSITIVITY"); !g.empty())
@@ -162,7 +163,7 @@ rt::gameinput::Config read_config() {
             c.lightbar[1] = static_cast<uint8_t>(rgb >> 8);
             c.lightbar[2] = static_cast<uint8_t>(rgb);
         } else {
-            std::fprintf(stderr, "[rt] gameinput: BOOTYTRAP_DS_LIGHTBAR=%s is not RRGGBB or off, ignored\n", l.c_str());
+            BT_INFO("gameinput", "BOOTYTRAP_DS_LIGHTBAR=%s is not RRGGBB or off, ignored\n", l.c_str());
         }
     }
     if (env("BOOTYTRAP_RUMBLE") == "0") c.rumble = false;
@@ -173,7 +174,7 @@ rt::gameinput::Config read_config() {
     if (k == "1" || k == "on" || k == "focus") c.keyboard_pad = rt::gameinput::KeyboardPadMode::Focused;
     else if (k == "always") c.keyboard_pad = rt::gameinput::KeyboardPadMode::Always;
     else if (!k.empty() && k != "0" && k != "off")
-        std::fprintf(stderr, "[rt] gameinput: BOOTYTRAP_KEYBOARD_PAD=%s unknown (1, always or off), keyboard pad off\n",
+        BT_INFO("gameinput", "BOOTYTRAP_KEYBOARD_PAD=%s unknown (1, always or off), keyboard pad off\n",
                      k.c_str());
     using bootytrap::InputFamily;
     const std::string p = env("BOOTYTRAP_PROMPTS");
@@ -184,7 +185,7 @@ rt::gameinput::Config read_config() {
     else if (p == "nintendo" || p == "switch") c.prompts = InputFamily::Nintendo;
     else if (p == "keyboard") c.prompts = InputFamily::Keyboard;
     else if (!p.empty() && p != "auto")
-        std::fprintf(stderr, "[rt] gameinput: BOOTYTRAP_PROMPTS=%s unknown (auto, xbox, playstation, ps5, ps4, ps3, "
+        BT_INFO("gameinput", "BOOTYTRAP_PROMPTS=%s unknown (auto, xbox, playstation, ps5, ps4, ps3, "
                              "nintendo or keyboard), following the devices\n", p.c_str());
     if (const std::string m = env("BOOTYTRAP_PROMPTS_SWITCH_MS"); !m.empty())
         c.prompts_switch_ms = static_cast<uint32_t>(std::clamp(std::atoi(m.c_str()), 0, 2000));
@@ -1012,10 +1013,10 @@ void apply_prompt_config() {
     g_tracker.force(want);
     publish_active();
     if (want)
-        std::fprintf(stderr, "[rt] gameinput: BOOTYTRAP_PROMPTS: input family set to %s\n",
+        BT_INFO("gameinput", "BOOTYTRAP_PROMPTS: input family set to %s\n",
                      bootytrap::input_family_name(*want));
     else
-        std::fprintf(stderr, "[rt] gameinput: BOOTYTRAP_PROMPTS cleared: input family follows the devices (%s now)\n",
+        BT_INFO("gameinput", "BOOTYTRAP_PROMPTS cleared: input family follows the devices (%s now)\n",
                      bootytrap::input_family_name(g_tracker.active()));
 }
 
@@ -1044,7 +1045,7 @@ std::uint32_t scripted_buttons() {
             for (const auto& [n, b] : kNames)
                 if (name == n) out.push_back({b, ULONGLONG(std::atof(item.c_str() + at + 1) * 1000.0)});
         }
-        if (!out.empty()) std::fprintf(stderr, "[rt] gameinput: %zu scripted press(es) (BOOTYTRAP_AUTO_PRESS)\n", out.size());
+        if (!out.empty()) BT_INFO("gameinput", "%zu scripted press(es) (BOOTYTRAP_AUTO_PRESS)\n", out.size());
         return out;
     }();
     if (presses.empty()) return 0;
@@ -1057,7 +1058,7 @@ std::uint32_t scripted_buttons() {
         static ULONGLONG logged_at = ~0ull;
         if (logged_at != p.at_ms) {
             logged_at = p.at_ms;
-            std::fprintf(stderr, "[rt] gameinput: scripted press of button %d at %.1f s (%s)\n", int(p.button),
+            BT_INFO("gameinput", "scripted press of button %d at %.1f s (%s)\n", int(p.button),
                          double(now) / 1000.0, g_scripted_pad.load() ? "real controller" : "keyboard pad");
         }
     }
@@ -1280,7 +1281,7 @@ void open_raw(Device* d, const char* path) {
         // SDL reads Xbox pads on Windows through XInput ("XInput#n"); SDL's hidapi skips their XInput HID interface
         // (&IG_ in the path), which carries no full HID reports, so they have no raw I/O here.
         const bool xinput = path && std::strncmp(path, "XInput#", 7) == 0;
-        std::fprintf(stderr, "[rt] gameinput: %s: no raw HID (%s)\n", d->name.c_str(),
+        BT_INFO("gameinput", "%s: no raw HID (%s)\n", d->name.c_str(),
                      xinput             ? "an XInput pad: SDL's hidapi does not open XInput HID interfaces"
                      : path && *path    ? "its HID device could not be opened"
                                         : "SDL reports no device path");
@@ -1291,7 +1292,7 @@ void open_raw(Device* d, const char* path) {
     std::vector<rt::gameinput::RawReportSize> reports;
     const bool parsed = n > 0 && rt::gameinput::parse_report_descriptor(desc.data(), static_cast<size_t>(n), &reports);
     if (!parsed || reports.empty()) {
-        std::fprintf(stderr, "[rt] gameinput: %s: no raw HID (%s)\n", d->name.c_str(),
+        BT_INFO("gameinput", "%s: no raw HID (%s)\n", d->name.c_str(),
                      n <= 0 ? "no report descriptor" : !parsed ? "malformed report descriptor" : "no reports declared");
         b->close(h);
         return;
@@ -1353,7 +1354,7 @@ void open_pad(SDL_JoystickID jid, uint64_t ts) {
     State& s = g();
     SDL_Gamepad* p = SDL_OpenGamepad(jid);
     if (!p) {
-        std::fprintf(stderr, "[rt] gameinput: cannot open gamepad %u: %s\n", static_cast<unsigned>(jid), SDL_GetError());
+        BT_WARN("gameinput", "cannot open gamepad %u: %s\n", static_cast<unsigned>(jid), SDL_GetError());
         return;
     }
     const char* serial = SDL_GetGamepadSerial(p);
@@ -1484,7 +1485,7 @@ void open_pad(SDL_JoystickID jid, uint64_t ts) {
     d->last_snap = snap;
     push_reading(d, snap, ts);
     queue_event({CbType::Device, d, nullptr, ts, status, GameInputDeviceNoStatus, false, 0});
-    std::fprintf(stderr, "[rt] gameinput: connected %s (%04x:%04x, player %d%s%s%s%s)\n", d->name.c_str(),
+    BT_INFO("gameinput", "connected %s (%04x:%04x, player %d%s%s%s%s)\n", d->name.c_str(),
                  d->info.vendorId, d->info.productId, player + 1, d->is_dualsense ? ", DualSense trigger effects" : "",
                  d->has_trigger_rumble ? ", trigger rumble" : "", d->has_motion ? ", gyro" : "",
                  d->haptic ? ", force feedback" : "");
@@ -1517,7 +1518,7 @@ void close_pad(Device* d, uint64_t ts) {
     d->history.clear();
     s.connected.erase(std::remove(s.connected.begin(), s.connected.end(), d), s.connected.end());
     queue_event({CbType::Device, d, nullptr, ts, GameInputDeviceNoStatus, old, false, 0});
-    std::fprintf(stderr, "[rt] gameinput: disconnected %s\n", d->name.c_str());
+    BT_INFO("gameinput", "disconnected %s\n", d->name.c_str());
 }
 
 void ds_effect(float strength, uint8_t out[11]) {
@@ -1729,7 +1730,7 @@ void raw_mouse_thread() {
     HWND hwnd = CreateWindowExW(0, L"BootytrapRawMouse", L"", 0, 0, 0, 0, 0,
                                 HWND_MESSAGE, nullptr, inst, nullptr);
     if (!hwnd) {
-        std::fprintf(stderr, "[rt] gameinput: no raw mouse input (window: error %lu); using the cursor position\n",
+        BT_WARN("gameinput", "no raw mouse input (window: error %lu); using the cursor position\n",
                      GetLastError());
         return;
     }
@@ -1739,13 +1740,13 @@ void raw_mouse_thread() {
     dev.dwFlags = RIDEV_INPUTSINK;  // also while this (invisible) window has no focus; focus is checked per poll
     dev.hwndTarget = hwnd;
     if (!RegisterRawInputDevices(&dev, 1, sizeof(dev))) {
-        std::fprintf(stderr, "[rt] gameinput: no raw mouse input (register: error %lu); using the cursor position\n",
+        BT_WARN("gameinput", "no raw mouse input (register: error %lu); using the cursor position\n",
                      GetLastError());
         DestroyWindow(hwnd);
         return;
     }
     g_raw_ready = true;
-    std::fprintf(stderr, "[rt] gameinput: raw mouse input on (the right stick does not stop at the screen edge)\n");
+    BT_INFO("gameinput", "raw mouse input on (the right stick does not stop at the screen edge)\n");
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) DispatchMessageW(&m);
 }
@@ -1792,7 +1793,7 @@ bool is_keyboard_pad(SDL_JoystickID jid) { return jid != 0 && jid == g_keyboard.
 void detach_keyboard_pad() {
     if (g_keyboard.js) SDL_CloseJoystick(g_keyboard.js);
     if (g_keyboard.id) SDL_DetachVirtualJoystick(g_keyboard.id);
-    if (g_keyboard.id) std::fprintf(stderr, "[rt] gameinput: keyboard pad removed\n");
+    if (g_keyboard.id) BT_INFO("gameinput", "keyboard pad removed\n");
     g_keyboard = {};
 }
 
@@ -1835,12 +1836,12 @@ bool attach_keyboard_pad() {
     g_keyboard.id = SDL_AttachVirtualJoystick(&d);
     g_keyboard.js = g_keyboard.id ? SDL_OpenJoystick(g_keyboard.id) : nullptr;
     if (!g_keyboard.js) {
-        std::fprintf(stderr, "[rt] gameinput: cannot attach the keyboard pad: %s\n", SDL_GetError());
+        BT_WARN("gameinput", "cannot attach the keyboard pad: %s\n", SDL_GetError());
         detach_keyboard_pad();
         g_keyboard.failed = true;
         return false;
     }
-    std::fprintf(stderr, "[rt] gameinput: keyboard pad attached (arrows d-pad, Enter A, Backspace B, X X, Y Y, "
+    BT_INFO("gameinput", "keyboard pad attached (arrows d-pad, Enter A, Backspace B, X X, Y Y, "
                          "Q/E shoulders, Esc Menu, Tab View, WASD left stick, mouse right stick, right/left "
                          "button LT/RT)\n");
     start_raw_mouse();
@@ -1925,14 +1926,14 @@ bool init_sdl() {
 #endif
     SDL_SetGamepadEventsEnabled(false);  // the shim reads state directly; nothing drains an event queue
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
-        std::fprintf(stderr, "[rt] gameinput: SDL gamepad init failed: %s; no controllers\n", SDL_GetError());
+        BT_WARN("gameinput", "SDL gamepad init failed: %s; no controllers\n", SDL_GetError());
         s.sdl_failed = true;
         return false;
     }
     SDL_SetGamepadEventsEnabled(false);
     s.sdl_ready = true;
     const int v = SDL_GetVersion();
-    std::fprintf(stderr, "[rt] gameinput: SDL %d.%d.%d gamepads\n", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
+    BT_INFO("gameinput", "SDL %d.%d.%d gamepads\n", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
                  SDL_VERSIONNUM_MICRO(v));
     return true;
 }
@@ -1984,7 +1985,7 @@ void poll_once() {
             edge != bootytrap::InputEdge::None) {
             publish_active();
             if (!g_tracker.forced())
-                std::fprintf(stderr, "[rt] gameinput: input in use: %s (%s, %s)\n",
+                BT_INFO("gameinput", "input in use: %s (%s, %s)\n",
                              bootytrap::input_family_name(d->family), d->name.c_str(), bootytrap::input_edge_name(edge));
         }
         // A pad with sensors streams readings at ~125 Hz even when nothing else changes, so motion the title reads

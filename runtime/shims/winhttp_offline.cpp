@@ -37,6 +37,7 @@
 #include <utility>
 
 #include "shims.h"
+#include "../src/log.h"
 
 namespace rt::winhttp {
 namespace {
@@ -190,7 +191,7 @@ BOOL fail(DWORD error) {
 HINTERNET WINAPI open_session(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD flags) {
     static std::once_flag once;
     std::call_once(once, [] {
-        std::fprintf(stderr, "[rt] winhttp: offline; requests fail with ERROR_WINHTTP_CANNOT_CONNECT\n");
+        BT_INFO("winhttp", "offline; requests fail with ERROR_WINHTTP_CANNOT_CONNECT\n");
     });
     return make_handle(Kind::Session, nullptr, (flags & WINHTTP_FLAG_ASYNC) != 0);
 }

@@ -16,6 +16,7 @@
 #include <string>
 #include <tuple>
 #include <vector>
+#include "../src/log.h"
 
 namespace rt::dxgi {
 namespace {
@@ -27,7 +28,7 @@ void stub(const char* method) {
     static std::mutex mutex;
     static std::set<std::string> seen;
     std::lock_guard lock(mutex);
-    if (seen.insert(method).second) std::fprintf(stderr, "[rt] dxgi: unimplemented %s\n", method);
+    if (seen.insert(method).second) BT_INFO("dxgi", "unimplemented %s\n", method);
 }
 
 // IDXGIObject private data, shared by the factory, adapter and swapchain. SetPrivateData keeps a copy of the bytes;

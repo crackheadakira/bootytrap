@@ -14,6 +14,7 @@
 
 #include "shims.h"
 #include "startup_trace.h"
+#include "../src/log.h"
 
 namespace rt::shims {
 namespace {
@@ -188,8 +189,7 @@ extern "C" uint64_t rt_unimplemented(const char* what, const CallInfo* info) {
                                                        ",\"caller\":" + startup_trace::quote(module_offset(info->ret)));
 
     if (policy == UnimplementedPolicy::Stop) {
-        std::fprintf(stderr,
-                     "[rt] STOP: unimplemented import %s called\n"
+        BT_INFO("STOP", "unimplemented import %s called\n"
                      "[rt]   caller   %s\n"
                      "[rt]   rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx\n"
                      "[rt]   return class: %s (BOOTYTRAP_UNIMPLEMENTED=fail returns %s)\n",
@@ -198,18 +198,18 @@ extern "C" uint64_t rt_unimplemented(const char* what, const CallInfo* info) {
                      static_cast<unsigned long long>(info->r9), cls == ReturnClass::HResult ? "hresult" : "other",
                      cls == ReturnClass::HResult ? "E_NOTIMPL" : "0");
         if (IsDebuggerPresent()) {
-            std::fprintf(stderr, "[rt]   debugger attached: breaking; continuing returns the `fail` value\n");
+            BT_INFO("  debugger attached", "breaking; continuing returns the `fail` value\n");
             std::fflush(stderr);
             __debugbreak();
             return fail_value;
         }
-        std::fprintf(stderr, "[rt]   no debugger attached: terminating the process (exit code %d)\n", kStopExitCode);
+        BT_INFO("  no debugger attached", "terminating the process (exit code %d)\n", kStopExitCode);
         std::fflush(stderr);
         TerminateProcess(GetCurrentProcess(), kStopExitCode);
         return 0;  // not reached
     }
     if (first)
-        std::fprintf(stderr, "[rt] unimplemented: %s%s\n", what,
+        BT_INFO("unimplemented", "%s%s\n", what,
                      policy == UnimplementedPolicy::Fail
                          ? (cls == ReturnClass::HResult ? " (returns E_NOTIMPL)" : " (returns 0)")
                          : "");
@@ -281,8 +281,8 @@ void* make_common_stub() {
     rf->UnwindData = kUnwindOffset;
     // Without the table the stub still works; only a stack walk through it (a debugger, an exception) stops there.
     if (!RtlAddFunctionTable(rf, 1, reinterpret_cast<DWORD64>(region)))
-        std::fprintf(stderr, "[rt] RtlAddFunctionTable failed for the unimplemented-import stub (error %lu): "
-                             "stack walks cannot pass through it\n", GetLastError());
+        BT_WARN("unimplemented", "RtlAddFunctionTable failed for the unimplemented-import stub (error %lu): "
+                "stack walks cannot pass through it", GetLastError());
     FlushInstructionCache(GetCurrentProcess(), region, kRegionSize);
     return region;
 }
@@ -307,7 +307,7 @@ UnimplementedPolicy unimplemented_policy() {
         const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_UNIMPLEMENTED", buf, sizeof buf);
         bool valid = true;
         const UnimplementedPolicy parsed = parse_unimplemented_policy(n < sizeof buf ? buf : "?", &valid);
-        if (!valid) std::fprintf(stderr, "[rt] BOOTYTRAP_UNIMPLEMENTED: expected log, fail or stop; using log\n");
+        if (!valid) BT_INFO("BOOTYTRAP_UNIMPLEMENTED", "expected log, fail or stop; using log\n");
         int expected = -1;
         g_policy.compare_exchange_strong(expected, static_cast<int>(parsed));
         p = g_policy.load();
@@ -512,7 +512,7 @@ void* make_unimplemented_thunk(const std::string& dll, const std::string& name) 
 
 void report_called_unimplemented() {
     std::lock_guard lock(g_called_mutex);
-    for (auto& s : g_called) std::fprintf(stderr, "  called: %s\n", s.c_str());
+    for (auto& s : g_called) BT_INFO("unimplemented", "called: %s", s.c_str());
 }
 
 }  // namespace rt::shims

@@ -19,6 +19,7 @@
 #include "../shims/shims.h"
 #include "../shims/startup_trace.h"
 #include "base_reservation.h"
+#include "log.h"
 
 namespace rt {
 
@@ -915,7 +916,7 @@ void install_on_existing_threads(Module& m) {
                 VirtualFree(block, 0, MEM_RELEASE);
                 static std::atomic<bool> logged{false};
                 if (!logged.exchange(true))
-                    std::fprintf(stderr, "[rt] loader: %s: a running thread did not take its TLS block (it ended, or "
+                    BT_INFO("loader", "%s: a running thread did not take its TLS block (it ended, or "
                                          "its TLS array kept changing); mapped thread-local data is not valid on it\n",
                                  m.name.c_str());
                 continue;
@@ -979,7 +980,7 @@ void release_existing_blocks_of_this_thread() {
         try {
             run_callbacks(*m, DLL_THREAD_DETACH);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[rt] loader: thread detach: %s\n", e.what());
+            BT_INFO("loader", "thread detach: %s\n", e.what());
         }
     }
     ExistingThreadsLock lock;
@@ -1012,7 +1013,7 @@ void __cdecl on_host_thread_event(DWORD reason) {
         try {
             forget_ended_thread_id();
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[rt] loader: thread attach: %s\n", e.what());
+            BT_INFO("loader", "thread attach: %s\n", e.what());
         }
         std::array<Module*, kTlsSlotCount> installed{};
         for (size_t slot = 0; slot < kTlsSlotCount; ++slot) {
@@ -1023,7 +1024,7 @@ void __cdecl on_host_thread_event(DWORD reason) {
                 installed[slot] = m;
             } catch (const std::exception& e) {
                 // The thread runs on without this module's TLS (and its callbacks); later slots still get theirs.
-                std::fprintf(stderr, "[rt] loader: thread attach, slot %zu (%s): %s\n", slot, m->name.c_str(),
+                BT_INFO("loader", "thread attach, slot %zu (%s): %s\n", slot, m->name.c_str(),
                              e.what());
             }
         }
@@ -1033,7 +1034,7 @@ void __cdecl on_host_thread_event(DWORD reason) {
             try {
                 run_callbacks(*m, DLL_THREAD_ATTACH);
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[rt] loader: thread attach, slot %zu (%s): %s\n", slot, m->name.c_str(),
+                BT_INFO("loader", "thread attach, slot %zu (%s): %s\n", slot, m->name.c_str(),
                              e.what());
             }
         }
@@ -1043,7 +1044,7 @@ void __cdecl on_host_thread_event(DWORD reason) {
         try {
             release_existing_blocks_of_this_thread();
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[rt] loader: thread detach: %s\n", e.what());
+            BT_INFO("loader", "thread detach: %s\n", e.what());
         }
         for (size_t step = 0; step < kTlsSlotCount; ++step) {
             const size_t i = step < kMaxMappedTlsModules ? kMaxMappedTlsModules - 1 - step : kMainImageSlot;
@@ -1053,7 +1054,7 @@ void __cdecl on_host_thread_event(DWORD reason) {
                 try {
                     if (m->initialised) run_callbacks(*m, DLL_THREAD_DETACH);
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "[rt] loader: thread detach, slot %zu (%s): %s\n", i, m->name.c_str(),
+                    BT_INFO("loader", "thread detach, slot %zu (%s): %s\n", i, m->name.c_str(),
                                  e.what());
                 }
                 // Released even when the callbacks threw: a leaked block would be handed to the OS loader as the
@@ -1217,7 +1218,7 @@ Loader::~Loader() {
         } catch (const std::exception& e) {
             // A module may have changed its callback table since attach. A destructor cannot propagate the validation
             // error; report it and still let DllMain release resources before the image is freed.
-            std::fprintf(stderr, "[rt] TLS process detach failed for %s: %s\n", m.name.c_str(), e.what());
+            BT_WARN("loader", "TLS process detach failed for %s: %s", m.name.c_str(), e.what());
         }
         auto* nt = at<IMAGE_NT_HEADERS64>(m.base, reinterpret_cast<IMAGE_DOS_HEADER*>(m.base)->e_lfanew);
         if ((nt->FileHeader.Characteristics & IMAGE_FILE_DLL) && m.entry_rva) {
@@ -1307,8 +1308,7 @@ void* Loader::load_runtime_module(const std::string& dll_lower, uint32_t flags, 
     // Win32 DONT_RESOLVE_DLL_REFERENCES (0x1) forbids resolving dependencies or running TLS/DllMain; refuse it
     // explicitly instead of silently performing a normal resolving + initialising load.
     if ((flags & DONT_RESOLVE_DLL_REFERENCES) != 0) {
-        std::fprintf(stderr,
-                     "[rt] loader: LoadLibraryEx(%s, DONT_RESOLVE_DLL_REFERENCES) is not supported for bundled DLLs\n",
+        BT_INFO("loader", "LoadLibraryEx(%s, DONT_RESOLVE_DLL_REFERENCES) is not supported for bundled DLLs\n",
                      dll_lower.c_str());
         SetLastError(ERROR_NOT_SUPPORTED);
         return nullptr;
@@ -1319,7 +1319,7 @@ void* Loader::load_runtime_module(const std::string& dll_lower, uint32_t flags, 
             initialise();
             return static_cast<void*>(existing->base);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[rt] loader: run-time initialise of %s failed: %s\n", dll_lower.c_str(), e.what());
+            BT_WARN("loader", "run-time initialise of %s failed: %s\n", dll_lower.c_str(), e.what());
             SetLastError(ERROR_DLL_INIT_FAILED);
             return nullptr;
         }
@@ -1330,13 +1330,13 @@ void* Loader::load_runtime_module(const std::string& dll_lower, uint32_t flags, 
         Module& m = load(candidate);
         mapped = &m;
         initialise();
-        std::fprintf(stderr, "[rt] loader: %s mapped from game_dir (run-time load)\n", m.name.c_str());
+        BT_INFO("loader", "%s mapped from game_dir (run-time load)\n", m.name.c_str());
         return static_cast<void*>(m.base);
     } catch (const std::exception& e) {
         // load() drops a module that failed to map or bind (dependencies included); this also drops one whose
         // initialise() failed, so later GetModuleHandle/LoadLibrary calls don't see it. ~Loader frees it via order_.
         by_name_.erase(module_key(mapped ? mapped->path : candidate));
-        std::fprintf(stderr, "[rt] loader: run-time load of %s failed: %s\n", dll_lower.c_str(), e.what());
+        BT_WARN("loader", "run-time load of %s failed: %s\n", dll_lower.c_str(), e.what());
         SetLastError(ERROR_DLL_INIT_FAILED);
         return nullptr;
     }
@@ -1363,7 +1363,7 @@ void* Loader::resolve_module_export(void* module_handle, const std::string& sym,
             if (binding == Binding::Module) initialise();
             return fn;
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "[rt] loader: forwarder %s from %s failed: %s\n", it->second.c_str(),
+            BT_WARN("loader", "forwarder %s from %s failed: %s\n", it->second.c_str(),
                          target->name.c_str(), e.what());
             return nullptr;
         }
@@ -1631,8 +1631,7 @@ void Loader::initialize_tls(Module& m) {
                 // Mapped on as a DLL is: its code that reads _tls_index works, but its /GA code would read and write
                 // the block in slot 0, which is the runtime's own TLS or the other executable's. gta6rt refuses to
                 // run such an image (main.cpp); a Loader user must not run its code either.
-                std::fprintf(stderr,
-                             "[rt] loader: %s does not get module TLS index 0 (%s); its code built with /GA would use "
+                BT_INFO("loader", "%s does not get module TLS index 0 (%s); its code built with /GA would use "
                              "another module's TLS\n",
                              m.name.c_str(), g_index0.moved ? "another mapped executable holds it" : g_index0.why);
             }

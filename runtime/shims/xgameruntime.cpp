@@ -38,6 +38,7 @@
 
 #include "file_system.h"
 #include "shims.h"
+#include "../src/log.h"
 
 namespace rt::shims {
 bool xgameruntime_user_query(const GUID& class_id, REFIID interface_id, void** out, HRESULT* hr);
@@ -79,7 +80,7 @@ std::atomic<int> g_api_refs{0};
 
 HRESULT api_initialize(const char* which, ULONG gdk_ver, ULONG gs_ver, int mode, const ApiImplOptions* options) {
     if (g_api_refs.fetch_add(1) == 0)
-        std::fprintf(stderr, "[rt] xgameruntime: %s(gdk=%lu, gs=%lu, mode=%#x, options=%s) (offline)\n", which,
+        BT_INFO("xgameruntime", "%s(gdk=%lu, gs=%lu, mode=%#x, options=%s) (offline)\n", which,
                      gdk_ver, gs_ver, mode & 0xFF,
                      options ? (options->is_inline ? "inline game config" : "default game config") : "none");
     return S_OK;
@@ -173,7 +174,7 @@ ULONG STDMETHODCALLTYPE object_release(void* self) {
 template <int Slot> uint64_t STDMETHODCALLTYPE private_slot(void*) {
     static std::atomic<bool> s_logged{false};
     if (!s_logged.exchange(true))
-        std::fprintf(stderr, "[rt] xgameruntime: XThreadingImpl private slot %d called; answering 0\n", Slot);
+        BT_INFO("xgameruntime", "XThreadingImpl private slot %d called; answering 0\n", Slot);
     return 0;
 }
 
@@ -183,7 +184,7 @@ template <int Slot> uint64_t STDMETHODCALLTYPE private_slot(void*) {
 HRESULT STDMETHODCALLTYPE begin_alloc_not_provided(void*) {
     static std::atomic<bool> s_logged{false};
     if (!s_logged.exchange(true))
-        std::fprintf(stderr, "[rt] xgameruntime: XThreadingImpl slot 8 (XAsyncBeginAlloc) called; not provided, "
+        BT_INFO("xgameruntime", "XThreadingImpl slot 8 (XAsyncBeginAlloc) called; not provided, "
                              "returning E_NOTIMPL\n");
     return E_NOTIMPL;
 }
@@ -246,7 +247,7 @@ std::mutex g_error_mutex{};   // guards g_error_callback + g_error_context as on
 HRESULT STDMETHODCALLTYPE error_report(void*, HRESULT hr, const char* message) {
     static std::atomic<int> s_logged{0};
     if (s_logged.fetch_add(1) < 64)
-        std::fprintf(stderr, "[rt] xgameruntime: XErrorReport(0x%08lx, %s)\n", static_cast<unsigned long>(hr),
+        BT_INFO("xgameruntime", "XErrorReport(0x%08lx, %s)\n", static_cast<unsigned long>(hr),
                      message ? message : "(null)");
     std::lock_guard<std::mutex> lock(g_error_mutex);
     if (XErrorCallback cb = g_error_callback.load()) cb(hr, message, g_error_context.load());
@@ -637,7 +638,7 @@ HRESULT WINAPI QueryApiImpl(const GUID* class_id, REFIID interface_id, void** ou
     print_guid(iid, &interface_id);
     static std::atomic<int> s_logged{0};
     if (s_logged.fetch_add(1) < 256)   // one line per request, bounded
-        std::fprintf(stderr, "[rt] xgameruntime: QueryApiImpl(class %s, interface %s): not provided yet\n", cls, iid);
+        BT_INFO("xgameruntime", "QueryApiImpl(class %s, interface %s): not provided yet\n", cls, iid);
     return kClassNotProvided;
 }
 
@@ -663,7 +664,7 @@ HRESULT WINAPI XErrorReport(HRESULT hr, const char* message) { return error_repo
 
 // HRESULT XGameRuntimeInitialize(). Reference counted, as in the GDK: each call needs an XGameRuntimeUninitialize.
 HRESULT __stdcall XGameRuntimeInitialize() {
-    if (g_runtime_refs.fetch_add(1) == 0) std::fprintf(stderr, "[rt] xgameruntime: initialized (offline)\n");
+    if (g_runtime_refs.fetch_add(1) == 0) BT_INFO("xgameruntime", "initialized (offline)\n");
     return S_OK;
 }
 
@@ -1012,7 +1013,7 @@ const GUID* const kPackageIids[] = {&kPackage1, &kPackage2, &kPackage3, &kPackag
 template <int Slot> HRESULT STDMETHODCALLTYPE package_not_implemented(void*) {
     static std::atomic<bool> s_logged{false};
     if (!s_logged.exchange(true))
-        std::fprintf(stderr, "[rt] xgameruntime: XPackageImpl slot %d not implemented offline (E_NOTIMPL)\n", Slot);
+        BT_INFO("xgameruntime", "XPackageImpl slot %d not implemented offline (E_NOTIMPL)\n", Slot);
     return E_NOTIMPL;
 }
 HRESULT STDMETHODCALLTYPE pkg_identifier(void*, size_t size, char* buffer) {
@@ -1120,7 +1121,7 @@ void package_note(const char* what) {
     static std::mutex mutex;
     static std::set<std::string> seen;
     std::lock_guard lock(mutex);
-    if (seen.insert(what).second) std::fprintf(stderr, "[rt] xgameruntime: XPackage %s (first call)\n", what);
+    if (seen.insert(what).second) BT_INFO("xgameruntime", "XPackage %s (first call)\n", what);
 }
 
 bool package_is_ours(const char* id) {
@@ -1209,7 +1210,7 @@ HRESULT CALLBACK package_mount_provider(XAsyncOp op, const XAsyncProviderData* d
 }
 HRESULT STDMETHODCALLTYPE pkg_mount_async(void*, const char* id, XAsyncBlock* async) {
     package_note("MountWithUiAsync");
-    std::fprintf(stderr, "[rt] xgameruntime: XPackageMountWithUiAsync(%s): not installed\n", id ? id : "(null)");
+    BT_INFO("xgameruntime", "XPackageMountWithUiAsync(%s): not installed\n", id ? id : "(null)");
     if (!async) return E_POINTER;
     return XAsyncBegin(async, nullptr, &g_package_mount_identity, "XPackageMountWithUiAsync", package_mount_provider);
 }
@@ -1222,7 +1223,7 @@ HRESULT STDMETHODCALLTYPE pkg_mount_result(void*, XAsyncBlock* async, void** out
 // never runs (the title enumerates kind 1, content).
 HRESULT STDMETHODCALLTYPE pkg_enumerate(void*, uint32_t kind, uint32_t, void*, void*) {
     package_note("EnumeratePackages");
-    std::fprintf(stderr, "[rt] xgameruntime: XPackageEnumeratePackages kind %u: none\n", kind);
+    BT_INFO("xgameruntime", "XPackageEnumeratePackages kind %u: none\n", kind);
     return S_OK;
 }
 
@@ -1314,7 +1315,7 @@ HRESULT STDMETHODCALLTYPE game_get_title_id(void*, uint32_t* title_id) {
     if (!package_title_id(id)) {
         static std::atomic<bool> s_logged{false};
         if (!s_logged.exchange(true))
-            std::fprintf(stderr, "[rt] xgameruntime: XGameGetXboxTitleId: no <TitleId> in MicrosoftGame.Config\n");
+            BT_INFO("xgameruntime", "XGameGetXboxTitleId: no <TitleId> in MicrosoftGame.Config\n");
         return E_FAIL;
     }
     *title_id = id;
@@ -1324,7 +1325,7 @@ HRESULT STDMETHODCALLTYPE game_get_title_id(void*, uint32_t* title_id) {
 // void XLaunchNewGame(const char* exePath, const char* args, XUserHandle defaultUser): on the console this ends the
 // title and starts another. Offline there is no other title to start; the call is logged and returns.
 void STDMETHODCALLTYPE game_launch_new(void*, const char* exe_path, const char* args, void*) {
-    std::fprintf(stderr, "[rt] xgameruntime: XLaunchNewGame(\"%s\", \"%s\") ignored offline\n",
+    BT_INFO("xgameruntime", "XLaunchNewGame(\"%s\", \"%s\") ignored offline\n",
                  exe_path ? exe_path : "", args ? args : "");
 }
 
@@ -1333,7 +1334,7 @@ void STDMETHODCALLTYPE game_launch_new(void*, const char* exe_path, const char* 
 HRESULT STDMETHODCALLTYPE game_restart_on_crash(void*, const char*, uint32_t) {
     static std::atomic<bool> s_logged{false};
     if (!s_logged.exchange(true))
-        std::fprintf(stderr, "[rt] xgameruntime: XLaunchRestartOnCrash: no restart is registered offline\n");
+        BT_INFO("xgameruntime", "XLaunchRestartOnCrash: no restart is registered offline\n");
     return S_OK;
 }
 

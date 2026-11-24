@@ -64,6 +64,7 @@
 #include <shared_mutex>
 #include <thread>
 #include <vector>
+#include "../src/log.h"
 
 namespace rt::d3d12 {
 
@@ -129,7 +130,7 @@ void log_once(const char* what, int value) {
     static std::mutex mutex;
     static std::set<std::pair<std::string, int>> seen;
     std::lock_guard lock(mutex);
-    if (seen.insert({what, value}).second) std::fprintf(stderr, "[rt] d3d12: %s %d\n", what, value);
+    if (seen.insert({what, value}).second) BT_INFO("d3d12", "%s %d\n", what, value);
 }
 
 // Two test settings that make the standalone device look like a GPU with fewer Vulkan queues, so the path where D3D12
@@ -143,7 +144,7 @@ bool queue_test_setting(const char* name, char* text, size_t size, rt::d3d12::Qu
     size_t length = 0;
     if (getenv_s(&length, text, size, name) != 0 || length <= 1) return false;
     if (settings == rt::d3d12::QueueTestSettings::apply) return true;
-    std::fprintf(stderr, "[rt] d3d12: %s is a test setting; the game's device ignores it (all its Vulkan queues)\n",
+    BT_INFO("d3d12", "%s is a test setting; the game's device ignores it (all its Vulkan queues)\n",
                  name);
     return false;
 }
@@ -152,7 +153,7 @@ bool graphics_family_only(rt::d3d12::QueueTestSettings settings) {
     char text[8] = {};
     const bool on = queue_test_setting("BOOTYTRAP_VK_GRAPHICS_FAMILY_ONLY", text, sizeof(text), settings) &&
                     text[0] != '0';
-    if (on) std::fprintf(stderr, "[rt] d3d12: BOOTYTRAP_VK_GRAPHICS_FAMILY_ONLY: every D3D12 queue in the graphics family\n");
+    if (on) BT_INFO("d3d12", "BOOTYTRAP_VK_GRAPHICS_FAMILY_ONLY: every D3D12 queue in the graphics family\n");
     return on;
 }
 
@@ -163,11 +164,11 @@ std::uint32_t max_queues_per_family(rt::d3d12::QueueTestSettings settings) {
     char* end = nullptr;
     const unsigned long value = std::strtoul(text, &end, 10);
     if (end == text || *end || value < 1 || value > most) {
-        std::fprintf(stderr, "[rt] d3d12: BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY=%s is not a number from 1 to %u: ignored\n",
+        BT_INFO("d3d12", "BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY=%s is not a number from 1 to %u: ignored\n",
                      text, most);
         return most;
     }
-    std::fprintf(stderr, "[rt] d3d12: BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY: at most %lu Vulkan queue(s) per family\n",
+    BT_INFO("d3d12", "BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY: at most %lu Vulkan queue(s) per family\n",
                  value);
     return std::uint32_t(value);
 }
@@ -233,17 +234,17 @@ VkPipelineCache create_seeded_pipeline_cache(PFN_vkCreatePipelineCache create_ca
     const PipelineCacheSeed seed(pipeline_cache_path());
     if (!seed.data()) return VK_NULL_HANDLE;
     if (!seed.compatible(identity)) {
-        std::fprintf(stderr, "[rt] d3d12: pipeline_cache.bin does not match this Vulkan device\n");
+        BT_INFO("d3d12", "pipeline_cache.bin does not match this Vulkan device\n");
         return VK_NULL_HANDLE;
     }
     const VkPipelineCacheCreateInfo create{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
                                            nullptr, 0, seed.size(), seed.data()};
     VkPipelineCache cache = VK_NULL_HANDLE;
     if (create_cache(device, &create, nullptr, &cache) != VK_SUCCESS) {
-        std::fprintf(stderr, "[rt] d3d12: Vulkan declined the pipeline cache seed\n");
+        BT_INFO("d3d12", "Vulkan declined the pipeline cache seed\n");
         return VK_NULL_HANDLE;
     }
-    std::fprintf(stderr, "[rt] d3d12: loaded %zu bytes from pipeline_cache.bin\n", seed.size());
+    BT_INFO("d3d12", "loaded %zu bytes from pipeline_cache.bin\n", seed.size());
     return cache;
 }
 
@@ -263,18 +264,17 @@ void report_subgroup_unavailable(const bootytrap::ShaderEntry& entry, const boot
     const bool emulable = entry.stage == "cs" || entry.stage == "ms";
     const std::string so_far =
         names.size() > 1 ? " (shaders of this stage so far: " + std::to_string(names.size()) + ")" : "";
-    std::fprintf(stderr,
-                 "[rt] d3d12: %s (%s) is a %u-wide shader but this device cannot require that subgroup size for the "
+    BT_WARN("d3d12", "%s (%s) is a %u-wide shader but this device cannot require that subgroup size for the "
                  "stage (device sizes %u..%u, default %u, subgroupSizeControl %s); it runs at the device's size and "
                  "is inexact where lanes of the other half matter%s\n",
                  entry.name.c_str(), entry.stage.c_str(), request.wanted, caps.min_size, caps.max_size,
                  caps.default_size, caps.subgroup_size_control ? "on" : "off",
                  so_far.c_str());
     if (emulable && request.wanted == 64)
-        std::fprintf(stderr, "[rt] d3d12: translate wave64 %s shaders with --wave64-emulate for this GPU "
+        BT_INFO("d3d12", "translate wave64 %s shaders with --wave64-emulate for this GPU "
                              "(make_game.py --wave64-emulate auto does)\n", entry.stage.c_str());
     else if (request.wanted == 64)
-        std::fprintf(stderr, "[rt] d3d12: no emulation exists for wave64 %s shaders yet (docs/d3d12_vulkan.md, "
+        BT_INFO("d3d12", "no emulation exists for wave64 %s shaders yet (docs/d3d12_vulkan.md, "
                              "subgroup size)\n", entry.stage.c_str());
 }
 
@@ -792,7 +792,7 @@ struct DeviceState {
         bootytrap::stats::compute_described = std::int64_t(live.size());
         bootytrap::stats::compute_compiled = std::int64_t(compiled);
         if (evicted)
-            std::fprintf(stderr, "[rt] d3d12: compute pipelines: %zu described, %zu compiled, %zu evicted now\n",
+            BT_DEBUG("d3d12", "compute pipelines: %zu described, %zu compiled, %zu evicted now\n",
                          live.size(), compiled, evicted);
     }
 
@@ -882,7 +882,7 @@ struct DeviceState {
             const bool written = std::fwrite(data.data(), 1, data.size(), f) == data.size();
             const bool closed = std::fclose(f) == 0;
             if (written && closed && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-                std::fprintf(stderr, "[rt] d3d12: pipeline cache saved (%zu MiB)\n", data.size() >> 20);
+                BT_DEBUG("d3d12", "pipeline cache saved (%zu MiB)\n", data.size() >> 20);
                 return data.size();
             }
             DeleteFileW(temp.c_str());
@@ -1013,7 +1013,7 @@ struct DeviceState {
         slice.mapped = static_cast<std::uint8_t*>(mapped);
         static std::atomic<int> logged{0};
         if (!slice.memory || logged.fetch_add(1, std::memory_order_relaxed) < 8)
-            std::fprintf(stderr, "[rt] d3d12: GPU window: %s slice %llu of section %p (%llu MiB)%s%d\n",
+            BT_DEBUG("d3d12", "GPU window: %s slice %llu of section %p (%llu MiB)%s%d\n",
                          slice.memory ? "allocated" : "could not allocate", static_cast<unsigned long long>(index),
                          section, static_cast<unsigned long long>(bytes >> 20), slice.memory ? "" : ": ",
                          slice.memory ? 0 : int(result));
@@ -1076,7 +1076,7 @@ struct DeviceState {
                 if (result == VK_ERROR_DEVICE_LOST) context->mark_device_lost();
                 static std::atomic<int> logged{0};
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-                    std::fprintf(stderr, "[rt] d3d12: GPU window: vkQueueBindSparse of %zu pages failed (%d)\n",
+                    BT_DEBUG("d3d12", "GPU window: vkQueueBindSparse of %zu pages failed (%d)\n",
                                  pages.size(), int(result));
             }
         };
@@ -1101,7 +1101,7 @@ struct DeviceState {
                 if (e.va % Window::kPage || e.va >= window.size) {
                     static std::atomic<int> logged{0};
                     if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-                        std::fprintf(stderr, "[rt] d3d12: GPU window: page 0x%llx is outside it\n",
+                        BT_DEBUG("d3d12", "GPU window: page 0x%llx is outside it\n",
                                      static_cast<unsigned long long>(e.va));
                     continue;
                 }
@@ -1191,7 +1191,7 @@ struct DeviceState {
             arena.free[offset] = size;
             got += size;
         }
-        std::fprintf(stderr, "[rt] d3d12: GPU address arena: %llu MiB of process address space reserved for the layer's "
+        BT_INFO("d3d12", "GPU address arena: %llu MiB of process address space reserved for the layer's "
                      "own ranges in %zu block(s)\n", (unsigned long long)(got >> 20), arena.runtime.size());
     }
 
@@ -1216,13 +1216,13 @@ struct DeviceState {
             arena.use_in_use[use] += bytes;
             arena.use_peak[use] = std::max(arena.use_peak[use], arena.use_in_use[use]);
             if (arena.log)
-                std::fprintf(stderr, "[rt] d3d12: arena %s VA 0x%llx + 0x%llx\n", kArenaUseNames[use],
+                BT_INFO("d3d12", "arena %s VA 0x%llx + 0x%llx\n", kArenaUseNames[use],
                              (unsigned long long)start, (unsigned long long)bytes);
             return true;
         }
         ++arena.failures;
         if (arena.log)
-            std::fprintf(stderr, "[rt] d3d12: arena %s: no room for 0x%llx bytes\n", kArenaUseNames[use],
+            BT_INFO("d3d12", "arena %s: no room for 0x%llx bytes\n", kArenaUseNames[use],
                          (unsigned long long)bytes);
         return false;
     }
@@ -1230,7 +1230,7 @@ struct DeviceState {
     // A console VA outside the arena (an upload or readback buffer: its device address minus heap_base).
     void log_va(const char* what, std::uint64_t va, VkDeviceSize bytes) {
         if (arena.log)
-            std::fprintf(stderr, "[rt] d3d12: %s VA 0x%llx + 0x%llx (outside the arena)\n", what,
+            BT_INFO("d3d12", "%s VA 0x%llx + 0x%llx (outside the arena)\n", what,
                          (unsigned long long)va, (unsigned long long)bytes);
     }
 
@@ -1239,8 +1239,7 @@ struct DeviceState {
         std::lock_guard lock(arena.mutex);
         if (!arena.size) return;
         const double mib = 1.0 / (1 << 20);
-        std::fprintf(stderr,
-                     "[rt] d3d12: GPU address arena: peak end %.1f of %.1f MiB (%.1f%%), peak live %.1f MiB "
+        BT_INFO("d3d12", "GPU address arena: peak end %.1f of %.1f MiB (%.1f%%), peak live %.1f MiB "
                      "(buffers %.1f, descriptor heaps %.1f, shaders %.1f, heaps %.1f), %llu allocations, %llu refused\n",
                      arena.peak_end * mib, arena.size * mib, 100.0 * double(arena.peak_end) / double(arena.size),
                      arena.peak_in_use * mib, arena.use_peak[arena_buffer] * mib,
@@ -1281,17 +1280,17 @@ struct DeviceState {
             try {
                 dir = info.shader_dir.empty() ? configured_shader_directory() : std::filesystem::path(info.shader_dir);
             } catch (const std::filesystem::filesystem_error& e) {
-                std::fprintf(stderr, "[rt] d3d12: invalid translated shader path: %s\n", e.what());
+                BT_INFO("d3d12", "invalid translated shader path: %s\n", e.what());
                 return nullptr;
             }
             std::string error;
             if (dir.empty())
-                std::fprintf(stderr, "[rt] d3d12: no translated shaders: set BOOTYTRAP_SHADERS to <work>/shaders/spirv\n");
+                BT_INFO("d3d12", "no translated shaders: set BOOTYTRAP_SHADERS to <work>/shaders/spirv\n");
             else if (!shader_library.load(dir, &error))
-                std::fprintf(stderr, "[rt] d3d12: %s\n", error.c_str());
+                BT_INFO("d3d12", "%s\n", error.c_str());
             else {
                 const auto path = dir.u8string();
-                std::fprintf(stderr, "[rt] d3d12: %zu translated shaders from %s\n",
+                BT_INFO("d3d12", "%zu translated shaders from %s\n",
                              shader_library.size(), reinterpret_cast<const char*>(path.c_str()));
             }
         }
@@ -1852,8 +1851,7 @@ struct DeviceState {
                 if (bootytrap::spilled_to_host(required, preferred, memory.memoryTypes[i].propertyFlags))
                     std::call_once(spill_logged, [&] {
                         const std::uint32_t heap = memory.memoryTypes[i].heapIndex;
-                        std::fprintf(stderr,
-                                     "[rt] d3d12: a %llu-byte allocation did not fit in device-local memory and went "
+                        BT_INFO("d3d12", "a %llu-byte allocation did not fit in device-local memory and went "
                                      "to memory type %u (heap %u, %llu MiB); later ones are not logged\n",
                                      static_cast<unsigned long long>(requirements.size), i, heap,
                                      static_cast<unsigned long long>(memory.memoryHeaps[heap].size >> 20));
@@ -1936,7 +1934,7 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
             it->second = readable && state->arena_reserve(page * kPage, kPage);
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-                std::fprintf(stderr, "[rt] d3d12: title page 0x%llx copied into the arena: %s\n",
+                BT_INFO("d3d12", "title page 0x%llx copied into the arena: %s\n",
                              static_cast<unsigned long long>(page * kPage), it->second ? "yes" : "no (taken or unreadable)");
         }
         if (!it->second) continue;
@@ -4026,7 +4024,7 @@ public:
         const char* v = std::getenv("BOOTYTRAP_COMPILE_THREADS");
         const unsigned asked = v ? unsigned(std::strtoul(v, nullptr, 10)) : 0;
         const unsigned n = asked ? asked : std::max(1u, std::thread::hardware_concurrency() / 4);
-        std::fprintf(stderr, "[rt] d3d12: %u pipeline compile threads\n", n);
+        BT_INFO("d3d12", "%u pipeline compile threads\n", n);
         for (unsigned i = 0; i < n; ++i)
             threads_.emplace_back([this] {
                 for (;;) {
@@ -4346,14 +4344,14 @@ public:
                 return !vertex || layout_feeds(e, desc.InputLayout);
             });
             if (!stage.entry) {
-                std::fprintf(stderr, "[rt] d3d12: no translated %s for FSSM sha256 %s (vs %s, %u targets, format %u)\n",
+                BT_INFO("d3d12", "no translated %s for FSSM sha256 %s (vs %s, %u targets, format %u)\n",
                              stage.name, hash.c_str(), stages[0].entry ? stages[0].entry->name.c_str() : "-",
                              desc.NumRenderTargets, unsigned(desc.RTVFormats[0]));
                 return E_INVALIDARG;
             }
             if (stage.entry->binding_count) {
                 if (!device_.bindless) {
-                    std::fprintf(stderr, "[rt] d3d12: %s uses set-0 bindings; the device has no bindless set 0\n",
+                    BT_INFO("d3d12", "%s uses set-0 bindings; the device has no bindless set 0\n",
                                  stage.entry->name.c_str());
                     return E_NOTIMPL;
                 }
@@ -4371,8 +4369,7 @@ public:
                     n[0] > limits.maxMeshWorkGroupSize[0] || n[1] > limits.maxMeshWorkGroupSize[1] ||
                     n[2] > limits.maxMeshWorkGroupSize[2] ||
                     std::uint64_t(n[0]) * n[1] * n[2] > limits.maxMeshWorkGroupInvocations) {
-                    std::fprintf(stderr,
-                                 "[rt] d3d12: %s needs %u vertices, %u primitives, %ux%ux%u threads; the device "
+                    BT_INFO("d3d12", "%s needs %u vertices, %u primitives, %ux%ux%u threads; the device "
                                  "allows %u, %u, %u invocations\n",
                                  stage.entry->name.c_str(), stage.entry->max_vertices, stage.entry->max_primitives,
                                  n[0], n[1], n[2], limits.maxMeshOutputVertices, limits.maxMeshOutputPrimitives,
@@ -4413,7 +4410,7 @@ public:
             std::string link_error;
             if (!bootytrap::link_f16_halves(vs_stage.words, *vs_stage.entry, ps_stage.words, *ps_stage.entry,
                                           &link_error)) {
-                std::fprintf(stderr, "[rt] d3d12: %s\n", link_error.c_str());
+                BT_INFO("d3d12", "%s\n", link_error.c_str());
                 return E_FAIL;
             }
             vs_stage.patched = ps_stage.patched = true;
@@ -4427,8 +4424,7 @@ public:
             const VkBool32 allowed = pixel ? device_.info.features.fragmentStoresAndAtomics
                                            : device_.info.features.vertexPipelineStoresAndAtomics;
             if (allowed || !bootytrap::spirv_declares_writable_storage(stage.words)) continue;
-            std::fprintf(stderr,
-                         "[rt] d3d12: %s (%s) writes a storage image or buffer, which needs the Vulkan feature %s; "
+            BT_INFO("d3d12", "%s (%s) writes a storage image or buffer, which needs the Vulkan feature %s; "
                          "the device does not have it enabled, so the pipeline is refused\n",
                          stage.entry->name.c_str(), stage.name,
                          pixel ? "fragmentStoresAndAtomics" : "vertexPipelineStoresAndAtomics");
@@ -4441,7 +4437,7 @@ public:
                 std::string why;
                 std::vector<std::uint32_t> patched = bootytrap::depth24_patch_fragment(stage.words, depth24_bias, why);
                 if (patched.empty()) {
-                    std::fprintf(stderr, "[rt] d3d12: %s keeps float depth on a D24 target stored as D32: %s\n",
+                    BT_INFO("d3d12", "%s keeps float depth on a D24 target stored as D32: %s\n",
                                  stage.entry->name.c_str(), why.c_str());
                     depth24_fragment = false;
                 } else {
@@ -4521,7 +4517,7 @@ public:
             const bool fed = std::any_of(attributes.begin(), attributes.end(),
                                          [&](const auto& a) { return a.location == e.register_index; });
             if (!fed) {  // D3D12 rejects an input layout that leaves a shader input unfed
-                std::fprintf(stderr, "[rt] d3d12: the input layout does not feed %s%u (register %u)\n",
+                BT_INFO("d3d12", "the input layout does not feed %s%u (register %u)\n",
                              e.semantic.c_str(), e.semantic_index, e.register_index);
                 return E_INVALIDARG;
             }
@@ -4678,7 +4674,7 @@ public:
                 // DEBUG, uncommitted: which pipelines the unsupported target format refuses.
                 static std::atomic<int> named{0};
                 if (named.fetch_add(1, std::memory_order_relaxed) < 40)
-                    std::fprintf(stderr, "[rt] d3d12: RT format %d refused for vs=%s ps=%s (target %u of %u)\n",
+                    BT_DEBUG("d3d12", "RT format %d refused for vs=%s ps=%s (target %u of %u)\n",
                                  int(desc.RTVFormats[i]), stages[0].entry ? stages[0].entry->name.c_str() : "-",
                                  stages[2].entry ? stages[2].entry->name.c_str() : "-", i, desc.NumRenderTargets);
                 return E_INVALIDARG;
@@ -4829,10 +4825,10 @@ public:
         if (!entry) {
             const bool fspx = program.kind == bootytrap::ComputeProgram::Kind::fspx;
             if (ambiguous)
-                std::fprintf(stderr, "[rt] d3d12: FSPX kind-6 program sha256 %s is ambiguous without its kind-0 "
+                BT_INFO("d3d12", "FSPX kind-6 program sha256 %s is ambiguous without its kind-0 "
                                      "state: its translations differ\n", bootytrap::sha256_hex(program.bytes).c_str());
             else
-                std::fprintf(stderr, "[rt] d3d12: no translated compute shader for %s sha256 %s\n",
+                BT_INFO("d3d12", "no translated compute shader for %s sha256 %s\n",
                              fspx ? (program.state.empty() ? "FSPX kind-6" : "FSPX kind-6 and kind-0") : "FSSM",
                              bootytrap::sha256_hex(program.bytes).c_str());
             return E_INVALIDARG;
@@ -4840,7 +4836,7 @@ public:
         // Set 0 (bindless images, samplers, the descriptor hash table): the device keeps it, and a pipeline whose
         // shader declares bindings has it in its layout and has it bound at every dispatch.
         if (entry->binding_count && !device_.bindless) {
-            std::fprintf(stderr, "[rt] d3d12: %s uses set-0 bindings; the device has no bindless set 0\n",
+            BT_INFO("d3d12", "%s uses set-0 bindings; the device has no bindless set 0\n",
                          entry->name.c_str());
             return E_NOTIMPL;
         }
@@ -4855,8 +4851,7 @@ public:
                 VkPhysicalDeviceProperties props{};
                 get_props(dinfo.physical, &props);
                 if (entry->lds_bytes > props.limits.maxComputeSharedMemorySize) {
-                    std::fprintf(stderr,
-                                 "[rt] d3d12: %s declares %u bytes of workgroup memory, over the device's "
+                    BT_INFO("d3d12", "%s declares %u bytes of workgroup memory, over the device's "
                                  "maxComputeSharedMemorySize %u\n",
                                  entry->name.c_str(), unsigned(entry->lds_bytes),
                                  unsigned(props.limits.maxComputeSharedMemorySize));
@@ -4869,11 +4864,11 @@ public:
             static const ULONGLONG first = GetTickCount64();
             const std::uint64_t n = created.fetch_add(1, std::memory_order_relaxed) + 1;
             if (n % 250 == 0)
-                std::fprintf(stderr, "[rt] d3d12: %llu compute pipelines created in %.1f s\n",
+                BT_DEBUG("d3d12", "%llu compute pipelines created in %.1f s\n",
                              static_cast<unsigned long long>(n), double(GetTickCount64() - first) / 1000.0);
         }
         if (library->spirv_shared(*entry)->empty()) {
-            std::fprintf(stderr, "[rt] d3d12: %s.spv is missing or not SPIR-V\n", entry->name.c_str());
+            BT_DEBUG("d3d12", "%s.spv is missing or not SPIR-V\n", entry->name.c_str());
             return E_FAIL;
         }
         const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bootytrap::ShaderUserData)};
@@ -4930,7 +4925,7 @@ public:
                 }
                 const ULONGLONG took = GetTickCount64() - start;
                 if (took > 2000 || !built)
-                    std::fprintf(stderr, "[rt] d3d12: compute pipeline %s compiled in %llu ms%s\n", name.c_str(),
+                    BT_INFO("d3d12", "compute pipeline %s compiled in %llu ms%s\n", name.c_str(),
                                  static_cast<unsigned long long>(took), built ? "" : " (failed)");
                 if (const auto d = owner.lock()) d->finish(built);
                 else if (built) device_state->context->vk.vkDestroyPipeline(dev, built, nullptr);
@@ -5991,7 +5986,7 @@ public:
             size_t length = 0;
             const bool sysmem = getenv_s(&length, text, "BOOTYTRAP_UPLOAD_SYSMEM") == 0 && length > 1 && text[0] != '0';
             state_.upload_in_vram = bootytrap::resizable_bar(state_.memory) && !sysmem;
-            std::fprintf(stderr, "[rt] d3d12: upload heaps in %s\n",
+            BT_INFO("d3d12", "upload heaps in %s\n",
                          state_.upload_in_vram ? "VRAM (DEVICE_LOCAL | HOST_VISIBLE, Resizable BAR)"
                          : sysmem             ? "system memory (BOOTYTRAP_UPLOAD_SYSMEM)"
                                               : "system memory (no Resizable BAR)");
@@ -6064,7 +6059,7 @@ public:
         if (const char* w = std::getenv("BOOTYTRAP_WINDOW"); w && w[0] == '1' && state_.context->loaded())
             create_window();
         if (info.buffer_device_address && state_.context->loaded() && !create_arena())
-            std::fprintf(stderr, "[rt] d3d12: the GPU address arena could not be created\n");
+            BT_WARN("d3d12", "the GPU address arena could not be created\n");
         if (!state_.window.buffers.empty()) attach_window();
         if (info.conditional_rendering) {
             const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
@@ -6121,7 +6116,7 @@ public:
             }, max_storage_range);
         }
         if (info.bindless && state_.context->loaded() && !create_bindless(get_device))
-            std::fprintf(stderr, "[rt] d3d12: the bindless set 0 could not be created\n");
+            BT_WARN("d3d12", "the bindless set 0 could not be created\n");
         query_luid_and_clock(get_device);
         // Timestamps: what the one VkQueue every D3D12 queue submits to can write.
         VkPhysicalDeviceProperties properties{};
@@ -6167,7 +6162,7 @@ public:
             load(labels.queue_end, "vkQueueEndDebugUtilsLabelEXT");
             state_.context->enable_debug_labels(labels);
             if (!state_.context->debug_labels())
-                std::fprintf(stderr, "[rt] d3d12: VK_EXT_debug_utils entry points missing; debug markers are off\n");
+                BT_INFO("d3d12", "VK_EXT_debug_utils entry points missing; debug markers are off\n");
         }
 
         const bool sparse_aliasing = state_.context->vk.vkQueueBindSparse && info.features.sparseBinding &&
@@ -6226,11 +6221,11 @@ public:
                 };
             if (!bootytrap::bindless::size_bindings(features, properties.properties.limits, v11, indexed,
                                                   layout_supported))
-                std::fprintf(stderr, "[rt] d3d12: the device's descriptor limits are below the bindless set's default "
+                BT_INFO("d3d12", "the device's descriptor limits are below the bindless set's default "
                                      "sizes; it holds less\n");
         }
         namespace b = bootytrap::bindless;
-        std::fprintf(stderr, "[rt] d3d12: bindless set: %u 2D images, %u samplers, %u 2D-array, %u 3D, %u 1D, "
+        BT_INFO("d3d12", "bindless set: %u 2D images, %u samplers, %u 2D-array, %u 3D, %u 1D, "
                              "%u storage indices in 2D\n",
                      features.counts[b::sampled_binding(bootytrap::ImageDimension::dim_2d)],
                      features.counts[b::sampler_binding],
@@ -6241,7 +6236,7 @@ public:
         // D3D12 promises a shader holds a full shader-visible sampler heap. Past this many distinct S#s, CreateSampler
         // logs that the array is full and a shader reads the fallback (clamping) sampler.
         if (features.counts[b::sampler_binding] < D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE + 1)
-            std::fprintf(stderr, "[rt] d3d12: the bindless set holds fewer samplers than a full shader-visible "
+            BT_INFO("d3d12", "the bindless set holds fewer samplers than a full shader-visible "
                                  "sampler heap (%u of %u besides the fallback): its limits or "
                                  "vkGetDescriptorSetLayoutSupport allow no more\n",
                          features.counts[b::sampler_binding] - 1, unsigned(D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE));
@@ -6282,7 +6277,7 @@ public:
                 constexpr std::size_t max_retired = 8;
                 if (state_.bindless->retired_count() > max_retired) {
                     if (!state_.bindless_cap_logged.exchange(true))
-                        std::fprintf(stderr, "[rt] d3d12: more than %zu retired bindless table generations: waiting "
+                        BT_INFO("d3d12", "more than %zu retired bindless table generations: waiting "
                                              "for the queues that still use the oldest\n", max_retired);
                     const std::uint64_t oldest = state_.bindless->oldest_retired_ticket();
                     lock.unlock();
@@ -6324,7 +6319,7 @@ public:
         const VkDevice dev = state_.info.device;
         if (!state_.info.capture_replay || !vk.vkGetBufferOpaqueCaptureAddress || !vk.vkQueueBindSparse ||
             !state_.info.features.sparseResidencyBuffer || !state_.info.features.sparseResidencyAliased) {
-            std::fprintf(stderr, "[rt] d3d12: GPU window: the device lacks capture/replay addresses or sparse buffers\n");
+            BT_INFO("d3d12", "GPU window: the device lacks capture/replay addresses or sparse buffers\n");
             return false;
         }
         const char* gb = std::getenv("BOOTYTRAP_WINDOW_GB");
@@ -6356,7 +6351,7 @@ public:
             at.opaqueCaptureAddress = base + k * DeviceState::Window::kBuffer;
             VkBuffer b = VK_NULL_HANDLE;
             if (vk.vkCreateBuffer(dev, &info, nullptr, &b) != VK_SUCCESS || address_of(b) != at.opaqueCaptureAddress) {
-                std::fprintf(stderr, "[rt] d3d12: GPU window: buffer %zu not placed at 0x%llx\n", k,
+                BT_INFO("d3d12", "GPU window: buffer %zu not placed at 0x%llx\n", k,
                              static_cast<unsigned long long>(at.opaqueCaptureAddress));
                 if (b) vk.vkDestroyBuffer(dev, b, nullptr);
                 for (VkBuffer made : window.buffers) vk.vkDestroyBuffer(dev, made, nullptr);
@@ -6372,7 +6367,7 @@ public:
         }
         window.base = base;
         window.size = count * DeviceState::Window::kBuffer;
-        std::fprintf(stderr, "[rt] d3d12: GPU window: %zu sparse buffers, %.1f GiB from 0x%llx (console VA 0)\n",
+        BT_INFO("d3d12", "GPU window: %zu sparse buffers, %.1f GiB from 0x%llx (console VA 0)\n",
                      count, double(window.size) / double(1ull << 30), static_cast<unsigned long long>(base));
         return true;
     }
@@ -6384,7 +6379,7 @@ public:
         auto& window = state_.window;
         auto& arena = state_.arena;
         const auto give_up = [&](const char* why) {
-            std::fprintf(stderr, "[rt] d3d12: GPU window: not used: %s\n", why);
+            BT_INFO("d3d12", "GPU window: not used: %s\n", why);
             for (VkBuffer b : window.buffers) vk.vkDestroyBuffer(state_.info.device, b, nullptr);
             window.buffers.clear();
             return false;
@@ -6407,7 +6402,7 @@ public:
         state_.context->set_arena(arena.buffer, arena.size);
         state_.context->set_window_flush([this](VkQueue queue) { return state_.flush_window(queue); }, window.progress);
         const bool listening = rt::d3d12_xs::listen_gpu_pages();
-        std::fprintf(stderr, "[rt] d3d12: GPU window: heap_base 0x%llx, arena bound at [0, 0x%llx)%s\n",
+        BT_INFO("d3d12", "GPU window: heap_base 0x%llx, arena bound at [0, 0x%llx)%s\n",
                      static_cast<unsigned long long>(window.base), static_cast<unsigned long long>(window.arena_bound),
                      listening ? ", title pages bound as they are mapped" : ", no XMem page source");
         return true;
@@ -6465,7 +6460,7 @@ public:
             }
         }
         if (size.capped)
-            std::fprintf(stderr, "[rt] d3d12: GPU address arena: %llu MiB of the %llu MiB asked for, capped by the "
+            BT_INFO("d3d12", "GPU address arena: %llu MiB of the %llu MiB asked for, capped by the "
                                  "device's %s\n",
                          static_cast<unsigned long long>(size.bytes >> 20),
                          static_cast<unsigned long long>(size.requested >> 20), bootytrap::arena_cap_name(size.capped));
@@ -6525,7 +6520,7 @@ public:
         if (state_.context) {
             auto& vk = state_.context->vk;
             auto& window = state_.window;
-            std::fprintf(stderr, "[rt] d3d12: GPU window: %llu pages bound, %llu unbound, %llu bind calls (%llu failed), "
+            BT_WARN("d3d12", "GPU window: %llu pages bound, %llu unbound, %llu bind calls (%llu failed), "
                          "%zu slices\n", static_cast<unsigned long long>(window.pages_bound),
                          static_cast<unsigned long long>(window.pages_unbound),
                          static_cast<unsigned long long>(window.bind_calls),
@@ -7067,7 +7062,7 @@ public:
         // the console spills those to memory, in a layout that is still open), and so does this.
         const rt::rootsig::DecodeResult parsed = rt::rootsig::parse_rts0(bytes, size);
         if (!parsed.ok) {
-            std::fprintf(stderr, "[rt] d3d12: root signature not understood: %s\n", parsed.error.c_str());
+            BT_INFO("d3d12", "root signature not understood: %s\n", parsed.error.c_str());
             return E_INVALIDARG;
         }
         // Two layouts, one per bind point (RootArgumentLayout): graphics keeps pack(), compute takes the console
@@ -7078,14 +7073,14 @@ public:
         // full-screen VS: its one root descriptor is read from s[8:9]. pack() stays as the fallback.
         const rt::rootsig::StagePackResult vertex = rt::rootsig::pack_stage(parsed.sig, rt::rootsig::Stage::Vertex);
         if (!packed.ok && !compute.ok) {
-            std::fprintf(stderr, "[rt] d3d12: root signature refused: %s (compute: %s)\n", packed.error.c_str(),
+            BT_INFO("d3d12", "root signature refused: %s (compute: %s)\n", packed.error.c_str(),
                          compute.error.c_str());
             return E_INVALIDARG;
         }
         if (!packed.ok)
-            std::fprintf(stderr, "[rt] d3d12: root signature usable for compute only: %s\n", packed.error.c_str());
+            BT_INFO("d3d12", "root signature usable for compute only: %s\n", packed.error.c_str());
         if (!compute.ok)
-            std::fprintf(stderr, "[rt] d3d12: root signature usable for graphics only: %s\n", compute.error.c_str());
+            BT_INFO("d3d12", "root signature usable for graphics only: %s\n", compute.error.c_str());
         RootArgumentLayout layout;
         layout.graphics_ok = packed.ok || vertex.ok;
         layout.graphics_console = vertex.ok;
@@ -7123,7 +7118,7 @@ public:
                               std::to_string(range.base_shader_register) + " space " +
                               std::to_string(range.register_space) + " offset " +
                               std::to_string(int(range.offset_in_table)) + "}";
-                std::fprintf(stderr, "[rt] d3d12: root signature (%zu params) param %zu table, reach %u:%s\n",
+                BT_DEBUG("d3d12", "root signature (%zu params) param %zu table, reach %u:%s\n",
                              parsed.sig.params.size(), i, reach, ranges.c_str());
             }
         }
@@ -7136,7 +7131,7 @@ public:
                 tables += " p" + std::to_string(i) + ":" +
                           std::to_string(int(signature->layout().parameters[i].type)) + "/" +
                           std::to_string(signature->layout().parameters[i].table_descriptors);
-            std::fprintf(stderr, "[rt] d3d12: root signature object %p: params (type/table descriptors)%s\n",
+            BT_DEBUG("d3d12", "root signature object %p: params (type/table descriptors)%s\n",
                          static_cast<void*>(static_cast<ID3D12RootSignature*>(signature)), tables.c_str());
         }
         signature->attach_device(identity());
@@ -9763,7 +9758,7 @@ private:
         const auto transition =
             reinterpret_cast<PFN_vkTransitionImageLayoutEXT>(get_device(dev, "vkTransitionImageLayoutEXT"));
         if (!properties2 || !state_.format_properties2 || !to_image || !to_memory || !transition) {
-            std::fprintf(stderr, "[rt] d3d12: VK_EXT_host_image_copy entry points missing; using staging copies\n");
+            BT_INFO("d3d12", "VK_EXT_host_image_copy entry points missing; using staging copies\n");
             return;
         }
         VkPhysicalDeviceHostImageCopyPropertiesEXT host{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT};
@@ -9777,7 +9772,7 @@ private:
             return std::find(layouts.begin(), layouts.end(), VK_IMAGE_LAYOUT_GENERAL) != layouts.end();
         };
         if (!general(src) || !general(dst)) {
-            std::fprintf(stderr, "[rt] d3d12: host image copies do not accept GENERAL; using staging copies\n");
+            BT_INFO("d3d12", "host image copies do not accept GENERAL; using staging copies\n");
             return;
         }
         state_.copy_memory_to_image = to_image;
@@ -10141,7 +10136,7 @@ WindowPresenter::~WindowPresenter() {
 namespace {
 HRESULT present_result(VkResult result) {
     if (result == VK_SUCCESS) return S_OK;
-    std::fprintf(stderr, "[rt] d3d12: present failed (VkResult %d)\n", int(result));
+    BT_WARN("d3d12", "present failed (VkResult %d)\n", int(result));
     if (result == VK_ERROR_DEVICE_LOST) return DXGI_ERROR_DEVICE_REMOVED;
     if (result == VK_ERROR_FORMAT_NOT_SUPPORTED) return DXGI_ERROR_UNSUPPORTED;
     return E_FAIL;
@@ -10235,13 +10230,13 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
     ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
     Device* d = Device::from<Device>(real ? real : device);
     if (device && !d)
-        std::fprintf(stderr, "[rt] d3d12: create_window_presenter: %p is neither the Xbox device proxy nor a device of "
+        BT_INFO("d3d12", "create_window_presenter: %p is neither the Xbox device proxy nor a device of "
                              "this layer; no presenter\n",
                      static_cast<void*>(device));
     if (!d || !window) return nullptr;
     const VulkanDeviceInfo& info = d->state().info;
     if (!info.presentation) {
-        std::fprintf(stderr, "[rt] d3d12: the Vulkan device was created without presentation support\n");
+        BT_INFO("d3d12", "the Vulkan device was created without presentation support\n");
         return nullptr;
     }
     const auto create_surface = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(
@@ -10291,7 +10286,7 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
                                                                     return made;
                                                                 });
     if (!presenter->ok()) {
-        std::fprintf(stderr, "[rt] d3d12: cannot present to this window from the device's queue family\n");
+        BT_WARN("d3d12", "cannot present to this window from the device's queue family\n");
         return nullptr;
     }
     auto window_presenter = std::make_unique<WindowPresenter>(d->holder(), std::move(presenter));
@@ -10333,7 +10328,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
                                    reinterpret_cast<void*>(GetProcAddress(library, "vkGetInstanceProcAddr")))
                              : nullptr;
     if (!get) {
-        std::fprintf(stderr, "[rt] d3d12: vulkan-1.dll not found\n");
+        BT_INFO("d3d12", "vulkan-1.dll not found\n");
         return E_FAIL;
     }
     const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(get(nullptr, "vkCreateInstance"));
@@ -10410,8 +10405,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
             instance_info.enabledLayerCount = 1;
             instance_info.ppEnabledLayerNames = &layer;
         } else {
-            std::fprintf(stderr,
-                         "[rt] d3d12: BOOTYTRAP_VK_VALIDATION is set but %s is not listed by the Vulkan loader "
+            BT_INFO("d3d12", "BOOTYTRAP_VK_VALIDATION is set but %s is not listed by the Vulkan loader "
                          "(install the Vulkan SDK; under Wine set VK_INSTANCE_LAYERS=%s instead)\n",
                          layer, layer);
             return E_FAIL;
@@ -10435,12 +10429,12 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     instance_info.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
     OwnedRuntime owned{};
     if (create_instance(&instance_info, nullptr, &owned.instance) != VK_SUCCESS) {
-        std::fprintf(stderr, "[rt] d3d12: vkCreateInstance (Vulkan 1.3) failed\n");
+        BT_WARN("d3d12", "vkCreateInstance (Vulkan 1.3) failed\n");
         return E_FAIL;
     }
     owned.destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(get(owned.instance, "vkDestroyInstance"));
     const auto fail = [&](const char* why) {
-        std::fprintf(stderr, "[rt] d3d12: %s\n", why);
+        BT_INFO("d3d12", "%s\n", why);
         owned.destroy_instance(owned.instance, nullptr);
         return E_FAIL;
     };
@@ -10516,7 +10510,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
                           "VK_KHR_synchronization2) with dynamicRendering, synchronization2, timelineSemaphore and "
                           "separateDepthStencilLayouts");
     if (!v13.core)
-        std::fprintf(stderr, "[rt] d3d12: Vulkan 1.2 device: dynamicRendering and synchronization2 through their KHR "
+        BT_INFO("d3d12", "Vulkan 1.2 device: dynamicRendering and synchronization2 through their KHR "
                              "extensions; %s\n",
                      v13.extended_dynamic_state ? "extended dynamic state through VK_EXT_extended_dynamic_state(2)"
                                                 : "no extended dynamic state, so no graphics pipelines");
@@ -10556,7 +10550,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
             }
         }
         if (!info.mesh_shader)
-            std::fprintf(stderr, "[rt] d3d12: the GPU has no VK_EXT_mesh_shader: mesh-shader PSOs are unsupported\n");
+            BT_INFO("d3d12", "the GPU has no VK_EXT_mesh_shader: mesh-shader PSOs are unsupported\n");
         if (has_as && has_dho && has_rq && chosen12.bufferDeviceAddress) {
             as_features.pNext = &rq_features;
             VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &as_features};
@@ -10574,7 +10568,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
             info.ray_tracing = false;  // no KHR extensions: AS resources keep their console VAs
         }
         if (!info.conditional_rendering)
-            std::fprintf(stderr, "[rt] d3d12: the GPU has no VK_EXT_conditional_rendering: SetPredication is unsupported\n");
+            BT_INFO("d3d12", "the GPU has no VK_EXT_conditional_rendering: SetPredication is unsupported\n");
     }
     VkPhysicalDeviceConditionalRenderingFeaturesEXT enable_conditional{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
@@ -10613,7 +10607,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     VkPhysicalDeviceVulkan11Features enable11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
                                               v13.enable(ext_chain)};
     enable11.shaderDrawParameters = chosen_draw_params ? VK_TRUE : VK_FALSE;
-    if (!chosen_draw_params) std::fprintf(stderr, "[rt] d3d12: the GPU has no shaderDrawParameters\n");
+    if (!chosen_draw_params) BT_INFO("d3d12", "the GPU has no shaderDrawParameters\n");
     VkPhysicalDeviceVulkan12Features enable12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &enable11};
     enable12.timelineSemaphore = VK_TRUE;
     enable12.separateDepthStencilLayouts = VK_TRUE;
@@ -10644,7 +10638,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     enable12.shaderOutputLayer = info.shader_output_layer;
     enable12.shaderOutputViewportIndex = info.shader_output_viewport_index;
     if (!info.bindless)
-        std::fprintf(stderr, "[rt] d3d12: the GPU lacks a descriptor-indexing feature the bindless set needs\n");
+        BT_INFO("d3d12", "the GPU lacks a descriptor-indexing feature the bindless set needs\n");
     enable12.bufferDeviceAddress = VK_TRUE;
     info.buffer_device_address = true;
     info.capture_replay = chosen12.bufferDeviceAddressCaptureReplay == VK_TRUE;
@@ -10705,13 +10699,13 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     enable.shaderSampledImageArrayDynamicIndexing = info.bindless;
     enable.shaderStorageImageArrayDynamicIndexing = info.bindless;
     if (!chosen_features.shaderInt64)
-        std::fprintf(stderr, "[rt] d3d12: the GPU has no shaderInt64; translated shaders (all declare Int64) will not load\n");
+        BT_INFO("d3d12", "the GPU has no shaderInt64; translated shaders (all declare Int64) will not load\n");
     enable.samplerAnisotropy = info.sampler_anisotropy;
     enable.occlusionQueryPrecise = chosen_features.occlusionQueryPrecise;  // exact D3D12 occlusion counts
     enable.pipelineStatisticsQuery = chosen_features.pipelineStatisticsQuery;
     info.occlusion_query_precise = chosen_features.occlusionQueryPrecise == VK_TRUE;
     info.pipeline_statistics_query = chosen_features.pipelineStatisticsQuery == VK_TRUE;
-    if (!chosen_bc) std::fprintf(stderr, "[rt] d3d12: the GPU has no BC texture support\n");
+    if (!chosen_bc) BT_INFO("d3d12", "the GPU has no BC texture support\n");
     const char* conditional_extension = VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME;
 
     // Optional: VK_EXT_host_image_copy lets WriteToSubresource/ReadFromSubresource copy on the CPU.
@@ -10779,7 +10773,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         host_copy.pNext = *v13.next();  // after the conditional rendering features, if any
         *v13.next() = &host_copy;
     } else {
-        std::fprintf(stderr, "[rt] d3d12: no VK_EXT_host_image_copy; CPU texture copies use a staging submit\n");
+        BT_INFO("d3d12", "no VK_EXT_host_image_copy; CPU texture copies use a staging submit\n");
     }
 
     // The pixel-shader extensions translated shaders can declare (VulkanDeviceInfo::fragment_shader_barycentric and
@@ -10964,8 +10958,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         custom_border.pNext = *v13.next();   // where later feature structs go since #1706
         *v13.next() = &custom_border;
     } else {
-        std::fprintf(stderr,
-                     "[rt] d3d12: no VK_EXT_custom_border_color; custom sampler border colours fall back to transparent black\n");
+        BT_INFO("d3d12", "no VK_EXT_custom_border_color; custom sampler border colours fall back to transparent black\n");
     }
 
     // Optional: VK_EXT_external_memory_host lets OpenExistingHeapFromAddress import the caller's committed memory as
@@ -11055,17 +11048,15 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     info.queue = info.command_queues[0];
     info.max_push_constants_size = chosen.limits.maxPushConstantsSize;
     info.push_constants_need_fallback = (info.max_push_constants_size < 144);
-    std::fprintf(stderr, "[rt] d3d12: Vulkan device: %s (maxPushConstantsSize: %u bytes)\n", chosen.deviceName,
+    BT_INFO("d3d12", "Vulkan device: %s (maxPushConstantsSize: %u bytes)\n", chosen.deviceName,
                  chosen.limits.maxPushConstantsSize);
-    std::fprintf(stderr,
-                 "[rt] d3d12: subgroup sizes %u..%u (default %u), requirable in stages 0x%x, subgroupSizeControl %s, "
+    BT_INFO("d3d12", "subgroup sizes %u..%u (default %u), requirable in stages 0x%x, subgroupSizeControl %s, "
                  "computeFullSubgroups %s\n",
                  info.subgroup.min_size, info.subgroup.max_size, info.subgroup.default_size,
                  unsigned(info.subgroup.required_stages), info.subgroup.subgroup_size_control ? "on" : "off",
                  info.subgroup.compute_full_subgroups ? "on" : "off");
     if (info.push_constants_need_fallback) {
-        std::fprintf(stderr,
-                     "[rt] d3d12: WARNING: GPU maxPushConstantsSize (%u bytes) is below the 144 bytes required by "
+        BT_INFO("d3d12", "WARNING: GPU maxPushConstantsSize (%u bytes) is below the 144 bytes required by "
                      "the shader contract; uniform-buffer fallback required for the 16-byte tail\n",
                      chosen.limits.maxPushConstantsSize);
     }
