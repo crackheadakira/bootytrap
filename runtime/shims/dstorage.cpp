@@ -411,6 +411,21 @@ bool guarded_move(void* destination, const void* source, size_t size) {
     }
 }
 
+// Reads one byte of every page of the range. A page that XMem is remapping faults into its remap handler, which waits
+// for the remap and resumes. False when a page is really not mapped.
+bool touch_pages(const void* start, size_t size) {
+    __try {
+        const auto* p = static_cast<const volatile uint8_t*>(start);
+        const size_t to_next_page = 0x1000 - (reinterpret_cast<uintptr_t>(start) & 0xfff);
+        if (size) (void)p[0];
+        for (size_t i = to_next_page; i < size; i += 0x1000) (void)p[i];
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
+                                                                  : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
 HRESULT read_error(DWORD error) {
     switch (error) {
         case ERROR_NOACCESS:
@@ -428,13 +443,24 @@ HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint3
     if (offset > file_size || size > file_size - offset) return E_DSTORAGE_END_OF_FILE;
     auto* out = static_cast<uint8_t*>(destination);
     uint32_t done = 0;
+    int retries = 0;
     while (done < size) {
         OVERLAPPED at{};
         const uint64_t position = offset + done;
         at.Offset = static_cast<DWORD>(position);
         at.OffsetHigh = static_cast<DWORD>(position >> 32);
         DWORD got = 0;
-        if (!ReadFile(handle, out + done, size - done, &got, &at)) return read_error(GetLastError());
+        if (!ReadFile(handle, out + done, size - done, &got, &at)) {
+            // A destination page XMem is remapping fails the kernel's write with no fault for remap_fault to catch
+            // (run pad6: the title asserted at +0x9dfc18 on the access violation). Wait the remap out and read again.
+            const DWORD error = GetLastError();
+            if ((error == ERROR_NOACCESS || error == ERROR_INVALID_USER_BUFFER) && retries++ < 8 &&
+                touch_pages(out + done, size - done)) {
+                leonida::write_tracker::prepare_write(out + done, size - done);
+                continue;
+            }
+            return read_error(error);
+        }
         if (got == 0) return E_DSTORAGE_END_OF_FILE;  // the file shrank since the size check
         done += got;
     }
