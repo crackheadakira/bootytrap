@@ -1338,7 +1338,8 @@ struct DiagDump {
 // Writes a snapshot's bytes (tightly packed rows) to `file` and summarises them as diag_dump_resource does.
 bool diag_write_snapshot(const DiagDump& d, const std::string& file, std::string& summary) {
     void* mapped = nullptr;
-    const D3D12_RANGE read{0, SIZE_T(d.footprint.Footprint.RowPitch) * d.rows};
+    // The last row is not padded to the pitch: a range of pitch x rows ends past a cropped snapshot's buffer.
+    const D3D12_RANGE read{0, SIZE_T(d.footprint.Offset + SIZE_T(d.footprint.Footprint.RowPitch) * (d.rows - 1) + d.row_bytes)};
     if (FAILED(d.readback->Map(0, &read, &mapped)) || !mapped) {
         summary = "snapshot could not be mapped";
         return false;
