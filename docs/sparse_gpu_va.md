@@ -1,6 +1,6 @@
 # Sparse GPU address space (replacing the GPU address arena)
 
-Status: design, 2026-11-24. Nothing below is implemented yet except the two proofs of concept in "What is proven".
+Status: design, 2026-11-24. The window (step 1) is implemented; the memory design of section 3a is open.
 
 ## Why the arena goes
 
@@ -42,6 +42,10 @@ RX 6750 XT, Mesa 26.2.7 RADV:
 | host memory import | `VK_EXT_external_memory_host`, 4 KiB alignment |
 | placed mapping under Wine | hidden by stock Wine (`UNEXPOSED_EXTENSIONS`, `VK_ERROR_EXTENSION_NOT_PRESENT` when requested); with patches/wine/0001 Vulkan memory maps at a `VirtualAlloc(MEM_RESERVE)`d address, Wine keeps the range reserved, and GPU writes through the sparse window appear there |
 | host import under Wine | `VirtualAlloc`'d memory imports and works in the window; a file-mapping view does not (`VK_ERROR_OUT_OF_HOST_MEMORY`) |
+| why file views fail | libdrm's `amdgpu_create_bo_from_user_mem` (called by RADV) passes `AMDGPU_GEM_USERPTR_ANONONLY`; the kernel accepts memfd and file-backed `MAP_SHARED` memory without that flag (`tmp/hostimp/u.cpp`) |
+| file views with libdrm patched | the flag removed (libdrm 2.4.134): a 1 GiB section's whole view imports as one `VkDeviceMemory`, a page of it bound into the window, and GPU writes there are seen through a second 64 KiB view of the same section elsewhere (`tmp/sparse/poc7_win.cpp`) |
+| aliasing by export + import | `VK_KHR_external_memory_win32`: one exportable page imported twice, each mapped placed at its own address: CPU writes cross both ways and GPU writes show (`tmp/sparse/poc6_win.cpp`) |
+| cost of exportable memory | 20,000 exportable 64 KiB allocations: an empty submit + wait goes from 0.04 ms to 24 ms (RADV lists every shareable BO in every submit); 20,000 plain ones cost nothing |
 
 ## Design
 
@@ -66,8 +70,9 @@ Every physical page the title allocates (`XMemAllocatePhysicalPages`) becomes Vu
   (`XMemMapPhysicalPages`, `...Scatter`, and the GPU-only mapping calls below), with `vkQueueBindSparse`.
 - **CPU:** the same memory is mapped at the title's VA, so the title's own writes are the GPU's data.
 
-Two ways were considered; placed mapping is the one (2026-11-24): host import refuses file-mapping views, which XMem
-needs for aliasing and remaps, and placed mapping works with a one-line Wine patch (patches/wine).
+Two ways were considered. Placed mapping was chosen first (2026-11-24), but it cannot alias a page at two addresses,
+which the title does all the time (section 3a); importing the sections works once libdrm stops refusing file-backed
+memory.
 
 1. **Allocate in Vulkan, map placed.** XMem allocates each physical page (or run of pages) as `VkDeviceMemory` from a
    host-visible type and maps it with `vkMapMemory2` + `VkMemoryMapPlacedInfoEXT` at the title VA. Whole-allocation
@@ -82,10 +87,45 @@ away for memory that has physical pages behind it.
 
 ### 3. GPU-only mappings are binds
 
-Queue slot 31 `(count, ?, base VA, pages)` and slot 74 (the page pool) are to be decoded in Ghidra. If slot 31 maps
-pool pages at a VA for the GPU, it becomes a `vkQueueBindSparse` of those pages into the window, ordered on the queue
-it was called on. The UI textures at 0x7800E0000 then read the pages DirectStorage filled, with no CPU mapping
-involved.
+Decoded in Ghidra (2026-11-24) from the title's streaming page allocator, game+0xF2C470 (calls slot 31 at +0xF2CC86),
+and its setup, game+0x1E6C110:
+
+- **Setup.** The title allocates the whole pool in one `XMemAllocatePhysicalPages` call (0x185C0 pages, 6.1 GiB),
+  maps it contiguously for the CPU at `pool_va` = 0xE09A00000 with `XMemMapPhysicalPages`, and registers it with
+  **device slot 74** (vtable +0x250): `(pool_va, UINT pool_pages, UINT64* handle_out)`. Pool page *i* is the physical
+  page the CPU sees at `pool_va + i * 64 KiB`. It also reserves two equal VA ranges: a CPU view (0x1800E0000,
+  `PAGE_READWRITE`) and a GPU view (0x7800E0000).
+- **Queue slot 31** (vtable +0xF8): `(UINT batch_count, const Batch* batches, UINT64 pool_va, UINT pool_pages, UINT
+  flags = 0)`. `Batch` (24 bytes) = `{UINT64 va; UINT32 range_count; UINT32 pad; const Range* ranges}`; `Range`
+  (12 bytes) = `{UINT32 kind; UINT32 pool_page; UINT32 count}`. The ranges cover consecutive 64 KiB pages from `va`:
+  kind 1 maps `count` pool pages from `pool_page` (the title always passes 1), kind 2 unmaps `count` pages. The
+  logged calls (`0x53, ptr, 0xE09A00000, 0x185C0`) match; the 4th argument's high 32 bits are stack garbage.
+- **The allocator's ops** (`op >> 29`): 0 maps a run of virtual pages in both views, 1 in the CPU view only, 2 in the
+  GPU view only, 3/4/5 unmap likewise; virtual page = `(op >> 8) & 0x1FFFFF`, count = `(op & 0xFF) + 1`, each page
+  taking a pool page off a free list. The CPU view is mapped with `XMemMapPhysicalPagesScatter` (the pool's physical
+  pages), the GPU view with slot 31 (pool page indices). A resource sits at the same offset in both views.
+
+So slot 31 becomes a `vkQueueBindSparse` of window `[va, va + n * 64 KiB)` to the memory behind pool pages, ordered
+on the queue it was called on, and the UI textures at 0x7800E0000 read the pages DirectStorage filled.
+
+### 3a. Aliasing decides the memory design
+
+The same physical page is mapped at several CPU addresses at once: every pool page at `pool_va`, and again in the
+CPU view (ops 0 and 1). Placed mapping maps a whole `VkDeviceMemory` once, at one address, so it can only back a
+page with one CPU address. Aliasing it needs one exportable allocation per page, imported once per extra address,
+and RADV puts every shareable allocation in every submit: 20,000 of them made a submit cost 24 ms. Placed mapping
+(section 2, option 1) is therefore out for title pages.
+
+Import (section 2, option 2) keeps XMem's sections, which already alias, and gives the GPU each section through one
+host-pointer import of a view the layer keeps: a page is `(section's import, offset)`, bound into the window at
+every VA the title maps it to for the GPU. It needs libdrm without `AMDGPU_GEM_USERPTR_ANONONLY` (a one-line patch,
+loaded for the game only with `LD_LIBRARY_PATH`); the Wine patch is then not needed. To keep the number of imports
+small, XMem would carve pages out of large sections (for example 256 MiB) instead of one section per call, and
+import a section when its first page gets a GPU mapping (an import faults in every page of the view).
+
+Risks: imported pages are system memory (GTT), so the GPU reads title memory over PCIe; and GPU writes to an
+imported shmem page do not mark it dirty, so a page that was swapped out, read back, written by the GPU and then
+reclaimed again could lose the GPU's write. The UI textures and streamed data are read-only for the GPU.
 
 ### 4. Textures
 
@@ -113,7 +153,7 @@ Each step keeps the arena for whatever has not moved, so the game runs after eve
 1. Window creation next to the arena (behind `BOOTYTRAP_WINDOW=1`), `heap_base` still the arena's.
 2. ~~Placed mapping or host import under Wine.~~ Done: placed mapping, with patches/wine/0001 (Proton copy built
    per patches/wine/README.md).
-3. Decode queue slot 31 and slot 74 in Ghidra; log every slot 31 call with its range.
+3. ~~Decode queue slot 31 and slot 74 in Ghidra.~~ Done: section 3.
 4. XMem physical pages backed by Vulkan memory and bound into the window; `heap_base` switches to the window when
    `BOOTYTRAP_WINDOW=1`; the arena keeps only the layer's own ranges.
 5. Slot 31 as sparse binds; title textures filled by GPU copies from the window. The logo is the first check.
@@ -137,7 +177,7 @@ From a survey of the D3D12 layer (2026-11-24), by function:
 ## Open questions
 
 - Fallback on an unpatched Wine: the window with copies for CPU-used memory, or refuse to run.
-- What slot 31 and slot 74 do exactly, and whether other calls map pages for the GPU.
+- Whether calls other than slot 31 map pages for the GPU only.
 - Where the title's VA ranges can collide with RADV's replay range: the window's device addresses are RADV's, the
   console VAs are offsets in it, so they cannot, but the window's size must cover the highest console VA the title
   reserves (to be logged at `XMemVirtualAlloc`).
