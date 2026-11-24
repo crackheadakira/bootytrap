@@ -58,6 +58,95 @@ fn masks_json(p: &rdna2spirv::prelude::Prelude) -> Json {
     ])
 }
 
+fn tree_json(items: &[rdna2spirv::cfg_structure::Item]) -> Json {
+    use rdna2spirv::cfg_structure::Item;
+    Json::List(
+        items
+            .iter()
+            .map(|it| match it {
+                Item::Block(b) => {
+                    Json::List(vec![Json::Str("block".into()), Json::Int(*b as i128)])
+                }
+                Item::Guard(b, sub) => Json::List(vec![
+                    Json::Str("guard".into()),
+                    Json::Int(*b as i128),
+                    tree_json(sub),
+                ]),
+                Item::Loop(b, sub) => Json::List(vec![
+                    Json::Str("loop".into()),
+                    Json::Int(*b as i128),
+                    tree_json(sub),
+                ]),
+            })
+            .collect(),
+    )
+}
+
+fn edges_json(e: &[Vec<usize>]) -> Json {
+    Json::List(
+        e.iter()
+            .map(|v| Json::List(v.iter().map(|x| Json::Int(*x as i128)).collect()))
+            .collect(),
+    )
+}
+
+/// The CFG of a branching program: raw edges, node splitting, structure and depth.
+fn cfg_json(p: &rdna2spirv::prelude::Prelude) -> Result<Json, rdna2spirv::prelude::Unsupported> {
+    use rdna2spirv::cfg_structure;
+    use rdna2spirv::prelude::{BRANCHES, Unsupported, base_op, basic_blocks, fold_far_branches};
+    let insns = fold_far_branches(p.insns.clone());
+    let mut m = vec![("name".into(), Json::Str(p.name.clone()))];
+    if !insns.iter().any(|i| BRANCHES.contains(&base_op(&i.op))) {
+        m.push(("straight".into(), Json::Bool(true)));
+        return Ok(Json::Map(m));
+    }
+    if insns
+        .iter()
+        .any(|i| BRANCHES.contains(&base_op(&i.op)) && i.enc.as_ref().is_none_or(|e| e.is_empty()))
+    {
+        return Err(Unsupported("branch without encoding".into()));
+    }
+    let b = basic_blocks(&insns)?;
+    m.push(("raw_edges".into(), edges_json(&b.raw_edges)));
+    let mut edges = b.raw_edges.clone();
+    let mut orig: Vec<usize> = (0..edges.len()).collect();
+    match cfg_structure::split_irreducible(&b.raw_edges) {
+        None => m.push(("split".into(), Json::Null)),
+        Some((g, o)) => {
+            if g.len() > b.blocks.len() {
+                edges = g;
+                orig = o;
+            }
+            m.push(("split".into(), Json::Bool(true)));
+        }
+    }
+    m.push((
+        "orig".into(),
+        Json::List(orig.iter().map(|x| Json::Int(*x as i128)).collect()),
+    ));
+    let succ: Vec<Vec<usize>> = edges
+        .iter()
+        .map(|e| {
+            let mut seen = Vec::new();
+            for x in e {
+                if !seen.contains(x) {
+                    seen.push(*x);
+                }
+            }
+            seen
+        })
+        .collect();
+    m.push(("succ".into(), edges_json(&succ)));
+    match cfg_structure::structure(&succ) {
+        None => m.push(("tree".into(), Json::Null)),
+        Some(t) => {
+            m.push(("depth".into(), Json::Int(cfg_structure::depth(&t) as i128)));
+            m.push(("tree".into(), tree_json(&t)));
+        }
+    }
+    Ok(Json::Map(m))
+}
+
 fn digest(dir: &str, jobs: usize, what: &str) -> ExitCode {
     let mut files: Vec<String> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
@@ -87,6 +176,14 @@ fn digest(dir: &str, jobs: usize, what: &str) -> ExitCode {
                         match rdna2spirv::ir::parse_file(path) {
                             Ok(info) => info.to_json(),
                             Err(e) => Json::Str(format!("ERROR {e}")),
+                        }
+                    } else if what == "cfg" {
+                        match rdna2spirv::prelude::prelude(path).and_then(|p| cfg_json(&p)) {
+                            Ok(j) => j,
+                            Err(e) => Json::Map(vec![
+                                ("name".into(), Json::Str(name.clone())),
+                                ("error".into(), Json::Str(e.0)),
+                            ]),
                         }
                     } else if what == "masks" {
                         match rdna2spirv::prelude::prelude(path) {
@@ -137,7 +234,9 @@ fn digest(dir: &str, jobs: usize, what: &str) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some(cmd @ ("ir-digest" | "prelude-digest" | "masks-digest")) if args.len() >= 2 => {
+        Some(cmd @ ("ir-digest" | "prelude-digest" | "masks-digest" | "cfg-digest"))
+            if args.len() >= 2 =>
+        {
             let jobs = args
                 .iter()
                 .position(|a| a == "--jobs")
