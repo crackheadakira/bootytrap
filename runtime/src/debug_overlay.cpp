@@ -181,14 +181,11 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     delta(stats::indirect_dispatches.count.load(), s.prev_indirect_dispatch, s.frame_indirect_dispatch);
     delta(stats::execute_lists.count.load(), s.prev_lists, s.frame_lists);
 
-    std::vector<stats::Call> recent;
     std::uint64_t total_calls = 0;
     {
         stats::Calls& c = stats::calls();
         std::lock_guard lock(c.mutex);
         total_calls = c.total;
-        const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(c.total, 28));
-        for (std::size_t i = 0; i < n; ++i) recent.push_back(c.recent[(c.total - 1 - i) % c.recent.size()]);
         if (now - s.rates.at_ns >= 500'000'000) {
             const double seconds = s.rates.at_ns ? ms(now - s.rates.at_ns) / 1000.0 : 0.0;
             s.rows.clear();
@@ -314,30 +311,34 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         ImGui::Text("  %.1f MiB/s", s.dstorage_mb_s);
         ImGui::Text("D3D12 calls %llu total, %.0f/s", static_cast<unsigned long long>(total_calls), s.calls_per_second);
     }
-    if (ImGui::CollapsingHeader("D3D12 calls by method", ImGuiTreeNodeFlags_DefaultOpen) &&
-        ImGui::BeginTable("methods", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
-        ImGui::TableSetupColumn("method");
-        ImGui::TableSetupColumn("/s");
-        ImGui::TableSetupColumn("total");
-        ImGui::TableSetupColumn("failed");
-        ImGui::TableSetupColumn("unsupported");
-        ImGui::TableHeadersRow();
-        for (std::size_t i = 0; i < s.rows.size() && i < 18; ++i) {
-            const Row& r = s.rows[i];
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(r.method);
-            ImGui::TableNextColumn();
-            ImGui::Text("%.0f", r.per_second);
-            ImGui::TableNextColumn();
-            ImGui::Text("%llu", static_cast<unsigned long long>(r.count.calls));
-            ImGui::TableNextColumn();
-            if (r.count.failed) ImGui::TextColored(ImVec4(1, 0.5f, 0.3f, 1), "%llu", static_cast<unsigned long long>(r.count.failed));
-            ImGui::TableNextColumn();
-            if (r.count.unsupported)
-                ImGui::TextColored(ImVec4(1, 0.35f, 0.3f, 1), "%llu", static_cast<unsigned long long>(r.count.unsupported));
-        }
-        ImGui::EndTable();
+    if (ImGui::CollapsingHeader("Pipelines", ImGuiTreeNodeFlags_DefaultOpen)) {
+        // Compute pipelines compile when a dispatch first needs them and go after minutes unused; the compiled count
+        // is the last sweep's (every 30 s).
+        ImGui::Text("pipeline objects %lld   compute: %lld described, %lld compiled, %llu evicted",
+                    static_cast<long long>(stats::pipelines_alive.load()),
+                    static_cast<long long>(stats::compute_described.load()),
+                    static_cast<long long>(stats::compute_compiled.load()),
+                    static_cast<unsigned long long>(stats::compute_evictions.count.load()));
+        const double waited = double(stats::compile_wait_ns.load()) / 1e9;
+        const double last_wait = since(stats::compile_waits);
+        const ImVec4 colour = last_wait >= 0 && last_wait < 2.0 ? ImVec4(1, 0.6f, 0.3f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1);
+        ImGui::TextColored(colour, "compile waits %llu, %.1f s in all%s",
+                           static_cast<unsigned long long>(stats::compile_waits.count.load()), waited,
+                           last_wait >= 0 && last_wait < 2.0 ? "   (waiting now)" : "");
+    }
+    if (ImGui::CollapsingHeader("Streaming", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Text("DirectStorage %.1f MiB/s: plain %llu   zlib %llu   BCPack %llu   into pages %llu", s.dstorage_mb_s,
+                    static_cast<unsigned long long>(stats::ds_plain.count.load()),
+                    static_cast<unsigned long long>(stats::ds_zlib.count.load()),
+                    static_cast<unsigned long long>(stats::ds_bcpack.count.load()),
+                    static_cast<unsigned long long>(stats::ds_pages.count.load()));
+        const std::uint64_t unimplemented = stats::ds_unimplemented.count.load(), failed = stats::ds_failed.count.load();
+        ImGui::TextColored(unimplemented || failed ? ImVec4(1, 0.5f, 0.35f, 1) : ImVec4(0.5f, 1, 0.5f, 1),
+                           "requests not implemented %llu   failed %llu", static_cast<unsigned long long>(unimplemented),
+                           static_cast<unsigned long long>(failed));
+        ImGui::Text("textures from title memory: %lld filled, %lld waiting for their pages",
+                    static_cast<long long>(stats::title_textures_ready.load()),
+                    static_cast<long long>(stats::title_textures_waiting.load()));
     }
     if (ImGui::CollapsingHeader("Failures", ImGuiTreeNodeFlags_DefaultOpen)) {
         // Methods with failed or unsupported calls, most first, then the latest such calls.
@@ -391,14 +392,6 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
                                    e.path, e.error);
             else
                 ImGui::Text("-%7.1fs  %s", ms(now - e.ns) / 1000.0, e.path);
-        }
-    }
-    if (ImGui::CollapsingHeader("Recent D3D12 calls", ImGuiTreeNodeFlags_DefaultOpen)) {
-        for (const stats::Call& call : recent) {
-            const bool bad = call.outcome && (call.outcome[0] == 'f' || call.outcome[0] == 'u');
-            const ImVec4 colour = bad ? ImVec4(1, 0.45f, 0.35f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1);
-            ImGui::TextColored(colour, "-%7.3fs  %s  %s", ms(now - call.ns) / 1000.0, call.method ? call.method : "?",
-                               call.outcome ? call.outcome : "");
         }
     }
     ImGui::End();

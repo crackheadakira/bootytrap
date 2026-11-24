@@ -27,6 +27,7 @@
 #include "xbox_present.h"
 #include "../src/shader_library.h"  // leonida::fspx_payload_from_parts for slot 67
 #include "../src/dstorage_trace.h"
+#include "../src/overlay_stats.h"
 
 #include <windows.h>
 #include <dxgi1_4.h>
@@ -3566,13 +3567,17 @@ void refresh_title_textures() {
     const bool poll = now - polled >= 250;
     if (poll) polled = now;
     Holes holes;
+    std::int64_t ready = 0;
     for (TitleTexture& t : g_title_textures) {
         if (!t.ready) {
             if (poll) make_title_texture_ready(t, &holes);
         } else if (title_texture_written(t)) {
             upload_title_texture(t);
         }
+        ready += t.ready;
     }
+    leonida::stats::title_textures_ready = ready;
+    leonida::stats::title_textures_waiting = std::int64_t(g_title_textures.size()) - ready;
 }
 
 // A slot-133 texture: kept (a reference) and filled like a slot-70 one.

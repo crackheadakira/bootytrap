@@ -769,14 +769,18 @@ struct DeviceState {
         for (const auto& d : live) {
             if (const VkPipeline p = d->evict_if_idle(now, evict_idle_ms())) {
                 context->vk.vkDestroyPipeline(info.device, p, nullptr);
+                leonida::stats::compute_evictions.hit();
                 ++evicted;
             } else {
                 std::lock_guard lock(d->mutex);
                 compiled += d->done && d->pipeline;
             }
         }
-        std::fprintf(stderr, "[rt] d3d12: compute pipelines: %zu described, %zu compiled, %zu evicted now\n",
-                     live.size(), compiled, evicted);
+        leonida::stats::compute_described = std::int64_t(live.size());
+        leonida::stats::compute_compiled = std::int64_t(compiled);
+        if (evicted)
+            std::fprintf(stderr, "[rt] d3d12: compute pipelines: %zu described, %zu compiled, %zu evicted now\n",
+                         live.size(), compiled, evicted);
     }
 
     void stop_compute_sweeper() {
@@ -3914,9 +3918,10 @@ class PipelineState final
 public:
     // {8d2f6c14-b0e7-4a93-9c58-1f4a7e3b6d20}
     static constexpr GUID kTag{0x8d2f6c14, 0xb0e7, 0x4a93, {0x9c, 0x58, 0x1f, 0x4a, 0x7e, 0x3b, 0x6d, 0x20}};
-    explicit PipelineState(DeviceState& device) : device_(device) {}
+    explicit PipelineState(DeviceState& device) : device_(device) { ++leonida::stats::pipelines_alive; }
 
     ~PipelineState() override {
+        --leonida::stats::pipelines_alive;
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
         if (registered_) device_.context->remove_pipeline(id());

@@ -872,6 +872,8 @@ private:
         set_pending(+1);
         const HRESULT hr = execute_request(e);
         set_pending(-1);
+        if (hr == E_NOTIMPL) leonida::stats::ds_unimplemented.hit();
+        else if (FAILED(hr)) leonida::stats::ds_failed.hit();
         return hr;
     }
 
@@ -1042,6 +1044,10 @@ private:
         if (options::source_type(o) != desc_.SourceType) return E_DSTORAGE_INVALID_SOURCE_TYPE;
         if (options::bcpack(o) > DSTORAGE_BCPACK_MODE_BC7) return E_DSTORAGE_INVALID_BCPACK_MODE;
         if (options::swizzle(o) > DSTORAGE_SWIZZLE_MODE_4K_12K_4K_12K) return E_DSTORAGE_INVALID_SWIZZLE_MODE;
+        if (o & (options::kDestinationPages | options::kSourcePages)) leonida::stats::ds_pages.hit();
+        if (options::zlib(o)) leonida::stats::ds_zlib.hit();
+        else if (options::bcpack(o)) leonida::stats::ds_bcpack.hit();
+        else leonida::stats::ds_plain.hit();
         if (options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0) return execute_zlib_request(e);
         if (!options::zlib(o) && options::bcpack(o) != 0 && options::swizzle(o) == 0) return execute_bcpack_request(e);
         if (!options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0 &&
