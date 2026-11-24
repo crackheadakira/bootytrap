@@ -1,10 +1,12 @@
 #pragma once
 
-// BCPack, the DirectStorage compression of BCn texture blocks, for BC1, BC3, BC4 and BC5: the lane model of
+// BCPack, the DirectStorage compression of BCn texture blocks, for BC1, BC3, BC4, BC5 and BC7: the lane model of
 // tools/bcpack.py (_decode_lanes_raw, as tools/bcpack_calibration/src/model.rs ports it) and its block rebuilders
-// (_bc1_blocks .. _bc5_blocks). docs/textures.md has the bitstream. Unlike the tools' strict mode, a reference to a
-// built-in history entry the tables only fitted is decoded with it, and one to an unknown entry from the codec's neutral
-// endpoints: a texture with a few wrong blocks rather than none. No Windows dependency.
+// (_bc1_blocks .. _bc5_blocks, _bc7_rebuild). docs/textures.md has the bitstream. Unlike the tools' strict mode, a
+// reference to a built-in history entry the tables only fitted is decoded with it, and one to an unknown entry from the
+// codec's neutral endpoints: a texture with a few wrong blocks rather than none. BC7's built-in history is not public;
+// the player's own calibration supplies it (Bc7History, tools/bcpack_history_bin.py), else it decodes from zero.
+// No Windows dependency.
 
 #include "bcpack_tables.h"
 
@@ -16,10 +18,18 @@
 
 namespace leonida::bcpack {
 
+// BC7's built-in history as tools/bcpack_tables_bptc.load_bc7 resolves the calibrated bc7.json: per entry the 24
+// endpoint values (3 subsets x 2 endpoints x RGBA, 8-bit scaled) and the 32 index values (2 sets x 16 pixels).
+struct Bc7History {
+    std::uint8_t endpoints[256][24];
+    std::uint8_t indices[256][32];
+};
+
 struct Result {
     bool ok = false;
     std::size_t fitted = 0;   // blocks rebuilt from a provisional (fitted) built-in history entry
     std::size_t unknown = 0;  // blocks rebuilt from neutral endpoints in place of an unknown entry
+    std::size_t inconsistent = 0;  // BC7 blocks failing their anchor or p-bit check, kept as rebuilt
 };
 
 namespace detail {
@@ -27,23 +37,27 @@ namespace detail {
 inline constexpr std::int64_t kRansL = 1 << 24;
 inline constexpr unsigned kPrefetchBudget = 8;
 inline constexpr unsigned kMaxVirtualZeros = 8;
-inline constexpr int kLanes = 12;
+inline constexpr int kMaxLanes = 16;
 
-inline const std::uint8_t* lane_widths(int codec) {
-    static constexpr std::uint8_t bc1[kLanes] = {8, 8, 5, 6, 5, 5, 6, 5, 8, 8, 8, 8};
-    static constexpr std::uint8_t bc3[kLanes] = {4, 4, 8, 6, 6, 6, 6, 5, 6, 5, 8, 8};
-    static constexpr std::uint8_t bc4[kLanes] = {8, 8, 8, 8, 6, 6, 6, 6, 6, 6, 6, 6};
-    static constexpr std::uint8_t bc5[kLanes] = {4, 4, 8, 8, 6, 6, 6, 6, 6, 6, 6, 6};
+// The lane widths of a codec, and how many lanes it has (12, or 16 for BC7).
+inline const std::uint8_t* lane_widths(int codec, int& lanes) {
+    static constexpr std::uint8_t bc1[12] = {8, 8, 5, 6, 5, 5, 6, 5, 8, 8, 8, 8};
+    static constexpr std::uint8_t bc3[12] = {4, 4, 8, 6, 6, 6, 6, 5, 6, 5, 8, 8};
+    static constexpr std::uint8_t bc4[12] = {8, 8, 8, 8, 6, 6, 6, 6, 6, 6, 6, 6};
+    static constexpr std::uint8_t bc5[12] = {4, 4, 8, 8, 6, 6, 6, 6, 6, 6, 6, 6};
+    static constexpr std::uint8_t bc7[16] = {4, 4, 8, 8, 8, 8, 8, 7, 7, 5, 6, 8, 8, 8, 8, 5};
+    lanes = codec == 7 ? 16 : 12;
     switch (codec) {
         case 1: return bc1;
         case 3: return bc3;
         case 4: return bc4;
         case 5: return bc5;
+        case 7: return bc7;
         default: return nullptr;
     }
 }
 
-inline std::size_t block_bytes(int codec) { return codec == 1 || codec == 4 ? 8 : 16; }
+inline std::size_t block_bytes(int codec) { return codec == 1 || codec == 4 ? 8 : 16; }  // BC3, BC5, BC7: 16
 
 // One (width, q) probability model: band frequencies and their running base.
 struct Model {
@@ -98,17 +112,17 @@ inline const Model* model(int w, int q) {
 
 // The lane array: `nsym` symbols per lane (lane-major into `out`), and the bytes it read. False where the Python model
 // raises.
-inline bool decode_lanes(const std::uint8_t* raw, std::size_t raw_size, const std::uint8_t* widths, std::size_t nsym,
-                         std::vector<std::uint16_t>& out, std::size_t& used) {
+inline bool decode_lanes(const std::uint8_t* raw, std::size_t raw_size, const std::uint8_t* widths, int nl,
+                         std::size_t nsym, std::vector<std::uint16_t>& out, std::size_t& used) {
     enum : std::uint8_t { kHdr0, kHdr1, kHdr2, kProc };
-    constexpr int nl = kLanes;
-    std::uint8_t ctrl[nl] = {};
-    std::size_t out_rem[nl], count[nl] = {};
-    int w[nl] = {}, q[nl] = {};
-    bool h3[nl] = {}, flush[nl] = {}, done[nl], full[nl] = {}, held[nl] = {}, slotfull[nl] = {}, stall[nl] = {};
-    unsigned vz[nl] = {};
-    std::int64_t inbuf[nl] = {}, sym[nl] = {}, in_rem[nl] = {}, p0[nl] = {}, p1[nl] = {}, slotval[nl] = {};
-    const Model* m[nl] = {};
+    constexpr int kN = kMaxLanes;
+    std::uint8_t ctrl[kN] = {};
+    std::size_t out_rem[kN], count[kN] = {};
+    int w[kN] = {}, q[kN] = {};
+    bool h3[kN] = {}, flush[kN] = {}, done[kN], full[kN] = {}, held[kN] = {}, slotfull[kN] = {}, stall[kN] = {};
+    unsigned vz[kN] = {};
+    std::int64_t inbuf[kN] = {}, sym[kN] = {}, in_rem[kN] = {}, p0[kN] = {}, p1[kN] = {}, slotval[kN] = {};
+    const Model* m[kN] = {};
     for (int i = 0; i < nl; ++i) out_rem[i] = nsym, done[i] = nsym == 0;
     out.assign(nsym * nl, 0);
     std::size_t pos = 0;
@@ -327,25 +341,228 @@ bool history_base(const std::vector<std::array<int, N>>& hist, const tables::His
     return true;
 }
 
+// BC7: `_bc7_rebuild` of tools/bcpack.py. Adapted from the BC7 port in leonida-ultimate (clquwu/leonida-ultimate,
+// runtime/src/bcpack.cpp, GPL-3.0), with references before a chunk's first block taken from the calibrated history.
+inline constexpr int kB7Subsets[8] = {3, 2, 3, 2, 1, 1, 1, 2};
+inline constexpr int kB7Colour[8] = {4, 6, 5, 7, 5, 7, 7, 5};
+inline constexpr int kB7Alpha[8] = {0, 0, 0, 0, 6, 8, 7, 5};
+inline constexpr int kB7PBits[8] = {1, 2, 0, 1, 0, 0, 1, 1};  // 1: per endpoint, 2: shared per subset
+inline constexpr int kB7IndexBits[8] = {3, 3, 2, 2, 3, 2, 4, 2};
+inline constexpr int kB7PartitionBits[8] = {4, 6, 6, 6, 0, 0, 0, 6};
+inline constexpr int kB7Lane[3][4] = {{2, 3, 4, 5}, {6, 7, 8, 9}, {10, 5, 9, -1}};
+
+inline int inter8(int a, int b) {
+    int code = 0;
+    for (int k = 0; k < 4; ++k) code |= (((a >> k) & 1) << (2 * k)) | (((b >> k) & 1) << (2 * k + 1));
+    return code;
+}
+
+// The even (odd = false) or odd bits of an 8-bit symbol, packed (`_DEINT`).
+inline int deint(int s, bool odd) {
+    const int o = odd ? 1 : 0;
+    return ((s >> o) & 1) | (((s >> (2 + o)) & 1) << 1) | (((s >> (4 + o)) & 1) << 2) | (((s >> (6 + o)) & 1) << 3);
+}
+
+// A 128-bit BC7 block written from its low bit up.
+struct Bits128 {
+    std::uint64_t word[2] = {0, 0};
+    int pos = 0;
+    void put(std::uint64_t value, int bits) {
+        if (bits <= 0) return;
+        value &= bits >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << bits) - 1);
+        for (int k = 0; k < bits; ++k, ++pos)
+            if (pos < 128 && ((value >> k) & 1)) word[pos >> 6] |= std::uint64_t{1} << (pos & 63);
+    }
+};
+
+inline int bc7_rank(int a, int b) { return a < 32 && b < 16 ? tables::kBc7RankOf[a * 16 + b] : -1; }
+
+template <class Lane>
+bool bc7_blocks(const Lane& lane, std::size_t nblocks, const Bc7History* history, std::uint8_t* out, Result& result) {
+    for (std::size_t i = 0; i < nblocks; ++i) {  // _bc7_check: every block names a signature in the table
+        const int rank = bc7_rank(lane(15)[2 * i], lane(15)[2 * i + 1]);
+        if (rank < 0 || tables::kBc7Config[rank][0] > 7) return false;
+    }
+    std::vector<std::array<int, 24>> eps(nblocks);
+    std::vector<std::array<int, 32>> ixs(nblocks);
+    for (std::size_t i = 0; i < nblocks; ++i) {
+        const std::size_t a = 2 * i, b = 2 * i + 1;
+        const auto& cfg = tables::kBc7Config[bc7_rank(lane(15)[a], lane(15)[b])];
+        const int mode = cfg[0], part = cfg[1], rot = cfg[2], isel = cfg[3];
+        const int di = inter8(lane(1)[a], lane(1)[b]);
+        const int de = (di + unzig(inter8(lane(0)[a], lane(0)[b]))) & 255;
+        std::array<int, 24> rep{};
+        std::array<int, 32> rix{};
+        if (de && std::size_t(de) <= i) {
+            rep = eps[i - de];
+        } else if (de) {
+            if (history) for (int k = 0; k < 24; ++k) rep[k] = history->endpoints[256 + i - de][k];
+            else ++result.unknown;
+        }
+        if (di && std::size_t(di) <= i) {
+            rix = ixs[i - di];
+        } else if (di) {
+            if (history) for (int k = 0; k < 32; ++k) rix[k] = history->indices[256 + i - di][k];
+            else ++result.unknown;
+        }
+
+        const int ns = kB7Subsets[mode], cb = kB7Colour[mode], ab = kB7Alpha[mode], pk = kB7PBits[mode];
+        int w[4] = {cb, cb, cb, ab};
+        if (rot) w[rot - 1] = ab, w[3] = cb;
+        int val[3][2][4] = {};
+        int pb[3][2] = {};
+        bool bad = false;
+        std::array<int, 24> sep{};
+        for (int sub = 0; sub < ns; ++sub) {
+            for (int c = 0; c < 4; ++c) {
+                const int ln = kB7Lane[sub][c];
+                if (!w[c] || ln < 0) continue;
+                const int bits = w[c] + ((pk && c == 0) ? 1 : 0), shift = 8 - bits, mask = (1 << bits) - 1;
+                const int v0 = ((rep[sub * 8 + c] >> shift) + unzig(lane(ln)[a])) & mask;
+                const int v1 = ((rep[sub * 8 + 4 + c] >> shift) + unzig(lane(ln)[b])) & mask;
+                val[sub][0][c] = v0;
+                val[sub][1][c] = v1;
+                sep[sub * 8 + c] = v0 << shift;
+                sep[sub * 8 + 4 + c] = v1 << shift;
+            }
+            if (pk == 1) {
+                pb[sub][0] = val[sub][0][0] & 1;
+                pb[sub][1] = val[sub][1][0] & 1;
+            } else if (pk == 2) {
+                pb[sub][0] = pb[sub][1] = val[sub][0][0] & 1;
+                if ((val[sub][1][0] & 1) != pb[sub][0]) bad = true;
+            }
+        }
+        for (int sub = ns; sub < 3; ++sub)
+            for (int k = 0; k < 8; ++k) sep[sub * 8 + k] = sep[k];
+        eps[i] = sep;
+
+        const int b1 = kB7IndexBits[mode], b1_shift = 4 - b1, b1_mask = (1 << b1) - 1;
+        const bool two = mode == 4 || mode == 5;
+        int s1[16] = {}, s2[16] = {};
+        std::array<int, 32> six{};
+        static constexpr int rows1[4] = {11, 12, 13, 14}, rows2[4] = {6, 7, 8, 10};
+        for (int y = 0; y < 4; ++y) {
+            const bool first_odd = y < 3;  // the last row's pairs are the other way round
+            const int sa = lane(rows1[y])[a], sb = lane(rows1[y])[b];
+            const int d1[4] = {deint(sa, first_odd), deint(sa, !first_odd), deint(sb, first_odd), deint(sb, !first_odd)};
+            for (int x = 0; x < 4; ++x) {
+                const int p = y * 4 + x;
+                s1[p] = ((rix[p] >> b1_shift) + unzig(d1[x])) & b1_mask;
+                six[p] = s1[p] << b1_shift;
+            }
+            if (!two) continue;
+            const int ta = lane(rows2[y])[a], tb = lane(rows2[y])[b];
+            const int d2[4] = {deint(ta, first_odd), deint(ta, !first_odd), deint(tb, first_odd), deint(tb, !first_odd)};
+            for (int x = 0; x < 4; ++x) {
+                const int p = y * 4 + x;
+                s2[p] = ((rix[16 + p] >> 2) + unzig(d2[x])) & 3;
+                six[16 + p] = s2[p] << 2;
+            }
+        }
+        ixs[i] = six;
+
+        std::uint8_t* to = out + 16 * i;
+        std::memset(to, 0, 16);
+        bool empty_endpoints = true, empty_indices = true;
+        for (int v : sep) empty_endpoints = empty_endpoints && v == 0;
+        for (int v : s1) empty_indices = empty_indices && v == 0;
+        if (mode == 0 && part == 0 && empty_endpoints && empty_indices) {
+            if (bad) ++result.inconsistent;
+            continue;  // the reserved all-zero block
+        }
+        int anchors[3] = {0, 0, 0};
+        if (ns == 2) {
+            anchors[1] = tables::kBc7Anchor2[part];
+        } else if (ns == 3) {
+            anchors[1] = tables::kBc7Anchor3a[part];
+            anchors[2] = tables::kBc7Anchor3b[part];
+        }
+        const auto subset_of = [&](int p) -> int {
+            if (ns == 2) return (tables::kBc7Partition2[part] >> p) & 1;
+            if (ns == 3) return int((tables::kBc7Partition3[part] >> (2 * p)) & 3);
+            return 0;
+        };
+        const int* pri = s1;
+        const int* sec = nullptr;
+        int ib = b1, ib2 = 0;
+        if (mode == 4) pri = s2, ib = 2, sec = s1, ib2 = 3;
+        else if (mode == 5) pri = s1, ib = 2, sec = s2, ib2 = 2;
+
+        Bits128 block;
+        block.put(std::uint64_t{1} << mode, mode + 1);
+        if (kB7PartitionBits[mode]) block.put(std::uint64_t(part), kB7PartitionBits[mode]);
+        if (two) block.put(std::uint64_t(rot), 2);
+        if (mode == 4) block.put(std::uint64_t(isel), 1);
+        for (int c = 0; c < 3; ++c) {
+            const int tc = (rot && c == rot - 1) ? 3 : c;
+            const bool drop = pk && tc == 0;
+            for (int sub = 0; sub < ns; ++sub)
+                for (int e = 0; e < 2; ++e) block.put(std::uint64_t(drop ? val[sub][e][tc] >> 1 : val[sub][e][tc]), cb);
+        }
+        if (ab) {
+            const int tc = rot ? rot - 1 : 3;
+            const bool drop = pk && tc == 0;
+            for (int sub = 0; sub < ns; ++sub)
+                for (int e = 0; e < 2; ++e) block.put(std::uint64_t(drop ? val[sub][e][tc] >> 1 : val[sub][e][tc]), ab);
+        }
+        if (pk == 1) {
+            for (int sub = 0; sub < ns; ++sub) block.put(std::uint64_t(pb[sub][0]), 1), block.put(std::uint64_t(pb[sub][1]), 1);
+        } else if (pk == 2) {
+            for (int sub = 0; sub < ns; ++sub) block.put(std::uint64_t(pb[sub][0]), 1);
+        }
+        for (int p = 0; p < 16; ++p) {
+            const int pv = pri[p];
+            if (p == anchors[subset_of(p)]) {
+                if (pv >> (ib - 1)) bad = true;
+                block.put(std::uint64_t(pv), ib - 1);
+            } else {
+                block.put(std::uint64_t(pv), ib);
+            }
+        }
+        if (sec)
+            for (int p = 0; p < 16; ++p) {
+                const int sv = sec[p];
+                if (p == 0) {
+                    if (sv >> (ib2 - 1)) bad = true;
+                    block.put(std::uint64_t(sv), ib2 - 1);
+                } else {
+                    block.put(std::uint64_t(sv), ib2);
+                }
+            }
+        if (block.pos != 128) return false;
+        for (int k = 0; k < 2; ++k)
+            for (int byte = 0; byte < 8; ++byte) to[8 * k + byte] = std::uint8_t(block.word[k] >> (8 * byte));
+        if (bad) ++result.inconsistent;
+    }
+    return true;
+}
+
 }  // namespace detail
 
-// Decodes one BCPack chunk of `codec` (DSTORAGE_BCPACK_MODE: 1 BC1, 3 BC3, 4 BC4, 5 BC5) into `out_size` bytes of
-// BCn blocks.
-inline Result decode(const std::uint8_t* raw, std::size_t raw_size, int codec, std::uint8_t* out, std::size_t out_size) {
+// Decodes one BCPack chunk of `codec` (DSTORAGE_BCPACK_MODE: 1 BC1, 3 BC3, 4 BC4, 5 BC5, 7 BC7) into `out_size` bytes
+// of BCn blocks. `bc7_history`: BC7's calibrated built-in history, or null.
+inline Result decode(const std::uint8_t* raw, std::size_t raw_size, int codec, std::uint8_t* out, std::size_t out_size,
+                     const Bc7History* bc7_history = nullptr) {
     using namespace detail;
     Result result;
-    const std::uint8_t* widths = lane_widths(codec);
+    int nl = 0;
+    const std::uint8_t* widths = lane_widths(codec, nl);
     if (!widths || out_size % block_bytes(codec)) return result;
     const std::size_t nsym = out_size / 8;
     std::vector<std::uint16_t> lanes;
     std::size_t used = 0;
-    if (!decode_lanes(raw, raw_size, widths, nsym, lanes, used)) return result;
+    if (!decode_lanes(raw, raw_size, widths, nl, nsym, lanes, used)) return result;
     for (std::size_t k = used; k < raw_size; ++k)
         if (raw[k]) return result;  // non-zero data after the last lane finished
     const auto lane = [&](int n) { return lanes.data() + std::size_t(n) * nsym; };
-    for (std::size_t k = 0; k < nsym; ++k)
-        if (lane(1)[k]) return result;  // lane 1 is always zero in these codecs
     const std::size_t nblocks = out_size / block_bytes(codec);
+    if (codec == 7) {
+        result.ok = bc7_blocks(lane, nblocks, bc7_history, out, result);
+        return result;
+    }
+    for (std::size_t k = 0; k < nsym; ++k)
+        if (lane(1)[k]) return result;  // lane 1 is always zero in BC1 to BC5
 
     if (codec == 1) {
         static constexpr int kNeutral[6] = {0, 0, 0, 0, 0, 0};

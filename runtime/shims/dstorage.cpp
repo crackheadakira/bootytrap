@@ -967,14 +967,44 @@ private:
         return write_destination(e, bytes.data(), bytes.size());
     }
 
-    // A BCPack request (BC1, BC3, BC4, BC5): the chunk is rebuilt into standard BCn blocks on the CPU (src/bcpack.h).
+    // BC7's built-in history from the player's own calibration: <LEONIDA_BCPACK_HISTORY>/bc7_history.bin, written by
+    // tools/bcpack_history_bin.py from tools/bcpack_history_calib.py's bc7.json. Null without it: BC7 then decodes
+    // references into the history from zero, and the blocks that use them come out wrong.
+    static const leonida::bcpack::Bc7History* bc7_history() {
+        static const leonida::bcpack::Bc7History* loaded = [] () -> const leonida::bcpack::Bc7History* {
+            const char* dir = std::getenv("LEONIDA_BCPACK_HISTORY");
+            if (!dir || !*dir) {
+                std::fprintf(stderr, "[rt] dstorage: no LEONIDA_BCPACK_HISTORY: BC7 decodes without its built-in history\n");
+                return nullptr;
+            }
+            const std::string path = std::string(dir) + "\\bc7_history.bin";
+            auto* history = new leonida::bcpack::Bc7History;
+            char magic[4] = {};
+            std::FILE* f = std::fopen(path.c_str(), "rb");
+            const bool read = f && std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "BC7H", 4) == 0 &&
+                              std::fread(history, 1, sizeof(*history), f) == sizeof(*history);
+            if (f) std::fclose(f);
+            if (!read) {
+                delete history;
+                std::fprintf(stderr, "[rt] dstorage: %s could not be read: BC7 decodes without its built-in history\n",
+                             path.c_str());
+                return nullptr;
+            }
+            std::fprintf(stderr, "[rt] dstorage: BC7 history from %s\n", path.c_str());
+            return history;
+        }();
+        return loaded;
+    }
+
+    // A BCPack request (BC1, BC3, BC4, BC5, BC7): the chunk is rebuilt into standard BCn blocks on the CPU
+    // (src/bcpack.h).
     HRESULT execute_bcpack_request(const Entry& e) {
         const DSTORAGE_REQUEST& r = e.request;
         const int codec = int(options::bcpack(r.Options.AsUINT64));
-        if (codec != 1 && codec != 3 && codec != 4 && codec != 5) {
+        if (codec != 1 && codec != 3 && codec != 4 && codec != 5 && codec != 7) {
             static std::atomic<unsigned> said{0};
             if (!(said.fetch_or(1u << codec) & (1u << codec)))
-                std::fprintf(stderr, "[rt] dstorage: BCPack mode %d (BC6H/BC7/BC2) is not decoded yet (E_NOTIMPL)\n", codec);
+                std::fprintf(stderr, "[rt] dstorage: BCPack mode %d (BC6H/BC2) is not decoded yet (E_NOTIMPL)\n", codec);
             return E_NOTIMPL;
         }
         if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
@@ -984,13 +1014,15 @@ private:
         if (const HRESULT hr = read_source(e, packed); FAILED(hr)) return hr;
         std::vector<uint8_t> blocks(r.DestinationSize);
         const leonida::bcpack::Result result =
-            leonida::bcpack::decode(packed.data(), packed.size(), codec, blocks.data(), blocks.size());
+            leonida::bcpack::decode(packed.data(), packed.size(), codec, blocks.data(), blocks.size(),
+                                    codec == 7 ? bc7_history() : nullptr);
         if (!result.ok) {
             log_once("bcpack-error", "a BCPack chunk did not decode (E_FAIL)");
             return E_FAIL;
         }
         if (result.unknown) log_once("bcpack-unknown", "BCPack blocks from unknown built-in history decoded from neutral endpoints");
-        log_once("bcpack", "BCPack BC1/BC3/BC4/BC5 requests are decoded on the CPU");
+        if (result.inconsistent) log_once("bcpack-inconsistent", "BC7 blocks failing their anchor or p-bit check kept as rebuilt");
+        log_once("bcpack", "BCPack BC1/BC3/BC4/BC5/BC7 requests are decoded on the CPU");
         return write_destination(e, blocks.data(), blocks.size());
     }
 

@@ -1,5 +1,5 @@
-"""Write runtime/src/bcpack_tables.h from tools/bcpack_tables.py: the BC1/BC3/BC4/BC5 tables of the runtime's BCPack
-decoder (runtime/src/bcpack.h), so the two decoders use the same numbers.
+"""Write runtime/src/bcpack_tables.h from tools/bcpack_tables.py and tools/bcpack_tables_bptc.py: the tables of the
+runtime's BCPack decoder (runtime/src/bcpack.h), so the two decoders use the same numbers.
 
 Usage: python3 tools/bcpack_cpp_tables.py
 """
@@ -28,6 +28,29 @@ def history(name, confirmed, provisional, width):
             state, values = 0, (0,) * width
         rows.append(f"    {{{state}, {{{ints(values)}}}}},")
     return (f"inline constexpr HistoryEntry<{width}> {name}[256] = {{\n" + "\n".join(rows) + "\n};\n")
+
+
+def bc7_tables():
+    """The public BPTC partition and anchor tables and BCPack's BC7 signature ranks (tools/bcpack_tables_bptc.py)."""
+    import bcpack_tables_bptc as b
+    st = b._bc7_static()
+    part2 = [sum(v << p for p, v in enumerate(row)) for row in st["partition2"]]
+    part3 = [sum(v << (2 * p) for p, v in enumerate(row)) for row in st["partition3"]]
+    config = ", ".join("{%d, %d, %d, %d}" % tuple(c) for c in st["config"])
+    return [
+        "",
+        "// BC7: partition masks (bit per pixel; two bits per pixel for three subsets), anchors, and the lane-15 signature",
+        "// table: rank -> (mode, partition, rotation, index selection), rank_of[a * 16 + b] (-1: none), inferred ranks.",
+        f"inline constexpr std::uint16_t kBc7Partition2[64] = {{{ints(part2)}}};",
+        f"inline constexpr std::uint32_t kBc7Partition3[64] = {{{ints(part3)}}};",
+        f"inline constexpr std::uint8_t kBc7Anchor2[64] = {{{ints(st['anchor2'])}}};",
+        f"inline constexpr std::uint8_t kBc7Anchor3a[64] = {{{ints(st['anchor3a'])}}};",
+        f"inline constexpr std::uint8_t kBc7Anchor3b[64] = {{{ints(st['anchor3b'])}}};",
+        f"inline constexpr std::uint8_t kBc7Config[{len(st['config'])}][4] = {{{config}}};",
+        f"inline constexpr std::int16_t kBc7RankOf[{len(st['rank_of'])}] = {{{ints(st['rank_of'])}}};",
+        f"inline constexpr std::uint16_t kBc7Inferred[{len(st['inferred'])}] = {{{ints(sorted(st['inferred']))}}};",
+        "",
+    ]
 
 
 def main():
@@ -70,6 +93,7 @@ def main():
         history("kBc3History", t.BC3_HISTORY_CONFIRMED, t.BC3_HISTORY_PROVISIONAL, 8),
         history("kBc4History", t.BC4_HISTORY_CONFIRMED, t.BC4_HISTORY_PROVISIONAL, 2),
         history("kBc5History", t.BC5_HISTORY_CONFIRMED, t.BC5_HISTORY_PROVISIONAL, 4),
+        *bc7_tables(),
         "}  // namespace leonida::bcpack::tables",
         "",
     ]
