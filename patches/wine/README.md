@@ -14,7 +14,10 @@ range reserved (a second reservation there is refused).
 
 ### Building a patched Proton
 
-Only `winevulkan` and `win32u` change. From the Wine commit the Proton release names (its `wine` submodule):
+`winevulkan`, `win32u` and `winex11.drv` are replaced. The patch adds a member to `struct vulkan_device_extensions`
+(`include/wine/vulkan.h`, generated from `make_vulkan`), which `win32u` shares with the display driver: a `winex11.so`
+built without the patch sets the wrong members, and `VK_KHR_external_memory_win32` disappears among others. From the
+Wine commit the Proton release names (its `wine` submodule):
 
 ```sh
 git init wine-proton && cd wine-proton
@@ -24,11 +27,11 @@ git checkout FETCH_HEAD
 git apply <bootytrap>/patches/wine/0001-winevulkan-expose-VK_EXT_map_memory_placed.patch
 ./tools/make_requests && ./tools/make_specfiles && autoreconf -f
 mkdir ../wine-proton-build && cd ../wine-proton-build
-../wine-proton/configure --enable-archs=x86_64 --disable-tests --without-x --without-wayland --without-gstreamer \
+../wine-proton/configure --enable-archs=x86_64 --disable-tests --without-wayland --without-gstreamer \
     --without-cups --without-sane --without-gphoto --without-pcap --without-krb5 --without-netapi --without-capi \
     --without-v4l2 --without-pulse --without-alsa --without-oss --without-usb --without-udev --without-dbus \
     --without-opencl --without-osmesa
-make -j6 dlls/winevulkan/all dlls/win32u/all
+make -j6 dlls/winevulkan/all dlls/win32u/all dlls/winex11.drv/all
 ```
 
 Then copy the Proton release (`cp -a`, not the Steam install itself) and replace, after `chmod u+w`:
@@ -39,3 +42,5 @@ Then copy the Proton release (`cp -a`, not the Steam install itself) and replace
 | `dlls/win32u/win32u.so` | `files/lib/wine/x86_64-unix/win32u.so` |
 | `dlls/winevulkan/x86_64-windows/winevulkan.dll` | `files/lib/wine/x86_64-windows/winevulkan.dll` |
 | `dlls/win32u/x86_64-windows/win32u.dll` | `files/lib/wine/x86_64-windows/win32u.dll` |
+| `dlls/winex11.drv/winex11.so` | `files/lib/wine/x86_64-unix/winex11.so` |
+| `dlls/winex11.drv/x86_64-windows/winex11.drv` | `files/lib/wine/x86_64-windows/winex11.drv` |
