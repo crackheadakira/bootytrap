@@ -40,7 +40,15 @@
 
 using namespace dsx;
 
+namespace rt::dstorage {
+using PagesIo = bool (*)(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write);
+void set_pages_io(PagesIo io);
+}  // namespace rt::dstorage
+
 namespace {
+
+// Physical-page I/O for requests whose destination or source is a page array (rt::xmem::pages_io, set by main).
+std::atomic<rt::dstorage::PagesIo> g_pages_io{nullptr};
 
 // ---- Logging ------------------------------------------------------------------------------------------------------
 
@@ -909,25 +917,64 @@ private:
     }
 
     // A request with ZlibDecompress alone: SourceSize compressed bytes (RFC 1950) inflate to exactly DestinationSize.
-    HRESULT execute_zlib_request(const Entry& e) {
+    // The request's source bytes: a file range, title memory or physical pages.
+    HRESULT read_source(const Entry& e, std::vector<uint8_t>& out) {
+        const DSTORAGE_REQUEST& r = e.request;
+        const uint64_t o = r.Options.AsUINT64;
+        out.resize(r.SourceSize);
+        if (desc_.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY) {
+            if (o & options::kSourcePages) {
+                const rt::dstorage::PagesIo io = g_pages_io.load(std::memory_order_acquire);
+                if (!r.SourcePageArray || !io) return E_INVALIDARG;
+                return io(r.SourcePageArray, r.SourcePageOffset, out.data(), out.size(), false)
+                           ? S_OK
+                           : E_DSTORAGE_ACCESS_VIOLATION;
+            }
+            if (!r.Source) return E_INVALIDARG;
+            return guarded_move(out.data(), r.Source, out.size()) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
+        }
+        if (!r.File) return E_INVALIDARG;
+        if (!e.file_counted) return E_DSTORAGE_FILE_NOT_OPEN;
+        return read_file_range(e.file->handle(), r.FileOffset, out.data(), r.SourceSize);
+    }
+
+    // Stores the result in the request's destination: title memory or physical pages.
+    HRESULT write_destination(const Entry& e, const uint8_t* data, std::size_t size) {
+        const DSTORAGE_REQUEST& r = e.request;
+        if (r.Options.AsUINT64 & options::kDestinationPages) {
+            const rt::dstorage::PagesIo io = g_pages_io.load(std::memory_order_acquire);
+            if (!r.DestinationPageArray || !io) return E_INVALIDARG;
+            log_once("pages", "physical-page destinations are written through XMem's page sections");
+            return io(r.DestinationPageArray, r.DestinationPageOffset, const_cast<uint8_t*>(data), size, true)
+                       ? S_OK
+                       : E_DSTORAGE_ACCESS_VIOLATION;
+        }
+        return guarded_move(r.Destination, data, size) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
+    }
+
+    // An uncompressed request with a physical-page source or destination, through a buffer.
+    HRESULT execute_page_copy(const Entry& e) {
         const DSTORAGE_REQUEST& r = e.request;
         if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
-        if (r.DestinationSize > kMax4kPageDestinationSize || r.SourceSize > kMaxRequestBytes)
+        if (r.DestinationSize != r.SourceSize) return E_DSTORAGE_INVALID_DESTINATION_SIZE;
+        if (uint64_t(r.SourceSize) * 2 > kMaxRequestBytes) return E_DSTORAGE_REQUEST_TOO_LARGE;
+        if (r.SourceSize == 0) return S_OK;
+        std::vector<uint8_t> bytes;
+        if (const HRESULT hr = read_source(e, bytes); FAILED(hr)) return hr;
+        return write_destination(e, bytes.data(), bytes.size());
+    }
+
+    HRESULT execute_zlib_request(const Entry& e) {
+        const DSTORAGE_REQUEST& r = e.request;
+        const bool pages = (r.Options.AsUINT64 & options::kDestinationPages) != 0;
+        if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
+        // A 4 KiB-page destination holds at most 32 MiB; a physical-page one only the request limit.
+        if ((!pages && r.DestinationSize > kMax4kPageDestinationSize) || r.SourceSize > kMaxRequestBytes)
             return E_DSTORAGE_REQUEST_TOO_LARGE;
-        if (!r.Destination) return E_INVALIDARG;
+        if (pages ? !r.DestinationPageArray : !r.Destination) return E_INVALIDARG;
         if (r.DestinationSize == 0) return S_OK;
-        const bool memory = desc_.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY;
-        std::vector<uint8_t> packed(r.SourceSize);
-        if (memory) {
-            if (!r.Source) return E_INVALIDARG;
-            if (!guarded_move(packed.data(), r.Source, packed.size())) return E_DSTORAGE_ACCESS_VIOLATION;
-        } else {
-            if (!r.File) return E_INVALIDARG;
-            if (!e.file_counted) return E_DSTORAGE_FILE_NOT_OPEN;
-            if (const HRESULT hr = read_file_range(e.file->handle(), r.FileOffset, packed.data(), r.SourceSize);
-                FAILED(hr))
-                return hr;
-        }
+        std::vector<uint8_t> packed;
+        if (const HRESULT hr = read_source(e, packed); FAILED(hr)) return hr;
         std::vector<uint8_t> plain(r.DestinationSize);
         z_stream z{};
         if (inflateInit(&z) != Z_OK) return E_OUTOFMEMORY;
@@ -943,7 +990,7 @@ private:
             return E_FAIL;
         }
         log_once("zlib", "zlib requests are inflated on the CPU");
-        return guarded_move(r.Destination, plain.data(), plain.size()) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
+        return write_destination(e, plain.data(), plain.size());
     }
 
     HRESULT execute_request(const Entry& e) {
@@ -967,15 +1014,12 @@ private:
         if (options::source_type(o) != desc_.SourceType) return E_DSTORAGE_INVALID_SOURCE_TYPE;
         if (options::bcpack(o) > DSTORAGE_BCPACK_MODE_BC7) return E_DSTORAGE_INVALID_BCPACK_MODE;
         if (options::swizzle(o) > DSTORAGE_SWIZZLE_MODE_4K_12K_4K_12K) return E_DSTORAGE_INVALID_SWIZZLE_MODE;
-        if (options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0 &&
-            !(o & (options::kDestinationPages | options::kSourcePages)))
-            return execute_zlib_request(e);
+        if (options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0) return execute_zlib_request(e);
+        if (!options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0 &&
+            (o & (options::kDestinationPages | options::kSourcePages)))
+            return execute_page_copy(e);
         if (options::zlib(o) || options::bcpack(o) != 0 || options::swizzle(o) != 0) {
             log_once("decompress", "zlib, BCPack and swizzle requests are not implemented yet (E_NOTIMPL)");
-            return E_NOTIMPL;
-        }
-        if (o & (options::kDestinationPages | options::kSourcePages)) {
-            log_once("pages", "physical-page requests are not implemented yet (E_NOTIMPL)");
             return E_NOTIMPL;
         }
         if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;  // only zlib + BCPack use it
@@ -1245,6 +1289,8 @@ HRESULT WINAPI dstorage_get_factory(REFIID riid, void** ppv) {
 }
 
 }  // namespace
+
+void rt::dstorage::set_pages_io(PagesIo io) { g_pages_io.store(io, std::memory_order_release); }
 
 // The console module names; docs/directstorage.md has the evidence and the confidence for each.
 SHIM_TABLE(dstorage,

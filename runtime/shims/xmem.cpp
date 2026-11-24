@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1076,6 +1077,28 @@ int range_mapped(std::uint64_t va, std::uint64_t size) {
     for (uintptr_t page = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1); page < va + size; page += physical::kPage)
         if (!s.views.count(page)) return 0;
     return 1;
+}
+
+// Copies `size` bytes between `data` and the physical pages `pages` (64 KiB each, as XMemAllocatePhysicalPages numbers
+// them), starting `offset` bytes into the first: DirectStorage requests whose destination or source is a page array.
+// False for a page that is not allocated.
+bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    auto* bytes = static_cast<std::uint8_t*>(data);
+    for (std::size_t i = offset / physical::kPage, at = offset % physical::kPage, done = 0; done < size; ++i, at = 0) {
+        const physical::Frame* f = physical::frame(s, pages[i]);
+        if (!f) return false;
+        const std::size_t n = std::min<std::size_t>(physical::kPage - at, size - done);
+        void* view = MapViewOfFile(f->section, write ? FILE_MAP_WRITE : FILE_MAP_READ, static_cast<DWORD>(f->offset >> 32),
+                                   static_cast<DWORD>(f->offset), physical::kPage);
+        if (!view) return false;
+        if (write) std::memcpy(static_cast<std::uint8_t*>(view) + at, bytes + done, n);
+        else std::memcpy(bytes + done, static_cast<const std::uint8_t*>(view) + at, n);
+        UnmapViewOfFile(view);
+        done += n;
+    }
+    return true;
 }
 
 }  // namespace rt::xmem

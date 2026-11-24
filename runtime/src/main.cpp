@@ -647,11 +647,17 @@ static void log_terminate() {
 
 namespace rt::xmem {
 int range_mapped(std::uint64_t va, std::uint64_t size);
+bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write);
+}
+namespace rt::dstorage {
+using PagesIo = bool (*)(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write);
+void set_pages_io(PagesIo io);
 }
 
 int wmain(int argc, wchar_t** argv) {
     std::set_terminate(&log_terminate);
     rt::d3d12_xs::set_mapped_query(&rt::xmem::range_mapped);
+    rt::dstorage::set_pages_io(&rt::xmem::pages_io);
     if (const char* stacks = std::getenv("LEONIDA_STACKS"))
         CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(stacks), 0, nullptr));
     if (const char* hitch = std::getenv("LEONIDA_HITCH_MS"); hitch && std::atoi(hitch) > 0)
