@@ -671,3 +671,100 @@ pub fn prelude(path: &str) -> Result<Prelude, Unsupported> {
         wave64,
     })
 }
+
+/// `translate()`'s basic blocks: (start pcs, blocks as instruction lists, raw successor edges per block).
+pub struct Blocks {
+    pub starts: Vec<i64>,
+    pub blocks: Vec<Vec<Insn>>,
+    pub raw_edges: Vec<Vec<usize>>,
+}
+
+fn next_pc(ins: &Insn) -> i64 {
+    ins.pc + enc_len(ins)
+}
+
+fn branch_target(ins: &Insn) -> Result<i128, Unsupported> {
+    if let Some(t) = ins.target {
+        return Ok(t);
+    }
+    let Some(imm) = ins.args.iter().find(|x| x.k == "imm") else {
+        return unsupported("branch without offset");
+    };
+    let v = match imm.v {
+        Some(Val::Int(v)) => (v & 0xFFFF) as i64,
+        _ => 0,
+    };
+    Ok(i128::from(
+        next_pc(ins) + 4 * (if v & 0x8000 != 0 { v - 0x10000 } else { v }),
+    ))
+}
+
+/// Leaders, blocks and successor edges, as `translate()` builds them before node splitting.
+pub fn basic_blocks(insns: &[Insn]) -> Result<Blocks, Unsupported> {
+    let mut leaders: BTreeSet<i128> = BTreeSet::from([i128::from(insns[0].pc)]);
+    for ins in insns {
+        if BRANCHES.contains(&base_op(&ins.op)) {
+            leaders.insert(branch_target(ins)?);
+            leaders.insert(i128::from(next_pc(ins)));
+        }
+    }
+    let pcs: std::collections::HashSet<i64> = insns.iter().map(|i| i.pc).collect();
+    let starts: Vec<i64> = leaders
+        .iter()
+        .filter_map(|p| i64::try_from(*p).ok())
+        .filter(|p| pcs.contains(p))
+        .collect();
+    for ins in insns.iter().filter(|i| BRANCHES.contains(&base_op(&i.op))) {
+        let t = branch_target(ins)?;
+        if !i64::try_from(t).is_ok_and(|t| starts.contains(&t)) {
+            return unsupported("branch target outside code");
+        }
+    }
+    let index: HashMap<i64, usize> = starts.iter().enumerate().map(|(n, p)| (*p, n)).collect();
+    let mut blocks: Vec<Vec<Insn>> = vec![Vec::new(); starts.len()];
+    let mut cur: isize = -1;
+    for ins in insns {
+        if let Some(&n) = index.get(&ins.pc) {
+            cur = n as isize;
+        }
+        // Python's blocks[-1] when no leader precedes: the last block.
+        let at = if cur < 0 {
+            blocks.len() - 1
+        } else {
+            cur as usize
+        };
+        blocks[at].push(ins.clone());
+    }
+    let mut raw_edges = Vec::with_capacity(blocks.len());
+    for (n, blk) in blocks.iter().enumerate() {
+        let last = blk.iter().find(|i| {
+            let op = base_op(&i.op);
+            op == "s_endpgm" || BRANCHES.contains(&op)
+        });
+        let fall: Vec<usize> = if n + 1 < blocks.len() {
+            vec![n + 1]
+        } else {
+            vec![]
+        };
+        let edges = match last {
+            None => fall,
+            Some(l) if base_op(&l.op) == "s_endpgm" => vec![],
+            Some(l) => {
+                let t = index[&(branch_target(l)? as i64)];
+                if base_op(&l.op) == "s_branch" {
+                    vec![t]
+                } else {
+                    let mut e = vec![t];
+                    e.extend(fall);
+                    e
+                }
+            }
+        };
+        raw_edges.push(edges);
+    }
+    Ok(Blocks {
+        starts,
+        blocks,
+        raw_edges,
+    })
+}
