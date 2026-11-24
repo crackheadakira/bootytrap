@@ -1181,6 +1181,8 @@ struct Probe {
     D3D12_VERTEX_BUFFER_VIEW vb0{};    // the vertex buffer in slot 0
     bool diag = false;                 // recorded during a frame the diagnostic run logs (src/diag_log.h)
     std::vector<ID3D12Resource*> diag_targets;  // render and depth targets a diag list bound, snapshot at its Close
+    ID3D12Resource* diag_rt0 = nullptr;  // the render target in slot 0, snapshot after each draw (diag_snapshot_draw)
+    unsigned diag_draws = 0;             // draws this diag list recorded
 };
 
 // The labels a submitted list wrote: on the console the GPU writes them as it reaches them; here the CPU writes them
@@ -1329,6 +1331,8 @@ struct DiagDump {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT rows = 0;
     UINT64 row_bytes = 0;
+    UINT width = 0, height = 0;  // a cropped snapshot's size (0: the whole resource)
+    std::string when = "snapshot at the list's end";
 };
 
 // Writes a snapshot's bytes (tightly packed rows) to `file` and summarises them as diag_dump_resource does.
@@ -1352,7 +1356,8 @@ bool diag_write_snapshot(const DiagDump& d, const std::string& file, std::string
         nonzero += b != 0;
     }
     const D3D12_RESOURCE_DESC desc = d.resource->GetDesc();
-    const std::size_t texel = std::max<std::size_t>(1, std::size_t(d.row_bytes / std::max<UINT64>(1, desc.Width)));
+    const std::size_t texel =
+        std::max<std::size_t>(1, std::size_t(d.row_bytes / std::max<UINT64>(1, d.width ? d.width : desc.Width)));
     bool uniform = true;
     for (std::size_t i = texel; i < bytes.size() && uniform; i += texel)
         uniform = std::memcmp(bytes.data(), bytes.data() + i, texel) == 0;
@@ -1366,18 +1371,19 @@ bool diag_write_snapshot(const DiagDump& d, const std::string& file, std::string
         std::snprintf(b, sizeof(b), "%02x", bytes[i]);
         first += b;
     }
-    char text[256];
+    char text[320];
     std::snprintf(text, sizeof(text),
-                  "%llux%u format %u row %llu rows %u: checksum %016llx, %.1f%% nonzero bytes, %s (first texel %s), "
-                  "snapshot at the list's end",
-                  (unsigned long long)desc.Width, desc.Height, unsigned(desc.Format), (unsigned long long)d.row_bytes,
+                  "%llux%u format %u row %llu rows %u: checksum %016llx, %.1f%% nonzero bytes, %s (first texel %s), %s",
+                  (unsigned long long)(d.width ? d.width : desc.Width), d.width ? d.height : desc.Height,
+                  unsigned(desc.Format), (unsigned long long)d.row_bytes,
                   d.rows, (unsigned long long)sum, bytes.empty() ? 0.0 : 100.0 * double(nonzero) / double(bytes.size()),
-                  uniform ? "UNIFORM" : "varied", first.c_str());
+                  uniform ? "UNIFORM" : "varied", first.c_str(), d.when.c_str());
     summary = text;
     return true;
 }
 std::mutex g_diag_mutex;
 std::vector<DiagDump> g_diag_dumps;
+std::atomic<std::uint64_t> g_diag_draw_bytes{0};  // readback memory the current capture's draw snapshots took
 std::vector<void*> g_diag_queued;  // resources queued for the current selected frame
 
 std::string diag_resource(ID3D12Resource* r) {
@@ -1440,7 +1446,19 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
         dg::log("L%u table [%llu] = 0x%llx (%u descriptors from root signature %p)", self->id, a1, a2 & 0xffffffffull,
                 table_count(self->graphics_root, UINT(a1)), static_cast<void*>(self->graphics_root));
         break;
-    case 40: dg::log("L%u constants [%llu] x%llu", self->id, a1, a2); break;
+    case 40: {
+        std::string values;
+        const auto* v = reinterpret_cast<const std::uint32_t*>(a3);
+        for (std::uint64_t i = 0; v && i < a2 && i < 16; ++i) {
+            float f;
+            std::memcpy(&f, &v[i], sizeof(f));
+            char b[40];
+            std::snprintf(b, sizeof(b), " 0x%08x(%g)", v[i], f);
+            values += b;
+        }
+        dg::log("L%u constants [%llu] x%llu at %llu:%s", self->id, a1, a2, a4, values.c_str());
+        break;
+    }
     case 44: dg::log("L%u root CBV [%llu] = 0x%llx: %s", self->id, a1, a2, rt::d3d12::diag_describe_va(a2).c_str()); break;
     case 47: {
         const auto* v = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1);
@@ -1463,9 +1481,11 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
             const std::uint64_t h = BOOL(a3) ? handles[0] + i * rt::d3d12::descriptor_size : handles[i];
             ID3D12Resource* r = diag_target(h);
             dg::log("L%u RENDER TARGET %u: %s", self->id, i, diag_resource(r).c_str());
+            if (i == 0) self->diag_rt0 = r;
             if (r && std::find(self->diag_targets.begin(), self->diag_targets.end(), r) == self->diag_targets.end())
                 self->diag_targets.push_back(r);
         }
+        if (!a1) self->diag_rt0 = nullptr;
         if (a4) {
             ID3D12Resource* r = diag_target(*reinterpret_cast<const std::uint64_t*>(a4));
             dg::log("L%u DEPTH: %s", self->id, diag_resource(r).c_str());
@@ -1598,6 +1618,7 @@ void diag_capture_key() {
         const std::uint64_t first = dg::frame() + 1;
         if (dg::begin_capture(first)) {
             g_diag_titles_dumped = false;
+            g_diag_draw_bytes = 0;
             std::fprintf(stderr, "[rt] capture: frames %llu and %llu into %s\n", (unsigned long long)first,
                          (unsigned long long)first + 1, dg::state().dir.c_str());
         } else {
@@ -1789,6 +1810,82 @@ void diag_snapshot_targets(Probe* self, ID3D12GraphicsCommandList* l) {
     self->diag_targets.clear();
 }
 
+// DEBUG: a captured list's render target 0 after each of its draws, copied by the list itself like
+// diag_snapshot_targets. LEONIDA_CAPTURE_RECT=x,y,w,h crops it (default the whole target) and LEONIDA_CAPTURE_DRAW_MB
+// (default 768, 0 off) caps the readback memory one capture's draw snapshots take.
+void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l) {
+    namespace dg = leonida::diag;
+    const unsigned draw = self->diag_draws++;
+    ID3D12Resource* target = self->diag_rt0;
+    if (!target) return;
+    static const std::uint64_t budget = [] {
+        const char* v = std::getenv("LEONIDA_CAPTURE_DRAW_MB");
+        return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 768) << 20;
+    }();
+    static const D3D12_BOX rect = [] {
+        D3D12_BOX b{0, 0, 0, ~0u, ~0u, 1};
+        unsigned x = 0, y = 0, w = 0, h = 0;
+        if (const char* v = std::getenv("LEONIDA_CAPTURE_RECT"); v && std::sscanf(v, "%u,%u,%u,%u", &x, &y, &w, &h) == 4)
+            b = {x, y, 0, x + w, y + h, 1};
+        return b;
+    }();
+    const D3D12_RESOURCE_DESC desc = target->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
+    D3D12_BOX box = rect;
+    box.right = std::min<UINT>(box.right, UINT(desc.Width));
+    box.bottom = std::min<UINT>(box.bottom, desc.Height);
+    if (box.left >= box.right || box.top >= box.bottom) return;
+    ID3D12Device* device = nullptr;
+    if (FAILED(target->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
+    D3D12_RESOURCE_DESC crop = desc;
+    crop.Width = box.right - box.left;
+    crop.Height = box.bottom - box.top;
+    crop.MipLevels = 1;
+    crop.DepthOrArraySize = 1;
+    DiagDump d{};
+    UINT64 total = 0;
+    device->GetCopyableFootprints(&crop, 0, 1, 0, &d.footprint, &d.rows, &d.row_bytes, &total);
+    if (!total || g_diag_draw_bytes.fetch_add(total) + total > budget) {
+        device->Release();
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) dg::log("L%u draw %u: draw snapshots over LEONIDA_CAPTURE_DRAW_MB, no more", self->id, draw);
+        return;
+    }
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = total;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = 1;
+    buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const bool made = SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                 IID_PPV_ARGS(&d.readback)));
+    device->Release();
+    if (!made) return;
+    D3D12_TEXTURE_COPY_LOCATION dst{d.readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dst.PlacedFootprint = d.footprint;
+    D3D12_TEXTURE_COPY_LOCATION src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    src.SubresourceIndex = 0;
+    l->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    target->AddRef();
+    d.resource = target;
+    d.width = box.right - box.left;
+    d.height = box.bottom - box.top;
+    char name[96], when[96];
+    std::snprintf(name, sizeof(name), "f%llu_L%u_d%03u_rt_%p", (unsigned long long)dg::frame(), self->id, draw,
+                  static_cast<void*>(target));
+    std::snprintf(when, sizeof(when), "after draw %u, rect %u,%u %ux%u", draw, box.left, box.top, d.width, d.height);
+    d.name = name;
+    d.when = when;
+    d.due = dg::frame() + 3;
+    dg::log("L%u   -> draw %u snapshot %s", self->id, draw, name);
+    std::lock_guard lock(g_diag_mutex);
+    g_diag_dumps.push_back(std::move(d));
+}
+
 std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                       std::uint64_t a4, std::uint64_t a5) {
     if (self->diag && slot != 139) diag_call(self, slot, a1, a2, a3, a4, a5);
@@ -1803,6 +1900,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     }
     case 139: {  // Reset(allocator, initial state)
         self->diag_targets.clear();
+        self->diag_rt0 = nullptr;
+        self->diag_draws = 0;
         if (self->open) l->Close();
         auto* allocator = allocator_proxy_real_allocator(reinterpret_cast<void*>(a1));
         if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(a1);
@@ -1822,10 +1921,14 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     if (!self->open) return 0;
     switch (slot) {
     case 12:
-        if (self->rect && draw_rects(self, l, UINT(a1), UINT(a2), UINT(a3), UINT(a4))) break;
-        l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4));
+        if (!(self->rect && draw_rects(self, l, UINT(a1), UINT(a2), UINT(a3), UINT(a4))))
+            l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4));
+        if (self->diag) diag_snapshot_draw(self, l);
         break;
-    case 13: l->DrawIndexedInstanced(UINT(a1), UINT(a2), UINT(a3), INT(a4), UINT(a5)); break;
+    case 13:
+        l->DrawIndexedInstanced(UINT(a1), UINT(a2), UINT(a3), INT(a4), UINT(a5));
+        if (self->diag) diag_snapshot_draw(self, l);
+        break;
     // The compute group (docs/d3d12_command_objects.md, "the compute root-binding group keeps its PC order four slots
     // later"): console 33/35/37/39/41/43/45 are PC 29/31/33/35/37/39/41. Console 80 is a Dispatch with one more word.
     case 14:
