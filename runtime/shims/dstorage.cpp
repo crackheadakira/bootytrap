@@ -35,6 +35,7 @@
 #include "../src/dstorage_trace.h"
 #include "../src/overlay_stats.h"
 #include "../src/diag_log.h"
+#include "../src/bcpack.h"
 #include "../src/write_tracker.h"
 #include "shims.h"
 
@@ -964,6 +965,33 @@ private:
         return write_destination(e, bytes.data(), bytes.size());
     }
 
+    // A BCPack request (BC1, BC3, BC4, BC5): the chunk is rebuilt into standard BCn blocks on the CPU (src/bcpack.h).
+    HRESULT execute_bcpack_request(const Entry& e) {
+        const DSTORAGE_REQUEST& r = e.request;
+        const int codec = int(options::bcpack(r.Options.AsUINT64));
+        if (codec != 1 && codec != 3 && codec != 4 && codec != 5) {
+            static std::atomic<unsigned> said{0};
+            if (!(said.fetch_or(1u << codec) & (1u << codec)))
+                std::fprintf(stderr, "[rt] dstorage: BCPack mode %d (BC6H/BC7/BC2) is not decoded yet (E_NOTIMPL)\n", codec);
+            return E_NOTIMPL;
+        }
+        if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
+        if (r.SourceSize > kMaxRequestBytes) return E_DSTORAGE_REQUEST_TOO_LARGE;
+        if (r.DestinationSize == 0) return S_OK;
+        std::vector<uint8_t> packed;
+        if (const HRESULT hr = read_source(e, packed); FAILED(hr)) return hr;
+        std::vector<uint8_t> blocks(r.DestinationSize);
+        const leonida::bcpack::Result result =
+            leonida::bcpack::decode(packed.data(), packed.size(), codec, blocks.data(), blocks.size());
+        if (!result.ok) {
+            log_once("bcpack-error", "a BCPack chunk did not decode (E_FAIL)");
+            return E_FAIL;
+        }
+        if (result.unknown) log_once("bcpack-unknown", "BCPack blocks from unknown built-in history decoded from neutral endpoints");
+        log_once("bcpack", "BCPack BC1/BC3/BC4/BC5 requests are decoded on the CPU");
+        return write_destination(e, blocks.data(), blocks.size());
+    }
+
     HRESULT execute_zlib_request(const Entry& e) {
         const DSTORAGE_REQUEST& r = e.request;
         const bool pages = (r.Options.AsUINT64 & options::kDestinationPages) != 0;
@@ -1015,6 +1043,7 @@ private:
         if (options::bcpack(o) > DSTORAGE_BCPACK_MODE_BC7) return E_DSTORAGE_INVALID_BCPACK_MODE;
         if (options::swizzle(o) > DSTORAGE_SWIZZLE_MODE_4K_12K_4K_12K) return E_DSTORAGE_INVALID_SWIZZLE_MODE;
         if (options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0) return execute_zlib_request(e);
+        if (!options::zlib(o) && options::bcpack(o) != 0 && options::swizzle(o) == 0) return execute_bcpack_request(e);
         if (!options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0 &&
             (o & (options::kDestinationPages | options::kSourcePages)))
             return execute_page_copy(e);
