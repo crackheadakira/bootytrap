@@ -168,7 +168,7 @@ rt::gameinput::Config read_config() {
     if (env("LEONIDA_RUMBLE") == "0") c.rumble = false;
     if (env("LEONIDA_GAMEINPUT_THREAD") == "0") c.background_thread = false;
     const std::string k = env("LEONIDA_KEYBOARD_PAD");
-    // LEONIDA_AUTO_PRESS scripts presses through the keyboard pad, with or without focus.
+    // LEONIDA_AUTO_PRESS falls back to the keyboard pad when no controller is connected, with or without focus.
     if (!env("LEONIDA_AUTO_PRESS").empty() && k.empty()) c.keyboard_pad = rt::gameinput::KeyboardPadMode::Always;
     if (k == "1" || k == "on" || k == "focus") c.keyboard_pad = rt::gameinput::KeyboardPadMode::Focused;
     else if (k == "always") c.keyboard_pad = rt::gameinput::KeyboardPadMode::Always;
@@ -1019,6 +1019,51 @@ void apply_prompt_config() {
                      leonida::input_family_name(g_tracker.active()));
 }
 
+// LEONIDA_AUTO_PRESS=A@60,START@75: each button held for 200 ms at that many seconds after input starts, so test runs
+// get past the title's prompts unattended. A, B, X, Y, START, BACK. The presses come from the first real controller
+// that reports state (read_pad), so the title binds its player to that controller as it would to a person's press; with
+// none connected the keyboard pad presses them. The SDL buttons held now, as a bit mask.
+std::atomic<const void*> g_scripted_pad{nullptr};  // the real controller the presses come from, once one claims them
+
+std::uint32_t scripted_buttons() {
+    struct Press { SDL_GamepadButton button; ULONGLONG at_ms; };
+    static const std::vector<Press> presses = [] {
+        std::vector<Press> out;
+        const char* v = std::getenv("LEONIDA_AUTO_PRESS");
+        for (std::string spec = v ? v : ""; !spec.empty();) {
+            const std::size_t comma = spec.find(',');
+            const std::string item = spec.substr(0, comma);
+            spec = comma == std::string::npos ? "" : spec.substr(comma + 1);
+            const std::size_t at = item.find('@');
+            if (at == std::string::npos) continue;
+            const std::string name = item.substr(0, at);
+            static const std::pair<const char*, SDL_GamepadButton> kNames[] = {
+                {"A", SDL_GAMEPAD_BUTTON_SOUTH}, {"B", SDL_GAMEPAD_BUTTON_EAST}, {"X", SDL_GAMEPAD_BUTTON_WEST},
+                {"Y", SDL_GAMEPAD_BUTTON_NORTH}, {"START", SDL_GAMEPAD_BUTTON_START},
+                {"BACK", SDL_GAMEPAD_BUTTON_BACK}};
+            for (const auto& [n, b] : kNames)
+                if (name == n) out.push_back({b, ULONGLONG(std::atof(item.c_str() + at + 1) * 1000.0)});
+        }
+        if (!out.empty()) std::fprintf(stderr, "[rt] gameinput: %zu scripted press(es) (LEONIDA_AUTO_PRESS)\n", out.size());
+        return out;
+    }();
+    if (presses.empty()) return 0;
+    static const ULONGLONG start = GetTickCount64();
+    const ULONGLONG now = GetTickCount64() - start;
+    std::uint32_t mask = 0;
+    for (const Press& p : presses) {
+        if (now < p.at_ms || now >= p.at_ms + 200) continue;
+        mask |= 1u << p.button;
+        static ULONGLONG logged_at = ~0ull;
+        if (logged_at != p.at_ms) {
+            logged_at = p.at_ms;
+            std::fprintf(stderr, "[rt] gameinput: scripted press of button %d at %.1f s (%s)\n", int(p.button),
+                         double(now) / 1000.0, g_scripted_pad.load() ? "real controller" : "keyboard pad");
+        }
+    }
+    return mask;
+}
+
 Snapshot read_pad(Device* d) {
     SDL_Gamepad* p = d->pad;
     Snapshot s;
@@ -1040,8 +1085,14 @@ Snapshot read_pad(Device* d) {
         {SDL_GAMEPAD_BUTTON_LEFT_STICK, GameInputGamepadLeftThumbstick},
         {SDL_GAMEPAD_BUTTON_RIGHT_STICK, GameInputGamepadRightThumbstick},
     };
+    std::uint32_t scripted = 0;
+    if (!is_keyboard_pad(SDL_GetGamepadID(p))) {
+        const void* expected = nullptr;
+        g_scripted_pad.compare_exchange_strong(expected, d);
+        if (g_scripted_pad.load() == d) scripted = scripted_buttons();
+    }
     for (const Map& m : kMap)
-        if (down(m.sdl)) s.gamepad.buttons |= m.gi;
+        if (down(m.sdl) || (scripted & (1u << m.sdl))) s.gamepad.buttons |= m.gi;
     // GameInput: sticks in -1..1 with +Y up, triggers in 0..1. SDL: +Y down, -32768..32767, triggers 0..32767.
     s.gamepad.leftThumbstickX = axis(p, SDL_GAMEPAD_AXIS_LEFTX);
     s.gamepad.leftThumbstickY = -axis(p, SDL_GAMEPAD_AXIS_LEFTY);
@@ -1057,7 +1108,8 @@ Snapshot read_pad(Device* d) {
     s.axes[3] = (s.gamepad.rightThumbstickY + 1) * 0.5f;
     s.axes[4] = s.gamepad.leftTrigger;
     s.axes[5] = s.gamepad.rightTrigger;
-    for (uint32_t i = 0; i < kButtonCount; ++i) s.buttons[i] = down(static_cast<SDL_GamepadButton>(i));
+    for (uint32_t i = 0; i < kButtonCount; ++i)
+        s.buttons[i] = down(static_cast<SDL_GamepadButton>(i)) || (i < 32 && (scripted & (1u << i)));
     s.guide = down(SDL_GAMEPAD_BUTTON_GUIDE);
 
     // Motion, normalised against the maxima motionInfo reports (the ABI's fraction convention). Sensors were enabled
@@ -1815,42 +1867,11 @@ void update_keyboard_pad() {
     bool down[SDL_GAMEPAD_BUTTON_COUNT] = {};
     int lx = 0, ly = 0;
     bool aim = false, fire = false;
-    // LEONIDA_AUTO_PRESS=A@60,START@75: each button held for 200 ms at that many seconds after launch, so test runs
-    // get past the title's prompts unattended. A, B, X, Y, START, BACK.
-    {
-        struct Press { SDL_GamepadButton button; ULONGLONG at_ms; };
-        static const std::vector<Press> presses = [] {
-            std::vector<Press> out;
-            const char* v = std::getenv("LEONIDA_AUTO_PRESS");
-            for (std::string spec = v ? v : ""; !spec.empty();) {
-                const std::size_t comma = spec.find(',');
-                const std::string item = spec.substr(0, comma);
-                spec = comma == std::string::npos ? "" : spec.substr(comma + 1);
-                const std::size_t at = item.find('@');
-                if (at == std::string::npos) continue;
-                const std::string name = item.substr(0, at);
-                static const std::pair<const char*, SDL_GamepadButton> kNames[] = {
-                    {"A", SDL_GAMEPAD_BUTTON_SOUTH}, {"B", SDL_GAMEPAD_BUTTON_EAST}, {"X", SDL_GAMEPAD_BUTTON_WEST},
-                    {"Y", SDL_GAMEPAD_BUTTON_NORTH}, {"START", SDL_GAMEPAD_BUTTON_START},
-                    {"BACK", SDL_GAMEPAD_BUTTON_BACK}};
-                for (const auto& [n, b] : kNames)
-                    if (name == n) out.push_back({b, ULONGLONG(std::atof(item.c_str() + at + 1) * 1000.0)});
-            }
-            if (!out.empty()) std::fprintf(stderr, "[rt] gameinput: %zu scripted press(es) (LEONIDA_AUTO_PRESS)\n", out.size());
-            return out;
-        }();
-        static const ULONGLONG start = GetTickCount64();
-        const ULONGLONG now = GetTickCount64() - start;
-        for (const Press& p : presses) {
-            if (now < p.at_ms || now >= p.at_ms + 200) continue;
-            down[p.button] = true;
-            static ULONGLONG logged_at = ~0ull;
-            if (logged_at != p.at_ms) {
-                logged_at = p.at_ms;
-                std::fprintf(stderr, "[rt] gameinput: scripted press of button %d at %.1f s\n", int(p.button),
-                             double(now) / 1000.0);
-            }
-        }
+    // Scripted presses go to the keyboard pad only while no real controller takes them (scripted_buttons).
+    if (!g_scripted_pad.load()) {
+        const std::uint32_t scripted = scripted_buttons();
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+            if (scripted & (1u << b)) down[b] = true;
     }
     // Out of focus every button, stick and trigger is released, so a key held while switching windows does not stay
     // pressed, and the cursor is read afresh on return, so moving it in another window does not swing the stick.
