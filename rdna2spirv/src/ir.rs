@@ -118,11 +118,15 @@ pub struct Insn {
     /// The encoding bytes as lowercase hex, None when the line has none (or an empty list).
     pub enc: Option<String>,
     pub pc: i64,
+    /// A folded far branch's byte target (`fold_far_branches`).
+    pub target: Option<i128>,
+    /// Re-anchoring could not find the printed bytes in the blob (`translate`).
+    pub normalized: Option<bool>,
 }
 
 impl Insn {
     pub fn to_json(&self) -> Json {
-        Json::Map(vec![
+        let mut m = vec![
             ("op".into(), Json::Str(self.op.clone())),
             (
                 "args".into(),
@@ -139,7 +143,14 @@ impl Insn {
                     .map_or(Json::Null, |e| Json::Str(e.clone())),
             ),
             ("pc".into(), Json::Int(i128::from(self.pc))),
-        ])
+        ];
+        if let Some(t) = self.target {
+            m.push(("target".into(), Json::Int(t)));
+        }
+        if let Some(n) = self.normalized {
+            m.push(("normalized".into(), Json::Bool(n)));
+        }
+        Json::Map(m)
     }
 }
 
@@ -632,6 +643,8 @@ pub fn parse_line(line: &str) -> Option<Insn> {
         mods,
         enc,
         pc: 0,
+        target: None,
+        normalized: None,
     })
 }
 
