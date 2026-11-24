@@ -5,6 +5,7 @@
 
 pub mod alu;
 pub mod assemble;
+pub mod cmp;
 mod insn;
 pub mod ops;
 pub mod setup;

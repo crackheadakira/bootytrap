@@ -1135,6 +1135,10 @@ impl Gen {
                 self.emit(format!("{r} = OpSelect %uint {b} {y} {x}"))?;
                 self.dst(&a[0], r)
             }
+            144 => self.compare(&op, &a[a.len() - 2..], Some(&a[0]), false, false, mods),
+            145 => self.compare_x(&op, a, mods),
+            154 => self.compare(&op, &a[0..2], None, true, false, &[]),
+            155 => self.compare_k(&op, a),
             190 => unsupported(op),
             _ => unsupported(format!("not ported: {op} (B{b})")),
         }
