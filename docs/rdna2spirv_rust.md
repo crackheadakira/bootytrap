@@ -8,11 +8,10 @@ Status: in progress. Ported and identical to the Python (2026-11-24):
 | Disassembly → IR | `shader_ir.py` | `src/ir.rs` | all 26,503 game + 29 FSPX listings (`ir`) |
 | FSSM readers | `fssm_header.py` (the parts the translator reads) | `src/fssm.rs` | through the prelude |
 | `translate()` up to `Gen` | `rdna2spirv.py` | `src/prelude.rs` | all 26,503 + 29 listings (`prelude`) |
+| `lane_masks` | `lane_masks.py` | `src/lane_masks.rs` | all 26,503 listings as one block each (`masks`) |
+| Basic blocks, `cfg_structure` | `rdna2spirv.py`, `cfg_structure.py` | `src/prelude.rs`, `src/cfg_structure.rs` | all 26,503 (`cfg`) |
 
-Next: the generator's spine. Straight-line programs first (3,249 of the corpus: `park_masks`, `shader_meta.collect`,
-`Gen.insns`, `assemble`), then the branching path (basic blocks, `cfg_structure`, the dispatch loop), then the
-instruction families; a program the Rust side cannot translate yet is refused as "not ported", every other one is
-compared module for module.
+Next: phase 1 of the plan below (generator foundation and `assemble`).
 
 Scope first: the configuration the build uses (`shards.json`: `wave64_emulate: false`, no fallback flags,
 `STRUCTURED` on, `--opt` off). `--wave64-emulate` (`wave64_emulate_opt.py`, the generator's `x_*` methods), the
@@ -58,16 +57,115 @@ program; nothing counts as ported until it is clean on the whole corpus: the gam
 programs and the executable's embedded containers. Known Python bugs are fixed in Python first (or recorded as
 deliberate differences), so parity is never weakened to hide them.
 
-## Order
+## Facts that shape the plan (from the survey)
 
-1. Crate skeleton: CLI argument parsing identical to the Python's, the C ABI stub, the build in `make_game.py` behind
-   a switch. Then the SPIR-V assembler (self-contained: assemble the Python's text, compare binaries).
-2. The IR and the disassembly parser (`shader_ir`, the parsing half of `rdna2spirv.py`), `fssm_header`.
-3. The generator, instruction family by family, compared on the corpus subsets that use each family.
-4. `cfg_structure`, `lane_masks`, the wave64 passes, `spirv_opt`, stubs.
-5. `shader_meta` and the index; shards; parallelism.
-6. Whole-corpus parity, then `make_game.py` switches to the crate and the Python stays only as the reference.
-7. New work happens in Rust only: first the 276 compute programs the title refuses today (below).
+- **Production configuration** (`shards.json`, `translator_flags.txt`, `make_game.py`): `--shard i/6 --no-asm`, every
+  other flag default: no `--wave64-emulate`, no fallback flags, structured CFG, `spirv-as` assembles, `spirv-val`
+  validates, `--wave64-graphics warn` (so `wave64_halves` runs for wave64 VS/PS/GS).
+- **Instruction coverage is all-or-nothing**: 390 distinct instructions in the corpus; 280 must be ported before 50%
+  of programs can be translated whole, 345 for 90%, 390 for 100%. Porting "common ops first, compare whole programs"
+  gives almost nothing to compare until `_insn` is nearly done.
+- **`_insn` is one ordered `if/elif` chain** (~200 branches, first match wins, guards on stage/wave size), 4,889 lines,
+  delegating to ~260 `Gen` methods (images 450+300+138, buffers 352+224+197, LDS 345, DPP 256, scalar loads 200,
+  exports 149, compares 142+138, …). The Rust dispatch keeps the branch order exactly.
+- **Order-sensitive Python behaviour** to reproduce: dict insertion order (`consts`, `reg_ptrs`, `inputs`, `outputs`
+  decide declaration order) → `IndexMap`; any unsorted iteration of a `set` that reaches output must be checked when
+  ported (so far none did); per-instruction keys use positions instead of `id(ins)`.
+- **What is left** (production scope): generator spine (`Gen` state/helpers, stage set-up, `assemble`, dedupe,
+  branching emission) ~5,000; `_insn` + families ~13,000; `shader_meta` 758; `wave64_halves` 1,757; `spirv_opt`
+  only with `--opt` (off); `spirv_stubs` 316; CLI/shards/index/merge ~700. Out of the first scope: `--wave64-emulate`
+  (`wave64_emulate_opt.py` 1,812 + `x_*` paths), fallback flags, `--dispatch-loop`, `--mesh-compute`, `--opt`.
+
+## How the generator gets checked early: synthetic one-instruction programs
+
+Whole programs can't be compared until ~300 instructions are ported, so the families are checked on **synthetic
+programs built from the corpus**: for each distinct instruction form in the corpus (op + operand kinds/modifiers,
+up to N samples each), a listing with just that instruction and `s_endpgm`, run in a fixed **CS context** (a synthetic
+FSSM sidecar with the wave flag, RSRC2 with 32 user SGPRs and full LDS; no header code range, so no encoding check).
+Python translates each; whatever it accepts, Rust must emit byte-identically (`.spvasm` text and `.spv`). That covers
+every stage-independent instruction from the first family on, on real operand shapes. Stage-specific instructions
+(`exp`, `v_interp_*`, GS/MS `s_sendmsg`, PS kill/discard) are checked at whole-program level in phase 5.
+
+A new subcommand `rdna2spirv synth <disasm> <out> --per-form N` writes these programs (one batch folder per sample
+round, names unique, `index.json` stage = cs). Python harness: `parity/py_module_digest.py` runs `translate()` +
+`assemble_spirv` (spirv-as) per listing and prints name, SHA-256 of the `.spvasm`, SHA-256 of the `.spv` (or the
+refusal); `rdna2spirv module-digest` prints the same from Rust. `compare.sh module <dir>` diffs them, with progress.
+
+## Phases
+
+Each phase ends with its check at 0 differences and a commit; no phase starts before the previous one's check is
+clean. Long runs print progress (see memory: plan-before-runs).
+
+### Phase 1 — generator foundation + `assemble` (first modules)
+- `src/gen/mod.rs`: `Gen` struct (all ~150 fields of `Gen.__init__`, typed; `IndexMap` where Python dicts feed
+  output order), `tmp`, `cu`, `emit` (with its wave32 `%vcc` side effect), `reg_ptr`/register load-store helpers,
+  `active_b`, the `insns` driver (active runs, `lane_local`, `check_lane_local`), `insn` (SDWA wrapping),
+  `park_masks` (reuse `src/lane_masks.rs`), `fit_shared_memory`, `may_write_exec`.
+- `src/gen/assemble.rs`: `assemble(gen)` (`rdna2spirv.py:14590-15616`) for the production configuration; emulate,
+  mesh-compute and fallback branches return `Unsupported("not ported: …")`. Plus `dedupe_types`,
+  `insert_late_constants`, `no_contraction`, `split_big_switch`.
+- `_insn` skeleton: the full branch order with every branch body `Unsupported("not ported: <op>")`, then the trivial
+  ops (`NOOPS`, `s_waitcnt`, `s_endpgm`, `s_nop`, `s_setreg*`, `s_round_mode`, `s_denorm_mode`).
+- Check: synthetic CS programs with only no-op instructions + `s_endpgm`, wave32 and wave64: module parity.
+
+### Phase 2 — stage set-up, `shader_meta`, all contexts
+- Port `translate()`'s stage set-up: CS (dispatch state, LDS sizing), PS (system VGPR layout, `read_before_write_vgprs`,
+  `interp_copy_sources`, `interp_ij_analysis`, FSSM pixel inputs, `check_read_methods`, MRT targets), VS (fetch
+  mapping, `pos_export_layout`, vertex inputs), GS (signatures, emit count), MS (`mesh_psv`), `exec_changes_after_vm`,
+  `needs_barrier_rounds`, and `shader_meta.collect` (`src/shader_meta.rs`).
+- Check: (a) `meta-digest`: `shader_meta.collect` per corpus program, 0 differences; (b) module parity of every corpus
+  program's **context with an empty body** (its sidecars, its stage set-up, `s_endpgm` only): validates the interface
+  and declarations `assemble` writes for all 26,503 real contexts.
+
+### Phase 3 — `_insn` families, in the chain's order, checked on synthetic programs
+Port branch bodies family by family, with their `Gen` methods; after each family, the synthetic check for its forms:
+1. scalar ALU, moves, `s_cselect`/`s_cmov`, bit ops, `s_bfe`/`s_bfm`, `s_lshl*_add`, `s_getpc`, `s_memtime`
+2. lane-mask and EXEC ops: `v_cmp*` (`compare`, `cmp_class*`), `*_saveexec`, `*_wrexec`, `s_*_b64` logic,
+   `s_bcnt`, `s_ff*`, `s_flbit`, `v_mbcnt`, `v_readlane`/`writelane`/`readfirstlane`, `s_wqm`, quadmask/bitreplicate
+3. VALU f32 (`F1`/`F2`, fma/mad, legacy, div/frexp/ldexp, cvt), integer VALU (`U2`/`S2`, shifts, bfe/bfi, mad, sad,
+   dot4), `v_cndmask`, `v_perm`, align
+4. scalar memory: `scalar_load` (`s_load*`, `s_buffer_load*`) and the descriptor lookup function
+5. buffer/tbuffer/global loads, stores, atomics, formats (`buffer_address`, `buffer_load_format`, `decode_format`,
+   `format_*_call` functions)
+6. LDS (`lds_op`, `ds_permute`/`bpermute`/`swizzle`), `s_barrier`
+7. images (`image_op`, `image_misc`, `image_store`, `image_read_typed`, gather, atomics, `image_bvh`)
+8. 16-bit and packed (`f16_*`, `v_pk_*`, `v_fma_mix*`, `cvt_pk*`), f64 (`*_f64`, `compare_f64*`)
+9. DPP/SDWA/permlane, `v_movrel*`, `s_movrels`, remaining rare ops
+- Check per family: synthetic programs of that family's forms (Python-accepted ones), 0 differences. A failing form
+  is fixed before the next family.
+
+### Phase 4 — branching emission
+- The structured path (`cfg_structure.structure` tree → loops/guards with `%pc`), the folded-region code, branch
+  conditions (`branch_condition`), the dispatch-loop fallback for trees past `--max-structured-depth`, the
+  straight-line path's tail, `wave64_halves.analyse` (`src/wave64_halves.rs`) and `halves_analysis`.
+- Check: whole-program module parity on the corpus programs that are fully covered (all their ops ported), growing
+  to the whole corpus.
+
+### Phase 5 — whole corpus
+- Stage-specific instructions (`export`, `ms_export`, `attribute`/interp, GS emit, PS kill) in real contexts.
+- Check: `compare.sh module` on all 26,503 + 29 FSPX programs: identical `.spvasm` and `.spv` for every program
+  Python translates, the same refusal message for every program it refuses. Iterate to 0.
+
+### Phase 6 — driver, index, build switch, C ABI
+- CLI as `rdna2spirv.py`'s (`src`, `--out`, `--shard i/n`, `--limit`, `--no-asm`, `--merge`, `--no-validate`, the
+  defaults of the other flags; unported modes refused clearly), `shader_meta`/`write_index`, `index.part*.json`,
+  shard markers and `merge_shard_parts`, stubs (`spirv_stubs.py`), `spirv-val` invocation, in-process assembly
+  (Rust assembler; checked against spirv-as by the module parity), parallelism inside one process.
+- `make_game.py`: `--translator rust|python` (default python until the check below passes, then rust).
+- C ABI: `rdna2spirv_translate(listing bytes, sidecars, options) → status + SPIR-V + index JSON`, header
+  `rdna2spirv/rdna2spirv.h` in `runtime/xma_decoder`'s style (status codes, PANIC, catch_unwind).
+- Check: a full `make_game.py` shaders stage with `--translator rust` produces an `index.json` and every `.spv`
+  byte-identical to the Python build (the 6-shard run), and its wall time is recorded.
+
+### Phase 7 — optional modes (user decision, 2026-11-25: port after production)
+`--wave64-emulate`, fallback flags, `--dispatch-loop`, `--mesh-compute`, `--opt`, `--texel-offset-fallback`,
+`--fma`, `--shader-clock`: each ported after phase 6, checked with the same module parity on the corpus run with
+that flag. Until then the Rust translator refuses them with a clear "not ported" message.
+
+### Rust-only work after parity (not part of these checks)
+Python stops being the reference; Rust-only work: the 276 refused FSPX programs (TG_SIZE SGPR, vcc as s_load
+operand, ds_append, bitreplicate/flbit on lane masks, undecodable words), the embedded `PS_ClearMulti*` shaders,
+then optimization of the translator and its output, checked by spirv-val, the semantic tests and the game.
 
 ## After parity
 
