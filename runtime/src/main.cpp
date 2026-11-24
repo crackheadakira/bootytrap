@@ -46,7 +46,7 @@
 #include "../shims/process_shim.h"
 #include "../shims/shims.h"
 #include "../shims/startup_trace.h"
-#ifdef LEONIDA_VULKAN_DEVICE
+#ifdef BOOTYTRAP_VULKAN_DEVICE
 #include "../shims/d3d12_com.h"
 #include "../shims/d3d12_xs_device.h"
 #endif
@@ -89,7 +89,7 @@ int usage() {
 // before CreateDescriptorHeap, matched by allocator id 0x80 in attribute bits 16..23, object type 4 in bits 0..13 and
 // the size), then checks that GetCPUDescriptorHandleForHeapStart returns that address. ASSUMPTION: the remaining
 // attribute bits the console's D3D12 sets are unknown and passed as 0; the hook reads only these.
-#ifdef LEONIDA_VULKAN_DEVICE
+#ifdef BOOTYTRAP_VULKAN_DEVICE
 namespace {
 using TitleXMemAlloc = void*(__stdcall*)(SIZE_T, unsigned long long);
 TitleXMemAlloc g_title_xmem_alloc = nullptr;
@@ -136,7 +136,7 @@ void install_clzero_emulation() {
 }
 
 void install_title_heap_placement(const rt::Module& module) {
-#ifdef LEONIDA_VULKAN_DEVICE
+#ifdef BOOTYTRAP_VULKAN_DEVICE
     const auto it = module.exports.find("__XMemAllocationHooks__");
     if (it == module.exports.end() || !it->second) return;
     auto* const table = static_cast<void* const*>(it->second);
@@ -153,7 +153,7 @@ void install_title_heap_placement(const rt::Module& module) {
 #endif
 }
 
-// DEBUG, uncommitted: LEONIDA_STACKS=60,120,180 prints every thread's unwound stack at those seconds after launch (as
+// DEBUG, uncommitted: BOOTYTRAP_STACKS=60,120,180 prints every thread's unwound stack at those seconds after launch (as
 // VIctory's VICTORY_STACKS does). Each thread is unwound while suspended (RtlVirtualUnwind over the registered .pdata
 // tables) into fixed arrays; nothing is printed until it is resumed.
 #include <tlhelp32.h>
@@ -211,7 +211,7 @@ static int process_threads(DWORD* ids, int max) {
     return n;
 }
 
-// DEBUG, uncommitted: LEONIDA_STACKS=60,120,180 prints every thread's unwound stack at those seconds after launch (as
+// DEBUG, uncommitted: BOOTYTRAP_STACKS=60,120,180 prints every thread's unwound stack at those seconds after launch (as
 // VIctory's VICTORY_STACKS does). Each thread is unwound while suspended (RtlVirtualUnwind over the registered .pdata
 // tables) into fixed arrays; nothing is printed until it is resumed.
 static DWORD WINAPI debug_stacks(void* list) {
@@ -234,7 +234,7 @@ static DWORD WINAPI debug_stacks(void* list) {
     return 0;
 }
 
-// DEBUG, uncommitted: LEONIDA_HITCH_MS=N. When no frame has been presented for N ms, the presenting thread's stack and
+// DEBUG, uncommitted: BOOTYTRAP_HITCH_MS=N. When no frame has been presented for N ms, the presenting thread's stack and
 // those of the threads inside the runtime are printed (again at 3N), and the gap's length once the frame comes.
 static DWORD WINAPI hitch_watch(void* threshold) {
     static DWORD ids[1024];
@@ -245,12 +245,12 @@ static DWORD WINAPI hitch_watch(void* threshold) {
     int samples = 0, reports = 0;
     for (;;) {
         Sleep(5);
-        const std::int64_t last = leonida::stats::present_x.last_ns.load(std::memory_order_relaxed);
+        const std::int64_t last = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
         if (!last) continue;
-        const std::int64_t now = leonida::stats::now_ns();
+        const std::int64_t now = bootytrap::stats::now_ns();
         if (hitch_last && last != hitch_last) {
             std::fprintf(stderr, "[rt] HITCH end: frame %llu came %.0f ms after the one before\n",
-                         (unsigned long long)leonida::stats::present_x.count.load(), double(last - hitch_last) / 1e6);
+                         (unsigned long long)bootytrap::stats::present_x.count.load(), double(last - hitch_last) / 1e6);
             hitch_last = 0;
         }
         if (now - last < limit * (samples ? 3 : 1) || reports >= 400) continue;
@@ -261,11 +261,11 @@ static DWORD WINAPI hitch_watch(void* threshold) {
         if (samples >= 2) continue;
         ++samples;
         ++reports;
-        const DWORD presenter = leonida::stats::present_x_thread.load(std::memory_order_relaxed);
+        const DWORD presenter = bootytrap::stats::present_x_thread.load(std::memory_order_relaxed);
         const int n = process_threads(ids, 1024);
         for (int i = 0; i < n; ++i) depth[i] = unwind_thread(ids[i], frames[i]);
         std::fprintf(stderr, "[rt] HITCH after frame %llu: %.0f ms without a present (sample %d)\n",
-                     (unsigned long long)leonida::stats::present_x.count.load(), double(now - last) / 1e6, samples);
+                     (unsigned long long)bootytrap::stats::present_x.count.load(), double(now - last) / 1e6, samples);
         for (int i = 0; i < n; ++i) {
             bool runtime = ids[i] == presenter;
             for (int f = 0; f < depth[i] && !runtime; ++f) runtime = in_runtime(frames[i][f]);
@@ -278,7 +278,7 @@ static DWORD WINAPI hitch_watch(void* threshold) {
 // checks, which pipeline compiles of many seconds trip here: a thread slot past its time limit (the `je` past that
 // check at RVA 0x2215bd6 becomes a `jmp`), and a main-loop heartbeat unchanged for 30 one-second rounds (the `je` at
 // RVA 0x2215c70 taken when the count runs out becomes two NOPs). Each only when its bytes are as expected; set
-// LEONIDA_HANG_WATCHDOG=1 to keep both.
+// BOOTYTRAP_HANG_WATCHDOG=1 to keep both.
 static void patch_code(std::uint8_t* base, std::uint32_t rva, std::initializer_list<std::uint8_t> expect,
                        std::initializer_list<std::uint8_t> with, const char* what) {
     std::uint8_t* at = base + rva;
@@ -291,10 +291,10 @@ static void patch_code(std::uint8_t* base, std::uint32_t rva, std::initializer_l
     std::copy(with.begin(), with.end(), at);
     VirtualProtect(at, with.size(), old, &old);
     FlushInstructionCache(GetCurrentProcess(), at, with.size());
-    std::fprintf(stderr, "[rt] hang watchdog: %s disabled (LEONIDA_HANG_WATCHDOG=1 keeps it)\n", what);
+    std::fprintf(stderr, "[rt] hang watchdog: %s disabled (BOOTYTRAP_HANG_WATCHDOG=1 keeps it)\n", what);
 }
 
-// DEBUG, uncommitted: LEONIDA_WATCH_IMAGES=1 watches the title's CPU image objects (vtable at RVA 0x6631b10, made by
+// DEBUG, uncommitted: BOOTYTRAP_WATCH_IMAGES=1 watches the title's CPU image objects (vtable at RVA 0x6631b10, made by
 // FUN_1445594f0 for the texture loader FUN_141335a20): a Release on an object that is no longer one (its first qword
 // is not the image vtable: destroyed, or on the allocator's free list) is logged with its stack and the stack of the
 // destructor that ended it. Tracks the double release behind the heap asserts at game+0x187fb / 0x538d738.
@@ -356,7 +356,7 @@ std::uint64_t release_hook(void* object) {
 }
 
 void install(std::uint8_t* base) {
-    if (!base || !std::getenv("LEONIDA_WATCH_IMAGES")) return;
+    if (!base || !std::getenv("BOOTYTRAP_WATCH_IMAGES")) return;
     auto* vtable = reinterpret_cast<std::uint64_t*>(base + kVtableRva);
     if (vtable[0] != reinterpret_cast<std::uintptr_t>(base) + 0x455a6b0 ||
         vtable[2] != reinterpret_cast<std::uintptr_t>(base) + 0x183930) {
@@ -375,7 +375,7 @@ void install(std::uint8_t* base) {
 }
 }  // namespace image_watch
 
-// DEBUG, uncommitted: LEONIDA_WRITE_WATCH=<hex base>:<hex size> makes those pages read-only; each write to them is
+// DEBUG, uncommitted: BOOTYTRAP_WRITE_WATCH=<hex base>:<hex size> makes those pages read-only; each write to them is
 // single-stepped, and a write that leaves 0x3f8000003f800000 (two 1.0f) in its qword is logged with the instruction,
 // the address and the stack. Hunts the writer over the texture objects near 0x84139000 (crash at game+0x13360a3).
 namespace write_watch {
@@ -469,7 +469,7 @@ DWORD WINAPI keeper(void*) {
 }
 
 void install() {
-    const char* spec = std::getenv("LEONIDA_WRITE_WATCH");
+    const char* spec = std::getenv("BOOTYTRAP_WRITE_WATCH");
     if (!spec) return;
     char* colon = nullptr;
     g_begin = std::strtoull(spec, &colon, 16) & ~std::uintptr_t(4095);
@@ -481,7 +481,7 @@ void install() {
 }
 }  // namespace write_watch
 
-// DEBUG, uncommitted: LEONIDA_WATCH_GEN=1 logs each call of the title's procedural texture generator FUN_14550e2d0
+// DEBUG, uncommitted: BOOTYTRAP_WATCH_GEN=1 logs each call of the title's procedural texture generator FUN_14550e2d0
 // (vtable entry at RVA 0x66314f0), which writes rows of width * 16 bytes (RGBA32F) into mip 0 of the image the loader
 // FUN_141335a20 allocated: its own size and mode next to the destination's description, to see what overflows.
 namespace gen_watch {
@@ -526,7 +526,7 @@ std::uint64_t gen_hook(void* source, void* desc, void* a3, void* a4) {
 }
 
 void install(std::uint8_t* base) {
-    if (!base || !std::getenv("LEONIDA_WATCH_GEN")) return;
+    if (!base || !std::getenv("BOOTYTRAP_WATCH_GEN")) return;
     auto* slot = reinterpret_cast<std::uint64_t*>(base + kSlotRva);
     if (*slot != reinterpret_cast<std::uintptr_t>(base) + 0x550e2d0) {
         std::fprintf(stderr, "[rt] gen watch: unexpected entry at RVA 0x%x, not installed\n", kSlotRva);
@@ -541,7 +541,7 @@ void install(std::uint8_t* base) {
 }
 }  // namespace gen_watch
 
-// DEBUG, uncommitted: LEONIDA_WATCH_LOADER=1 redirects the direct call of the texture loader FUN_141335a20 at RVA
+// DEBUG, uncommitted: BOOTYTRAP_WATCH_LOADER=1 redirects the direct call of the texture loader FUN_141335a20 at RVA
 // 0x18641f through a logging hook: the texture object, the object at +0x58 whose vtable[1] gives the format the
 // loader allocates its image with (game format 0x0a has no size: the generator then overflows), and that vtable.
 namespace loader_watch {
@@ -588,7 +588,7 @@ std::uint64_t loader_hook(void* texture) {
 }
 
 void install(std::uint8_t* base) {
-    if (!base || !std::getenv("LEONIDA_WATCH_LOADER")) return;
+    if (!base || !std::getenv("BOOTYTRAP_WATCH_LOADER")) return;
     std::uint8_t* call = base + 0x18641f;
     std::int32_t rel = 0;
     std::memcpy(&rel, call + 1, 4);
@@ -597,7 +597,7 @@ void install(std::uint8_t* base) {
         return;
     }
     g_loader = reinterpret_cast<LoaderFn>(base + 0x1335a20);
-    std::uint8_t* thunk = leonida::hooks::alloc_near(call, 16);
+    std::uint8_t* thunk = bootytrap::hooks::alloc_near(call, 16);
     if (!thunk) return;
     const std::uint64_t target = reinterpret_cast<std::uintptr_t>(&loader_hook);
     thunk[0] = 0x48;
@@ -617,7 +617,7 @@ void install(std::uint8_t* base) {
 }  // namespace loader_watch
 
 static void disable_hang_watchdog(std::uint8_t* base) {
-    if (!base || std::getenv("LEONIDA_HANG_WATCHDOG")) return;
+    if (!base || std::getenv("BOOTYTRAP_HANG_WATCHDOG")) return;
     patch_code(base, 0x2215bd6, {0x74, 0x06}, {0xEB}, "thread time limit");
     patch_code(base, 0x2215c70, {0x74, 0x04}, {0x66, 0x90}, "main-loop heartbeat");
 }
@@ -658,9 +658,9 @@ int wmain(int argc, wchar_t** argv) {
     std::set_terminate(&log_terminate);
     rt::d3d12_xs::set_mapped_query(&rt::xmem::range_mapped);
     rt::dstorage::set_pages_io(&rt::xmem::pages_io);
-    if (const char* stacks = std::getenv("LEONIDA_STACKS"))
+    if (const char* stacks = std::getenv("BOOTYTRAP_STACKS"))
         CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(stacks), 0, nullptr));
-    if (const char* hitch = std::getenv("LEONIDA_HITCH_MS"); hitch && std::atoi(hitch) > 0)
+    if (const char* hitch = std::getenv("BOOTYTRAP_HITCH_MS"); hitch && std::atoi(hitch) > 0)
         CloseHandle(CreateThread(nullptr, 0, hitch_watch, reinterpret_cast<void*>(std::uintptr_t(std::atoi(hitch))), 0,
                                  nullptr));
     std::filesystem::path image, game_dir, overlay_dir, mods_dir;
@@ -730,7 +730,7 @@ int wmain(int argc, wchar_t** argv) {
         if (n && n < self.size()) mods_dir = std::filesystem::path(self.substr(0, n)).parent_path() / L"mods";
     }
     {
-        const leonida::mods::LoadResult mods = leonida::mods::load_mods(mods_dir);
+        const bootytrap::mods::LoadResult mods = bootytrap::mods::load_mods(mods_dir);
         for (const std::string& e : mods.errors) std::fprintf(stderr, "[rt] mods: skipped %s\n", e.c_str());
         for (const auto& m : mods.mods) {
             std::fprintf(stderr, "[rt] mods: %s%s\n", m.name.c_str(), m.enabled ? "" : " (disabled)");
@@ -738,17 +738,17 @@ int wmain(int argc, wchar_t** argv) {
                 std::fprintf(stderr, "[rt] mods:   archetype %s (0x%08X) -> %s (0x%08X)\n", sw.from_name.c_str(),
                              sw.from, sw.to_name.c_str(), sw.to);
         }
-        leonida::mods::set_active(leonida::mods::ArchetypeSwaps(mods.mods));
-        const leonida::mods::CameraView camera = leonida::mods::camera_of(mods.mods);
-        leonida::mods::set_active_camera(camera);
+        bootytrap::mods::set_active(bootytrap::mods::ArchetypeSwaps(mods.mods));
+        const bootytrap::mods::CameraView camera = bootytrap::mods::camera_of(mods.mods);
+        bootytrap::mods::set_active_camera(camera);
         if (camera.first_person)
             std::fprintf(stderr, "[rt] mods: first-person view (value %u) for %s%s\n", camera.first_person_value,
                          camera.contexts.empty() ? "every context" : "the listed contexts",
                          view_mode_getter_rva ? "" : "; not applied: no --view-mode-getter RVA for this executable");
-        if (leonida::mods::active().size())
+        if (bootytrap::mods::active().size())
             std::fprintf(stderr, archetype_lookup_rva ? "[rt] mods: %zu archetype swap(s) loaded\n"
                                  : "[rt] mods: %zu archetype swap(s) loaded; not applied: no --archetype-lookup RVA for "
-                                   "this executable (docs/modding.md)\n", leonida::mods::active().size());
+                                   "this executable (docs/modding.md)\n", bootytrap::mods::active().size());
     }
     rt::d3d12_trace::set_enabled(trace_d3d12);
     if (int trace_error = 0; !trace_file.empty() && !rt::startup_trace::open(trace_file.c_str(), &trace_error)) {
@@ -779,8 +779,8 @@ int wmain(int argc, wchar_t** argv) {
         // The mods' archetype swaps (docs/modding.md): hooked here, before any image code runs, when the lookup's RVA
         // for this executable is given. The count of redirected calls shows whether the RVA is the real lookup.
         if (view_mode_getter_rva) {
-            const auto r = leonida::hooks::hook_image_results(main_module.base, view_mode_getter_rva,
-                                                              &leonida::mods::override_view_mode);
+            const auto r = bootytrap::hooks::hook_image_results(main_module.base, view_mode_getter_rva,
+                                                              &bootytrap::mods::override_view_mode);
             if (r.ok)
                 std::fprintf(stderr, "[rt] mods: view-mode getter at RVA 0x%X hooked: %zu direct call(s) redirected\n",
                              view_mode_getter_rva, r.redirected);
@@ -789,9 +789,9 @@ int wmain(int argc, wchar_t** argv) {
                              r.error);
         }
         if (archetype_lookup_rva) {
-            const auto r = leonida::hooks::hook_image_calls(
+            const auto r = bootytrap::hooks::hook_image_calls(
                 main_module.base, archetype_lookup_rva,
-                [](uint32_t hash) { return leonida::mods::active().remap(hash); }, archetype_lookup_arg);
+                [](uint32_t hash) { return bootytrap::mods::active().remap(hash); }, archetype_lookup_arg);
             if (r.ok)
                 std::fprintf(stderr, "[rt] mods: archetype lookup at RVA 0x%X hooked (argument %d): %zu direct "
                                      "call(s) redirected\n", archetype_lookup_rva, archetype_lookup_arg, r.redirected);
@@ -862,7 +862,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::printf("running %s\n", main_module.name.c_str());
         std::fflush(stdout);
-        leonida::diag::install_bink_hooks(main_module.base);
+        bootytrap::diag::install_bink_hooks(main_module.base);
         disable_hang_watchdog(main_module.base);
         image_watch::install(main_module.base);
         write_watch::install();

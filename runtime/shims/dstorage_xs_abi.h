@@ -1,6 +1,6 @@
 // Xbox DirectStorage ABI: the console API (dstorage_xs.h on the console) a title calls through DStorageGetFactory.
 //
-// These are Leonida's own declarations. Names, member order and types follow the public GDK reference
+// These are Bootytrap's own declarations. Names, member order and types follow the public GDK reference
 // (learn.microsoft.com/gaming/gdk/docs/reference/system/dstorage); docs/directstorage.md has the evidence for which
 // DLL serves it and how sure each part is. No Microsoft header is copied.
 //
@@ -226,7 +226,7 @@ struct DSTORAGE_QUEUE_INFO1 {
 static_assert(offsetof(DSTORAGE_QUEUE_INFO1, EmptySlotCount) == 32 && sizeof(DSTORAGE_QUEUE_INFO1) == 40);
 
 // The reference declares the three failure kinds as unnamed structs inside DSTORAGE_ERROR_RECORD; they are named
-// here (Leonida's names) so the shim can fill them. The layout is the same.
+// here (Bootytrap's names) so the shim can fill them. The layout is the same.
 struct DSTORAGE_ERROR_REQUEST {
     DSTORAGE_REQUEST_OPTIONS Options;
     void* Destination;

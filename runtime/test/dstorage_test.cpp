@@ -984,7 +984,7 @@ int main() {
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
     Env env;
-    env.root = fs::path(temp) / (L"leonida_dstorage_test_" + std::to_wstring(GetCurrentProcessId()));
+    env.root = fs::path(temp) / (L"bootytrap_dstorage_test_" + std::to_wstring(GetCurrentProcessId()));
     env.game = env.root / L"game";
     env.overlay = env.root / L"overlay";
     std::error_code ec;

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Leonida // 3D Studio & Asset Inspector</title>
+<title>Bootytrap // 3D Studio & Asset Inspector</title>
 <style>
 :root {
   --bg-dark: #07070d;
@@ -375,7 +375,7 @@ main { flex: 1; position: relative; overflow: hidden; display: flex; }
     <div class="brand-logo">L</div>
     <div class="brand-title">
       <div style="font-family: monospace; font-size: 10px; color: var(--accent-pink); letter-spacing: 1px; margin-bottom: 2px;">//digital piece by ESLL</div>
-      <h1>LEONIDA // 3D STUDIO</h1>
+      <h1>BOOTYTRAP // 3D STUDIO</h1>
       <p id="t-subtitle">Clean-Room Asset Pipeline & Vice City Inspector</p>
     </div>
   </div>
@@ -455,7 +455,7 @@ main { flex: 1; position: relative; overflow: hidden; display: flex; }
 
 <script>
 
-let currentLang = localStorage.getItem('leonida_lang') || 'ru';
+let currentLang = localStorage.getItem('bootytrap_lang') || 'ru';
 
 const I18N = {
   ru: {
@@ -532,7 +532,7 @@ const I18N = {
 
 function setLanguage(lang) {
   currentLang = lang;
-  localStorage.setItem('leonida_lang', lang);
+  localStorage.setItem('bootytrap_lang', lang);
   document.getElementById('lang-btn-ru').classList.toggle('active', lang === 'ru');
   document.getElementById('lang-btn-eu').classList.toggle('active', lang === 'eu');
   applyTranslations();

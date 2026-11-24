@@ -444,16 +444,16 @@ int main() {
 
     const auto vs_program = d3d12test::fssm_program({0x56530501, 0xbf810000});
     const auto ps_program = d3d12test::fssm_program({0x50530501, 0xbf810000});
-    const auto library = std::filesystem::temp_directory_path() / "leonida_state_sweep_test";
+    const auto library = std::filesystem::temp_directory_path() / "bootytrap_state_sweep_test";
     std::filesystem::create_directories(library);
     const auto overwrite = std::filesystem::copy_options::overwrite_existing;
-    std::filesystem::copy_file(LEONIDA_SWEEP_VS_SPV, library / "vs.spv", overwrite);
-    std::filesystem::copy_file(LEONIDA_SWEEP_PS_SPV, library / "ps.spv", overwrite);
+    std::filesystem::copy_file(BOOTYTRAP_SWEEP_VS_SPV, library / "vs.spv", overwrite);
+    std::filesystem::copy_file(BOOTYTRAP_SWEEP_PS_SPV, library / "ps.spv", overwrite);
     {
         std::ofstream index(library / "index.json", std::ios::binary);
-        index << "{\"vs\": {\"stage\": \"vs\", \"fssm_sha256\": \"" << leonida::sha256_hex(vs_program)
+        index << "{\"vs\": {\"stage\": \"vs\", \"fssm_sha256\": \"" << bootytrap::sha256_hex(vs_program)
               << "\", \"bindings\": [], \"push_constant_bytes\": 144, \"input_signature\": []},\n"
-                 " \"ps\": {\"stage\": \"ps\", \"fssm_sha256\": \"" << leonida::sha256_hex(ps_program)
+                 " \"ps\": {\"stage\": \"ps\", \"fssm_sha256\": \"" << bootytrap::sha256_hex(ps_program)
               << "\", \"bindings\": [], \"push_constant_bytes\": 144, \"outputs\": [0]}}";
     }
     rt::d3d12::VulkanDeviceInfo info{};

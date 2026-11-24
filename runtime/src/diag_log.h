@@ -1,10 +1,10 @@
 #pragma once
 
-// The diagnostic run's log (LEONIDA_DIAG_DIR): one file, diag.log, that the game-flow and graphics probes write to.
-// LEONIDA_DIAG_FRAMES lists the presented-frame numbers whose command lists are logged call by call and whose render
-// targets are dumped (default 300,600,900). Off unless LEONIDA_DIAG_DIR is set.
+// The diagnostic run's log (BOOTYTRAP_DIAG_DIR): one file, diag.log, that the game-flow and graphics probes write to.
+// BOOTYTRAP_DIAG_FRAMES lists the presented-frame numbers whose command lists are logged call by call and whose render
+// targets are dumped (default 300,600,900). Off unless BOOTYTRAP_DIAG_DIR is set.
 // A capture (begin_capture, the F11 key in the Xbox present path) does the same for the next two frames at any time:
-// into <LEONIDA_CAPTURE_DIR>\cap-<frame>, with its own diag.log, closed again once their dumps are written.
+// into <BOOTYTRAP_CAPTURE_DIR>\cap-<frame>, with its own diag.log, closed again once their dumps are written.
 
 #include "overlay_stats.h"
 
@@ -19,7 +19,7 @@
 
 struct _GUID;
 
-namespace leonida::diag {
+namespace bootytrap::diag {
 
 struct State {
     bool on = false;
@@ -27,19 +27,19 @@ struct State {
     std::vector<std::uint64_t> frames;
     std::FILE* file = nullptr;
     std::mutex mutex;
-    std::string capture_root;     // LEONIDA_CAPTURE_DIR
+    std::string capture_root;     // BOOTYTRAP_CAPTURE_DIR
     std::uint64_t capture_end = 0;  // the frame a capture closes at, 0 when none is open
 };
 
 inline State& state() {
     static State* s = [] {
         auto* st = new State;
-        if (const char* root = std::getenv("LEONIDA_CAPTURE_DIR"); root && *root) st->capture_root = root;
-        if (const char* dir = std::getenv("LEONIDA_DIAG_DIR"); dir && *dir) {
+        if (const char* root = std::getenv("BOOTYTRAP_CAPTURE_DIR"); root && *root) st->capture_root = root;
+        if (const char* dir = std::getenv("BOOTYTRAP_DIAG_DIR"); dir && *dir) {
             st->dir = dir;
             st->file = std::fopen((st->dir + "\\diag.log").c_str(), "w");
             st->on = st->file != nullptr;
-            const char* frames = std::getenv("LEONIDA_DIAG_FRAMES");
+            const char* frames = std::getenv("BOOTYTRAP_DIAG_FRAMES");
             std::string list = frames && *frames ? frames : "300,600,900";
             for (std::size_t at = 0; at < list.size();) {
                 const std::size_t comma = list.find(',', at);
@@ -83,7 +83,7 @@ inline void log(const char* format, ...) {
 inline std::string path(const std::string& name) { return state().dir + "\\" + name; }
 
 // Captures frames `first` and `first + 1`: in a diagnostic run they join its selected frames, otherwise a new capture
-// folder is opened. False when neither can be done (no LEONIDA_CAPTURE_DIR, or a capture still open).
+// folder is opened. False when neither can be done (no BOOTYTRAP_CAPTURE_DIR, or a capture still open).
 inline bool begin_capture(std::uint64_t first) {
     State& s = state();
     std::lock_guard lock(s.mutex);
@@ -125,4 +125,4 @@ void* wrap_api(const ::_GUID& class_id, void* inner);
 void note_open(const wchar_t* path, const void* caller);
 void note_file(const char* api, const wchar_t* path, unsigned long error, const void* caller);
 
-}  // namespace leonida::diag
+}  // namespace bootytrap::diag

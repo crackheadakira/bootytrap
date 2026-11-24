@@ -59,7 +59,7 @@
 #include <utility>
 #include <vector>
 
-namespace leonida {
+namespace bootytrap {
 
 // What the resolver knows about a resource. image == VK_NULL_HANDLE means a buffer in the shared GPU address
 // space: its transitions become global memory barriers.
@@ -848,8 +848,8 @@ struct DeferredCompile {
         const auto ns = [](auto d) { return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()); };
         ++stats.waits;
         stats.waited_ns += ns(end - start);
-        leonida::stats::compile_waits.hit();
-        leonida::stats::compile_wait_ns += ns(end - start);
+        bootytrap::stats::compile_waits.hit();
+        bootytrap::stats::compile_wait_ns += ns(end - start);
         if (ran) {
             ++stats.inline_runs;
             stats.inline_ns += ns(after_run - start);
@@ -4102,27 +4102,27 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             if (ind->count_buffer && ind->kind != IndirectKind::dispatch) {
                 const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;
                 if (ind->kind == IndirectKind::draw) {
-                    leonida::stats::indirect_draws.hit();
+                    bootytrap::stats::indirect_draws.hit();
                     vk.draw_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
                                            count, ind->max_count, ind->stride);
                 } else if (ind->kind == IndirectKind::draw_indexed) {
-                    leonida::stats::indirect_draws.hit();
+                    bootytrap::stats::indirect_draws.hit();
                     vk.draw_indexed_indirect_count(command_buffer, p.binding.buffer, arguments,
                                                    p.source.buffer, count, ind->max_count, ind->stride);
                 } else if (ind->kind == IndirectKind::dispatch_mesh) {
-                    leonida::stats::indirect_draws.hit();
+                    bootytrap::stats::indirect_draws.hit();
                     vk.draw_mesh_tasks_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
                                                       count, ind->max_count, ind->stride);
                 }
             } else {
                 if (ind->kind == IndirectKind::draw) {
-                    leonida::stats::indirect_draws.hit();
+                    bootytrap::stats::indirect_draws.hit();
                     vk.draw_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
                 } else if (ind->kind == IndirectKind::draw_indexed) {
-                    leonida::stats::indirect_draws.hit();
+                    bootytrap::stats::indirect_draws.hit();
                     vk.draw_indexed_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
                 } else if (ind->kind == IndirectKind::dispatch_mesh) {
-                    leonida::stats::indirect_draws.hit();
+                    bootytrap::stats::indirect_draws.hit();
                     vk.draw_mesh_tasks_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count,
                                                 ind->stride);
                 } else if (ind->kind == IndirectKind::dispatch) {
@@ -4147,7 +4147,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                           &data);
                     }
                     for (std::uint32_t k = 0; k < ind->max_count; ++k) {
-                        leonida::stats::indirect_dispatches.hit();
+                        bootytrap::stats::indirect_dispatches.hit();
                         vk.dispatch_indirect(command_buffer,
                             ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
                             (ind->count_buffer ? p.counted_dispatch.offset + VkDeviceSize(k) * 12
@@ -4230,7 +4230,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                         &set0, 0, nullptr);
             }
             vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(data), &data);
-            leonida::stats::dispatches.hit();
+            bootytrap::stats::dispatches.hit();
             vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
         } else if (const auto* draw = std::get_if<Draw>(&command)) {
             const detail::PreparedDraw& d = prepared.draws[p.draw];
@@ -4313,15 +4313,15 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                         &d.vertex_sizes[slot], &d.vertex_strides[slot]);
             }
             if (draw->mesh) {
-                leonida::stats::mesh_draws.hit();
+                bootytrap::stats::mesh_draws.hit();
                 vk.draw_mesh_tasks(command_buffer, draw->count, draw->instances, draw->first);
             } else if (draw->indexed) {
                 vk.bind_index_buffer(command_buffer, d.index_buffer, d.index_offset, d.index_type);
-                leonida::stats::draws.hit();
+                bootytrap::stats::draws.hit();
                 vk.draw_indexed(command_buffer, draw->count, draw->instances, draw->first, draw->base_vertex,
                                 draw->first_instance);
             } else {
-                leonida::stats::draws.hit();
+                bootytrap::stats::draws.hit();
                 vk.draw(command_buffer, draw->count, draw->instances, draw->first, draw->first_instance);
             }
             vk.end_rendering(command_buffer);
@@ -4363,4 +4363,4 @@ ReplayResult replay(const CommandList& list, VkCommandBuffer command_buffer, Res
     return ReplayResult::success;
 }
 
-} // namespace leonida
+} // namespace bootytrap

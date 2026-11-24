@@ -18,7 +18,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.dont_write_bytecode = True
-sys.path.insert(0, os.environ.get("LEONIDA_TOOLS_DIR") or os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.environ.get("BOOTYTRAP_TOOLS_DIR") or os.path.join(ROOT, "tools"))
 sys.path.insert(0, HERE)
 
 import shader_ir  # noqa: E402

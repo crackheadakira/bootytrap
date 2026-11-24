@@ -465,7 +465,7 @@ HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint3
             const DWORD error = GetLastError();
             if ((error == ERROR_NOACCESS || error == ERROR_INVALID_USER_BUFFER) && retries++ < 8 &&
                 touch_pages(out + done, size - done)) {
-                leonida::write_tracker::prepare_write(out + done, size - done);
+                bootytrap::write_tracker::prepare_write(out + done, size - done);
                 continue;
             }
             return read_error(error);
@@ -693,7 +693,7 @@ public:
 
     void STDMETHODCALLTYPE Submit() override {
         std::lock_guard lock(mutex_);
-        leonida::diag::log("DSTORAGE queue %p submit %zu entries", static_cast<void*>(this), entries_.size() - submitted_);
+        bootytrap::diag::log("DSTORAGE queue %p submit %zu entries", static_cast<void*>(this), entries_.size() - submitted_);
         submit_locked();
     }
 
@@ -872,8 +872,8 @@ private:
         set_pending(+1);
         const HRESULT hr = execute_request(e);
         set_pending(-1);
-        if (hr == E_NOTIMPL) leonida::stats::ds_unimplemented.hit();
-        else if (FAILED(hr)) leonida::stats::ds_failed.hit();
+        if (hr == E_NOTIMPL) bootytrap::stats::ds_unimplemented.hit();
+        else if (FAILED(hr)) bootytrap::stats::ds_failed.hit();
         return hr;
     }
 
@@ -884,7 +884,7 @@ private:
             case Entry::Type::Request:
                 hr = executed ? *executed : run_request(e);
                 if (FAILED(hr))
-                    leonida::diag::log("DSTORAGE request failed 0x%08lx: options 0x%llx offset 0x%llx source %u dest %u "
+                    bootytrap::diag::log("DSTORAGE request failed 0x%08lx: options 0x%llx offset 0x%llx source %u dest %u "
                                        "dest-type %llu", static_cast<unsigned long>(hr),
                                        static_cast<unsigned long long>(e.request.Options.AsUINT64),
                                        static_cast<unsigned long long>(e.request.FileOffset), e.request.SourceSize,
@@ -894,7 +894,7 @@ private:
                 if (FAILED(hr) && SUCCEEDED(since_notify_)) since_notify_ = hr;
                 break;
             case Entry::Type::Status:
-                leonida::diag::log("DSTORAGE queue %p status [%u] reports 0x%08lx", static_cast<void*>(this), e.index,
+                bootytrap::diag::log("DSTORAGE queue %p status [%u] reports 0x%08lx", static_cast<void*>(this), e.index,
                                    static_cast<unsigned long>(SUCCEEDED(hr) ? since_notify_ : hr));
                 if (SUCCEEDED(hr)) {
                     e.status->complete(e.index, since_notify_);
@@ -903,7 +903,7 @@ private:
                 break;
             case Entry::Type::Signal:
                 if (SUCCEEDED(hr)) hr = e.fence->Signal(e.value);
-                leonida::diag::log("DSTORAGE queue %p signal %llu -> 0x%08lx", static_cast<void*>(this),
+                bootytrap::diag::log("DSTORAGE queue %p signal %llu -> 0x%08lx", static_cast<void*>(this),
                                    static_cast<unsigned long long>(e.value), static_cast<unsigned long>(hr));
                 since_notify_ = S_OK;
                 break;
@@ -967,18 +967,18 @@ private:
         return write_destination(e, bytes.data(), bytes.size());
     }
 
-    // BC7's built-in history from the player's own calibration: <LEONIDA_BCPACK_HISTORY>/bc7_history.bin, written by
+    // BC7's built-in history from the player's own calibration: <BOOTYTRAP_BCPACK_HISTORY>/bc7_history.bin, written by
     // tools/bcpack_history_bin.py from tools/bcpack_history_calib.py's bc7.json. Null without it: BC7 then decodes
     // references into the history from zero, and the blocks that use them come out wrong.
-    static const leonida::bcpack::Bc7History* bc7_history() {
-        static const leonida::bcpack::Bc7History* loaded = [] () -> const leonida::bcpack::Bc7History* {
-            const char* dir = std::getenv("LEONIDA_BCPACK_HISTORY");
+    static const bootytrap::bcpack::Bc7History* bc7_history() {
+        static const bootytrap::bcpack::Bc7History* loaded = [] () -> const bootytrap::bcpack::Bc7History* {
+            const char* dir = std::getenv("BOOTYTRAP_BCPACK_HISTORY");
             if (!dir || !*dir) {
-                std::fprintf(stderr, "[rt] dstorage: no LEONIDA_BCPACK_HISTORY: BC7 decodes without its built-in history\n");
+                std::fprintf(stderr, "[rt] dstorage: no BOOTYTRAP_BCPACK_HISTORY: BC7 decodes without its built-in history\n");
                 return nullptr;
             }
             const std::string path = std::string(dir) + "\\bc7_history.bin";
-            auto* history = new leonida::bcpack::Bc7History;
+            auto* history = new bootytrap::bcpack::Bc7History;
             char magic[4] = {};
             std::FILE* f = std::fopen(path.c_str(), "rb");
             const bool read = f && std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "BC7H", 4) == 0 &&
@@ -1013,8 +1013,8 @@ private:
         std::vector<uint8_t> packed;
         if (const HRESULT hr = read_source(e, packed); FAILED(hr)) return hr;
         std::vector<uint8_t> blocks(r.DestinationSize);
-        const leonida::bcpack::Result result =
-            leonida::bcpack::decode(packed.data(), packed.size(), codec, blocks.data(), blocks.size(),
+        const bootytrap::bcpack::Result result =
+            bootytrap::bcpack::decode(packed.data(), packed.size(), codec, blocks.data(), blocks.size(),
                                     codec == 7 ? bc7_history() : nullptr);
         if (!result.ok) {
             log_once("bcpack-error", "a BCPack chunk did not decode (E_FAIL)");
@@ -1058,11 +1058,11 @@ private:
     HRESULT execute_request(const Entry& e) {
         const DSTORAGE_REQUEST& r = e.request;
         const uint64_t o = r.Options.AsUINT64;
-        leonida::stats::dstorage_requests.hit();
-        if (e.file) leonida::stats::note_file_read(e.file->path().c_str());
-        leonida::stats::dstorage_bytes.hit(r.DestinationSize);
-        if (leonida::dstorage_trace::on()) {
-            leonida::dstorage_trace::Record t;
+        bootytrap::stats::dstorage_requests.hit();
+        if (e.file) bootytrap::stats::note_file_read(e.file->path().c_str());
+        bootytrap::stats::dstorage_bytes.hit(r.DestinationSize);
+        if (bootytrap::dstorage_trace::on()) {
+            bootytrap::dstorage_trace::Record t;
             t.dest = reinterpret_cast<std::uintptr_t>(r.Destination);
             t.dest_end = t.dest + r.DestinationSize;
             if (e.file) t.file = e.file->path();
@@ -1070,16 +1070,16 @@ private:
             t.source_size = r.SourceSize;
             t.options = o;
             if (desc_.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY) t.source = reinterpret_cast<std::uintptr_t>(r.Source);
-            leonida::dstorage_trace::note(std::move(t));
+            bootytrap::dstorage_trace::note(std::move(t));
         }
         if (o & options::kReservedMask) return E_DSTORAGE_RESERVED_FIELDS;
         if (options::source_type(o) != desc_.SourceType) return E_DSTORAGE_INVALID_SOURCE_TYPE;
         if (options::bcpack(o) > DSTORAGE_BCPACK_MODE_BC7) return E_DSTORAGE_INVALID_BCPACK_MODE;
         if (options::swizzle(o) > DSTORAGE_SWIZZLE_MODE_4K_12K_4K_12K) return E_DSTORAGE_INVALID_SWIZZLE_MODE;
-        if (o & (options::kDestinationPages | options::kSourcePages)) leonida::stats::ds_pages.hit();
-        if (options::zlib(o)) leonida::stats::ds_zlib.hit();
-        else if (options::bcpack(o)) leonida::stats::ds_bcpack.hit();
-        else leonida::stats::ds_plain.hit();
+        if (o & (options::kDestinationPages | options::kSourcePages)) bootytrap::stats::ds_pages.hit();
+        if (options::zlib(o)) bootytrap::stats::ds_zlib.hit();
+        else if (options::bcpack(o)) bootytrap::stats::ds_bcpack.hit();
+        else bootytrap::stats::ds_plain.hit();
         if (options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0) return execute_zlib_request(e);
         if (!options::zlib(o) && options::bcpack(o) != 0 && options::swizzle(o) == 0) return execute_bcpack_request(e);
         if (!options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0 &&
@@ -1107,7 +1107,7 @@ private:
         if (r.SourceSize == 0) return S_OK;  // nothing to move; the reference does not say this fails
         if (memory) return guarded_move(r.Destination, r.Source, r.SourceSize) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
         // ReadFile writes the destination from the kernel, which a guarded page would refuse (src/write_tracker.h).
-        leonida::write_tracker::prepare_write(r.Destination, r.SourceSize);
+        bootytrap::write_tracker::prepare_write(r.Destination, r.SourceSize);
         return read_file_range(e.file->handle(), r.FileOffset, r.Destination, r.SourceSize);
     }
 

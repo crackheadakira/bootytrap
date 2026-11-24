@@ -87,9 +87,9 @@ inline UINT64 console_render_target_size(const D3D12_RESOURCE_DESC& desc) {
     for (UINT mip = 0; mip < mips; ++mip) {
         const UINT64 width = std::max<UINT64>((desc.Width + (UINT64{1} << mip) - 1) >> mip, 1);
         const UINT64 height = std::max<UINT64>((UINT64{desc.Height} + (UINT64{1} << mip) - 1) >> mip, 1);
-        leonida::gfx10::TiledSurface2D surface;
+        bootytrap::gfx10::TiledSurface2D surface;
         if (width > UINT32_MAX ||
-            !leonida::gfx10::TiledSurface2D::make(leonida::gfx10::TileMode::sw_64kb_d, element_bytes,
+            !bootytrap::gfx10::TiledSurface2D::make(bootytrap::gfx10::TileMode::sw_64kb_d, element_bytes,
                                                   static_cast<std::size_t>(width), static_cast<std::size_t>(height),
                                                   surface))
             return 0;

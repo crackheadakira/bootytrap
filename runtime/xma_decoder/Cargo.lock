@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "leonida-xma2-decoder"
+name = "bootytrap-xma2-decoder"
 version = "0.1.0"
 dependencies = [
  "xma",

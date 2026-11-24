@@ -22,7 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace leonida {
+namespace bootytrap {
 
 namespace {
 
@@ -86,7 +86,7 @@ struct DebugOverlay::State {
 
 bool DebugOverlay::enabled() {
     static const bool on = [] {
-        const char* value = std::getenv("LEONIDA_OVERLAY");
+        const char* value = std::getenv("BOOTYTRAP_OVERLAY");
         return !value || std::strcmp(value, "0") != 0;
     }();
     return on;
@@ -147,7 +147,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         }
         s.last_ns = stats::now_ns();
         s.ready = true;
-        std::fprintf(stderr, "[rt] overlay: on (LEONIDA_OVERLAY=0 turns it off)\n");
+        std::fprintf(stderr, "[rt] overlay: on (BOOTYTRAP_OVERLAY=0 turns it off)\n");
     }
     if (frame.format != s.format) return;  // the pipeline was made for the first swapchain's format
 
@@ -249,7 +249,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     ImGui::NewFrame();
     ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.78f);
-    ImGui::Begin("Leonida", nullptr,
+    ImGui::Begin("Bootytrap", nullptr,
                  ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
 
@@ -434,4 +434,4 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
               nullptr, 1, &back);
 }
 
-}  // namespace leonida
+}  // namespace bootytrap

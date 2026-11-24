@@ -1,4 +1,4 @@
-# Leonida — Schnellstart (`de`)
+# Bootytrap — Schnellstart (`de`)
 
 > [!NOTE]
 > Die englische Dokumentation ([`README.md`](../../../README.md), [`CONTRIBUTING.md`](../../../CONTRIBUTING.md) und
@@ -6,9 +6,9 @@
 > Einrichten und Bauen (abgeglichen mit Commit `aa2988cc`). Den aktuellen Projektstand findest du in der
 > [`README.md`](../../../README.md).
 
-## Was ist Leonida?
+## Was ist Bootytrap?
 
-Leonida ist ein Static-Recompilation-Projekt, das Grand Theft Auto VI (Xbox Series) nativ unter Windows ausführen
+Bootytrap ist ein Static-Recompilation-Projekt, das Grand Theft Auto VI (Xbox Series) nativ unter Windows ausführen
 soll. Der Port wird **auf deinem PC aus deiner eigenen Kopie des Spiels** gebaut. Die CPU der Xbox Series ist wie ein
 PC x86-64, daher wird der Code des Spiels geladen und direkt ausgeführt, und die Systemsoftware der Konsole wird als
 sogenannte Shims nachgebaut. Die vorkompilierten RDNA2-Shader der Konsole werden nach SPIR-V (Vulkan) übersetzt,
@@ -91,7 +91,7 @@ Der Build findet deine Kopie selbst: Er sucht in Downloads, Desktop, Dokumente (
 etwa in OneDrive), Games, deinem Benutzerordner und oben auf jedem Laufwerk, jeweils zwei Ordner tief. Die Version
 erkennt er an ein paar Dateigrößen, ohne große Dateien zu lesen. Findet er mehrere Kopien, fragt er, welche er nehmen
 soll, findet er keine, bittet er dich, den Ordner einzufügen. Vor dem Start prüft er, ob alles installiert ist und
-genug Platz frei ist, und listet alles Fehlende auf einmal auf. Das Ergebnis landet in `Documents\Leonida`. Ein
+genug Platz frei ist, und listet alles Fehlende auf einmal auf. Das Ergebnis landet in `Documents\Bootytrap`. Ein
 abgebrochener Build macht beim nächsten Start dort weiter, wo er aufgehört hat.
 
 ### Wenig Speicherplatz
@@ -111,7 +111,7 @@ python -I make_game.py --find                          # zeigt die auf diesem PC
 python -I make_game.py --pick                          # Spielordner in einem Ordnerdialog auswählen
 python -I make_game.py --check                         # prüft deine Kopie, baut nichts
 python -I make_game.py --check --full-check            # vergleicht zusätzlich die SHA-256 jeder Datei (langsam)
-python -I make_game.py --game "D:\pfad\zum\paket" --out "D:\Games\Leonida" --work "E:\leonida-work"
+python -I make_game.py --game "D:\pfad\zum\paket" --out "D:\Games\Bootytrap" --work "E:\bootytrap-work"
 python -I make_game.py --stages shaders,assets         # nur bestimmte Stufen
 python -I make_game.py --game "D:\pfad\zum\paket" --wav   # dekodiert Opus zusätzlich zu PCM-WAV (groß)
 python -I make_game.py --wave64-emulate auto           # auto (Standard), on oder off
@@ -157,7 +157,7 @@ GPU der Runtime es kann, denn dieser Treiber kann bei emuliertem LDS-Code abstü
 - **Fehler `D3D12_ROOT_SIGNATURE_DESC2` beim Bauen der Runtime**: Aktualisiere das Windows SDK auf `10.0.26100` oder
   neuer (über den Visual Studio Installer oder `winget install Microsoft.WindowsSDK.10.0.26100`), lösche den
   Build-Ordner und konfiguriere neu.
-- **Kein Platz auf `C:`**: Mit `--work "D:\leonida-work"` legst du die Arbeitsdateien auf ein anderes Laufwerk.
+- **Kein Platz auf `C:`**: Mit `--work "D:\bootytrap-work"` legst du die Arbeitsdateien auf ein anderes Laufwerk.
 
 ## Mithelfen und GPU-Tests ausführen
 

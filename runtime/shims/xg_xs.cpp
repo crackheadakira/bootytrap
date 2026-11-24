@@ -430,7 +430,7 @@ struct ConsoleMip {
 };
 
 struct ConsoleLayout {
-    leonida::gfx10::TileMode mode{};
+    bootytrap::gfx10::TileMode mode{};
     std::uint32_t element_bytes = 0, tile_bytes = 0, block_w = 0, block_h = 0;
     std::uint64_t size = 0;
     std::vector<ConsoleMip> mips;
@@ -459,7 +459,7 @@ bool console_layout(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, Cons
     static constexpr std::uint32_t kOrigin[5][2] = {{16, 16}, {16, 8}, {8, 8}, {8, 4}, {4, 4}};
     const unsigned half_bits = four_k ? 6 : 8, max_tail = four_k ? 8 : 12;
     out = {};
-    out.mode = four_k ? leonida::gfx10::TileMode::sw_4kb_s : leonida::gfx10::TileMode::sw_64kb_d;
+    out.mode = four_k ? bootytrap::gfx10::TileMode::sw_4kb_s : bootytrap::gfx10::TileMode::sw_64kb_d;
     out.element_bytes = shape.block_bytes;
     out.tile_bytes = four_k ? 4096 : 65536;
     out.block_w = 1u << (half_bits - log / 2);
@@ -523,9 +523,9 @@ bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, s
     row_pitch = std::uint32_t(m.blocks_w * eb);
     slice_pitch = row_pitch * m.blocks_h;
     linear.assign(std::size_t(slice_pitch), std::uint8_t{0});
-    leonida::gfx10::TiledSurface2D surface;
+    bootytrap::gfx10::TiledSurface2D surface;
     if (!m.in_tail) {
-        if (!leonida::gfx10::TiledSurface2D::make(layout.mode, eb, m.blocks_w, m.blocks_h, surface) ||
+        if (!bootytrap::gfx10::TiledSurface2D::make(layout.mode, eb, m.blocks_w, m.blocks_h, surface) ||
             surface.tile_width() != layout.block_w || surface.tile_height() != layout.block_h ||
             m.offset + surface.tiled_size() > size)
             return false;
@@ -533,7 +533,7 @@ bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, s
                               std::as_writable_bytes(std::span(linear)), row_pitch);
     }
     // A tail mip: the whole tail tile detiled, then the mip's rectangle taken from its origin.
-    if (!leonida::gfx10::TiledSurface2D::make(layout.mode, eb, layout.block_w, layout.block_h, surface) ||
+    if (!bootytrap::gfx10::TiledSurface2D::make(layout.mode, eb, layout.block_w, layout.block_h, surface) ||
         surface.tiled_size() != layout.tile_bytes || m.tile_x + m.blocks_w > layout.block_w ||
         m.tile_y + m.blocks_h > layout.block_h)
         return false;

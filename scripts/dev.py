@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Use development tools from this Leonida checkout."""
+"""Use development tools from this Bootytrap checkout."""
 
 import argparse
 import json
@@ -22,7 +22,7 @@ TOOLS = (
         GUEST_SCENE,
         (
             "Python 3",
-            "gta6rt and tiny_guest_draw built with LEONIDA_GUEST_SCENE (static SDL3)",
+            "gta6rt and tiny_guest_draw built with BOOTYTRAP_GUEST_SCENE (static SDL3)",
             "Vulkan and the synthetic M1.5 shader fixture with a spirv/ directory",
             "Wine when running the Windows loader outside Windows",
         ),
@@ -54,7 +54,7 @@ def discover() -> dict:
 def run_producer(relative_path: str, args: list[str]) -> int:
     producer = ROOT / relative_path
     if not producer.is_file():
-        print(f"error: {relative_path} is missing; use a complete Leonida checkout", file=sys.stderr)
+        print(f"error: {relative_path} is missing; use a complete Bootytrap checkout", file=sys.stderr)
         return 2
     try:
         return subprocess.run(
@@ -98,7 +98,7 @@ def main() -> int:
     if args.json:
         print(json.dumps(result, indent=2))
     else:
-        print("Paths and help commands are relative to the Leonida checkout root.")
+        print("Paths and help commands are relative to the Bootytrap checkout root.")
         for tool in result["tools"]:
             status = "present" if tool["present"] else "missing"
             print(f"{tool['id']}: {tool['path']} ({status})")

@@ -67,7 +67,7 @@ def main():
         "",
         "#include <cstdint>",
         "",
-        "namespace leonida::bcpack::tables {",
+        "namespace bootytrap::bcpack::tables {",
         "",
         f"inline constexpr int kMaxWidth = {MAX_WIDTH};",
         "",
@@ -94,7 +94,7 @@ def main():
         history("kBc4History", t.BC4_HISTORY_CONFIRMED, t.BC4_HISTORY_PROVISIONAL, 2),
         history("kBc5History", t.BC5_HISTORY_CONFIRMED, t.BC5_HISTORY_PROVISIONAL, 4),
         *bc7_tables(),
-        "}  // namespace leonida::bcpack::tables",
+        "}  // namespace bootytrap::bcpack::tables",
         "",
     ]
     path = os.path.join(HERE, "..", "runtime", "src", "bcpack_tables.h")

@@ -8,7 +8,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.environ.get("LEONIDA_TOOLS_DIR") or os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.environ.get("BOOTYTRAP_TOOLS_DIR") or os.path.join(ROOT, "tools"))
 sys.path.insert(0, HERE)
 
 import rdna2spirv  # noqa: E402

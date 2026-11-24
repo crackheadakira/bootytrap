@@ -33,7 +33,7 @@ from fractions import Fraction
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.dont_write_bytecode = True
-TOOLS_DIR = os.environ.get("LEONIDA_TOOLS_DIR") or HERE
+TOOLS_DIR = os.environ.get("BOOTYTRAP_TOOLS_DIR") or HERE
 for p in (TOOLS_DIR, os.path.join(ROOT, "tests", "semantic")):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -167,7 +167,7 @@ def run_hw(oracle, case_list, wave, mode):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--oracle", default="translator", help="translator (default) or translator,hw / hw")
-    ap.add_argument("--hw-arch", help="override the hardware architecture (LEONIDA_HW_ARCH)")
+    ap.add_argument("--hw-arch", help="override the hardware architecture (BOOTYTRAP_HW_ARCH)")
     a = ap.parse_args(argv)
     sides = {s.strip() for s in a.oracle.split(",") if s.strip()} - {"translator"}
     if sides - {"hw"}:

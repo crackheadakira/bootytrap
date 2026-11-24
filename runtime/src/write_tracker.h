@@ -31,7 +31,7 @@
 #include <utility>
 #include <vector>
 
-namespace leonida::write_tracker {
+namespace bootytrap::write_tracker {
 
 inline constexpr std::uintptr_t kPage = 4096;
 inline constexpr int kMaxRegions = 4096;  // every title texture takes one (run fps6: 256 ran out in the menus)
@@ -89,9 +89,9 @@ inline LONG CALLBACK handle_fault(EXCEPTION_POINTERS* info) {
 // Registers [base, base + size) (widened to whole pages); -1 when full. Nothing is guarded until a consumer copies.
 inline int track(std::uintptr_t base, std::size_t size) {
     State& s = state();
-    // LEONIDA_WRITE_TRACK=0: nothing is tracked and every sync copies its whole range, as before the tracker.
+    // BOOTYTRAP_WRITE_TRACK=0: nothing is tracked and every sync copies its whole range, as before the tracker.
     static const bool off = [] {
-        const char* v = std::getenv("LEONIDA_WRITE_TRACK");
+        const char* v = std::getenv("BOOTYTRAP_WRITE_TRACK");
         return v && v[0] == '0';
     }();
     if (off) return -1;
@@ -236,4 +236,4 @@ inline void prepare_write(const void* address, std::size_t size) {
     }
 }
 
-}  // namespace leonida::write_tracker
+}  // namespace bootytrap::write_tracker

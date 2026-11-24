@@ -1,5 +1,5 @@
 """Write <history dir>/bc7_history.bin from the local bc7.json (tools/bcpack_history_calib.py) for the runtime's BCPack
-decoder (runtime/src/bcpack.h), which reads it from LEONIDA_BCPACK_HISTORY. The tables go through
+decoder (runtime/src/bcpack.h), which reads it from BOOTYTRAP_BCPACK_HISTORY. The tables go through
 bcpack_tables_bptc.load_bc7, so the runtime decodes with exactly the history the Python decoder uses (mid-range fill of
 partly known endpoints included). The file stays in the work folder: it is derived from the player's own game files.
 

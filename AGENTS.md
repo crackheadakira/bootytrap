@@ -82,8 +82,8 @@ ctest --test-dir runtime/build -C RelWithDebInfo --output-on-failure
 ```
 
 `gta6rt` and the shims are Windows-only, so Linux and macOS configure the portable subset of the runtime tests. The
-runtime tests that need the retail package read `LEONIDA_GAME_DIR` (and `LEONIDA_MOVIE`) and print `SKIP` when
-unset; `loader_test` writes small PE images to `%TEMP%\leonida_loader_test`, which antivirus can block.
+runtime tests that need the retail package read `BOOTYTRAP_GAME_DIR` (and `BOOTYTRAP_MOVIE`) and print `SKIP` when
+unset; `loader_test` writes small PE images to `%TEMP%\bootytrap_loader_test`, which antivirus can block.
 
 For pytest-based tests (the test files with `import pytest`, or no `__main__` block: they fail to import under
 `python -I`), use a virtual environment and install the pinned dependencies in

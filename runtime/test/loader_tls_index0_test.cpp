@@ -82,7 +82,7 @@ Template own_template() {
 // The home clone, found by its file name, and the index the OS gave it (from its own AddressOfIndex, not from
 // this EXE's _tls_index).
 HMODULE home_module() {
-    const std::wstring name = L"leonida_tls_host_" + std::to_wstring(GetCurrentProcessId()) + L"_home.dll";
+    const std::wstring name = L"bootytrap_tls_host_" + std::to_wstring(GetCurrentProcessId()) + L"_home.dll";
     return GetModuleHandleW(name.c_str());
 }
 DWORD home_index() {
@@ -281,7 +281,7 @@ void test_first_run(const fs::path& exe, const fs::path& dll, EarlyThread& early
         if (offset_ok)
             check(read_through_stand_ins(ga, static_cast<size_t>(offset), home) == 77,
                   "the getter reads slot 0 even when its _tls_index names another slot (/GA code)");
-#if LEONIDA_GA_FIXTURE_IS_GA
+#if BOOTYTRAP_GA_FIXTURE_IS_GA
         check(reads_slot0_without_index(reinterpret_cast<const void*>(ga.get), ga.tls_index_address()),
               "the fixture's getter has the /GA shape: gs:[58h] and no load of _tls_index");
 #else
@@ -337,7 +337,7 @@ void test_second_run(const fs::path& exe) {
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
     const fs::path copy =
-        fs::path(temp) / ("leonida_tls_index0_copy_" + std::to_string(GetCurrentProcessId()) + ".exe");
+        fs::path(temp) / ("bootytrap_tls_index0_copy_" + std::to_string(GetCurrentProcessId()) + ".exe");
     // CopyFileW, not fs::copy_file: MSVC's copy_file calls CopyFile2, which Wine 9 doesn't implement.
     check(CopyFileW(exe.c_str(), copy.c_str(), FALSE) != 0, "copied the executable under a second name");
     {

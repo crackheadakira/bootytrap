@@ -4,19 +4,19 @@
 // It records what the constructor does: how much of the object it writes, which device slots it calls, what it
 // prints through OutputDebugString, and whether it gives up through TerminateProcess.
 //
-//   LEONIDA_GAME_DIR=<package root>   (contains XboxBvhBuilder.dll)
-//   LEONIDA_BVH_FLAG=1                (optional: pass true as the constructor's bool argument)
-//   LEONIDA_BVH_WARP=1                (optional: use the WARP adapter; the default on an NVIDIA adapter, RT-54)
-//   LEONIDA_BVH_HARDWARE=1            (optional: keep an NVIDIA adapter instead of switching to WARP)
-//   LEONIDA_BVH_RECORD62=1            (optional: print each CreateComputePipelineState's container shape, its ILDN
+//   BOOTYTRAP_GAME_DIR=<package root>   (contains XboxBvhBuilder.dll)
+//   BOOTYTRAP_BVH_FLAG=1                (optional: pass true as the constructor's bool argument)
+//   BOOTYTRAP_BVH_WARP=1                (optional: use the WARP adapter; the default on an NVIDIA adapter, RT-54)
+//   BOOTYTRAP_BVH_HARDWARE=1            (optional: keep an NVIDIA adapter instead of switching to WARP)
+//   BOOTYTRAP_BVH_RECORD62=1            (optional: print each CreateComputePipelineState's container shape, its ILDN
 //                                      module name and digest, the call site (stack frames as offsets from the DLL's
 //                                      image base with the enclosing function's start) and the name the builder
 //                                      gives the returned PSO through SetName / SetPrivateData, RT-266)
-//   LEONIDA_BVH_DXIL=1                (optional, with RECORD62: dx.op counts and validator error kinds, needs
+//   BOOTYTRAP_BVH_DXIL=1                (optional, with RECORD62: dx.op counts and validator error kinds, needs
 //                                      dxcompiler.dll and dxil.dll on PATH)
-//   LEONIDA_BVH_DEVICE=vulkan         (optional: the Vulkan-backed ID3D12Device from #119 instead of a PC device)
+//   BOOTYTRAP_BVH_DEVICE=vulkan         (optional: the Vulkan-backed ID3D12Device from #119 instead of a PC device)
 //
-// Without LEONIDA_GAME_DIR it prints "SKIP (no package)" and exits 77 (CTest skip). Nothing from the DLL is written to disk.
+// Without BOOTYTRAP_GAME_DIR it prints "SKIP (no package)" and exits 77 (CTest skip). Nothing from the DLL is written to disk.
 //
 // The exports are C++ members (demangled): XboxBvhBuilder::XboxBvhBuilder(ID3D12Device11*, bool) and ~XboxBvhBuilder().
 // sizeof(XboxBvhBuilder) is not exported, so the object lives in a large buffer filled with a sentinel, and the
@@ -41,7 +41,7 @@
 #include "../shims/d3d12_xs_device.h"
 #include "../shims/shims.h"
 #include "../src/pe_loader.h"
-#ifdef LEONIDA_VULKAN_DEVICE
+#ifdef BOOTYTRAP_VULKAN_DEVICE
 #include "../shims/d3d12_com.h"
 #endif
 
@@ -398,7 +398,7 @@ std::vector<std::string> g_seen_modules;
 int g_repeat_first = 0, g_repeat_second = 0;  // creation numbers (1-based) of the first repeat found, 0 = none
 int g_repeats = 0;
 
-// LEONIDA_BVH_DXIL=1: what each shader uses, from dxcompiler.dll's disassembly in memory: the distinct dx.op names
+// BOOTYTRAP_BVH_DXIL=1: what each shader uses, from dxcompiler.dll's disassembly in memory: the distinct dx.op names
 // with call counts, and a few type/feature markers. Also dxil.dll's validator verdict. Names and counts only; the
 // disassembly is not printed or written. The DLLs come from PATH or the Windows SDK, loaded at run time.
 struct DxcTools {
@@ -422,8 +422,8 @@ DxcTools* dxc_tools() {
         f(CLSID_DxcLibrary, IID_PPV_ARGS(&tools.library));
     }
     if (auto f = create(validator)) f(CLSID_DxcValidator, IID_PPV_ARGS(&tools.validator));
-    if (!tools.compiler || !tools.library) note("LEONIDA_BVH_DXIL: dxcompiler.dll not found on PATH");
-    if (!tools.validator) note("LEONIDA_BVH_DXIL: dxil.dll not found on PATH (no validator verdict)");
+    if (!tools.compiler || !tools.library) note("BOOTYTRAP_BVH_DXIL: dxcompiler.dll not found on PATH");
+    if (!tools.validator) note("BOOTYTRAP_BVH_DXIL: dxil.dll not found on PATH (no validator verdict)");
     return tools.compiler && tools.library ? &tools : nullptr;
 }
 
@@ -693,7 +693,7 @@ uint64_t WINAPI record_slot62(void* self, uint64_t a1, uint64_t a2, uint64_t a3,
         }
         g_seen_containers.push_back(std::move(copy));
         g_seen_modules.push_back(module);
-        if (env("LEONIDA_BVH_DXIL") == "1")
+        if (env("BOOTYTRAP_BVH_DXIL") == "1")
             std::printf("  slot62 #%d uses: %s\n", n + 1, dxil_usage(desc->CS.pShaderBytecode, desc->CS.BytecodeLength).c_str());
     }
     print_call_site(n + 1);
@@ -735,7 +735,7 @@ auto module_tls_index(const M& m, long) -> decltype(m.tls_slot, uint32_t()) { re
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // keep every line if the DLL takes the process down
-    const std::string game_dir_arg = env("LEONIDA_GAME_DIR");
+    const std::string game_dir_arg = env("BOOTYTRAP_GAME_DIR");
     if (game_dir_arg.empty()) {
         std::printf("SKIP (no package)\n");
         return 77;
@@ -744,7 +744,7 @@ int main() {
     const std::filesystem::path dll = game_dir / "XboxBvhBuilder.dll";
     std::error_code ec;
     if (!std::filesystem::is_regular_file(dll, ec)) {
-        std::printf("FAIL LEONIDA_GAME_DIR does not contain XboxBvhBuilder.dll\n");
+        std::printf("FAIL BOOTYTRAP_GAME_DIR does not contain XboxBvhBuilder.dll\n");
         return 1;
     }
 
@@ -788,14 +788,14 @@ int main() {
         std::printf("TLS: %s index %u\n", tls != ~0u ? "loader" : "no", tls);
 
         ID3D12Device* pc = nullptr;
-        const bool on_vulkan = env("LEONIDA_BVH_DEVICE") == "vulkan";
+        const bool on_vulkan = env("BOOTYTRAP_BVH_DEVICE") == "vulkan";
         if (on_vulkan) {
-#ifdef LEONIDA_VULKAN_DEVICE
+#ifdef BOOTYTRAP_VULKAN_DEVICE
             // The Vulkan-backed ID3D12Device (#119) instead of the host's D3D12 device, behind the same proxy.
             const HRESULT vhr = rt::d3d12::create_vulkan_device_standalone(__uuidof(ID3D12Device), reinterpret_cast<void**>(&pc));
             check(SUCCEEDED(vhr) && pc, "Vulkan-backed D3D12 device created (" + hex(static_cast<uint32_t>(vhr)) + ")");
 #else
-            check(false, "LEONIDA_BVH_DEVICE=vulkan needs a build with the Vulkan SDK (gta6rt_d3d12_com)");
+            check(false, "BOOTYTRAP_BVH_DEVICE=vulkan needs a build with the Vulkan SDK (gta6rt_d3d12_com)");
 #endif
         } else {
             const bool debug_layer = enable_debug_layer();
@@ -805,16 +805,16 @@ int main() {
             // with a resource in a function signature) and can end the process inside the driver (0xC0000409)
             // instead of returning an error, so the constructor can't be measured there. AMD faults the same way
             // (0xC0000005 right after the first slot 62 call on an RX 7900 XTX, RT-89). WARP accepts all 53, so it is
-            // the default on every hardware vendor; LEONIDA_BVH_HARDWARE=1 keeps the hardware device, to check a
+            // the default on every hardware vendor; BOOTYTRAP_BVH_HARDWARE=1 keeps the hardware device, to check a
             // newer driver.
-            bool warp = env("LEONIDA_BVH_WARP") == "1";
-            if (!warp && env("LEONIDA_BVH_HARDWARE") != "1") {
+            bool warp = env("BOOTYTRAP_BVH_WARP") == "1";
+            if (!warp && env("BOOTYTRAP_BVH_HARDWARE") != "1") {
                 if (const UINT vendor = first_hardware_vendor()) {
                     char id[8];
                     std::snprintf(id, sizeof id, "%04x", vendor);
                     note(std::string("hardware adapter (vendor ") + id + "): using WARP, since hardware DXIL readers "
                          "reject the DLL's Xbox DXIL shaders and can end the process (RT-54 NVIDIA, RT-89 AMD); "
-                         "LEONIDA_BVH_HARDWARE=1 keeps the hardware device");
+                         "BOOTYTRAP_BVH_HARDWARE=1 keeps the hardware device");
                 }
                 warp = true;
             }
@@ -828,7 +828,7 @@ int main() {
             ID3D12Device11* host11 = nullptr;
             if (FAILED(pc->QueryInterface(IID_PPV_ARGS(&host11))) || !host11) {
                 std::printf("SKIP (the host D3D12 runtime has no ID3D12Device11, e.g. Windows 10 without the Agility "
-                            "SDK; LEONIDA_BVH_DEVICE=vulkan runs on the Vulkan-backed device)\n");
+                            "SDK; BOOTYTRAP_BVH_DEVICE=vulkan runs on the Vulkan-backed device)\n");
                 pc->Release();
                 return g_failures ? 1 : 0;
             }
@@ -839,14 +839,14 @@ int main() {
         const HRESULT hr = rt::d3d12_xs::create_device_proxy(pc, __uuidof(ID3D12Device11), &proxy);
         check(SUCCEEDED(hr) && proxy, "Xbox-ABI device proxy created as ID3D12Device11 (" + hex(static_cast<uint32_t>(hr)) + ")");
         if (!proxy) return 1;
-#ifdef LEONIDA_VULKAN_DEVICE
+#ifdef BOOTYTRAP_VULKAN_DEVICE
         if (on_vulkan) rt::d3d12::set_device_outer(pc, static_cast<IUnknown*>(proxy));
 #endif
         rt::d3d12_xs::reset_device_proxy_stats();
-        if (env("LEONIDA_BVH_RECORD62") == "1")
+        if (env("BOOTYTRAP_BVH_RECORD62") == "1")
             check(hook_slot62(proxy, rt::d3d12_xs::device_proxy_slot_count(proxy)), "slot 62 recorder installed");
 
-        const bool flag = env("LEONIDA_BVH_FLAG") == "1";
+        const bool flag = env("BOOTYTRAP_BVH_FLAG") == "1";
         std::vector<uint8_t> object(kObjectBuffer, kSentinel);
         const ULONGLONG t0 = GetTickCount64();
         Call c = guarded_ctor(ctor, object.data(), proxy, flag);
