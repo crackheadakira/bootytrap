@@ -45,6 +45,8 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <mutex>
+#include <condition_variable>
 #include <limits>
 #include <map>
 #include <memory>
@@ -745,8 +747,32 @@ struct QueryPool {
 
 // A compute pipeline as replay needs it. code_base is the console VA of the shader's FSSM blob (push-constant
 // dwords 34-35), 0 when the shader does not read it.
-struct ComputePipeline {
+// A compute pipeline still being compiled (PipelineState::create_compute compiles in the background, so the title's
+// creating thread is not held for the driver's compile): its handle once done.
+struct DeferredCompile {
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool done = false;
     VkPipeline pipeline = VK_NULL_HANDLE;
+
+    VkPipeline wait() {
+        std::unique_lock lock(mutex);
+        ready.wait(lock, [&] { return done; });
+        return pipeline;
+    }
+    void finish(VkPipeline result) {
+        {
+            std::lock_guard lock(mutex);
+            pipeline = result;
+            done = true;
+        }
+        ready.notify_all();
+    }
+};
+
+struct ComputePipeline {
+    VkPipeline pipeline = VK_NULL_HANDLE;  // null while `deferred` compiles
+    std::shared_ptr<DeferredCompile> deferred;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     std::uint64_t code_base = 0;
     VkDescriptorSet bindless_set = VK_NULL_HANDLE;  // set 0 of the layout, bound at every dispatch; null: none
@@ -2092,7 +2118,8 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         !vk.draw_indexed || !vk.bind_pipeline || !vk.push_constants)
         return ReplayResult::unsupported;
     const GraphicsPipeline* pipeline = vk.graphics_pipeline(draw.pipeline);
-    if (!pipeline || !pipeline->pipeline) return ReplayResult::unresolved_resource;
+    // A console pipeline has no base pipeline: format_variant below builds the one this draw uses.
+    if (!pipeline || (!pipeline->pipeline && !pipeline->formats_from_targets)) return ReplayResult::unresolved_resource;
     if (pipeline->mesh != draw.mesh) return ReplayResult::invalid_draw;
     if (draw.mesh && !vk.draw_mesh_tasks) return ReplayResult::unsupported;
     if (pipeline->bindless_set && !vk.bind_descriptor_sets) return ReplayResult::unsupported;

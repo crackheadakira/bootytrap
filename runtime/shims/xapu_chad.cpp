@@ -48,27 +48,98 @@
 #include <new>
 #include <set>
 #include <string>
+#include <vector>
+#include <algorithm>
+#include <cstdio>
 
 #include "shims.h"
 #include "startup_trace.h"
 
 namespace {
 
-constexpr size_t kApuBufferSize = 0x14000 + 128 * 0x1E00;
+// The APU's interface as VIctory (github.com/Marvisak/VIctory, victory-hle apu.rs) uses it to run this title through
+// its menus and video: a connection is made for one kind of processing (1 = Opus decoding) with a memory block and an
+// optional result event; every command starts with {kind, stream, sequence, options, context} and gets exactly one
+// result, in command order, echoing that id. Kinds: 1 activate, 2 deactivate, 3 process (one packet), 4 notify,
+// 5 reset. A command with option 1 signals the result event.
+// shortcut: no Opus decoder yet. A process command's result reports the frames it asked for, written as silence.
+constexpr HRESULT kApuQueueFull = HRESULT(0x8AC81000);
+constexpr HRESULT kApuPendingResults = HRESULT(0x8AC81001);
+constexpr HRESULT kApuInvalidCommand = HRESULT(0x8AC81002);
+constexpr HRESULT kApuInvalidStream = HRESULT(0x8AC81003);
+constexpr HRESULT kApuAlreadyActive = HRESULT(0x8AC81005);
+constexpr uint32_t kApuActivate = 1, kApuDeactivate = 2, kApuProcess = 3, kApuNotify = 4, kApuReset = 5;
+constexpr uint32_t kApuSignal = 1;               // command option
+constexpr uint32_t kApuDeinterleaved = 4;        // connect option
+constexpr uint32_t kApuResultEvent = 8;          // connect option
 
-// shortcut: results past this cap are dropped (each leaks one stream id); raise it if a title that never dequeues
-// must still work.
-constexpr size_t kMaxResults = 4096;
-
-struct ApuResult {
-    uint32_t type;
-    uint32_t slot;
+#pragma pack(push, 1)
+struct ApuConnectInput {
+    uint32_t process;
+    uint32_t streams;
+    uint32_t commands_per_stream;
+    uint32_t memory;
+    uint32_t frames_per_output;
+    uint32_t options;
 };
+struct ApuConnectOutput {
+    void* memory;
+    HANDLE result_event;
+};
+struct ApuCommandId {
+    uint32_t kind;
+    uint32_t stream;
+    uint32_t sequence;
+    uint32_t options;
+    uint64_t context;
+};
+struct ApuActivate {
+    ApuCommandId id;
+    uint32_t channels;
+    uint32_t init_length;
+    const void* init;
+    float start_pitch;
+    uint32_t processing_length;
+    void* processing;
+};
+struct ApuProcess {
+    ApuCommandId id;
+    float pitch_ramp;
+    float target_pitch;
+    uint32_t first_frame;
+    uint32_t frame_count;
+    uint32_t input_length;
+    const uint8_t* input;
+    uint32_t output_length;
+    uint8_t* output;
+};
+struct ApuResult {
+    ApuCommandId id;
+    uint32_t state;
+    uint64_t state_data;
+    uint64_t usec;
+    HRESULT error;
+    uint32_t frames;
+    uint32_t output_length;
+    uint8_t* output;
+    float pitch;
+    uint32_t input_length;
+    const uint8_t* input;
+};
+#pragma pack(pop)
+static_assert(sizeof(ApuConnectInput) == 24 && sizeof(ApuConnectOutput) == 16 && sizeof(ApuResult) == 0x50);
 
 struct ApuConnection {
-    void* buffer;
+    void* memory = nullptr;
+    HANDLE event = nullptr;
+    uint32_t options = 0;
+    uint32_t per_stream = 0;
     std::mutex mutex;
+    std::vector<uint32_t> channels;  // per stream: 0 inactive
+    std::vector<uint32_t> queued;    // per stream: results not yet dequeued
     std::deque<ApuResult> results;
+    uint32_t commands = 0;
+    uint32_t dequeued = 0;
 };
 
 struct DspConnection {
@@ -92,68 +163,127 @@ void note(const char* api, uint64_t value, const void* caller) {
                            rt::startup_trace::quote(rt::startup_trace::where(reinterpret_cast<uint64_t>(caller))));
 }
 
-HRESULT __stdcall XApuConnect(void* block24, void* out16, void** handle) {
-    note("XApuConnect", 0, _ReturnAddress());
-    if (!handle) return E_INVALIDARG;
+HRESULT __stdcall XApuConnect(const ApuConnectInput* input, ApuConnectOutput* output, ApuConnection** handle) {
+    note("XApuConnect", input ? input->process : ~0ull, _ReturnAddress());
+    if (!input || !output || !handle) return E_INVALIDARG;
     *handle = nullptr;
-    void* buffer = VirtualAlloc(nullptr, kApuBufferSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);  // zeroed
-    if (!buffer) return E_OUTOFMEMORY;
+    std::fprintf(stderr, "[rt] xapu: connect request: process %u, %u streams, %u commands each, %u bytes, %u frames per "
+                 "output, options 0x%x\n", input->process, input->streams, input->commands_per_stream, input->memory,
+                 input->frames_per_output, input->options);
+    if (input->streams < 1 || input->streams > 500 || input->commands_per_stream < 1 ||
+        input->commands_per_stream > 16 || !input->memory)
+        return E_INVALIDARG;
+    void* memory = VirtualAlloc(nullptr, input->memory, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);  // zeroed
+    if (!memory) return E_OUTOFMEMORY;
     auto* c = new (std::nothrow) ApuConnection;  // a throwing new would unwind into the title
     if (!c) {
-        VirtualFree(buffer, 0, MEM_RELEASE);
+        VirtualFree(memory, 0, MEM_RELEASE);
         return E_OUTOFMEMORY;
     }
-    c->buffer = buffer;
-    *handle = c;
-    (void)block24;
-    if (out16) {
-        const uint64_t info[2] = {reinterpret_cast<uint64_t>(buffer), kApuBufferSize};
-        std::memcpy(out16, info, sizeof info);
+    try {
+        c->channels.assign(input->streams, 0);
+        c->queued.assign(input->streams, 0);
+    } catch (...) {
+        VirtualFree(memory, 0, MEM_RELEASE);
+        delete c;
+        return E_OUTOFMEMORY;
     }
+    c->memory = memory;
+    c->options = input->options;
+    c->per_stream = input->commands_per_stream;
+    if (input->options & kApuResultEvent) c->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::fprintf(stderr, "[rt] xapu: connected for processing %u: %u streams, %u commands each, %u bytes, options 0x%x "
+                 "(Opus decoding is silence for now)\n", input->process, input->streams, input->commands_per_stream,
+                 input->memory, input->options);
+    output->memory = memory;
+    output->result_event = c->event;
+    *handle = c;
     return S_OK;
 }
 
-HRESULT __stdcall XApuDisconnect(void* handle) {
+HRESULT __stdcall XApuDisconnect(ApuConnection* c) {
     note("XApuDisconnect", 0, _ReturnAddress());
-    auto* c = static_cast<ApuConnection*>(handle);
     if (!c) return E_INVALIDARG;
-    VirtualFree(c->buffer, 0, MEM_RELEASE);
+    if (c->event) CloseHandle(c->event);
+    VirtualFree(c->memory, 0, MEM_RELEASE);
     delete c;
     return S_OK;
 }
 
-HRESULT __stdcall XApuEnqueueCommand(void* handle, const uint32_t* command, uint64_t flags) {
-    note("XApuEnqueueCommand", command ? command[0] : ~0ull, _ReturnAddress());
-    (void)flags;
-    auto* c = static_cast<ApuConnection*>(handle);
+HRESULT __stdcall XApuEnqueueCommand(ApuConnection* c, const ApuCommandId* command, uint32_t* total) {
+    note("XApuEnqueueCommand", command ? command->kind : ~0ull, _ReturnAddress());
     if (!c || !command) return E_INVALIDARG;
-    if (command[0] == 1 || command[0] == 2) {
-        try {
-            const std::lock_guard lock(c->mutex);
-            if (c->results.size() < kMaxResults) c->results.push_back({command[0], command[1]});
-        } catch (...) {  // out of memory: the result is lost, nothing may unwind into the title
-        }
+    ApuCommandId id;
+    std::memcpy(&id, command, sizeof(id));
+    const std::lock_guard lock(c->mutex);
+    if (id.stream >= c->channels.size()) return kApuInvalidStream;
+    if (c->queued[id.stream] >= c->per_stream) return kApuQueueFull;
+    ApuResult r{};
+    r.id = id;
+    r.pitch = 1.0f;
+    switch (id.kind) {
+    case kApuActivate: {
+        ApuActivate a;
+        std::memcpy(&a, command, sizeof(a));
+        if (c->channels[id.stream]) r.error = kApuAlreadyActive;
+        else if (a.channels < 1 || a.channels > 2) r.error = E_INVALIDARG;
+        else c->channels[id.stream] = a.channels;
+        break;
     }
+    case kApuDeactivate: c->channels[id.stream] = 0; break;
+    case kApuReset:
+    case kApuNotify: break;
+    case kApuProcess: {
+        ApuProcess p;
+        std::memcpy(&p, command, sizeof(p));
+        const uint32_t channels = c->channels[id.stream];
+        r.input = p.input;
+        r.input_length = p.input_length;
+        r.output = p.output;
+        if (!channels) {
+            r.error = kApuInvalidStream;
+        } else if (!p.input || !p.output || !p.input_length) {
+            r.error = E_INVALIDARG;
+        } else {
+            const uint32_t frames = std::min<uint32_t>(p.frame_count, p.output_length / (4 * channels));
+            std::memset(p.output, 0, size_t(frames) * channels * 4);  // silence
+            r.frames = frames;
+            r.output_length = frames * channels * 4;
+        }
+        break;
+    }
+    default: return kApuInvalidCommand;
+    }
+    try {
+        c->results.push_back(r);
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
+    ++c->queued[id.stream];
+    ++c->commands;
+    if (total) *total = c->commands;
+    if ((id.options & kApuSignal) && c->event) SetEvent(c->event);
     return S_OK;
 }
 
-uint32_t __stdcall XApuGetResultCount(void* handle, uint64_t flags) {
+uint32_t __stdcall XApuGetResultCount(ApuConnection* c, uint32_t* total) {
     note("XApuGetResultCount", 0, _ReturnAddress());
-    (void)flags;
-    auto* c = static_cast<ApuConnection*>(handle);
     if (!c) return 0;
     const std::lock_guard lock(c->mutex);
+    if (total) *total = c->dequeued;
     return static_cast<uint32_t>(c->results.size());
 }
 
-HRESULT __stdcall XApuDequeueResult(void* handle, void* result) {
+HRESULT __stdcall XApuDequeueResult(ApuConnection* c, ApuResult* out) {
     note("XApuDequeueResult", 0, _ReturnAddress());
-    auto* c = static_cast<ApuConnection*>(handle);
-    if (!c || !result) return E_INVALIDARG;
+    if (!c || !out) return E_INVALIDARG;
     const std::lock_guard lock(c->mutex);
-    if (c->results.empty()) return E_FAIL;
-    std::memcpy(result, &c->results.front(), sizeof(ApuResult));  // the rest stays as the caller zeroed it
+    if (c->results.empty()) return kApuPendingResults;
+    const ApuResult r = c->results.front();
     c->results.pop_front();
+    if (c->queued[r.id.stream]) --c->queued[r.id.stream];
+    ++c->dequeued;
+    std::memcpy(out, &r, sizeof(r));
     return S_OK;
 }
 

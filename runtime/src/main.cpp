@@ -17,6 +17,7 @@
 // --game-dir is also where a title's GAME: paths read from; anything it writes or deletes goes to the overlay
 // (--overlay, default <game-dir>/overlay) so the package is never modified (shims/file_system.cpp).
 #include <windows.h>
+#include <cstdint>
 
 #include <cstdio>
 #include <cstring>
@@ -34,6 +35,7 @@
 #include "mods.h"
 #include "pe_loader.h"
 #include "../shims/d3d12_trace.h"
+#include "diag_log.h"
 #include "../shims/file_system.h"
 #include "../shims/process_shim.h"
 #include "../shims/shims.h"
@@ -146,7 +148,74 @@ void install_title_heap_placement(const rt::Module& module) {
 #endif
 }
 
+// DEBUG, uncommitted: LEONIDA_STACKS=60,120,180 prints every thread's unwound stack at those seconds after launch (as
+// VIctory's VICTORY_STACKS does). Each thread is unwound while suspended (RtlVirtualUnwind over the registered .pdata
+// tables) into fixed arrays; nothing is printed until it is resumed.
+#include <tlhelp32.h>
+static DWORD WINAPI debug_stacks(void* list) {
+    static DWORD ids[1024];
+    static std::uint64_t frames[1024][32];
+    static int depth[1024];
+    std::string spec = static_cast<const char*>(list);
+    const ULONGLONG start = GetTickCount64();
+    for (std::size_t at = 0; at < spec.size();) {
+        const std::size_t comma = spec.find(',', at);
+        const ULONGLONG when = std::strtoull(spec.substr(at, comma - at).c_str(), nullptr, 10) * 1000;
+        at = comma == std::string::npos ? spec.size() : comma + 1;
+        const ULONGLONG now = GetTickCount64() - start;
+        if (when > now) Sleep(DWORD(when - now));
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) continue;
+        THREADENTRY32 te{sizeof(te)};
+        const DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+        int n = 0;
+        for (BOOL ok = Thread32First(snap, &te); ok && n < 1024; ok = Thread32Next(snap, &te))
+            if (te.th32OwnerProcessID == pid && te.th32ThreadID != self) ids[n++] = te.th32ThreadID;
+        CloseHandle(snap);
+        for (int i = 0; i < n; ++i) {
+            depth[i] = 0;
+            HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, ids[i]);
+            if (!t) continue;
+            if (SuspendThread(t) != DWORD(-1)) {
+                CONTEXT c{};
+                c.ContextFlags = CONTEXT_FULL;
+                if (GetThreadContext(t, &c)) {
+                    for (int f = 0; f < 32 && c.Rip; ++f) {
+                        frames[i][depth[i]++] = c.Rip;
+                        DWORD64 image = 0;
+                        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &image, nullptr);
+                        if (!fn) {  // a leaf: the return address is at RSP
+                            c.Rip = *reinterpret_cast<const DWORD64*>(c.Rsp);
+                            c.Rsp += 8;
+                            continue;
+                        }
+                        void* handler_data = nullptr;
+                        DWORD64 establisher = 0;
+                        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, fn, &c, &handler_data, &establisher, nullptr);
+                    }
+                }
+                ResumeThread(t);
+            }
+            CloseHandle(t);
+        }
+        std::fprintf(stderr, "[rt] STACKS at %llus: %d threads\n", (unsigned long long)((GetTickCount64() - start) / 1000), n);
+        for (int i = 0; i < n; ++i) {
+            std::fprintf(stderr, "[rt] STACK tid %lu:", ids[i]);
+            for (int f = 0; f < depth[i]; ++f) {
+                const std::uint64_t r = frames[i][f];
+                if (r >= 0x140000000ull && r < 0x14b06d000ull) std::fprintf(stderr, " game+%llx", (unsigned long long)(r - 0x140000000ull));
+                else if (r >= 0x10000000000ull && r < 0x10100000000ull) std::fprintf(stderr, " rt+%llx", (unsigned long long)(r - 0x10000000000ull));
+                else std::fprintf(stderr, " %llx", (unsigned long long)r);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (const char* stacks = std::getenv("LEONIDA_STACKS"))
+        CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(stacks), 0, nullptr));
     std::filesystem::path image, game_dir, overlay_dir, mods_dir;
     uint32_t archetype_lookup_rva = 0;  // --archetype-lookup RVA[,ARG]: the game's archetype lookup by hash
     int archetype_lookup_arg = 0;
@@ -346,6 +415,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::printf("running %s\n", main_module.name.c_str());
         std::fflush(stdout);
+        leonida::diag::install_bink_hooks(main_module.base);
         const int code = rt::process::run_entry(main_module.base + main_module.entry_rva);
         std::fflush(stdout);
         std::printf("game exited with code %d\n", code);

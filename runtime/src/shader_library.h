@@ -25,6 +25,10 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <unordered_map>
+#include <memory>
+#include <mutex>
+#include <cstdio>
 
 namespace leonida {
 
@@ -803,15 +807,51 @@ public:
         return all;
     }
 
-    // The module's words, or empty when <dir>/<name>.spv is missing or not SPIR-V.
+    // The module's words, or empty when <dir>/<name>.spv is missing or not SPIR-V. Read in one piece (an ifstream
+    // read here went through MSVC's per-character _Fgetc, and pipelines created on the title's job workers waited
+    // minutes on multi-megabyte modules), and kept: derived and per-format pipelines reuse the same modules.
     std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const {
+        {
+            std::lock_guard lock(cache_mutex_);
+            if (const auto it = cache_.find(entry.name); it != cache_.end()) return *it->second;
+        }
         auto path = dir_;
         path += "/" + entry.name + ".spv";
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
-        return read_spirv_words(file, file.tellg());
+        std::vector<std::uint32_t> words;
+        if (std::FILE* f = open_binary(path)) {
+            if (std::fseek(f, 0, SEEK_END) == 0) {
+                const long size = std::ftell(f);
+                if (size >= 20 && size % 4 == 0 && std::fseek(f, 0, SEEK_SET) == 0) {
+                    words.resize(std::size_t(size) / 4);
+                    if (std::fread(words.data(), 4, words.size(), f) != words.size() || words[0] != 0x07230203)
+                        words.clear();
+                }
+            }
+            std::fclose(f);
+        }
+        if (words.empty()) return words;
+        std::lock_guard lock(cache_mutex_);
+        const std::size_t bytes = words.size() * 4;
+        if (cache_bytes_ + bytes <= kCacheLimit) {
+            cache_bytes_ += bytes;
+            cache_.emplace(entry.name, std::make_shared<const std::vector<std::uint32_t>>(words));
+        }
+        return words;
     }
 
 private:
+    static std::FILE* open_binary(const std::filesystem::path& path) {
+#ifdef _WIN32
+        return _wfopen(path.c_str(), L"rb");
+#else
+        return std::fopen(path.c_str(), "rb");
+#endif
+    }
+    static constexpr std::size_t kCacheLimit = 512u << 20;
+    mutable std::mutex cache_mutex_;
+    mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<std::uint32_t>>> cache_;
+    mutable std::size_t cache_bytes_ = 0;
+
     // A non-negative integer field, or 0 when it is missing, not a number or out of range.
     static std::uint32_t u32(const Json* value) {
         if (!value || value->kind != Json::Kind::number) return 0;

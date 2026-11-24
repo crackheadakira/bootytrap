@@ -11,6 +11,7 @@
 // import xgameruntime.dll. Its 161 runtime thunks are linked into the image and reach the classes through
 // QueryApiImpl, as libHttpClient.GDK.dll's do, so "xgameruntime.dll" below is the only module name needed. The name
 // occurs in the image as a UTF-16 string, which would be a run-time load.
+#include "../src/diag_log.h"
 #include <windows.h>
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -625,7 +627,10 @@ HRESULT WINAPI QueryApiImpl(const GUID* class_id, REFIID interface_id, void** ou
     if (out) *out = nullptr;
     if (class_id && out) {
         HRESULT hr = S_OK;
-        if (query_served(*class_id, interface_id, out, &hr)) return hr;
+        if (query_served(*class_id, interface_id, out, &hr)) {
+            if (SUCCEEDED(hr) && *out) *out = leonida::diag::wrap_api(*class_id, *out);
+            return hr;
+        }
     }
     char cls[40], iid[40];
     print_guid(cls, class_id);
@@ -997,7 +1002,12 @@ constexpr GUID kPackageClass = {0xaf406016, 0xe850, 0x4aa8, {0xa8, 0x8d, 0x2f, 0
 constexpr GUID kPackage1 = {0x3720de07, 0xe8e4, 0x44a3, {0xad, 0x32, 0xb3, 0x59, 0xe8, 0xad, 0xbe, 0x55}};
 constexpr GUID kPackage2 = {0xf92d8712, 0x2b27, 0x4d8a, {0xbf, 0x01, 0x11, 0xa6, 0xf8, 0xe3, 0xeb, 0x42}};
 constexpr GUID kPackage3 = {0xe2a4734b, 0x2f4a, 0x456d, {0xaa, 0x8f, 0xd0, 0x65, 0xe0, 0x4f, 0xb2, 0x09}};
-const GUID* const kPackageIids[] = {&kPackage1, &kPackage2, &kPackage3, nullptr};
+// The interface Grand Theft Auto VI asks QueryApiImpl for (measured with VIctory, github.com/Marvisak/VIctory,
+// victory-hle xpackage.rs): the IXPackageImpl3 slot layout below under a newer id. Refused, every XPackage call of the
+// title failed, and its content manager never mounted the packs under G:\pack (the boot stopped after reading
+// core_licenses' metadata).
+constexpr GUID kPackage4 = {0x0b9d556e, 0xab70, 0x43f4, {0xba, 0xa0, 0x99, 0x99, 0xac, 0x4c, 0xb0, 0x40}};
+const GUID* const kPackageIids[] = {&kPackage1, &kPackage2, &kPackage3, &kPackage4, nullptr};
 
 template <int Slot> HRESULT STDMETHODCALLTYPE package_not_implemented(void*) {
     static std::atomic<bool> s_logged{false};
@@ -1099,19 +1109,143 @@ bool STDMETHODCALLTYPE pkg_unregister_installed(void*, XTaskQueueRegistrationTok
 bool STDMETHODCALLTYPE pkg_uninstall_package(void*, const char*) { return false; }
 
 #define PN(n) reinterpret_cast<const void*>(&package_not_implemented<n>)
+// The installation is complete and alone (as VIctory answers): installation monitors watch the finished install
+// through one fixed handle, every chunk is ready, installing completes at once, nothing is to download, mounting
+// another package finds none, and enumerating content packages lists nothing.
+constexpr HRESULT kNoPackage = HRESULT(0x89245208);  // "could not resolve an identifier for the package"
+unsigned char g_package_monitor, g_package_install_identity, g_package_mount_identity;
+std::atomic<uint64_t> g_package_tokens{1};
+
+void package_note(const char* what) {
+    static std::mutex mutex;
+    static std::set<std::string> seen;
+    std::lock_guard lock(mutex);
+    if (seen.insert(what).second) std::fprintf(stderr, "[rt] xgameruntime: XPackage %s (first call)\n", what);
+}
+
+bool package_is_ours(const char* id) {
+    char ours[64] = {};
+    return id && SUCCEEDED(XPackageGetCurrentProcessPackageIdentifier(sizeof(ours), ours)) && std::strcmp(id, ours) == 0;
+}
+
+// 5: XPackageCreateInstallationMonitor(id, selectorCount, selectors, minimumUpdateIntervalMs, queue, monitor*)
+HRESULT STDMETHODCALLTYPE pkg_create_monitor(void*, const char* id, uint32_t, const void*, uint32_t, void*, void** out) {
+    package_note("CreateInstallationMonitor");
+    if (!out) return E_POINTER;
+    if (!package_is_ours(id)) return kNoPackage;
+    *out = &g_package_monitor;
+    return S_OK;
+}
+// 6: XPackageCloseInstallationMonitorHandle(monitor)
+void STDMETHODCALLTYPE pkg_close_monitor(void*, void*) {}
+// 9: XPackageRegisterInstallationProgressChanged(monitor, context, callback, token*): progress never changes.
+HRESULT STDMETHODCALLTYPE pkg_register_progress(void*, void*, void*, void*, uint64_t* token) {
+    package_note("RegisterInstallationProgressChanged");
+    if (!token) return E_POINTER;
+    *token = g_package_tokens.fetch_add(1);
+    return S_OK;
+}
+// 12: XPackageFindChunkAvailability(id, selectorCount, selectors, availability*): 0 is "ready".
+HRESULT STDMETHODCALLTYPE pkg_find_availability(void*, const char* id, uint32_t, const void*, uint32_t* out) {
+    package_note("FindChunkAvailability");
+    if (!out) return E_POINTER;
+    if (!package_is_ours(id)) return kNoPackage;
+    *out = 0;
+    return S_OK;
+}
+// 14: XPackageChangeChunkInstallOrder(id, selectorCount, selectors)
+HRESULT STDMETHODCALLTYPE pkg_change_order(void*, const char* id, uint32_t, const void*) {
+    package_note("ChangeChunkInstallOrder");
+    return package_is_ours(id) ? S_OK : kNoPackage;
+}
+// 16/17: XPackageInstallChunksAsync(id, count, selectors, interval, suppressConfirmation, async) and its result, a
+// monitor: everything is installed, so it completes at once.
+HRESULT CALLBACK package_install_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    switch (op) {
+    case XAsyncOp::Begin: return XAsyncSchedule(data->async, 0);
+    case XAsyncOp::DoWork: {
+        const bool ours = data->context != nullptr;
+        XAsyncComplete(data->async, ours ? S_OK : kNoPackage, ours ? sizeof(void*) : 0);
+        return S_OK;
+    }
+    case XAsyncOp::GetResult:
+        if (data->bufferSize < sizeof(void*) || !data->buffer) return E_INVALIDARG;
+        *static_cast<void**>(data->buffer) = &g_package_monitor;
+        return S_OK;
+    default: return S_OK;
+    }
+}
+HRESULT STDMETHODCALLTYPE pkg_install_async(void*, const char* id, uint32_t, const void*, uint32_t, bool,
+                                            XAsyncBlock* async) {
+    package_note("InstallChunksAsync");
+    if (!async) return E_POINTER;
+    return XAsyncBegin(async, package_is_ours(id) ? &g_package_monitor : nullptr, &g_package_install_identity,
+                       "XPackageInstallChunksAsync", package_install_provider);
+}
+HRESULT STDMETHODCALLTYPE pkg_install_result(void*, XAsyncBlock* async, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    return XAsyncGetResult(async, &g_package_install_identity, sizeof(*out), out, nullptr);
+}
+// 18: XPackageEstimateDownloadSize(id, count, selectors, downloadSize*, shouldPresentUserConfirmation*)
+HRESULT STDMETHODCALLTYPE pkg_estimate(void*, const char* id, uint32_t, const void*, uint64_t* bytes, bool* confirm) {
+    package_note("EstimateDownloadSize");
+    if (!package_is_ours(id)) return kNoPackage;
+    if (confirm) *confirm = false;
+    if (!bytes) return E_POINTER;
+    *bytes = 0;
+    return S_OK;
+}
+// 19: XPackageUninstallChunks(id, count, selectors): accepted, nothing is removed (the folder is the user's).
+HRESULT STDMETHODCALLTYPE pkg_uninstall_chunks(void*, const char* id, uint32_t, const void*) {
+    package_note("UninstallChunks");
+    return package_is_ours(id) ? S_OK : kNoPackage;
+}
+// 37/38: XPackageMountWithUiAsync(id, async) and its result: no other package is installed.
+HRESULT CALLBACK package_mount_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    if (op == XAsyncOp::Begin) return XAsyncSchedule(data->async, 0);
+    if (op == XAsyncOp::DoWork) XAsyncComplete(data->async, kNoPackage, 0);
+    return S_OK;
+}
+HRESULT STDMETHODCALLTYPE pkg_mount_async(void*, const char* id, XAsyncBlock* async) {
+    package_note("MountWithUiAsync");
+    std::fprintf(stderr, "[rt] xgameruntime: XPackageMountWithUiAsync(%s): not installed\n", id ? id : "(null)");
+    if (!async) return E_POINTER;
+    return XAsyncBegin(async, nullptr, &g_package_mount_identity, "XPackageMountWithUiAsync", package_mount_provider);
+}
+HRESULT STDMETHODCALLTYPE pkg_mount_result(void*, XAsyncBlock* async, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    return XAsyncGetResult(async, &g_package_mount_identity, sizeof(*out), out, nullptr);
+}
+// 39: XPackageEnumeratePackages(kind, scope, context, callback): no content package is installed, so the callback
+// never runs (the title enumerates kind 1, content).
+HRESULT STDMETHODCALLTYPE pkg_enumerate(void*, uint32_t kind, uint32_t, void*, void*) {
+    package_note("EnumeratePackages");
+    std::fprintf(stderr, "[rt] xgameruntime: XPackageEnumeratePackages kind %u: none\n", kind);
+    return S_OK;
+}
+
 const void* const kPackageVtable[] = {
     reinterpret_cast<const void*>(&object_query_interface), reinterpret_cast<const void*>(&object_add_ref),
     reinterpret_cast<const void*>(&object_release),
     reinterpret_cast<const void*>(&pkg_identifier),   // 3  XPackageGetCurrentProcessPackageIdentifier
     reinterpret_cast<const void*>(&pkg_is_packaged),  // 4  XPackageIsPackagedProcess
-    PN(5), PN(6),                                     // 5-6 installation monitor: create, close
+    reinterpret_cast<const void*>(&pkg_create_monitor),         // 5  XPackageCreateInstallationMonitor
+    reinterpret_cast<const void*>(&pkg_close_monitor),          // 6  XPackageCloseInstallationMonitorHandle
     reinterpret_cast<const void*>(&pkg_installation_progress),  // 7  XPackageGetInstallationProgress (void, writes)
     reinterpret_cast<const void*>(&pkg_update_monitor),         // 8  XPackageUpdateInstallationMonitor (bool)
-    PN(9),                                                      // 9  XPackageRegisterInstallationProgressChanged
+    reinterpret_cast<const void*>(&pkg_register_progress),      // 9  XPackageRegisterInstallationProgressChanged
     reinterpret_cast<const void*>(&pkg_unregister_progress),    // 10 ...UnregisterInstallationProgressChanged (bool)
     reinterpret_cast<const void*>(&pkg_user_locale),  // 11 XPackageGetUserLocale
-    PN(12), PN(13), PN(14), PN(15), PN(16), PN(17),   // 12-19 chunks: find / enumerate availability, change order,
-    PN(18), PN(19),                                   //       install (+ async, result), estimate size, uninstall
+    reinterpret_cast<const void*>(&pkg_find_availability),  // 12 XPackageFindChunkAvailability
+    PN(13),                                                  // 13 XPackageEnumerateChunkAvailability
+    reinterpret_cast<const void*>(&pkg_change_order),       // 14 XPackageChangeChunkInstallOrder
+    PN(15),                                                  // 15 XPackageInstallChunks
+    reinterpret_cast<const void*>(&pkg_install_async),      // 16 XPackageInstallChunksAsync
+    reinterpret_cast<const void*>(&pkg_install_result),     // 17 XPackageInstallChunksResult
+    reinterpret_cast<const void*>(&pkg_estimate),           // 18 XPackageEstimateDownloadSize
+    reinterpret_cast<const void*>(&pkg_uninstall_chunks),   // 19 XPackageUninstallChunks
     PN(20), PN(21),                                   // 20-21 _unknown_ (older enumerate / register installed)
     reinterpret_cast<const void*>(&pkg_unregister_installed),  // 22 XPackageUnregisterPackageInstalled (bool)
     reinterpret_cast<const void*>(&pkg_mount),            // 23 XPackageMount
@@ -1122,9 +1256,11 @@ const void* const kPackageVtable[] = {
                                                       // 30 GetWriteStats, 31 _unknown_
     PN(32), PN(33),                                   // 32 UninstallUWPInstance, 33 EnumerateFeatures
     reinterpret_cast<const void*>(&pkg_uninstall_package),     // 34 XPackageUninstallPackage (bool)
-    PN(35), PN(36), PN(37), PN(38),                   // IXPackageImpl2: EnumeratePackages, RegisterPackageInstalled,
-                                                      //   MountWithUiAsync, MountWithUiResult
-    PN(39), PN(40),                                   // IXPackageImpl3: EnumeratePackages, RegisterPackageInstalled
+    PN(35), PN(36),                                   // IXPackageImpl2: EnumeratePackages, RegisterPackageInstalled
+    reinterpret_cast<const void*>(&pkg_mount_async),   // 37 XPackageMountWithUiAsync
+    reinterpret_cast<const void*>(&pkg_mount_result),  // 38 XPackageMountWithUiResult
+    reinterpret_cast<const void*>(&pkg_enumerate),     // 39 XPackageEnumeratePackages (IXPackageImpl3)
+    PN(40),                                            // 40 XPackageRegisterPackageInstalled (IXPackageImpl3)
 };
 #undef PN
 static_assert(std::size(kPackageVtable) == 41, "IUnknown + IXPackageImpl's 32 + IXPackageImpl2's 4 + IXPackageImpl3's 2");
