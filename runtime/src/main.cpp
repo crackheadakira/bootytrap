@@ -28,6 +28,9 @@
 #include <initializer_list>
 #include <algorithm>
 #include <map>
+#include <atomic>
+#include <unordered_map>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -290,6 +293,328 @@ static void patch_code(std::uint8_t* base, std::uint32_t rva, std::initializer_l
     std::fprintf(stderr, "[rt] hang watchdog: %s disabled (LEONIDA_HANG_WATCHDOG=1 keeps it)\n", what);
 }
 
+// DEBUG, uncommitted: LEONIDA_WATCH_IMAGES=1 watches the title's CPU image objects (vtable at RVA 0x6631b10, made by
+// FUN_1445594f0 for the texture loader FUN_141335a20): a Release on an object that is no longer one (its first qword
+// is not the image vtable: destroyed, or on the allocator's free list) is logged with its stack and the stack of the
+// destructor that ended it. Tracks the double release behind the heap asserts at game+0x187fb / 0x538d738.
+namespace image_watch {
+constexpr std::uint32_t kVtableRva = 0x6631b10;
+using DtorFn = void* (*)(void*, int);
+using ReleaseFn = std::uint64_t (*)(void*);
+std::uintptr_t g_vtable = 0;
+DtorFn g_dtor = nullptr;
+ReleaseFn g_release = nullptr;
+std::mutex g_mutex;
+struct Death {
+    std::uint64_t frames[24];
+    int depth;
+    DWORD thread;
+};
+std::unordered_map<std::uintptr_t, Death> g_deaths;  // object -> who destroyed it last
+std::atomic<int> g_reports{0};
+
+void print_frames(const char* tag, const std::uint64_t* frames, int depth) {
+    std::fprintf(stderr, "[rt] image watch: %s:", tag);
+    for (int f = 0; f < depth; ++f) {
+        const std::uint64_t r = frames[f];
+        if (r >= 0x140000000ull && r < 0x14b06d000ull) std::fprintf(stderr, " game+%llx", (unsigned long long)(r - 0x140000000ull));
+        else if (r >= 0x10000000000ull && r < 0x10100000000ull) std::fprintf(stderr, " rt+%llx", (unsigned long long)(r - 0x10000000000ull));
+        else std::fprintf(stderr, " %llx", (unsigned long long)r);
+    }
+    std::fprintf(stderr, "\n");
+}
+
+void* dtor_hook(void* object, int flags) {
+    Death d{};
+    d.depth = RtlCaptureStackBackTrace(1, 24, reinterpret_cast<void**>(d.frames), nullptr);
+    d.thread = GetCurrentThreadId();
+    {
+        std::lock_guard lock(g_mutex);
+        g_deaths[reinterpret_cast<std::uintptr_t>(object)] = d;
+    }
+    return g_dtor(object, flags);
+}
+
+std::uint64_t release_hook(void* object) {
+    const std::uint64_t first = object ? *static_cast<const std::uint64_t*>(object) : 0;
+    const std::int32_t refs = object ? *reinterpret_cast<const std::int32_t*>(static_cast<const std::uint8_t*>(object) + 8) : 0;
+    if (object && (first != g_vtable || refs <= 0) && g_reports.fetch_add(1) < 16) {
+        std::uint64_t frames[24];
+        const int depth = RtlCaptureStackBackTrace(1, 24, reinterpret_cast<void**>(frames), nullptr);
+        std::fprintf(stderr, "[rt] image watch: Release of %p on thread %lu, which is no longer a live image: first "
+                     "qword 0x%llx (image vtable 0x%llx), refcount %d\n", object, GetCurrentThreadId(),
+                     (unsigned long long)first, (unsigned long long)g_vtable, refs);
+        print_frames("this release", frames, depth);
+        std::lock_guard lock(g_mutex);
+        if (const auto it = g_deaths.find(reinterpret_cast<std::uintptr_t>(object)); it != g_deaths.end()) {
+            std::fprintf(stderr, "[rt] image watch: destroyed before on thread %lu\n", it->second.thread);
+            print_frames("destroyed by", it->second.frames, it->second.depth);
+        }
+    }
+    return g_release(object);
+}
+
+void install(std::uint8_t* base) {
+    if (!base || !std::getenv("LEONIDA_WATCH_IMAGES")) return;
+    auto* vtable = reinterpret_cast<std::uint64_t*>(base + kVtableRva);
+    if (vtable[0] != reinterpret_cast<std::uintptr_t>(base) + 0x455a6b0 ||
+        vtable[2] != reinterpret_cast<std::uintptr_t>(base) + 0x183930) {
+        std::fprintf(stderr, "[rt] image watch: unexpected vtable at RVA 0x%x, not installed\n", kVtableRva);
+        return;
+    }
+    g_vtable = reinterpret_cast<std::uintptr_t>(vtable);
+    g_dtor = reinterpret_cast<DtorFn>(vtable[0]);
+    g_release = reinterpret_cast<ReleaseFn>(vtable[2]);
+    DWORD old = 0;
+    if (!VirtualProtect(vtable, 3 * sizeof(std::uint64_t), PAGE_READWRITE, &old)) return;
+    vtable[0] = reinterpret_cast<std::uintptr_t>(&dtor_hook);
+    vtable[2] = reinterpret_cast<std::uintptr_t>(&release_hook);
+    VirtualProtect(vtable, 3 * sizeof(std::uint64_t), old, &old);
+    std::fprintf(stderr, "[rt] image watch: installed on the image vtable at %p\n", static_cast<void*>(vtable));
+}
+}  // namespace image_watch
+
+// DEBUG, uncommitted: LEONIDA_WRITE_WATCH=<hex base>:<hex size> makes those pages read-only; each write to them is
+// single-stepped, and a write that leaves 0x3f8000003f800000 (two 1.0f) in its qword is logged with the instruction,
+// the address and the stack. Hunts the writer over the texture objects near 0x84139000 (crash at game+0x13360a3).
+namespace write_watch {
+std::uintptr_t g_begin = 0, g_end = 0;
+constexpr std::uint64_t kPattern = 0x3f8000003f800000ull;
+struct Pending {
+    std::uintptr_t page = 0, address = 0;
+    std::uint64_t rip = 0, before = 0;
+    std::uint64_t frames[20];
+    int depth = 0;
+};
+thread_local Pending t_pending;
+std::atomic<int> g_reports{0};
+std::atomic<std::uint64_t> g_writes{0};
+
+void protect_all() {
+    for (std::uintptr_t p = g_begin; p < g_end; p += 4096) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) continue;
+        if (mbi.Protect != PAGE_READWRITE) continue;
+        DWORD old = 0;
+        VirtualProtect(reinterpret_cast<void*>(p), 4096, PAGE_READONLY, &old);
+    }
+}
+
+LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
+    EXCEPTION_RECORD* r = info->ExceptionRecord;
+    CONTEXT* c = info->ContextRecord;
+    if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 && r->ExceptionInformation[0] == 1) {
+        const std::uintptr_t address = r->ExceptionInformation[1];
+        if (address < g_begin || address >= g_end) return EXCEPTION_CONTINUE_SEARCH;
+        Pending& p = t_pending;
+        p.page = address & ~std::uintptr_t(4095);
+        p.address = address;
+        p.rip = c->Rip;
+        p.depth = 0;
+        p.before = *reinterpret_cast<const std::uint64_t*>(address & ~std::uintptr_t(7));
+        DWORD old = 0;
+        VirtualProtect(reinterpret_cast<void*>(p.page), 4096, PAGE_READWRITE, &old);
+        c->EFlags |= 0x100;  // trap after the write
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && t_pending.page) {
+        Pending& p = t_pending;
+        ++g_writes;
+        const std::uint64_t value = *reinterpret_cast<const std::uint64_t*>(p.address & ~std::uintptr_t(7));
+        // Only a vtable pointer (into the image's read-only data, RVA 0x6000000 on) replaced by the pattern.
+        const bool was_vtable = p.before >= 0x146000000ull && p.before < 0x14b06d000ull;
+        if (value == kPattern && was_vtable && g_reports.fetch_add(1) < 24) {
+            std::uint64_t frames[24];
+            CONTEXT copy = *c;
+            int depth = 0;
+            frames[depth++] = p.rip;
+            for (int f = 1; f < 24 && copy.Rip; ++f) {
+                DWORD64 image = 0;
+                PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(copy.Rip, &image, nullptr);
+                if (!fn) {
+                    copy.Rip = *reinterpret_cast<const DWORD64*>(copy.Rsp);
+                    copy.Rsp += 8;
+                } else {
+                    void* handler_data = nullptr;
+                    DWORD64 establisher = 0;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, copy.Rip, fn, &copy, &handler_data, &establisher, nullptr);
+                }
+                if (f > 1 || copy.Rip != p.rip) frames[depth++] = copy.Rip;
+            }
+            std::fprintf(stderr, "[rt] write watch: vtable 0x%llx overwritten with 0x%llx at %p by thread %lu:",
+                         (unsigned long long)p.before, (unsigned long long)value, reinterpret_cast<void*>(p.address),
+                         GetCurrentThreadId());
+            for (int f = 0; f < depth; ++f) {
+                const std::uint64_t a = frames[f];
+                if (a >= 0x140000000ull && a < 0x14b06d000ull) std::fprintf(stderr, " game+%llx", (unsigned long long)(a - 0x140000000ull));
+                else if (a >= 0x10000000000ull && a < 0x10100000000ull) std::fprintf(stderr, " rt+%llx", (unsigned long long)(a - 0x10000000000ull));
+                else std::fprintf(stderr, " %llx", (unsigned long long)a);
+            }
+            std::fprintf(stderr, "\n");
+        }
+        DWORD old = 0;
+        VirtualProtect(reinterpret_cast<void*>(p.page), 4096, PAGE_READONLY, &old);
+        p.page = 0;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+DWORD WINAPI keeper(void*) {
+    for (;;) {
+        protect_all();
+        Sleep(50);
+    }
+}
+
+void install() {
+    const char* spec = std::getenv("LEONIDA_WRITE_WATCH");
+    if (!spec) return;
+    char* colon = nullptr;
+    g_begin = std::strtoull(spec, &colon, 16) & ~std::uintptr_t(4095);
+    g_end = g_begin + ((colon && *colon == ':') ? std::strtoull(colon + 1, nullptr, 16) : 0x10000);
+    AddVectoredExceptionHandler(1, &handler);
+    CloseHandle(CreateThread(nullptr, 0, keeper, nullptr, 0, nullptr));
+    std::fprintf(stderr, "[rt] write watch: %p..%p read-only, writes of 0x%llx logged\n",
+                 reinterpret_cast<void*>(g_begin), reinterpret_cast<void*>(g_end), (unsigned long long)kPattern);
+}
+}  // namespace write_watch
+
+// DEBUG, uncommitted: LEONIDA_WATCH_GEN=1 logs each call of the title's procedural texture generator FUN_14550e2d0
+// (vtable entry at RVA 0x66314f0), which writes rows of width * 16 bytes (RGBA32F) into mip 0 of the image the loader
+// FUN_141335a20 allocated: its own size and mode next to the destination's description, to see what overflows.
+namespace gen_watch {
+constexpr std::uint32_t kSlotRva = 0x66314f0;
+using GenFn = std::uint64_t (*)(void*, void*, void*, void*);
+GenFn g_gen = nullptr;
+std::atomic<int> g_logged{0};
+
+std::uint64_t gen_hook(void* source, void* desc, void* a3, void* a4) {
+    if (g_logged.fetch_add(1) < 64) {
+        const auto* s = static_cast<const std::uint8_t*>(source);
+        const auto* d = static_cast<const std::uint8_t*>(desc);
+        std::uint32_t width = 0, height = 0, extra = 0, format = 0;
+        std::uint64_t mode_ptr = 0;
+        std::memcpy(&mode_ptr, s + 0x30, 8);
+        std::memcpy(&width, s + 0x38, 4);
+        std::memcpy(&height, s + 0x3c, 4);
+        std::memcpy(&extra, s + 0x40, 4);
+        std::memcpy(&format, d, 4);
+        std::uint16_t mips = 0;
+        std::memcpy(&mips, d + 10, 2);
+        std::uint64_t entries = 0;
+        std::memcpy(&entries, d + 0x10, 8);
+        std::uint32_t mw = 0, mh = 0;
+        std::uint64_t pitch = 0, size = 0, data = 0;
+        if (entries) {
+            const auto* e = reinterpret_cast<const std::uint8_t*>(entries);
+            std::memcpy(&mw, e, 4);
+            std::memcpy(&mh, e + 4, 4);
+            std::memcpy(&pitch, e + 8, 8);
+            std::memcpy(&size, e + 0x10, 8);
+            std::memcpy(&data, e + 0x18, 8);
+        }
+        std::fprintf(stderr, "[rt] gen watch: source %p %ux%u mode %p extra %u -> desc format 0x%x mips %u mip0 %ux%u "
+                     "pitch %llu size %llu data 0x%llx; rows*width*16 = %llu%s\n", source, width, height,
+                     reinterpret_cast<void*>(mode_ptr), extra, format, mips, mw, mh, (unsigned long long)pitch,
+                     (unsigned long long)size, (unsigned long long)data,
+                     (unsigned long long)height * width * 16,
+                     std::uint64_t(height) * width * 16 > size ? "  <- MORE THAN THE BUFFER" : "");
+    }
+    return g_gen(source, desc, a3, a4);
+}
+
+void install(std::uint8_t* base) {
+    if (!base || !std::getenv("LEONIDA_WATCH_GEN")) return;
+    auto* slot = reinterpret_cast<std::uint64_t*>(base + kSlotRva);
+    if (*slot != reinterpret_cast<std::uintptr_t>(base) + 0x550e2d0) {
+        std::fprintf(stderr, "[rt] gen watch: unexpected entry at RVA 0x%x, not installed\n", kSlotRva);
+        return;
+    }
+    g_gen = reinterpret_cast<GenFn>(*slot);
+    DWORD old = 0;
+    if (!VirtualProtect(slot, 8, PAGE_READWRITE, &old)) return;
+    *slot = reinterpret_cast<std::uintptr_t>(&gen_hook);
+    VirtualProtect(slot, 8, old, &old);
+    std::fprintf(stderr, "[rt] gen watch: installed\n");
+}
+}  // namespace gen_watch
+
+// DEBUG, uncommitted: LEONIDA_WATCH_LOADER=1 redirects the direct call of the texture loader FUN_141335a20 at RVA
+// 0x18641f through a logging hook: the texture object, the object at +0x58 whose vtable[1] gives the format the
+// loader allocates its image with (game format 0x0a has no size: the generator then overflows), and that vtable.
+namespace loader_watch {
+using LoaderFn = std::uint64_t (*)(void*);
+LoaderFn g_loader = nullptr;
+std::atomic<int> g_logged{0};
+
+const char* where(std::uint64_t a) {
+    if (a >= 0x140000000ull && a < 0x14b06d000ull) return "game";
+    if (a >= 0x10000000000ull && a < 0x10100000000ull) return "runtime";
+    return "other";
+}
+
+std::uint64_t loader_hook(void* texture) {
+    if (texture && g_logged.fetch_add(1) < 48) {
+        const auto* t = static_cast<const std::uint64_t*>(texture);
+        const std::uint64_t vt = t[0], sub = t[0x58 / 8];
+        std::uint64_t sub_vt = 0, slot1 = 0, words[4] = {};
+        if (sub) {
+            const auto* o = reinterpret_cast<const std::uint64_t*>(sub);
+            sub_vt = o[0];
+            std::memcpy(words, o, sizeof(words));
+            if (sub_vt) slot1 = reinterpret_cast<const std::uint64_t*>(sub_vt)[1];
+        }
+        // The texture manager the loader asks (+0x28 -> +0x10): its vtable and the slots +0xb0 / +0xb8 it calls.
+        std::uint64_t mgr = 0, mgr_vt = 0, b0 = 0, b8 = 0, field10 = t[0x50 / 8];
+        if (t[0x28 / 8]) mgr = reinterpret_cast<const std::uint64_t*>(t[0x28 / 8])[0x10 / 8];
+        if (mgr) {
+            mgr_vt = reinterpret_cast<const std::uint64_t*>(mgr)[0];
+            b0 = reinterpret_cast<const std::uint64_t*>(mgr_vt)[0xb0 / 8];
+            b8 = reinterpret_cast<const std::uint64_t*>(mgr_vt)[0xb8 / 8];
+        }
+        std::fprintf(stderr, "[rt] loader watch: manager %p vtable 0x%llx, +0xb0 0x%llx, +0xb8 0x%llx; texture +0x50 "
+                     "0x%llx, +0x58 format word 0x%llx\n", reinterpret_cast<void*>(mgr), (unsigned long long)mgr_vt,
+                     (unsigned long long)b0, (unsigned long long)b8, (unsigned long long)field10,
+                     (unsigned long long)words[1]);
+        std::fprintf(stderr, "[rt] loader watch: texture %p vtable 0x%llx (%s); +0x58 %p vtable 0x%llx (%s), vtable[1] "
+                     "0x%llx (%s); +0x58 words %llx %llx %llx %llx\n", texture, (unsigned long long)vt, where(vt),
+                     reinterpret_cast<void*>(sub), (unsigned long long)sub_vt, where(sub_vt), (unsigned long long)slot1,
+                     where(slot1), (unsigned long long)words[0], (unsigned long long)words[1],
+                     (unsigned long long)words[2], (unsigned long long)words[3]);
+    }
+    return g_loader(texture);
+}
+
+void install(std::uint8_t* base) {
+    if (!base || !std::getenv("LEONIDA_WATCH_LOADER")) return;
+    std::uint8_t* call = base + 0x18641f;
+    std::int32_t rel = 0;
+    std::memcpy(&rel, call + 1, 4);
+    if (call[0] != 0xe8 || call + 5 + rel != base + 0x1335a20) {
+        std::fprintf(stderr, "[rt] loader watch: unexpected call at RVA 0x18641f, not installed\n");
+        return;
+    }
+    g_loader = reinterpret_cast<LoaderFn>(base + 0x1335a20);
+    std::uint8_t* thunk = leonida::hooks::alloc_near(call, 16);
+    if (!thunk) return;
+    const std::uint64_t target = reinterpret_cast<std::uintptr_t>(&loader_hook);
+    thunk[0] = 0x48;
+    thunk[1] = 0xb8;  // mov rax, imm64
+    std::memcpy(thunk + 2, &target, 8);
+    thunk[10] = 0xff;
+    thunk[11] = 0xe0;  // jmp rax
+    FlushInstructionCache(GetCurrentProcess(), thunk, 12);
+    const std::int32_t to_thunk = std::int32_t(thunk - (call + 5));
+    DWORD old = 0;
+    if (!VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    std::memcpy(call + 1, &to_thunk, 4);
+    VirtualProtect(call, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), call, 5);
+    std::fprintf(stderr, "[rt] loader watch: installed\n");
+}
+}  // namespace loader_watch
+
 static void disable_hang_watchdog(std::uint8_t* base) {
     if (!base || std::getenv("LEONIDA_HANG_WATCHDOG")) return;
     patch_code(base, 0x2215bd6, {0x74, 0x06}, {0xEB}, "thread time limit");
@@ -503,6 +828,10 @@ int wmain(int argc, wchar_t** argv) {
         std::fflush(stdout);
         leonida::diag::install_bink_hooks(main_module.base);
         disable_hang_watchdog(main_module.base);
+        image_watch::install(main_module.base);
+        write_watch::install();
+        gen_watch::install(main_module.base);
+        loader_watch::install(main_module.base);
         const int code = rt::process::run_entry(main_module.base + main_module.entry_rva);
         std::fflush(stdout);
         std::printf("game exited with code %d\n", code);

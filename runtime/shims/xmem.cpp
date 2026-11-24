@@ -940,8 +940,47 @@ bool map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
     return true;
 }
 
+// DEBUG, uncommitted: how many requested pages change anything (logged every 2 s while the title maps pages).
+struct MapStats {
+    uint64_t calls = 0, pages = 0, unchanged = 0, ns = 0;
+    ULONGLONG last_report = 0;
+};
+MapStats g_map_stats;
+
 // Maps (or, where pages[i] is 0, unmaps) each pages[i] at vas[i], grouping consecutive addresses into runs.
 bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t count) {
+    {
+        MapStats& m = g_map_stats;
+        ++m.calls;
+        m.pages += count;
+        for (size_t i = 0; i < count; ++i) {
+            const auto v = s.views.find(vas[i]);
+            const ULONG_PTR want = pages ? pages[i] : 0;
+            if (want ? (v != s.views.end() && v->second == want) : v == s.views.end()) ++m.unchanged;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now - m.last_report >= 2000) {
+            m.last_report = now;
+            std::fprintf(stderr, "[rt] xmem map stats: %llu calls, %llu pages, %llu unchanged (%.0f%%), %.0f ms in all; "
+                         "%zu views\n",
+                         (unsigned long long)m.calls, (unsigned long long)m.pages, (unsigned long long)m.unchanged,
+                         m.pages ? 100.0 * double(m.unchanged) / double(m.pages) : 0.0, double(m.ns) / 1e6,
+                         s.runs.size());
+        }
+    }
+    LARGE_INTEGER t0, t1, freq;
+    QueryPerformanceCounter(&t0);
+    struct Done {
+        LARGE_INTEGER& t0;
+        ~Done() {
+            LARGE_INTEGER t1, f;
+            QueryPerformanceCounter(&t1);
+            QueryPerformanceFrequency(&f);
+            g_map_stats.ns += uint64_t(double(t1.QuadPart - t0.QuadPart) * 1e9 / double(f.QuadPart));
+        }
+    } done_timer{t0};
+    (void)t1;
+    (void)freq;
     for (size_t i = 0; i < count;) {
         size_t j = i + 1;
         const bool unmap = !pages || pages[i] == 0;
