@@ -3476,6 +3476,9 @@ struct TitleTexture {
     // The title's writes to its bytes (src/write_tracker.h): a texture is filled again only when one of its pages was
     // written since the last fill.
     std::shared_ptr<leonida::write_tracker::Cursor> written;
+    // Its bytes were all mapped once and it was filled. The title makes views of textures whose pages it maps later
+    // (XMem), so until then the texture waits, unfilled, and refresh_title_textures looks again at each submit.
+    bool ready = false;
 };
 std::mutex g_title_textures_mutex;
 std::vector<TitleTexture> g_title_textures;
@@ -3486,11 +3489,56 @@ bool title_texture_written(TitleTexture& t) {
     return leonida::write_tracker::sync(*t.written, t.va, t.va + t.size, [](std::uintptr_t, std::uintptr_t) {});
 }
 
+void upload_title_texture(const TitleTexture& t);
+
+std::atomic<MappedQuery> g_mapped_query{nullptr};
+
+// Unmapped runs one refresh pass found (VirtualQuery's region for an uncommitted address): later textures in them are
+// not asked about again in that pass.
+using Holes = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+// Every page of [va, va + size) is committed: the range may span several XMem views. XMem's records answer for its
+// regions; VirtualQuery only for other memory, as it walks a whole unmapped reservation in Wine (run fps3: 65k calls
+// a minute from the waiting textures took the menus from 30 to 5 fps).
+bool title_range_mapped(std::uint64_t va, std::uint64_t size, Holes* holes = nullptr) {
+    if (const MappedQuery query = g_mapped_query.load(std::memory_order_acquire)) {
+        const int mapped = query(va, size);
+        if (mapped >= 0) return mapped == 1;
+    }
+    for (std::uint64_t at = va; at < va + size;) {
+        if (holes)
+            for (const auto& [begin, end] : *holes)
+                if (at >= begin && at < end) return false;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return false;
+        const auto base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
+        const std::uint64_t next = base + mbi.RegionSize;
+        if (next <= at) return false;
+        if (mbi.State != MEM_COMMIT) {
+            if (holes) holes->emplace_back(base, next);
+            return false;
+        }
+        at = next;
+    }
+    return true;
+}
+
+// Guards the texture's bytes and fills it once they are all mapped; false while they are not.
+bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr) {
+    namespace wt = leonida::write_tracker;
+    if (t.ready) return true;
+    if (!title_range_mapped(t.va, t.size, holes)) return false;
+    t.written = std::make_shared<wt::Cursor>(wt::cursor(wt::track(t.va, t.size)));
+    title_texture_written(t);  // guarded before the first fill, so a write during it is seen
+    t.ready = true;
+    upload_title_texture(t);
+    return true;
+}
+
 TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D12_RESOURCE_DESC& desc,
                                 ID3D12Resource* resource) {
-    namespace wt = leonida::write_tracker;
-    TitleTexture t{va, size, desc, resource, std::make_shared<wt::Cursor>(wt::cursor(wt::track(va, size)))};
-    title_texture_written(t);  // guarded before the first fill, so a write during it is seen
+    TitleTexture t{va, size, desc, resource, nullptr};
+    make_title_texture_ready(t);
     return t;
 }
 
@@ -3511,8 +3559,18 @@ void upload_title_texture(const TitleTexture& t) {
 // Called before every ExecuteCommandLists: textures whose bytes the title wrote are filled again.
 void refresh_title_textures() {
     std::lock_guard lock(g_title_textures_mutex);
+    // Textures still waiting for their pages are looked at every 250 ms, not at every submit.
+    static ULONGLONG polled = 0;
+    const ULONGLONG now = GetTickCount64();
+    const bool poll = now - polled >= 250;
+    if (poll) polled = now;
+    Holes holes;
     for (TitleTexture& t : g_title_textures) {
-        if (title_texture_written(t)) upload_title_texture(t);
+        if (!t.ready) {
+            if (poll) make_title_texture_ready(t, &holes);
+        } else if (title_texture_written(t)) {
+            upload_title_texture(t);
+        }
     }
 }
 
@@ -3523,18 +3581,14 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
     std::uint64_t offset = 0, size = 0;
     std::uint32_t row = 0, slice = 0;
     if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
-        va + size > reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize)
-        return;
     resource->AddRef();
     TitleTexture t = make_title_texture(va, size, desc, resource);
-    upload_title_texture(t);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
-        std::fprintf(stderr, "[rt] d3d12_xs: slot 133 texture at 0x%llx: %llux%u format %u mips %u, filled from the title\n",
+        std::fprintf(stderr, "[rt] d3d12_xs: slot 133 texture at 0x%llx: %llux%u format %u mips %u, %s\n",
                      static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
-                     static_cast<unsigned>(desc.Format), desc.MipLevels);
+                     static_cast<unsigned>(desc.Format), desc.MipLevels,
+                     t.ready ? "filled from the title" : "filled once its pages are mapped");
     std::lock_guard lock(g_title_textures_mutex);
     g_title_textures.push_back(t);
 }
@@ -3552,6 +3606,31 @@ void list_probe::diag_queue_title_textures() {
     }
 }
 
+// Textures the GPU writes that have a console address (slot 127's committed targets, slot 133's placed ones): a view
+// the title makes at that address (slot 70) is a view of the texture itself, as on the console, where both are the
+// same memory. A texture filled from the title's bytes would be overwritten by the CPU's view of that memory (run
+// fps8: bloom targets re-uploaded every frame, 1.4 GiB per 2 s, 2 fps menus). Held; a later texture at the same
+// address replaces it.
+std::mutex g_gpu_textures_mutex;
+std::unordered_map<std::uint64_t, ID3D12Resource*> g_gpu_textures;
+
+void register_gpu_texture(std::uint64_t va, ID3D12Resource* resource) {
+    if (!va || !resource) return;
+    resource->AddRef();
+    std::lock_guard lock(g_gpu_textures_mutex);
+    ID3D12Resource*& slot = g_gpu_textures[va];
+    if (slot) slot->Release();
+    slot = resource;
+}
+
+ID3D12Resource* gpu_texture_at(std::uint64_t va, const D3D12_RESOURCE_DESC& desc) {
+    std::lock_guard lock(g_gpu_textures_mutex);
+    const auto it = g_gpu_textures.find(va);
+    if (it == g_gpu_textures.end()) return nullptr;
+    const D3D12_RESOURCE_DESC have = it->second->GetDesc();
+    return have.Width == desc.Width && have.Height == desc.Height ? it->second : nullptr;
+}
+
 bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title_desc,
                              const D3D12_SHADER_RESOURCE_VIEW_DESC& srv, std::uint64_t va, std::uint64_t handle) {
     D3D12_RESOURCE_DESC desc = title_desc;
@@ -3560,11 +3639,11 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
     desc.Flags = D3D12_RESOURCE_FLAGS(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     std::uint64_t offset = 0, size = 0;
     std::uint32_t row = 0, slice = 0;
+    if (ID3D12Resource* target = gpu_texture_at(va, desc)) {
+        self->real->CreateShaderResourceView(target, &srv, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
+        return true;
+    }
     if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
-        va + size > reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize)
-        return false;
     std::lock_guard lock(g_title_textures_mutex);
     ID3D12Resource* resource = nullptr;
     for (const TitleTexture& t : g_title_textures)
@@ -3586,7 +3665,13 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                          static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned long>(hr));
         if (FAILED(hr)) return false;
         TitleTexture t = make_title_texture(va, size, desc, resource);
-        upload_title_texture(t);
+        if (!t.ready) {
+            static std::atomic<int> waiting{0};
+            if (waiting.fetch_add(1, std::memory_order_relaxed) < 12)
+                std::fprintf(stderr, "[rt] d3d12_xs: slot 70 texture at 0x%llx (%llu bytes): pages not all mapped yet, "
+                             "filled once they are\n", static_cast<unsigned long long>(va),
+                             static_cast<unsigned long long>(size));
+        }
         g_title_textures.push_back(t);
     }
     self->real->CreateShaderResourceView(resource, &srv, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
@@ -3829,9 +3914,11 @@ HRESULT proxy_create_committed_resource3(DeviceProxy* self, const D3D12_HEAP_PRO
     // ASSUMPTION: attribute bits other than the id and 0x8000 are unknown and passed as 0.
     if (SUCCEEDED(hr)) {
         void* const block = account();
-        if (block && texture && *out)
+        if (block && texture && *out) {
             if (const TitleVaHandler set_va = g_title_va.load(std::memory_order_acquire))
                 set_va(static_cast<ID3D12Resource*>(*out), reinterpret_cast<std::uint64_t>(block));
+            register_gpu_texture(reinterpret_cast<std::uint64_t>(block), static_cast<ID3D12Resource*>(*out));
+        }
     }
     device10->Release();
     static std::atomic<unsigned> logged{0};
@@ -3934,9 +4021,12 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
     // movie frames, streamed textures and glyph atlases the title writes itself.
     constexpr std::uint32_t kGpuWritten = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (SUCCEEDED(hr) && *out && pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-        !(static_cast<std::uint32_t>(pc_desc.Flags) & kGpuWritten))
-        track_title_texture(reinterpret_cast<std::uint64_t>(va), pc_desc, static_cast<ID3D12Resource*>(*out));
+    if (SUCCEEDED(hr) && *out && pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (static_cast<std::uint32_t>(pc_desc.Flags) & kGpuWritten)
+            register_gpu_texture(reinterpret_cast<std::uint64_t>(va), static_cast<ID3D12Resource*>(*out));
+        else
+            track_title_texture(reinterpret_cast<std::uint64_t>(va), pc_desc, static_cast<ID3D12Resource*>(*out));
+    }
     // Slot 70 makes buffer views from addresses in this range (proxy_buffer_view_at_address).
     if (SUCCEEDED(hr) && *out && pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         auto* const resource = static_cast<ID3D12Resource*>(*out);  // riid is IID_ID3D12Resource
@@ -4457,6 +4547,7 @@ unsigned device_proxy_slot_count(const void* device) {
 }
 
 void set_title_va_handler(TitleVaHandler handler) { g_title_va.store(handler, std::memory_order_release); }
+void set_mapped_query(MappedQuery query) { g_mapped_query.store(query, std::memory_order_release); }
 
 void set_placed_at_va_handler(PlacedAtVaHandler handler) {
     g_placed_at_va.store(handler, std::memory_order_release);
