@@ -4566,8 +4566,10 @@ public:
                 log_once("conservative rasterization needs enabled VK_EXT_conservative_rasterization and Tier 1 precision", 1);
                 return E_INVALIDARG;
             }
+            // A mesh pipeline's stream carries no topology: it draws triangles (sp35: every mesh pipeline the title
+            // derived with conservative rasterization, slot 55, was refused here).
             if (r.FillMode != D3D12_FILL_MODE_SOLID ||
-                desc.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) return E_INVALIDARG;
+                (!mesh && desc.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)) return E_INVALIDARG;
             // Target-independent rasterization is a separate pipeline path; do not silently ignore its count.
             if (r.ForcedSampleCount) {
                 log_once("ForcedSampleCount (target-independent rasterization) not supported yet; count",
