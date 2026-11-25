@@ -2860,6 +2860,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         std::vector<list_probe::Probe::LabelWrite> labels;
         if constexpr (K == ChildKind::queue && Fwd == 10) {
             refresh_title_textures();
+            release_retired_textures();
             const auto count = static_cast<std::uint32_t>(a1);
             const auto* lists = reinterpret_cast<void* const*>(a2);
             if (lists && count) {
@@ -4220,14 +4221,19 @@ std::vector<TitleTexture> g_title_textures;
 // GPU still runs can name it (releasing at once lost the device for GPU textures, run ds1).
 struct RetiredTexture {
     ID3D12Resource* resource;
-    std::uint64_t after_present;
+    std::uint64_t after_present, after_execute, after_ms;
 };
 std::vector<RetiredTexture> g_retired_textures;  // under g_title_textures_mutex
-constexpr std::uint64_t kRetireAfterPresents = 8;
+// Presents alone are too slow a clock while loading (sp39: 0.2 to 0.9 a second, so retired textures waited up to 40 s
+// and filled VRAM): a texture also goes after 64 submissions and half a second. The layer defers destroying its image
+// until the GPU is done with it; the wait covers lists recorded but not yet submitted.
+constexpr std::uint64_t kRetireAfterPresents = 8, kRetireAfterExecutes = 64, kRetireAfterMs = 500;
 
 // With g_title_textures_mutex held: the entries a texture at [va, va + size) replaces.
 void retire_overlapping_textures(std::uint64_t va, std::uint64_t size) {
     const std::uint64_t now = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
+    const std::uint64_t executes = bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed);
+    const std::uint64_t ms = GetTickCount64();
     // The same address, or page-sized textures overlapping: small ones sit packed closer than their linear sizes here
     // (sp38: 128x1 colour ramps 0x220 apart retired each other, and the legal screen's background and the spinner
     // went white or away once their images were released).
@@ -4235,19 +4241,23 @@ void retire_overlapping_textures(std::uint64_t va, std::uint64_t size) {
     std::erase_if(g_title_textures, [&](const TitleTexture& t) {
         if (t.va >= va + size || va >= t.va + t.size) return false;
         if (t.va != va && (t.size < kPage || size < kPage)) return false;
-        if (t.resource) g_retired_textures.push_back({t.resource, now + kRetireAfterPresents});
+        if (t.resource)
+            g_retired_textures.push_back({t.resource, now + kRetireAfterPresents, executes + kRetireAfterExecutes,
+                                          ms + kRetireAfterMs});
         return true;
     });
 }
 
-// Called at each present: the retired textures old enough are released.
+// Called at each present and submission: the retired textures old enough are released.
 void release_retired_textures() {
     const std::uint64_t now = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
+    const std::uint64_t executes = bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed);
+    const std::uint64_t ms = GetTickCount64();
     std::vector<ID3D12Resource*> release;
     {
         std::lock_guard lock(g_title_textures_mutex);
         std::erase_if(g_retired_textures, [&](const RetiredTexture& r) {
-            if (r.after_present > now) return false;
+            if (r.after_present > now && (r.after_execute > executes || r.after_ms > ms)) return false;
             release.push_back(r.resource);
             return true;
         });
