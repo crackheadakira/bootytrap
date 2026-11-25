@@ -453,6 +453,11 @@ struct RootArgumentLayout {
     bool graphics_ok = true;
     bool compute_ok = true;
     bool graphics_console = false;  // user_offset is the console layout (from s8, one dword per table)
+    // The user SGPR after the placed parameters, per bind point (kNoSgpr when not known): the console passes the bound
+    // CBV/SRV/UAV heap's 32-bit VA there, which shaders indexing the heap directly read (sp72/sp73: s6, s7, s10 read
+    // as a dynamically indexed table, never written, so the GPU read descriptors at VA 0 and faulted).
+    std::uint32_t compute_end = rt::rootsig::kNoSgpr;
+    std::uint32_t graphics_end = rt::rootsig::kNoSgpr;
 };
 
 // For the command list: the argument layout of a root signature from a Vulkan device, and the id it records for a
