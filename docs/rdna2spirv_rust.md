@@ -192,16 +192,16 @@ longer has to match it, only be correct. From then on the translator and the SPI
 the semantic tests and the game itself instead of by byte comparison. Until then nothing is "improved" in the port:
 a change that alters output is a parity failure, however good it is.
 
-## Refusals waiting for the port (2026-11-24)
+## FSPX refusals fixed in the Python (2026-11-25), to port
 
-The 276 FSPX compute programs the title's pipelines fail on (run sp8), translated alone with the Python:
+The 276 FSPX compute programs the title's pipelines failed on (run sp17), and the commits that fixed them in the
+Python; 273 now translate and pass spirv-val:
 
-| Programs | Reason |
-|---:|---|
-| 91 | `CS thread-group-size SGPR`: RSRC2 TG_SIZE_EN; the SGPR after the workgroup ids holds waves per group in [5:0] and the wave's index in [11:6] (Mesa `ac_unpack_param(tg_size, 0, 6)` / `(6, 6)`) |
-| 79 | `s_load_dwordx4` / `x8` with `vcc` as an operand |
-| 48 | fall-through into words `llvm-mc` does not decode |
-| 28 | `ds_append` |
-| 26 | `s_bitreplicate_b64_b32` on a lane mask |
-| 3 | `s_flbit_i32_b64` of a lane mask |
-| 1 | a reachable instruction with a normalized encoding |
+| Programs | Reason | Fix |
+|---:|---|---|
+| 91 | `CS thread-group-size SGPR` (RSRC2 TG_SIZE_EN) | `acb0e01b0`: the SGPR after the workgroup ids = wave index << 6 \| waves per group |
+| 79 | `s_load_dwordx4` / `x8` with `vcc` as the pointer | `4d58a23bd`: VCC is an SGPR pair in wave32 |
+| 28 | `ds_append` | `63282162c`: one wave-level LDS atomic, result shuffled from the first active lane |
+| 26 + 3 | `s_bitreplicate_b64_b32` into EXEC, `s_flbit_i32_b64` of a mask | `4e0bf8158`: constant mask, the wave's real bits |
+| 46 | undecodable words | `078d3b961` (fspx_unpack): 24-byte prologue, gfx1013 decode, code runs to the s_code_end padding |
+| 3 | VOPC with DPP / DPP8 (`v_cmp_*_dpp`), which llvm-mc's gfx10 decoder lacks | open |
