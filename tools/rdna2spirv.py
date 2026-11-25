@@ -4922,6 +4922,57 @@ class Gen:
             return v
         return self.lds_access(addr, byte_off, f)
 
+    def ds_append(self, op, a, mods):
+        """ds_append / ds_consume vD [offset:N]: one atomic for the whole wave on the LDS dword at M0[15:0] + offset,
+        adding (append) or subtracting (consume) the number of lanes on in EXEC; every active lane gets the value from
+        before (RDNA2 ISA, DS_APPEND / DS_CONSUME), and v_mbcnt then gives each its own slot. The wave's first active
+        lane does the atomic and the others read its result by shuffle. M0 is the program's: the 28 FSPX programs that
+        append never write it, so their counters sit at the offset itself."""
+        if "gds" in mods:
+            raise Unsupported(op + " on GDS")
+        if len(a) != 1 or a[0]["k"] != "vgpr" or a[0].get("n", 1) != 1:
+            raise Unsupported(op + " operands")
+        if self.emulate:
+            raise Unsupported(op + " under wave64 emulation")
+        off = self.mod_int(mods, "offset", 0)
+        if not 0 <= off <= 0xFFFF:
+            raise Unsupported(op + " offset")
+        lo, hi = self.wave_mask({"k": "special", "t": "exec"})
+        cl, ch, count, l, h, h32, lz, first = (self.tmp() for _ in range(8))
+        self.emit(f"{cl} = OpBitCount %uint {lo}")
+        self.emit(f"{ch} = OpBitCount %uint {hi}")
+        self.emit(f"{count} = OpIAdd %uint {cl} {ch}")
+        self.emit(f"{l} = OpExtInst %uint %glsl FindILsb {lo}")
+        self.emit(f"{h} = OpExtInst %uint %glsl FindILsb {hi}")
+        self.emit(f"{h32} = OpIAdd %uint {h} {self.cu(32)}")
+        self.emit(f"{lz} = OpINotEqual %bool {lo} {self.cu(0)}")
+        self.emit(f"{first} = OpSelect %uint {lz} {l} {h32}")
+        mine, lead = self.tmp(), self.tmp()
+        self.emit(f"{mine} = OpIEqual %bool {self.wave_lane()} {first}")
+        self.emit(f"{lead} = OpLogicalAnd %bool {self.active_b()} {mine}")
+        pre = self.current_label_placeholder()
+        do, end = self.tmp() + "_app", self.tmp() + "_app_end"
+        self.emit(f"OpSelectionMerge {end} None")
+        self.emit(f"OpBranchConditional {lead} {do} {end}")
+        self.emit(f"{do} = OpLabel")
+        m0, base = self.tmp(), self.tmp()
+        self.emit(f"{m0} = OpLoad %uint %m0")
+        self.emit(f"{base} = OpBitwiseAnd %uint {m0} {self.cu(0xFFFF)}")
+        atomic = "OpAtomicIAdd" if op == "ds_append" else "OpAtomicISub"
+
+        def f(p):
+            r = self.tmp()
+            self.emit(f"{r} = {atomic} %uint {p} {self.cu(2)} {self.cu(0)} {count}")
+            return r
+        old = self.lds_access(base, off, f)
+        done = self.current_label_placeholder()
+        self.emit(f"OpBranch {end}")
+        self.emit(f"{end} = OpLabel")
+        got, r = self.tmp(), self.tmp()
+        self.emit(f"{got} = OpPhi %uint {old} {done} {self.cu(0)} {pre}")
+        self.g_shuffle(r, got, first)
+        self.dst(a[0], r)
+
     def lds_op(self, op, a, mods):
         """LDS (GFX10 DS encoding). Addresses are bytes. offset:N is bytes; read2/write2 offset0/offset1 count
         data-size units (x64 for st64). Writes and atomics run only in active lanes; results land in VGPRs through
@@ -4929,6 +4980,9 @@ class Gen:
         if self.stage not in ("cs", "ms"):
             raise Unsupported(op + " outside compute")
         self.uses_lds = True
+        if op in ("ds_append", "ds_consume"):
+            self.ds_append(op, a, mods)
+            return
         rtn = "_rtn_" in op
         name = op if op == "ds_wrxchg_rtn_b32" else op.replace("_rtn_", "_")
         act = self.active_b()
