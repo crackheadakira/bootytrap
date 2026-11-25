@@ -10657,7 +10657,7 @@ std::mutex g_upload_mutex;
 std::uint8_t* g_upload_base = nullptr;
 std::size_t g_upload_next = 0;
 std::multimap<std::size_t, std::uint8_t*> g_upload_free;  // returned blocks by size
-constexpr std::size_t kUploadRegion = std::size_t(256) << 20;
+constexpr std::size_t kUploadRegion = std::size_t(64) << 20;
 }  // namespace
 
 void* title_upload_block(std::size_t bytes) {
@@ -10673,20 +10673,32 @@ void* title_upload_block(std::size_t bytes) {
     if (!g_upload_base) {
         DeviceState* state = g_arena_state;
         if (!state || !state->window.size) return nullptr;
-        // The window's top: the title maps nothing that high (its reservations end near 62 GiB of the 72 GiB).
+        // The highest free range in the window above 4 GiB (sp66: the title's reservations cover fixed guesses near
+        // its top), found by walking the address space.
         const std::uint64_t floor = std::max<std::uint64_t>(state->window.arena_bound, 0x100000000ull);
-        for (std::uint64_t at = (state->window.size - kUploadRegion) & ~0xffffull; at >= floor; at -= kUploadRegion) {
-            if (void* p = VirtualAlloc(reinterpret_cast<void*>(at), kUploadRegion, MEM_RESERVE | MEM_COMMIT,
-                                       PAGE_READWRITE)) {
-                g_upload_base = static_cast<std::uint8_t*>(p);
-                BT_INFO("d3d12", "console list upload memory: %zu MiB at %p\n", kUploadRegion >> 20, p);
-                break;
+        const std::uint64_t top = state->window.size;
+        std::uint64_t best = 0;
+        MEMORY_BASIC_INFORMATION mbi{};
+        for (std::uint64_t at = floor; at < top;) {
+            if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
+            const std::uint64_t base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
+            const std::uint64_t end = std::min<std::uint64_t>(base + mbi.RegionSize, top);
+            if (mbi.State == MEM_FREE) {
+                const std::uint64_t start = (std::max(base, floor) + 0xffff) & ~0xffffull;
+                if (end > start && end - start >= kUploadRegion) best = (end - kUploadRegion) & ~0xffffull;
             }
+            if (end <= at) break;
+            at = end;
         }
+        if (best)
+            g_upload_base = static_cast<std::uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(best), kUploadRegion,
+                                                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         if (!g_upload_base) {
-            BT_WARN("d3d12", "console list upload memory: no free range in the GPU window\n");
+            BT_WARN("d3d12", "console list upload memory: no free %zu MiB range in the GPU window (0x%llx..0x%llx)\n",
+                    kUploadRegion >> 20, (unsigned long long)floor, (unsigned long long)top);
             return nullptr;
         }
+        BT_INFO("d3d12", "console list upload memory: %zu MiB at %p\n", kUploadRegion >> 20, g_upload_base);
     }
     if (g_upload_next + bytes > kUploadRegion) return nullptr;
     std::uint8_t* p = g_upload_base + g_upload_next;
