@@ -664,6 +664,7 @@ static void log_terminate() {
 
 namespace rt::xmem {
 int range_mapped(std::uint64_t va, std::uint64_t size);
+bool title_written(std::uint64_t va, std::uint64_t size);
 bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write);
 }
 namespace rt::dstorage {
@@ -674,6 +675,7 @@ void set_pages_io(PagesIo io);
 int wmain(int argc, wchar_t** argv) {
     std::set_terminate(&log_terminate);
     rt::d3d12_xs::set_mapped_query(&rt::xmem::range_mapped);
+    rt::d3d12::set_written_query(&rt::xmem::title_written);
     rt::dstorage::set_pages_io(&rt::xmem::pages_io);
     rt::d3d12_xs::set_gpu_pages({&rt::xmem::take_gpu_events, &rt::xmem::section_view, &rt::xmem::backing,
                                     &rt::xmem::take_gpu_written});

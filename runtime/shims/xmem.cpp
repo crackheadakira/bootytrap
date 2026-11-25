@@ -25,6 +25,7 @@
 #include <mutex>
 #include <iterator>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -410,6 +411,20 @@ void* reserve_placeholder(void* address, SIZE_T size, DWORD allocation_type);
 bool inside_placeholder(uintptr_t va, SIZE_T size);
 }  // namespace physical
 
+// Title allocations given a write watch the title did not ask for: the GPU copy paths (rt::xmem::title_written) read
+// and reset it to copy only what the title wrote since. The title's own XMemGetWriteWatch never meets these, since an
+// allocation that asked for MEM_WRITE_WATCH is left alone. BOOTYTRAP_NO_WRITE_WATCH=1 turns them off.
+std::shared_mutex g_watch_mutex;
+std::map<uintptr_t, SIZE_T> g_watched;  // base -> size
+
+bool add_watches() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_NO_WRITE_WATCH");
+        return !(v && v[0] == '1');
+    }();
+    return on;
+}
+
 void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type, ULONGLONG attributes, DWORD protect) {
     // Host-backed support covers ordinary, 64 KiB, 2 MiB and 4 MiB guest pages (#4531). The attribute word (memory
     // type, GPU access; measured 0x3, 0x21, 0x23, 0x27, 0x181, 0x183, 0x283) has no host meaning: the host has one
@@ -429,6 +444,17 @@ void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type,
         // A reservation that replaces (part of) a placeholder: the range stays a placeholder, which is what the
         // physical-page views are mapped over.
         return address;
+    }
+    // 64 KiB guest pages are left out: the physical-page mapper maps its views over those ranges
+    const bool watch = add_watches() && !address && (operation & MEM_RESERVE) && (operation & MEM_COMMIT) &&
+                       !(operation & MEM_WRITE_WATCH) && (allocation_type & kXmemPageModeMask) != kXmem64kPages;
+    if (watch) {
+        if (void* p = console_virtual_alloc(address, size, allocation_type | MEM_WRITE_WATCH, host_protection(protect),
+                                            true)) {
+            std::unique_lock lock(g_watch_mutex);
+            g_watched[reinterpret_cast<uintptr_t>(p)] = size;
+            return p;
+        }
     }
     return console_virtual_alloc(address, size, allocation_type, host_protection(protect), true);
 }
@@ -1107,6 +1133,25 @@ LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_ty
 }  // namespace
 
 namespace rt::xmem {
+
+// Whether the title may have written [va, va + size) since the last call for it, resetting the watch on the 4 KiB
+// pages it reports. True for memory without a watch of this shim, so callers copy as they always did
+bool title_written(std::uint64_t va, std::uint64_t size) {
+    {
+        std::shared_lock lock(g_watch_mutex);
+        auto it = g_watched.upper_bound(static_cast<uintptr_t>(va));
+        if (it == g_watched.begin()) return true;
+        --it;
+        if (va + size > it->first + it->second) return true;
+    }
+    void* pages[256];
+    ULONG_PTR count = std::size(pages);
+    ULONG granularity = 0;
+    if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(va), static_cast<SIZE_T>(size), pages, &count,
+                      &granularity) != 0)
+        return true;
+    return count != 0;
+}
 
 // 1: every page of [va, va + size) is mapped; 0: one is not; -1: the range is not inside one of the title's physical
 // page regions, so only the system can say. From the shim's own records: VirtualQuery on a large reservation walks

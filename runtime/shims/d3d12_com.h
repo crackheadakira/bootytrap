@@ -392,6 +392,10 @@ bool sparse_texture(ID3D12Resource* resource);
 // The buffers the first `count` descriptors of a table at arena offset `table` name, brought up to date from title
 // memory (sync_title_mirror).
 void sync_table_buffers(std::uint64_t table, unsigned count);
+// Whether the title may have written [va, va + size) since the last call for it (rt::xmem::title_written over the
+// write watches xmem.cpp adds), registered by main.cpp; without it every copy goes ahead
+using WrittenQuery = bool (*)(std::uint64_t va, std::uint64_t size);
+void set_written_query(WrittenQuery query);
 // The diagnostic run (src/diag_log.h): what backs a GPU VA, whether a T#'s words are registered as a bindless image
 // (1, 0, -1 without a device), and a texture's mip 0 written to `file` with a one-line summary.
 std::string diag_describe_va(std::uint64_t va);
