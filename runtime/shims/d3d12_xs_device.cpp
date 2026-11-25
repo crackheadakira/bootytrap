@@ -4109,6 +4109,34 @@ void upload_title_texture(const TitleTexture& t) {
         if (!read_gpu_view(t.va, t.size, t.gpu_pages, gathered)) return;
         bytes = gathered.data();
     }
+    // 3D textures and arrays: console_layout (xg_xs.cpp) detiles only single-slice 2D textures, so their swizzle mode
+    // and size are logged for the work on their layout (sp22: the 17x17x17 colour-grading LUTs came out in Z order).
+    if ((t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || t.desc.DepthOrArraySize > 1) && (t.uploads == 1 || t.uploads == 4 || t.uploads == 16)) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 48) {
+            std::vector<std::uint8_t> probe;
+            std::uint32_t row = 0, slice = 0;
+            const bool detiled = t.swizzle && rt::xg::tiled_subresource(t.desc, t.swizzle, 0,
+                                                                         bytes,
+                                                                         t.size, probe, row, slice);
+            BT_INFO("d3d12_xs", "title texture 0x%llx: %s %llux%ux%u format %u mips %u, swizzle %u, %llu bytes, %s\n",
+                    (unsigned long long)t.va, t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? "3D" : "array",
+                    (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.DepthOrArraySize),
+                    unsigned(t.desc.Format), t.desc.MipLevels, t.swizzle, (unsigned long long)t.size,
+                    !t.swizzle ? "linear" : detiled ? "detiled" : "NOT detiled (no console layout)");
+            // The console bytes as the title wrote them, for finding the 3D swizzle offline (tools/amd_swizzle.py).
+            char path[200];
+            std::snprintf(path, sizeof(path),
+                          "Z:\\home\\akira\\Games\\leonida-work\\runs\\texdump\\tiled_%llx_%llux%ux%u_d%u_f%u_s%u_u%u.bin",
+                          (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
+                          unsigned(t.desc.DepthOrArraySize), unsigned(t.desc.Dimension), unsigned(t.desc.Format),
+                          t.swizzle, t.uploads);
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fwrite(bytes, 1, std::size_t(t.size), f);
+                std::fclose(f);
+            }
+        }
+    }
     if (t.swizzle) {
         std::vector<std::uint8_t> linear;
         for (unsigned sub = 0; sub < subresource_count(t.desc); ++sub) {
