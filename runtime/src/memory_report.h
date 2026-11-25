@@ -17,13 +17,19 @@
 
 namespace bootytrap::memory_report {
 
-enum Tag : std::uint8_t { other, gpu_window, resource, mirror, host_import, kTags };
+enum Tag : std::uint8_t { other, gpu_window, resource, mirror, host_import, buffer, texture, staging, heap, arena, device, kTags };
 
 inline const char* tag_name(Tag t) {
     switch (t) {
     case gpu_window: return "GPU window";
     case resource: return "resources";
     case mirror: return "title mirrors";
+    case buffer: return "buffers";
+    case texture: return "textures";
+    case staging: return "staging";
+    case heap: return "heaps";
+    case arena: return "arena";
+    case device: return "device";
     case host_import: return "host imports";
     default: return "other";
     }

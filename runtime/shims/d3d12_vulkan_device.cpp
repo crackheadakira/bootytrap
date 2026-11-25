@@ -1845,7 +1845,7 @@ struct DeviceState {
             allocate.allocationSize = requirements.size;
             allocate.memoryTypeIndex = i;
             VkDeviceMemory out = VK_NULL_HANDLE;
-            const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::resource);
+            const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::current == bootytrap::memory_report::other ? bootytrap::memory_report::resource : bootytrap::memory_report::current);
             if (context->vk.vkAllocateMemory(info.device, &allocate, nullptr, &out) == VK_SUCCESS) {
                 if (chosen) *chosen = memory.memoryTypes[i].propertyFlags;
                 if (chosen_type) *chosen_type = i;
@@ -2581,6 +2581,7 @@ public:
         if (heap_.Type == D3D12_HEAP_TYPE_READBACK) host_preferred = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         if (heap_.Type == D3D12_HEAP_TYPE_UPLOAD && device_.upload_in_vram)
             host_preferred = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::buffer);
         memory_ = host ? device_.allocate(requirements,
                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                           host_preferred, &memory_flags_, addressable || need_bda)
@@ -2964,6 +2965,7 @@ public:
         }
         VkMemoryRequirements requirements{};
         vk.vkGetImageMemoryRequirements(device_.info.device, image_, &requirements);
+        const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::texture);
         memory_ = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_);
         if (!memory_ || vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) != VK_SUCCESS)
             return E_OUTOFMEMORY;
@@ -3276,6 +3278,7 @@ private:
         };
         VkMemoryRequirements requirements{};
         vk.vkGetBufferMemoryRequirements(dev, staging.buffer, &requirements);
+        const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::staging);
         memory = device_.allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                   write ? 0 : VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         if (!memory || vk.vkBindBufferMemory(dev, staging.buffer, memory, 0) != VK_SUCCESS ||
@@ -3595,6 +3598,7 @@ public:
             if (!image) memory_types = device_.sparse_buffer_memory_types;
             const VkMemoryRequirements requirements{desc_.SizeInBytes, bootytrap::tile_size_in_bytes,
                                                     memory_types};
+            const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::heap);
             const auto memory = device_.allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0,
                                                   nullptr, !image, &memory_type);
             if (!memory) return {};
@@ -6124,6 +6128,7 @@ public:
                 get_device(info.device, "vkGetMemoryHostPointerPropertiesEXT"));
         // Depth <-> colour copies are staged through scratch buffers (vulkan_scratch.h), on every GPU.
         state_.context->enable_copy_scratch(get_device, [this](const VkMemoryRequirements& requirements) {
+            const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::device);
             return state_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         });
         if (info.buffer_device_address && info.physical && info.get_instance_proc) {
@@ -6149,6 +6154,7 @@ public:
                 }
             }
             state_.context->enable_depth24(get_device, [this](const VkMemoryRequirements& requirements) {
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::device);
                 return state_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             }, max_storage_range);
         }
@@ -6501,6 +6507,7 @@ public:
                                  "device's %s\n",
                          static_cast<unsigned long long>(size.bytes >> 20),
                          static_cast<unsigned long long>(size.requested >> 20), bootytrap::arena_cap_name(size.capped));
+        const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::arena);
         arena.memory = state_.allocate(requirements,
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, nullptr, true, &arena.memory_type);
