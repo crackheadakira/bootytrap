@@ -3392,6 +3392,7 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
 //               u32 DXGI format, u32 slot, u32 offset, u32 class, u32 step rate}
 //   +0x28/+0x30 PS code at its GPU address, +0x38/+0x40 its records
 //   +0x48/+0x50 VS code, +0x58/+0x60 its records
+//   +0x68/+0x70 MS code, +0x78/+0x80 its records (a mesh pipeline, whose VS fields are zero)
 // The programs are the console's own compiles; their first 24 bytes (two VOP3 words with literals) are the shader's
 // 128-bit hash, which the FSSM blob the translator read starts with too (tools/fssm_program_keys.py). So each stage
 // becomes that FSSM blob and the state becomes a PC description. The state holds no attachment formats (the console
@@ -3412,6 +3413,12 @@ struct Desc {
     std::uint64_t vs_size;
     const void* vs_records;
     std::uint64_t vs_records_size;
+    // A mesh pipeline (no VS: +0x48..+0x60 are zero) carries its mesh program here, +0x68/+0x70, and its records at
+    // +0x78/+0x80 (sp20: the MS_/MSNC_/MST_ shaders of the corpus, about half of the title's console pipelines).
+    const std::uint8_t* ms;
+    std::uint64_t ms_size;
+    const void* ms_records;
+    std::uint64_t ms_records_size;
 };
 
 std::filesystem::path fssm_directory() {
@@ -3552,6 +3559,7 @@ bool input_layout(const Desc& d, std::vector<D3D12_INPUT_ELEMENT_DESC>& out, std
 struct SavedPipeline {
     std::string origin;  // for the diagnostic run: which slot made it, from what
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    D3D12_SHADER_BYTECODE ms{};  // a mesh pipeline's mesh shader (desc.VS is then empty)
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::vector<std::string> names;
 
@@ -3565,15 +3573,53 @@ std::unordered_map<void*, std::shared_ptr<SavedPipeline>> g_saved_pipelines;
 
 void save_pipeline(void* pipeline, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& elements, const std::vector<std::string>& names,
-                   std::string origin) {
+                   std::string origin, D3D12_SHADER_BYTECODE ms = {}) {
     auto saved = std::make_shared<SavedPipeline>();
     saved->origin = std::move(origin);
     saved->desc = desc;
+    saved->ms = ms;
     saved->elements = elements;
     saved->names = names;
     saved->fix();
     std::lock_guard lock(g_saved_pipelines_mutex);
     g_saved_pipelines[pipeline] = std::move(saved);
+}
+
+// A graphics pipeline from a PC description, or, with `ms`, a mesh pipeline: the same state with the mesh shader in
+// place of the VS, made through a pipeline state stream (the D3D12 layer's mesh path, parse_pipeline_stream).
+HRESULT create_pipeline(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& pc, D3D12_SHADER_BYTECODE ms,
+                        REFIID riid, void** out) {
+    if (!ms.pShaderBytecode) return device->CreateGraphicsPipelineState(&pc, riid, out);
+    ID3D12Device2* device2 = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12Device2), reinterpret_cast<void**>(&device2))) || !device2)
+        return E_NOINTERFACE;
+    std::vector<std::uint8_t> stream;
+    const auto add = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type, const auto& value) {
+        using T = std::decay_t<decltype(value)>;
+        const auto round_up = [](std::size_t v, std::size_t a) { return (v + a - 1) / a * a; };
+        const std::size_t at = round_up(stream.size(), sizeof(void*));
+        const std::size_t payload = round_up(at + sizeof(type), alignof(T));
+        stream.resize(round_up(payload + sizeof(T), sizeof(void*)));
+        std::memcpy(stream.data() + at, &type, sizeof(type));
+        std::memcpy(stream.data() + payload, &value, sizeof(T));
+    };
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, pc.pRootSignature);
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms);
+    if (pc.PS.pShaderBytecode) add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, pc.PS);
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, pc.BlendState);
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, pc.SampleMask);
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, pc.RasterizerState);
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, pc.DepthStencilState);
+    D3D12_RT_FORMAT_ARRAY formats{};
+    formats.NumRenderTargets = pc.NumRenderTargets;
+    for (UINT i = 0; i < 8; ++i) formats.RTFormats[i] = pc.RTVFormats[i];
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, formats);
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, pc.DSVFormat);
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, pc.SampleDesc);
+    const D3D12_PIPELINE_STATE_STREAM_DESC desc{stream.size(), stream.data()};
+    const HRESULT hr = device2->CreatePipelineState(&desc, riid, out);
+    device2->Release();
+    return hr;
 }
 
 std::string pipeline_origin(void* pipeline) {
@@ -3702,16 +3748,21 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
             }
         }
     }
-    if (!vs) return refuse("no FSSM blob for the VS", d.vs, d.vs_size);
+    std::string ms_name;
+    const std::vector<std::uint8_t>* ms = !d.vs && d.ms ? fssm_for(d.ms, d.ms_size, &ms_name) : nullptr;
+    if (!d.vs && d.ms && !ms) return refuse("no FSSM blob for the MS", d.ms, d.ms_size);
+    if (!vs && !ms) return refuse("no FSSM blob for the VS", d.vs, d.vs_size);
     if (d.ps && !ps) return refuse("no FSSM blob for the PS", d.ps, d.ps_size);
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pc{};
     pc.pRootSignature = d.root_signature;
-    pc.VS = {vs->data(), vs->size()};
+    D3D12_SHADER_BYTECODE ms_code{};
+    if (ms) ms_code = {ms->data(), ms->size()};
+    else pc.VS = {vs->data(), vs->size()};
     if (ps) pc.PS = {ps->data(), ps->size()};
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::vector<std::string> names;
-    if (!input_layout(d, elements, names)) return refuse("input layout");
+    if (!ms && !input_layout(d, elements, names)) return refuse("input layout");   // a mesh pipeline has none
     pc.InputLayout = {elements.data(), UINT(elements.size())};
 
     // CB_TARGET_MASK: four bits per target; the highest target written sets the count.
@@ -3770,12 +3821,14 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
 
     rt::d3d12::t_formats_from_targets = true;
     const std::int64_t t1 = qpc_ns();
-    const HRESULT hr = self->real->CreateGraphicsPipelineState(&pc, *riid, out);
+    const HRESULT hr = create_pipeline(self->real, pc, ms_code, *riid, out);
     const std::int64_t t2 = qpc_ns();
     g_slot57.create_ns += std::uint64_t(t2 - t1);
     rt::d3d12::t_formats_from_targets = false;
     if (SUCCEEDED(hr) && *out)
-        save_pipeline(*out, pc, elements, names, "slot57 vs=" + vs_name + " ps=" + (ps ? ps_name : std::string("-")));
+        save_pipeline(*out, pc, elements, names,
+                      (ms ? "slot57 ms=" + ms_name : "slot57 vs=" + vs_name) + " ps=" + (ps ? ps_name : std::string("-")),
+                      ms_code);
     g_slot57.save_ns += std::uint64_t(qpc_ns() - t2);
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
@@ -3840,12 +3893,12 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
         }
     }
     rt::d3d12::t_formats_from_targets = true;
-    const HRESULT hr = self->real->CreateGraphicsPipelineState(&derived.desc, *riid, out);
+    const HRESULT hr = create_pipeline(self->real, derived.desc, derived.ms, *riid, out);
     rt::d3d12::t_formats_from_targets = false;
     if (SUCCEEDED(hr) && *out) {
         char from[64];
         std::snprintf(from, sizeof(from), "slot55 from %p (%u records): ", base, count);
-        save_pipeline(*out, derived.desc, derived.elements, derived.names, from + saved->origin);
+        save_pipeline(*out, derived.desc, derived.elements, derived.names, from + saved->origin, derived.ms);
     }
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
