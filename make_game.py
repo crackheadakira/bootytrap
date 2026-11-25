@@ -1106,7 +1106,9 @@ def llvm_mc_signature() -> str:
         fallback = f"exit code {result.returncode}" if result.returncode else "no version printed"
         detail = (result.stderr.strip().splitlines() or [fallback])[0]
         fail(f"Could not read the llvm-mc version. Check LLVM_MC: {detail}")
-    return json.dumps([command, version])
+    # The decode version too: the same llvm-mc gives other listings when shader_disasm.py decodes differently.
+    from shader_disasm import DECODE_VERSION
+    return json.dumps([command, version, DECODE_VERSION])
 
 
 def unpacked_shader_stems(dxbc: str) -> set[str] | None:

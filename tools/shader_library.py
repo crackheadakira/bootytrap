@@ -328,16 +328,18 @@ def main(argv=None) -> int:
         with open(os.path.join(a.out, "fspx", name + ".json"), "w", encoding="utf-8", newline="\n") as f:
             json.dump(meta, f, indent=1)
         if disasm and end:
-            work.append((entry, name, code[start:end], start, end))
+            work.append((entry, name, code[start:end], start, end, meta.get("wave32", True) is not False))
         index.append(entry)
         written += 1
 
     def one(job):
-        entry, name, code, start, end = job
-        asm, invalid, err = disasm.disasm(code, a.mcpu)
+        entry, name, code, start, end, wave32 = job
+        # The dispatch state's wave size where the program has one (compute); wave32 otherwise.
+        asm, invalid, err = disasm.disasm(code, a.mcpu, wave32=wave32)
         entry["invalid_words"] = invalid
         with open(os.path.join(a.out, "disasm", name + ".s"), "w", encoding="utf-8", newline="\n") as f:
-            f.write(f"; {name}  code 0x{start:x}..0x{end:x} (fspx), {a.mcpu}, {invalid} invalid words\n")
+            f.write(f"; {name}  code 0x{start:x}..0x{end:x} (fspx), {a.mcpu}, {invalid} invalid words"
+                    f"{'' if wave32 else ', decoded as wave64'}\n")
             f.write(asm)
             if err.strip():
                 f.write("\n; --- llvm-mc messages ---\n; " + err.strip().replace("\n", "\n; ") + "\n")

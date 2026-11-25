@@ -198,10 +198,10 @@ def _listing(work):
     programs (the two-word prologue ones) are gfx1013 code, so a listing with invalid words is tried as that too."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import shader_disasm  # noqa: E402  (resolves LLVM_MC at import)
-    _, code, start, end, mcpu = work
-    asm, invalid, err = shader_disasm.disasm(code[start:end], mcpu)
+    _, code, start, end, mcpu, wave32 = work
+    asm, invalid, err = shader_disasm.disasm(code[start:end], mcpu, wave32=wave32)
     if invalid and mcpu != FALLBACK_MCPU:
-        alt = shader_disasm.disasm(code[start:end], FALLBACK_MCPU)
+        alt = shader_disasm.disasm(code[start:end], FALLBACK_MCPU, wave32=wave32)
         if alt[1] < invalid:
             return (*alt, FALLBACK_MCPU)
     return asm, invalid, err, mcpu
@@ -296,7 +296,8 @@ def main(argv=None) -> int:
             pending.append((name, entry, meta, blob, container))
     # Disassembly (one llvm-mc per program, ~2,700 of them with the store) on --jobs processes; everything is then
     # written in input order, as a single process would.
-    work = [(i, blob[6], meta["code"]["start"], meta["code"]["end"], a.mcpu)
+    # The kind-0 dispatch state's wave size (word 4 bit 20), as rdna2spirv.py reads it; wave32 when it is missing.
+    work = [(i, blob[6], meta["code"]["start"], meta["code"]["end"], a.mcpu, meta.get("wave32", True) is not False)
             for i, (_, _, meta, blob, _) in enumerate(pending) if disasm and meta["code"]["end"]]
     listings = {}
     if work:
@@ -316,7 +317,9 @@ def main(argv=None) -> int:
                 bad += 1
                 continue
             entry["invalid_words"] = invalid
-            listing = f"; {name}  code 0x{start:x}..0x{end:x} (fspx), {mcpu}, {invalid} invalid words\n" + asm
+            wave64 = meta.get("wave32", True) is False
+            listing = (f"; {name}  code 0x{start:x}..0x{end:x} (fspx), {mcpu}, {invalid} invalid words"
+                       f"{', decoded as wave64' if wave64 else ''}\n" + asm)
             if err.strip():
                 listing += "\n; --- llvm-mc messages ---\n; " + err.strip().replace("\n", "\n; ") + "\n"
         if container:
