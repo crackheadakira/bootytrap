@@ -4088,7 +4088,16 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr) {
 TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D12_RESOURCE_DESC& desc,
                                 ID3D12Resource* resource, std::uint32_t swizzle) {
     if (const std::uint64_t tiled = rt::xg::tiled_size(desc, swizzle)) size = tiled;
-    else swizzle = 0;
+    else {
+        if (swizzle && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 8)
+                BT_WARN("d3d12_xs", "3D title texture 0x%llx %llux%ux%u format %u mips %u: swizzle %u has no layout, "
+                        "copied as linear\n", (unsigned long long)va, (unsigned long long)desc.Width, desc.Height,
+                        unsigned(desc.DepthOrArraySize), unsigned(desc.Format), desc.MipLevels, swizzle);
+        }
+        swizzle = 0;
+    }
     TitleTexture t{va, size, desc, resource, nullptr};
     t.swizzle = swizzle;
     t.made_ms = GetTickCount64();
