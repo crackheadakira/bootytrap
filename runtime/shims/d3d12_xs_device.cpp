@@ -1183,6 +1183,8 @@ struct Probe {
     bool rect = false;                 // topology 0x11 (RECTLIST) is set
     void* pipeline = nullptr;          // the last SetPipelineState
     D3D12_VERTEX_BUFFER_VIEW vb0{};    // the vertex buffer in slot 0
+    D3D12_INDEX_BUFFER_VIEW ib{};      // the bound index buffer and vertex buffers, for sync_draw
+    std::array<D3D12_VERTEX_BUFFER_VIEW, 16> vbs{};
     bool diag = false;                 // recorded during a frame the diagnostic run logs (src/diag_log.h)
     std::vector<ID3D12Resource*> diag_targets;  // render and depth targets a diag list bound, snapshot at its Close
     ID3D12Resource* diag_rt0 = nullptr;  // the render target in slot 0, snapshot after each draw (diag_snapshot_draw)
@@ -1421,6 +1423,51 @@ ID3D12Resource* diag_target(std::uint64_t handle) {
     bootytrap::TargetView view{};
     std::memcpy(&view, reinterpret_cast<const void*>(handle), sizeof(view));
     return reinterpret_cast<ID3D12Resource*>(view.resource);
+}
+
+// The title appends to its vertex and index rings after binding them (Scaleform: one 384 KiB index buffer bound,
+// then each draw's indices written further on), so a draw copies the ranges it reads again where the GPU reads a
+// copy of title memory. sp26/sp27: the legal text's mask quad drew stale vertices once the ring had wrapped.
+void sync_draw(const Probe* self, bool indexed, UINT count, UINT first, INT base_vertex) {
+    if (!count) return;
+    std::uint64_t low = first, high = std::uint64_t(first) + count;  // vertices [low, high)
+    if (indexed) {
+        const auto& ib = self->ib;
+        if (!ib.BufferLocation) return;
+        const unsigned size = ib.Format == DXGI_FORMAT_R32_UINT ? 4 : 2;
+        const std::uint64_t at = ib.BufferLocation + std::uint64_t(first) * size, bytes = std::uint64_t(count) * size;
+        if (std::uint64_t(first) * size + bytes > ib.SizeInBytes) return;
+        if (!d3d12::title_copied(ib.BufferLocation)) {
+            low = high = 0;
+        } else {
+            d3d12::sync_title_mirror(at, bytes);
+            std::uint32_t lo = ~0u, hi = 0;
+            const auto* p = reinterpret_cast<const std::uint8_t*>(at);
+            for (UINT i = 0; i < count; ++i) {
+                std::uint32_t index;
+                if (size == 4) std::memcpy(&index, p + 4 * i, 4);
+                else {
+                    std::uint16_t v;
+                    std::memcpy(&v, p + 2 * i, 2);
+                    index = v;
+                }
+                if (size == 2 ? index == 0xffff : index == 0xffffffffu) continue;  // a strip cut
+                lo = std::min(lo, index);
+                hi = std::max(hi, index);
+            }
+            if (lo > hi) return;
+            low = std::uint64_t(std::max<std::int64_t>(0, std::int64_t(lo) + base_vertex));
+            high = std::uint64_t(std::max<std::int64_t>(0, std::int64_t(hi) + base_vertex + 1));
+        }
+    }
+    if (high <= low) return;
+    for (const auto& vb : self->vbs) {
+        if (!vb.BufferLocation || !vb.StrideInBytes || !d3d12::title_copied(vb.BufferLocation)) continue;
+        const std::uint64_t from = low * vb.StrideInBytes;
+        if (from >= vb.SizeInBytes) continue;
+        const std::uint64_t to = std::min<std::uint64_t>(vb.SizeInBytes, high * vb.StrideInBytes);
+        d3d12::sync_title_mirror(vb.BufferLocation + from, to - from);
+    }
 }
 
 void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3, std::uint64_t a4,
@@ -2227,6 +2274,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->rect = false;
         self->pipeline = nullptr;
         self->vb0 = {};
+        self->ib = {};
+        self->vbs = {};
         self->diag = bootytrap::diag::frame_active();
         if (self->diag) bootytrap::diag::log("L%u reset", self->id);
         self->open = SUCCEEDED(hr);
@@ -2236,11 +2285,13 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     if (!self->open) return 0;
     switch (slot) {
     case 12:
+        sync_draw(self, false, UINT(a1), UINT(a3), 0);
         if (!(self->rect && draw_rects(self, l, UINT(a1), UINT(a2), UINT(a3), UINT(a4))))
             l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4));
         if (self->diag) diag_snapshot_draw(self, l);
         break;
     case 13:
+        sync_draw(self, true, UINT(a1), UINT(a3), INT(a4));
         l->DrawIndexedInstanced(UINT(a1), UINT(a2), UINT(a3), INT(a4), UINT(a5));
         if (self->diag) diag_snapshot_draw(self, l);
         break;
@@ -2310,6 +2361,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->SetGraphicsRootConstantBufferView(UINT(a1), a2);
         break;
     case 47:
+        self->ib = a1 ? *reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1) : D3D12_INDEX_BUFFER_VIEW{};
         if (const auto* v = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1))
             d3d12::sync_title_mirror(v->BufferLocation, v->SizeInBytes);
         l->IASetIndexBuffer(reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1));
@@ -2318,7 +2370,10 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         for (UINT i = 0; a3 && i < UINT(a2); ++i) {
             const auto& v = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3)[i];
             d3d12::sync_title_mirror(v.BufferLocation, v.SizeInBytes);
+            if (a1 + i < self->vbs.size()) self->vbs[a1 + i] = v;
         }
+        if (!a3)
+            for (UINT i = 0; i < UINT(a2) && a1 + i < self->vbs.size(); ++i) self->vbs[a1 + i] = {};
         if (UINT(a1) == 0 && a2 && a3) self->vb0 = *reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3);
         l->IASetVertexBuffers(UINT(a1), UINT(a2), reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3));
         break;
