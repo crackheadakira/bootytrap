@@ -953,6 +953,12 @@ enum class ReplayResult {
     unsupported
 };
 
+// An unsupported result with the reason the failure log prints (unresolved_what).
+inline ReplayResult unsupported_because(const char* why) {
+    unresolved_what() = why;
+    return ReplayResult::unsupported;
+}
+
 struct ReplayFunctions {
     // Set 0 for the pipelines that declare one (their own `bindless_set` is only the marker): the device's current
     // generation of it, which a flush may have replaced since the pipeline was made. Null: the pipeline's.
@@ -2241,7 +2247,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         !vk.set_primitive_topology || !vk.set_primitive_restart_enable || !vk.set_stencil_reference ||
         !vk.set_blend_constants || !vk.draw ||
         !vk.draw_indexed || !vk.bind_pipeline || !vk.push_constants)
-        return ReplayResult::unsupported;
+        return unsupported_because("draw: the device lacks a draw entry point");
     const GraphicsPipeline* pipeline = vk.graphics_pipeline(draw.pipeline);
     // A console pipeline has no base pipeline: format_variant below builds the one this draw uses.
     if (!pipeline || (!pipeline->pipeline && !pipeline->formats_from_targets)) {
@@ -2249,9 +2255,9 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         return ReplayResult::unresolved_resource;
     }
     if (pipeline->mesh != draw.mesh) return ReplayResult::invalid_draw;
-    if (draw.mesh && !vk.draw_mesh_tasks) return ReplayResult::unsupported;
-    if (pipeline->bindless_set && !vk.bind_descriptor_sets) return ReplayResult::unsupported;
-    if (pipeline->color_formats.size() > max_render_targets) return ReplayResult::unsupported;
+    if (draw.mesh && !vk.draw_mesh_tasks) return unsupported_because("draw: a mesh draw without vkCmdDrawMeshTasks");
+    if (pipeline->bindless_set && !vk.bind_descriptor_sets) return unsupported_because("draw: a bindless pipeline without vkCmdBindDescriptorSets");
+    if (pipeline->color_formats.size() > max_render_targets) return unsupported_because("draw: more render targets than the replay holds");
     p.graphics = pipeline;
     p.pipeline = pipeline->pipeline;
     p.area = {UINT32_MAX, UINT32_MAX};
@@ -2290,7 +2296,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
             viewed.format = static_cast<VkFormat>(target.format);
         target_formats[slot] = viewed.format;
         a.view = vk.image_view(viewed, a.range);
-        if (!a.view) return ReplayResult::unsupported;
+        if (!a.view) return unsupported_because("draw: no image view for a render target");
         shrink(a.binding, target, a.range);
     }
     if (draw.depth.resource && (pipeline->depth_format != VK_FORMAT_UNDEFINED || pipeline->formats_from_targets)) {
@@ -2308,7 +2314,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         ResourceBinding viewed = a.binding;
         if (!pipeline->formats_from_targets) viewed.format = pipeline->depth_format;
         a.view = vk.image_view(viewed, a.range);
-        if (!a.view) return ReplayResult::unsupported;
+        if (!a.view) return unsupported_because("draw: no image view for the depth target");
         shrink(a.binding, draw.depth, a.range);
     }
     if (p.area.width == UINT32_MAX) {  // no attachment: the viewport bounds the rendering
@@ -2326,7 +2332,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         const VkFormat depth = p.depth.id ? p.depth.binding.format : VK_FORMAT_UNDEFINED;
         const VkImageAspectFlags aspects = p.depth.id ? p.depth.binding.aspects : 0;
         p.pipeline = pipeline->format_variant ? pipeline->format_variant(colors, depth, aspects) : VK_NULL_HANDLE;
-        if (!p.pipeline) return ReplayResult::unsupported;
+        if (!p.pipeline) return unsupported_because("draw: the pipeline could not be built for the bound formats");
     }
     std::uint32_t unbound = 0;
     for (std::size_t slot = 0; slot < p.colors.size() && !pipeline->formats_from_targets; ++slot)
@@ -2335,7 +2341,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         unbound |= GraphicsPipeline::unbound_depth;
     if (unbound) {
         p.pipeline = pipeline->variant ? pipeline->variant(unbound) : VK_NULL_HANDLE;
-        if (!p.pipeline) return ReplayResult::unsupported;
+        if (!p.pipeline) return unsupported_because("draw: no pipeline variant for the unbound attachments");
     }
 
     // An unbound vertex-buffer slot reads zeros, as in D3D12: the zero page with stride 0. Per-instance slots with
@@ -2371,7 +2377,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
     if (draw.indexed) {
         if (draw.index.format == 57) p.index_type = VK_INDEX_TYPE_UINT16;
         else if (draw.index.format == 42) p.index_type = VK_INDEX_TYPE_UINT32;
-        else if (draw.index.va) return ReplayResult::unsupported;
+        else if (draw.index.va) return unsupported_because("draw: an index buffer at a VA no resource holds");
         if (!draw.index.va) {  // no index buffer: every index reads 0
             if (!vk.zero_buffer) return ReplayResult::unresolved_resource;
             p.index_buffer = vk.zero_buffer;
