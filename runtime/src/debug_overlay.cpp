@@ -406,31 +406,30 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
                                call.method ? call.method : "?", call.outcome ? call.outcome : "");
         }
     }
-    if (ImGui::CollapsingHeader("Files", ImGuiTreeNodeFlags_DefaultOpen)) {
+    {
         stats::Files& files = stats::files();
-        std::array<stats::FileEvent, 12> opened{};
-        stats::FileEvent read{};
-        std::uint64_t opened_total = 0, reads = 0;
+        std::array<stats::FileEvent, 16> recent{};
+        std::uint64_t total = 0, reads = 0;
         {
             std::lock_guard lock(files.mutex);
-            opened = files.recent;
-            opened_total = files.total;
-            read = files.last_read;
+            recent = files.recent;
+            total = files.total;
             reads = files.reads;
         }
-        if (reads)
-            ImGui::Text("last read  -%7.1fs  %s  (%llu DirectStorage requests)", ms(now - read.ns) / 1000.0, read.path,
-                        static_cast<unsigned long long>(reads));
-        else
-            ImGui::TextUnformatted("last read  none yet");
-        // newest first
-        for (std::uint64_t i = 0; i < opened.size() && i < opened_total; ++i) {
-            const stats::FileEvent& e = opened[(opened_total - 1 - i) % opened.size()];
-            if (e.error)
-                ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "-%7.1fs  %s  (error %lu)", ms(now - e.ns) / 1000.0,
-                                   e.path, e.error);
-            else
-                ImGui::Text("-%7.1fs  %s", ms(now - e.ns) / 1000.0, e.path);
+        char header[96];
+        std::snprintf(header, sizeof(header), "Files: %llu DirectStorage requests###files", (unsigned long long)reads);
+        if (ImGui::CollapsingHeader(header, ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (!total) ImGui::TextUnformatted("none yet");
+            for (std::uint64_t i = 0; i < recent.size() && i < total; ++i) {  // newest first
+                const stats::FileEvent& e = recent[(total - 1 - i) % recent.size()];
+                if (e.error)
+                    ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "-%7.1fs  open  %s  (error %lu)", ms(now - e.ns) / 1000.0,
+                                       e.path, e.error);
+                else if (e.read)
+                    ImGui::Text("-%7.1fs  read  %s  x%llu", ms(now - e.ns) / 1000.0, e.path, (unsigned long long)e.reads);
+                else
+                    ImGui::Text("-%7.1fs  open  %s", ms(now - e.ns) / 1000.0, e.path);
+            }
         }
     }
     ImGui::End();
