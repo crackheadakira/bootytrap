@@ -1120,6 +1120,51 @@ struct DeviceState {
         ++window.pages_copied;
     }
 
+    // DEBUG (BOOTYTRAP_GPU_MARKERS): what the GPU reads at `va` (up to the page end, at most `n` bytes into `gpu`)
+    // and what the title holds there (`cpu`); the source as text. The caller holds the submit mutex.
+    std::string diag_view(std::uint64_t va, std::uint32_t* gpu, std::uint32_t* cpu, std::size_t n) {
+        const std::uint64_t page = va & ~(Window::kPage - 1);
+        n = std::min<std::size_t>(n, std::size_t(page + Window::kPage - va));
+        std::memset(gpu, 0, n);
+        std::memset(cpu, 0, n);
+        const auto cpu_of = [&](const SectionPage& p) {
+            if (!p.section) {
+                copy_readable(reinterpret_cast<std::uint8_t*>(cpu), va, n);
+                return;
+            }
+            std::uint64_t size = 0;
+            const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(p.section, size));
+            if (view && p.offset + Window::kPage <= size) std::memcpy(cpu, view + p.offset + (va - page), n);
+        };
+        if (const auto it = window.bound.find(page); it != window.bound.end()) {
+            cpu_of(it->second);
+            if (const auto b = window.backed.find(it->second); b != window.backed.end()) {
+                std::memcpy(gpu, slot_mapped(b->second.slot) + (va - page), n);
+                return it->second.section ? "bound title page" : "bound mirror page";
+            }
+            return "bound, no slot";
+        }
+        const bool in_arena = page < window.arena_bound;
+        if (const auto it = window.mapped.find(page); it != window.mapped.end()) {
+            cpu_of(it->second);
+            return in_arena ? "MAPPED TITLE PAGE NOT BOUND (GPU reads the arena)" : "MAPPED TITLE PAGE NOT BOUND (GPU reads 0)";
+        }
+        if (in_window_mirror(va)) {
+            cpu_of({nullptr, va});
+            return "MIRROR PAGE NOT BOUND";
+        }
+        if (va + n <= arena.size && arena.mapped) {
+            std::lock_guard lock(arena.mutex);
+            if (arena_backed(va, n)) {
+                std::memcpy(gpu, arena.mapped + va, n);
+                std::memcpy(cpu, arena.mapped + va, n);
+                return "arena";
+            }
+            return "ARENA NOT BACKED (GPU reads 0)";
+        }
+        return "UNMAPPED (GPU reads 0)";
+    }
+
     // The slot of `page`, made (and filled) on first use; one more VA uses it.
     bool acquire_page(const SectionPage& page, std::uint32_t& slot) {
         if (const auto it = window.backed.find(page); it != window.backed.end()) {
@@ -2293,6 +2338,43 @@ bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes) {
     if (!state || !state->arena.mapped || va + bytes > state->arena.size || !state->arena_backed(va, bytes)) return false;
     std::memcpy(out, state->arena.mapped + va, bytes);
     return true;
+}
+
+// DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
+// address is read as a descriptor table: its first 0x60 bytes, and each buffer descriptor (V#) in it decoded with the
+// first 64 bytes it points at, as the GPU sees them next to the title's own bytes.
+void dump_hung_dispatch(const std::array<std::uint32_t, 32>& user_data) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->context) return;
+    std::lock_guard lock(state->context->submit_mutex());
+    const auto words = [](const std::uint32_t* w, std::size_t n) {
+        std::string out;
+        char t[12];
+        for (std::size_t i = 0; i < n; ++i) {
+            std::snprintf(t, sizeof(t), " %08x", w[i]);
+            out += t;
+        }
+        return out;
+    };
+    BT_WARN("gpu markers", "hung dispatch user SGPRs:%s\n", words(user_data.data(), 16).c_str());
+    for (int i = 0; i < 16; ++i) {
+        const std::uint64_t table = user_data[i];
+        if (table < 0x10000 || table % 16) continue;
+        std::uint32_t gpu[24], cpu[24];
+        const std::string where = state->diag_view(table, gpu, cpu, sizeof(gpu));
+        BT_WARN("gpu markers", "  s%d = 0x%llx as a table (%s): GPU%s%s\n", i, (unsigned long long)table, where.c_str(),
+                words(gpu, 24).c_str(), std::memcmp(gpu, cpu, sizeof(gpu)) ? (" | TITLE" + words(cpu, 24)).c_str() : "");
+        for (int d = 0; d < 6; ++d) {
+            const std::uint32_t* v = gpu + d * 4;
+            const std::uint64_t base = v[0] | (std::uint64_t(v[1] & 0xffff) << 32);
+            if (!base || !v[2]) continue;
+            std::uint32_t g[16], c[16];
+            const std::string at = state->diag_view(base, g, c, sizeof(g));
+            BT_WARN("gpu markers", "    V# at +0x%x: base 0x%llx stride %u records %u (%s): GPU%s%s\n", d * 16,
+                    (unsigned long long)base, (v[1] >> 16) & 0x3fff, v[2], at.c_str(), words(g, 16).c_str(),
+                    std::memcmp(g, c, sizeof(g)) ? (" | TITLE" + words(c, 16)).c_str() : "");
+        }
+    }
 }
 
 int diag_tsharp_status(const std::uint32_t words[8]) {
@@ -11523,6 +11605,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         vkGetPhysicalDeviceMemoryProperties(info.physical, &memory);
         if (!bootytrap::gpu_markers::init(owned.device, vkGetDeviceProcAddr, memory))
             BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the marker ring could not be made\n");
+        bootytrap::gpu_markers::dump_inputs = &dump_hung_dispatch;
     } else if (bootytrap::gpu_markers::requested()) {
         BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the GPU has no VK_AMD_buffer_marker\n");
     }
