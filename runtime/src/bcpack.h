@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace bootytrap::bcpack {
@@ -23,6 +24,16 @@ namespace bootytrap::bcpack {
 struct Bc7History {
     std::uint8_t endpoints[256][24];
     std::uint8_t indices[256][32];
+};
+
+// BC6H's built-in history as tools/bcpack_tables_bptc.load_bc6h reads the calibrated bc6h.json: per entry the
+// 3 channels x 4 endpoint values (w scaled to 16 bits, x to 10, y and z to 6) and the 16 index values (4 bits), with
+// the entries' classes (0 unknown, 1 fitted, 2 last resort, 3 confirmed).
+struct Bc6hHistory {
+    std::uint16_t endpoints[256][3][4];
+    std::uint8_t indices[256][16];
+    std::uint8_t endpoint_class[256];
+    std::uint8_t index_class[256];
 };
 
 struct Result {
@@ -45,13 +56,15 @@ inline const std::uint8_t* lane_widths(int codec, int& lanes) {
     static constexpr std::uint8_t bc3[12] = {4, 4, 8, 6, 6, 6, 6, 5, 6, 5, 8, 8};
     static constexpr std::uint8_t bc4[12] = {8, 8, 8, 8, 6, 6, 6, 6, 6, 6, 6, 6};
     static constexpr std::uint8_t bc5[12] = {4, 4, 8, 8, 6, 6, 6, 6, 6, 6, 6, 6};
+    static constexpr std::uint8_t bc6h[16] = {4, 4, 8, 8, 8, 5, 5, 5, 6, 6, 6, 8, 8, 8, 8, 5};
     static constexpr std::uint8_t bc7[16] = {4, 4, 8, 8, 8, 8, 8, 7, 7, 5, 6, 8, 8, 8, 8, 5};
-    lanes = codec == 7 ? 16 : 12;
+    lanes = codec == 6 || codec == 7 ? 16 : 12;
     switch (codec) {
         case 1: return bc1;
         case 3: return bc3;
         case 4: return bc4;
         case 5: return bc5;
+        case 6: return bc6h;
         case 7: return bc7;
         default: return nullptr;
     }
@@ -538,12 +551,251 @@ bool bc7_blocks(const Lane& lane, std::size_t nblocks, const Bc7History* history
     return true;
 }
 
+// BC6H (tools/bcpack.py _bc6h_blocks): the BCPack lanes give each block's mode, partition and deltas against an earlier
+// block's (or a built-in history entry's) endpoints and indices; the block is written in the D3D11 BC6H bit layout.
+inline constexpr int kBc6hCode[15] = {0, 0x00, 0x01, 0x02, 0x06, 0x0A, 0x0E, 0x12, 0x16, 0x1A, 0x1E, 0x03, 0x07, 0x0B, 0x0F};
+
+struct Bc6hInfo {
+    int transformed, base, delta[3], regions;
+};
+
+inline const Bc6hInfo* bc6h_info(int code) {
+    static const Bc6hInfo info[] = {
+        {1, 10, {5, 5, 5}, 2}, {1, 7, {6, 6, 6}, 2},    {1, 11, {5, 4, 4}, 2}, {1, 11, {4, 5, 4}, 2},
+        {1, 11, {4, 4, 5}, 2}, {1, 9, {5, 5, 5}, 2},    {1, 8, {6, 5, 5}, 2},  {1, 8, {5, 6, 5}, 2},
+        {1, 8, {5, 5, 6}, 2},  {0, 6, {6, 6, 6}, 2},    {0, 10, {10, 10, 10}, 1}, {1, 11, {9, 9, 9}, 1},
+        {1, 12, {8, 8, 8}, 1}, {1, 16, {4, 4, 4}, 1},
+    };
+    static constexpr int codes[14] = {0x00, 0x01, 0x02, 0x06, 0x0A, 0x0E, 0x12, 0x16, 0x1A, 0x1E, 0x03, 0x07, 0x0B, 0x0F};
+    for (int k = 0; k < 14; ++k)
+        if (codes[k] == code) return &info[k];
+    return nullptr;
+}
+
+inline const char* bc6h_layout(int code) {
+    switch (code) {
+    case 0x00: return "gy4 by4 bz4 rw10 gw10 bw10 rx5 gz4 gy4_ gx5 bz0 gz4_ bx5 bz1 by4_ ry5 bz2 rz5 bz3 d";
+    case 0x01: return "gy5 gz4 gz5 rw7 bz0 bz1 by4 gw7 by5 bz2 gy4 bw7 bz3 bz5 bz4 rx6 gy4_ gx6 gz4_ bx6 by4_ ry6 rz6 d";
+    case 0x02: return "rw10 gw10 bw10 rx5 rw:10 gy4_ gx4 gw:10 bz0 gz4_ bx4 bw:10 bz1 by4_ ry5 bz2 rz5 bz3 d";
+    case 0x06: return "rw10 gw10 bw10 rx4 rw:10 gz4 gy4_ gx5 gw:10 gz4_ bx4 bw:10 bz1 by4_ ry4 bz0 bz2 rz4 gy4 bz3 d";
+    case 0x0A: return "rw10 gw10 bw10 rx4 rw:10 by4 gy4_ gx4 gw:10 bz0 gz4_ bx5 bw:10 by4_ ry4 bz1 bz2 rz4 bz4 bz3 d";
+    case 0x0E: return "rw9 by4 gw9 gy4 bw9 bz4 rx5 gz4 gy4_ gx5 bz0 gz4_ bx5 bz1 by4_ ry5 bz2 rz5 bz3 d";
+    case 0x12: return "rw8 gz4 by4 gw8 bz2 gy4 bw8 bz3 bz4 rx6 gy4_ gx5 bz0 gz4_ bx5 bz1 by4_ ry6 rz6 d";
+    case 0x16: return "rw8 bz0 by4 gw8 gy5 gy4 bw8 gz5 bz4 rx5 gz4 gy4_ gx6 gz4_ bx5 bz1 by4_ ry5 bz2 rz5 bz3 d";
+    case 0x1A: return "rw8 bz1 by4 gw8 by5 gy4 bw8 bz5 bz4 rx5 gz4 gy4_ gx5 bz0 gz4_ bx6 by4_ ry5 bz2 rz5 bz3 d";
+    case 0x1E: return "rw6 gz4 bz0 bz1 by4 gw6 gy5 by5 bz2 gy4 bw6 gz5 bz3 bz5 bz4 rx6 gy4_ gx6 gz4_ bx6 by4_ ry6 rz6 d";
+    case 0x03: return "rw10 gw10 bw10 rx10 gx10 bx10";
+    case 0x07: return "rw10 gw10 bw10 rx9 rw:10 gx9 gw:10 bx9 bw:10";
+    case 0x0B: return "rw10 gw10 bw10 rx8 rw:11-10 gx8 gw:11-10 bx8 bw:11-10";
+    case 0x0F: return "rw10 gw10 bw10 rx4 rw:15-10 gx4 gw:15-10 bx4 bw:15-10";
+    default: return nullptr;
+    }
+}
+
+// One header bit: field (channel, endpoint value w/x/y/z) bit `bit` at block bit `pos`; channel -1 is the partition.
+struct Bc6hPlanBit {
+    std::int8_t channel, slot, bit;
+    std::uint8_t pos;
+};
+
+struct Bc6hPlan {
+    std::vector<Bc6hPlanBit> bits;
+    int header = 0;
+};
+
+// `_bc6h_plan`: the layout string read into its bits, once per mode code.
+inline const Bc6hPlan& bc6h_plan(int code) {
+    static const auto plans = [] {
+        std::array<Bc6hPlan, 32> all{};
+        for (int c = 0; c < 32; ++c) {
+            const char* layout = bc6h_layout(c);
+            if (!layout) continue;
+            Bc6hPlan& plan = all[c];
+            int pos = c < 2 ? 2 : 5;
+            const std::string text = layout;
+            std::size_t at = 0;
+            while (at < text.size()) {
+                std::size_t end = text.find(' ', at);
+                if (end == std::string::npos) end = text.size();
+                const std::string token = text.substr(at, end - at);
+                at = end + 1;
+                if (token == "d") {
+                    for (int b = 0; b < 5; ++b) plan.bits.push_back({-1, -1, std::int8_t(b), std::uint8_t(pos + b)});
+                    pos += 5;
+                    continue;
+                }
+                const int channel = token[0] == 'r' ? 0 : token[0] == 'g' ? 1 : 2;
+                const int slot = token[1] == 'w' ? 0 : token[1] == 'x' ? 1 : token[1] == 'y' ? 2 : 3;
+                if (const std::size_t colon = token.find(':'); colon != std::string::npos) {
+                    const std::string span = token.substr(colon + 1);
+                    const std::size_t dash = span.find('-');
+                    const int hi = std::stoi(span.substr(0, dash));
+                    const int lo = dash == std::string::npos ? hi : std::stoi(span.substr(dash + 1));
+                    for (int b = hi; b >= lo; --b)
+                        plan.bits.push_back({std::int8_t(channel), std::int8_t(slot), std::int8_t(b), std::uint8_t(pos++)});
+                } else if (token.back() == '_') {
+                    const int n = std::stoi(token.substr(2, token.size() - 3));
+                    for (int b = 0; b < n; ++b)
+                        plan.bits.push_back({std::int8_t(channel), std::int8_t(slot), std::int8_t(b), std::uint8_t(pos + b)});
+                    pos += n;
+                } else {
+                    const int n = std::stoi(token.substr(2));
+                    if (slot <= 1 || (channel == 0 && slot >= 2)) {
+                        for (int b = 0; b < n; ++b)
+                            plan.bits.push_back({std::int8_t(channel), std::int8_t(slot), std::int8_t(b), std::uint8_t(pos + b)});
+                        pos += n;
+                    } else {
+                        plan.bits.push_back({std::int8_t(channel), std::int8_t(slot), std::int8_t(n), std::uint8_t(pos++)});
+                    }
+                }
+            }
+            plan.header = pos;
+        }
+        return all;
+    }();
+    return plans[code & 31];
+}
+
+inline int inter_n(int a, int b, int n) {
+    int d = 0;
+    for (int k = 0; k < n; ++k) d |= (((a >> k) & 1) << (2 * k)) | (((b >> k) & 1) << (2 * k + 1));
+    return d;
+}
+
+// BCPack's base endpoint w in the D3D11 bit order (`_bc6h_stream_w`).
+inline int bc6h_stream_w(int mode, int w) {
+    if (mode == 13) return (w & 0x3FF) | (((w >> 10) & 1) << 11) | (((w >> 11) & 1) << 10);
+    if (mode == 14) {
+        int out = w & 0x3FF;
+        for (int b = 10; b < 16; ++b) out |= ((w >> b) & 1) << (25 - b);
+        return out;
+    }
+    return w;
+}
+
+template <class Lane>
+bool bc6h_blocks(const Lane& lane, std::size_t nblocks, const Bc6hHistory* history, std::uint8_t* out, Result& result) {
+    struct Endpoints {
+        int v[3][4];
+    };
+    std::vector<Endpoints> st_e(nblocks);
+    std::vector<std::array<int, 16>> st_i(nblocks);
+    std::vector<int> eroot(nblocks, -1), iroot(nblocks, -1);
+    static constexpr Endpoints kNoneE{{{0x8000, 0x200, 0x20, 0x20}, {0x8000, 0x200, 0x20, 0x20}, {0x8000, 0x200, 0x20, 0x20}}};
+    for (std::size_t i = 0; i < nblocks; ++i) {
+        const std::size_t a = 2 * i, b = 2 * i + 1;
+        const int m_sym = lane(15)[a];
+        if (m_sym > 13) return false;
+        const int mode = m_sym + 1;
+        const int code = kBc6hCode[mode];
+        const Bc6hInfo& info = *bc6h_info(code);
+        const int part = lane(15)[b] < 31 ? lane(15)[b] : 31;
+        const int di = inter8(lane(1)[a], lane(1)[b]);
+        const int de = (di + unzig(inter8(lane(0)[a], lane(0)[b]))) & 255;
+
+        Endpoints eref = kNoneE;
+        if (de != 0) {
+            if (std::size_t(de) <= i) {
+                eref = st_e[i - de];
+                eroot[i] = eroot[i - de];
+            } else {
+                const int entry = int(256 + i - de);
+                eroot[i] = entry;
+                for (int c = 0; c < 3; ++c)
+                    for (int q = 0; q < 4; ++q) eref.v[c][q] = history ? history->endpoints[entry][c][q] : 0;
+                const int cls = history ? history->endpoint_class[entry] : 0;
+                if (cls == 0) ++result.unknown;
+                else if (cls != 3) ++result.fitted;
+            }
+        }
+        std::array<int, 16> iref{};
+        iref.fill(8);
+        if (di != 0) {
+            if (std::size_t(di) <= i) {
+                iref = st_i[i - di];
+                iroot[i] = iroot[i - di];
+            } else {
+                const int entry = int(256 + i - di);
+                iroot[i] = entry;
+                for (int p = 0; p < 16; ++p) iref[p] = history ? history->indices[entry][p] : 0;
+                const int cls = history ? history->index_class[entry] : 0;
+                if (cls == 0) ++result.unknown;
+                else if (cls != 3) ++result.fitted;
+            }
+        }
+
+        const int base = info.base;
+        const int mw = (1 << base) - 1, w_shift = 16 - base;
+        int field[3][4] = {};
+        Endpoints& st = st_e[i];
+        for (int c = 0; c < 3; ++c) {
+            const int dc = info.delta[c];
+            const int md = (1 << dc) - 1;
+            const int sh = dc < 6 ? 6 - dc : 0;
+            const int dz0 = unzig(inter_n(lane(2 + c)[a], lane(2 + c)[b], 8));
+            const int dz1 = unzig(inter_n(lane(5 + c)[a], lane(5 + c)[b], 5));
+            const int dz2 = unzig(lane(8 + c)[a]);
+            const int dz3 = unzig(lane(8 + c)[b]);
+            const int w = ((eref.v[c][0] >> w_shift) + dz0) & mw;
+            const int x = ((eref.v[c][1] >> (10 - dc)) + dz1) & md;
+            const int y = ((eref.v[c][2] >> sh) + dz2) & md;
+            const int z = ((eref.v[c][3] >> sh) + dz3) & md;
+            const int x10 = x << (10 - dc);
+            if (info.regions == 2) {
+                st.v[c][0] = w << w_shift, st.v[c][1] = x10, st.v[c][2] = y << sh, st.v[c][3] = z << sh;
+                field[c][0] = bc6h_stream_w(mode, w), field[c][1] = x, field[c][2] = y, field[c][3] = z;
+            } else {
+                const int v = (w & md) ^ (info.transformed ? (1 << (dc - 1)) : 0);
+                const int low_y = dc >= 6 ? (v >> (dc - 6)) : (v << sh);
+                st.v[c][0] = w << w_shift, st.v[c][1] = x10, st.v[c][2] = low_y, st.v[c][3] = x10 >> 4;
+                field[c][0] = bc6h_stream_w(mode, w), field[c][1] = x, field[c][2] = 0, field[c][3] = 0;
+            }
+        }
+
+        const int ibits = info.regions == 2 ? 3 : 4;
+        const int imask = (1 << ibits) - 1, ishift = 4 - ibits;
+        int ix[16];
+        for (int yy = 0; yy < 4; ++yy) {
+            const int sa = lane(11 + yy)[a], sb = lane(11 + yy)[b];
+            int d[4];
+            if (yy < 3) d[0] = deint(sa, true), d[1] = deint(sa, false), d[2] = deint(sb, true), d[3] = deint(sb, false);
+            else d[0] = deint(sa, false), d[1] = deint(sa, true), d[2] = deint(sb, false), d[3] = deint(sb, true);
+            for (int off = 0; off < 4; ++off) {
+                const int p = yy * 4 + off;
+                ix[p] = ((iref[p] >> ishift) + unzig(d[off])) & imask;
+                st_i[i][p] = ix[p] << ishift;
+            }
+        }
+        const int second = info.regions == 2 ? tables::kBc7Anchor2[part] : -1;
+        if ((ix[0] & (info.regions == 2 ? 4 : 8)) || (info.regions == 2 && (ix[second] & 4))) ++result.inconsistent;
+
+        const Bc6hPlan& plan = bc6h_plan(code);
+        std::uint64_t word[2] = {std::uint64_t(code), 0};
+        const auto set = [&](int pos) {
+            if (pos < 128) word[pos >> 6] |= std::uint64_t{1} << (pos & 63);
+        };
+        for (const Bc6hPlanBit& bit : plan.bits) {
+            const int value = bit.channel < 0 ? part : field[bit.channel][bit.slot];
+            if ((value >> bit.bit) & 1) set(bit.pos);
+        }
+        int at = plan.header;
+        for (int p = 0; p < 16; ++p) {
+            const int nb = (p == 0 || p == second) ? ibits - 1 : ibits;
+            for (int k = 0; k < nb; ++k)
+                if ((ix[p] >> k) & 1) set(at + k);
+            at += nb;
+        }
+        std::memcpy(out + 16 * i, word, 16);
+    }
+    return true;
+}
+
 }  // namespace detail
 
-// Decodes one BCPack chunk of `codec` (DSTORAGE_BCPACK_MODE: 1 BC1, 3 BC3, 4 BC4, 5 BC5, 7 BC7) into `out_size` bytes
+// Decodes one BCPack chunk of `codec` (DSTORAGE_BCPACK_MODE: 1 BC1, 3 BC3, 4 BC4, 5 BC5, 6 BC6H, 7 BC7) into `out_size` bytes
 // of BCn blocks. `bc7_history`: BC7's calibrated built-in history, or null.
 inline Result decode(const std::uint8_t* raw, std::size_t raw_size, int codec, std::uint8_t* out, std::size_t out_size,
-                     const Bc7History* bc7_history = nullptr) {
+                     const Bc7History* bc7_history = nullptr, const Bc6hHistory* bc6h_history = nullptr) {
     using namespace detail;
     Result result;
     int nl = 0;
@@ -559,6 +811,10 @@ inline Result decode(const std::uint8_t* raw, std::size_t raw_size, int codec, s
     const std::size_t nblocks = out_size / block_bytes(codec);
     if (codec == 7) {
         result.ok = bc7_blocks(lane, nblocks, bc7_history, out, result);
+        return result;
+    }
+    if (codec == 6) {
+        result.ok = bc6h_blocks(lane, nblocks, bc6h_history, out, result);
         return result;
     }
     for (std::size_t k = 0; k < nsym; ++k)
