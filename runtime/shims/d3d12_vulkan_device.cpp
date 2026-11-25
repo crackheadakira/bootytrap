@@ -25,6 +25,7 @@
 #include "../src/resource_tiling.h"
 #include "../src/cached_pso.h"
 #include "../src/conservative_raster.h"
+#include "../src/memory_report.h"
 #include "../src/resource_detile.h"
 #include "../src/shader_library.h"
 #include "../src/spirv_f16_halves.h"
@@ -998,6 +999,7 @@ struct DeviceState {
                 VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
                 allocate.allocationSize = bytes;
                 allocate.memoryTypeIndex = i;
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::gpu_window);
                 result = vk.vkAllocateMemory(info.device, &allocate, nullptr, &slice.memory);
                 if (result != VK_SUCCESS) slice.memory = VK_NULL_HANDLE;
             }
@@ -1843,6 +1845,7 @@ struct DeviceState {
             allocate.allocationSize = requirements.size;
             allocate.memoryTypeIndex = i;
             VkDeviceMemory out = VK_NULL_HANDLE;
+            const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::resource);
             if (context->vk.vkAllocateMemory(info.device, &allocate, nullptr, &out) == VK_SUCCESS) {
                 if (chosen) *chosen = memory.memoryTypes[i].propertyFlags;
                 if (chosen_type) *chosen_type = i;
@@ -2694,6 +2697,7 @@ public:
                                               need_bda ? static_cast<const void*>(&flags) : &import};
                 allocate.allocationSize = bytes;
                 allocate.memoryTypeIndex = i;
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::host_import);
                 if (vk.vkAllocateMemory(device_.info.device, &allocate, nullptr, &memory_) == VK_SUCCESS)
                     memory_flags_ = device_.memory.memoryTypes[i].propertyFlags;
                 else
@@ -2772,6 +2776,7 @@ public:
                 VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, need_bda ? &flags : nullptr};
                 allocate.allocationSize = requirements.size;
                 allocate.memoryTypeIndex = i;
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::mirror);
                 if (vk.vkAllocateMemory(device_.info.device, &allocate, nullptr, &memory_) == VK_SUCCESS)
                     memory_flags_ = device_.memory.memoryTypes[i].propertyFlags;
                 else
@@ -6078,6 +6083,8 @@ public:
                                                                   info.conditional_rendering, info.ray_tracing,
                                                                   info.xdxr_acceleration_structures &&
                                                                       info.buffer_device_address);
+        bootytrap::memory_report::install(state_.context->vk.vkAllocateMemory, state_.context->vk.vkFreeMemory,
+                                          state_.memory);
         if (info.physical && state_.format_properties) {
             state_.context->set_color_attachment_format(
                 [physical = info.physical, get_props = state_.format_properties](VkFormat format) {
@@ -8191,6 +8198,7 @@ public:
                 VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
                 allocate.allocationSize = size;
                 allocate.memoryTypeIndex = i;
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::host_import);
                 if (state_.context->vk.vkAllocateMemory(state_.info.device, &allocate, nullptr, &memory) ==
                     VK_SUCCESS)
                     memory_type = i;
