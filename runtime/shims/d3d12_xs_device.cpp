@@ -4491,6 +4491,7 @@ void refresh_title_textures() {
                     g_retired_textures.size());
         }
     }
+    std::vector<const TitleTexture*> unmapped;
     for (TitleTexture& t : g_title_textures) {
         if (!t.ready) {
             if (poll) make_title_texture_ready(t, &holes);
@@ -4498,7 +4499,13 @@ void refresh_title_textures() {
             bool again = false;
             if (poll && t.gpu_epoch != epoch) {
                 t.gpu_epoch = epoch;
-                if (gpu_view_backings(t.va, t.size, now_pages) && now_pages != t.gpu_pages) {
+                if (!gpu_view_backings(t.va, t.size, now_pages)) {
+                    // None of its pages is in slot 31's view any more: a view texture (slot 70) is dead (sp41: 2,800
+                    // of them stayed live, the title never releases them as it owns none).
+                    if (t.origin == 70) unmapped.push_back(&t);
+                    continue;
+                }
+                if (now_pages != t.gpu_pages) {
                     t.gpu_pages = now_pages;
                     again = true;
                 }
@@ -4510,6 +4517,18 @@ void refresh_title_textures() {
             upload_title_texture(t);
         }
         ready += t.ready;
+    }
+    if (!unmapped.empty()) {
+        const std::uint64_t presents = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
+        const std::uint64_t executes = bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed);
+        std::set<const TitleTexture*> dead(unmapped.begin(), unmapped.end());
+        std::erase_if(g_title_textures, [&](const TitleTexture& t) {
+            if (!dead.count(&t)) return false;
+            if (t.resource)
+                g_retired_textures.push_back({t.resource, presents + kRetireAfterPresents,
+                                              executes + kRetireAfterExecutes, now + kRetireAfterMs});
+            return true;
+        });
     }
     bootytrap::stats::title_textures_ready = ready;
     if constexpr (BT_DEBUG_ON) {  // the textures still waiting for their pages, grouped, every 10 s
