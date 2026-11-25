@@ -892,6 +892,11 @@ struct SparseResource {
     VkImage image = VK_NULL_HANDLE;
     VkExtent2D image_extent{};
     std::uint64_t tile_count = 0;
+    // An image's D3D12 tiling (standard mips' tile grids, then the packed tail) and where the driver keeps the
+    // tail: its packed tiles are bound opaquely at tail_offset (the driver's mip tail is the packed tail, checked when
+    // the image is made).
+    ResourceTiling tiling;
+    VkDeviceSize tail_offset = 0;
     std::uint32_t memory_types = 0;
     std::map<std::uint64_t, TileMapping> mapped;
 };
@@ -2862,7 +2867,7 @@ private:
         }
         // Transition while the image is still unbound. Doing this after binding could discard another image's
         // contents in an aliased page. Subsequent uses keep the image in GENERAL.
-        constexpr VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, context_.resources_.at(id).mip_levels, 0, 1};
         detail::image_barrier(context_.replay_, command_buffer, context_.resources_.at(id), range,
                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
@@ -2882,6 +2887,7 @@ private:
         PendingBindings pending{0, {}, resource};
         std::vector<VkSparseMemoryBind> binds;
         std::vector<VkSparseImageMemoryBind> image_binds;
+        std::vector<VkSparseMemoryBind> tail_binds;  // an image's packed tail, bound opaquely
         for (const auto& [index, page] : changes) {
             const auto old = resource->mapped.find(index);
             if (old != resource->mapped.end()) {
@@ -2893,15 +2899,28 @@ private:
             if (page.heap && !(resource->memory_types & (1u << page.heap->memory_type))) return false;
             const VkDeviceMemory memory = page.heap ? page.heap->memory : VK_NULL_HANDLE;
             if (resource->image) {
-                constexpr auto shape = element_tile_shape(false, 4);
+                const ResourceTiling& t = resource->tiling;
+                if (t.packed_tiles && index >= t.packed_start && index < std::uint64_t(t.packed_start) + t.packed_tiles) {
+                    tail_binds.push_back({resource->tail_offset + (index - t.packed_start) * tile_size_in_bytes,
+                                          tile_size_in_bytes, memory, page.offset, 0});
+                    continue;
+                }
+                const auto shape = t.shape;
                 const auto extent = resource->image_extent;
-                const auto columns = 1 + (extent.width - 1) / shape.width;
-                const auto x = std::uint32_t(index % columns) * shape.width;
-                const auto y = std::uint32_t(index / columns) * shape.height;
-                image_binds.push_back({
-                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0}, {std::int32_t(x), std::int32_t(y), 0},
-                    {std::min(shape.width, extent.width - x), std::min(shape.height, extent.height - y), 1},
-                    memory, page.offset, 0});
+                for (std::uint32_t mip = 0; mip < t.standard_mips && mip < t.subresources.size(); ++mip) {
+                    const SubresourceTiling& sub = t.subresources[mip];
+                    const std::uint64_t tiles = std::uint64_t(sub.width) * sub.height;
+                    if (index < sub.start || index >= sub.start + tiles) continue;
+                    const std::uint64_t local = index - sub.start;
+                    const auto x = std::uint32_t(local % sub.width) * shape.width;
+                    const auto y = std::uint32_t(local / sub.width) * shape.height;
+                    const std::uint32_t mip_w = std::max(1u, extent.width >> mip), mip_h = std::max(1u, extent.height >> mip);
+                    image_binds.push_back({
+                        {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0}, {std::int32_t(x), std::int32_t(y), 0},
+                        {std::min(shape.width, mip_w - x), std::min(shape.height, mip_h - y), 1},
+                        memory, page.offset, 0});
+                    break;
+                }
                 continue;
             }
             const VkDeviceSize resource_offset = index * tile_size_in_bytes;
@@ -2915,8 +2934,8 @@ private:
             }
             binds.push_back({resource_offset, tile_size_in_bytes, memory, page.offset, 0});
         }
-        if (binds.empty() && image_binds.empty()) return true;
-        if (!image_binds.empty() && !initialize_sparse_image_layout(id)) return false;
+        if (binds.empty() && image_binds.empty() && tail_binds.empty()) return true;
+        if ((!image_binds.empty() || !tail_binds.empty()) && !initialize_sparse_image_layout(id)) return false;
         const auto ticket = submitted_ + 1;
         pending.ticket = ticket;
         collect_bindings(completed());
@@ -2945,6 +2964,12 @@ private:
         if (!image_binds.empty()) {
             info.imageBindCount = 1;
             info.pImageBinds = &image_bind;
+        }
+        const VkSparseImageOpaqueMemoryBindInfo tail_bind{
+            resource->image, std::uint32_t(tail_binds.size()), tail_binds.data()};
+        if (!tail_binds.empty()) {
+            info.imageOpaqueBindCount = 1;
+            info.pImageOpaqueBinds = &tail_bind;
         }
         info.signalSemaphoreCount = 1;
         info.pSignalSemaphores = &progress_;
