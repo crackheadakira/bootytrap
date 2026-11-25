@@ -3585,8 +3585,14 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         if (const auto* d = std::get_if<ExecuteIndirect>(&c)) return std::uintptr_t(d->pipeline);
         return 0;
     }, [](const Command& c) {
-        const auto* d = std::get_if<Dispatch>(&c);
-        return d ? d->user_data : std::array<std::uint32_t, 32>{};
+        std::array<std::uint32_t, 35> out{};
+        if (const auto* d = std::get_if<Dispatch>(&c)) {
+            std::copy(d->user_data.begin(), d->user_data.end(), out.begin());
+            out[32] = d->x;
+            out[33] = d->y;
+            out[34] = d->z;
+        }
+        return out;
     });
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
