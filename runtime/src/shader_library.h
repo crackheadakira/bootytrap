@@ -150,15 +150,12 @@ inline bool inflate_codes(BitReader& in, std::vector<std::uint8_t>& out, const H
 
 } // namespace detail
 
-// Inflates a zlib stream (RFC 1950: header, deflate data, Adler-32). Returns false for a malformed stream, a
-// preset dictionary, a checksum mismatch, or output beyond `limit` bytes.
-inline bool zlib_inflate(std::span<const std::uint8_t> in, std::vector<std::uint8_t>& out,
-                         std::size_t limit = std::size_t(1) << 30) {
+// Inflates raw deflate data (RFC 1951). `used` gets the bytes the stream took, up to its last whole byte. Returns
+// false for a malformed stream or output beyond `limit` bytes.
+inline bool deflate_inflate(std::span<const std::uint8_t> in, std::vector<std::uint8_t>& out, std::size_t limit,
+                            std::size_t* used = nullptr) {
     out.clear();
-    if (in.size() < 6) return false;
-    const unsigned cmf = in[0], flg = in[1];
-    if ((cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20)) return false;
-    detail::BitReader reader(in.subspan(2));
+    detail::BitReader reader(in);
     for (bool last = false; !last;) {
         last = reader.bits(1) != 0;
         const std::uint32_t type = reader.bits(2);
@@ -230,8 +227,22 @@ inline bool zlib_inflate(std::span<const std::uint8_t> in, std::vector<std::uint
         }
         if (reader.failed()) return false;
     }
+    if (used) *used = reader.position();
+    return true;
+}
+
+// Inflates a zlib stream (RFC 1950: header, deflate data, Adler-32). Returns false for a malformed stream, a
+// preset dictionary, a checksum mismatch, or output beyond `limit` bytes.
+inline bool zlib_inflate(std::span<const std::uint8_t> in, std::vector<std::uint8_t>& out,
+                         std::size_t limit = std::size_t(1) << 30) {
+    out.clear();
+    if (in.size() < 6) return false;
+    const unsigned cmf = in[0], flg = in[1];
+    if ((cmf & 0x0f) != 8 || (cmf >> 4) > 7 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20)) return false;
+    std::size_t used = 0;
+    if (!deflate_inflate(in.subspan(2), out, limit, &used)) return false;
     // Adler-32, big-endian, after the deflate data's last whole byte.
-    const std::size_t at = 2 + reader.position();
+    const std::size_t at = 2 + used;
     if (at + 4 > in.size()) return false;
     std::uint32_t a = 1, b = 0;
     for (const std::uint8_t x : out) {
@@ -495,6 +506,23 @@ inline std::span<const std::uint8_t> dxbc_part(std::span<const std::uint8_t> con
         if (std::memcmp(container.data() + at, fourcc, 4) == 0) return container.subspan(at + 8, size);
     }
     return {};
+}
+
+// A shader as an SGD5 record stores it (shaders.rpf, and the effects embedded in the executable): u32 0x000DDCE7,
+// u32 stored size (these 12 bytes included), u32 unpacked size, raw deflate. The engine passes such a record to
+// D3D12 as the bytecode, so the device unpacks it to the DXBC container (tools/shader_carve.py reads the same
+// records). Empty for anything else, or when the record does not inflate to its declared size.
+inline std::vector<std::uint8_t> sgd5_container(std::span<const std::uint8_t> bytecode) {
+    if (bytecode.size() < 12) return {};
+    std::uint32_t marker, stored, unpacked;
+    std::memcpy(&marker, bytecode.data(), 4);
+    std::memcpy(&stored, bytecode.data() + 4, 4);
+    std::memcpy(&unpacked, bytecode.data() + 8, 4);
+    if (marker != 0x000ddce7u || stored < 12 || stored > bytecode.size() || unpacked > (64u << 20)) return {};
+    std::vector<std::uint8_t> out;
+    out.reserve(unpacked);
+    if (!deflate_inflate(bytecode.subspan(12, stored - 12), out, unpacked) || out.size() != unpacked) return {};
+    return out;
 }
 
 // The FSSM blob of a shader: inflated from the container's DXIL/XDAT/XBCH entry, or the bytecode itself when it is

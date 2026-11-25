@@ -3714,6 +3714,21 @@ private:
 // A shader as the key sees it, without reading the whole program on every PSO: a DXBC container already carries a
 // checksum of its contents (bytes 4..19), so that and the size stand for it. A container without one (all zero, as
 // hand-built test containers have) or other bytecode is hashed with FNV-1a.
+// Shader bytecode the engine passes as an SGD5 record (bootytrap::sgd5_container), unpacked to its DXBC container
+// for the length of one PSO creation call; everything after reads the container as for any other shader.
+struct UnpackedBytecode {
+    std::vector<std::vector<std::uint8_t>> storage;
+    void unpack(D3D12_SHADER_BYTECODE& code) {
+        if (!code.pShaderBytecode || code.BytecodeLength < 12) return;
+        auto container = bootytrap::sgd5_container(
+            {static_cast<const std::uint8_t*>(code.pShaderBytecode), code.BytecodeLength});
+        if (container.empty()) return;
+        storage.push_back(std::move(container));
+        code.pShaderBytecode = storage.back().data();
+        code.BytecodeLength = storage.back().size();
+    }
+};
+
 void key_shader(bootytrap::cached_pso::KeyBuilder& key, const char* stage, const D3D12_SHADER_BYTECODE& code) {
     const auto* bytes = static_cast<const std::uint8_t*>(code.pShaderBytecode);
     const std::size_t size = bytes ? code.BytecodeLength : 0;
@@ -7144,11 +7159,14 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!desc) return E_INVALIDARG;
-        bootytrap::cached_pso::Key key = pipeline_key(*desc);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC unpacked = *desc;
+        UnpackedBytecode storage;
+        storage.unpack(unpacked.CS);
+        bootytrap::cached_pso::Key key = pipeline_key(unpacked);
         if (const HRESULT hr = check_cached_pso(state_.pso_identity, key, desc->CachedPSO); FAILED(hr)) return hr;
         auto* pipeline = new PipelineState(state_);
         pipeline->attach_device(identity());
-        if (const HRESULT hr = pipeline->create_compute(*desc); FAILED(hr)) {
+        if (const HRESULT hr = pipeline->create_compute(unpacked); FAILED(hr)) {
             pipeline->Release();
             return hr;
         }
@@ -7161,11 +7179,15 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!desc) return E_INVALIDARG;
-        bootytrap::cached_pso::Key key = pipeline_key(*desc);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC unpacked = *desc;
+        UnpackedBytecode storage;
+        for (D3D12_SHADER_BYTECODE* code : {&unpacked.VS, &unpacked.PS, &unpacked.DS, &unpacked.HS, &unpacked.GS})
+            storage.unpack(*code);
+        bootytrap::cached_pso::Key key = pipeline_key(unpacked);
         if (const HRESULT hr = check_cached_pso(state_.pso_identity, key, desc->CachedPSO); FAILED(hr)) return hr;
         auto* pipeline = new PipelineState(state_);
         pipeline->attach_device(identity());
-        if (const HRESULT hr = pipeline->create_graphics(*desc); FAILED(hr)) {
+        if (const HRESULT hr = pipeline->create_graphics(unpacked); FAILED(hr)) {
             pipeline->Release();
             return hr;
         }
@@ -7260,6 +7282,11 @@ public:
         if (!desc) return d3d12_trace::result(method, E_INVALIDARG);
         PipelineStream stream;
         if (const HRESULT hr = parse_pipeline_stream(*desc, stream); FAILED(hr)) return d3d12_trace::result(method, hr);
+        UnpackedBytecode storage;
+        for (D3D12_SHADER_BYTECODE* code : {&stream.compute.CS, &stream.graphics.VS, &stream.graphics.PS,
+                                            &stream.graphics.DS, &stream.graphics.HS, &stream.graphics.GS, &stream.ms,
+                                            &stream.as})
+            storage.unpack(*code);
         auto* pipeline = new PipelineState(state_);
         pipeline->attach_device(identity());
         const HRESULT hr = stream.has_cs ? pipeline->create_compute(stream.compute)
