@@ -1047,12 +1047,20 @@ struct DeviceState {
         // from the title's memory each time a submission references them, like sync_title_mirror's mirrors were.
         std::mutex mirrors_mutex;
         std::map<std::uint64_t, std::uint64_t> mirrors;  // start -> size
+        std::unordered_map<std::uint64_t, std::uint32_t> mirror_pages;  // page -> mirrors that touch it
+        // Title CPU memory submissions read that no mirror or GPU page map covers (a constant ring in XMem memory,
+        // sp60): bound as mirror pages, page -> the flush that last referenced it. Frees are not seen, so a page
+        // unreferenced for kCpuPageIdle flushes is unbound.
+        static constexpr std::uint64_t kCpuPageIdle = 1024;
+        std::unordered_map<std::uint64_t, std::uint64_t> cpu_pages;
+        std::unordered_set<std::uint64_t> cpu_unreadable;  // referenced pages with nothing readable, retried later
         std::vector<std::pair<std::uint64_t, std::uint64_t>> mirrors_gone;  // ranges to unbind at the next flush
         std::set<std::uint64_t> title_pages;  // pages below arena_bound bound to title memory, not the arena
         std::mutex bound_mutex;               // DEBUG: every page bound to title memory, for the residency report
         std::unordered_set<std::uint64_t> bound_pages;
         std::vector<rt::xmem::GpuPageEvent> events;
         std::uint64_t pages_bound = 0, pages_unbound = 0, pages_copied = 0, bind_calls = 0, failed = 0;
+        std::uint64_t cpu_pages_bound = 0;
     } window;
 
     // A free page slot: from the free list, else a new block. Blocks are host-visible (VRAM first) so pages are copied
@@ -1108,7 +1116,8 @@ struct DeviceState {
 
     // Copies the title's page into its slot.
     void copy_window_page(const SectionPage& page, std::uint32_t slot) {
-        if (!page.section) {  // a mirror page: the title's own memory at that VA
+        if (!page.section) {  // a mirror page: the title's own memory at that VA, zeros where none is readable
+            std::memset(slot_mapped(slot), 0, Window::kPage);
             copy_readable(slot_mapped(slot), page.offset, Window::kPage);
             ++window.pages_copied;
             return;
@@ -1166,7 +1175,14 @@ struct DeviceState {
             }
             return "ARENA NOT BACKED (GPU reads 0)";
         }
-        return "UNMAPPED (GPU reads 0)";
+        MEMORY_BASIC_INFORMATION mbi{};
+        char text[160] = "UNMAPPED (GPU reads 0), VirtualQuery failed";
+        if (VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)))
+            std::snprintf(text, sizeof(text), "UNMAPPED (GPU reads 0); host: allocation %p, region %p + 0x%llx, state 0x%lx "
+                          "protect 0x%lx, XMem %d", mbi.AllocationBase, mbi.BaseAddress,
+                          (unsigned long long)mbi.RegionSize, mbi.State, mbi.Protect,
+                          rt::d3d12_xs::query_mapped(page, Window::kPage));
+        return text;
     }
 
     // The slot of `page`, made (and filled) on first use; one more VA uses it.
@@ -1187,22 +1203,47 @@ struct DeviceState {
         return !window.buffers.empty() && bytes && va + bytes <= window.size &&
                va / Window::kBuffer == (va + bytes - 1) / Window::kBuffer && va >= window.arena_bound;
     }
+    void count_mirror_pages(std::uint64_t va, std::uint64_t bytes, int delta) {  // window.mirrors_mutex held
+        for (std::uint64_t page = va & ~(Window::kPage - 1); page < va + bytes; page += Window::kPage) {
+            if (delta > 0) {
+                ++window.mirror_pages[page];
+            } else if (const auto it = window.mirror_pages.find(page); it != window.mirror_pages.end() && !--it->second) {
+                window.mirror_pages.erase(it);
+            }
+        }
+    }
     void add_window_mirror(std::uint64_t va, std::uint64_t bytes) {
         std::lock_guard lock(window.mirrors_mutex);
+        if (const auto it = window.mirrors.find(va); it != window.mirrors.end()) count_mirror_pages(va, it->second, -1);
         window.mirrors[va] = bytes;
+        count_mirror_pages(va, bytes, +1);
     }
     void remove_window_mirror(std::uint64_t va) {
         std::lock_guard lock(window.mirrors_mutex);
         if (const auto it = window.mirrors.find(va); it != window.mirrors.end()) {
+            count_mirror_pages(it->first, it->second, -1);
             window.mirrors_gone.push_back(*it);
             window.mirrors.erase(it);
         }
     }
-    bool in_window_mirror(std::uint64_t page) {  // window.mirrors_mutex held
-        auto it = window.mirrors.upper_bound(page);
-        if (it == window.mirrors.begin()) return false;
-        --it;
-        return page < it->first + it->second;
+    // Whether any mirror covers part of the page holding `va` (sp60: a mirror starting inside its first page was
+    // missed when only the page's start was looked up, and that page was never bound).
+    bool in_window_mirror(std::uint64_t va) {  // window.mirrors_mutex held
+        return window.mirror_pages.count(va & ~(Window::kPage - 1)) != 0;
+    }
+    // Whether the title has CPU memory it could have written in the page at `page`.
+    static bool title_cpu_page(std::uint64_t page) {
+        const int mapped = rt::d3d12_xs::query_mapped(page, Window::kPage);
+        if (mapped >= 0) return mapped == 1;  // inside XMem's reservations, its own records answer
+        MEMORY_BASIC_INFORMATION mbi{};
+        for (std::uint64_t at = page; at < page + Window::kPage;) {
+            if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return false;
+            if (mbi.State == MEM_COMMIT && mbi.Protect && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return true;
+            const std::uint64_t next = reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (next <= at) return false;
+            at = next;
+        }
+        return false;
     }
 
     // One VA fewer uses `page`'s slot; the last one frees it after the quarantine.
@@ -1345,18 +1386,47 @@ struct DeviceState {
             for (std::uint64_t va = start & ~(Window::kPage - 1); va < start + bytes; va += Window::kPage)
                 if (const auto it = window.bound.find(va); it != window.bound.end() && !it->second.section) unbind(va);
         window.mirrors_gone.clear();
+        if (window.flushes % 512 == 0) {
+            if (window.cpu_pages_bound && window.flushes % 4096 == 0)
+                BT_INFO("d3d12", "GPU window: %zu title CPU pages bound as mirror pages now (%llu bound in all)\n",
+                        window.cpu_pages.size(), static_cast<unsigned long long>(window.cpu_pages_bound));
+            window.cpu_unreadable.clear();
+            for (auto it = window.cpu_pages.begin(); it != window.cpu_pages.end();) {
+                if (window.flushes - it->second > Window::kCpuPageIdle) {
+                    const std::uint64_t va = it->first;
+                    it = window.cpu_pages.erase(it);
+                    if (const auto b = window.bound.find(va); b != window.bound.end() && !b->second.section) unbind(va);
+                } else {
+                    ++it;
+                }
+            }
+        }
         for (const std::uint64_t va : referenced) {
             if (va >= window.size) continue;
             if (const auto it = window.bound.find(va); it != window.bound.end()) {
-                if (!it->second.section)
+                if (!it->second.section) {
                     if (const auto b = window.backed.find(it->second); b != window.backed.end())
                         copy_window_page(it->second, b->second.slot);
+                    if (const auto c = window.cpu_pages.find(va); c != window.cpu_pages.end()) c->second = window.flushes;
+                }
                 continue;
             }
             SectionPage page;
-            if (const auto it = window.mapped.find(va); it != window.mapped.end()) page = it->second;
-            else if (in_window_mirror(va)) page = {nullptr, va};
-            else continue;
+            if (const auto it = window.mapped.find(va); it != window.mapped.end()) {
+                page = it->second;
+            } else if (in_window_mirror(va)) {
+                page = {nullptr, va};
+            } else if (va >= window.arena_bound && !window.cpu_unreadable.count(va)) {
+                if (!title_cpu_page(va)) {
+                    window.cpu_unreadable.insert(va);
+                    continue;
+                }
+                page = {nullptr, va};
+                window.cpu_pages[va] = window.flushes;
+                ++window.cpu_pages_bound;
+            } else {
+                continue;
+            }
             std::uint32_t slot = 0;
             const bool fresh = !window.backed.count(page);
             if (!acquire_page(page, slot)) continue;
