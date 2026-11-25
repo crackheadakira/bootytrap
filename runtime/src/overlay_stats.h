@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 
@@ -86,18 +87,20 @@ inline void note_call(const char* method, const char* outcome) {
     if (outcome && (outcome[0] == 'f' || outcome[0] == 'u')) c.failures[c.failure_total++ % c.failures.size()] = {method, outcome, t};
 }
 
-// The files the title opened most recently (file_system.cpp), and the file DirectStorage last read from (dstorage.cpp).
+// The files the title opened (file_system.cpp) and DirectStorage read from (dstorage.cpp), newest last: reads of the
+// file the newest entry already reads add to its count.
 struct FileEvent {
     char path[160] = {};
     unsigned long error = 0;  // 0: opened
     std::int64_t ns = 0;
+    bool read = false;         // a DirectStorage read, not an open
+    std::uint64_t reads = 0;   // reads folded into this entry
 };
 struct Files {
     std::mutex mutex;
-    std::array<FileEvent, 12> recent{};
+    std::array<FileEvent, 16> recent{};
     std::uint64_t total = 0;
-    FileEvent last_read;
-    std::uint64_t reads = 0;
+    std::uint64_t reads = 0;   // DirectStorage requests in all
 };
 
 inline Files& files() {
@@ -121,6 +124,8 @@ inline void note_file_open(const wchar_t* path, unsigned long error) {
     copy_path(e.path, path);
     e.error = error;
     e.ns = now_ns();
+    e.read = false;
+    e.reads = 0;
     ++f.total;
 }
 
@@ -128,9 +133,24 @@ inline void note_file_read(const wchar_t* path) {
     if (!path) return;
     Files& f = files();
     std::lock_guard lock(f.mutex);
-    copy_path(f.last_read.path, path);
-    f.last_read.ns = now_ns();
     ++f.reads;
+    char name[160];
+    copy_path(name, path);
+    if (f.total) {
+        FileEvent& newest = f.recent[(f.total - 1) % f.recent.size()];
+        if (newest.read && std::strcmp(newest.path, name) == 0) {
+            newest.ns = now_ns();
+            ++newest.reads;
+            return;
+        }
+    }
+    FileEvent& e = f.recent[f.total % f.recent.size()];
+    std::memcpy(e.path, name, sizeof(name));
+    e.error = 0;
+    e.ns = now_ns();
+    e.read = true;
+    e.reads = 1;
+    ++f.total;
 }
 
 }  // namespace bootytrap::stats
