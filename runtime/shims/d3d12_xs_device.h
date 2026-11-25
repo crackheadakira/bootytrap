@@ -58,6 +58,10 @@
 
 namespace rt::d3d12_xs {
 
+// DEBUG: the console VA ranges of the title textures the layer fills (slot 133, slot 70) and of the GPU-written ones
+// at console addresses, for the residency report (docs/sparse_gpu_va.md section 6).
+void title_texture_ranges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out);
+
 // Wraps `real` and returns the requested device interface through `out`. Takes ownership of one reference to
 // `real` on success; on failure the caller keeps its reference. Returns E_NOINTERFACE if `riid` is not a D3D12
 // device interface the PC device implements.
