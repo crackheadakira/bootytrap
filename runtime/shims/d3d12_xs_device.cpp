@@ -3682,6 +3682,26 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
     const std::vector<std::uint8_t>* vs = fssm_for(d.vs, d.vs_size, &vs_name);
     const std::vector<std::uint8_t>* ps = fssm_for(d.ps, d.ps_size, &ps_name);
     g_slot57.fssm_ns += std::uint64_t(qpc_ns() - t0);
+    if (!vs && !d.vs) {
+        // About half the title's console pipelines arrive with no VS pointer (sp19: 12,032 of ~25,000). The first
+        // ones are dumped whole, field by field, to find where their vertex stage is.
+        static std::atomic<int> dumped{0};
+        if (dumped.fetch_add(1, std::memory_order_relaxed) < 6) {
+            const auto* q = static_cast<const std::uint64_t*>(raw);
+            for (int i = 0; i < 16; ++i) {
+                char peek[3 * 32 + 1] = "";
+                const std::uint64_t v = q[i];
+                const std::uint64_t next = i + 1 < 16 ? q[i + 1] : 0;
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (v >= 0x10000 && VirtualQuery(reinterpret_cast<void*>(v), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+                    (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)))
+                    for (int b = 0; b < 32; ++b)
+                        std::snprintf(peek + 3 * b, 4, "%02x ", reinterpret_cast<const std::uint8_t*>(v)[b]);
+                BT_INFO("d3d12_xs", "slot 57 VS-less desc %d +0x%02x = 0x%016llx (next 0x%llx) %s\n",
+                        dumped.load(), 8 * i, (unsigned long long)v, (unsigned long long)next, peek);
+            }
+        }
+    }
     if (!vs) return refuse("no FSSM blob for the VS", d.vs, d.vs_size);
     if (d.ps && !ps) return refuse("no FSSM blob for the PS", d.ps, d.ps_size);
 
@@ -4155,6 +4175,30 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
     resource->AddRef();
     TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
     t.origin = 133;
+    // The 1024x1024 BC7 / BC5 textures whose pages never arrive (sp18/sp19): the first ones name the game code on the
+    // stack (words in the image's text range, nearest first), the start of the static search for their loader.
+    if (desc.Width == 1024 && desc.Height == 1024 &&
+        (desc.Format == DXGI_FORMAT_BC7_UNORM || desc.Format == DXGI_FORMAT_BC7_UNORM_SRGB ||
+         desc.Format == DXGI_FORMAT_BC5_UNORM)) {
+        static std::atomic<int> traced{0};
+        if (traced.fetch_add(1, std::memory_order_relaxed) < 12) {
+            volatile std::uint64_t marker = 0;
+            const auto* sp = reinterpret_cast<const std::uint64_t*>(const_cast<std::uint64_t*>(&marker));
+            std::string frames;
+            int found = 0;
+            for (int i = 0; i < 1024 && found < 10; ++i) {
+                const std::uint64_t w = sp[i];
+                if (w >= 0x140001000ull && w < 0x146000000ull) {
+                    char one[24];
+                    std::snprintf(one, sizeof(one), " 0x%llx", (unsigned long long)w);
+                    frames += one;
+                    ++found;
+                }
+            }
+            BT_INFO("d3d12_xs", "slot 133 title texture 0x%llx format %u: game code on the stack%s\n",
+                    (unsigned long long)va, unsigned(desc.Format), frames.c_str());
+        }
+    }
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
         BT_DEBUG("d3d12_xs", "slot 133 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x%s, %s\n",
