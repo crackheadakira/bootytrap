@@ -383,6 +383,10 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
 void sync_title_mirror(std::uint64_t va, std::uint64_t size);
 // DEBUG: logs how much of the window's bound title memory and of the mirrors submissions read (docs/sparse_gpu_va.md 6).
 void residency_report();
+// Binds `map` tiles of a sparse title texture (a reserved 2D resource of this layer) to its own device-local tiles and
+// unbinds `unmap` tiles, so a WriteToSubresource that follows fills them (docs/sparse_gpu_va.md section 6).
+bool title_tiles(ID3D12Resource* resource, const std::uint32_t* map, std::size_t map_count, const std::uint32_t* unmap,
+                 std::size_t unmap_count);
 // The buffers the first `count` descriptors of a table at arena offset `table` name, brought up to date from title
 // memory (sync_title_mirror).
 void sync_table_buffers(std::uint64_t table, unsigned count);

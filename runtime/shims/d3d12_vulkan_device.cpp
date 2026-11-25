@@ -939,6 +939,17 @@ struct DeviceState {
     // WriteToSubresource/ReadFromSubresource without host image copy: one staging copy at a time, submitted to
     // the device's VkQueue and waited for. Created on first use.
     std::mutex staging_mutex;
+    // Device-local 64 KiB tiles for title textures (title_tiles): blocks of kBlock, each one TileHeapAllocation;
+    // a freed tile waits kQuarantine title_tiles calls before it is handed out again (a game queue may still read it).
+    struct TilePool {
+        static constexpr VkDeviceSize kBlock = VkDeviceSize(64) << 20;
+        static constexpr std::uint64_t kQuarantine = 512;
+        std::vector<std::shared_ptr<const bootytrap::TileHeapAllocation>> blocks;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> free;  // (block, tile)
+        std::deque<std::pair<std::uint64_t, std::pair<std::uint32_t, std::uint32_t>>> quarantine;
+        std::uint64_t calls = 0;
+        std::uint32_t memory_type = UINT32_MAX;
+    } tile_pool;  // under staging_mutex
     std::unique_ptr<bootytrap::VulkanQueue> staging_queue;
 
     // The GPU address arena (docs/d3d12_vulkan.md section 3.3): one host-visible, device-addressable VkBuffer that
@@ -2780,6 +2791,10 @@ public:
         if (image_address_) device_.forget_image(image_address_);
         device_.context->remove_resource(id());
         if (window_mirror_) device_.remove_window_mirror(va_);
+        if (!title_tiles_.empty()) {  // its pool tiles go back, after the quarantine (title_tiles)
+            std::lock_guard lock(device_.staging_mutex);
+            for (const auto& [index, slot] : title_tiles_) device_.tile_pool.quarantine.push_back({device_.tile_pool.calls, slot});
+        }
         if (in_arena_) device_.arena_release(arena_offset_, desc_.Width, DeviceState::arena_buffer);
         if (image_ && !sparse_image_)
             device_.context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::image, image_);
@@ -2790,6 +2805,8 @@ public:
     bootytrap::ResourceId id() const { return resource_id(this); }
     VkImage image() const { return image_; }
     bool sparse_image() const { return sparse_image_; }
+    std::uint32_t sparse_memory_types() const { return sparse_memory_types_; }
+    std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>>& title_tiles() { return title_tiles_; }
     VkBuffer buffer() const { return buffer_; }
     const D3D12_RESOURCE_DESC& desc() const { return desc_; }
     VkFormat format() const { return format_; }                  // of the image
@@ -3208,6 +3225,7 @@ public:
         sparse->tiling = tiling;
         sparse->tail_offset = image_requirements.imageMipTailOffset;
         sparse->memory_types = requirements.memoryTypeBits;
+        sparse_memory_types_ = requirements.memoryTypeBits;
         image_ = sparse->image;
         sparse_image_ = true;
         format_ = format.format;
@@ -3699,6 +3717,8 @@ private:
     std::uint64_t gpu_va_ = 0;
     bool reserved_ = false;
     bool sparse_image_ = false;
+    std::uint32_t sparse_memory_types_ = 0;  // what its tiles may be bound to
+    std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> title_tiles_;  // tile -> pool (block, tile)
     bool placed_ = false;
     bootytrap::ResourceBinding binding_{};  // a texture's, as registered with the context
     bool host_transfer_ = false;          // created with VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT
@@ -11565,6 +11585,72 @@ bool has_global_realtime_privilege() {
 
 void set_global_realtime_privilege_override_for_test(int state) {
     g_global_realtime_privilege_override.store(state, std::memory_order_relaxed);
+}
+
+// Binds `map` tiles of a sparse title texture to pool tiles and unbinds `unmap` tiles, on the staging queue, so a
+// WriteToSubresource that follows fills them in order (docs/sparse_gpu_va.md section 6). False when the resource is
+// not a sparse image or the pool cannot grow.
+bool title_tiles(ID3D12Resource* resource, const std::uint32_t* map, std::size_t map_count, const std::uint32_t* unmap,
+                 std::size_t unmap_count) {
+    DeviceState* state = g_arena_state;
+    if (!state || !resource || (!map_count && !unmap_count)) return false;
+    Resource* r = Resource::from<Resource>(resource);
+    if (!r || !r->sparse_image()) return false;
+    auto& vk = state->context->vk;
+    std::lock_guard lock(state->staging_mutex);
+    auto& pool = state->tile_pool;
+    ++pool.calls;
+    while (!pool.quarantine.empty() && pool.quarantine.front().first + DeviceState::TilePool::kQuarantine <= pool.calls) {
+        pool.free.push_back(pool.quarantine.front().second);
+        pool.quarantine.pop_front();
+    }
+    if (!state->staging_queue) {
+        state->staging_queue = std::make_unique<bootytrap::VulkanQueue>(*state->context, state->info.queue,
+                                                                        state->info.queue_family);
+    }
+    if (!state->staging_queue->ok()) return false;
+    std::map<std::uint64_t, bootytrap::TileMapping> changes;
+    auto& owned = r->title_tiles();  // tile index -> (block, tile)
+    for (std::size_t i = 0; i < unmap_count; ++i) {
+        const auto it = owned.find(unmap[i]);
+        if (it == owned.end()) continue;
+        pool.quarantine.push_back({pool.calls, it->second});
+        owned.erase(it);
+        changes[unmap[i]] = {};
+    }
+    for (std::size_t i = 0; i < map_count; ++i) {
+        if (owned.count(map[i])) continue;
+        if (pool.free.empty()) {
+            if (pool.memory_type == UINT32_MAX) {
+                for (std::uint32_t t = 0; t < state->memory.memoryTypeCount; ++t)
+                    if ((r->sparse_memory_types() & (1u << t)) &&
+                        (state->memory.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                        !(state->memory.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                        pool.memory_type = t;
+                        break;
+                    }
+                if (pool.memory_type == UINT32_MAX) return false;
+            }
+            VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            allocate.allocationSize = DeviceState::TilePool::kBlock;
+            allocate.memoryTypeIndex = pool.memory_type;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            {
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::texture);
+                if (vk.vkAllocateMemory(state->info.device, &allocate, nullptr, &memory) != VK_SUCCESS) return false;
+            }
+            const auto block = std::uint32_t(pool.blocks.size());
+            pool.blocks.push_back(std::make_shared<const bootytrap::TileHeapAllocation>(
+                bootytrap::TileHeapAllocation{memory, 0, DeviceState::TilePool::kBlock, pool.memory_type}));
+            const auto tiles = std::uint32_t(DeviceState::TilePool::kBlock / bootytrap::tile_size_in_bytes);
+            for (std::uint32_t t = tiles; t-- > 0;) pool.free.push_back({block, t});
+        }
+        const auto slot = pool.free.back();
+        pool.free.pop_back();
+        owned[map[i]] = slot;
+        changes[map[i]] = {pool.blocks[slot.first], VkDeviceSize(slot.second) * bootytrap::tile_size_in_bytes};
+    }
+    return changes.empty() || state->staging_queue->bind_title_tiles(r->id(), changes);
 }
 
 }  // namespace rt::d3d12
