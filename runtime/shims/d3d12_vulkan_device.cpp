@@ -5341,6 +5341,7 @@ public:
         code_base_ = offset;
         pipeline_.code_base = offset;
         device_.context->add_pipeline(id(), pipeline_);
+        bootytrap::gpu_markers::name_pipeline(id(), entry->name);  // DEBUG: BOOTYTRAP_GPU_MARKERS
         registered_ = true;
         return S_OK;
     }

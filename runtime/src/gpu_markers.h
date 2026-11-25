@@ -15,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "log.h"
@@ -49,6 +50,27 @@ inline std::atomic<std::uint64_t> next_serial{1};
 inline std::atomic<bool> reported{false};
 // Names a command's pipeline (set by the Xbox device: its creation origin).
 inline std::string (*describe)(std::uintptr_t pipeline) = nullptr;
+
+inline std::mutex names_mutex;
+inline std::unordered_map<std::uintptr_t, std::string> names;
+
+inline bool on();
+
+// The shader a compute pipeline runs, for the report (kept only while the markers are on).
+inline void name_pipeline(std::uintptr_t pipeline, const std::string& shader) {
+    if (!on()) return;
+    std::lock_guard lock(names_mutex);
+    names[pipeline] = shader;
+}
+
+inline std::string pipeline_name(std::uintptr_t pipeline) {
+    if (!pipeline) return {};
+    {
+        std::lock_guard lock(names_mutex);
+        if (const auto it = names.find(pipeline); it != names.end()) return it->second;
+    }
+    return describe ? describe(pipeline) : std::string();
+}
 
 inline const char* kind_name(std::uint8_t kind) {
     static const char* const names[] = {
@@ -153,7 +175,7 @@ inline void report() {
         BT_WARN("gpu markers", "list %llu: %u of %u commands done\n", (unsigned long long)r.serial, open[k].done,
                 r.count);
         for (std::uint32_t i = open[k].done; i < r.count && i < open[k].done + 4; ++i) {
-            const std::string what = r.pipelines[i] && describe ? describe(r.pipelines[i]) : std::string();
+            const std::string what = pipeline_name(r.pipelines[i]);
             BT_WARN("gpu markers", "  command %u %s pipeline %p %s\n", i, kind_name(r.kinds[i]),
                     reinterpret_cast<void*>(r.pipelines[i]), what.c_str());
         }
