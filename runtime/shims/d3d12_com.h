@@ -411,6 +411,10 @@ bool pipeline_table_extents(const void* pipeline, std::array<std::int32_t, 32>& 
 void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::ShaderEntry*>& entries);
 // Committed memory the GPU reads at its own address (the window binds referenced title CPU pages above 4 GiB): the
 // console lists' upload allocator (list slot 148) hands it out. A multiple of 64 KiB; null when none is left.
+// A buffer UAV descriptor for `width` bytes at console VA `va`, with no resource behind it (console device slot 71):
+// the V# CreateUnorderedAccessView would write for a buffer there. False, writing nothing, for a view it cannot express.
+bool write_buffer_uav_at(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, std::uint64_t va, std::uint64_t width,
+                         D3D12_CPU_DESCRIPTOR_HANDLE destination);
 void* title_upload_block(std::size_t bytes);
 void release_title_upload_block(void* block, std::size_t bytes);
 void forget_table_extents(std::uintptr_t id);
