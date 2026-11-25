@@ -100,6 +100,13 @@ PC_TAIL_SET, PC_TAIL_BINDING = 1, 0
 F16_HALVES = False
 F16_HALF_TOP = 29
 OPT_SPIRV = False       # --opt: run tools/spirv_opt.py basic-block peephole pass on emitted SPIR-V (#884)
+# spirv-opt passes run on every assembled module unless --no-ssa: the RDNA2 register file the translation keeps in
+# Function arrays (%vgpr, %sgpr, ...) becomes SSA values (scalar replacement of every constant-indexed array, then
+# SSA rewrite), and what that leaves dead goes. The driver no longer digs the program out of array traffic (one
+# allocator compute shader: 3,079 loads and stores to 193, 194 KB to 106 KB).
+SSA_PASSES = ["--scalar-replacement=0", "--ssa-rewrite", "--ccp", "--simplify-instructions",
+              "--redundancy-elimination", "--eliminate-dead-code-aggressive", "--eliminate-dead-branches",
+              "--merge-blocks", "--eliminate-dead-variables"]
 FMT_LOAD_LOOP = True    # dynamic-format buffer_load_format through format_load_call (False: the unrolled form before)
 
 
@@ -18000,13 +18007,14 @@ def _run_spirv_tool(cmd, **kwargs):
         raise
 
 
-def assemble_spirv(sa, sv, asm_text=None, assembler="spirv-as", validate=True):
+def assemble_spirv(sa, sv, asm_text=None, assembler="spirv-as", validate=True, ssa=True):
     """Keep the assembled module out of the final path until validation succeeds.
 
     `assembler="spirv-as"` invokes the external spirv-as binary on `sa` (default);
     `assembler="python"` encodes `asm_text` (or reads `sa`) directly in memory with
     tools/spirv_asm.py, avoiding the spirv-as subprocess and temporary .spvasm I/O.
-    When `validate=False`, skip running `spirv-val` after assembly.
+    When `validate=False`, skip running `spirv-val` after assembly. `ssa` runs SSA_PASSES (spirv-opt) on the
+    assembled module before validation.
     """
     with tempfile.NamedTemporaryFile(prefix=".spirv-", suffix=".tmp", dir=os.path.dirname(sv), delete=False) as f:
         tmp = Path(f.name)
@@ -18037,10 +18045,28 @@ def assemble_spirv(sa, sv, asm_text=None, assembler="spirv-as", validate=True):
                     result.stdout = result.stdout.decode("utf-8", "replace")
                 if isinstance(result.stderr, bytes):
                     result.stderr = result.stderr.decode("utf-8", "replace")
+        val_cmd = ["spirv-val", "--target-env", "vulkan1.2", "--allow-offset-texture-operand"]  # offset: maintenance8
+        if result.returncode == 0 and ssa:
+            # The SSA form replaces the module only when spirv-opt succeeds and (with validate) the result passes
+            # spirv-val; otherwise the module stays as assembled, so the passes can never cost a shader.
+            opt = Path(str(tmp) + ".ssa")
+            try:
+                r = _run_spirv_tool(["spirv-opt", *SSA_PASSES, "--target-env=vulkan1.2", tmp.name, "-o", opt.name],
+                                    capture_output=True, text=True, cwd=folder)
+                if r.returncode == 0 and validate:
+                    r = _run_spirv_tool(val_cmd + [opt.name], capture_output=True, text=True, cwd=folder)
+                if r.returncode == 0:
+                    opt.replace(tmp)
+                    if validate:
+                        tmp.replace(sv)
+                        return r
+                else:
+                    print(f"warning: {os.path.basename(sv)}: SSA passes rejected, kept as assembled: "
+                          f"{(r.stderr or r.stdout or '').strip().splitlines()[:1]}", file=sys.stderr)
+            finally:
+                opt.unlink(missing_ok=True)
         if result.returncode == 0 and validate:
-            # Offset on non-gather: VK_KHR_maintenance8
-            result = _run_spirv_tool(["spirv-val", "--target-env", "vulkan1.2", "--allow-offset-texture-operand",
-                                     tmp.name], capture_output=True, text=True, cwd=folder)
+            result = _run_spirv_tool(val_cmd + [tmp.name], capture_output=True, text=True, cwd=folder)
         if result.returncode == 0:
             tmp.replace(sv)
         else:
@@ -18111,6 +18137,8 @@ def main():
     ap.add_argument("--assembler", choices=("spirv-as", "python"), default="spirv-as",
                     help="SPIR-V binary assembler: spirv-as (default, external binary) or python (in-process "
                          "tools/spirv_asm.py; skips writing .spvasm to disk when combined with --no-asm)")
+    ap.add_argument("--no-ssa", action="store_true",
+                    help="keep the register arrays: skip the spirv-opt SSA passes (SSA_PASSES) after assembly")
     ap.add_argument("--no-validate", action="store_true",
                     help="skip spirv-val after assembly (for running GPU tests without SPIRV-Tools when paired "
                          "with --assembler python)")
@@ -18304,13 +18332,14 @@ def main():
             with open(sa, "w", encoding="utf-8", newline="\n") as f:
                 f.write(asm)
         try:
-            r = assemble_spirv(sa, sv, asm_text=asm, assembler=a.assembler, validate=not a.no_validate)
+            r = assemble_spirv(sa, sv, asm_text=asm, assembler=a.assembler, validate=not a.no_validate,
+                               ssa=not a.no_ssa)
         except OSError as e:
             # A missing spirv-as/spirv-val fails every shader the same way; report it once as a setup
             # error (exit 2) instead of a FileNotFoundError traceback from the first one.
-            if e.filename not in ("spirv-as", "spirv-val"):
+            if e.filename not in ("spirv-as", "spirv-val", "spirv-opt"):
                 raise
-            print(f"ERROR: {e.filename} not found; install SPIRV-Tools (spirv-as, spirv-val) "
+            print(f"ERROR: {e.filename} not found; install SPIRV-Tools (spirv-as, spirv-opt, spirv-val) "
                   "and put it on PATH", file=sys.stderr)
             return 2
         if r.returncode == 0:
