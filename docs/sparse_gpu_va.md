@@ -187,7 +187,7 @@ the GPU only as the detiled images (they are detiled on the CPU from the section
   difference between the two.
 
 First a measurement: how much of the window's bound memory is texture-only, and how much of the mirrors is ever
-referenced (`BOOTYTRAP_RESIDENCY_REPORT`, the `residency:` log line).
+referenced (the `residency:` log line, every 10 s).
 
 ## Migration
 
