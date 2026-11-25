@@ -2740,14 +2740,24 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
             "pages; %llu changed by the title\n", (unsigned long long)state->mirror_recopies,
             (unsigned long long)state->mirror_overwrites, (unsigned long long)state->mirror_both,
             state->overwritten_pages.size(), (unsigned long long)state->mirror_cpu_changes);
+    // How far the shader reads each table (the index's table_extents): sp70's shader read past the 0x100 bytes saved
+    // before, and its replay could not see the descriptor behind the fault. A dynamically indexed table: 64 KiB.
+    std::array<std::int32_t, 32> extents{};
+    const bool extents_known = pipeline_table_extents(reinterpret_cast<const void*>(pipeline), extents);
     for (int i = 0; i < 16; ++i) {
         const std::uint64_t table = user_data[i];
         if (table < 0x10000 || table % 16) continue;
+        const std::uint64_t reach = !extents_known ? 0x100 : extents[i] < 0 ? 0x10000
+                                  : std::max<std::uint64_t>(0x100, std::uint64_t(extents[i]));
         std::uint32_t gpu[64] = {}, cpu[64] = {};
         const std::string where = state->diag_view(table, gpu, cpu, sizeof(gpu));
-        save(table, 0x100);
-        BT_WARN("gpu markers", "  s%d = 0x%llx as a table (%s): GPU%s%s\n", i, (unsigned long long)table, where.c_str(),
-                words(gpu, 64).c_str(), std::memcmp(gpu, cpu, sizeof(gpu)) ? (" | TITLE" + words(cpu, 64)).c_str() : "");
+        save(table, reach);
+        BT_WARN("gpu markers", "  s%d = 0x%llx as a table (%s, read to +0x%llx): GPU%s%s\n", i, (unsigned long long)table,
+                where.c_str(), (unsigned long long)reach, words(gpu, 64).c_str(),
+                std::memcmp(gpu, cpu, sizeof(gpu)) ? (" | TITLE" + words(cpu, 64)).c_str() : "");
+        int printed = 0;
+        for (std::uint64_t chunk = 0; chunk < reach; chunk += 0x100) {
+        if (chunk) state->diag_view(table + chunk, gpu, cpu, sizeof(gpu));
         for (int d = 0; d < 16; ++d) {
             const std::uint32_t* v = gpu + d * 4;
             const std::uint64_t base = v[0] | (std::uint64_t(v[1] & 0xffff) << 32);
@@ -2759,9 +2769,12 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
                 const bool raw = ((v[3] >> 28) & 3) == 3;
                 save(base, stride && !raw ? std::uint64_t(stride) * v[2] : v[2]);
             }
-            BT_WARN("gpu markers", "    V# at +0x%x: base 0x%llx stride %u records %u (%s): GPU%s%s\n", d * 16,
-                    (unsigned long long)base, (v[1] >> 16) & 0x3fff, v[2], at.c_str(), words(g, 16).c_str(),
-                    std::memcmp(g, c, sizeof(g)) ? (" | TITLE" + words(c, 16)).c_str() : "");
+            if (printed++ < 48)
+                BT_WARN("gpu markers", "    V# at +0x%llx: base 0x%llx stride %u records %u (%s): GPU%s%s\n",
+                        (unsigned long long)(chunk + d * 16), (unsigned long long)base, (v[1] >> 16) & 0x3fff, v[2],
+                        at.c_str(), words(g, 16).c_str(),
+                        std::memcmp(g, c, sizeof(g)) ? (" | TITLE" + words(c, 16)).c_str() : "");
+        }
         }
     }
     std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
@@ -5743,7 +5756,7 @@ public:
                 BT_DEBUG("d3d12", "%llu compute pipelines created in %.1f s\n",
                              static_cast<unsigned long long>(n), double(GetTickCount64() - first) / 1000.0);
         }
-        if (!module_facts(*library, *entry).loaded) {  // read once per module, not on every pipeline
+        if (!library->module_present(*entry)) {  // its first bytes, once per module
             BT_DEBUG("d3d12", "%s.spv is missing or not SPIR-V\n", entry->name.c_str());
             return E_FAIL;
         }
@@ -9005,6 +9018,25 @@ public:
         if (out) *out = nullptr;
         if (session) return refuse_protected_session("CreateCommittedResource1");
         return CreateCommittedResource(heap, heap_flags, desc, state, clear, riid, out);
+    }
+
+    // Sampler feedback is not emulated (the device reports D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED), but the console
+    // title creates its feedback views regardless (sp70: 372 calls). The view is written as a null descriptor, so a
+    // shader's feedback writes through it go nowhere instead of through whatever the slot held before.
+    void STDMETHODCALLTYPE CreateSamplerFeedbackUnorderedAccessView(ID3D12Resource* targeted, ID3D12Resource* feedback,
+                                                                    D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
+        d3d12_trace::record("ID3D12Device8::CreateSamplerFeedbackUnorderedAccessView");
+        if (destination.ptr) std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            const Resource* t = Resource::from<Resource>(targeted);
+            const Resource* f = Resource::from<Resource>(feedback);
+            BT_INFO("d3d12", "sampler feedback views are written null (not emulated): first one targets %llux%u "
+                    "format %d, feedback map %llux%u format %d\n",
+                    t ? (unsigned long long)t->desc().Width : 0ull, t ? t->desc().Height : 0u,
+                    t ? int(t->desc().Format) : -1, f ? (unsigned long long)f->desc().Width : 0ull,
+                    f ? f->desc().Height : 0u, f ? int(f->desc().Format) : -1);
+        }
     }
 
     HRESULT STDMETHODCALLTYPE CreateCommittedResource2(const D3D12_HEAP_PROPERTIES* heap, D3D12_HEAP_FLAGS heap_flags,
