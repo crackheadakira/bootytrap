@@ -4464,6 +4464,33 @@ void refresh_title_textures() {
     for (const auto& e : written_events) written.insert({e.section, e.offset});
     const std::uint64_t epoch = g_gpu_view_epoch.load(std::memory_order_acquire);
     std::vector<GpuBacking> now_pages;
+    // A streamed texture (slot 133) the title has released holds only the reference taken here: it is retired like
+    // one replaced in its memory (sp40: the title evicts textures without reusing their pages, and 9,500 stayed live).
+    if (poll) {
+        const std::uint64_t presents = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
+        const std::uint64_t executes = bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed);
+        std::size_t by_origin[2] = {}, released = 0;
+        std::erase_if(g_title_textures, [&](const TitleTexture& t) {
+            if (t.origin == 133 && t.resource) {
+                t.resource->AddRef();
+                if (t.resource->Release() == 1) {
+                    g_retired_textures.push_back({t.resource, presents + kRetireAfterPresents,
+                                                  executes + kRetireAfterExecutes, now + kRetireAfterMs});
+                    ++released;
+                    return true;
+                }
+            }
+            ++by_origin[t.origin == 133 ? 0 : 1];
+            return false;
+        });
+        static ULONGLONG said = 0;
+        if (now - said >= 5000) {
+            said = now;
+            BT_INFO("d3d12_xs", "title textures live: %zu streamed (slot 133), %zu from views (slot 70); %zu released "
+                    "by the title this poll, %zu waiting to be freed\n", by_origin[0], by_origin[1], released,
+                    g_retired_textures.size());
+        }
+    }
     for (TitleTexture& t : g_title_textures) {
         if (!t.ready) {
             if (poll) make_title_texture_ready(t, &holes);
