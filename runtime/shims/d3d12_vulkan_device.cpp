@@ -2127,6 +2127,11 @@ void residency_report() {
         }
     }
     const auto mib = [](std::uint64_t pages) { return (unsigned long long)(pages * 64 / 1024); };
+    std::uint64_t gpu_count = 0, gpu_allocated = 0, gpu_footprint = 0;
+    rt::d3d12_xs::gpu_texture_aliasing(gpu_count, gpu_allocated, gpu_footprint);
+    BT_INFO("residency", "GPU-written textures at console addresses: %llu live, %llu MiB allocated, %llu MiB footprint\n",
+            (unsigned long long)gpu_count, (unsigned long long)(gpu_allocated >> 20),
+            (unsigned long long)(gpu_footprint >> 20));
     BT_INFO("residency", "window: %llu MiB bound to title memory: %llu MiB only under textures, %llu MiB read as "
             "buffers, %llu MiB both, %llu MiB neither | mirrors: %llu MiB, %llu MiB referenced | %llu MiB referenced "
             "in all, %zu texture ranges\n", mib(bound), mib(texture_only), mib(buffer_only), mib(both), mib(neither),
