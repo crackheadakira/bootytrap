@@ -1186,6 +1186,8 @@ struct Probe {
     bool diag = false;                 // recorded during a frame the diagnostic run logs (src/diag_log.h)
     std::vector<ID3D12Resource*> diag_targets;  // render and depth targets a diag list bound, snapshot at its Close
     ID3D12Resource* diag_rt0 = nullptr;  // the render target in slot 0, snapshot after each draw (diag_snapshot_draw)
+    D3D12_INDEX_BUFFER_VIEW diag_ib{};   // the views small indexed draws print their vertices from
+    D3D12_VERTEX_BUFFER_VIEW diag_vb0{};
     unsigned diag_draws = 0;             // draws this diag list recorded
 };
 
@@ -1428,7 +1430,41 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
     case 139: dg::log("L%u reset", self->id); break;
     case 9: dg::log("L%u close", self->id); break;
     case 12: dg::log("L%u DRAW %llu verts x %llu inst (first %llu)%s", self->id, a1, a2, a3, self->rect ? " RECTLIST" : ""); break;
-    case 13: dg::log("L%u DRAW INDEXED %llu idx x %llu inst", self->id, a1, a2); break;
+    case 13: {
+        dg::log("L%u DRAW INDEXED %llu idx x %llu inst (first index %llu, base vertex %lld)", self->id, a1, a2, a3,
+                (long long)std::int32_t(a4));
+        // DEBUG: a small draw's indices and vertices (sp26: Scaleform's 6-index mask quad drew a hollow frame).
+        const auto& ib = self->diag_ib;
+        const auto& vb = self->diag_vb0;
+        if (a1 > 12 || !ib.BufferLocation || !vb.BufferLocation || !vb.StrideInBytes) break;
+        const unsigned isize = ib.Format == DXGI_FORMAT_R32_UINT ? 4 : 2;
+        if ((a3 + a1) * isize > ib.SizeInBytes) break;
+        std::string text;
+        for (std::uint64_t i = 0; i < a1; ++i) {
+            std::uint32_t index = 0;
+            std::memcpy(&index, reinterpret_cast<const std::uint8_t*>(ib.BufferLocation) + (a3 + i) * isize, isize);
+            const std::uint64_t vertex = std::uint64_t(std::int64_t(index) + std::int32_t(a4));
+            char b[48];
+            std::snprintf(b, sizeof(b), " %u", index);
+            text += b;
+            if ((vertex + 1) * vb.StrideInBytes > vb.SizeInBytes) {
+                dg::log("L%u   index %u: vertex past the buffer", self->id, index);
+                continue;
+            }
+            const auto* w = reinterpret_cast<const std::uint32_t*>(vb.BufferLocation + vertex * vb.StrideInBytes);
+            std::string words;
+            for (unsigned k = 0; k < vb.StrideInBytes / 4 && k < 8; ++k) {
+                float f;
+                std::memcpy(&f, &w[k], 4);
+                char c[40];
+                std::snprintf(c, sizeof(c), " %08x(%g)", w[k], f);
+                words += c;
+            }
+            dg::log("L%u   vertex %llu:%s", self->id, (unsigned long long)vertex, words.c_str());
+        }
+        dg::log("L%u   indices:%s", self->id, text.c_str());
+        break;
+    }
     case 20: dg::log("L%u topology %llu", self->id, a1); break;
     case 21: {
         const auto* v = reinterpret_cast<const D3D12_VIEWPORT*>(a2);
@@ -1466,6 +1502,7 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
     case 44: dg::log("L%u root CBV [%llu] = 0x%llx: %s", self->id, a1, a2, rt::d3d12::diag_describe_va(a2).c_str()); break;
     case 47: {
         const auto* v = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1);
+        self->diag_ib = v ? *v : D3D12_INDEX_BUFFER_VIEW{};
         if (v) dg::log("L%u index buffer 0x%llx size %u fmt %u: %s", self->id, (unsigned long long)v->BufferLocation,
                        v->SizeInBytes, unsigned(v->Format), v->BufferLocation ? rt::d3d12::diag_describe_va(v->BufferLocation).c_str() : "-");
         else dg::log("L%u index buffer null", self->id);
@@ -1474,6 +1511,7 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
     case 48:
         for (UINT i = 0; a3 && i < UINT(a2); ++i) {
             const auto& v = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3)[i];
+            if (a1 + i == 0) self->diag_vb0 = v;
             dg::log("L%u vertex buffer [%llu] 0x%llx stride %u size %u: %s", self->id, a1 + i,
                     (unsigned long long)v.BufferLocation, v.StrideInBytes, v.SizeInBytes,
                     v.BufferLocation ? rt::d3d12::diag_describe_va(v.BufferLocation).c_str() : "-");
