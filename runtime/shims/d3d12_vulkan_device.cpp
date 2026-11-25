@@ -10914,10 +10914,25 @@ void* title_upload_block(std::size_t bytes) {
         // (sync_title_arena), and the layer's own arena ranges are reserved in the address space, so a free range
         // there collides with nothing.
         const std::uint64_t high = std::max<std::uint64_t>(state->window.arena_bound, 0x100000000ull);
+        // First where Wine puts it: any committed memory inside the window works, below 4 GiB through the arena's copy
+        // of referenced title memory (sync_title_arena), above it through the window's CPU pages (sp71: a range the
+        // walk below reported free could not be allocated, as Wine keeps reserved areas it shows as free).
+        for (const std::size_t want : {std::size_t(16) << 20, std::size_t(4) << 20, std::size_t(1) << 20}) {
+            void* p = VirtualAlloc(nullptr, want, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!p) continue;
+            const auto at = reinterpret_cast<std::uint64_t>(p);
+            if (at >= 0x10000 && at + want <= state->window.size) {
+                g_upload_base = static_cast<std::uint8_t*>(p);
+                g_upload_region = want;
+                break;
+            }
+            VirtualFree(p, 0, MEM_RELEASE);
+        }
         // Smaller regions where the space is fragmented (sp68: no free 64 MiB below 4 GiB either); the BVH
         // builder asks for count * 40 bytes.
         for (const std::size_t want : {std::size_t(64) << 20, std::size_t(16) << 20, std::size_t(4) << 20,
                                        std::size_t(1) << 20}) {
+            if (g_upload_base) break;
             std::uint64_t at = highest_free(high, state->window.size, want);
             if (!at) at = highest_free(0x10000ull, std::min<std::uint64_t>(state->arena.size, 0x100000000ull), want);
             if (!at) continue;
