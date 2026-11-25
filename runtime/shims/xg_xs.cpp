@@ -551,8 +551,84 @@ bool console_layout(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, Cons
     return true;
 }
 
+// Single-mip volumes in SW_4KB_S: 4 KiB tiles of the 3D pattern (addrlib GFX10_SW_4K_S3_PATINFO), tiles in x, then y,
+// then z order (docs/textures_arrays.md; sp23: the 17x17x17 colour-grading LUTs came out smooth with it).
+struct VolumeLayout {
+    std::uint32_t element_bytes = 0, log = 0, block_w = 0, block_h = 0, block_d = 0, tiles_x = 0, tiles_y = 0;
+    std::uint64_t size = 0;
+};
+
+// Per byte-address bit of a 4 KiB tile: 0 none, 1..: x bit n-1, -1..: y bit -n-1, 101..: z bit n-101.
+constexpr std::int8_t kVolumePattern4K[5][12] = {
+    {1, 2, 101, -1, 102, -2, 3, 103, -3, 4, 104, -4},
+    {0, 1, 101, -1, 102, -2, 2, 103, -3, 3, 104, -4},
+    {0, 0, 1, -1, 101, -2, 2, 102, -3, 3, 103, -4},
+    {0, 0, 0, 1, 101, -1, 2, 102, -2, 3, 103, -3},
+    {0, 0, 0, 0, 101, -1, 1, 102, -2, 2, 103, -3},
+};
+constexpr std::uint32_t kVolumeTile4K[5][3] = {{16, 16, 16}, {8, 16, 16}, {8, 16, 8}, {8, 8, 8}, {4, 8, 8}};
+
+bool volume_layout(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, VolumeLayout& out) {
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D || swizzle != 5 || desc.MipLevels > 1) return false;
+    const FormatShape shape = format_shape(static_cast<std::uint32_t>(desc.Format));
+    if (shape.block_dim != 1) return false;
+    out = {};
+    switch (shape.block_bytes) {
+    case 1: out.log = 0; break;
+    case 2: out.log = 1; break;
+    case 4: out.log = 2; break;
+    case 8: out.log = 3; break;
+    case 16: out.log = 4; break;
+    default: return false;
+    }
+    out.element_bytes = shape.block_bytes;
+    out.block_w = kVolumeTile4K[out.log][0];
+    out.block_h = kVolumeTile4K[out.log][1];
+    out.block_d = kVolumeTile4K[out.log][2];
+    const std::uint64_t depth = std::max<UINT>(desc.DepthOrArraySize, 1);
+    out.tiles_x = std::uint32_t((desc.Width + out.block_w - 1) / out.block_w);
+    out.tiles_y = (desc.Height + out.block_h - 1) / out.block_h;
+    const std::uint64_t tiles_z = (depth + out.block_d - 1) / out.block_d;
+    out.size = std::uint64_t{out.tiles_x} * out.tiles_y * tiles_z * 4096;
+    return desc.Width && desc.Height;
+}
+
+bool detile_volume(const D3D12_RESOURCE_DESC& desc, const VolumeLayout& v, const std::uint8_t* base,
+                   std::vector<std::uint8_t>& linear, std::uint32_t& row_pitch, std::uint32_t& slice_pitch) {
+    const std::uint32_t w = std::uint32_t(desc.Width), h = desc.Height, d = std::max<UINT>(desc.DepthOrArraySize, 1);
+    const std::size_t eb = v.element_bytes;
+    row_pitch = std::uint32_t(w * eb);
+    slice_pitch = row_pitch * h;
+    linear.assign(std::size_t(slice_pitch) * d, std::uint8_t{0});
+    const auto& pattern = kVolumePattern4K[v.log];
+    // axis 0 x, 1 y, 2 z
+    const auto in_tile = [&](std::uint32_t value, int axis) {
+        std::uint32_t offset = 0;
+        for (int bit = 0; bit < 12; ++bit) {
+            const int s = pattern[bit];
+            const int source = axis == 0 ? (s > 0 && s < 100 ? s - 1 : -1)
+                             : axis == 1 ? (s < 0 ? -s - 1 : -1)
+                                         : (s >= 101 ? s - 101 : -1);
+            if (source >= 0 && (value >> source) & 1) offset |= 1u << bit;
+        }
+        return offset;
+    };
+    std::vector<std::uint32_t> x_off(w);
+    for (std::uint32_t x = 0; x < w; ++x) x_off[x] = (x / v.block_w) * 4096 + in_tile(x, 0);
+    for (std::uint32_t z = 0; z < d; ++z) {
+        const std::uint64_t z_base = std::uint64_t{z / v.block_d} * v.tiles_x * v.tiles_y * 4096 + in_tile(z, 2);
+        for (std::uint32_t y = 0; y < h; ++y) {
+            const std::uint64_t row = z_base + std::uint64_t{y / v.block_h} * v.tiles_x * 4096 + in_tile(y, 1);
+            std::uint8_t* out = linear.data() + std::size_t(z) * slice_pitch + std::size_t(y) * row_pitch;
+            for (std::uint32_t x = 0; x < w; ++x) std::memcpy(out + x * eb, base + row + x_off[x], eb);
+        }
+    }
+    return true;
+}
+
 // The bytes a texture with this layout word takes in title memory: the console layout's size, or 0 when it has none.
 std::uint64_t tiled_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle) {
+    if (VolumeLayout volume; volume_layout(desc, swizzle, volume)) return volume.size;
     ConsoleLayout layout;
     return console_layout(desc, swizzle, layout) ? layout.size : 0;
 }
@@ -562,6 +638,8 @@ std::uint64_t tiled_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle)
 bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t sub,
                        const std::uint8_t* base, std::uint64_t size, std::vector<std::uint8_t>& linear,
                        std::uint32_t& row_pitch, std::uint32_t& slice_pitch) {
+    if (VolumeLayout volume; volume_layout(desc, swizzle, volume))
+        return sub == 0 && size >= volume.size && detile_volume(desc, volume, base, linear, row_pitch, slice_pitch);
     ConsoleLayout layout;
     if (!console_layout(desc, swizzle, layout) || sub >= layout.mips.size() || size < layout.size) return false;
     const ConsoleMip& m = layout.mips[sub];
