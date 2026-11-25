@@ -7371,12 +7371,22 @@ public:
             const bool typed_bgra8_listed = r && !typed_rgba8 && rgba8_any_order(rd.Format) &&
                                             r->has_castable_formats();
             if (rd.Format == DXGI_FORMAT_A8_UNORM || (desc && desc->Format == DXGI_FORMAT_A8_UNORM)) {
-                if (rd.Format == DXGI_FORMAT_A8_UNORM && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
-                    (!desc || desc->Format == DXGI_FORMAT_UNKNOWN || desc->Format == DXGI_FORMAT_A8_UNORM) &&
-                    a_unorm_attachments.load())
+                const bool a8_target = rd.Format == DXGI_FORMAT_A8_UNORM &&
+                                       (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && a_unorm_attachments.load();
+                if (a8_target && (!desc || desc->Format == DXGI_FORMAT_UNKNOWN || desc->Format == DXGI_FORMAT_A8_UNORM))
                     view.format = static_cast<bootytrap::ColorViewFormat>(VK_FORMAT_A8_UNORM_KHR);
+                // An R8 view of an A8 texture: the image's R8_UNORM storage, listed in its formats.
+                else if (a8_target && (desc->Format == DXGI_FORMAT_R8_UNORM || desc->Format == DXGI_FORMAT_R8_TYPELESS))
+                    view.format = static_cast<bootytrap::ColorViewFormat>(VK_FORMAT_R8_UNORM);
                 else
                     view = {};
+                // DEBUG: Scaleform's gradient mask (an A8 target) stayed zero in sp23 and no A8 pipeline was built in sp24.
+                static std::atomic<int> said{0};
+                if (said.fetch_add(1, std::memory_order_relaxed) < 16)
+                    BT_INFO("d3d12", "A8 RTV: resource %llux%u format %d flags 0x%x, view format %d dimension %d -> %s\n",
+                            (unsigned long long)rd.Width, rd.Height, int(rd.Format), unsigned(rd.Flags),
+                            desc ? int(desc->Format) : -1, desc ? int(desc->ViewDimension) : -1,
+                            !view.resource ? "REFUSED" : int(view.format) == int(VK_FORMAT_R8_UNORM) ? "R8 view" : "A8 view");
             } else if (rd.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
                        (desc && desc->Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
                 if (rd.Format != DXGI_FORMAT_R9G9B9E5_SHAREDEXP || !(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
