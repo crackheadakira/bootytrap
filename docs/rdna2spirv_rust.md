@@ -14,7 +14,14 @@ Status: in progress. Ported and identical to the Python (2026-11-24/25):
 | Stage set-up (PS/VS/GS/MS/CS), DXBC readers | `rdna2spirv.py` | `src/codegen/{translate,setup}.rs`, `src/dxbc.rs` | all 26,503 + 29 contexts with an empty body (`ctx`) |
 | `shader_meta` | `shader_meta.py` | `src/shader_meta.rs` | all 26,503 + 29 (`meta`) |
 
-Next: phase 3, the `_insn` chain in chain order (its families are interleaved and the first match wins), chunk by
+Parked 2026-11-25 (user: fix the remaining shader failures in Python first, then the R* logo). Phase 3 state:
+`src/codegen/insn.rs` has all 190 `_insn` conditions in chain order (`branch()`); 17 bodies are ported (B1, B8-B12,
+B144/B145/B154/B155 compares without f16/f64, B169-B172, B181, B182, B188). On `rdna2spirv synth ... --per-form 3`
+(12,999 programs) 6,408 are identical, 6,224 Python-accepted ones are still "not ported", 0 failures. Largest
+remaining: v_fma_mix (B132), images (B19/B33), v_mad/v_mac (B134), v_mul_legacy (B114), SDWA/DPP, scalar memory
+(B119), buffer loads (B63). Fixes made to the Python meanwhile must be ported too (the synth/corpus parity shows them).
+
+Next (when resumed): phase 3, the `_insn` chain in chain order (its families are interleaved and the first match wins), chunk by
 chunk, each checked on `rdna2spirv synth <disasm> <out> [--per-form N]` programs with `compare.sh module`.
 
 Phase 1 notes: the generator lives in `src/codegen/` (`gen` is a reserved word in Rust 2024). `assemble` still
