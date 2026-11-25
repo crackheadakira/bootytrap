@@ -37,8 +37,8 @@
 #include "../src/log.h"
 
 namespace rt::xg {
-// The console's 64 KiB tiles of a texture, from its compact mip chain (console_layout): the mip tail first, at tile 0,
-// then the standard mips from the smallest, each slice of an array after the other in each mip.
+// The console's 64 KiB tiles of a texture as its GetResourceTiling reports them: one slice's compact mip chain
+// (console_layout: the mip tail first, at tile 0, then the standard mips from the smallest), the slices after it.
 struct ConsoleTiles {
     std::uint32_t mips = 0, standard_mips = 0, slices = 0, total = 0;
     std::uint32_t width[15] = {}, height[15] = {};       // standard mips' size in tiles
@@ -642,14 +642,21 @@ bool detile_volume(const D3D12_RESOURCE_DESC& desc, const VolumeLayout& v, const
     return true;
 }
 
+// The retail streamer takes these as one slice's chain (TexStream_MipTilesFromXG, FUN_1403441f0): mip m of slice s is
+// read from the archive at start[m] + s * total / slices tiles, and written at slices * start[m] tiles in memory with
+// its slices after each other (FUN_144ed31e0), which is the mip-major array console_layout detiles. sp31: offsets of
+// the whole array's chain read the tail of an 8-slice BC5 array from inside its compressed chunk (game+0x4ffd868).
 bool console_tiles(const D3D12_RESOURCE_DESC& desc, ConsoleTiles& out) {
+    D3D12_RESOURCE_DESC one = desc;
+    one.DepthOrArraySize = 1;
     ConsoleLayout layout;
-    if (!console_layout(desc, 9, layout) || layout.mips.size() > 15) return false;  // 9: a 64 KiB mode
+    if (!console_layout(one, 9, layout) || layout.mips.size() > 15) return false;  // 9: a 64 KiB mode
     out = {};
     out.mips = std::uint32_t(layout.mips.size());
     out.slices = std::max<UINT>(desc.DepthOrArraySize, 1);
-    out.total = std::uint32_t(layout.size / layout.tile_bytes);
-    out.tail_stride = 1;
+    const std::uint32_t per_slice = std::uint32_t(layout.size / layout.tile_bytes);
+    out.total = per_slice * out.slices;
+    out.tail_stride = per_slice;
     for (std::uint32_t m = 0; m < out.mips; ++m) {
         const ConsoleMip& mip = layout.mips[m];
         if (mip.in_tail) break;
@@ -657,7 +664,7 @@ bool console_tiles(const D3D12_RESOURCE_DESC& desc, ConsoleTiles& out) {
         out.width[m] = (mip.blocks_w + layout.block_w - 1) / layout.block_w;
         out.height[m] = (mip.blocks_h + layout.block_h - 1) / layout.block_h;
         out.start[m] = std::uint32_t(mip.offset / layout.tile_bytes);
-        out.slice_stride[m] = std::uint32_t((out.slices > 1 ? mip.slice_stride : 0) / layout.tile_bytes);
+        out.slice_stride[m] = per_slice;
     }
     return true;
 }
