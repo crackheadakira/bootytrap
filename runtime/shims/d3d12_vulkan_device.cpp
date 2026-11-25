@@ -588,6 +588,184 @@ int dxil_program_kind(const D3D12_SHADER_BYTECODE& code) {
     return -1;
 }
 
+// Per distinct shader bytecode the engine passes (an SGD5 record, a DXBC container or a bare FSSM blob): what pipeline
+// creation reads from it, worked out once. The title describes ~70,000 pipelines at boot over far fewer shaders, and each
+// stage cost two inflations (SGD5 record, then XBCH) and a SHA-256 of the program, ~0.35 ms, on every pipeline.
+struct ShaderInfo {
+    std::size_t container_size = 0;   // the unpacked container's bytes, as the cached-PSO key counts them
+    bool keyed_by_checksum = false;   // a DXBC container with a checksum at bytes 4..19 (key_shader)
+    std::array<std::uint8_t, 16> checksum{};
+    std::uint64_t fnv = 0;            // FNV-1a of the container when it has no checksum
+    int program_kind = -1;            // dxil_program_kind of the container
+    std::string fssm_sha256;          // empty: the bytecode holds no FSSM program
+    mutable std::mutex fssm_mutex;
+    mutable std::shared_ptr<const std::vector<std::uint8_t>> fssm;  // made on first use: shaders reading their code
+};
+
+namespace {
+struct BytesKey {
+    std::uint64_t a, b;
+    std::size_t size;
+    bool operator==(const BytesKey&) const = default;
+};
+struct BytesKeyHash {
+    std::size_t operator()(const BytesKey& k) const { return std::size_t(k.a ^ (k.b * 0x9E3779B97F4A7C15ull)); }
+};
+
+// Two independent 64-bit multiply-mix lanes over the bytes: a 128-bit identity, several GB/s.
+BytesKey bytes_key(const std::uint8_t* p, std::size_t n) {
+    std::uint64_t a = 0x9E3779B97F4A7C15ull ^ n, b = 0xC2B2AE3D27D4EB4Full + n;
+    const auto mix = [&](std::uint64_t w) {
+        a = (a ^ w) * 0xff51afd7ed558ccdull;
+        a ^= a >> 29;
+        b = (b + w) * 0xc4ceb9fe1a85ec53ull;
+        b ^= b >> 31;
+    };
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        std::uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        mix(w);
+    }
+    if (i < n) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, p + i, n - i);
+        mix(w ^ 0x8000000000000000ull);
+    }
+    a ^= a >> 33;
+    a *= 0xff51afd7ed558ccdull;
+    b ^= b >> 33;
+    b *= 0xc4ceb9fe1a85ec53ull;
+    return {a ^ (a >> 33), b ^ (b >> 33), n};
+}
+
+std::shared_mutex g_shader_info_mutex;
+std::atomic<std::uint64_t> g_shader_info_lookups{0}, g_shader_info_made{0};
+std::unordered_map<BytesKey, std::unique_ptr<ShaderInfo>, BytesKeyHash> g_shader_info;
+}  // namespace
+
+// The record for `code`, made on first sight; null for empty bytecode. Kept for the life of the process.
+const ShaderInfo* shader_info(const D3D12_SHADER_BYTECODE& code) {
+    const auto* bytes = static_cast<const std::uint8_t*>(code.pShaderBytecode);
+    if (!bytes || !code.BytecodeLength) return nullptr;
+    const BytesKey key = bytes_key(bytes, code.BytecodeLength);
+    g_shader_info_lookups.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::shared_lock lock(g_shader_info_mutex);
+        if (const auto it = g_shader_info.find(key); it != g_shader_info.end()) return it->second.get();
+    }
+    auto info = std::make_unique<ShaderInfo>();
+    const std::span<const std::uint8_t> original(bytes, code.BytecodeLength);
+    const std::vector<std::uint8_t> unpacked = bootytrap::sgd5_container(original);
+    const std::span<const std::uint8_t> c = unpacked.empty() ? original : std::span<const std::uint8_t>(unpacked);
+    info->container_size = c.size();
+    if (c.size() >= 20 && std::memcmp(c.data(), "DXBC", 4) == 0 &&
+        std::any_of(c.data() + 4, c.data() + 20, [](std::uint8_t v) { return v != 0; })) {
+        info->keyed_by_checksum = true;
+        std::memcpy(info->checksum.data(), c.data() + 4, 16);
+    } else {
+        std::uint64_t h = 0xcbf29ce484222325ull;
+        for (const std::uint8_t v : c) h = (h ^ v) * 0x100000001b3ull;
+        info->fnv = h;
+    }
+    info->program_kind = dxil_program_kind(D3D12_SHADER_BYTECODE{c.data(), c.size()});
+    const std::vector<std::uint8_t> fssm = bootytrap::fssm_program(c);
+    if (!fssm.empty()) info->fssm_sha256 = bootytrap::sha256_hex(fssm);
+    g_shader_info_made.fetch_add(1, std::memory_order_relaxed);
+    std::unique_lock lock(g_shader_info_mutex);
+    const auto [it, fresh] = g_shader_info.emplace(key, std::move(info));
+    return it->second.get();
+}
+
+// The FSSM program of a shader whose record says it has one (inflated again, once, when a pipeline copies it).
+std::shared_ptr<const std::vector<std::uint8_t>> shader_fssm(const ShaderInfo& info, const D3D12_SHADER_BYTECODE& code) {
+    std::lock_guard lock(info.fssm_mutex);
+    if (!info.fssm) {
+        const std::span<const std::uint8_t> original(static_cast<const std::uint8_t*>(code.pShaderBytecode),
+                                                     code.BytecodeLength);
+        const std::vector<std::uint8_t> unpacked = bootytrap::sgd5_container(original);
+        info.fssm = std::make_shared<const std::vector<std::uint8_t>>(
+            bootytrap::fssm_program(unpacked.empty() ? original : std::span<const std::uint8_t>(unpacked)));
+    }
+    return info.fssm;
+}
+
+// DEBUG: pipeline creation cost at boot (sp70: ~70,000 PSOs before the first UI). One line every 5,000 creations.
+struct PsoTimer {
+    const int kind;  // 0 graphics, 1 compute
+    const ULONGLONG start = GetTickCount64();
+    LARGE_INTEGER t0{};
+    explicit PsoTimer(int k) : kind(k) { QueryPerformanceCounter(&t0); }
+    ~PsoTimer() {
+        static std::atomic<std::uint64_t> count[2]{}, ns[2]{};
+        LARGE_INTEGER t1{}, f{};
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&f);
+        ns[kind] += std::uint64_t(double(t1.QuadPart - t0.QuadPart) * 1e9 / double(f.QuadPart));
+        const std::uint64_t n = ++count[kind];
+        if ((count[0] + count[1]) % 5000 == 0)
+            BT_INFO("d3d12", "pipelines created: %llu graphics (mean %.0f us), %llu compute (mean %.0f us); shader "
+                    "records %llu made of %llu looked up\n", (unsigned long long)count[0].load(),
+                    count[0] ? double(ns[0]) / 1e3 / double(count[0]) : 0.0, (unsigned long long)count[1].load(),
+                    count[1] ? double(ns[1]) / 1e3 / double(count[1]) : 0.0,
+                    (unsigned long long)g_shader_info_made.load(), (unsigned long long)g_shader_info_lookups.load());
+        (void)n;
+    }
+};
+
+// The pipeline layouts: one per (device, push-constant stages, set 0 or none), shared by every pipeline and kept for the
+// device's life. They were made and destroyed per pipeline (~70,000 at boot) for a handful of distinct layouts.
+VkPipelineLayout shared_pipeline_layout(VkDevice device, PFN_vkCreatePipelineLayout create, VkShaderStageFlags push_stages,
+                                        VkDescriptorSetLayout set0) {
+    static std::mutex mutex;
+    static std::map<std::tuple<VkDevice, VkShaderStageFlags, VkDescriptorSetLayout>, VkPipelineLayout> layouts;
+    std::lock_guard lock(mutex);
+    const auto key = std::make_tuple(device, push_stages, set0);
+    if (const auto it = layouts.find(key); it != layouts.end()) return it->second;
+    const VkPushConstantRange push{push_stages, 0, sizeof(bootytrap::ShaderUserData)};
+    VkPipelineLayoutCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    info.pushConstantRangeCount = 1;
+    info.pPushConstantRanges = &push;
+    if (set0) {
+        info.setLayoutCount = 1;
+        info.pSetLayouts = &set0;
+    }
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (create(device, &info, nullptr, &layout) != VK_SUCCESS) return VK_NULL_HANDLE;
+    layouts.emplace(key, layout);
+    return layout;
+}
+
+// What graphics pipeline creation checks in a library module, read once per module instead of copying its words on
+// every pipeline (~450 KiB a module, two stages a pipeline, ~70,000 pipelines at boot).
+struct ModuleFacts {
+    bool loaded = false;
+    bootytrap::conservative_raster::InnerCoverageRequirements inner{};
+    bool writable_storage = false;
+};
+
+namespace {
+std::mutex g_module_facts_mutex;
+std::unordered_map<const bootytrap::ShaderEntry*, ModuleFacts> g_module_facts;
+}  // namespace
+
+ModuleFacts module_facts(const bootytrap::ShaderLibrary& library, const bootytrap::ShaderEntry& entry) {
+    {
+        std::lock_guard lock(g_module_facts_mutex);
+        if (const auto it = g_module_facts.find(&entry); it != g_module_facts.end()) return it->second;
+    }
+    ModuleFacts facts;
+    const auto words = library.spirv_shared(entry);
+    if (!words->empty()) {
+        facts.loaded = true;
+        facts.inner = bootytrap::conservative_raster::inner_coverage_requirements(*words);
+        facts.writable_storage = bootytrap::spirv_declares_writable_storage(*words);
+    }
+    std::lock_guard lock(g_module_facts_mutex);
+    g_module_facts.emplace(&entry, facts);
+    return facts;
+}
+
 // The UNORM twin of an 8-bit sRGB format, the format its storage views take (no GPU stores to sRGB, and D3D12 names
 // the UNORM format for a UAV of an sRGB texture); any other format is its own.
 constexpr VkFormat srgb_storage_format(VkFormat format) {
@@ -4385,17 +4563,16 @@ struct UnpackedBytecode {
     }
 };
 
+// From the unpacked container (an SGD5 record keys as the container it unpacks to), through shader_info.
 void key_shader(bootytrap::cached_pso::KeyBuilder& key, const char* stage, const D3D12_SHADER_BYTECODE& code) {
-    const auto* bytes = static_cast<const std::uint8_t*>(code.pShaderBytecode);
-    const std::size_t size = bytes ? code.BytecodeLength : 0;
+    const ShaderInfo* info = shader_info(code);
+    const std::size_t size = info ? info->container_size : 0;
     key.tag(stage).u32(std::uint32_t(size)).u32(std::uint32_t(std::uint64_t(size) >> 32));
-    if (size >= 20 && std::memcmp(bytes, "DXBC", 4) == 0 &&
-        std::any_of(bytes + 4, bytes + 20, [](std::uint8_t b) { return b != 0; })) {
-        key.bytes(bytes + 4, 16);
+    if (info && info->keyed_by_checksum) {
+        key.bytes(info->checksum.data(), 16);
         return;
     }
-    std::uint64_t h = 0xcbf29ce484222325ull;
-    for (std::size_t i = 0; i < size; ++i) h = (h ^ bytes[i]) * 0x100000001b3ull;
+    const std::uint64_t h = info ? info->fnv : 0xcbf29ce484222325ull;
     key.u32(std::uint32_t(h)).u32(std::uint32_t(h >> 32));
 }
 
@@ -4803,12 +4980,12 @@ public:
         forget_table_extents(id());
         if (pipeline_.deferred) pipeline_.pipeline = pipeline_.deferred->cancel_or_wait();  // a running compile uses the layout
         if (pipeline_.pipeline) vk.vkDestroyPipeline(dev, pipeline_.pipeline, nullptr);
-        if (pipeline_.layout) vk.vkDestroyPipelineLayout(dev, pipeline_.layout, nullptr);
+        // pipeline_.layout and graphics_.layout are shared (shared_pipeline_layout): kept with the device.
         if (graphics_.pipeline) vk.vkDestroyPipeline(dev, graphics_.pipeline, nullptr);
         for (const auto& [unbound, built] : variants_) vk.vkDestroyPipeline(dev, built, nullptr);
         for (const auto& [formats, built] : format_variants_)
             if (built) vk.vkDestroyPipeline(dev, built, nullptr);
-        if (graphics_.layout) vk.vkDestroyPipelineLayout(dev, graphics_.layout, nullptr);
+
         if (code_bytes_) device_.arena_release(code_base_, code_bytes_, DeviceState::arena_shader);
     }
 
@@ -4895,8 +5072,12 @@ public:
         D3D12_SHADER_BYTECODE mesh_code{}, amp_code{};
         if (ms) mesh_code = *ms;
         if (as) amp_code = *as;
-        if (amp_code.pShaderBytecode && amp_code.BytecodeLength && dxil_program_kind(amp_code) == 13 &&
-            (!mesh_code.pShaderBytecode || !mesh_code.BytecodeLength || dxil_program_kind(mesh_code) == 14)) {
+        const auto kind_of = [](const D3D12_SHADER_BYTECODE& code) {
+            const ShaderInfo* info = shader_info(code);
+            return info ? info->program_kind : -1;
+        };
+        if (amp_code.pShaderBytecode && amp_code.BytecodeLength && kind_of(amp_code) == 13 &&
+            (!mesh_code.pShaderBytecode || !mesh_code.BytecodeLength || kind_of(mesh_code) == 14)) {
             std::swap(mesh_code, amp_code);
             log_once("a mesh shader in the stream's amplification subobject is taken as the mesh stage; bytes",
                      int(mesh_code.BytecodeLength));
@@ -4969,8 +5150,8 @@ public:
             VkShaderStageFlagBits bit;
             const D3D12_SHADER_BYTECODE& code;
             const bootytrap::ShaderEntry* entry = nullptr;
-            std::vector<std::uint8_t> fssm;
-            std::vector<std::uint32_t> words;
+            const ShaderInfo* info = nullptr;
+            std::vector<std::uint32_t> words;  // a copy of the module, only for a stage this pipeline patches
             bool patched = false;  // words differ from the library's module, so the recipe keeps them
         };
         Stage stages[3] = {mesh ? Stage{"ms", VK_SHADER_STAGE_MESH_BIT_EXT, *ms}
@@ -5002,13 +5183,12 @@ public:
                                                 desc.RasterizerState.DepthBiasClamp};
         for (Stage& stage : stages) {
             if (!stage.code.pShaderBytecode || !stage.code.BytecodeLength) continue;  // no PS: depth only
-            stage.fssm = bootytrap::fssm_program(
-                {static_cast<const std::uint8_t*>(stage.code.pShaderBytecode), stage.code.BytecodeLength});
-            if (stage.fssm.empty()) {
+            stage.info = shader_info(stage.code);
+            if (!stage.info || stage.info->fssm_sha256.empty()) {
                 log_once("shader bytecode holds no FSSM program; bytes", int(stage.code.BytecodeLength));
                 return E_INVALIDARG;
             }
-            const std::string hash = bootytrap::sha256_hex(stage.fssm);
+            const std::string& hash = stage.info->fssm_sha256;
             // Containers with the same program can differ in their input signature or bindings: a VS must have its
             // inputs fed by this input layout (else the layout check below reports it).
             const bool vertex = stage.bit == VK_SHADER_STAGE_VERTEX_BIT;
@@ -5056,9 +5236,9 @@ public:
                 }
                 code_stage = &stage;
             }
-            stage.words = library->spirv(*stage.entry);
-            if (stage.words.empty()) return E_FAIL;
-            const auto inner = bootytrap::conservative_raster::inner_coverage_requirements(stage.words);
+            const ModuleFacts facts = module_facts(*library, *stage.entry);
+            if (!facts.loaded) return E_FAIL;
+            const auto& inner = facts.inner;
             if (!inner.valid) return E_INVALIDARG;
             if (inner.fully_covered &&
                 (stage.bit != VK_SHADER_STAGE_FRAGMENT_BIT ||
@@ -5080,6 +5260,8 @@ public:
         }
         if (vs_stage.entry && ps_stage.entry && !gs_stage.entry && !ps_stage.entry->f16_halves.empty()) {
             std::string link_error;
+            if (vs_stage.words.empty()) vs_stage.words = library->spirv(*vs_stage.entry);
+            if (ps_stage.words.empty()) ps_stage.words = library->spirv(*ps_stage.entry);
             if (!bootytrap::link_f16_halves(vs_stage.words, *vs_stage.entry, ps_stage.words, *ps_stage.entry,
                                           &link_error)) {
                 BT_INFO("d3d12", "%s\n", link_error.c_str());
@@ -5095,7 +5277,7 @@ public:
             const bool pixel = stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT;
             const VkBool32 allowed = pixel ? device_.info.features.fragmentStoresAndAtomics
                                            : device_.info.features.vertexPipelineStoresAndAtomics;
-            if (allowed || !bootytrap::spirv_declares_writable_storage(stage.words)) continue;
+            if (allowed || !module_facts(*library, *stage.entry).writable_storage) continue;
             BT_INFO("d3d12", "%s (%s) writes a storage image or buffer, which needs the Vulkan feature %s; "
                          "the device does not have it enabled, so the pipeline is refused\n",
                          stage.entry->name.c_str(), stage.name,
@@ -5107,6 +5289,7 @@ public:
             // After the f16 link above, which can also edit the pixel shader's words.
             if (depth24_fragment && stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
                 std::string why;
+                if (stage.words.empty()) stage.words = library->spirv(*stage.entry);
                 std::vector<std::uint32_t> patched = bootytrap::depth24_patch_fragment(stage.words, depth24_bias, why);
                 if (patched.empty()) {
                     BT_INFO("d3d12", "%s keeps float depth on a D24 target stored as D32: %s\n",
@@ -5416,18 +5599,13 @@ public:
         for (const Stage& stage : stages)
             if (stage.bit != VK_SHADER_STAGE_GEOMETRY_BIT || device_.info.features.geometryShader)
                 graphics_.push_stages |= stage.bit;
-        const VkPushConstantRange push{graphics_.push_stages, 0, sizeof(bootytrap::ShaderUserData)};
-        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        layout_info.pushConstantRangeCount = 1;
-        layout_info.pPushConstantRanges = &push;
         VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
         if (uses_bindless) {
             set0_layout = device_.bindless->layout();
-            layout_info.setLayoutCount = 1;
-            layout_info.pSetLayouts = &set0_layout;
             graphics_.bindless_set = device_.bindless->set();
         }
-        if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &graphics_.layout) != VK_SUCCESS) return E_FAIL;
+        graphics_.layout = shared_pipeline_layout(dev, vk.vkCreatePipelineLayout, graphics_.push_stages, set0_layout);
+        if (!graphics_.layout) return E_FAIL;
 
         // Kept for variants: a draw that leaves a slot unbound needs this pipeline with that format undefined.
         graphics_.mesh = mesh;
@@ -5458,10 +5636,11 @@ public:
         }
 
         if (code_stage) {
+            const auto fssm = shader_fssm(*code_stage->info, code_stage->code);
             VkDeviceSize offset = 0;
-            if (!device_.arena_allocate(code_stage->fssm.size(), 256, offset, DeviceState::arena_shader)) return E_OUTOFMEMORY;
-            std::memcpy(device_.arena.mapped + offset, code_stage->fssm.data(), code_stage->fssm.size());
-            code_bytes_ = code_stage->fssm.size();
+            if (!device_.arena_allocate(fssm->size(), 256, offset, DeviceState::arena_shader)) return E_OUTOFMEMORY;
+            std::memcpy(device_.arena.mapped + offset, fssm->data(), fssm->size());
+            code_bytes_ = fssm->size();
             code_base_ = offset;
             graphics_.code_base = offset;
         }
@@ -5547,22 +5726,17 @@ public:
                 BT_DEBUG("d3d12", "%llu compute pipelines created in %.1f s\n",
                              static_cast<unsigned long long>(n), double(GetTickCount64() - first) / 1000.0);
         }
-        if (library->spirv_shared(*entry)->empty()) {
+        if (!module_facts(*library, *entry).loaded) {  // read once per module, not on every pipeline
             BT_DEBUG("d3d12", "%s.spv is missing or not SPIR-V\n", entry->name.c_str());
             return E_FAIL;
         }
-        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bootytrap::ShaderUserData)};
-        VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        layout_info.pushConstantRangeCount = 1;
-        layout_info.pPushConstantRanges = &push;
         VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
         if (entry->binding_count) {
             set0_layout = device_.bindless->layout();
-            layout_info.setLayoutCount = 1;
-            layout_info.pSetLayouts = &set0_layout;
             pipeline_.bindless_set = device_.bindless->set();
         }
-        if (vk.vkCreatePipelineLayout(dev, &layout_info, nullptr, &pipeline_.layout) != VK_SUCCESS) return E_FAIL;
+        pipeline_.layout = shared_pipeline_layout(dev, vk.vkCreatePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, set0_layout);
+        if (!pipeline_.layout) return E_FAIL;
         VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pipeline_info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -7897,6 +8071,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!desc) return E_INVALIDARG;
+        const PsoTimer timer(1);
         D3D12_COMPUTE_PIPELINE_STATE_DESC unpacked = *desc;
         UnpackedBytecode storage;
         storage.unpack(unpacked.CS);
@@ -7917,10 +8092,9 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!desc) return E_INVALIDARG;
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC unpacked = *desc;
-        UnpackedBytecode storage;
-        for (D3D12_SHADER_BYTECODE* code : {&unpacked.VS, &unpacked.PS, &unpacked.DS, &unpacked.HS, &unpacked.GS})
-            storage.unpack(*code);
+        const PsoTimer timer(0);
+        // The stages stay as passed (an SGD5 record is not unpacked here): shader_info unpacks each distinct one once.
+        const D3D12_GRAPHICS_PIPELINE_STATE_DESC& unpacked = *desc;
         bootytrap::cached_pso::Key key = pipeline_key(unpacked);
         if (const HRESULT hr = check_cached_pso(state_.pso_identity, key, desc->CachedPSO); FAILED(hr)) return hr;
         auto* pipeline = new PipelineState(state_);
@@ -8020,11 +8194,10 @@ public:
         if (!desc) return d3d12_trace::result(method, E_INVALIDARG);
         PipelineStream stream;
         if (const HRESULT hr = parse_pipeline_stream(*desc, stream); FAILED(hr)) return d3d12_trace::result(method, hr);
+        const PsoTimer timer(stream.has_cs ? 1 : 0);
+        // Graphics stages stay as passed (shader_info unpacks each distinct one once); compute is unpacked as before.
         UnpackedBytecode storage;
-        for (D3D12_SHADER_BYTECODE* code : {&stream.compute.CS, &stream.graphics.VS, &stream.graphics.PS,
-                                            &stream.graphics.DS, &stream.graphics.HS, &stream.graphics.GS, &stream.ms,
-                                            &stream.as})
-            storage.unpack(*code);
+        storage.unpack(stream.compute.CS);
         auto* pipeline = new PipelineState(state_);
         pipeline->attach_device(identity());
         const HRESULT hr = stream.has_cs ? pipeline->create_compute(stream.compute)
