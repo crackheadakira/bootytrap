@@ -1,11 +1,17 @@
 // BOOTYTRAP_FILE_WATCH=<substring>: logs every RPF9 path lookup whose path contains it, with the archive and the
-// entry's data offset, for game_scarlett_master.exe 1.0.2.1 (the RVAs below are checked before anything is patched)
+// entry's data offset. BOOTYTRAP_FILE_DUMP=<substring>: writes every file the game opens whose path contains it, as
+// the game's own stream reads it, into BOOTYTRAP_FILE_DUMP_DIR (default: the working directory).
+// For game_scarlett_master.exe 1.0.2.1 (the RVAs below are checked before anything is patched)
 #pragma once
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include "code_hooks.h"
 #include "log.h"
@@ -19,6 +25,12 @@ constexpr uint32_t kFindSlotRva = 0x62fd728;
 constexpr uint32_t kOpenSlotRva = 0x62fd4a8;
 constexpr uint8_t kFindPrologue[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53};
 constexpr uint8_t kOpenPrologue[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x4C, 0x89, 0xC7};
+constexpr uint32_t kStreamOpenRva = 0x1972d70;
+constexpr uint32_t kStreamReadRva = 0x51d2260;
+constexpr uint32_t kStreamCloseRva = 0x48b50;
+constexpr uint8_t kStreamOpenPrologue[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD3, 0x48, 0x89, 0xCF};
+constexpr uint8_t kStreamReadPrologue[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x44, 0x8B, 0x49, 0x20};
+constexpr uint8_t kStreamClosePrologue[] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x79, 0x24, 0x00, 0x48, 0x89, 0xCE};
 
 using FindFn = uint32_t (*)(void* packfile, const char* path);
 using OpenFn = uint64_t (*)(void* packfile, const char* path, uint64_t* out_offset);
@@ -26,10 +38,19 @@ using OffsetFn = uint64_t (*)(void* packfile, uint32_t handle);
 
 inline FindFn g_find = nullptr;
 inline OpenFn g_open = nullptr;
-inline OffsetFn g_entry_offset = nullptr;
-inline const char* g_filter = nullptr;
+using StreamOpenFn = void* (*)(const char* path, int read_only);
+using StreamReadFn = int (*)(void* stream, void* buffer, int size);
+using StreamCloseFn = void (*)(void* stream);
 
-inline bool matches(const char* path) { return path && std::strstr(path, g_filter); }
+inline OffsetFn g_entry_offset = nullptr;
+inline StreamOpenFn g_stream_open = nullptr;
+inline StreamReadFn g_stream_read = nullptr;
+inline StreamCloseFn g_stream_close = nullptr;
+inline const char* g_filter = nullptr;
+inline const char* g_dump_filter = nullptr;
+inline std::atomic<bool> g_dumping{false};
+
+inline bool matches(const char* path) { return g_filter && path && std::strstr(path, g_filter); }
 
 // rage string: inline when bit 7 of byte 15 is set (length in its low bits), else char* at +0
 inline const char* rage_string(const uint8_t* s, char* buf, std::size_t cap) {
@@ -85,6 +106,40 @@ inline uint64_t open_entry(void* packfile, const char* path, uint64_t* out_offse
     return r;
 }
 
+inline void dump_file(const char* path) {
+    void* stream = g_stream_open(path, 1);
+    if (!stream) {
+        BT_WARN("file-dump", "'%s': the second open failed\n", path);
+        return;
+    }
+    std::vector<char> data;
+    char chunk[1 << 16];
+    for (int n; (n = g_stream_read(stream, chunk, sizeof(chunk))) > 0;) data.insert(data.end(), chunk, chunk + n);
+    g_stream_close(stream);
+    std::string name = path;
+    for (char& c : name)
+        if (c == ':' || c == '/' || c == '\\') c = '_';
+    const char* dir = std::getenv("BOOTYTRAP_FILE_DUMP_DIR");
+    const std::string out = dir && *dir ? std::string(dir) + "\\" + name : name;
+    FILE* f = std::fopen(out.c_str(), "wb");
+    if (!f) {
+        BT_WARN("file-dump", "'%s': cannot create %s\n", path, out.c_str());
+        return;
+    }
+    std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+    BT_INFO("file-dump", "'%s': %zu bytes -> %s\n", path, data.size(), out.c_str());
+}
+
+inline void* stream_open(const char* path, int read_only) {
+    void* stream = g_stream_open(path, read_only);
+    if (stream && path && std::strstr(path, g_dump_filter) && !g_dumping.exchange(true)) {
+        dump_file(path);
+        g_dumping = false;
+    }
+    return stream;
+}
+
 inline uint8_t* make_jump_thunk(const void* close_to, const void* to) {
     uint8_t* t = hooks::alloc_near(close_to, 4096);
     if (!t) return nullptr;
@@ -111,15 +166,40 @@ inline bool patch_slot(uint8_t* base, uint32_t slot_rva, const void* expect, con
     return true;
 }
 
-// Before any image code runs
-inline void install(uint8_t* base) {
+inline void install_dump(uint8_t* base) {
+    g_dump_filter = std::getenv("BOOTYTRAP_FILE_DUMP");
+    if (!g_dump_filter || !*g_dump_filter) return;
+    uint8_t* open = base + kStreamOpenRva;
+    uint8_t* read = base + kStreamReadRva;
+    uint8_t* close = base + kStreamCloseRva;
+    if (std::memcmp(open, kStreamOpenPrologue, sizeof(kStreamOpenPrologue)) ||
+        std::memcmp(read, kStreamReadPrologue, sizeof(kStreamReadPrologue)) ||
+        std::memcmp(close, kStreamClosePrologue, sizeof(kStreamClosePrologue))) {
+        BT_WARN("file-dump", "not installed: the stream functions differ from 1.0.2.1\n");
+        return;
+    }
+    g_stream_open = reinterpret_cast<StreamOpenFn>(open);
+    g_stream_read = reinterpret_cast<StreamReadFn>(read);
+    g_stream_close = reinterpret_cast<StreamCloseFn>(close);
+    const auto r = hooks::redirect_image_calls(base, kStreamOpenRva, [](uint8_t* target) {
+        return make_jump_thunk(target, reinterpret_cast<const void*>(&stream_open));
+    });
+    BT_INFO("file-dump", "filter '%s': stream open %s, %zu direct call(s)\n", g_dump_filter,
+            r.ok ? "hooked" : r.error, r.redirected);
+}
+
+inline void install_watch(uint8_t* base) {
     g_filter = std::getenv("BOOTYTRAP_FILE_WATCH");
-    if (!g_filter || !*g_filter) return;
+    if (!g_filter || !*g_filter) {
+        g_filter = nullptr;
+        return;
+    }
     uint8_t* find = base + kFindEntryByPathRva;
     uint8_t* open = base + kOpenEntryByPathRva;
     if (std::memcmp(find, kFindPrologue, sizeof(kFindPrologue)) ||
         std::memcmp(open, kOpenPrologue, sizeof(kOpenPrologue))) {
         BT_WARN("file-watch", "not installed: the lookup functions differ from 1.0.2.1\n");
+        g_filter = nullptr;
         return;
     }
     g_find = reinterpret_cast<FindFn>(find);
@@ -132,6 +212,12 @@ inline void install(uint8_t* base) {
     const bool open_slot = patch_slot(base, kOpenSlotRva, open, reinterpret_cast<const void*>(&open_entry));
     BT_INFO("file-watch", "filter '%s': find %s, %zu direct call(s), vtable slots find %d open %d\n", g_filter,
             r.ok ? "hooked" : r.error, r.redirected, find_slot, open_slot);
+}
+
+// Before any image code runs
+inline void install(uint8_t* base) {
+    install_watch(base);
+    install_dump(base);
 }
 
 }  // namespace bootytrap::file_watch
