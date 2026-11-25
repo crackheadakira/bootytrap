@@ -6899,7 +6899,15 @@ class Gen:
         args = [dict(a) for a in ins["args"]]
         if len(args) < 2:
             raise Unsupported("DPP operands")
-        if args[0].get("k") != "vgpr" or args[0].get("n", 1) != 1:
+        # A VOPC compare (v_cmp_*_dpp vcc_lo, src0, vsrc1; the 3 FSPX programs that use one do a quad_perm / row_ror /
+        # dpp8 reduction) writes its lane's VCC bit, which dpp_guard does not gate: taken only when every lane
+        # writes, i.e. full row and bank masks and no invalid source lane that would keep the old bit.
+        vopc = base_op(ins["op"]).startswith("v_cmp_")
+        if vopc:
+            if (args[0].get("k") != "special" or args[0].get("t") not in ("vcc_lo", "vcc") or len(args) != 3
+                    or row_mask != 0xF or bank_mask != 0xF or not (dpp8 is not None or bound)):
+                raise Unsupported("DPP compare form")
+        elif args[0].get("k") != "vgpr" or args[0].get("n", 1) != 1:
             raise Unsupported("DPP destination")
         if args[1].get("n", 1) != 1:
             raise Unsupported("DPP 64-bit source")

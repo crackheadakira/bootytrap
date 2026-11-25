@@ -13,6 +13,7 @@ Set LLVM_MC to llvm-mc's path, or to a whole command such as
 """
 import argparse
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -93,6 +94,24 @@ def disasm(code: bytes, mcpu: str, backend: str = "llvm-mc", wave32: bool = True
     if backend == "python":
         asm, bad = rdna2_decode.disasm_bytes(code, mcpu=mcpu, wave32=wave32)
         return asm, bad, ""
+    asm, bad, err = _llvm_disasm(code, mcpu)
+    if not bad or not asm:
+        return asm, bad, err
+    # VOPC with a DPP or DPP8 source (v_cmp_*_dpp): RDNA2 runs it and the FidelityFX-style store programs use it,
+    # but llvm-mc's gfx10 decoder has none, so both dwords come out invalid. The first one llvm-mc rejects is decoded
+    # here, and llvm-mc decodes the code before and after it on its own (the DPP dword must not be read as an
+    # instruction).
+    for o in _invalid_offsets(err):
+        line = _vopc_dpp(code, o, mcpu)
+        if line is None:
+            continue
+        head, hbad, herr = disasm(code[:o], mcpu)
+        tail, tbad, terr = disasm(code[o + 8:], mcpu)
+        return head.rstrip("\n") + "\n" + line + "\n" + tail, hbad + tbad, (herr + terr)
+    return asm, bad, err
+
+
+def _llvm_disasm(code: bytes, mcpu: str):
     # One dword per line: llvm-mc's diagnostic for an invalid word echoes its whole input line, and a program on one
     # line made every invalid word print the program again (115 MB of stderr and 15 s for one 54 KB FSPX program).
     # The disassembly is the same either way.
@@ -107,6 +126,57 @@ def disasm(code: bytes, mcpu: str, backend: str = "llvm-mc", wave32: bool = True
     if p.returncode != 0:
         return "", bad, p.stderr.strip() or f"llvm-mc exited with code {p.returncode}"
     return p.stdout, bad, p.stderr
+
+
+_INVALID_AT = re.compile(r"<stdin>:(\d+):\d+: warning: invalid instruction encoding")
+_DPP_ROWS = ((0x101, "row_shl"), (0x111, "row_shr"), (0x121, "row_ror"), (0x150, "row_share"), (0x160, "row_xmask"))
+
+
+def _invalid_offsets(err: str):
+    """Byte offsets of the words llvm-mc rejected, in order (one dword per input line)."""
+    return [4 * (int(m.group(1)) - 1) for m in _INVALID_AT.finditer(err)]
+
+
+def _vopc_dpp(code: bytes, o: int, mcpu: str):
+    """The listing line for a VOPC-with-DPP instruction at byte o (VOPC word with SRC0 = 0xFA DPP16 or 0xE9/0xEA
+    DPP8, then the DPP dword), or None. llvm-mc names the compare from the same VOPC word with the source VGPR in
+    SRC0; the DPP fields follow the GFX10 encoding: DPP16 = SRC0[7:0], DPP_CTRL[16:8], FI[18], BOUND_CTRL[19],
+    SRC0/SRC1 NEG/ABS[23:20], BANK_MASK[27:24], ROW_MASK[31:28]; DPP8 = SRC0[7:0], then eight 3-bit lane selects,
+    FI when SRC0 is 0xEA. Source modifiers and unknown controls are left undecoded."""
+    if o + 8 > len(code):
+        return None
+    w0, w1 = struct.unpack_from("<II", code, o)
+    marker = w0 & 0x1FF
+    if w0 >> 25 != 0x3E or marker not in (0xFA, 0xE9, 0xEA):
+        return None
+    vgpr = w1 & 0xFF
+    plain, _, _ = _llvm_disasm(struct.pack("<I", (w0 & ~0x1FF) | 0x100 | vgpr), mcpu)
+    text = next((l.split(";")[0].strip() for l in plain.splitlines() if "_e32 " in l), None)
+    if text is None or not text.startswith("v_cmp"):
+        return None
+    text = text.replace("_e32 ", "_dpp ", 1)
+    if marker == 0xFA:
+        ctrl, fi, bound = (w1 >> 8) & 0x1FF, (w1 >> 18) & 1, (w1 >> 19) & 1
+        if (w1 >> 20) & 0xF:
+            return None
+        if ctrl <= 0xFF:
+            control = "quad_perm:[" + ",".join(str((ctrl >> (2 * i)) & 3) for i in range(4)) + "]"
+        elif ctrl == 0x140:
+            control = "row_mirror"
+        elif ctrl == 0x141:
+            control = "row_half_mirror"
+        else:
+            base = next(((b, n) for b, n in _DPP_ROWS
+                         if b <= ctrl < b + (16 if n in ("row_share", "row_xmask") else 15)), None)
+            if base is None:
+                return None
+            control = f"{base[1]}:{ctrl - base[0] + (0 if base[1] in ('row_share', 'row_xmask') else 1)}"
+        mods = f"{control} row_mask:0x{(w1 >> 28) & 0xF:x} bank_mask:0x{(w1 >> 24) & 0xF:x}"
+        mods += " bound_ctrl:1" * bound + " fi:1" * fi
+    else:
+        mods = "dpp8:[" + ",".join(str((w1 >> (8 + 3 * i)) & 7) for i in range(8)) + "]" + " fi:1" * (marker == 0xEA)
+    encoding = ",".join(f"0x{b:02x}" for b in code[o:o + 8])
+    return f"\t{text} {mods} ; encoding: [{encoding}]"
 
 
 MAX_DATA_DWORDS = 1 << 16
