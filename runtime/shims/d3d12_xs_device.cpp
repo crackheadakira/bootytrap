@@ -4707,16 +4707,21 @@ std::unordered_map<std::uint64_t, ID3D12Resource*> g_gpu_textures;
 
 // No reference of ours (sp43: each texture the title placed again at an address stayed alive behind the map, the bulk
 // of 7 GiB): the title's release ends it, as on a PC, and the watch drops its entry then.
+// DEBUG: every live GPU-written texture at a console address, for the aliasing figure of the residency report.
+std::unordered_map<ID3D12Resource*, std::uint64_t> g_gpu_textures_live;  // under g_gpu_textures_mutex
+
 void register_gpu_texture(std::uint64_t va, ID3D12Resource* resource) {
     if (!va || !resource) return;
     {
         std::lock_guard lock(g_gpu_textures_mutex);
         g_gpu_textures[va] = resource;
+        g_gpu_textures_live[resource] = va;
     }
     constexpr GUID kGpuTextureWatchKey{0x3b8e6f12, 0x9d47, 0x4c2a, {0x81, 0x5e, 0x26, 0xa9, 0x0c, 0x7d, 0xe4, 0x13}};
     if (auto* watch = new (std::nothrow) TitleTextureWatch(resource, [](ID3D12Resource* gone) {
             std::lock_guard lock(g_gpu_textures_mutex);
             std::erase_if(g_gpu_textures, [&](const auto& entry) { return entry.second == gone; });
+            g_gpu_textures_live.erase(gone);
         })) {
         resource->SetPrivateDataInterface(kGpuTextureWatchKey, watch);
         watch->Release();
@@ -4724,6 +4729,37 @@ void register_gpu_texture(std::uint64_t va, ID3D12Resource* resource) {
 }
 
 }  // namespace (reopened below)
+
+// DEBUG: the live GPU-written textures at console addresses: how many, the bytes the layer allocates for them (each its
+// own image), and the footprint of their address ranges (what they take where overlapping ones share memory, as on
+// the console). docs/sparse_gpu_va.md section 6.
+void gpu_texture_aliasing(std::uint64_t& count, std::uint64_t& allocated, std::uint64_t& footprint) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    {
+        std::lock_guard lock(g_gpu_textures_mutex);
+        for (const auto& [resource, va] : g_gpu_textures_live) {
+            const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+            ID3D12Device* device = nullptr;
+            std::uint64_t size = 0;
+            if (SUCCEEDED(resource->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) && device) {
+                const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
+                size = info.SizeInBytes == ~0ull ? 0 : info.SizeInBytes;
+                device->Release();
+            }
+            ranges.push_back({va, size});
+        }
+    }
+    count = ranges.size();
+    allocated = footprint = 0;
+    std::sort(ranges.begin(), ranges.end());
+    std::uint64_t end = 0;
+    for (const auto& [va, size] : ranges) {
+        allocated += size;
+        const std::uint64_t start = std::max(va, end);
+        if (va + size > start) footprint += va + size - start;
+        end = std::max(end, va + size);
+    }
+}
 
 void title_texture_ranges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) {
     out.clear();
