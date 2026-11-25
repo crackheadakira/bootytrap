@@ -630,14 +630,12 @@ struct TextureCreateInfo {
             format_list.pViewFormats = view_formats.data();
             info.pNext = &format_list;
         }
+        // No format list: RADV then keeps the image uncompressed. With {R8, A8} listed it compressed it (DCC), and the
+        // 16x16 blocks an A8 view drew whole read back as zero through R8 (sp26-sp29: Scaleform's gradient mask kept
+        // only the blocks its quad half covered, a hollow frame, and the legal text was cut to it).
         if (desc.Format == DXGI_FORMAT_A8_UNORM && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
-            a_unorm_attachments.load(std::memory_order_relaxed)) {
+            a_unorm_attachments.load(std::memory_order_relaxed))
             info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-            view_formats = {VK_FORMAT_R8_UNORM, VK_FORMAT_A8_UNORM_KHR};
-            format_list.viewFormatCount = 2;
-            format_list.pViewFormats = view_formats.data();
-            info.pNext = &format_list;
-        }
         if (format.r9g9b9e5_as_r32_uint) {
             // R32_UINT owns storage and attachment usages; E5B9G9R9 views restrict usage to SAMPLED_BIT.
             info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
