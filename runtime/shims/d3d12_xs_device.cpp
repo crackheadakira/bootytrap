@@ -4087,8 +4087,13 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
                       derived.ms);
     }
     static std::atomic<int> failures{0};
-    if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
-        BT_WARN("d3d12_xs", "slot 55 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
+    if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 32)
+        BT_WARN("d3d12_xs", "slot 55 pipeline failed with 0x%08lx: topology type %d, strip cut %d, %u targets (rt0 %d), "
+                "ds format %d, samples %u, ms %s; base %s; records%s\n", static_cast<unsigned long>(hr),
+                int(derived.desc.PrimitiveTopologyType), int(derived.desc.IBStripCutValue),
+                derived.desc.NumRenderTargets, int(derived.desc.RTVFormats[0]), int(derived.desc.DSVFormat),
+                derived.desc.SampleDesc.Count, derived.ms.pShaderBytecode ? "yes" : "no", saved->origin.c_str(),
+                kinds.c_str());
     return hr;
 }
 
