@@ -3900,23 +3900,45 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
     SavedPipeline derived = *saved;
     derived.fix();
     constexpr std::size_t kRecord = 0x14c;
+    std::string kinds;  // DEBUG: what each record set, for the diagnostic run's PIPELINE lines
+    char note[200];
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::uint8_t* r = records + i * kRecord;
         std::uint32_t kind;
         std::memcpy(&kind, r, 4);
         if (kind == 0) {
             std::memcpy(&derived.desc.DepthStencilState, r + 4, sizeof(D3D12_DEPTH_STENCIL_DESC));
+            const auto& d = derived.desc.DepthStencilState;
+            std::snprintf(note, sizeof(note), " [ds depth %d write %d func %d stencil %d masks %x/%x front %d/%d/%d/%d]",
+                          d.DepthEnable, int(d.DepthWriteMask), int(d.DepthFunc), d.StencilEnable, d.StencilReadMask,
+                          d.StencilWriteMask, int(d.FrontFace.StencilFailOp), int(d.FrontFace.StencilDepthFailOp),
+                          int(d.FrontFace.StencilPassOp), int(d.FrontFace.StencilFunc));
+            kinds += note;
             continue;
         }
         if (kind == 1) {
             std::memcpy(&derived.desc.RasterizerState, r + 4, sizeof(D3D12_RASTERIZER_DESC));
+            const auto& d = derived.desc.RasterizerState;
+            std::snprintf(note, sizeof(note), " [raster fill %d cull %d ccw %d bias %d clip %d msaa %d aa %d forced %u conservative %d]",
+                          int(d.FillMode), int(d.CullMode), d.FrontCounterClockwise, d.DepthBias, d.DepthClipEnable,
+                          d.MultisampleEnable, d.AntialiasedLineEnable, d.ForcedSampleCount, int(d.ConservativeRaster));
+            kinds += note;
             continue;
         }
         if (kind == 2) {
             static_assert(4 + sizeof(D3D12_BLEND_DESC) == kRecord);
             std::memcpy(&derived.desc.BlendState, r + 4, sizeof(D3D12_BLEND_DESC));
+            const auto& d = derived.desc.BlendState;
+            const auto& t = d.RenderTarget[0];
+            std::snprintf(note, sizeof(note), " [blend a2c %d indep %d rt0 en %d logic %d src %d dst %d op %d asrc %d adst %d aop %d lop %d mask %x]",
+                          d.AlphaToCoverageEnable, d.IndependentBlendEnable, t.BlendEnable, t.LogicOpEnable,
+                          int(t.SrcBlend), int(t.DestBlend), int(t.BlendOp), int(t.SrcBlendAlpha),
+                          int(t.DestBlendAlpha), int(t.BlendOpAlpha), int(t.LogicOp), unsigned(t.RenderTargetWriteMask));
+            kinds += note;
             continue;
         }
+        std::snprintf(note, sizeof(note), " [kind %u kept]", kind);
+        kinds += note;
         static std::atomic<int> logged[8]{};
         if (kind < 8 && logged[kind].fetch_add(1, std::memory_order_relaxed) < 3) {
             std::string words;
@@ -3935,8 +3957,9 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
     rt::d3d12::t_formats_from_targets = false;
     if (SUCCEEDED(hr) && *out) {
         char from[64];
-        std::snprintf(from, sizeof(from), "slot55 from %p (%u records): ", base, count);
-        save_pipeline(*out, derived.desc, derived.elements, derived.names, from + saved->origin, derived.ms);
+        std::snprintf(from, sizeof(from), "slot55 from %p (%u records", base, count);
+        save_pipeline(*out, derived.desc, derived.elements, derived.names, from + kinds + "): " + saved->origin,
+                      derived.ms);
     }
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
