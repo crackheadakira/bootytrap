@@ -10931,6 +10931,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     BOOTYTRAP_INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
     BOOTYTRAP_INSTANCE(vkGetPhysicalDeviceFeatures2);
     BOOTYTRAP_INSTANCE(vkGetPhysicalDeviceFormatProperties);
+    BOOTYTRAP_INSTANCE(vkGetPhysicalDeviceMemoryProperties);
     BOOTYTRAP_INSTANCE(vkGetPhysicalDeviceProperties2);
     BOOTYTRAP_INSTANCE(vkEnumerateDeviceExtensionProperties);
     BOOTYTRAP_INSTANCE(vkCreateDevice);
@@ -11010,6 +11011,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     VkPhysicalDeviceRayQueryFeaturesKHR rq_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    bool buffer_markers = false;  // DEBUG: BOOTYTRAP_GPU_MARKERS (gpu_markers.h)
     {
         std::uint32_t extension_count = 0;
         vkEnumerateDeviceExtensionProperties(info.physical, nullptr, &extension_count, nullptr);
@@ -11021,6 +11023,8 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &conditional};
                 vkGetPhysicalDeviceFeatures2(info.physical, &features);
                 info.conditional_rendering = conditional.conditionalRendering == VK_TRUE;
+            } else if (!std::strcmp(e.extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) {
+                buffer_markers = bootytrap::gpu_markers::requested();
             } else if (!std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
                 has_swapchain = true;
             } else if (!std::strcmp(e.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
@@ -11491,6 +11495,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     if (has_swapchain && instance_has_surface) device_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (swapchain_m1_name) device_extensions.push_back(swapchain_m1_name);
     if (info.mesh_shader) device_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    if (buffer_markers) device_extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
     if (info.ray_tracing) {
         device_extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
         device_extensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
@@ -11512,6 +11517,14 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     }
     BT_INFO("d3d12", "A8_UNORM render targets: %s\n", a_unorm_attachments.load() ? "A8_UNORM_KHR views"
                                                                                    : "refused (no maintenance5 / A8 attachments)");
+    if (buffer_markers) {
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(info.physical, &memory);
+        if (!bootytrap::gpu_markers::init(owned.device, vkGetDeviceProcAddr, memory))
+            BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the marker ring could not be made\n");
+    } else if (bootytrap::gpu_markers::requested()) {
+        BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the GPU has no VK_AMD_buffer_marker\n");
+    }
     owned.destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(owned.device, "vkDestroyDevice"));
     info.command_queues.resize(command_queue_count);
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(vkGetDeviceProcAddr(owned.device, "vkGetDeviceQueue"));
