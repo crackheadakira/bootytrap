@@ -4800,6 +4800,7 @@ public:
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
         if (registered_) device_.context->remove_pipeline(id());
+        forget_table_extents(id());
         if (pipeline_.deferred) pipeline_.pipeline = pipeline_.deferred->cancel_or_wait();  // a running compile uses the layout
         if (pipeline_.pipeline) vk.vkDestroyPipeline(dev, pipeline_.pipeline, nullptr);
         if (pipeline_.layout) vk.vkDestroyPipelineLayout(dev, pipeline_.layout, nullptr);
@@ -5465,6 +5466,12 @@ public:
             graphics_.code_base = offset;
         }
         device_.context->add_graphics_pipeline(id(), graphics_);
+        {
+            std::vector<const bootytrap::ShaderEntry*> present;
+            for (const Stage& stage : stages)
+                if (stage.code.pShaderBytecode && stage.code.BytecodeLength) present.push_back(stage.entry);
+            note_table_extents(id(), present);
+        }
         registered_ = true;
         is_graphics_ = true;
         return S_OK;
@@ -5623,6 +5630,7 @@ public:
         code_base_ = offset;
         pipeline_.code_base = offset;
         device_.context->add_pipeline(id(), pipeline_);
+        note_table_extents(id(), {entry});
         bootytrap::gpu_markers::name_pipeline(id(), entry->name, offset);  // DEBUG: BOOTYTRAP_GPU_MARKERS
         registered_ = true;
         return S_OK;
@@ -10642,6 +10650,51 @@ std::uint32_t root_table_descriptors(ID3D12RootSignature* signature, unsigned pa
     if (!layout || parameter >= layout->parameters.size()) return 0;
     const RootArgumentLayout::Parameter& p = layout->parameters[parameter];
     return p.type == rt::rootsig::ParamType::Table ? p.table_descriptors : 0;
+}
+
+std::uint32_t root_table_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute) {
+    const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
+    if (!layout || parameter >= layout->parameters.size()) return ~0u;
+    const RootArgumentLayout::Parameter& p = layout->parameters[parameter];
+    if (p.type != rt::rootsig::ParamType::Table) return ~0u;
+    return compute ? p.compute_offset : p.user_offset;
+}
+
+namespace {
+std::mutex g_table_extents_mutex;
+std::unordered_map<std::uintptr_t, std::array<std::int32_t, 32>> g_table_extents;  // by pipeline id
+}  // namespace
+
+// What a pipeline's stages read of each user SGPR's table (ShaderEntry::table_bytes), merged: dynamic in any stage
+// is dynamic, else the furthest. Not recorded when a present stage has no library entry or its index predates the
+// field, so the console list keeps its fallback for that pipeline.
+void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::ShaderEntry*>& entries) {
+    std::array<std::int32_t, 32> merged{};
+    for (const bootytrap::ShaderEntry* e : entries) {
+        if (!e || !e->table_extents_known) return;
+        for (std::size_t r = 0; r < merged.size(); ++r) {
+            const std::int32_t v = e->table_bytes[r];
+            if (merged[r] == bootytrap::ShaderEntry::kTableDynamic || v == bootytrap::ShaderEntry::kTableDynamic)
+                merged[r] = bootytrap::ShaderEntry::kTableDynamic;
+            else
+                merged[r] = std::max(merged[r], v);
+        }
+    }
+    std::lock_guard lock(g_table_extents_mutex);
+    g_table_extents[id] = merged;
+}
+
+void forget_table_extents(std::uintptr_t id) {
+    std::lock_guard lock(g_table_extents_mutex);
+    g_table_extents.erase(id);
+}
+
+bool pipeline_table_extents(const void* pipeline, std::array<std::int32_t, 32>& out) {
+    std::lock_guard lock(g_table_extents_mutex);
+    const auto it = g_table_extents.find(reinterpret_cast<std::uintptr_t>(pipeline));
+    if (it == g_table_extents.end()) return false;
+    out = it->second;
+    return true;
 }
 
 std::uintptr_t compute_pipeline_id(ID3D12PipelineState* pipeline) {

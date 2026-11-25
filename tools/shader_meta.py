@@ -125,6 +125,33 @@ def _record_ptr_pair(events, sym, slots, is_desc_width=False):
             events["table_loads"] = True
 
 
+def _record_table_extent(events, sym, slots, op, a, mods):
+    """How far a scalar load reads into the table a user SGPR points at: the byte past its last dword when the
+    pointer is the user SGPR itself and the offset is a constant, else "dynamic" (an offset known only at run time)."""
+    tag = _slot_tag(sym, slots[0])
+    u = _user_of(tag)
+    if u is None:
+        return
+    extents = events["table_extent"]
+    if tag[0] == "user_off" or extents.get(u) == "dynamic":
+        extents[u] = "dynamic"
+        return
+    off = _const_of(sym, a[2]) if len(a) >= 3 else 0
+    for m in mods:
+        if m.startswith("offset:"):
+            extra = int(m.split(":", 1)[1], 0)
+            off = None if off is None else off + extra
+    if off is None:
+        extents[u] = "dynamic"
+        return
+    width = {"s_load_dword": 1, "s_load_dwordx2": 2, "s_load_dwordx4": 4, "s_load_dwordx8": 8,
+             "s_load_dwordx16": 16}.get(op)
+    if width is None:
+        extents[u] = "dynamic"
+        return
+    extents[u] = max(extents.get(u, 0), (off & 0xFFFFF) + 4 * width)
+
+
 def _user_of(tag):
     if tag is not None and tag[0] in ("user", "user_off"):
         return tag[1]
@@ -240,6 +267,8 @@ def _step_state(sym, scale, ptr_stride, vscale, ins, events=None):
             if slots is not None:
                 is_desc_width = op in ("s_load_dwordx4", "s_load_dwordx8", "s_load_dwordx16")
                 _record_ptr_pair(events, sym, slots, is_desc_width=is_desc_width)
+                if op.startswith("s_load_dword"):
+                    _record_table_extent(events, sym, slots, op, a, ins.get("mods", ()))
                 if is_desc_width:
                     if isinstance(slots[0], int):
                         events["strides"].update(ptr_stride.get(slots[0], ()))
@@ -485,12 +514,13 @@ def analyse_instructions(blocks, succ, user_sgpr_limit=32, system_sgprs=()):
       descriptor_strides: sorted list of byte strides implied by descriptor address arithmetic
       literal_samplers:  sorted list of 4-dword literal S# values built from immediates
       table_loads:       bool, whether the shader loads 4/8/16-dword descriptors from a user-SGPR pointer
+      table_extent:      {user SGPR: bytes read of the table it points at, or "dynamic"} from scalar loads
       truncates_high:    bool, whether any user-SGPR pointer has its high 32-bit word forced to 0
     """
     nblk = len(blocks)
     if nblk == 0:
         return {"user_sgpr_reads": [], "descriptor_strides": [], "literal_samplers": [],
-                "table_loads": False, "truncates_high": False}
+                "table_loads": False, "truncates_high": False, "table_extent": {}}
     sys_set = frozenset(system_sgprs)
     user_range = {r for r in range(user_sgpr_limit) if r not in sys_set}
 
@@ -566,6 +596,7 @@ def analyse_instructions(blocks, succ, user_sgpr_limit=32, system_sgprs=()):
         "literal_samplers": set(),
         "table_loads": False,
         "truncates_high": False,
+        "table_extent": {},
     }
     for b in range(nblk):
         if entry_written[b] is None:
@@ -620,6 +651,7 @@ def analyse_instructions(blocks, succ, user_sgpr_limit=32, system_sgprs=()):
         "literal_samplers": [list(s) for s in sorted(events["literal_samplers"])],
         "table_loads": events["table_loads"],
         "truncates_high": events["truncates_high"],
+        "table_extent": events["table_extent"],
     }
 
 
@@ -743,6 +775,11 @@ def collect(disasm_path, name, blocks, succ, user_sgpr_limit=32, system_sgprs=()
         meta["descriptor_strides"] = ins_info["descriptor_strides"]
     if ins_info["literal_samplers"]:
         meta["literal_samplers"] = ins_info["literal_samplers"]
+    # Per user SGPR a scalar load reads through: the bytes it reads of that table, or "dynamic" (the runtime sizes
+    # its per-submit table copy from it, d3d12_xs_device.cpp table_count). Always written, so an empty list (no
+    # table read) is told from an index made before the field existed.
+    meta["table_extents"] = [{"sgpr": r, "bytes": v} if v != "dynamic" else {"sgpr": r, "dynamic": True}
+                             for r, v in sorted(ins_info["table_extent"].items())]
 
     has_sfi0 = "sfi0_resource_heap_directly_indexed" in dxbc_info
     if has_sfi0 or ins_info["table_loads"] or ins_info["truncates_high"]:

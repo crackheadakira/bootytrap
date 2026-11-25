@@ -402,6 +402,14 @@ bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes);
 void sync_table_descriptors(std::uint64_t table, std::uint32_t count);
 // The descriptors a table parameter of `signature` reaches (RootArgumentLayout), or 0 when not known.
 std::uint32_t root_table_descriptors(ID3D12RootSignature* signature, unsigned parameter);
+// The user-data dword (the shaders' user SGPR) a table parameter's pointer is in, at the compute or graphics bind
+// point; ~0u when the parameter is not a table.
+std::uint32_t root_table_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute);
+// How far a pipeline's shaders read into the table each user SGPR points at, in bytes (-1: an offset known only at
+// run time, 0: none); false when not known (no library entries, or an index without table_extents).
+bool pipeline_table_extents(const void* pipeline, std::array<std::int32_t, 32>& out);
+void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::ShaderEntry*>& entries);
+void forget_table_extents(std::uintptr_t id);
 bool diag_read_placed_title(std::uint64_t va, void* out, std::size_t bytes, std::uint64_t* heap_va,
                             std::uint64_t* heap_bytes, const void** title);
 bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary);
