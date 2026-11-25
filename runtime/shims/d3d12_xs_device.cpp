@@ -5756,6 +5756,26 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         return hr_to_u64(proxy_create_console_graphics_pipeline(self, reinterpret_cast<const void*>(a1),
                                                                 reinterpret_cast<const IID*>(a2),
                                                                 reinterpret_cast<void**>(a3)));
+    } else if constexpr (Slot == 71) {
+        // Console slot 71: a buffer UAV straight from a GPU VA, no resource (FUN_14511f160 at RVA 0x511f267):
+        // (D3D12_RESOURCE_DESC* of the buffer, D3D12_UNORDERED_ACCESS_VIEW_DESC* with the VA at +0x28, destination
+        // CPU handle). Forwarded, it reached the PC device's CreateSamplerFeedbackUnorderedAccessView and wrote
+        // nothing (sp70: 372 calls), so the descriptors held whatever the slot had before.
+        note_slot(Slot);
+        const auto* resource = reinterpret_cast<const D3D12_RESOURCE_DESC*>(a1);
+        const auto* view = reinterpret_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(a2);
+        const std::uint64_t va = view ? *reinterpret_cast<const std::uint64_t*>(reinterpret_cast<const std::uint8_t*>(view) + 0x28) : 0;
+        const bool ok = view && d3d12::write_buffer_uav_at(*view, va, resource ? resource->Width : 0,
+                                                           D3D12_CPU_DESCRIPTOR_HANDLE{std::size_t(a3)});
+        static std::atomic<int> logged{0}, failed{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 3 || (!ok && failed.fetch_add(1, std::memory_order_relaxed) < 8))
+            BT_INFO("d3d12_xs", "device slot 71 (buffer UAV at a VA): format %d, %u elements of %u bytes, flags 0x%x, VA "
+                    "0x%llx, buffer of %llu bytes, flags 0x%x -> %s\n", view ? int(view->Format) : -1,
+                    view ? view->Buffer.NumElements : 0u, view ? view->Buffer.StructureByteStride : 0u,
+                    view ? unsigned(view->Buffer.Flags) : 0u, (unsigned long long)va,
+                    resource ? (unsigned long long)resource->Width : 0ull, resource ? unsigned(resource->Flags) : 0u,
+                    ok ? "written" : "NOT written");
+        return 0;
     } else if constexpr (Slot == 86) {
         // Console slot 86 is CreatePipelineState(stream desc, riid, out): the retail title's graphics pipeline compile
         // (RVA 0x2479a7f) passes a {size, pointer} stream. Forwarded to PC slot 86 it reached an unrelated method and

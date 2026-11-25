@@ -10949,6 +10949,43 @@ void release_title_upload_block(void* block, std::size_t bytes) {
     g_upload_free.emplace(bytes, static_cast<std::uint8_t*>(block));
 }
 
+bool write_buffer_uav_at(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, std::uint64_t va, std::uint64_t width,
+                         D3D12_CPU_DESCRIPTOR_HANDLE destination) {
+    namespace g = bootytrap::gfx10;
+    if (!destination.ptr || !va || desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return false;
+    const D3D12_BUFFER_UAV& view = desc.Buffer;
+    const bool structured = desc.Format == DXGI_FORMAT_UNKNOWN;
+    const bool raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && (view.Flags & D3D12_BUFFER_UAV_FLAG_RAW);
+    const bool typed = !structured && !raw;
+    std::uint32_t format_code = 0, element_bytes = 0;
+    g::Swizzle channels = g::identity_swizzle;
+    if (typed) {
+        const Format mapped = vulkan_format(desc.Format, false);
+        const auto* layout = mapped.format != VK_FORMAT_UNDEFINED && !mapped.typeless && !mapped.rgb96 &&
+                                     !(view.Flags & D3D12_BUFFER_UAV_FLAG_RAW)
+                                 ? bootytrap::uav_clear::layout(mapped.format)
+                                 : nullptr;
+        format_code = layout ? g::format_from_vulkan(mapped.format) : 0;
+        if (!format_code || format_code >= 128) return false;
+        element_bytes = layout->bytes;
+        channels = g::format_swizzle(mapped.format);
+    }
+    const std::uint64_t unit = structured ? view.StructureByteStride : typed ? element_bytes : 4;
+    if (!unit || unit > 0x3fff || (width && (view.FirstElement + view.NumElements) > width / unit)) return false;
+    g::Buffer buffer{};
+    buffer.address = va + view.FirstElement * unit;
+    buffer.stride = structured || typed ? std::uint32_t(unit) : 0;
+    buffer.num_records = std::uint32_t(structured || typed ? view.NumElements : std::uint64_t(view.NumElements) * 4);
+    buffer.format = format_code;
+    buffer.swizzle = channels;
+    buffer.oob_select = typed ? g::OobSelect::structured
+                              : structured ? g::OobSelect::structured_with_offset : g::OobSelect::raw;
+    const g::BufferWords words = g::encode(buffer);
+    std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
+    std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
+    return true;
+}
+
 std::uint32_t root_table_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute) {
     const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
     if (!layout || parameter >= layout->parameters.size()) return ~0u;
