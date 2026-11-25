@@ -8,6 +8,7 @@ Layout found in GTA VI's Xbox shaders (shader model 6.6 containers):
                    (offsets are relative to the DXIL part)
           tag 0x12  16-byte hash
           tag 0x0d  'XBCH' u32 ?, u32 stored, u32 0, u32 unpacked, u32 0, then zlib -> 'FSSM' blob
+          tag 0x0c  the 'FSSM' blob itself, uncompressed (the text shaders the executable embeds, instead of 0x0d)
           tag 0x07  DxilProgramHeader with 'NOBC' (no LLVM bitcode is shipped)
 
 Some containers carry **two distinct tag-0x0D payloads** (195 of 26,503 measured). Both decompress to
@@ -132,6 +133,8 @@ def unpack_all(dxbc: bytes):
             if data is None:
                 raise ValueError("a tag-0x0D XDAT entry is not an XBCH payload")
             out.append(data)
+    if not out:
+        out = [value for tag, value in xdat_entries_all(dxil) if tag == 0x0C and value[:4] == b"FSSM"]
     return out
 
 
@@ -142,7 +145,8 @@ def unpack(dxbc: bytes, payload: str = "last"):
     ents = {tag: value for tag, value in all_entries}
     blobs = [value for tag, value in all_entries if tag == 0x0D]
     if not blobs:
-        return None, ents
+        bare = [value for tag, value in all_entries if tag == 0x0C and value[:4] == b"FSSM"]
+        return (bare[-1] if payload == "last" else bare[0]) if bare else None, ents
     if payload == "first":
         blob = blobs[0]
     elif payload == "last":

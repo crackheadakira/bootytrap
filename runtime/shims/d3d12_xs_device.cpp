@@ -3444,16 +3444,28 @@ const std::vector<std::uint8_t>* fssm_for(const std::uint8_t* code, std::uint64_
     static std::mutex mutex;
     static std::once_flag loaded;
     static std::unordered_map<std::string, std::string> names;
+    static std::unordered_map<std::string, std::filesystem::path> folders;   // name -> folder of its .fssm
     static std::unordered_map<std::string, std::unique_ptr<std::vector<std::uint8_t>>> blobs;
     if (!code || size < 24) return nullptr;
     const std::filesystem::path dir = fssm_directory();
     std::call_once(loaded, [&] {
-        std::ifstream table(dir / "program_keys.tsv");
-        std::string line;
-        while (std::getline(table, line))
-            if (const auto tab = line.find('\t'); tab == 48) names.emplace(line.substr(0, 48), line.substr(49));
-        BT_INFO("d3d12_xs", "slot 57 program keys: %zu from %s\n", names.size(),
-                     (dir / "program_keys.tsv").string().c_str());
+        // The shaders.rpf corpus (<shaders>/dxbc/fssm), then the ones the executable embeds (<shaders>/exe/fssm,
+        // make_game.py's exe_shaders); a key in both keeps the corpus blob.
+        for (const std::filesystem::path& folder : {dir, dir.parent_path().parent_path() / "exe" / "fssm"}) {
+            std::ifstream table(folder / "program_keys.tsv");
+            std::string line;
+            std::size_t added = 0;
+            while (std::getline(table, line)) {
+                if (line.find('\t') != 48) continue;
+                const std::string name = line.substr(49);
+                if (names.emplace(line.substr(0, 48), name).second) {
+                    folders.emplace(name, folder);
+                    ++added;
+                }
+            }
+            BT_INFO("d3d12_xs", "slot 57 program keys: %zu from %s\n", added,
+                    (folder / "program_keys.tsv").string().c_str());
+        }
     });
     char key[49];
     for (int i = 0; i < 24; ++i) std::snprintf(key + 2 * i, 3, "%02x", code[i]);
@@ -3464,7 +3476,9 @@ const std::vector<std::uint8_t>* fssm_for(const std::uint8_t* code, std::uint64_
         std::lock_guard lock(mutex);
         if (const auto it = blobs.find(name->second); it != blobs.end()) return it->second->empty() ? nullptr : it->second.get();
     }
-    auto blob = std::make_unique<std::vector<std::uint8_t>>(read_file(dir / (name->second + ".fssm")));
+    const auto folder = folders.find(name->second);
+    auto blob = std::make_unique<std::vector<std::uint8_t>>(
+        folder == folders.end() ? std::vector<std::uint8_t>{} : read_file(folder->second / (name->second + ".fssm")));
     std::lock_guard lock(mutex);
     auto& slot = blobs[name->second];
     if (!slot) slot = std::move(blob);  // else another thread read it first

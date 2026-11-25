@@ -53,6 +53,17 @@ with `tools/pe_shader_containers.py` finds **10** valid DXBC containers (9,520 b
   (10/10 clean), translate via `tools/rdna2spirv.py` (10/10 translated, all wave64 tier A), and pass `vk_pipeline_check`
   on an NVIDIA GeForce RTX 5060 Laptop GPU (driver `617.14`, Windows 11): **10/10 modules and 10/10 pipelines OK** (1 VS, 9 PS, 0 failed, 0 skipped).
 
+**The executable's effects (make_game.py `exe_shaders`).** The 10 containers above are not all it holds: the
+image embeds RAGE effect files (`Sh\x06\x01`, e.g. the clear effect at file offset `0x688cd10`, loaded from memory
+by `FUN_145904dc0`) whose programs are stored as SGD5 records, either as is (`name, NUL, kind, u32 size, DXBC`) or
+deflated (`name, NUL, kind, u32 stored, 0x000DDCE7, u32 stored, u32 size, raw deflate`, the form `shaders.rpf` uses).
+The effect loader passes the record's bytes to D3D12 unchanged, so the device unpacks a deflated record itself
+(`sgd5_container` in `shader_library.h`). `shader_carve.py --raw` carves both forms: **15** programs, the 10 above
+plus `PS_ClearMulti4`, `PS_ClearMulti2_F16_Uint16`, `TextVSQuad`, `TextPS_Tex` and `TextPS_Sdf`. The three text
+shaders keep their FSSM blob uncompressed in XDAT entry `0x0c` instead of an XBCH entry `0x0d`. The build carves them
+into `<work>/shaders/exe`, translates them into `spirv/exe` (15/15 pass spirv-val) and keys them in
+`exe/fssm/program_keys.tsv`, which device slot 57 reads after the corpus table.
+
 **Every one of the 52 containers carries two representations of its program:**
 
 * an LLVM bitcode blob in the `DXIL` chunk (`BC C0 DE`, 1,820 to 70,276 bytes), and
