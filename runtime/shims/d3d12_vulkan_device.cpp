@@ -9020,25 +9020,6 @@ public:
         return CreateCommittedResource(heap, heap_flags, desc, state, clear, riid, out);
     }
 
-    // Sampler feedback is not emulated (the device reports D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED), but the console
-    // title creates its feedback views regardless (sp70: 372 calls). The view is written as a null descriptor, so a
-    // shader's feedback writes through it go nowhere instead of through whatever the slot held before.
-    void STDMETHODCALLTYPE CreateSamplerFeedbackUnorderedAccessView(ID3D12Resource* targeted, ID3D12Resource* feedback,
-                                                                    D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
-        d3d12_trace::record("ID3D12Device8::CreateSamplerFeedbackUnorderedAccessView");
-        if (destination.ptr) std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true)) {
-            const Resource* t = Resource::from<Resource>(targeted);
-            const Resource* f = Resource::from<Resource>(feedback);
-            BT_INFO("d3d12", "sampler feedback views are written null (not emulated): first one targets %llux%u "
-                    "format %d, feedback map %llux%u format %d\n",
-                    t ? (unsigned long long)t->desc().Width : 0ull, t ? t->desc().Height : 0u,
-                    t ? int(t->desc().Format) : -1, f ? (unsigned long long)f->desc().Width : 0ull,
-                    f ? f->desc().Height : 0u, f ? int(f->desc().Format) : -1);
-        }
-    }
-
     HRESULT STDMETHODCALLTYPE CreateCommittedResource2(const D3D12_HEAP_PROPERTIES* heap, D3D12_HEAP_FLAGS heap_flags,
                                                        const D3D12_RESOURCE_DESC1* desc, D3D12_RESOURCE_STATES state,
                                                        const D3D12_CLEAR_VALUE* clear,
