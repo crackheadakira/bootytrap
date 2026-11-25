@@ -896,6 +896,27 @@ public:
         return shared;
     }
 
+    // Whether <dir>/<name>.spv is there and starts like SPIR-V: its first 20 bytes, read once per module (a pipeline
+    // only needs to know it can be compiled later; spirv_shared reads the whole module, megabytes for some).
+    bool module_present(const ShaderEntry& entry) const {
+        {
+            std::lock_guard lock(cache_mutex_);
+            if (const auto it = present_.find(entry.name); it != present_.end()) return it->second;
+            if (cache_.count(entry.name)) return true;
+        }
+        auto path = dir_;
+        path += "/" + entry.name + ".spv";
+        bool ok = false;
+        if (std::FILE* f = open_binary(path)) {
+            std::uint32_t head[5] = {};
+            ok = std::fread(head, 4, 5, f) == 5 && head[0] == 0x07230203;
+            std::fclose(f);
+        }
+        std::lock_guard lock(cache_mutex_);
+        present_[entry.name] = ok;
+        return ok;
+    }
+
     // A copy, for a caller that patches the words.
     std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const { return *spirv_shared(entry); }
 
@@ -909,6 +930,7 @@ private:
     }
     static constexpr std::size_t kCacheLimit = 512u << 20;
     mutable std::mutex cache_mutex_;
+    mutable std::unordered_map<std::string, bool> present_;  // module_present, under cache_mutex_
     mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<std::uint32_t>>> cache_;
     mutable std::size_t cache_bytes_ = 0;
     mutable std::unordered_map<std::string, bool> ambiguous_;  // program_candidates: fspx code sha256 -> modules differ
