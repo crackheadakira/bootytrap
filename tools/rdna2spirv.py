@@ -15309,6 +15309,19 @@ def assemble(gen):
         for c in range(gen.cs["tid"] + 1):
             fn += [f"%li{c} = OpCompositeExtract %uint %lci {c}",
                    f"%lip{c} = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(c)}", f"OpStore %lip{c} %li{c}"]
+        if gen.cs.get("tg_size"):
+            # Invocation i of the group is in wave i / W (wave_lane's rule), of ceil(threads / W) waves.
+            sx, sy, sz = gen.cs["size"]
+            width = 64 if gen.wave64 else 32
+            fn += ["%tg_x = OpCompositeExtract %uint %lci 0", "%tg_y = OpCompositeExtract %uint %lci 1",
+                   "%tg_z = OpCompositeExtract %uint %lci 2",
+                   f"%tg_yx = OpIMul %uint %tg_y {gen.cu(sx)}", f"%tg_zxy = OpIMul %uint %tg_z {gen.cu(sx * sy)}",
+                   "%tg_xy = OpIAdd %uint %tg_x %tg_yx", "%tg_lin = OpIAdd %uint %tg_xy %tg_zxy",
+                   f"%tg_wave = OpShiftRightLogical %uint %tg_lin {gen.cu(width.bit_length() - 1)}",
+                   f"%tg_index = OpShiftLeftLogical %uint %tg_wave {gen.cu(6)}",
+                   f"%tg_size = OpBitwiseOr %uint %tg_index {gen.cu(-(-(sx * sy * sz) // width))}",
+                   f"%tg_p = OpAccessChain %_ptr_Function_uint %sgpr {gen.cu(gen.cs['user'] + len(gen.cs['tgid']))}",
+                   "OpStore %tg_p %tg_size"]
     if gen.frag_inputs:
         fn += ["%fc = OpLoad %v4float %frag_coord"]
         if bary:
@@ -16642,13 +16655,14 @@ def translate(path):
         # (separate VGPRs on GFX10). An FSPX program (the FidelityFX DLL's shaders) carries the same two fields in its
         # kind-0 entry (docs/fspx.md).
         rsrc2, lx, ly, lz = cs_dispatch_state(path, info["name"])
-        if (rsrc2 >> 10) & 1:
-            raise Unsupported("CS thread-group-size SGPR")
         if not (1 <= lx * ly * lz <= 1024):
             raise Unsupported("CS group size")
         user = (rsrc2 >> 1) & 31
+        # TG_SIZE_EN [10]: the SGPR after the workgroup ids holds the waves of the group in [5:0] and this wave's
+        # index in it in [11:6] (Mesa ac_unpack_param(tg_size, 0, 6) / (6, 6)); 91 FSPX programs enable it, and those
+        # that read it mask 0xfc0. Set at entry in assemble().
         g.cs = {"user": user, "tgid": [c for c in range(3) if (rsrc2 >> (7 + c)) & 1],
-                "tid": (rsrc2 >> 11) & 3, "size": (lx, ly, lz)}
+                "tid": (rsrc2 >> 11) & 3, "size": (lx, ly, lz), "tg_size": bool((rsrc2 >> 10) & 1)}
         # LDS_SIZE [23:15] in 512-byte units. All 485 LDS-using corpus CS stay inside it; a constant offset past it,
         # which RDNA2 treats as out of range, is bounds-checked below (SHADER-309).
         need = ((rsrc2 >> 15) & 0x1FF) * 128
