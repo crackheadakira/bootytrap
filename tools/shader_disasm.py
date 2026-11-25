@@ -25,6 +25,7 @@ from mc_command import mc_command  # noqa: E402
 from report_paths import path_key, same_report_path  # noqa: E402
 from shader_stage_manifest import shader_stems  # noqa: E402
 import rdna2_decode  # noqa: E402
+import fssm_header  # noqa: E402
 
 TRIPLE = "amdgcn--amdpal"
 ENDPGM = b"\x00\x00\x81\xbf"
@@ -33,6 +34,12 @@ FAILED = []                    # (path, first stderr line) for shaders that prod
 
 
 MC = mc_command()
+
+# Bumped when the same llvm-mc gives different listings, so make_game.py disassembles again. 2: wave64 programs are
+# decoded as wave64 (sp64: as wave32, a VOP3 lane mask such as v_cmp_*_e64's SGPR pair printed as one SGPR, and the
+# translator wrote only its low half).
+DECODE_VERSION = 2
+WAVE64_ATTR = "-mattr=+wavefrontsize64,-wavefrontsize32"
 
 
 def fail(msg: str) -> "None":
@@ -91,10 +98,13 @@ def probe(mcpu: str) -> None:
 
 
 def disasm(code: bytes, mcpu: str, backend: str = "llvm-mc", wave32: bool = True):
+    """The listing of `code`. `wave32` is the program's wave size: llvm-mc's gfx10 default is wave32, and a wave64
+    program decoded that way shows every VOP3 lane-mask operand (v_cmp_*_e64 SDST, v_cndmask_b32_e64's selector,
+    carry in and out) as one SGPR instead of its pair."""
     if backend == "python":
         asm, bad = rdna2_decode.disasm_bytes(code, mcpu=mcpu, wave32=wave32)
         return asm, bad, ""
-    asm, bad, err = _llvm_disasm(code, mcpu)
+    asm, bad, err = _llvm_disasm(code, mcpu, wave32)
     if not bad or not asm:
         return asm, bad, err
     # VOPC with a DPP or DPP8 source (v_cmp_*_dpp): RDNA2 runs it and the FidelityFX-style store programs use it,
@@ -102,22 +112,23 @@ def disasm(code: bytes, mcpu: str, backend: str = "llvm-mc", wave32: bool = True
     # here, and llvm-mc decodes the code before and after it on its own (the DPP dword must not be read as an
     # instruction).
     for o in _invalid_offsets(err):
-        line = _vopc_dpp(code, o, mcpu)
+        line = _vopc_dpp(code, o, mcpu, wave32)
         if line is None:
             continue
-        head, hbad, herr = disasm(code[:o], mcpu)
-        tail, tbad, terr = disasm(code[o + 8:], mcpu)
+        head, hbad, herr = disasm(code[:o], mcpu, wave32=wave32)
+        tail, tbad, terr = disasm(code[o + 8:], mcpu, wave32=wave32)
         return head.rstrip("\n") + "\n" + line + "\n" + tail, hbad + tbad, (herr + terr)
     return asm, bad, err
 
 
-def _llvm_disasm(code: bytes, mcpu: str):
+def _llvm_disasm(code: bytes, mcpu: str, wave32: bool = True):
     # One dword per line: llvm-mc's diagnostic for an invalid word echoes its whole input line, and a program on one
     # line made every invalid word print the program again (115 MB of stderr and 15 s for one 54 KB FSPX program).
     # The disassembly is the same either way.
     text = "\n".join(" ".join(f"0x{b:02x}" for b in code[i:i + 4]) for i in range(0, len(code), 4))
     try:
-        p = subprocess.run(MC + ["--disassemble", f"-triple={TRIPLE}", f"-mcpu={mcpu}", "-show-encoding"],
+        p = subprocess.run(MC + ["--disassemble", f"-triple={TRIPLE}", f"-mcpu={mcpu}", "-show-encoding"]
+                           + ([] if wave32 else [WAVE64_ATTR]),
                            input=text, capture_output=True, text=True, errors="replace",
                            creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
     except OSError as e:
@@ -137,7 +148,7 @@ def _invalid_offsets(err: str):
     return [4 * (int(m.group(1)) - 1) for m in _INVALID_AT.finditer(err)]
 
 
-def _vopc_dpp(code: bytes, o: int, mcpu: str):
+def _vopc_dpp(code: bytes, o: int, mcpu: str, wave32: bool = True):
     """The listing line for a VOPC-with-DPP instruction at byte o (VOPC word with SRC0 = 0xFA DPP16 or 0xE9/0xEA
     DPP8, then the DPP dword), or None. llvm-mc names the compare from the same VOPC word with the source VGPR in
     SRC0; the DPP fields follow the GFX10 encoding: DPP16 = SRC0[7:0], DPP_CTRL[16:8], FI[18], BOUND_CTRL[19],
@@ -150,7 +161,7 @@ def _vopc_dpp(code: bytes, o: int, mcpu: str):
     if w0 >> 25 != 0x3E or marker not in (0xFA, 0xE9, 0xEA):
         return None
     vgpr = w1 & 0xFF
-    plain, _, _ = _llvm_disasm(struct.pack("<I", (w0 & ~0x1FF) | 0x100 | vgpr), mcpu)
+    plain, _, _ = _llvm_disasm(struct.pack("<I", (w0 & ~0x1FF) | 0x100 | vgpr), mcpu, wave32)
     text = next((l.split(";")[0].strip() for l in plain.splitlines() if "_e32 " in l), None)
     if text is None or not text.startswith("v_cmp"):
         return None
@@ -227,17 +238,19 @@ def one(path, out, mcpu, backend="llvm-mc"):
     start, end, how = code_range(b)
     if end is None:
         return "no s_endpgm"
+    # The FSSM header's wave size, as rdna2spirv.py reads it (u32[0xD4] bit 5); wave32 without a header.
+    wave32 = fssm_header.wave_size(b) != 64
     if start is None:
         # Walk back in 4-byte steps from the end and keep the longest clean decode.
         start, best = end - 4, None
         for s in range(end - 4, max(0x100, end - 0x4000) - 1, -4):
-            _, bad, _ = disasm(b[s:end], mcpu, backend=backend)
+            _, bad, _ = disasm(b[s:end], mcpu, backend=backend, wave32=wave32)
             if bad == 0:
                 best = s
         if best is None:
             return "scan failed"
         start = best
-    asm, bad, err = disasm(b[start:end], mcpu, backend=backend)
+    asm, bad, err = disasm(b[start:end], mcpu, backend=backend, wave32=wave32)
     if not asm.strip():  # a broken toolchain, not a shader: never report this as "clean"
         reason = (err.strip().splitlines() or ["no output"])[0]
         FAILED.append((path, reason))
@@ -248,7 +261,8 @@ def one(path, out, mcpu, backend="llvm-mc"):
                                           encoding="utf-8", newline="\n", delete=False)
     try:
         with listing:
-            listing.write(f"; {name}  code 0x{start:x}..0x{end:x} ({how}), {mcpu}, {bad} invalid words\n")
+            listing.write(f"; {name}  code 0x{start:x}..0x{end:x} ({how}), {mcpu}, {bad} invalid words"
+                          f"{'' if wave32 else ', decoded as wave64'}\n")
             listing.write(asm)
             if err.strip():
                 listing.write("\n; --- llvm-mc messages ---\n; " + err.strip().replace("\n", "\n; ") + "\n")
