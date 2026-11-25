@@ -90,6 +90,19 @@ void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint
 
 bool sync_title_arena(std::uint64_t va, std::uint64_t size);
 void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_t size);
+std::mutex& title_arena_mutex();
+bool title_arena_page(std::uint64_t page);
+
+bool title_copied(std::uint64_t va) {
+    if (!va) return false;
+    {
+        std::shared_lock lock(g_mirrors_mutex);
+        for (const TitleMirror& m : g_mirrors)
+            if (va >= m.va && va < m.va + m.size) return true;
+    }
+    std::lock_guard lock(title_arena_mutex());
+    return title_arena_page(va / (64 * 1024));
+}
 
 void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
     if (!va || !size) return;
@@ -1868,6 +1881,12 @@ std::mutex g_title_arena_mutex;
 std::unordered_map<std::uint64_t, bool> g_title_arena_pages;  // 64 KiB page -> copied into the arena (sync_title_arena)
 
 }  // namespace
+
+std::mutex& title_arena_mutex() { return g_title_arena_mutex; }
+bool title_arena_page(std::uint64_t page) {
+    const auto it = g_title_arena_pages.find(page);
+    return it != g_title_arena_pages.end() && it->second;
+}
 
 // memcpy that turns an access violation into false: title memory a stale descriptor names may have been released since
 // it was first seen. No C++ objects here: a function with __try cannot have any that need unwinding.
