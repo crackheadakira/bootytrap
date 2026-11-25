@@ -36,7 +36,7 @@ struct ListRecord {
     std::uint32_t count = 0;
     std::vector<std::uint8_t> kinds;
     std::vector<std::uintptr_t> pipelines;
-    std::vector<std::array<std::uint32_t, 32>> user_data;  // per command; zeros but for dispatches
+    std::vector<std::array<std::uint32_t, 35>> user_data;  // per command: a dispatch's 32 user SGPRs and x, y, z
 };
 
 inline bool requested() {
@@ -53,27 +53,37 @@ inline std::atomic<std::uint64_t> next_serial{1};
 inline std::atomic<bool> reported{false};
 // Prints a hung dispatch's inputs (set by the Vulkan device); run on a thread of its own, as the report can come from
 // a thread that holds the submit mutex.
-inline void (*dump_inputs)(const std::array<std::uint32_t, 32>& user_data) = nullptr;
+inline void (*dump_inputs)(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) = nullptr;
 // Names a command's pipeline (set by the Xbox device: its creation origin).
 inline std::string (*describe)(std::uintptr_t pipeline) = nullptr;
 
 inline std::mutex names_mutex;
-inline std::unordered_map<std::uintptr_t, std::string> names;
+struct PipelineName {
+    std::string shader;
+    std::uint64_t code_base = 0;
+};
+inline std::unordered_map<std::uintptr_t, PipelineName> names;
 
 inline bool on();
 
 // The shader a compute pipeline runs, for the report (kept only while the markers are on).
-inline void name_pipeline(std::uintptr_t pipeline, const std::string& shader) {
+inline void name_pipeline(std::uintptr_t pipeline, const std::string& shader, std::uint64_t code_base) {
     if (!on()) return;
     std::lock_guard lock(names_mutex);
-    names[pipeline] = shader;
+    names[pipeline] = {shader, code_base};
+}
+
+inline PipelineName pipeline_info(std::uintptr_t pipeline) {
+    std::lock_guard lock(names_mutex);
+    const auto it = names.find(pipeline);
+    return it == names.end() ? PipelineName{} : it->second;
 }
 
 inline std::string pipeline_name(std::uintptr_t pipeline) {
     if (!pipeline) return {};
     {
         std::lock_guard lock(names_mutex);
-        if (const auto it = names.find(pipeline); it != names.end()) return it->second;
+        if (const auto it = names.find(pipeline); it != names.end()) return it->second.shader;
     }
     return describe ? describe(pipeline) : std::string();
 }
@@ -203,7 +213,8 @@ inline void report() {
     if (!open.empty() && dump_inputs) {
         const ListRecord& r = records[open[0].slot];
         if (open[0].done < r.count && r.kinds[open[0].done] == 23)  // Dispatch
-            std::thread([data = r.user_data[open[0].done]] { dump_inputs(data); }).detach();
+            std::thread([data = r.user_data[open[0].done], p = r.pipelines[open[0].done]] { dump_inputs(data, p); })
+                .detach();
     }
     for (std::size_t k = 0; k < open.size() && k < 8; ++k) {
         const ListRecord& r = records[open[k].slot];

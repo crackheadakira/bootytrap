@@ -2483,10 +2483,49 @@ bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes) {
 // DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
 // address is read as a descriptor table: its first 0x60 bytes, and each buffer descriptor (V#) in it decoded with the
 // first 64 bytes it points at, as the GPU sees them next to the title's own bytes.
-void dump_hung_dispatch(const std::array<std::uint32_t, 32>& user_data) {
+void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) {
     DeviceState* state = g_arena_state;
     if (!state || !state->context) return;
     std::lock_guard lock(state->context->submit_mutex());
+    // Files for an offline replay of the dispatch: dispatch.txt, and the GPU's view of every table and buffer read.
+    std::string dir;
+    if (const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR"); c && *c) {
+        dir = std::string(c) + "\\gpu-hang";
+        CreateDirectoryA(c, nullptr);
+        CreateDirectoryA(dir.c_str(), nullptr);
+    }
+    const bootytrap::gpu_markers::PipelineName info = bootytrap::gpu_markers::pipeline_info(pipeline);
+    std::FILE* index = dir.empty() ? nullptr : std::fopen((dir + "\\dispatch.txt").c_str(), "w");
+    if (index) {
+        std::fprintf(index, "shader %s\ngroups %u %u %u\nheap_base 0x%llx\ncode_base 0x%llx\nuser_sgprs", info.shader.c_str(),
+                     user_data[32], user_data[33], user_data[34],
+                     (unsigned long long)state->context->heap_base(), (unsigned long long)info.code_base);
+        for (int i = 0; i < 32; ++i) std::fprintf(index, " %08x", user_data[i]);
+        std::fprintf(index, "\n");
+    }
+    // Saves [va, va + bytes) as the GPU sees it, page by page; one line in dispatch.txt per range.
+    const auto save = [&](std::uint64_t va, std::uint64_t bytes) {
+        if (!index || !bytes) return;
+        bytes = std::min<std::uint64_t>(bytes, 16u << 20);
+        char name[64];
+        std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)va);
+        std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb");
+        if (!f) return;
+        std::vector<std::uint32_t> gpu(DeviceState::Window::kPage / 4), cpu(gpu.size());
+        std::string sources;
+        for (std::uint64_t at = va; at < va + bytes;) {
+            const std::uint64_t n = std::min<std::uint64_t>(va + bytes - at,
+                                                            DeviceState::Window::kPage - (at % DeviceState::Window::kPage));
+            std::fill(gpu.begin(), gpu.end(), 0);
+            const std::string where = state->diag_view(at, gpu.data(), cpu.data(), std::size_t(n));
+            std::fwrite(gpu.data(), 1, std::size_t(n), f);
+            if (sources.find(where) == std::string::npos) sources += (sources.empty() ? "" : "; ") + where;
+            at += n;
+        }
+        std::fclose(f);
+        std::fprintf(index, "range %011llx %llx %s %s\n", (unsigned long long)va, (unsigned long long)bytes, name,
+                     sources.c_str());
+    };
     const auto words = [](const std::uint32_t* w, std::size_t n) {
         std::string out;
         char t[12];
@@ -2506,6 +2545,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 32>& user_data) {
         if (table < 0x10000 || table % 16) continue;
         std::uint32_t gpu[64] = {}, cpu[64] = {};
         const std::string where = state->diag_view(table, gpu, cpu, sizeof(gpu));
+        save(table, 0x100);
         BT_WARN("gpu markers", "  s%d = 0x%llx as a table (%s): GPU%s%s\n", i, (unsigned long long)table, where.c_str(),
                 words(gpu, 64).c_str(), std::memcmp(gpu, cpu, sizeof(gpu)) ? (" | TITLE" + words(cpu, 64)).c_str() : "");
         for (int d = 0; d < 16; ++d) {
@@ -2514,10 +2554,19 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 32>& user_data) {
             if (!base || !v[2]) continue;
             std::uint32_t g[16] = {}, c[16] = {};
             const std::string at = state->diag_view(base, g, c, sizeof(g));
+            {
+                const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
+                const bool raw = ((v[3] >> 28) & 3) == 3;
+                save(base, stride && !raw ? std::uint64_t(stride) * v[2] : v[2]);
+            }
             BT_WARN("gpu markers", "    V# at +0x%x: base 0x%llx stride %u records %u (%s): GPU%s%s\n", d * 16,
                     (unsigned long long)base, (v[1] >> 16) & 0x3fff, v[2], at.c_str(), words(g, 16).c_str(),
                     std::memcmp(g, c, sizeof(g)) ? (" | TITLE" + words(c, 16)).c_str() : "");
         }
+    }
+    if (index) {
+        std::fclose(index);
+        BT_WARN("gpu markers", "the hung dispatch's inputs are in %s\n", dir.c_str());
     }
 }
 
@@ -5567,7 +5616,7 @@ public:
         code_base_ = offset;
         pipeline_.code_base = offset;
         device_.context->add_pipeline(id(), pipeline_);
-        bootytrap::gpu_markers::name_pipeline(id(), entry->name);  // DEBUG: BOOTYTRAP_GPU_MARKERS
+        bootytrap::gpu_markers::name_pipeline(id(), entry->name, offset);  // DEBUG: BOOTYTRAP_GPU_MARKERS
         registered_ = true;
         return S_OK;
     }
