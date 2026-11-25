@@ -1206,7 +1206,7 @@ def translated_index_is_empty(index: str) -> bool:
 
 
 def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulated: bool = False,
-            fallbacks: tuple[str, ...] = ()) -> None:
+            fallbacks: tuple[str, ...] = (), executable: str = "") -> None:
     src = os.path.join(game, "shaders.rpf")
     sh = os.path.join(work, "shaders")
     dxbc = os.path.join(sh, "dxbc")
@@ -1224,10 +1224,13 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         log("shaders: carving shaders.rpf")
         drop(translated, shard_plan, disassembled, disassembly_started, unpacked)
         py("shader_carve.py", src, dxbc)
+    program_keys = os.path.join(dxbc, "fssm", "program_keys.tsv")   # device slot 57's lookup (fssm_program_keys.py)
     if unpacked_shader_stems(dxbc) is None:
         log("shaders: unpacking native code")
-        drop(translated, shard_plan, disassembled, disassembly_started)
+        drop(translated, shard_plan, disassembled, disassembly_started, program_keys)
         py("fssm_unpack.py", dxbc, "--carve-index", carved)
+    if not os.path.isfile(program_keys):
+        py("fssm_program_keys.py", os.path.join(dxbc, "fssm"))
     # rdna2spirv.py finds index.json, the .dxbc files and fssm/ in the parent of the .s files' folder, so the
     # disassembly must sit inside the carve folder: next to it, every stage reads as "?" and is rejected.
     disasm = os.path.join(dxbc, "disasm")
@@ -1314,8 +1317,49 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
             f.write(sources + "\n")
         translate(disasm, spirv, jobs, emulate=emulate, fallbacks=fallbacks)
     verify_translation_completeness(dxbc, spirv)
+    exe_shaders(game, work, signature, executable, emulate=emulate, fallbacks=fallbacks)
     fspx_shaders(game, work, signature, emulate=emulate, fallbacks=fallbacks, jobs=jobs)
     log("shaders: done")
+
+
+EXE_TOOLS = ("shader_carve.py", "fssm_unpack.py", "shader_disasm.py", "fssm_program_keys.py")   # with TRANSLATION_SOURCES
+
+
+def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulate: bool = False,
+                fallbacks: tuple[str, ...] = ()) -> None:
+    """The shaders the executable embeds (docs/embedded_shaders.md): effects RAGE keeps in the image, their programs
+    stored as is or deflated (SGD5 records). shader_carve.py --raw carves both into <work>/shaders/exe; they are
+    unpacked, disassembled and translated into <work>/shaders/spirv/exe, where the runtime's shader library finds them
+    by fssm_sha256, and keyed in exe/fssm/program_keys.tsv for device slot 57. Runs whole; reused while the image,
+    the tools and the translator settings match exe_build.json."""
+    image = os.path.join(game, executable) if executable else ""
+    if not image or not os.path.isfile(image):
+        log("shaders: no game executable, so no embedded shaders to translate")
+        return
+    carve = os.path.join(work, "shaders", "exe")
+    spirv = os.path.join(work, "shaders", "spirv", "exe")
+    translated = os.path.join(spirv, "index.json")
+    keys = os.path.join(carve, "fssm", "program_keys.tsv")
+    settings_file = os.path.join(spirv, "exe_build.json")
+    settings = json.dumps({"image": file_sha256(image), "tools": sources_digest(TOOLS, EXE_TOOLS),
+                           "translator": translation_sources_digest(), "llvm": mc_signature,
+                           "wave64_emulate": emulate, "fallbacks": list(fallbacks)}, sort_keys=True)
+    if read_shader_setting(settings_file) == settings and os.path.isfile(translated) and os.path.isfile(keys):
+        return
+    log(f"shaders: carving and translating the shaders {executable} embeds")
+    drop(translated, settings_file)
+    for folder in (carve, spirv):
+        if os.path.isdir(folder):
+            shutil.rmtree(folder)
+    py("shader_carve.py", image, carve, "--raw")
+    py("fssm_unpack.py", carve, "--carve-index", os.path.join(carve, "index.json"))
+    py("shader_disasm.py", os.path.join(carve, "fssm"), "--unpack-index", os.path.join(carve, "fssm_index.json"),
+       "--out", os.path.join(carve, "disasm"), "--mcpu", "gfx1013", "--jobs", 1)
+    py("fssm_program_keys.py", os.path.join(carve, "fssm"))
+    extra = (["--wave64-emulate"] if emulate else []) + list(fallbacks)
+    py("rdna2spirv.py", os.path.join(carve, "disasm"), "--out", spirv, "--no-asm", *extra)
+    with open(settings_file, "w", encoding="utf-8", newline="\n") as f:
+        f.write(settings + "\n")
 
 
 FSPX_DLL = "amd_fidelityfx_upscaler_xbox.dll"
@@ -2447,7 +2491,8 @@ def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, w
     progress = StageBoard([s for s in ("shaders", "assets", "runtime", "pipelines") if s in stages])
 
     def fn_shaders():
-        shaders(game, work, shader_jobs, emulate=emulate, keep_emulated=keep_emulated, fallbacks=fallbacks)
+        shaders(game, work, shader_jobs, emulate=emulate, keep_emulated=keep_emulated, fallbacks=fallbacks,
+                executable=v.get("expected_exe", ""))
 
     def fn_assets():
         assets(game, work, wav, jobs, dump_jobs=dump_jobs)

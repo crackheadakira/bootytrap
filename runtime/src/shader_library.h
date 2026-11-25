@@ -544,15 +544,17 @@ inline std::vector<std::uint8_t> fssm_program(std::span<const std::uint8_t> byte
     // Some containers carry two different 0x0D payloads (195 of 26,503, tools/fssm_unpack.py). The translator's
     // fssm_sha256 is taken from the last one (fssm_unpack.py's default, which make_game.py uses), so this does too.
     const std::uint32_t count = u32(xdat + 4);
-    std::span<const std::uint8_t> blob;
+    // Without one, an entry 0x0C holds the FSSM blob uncompressed (the text shaders the executable embeds).
+    std::span<const std::uint8_t> blob, bare;
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::size_t entry = xdat + 12 + 12 * std::size_t(i);
         if (entry + 12 > dxil.size()) return {};
         const std::uint32_t tag = u32(entry), offset = u32(entry + 4), size = u32(entry + 8);
-        if (tag != 0x0d) continue;
+        if (tag != 0x0d && tag != 0x0c) continue;
         if (std::size_t(offset) + size > dxil.size() || size < 24) return {};
-        blob = dxil.subspan(offset, size);
+        (tag == 0x0d ? blob : bare) = dxil.subspan(offset, size);
     }
+    if (blob.empty() && !bare.empty() && std::memcmp(bare.data(), "FSSM", 4) == 0) return {bare.begin(), bare.end()};
     if (blob.empty() || std::memcmp(blob.data(), "XBCH", 4) != 0) return {};
     std::uint32_t unpacked;
     std::memcpy(&unpacked, blob.data() + 16, 4);

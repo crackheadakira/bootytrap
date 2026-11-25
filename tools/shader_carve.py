@@ -6,8 +6,14 @@ Each shader in shaders.rpf is stored as:
 
 and inflates to a DXBC container (`size` bytes) holding DXIL plus an Xbox PRIV part.
 
+An executable keeps the effects it embeds the same way, and some of their programs uncompressed:
+
+    <name> 00  <u8 kind>  <u32 size>  <DXBC container, `size` bytes>
+
+`--raw` carves those too (game_scarlett_master.exe holds 10 of them and 5 deflated ones).
+
 Usage:
-    python -I shader_carve.py <archive.rpf> <out_dir>
+    python -I shader_carve.py <archive.rpf | game.exe> <out_dir> [--raw]
 
 Writes <out_dir>/<name>.dxbc and <out_dir>/index.json (name, offset, stage, shader model, parts).
 """
@@ -26,6 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from replace_retry import replace as replace_retry  # noqa: E402
 
 ENTRY = re.compile(rb"([\x21-\x7e]{3,200})\x00(.)(....)(....)\3(....)", re.DOTALL)
+RAW_ENTRY = re.compile(rb"([\x21-\x7e]{3,200})\x00(.)(....)DXBC", re.DOTALL)
 STAGES = {0: "ps", 1: "vs", 2: "gs", 3: "hs", 4: "ds", 5: "cs", 6: "lib", 13: "ms", 14: "as"}
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
@@ -69,6 +76,30 @@ def name_start(data, start: int, end: int) -> int:
     return start
 
 
+def raw_records(m) -> list:
+    """The uncompressed records (RAW_ENTRY): (name offset, name, kind, container, parts, stage, shader model) each,
+    in file order. The size must cover a container whose part table parses and whose DXIL names a stage."""
+    found, pos = [], 0
+    while (mt := RAW_ENTRY.search(m, pos)) is not None:
+        pos = mt.end(1) + 1
+        size = struct.unpack("<I", mt.group(3))[0]
+        start = mt.end() - 4
+        if not 32 < size < 256 << 20 or start + size > len(m):
+            continue
+        data = bytes(m[start:start + size])
+        try:
+            p = parts(data)
+            stage, sm = shader_model(data, p)
+        except ValueError:
+            continue
+        if stage is None:
+            continue
+        pos = start + size
+        name_at = name_start(m, mt.start(1), mt.end(1))
+        found.append((name_at, m[name_at:mt.end(1)].decode("latin-1"), mt.group(2)[0], data, p, stage, sm))
+    return found
+
+
 def file_name(name: str, seen: dict, used: set) -> str:
     """A file name for `name` that no earlier shader has, as Windows compares them: without case, and with the
     device names (CON, NUL, COM1...) that open a device instead of a file. Same name twice means distinct
@@ -92,6 +123,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Carve DXBC shader containers out of an RPF9 archive.")
     ap.add_argument("src", help="the shaders.rpf archive")
     ap.add_argument("out", help="folder for the .dxbc files and index.json")
+    ap.add_argument("--raw", action="store_true",
+                    help="also carve uncompressed records (name, kind, u32 size, DXBC), as an executable keeps them")
     a = ap.parse_args(argv)
     src, out = a.src, a.out
     if not os.path.isfile(src):
@@ -106,6 +139,7 @@ def main(argv=None) -> int:
         ap.error(f"cannot create {out}: {e.strerror or e}")
     index, seen, used, bad = [], {}, set(), 0
     with open(src, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as m:
+        raw = raw_records(m) if a.raw else []
         pos = 0
         while (mt := ENTRY.search(m, pos)) is not None:
             # A rejected header is rescanned past its name (a real entry can start inside it); a carved
@@ -139,6 +173,13 @@ def main(argv=None) -> int:
                 f.write(data)
             index.append({"name": name, "file": fname, "offset": name_at, "kind": mt.group(2)[0],
                           "stage": stage, "sm": sm, "size": size, "parts": {k: v[1] for k, v in p.items()}})
+        for name_at, name, kind, data, p, stage, sm in raw:
+            fname = file_name(name, seen, used)
+            with open(os.path.join(out, fname), "wb") as f:
+                f.write(data)
+            index.append({"name": name, "file": fname, "offset": name_at, "kind": kind, "stage": stage, "sm": sm,
+                          "size": len(data), "parts": {k: v[1] for k, v in p.items()}})
+    index.sort(key=lambda e: e["offset"])
     if not index:
         print(f"ERROR: no shaders carved from {src} (rejected candidates: {bad}).", file=sys.stderr)
         return 1
