@@ -10673,29 +10673,36 @@ void* title_upload_block(std::size_t bytes) {
     if (!g_upload_base) {
         DeviceState* state = g_arena_state;
         if (!state || !state->window.size) return nullptr;
-        // The highest free range in the window above 4 GiB (sp66: the title's reservations cover fixed guesses near
-        // its top), found by walking the address space.
-        const std::uint64_t floor = std::max<std::uint64_t>(state->window.arena_bound, 0x100000000ull);
-        const std::uint64_t top = state->window.size;
-        std::uint64_t best = 0;
-        MEMORY_BASIC_INFORMATION mbi{};
-        for (std::uint64_t at = floor; at < top;) {
-            if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
-            const std::uint64_t base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
-            const std::uint64_t end = std::min<std::uint64_t>(base + mbi.RegionSize, top);
-            if (mbi.State == MEM_FREE) {
-                const std::uint64_t start = (std::max(base, floor) + 0xffff) & ~0xffffull;
-                if (end > start && end - start >= kUploadRegion) best = (end - kUploadRegion) & ~0xffffull;
+        // The highest free range in [floor, top), found by walking the address space.
+        const auto highest_free = [](std::uint64_t floor, std::uint64_t top) -> std::uint64_t {
+            std::uint64_t best = 0;
+            MEMORY_BASIC_INFORMATION mbi{};
+            for (std::uint64_t at = floor; at < top;) {
+                if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
+                const std::uint64_t base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
+                const std::uint64_t end = std::min<std::uint64_t>(base + mbi.RegionSize, top);
+                if (mbi.State == MEM_FREE) {
+                    const std::uint64_t start = (std::max(base, floor) + 0xffff) & ~0xffffull;
+                    if (end > start && end - start >= kUploadRegion) best = (end - kUploadRegion) & ~0xffffull;
+                }
+                if (end <= at) break;
+                at = end;
             }
-            if (end <= at) break;
-            at = end;
-        }
-        if (best)
-            g_upload_base = static_cast<std::uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(best), kUploadRegion,
+            return best;
+        };
+        // Above 4 GiB the window binds referenced CPU pages; the title reserves all of it in practice (sp67: no free
+        // 64 MiB between 4 and 76 GiB). Below 4 GiB the arena copies referenced title memory to the same VA
+        // (sync_title_arena), and the layer's own arena ranges are reserved in the address space, so a free range
+        // there collides with nothing.
+        const std::uint64_t high = std::max<std::uint64_t>(state->window.arena_bound, 0x100000000ull);
+        std::uint64_t at = highest_free(high, state->window.size);
+        if (!at) at = highest_free(0x10000000ull, std::min<std::uint64_t>(state->arena.size, 0x100000000ull));
+        if (at)
+            g_upload_base = static_cast<std::uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(at), kUploadRegion,
                                                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         if (!g_upload_base) {
-            BT_WARN("d3d12", "console list upload memory: no free %zu MiB range in the GPU window (0x%llx..0x%llx)\n",
-                    kUploadRegion >> 20, (unsigned long long)floor, (unsigned long long)top);
+            BT_WARN("d3d12", "console list upload memory: no free %zu MiB range below the window's end (0x%llx)\n",
+                    kUploadRegion >> 20, (unsigned long long)state->window.size);
             return nullptr;
         }
         BT_INFO("d3d12", "console list upload memory: %zu MiB at %p\n", kUploadRegion >> 20, g_upload_base);
