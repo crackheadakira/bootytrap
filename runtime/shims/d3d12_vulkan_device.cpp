@@ -5408,10 +5408,16 @@ public:
             }
         }
         VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-        switch (mesh ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE : desc.PrimitiveTopologyType) {  // mesh: not used
+        switch (int(mesh ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE : desc.PrimitiveTopologyType)) {  // mesh: not used
         case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT: assembly.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
         case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE: assembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
         case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
+        case 19:
+            // The console's type for its rect-list pipelines (sp72: a slot-86 stream with type 19, drawn with the
+            // console-only RECTLIST topology 0x11, which the console list draws as two triangles per rectangle).
+            log_once("console rect-list pipeline (topology type 19) made with the triangle type; type", 19);
+            assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            break;
         default:
             log_once("primitive topology type not supported:", desc.PrimitiveTopologyType);
             return E_INVALIDARG;
@@ -10999,6 +11005,35 @@ bool write_buffer_uav_at(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, std::uint
     std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
     std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
     return true;
+}
+
+bool stream_input_layout(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, std::vector<D3D12_INPUT_ELEMENT_DESC>& elements,
+                         std::vector<std::string>& names) {
+    PipelineStream stream;
+    if (FAILED(parse_pipeline_stream(desc, stream)) || stream.has_cs) return false;
+    const D3D12_INPUT_LAYOUT_DESC& layout = stream.graphics.InputLayout;
+    elements.assign(layout.pInputElementDescs, layout.pInputElementDescs + layout.NumElements);
+    names.clear();
+    for (const auto& e : elements) names.emplace_back(e.SemanticName ? e.SemanticName : "");
+    return true;
+}
+
+std::string root_signature_summary(ID3D12RootSignature* signature, bool compute) {
+    const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
+    if (!layout) return "no layout";
+    std::string out = std::to_string(layout->parameters.size()) + " params:";
+    for (std::size_t i = 0; i < layout->parameters.size(); ++i) {
+        const auto& p = layout->parameters[i];
+        const std::uint32_t at = compute ? p.compute_offset : p.user_offset;
+        const char* kind = p.type == rt::rootsig::ParamType::Table ? "table"
+                         : p.type == rt::rootsig::ParamType::Constants ? "constants" : "view";
+        char part[96];
+        std::snprintf(part, sizeof(part), " p%zu %s%s@%s%u", i, kind,
+                      p.type == rt::rootsig::ParamType::Constants ? ("x" + std::to_string(p.constant_count)).c_str() : "",
+                      at == rt::rootsig::kNoSgpr ? "spilled" : "s", at == rt::rootsig::kNoSgpr ? 0u : at);
+        out += part;
+    }
+    return out;
 }
 
 std::uint32_t root_table_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute) {
