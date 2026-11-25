@@ -189,6 +189,14 @@ the GPU only as the detiled images (they are detiled on the CPU from the section
 First a measurement: how much of the window's bound memory is texture-only, and how much of the mirrors is ever
 referenced (the `residency:` log line, every 10 s).
 
+Measured (sp45, sp46): of 802 MiB bound in the window, 472 MiB lay only under textures, 0 MiB was read as buffers, 329
+MiB neither; the slices held 2.1 GiB for them. Of 1,036 MiB of mirrors, 33 MiB was referenced. GPU-written textures at
+console addresses: 4,161 MiB allocated for a 3,963 MiB footprint, so aliasing would save about 5% (not pursued).
+
+Done: the window binds on reference (`flush_window`: map events fill `mapped`; referenced mapped pages get a 64 KiB slot
+in 64 MiB blocks, one per title page whatever VAs map it, copied from the section view; slots freed on unmap after 256
+flushes). Next: mirrors as window ranges backed on reference.
+
 ## Migration
 
 Each step keeps the arena for whatever has not moved, so the game runs after every step.
