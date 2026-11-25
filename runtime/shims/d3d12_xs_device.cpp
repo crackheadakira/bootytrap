@@ -4228,8 +4228,13 @@ constexpr std::uint64_t kRetireAfterPresents = 8;
 // With g_title_textures_mutex held: the entries a texture at [va, va + size) replaces.
 void retire_overlapping_textures(std::uint64_t va, std::uint64_t size) {
     const std::uint64_t now = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
+    // The same address, or page-sized textures overlapping: small ones sit packed closer than their linear sizes here
+    // (sp38: 128x1 colour ramps 0x220 apart retired each other, and the legal screen's background and the spinner
+    // went white or away once their images were released).
+    constexpr std::uint64_t kPage = 64 * 1024;
     std::erase_if(g_title_textures, [&](const TitleTexture& t) {
         if (t.va >= va + size || va >= t.va + t.size) return false;
+        if (t.va != va && (t.size < kPage || size < kPage)) return false;
         if (t.resource) g_retired_textures.push_back({t.resource, now + kRetireAfterPresents});
         return true;
     });
