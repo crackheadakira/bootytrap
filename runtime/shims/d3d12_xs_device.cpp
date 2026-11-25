@@ -4089,10 +4089,10 @@ TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D1
                                 ID3D12Resource* resource, std::uint32_t swizzle) {
     if (const std::uint64_t tiled = rt::xg::tiled_size(desc, swizzle)) size = tiled;
     else {
-        if (swizzle && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        if (swizzle && (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || desc.DepthOrArraySize > 1)) {
             static std::atomic<int> said{0};
             if (said.fetch_add(1, std::memory_order_relaxed) < 8)
-                BT_WARN("d3d12_xs", "3D title texture 0x%llx %llux%ux%u format %u mips %u: swizzle %u has no layout, "
+                BT_WARN("d3d12_xs", "3D/array title texture 0x%llx %llux%ux%u format %u mips %u: swizzle %u has no layout, "
                         "copied as linear\n", (unsigned long long)va, (unsigned long long)desc.Width, desc.Height,
                         unsigned(desc.DepthOrArraySize), unsigned(desc.Format), desc.MipLevels, swizzle);
         }
@@ -4120,7 +4120,8 @@ void upload_title_texture(const TitleTexture& t) {
     }
     // 3D textures and arrays: console_layout (xg_xs.cpp) detiles only single-slice 2D textures, so their swizzle mode
     // and size are logged for the work on their layout (sp22: the 17x17x17 colour-grading LUTs came out in Z order).
-    if ((t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || t.desc.DepthOrArraySize > 1) && (t.uploads == 1 || t.uploads == 4 || t.uploads == 16)) {
+    if ((t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || t.desc.DepthOrArraySize > 1) && t.desc.Width > 1 &&
+        (t.uploads == 1 || t.uploads == 4 || t.uploads == 16)) {
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 48) {
             std::vector<std::uint8_t> probe;

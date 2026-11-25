@@ -466,13 +466,16 @@ bool linear_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std:
 // (4 KiB tiles) or 12 (64 KiB), share one tile at offset 0. Each mip is tiled with the RDNA2 patterns of
 // src/gfx10_tiling.h. The swizzle mode is the low byte of the title's layout word (0x100 | mode, FUN_144ecc940):
 // 5 SW_4KB_S, 9 and 10 the 64 KiB block (SW_64KB_D in addrlib's naming, the pattern the pools were validated with).
-// Single 2D textures only: arrays, cubemaps and volumes have other layouts (docs/textures_arrays.md).
+// Arrays (docs/textures_arrays.md): 64 KiB ones are mip-major (the tail tile of every slice first, then each mip from
+// the smallest with its slices back to back), 4 KiB ones slice-major (each slice a whole chain, as the cubemaps).
+// One mip is the same either way. Volumes are volume_layout's.
 
 struct ConsoleMip {
     std::uint32_t blocks_w = 0, blocks_h = 0;  // elements (pixels, or 4x4 blocks)
     std::uint64_t offset = 0;                  // of its tiles, or of the tail tile
     bool in_tail = false;
     std::uint32_t tile_x = 0, tile_y = 0;      // its origin inside the tail tile, in elements
+    std::uint64_t slice_stride = 0;            // from one array slice's bytes of this mip to the next one's
 };
 
 struct ConsoleLayout {
@@ -483,7 +486,7 @@ struct ConsoleLayout {
 };
 
 bool console_layout(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, ConsoleLayout& out) {
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 || desc.SampleDesc.Count > 1)
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !desc.DepthOrArraySize || desc.SampleDesc.Count > 1)
         return false;
     const bool four_k = swizzle == 5;
     if (!four_k && swizzle != 9 && swizzle != 10) return false;
@@ -548,6 +551,20 @@ bool console_layout(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, Cons
         out.mips.push_back(m);
     }
     out.size = at;
+    const std::uint64_t slices = desc.DepthOrArraySize;
+    if (slices > 1 && four_k) {
+        for (auto& m : out.mips) m.slice_stride = at;
+        out.size = at * slices;
+    } else if (slices > 1) {
+        at = tail < mips ? slices * out.tile_bytes : 0;
+        for (unsigned i = tail; i < mips; ++i) out.mips[i].slice_stride = out.tile_bytes;
+        for (unsigned i = tail; i-- > 0;) {
+            out.mips[i].offset = at;
+            out.mips[i].slice_stride = sizes[i];
+            at += slices * sizes[i];
+        }
+        out.size = at;
+    }
     return true;
 }
 
@@ -641,8 +658,12 @@ bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, s
     if (VolumeLayout volume; volume_layout(desc, swizzle, volume))
         return sub == 0 && size >= volume.size && detile_volume(desc, volume, base, linear, row_pitch, slice_pitch);
     ConsoleLayout layout;
-    if (!console_layout(desc, swizzle, layout) || sub >= layout.mips.size() || size < layout.size) return false;
-    const ConsoleMip& m = layout.mips[sub];
+    if (!console_layout(desc, swizzle, layout) || size < layout.size) return false;
+    const std::size_t mips = layout.mips.size();
+    if (!mips || sub >= mips * desc.DepthOrArraySize) return false;
+    const ConsoleMip& m = layout.mips[sub % mips];
+    base += (sub / mips) * m.slice_stride;
+    size -= (sub / mips) * m.slice_stride;
     const std::size_t eb = layout.element_bytes;
     row_pitch = std::uint32_t(m.blocks_w * eb);
     slice_pitch = row_pitch * m.blocks_h;
