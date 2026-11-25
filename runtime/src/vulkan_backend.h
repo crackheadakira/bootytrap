@@ -1957,6 +1957,16 @@ public:
         return region_index == regions.size() && bind_tiles(id, sparse, changes);
     }
 
+    // Title-texture tiles (docs/sparse_gpu_va.md section 6): binds or unbinds tiles of a sparse resource to memory the
+    // caller allocated, as UpdateTileMappings does with a heap's.
+    bool bind_title_tiles(ResourceId id, std::map<std::uint64_t, TileMapping>& changes) {
+        std::lock_guard state(state_mutex_);
+        std::unique_lock lock(context_.resource_mutex_);
+        const auto it = context_.sparse_resources_.find(id);
+        if (it == context_.sparse_resources_.end()) return false;
+        return bind_tiles(id, it->second, changes);
+    }
+
     bool copy_tile_mappings(ResourceId dst, std::span<const TileRegion> dst_regions, ResourceId src,
                             std::span<const TileRegion> src_regions) {
         std::lock_guard state(state_mutex_);
