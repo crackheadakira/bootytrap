@@ -178,6 +178,14 @@ struct StagePackResult {
 // constant parameter of 0 values or the 64-dword cost limit, and on any parameter that would spill.
 [[nodiscard]] StagePackResult pack_stage(const RootSignature& sig, Stage stage);
 
+// pack_stage keeping what fits, as the console does: the parameters before the first one that does not fit whole get
+// their SGPRs, and that one and every later one go to the spill array behind s[0:1] (first_sgpr kNoSgpr). That array's
+// layout is not modelled, so their arguments are not supplied; `spilled_from` is the first of them (params.size() when
+// none spills). Fails only as pack_stage does for other reasons (parameter count, empty constants, cost).
+// sp70: a signature whose parameter 8 spills was refused whole, its tables at s4..s6 were never written, and a shader
+// reading the third one indexed a table at address 0 (GPU page fault, device lost).
+[[nodiscard]] StagePackResult pack_stage_spilling(const RootSignature& sig, Stage stage, uint32_t& spilled_from);
+
 // D3D12 cost of one parameter against the 64-dword limit.
 [[nodiscard]] constexpr uint32_t param_cost(ParamType type, uint32_t num_values) noexcept {
     switch (type) {

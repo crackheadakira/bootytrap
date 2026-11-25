@@ -7995,10 +7995,23 @@ public:
         // Two layouts, one per bind point (RootArgumentLayout): graphics keeps pack(), compute takes the console
         // layout pack_stage() measured (D3D-448). The signature is refused only when neither can place it.
         const rt::rootsig::PackResult packed = rt::rootsig::pack(parsed.sig);
-        const rt::rootsig::StagePackResult compute = rt::rootsig::pack_stage(parsed.sig, rt::rootsig::Stage::Compute);
+        // A signature that does not fit whole keeps what fits (pack_stage_spilling): the console places the parameters
+        // before the first spilled one in SGPRs as usual, and the shaders read them there (sp70).
+        const auto console_layout = [&](rt::rootsig::Stage stage, const char* name) {
+            rt::rootsig::StagePackResult r = rt::rootsig::pack_stage(parsed.sig, stage);
+            if (r.ok) return r;
+            std::uint32_t spilled = 0;
+            rt::rootsig::StagePackResult partial = rt::rootsig::pack_stage_spilling(parsed.sig, stage, spilled);
+            if (!partial.ok) return r;
+            BT_INFO("d3d12", "root signature (%zu params): %s parameters %u.. go to the console's spill array, which is "
+                    "not modelled (their arguments are not supplied); 0..%u are placed from s%u\n",
+                    parsed.sig.params.size(), name, spilled, spilled ? spilled - 1 : 0, partial.base);
+            return partial;
+        };
+        const rt::rootsig::StagePackResult compute = console_layout(rt::rootsig::Stage::Compute, "compute");
         // Graphics stages take the console layout from s8 (stage_base), as measured on the retail executable's
         // full-screen VS: its one root descriptor is read from s[8:9]. pack() stays as the fallback.
-        const rt::rootsig::StagePackResult vertex = rt::rootsig::pack_stage(parsed.sig, rt::rootsig::Stage::Vertex);
+        const rt::rootsig::StagePackResult vertex = console_layout(rt::rootsig::Stage::Vertex, "graphics");
         if (!packed.ok && !compute.ok) {
             BT_INFO("d3d12", "root signature refused: %s (compute: %s)\n", packed.error.c_str(),
                          compute.error.c_str());
