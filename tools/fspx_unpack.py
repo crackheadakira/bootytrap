@@ -27,6 +27,7 @@ corpus uses, so tools/rdna2spirv.py can read it:
     DIR/disasm/<name>.s      with --disasm: tools/shader_disasm.py output for the code after the prologue
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import struct
@@ -191,6 +192,21 @@ def unpack_payload(payload: bytes):
     return (meta, blob), 0
 
 
+def _listing(work):
+    """(asm, invalid words, llvm-mc messages, CPU) of one program's code range, on a pool process. gfx1030 decodes
+    the v_dot4 the FidelityFX programs use but not v_madak/v_madmk_f32, which gfx10.3 dropped; 46 of the store's
+    programs (the two-word prologue ones) are gfx1013 code, so a listing with invalid words is tried as that too."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import shader_disasm  # noqa: E402  (resolves LLVM_MC at import)
+    _, code, start, end, mcpu = work
+    asm, invalid, err = shader_disasm.disasm(code[start:end], mcpu)
+    if invalid and mcpu != FALLBACK_MCPU:
+        alt = shader_disasm.disasm(code[start:end], FALLBACK_MCPU)
+        if alt[1] < invalid:
+            return (*alt, FALLBACK_MCPU)
+    return asm, invalid, err, mcpu
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Unpack the FSPX compute programs in FidelityFX shader containers.")
     ap.add_argument("files", nargs="+", help="the DLL, .dxbc containers, bare FSPX payloads or folders of .fspx payloads")
@@ -199,7 +215,10 @@ def main(argv=None) -> int:
     ap.add_argument("--mcpu", default="gfx1030",
                     help="llvm-mc CPU for --disasm (default gfx1030: the programs use v_dot4 instructions, which "
                          "gfx1010 and gfx1013 do not decode)")
+    ap.add_argument("--jobs", type=int, default=1, help="processes for --disasm (default 1)")
     a = ap.parse_args(argv)
+    if a.jobs < 1:
+        ap.error("--jobs must be at least 1")
     # An output in the input folder can replace a .dxbc input and, when the input is the folder itself,
     # os.makedirs writes there before open() tries to read the folder as a file. Refuse before either.
     for path in a.files:
@@ -226,7 +245,7 @@ def main(argv=None) -> int:
         except OSError as error:
             print(f"cannot create output directory {disasm_dir}: {error}", file=sys.stderr)
             return 2
-    index, bad = [], 0
+    index, bad, pending = [], 0, []
     used_names = set()
     # A folder stands for the .fspx payloads in it (tools/fspx_rpf_extract.py's output), in name order.
     files = []
@@ -274,39 +293,45 @@ def main(argv=None) -> int:
                 entry["threads"] = meta["threads"]
             if "wave32" in meta:
                 entry["wave32"] = meta["wave32"]
-            listing = None
-            if disasm and meta["code"]["end"]:
-                start, end = meta["code"]["start"], meta["code"]["end"]
-                mcpu = a.mcpu
-                asm, invalid, err = disasm.disasm(blob[6][start:end], mcpu)
-                if invalid and mcpu != FALLBACK_MCPU:
-                    # gfx1030 decodes the v_dot4 the FidelityFX programs use but not v_madak/v_madmk_f32, which
-                    # gfx10.3 dropped; 46 of the store's programs (the two-word prologue ones) are gfx1013 code.
-                    alt = disasm.disasm(blob[6][start:end], FALLBACK_MCPU)
-                    if alt[1] < invalid:
-                        mcpu, (asm, invalid, err) = FALLBACK_MCPU, alt
-                if not asm.strip():
-                    reason = (err.strip().splitlines() or ["no output"])[0]
-                    print(f"{name}: {reason}", file=sys.stderr)
-                    bad += 1
-                    continue
-                entry["invalid_words"] = invalid
-                listing = f"; {name}  code 0x{start:x}..0x{end:x} (fspx), {mcpu}, {invalid} invalid words\n" + asm
-                if err.strip():
-                    listing += "\n; --- llvm-mc messages ---\n; " + err.strip().replace("\n", "\n; ") + "\n"
-            if container:
-                with open(os.path.join(a.out, name + ".dxbc"), "wb") as f:
-                    f.write(container)
-            with open(os.path.join(a.out, "fspx", name + ".code"), "wb") as f:
-                f.write(blob[6])
-            with open(os.path.join(a.out, "fspx", name + ".state"), "wb") as f:
-                f.write(blob[0])
-            with open(os.path.join(a.out, "fspx", name + ".json"), "w", encoding="utf-8", newline="\n") as f:
-                json.dump(meta, f, indent=1)
-            if listing is not None:
-                with open(os.path.join(a.out, "disasm", name + ".s"), "w", encoding="utf-8", newline="\n") as f:
-                    f.write(listing)
-            index.append(entry)
+            pending.append((name, entry, meta, blob, container))
+    # Disassembly (one llvm-mc per program, ~2,700 of them with the store) on --jobs processes; everything is then
+    # written in input order, as a single process would.
+    work = [(i, blob[6], meta["code"]["start"], meta["code"]["end"], a.mcpu)
+            for i, (_, _, meta, blob, _) in enumerate(pending) if disasm and meta["code"]["end"]]
+    listings = {}
+    if work:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=a.jobs) as pool:
+            for k, (i, result) in enumerate(zip((w[0] for w in work), pool.map(_listing, work, chunksize=4)), 1):
+                listings[i] = result
+                if k % 250 == 0 or k == len(work):
+                    print(f"  disassembled {k}/{len(work)}", file=sys.stderr, flush=True)
+    for i, (name, entry, meta, blob, container) in enumerate(pending):
+        listing = None
+        if i in listings:
+            start, end = meta["code"]["start"], meta["code"]["end"]
+            asm, invalid, err, mcpu = listings[i]
+            if not asm.strip():
+                reason = (err.strip().splitlines() or ["no output"])[0]
+                print(f"{name}: {reason}", file=sys.stderr)
+                bad += 1
+                continue
+            entry["invalid_words"] = invalid
+            listing = f"; {name}  code 0x{start:x}..0x{end:x} (fspx), {mcpu}, {invalid} invalid words\n" + asm
+            if err.strip():
+                listing += "\n; --- llvm-mc messages ---\n; " + err.strip().replace("\n", "\n; ") + "\n"
+        if container:
+            with open(os.path.join(a.out, name + ".dxbc"), "wb") as f:
+                f.write(container)
+        with open(os.path.join(a.out, "fspx", name + ".code"), "wb") as f:
+            f.write(blob[6])
+        with open(os.path.join(a.out, "fspx", name + ".state"), "wb") as f:
+            f.write(blob[0])
+        with open(os.path.join(a.out, "fspx", name + ".json"), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(meta, f, indent=1)
+        if listing is not None:
+            with open(os.path.join(a.out, "disasm", name + ".s"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(listing)
+        index.append(entry)
     with open(os.path.join(a.out, "index.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(index, f, indent=1)
     print(f"{len(index)} FSPX program(s) unpacked to {a.out}" + (f", {bad} input(s) failed" if bad else ""))
