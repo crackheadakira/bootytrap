@@ -1469,6 +1469,7 @@ public:
             recorded.push_back(&list->commands());
             graphics.push_back(list);
         }
+        bootytrap::unresolved_what().clear();  // an empty reason: an exit not named yet
         last_result_ = queue_.execute(recorded, [&graphics] { return pin_lists(graphics); });
         d3d12_trace::record(method, last_result_ == bootytrap::ReplayResult::success ? "ok" : "failed");
         if (last_result_ != bootytrap::ReplayResult::success)

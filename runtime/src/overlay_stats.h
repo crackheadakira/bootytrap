@@ -18,6 +18,11 @@ inline std::int64_t now_ns() {
         .count();
 }
 
+// DEBUG: the boot timeline (sp50: the first UI came 20-30 s after the last DirectStorage request): when the process
+// started, and the first DirectStorage request.
+inline const std::int64_t process_start_ns = now_ns();
+inline std::atomic<std::int64_t> dstorage_first_ns{0};
+
 struct Counter {
     std::atomic<std::uint64_t> count{0};
     std::atomic<std::int64_t> last_ns{0};

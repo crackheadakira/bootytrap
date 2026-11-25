@@ -253,8 +253,28 @@ static DWORD WINAPI hitch_watch(void* threshold) {
     int samples = 0, reports = 0;
     for (;;) {
         Sleep(5);
-        const std::int64_t last = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
-        if (!last) continue;
+        std::int64_t last = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
+        // Before the first present the boot is one long wait: sampled every 5 s, at most 12 times (sp50: the first UI
+        // came 20-30 s after the last DirectStorage request).
+        static int boot_samples = 0;
+        if (!last) {
+            static std::int64_t boot_sampled = bootytrap::stats::process_start_ns;
+            const std::int64_t now = bootytrap::stats::now_ns();
+            if (boot_samples >= 12 || now - boot_sampled < 5'000'000'000ll) continue;
+            boot_sampled = now;
+            ++boot_samples;
+            const int n = process_threads(ids, 1024);
+            for (int i = 0; i < n; ++i) depth[i] = unwind_thread(ids[i], frames[i]);
+            BT_DEBUG("HITCH boot", "%.0f s, no present yet (sample %d)",
+                     double(now - bootytrap::stats::process_start_ns) / 1e9, boot_samples);
+            for (int i = 0; i < n; ++i) {
+                bool runtime = false;
+                for (int f = 0; f < depth[i] && !runtime; ++f) runtime = in_runtime(frames[i][f]);
+                if (runtime || depth[i]) print_stack(runtime ? "HITCH boot thread" : "HITCH boot game", ids[i], frames[i],
+                                                     depth[i]);
+            }
+            continue;
+        }
         const std::int64_t now = bootytrap::stats::now_ns();
         if (hitch_last && last != hitch_last) {
             BT_DEBUG("HITCH end", "frame %llu came %.0f ms after the one before\n",
