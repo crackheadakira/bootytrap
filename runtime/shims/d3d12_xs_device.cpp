@@ -2594,6 +2594,7 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
 }
 
 void refresh_title_textures();
+void release_retired_textures();
 
 // Queue slot 31's arguments (game+0xF2C470 builds them): a batch maps consecutive 64 KiB pages from `va`, range by
 // range. Range kind 1 maps `count` pool pages from `pool_page`; kind 2 unmaps `count` pages.
@@ -2759,6 +2760,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         d3d12_trace::record("XboxID3D12CommandQueue::PresentX");
         const HRESULT presented = queue_present_x(self, a1, a2, a3);
         list_probe::diag_after_present();
+        release_retired_textures();
         {  // DEBUG, uncommitted: presents every 2 s, next to the compile-wait line
             static std::atomic<ULONGLONG> last{0};
             static std::atomic<std::uint64_t> at_last{0};
@@ -4212,6 +4214,51 @@ std::uint32_t title_swizzle(const D3D12_RESOURCE_DESC& title_desc) {
 std::mutex g_title_textures_mutex;
 std::vector<TitleTexture> g_title_textures;
 
+// Title textures whose memory a newer one took: the title streams through pooled memory, and each texture it places
+// over an evicted one's pages made a new image here while the old one stayed (sp36/sp37: 30,000 live images, 10 GiB,
+// until the run was killed). The old one is dropped from the list and released some presents later, when no frame the
+// GPU still runs can name it (releasing at once lost the device for GPU textures, run ds1).
+struct RetiredTexture {
+    ID3D12Resource* resource;
+    std::uint64_t after_present;
+};
+std::vector<RetiredTexture> g_retired_textures;  // under g_title_textures_mutex
+constexpr std::uint64_t kRetireAfterPresents = 8;
+
+// With g_title_textures_mutex held: the entries a texture at [va, va + size) replaces.
+void retire_overlapping_textures(std::uint64_t va, std::uint64_t size) {
+    const std::uint64_t now = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
+    std::erase_if(g_title_textures, [&](const TitleTexture& t) {
+        if (t.va >= va + size || va >= t.va + t.size) return false;
+        if (t.resource) g_retired_textures.push_back({t.resource, now + kRetireAfterPresents});
+        return true;
+    });
+}
+
+// Called at each present: the retired textures old enough are released.
+void release_retired_textures() {
+    const std::uint64_t now = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
+    std::vector<ID3D12Resource*> release;
+    {
+        std::lock_guard lock(g_title_textures_mutex);
+        std::erase_if(g_retired_textures, [&](const RetiredTexture& r) {
+            if (r.after_present > now) return false;
+            release.push_back(r.resource);
+            return true;
+        });
+    }
+    for (ID3D12Resource* r : release) r->Release();
+    static std::atomic<std::uint64_t> released{0};
+    if (!release.empty()) {
+        const std::uint64_t total = released.fetch_add(release.size()) + release.size();
+        static std::atomic<std::uint64_t> logged_at{0};
+        if (total >= logged_at.load() + 1000) {
+            logged_at = total;
+            BT_INFO("d3d12_xs", "%llu replaced title textures released\n", (unsigned long long)total);
+        }
+    }
+}
+
 // Guards the texture's bytes and says whether any page was written since the last call (true on the first).
 bool title_texture_written(TitleTexture& t) {
     if (!t.written || t.written->region < 0) return true;
@@ -4513,6 +4560,7 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
                      static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned>(title_desc.Layout),
                      t.swizzle ? " (detiled)" : "", t.ready ? "filled from the title" : "filled once its pages are mapped");
     std::lock_guard lock(g_title_textures_mutex);
+    retire_overlapping_textures(t.va, t.size);
     g_title_textures.push_back(t);
 }
 
@@ -4599,6 +4647,7 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                              "filled once they are\n", static_cast<unsigned long long>(va),
                              static_cast<unsigned long long>(size));
         }
+        retire_overlapping_textures(t.va, t.size);
         g_title_textures.push_back(t);
     }
     self->real->CreateShaderResourceView(resource, &srv, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
