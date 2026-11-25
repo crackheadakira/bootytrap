@@ -284,10 +284,21 @@ public:
         set_pipeline(state);
     }
 
-    // The bound heaps matter to direct heap indexing, which is still open (section 3.4); tables carry their VAs.
-    void STDMETHODCALLTYPE SetDescriptorHeaps(UINT, ID3D12DescriptorHeap* const*) override {
-        d3d12_trace::record("ID3D12GraphicsCommandList::SetDescriptorHeaps", "ignored");
+    // Tables carry their VAs; the CBV/SRV/UAV heap's VA goes to the user SGPR after the root arguments, where shaders
+    // that index the heap directly read it (heap_pointer).
+    void STDMETHODCALLTYPE SetDescriptorHeaps(UINT count, ID3D12DescriptorHeap* const* heaps) override {
+        d3d12_trace::record("ID3D12GraphicsCommandList::SetDescriptorHeaps");
+        if (defer([=, list = std::vector<ID3D12DescriptorHeap*>(heaps, heaps + (heaps ? count : 0))](GraphicsCommandList& l) {
+                l.SetDescriptorHeaps(UINT(list.size()), list.data());
+            }))
+            return;
+        for (UINT i = 0; heaps && i < count; ++i)
+            if (heaps[i] && heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                resource_heap_va_ = std::uint32_t(heaps[i]->GetGPUDescriptorHandleForHeapStart().ptr);
+        heap_pointer(compute_);
+        heap_pointer(graphics_);
     }
+
 
     void STDMETHODCALLTYPE SetComputeRoot32BitConstant(UINT index, UINT value, UINT offset) override {
         constants(compute_, index, 1, &value, offset);
@@ -1060,6 +1071,7 @@ private:
         hold(signature);  // state.layout points into it
         state.layout = layout;
         state.data = {};
+        heap_pointer(state);
         if (signature && !state.layout) stub("ID3D12GraphicsCommandList::Set*RootSignature(foreign root signature)");
         // CreateRootSignature accepted it for the other bind point only (its log line says why).
         if (layout && !(is_compute(state) ? layout->compute_ok : layout->graphics_ok)) {
@@ -1070,6 +1082,13 @@ private:
     }
 
     bool is_compute(const RootState& state) const { return &state == &compute_; }
+
+    // The console's heap pointer: the bound resource heap's VA in the user SGPR after the root arguments.
+    void heap_pointer(RootState& state) {
+        if (!state.layout || !resource_heap_va_) return;
+        const std::uint32_t at = is_compute(state) ? state.layout->compute_end : state.layout->graphics_end;
+        if (at < rt::rootsig::kMaxUserSgprs) state.data[at] = resource_heap_va_;
+    }
 
     // The parameter's first user-data dword at this bind point (RootArgumentLayout).
     std::uint32_t first_dword(const RootState& state, const RootArgumentLayout::Parameter& p) const {
@@ -1142,6 +1161,7 @@ private:
     UINT back_stencil_ref_ = 0;
     RootState compute_;
     RootState graphics_;
+    std::uint32_t resource_heap_va_ = 0;  // the bound CBV/SRV/UAV heap (SetDescriptorHeaps), for heap_pointer
     std::uintptr_t compute_pipeline_ = 0;
     std::uintptr_t graphics_pipeline_ = 0;
     std::uint32_t topology_ = 0;  // D3D_PRIMITIVE_TOPOLOGY_UNDEFINED
@@ -1212,6 +1232,7 @@ private:
         front_stencil_ref_ = back_stencil_ref_ = 0;
         compute_ = {};
         graphics_ = {};
+        resource_heap_va_ = 0;
         topology_ = 0;
         vertex_buffers_ = {};
         index_ = {};
