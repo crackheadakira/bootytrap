@@ -4204,6 +4204,7 @@ struct TitleTexture {
     std::vector<GpuBacking> gpu_pages;
     std::uint64_t gpu_epoch = 0;
     std::uint32_t origin = 0;   // DEBUG, uncommitted: the device slot that made it (70 or 133)
+    bool owned = false;         // `resource` holds a reference of the layer's (slot 70's textures; slot 133's are the title's)
     ULONGLONG made_ms = 0;      // DEBUG, uncommitted: when
 };
 
@@ -4212,7 +4213,8 @@ std::uint32_t title_swizzle(const D3D12_RESOURCE_DESC& title_desc) {
     const auto word = static_cast<std::uint32_t>(title_desc.Layout);
     return (word & ~0xFFu) == 0x100 ? word & 0xFF : 0;
 }
-std::mutex g_title_textures_mutex;
+// Recursive: a texture the title releases can be destroyed on a thread that holds it (TitleTextureWatch).
+std::recursive_mutex g_title_textures_mutex;
 std::vector<TitleTexture> g_title_textures;
 
 // Title textures whose memory a newer one took: the title streams through pooled memory, and each texture it places
@@ -4241,7 +4243,7 @@ void retire_overlapping_textures(std::uint64_t va, std::uint64_t size) {
     std::erase_if(g_title_textures, [&](const TitleTexture& t) {
         if (t.va >= va + size || va >= t.va + t.size) return false;
         if (t.va != va && (t.size < kPage || size < kPage)) return false;
-        if (t.resource)
+        if (t.resource && t.owned)
             g_retired_textures.push_back({t.resource, now + kRetireAfterPresents, executes + kRetireAfterExecutes,
                                           ms + kRetireAfterMs});
         return true;
@@ -4464,31 +4466,14 @@ void refresh_title_textures() {
     for (const auto& e : written_events) written.insert({e.section, e.offset});
     const std::uint64_t epoch = g_gpu_view_epoch.load(std::memory_order_acquire);
     std::vector<GpuBacking> now_pages;
-    // A streamed texture (slot 133) the title has released holds only the reference taken here: it is retired like
-    // one replaced in its memory (sp40: the title evicts textures without reusing their pages, and 9,500 stayed live).
-    if (poll) {
-        const std::uint64_t presents = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
-        const std::uint64_t executes = bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed);
-        std::size_t by_origin[2] = {}, released = 0;
-        std::erase_if(g_title_textures, [&](const TitleTexture& t) {
-            if (t.origin == 133 && t.resource) {
-                t.resource->AddRef();
-                if (t.resource->Release() == 1) {
-                    g_retired_textures.push_back({t.resource, presents + kRetireAfterPresents,
-                                                  executes + kRetireAfterExecutes, now + kRetireAfterMs});
-                    ++released;
-                    return true;
-                }
-            }
-            ++by_origin[t.origin == 133 ? 0 : 1];
-            return false;
-        });
+    if (poll) {  // DEBUG: live title textures by origin, every 5 s
         static ULONGLONG said = 0;
         if (now - said >= 5000) {
             said = now;
-            BT_INFO("d3d12_xs", "title textures live: %zu streamed (slot 133), %zu from views (slot 70); %zu released "
-                    "by the title this poll, %zu waiting to be freed\n", by_origin[0], by_origin[1], released,
-                    g_retired_textures.size());
+            std::size_t streamed = 0;
+            for (const TitleTexture& t : g_title_textures) streamed += t.origin == 133;
+            BT_INFO("d3d12_xs", "title textures live: %zu streamed (slot 133), %zu from views (slot 70); %zu waiting "
+                    "to be freed\n", streamed, g_title_textures.size() - streamed, g_retired_textures.size());
         }
     }
     std::vector<const TitleTexture*> unmapped;
@@ -4524,7 +4509,7 @@ void refresh_title_textures() {
         std::set<const TitleTexture*> dead(unmapped.begin(), unmapped.end());
         std::erase_if(g_title_textures, [&](const TitleTexture& t) {
             if (!dead.count(&t)) return false;
-            if (t.resource)
+            if (t.resource && t.owned)
                 g_retired_textures.push_back({t.resource, presents + kRetireAfterPresents,
                                               executes + kRetireAfterExecutes, now + kRetireAfterMs});
             return true;
@@ -4580,16 +4565,55 @@ void refresh_title_textures() {
     bootytrap::stats::title_textures_waiting = std::int64_t(g_title_textures.size()) - ready;
 }
 
-// A slot-133 texture: kept (a reference) and filled like a slot-70 one.
+// Attached to a streamed texture as private data: released when the texture is destroyed, which is when the title
+// has freed it, and its entry goes then (sp40/sp41: an extra reference kept evicted textures alive, 6 GiB).
+// {7c1d2e44-5a9b-4f1e-b3a2-0d6e8c41f5a7}
+constexpr GUID kTitleTextureWatchKey{0x7c1d2e44, 0x5a9b, 0x4f1e, {0xb3, 0xa2, 0x0d, 0x6e, 0x8c, 0x41, 0xf5, 0xa7}};
+class TitleTextureWatch final : public IUnknown {
+public:
+    explicit TitleTextureWatch(ID3D12Resource* resource) : resource_(resource) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        if (riid != __uuidof(IUnknown)) {
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        *out = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = --refs_;
+        if (left == 0) {
+            {
+                std::lock_guard lock(g_title_textures_mutex);
+                std::erase_if(g_title_textures, [&](const TitleTexture& t) { return t.resource == resource_ && !t.owned; });
+            }
+            delete this;
+        }
+        return left;
+    }
+
+private:
+    std::atomic<ULONG> refs_{1};
+    ID3D12Resource* resource_;
+};
+
+// A slot-133 texture: tracked (no reference: TitleTextureWatch) and filled like a slot-70 one.
 void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc, ID3D12Resource* resource) {
     D3D12_RESOURCE_DESC desc = title_desc;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     std::uint64_t offset = 0, size = 0;
     std::uint32_t row = 0, slice = 0;
     if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return;
-    resource->AddRef();
     TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
     t.origin = 133;
+    // No reference of ours: the title frees the texture by releasing it, and the watch drops the entry then.
+    if (auto* watch = new (std::nothrow) TitleTextureWatch(resource)) {
+        resource->SetPrivateDataInterface(kTitleTextureWatchKey, watch);
+        watch->Release();  // the resource holds the only reference now
+    }
     // The 1024x1024 BC7 / BC5 textures whose pages never arrive (sp18/sp19): the first ones name the game code on the
     // stack (words in the image's text range, nearest first), the start of the static search for their loader.
     if (desc.Width == 1024 && desc.Height == 1024 &&
@@ -4701,6 +4725,7 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
         if (FAILED(hr)) return false;
         TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
         t.origin = 70;
+        t.owned = true;
         if (!t.ready) {
             static std::atomic<int> waiting{0};
             if (waiting.fetch_add(1, std::memory_order_relaxed) < 12)
