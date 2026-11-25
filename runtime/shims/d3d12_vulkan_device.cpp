@@ -941,6 +941,15 @@ struct DeviceState {
         VkDeviceSize in_use = 0, peak_in_use = 0, peak_end = 0;
         VkDeviceSize use_in_use[4] = {}, use_peak[4] = {};
         std::uint64_t allocations = 0, failures = 0;
+
+        // Backed on demand (docs/sparse_gpu_va.md, the arena inside the window): with the window and placed mapping,
+        // `mapped` is reserved process address space and each 64 MiB chunk gets its memory when a range in it is first
+        // handed out, placed-mapped at its offset there and bound into the window's first buffer by the next flush.
+        // sp36-sp38: the whole 4 GiB in VRAM up front left too little for the streamed textures.
+        static constexpr VkDeviceSize kChunk = VkDeviceSize(64) << 20;
+        bool lazy = false;
+        std::vector<VkDeviceMemory> chunks;
+        std::vector<std::size_t> unbound_chunks;  // chunks the window has not bound yet (flush_window)
     } arena;
 
     std::uint32_t sparse_buffer_memory_types = 0;
@@ -971,6 +980,7 @@ struct DeviceState {
         bool arena_pending = false;                  // the arena's bind, made by the first flush
         VkBuffer arena_own_buffer = VK_NULL_HANDLE;  // the arena's own buffer, replaced by buffers[0]
         std::map<std::pair<void*, std::uint64_t>, WindowSlice> slices;  // (section, slice index) -> its copy
+        std::set<std::uint64_t> title_pages;  // pages below arena_bound bound to title memory, not the arena
         std::vector<rt::xmem::GpuPageEvent> events;
         std::uint64_t pages_bound = 0, pages_unbound = 0, pages_copied = 0, bind_calls = 0, failed = 0;
     } window;
@@ -1080,7 +1090,22 @@ struct DeviceState {
                                  pages.size(), int(result));
             }
         };
-        if (window.arena_pending) {
+        if (arena.lazy) {
+            std::vector<std::size_t> chunks;
+            {
+                std::lock_guard lock(arena.mutex);
+                chunks.swap(arena.unbound_chunks);
+            }
+            std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> chunk_pages;
+            for (const std::size_t k : chunks) {
+                const VkDeviceSize at = VkDeviceSize(k) * Arena::kChunk;
+                const VkDeviceSize end = std::min(at + Arena::kChunk, window.arena_bound);
+                for (VkDeviceSize va = at; va < end; va += Window::kPage)
+                    if (!window.title_pages.count(va)) chunk_pages[va] = {arena.chunks[k], va - at};
+            }
+            bind(chunk_pages);
+        }
+        if (window.arena_pending && !arena.lazy) {
             window.arena_pending = false;
             std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> arena_pages;
             // One entry per page coalesces into one bind; the map keeps the code path single.
@@ -1115,7 +1140,14 @@ struct DeviceState {
                 } else {
                     ++window.pages_unbound;
                 }
-                if (!backing.first && e.va < window.arena_bound) backing = {arena.memory, e.va};
+                if (e.va < window.arena_bound) {
+                    if (backing.first) window.title_pages.insert(e.va);
+                    else window.title_pages.erase(e.va);
+                }
+                if (!backing.first && e.va < window.arena_bound) {
+                    std::lock_guard lock(arena.mutex);
+                    backing = arena_backing(e.va);
+                }
                 pages[e.va] = backing;
             }
             bind(pages);
@@ -1152,6 +1184,61 @@ struct DeviceState {
         return false;
     }
 
+    // With arena.mutex held: every chunk of [start, start + bytes) has memory (a lazy arena; a full one always has).
+    bool ensure_backed(VkDeviceSize start, VkDeviceSize bytes) {
+        if (!arena.lazy) return true;
+        if (!bytes) return true;
+        auto& vk = context->vk;
+        for (std::size_t k = start / Arena::kChunk; k <= (start + bytes - 1) / Arena::kChunk && k < arena.chunks.size(); ++k) {
+            if (arena.chunks[k]) continue;
+            const VkDeviceSize at = VkDeviceSize(k) * Arena::kChunk;
+            VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            allocate.allocationSize = std::min(Arena::kChunk, arena.size - at);
+            allocate.memoryTypeIndex = arena.memory_type;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            {
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::arena);
+                if (vk.vkAllocateMemory(info.device, &allocate, nullptr, &memory) != VK_SUCCESS) memory = VK_NULL_HANDLE;
+            }
+            VkMemoryMapPlacedInfoEXT placed{VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT};
+            placed.pPlacedAddress = arena.mapped + at;
+            VkMemoryMapInfoKHR map{VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, &placed};
+            map.flags = VK_MEMORY_MAP_PLACED_BIT_EXT;
+            map.memory = memory;
+            map.size = VK_WHOLE_SIZE;
+            void* mapped = nullptr;
+            if (!memory || !vk.vkMapMemory2KHR || vk.vkMapMemory2KHR(info.device, &map, &mapped) != VK_SUCCESS ||
+                mapped != arena.mapped + at) {
+                if (memory) vk.vkFreeMemory(info.device, memory, nullptr);
+                static std::atomic<int> said{0};
+                if (said.fetch_add(1, std::memory_order_relaxed) < 8)
+                    BT_WARN("d3d12", "GPU address arena: chunk %zu could not be backed\n", k);
+                return false;
+            }
+            arena.chunks[k] = memory;
+            arena.unbound_chunks.push_back(k);
+        }
+        return true;
+    }
+
+    // Whether [va, va + bytes) can be read through arena.mapped (a lazy arena's chunks without memory fault).
+    bool arena_backed(VkDeviceSize va, VkDeviceSize bytes) {
+        if (!arena.lazy) return true;
+        if (!bytes || va + bytes > arena.size) return false;
+        std::lock_guard lock(arena.mutex);
+        for (std::size_t k = va / Arena::kChunk; k <= (va + bytes - 1) / Arena::kChunk; ++k)
+            if (!arena.chunks[k]) return false;
+        return true;
+    }
+
+    // The chunk memory that backs arena offset `va`, and `va`'s offset in it; null when it has none.
+    std::pair<VkDeviceMemory, VkDeviceSize> arena_backing(VkDeviceSize va) const {
+        if (!arena.lazy) return {arena.memory, va};
+        const std::size_t k = std::size_t(va / Arena::kChunk);
+        if (k >= arena.chunks.size() || !arena.chunks[k]) return {VK_NULL_HANDLE, 0};
+        return {arena.chunks[k], va - VkDeviceSize(k) * Arena::kChunk};
+    }
+
     // A range whose VA the title chose (a title-placed buffer or title page mirrored in the arena): it is the title's
     // wherever it lies outside the layer's own blocks, which the title's allocator can never hand out. False inside
     // one (not title memory), or outside the arena.
@@ -1159,6 +1246,7 @@ struct DeviceState {
         if (!bytes || start > arena.size || bytes > arena.size - start) return false;
         std::lock_guard lock(arena.mutex);
         if (in_runtime_block(start, bytes)) return false;
+        if (!ensure_backed(start, bytes)) return false;
         arena.peak_end = std::max(arena.peak_end, start + bytes);
         return true;
     }
@@ -1201,9 +1289,15 @@ struct DeviceState {
         if (!bytes || bytes > arena.size) return false;
         std::lock_guard lock(arena.mutex);
         for (auto it = arena.free.begin(); it != arena.free.end(); ++it) {
-            const VkDeviceSize start = (it->first + alignment - 1) / alignment * alignment;
+            VkDeviceSize start = (it->first + alignment - 1) / alignment * alignment;
             const VkDeviceSize end = it->first + it->second;
+            // A heap's tiles name one memory object (TileHeapAllocation): in a lazy arena it stays inside one chunk.
+            if (arena.lazy && use == arena_heap && bytes <= Arena::kChunk &&
+                start / Arena::kChunk != (start + bytes - 1) / Arena::kChunk)
+                start = (start / Arena::kChunk + 1) * Arena::kChunk;
             if (start >= end || bytes > end - start) continue;
+            if (arena.lazy && use == arena_heap && bytes > Arena::kChunk) break;
+            if (!ensure_backed(start, bytes)) break;
             const VkDeviceSize block = it->first;
             arena.free.erase(it);
             if (start > block) arena.free[block] = start - block;
@@ -1980,7 +2074,7 @@ std::string diag_describe_va(std::uint64_t va) {
 
 bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes) {
     DeviceState* state = g_arena_state;
-    if (!state || !state->arena.mapped || va + bytes > state->arena.size) return false;
+    if (!state || !state->arena.mapped || va + bytes > state->arena.size || !state->arena_backed(va, bytes)) return false;
     std::memcpy(out, state->arena.mapped + va, bytes);
     return true;
 }
@@ -2054,6 +2148,7 @@ bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::
 void sync_table_buffers(std::uint64_t table, unsigned count) {
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || !table || table + count * descriptor_size > state->arena.size) return;
+    if (!state->arena_backed(table, count * descriptor_size)) return;
     for (unsigned i = 0; i < count; ++i) {
         std::uint32_t d[4];
         std::memcpy(d, state->arena.mapped + table + i * descriptor_size, sizeof(d));
@@ -3535,11 +3630,17 @@ public:
         if (device_.arena.mapped &&
             device_.arena_allocate(desc_.SizeInBytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, offset,
                                    DeviceState::arena_heap)) {
+            std::pair<VkDeviceMemory, VkDeviceSize> backing;
+            {
+                std::lock_guard lock(device_.arena.mutex);
+                backing = device_.arena_backing(offset);
+            }
+            const VkDeviceSize arena_offset = offset;
             allocation_ = std::shared_ptr<const bootytrap::TileHeapAllocation>(
-                new bootytrap::TileHeapAllocation{device_.arena.memory, offset, desc_.SizeInBytes,
+                new bootytrap::TileHeapAllocation{backing.first, backing.second, desc_.SizeInBytes,
                                                 device_.arena.memory_type},
-                [&device](const bootytrap::TileHeapAllocation* allocation) {
-                    device.arena_release(allocation->offset, allocation->size, DeviceState::arena_heap);
+                [&device, arena_offset](const bootytrap::TileHeapAllocation* allocation) {
+                    device.arena_release(arena_offset, allocation->size, DeviceState::arena_heap);
                     delete allocation;
                 });
         }
@@ -6213,7 +6314,7 @@ public:
             info.queue_family < family_count && (families[info.queue_family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
         state_.sparse_image_tiles = sparse_aliasing && info.features.sparseResidencyImage2D &&
                                     state_.context->vk.vkGetImageSparseMemoryRequirements;
-        if (sparse_aliasing && state_.arena.memory && info.features.sparseResidencyBuffer) {
+        if (sparse_aliasing && (state_.arena.memory || state_.arena.lazy) && info.features.sparseResidencyBuffer) {
             auto& vk = state_.context->vk;
             const auto sparse_info = state_.sparse_buffer_info(bootytrap::tile_size_in_bytes);
             VkBuffer sample = VK_NULL_HANDLE;
@@ -6427,7 +6528,7 @@ public:
             window.buffers.clear();
             return false;
         };
-        if (!arena.buffer || !arena.memory) return give_up("no arena");
+        if (!arena.buffer || (!arena.memory && !arena.lazy)) return give_up("no arena");
         if (arena.size > DeviceState::Window::kBuffer) return give_up("the arena is larger than a window buffer");
         if (!(window.memory_types & (1u << arena.memory_type))) return give_up("the arena's memory type cannot be bound");
         VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
@@ -6507,6 +6608,54 @@ public:
                                  "device's %s\n",
                          static_cast<unsigned long long>(size.bytes >> 20),
                          static_cast<unsigned long long>(size.requested >> 20), bootytrap::arena_cap_name(size.capped));
+        // With the window and placed mapping the arena is backed chunk by chunk as its ranges are handed out
+        // (ensure_backed); BOOTYTRAP_ARENA_LAZY=0 keeps the whole of it in memory from the start.
+        char lazy_text[4] = {};
+        length = 0;
+        const bool lazy_off = getenv_s(&length, lazy_text, "BOOTYTRAP_ARENA_LAZY") == 0 && length > 1 && lazy_text[0] == '0';
+        if (!lazy_off && state_.info.map_memory_placed && vk.vkMapMemory2KHR && !state_.window.buffers.empty()) {
+            constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            const std::uint32_t usable = requirements.memoryTypeBits & state_.window.memory_types;
+            std::uint32_t type = UINT32_MAX;
+            for (const VkMemoryPropertyFlags want : {host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, host})
+                for (std::uint32_t i = 0; i < state_.memory.memoryTypeCount && type == UINT32_MAX; ++i)
+                    if ((usable & (1u << i)) && (state_.memory.memoryTypes[i].propertyFlags & want) == want) type = i;
+            void* reserved = type == UINT32_MAX ? nullptr
+                                                : VirtualAlloc(nullptr, SIZE_T(info.size), MEM_RESERVE, PAGE_NOACCESS);
+            if (reserved) {
+                arena.lazy = true;
+                arena.memory_type = type;
+                arena.mapped = static_cast<std::uint8_t*>(reserved);
+                arena.size = info.size;
+                arena.chunks.assign(std::size_t((info.size + DeviceState::Arena::kChunk - 1) / DeviceState::Arena::kChunk), VK_NULL_HANDLE);
+                bool backed;
+                {
+                    std::lock_guard lock(arena.mutex);
+                    backed = state_.ensure_backed(0, kArenaReserved);
+                }
+                if (backed) {
+                    std::memset(arena.mapped, 0, kArenaReserved);  // the zero page unbound vertex and index buffers read
+                    arena.address = 0;  // the window's base, set when the window takes the arena's place
+                    state_.reserve_runtime_blocks(std::min<VkDeviceSize>(arena.size / 4, VkDeviceSize(512) << 20));
+                    g_arena_state = &state_;
+                    arena.peak_end = kArenaReserved;
+                    char log[4] = {};
+                    length = 0;
+                    arena.log = getenv_s(&length, log, "BOOTYTRAP_ARENA_LOG") == 0 && length > 1 && log[0] != '0';
+                    state_.context->set_heap_base(arena.address);
+                    state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
+                    state_.context->set_arena(arena.buffer, arena.size);
+                    BT_INFO("d3d12", "GPU address arena: %llu MiB backed in 64 MiB chunks as it is used\n",
+                            static_cast<unsigned long long>(arena.size >> 20));
+                    return true;
+                }
+                VirtualFree(reserved, 0, MEM_RELEASE);
+                arena.lazy = false;
+                arena.mapped = nullptr;
+                arena.chunks.clear();
+            }
+            BT_WARN("d3d12", "GPU address arena: no lazy backing, the whole arena is allocated\n");
+        }
         const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::arena);
         arena.memory = state_.allocate(requirements,
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -6582,6 +6731,8 @@ public:
             auto& vk = state_.context->vk;
             vk.vkDestroyBuffer(state_.info.device, state_.arena.buffer, nullptr);
             if (state_.arena.memory) vk.vkFreeMemory(state_.info.device, state_.arena.memory, nullptr);
+            for (VkDeviceMemory chunk : state_.arena.chunks)
+                if (chunk) vk.vkFreeMemory(state_.info.device, chunk, nullptr);
         }
         state_.stop_cache_saver();
         state_.stop_compute_sweeper();
