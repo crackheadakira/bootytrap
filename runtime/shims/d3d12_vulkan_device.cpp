@@ -2504,9 +2504,9 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         std::fprintf(index, "\n");
     }
     // Saves [va, va + bytes) as the GPU sees it, page by page; one line in dispatch.txt per range.
-    const auto save = [&](std::uint64_t va, std::uint64_t bytes) {
+    const auto save_now = [&](std::uint64_t va, std::uint64_t bytes) {
         if (!index || !bytes) return;
-        bytes = std::min<std::uint64_t>(bytes, 16u << 20);
+        bytes = std::min<std::uint64_t>(bytes, 2u << 20);
         char name[64];
         std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)va);
         std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb");
@@ -2525,7 +2525,12 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         std::fclose(f);
         std::fprintf(index, "range %011llx %llx %s %s\n", (unsigned long long)va, (unsigned long long)bytes, name,
                      sources.c_str());
+        std::fflush(index);
     };
+    // Saved after the log lines, smallest first: the process ends soon after the device is lost (sp63 ended while
+    // a 16 MiB range of a table the shader does not read was being copied out of VRAM).
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    const auto save = [&](std::uint64_t va, std::uint64_t bytes) { ranges.push_back({va, bytes}); };
     const auto words = [](const std::uint32_t* w, std::size_t n) {
         std::string out;
         char t[12];
@@ -2564,6 +2569,8 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
                     std::memcmp(g, c, sizeof(g)) ? (" | TITLE" + words(c, 16)).c_str() : "");
         }
     }
+    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    for (const auto& [va, bytes] : ranges) save_now(va, bytes);
     if (index) {
         std::fclose(index);
         BT_WARN("gpu markers", "the hung dispatch's inputs are in %s\n", dir.c_str());
