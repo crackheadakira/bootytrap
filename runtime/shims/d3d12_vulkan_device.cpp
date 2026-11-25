@@ -2009,8 +2009,12 @@ bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::
     UINT64 row_bytes = 0, total = 0;
     device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &rows, &row_bytes, &total);
     device->Release();
-    if (!rows || !row_bytes || row_bytes * rows > (256ull << 20)) return false;
-    std::vector<std::uint8_t> bytes(std::size_t(row_bytes * rows));
+    // A 3D texture's subresource holds every depth slice, and ReadFromSubresource without a box copies them all: the
+    // buffer is sized for the whole depth (sized for one slice, a 17x17x17 LUT overran the heap by 16 slices and
+    // corrupted it, sp22). The dump below keeps slice 0.
+    const std::uint64_t depth = std::max<UINT>(footprint.Footprint.Depth, 1);
+    if (!rows || !row_bytes || row_bytes * rows * depth > (256ull << 20)) return false;
+    std::vector<std::uint8_t> bytes(std::size_t(row_bytes * rows * depth));
     const HRESULT hr = resource->ReadFromSubresource(bytes.data(), UINT(row_bytes), UINT(row_bytes * rows), 0, nullptr);
     if (FAILED(hr)) {
         std::snprintf(text, sizeof(text), "%llux%u format %u: ReadFromSubresource failed 0x%08lx",
