@@ -853,11 +853,15 @@ BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, const ULONG_PTR* pages) {
     return ok;
 }
 
-// DEBUG: how long a mapping call takes (the boot waited minutes between two steps that map pages)
+// DEBUG: how long a mapping call takes (the boot waited minutes between two steps that map pages; sp49: the game's
+// thread sat in map_run for seconds while the frame waited). Views made counts MapViewOfFile3 calls, one per run of
+// consecutive pages.
+inline thread_local std::uint64_t t_views_made = 0;
 struct MapTimer {
     const char* what;
     ULONG_PTR count;
     ULONGLONG start = GetTickCount64();
+    std::uint64_t views_before = t_views_made;
     ~MapTimer() {
         const ULONGLONG ms = GetTickCount64() - start;
         static std::atomic<ULONGLONG> total_ms{0}, calls{0};
@@ -866,6 +870,10 @@ struct MapTimer {
         if (ms >= 50 || n % 200 == 0)
             bootytrap::diag::log("XMEM %s %llu pages: %llu ms (%llu calls, %llu ms in all)", what,
                                static_cast<unsigned long long>(count), ms, n, total_ms.load());
+        static std::atomic<int> said{0};
+        if (ms >= 200 && said.fetch_add(1, std::memory_order_relaxed) < 64)
+            BT_INFO("xmem", "%s of %llu pages took %llu ms, %llu views\n", what, static_cast<unsigned long long>(count),
+                    ms, static_cast<unsigned long long>(t_views_made - views_before));
     }
 };
 
@@ -932,6 +940,7 @@ bool map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
             ++m;
         }
         const uintptr_t run_end = at + m * kPage;
+        ++t_views_made;
         if (at != piece_begin || run_end != piece_end)
             VirtualFree(reinterpret_cast<void*>(at), run_end - at, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
         void* const view = map_view_of_file3()(first->section, GetCurrentProcess(), reinterpret_cast<void*>(at),

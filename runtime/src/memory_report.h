@@ -135,7 +135,9 @@ inline void start_gtt_watch() {
             std::uint64_t now[kTags][2];
             for (int t = 0; t < kTags; ++t)
                 for (int l = 0; l < 2; ++l) now[t][l] = bytes[t][l].load();
-            if (gtt - last_gtt > 256) {
+            static long long logged_gtt = last_gtt;
+            if (gtt - last_gtt > 64 || gtt - logged_gtt > 256) {
+                logged_gtt = gtt;
                 std::string text;
                 for (int t = 0; t < kTags; ++t)
                     for (int l = 0; l < 2; ++l) {
@@ -145,7 +147,7 @@ inline void start_gtt_watch() {
                         std::snprintf(part, sizeof(part), "; %s %s %+lld MiB", tag_name(Tag(t)), l ? "VRAM" : "host", delta);
                         text += part;
                     }
-                BT_INFO("memory", "GTT jump: %lld -> %lld MiB (VRAM %lld -> %lld MiB) in 250 ms; the layer%s\n", last_gtt,
+                BT_INFO("memory", "GTT rise: %lld -> %lld MiB (VRAM %lld -> %lld MiB) in 250 ms; the layer%s\n", last_gtt,
                         gtt, last_vram, vram, text.empty() ? ": no change" : text.c_str());
             }
             last_gtt = gtt;
