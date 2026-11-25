@@ -135,6 +135,8 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
 
 namespace {
 
+bool title_written(std::uint64_t va, std::uint64_t size);
+
 // Every descriptor slot is this many bytes; an RTV or DSV slot holds a bootytrap::TargetView. The console's own
 // increments are open question 4 in docs/d3d12_vulkan.md; the application reads them from the device, as it must.
 constexpr UINT kDescriptorSize = descriptor_size;
@@ -1354,6 +1356,12 @@ struct DeviceState {
 
     void copy_window_page(const SectionPage& page, std::uint32_t slot) {
         if (!page.section) {  // a mirror page: the title's own memory at that VA, zeros where none is readable
+            const auto previous = mirror_source.find(slot);
+            const bool holds_it = previous != mirror_source.end() && previous->second.first == page.offset;
+            if (!title_written(page.offset, Window::kPage) && holds_it) {
+                ++mirror_unchanged;
+                return;
+            }
             bootytrap::copy_heaps::note(bootytrap::copy_heaps::kMirrorChecked, page.offset, Window::kPage);
             static thread_local std::vector<std::uint8_t> title;
             title.assign(Window::kPage, 0);
@@ -2513,6 +2521,13 @@ struct DeviceState {
 DeviceState* g_arena_state = nullptr;  // the device whose arena stands for the console's GPU address space
 std::mutex g_title_arena_mutex;
 std::unordered_map<std::uint64_t, bool> g_title_arena_pages;  // 64 KiB page -> copied into the arena (sync_title_arena)
+std::unordered_set<std::uint64_t> g_title_arena_primed;  // pages copied whole once, then by write watch
+std::atomic<WrittenQuery> g_written_query{nullptr};
+
+bool title_written(std::uint64_t va, std::uint64_t size) {
+    const WrittenQuery query = g_written_query.load(std::memory_order_acquire);
+    return !query || query(va, size);
+}
 
 }  // namespace
 
@@ -2585,7 +2600,17 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
                              static_cast<unsigned long long>(page * kPage), it->second ? "yes" : "no (taken or unreadable)");
         }
         if (!it->second) continue;
-        const std::uint64_t from = std::max(va, page * kPage), to = std::min(va + size, (page + 1) * kPage);
+        if (g_title_arena_primed.insert(page).second) {
+            // The whole page once, after resetting its watch, so later copies need only the pages it reports
+            title_written(page * kPage, kPage);
+            copy_readable(state->arena.mapped + page * kPage, page * kPage, kPage);
+            bootytrap::copy_heaps::note(bootytrap::copy_heaps::kArena, page * kPage, kPage);
+            continue;
+        }
+        constexpr std::uint64_t kWatchPage = 4096;
+        const std::uint64_t from = std::max(va, page * kPage) & ~(kWatchPage - 1);
+        const std::uint64_t to = (std::min(va + size, (page + 1) * kPage) + kWatchPage - 1) & ~(kWatchPage - 1);
+        if (!title_written(from, to - from)) continue;
         copy_readable(state->arena.mapped + from, from, to - from);
         bootytrap::copy_heaps::note(bootytrap::copy_heaps::kArena, from, to - from);
     }
@@ -2854,6 +2879,8 @@ bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::
     summary = text;
     return true;
 }
+
+void set_written_query(WrittenQuery query) { g_written_query.store(query, std::memory_order_release); }
 
 void sync_table_buffers(std::uint64_t table, unsigned count) {
     DeviceState* state = g_arena_state;
