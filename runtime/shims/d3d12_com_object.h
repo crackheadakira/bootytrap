@@ -28,7 +28,13 @@ public:
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = --refs_;
-        if (!left) delete static_cast<Derived*>(this);
+        if (!left) {
+            // Interfaces in private data go first, while the object is whole: a watcher released here may still
+            // use it (the XS device's TitleTextureWatch waits for a thread uploading into the texture). Deleted only
+            // if nothing took a reference meanwhile.
+            release_private_interfaces();
+            if (refs_ == 0) delete static_cast<Derived*>(this);
+        }
         return left;
     }
 
@@ -120,6 +126,15 @@ public:
     }
 
 protected:
+    void release_private_interfaces() {
+        for (auto& entry : data_)
+            if (entry.object) {
+                IUnknown* object = entry.object;
+                entry.object = nullptr;
+                object->Release();
+            }
+    }
+
     virtual ~Object() {
         for (auto& entry : data_)
             if (entry.object) entry.object->Release();
