@@ -2263,6 +2263,9 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
     };
 
     p.colors.assign(pipeline->color_formats.size(), {});
+    // A console pipeline takes its formats from the views it draws to: an RTV's own format where it names one
+    // (sp25: an A8_UNORM target's A8_UNORM_KHR view on R8_UNORM storage, Scaleform's gradient mask).
+    std::vector<VkFormat> target_formats(p.colors.size(), VK_FORMAT_UNDEFINED);
     const std::uint32_t render_target_count = draw.views ? draw.views->render_target_count : 0;
     for (std::size_t slot = 0; slot < render_target_count && slot < p.colors.size(); ++slot) {
         const TargetView& target = draw.views->render_targets[slot];
@@ -2283,6 +2286,9 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         ResourceBinding viewed = a.binding;
         if (pipeline->color_formats[slot] != VK_FORMAT_UNDEFINED && !pipeline->formats_from_targets)
             viewed.format = pipeline->color_formats[slot];
+        if (pipeline->formats_from_targets && target.format != ColorViewFormat::resource)
+            viewed.format = static_cast<VkFormat>(target.format);
+        target_formats[slot] = viewed.format;
         a.view = vk.image_view(viewed, a.range);
         if (!a.view) return ReplayResult::unsupported;
         shrink(a.binding, target, a.range);
@@ -2316,7 +2322,7 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
     if (pipeline->formats_from_targets) {
         std::vector<VkFormat> colors(p.colors.size(), VK_FORMAT_UNDEFINED);
         for (std::size_t slot = 0; slot < p.colors.size(); ++slot)
-            if (p.colors[slot].id) colors[slot] = p.colors[slot].binding.format;
+            if (p.colors[slot].id) colors[slot] = target_formats[slot];
         const VkFormat depth = p.depth.id ? p.depth.binding.format : VK_FORMAT_UNDEFINED;
         const VkImageAspectFlags aspects = p.depth.id ? p.depth.binding.aspects : 0;
         p.pipeline = pipeline->format_variant ? pipeline->format_variant(colors, depth, aspects) : VK_NULL_HANDLE;
