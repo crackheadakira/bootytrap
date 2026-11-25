@@ -10657,7 +10657,7 @@ std::mutex g_upload_mutex;
 std::uint8_t* g_upload_base = nullptr;
 std::size_t g_upload_next = 0;
 std::multimap<std::size_t, std::uint8_t*> g_upload_free;  // returned blocks by size
-constexpr std::size_t kUploadRegion = std::size_t(64) << 20;
+std::size_t g_upload_region = 0;  // what was found: 64 MiB, or less where the address space has no such range
 }  // namespace
 
 void* title_upload_block(std::size_t bytes) {
@@ -10674,7 +10674,8 @@ void* title_upload_block(std::size_t bytes) {
         DeviceState* state = g_arena_state;
         if (!state || !state->window.size) return nullptr;
         // The highest free range in [floor, top), found by walking the address space.
-        const auto highest_free = [](std::uint64_t floor, std::uint64_t top) -> std::uint64_t {
+        std::uint64_t largest = 0;
+        const auto highest_free = [&](std::uint64_t floor, std::uint64_t top, std::size_t want) -> std::uint64_t {
             std::uint64_t best = 0;
             MEMORY_BASIC_INFORMATION mbi{};
             for (std::uint64_t at = floor; at < top;) {
@@ -10683,7 +10684,8 @@ void* title_upload_block(std::size_t bytes) {
                 const std::uint64_t end = std::min<std::uint64_t>(base + mbi.RegionSize, top);
                 if (mbi.State == MEM_FREE) {
                     const std::uint64_t start = (std::max(base, floor) + 0xffff) & ~0xffffull;
-                    if (end > start && end - start >= kUploadRegion) best = (end - kUploadRegion) & ~0xffffull;
+                    if (end > start) largest = std::max(largest, end - start);
+                    if (end > start && end - start >= want) best = (end - want) & ~0xffffull;
                 }
                 if (end <= at) break;
                 at = end;
@@ -10695,19 +10697,29 @@ void* title_upload_block(std::size_t bytes) {
         // (sync_title_arena), and the layer's own arena ranges are reserved in the address space, so a free range
         // there collides with nothing.
         const std::uint64_t high = std::max<std::uint64_t>(state->window.arena_bound, 0x100000000ull);
-        std::uint64_t at = highest_free(high, state->window.size);
-        if (!at) at = highest_free(0x10000000ull, std::min<std::uint64_t>(state->arena.size, 0x100000000ull));
-        if (at)
-            g_upload_base = static_cast<std::uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(at), kUploadRegion,
-                                                                    MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        // Smaller regions where the space is fragmented (sp68: no free 64 MiB below 4 GiB either); the BVH
+        // builder asks for count * 40 bytes.
+        for (const std::size_t want : {std::size_t(64) << 20, std::size_t(16) << 20, std::size_t(4) << 20,
+                                       std::size_t(1) << 20}) {
+            std::uint64_t at = highest_free(high, state->window.size, want);
+            if (!at) at = highest_free(0x10000ull, std::min<std::uint64_t>(state->arena.size, 0x100000000ull), want);
+            if (!at) continue;
+            g_upload_base = static_cast<std::uint8_t*>(
+                VirtualAlloc(reinterpret_cast<void*>(at), want, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (g_upload_base) {
+                g_upload_region = want;
+                break;
+            }
+        }
         if (!g_upload_base) {
-            BT_WARN("d3d12", "console list upload memory: no free %zu MiB range below the window's end (0x%llx)\n",
-                    kUploadRegion >> 20, (unsigned long long)state->window.size);
+            BT_WARN("d3d12", "console list upload memory: no free 1 MiB range below the window's end (0x%llx); the "
+                    "largest free range seen is 0x%llx bytes\n", (unsigned long long)state->window.size,
+                    (unsigned long long)largest);
             return nullptr;
         }
-        BT_INFO("d3d12", "console list upload memory: %zu MiB at %p\n", kUploadRegion >> 20, g_upload_base);
+        BT_INFO("d3d12", "console list upload memory: %zu MiB at %p\n", g_upload_region >> 20, g_upload_base);
     }
-    if (g_upload_next + bytes > kUploadRegion) return nullptr;
+    if (g_upload_next + bytes > g_upload_region) return nullptr;
     std::uint8_t* p = g_upload_base + g_upload_next;
     g_upload_next += bytes;
     return p;

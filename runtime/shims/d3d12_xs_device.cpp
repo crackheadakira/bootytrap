@@ -2489,7 +2489,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         const std::size_t align = a2 && !(a2 & (a2 - 1)) ? std::size_t(a2) : 16;
         std::size_t at = self->upload_blocks.empty() ? 0 : (self->upload_used + align - 1) & ~(align - 1);
         if (self->upload_blocks.empty() || at + bytes > self->upload_blocks.back().size) {
-            const std::size_t size = std::max<std::size_t>(bytes + align, std::size_t(1) << 20);
+            const std::size_t size = std::max<std::size_t>(bytes + align, std::size_t(64) << 10);
             auto* block = static_cast<std::uint8_t*>(d3d12::title_upload_block(size));
             if (!block) return 0;
             self->upload_blocks.push_back({block, (size + 0xffff) & ~std::size_t(0xffff)});
