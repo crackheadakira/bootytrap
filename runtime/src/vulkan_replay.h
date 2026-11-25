@@ -959,6 +959,11 @@ inline ReplayResult unsupported_because(const char* why) {
     return ReplayResult::unsupported;
 }
 
+// An unsupported exit not named yet: its source line (sp54: a dispatch submission refused with no reason).
+#define BOOTYTRAP_STR2(x) #x
+#define BOOTYTRAP_STR(x) BOOTYTRAP_STR2(x)
+#define BOOTYTRAP_UNSUPPORTED() ::bootytrap::unsupported_because(__FILE__ ":" BOOTYTRAP_STR(__LINE__))
+
 struct ReplayFunctions {
     // Set 0 for the pipelines that declare one (their own `bindless_set` is only the marker): the device's current
     // generation of it, which a flush may have replaced since the pipeline was made. Null: the pipeline's.
@@ -1735,7 +1740,7 @@ inline ReplayResult prepare_buffer_uav_clear(const ClearUnorderedAccess& clear, 
     const std::uint64_t size = std::min(view.size, p.binding.size - view.offset);
     if (view.format) {
         if (!uav_clear::encode(VkFormat(view.format), clear.is_float, clear.values, p.element))
-            return ReplayResult::unsupported;
+            return BOOTYTRAP_UNSUPPORTED();
         if (view.element_size != p.element.size) return ReplayResult::invalid_clear;
     } else {
         p.element = uav_clear::raw_element(clear.values);
@@ -1748,7 +1753,7 @@ inline ReplayResult prepare_buffer_uav_clear(const ClearUnorderedAccess& clear, 
             bytes > UINT64_MAX - (p.binding.buffer_offset + offset)) return ReplayResult::invalid_clear;
         offset += p.binding.buffer_offset;  // the view is relative to the resource, which starts at buffer_offset
         if (e > 4 && bytes % 4) {
-            return ReplayResult::unsupported;
+            return BOOTYTRAP_UNSUPPORTED();
         }
         p.fills.push_back({offset, bytes});
         return ReplayResult::success;
@@ -1956,7 +1961,7 @@ inline ReplayResult prepare_texture_copy(const CopyTexture& copy, Prepared& p) {
     const BlockFormat format = copy_block_format(image, range.aspectMask);
     // A 12-byte texel does not divide D3D12's 256-byte pitches; an rgb96 copy hands Vulkan the scratch buffer of
     // the repack, never this pitch, and the pass reads the footprint in words.
-    if (!format.bytes || placed.row_pitch % (image.rgb96 ? 4 : format.bytes)) return ReplayResult::unsupported;
+    if (!format.bytes || placed.row_pitch % (image.rgb96 ? 4 : format.bytes)) return BOOTYTRAP_UNSUPPORTED();
     const VkExtent2D mip = mip_extent(image, range.baseMipLevel);
     const auto mip_depth = std::max(1u, image.depth >> range.baseMipLevel);
     // The box is in the source's coordinates: the footprint for an upload, the texture for a readback.
@@ -1989,7 +1994,7 @@ inline ReplayResult prepare_texture_copy(const CopyTexture& copy, Prepared& p) {
     // Vulkan wants a buffer offset that is a multiple of the texel size (VUID-vkCmdCopyBufferToImage-dstImage-07975),
     // which D3D12's 512-byte placement does not give a 12-byte texel: one more reason an rgb96 copy is repacked.
     const std::uint32_t alignment = (range.aspectMask & depth_stencil_aspects) || image.rgb96 ? 4 : format.bytes;
-    if (offset % alignment && !copy.tile_footprint) return ReplayResult::unsupported;
+    if (offset % alignment && !copy.tile_footprint) return BOOTYTRAP_UNSUPPORTED();
     const std::uint64_t rows = (std::uint64_t(h) + format.block - 1) / format.block;
     const std::uint64_t row_bytes = (std::uint64_t(w) + format.block - 1) / format.block * format.bytes;
     if (!rows || !row_bytes || !within(std::uint64_t(placed_x / format.block) * format.bytes, row_bytes, placed.row_pitch) ||
@@ -1998,7 +2003,7 @@ inline ReplayResult prepare_texture_copy(const CopyTexture& copy, Prepared& p) {
         return ReplayResult::invalid_copy;
     if (buffer.size > UINT64_MAX - buffer.buffer_offset) return ReplayResult::invalid_copy;
     const VkDeviceSize backing_offset = buffer.buffer_offset + offset;
-    if (backing_offset % alignment && !copy.tile_footprint) return ReplayResult::unsupported;
+    if (backing_offset % alignment && !copy.tile_footprint) return BOOTYTRAP_UNSUPPORTED();
     VkBufferImageCopy region{};
     region.bufferOffset = backing_offset;
     region.bufferRowLength = placed.row_pitch / format.bytes * format.block;
@@ -2007,7 +2012,7 @@ inline ReplayResult prepare_texture_copy(const CopyTexture& copy, Prepared& p) {
     region.imageOffset = {std::int32_t(texture_x), std::int32_t(texture_y), std::int32_t(texture_z)};
     region.imageExtent = {w, h, depth};
     if (image.rgb96) {  // the repack's scratch replaces this buffer in the copy; these are for the pass
-        if (placed.row_pitch / 4 > UINT32_MAX || slice_pitch / 4 > UINT32_MAX) return ReplayResult::unsupported;
+        if (placed.row_pitch / 4 > UINT32_MAX || slice_pitch / 4 > UINT32_MAX) return BOOTYTRAP_UNSUPPORTED();
         p.rgb96_row_words = std::uint32_t(placed.row_pitch / 4);
         p.rgb96_slice_words = std::uint32_t(slice_pitch / 4);
         region.bufferRowLength = 0;
@@ -2117,15 +2122,15 @@ inline ReplayResult prepare_resolve(const ResolveSubresource& resolve, Prepared&
     } else if (from.width != to.width || from.height != to.height) {
         return ReplayResult::invalid_copy;
     }
-    if (src.aspectMask != dst.aspectMask || p.source.format != p.binding.format) return ReplayResult::unsupported;
+    if (src.aspectMask != dst.aspectMask || p.source.format != p.binding.format) return BOOTYTRAP_UNSUPPORTED();
     const auto& region = resolve.region;
     if (src.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
-        if (region && region->mode != d3d12_resolve_mode::average) return ReplayResult::unsupported;
+        if (region && region->mode != d3d12_resolve_mode::average) return BOOTYTRAP_UNSUPPORTED();
     } else {
         // A rendering scope resolves each pixel in place, so the destination offset must be the source's.
         if (!region || dst_offset.x != src_offset.x || dst_offset.y != src_offset.y ||
             (region->mode == d3d12_resolve_mode::average && src.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT))
-            return ReplayResult::unsupported;
+            return BOOTYTRAP_UNSUPPORTED();
         p.resolve_mode = region->mode == d3d12_resolve_mode::minimum   ? VK_RESOLVE_MODE_MIN_BIT
                        : region->mode == d3d12_resolve_mode::maximum   ? VK_RESOLVE_MODE_MAX_BIT
                                                                        : VK_RESOLVE_MODE_AVERAGE_BIT;
@@ -2169,7 +2174,7 @@ inline ReplayResult keep_around_resolve(const ReplayFunctions& vk, Prepared& p) 
     VkDeviceSize base = 0;
     if (!texel || !vk.copy_image_to_buffer || !vk.copy_buffer_to_image || !vk.copy_scratch ||
         !vk.copy_scratch(total, p.staged, base))
-        return ReplayResult::unsupported;
+        return BOOTYTRAP_UNSUPPORTED();
     for (VkBufferImageCopy& region : p.staged_reads) region.bufferOffset += base;
     return ReplayResult::success;
 }
@@ -2787,7 +2792,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
         };
         const auto rect_view = [&](std::span<const Rect> rects, const TargetView& target, VkImageAspectFlags view_aspects) {
             if (rects.empty()) return ReplayResult::success;
-            if (!rendering) return ReplayResult::unsupported;
+            if (!rendering) return BOOTYTRAP_UNSUPPORTED();
             detail::clip(rects, detail::mip_extent(p.binding, target.mip), target.layer_count, p.rects);
             if (p.rects.empty()) {
                 p.skip = true;
@@ -2815,11 +2820,11 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 return ReplayResult::invalid_subresource;
             }
         } else if (std::holds_alternative<GlobalBarrier>(command) || std::holds_alternative<BufferBarrier>(command)) {
-            if (!vk.pipeline_barrier2) return ReplayResult::unsupported;
+            if (!vk.pipeline_barrier2) return BOOTYTRAP_UNSUPPORTED();
             if (const auto* buffer_barrier = std::get_if<BufferBarrier>(&command))
                 if (!bind(buffer_barrier->resource)) return ReplayResult::unresolved_resource;
         } else if (const auto* texture = std::get_if<TextureBarrier>(&command)) {
-            if (!vk.pipeline_barrier2) return ReplayResult::unsupported;
+            if (!vk.pipeline_barrier2) return BOOTYTRAP_UNSUPPORTED();
             if (!bind(texture->resource)) return ReplayResult::unresolved_resource;
             if (!p.binding.image || !barrier_range(p.binding, texture->range, p.range))
                 return ReplayResult::invalid_subresource;
@@ -2844,7 +2849,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                                             VK_IMAGE_ASPECT_COLOR_BIT); r != ReplayResult::success) return r;
             } else if (const auto r = rect_view(clear_rects(color_clear->rects), color_clear->target, VK_IMAGE_ASPECT_COLOR_BIT);
                        r != ReplayResult::success) return r;
-            if (!p.skip && p.rects.empty() && !vk.clear_color_image) return ReplayResult::unsupported;
+            if (!p.skip && p.rects.empty() && !vk.clear_color_image) return BOOTYTRAP_UNSUPPORTED();
         } else if (const auto* depth_clear = std::get_if<ClearDepthStencil>(&command)) {
             if (!bind(depth_clear->target.resource)) return ReplayResult::unresolved_resource;
             VkImageAspectFlags aspects = 0;
@@ -2863,12 +2868,12 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             if (const auto r = rect_view(clear_rects(depth_clear->rects), depth_clear->target, p.binding.aspects);
                 r != ReplayResult::success)
                 return r;
-            if (!p.skip && p.rects.empty() && !vk.clear_depth_stencil_image) return ReplayResult::unsupported;
+            if (!p.skip && p.rects.empty() && !vk.clear_depth_stencil_image) return BOOTYTRAP_UNSUPPORTED();
         } else if (const auto* uav = std::get_if<ClearUnorderedAccess>(&command)) {
             const UavView& view = uav->view;
             if (!bind(view.resource)) return ReplayResult::unresolved_resource;
             if (view.buffer) {
-                if (!vk.fill_buffer || !vk.update_buffer || !vk.copy_buffer) return ReplayResult::unsupported;
+                if (!vk.fill_buffer || !vk.update_buffer || !vk.copy_buffer) return BOOTYTRAP_UNSUPPORTED();
                 if (predicated) ++out.unpredicated_copies;  // fills and copies are transfer commands
                 if (const auto r = detail::prepare_buffer_uav_clear(*uav, p); r != ReplayResult::success) return r;
                 const bool short_fill = std::any_of(p.fills.begin(), p.fills.end(), [&](const auto& fill) {
@@ -2877,7 +2882,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 if (short_fill && (!vk.copy_scratch ||
                     !vk.copy_scratch(8, p.fill_scratch, p.fill_scratch_offset) || !p.fill_scratch ||
                     p.fill_scratch_offset % 4 || p.fill_scratch_offset > UINT64_MAX - 8))
-                    return ReplayResult::unsupported;
+                    return BOOTYTRAP_UNSUPPORTED();
                 if (!p.skip && !p.fills.empty() && p.binding.host_readable) {
                     out.wrote_readback = true;
                     out.readback_src_stages |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
@@ -2896,10 +2901,10 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             // bit-exact R32_UINT backing path.
             const VkFormat view_format = view.format ? VkFormat(view.format) : p.binding.format;
             if (!uav_clear::encode(view_format, uav->is_float, uav->values, p.element))
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             const auto* image_layout = uav_clear::layout(p.binding.format);
             if (!image_layout || image_layout->bytes != p.element.size)
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             const bool attachment = p.binding.color_attachment && !p.binding.volume;
             const bool view_attachable = vk.color_attachment_format
                                              ? vk.color_attachment_format(view_format)
@@ -2907,10 +2912,10 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             const bool reinterpret = view_format != p.binding.format && attachment && view_attachable;
             const VkFormat clear_format = reinterpret ? view_format : p.binding.format;
             if (!uav_clear::decode(clear_format, p.element, p.clear_color))
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             if (reinterpret) p.clear_format = view_format;
             if (!uav->rects.empty() && !attachment)
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             // Under a predicate a whole view is cleared as one rectangle where the image can be an attachment, as
             // render targets are; otherwise vkCmdClearColorImage runs unconditionally and is counted.
             if (predicated && uav->rects.empty() && !attachment) ++out.unpredicated_copies;
@@ -2919,10 +2924,10 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                                    : attachment ? clear_rects(uav->rects) : std::span<const Rect>(uav->rects);
             if (const auto r = rect_view(rects, target, VK_IMAGE_ASPECT_COLOR_BIT); r != ReplayResult::success)
                 return r;
-            if (!p.skip && p.rects.empty() && !vk.clear_color_image) return ReplayResult::unsupported;
+            if (!p.skip && p.rects.empty() && !vk.clear_color_image) return BOOTYTRAP_UNSUPPORTED();
         } else if (std::holds_alternative<CopyBuffer>(command) || std::holds_alternative<CopyTexture>(command) ||
                    std::holds_alternative<CopyResource>(command)) {
-            if (!copies) return ReplayResult::unsupported;
+            if (!copies) return BOOTYTRAP_UNSUPPORTED();
             if (predicated && !std::holds_alternative<CopyBuffer>(command)) ++out.unpredicated_copies;
             const auto [dst_id, src_id] = copy_ids(command);
             const ResourceBinding* source = resolve(src_id);
@@ -2950,7 +2955,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 if (predicated) {
                     if ((statistics_active && !statistics_helpers) || !vk.prepare_predicated_copy || !vk.emit_predicated_copy ||
                         !vk.prepare_predicated_copy(p.source.buffer, p.binding.buffer, src, dst, buffer_copy->size, p.predicated_copy))
-                        return ReplayResult::unsupported;
+                        return BOOTYTRAP_UNSUPPORTED();
                 } else p.buffer_copies.push_back({src, dst, buffer_copy->size});
             } else if (const auto* texture_copy = std::get_if<CopyTexture>(&command)) {
                 result = detail::prepare_texture_copy(*texture_copy, p);
@@ -2973,14 +2978,14 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 const ResourceBinding& image = upload ? p.binding : p.source;
                 if (result == ReplayResult::success && texture_copy->tile_footprint && !p.buffer_image_copies.empty() &&
                     p.buffer_image_copies.front().bufferOffset % 4 && !detail::stage_unaligned_tile(vk, p, upload))
-                    return ReplayResult::unsupported;
+                    return BOOTYTRAP_UNSUPPORTED();
                 const bool depth24_footprint = result == ReplayResult::success && image.depth24_as_float &&
                     !p.buffer_image_copies.empty() &&
                     p.buffer_image_copies[0].imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT;
                 const bool rgb96_footprint = result == ReplayResult::success && image.rgb96 &&
                     !p.buffer_image_copies.empty();
                 // Without a segment pool, refuse before allocating conversion scratch/descriptors.
-                if (statistics_active && !statistics_helpers && (depth24_footprint || rgb96_footprint)) return ReplayResult::unsupported;
+                if (statistics_active && !statistics_helpers && (depth24_footprint || rgb96_footprint)) return BOOTYTRAP_UNSUPPORTED();
                 if (depth24_footprint) {
                     const VkBufferImageCopy& region = p.buffer_image_copies[0];
                     const ResourceBinding& buffer = upload ? p.source : p.binding;
@@ -2994,7 +2999,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     job.slices = region.imageExtent.depth;
                     job.app_row_words = region.bufferRowLength ? region.bufferRowLength : job.width;
                     job.app_slice_words = job.app_row_words * (region.bufferImageHeight ? region.bufferImageHeight : job.height);
-                    if (!vk.depth24_prepare || !vk.depth24_run || !vk.depth24_prepare(job, p.depth24_parts)) return ReplayResult::unsupported;
+                    if (!vk.depth24_prepare || !vk.depth24_run || !vk.depth24_prepare(job, p.depth24_parts)) return BOOTYTRAP_UNSUPPORTED();
                     p.has_depth24 = true;
                 } else if (rgb96_footprint) {
                     // A footprint of a 96-bit texture: 12-byte texels, 16 in the image. The same pass and scratch.
@@ -3011,7 +3016,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     job.slices = region.imageExtent.depth;
                     job.app_row_words = p.rgb96_row_words;
                     job.app_slice_words = p.rgb96_slice_words;
-                    if (!vk.depth24_prepare || !vk.depth24_run || !vk.depth24_prepare(job, p.depth24_parts)) return ReplayResult::unsupported;
+                    if (!vk.depth24_prepare || !vk.depth24_run || !vk.depth24_prepare(job, p.depth24_parts)) return BOOTYTRAP_UNSUPPORTED();
                     p.has_depth24 = true;
                 }
             } else {
@@ -3032,7 +3037,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 }
                 VkDeviceSize base = 0;
                 if (!texel || !vk.copy_scratch || !vk.copy_scratch(total, p.staged, base))
-                    return ReplayResult::unsupported;
+                    return BOOTYTRAP_UNSUPPORTED();
                 for (std::size_t r = 0; r < p.image_copies.size(); ++r) {
                     const VkImageCopy& c = p.image_copies[r];
                     VkBufferImageCopy region{};
@@ -3056,7 +3061,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_COPY_BIT;
             }
         } else if (const auto* resolve_command = std::get_if<ResolveSubresource>(&command)) {
-            if (!vk.resolve_image) return ReplayResult::unsupported;
+            if (!vk.resolve_image) return BOOTYTRAP_UNSUPPORTED();
             if (predicated) ++out.unpredicated_copies;  // a transfer command, like the copies
             const ResourceBinding* source = resolve(resolve_command->src);
             if (!bind(resolve_command->dst) || !source) return ReplayResult::unresolved_resource;
@@ -3064,10 +3069,10 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             if (const auto result = detail::prepare_resolve(*resolve_command, p); result != ReplayResult::success)
                 return result;
             if (p.resolve_mode != VK_RESOLVE_MODE_NONE) {
-                if (!vk.begin_rendering || !vk.end_rendering || !vk.image_view) return ReplayResult::unsupported;
+                if (!vk.begin_rendering || !vk.end_rendering || !vk.image_view) return BOOTYTRAP_UNSUPPORTED();
                 p.view = vk.image_view(p.source, p.source_range);
                 p.resolve_view = vk.image_view(p.binding, p.range);
-                if (!p.view || !p.resolve_view) return ReplayResult::unsupported;
+                if (!p.view || !p.resolve_view) return BOOTYTRAP_UNSUPPORTED();
                 if (const auto result = detail::keep_around_resolve(vk, p); result != ReplayResult::success)
                     return result;
                 // D3D-417, a driver workaround: AMD's Windows driver (32.0.21042.62, Radeon RDNA2 iGPU) resolves a
@@ -3085,7 +3090,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                         p.binding, p.resolve_view,
                         image_layout(p.binding, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL), p.resolve_mode,
                         {std::min(from.width, to.width), std::min(from.height, to.height)}, p.resolve_pass);
-                    if (!p.resolve_framebuffer) return ReplayResult::unsupported;
+                    if (!p.resolve_framebuffer) return BOOTYTRAP_UNSUPPORTED();
                 }
             }
         } else if (const auto* discard = std::get_if<DiscardResource>(&command)) {
@@ -3107,7 +3112,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 }
             }
         } else if (const auto* write = std::get_if<WriteImmediate>(&command)) {
-            if (!vk.update_buffer || !vk.buffer_at) return ReplayResult::unsupported;
+            if (!vk.update_buffer || !vk.buffer_at) return BOOTYTRAP_UNSUPPORTED();
             std::uint64_t bytes = 4;
             if (!vk.buffer_at(write->address, bytes, p.write_buffer, p.write_offset) || bytes < 4)
                 return ReplayResult::unresolved_resource;
@@ -3116,7 +3121,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             out.wrote_readback = true;
             out.readback_src_stages |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         } else if (const auto* atomic = std::get_if<AtomicCopyBuffer>(&command)) {
-            if (!vk.copy_buffer) return ReplayResult::unsupported;
+            if (!vk.copy_buffer) return BOOTYTRAP_UNSUPPORTED();
             if (predicated) ++out.unpredicated_copies;  // a transfer command, like the copies
             const ResourceBinding* source = resolve(atomic->src);
             if (!bind(atomic->dst) || !source) return ReplayResult::unresolved_resource;
@@ -3139,26 +3144,26 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
         } else if (const auto* predication = std::get_if<Predication>(&command)) {
             predicated = predication->buffer != 0;
             if (!predicated) continue;
-            if (!conditional) return ReplayResult::unsupported;
+            if (!conditional) return BOOTYTRAP_UNSUPPORTED();
             // Without physical segments the capture dispatch would pollute CSInvocations.
-            if (statistics_active && !statistics_helpers) return ReplayResult::unsupported;
+            if (statistics_active && !statistics_helpers) return BOOTYTRAP_UNSUPPORTED();
             if (!bind(predication->buffer)) return ReplayResult::unresolved_resource;
             if (!p.binding.buffer || !detail::within(predication->offset, 8, p.binding.size) ||
                 predication->offset > UINT64_MAX - p.binding.buffer_offset)
                 return ReplayResult::invalid_predication;
             if (!vk.prepare_predicate || !vk.capture_predicate ||
                 !vk.prepare_predicate(p.binding.buffer, p.binding.buffer_offset + predication->offset, p.predicate))
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
         } else if (const QueryRange range = query_range(command); range.count) {
             // BeginQuery, EndQuery and ResolveQueryData are not among D3D12's predicated calls, so a predicate does
             // not suppress them (emit_query suspends conditional rendering around ResolveQueryData).
-            if (!queries) return ReplayResult::unsupported;
+            if (!queries) return BOOTYTRAP_UNSUPPORTED();
             QueryPool* heap = vk.query_pool(range.heap);
             if (!heap) return ReplayResult::unresolved_resource;
             if (!query_fits_heap(heap->heap_type, range.type)) return ReplayResult::invalid_query;
             if (range.first >= heap->count || range.count > heap->count - range.first)
                 return ReplayResult::invalid_query;
-            if (!query_result_size(range.type)) return ReplayResult::unsupported;
+            if (!query_result_size(range.type)) return BOOTYTRAP_UNSUPPORTED();
             if (range.type != d3d12_query::timestamp && !std::holds_alternative<ResolveQueries>(command)) {
                 const bool begin = std::holds_alternative<BeginQuery>(command);
                 if (range.type == d3d12_query::occlusion) {
@@ -3187,7 +3192,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 // Inside a pipeline-statistics query, QueryReplay::plan checks that the helper dispatch is kept out
                 // of the application's counters.
                 if (range.type == d3d12_query::binary_occlusion && !vk.resolve_binary_occlusion)
-                    return ReplayResult::unsupported;
+                    return BOOTYTRAP_UNSUPPORTED();
                 if (p.binding.host_readable) {
                     out.wrote_readback = true;
                     out.readback_src_stages |= VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
@@ -3216,33 +3221,33 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                         !vk.prepare_counted_dispatch(p.binding.buffer, p.binding.buffer_offset + ind->argument_offset,
                                                      p.source.buffer, p.source.buffer_offset + ind->count_offset,
                                                      ind->stride, ind->max_count, p.counted_dispatch))
-                        return ReplayResult::unsupported;
+                        return BOOTYTRAP_UNSUPPORTED();
                 } else if ((ind->kind == IndirectKind::draw && !vk.draw_indirect_count) ||
                            (ind->kind == IndirectKind::draw_indexed && !vk.draw_indexed_indirect_count) ||
                            (ind->kind == IndirectKind::dispatch_mesh && !vk.draw_mesh_tasks_indirect_count)) {
-                    return ReplayResult::unsupported;
+                    return BOOTYTRAP_UNSUPPORTED();
                 }
             } else {
                 if ((ind->kind == IndirectKind::draw && !vk.draw_indirect) ||
                     (ind->kind == IndirectKind::draw_indexed && !vk.draw_indexed_indirect) ||
                     (ind->kind == IndirectKind::dispatch && !vk.dispatch_indirect) ||
                     (ind->kind == IndirectKind::dispatch_mesh && !vk.draw_mesh_tasks_indirect))
-                    return ReplayResult::unsupported;
+                    return BOOTYTRAP_UNSUPPORTED();
             }
             if (ind->kind == IndirectKind::dispatch && ind->pipeline) {  // the pipeline and root arguments it was recorded
-                if (!vk.bind_pipeline || !vk.push_constants || !vk.compute_pipeline) return ReplayResult::unsupported;
+                if (!vk.bind_pipeline || !vk.push_constants || !vk.compute_pipeline) return BOOTYTRAP_UNSUPPORTED();
                 const ComputePipeline* pipeline = vk.compute_pipeline(ind->pipeline);
                 if (!pipeline || !pipeline->pipeline) return ReplayResult::unresolved_resource;
-                if (pipeline->bindless_set && !vk.bind_descriptor_sets) return ReplayResult::unsupported;
+                if (pipeline->bindless_set && !vk.bind_descriptor_sets) return BOOTYTRAP_UNSUPPORTED();
                 p.pipeline = *pipeline;
             }
         } else if (const auto* build = std::get_if<BuildAccelerationStructure>(&command)) {
             p.khr_instances = 0;
             if (vk.xdxr_check) {
-                if (!vk.xdxr_check(*build)) return ReplayResult::unsupported;
+                if (!vk.xdxr_check(*build)) return BOOTYTRAP_UNSUPPORTED();
             } else {
                 if (!vk.build_acceleration_structures || !vk.resolve_acceleration_structure)
-                    return ReplayResult::unsupported;
+                    return BOOTYTRAP_UNSUPPORTED();
                 p.accel_dst = vk.resolve_acceleration_structure(build->dst_va);
                 if (!p.accel_dst) return ReplayResult::unresolved_resource;
                 if (build->update && build->src_va) {
@@ -3250,14 +3255,14 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                     if (!p.accel_src) return ReplayResult::unresolved_resource;
                 }
                 if (build->is_tlas && build->instance_pointers && build->instance_count) {
-                    if (!vk.prepare_khr_instances || !vk.host_at || !vk.buffer_at) return ReplayResult::unsupported;
+                    if (!vk.prepare_khr_instances || !vk.host_at || !vk.buffer_at) return BOOTYTRAP_UNSUPPORTED();
                     return vk.prepare_khr_instances(*build, p.khr_instances);
                 }
             }
         } else if (const auto* copy = std::get_if<CopyAccelerationStructure>(&command)) {
             // XDXR only (a KHR copy needs VkAccelerationStructureKHR handles and vkCmdCopyAccelerationStructureKHR);
             // the destination's room bounds the copy, as the size is only known to the GPU.
-            if (!vk.xdxr_copy || !vk.buffer_at || copy->mode > 1) return ReplayResult::unsupported;
+            if (!vk.xdxr_copy || !vk.buffer_at || copy->mode > 1) return BOOTYTRAP_UNSUPPORTED();
             std::uint64_t room = ~std::uint64_t(0);
             VkBuffer buffer = VK_NULL_HANDLE;
             VkDeviceSize offset = 0;
@@ -3270,7 +3275,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             if (!vk.xdxr_postbuild) {
                 p.skip = true;
             } else {
-                if (!vk.buffer_at || (info->type != 0 && info->type != 3)) return ReplayResult::unsupported;
+                if (!vk.buffer_at || (info->type != 0 && info->type != 3)) return BOOTYTRAP_UNSUPPORTED();
                 std::uint64_t room = 8 * info->sources.size();
                 VkBuffer buffer = VK_NULL_HANDLE;
                 VkDeviceSize offset = 0;
@@ -3308,7 +3313,7 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     }
     if (overlaps) {
         if (!vk.sum_occlusion || out.queries.size() >= detail::PreparedQuery::no_segment)
-            return ReplayResult::unsupported;
+            return BOOTYTRAP_UNSUPPORTED();
         return plan_occlusion_segments(out);
     }
     return ReplayResult::success;
@@ -3325,7 +3330,7 @@ public:
                       const std::shared_ptr<const OcclusionSegmentPool>& statistics_pool = {},
                       std::uint32_t statistics_base = 0) {
         if (list.segment_count) {
-            if (!pool) return ReplayResult::unsupported;
+            if (!pool) return BOOTYTRAP_UNSUPPORTED();
             retain(pool);
             list.segment_pool = pool->pool;
             list.segment_base = base;
@@ -3340,14 +3345,14 @@ public:
                 list.statistics_base = statistics_base;
             } else if (mesh) {
                 // Unsplit, the query would be active around a mesh draw with counters Vulkan forbids there.
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             } else if (list.statistics_overlaps) {
                 // Whole queries on the heap pool would keep two pipeline-statistics queries active at once.
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             } else {
                 for (const auto& command : list.commands)
                     if (command.statistics_end != detail::PreparedQuery::no_segment)
-                        return ReplayResult::unsupported;
+                        return BOOTYTRAP_UNSUPPORTED();
                 for (auto& query : list.queries) {
                     query.statistics_end = query.statistics_begin = detail::PreparedQuery::no_segment;
                     query.statistics_count = 0;
@@ -3379,7 +3384,7 @@ public:
                 for (std::uint32_t i = 0; i < resolve.count; ++i) {
                     const auto index = resolve.first + i;
                     const auto value = lookup(*query.heap, index);
-                    if (binary && value.ended && !uncounted) return ReplayResult::unsupported;
+                    if (binary && value.ended && !uncounted) return BOOTYTRAP_UNSUPPORTED();
                     needs_binary |= binary && value.ended;
                     detail::QueryResolveRun run{value.ended ? query.heap->pool : VK_NULL_HANDLE,
                                                 index, 1, offset + VkDeviceSize(i) * size};
@@ -3395,7 +3400,7 @@ public:
                         run = {saved.segments->pool, saved.first, saved.count, run.offset,
                                saved.count > 1 || any_mesh, saved.segments->mesh_pool, kinds};
                         if (any_mesh && !statistics) return ReplayResult::invalid_query;
-                        if (!can_sum || (run.sum && !uncounted)) return ReplayResult::unsupported;
+                        if (!can_sum || (run.sum && !uncounted)) return BOOTYTRAP_UNSUPPORTED();
                         if (statistics) needs_statistics_sum |= run.sum;
                         else if (binary) (run.sum ? needs_sum_binary : needs_binary) = true;
                         else needs_sum |= run.sum;
@@ -4358,20 +4363,20 @@ ReplayResult replay(const CommandList& list, VkCommandBuffer command_buffer, Res
                     const ReplayFunctions& vk, LayoutTracker* tracker = nullptr,
                     std::vector<std::shared_ptr<const OcclusionSegmentPool>>* keep = nullptr) {
     if (tracker && tracker->separate_depth_stencil_layouts() != vk.separate_depth_stencil_layouts)
-        return ReplayResult::unsupported;
+        return BOOTYTRAP_UNSUPPORTED();
     const bool pools = keep && vk.create_segment_pool && vk.sum_occlusion && vk.resolve_binary_occlusion &&
                        vk.sum_statistics && vk.sum_binary_occlusion;
     PreparedList prepared;
     if (const auto result = prepare(list, resolve, vk, prepared, pools); result != ReplayResult::success)
         return result;
-    if (tracker && zero_clear_unavailable(prepared, vk, *tracker)) return ReplayResult::unsupported;
+    if (tracker && zero_clear_unavailable(prepared, vk, *tracker)) return BOOTYTRAP_UNSUPPORTED();
     std::shared_ptr<const OcclusionSegmentPool> physical, statistics;
     if (pools && prepared.segment_count &&
         !(physical = vk.create_segment_pool(VK_QUERY_TYPE_OCCLUSION, prepared.segment_count)))
-        return ReplayResult::unsupported;
+        return BOOTYTRAP_UNSUPPORTED();
     if (pools && prepared.statistics_segment_count &&
         !(statistics = vk.create_segment_pool(VK_QUERY_TYPE_PIPELINE_STATISTICS, prepared.statistics_segment_count)))
-        return ReplayResult::unsupported;
+        return BOOTYTRAP_UNSUPPORTED();
     QueryReplay queries;
     if (const auto result = queries.plan(prepared, physical, 0, pools, statistics, 0); result != ReplayResult::success)
         return result;
