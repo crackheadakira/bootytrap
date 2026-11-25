@@ -10221,7 +10221,7 @@ private:
             return false;
         tiling.kind = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? bootytrap::TiledKind::texture3d
                                                                            : bootytrap::TiledKind::texture2d;
-        const Format format = vulkan_format(desc.Format, false);
+        const Format format = texture_storage_format(desc.Format, false);  // A8 is stored as R8
         if (!format.format || (format.aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) return false;
         if (format.rgb96) return false;  // the tile shape of a 12-byte texel is not measured
         const bootytrap::BlockFormat block = bootytrap::block_format(format.format, format.aspects);

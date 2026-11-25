@@ -2123,11 +2123,11 @@ private:
             !funcs.vkAllocateMemory || !funcs.vkFreeMemory || !funcs.vkBindBufferMemory || !funcs.vkMapMemory ||
             !funcs.vkUnmapMemory || !funcs.vkGetBufferDeviceAddress || !vk.host_at || !vk.buffer_at ||
             !build.instance_count)
-            return ReplayResult::unsupported;
+            return BOOTYTRAP_UNSUPPORTED();
         const std::uint64_t bytes = 8ull * build.instance_count;
         const std::uint8_t* guest = nullptr;
         const HostReadStatus status = vk.host_at(build.instances_va, bytes, guest);
-        if (status == HostReadStatus::not_cpu_written) return ReplayResult::unsupported;
+        if (status == HostReadStatus::not_cpu_written) return BOOTYTRAP_UNSUPPORTED();
         if (status != HostReadStatus::ok) return ReplayResult::invalid_copy;
 
         KhrInstanceStage stage{};
@@ -2150,7 +2150,7 @@ private:
             info.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                          VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
             if (funcs.vkCreateBuffer(context_.device(), &info, nullptr, &stage.buffer) != VK_SUCCESS)
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             VkMemoryRequirements requirements{};
             funcs.vkGetBufferMemoryRequirements(context_.device(), stage.buffer, &requirements);
             const auto& memory = context_.occlusion_resolve_memory_;
@@ -2166,7 +2166,7 @@ private:
             }
             if (type == memory.memoryTypeCount) {
                 discard();
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             }
             VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
             flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
@@ -2176,7 +2176,7 @@ private:
             if (funcs.vkAllocateMemory(context_.device(), &allocation, nullptr, &stage.memory) != VK_SUCCESS ||
                 funcs.vkBindBufferMemory(context_.device(), stage.buffer, stage.memory, 0) != VK_SUCCESS) {
                 discard();
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             }
             stage.size = bytes;
         }
@@ -2184,7 +2184,7 @@ private:
         void* mapped = nullptr;
         if (funcs.vkMapMemory(context_.device(), stage.memory, 0, bytes, 0, &mapped) != VK_SUCCESS) {
             discard();
-            return ReplayResult::unsupported;
+            return BOOTYTRAP_UNSUPPORTED();
         }
         // Validate and translate in one pass straight into the staging buffer; no second vector of addresses.
         for (std::uint32_t i = 0; i < build.instance_count; ++i) {
@@ -2207,7 +2207,7 @@ private:
         stage.address = funcs.vkGetBufferDeviceAddress(context_.device(), &device_address);
         if (!stage.address) {
             discard();
-            return ReplayResult::unsupported;
+            return BOOTYTRAP_UNSUPPORTED();
         }
         stages.push_back(std::move(stage));
         address = stages.back().address;
@@ -2215,13 +2215,13 @@ private:
     }
 
     ReplayResult execute_now(std::span<const CommandList* const> lists) {
-        if (context_.is_device_lost() || !wait_for_room()) return ReplayResult::unsupported;
+        if (context_.is_device_lost() || !wait_for_room()) return BOOTYTRAP_UNSUPPORTED();
         if (kind_ != QueueKind::direct)
             for (const auto* list : lists)
                 for (const auto& command : list->commands())
                     if (std::holds_alternative<ClearRenderTarget>(command) ||
                         std::holds_alternative<ClearDepthStencil>(command))
-                        return ReplayResult::unsupported;
+                        return BOOTYTRAP_UNSUPPORTED();
         VkCommandBuffer command_buffer = VK_NULL_HANDLE;
         struct KhrGuard {
             VulkanQueue* queue;
@@ -2279,12 +2279,12 @@ private:
         std::unique_ptr<IndirectDispatchCounter::Batch> counted_batch;
         if (captures) {
             if (kind_ == QueueKind::copy || !context_.predicate_reducer_ || family_ != context_.predicate_family_)
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             // The helper's lazy pipeline is shared by queues. Serialize preparation with the tracker lock,
             // retaining main's resource -> tracker -> submit lock order through emit and submission.
             if (!tracker_lock.owns_lock()) tracker_lock.lock();
             batch = context_.predicate_reducer_->batch(captures);
-            if (!batch) return ReplayResult::unsupported;
+            if (!batch) return BOOTYTRAP_UNSUPPORTED();
             replay.prepare_predicate = [&](VkBuffer buffer, VkDeviceSize offset, PredicateCapture& out) {
                 return batch->prepare(buffer, offset, out);
             };
@@ -2367,7 +2367,7 @@ private:
             if (result != ReplayResult::success) return result;
             if (prepared[i].segment_count > UINT32_MAX - segments ||
                 prepared[i].statistics_segment_count > UINT32_MAX - statistics_segments)
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             segments += prepared[i].segment_count;
             statistics_segments += prepared[i].statistics_segment_count;
             has_queries = has_queries || !prepared[i].queries.empty();
@@ -2387,12 +2387,12 @@ private:
             return vk.vkCreateQueryPool(out->device, &info, nullptr, &out->pool) == VK_SUCCESS;
         };
         std::shared_ptr<OcclusionSegmentPool> physical, statistics;
-        if (segments && !segment_pool(VK_QUERY_TYPE_OCCLUSION, segments, physical)) return ReplayResult::unsupported;
+        if (segments && !segment_pool(VK_QUERY_TYPE_OCCLUSION, segments, physical)) return BOOTYTRAP_UNSUPPORTED();
         // Without the compute helper a split query could not be summed: leave statistics queries whole, as before
         // (QueryReplay::plan refuses a list whose statistics query holds a mesh draw then).
         if (statistics_segments && can_resolve_occlusion) {
             if (!segment_pool(VK_QUERY_TYPE_PIPELINE_STATISTICS, statistics_segments, statistics))
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
             for (const auto& list : prepared)
                 statistics->mesh.insert(statistics->mesh.end(), list.statistics_mesh.begin(),
                                         list.statistics_mesh.end());
@@ -2410,7 +2410,7 @@ private:
                                           VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
                 if (context_.vk.vkCreateQueryPool(statistics->device, &info, nullptr, &statistics->mesh_pool) !=
                     VK_SUCCESS)
-                    return ReplayResult::unsupported;
+                    return BOOTYTRAP_UNSUPPORTED();
             }
         }
         // QueryReplay::plan() reads QueryPool::ended / occlusion and QueryReplay::commit() writes them after
@@ -2429,16 +2429,16 @@ private:
         if (queries.needs_sum || queries.needs_binary || queries.needs_statistics_sum || queries.needs_sum_binary) {
             if (!occlusion_resolve_) {
                 auto helper = std::make_unique<OcclusionResolve>(context_.vk, context_.device());
-                if (!helper->initialize(occlusion_memory)) return ReplayResult::unsupported;
+                if (!helper->initialize(occlusion_memory)) return BOOTYTRAP_UNSUPPORTED();
                 occlusion_resolve_ = std::move(helper);
             }
             if (!occlusion_resolve_->prepare(queries.needs_sum, queries.needs_binary, queries.needs_statistics_sum,
                                              queries.needs_sum_binary))
-                return ReplayResult::unsupported;
+                return BOOTYTRAP_UNSUPPORTED();
         }
 
         CommandSlot* slot = acquire();
-        if (!slot) return ReplayResult::unsupported;
+        if (!slot) return BOOTYTRAP_UNSUPPORTED();
         slot->khr_instances = std::move(khr_guard.stages);  // freed when this slot is reused
         khr_guard.stages.clear();
         command_buffer = slot->buffer;
@@ -2467,7 +2467,7 @@ private:
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (context_.vk.vkBeginCommandBuffer(command_buffer, &begin) != VK_SUCCESS) {
             discard();
-            return ReplayResult::unsupported;
+            return BOOTYTRAP_UNSUPPORTED();
         }
         if (!tracker_lock.owns_lock()) tracker_lock.lock();
         if (!transfer_only && context_.bindless_prepare_ && !context_.bindless_prepare_(command_buffer)) {
@@ -2485,7 +2485,7 @@ private:
             }
             if (bindless_commit) bindless_commit(submitted);
             tracker_lock.unlock();
-            return ReplayResult::unsupported;
+            return BOOTYTRAP_UNSUPPORTED();
         }
         replay.bindless_set = context_.bindless_current_ ? context_.bindless_current_() : VK_NULL_HANDLE;
         const bool bindless_uploaded = std::exchange(context_.bindless_upload_pending_, false);
