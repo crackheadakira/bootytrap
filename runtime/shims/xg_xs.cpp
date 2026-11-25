@@ -7,7 +7,8 @@
 //   * XGCreateTextureComputer(desc, &computer) returns an object whose table the title calls at
 //     +0x08 (Release, after every use), +0x10 (GetResourceLayout(layout*), RVA 0x979c9f and 0x5121a84),
 //     +0x40 (CopyIntoSubresource(base, plane, subresource, linear data, row pitch, slice pitch), RVA 0x16f71fb) and
-//     +0x50 (the arguments of ID3D12Device::GetResourceTiling, RVA 0x344283, only for reserved resources).
+//     +0x50 (the arguments of ID3D12Device::GetResourceTiling, RVA 0x344283, only for reserved resources), and
+//     +0x30 (GetTexelElementOffsetBytes, when the streamer places textures; first seen in sp18).
 //   * The layout it reads: a 0x18-byte header, then up to four planes of 0x6c8 bytes (copied whole at RVA 0x5121aa9),
 //     each a 0x38-byte header and fifteen 0x70-byte mip records; the title reads a mip's +0x00 (size), +0x10 (2D
 //     slice size) and +0x1c (row pitch) (RVA 0x979ca5).
@@ -333,6 +334,50 @@ std::uintptr_t xg_get_resource_tiling(Computer* c, std::uintptr_t tiles, std::ui
     return hr(S_OK);
 }
 
+// Slots 3-7 follow the Xbox One XDK's XGTextureAddressComputer order, which the slots the title is seen calling
+// match (2 GetResourceLayout, 8/9 CopyInto/FromSubresource, 10 GetResourceTiling). They answer from the same linear
+// layout GetResourceLayout reports. +0x18: GetResourceSizeBytes().
+std::uintptr_t xg_size(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
+                       std::uintptr_t) {
+    return static_cast<std::uintptr_t>(c->layout.size_bytes);
+}
+
+// +0x20: GetResourceBaseAlignmentBytes().
+std::uintptr_t xg_alignment(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
+                            std::uintptr_t, std::uintptr_t) {
+    return static_cast<std::uintptr_t>(c->layout.base_alignment_bytes);
+}
+
+constexpr std::uintptr_t kNoOffset = ~std::uintptr_t{0};
+
+// +0x28: GetMipLevelOffsetBytes(plane, mip).
+std::uintptr_t xg_mip_offset(Computer* c, std::uintptr_t plane, std::uintptr_t mip, std::uintptr_t, std::uintptr_t,
+                             std::uintptr_t, std::uintptr_t) {
+    if (plane != 0 || mip >= c->layout.mip_levels) return kNoOffset;
+    return static_cast<std::uintptr_t>(c->layout.plane[0].mip[mip].offset_bytes);
+}
+
+// +0x30: GetTexelElementOffsetBytes(plane, mip, x, y, z or array slice, sample): the byte offset of one element
+// (a 4x4 block for block-compressed formats) in the layout. The title calls it when its streamer places textures (sp18:
+// the E_NOTIMPL this slot returned before was taken as the offset 0x80004001).
+std::uintptr_t xg_texel_offset(Computer* c, std::uintptr_t plane, std::uintptr_t mip, std::uintptr_t x,
+                               std::uintptr_t y, std::uintptr_t z, std::uintptr_t sample) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+        BT_INFO("xg_xs", "GetTexelElementOffsetBytes(plane %llu, mip %llu, x %llu, y %llu, z %llu, sample %llu) from %p, "
+                         "%llux%u format %u\n",
+                (unsigned long long)plane, (unsigned long long)mip, (unsigned long long)x, (unsigned long long)y,
+                (unsigned long long)z, (unsigned long long)sample, __builtin_return_address(0),
+                (unsigned long long)c->desc.Width, c->desc.Height, unsigned(c->desc.Format));
+    if (plane != 0 || mip >= c->layout.mip_levels) return kNoOffset;
+    const MipRecord& r = c->layout.plane[0].mip[mip];
+    const std::uint32_t samples = std::max<std::uint32_t>(r.sample_count, 1);
+    if (x >= r.width_elements || y >= r.height_elements || z >= r.depth_or_array || sample >= samples) return kNoOffset;
+    const std::uint64_t element = c->layout.plane[0].bytes_per_element;
+    return static_cast<std::uintptr_t>(r.offset_bytes + std::uint64_t{z} * r.slice2d_size_bytes +
+                                       std::uint64_t{y} * r.pitch_bytes + (std::uint64_t{x} * samples + sample) * element);
+}
+
 template <int N>
 std::uintptr_t xg_unknown(Computer*, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
                           std::uintptr_t) {
@@ -346,10 +391,10 @@ void* const kComputerVtable[] = {
     reinterpret_cast<void*>(&xg_addref),
     reinterpret_cast<void*>(&xg_release),
     reinterpret_cast<void*>(&xg_get_resource_layout),
-    reinterpret_cast<void*>(&xg_unknown<3>),
-    reinterpret_cast<void*>(&xg_unknown<4>),
-    reinterpret_cast<void*>(&xg_unknown<5>),
-    reinterpret_cast<void*>(&xg_unknown<6>),
+    reinterpret_cast<void*>(&xg_size),
+    reinterpret_cast<void*>(&xg_alignment),
+    reinterpret_cast<void*>(&xg_mip_offset),
+    reinterpret_cast<void*>(&xg_texel_offset),
     reinterpret_cast<void*>(&xg_unknown<7>),
     reinterpret_cast<void*>(&xg_copy_into),
     reinterpret_cast<void*>(&xg_copy_from),

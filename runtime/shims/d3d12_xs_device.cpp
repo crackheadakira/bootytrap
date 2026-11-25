@@ -3662,9 +3662,18 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
     if (!raw) return E_INVALIDARG;
     const Desc& d = *static_cast<const Desc*>(raw);
     static std::atomic<int> logged{0};
-    const auto refuse = [&](const char* why) {
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-            BT_INFO("d3d12_xs", "slot 57 refused: %s\n", why);
+    // The first 32 refusals name the stage's program key (its first 24 bytes, tools/fssm_program_keys.py), so a
+    // missing program can be looked up; every 256th gives the running total.
+    const auto refuse = [&](const char* why, const std::uint8_t* code = nullptr, std::uint64_t size = 0) {
+        const int n = logged.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 32) {
+            char key[49] = "-";
+            if (code && size >= 24)
+                for (int i = 0; i < 24; ++i) std::snprintf(key + 2 * i, 3, "%02x", code[i]);
+            BT_INFO("d3d12_xs", "slot 57 refused: %s (key %s, %llu bytes)\n", why, key, (unsigned long long)size);
+        } else if (n % 256 == 0) {
+            BT_INFO("d3d12_xs", "slot 57 refused %d pipelines so far\n", n);
+        }
         return E_INVALIDARG;
     };
     if (d.state_size < 0x17c || d.state_size > 0x1000) return refuse("register state size");
@@ -3673,8 +3682,8 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
     const std::vector<std::uint8_t>* vs = fssm_for(d.vs, d.vs_size, &vs_name);
     const std::vector<std::uint8_t>* ps = fssm_for(d.ps, d.ps_size, &ps_name);
     g_slot57.fssm_ns += std::uint64_t(qpc_ns() - t0);
-    if (!vs) return refuse("no FSSM blob for the VS");
-    if (d.ps && !ps) return refuse("no FSSM blob for the PS");
+    if (!vs) return refuse("no FSSM blob for the VS", d.vs, d.vs_size);
+    if (d.ps && !ps) return refuse("no FSSM blob for the PS", d.ps, d.ps_size);
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pc{};
     pc.pRootSignature = d.root_signature;
