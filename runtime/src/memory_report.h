@@ -4,6 +4,7 @@
 // desktop stalled with it). The context's vkAllocateMemory/vkFreeMemory are wrapped; each allocation is counted under
 // the tag of the scope that made it, as device-local or not, and a periodic line sums them next to amdgpu's own count.
 
+#include <windows.h>
 #include <vulkan/vulkan.h>
 
 #include <atomic>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 #include "log.h"
@@ -85,6 +87,8 @@ inline VKAPI_ATTR void VKAPI_CALL free(VkDevice device, VkDeviceMemory memory, c
     real_free(device, memory, callbacks);
 }
 
+inline void start_gtt_watch();
+
 // Wraps the table's two entry points (once: the device's context is the one table that allocates the bulk).
 inline void install(PFN_vkAllocateMemory& allocate_fn, PFN_vkFreeMemory& free_fn,
                     const VkPhysicalDeviceMemoryProperties& memory) {
@@ -95,6 +99,7 @@ inline void install(PFN_vkAllocateMemory& allocate_fn, PFN_vkFreeMemory& free_fn
     real_free = free_fn;
     allocate_fn = &allocate;
     free_fn = &free;
+    start_gtt_watch();
 }
 
 // amdgpu's VRAM and GTT use, read through Wine's Z: drive (sysfs); -1 when not found.
@@ -110,6 +115,44 @@ inline long long sysfs_mib(const char* file) {
         }
     }
     return -1;
+}
+
+// DEBUG: a thread that samples amdgpu's VRAM and GTT every 250 ms and logs a GTT jump of more than 256 MiB with what
+// each tag of the layer allocated in the same interval (sp47/sp48: GTT rose by 1.9 GiB within seconds while about
+// 2 GiB of VRAM was still free, and the guard ended the run).
+inline void start_gtt_watch() {
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    std::thread([] {
+        long long last_gtt = sysfs_mib("mem_info_gtt_used"), last_vram = sysfs_mib("mem_info_vram_used");
+        if (last_gtt < 0) return;
+        std::uint64_t last[kTags][2] = {};
+        for (int t = 0; t < kTags; ++t)
+            for (int l = 0; l < 2; ++l) last[t][l] = bytes[t][l].load();
+        for (;;) {
+            Sleep(250);
+            const long long gtt = sysfs_mib("mem_info_gtt_used"), vram = sysfs_mib("mem_info_vram_used");
+            std::uint64_t now[kTags][2];
+            for (int t = 0; t < kTags; ++t)
+                for (int l = 0; l < 2; ++l) now[t][l] = bytes[t][l].load();
+            if (gtt - last_gtt > 256) {
+                std::string text;
+                for (int t = 0; t < kTags; ++t)
+                    for (int l = 0; l < 2; ++l) {
+                        const long long delta = (long long)(now[t][l] >> 20) - (long long)(last[t][l] >> 20);
+                        if (!delta) continue;
+                        char part[96];
+                        std::snprintf(part, sizeof(part), "; %s %s %+lld MiB", tag_name(Tag(t)), l ? "VRAM" : "host", delta);
+                        text += part;
+                    }
+                BT_INFO("memory", "GTT jump: %lld -> %lld MiB (VRAM %lld -> %lld MiB) in 250 ms; the layer%s\n", last_gtt,
+                        gtt, last_vram, vram, text.empty() ? ": no change" : text.c_str());
+            }
+            last_gtt = gtt;
+            last_vram = vram;
+            std::memcpy(last, now, sizeof(last));
+        }
+    }).detach();
 }
 
 inline void report() {
