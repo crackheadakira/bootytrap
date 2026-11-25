@@ -195,7 +195,7 @@ a change that alters output is a parity failure, however good it is.
 ## FSPX refusals fixed in the Python (2026-11-25), to port
 
 The 276 FSPX compute programs the title's pipelines failed on (run sp17), and the commits that fixed them in the
-Python; 273 now translate and pass spirv-val:
+Python; all 276 now translate and pass spirv-val:
 
 | Programs | Reason | Fix |
 |---:|---|---|
@@ -204,4 +204,4 @@ Python; 273 now translate and pass spirv-val:
 | 28 | `ds_append` | `63282162c`: one wave-level LDS atomic, result shuffled from the first active lane |
 | 26 + 3 | `s_bitreplicate_b64_b32` into EXEC, `s_flbit_i32_b64` of a mask | `4e0bf8158`: constant mask, the wave's real bits |
 | 46 | undecodable words | `078d3b961` (fspx_unpack): 24-byte prologue, gfx1013 decode, code runs to the s_code_end padding |
-| 3 | VOPC with DPP / DPP8 (`v_cmp_*_dpp`), which llvm-mc's gfx10 decoder lacks | open |
+| 3 | VOPC with DPP / DPP8 (`v_cmp_*_dpp`), which llvm-mc's gfx10 decoder lacks | shader_disasm decodes it; dpp_insn takes a compare when every lane writes |
