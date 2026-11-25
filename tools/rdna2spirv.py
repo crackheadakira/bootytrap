@@ -7230,6 +7230,16 @@ class Gen:
             d, x = a[0], a[1]
             wide_src = op == "s_quadmask_b64"
             wide_dst = op != "s_quadmask_b32"
+            konst = self.imm_val(x) if op == "s_bitreplicate_b64_b32" and not self.is_mask_op(x) else None
+            if konst is not None and d["k"] == "special" and d.get("t") in ("exec", "vcc"):
+                # A constant replicated into EXEC / VCC (26 FSPX programs: s_bitreplicate_b64_b32 exec, 0xff00ff00
+                # around v_permlanex16) is a known 64-bit lane mask: each lane takes its bit, as s_mov_b64 does.
+                v = 0
+                for i in range(32):
+                    if konst >> i & 1:
+                        v |= 3 << (2 * i)
+                self.mov64(d, {"k": "imm", "v": v})
+                return
             if self.is_mask_op(x) or (d["k"] == "special" and d.get("t", "").startswith(("exec", "vcc"))):
                 raise Unsupported(op + " on a lane mask")
             if wide_src:
@@ -7983,11 +7993,12 @@ class Gen:
             # Leading-bit count of a 64-bit value, from bit 63 down: b64 counts the zeros before the first 1; i64
             # counts the bits before the first one that differs from the sign bit (b64 of ~S0 when S0 < 0). -1 when
             # there is none (0, and for i64 also -1). SCC is not written. The pair is 64-bit data (as for
-            # s_lshl_b64); a lane-mask source stays Unsupported (#210).
+            # s_lshl_b64), or a lane mask read as the wave's real bits.
             x = a[1]
             if self.holds_lane_mask(x):
-                raise Unsupported(op + " of a lane mask")
-            if x["k"] == "sgpr" and x.get("n") == 2:
+                # The wave's mask as real bits (3 FSPX programs: s_flbit_i32_b64 s16, exec, the wave's last lane).
+                lo, hi = self.wave_mask(x)
+            elif x["k"] == "sgpr" and x.get("n") == 2:
                 lo, hi = self.load_reg("sgpr", x["r"]), self.load_reg("sgpr", x["r"] + 1)
             elif x["k"] == "imm":
                 v = x["v"] & 0xFFFFFFFFFFFFFFFF
