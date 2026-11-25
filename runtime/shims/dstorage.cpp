@@ -1005,15 +1005,47 @@ private:
         return loaded;
     }
 
-    // A BCPack request (BC1, BC3, BC4, BC5, BC7): the chunk is rebuilt into standard BCn blocks on the CPU
+    // BC6H's built-in history from the player's calibration: <BOOTYTRAP_BCPACK_HISTORY>/bc6h_history.bin, written by
+    // tools/bcpack_history_bin.py from bc6h.json. Without it BC6H decodes with unknown entries as zero.
+    static const bootytrap::bcpack::Bc6hHistory* bc6h_history() {
+        static const bootytrap::bcpack::Bc6hHistory* loaded = []() -> const bootytrap::bcpack::Bc6hHistory* {
+            const char* dir = std::getenv("BOOTYTRAP_BCPACK_HISTORY");
+            if (!dir || !*dir) return nullptr;
+            const std::string path = std::string(dir) + "\\bc6h_history.bin";
+            FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) {
+                BT_INFO("dstorage", "no %s: BC6H decodes without its built-in history\n", path.c_str());
+                return nullptr;
+            }
+            auto* history = new bootytrap::bcpack::Bc6hHistory;
+            char magic[4] = {};
+            bool ok = std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "BC6H", 4) == 0;
+            for (int e = 0; ok && e < 256; ++e)
+                for (int c = 0; ok && c < 3; ++c)
+                    ok = std::fread(history->endpoints[e][c], 2, 4, f) == 4;
+            ok = ok && std::fread(history->indices, 1, sizeof(history->indices), f) == sizeof(history->indices) &&
+                 std::fread(history->endpoint_class, 1, 256, f) == 256 && std::fread(history->index_class, 1, 256, f) == 256;
+            std::fclose(f);
+            if (!ok) {
+                BT_WARN("dstorage", "%s is not a BC6H history file; BC6H decodes without it\n", path.c_str());
+                delete history;
+                return nullptr;
+            }
+            BT_INFO("dstorage", "BC6H history from %s\n", path.c_str());
+            return history;
+        }();
+        return loaded;
+    }
+
+    // A BCPack request (BC1, BC3, BC4, BC5, BC6H, BC7): the chunk is rebuilt into standard BCn blocks on the CPU
     // (src/bcpack.h).
     HRESULT execute_bcpack_request(const Entry& e) {
         const DSTORAGE_REQUEST& r = e.request;
         const int codec = int(options::bcpack(r.Options.AsUINT64));
-        if (codec != 1 && codec != 3 && codec != 4 && codec != 5 && codec != 7) {
+        if (codec != 1 && codec != 3 && codec != 4 && codec != 5 && codec != 6 && codec != 7) {
             static std::atomic<unsigned> said{0};
             if (!(said.fetch_or(1u << codec) & (1u << codec)))
-                BT_INFO("dstorage", "BCPack mode %d (BC6H/BC2) is not decoded yet (E_NOTIMPL)\n", codec);
+                BT_INFO("dstorage", "BCPack mode %d is not decoded yet (E_NOTIMPL)\n", codec);
             return E_NOTIMPL;
         }
         if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
@@ -1024,14 +1056,14 @@ private:
         std::vector<uint8_t> blocks(r.DestinationSize);
         const bootytrap::bcpack::Result result =
             bootytrap::bcpack::decode(packed.data(), packed.size(), codec, blocks.data(), blocks.size(),
-                                    codec == 7 ? bc7_history() : nullptr);
+                                    codec == 7 ? bc7_history() : nullptr, codec == 6 ? bc6h_history() : nullptr);
         if (!result.ok) {
             log_once("bcpack-error", "a BCPack chunk did not decode (E_FAIL)");
             return E_FAIL;
         }
         if (result.unknown) log_once("bcpack-unknown", "BCPack blocks from unknown built-in history decoded from neutral endpoints");
-        if (result.inconsistent) log_once("bcpack-inconsistent", "BC7 blocks failing their anchor or p-bit check kept as rebuilt");
-        log_once("bcpack", "BCPack BC1/BC3/BC4/BC5/BC7 requests are decoded on the CPU");
+        if (result.inconsistent) log_once("bcpack-inconsistent", "BC6H/BC7 blocks failing their anchor or p-bit check kept as rebuilt");
+        log_once("bcpack", "BCPack BC1/BC3/BC4/BC5/BC6H/BC7 requests are decoded on the CPU");
         return write_destination(e, blocks.data(), blocks.size());
     }
 
