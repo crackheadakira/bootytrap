@@ -1345,15 +1345,31 @@ struct DeviceState {
         if (bootytrap::gpu_markers::on()) slot_copy_hash[slot] = page_hash(slot_mapped(slot));
     }
 
+    // Mirror pages: the title bytes each slot was last filled from, as (VA, hash). A reference copies a page again only
+    // when the title has changed it since, so what the GPU wrote there survives (sp70: 121 copies over GPU writes in
+    // 48 pages, the GPU's 0xffffffff replaced by the title's stale zeros) and an unchanged page costs no VRAM write.
+    std::unordered_map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>> mirror_source;
+    std::uint64_t mirror_unchanged = 0;
+
     void copy_window_page(const SectionPage& page, std::uint32_t slot) {
         if (!page.section) {  // a mirror page: the title's own memory at that VA, zeros where none is readable
+            static thread_local std::vector<std::uint8_t> title;
+            title.assign(Window::kPage, 0);
+            copy_readable(title.data(), page.offset, Window::kPage);
+            const std::uint64_t hash = page_hash(title.data());
+            if (const auto it = mirror_source.find(slot);
+                it != mirror_source.end() && it->second.first == page.offset && it->second.second == hash) {
+                ++mirror_unchanged;
+                return;
+            }
             if (bootytrap::gpu_markers::on()) note_mirror_overwrite(page.offset, slot);
-            std::memset(slot_mapped(slot), 0, Window::kPage);
-            copy_readable(slot_mapped(slot), page.offset, Window::kPage);
+            std::memcpy(slot_mapped(slot), title.data(), Window::kPage);
+            mirror_source[slot] = {page.offset, hash};
             note_mirror_copied(slot);
             ++window.pages_copied;
             return;
         }
+        mirror_source.erase(slot);
         std::uint64_t size = 0;
         const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(page.section, size));
         if (!view || page.offset + Window::kPage > size) return;
@@ -1620,8 +1636,9 @@ struct DeviceState {
         window.mirrors_gone.clear();
         if (window.flushes % 512 == 0) {
             if (bootytrap::gpu_markers::on() && mirror_recopies && window.flushes % 4096 == 0)
-                BT_WARN("gpu markers", "mirror recopies: %llu; %llu over GPU writes (%llu of them changed by the title "
-                        "too) in %zu pages; %llu changed by the title\n", (unsigned long long)mirror_recopies,
+                BT_WARN("gpu markers", "mirror references kept as they were (title unchanged): %llu; recopies: %llu; "
+                        "%llu over GPU writes (%llu of them changed by the title too) in %zu pages; %llu changed by the "
+                        "title\n", (unsigned long long)mirror_unchanged, (unsigned long long)mirror_recopies,
                         (unsigned long long)mirror_overwrites, (unsigned long long)mirror_both,
                         overwritten_pages.size(), (unsigned long long)mirror_cpu_changes);
             if (window.cpu_pages_bound && window.flushes % 4096 == 0)
