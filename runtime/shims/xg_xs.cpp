@@ -46,6 +46,7 @@ struct ConsoleTiles {
     std::uint32_t tail_stride = 0;                        // tiles from one slice's tail to the next one's
 };
 bool console_tiles(const D3D12_RESOURCE_DESC& desc, ConsoleTiles& out);
+std::uint64_t tiled_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle);
 }  // namespace rt::xg
 
 namespace {
@@ -336,14 +337,40 @@ std::uintptr_t xg_get_resource_tiling(Computer* c, std::uintptr_t tiles, std::ui
 // Slots 3-7 follow the Xbox One XDK's XGTextureAddressComputer order, which the slots the title is seen calling
 // match (2 GetResourceLayout, 8/9 CopyInto/FromSubresource, 10 GetResourceTiling). They answer from the same linear
 // layout GetResourceLayout reports. +0x18: GetResourceSizeBytes().
+// The console's size of a streamed texture. The retail streamer reads a texture without chunk codes whole, as many
+// bytes as this says (TexStream_RegisterTexture path B, FUN_1451fbd80), and the archive holds it compressed whole in
+// the console's layout. That path is taken for the textures whose descriptor names a 4 KiB tile mode, and builds the
+// description with layout word 0, so the console's XG chose SW_4KB_S there (path A, the 64 KiB textures, names 0x109).
+// sp32: the linear size read one page of a four-page chunk (game+0x4ffd879).
+std::uint64_t console_size(const Computer& c, std::uint64_t& alignment) {
+    const auto word = static_cast<std::uint32_t>(c.desc.Layout);
+    std::uint32_t mode = 0;
+    if (word == 0) mode = 5;
+    else if ((word & ~0xFFu) == 0x100) mode = word & 0xFF;
+    if (!mode || c.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 0;
+    const std::uint64_t size = rt::xg::tiled_size(c.desc, mode);
+    alignment = mode == 5 ? 4096 : 65536;
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+        BT_INFO("xg_xs", "size of %llux%ux%u format %d mips %u, layout 0x%x: 0x%llx console, 0x%llx linear\n",
+                (unsigned long long)c.desc.Width, c.desc.Height, unsigned(c.desc.DepthOrArraySize),
+                int(c.desc.Format), c.desc.MipLevels, word, (unsigned long long)size,
+                (unsigned long long)c.layout.size_bytes);
+    return size;
+}
+
 std::uintptr_t xg_size(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
                        std::uintptr_t) {
+    std::uint64_t alignment = 0;
+    if (const std::uint64_t size = console_size(*c, alignment)) return static_cast<std::uintptr_t>(size);
     return static_cast<std::uintptr_t>(c->layout.size_bytes);
 }
 
 // +0x20: GetResourceBaseAlignmentBytes().
 std::uintptr_t xg_alignment(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
                             std::uintptr_t, std::uintptr_t) {
+    std::uint64_t alignment = 0;
+    if (console_size(*c, alignment)) return static_cast<std::uintptr_t>(alignment);
     return static_cast<std::uintptr_t>(c->layout.base_alignment_bytes);
 }
 
