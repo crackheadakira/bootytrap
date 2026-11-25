@@ -53,6 +53,8 @@
 #include <new>
 #include <memory>
 #include <map>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <string>
@@ -1204,8 +1206,8 @@ std::uint32_t table_count(ID3D12RootSignature* root, UINT parameter) {
     return std::max(d3d12::root_table_descriptors(root, parameter), kMinTableDescriptors);
 }
 
-void perform_writes(Probe& probe) {
-    for (const Probe::LabelWrite& w : probe.labels) {
+void perform_writes(const std::vector<Probe::LabelWrite>& labels) {
+    for (const Probe::LabelWrite& w : labels) {
         std::uint64_t value = w.value;
         if (w.bytes == 0) {
             LARGE_INTEGER now{};
@@ -1215,7 +1217,83 @@ void perform_writes(Probe& probe) {
         if (w.bytes == 4) *reinterpret_cast<volatile std::uint32_t*>(w.address) = static_cast<std::uint32_t>(value);
         else *reinterpret_cast<volatile std::uint64_t*>(w.address) = value;
     }
-    probe.labels.clear();
+}
+
+// The labels of a submission are written once the GPU has finished it, as the console's GPU writes them: the title
+// takes a frame label as the sign that the frame's rings are free again. Written at submit (before sp29), the title
+// refilled Scaleform's vertex and index rings while the GPU still had frames to draw from them, whose copies in the
+// arena were then overwritten (the legal text's gradient mask drew another frame's vertices once the ring wrapped).
+class LabelWriter {
+public:
+    // After `queue`'s work so far: a private fence on it is signalled, and the writes wait for that value.
+    void after(ID3D12CommandQueue* queue, std::vector<Probe::LabelWrite> writes) {
+        if (writes.empty()) return;
+        std::unique_lock lock(mutex_);
+        auto& q = queues_[queue];
+        if (!q.fence) {
+            ID3D12Device* device = nullptr;
+            if (FAILED(queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device ||
+                FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                                           reinterpret_cast<void**>(&q.fence)))) {
+                if (device) device->Release();
+                lock.unlock();
+                perform_writes(writes);  // as before: no fence to wait for
+                return;
+            }
+            device->Release();
+        }
+        const std::uint64_t value = ++q.value;
+        if (FAILED(queue->Signal(q.fence, value))) {
+            lock.unlock();
+            perform_writes(writes);
+            return;
+        }
+        pending_.push_back({q.fence, value, std::move(writes)});
+        if (!worker_.joinable()) worker_ = std::thread([this] { run(); });
+        ready_.notify_one();
+    }
+
+private:
+    struct Queue {
+        ID3D12Fence* fence = nullptr;
+        std::uint64_t value = 0;
+    };
+    struct Batch {
+        ID3D12Fence* fence;
+        std::uint64_t value;
+        std::vector<Probe::LabelWrite> writes;
+    };
+
+    void run() {
+        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        for (;;) {
+            Batch batch;
+            {
+                std::unique_lock lock(mutex_);
+                ready_.wait(lock, [this] { return !pending_.empty(); });
+                batch = std::move(pending_.front());
+                pending_.pop_front();
+            }
+            if (batch.fence->GetCompletedValue() < batch.value) {
+                if (event && SUCCEEDED(batch.fence->SetEventOnCompletion(batch.value, event)))
+                    WaitForSingleObject(event, INFINITE);
+                else
+                    while (batch.fence->GetCompletedValue() < batch.value) Sleep(0);
+            }
+            perform_writes(batch.writes);
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<Batch> pending_;
+    std::unordered_map<ID3D12CommandQueue*, Queue> queues_;
+    std::thread worker_;
+};
+
+LabelWriter& label_writer() {
+    static auto* writer = new LabelWriter;  // never destroyed: its thread runs until the process ends
+    return *writer;
 }
 static_assert(offsetof(Probe, title_fields) == 0x10 && sizeof(Probe) >= 0x1000, "the title's fields come first");
 
@@ -1486,10 +1564,16 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
         if (a1 > 12 || !ib.BufferLocation || !vb.BufferLocation || !vb.StrideInBytes) break;
         const unsigned isize = ib.Format == DXGI_FORMAT_R32_UINT ? 4 : 2;
         if ((a3 + a1) * isize > ib.SizeInBytes) break;
-        std::string text;
+        std::string text, gpu_text;
         for (std::uint64_t i = 0; i < a1; ++i) {
-            std::uint32_t index = 0;
+            std::uint32_t index = 0, gpu_index = 0;
             std::memcpy(&index, reinterpret_cast<const std::uint8_t*>(ib.BufferLocation) + (a3 + i) * isize, isize);
+            char g[24];
+            if (rt::d3d12::diag_read_arena(ib.BufferLocation + (a3 + i) * isize, &gpu_index, isize))
+                std::snprintf(g, sizeof(g), " %u", gpu_index);
+            else
+                std::snprintf(g, sizeof(g), " ?");
+            gpu_text += g;
             const std::uint64_t vertex = std::uint64_t(std::int64_t(index) + std::int32_t(a4));
             char b[48];
             std::snprintf(b, sizeof(b), " %u", index);
@@ -1507,9 +1591,21 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
                 std::snprintf(c, sizeof(c), " %08x(%g)", w[k], f);
                 words += c;
             }
-            dg::log("L%u   vertex %llu:%s", self->id, (unsigned long long)vertex, words.c_str());
+            std::uint32_t gpu[8] = {};
+            const unsigned n = std::min(vb.StrideInBytes / 4, 8u);
+            std::string gpu_words = " (no arena copy)";
+            if (rt::d3d12::diag_read_arena(vb.BufferLocation + vertex * vb.StrideInBytes, gpu, n * 4)) {
+                gpu_words = std::memcmp(gpu, w, n * 4) == 0 ? " (arena copy identical)" : " ARENA DIFFERS:";
+                if (std::memcmp(gpu, w, n * 4) != 0)
+                    for (unsigned k = 0; k < n; ++k) {
+                        char c[16];
+                        std::snprintf(c, sizeof(c), " %08x", gpu[k]);
+                        gpu_words += c;
+                    }
+            }
+            dg::log("L%u   vertex %llu:%s%s", self->id, (unsigned long long)vertex, words.c_str(), gpu_words.c_str());
         }
-        dg::log("L%u   indices:%s", self->id, text.c_str());
+        dg::log("L%u   indices:%s; in the arena:%s", self->id, text.c_str(), gpu_text.c_str());
         break;
     }
     case 20: dg::log("L%u topology %llu", self->id, a1); break;
@@ -2807,6 +2903,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         }
         // ExecuteCommandLists(count, lists): command-list probes never reach the real queue.
         std::uint64_t kept[64];
+        std::vector<list_probe::Probe::LabelWrite> labels;
         if constexpr (K == ChildKind::queue && Fwd == 10) {
             refresh_title_textures();
             const auto count = static_cast<std::uint32_t>(a1);
@@ -2817,7 +2914,9 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                     if (list_probe::is_probe(lists[i])) {
                         ++probes;
                         const auto* probe = static_cast<const list_probe::Probe*>(lists[i]);
-                        perform_writes(*const_cast<list_probe::Probe*>(probe));
+                        auto& writes = const_cast<list_probe::Probe*>(probe)->labels;
+                        labels.insert(labels.end(), writes.begin(), writes.end());
+                        writes.clear();
                         for (const auto& [table, count] : probe->tables) {
                             d3d12::sync_table_descriptors(table, count);
                             d3d12::sync_table_buffers(table, 16);
@@ -2836,7 +2935,11 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         BT_INFO("list-probe", "queue ExecuteCommandLists #%llu with %u probe list(s) "
                                      "of %u: not submitted\n", static_cast<unsigned long long>(e), probes, count);
                     }
-                    if (n == 0) return 0;
+                    if (n == 0) {
+                        list_probe::label_writer().after(static_cast<ID3D12CommandQueue*>(self->real),
+                                                         std::move(labels));
+                        return 0;
+                    }
                     a1 = n;
                     a2 = reinterpret_cast<std::uint64_t>(kept);
                 }
@@ -2852,6 +2955,11 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         auto fn = reinterpret_cast<ForwardFn>(self->real_vtable[Fwd]);
         if constexpr (K == ChildKind::queue && Slot == 35)
             return fn(self->real, static_cast<std::uint32_t>(a1), a2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        if constexpr (K == ChildKind::queue && Fwd == 10) {
+            const std::uint64_t result = fn(self->real, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+            list_probe::label_writer().after(static_cast<ID3D12CommandQueue*>(self->real), std::move(labels));
+            return result;
+        }
         return fn(self->real, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
     }
 }
@@ -3718,7 +3826,24 @@ HRESULT create_pipeline(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STAT
 std::string pipeline_origin(void* pipeline) {
     std::lock_guard lock(g_saved_pipelines_mutex);
     const auto it = g_saved_pipelines.find(pipeline);
-    return it == g_saved_pipelines.end() ? "not slot 57/55 (slot 86 stream or built-in)" : it->second->origin;
+    if (it == g_saved_pipelines.end()) return "not slot 57/55 (slot 86 stream or built-in)";
+    // DEBUG: the rest of the state, for the mask quad that draws a hollow frame (sp26-sp28)
+    const auto& d = it->second->desc;
+    const auto& r = d.RasterizerState;
+    char text[400];
+    std::snprintf(text, sizeof(text), " | raster fill %d cull %d ccw %d clip %d msaa %d aa %d forced %u conservative %d; "
+                  "samples %u mask 0x%x; rt0 format %d of %u; ds depth %d stencil %d; elements",
+                  int(r.FillMode), int(r.CullMode), r.FrontCounterClockwise, r.DepthClipEnable, r.MultisampleEnable,
+                  r.AntialiasedLineEnable, r.ForcedSampleCount, int(r.ConservativeRaster), d.SampleDesc.Count,
+                  d.SampleMask, int(d.RTVFormats[0]), d.NumRenderTargets, d.DepthStencilState.DepthEnable,
+                  d.DepthStencilState.StencilEnable);
+    std::string out = it->second->origin + text;
+    for (const auto& e : it->second->elements) {
+        std::snprintf(text, sizeof(text), " %s%u fmt %d slot %u @%u", e.SemanticName, e.SemanticIndex, int(e.Format),
+                      e.InputSlot, e.AlignedByteOffset);
+        out += text;
+    }
+    return out;
 }
 
 bool console_pipeline_layout(void* pipeline, std::vector<D3D12_INPUT_ELEMENT_DESC>& out) {
