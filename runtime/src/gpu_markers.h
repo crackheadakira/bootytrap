@@ -9,12 +9,14 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -34,6 +36,7 @@ struct ListRecord {
     std::uint32_t count = 0;
     std::vector<std::uint8_t> kinds;
     std::vector<std::uintptr_t> pipelines;
+    std::vector<std::array<std::uint32_t, 32>> user_data;  // per command; zeros but for dispatches
 };
 
 inline bool requested() {
@@ -48,6 +51,9 @@ inline std::mutex records_mutex;
 inline std::vector<ListRecord> records;
 inline std::atomic<std::uint64_t> next_serial{1};
 inline std::atomic<bool> reported{false};
+// Prints a hung dispatch's inputs (set by the Vulkan device); run on a thread of its own, as the report can come from
+// a thread that holds the submit mutex.
+inline void (*dump_inputs)(const std::array<std::uint32_t, 32>& user_data) = nullptr;
 // Names a command's pipeline (set by the Xbox device: its creation origin).
 inline std::string (*describe)(std::uintptr_t pipeline) = nullptr;
 
@@ -123,8 +129,8 @@ inline bool init(VkDevice device, PFN_vkGetDeviceProcAddr get, const VkPhysicalD
 inline bool on() { return slots != nullptr; }
 
 // A slot for a list about to be written into a command buffer (kSlots when off); marks its start.
-template<typename Commands, typename PipelineOf>
-std::uint32_t begin(VkCommandBuffer cb, const Commands& commands, PipelineOf&& pipeline_of) {
+template<typename Commands, typename PipelineOf, typename UserDataOf>
+std::uint32_t begin(VkCommandBuffer cb, const Commands& commands, PipelineOf&& pipeline_of, UserDataOf&& user_data_of) {
     if (!on()) return kSlots;
     const std::uint64_t serial = next_serial.fetch_add(1);
     const std::uint32_t slot = std::uint32_t(serial % kSlots);
@@ -135,9 +141,11 @@ std::uint32_t begin(VkCommandBuffer cb, const Commands& commands, PipelineOf&& p
         r.count = std::uint32_t(commands.size());
         r.kinds.resize(commands.size());
         r.pipelines.resize(commands.size());
+        r.user_data.resize(commands.size());
         for (std::size_t i = 0; i < commands.size(); ++i) {
             r.kinds[i] = std::uint8_t(commands[i].index());
             r.pipelines[i] = pipeline_of(commands[i]);
+            r.user_data[i] = user_data_of(commands[i]);
         }
         slots[slot].started = 0;
         slots[slot].done = 0;
@@ -170,6 +178,11 @@ inline void report() {
     std::sort(open.begin(), open.end(), [](const Open& a, const Open& b) { return a.serial < b.serial; });
     BT_WARN("gpu markers", "device lost: %zu lists started and not finished (of %llu written)\n", open.size(),
             (unsigned long long)(next_serial.load() - 1));
+    if (!open.empty() && dump_inputs) {
+        const ListRecord& r = records[open[0].slot];
+        if (open[0].done < r.count && r.kinds[open[0].done] == 23)  // Dispatch
+            std::thread([data = r.user_data[open[0].done]] { dump_inputs(data); }).detach();
+    }
     for (std::size_t k = 0; k < open.size() && k < 8; ++k) {
         const ListRecord& r = records[open[k].slot];
         BT_WARN("gpu markers", "list %llu: %u of %u commands done\n", (unsigned long long)r.serial, open[k].done,
