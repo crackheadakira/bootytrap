@@ -178,6 +178,28 @@ inline void report() {
     std::sort(open.begin(), open.end(), [](const Open& a, const Open& b) { return a.serial < b.serial; });
     BT_WARN("gpu markers", "device lost: %zu lists started and not finished (of %llu written)\n", open.size(),
             (unsigned long long)(next_serial.load() - 1));
+    if (!open.empty()) {  // how often the commands it stopped at ran to the end before, in the lists still recorded
+        const ListRecord& hung = records[open[0].slot];
+        for (std::uint32_t i = open[0].done; i < hung.count && i < open[0].done + 2; ++i) {
+            const std::uintptr_t p = hung.pipelines[i];
+            if (!p) continue;
+            std::uint64_t ran = 0, finished = 0, lists = 0;
+            for (std::uint32_t s = 0; s < kSlots; ++s) {
+                const ListRecord& r = records[s];
+                if (!r.serial || r.serial >= hung.serial || slots[s].started != std::uint32_t(r.serial)) continue;
+                bool in = false;
+                for (std::uint32_t c = 0; c < r.count; ++c)
+                    if (r.pipelines[c] == p) {
+                        in = true;
+                        ++ran;
+                        finished += slots[s].done > c;
+                    }
+                lists += in;
+            }
+            BT_WARN("gpu markers", "  command %u's pipeline: %llu earlier runs in %llu lists, %llu finished\n", i,
+                    (unsigned long long)ran, (unsigned long long)lists, (unsigned long long)finished);
+        }
+    }
     if (!open.empty() && dump_inputs) {
         const ListRecord& r = records[open[0].slot];
         if (open[0].done < r.count && r.kinds[open[0].done] == 23)  // Dispatch

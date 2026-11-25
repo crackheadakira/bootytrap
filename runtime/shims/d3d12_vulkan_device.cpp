@@ -1115,10 +1115,64 @@ struct DeviceState {
     }
 
     // Copies the title's page into its slot.
+    // DEBUG (BOOTYTRAP_GPU_MARKERS): a mirror page about to be copied again from the title, whose GPU copy changed
+    // since the last copy: what the GPU wrote there is lost (sp61: the hung shader keeps an allocator in such a
+    // buffer). A hash of each slot's last copy tells the GPU's writes (slot changed) from the title's (title changed).
+    std::uint64_t mirror_recopies = 0, mirror_overwrites = 0, mirror_cpu_changes = 0, mirror_both = 0;
+    std::unordered_set<std::uint64_t> overwritten_pages;
+    std::unordered_map<std::uint32_t, std::uint64_t> slot_copy_hash;
+    bool recopy_check = false;
+    static std::uint64_t page_hash(const std::uint8_t* p) {
+        std::uint64_t h = 0x9E3779B97F4A7C15ull;
+        for (std::size_t i = 0; i < Window::kPage; i += 8) {
+            std::uint64_t w;
+            std::memcpy(&w, p + i, 8);
+            h = (h ^ w) * 0xff51afd7ed558ccdull;
+            h ^= h >> 32;
+        }
+        return h;
+    }
+    void note_mirror_overwrite(std::uint64_t va, std::uint32_t slot) {
+        if (!recopy_check) return;
+        const auto last = slot_copy_hash.find(slot);
+        if (last == slot_copy_hash.end()) return;
+        ++mirror_recopies;
+        static thread_local std::vector<std::uint8_t> title;
+        title.assign(Window::kPage, 0);
+        copy_readable(title.data(), va, Window::kPage);
+        const std::uint8_t* gpu = slot_mapped(slot);
+        const bool gpu_wrote = page_hash(gpu) != last->second, cpu_wrote = page_hash(title.data()) != last->second;
+        mirror_cpu_changes += cpu_wrote;
+        if (!gpu_wrote) return;
+        ++mirror_overwrites;
+        mirror_both += cpu_wrote;
+        std::size_t differ = 0, first = Window::kPage;
+        for (std::size_t i = 0; i < Window::kPage; i += 4)
+            if (std::memcmp(title.data() + i, gpu + i, 4)) {
+                ++differ;
+                first = std::min(first, i);
+            }
+        if (overwritten_pages.insert(va).second && overwritten_pages.size() <= 32) {
+            std::uint32_t t = 0, g = 0;
+            if (first < Window::kPage) {
+                std::memcpy(&t, title.data() + first, 4);
+                std::memcpy(&g, gpu + first, 4);
+            }
+            BT_WARN("gpu markers", "mirror page 0x%llx copied again over GPU writes%s: %zu words differ from the title, "
+                    "first at +0x%zx (GPU %08x, title %08x)\n", (unsigned long long)va,
+                    cpu_wrote ? " (the title changed it too)" : "", differ, first, g, t);
+        }
+    }
+    void note_mirror_copied(std::uint32_t slot) {
+        if (bootytrap::gpu_markers::on()) slot_copy_hash[slot] = page_hash(slot_mapped(slot));
+    }
+
     void copy_window_page(const SectionPage& page, std::uint32_t slot) {
         if (!page.section) {  // a mirror page: the title's own memory at that VA, zeros where none is readable
+            if (bootytrap::gpu_markers::on()) note_mirror_overwrite(page.offset, slot);
             std::memset(slot_mapped(slot), 0, Window::kPage);
             copy_readable(slot_mapped(slot), page.offset, Window::kPage);
+            note_mirror_copied(slot);
             ++window.pages_copied;
             return;
         }
@@ -1387,6 +1441,11 @@ struct DeviceState {
                 if (const auto it = window.bound.find(va); it != window.bound.end() && !it->second.section) unbind(va);
         window.mirrors_gone.clear();
         if (window.flushes % 512 == 0) {
+            if (bootytrap::gpu_markers::on() && mirror_recopies && window.flushes % 4096 == 0)
+                BT_WARN("gpu markers", "mirror recopies: %llu; %llu over GPU writes (%llu of them changed by the title "
+                        "too) in %zu pages; %llu changed by the title\n", (unsigned long long)mirror_recopies,
+                        (unsigned long long)mirror_overwrites, (unsigned long long)mirror_both,
+                        overwritten_pages.size(), (unsigned long long)mirror_cpu_changes);
             if (window.cpu_pages_bound && window.flushes % 4096 == 0)
                 BT_INFO("d3d12", "GPU window: %zu title CPU pages bound as mirror pages now (%llu bound in all)\n",
                         window.cpu_pages.size(), static_cast<unsigned long long>(window.cpu_pages_bound));
@@ -1405,8 +1464,11 @@ struct DeviceState {
             if (va >= window.size) continue;
             if (const auto it = window.bound.find(va); it != window.bound.end()) {
                 if (!it->second.section) {
-                    if (const auto b = window.backed.find(it->second); b != window.backed.end())
+                    if (const auto b = window.backed.find(it->second); b != window.backed.end()) {
+                        recopy_check = true;
                         copy_window_page(it->second, b->second.slot);
+                        recopy_check = false;
+                    }
                     if (const auto c = window.cpu_pages.find(va); c != window.cpu_pages.end()) c->second = window.flushes;
                 }
                 continue;
@@ -1430,7 +1492,11 @@ struct DeviceState {
             std::uint32_t slot = 0;
             const bool fresh = !window.backed.count(page);
             if (!acquire_page(page, slot)) continue;
-            if (!page.section && !fresh) copy_window_page(page, slot);
+            if (!page.section && !fresh) {
+                recopy_check = true;
+                copy_window_page(page, slot);
+                recopy_check = false;
+            }
             window.bound[va] = page;
             if (va < window.arena_bound) window.title_pages.insert(va);
             {
@@ -2431,18 +2497,22 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 32>& user_data) {
         return out;
     };
     BT_WARN("gpu markers", "hung dispatch user SGPRs:%s\n", words(user_data.data(), 16).c_str());
+    BT_WARN("gpu markers", "mirror recopies so far: %llu; %llu over GPU writes (%llu changed by the title too) in %zu "
+            "pages; %llu changed by the title\n", (unsigned long long)state->mirror_recopies,
+            (unsigned long long)state->mirror_overwrites, (unsigned long long)state->mirror_both,
+            state->overwritten_pages.size(), (unsigned long long)state->mirror_cpu_changes);
     for (int i = 0; i < 16; ++i) {
         const std::uint64_t table = user_data[i];
         if (table < 0x10000 || table % 16) continue;
-        std::uint32_t gpu[24], cpu[24];
+        std::uint32_t gpu[64] = {}, cpu[64] = {};
         const std::string where = state->diag_view(table, gpu, cpu, sizeof(gpu));
         BT_WARN("gpu markers", "  s%d = 0x%llx as a table (%s): GPU%s%s\n", i, (unsigned long long)table, where.c_str(),
-                words(gpu, 24).c_str(), std::memcmp(gpu, cpu, sizeof(gpu)) ? (" | TITLE" + words(cpu, 24)).c_str() : "");
-        for (int d = 0; d < 6; ++d) {
+                words(gpu, 64).c_str(), std::memcmp(gpu, cpu, sizeof(gpu)) ? (" | TITLE" + words(cpu, 64)).c_str() : "");
+        for (int d = 0; d < 16; ++d) {
             const std::uint32_t* v = gpu + d * 4;
             const std::uint64_t base = v[0] | (std::uint64_t(v[1] & 0xffff) << 32);
             if (!base || !v[2]) continue;
-            std::uint32_t g[16], c[16];
+            std::uint32_t g[16] = {}, c[16] = {};
             const std::string at = state->diag_view(base, g, c, sizeof(g));
             BT_WARN("gpu markers", "    V# at +0x%x: base 0x%llx stride %u records %u (%s): GPU%s%s\n", d * 16,
                     (unsigned long long)base, (v[1] >> 16) & 0x3fff, v[2], at.c_str(), words(g, 16).c_str(),
