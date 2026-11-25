@@ -72,6 +72,14 @@ std::uint64_t tiled_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle)
 bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t sub,
                        const std::uint8_t* base, std::uint64_t size, std::vector<std::uint8_t>& linear,
                        std::uint32_t& row_pitch, std::uint32_t& slice_pitch);
+struct PageRect {
+    std::uint32_t mip, x, y, width, height;
+    std::size_t offset;
+    std::uint32_t row_pitch;
+};
+bool detile_page(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t page, const std::uint8_t* bytes,
+                 std::vector<PageRect>& rects, std::vector<std::uint8_t>& storage, bool& tail, std::uint32_t& mip,
+                 std::uint32_t& tile_x, std::uint32_t& tile_y);
 }
 
 namespace rt::d3d12_xs {

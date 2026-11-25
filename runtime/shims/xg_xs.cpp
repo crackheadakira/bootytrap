@@ -47,6 +47,15 @@ struct ConsoleTiles {
 };
 bool console_tiles(const D3D12_RESOURCE_DESC& desc, ConsoleTiles& out);
 std::uint64_t tiled_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle);
+// A texel rectangle of one detiled page (detile_page), in elements: `offset` into its storage, `row_pitch` bytes.
+struct PageRect {
+    std::uint32_t mip, x, y, width, height;
+    std::size_t offset;
+    std::uint32_t row_pitch;
+};
+bool detile_page(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t page, const std::uint8_t* bytes,
+                 std::vector<PageRect>& rects, std::vector<std::uint8_t>& storage, bool& tail, std::uint32_t& mip,
+                 std::uint32_t& tile_x, std::uint32_t& tile_y);
 }  // namespace rt::xg
 
 namespace {
@@ -694,6 +703,58 @@ bool console_tiles(const D3D12_RESOURCE_DESC& desc, ConsoleTiles& out) {
         out.slice_stride[m] = per_slice;
     }
     return true;
+}
+
+// One 64 KiB page of a single-slice 2D texture in a 64 KiB console layout (modes 9 and 10), detiled on its own (tiles
+// are independent and row-major in a mip, checked against whole-mip detiling for every element size): the texel
+// rectangles it holds, in elements, as one tile of a standard mip or every mip of the tail. `tail` says which; for a
+// standard tile, `mip`, `tile_x` and `tile_y` place it. Rectangles point into `storage` (row pitch block_w * element).
+// docs/sparse_gpu_va.md section 6.
+bool detile_page(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t page, const std::uint8_t* bytes,
+                 std::vector<PageRect>& rects, std::vector<std::uint8_t>& storage, bool& tail, std::uint32_t& mip,
+                 std::uint32_t& tile_x, std::uint32_t& tile_y) {
+    rects.clear();
+    if ((swizzle != 9 && swizzle != 10) || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1)
+        return false;
+    ConsoleLayout layout;
+    if (!console_layout(desc, swizzle, layout) || layout.tile_bytes != 65536) return false;
+    const std::uint64_t at = std::uint64_t(page) * layout.tile_bytes;
+    const std::size_t eb = layout.element_bytes;
+    bootytrap::gfx10::TiledSurface2D surface;
+    if (!bootytrap::gfx10::TiledSurface2D::make(layout.mode, eb, layout.block_w, layout.block_h, surface) ||
+        surface.tiled_size() != layout.tile_bytes)
+        return false;
+    storage.assign(std::size_t(layout.block_w) * layout.block_h * eb, 0);
+    const std::uint32_t pitch = std::uint32_t(layout.block_w * eb);
+    if (!surface.detile(std::as_bytes(std::span(bytes, layout.tile_bytes)), std::as_writable_bytes(std::span(storage)), pitch))
+        return false;
+    const bool has_tail = std::any_of(layout.mips.begin(), layout.mips.end(), [](const ConsoleMip& m) { return m.in_tail; });
+    if (has_tail && at == 0) {
+        tail = true;
+        for (std::uint32_t m = 0; m < layout.mips.size(); ++m) {
+            const ConsoleMip& c = layout.mips[m];
+            if (!c.in_tail) continue;
+            rects.push_back({m, 0, 0, c.blocks_w, c.blocks_h, (std::size_t(c.tile_y) * layout.block_w + c.tile_x) * eb, pitch});
+        }
+        return true;
+    }
+    tail = false;
+    for (std::uint32_t m = 0; m < layout.mips.size(); ++m) {
+        const ConsoleMip& c = layout.mips[m];
+        if (c.in_tail) continue;
+        const std::uint32_t tiles_x = (c.blocks_w + layout.block_w - 1) / layout.block_w;
+        const std::uint32_t tiles_y = (c.blocks_h + layout.block_h - 1) / layout.block_h;
+        const std::uint64_t bytes_in_mip = std::uint64_t(tiles_x) * tiles_y * layout.tile_bytes;
+        if (at < c.offset || at >= c.offset + bytes_in_mip) continue;
+        const std::uint32_t local = std::uint32_t((at - c.offset) / layout.tile_bytes);
+        mip = m;
+        tile_x = local % tiles_x;
+        tile_y = local / tiles_x;
+        const std::uint32_t x0 = tile_x * layout.block_w, y0 = tile_y * layout.block_h;
+        rects.push_back({m, x0, y0, std::min(layout.block_w, c.blocks_w - x0), std::min(layout.block_h, c.blocks_h - y0), 0, pitch});
+        return true;
+    }
+    return false;  // past the texture's tiles
 }
 
 // The bytes a texture with this layout word takes in title memory: the console layout's size, or 0 when it has none.
