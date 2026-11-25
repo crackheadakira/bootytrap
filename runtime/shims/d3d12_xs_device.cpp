@@ -41,6 +41,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <unordered_set>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -1195,6 +1196,7 @@ struct Probe {
     // pointer is in (a draw or dispatch raises that table's count to what the bound pipeline reads, table_reach).
     struct Bound {
         std::uint64_t params = 0;  // bit per root parameter with a table bound
+        std::uint64_t set = 0;     // DEBUG: bit per root parameter set by any slot (table, constants, root view)
         std::array<std::uint32_t, 64> table{};
         std::array<std::uint32_t, 64> sgpr{};
     };
@@ -1235,9 +1237,34 @@ std::uint32_t table_count(ID3D12RootSignature* root, UINT parameter) {
 // offsets (the index's table_extents), for a shader reading past kMinTableDescriptors. Raised only: draws this list
 // does not see (forwarded slots) may read the same table, so the fallback stays the floor.
 void table_reach(Probe* self, const Probe::Bound& bound) {
-    if (!bound.params || !self->pipeline) return;
+    if (!self->pipeline) return;
     std::array<std::int32_t, 32> extents{};
     if (!d3d12::pipeline_table_extents(self->pipeline, extents)) return;
+    {   // DEBUG: a table the pipeline reads through a user SGPR no bound table fills (sp72: s6 never written, the
+        // shader indexed a table at address 0 and the GPU faulted). Once per pipeline.
+        const bool compute = &bound == &self->compute_bound;
+        const unsigned base = compute ? 4 : 8;
+        for (unsigned r = base; r < extents.size(); ++r) {
+            if (!extents[r]) continue;
+            bool filled = false;
+            for (std::uint64_t m = bound.params; m && !filled; m &= m - 1)
+                filled = bound.sgpr[std::countr_zero(m)] == r;
+            if (filled) continue;
+            static std::mutex mutex;
+            static std::unordered_set<void*> told;
+            {
+                std::lock_guard lock(mutex);
+                if (told.size() > 64 || !told.insert(self->pipeline).second) break;
+            }
+            BT_WARN("console list", "%s pipeline %p (%s) reads a table through s%u (%d bytes), which no bound table "
+                    "fills; parameters set 0x%llx; root signature %s\n", compute ? "compute" : "graphics",
+                    self->pipeline, bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline)).c_str(), r, extents[r],
+                    (unsigned long long)bound.set,
+                    d3d12::root_signature_summary(compute ? self->compute_root : self->graphics_root, compute).c_str());
+            break;
+        }
+    }
+    if (!bound.params) return;
     for (std::uint64_t m = bound.params; m; m &= m - 1) {
         const unsigned p = unsigned(std::countr_zero(m));
         const std::uint32_t sgpr = bound.sgpr[p];
@@ -1253,6 +1280,7 @@ void bind_table(Probe* self, Probe::Bound& bound, ID3D12RootSignature* root, UIN
     self->tables.push_back({va, table_count(root, parameter)});
     if (parameter >= 64) return;
     bound.params |= std::uint64_t(1) << parameter;
+    bound.set |= std::uint64_t(1) << parameter;
     bound.table[parameter] = std::uint32_t(self->tables.size() - 1);
     bound.sgpr[parameter] = d3d12::root_table_user_sgpr(root, parameter, compute);
 }
@@ -2373,6 +2401,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->labels.clear();
         self->tables.clear();
         self->compute_bound.params = self->graphics_bound.params = 0;
+        self->compute_bound.set = self->graphics_bound.set = 0;
         for (const auto& b : self->upload_blocks) d3d12::release_title_upload_block(b.base, b.size);
         self->upload_blocks.clear();
         self->upload_used = 0;
@@ -2407,7 +2436,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->Dispatch(UINT(a1), UINT(a2), UINT(a3));
         break;
     case 33:
-        if (self->compute_root != reinterpret_cast<ID3D12RootSignature*>(a1)) self->compute_bound.params = 0;
+        if (self->compute_root != reinterpret_cast<ID3D12RootSignature*>(a1))
+            self->compute_bound.params = self->compute_bound.set = 0;
         self->compute_root = reinterpret_cast<ID3D12RootSignature*>(a1);
         l->SetComputeRootSignature(self->compute_root);
         break;
@@ -2415,17 +2445,28 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         bind_table(self, self->compute_bound, self->compute_root, UINT(a1), std::uint32_t(a2), true);
         l->SetComputeRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2 & 0xffffffffull});
         break;
-    case 37: l->SetComputeRoot32BitConstant(UINT(a1), UINT(a2), UINT(a3)); break;
-    case 39: l->SetComputeRoot32BitConstants(UINT(a1), UINT(a2), reinterpret_cast<const void*>(a3), UINT(a4)); break;
+    case 37:
+        self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
+        l->SetComputeRoot32BitConstant(UINT(a1), UINT(a2), UINT(a3));
+        break;
+    case 39:
+        self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
+        l->SetComputeRoot32BitConstants(UINT(a1), UINT(a2), reinterpret_cast<const void*>(a3), UINT(a4));
+        break;
     case 41:
+        self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
         d3d12::sync_title_mirror(a2, 64 * 1024);
         l->SetComputeRootConstantBufferView(UINT(a1), a2);
         break;
     case 43:
+        self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
         d3d12::sync_title_mirror(a2, 64 * 1024);
         l->SetComputeRootShaderResourceView(UINT(a1), a2);
         break;
-    case 45: l->SetComputeRootUnorderedAccessView(UINT(a1), a2); break;
+    case 45:
+        self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
+        l->SetComputeRootUnorderedAccessView(UINT(a1), a2);
+        break;
     case 20: {
         auto topology = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(a1);
         if (a1 > D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ && a1 < D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) {
@@ -2456,7 +2497,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         break;
     }
     case 34:
-        if (self->graphics_root != reinterpret_cast<ID3D12RootSignature*>(a1)) self->graphics_bound.params = 0;
+        if (self->graphics_root != reinterpret_cast<ID3D12RootSignature*>(a1))
+            self->graphics_bound.params = self->graphics_bound.set = 0;
         self->graphics_root = reinterpret_cast<ID3D12RootSignature*>(a1);
         l->SetGraphicsRootSignature(self->graphics_root);
         break;
@@ -5802,6 +5844,15 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         }
         const HRESULT hr = reinterpret_cast<CreateFn>(self->real_vtable[kPcCreatePipelineState])(
             self->real, reinterpret_cast<const void*>(a1), reinterpret_cast<const IID*>(a2), reinterpret_cast<void**>(a3));
+        if (SUCCEEDED(hr) && a1 && a3 && *reinterpret_cast<void**>(a3)) {
+            // Its input layout, for RECTLIST draws with it (draw_rects), as slots 57/55 keep theirs.
+            std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+            std::vector<std::string> names;
+            if (d3d12::stream_input_layout(*reinterpret_cast<const D3D12_PIPELINE_STATE_STREAM_DESC*>(a1), elements,
+                                           names) && !elements.empty())
+                save_pipeline(*reinterpret_cast<void**>(a3), D3D12_GRAPHICS_PIPELINE_STATE_DESC{}, elements, names,
+                              "slot 86 stream");
+        }
         if (FAILED(hr)) {
             std::lock_guard lock(refused_mutex);
             refused.emplace(key, hr);
