@@ -5134,6 +5134,17 @@ private:
         if (const auto it = format_variants_.find(key); it != format_variants_.end()) return it->second;
         const VkPipeline pipeline = build_formats(colors, depth, aspects);
         if (!pipeline) log_once("a console pipeline could not be built for the bound formats; colour 0", int(colors.empty() ? 0 : colors[0]));
+        // DEBUG: what an A8 target is drawn with (sp23: Scaleform's gradient mask stayed zero, the legal text with it).
+        for (std::size_t i = 0; i < colors.size() && i < recipe_.blends.size(); ++i) {
+            if (colors[i] != VK_FORMAT_A8_UNORM_KHR) continue;
+            static std::atomic<int> said{0};
+            const auto& b = recipe_.blends[i];
+            if (said.fetch_add(1, std::memory_order_relaxed) < 24)
+                BT_INFO("d3d12", "A8 target %zu: pipeline %s, write mask 0x%x, blend %u (colour %d %d op %d, alpha %d %d op "
+                        "%d)\n", i, pipeline ? "built" : "FAILED", unsigned(b.colorWriteMask), unsigned(b.blendEnable),
+                        int(b.srcColorBlendFactor), int(b.dstColorBlendFactor), int(b.colorBlendOp),
+                        int(b.srcAlphaBlendFactor), int(b.dstAlphaBlendFactor), int(b.alphaBlendOp));
+        }
         format_variants_.emplace(std::move(key), pipeline);
         return pipeline;
     }
@@ -11055,6 +11066,8 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         vkGetPhysicalDeviceFormatProperties(info.physical, VK_FORMAT_A8_UNORM_KHR, &a8);
         a_unorm_attachments = (a8.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
     }
+    BT_INFO("d3d12", "A8_UNORM render targets: %s\n", a_unorm_attachments.load() ? "A8_UNORM_KHR views"
+                                                                                   : "refused (no maintenance5 / A8 attachments)");
     owned.destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(owned.device, "vkDestroyDevice"));
     info.command_queues.resize(command_queue_count);
     const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(vkGetDeviceProcAddr(owned.device, "vkGetDeviceQueue"));
