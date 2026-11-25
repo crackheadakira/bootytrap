@@ -1439,7 +1439,7 @@ def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
             shutil.rmtree(extracted)
         py("fspx_rpf_extract.py", archive, "--out", extracted)
         inputs.append(extracted)
-    py("fspx_unpack.py", *inputs, "--out", unpacked, "--disasm")
+    py("fspx_unpack.py", *inputs, "--out", unpacked, "--disasm", "--jobs", jobs)
     extra = (["--wave64-emulate"] if emulate else []) + list(fallbacks)
     if archive and jobs > 1:   # thousands of programs with the archive's; the DLL's 29 take seconds on one
         drop(os.path.join(spirv, SHARD_PLAN))   # parts of the run before name modules that were just removed
