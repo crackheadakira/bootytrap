@@ -39,6 +39,7 @@
 #include "base_reservation.h"
 #include "code_hooks.h"
 #include "file_watch.h"
+#include "game_patches.h"
 #include "mods.h"
 #include "pe_loader.h"
 #include "../shims/d3d12_trace.h"
@@ -816,6 +817,7 @@ int wmain(int argc, wchar_t** argv) {
                              r.error);
         }
         bootytrap::file_watch::install(main_module.base);
+        bootytrap::game_patches::install(main_module.base);
         if (run) rt::process::set_command_line(image.filename().wstring(), game_args);
         std::exception_ptr init_failure;
         if (init || run) {
