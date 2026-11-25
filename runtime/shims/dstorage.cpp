@@ -1100,6 +1100,9 @@ private:
         const DSTORAGE_REQUEST& r = e.request;
         const uint64_t o = r.Options.AsUINT64;
         bootytrap::stats::dstorage_requests.hit();
+        std::int64_t unset = 0;
+        bootytrap::stats::dstorage_first_ns.compare_exchange_strong(unset, bootytrap::stats::now_ns(),
+                                                                    std::memory_order_relaxed);
         if (e.file) bootytrap::stats::note_file_read(e.file->path().c_str());
         bootytrap::stats::dstorage_bytes.hit(r.DestinationSize);
         if (bootytrap::dstorage_trace::on()) {

@@ -3279,10 +3279,15 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             }
         } else if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
             if (!vk.bind_pipeline || !vk.push_constants || !vk.dispatch || !vk.compute_pipeline)
-                return ReplayResult::unsupported;
+                return unsupported_because("dispatch: the device lacks a dispatch entry point");
             const ComputePipeline* pipeline = vk.compute_pipeline(dispatch->pipeline);
-            if (!pipeline || !pipeline->pipeline) return ReplayResult::unresolved_resource;
-            if (pipeline->bindless_set && !vk.bind_descriptor_sets) return ReplayResult::unsupported;
+            if (!pipeline || !pipeline->pipeline) {
+                unresolved_what() = pipeline ? "dispatch with a compute pipeline that was never built"
+                                             : "dispatch with an unknown compute pipeline";
+                return ReplayResult::unresolved_resource;
+            }
+            if (pipeline->bindless_set && !vk.bind_descriptor_sets)
+                return unsupported_because("dispatch: a bindless pipeline without vkCmdBindDescriptorSets");
             p.pipeline = *pipeline;
         } else if (const auto* draw = std::get_if<Draw>(&command)) {
             if (out.draw_count == out.draws.size()) out.draws.emplace_back();

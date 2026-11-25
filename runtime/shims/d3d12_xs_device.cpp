@@ -2580,6 +2580,17 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
                                         reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
     bootytrap::stats::present_x.hit();
     bootytrap::stats::present_x_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    {  // DEBUG: the boot timeline at the first presents (and every 1000th), seconds since the process started
+        namespace st = bootytrap::stats;
+        const std::uint64_t n = st::present_x.count.load(std::memory_order_relaxed);
+        if (n <= 3 || n % 1000 == 0) {
+            const auto at = [](std::int64_t ns) { return ns ? double(ns - st::process_start_ns) / 1e9 : -1.0; };
+            BT_INFO("timeline", "present %llu at %.1f s; DirectStorage %llu requests, the first at %.1f s, the last at "
+                    "%.1f s\n", (unsigned long long)n, at(st::now_ns()),
+                    (unsigned long long)st::dstorage_requests.count.load(), at(st::dstorage_first_ns.load()),
+                    at(st::dstorage_requests.last_ns.load()));
+        }
+    }
     bootytrap::stats::present_x_last_hr.store(static_cast<std::uint32_t>(hr), std::memory_order_relaxed);
     // A refused frame still shows something (and the debug overlay with it): a blank present.
     if (FAILED(hr)) presentation->PresentX(0, nullptr, reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
@@ -4484,9 +4495,16 @@ void refresh_title_textures() {
             std::size_t streamed = 0, view_mip_above0 = 0;
             std::set<std::uint64_t> view_vas;
             std::uint64_t view_bytes = 0, view_used = 0;
+            std::uint64_t streamed_bytes = 0, streamed_in_view = 0, streamed_mapped = 0;
             for (const TitleTexture& t : g_title_textures) {
                 if (t.origin == 133) {
                     ++streamed;
+                    streamed_bytes += t.size;
+                    // In slot 31's view: the 64 KiB pages mapped now (the console's tiles cost only where mapped).
+                    if (!t.gpu_pages.empty()) {
+                        streamed_in_view += t.size;
+                        for (const GpuBacking& page : t.gpu_pages) streamed_mapped += page.first ? 0x10000 : 0;
+                    }
                     continue;
                 }
                 view_vas.insert(t.va);
@@ -4503,6 +4521,9 @@ void refresh_title_textures() {
                 view_bytes += t.size;
                 view_used += per * used;
             }
+            BT_INFO("d3d12_xs", "streamed textures (slot 133): %llu MiB allocated; %llu MiB of them in slot 31's view, of "
+                    "which %llu MiB mapped now\n", (unsigned long long)(streamed_bytes >> 20),
+                    (unsigned long long)(streamed_in_view >> 20), (unsigned long long)(streamed_mapped >> 20));
             BT_INFO("d3d12_xs", "title textures live: %zu streamed (slot 133), %zu from views (slot 70) at %zu addresses, "
                     "%zu viewed from a mip > 0, %llu MiB of which their views use %llu MiB; %zu waiting to be freed\n",
                     streamed, g_title_textures.size() - streamed, view_vas.size(), view_mip_above0,
