@@ -3156,7 +3156,9 @@ public:
         return S_OK;
     }
 
-    HRESULT create_sparse_image() {
+    // A sparse image with the D3D12 tiling `tiling` (any format with a standard tile shape, mips, the packed tail):
+    // made only when the driver's tiling is the same (its tile shape, and its mip tail = the packed tail).
+    HRESULT create_sparse_image(const bootytrap::ResourceTiling& tiling) {
         auto& vk = device_.context->vk;
         const auto format = device_.texture_format(desc_);
         TextureCreateInfo create(desc_, format, false);
@@ -3181,17 +3183,30 @@ public:
         if (count != 1) return E_NOTIMPL;  // exactly one color aspect, with no separately bound metadata
         VkSparseImageMemoryRequirements image_requirements{};
         vk.vkGetImageSparseMemoryRequirements(device_.info.device, sparse->image, &count, &image_requirements);
-        constexpr auto shape = bootytrap::element_tile_shape(false, 4);
+        const auto shape = tiling.shape;
         const auto& properties = image_requirements.formatProperties;
         const auto granularity = properties.imageGranularity;
+        const bool tail = tiling.packed_mips != 0;
         if (properties.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || granularity.width != shape.width ||
-            granularity.height != shape.height || granularity.depth != 1 ||
-            !image_requirements.imageMipTailFirstLod || image_requirements.imageMipTailSize)
+            granularity.height != shape.height || granularity.depth != 1)
             return E_NOTIMPL;
+        if (tail ? image_requirements.imageMipTailFirstLod != tiling.standard_mips ||
+                       image_requirements.imageMipTailSize != VkDeviceSize(tiling.packed_tiles) * bootytrap::tile_size_in_bytes
+                 : image_requirements.imageMipTailFirstLod < create.info.mipLevels && image_requirements.imageMipTailSize) {
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 8)
+                BT_INFO("d3d12", "sparse image %llux%u format %d mips %u: the driver's mip tail (from mip %u, %llu bytes) is "
+                        "not the packed tail (from mip %u, %u tiles); a full image instead\n",
+                        (unsigned long long)desc_.Width, desc_.Height, int(desc_.Format), unsigned(create.info.mipLevels),
+                        image_requirements.imageMipTailFirstLod, (unsigned long long)image_requirements.imageMipTailSize,
+                        tiling.standard_mips, tiling.packed_tiles);
+            return E_NOTIMPL;
+        }
 
         sparse->image_extent = {create.info.extent.width, create.info.extent.height};
-        sparse->tile_count = (1 + (sparse->image_extent.width - 1) / shape.width) *
-                             std::uint64_t(1 + (sparse->image_extent.height - 1) / shape.height);
+        sparse->tile_count = tiling.total_tiles;
+        sparse->tiling = tiling;
+        sparse->tail_offset = image_requirements.imageMipTailOffset;
         sparse->memory_types = requirements.memoryTypeBits;
         image_ = sparse->image;
         sparse_image_ = true;
@@ -3203,6 +3218,8 @@ public:
         binding_.aspects = aspects_;
         binding_.width = sparse->image_extent.width;
         binding_.height = sparse->image_extent.height;
+        binding_.mip_levels = create.info.mipLevels;
+        binding_.array_layers = 1;
         // An unbound tile reads as zero. Keep the layout stable once the image can share memory with an alias.
         binding_.not_zeroed = true;
         binding_.simultaneous_access = true;
@@ -10142,14 +10159,15 @@ private:
                 return d3d12_trace::result(method, hr);
             }
             resource = sparse;
-        } else if (state_.sparse_image_tiles && backing.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-                   backing.Format == DXGI_FORMAT_R8G8B8A8_UNORM && backing.Width && backing.Width <= UINT32_MAX &&
-                   backing.Height && backing.DepthOrArraySize == 1 && backing.MipLevels == 1 &&
-                   backing.SampleDesc.Count == 1 && !backing.SampleDesc.Quality &&
-                   backing.Flags == D3D12_RESOURCE_FLAG_NONE && !clear && !castable_count) {
+        } else if (bootytrap::ResourceTiling tiling;
+                   state_.sparse_image_tiles && backing.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                   backing.Width && backing.Width <= UINT32_MAX && backing.Height && backing.DepthOrArraySize == 1 &&
+                   backing.MipLevels && backing.SampleDesc.Count == 1 && !backing.SampleDesc.Quality &&
+                   backing.Flags == D3D12_RESOURCE_FLAG_NONE && !clear && !castable_count &&
+                   resource_tiling(backing, tiling)) {
             auto* sparse = new Resource(state_, backing, heap, D3D12_HEAP_FLAG_NONE);
             sparse->attach_device(identity());
-            hr = sparse->create_sparse_image();
+            hr = sparse->create_sparse_image(tiling);
             if (SUCCEEDED(hr)) resource = sparse;
             else {
                 sparse->Release();
