@@ -10652,6 +10652,55 @@ std::uint32_t root_table_descriptors(ID3D12RootSignature* signature, unsigned pa
     return p.type == rt::rootsig::ParamType::Table ? p.table_descriptors : 0;
 }
 
+namespace {
+std::mutex g_upload_mutex;
+std::uint8_t* g_upload_base = nullptr;
+std::size_t g_upload_next = 0;
+std::multimap<std::size_t, std::uint8_t*> g_upload_free;  // returned blocks by size
+constexpr std::size_t kUploadRegion = std::size_t(256) << 20;
+}  // namespace
+
+void* title_upload_block(std::size_t bytes) {
+    bytes = (bytes + 0xffff) & ~std::size_t(0xffff);
+    std::lock_guard lock(g_upload_mutex);
+    if (const auto it = g_upload_free.lower_bound(bytes); it != g_upload_free.end()) {
+        std::uint8_t* p = it->second;
+        const std::size_t have = it->first;
+        g_upload_free.erase(it);
+        if (have > bytes) g_upload_free.emplace(have - bytes, p + bytes);
+        return p;
+    }
+    if (!g_upload_base) {
+        DeviceState* state = g_arena_state;
+        if (!state || !state->window.size) return nullptr;
+        // The window's top: the title maps nothing that high (its reservations end near 62 GiB of the 72 GiB).
+        const std::uint64_t floor = std::max<std::uint64_t>(state->window.arena_bound, 0x100000000ull);
+        for (std::uint64_t at = (state->window.size - kUploadRegion) & ~0xffffull; at >= floor; at -= kUploadRegion) {
+            if (void* p = VirtualAlloc(reinterpret_cast<void*>(at), kUploadRegion, MEM_RESERVE | MEM_COMMIT,
+                                       PAGE_READWRITE)) {
+                g_upload_base = static_cast<std::uint8_t*>(p);
+                BT_INFO("d3d12", "console list upload memory: %zu MiB at %p\n", kUploadRegion >> 20, p);
+                break;
+            }
+        }
+        if (!g_upload_base) {
+            BT_WARN("d3d12", "console list upload memory: no free range in the GPU window\n");
+            return nullptr;
+        }
+    }
+    if (g_upload_next + bytes > kUploadRegion) return nullptr;
+    std::uint8_t* p = g_upload_base + g_upload_next;
+    g_upload_next += bytes;
+    return p;
+}
+
+void release_title_upload_block(void* block, std::size_t bytes) {
+    if (!block) return;
+    bytes = (bytes + 0xffff) & ~std::size_t(0xffff);
+    std::lock_guard lock(g_upload_mutex);
+    g_upload_free.emplace(bytes, static_cast<std::uint8_t*>(block));
+}
+
 std::uint32_t root_table_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute) {
     const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
     if (!layout || parameter >= layout->parameters.size()) return ~0u;

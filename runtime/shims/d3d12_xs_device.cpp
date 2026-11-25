@@ -1199,6 +1199,14 @@ struct Probe {
         std::array<std::uint32_t, 64> sgpr{};
     };
     Bound compute_bound, graphics_bound;
+    // Slot 148's upload memory: blocks from d3d12::title_upload_block, bump-allocated, given back at Reset (the
+    // window copies what a submission references at its submit, so the bytes are no longer needed by then).
+    struct UploadBlock {
+        std::uint8_t* base;
+        std::size_t size;
+    };
+    std::vector<UploadBlock> upload_blocks;
+    std::size_t upload_used = 0;  // in the last block
     ID3D12RootSignature* graphics_root = nullptr;  // the last slot 34
     ID3D12RootSignature* compute_root = nullptr;   // the last slot 33
     bool rect = false;                 // topology 0x11 (RECTLIST) is set
@@ -2365,6 +2373,9 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->labels.clear();
         self->tables.clear();
         self->compute_bound.params = self->graphics_bound.params = 0;
+        for (const auto& b : self->upload_blocks) d3d12::release_title_upload_block(b.base, b.size);
+        self->upload_blocks.clear();
+        self->upload_used = 0;
         self->graphics_root = self->compute_root = nullptr;
         self->rect = false;
         self->pipeline = nullptr;
@@ -2471,6 +2482,22 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         if (UINT(a1) == 0 && a2 && a3) self->vb0 = *reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3);
         l->IASetVertexBuffers(UINT(a1), UINT(a2), reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3));
         break;
+    case 148: {
+        // (bytes, alignment) -> CPU memory the GPU reads at the same address: the BVH builder's upload buffer
+        // (docs/d3d12_command_objects.md 3.3a), passed on as a root SRV address (slot 43). It throws E_FAIL on null.
+        const std::size_t bytes = std::size_t(a1);
+        const std::size_t align = a2 && !(a2 & (a2 - 1)) ? std::size_t(a2) : 16;
+        std::size_t at = self->upload_blocks.empty() ? 0 : (self->upload_used + align - 1) & ~(align - 1);
+        if (self->upload_blocks.empty() || at + bytes > self->upload_blocks.back().size) {
+            const std::size_t size = std::max<std::size_t>(bytes + align, std::size_t(1) << 20);
+            auto* block = static_cast<std::uint8_t*>(d3d12::title_upload_block(size));
+            if (!block) return 0;
+            self->upload_blocks.push_back({block, (size + 0xffff) & ~std::size_t(0xffff)});
+            at = 0;
+        }
+        self->upload_used = at + bytes;
+        return reinterpret_cast<std::uint64_t>(self->upload_blocks.back().base + at);
+    }
     case 71: self->labels.push_back({a1, a2, 4}); break;  // (address, value): a 32-bit label
     case 72: self->labels.push_back({a1, 0, 0}); break;   // (address in a timestamp array, ...)
     case 74: self->labels.push_back({a1, a3, 8}); break;  // (address, 7, value, 1): end-of-pipe label
