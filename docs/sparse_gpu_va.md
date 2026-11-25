@@ -199,6 +199,22 @@ flushes). Mirrors above the arena are window ranges too (`create_mirror_buffer`)
 referenced pages copied from the title's memory at each reference, as `sync_title_mirror` did, and unbound when the
 buffer goes. Next: the arena's copies of CPU-written title pages.
 
+Title textures are the rest (sp52: streamed textures 4,181 MiB allocated, 647 MiB of their pages mapped; view
+textures 1,139 MiB, 350 MiB of mips viewed). RADV's sparse 2D images use the standard block shapes, the console's
+64 KiB tiles (64x64 blocks for BC7, 128x64 for BC1, 128x128 for RGBA8), and its mip tail is one 64 KiB tile from the
+same mip as the console's packed tail (AMD's rule on both), so a console page of a 64 KiB-swizzled texture is exactly
+one sparse tile or the tail. Built (`create_sparse_title_texture`, `sync_sparse_texture`):
+
+- Reserved 2D textures are sparse images in any tileable format, with mips and the packed tail (`create_sparse_image`
+  checks the driver's tiling against the D3D12 one; `bind_tiles` binds standard tiles by mip and the tail opaquely).
+- A slot 133 or slot 70 texture in a 64 KiB layout whose pages are not CPU-mapped is made such a reserved resource
+  (`BOOTYTRAP_SPARSE_TEXTURES=0`: as before).
+- Page by page as slot 31 maps, moves or DirectStorage writes it: the page is detiled on its own
+  (`rt::xg::detile_page`; tiles are independent, checked against whole-mip detiling), its tile bound to a device-local
+  tile pool (`title_tiles`, on the staging queue so the following WriteToSubresource is ordered after the bind) and
+  filled; an unmapped page's tile is unbound and returns to the pool after a quarantine.
+- Not sparse: 4 KiB-swizzled textures (path B: a page holds pieces of several mips), arrays, volumes, CPU-mapped ones.
+
 ## Migration
 
 Each step keeps the arena for whatever has not moved, so the game runs after every step.
