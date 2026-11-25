@@ -4755,7 +4755,10 @@ HRESULT create_sparse_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DES
     desc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
     desc.Alignment = 0;
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    return real->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, riid, out);
+    const HRESULT hr = real->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, riid, out);
+    // Its console address, as slot 133's handler records it for the committed textures it makes.
+    if (SUCCEEDED(hr) && out && *out) d3d12::set_resource_title_va(static_cast<ID3D12Resource*>(*out), va);
+    return hr;
 }
 
 // Attached to a streamed texture as private data: released when the texture is destroyed, which is when the title
