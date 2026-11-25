@@ -2779,7 +2779,11 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             ULONGLONG before = last.load();
             if (now - before >= 5000 && last.compare_exchange_strong(before, now)) bootytrap::memory_report::report();
         }
-        {  // DEBUG: residency every 10 s (docs/sparse_gpu_va.md section 6)
+        static const bool residency = [] {  // DEBUG: BOOTYTRAP_RESIDENCY_REPORT=1, every 10 s (sparse_gpu_va.md 6)
+            const char* v = std::getenv("BOOTYTRAP_RESIDENCY_REPORT");
+            return v && *v && *v != '0';
+        }();
+        if (residency) {
             static std::atomic<ULONGLONG> last{0};
             const ULONGLONG now = GetTickCount64();
             ULONGLONG before = last.load();
