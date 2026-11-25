@@ -3942,6 +3942,9 @@ struct TitleTexture {
     // The swizzle mode of the title's layout word (0x100 | mode): its bytes are in the console's tiled layout
     // (rt::xg::tiled_subresource) and are detiled on upload. 0: linear rows.
     std::uint32_t swizzle = 0;
+    // Times it was filled (the debug report lists the most refilled ones: a texture refilled while its pages change
+    // shows as flashing blocks).
+    mutable std::uint32_t uploads = 0;
     // Its pages are mapped only in queue slot 31's GPU view: their backing, read through XMem's section views, and
     // the slot 31 epoch it was taken at. Empty for a texture in CPU-mapped memory.
     std::vector<GpuBacking> gpu_pages;
@@ -4046,6 +4049,7 @@ unsigned subresource_count(const D3D12_RESOURCE_DESC& d) {
 }
 
 void upload_title_texture(const TitleTexture& t) {
+    ++t.uploads;
     std::vector<std::uint8_t> gathered;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(t.va);
     if (!t.gpu_pages.empty()) {
@@ -4059,17 +4063,22 @@ void upload_title_texture(const TitleTexture& t) {
             if (!rt::xg::tiled_subresource(t.desc, t.swizzle, sub, bytes, t.size, linear, row, slice))
                 break;
             t.resource->WriteToSubresource(sub, nullptr, linear.data(), row, slice);
-            static const bool dump = [] {  // BOOTYTRAP_TEXDUMP=1: the first 512x512 GPU-view textures, detiled
+            // BOOTYTRAP_TEXDUMP=1: the first 512x512 GPU-view textures, detiled. =2: the first 64 fills of any
+            // texture (mip 0), named with size, format, swizzle mode and fill count, to find a mis-tiled one.
+            static const char mode = [] {
                 const char* v = std::getenv("BOOTYTRAP_TEXDUMP");
-                return BT_DEBUG_ON && v && *v == '1';
+                return BT_DEBUG_ON && v ? *v : '0';
             }();
-            if (dump && sub == 0 && !t.gpu_pages.empty() && t.desc.Width == 512 && t.desc.Height == 512) {
+            const bool wanted = mode == '2' || (mode == '1' && !t.gpu_pages.empty() && t.desc.Width == 512 &&
+                                                t.desc.Height == 512);
+            if (wanted && sub == 0) {
                 static std::atomic<int> dumped{0};
                 const int n = dumped.fetch_add(1, std::memory_order_relaxed);
-                if (n < 24) {
-                    char path[160];
-                    std::snprintf(path, sizeof(path), "Z:\\home\\akira\\Games\\leonida-work\\runs\\texdump\\%02d_%llx_f%u_r%u.bin", n,
-                                  (unsigned long long)t.va, unsigned(t.desc.Format), row);
+                if (n < (mode == '2' ? 64 : 24)) {
+                    char path[200];
+                    std::snprintf(path, sizeof(path), "Z:\\home\\akira\\Games\\leonida-work\\runs\\texdump\\%02d_%llx_%llux%u_f%u_s%u_u%u_r%u.bin",
+                                  n, (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
+                                  unsigned(t.desc.Format), t.swizzle, t.uploads, row);
                     if (FILE* f = std::fopen(path, "wb")) {
                         std::fwrite(linear.data(), 1, linear.size(), f);
                         std::fclose(f);
@@ -4129,6 +4138,15 @@ void refresh_title_textures() {
         static ULONGLONG reported = now;
         if (now - reported >= 10000) {
             reported = now;
+            std::vector<const TitleTexture*> busy;
+            for (const TitleTexture& t : g_title_textures)
+                if (t.uploads > 2) busy.push_back(&t);
+            std::sort(busy.begin(), busy.end(), [](auto* a, auto* b) { return a->uploads > b->uploads; });
+            for (std::size_t i = 0; i < busy.size() && i < 5; ++i)
+                BT_DEBUG("refilled title textures", "0x%llx %llux%u format %u swizzle %u: %u fills%s\n",
+                         (unsigned long long)busy[i]->va, (unsigned long long)busy[i]->desc.Width, busy[i]->desc.Height,
+                         unsigned(busy[i]->desc.Format), busy[i]->swizzle, busy[i]->uploads,
+                         busy[i]->gpu_pages.empty() ? " (CPU pages)" : " (slot 31 pages)");
             std::map<std::string, std::pair<int, std::uint64_t>> groups;
             for (const TitleTexture& t : g_title_textures) {
                 if (t.ready) continue;
