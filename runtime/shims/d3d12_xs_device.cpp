@@ -2779,6 +2779,12 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             ULONGLONG before = last.load();
             if (now - before >= 5000 && last.compare_exchange_strong(before, now)) bootytrap::memory_report::report();
         }
+        {  // DEBUG: residency every 10 s (docs/sparse_gpu_va.md section 6)
+            static std::atomic<ULONGLONG> last{0};
+            const ULONGLONG now = GetTickCount64();
+            ULONGLONG before = last.load();
+            if (now - before >= 10000 && last.compare_exchange_strong(before, now)) d3d12::residency_report();
+        }
         return hr_to_u64(presented);
     } else if constexpr (K == ChildKind::fence && Slot == 12) {
         note_child_slot<K>(Slot);
@@ -4716,6 +4722,26 @@ void register_gpu_texture(std::uint64_t va, ID3D12Resource* resource) {
         watch->Release();
     }
 }
+
+}  // namespace (reopened below)
+
+void title_texture_ranges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) {
+    out.clear();
+    {
+        std::lock_guard lock(g_title_textures_mutex);
+        for (const TitleTexture& t : g_title_textures) out.push_back({t.va, t.size});
+    }
+    std::lock_guard lock(g_gpu_textures_mutex);
+    for (const auto& [va, resource] : g_gpu_textures) {
+        D3D12_RESOURCE_DESC desc = resource->GetDesc();
+        desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        std::uint64_t offset = 0, size = 0;
+        std::uint32_t row = 0, slice = 0;
+        if (rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) out.push_back({va, size});
+    }
+}
+
+namespace {
 
 ID3D12Resource* gpu_texture_at(std::uint64_t va, const D3D12_RESOURCE_DESC& desc) {
     std::lock_guard lock(g_gpu_textures_mutex);

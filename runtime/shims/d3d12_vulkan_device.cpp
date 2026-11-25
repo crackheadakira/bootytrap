@@ -58,6 +58,7 @@
 #include <condition_variable>
 #include <deque>
 #include <set>
+#include <unordered_set>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -92,8 +93,19 @@ void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint
 bool sync_title_arena(std::uint64_t va, std::uint64_t size);
 void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_t size);
 
+// DEBUG: the 64 KiB pages submissions read as memory (buffer bindings and descriptors), for the residency report.
+std::mutex g_referenced_mutex;
+std::unordered_set<std::uint64_t> g_referenced_pages;
+
+void note_referenced(std::uint64_t va, std::uint64_t size) {
+    constexpr std::uint64_t kPage = 0x10000;
+    std::lock_guard lock(g_referenced_mutex);
+    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage) g_referenced_pages.insert(page);
+}
+
 void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
     if (!va || !size) return;
+    note_referenced(va, size);
     {
         std::shared_lock lock(g_mirrors_mutex);
         for (const TitleMirror& m : g_mirrors) {
@@ -981,6 +993,8 @@ struct DeviceState {
         VkBuffer arena_own_buffer = VK_NULL_HANDLE;  // the arena's own buffer, replaced by buffers[0]
         std::map<std::pair<void*, std::uint64_t>, WindowSlice> slices;  // (section, slice index) -> its copy
         std::set<std::uint64_t> title_pages;  // pages below arena_bound bound to title memory, not the arena
+        std::mutex bound_mutex;               // DEBUG: every page bound to title memory, for the residency report
+        std::unordered_set<std::uint64_t> bound_pages;
         std::vector<rt::xmem::GpuPageEvent> events;
         std::uint64_t pages_bound = 0, pages_unbound = 0, pages_copied = 0, bind_calls = 0, failed = 0;
     } window;
@@ -1143,6 +1157,11 @@ struct DeviceState {
                 if (e.va < window.arena_bound) {
                     if (backing.first) window.title_pages.insert(e.va);
                     else window.title_pages.erase(e.va);
+                }
+                {
+                    std::lock_guard lock(window.bound_mutex);
+                    if (backing.first) window.bound_pages.insert(e.va);
+                    else window.bound_pages.erase(e.va);
                 }
                 if (!backing.first && e.va < window.arena_bound) {
                     std::lock_guard lock(arena.mutex);
@@ -2070,6 +2089,48 @@ std::string diag_describe_va(std::uint64_t va) {
     MEMORY_BASIC_INFORMATION mbi{};
     const bool title = VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT;
     return title ? "UNBACKED (title memory the GPU never sees)" : "UNBACKED (not even title memory)";
+}
+
+// DEBUG: how much of the window's bound title memory the GPU reads as memory, and how much only backs textures; and
+// how much of the mirrors is ever referenced (docs/sparse_gpu_va.md section 6). Lower bounds for "referenced": the
+// descriptor scan looks at 16 descriptors a table and 4 MiB a buffer.
+void residency_report() {
+    DeviceState* state = g_arena_state;
+    if (!state) return;
+    constexpr std::uint64_t kPage = 0x10000;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> textures;
+    rt::d3d12_xs::title_texture_ranges(textures);
+    std::unordered_set<std::uint64_t> texture_pages;
+    for (const auto& [va, size] : textures)
+        for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage) texture_pages.insert(page);
+    std::unordered_set<std::uint64_t> referenced;
+    {
+        std::lock_guard lock(g_referenced_mutex);
+        referenced = g_referenced_pages;
+    }
+    std::uint64_t bound = 0, texture_only = 0, buffer_only = 0, both = 0, neither = 0;
+    {
+        std::lock_guard lock(state->window.bound_mutex);
+        bound = state->window.bound_pages.size();
+        for (const std::uint64_t page : state->window.bound_pages) {
+            const bool t = texture_pages.count(page) != 0, r = referenced.count(page) != 0;
+            (t && r ? both : t ? texture_only : r ? buffer_only : neither) += 1;
+        }
+    }
+    std::uint64_t mirror_bytes = 0, mirror_referenced = 0;
+    {
+        std::shared_lock lock(g_mirrors_mutex);
+        for (const TitleMirror& m : g_mirrors) {
+            mirror_bytes += m.size;
+            for (std::uint64_t page = m.va & ~(kPage - 1); page < m.va + m.size; page += kPage)
+                mirror_referenced += referenced.count(page);
+        }
+    }
+    const auto mib = [](std::uint64_t pages) { return (unsigned long long)(pages * 64 / 1024); };
+    BT_INFO("residency", "window: %llu MiB bound to title memory: %llu MiB only under textures, %llu MiB read as "
+            "buffers, %llu MiB both, %llu MiB neither | mirrors: %llu MiB, %llu MiB referenced | %llu MiB referenced "
+            "in all, %zu texture ranges\n", mib(bound), mib(texture_only), mib(buffer_only), mib(both), mib(neither),
+            (unsigned long long)(mirror_bytes >> 20), mib(mirror_referenced), mib(referenced.size()), textures.size());
 }
 
 bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes) {

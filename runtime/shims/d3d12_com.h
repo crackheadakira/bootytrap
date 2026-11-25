@@ -381,6 +381,8 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
 
 // Copies [va, va + size) of a mirrored title-placed buffer from the title's pages into the memory the GPU reads.
 void sync_title_mirror(std::uint64_t va, std::uint64_t size);
+// DEBUG: logs how much of the window's bound title memory and of the mirrors submissions read (docs/sparse_gpu_va.md 6).
+void residency_report();
 // The buffers the first `count` descriptors of a table at arena offset `table` name, brought up to date from title
 // memory (sync_title_mirror).
 void sync_table_buffers(std::uint64_t table, unsigned count);

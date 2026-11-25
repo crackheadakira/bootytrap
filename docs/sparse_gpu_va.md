@@ -156,6 +156,39 @@ The arena's runtime blocks (`reserve_runtime_blocks`) hold the layer's buffers, 
 shader code (`arena_shader`). They move to a part of the window above anything the title reserves, backed by layer
 allocations bound on creation. `arena_allocate`'s free list becomes the window's allocator for that part.
 
+### 6. Residency: one GPU copy per page, only where the GPU reads it
+
+Measured 2026-11-25 (runs sp35-sp44, the memory report and the overlay's Memory section): once textures streamed, the
+layer needed more than the RX 6750 XT's 12 GiB, and VRAM exhaustion stalled the whole desktop. At the spinner, with the
+lazy arena (64 MiB chunks backed on use) and the texture lifetime fixes in place:
+
+| What | VRAM | What it duplicates |
+|---|---|---|
+| GPU window slices | 2.1 GiB | the title's sections in system memory: every page slot 31 or XMem maps for the GPU is copied in, texture-only pages included |
+| title mirrors | 0.86 GiB | title-placed buffers whose pages could not be imported, copied whole (one is 182 MiB) |
+| arena | 1.5 GiB | the layer's own blocks, and copies of CPU-written title pages below 4 GiB |
+| textures | 4.4-5.6 GiB | the title's render targets at 3840x2160 (its own working set), and the detiled copies of title textures (the one GPU copy those need) |
+
+The Series S device type (`BOOTYTRAP_DEVICE_TYPE=6`) does not change the title's render size: no shortcut there. The
+target is the Series X settings in 12 GiB of VRAM and 16 GiB of system memory.
+
+The rule: a title page has at most one GPU-resident copy, and only when the GPU reads it as memory. Texture pages reach
+the GPU only as the detiled images (they are detiled on the CPU from the section views).
+
+- **Bind on reference.** A map event (slot 31, XMem) only records where a page lives. A window page gets memory (and
+  its copy) when a submission reads it as memory: a buffer descriptor in a bound table (`sync_table_buffers`), a root
+  CBV/SRV, a vertex, index or indirect buffer. Pages that only back textures are never bound.
+- **Mirrors go.** Title-placed buffers are window ranges, backed where they are referenced.
+- **The arena keeps the layer's own blocks only**; its copies of CPU-written title pages move to the window too (step
+  6 below).
+- **Release.** Pages the title unmaps give their memory back; slice memory gets a page allocator instead of 64 MiB per
+  section slice.
+- **A check mode** binds every mapped page as now, so a missed reference (an unbound page reads zeros) shows as a
+  difference between the two.
+
+First a measurement: how much of the window's bound memory is texture-only, and how much of the mirrors is ever
+referenced (`BOOTYTRAP_RESIDENCY_REPORT`, the `residency:` log line).
+
 ## Migration
 
 Each step keeps the arena for whatever has not moved, so the game runs after every step.
