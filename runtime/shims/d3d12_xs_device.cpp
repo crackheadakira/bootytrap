@@ -4205,6 +4205,7 @@ struct TitleTexture {
     std::uint64_t gpu_epoch = 0;
     std::uint32_t origin = 0;   // DEBUG, uncommitted: the device slot that made it (70 or 133)
     bool owned = false;         // `resource` holds a reference of the layer's (slot 70's textures; slot 133's are the title's)
+    std::uint32_t view_mip = 0;  // DEBUG: the most detailed mip slot 70's view reads (mip streaming: the rest unused)
     ULONGLONG made_ms = 0;      // DEBUG, uncommitted: when
 };
 
@@ -4470,10 +4471,33 @@ void refresh_title_textures() {
         static ULONGLONG said = 0;
         if (now - said >= 5000) {
             said = now;
-            std::size_t streamed = 0;
-            for (const TitleTexture& t : g_title_textures) streamed += t.origin == 133;
-            BT_INFO("d3d12_xs", "title textures live: %zu streamed (slot 133), %zu from views (slot 70); %zu waiting "
-                    "to be freed\n", streamed, g_title_textures.size() - streamed, g_retired_textures.size());
+            std::size_t streamed = 0, view_mip_above0 = 0;
+            std::set<std::uint64_t> view_vas;
+            std::uint64_t view_bytes = 0, view_used = 0;
+            for (const TitleTexture& t : g_title_textures) {
+                if (t.origin == 133) {
+                    ++streamed;
+                    continue;
+                }
+                view_vas.insert(t.va);
+                view_mip_above0 += t.view_mip > 0;
+                // Mip chain bytes from mip 0 and from the view's first mip (BC: 4x4 blocks; close enough).
+                std::uint64_t all = 0, used = 0;
+                std::uint64_t w = t.desc.Width, h = t.desc.Height;
+                for (unsigned m = 0; m < std::max<unsigned>(t.desc.MipLevels, 1); ++m) {
+                    const std::uint64_t mip = std::max<std::uint64_t>(w >> m, 1) * std::max<std::uint64_t>(h >> m, 1);
+                    all += mip;
+                    if (m >= t.view_mip) used += mip;
+                }
+                const std::uint64_t per = all ? t.size / all : 0;
+                view_bytes += t.size;
+                view_used += per * used;
+            }
+            BT_INFO("d3d12_xs", "title textures live: %zu streamed (slot 133), %zu from views (slot 70) at %zu addresses, "
+                    "%zu viewed from a mip > 0, %llu MiB of which their views use %llu MiB; %zu waiting to be freed\n",
+                    streamed, g_title_textures.size() - streamed, view_vas.size(), view_mip_above0,
+                    (unsigned long long)(view_bytes >> 20), (unsigned long long)(view_used >> 20),
+                    g_retired_textures.size());
         }
     }
     std::vector<const TitleTexture*> unmapped;
@@ -4726,6 +4750,13 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
         TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
         t.origin = 70;
         t.owned = true;
+        switch (srv.ViewDimension) {
+        case D3D12_SRV_DIMENSION_TEXTURE2D: t.view_mip = srv.Texture2D.MostDetailedMip; break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: t.view_mip = srv.Texture2DArray.MostDetailedMip; break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE: t.view_mip = srv.TextureCube.MostDetailedMip; break;
+        case D3D12_SRV_DIMENSION_TEXTURE3D: t.view_mip = srv.Texture3D.MostDetailedMip; break;
+        default: break;
+        }
         if (!t.ready) {
             static std::atomic<int> waiting{0};
             if (waiting.fetch_add(1, std::memory_order_relaxed) < 12)
