@@ -1149,13 +1149,17 @@ struct DeviceState {
             cpu_of(it->second);
             return in_arena ? "MAPPED TITLE PAGE NOT BOUND (GPU reads the arena)" : "MAPPED TITLE PAGE NOT BOUND (GPU reads 0)";
         }
-        if (in_window_mirror(va)) {
+        bool mirror = false;
+        {
+            std::lock_guard lock(window.mirrors_mutex);
+            mirror = in_window_mirror(va);
+        }
+        if (mirror) {
             cpu_of({nullptr, va});
             return "MIRROR PAGE NOT BOUND";
         }
         if (va + n <= arena.size && arena.mapped) {
-            std::lock_guard lock(arena.mutex);
-            if (arena_backed(va, n)) {
+            if (arena_backed(va, n)) {  // takes arena.mutex
                 std::memcpy(gpu, arena.mapped + va, n);
                 std::memcpy(cpu, arena.mapped + va, n);
                 return "arena";
