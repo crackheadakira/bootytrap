@@ -802,6 +802,7 @@ private:
 
             if (res == VK_ERROR_DEVICE_LOST || device_lost_.load(std::memory_order_acquire)) {
                 device_lost_.store(true, std::memory_order_release);
+                gpu_markers::report();
                 std::vector<Entry> drained = std::move(pending_);
                 pending_.clear();
                 dispatch_outside_lock(lock, drained, signal_event_);
@@ -832,6 +833,7 @@ private:
                 for (Entry& e : pending_) ready.push_back(std::move(e));
                 pending_.clear();
                 device_lost_.store(true, std::memory_order_release);
+                gpu_markers::report();
                 dispatch_outside_lock(lock, ready, signal_event_);
                 return;
             }
@@ -1541,6 +1543,10 @@ public:
 
     void mark_device_lost() noexcept {
         device_lost_.store(true, std::memory_order_release);
+        try {
+            gpu_markers::report();
+        } catch (...) {
+        }
         if (fence_dispatcher_) {
             try {
                 fence_dispatcher_->notify_device_lost();
@@ -2009,7 +2015,7 @@ public:
             if (!must_hold()) {
                 result = execute_now(lists);
             } else if (context_.is_device_lost()) {
-                result = ReplayResult::unsupported;
+                result = unsupported_because("the device is lost");
             } else {
                 Deferred op;
                 op.kind = Deferred::Kind::batch;
@@ -2215,7 +2221,8 @@ private:
     }
 
     ReplayResult execute_now(std::span<const CommandList* const> lists) {
-        if (context_.is_device_lost() || !wait_for_room()) return BOOTYTRAP_UNSUPPORTED();
+        if (context_.is_device_lost()) return unsupported_because("the device is lost");
+        if (!wait_for_room()) return BOOTYTRAP_UNSUPPORTED();
         if (kind_ != QueueKind::direct)
             for (const auto* list : lists)
                 for (const auto& command : list->commands())
@@ -2631,7 +2638,9 @@ private:
         // the queue (it keeps a single upload obligation).
         if (bindless_commit) bindless_commit(submitted);
         tracker_lock.unlock();
-        return submitted ? ReplayResult::success : ReplayResult::unsupported;
+        if (!submitted)
+            return unsupported_because(context_.is_device_lost() ? "the device is lost" : "the queue submit failed");
+        return ReplayResult::success;
     }
 
     void marker_now(DebugMarker::Kind kind, const char* label) {

@@ -25,6 +25,7 @@
 #include "d3d12_xs_device.h"
 #include "d3d12_trace.h"
 #include "xbox_present.h"
+#include "../src/gpu_markers.h"
 #include "../src/memory_report.h"
 #include "../src/shader_library.h"  // bootytrap::fspx_payload_from_parts for slot 67
 #include "../src/dstorage_trace.h"
@@ -3829,6 +3830,11 @@ std::string pipeline_origin(void* pipeline) {
     }
     return out;
 }
+
+// DEBUG: the device-lost report of BOOTYTRAP_GPU_MARKERS names pipelines by their origin.
+const bool g_gpu_markers_describe = (bootytrap::gpu_markers::describe = [](std::uintptr_t p) {
+    return pipeline_origin(reinterpret_cast<void*>(p));
+}, true);
 
 bool console_pipeline_layout(void* pipeline, std::vector<D3D12_INPUT_ELEMENT_DESC>& out) {
     std::lock_guard lock(g_saved_pipelines_mutex);

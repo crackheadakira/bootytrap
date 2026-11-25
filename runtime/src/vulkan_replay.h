@@ -32,6 +32,7 @@
 // A list that needs a missing function fails with ReplayResult::unsupported before anything is written.
 
 #include "command_list.h"
+#include "gpu_markers.h"
 #include "depth24.h"
 #include "uav_clear.h"
 
@@ -3578,9 +3579,16 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
     };
 
+    const std::uint32_t marker_slot = gpu_markers::begin(command_buffer, commands, [](const Command& c) -> std::uintptr_t {
+        if (const auto* d = std::get_if<Dispatch>(&c)) return d->pipeline;
+        if (const auto* d = std::get_if<Draw>(&c)) return d->pipeline;
+        if (const auto* d = std::get_if<ExecuteIndirect>(&c)) return std::uintptr_t(d->pipeline);
+        return 0;
+    });
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
         const auto& p = prepared.commands[i];
+        gpu_markers::reached(command_buffer, marker_slot, std::uint32_t(i));
         if (next_query < prepared.queries.size() && prepared.queries[next_query].command == i) {
             emit_query(prepared, prepared.queries[next_query++], command_buffer, vk, predicate);
             continue;
@@ -4350,6 +4358,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             vk.end_rendering(command_buffer);
         }
     }
+    gpu_markers::reached(command_buffer, marker_slot, std::uint32_t(commands.size()));
     // Predication does not carry over to the next command list.
     if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
     if (!open_labels) close_labels(command_buffer, vk, own_labels);

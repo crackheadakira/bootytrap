@@ -1,0 +1,163 @@
+#pragma once
+
+// DEBUG: BOOTYTRAP_GPU_MARKERS=1 leaves breadcrumbs in every replayed list (sp56: the gfx ring timed out entering
+// gameplay, and amdgpu's core dump held no command buffers). Each list gets a slot in a host-visible ring: a marker at
+// the top of the pipe when the GPU reaches the list, and after each command one at the bottom of the pipe with the
+// number of commands completed before it. When the device is lost, the lists the GPU started and did not finish are
+// printed with the command each stopped at and that command's pipeline.
+
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "log.h"
+
+namespace bootytrap::gpu_markers {
+
+constexpr std::uint32_t kSlots = 16384;
+
+struct Slot {
+    std::uint32_t started;
+    std::uint32_t done;
+};
+
+struct ListRecord {
+    std::uint64_t serial = 0;
+    std::uint32_t count = 0;
+    std::vector<std::uint8_t> kinds;
+    std::vector<std::uintptr_t> pipelines;
+};
+
+inline bool requested() {
+    const char* v = std::getenv("BOOTYTRAP_GPU_MARKERS");
+    return v && *v && *v != '0';
+}
+
+inline PFN_vkCmdWriteBufferMarkerAMD write = nullptr;
+inline VkBuffer buffer = VK_NULL_HANDLE;
+inline volatile Slot* slots = nullptr;
+inline std::mutex records_mutex;
+inline std::vector<ListRecord> records;
+inline std::atomic<std::uint64_t> next_serial{1};
+inline std::atomic<bool> reported{false};
+// Names a command's pipeline (set by the Xbox device: its creation origin).
+inline std::string (*describe)(std::uintptr_t pipeline) = nullptr;
+
+inline const char* kind_name(std::uint8_t kind) {
+    static const char* const names[] = {
+        "TransitionBarrier", "UavBarrier", "AliasingBarrier", "GlobalBarrier", "BufferBarrier", "TextureBarrier",
+        "ClearRenderTarget", "ClearDepthStencil", "CopyBuffer", "CopyTexture", "CopyResource", "ResolveSubresource",
+        "Predication", "ClearUnorderedAccess", "DiscardResource", "WriteImmediate", "AtomicCopyBuffer", "BeginQuery",
+        "EndQuery", "ResolveQueries", "DebugMarker", "ExecuteIndirect", "BuildAccelerationStructure", "Dispatch",
+        "Draw", "CopyAccelerationStructure", "AccelerationStructurePostbuild"};
+    return kind < std::size(names) ? names[kind] : "?";
+}
+
+// Creates the ring; the device must have VK_AMD_buffer_marker enabled.
+inline bool init(VkDevice device, PFN_vkGetDeviceProcAddr get, const VkPhysicalDeviceMemoryProperties& memory) {
+    write = reinterpret_cast<PFN_vkCmdWriteBufferMarkerAMD>(get(device, "vkCmdWriteBufferMarkerAMD"));
+    const auto create_buffer = reinterpret_cast<PFN_vkCreateBuffer>(get(device, "vkCreateBuffer"));
+    const auto requirements_of =
+        reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(get(device, "vkGetBufferMemoryRequirements"));
+    const auto allocate = reinterpret_cast<PFN_vkAllocateMemory>(get(device, "vkAllocateMemory"));
+    const auto bind = reinterpret_cast<PFN_vkBindBufferMemory>(get(device, "vkBindBufferMemory"));
+    const auto map = reinterpret_cast<PFN_vkMapMemory>(get(device, "vkMapMemory"));
+    if (!write || !create_buffer || !requirements_of || !allocate || !bind || !map) return false;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = kSlots * sizeof(Slot);
+    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (create_buffer(device, &info, nullptr, &buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    requirements_of(device, buffer, &req);
+    constexpr VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    std::uint32_t type = UINT32_MAX;
+    for (std::uint32_t i = 0; i < memory.memoryTypeCount && type == UINT32_MAX; ++i)
+        if ((req.memoryTypeBits >> i & 1) && (memory.memoryTypes[i].propertyFlags & want) == want &&
+            !(memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            type = i;
+    if (type == UINT32_MAX) return false;
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = type;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    if (allocate(device, &alloc, nullptr, &mem) != VK_SUCCESS || bind(device, buffer, mem, 0) != VK_SUCCESS ||
+        map(device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+        return false;
+    std::memset(mapped, 0, kSlots * sizeof(Slot));
+    records.resize(kSlots);
+    slots = static_cast<volatile Slot*>(mapped);
+    BT_INFO("gpu markers", "on: a marker after every replayed command, %u list slots\n", kSlots);
+    return true;
+}
+
+inline bool on() { return slots != nullptr; }
+
+// A slot for a list about to be written into a command buffer (kSlots when off); marks its start.
+template<typename Commands, typename PipelineOf>
+std::uint32_t begin(VkCommandBuffer cb, const Commands& commands, PipelineOf&& pipeline_of) {
+    if (!on()) return kSlots;
+    const std::uint64_t serial = next_serial.fetch_add(1);
+    const std::uint32_t slot = std::uint32_t(serial % kSlots);
+    {
+        std::lock_guard lock(records_mutex);
+        ListRecord& r = records[slot];
+        r.serial = serial;
+        r.count = std::uint32_t(commands.size());
+        r.kinds.resize(commands.size());
+        r.pipelines.resize(commands.size());
+        for (std::size_t i = 0; i < commands.size(); ++i) {
+            r.kinds[i] = std::uint8_t(commands[i].index());
+            r.pipelines[i] = pipeline_of(commands[i]);
+        }
+        slots[slot].started = 0;
+        slots[slot].done = 0;
+    }
+    write(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, buffer, slot * sizeof(Slot), std::uint32_t(serial));
+    return slot;
+}
+
+// Commands [0, completed) of the slot's list are done once the GPU passes this point.
+inline void reached(VkCommandBuffer cb, std::uint32_t slot, std::uint32_t completed) {
+    if (slot >= kSlots) return;
+    write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buffer, slot * sizeof(Slot) + 4, completed);
+}
+
+// Once, at the first sign of a lost device: the lists the GPU started and did not finish, oldest first.
+inline void report() {
+    if (!on() || reported.exchange(true)) return;
+    struct Open {
+        std::uint64_t serial;
+        std::uint32_t slot, done;
+    };
+    std::vector<Open> open;
+    std::lock_guard lock(records_mutex);
+    for (std::uint32_t s = 0; s < kSlots; ++s) {
+        const ListRecord& r = records[s];
+        if (!r.serial || slots[s].started != std::uint32_t(r.serial)) continue;
+        const std::uint32_t done = slots[s].done;
+        if (done < r.count) open.push_back({r.serial, s, done});
+    }
+    std::sort(open.begin(), open.end(), [](const Open& a, const Open& b) { return a.serial < b.serial; });
+    BT_WARN("gpu markers", "device lost: %zu lists started and not finished (of %llu written)\n", open.size(),
+            (unsigned long long)(next_serial.load() - 1));
+    for (std::size_t k = 0; k < open.size() && k < 8; ++k) {
+        const ListRecord& r = records[open[k].slot];
+        BT_WARN("gpu markers", "list %llu: %u of %u commands done\n", (unsigned long long)r.serial, open[k].done,
+                r.count);
+        for (std::uint32_t i = open[k].done; i < r.count && i < open[k].done + 4; ++i) {
+            const std::string what = r.pipelines[i] && describe ? describe(r.pipelines[i]) : std::string();
+            BT_WARN("gpu markers", "  command %u %s pipeline %p %s\n", i, kind_name(r.kinds[i]),
+                    reinterpret_cast<void*>(r.pipelines[i]), what.c_str());
+        }
+    }
+}
+
+}  // namespace bootytrap::gpu_markers
