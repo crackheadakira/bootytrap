@@ -43,9 +43,13 @@ ENTRY_SIZE = 16
 HEADER_SIZE = 16
 KINDS = (0, 1, 6, 7)
 # The program starts with three 12-byte VOP3 words (opcode 0x180, bits 31..16 = 0xD580) with literals that carry the
-# kind-7 hash; llvm-mc rejects them. Measured on all 29 shaders of the 1.0.2.1 DLL (docs/fspx.md).
+# kind-7 hash; llvm-mc rejects them. Measured on all 29 shaders of the 1.0.2.1 DLL (docs/fspx.md). 50 of the 2,713
+# programs shaders.rpf's native store adds have two (24 bytes), the form FSSM programs have.
 PROLOGUE_WORDS = (0, 3, 6)
 PROLOGUE_SIZE = 36
+SHORT_PROLOGUE_SIZE = 24
+CODE_END_WORD = 0xBF9F0000   # s_code_end, the padding after an FSSM-style program
+FALLBACK_MCPU = "gfx1013"   # when the --mcpu listing has invalid words (see main)
 STAGE_COMPUTE = 5  # PSVRuntimeInfo1 ShaderStage (DirectX): 5 = compute
 
 
@@ -141,10 +145,22 @@ def decode_kind0(b: bytes) -> dict:
 
 
 def code_range(code: bytes):
-    """(start, end) of the instructions in a kind-6 program: after the 36-byte prologue when it is there, through
+    """(start, end) of the instructions in a kind-6 program: after the 36- or 24-byte prologue when it is there, through
     the first s_endpgm. end is None when the program has no s_endpgm."""
     words = struct.unpack_from(f"<{len(code) // 4}I", code)
-    start = PROLOGUE_SIZE if len(words) > 8 and all(words[k] >> 16 == 0xD580 for k in PROLOGUE_WORDS) else 0
+    start = 0
+    if len(words) > 8 and all(words[k] >> 16 == 0xD580 for k in PROLOGUE_WORDS):
+        start = PROLOGUE_SIZE
+    elif len(words) > 5 and all(words[k] >> 16 == 0xD580 for k in PROLOGUE_WORDS[:2]):
+        # FSSM-style program: exits after the first s_endpgm, constant tables, then s_code_end padding. The code
+        # runs to the padding, as an FSSM listing runs to its header's code end; the tables are data the
+        # translator never reaches.
+        end = len(words)
+        while end > 2 and words[end - 1] != CODE_END_WORD:
+            end -= 1
+        while end > 2 and words[end - 1] == CODE_END_WORD:
+            end -= 1
+        return SHORT_PROLOGUE_SIZE, (4 * end if end > 2 else None)
     pos = code.find(ENDPGM, start)
     while pos >= 0 and pos % 4:
         pos = code.find(ENDPGM, pos + 1)
@@ -169,7 +185,7 @@ def unpack_payload(payload: bytes):
     meta = {
         "version": struct.unpack_from("<I", payload, 4)[0],
         "directory": {str(k): [o, s] for k, (o, s) in sorted(entries.items())},
-        "code": {"start": start, "end": end, "prologue": start == PROLOGUE_SIZE},
+        "code": {"start": start, "end": end, "prologue": start > 0},
         **decode_kind0(blob[0]),
     }
     return (meta, blob), 0
@@ -261,14 +277,21 @@ def main(argv=None) -> int:
             listing = None
             if disasm and meta["code"]["end"]:
                 start, end = meta["code"]["start"], meta["code"]["end"]
-                asm, invalid, err = disasm.disasm(blob[6][start:end], a.mcpu)
+                mcpu = a.mcpu
+                asm, invalid, err = disasm.disasm(blob[6][start:end], mcpu)
+                if invalid and mcpu != FALLBACK_MCPU:
+                    # gfx1030 decodes the v_dot4 the FidelityFX programs use but not v_madak/v_madmk_f32, which
+                    # gfx10.3 dropped; 46 of the store's programs (the two-word prologue ones) are gfx1013 code.
+                    alt = disasm.disasm(blob[6][start:end], FALLBACK_MCPU)
+                    if alt[1] < invalid:
+                        mcpu, (asm, invalid, err) = FALLBACK_MCPU, alt
                 if not asm.strip():
                     reason = (err.strip().splitlines() or ["no output"])[0]
                     print(f"{name}: {reason}", file=sys.stderr)
                     bad += 1
                     continue
                 entry["invalid_words"] = invalid
-                listing = f"; {name}  code 0x{start:x}..0x{end:x} (fspx), {a.mcpu}, {invalid} invalid words\n" + asm
+                listing = f"; {name}  code 0x{start:x}..0x{end:x} (fspx), {mcpu}, {invalid} invalid words\n" + asm
                 if err.strip():
                     listing += "\n; --- llvm-mc messages ---\n; " + err.strip().replace("\n", "\n; ") + "\n"
             if container:
