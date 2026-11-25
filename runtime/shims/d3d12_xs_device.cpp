@@ -5099,6 +5099,26 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
                 }
             if (any) *info = device->real->GetResourceAllocationInfo(static_cast<UINT>(args[0]), count, pc_descs.get());
         }
+        // One texture with a console layout (word 0, which the streamer's 4 KiB textures carry, or 0x100 | mode): the
+        // console's size. The streamer reads such a texture whole, this many bytes (FUN_140343e80 via
+        // TexStream_RegisterTexture path B), from a chunk the archive compressed whole. sp32/sp33: the PC's linear
+        // size read one page of a four-page chunk (game+0x4ffd879).
+        if (count == 1 && xbox_descs[0].Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            const auto word = static_cast<std::uint32_t>(xbox_descs[0].Layout);
+            const std::uint32_t mode = word == 0 ? 5 : (word & ~0xFFu) == 0x100 ? word & 0xFF : 0;
+            D3D12_RESOURCE_DESC desc = xbox_descs[0];
+            desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            if (const std::uint64_t size = mode ? rt::xg::tiled_size(desc, mode) : 0) {
+                const std::uint64_t alignment = mode == 5 ? 4096 : 65536;
+                static std::atomic<unsigned> said{0};
+                if (said.fetch_add(1, std::memory_order_relaxed) < 16)
+                    BT_INFO("d3d12_xs", "slot 25: %llux%ux%u format %u mips %u layout 0x%x: 0x%llx console, 0x%llx PC\n",
+                            (unsigned long long)desc.Width, desc.Height, unsigned(desc.DepthOrArraySize),
+                            unsigned(desc.Format), unsigned(desc.MipLevels), word, (unsigned long long)size,
+                            (unsigned long long)info->SizeInBytes);
+                *info = {size, alignment};
+            }
+        }
         if (info->SizeInBytes == ~0ull) {
             static std::atomic<unsigned> refused{0};
             if (refused.fetch_add(1, std::memory_order_relaxed) < 8)
