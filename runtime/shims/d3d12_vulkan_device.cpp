@@ -15,6 +15,7 @@
 #include "d3d12_trace.h"
 #include "d3d12_xs_device.h"
 #include "dxgi_com.h"
+#include "../src/copy_heaps.h"
 #include "../src/arena_size.h"
 #include "../src/write_tracker.h"
 #include "../src/gfx10_descriptors.h"
@@ -1353,6 +1354,7 @@ struct DeviceState {
 
     void copy_window_page(const SectionPage& page, std::uint32_t slot) {
         if (!page.section) {  // a mirror page: the title's own memory at that VA, zeros where none is readable
+            bootytrap::copy_heaps::note(bootytrap::copy_heaps::kMirrorChecked, page.offset, Window::kPage);
             static thread_local std::vector<std::uint8_t> title;
             title.assign(Window::kPage, 0);
             copy_readable(title.data(), page.offset, Window::kPage);
@@ -1364,6 +1366,7 @@ struct DeviceState {
             }
             if (bootytrap::gpu_markers::on()) note_mirror_overwrite(page.offset, slot);
             std::memcpy(slot_mapped(slot), title.data(), Window::kPage);
+            bootytrap::copy_heaps::note(bootytrap::copy_heaps::kMirrorCopied, page.offset, Window::kPage);
             mirror_source[slot] = {page.offset, hash};
             note_mirror_copied(slot);
             ++window.pages_copied;
@@ -2584,6 +2587,7 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
         if (!it->second) continue;
         const std::uint64_t from = std::max(va, page * kPage), to = std::min(va + size, (page + 1) * kPage);
         copy_readable(state->arena.mapped + from, from, to - from);
+        bootytrap::copy_heaps::note(bootytrap::copy_heaps::kArena, from, to - from);
     }
     return true;
 }

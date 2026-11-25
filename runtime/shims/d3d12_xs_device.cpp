@@ -25,6 +25,7 @@
 #include "d3d12_xs_device.h"
 #include "d3d12_trace.h"
 #include "xbox_present.h"
+#include "../src/copy_heaps.h"
 #include "../src/gpu_markers.h"
 #include "../src/memory_report.h"
 #include "../src/shader_library.h"  // bootytrap::fspx_payload_from_parts for slot 67
@@ -3001,6 +3002,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         std::uint64_t kept[64];
         std::vector<list_probe::Probe::LabelWrite> labels;
         if constexpr (K == ChildKind::queue && Fwd == 10) {
+            bootytrap::copy_heaps::note_execute();
             refresh_title_textures();
             release_retired_textures();
             const auto count = static_cast<std::uint32_t>(a1);

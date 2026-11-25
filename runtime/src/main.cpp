@@ -38,6 +38,7 @@
 
 #include "base_reservation.h"
 #include "code_hooks.h"
+#include "copy_heaps.h"
 #include "file_watch.h"
 #include "game_patches.h"
 #include "mods.h"
@@ -818,6 +819,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         bootytrap::file_watch::install(main_module.base);
         bootytrap::game_patches::install(main_module.base);
+        bootytrap::copy_heaps::set_image_base(main_module.base);
         if (run) rt::process::set_command_line(image.filename().wstring(), game_args);
         std::exception_ptr init_failure;
         if (init || run) {
