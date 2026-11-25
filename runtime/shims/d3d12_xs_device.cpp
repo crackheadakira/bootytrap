@@ -25,6 +25,7 @@
 #include "d3d12_xs_device.h"
 #include "d3d12_trace.h"
 #include "xbox_present.h"
+#include "../src/memory_report.h"
 #include "../src/shader_library.h"  // bootytrap::fspx_payload_from_parts for slot 67
 #include "../src/dstorage_trace.h"
 #include "../src/overlay_stats.h"
@@ -2769,6 +2770,12 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                 BT_DEBUG("presents", "%llu in total, %.1f per second\n", (unsigned long long)count,
                              before ? double(count - previous) * 1000.0 / double(now - before) : 0.0);
             }
+        }
+        {  // DEBUG: the layer's device memory every 5 s (src/memory_report.h)
+            static std::atomic<ULONGLONG> last{0};
+            const ULONGLONG now = GetTickCount64();
+            ULONGLONG before = last.load();
+            if (now - before >= 5000 && last.compare_exchange_strong(before, now)) bootytrap::memory_report::report();
         }
         return hr_to_u64(presented);
     } else if constexpr (K == ChildKind::fence && Slot == 12) {
