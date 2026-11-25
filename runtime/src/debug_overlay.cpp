@@ -1,6 +1,7 @@
 #include "debug_overlay.h"
 
 #include "overlay_stats.h"
+#include "memory_report.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -340,6 +341,43 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         ImGui::Text("textures from title memory: %lld filled, %lld waiting for their pages",
                     static_cast<long long>(stats::title_textures_ready.load()),
                     static_cast<long long>(stats::title_textures_waiting.load()));
+    }
+    if (ImGui::CollapsingHeader("Memory", ImGuiTreeNodeFlags_DefaultOpen)) {
+        // amdgpu's own counts once a second (sysfs through Z:), the layer's by tag every frame (memory_report.h).
+        static ULONGLONG read_at = 0;
+        static long long vram = -1, vram_total = -1, gtt = -1;
+        const ULONGLONG now = GetTickCount64();
+        if (now - read_at >= 1000) {
+            read_at = now;
+            vram = memory_report::sysfs_mib("mem_info_vram_used");
+            vram_total = memory_report::sysfs_mib("mem_info_vram_total");
+            gtt = memory_report::sysfs_mib("mem_info_gtt_used");
+        }
+        if (vram >= 0 && vram_total > 0) {
+            const float used = float(vram) / float(vram_total);
+            const ImVec4 colour = vram > 11000 || gtt > 1500 ? ImVec4(1, 0.4f, 0.3f, 1)
+                                  : vram > 9500 ? ImVec4(1, 0.8f, 0.3f, 1) : ImVec4(0.5f, 1, 0.5f, 1);
+            ImGui::TextColored(colour, "VRAM %lld / %lld MiB   GTT %lld MiB", vram, vram_total, gtt);
+            char label[32];
+            std::snprintf(label, sizeof(label), "%.0f%%", used * 100.0f);
+            ImGui::ProgressBar(used, ImVec2(-1, 0), label);
+        } else {
+            ImGui::TextDisabled("VRAM: amdgpu's counts not readable");
+        }
+        std::uint64_t local = 0, host = 0;
+        for (int t = 0; t < memory_report::kTags; ++t) {
+            local += memory_report::bytes[t][1].load();
+            host += memory_report::bytes[t][0].load();
+        }
+        ImGui::Text("layer: %llu MiB VRAM, %llu MiB host", (unsigned long long)(local >> 20),
+                    (unsigned long long)(host >> 20));
+        for (int t = 0; t < memory_report::kTags; ++t) {
+            const std::uint64_t l = memory_report::bytes[t][1].load(), h = memory_report::bytes[t][0].load();
+            if (l < (1u << 20) && h < (1u << 20)) continue;
+            ImGui::Text("  %-13s %6llu MiB  (%llu)", memory_report::tag_name(memory_report::Tag(t)),
+                        (unsigned long long)((l + h) >> 20),
+                        (unsigned long long)(memory_report::count[t][1].load() + memory_report::count[t][0].load()));
+        }
     }
     if (ImGui::CollapsingHeader("Failures", ImGuiTreeNodeFlags_DefaultOpen)) {
         // Methods with failed or unsupported calls, most first, then the latest such calls.
