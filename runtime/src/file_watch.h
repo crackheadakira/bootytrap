@@ -1,6 +1,8 @@
 // BOOTYTRAP_FILE_WATCH=<substring>: logs every RPF9 path lookup whose path contains it, with the archive and the
 // entry's data offset. BOOTYTRAP_FILE_DUMP=<substring>: writes every file the game opens whose path contains it, as
 // the game's own stream reads it, into BOOTYTRAP_FILE_DUMP_DIR (default: the working directory).
+// BOOTYTRAP_FILE_REPLACE=<game path>=<host file>[;...]: the game reads the host file instead, through RAGE's memory
+// device (memory:$<pointer>,<size>,0:<name>), e.g. platform:/data/settings/presets.zmt=Z:\home\me\presets.xml
 // For game_scarlett_master.exe 1.0.2.1 (the RVAs below are checked before anything is patched)
 #pragma once
 
@@ -49,6 +51,18 @@ inline StreamCloseFn g_stream_close = nullptr;
 inline const char* g_filter = nullptr;
 inline const char* g_dump_filter = nullptr;
 inline std::atomic<bool> g_dumping{false};
+
+struct Replacement {
+    std::string game_path;
+    std::string host_path;
+    std::vector<char> data;
+    std::string memory_path;
+};
+
+inline std::vector<Replacement>& replacements() {
+    static std::vector<Replacement> list;
+    return list;
+}
 
 inline bool matches(const char* path) { return g_filter && path && std::strstr(path, g_filter); }
 
@@ -132,8 +146,16 @@ inline void dump_file(const char* path) {
 }
 
 inline void* stream_open(const char* path, int read_only) {
+    if (path)
+        for (const Replacement& r : replacements())
+            if (!_stricmp(path, r.game_path.c_str())) {
+                void* stream = g_stream_open(r.memory_path.c_str(), read_only);
+                BT_INFO("file-replace", "'%s' -> %s (%zu bytes)%s\n", path, r.host_path.c_str(), r.data.size(),
+                        stream ? "" : ": the memory open failed");
+                if (stream) return stream;
+            }
     void* stream = g_stream_open(path, read_only);
-    if (stream && path && std::strstr(path, g_dump_filter) && !g_dumping.exchange(true)) {
+    if (stream && g_dump_filter && path && std::strstr(path, g_dump_filter) && !g_dumping.exchange(true)) {
         dump_file(path);
         g_dumping = false;
     }
@@ -166,9 +188,43 @@ inline bool patch_slot(uint8_t* base, uint32_t slot_rva, const void* expect, con
     return true;
 }
 
-inline void install_dump(uint8_t* base) {
+inline void load_replacements() {
+    const char* spec = std::getenv("BOOTYTRAP_FILE_REPLACE");
+    if (!spec) return;
+    std::string all = spec;
+    for (std::size_t start = 0; start < all.size();) {
+        std::size_t end = all.find(';', start);
+        if (end == std::string::npos) end = all.size();
+        const std::string item = all.substr(start, end - start);
+        start = end + 1;
+        const std::size_t eq = item.find('=');
+        if (eq == std::string::npos) continue;
+        Replacement r;
+        r.game_path = item.substr(0, eq);
+        r.host_path = item.substr(eq + 1);
+        FILE* f = std::fopen(r.host_path.c_str(), "rb");
+        if (!f) {
+            BT_WARN("file-replace", "cannot read %s\n", r.host_path.c_str());
+            continue;
+        }
+        char chunk[1 << 16];
+        for (std::size_t n; (n = std::fread(chunk, 1, sizeof(chunk), f)) > 0;) r.data.insert(r.data.end(), chunk, chunk + n);
+        std::fclose(f);
+        char memory[96];
+        std::snprintf(memory, sizeof(memory), "memory:$%016llX,%d,0:replace",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(r.data.data())),
+                      static_cast<int>(r.data.size()));
+        r.memory_path = memory;
+        BT_INFO("file-replace", "'%s' <- %s (%zu bytes)\n", r.game_path.c_str(), r.host_path.c_str(), r.data.size());
+        replacements().push_back(std::move(r));
+    }
+}
+
+inline void install_stream(uint8_t* base) {
     g_dump_filter = std::getenv("BOOTYTRAP_FILE_DUMP");
-    if (!g_dump_filter || !*g_dump_filter) return;
+    if (g_dump_filter && !*g_dump_filter) g_dump_filter = nullptr;
+    load_replacements();
+    if (!g_dump_filter && replacements().empty()) return;
     uint8_t* open = base + kStreamOpenRva;
     uint8_t* read = base + kStreamReadRva;
     uint8_t* close = base + kStreamCloseRva;
@@ -176,6 +232,8 @@ inline void install_dump(uint8_t* base) {
         std::memcmp(read, kStreamReadPrologue, sizeof(kStreamReadPrologue)) ||
         std::memcmp(close, kStreamClosePrologue, sizeof(kStreamClosePrologue))) {
         BT_WARN("file-dump", "not installed: the stream functions differ from 1.0.2.1\n");
+        g_dump_filter = nullptr;
+        replacements().clear();
         return;
     }
     g_stream_open = reinterpret_cast<StreamOpenFn>(open);
@@ -184,8 +242,8 @@ inline void install_dump(uint8_t* base) {
     const auto r = hooks::redirect_image_calls(base, kStreamOpenRva, [](uint8_t* target) {
         return make_jump_thunk(target, reinterpret_cast<const void*>(&stream_open));
     });
-    BT_INFO("file-dump", "filter '%s': stream open %s, %zu direct call(s)\n", g_dump_filter,
-            r.ok ? "hooked" : r.error, r.redirected);
+    BT_INFO("file-dump", "stream open %s, %zu direct call(s): dump '%s', %zu replacement(s)\n",
+            r.ok ? "hooked" : r.error, r.redirected, g_dump_filter ? g_dump_filter : "", replacements().size());
 }
 
 inline void install_watch(uint8_t* base) {
@@ -217,7 +275,7 @@ inline void install_watch(uint8_t* base) {
 // Before any image code runs
 inline void install(uint8_t* base) {
     install_watch(base);
-    install_dump(base);
+    install_stream(base);
 }
 
 }  // namespace bootytrap::file_watch
