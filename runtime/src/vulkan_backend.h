@@ -994,10 +994,17 @@ public:
         replay_.buffer_at = [this](std::uint64_t va, std::uint64_t& size, VkBuffer& buffer, VkDeviceSize& offset) {
             BufferVaIndex<ResourceId>::Hit hit{};
             if (!buffer_vas_.find(va, hit, size)) {  // prefers an aliasing buffer that holds all of it
-                if (!replay_.arena_buffer || va >= replay_.arena_size) return false;
-                buffer = replay_.arena_buffer;
-                offset = va;
-                size = std::min<std::uint64_t>(size, replay_.arena_size - va);
+                if (replay_.arena_buffer && va < replay_.arena_size) {
+                    buffer = replay_.arena_buffer;
+                    offset = va;
+                    size = std::min<std::uint64_t>(size, replay_.arena_size - va);
+                    return true;
+                }
+                const std::uint64_t k = replay_.window_buffer_bytes ? va / replay_.window_buffer_bytes : ~0ull;
+                if (k >= replay_.window_buffers.size()) return false;
+                buffer = replay_.window_buffers[k];
+                offset = va % replay_.window_buffer_bytes;
+                size = std::min<std::uint64_t>(size, replay_.window_buffer_bytes - offset);
                 return true;
             }
             const ResourceBinding* b = resolve(hit.id);
@@ -1279,6 +1286,12 @@ public:
         std::unique_lock lock(resource_mutex_);
         replay_.arena_buffer = buffer;
         replay_.arena_size = size;
+    }
+
+    void set_window_buffers(std::vector<VkBuffer> buffers, VkDeviceSize bytes_each) {
+        std::unique_lock lock(resource_mutex_);
+        replay_.window_buffers = std::move(buffers);
+        replay_.window_buffer_bytes = bytes_each;
     }
 
     // Zeroed memory for unbound vertex and index buffers to read (ReplayFunctions::zero_buffer).

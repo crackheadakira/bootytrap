@@ -1030,6 +1030,11 @@ struct ReplayFunctions {
     // every VA there (heap_base + VA) and title memory the GPU reads is mirrored into it at its own VA.
     VkBuffer arena_buffer = VK_NULL_HANDLE;
     VkDeviceSize arena_size = 0;
+    // The GPU window's buffers past the arena (set_window_buffers): a VA above the arena that no buffer holds is
+    // answered from the window buffer holding it, where the title's pages are bound as submissions reference them
+    // (sp70: vertex and index data in title CPU memory dropped whole submissions as "in no buffer").
+    std::vector<VkBuffer> window_buffers;
+    VkDeviceSize window_buffer_bytes = 0;
     // Host bytes for a whole console VA range; `not_cpu_written` when it names GPU-writable memory. For small
     // CPU-written inputs, such as the pointer list of an ARRAY_OF_POINTERS TLAS build.
     std::function<HostReadStatus(std::uint64_t va, std::uint64_t bytes, const std::uint8_t*&)> host_at;

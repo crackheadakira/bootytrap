@@ -7276,6 +7276,7 @@ public:
         state_.context->set_heap_base(window.base);
         state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
         state_.context->set_arena(arena.buffer, arena.size);
+        state_.context->set_window_buffers(window.buffers, DeviceState::Window::kBuffer);
         state_.context->set_window_flush([this](VkQueue queue) { return state_.flush_window(queue); }, window.progress);
         const bool listening = rt::d3d12_xs::listen_gpu_pages();
         BT_INFO("d3d12", "GPU window: heap_base 0x%llx, arena bound at [0, 0x%llx)%s\n",
