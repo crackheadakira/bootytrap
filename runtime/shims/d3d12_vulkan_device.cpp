@@ -1032,6 +1032,11 @@ struct DeviceState {
         std::vector<std::uint32_t> free_slots;
         std::deque<std::pair<std::uint64_t, std::uint32_t>> quarantine;  // (flush it was freed at, slot)
         std::uint64_t flushes = 0;
+        // Title-placed buffers whose pages could not be imported, as window ranges (mirrors): their pages are copied
+        // from the title's memory each time a submission references them, like sync_title_mirror's mirrors were.
+        std::mutex mirrors_mutex;
+        std::map<std::uint64_t, std::uint64_t> mirrors;  // start -> size
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> mirrors_gone;  // ranges to unbind at the next flush
         std::set<std::uint64_t> title_pages;  // pages below arena_bound bound to title memory, not the arena
         std::mutex bound_mutex;               // DEBUG: every page bound to title memory, for the residency report
         std::unordered_set<std::uint64_t> bound_pages;
@@ -1092,6 +1097,11 @@ struct DeviceState {
 
     // Copies the title's page into its slot.
     void copy_window_page(const SectionPage& page, std::uint32_t slot) {
+        if (!page.section) {  // a mirror page: the title's own memory at that VA
+            copy_readable(slot_mapped(slot), page.offset, Window::kPage);
+            ++window.pages_copied;
+            return;
+        }
         std::uint64_t size = 0;
         const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(page.section, size));
         if (!view || page.offset + Window::kPage > size) return;
@@ -1110,6 +1120,29 @@ struct DeviceState {
         copy_window_page(page, slot);
         window.backed[page] = {slot, 1};
         return true;
+    }
+
+    // Whether [va, va + bytes) can be a window mirror: the window exists and the range stays in one of its buffers.
+    bool window_mirror_fits(std::uint64_t va, std::uint64_t bytes) const {
+        return !window.buffers.empty() && bytes && va + bytes <= window.size &&
+               va / Window::kBuffer == (va + bytes - 1) / Window::kBuffer && va >= window.arena_bound;
+    }
+    void add_window_mirror(std::uint64_t va, std::uint64_t bytes) {
+        std::lock_guard lock(window.mirrors_mutex);
+        window.mirrors[va] = bytes;
+    }
+    void remove_window_mirror(std::uint64_t va) {
+        std::lock_guard lock(window.mirrors_mutex);
+        if (const auto it = window.mirrors.find(va); it != window.mirrors.end()) {
+            window.mirrors_gone.push_back(*it);
+            window.mirrors.erase(it);
+        }
+    }
+    bool in_window_mirror(std::uint64_t page) {  // window.mirrors_mutex held
+        auto it = window.mirrors.upper_bound(page);
+        if (it == window.mirrors.begin()) return false;
+        --it;
+        return page < it->first + it->second;
     }
 
     // One VA fewer uses `page`'s slot; the last one frees it after the quarantine.
@@ -1240,19 +1273,35 @@ struct DeviceState {
                 ++window.pages_unbound;
             }
         }
-        // The mapped pages submissions read since the last flush get their copy and their bind.
+        // The mapped pages submissions read since the last flush get their copy and their bind; mirror pages are
+        // copied again at every reference (the title writes them on the CPU).
         {
             std::unordered_set<std::uint64_t> taken;
             take_pending_references(taken);
             referenced.merge(taken);
         }
+        std::lock_guard mirrors_lock(window.mirrors_mutex);
+        for (const auto& [start, bytes] : window.mirrors_gone)
+            for (std::uint64_t va = start & ~(Window::kPage - 1); va < start + bytes; va += Window::kPage)
+                if (const auto it = window.bound.find(va); it != window.bound.end() && !it->second.section) unbind(va);
+        window.mirrors_gone.clear();
         for (const std::uint64_t va : referenced) {
-            if (va >= window.size || window.bound.count(va)) continue;
-            const auto it = window.mapped.find(va);
-            if (it == window.mapped.end()) continue;
+            if (va >= window.size) continue;
+            if (const auto it = window.bound.find(va); it != window.bound.end()) {
+                if (!it->second.section)
+                    if (const auto b = window.backed.find(it->second); b != window.backed.end())
+                        copy_window_page(it->second, b->second.slot);
+                continue;
+            }
+            SectionPage page;
+            if (const auto it = window.mapped.find(va); it != window.mapped.end()) page = it->second;
+            else if (in_window_mirror(va)) page = {nullptr, va};
+            else continue;
             std::uint32_t slot = 0;
-            if (!acquire_page(it->second, slot)) continue;
-            window.bound[va] = it->second;
+            const bool fresh = !window.backed.count(page);
+            if (!acquire_page(page, slot)) continue;
+            if (!page.section && !fresh) copy_window_page(page, slot);
+            window.bound[va] = page;
             if (va < window.arena_bound) window.title_pages.insert(va);
             {
                 std::lock_guard lock(window.bound_mutex);
@@ -2730,6 +2779,7 @@ public:
         }
         if (image_address_) device_.forget_image(image_address_);
         device_.context->remove_resource(id());
+        if (window_mirror_) device_.remove_window_mirror(va_);
         if (in_arena_) device_.arena_release(arena_offset_, desc_.Width, DeviceState::arena_buffer);
         if (image_ && !sparse_image_)
             device_.context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::image, image_);
@@ -3002,6 +3052,24 @@ public:
             device_.context->add_resource(id(), binding);
             register_title_mirror(start, desc_.Width, static_cast<const std::uint8_t*>(address),
                                   static_cast<std::uint8_t*>(mapped_));
+            return S_OK;
+        }
+        // In the window at the title's own VA (docs/sparse_gpu_va.md section 6): no memory of its own, the pages a
+        // submission references are copied in and bound then (sp45: 33 of 1,036 MiB of mirrors were ever referenced).
+        if (device_.window_mirror_fits(start, desc_.Width)) {
+            va_ = start;
+            window_mirror_ = true;
+            mapped_ = address;  // Map() hands out the title's own bytes
+            bootytrap::ResourceBinding binding{};
+            binding.size = desc_.Width;
+            binding.va = va_;
+            binding.buffer = device_.window.buffers[start / DeviceState::Window::kBuffer];
+            binding.buffer_offset = start % DeviceState::Window::kBuffer;
+            binding.host = static_cast<const std::uint8_t*>(address);  // the title's bytes are the content
+            binding.host_readable = true;
+            device_.log_va("title-placed buffer (a window range)", va_, desc_.Width);
+            device_.context->add_resource(id(), binding);
+            device_.add_window_mirror(start, desc_.Width);
             return S_OK;
         }
         const bool need_bda = device_.info.buffer_device_address || device_.arena.buffer != VK_NULL_HANDLE;
@@ -3599,6 +3667,7 @@ private:
     VkImage image_ = VK_NULL_HANDLE;
     VkBuffer buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
+    bool window_mirror_ = false;  // a window range whose pages are copied in on reference (create_mirror_buffer)
     VkMemoryPropertyFlags memory_flags_ = 0;
     VkAccelerationStructureKHR accel_ = VK_NULL_HANDLE;
     void* mapped_ = nullptr;

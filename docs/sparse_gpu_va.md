@@ -195,7 +195,9 @@ console addresses: 4,161 MiB allocated for a 3,963 MiB footprint, so aliasing wo
 
 Done: the window binds on reference (`flush_window`: map events fill `mapped`; referenced mapped pages get a 64 KiB slot
 in 64 MiB blocks, one per title page whatever VAs map it, copied from the section view; slots freed on unmap after 256
-flushes). Next: mirrors as window ranges backed on reference.
+flushes). Mirrors above the arena are window ranges too (`create_mirror_buffer`): no memory of their own, their
+referenced pages copied from the title's memory at each reference, as `sync_title_mirror` did, and unbound when the
+buffer goes. Next: the arena's copies of CPU-written title pages.
 
 ## Migration
 
