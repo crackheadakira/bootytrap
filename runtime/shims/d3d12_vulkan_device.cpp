@@ -3183,6 +3183,26 @@ std::atomic<DescriptorHeapPlacement> g_heap_placement{nullptr};
 std::mutex g_placed_heaps_mutex;
 std::vector<PlacedHeap> g_placed_heaps;
 
+// Heap-indexing shaders read any slot of the heap, not only the bound tables sync_table_descriptors copies per submit,
+// so a descriptor the layer writes into a placed heap reaches the arena at once. The title's own descriptor writes
+// (bindless slots via device slots 17/18/24, game_scarlett_master 0x14555eb70, 0x140164ee0) all come through here.
+void mirror_placed(std::uintptr_t cpu, std::size_t bytes) {
+    if (!cpu || !bytes) return;
+    const auto* p = reinterpret_cast<const std::uint8_t*>(cpu);
+    std::lock_guard lock(g_placed_heaps_mutex);
+    for (const PlacedHeap& h : g_placed_heaps) {
+        if (p < h.cpu || p >= h.cpu + h.bytes) continue;
+        std::memcpy(h.arena + (p - h.cpu), p, std::min(bytes, std::size_t(h.cpu + h.bytes - p)));
+        return;
+    }
+}
+
+struct PlacedWrite {
+    std::uintptr_t cpu;
+    std::size_t bytes;
+    ~PlacedWrite() { mirror_placed(cpu, bytes); }
+};
+
 class DescriptorHeap final
     : public Child<DescriptorHeap, ID3D12DescriptorHeapStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable,
                    ID3D12DescriptorHeap> {
@@ -8452,9 +8472,11 @@ public:
                 ++s;
                 s_at = 0;
             } else {
-                std::memmove(reinterpret_cast<std::uint8_t*>(destinations[d].ptr) + std::size_t(d_at++) * kDescriptorSize,
+                const std::uintptr_t to = destinations[d].ptr + std::size_t(d_at++) * kDescriptorSize;
+                std::memmove(reinterpret_cast<std::uint8_t*>(to),
                              reinterpret_cast<const std::uint8_t*>(sources[s].ptr) + std::size_t(s_at++) * kDescriptorSize,
                              kDescriptorSize);
+                mirror_placed(to, kDescriptorSize);
             }
         }
     }
@@ -8465,6 +8487,7 @@ public:
         if (!destination.ptr || !source.ptr) return;
         std::memmove(reinterpret_cast<void*>(destination.ptr), reinterpret_cast<const void*>(source.ptr),
                      std::size_t(count) * kDescriptorSize);
+        mirror_placed(destination.ptr, std::size_t(count) * kDescriptorSize);
     }
 
     // A constant-buffer view is a 16-byte GFX10 raw buffer V# in the first half of the slot (zeros in the rest).
@@ -8472,6 +8495,7 @@ public:
     void STDMETHODCALLTYPE CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                                     D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
         d3d12_trace::record("ID3D12Device::CreateConstantBufferView");
+        const PlacedWrite mirror{destination.ptr, kDescriptorSize};
         if (!destination.ptr) return;
         std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
         if (!desc || !desc->BufferLocation || !desc->SizeInBytes) return;
@@ -8497,6 +8521,7 @@ public:
                                                     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                                     D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
         d3d12_trace::record("ID3D12Device::CreateShaderResourceView");
+        const PlacedWrite mirror{destination.ptr, kDescriptorSize};
         using bootytrap::gfx10::ImageType;
         if (!destination.ptr) return;
         std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
@@ -8752,6 +8777,7 @@ public:
                                                      const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                                      D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
         d3d12_trace::record("ID3D12Device::CreateUnorderedAccessView");
+        const PlacedWrite mirror{destination.ptr, kDescriptorSize};
         if (!destination.ptr) return;
         std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
         const Resource* r = Resource::from<Resource>(resource);
@@ -8816,6 +8842,7 @@ public:
     void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC* desc,
                                          D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
         d3d12_trace::record("ID3D12Device::CreateSampler");
+        const PlacedWrite mirror{destination.ptr, kDescriptorSize};
         if (!destination.ptr) return;
         std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
         if (!desc) return;
@@ -8830,6 +8857,7 @@ public:
     void STDMETHODCALLTYPE CreateSampler2(const D3D12_SAMPLER_DESC2* desc,
                                           D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
         d3d12_trace::record("ID3D12Device11::CreateSampler2");
+        const PlacedWrite mirror{destination.ptr, kDescriptorSize};
         if (!destination.ptr || !desc) return;
         const char* refusal = sampler2_refusal(*desc);
         if (refusal) {
@@ -10975,6 +11003,7 @@ void release_title_upload_block(void* block, std::size_t bytes) {
 bool write_buffer_uav_at(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, std::uint64_t va, std::uint64_t width,
                          D3D12_CPU_DESCRIPTOR_HANDLE destination) {
     namespace g = bootytrap::gfx10;
+    const PlacedWrite mirror{destination.ptr, kDescriptorSize};
     if (!destination.ptr || !va || desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return false;
     const D3D12_BUFFER_UAV& view = desc.Buffer;
     const bool structured = desc.Format == DXGI_FORMAT_UNKNOWN;
@@ -11278,6 +11307,46 @@ void sync_table_descriptors(std::uint64_t table, std::uint32_t count) {
         const std::size_t bytes = std::size_t(std::min<std::uint64_t>(std::uint64_t(count) * descriptor_size, h.bytes - offset));
         std::memcpy(h.arena + offset, h.cpu + offset, bytes);
         return;
+    }
+}
+
+void diff_placed_heaps() {
+    if constexpr (!BT_DEBUG_ON) return;
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_HEAP_DIFF");
+        return v && *v && *v != '0';
+    }();
+    static std::atomic<std::uint32_t> submits{0};
+    if (!on || submits.fetch_add(1, std::memory_order_relaxed) % 300) return;
+    DeviceState* state = g_arena_state;
+    if (!state || !state->arena.mapped) return;
+    std::lock_guard lock(g_placed_heaps_mutex);
+    for (const PlacedHeap& h : g_placed_heaps) {
+        std::size_t links = 0, other = 0, shown = 0;
+        std::map<std::size_t, std::size_t> per_mib;
+        for (std::size_t at = 0; at + kDescriptorSize <= h.bytes; at += kDescriptorSize) {
+            if (!std::memcmp(h.cpu + at, h.arena + at, kDescriptorSize)) continue;
+            // the title's free list keeps the next index in a free slot's first dword (0x1455ac240, 0x144fb0580)
+            if (!std::memcmp(h.cpu + at + 4, h.arena + at + 4, kDescriptorSize - 4)) {
+                ++links;
+                continue;
+            }
+            ++other;
+            ++per_mib[at >> 20];
+            if (shown++ < 4) {
+                std::uint32_t t[8], a[8];
+                std::memcpy(t, h.cpu + at, sizeof t);
+                std::memcpy(a, h.arena + at, sizeof a);
+                BT_DEBUG("d3d12", "heap diff: heap %p slot %zu title %08x %08x %08x %08x %08x %08x %08x %08x arena "
+                         "%08x %08x %08x %08x %08x %08x %08x %08x\n", static_cast<const void*>(h.cpu),
+                         at / kDescriptorSize, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], a[0], a[1], a[2], a[3],
+                         a[4], a[5], a[6], a[7]);
+            }
+        }
+        std::string buckets;
+        for (const auto& [mib, n] : per_mib) buckets += " " + std::to_string(mib) + "M:" + std::to_string(n);
+        BT_DEBUG("d3d12", "heap diff: heap %p (%zu MiB) submit %u: %zu slots differ, %zu free-list links;%s\n",
+                 static_cast<const void*>(h.cpu), h.bytes >> 20, submits.load(), other, links, buckets.c_str());
     }
 }
 

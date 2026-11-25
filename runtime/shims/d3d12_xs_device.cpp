@@ -3025,6 +3025,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         kept[n++] = reinterpret_cast<std::uint64_t>(lists[i]);
                     }
                 }
+                if (probes) d3d12::diff_placed_heaps();
                 if (probes) {
                     static std::atomic<std::uint64_t> executes{0};
                     const std::uint64_t e = executes.fetch_add(1, std::memory_order_relaxed) + 1;

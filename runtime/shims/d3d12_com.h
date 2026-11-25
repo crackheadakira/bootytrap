@@ -400,6 +400,9 @@ bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes);
 // A descriptor table about to be submitted (console list slots 35/36): its `count` descriptors at arena VA `table`
 // are copied from the title-placed heap holding them, whose CPU half the title writes. Nothing for a heap in the arena.
 void sync_table_descriptors(std::uint64_t table, std::uint32_t count);
+// BOOTYTRAP_HEAP_DIFF=1 (debug builds): every 300th submit, the placed heaps' slots whose title bytes differ from
+// the arena's, by MiB of the heap; descriptors the title writes without the layer show up there.
+void diff_placed_heaps();
 // The descriptors a table parameter of `signature` reaches (RootArgumentLayout), or 0 when not known.
 std::uint32_t root_table_descriptors(ID3D12RootSignature* signature, unsigned parameter);
 // The user-data dword (the shaders' user SGPR) a table parameter's pointer is in, at the compute or graphics bind
