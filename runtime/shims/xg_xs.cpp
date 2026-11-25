@@ -18,7 +18,9 @@
 // Rows are padded to 256 bytes and subresources to 512 (D3D12's placed-footprint rules), mips follow each other and
 // a mip holds all its array slices. ASSUMPTION: the field names of the 0x38-byte plane header and of the mip record
 // past +0x1c follow the Xbox One XDK's XG_PLANE_LAYOUT / XG_MIPLEVEL_LAYOUT order; the title is not seen reading them.
-// Methods the title is not seen calling log their slot and return E_NOTIMPL.
+// Methods the title is not seen calling log their slot and return E_NOTIMPL. GetResourceTiling, the sizes and
+// GetTexelElementOffsetBytes of a texture whose layout word names a console tile mode answer in the console's tiled
+// layout instead: the title streams those textures' bytes in it and reads their texels on the CPU from it.
 #include <windows.h>
 #include <d3d12.h>
 
@@ -56,6 +58,14 @@ struct PageRect {
 bool detile_page(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t page, const std::uint8_t* bytes,
                  std::vector<PageRect>& rects, std::vector<std::uint8_t>& storage, bool& tail, std::uint32_t& mip,
                  std::uint32_t& tile_x, std::uint32_t& tile_y);
+// Element (x, y) of mip `mip` and array slice or depth `z` of a texture in the console layout of `swizzle`: its byte
+// offset, and the texture's extent there (`mips`, the mip's `width`/`height` in elements, `depth` slices). False with
+// the extent filled when the element is outside it; false with `mips` 0 when there is no console layout here.
+struct ElementExtent {
+    std::uint32_t mips = 0, width = 0, height = 0, depth = 0;
+};
+bool console_element_offset(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t mip, std::uint32_t x,
+                            std::uint32_t y, std::uint32_t z, std::uint64_t& offset, ElementExtent& extent);
 }  // namespace rt::xg
 
 namespace {
@@ -395,19 +405,66 @@ std::uintptr_t xg_mip_offset(Computer* c, std::uintptr_t plane, std::uintptr_t m
 // +0x30: GetTexelElementOffsetBytes(plane, mip, x, y, z or array slice, sample): the byte offset of one element
 // (a 4x4 block for block-compressed formats) in the layout. The title calls it when its streamer places textures (sp18:
 // the E_NOTIMPL this slot returned before was taken as the offset 0x80004001).
+//
+// The answer is in the layout the texture's bytes are in. A streamed texture (layout word 0x100 | 5, 9 or 10, or 0
+// for SW_4KB_S, as console_size reads it) holds the console's tiled layout, which its archive chunks are cut in; the
+// title's CPU texel reads (FUN_145151c90 -> FUN_145151ff0: base + this offset, a BC7 block decoded on the CPU) take
+// it from here. Others (0x100, XGSuggestSwizzleMode's answer) are in the linear layout of GetResourceLayout, which
+// CopyIntoSubresource writes.
+// The title uses the offset unchecked (sp69: ~0 for an argument outside the layout became base - 1, an access
+// violation on an unaligned, unmapped address): such an argument is logged and clamped to the nearest element.
 std::uintptr_t xg_texel_offset(Computer* c, std::uintptr_t plane, std::uintptr_t mip, std::uintptr_t x,
                                std::uintptr_t y, std::uintptr_t z, std::uintptr_t sample) {
-    static std::atomic<int> logged{0};
+    static std::atomic<int> logged{0}, outside{0};
+    void* const from = __builtin_return_address(0);
     if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
         BT_INFO("xg_xs", "GetTexelElementOffsetBytes(plane %llu, mip %llu, x %llu, y %llu, z %llu, sample %llu) from %p, "
-                         "%llux%u format %u\n",
+                         "%llux%u format %u, layout 0x%x\n",
                 (unsigned long long)plane, (unsigned long long)mip, (unsigned long long)x, (unsigned long long)y,
-                (unsigned long long)z, (unsigned long long)sample, __builtin_return_address(0),
-                (unsigned long long)c->desc.Width, c->desc.Height, unsigned(c->desc.Format));
-    if (plane != 0 || mip >= c->layout.mip_levels) return kNoOffset;
-    const MipRecord& r = c->layout.plane[0].mip[mip];
+                (unsigned long long)z, (unsigned long long)sample, from,
+                (unsigned long long)c->desc.Width, c->desc.Height, unsigned(c->desc.Format), unsigned(c->desc.Layout));
+    const auto report = [&](const char* layout, std::uint32_t mips, std::uint32_t w, std::uint32_t h, std::uint32_t d) {
+        if (outside.fetch_add(1, std::memory_order_relaxed) < 64)
+            BT_WARN("xg_xs", "GetTexelElementOffsetBytes outside the %s layout, clamped: plane %llu mip %llu x %llu y %llu "
+                    "z %llu sample %llu; %llux%ux%u format %u, %u mips (desc %u), layout 0x%x; mip extent %ux%u, %u "
+                    "slices; from %p\n", layout, (unsigned long long)plane, (unsigned long long)mip,
+                    (unsigned long long)x, (unsigned long long)y, (unsigned long long)z, (unsigned long long)sample,
+                    (unsigned long long)c->desc.Width, c->desc.Height, unsigned(c->desc.DepthOrArraySize),
+                    unsigned(c->desc.Format), mips, unsigned(c->desc.MipLevels), unsigned(c->desc.Layout), w, h, d,
+                    from);
+    };
+    const auto word = static_cast<std::uint32_t>(c->desc.Layout);
+    const std::uint32_t mode = word == 0 ? 5 : (word & ~0xFFu) == 0x100 ? (word & 0xFF) : 0;
+    if (mode) {
+        std::uint64_t offset = 0;
+        rt::xg::ElementExtent e;
+        if (rt::xg::console_element_offset(c->desc, mode, std::uint32_t(mip), std::uint32_t(x), std::uint32_t(y),
+                                           std::uint32_t(z), offset, e))
+            return static_cast<std::uintptr_t>(offset);
+        if (e.mips) {
+            const std::uint32_t m = std::uint32_t(std::min<std::uintptr_t>(mip, e.mips - 1));
+            rt::xg::console_element_offset(c->desc, mode, m, 0, 0, 0, offset, e);  // the extent of mip m
+            report("console", e.mips, e.width, e.height, e.depth);
+            if (rt::xg::console_element_offset(c->desc, mode, m, std::uint32_t(std::min<std::uintptr_t>(x, e.width - 1)),
+                                               std::uint32_t(std::min<std::uintptr_t>(y, e.height - 1)),
+                                               std::uint32_t(std::min<std::uintptr_t>(z, e.depth - 1)), offset, e))
+                return static_cast<std::uintptr_t>(offset);
+            return 0;
+        }
+    }
+    const std::uint32_t mips = c->layout.mip_levels;
+    if (!mips) return 0;
+    const std::uint32_t m = std::uint32_t(std::min<std::uintptr_t>(mip, mips - 1));
+    const MipRecord& r = c->layout.plane[0].mip[m];
     const std::uint32_t samples = std::max<std::uint32_t>(r.sample_count, 1);
-    if (x >= r.width_elements || y >= r.height_elements || z >= r.depth_or_array || sample >= samples) return kNoOffset;
+    if (plane != 0 || m != mip || x >= r.width_elements || y >= r.height_elements || z >= r.depth_or_array ||
+        sample >= samples) {
+        report("linear", mips, r.width_elements, r.height_elements, r.depth_or_array);
+        x = std::min<std::uintptr_t>(x, r.width_elements - 1);
+        y = std::min<std::uintptr_t>(y, r.height_elements - 1);
+        z = std::min<std::uintptr_t>(z, r.depth_or_array - 1);
+        sample = std::min<std::uintptr_t>(sample, samples - 1);
+    }
     const std::uint64_t element = c->layout.plane[0].bytes_per_element;
     return static_cast<std::uintptr_t>(r.offset_bytes + std::uint64_t{z} * r.slice2d_size_bytes +
                                        std::uint64_t{y} * r.pitch_bytes + (std::uint64_t{x} * samples + sample) * element);
@@ -803,6 +860,47 @@ bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, s
     for (std::uint32_t y = 0; y < m.blocks_h; ++y)
         std::memcpy(linear.data() + std::size_t(y) * row_pitch,
                     tile.data() + (std::size_t(m.tile_y + y) * layout.block_w + m.tile_x) * eb, row_pitch);
+    return true;
+}
+
+bool console_element_offset(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t mip, std::uint32_t x,
+                            std::uint32_t y, std::uint32_t z, std::uint64_t& offset, ElementExtent& extent) {
+    extent = {};
+    if (VolumeLayout v; volume_layout(desc, swizzle, v)) {
+        extent = {1, std::uint32_t(desc.Width), desc.Height, std::max<UINT>(desc.DepthOrArraySize, 1)};
+        if (mip != 0 || x >= extent.width || y >= extent.height || z >= extent.depth) return false;
+        const auto& pattern = kVolumePattern4K[v.log];
+        std::uint64_t in_tile = 0;
+        for (int bit = 0; bit < 12; ++bit) {
+            const int s = pattern[bit];
+            const std::uint32_t value = s > 0 && s < 100 ? (x >> (s - 1)) & 1 : s < 0 ? (y >> (-s - 1)) & 1
+                                      : s >= 101 ? (z >> (s - 101)) & 1 : 0;
+            in_tile |= std::uint64_t(value) << bit;
+        }
+        offset = ((std::uint64_t{z / v.block_d} * v.tiles_y + y / v.block_h) * v.tiles_x + x / v.block_w) * 4096 + in_tile;
+        return true;
+    }
+    ConsoleLayout layout;
+    if (!console_layout(desc, swizzle, layout) || layout.mips.empty()) return false;
+    extent.mips = std::uint32_t(layout.mips.size());
+    extent.depth = std::max<UINT>(desc.DepthOrArraySize, 1);
+    if (mip >= extent.mips) return false;
+    const ConsoleMip& m = layout.mips[mip];
+    extent.width = m.blocks_w;
+    extent.height = m.blocks_h;
+    if (x >= m.blocks_w || y >= m.blocks_h || z >= extent.depth) return false;
+    bootytrap::gfx10::TiledSurface2D surface;
+    std::size_t in = 0;
+    if (!m.in_tail) {
+        if (!bootytrap::gfx10::TiledSurface2D::make(layout.mode, layout.element_bytes, m.blocks_w, m.blocks_h, surface) ||
+            !surface.element_offset(x, y, in))
+            return false;
+    } else if (!bootytrap::gfx10::TiledSurface2D::make(layout.mode, layout.element_bytes, layout.block_w, layout.block_h,
+                                                       surface) ||
+               !surface.element_offset(m.tile_x + x, m.tile_y + y, in)) {
+        return false;
+    }
+    offset = m.offset + std::uint64_t{z} * m.slice_stride + in;
     return true;
 }
 
