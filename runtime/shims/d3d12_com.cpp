@@ -1475,8 +1475,10 @@ public:
             BT_WARN("d3d12", "ExecuteCommandLists failed: %s%s%s (at command %zu, Command kind %zu); "
                          "nothing was submitted\n",
                          name(last_result_),
-                         last_result_ == bootytrap::ReplayResult::unresolved_resource ? ": " : "",
-                         last_result_ == bootytrap::ReplayResult::unresolved_resource
+                         last_result_ == bootytrap::ReplayResult::unresolved_resource ||
+                                 last_result_ == bootytrap::ReplayResult::unsupported ? ": " : "",
+                         last_result_ == bootytrap::ReplayResult::unresolved_resource ||
+                                 last_result_ == bootytrap::ReplayResult::unsupported
                              ? bootytrap::unresolved_what().c_str() : "",
                          bootytrap::replay_position().command, bootytrap::replay_position().kind);
     }
