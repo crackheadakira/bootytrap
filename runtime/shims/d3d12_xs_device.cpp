@@ -4595,7 +4595,8 @@ void refresh_title_textures() {
 constexpr GUID kTitleTextureWatchKey{0x7c1d2e44, 0x5a9b, 0x4f1e, {0xb3, 0xa2, 0x0d, 0x6e, 0x8c, 0x41, 0xf5, 0xa7}};
 class TitleTextureWatch final : public IUnknown {
 public:
-    explicit TitleTextureWatch(ID3D12Resource* resource) : resource_(resource) {}
+    explicit TitleTextureWatch(ID3D12Resource* resource, void (*on_destroy)(ID3D12Resource*) = nullptr)
+        : resource_(resource), on_destroy_(on_destroy) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
         if (!out) return E_POINTER;
         if (riid != __uuidof(IUnknown)) {
@@ -4610,7 +4611,9 @@ public:
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = --refs_;
         if (left == 0) {
-            {
+            if (on_destroy_) {
+                on_destroy_(resource_);
+            } else {
                 std::lock_guard lock(g_title_textures_mutex);
                 std::erase_if(g_title_textures, [&](const TitleTexture& t) { return t.resource == resource_ && !t.owned; });
             }
@@ -4622,6 +4625,7 @@ public:
 private:
     std::atomic<ULONG> refs_{1};
     ID3D12Resource* resource_;
+    void (*on_destroy_)(ID3D12Resource*);
 };
 
 // A slot-133 texture: tracked (no reference: TitleTextureWatch) and filled like a slot-70 one.
@@ -4689,17 +4693,28 @@ void list_probe::diag_queue_title_textures() {
 // Textures the GPU writes that have a console address (slot 127's committed targets, slot 133's placed ones): a view
 // the title makes at that address (slot 70) is a view of the texture itself, as on the console, where both are the
 // same memory. A texture filled from the title's bytes would be overwritten by the CPU's view of that memory (run
-// fps8: bloom targets re-uploaded every frame, 1.4 GiB per 2 s, 2 fps menus). Held for good: a later texture at the
-// same address takes its place here, but descriptors may still name the earlier one, and releasing it then lost the
-// device (run ds1, a submission naming a destroyed buffer object).
+// fps8: bloom targets re-uploaded every frame, 1.4 GiB per 2 s, 2 fps menus). A later texture at the same address
+// takes its place here. The layer holds no reference: releasing its own while descriptors still named the texture
+// lost the device (run ds1), and keeping one kept every replaced texture alive (sp43); the title's release decides.
 std::mutex g_gpu_textures_mutex;
 std::unordered_map<std::uint64_t, ID3D12Resource*> g_gpu_textures;
 
+// No reference of ours (sp43: each texture the title placed again at an address stayed alive behind the map, the bulk
+// of 7 GiB): the title's release ends it, as on a PC, and the watch drops its entry then.
 void register_gpu_texture(std::uint64_t va, ID3D12Resource* resource) {
     if (!va || !resource) return;
-    resource->AddRef();
-    std::lock_guard lock(g_gpu_textures_mutex);
-    g_gpu_textures[va] = resource;
+    {
+        std::lock_guard lock(g_gpu_textures_mutex);
+        g_gpu_textures[va] = resource;
+    }
+    constexpr GUID kGpuTextureWatchKey{0x3b8e6f12, 0x9d47, 0x4c2a, {0x81, 0x5e, 0x26, 0xa9, 0x0c, 0x7d, 0xe4, 0x13}};
+    if (auto* watch = new (std::nothrow) TitleTextureWatch(resource, [](ID3D12Resource* gone) {
+            std::lock_guard lock(g_gpu_textures_mutex);
+            std::erase_if(g_gpu_textures, [&](const auto& entry) { return entry.second == gone; });
+        })) {
+        resource->SetPrivateDataInterface(kGpuTextureWatchKey, watch);
+        watch->Release();
+    }
 }
 
 ID3D12Resource* gpu_texture_at(std::uint64_t va, const D3D12_RESOURCE_DESC& desc) {
