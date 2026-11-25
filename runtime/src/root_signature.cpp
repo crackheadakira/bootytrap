@@ -90,6 +90,47 @@ StagePackResult pack_stage(const RootSignature& sig, Stage stage) {
     return out;
 }
 
+StagePackResult pack_stage_spilling(const RootSignature& sig, Stage stage, uint32_t& spilled_from) {
+    StagePackResult out;
+    out.stage = stage;
+    out.base = stage_base(stage);
+    out.end_sgpr = out.base;
+    spilled_from = static_cast<uint32_t>(sig.params.size());
+    if (sig.params.size() > 64) {
+        out.error = "root signature has more than 64 root parameters";
+        return out;
+    }
+    uint64_t cost = 0;
+    uint64_t next = out.base;
+    std::vector<uint32_t> first;
+    first.reserve(sig.params.size());
+    for (size_t i = 0; i < sig.params.size(); ++i) {
+        const RootParameter& p = sig.params[i];
+        if (p.type == ParamType::Constants && p.num_values == 0) {
+            out.error = "root constant parameter needs at least 1 dword";
+            return out;
+        }
+        cost += param_cost(p.type, p.num_values);
+        if (cost > kMaxD3d12Cost) {
+            out.error = "root signature exceeds the 64-dword D3D12 cost limit";
+            return out;
+        }
+        const uint64_t dwords = stage_dwords(p.type, p.num_values);
+        if (spilled_from == sig.params.size() && next + dwords > kMaxUserSgprs) spilled_from = static_cast<uint32_t>(i);
+        if (i >= spilled_from) {
+            first.push_back(kNoSgpr);
+            continue;
+        }
+        first.push_back(static_cast<uint32_t>(next));
+        next += dwords;
+    }
+    out.first_sgpr = std::move(first);
+    out.end_sgpr = static_cast<uint32_t>(next);
+    out.d3d12_cost = static_cast<uint32_t>(cost);
+    out.ok = true;
+    return out;
+}
+
 namespace {
 
 void put_u32(std::vector<uint8_t>& out, uint32_t v) {
