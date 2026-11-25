@@ -40,6 +40,7 @@
 #include "d3d12_xs_alloc_size.h"
 
 #include <algorithm>
+#include <bit>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -1190,6 +1191,14 @@ struct Probe {
         std::uint32_t count;
     };
     std::vector<Table> tables;
+    // The table each root parameter has bound now, per bind point: its index in `tables` and the user SGPR its
+    // pointer is in (a draw or dispatch raises that table's count to what the bound pipeline reads, table_reach).
+    struct Bound {
+        std::uint64_t params = 0;  // bit per root parameter with a table bound
+        std::array<std::uint32_t, 64> table{};
+        std::array<std::uint32_t, 64> sgpr{};
+    };
+    Bound compute_bound, graphics_bound;
     ID3D12RootSignature* graphics_root = nullptr;  // the last slot 34
     ID3D12RootSignature* compute_root = nullptr;   // the last slot 33
     bool rect = false;                 // topology 0x11 (RECTLIST) is set
@@ -1212,6 +1221,32 @@ struct Probe {
 constexpr std::uint32_t kMinTableDescriptors = 64;
 std::uint32_t table_count(ID3D12RootSignature* root, UINT parameter) {
     return std::max(d3d12::root_table_descriptors(root, parameter), kMinTableDescriptors);
+}
+
+// At a draw or dispatch: each bound table is copied at least as far as the bound pipeline's shaders read it at fixed
+// offsets (the index's table_extents), for a shader reading past kMinTableDescriptors. Raised only: draws this list
+// does not see (forwarded slots) may read the same table, so the fallback stays the floor.
+void table_reach(Probe* self, const Probe::Bound& bound) {
+    if (!bound.params || !self->pipeline) return;
+    std::array<std::int32_t, 32> extents{};
+    if (!d3d12::pipeline_table_extents(self->pipeline, extents)) return;
+    for (std::uint64_t m = bound.params; m; m &= m - 1) {
+        const unsigned p = unsigned(std::countr_zero(m));
+        const std::uint32_t sgpr = bound.sgpr[p];
+        if (sgpr >= extents.size() || extents[sgpr] <= 0) continue;
+        const std::uint32_t need = (std::uint32_t(extents[sgpr]) + d3d12::descriptor_size - 1) / d3d12::descriptor_size;
+        auto& t = self->tables[bound.table[p]];
+        t.count = std::max(t.count, need);
+    }
+}
+
+void bind_table(Probe* self, Probe::Bound& bound, ID3D12RootSignature* root, UINT parameter, std::uint32_t va,
+                bool compute) {
+    self->tables.push_back({va, table_count(root, parameter)});
+    if (parameter >= 64) return;
+    bound.params |= std::uint64_t(1) << parameter;
+    bound.table[parameter] = std::uint32_t(self->tables.size() - 1);
+    bound.sgpr[parameter] = d3d12::root_table_user_sgpr(root, parameter, compute);
 }
 
 void perform_writes(const std::vector<Probe::LabelWrite>& labels) {
@@ -2329,6 +2364,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         const HRESULT hr = l->Reset(allocator, reinterpret_cast<ID3D12PipelineState*>(a2));
         self->labels.clear();
         self->tables.clear();
+        self->compute_bound.params = self->graphics_bound.params = 0;
         self->graphics_root = self->compute_root = nullptr;
         self->rect = false;
         self->pipeline = nullptr;
@@ -2342,24 +2378,30 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     if (!self->open) return 0;
     switch (slot) {
     case 12:
+        table_reach(self, self->graphics_bound);
         if (!(self->rect && draw_rects(self, l, UINT(a1), UINT(a2), UINT(a3), UINT(a4))))
             l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4));
         if (self->diag) diag_snapshot_draw(self, l);
         break;
     case 13:
+        table_reach(self, self->graphics_bound);
         l->DrawIndexedInstanced(UINT(a1), UINT(a2), UINT(a3), INT(a4), UINT(a5));
         if (self->diag) diag_snapshot_draw(self, l);
         break;
     // The compute group (docs/d3d12_command_objects.md, "the compute root-binding group keeps its PC order four slots
     // later"): console 33/35/37/39/41/43/45 are PC 29/31/33/35/37/39/41. Console 80 is a Dispatch with one more word.
     case 14:
-    case 80: l->Dispatch(UINT(a1), UINT(a2), UINT(a3)); break;
+    case 80:
+        table_reach(self, self->compute_bound);
+        l->Dispatch(UINT(a1), UINT(a2), UINT(a3));
+        break;
     case 33:
+        if (self->compute_root != reinterpret_cast<ID3D12RootSignature*>(a1)) self->compute_bound.params = 0;
         self->compute_root = reinterpret_cast<ID3D12RootSignature*>(a1);
         l->SetComputeRootSignature(self->compute_root);
         break;
     case 35:  // 32-bit on the console, as the graphics table (slot 36)
-        self->tables.push_back({std::uint32_t(a2), table_count(self->compute_root, UINT(a1))});
+        bind_table(self, self->compute_bound, self->compute_root, UINT(a1), std::uint32_t(a2), true);
         l->SetComputeRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2 & 0xffffffffull});
         break;
     case 37: l->SetComputeRoot32BitConstant(UINT(a1), UINT(a2), UINT(a3)); break;
@@ -2403,11 +2445,12 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         break;
     }
     case 34:
+        if (self->graphics_root != reinterpret_cast<ID3D12RootSignature*>(a1)) self->graphics_bound.params = 0;
         self->graphics_root = reinterpret_cast<ID3D12RootSignature*>(a1);
         l->SetGraphicsRootSignature(self->graphics_root);
         break;
     case 36:  // 32-bit on the console
-        self->tables.push_back({std::uint32_t(a2), table_count(self->graphics_root, UINT(a1))});
+        bind_table(self, self->graphics_bound, self->graphics_root, UINT(a1), std::uint32_t(a2), false);
         l->SetGraphicsRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2});
         break;
     case 40: l->SetGraphicsRoot32BitConstants(UINT(a1), UINT(a2), reinterpret_cast<const void*>(a3), UINT(a4)); break;

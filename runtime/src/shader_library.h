@@ -753,6 +753,12 @@ struct ShaderEntry {
     // against the device's maxMeshOutputVertices / maxMeshOutputPrimitives when a pipeline is created. 0: not given.
     std::uint32_t max_vertices = 0;
     std::uint32_t max_primitives = 0;
+    // How far the shader's scalar loads read into the table each user SGPR points at (the index's table_extents):
+    // bytes, kTableDynamic for an offset known only at run time, 0 for a user SGPR it reads no table through.
+    // table_extents_known is false for an index made before the field existed.
+    static constexpr std::int32_t kTableDynamic = -1;
+    std::array<std::int32_t, 32> table_bytes{};
+    bool table_extents_known = false;
 };
 
 class ShaderLibrary {
@@ -1008,6 +1014,18 @@ private:
                     std::array<std::uint32_t, 4> words{};
                     for (std::size_t i = 0; i < 4; ++i) words[i] = u32(&item.array[i]);
                     e.literal_samplers.push_back(words);
+                }
+            }
+            if (const Json* t = meta.find("table_extents"); t && t->kind == Json::Kind::array) {
+                e.table_extents_known = true;
+                for (const Json& item : t->array) {
+                    if (item.kind != Json::Kind::object) continue;
+                    const std::uint32_t sgpr = u32(item.find("sgpr"));
+                    if (sgpr >= e.table_bytes.size()) continue;
+                    const Json* dynamic = item.find("dynamic");
+                    e.table_bytes[sgpr] = dynamic && dynamic->kind == Json::Kind::boolean && dynamic->boolean
+                                              ? ShaderEntry::kTableDynamic
+                                              : std::int32_t(u32(item.find("bytes")));
                 }
             }
             e.max_vertices = u32(meta.find("max_vertices"));
