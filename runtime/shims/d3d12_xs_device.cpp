@@ -5103,7 +5103,12 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         // console's size. The streamer reads such a texture whole, this many bytes (FUN_140343e80 via
         // TexStream_RegisterTexture path B), from a chunk the archive compressed whole. sp32/sp33: the PC's linear
         // size read one page of a four-page chunk (game+0x4ffd879).
-        if (count == 1 && xbox_descs[0].Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        // Only plain textures: render targets, depth and UAV textures are the layer's own, made at the PC size
+        // (sp34: 3840x2160 targets got a smaller console size than the PC image needs).
+        constexpr auto kTargetFlags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (count == 1 && xbox_descs[0].Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+            !(pc_descs[0].Flags & kTargetFlags)) {
             const auto word = static_cast<std::uint32_t>(xbox_descs[0].Layout);
             const std::uint32_t mode = word == 0 ? 5 : (word & ~0xFFu) == 0x100 ? word & 0xFF : 0;
             D3D12_RESOURCE_DESC desc = xbox_descs[0];
