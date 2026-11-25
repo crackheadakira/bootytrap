@@ -4235,6 +4235,14 @@ struct TitleTexture {
     std::uint32_t origin = 0;   // DEBUG, uncommitted: the device slot that made it (70 or 133)
     bool owned = false;         // `resource` holds a reference of the layer's (slot 70's textures; slot 133's are the title's)
     std::uint32_t view_mip = 0;  // DEBUG: the most detailed mip slot 70's view reads (mip streaming: the rest unused)
+    // A sparse image (docs/sparse_gpu_va.md section 6): a tile has memory only while its page is in slot 31's view.
+    // `bound` is the page each index was last filled from (null: unbound), `page_tile` its D3D12 tile index;
+    // `tilings` and `packed_start` are the image's GetResourceTiling.
+    bool sparse = false;
+    mutable std::vector<GpuBacking> bound;
+    mutable std::vector<std::uint32_t> page_tile;
+    std::vector<D3D12_SUBRESOURCE_TILING> tilings;
+    std::uint32_t packed_start = 0, packed_tiles = 0;
     ULONGLONG made_ms = 0;      // DEBUG, uncommitted: when
 };
 
@@ -4392,6 +4400,21 @@ TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D1
     }
     TitleTexture t{va, size, desc, resource, nullptr};
     t.swizzle = swizzle;
+    if ((swizzle == 9 || swizzle == 10) && rt::d3d12::sparse_texture(resource)) {
+        ID3D12Device* device = nullptr;
+        if (SUCCEEDED(resource->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) && device) {
+            UINT total = 0, count = desc.MipLevels;
+            D3D12_PACKED_MIP_INFO packed{};
+            D3D12_TILE_SHAPE shape{};
+            t.tilings.resize(count);
+            device->GetResourceTiling(resource, &total, &packed, &shape, &count, 0, t.tilings.data());
+            device->Release();
+            t.tilings.resize(count);
+            t.packed_start = packed.StartTileIndexInOverallResource;
+            t.packed_tiles = packed.NumTilesForPackedMips;
+            t.sparse = total != 0;
+        }
+    }
     t.made_ms = GetTickCount64();
     make_title_texture_ready(t);
     return t;
@@ -4402,7 +4425,82 @@ unsigned subresource_count(const D3D12_RESOURCE_DESC& d) {
     return std::max<unsigned>(d.MipLevels, 1) * slices;
 }
 
+// A sparse title texture follows slot 31's view page by page: an unmapped page's tile is unbound; a page mapped, moved
+// or written (`written`, DirectStorage) is detiled on its own (rt::xg::detile_page) and its tile bound and filled.
+// `written` null: every mapped page that is not bound yet.
+void sync_sparse_texture(const TitleTexture& t, const std::set<GpuBacking>* written) {
+    const std::size_t n = t.gpu_pages.size();
+    if (t.bound.size() != n) {
+        t.bound.resize(n, GpuBacking{nullptr, 0});
+        t.page_tile.resize(n, ~0u);
+    }
+    std::vector<std::uint32_t> unmap;
+    std::vector<std::uint32_t> fill;
+    for (std::uint32_t p = 0; p < n; ++p) {
+        const GpuBacking& now = t.gpu_pages[p];
+        if (!now.first) {
+            if (t.bound[p].first && t.page_tile[p] != ~0u) unmap.push_back(t.page_tile[p]);
+            t.bound[p] = {nullptr, 0};
+            continue;
+        }
+        if (t.bound[p] != now || (written && written->count(now))) fill.push_back(p);
+    }
+    if (!unmap.empty()) rt::d3d12::title_tiles(t.resource, nullptr, 0, unmap.data(), unmap.size());
+    // Texels per block side: 4 for the block-compressed formats (BC1-BC5 70-84, BC6H/BC7 94-99), else 1.
+    const UINT f = UINT(t.desc.Format);
+    const struct { UINT dim; } block{(f >= 70 && f <= 84) || (f >= 94 && f <= 99) ? 4u : 1u};
+    constexpr std::size_t kBatch = 256;
+    for (std::size_t first = 0; first < fill.size(); first += kBatch) {
+        struct Page {
+            std::uint32_t index;
+            std::vector<rt::xg::PageRect> rects;
+            std::vector<std::uint8_t> storage;
+        };
+        std::vector<Page> pages;
+        std::vector<std::uint32_t> map;
+        for (std::size_t i = first; i < fill.size() && i < first + kBatch; ++i) {
+            const std::uint32_t p = fill[i];
+            std::uint64_t section_size = 0;
+            const auto* view = static_cast<const std::uint8_t*>(gpu_section_view(t.gpu_pages[p].first, section_size));
+            if (!view || t.gpu_pages[p].second + 0x10000 > section_size) continue;
+            Page page{p, {}, {}};
+            bool tail = false;
+            std::uint32_t mip = 0, tx = 0, ty = 0;
+            if (!rt::xg::detile_page(t.desc, t.swizzle, p, view + t.gpu_pages[p].second, page.rects, page.storage, tail,
+                                     mip, tx, ty))
+                continue;
+            std::uint32_t tile = ~0u;
+            if (tail) {
+                if (t.packed_tiles) tile = t.packed_start;
+            } else if (mip < t.tilings.size() && t.tilings[mip].StartTileIndexInOverallResource != D3D12_PACKED_TILE) {
+                tile = t.tilings[mip].StartTileIndexInOverallResource + ty * t.tilings[mip].WidthInTiles + tx;
+            }
+            if (tile == ~0u) continue;
+            t.page_tile[p] = tile;
+            map.push_back(tile);
+            pages.push_back(std::move(page));
+        }
+        if (map.empty()) continue;
+        if (!rt::d3d12::title_tiles(t.resource, map.data(), map.size(), nullptr, 0)) return;
+        for (const Page& page : pages) {
+            for (const rt::xg::PageRect& r : page.rects) {
+                const UINT width = std::max<UINT>(1, UINT(t.desc.Width >> r.mip)), height = std::max<UINT>(1, t.desc.Height >> r.mip);
+                D3D12_BOX box{r.x * block.dim, r.y * block.dim, 0, std::min(width, (r.x + r.width) * block.dim),
+                              std::min(height, (r.y + r.height) * block.dim), 1};
+                if (box.left >= box.right || box.top >= box.bottom) continue;
+                t.resource->WriteToSubresource(r.mip, &box, page.storage.data() + r.offset, r.row_pitch, 0);
+            }
+            t.bound[page.index] = t.gpu_pages[page.index];
+        }
+    }
+    ++t.uploads;
+}
+
 void upload_title_texture(const TitleTexture& t) {
+    if (t.sparse && !t.gpu_pages.empty()) {
+        sync_sparse_texture(t, nullptr);
+        return;
+    }
     ++t.uploads;
     std::vector<std::uint8_t> gathered;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(t.va);
@@ -4548,8 +4646,13 @@ void refresh_title_textures() {
             if (poll && t.gpu_epoch != epoch) {
                 t.gpu_epoch = epoch;
                 if (!gpu_view_backings(t.va, t.size, now_pages)) {
-                    // None of its pages is in slot 31's view any more: a view texture (slot 70) is dead (sp41: 2,800
-                    // of them stayed live, the title never releases them as it owns none).
+                    // None of its pages is in slot 31's view any more: a sparse texture's tiles are unbound, and a
+                    // view texture (slot 70) is dead (sp41: 2,800 of them stayed live, the title never releases them
+                    // as it owns none).
+                    if (t.sparse) {
+                        t.gpu_pages = now_pages;
+                        sync_sparse_texture(t, nullptr);
+                    }
                     if (t.origin == 70) unmapped.push_back(&t);
                     continue;
                 }
@@ -4560,7 +4663,8 @@ void refresh_title_textures() {
             }
             for (std::size_t i = 0; !again && !written.empty() && i < t.gpu_pages.size(); ++i)
                 again = written.count(t.gpu_pages[i]) != 0;
-            if (again) upload_title_texture(t);
+            if (again && t.sparse) sync_sparse_texture(t, &written);
+            else if (again) upload_title_texture(t);
         } else if (title_texture_written(t)) {
             upload_title_texture(t);
         }
@@ -4626,6 +4730,32 @@ void refresh_title_textures() {
         }
     }
     bootytrap::stats::title_textures_waiting = std::int64_t(g_title_textures.size()) - ready;
+}
+
+// A title texture as a sparse image (docs/sparse_gpu_va.md section 6): a 2D single-slice texture in a 64 KiB console
+// layout whose pages are not mapped on the CPU (slot 31's view holds them) is made a reserved resource, whose tiles
+// sync_sparse_texture binds page by page. E_NOTIMPL when it does not qualify; BOOTYTRAP_SPARSE_TEXTURES=0 turns it off.
+HRESULT create_sparse_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DESC& title_desc, std::uint64_t va,
+                                    REFIID riid, void** out) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("BOOTYTRAP_SPARSE_TEXTURES");
+        return !v || *v != '0';
+    }();
+    constexpr std::uint32_t kGpuWritten = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const std::uint32_t swizzle = title_swizzle(title_desc);
+    if (!enabled || !real || (swizzle != 9 && swizzle != 10) ||
+        title_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || title_desc.DepthOrArraySize != 1 ||
+        title_desc.SampleDesc.Count > 1 || (static_cast<std::uint32_t>(title_desc.Flags) & kGpuWritten))
+        return E_NOTIMPL;
+    D3D12_RESOURCE_DESC desc = title_desc;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    const std::uint64_t size = rt::xg::tiled_size(desc, swizzle);
+    if (!size || title_range_mapped(va, size)) return E_NOTIMPL;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+    desc.Alignment = 0;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    return real->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, riid, out);
 }
 
 // Attached to a streamed texture as private data: released when the texture is destroyed, which is when the title
@@ -4843,13 +4973,18 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
             t.desc.MipLevels == desc.MipLevels && t.desc.DepthOrArraySize == desc.DepthOrArraySize)
             resource = t.resource;
     if (!resource) {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_CUSTOM;
-        heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
-        heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
-        const HRESULT hr = self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                               D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                               IID_PPV_ARGS(&resource));
+        D3D12_RESOURCE_DESC sparse_desc = desc;
+        sparse_desc.Layout = title_desc.Layout;  // the Xbox layout word: its swizzle mode
+        HRESULT hr = create_sparse_title_texture(self->real, sparse_desc, va, IID_PPV_ARGS(&resource));
+        if (FAILED(hr)) {
+            resource = nullptr;
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+            heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+            heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+            hr = self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                                     nullptr, IID_PPV_ARGS(&resource));
+        }
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 24)
             BT_INFO("d3d12_xs", "slot 70 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x -> 0x%08lx\n",
@@ -5209,6 +5344,11 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
                      "state=0x%x -> a buffer on the title's pages\n",
                      va, static_cast<int>(pc_desc.Dimension), static_cast<unsigned long long>(pc_desc.Width),
                      xbox_flags, state);
+    }
+    if (pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        SUCCEEDED(create_sparse_title_texture(self->real, pc_desc, reinterpret_cast<std::uint64_t>(va), *riid, out)) && *out) {
+        track_title_texture(reinterpret_cast<std::uint64_t>(va), pc_desc, static_cast<ID3D12Resource*>(*out));
+        return S_OK;
     }
     const HRESULT hr = handler(self->real, va, pc_desc, *riid, out);
     if (FAILED(hr)) {

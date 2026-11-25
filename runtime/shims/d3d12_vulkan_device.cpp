@@ -11587,6 +11587,12 @@ void set_global_realtime_privilege_override_for_test(int state) {
     g_global_realtime_privilege_override.store(state, std::memory_order_relaxed);
 }
 
+// Whether `resource` is a sparse image of this layer (a reserved 2D texture the driver tiles as D3D12 does).
+bool sparse_texture(ID3D12Resource* resource) {
+    Resource* r = resource ? Resource::from<Resource>(resource) : nullptr;
+    return r && r->sparse_image();
+}
+
 // Binds `map` tiles of a sparse title texture to pool tiles and unbinds `unmap` tiles, on the staging queue, so a
 // WriteToSubresource that follows fills them in order (docs/sparse_gpu_va.md section 6). False when the resource is
 // not a sparse image or the pool cannot grow.
