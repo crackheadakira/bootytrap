@@ -47,6 +47,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <cstdio>
 #include <chrono>
 #include <atomic>
@@ -625,14 +626,35 @@ public:
 
     bool separate_depth_stencil_layouts() const { return separate_; }
 
+    // A transaction (VulkanQueue::execute_now): changes after begin() are undone by rollback() and kept by commit()
+    void begin() {
+        journal_.clear();
+        journaling_ = true;
+    }
+    void commit() {
+        journal_.clear();
+        journaling_ = false;
+    }
+    void rollback() {
+        for (auto& [id, old] : journal_) {
+            if (old) entries_[id] = std::move(*old);
+            else entries_.erase(id);
+        }
+        commit();
+    }
+
     void track(ResourceId id, const ResourceBinding& resource, VkImageLayout layout) {
+        save(id);
         Entry entry{resource.mip_levels, resource.array_layers, two_planes(resource) ? 2u : 1u,
                     separate_ && two_planes(resource), {}};
         entry.layouts.assign(std::size_t(entry.mips) * entry.layers * (entry.two_planes ? 2 : 1), layout);
         entries_[id] = std::move(entry);
     }
 
-    void forget(ResourceId id) { entries_.erase(id); }
+    void forget(ResourceId id) {
+        save(id);
+        entries_.erase(id);
+    }
     bool tracked(ResourceId id) const { return entries_.count(id) != 0; }
 
     // Current layout of one D3D12 subresource; UNDEFINED when the resource or index is unknown.
@@ -675,6 +697,7 @@ public:
     void set(ResourceId id, const VkImageSubresourceRange& range, VkImageLayout layout) {
         const auto it = entries_.find(id);
         if (it == entries_.end()) return;
+        save(id);
         Entry& e = it->second;
         visit(e, range, [&](std::size_t index, VkImageAspectFlags, std::uint32_t, std::uint32_t) {
             e.layouts[index] = layout;
@@ -709,8 +732,17 @@ private:
         }
     }
 
+    // The entry as it was before the transaction's first change to it (nullopt: not tracked then)
+    void save(ResourceId id) {
+        if (!journaling_ || journal_.count(id)) return;
+        const auto it = entries_.find(id);
+        journal_.emplace(id, it == entries_.end() ? std::nullopt : std::optional<Entry>(it->second));
+    }
+
     bool separate_;
     std::unordered_map<ResourceId, Entry> entries_;
+    bool journaling_ = false;
+    std::unordered_map<ResourceId, std::optional<Entry>> journal_;
 };
 
 // Each physical slot records one non-overlapping interval. Logical queries can share slots.
