@@ -77,6 +77,175 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let r = l.out_f(v, r);
             l.write_v(w, 0, r)
         })(),
+        // f16(src0) | f16(src1) << 16, op_sel picking each half; abs clears bit 15 and neg flips it, as bit moves
+        // (measured on gfx1036)
+        "v_pack_b32_f16" => (|| {
+            let mut h = [0; 2];
+            for (k, slot) in h.iter_mut().enumerate() {
+                let mut x = l.half_src(w, k, true)?;
+                if v.abs >> k & 1 != 0 {
+                    let m = l.u(0x7FFF);
+                    x = l.uop(Op::BitwiseAnd, &[x, m]);
+                }
+                if v.neg >> k & 1 != 0 {
+                    let m = l.u(0x8000);
+                    x = l.uop(Op::BitwiseXor, &[x, m]);
+                }
+                *slot = x;
+            }
+            let k16 = l.u(16);
+            let hi = l.uop(Op::ShiftLeftLogical, &[h[1], k16]);
+            let r = l.uop(Op::BitwiseOr, &[h[0], hi]);
+            let plain = V {
+                v: &victory_shader::gfx10::Valu {
+                    dst: v.dst,
+                    ..Default::default()
+                },
+                guard: w.guard,
+            };
+            l.write_v(&plain, 0, r)
+        })(),
+        "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_exp_f16" | "v_log_f16" => (|| {
+            let x = l.half_f(w, 0)?;
+            let r = match name {
+                "v_rcp_f16" => {
+                    let one = l.fk(1.0);
+                    l.fop(Op::FDiv, &[one, x])
+                }
+                "v_sqrt_f16" => l.ext(l.t.float, Glsl::Sqrt, &[x]),
+                "v_rsq_f16" => l.ext(l.t.float, Glsl::InverseSqrt, &[x]),
+                "v_exp_f16" => l.ext(l.t.float, Glsl::Exp2, &[x]),
+                _ => l.ext(l.t.float, Glsl::Log2, &[x]),
+            };
+            let r = l.f16_omod_clamp(w, r);
+            let h = l.f16_res(r);
+            l.write_half(w, h)
+        })(),
+        // Rounded once to f16 (tools/rdna2spirv.py fma_f16_odd); fmac accumulates into the destination's low half
+        "v_fma_f16" | "v_fmac_f16" => (|| {
+            let (a, b) = (l.half_f(w, 0)?, l.half_f(w, 1)?);
+            let c = if name == "v_fmac_f16" {
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err(());
+                };
+                let d = l.get(Reg::V(reg));
+                let m = l.u(0xFFFF);
+                let lo = l.uop(Op::BitwiseAnd, &[d, m]);
+                l.f16_to_f32(lo)
+            } else {
+                l.half_f(w, 2)?
+            };
+            let r = l.fma_f16_odd(a, b, c);
+            let r = l.f16_omod_clamp(w, r);
+            let h = l.f16_res(r);
+            l.write_half(w, h)
+        })(),
+        // NMax/NMin per half; both NaN gives source 0's half (tools/rdna2spirv.py v_pk_min/max_f16)
+        "v_pk_max_f16" | "v_pk_min_f16" => (|| {
+            let v2 = l.m.vector(l.t.float, 2);
+            let mut out = [0; 2];
+            let mut raw = [[0; 2]; 2];
+            let mut vals = [[0; 2]; 2];
+            for k in 0..2 {
+                let o = *v.src.get(k).ok_or(())?;
+                let word = match o {
+                    Operand::Const(c @ 240..=248) => l.u(F16_INLINE[usize::from(c - 240)]),
+                    o => l.word(&o, 0)?,
+                };
+                let pair = l.ext(v2, Glsl::UnpackHalf2x16, &[word]);
+                for (half, (sel, neg)) in [(v.opsel, v.neg), (v.opsel_hi, v.neg_hi)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let s = u32::from(sel >> k & 1);
+                    let mut f = l.m.value(Op::CompositeExtract, l.t.float, &[pair, s]);
+                    let (off, k16) = (l.u(16 * s), l.u(16));
+                    let mut bits = l.uop(Op::BitFieldUExtract, &[word, off, k16]);
+                    if neg >> k & 1 != 0 {
+                        f = l.fop(Op::FNegate, &[f]);
+                        let m = l.u(0x8000);
+                        bits = l.uop(Op::BitwiseXor, &[bits, m]);
+                    }
+                    vals[half][k] = f;
+                    raw[half][k] = bits;
+                }
+            }
+            for half in 0..2 {
+                let g = if name == "v_pk_max_f16" {
+                    Glsl::NMax
+                } else {
+                    Glsl::NMin
+                };
+                let r = l.ext(l.t.float, g, &[vals[half][0], vals[half][1]]);
+                let r = l.f16_omod_clamp(w, r);
+                let h = l.f16_res(r);
+                let n0 = l.bop(Op::IsNan, &[vals[half][0]]);
+                let n1 = l.bop(Op::IsNan, &[vals[half][1]]);
+                let both = l.bop(Op::LogicalAnd, &[n0, n1]);
+                out[half] = if v.clamp {
+                    h
+                } else {
+                    l.select_u(both, raw[half][0], h)
+                };
+            }
+            let k16 = l.u(16);
+            let hi = l.uop(Op::ShiftLeftLogical, &[out[1], k16]);
+            let r = l.uop(Op::BitwiseOr, &[out[0], hi]);
+            let plain = V {
+                v: &victory_shader::gfx10::Valu {
+                    dst: v.dst,
+                    ..Default::default()
+                },
+                guard: w.guard,
+            };
+            l.write_v(&plain, 0, r)
+        })(),
+        // Bit-exact on the binary32 word (tools/rdna2spirv.py): zero and denormals read as zero, inf and NaN pass
+        // through; the exponent added after clamping S1 to [-512, 512], then saturating to +-inf or +-0
+        "v_ldexp_f32" => (|| {
+            let x = l.src_u(v, 0)?;
+            let n = l.src_u(v, 1)?;
+            let (k23, k8) = (l.u(23), l.u(8));
+            let e = l.uop(Op::BitFieldUExtract, &[x, k23, k8]);
+            let one = l.u(1);
+            let em1 = l.uop(Op::ISub, &[e, one]);
+            let k254 = l.u(254);
+            let isnorm = l.bop(Op::ULessThan, &[em1, k254]);
+            let zero = l.u(0);
+            let isden = l.bop(Op::IEqual, &[e, zero]);
+            let ksg = l.u(0x8000_0000);
+            let sgn = l.uop(Op::BitwiseAnd, &[x, ksg]);
+            let other = l.select_u(isden, sgn, x);
+            let k512 = l.u(512);
+            let nb = l.uop(Op::IAdd, &[n, k512]);
+            let k1025 = l.u(1025);
+            let small = l.bop(Op::ULessThan, &[nb, k1025]);
+            let k31 = l.u(31);
+            let neg = l.uop(Op::BitFieldUExtract, &[n, k31, one]);
+            let negb = l.ne0(neg);
+            let kneg = l.u(0xFFFF_FE00);
+            let lim = l.select_u(negb, kneg, k512);
+            let nc = l.select_u(small, n, lim);
+            let e2 = l.uop(Op::IAdd, &[e, nc]);
+            let e2m1 = l.uop(Op::ISub, &[e2, one]);
+            let valid = l.bop(Op::ULessThan, &[e2m1, k254]);
+            let pos = l.uop(Op::BitFieldUExtract, &[e2, k31, one]);
+            let posb = l.bop(Op::IEqual, &[pos, zero]);
+            let nz = l.ne0(e2);
+            let over = l.bop(Op::LogicalAnd, &[posb, nz]);
+            let sh = l.uop(Op::ShiftLeftLogical, &[e2, k23]);
+            let kkeep = l.u(0x807F_FFFF);
+            let keep = l.uop(Op::BitwiseAnd, &[x, kkeep]);
+            let norm = l.uop(Op::BitwiseOr, &[keep, sh]);
+            let kinf = l.u(0x7F80_0000);
+            let inf = l.uop(Op::BitwiseOr, &[sgn, kinf]);
+            let ov = l.select_u(over, inf, sgn);
+            let scaled = l.select_u(valid, norm, ov);
+            let r = l.select_u(isnorm, scaled, other);
+            let f = l.tof(r);
+            let r = l.out_f(v, f);
+            l.write_v(w, 0, r)
+        })(),
         // Rounded once, straight to f16 (tools/rdna2spirv.py fma_mix_odd), into the low or high half
         "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => (|| {
             let mut x = [0; 3];
@@ -324,7 +493,7 @@ impl Lower<'_> {
         Ok(f)
     }
 
-    fn f16_to_f32(&mut self, h: Id) -> Id {
+    pub(super) fn f16_to_f32(&mut self, h: Id) -> Id {
         let v2 = self.m.vector(self.t.float, 2);
         let pair = self.ext(v2, Glsl::UnpackHalf2x16, &[h]);
         self.m.value(Op::CompositeExtract, self.t.float, &[pair, 0])
