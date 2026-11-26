@@ -18,6 +18,8 @@ path = "src/bin/spirv_asm.rs"
 panic = "unwind"
 
 [dependencies]
+# VIctory's decoder, SSA IR and EXEC structurisation (vendor/victory-shader/UPSTREAM.md)
+victory-shader = { path = "vendor/victory-shader" }
 fancy-regex = "0.14"
 indexmap = "2"
 regex = "1"
@@ -27,3 +29,7 @@ sha2 = "0.10"
 [[bin]]
 name = "rdna2spirv"
 path = "src/main.rs"
+
+# The vendored VIctory crate is a member, so its tests run here (cargo test -p victory-shader)
+[workspace]
+members = [".", "vendor/victory-shader"]
