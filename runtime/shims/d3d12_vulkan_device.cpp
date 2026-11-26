@@ -136,6 +136,7 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
 namespace {
 
 bool title_written(std::uint64_t va, std::uint64_t size);
+bool watch_path(unsigned bit);
 
 // Every descriptor slot is this many bytes; an RTV or DSV slot holds a bootytrap::TargetView. The console's own
 // increments are open question 4 in docs/d3d12_vulkan.md; the application reads them from the device, as it must.
@@ -1358,7 +1359,7 @@ struct DeviceState {
         if (!page.section) {  // a mirror page: the title's own memory at that VA, zeros where none is readable
             const auto previous = mirror_source.find(slot);
             const bool holds_it = previous != mirror_source.end() && previous->second.first == page.offset;
-            if (!title_written(page.offset, Window::kPage) && holds_it) {
+            if (watch_path(2) && !title_written(page.offset, Window::kPage) && holds_it) {
                 ++mirror_unchanged;
                 return;
             }
@@ -2529,6 +2530,16 @@ bool title_written(std::uint64_t va, std::uint64_t size) {
     return !query || query(va, size);
 }
 
+// DEBUG: BOOTYTRAP_WRITE_WATCH_PATHS=<mask> limits the write watch to the arena copies (1) or the window's mirror pages
+// (2); the others copy as before it (default 3, both)
+bool watch_path(unsigned bit) {
+    static const unsigned mask = [] {
+        const char* v = std::getenv("BOOTYTRAP_WRITE_WATCH_PATHS");
+        return v && *v ? unsigned(std::atoi(v)) : 3u;
+    }();
+    return (mask & bit) != 0;
+}
+
 }  // namespace
 
 // memcpy that turns an access violation into false: title memory a stale descriptor names may have been released since
@@ -2600,6 +2611,11 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
                              static_cast<unsigned long long>(page * kPage), it->second ? "yes" : "no (taken or unreadable)");
         }
         if (!it->second) continue;
+        if (!watch_path(1)) {
+            const std::uint64_t from = std::max(va, page * kPage), to = std::min(va + size, (page + 1) * kPage);
+            copy_readable(state->arena.mapped + from, from, to - from);
+            continue;
+        }
         if (g_title_arena_primed.insert(page).second) {
             // The whole page once, after resetting its watch, so later copies need only the pages it reports
             title_written(page * kPage, kPage);
@@ -2886,9 +2902,12 @@ void sync_table_buffers(std::uint64_t table, unsigned count) {
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || !table || table + count * descriptor_size > state->arena.size) return;
     if (!state->arena_backed(table, count * descriptor_size)) return;
+    // One read of the whole table: the arena is BAR-mapped device memory, where every small read is a round trip
+    std::vector<std::uint8_t> copy(std::size_t(count) * descriptor_size);
+    std::memcpy(copy.data(), state->arena.mapped + table, copy.size());
     for (unsigned i = 0; i < count; ++i) {
         std::uint32_t d[4];
-        std::memcpy(d, state->arena.mapped + table + i * descriptor_size, sizeof(d));
+        std::memcpy(d, copy.data() + std::size_t(i) * descriptor_size, sizeof(d));
         if (!d[0] || (d[3] >> 30) != 0 || !d[2]) continue;  // empty, or not a buffer V#
         const std::uint64_t base = d[0] | std::uint64_t(d[1] & 0xffff) << 32;
         const std::uint64_t stride = (d[1] >> 16) & 0x3fff;
@@ -4012,6 +4031,62 @@ public:
         return cpu_copy(false, subresource, box, data, row_pitch, depth_pitch);
     }
 
+    // Many WriteToSubresource calls in one: one staging buffer and one submission instead of one each (a streamed
+    // title texture writes hundreds of page rectangles per refresh, sp88)
+    HRESULT write_regions(const TextureWrite* writes, std::size_t count) {
+        if (!image_) return E_INVALIDARG;
+        std::vector<Region> regions(count);
+        bool host = host_transfer_;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!writes[i].data || !region(writes[i].subresource, &writes[i].box, regions[i])) return E_INVALIDARG;
+            host = host && device_.context->layout(id(), writes[i].subresource) == VK_IMAGE_LAYOUT_GENERAL;
+        }
+        if (host) {
+            for (std::size_t i = 0; i < count; ++i)
+                if (const HRESULT hr = cpu_copy(true, writes[i].subresource, &writes[i].box,
+                                                const_cast<void*>(writes[i].data), writes[i].row_pitch, 0);
+                    FAILED(hr))
+                    return hr;
+            return S_OK;
+        }
+        std::vector<std::uint64_t> offsets(count), pitches(count);
+        std::uint64_t size = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const Region& r = regions[i];
+            if (!r.rows || !r.slices) continue;
+            pitches[i] = (r.row_bytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) / D3D12_TEXTURE_DATA_PITCH_ALIGNMENT *
+                         D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+            size = (size + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) / D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT *
+                   D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+            offsets[i] = size;
+            size += pitches[i] * r.rows * r.slices;
+        }
+        if (!size) return S_OK;
+        Staging staging;
+        if (!staging.create(device_, size, false)) return E_OUTOFMEMORY;
+        bootytrap::CommandList list;
+        for (std::size_t i = 0; i < count; ++i) {
+            const Region& r = regions[i];
+            if (!r.rows || !r.slices) continue;
+            auto* to = static_cast<std::byte*>(staging.mapped) + offsets[i];
+            const auto* from = static_cast<const std::byte*>(writes[i].data);
+            for (std::uint32_t z = 0; z < r.slices; ++z)
+                for (std::uint32_t y = 0; y < r.rows; ++y)
+                    std::memcpy(to + (std::uint64_t(z) * r.rows + y) * pitches[i],
+                                from + std::uint64_t(z) * writes[i].row_pitch * r.rows + std::uint64_t(y) * writes[i].row_pitch,
+                                r.row_bytes);
+            const std::uint32_t k = r.block.block;
+            const bootytrap::CopyLocation texture{id(), false, writes[i].subresource, 0, 0, 0, 0, 0};
+            const bootytrap::CopyLocation placed{staging.id(), true, 0, offsets[i],
+                                               std::uint32_t(r.row_bytes / r.block.bytes) * k, r.rows * k, r.slices,
+                                               std::uint32_t(pitches[i])};
+            if (!list.copy_texture({texture, r.box.left, r.box.top, r.box.front, placed, false, {}}))
+                return E_INVALIDARG;
+        }
+        if (!list.close()) return E_INVALIDARG;
+        return staging.execute(device_, list) ? S_OK : E_FAIL;
+    }
+
 private:
     // One subresource region in copy units: rows of texels, or of 4x4 blocks for block-compressed formats.
     struct Region {
@@ -4153,40 +4228,14 @@ private:
     // exactly as it does for the application's own copies.
     template<class Pack, class Unpack>
     HRESULT staged_copy(bool write, UINT subresource, const Region& r, const Pack& pack, const Unpack& unpack) {
-        auto& vk = device_.context->vk;
-        const VkDevice dev = device_.info.device;
         const std::uint64_t pitch = (r.row_bytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) /
                                     D3D12_TEXTURE_DATA_PITCH_ALIGNMENT * D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
-        bootytrap::ResourceBinding staging{};
-        staging.size = pitch * r.rows * r.slices;
-        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        info.size = staging.size;
-        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;  // storage: D24 depth conversion
-        device_.share(info);
-        if (vk.vkCreateBuffer(dev, &info, nullptr, &staging.buffer) != VK_SUCCESS) return E_OUTOFMEMORY;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-        void* mapped = nullptr;
-        const auto release = [&](HRESULT hr) {
-            if (memory) vk.vkFreeMemory(dev, memory, nullptr);  // unmaps it
-            vk.vkDestroyBuffer(dev, staging.buffer, nullptr);
-            return hr;
-        };
-        VkMemoryRequirements requirements{};
-        vk.vkGetBufferMemoryRequirements(dev, staging.buffer, &requirements);
-        const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::staging);
-        memory = device_.allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                  write ? 0 : VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        if (!memory || vk.vkBindBufferMemory(dev, staging.buffer, memory, 0) != VK_SUCCESS ||
-            vk.vkMapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
-            return release(E_OUTOFMEMORY);
-        if (write) pack(static_cast<std::byte*>(mapped), pitch);
-
-        // The staging buffer is a resource only for the length of this call; its ID is its binding's address,
-        // which no COM resource can share.
-        const auto staging_id = reinterpret_cast<bootytrap::ResourceId>(&staging);
+        Staging staging;
+        if (!staging.create(device_, pitch * r.rows * r.slices, !write)) return E_OUTOFMEMORY;
+        if (write) pack(static_cast<std::byte*>(staging.mapped), pitch);
         const std::uint32_t k = r.block.block;
         const bootytrap::CopyLocation texture{id(), false, subresource, 0, 0, 0, 0, 0};
-        const bootytrap::CopyLocation placed{staging_id, true, 0, 0, std::uint32_t(r.row_bytes / r.block.bytes) * k,
+        const bootytrap::CopyLocation placed{staging.id(), true, 0, 0, std::uint32_t(r.row_bytes / r.block.bytes) * k,
                                            r.rows * k, r.slices, std::uint32_t(pitch)};
         bootytrap::CopyTexture copy{};
         if (write) {
@@ -4196,30 +4245,71 @@ private:
                     {r.box.left, r.box.top, r.box.front, r.box.right, r.box.bottom, r.box.back}};
         }
         bootytrap::CommandList list;
-        if (!list.copy_texture(copy) || !list.close()) return release(E_INVALIDARG);
-        device_.context->add_resource(staging_id, staging);
-        bootytrap::ReplayResult result = bootytrap::ReplayResult::unsupported;
-        {
-            std::lock_guard lock(device_.staging_mutex);
-            if (!device_.staging_queue) {
-                device_.staging_queue = std::make_unique<bootytrap::VulkanQueue>(*device_.context, device_.info.queue,
-                                                                               device_.info.queue_family);
-            }
-            if (device_.staging_queue->ok()) {
-                const bootytrap::CommandList* lists[] = {&list};
-                result = device_.staging_queue->execute(lists);
-                if (result == bootytrap::ReplayResult::success && !device_.staging_queue->idle())
-                    result = bootytrap::ReplayResult::unsupported;
-            }
-        }
-        device_.context->remove_resource(staging_id);
-        if (result != bootytrap::ReplayResult::success) {
-            log_once("WriteToSubresource/ReadFromSubresource staging copy failed; replay result", int(result));
-            return release(E_FAIL);
-        }
-        if (!write) unpack(static_cast<const std::byte*>(mapped), pitch);
-        return release(S_OK);
+        if (!list.copy_texture(copy) || !list.close()) return E_INVALIDARG;
+        if (!staging.execute(device_, list)) return E_FAIL;
+        if (!write) unpack(static_cast<const std::byte*>(staging.mapped), pitch);
+        return S_OK;
     }
+
+    // A host-visible staging buffer for the length of one call, replayed against on the device's staging queue. Its
+    // resource ID is its binding's address, which no COM resource can share.
+    struct Staging {
+        bootytrap::ResourceBinding binding{};
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* mapped = nullptr;
+        DeviceState* device = nullptr;
+
+        bootytrap::ResourceId id() const { return reinterpret_cast<bootytrap::ResourceId>(&binding); }
+
+        bool create(DeviceState& state, std::uint64_t size, bool read_back) {
+            device = &state;
+            auto& vk = state.context->vk;
+            const VkDevice dev = state.info.device;
+            binding.size = size;
+            VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            info.size = size;
+            info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;  // storage: D24 depth conversion
+            state.share(info);
+            if (vk.vkCreateBuffer(dev, &info, nullptr, &binding.buffer) != VK_SUCCESS) return false;
+            VkMemoryRequirements requirements{};
+            vk.vkGetBufferMemoryRequirements(dev, binding.buffer, &requirements);
+            const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::staging);
+            memory = state.allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    read_back ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0);
+            return memory && vk.vkBindBufferMemory(dev, binding.buffer, memory, 0) == VK_SUCCESS &&
+                   vk.vkMapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS;
+        }
+
+        bool execute(DeviceState& state, const bootytrap::CommandList& list) {
+            state.context->add_resource(id(), binding);
+            bootytrap::ReplayResult result = bootytrap::ReplayResult::unsupported;
+            {
+                std::lock_guard lock(state.staging_mutex);
+                if (!state.staging_queue) {
+                    state.staging_queue = std::make_unique<bootytrap::VulkanQueue>(*state.context, state.info.queue,
+                                                                                 state.info.queue_family);
+                }
+                if (state.staging_queue->ok()) {
+                    const bootytrap::CommandList* lists[] = {&list};
+                    result = state.staging_queue->execute(lists);
+                    if (result == bootytrap::ReplayResult::success && !state.staging_queue->idle())
+                        result = bootytrap::ReplayResult::unsupported;
+                }
+            }
+            state.context->remove_resource(id());
+            if (result != bootytrap::ReplayResult::success)
+                log_once("WriteToSubresource/ReadFromSubresource staging copy failed; replay result", int(result));
+            return result == bootytrap::ReplayResult::success;
+        }
+
+        ~Staging() {
+            if (!device) return;
+            auto& vk = device->context->vk;
+            if (memory) vk.vkFreeMemory(device->info.device, memory, nullptr);  // unmaps it
+            if (binding.buffer) vk.vkDestroyBuffer(device->info.device, binding.buffer, nullptr);
+        }
+    };
 
     bool cpu_visible() const {
         if (heap_.Type == D3D12_HEAP_TYPE_UPLOAD || heap_.Type == D3D12_HEAP_TYPE_READBACK) return true;
@@ -12432,6 +12522,11 @@ bool sparse_texture(ID3D12Resource* resource) {
 // Binds `map` tiles of a sparse title texture to pool tiles and unbinds `unmap` tiles, on the staging queue, so a
 // WriteToSubresource that follows fills them in order (docs/sparse_gpu_va.md section 6). False when the resource is
 // not a sparse image or the pool cannot grow.
+bool write_texture_regions(ID3D12Resource* resource, const TextureWrite* writes, std::size_t count) {
+    Resource* r = resource ? Resource::from<Resource>(resource) : nullptr;
+    return r && SUCCEEDED(r->write_regions(writes, count));
+}
+
 bool title_tiles(ID3D12Resource* resource, const std::uint32_t* map, std::size_t map_count, const std::uint32_t* unmap,
                  std::size_t unmap_count) {
     DeviceState* state = g_arena_state;

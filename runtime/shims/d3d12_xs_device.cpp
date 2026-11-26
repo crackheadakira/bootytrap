@@ -3009,6 +3009,9 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             const auto* lists = reinterpret_cast<void* const*>(a2);
             if (lists && count) {
                 std::uint32_t probes = 0, n = 0;
+                // Every table the lists bind, once: a table bound in many lists or many times is walked once
+                // (its reads go through the BAR-mapped arena, sp89)
+                std::unordered_map<std::uint64_t, std::uint32_t> tables;
                 for (std::uint32_t i = 0; i < count; ++i) {
                     if (list_probe::is_probe(lists[i])) {
                         ++probes;
@@ -3017,8 +3020,8 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         labels.insert(labels.end(), writes.begin(), writes.end());
                         writes.clear();
                         for (const auto& [table, count] : probe->tables) {
-                            d3d12::sync_table_descriptors(table, count);
-                            d3d12::sync_table_buffers(table, 16);
+                            auto& most = tables[table];
+                            most = std::max<std::uint32_t>(most, count);
                         }
                         if (probe->diag) diag_tables(*probe);
                         if (probe->real && !probe->open && n < std::size(kept))
@@ -3026,6 +3029,10 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                     } else if (n < std::size(kept)) {
                         kept[n++] = reinterpret_cast<std::uint64_t>(lists[i]);
                     }
+                }
+                for (const auto& [table, most] : tables) {
+                    d3d12::sync_table_descriptors(table, most);
+                    d3d12::sync_table_buffers(table, 16);
                 }
                 if (probes) d3d12::diff_placed_heaps();
                 if (probes) {
@@ -4603,16 +4610,20 @@ void sync_sparse_texture(const TitleTexture& t, const std::set<GpuBacking>* writ
         }
         if (map.empty()) continue;
         if (!rt::d3d12::title_tiles(t.resource, map.data(), map.size(), nullptr, 0)) return;
+        std::vector<rt::d3d12::TextureWrite> writes;
         for (const Page& page : pages) {
             for (const rt::xg::PageRect& r : page.rects) {
                 const UINT width = std::max<UINT>(1, UINT(t.desc.Width >> r.mip)), height = std::max<UINT>(1, t.desc.Height >> r.mip);
                 D3D12_BOX box{r.x * block.dim, r.y * block.dim, 0, std::min(width, (r.x + r.width) * block.dim),
                               std::min(height, (r.y + r.height) * block.dim), 1};
                 if (box.left >= box.right || box.top >= box.bottom) continue;
-                t.resource->WriteToSubresource(r.mip, &box, page.storage.data() + r.offset, r.row_pitch, 0);
+                writes.push_back({r.mip, box, page.storage.data() + r.offset, r.row_pitch});
             }
             t.bound[page.index] = t.gpu_pages[page.index];
         }
+        if (!writes.empty() && !rt::d3d12::write_texture_regions(t.resource, writes.data(), writes.size()))
+            for (const rt::d3d12::TextureWrite& w : writes)
+                t.resource->WriteToSubresource(w.subresource, &w.box, w.data, w.row_pitch, 0);
     }
     ++t.uploads;
 }

@@ -180,9 +180,9 @@ whose `+12` is a multiple of 16 and fits in the tail after the last stream; in `
 ### Viewing a header in ImHex
 
 [tools/imhex/rpf9.hexpat](../tools/imhex/rpf9.hexpat) is a pattern for the [ImHex](https://imhex.werwolv.net/) hex
-editor. It names the magic, the data offset at `+4` and the trailer size at `+12`, shows the u32 at `+8` unnamed,
-and shows the range from `+0x10` to the data offset (the rest of the header and the TOC) as one opaque byte array.
-It decodes nothing in that range. `python -I tests/test_imhex_patterns.py` runs it on a synthetic header when ImHex is installed.
+editor. It shows the 0x40-byte header (the magic, the data offset at `+4`, the trailer size at `+12`, and the other
+words by offset with the values seen in the 22 archives of the 1.0.2.1 package; `+0x34..+0x3F` is zero) and the
+range from `+0x40` to the data offset as the TOC, one opaque byte array. It decodes nothing in that range. `python -I tests/test_imhex_patterns.py` runs it on a synthetic header when ImHex is installed.
 
 ## Limits
 
