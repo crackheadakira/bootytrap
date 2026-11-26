@@ -1,0 +1,316 @@
+// Each enum keeps its variants' names, so the test below checks every one against the grammar
+macro_rules! spirv_enum {
+    ($name:ident: $repr:ty, $kind:literal { $($v:ident = $n:expr,)* }) => {
+        #[repr($repr)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($v = $n,)*
+        }
+
+        impl $name {
+            pub const KIND: &str = $kind;
+            pub const ALL: &[(&str, u32)] = &[$((stringify!($v), $n),)*];
+
+            pub fn word(self) -> u32 {
+                self as u32
+            }
+        }
+    };
+}
+
+spirv_enum! {
+    Op: u16, "Op" {
+        Undef = 1,
+        Name = 5,
+        Extension = 10,
+        ExtInstImport = 11,
+        ExtInst = 12,
+        MemoryModel = 14,
+        EntryPoint = 15,
+        ExecutionMode = 16,
+        Capability = 17,
+        TypeVoid = 19,
+        TypeBool = 20,
+        TypeInt = 21,
+        TypeFloat = 22,
+        TypeVector = 23,
+        TypeArray = 28,
+        TypeRuntimeArray = 29,
+        TypeStruct = 30,
+        TypePointer = 32,
+        TypeFunction = 33,
+        ConstantTrue = 41,
+        ConstantFalse = 42,
+        Constant = 43,
+        Function = 54,
+        FunctionEnd = 56,
+        Variable = 59,
+        Load = 61,
+        Store = 62,
+        AccessChain = 65,
+        Decorate = 71,
+        MemberDecorate = 72,
+        CompositeExtract = 81,
+        ConvertFToU = 109,
+        ConvertFToS = 110,
+        ConvertSToF = 111,
+        ConvertUToF = 112,
+        UConvert = 113,
+        SConvert = 114,
+        ConvertUToPtr = 120,
+        Bitcast = 124,
+        SNegate = 126,
+        FNegate = 127,
+        IAdd = 128,
+        FAdd = 129,
+        ISub = 130,
+        FSub = 131,
+        IMul = 132,
+        FMul = 133,
+        UDiv = 134,
+        FDiv = 136,
+        IAddCarry = 149,
+        ISubBorrow = 150,
+        UMulExtended = 151,
+        SMulExtended = 152,
+        IsNan = 156,
+        IsInf = 157,
+        LogicalEqual = 164,
+        LogicalNotEqual = 165,
+        LogicalOr = 166,
+        LogicalAnd = 167,
+        LogicalNot = 168,
+        Select = 169,
+        IEqual = 170,
+        INotEqual = 171,
+        UGreaterThan = 172,
+        SGreaterThan = 173,
+        UGreaterThanEqual = 174,
+        SGreaterThanEqual = 175,
+        ULessThan = 176,
+        SLessThan = 177,
+        ULessThanEqual = 178,
+        SLessThanEqual = 179,
+        FOrdEqual = 180,
+        FUnordEqual = 181,
+        FOrdNotEqual = 182,
+        FUnordNotEqual = 183,
+        FOrdLessThan = 184,
+        FUnordLessThan = 185,
+        FOrdGreaterThan = 186,
+        FUnordGreaterThan = 187,
+        FOrdLessThanEqual = 188,
+        FUnordLessThanEqual = 189,
+        FOrdGreaterThanEqual = 190,
+        FUnordGreaterThanEqual = 191,
+        ShiftRightLogical = 194,
+        ShiftRightArithmetic = 195,
+        ShiftLeftLogical = 196,
+        BitwiseOr = 197,
+        BitwiseXor = 198,
+        BitwiseAnd = 199,
+        Not = 200,
+        BitFieldInsert = 201,
+        BitFieldSExtract = 202,
+        BitFieldUExtract = 203,
+        BitReverse = 204,
+        BitCount = 205,
+        Phi = 245,
+        LoopMerge = 246,
+        SelectionMerge = 247,
+        Label = 248,
+        Branch = 249,
+        BranchConditional = 250,
+        Switch = 251,
+        Return = 253,
+        Unreachable = 255,
+        GroupNonUniformBroadcastFirst = 338,
+        GroupNonUniformBallot = 339,
+    }
+}
+
+spirv_enum! {
+    Glsl: u32, "GLSL.std.450" {
+        RoundEven = 2,
+        Trunc = 3,
+        FAbs = 4,
+        SAbs = 5,
+        Floor = 8,
+        Ceil = 9,
+        Fract = 10,
+        Sin = 13,
+        Cos = 14,
+        Exp2 = 29,
+        Log2 = 30,
+        Sqrt = 31,
+        InverseSqrt = 32,
+        UMin = 38,
+        SMin = 39,
+        UMax = 41,
+        SMax = 42,
+        FClamp = 43,
+        Fma = 50,
+        FindILsb = 73,
+        FindSMsb = 74,
+        FindUMsb = 75,
+        NMin = 79,
+        NMax = 80,
+    }
+}
+
+spirv_enum! {
+    Capability: u32, "Capability" {
+        Shader = 1,
+        Float16 = 9,
+        Float64 = 10,
+        Int64 = 11,
+        Int16 = 22,
+        GroupNonUniform = 61,
+        GroupNonUniformBallot = 64,
+        DenormPreserve = 4464,
+        SignedZeroInfNanPreserve = 4466,
+        PhysicalStorageBufferAddresses = 5347,
+    }
+}
+
+spirv_enum! {
+    AddressingModel: u32, "AddressingModel" {
+        Logical = 0,
+        PhysicalStorageBuffer64 = 5348,
+    }
+}
+
+spirv_enum! {
+    MemoryModel: u32, "MemoryModel" {
+        GLSL450 = 1,
+    }
+}
+
+spirv_enum! {
+    ExecutionModel: u32, "ExecutionModel" {
+        GLCompute = 5,
+    }
+}
+
+spirv_enum! {
+    ExecutionMode: u32, "ExecutionMode" {
+        LocalSize = 17,
+        DenormPreserve = 4459,
+        SignedZeroInfNanPreserve = 4461,
+    }
+}
+
+spirv_enum! {
+    StorageClass: u32, "StorageClass" {
+        Input = 1,
+        Function = 7,
+        PushConstant = 9,
+        PhysicalStorageBuffer = 5349,
+    }
+}
+
+spirv_enum! {
+    Decoration: u32, "Decoration" {
+        Block = 2,
+        ArrayStride = 6,
+        BuiltIn = 11,
+        Offset = 35,
+    }
+}
+
+spirv_enum! {
+    BuiltIn: u32, "BuiltIn" {
+        WorkgroupId = 26,
+        LocalInvocationId = 27,
+        SubgroupLocalInvocationId = 41,
+    }
+}
+
+spirv_enum! {
+    Scope: u32, "Scope" {
+        Subgroup = 3,
+    }
+}
+
+spirv_enum! {
+    MemoryAccess: u32, "MemoryAccess" {
+        Aligned = 2,
+    }
+}
+
+spirv_enum! {
+    SelectionControl: u32, "SelectionControl" {
+        None = 0,
+    }
+}
+
+spirv_enum! {
+    LoopControl: u32, "LoopControl" {
+        None = 0,
+    }
+}
+
+spirv_enum! {
+    FunctionControl: u32, "FunctionControl" {
+        None = 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tables::{BIT_ENUMS, GLSL_STD_450, INSTRUCTIONS, VALUE_ENUMS};
+    use super::*;
+
+    type Table = [(
+        &'static str,
+        &'static [(&'static str, u32, &'static [&'static str])],
+    )];
+
+    fn check(kind: &str, ours: &[(&str, u32)], grammar: impl Fn(&str) -> Option<u32>) {
+        for &(name, value) in ours {
+            assert_eq!(grammar(name), Some(value), "{kind} {name}");
+        }
+    }
+
+    fn in_table(tables: &'static Table, kind: &str) -> impl Fn(&str) -> Option<u32> {
+        let (_, entries) = tables
+            .iter()
+            .find(|t| t.0 == kind)
+            .unwrap_or_else(|| panic!("no {kind} in the grammar"));
+        move |name| entries.iter().find(|e| e.0 == name).map(|e| e.1)
+    }
+
+    #[test]
+    fn enums_match_the_grammar() {
+        check(Op::KIND, Op::ALL, |name| {
+            INSTRUCTIONS
+                .iter()
+                .find(|i| i.name.strip_prefix("Op") == Some(name))
+                .map(|i| i.opcode as u32)
+        });
+        check(Glsl::KIND, Glsl::ALL, |name| {
+            GLSL_STD_450.iter().find(|g| g.0 == name).map(|g| g.1)
+        });
+        for (kind, all) in [
+            (Capability::KIND, Capability::ALL),
+            (AddressingModel::KIND, AddressingModel::ALL),
+            (MemoryModel::KIND, MemoryModel::ALL),
+            (ExecutionModel::KIND, ExecutionModel::ALL),
+            (ExecutionMode::KIND, ExecutionMode::ALL),
+            (StorageClass::KIND, StorageClass::ALL),
+            (Decoration::KIND, Decoration::ALL),
+            (BuiltIn::KIND, BuiltIn::ALL),
+            (Scope::KIND, Scope::ALL),
+        ] {
+            check(kind, all, in_table(&VALUE_ENUMS, kind));
+        }
+        for (kind, all) in [
+            (MemoryAccess::KIND, MemoryAccess::ALL),
+            (SelectionControl::KIND, SelectionControl::ALL),
+            (LoopControl::KIND, LoopControl::ALL),
+            (FunctionControl::KIND, FunctionControl::ALL),
+        ] {
+            check(kind, all, in_table(&BIT_ENUMS, kind));
+        }
+    }
+}

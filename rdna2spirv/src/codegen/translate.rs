@@ -51,7 +51,7 @@ pub fn ds_const_extent(op: &str, key: &str, value: i128) -> i128 {
 }
 
 /// `cs_dispatch_state`: (COMPUTE_PGM_RSRC2, group x, y, z) from the FSSM header or an FSPX program's kind-0 entry.
-fn cs_dispatch_state(path: &str, name: &str) -> R<(u32, i64, i64, i64)> {
+pub fn cs_dispatch_state(path: &str, name: &str) -> R<(u32, i64, i64, i64)> {
     let (fssm, _, meta) = native_paths(path, name);
     if fssm.is_file() || !meta.is_file() {
         let hdr =

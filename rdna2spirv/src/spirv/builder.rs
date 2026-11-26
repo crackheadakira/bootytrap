@@ -1,42 +1,11 @@
 use std::collections::HashMap;
 
-pub type Id = u32;
+use super::enums::{
+    AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel, MemoryModel, Op,
+    StorageClass,
+};
 
-pub mod op {
-    pub const NAME: u16 = 5;
-    pub const EXT_INST_IMPORT: u16 = 11;
-    pub const MEMORY_MODEL: u16 = 14;
-    pub const ENTRY_POINT: u16 = 15;
-    pub const EXECUTION_MODE: u16 = 16;
-    pub const CAPABILITY: u16 = 17;
-    pub const TYPE_VOID: u16 = 19;
-    pub const TYPE_BOOL: u16 = 20;
-    pub const TYPE_INT: u16 = 21;
-    pub const TYPE_FLOAT: u16 = 22;
-    pub const TYPE_VECTOR: u16 = 23;
-    pub const TYPE_POINTER: u16 = 32;
-    pub const TYPE_FUNCTION: u16 = 33;
-    pub const CONSTANT_TRUE: u16 = 41;
-    pub const CONSTANT_FALSE: u16 = 42;
-    pub const CONSTANT: u16 = 43;
-    pub const UNDEF: u16 = 1;
-    pub const FUNCTION: u16 = 54;
-    pub const FUNCTION_END: u16 = 56;
-    pub const VARIABLE: u16 = 59;
-    pub const LOAD: u16 = 61;
-    pub const STORE: u16 = 62;
-    pub const SELECT: u16 = 169;
-    pub const IEQUAL: u16 = 170;
-    pub const PHI: u16 = 245;
-    pub const LOOP_MERGE: u16 = 246;
-    pub const SELECTION_MERGE: u16 = 247;
-    pub const LABEL: u16 = 248;
-    pub const BRANCH: u16 = 249;
-    pub const BRANCH_CONDITIONAL: u16 = 250;
-    pub const SWITCH: u16 = 251;
-    pub const RETURN: u16 = 253;
-    pub const UNREACHABLE: u16 = 255;
-}
+pub type Id = u32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
@@ -45,9 +14,12 @@ enum Key {
     Int(u32, bool),
     Float(u32),
     Vector(Id, u32),
-    Pointer(u32, Id),
+    Pointer(StorageClass, Id),
     Function(Id),
+    Array(Id, Id),
+    RuntimeArray(Id),
     Constant(Id, u32),
+    Constant64(Id, u64),
     True,
     False,
     Undef(Id),
@@ -69,8 +41,8 @@ pub struct Module {
     interned: HashMap<Key, Id>,
 }
 
-fn words(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
-    out.push(((operands.len() as u32 + 1) << 16) | u32::from(opcode));
+fn words(out: &mut Vec<u32>, opcode: Op, operands: &[u32]) {
+    out.push(((operands.len() as u32 + 1) << 16) | opcode.word());
     out.extend_from_slice(operands);
 }
 
@@ -99,38 +71,38 @@ impl Module {
         self.next - 1
     }
 
-    pub fn capability(&mut self, cap: u32) {
-        words(&mut self.capabilities, op::CAPABILITY, &[cap]);
+    pub fn capability(&mut self, cap: Capability) {
+        words(&mut self.capabilities, Op::Capability, &[cap.word()]);
     }
 
-    pub fn memory_model(&mut self, addressing: u32, memory: u32) {
+    pub fn memory_model(&mut self, addressing: AddressingModel, memory: MemoryModel) {
         words(
             &mut self.memory_model,
-            op::MEMORY_MODEL,
-            &[addressing, memory],
+            Op::MemoryModel,
+            &[addressing.word(), memory.word()],
         );
     }
 
-    pub fn entry_point(&mut self, model: u32, f: Id, name: &str, interface: &[Id]) {
-        let mut ops = vec![model, f];
+    pub fn entry_point(&mut self, model: ExecutionModel, f: Id, name: &str, interface: &[Id]) {
+        let mut ops = vec![model.word(), f];
         ops.extend(string(name));
         ops.extend_from_slice(interface);
-        words(&mut self.entry_points, op::ENTRY_POINT, &ops);
+        words(&mut self.entry_points, Op::EntryPoint, &ops);
     }
 
-    pub fn execution_mode(&mut self, f: Id, mode: u32, literals: &[u32]) {
-        let mut ops = vec![f, mode];
+    pub fn execution_mode(&mut self, f: Id, mode: ExecutionMode, literals: &[u32]) {
+        let mut ops = vec![f, mode.word()];
         ops.extend_from_slice(literals);
-        words(&mut self.modes, op::EXECUTION_MODE, &ops);
+        words(&mut self.modes, Op::ExecutionMode, &ops);
     }
 
     pub fn name(&mut self, target: Id, name: &str) {
         let mut ops = vec![target];
         ops.extend(string(name));
-        words(&mut self.names, op::NAME, &ops);
+        words(&mut self.names, Op::Name, &ops);
     }
 
-    fn intern(&mut self, key: Key, opcode: u16, operands: &[u32], typed: bool) -> Id {
+    fn intern(&mut self, key: Key, opcode: Op, operands: &[u32], typed: bool) -> Id {
         if let Some(&id) = self.interned.get(&key) {
             return id;
         }
@@ -150,17 +122,17 @@ impl Module {
     }
 
     pub fn void(&mut self) -> Id {
-        self.intern(Key::Void, op::TYPE_VOID, &[], false)
+        self.intern(Key::Void, Op::TypeVoid, &[], false)
     }
 
     pub fn bool(&mut self) -> Id {
-        self.intern(Key::Bool, op::TYPE_BOOL, &[], false)
+        self.intern(Key::Bool, Op::TypeBool, &[], false)
     }
 
     pub fn int(&mut self, width: u32, signed: bool) -> Id {
         self.intern(
             Key::Int(width, signed),
-            op::TYPE_INT,
+            Op::TypeInt,
             &[width, u32::from(signed)],
             false,
         )
@@ -171,50 +143,138 @@ impl Module {
     }
 
     pub fn float(&mut self, width: u32) -> Id {
-        self.intern(Key::Float(width), op::TYPE_FLOAT, &[width], false)
+        self.intern(Key::Float(width), Op::TypeFloat, &[width], false)
     }
 
     pub fn vector(&mut self, component: Id, count: u32) -> Id {
         self.intern(
             Key::Vector(component, count),
-            op::TYPE_VECTOR,
+            Op::TypeVector,
             &[component, count],
             false,
         )
     }
 
-    pub fn pointer(&mut self, storage: u32, pointee: Id) -> Id {
+    pub fn pointer(&mut self, storage: StorageClass, pointee: Id) -> Id {
         self.intern(
             Key::Pointer(storage, pointee),
-            op::TYPE_POINTER,
-            &[storage, pointee],
+            Op::TypePointer,
+            &[storage.word(), pointee],
             false,
         )
     }
 
     pub fn function_type(&mut self, ret: Id) -> Id {
-        self.intern(Key::Function(ret), op::TYPE_FUNCTION, &[ret], false)
+        self.intern(Key::Function(ret), Op::TypeFunction, &[ret], false)
     }
 
     pub fn constant(&mut self, ty: Id, value: u32) -> Id {
-        self.intern(Key::Constant(ty, value), op::CONSTANT, &[ty, value], true)
+        self.intern(Key::Constant(ty, value), Op::Constant, &[ty, value], true)
+    }
+
+    pub fn constant64(&mut self, ty: Id, value: u64) -> Id {
+        self.intern(
+            Key::Constant64(ty, value),
+            Op::Constant,
+            &[ty, value as u32, (value >> 32) as u32],
+            true,
+        )
     }
 
     pub fn constant_bool(&mut self, value: bool) -> Id {
         let ty = self.bool();
         if value {
-            self.intern(Key::True, op::CONSTANT_TRUE, &[ty], true)
+            self.intern(Key::True, Op::ConstantTrue, &[ty], true)
         } else {
-            self.intern(Key::False, op::CONSTANT_FALSE, &[ty], true)
+            self.intern(Key::False, Op::ConstantFalse, &[ty], true)
         }
     }
 
     pub fn undef(&mut self, ty: Id) -> Id {
-        self.intern(Key::Undef(ty), op::UNDEF, &[ty], true)
+        self.intern(Key::Undef(ty), Op::Undef, &[ty], true)
     }
 
-    pub fn emit(&mut self, opcode: u16, operands: &[u32]) {
+    pub fn emit(&mut self, opcode: Op, operands: &[u32]) {
         words(&mut self.code, opcode, operands);
+    }
+
+    pub fn array(&mut self, element: Id, length: Id) -> Id {
+        self.intern(
+            Key::Array(element, length),
+            Op::TypeArray,
+            &[element, length],
+            false,
+        )
+    }
+
+    /// A runtime array with its ArrayStride decoration
+    pub fn runtime_array(&mut self, element: Id, stride: u32) -> Id {
+        if let Some(&id) = self.interned.get(&Key::RuntimeArray(element)) {
+            return id;
+        }
+        let id = self.intern(
+            Key::RuntimeArray(element),
+            Op::TypeRuntimeArray,
+            &[element],
+            false,
+        );
+        self.decorate(id, Decoration::ArrayStride, &[stride]);
+        id
+    }
+
+    pub fn struct_type(&mut self, members: &[Id]) -> Id {
+        let id = self.id();
+        let mut ops = vec![id];
+        ops.extend_from_slice(members);
+        words(&mut self.globals, Op::TypeStruct, &ops);
+        id
+    }
+
+    pub fn global_variable(&mut self, ptr: Id, storage: StorageClass) -> Id {
+        let id = self.id();
+        words(&mut self.globals, Op::Variable, &[ptr, id, storage.word()]);
+        id
+    }
+
+    pub fn decorate(&mut self, target: Id, decoration: Decoration, literals: &[u32]) {
+        let mut ops = vec![target, decoration.word()];
+        ops.extend_from_slice(literals);
+        words(&mut self.decorations, Op::Decorate, &ops);
+    }
+
+    pub fn member_decorate(
+        &mut self,
+        target: Id,
+        member: u32,
+        decoration: Decoration,
+        literals: &[u32],
+    ) {
+        let mut ops = vec![target, member, decoration.word()];
+        ops.extend_from_slice(literals);
+        words(&mut self.decorations, Op::MemberDecorate, &ops);
+    }
+
+    pub fn ext_inst_import(&mut self, name: &str) -> Id {
+        let id = self.id();
+        let mut ops = vec![id];
+        ops.extend(string(name));
+        words(&mut self.imports, Op::ExtInstImport, &ops);
+        id
+    }
+
+    pub fn extension(&mut self, name: &str) {
+        words(&mut self.extensions, Op::Extension, &string(name));
+    }
+
+    /// A value-producing instruction in function code
+    pub fn value(&mut self, opcode: Op, ty: Id, operands: &[u32]) -> Id {
+        let id = self.id();
+        let mut ops = Vec::with_capacity(operands.len() + 2);
+        ops.push(ty);
+        ops.push(id);
+        ops.extend_from_slice(operands);
+        words(&mut self.code, opcode, &ops);
+        id
     }
 
     pub fn finish(self) -> Vec<u32> {
@@ -234,56 +294,5 @@ impl Module {
             out.extend_from_slice(part);
         }
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::op;
-
-    #[test]
-    fn opcodes_match_the_grammar() {
-        let named = [
-            ("OpName", op::NAME),
-            ("OpExtInstImport", op::EXT_INST_IMPORT),
-            ("OpMemoryModel", op::MEMORY_MODEL),
-            ("OpEntryPoint", op::ENTRY_POINT),
-            ("OpExecutionMode", op::EXECUTION_MODE),
-            ("OpCapability", op::CAPABILITY),
-            ("OpTypeVoid", op::TYPE_VOID),
-            ("OpTypeBool", op::TYPE_BOOL),
-            ("OpTypeInt", op::TYPE_INT),
-            ("OpTypeFloat", op::TYPE_FLOAT),
-            ("OpTypeVector", op::TYPE_VECTOR),
-            ("OpTypePointer", op::TYPE_POINTER),
-            ("OpTypeFunction", op::TYPE_FUNCTION),
-            ("OpConstantTrue", op::CONSTANT_TRUE),
-            ("OpConstantFalse", op::CONSTANT_FALSE),
-            ("OpConstant", op::CONSTANT),
-            ("OpUndef", op::UNDEF),
-            ("OpFunction", op::FUNCTION),
-            ("OpFunctionEnd", op::FUNCTION_END),
-            ("OpVariable", op::VARIABLE),
-            ("OpLoad", op::LOAD),
-            ("OpStore", op::STORE),
-            ("OpSelect", op::SELECT),
-            ("OpIEqual", op::IEQUAL),
-            ("OpPhi", op::PHI),
-            ("OpLoopMerge", op::LOOP_MERGE),
-            ("OpSelectionMerge", op::SELECTION_MERGE),
-            ("OpLabel", op::LABEL),
-            ("OpBranch", op::BRANCH),
-            ("OpBranchConditional", op::BRANCH_CONDITIONAL),
-            ("OpSwitch", op::SWITCH),
-            ("OpReturn", op::RETURN),
-            ("OpUnreachable", op::UNREACHABLE),
-        ];
-        for (name, code) in named {
-            let grammar = super::super::tables::INSTRUCTIONS
-                .iter()
-                .find(|i| i.name == name)
-                .unwrap_or_else(|| panic!("{name} not in the grammar"));
-            assert_eq!(u32::from(code), grammar.opcode as u32, "{name}");
-        }
     }
 }
