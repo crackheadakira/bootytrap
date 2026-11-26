@@ -968,6 +968,14 @@ int wmain(int argc, wchar_t** argv) {
         write_watch::install();
         gen_watch::install(main_module.base);
         loader_watch::install(main_module.base);
+#ifdef BOOTYTRAP_VULKAN_DEVICE
+        // The title commits GPU-visible memory before it creates its device: the Vulkan device it will get is made
+        // now, so title memory can live in GPU memory slabs from the first allocation (docs/sparse_gpu_va.md)
+        if (const char* backend = std::getenv("BOOTYTRAP_D3D12"); backend && std::strcmp(backend, "vulkan") == 0) {
+            if (FAILED(rt::d3d12::create_vulkan_core(rt::d3d12::QueueTestSettings::ignore)))
+                std::fprintf(stderr, "warning: the Vulkan device could not be made at startup\n");
+        }
+#endif
         const int code = rt::process::run_entry(main_module.base + main_module.entry_rva);
         std::fflush(stdout);
         std::printf("game exited with code %d\n", code);

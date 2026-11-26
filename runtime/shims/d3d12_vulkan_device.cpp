@@ -36,6 +36,7 @@
 #include "../src/vulkan13_features.h"
 
 #include <vulkan/vulkan_win32.h>
+#include "../src/title_memory.h"
 #ifdef _MSC_VER
 #pragma comment(lib, "advapi32.lib")
 #endif
@@ -12418,9 +12419,10 @@ HRESULT create_dxgi_factory(ID3D12Device* device, REFIID riid, void** out) {
 
 // Creates its own Vulkan instance and a Vulkan 1.3 device, or a 1.2 device with VK_KHR_dynamic_rendering and
 // VK_KHR_synchronization2 (vulkan13_features.h). BOOTYTRAP_VK_VALIDATION=1 adds VK_LAYER_KHRONOS_validation.
-HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettings queue_test_settings) {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+namespace {
+
+// The Vulkan instance, device and queues the standalone device runs on, without the D3D12 device object.
+HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInfo& core_info, OwnedRuntime& core_owned) {
     static const HMODULE library = LoadLibraryA("vulkan-1.dll");
     const auto get = library ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
                                    reinterpret_cast<void*>(GetProcAddress(library, "vkGetInstanceProcAddr")))
@@ -12920,6 +12922,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
             *v13.next() = &map_placed;
         }
     }
+    info.external_memory_win32 = has_device_extension(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
     VkPhysicalDeviceMaintenance5FeaturesKHR maintenance5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
     if (has_device_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &maintenance5};
@@ -13117,6 +13120,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
     info.swapchain_colorspace = info.presentation && swapchain_colorspace_enabled;
     if (info.custom_border_color) device_extensions.push_back(custom_border_name);
     if (info.host_pointer_alignment) device_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    if (info.external_memory_win32) device_extensions.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
     device_info.enabledExtensionCount = std::uint32_t(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.empty() ? nullptr : device_extensions.data();
     if (vkCreateDevice(info.physical, &device_info, nullptr, &owned.device) != VK_SUCCESS)
@@ -13177,6 +13181,132 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
                      chosen.limits.maxPushConstantsSize);
     }
 
+    core_info = info;
+    core_owned = owned;
+    return S_OK;
+}
+
+// The core made once, at startup when the title's GPU memory needs a device before D3D12XboxCreateDevice (the title
+// commits 3.5 GB of GPU-visible memory first: docs/sparse_gpu_va.md, "Title memory slabs"), or by the first device.
+struct VulkanCore {
+    VulkanDeviceInfo info;
+    OwnedRuntime owned;
+    bool taken = false;  // a Device owns it
+};
+std::mutex g_core_mutex;
+std::unique_ptr<VulkanCore> g_core;
+
+}  // namespace
+
+namespace {
+
+bootytrap::title_memory::Slabs g_slabs;
+std::atomic<bool> g_slabs_ready{false};
+
+// The memory types a sparse window buffer takes: only those can be bound into the window
+std::uint32_t window_memory_types(const VulkanDeviceInfo& info) {
+    const auto get = reinterpret_cast<PFN_vkGetDeviceProcAddr>(info.get_instance_proc(info.instance, "vkGetDeviceProcAddr"));
+    const auto create = reinterpret_cast<PFN_vkCreateBuffer>(get(info.device, "vkCreateBuffer"));
+    const auto requirements =
+        reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(get(info.device, "vkGetBufferMemoryRequirements"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyBuffer>(get(info.device, "vkDestroyBuffer"));
+    VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    b.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+    b.size = bootytrap::title_memory::kPage;
+    b.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (!create || !requirements || !destroy || create(info.device, &b, nullptr, &buffer) != VK_SUCCESS) return 0;
+    VkMemoryRequirements r{};
+    requirements(info.device, buffer, &r);
+    destroy(info.device, buffer, nullptr);
+    return r.memoryTypeBits;
+}
+
+// BOOTYTRAP_SLAB_SELFTEST=1: one page per placement, aliased at two addresses, written at one and read at the other
+void slab_selftest() {
+    using namespace bootytrap::title_memory;
+    for (const Placement p : {Placement::vram, Placement::gtt}) {
+        const auto pages = g_slabs.allocate(p, kPage);
+        auto* region = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4 * kPage, MEM_RESERVE, PAGE_NOACCESS));
+        auto* a = pages && region ? static_cast<volatile std::uint32_t*>(g_slabs.map(*pages, 0, kPage, region)) : nullptr;
+        auto* b = a ? static_cast<volatile std::uint32_t*>(g_slabs.map(*pages, 0, kPage, region + 2 * kPage)) : nullptr;
+        bool ok = a && b;
+        if (ok) {
+            a[3] = 0x5eed1234;
+            b[9] = 0xbeefcafe;
+            ok = b[3] == 0x5eed1234 && a[9] == 0xbeefcafe;
+        }
+        BT_INFO("title memory", "slab self-test (%s): %s\n", p == Placement::vram ? "VRAM" : "GTT", ok ? "PASS" : "FAIL");
+        if (a) g_slabs.unmap(pages->memory, const_cast<std::uint32_t*>(a), kPage);
+        if (b) g_slabs.unmap(pages->memory, const_cast<std::uint32_t*>(b), kPage);
+        if (pages) g_slabs.free(*pages);
+    }
+}
+
+void init_slabs(const VulkanDeviceInfo& info) {
+    if (!info.external_memory_win32 || !info.map_memory_placed) {
+        BT_INFO("title memory", "no slabs: VK_KHR_external_memory_win32 %s, map_memory_placed %s\n",
+                info.external_memory_win32 ? "yes" : "no", info.map_memory_placed ? "yes" : "no");
+        return;
+    }
+    const auto get = reinterpret_cast<PFN_vkGetDeviceProcAddr>(info.get_instance_proc(info.instance, "vkGetDeviceProcAddr"));
+    const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        info.get_instance_proc(info.instance, "vkGetPhysicalDeviceMemoryProperties"));
+    VkPhysicalDeviceMemoryProperties memory{};
+    properties(info.physical, &memory);
+    const std::uint32_t bindable = window_memory_types(info);
+    if (!g_slabs.init(info.device, get, memory, bindable)) {
+        BT_WARN("title memory", "no slabs: no bindable memory types for both placements (bits 0x%x)\n", bindable);
+        return;
+    }
+    g_slabs_ready.store(true, std::memory_order_release);
+    BT_INFO("title memory", "slabs ready: VRAM type %u, GTT type %u\n",
+            g_slabs.memory_type(bootytrap::title_memory::Placement::vram),
+            g_slabs.memory_type(bootytrap::title_memory::Placement::gtt));
+    if (const char* v = std::getenv("BOOTYTRAP_SLAB_SELFTEST"); v && *v == '1') slab_selftest();
+}
+
+}  // namespace
+
+bootytrap::title_memory::Slabs* title_memory_slabs() {
+    return g_slabs_ready.load(std::memory_order_acquire) ? &g_slabs : nullptr;
+}
+
+HRESULT create_vulkan_core(QueueTestSettings queue_test_settings) {
+    std::lock_guard lock(g_core_mutex);
+    if (g_core) return S_OK;
+    auto core = std::make_unique<VulkanCore>();
+    const HRESULT hr = build_vulkan_core(queue_test_settings, core->info, core->owned);
+    if (SUCCEEDED(hr)) {
+        g_core = std::move(core);
+        init_slabs(g_core->info);
+    }
+    return hr;
+}
+
+const VulkanDeviceInfo* vulkan_core_info() {
+    std::lock_guard lock(g_core_mutex);
+    return g_core ? &g_core->info : nullptr;
+}
+
+HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettings queue_test_settings) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    VulkanDeviceInfo info{};
+    OwnedRuntime owned{};
+    {
+        // The startup core when there is one and no device has it yet; otherwise a core of its own, as each test
+        // device has
+        if (const HRESULT hr = create_vulkan_core(queue_test_settings); FAILED(hr)) return hr;
+        std::lock_guard lock(g_core_mutex);
+        if (!g_core->taken) {
+            g_core->taken = true;
+            info = g_core->info;
+            owned = g_core->owned;
+        } else if (const HRESULT hr = build_vulkan_core(queue_test_settings, info, owned); FAILED(hr)) {
+            return hr;
+        }
+    }
     auto* device = new Device(info);
     device->own(owned);  // destroyed with the device from here on, even on failure
     if (!device->ok()) {
