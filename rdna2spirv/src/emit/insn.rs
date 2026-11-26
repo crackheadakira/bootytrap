@@ -59,8 +59,8 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         Fields::Sop { dst, src, imm } => sop(l, inst, name, *dst, src, *imm),
         Fields::Smem { .. } => smem(l, inst, name),
         Fields::Valu(v) if v.dpp.is_some() => Err(()),
-        Fields::Valu(v) if v.sdwa.is_some() => Err(()),
         Fields::Valu(v) => valu(l, inst, name, v, guard),
+        Fields::Buffer { .. } => super::buffer::lower(l, inst, name, guard).unwrap_or(Err(())),
         _ => Err(()),
     };
     if done.is_err() {
@@ -109,7 +109,7 @@ impl Lower<'_> {
     }
 
     /// Dword `d` of an operand; inline constants sign-extend into the high dword, literals zero-extend
-    fn word(&mut self, o: &Operand, d: u8) -> R<Id> {
+    pub(super) fn word(&mut self, o: &Operand, d: u8) -> R<Id> {
         Ok(match *o {
             Operand::Scalar { code: NULL, .. } => self.u(0),
             Operand::Scalar { code, .. } if code + d <= 127 => self.get(Reg::S(code + d)),
@@ -899,7 +899,6 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
         );
         id
     };
-    let mut vals = Vec::new();
     if sbuf {
         let nr = l.word(&base, 2)?;
         let (k16, k14) = (l.u(16), l.u(14));
@@ -917,11 +916,13 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
                 l.bop(Op::UGreaterThanEqual, &[lim, end])
             })
             .collect();
-        // One selection on dword 0 covers the load: the ends grow with i
-        let pre: Vec<Id> = Vec::new();
-        let _ = pre;
+        // Zeros first, then one selection on dword 0: the ends grow with i, so later dwords read dword 0 again when
+        // out of range
+        let z = l.u(0);
+        for i in 0..n {
+            l.write_s(dcode + i, z)?;
+        }
         let merge = l.begin_if(oks[0]);
-        let mut got = Vec::new();
         for i in 0..usize::from(n) {
             let idx = if i == 0 {
                 l.u(0)
@@ -936,27 +937,17 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
                 let z = l.u(0);
                 l.select_u(oks[i], g, z)
             };
-            got.push(v);
-        }
-        for (i, &g) in got.iter().enumerate() {
-            l.write_s(dcode + i as u8, g)?;
-        }
-        // Out of range: zeros, written on the other way round the selection
-        let not_ok = l.bop(Op::LogicalNot, &[oks[0]]);
-        l.end_if(merge);
-        let merge = l.begin_if(not_ok);
-        let z = l.u(0);
-        for i in 0..n {
-            l.write_s(dcode + i, z)?;
+            l.write_s(dcode + i as u8, v)?;
         }
         l.end_if(merge);
-        vals.clear();
         return Ok(());
     }
-    for i in 0..n {
-        let idx = l.u(u32::from(i));
-        vals.push(load(l, idx));
-    }
+    let vals: Vec<Id> = (0..n)
+        .map(|i| {
+            let idx = l.u(u32::from(i));
+            load(l, idx)
+        })
+        .collect();
     for (i, v) in vals.into_iter().enumerate() {
         l.write_s(dcode + i as u8, v)?;
     }
@@ -965,18 +956,35 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
 
 // ---- VALU ----
 
-struct V<'v> {
-    v: &'v Valu,
-    guard: Option<Bool>,
+pub(super) struct V<'v> {
+    pub v: &'v Valu,
+    pub guard: Option<Bool>,
 }
 
 impl Lower<'_> {
-    fn src_u(&mut self, v: &Valu, k: usize) -> R<Id> {
-        self.word(v.src.get(k).ok_or(())?, 0)
+    // SDWA selects a byte or word of the first two sources, zero- or sign-extended
+    pub(super) fn src_u(&mut self, v: &Valu, k: usize) -> R<Id> {
+        let x = self.word(v.src.get(k).ok_or(())?, 0)?;
+        let Some(sd) = v.sdwa.filter(|_| k < 2) else {
+            return Ok(x);
+        };
+        let (off, width) = match sd.src_sel[k] {
+            s @ 0..=3 => (8 * u32::from(s), 8),
+            s @ 4..=5 => (16 * u32::from(s - 4), 16),
+            6 => return Ok(x),
+            _ => return Err(()),
+        };
+        let ext = if sd.sext >> k & 1 != 0 {
+            Op::BitFieldSExtract
+        } else {
+            Op::BitFieldUExtract
+        };
+        let (o, w) = (self.u(off), self.u(width));
+        Ok(self.uop(ext, &[x, o, w]))
     }
 
     // A float source with its VOP3 abs and neg modifiers
-    fn src_f(&mut self, v: &Valu, k: usize) -> R<Id> {
+    pub(super) fn src_f(&mut self, v: &Valu, k: usize) -> R<Id> {
         let u = self.src_u(v, k)?;
         let mut f = self.tof(u);
         if v.abs >> k & 1 != 0 {
@@ -989,7 +997,7 @@ impl Lower<'_> {
     }
 
     // Output modifier, then clamp to [0, 1]
-    fn out_f(&mut self, v: &Valu, mut f: Id) -> Id {
+    pub(super) fn out_f(&mut self, v: &Valu, mut f: Id) -> Id {
         if v.omod != 0 {
             let k = self.fk([1.0, 2.0, 4.0, 0.5][usize::from(v.omod & 3)]);
             f = self.fop(Op::FMul, &[f, k]);
@@ -1001,12 +1009,38 @@ impl Lower<'_> {
         self.tou(f)
     }
 
-    // A VGPR result: lanes outside the guard keep the old value
-    fn write_v(&mut self, w: &V, d: u8, x: Id) -> R {
+    // A VGPR result: lanes outside the guard keep the old value. SDWA places a 32-bit result's byte or word, the
+    // rest zero, sign-extended or kept
+    pub(super) fn write_v(&mut self, w: &V, d: u8, x: Id) -> R {
         let Some(Operand::Vector { reg, .. }) = w.v.dst else {
             return Err(());
         };
         let r = Reg::V(reg.checked_add(d).ok_or(())?);
+        let x = match w.v.sdwa {
+            Some(sd) if sd.dst_sel != 6 => {
+                let (off, width) = match sd.dst_sel {
+                    s @ 0..=3 => (8 * u32::from(s), 8),
+                    s @ 4..=5 => (16 * u32::from(s - 4), 16),
+                    _ => return Err(()),
+                };
+                let (o, wd, z) = (self.u(off), self.u(width), self.u(0));
+                match sd.dst_unused {
+                    0 => {
+                        let f = self.uop(Op::BitFieldUExtract, &[x, z, wd]);
+                        self.uop(Op::ShiftLeftLogical, &[f, o])
+                    }
+                    1 => {
+                        let f = self.uop(Op::BitFieldSExtract, &[x, z, wd]);
+                        self.uop(Op::ShiftLeftLogical, &[f, o])
+                    }
+                    _ => {
+                        let old = self.get(r);
+                        self.uop(Op::BitFieldInsert, &[old, x, o, wd])
+                    }
+                }
+            }
+            _ => x,
+        };
         let x = match w.guard {
             Some(g) => {
                 let c = self.boolean(g);
@@ -1019,7 +1053,7 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn guard_bool(&mut self, w: &V) -> Id {
+    pub(super) fn guard_bool(&mut self, w: &V) -> Id {
         match w.guard {
             Some(g) => self.boolean(g),
             None => self.bk(true),
@@ -1028,7 +1062,7 @@ impl Lower<'_> {
 
     // A lane-mask result (compare, carry): the lanes where it holds among those running, as data, and the lane's
     // own bit for the Bools
-    fn write_mask(&mut self, inst: &Inst, w: &V, dst: Option<Operand>, bit: Id) -> R {
+    pub(super) fn write_mask(&mut self, inst: &Inst, w: &V, dst: Option<Operand>, bit: Id) -> R {
         let g = self.guard_bool(w);
         let on = self.bop(Op::LogicalAnd, &[g, bit]);
         let (lo, hi) = self.ballot(on);
@@ -1047,7 +1081,7 @@ impl Lower<'_> {
     }
 
     // The lane's bit of a lane-mask source: the Bool the structure knows for it, else its data
-    fn mask_src(&mut self, inst: &Inst, o: &Operand) -> R<Id> {
+    pub(super) fn mask_src(&mut self, inst: &Inst, o: &Operand) -> R<Id> {
         let Operand::Scalar { code, .. } = *o else {
             let x = self.word(o, 0)?;
             return Ok(self.lane_bit(x, None));
@@ -1082,6 +1116,9 @@ fn base_name(name: &str) -> &str {
 fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -> R {
     let name = base_name(name);
     let w = V { v, guard };
+    if let Some(r) = super::valu16::lower(l, inst, name, &w) {
+        return r;
+    }
     // Half-register selects of 32-bit operations
     if v.opsel != 0
         && !name.ends_with("_f16")
@@ -1091,7 +1128,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
     {
         return Err(());
     }
-    if name.starts_with("v_cmp") {
+    if name.starts_with("v_cmp") && !name.contains("class") {
         return vcmp(l, inst, name, &w);
     }
     let f1 = |l: &mut Lower, glsl: Glsl| -> R {
@@ -1543,7 +1580,8 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             let r = l.uop(Op::IAdd, &[d, c]);
             l.write_v(&w, 0, r)
         }
-        "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_addc_co_u32" | "v_subb_co_u32"
+        "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
+        | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" | "v_addc_co_u32" | "v_subb_co_u32"
         | "v_subbrev_co_u32" => {
             let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
             let rev = name.contains("rev");
@@ -1555,7 +1593,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
                 l.op(Op::UConvert, wide, &[b]),
             );
             let mut r = l.op(if add { Op::IAdd } else { Op::ISub }, wide, &[a64, b64]);
-            if name.contains("addc") || name.contains("subb") {
+            if name.contains("_ci_") || name.contains("addc") || name.contains("subb") {
                 let c = l.mask_src(inst, v.src.get(2).ok_or(())?)?;
                 let c = l.b2u(c);
                 let c64 = l.op(Op::UConvert, wide, &[c]);
@@ -1583,7 +1621,6 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
 
 fn vcmp(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> R {
     let v = w.v;
-    let x = name.starts_with("v_cmpx_");
     let rest = name
         .trim_start_matches("v_cmpx_")
         .trim_start_matches("v_cmp_");
@@ -1591,62 +1628,15 @@ fn vcmp(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> R {
     let bit = match ty {
         "f32" => {
             let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
-            let nan = |l: &mut Lower, f: Id| l.bop(Op::IsNan, &[f]);
-            match rel {
-                "f" => l.bk(false),
-                "tru" => l.bk(true),
-                "o" | "u" => {
-                    let (na, nb) = (nan(l, a), nan(l, b));
-                    let u = l.bop(Op::LogicalOr, &[na, nb]);
-                    if rel == "u" {
-                        u
-                    } else {
-                        l.bop(Op::LogicalNot, &[u])
-                    }
-                }
-                _ => {
-                    let opc = match rel {
-                        "lt" => Op::FOrdLessThan,
-                        "eq" => Op::FOrdEqual,
-                        "le" => Op::FOrdLessThanEqual,
-                        "gt" => Op::FOrdGreaterThan,
-                        "lg" => Op::FOrdNotEqual,
-                        "ge" => Op::FOrdGreaterThanEqual,
-                        "nge" => Op::FUnordLessThan,
-                        "nlg" => Op::FUnordEqual,
-                        "ngt" => Op::FUnordLessThanEqual,
-                        "nle" => Op::FUnordGreaterThan,
-                        "neq" => Op::FUnordNotEqual,
-                        "nlt" => Op::FUnordGreaterThanEqual,
-                        _ => return Err(()),
-                    };
-                    l.bop(opc, &[a, b])
-                }
-            }
+            float_compare(l, rel, a, b)?
         }
         "u32" | "i32" => {
             let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
-            let s = ty == "i32";
-            let opc = match (rel, s) {
-                ("f", _) => return finish(l, inst, w, x, false),
-                ("t", _) => return finish(l, inst, w, x, true),
-                ("eq", _) => Op::IEqual,
-                ("ne" | "lg", _) => Op::INotEqual,
-                ("lt", false) => Op::ULessThan,
-                ("lt", true) => Op::SLessThan,
-                ("le", false) => Op::ULessThanEqual,
-                ("le", true) => Op::SLessThanEqual,
-                ("gt", false) => Op::UGreaterThan,
-                ("gt", true) => Op::SGreaterThan,
-                ("ge", false) => Op::UGreaterThanEqual,
-                ("ge", true) => Op::SGreaterThanEqual,
-                _ => return Err(()),
-            };
-            l.bop(opc, &[a, b])
+            int_compare(l, rel, ty == "i32", a, b)?
         }
         _ => return Err(()),
     };
-    let dst = if x {
+    let dst = if name.starts_with("v_cmpx_") {
         Some(Operand::Scalar {
             code: EXEC,
             dwords: 1,
@@ -1657,15 +1647,51 @@ fn vcmp(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> R {
     l.write_mask(inst, w, dst, bit)
 }
 
-fn finish(l: &mut Lower, inst: &Inst, w: &V, x: bool, k: bool) -> R {
-    let bit = l.bk(k);
-    let dst = if x {
-        Some(Operand::Scalar {
-            code: EXEC,
-            dwords: 1,
-        })
-    } else {
-        w.v.dst
+pub(super) fn float_compare(l: &mut Lower, rel: &str, a: Id, b: Id) -> R<Id> {
+    let opc = match rel {
+        "f" => return Ok(l.bk(false)),
+        "tru" => return Ok(l.bk(true)),
+        "o" | "u" => {
+            let (na, nb) = (l.bop(Op::IsNan, &[a]), l.bop(Op::IsNan, &[b]));
+            let u = l.bop(Op::LogicalOr, &[na, nb]);
+            return Ok(if rel == "u" {
+                u
+            } else {
+                l.bop(Op::LogicalNot, &[u])
+            });
+        }
+        "lt" => Op::FOrdLessThan,
+        "eq" => Op::FOrdEqual,
+        "le" => Op::FOrdLessThanEqual,
+        "gt" => Op::FOrdGreaterThan,
+        "lg" => Op::FOrdNotEqual,
+        "ge" => Op::FOrdGreaterThanEqual,
+        "nge" => Op::FUnordLessThan,
+        "nlg" => Op::FUnordEqual,
+        "ngt" => Op::FUnordLessThanEqual,
+        "nle" => Op::FUnordGreaterThan,
+        "neq" => Op::FUnordNotEqual,
+        "nlt" => Op::FUnordGreaterThanEqual,
+        _ => return Err(()),
     };
-    l.write_mask(inst, w, dst, bit)
+    Ok(l.bop(opc, &[a, b]))
+}
+
+pub(super) fn int_compare(l: &mut Lower, rel: &str, signed: bool, a: Id, b: Id) -> R<Id> {
+    let opc = match (rel, signed) {
+        ("f", _) => return Ok(l.bk(false)),
+        ("t", _) => return Ok(l.bk(true)),
+        ("eq", _) => Op::IEqual,
+        ("ne" | "lg", _) => Op::INotEqual,
+        ("lt", false) => Op::ULessThan,
+        ("lt", true) => Op::SLessThan,
+        ("le", false) => Op::ULessThanEqual,
+        ("le", true) => Op::SLessThanEqual,
+        ("gt", false) => Op::UGreaterThan,
+        ("gt", true) => Op::SGreaterThan,
+        ("ge", false) => Op::UGreaterThanEqual,
+        ("ge", true) => Op::SGreaterThanEqual,
+        _ => return Err(()),
+    };
+    Ok(l.bop(opc, &[a, b]))
 }

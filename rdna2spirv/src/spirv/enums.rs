@@ -124,6 +124,7 @@ spirv_enum! {
         Switch = 251,
         Return = 253,
         Unreachable = 255,
+        GroupNonUniformBroadcast = 337,
         GroupNonUniformBroadcastFirst = 338,
         GroupNonUniformBallot = 339,
     }
@@ -155,6 +156,7 @@ spirv_enum! {
         FindUMsb = 75,
         NMin = 79,
         NMax = 80,
+        UnpackHalf2x16 = 62,
     }
 }
 

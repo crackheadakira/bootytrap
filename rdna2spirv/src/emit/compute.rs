@@ -44,6 +44,10 @@ pub struct Lower<'a> {
     regs: HashMap<Reg, Id>,
     atoms: HashSet<Atom>,
     atom_vars: HashMap<Atom, Id>,
+
+    /// SGPR values spilled with v_writelane and read back by a constant-lane v_readlane, kept in variables
+    kept: HashSet<Value>,
+    kept_vars: HashMap<Value, Id>,
     cache: HashMap<Reg, Id>,
     atom_cache: HashMap<Atom, Id>,
     bool_cache: HashMap<Bool, Id>,
@@ -136,6 +140,8 @@ pub fn compute_module(
         regs: HashMap::new(),
         atoms,
         atom_vars: HashMap::new(),
+        kept: st.restored.values().copied().collect(),
+        kept_vars: HashMap::new(),
         cache: HashMap::new(),
         atom_cache: HashMap::new(),
         bool_cache: HashMap::new(),
@@ -178,6 +184,7 @@ pub fn compute_module(
         .map(|(&r, &v)| (v, if r == Reg::Scc { bool_ptr } else { uint_ptr }))
         .collect();
     vars.extend(l.atom_vars.values().map(|&v| (v, bool_ptr)));
+    vars.extend(l.kept_vars.values().map(|&v| (v, uint_ptr)));
     vars.sort_unstable();
     for (v, ptr) in vars {
         l.m.emit(Op::Variable, &[ptr, v, StorageClass::Function.word()]);
@@ -381,6 +388,18 @@ impl Lower<'_> {
         (lo, hi)
     }
 
+    /// A spilled SGPR value restored by v_readlane
+    pub fn kept(&mut self, v: Value) -> Result<Id, ()> {
+        let var = *self.kept_vars.get(&v).ok_or(())?;
+        Ok(self.m.value(Op::Load, self.t.uint, &[var]))
+    }
+
+    pub fn broadcast(&mut self, x: Id, lane: Id) -> Id {
+        let scope = self.u(Scope::Subgroup.word());
+        self.m
+            .value(Op::GroupNonUniformBroadcast, self.t.uint, &[scope, x, lane])
+    }
+
     pub fn broadcast_first(&mut self, x: Id) -> Id {
         let scope = self.u(Scope::Subgroup.word());
         self.m
@@ -455,6 +474,18 @@ impl Lower<'_> {
         high: Option<Value>,
         high_word: impl FnOnce(&mut Self) -> Option<Id>,
     ) {
+        if self.kept.contains(&v) && reg != Reg::Scc {
+            let x = self.get(reg);
+            let var = match self.kept_vars.get(&v) {
+                Some(&var) => var,
+                None => {
+                    let var = self.m.id();
+                    self.kept_vars.insert(v, var);
+                    var
+                }
+            };
+            self.m.emit(Op::Store, &[var, x]);
+        }
         if self.atoms.contains(&Atom::Uniform(v)) {
             let x = self.get(reg);
             let x = if reg == Reg::Scc { x } else { self.ne0(x) };
