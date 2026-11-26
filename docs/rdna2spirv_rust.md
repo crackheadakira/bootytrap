@@ -1,5 +1,59 @@
 # rdna2spirv in Rust
 
+## New architecture (2026-11-26): on VIctory's IR
+
+The parity port below is superseded. Byte-for-byte parity with the Python translator is no longer the goal: the
+Python design itself is what makes RADV slow, and the Rust translator is built for speed on VIctory's shader IR.
+
+**Why.** The slowest FSPX pipeline in run h34, `fspx/f01d477f` (9.5 s in game), compiles in 7.8-10.2 s alone
+(native `vk_pipeline_check`, Mesa 26.2.7, shader cache off).
+- The translated module is about 8x the RDNA2 program: 20,217 machine instructions become 162k SPIR-V instructions
+  with 38,210 phis and 3,873 conditional branches. The Python's SSA passes (fae459fa9) removed the register arrays
+  but not the predication.
+- A perf profile of the compile puts 54% in NIR's passes and IR walks, 15% in hash tables and 8% in ACO, with no
+  single hot spot.
+- The same module translated with no predication at all (semantically wrong, an upper bound) compiles in 2.9-4.1 s.
+  The `%active` design (about 1,675 `if (active)` runs plus per-write selects) costs about 5 s.
+
+VIctory's shader crate removes EXEC instead of carrying it.
+- Its SSA IR has one instruction per machine instruction. Lane masks become per-lane booleans and wave-wide mask
+  branches become per-lane branches. A path-sensitive pass proves where EXEC holds, and only the rest keeps a
+  per-lane guard. Whole-wave sections are lowered to wave operations.
+- On `f01d477f` it leaves 833 of 14,930 vector instructions guarded (5.6%) and translates in 0.33 s; Python takes 10.5 s.
+- Over all 2,713 FSPX programs it builds and structures 2,712 (one 80-byte stub refused), with 6.2% of 12.37M
+  vector instructions guarded, in 75 s on 12 threads.
+- The Belobug AMD fork's older shader core did worse: 33 programs refused, 6.7% guarded.
+
+**Layers.**
+1. `rdna2spirv/vendor/victory-shader`: VIctory's crate at `63bcca4`, vendored (`UPSTREAM.md`) and kept close to upstream
+   so later revisions can be merged. It provides the GFX10 decoder, `ir::build`, `structure::structure` and
+   `range::build`. Its DXIL emitter (`emit/`) stays as the reference for each instruction's semantics.
+2. `rdna2spirv`: everything specific to us.
+   - **SPIR-V structuring.** DXIL only needs a reducible graph; SPIR-V needs structured control flow (a merge block
+     for every selection and loop). The per-lane graph VIctory leaves gets merge blocks here.
+   - **The SPIR-V emitter.** SSA values become ids. Guards become a per-lane `if` around each guarded run, and
+     whole-wave sections become `GroupNonUniform` operations.
+   - **The runtime contract.** Push constants (144 bytes, 160 with the thread limit), `heap_base` and the
+     descriptor-table pointers, user SGPRs, FSSM `code_base`, wave32/64, the thread limit, and the `index.json`
+     metadata the runtime reads (table extents, descriptor access, ...). The current `shader_meta`, prelude and
+     contexts code carries this knowledge.
+   - The CLI that `make_game.py` calls, and the C ABI for the runtime.
+
+**Checked by behaviour, not bytes.** `spirv-val` on every module; the shader test suite against the Python
+translator's results; compile times on a fixed sample of the slowest FSPX programs (repeated, since single
+compiles vary by about 25%); then game runs.
+
+**Order.**
+1. Compute programs (FSPX first: that is where the compile time goes).
+2. Graphics stages (FSSM vertex and pixel shaders).
+3. Ray tracing / BVH programs.
+4. Full-corpus translation and the switch in `make_game.py`.
+5. The C ABI in the runtime.
+
+The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of the runtime contract.
+
+## The parity port (superseded 2026-11-26)
+
 Status: in progress. Ported and identical to the Python (2026-11-24/25):
 
 | Stage | Python | Rust | Checked on |
