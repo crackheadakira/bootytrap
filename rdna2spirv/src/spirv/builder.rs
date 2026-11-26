@@ -21,6 +21,7 @@ enum Key {
     Image(Id, u32, u32, u32, u32),
     Sampler,
     SampledImage(Id),
+    Pair(Id),
     Constant(Id, u32),
     Constant64(Id, u64),
     True,
@@ -286,6 +287,11 @@ impl Module {
         id
     }
 
+    /// A struct of two members of one type, shared (the result of OpIAddCarry and the like)
+    pub fn struct_type_cached2(&mut self, member: Id) -> Id {
+        self.intern(Key::Pair(member), Op::TypeStruct, &[member, member], false)
+    }
+
     pub fn struct_type(&mut self, members: &[Id]) -> Id {
         let id = self.id();
         let mut ops = vec![id];
@@ -304,7 +310,11 @@ impl Module {
 
     pub fn global_variable_init(&mut self, ptr: Id, storage: StorageClass, init: Id) -> Id {
         let id = self.id();
-        words(&mut self.globals, Op::Variable, &[ptr, id, storage.word(), init]);
+        words(
+            &mut self.globals,
+            Op::Variable,
+            &[ptr, id, storage.word(), init],
+        );
         id
     }
 
@@ -347,6 +357,14 @@ impl Module {
     /// A value-producing instruction in function code
     pub fn value(&mut self, opcode: Op, ty: Id, operands: &[u32]) -> Id {
         let id = self.id();
+        // The hardware rounds each float operation on its own; a driver must not fuse or reorder them
+        // (tools/rdna2spirv.py no_contraction, measured differences without it)
+        if matches!(
+            opcode,
+            Op::FMul | Op::FAdd | Op::FSub | Op::FDiv | Op::FNegate | Op::FRem | Op::FMod
+        ) {
+            self.decorate(id, Decoration::NoContraction, &[]);
+        }
         let mut ops = Vec::with_capacity(operands.len() + 2);
         ops.push(ty);
         ops.push(id);

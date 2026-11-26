@@ -174,6 +174,9 @@ spirv_enum! {
         AtomicUMax = 239,
         AtomicXor = 242,
         ControlBarrier = 224,
+        FRem = 140,
+        FMod = 141,
+        GroupNonUniformElect = 333,
     }
 }
 
@@ -284,6 +287,7 @@ spirv_enum! {
         NonWritable = 24,
         Binding = 33,
         DescriptorSet = 34,
+        NoContraction = 42,
     }
 }
 
