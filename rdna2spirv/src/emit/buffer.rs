@@ -279,6 +279,9 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
             {
                 store_format(l, inst, name, guard)
             }
+            _ if name.starts_with("buffer_atomic_") => {
+                atomic(l, inst, &name["buffer_atomic_".len()..], guard)
+            }
             "buffer_load_ubyte" => load_sub(l, inst, 1, false, guard),
             "buffer_load_sbyte" => load_sub(l, inst, 1, true, guard),
             "buffer_load_ushort" => load_sub(l, inst, 2, false, guard),
@@ -695,3 +698,177 @@ fn store_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> 
     l.end_if(merge);
     Ok(())
 }
+
+impl Lower<'_> {
+    /// One 32-bit atomic on a PhysicalStorageBuffer word at device scope, relaxed: the old value
+    pub fn atomic_word(&mut self, p: Id, kind: &str, val: Id, cmp: Option<Id>) -> R<Id> {
+        self.atomic_scoped(p, kind, val, cmp, 1)
+    }
+
+    /// An atomic at `scope` (1 device, 2 workgroup)
+    pub fn atomic_scoped(
+        &mut self,
+        p: Id,
+        kind: &str,
+        val: Id,
+        cmp: Option<Id>,
+        scope: u32,
+    ) -> R<Id> {
+        let (device, relaxed) = (self.u(scope), self.u(0));
+        let uint = self.t.uint;
+        let op = match kind {
+            "add" => Op::AtomicIAdd,
+            "sub" => Op::AtomicISub,
+            "smin" => Op::AtomicSMin,
+            "umin" => Op::AtomicUMin,
+            "smax" => Op::AtomicSMax,
+            "umax" => Op::AtomicUMax,
+            "and" => Op::AtomicAnd,
+            "or" => Op::AtomicOr,
+            "xor" => Op::AtomicXor,
+            "swap" => Op::AtomicExchange,
+            "cmpswap" => {
+                let cmp = cmp.ok_or(())?;
+                return Ok(self.op(
+                    Op::AtomicCompareExchange,
+                    uint,
+                    &[p, device, relaxed, relaxed, val, cmp],
+                ));
+            }
+            "inc" | "dec" | "csub" | "fmin" | "fmax" | "fadd" | "rsub" => {
+                return Ok(self.atomic_cas(p, kind, val, scope));
+            }
+            _ => return Err(()),
+        };
+        Ok(self.op(op, uint, &[p, device, relaxed, val]))
+    }
+
+    // tools/rdna2spirv.py atomic_inc_dec_cas and the fmin/fmax loop: a compare-exchange loop on the word
+    //   inc: M = M >= D ? 0 : M + 1;  dec: M = (M == 0 || M > D) ? D : M - 1;  csub: M = D > M ? 0 : M - D
+    //   fmin/fmax: NMin/NMax of the floats
+    fn atomic_cas(&mut self, p: Id, kind: &str, val: Id, scope: u32) -> Id {
+        let uint = self.t.uint;
+        let (device, relaxed) = (self.u(scope), self.u(0));
+        let first = self.op(Op::AtomicLoad, uint, &[p, device, relaxed]);
+        self.set(Reg::S(CAS), first);
+        let (head, body, cont, merge) = (self.m.id(), self.m.id(), self.m.id(), self.m.id());
+        self.m.emit(Op::Branch, &[head]);
+        self.m.emit(Op::Label, &[head]);
+        self.m.emit(
+            Op::LoopMerge,
+            &[merge, cont, crate::spirv::enums::LoopControl::None.word()],
+        );
+        self.m.emit(Op::Branch, &[body]);
+        self.m.emit(Op::Label, &[body]);
+        self.scope_enter();
+        self.forget(Reg::S(CAS));
+        let cur = self.get(Reg::S(CAS));
+        let one = self.u(1);
+        let zero = self.u(0);
+        let new = match kind {
+            "inc" => {
+                let wrap = self.bop(Op::UGreaterThanEqual, &[cur, val]);
+                let step = self.uop(Op::IAdd, &[cur, one]);
+                self.select_u(wrap, zero, step)
+            }
+            "dec" => {
+                let is_z = self.bop(Op::IEqual, &[cur, zero]);
+                let gt = self.bop(Op::UGreaterThan, &[cur, val]);
+                let wrap = self.bop(Op::LogicalOr, &[is_z, gt]);
+                let step = self.uop(Op::ISub, &[cur, one]);
+                self.select_u(wrap, val, step)
+            }
+            "csub" => {
+                let wrap = self.bop(Op::UGreaterThan, &[val, cur]);
+                let step = self.uop(Op::ISub, &[cur, val]);
+                self.select_u(wrap, zero, step)
+            }
+            "rsub" => self.uop(Op::ISub, &[val, cur]),
+            "fadd" => {
+                let (a, b) = (self.tof(cur), self.tof(val));
+                let r = self.fop(Op::FAdd, &[a, b]);
+                self.tou(r)
+            }
+            _ => {
+                let (a, b) = (self.tof(cur), self.tof(val));
+                let g = if kind == "fmin" {
+                    Glsl::NMin
+                } else {
+                    Glsl::NMax
+                };
+                let r = self.ext(self.t.float, g, &[a, b]);
+                self.tou(r)
+            }
+        };
+        let got = self.op(
+            Op::AtomicCompareExchange,
+            uint,
+            &[p, device, relaxed, relaxed, new, cur],
+        );
+        let done = self.bop(Op::IEqual, &[got, cur]);
+        self.set(Reg::S(CAS), got);
+        self.m.emit(Op::Branch, &[cont]);
+        self.m.emit(Op::Label, &[cont]);
+        self.m.emit(Op::BranchConditional, &[done, merge, head]);
+        self.m.emit(Op::Label, &[merge]);
+        self.scope_exit();
+        // The old value: what the successful exchange found, the same as the compared one
+        self.forget(Reg::S(CAS));
+        self.get(Reg::S(CAS))
+    }
+}
+
+// tools/rdna2spirv.py buffer_atomic: inactive lanes keep vdata; active ones out of range or misaligned (4 bytes, 8
+// for _x2, measured on gfx1036) leave memory alone and return 0 with glc; _x2 bitwise ops are two dword atomics
+fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
+    let Fields::Buffer { cache, lds, .. } = inst.fields else {
+        return Err(());
+    };
+    if lds {
+        return Err(());
+    }
+    let reg = data_reg(inst)?;
+    let (kind, wide) = match kind.strip_suffix("_x2") {
+        Some(k @ ("and" | "or" | "xor" | "swap")) => (k, true),
+        Some(_) => return Err(()),
+        None => (kind, false),
+    };
+    let a = l.access(inst)?;
+    let width: u64 = if wide { 8 } else { 4 };
+    let ok = l.in_range(&a, width);
+    let alo = l.uop(Op::UConvert, &[a.addr]);
+    let km = l.u(width as u32 - 1);
+    let low = l.uop(Op::BitwiseAnd, &[alo, km]);
+    let zero = l.u(0);
+    let aligned = l.bop(Op::IEqual, &[low, zero]);
+    let ok = l.bop(Op::LogicalAnd, &[ok, aligned]);
+    let n = if wide { 2 } else { 1 };
+    let vals: Vec<Id> = (0..n).map(|w| l.get(Reg::V(reg + w))).collect();
+    let cmp = if kind == "cmpswap" {
+        Some(l.get(Reg::V(reg + 1)))
+    } else {
+        None
+    };
+    if cache.glc {
+        for w in 0..n {
+            l.put_v(reg + w, guard, zero);
+        }
+    }
+    let g = l.guard_id(guard);
+    let go = l.bop(Op::LogicalAnd, &[g, ok]);
+    let merge = l.begin_if(go);
+    let arr = l.psb_words(a.addr);
+    for w in 0..n {
+        let kw = l.u(u32::from(w));
+        let p = l.psb_word(arr, kw);
+        let old = l.atomic_word(p, kind, vals[usize::from(w)], cmp)?;
+        if cache.glc {
+            l.set(Reg::V(reg + w), old);
+        }
+    }
+    l.end_if(merge);
+    Ok(())
+}
+
+// The loop variable of a compare-exchange loop
+const CAS: u8 = 210;

@@ -62,6 +62,11 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         Fields::Valu(v) => valu(l, inst, name, v, guard),
         Fields::Buffer { .. } => super::buffer::lower(l, inst, name, guard).unwrap_or(Err(())),
         Fields::Image { .. } => super::image::lower(l, inst, name, guard).unwrap_or(Err(())),
+        Fields::Ds { .. } => super::lds::lower(l, inst, name, guard),
+        Fields::Sopp { .. } if name == "s_barrier" => {
+            super::lds::barrier(l);
+            Ok(())
+        }
         _ => Err(()),
     };
     if done.is_err() {
