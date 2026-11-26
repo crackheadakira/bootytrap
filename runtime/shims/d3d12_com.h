@@ -402,6 +402,8 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size);
 void residency_report();
 // Binds `map` tiles of a sparse title texture (a reserved 2D resource of this layer) to its own device-local tiles and
 // unbinds `unmap` tiles, so a WriteToSubresource that follows fills them (docs/sparse_gpu_va.md section 6).
+// DEBUG: the title-texture tile pool: bytes allocated in blocks and tiles free in them (quarantined ones count as used)
+void title_tile_pool_stats(std::uint64_t& allocated, std::uint64_t& free_tiles);
 bool title_tiles(ID3D12Resource* resource, const std::uint32_t* map, std::size_t map_count, const std::uint32_t* unmap,
                  std::size_t unmap_count);
 // Whether `resource` is a sparse image of this layer (title_tiles can bind its tiles).
