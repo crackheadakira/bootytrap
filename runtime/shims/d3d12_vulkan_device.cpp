@@ -89,12 +89,14 @@ thread_local bool t_formats_from_targets = false;
 
 // DEBUG: live texture memory by how the texture was made (placed at a title VA by device slot 133, or otherwise) and
 // whether the GPU writes it (render target, depth, UAV), for the texture breakdown report: where the texture VRAM is
-std::atomic<std::uint64_t> g_texture_bytes[4], g_texture_count[4];
+std::atomic<std::uint64_t> g_texture_bytes[5], g_texture_count[5];
 thread_local bool t_placed_at_title = false;
-const char* const kTextureAccounts[4] = {"slot 133 GPU-written", "slot 133 read-only", "other GPU-written",
-                                         "other read-only"};
-void texture_accounting(std::uint64_t (&bytes)[4], std::uint64_t (&count)[4], const char* const*& names) {
-    for (int i = 0; i < 4; ++i) {
+// Set around slot 133's creation of a GPU-written texture on slab pages: its title VA (Resource::bind_shared_target)
+thread_local std::uint64_t t_shared_target_va = 0;
+const char* const kTextureAccounts[5] = {"slot 133 GPU-written", "slot 133 read-only", "other GPU-written",
+                                         "other read-only", "slot 133 shared on slab pages"};
+void texture_accounting(std::uint64_t (&bytes)[5], std::uint64_t (&count)[5], const char* const*& names) {
+    for (int i = 0; i < 5; ++i) {
         bytes[i] = g_texture_bytes[i].load();
         count[i] = g_texture_count[i].load();
     }
@@ -1304,6 +1306,13 @@ struct DeviceState {
         std::mutex bound_mutex;               // DEBUG: every page bound to title memory, for the residency report
         std::unordered_set<std::uint64_t> bound_pages;
         std::vector<rt::xmem::GpuPageEvent> events;
+        // Opaque binds of shared render targets (Resource::bind_shared_target), made by the next flush
+        struct ImageBinds {
+            VkImage image;
+            std::vector<VkSparseMemoryBind> binds;
+        };
+        std::mutex image_binds_mutex;
+        std::vector<ImageBinds> image_binds;
         std::uint64_t pages_bound = 0, pages_unbound = 0, pages_copied = 0, bind_calls = 0, failed = 0;
         std::uint64_t cpu_pages_bound = 0;
     } window;
@@ -1870,7 +1879,44 @@ struct DeviceState {
             pages[va] = slot_backing(slot);
         }
         if (!pages.empty()) bind(pages);
+        flush_image_binds(queue);
         return window.value;
+    }
+
+    // The shared render targets' binds (window.image_binds) on the window's queue and timeline, so a submission that
+    // waits for the window's progress finds them bound
+    void flush_image_binds(VkQueue queue) {
+        std::vector<Window::ImageBinds> pending;
+        {
+            std::lock_guard lock(window.image_binds_mutex);
+            pending.swap(window.image_binds);
+        }
+        if (pending.empty()) return;
+        std::vector<VkSparseImageOpaqueMemoryBindInfo> infos;
+        for (const auto& p : pending) infos.push_back({p.image, std::uint32_t(p.binds.size()), p.binds.data()});
+        const std::uint64_t wait = window.value, signal = window.value + 1;
+        VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        timeline.waitSemaphoreValueCount = wait ? 1 : 0;
+        timeline.pWaitSemaphoreValues = &wait;
+        timeline.signalSemaphoreValueCount = 1;
+        timeline.pSignalSemaphoreValues = &signal;
+        VkBindSparseInfo sparse{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, &timeline};
+        sparse.waitSemaphoreCount = wait ? 1 : 0;
+        sparse.pWaitSemaphores = &window.progress;
+        sparse.imageOpaqueBindCount = std::uint32_t(infos.size());
+        sparse.pImageOpaqueBinds = infos.data();
+        sparse.signalSemaphoreCount = 1;
+        sparse.pSignalSemaphores = &window.progress;
+        const VkResult result = context->vk.vkQueueBindSparse(queue, 1, &sparse, VK_NULL_HANDLE);
+        ++window.bind_calls;
+        if (result == VK_SUCCESS) {
+            window.value = signal;
+        } else {
+            ++window.failed;
+            if (result == VK_ERROR_DEVICE_LOST) context->mark_device_lost();
+            BT_WARN("d3d12", "shared render targets: vkQueueBindSparse of %zu images failed (%d)\n", pending.size(),
+                    int(result));
+        }
     }
 
     bool tiles_share_arena() const { return (sparse_buffer_memory_types & (1u << arena.memory_type)) != 0; }
@@ -4600,6 +4646,7 @@ public:
 
     HRESULT create_texture(const Format& format, const std::vector<VkFormat>& castable = {}) {
         auto& vk = device_.context->vk;
+        shared_target_va_ = t_shared_target_va;
         const bool volume = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         const UINT depth = volume ? desc_.DepthOrArraySize : 1;
         const bool one_d = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
@@ -4632,6 +4679,15 @@ public:
                          device_.host_transfer_format(format.format);
         rgb96_ = format.rgb96;
         if (host_transfer_) info.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT;
+        // A shared render target (shared_target_va_): sparse binding only, not residency, so RADV keeps its usual
+        // layout, DCC and HTILE (measured: residency images get 64KB_D_T and no DCC; export info drops both)
+        if (shared_target_va_) {
+            info.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+            if (FAILED(device_.check_image_support(info))) {
+                info.flags &= ~(VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
+                shared_target_va_ = 0;
+            }
+        }
         HRESULT support = device_.check_image_support(info);
         if (support == E_INVALIDARG && host_transfer_) {
             host_transfer_ = false;  // staging copies do not require host-transfer usage
@@ -4640,7 +4696,16 @@ public:
         }
         if (FAILED(support)) return support;
         device_.share(info);
-        const VkResult created = vk.vkCreateImage(device_.info.device, &info, nullptr, &image_);
+        VkResult created = vk.vkCreateImage(device_.info.device, &info, nullptr, &image_);
+        if (created != VK_SUCCESS && shared_target_va_) {
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 16)
+                BT_INFO("d3d12", "shared render target at 0x%llx not shared: vkCreateImage with sparse binding gave %d\n",
+                        (unsigned long long)shared_target_va_, int(created));
+            shared_target_va_ = 0;
+            info.flags &= ~(VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
+            created = vk.vkCreateImage(device_.info.device, &info, nullptr, &image_);
+        }
         if (created != VK_SUCCESS) {
             if (created == VK_ERROR_OUT_OF_HOST_MEMORY || created == VK_ERROR_OUT_OF_DEVICE_MEMORY)
                 return E_OUTOFMEMORY;
@@ -4653,20 +4718,31 @@ public:
         VkMemoryRequirements requirements{};
         vk.vkGetImageMemoryRequirements(device_.info.device, image_, &requirements);
         const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::texture);
-        if (device_.pool_allocate(requirements, pooled_, &memory_flags_)) {
-            if (vk.vkBindImageMemory(device_.info.device, image_, pooled_.block->memory, pooled_.offset) != VK_SUCCESS)
-                return E_OUTOFMEMORY;
-        } else {
-            memory_ = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_);
-            if (!memory_ || vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) != VK_SUCCESS)
-                return E_OUTOFMEMORY;
+        if (shared_target_va_ && !bind_shared_target(requirements)) {
+            // Not shareable after all: a plain image with memory of its own, as before
+            vk.vkDestroyImage(device_.info.device, image_, nullptr);
+            image_ = VK_NULL_HANDLE;
+            shared_target_va_ = 0;
+            info.flags &= ~(VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
+            if (vk.vkCreateImage(device_.info.device, &info, nullptr, &image_) != VK_SUCCESS) return E_OUTOFMEMORY;
+            vk.vkGetImageMemoryRequirements(device_.info.device, image_, &requirements);
+        }
+        if (!shared_target_va_) {
+            if (device_.pool_allocate(requirements, pooled_, &memory_flags_)) {
+                if (vk.vkBindImageMemory(device_.info.device, image_, pooled_.block->memory, pooled_.offset) != VK_SUCCESS)
+                    return E_OUTOFMEMORY;
+            } else {
+                memory_ = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_);
+                if (!memory_ || vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) != VK_SUCCESS)
+                    return E_OUTOFMEMORY;
+            }
         }
         {
             constexpr auto gpu_written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            texture_account_ = (t_placed_at_title ? 0 : 2) + ((desc_.Flags & gpu_written) ? 0 : 1);
-            texture_account_bytes_ = requirements.size;
-            g_texture_bytes[texture_account_] += requirements.size;
+            texture_account_ = shared_target_va_ ? 4 : (t_placed_at_title ? 0 : 2) + ((desc_.Flags & gpu_written) ? 0 : 1);
+            texture_account_bytes_ = shared_target_va_ ? shared_own_bytes_ : requirements.size;
+            g_texture_bytes[texture_account_] += texture_account_bytes_;
             ++g_texture_count[texture_account_];
         }
 
@@ -4690,7 +4766,9 @@ public:
         binding.color_attachment = (info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
         binding.sampled = (info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
         binding.simultaneous_access = (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
-        binding.not_zeroed = (heap_flags_ & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) != 0;
+        // A shared render target's first use does not zero its pages: other resources' contents live there, as on
+        // the console, where a placed resource is not cleared either
+        binding.not_zeroed = (heap_flags_ & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) != 0 || shared_target_va_ != 0;
         // With the bindless set, a view's descriptor has one layout for as long as it lives (bind_image).
         binding.sampled_in_general = device_.bindless != nullptr;
         format_ = format.format;
@@ -4741,6 +4819,65 @@ public:
         return accel_ ? gpu_va_ : (va_ ? va_ : title_va_);
     }
     void set_title_va(std::uint64_t va) { title_va_ = va; }
+
+    // A shared render target's memory: its piece i (64 KiB) is the slab page the title mapped at va + i * 64 KiB, so
+    // resources the title gives the same pages share them as on the console (Transient_AssignPages, game
+    // 0x142473e20: pages assigned once per heap group, never moved under a live resource). Pieces past the title's
+    // pages (the driver's size includes DCC/HTILE metadata) get memory of their own. The binds are made by the next
+    // window flush, before any submission that can use the image.
+    bool bind_shared_target(const VkMemoryRequirements& requirements) {
+        constexpr VkDeviceSize kPage = 0x10000;
+        static std::atomic<int> refused{0};
+        if (requirements.alignment > kPage || !requirements.size) {
+            if (refused.fetch_add(1, std::memory_order_relaxed) < 16)
+                BT_INFO("d3d12", "shared render target at 0x%llx not shared: size 0x%llx alignment 0x%llx\n",
+                        (unsigned long long)shared_target_va_, (unsigned long long)requirements.size,
+                        (unsigned long long)requirements.alignment);
+            return false;
+        }
+        const VkDeviceSize pages = (requirements.size + kPage - 1) / kPage;
+        std::vector<VkSparseMemoryBind> binds;
+        VkDeviceSize own_from = pages;
+        for (VkDeviceSize i = 0; i < pages; ++i) {
+            std::uint64_t memory = 0, offset = 0;
+            if (!rt::d3d12_xs::title_slab_page(shared_target_va_ + i * kPage, memory, offset)) {
+                own_from = i;
+                break;
+            }
+            // The last piece ends at the image's size, not a whole page: the image's virtual BO covers exactly its
+            // size (4 KiB-aligned for small images), and a bind past it maps over whatever owns the next VAs,
+            // which the image's destroy then leaves mapped (h33: 39 amdgpu VA conflicts, then a GPU reset)
+            const VkDeviceSize piece = std::min(kPage, requirements.size - i * kPage);
+            const auto m = reinterpret_cast<VkDeviceMemory>(memory);
+            if (!binds.empty() && binds.back().memory == m && binds.back().memoryOffset + binds.back().size == offset &&
+                binds.back().size % kPage == 0) {
+                binds.back().size += piece;
+                continue;
+            }
+            binds.push_back({i * kPage, piece, m, offset, 0});
+        }
+        if (own_from < pages) {
+            VkMemoryRequirements own = requirements;
+            own.size = (pages - own_from) * kPage;
+            memory_ = device_.allocate(own, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_);
+            if (!memory_) {
+                if (refused.fetch_add(1, std::memory_order_relaxed) < 16)
+                    BT_INFO("d3d12", "shared render target at 0x%llx not shared: no memory for its %llu own pages\n",
+                            (unsigned long long)shared_target_va_, (unsigned long long)(pages - own_from));
+                return false;
+            }
+            binds.push_back({own_from * kPage, requirements.size - own_from * kPage, memory_, 0, 0});
+            shared_own_bytes_ = own.size;
+        }
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 16)
+            BT_INFO("d3d12", "shared render target at 0x%llx: %llu pages, %llu of them the title's in %zu runs\n",
+                    (unsigned long long)shared_target_va_, (unsigned long long)pages, (unsigned long long)own_from,
+                    binds.size() - (own_from < pages ? 1 : 0));
+        std::lock_guard lock(device_.window.image_binds_mutex);
+        device_.window.image_binds.push_back({image_, std::move(binds)});
+        return true;
+    }
 
     //
     // The node masks read back as the one node of a single adapter (0 becomes 1), and the heap flags as the runtime
@@ -5138,6 +5275,8 @@ private:
     std::uint32_t sparse_memory_types_ = 0;  // what its tiles may be bound to
     std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> title_tiles_;  // tile -> pool (block, tile)
     int texture_account_ = -1;  // DEBUG: kTextureAccounts index of its memory, -1 for none
+    std::uint64_t shared_target_va_ = 0;  // a shared render target's title VA (share_title_pages), 0 for none
+    VkDeviceSize shared_own_bytes_ = 0;   // its memory past the title's pages
     VkDeviceSize texture_account_bytes_ = 0;
     bool placed_ = false;
     bootytrap::ResourceBinding binding_{};  // a texture's, as registered with the context
@@ -10144,10 +10283,19 @@ public:
                 heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
                 heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
             }
+            // BOOTYTRAP_SHARED_TARGETS=1: a GPU-written texture on slab pages shares them (bind_shared_target)
+            static const bool shared_targets = [] {
+                const char* v = std::getenv("BOOTYTRAP_SHARED_TARGETS");
+                return v && *v == '1';
+            }();
+            const auto va = reinterpret_cast<std::uint64_t>(address);
+            if (shared_targets && (desc.Flags & gpu_written) && rt::d3d12_xs::title_slab_backed(va, 0x10000))
+                t_shared_target_va = va;
             t_placed_at_title = true;
             const HRESULT made = create_committed(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, 0,
                                                   nullptr, riid, out);
             t_placed_at_title = false;
+            t_shared_target_va = 0;
             if (SUCCEEDED(made) && out && *out)
                 if (auto* r = Resource::from<Resource>(static_cast<ID3D12Resource*>(*out)))
                     r->set_title_va(reinterpret_cast<std::uint64_t>(address));
