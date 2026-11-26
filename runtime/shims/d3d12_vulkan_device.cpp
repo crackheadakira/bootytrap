@@ -1385,8 +1385,47 @@ struct DeviceState {
         std::uint64_t size = 0;
         const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(page.section, size));
         if (!view || page.offset + Window::kPage > size) return;
+        if (section_recopy_check) note_section_overwrite(page, slot, view + page.offset);
         std::memcpy(slot_mapped(slot), view + page.offset, Window::kPage);
+        if (bootytrap::gpu_markers::on()) slot_copy_hash[slot] = page_hash(slot_mapped(slot));
         ++window.pages_copied;
+    }
+
+    // DEBUG (BOOTYTRAP_GPU_MARKERS): a section page (title memory XMem maps for the GPU) copied into its slot again,
+    // as DirectStorage's writes are, while the slot holds GPU writes made since its last copy: they are lost (sp107:
+    // BVH node headers a pass wrote read back as the buffer's initial boxes)
+    std::uint64_t section_recopies = 0, section_overwrites = 0;
+    bool section_recopy_check = false;  // set around DirectStorage's re-copies: the only copy over a page in place
+    std::unordered_set<std::uint64_t> overwritten_sections;
+    void note_section_overwrite(const SectionPage& page, std::uint32_t slot, const std::uint8_t* title) {
+        const auto last = slot_copy_hash.find(slot);
+        if (last == slot_copy_hash.end()) return;
+        ++section_recopies;
+        const std::uint8_t* gpu = slot_mapped(slot);
+        if (page_hash(gpu) == last->second) return;
+        ++section_overwrites;
+        std::size_t differ = 0, first = Window::kPage;
+        for (std::size_t i = 0; i < Window::kPage; i += 4)
+            if (std::memcmp(title + i, gpu + i, 4)) {
+                ++differ;
+                first = std::min(first, i);
+            }
+        const std::uint64_t key = reinterpret_cast<std::uint64_t>(page.section) ^ (page.offset << 1);
+        if (!overwritten_sections.insert(key).second || overwritten_sections.size() > 32) return;
+        std::uint64_t va = 0;
+        for (const auto& [v, p] : window.bound)
+            if (p.section == page.section && p.offset == page.offset) {
+                va = v;
+                break;
+            }
+        std::uint32_t t = 0, g = 0;
+        if (first < Window::kPage) {
+            std::memcpy(&t, title + first, 4);
+            std::memcpy(&g, gpu + first, 4);
+        }
+        BT_WARN("gpu markers", "section page (VA 0x%llx, offset 0x%llx) copied again over GPU writes: %zu words differ "
+                "from the title, first at +0x%zx (GPU %08x, title %08x)\n", (unsigned long long)va,
+                (unsigned long long)page.offset, differ, first, g, t);
     }
 
     // DEBUG (BOOTYTRAP_GPU_MARKERS): what the GPU reads at `va` (up to the page end, at most `n` bytes into `gpu`)
@@ -1614,8 +1653,11 @@ struct DeviceState {
         std::unordered_set<std::uint64_t> referenced;
         for (const auto& e : window.events) {
             if (e.va == ~std::uint64_t(0)) {  // DirectStorage wrote the page: its copy, if it has one, follows
-                if (const auto it = window.backed.find({e.section, e.offset}); it != window.backed.end())
+                if (const auto it = window.backed.find({e.section, e.offset}); it != window.backed.end()) {
+                    section_recopy_check = bootytrap::gpu_markers::on();
                     copy_window_page({e.section, e.offset}, it->second.slot);
+                    section_recopy_check = false;
+                }
                 continue;
             }
             if (e.va % Window::kPage || e.va >= window.size) {
@@ -2781,6 +2823,9 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         return out;
     };
     BT_WARN("gpu markers", "hung dispatch user SGPRs:%s\n", words(user_data.data(), 16).c_str());
+    BT_WARN("gpu markers", "section page recopies so far: %llu; %llu over GPU writes in %zu pages\n",
+            (unsigned long long)state->section_recopies, (unsigned long long)state->section_overwrites,
+            state->overwritten_sections.size());
     BT_WARN("gpu markers", "mirror recopies so far: %llu; %llu over GPU writes (%llu changed by the title too) in %zu "
             "pages; %llu changed by the title\n", (unsigned long long)state->mirror_recopies,
             (unsigned long long)state->mirror_overwrites, (unsigned long long)state->mirror_both,
