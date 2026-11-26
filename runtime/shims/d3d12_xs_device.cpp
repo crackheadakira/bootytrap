@@ -5466,6 +5466,31 @@ void report_texture_breakdown() {
         accounts += one;
     }
     BT_INFO("texture breakdown", "texture memory live, Vulkan sizes:%s\n", accounts.c_str());
+    // The same for the overlay, a line each
+    std::string lines;
+    char one[160];
+    for (const auto& [key, sum] : sums) {
+        std::snprintf(one, sizeof one, "%-24s %6llu  %6llu MiB  (%llu MiB mapped)\n", key.c_str(),
+                      (unsigned long long)sum.count, (unsigned long long)(sum.bytes >> 20),
+                      (unsigned long long)(sum.mapped >> 20));
+        lines += one;
+    }
+    std::snprintf(one, sizeof one, "tile pool %llu MiB, %llu MiB free\n", (unsigned long long)(pool >> 20),
+                  (unsigned long long)((free_tiles * 0x10000) >> 20));
+    lines += one;
+    for (int i = 0; i < 5; ++i) {
+        if (!account_count[i]) continue;
+        std::snprintf(one, sizeof one, "%-30s %6llu  %6llu MiB\n", names[i], (unsigned long long)account_count[i],
+                      (unsigned long long)(account_bytes[i] >> 20));
+        lines += one;
+    }
+    if (!refusals.empty()) lines += "not sparse:" + refusals + "\n";
+    {
+        bootytrap::stats::TextBlock& block = bootytrap::stats::texture_summary();
+        std::lock_guard lock(block.mutex);
+        block.text = std::move(lines);
+        block.at_ns = bootytrap::stats::now_ns();
+    }
 }
 
 HRESULT create_sparse_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DESC& title_desc, std::uint64_t va,

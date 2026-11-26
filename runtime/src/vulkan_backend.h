@@ -1385,6 +1385,7 @@ public:
             }
         }
         if (missing.empty()) return;
+        stats::compile_pass_begin(missing.size());
         const auto start = std::chrono::steady_clock::now();
         // Each on a thread of its own but the last, which this thread runs; run_if_unclaimed lets a compile-pool
         // worker that took one first keep it. At most 4 at a time (half the hardware threads on smaller CPUs): RADV takes
@@ -1399,6 +1400,7 @@ public:
             for (std::thread& t : helpers) t.join();
         }
         for (const auto& d : missing) d->wait();
+        stats::compile_pass_end();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         static std::atomic<int> logged{0};
         if (ms > 100 && logged.fetch_add(1, std::memory_order_relaxed) < 64)
@@ -3134,7 +3136,11 @@ private:
 
     void unheld(const Deferred& op) {
         context_.holds().held_changed(-1);
-        if (op.label_wait) context_.holds().label_holds_changed(-1);
+        if (op.label_wait) {
+            context_.holds().label_holds_changed(-1);
+            stats::label_hold_end(op.seq);
+        }
+        --stats::label_holds().operations;
     }
 
     bool waits_pending(const std::vector<VkSemaphore>& semaphores, const std::vector<std::uint64_t>& values) const {
@@ -3181,7 +3187,11 @@ private:
     void hold(Deferred&& op, bool front = false) {
         if (!op.seq || !front) op.seq = context_.holds().next_seq();
         if (!op.held_at.time_since_epoch().count()) op.held_at = std::chrono::steady_clock::now();
-        if (op.label_wait) context_.holds().label_holds_changed(1);
+        if (op.label_wait) {
+            context_.holds().label_holds_changed(1);
+            stats::label_hold_begin(op.seq, op.label_wait->address, op.label_wait->reference);
+        }
+        ++stats::label_holds().operations;
         if (front) {  // the rest of a released batch: ahead of what was held behind it, with the waits left to it
             held_.push_front(std::move(op));
             context_.holds().held_changed(1);
@@ -3336,8 +3346,12 @@ private:
             for (const Deferred& op : held_)
                 if (op.kind == Deferred::Kind::signal) context_.cancel_fence_waits(op.fence);
             context_.holds().held_changed(-static_cast<std::int64_t>(held_.size()));
+            stats::label_holds().operations -= static_cast<std::int64_t>(held_.size());
             for (const Deferred& op : held_)
-                if (op.label_wait) context_.holds().label_holds_changed(-1);
+                if (op.label_wait) {
+                    context_.holds().label_holds_changed(-1);
+                    stats::label_hold_end(op.seq);
+                }
             dropped.swap(held_);
         }
         // The pins (fences, pipeline states) are released here, outside the lock.
