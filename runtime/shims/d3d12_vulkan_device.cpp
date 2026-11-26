@@ -1499,7 +1499,7 @@ struct DeviceState {
         if (va + n <= arena.size && arena.mapped) {
             if (arena_backed(va, n)) {  // takes arena.mutex
                 std::memcpy(gpu, arena.mapped + va, n);
-                std::memcpy(cpu, arena.mapped + va, n);
+                copy_readable(reinterpret_cast<std::uint8_t*>(cpu), va, n);  // the title's memory at that VA
                 return "arena";
             }
             return "ARENA NOT BACKED (GPU reads 0)";
@@ -1909,6 +1909,8 @@ struct DeviceState {
             const VkDeviceSize offset = it->first + it->second - size;  // the top of the region
             if (!VirtualAlloc(reinterpret_cast<void*>(offset), size, MEM_RESERVE, PAGE_NOACCESS)) continue;
             arena.runtime.push_back({offset, size});
+            BT_INFO("d3d12", "GPU address arena: layer range [0x%llx, 0x%llx)\n", (unsigned long long)offset,
+                         (unsigned long long)(offset + size));
             arena.free[offset] = size;
             got += size;
         }
@@ -1979,6 +1981,9 @@ struct DeviceState {
         if (!bytes) return;
         std::lock_guard lock(arena.mutex);
         if (!in_runtime_block(offset, bytes)) return;  // a title range (arena_reserve): never layer space
+        if (arena.log)
+            BT_INFO("d3d12", "arena %s VA 0x%llx + 0x%llx released\n", kArenaUseNames[use],
+                         (unsigned long long)offset, (unsigned long long)bytes);
         arena.in_use -= bytes;
         arena.use_in_use[use] -= bytes;
         auto it = arena.free.emplace(offset, bytes).first;
@@ -3252,6 +3257,159 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
                     linux_path(shaders).c_str(), info.shader.c_str(), linux_path(dir).c_str());
     }
     bootytrap::run_report::write_package("gpu-hang", "device lost");
+}
+
+bool diag_read_placed_title(std::uint64_t va, void* out, std::size_t bytes, std::uint64_t* heap_va, std::uint64_t* heap_bytes,
+                            const void** title);
+
+// DEBUG (BOOTYTRAP_CAPTURE_DISPATCH): the captured dispatch's tables and the buffers their descriptors name, as log
+// lines: each descriptor the GPU reads next to the title's placed-heap copy of it, and each buffer's GPU bytes next to
+// the title's memory over its whole range (to 4 MiB), with the host region it lies in. FSPX 519dbd1b (h10-h13) read
+// its loop count from a buffer whose GPU bytes are FSPX program code.
+void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->context) return;
+    std::lock_guard lock(state->context->submit_mutex());
+    // Root views behind a 64-bit argument-array pointer in the user SGPRs (XboxBvhBuilder's passes read their root
+    // UAVs and SRV through s[0:1], after the root constants: LeafRehydration's u0/u1/t0 at +0x4c/+0x54/+0x5c). The
+    // first 8 argument arrays are printed whole. Each 64-bit title address in them is compared once (a BVH is
+    // rehydrated once), GPU against title over its first 256 KiB, stopping at a page the GPU does not see: reading
+    // window slots back goes through the BAR, and h19's 3 MiB per dispatch held the submit lock until the freeze watch.
+    {
+        static std::mutex seen_mutex;
+        static std::unordered_set<std::uint64_t> seen;
+        static std::atomic<unsigned> printed{0};
+        for (int i = 0; i + 1 < 16; ++i) {
+            const std::uint32_t hi = user_data[i + 1];
+            if (hi < 1 || hi > 0xff || user_data[i] % 16) continue;
+            const std::uint64_t args = std::uint64_t(hi) << 32 | user_data[i];
+            std::uint32_t a[32] = {}, at[32] = {};
+            const std::string where = state->diag_view(args, a, at, sizeof a);
+            if (printed.fetch_add(1, std::memory_order_relaxed) < 8) {
+                std::string words;
+                for (int k = 0; k < 32; ++k) {
+                    char w[12];
+                    std::snprintf(w, sizeof w, " %08x", a[k]);
+                    words += w;
+                }
+                BT_WARN("probe", "  s[%d:%d] args 0x%llx (%s):%s\n", i, i + 1, (unsigned long long)args, where.c_str(),
+                        words.c_str());
+            }
+            for (int k = 0; k + 1 < 32; ++k) {
+                if (a[k + 1] < 1 || a[k + 1] > 0xff) continue;
+                const std::uint64_t base = std::uint64_t(a[k + 1]) << 32 | a[k];
+                {
+                    std::lock_guard lock(seen_mutex);
+                    if (seen.size() > 65536 || !seen.insert(base).second) continue;
+                }
+                std::vector<std::uint32_t> g(0x10000 / 4), c(g.size());
+                std::uint64_t differ = 0, first = ~0ull, compared = 0;
+                std::uint32_t fg = 0, fc = 0;
+                std::string sources;
+                for (std::uint64_t p = base; p < base + (256u << 10);) {
+                    const std::uint64_t n = std::min<std::uint64_t>(base + (256u << 10) - p, 0x10000 - (p & 0xffff));
+                    const std::string w = state->diag_view(p, g.data(), c.data(), std::size_t(n));
+                    if (sources.find(w) == std::string::npos) sources += (sources.empty() ? "" : "; ") + w;
+                    if (w.rfind("bound", 0) != 0 && w != "arena") break;  // not a page the GPU reads
+                    for (std::size_t x = 0; x < n / 4; ++x)
+                        if (g[x] != c[x]) {
+                            if (first == ~0ull) {
+                                first = p - base + x * 4;
+                                fg = g[x];
+                                fc = c[x];
+                            }
+                            ++differ;
+                        }
+                    compared += n;
+                    p += n;
+                }
+                char at_text[24] = "-";
+                if (first != ~0ull) std::snprintf(at_text, sizeof at_text, "+0x%llx", (unsigned long long)first);
+                BT_WARN("probe", "  args +0x%x -> 0x%llx (%s): %llu of 0x%llx compared dwords differ, first at %s "
+                        "(GPU %08x, title %08x)\n", k * 4, (unsigned long long)base, sources.c_str(),
+                        (unsigned long long)differ, (unsigned long long)compared / 4, at_text, fg, fc);
+            }
+        }
+    }
+    std::array<std::int32_t, 32> extents{};
+    const bool extents_known = pipeline_table_extents(reinterpret_cast<const void*>(pipeline), extents);
+    for (int i = 4; i < 16; ++i) {
+        const std::uint64_t table = user_data[i];
+        if (table < 0x10000 || table % 16 || (extents_known && extents[i] <= 0)) continue;
+        const std::uint64_t reach = extents_known ? std::uint64_t(extents[i]) : 0x100;
+        std::vector<std::uint32_t> gpu(std::size_t((reach + 15) / 16 * 4)), cpu(gpu.size()), heap(gpu.size());
+        for (std::uint64_t at = 0; at < reach;) {
+            const std::uint64_t n = std::min<std::uint64_t>(reach - at, 0x10000 - ((table + at) & 0xffff));
+            state->diag_view(table + at, gpu.data() + at / 4, cpu.data() + at / 4, std::size_t(n));
+            at += n;
+        }
+        std::uint64_t heap_va = 0, heap_bytes = 0;
+        const void* title_heap = nullptr;
+        const bool placed = diag_read_placed_title(table, heap.data(), heap.size() * 4, &heap_va, &heap_bytes, &title_heap);
+        BT_WARN("probe", "s%d = 0x%llx table, read to +0x%llx; %s\n", i, (unsigned long long)table,
+                (unsigned long long)reach,
+                placed ? ("placed heap at title " + std::to_string(reinterpret_cast<std::uintptr_t>(title_heap)) +
+                          " (decimal), arena 0x" + [&] { char h[24]; std::snprintf(h, sizeof h, "%llx", (unsigned long long)heap_va); return std::string(h); }())
+                               .c_str()
+                       : "no placed heap covers it");
+        for (std::size_t q = 0; q + 3 < gpu.size(); q += 4) {
+            const std::uint32_t* v = gpu.data() + q;
+            const bool differs = placed && std::memcmp(v, heap.data() + q, 16) != 0;
+            if (differs)
+                BT_WARN("probe", "  +0x%zx GPU %08x %08x %08x %08x | TITLE HEAP %08x %08x %08x %08x\n", q * 4, v[0], v[1],
+                        v[2], v[3], heap[q], heap[q + 1], heap[q + 2], heap[q + 3]);
+            const std::uint64_t base = v[0] | (std::uint64_t(v[1] & 0xffff) << 32);
+            if ((v[3] & 0xfff) != 0xfac || !base || !v[2]) continue;
+            const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
+            const bool raw = ((v[3] >> 28) & 3) == 3;
+            const std::uint64_t bytes = stride && !raw ? std::uint64_t(stride) * v[2] : v[2];
+            MEMORY_BASIC_INFORMATION mbi{};
+            char host[200] = "VirtualQuery failed";
+            if (VirtualQuery(reinterpret_cast<void*>(base), &mbi, sizeof(mbi)))
+                std::snprintf(host, sizeof host, "allocation %p, region %p + 0x%llx, state 0x%lx protect 0x%lx type 0x%lx",
+                              mbi.AllocationBase, mbi.BaseAddress, (unsigned long long)mbi.RegionSize, mbi.State,
+                              mbi.Protect, mbi.Type);
+            const std::uint64_t span = std::min<std::uint64_t>(bytes, 4u << 20);
+            std::vector<std::uint32_t> g(0x10000 / 4), c(g.size());
+            std::uint64_t differ = 0, first = ~0ull;
+            std::string where_all, pages;
+            for (std::uint64_t at = base; at < base + span;) {
+                const std::uint64_t n = std::min<std::uint64_t>(base + span - at, 0x10000 - (at & 0xffff));
+                const std::string where = state->diag_view(at, g.data(), c.data(), std::size_t(n));
+                if (where_all.find(where) == std::string::npos) where_all += (where_all.empty() ? "" : "; ") + where;
+                std::uint64_t page_differ = 0;
+                for (std::size_t w = 0; w < n / 4; ++w)
+                    if (g[w] != c[w]) {
+                        ++page_differ;
+                        if (first == ~0ull) first = at - base + w * 4;
+                    }
+                if (page_differ) {
+                    char p[64];
+                    std::snprintf(p, sizeof p, " %llx:%llu", (unsigned long long)(at & ~0xffffull), (unsigned long long)page_differ);
+                    pages += p;
+                }
+                differ += page_differ;
+                at += n;
+            }
+            std::uint32_t g16[16] = {}, c16[16] = {};
+            state->diag_view(base, g16, c16, sizeof g16);
+            std::string gw, cw;
+            for (int k = 0; k < 16; ++k) {
+                char t2[12];
+                std::snprintf(t2, sizeof t2, " %08x", g16[k]);
+                gw += t2;
+                std::snprintf(t2, sizeof t2, " %08x", c16[k]);
+                cw += t2;
+            }
+            BT_WARN("probe", "  +0x%zx V# %08x %08x %08x %08x: base 0x%llx stride %u records %u = 0x%llx bytes; %s; "
+                    "%s; host %s; GPU vs title over 0x%llx: %llu dwords differ%s%s\n", q * 4, v[0], v[1], v[2], v[3],
+                    (unsigned long long)base, stride, v[2], (unsigned long long)bytes, where_all.c_str(),
+                    diag_describe_va(base).c_str(), host, (unsigned long long)span, (unsigned long long)differ,
+                    first == ~0ull ? "" : (", first at +0x" + [&] { char h[24]; std::snprintf(h, sizeof h, "%llx", (unsigned long long)first); return std::string(h); }()).c_str(),
+                    pages.empty() ? "" : (" (by page" + pages + ")").c_str());
+            BT_WARN("probe", "    GPU  %s\n    TITLE%s\n", gw.c_str(), cw.c_str());
+        }
+    }
 }
 
 int diag_tsharp_status(const std::uint32_t words[8]) {
@@ -12916,6 +13074,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         if (!bootytrap::gpu_markers::init(owned.device, vkGetDeviceProcAddr, memory))
             BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the marker ring could not be made\n");
         bootytrap::gpu_markers::dump_inputs = &dump_hung_dispatch;
+        bootytrap::gpu_markers::probe_inputs = &probe_dispatch;
         bootytrap::gpu_markers::save_pages = &save_dump_pages;
     } else if (bootytrap::gpu_markers::requested()) {
         BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the GPU has no VK_AMD_buffer_marker\n");

@@ -63,6 +63,8 @@ inline void start_stall_watch();
 inline void write_list_file(const std::string& dir, const ListRecord& r, std::uint32_t done);
 
 inline void (*dump_inputs)(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) = nullptr;
+// The captured dispatch's descriptors and buffers, GPU against title, as log lines (set by the Vulkan device)
+inline void (*probe_inputs)(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) = nullptr;
 // Saves 64 KiB pages (console VAs) into a dump folder as dump_inputs does, adding their range lines to its
 // dispatch.txt (set by the Vulkan device): the live capture's answers to a replay (VulkanQueue::capture_and_stop)
 inline void (*save_pages)(const std::string& dir, const std::vector<std::uint64_t>& pages) = nullptr;
