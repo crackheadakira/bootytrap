@@ -3273,7 +3273,9 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                 buffer_tables.reserve(tables.size());
                 for (const auto& [table, most] : tables) {
                     d3d12::sync_table_descriptors(table, most);
-                    buffer_tables.push_back({table, 16});
+                    // as far as its descriptors are copied: FSPX 519dbd1b reads its loop count through descriptor 60,
+                    // whose buffer kept stale bytes when only the first 16 were synced (h10-h13)
+                    buffer_tables.push_back({table, most});
                 }
                 d3d12::sync_tables_buffers(buffer_tables);
                 if (probes) d3d12::diff_placed_heaps();
