@@ -665,7 +665,7 @@ using Command = std::variant<TransitionBarrier, UavBarrier, AliasingBarrier, Glo
                              CopyResource, ResolveSubresource, Predication, ClearUnorderedAccess, DiscardResource,
                              WriteImmediate, AtomicCopyBuffer, BeginQuery, EndQuery, ResolveQueries, DebugMarker,
                              ExecuteIndirect, BuildAccelerationStructure, Dispatch, Draw, CopyAccelerationStructure,
-                             AccelerationStructurePostbuild, CopyMemory, LabelWait>;
+                             AccelerationStructurePostbuild, CopyMemory, LabelWait, LabelWrite>;
 
 class CommandList {
 public:
@@ -901,6 +901,10 @@ public:
     bool label_wait(const LabelWait& wait) {
         if (!wait.address || (wait.bytes != 4 && wait.bytes != 8)) return false;
         return append(wait);
+    }
+    bool label_write(const LabelWrite& write) {
+        if (!write.address || (write.bytes != 4 && write.bytes != 8)) return false;
+        return append(write);
     }
     bool copy_memory(CopyMemory copy) {
         if (!copy.dst_va || !copy.src_va || !copy.size) return false;

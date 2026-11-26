@@ -273,6 +273,7 @@ public:
 
     const bootytrap::CommandList& commands() const { return list_; }
     void label_wait(const bootytrap::LabelWait& wait) { check(list_.label_wait(wait)); }
+    void label_write(const bootytrap::LabelWrite& write) { check(list_.label_write(write)); }
     void copy_memory(std::uint64_t dst_va, std::uint64_t src_va, std::uint64_t size) {
         check(list_.copy_memory({dst_va, src_va, size}));
     }
@@ -2066,6 +2067,13 @@ bool label_wait(ID3D12GraphicsCommandList* list, const bootytrap::LabelWait& wai
     GraphicsCommandList* l = GraphicsCommandList::from(list);
     if (!l) return false;
     l->label_wait(wait);
+    return true;
+}
+
+bool label_write(ID3D12GraphicsCommandList* list, const bootytrap::LabelWrite& write) {
+    GraphicsCommandList* l = GraphicsCommandList::from(list);
+    if (!l) return false;
+    l->label_write(write);
     return true;
 }
 

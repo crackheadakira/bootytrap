@@ -3310,8 +3310,8 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             std::uint64_t source = ~std::uint64_t(0);
             if (!vk.buffer_at(copy->src_va, source, buffer, offset)) return ReplayResult::unresolved_resource;
             p.xdxr_bytes = std::min(room, source);
-        } else if (std::holds_alternative<LabelWait>(command)) {
-            p.skip = true;  // held by the queue until it holds (VulkanQueue::execute_or_split); nothing to record
+        } else if (std::holds_alternative<LabelWait>(command) || std::holds_alternative<LabelWrite>(command)) {
+            p.skip = true;  // the queue's submissions wait on and signal the label (VulkanQueue); nothing to record
         } else if (const auto* memory = std::get_if<CopyMemory>(&command)) {
             if (!vk.copy_buffer || !vk.buffer_at) return BOOTYTRAP_UNSUPPORTED();
             std::uint64_t src_room = memory->size, dst_room = memory->size;
@@ -3642,6 +3642,18 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             out[32] = d->x;
             out[33] = d->y;
             out[34] = d->z;
+        } else if (const auto* w = std::get_if<LabelWait>(&c)) {
+            out[0] = std::uint32_t(w->address);
+            out[1] = std::uint32_t(w->address >> 32);
+            out[2] = std::uint32_t(w->reference);
+            out[3] = std::uint32_t(w->reference >> 32);
+            out[4] = w->comparison;
+        } else if (const auto* w = std::get_if<LabelWrite>(&c)) {
+            out[0] = std::uint32_t(w->address);
+            out[1] = std::uint32_t(w->address >> 32);
+            out[2] = std::uint32_t(w->value);
+            out[3] = std::uint32_t(w->value >> 32);
+            out[4] = w->timestamp;
         }
         return out;
     });
@@ -4251,7 +4263,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             vk.xdxr_record(command_buffer, *xdxr_build);
         } else if (const auto* copy = std::get_if<CopyAccelerationStructure>(&command)) {
             vk.xdxr_copy(command_buffer, copy->src_va, copy->dst_va, p.xdxr_bytes);
-        } else if (std::holds_alternative<LabelWait>(command)) {
+        } else if (std::holds_alternative<LabelWait>(command) || std::holds_alternative<LabelWrite>(command)) {
         } else if (const auto* memory = std::get_if<CopyMemory>(&command)) {
             // In list order, as the console's copy: every earlier write visible to it, and it to every later access
             detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,

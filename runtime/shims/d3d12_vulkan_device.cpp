@@ -2974,10 +2974,6 @@ void residency_report() {
             (unsigned long long)(mirror_bytes >> 20), mib(mirror_referenced), mib(referenced.size()), textures.size());
 }
 
-void labels_written() {
-    if (DeviceState* state = g_arena_state; state && state->context) state->context->holds().pump_ready();
-}
-
 bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes) {
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || va + bytes > state->arena.size || !state->arena_backed(va, bytes)) return false;
