@@ -305,6 +305,78 @@ static DWORD WINAPI hitch_watch(void* threshold) {
     }
 }
 
+// The freeze watch (BOOTYTRAP_FREEZE_MS, default 30000; 0 turns it off): once frames are being presented, a gap of that
+// long writes <BOOTYTRAP_CAPTURE_DIR>\freeze\ (stacks.txt: every thread unwound; state.txt: the runtime's state
+// reporters; summary.json) and ends the process with exit code 0x46525A ("FRZ"), so a stuck run never waits for a GPU
+// reset (BOOTYTRAP_FREEZE_EXIT=0 keeps it running). Every 60 s it also writes summary.partial.json.
+#include "run_report.h"
+#include "build_id.h"
+#include "pe_sampler.h"
+static void write_stacks(const std::string& path) {
+    static DWORD ids[1024];
+    static std::uint64_t frames[1024][32];
+    static int depth[1024];
+    const DWORD presenter = bootytrap::stats::present_x_thread.load(std::memory_order_relaxed);
+    const int n = process_threads(ids, 1024);
+    for (int i = 0; i < n; ++i) depth[i] = unwind_thread(ids[i], frames[i]);  // all suspended and resumed first
+    std::FILE* f = std::fopen(path.c_str(), "w");
+    if (!f) return;
+    std::fprintf(f, "%d threads; game = game_scarlett_master.exe RVA, rt = gta6rt.exe RVA (tools/symbolize.py)\n", n);
+    for (int i = 0; i < n; ++i)
+        std::fprintf(f, "tid %lu%s:%s\n", ids[i], ids[i] == presenter ? " (presenter)" : "",
+                     frame_list(frames[i], depth[i]).c_str());
+    std::fclose(f);
+}
+
+static DWORD WINAPI write_freeze_state(void* reason) {
+    bootytrap::run_report::write_package("freeze", static_cast<const char*>(reason));
+    return 0;
+}
+
+static DWORD WINAPI freeze_watch(void*) {
+    const char* ms = std::getenv("BOOTYTRAP_FREEZE_MS");
+    const std::int64_t limit = std::int64_t(ms ? std::atoi(ms) : 30000) * 1000000;
+    const char* keep = std::getenv("BOOTYTRAP_FREEZE_EXIT");
+    const bool exit_on_freeze = !(keep && keep[0] == '0');
+    std::int64_t partial = bootytrap::stats::now_ns(), frozen_after = 0;
+    for (;;) {
+        Sleep(100);
+        const std::int64_t now = bootytrap::stats::now_ns();
+        if (now - partial >= 60'000'000'000ll) {
+            partial = now;
+            bootytrap::run_report::write_partial_summary();
+        }
+        const std::int64_t last = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
+        if (!limit || !last || last == frozen_after || now - last < limit) continue;
+        frozen_after = last;  // one package per freeze
+        const std::string base = bootytrap::run_report::capture_dir();
+        if (base.empty()) {
+            BT_ERROR("freeze", "no present for %.1f s, but no BOOTYTRAP_CAPTURE_DIR to write the package to\n",
+                     double(now - last) / 1e9);
+            continue;
+        }
+        CreateDirectoryA(base.c_str(), nullptr);
+        const std::string dir = base + "\\freeze";
+        CreateDirectoryA(dir.c_str(), nullptr);
+        write_stacks(dir + "\\stacks.txt");
+        static char reason[160];
+        std::snprintf(reason, sizeof(reason), "freeze: no present for %.1f s after frame %llu", double(now - last) / 1e9,
+                      (unsigned long long)bootytrap::stats::present_x.count.load());
+        // The reporters run on their own thread: one blocked on a stuck lock must not keep the run from ending
+        if (HANDLE t = CreateThread(nullptr, 0, write_freeze_state, reason, 0, nullptr)) {
+            if (WaitForSingleObject(t, 5000) == WAIT_TIMEOUT)
+                BT_ERROR("freeze", "the state reporters did not finish in 5 s; state.txt is incomplete\n");
+            CloseHandle(t);
+        }
+        BT_ERROR("freeze", "%s; package in %s%s\n", reason, dir.c_str(), exit_on_freeze ? "; ending the run" : "");
+        if (exit_on_freeze) {
+            std::fflush(stdout);
+            std::fflush(stderr);
+            TerminateProcess(GetCurrentProcess(), 0x46525A);
+        }
+    }
+}
+
 // The title's hang watchdog (FUN_142215a60 in 1.0.2.1) writes to address 0 (`mov dword [0], 0; int3`) on either of two
 // checks, which pipeline compiles of many seconds trip here: a thread slot past its time limit (the `je` past that
 // check at RVA 0x2215bd6 becomes a `jmp`), and a main-loop heartbeat unchanged for 30 one-second rounds (the `je` at
@@ -681,6 +753,9 @@ int wmain(int argc, wchar_t** argv) {
                                     &rt::xmem::take_gpu_written});
     if (const char* stacks = std::getenv("BOOTYTRAP_STACKS"))
         CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(stacks), 0, nullptr));
+    bootytrap::run_report::build_id() = BOOTYTRAP_BUILD_ID;
+    CloseHandle(CreateThread(nullptr, 0, freeze_watch, nullptr, 0, nullptr));
+    bootytrap::pe_sampler::start();
     if (const char* hitch = std::getenv("BOOTYTRAP_HITCH_MS"); hitch && std::atoi(hitch) > 0)
         CloseHandle(CreateThread(nullptr, 0, hitch_watch, reinterpret_cast<void*>(std::uintptr_t(std::atoi(hitch))), 0,
                                  nullptr));

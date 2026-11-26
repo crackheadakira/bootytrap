@@ -1,12 +1,18 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#include "log.h"
+#include "run_report.h"
 
 namespace bootytrap {
 
@@ -48,6 +54,32 @@ public:
     protected:
         ~Holder() = default;
     };
+
+    QueueHolds() { report_token_ = run_report::add("queue holds", [this](std::FILE* f) { report(f); }); }
+    QueueHolds(const QueueHolds&) = delete;
+    QueueHolds& operator=(const QueueHolds&) = delete;
+    ~QueueHolds() {
+        run_report::remove(report_token_);
+        {
+            std::lock_guard lock(poll_mutex_);
+            stop_poll_ = true;
+        }
+        poll_cv_.notify_all();
+        if (poller_.joinable()) poller_.join();
+    }
+
+    // Held operations waiting on a label (the console's Wait32/64BitValueX): what releases them is a write to title
+    // memory, which no Signal reports. Our own label writes call pump_ready(); for the title's CPU writes one thread
+    // pumps every 0.5 ms while any such hold exists, and sleeps otherwise.
+    void label_holds_changed(std::int64_t delta) {
+        if (label_holds_.fetch_add(delta, std::memory_order_acq_rel) + delta <= 0) return;
+        std::lock_guard lock(poll_mutex_);
+        if (!poller_.joinable() && !stop_poll_) {
+            poller_ = std::thread([this] { poll_labels(); });
+            poller_started_.store(true);
+        }
+        poll_cv_.notify_one();
+    }
 
     void add_fence(Semaphore semaphore, std::uint64_t initial) {
         std::lock_guard lock(mutex_);
@@ -91,6 +123,32 @@ public:
         std::lock_guard lock(mutex_);
         const auto it = fences_.find(semaphore);
         return it == fences_.end() || it->second < value;
+    }
+
+    // The highest value a Signal was submitted for (0 when unknown); for the state report
+    std::uint64_t signaled_value(Semaphore semaphore) const {
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock) return ~std::uint64_t(0);
+        const auto it = fences_.find(semaphore);
+        return it == fences_.end() ? 0 : it->second;
+    }
+
+    // State reporter: who releases, and the label poller
+    void report(std::FILE* f) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto since = pump_since_.load(std::memory_order_acquire);
+        std::fprintf(f, "held operations %lld, label holds %lld, barriers %lld\n", (long long)held_.load(),
+                     (long long)label_holds_.load(), (long long)barrier_count_.load());
+        if (since)
+            std::fprintf(f, "a release (pump) has been running for %.1f ms on thread %llu\n", double(now - since) / 1e6,
+                         (unsigned long long)pump_owner_.load());
+        else
+            std::fprintf(f, "no release running\n");
+        const auto polled = last_poll_.load(std::memory_order_acquire);
+        std::fprintf(f, "label poller: %s (thread %llu), last pump %s %.1f ms ago, %llu pumps in all\n",
+                     poller_started_.load() ? "started" : "never started", (unsigned long long)poller_tid_.load(),
+                     polled ? "" : "(never)", polled ? double(now - polled) / 1e6 : 0.0,
+                     (unsigned long long)polls_.load());
     }
 
     // true when no submitted Signal reaches `value` yet. Unknown semaphores are satisfied.
@@ -166,6 +224,8 @@ public:
             std::unique_lock pump(pump_mutex_, std::try_to_lock);
             if (!pump) return;  // another thread is releasing and will see dirty_
             in_pump() = true;
+            pump_owner_.store(thread_id(), std::memory_order_relaxed);
+            pump_since_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
             while (dirty_.exchange(false, std::memory_order_acq_rel)) {
                 bool progress = true;
                 while (progress) {
@@ -174,6 +234,7 @@ public:
                 }
                 run_barriers();
             }
+            pump_since_.store(0, std::memory_order_release);
             in_pump() = false;
             pump.unlock();
             if (!dirty_.load(std::memory_order_acquire)) return;
@@ -186,6 +247,49 @@ private:
         std::uint64_t seq;
         std::function<void()> fn;
     };
+
+    void poll_labels() {
+        poller_tid_.store(thread_id());
+        std::unique_lock lock(poll_mutex_);
+        for (;;) {
+            poll_cv_.wait(lock, [this] { return stop_poll_ || label_holds_.load(std::memory_order_acquire) > 0; });
+            if (stop_poll_) return;
+            lock.unlock();
+            auto beat = std::chrono::steady_clock::now();
+            std::uint64_t pumps = 0;
+            for (unsigned spin = 0; label_holds_.load(std::memory_order_acquire) > 0; ++spin) {
+                pump_ready();
+                ++pumps;
+                polls_.fetch_add(1, std::memory_order_relaxed);
+                last_poll_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
+                if (const auto now = std::chrono::steady_clock::now(); now - beat >= std::chrono::seconds(2)) {
+                    // DEBUG: a label hold lasting this long is unusual; says the poller is alive and pumping
+                    BT_WARN("d3d12", "label poller: %lld label hold(s) for 2 s, %llu pumps\n",
+                            (long long)label_holds_.load(std::memory_order_acquire), (unsigned long long)pumps);
+                    beat = now;
+                    pumps = 0;
+                }
+                if (spin < 16) std::this_thread::yield();
+                else std::this_thread::sleep_for(std::chrono::microseconds(500));
+                if (stop_requested()) break;
+            }
+            lock.lock();
+        }
+    }
+
+    bool stop_requested() {
+        std::lock_guard lock(poll_mutex_);
+        return stop_poll_;
+    }
+
+    // The OS thread id, as stacks.txt names threads
+    static std::uint64_t thread_id() {
+#ifdef _WIN32
+        return GetCurrentThreadId();
+#else
+        return std::hash<std::thread::id>{}(std::this_thread::get_id());
+#endif
+    }
 
     static bool& in_pump() {
         static thread_local bool pumping = false;
@@ -230,6 +334,17 @@ private:
     std::atomic<std::int64_t> barrier_count_{0};
     std::atomic<std::uint64_t> seq_{0};
     std::atomic<bool> dirty_{false};
+    std::atomic<std::int64_t> label_holds_{0};
+    std::mutex poll_mutex_;
+    std::condition_variable poll_cv_;
+    bool stop_poll_ = false;
+    std::thread poller_;
+    // For the state report
+    std::uint64_t report_token_ = 0;
+    std::atomic<bool> poller_started_{false};
+    std::atomic<std::uint64_t> polls_{0};
+    std::atomic<std::int64_t> last_poll_{0}, pump_since_{0};
+    std::atomic<std::uint64_t> pump_owner_{0}, poller_tid_{0};
 };
 
 }  // namespace bootytrap

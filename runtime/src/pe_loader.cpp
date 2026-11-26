@@ -1262,6 +1262,11 @@ Module& Loader::load(const std::filesystem::path& image) {
         bind_imports(*mapped);  // loads every bundled module m imports first, so they land in init_order_ before m
         protect_sections(*mapped);
         register_unwind(*mapped);
+        {
+            std::lock_guard lock(mapped_images_mutex());
+            mapped_images().push_back({mapped->name, reinterpret_cast<const char*>(mapped->path.u8string().c_str()),
+                                       mapped->base, mapped->size});
+        }
     } catch (...) {
         // A failed load, nested ones (a dependency of a run-time load) included, must not stay findable by name:
         // a later lookup would get a half-mapped image with unbound imports. ~Loader still frees it through order_.

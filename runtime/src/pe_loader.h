@@ -15,6 +15,25 @@
 
 namespace rt {
 
+// Images this loader maps (VirtualAlloc'd, so no OS module list or profiler sees them), for the PE stack sampler
+// (pe_sampler.h): appended once each is mapped and its unwind data registered, never removed while the process runs
+struct MappedImage {
+    std::string name;
+    std::string path;  // UTF-8
+    std::uint8_t* base;
+    std::uint32_t size;
+};
+
+inline std::mutex& mapped_images_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+inline std::vector<MappedImage>& mapped_images() {
+    static std::vector<MappedImage> v;
+    return v;
+}
+
 enum class Binding { Shim, Host, Module, Unimplemented };
 
 // No module TLS index has been assigned (matches TLS_OUT_OF_INDEXES without pulling <windows.h> into this header).

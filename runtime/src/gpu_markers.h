@@ -12,6 +12,8 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -94,7 +96,7 @@ inline const char* kind_name(std::uint8_t kind) {
         "ClearRenderTarget", "ClearDepthStencil", "CopyBuffer", "CopyTexture", "CopyResource", "ResolveSubresource",
         "Predication", "ClearUnorderedAccess", "DiscardResource", "WriteImmediate", "AtomicCopyBuffer", "BeginQuery",
         "EndQuery", "ResolveQueries", "DebugMarker", "ExecuteIndirect", "BuildAccelerationStructure", "Dispatch",
-        "Draw", "CopyAccelerationStructure", "AccelerationStructurePostbuild"};
+        "Draw", "CopyAccelerationStructure", "AccelerationStructurePostbuild", "CopyMemory", "LabelWait"};
     return kind < std::size(names) ? names[kind] : "?";
 }
 
@@ -188,6 +190,35 @@ inline void report() {
     std::sort(open.begin(), open.end(), [](const Open& a, const Open& b) { return a.serial < b.serial; });
     BT_WARN("gpu markers", "device lost: %zu lists started and not finished (of %llu written)\n", open.size(),
             (unsigned long long)(next_serial.load() - 1));
+    // Every command of each unfinished list, for the order of the passes before the hang:
+    // <capture dir>\gpu-hang\list_<serial>.txt, one line per command (dispatches: user SGPRs, then the group counts)
+    if (const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR"); c && *c) {
+        const std::string dir = std::string(c) + "\\gpu-hang";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);  // the input dump makes it too, later, on its own thread
+        for (std::size_t k = 0; k < open.size() && k < 8; ++k) {
+            const ListRecord& r = records[open[k].slot];
+            char name[96];
+            std::snprintf(name, sizeof(name), "\\list_%llu.txt", (unsigned long long)r.serial);
+            std::FILE* f = std::fopen((dir + name).c_str(), "w");
+            if (!f) {
+                BT_WARN("gpu markers", "cannot write %s%s\n", dir.c_str(), name);
+                continue;
+            }
+            std::fprintf(f, "list %llu: %u of %u commands done\n", (unsigned long long)r.serial, open[k].done, r.count);
+            for (std::uint32_t i = 0; i < r.count; ++i) {
+                std::fprintf(f, "%u %s %s%s", i, kind_name(r.kinds[i]), pipeline_name(r.pipelines[i]).c_str(),
+                             i == open[k].done ? "  <- stopped here" : "");
+                if (i < r.user_data.size() && r.kinds[i] == 23) {
+                    std::fprintf(f, " |");
+                    for (std::uint32_t w : r.user_data[i]) std::fprintf(f, " %08x", w);
+                }
+                std::fprintf(f, "\n");
+            }
+            std::fclose(f);
+            BT_WARN("gpu markers", "list %llu's commands are in %s%s\n", (unsigned long long)r.serial, dir.c_str(), name);
+        }
+    }
     if (!open.empty()) {  // how often the commands it stopped at ran to the end before, in the lists still recorded
         const ListRecord& hung = records[open[0].slot];
         for (std::uint32_t i = open[0].done; i < hung.count && i < open[0].done + 2; ++i) {
