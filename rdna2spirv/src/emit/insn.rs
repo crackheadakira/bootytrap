@@ -63,6 +63,7 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         Fields::Buffer { .. } => super::buffer::lower(l, inst, name, guard).unwrap_or(Err(())),
         Fields::Image { .. } => super::image::lower(l, inst, name, guard).unwrap_or(Err(())),
         Fields::Ds { .. } => super::lds::lower(l, inst, name, guard),
+        Fields::Flat { .. } => super::global::lower(l, inst, name, guard),
         Fields::Sopp { .. } if name == "s_barrier" => {
             super::lds::barrier(l);
             Ok(())
@@ -293,6 +294,66 @@ fn sop(
         _ if name.contains("_saveexec_") || name.contains("_wrexec_") => {
             let b = name.trim_end_matches("_b32").trim_end_matches("_b64");
             saveexec(l, name, b, dst, src)
+        }
+        "s_getpc" => {
+            // The address of the next instruction: code base + its offset in the blob
+            let next = (inst.machine.offset + 4 * inst.machine.words.len()) as u32;
+            let (lo, hi) = l.code_base();
+            let k = l.u(next);
+            let st = l.m.struct_type_cached2(l.t.uint);
+            let s = l.op(Op::IAddCarry, st, &[lo, k]);
+            let rlo = l.m.value(Op::CompositeExtract, l.t.uint, &[s, 0]);
+            let c = l.m.value(Op::CompositeExtract, l.t.uint, &[s, 1]);
+            let rhi = l.uop(Op::IAdd, &[hi, c]);
+            l.write_dst(dst, 0, rlo)?;
+            l.write_dst(dst, 1, rhi)
+        }
+        "s_bitreplicate_b64_b32" => {
+            // Each bit of S0 twice, bit i to bits 2i and 2i + 1
+            let a = s(l, 0, 0)?;
+            let wide = l.t.ulong;
+            let mut x = l.op(Op::UConvert, wide, &[a]);
+            for (sh, m) in [
+                (16u64, 0x0000_FFFF_0000_FFFFu64),
+                (8, 0x00FF_00FF_00FF_00FF),
+                (4, 0x0F0F_0F0F_0F0F_0F0F),
+                (2, 0x3333_3333_3333_3333),
+                (1, 0x5555_5555_5555_5555),
+            ] {
+                let ks = l.ul(sh);
+                let up = l.op(Op::ShiftLeftLogical, wide, &[x, ks]);
+                let or = l.op(Op::BitwiseOr, wide, &[x, up]);
+                let km = l.ul(m);
+                x = l.op(Op::BitwiseAnd, wide, &[or, km]);
+            }
+            let k1 = l.ul(1);
+            let up = l.op(Op::ShiftLeftLogical, wide, &[x, k1]);
+            let r = l.op(Op::BitwiseOr, wide, &[x, up]);
+            let (lo, hi) = split64(l, r);
+            l.write_dst(dst, 0, lo)?;
+            l.write_dst(dst, 1, hi)
+        }
+        "s_setreg_imm32_b32" => {
+            // tools/rdna2spirv.py mode_write: only MODE.FP_ROUND[3:2] as a whole, nearest even or toward zero; other
+            // hardware registers are no MODE and ignored
+            let hw = imm.ok_or(())?;
+            let (id, off, size) = (hw & 63, (hw >> 6) & 31, ((hw >> 11) & 31) + 1);
+            if id != 1 {
+                return Ok(());
+            }
+            if (off, size) != (2, 2) {
+                return Err(());
+            }
+            let Some(Operand::Literal(v)) = src.first() else {
+                return Err(());
+            };
+            let mode = v & 3;
+            if mode == 1 || mode == 2 {
+                return Err(());
+            }
+            let k = l.u(mode);
+            l.set(super::compute::MODE_ROUND, k);
+            Ok(())
         }
         _ => sop32(l, inst, name, dst, src, simm, ones, zero),
     }

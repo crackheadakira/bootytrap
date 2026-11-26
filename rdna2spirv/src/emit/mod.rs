@@ -2,6 +2,7 @@ mod buffer;
 pub mod compute;
 mod format;
 mod format_tables;
+mod global;
 mod image;
 mod insn;
 mod lds;

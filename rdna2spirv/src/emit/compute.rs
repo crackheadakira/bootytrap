@@ -14,6 +14,9 @@ use crate::structurize::{Graph, Merge, Origin, Term};
 
 const PC_END: u32 = u32::MAX;
 
+/// MODE.FP_ROUND[3:2] as the program last wrote it: 0 nearest even, 3 toward zero
+pub const MODE_ROUND: Reg = Reg::S(220);
+
 // Scratch registers of the emitter itself, past every real operand code
 const SELECTOR: Reg = Reg::S(250);
 const PC: Reg = Reg::S(251);
@@ -71,6 +74,9 @@ pub struct Lower<'a> {
     /// Values written inside a whole-wave section and read outside it
     pub(super) section_out: HashSet<Value>,
     pub(super) lds_var: Option<Id>,
+
+    /// The program writes MODE.FP_ROUND: f16 results follow the mode it holds (tools/rdna2spirv.py round_mode)
+    pub(super) round_mode: bool,
     pub(super) lds_len: Option<u32>,
 
     /// Descriptor lookups made in this block, by their key words
@@ -185,6 +191,11 @@ pub fn compute_module(
         fmt_encode_fn: None,
         section_out: super::wave::section_out(p, st),
         lds_var: None,
+        round_mode: p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| i.name().starts_with("s_setreg")),
         lds_len: super::lds::lds_dwords(p, cs.lds_bytes),
         desc_cache: HashMap::new(),
         fmt_cache: HashMap::new(),
@@ -554,6 +565,18 @@ impl Lower<'_> {
             .value(Op::GroupNonUniformBroadcastFirst, self.t.uint, &[scope, x])
     }
 
+    /// The code base: where the runtime put this program's blob in the console VA window (push dwords 34-35)
+    pub fn code_base(&mut self) -> (Id, Id) {
+        let pc_uint = self.m.pointer(StorageClass::PushConstant, self.t.uint);
+        let mut w = [0; 2];
+        for (k, slot) in w.iter_mut().enumerate() {
+            let idx = self.u(3 + k as u32);
+            let p = self.m.value(Op::AccessChain, pc_uint, &[self.push, idx]);
+            *slot = self.m.value(Op::Load, self.t.uint, &[p]);
+        }
+        (w[0], w[1])
+    }
+
     pub fn heap_base(&mut self) -> Id {
         self.heap_base.expect("set up in the entry block")
     }
@@ -697,6 +720,10 @@ impl Lower<'_> {
             .value(Op::ShiftLeftLogical, self.t.ulong, &[words[1], k32]);
         let base = self.m.value(Op::BitwiseOr, self.t.ulong, &[hi, words[0]]);
         self.heap_base = Some(base);
+        if self.round_mode {
+            let zero = self.u(0);
+            self.set(MODE_ROUND, zero);
+        }
         let user = self.cs.user_sgprs;
         let tgid = self.cs.tgid.clone();
         let inputs = self.p.inputs.clone();

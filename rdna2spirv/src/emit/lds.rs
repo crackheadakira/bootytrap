@@ -10,6 +10,9 @@ type R<T = ()> = Result<T, ()>;
 
 const WORKGROUP: u32 = 2;
 
+// The leader's ds_append result, while the others wait for it
+const APPEND: u8 = 211;
+
 /// LDS dwords for a program (tools/rdna2spirv.py): the power of two covering the RSRC2 allocation and every
 /// constant offset, at most 64 KiB; `None` when a constant offset reaches past the allocation, which the hardware
 /// reads as 0 and drops writes to (SHADER-309, not modelled yet)
@@ -124,6 +127,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     }
     let address = match addr {
         Some(Operand::Vector { reg, .. }) => l.get(Reg::V(reg)),
+        None if name == "ds_append" || name == "ds_consume" => l.u(0),
         _ => return Err(()),
     };
     let dst_reg = match dst {
@@ -140,6 +144,37 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         None => l.bk(true),
     };
     match name {
+        // One atomic for the wave on the dword at M0[15:0] + offset, by the number of lanes on; every lane gets the
+        // value from before (tools/rdna2spirv.py ds_append): the first running lane does it, the others take its
+        // result
+        "ds_append" | "ds_consume" => {
+            let d = dst_reg.ok_or(())?;
+            let on = l.guard_bool_of(guard);
+            let (lo, hi) = l.ballot(on);
+            let cl = l.uop(Op::BitCount, &[lo]);
+            let ch = l.uop(Op::BitCount, &[hi]);
+            let count = l.uop(Op::IAdd, &[cl, ch]);
+            let first = l.first_lane_on(lo, hi);
+            let me = l.lane_index();
+            let mine = l.bop(Op::IEqual, &[me, first]);
+            let lead = l.bop(Op::LogicalAnd, &[on, mine]);
+            let zero = l.u(0);
+            l.set(Reg::S(APPEND), zero);
+            let merge = l.begin_if(lead);
+            let m0 = l.get(Reg::S(124));
+            let km = l.u(0xFFFF);
+            let base = l.uop(Op::BitwiseAnd, &[m0, km]);
+            let p = l.lds_word(base, off16)?;
+            let kind = if name == "ds_append" { "add" } else { "sub" };
+            let old = l.atomic_scoped(p, kind, count, None, WORKGROUP)?;
+            l.set(Reg::S(APPEND), old);
+            l.end_if(merge);
+            // Every lane on reads the leader's result; the leader is the subgroup's first running lane
+            let got = l.get(Reg::S(APPEND));
+            let r = l.broadcast(got, first);
+            l.put_vgpr(d, guard, r);
+            Ok(())
+        }
         "ds_write_b32" | "ds_write_b64" | "ds_write_b96" | "ds_write_b128" => {
             let n = data_bytes(name) / 4;
             let d = data_reg(0)?;
@@ -330,4 +365,23 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
 pub fn barrier(l: &mut Lower) {
     let (wg, sem) = (l.u(WORKGROUP), l.u(0x108));
     l.m.emit(Op::ControlBarrier, &[wg, wg, sem]);
+}
+
+impl Lower<'_> {
+    fn guard_bool_of(&mut self, guard: Option<Bool>) -> Id {
+        match guard {
+            Some(g) => self.boolean(g),
+            None => self.bk(true),
+        }
+    }
+
+    // The lowest lane set in a lane mask
+    fn first_lane_on(&mut self, lo: Id, hi: Id) -> Id {
+        let l0 = self.ext(self.t.uint, crate::spirv::enums::Glsl::FindILsb, &[lo]);
+        let h0 = self.ext(self.t.uint, crate::spirv::enums::Glsl::FindILsb, &[hi]);
+        let k32 = self.u(32);
+        let h32 = self.uop(Op::IAdd, &[h0, k32]);
+        let has_lo = self.ne0(lo);
+        self.select_u(has_lo, l0, h32)
+    }
 }

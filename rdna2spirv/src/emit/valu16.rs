@@ -25,7 +25,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
         "v_cvt_f16_f32" => (|| {
             let f = l.src_f(v, 0)?;
             let f = l.f16_omod_clamp(w, f);
-            let h = l.f16_bits(f, false);
+            let h = l.f16_res(f);
             l.write_half(w, h)
         })(),
         "v_cvt_pkrtz_f16_f32" => (|| {
@@ -42,15 +42,21 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             (|| {
                 let (a, b) = (l.half_f(w, 0)?, l.half_f(w, 1)?);
                 let r = match name {
-                    "v_add_f16" => l.fop(Op::FAdd, &[a, b]),
-                    "v_sub_f16" => l.fop(Op::FSub, &[a, b]),
-                    "v_subrev_f16" => l.fop(Op::FSub, &[b, a]),
+                    "v_add_f16" => l.add_f16(a, b),
+                    "v_sub_f16" => {
+                        let nb = l.fop(Op::FNegate, &[b]);
+                        l.add_f16(a, nb)
+                    }
+                    "v_subrev_f16" => {
+                        let na = l.fop(Op::FNegate, &[a]);
+                        l.add_f16(b, na)
+                    }
                     "v_mul_f16" => l.fop(Op::FMul, &[a, b]),
                     "v_max_f16" => l.ext(l.t.float, Glsl::NMax, &[a, b]),
                     _ => l.ext(l.t.float, Glsl::NMin, &[a, b]),
                 };
                 let r = l.f16_omod_clamp(w, r);
-                let h = l.f16_bits(r, false);
+                let h = l.f16_res(r);
                 l.write_half(w, h)
             })()
         }
@@ -69,6 +75,94 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             }
             let r = l.ext(l.t.float, Glsl::Fma, &x);
             let r = l.out_f(v, r);
+            l.write_v(w, 0, r)
+        })(),
+        // Rounded once, straight to f16 (tools/rdna2spirv.py fma_mix_odd), into the low or high half
+        "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => (|| {
+            let mut x = [0; 3];
+            for (k, slot) in x.iter_mut().enumerate() {
+                *slot = l.mix_src(w, k)?;
+            }
+            let r = l.fma_mix_odd(x[0], x[1], x[2]);
+            let r = l.f16_omod_clamp(w, r);
+            let h = l.f16_res(r);
+            l.write_half_at(w, h, Some(name == "v_fma_mixhi_f16"))
+        })(),
+        // Packed f16x2: the low result takes each source's half op_sel picks, the high one op_sel_hi's, negated by
+        // neg and neg_hi; inline constants are an f16 low half over a zero high half
+        "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_fma_f16" => (|| {
+            let ns = if name == "v_pk_fma_f16" { 3 } else { 2 };
+            let v2 = l.m.vector(l.t.float, 2);
+            let mut lanes = [[0; 3]; 2];
+            for k in 0..ns {
+                let o = *v.src.get(k).ok_or(())?;
+                let word = match o {
+                    Operand::Const(c @ 240..=248) => l.u(F16_INLINE[usize::from(c - 240)]),
+                    o => l.word(&o, 0)?,
+                };
+                let pair = l.ext(v2, Glsl::UnpackHalf2x16, &[word]);
+                for (half, (sel, neg)) in [(v.opsel, v.neg), (v.opsel_hi, v.neg_hi)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut f = l.m.value(
+                        Op::CompositeExtract,
+                        l.t.float,
+                        &[pair, u32::from(sel >> k & 1)],
+                    );
+                    if neg >> k & 1 != 0 {
+                        f = l.fop(Op::FNegate, &[f]);
+                    }
+                    lanes[half][k] = f;
+                }
+            }
+            let mut out = [0; 2];
+            for (half, x) in lanes.iter().enumerate() {
+                let r = match name {
+                    "v_pk_add_f16" => l.add_f16(x[0], x[1]),
+                    "v_pk_mul_f16" => l.fop(Op::FMul, &[x[0], x[1]]),
+                    _ => l.fma_f16_odd(x[0], x[1], x[2]),
+                };
+                let r = l.f16_omod_clamp(w, r);
+                out[half] = l.f16_res(r);
+            }
+            let k16 = l.u(16);
+            let hi = l.uop(Op::ShiftLeftLogical, &[out[1], k16]);
+            let r = l.uop(Op::BitwiseOr, &[out[0], hi]);
+            let plain = V {
+                v: &victory_shader::gfx10::Valu {
+                    dst: v.dst,
+                    ..Default::default()
+                },
+                guard: w.guard,
+            };
+            l.write_v(&plain, 0, r)
+        })(),
+        // u8 of S0 (nearest even, clamped, NaN 0) into byte S1 of S2 (measured on RDNA2, cs_cvt_pk_u8)
+        "v_cvt_pk_u8_f32" => (|| {
+            let x = l.src_f(v, 0)?;
+            let (byte, base) = (l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let xb = l.tou(x);
+            let k7f = l.u(0x7FFF_FFFF);
+            let mag = l.uop(Op::BitwiseAnd, &[xb, k7f]);
+            let kinf = l.u(0x7F80_0001);
+            let not_nan = l.bop(Op::ULessThan, &[mag, kinf]);
+            let z = l.fk(0.0);
+            let safe = l.op(Op::Select, l.t.float, &[not_nan, x, z]);
+            let k255 = l.fk(255.0);
+            let c = l.ext(l.t.float, Glsl::FClamp, &[safe, z, k255]);
+            let rn = l.ext(l.t.float, Glsl::RoundEven, &[c]);
+            let u = l.uop(Op::ConvertFToU, &[rn]);
+            let k3 = l.u(3);
+            let b3 = l.uop(Op::BitwiseAnd, &[byte, k3]);
+            let k8 = l.u(8);
+            let sh = l.uop(Op::IMul, &[b3, k8]);
+            let kff = l.u(0xFF);
+            let mask = l.uop(Op::ShiftLeftLogical, &[kff, sh]);
+            let nmask = l.uop(Op::Not, &[mask]);
+            let keep = l.uop(Op::BitwiseAnd, &[base, nmask]);
+            let ins = l.uop(Op::ShiftLeftLogical, &[u, sh]);
+            let r = l.uop(Op::BitwiseOr, &[keep, ins]);
             l.write_v(w, 0, r)
         })(),
         "v_cmp_class_f32" | "v_cmpx_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f16" => (|| {
@@ -341,11 +435,16 @@ impl Lower<'_> {
     /// A 16-bit result into the destination's low half, or its high half with op_sel bit 3 or an SDWA WORD_1
     /// select; the other half is kept (GFX10), or zero with an SDWA pad
     pub(super) fn write_half(&mut self, w: &V, x: Id) -> R {
+        self.write_half_at(w, x, None)
+    }
+
+    // `high` overrides op_sel's choice of half (v_fma_mixlo/hi name it)
+    fn write_half_at(&mut self, w: &V, x: Id, high: Option<bool>) -> R {
         let v = w.v;
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err(());
         };
-        let mut high = v.opsel >> 3 & 1 != 0;
+        let mut high = high.unwrap_or(v.opsel >> 3 & 1 != 0);
         let mut keep = true;
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
@@ -425,5 +524,152 @@ impl Lower<'_> {
             Some(Operand::Scalar { code: 125, .. }) => Ok(()),
             _ => Err(()),
         }
+    }
+
+    /// An f16 ALU result from f32: nearest even, or toward zero when the program set MODE.FP_ROUND to 3
+    pub(super) fn f16_res(&mut self, f: Id) -> Id {
+        let rne = self.f16_bits(f, false);
+        if !self.round_mode {
+            return rne;
+        }
+        let rtz = self.f16_bits(f, true);
+        let z = self.toward_zero();
+        self.select_u(z, rtz, rne)
+    }
+
+    fn toward_zero(&mut self) -> Id {
+        let m = self.get(super::compute::MODE_ROUND);
+        let k3 = self.u(3);
+        self.bop(Op::IEqual, &[m, k3])
+    }
+
+    // An f16 sum in f32, ready for f16_res
+    fn add_f16(&mut self, x: Id, y: Id) -> Id {
+        let r = self.fop(Op::FAdd, &[x, y]);
+        self.sum_toward_zero(x, y, r)
+    }
+
+    /// Under toward-zero, when the TwoSum error shows the f32 sum rounded away from zero, one f32 ulp back, so the
+    /// f16 narrowing sees the exact side (tools/rdna2spirv.py sum_toward_zero)
+    fn sum_toward_zero(&mut self, x: Id, y: Id, r: Id) -> Id {
+        if !self.round_mode {
+            return r;
+        }
+        let bb = self.fop(Op::FSub, &[r, x]);
+        let t1 = self.fop(Op::FSub, &[r, bb]);
+        let t2 = self.fop(Op::FSub, &[x, t1]);
+        let t3 = self.fop(Op::FSub, &[y, bb]);
+        let e = self.fop(Op::FAdd, &[t2, t3]);
+        let z = self.fk(0.0);
+        let rp = self.bop(Op::FOrdGreaterThan, &[r, z]);
+        let rn = self.bop(Op::FOrdLessThan, &[r, z]);
+        let ep = self.bop(Op::FOrdGreaterThan, &[e, z]);
+        let en = self.bop(Op::FOrdLessThan, &[e, z]);
+        let a1 = self.bop(Op::LogicalAnd, &[rp, en]);
+        let a2 = self.bop(Op::LogicalAnd, &[rn, ep]);
+        let away = self.bop(Op::LogicalOr, &[a1, a2]);
+        let tz = self.toward_zero();
+        let step = self.bop(Op::LogicalAnd, &[away, tz]);
+        let u = self.tou(r);
+        let one = self.u(1);
+        let dec = self.uop(Op::ISub, &[u, one]);
+        let su = self.select_u(step, dec, u);
+        self.tof(su)
+    }
+
+    // One ulp toward the error's sign when `need` holds and r is even: the round-to-odd value
+    fn to_odd(&mut self, r: Id, err_bits: Id, need: Id) -> Id {
+        let rbits = self.tou(r);
+        let one = self.u(1);
+        let lsb = self.uop(Op::BitwiseAnd, &[rbits, one]);
+        let zero = self.u(0);
+        let even = self.bop(Op::IEqual, &[lsb, zero]);
+        let need = self.bop(Op::LogicalAnd, &[even, need]);
+        let xs = self.uop(Op::BitwiseXor, &[rbits, err_bits]);
+        let ksign = self.u(0x8000_0000);
+        let same = self.bop(Op::ULessThan, &[xs, ksign]);
+        let up = self.uop(Op::IAdd, &[rbits, one]);
+        let dn = self.uop(Op::ISub, &[rbits, one]);
+        let adj = self.select_u(same, up, dn);
+        self.select_u(need, adj, rbits)
+    }
+
+    /// fma of f16 values (widened) as the round-to-odd f32, which narrows to f16 exactly in any direction
+    /// (tools/rdna2spirv.py fma_f16_odd): the product is exact in f32, TwoSum gives the sum's error
+    fn fma_f16_odd(&mut self, x: Id, y: Id, z: Id) -> Id {
+        let pr = self.fop(Op::FMul, &[x, y]);
+        let s = self.fop(Op::FAdd, &[pr, z]);
+        let bb = self.fop(Op::FSub, &[s, pr]);
+        let sb = self.fop(Op::FSub, &[s, bb]);
+        let da = self.fop(Op::FSub, &[pr, sb]);
+        let db = self.fop(Op::FSub, &[z, bb]);
+        let err = self.fop(Op::FAdd, &[da, db]);
+        let zf = self.fk(0.0);
+        let nz = self.bop(Op::FUnordNotEqual, &[err, zf]);
+        let fin = self.bop(Op::FOrdEqual, &[err, err]);
+        let inexact = self.bop(Op::LogicalAnd, &[nz, fin]);
+        let eb = self.tou(err);
+        let r = self.to_odd(s, eb, inexact);
+        self.tof(r)
+    }
+
+    /// fma of f32 operands as the round-to-odd f32 (tools/rdna2spirv.py fma_mix_odd): Fma corrected by the sign of
+    /// the exact residual, a tiny product taking the product's sign, an overflow of finite operands +-FLT_MAX
+    fn fma_mix_odd(&mut self, x: Id, y: Id, z: Id) -> Id {
+        let fl = self.t.float;
+        let r = self.ext(fl, Glsl::Fma, &[x, y, z]);
+        let p = self.fop(Op::FMul, &[x, y]);
+        let np = self.fop(Op::FNegate, &[p]);
+        let pe = self.ext(fl, Glsl::Fma, &[x, y, np]);
+        let s = self.fop(Op::FAdd, &[p, z]);
+        let bb = self.fop(Op::FSub, &[s, p]);
+        let sb = self.fop(Op::FSub, &[s, bb]);
+        let da = self.fop(Op::FSub, &[p, sb]);
+        let db = self.fop(Op::FSub, &[z, bb]);
+        let se = self.fop(Op::FAdd, &[da, db]);
+        let tt = self.fop(Op::FAdd, &[se, pe]);
+        let d0 = self.fop(Op::FSub, &[s, r]);
+        let res = self.fop(Op::FAdd, &[d0, tt]);
+        let rbits = self.tou(r);
+        let k7f = self.u(0x7FFF_FFFF);
+        let mag = self.uop(Op::BitwiseAnd, &[rbits, k7f]);
+        let zero = self.u(0);
+        let nzr = self.bop(Op::ULessThan, &[zero, mag]);
+        let kinf = self.u(0x7F80_0000);
+        let ok = self.bop(Op::ULessThan, &[mag, kinf]);
+        let zf = self.fk(0.0);
+        let rnz = self.bop(Op::FUnordNotEqual, &[res, zf]);
+        let rfin = self.bop(Op::FOrdEqual, &[res, res]);
+        let inexact = self.bop(Op::LogicalAnd, &[rnz, rfin]);
+        let pb = self.tou(p);
+        let pmag = self.uop(Op::BitwiseAnd, &[pb, k7f]);
+        let ktiny = self.u(0x1F80_0000);
+        let ptiny = self.bop(Op::ULessThan, &[pmag, ktiny]);
+        let xnz = self.bop(Op::FUnordNotEqual, &[x, zf]);
+        let ynz = self.bop(Op::FUnordNotEqual, &[y, zf]);
+        let both = self.bop(Op::LogicalAnd, &[xnz, ynz]);
+        let tiny = self.bop(Op::LogicalAnd, &[ptiny, both]);
+        let (xb, yb) = (self.tou(x), self.tou(y));
+        let tsign = self.uop(Op::BitwiseXor, &[xb, yb]);
+        let inexact2 = self.bop(Op::LogicalOr, &[inexact, tiny]);
+        let fin = self.bop(Op::LogicalAnd, &[nzr, ok]);
+        let need = self.bop(Op::LogicalAnd, &[inexact2, fin]);
+        let eb0 = self.tou(res);
+        let eb = self.select_u(tiny, tsign, eb0);
+        let out = self.to_odd(r, eb, need);
+        let ri = self.bop(Op::IsInf, &[r]);
+        let xi = self.bop(Op::IsInf, &[x]);
+        let yi = self.bop(Op::IsInf, &[y]);
+        let zi = self.bop(Op::IsInf, &[z]);
+        let xyi = self.bop(Op::LogicalOr, &[xi, yi]);
+        let anyi = self.bop(Op::LogicalOr, &[xyi, zi]);
+        let nai = self.bop(Op::LogicalNot, &[anyi]);
+        let ovf = self.bop(Op::LogicalAnd, &[ri, nai]);
+        let ksg = self.u(0x8000_0000);
+        let sg = self.uop(Op::BitwiseAnd, &[rbits, ksg]);
+        let kmax = self.u(0x7F7F_FFFF);
+        let mx = self.uop(Op::BitwiseOr, &[sg, kmax]);
+        let f = self.select_u(ovf, mx, out);
+        self.tof(f)
     }
 }
