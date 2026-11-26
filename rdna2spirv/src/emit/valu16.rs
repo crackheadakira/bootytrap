@@ -246,6 +246,69 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let r = l.out_f(v, f);
             l.write_v(w, 0, r)
         })(),
+        // The four products of the signed bytes summed, plus src2 (dot4) or the destination (dot4c); op_sel picks
+        // the 16-bit half of a source for byte pairs 0-1, op_sel_hi for 2-3 (measured on RDNA2); clamp saturates
+        "v_dot4_i32_i8" | "v_dot4c_i32_i8" => (|| {
+            let vop3p = name == "v_dot4_i32_i8";
+            if v.neg != 0 || v.neg_hi != 0 || (!vop3p && (v.opsel != 0 || v.clamp)) {
+                return Err(());
+            }
+            let (sel, selhi) = if vop3p {
+                (v.opsel, v.opsel_hi)
+            } else {
+                (0, 0b111)
+            };
+            if sel >> 2 & 1 != 0 || selhi >> 2 & 1 == 0 {
+                return Err(());
+            }
+            let wide = l.t.ulong;
+            let mut src = [0; 2];
+            for (k, slot) in src.iter_mut().enumerate() {
+                let x = l.word(v.src.get(k).ok_or(())?, 0)?;
+                let k16 = l.u(16);
+                let lo = if sel >> k & 1 != 0 {
+                    l.uop(Op::ShiftRightLogical, &[x, k16])
+                } else {
+                    x
+                };
+                let hi = if selhi >> k & 1 != 0 {
+                    l.uop(Op::ShiftRightLogical, &[x, k16])
+                } else {
+                    x
+                };
+                let m = l.u(0xFFFF);
+                let lo = l.uop(Op::BitwiseAnd, &[lo, m]);
+                let hi = l.uop(Op::ShiftLeftLogical, &[hi, k16]);
+                *slot = l.uop(Op::BitwiseOr, &[lo, hi]);
+            }
+            let acc = if vop3p {
+                l.src_u(v, 2)?
+            } else {
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err(());
+                };
+                l.get(Reg::V(reg))
+            };
+            let mut sum = l.op(Op::SConvert, wide, &[acc]);
+            let k8 = l.u(8);
+            for b in 0..4 {
+                let ob = l.u(8 * b);
+                let x = l.uop(Op::BitFieldSExtract, &[src[0], ob, k8]);
+                let y = l.uop(Op::BitFieldSExtract, &[src[1], ob, k8]);
+                let p = l.uop(Op::IMul, &[x, y]);
+                let p = l.op(Op::SConvert, wide, &[p]);
+                sum = l.op(Op::IAdd, wide, &[sum, p]);
+            }
+            let r = if v.clamp {
+                let lo = l.ul(0xFFFF_FFFF_8000_0000);
+                let hi = l.ul(0x7FFF_FFFF);
+                let c = l.ext(wide, Glsl::SClamp, &[sum, lo, hi]);
+                l.uop(Op::UConvert, &[c])
+            } else {
+                l.uop(Op::UConvert, &[sum])
+            };
+            l.write_v(w, 0, r)
+        })(),
         // Rounded once, straight to f16 (tools/rdna2spirv.py fma_mix_odd), into the low or high half
         "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => (|| {
             let mut x = [0; 3];
@@ -259,7 +322,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
         })(),
         // Packed f16x2: the low result takes each source's half op_sel picks, the high one op_sel_hi's, negated by
         // neg and neg_hi; inline constants are an f16 low half over a zero high half
-        "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_fma_f16" => (|| {
+        "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_fma_f16" | "v_pk_fmac_f16" => (|| {
             let ns = if name == "v_pk_fma_f16" { 3 } else { 2 };
             let v2 = l.m.vector(l.t.float, 2);
             let mut lanes = [[0; 3]; 2];
@@ -283,6 +346,18 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                         f = l.fop(Op::FNegate, &[f]);
                     }
                     lanes[half][k] = f;
+                }
+            }
+            if name == "v_pk_fmac_f16" {
+                // The accumulator is the destination, its low half for the low result and high for high
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err(());
+                };
+                let d = l.get(Reg::V(reg));
+                let pair = l.ext(v2, Glsl::UnpackHalf2x16, &[d]);
+                for (half, slot) in lanes.iter_mut().enumerate() {
+                    slot[2] =
+                        l.m.value(Op::CompositeExtract, l.t.float, &[pair, half as u32]);
                 }
             }
             let mut out = [0; 2];

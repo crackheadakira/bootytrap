@@ -177,6 +177,7 @@ spirv_enum! {
         FRem = 140,
         FMod = 141,
         GroupNonUniformElect = 333,
+        ImageTexelPointer = 60,
     }
 }
 
@@ -274,6 +275,7 @@ spirv_enum! {
         Private = 6,
         StorageBuffer = 12,
         Workgroup = 4,
+        Image = 11,
     }
 }
 

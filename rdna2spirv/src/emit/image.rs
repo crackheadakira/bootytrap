@@ -30,6 +30,8 @@ pub enum Binding {
     Sampled(View, u8),
     /// The typed storage arrays, bindings 8 + 3 * view + class
     Storage(View, u8),
+    /// The r32ui storage views image atomics use: binding 4 (2D), 7 (3D)
+    R32ui(View),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -163,6 +165,10 @@ impl Lower<'_> {
                 self.m
                     .image_type(ty, v.dim(), v == View::D2Array, 2, ImageFormat::Unknown)
             }
+            Binding::R32ui(v) => {
+                self.m
+                    .image_type(self.t.uint, v.dim(), false, 2, ImageFormat::R32ui)
+            }
         }
     }
 
@@ -178,6 +184,8 @@ impl Lower<'_> {
         let binding = match b {
             Binding::Sampled(v, _) => v.sampled_binding(),
             Binding::Storage(v, class) => 8 + 3 * v.index() + u32::from(class),
+            Binding::R32ui(View::D3) => 7,
+            Binding::R32ui(_) => 4,
         };
         self.m.decorate(var, Decoration::DescriptorSet, &[0]);
         self.m.decorate(var, Decoration::Binding, &[binding]);
@@ -196,6 +204,7 @@ impl Lower<'_> {
                     self.need(Capability::Image1D);
                 }
             }
+            Binding::R32ui(_) => self.need(Capability::StorageImageArrayDynamicIndexing),
         }
         self.interface.push(var);
         self.images.insert(b, var);
@@ -383,26 +392,125 @@ impl Lower<'_> {
     }
 
     fn format_class_test(&mut self, word1: Id) -> (Id, Id) {
+        (
+            self.format_test(word1, &UINT_FORMATS),
+            self.format_test(word1, &SINT_FORMATS),
+        )
+    }
+
+    // Whether T# word 1's FORMAT is in a 512-bit table
+    fn format_test(&mut self, word1: Id, table: &[u32; 16]) -> Id {
         let (k20, k9) = (self.u(20), self.u(9));
         let fmt = self.uop(Op::BitFieldUExtract, &[word1, k20, k9]);
         let k5 = self.u(5);
         let w = self.uop(Op::ShiftRightLogical, &[fmt, k5]);
         let k31 = self.u(31);
         let bit = self.uop(Op::BitwiseAnd, &[fmt, k31]);
-        let mut test = |table: &[u32; 16]| {
-            let mut m = self.u(0);
-            for (i, &t) in table.iter().enumerate().filter(|e| *e.1 != 0) {
-                let ki = self.u(i as u32);
-                let is = self.bop(Op::IEqual, &[w, ki]);
-                let kt = self.u(t);
-                m = self.select_u(is, kt, m);
+        let mut m = self.u(0);
+        for (i, &t) in table.iter().enumerate().filter(|e| *e.1 != 0) {
+            let ki = self.u(i as u32);
+            let is = self.bop(Op::IEqual, &[w, ki]);
+            let kt = self.u(t);
+            m = self.select_u(is, kt, m);
+        }
+        let s = self.uop(Op::ShiftRightLogical, &[m, bit]);
+        let one = self.u(1);
+        let b = self.uop(Op::BitwiseAnd, &[s, one]);
+        self.ne0(b)
+    }
+
+    /// The dmask components as d16 halves (tools/rdna2spirv.py image_read_typed): float classes f16 by the format's
+    /// rule (d16_norm_f16), integer ones saturated to 16 bits; two per register, low first, an odd last one keeping
+    /// its register's high half
+    fn write_components_d16(
+        &mut self,
+        img: &Img,
+        v4u: Id,
+        guard: Option<Bool>,
+        class: u8,
+        word1: Id,
+    ) {
+        let mut halves = Vec::new();
+        for c in 0..4 {
+            if img.dmask >> c & 1 == 0 {
+                continue;
             }
-            let s = self.uop(Op::ShiftRightLogical, &[m, bit]);
-            let one = self.u(1);
-            let b = self.uop(Op::BitwiseAnd, &[s, one]);
-            self.ne0(b)
-        };
-        (test(&UINT_FORMATS), test(&SINT_FORMATS))
+            let x = self.m.value(Op::CompositeExtract, self.t.uint, &[v4u, c]);
+            halves.push(match class {
+                0 => {
+                    let is_norm = self.format_test(word1, &super::format_tables::NORM_FORMATS);
+                    let is_f32 = self.format_test(word1, &super::format_tables::F32_FORMATS);
+                    self.d16_norm_f16(x, is_norm, is_f32)
+                }
+                1 => {
+                    let k = self.u(0xFFFF);
+                    self.ext(self.t.uint, crate::spirv::enums::Glsl::UMin, &[x, k])
+                }
+                _ => {
+                    let (lo, hi) = (self.u(0xFFFF_8000), self.u(0x7FFF));
+                    let c = self.ext(self.t.uint, crate::spirv::enums::Glsl::SClamp, &[x, lo, hi]);
+                    let k = self.u(0xFFFF);
+                    self.uop(Op::BitwiseAnd, &[c, k])
+                }
+            });
+        }
+        self.put_halves(img.data, &halves, guard, true);
+    }
+
+    // Pairs of 16-bit values into consecutive registers, low first; an odd last one keeps the high half or zeros it
+    pub(super) fn put_halves(
+        &mut self,
+        first: u8,
+        halves: &[Id],
+        guard: Option<Bool>,
+        keep_high: bool,
+    ) {
+        let k16 = self.u(16);
+        for (i, pair) in halves.chunks(2).enumerate() {
+            let reg = Reg::V(first + i as u8);
+            let w = match pair {
+                [lo, hi] => {
+                    let hs = self.uop(Op::ShiftLeftLogical, &[*hi, k16]);
+                    self.uop(Op::BitwiseOr, &[*lo, hs])
+                }
+                [lo] if keep_high => {
+                    let old = self.get(reg);
+                    let z = self.u(0);
+                    self.uop(Op::BitFieldInsert, &[old, *lo, z, k16])
+                }
+                [lo] => *lo,
+                _ => continue,
+            };
+            let w = match guard {
+                Some(g) => {
+                    let b = self.boolean(g);
+                    let old = self.get(reg);
+                    self.select_u(b, w, old)
+                }
+                None => w,
+            };
+            self.set(reg, w);
+        }
+    }
+
+    /// f16 of a decoded f32 for a d16 result: nearest even, except the two UNORM/SNORM quotients the hardware
+    /// rounds once (1 ulp lower), and 32-bit float formats toward zero (measured on gfx1031 and gfx1036)
+    fn d16_norm_f16(&mut self, bits: Id, is_norm: Id, is_f32: Id) -> Id {
+        let f = self.tof(bits);
+        let rne = self.f16_bits(f, false);
+        let rtz = self.mem_f16(f);
+        let h = self.select_u(is_f32, rtz, rne);
+        let k7f = self.u(0x7FFF_FFFF);
+        let mag = self.uop(Op::BitwiseAnd, &[bits, k7f]);
+        let [h0, h1] = super::format_tables::D16_NORM_HALFWAY;
+        let (k0, k1) = (self.u(h0), self.u(h1));
+        let a = self.bop(Op::IEqual, &[mag, k0]);
+        let b = self.bop(Op::IEqual, &[mag, k1]);
+        let hit = self.bop(Op::LogicalOr, &[a, b]);
+        let both = self.bop(Op::LogicalAnd, &[hit, is_norm]);
+        let one = self.u(1);
+        let dn = self.uop(Op::ISub, &[h, one]);
+        self.select_u(both, dn, h)
     }
 
     // The dmask components of a 4-vector into consecutive VGPRs where the guard holds
@@ -446,7 +554,11 @@ impl Lower<'_> {
             let im = view(l, class);
             let r = read(l, im, class);
             let u = l.op(Op::Bitcast, v4, &[r]);
-            l.write_components(img, u, guard);
+            if img.d16 {
+                l.write_components_d16(img, u, guard, class, word1);
+            } else {
+                l.write_components(img, u, guard);
+            }
         };
         let (s_lbl, rest, e2, u_lbl, f_lbl, e3) = (
             self.m.id(),
@@ -499,6 +611,9 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
     let r = match name {
         "image_load" | "image_load_mip" => load(l, inst, name == "image_load_mip", guard),
         "image_store" => store(l, inst, guard),
+        _ if name.starts_with("image_atomic_") => {
+            atomic(l, inst, &name["image_atomic_".len()..], guard)
+        }
         "image_sample" | "image_sample_lz" | "image_sample_l" | "image_sample_b"
         | "image_sample_c_lz" | "image_sample_c_l" | "image_sample_c" | "image_gather4_lz" => {
             sample(l, inst, name, guard)
@@ -529,7 +644,7 @@ fn load(l: &mut Lower, inst: &Inst, mip: bool, guard: Option<Bool>) -> R {
     let img = decode(inst).map_err(|why| {
         l.unsupported.insert(format!("{}:{why}", inst.name()));
     })?;
-    if img.d16 || img.glc {
+    if img.glc {
         l.unsupported.insert(format!(
             "{}:{}",
             inst.name(),
@@ -697,7 +812,7 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         .trim_start_matches("image_sample")
         .trim_start_matches("image_gather4");
     let gather = name.starts_with("image_gather4");
-    if img.d16 || img.glc {
+    if img.glc {
         l.unsupported.insert(format!(
             "{}:{}",
             inst.name(),
@@ -781,7 +896,12 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             Op::ImageSampleDrefExplicitLod,
             &[si, uv, dref, ImageOperands::Lod.word(), lod],
         );
-        let u = l.tou(d);
+        // d16: the compare result as an f16 in the low half
+        let u = if img.d16 {
+            l.f16_bits(d, false)
+        } else {
+            l.tou(d)
+        };
         let reg = Reg::V(img.data);
         let u = match guard {
             Some(g) => {
@@ -830,6 +950,78 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         dmask: if gather { 0xF } else { img.dmask },
         ..img
     };
-    l.write_components(&out, u, guard);
+    if out.d16 {
+        // f16 nearest even, two per register, an odd last one over a zero high half (tools/rdna2spirv.py)
+        let mut halves = Vec::new();
+        for c in 0..4 {
+            if out.dmask >> c & 1 != 0 {
+                let x = l.m.value(Op::CompositeExtract, l.t.uint, &[u, c]);
+                let f = l.tof(x);
+                halves.push(l.f16_bits(f, false));
+            }
+        }
+        l.put_halves(out.data, &halves, guard, false);
+    } else {
+        l.write_components(&out, u, guard);
+    }
+    Ok(())
+}
+
+// tools/rdna2spirv.py image_atomic: the texel of the r32ui view (2D binding 4, 3D binding 7) at the T#'s index;
+// lanes the guard turns off don't touch memory and keep vdata; with glc vdata gets the old value. cmpswap takes the
+// new value, then the compare one
+fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
+    let img = decode(inst).map_err(|why| {
+        l.unsupported.insert(format!("{}:{why}", inst.name()));
+    })?;
+    let kind = match kind {
+        "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor" | "swap"
+        | "cmpswap" | "inc" | "dec" | "fmin" | "fmax" => kind,
+        _ => return Err(()),
+    };
+    let one_dword =
+        img.dmask.count_ones() == 1 || (kind == "cmpswap" && img.dmask.count_ones() == 2);
+    if img.d16 || !matches!(img.view, View::D2 | View::D3) || !one_dword {
+        return Err(());
+    }
+    let Fields::Image { cache, .. } = inst.fields else {
+        return Err(());
+    };
+    let n = img.view.coords();
+    let address = int_address(l, &img);
+    if address.len() < n {
+        return Err(());
+    }
+    let sint = l.sint();
+    let coords: Vec<Id> = address[..n]
+        .iter()
+        .map(|&x| l.op(Op::Bitcast, sint, &[x]))
+        .collect();
+    let iv = l.vec_of(sint, &coords);
+    let val = l.get(Reg::V(img.data));
+    let cmp = if kind == "cmpswap" {
+        Some(l.get(Reg::V(img.data + 1)))
+    } else {
+        None
+    };
+    let index = l.desc_index(&img.rsrc, 8)?;
+    let go = match guard {
+        Some(g) => l.boolean(g),
+        None => l.bk(true),
+    };
+    let merge = l.begin_if(go);
+    let b = Binding::R32ui(img.view);
+    let arr = l.image_array(b);
+    let ity = l.image_type_of(b);
+    let ptr_img = l.m.pointer(StorageClass::UniformConstant, ity);
+    let pimg = l.op(Op::AccessChain, ptr_img, &[arr, index]);
+    let ptr_texel = l.m.pointer(StorageClass::Image, l.t.uint);
+    let zero = l.u(0);
+    let texel = l.op(Op::ImageTexelPointer, ptr_texel, &[pimg, iv, zero]);
+    let old = l.atomic_word(texel, kind, val, cmp)?;
+    if cache.glc {
+        l.set(Reg::V(img.data), old);
+    }
+    l.end_if(merge);
     Ok(())
 }
