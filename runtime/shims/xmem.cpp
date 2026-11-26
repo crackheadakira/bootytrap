@@ -1801,7 +1801,16 @@ bool backing(std::uint64_t va, void*& section, std::uint64_t& offset) {
     physical::State& s = physical::state();
     const physical::Locked lock(s);
     const auto v = s.views.find(uintptr_t(va));
-    if (v == s.views.end()) return false;
+    if (v == s.views.end()) {
+        // A GPU-visible commit in a slab (slab_virtual_alloc): the slab memory and the page's offset in it
+        auto r = s.private_runs.upper_bound(uintptr_t(va));
+        if (r == s.private_runs.begin()) return false;
+        --r;
+        if (va < r->first || va >= r->first + r->second.bytes) return false;
+        section = reinterpret_cast<void*>(r->second.memory);
+        offset = r->second.offset + (va - r->first);
+        return true;
+    }
     const ULONG_PTR index = (v->second >> physical::kFrameShift) - physical::kFirstPageNumber;
     if (index >= s.frames.size()) return false;
     section = s.frames[index].section;

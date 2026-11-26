@@ -129,6 +129,8 @@ void* gpu_section_view(void* section, std::uint64_t& size);
 // Whether [va, va + size) is title memory in a GPU memory slab, which the window binds itself: nothing to copy for the
 // GPU. False with BOOTYTRAP_TITLE_COPIES=1, which keeps every copy path as before the slabs.
 bool title_slab_backed(std::uint64_t va, std::uint64_t size);
+// The slab memory (a VkDeviceMemory) and offset of the 64 KiB title page at `va`: false when it is not a slab page.
+bool title_slab_page(std::uint64_t va, std::uint64_t& memory, std::uint64_t& offset);
 
 // True for slots the proxy handles itself rather than forwarding verbatim: IUnknown (0-2), 8 and 75 (queue
 // proxies), 9 (allocator proxies), 14, 31/34/35/45/46/50 (proxies unwrapped), 32 and 36 (fence proxies), 48/73 and
