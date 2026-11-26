@@ -3047,6 +3047,9 @@ bool diag_gpu_view_backing(std::uint64_t va, void*& section, std::uint64_t& offs
     return true;
 }
 std::atomic<std::uint64_t> g_gpu_view_epoch{0};
+// The page VAs slot 31 mapped or unmapped since the textures last looked (under g_gpu_pages_mutex): the refresh looks
+// up again only the title textures over them.
+std::vector<std::uint64_t> g_view_changed_for_textures;
 // Pages DirectStorage wrote (rt::xmem::take_gpu_written), for the two that need them: the window's copies of GPU-view
 // pages and the title textures read from them.
 std::vector<rt::xmem::GpuPageEvent> g_written_for_window, g_written_for_textures;
@@ -3076,6 +3079,7 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
             for (std::uint32_t i = 0; i < range.count; ++i, va += kPage) {
                 if (range.kind == 2) {
                     g_gpu_view_events.push_back({va, nullptr, 0});
+                    g_view_changed_for_textures.push_back(va);
                     g_gpu_view_pages.erase(va);
                     ++unmapped;
                     continue;
@@ -3088,6 +3092,7 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                     continue;
                 }
                 g_gpu_view_events.push_back({va, section, offset});
+                g_view_changed_for_textures.push_back(va);
                 g_gpu_view_pages[va] = {section, offset};
                 ++mapped;
             }
@@ -3117,6 +3122,12 @@ bool gpu_view_backings(std::uint64_t va, std::uint64_t size, std::vector<GpuBack
         any |= it != g_gpu_view_pages.end();
     }
     return any;
+}
+
+void take_view_changes(std::vector<std::uint64_t>& out) {
+    std::lock_guard lock(g_gpu_pages_mutex);
+    out.swap(g_view_changed_for_textures);
+    g_view_changed_for_textures.clear();
 }
 
 // The pages DirectStorage wrote since the last call.
@@ -4702,13 +4713,42 @@ public:
         const iterator it = list_.insert(list_.end(), t);
         by_va_.emplace(t.va, it);
         by_resource_.emplace(t.resource, it);
+        index_pages(it);
+        sort_in(it);
         max_size_ = std::max(max_size_, t.size);
     }
 
     void erase(iterator it) {
         unindex(by_va_, it->va, it);
         unindex(by_resource_, it->resource, it);
+        unindex_pages(it);
+        waiting_.erase(&*it);
+        cpu_.erase(&*it);
         list_.erase(it);
+    }
+
+    // The textures still waiting for their pages, and the ready ones in CPU memory: the refresh walks only these.
+    std::vector<iterator> waiting() const { return values(waiting_); }
+    std::vector<iterator> cpu() const { return values(cpu_); }
+    std::size_t waiting_count() const { return waiting_.size(); }
+    // After a waiting texture became ready.
+    void became_ready(iterator it) {
+        waiting_.erase(&*it);
+        index_pages(it);
+        sort_in(it);
+    }
+
+    // Changing a texture's slot 31 pages goes through here, to keep the page index.
+    void set_gpu_pages(iterator it, const std::vector<GpuBacking>& pages) {
+        unindex_pages(it);
+        it->gpu_pages = pages;
+        index_pages(it);
+    }
+    // The textures reading the page `backing`.
+    template<class F>
+    void with_page(const GpuBacking& backing, F f) {
+        const auto [first, last] = by_page_.equal_range(backing);
+        for (auto i = first; i != last; ++i) f(i->second);
     }
 
     template<class Pred>
@@ -4756,8 +4796,30 @@ private:
             }
     }
 
+    void index_pages(iterator it) {
+        for (const GpuBacking& page : it->gpu_pages)
+            if (page.first) by_page_.emplace(page, it);
+    }
+    void sort_in(iterator it) {
+        if (!it->ready) waiting_.emplace(&*it, it);
+        else if (it->gpu_pages.empty()) cpu_.emplace(&*it, it);
+    }
+    static std::vector<iterator> values(const std::unordered_map<const TitleTexture*, iterator>& map) {
+        std::vector<iterator> out;
+        out.reserve(map.size());
+        for (const auto& [key, it] : map) out.push_back(it);
+        return out;
+    }
+
+    void unindex_pages(iterator it) {
+        for (const GpuBacking& page : it->gpu_pages)
+            if (page.first) unindex(by_page_, page, it);
+    }
+
     List list_;
     std::multimap<std::uint64_t, iterator> by_va_;
+    std::multimap<GpuBacking, iterator> by_page_;  // slot 31 page -> the textures reading it
+    std::unordered_map<const TitleTexture*, iterator> waiting_, cpu_;
     std::unordered_multimap<ID3D12Resource*, iterator> by_resource_;
     std::uint64_t max_size_ = 0;  // bounds how far below `va` an overlapping entry can start
 };
@@ -5264,38 +5326,50 @@ void refresh_title_textures() {
         }
     }
     std::vector<const TitleTexture*> unmapped;
-    for (TitleTexture& t : g_title_textures) {
-        if (!t.ready) {
-            if (poll) make_title_texture_ready(t, &holes);
-        } else if (!t.gpu_pages.empty()) {
-            bool again = false;
-            if (poll && t.gpu_epoch != epoch) {
-                t.gpu_epoch = epoch;
-                if (!gpu_view_backings(t.va, t.size, now_pages)) {
-                    // None of its pages is in slot 31's view any more: a sparse texture's tiles are unbound, and a
-                    // view texture (slot 70) is dead (sp41: 2,800 of them stayed live, the title never releases them
-                    // as it owns none).
-                    if (t.sparse) {
-                        t.gpu_pages = now_pages;
-                        sync_sparse_texture(t, nullptr);
-                    }
-                    if (t.origin == 70) unmapped.push_back(&t);
-                    continue;
-                }
-                if (now_pages != t.gpu_pages) {
-                    t.gpu_pages = now_pages;
-                    again = true;
-                }
-            }
-            for (std::size_t i = 0; !again && !written.empty() && i < t.gpu_pages.size(); ++i)
-                again = written.count(t.gpu_pages[i]) != 0;
-            if (again && t.sparse) sync_sparse_texture(t, &written);
-            else if (again) upload_title_texture(t);
-        } else if (title_texture_written(t)) {
-            upload_title_texture(t);
-        }
-        ready += t.ready;
+    // GPU-view textures are visited only when slot 31 remapped one of their pages (looked at every 250 ms) or
+    // DirectStorage wrote one: walking all of them at every submission (~14,500 while loading) took ~2 ms of it.
+    std::unordered_map<TitleTexture*, TitleTextureList::iterator> remapped, rewritten;
+    if (poll) {
+        std::vector<std::uint64_t> changed;
+        take_view_changes(changed);
+        std::sort(changed.begin(), changed.end());
+        changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+        for (const std::uint64_t page : changed)
+            for (const TitleTextureList::iterator it : g_title_textures.overlapping(page, 0x10000))
+                if (it->ready && !it->gpu_pages.empty()) remapped.emplace(&*it, it);
     }
+    for (const GpuBacking& page : written)
+        g_title_textures.with_page(page, [&](TitleTextureList::iterator it) { rewritten.emplace(&*it, it); });
+    for (auto& [ptr, it] : remapped) {
+        TitleTexture& t = *it;
+        t.gpu_epoch = epoch;
+        if (!gpu_view_backings(t.va, t.size, now_pages)) {
+            // None of its pages is in slot 31's view any more: a sparse texture's tiles are unbound, and a view texture
+            // (slot 70) is dead (sp41: 2,800 of them stayed live, the title never releases them as it owns none).
+            if (t.sparse) {
+                g_title_textures.set_gpu_pages(it, now_pages);
+                sync_sparse_texture(t, nullptr);
+            }
+            if (t.origin == 70) unmapped.push_back(&t);
+            rewritten.erase(ptr);
+            continue;
+        }
+        if (now_pages == t.gpu_pages) continue;
+        g_title_textures.set_gpu_pages(it, now_pages);
+        rewritten.erase(ptr);
+        if (t.sparse) sync_sparse_texture(t, &written);
+        else upload_title_texture(t);
+    }
+    for (auto& [ptr, it] : rewritten) {
+        if (it->sparse) sync_sparse_texture(*it, &written);
+        else upload_title_texture(*it);
+    }
+    if (poll)
+        for (const TitleTextureList::iterator it : g_title_textures.waiting())
+            if (make_title_texture_ready(*it, &holes)) g_title_textures.became_ready(it);
+    for (const TitleTextureList::iterator it : g_title_textures.cpu())
+        if (title_texture_written(*it)) upload_title_texture(*it);
+    ready = std::int64_t(g_title_textures.size() - g_title_textures.waiting_count());
     if (!unmapped.empty()) {
         const std::uint64_t presents = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
         const std::uint64_t executes = bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed);
