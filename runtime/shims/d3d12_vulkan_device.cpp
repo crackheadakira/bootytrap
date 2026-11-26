@@ -2746,7 +2746,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     // Saves [va, va + bytes) as the GPU sees it, page by page; one line in dispatch.txt per range.
     const auto save_now = [&](std::uint64_t va, std::uint64_t bytes) {
         if (!index || !bytes) return;
-        bytes = std::min<std::uint64_t>(bytes, 2u << 20);
+        bytes = std::min<std::uint64_t>(bytes, 4u << 20);
         char name[64];
         std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)va);
         std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb");
@@ -2792,6 +2792,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     for (int i = 0; i < 16; ++i) {
         const std::uint64_t table = user_data[i];
         if (table < 0x10000 || table % 16) continue;
+        if (extents_known && !extents[i]) continue;  // the shader reads no table there (sp106: text read as V#s)
         const std::uint64_t reach = !extents_known ? 0x100 : extents[i] < 0 ? 0x10000
                                   : std::max<std::uint64_t>(0x100, std::uint64_t(extents[i]));
         std::uint32_t gpu[64] = {}, cpu[64] = {};
@@ -2832,13 +2833,13 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         if (!at) continue;
         std::uint32_t gpu[64] = {}, cpu[64] = {};
         const std::string where = state->diag_view(at, gpu, cpu, sizeof(gpu));
-        save(at, 0x10000);
+        save(at, 4u << 20);  // as far as a root view is referenced (BVH buffers run past 64 KiB, sp106)
         BT_WARN("gpu markers", "  s[%d:%d] = 0x%llx as an address (%s): GPU%s%s\n", i, i + 1, (unsigned long long)at,
                 where.c_str(), words(gpu, 32).c_str(),
                 std::memcmp(gpu, cpu, 128) ? (" | TITLE" + words(cpu, 32)).c_str() : "");
         if (i != 0) continue;
         for (int k = 0; k < 32; ++k) {
-            if (const std::uint64_t q = k + 1 < 64 ? pointer(gpu[k], gpu[k + 1]) : 0) save(q, 0x10000);
+            if (const std::uint64_t q = k + 1 < 64 ? pointer(gpu[k], gpu[k + 1]) : 0) save(q, 4u << 20);
             const std::uint64_t shifted = std::uint64_t(gpu[k]) << 8;
             if (gpu[k] && shifted >= 0x10000 && shifted < state->window.size) {
                 std::uint32_t g[16] = {}, c[16] = {};
