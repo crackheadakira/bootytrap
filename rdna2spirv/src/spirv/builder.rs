@@ -294,6 +294,20 @@ impl Module {
         id
     }
 
+    pub fn constant_composite(&mut self, ty: Id, parts: &[Id]) -> Id {
+        let id = self.id();
+        let mut ops = vec![ty, id];
+        ops.extend_from_slice(parts);
+        words(&mut self.globals, Op::ConstantComposite, &ops);
+        id
+    }
+
+    pub fn global_variable_init(&mut self, ptr: Id, storage: StorageClass, init: Id) -> Id {
+        let id = self.id();
+        words(&mut self.globals, Op::Variable, &[ptr, id, storage.word(), init]);
+        id
+    }
+
     pub fn global_variable(&mut self, ptr: Id, storage: StorageClass) -> Id {
         let id = self.id();
         words(&mut self.globals, Op::Variable, &[ptr, id, storage.word()]);

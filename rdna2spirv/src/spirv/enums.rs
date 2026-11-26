@@ -145,6 +145,7 @@ spirv_enum! {
         ReturnValue = 254,
         SMod = 139,
         SRem = 138,
+        ConstantComposite = 44,
     }
 }
 
@@ -276,12 +277,14 @@ spirv_enum! {
 spirv_enum! {
     SelectionControl: u32, "SelectionControl" {
         None = 0,
+        DontFlatten = 2,
     }
 }
 
 spirv_enum! {
     LoopControl: u32, "LoopControl" {
         None = 0,
+        DontUnroll = 2,
     }
 }
 
