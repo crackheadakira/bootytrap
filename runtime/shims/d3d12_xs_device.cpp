@@ -1211,6 +1211,7 @@ struct Probe {
     };
     std::vector<UploadBlock> upload_blocks;
     std::size_t upload_used = 0;  // in the last block
+    ID3D12CommandAllocator* allocator = nullptr;  // the one recorded into now: upload_blocks go back with its Reset
     ID3D12RootSignature* graphics_root = nullptr;  // the last slot 34
     ID3D12RootSignature* compute_root = nullptr;   // the last slot 33
     bool rect = false;                 // topology 0x11 (RECTLIST) is set
@@ -2433,8 +2434,13 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->tables.clear();
         self->compute_bound.params = self->graphics_bound.params = 0;
         self->compute_bound.set = self->graphics_bound.set = 0;
-        for (const auto& b : self->upload_blocks) d3d12::release_title_upload_block(b.base, b.size);
+        for (const auto& b : self->upload_blocks)
+            if (!d3d12::retire_upload_blocks(self->allocator, b.base, b.size))
+                d3d12::release_title_upload_block(b.base, b.size);
         self->upload_blocks.clear();
+        if (allocator) allocator->AddRef();  // retire_upload_blocks reaches it at the next Reset
+        if (self->allocator) self->allocator->Release();
+        self->allocator = allocator;
         self->upload_used = 0;
         self->graphics_root = self->compute_root = nullptr;
         self->rect = false;
@@ -2812,6 +2818,8 @@ HRESULT create(const std::uint32_t* desc, REFIID iid, void** out, ID3D12Device* 
             type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         auto* allocator = allocator_proxy_real_allocator(allocator_word);
         if (!allocator) allocator = static_cast<ID3D12CommandAllocator*>(allocator_word);
+        probe->allocator = allocator;
+        if (allocator) allocator->AddRef();
         const HRESULT hr = device->CreateCommandList(0, type, allocator, nullptr, IID_PPV_ARGS(&probe->real));
         probe->open = SUCCEEDED(hr) && probe->real;
         if (FAILED(hr)) BT_WARN("console list", "%u: no PC list (0x%08lx)", probe->id, static_cast<unsigned long>(hr));

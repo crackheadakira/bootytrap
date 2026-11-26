@@ -201,10 +201,16 @@ public:
         if (recording_) return E_FAIL;
         next_block_ = 0;  // the GPU is done with every list recorded here: their argument arrays are free again
         used_ = kArgumentBlock;
+        release_uploads();
         return S_OK;
     }
     ~CommandAllocator() override {
         for (void* block : blocks_) ArgumentChunks::give_back(block);
+        release_uploads();
+    }
+    void retire_upload(void* block, std::size_t bytes) {
+        std::lock_guard lock(uploads_mutex_);
+        uploads_.push_back({block, bytes});
     }
     D3D12_COMMAND_LIST_TYPE type() const { return type_; }
 
@@ -241,8 +247,15 @@ public:
     }
 
 private:
+    void release_uploads() {
+        std::lock_guard lock(uploads_mutex_);
+        for (const auto& [block, bytes] : uploads_) release_title_upload_block(block, bytes);
+        uploads_.clear();
+    }
     D3D12_COMMAND_LIST_TYPE type_;
     const void* recording_ = nullptr;
+    std::mutex uploads_mutex_;
+    std::vector<std::pair<void*, std::size_t>> uploads_;  // list slot 148 blocks of lists recorded here
     std::vector<void*> blocks_;  // upload blocks for argument arrays, reused from the first after Reset
     std::size_t next_block_ = 0;
     std::uint8_t* current_ = nullptr;
@@ -1932,6 +1945,13 @@ private:
 };
 
 }  // namespace
+
+bool retire_upload_blocks(ID3D12CommandAllocator* allocator, void* block, std::size_t bytes) {
+    CommandAllocator* a = allocator ? CommandAllocator::from(allocator) : nullptr;
+    if (!a) return false;
+    a->retire_upload(block, bytes);
+    return true;
+}
 
 HRESULT create_command_queue(bootytrap::VulkanContext& context, VkQueue queue, std::uint32_t queue_family,
                              const D3D12_COMMAND_QUEUE_DESC& desc, REFIID riid, void** out, IUnknown* device,
