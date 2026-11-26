@@ -238,10 +238,35 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             }
             Ok(())
         }
-        "ds_read_u8" | "ds_read_i8" | "ds_read_u16" | "ds_read_i16" => {
+        // vD = vData from lane ((vAddr + offset) / 4) mod 32 of its own half wave; a lane that is off gives 0
+        "ds_bpermute_b32" => {
             let d = dst_reg.ok_or(())?;
-            let signed = name.contains("_i");
-            let width = if name.ends_with('8') { 8 } else { 16 };
+            let data = l.get(Reg::V(data_reg(0)?));
+            let ko = l.u(off16);
+            let a = l.uop(Op::IAdd, &[address, ko]);
+            let k2 = l.u(2);
+            let ln = l.uop(Op::ShiftRightLogical, &[a, k2]);
+            let k31 = l.u(31);
+            let mut src = l.uop(Op::BitwiseAnd, &[ln, k31]);
+            if l.wave64 {
+                let lane = l.lane_index();
+                let k32 = l.u(32);
+                let half = l.uop(Op::BitwiseAnd, &[lane, k32]);
+                src = l.uop(Op::BitwiseOr, &[half, src]);
+            }
+            let (val, ok) = l.cross_read_guard(data, src, false, guard);
+            let z = l.u(0);
+            let r = l.select_u(ok, val, z);
+            l.put_vgpr(d, guard, r);
+            Ok(())
+        }
+        "ds_read_u8" | "ds_read_i8" | "ds_read_u16" | "ds_read_i16" | "ds_read_u16_d16"
+        | "ds_read_u16_d16_hi" | "ds_read_u8_d16" | "ds_read_u8_d16_hi" | "ds_read_i8_d16"
+        | "ds_read_i8_d16_hi" => {
+            let d = dst_reg.ok_or(())?;
+            let kind = name.split('_').nth(2).ok_or(())?;
+            let signed = kind.starts_with('i');
+            let width = if kind.ends_with('8') { 8 } else { 16 };
             let ko = l.u(off16);
             let a = l.uop(Op::IAdd, &[address, ko]);
             let k3 = l.u(3);
@@ -270,7 +295,13 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             } else {
                 Op::BitFieldUExtract
             };
-            let x = l.uop(ext, &[word, z, kw]);
+            let mut x = l.uop(ext, &[word, z, kw]);
+            if name.contains("_d16") {
+                // Into one half, the other kept (an i8 sign-extended to 16 bits)
+                let old = l.get(Reg::V(d));
+                let (o, k16) = (l.u(if name.ends_with("_hi") { 16 } else { 0 }), l.u(16));
+                x = l.uop(Op::BitFieldInsert, &[old, x, o, k16]);
+            }
             l.put_vgpr(d, guard, x);
             Ok(())
         }

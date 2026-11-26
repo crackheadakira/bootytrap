@@ -198,3 +198,16 @@ pub const FORMATS: [(u32, u32, Kind, &[u32]); 77] = [
     (41, 4, Kind::Uint, &[10, 11, 11]),
     (42, 4, Kind::Sint, &[10, 11, 11]),
 ];
+
+/// T# FORMAT tables of the d16 rounding rule (tools/rdna2spirv.py float_format_masks): UNORM/SNORM, 32-bit floats
+pub const NORM_FORMATS: [u32; 16] = [
+    0xC180C186, 0x030C3060, 0x00000006, 0x00000000, 0x0198AFE0, 0x0027AA00, 0x00000000, 0x00000000,
+    0xC2AAAA00, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+];
+pub const F32_FORMATS: [u32; 16] = [
+    0x00400000, 0x00000000, 0x00002401, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+];
+
+/// The two f32 quotients whose f16 rounding through f32 is 1 ulp high (tools/rdna2spirv.py D16_NORM_HALFWAY)
+pub const D16_NORM_HALFWAY: [u32; 2] = [0x3F7FF000, 0x3F7FB000];

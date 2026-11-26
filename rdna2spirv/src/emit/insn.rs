@@ -1933,10 +1933,20 @@ impl Lower<'_> {
     /// Another lane's `x` and whether that lane gives it: on in EXEC (the guard), or with FI running here at all; a
     /// lane that gives nothing is read as this one, a shuffle from a lane not running being undefined
     fn cross_read(&mut self, x: Id, src: Id, fi: bool, w: &V) -> (Id, Id) {
-        let on = if fi {
-            self.bk(true)
-        } else {
-            self.guard_bool(w)
+        self.cross_read_guard(x, src, fi, w.guard)
+    }
+
+    pub(super) fn cross_read_guard(
+        &mut self,
+        x: Id,
+        src: Id,
+        fi: bool,
+        guard: Option<Bool>,
+    ) -> (Id, Id) {
+        let on = match guard {
+            _ if fi => self.bk(true),
+            Some(g) => self.boolean(g),
+            None => self.bk(true),
         };
         let (lo, hi) = self.ballot(on);
         let ok = self.lane_bit_at(lo, hi, src);
