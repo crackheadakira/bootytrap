@@ -442,6 +442,11 @@ void* title_upload_block(std::size_t bytes);
 bool stream_input_layout(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, std::vector<D3D12_INPUT_ELEMENT_DESC>& elements,
                          std::vector<std::string>& names);
 void release_title_upload_block(void* block, std::size_t bytes);
+// Upload blocks (list slot 148) a list recorded into `allocator` used: given back when that allocator is Reset or
+// destroyed, when the GPU is done with every list recorded there, not at the list's own Reset (h14: the BVH
+// builder's upload buffer, given back at list Reset, held another dispatch's root arguments when LeafRehydration
+// ran). False, keeping nothing, when `allocator` is not one of this layer's.
+bool retire_upload_blocks(ID3D12CommandAllocator* allocator, void* block, std::size_t bytes);
 void forget_table_extents(std::uintptr_t id);
 bool diag_read_placed_title(std::uint64_t va, void* out, std::size_t bytes, std::uint64_t* heap_va,
                             std::uint64_t* heap_bytes, const void** title);
