@@ -10283,10 +10283,11 @@ public:
                 heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
                 heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
             }
-            // BOOTYTRAP_SHARED_TARGETS=1: a GPU-written texture on slab pages shares them (bind_shared_target)
+            // A GPU-written texture on slab pages shares them (bind_shared_target); BOOTYTRAP_SHARED_TARGETS=0: own
+            // memory, as before (h34: 1,175 targets shared, the layer's textures 5.2 -> 2.3 GB, picture correct)
             static const bool shared_targets = [] {
                 const char* v = std::getenv("BOOTYTRAP_SHARED_TARGETS");
-                return v && *v == '1';
+                return !(v && *v == '0');
             }();
             const auto va = reinterpret_cast<std::uint64_t>(address);
             if (shared_targets && (desc.Flags & gpu_written) && rt::d3d12_xs::title_slab_backed(va, 0x10000))
@@ -13522,6 +13523,14 @@ void init_slabs(const VulkanDeviceInfo& info) {
         return;
     }
     g_slabs_ready.store(true, std::memory_order_release);
+    bootytrap::memory_report::extra_text = [] {
+        using bootytrap::title_memory::Placement;
+        char text[96];
+        std::snprintf(text, sizeof text, "; title memory slabs %llu MiB VRAM + %llu MiB GTT (not in the layer's sum)",
+                      (unsigned long long)(g_slabs.allocated(Placement::vram) >> 20),
+                      (unsigned long long)(g_slabs.allocated(Placement::gtt) >> 20));
+        return std::string(text);
+    };
     BT_INFO("title memory", "slabs ready: VRAM type %u, GTT type %u\n",
             g_slabs.memory_type(bootytrap::title_memory::Placement::vram),
             g_slabs.memory_type(bootytrap::title_memory::Placement::gtt));

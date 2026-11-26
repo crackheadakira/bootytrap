@@ -157,6 +157,9 @@ inline void start_gtt_watch() {
     }).detach();
 }
 
+// Memory the report's hook does not see, as text for its line (the title memory slabs, allocated before it is installed)
+inline std::string (*extra_text)() = nullptr;
+
 inline void report() {
     if (!real_allocate) return;
     std::string text;
@@ -172,6 +175,7 @@ inline void report() {
                       (unsigned long long)(h >> 20), (unsigned long long)count[t][0].load());
         text += part;
     }
+    if (extra_text) text += extra_text();
     BT_INFO("memory", "layer %llu MiB VRAM + %llu MiB host%s | amdgpu VRAM %lld of %lld MiB, GTT %lld MiB\n",
             (unsigned long long)(local >> 20), (unsigned long long)(host >> 20), text.c_str(),
             sysfs_mib("mem_info_vram_used"), sysfs_mib("mem_info_vram_total"), sysfs_mib("mem_info_gtt_used"));
