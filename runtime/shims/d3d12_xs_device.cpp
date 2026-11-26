@@ -56,6 +56,7 @@
 #include <fstream>
 #include <intrin.h>
 #include <iterator>
+#include <list>
 #include <new>
 #include <memory>
 #include <map>
@@ -4686,9 +4687,84 @@ std::uint32_t title_swizzle(const D3D12_RESOURCE_DESC& title_desc) {
     const auto word = static_cast<std::uint32_t>(title_desc.Layout);
     return (word & ~0xFFu) == 0x100 ? word & 0xFF : 0;
 }
+// The live title textures, indexed by address and by resource: the slot 70 lookup, the overlap check and the
+// watch's erase each scanned all of them (s11b: ~14,500) under the lock.
+class TitleTextureList {
+public:
+    using List = std::list<TitleTexture>;
+    using iterator = List::iterator;
+
+    iterator begin() { return list_.begin(); }
+    iterator end() { return list_.end(); }
+    std::size_t size() const { return list_.size(); }
+
+    void push_back(const TitleTexture& t) {
+        const iterator it = list_.insert(list_.end(), t);
+        by_va_.emplace(t.va, it);
+        by_resource_.emplace(t.resource, it);
+        max_size_ = std::max(max_size_, t.size);
+    }
+
+    void erase(iterator it) {
+        unindex(by_va_, it->va, it);
+        unindex(by_resource_, it->resource, it);
+        list_.erase(it);
+    }
+
+    template<class Pred>
+    void erase_if(Pred pred) {
+        for (iterator it = list_.begin(); it != list_.end();) {
+            const iterator next = std::next(it);
+            if (pred(*it)) erase(it);
+            it = next;
+        }
+    }
+
+    // The entries at `va`, oldest first.
+    template<class F>
+    void at(std::uint64_t va, F f) {
+        const auto [first, last] = by_va_.equal_range(va);
+        for (auto i = first; i != last; ++i) f(i->second);
+    }
+
+    // The entries using `resource`.
+    template<class F>
+    void with_resource(ID3D12Resource* resource, F f) {
+        std::vector<iterator> found;
+        const auto [first, last] = by_resource_.equal_range(resource);
+        for (auto i = first; i != last; ++i) found.push_back(i->second);
+        for (const iterator it : found) f(it);
+    }
+
+    // The entries whose bytes overlap [va, va + size).
+    std::vector<iterator> overlapping(std::uint64_t va, std::uint64_t size) {
+        std::vector<iterator> out;
+        const std::uint64_t from = va > max_size_ ? va - max_size_ : 0;
+        for (auto i = by_va_.lower_bound(from); i != by_va_.end() && i->first < va + size; ++i)
+            if (i->first + i->second->size > va) out.push_back(i->second);
+        return out;
+    }
+
+private:
+    template<class Map, class Key>
+    static void unindex(Map& map, const Key& key, iterator it) {
+        const auto [first, last] = map.equal_range(key);
+        for (auto i = first; i != last; ++i)
+            if (i->second == it) {
+                map.erase(i);
+                return;
+            }
+    }
+
+    List list_;
+    std::multimap<std::uint64_t, iterator> by_va_;
+    std::unordered_multimap<ID3D12Resource*, iterator> by_resource_;
+    std::uint64_t max_size_ = 0;  // bounds how far below `va` an overlapping entry can start
+};
+
 // Recursive: a texture the title releases can be destroyed on a thread that holds it (TitleTextureWatch).
 std::recursive_mutex g_title_textures_mutex;
-std::vector<TitleTexture> g_title_textures;
+TitleTextureList g_title_textures;
 
 // Title textures whose memory a newer one took: the title streams through pooled memory, and each texture it places
 // over an evicted one's pages made a new image here while the old one stayed (sp36/sp37: 30,000 live images, 10 GiB,
@@ -4713,14 +4789,14 @@ void retire_overlapping_textures(std::uint64_t va, std::uint64_t size) {
     // (sp38: 128x1 colour ramps 0x220 apart retired each other, and the legal screen's background and the spinner
     // went white or away once their images were released).
     constexpr std::uint64_t kPage = 64 * 1024;
-    std::erase_if(g_title_textures, [&](const TitleTexture& t) {
-        if (t.va >= va + size || va >= t.va + t.size) return false;
-        if (t.va != va && (t.size < kPage || size < kPage)) return false;
+    for (const TitleTextureList::iterator it : g_title_textures.overlapping(va, size)) {
+        const TitleTexture& t = *it;
+        if (t.va != va && (t.size < kPage || size < kPage)) continue;
         if (t.resource && t.owned)
             g_retired_textures.push_back({t.resource, now + kRetireAfterPresents, executes + kRetireAfterExecutes,
                                           ms + kRetireAfterMs});
-        return true;
-    });
+        g_title_textures.erase(it);
+    }
 }
 
 // Called at each present and submission: the retired textures old enough are released.
@@ -5224,7 +5300,7 @@ void refresh_title_textures() {
         const std::uint64_t presents = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
         const std::uint64_t executes = bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed);
         std::set<const TitleTexture*> dead(unmapped.begin(), unmapped.end());
-        std::erase_if(g_title_textures, [&](const TitleTexture& t) {
+        g_title_textures.erase_if([&](const TitleTexture& t) {
             if (!dead.count(&t)) return false;
             if (t.resource && t.owned)
                 g_retired_textures.push_back({t.resource, presents + kRetireAfterPresents,
@@ -5263,7 +5339,7 @@ void refresh_title_textures() {
                 MEMORY_BASIC_INFORMATION mbi{};
                 VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi));
                 std::uint64_t size = 0, have = 0, total = 0, missing = 0;
-                for (const TitleTexture& t : g_title_textures) if (t.va == va) size = t.size;
+                g_title_textures.at(va, [&](TitleTextureList::iterator it) { size = it->size; });
                 {
                     std::lock_guard gl(g_gpu_pages_mutex);
                     for (std::uint64_t pg = va & ~0xFFFFull; pg < va + size; pg += 0x10000, ++total) {
@@ -5337,7 +5413,9 @@ public:
                 on_destroy_(resource_);
             } else {
                 std::lock_guard lock(g_title_textures_mutex);
-                std::erase_if(g_title_textures, [&](const TitleTexture& t) { return t.resource == resource_ && !t.owned; });
+                g_title_textures.with_resource(resource_, [](TitleTextureList::iterator it) {
+                    if (!it->owned) g_title_textures.erase(it);
+                });
             }
             delete this;
         }
@@ -5519,12 +5597,23 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
         return true;
     }
     if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return false;
-    std::lock_guard lock(g_title_textures_mutex);
+    const auto find = [&] {
+        ID3D12Resource* found = nullptr;
+        g_title_textures.at(va, [&](TitleTextureList::iterator it) {
+            const TitleTexture& t = *it;
+            if (t.desc.Width == desc.Width && t.desc.Height == desc.Height && t.desc.Format == desc.Format &&
+                t.desc.MipLevels == desc.MipLevels && t.desc.DepthOrArraySize == desc.DepthOrArraySize)
+                found = t.resource;
+        });
+        return found;
+    };
     ID3D12Resource* resource = nullptr;
-    for (const TitleTexture& t : g_title_textures)
-        if (t.va == va && t.desc.Width == desc.Width && t.desc.Height == desc.Height && t.desc.Format == desc.Format &&
-            t.desc.MipLevels == desc.MipLevels && t.desc.DepthOrArraySize == desc.DepthOrArraySize)
-            resource = t.resource;
+    {
+        std::lock_guard lock(g_title_textures_mutex);
+        resource = find();
+    }
+    // Made outside the lock, which every submission's refresh takes; a thread that made the same texture meanwhile
+    // wins, and this one is dropped.
     if (!resource) {
         D3D12_RESOURCE_DESC sparse_desc = desc;
         sparse_desc.Layout = title_desc.Layout;  // the Xbox layout word: its swizzle mode
@@ -5562,8 +5651,14 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                              "filled once they are\n", static_cast<unsigned long long>(va),
                              static_cast<unsigned long long>(size));
         }
-        retire_overlapping_textures(t.va, t.size);
-        g_title_textures.push_back(t);
+        std::lock_guard lock(g_title_textures_mutex);
+        if (ID3D12Resource* other = find()) {
+            resource->Release();
+            resource = other;
+        } else {
+            retire_overlapping_textures(t.va, t.size);
+            g_title_textures.push_back(t);
+        }
     }
     self->real->CreateShaderResourceView(resource, &srv, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
     return true;
