@@ -328,6 +328,8 @@ static void write_stacks(const std::string& path) {
     std::fclose(f);
 }
 
+static const bool g_stacks_writer_set = (bootytrap::run_report::stacks_writer = &write_stacks, true);
+
 static DWORD WINAPI write_freeze_state(void* reason) {
     bootytrap::run_report::write_package("freeze", static_cast<const char*>(reason));
     return 0;

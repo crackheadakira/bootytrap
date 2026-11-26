@@ -232,6 +232,47 @@ inline std::string write_package(const char* sub, const char* reason) {
     return dir;
 }
 
+// Every thread's stack into a file (set by main.cpp: its thread walker is there).
+inline void (*stacks_writer)(const std::string& path) = nullptr;
+
+// Once per name: <capture dir>\<sub>\stacks.txt, then the package, on a thread of its own (the caller may hold a lock
+// a reporter wants). For a moment worth seeing the threads at; with BOOTYTRAP_STOP_AT=<sub> the run then ends with
+// exit 0x53544F50 ("STOP"), as BOOTYTRAP_STOP_AT=bvh does.
+inline void write_stacks_package(const char* sub, const char* reason) {
+    static std::mutex m;
+    static std::vector<std::string> done;
+    {
+        std::lock_guard lock(m);
+        if (std::find(done.begin(), done.end(), sub) != done.end()) return;
+        done.push_back(sub);
+    }
+    struct Args {
+        std::string sub, reason;
+    };
+    auto* args = new Args{sub, reason};
+    const auto run = [](void* p) -> DWORD {
+        auto* a = static_cast<Args*>(p);
+        const std::string base = capture_dir();
+        if (!base.empty()) {
+            CreateDirectoryA(base.c_str(), nullptr);
+            const std::string dir = base + "\\" + a->sub;
+            CreateDirectoryA(dir.c_str(), nullptr);
+            if (stacks_writer) stacks_writer(dir + "\\stacks.txt");
+            write_package(a->sub.c_str(), a->reason.c_str());
+        }
+        if (const char* stop = std::getenv("BOOTYTRAP_STOP_AT"); stop && a->sub == stop) {
+            BT_ERROR("run", "%s package written; ending the run (BOOTYTRAP_STOP_AT=%s)\n", a->sub.c_str(), stop);
+            std::fflush(stdout);
+            std::fflush(stderr);
+            TerminateProcess(GetCurrentProcess(), 0x53544F50);
+        }
+        delete a;
+        return 0;
+    };
+    if (HANDLE t = CreateThread(nullptr, 0, run, args, 0, nullptr)) CloseHandle(t);
+    else delete args;
+}
+
 // summary.partial.json in the capture dir, for a run that ends without a package
 inline void write_partial_summary() {
     const std::string base = capture_dir();

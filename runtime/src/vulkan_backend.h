@@ -1134,6 +1134,7 @@ public:
 
     ~VulkanContext() {
         fence_dispatcher_.reset();
+        for (const auto& [address, semaphore] : label_semaphores_) vk.vkDestroySemaphore(device_, semaphore, nullptr);
         deletion_queue_.drain(UINT64_MAX, device_, vk);
         for (const auto& [key, framebuffer] : resolve_framebuffers_)
             vk.vkDestroyFramebuffer(device_, framebuffer, nullptr);
@@ -1623,6 +1624,22 @@ public:
     // hold batches until one is (queue_holds.h).
     QueueHolds<VkSemaphore>& holds() { return holds_; }
 
+    // The timeline semaphore that stands for a console label (label_wait.h), made on first use and kept for the
+    // device's life: the title's labels are a fixed pool (about 25 are written and waited on). Registered with the
+    // holds as a fence, so a wait on it is held until a write meeting it has been submitted. Null if it cannot be made.
+    VkSemaphore label_semaphore(std::uint64_t address) {
+        std::lock_guard lock(label_semaphores_mutex_);
+        if (const auto it = label_semaphores_.find(address); it != label_semaphores_.end()) return it->second;
+        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+        VkSemaphore semaphore = VK_NULL_HANDLE;
+        if (vk.vkCreateSemaphore(device_, &info, nullptr, &semaphore) != VK_SUCCESS) semaphore = VK_NULL_HANDLE;
+        if (semaphore) holds_.add_fence(semaphore, 0);
+        label_semaphores_.emplace(address, semaphore);
+        return semaphore;
+    }
+
 private:
     friend class VulkanQueue;
     friend class VulkanPresenter;
@@ -1749,6 +1766,8 @@ private:
     DeferredDeletionQueue deletion_queue_;
     std::unique_ptr<FenceWaitDispatcher> fence_dispatcher_;
     QueueHolds<VkSemaphore> holds_;
+    std::mutex label_semaphores_mutex_;  // a leaf lock
+    std::unordered_map<std::uint64_t, VkSemaphore> label_semaphores_;
     std::unordered_map<ResourceId, ResourceBinding> resources_;
     BufferVaIndex<ResourceId> buffer_vas_;  // the addressable buffers of resources_, by VA range (buffer_at)
     std::unordered_map<ResourceId, std::shared_ptr<SparseResource>> sparse_resources_;
@@ -2067,7 +2086,7 @@ public:
             std::lock_guard state(state_mutex_);
             if (!must_hold()) {
                 std::optional<Deferred> rest;
-                result = execute_split(lists, rest, false);
+                result = execute_split(lists, rest);
                 if (rest) {
                     if (pin) rest->pins.push_back(pin());
                     hold(std::move(*rest));
@@ -2084,6 +2103,10 @@ public:
                 if (pin) op.pins.push_back(pin());
                 hold(std::move(op));
                 held = true;
+            }
+            if (labels_signaled_) {
+                labels_signaled_ = false;
+                held = true;  // label writes were submitted: what another queue holds for them may run now
             }
             drain_pins(retired);
         }
@@ -2673,7 +2696,11 @@ private:
             waits_.push_back(progress_);
             wait_values_.push_back(submitted_);
         }
+        for (const CommandList* list : lists)
+            for (const Command& command : list->commands())
+                if (const auto* write = std::get_if<LabelWrite>(&command)) label_writes_.push_back(*write);
         const bool submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0);
+        label_writes_.clear();
         if (!submitted && (!storage_images.empty() || !zero_buffers.empty())) {
             // not initialized after all: try again with the next submission
             std::lock_guard lock(context_.storage_mutex_);
@@ -2762,23 +2789,20 @@ private:
         // signatures of the lists (the application may release them right after the call).
         std::vector<std::shared_ptr<void>> pins;
         std::vector<std::shared_ptr<void>> wait_pins;  // the fences of `waits`
-        // A batch cut at a label wait not met when it was reached (execute_split): it runs once the label holds,
-        // or at the deadline, with the wait skipped and a warning (a wait must never stall the queue for good)
+        // A batch cut at a label wait no submitted write meets yet (execute_split): it runs once one is submitted
+        // (the GPU then waits on `label_semaphore`), or once title memory meets the wait (the title's CPU wrote it).
         std::optional<LabelWait> label_wait;
-        std::chrono::steady_clock::time_point held_at{}, deadline{};
-        bool force_first_wait = false;  // released at the deadline: its first label wait is not checked again
-        std::chrono::steady_clock::time_point overdue_logged{};  // DEBUG
+        VkSemaphore label_semaphore = VK_NULL_HANDLE;  // null: the wait is not one a semaphore stands for
+        std::chrono::steady_clock::time_point held_at{};
     };
 
-    // Label waits (the console list's Wait32/64BitValueX), per queue, logged every 5 s when one was not met
+    // Label waits (the console list's Wait32/64BitValueX), per queue, logged every 5 s when one was held
     struct LabelStats {
-        std::uint64_t met = 0, splits = 0, released = 0, deadline = 0;
+        std::uint64_t met = 0, gpu_waits = 0, held = 0, released = 0;
         double hold_ms = 0, max_hold_ms = 0;
         std::chrono::steady_clock::time_point last_report{};
     };
     LabelStats label_stats_;  // under state_mutex_
-
-    static constexpr std::chrono::milliseconds kLabelDeadline{1000};
 
     // State reporter (run_report.h): what this queue holds and why. The state lock is only tried, for 200 ms: on a
     // freeze its holder may be the stuck thread, which is then said instead
@@ -2809,10 +2833,14 @@ private:
             std::fprintf(f, "\n");
             if (op.label_wait) {
                 const LabelWait& w = *op.label_wait;
-                std::fprintf(f, "    label wait 0x%llx (%u bytes) func %u reference 0x%llx: value now 0x%llx, %s; %s\n",
+                std::fprintf(f, "    label wait 0x%llx (%u bytes) func %u reference 0x%llx: value now 0x%llx, %s; ",
                              (unsigned long long)w.address, w.bytes, w.comparison, (unsigned long long)w.reference,
-                             (unsigned long long)label_value(w), label_met(w) ? "MET" : "not met",
-                             now >= op.deadline ? "past its deadline" : "before its deadline");
+                             (unsigned long long)label_value(w), label_met(w) ? "MET" : "not met");
+                if (op.label_semaphore)
+                    std::fprintf(f, "semaphore %p, highest write submitted 0x%llx\n", static_cast<void*>(op.label_semaphore),
+                                 (unsigned long long)context_.holds().signaled_value(op.label_semaphore));
+                else
+                    std::fprintf(f, "no semaphore (waits for title memory)\n");
                 std::fprintf(f, "    %s\n", label_trace_describe(w.address).c_str());
             }
             for (std::size_t k = 0; k < op.waits.size(); ++k)
@@ -2826,55 +2854,88 @@ private:
     void report_labels() {
         LabelStats& st = label_stats_;
         const auto now = std::chrono::steady_clock::now();
-        if (!st.splits || now - st.last_report < std::chrono::seconds(5)) return;
-        BT_INFO("d3d12", "queue %p label waits: %llu met when reached, %llu held (%llu released, %llu at the %lld ms "
-                "deadline), held %.1f ms in all, %.2f ms at most\n", static_cast<void*>(this),
-                (unsigned long long)st.met, (unsigned long long)st.splits, (unsigned long long)st.released,
-                (unsigned long long)st.deadline, (long long)kLabelDeadline.count(), st.hold_ms, st.max_hold_ms);
+        if (!st.held || now - st.last_report < std::chrono::seconds(5)) return;
+        BT_INFO("d3d12", "queue %p label waits: %llu met when reached, %llu GPU waits, %llu held (%llu released), held "
+                "%.1f ms in all, %.2f ms at most\n", static_cast<void*>(this), (unsigned long long)st.met,
+                (unsigned long long)st.gpu_waits, (unsigned long long)st.held, (unsigned long long)st.released,
+                st.hold_ms, st.max_hold_ms);
         st = {};
         st.last_report = now;
     }
 
-    // Executes `lists` up to their first label wait that does not hold yet, and returns the rest of the batch from
-    // that wait on (its lists copied) in `rest`, to be held until the label holds. Met waits cost a memory read.
-    // With `force_first`, the first wait is skipped unchecked (a release at the deadline). Called with state_mutex_.
-    ReplayResult execute_split(std::span<const CommandList* const> lists, std::optional<Deferred>& rest,
-                               bool force_first) {
-        for (std::size_t li = 0; li < lists.size(); ++li) {
-            const auto commands = lists[li]->commands();
-            for (std::size_t ci = 0; ci < commands.size(); ++ci) {
-                const auto* wait = std::get_if<LabelWait>(&commands[ci]);
-                if (!wait) continue;
-                if (force_first) {
-                    force_first = false;
-                    continue;
+    // Executes `input` up to its first label wait that cannot be submitted yet, and returns the rest of the batch from
+    // that wait on (its lists copied) in `rest`, to be held. A wait title memory already meets costs a memory read. A
+    // wait a submitted label write meets cuts the batch there: the rest is submitted with a GPU wait on the label's
+    // semaphore, as the console's queue stalls at that point. Called with state_mutex_.
+    ReplayResult execute_split(std::span<const CommandList* const> input, std::optional<Deferred>& rest) {
+        std::deque<CommandList> tails;  // the parts after a GPU wait, alive until submitted
+        std::vector<const CommandList*> lists(input.begin(), input.end());
+        ReplayResult result = ReplayResult::success;
+        const auto note = [&](ReplayResult r) {
+            if (result == ReplayResult::success) result = r;
+        };
+        std::size_t skip = 0;  // label waits at the head of lists[0] whose GPU wait is already attached
+        for (bool cut = true; cut;) {
+            cut = false;
+            for (std::size_t li = 0; li < lists.size() && !cut; ++li) {
+                const auto commands = lists[li]->commands();
+                for (std::size_t ci = 0; ci < commands.size(); ++ci) {
+                    const auto* wait = std::get_if<LabelWait>(&commands[ci]);
+                    if (!wait) continue;
+                    if (skip) {
+                        --skip;
+                        continue;
+                    }
+                    if (wait->comparison == kLabelAlways || label_met(*wait)) {
+                        ++label_stats_.met;
+                        static auto& met = stats::named("label_waits.met_when_reached");
+                        met.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    const VkSemaphore semaphore =
+                        label_wait_on_semaphore(*wait) ? context_.label_semaphore(wait->address) : VK_NULL_HANDLE;
+                    CommandList prefix, tail;
+                    const std::size_t at = lists[li]->split(ci, prefix, tail);
+                    std::vector<const CommandList*> now(lists.begin(), lists.begin() + std::ptrdiff_t(li));
+                    if (!prefix.commands().empty()) now.push_back(&prefix);
+                    if (!now.empty()) note(execute_now(now));
+                    if (semaphore && !context_.holds().pending(semaphore, wait->reference)) {
+                        waits_.push_back(semaphore);
+                        wait_values_.push_back(wait->reference);
+                        ++label_stats_.gpu_waits;
+                        static auto& gpu = stats::named("label_waits.gpu");
+                        gpu.fetch_add(1, std::memory_order_relaxed);
+                        tails.push_back(std::move(tail));
+                        std::vector<const CommandList*> next{&tails.back()};
+                        next.insert(next.end(), lists.begin() + std::ptrdiff_t(li) + 1, lists.end());
+                        lists = std::move(next);
+                        // This wait and the met ones a query moved the cut back over are at the tail's head
+                        skip = 1;
+                        for (std::size_t k = at; k < ci; ++k) skip += std::holds_alternative<LabelWait>(commands[k]);
+                        cut = true;
+                        break;
+                    }
+                    if (!semaphore) {
+                        static auto& memory = stats::named("label_waits.memory_only");
+                        memory.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    Deferred op;
+                    op.kind = Deferred::Kind::batch;
+                    op.lists.push_back(std::move(tail));
+                    for (std::size_t lj = li + 1; lj < lists.size(); ++lj) op.lists.push_back(*lists[lj]);
+                    op.label_wait = *wait;
+                    op.label_semaphore = semaphore;
+                    op.held_at = std::chrono::steady_clock::now();
+                    ++label_stats_.held;
+                    static auto& held = stats::named("label_waits.held");
+                    held.fetch_add(1, std::memory_order_relaxed);
+                    rest = std::move(op);
+                    return result;
                 }
-                if (label_met(*wait)) {
-                    ++label_stats_.met;
-                    static auto& met = stats::named("label_waits.met_when_reached");
-                    met.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                CommandList prefix, tail;
-                lists[li]->split(ci, prefix, tail);
-                std::vector<const CommandList*> now(lists.begin(), lists.begin() + std::ptrdiff_t(li));
-                if (!prefix.commands().empty()) now.push_back(&prefix);
-                const ReplayResult result = now.empty() ? ReplayResult::success : execute_now(now);
-                Deferred op;
-                op.kind = Deferred::Kind::batch;
-                op.lists.push_back(std::move(tail));
-                for (std::size_t lj = li + 1; lj < lists.size(); ++lj) op.lists.push_back(*lists[lj]);
-                op.label_wait = *wait;
-                op.held_at = std::chrono::steady_clock::now();
-                op.deadline = op.held_at + kLabelDeadline;
-                ++label_stats_.splits;
-                static auto& held = stats::named("label_waits.held");
-                held.fetch_add(1, std::memory_order_relaxed);
-                rest = std::move(op);
-                return result;
             }
         }
-        return execute_now(lists);
+        if (!lists.empty()) note(execute_now(lists));
+        return result;
     }
 
     void unheld(const Deferred& op) {
@@ -2961,7 +3022,11 @@ private:
             for (const CommandList& list : op.lists) lists.push_back(&list);
             // The pipeline states and root signatures of the lists are in op.pins (see execute()): they live until
             // the batch has been recorded and then, with the fences, until its submission has completed (below).
-            const ReplayResult result = execute_split(lists, rest, op.force_first_wait);
+            const ReplayResult result = execute_split(lists, rest);
+            if (labels_signaled_) {  // in the pump: it takes another pass
+                labels_signaled_ = false;
+                context_.holds().pump_ready();
+            }
             if (rest) {
                 rest->seq = op.seq;
                 rest->pins = op.pins;  // copies: the part run now keeps its own until its submission completes
@@ -2998,7 +3063,8 @@ private:
 
     bool ready(const Deferred& op) const {
         if (waits_pending(op.waits, op.wait_values)) return false;
-        return !op.label_wait || label_met(*op.label_wait) || std::chrono::steady_clock::now() >= op.deadline;
+        if (!op.label_wait || label_met(*op.label_wait)) return true;
+        return op.label_semaphore && !context_.holds().pending(op.label_semaphore, op.label_wait->reference);
     }
 
     // Holder: called by the thread whose Signal made a held operation ready (never with a queue lock held).
@@ -3007,23 +3073,6 @@ private:
         bool released = false;
         {
             std::lock_guard state(state_mutex_);
-            if (!held_.empty() && held_.front().label_wait && !context_.is_device_lost() && !ready(held_.front()) &&
-                std::chrono::steady_clock::now() >= held_.front().deadline + std::chrono::seconds(1)) {
-                // DEBUG: past its deadline and still not ready, so a fence wait it carries has no Signal yet
-                Deferred& front = held_.front();
-                const auto now = std::chrono::steady_clock::now();
-                if (now - front.overdue_logged >= std::chrono::seconds(2)) {
-                    front.overdue_logged = now;
-                    std::size_t pending = 0;
-                    for (std::size_t i = 0; i < front.waits.size(); ++i)
-                        pending += context_.holds().pending(front.waits[i], front.wait_values[i]);
-                    BT_WARN("d3d12", "queue %p: held label wait on 0x%llx is %lld ms past its deadline and still "
-                            "held: %zu of its %zu fence waits have no Signal; %zu operations held behind it\n",
-                            static_cast<void*>(this), (unsigned long long)front.label_wait->address,
-                            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - front.deadline).count(),
-                            pending, front.waits.size(), held_.size() - 1);
-                }
-            }
             while (!held_.empty() && (context_.is_device_lost() || ready(held_.front()))) {
                 Deferred op = std::move(held_.front());
                 held_.pop_front();
@@ -3034,20 +3083,6 @@ private:
                     label_stats_.hold_ms += ms;
                     label_stats_.max_hold_ms = std::max(label_stats_.max_hold_ms, ms);
                     ++label_stats_.released;
-                    if (!label_met(*op.label_wait)) {
-                        op.force_first_wait = true;
-                        static auto& deadline = stats::named("label_waits.released_at_deadline");
-                        deadline.fetch_add(1, std::memory_order_relaxed);
-                        if (label_stats_.deadline++ < 16)
-                            BT_WARN("d3d12", "queue %p: label wait on 0x%llx (%u bytes, func %u, reference 0x%llx) "
-                                    "not met after %lld ms (value 0x%llx): released\n", static_cast<void*>(this),
-                                    (unsigned long long)op.label_wait->address, op.label_wait->bytes, op.label_wait->comparison,
-                                    (unsigned long long)op.label_wait->reference, (long long)kLabelDeadline.count(),
-                                    (unsigned long long)label_value(*op.label_wait));
-                        if (label_stats_.deadline <= 16)
-                            BT_WARN("d3d12", "  label 0x%llx: %s\n", (unsigned long long)op.label_wait->address,
-                                    label_trace_describe(op.label_wait->address).c_str());
-                    }
                 }
                 if (!context_.is_device_lost())
                     if (std::optional<Deferred> rest = run(op)) hold(std::move(*rest), true);
@@ -3437,6 +3472,18 @@ private:
             semaphores = sparse_waits;
             values = sparse_values;
         }
+        std::vector<std::pair<VkSemaphore, std::uint64_t>> label_signals;
+        if (command_buffer)
+            for (const LabelWrite& write : label_writes_) {
+                if (write.timestamp) continue;
+                const VkSemaphore semaphore = context_.label_semaphore(write.address);
+                if (!semaphore) continue;
+                label_trace_submitted(write.address, this);
+                const auto it = std::find_if(label_signals.begin(), label_signals.end(),
+                                             [&](const auto& s) { return s.first == semaphore; });
+                if (it == label_signals.end()) label_signals.push_back({semaphore, write.value});
+                else it->second = std::max(it->second, write.value);
+            }
         VkResult res = VK_SUCCESS;
         {
             std::lock_guard lock(context_.submit_mutex());
@@ -3452,36 +3499,45 @@ private:
                 values = window_values;
             }
             const std::vector<VkPipelineStageFlags> stages(semaphores.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-            VkSemaphore signals[2]{progress_, VK_NULL_HANDLE};
-            std::uint64_t signal_values[2]{ticket, 0};
-            std::uint32_t signal_count = 1;
+            std::vector<VkSemaphore> signals{progress_};
+            std::vector<std::uint64_t> signal_values{ticket};
             // Decided under the submit lock, so the order of the checks is the order of the submissions. A Signal
             // that is not above what was already submitted for this fence (a held Signal(F, 2) released after an
             // unheld Signal(F, 3)) leaves the Vulkan signal out: the timeline cannot go down, and waits for 2 pass.
             // The value counts as submitted only after the submit succeeded (below).
             const bool signals_fence = fence && context_.holds().would_signal(fence, value);
             if (signals_fence) {
-                signals[signal_count] = fence;
-                signal_values[signal_count] = value;
-                ++signal_count;
+                signals.push_back(fence);
+                signal_values.push_back(value);
             }
+            // The label writes in this submission, each label to the highest value written, as the timeline
+            // semaphore's rules ask (the title's waited labels only go up; a lower value is a breadcrumb no one waits on)
+            const std::size_t first_label = signals.size();
+            for (const auto& [semaphore, written] : label_signals)
+                if (context_.holds().would_signal(semaphore, written)) {
+                    signals.push_back(semaphore);
+                    signal_values.push_back(written);
+                }
             VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
             timeline.waitSemaphoreValueCount = std::uint32_t(values.size());
             timeline.pWaitSemaphoreValues = values.data();
-            timeline.signalSemaphoreValueCount = signal_count;
-            timeline.pSignalSemaphoreValues = signal_values;
+            timeline.signalSemaphoreValueCount = std::uint32_t(signal_values.size());
+            timeline.pSignalSemaphoreValues = signal_values.data();
             VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline};
             submit.waitSemaphoreCount = std::uint32_t(semaphores.size());
             submit.pWaitSemaphores = semaphores.data();
             submit.pWaitDstStageMask = stages.data();
             submit.commandBufferCount = command_buffer ? 1 : 0;
             submit.pCommandBuffers = &command_buffer;
-            submit.signalSemaphoreCount = signal_count;
-            submit.pSignalSemaphores = signals;
+            submit.signalSemaphoreCount = std::uint32_t(signals.size());
+            submit.pSignalSemaphores = signals.data();
             res = context_.vk.vkQueueSubmit(queue_, 1, &submit, VK_NULL_HANDLE);
             if (res == VK_SUCCESS) {
                 context_.record_submit_locked(progress_, ticket);
                 if (signals_fence) context_.holds().signaled(fence, value);
+                for (std::size_t i = first_label; i < signals.size(); ++i)
+                    context_.holds().signaled(signals[i], signal_values[i]);
+                if (signals.size() > first_label) labels_signaled_ = true;
             }
         }
         if (res == VK_ERROR_DEVICE_LOST) {
@@ -3490,6 +3546,13 @@ private:
             return false;
         }
         const bool ok = (res == VK_SUCCESS);
+        if (ok && command_buffer && !label_writes_.empty()) {
+            {
+                std::lock_guard lock(label_memory_->mutex);
+                label_memory_->pending.push_back({ticket, label_writes_});
+            }
+            context_.enqueue_fence_callback(progress_, ticket, [memory = label_memory_, ticket] { memory->complete(ticket); });
+        }
         if (ok) {
             submitted_ = ticket;
             clear_waits(ticket);
@@ -3499,9 +3562,26 @@ private:
         return ok;
     }
 
+    // The title-memory side of label writes: stored once the submission they are in has completed, in submission
+    // order (several tickets can complete in one wake of the fence dispatcher, which calls in any order)
+    struct LabelMemoryWrites {
+        std::mutex mutex;
+        std::deque<std::pair<std::uint64_t, std::vector<LabelWrite>>> pending;  // ticket, writes
+        void complete(std::uint64_t ticket) {
+            std::lock_guard lock(mutex);
+            while (!pending.empty() && pending.front().first <= ticket) {
+                for (const LabelWrite& write : pending.front().second) label_write_memory(write);
+                pending.pop_front();
+            }
+        }
+    };
+
     VulkanContext& context_;
     VkQueue queue_;
     QueueKind kind_ = QueueKind::direct;
+    std::vector<LabelWrite> label_writes_;  // of the submission execute_now is making
+    bool labels_signaled_ = false;          // a submission signalled labels: the holds are pumped (execute(), run())
+    std::shared_ptr<LabelMemoryWrites> label_memory_ = std::make_shared<LabelMemoryWrites>();
     std::uint32_t family_;
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkSemaphore progress_ = VK_NULL_HANDLE;  // our own timeline: which command buffers are done

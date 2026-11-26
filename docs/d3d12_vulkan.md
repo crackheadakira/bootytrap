@@ -2811,6 +2811,44 @@ mapped stages/accesses, and if no single layout serves all uses, use `GENERAL` a
   timestamps, 20 us with the fallback, and 0.4 ms with the fallback under the validation layer. The test fails
   above 2 ms.
 
+#### Console labels
+
+The console's command lists can write a word of title memory (`Write32BitValueX`/`Write64BitValueX`, list slots
+71/72) and wait for one (`Wait32BitValueX`/`Wait64BitValueX`, slots 73/74). GTA VI coordinates its graphics and async
+compute queues this way.
+
+- The fork: the graphics list writes the frame counter into a sync slot, and the async queue's list waits for at least
+  that value.
+- The join runs the other way round.
+- The waited labels are a pool of 128 u64 sync slots, written only by the GPU with the frame counter (Ghidra, `gfx::`
+  names in the database).
+- Every wait is `GREATER_EQUAL` on the whole word: 85 of 85 in runs d1-d7.
+- The title's CPU writes one gate label the GPU waits on.
+- Slot 71 writes are pass-name breadcrumbs and slot 72 with flag 1 timestamps. No queue waits on either.
+
+A label is treated as a D3D12 fence (`label_wait.h`, `VulkanContext::label_semaphore`). Each label address gets a
+timeline semaphore, registered with the holds (section 4.4, Wait before Signal), so the same rules apply.
+
+- **Writes are list commands** (`LabelWrite`, not replayed). A submission signals each label it writes to the highest
+  value written, when that is above what was submitted already; the timeline cannot go down, and the waited labels
+  only go up. The title-memory copy of the write is stored once that submission has completed, in submission order,
+  for the title's CPU (`LabelMemoryWrites`). A write is therefore visible at the end of the submission it is in, which
+  ends at the queue's next label wait or at the end of the batch. That is later than the console's end-of-pipe write
+  but never after a wait that follows it, so a fork write and a join wait in one submission cannot wait on each other.
+- **Waits cut the batch.** A wait title memory already meets costs a memory read. Otherwise `execute_split` submits
+  what comes before the wait. If a write that meets the wait has been submitted, the rest follows with a GPU wait on
+  the label's semaphore. If not, the rest is held on the CPU until one is, exactly like a Wait whose Signal has not been
+  submitted: the layout tracker follows replay order, and a shared VkQueue never receives a wait ahead of its signal.
+- **A label the CPU writes** has no submitted write. Its held wait is released when title memory meets it: a thread
+  pumps the holds every 0.5 ms while any label wait is held.
+- **Other comparisons, or a partial mask,** are held until title memory meets them (counter
+  `label_waits.memory_only`; none seen).
+- **There is no deadline.** Releasing a wait whose write had not been submitted ran the async work on inputs not
+  written yet, and hung the GPU after loading (runs d1-d5): loading frames take up to 3.6 s, and the writes come at
+  the end of the frame. A wait that is never met ends in the freeze watch's package, which lists every held label
+  with its semaphore's highest submitted value. Label holds lasting 2 s without a break write a `label-hold` stacks
+  package; `BOOTYTRAP_STOP_AT=label-hold` ends the run there.
+
 ### 4.5 Swapchain and present
 
 The game package does not include `dxgi.dll`, so the executable imports it from the system (or from the GDK).

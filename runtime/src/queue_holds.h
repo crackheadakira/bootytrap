@@ -68,9 +68,10 @@ public:
         if (poller_.joinable()) poller_.join();
     }
 
-    // Held operations waiting on a label (the console's Wait32/64BitValueX): what releases them is a write to title
-    // memory, which no Signal reports. Our own label writes call pump_ready(); for the title's CPU writes one thread
-    // pumps every 0.5 ms while any such hold exists, and sleeps otherwise.
+    // Held operations waiting on a label (the console's Wait32/64BitValueX). A label written by a queue has a
+    // semaphore, and the submission of that write releases them like a Signal. A label the title's CPU writes (a
+    // CPU-to-GPU gate) reports nothing: for those one thread pumps every 0.5 ms while any label hold exists, and
+    // sleeps otherwise.
     void label_holds_changed(std::int64_t delta) {
         if (label_holds_.fetch_add(delta, std::memory_order_acq_rel) + delta <= 0) return;
         std::lock_guard lock(poll_mutex_);
@@ -263,9 +264,11 @@ private:
                 polls_.fetch_add(1, std::memory_order_relaxed);
                 last_poll_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
                 if (const auto now = std::chrono::steady_clock::now(); now - beat >= std::chrono::seconds(2)) {
-                    // DEBUG: a label hold lasting this long is unusual; says the poller is alive and pumping
-                    BT_WARN("d3d12", "label poller: %lld label hold(s) for 2 s, %llu pumps\n",
+                    // Label holds without a break for 2 s are unusual (each lasts until its write is submitted): the
+                    // poller is alive, and the threads are worth seeing once (BOOTYTRAP_STOP_AT=label-hold ends the run)
+                    BT_WARN("d3d12", "label poller: label holds for 2 s without a break, %lld now, %llu pumps\n",
                             (long long)label_holds_.load(std::memory_order_acquire), (unsigned long long)pumps);
+                    run_report::write_stacks_package("label-hold", "label waits held for 2 s without a break");
                     beat = now;
                     pumps = 0;
                 }

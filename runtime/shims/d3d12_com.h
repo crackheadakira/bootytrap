@@ -504,11 +504,11 @@ void set_global_realtime_privilege_override_for_test(int state);
 // not one of this module's command lists.
 bool front_back_stencil_ref(ID3D12GraphicsCommandList8* list, UINT& front, UINT& back);
 
-// The console list's Wait32/64BitValueX, recorded on `list`: the queue runs what follows once the label holds
-// (VulkanQueue::execute_split). False when `list` is not one of this module's command lists.
+// The console list's Wait32/64BitValueX and Write32/64BitValueX, recorded on `list`: the queue submitting the list
+// waits on and signals the label's semaphore (VulkanQueue::execute_split, label_wait.h). False when `list` is not one
+// of this module's command lists.
 bool label_wait(ID3D12GraphicsCommandList* list, const bootytrap::LabelWait& wait);
-// Labels were written by the CPU: queues holding work for a label check again now
-void labels_written();
+bool label_write(ID3D12GraphicsCommandList* list, const bootytrap::LabelWrite& write);
 
 // The console list's CopyMemoryX: `size` bytes from console VA `src_va` to `dst_va`, recorded on `list` (no PC
 // method copies by address). False when `list` is not one of this module's command lists.

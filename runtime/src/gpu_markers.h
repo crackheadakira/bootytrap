@@ -96,7 +96,8 @@ inline const char* kind_name(std::uint8_t kind) {
         "ClearRenderTarget", "ClearDepthStencil", "CopyBuffer", "CopyTexture", "CopyResource", "ResolveSubresource",
         "Predication", "ClearUnorderedAccess", "DiscardResource", "WriteImmediate", "AtomicCopyBuffer", "BeginQuery",
         "EndQuery", "ResolveQueries", "DebugMarker", "ExecuteIndirect", "BuildAccelerationStructure", "Dispatch",
-        "Draw", "CopyAccelerationStructure", "AccelerationStructurePostbuild", "CopyMemory", "LabelWait"};
+        "Draw", "CopyAccelerationStructure", "AccelerationStructurePostbuild", "CopyMemory", "LabelWait",
+        "LabelWrite"};
     return kind < std::size(names) ? names[kind] : "?";
 }
 
@@ -212,6 +213,16 @@ inline void report() {
                 if (i < r.user_data.size() && r.kinds[i] == 23) {
                     std::fprintf(f, " |");
                     for (std::uint32_t w : r.user_data[i]) std::fprintf(f, " %08x", w);
+                } else if (i < r.user_data.size() && std::strcmp(kind_name(r.kinds[i]), "LabelWait") == 0) {
+                    const auto& w = r.user_data[i];
+                    const std::uint64_t address = w[0] | std::uint64_t(w[1]) << 32, reference = w[2] | std::uint64_t(w[3]) << 32;
+                    std::fprintf(f, " | 0x%llx func %u reference 0x%llx", (unsigned long long)address, w[4],
+                                 (unsigned long long)reference);
+                } else if (i < r.user_data.size() && std::strcmp(kind_name(r.kinds[i]), "LabelWrite") == 0) {
+                    const auto& w = r.user_data[i];
+                    const std::uint64_t address = w[0] | std::uint64_t(w[1]) << 32, value = w[2] | std::uint64_t(w[3]) << 32;
+                    std::fprintf(f, " | 0x%llx = 0x%llx%s", (unsigned long long)address, (unsigned long long)value,
+                                 w[4] ? " (timestamp)" : "");
                 }
                 std::fprintf(f, "\n");
             }

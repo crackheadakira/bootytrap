@@ -1180,14 +1180,6 @@ struct Probe {
     IID iid;  // the interface slot 73 was asked for; QueryInterface answers it too
     ID3D12GraphicsCommandList* real = nullptr;  // what the console methods are forwarded to (forward() below)
     bool open = false;                          // recording, so a Reset must close it first
-    // GPU label writes recorded this time (slot 71: address, value, bytes; slot 72: timestamp address), performed by
-    // the CPU once the list's GPU work is done (perform_writes).
-    struct LabelWrite {
-        std::uint64_t address;
-        std::uint64_t value;
-        unsigned bytes;
-    };
-    std::vector<LabelWrite> labels;
     ID3D12GraphicsCommandList6* real6 = nullptr;  // `real` as GCL6, not counted (list6)
     // List lifecycle for the run summary: commands recorded since the last Reset, and whether an ExecuteCommandLists
     // took the list since (a list reset with commands it never executed dropped them)
@@ -1232,8 +1224,6 @@ struct Probe {
     unsigned diag_draws = 0;             // draws this diag list recorded
 };
 
-// The labels a submitted list wrote: on the console the GPU writes them as it reaches them; here the CPU writes them
-// as the list is submitted, which can be early. Timestamps take a rising 100 MHz count.
 // The descriptors copied for a table `parameter` of `root` binds: what its ranges reach, and at least
 // kMinTableDescriptors. A console shader reads its table at offsets compiled into it, past what the root signature
 // declares (the UI and blit shaders read 4-6 descriptors from a table whose signature holds one CBV), and the arena is
@@ -1293,100 +1283,6 @@ void bind_table(Probe* self, Probe::Bound& bound, ID3D12RootSignature* root, UIN
     bound.set |= std::uint64_t(1) << parameter;
     bound.table[parameter] = std::uint32_t(self->tables.size() - 1);
     bound.sgpr[parameter] = d3d12::root_table_user_sgpr(root, parameter, compute);
-}
-
-void perform_writes(const std::vector<Probe::LabelWrite>& labels) {
-    for (const Probe::LabelWrite& w : labels) {
-        std::uint64_t value = w.value;
-        if (w.bytes == 0) {
-            LARGE_INTEGER now{};
-            QueryPerformanceCounter(&now);
-            value = static_cast<std::uint64_t>(now.QuadPart);
-        }
-        if (w.bytes == 4) *reinterpret_cast<volatile std::uint32_t*>(w.address) = static_cast<std::uint32_t>(value);
-        else *reinterpret_cast<volatile std::uint64_t*>(w.address) = value;
-        if (w.bytes) bootytrap::label_trace_written(w.address, value);
-    }
-}
-
-// The labels of a submission are written once the GPU has finished it, as the console's GPU writes them: the title
-// takes a frame label as the sign that the frame's rings are free again. Written at submit (before sp29), the title
-// refilled Scaleform's vertex and index rings while the GPU still had frames to draw from them, whose copies in the
-// arena were then overwritten (the legal text's gradient mask drew another frame's vertices once the ring wrapped).
-class LabelWriter {
-public:
-    // After `queue`'s work so far: a private fence on it is signalled, and the writes wait for that value.
-    void after(ID3D12CommandQueue* queue, std::vector<Probe::LabelWrite> writes) {
-        if (writes.empty()) return;
-        for (const Probe::LabelWrite& w : writes)
-            if (w.bytes) bootytrap::label_trace_submitted(w.address, queue);
-        std::unique_lock lock(mutex_);
-        auto& q = queues_[queue];
-        if (!q.fence) {
-            ID3D12Device* device = nullptr;
-            if (FAILED(queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device ||
-                FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
-                                           reinterpret_cast<void**>(&q.fence)))) {
-                if (device) device->Release();
-                lock.unlock();
-                perform_writes(writes);  // as before: no fence to wait for
-                return;
-            }
-            device->Release();
-        }
-        const std::uint64_t value = ++q.value;
-        if (FAILED(queue->Signal(q.fence, value))) {
-            lock.unlock();
-            perform_writes(writes);
-            return;
-        }
-        pending_.push_back({q.fence, value, std::move(writes)});
-        if (!worker_.joinable()) worker_ = std::thread([this] { run(); });
-        ready_.notify_one();
-    }
-
-private:
-    struct Queue {
-        ID3D12Fence* fence = nullptr;
-        std::uint64_t value = 0;
-    };
-    struct Batch {
-        ID3D12Fence* fence;
-        std::uint64_t value;
-        std::vector<Probe::LabelWrite> writes;
-    };
-
-    void run() {
-        const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        for (;;) {
-            Batch batch;
-            {
-                std::unique_lock lock(mutex_);
-                ready_.wait(lock, [this] { return !pending_.empty(); });
-                batch = std::move(pending_.front());
-                pending_.pop_front();
-            }
-            if (batch.fence->GetCompletedValue() < batch.value) {
-                if (event && SUCCEEDED(batch.fence->SetEventOnCompletion(batch.value, event)))
-                    WaitForSingleObject(event, INFINITE);
-                else
-                    while (batch.fence->GetCompletedValue() < batch.value) Sleep(0);
-            }
-            perform_writes(batch.writes);
-            d3d12::labels_written();  // queues holding work for one of these labels go on
-        }
-    }
-
-    std::mutex mutex_;
-    std::condition_variable ready_;
-    std::deque<Batch> pending_;
-    std::unordered_map<ID3D12CommandQueue*, Queue> queues_;
-    std::thread worker_;
-};
-
-LabelWriter& label_writer() {
-    static auto* writer = new LabelWriter;  // never destroyed: its thread runs until the process ends
-    return *writer;
 }
 
 static_assert(offsetof(Probe, title_fields) == 0x10 && sizeof(Probe) >= 0x1000, "the title's fields come first");
@@ -2497,16 +2393,14 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
                 dropped_commands.fetch_add(self->recorded, std::memory_order_relaxed);
                 dropped_work.fetch_add(self->recorded_work, std::memory_order_relaxed);
                 if (n <= 8 || std::has_single_bit(std::uint64_t(n)))
-                    BT_WARN("list-probe", "list %u reset with %u commands (%u draws/dispatches, %zu label writes) it "
-                            "never executed (%lld such resets so far)\n", self->id, self->recorded, self->recorded_work,
-                            self->labels.size(), (long long)n);
+                    BT_WARN("list-probe", "list %u reset with %u commands (%u draws/dispatches) it never executed (%lld "
+                            "such resets so far)\n", self->id, self->recorded, self->recorded_work, (long long)n);
             }
             self->recorded = self->recorded_work = 0;
             self->executed = false;
             self->stop_here = false;
         }
         const HRESULT hr = l->Reset(allocator, reinterpret_cast<ID3D12PipelineState*>(a2));
-        self->labels.clear();
         self->tables.clear();
         self->compute_bound.params = self->graphics_bound.params = 0;
         self->compute_bound.set = self->graphics_bound.set = 0;
@@ -2787,14 +2681,15 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         return reinterpret_cast<std::uint64_t>(self->upload_blocks.back().base + at);
     }
     case 71:  // (address, value): a 32-bit label
-        self->labels.push_back({a1, a2, 4});
-        bootytrap::label_trace_recorded(a1, a2, t_caller);
+        d3d12::label_write(l, {a1, a2 & 0xffffffffull, 4, false});
+        bootytrap::label_trace_recorded(a1, a2, t_caller, self->id, self->desc[0], GetCurrentThreadId());
         break;
     // Write64BitValueX(address, value, flush, flags): flags 1 is a timestamp (the query path, RVA 0x2482ae0); else
     // the value, e.g. the frame label FUN_1406c6630 writes (address, frame counter, 0x800, 0) that slot 74 waits for
     case 72:
-        self->labels.push_back(a4 & 1 ? Probe::LabelWrite{a1, 0, 0} : Probe::LabelWrite{a1, a2, 8});
-        if (!(a4 & 1)) bootytrap::label_trace_recorded(a1, a2, t_caller);
+        d3d12::label_write(l, {a1, a2, 8, (a4 & 1) != 0});
+        if (!(a4 & 1))
+            bootytrap::label_trace_recorded(a1, a2, t_caller, self->id, self->desc[0], GetCurrentThreadId());
         break;
     // Wait32BitValueX(address, comparison, reference, mask, flags) and Wait64BitValueX(address, comparison,
     // reference, flags). Before, 74 was a label write, which wrote the reference the title waits for (RVA 0x2484ad0)
@@ -3295,7 +3190,6 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         }
         // ExecuteCommandLists(count, lists): command-list probes never reach the real queue.
         std::uint64_t kept[64];
-        std::vector<list_probe::Probe::LabelWrite> labels;
         if constexpr (K == ChildKind::queue && Fwd == 10) {
             BT_SECTION("probe.execute_lists (title sync, tables)");
             bootytrap::copy_heaps::note_execute();
@@ -3333,9 +3227,6 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         const_cast<list_probe::Probe*>(probe)->executed = true;
                         static auto& executed = bootytrap::stats::named("lists.executed");
                         executed.fetch_add(1, std::memory_order_relaxed);
-                        auto& writes = const_cast<list_probe::Probe*>(probe)->labels;
-                        labels.insert(labels.end(), writes.begin(), writes.end());
-                        writes.clear();
                         for (const auto& [table, count] : probe->tables) {
                             auto& most = tables[table];
                             most = std::max<std::uint32_t>(most, count);
@@ -3362,11 +3253,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         BT_INFO("list-probe", "queue ExecuteCommandLists #%llu with %u probe list(s) "
                                      "of %u: not submitted\n", static_cast<unsigned long long>(e), probes, count);
                     }
-                    if (n == 0) {
-                        list_probe::label_writer().after(static_cast<ID3D12CommandQueue*>(self->real),
-                                                         std::move(labels));
-                        return 0;
-                    }
+                    if (n == 0) return 0;
                     a1 = n;
                     a2 = reinterpret_cast<std::uint64_t>(kept);
                 }
@@ -3382,11 +3269,6 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         auto fn = reinterpret_cast<ForwardFn>(self->real_vtable[Fwd]);
         if constexpr (K == ChildKind::queue && Slot == 35)
             return fn(self->real, static_cast<std::uint32_t>(a1), a2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        if constexpr (K == ChildKind::queue && Fwd == 10) {
-            const std::uint64_t result = fn(self->real, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
-            list_probe::label_writer().after(static_cast<ID3D12CommandQueue*>(self->real), std::move(labels));
-            return result;
-        }
         return fn(self->real, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
     }
 }
