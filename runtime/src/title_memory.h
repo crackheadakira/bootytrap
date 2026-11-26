@@ -20,6 +20,8 @@
 #include <optional>
 #include <vector>
 
+#include "overlay_stats.h"
+
 namespace bootytrap::title_memory {
 
 constexpr VkDeviceSize kPage = 0x10000;
@@ -103,6 +105,7 @@ public:
         if (size > bytes) s.free[bytes] = size - bytes;
         slabs_.push_back(std::move(s));
         allocated_[int(placement)] += size;
+        (placement == Placement::vram ? stats::slab_vram_bytes : stats::slab_gtt_bytes) += size;
         return Pages{memory, 0, bytes, placement};
     }
 

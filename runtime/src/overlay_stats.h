@@ -9,7 +9,9 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 namespace bootytrap::stats {
@@ -224,6 +226,109 @@ inline void note_file_read(const wchar_t* path) {
     e.read = true;
     e.reads = 1;
     ++f.total;
+}
+
+// The title memory slabs' bytes (title_memory.h), which the layer's memory report does not count
+inline std::atomic<std::uint64_t> slab_vram_bytes{0}, slab_gtt_bytes{0};
+
+// Compute pipeline compiles (the overlay's Compiles section): the ones running now, the last slow ones, and the
+// compile pass a submission makes before it takes its queue lock (VulkanContext::compile_pipelines_for)
+struct CompileEvent {
+    std::uint64_t id = 0;
+    char name[72] = {};
+    std::int64_t start_ns = 0;
+    double ms = 0;
+};
+struct Compiles {
+    std::mutex mutex;
+    std::deque<CompileEvent> running;
+    std::array<CompileEvent, 8> slow{};
+    std::uint64_t slow_total = 0, next_id = 1;
+    std::uint64_t pass_count = 0, pass_running = 0;  // pipelines in the last pass, and in the one running now
+    double pass_ms = 0;
+    std::int64_t pass_at_ns = 0, pass_start_ns = 0;
+};
+inline Compiles& compiles() {
+    static Compiles c;
+    return c;
+}
+inline std::uint64_t compile_started(const char* name) {
+    Compiles& c = compiles();
+    std::lock_guard lock(c.mutex);
+    CompileEvent e;
+    e.id = c.next_id++;
+    std::snprintf(e.name, sizeof e.name, "%s", name ? name : "?");
+    e.start_ns = now_ns();
+    c.running.push_back(e);
+    return e.id;
+}
+// Slow ones (500 ms or more) are kept for the list
+inline void compile_finished(std::uint64_t id) {
+    Compiles& c = compiles();
+    std::lock_guard lock(c.mutex);
+    for (auto it = c.running.begin(); it != c.running.end(); ++it) {
+        if (it->id != id) continue;
+        CompileEvent e = *it;
+        e.ms = double(now_ns() - e.start_ns) / 1e6;
+        c.running.erase(it);
+        if (e.ms >= 500) c.slow[c.slow_total++ % c.slow.size()] = e;
+        return;
+    }
+}
+inline void compile_pass_begin(std::uint64_t count) {
+    Compiles& c = compiles();
+    std::lock_guard lock(c.mutex);
+    c.pass_running = count;
+    c.pass_start_ns = now_ns();
+}
+inline void compile_pass_end() {
+    Compiles& c = compiles();
+    std::lock_guard lock(c.mutex);
+    c.pass_count = c.pass_running;
+    c.pass_ms = double(now_ns() - c.pass_start_ns) / 1e6;
+    c.pass_at_ns = now_ns();
+    c.pass_running = 0;
+    c.pass_start_ns = 0;
+}
+
+// Queue operations held for a console label (the overlay's Queue holds section), by hold sequence number
+struct LabelHold {
+    std::uint64_t seq = 0, address = 0, reference = 0;
+    std::int64_t since_ns = 0;
+};
+struct LabelHolds {
+    std::mutex mutex;
+    std::deque<LabelHold> held;
+    std::atomic<std::int64_t> operations{0};  // held operations of any kind
+};
+inline LabelHolds& label_holds() {
+    static LabelHolds h;
+    return h;
+}
+inline void label_hold_begin(std::uint64_t seq, std::uint64_t address, std::uint64_t reference) {
+    LabelHolds& h = label_holds();
+    std::lock_guard lock(h.mutex);
+    h.held.push_back({seq, address, reference, now_ns()});
+}
+inline void label_hold_end(std::uint64_t seq) {
+    LabelHolds& h = label_holds();
+    std::lock_guard lock(h.mutex);
+    for (auto it = h.held.begin(); it != h.held.end(); ++it)
+        if (it->seq == seq) {
+            h.held.erase(it);
+            return;
+        }
+}
+
+// Text published by a report for the overlay to show as it is (the title texture breakdown, every 5 s)
+struct TextBlock {
+    std::mutex mutex;
+    std::string text;
+    std::int64_t at_ns = 0;
+};
+inline TextBlock& texture_summary() {
+    static TextBlock t;
+    return t;
 }
 
 }  // namespace bootytrap::stats

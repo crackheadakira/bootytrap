@@ -6872,6 +6872,7 @@ public:
                 size.pNext = nullptr;
                 if (info.stage.pNext == size_here) info.stage.pNext = &size;
                 const ULONGLONG start = GetTickCount64();
+                const std::uint64_t compile_id = bootytrap::stats::compile_started(name.c_str());
                 VkPipeline built = VK_NULL_HANDLE;
                 const auto words = library->spirv_shared(*entry);
                 VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -6885,6 +6886,7 @@ public:
                     destroy_module(dev, info.stage.module, nullptr);
                 }
                 const ULONGLONG took = GetTickCount64() - start;
+                bootytrap::stats::compile_finished(compile_id);
                 if (took > 2000 || !built)
                     BT_INFO("d3d12", "compute pipeline %s compiled in %llu ms%s\n", name.c_str(),
                                  static_cast<unsigned long long>(took), built ? "" : " (failed)");
