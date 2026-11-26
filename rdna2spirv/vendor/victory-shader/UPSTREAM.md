@@ -1,0 +1,14 @@
+# victory-shader (vendored)
+
+The shader crate of [VIctory](https://github.com/Marvisak/VIctory) (GPL-3.0-or-later, `LICENSE` here), copied from
+`crates/victory-shader` at revision `63bcca4` (2026-11-26). It is a member of rdna2spirv's workspace
+(`rdna2spirv/vendor/`), where `../../Cargo.lock` is rdna2spirv's lock file as it is VIctory's in theirs. rdna2spirv
+builds on its decoder, SSA IR, EXEC structurisation and register-range bounds (docs/rdna2spirv_rust.md); its DXIL
+emitter (`emit/`) is kept as the reference for each instruction's semantics.
+
+Kept as close to upstream as we can, so later upstream revisions can be merged in. Our changes:
+
+- `Cargo.toml`: the workspace-inherited fields and dependency versions written out (VIctory's workspace values at
+  `63bcca4`), the workspace lints copied in.
+- `src/emit/lower.rs`: three tests' DXIL validation (the Windows-only `emit::validator`) marked `#[cfg(windows)]`, so
+  the crate's tests build on Linux.
