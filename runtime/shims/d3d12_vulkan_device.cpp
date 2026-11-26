@@ -119,12 +119,31 @@ void take_pending_references(std::unordered_set<std::uint64_t>& out) {
     g_pending_references.clear();
 }
 
+// Title memory the GPU reads outside the slabs (docs/sparse_gpu_va.md, "Title memory slabs"): still reached through
+// copies, the remaining gap. Each committed host allocation is named once (at most 64), from the first page seen in it;
+// pages are looked up once each, as VirtualQuery inside a large reservation is slow in Wine.
+void note_outside_slabs(std::uint64_t va, std::uint64_t size) {
+    static std::mutex mutex;
+    static std::unordered_set<std::uint64_t> pages;
+    static std::set<std::uintptr_t> allocations;
+    std::lock_guard lock(mutex);
+    if (allocations.size() >= 64 || !pages.insert(va & ~std::uint64_t(0xFFFF)).second) return;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
+    if (!allocations.insert(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase)).second) return;
+    BT_WARN("title memory", "the GPU reads title memory outside the slabs: VA 0x%llx + 0x%llx; allocation %p (protect "
+            "0x%lx), region %p + 0x%llx protect 0x%lx type 0x%lx\n", (unsigned long long)va, (unsigned long long)size,
+            mbi.AllocationBase, mbi.AllocationProtect, mbi.BaseAddress, (unsigned long long)mbi.RegionSize, mbi.Protect,
+            mbi.Type);
+}
+
 void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
     if (!va || !size) return;
     note_referenced(va, size);
     // Slab memory: the window shows the title's own bytes at its VAs, so only a mirror with a buffer of its own
     // (create_mirror_buffer's last case) still needs a copy
     const bool slab = rt::d3d12_xs::title_slab_backed(va, size);
+    if (!slab) note_outside_slabs(va, size);
     {
         std::shared_lock lock(g_mirrors_mutex);
         for (const TitleMirror& m : g_mirrors) {
