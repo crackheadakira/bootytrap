@@ -123,6 +123,18 @@ pub fn section_out(p: &Program, st: &Structured) -> HashSet<Value> {
     out
 }
 
+/// Whether every value the section leaves that something reads has a shape the lowering takes
+pub fn all_shaped(l: &Lower, insts: &[Inst], sec: &Section) -> bool {
+    insts.iter().all(|inst| {
+        let scalar = matches!(inst.fields, Fields::Sop { .. } | Fields::Smem { .. });
+        scalar
+            || inst.writes.iter().all(|&(_, w)| {
+                !l.section_out.contains(&w)
+                    || matches!(sec.shapes.get(&w), Some(sh) if !matches!(sh, Shape::Half(..) | Shape::Active(wave::Op::AddH, ..)))
+            })
+    })
+}
+
 /// The instructions between a section's start and its EXEC restore: run on the console's whole wave, so a host
 /// lane that is elsewhere can't run them; each value they leave is made from what VIctory's simulation found it to
 /// be, as subgroup operations over the lanes here

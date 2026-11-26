@@ -77,6 +77,16 @@ pub struct Lower<'a> {
 
     /// The program writes MODE.FP_ROUND: f16 results follow the mode it holds (tools/rdna2spirv.py round_mode)
     pub(super) round_mode: bool,
+
+    /// A DPP instruction's source 0 as read from its lane, and where it writes at all
+    /// Blocks every lane reaches together: entered only through uniform branches from the entry
+    whole_wave: Vec<bool>,
+
+    /// Storage views a coherent (glc) access made Coherent
+    pub(super) coherent: HashSet<Id>,
+
+    pub(super) dpp_src0: Option<Id>,
+    pub(super) dpp_write: Option<Id>,
     pub(super) lds_len: Option<u32>,
 
     /// Descriptor lookups made in this block, by their key words
@@ -191,6 +201,10 @@ pub fn compute_module(
         fmt_encode_fn: None,
         section_out: super::wave::section_out(p, st),
         lds_var: None,
+        dpp_src0: None,
+        coherent: HashSet::new(),
+        whole_wave: whole_wave(p, st),
+        dpp_write: None,
         round_mode: p
             .blocks
             .iter()
@@ -810,7 +824,13 @@ impl Lower<'_> {
             super::insn::lower(self, b, i, inst, guard);
             self.after(inst);
             if let Some(sec) = sections.get(&i) {
-                super::wave::section(self, &insts[i + 1..sec.end], sec);
+                let inner = &insts[i + 1..sec.end];
+                // Where every console lane runs here, the section's own instructions are exact as they are
+                if !super::wave::all_shaped(self, inner, sec) && self.whole_wave[b] {
+                    i += 1;
+                    continue;
+                }
+                super::wave::section(self, inner, sec);
                 i = sec.end;
                 continue;
             }
@@ -1032,5 +1052,42 @@ fn pair_next(reg: Reg) -> Option<Reg> {
     match reg {
         Reg::S(c) if c % 2 == 0 && c < 127 => Some(Reg::S(c + 1)),
         _ => None,
+    }
+}
+
+// The greatest fixpoint of: the entry, and blocks whose every predecessor is one and reaches them by a jump or a
+// branch on SCC values only
+fn whole_wave(p: &ir::Program, st: &Structured) -> Vec<bool> {
+    let n = p.blocks.len();
+    let mut w = vec![true; n];
+    let uniform_edge = |q: usize| match st.exits[q] {
+        LaneExit::Jump(_) => true,
+        LaneExit::Branch {
+            when,
+            taken,
+            not_taken,
+        } => {
+            taken == not_taken
+                || st
+                    .bools
+                    .support(when)
+                    .iter()
+                    .all(|a| matches!(a, Atom::Uniform(_)))
+        }
+        _ => true,
+    };
+    loop {
+        let mut changed = false;
+        for b in 1..n {
+            let ok = !p.blocks[b].preds.is_empty()
+                && p.blocks[b].preds.iter().all(|&q| w[q] && uniform_edge(q));
+            if w[b] && !ok {
+                w[b] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return w;
+        }
     }
 }

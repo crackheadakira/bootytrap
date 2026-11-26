@@ -81,6 +81,7 @@ struct Img {
     cube: bool,
     a16: bool,
     d16: bool,
+    glc: bool,
 }
 
 fn decode(inst: &Inst) -> Result<Img, &'static str> {
@@ -101,8 +102,8 @@ fn decode(inst: &Inst) -> Result<Img, &'static str> {
     else {
         return Err("fields");
     };
-    if tfe || lwe || cache.glc {
-        return Err(if cache.glc { "glc" } else { "tfe" });
+    if tfe || lwe {
+        return Err("tfe");
     }
     let Operand::Vector { reg: data, .. } = data else {
         return Err("data");
@@ -133,6 +134,7 @@ fn decode(inst: &Inst) -> Result<Img, &'static str> {
         cube,
         a16,
         d16,
+        glc: cache.glc,
     })
 }
 
@@ -527,8 +529,12 @@ fn load(l: &mut Lower, inst: &Inst, mip: bool, guard: Option<Bool>) -> R {
     let img = decode(inst).map_err(|why| {
         l.unsupported.insert(format!("{}:{why}", inst.name()));
     })?;
-    if img.d16 {
-        l.unsupported.insert(format!("{}:d16", inst.name()));
+    if img.d16 || img.glc {
+        l.unsupported.insert(format!(
+            "{}:{}",
+            inst.name(),
+            if img.glc { "glc" } else { "d16" }
+        ));
         return Err(());
     }
     let n = img.view.coords();
@@ -641,7 +647,14 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
     };
     let merge = l.begin_if(go);
     let view = img.view;
+    let glc = img.glc;
     let write = |l: &mut Lower, class: u8, texel: Id| {
+        if glc {
+            let var = l.image_array(Binding::Storage(view, class));
+            if l.coherent.insert(var) {
+                l.m.decorate(var, Decoration::Coherent, &[]);
+            }
+        }
         let im = l.load_image(Binding::Storage(view, class), index);
         l.m.emit(Op::ImageWrite, &[im, iv, texel]);
     };
@@ -684,8 +697,12 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         .trim_start_matches("image_sample")
         .trim_start_matches("image_gather4");
     let gather = name.starts_with("image_gather4");
-    if img.d16 {
-        l.unsupported.insert(format!("{}:d16", inst.name()));
+    if img.d16 || img.glc {
+        l.unsupported.insert(format!(
+            "{}:{}",
+            inst.name(),
+            if img.glc { "glc" } else { "d16" }
+        ));
         return Err(());
     }
     let n = img.view.coords();

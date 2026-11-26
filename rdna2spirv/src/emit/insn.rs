@@ -58,7 +58,7 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
     let done = match &inst.fields {
         Fields::Sop { dst, src, imm } => sop(l, inst, name, *dst, src, *imm),
         Fields::Smem { .. } => smem(l, inst, name),
-        Fields::Valu(v) if v.dpp.is_some() => Err(()),
+        Fields::Valu(v) if v.dpp.is_some() => valu_dpp(l, inst, name, v, guard),
         Fields::Valu(v) => valu(l, inst, name, v, guard),
         Fields::Buffer { .. } => super::buffer::lower(l, inst, name, guard).unwrap_or(Err(())),
         Fields::Image { .. } => super::image::lower(l, inst, name, guard).unwrap_or(Err(())),
@@ -307,6 +307,49 @@ fn sop(
             let rhi = l.uop(Op::IAdd, &[hi, c]);
             l.write_dst(dst, 0, rlo)?;
             l.write_dst(dst, 1, rhi)
+        }
+        // Every quad with a bit set gets all four; SCC = D != 0
+        "s_wqm" | "s_wqm_b32" => {
+            let mut any = None;
+            for d in 0..dwords {
+                let x = s(l, 0, d)?;
+                let one = l.u(1);
+                let t = l.uop(Op::ShiftRightLogical, &[x, one]);
+                let t = l.uop(Op::BitwiseOr, &[x, t]);
+                let two = l.u(2);
+                let t2 = l.uop(Op::ShiftRightLogical, &[t, two]);
+                let t = l.uop(Op::BitwiseOr, &[t, t2]);
+                let k = l.u(0x1111_1111);
+                let t = l.uop(Op::BitwiseAnd, &[t, k]);
+                let kf = l.u(0xF);
+                let r = l.uop(Op::IMul, &[t, kf]);
+                l.write_dst(dst, d, r)?;
+                any = Some(match any {
+                    None => r,
+                    Some(p) => l.uop(Op::BitwiseOr, &[p, r]),
+                });
+            }
+            let nz = l.ne0(any.ok_or(())?);
+            l.set_scc(nz);
+            Ok(())
+        }
+        // Leading zeros of the 64-bit value, -1 for 0
+        "s_flbit_i32" => {
+            let (lo, hi) = (s(l, 0, 0)?, s(l, 0, 1)?);
+            let mh = l.ext(l.t.uint, Glsl::FindUMsb, &[hi]);
+            let ml = l.ext(l.t.uint, Glsl::FindUMsb, &[lo]);
+            let k31 = l.u(31);
+            let k63 = l.u(63);
+            let rh = l.uop(Op::ISub, &[k31, mh]);
+            let rl = l.uop(Op::ISub, &[k63, ml]);
+            let has_hi = l.ne0(hi);
+            let r = l.select_u(has_hi, rh, rl);
+            let all = l.uop(Op::BitwiseOr, &[lo, hi]);
+            let z = l.u(0);
+            let none = l.bop(Op::IEqual, &[all, z]);
+            let m1 = l.u(u32::MAX);
+            let r = l.select_u(none, m1, r);
+            l.write_dst(dst, 0, r)
         }
         "s_bitreplicate_b64_b32" => {
             // Each bit of S0 twice, bit i to bits 2i and 2i + 1
@@ -1031,6 +1074,9 @@ pub(super) struct V<'v> {
 impl Lower<'_> {
     // SDWA selects a byte or word of the first two sources, zero- or sign-extended
     pub(super) fn src_u(&mut self, v: &Valu, k: usize) -> R<Id> {
+        if let (0, Some(x)) = (k, self.dpp_src0) {
+            return Ok(x);
+        }
         let x = self.word(v.src.get(k).ok_or(())?, 0)?;
         let Some(sd) = v.sdwa.filter(|_| k < 2) else {
             return Ok(x);
@@ -1116,6 +1162,13 @@ impl Lower<'_> {
             }
             None => x,
         };
+        let x = match self.dpp_write {
+            Some(c) => {
+                let old = self.get(r);
+                self.select_u(c, x, old)
+            }
+            None => x,
+        };
         self.set(r, x);
         Ok(())
     }
@@ -1192,6 +1245,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         && !name.ends_with("_b16")
         && !name.ends_with("_u16")
         && !name.ends_with("_i16")
+        && !name.starts_with("v_permlane")
     {
         return Err(());
     }
@@ -1730,12 +1784,51 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             l.write_v(&w, 0, r)
         }
         "v_readfirstlane_b32" => {
-            if guard.is_some() {
-                return Err(());
-            }
+            // The first lane in EXEC: the first where the guard holds
             let x = l.src_u(v, 0)?;
-            let r = l.broadcast_first(x);
+            let r = match guard {
+                None => l.broadcast_first(x),
+                Some(g) => {
+                    let on = l.boolean(g);
+                    let (lo, hi) = l.ballot(on);
+                    let first = l.lowest_lane(lo, hi);
+                    l.broadcast(x, first)
+                }
+            };
             l.write_dst(v.dst, 0, r)
+        }
+        "v_permlane16_b32" | "v_permlanex16_b32" => {
+            // Lane l reads lane sel[l & 15] of its own 16-lane row (x16: the other row of its 32-lane half), the
+            // selectors of lanes 0-7 in src1 and 8-15 in src2; op_sel is FI and BOUND_CTRL (measured on RDNA2)
+            let (x, s1, s2) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let lane = l.lane_index();
+            let k15 = l.u(15);
+            let within = l.uop(Op::BitwiseAnd, &[lane, k15]);
+            let k8 = l.u(8);
+            let hi8 = l.bop(Op::UGreaterThanEqual, &[within, k8]);
+            let k7 = l.u(7);
+            let w7 = l.uop(Op::BitwiseAnd, &[within, k7]);
+            let k4 = l.u(4);
+            let sh = l.uop(Op::IMul, &[w7, k4]);
+            let n1 = l.uop(Op::BitFieldUExtract, &[s1, sh, k4]);
+            let n2 = l.uop(Op::BitFieldUExtract, &[s2, sh, k4]);
+            let nib = l.select_u(hi8, n2, n1);
+            let kf0 = l.u(0xFFFF_FFF0);
+            let mut row = l.uop(Op::BitwiseAnd, &[lane, kf0]);
+            if name == "v_permlanex16_b32" {
+                let k16 = l.u(16);
+                row = l.uop(Op::BitwiseXor, &[row, k16]);
+            }
+            let src = l.uop(Op::BitwiseOr, &[row, nib]);
+            let (fi, bc) = (v.opsel & 1 != 0, v.opsel & 2 != 0);
+            let (val, ok) = l.cross_read(x, src, fi, &w);
+            let z = l.u(0);
+            let val = if bc { l.select_u(ok, val, z) } else { val };
+            let wr = if bc { l.bk(true) } else { ok };
+            l.dpp_write = Some(wr);
+            let r = l.write_v(&w, 0, val);
+            l.dpp_write = None;
+            r
         }
         _ => Err(()),
     }
@@ -1755,6 +1848,15 @@ fn vcmp(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> R {
         "u32" | "i32" => {
             let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
             int_compare(l, rel, ty == "i32", a, b)?
+        }
+        "u64" | "i64" => {
+            let mut x = [0; 2];
+            for (k, slot) in x.iter_mut().enumerate() {
+                let o = v.src.get(k).ok_or(())?;
+                let (lo, hi) = (l.word(o, 0)?, l.word(o, 1)?);
+                *slot = join64(l, lo, hi);
+            }
+            int_compare(l, rel, ty == "i64", x[0], x[1])?
         }
         _ => return Err(()),
     };
@@ -1816,4 +1918,151 @@ pub(super) fn int_compare(l: &mut Lower, rel: &str, signed: bool, a: Id, b: Id) 
         _ => return Err(()),
     };
     Ok(l.bop(opc, &[a, b]))
+}
+
+impl Lower<'_> {
+    pub(super) fn lowest_lane(&mut self, lo: Id, hi: Id) -> Id {
+        let l0 = self.ext(self.t.uint, Glsl::FindILsb, &[lo]);
+        let h0 = self.ext(self.t.uint, Glsl::FindILsb, &[hi]);
+        let k32 = self.u(32);
+        let h32 = self.uop(Op::IAdd, &[h0, k32]);
+        let has_lo = self.ne0(lo);
+        self.select_u(has_lo, l0, h32)
+    }
+
+    /// Another lane's `x` and whether that lane gives it: on in EXEC (the guard), or with FI running here at all; a
+    /// lane that gives nothing is read as this one, a shuffle from a lane not running being undefined
+    fn cross_read(&mut self, x: Id, src: Id, fi: bool, w: &V) -> (Id, Id) {
+        let on = if fi {
+            self.bk(true)
+        } else {
+            self.guard_bool(w)
+        };
+        let (lo, hi) = self.ballot(on);
+        let ok = self.lane_bit_at(lo, hi, src);
+        let me = self.lane_index();
+        let safe = self.select_u(ok, src, me);
+        self.need(crate::spirv::enums::Capability::GroupNonUniformShuffle);
+        let scope = self.u(crate::spirv::enums::Scope::Subgroup.word());
+        let val = self.op(Op::GroupNonUniformShuffle, self.t.uint, &[scope, x, safe]);
+        (val, ok)
+    }
+
+    fn lane_bit_at(&mut self, lo: Id, hi: Id, lane: Id) -> Id {
+        let k32 = self.u(32);
+        let low = self.bop(Op::ULessThan, &[lane, k32]);
+        let word = self.select_u(low, lo, hi);
+        let k31 = self.u(31);
+        let sh = self.uop(Op::BitwiseAnd, &[lane, k31]);
+        let t = self.uop(Op::ShiftRightLogical, &[word, sh]);
+        let one = self.u(1);
+        let b = self.uop(Op::BitwiseAnd, &[t, one]);
+        self.ne0(b)
+    }
+}
+
+// DPP outside whole-wave sections: source 0 comes from the lane the control picks (VIctory wave.rs dpp_lane); a lane
+// whose source is outside its row or gives nothing reads 0 with BOUND_CTRL, else keeps its old value, and lanes
+// row_mask and bank_mask turn off write nothing
+fn valu_dpp(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -> R {
+    use victory_shader::gfx10::Dpp;
+    if name.starts_with("v_cmp") {
+        return Err(());
+    }
+    let w = V { v, guard };
+    let x = l.word(v.src.first().ok_or(())?, 0)?;
+    let lane = l.lane_index();
+    let (src, inside, enabled, bound, fi) = match v.dpp.ok_or(())? {
+        Dpp::Lanes { sel, fi } => {
+            let k7 = l.u(7);
+            let pos = l.uop(Op::BitwiseAnd, &[lane, k7]);
+            let k3 = l.u(3);
+            let sh = l.uop(Op::IMul, &[pos, k3]);
+            let ks = l.u(sel);
+            let pick = l.uop(Op::BitFieldUExtract, &[ks, sh, k3]);
+            let kn = l.u(!7);
+            let base = l.uop(Op::BitwiseAnd, &[lane, kn]);
+            let src = l.uop(Op::BitwiseOr, &[base, pick]);
+            (src, l.bk(true), l.bk(true), false, fi)
+        }
+        Dpp::Row {
+            ctrl,
+            row_mask,
+            bank_mask,
+            bound_ctrl,
+            fi,
+        } => {
+            let k15 = l.u(15);
+            let pos = l.uop(Op::BitwiseAnd, &[lane, k15]);
+            let kr = l.u(!15);
+            let row = l.uop(Op::BitwiseAnd, &[lane, kr]);
+            let kn = l.u(u32::from(ctrl & 15));
+            let t = l.bk(true);
+            let (src, inside) = match ctrl {
+                0..=0xFF => {
+                    let k3 = l.u(3);
+                    let q = l.uop(Op::BitwiseAnd, &[lane, k3]);
+                    let one = l.u(1);
+                    let sh = l.uop(Op::ShiftLeftLogical, &[q, one]);
+                    let kc = l.u(u32::from(ctrl));
+                    let k2 = l.u(2);
+                    let pick = l.uop(Op::BitFieldUExtract, &[kc, sh, k2]);
+                    let kq = l.u(!3);
+                    let base = l.uop(Op::BitwiseAnd, &[lane, kq]);
+                    (l.uop(Op::BitwiseOr, &[base, pick]), t)
+                }
+                0x101..=0x10F => {
+                    let src = l.uop(Op::IAdd, &[lane, kn]);
+                    let end = l.uop(Op::IAdd, &[pos, kn]);
+                    let k16 = l.u(16);
+                    (src, l.bop(Op::ULessThan, &[end, k16]))
+                }
+                0x111..=0x11F => {
+                    let src = l.uop(Op::ISub, &[lane, kn]);
+                    (src, l.bop(Op::UGreaterThanEqual, &[pos, kn]))
+                }
+                0x121..=0x12F => {
+                    let d = l.uop(Op::ISub, &[pos, kn]);
+                    let d = l.uop(Op::BitwiseAnd, &[d, k15]);
+                    (l.uop(Op::BitwiseOr, &[row, d]), t)
+                }
+                0x140 => (l.uop(Op::BitwiseXor, &[lane, k15]), t),
+                0x141 => {
+                    let k7 = l.u(7);
+                    (l.uop(Op::BitwiseXor, &[lane, k7]), t)
+                }
+                0x150..=0x15F => (l.uop(Op::BitwiseOr, &[row, kn]), t),
+                0x160..=0x16F => (l.uop(Op::BitwiseXor, &[lane, kn]), t),
+                _ => return Err(()),
+            };
+            let (k2, k3, k4, one) = (l.u(2), l.u(3), l.u(4), l.u(1));
+            let rsel = l.uop(Op::ShiftRightLogical, &[lane, k4]);
+            let rsel = l.uop(Op::BitwiseAnd, &[rsel, k3]);
+            let bsel = l.uop(Op::ShiftRightLogical, &[lane, k2]);
+            let bsel = l.uop(Op::BitwiseAnd, &[bsel, k3]);
+            let krm = l.u(u32::from(row_mask));
+            let kbm = l.u(u32::from(bank_mask));
+            let rb = l.uop(Op::ShiftRightLogical, &[krm, rsel]);
+            let rb = l.uop(Op::BitwiseAnd, &[rb, one]);
+            let bb = l.uop(Op::ShiftRightLogical, &[kbm, bsel]);
+            let bb = l.uop(Op::BitwiseAnd, &[bb, one]);
+            let (re, be) = (l.ne0(rb), l.ne0(bb));
+            let enabled = l.bop(Op::LogicalAnd, &[re, be]);
+            (src, inside, enabled, bound_ctrl, fi)
+        }
+    };
+    let kmax = l.u(if l.wave64 { 63 } else { 31 });
+    let src = l.uop(Op::BitwiseAnd, &[src, kmax]);
+    let (val, ok) = l.cross_read(x, src, fi, &w);
+    let got = l.bop(Op::LogicalAnd, &[inside, ok]);
+    let zero = l.u(0);
+    let src0 = l.select_u(got, val, zero);
+    let gives = if bound { l.bk(true) } else { got };
+    let write = l.bop(Op::LogicalAnd, &[enabled, gives]);
+    l.dpp_src0 = Some(src0);
+    l.dpp_write = Some(write);
+    let r = valu(l, inst, name, v, guard);
+    l.dpp_src0 = None;
+    l.dpp_write = None;
+    r
 }
