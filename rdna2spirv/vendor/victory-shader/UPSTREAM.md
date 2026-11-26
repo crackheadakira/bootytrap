@@ -14,3 +14,6 @@ Kept as close to upstream as we can, so later upstream revisions can be merged i
   the crate's tests build on Linux.
 - `src/emit/wave.rs` and its module: `sections`, `Section`, `Shape`, `Op` and `Sym` public (they were
   `pub(crate)`), for rdna2spirv's lowering of whole-wave sections.
+- `src/emit/wave.rs`: `Section` also carries the simulated per-lane and scalar symbols (`lanes`, `uniform`), and
+  `simulate` returns those maps (`shapes` is called on them in `sections`), for values whose lanes no single shape
+  covers.
