@@ -752,6 +752,12 @@ fn sop32(
             let r = l.uop(Op::BitFieldSExtract, &[a, z, w]);
             out(l, r)
         }
+        "s_brev_b64" => {
+            let (lo, hi) = (s(l, 0)?, l.word(src.first().ok_or(())?, 1)?);
+            let (rlo, rhi) = (l.uop(Op::BitReverse, &[hi]), l.uop(Op::BitReverse, &[lo]));
+            out(l, rlo)?;
+            l.write_dst(dst, 1, rhi)
+        }
         "s_brev_b32" => {
             let a = s(l, 0)?;
             let r = l.uop(Op::BitReverse, &[a]);
