@@ -1275,6 +1275,35 @@ void table_reach(Probe* self, const Probe::Bound& bound) {
     }
 }
 
+// DEBUG (BOOTYTRAP_CAPTURE_DISPATCH, see VulkanQueue::capture_and_stop): the first time a dispatch of the captured
+// pipeline is recorded, the game code on the recording thread's stack (words in the executable's text range, nearest
+// first). The pass that dispatched it is a caller of the shared Dispatch helper the call site names (FUN_1402951a0).
+void trace_captured_dispatch(Probe* self) {
+    static const std::string prefix = [] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_DISPATCH");
+        std::string p = v ? v : "";
+        return p.substr(0, p.find('@'));
+    }();
+    static std::atomic<bool> done{false};
+    if (prefix.empty() || !self->pipeline || done.load(std::memory_order_relaxed)) return;
+    if (bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline)).rfind(prefix, 0) != 0)
+        return;
+    if (done.exchange(true)) return;
+    volatile std::uint64_t marker = 0;
+    const auto* sp = reinterpret_cast<const std::uint64_t*>(const_cast<std::uint64_t*>(&marker));
+    std::string frames;
+    for (int i = 0, found = 0; i < 2048 && found < 16; ++i) {
+        const std::uint64_t w = sp[i];
+        if (w < 0x140001000ull || w >= 0x146000000ull) continue;
+        char one[24];
+        std::snprintf(one, sizeof(one), " 0x%llx", (unsigned long long)w);
+        frames += one;
+        ++found;
+    }
+    BT_WARN("capture", "dispatch of %s recorded on list %u; game code on the stack:%s\n", prefix.c_str(), self->id,
+            frames.c_str());
+}
+
 void bind_table(Probe* self, Probe::Bound& bound, ID3D12RootSignature* root, UINT parameter, std::uint32_t va,
                 bool compute) {
     self->tables.push_back({va, table_count(root, parameter)});
@@ -2449,6 +2478,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 14:
     case 80:
         table_reach(self, self->compute_bound);
+        trace_captured_dispatch(self);
         l->Dispatch(UINT(a1), UINT(a2), UINT(a3));
         break;
     case 33:
@@ -2730,6 +2760,7 @@ std::uint64_t WINAPI probe_slot(Probe* self, std::uint64_t a1, std::uint64_t a2,
         return left;  // probes are never freed: a stale pointer must still find the vtable
     } else {
         t_caller = _ReturnAddress();
+        bootytrap::recording_call_site = t_caller;
         return forward(Slot, self, a1, a2, a3, a4, a5, a6, a7, a8, a9);
     }
 }

@@ -2981,6 +2981,28 @@ bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes) {
     return true;
 }
 
+// DEBUG: pages a replay asked for (gpu_markers::save_pages), as the GPU sees them, appended to the dump's index
+void save_dump_pages(const std::string& dir, const std::vector<std::uint64_t>& pages) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->context) return;
+    std::lock_guard lock(state->context->submit_mutex());
+    std::FILE* index = std::fopen((dir + "\\dispatch.txt").c_str(), "a");
+    if (!index) return;
+    std::vector<std::uint32_t> gpu(DeviceState::Window::kPage / 4), cpu(gpu.size());
+    for (const std::uint64_t page : pages) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)page);
+        std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb");
+        if (!f) continue;
+        const std::string where = state->diag_view(page, gpu.data(), cpu.data(), DeviceState::Window::kPage);
+        std::fwrite(gpu.data(), 1, DeviceState::Window::kPage, f);
+        std::fclose(f);
+        std::fprintf(index, "range %011llx %llx %s %s (asked for by the replay)\n", (unsigned long long)page,
+                     (unsigned long long)DeviceState::Window::kPage, name, where.c_str());
+    }
+    std::fclose(index);
+}
+
 // DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
 // address is read as a descriptor table: its first 0x60 bytes, and each buffer descriptor (V#) in it decoded with the
 // first 64 bytes it points at, as the GPU sees them next to the title's own bytes.
@@ -2991,7 +3013,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     // Files for an offline replay of the dispatch: dispatch.txt, and the GPU's view of every table and buffer read.
     std::string dir;
     if (const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR"); c && *c) {
-        dir = std::string(c) + "\\gpu-hang";
+        dir = std::string(c) + "\\" + bootytrap::gpu_markers::dump_folder;
         CreateDirectoryA(c, nullptr);
         CreateDirectoryA(dir.c_str(), nullptr);
     }
@@ -3008,12 +3030,34 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     // saved after the ranges, nearest the start of a range first (sp114: an argument array's pointers at +0x18 lost
     // the cap to pages ordered by address)
     std::vector<std::pair<std::uint64_t, std::uint64_t>> pointed;
+    // Buffer descriptors (V#s) found inside the saved ranges, (base, bytes): a shader can load a descriptor from a
+    // buffer a table names and read through it (e2: FSPX 519dbd1b's s_buffer_load_dwordx8 from table +0xac0's buffer;
+    // its replay read zeros from the page that V# names)
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> nested;
     // Saves [va, va + bytes) as the GPU sees it, page by page; one line in dispatch.txt per range. With `follow`, its
     // aligned 64-bit words that are title addresses (high dword 1..0xff) name pages to save too: sp113's
-    // LeafRehydration read most of its input from a page no register pointed at.
+    // LeafRehydration read most of its input from a page no register pointed at. So do its 16-byte quads shaped like a
+    // buffer descriptor: dst_sel x, y, z, w (word 3's low 12 bits 0xfac), a base and a record count.
+    // A hang dump races the process's end, so ranges stop at 4 MiB. A capture (BOOTYTRAP_CAPTURE_DISPATCH) has no such
+    // race and saves the buffers whole, to 256 MiB: FSPX 519dbd1b reads 92 MiB into a 174 MiB buffer (e7).
+    const std::uint64_t range_cap =
+        std::strcmp(bootytrap::gpu_markers::dump_folder, "dispatch-capture") == 0 ? std::uint64_t(256) << 20 : 4u << 20;
+    // And no more than 3 GiB in all: e8 wrote 6.9 GB, most of it descriptor-shaped junk naming unbacked arena
+    std::uint64_t saved_bytes = 0;
+    const std::uint64_t total_cap = std::uint64_t(3) << 30;
+    // How many nested buffers and pointed pages: a capture takes them all (a BVH build reads its geometry through
+    // pointers, g1: 2,953 pages named, 256 saved), a hang dump the closest
+    const bool capture = range_cap > (4u << 20);
+    const unsigned follow_cap = capture ? 8192 : 256;
     const auto save_now = [&](std::uint64_t va, std::uint64_t bytes, bool follow) {
         if (!index || !bytes) return;
-        bytes = std::min<std::uint64_t>(bytes, 4u << 20);
+        bytes = std::min<std::uint64_t>(bytes, range_cap);
+        if (saved_bytes + bytes > total_cap) {
+            std::fprintf(index, "skipped %011llx %llx (the dump's 3 GiB cap)\n", (unsigned long long)va,
+                         (unsigned long long)bytes);
+            return;
+        }
+        saved_bytes += bytes;
         char name[64];
         std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)va);
         std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb");
@@ -3026,9 +3070,17 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
             std::fill(gpu.begin(), gpu.end(), 0);
             const std::string where = state->diag_view(at, gpu.data(), cpu.data(), std::size_t(n));
             std::fwrite(gpu.data(), 1, std::size_t(n), f);
+            for (std::size_t w = (16 - at % 16) % 16 / 4; follow && w + 3 < n / 4; w += 4) {
+                const std::uint32_t* v = gpu.data() + w;
+                const std::uint64_t base = v[0] | (std::uint64_t(v[1] & 0xffff) << 32);
+                if ((v[3] & 0xfff) != 0xfac || !base || !v[2] || nested.size() >= (1u << 12)) continue;
+                const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
+                const bool raw = ((v[3] >> 28) & 3) == 3;
+                nested.push_back({base, stride && !raw ? std::uint64_t(stride) * v[2] : v[2]});
+            }
             for (std::size_t w = (at % 8 ? 1 : 0); follow && w + 1 < n / 4; w += 2) {
                 const std::uint32_t hi = gpu[w + 1];
-                if (hi >= 1 && hi <= 0xff && pointed.size() < (1u << 16)) {  // and the next page, for a read across
+                if (hi >= 1 && hi <= 0xff && pointed.size() < (1u << 18)) {  // and the next page, for a read across
                     const std::uint64_t page = (std::uint64_t(hi) << 32 | gpu[w]) & ~std::uint64_t(DeviceState::Window::kPage - 1);
                     const std::uint64_t offset = at - va + w * 4;
                     pointed.push_back({offset, page});
@@ -3130,8 +3182,35 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
             }
         }
     }
-    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+    // Smallest first, each once (a buffer several descriptors name was saved once per descriptor, e8)
+    std::sort(ranges.begin(), ranges.end(),
+              [](const auto& a, const auto& b) { return a.second != b.second ? a.second < b.second : a.first < b.first; });
+    ranges.erase(std::unique(ranges.begin(), ranges.end()), ranges.end());
     for (const auto& [va, bytes] : ranges) save_now(va, bytes, true);
+    {
+        // The buffers the saved descriptors name that no saved range covers, smallest first: at most 256 and 64 MiB
+        std::sort(nested.begin(), nested.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+        unsigned saved = 0, skipped = 0;
+        std::uint64_t total = 0;
+        std::unordered_set<std::uint64_t> seen;
+        for (const auto& [va, bytes] : nested) {
+            if (!seen.insert(va).second) continue;
+            bool covered = false;
+            for (const auto& [r, size] : ranges) covered |= va >= r && va + bytes <= r + std::min(size, range_cap);
+            if (covered) continue;
+            const std::uint64_t take = std::min(bytes, range_cap);
+            if (saved >= follow_cap || (!capture && total + take > (64u << 20))) {
+                ++skipped;
+                continue;
+            }
+            save_now(va, take, false);
+            ranges.push_back({va, take});
+            total += take;
+            ++saved;
+        }
+        BT_WARN("gpu markers", "descriptors inside saved ranges: %zu named, %u buffers saved (%llu MiB), %u over the "
+                "cap\n", seen.size(), saved, (unsigned long long)(total >> 20), skipped);
+    }
     {
         // The pointed-at pages no saved range covers, at most 256 (16 MiB)
         unsigned saved = 0, skipped = 0;
@@ -3143,9 +3222,9 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
             ++distinct;
             bool covered = false;
             for (const auto& [va, bytes] : ranges)
-                covered |= page >= va && page + DeviceState::Window::kPage <= va + std::min<std::uint64_t>(bytes, 4u << 20);
+                covered |= page >= va && page + DeviceState::Window::kPage <= va + std::min(bytes, range_cap);
             if (covered) continue;
-            if (saved >= 256) {
+            if (saved >= follow_cap) {
                 ++skipped;
                 continue;
             }
@@ -12810,6 +12889,7 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
         if (!bootytrap::gpu_markers::init(owned.device, vkGetDeviceProcAddr, memory))
             BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the marker ring could not be made\n");
         bootytrap::gpu_markers::dump_inputs = &dump_hung_dispatch;
+        bootytrap::gpu_markers::save_pages = &save_dump_pages;
     } else if (bootytrap::gpu_markers::requested()) {
         BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the GPU has no VK_AMD_buffer_marker\n");
     }

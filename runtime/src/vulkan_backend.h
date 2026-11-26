@@ -2880,6 +2880,14 @@ private:
             for (std::size_t li = 0; li < lists.size() && !cut; ++li) {
                 const auto commands = lists[li]->commands();
                 for (std::size_t ci = 0; ci < commands.size(); ++ci) {
+                    if (const auto* d = std::get_if<Dispatch>(&commands[ci]); d && captures(*d)) {
+                        CommandList prefix, tail;
+                        lists[li]->split(ci, prefix, tail);
+                        std::vector<const CommandList*> now(lists.begin(), lists.begin() + std::ptrdiff_t(li));
+                        if (!prefix.commands().empty()) now.push_back(&prefix);
+                        if (!now.empty()) note(execute_now(now));
+                        capture_and_stop(*d);
+                    }
                     const auto* wait = std::get_if<LabelWait>(&commands[ci]);
                     if (!wait) continue;
                     if (skip) {
@@ -2936,6 +2944,97 @@ private:
         }
         if (!lists.empty()) note(execute_now(lists));
         return result;
+    }
+
+    // DEBUG (BOOTYTRAP_CAPTURE_DISPATCH=<pipeline name prefix>, e.g. fspx/519dbd1b): the first dispatch of such a
+    // pipeline is not run. What comes before it is, the queue is waited for, and the dispatch's inputs are saved as the
+    // GPU would read them (<capture dir>\dispatch-capture, as a hang dump, for tools/gpu_hang_replay.py), then the run
+    // ends (exit 0x53544F50). A dispatch that hangs the GPU is captured this way without the hang: the GPU reset that
+    // follows one can take the X server, and the process with it, before a hang dump is written (run e3).
+    // `<prefix>@<n>` takes the n-th such dispatch the device submits (from 1), not the first: a BVH list builds
+    // hundreds of structures with the same pipeline, and one of them faults (f1: LeafRehydration #73)
+    struct CaptureSpec {
+        std::string prefix;
+        std::uint64_t occurrence = 1;
+    };
+    static const CaptureSpec& capture_spec() {
+        static const CaptureSpec spec = [] {
+            CaptureSpec c;
+            const char* v = std::getenv("BOOTYTRAP_CAPTURE_DISPATCH");
+            c.prefix = v ? v : "";
+            if (const auto at = c.prefix.find('@'); at != std::string::npos) {
+                c.occurrence = std::max<std::uint64_t>(1, std::strtoull(c.prefix.c_str() + at + 1, nullptr, 10));
+                c.prefix.resize(at);
+            }
+            return c;
+        }();
+        return spec;
+    }
+    static bool captures(const Dispatch& d) {
+        const CaptureSpec& spec = capture_spec();
+        if (spec.prefix.empty() || gpu_markers::pipeline_name(d.pipeline).rfind(spec.prefix, 0) != 0) return false;
+        static std::atomic<std::uint64_t> seen{0};
+        return seen.fetch_add(1, std::memory_order_relaxed) + 1 == spec.occurrence;
+    }
+    // BOOTYTRAP_CAPTURE_SERVE=1: the captured process stays, the GPU's memory as the dispatch would have read it, and
+    // answers a replay that found pages missing (tools/gpu_hang_replay.py --serve): it writes the console VA pages,
+    // one hex number a line, to <dump>\\need.txt, and the pages are saved and need.txt removed. An empty need.txt
+    // ends the run. The replay's addresses change from run to run, so only the same process can answer them.
+    void serve_capture() {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_SERVE");
+        const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR");
+        if (!v || *v != '1' || !c || !*c || !gpu_markers::save_pages) return;
+        const std::string dir = std::string(c) + "\\dispatch-capture";
+        const std::string need = dir + "\\need.txt";
+        BT_WARN("capture", "serving pages to the replay: %s\n", need.c_str());
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::FILE* f = std::fopen(need.c_str(), "r");
+            if (!f) continue;
+            std::vector<std::uint64_t> pages;
+            unsigned long long page = 0;
+            while (std::fscanf(f, "%llx", &page) == 1) pages.push_back(page & ~0xffffull);
+            std::fclose(f);
+            if (pages.empty()) {
+                std::remove(need.c_str());
+                return;
+            }
+            gpu_markers::save_pages(dir, pages);
+            BT_WARN("capture", "%zu page(s) saved for the replay\n", pages.size());
+            std::remove(need.c_str());
+        }
+    }
+
+    [[noreturn]] void capture_and_stop(const Dispatch& d) {
+        const std::string name = gpu_markers::pipeline_name(d.pipeline);
+        BT_WARN("capture", "dispatch %s (%u x %u x %u), recorded from the title's call at %p: waiting for the queue\n",
+                name.c_str(), d.x, d.y, d.z, d.call_site);
+        VkSemaphoreWaitInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        info.semaphoreCount = 1;
+        info.pSemaphores = &progress_;
+        info.pValues = &submitted_;
+        const VkResult waited = context_.vk.vkWaitSemaphores(context_.device(), &info, 30'000'000'000ull);
+        std::array<std::uint32_t, 35> data{};
+        std::copy(d.user_data.begin(), d.user_data.end(), data.begin());
+        data[32] = d.x;
+        data[33] = d.y;
+        data[34] = d.z;
+        if (gpu_markers::dump_inputs) {
+            gpu_markers::dump_folder = "dispatch-capture";
+            gpu_markers::dump_inputs(data, d.pipeline);
+        }
+        char reason[256];
+        std::snprintf(reason, sizeof(reason), "dispatch %s captured before it ran (queue wait %d); title call site %p",
+                      name.c_str(), int(waited), d.call_site);
+        run_report::write_package("dispatch-capture", reason);
+        serve_capture();
+        BT_ERROR("capture", "%s; ending the run (BOOTYTRAP_CAPTURE_DISPATCH)\n", reason);
+        std::fflush(stdout);
+        std::fflush(stderr);
+#ifdef _WIN32
+        TerminateProcess(GetCurrentProcess(), 0x53544F50);
+#endif
+        std::abort();
     }
 
     void unheld(const Deferred& op) {
