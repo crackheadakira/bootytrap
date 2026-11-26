@@ -4789,15 +4789,116 @@ bool title_range_mapped(std::uint64_t va, std::uint64_t size, Holes* holes = nul
     return true;
 }
 
-// Guards the texture's bytes and fills it once they are all mapped; false while they are not.
-bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr) {
+// New title textures are filled on workers instead of the creating thread, the game's render thread (sp124: about 10 s
+// of a loading screen detiling there). Each submission first waits for the fills queued so far, helping with the
+// queued ones. BOOTYTRAP_SYNC_TEXTURE_FILL=1 fills in line as before.
+class TitleFillPool {
+public:
+    static TitleFillPool& get() {
+        static TitleFillPool* pool = new TitleFillPool;
+        return *pool;
+    }
+
+    static bool enabled() {
+        static const bool on = [] {
+            const char* v = std::getenv("BOOTYTRAP_SYNC_TEXTURE_FILL");
+            return !(v && *v == '1');
+        }();
+        return on;
+    }
+
+    // Holds a reference until the fill is done: the title may release the texture meanwhile.
+    void queue(const TitleTexture& t) {
+        t.resource->AddRef();
+        {
+            std::lock_guard lock(mutex_);
+            jobs_.push_back(t);
+            ++pending_;
+        }
+        bootytrap::stats::named("title_fill.async").fetch_add(1, std::memory_order_relaxed);
+        wake_.notify_one();
+    }
+
+    void drain() {
+        if (pending_.load(std::memory_order_acquire) == 0) return;
+        BT_SECTION("title texture fill wait");
+        for (;;) {
+            TitleTexture t;
+            {
+                std::unique_lock lock(mutex_);
+                if (jobs_.empty()) {
+                    done_.wait(lock, [&] { return pending_.load(std::memory_order_acquire) == 0 || !jobs_.empty(); });
+                    if (jobs_.empty()) return;
+                }
+                t = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            run(t);
+        }
+    }
+
+private:
+    TitleFillPool() {
+        for (int i = 0; i < kWorkers; ++i) std::thread([this] { work(); }).detach();
+    }
+
+    void work() {
+        for (;;) {
+            TitleTexture t;
+            {
+                std::unique_lock lock(mutex_);
+                wake_.wait(lock, [&] { return !jobs_.empty(); });
+                t = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            run(t);
+        }
+    }
+
+    // The title can unmap the bytes before a worker gets to them: such a texture is not filled, as it is dead.
+    // Slot 31 may have remapped a GPU-view texture's pages since: they are looked up again (the refresh after the
+    // drain sees the epoch change too, and fills it again).
+    void run(TitleTexture& t) {
+        bool live = true;
+        if (t.gpu_pages.empty()) {
+            live = title_range_mapped(t.va, t.size);
+        } else if (const std::uint64_t epoch = g_gpu_view_epoch.load(std::memory_order_acquire); epoch != t.gpu_epoch) {
+            t.gpu_epoch = epoch;
+            live = gpu_view_backings(t.va, t.size, t.gpu_pages);
+        }
+        if (live) upload_title_texture(t);
+        else bootytrap::stats::named("title_fill.unmapped").fetch_add(1, std::memory_order_relaxed);
+        ID3D12Resource* resource = t.resource;
+        {
+            std::lock_guard lock(mutex_);
+            --pending_;
+        }
+        done_.notify_all();
+        resource->Release();
+    }
+
+    static constexpr int kWorkers = 4;
+    std::mutex mutex_;
+    std::condition_variable wake_, done_;
+    std::deque<TitleTexture> jobs_;
+    std::atomic<std::uint64_t> pending_{0};
+};
+
+// Guards the texture's bytes and fills it once they are all mapped; false while they are not. `async`: a texture in
+// CPU-mapped memory is filled by TitleFillPool.
+bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr, bool async = false) {
     namespace wt = bootytrap::write_tracker;
     if (t.ready) return true;
     if (!title_range_mapped(t.va, t.size, holes)) {
         if (!gpu_view_backings(t.va, t.size, t.gpu_pages)) return false;
         t.gpu_epoch = g_gpu_view_epoch.load(std::memory_order_acquire);
         t.ready = true;
-        upload_title_texture(t);
+        if (async && !t.sparse && TitleFillPool::enabled()) {
+            TitleFillPool::get().queue(t);
+            ++t.uploads;
+        } else {
+            upload_title_texture(t);
+        }
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
             BT_INFO("d3d12_xs", "title texture at 0x%llx (%llux%u format %u) filled from slot 31's GPU "
@@ -4809,7 +4910,12 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr) {
     t.written = std::make_shared<wt::Cursor>(wt::cursor(wt::track(t.va, t.size)));
     title_texture_written(t);  // guarded before the first fill, so a write during it is seen
     t.ready = true;
-    upload_title_texture(t);
+    if (async && !t.sparse && TitleFillPool::enabled()) {
+        TitleFillPool::get().queue(t);
+        ++t.uploads;
+    } else {
+        upload_title_texture(t);
+    }
     if (t.made_ms && GetTickCount64() - t.made_ms > 1000) {  // DEBUG, uncommitted: a texture that had to wait
         static std::atomic<int> said{0};
         if (said.fetch_add(1) < 40)
@@ -4852,7 +4958,7 @@ TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D1
         }
     }
     t.made_ms = GetTickCount64();
-    make_title_texture_ready(t);
+    make_title_texture_ready(t, nullptr, true);
     return t;
 }
 
@@ -5020,6 +5126,8 @@ void upload_title_texture(const TitleTexture& t) {
 
 // Called before every ExecuteCommandLists: textures whose bytes the title wrote are filled again.
 void refresh_title_textures() {
+    // Outside the registry lock: a worker's last Release of a texture destroys it, and its watch takes the lock.
+    TitleFillPool::get().drain();
     BT_SECTION("title textures refresh");
     std::lock_guard lock(g_title_textures_mutex);
     // Textures still waiting for their pages are looked at every 250 ms, not at every submit.
