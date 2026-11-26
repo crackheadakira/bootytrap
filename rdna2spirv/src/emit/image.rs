@@ -79,9 +79,11 @@ struct Img {
     dmask: u8,
     view: View,
     cube: bool,
+    a16: bool,
+    d16: bool,
 }
 
-fn decode(inst: &Inst) -> R<Img> {
+fn decode(inst: &Inst) -> Result<Img, &'static str> {
     let Fields::Image {
         data,
         addr,
@@ -97,19 +99,19 @@ fn decode(inst: &Inst) -> R<Img> {
         ..
     } = inst.fields.clone()
     else {
-        return Err(());
+        return Err("fields");
     };
-    if a16 || d16 || tfe || lwe || cache.glc {
-        return Err(());
+    if tfe || lwe || cache.glc {
+        return Err(if cache.glc { "glc" } else { "tfe" });
     }
     let Operand::Vector { reg: data, .. } = data else {
-        return Err(());
+        return Err("data");
     };
     let mut regs = Vec::new();
     for a in &addr {
         match *a {
             Operand::Vector { reg, dwords } => regs.extend((0..dwords).map(|k| Reg::V(reg + k))),
-            _ => return Err(()),
+            _ => return Err("address"),
         }
     }
     // MIMG DIM: 0 1D, 1 2D, 2 3D, 3 cube, 4 1D array, 5 2D array; cubes are bound as 6-layer 2D arrays
@@ -119,7 +121,7 @@ fn decode(inst: &Inst) -> R<Img> {
         2 => (View::D3, false),
         3 => (View::D2Array, true),
         5 => (View::D2Array, false),
-        _ => return Err(()),
+        _ => return Err("dim"),
     };
     Ok(Img {
         data,
@@ -129,6 +131,8 @@ fn decode(inst: &Inst) -> R<Img> {
         dmask,
         view,
         cube,
+        a16,
+        d16,
     })
 }
 
@@ -502,23 +506,43 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
     Some(r)
 }
 
+// The address words, or under a16 their 16-bit halves, low first: integer coordinates (and a mip level)
+fn int_address(l: &mut Lower, img: &Img) -> Vec<Id> {
+    let words: Vec<Id> = img.addr.iter().map(|&r| l.get(r)).collect();
+    if !img.a16 {
+        return words;
+    }
+    let (m, k16) = (l.u(0xFFFF), l.u(16));
+    words
+        .iter()
+        .flat_map(|&w| {
+            let lo = l.uop(Op::BitwiseAnd, &[w, m]);
+            let hi = l.uop(Op::ShiftRightLogical, &[w, k16]);
+            [lo, hi]
+        })
+        .collect()
+}
+
 fn load(l: &mut Lower, inst: &Inst, mip: bool, guard: Option<Bool>) -> R {
-    let img = decode(inst)?;
+    let img = decode(inst).map_err(|why| {
+        l.unsupported.insert(format!("{}:{why}", inst.name()));
+    })?;
+    if img.d16 {
+        l.unsupported.insert(format!("{}:d16", inst.name()));
+        return Err(());
+    }
     let n = img.view.coords();
-    if img.addr.len() < n + usize::from(mip) {
+    let address = int_address(l, &img);
+    if address.len() < n + usize::from(mip) {
         return Err(());
     }
     let sint = l.sint();
-    let coords: Vec<Id> = img.addr[..n]
+    let coords: Vec<Id> = address[..n]
         .iter()
-        .map(|&r| {
-            let x = l.get(r);
-            l.op(Op::Bitcast, sint, &[x])
-        })
+        .map(|&x| l.op(Op::Bitcast, sint, &[x]))
         .collect();
     let lod = if mip {
-        let x = l.get(img.addr[n]);
-        l.op(Op::Bitcast, sint, &[x])
+        l.op(Op::Bitcast, sint, &[address[n]])
     } else {
         let z = l.u(0);
         l.op(Op::Bitcast, sint, &[z])
@@ -546,38 +570,67 @@ fn load(l: &mut Lower, inst: &Inst, mip: bool, guard: Option<Bool>) -> R {
 // tools/rdna2spirv.py image_store: the view class FORMAT picks, the dmask components from consecutive VGPRs and the
 // rest 0, inside the guard
 fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
-    let img = decode(inst)?;
+    let img = decode(inst).map_err(|why| {
+        l.unsupported.insert(format!("{}:{why}", inst.name()));
+    })?;
     let n = img.view.coords();
-    if img.addr.len() < n {
+    let address = int_address(l, &img);
+    if address.len() < n {
         return Err(());
     }
     let sint = l.sint();
-    let coords: Vec<Id> = img.addr[..n]
+    let coords: Vec<Id> = address[..n]
         .iter()
-        .map(|&r| {
-            let x = l.get(r);
-            l.op(Op::Bitcast, sint, &[x])
-        })
+        .map(|&x| l.op(Op::Bitcast, sint, &[x]))
         .collect();
     let iv = l.vec_of(sint, &coords);
-    let mut vals = Vec::new();
-    let mut r = img.data;
-    for c in 0..4 {
-        vals.push(if img.dmask >> c & 1 != 0 {
-            r += 1;
-            l.get(Reg::V(r - 1))
-        } else {
-            l.u(0)
-        });
-    }
-    let v4u = l.vec_of(l.t.uint, &vals);
-    let v4f = {
-        let t = l.m.vector(l.t.float, 4);
-        l.op(Op::Bitcast, t, &[v4u])
-    };
-    let v4s = {
-        let t = l.m.vector(sint, 4);
-        l.op(Op::Bitcast, t, &[v4u])
+    let v4f_t = l.m.vector(l.t.float, 4);
+    let v4s_t = l.m.vector(sint, 4);
+    let (v4u, v4f, v4s) = if img.d16 {
+        // The enabled components in consecutive 16-bit halves, low first: f16 widened for the float view,
+        // zero-extended for uint, sign-extended for sint
+        let (mut fv, mut uv, mut sv) = (Vec::new(), Vec::new(), Vec::new());
+        let mut pos = 0u8;
+        for c in 0..4 {
+            if img.dmask >> c & 1 != 0 {
+                let r = l.get(Reg::V(img.data + pos / 2));
+                let (off, k16) = (l.u(16 * u32::from(pos % 2)), l.u(16));
+                let u = l.uop(Op::BitFieldUExtract, &[r, off, k16]);
+                let si = l.uop(Op::BitFieldSExtract, &[r, off, k16]);
+                let v2 = l.m.vector(l.t.float, 2);
+                let pair = l.ext(v2, crate::spirv::enums::Glsl::UnpackHalf2x16, &[u]);
+                let f = l.m.value(Op::CompositeExtract, l.t.float, &[pair, 0]);
+                fv.push(f);
+                uv.push(u);
+                sv.push(si);
+                pos += 1;
+            } else {
+                fv.push(l.fk(0.0));
+                let z = l.u(0);
+                uv.push(z);
+                sv.push(z);
+            }
+        }
+        let v4u = l.vec_of(l.t.uint, &uv);
+        let v4f = l.op(Op::CompositeConstruct, v4f_t, &fv);
+        let s4 = l.vec_of(l.t.uint, &sv);
+        let v4s = l.op(Op::Bitcast, v4s_t, &[s4]);
+        (v4u, v4f, v4s)
+    } else {
+        let mut vals = Vec::new();
+        let mut r = img.data;
+        for c in 0..4 {
+            vals.push(if img.dmask >> c & 1 != 0 {
+                r += 1;
+                l.get(Reg::V(r - 1))
+            } else {
+                l.u(0)
+            });
+        }
+        let v4u = l.vec_of(l.t.uint, &vals);
+        let v4f = l.op(Op::Bitcast, v4f_t, &[v4u]);
+        let v4s = l.op(Op::Bitcast, v4s_t, &[v4u]);
+        (v4u, v4f, v4s)
     };
     let index = l.desc_index(&img.rsrc, 8)?;
     let word1 = l.word(&img.rsrc, 1)?;
@@ -624,20 +677,40 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
 // Compute programs have no derivatives: implicit forms sample LOD 0, or the bias (tools/rdna2spirv.py image_op).
 // 2D explicit-LOD samples and 2D gathers pick the view class from FORMAT; the rest read the float view
 fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
-    let img = decode(inst)?;
+    let img = decode(inst).map_err(|why| {
+        l.unsupported.insert(format!("{}:{why}", inst.name()));
+    })?;
     let kind = name
         .trim_start_matches("image_sample")
         .trim_start_matches("image_gather4");
     let gather = name.starts_with("image_gather4");
+    if img.d16 {
+        l.unsupported.insert(format!("{}:d16", inst.name()));
+        return Err(());
+    }
     let n = img.view.coords();
-    let mut f: Vec<Id> = img
-        .addr
-        .iter()
-        .map(|&r| {
-            let x = l.get(r);
-            l.tof(x)
-        })
-        .collect();
+    let words: Vec<Id> = img.addr.iter().map(|&r| l.get(r)).collect();
+    let mut f: Vec<Id> = if img.a16 {
+        // tools/rdna2spirv.py: a z-compare keeps its whole dword, a bias is the low half of its own, the
+        // coordinates and LOD come in f16 pairs, low half first
+        let whole = usize::from(kind == "_b") + usize::from(kind.starts_with("_c"));
+        let v2 = l.m.vector(l.t.float, 2);
+        let mut out = Vec::new();
+        for (i, &w) in words.iter().enumerate() {
+            let bias = kind == "_b" && i == 0;
+            if i < whole && !bias {
+                out.push(l.tof(w));
+                continue;
+            }
+            let pair = l.ext(v2, crate::spirv::enums::Glsl::UnpackHalf2x16, &[w]);
+            for k in if i < whole { 0..1 } else { 0..2 } {
+                out.push(l.m.value(Op::CompositeExtract, l.t.float, &[pair, k]));
+            }
+        }
+        out
+    } else {
+        words.iter().map(|&w| l.tof(w)).collect()
+    };
     // Address order: bias, z-compare, coordinates, LOD
     let bias = if kind == "_b" {
         Some(f.remove(0))
