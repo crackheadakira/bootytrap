@@ -1,5 +1,6 @@
 mod buffer;
 pub mod compute;
+mod image;
 mod insn;
 mod valu16;
 

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use super::enums::{
-    AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel, MemoryModel, Op,
-    StorageClass,
+    AddressingModel, Capability, Decoration, Dim, ExecutionMode, ExecutionModel, ImageFormat,
+    MemoryModel, Op, StorageClass,
 };
 
 pub type Id = u32;
@@ -18,6 +18,9 @@ enum Key {
     Function(Id),
     Array(Id, Id),
     RuntimeArray(Id),
+    Image(Id, u32, u32, u32, u32),
+    Sampler,
+    SampledImage(Id),
     Constant(Id, u32),
     Constant64(Id, u64),
     True,
@@ -205,6 +208,67 @@ impl Module {
             &[element, length],
             false,
         )
+    }
+
+    /// OpTypeImage: sampled type, Dim, arrayed, sampled (1 sampled, 2 storage), format; never depth or multisampled
+    pub fn image_type(
+        &mut self,
+        sampled_ty: Id,
+        dim: Dim,
+        arrayed: bool,
+        sampled: u32,
+        format: ImageFormat,
+    ) -> Id {
+        let key = Key::Image(
+            sampled_ty,
+            dim.word(),
+            u32::from(arrayed),
+            sampled,
+            format.word(),
+        );
+        self.intern(
+            key,
+            Op::TypeImage,
+            &[
+                sampled_ty,
+                dim.word(),
+                0,
+                u32::from(arrayed),
+                0,
+                sampled,
+                format.word(),
+            ],
+            false,
+        )
+    }
+
+    pub fn sampler_type(&mut self) -> Id {
+        self.intern(Key::Sampler, Op::TypeSampler, &[], false)
+    }
+
+    pub fn sampled_image_type(&mut self, image: Id) -> Id {
+        self.intern(
+            Key::SampledImage(image),
+            Op::TypeSampledImage,
+            &[image],
+            false,
+        )
+    }
+
+    /// A runtime array of descriptors: no stride
+    pub fn descriptor_array(&mut self, element: Id) -> Id {
+        let id = self.id();
+        words(&mut self.globals, Op::TypeRuntimeArray, &[id, element]);
+        id
+    }
+
+    /// A function type with parameters, not shared
+    pub fn function_type_params(&mut self, ret: Id, params: &[Id]) -> Id {
+        let id = self.id();
+        let mut ops = vec![id, ret];
+        ops.extend_from_slice(params);
+        words(&mut self.globals, Op::TypeFunction, &ops);
+        id
     }
 
     /// A runtime array with its ArrayStride decoration

@@ -55,6 +55,17 @@ pub struct Lower<'a> {
 
     /// Per-lane compare or carry bits the current instruction produced, by the value it writes
     pub lane_defs: Vec<(Value, Id)>,
+
+    /// Globals beyond the fixed inputs, for the entry point's interface
+    pub(super) interface: Vec<Id>,
+    caps: HashSet<Capability>,
+    pub(super) images: HashMap<super::image::Binding, Id>,
+    pub(super) samplers: Option<Id>,
+    pub(super) desc_map: Option<Id>,
+    pub(super) desc_fn: Option<Id>,
+
+    /// Descriptor lookups made in this block, by their key words
+    pub(super) desc_cache: HashMap<[Id; 8], Id>,
     pub unsupported: BTreeSet<String>,
 }
 
@@ -147,6 +158,13 @@ pub fn compute_module(
         bool_cache: HashMap::new(),
         lane: None,
         lane_defs: Vec::new(),
+        interface: Vec::new(),
+        caps: HashSet::new(),
+        images: HashMap::new(),
+        samplers: None,
+        desc_map: None,
+        desc_fn: None,
+        desc_cache: HashMap::new(),
         unsupported: BTreeSet::new(),
     };
     let main = l.m.id();
@@ -192,7 +210,11 @@ pub fn compute_module(
     l.m.emit(Op::Branch, &[first]);
     l.m.code.extend(body);
     l.m.emit(Op::FunctionEnd, &[]);
-    let interface = [l.push, l.wg_id, l.local_id, l.lane_id];
+    if let Some(f) = l.desc_fn {
+        l.desc_lookup_function(f);
+    }
+    let mut interface = vec![l.push, l.wg_id, l.local_id, l.lane_id];
+    interface.extend(l.interface.iter().copied());
     l.m.entry_point(ExecutionModel::GLCompute, main, "main", &interface);
     l.m.execution_mode(main, ExecutionMode::LocalSize, &l.cs.size);
     l.m.execution_mode(main, ExecutionMode::SignedZeroInfNanPreserve, &[32]);
@@ -219,6 +241,13 @@ impl Lower<'_> {
         self.atom_cache.clear();
         self.bool_cache.clear();
         self.lane = None;
+        self.desc_cache.clear();
+    }
+
+    pub fn need(&mut self, cap: Capability) {
+        if self.caps.insert(cap) {
+            self.m.capability(cap);
+        }
     }
 
     pub fn u(&mut self, k: u32) -> Id {
