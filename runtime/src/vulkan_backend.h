@@ -13,6 +13,7 @@
 #include "buffer_va_index.h"
 #include "occlusion_sum_spirv.h"
 #include "queue_holds.h"
+#include "run_report.h"
 #include "retire_tickets.h"
 #include "statistics_sum_spirv.h"
 #include "vulkan13_features.h"
@@ -83,7 +84,7 @@ struct VulkanDeviceFunctions {
     X(vkCmdResolveImage) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) X(vkCreateSampler) X(vkDestroySampler)        \
     X(vkCmdBeginConditionalRenderingEXT) X(vkCmdEndConditionalRenderingEXT) X(vkCreateQueryPool)               \
     X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdWriteTimestamp)    \
-    X(vkCmdCopyQueryPoolResults) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDrawIndirectCount)    \
+    X(vkCmdCopyQueryPoolResults) X(vkGetQueryPoolResults) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDrawIndirectCount)    \
     X(vkCmdDrawIndexedIndirectCount) X(vkCmdDispatchIndirect) X(vkGetBufferDeviceAddress)                      \
     X(vkGetAccelerationStructureBuildSizesKHR) X(vkCreateAccelerationStructureKHR)                             \
     X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureDeviceAddressKHR)                         \
@@ -1881,10 +1882,12 @@ public:
         VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
         ok_ = ok_ && vk.vkCreateSemaphore(context.device(), &info, nullptr, &progress_) == VK_SUCCESS;
         context_.holds().attach(this);
+        report_token_ = run_report::add("queue", [this](std::FILE* f) { report(f); });
     }
 
     ~VulkanQueue() {
         auto& vk = context_.vk;
+        run_report::remove(report_token_);
         context_.holds().detach(this);  // no thread releases into this queue from here on
         report_held_at_teardown();
         context_.holds().pump_ready();  // presents queued behind what was just dropped can run
@@ -1915,6 +1918,7 @@ public:
         for (auto& slot : buffers_) {
             destroy_khr_stages(slot.khr_instances);
             free_events_.insert(free_events_.end(), slot.events.begin(), slot.events.end());
+            if (slot.timing) vk.vkDestroyQueryPool(context_.device(), slot.timing, nullptr);
         }
         for (VkEvent event : free_events_) vk.vkDestroyEvent(context_.device(), event, nullptr);
     }
@@ -2026,7 +2030,14 @@ public:
         {
             std::lock_guard state(state_mutex_);
             if (!must_hold()) {
-                result = execute_now(lists);
+                std::optional<Deferred> rest;
+                result = execute_split(lists, rest, false);
+                if (rest) {
+                    if (pin) rest->pins.push_back(pin());
+                    hold(std::move(*rest));
+                    held = true;
+                }
+                report_labels();
             } else if (context_.is_device_lost()) {
                 result = unsupported_because("the device is lost");
             } else {
@@ -2234,6 +2245,7 @@ private:
     }
 
     ReplayResult execute_now(std::span<const CommandList* const> lists) {
+        BT_SECTION("queue.execute_now (replay, record, submit)");
         if (context_.is_device_lost()) return unsupported_because("the device is lost");
         if (!wait_for_room()) return BOOTYTRAP_UNSUPPORTED();
         if (kind_ != QueueKind::direct)
@@ -2489,6 +2501,20 @@ private:
             discard();
             return BOOTYTRAP_UNSUPPORTED();
         }
+        slot->timed = false;
+        if (gpu_time_on() && context_.timestamp_period() > 0) {
+            if (!slot->timing) {
+                VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount = 2;
+                if (context_.vk.vkCreateQueryPool(context_.device(), &info, nullptr, &slot->timing) != VK_SUCCESS)
+                    slot->timing = VK_NULL_HANDLE;
+            }
+            if (slot->timing) {
+                context_.vk.vkCmdResetQueryPool(command_buffer, slot->timing, 0, 2);
+                context_.vk.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot->timing, 0);
+            }
+        }
         if (!tracker_lock.owns_lock()) tracker_lock.lock();
         if (!transfer_only && context_.bindless_prepare_ && !context_.bindless_prepare_(command_buffer)) {
             const bool ended = context_.vk.vkEndCommandBuffer(command_buffer) == VK_SUCCESS;
@@ -2600,6 +2626,10 @@ private:
                                                  0, 1, &host, 0, nullptr, 0, nullptr);
             }
         }
+        if (slot->timing && gpu_time_on() && context_.timestamp_period() > 0) {
+            context_.vk.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot->timing, 1);
+            slot->timed = true;
+        }
         const bool ended = context_.vk.vkEndCommandBuffer(command_buffer) == VK_SUCCESS;
         resource_lock.unlock();  // release resource_mutex_ before vkQueueSubmit while keeping tracker_lock held
         const bool wait_previous = ordered_timestamps && submitted_;
@@ -2696,7 +2726,125 @@ private:
         // signatures of the lists (the application may release them right after the call).
         std::vector<std::shared_ptr<void>> pins;
         std::vector<std::shared_ptr<void>> wait_pins;  // the fences of `waits`
+        // A batch cut at a label wait not met when it was reached (execute_split): it runs once the label holds,
+        // or at the deadline, with the wait skipped and a warning (a wait must never stall the queue for good)
+        std::optional<LabelWait> label_wait;
+        std::chrono::steady_clock::time_point held_at{}, deadline{};
+        bool force_first_wait = false;  // released at the deadline: its first label wait is not checked again
+        std::chrono::steady_clock::time_point overdue_logged{};  // DEBUG
     };
+
+    // Label waits (the console list's Wait32/64BitValueX), per queue, logged every 5 s when one was not met
+    struct LabelStats {
+        std::uint64_t met = 0, splits = 0, released = 0, deadline = 0;
+        double hold_ms = 0, max_hold_ms = 0;
+        std::chrono::steady_clock::time_point last_report{};
+    };
+    LabelStats label_stats_;  // under state_mutex_
+
+    static constexpr std::chrono::milliseconds kLabelDeadline{1000};
+
+    // State reporter (run_report.h): what this queue holds and why. The state lock is only tried, for 200 ms: on a
+    // freeze its holder may be the stuck thread, which is then said instead
+    void report(std::FILE* f) {
+        std::unique_lock state(state_mutex_, std::defer_lock);
+        for (int i = 0; i < 20 && !state.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::fprintf(f, "queue %p: device lost %d, completed ticket %llu%s\n", static_cast<void*>(this),
+                     int(context_.is_device_lost()), (unsigned long long)completed(),
+                     state.owns_lock() ? "" : "; its state lock is held by another thread for over 200 ms");
+        if (!state.owns_lock()) return;
+        std::fprintf(f, "  submitted ticket %llu, %zu held operation(s), %zu pending wait(s) for the next call\n",
+                     (unsigned long long)submitted_, held_.size(), waits_.size());
+        const auto now = std::chrono::steady_clock::now();
+        std::size_t i = 0;
+        for (const Deferred& op : held_) {
+            if (i++ >= 32) {
+                std::fprintf(f, "  ... %zu more\n", held_.size() - 32);
+                break;
+            }
+            static const char* const kinds[] = {"batch", "signal", "marker"};
+            std::fprintf(f, "  held %zu: %s, seq %llu, %zu list(s), held %lld ms", i - 1,
+                         kinds[static_cast<int>(op.kind)], (unsigned long long)op.seq, op.lists.size(),
+                         op.held_at.time_since_epoch().count()
+                             ? (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - op.held_at).count()
+                             : -1ll);
+            if (op.kind == Deferred::Kind::signal)
+                std::fprintf(f, ", signals %p to %llu", static_cast<void*>(op.fence), (unsigned long long)op.value);
+            std::fprintf(f, "\n");
+            if (op.label_wait) {
+                const LabelWait& w = *op.label_wait;
+                std::fprintf(f, "    label wait 0x%llx (%u bytes) func %u reference 0x%llx: value now 0x%llx, %s; %s\n",
+                             (unsigned long long)w.address, w.bytes, w.comparison, (unsigned long long)w.reference,
+                             (unsigned long long)label_value(w), label_met(w) ? "MET" : "not met",
+                             now >= op.deadline ? "past its deadline" : "before its deadline");
+                std::fprintf(f, "    %s\n", label_trace_describe(w.address).c_str());
+            }
+            for (std::size_t k = 0; k < op.waits.size(); ++k)
+                std::fprintf(f, "    fence wait %p >= %llu: highest submitted Signal %llu%s\n",
+                             static_cast<void*>(op.waits[k]), (unsigned long long)op.wait_values[k],
+                             (unsigned long long)context_.holds().signaled_value(op.waits[k]),
+                             context_.holds().pending(op.waits[k], op.wait_values[k]) ? " (PENDING)" : "");
+        }
+    }
+
+    void report_labels() {
+        LabelStats& st = label_stats_;
+        const auto now = std::chrono::steady_clock::now();
+        if (!st.splits || now - st.last_report < std::chrono::seconds(5)) return;
+        BT_INFO("d3d12", "queue %p label waits: %llu met when reached, %llu held (%llu released, %llu at the %lld ms "
+                "deadline), held %.1f ms in all, %.2f ms at most\n", static_cast<void*>(this),
+                (unsigned long long)st.met, (unsigned long long)st.splits, (unsigned long long)st.released,
+                (unsigned long long)st.deadline, (long long)kLabelDeadline.count(), st.hold_ms, st.max_hold_ms);
+        st = {};
+        st.last_report = now;
+    }
+
+    // Executes `lists` up to their first label wait that does not hold yet, and returns the rest of the batch from
+    // that wait on (its lists copied) in `rest`, to be held until the label holds. Met waits cost a memory read.
+    // With `force_first`, the first wait is skipped unchecked (a release at the deadline). Called with state_mutex_.
+    ReplayResult execute_split(std::span<const CommandList* const> lists, std::optional<Deferred>& rest,
+                               bool force_first) {
+        for (std::size_t li = 0; li < lists.size(); ++li) {
+            const auto commands = lists[li]->commands();
+            for (std::size_t ci = 0; ci < commands.size(); ++ci) {
+                const auto* wait = std::get_if<LabelWait>(&commands[ci]);
+                if (!wait) continue;
+                if (force_first) {
+                    force_first = false;
+                    continue;
+                }
+                if (label_met(*wait)) {
+                    ++label_stats_.met;
+                    static auto& met = stats::named("label_waits.met_when_reached");
+                    met.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                CommandList prefix, tail;
+                lists[li]->split(ci, prefix, tail);
+                std::vector<const CommandList*> now(lists.begin(), lists.begin() + std::ptrdiff_t(li));
+                if (!prefix.commands().empty()) now.push_back(&prefix);
+                const ReplayResult result = now.empty() ? ReplayResult::success : execute_now(now);
+                Deferred op;
+                op.kind = Deferred::Kind::batch;
+                op.lists.push_back(std::move(tail));
+                for (std::size_t lj = li + 1; lj < lists.size(); ++lj) op.lists.push_back(*lists[lj]);
+                op.label_wait = *wait;
+                op.held_at = std::chrono::steady_clock::now();
+                op.deadline = op.held_at + kLabelDeadline;
+                ++label_stats_.splits;
+                static auto& held = stats::named("label_waits.held");
+                held.fetch_add(1, std::memory_order_relaxed);
+                rest = std::move(op);
+                return result;
+            }
+        }
+        return execute_now(lists);
+    }
+
+    void unheld(const Deferred& op) {
+        context_.holds().held_changed(-1);
+        if (op.label_wait) context_.holds().label_holds_changed(-1);
+    }
 
     bool waits_pending(const std::vector<VkSemaphore>& semaphores, const std::vector<std::uint64_t>& values) const {
         for (std::size_t i = 0; i < semaphores.size(); ++i)
@@ -2739,8 +2887,15 @@ private:
     }
 
     // Appends `op`, which takes the pending waits with it (a marker has none). Called with state_mutex_ held.
-    void hold(Deferred&& op) {
-        op.seq = context_.holds().next_seq();
+    void hold(Deferred&& op, bool front = false) {
+        if (!op.seq || !front) op.seq = context_.holds().next_seq();
+        if (!op.held_at.time_since_epoch().count()) op.held_at = std::chrono::steady_clock::now();
+        if (op.label_wait) context_.holds().label_holds_changed(1);
+        if (front) {  // the rest of a released batch: ahead of what was held behind it, with the waits left to it
+            held_.push_front(std::move(op));
+            context_.holds().held_changed(1);
+            return;
+        }
         if (op.kind != Deferred::Kind::marker) {
             op.waits = std::move(waits_);
             op.wait_values = std::move(wait_values_);
@@ -2756,7 +2911,8 @@ private:
     // Runs one held operation as the call would have, with its own waits and none of the ones queued since.
     // A submission that fails leaves its waits for the next one, as when the call is not held (a transient
     // vkQueueSubmit failure is retried by the application's next call), ahead of the waits asked for since.
-    void run(Deferred& op) {
+    std::optional<Deferred> run(Deferred& op) {
+        std::optional<Deferred> rest;
         auto later_waits = std::move(waits_);
         auto later_values = std::move(wait_values_);
         auto later_pins = std::move(wait_pins_);
@@ -2769,7 +2925,17 @@ private:
             for (const CommandList& list : op.lists) lists.push_back(&list);
             // The pipeline states and root signatures of the lists are in op.pins (see execute()): they live until
             // the batch has been recorded and then, with the fences, until its submission has completed (below).
-            const ReplayResult result = execute_now(lists);
+            const ReplayResult result = execute_split(lists, rest, op.force_first_wait);
+            if (rest) {
+                rest->seq = op.seq;
+                rest->pins = op.pins;  // copies: the part run now keeps its own until its submission completes
+                rest->waits = std::move(waits_);  // the waits not consumed by a submission go on with the rest
+                rest->wait_values = std::move(wait_values_);
+                rest->wait_pins = std::move(wait_pins_);
+                waits_.clear();
+                wait_values_.clear();
+                wait_pins_.clear();
+            }
             if (result != ReplayResult::success) {
                 int none = static_cast<int>(ReplayResult::success);
                 held_failure_.compare_exchange_strong(none, static_cast<int>(result));
@@ -2791,9 +2957,13 @@ private:
         waits_.insert(waits_.end(), later_waits.begin(), later_waits.end());
         wait_values_.insert(wait_values_.end(), later_values.begin(), later_values.end());
         for (auto& pin : later_pins) wait_pins_.push_back(std::move(pin));
+        return rest;
     }
 
-    bool ready(const Deferred& op) const { return !waits_pending(op.waits, op.wait_values); }
+    bool ready(const Deferred& op) const {
+        if (waits_pending(op.waits, op.wait_values)) return false;
+        return !op.label_wait || label_met(*op.label_wait) || std::chrono::steady_clock::now() >= op.deadline;
+    }
 
     // Holder: called by the thread whose Signal made a held operation ready (never with a queue lock held).
     bool release_ready() override {
@@ -2801,13 +2971,53 @@ private:
         bool released = false;
         {
             std::lock_guard state(state_mutex_);
+            if (!held_.empty() && held_.front().label_wait && !context_.is_device_lost() && !ready(held_.front()) &&
+                std::chrono::steady_clock::now() >= held_.front().deadline + std::chrono::seconds(1)) {
+                // DEBUG: past its deadline and still not ready, so a fence wait it carries has no Signal yet
+                Deferred& front = held_.front();
+                const auto now = std::chrono::steady_clock::now();
+                if (now - front.overdue_logged >= std::chrono::seconds(2)) {
+                    front.overdue_logged = now;
+                    std::size_t pending = 0;
+                    for (std::size_t i = 0; i < front.waits.size(); ++i)
+                        pending += context_.holds().pending(front.waits[i], front.wait_values[i]);
+                    BT_WARN("d3d12", "queue %p: held label wait on 0x%llx is %lld ms past its deadline and still "
+                            "held: %zu of its %zu fence waits have no Signal; %zu operations held behind it\n",
+                            static_cast<void*>(this), (unsigned long long)front.label_wait->address,
+                            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - front.deadline).count(),
+                            pending, front.waits.size(), held_.size() - 1);
+                }
+            }
             while (!held_.empty() && (context_.is_device_lost() || ready(held_.front()))) {
                 Deferred op = std::move(held_.front());
                 held_.pop_front();
-                context_.holds().held_changed(-1);
-                if (!context_.is_device_lost()) run(op);
+                unheld(op);
+                if (op.label_wait) {
+                    const double ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - op.held_at).count();
+                    label_stats_.hold_ms += ms;
+                    label_stats_.max_hold_ms = std::max(label_stats_.max_hold_ms, ms);
+                    ++label_stats_.released;
+                    if (!label_met(*op.label_wait)) {
+                        op.force_first_wait = true;
+                        static auto& deadline = stats::named("label_waits.released_at_deadline");
+                        deadline.fetch_add(1, std::memory_order_relaxed);
+                        if (label_stats_.deadline++ < 16)
+                            BT_WARN("d3d12", "queue %p: label wait on 0x%llx (%u bytes, func %u, reference 0x%llx) "
+                                    "not met after %lld ms (value 0x%llx): released\n", static_cast<void*>(this),
+                                    (unsigned long long)op.label_wait->address, op.label_wait->bytes, op.label_wait->comparison,
+                                    (unsigned long long)op.label_wait->reference, (long long)kLabelDeadline.count(),
+                                    (unsigned long long)label_value(*op.label_wait));
+                        if (label_stats_.deadline <= 16)
+                            BT_WARN("d3d12", "  label 0x%llx: %s\n", (unsigned long long)op.label_wait->address,
+                                    label_trace_describe(op.label_wait->address).c_str());
+                    }
+                }
+                if (!context_.is_device_lost())
+                    if (std::optional<Deferred> rest = run(op)) hold(std::move(*rest), true);
                 released = true;
             }
+            report_labels();
             drain_pins(retired);
         }
         return released;
@@ -2826,9 +3036,9 @@ private:
                 }
                 BT_INFO("d3d12", "a fence was released while a queue still held work that names it; "
                                      "that work is dropped\n");
+                unheld(*it);
                 dropped.push_back(std::move(*it));
                 it = held_.erase(it);
-                context_.holds().held_changed(-1);
             }
         }
     }
@@ -2861,6 +3071,8 @@ private:
             for (const Deferred& op : held_)
                 if (op.kind == Deferred::Kind::signal) context_.cancel_fence_waits(op.fence);
             context_.holds().held_changed(-static_cast<std::int64_t>(held_.size()));
+            for (const Deferred& op : held_)
+                if (op.label_wait) context_.holds().label_holds_changed(-1);
             dropped.swap(held_);
         }
         // The pins (fences, pipeline states) are released here, outside the lock.
@@ -2875,7 +3087,34 @@ private:
         std::unique_ptr<IndirectDispatchCounter::Batch> counted_dispatch;
         std::unique_ptr<PredicateReducer::Batch> predicate; // retained until this slot completes
         std::vector<KhrInstanceStage> khr_instances;  // KHR ARRAY_OF_POINTERS staging, same lifetime
+        // BOOTYTRAP_GPU_TIME=1: timestamps at the start and end of this command buffer, read when it is recycled
+        VkQueryPool timing = VK_NULL_HANDLE;
+        bool timed = false;
     };
+
+    static bool gpu_time_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("BOOTYTRAP_GPU_TIME");
+            return v && v[0] == '1';
+        }();
+        return on;
+    }
+
+    // The GPU time of a finished command buffer, summed into the run summary (over all queues, so it can pass
+    // wall time when queues overlap)
+    void read_timing(CommandSlot& slot) {
+        if (!slot.timed) return;
+        slot.timed = false;
+        std::uint64_t t[2] = {};
+        if (!context_.vk.vkGetQueryPoolResults ||
+            context_.vk.vkGetQueryPoolResults(context_.device(), slot.timing, 0, 2, sizeof(t), t, sizeof(t[0]),
+                                              VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || t[1] < t[0])
+            return;
+        static auto& busy = stats::named("gpu.command_buffer_us");
+        static auto& count = stats::named("gpu.command_buffers");
+        busy.fetch_add(std::int64_t(double(t[1] - t[0]) * context_.timestamp_period() / 1000.0), std::memory_order_relaxed);
+        count.fetch_add(1, std::memory_order_relaxed);
+    }
 
     struct PendingBindings {
         std::uint64_t ticket = 0;
@@ -3054,6 +3293,7 @@ private:
         CommandSlot* reuse = nullptr;
         for (auto& slot : buffers_) {
             if (slot.ticket > done) continue;
+            read_timing(slot);
             slot.segments.clear();
             recycle_khr_stages(slot.khr_instances);
             for (VkEvent event : slot.events)
@@ -3142,6 +3382,7 @@ private:
     }
 
     bool submit(VkCommandBuffer command_buffer, VkSemaphore fence, std::uint64_t value) {
+        BT_SECTION("queue.submit");
         if (context_.is_device_lost()) return false;
         const std::uint64_t ticket = submitted_ + 1;
         if (last_sparse_) {
@@ -3247,6 +3488,7 @@ private:
     // guards the members above that execute, signal, wait and marker touch.
     std::mutex state_mutex_;
     std::deque<Deferred> held_;
+    std::uint64_t report_token_ = 0;
     std::vector<std::shared_ptr<void>> wait_pins_;     // keep the fences of waits_ alive
     std::vector<std::shared_ptr<void>> retired_pins_;  // released by the caller once state_mutex_ is dropped
     struct TicketedPin {

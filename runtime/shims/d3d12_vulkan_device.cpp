@@ -1304,6 +1304,16 @@ struct DeviceState {
     std::unordered_set<std::uint64_t> overwritten_pages;
     std::unordered_map<std::uint32_t, std::uint64_t> slot_copy_hash;
     bool recopy_check = false;
+    // DEBUG: BOOTYTRAP_RECOPY_CHECK=1 hashes every window page copy, reading the slot back from VRAM through the BAR
+    // (uncached: sp118's submits took up to 6 s with it), to tell GPU writes a recopy overwrites. Was part of
+    // BOOTYTRAP_GPU_MARKERS, whose breadcrumbs are cheap enough to be on by default
+    static bool recopy_check_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("BOOTYTRAP_RECOPY_CHECK");
+            return v && v[0] == '1';
+        }();
+        return on;
+    }
     static std::uint64_t page_hash(const std::uint8_t* p) {
         std::uint64_t h = 0x9E3779B97F4A7C15ull;
         for (std::size_t i = 0; i < Window::kPage; i += 8) {
@@ -1346,7 +1356,7 @@ struct DeviceState {
         }
     }
     void note_mirror_copied(std::uint32_t slot) {
-        if (bootytrap::gpu_markers::on()) slot_copy_hash[slot] = page_hash(slot_mapped(slot));
+        if (recopy_check_on()) slot_copy_hash[slot] = page_hash(slot_mapped(slot));
     }
 
     // Mirror pages: the title bytes each slot was last filled from, as (VA, hash). A reference copies a page again only
@@ -1373,7 +1383,7 @@ struct DeviceState {
                 ++mirror_unchanged;
                 return;
             }
-            if (bootytrap::gpu_markers::on()) note_mirror_overwrite(page.offset, slot);
+            if (recopy_check_on()) note_mirror_overwrite(page.offset, slot);
             std::memcpy(slot_mapped(slot), title.data(), Window::kPage);
             bootytrap::copy_heaps::note(bootytrap::copy_heaps::kMirrorCopied, page.offset, Window::kPage);
             mirror_source[slot] = {page.offset, hash};
@@ -1387,7 +1397,7 @@ struct DeviceState {
         if (!view || page.offset + Window::kPage > size) return;
         if (section_recopy_check) note_section_overwrite(page, slot, view + page.offset);
         std::memcpy(slot_mapped(slot), view + page.offset, Window::kPage);
-        if (bootytrap::gpu_markers::on()) slot_copy_hash[slot] = page_hash(slot_mapped(slot));
+        if (recopy_check_on()) slot_copy_hash[slot] = page_hash(slot_mapped(slot));
         ++window.pages_copied;
     }
 
@@ -1654,7 +1664,7 @@ struct DeviceState {
         for (const auto& e : window.events) {
             if (e.va == ~std::uint64_t(0)) {  // DirectStorage wrote the page: its copy, if it has one, follows
                 if (const auto it = window.backed.find({e.section, e.offset}); it != window.backed.end()) {
-                    section_recopy_check = bootytrap::gpu_markers::on();
+                    section_recopy_check = recopy_check_on();
                     copy_window_page({e.section, e.offset}, it->second.slot);
                     section_recopy_check = false;
                 }
@@ -1689,7 +1699,7 @@ struct DeviceState {
                 if (const auto it = window.bound.find(va); it != window.bound.end() && !it->second.section) unbind(va);
         window.mirrors_gone.clear();
         if (window.flushes % 512 == 0) {
-            if (bootytrap::gpu_markers::on() && mirror_recopies && window.flushes % 4096 == 0)
+            if (recopy_check_on() && mirror_recopies && window.flushes % 4096 == 0)
                 BT_WARN("gpu markers", "mirror references kept as they were (title unchanged): %llu; recopies: %llu; "
                         "%llu over GPU writes (%llu of them changed by the title too) in %zu pages; %llu changed by the "
                         "title\n", (unsigned long long)mirror_unchanged, (unsigned long long)mirror_recopies,
@@ -2755,6 +2765,10 @@ void residency_report() {
             (unsigned long long)(mirror_bytes >> 20), mib(mirror_referenced), mib(referenced.size()), textures.size());
 }
 
+void labels_written() {
+    if (DeviceState* state = g_arena_state; state && state->context) state->context->holds().pump_ready();
+}
+
 bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes) {
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || va + bytes > state->arena.size || !state->arena_backed(va, bytes)) return false;
@@ -2785,8 +2799,14 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         for (int i = 0; i < 32; ++i) std::fprintf(index, " %08x", user_data[i]);
         std::fprintf(index, "\n");
     }
-    // Saves [va, va + bytes) as the GPU sees it, page by page; one line in dispatch.txt per range.
-    const auto save_now = [&](std::uint64_t va, std::uint64_t bytes) {
+    // 64 KiB pages that 64-bit title addresses in the saved ranges point at, with the address's offset in its range:
+    // saved after the ranges, nearest the start of a range first (sp114: an argument array's pointers at +0x18 lost
+    // the cap to pages ordered by address)
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> pointed;
+    // Saves [va, va + bytes) as the GPU sees it, page by page; one line in dispatch.txt per range. With `follow`, its
+    // aligned 64-bit words that are title addresses (high dword 1..0xff) name pages to save too: sp113's
+    // LeafRehydration read most of its input from a page no register pointed at.
+    const auto save_now = [&](std::uint64_t va, std::uint64_t bytes, bool follow) {
         if (!index || !bytes) return;
         bytes = std::min<std::uint64_t>(bytes, 4u << 20);
         char name[64];
@@ -2801,6 +2821,15 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
             std::fill(gpu.begin(), gpu.end(), 0);
             const std::string where = state->diag_view(at, gpu.data(), cpu.data(), std::size_t(n));
             std::fwrite(gpu.data(), 1, std::size_t(n), f);
+            for (std::size_t w = (at % 8 ? 1 : 0); follow && w + 1 < n / 4; w += 2) {
+                const std::uint32_t hi = gpu[w + 1];
+                if (hi >= 1 && hi <= 0xff && pointed.size() < (1u << 16)) {  // and the next page, for a read across
+                    const std::uint64_t page = (std::uint64_t(hi) << 32 | gpu[w]) & ~std::uint64_t(DeviceState::Window::kPage - 1);
+                    const std::uint64_t offset = at - va + w * 4;
+                    pointed.push_back({offset, page});
+                    pointed.push_back({offset, page + DeviceState::Window::kPage});
+                }
+            }
             if (sources.find(where) == std::string::npos) sources += (sources.empty() ? "" : "; ") + where;
             at += n;
         }
@@ -2897,11 +2926,45 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         }
     }
     std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
-    for (const auto& [va, bytes] : ranges) save_now(va, bytes);
+    for (const auto& [va, bytes] : ranges) save_now(va, bytes, true);
+    {
+        // The pointed-at pages no saved range covers, at most 256 (16 MiB)
+        unsigned saved = 0, skipped = 0;
+        std::stable_sort(pointed.begin(), pointed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::unordered_set<std::uint64_t> seen;
+        std::size_t distinct = 0;
+        for (const auto& [offset, page] : pointed) {
+            if (!seen.insert(page).second) continue;
+            ++distinct;
+            bool covered = false;
+            for (const auto& [va, bytes] : ranges)
+                covered |= page >= va && page + DeviceState::Window::kPage <= va + std::min<std::uint64_t>(bytes, 4u << 20);
+            if (covered) continue;
+            if (saved >= 256) {
+                ++skipped;
+                continue;
+            }
+            save_now(page, DeviceState::Window::kPage, false);
+            ++saved;
+        }
+        BT_WARN("gpu markers", "pointer pages: %zu named in the saved ranges, %u saved, %u over the cap\n",
+                distinct, saved, skipped);
+    }
     if (index) {
         std::fclose(index);
         BT_WARN("gpu markers", "the hung dispatch's inputs are in %s\n", dir.c_str());
+        // The replay, ready to paste: Wine's Z: drive is the Linux root
+        const auto linux_path = [](std::string p) {
+            if (p.size() > 1 && (p[0] == 'Z' || p[0] == 'z') && p[1] == ':') p.erase(0, 2);
+            std::replace(p.begin(), p.end(), '\\', '/');
+            return p;
+        };
+        const char* shaders = std::getenv("BOOTYTRAP_SHADERS");
+        if (shaders && *shaders && !info.shader.empty())
+            BT_WARN("gpu markers", "replay: python3 -I tools/gpu_hang_replay.py %s/%s.spv %s\n",
+                    linux_path(shaders).c_str(), info.shader.c_str(), linux_path(dir).c_str());
     }
+    bootytrap::run_report::write_package("gpu-hang", "device lost");
 }
 
 int diag_tsharp_status(const std::uint32_t words[8]) {

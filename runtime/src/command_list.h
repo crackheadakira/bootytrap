@@ -18,6 +18,8 @@
 #include <variant>
 #include <vector>
 
+#include "label_wait.h"
+
 namespace bootytrap {
 
 using ResourceId = std::uintptr_t;
@@ -642,6 +644,13 @@ struct CopyAccelerationStructure {
     std::uint32_t mode = 0;
 };
 
+// The console list's CopyMemoryX (slot 62): `size` bytes from one console VA to another, in list order
+struct CopyMemory {
+    std::uint64_t dst_va = 0;
+    std::uint64_t src_va = 0;
+    std::uint64_t size = 0;
+};
+
 // EmitRaytracingAccelerationStructurePostbuildInfo, and each postbuild desc of BuildRaytracingAccelerationStructure:
 // one value per source, consecutively from `dest_va`. `type` is D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE;
 // replay supports COMPACTED_SIZE (0) and CURRENT_SIZE (3), 8 bytes each.
@@ -656,7 +665,7 @@ using Command = std::variant<TransitionBarrier, UavBarrier, AliasingBarrier, Glo
                              CopyResource, ResolveSubresource, Predication, ClearUnorderedAccess, DiscardResource,
                              WriteImmediate, AtomicCopyBuffer, BeginQuery, EndQuery, ResolveQueries, DebugMarker,
                              ExecuteIndirect, BuildAccelerationStructure, Dispatch, Draw, CopyAccelerationStructure,
-                             AccelerationStructurePostbuild>;
+                             AccelerationStructurePostbuild, CopyMemory, LabelWait>;
 
 class CommandList {
 public:
@@ -889,6 +898,14 @@ public:
         if (!copy.dst_va || !copy.src_va || copy.dst_va % 256 || copy.src_va % 256 || copy.mode > 4) return false;
         return append(copy);
     }
+    bool label_wait(const LabelWait& wait) {
+        if (!wait.address || (wait.bytes != 4 && wait.bytes != 8)) return false;
+        return append(wait);
+    }
+    bool copy_memory(CopyMemory copy) {
+        if (!copy.dst_va || !copy.src_va || !copy.size) return false;
+        return append(copy);
+    }
     bool acceleration_structure_postbuild(AccelerationStructurePostbuild info) {
         if (!info.dest_va || info.dest_va % 8 || info.type > 3 || info.sources.empty()) return false;
         for (const auto va : info.sources)
@@ -911,6 +928,35 @@ public:
 
     bool closed() const { return closed_; }
     std::span<const Command> commands() const { return commands_; }
+
+    // A recorded list cut before command `at`: the commands before it, and in `tail` the ones from `at` on, both
+    // closed. A query begun before the cut and not ended there moves the cut back to its BeginQuery (a query cannot
+    // span two Vulkan command buffers), and a predication set before the cut is set again at the start of the tail.
+    // Returns where the cut was made.
+    std::size_t split(std::size_t at, CommandList& prefix, CommandList& tail) const {
+        at = std::min(at, commands_.size());
+        std::vector<std::pair<std::size_t, BeginQuery>> open;
+        const Predication* predication = nullptr;
+        for (std::size_t i = 0; i < at; ++i) {
+            if (const auto* begin = std::get_if<BeginQuery>(&commands_[i])) open.push_back({i, *begin});
+            else if (const auto* end = std::get_if<EndQuery>(&commands_[i]))
+                std::erase_if(open, [&](const auto& q) { return q.second.heap == end->heap && q.second.index == end->index; });
+            else if (const auto* p = std::get_if<Predication>(&commands_[i])) predication = p->buffer ? p : nullptr;
+        }
+        if (!open.empty()) {
+            at = open.front().first;
+            predication = nullptr;
+            for (std::size_t i = 0; i < at; ++i)
+                if (const auto* p = std::get_if<Predication>(&commands_[i])) predication = p->buffer ? p : nullptr;
+        }
+        prefix = CommandList{};
+        tail = CommandList{};
+        prefix.commands_.assign(commands_.begin(), commands_.begin() + std::ptrdiff_t(at));
+        if (predication) tail.commands_.push_back(*predication);
+        tail.commands_.insert(tail.commands_.end(), commands_.begin() + std::ptrdiff_t(at), commands_.end());
+        prefix.closed_ = tail.closed_ = true;
+        return at;
+    }
 
 private:
     static bool valid(const TargetView& target) { return target.resource && target.layer_count; }

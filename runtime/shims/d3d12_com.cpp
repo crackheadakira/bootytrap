@@ -272,6 +272,10 @@ public:
     }
 
     const bootytrap::CommandList& commands() const { return list_; }
+    void label_wait(const bootytrap::LabelWait& wait) { check(list_.label_wait(wait)); }
+    void copy_memory(std::uint64_t dst_va, std::uint64_t src_va, std::uint64_t size) {
+        check(list_.copy_memory({dst_va, src_va, size}));
+    }
     // The pipeline states and root signatures the recording names (it holds a reference to each until Reset).
     const std::vector<IUnknown*>& pinned() const { return held_; }
     UINT front_stencil_ref() const { return front_stencil_ref_; }
@@ -2055,6 +2059,20 @@ bool front_back_stencil_ref(ID3D12GraphicsCommandList8* list, UINT& front, UINT&
     if (!l) return false;
     front = l->front_stencil_ref();
     back = l->back_stencil_ref();
+    return true;
+}
+
+bool label_wait(ID3D12GraphicsCommandList* list, const bootytrap::LabelWait& wait) {
+    GraphicsCommandList* l = GraphicsCommandList::from(list);
+    if (!l) return false;
+    l->label_wait(wait);
+    return true;
+}
+
+bool copy_memory(ID3D12GraphicsCommandList* list, std::uint64_t dst_va, std::uint64_t src_va, std::uint64_t size) {
+    GraphicsCommandList* l = GraphicsCommandList::from(list);
+    if (!l) return false;
+    l->copy_memory(dst_va, src_va, size);
     return true;
 }
 

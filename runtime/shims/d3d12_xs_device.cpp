@@ -25,6 +25,7 @@
 #include "d3d12_xs_device.h"
 #include "d3d12_trace.h"
 #include "xbox_present.h"
+#include "../src/pe_sampler.h"
 #include "../src/copy_heaps.h"
 #include "../src/gpu_markers.h"
 #include "../src/memory_report.h"
@@ -1178,14 +1179,20 @@ struct Probe {
     IID iid;  // the interface slot 73 was asked for; QueryInterface answers it too
     ID3D12GraphicsCommandList* real = nullptr;  // what the console methods are forwarded to (forward() below)
     bool open = false;                          // recording, so a Reset must close it first
-    // GPU label writes recorded this time (slots 71 and 74: address, value, bytes; slot 72: timestamp address),
-    // performed by the CPU when the list is submitted (perform_writes).
+    // GPU label writes recorded this time (slot 71: address, value, bytes; slot 72: timestamp address), performed by
+    // the CPU once the list's GPU work is done (perform_writes).
     struct LabelWrite {
         std::uint64_t address;
         std::uint64_t value;
         unsigned bytes;
     };
     std::vector<LabelWrite> labels;
+    ID3D12GraphicsCommandList6* real6 = nullptr;  // `real` as GCL6, not counted (list6)
+    // List lifecycle for the run summary: commands recorded since the last Reset, and whether an ExecuteCommandLists
+    // took the list since (a list reset with commands it never executed dropped them)
+    std::uint32_t recorded = 0;
+    std::uint32_t recorded_work = 0;  // draws and dispatches among them
+    bool executed = false;
     // Descriptor tables bound this time, with the descriptors their root parameter reaches: on submit they are copied
     // from the title-placed heap and the buffers their descriptors name are brought up to date.
     struct Table {
@@ -1296,6 +1303,7 @@ void perform_writes(const std::vector<Probe::LabelWrite>& labels) {
         }
         if (w.bytes == 4) *reinterpret_cast<volatile std::uint32_t*>(w.address) = static_cast<std::uint32_t>(value);
         else *reinterpret_cast<volatile std::uint64_t*>(w.address) = value;
+        if (w.bytes) bootytrap::label_trace_written(w.address, value);
     }
 }
 
@@ -1308,6 +1316,8 @@ public:
     // After `queue`'s work so far: a private fence on it is signalled, and the writes wait for that value.
     void after(ID3D12CommandQueue* queue, std::vector<Probe::LabelWrite> writes) {
         if (writes.empty()) return;
+        for (const Probe::LabelWrite& w : writes)
+            if (w.bytes) bootytrap::label_trace_submitted(w.address, queue);
         std::unique_lock lock(mutex_);
         auto& q = queues_[queue];
         if (!q.fence) {
@@ -1361,6 +1371,7 @@ private:
                     while (batch.fence->GetCompletedValue() < batch.value) Sleep(0);
             }
             perform_writes(batch.writes);
+            d3d12::labels_written();  // queues holding work for one of these labels go on
         }
     }
 
@@ -1375,6 +1386,7 @@ LabelWriter& label_writer() {
     static auto* writer = new LabelWriter;  // never destroyed: its thread runs until the process ends
     return *writer;
 }
+
 static_assert(offsetof(Probe, title_fields) == 0x10 && sizeof(Probe) >= 0x1000, "the title's fields come first");
 
 enum class Mode { log, stop, off };
@@ -1392,6 +1404,7 @@ Mode mode() {
 }
 
 std::atomic<std::uint64_t> g_hits[kSlots];
+thread_local const void* t_caller = nullptr;  // the title's call site of the slot being forwarded (label trace)
 std::atomic<std::uint64_t> g_total{0};
 std::atomic<unsigned> g_next_id{0};
 
@@ -1480,10 +1493,11 @@ void record(unsigned slot, const Probe* self, const std::uint64_t (&a)[8], const
     }
 }
 
-// The console list's methods, by slot, on the PC list behind the probe (identified from the retail title's call sites,
-// RVAs 0x32130, 0x32520, 0xbfa70, 0x7270 and 0x2474cc0). Slots not listed are not forwarded yet: depth bounds (70,
-// float arguments in XMM registers), GPU label and timestamp writes (71, 72, 74), the barrier batch (146) and the
-// console-only states 52, 75, 126 and 142.
+// The console list's methods, by slot, on the PC list behind the probe. The full map is the Ghidra struct
+// /bootytrap/XboxCommandList_vtbl: the PC order up to 58 (the queries at 28-30, the root bindings four slots later),
+// console methods from 59 with two inserted before ExecuteIndirect (61), then the PC versions 1-6 from 107. The
+// barriers (26, 146) are full barriers, the waits (73, 74) hold the queue's later work on the CPU until the label holds, CopyMemoryX (62) is a GPU copy by
+// address, and console states (75, 101, 126, 131, 132, 142) are dropped.
 // ---- the diagnostic run: command lists of the selected frames, call by call ----
 
 struct DiagDump {
@@ -1722,7 +1736,7 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
     }
     case 71: dg::log("L%u label32 @0x%llx = 0x%llx", self->id, a1, a2); break;
     case 72: dg::log("L%u timestamp @0x%llx", self->id, a1); break;
-    case 74: dg::log("L%u label64 @0x%llx = 0x%llx", self->id, a1, a3); break;
+    case 74: dg::log("L%u wait64 @0x%llx func %llu ref 0x%llx", self->id, a1, a2, a3); break;
     default:
         dg::log("L%u slot %u (not forwarded) args 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx", self->id, slot, a1, a2, a3, a4, a5);
         break;
@@ -2379,9 +2393,68 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l) {
     g_diag_dumps.push_back(std::move(d));
 }
 
+ID3D12Resource* resource(std::uint64_t object) { return reinterpret_cast<ID3D12Resource*>(unwrap_object(object)); }
+
+// A buffer range a copy or an indirect command reads or writes: brought up to date and bound like a root view's
+void sync_buffer(ID3D12Resource* r, std::uint64_t offset, std::uint64_t size) {
+    if (!r) return;
+    const D3D12_RESOURCE_DESC desc = r->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || offset >= desc.Width) return;
+    d3d12::sync_title_mirror(r->GetGPUVirtualAddress() + offset, std::min(size, desc.Width - offset));
+}
+
+D3D12_TEXTURE_COPY_LOCATION unwrap_location(const D3D12_TEXTURE_COPY_LOCATION& in) {
+    D3D12_TEXTURE_COPY_LOCATION out = in;
+    out.pResource = resource(reinterpret_cast<std::uint64_t>(in.pResource));
+    if (out.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+        const auto& f = out.PlacedFootprint;
+        sync_buffer(out.pResource, f.Offset, std::uint64_t(f.Footprint.RowPitch) * f.Footprint.Height * f.Footprint.Depth);
+    }
+    return out;
+}
+
+// Both copy-texture slots: PC 16 (dst, x, y, z, src, box) and console 85, the same with flags after
+void copy_texture_region(ID3D12GraphicsCommandList* l, std::uint64_t dst, std::uint64_t x, std::uint64_t y,
+                         std::uint64_t z, std::uint64_t src, std::uint64_t box) {
+    if (!dst || !src) return;
+    const D3D12_TEXTURE_COPY_LOCATION d = unwrap_location(*reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(dst));
+    const D3D12_TEXTURE_COPY_LOCATION s = unwrap_location(*reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(src));
+    l->CopyTextureRegion(&d, UINT(x), UINT(y), UINT(z), &s, reinterpret_cast<const D3D12_BOX*>(box));
+}
+
+void copy_resource(ID3D12GraphicsCommandList* l, std::uint64_t dst, std::uint64_t src) {
+    ID3D12Resource* d = resource(dst);
+    ID3D12Resource* s = resource(src);
+    sync_buffer(s, 0, ~std::uint64_t(0));
+    sync_buffer(d, 0, ~std::uint64_t(0));
+    l->CopyResource(d, s);
+}
+
+void full_barrier(ID3D12GraphicsCommandList* l) {
+    D3D12_RESOURCE_BARRIER full{};
+    full.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    l->ResourceBarrier(1, &full);
+}
+
+ID3D12GraphicsCommandList6* list6(Probe* self) {
+    if (!self->real6 && self->real &&
+        SUCCEEDED(self->real->QueryInterface(__uuidof(ID3D12GraphicsCommandList6),
+                                             reinterpret_cast<void**>(&self->real6))))
+        self->real6->Release();  // lives as long as `real`
+    return self->real6;
+}
+
+// A slot this layer knows and does not forward, once per slot
+void note_unforwarded(unsigned slot, const char* what) {
+    static std::atomic<bool> told[kSlots];
+    if (slot < kSlots && !told[slot].exchange(true))
+        BT_INFO("console list", "slot %u (%s) is not forwarded\n", slot, what);
+}
+
 std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
-                      std::uint64_t a4, std::uint64_t a5) {
-    if (self->diag && slot != 139) diag_call(self, slot, a1, a2, a3, a4, a5);
+                      std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7, std::uint64_t a8,
+                      std::uint64_t a9) {
+    if (self->diag && slot != 139 && slot != 10) diag_call(self, slot, a1, a2, a3, a4, a5);
     ID3D12GraphicsCommandList* l = self->real;
     if (!l) return 0;
     switch (slot) {
@@ -2391,13 +2464,32 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         if (self->diag) diag_snapshot_targets(self, l);
         return hr_to_u64(l->Close());
     }
-    case 139: {  // Reset(allocator, initial state)
+    case 10:     // Reset(allocator, initial state), as on the PC
+    case 139: {  // ResetX(allocator, initial state, flags)
         self->diag_targets.clear();
         self->diag_rt0 = nullptr;
         self->diag_draws = 0;
         if (self->open) l->Close();
         auto* allocator = allocator_proxy_real_allocator(reinterpret_cast<void*>(a1));
         if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(a1);
+        {
+            static auto& resets = bootytrap::stats::named("lists.reset");
+            static auto& dropped = bootytrap::stats::named("lists.reset_without_execute");
+            static auto& dropped_commands = bootytrap::stats::named("lists.dropped_commands");
+            static auto& dropped_work = bootytrap::stats::named("lists.dropped_draws_dispatches");
+            resets.fetch_add(1, std::memory_order_relaxed);
+            if (self->recorded && !self->executed) {
+                const std::int64_t n = dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+                dropped_commands.fetch_add(self->recorded, std::memory_order_relaxed);
+                dropped_work.fetch_add(self->recorded_work, std::memory_order_relaxed);
+                if (n <= 8 || std::has_single_bit(std::uint64_t(n)))
+                    BT_WARN("list-probe", "list %u reset with %u commands (%u draws/dispatches, %zu label writes) it "
+                            "never executed (%lld such resets so far)\n", self->id, self->recorded, self->recorded_work,
+                            self->labels.size(), (long long)n);
+            }
+            self->recorded = self->recorded_work = 0;
+            self->executed = false;
+        }
         const HRESULT hr = l->Reset(allocator, reinterpret_cast<ID3D12PipelineState*>(a2));
         self->labels.clear();
         self->tables.clear();
@@ -2416,7 +2508,21 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         return hr_to_u64(hr);
     }
     }
-    if (!self->open) return 0;
+    if (!self->open) {
+        static auto& closed = bootytrap::stats::named("lists.calls_while_closed");
+        if (closed.fetch_add(1, std::memory_order_relaxed) < 8)
+            BT_WARN("list-probe", "list %u: slot %u called while the list is closed: dropped\n", self->id, slot);
+        return 0;
+    }
+    if (self->executed) {
+        static auto& after = bootytrap::stats::named("lists.commands_after_execute");
+        if (after.fetch_add(1, std::memory_order_relaxed) < 8)
+            BT_WARN("list-probe", "list %u: slot %u recorded after the list was executed, before its Reset\n",
+                    self->id, slot);
+    }
+    ++self->recorded;
+    if (slot == 12 || slot == 13 || slot == 14 || slot == 61 || slot == 80 || slot == 100 || slot == 129)
+        ++self->recorded_work;
     switch (slot) {
     case 12:
         table_reach(self, self->graphics_bound);
@@ -2510,10 +2616,129 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->SetGraphicsRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2});
         break;
     case 40: l->SetGraphicsRoot32BitConstants(UINT(a1), UINT(a2), reinterpret_cast<const void*>(a3), UINT(a4)); break;
-    case 44:  // a root descriptor's 64-bit VA
+    // The enhanced Barrier (146: group count, D3D12_BARRIER_GROUP*) and ResourceBarrier (26: count, barriers) are each
+    // one full barrier, every write before every later access. Without them nothing ordered dependent passes (sp110:
+    // XboxBvhBuilder's rehydration read initial boxes where an earlier pass writes node headers)
+    case 146:
+    case 26: full_barrier(l); break;
+    // The graphics root views keep the PC order four slots later, as the compute ones (VA, sized like those)
+    case 38: l->SetGraphicsRoot32BitConstant(UINT(a1), UINT(a2), UINT(a3)); break;
+    case 42:
         d3d12::sync_title_mirror(a2, 64 * 1024);
         l->SetGraphicsRootConstantBufferView(UINT(a1), a2);
         break;
+    case 44:
+        d3d12::sync_title_mirror(a2, 4u << 20);
+        l->SetGraphicsRootShaderResourceView(UINT(a1), a2);
+        break;
+    case 46:
+        d3d12::sync_title_mirror(a2, 4u << 20);
+        l->SetGraphicsRootUnorderedAccessView(UINT(a1), a2);
+        break;
+    case 11: l->ClearState(reinterpret_cast<ID3D12PipelineState*>(a1)); break;
+    case 15: {  // CopyBufferRegion(dst, dst offset, src, src offset, bytes)
+        ID3D12Resource* dst = resource(a1);
+        ID3D12Resource* src = resource(a3);
+        sync_buffer(src, a4, a5);
+        sync_buffer(dst, a2, a5);
+        l->CopyBufferRegion(dst, a2, src, a4, a5);
+        break;
+    }
+    case 16:
+    case 85: copy_texture_region(l, a1, a2, a3, a4, a5, a6); break;
+    case 17:
+    case 86: copy_resource(l, a1, a2); break;
+    case 18: {  // CopyTiles(tiled, start, size, linear, linear offset, flags)
+        ID3D12Resource* linear = resource(a4);
+        sync_buffer(linear, a5, ~std::uint64_t(0));
+        l->CopyTiles(resource(a1), reinterpret_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(a2),
+                     reinterpret_cast<const D3D12_TILE_REGION_SIZE*>(a3), linear, a5, D3D12_TILE_COPY_FLAGS(a6));
+        break;
+    }
+    case 19:
+        l->ResolveSubresource(resource(a1), UINT(a2), resource(a3), UINT(a4), DXGI_FORMAT(a5));
+        break;
+    case 28: l->BeginQuery(reinterpret_cast<ID3D12QueryHeap*>(unwrap_object(a1)), D3D12_QUERY_TYPE(a2), UINT(a3)); break;
+    case 29: l->EndQuery(reinterpret_cast<ID3D12QueryHeap*>(unwrap_object(a1)), D3D12_QUERY_TYPE(a2), UINT(a3)); break;
+    case 30: {  // ResolveQueryData(heap, type, start, count, destination, offset)
+        ID3D12Resource* dst = resource(a5);
+        sync_buffer(dst, a6, std::uint64_t(UINT(a4)) * 8);
+        l->ResolveQueryData(reinterpret_cast<ID3D12QueryHeap*>(unwrap_object(a1)), D3D12_QUERY_TYPE(a2), UINT(a3),
+                            UINT(a4), dst, a6);
+        break;
+    }
+    case 49:
+        l->SOSetTargets(UINT(a1), UINT(a2), reinterpret_cast<const D3D12_STREAM_OUTPUT_BUFFER_VIEW*>(a3));
+        break;
+    case 52:  // ClearRenderTargetView(view, colour, rect count, rects); 51 has its own thunk (the depth is a float)
+        l->ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE{a1}, reinterpret_cast<const FLOAT*>(a2), UINT(a3),
+                                 reinterpret_cast<const D3D12_RECT*>(a4));
+        break;
+    case 53:    // ClearUnorderedAccessViewUint/Float(GPU view, CPU view, resource, values, rect count, rects); the GPU
+    case 54: {  // view is a 32-bit table address on the console, as for slot 35
+        self->tables.push_back({std::uint32_t(a1), 1});
+        const D3D12_GPU_DESCRIPTOR_HANDLE gpu{a1 & 0xffffffffull};
+        ID3D12Resource* r = resource(a3);
+        sync_buffer(r, 0, ~std::uint64_t(0));
+        if (slot == 53)
+            l->ClearUnorderedAccessViewUint(gpu, D3D12_CPU_DESCRIPTOR_HANDLE{a2}, r, reinterpret_cast<const UINT*>(a4),
+                                            UINT(a5), reinterpret_cast<const D3D12_RECT*>(a6));
+        else
+            l->ClearUnorderedAccessViewFloat(gpu, D3D12_CPU_DESCRIPTOR_HANDLE{a2}, r,
+                                             reinterpret_cast<const FLOAT*>(a4), UINT(a5),
+                                             reinterpret_cast<const D3D12_RECT*>(a6));
+        break;
+    }
+    case 55: break;  // DiscardResource: the contents may stay
+    case 61: {  // ExecuteIndirect(signature, max count, arguments, offset, count buffer, offset)
+        table_reach(self, self->compute_bound);
+        table_reach(self, self->graphics_bound);
+        ID3D12Resource* arguments = resource(a3);
+        ID3D12Resource* count = resource(a5);
+        sync_buffer(arguments, a4, 64 * 1024);
+        sync_buffer(count, a6, 4);
+        l->ExecuteIndirect(reinterpret_cast<ID3D12CommandSignature*>(unwrap_object(a1)), UINT(a2), arguments, a4,
+                           count, a6);
+        break;
+    }
+    case 62:  // CopyMemoryX(dst VA, src VA, bytes, flags). sp112: a CPU copy faulted, its source being DirectStorage
+              // section pages the CPU does not map
+        d3d12::sync_title_mirror(a2, a3);
+        d3d12::sync_title_mirror(a1, a3);
+        if (!d3d12::copy_memory(l, a1, a2, a3)) note_unforwarded(slot, "CopyMemoryX on a list of another module");
+        break;
+    case 100:    // DispatchMeshX(x, y, z, flags)
+    case 129:    // DispatchMesh(x, y, z)
+        table_reach(self, self->graphics_bound);
+        if (auto* l6 = list6(self)) l6->DispatchMesh(UINT(a1), UINT(a2), UINT(a3));
+        break;
+    case 107:
+    case 108: note_unforwarded(slot, "AtomicCopyBufferUINT/UINT64"); break;
+    case 110:
+        if (auto* l6 = list6(self))
+            l6->SetSamplePositions(UINT(a1), UINT(a2), reinterpret_cast<D3D12_SAMPLE_POSITION*>(a3));
+        break;
+    case 111:  // ResolveSubresourceRegion(dst, dst sub, x, y, src, src sub, rect, format, mode)
+        if (auto* l6 = list6(self))
+            l6->ResolveSubresourceRegion(resource(a1), UINT(a2), UINT(a3), UINT(a4), resource(a5), UINT(a6),
+                                         reinterpret_cast<D3D12_RECT*>(a7), DXGI_FORMAT(a8), D3D12_RESOLVE_MODE(a9));
+        break;
+    case 112:
+        if (auto* l6 = list6(self)) l6->SetViewInstanceMask(UINT(a1));
+        break;
+    case 113: {  // WriteBufferImmediate(count, parameters, modes)
+        const auto* p = reinterpret_cast<const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER*>(a2);
+        for (UINT i = 0; p && i < UINT(a1); ++i) d3d12::sync_title_mirror(p[i].Dest, 4);
+        if (auto* l6 = list6(self))
+            l6->WriteBufferImmediate(UINT(a1), p, reinterpret_cast<const D3D12_WRITEBUFFERIMMEDIATE_MODE*>(a3));
+        break;
+    }
+    case 101: return 0;  // DriverHintX(feature, value)
+    case 75:             // SetPixelShaderDepthOrderX
+    case 126:            // RSSetShadingRateX
+    case 131:            // the top and bottom of pipe syncs
+    case 132:
+    case 142: break;     // (u64) from the state flush, unidentified
     case 47:
         if (const auto* v = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1))
             d3d12::sync_title_mirror(v->BufferLocation, v->SizeInBytes);
@@ -2543,9 +2768,20 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->upload_used = at + bytes;
         return reinterpret_cast<std::uint64_t>(self->upload_blocks.back().base + at);
     }
-    case 71: self->labels.push_back({a1, a2, 4}); break;  // (address, value): a 32-bit label
-    case 72: self->labels.push_back({a1, 0, 0}); break;   // (address in a timestamp array, ...)
-    case 74: self->labels.push_back({a1, a3, 8}); break;  // (address, 7, value, 1): end-of-pipe label
+    case 71:  // (address, value): a 32-bit label
+        self->labels.push_back({a1, a2, 4});
+        bootytrap::label_trace_recorded(a1, a2, t_caller);
+        break;
+    // Write64BitValueX(address, value, flush, flags): flags 1 is a timestamp (the query path, RVA 0x2482ae0); else
+    // the value, e.g. the frame label FUN_1406c6630 writes (address, frame counter, 0x800, 0) that slot 74 waits for
+    case 72:
+        self->labels.push_back(a4 & 1 ? Probe::LabelWrite{a1, 0, 0} : Probe::LabelWrite{a1, a2, 8});
+        if (!(a4 & 1)) bootytrap::label_trace_recorded(a1, a2, t_caller);
+        break;
+    // Wait32BitValueX(address, comparison, reference, mask, flags) and Wait64BitValueX(address, comparison,
+    // reference, flags). Before, 74 was a label write, which wrote the reference the title waits for (RVA 0x2484ad0)
+    case 73: d3d12::label_wait(l, {a1, std::uint32_t(a3), a4 & 0xffffffffull, std::uint32_t(a2), 4}); break;
+    case 74: d3d12::label_wait(l, {a1, a3, ~std::uint64_t(0), std::uint32_t(a2), 8}); break;
     case 50:
         l->OMSetRenderTargets(UINT(a1), reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a2), BOOL(a3),
                               reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a4));
@@ -2580,8 +2816,26 @@ std::uint64_t WINAPI probe_slot(Probe* self, std::uint64_t a1, std::uint64_t a2,
         const unsigned long left = self->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
         return left;  // probes are never freed: a stale pointer must still find the vtable
     } else {
-        return forward(Slot, self, a1, a2, a3, a4, a5);
+        t_caller = _ReturnAddress();
+        return forward(Slot, self, a1, a2, a3, a4, a5, a6, a7, a8, a9);
     }
+}
+
+// Slots with float arguments, which the integer thunks cannot read: the floats arrive in XMM registers
+// OMSetDepthBounds(min, max): slot 70 (the console's, RVA 0x33396) and GCL1's 109. Recorded only: this layer has no
+// depth-bounds test (pipelines that enable it are refused), so the PC list leaves the method unimplemented
+template <unsigned Slot>
+void WINAPI probe_depth_bounds(Probe* self, float min, float max) {
+    record(Slot, self, {std::bit_cast<std::uint32_t>(min), std::bit_cast<std::uint32_t>(max)}, _ReturnAddress());
+}
+
+// ClearDepthStencilView(view, flags, depth, stencil, rect count, rects): the depth in XMM3
+void WINAPI probe_clear_depth_stencil(Probe* self, std::uint64_t view, std::uint64_t flags, float depth,
+                                      std::uint64_t stencil, std::uint64_t count, std::uint64_t rects) {
+    record(51, self, {view, flags, std::bit_cast<std::uint32_t>(depth), stencil, count, rects}, _ReturnAddress());
+    if (!self->open || !self->real) return;
+    self->real->ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE{view}, D3D12_CLEAR_FLAGS(flags), depth,
+                                      UINT8(stencil), UINT(count), reinterpret_cast<const D3D12_RECT*>(rects));
 }
 
 template <std::size_t... I>
@@ -2593,6 +2847,9 @@ void** get_vtable() {
     static void** vtable = [] {
         static void* storage[kSlots];
         fill(storage, std::make_index_sequence<kSlots>{});
+        storage[51] = reinterpret_cast<void*>(&probe_clear_depth_stencil);
+        storage[70] = reinterpret_cast<void*>(&probe_depth_bounds<70>);
+        storage[109] = reinterpret_cast<void*>(&probe_depth_bounds<109>);
         return storage;
     }();
     return vtable;
@@ -2684,6 +2941,7 @@ HWND find_title_window() {
 }
 
 HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t planes, std::uint64_t params) {
+    BT_SECTION("present");
     static std::mutex mutex;
     static std::unique_ptr<d3d12::XboxPresentation> presentation;
     {
@@ -2702,7 +2960,14 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
     if (plane && count) presentation->note_issued_token(plane->Token);
     HRESULT hr = presentation->PresentX(static_cast<UINT>(count), plane,
                                         reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
-    bootytrap::stats::present_x.hit();
+    {
+        const std::int64_t before = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
+        bootytrap::stats::present_x.hit();
+        if (before)
+            bootytrap::stats::frame_histogram().add(bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed) -
+                                                    before);
+        bootytrap::pe_sampler::note_frame(bootytrap::stats::present_x.count.load(std::memory_order_relaxed));
+    }
     bootytrap::stats::present_x_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
     {  // DEBUG: the boot timeline at the first presents (and every 1000th), seconds since the process started
         namespace st = bootytrap::stats;
@@ -3004,6 +3269,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         std::uint64_t kept[64];
         std::vector<list_probe::Probe::LabelWrite> labels;
         if constexpr (K == ChildKind::queue && Fwd == 10) {
+            BT_SECTION("probe.execute_lists (title sync, tables)");
             bootytrap::copy_heaps::note_execute();
             refresh_title_textures();
             release_retired_textures();
@@ -3018,6 +3284,18 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                     if (list_probe::is_probe(lists[i])) {
                         ++probes;
                         const auto* probe = static_cast<const list_probe::Probe*>(lists[i]);
+                        if (probe->open) {
+                            static auto& open_exec = bootytrap::stats::named("lists.executed_while_open");
+                            if (open_exec.fetch_add(1, std::memory_order_relaxed) < 8)
+                                BT_WARN("list-probe", "list %u executed while still open: not submitted\n", probe->id);
+                        }
+                        if (probe->executed) {
+                            static auto& again = bootytrap::stats::named("lists.executed_again_before_reset");
+                            again.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        const_cast<list_probe::Probe*>(probe)->executed = true;
+                        static auto& executed = bootytrap::stats::named("lists.executed");
+                        executed.fetch_add(1, std::memory_order_relaxed);
                         auto& writes = const_cast<list_probe::Probe*>(probe)->labels;
                         labels.insert(labels.end(), writes.begin(), writes.end());
                         writes.clear();
@@ -4713,6 +4991,7 @@ void upload_title_texture(const TitleTexture& t) {
 
 // Called before every ExecuteCommandLists: textures whose bytes the title wrote are filled again.
 void refresh_title_textures() {
+    BT_SECTION("title textures refresh");
     std::lock_guard lock(g_title_textures_mutex);
     // Textures still waiting for their pages are looked at every 250 ms, not at every submit.
     static ULONGLONG polled = 0;

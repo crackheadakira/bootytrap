@@ -5,6 +5,7 @@
 #include <array>
 #include <cwchar>
 #include <atomic>
+#include <deque>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -31,6 +32,68 @@ struct Counter {
         last_ns.store(now_ns(), std::memory_order_relaxed);
     }
 };
+
+// Counters by name for the run summary (run_report.h), registered on first use: a call site keeps the reference,
+// `static auto& held = named("label.held"); held.fetch_add(1);`. Never removed, so references stay valid.
+struct Named {
+    const char* name;
+    std::atomic<std::int64_t> value{0};
+    explicit Named(const char* n) : name(n) {}
+};
+
+struct NamedList {
+    std::mutex mutex;
+    std::deque<Named> list;
+};
+
+inline NamedList& named_list() {
+    static NamedList n;
+    return n;
+}
+
+inline std::atomic<std::int64_t>& named(const char* name) {
+    NamedList& n = named_list();
+    std::lock_guard lock(n.mutex);
+    for (Named& c : n.list)
+        if (!std::strcmp(c.name, name)) return c.value;
+    return n.list.emplace_back(name).value;
+}
+
+// Frame intervals between presents, 0.25 ms buckets up to 250 ms and one bucket above, for the run summary's
+// percentiles. add() is a relaxed increment.
+struct FrameHistogram {
+    static constexpr int kBuckets = 1001;
+    std::array<std::atomic<std::uint32_t>, kBuckets> buckets{};
+    std::atomic<std::int64_t> max_ns{0}, total_ns{0};
+    std::atomic<std::uint64_t> frames{0}, hitches{0};  // hitches: frames over 50 ms
+    void add(std::int64_t ns) {
+        if (ns <= 0) return;
+        const std::int64_t bucket = ns / 250000;
+        buckets[std::size_t(bucket < kBuckets - 1 ? bucket : kBuckets - 1)].fetch_add(1, std::memory_order_relaxed);
+        total_ns.fetch_add(ns, std::memory_order_relaxed);
+        frames.fetch_add(1, std::memory_order_relaxed);
+        if (ns > 50'000'000) hitches.fetch_add(1, std::memory_order_relaxed);
+        for (std::int64_t m = max_ns.load(std::memory_order_relaxed); ns > m;)
+            if (max_ns.compare_exchange_weak(m, ns, std::memory_order_relaxed)) break;
+    }
+    // The interval below which `fraction` of the frames are, in ms (the bucket's upper edge)
+    double percentile(double fraction) const {
+        const std::uint64_t n = frames.load(std::memory_order_relaxed);
+        if (!n) return 0;
+        const std::uint64_t want = std::uint64_t(double(n) * fraction);
+        std::uint64_t seen = 0;
+        for (int i = 0; i < kBuckets; ++i) {
+            seen += buckets[std::size_t(i)].load(std::memory_order_relaxed);
+            if (seen > want) return (i + 1) * 0.25;
+        }
+        return double(max_ns.load(std::memory_order_relaxed)) / 1e6;
+    }
+};
+
+inline FrameHistogram& frame_histogram() {
+    static FrameHistogram h;
+    return h;
+}
 
 inline Counter draws, mesh_draws, indirect_draws, dispatches, indirect_dispatches;
 inline Counter execute_lists, present_x, fence_signals, dstorage_requests, dstorage_bytes;
