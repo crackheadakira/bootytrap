@@ -4,6 +4,7 @@
 pub mod cfg_structure;
 pub mod codegen;
 pub mod dxbc;
+pub mod front;
 pub mod fssm;
 pub mod ir;
 pub mod lane_masks;
