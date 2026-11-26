@@ -4,7 +4,7 @@ use victory_shader::structure::Bool;
 
 use super::compute::Lower;
 use crate::spirv::builder::Id;
-use crate::spirv::enums::{MemoryAccess, Op, StorageClass};
+use crate::spirv::enums::{Glsl, MemoryAccess, Op, StorageClass};
 
 type R<T = ()> = Result<T, ()>;
 
@@ -274,6 +274,11 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
             | "tbuffer_load_format_xy"
             | "tbuffer_load_format_xyz"
             | "tbuffer_load_format_xyzw" => load_format(l, inst, name, guard),
+            _ if name.starts_with("buffer_store_format_")
+                || name.starts_with("tbuffer_store_format_") =>
+            {
+                store_format(l, inst, name, guard)
+            }
             "buffer_load_ubyte" => load_sub(l, inst, 1, false, guard),
             "buffer_load_sbyte" => load_sub(l, inst, 1, true, guard),
             "buffer_load_ushort" => load_sub(l, inst, 2, false, guard),
@@ -496,3 +501,197 @@ fn load_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R
 
 // Emitter scratch registers past every operand code: the loaded window of a typed access
 const SCRATCH: u8 = 200;
+
+// A typed store (tools/rdna2spirv.py buffer_store): encoded per the V# or tbuffer format, the element all in range
+// or not at all; whole dwords stored, a 1- or 2-byte element merged into its dword with atomics
+fn store_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
+    let Fields::Buffer { format, .. } = inst.fields else {
+        return Err(());
+    };
+    let reg = data_reg(inst)?;
+    let d16 = name.contains("_d16_");
+    let n = name.rsplit('_').next().map_or(0, |s| s.len());
+    let tbuffer = name.starts_with("tbuffer");
+    let a = l.access(inst)?;
+    let wide = l.t.ulong;
+    let d3 = a.words[3];
+    let zero = l.u(0);
+    // The components as float bits, integers and sign-extended integers; d16 packs two per register, low first
+    let (mut fc, mut ic, mut sic) = (Vec::new(), Vec::new(), Vec::new());
+    for c in 0..n {
+        if d16 {
+            let r = l.get(Reg::V(reg + (c / 2) as u8));
+            let (off, k16) = (l.u(16 * (c as u32 % 2)), l.u(16));
+            let u = l.uop(Op::BitFieldUExtract, &[r, off, k16]);
+            let s = l.uop(Op::BitFieldSExtract, &[r, off, k16]);
+            let v2 = l.m.vector(l.t.float, 2);
+            let pair = l.ext(v2, Glsl::UnpackHalf2x16, &[u]);
+            let f = l.m.value(Op::CompositeExtract, l.t.float, &[pair, 0]);
+            fc.push(l.tou(f));
+            ic.push(u);
+            sic.push(s);
+        } else {
+            let x = l.get(Reg::V(reg + c as u8));
+            fc.push(x);
+            ic.push(x);
+            sic.push(x);
+        }
+    }
+    // NORM and SCALED stores read either NaN as 0
+    let normalized: Vec<Id> = fc
+        .iter()
+        .map(|&x| {
+            let f = l.tof(x);
+            let nan = l.bop(Op::IsNan, &[f]);
+            l.select_u(nan, zero, x)
+        })
+        .collect();
+    for v in [&mut fc, &mut ic, &mut sic] {
+        v.resize(4, zero);
+    }
+    let mut norm4 = normalized.clone();
+    norm4.resize(4, zero);
+    // The runtime names B8G8R8A8 and A2R10G10B10 UNORM with selectors Z, Y, X, W
+    let kfff = l.u(0xFFF);
+    let selectors = l.uop(Op::BitwiseAnd, &[d3, kfff]);
+    let kbgra = l.u(0xF2E);
+    let bgra = l.bop(Op::IEqual, &[selectors, kbgra]);
+    let red = l.select_u(bgra, norm4[2], norm4[0]);
+    let blue = l.select_u(bgra, norm4[0], norm4[2]);
+    let uview = [red, norm4[1], blue, norm4[3]];
+    // 2-component MUBUF stores infer COMP_SWAP from DST_SEL X/Y/Z (measured on gfx1036): XY01 (x, y), YX01 (y, x),
+    // XYZW (x, w), YXZW and ZYXW (w, x); MTBUF stores (x, y)
+    let two: Vec<Id> = if tbuffer {
+        [&norm4, &fc, &ic, &sic]
+            .iter()
+            .flat_map(|v| v[..2].to_vec())
+            .collect()
+    } else {
+        let (k0, k3, k6) = (l.u(0), l.u(3), l.u(6));
+        let sx = l.uop(Op::BitFieldUExtract, &[d3, k0, k3]);
+        let sy = l.uop(Op::BitFieldUExtract, &[d3, k3, k3]);
+        let sz = l.uop(Op::BitFieldUExtract, &[d3, k6, k3]);
+        let k4 = l.u(4);
+        let sy_reg = l.bop(Op::UGreaterThanEqual, &[sy, k4]);
+        let sz_reg = l.bop(Op::UGreaterThanEqual, &[sz, k4]);
+        let sz_const = l.bop(Op::LogicalNot, &[sz_reg]);
+        let use_y = l.bop(Op::LogicalAnd, &[sy_reg, sz_const]);
+        let sx_ne4 = l.bop(Op::INotEqual, &[sx, k4]);
+        let yz = l.bop(Op::LogicalOr, &[sy_reg, sz_reg]);
+        let rev = l.bop(Op::LogicalAnd, &[sx_ne4, yz]);
+        let mut out = Vec::new();
+        for v in [&norm4, &fc, &ic, &sic] {
+            let sec = l.select_u(use_y, v[1], v[3]);
+            out.push(l.select_u(rev, sec, v[0]));
+            out.push(l.select_u(rev, v[0], sec));
+        }
+        out
+    };
+    let (k12, k7) = (l.u(12), l.u(7));
+    let v_fmt = l.uop(Op::BitFieldUExtract, &[d3, k12, k7]);
+    let (fmt, size, fixed_size, mut ok) = match (tbuffer, format) {
+        (true, Some(f)) => {
+            let f = u32::from(f);
+            let known = super::format_tables::FORMAT_SIZE
+                .get(f as usize)
+                .copied()
+                .unwrap_or(0);
+            if known == 0 {
+                return Err(());
+            }
+            let end = l.ul(u64::from(known));
+            let ok = l.in_range_to(&a, end);
+            // A V# FORMAT of 0 disables the store, though MTBUF brings its own (measured on gfx1035)
+            let bound = l.ne0(v_fmt);
+            let ok = l.bop(Op::LogicalAnd, &[ok, bound]);
+            (l.u(f), l.u(known), Some(known), ok)
+        }
+        (false, _) => {
+            let size = l.fmt_size_of(v_fmt);
+            let unknown = l.bop(Op::IEqual, &[size, zero]);
+            let k4 = l.u(4);
+            let elem = l.select_u(unknown, k4, size);
+            let end = l.op(Op::UConvert, wide, &[elem]);
+            (v_fmt, size, None, l.in_range_to(&a, end))
+        }
+        _ => return Err(()),
+    };
+    let k4 = l.u(4);
+    let small_fmt = l.bop(Op::ULessThanEqual, &[size, k4]);
+    let not_scratch = l.bop(Op::LogicalNot, &[a.scratch]);
+    let allowed = l.bop(Op::LogicalOr, &[not_scratch, small_fmt]);
+    ok = l.bop(Op::LogicalAnd, &[ok, allowed]);
+    let mut lists = [0; 28];
+    let groups: [&[Id]; 5] = [&fc, &norm4, &uview, &ic, &sic];
+    for (g, v) in groups.iter().enumerate() {
+        lists[4 * g..4 * g + 4].copy_from_slice(&v[..4]);
+    }
+    lists[20..28].copy_from_slice(&two);
+    let words = l.fmt_encode(fmt, &lists);
+    let g = l.guard_id(guard);
+    let go = l.bop(Op::LogicalAnd, &[g, ok]);
+    let merge = l.begin_if(go);
+    let arr = l.psb_words(a.addr);
+    for k in 0..4u32 {
+        let w = l.m.value(Op::CompositeExtract, l.t.uint, &[words, k]);
+        let inner = match fixed_size {
+            Some(s) if s >= 4 * (k + 1) => None,
+            Some(_) => continue,
+            None => {
+                let kk = l.u(4 * (k + 1));
+                let big = l.bop(Op::UGreaterThanEqual, &[size, kk]);
+                Some(l.begin_if(big))
+            }
+        };
+        let kk = l.u(k);
+        let p = l.psb_word(arr, kk);
+        l.store_word(p, w);
+        if let Some(m) = inner {
+            l.end_if(m);
+        }
+    }
+    // A 1- or 2-byte element: merged into its dword so the neighbours are kept
+    let small = match fixed_size {
+        Some(s) if s < 4 => None,
+        Some(_) => {
+            return {
+                l.end_if(merge);
+                Ok(())
+            };
+        }
+        None => {
+            let one = l.u(1);
+            let sm1 = l.uop(Op::ISub, &[size, one]);
+            let k2 = l.u(2);
+            let c = l.bop(Op::ULessThan, &[sm1, k2]);
+            Some(l.begin_if(c))
+        }
+    };
+    let w0 = l.m.value(Op::CompositeExtract, l.t.uint, &[words, 0]);
+    let alo = l.uop(Op::UConvert, &[a.addr]);
+    let k3 = l.u(3);
+    let lo3 = l.uop(Op::BitwiseAnd, &[alo, k3]);
+    let lo64 = l.op(Op::UConvert, wide, &[lo3]);
+    let al = l.op(Op::ISub, wide, &[a.addr, lo64]);
+    let sh8 = l.uop(Op::ShiftLeftLogical, &[alo, k3]);
+    let k24 = l.u(24);
+    let sh24 = l.uop(Op::BitwiseAnd, &[sh8, k24]);
+    let darr = l.psb_words(al);
+    let ap = l.psb_word(darr, zero);
+    let one = l.u(1);
+    let is1 = l.bop(Op::IEqual, &[size, one]);
+    let (kff, kffff) = (l.u(0xFF), l.u(0xFFFF));
+    let mk = l.select_u(is1, kff, kffff);
+    let mks = l.uop(Op::ShiftLeftLogical, &[mk, sh24]);
+    let inv = l.uop(Op::Not, &[mks]);
+    let val = l.uop(Op::BitwiseAnd, &[w0, mk]);
+    let vs = l.uop(Op::ShiftLeftLogical, &[val, sh24]);
+    let (device, relaxed) = (l.u(1), l.u(0));
+    l.op(Op::AtomicAnd, l.t.uint, &[ap, device, relaxed, inv]);
+    l.op(Op::AtomicOr, l.t.uint, &[ap, device, relaxed, vs]);
+    if let Some(m) = small {
+        l.end_if(m);
+    }
+    l.end_if(merge);
+    Ok(())
+}

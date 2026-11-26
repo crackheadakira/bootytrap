@@ -146,6 +146,8 @@ spirv_enum! {
         SMod = 139,
         SRem = 138,
         ConstantComposite = 44,
+        AtomicAnd = 240,
+        AtomicOr = 241,
     }
 }
 
@@ -176,6 +178,7 @@ spirv_enum! {
         NMin = 79,
         NMax = 80,
         UnpackHalf2x16 = 62,
+        SClamp = 45,
     }
 }
 
