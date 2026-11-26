@@ -93,6 +93,7 @@ void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint
 }
 
 bool sync_title_arena(std::uint64_t va, std::uint64_t size);
+bool mirror_in_arena(const std::uint8_t* mirror);
 void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_t size);
 
 // DEBUG: the 64 KiB pages submissions read as memory (buffer bindings and descriptors), for the residency report.
@@ -121,17 +122,21 @@ void take_pending_references(std::unordered_set<std::uint64_t>& out) {
 void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
     if (!va || !size) return;
     note_referenced(va, size);
+    // Slab memory: the window shows the title's own bytes at its VAs, so only a mirror with a buffer of its own
+    // (create_mirror_buffer's last case) still needs a copy
+    const bool slab = rt::d3d12_xs::title_slab_backed(va, size);
     {
         std::shared_lock lock(g_mirrors_mutex);
         for (const TitleMirror& m : g_mirrors) {
             if (va < m.va || va >= m.va + m.size) continue;
             const std::uint64_t offset = va - m.va;
+            if (slab && (m.mirror == m.title || mirror_in_arena(m.mirror))) return;
             copy_readable(m.mirror + offset, reinterpret_cast<std::uint64_t>(m.title) + offset,
                           std::min(size, m.size - offset));
             return;
         }
     }
-    sync_title_arena(va, size);
+    if (!slab) sync_title_arena(va, size);
 }
 
 namespace {
@@ -1242,6 +1247,10 @@ struct DeviceState {
         std::unordered_map<std::uint64_t, SectionPage> mapped;  // VA -> the title page slot 31 / XMem mapped there
         std::unordered_map<std::uint64_t, SectionPage> bound;   // VA -> the title page bound there
         std::unordered_map<SectionPage, Backed, SectionPageHash> backed;
+        // Title memory in GPU memory slabs (title_memory.h): VA -> the slab memory and offset bound there itself, no
+        // slot and no copy (XMem's slab events)
+        std::unordered_map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> direct;
+        std::uint64_t direct_bound = 0;
         std::vector<WindowBlock> blocks;
         std::vector<std::uint32_t> free_slots;
         std::deque<std::pair<std::uint64_t, std::uint32_t>> quarantine;  // (flush it was freed at, slot)
@@ -1475,6 +1484,11 @@ struct DeviceState {
             const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(p.section, size));
             if (view && p.offset + Window::kPage <= size) std::memcpy(cpu, view + p.offset + (va - page), n);
         };
+        if (const auto it = window.direct.find(page); it != window.direct.end()) {
+            cpu_of({reinterpret_cast<void*>(it->second.first), it->second.second});
+            std::memcpy(gpu, cpu, n);  // the same bytes: the slab is what the window binds there
+            return "slab page";
+        }
         if (const auto it = window.bound.find(page); it != window.bound.end()) {
             cpu_of(it->second);
             if (const auto b = window.backed.find(it->second); b != window.backed.end()) {
@@ -1683,6 +1697,34 @@ struct DeviceState {
         };
         std::unordered_set<std::uint64_t> referenced;
         for (const auto& e : window.events) {
+            if (e.slab && e.va != ~std::uint64_t(0)) {
+                if (e.va % Window::kPage || e.va >= window.size) {
+                    static std::atomic<int> logged{0};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                        BT_WARN("d3d12", "GPU window: slab page at 0x%llx is outside it\n",
+                                static_cast<unsigned long long>(e.va));
+                    continue;
+                }
+                unbind(e.va);
+                window.mapped.erase(e.va);
+                if (e.section) {
+                    const auto memory = reinterpret_cast<VkDeviceMemory>(e.section);
+                    window.direct[e.va] = {memory, e.offset};
+                    pages[e.va] = {memory, e.offset};
+                    if (e.va < window.arena_bound) window.title_pages.insert(e.va);
+                    std::lock_guard lock(window.bound_mutex);
+                    window.bound_pages.insert(e.va);
+                    ++window.direct_bound;
+                } else if (window.direct.erase(e.va)) {
+                    if (e.va < window.arena_bound) window.title_pages.erase(e.va);
+                    {
+                        std::lock_guard lock(window.bound_mutex);
+                        window.bound_pages.erase(e.va);
+                    }
+                    pages[e.va] = fallback(e.va);
+                }
+                continue;
+            }
             if (e.va == ~std::uint64_t(0)) {  // DirectStorage wrote the page: its copy, if it has one, follows
                 if (const auto it = window.backed.find({e.section, e.offset}); it != window.backed.end()) {
                     section_recopy_check = recopy_check_on();
@@ -1696,6 +1738,11 @@ struct DeviceState {
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
                     BT_DEBUG("d3d12", "GPU window: page 0x%llx is outside it\n", static_cast<unsigned long long>(e.va));
                 continue;
+            }
+            if (const auto d = window.direct.find(e.va); d != window.direct.end()) {  // slab memory bound there
+                if (!e.section) continue;  // not slot 31's page to unmap
+                window.direct.erase(d);
+                if (e.va < window.arena_bound) window.title_pages.erase(e.va);
             }
             unbind(e.va);  // a remap or an unmap ends what was bound there
             if (e.section) {
@@ -1726,6 +1773,10 @@ struct DeviceState {
                         "title\n", (unsigned long long)mirror_unchanged, (unsigned long long)mirror_recopies,
                         (unsigned long long)mirror_overwrites, (unsigned long long)mirror_both,
                         overwritten_pages.size(), (unsigned long long)mirror_cpu_changes);
+            if (window.direct_bound && window.flushes % 4096 == 0)
+                BT_INFO("d3d12", "GPU window: %zu slab pages bound now (%llu MiB), %zu slot pages\n",
+                        window.direct.size(), static_cast<unsigned long long>(window.direct.size() >> 4),
+                        window.bound.size());
             if (window.cpu_pages_bound && window.flushes % 4096 == 0)
                 BT_INFO("d3d12", "GPU window: %zu title CPU pages bound as mirror pages now (%llu bound in all)\n",
                         window.cpu_pages.size(), static_cast<unsigned long long>(window.cpu_pages_bound));
@@ -1741,7 +1792,7 @@ struct DeviceState {
             }
         }
         for (const std::uint64_t va : referenced) {
-            if (va >= window.size) continue;
+            if (va >= window.size || window.direct.count(va)) continue;
             if (const auto it = window.bound.find(va); it != window.bound.end()) {
                 if (!it->second.section) {
                     if (const auto b = window.backed.find(it->second); b != window.backed.end()) {
@@ -2857,6 +2908,11 @@ void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_
     }
 }
 
+bool mirror_in_arena(const std::uint8_t* mirror) {
+    const DeviceState* state = g_arena_state;
+    return state && state->arena.mapped && mirror >= state->arena.mapped && mirror < state->arena.mapped + state->arena.size;
+}
+
 // Title memory the GPU reads that no layer resource covers (a constant ring in an XMem allocation, say) is copied
 // to the same VA in the arena, where shaders read it. Its 64 KiB pages are taken out of the arena's free list on first
 // use; a page the layer already handed out is left alone.
@@ -2865,6 +2921,7 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || va >= state->arena.size) return false;
     size = std::min<std::uint64_t>(size, state->arena.size - va);
+    if (rt::d3d12_xs::title_slab_backed(va, size)) return true;
     auto& pages = g_title_arena_pages;
     constexpr std::uint64_t kPage = 64 * 1024;
     std::lock_guard lock(g_title_arena_mutex);
@@ -3548,11 +3605,17 @@ namespace {
 // size, capped at 4 MiB as a root view is)
 void collect_table_buffers(std::uint64_t table, unsigned count, std::unordered_map<std::uint64_t, std::uint64_t>& ranges) {
     DeviceState* state = g_arena_state;
-    if (!state || !state->arena.mapped || !table || table + count * descriptor_size > state->arena.size) return;
-    if (!state->arena_backed(table, count * descriptor_size)) return;
+    if (!state || !state->arena.mapped || !table) return;
     // One read of the whole table: the arena is BAR-mapped device memory, where every small read is a round trip
     std::vector<std::uint8_t> copy(std::size_t(count) * descriptor_size);
-    std::memcpy(copy.data(), state->arena.mapped + table, copy.size());
+    // A table in slab memory is read where the title wrote it, wherever it is: the arena's copy is no longer kept
+    if (rt::d3d12_xs::title_slab_backed(table, copy.size())) {
+        copy_readable(copy.data(), table, copy.size());
+    } else {
+        if (table + count * descriptor_size > state->arena.size) return;
+        if (!state->arena_backed(table, count * descriptor_size)) return;
+        std::memcpy(copy.data(), state->arena.mapped + table, copy.size());
+    }
     for (unsigned i = 0; i < count; ++i) {
         std::uint32_t d[4];
         std::memcpy(d, copy.data() + std::size_t(i) * descriptor_size, sizeof(d));
@@ -4287,7 +4350,9 @@ public:
         // In the arena at the title's own VA when it reaches that far (BOOTYTRAP_ARENA_MB): shaders address memory as
         // heap base + VA, so only there do their loads find the mirrored bytes.
         if (device_.arena.mapped && device_.arena_reserve(start, desc_.Width)) {
-            mapped_ = device_.arena.mapped + start;
+            // Slab memory: the window binds the title's pages there, so the title's bytes are the buffer's
+            const bool slab = rt::d3d12_xs::title_slab_backed(start, desc_.Width);
+            mapped_ = slab ? address : device_.arena.mapped + start;
             va_ = start;
             bootytrap::ResourceBinding binding{};
             binding.size = desc_.Width;
@@ -13270,6 +13335,31 @@ void init_slabs(const VulkanDeviceInfo& info) {
 
 bootytrap::title_memory::Slabs* title_memory_slabs() {
     return g_slabs_ready.load(std::memory_order_acquire) ? &g_slabs : nullptr;
+}
+
+rt::xmem::TitleSlabs title_slab_api() {
+    using namespace bootytrap::title_memory;
+    if (!g_slabs_ready.load(std::memory_order_acquire)) return {};
+    rt::xmem::TitleSlabs api{};
+    api.allocate = [](rt::xmem::SlabPlacement placement, std::uint64_t bytes, rt::xmem::SlabRun& out) {
+        const auto pages =
+            g_slabs.allocate(placement == rt::xmem::SlabPlacement::vram ? Placement::vram : Placement::gtt, bytes);
+        if (!pages) return false;
+        out = {reinterpret_cast<std::uint64_t>(pages->memory), pages->offset, pages->bytes};
+        return true;
+    };
+    api.free = [](const rt::xmem::SlabRun& run) {
+        g_slabs.free({reinterpret_cast<VkDeviceMemory>(run.memory), run.offset, run.bytes});
+    };
+    api.map = [](const rt::xmem::SlabRun& run, void* address) {
+        return g_slabs.map({reinterpret_cast<VkDeviceMemory>(run.memory), run.offset, run.bytes}, 0, run.bytes,
+                           address) == address;
+    };
+    api.unmap = [](std::uint64_t memory, void* address, std::uint64_t bytes) {
+        return g_slabs.unmap(reinterpret_cast<VkDeviceMemory>(memory), address, bytes);
+    };
+    api.size = [](std::uint64_t memory) { return std::uint64_t(g_slabs.size(reinterpret_cast<VkDeviceMemory>(memory))); };
+    return api;
 }
 
 HRESULT create_vulkan_core(QueueTestSettings queue_test_settings) {

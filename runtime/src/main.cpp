@@ -752,7 +752,7 @@ int wmain(int argc, wchar_t** argv) {
     rt::d3d12::set_written_query(&rt::xmem::title_written);
     rt::dstorage::set_pages_io(&rt::xmem::pages_io);
     rt::d3d12_xs::set_gpu_pages({&rt::xmem::take_gpu_events, &rt::xmem::section_view, &rt::xmem::backing,
-                                    &rt::xmem::take_gpu_written});
+                                    &rt::xmem::take_gpu_written, &rt::xmem::slab_backed});
     if (const char* stacks = std::getenv("BOOTYTRAP_STACKS"))
         CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(stacks), 0, nullptr));
     bootytrap::run_report::build_id() = BOOTYTRAP_BUILD_ID;
@@ -974,6 +974,8 @@ int wmain(int argc, wchar_t** argv) {
         if (const char* backend = std::getenv("BOOTYTRAP_D3D12"); backend && std::strcmp(backend, "vulkan") == 0) {
             if (FAILED(rt::d3d12::create_vulkan_core(rt::d3d12::QueueTestSettings::ignore)))
                 std::fprintf(stderr, "warning: the Vulkan device could not be made at startup\n");
+            else if (const rt::xmem::TitleSlabs slabs = rt::d3d12::title_slab_api(); slabs.allocate)
+                rt::xmem::set_title_slabs(slabs);
         }
 #endif
         const int code = rt::process::run_entry(main_module.base + main_module.entry_rva);
