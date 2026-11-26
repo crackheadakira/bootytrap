@@ -1,0 +1,511 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use victory_shader::structure::{LaneExit, Structured};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Term {
+    Jump(usize),
+    Branch(usize, usize),
+
+    /// Arm `i` for edges whose `exit_arm` is `i` (a loop's exit dispatch)
+    Switch(Vec<usize>),
+    Return,
+    Unreachable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Merge {
+    None,
+    Selection(usize),
+    Loop { merge: usize, cont: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Block(usize),
+
+    /// What the original block's branch became after its loop header was split off
+    Branch(usize),
+    Forward,
+    Continue,
+    Exit,
+    DeadMerge,
+}
+
+#[derive(Clone, Debug)]
+pub struct Node {
+    pub origin: Origin,
+    pub term: Term,
+    pub merge: Merge,
+}
+
+#[derive(Debug, Default)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub order: Vec<usize>,
+
+    /// (node, successor slot) -> the arm of the exit dispatch that edge takes
+    pub exit_arm: HashMap<(usize, usize), usize>,
+    pub loops: usize,
+    pub forwarders: usize,
+    pub dead_merges: usize,
+}
+
+impl Term {
+    pub fn succ(&self) -> Vec<usize> {
+        match self {
+            Term::Jump(t) => vec![*t],
+            Term::Branch(a, b) => vec![*a, *b],
+            Term::Switch(arms) => arms.clone(),
+            Term::Return | Term::Unreachable => vec![],
+        }
+    }
+
+    fn retarget(&mut self, slot: usize, to: usize) {
+        match self {
+            Term::Jump(t) => *t = to,
+            Term::Branch(a, b) => *(if slot == 0 { a } else { b }) = to,
+            Term::Switch(arms) => arms[slot] = to,
+            Term::Return | Term::Unreachable => unreachable!("no successor slot {slot}"),
+        }
+    }
+}
+
+impl Graph {
+    fn add(&mut self, origin: Origin, term: Term) -> usize {
+        self.nodes.push(Node {
+            origin,
+            term,
+            merge: Merge::None,
+        });
+        self.nodes.len() - 1
+    }
+
+    fn succ(&self) -> Vec<Vec<usize>> {
+        self.nodes.iter().map(|n| n.term.succ()).collect()
+    }
+}
+
+/// The per-lane graph VIctory leaves, as SPIR-V constructs: each loop gets one continue block and one merge (a
+/// dispatch when it leaves to several places), loop headers keep no branch of their own, and each selection merges at
+/// its immediate post-dominator, a forwarding block where that block already merges another construct, or an
+/// unreachable block where its arms only leave by break, continue or return
+pub fn structurize(blocks: usize, st: &Structured) -> Result<Graph, String> {
+    let mut g = Graph::default();
+    for (b, term) in lane_terms(blocks, st)?.into_iter().enumerate() {
+        g.add(Origin::Block(b), term);
+    }
+    loops(&mut g)?;
+    selections(&mut g)?;
+    order(&mut g);
+    Ok(g)
+}
+
+/// Each block's way out as one lane takes it
+pub fn lane_terms(blocks: usize, st: &Structured) -> Result<Vec<Term>, String> {
+    let mut out = Vec::with_capacity(blocks);
+    for (b, exit) in st.exits.iter().enumerate().take(blocks) {
+        let term = match *exit {
+            LaneExit::Jump(t) => Term::Jump(t),
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } if taken == not_taken => Term::Jump(taken),
+            // An arm no lane entering the block can take is no edge (the then part's skip of the else: VIctory's
+            // lane_edge in emit/lower.rs)
+            LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } => {
+                let reach = st.reach[b];
+                let take = st.bools.meet(&[(reach, true), (when, true)]);
+                let fall = st.bools.meet(&[(reach, true), (when, false)]);
+                match (take, fall) {
+                    (true, true) => Term::Branch(taken, not_taken),
+                    (true, false) => Term::Jump(taken),
+                    (false, true) => Term::Jump(not_taken),
+                    (false, false) => Term::Unreachable,
+                }
+            }
+            LaneExit::End => Term::Return,
+            LaneExit::Indirect => return Err("indirect branch (s_setpc)".into()),
+        };
+        out.push(term);
+    }
+    Ok(out)
+}
+
+// Cooper, Harvey and Kennedy over the given successor lists from `entry`; None where unreachable
+fn dominators(succ: &[Vec<usize>], entry: usize) -> (Vec<Option<usize>>, Vec<usize>) {
+    let n = succ.len();
+    let rpo = rpo(succ, entry);
+    let mut index = vec![usize::MAX; n];
+    for (i, &v) in rpo.iter().enumerate() {
+        index[v] = i;
+    }
+    let mut preds = vec![Vec::new(); n];
+    for (v, s) in succ.iter().enumerate() {
+        if index[v] == usize::MAX {
+            continue;
+        }
+        for &w in s {
+            preds[w].push(v);
+        }
+    }
+    let mut idom: Vec<Option<usize>> = vec![None; n];
+    idom[entry] = Some(entry);
+    let intersect = |idom: &[Option<usize>], mut a: usize, mut b: usize| {
+        while a != b {
+            while index[a] > index[b] {
+                a = idom[a].unwrap();
+            }
+            while index[b] > index[a] {
+                b = idom[b].unwrap();
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &v in rpo.iter().skip(1) {
+            let mut new = None;
+            for &p in &preds[v] {
+                if idom[p].is_some() {
+                    new = Some(match new {
+                        None => p,
+                        Some(q) => intersect(&idom, p, q),
+                    });
+                }
+            }
+            if new.is_some() && idom[v] != new {
+                idom[v] = new;
+                changed = true;
+            }
+        }
+    }
+    (idom, rpo)
+}
+
+fn rpo(succ: &[Vec<usize>], entry: usize) -> Vec<usize> {
+    let mut seen = vec![false; succ.len()];
+    let mut post = Vec::new();
+    let mut stack = vec![(entry, 0usize)];
+    seen[entry] = true;
+    while let Some(&mut (v, ref mut i)) = stack.last_mut() {
+        if let Some(&w) = succ[v].get(*i) {
+            *i += 1;
+            if !seen[w] {
+                seen[w] = true;
+                stack.push((w, 0));
+            }
+        } else {
+            post.push(v);
+            stack.pop();
+        }
+    }
+    post.reverse();
+    post
+}
+
+fn dominates(idom: &[Option<usize>], a: usize, mut b: usize) -> bool {
+    loop {
+        if a == b {
+            return true;
+        }
+        match idom[b] {
+            Some(p) if p != b => b = p,
+            _ => return false,
+        }
+    }
+}
+
+// Loop body: the header and what reaches a latch without passing it
+fn body(succ: &[Vec<usize>], header: usize, latches: &[usize]) -> BTreeSet<usize> {
+    let mut preds = vec![Vec::new(); succ.len()];
+    for (v, s) in succ.iter().enumerate() {
+        for &w in s {
+            preds[w].push(v);
+        }
+    }
+    let mut body = BTreeSet::from([header]);
+    let mut work: Vec<usize> = latches.to_vec();
+    while let Some(v) = work.pop() {
+        if body.insert(v) {
+            work.extend(preds[v].iter().copied());
+        }
+    }
+    body
+}
+
+fn loops(g: &mut Graph) -> Result<(), String> {
+    let succ = g.succ();
+    let (idom, rpo) = dominators(&succ, 0);
+    let mut index = vec![usize::MAX; succ.len()];
+    for (i, &v) in rpo.iter().enumerate() {
+        index[v] = i;
+    }
+    let mut headers: Vec<usize> = Vec::new();
+    for &v in &rpo {
+        for &w in &succ[v] {
+            if index[w] <= index[v] {
+                if !dominates(&idom, w, v) {
+                    return Err("irreducible control flow".into());
+                }
+                if !headers.contains(&w) {
+                    headers.push(w);
+                }
+            }
+        }
+    }
+    // Innermost first: a loop nested in another has the smaller body
+    let mut sized: Vec<(usize, usize)> = headers
+        .iter()
+        .map(|&h| {
+            let latches: Vec<usize> = (0..succ.len())
+                .filter(|&v| succ[v].contains(&h) && dominates(&idom, h, v))
+                .collect();
+            (body(&succ, h, &latches).len(), h)
+        })
+        .collect();
+    sized.sort();
+    for (_, h) in sized {
+        normalize_loop(g, h)?;
+        g.loops += 1;
+    }
+    Ok(())
+}
+
+fn normalize_loop(g: &mut Graph, h: usize) -> Result<(), String> {
+    let succ = g.succ();
+    let (idom, _) = dominators(&succ, 0);
+    let latches: Vec<usize> = (0..succ.len())
+        .filter(|&v| succ[v].contains(&h) && idom[v].is_some() && dominates(&idom, h, v))
+        .collect();
+    let body = body(&succ, h, &latches);
+    let cont = g.add(Origin::Continue, Term::Jump(h));
+    for &l in &latches {
+        for (slot, t) in g.nodes[l].term.succ().into_iter().enumerate() {
+            if t == h {
+                g.nodes[l].term.retarget(slot, cont);
+            }
+        }
+    }
+    let mut exits: Vec<(usize, usize, usize)> = Vec::new();
+    let mut targets: Vec<usize> = Vec::new();
+    for &v in &body {
+        for (slot, t) in g.nodes[v].term.succ().into_iter().enumerate() {
+            if t != cont && !body.contains(&t) {
+                exits.push((v, slot, t));
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+        }
+    }
+    let merge = match targets.len() {
+        0 => {
+            g.dead_merges += 1;
+            g.add(Origin::DeadMerge, Term::Unreachable)
+        }
+        1 => g.add(Origin::Exit, Term::Jump(targets[0])),
+        _ => g.add(Origin::Exit, Term::Switch(targets.clone())),
+    };
+    for (v, slot, t) in exits {
+        g.nodes[v].term.retarget(slot, merge);
+        if targets.len() > 1 {
+            g.exit_arm
+                .insert((v, slot), targets.iter().position(|&x| x == t).unwrap());
+        }
+    }
+    // The header's own branch moves to a block of its own: a loop header carries no selection
+    if !matches!(g.nodes[h].term, Term::Jump(_)) {
+        let term = std::mem::replace(&mut g.nodes[h].term, Term::Unreachable);
+        let origin = match g.nodes[h].origin {
+            Origin::Block(b) => Origin::Branch(b),
+            o => o,
+        };
+        let split = g.add(origin, term);
+        for slot in 0..g.nodes[split].term.succ().len() {
+            if let Some(arm) = g.exit_arm.remove(&(h, slot)) {
+                g.exit_arm.insert((split, slot), arm);
+            }
+        }
+        g.nodes[h].term = Term::Jump(split);
+    }
+    if g.nodes[h].merge != Merge::None {
+        return Err(format!("block {h} heads two constructs"));
+    }
+    g.nodes[h].merge = Merge::Loop { merge, cont };
+    Ok(())
+}
+
+fn selections(g: &mut Graph) -> Result<(), String> {
+    let mut claimed: HashSet<usize> = HashSet::new();
+    let mut loop_parts: HashSet<usize> = HashSet::new();
+    for n in &g.nodes {
+        if let Merge::Loop { merge, cont } = n.merge {
+            claimed.insert(merge);
+            loop_parts.insert(merge);
+            loop_parts.insert(cont);
+        }
+    }
+    let headers: HashSet<usize> = g
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| matches!(n.merge, Merge::Loop { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    let mut done: HashSet<usize> = HashSet::new();
+    loop {
+        // Recomputed after every change: a forwarding block moves post-dominators
+        collapse(g);
+        let succ = g.succ();
+        let (idom, rpo) = dominators(&succ, 0);
+        let Some(b) = rpo.iter().copied().find(|&b| {
+            !done.contains(&b) && matches!(g.nodes[b].term, Term::Branch(..) | Term::Switch(_))
+        }) else {
+            return Ok(());
+        };
+        done.insert(b);
+        let pdom = post_dominator(&succ, &g.nodes, b);
+        let merge = match pdom {
+            Some(p)
+                if !loop_parts.contains(&p) && !claimed.contains(&p) && !headers.contains(&p) =>
+            {
+                p
+            }
+            Some(p) if !loop_parts.contains(&p) => forward(g, &idom, b, p),
+            _ => {
+                g.dead_merges += 1;
+                g.add(Origin::DeadMerge, Term::Unreachable)
+            }
+        };
+        claimed.insert(merge);
+        g.nodes[b].merge = Merge::Selection(merge);
+    }
+}
+
+// The immediate post-dominator of `b` with back edges cut (a continue block ends its loop body): None where the arms
+// only meet past the end
+fn post_dominator(succ: &[Vec<usize>], nodes: &[Node], b: usize) -> Option<usize> {
+    let n = succ.len();
+    let exit = n;
+    let mut rev = vec![Vec::new(); n + 1];
+    for (v, s) in succ.iter().enumerate() {
+        if matches!(nodes[v].origin, Origin::Continue) || s.is_empty() {
+            rev[exit].push(v);
+            continue;
+        }
+        for &w in s {
+            rev[w].push(v);
+        }
+    }
+    let (ipdom, _) = dominators(&rev, exit);
+    match ipdom[b] {
+        Some(p) if p != exit && p != b => Some(p),
+        _ => None,
+    }
+}
+
+// A block that takes over the edges into `p` from inside the construct `b` heads, so `b` merges there and `p` stays the
+// merge of the construct that claimed it
+fn forward(g: &mut Graph, idom: &[Option<usize>], b: usize, p: usize) -> usize {
+    let f = g.add(Origin::Forward, Term::Jump(p));
+    g.forwarders += 1;
+    for v in 0..g.nodes.len() - 1 {
+        if idom.get(v).copied().flatten().is_none() || !dominates(idom, b, v) || v == p {
+            continue;
+        }
+        for (slot, t) in g.nodes[v].term.succ().into_iter().enumerate() {
+            if t == p {
+                g.nodes[v].term.retarget(slot, f);
+            }
+        }
+    }
+    f
+}
+
+// A branch whose arms now meet at one block is a jump there, unless they pick different arms of an exit dispatch
+fn collapse(g: &mut Graph) {
+    for v in 0..g.nodes.len() {
+        if let Term::Branch(a, b) = g.nodes[v].term
+            && a == b
+            && g.exit_arm.get(&(v, 0)) == g.exit_arm.get(&(v, 1))
+        {
+            g.nodes[v].term = Term::Jump(a);
+            if let Some(arm) = g.exit_arm.remove(&(v, 0)) {
+                g.exit_arm.remove(&(v, 1));
+                g.exit_arm.insert((v, 0), arm);
+            }
+        }
+    }
+}
+
+fn order(g: &mut Graph) {
+    let succ = g.succ();
+    let mut order = rpo(&succ, 0);
+    let mut reached: HashSet<usize> = order.iter().copied().collect();
+    // Merges and continue targets nothing reaches still have to be declared, with what they lead to
+    let mut i = 0;
+    while i < order.len() {
+        let v = order[i];
+        let named = match g.nodes[v].merge {
+            Merge::None => vec![],
+            Merge::Selection(m) => vec![m],
+            Merge::Loop { merge, cont } => vec![merge, cont],
+        };
+        for w in named.into_iter().chain(g.nodes[v].term.succ()) {
+            if reached.insert(w) {
+                order.push(w);
+            }
+        }
+        i += 1;
+    }
+    g.order = order;
+}
+
+/// Edges that leave a selection other than to its merge or to the innermost enclosing loop's merge or continue
+/// target, as (selection header, edge source, edge target)
+pub fn violations(g: &Graph) -> Vec<(usize, usize, usize)> {
+    let succ = g.succ();
+    let (idom, _) = dominators(&succ, 0);
+    let reached = |v: usize| idom[v].is_some();
+    let loops: Vec<(usize, usize, usize)> = g
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(h, n)| match n.merge {
+            Merge::Loop { merge, cont } if reached(h) => Some((h, merge, cont)),
+            _ => None,
+        })
+        .collect();
+    let inside = |v: usize, h: usize, m: usize| {
+        reached(v) && dominates(&idom, h, v) && !(reached(m) && dominates(&idom, m, v))
+    };
+    let mut out = Vec::new();
+    for (b, n) in g.nodes.iter().enumerate() {
+        let Merge::Selection(m) = n.merge else {
+            continue;
+        };
+        if !reached(b) {
+            continue;
+        }
+        let innermost = loops
+            .iter()
+            .filter(|&&(h, lm, _)| h != b && inside(b, h, lm))
+            .min_by_key(|&&(h, lm, _)| (0..succ.len()).filter(|&v| inside(v, h, lm)).count());
+        for v in (0..succ.len()).filter(|&v| inside(v, b, m)) {
+            for &t in &succ[v] {
+                let ok = t == m
+                    || inside(t, b, m)
+                    || innermost.is_some_and(|&(_, lm, lc)| t == lm || t == lc);
+                if !ok {
+                    out.push((b, v, t));
+                }
+            }
+        }
+    }
+    out
+}

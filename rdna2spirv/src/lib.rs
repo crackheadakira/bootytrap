@@ -4,6 +4,7 @@
 pub mod cfg_structure;
 pub mod codegen;
 pub mod dxbc;
+pub mod emit;
 pub mod front;
 pub mod fssm;
 pub mod ir;
@@ -12,4 +13,5 @@ pub mod prelude;
 pub mod pystr;
 pub mod shader_meta;
 pub mod spirv;
+pub mod structurize;
 pub mod synth;
