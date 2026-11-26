@@ -1398,7 +1398,7 @@ private:
                       : bootytrap::IndexBufferView{};
     }
 
-    void record_dispatch(UINT x, UINT y, UINT z) {
+    void record_dispatch(UINT x, UINT y, UINT z, std::array<std::uint32_t, 3> thread_limit = {}) {
         if (!compute_pipeline_ || !compute_.layout) return check(false);
         auto data = compute_.data;
         // s[0:1]: the root arguments (the user data from s4 to the layout's end) as an array in memory, as the console
@@ -1412,8 +1412,20 @@ private:
                 if (argument_blocks_.empty() || argument_blocks_.back() != block) argument_blocks_.push_back(block);
             }
         }
-        check(list_.dispatch({compute_pipeline_, data, x, y, z}));
+        bootytrap::Dispatch d{compute_pipeline_, data, x, y, z};
+        d.thread_limit = thread_limit;
+        check(list_.dispatch(d));
     }
+
+public:
+    // A console DispatchX with thread dimensions: `groups` cover `threads`, whose lanes past them start inactive
+    void dispatch_threads(std::array<UINT, 3> groups, std::array<std::uint32_t, 3> threads) {
+        if (defer([=](GraphicsCommandList& l) { l.record_dispatch(groups[0], groups[1], groups[2], threads); }, true))
+            return;
+        record_dispatch(groups[0], groups[1], groups[2], threads);
+    }
+
+private:
 
 public:
     // The upload blocks this recording's argument arrays are in: referenced at each ExecuteCommandLists, so the GPU
@@ -2094,6 +2106,13 @@ bool label_write(ID3D12GraphicsCommandList* list, const bootytrap::LabelWrite& w
     GraphicsCommandList* l = GraphicsCommandList::from(list);
     if (!l) return false;
     l->label_write(write);
+    return true;
+}
+
+bool dispatch_threads(ID3D12GraphicsCommandList* list, std::array<UINT, 3> groups, std::array<std::uint32_t, 3> threads) {
+    GraphicsCommandList* l = GraphicsCommandList::from(list);
+    if (!l) return false;
+    l->dispatch_threads(groups, threads);
     return true;
 }
 

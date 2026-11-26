@@ -429,6 +429,11 @@ std::string root_signature_summary(ID3D12RootSignature* signature, bool compute)
 // How far a pipeline's shaders read into the table each user SGPR points at, in bytes (-1: an offset known only at
 // run time, 0: none); false when not known (no library entries, or an index without table_extents).
 bool pipeline_table_extents(const void* pipeline, std::array<std::int32_t, 32>& out);
+// A compute pipeline's thread-group size (the index's local_size), for console dispatches that count threads (list
+// slot 80 with USE_THREAD_DIMENSIONS); false when not known.
+void note_local_size(std::uintptr_t id, const std::array<std::uint32_t, 3>& size, bool thread_limit);
+// `thread_limit`: the module was translated with --thread-limit, so it can run partial groups (dispatch_threads)
+bool pipeline_local_size(const void* pipeline, std::array<std::uint32_t, 3>& out, bool* thread_limit = nullptr);
 void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::ShaderEntry*>& entries);
 // Committed memory the GPU reads at its own address (the window binds referenced title CPU pages above 4 GiB): the
 // console lists' upload allocator (list slot 148) hands it out. A multiple of 64 KiB; null when none is left.
@@ -514,6 +519,10 @@ bool front_back_stencil_ref(ID3D12GraphicsCommandList8* list, UINT& front, UINT&
 // of this module's command lists.
 bool label_wait(ID3D12GraphicsCommandList* list, const bootytrap::LabelWait& wait);
 bool label_write(ID3D12GraphicsCommandList* list, const bootytrap::LabelWrite& write);
+// A dispatch of `groups` whose lanes past `threads` start inactive (a module translated with --thread-limit reads the
+// counts from push-constant dwords 36..38): the console's partial thread groups. False when `list` is not one of this
+// module's command lists.
+bool dispatch_threads(ID3D12GraphicsCommandList* list, std::array<UINT, 3> groups, std::array<std::uint32_t, 3> threads);
 
 // The console list's CopyMemoryX: `size` bytes from console VA `src_va` to `dst_va`, recorded on `list` (no PC
 // method copies by address). False when `list` is not one of this module's command lists.

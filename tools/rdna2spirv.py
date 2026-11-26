@@ -86,6 +86,12 @@ MESH_COMPUTE = False
 # "push_constant_bytes" is 128. Set 1 is unused otherwise, so set 0's update-after-bind table is unchanged.
 PC_TAIL_UBO = False
 PC_TAIL_SET, PC_TAIL_BINDING = 1, 0
+# --thread-limit: compute modules read thread counts from push-constant dwords 36..38 (0 = none; the block grows from
+# 144 to 160 bytes) and a lane whose global thread id reaches them starts inactive, as in the console's partial thread
+# groups: a DispatchX with USE_THREAD_DIMENSIONS launches only the threads it names (XboxBvhBuilder's
+# Box16/Box32Rehydration have no guard of their own). The lanes still run in the workgroup, inactive, so barriers see
+# every invocation. The index records "thread_limit_dwords": [36, 37, 38].
+THREAD_LIMIT = False
 # --f16-interp-fallback: *_f16 interps without PerVertexKHR, for devices that have VK_KHR_fragment_shader_barycentric
 # but can't use its per-vertex inputs (MoltenVK: SPIRV-Cross has no MSL form of PerVertexKHR). Every VS and mesh
 # `exp paramN` also exports the channel's two f16 halves decoded to f32, low halves at f16_half_location(N, 0) and high
@@ -15064,7 +15070,7 @@ def assemble(gen):
              for n in gen.outputs]
     # Push constants: s0..s31 user data, then the tail: the 64-bit host address of the Xbox GPU VA window (heap
     # base), the code base and, with --mesh-compute, the output address. --pc-tail-ubo moves the tail to %pc_tail.
-    tail = ["%uint"] * (6 if msc else 4)
+    tail = ["%uint"] * (6 if msc else 4) + (["%uint"] * 4 if getattr(gen, "thread_limit", False) else [])
     types += [f"%n_ud = OpConstant %uint {USER_SGPRS}", "%arr_ud = OpTypeArray %uint %n_ud",
               " ".join(["%UserData = OpTypeStruct %arr_ud"] + ([] if PC_TAIL_UBO else tail)),
               "%_ptr_PC_UserData = OpTypePointer PushConstant %UserData",
@@ -15392,6 +15398,18 @@ def assemble(gen):
         for c in range(gen.cs["tid"] + 1):
             fn += [f"%li{c} = OpCompositeExtract %uint %lci {c}",
                    f"%lip{c} = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(c)}", f"OpStore %lip{c} %li{c}"]
+        if getattr(gen, "thread_limit", False):
+            # --thread-limit: the launch mask of a partial group. A lane is active while its global thread id is under
+            # the counts in push-constant dwords 36..38 (members 5..7); 0 means no limit in that dimension.
+            for c in range(3):
+                fn += [f"%tlp{c} = OpAccessChain %_ptr_PC_uint %user_data {gen.cu(5 + c)}", f"%tl{c} = OpLoad %uint %tlp{c}",
+                       f"%tlw{c} = OpCompositeExtract %uint %wgi {c}", f"%tll{c} = OpCompositeExtract %uint %lci {c}",
+                       f"%tlb{c} = OpIMul %uint %tlw{c} {gen.cu(gen.cs['size'][c])}",
+                       f"%tlg{c} = OpIAdd %uint %tlb{c} %tll{c}",
+                       f"%tlz{c} = OpIEqual %bool %tl{c} {gen.cu(0)}", f"%tlu{c} = OpULessThan %bool %tlg{c} %tl{c}",
+                       f"%tlk{c} = OpLogicalOr %bool %tlz{c} %tlu{c}"]
+            fn += ["%tlk01 = OpLogicalAnd %bool %tlk0 %tlk1", "%tlk = OpLogicalAnd %bool %tlk01 %tlk2",
+                   "OpStore %active %tlk"]
         if gen.cs.get("tg_size"):
             # Invocation i of the group is in wave i / W (wave_lane's rule), of ceil(threads / W) waves.
             sx, sy, sz = gen.cs["size"]
@@ -16631,7 +16649,9 @@ def translate(path):
     else:
         check_printed_encodings(path, info)
     g = Gen(stage, hoist_reg_ptrs=True, cache_active=True)
-    g.exec_static_true = not any(writes_exec(i) for i in insns)
+    g.thread_limit = THREAD_LIMIT and stage == "cs"
+    # with --thread-limit, lanes can start inactive (assemble's prologue), so EXEC is never statically all-ones
+    g.exec_static_true = not g.thread_limit and not any(writes_exec(i) for i in insns)
     if stage in ("vs", "ms"):   # --f16-interp-fallback places the decoded halves clear of every param
         g.param_max = max((int(t[5:]) for i in insns if base_op(i["op"]) == "exp" for t in
                            (i["args"][0].get("t", ""),) if t.startswith("param") and t[5:].isdigit()), default=-1)
@@ -17773,6 +17793,9 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
     if g.cs:
         m["local_size"] = list(g.cs["size"])
         m["user_sgprs"] = g.cs["user"]
+        if getattr(g, "thread_limit", False):
+            m["thread_limit_dwords"] = [USER_SGPRS + 4, USER_SGPRS + 5, USER_SGPRS + 6]
+            m["push_constant_bytes"] = 4 * USER_SGPRS + 32
     if getattr(g, "msc_layout", None):
         # --mesh-compute: dispatch it as compute (same grid), then draw the slots with tools/mesh_compute_vs.py.
         lay = dict(g.msc_layout)
@@ -18192,6 +18215,10 @@ def main():
                     help="keep only s0..s31 (128 bytes) in push constants and read the heap base, code base and "
                          "--mesh-compute output address from a uniform block at set 1, binding 0 (metadata: pc_tail), "
                          "for devices whose maxPushConstantsSize is below 144")
+    ap.add_argument("--thread-limit", action="store_true",
+                    help="compute modules start lanes past the thread counts in push-constant dwords 36..38 inactive "
+                         "(0 = none; 160-byte block; metadata: thread_limit_dwords): the console's partial thread "
+                         "groups of a DispatchX with USE_THREAD_DIMENSIONS")
     ap.add_argument("--max-structured-depth", type=_depth_arg, default=MAX_STRUCTURED_DEPTH, metavar="N",
                     help="a shader whose structured control flow nests deeper than N is emitted in the dispatch-loop "
                          "form instead (default %(default)s; 0 = never): that form validates faster at great depth "
@@ -18218,8 +18245,11 @@ def main():
     MAX_SHARED_BYTES = a.max_shared_memory
     MAX_STRUCTURED_DEPTH = a.max_structured_depth
     global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, MESH_COMPUTE, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
-    global PC_TAIL_UBO
+    global PC_TAIL_UBO, THREAD_LIMIT
     PC_TAIL_UBO = a.pc_tail_ubo
+    THREAD_LIMIT = a.thread_limit
+    if THREAD_LIMIT and PC_TAIL_UBO:
+        ap.error("--thread-limit needs the push-constant tail (it is not in the --pc-tail-ubo block)")
     global FMA_EXACT
     FMA_KHR = a.fma == "khr"
     SHADER_CLOCK = a.shader_clock == "khr"

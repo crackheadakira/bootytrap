@@ -913,6 +913,7 @@ struct ComputePipeline {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     std::uint64_t code_base = 0;
     VkDescriptorSet bindless_set = VK_NULL_HANDLE;  // set 0 of the layout, bound at every dispatch; null: none
+    std::uint32_t push_bytes = 144;                 // the layout's push-constant range (kUserDataBytes, ...)
 };
 
 // A graphics pipeline as replay needs it: the formats its attachments must have and which vertex-input slots it
@@ -948,8 +949,17 @@ struct ShaderUserData {
     std::uint32_t s[32];
     std::uint64_t heap_base;
     std::uint64_t code_base;
+    // Dwords 36..38: a dispatch's thread counts (0: none) for a module translated with --thread-limit, whose lanes past
+    // them start inactive, as the console's partial thread groups do (Dispatch::thread_limit)
+    std::uint32_t thread_limit[3];
+    std::uint32_t pad;
 };
-static_assert(sizeof(ShaderUserData) == 144);
+static_assert(sizeof(ShaderUserData) == 160);
+// The push-constant bytes of a pipeline layout: s0..s31 and the tail (144), or with the thread counts for a module
+// translated with --thread-limit (160). Only those pipelines get the larger layout, so every other pipeline keeps the
+// layout, and the driver's cached compile, it had before (h21: one layout for all recompiled every pipeline).
+inline constexpr std::uint32_t kUserDataBytes = 144;
+inline constexpr std::uint32_t kThreadLimitUserDataBytes = sizeof(ShaderUserData);
 
 // A host read of a small CPU-written input either succeeds, names no VA, or names GPU-written memory. The last is a
 // capability limit, not bad contents: DEFAULT and READBACK bytes may still be stale while replay prepares a command.
@@ -4246,8 +4256,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                             vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0,
                                                     1, &set0, 0, nullptr);
                         }
-                        vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(data),
-                                          &data);
+                        vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                          p.pipeline.push_bytes, &data);
                     }
                     for (std::uint32_t k = 0; k < ind->max_count; ++k) {
                         bootytrap::stats::indirect_dispatches.hit();
@@ -4337,13 +4347,15 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             std::copy(dispatch->user_data.begin(), dispatch->user_data.end(), data.s);
             data.heap_base = vk.heap_base;
             data.code_base = p.pipeline.code_base;
+            std::copy(dispatch->thread_limit.begin(), dispatch->thread_limit.end(), data.thread_limit);
             vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.pipeline);
             if (p.pipeline.bindless_set) {
                 const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
                 vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0, 1,
                                         &set0, 0, nullptr);
             }
-            vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(data), &data);
+            vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.pipeline.push_bytes,
+                              &data);
             bootytrap::stats::dispatches.hit();
             vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
         } else if (const auto* draw = std::get_if<Draw>(&command)) {
@@ -4397,7 +4409,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.layout, 0, 1,
                                         &set0, 0, nullptr);
             }
-            vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, sizeof(data), &data);
+            vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, kUserDataBytes, &data);
             // Translated vertex shaders write D3D clip coordinates (y up); a negative-height viewport keeps the
             // image upright, and winding as D3D12 sees it.
             const Viewport& v = draw->viewport;
