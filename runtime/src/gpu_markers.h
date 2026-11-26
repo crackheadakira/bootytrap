@@ -157,12 +157,17 @@ inline bool on() { return slots != nullptr; }
 inline void start_stall_watch() {
     const char* dir = std::getenv("BOOTYTRAP_CAPTURE_DIR");
     if (!dir || !*dir) return;
-    std::thread([dir = std::string(dir) + "\\stall"] {
+    // BOOTYTRAP_STALL_MS: how long the oldest unfinished list may stand still (default 2000). Below the kernel's
+    // compute lockup timeout, or the reset ends the process first (h16: the ring was reset about 1 s in)
+    const char* ms_env = std::getenv("BOOTYTRAP_STALL_MS");
+    const long stall_ms = ms_env && *ms_env ? std::max(50L, std::strtol(ms_env, nullptr, 0)) : 2000L;
+    std::thread([dir = std::string(dir) + "\\stall", stall_ms] {
         std::uint64_t serial = 0;
         std::uint32_t done = 0;
+        bool reported = false;  // for this (serial, done); a stall that moves on again was only a long command
         auto since = std::chrono::steady_clock::now();
         for (;;) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(200L, stall_ms / 4)));
             // The oldest list that started and has not finished
             std::uint64_t oldest = 0;
             std::uint32_t at = 0;
@@ -179,25 +184,33 @@ inline void start_stall_watch() {
             }
             const auto now = std::chrono::steady_clock::now();
             if (!oldest || oldest != serial || at != done) {
+                if (reported)
+                    BT_WARN("gpu markers", "list %llu moved on after %lld ms: the stall above was a long command\n",
+                            (unsigned long long)serial,
+                            (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count());
+                reported = false;
                 serial = oldest;
                 done = at;
                 since = now;
                 continue;
             }
-            if (now - since < std::chrono::seconds(2)) continue;
+            if (reported || now - since < std::chrono::milliseconds(stall_ms)) continue;
+            // Every list the GPU started and has not finished, the oldest first in the log: with several queues the
+            // one that hangs need not be the oldest
             {
                 std::lock_guard lock(records_mutex);
                 for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
                     const ListRecord& r = records[slot];
-                    if (r.serial != serial) continue;
-                    write_list_file(dir, r, done);
-                    BT_WARN("gpu markers", "list %llu has not moved past command %u for 2 s: %s %s\n",
-                            (unsigned long long)serial, done, done < r.count ? kind_name(r.kinds[done]) : "?",
-                            done < r.count ? pipeline_name(r.pipelines[done]).c_str() : "?");
-                    break;
+                    if (!r.serial || slots[slot].started != std::uint32_t(r.serial) || slots[slot].done >= r.count)
+                        continue;
+                    const std::uint32_t d = slots[slot].done;
+                    write_list_file(dir, r, d);
+                    BT_WARN("gpu markers", "list %llu has not finished, at command %u of %u (%ld ms after the oldest "
+                            "stopped): %s %s\n", (unsigned long long)r.serial, d, r.count, stall_ms,
+                            kind_name(r.kinds[d]), pipeline_name(r.pipelines[d]).c_str());
                 }
             }
-            return;
+            reported = true;
         }
     }).detach();
 }
