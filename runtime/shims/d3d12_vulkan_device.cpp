@@ -2822,6 +2822,34 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         }
         }
     }
+    // 64-bit addresses: register pairs with a high dword of 1..0xff (s[0:1], root views), the argument array s[0:1]
+    // points at (its pairs, and dwords that are an address >> 8, as XboxBvhBuilder's sort reads its count)
+    const auto pointer = [](std::uint32_t lo, std::uint32_t hi) {
+        return hi >= 1 && hi <= 0xff ? (std::uint64_t(hi) << 32 | lo) : 0;
+    };
+    for (int i = 0; i + 1 < 32; ++i) {
+        const std::uint64_t at = pointer(user_data[i], i == 0 ? (user_data[1] & 0xff) : user_data[i + 1]);
+        if (!at) continue;
+        std::uint32_t gpu[64] = {}, cpu[64] = {};
+        const std::string where = state->diag_view(at, gpu, cpu, sizeof(gpu));
+        save(at, 0x10000);
+        BT_WARN("gpu markers", "  s[%d:%d] = 0x%llx as an address (%s): GPU%s%s\n", i, i + 1, (unsigned long long)at,
+                where.c_str(), words(gpu, 32).c_str(),
+                std::memcmp(gpu, cpu, 128) ? (" | TITLE" + words(cpu, 32)).c_str() : "");
+        if (i != 0) continue;
+        for (int k = 0; k < 32; ++k) {
+            if (const std::uint64_t q = k + 1 < 64 ? pointer(gpu[k], gpu[k + 1]) : 0) save(q, 0x10000);
+            const std::uint64_t shifted = std::uint64_t(gpu[k]) << 8;
+            if (gpu[k] && shifted >= 0x10000 && shifted < state->window.size) {
+                std::uint32_t g[16] = {}, c[16] = {};
+                const std::string w = state->diag_view(shifted, g, c, sizeof(g));
+                save(shifted, 0x1000);
+                BT_WARN("gpu markers", "    argument %d << 8 = 0x%llx (%s): GPU%s%s\n", k, (unsigned long long)shifted,
+                        w.c_str(), words(g, 16).c_str(),
+                        std::memcmp(g, c, sizeof(g)) ? (" | TITLE" + words(c, 16)).c_str() : "");
+            }
+        }
+    }
     std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
     for (const auto& [va, bytes] : ranges) save_now(va, bytes);
     if (index) {

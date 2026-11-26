@@ -2461,11 +2461,13 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         break;
     case 43:
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
-        d3d12::sync_title_mirror(a2, 64 * 1024);
+        d3d12::sync_title_mirror(a2, 4u << 20);
         l->SetComputeRootShaderResourceView(UINT(a1), a2);
         break;
-    case 45:
+    case 45:  // referenced like the root CBV and SRV: the window binds title pages on reference (sp102: the BVH
+              // builder's root UAVs were never bound, so its passes read zeros)
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
+        d3d12::sync_title_mirror(a2, 4u << 20);  // a root view has no size: the table buffers' 4 MiB cap
         l->SetComputeRootUnorderedAccessView(UINT(a1), a2);
         break;
     case 20: {
