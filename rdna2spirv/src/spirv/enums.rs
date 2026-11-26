@@ -148,6 +148,21 @@ spirv_enum! {
         ConstantComposite = 44,
         AtomicAnd = 240,
         AtomicOr = 241,
+        GroupNonUniformIAdd = 349,
+        GroupNonUniformFAdd = 350,
+        GroupNonUniformSMin = 353,
+        GroupNonUniformUMin = 354,
+        GroupNonUniformFMin = 355,
+        GroupNonUniformSMax = 356,
+        GroupNonUniformUMax = 357,
+        GroupNonUniformFMax = 358,
+        GroupNonUniformBitwiseAnd = 359,
+        GroupNonUniformBitwiseOr = 360,
+        GroupNonUniformBitwiseXor = 361,
+        GroupNonUniformShuffle = 345,
+        GroupNonUniformShuffleXor = 346,
+        GroupNonUniformQuadBroadcast = 365,
+        GroupNonUniformQuadSwap = 366,
     }
 }
 
@@ -202,6 +217,9 @@ spirv_enum! {
         SampledImageArrayDynamicIndexing = 29,
         StorageImageArrayDynamicIndexing = 31,
         RuntimeDescriptorArray = 5302,
+        GroupNonUniformArithmetic = 63,
+        GroupNonUniformShuffle = 65,
+        GroupNonUniformQuad = 68,
     }
 }
 

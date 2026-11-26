@@ -99,6 +99,47 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let r = l.broadcast(x, lane);
             l.write_dst_scalar(v.dst, r)
         })(),
+        // The set bits of the mask in lanes below this one (lo: lanes 0-31, hi: 32-63), plus src1
+        "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => (|| {
+            let (mask, acc) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let lane = l.lane_index();
+            let base = l.u(if name == "v_mbcnt_lo_u32_b32" { 0 } else { 32 });
+            let rel = l.uop(Op::ISub, &[lane, base]);
+            let k32 = l.u(32);
+            let below = l.bop(Op::ULessThan, &[lane, base]);
+            let inside = l.bop(Op::ULessThan, &[rel, k32]);
+            let one = l.u(1);
+            let k31 = l.u(31);
+            let sh = l.uop(Op::BitwiseAnd, &[rel, k31]);
+            let bit = l.uop(Op::ShiftLeftLogical, &[one, sh]);
+            let part = l.uop(Op::ISub, &[bit, one]);
+            let (zero, all) = (l.u(0), l.u(u32::MAX));
+            let m = l.select_u(inside, part, all);
+            let m = l.select_u(below, zero, m);
+            let set = l.uop(Op::BitwiseAnd, &[mask, m]);
+            let n = l.uop(Op::BitCount, &[set]);
+            let r = l.uop(Op::IAdd, &[n, acc]);
+            l.write_v(w, 0, r)
+        })(),
+        "v_swap_b32" => (|| {
+            let Some(Operand::Vector { reg: d, .. }) = v.dst else {
+                return Err(());
+            };
+            let Some(&Operand::Vector { reg: s0, .. }) = v.src.first() else {
+                return Err(());
+            };
+            let (a, b) = (l.get(Reg::V(d)), l.get(Reg::V(s0)));
+            let (a2, b2) = match w.guard {
+                Some(g) => {
+                    let c = l.boolean(g);
+                    (l.select_u(c, b, a), l.select_u(c, a, b))
+                }
+                None => (b, a),
+            };
+            l.set(Reg::V(d), a2);
+            l.set(Reg::V(s0), b2);
+            Ok(())
+        })(),
         "v_writelane_b32" => (|| {
             // The console writes the lane whatever EXEC holds: no guard
             let x = l.src_u(v, 0)?;

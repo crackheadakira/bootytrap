@@ -18,7 +18,7 @@ use crate::ir::{EXEC, Inst, Program, Reg, Value};
 
 /// An associative operation and its identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Op {
+pub enum Op {
     AddU,
     AddF,
     MinU,
@@ -75,7 +75,7 @@ impl Op {
 
 /// A lane's value inside a section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Sym {
+pub enum Sym {
     Unknown,
     K(u32),
     /// The lane's own value of a VGPR value from before the section.
@@ -106,7 +106,7 @@ pub(crate) enum Sym {
 
 /// What a value a section leaves holds in every lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Shape {
+pub enum Shape {
     K(u32),
     Value(Value),
     /// The lane's own `mask ? src : ident`.
@@ -122,13 +122,13 @@ pub(crate) enum Shape {
 
 /// The section starting at instruction `start` of a block: its restore
 /// index and the shapes of the values it writes.
-pub(crate) struct Section {
+pub struct Section {
     pub end: usize,
     pub shapes: HashMap<Value, Shape>,
 }
 
 /// Every whole-wave section of `block`, by start index.
-pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
+pub fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
     let insts = &p.blocks[block].insts;
     let wave: u32 = if p.wave64 { 64 } else { 32 };
     let mut out = HashMap::new();
