@@ -2880,6 +2880,16 @@ private:
             for (std::size_t li = 0; li < lists.size() && !cut; ++li) {
                 const auto commands = lists[li]->commands();
                 for (std::size_t ci = 0; ci < commands.size(); ++ci) {
+                    if (const auto* e = std::get_if<ExecuteIndirect>(&commands[ci]);
+                        e && e->kind == IndirectKind::dispatch && e->pipeline && probes_pipeline(e->pipeline)) {
+                        std::array<std::uint32_t, 35> data{};
+                        std::copy(e->user_data.begin(), e->user_data.end(), data.begin());
+                        static std::atomic<unsigned> named{0};
+                        if (named.fetch_add(1, std::memory_order_relaxed) < 32)
+                            BT_WARN("probe", "ExecuteIndirect %s (up to %u dispatches)\n",
+                                    gpu_markers::pipeline_name(e->pipeline).c_str(), e->max_count);
+                        gpu_markers::probe_inputs(data, e->pipeline);
+                    }
                     if (const auto* d = std::get_if<Dispatch>(&commands[ci]); d && probes(*d)) {
                         std::array<std::uint32_t, 35> data{};
                         std::copy(d->user_data.begin(), d->user_data.end(), data.begin());
@@ -2984,13 +2994,14 @@ private:
     }
     // DEBUG: BOOTYTRAP_PROBE_DISPATCH=<pipeline name prefix>: the first 32 such dispatches are logged by
     // gpu_markers::probe_inputs as they are submitted, and the run goes on
-    static bool probes(const Dispatch& d) {
+    static bool probes(const Dispatch& d) { return probes_pipeline(d.pipeline); }
+    static bool probes_pipeline(std::uintptr_t pipeline) {
         static const std::string prefix = [] {
             const char* v = std::getenv("BOOTYTRAP_PROBE_DISPATCH");
             return std::string(v ? v : "");
         }();
         if (prefix.empty() || !gpu_markers::probe_inputs) return false;
-        if (gpu_markers::pipeline_name(d.pipeline).rfind(prefix, 0) != 0) return false;
+        if (gpu_markers::pipeline_name(pipeline).rfind(prefix, 0) != 0) return false;
         // BOOTYTRAP_PROBE_ALL=1: every such dispatch, not only the first 32
         static const bool all = [] {
             const char* v = std::getenv("BOOTYTRAP_PROBE_ALL");

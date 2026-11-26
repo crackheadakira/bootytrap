@@ -3333,6 +3333,67 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
     }
     std::array<std::int32_t, 32> extents{};
     const bool extents_known = pipeline_table_extents(reinterpret_cast<const void*>(pipeline), extents);
+    // The resource heap a shader indexes directly (the dynamic table SGPR, the heap pointer after the root
+    // arguments): each other user SGPR small enough to be a heap index names a slot. Each buffer descriptor found
+    // there is compared, GPU against title, as the table buffers are (FSPX dfc40c19, h22: its root constant s6 picks
+    // the slot of a buffer of per-group records whose bindless index then read an image descriptor)
+    for (int r = 4; extents_known && r < 16; ++r) {
+        if (extents[r] >= 0 || user_data[r] < 0x10000) continue;
+        const std::uint64_t heap = user_data[r];
+        for (int i = 4; i < r; ++i) {
+            const std::uint32_t index = user_data[i];
+            if (index >= 0x100000 || extents[i] != 0) continue;
+            std::uint32_t slot[8] = {}, title[8] = {};
+            const std::string where = state->diag_view(heap + std::uint64_t(index) * 32, slot, title, sizeof slot);
+            std::uint64_t heap_va = 0, heap_bytes = 0;
+            const void* title_heap = nullptr;
+            std::uint32_t placed_words[8] = {};
+            const bool placed = diag_read_placed_title(heap + std::uint64_t(index) * 32, placed_words, sizeof placed_words,
+                                                       &heap_va, &heap_bytes, &title_heap);
+            const std::uint64_t base = slot[0] | (std::uint64_t(slot[1] & 0xffff) << 32);
+            const bool vsharp = (slot[3] & 0xfff) == 0xfac && base && slot[2];
+            std::string result = "not a buffer descriptor";
+            if (vsharp) {
+                const std::uint32_t stride = (slot[1] >> 16) & 0x3fff;
+                const bool raw = ((slot[3] >> 28) & 3) == 3;
+                const std::uint64_t bytes = std::min<std::uint64_t>(stride && !raw ? std::uint64_t(stride) * slot[2] : slot[2],
+                                                                    256u << 10);
+                std::vector<std::uint32_t> g(0x10000 / 4), c(g.size());
+                std::uint64_t differ = 0, first = ~0ull;
+                std::uint32_t fg = 0, fc = 0;
+                std::string sources;
+                for (std::uint64_t p = base; p < base + bytes;) {
+                    const std::uint64_t n = std::min<std::uint64_t>(base + bytes - p, 0x10000 - (p & 0xffff));
+                    const std::string w = state->diag_view(p, g.data(), c.data(), std::size_t(n));
+                    if (sources.find(w) == std::string::npos) sources += (sources.empty() ? "" : "; ") + w;
+                    for (std::size_t x = 0; x < n / 4; ++x)
+                        if (g[x] != c[x]) {
+                            if (first == ~0ull) {
+                                first = p - base + x * 4;
+                                fg = g[x];
+                                fc = c[x];
+                            }
+                            ++differ;
+                        }
+                    p += n;
+                }
+                char text[400];
+                std::snprintf(text, sizeof text, "buffer 0x%llx + 0x%llx (%s): %llu dwords differ, first at +0x%llx "
+                              "(GPU %08x, title %08x); %s", (unsigned long long)base, (unsigned long long)bytes,
+                              sources.c_str(), (unsigned long long)differ, (unsigned long long)(first == ~0ull ? 0 : first),
+                              fg, fc, diag_describe_va(base).c_str());
+                result = text;
+            }
+            static std::atomic<unsigned> heap_lines{0};
+            const bool differs = !vsharp || result.find(" 0 dwords differ") == std::string::npos ||
+                                 (placed && std::memcmp(slot, placed_words, 16) != 0);
+            if (!differs && heap_lines.fetch_add(1, std::memory_order_relaxed) >= 32) continue;
+            BT_WARN("probe", "  heap s%d 0x%llx slot s%d = %u (%s): GPU %08x %08x %08x %08x | TITLE HEAP %08x %08x %08x "
+                    "%08x%s; %s\n", r, (unsigned long long)heap, i, index, where.c_str(), slot[0], slot[1], slot[2],
+                    slot[3], placed_words[0], placed_words[1], placed_words[2], placed_words[3],
+                    placed ? "" : " (no placed heap)", result.c_str());
+        }
+    }
     for (int i = 4; i < 16; ++i) {
         const std::uint64_t table = user_data[i];
         if (table < 0x10000 || table % 16 || (extents_known && extents[i] <= 0)) continue;
