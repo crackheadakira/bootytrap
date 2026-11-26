@@ -81,16 +81,25 @@ The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of 
   - Values known before a selection opened inside one instruction (format branches, bounds checks, guards) stay
     cached after it. Each image op had repeated the descriptor probe: 512 calls in one program, the Python 2.
   - Every SGPR and SCC read is a `OpGroupNonUniformBroadcastFirst`. After a per-lane join the compiler can't prove
-    a scalar uniform and turned scalar work (the descriptor probe loop) into vector work. It is exact under
-    VIctory's join rule: every lane reading an SGPR after a join sees the console's value.
+    a scalar uniform and turned scalar work (the descriptor probe loop) into vector work. It is exact because the
+    scalar registers are made uniform at per-lane joins (below).
 - 2026-11-27: 2,539 of 2,704 FSPX programs translate (93.9%), every module `spirv-val` clean. Added since: typed
   buffer formats (the Python's decoder and encoder as module functions), buffer/global/image/DS atomics, LDS and
   barriers, whole-wave sections as subgroup reduce/scan (VIctory `emit/wave.rs`, made public) with values over
   per-lane sets folded by shuffles, DPP and permlane outside sections, f16 with MODE.FP_ROUND and the Python's exact
   rounding helpers, `NoContraction` on every float op, d16/a16 image forms, `s_getpc`. Left: 82 programs with section
   lanes VIctory's simulation leaves unknown, 64 BVH (M5), 32 `image_gather4_l(_o)`, a few one-offs.
-- Open: VIctory's DXIL emitter checks that rule per join (`dead_on_edge`, "a join of mismatched values") and refuses
-  programs that break it. We don't run that check yet, so such a program is mistranslated rather than refused.
+- Scalar registers at per-lane joins (2026-11-27). The console runs scalar instructions for the whole wave even in a
+  block only some lanes are in, so after `if (some lanes) { s82 = ... }` every lane sees the new value whenever any
+  lane went in. A per-lane join, ours and VIctory's DXIL phis alike, gives the lanes that skipped the old value. A
+  census found such joins (different scalar values on the forward edges, the value read afterwards, the branch not
+  on SCC or on a compare of scalars) in about 1,100 FSPX programs. Many are the compiler rematerialising one constant
+  load, equal in practice but not provably so. They now get the console's semantics: each lane records the block it
+  ran last, and at the join every lane takes the value along the latest predecessor in code order that any lane came
+  through (`emit/joins.rs`, `console_merge`). Loop headers' back edges are left alone: lanes come back together, at
+  the same count. In the block-number form lanes reach a join together only when the same pass takes them there.
+  VIctory's own check (`dead_on_edge`, "a join of mismatched values") is about the kinds of the joined values (SCC
+  against SGPR data, masks against data, missing values); those cases are masks for us, made by the Bools.
 
 ## The parity port (superseded 2026-11-26)
 

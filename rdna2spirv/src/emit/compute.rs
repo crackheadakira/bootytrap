@@ -19,6 +19,8 @@ pub const MODE_ROUND: Reg = Reg::S(220);
 
 // Scratch registers of the emitter itself, past every real operand code
 const SELECTOR: Reg = Reg::S(250);
+// The block this lane ran last, for the console merge of scalar joins
+const CAME_FROM: Reg = Reg::S(230);
 const PC: Reg = Reg::S(251);
 
 pub struct Types {
@@ -82,6 +84,10 @@ pub struct Lower<'a> {
     /// Blocks every lane reaches together: entered only through uniform branches from the entry
     whole_wave: Vec<bool>,
 
+    /// Per-lane joins of scalar registers merged as the console's wave sees them, and the blocks before them
+    console_joins: HashMap<usize, Vec<Reg>>,
+    join_preds: HashSet<usize>,
+
     /// Storage views a coherent (glc) access made Coherent
     pub(super) coherent: HashSet<Id>,
 
@@ -108,6 +114,7 @@ pub fn compute_module(
     numbered: Option<(&[Term], &[Item])>,
 ) -> Result<Vec<u32>, String> {
     let cs = src.cs.as_ref().ok_or("not a compute program")?;
+
     let mut m = Module::new();
     for cap in [
         Capability::Shader,
@@ -204,6 +211,8 @@ pub fn compute_module(
         dpp_src0: None,
         coherent: HashSet::new(),
         whole_wave: whole_wave(p, st),
+        console_joins: super::joins::console_joins(p, st),
+        join_preds: HashSet::new(),
         dpp_write: None,
         round_mode: p
             .blocks
@@ -216,6 +225,12 @@ pub fn compute_module(
         scopes: Vec::new(),
         unsupported: BTreeSet::new(),
     };
+    let preds: Vec<usize> = l
+        .console_joins
+        .keys()
+        .flat_map(|&b| p.blocks[b].preds.iter().copied().filter(move |&q| q < b))
+        .collect();
+    l.join_preds.extend(preds);
     let main = l.m.id();
     // The body first, into its own buffer: the entry block declares every variable the body turned out to need
     let saved = std::mem::take(&mut l.m.code);
@@ -734,6 +749,10 @@ impl Lower<'_> {
             .value(Op::ShiftLeftLogical, self.t.ulong, &[words[1], k32]);
         let base = self.m.value(Op::BitwiseOr, self.t.ulong, &[hi, words[0]]);
         self.heap_base = Some(base);
+        if !self.join_preds.is_empty() {
+            let none = self.u(u32::MAX);
+            self.set(CAME_FROM, none);
+        }
         if self.round_mode {
             let zero = self.u(0);
             self.set(MODE_ROUND, zero);
@@ -813,6 +832,7 @@ impl Lower<'_> {
     }
 
     fn block_body(&mut self, b: usize) {
+        self.console_merge(b);
         self.block_entry_atoms(b);
         let p = self.p;
         let insts = &p.blocks[b].insts;
@@ -837,6 +857,64 @@ impl Lower<'_> {
             i += 1;
         }
         self.mask_phi_edges(b);
+        if self.join_preds.contains(&b) {
+            let k = self.u(b as u32);
+            self.set(CAME_FROM, k);
+        }
+    }
+
+    // Each scalar register joined with different values: the value along the latest predecessor in code order any
+    // lane came through, in every lane (the block the wave ran last); lanes back from a loop's later iteration keep
+    // theirs, all at the same count
+    fn console_merge(&mut self, b: usize) {
+        let Some(regs) = self.console_joins.get(&b).cloned() else {
+            return;
+        };
+        let mut preds: Vec<usize> = self.p.blocks[b]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| q < b)
+            .collect();
+        preds.sort_unstable();
+        preds.dedup();
+        let cf = self.get_raw(CAME_FROM);
+        for r in regs {
+            let x = self.get_raw(r);
+            let mut acc = x;
+            for &q in &preds {
+                let kq = self.u(q as u32);
+                let on = self.bop(Op::IEqual, &[cf, kq]);
+                let (lo, hi) = self.ballot(on);
+                let any = {
+                    let w = self.uop(Op::BitwiseOr, &[lo, hi]);
+                    self.ne0(w)
+                };
+                let first = self.lowest_lane(lo, hi);
+                let ty = if r == Reg::Scc {
+                    self.t.bool
+                } else {
+                    self.t.uint
+                };
+                let scope = self.u(Scope::Subgroup.word());
+                let v = self
+                    .m
+                    .value(Op::GroupNonUniformBroadcast, ty, &[scope, x, first]);
+                acc = self.m.value(Op::Select, ty, &[any, v, acc]);
+            }
+            self.set(r, acc);
+        }
+    }
+
+    // A register's own value in this lane, not made uniform
+    fn get_raw(&mut self, r: Reg) -> Id {
+        let var = self.reg_var(r);
+        let ty = if r == Reg::Scc {
+            self.t.bool
+        } else {
+            self.t.uint
+        };
+        self.m.value(Op::Load, ty, &[var])
     }
 
     // A lane mask joined at a successor's entry: its lane bit, stored on the way out of each predecessor. All bits
