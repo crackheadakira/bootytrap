@@ -1,5 +1,7 @@
+mod buffer;
 pub mod compute;
-pub mod insn;
+mod insn;
+mod valu16;
 
 use crate::cfg_structure::Item;
 use crate::spirv::builder::{Id, Module};
