@@ -127,6 +127,24 @@ spirv_enum! {
         GroupNonUniformBroadcast = 337,
         GroupNonUniformBroadcastFirst = 338,
         GroupNonUniformBallot = 339,
+        TypeImage = 25,
+        TypeSampler = 26,
+        TypeSampledImage = 27,
+        FunctionParameter = 55,
+        FunctionCall = 57,
+        CompositeConstruct = 80,
+        SampledImage = 86,
+        ImageSampleExplicitLod = 88,
+        ImageSampleDrefExplicitLod = 90,
+        ImageFetch = 95,
+        ImageGather = 96,
+        ImageRead = 98,
+        ImageWrite = 99,
+        ImageQuerySizeLod = 103,
+        ImageQueryLevels = 106,
+        ReturnValue = 254,
+        SMod = 139,
+        SRem = 138,
     }
 }
 
@@ -172,6 +190,14 @@ spirv_enum! {
         DenormPreserve = 4464,
         SignedZeroInfNanPreserve = 4466,
         PhysicalStorageBufferAddresses = 5347,
+        Sampled1D = 43,
+        Image1D = 44,
+        ImageQuery = 50,
+        StorageImageReadWithoutFormat = 55,
+        StorageImageWriteWithoutFormat = 56,
+        SampledImageArrayDynamicIndexing = 29,
+        StorageImageArrayDynamicIndexing = 31,
+        RuntimeDescriptorArray = 5302,
     }
 }
 
@@ -208,6 +234,9 @@ spirv_enum! {
         Function = 7,
         PushConstant = 9,
         PhysicalStorageBuffer = 5349,
+        UniformConstant = 0,
+        Private = 6,
+        StorageBuffer = 12,
     }
 }
 
@@ -217,6 +246,10 @@ spirv_enum! {
         ArrayStride = 6,
         BuiltIn = 11,
         Offset = 35,
+        Coherent = 23,
+        NonWritable = 24,
+        Binding = 33,
+        DescriptorSet = 34,
     }
 }
 
@@ -290,6 +323,11 @@ mod tests {
                 .find(|i| i.name.strip_prefix("Op") == Some(name))
                 .map(|i| i.opcode as u32)
         });
+        let dims: Vec<(&str, u32)> = Dim::ALL
+            .iter()
+            .map(|&(n, v)| (n.trim_start_matches("Dim"), v))
+            .collect();
+        check(Dim::KIND, &dims, in_table(&VALUE_ENUMS, Dim::KIND));
         check(Glsl::KIND, Glsl::ALL, |name| {
             GLSL_STD_450.iter().find(|g| g.0 == name).map(|g| g.1)
         });
@@ -303,6 +341,7 @@ mod tests {
             (Decoration::KIND, Decoration::ALL),
             (BuiltIn::KIND, BuiltIn::ALL),
             (Scope::KIND, Scope::ALL),
+            (ImageFormat::KIND, ImageFormat::ALL),
         ] {
             check(kind, all, in_table(&VALUE_ENUMS, kind));
         }
@@ -311,8 +350,32 @@ mod tests {
             (SelectionControl::KIND, SelectionControl::ALL),
             (LoopControl::KIND, LoopControl::ALL),
             (FunctionControl::KIND, FunctionControl::ALL),
+            (ImageOperands::KIND, ImageOperands::ALL),
         ] {
             check(kind, all, in_table(&BIT_ENUMS, kind));
         }
+    }
+}
+
+spirv_enum! {
+    Dim: u32, "Dim" {
+        Dim1D = 0,
+        Dim2D = 1,
+        Dim3D = 2,
+    }
+}
+
+spirv_enum! {
+    ImageFormat: u32, "ImageFormat" {
+        Unknown = 0,
+        R32ui = 33,
+    }
+}
+
+spirv_enum! {
+    ImageOperands: u32, "ImageOperands" {
+        Bias = 1,
+        Lod = 2,
+        Offset = 16,
     }
 }

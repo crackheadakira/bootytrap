@@ -61,6 +61,7 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         Fields::Valu(v) if v.dpp.is_some() => Err(()),
         Fields::Valu(v) => valu(l, inst, name, v, guard),
         Fields::Buffer { .. } => super::buffer::lower(l, inst, name, guard).unwrap_or(Err(())),
+        Fields::Image { .. } => super::image::lower(l, inst, name, guard).unwrap_or(Err(())),
         _ => Err(()),
     };
     if done.is_err() {
@@ -1606,6 +1607,61 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             }
             l.write_v(&w, 0, lo)?;
             l.write_mask(inst, &w, v.carry, carry)
+        }
+        "v_cubema_f32" | "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" => {
+            // tools/rdna2spirv.py: major axis Z if |z| >= |x|, |y|, else Y if |y| >= |x|, else X; faces +X0 -X1 +Y2
+            // -Y3 +Z4 -Z5; cubema is twice the signed major coordinate, +0 for a zero one (measured on gfx1036)
+            let (x, y, z) = (l.src_f(v, 0)?, l.src_f(v, 1)?, l.src_f(v, 2)?);
+            let fl = l.t.float;
+            let (ax, ay, az) = (
+                l.ext(fl, Glsl::FAbs, &[x]),
+                l.ext(fl, Glsl::FAbs, &[y]),
+                l.ext(fl, Glsl::FAbs, &[z]),
+            );
+            let zx = l.bop(Op::FOrdGreaterThanEqual, &[az, ax]);
+            let zy = l.bop(Op::FOrdGreaterThanEqual, &[az, ay]);
+            let zmaj = l.bop(Op::LogicalAnd, &[zx, zy]);
+            let yx = l.bop(Op::FOrdGreaterThanEqual, &[ay, ax]);
+            let nz = l.bop(Op::LogicalNot, &[zmaj]);
+            let ymaj = l.bop(Op::LogicalAnd, &[nz, yx]);
+            let sel = |l: &mut Lower, c: Id, a: Id, b: Id| l.op(Op::Select, l.t.float, &[c, a, b]);
+            let pick = |l: &mut Lower, zv: Id, yv: Id, xv: Id| {
+                let t = sel(l, ymaj, yv, xv);
+                sel(l, zmaj, zv, t)
+            };
+            let z0 = l.fk(0.0);
+            let lt0 = |l: &mut Lower, a: Id| l.bop(Op::FOrdLessThan, &[a, z0]);
+            let (xn, yn, zn) = (lt0(l, x), lt0(l, y), lt0(l, z));
+            let neg = |l: &mut Lower, a: Id| l.fop(Op::FNegate, &[a]);
+            let r = match name {
+                "v_cubema_f32" => {
+                    let m = pick(l, z, y, x);
+                    let is_z = l.bop(Op::FOrdEqual, &[m, z0]);
+                    let two = l.fk(2.0);
+                    let m2 = l.fop(Op::FMul, &[m, two]);
+                    sel(l, is_z, z0, m2)
+                }
+                "v_cubeid_f32" => {
+                    let k: Vec<Id> = (0..6).map(|i| l.fk(i as f32)).collect();
+                    let fz = sel(l, zn, k[5], k[4]);
+                    let fy = sel(l, yn, k[3], k[2]);
+                    let fx = sel(l, xn, k[1], k[0]);
+                    pick(l, fz, fy, fx)
+                }
+                "v_cubesc_f32" => {
+                    let (nx, nzz) = (neg(l, x), neg(l, z));
+                    let sz = sel(l, zn, nx, x);
+                    let sx = sel(l, xn, z, nzz);
+                    pick(l, sz, x, sx)
+                }
+                _ => {
+                    let (ny, nzz) = (neg(l, y), neg(l, z));
+                    let ty = sel(l, yn, nzz, z);
+                    pick(l, ny, ty, ny)
+                }
+            };
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
         }
         "v_readfirstlane_b32" => {
             if guard.is_some() {
