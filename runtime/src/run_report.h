@@ -123,6 +123,16 @@ inline void write_summary(const std::string& path, const char* reason) {
                  (unsigned long long)frames, frames ? double(h.total_ns.load()) / 1e6 / double(frames) : 0.0,
                  h.percentile(0.5), h.percentile(0.95), h.percentile(0.99), double(h.max_ns.load()) / 1e6,
                  (unsigned long long)h.hitches.load());
+    // Frames per second in each 10 s since the process started, up to the last window with a frame
+    {
+        int last = -1;
+        for (int i = 0; i < st::FrameHistogram::kWindows; ++i)
+            if (h.windows[std::size_t(i)].load()) last = i;
+        std::fprintf(f, "  \"fps_per_10s\": [");
+        for (int i = 0; i <= last; ++i)
+            std::fprintf(f, "%s%.1f", i ? ", " : "", double(h.windows[std::size_t(i)].load()) / 10.0);
+        std::fprintf(f, "],\n");
+    }
     // The run's switches
     std::fprintf(f, "  \"env\": {");
     bool first = true;

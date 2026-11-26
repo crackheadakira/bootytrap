@@ -36,6 +36,7 @@
 #include "startup_trace.h"
 #include "xmem_gpu.h"
 #include "../src/log.h"
+#include "../src/prof.h"
 
 namespace {
 
@@ -425,7 +426,55 @@ bool add_watches() {
     return on;
 }
 
+// Runs outside the physical-page regions as VirtualQuery reported them, for range_mapped: Wine computes a run's
+// RegionSize by scanning every page of it, and the GPU-side reservation at 0x7800e0000 is about 23 GB (sp124: 584
+// render-thread samples in VirtualQuery during loading, plus wineserver's view walks). A reserved run answers "not
+// mapped" from here: a title reservation is committed only through the title's VirtualAlloc or XMemVirtualAlloc, both
+// shims here, whose every call clears the cache (ReservedRuns::changed). Any other run only answers "ask the system"
+// (-1), which is always right, as the title can decommit through calls that are not ours.
+struct ReservedRuns {
+    std::shared_mutex mutex;
+    struct Run {
+        uintptr_t end = 0;  // 0: nothing cached
+        bool reserved = false;
+    };
+    std::map<uintptr_t, Run> runs;  // base -> run
+    std::uint64_t seen = 0;               // the epoch `runs` belong to
+    std::atomic<std::uint64_t> epoch{1};
+
+    static ReservedRuns& get() {
+        static ReservedRuns r;
+        return r;
+    }
+    void changed() { epoch.fetch_add(1, std::memory_order_acq_rel); }
+    // The cached run holding `va`; end 0 when there is none
+    Run lookup(uintptr_t va) {
+        std::shared_lock lock(mutex);
+        if (seen != epoch.load(std::memory_order_acquire)) return {};
+        auto it = runs.upper_bound(va);
+        if (it == runs.begin()) return {};
+        --it;
+        return va < it->second.end ? it->second : Run{};
+    }
+    void add(uintptr_t base, uintptr_t end, bool is_reserved, std::uint64_t at_epoch) {
+        std::unique_lock lock(mutex);
+        const std::uint64_t now = epoch.load(std::memory_order_acquire);
+        if (now != at_epoch) return;  // memory changed while VirtualQuery ran: the answer may be stale
+        if (seen != now) {
+            runs.clear();
+            seen = now;
+        }
+        runs[base] = {end, is_reserved};
+    }
+};
+
+// Clears the cache once the call that may change commit state has done so
+struct CommitStateChange {
+    ~CommitStateChange() { ReservedRuns::get().changed(); }
+};
+
 void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type, ULONGLONG attributes, DWORD protect) {
+    const CommitStateChange commit_state_change;
     // Host-backed support covers ordinary, 64 KiB, 2 MiB and 4 MiB guest pages (#4531). The attribute word (memory
     // type, GPU access; measured 0x3, 0x21, 0x23, 0x27, 0x181, 0x183, 0x283) has no host meaning: the host has one
     // memory pool, so it is recorded once per value and not otherwise used. #6709 accepted only its two reserve-only
@@ -1122,6 +1171,7 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count, const
 // Win32's rule that an operation is required. MEM_PHYSICAL without MEM_LARGE_PAGES is passed through. Not done:
 // whether graphics memory has to come from an arena the D3D12 layer can see (#313).
 LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_type, DWORD protect) {
+    const CommitStateChange commit_state_change;
     allocation_type &= ~kConsoleAllocationTags;
     protect = host_protection(protect);
     if (allocation_type & (kXmemLargePages | kXmem4MbPages)) {
@@ -1137,6 +1187,7 @@ namespace rt::xmem {
 // Whether the title may have written [va, va + size) since the last call for it, resetting the watch on the 4 KiB
 // pages it reports. True for memory without a watch of this shim, so callers copy as they always did
 bool title_written(std::uint64_t va, std::uint64_t size) {
+    BT_SECTION("title_written");
     {
         std::shared_lock lock(g_watch_mutex);
         auto it = g_watched.upper_bound(static_cast<uintptr_t>(va));
@@ -1153,19 +1204,45 @@ bool title_written(std::uint64_t va, std::uint64_t size) {
     return count != 0;
 }
 
-// 1: every page of [va, va + size) is mapped; 0: one is not; -1: the range is not inside one of the title's physical
-// page regions, so only the system can say. From the shim's own records: VirtualQuery on a large reservation walks
-// all of it in Wine (get_vprot_range_size, 3 fps in run checkbox3 when asked at every submit).
+// 1: every page of [va, va + size) is mapped (committed); 0: one is not. Inside the title's physical page regions from
+// the shim's own records, elsewhere from the system's commit state (reserved runs cached, ReservedRuns): VirtualQuery
+// on a large reservation walks all of it in Wine (get_vprot_range_size, 3 fps in run checkbox3 when asked at every
+// submit).
 int range_mapped(std::uint64_t va, std::uint64_t size) {
-    physical::State& s = physical::state();
-    const physical::Locked lock(s);
-    auto region = s.regions.upper_bound(uintptr_t(va));
-    if (region == s.regions.begin()) return -1;
-    --region;
-    if (va + size > region->second) return -1;
-    for (uintptr_t page = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1); page < va + size; page += physical::kPage)
-        if (!s.views.count(page)) return 0;
-    return 1;
+    {
+        physical::State& s = physical::state();
+        const physical::Locked lock(s);
+        auto region = s.regions.upper_bound(uintptr_t(va));
+        if (region != s.regions.begin()) {
+            --region;
+            if (va + size <= region->second) {
+                for (uintptr_t page = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1); page < va + size;
+                     page += physical::kPage)
+                    if (!s.views.count(page)) return 0;
+                return 1;
+            }
+        }
+    }
+    // Not inside one physical-page region. A range wholly inside a reserved run is not mapped (0); anything else is
+    // the caller's to check (-1), as before. Runs VirtualQuery reported are cached per epoch (ReservedRuns): the
+    // reserved ones answer 0 without asking again, the others answer -1 without a query of ours
+    static auto& queries = bootytrap::stats::named("range_mapped.virtual_queries");
+    static auto& cached = bootytrap::stats::named("range_mapped.cached");
+    ReservedRuns& reserved = ReservedRuns::get();
+    if (const auto run = reserved.lookup(uintptr_t(va)); run.end) {
+        cached.fetch_add(1, std::memory_order_relaxed);
+        return run.reserved && va + size <= run.end ? 0 : -1;
+    }
+    const std::uint64_t epoch = reserved.epoch.load(std::memory_order_acquire);
+    MEMORY_BASIC_INFORMATION mbi{};
+    queries.fetch_add(1, std::memory_order_relaxed);
+    if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi))) return -1;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const uintptr_t next = base + mbi.RegionSize;
+    if (next <= base) return -1;
+    const bool is_reserved = mbi.State == MEM_RESERVE;
+    reserved.add(base, next, is_reserved, epoch);
+    return is_reserved && va + size <= next ? 0 : -1;
 }
 
 // Copies `size` bytes between `data` and the physical pages `pages` (64 KiB each, as XMemAllocatePhysicalPages numbers

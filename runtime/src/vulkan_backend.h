@@ -419,6 +419,7 @@ public:
         device_memory,
         acceleration_structure,
         framebuffer,
+        callback,  // handle: a std::function<void()>* to run, then delete (defer_call)
     };
 
     struct Item {
@@ -510,6 +511,12 @@ public:
             case Kind::framebuffer:
                 vk.vkDestroyFramebuffer(device, reinterpret_cast<VkFramebuffer>(item.handle), nullptr);
                 break;
+            case Kind::callback: {
+                auto* fn = reinterpret_cast<std::function<void()>*>(item.handle);
+                (*fn)();
+                delete fn;
+                break;
+            }
             }
         }
     }
@@ -776,9 +783,17 @@ private:
             values_.clear();
             semaphores_.push_back(wakeup_sem_);
             values_.push_back(wakeup_val_ + 1);
+            // One wait per semaphore, at its lowest pending value: a fence often has many values pending
+            // (sp122: this thread was 8% of a core, 85% of it in vkGetSemaphoreCounterValue)
             for (const Entry& e : pending_) {
-                semaphores_.push_back(e.semaphore);
-                values_.push_back(e.value);
+                auto it = std::find(semaphores_.begin() + 1, semaphores_.end(), e.semaphore);
+                if (it == semaphores_.end()) {
+                    semaphores_.push_back(e.semaphore);
+                    values_.push_back(e.value);
+                } else {
+                    auto& value = values_[std::size_t(it - semaphores_.begin())];
+                    value = std::min(value, e.value);
+                }
             }
 
             waiting_ = true;
@@ -795,6 +810,7 @@ private:
             // exiting, and TerminateProcess cannot end it either. A timeout returns here and the loop re-arms the
             // same wait; completions still wake it at once through the ANY wait.
             const VkResult res = vk_.vkWaitSemaphores(device_, &wi, kWaitSliceNs);
+            BT_SECTION("fence dispatcher wake");
 
             lock.lock();
             waiting_ = false;
@@ -814,9 +830,21 @@ private:
             std::vector<Entry> ready;
             bool lost = false;
             std::size_t write = 0;
+            // Each semaphore's counter is read once per wake, whatever number of entries wait on it
+            counters_.clear();
+            const auto counter = [&](VkSemaphore semaphore, std::uint64_t& done) {
+                for (const auto& [s, r, v] : counters_)
+                    if (s == semaphore) {
+                        done = v;
+                        return r;
+                    }
+                const VkResult r = vk_.vkGetSemaphoreCounterValue(device_, semaphore, &done);
+                counters_.push_back({semaphore, r, done});
+                return r;
+            };
             for (std::size_t i = 0; i < pending_.size(); ++i) {
                 std::uint64_t done = 0;
-                const VkResult cr = vk_.vkGetSemaphoreCounterValue(device_, pending_[i].semaphore, &done);
+                const VkResult cr = counter(pending_[i].semaphore, done);
                 if (cr == VK_ERROR_DEVICE_LOST) {
                     lost = true;
                     for (std::size_t j = i; j < pending_.size(); ++j) ready.push_back(std::move(pending_[j]));
@@ -852,6 +880,7 @@ private:
     SignalEventFn signal_event_ = nullptr;
     VkSemaphore wakeup_sem_ = VK_NULL_HANDLE;
     std::uint64_t wakeup_val_ = 0;
+    std::vector<std::tuple<VkSemaphore, VkResult, std::uint64_t>> counters_;  // per wake (run)
 
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -1478,6 +1507,13 @@ public:
         std::lock_guard lock(submit_mutex_);
         const std::uint64_t safe_ticket = submitted_ticket_.load(std::memory_order_acquire) + 1;
         deletion_queue_.push(safe_ticket, kind, raw);
+    }
+
+    // Runs `fn` once the work submitted so far has completed, as a deferred destroy would (a suballocation going
+    // back to its pool after the GPU is done with it)
+    void defer_call(std::function<void()> fn) {
+        defer_destroy(DeferredDeletionQueue::Kind::callback,
+                      static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(new std::function<void()>(std::move(fn)))));
     }
 
     void defer_destroy(DeferredDeletionQueue::Kind kind, std::uint64_t raw_handle) {
