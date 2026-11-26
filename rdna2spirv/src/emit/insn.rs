@@ -1,0 +1,1671 @@
+use victory_shader::gfx10::{Fields, Operand, Valu};
+use victory_shader::ir::{EXEC, Inst, Reg, VCC};
+use victory_shader::structure::Bool;
+
+use super::compute::Lower;
+use crate::spirv::builder::Id;
+use crate::spirv::enums::{Glsl, MemoryAccess, Op, StorageClass};
+
+type R<T = ()> = Result<T, ()>;
+
+const NULL: u8 = 125;
+
+// Control flow is the structure's, scheduling and cache hints have no meaning here
+const SKIPPED: &[&str] = &[
+    "s_branch",
+    "s_cbranch_scc0",
+    "s_cbranch_scc1",
+    "s_cbranch_vccz",
+    "s_cbranch_vccnz",
+    "s_cbranch_execz",
+    "s_cbranch_execnz",
+    "s_endpgm",
+    "s_nop",
+    "s_sleep",
+    "s_waitcnt",
+    "s_waitcnt_vscnt",
+    "s_waitcnt_vmcnt",
+    "s_waitcnt_expcnt",
+    "s_waitcnt_lgkmcnt",
+    "s_waitcnt_depctr",
+    "s_inst_prefetch",
+    "s_clause",
+    "s_setprio",
+    "s_icache_inv",
+    "s_code_end",
+    "s_version",
+    "s_ttracedata",
+    "s_ttracedata_imm",
+    "s_incperflevel",
+    "s_decperflevel",
+    "s_wakeup",
+    "s_atc_probe",
+    "s_atc_probe_buffer",
+    "v_nop",
+    "v_pipeflush",
+    "v_clrexcp",
+    "s_dcache_inv",
+    "s_gl1_inv",
+    "buffer_gl0_inv",
+    "buffer_gl1_inv",
+];
+
+pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Bool>) {
+    let name = inst.name();
+    if SKIPPED.contains(&name) {
+        return;
+    }
+    let done = match &inst.fields {
+        Fields::Sop { dst, src, imm } => sop(l, inst, name, *dst, src, *imm),
+        Fields::Smem { .. } => smem(l, inst, name),
+        Fields::Valu(v) if v.dpp.is_some() => Err(()),
+        Fields::Valu(v) if v.sdwa.is_some() => Err(()),
+        Fields::Valu(v) => valu(l, inst, name, v, guard),
+        _ => Err(()),
+    };
+    if done.is_err() {
+        let suffix = match &inst.fields {
+            Fields::Valu(v) if v.dpp.is_some() => "+dpp",
+            Fields::Valu(v) if v.sdwa.is_some() => "+sdwa",
+            _ => "",
+        };
+        l.unsupported.insert(format!("{name}{suffix}"));
+    }
+}
+
+fn inline(c: u8) -> Option<u32> {
+    let float = |f: f32| Some(f.to_bits());
+    match c {
+        128..=192 => Some(u32::from(c) - 128),
+        193..=208 => Some((192 - i32::from(c)) as u32),
+        240 => float(0.5),
+        241 => float(-0.5),
+        242 => float(1.0),
+        243 => float(-1.0),
+        244 => float(2.0),
+        245 => float(-2.0),
+        246 => float(4.0),
+        247 => float(-4.0),
+        248 => Some(0x3E22_F983),
+        _ => None,
+    }
+}
+
+impl Lower<'_> {
+    fn mask_words(&mut self, code: u8) -> (Id, Option<Id>) {
+        let lo = self.get(Reg::S(code));
+        let hi = self.wave64.then(|| self.get(Reg::S(code + 1)));
+        (lo, hi)
+    }
+
+    fn mask_is_zero(&mut self, code: u8) -> Id {
+        let (lo, hi) = self.mask_words(code);
+        let w = match hi {
+            Some(hi) => self.uop(Op::BitwiseOr, &[lo, hi]),
+            None => lo,
+        };
+        let z = self.u(0);
+        self.bop(Op::IEqual, &[w, z])
+    }
+
+    /// Dword `d` of an operand; inline constants sign-extend into the high dword, literals zero-extend
+    fn word(&mut self, o: &Operand, d: u8) -> R<Id> {
+        Ok(match *o {
+            Operand::Scalar { code: NULL, .. } => self.u(0),
+            Operand::Scalar { code, .. } if code + d <= 127 => self.get(Reg::S(code + d)),
+            Operand::Scalar { .. } => return Err(()),
+            Operand::Vector { reg, .. } => self.get(Reg::V(reg.checked_add(d).ok_or(())?)),
+            Operand::Const(251) if d == 0 => {
+                let z = self.mask_is_zero(VCC);
+                self.b2u(z)
+            }
+            Operand::Const(252) if d == 0 => {
+                let z = self.mask_is_zero(EXEC);
+                self.b2u(z)
+            }
+            Operand::Const(253) if d == 0 => {
+                let s = self.get(Reg::Scc);
+                self.b2u(s)
+            }
+            Operand::Const(251..=253) => self.u(0),
+            Operand::Const(c) => {
+                let x = inline(c).ok_or(())?;
+                match d {
+                    0 => self.u(x),
+                    _ if (128..=208).contains(&c) && (x as i32) < 0 => self.u(u32::MAX),
+                    _ => self.u(0),
+                }
+            }
+            Operand::Literal(k) if d == 0 => self.u(k),
+            Operand::Literal(_) => self.u(0),
+            Operand::Attr { .. } => return Err(()),
+        })
+    }
+
+    fn write_s(&mut self, code: u8, x: Id) -> R {
+        match code {
+            NULL => Ok(()),
+            0..=127 => {
+                self.set(Reg::S(code), x);
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn write_dst(&mut self, dst: Option<Operand>, d: u8, x: Id) -> R {
+        match dst {
+            Some(Operand::Scalar { code, .. }) => self.write_s(code + d, x),
+            _ => Err(()),
+        }
+    }
+
+    fn set_scc(&mut self, b: Id) {
+        self.set(Reg::Scc, b);
+    }
+
+    fn scc(&mut self) -> Id {
+        self.get(Reg::Scc)
+    }
+}
+
+// ---- SALU ----
+
+fn sop(
+    l: &mut Lower,
+    inst: &Inst,
+    name: &str,
+    dst: Option<Operand>,
+    src: &[Operand],
+    imm: Option<u16>,
+) -> R {
+    let s = |l: &mut Lower, k: usize, d: u8| -> R<Id> { l.word(src.get(k).ok_or(())?, d) };
+    let simm = imm.map(|k| k as i16 as i32 as u32);
+    let ones = l.u(u32::MAX);
+    let zero = l.u(0);
+    let (base, wide) = match name
+        .strip_suffix("_b64")
+        .or_else(|| name.strip_suffix("_u64"))
+        .or_else(|| name.strip_suffix("_i64"))
+    {
+        Some(b) => (b, true),
+        None => (name, false),
+    };
+    let dwords = 1 + u8::from(wide);
+    // Logic on one or two dwords; SCC = result != 0
+    let logic = |l: &mut Lower, f: &dyn Fn(&mut Lower, Id, Id) -> Id| -> R {
+        let mut any = None;
+        for d in 0..dwords {
+            let (a, b) = (s(l, 0, d)?, s(l, 1, d)?);
+            let r = f(l, a, b);
+            l.write_dst(dst, d, r)?;
+            any = Some(match any {
+                None => r,
+                Some(p) => l.uop(Op::BitwiseOr, &[p, r]),
+            });
+        }
+        let nz = l.ne0(any.unwrap());
+        l.set_scc(nz);
+        Ok(())
+    };
+    let not = |l: &mut Lower, x: Id| l.uop(Op::Not, &[x]);
+    match base {
+        "s_mov" | "s_movk_i32" | "s_mov_b32" => {
+            if let Some(k) = simm.filter(|_| name == "s_movk_i32") {
+                let k = l.u(k);
+                return l.write_dst(dst, 0, k);
+            }
+            for d in 0..dwords {
+                let x = s(l, 0, d)?;
+                l.write_dst(dst, d, x)?;
+            }
+            Ok(())
+        }
+        "s_cmov" | "s_cmovk_i32" | "s_cmov_b32" => {
+            let c = l.scc();
+            for d in 0..dwords {
+                let new = match simm.filter(|_| name == "s_cmovk_i32") {
+                    Some(k) => l.u(k),
+                    None => s(l, 0, d)?,
+                };
+                let Some(Operand::Scalar { code, .. }) = dst else {
+                    return Err(());
+                };
+                let old = l.get(Reg::S(code + d));
+                let x = l.select_u(c, new, old);
+                l.write_dst(dst, d, x)?;
+            }
+            Ok(())
+        }
+        "s_cselect" | "s_cselect_b32" => {
+            let c = l.scc();
+            for d in 0..dwords {
+                let (a, b) = (s(l, 0, d)?, s(l, 1, d)?);
+                let x = l.select_u(c, a, b);
+                l.write_dst(dst, d, x)?;
+            }
+            Ok(())
+        }
+        "s_and" | "s_and_b32" => logic(l, &|l, a, b| l.uop(Op::BitwiseAnd, &[a, b])),
+        "s_or" | "s_or_b32" => logic(l, &|l, a, b| l.uop(Op::BitwiseOr, &[a, b])),
+        "s_xor" | "s_xor_b32" => logic(l, &|l, a, b| l.uop(Op::BitwiseXor, &[a, b])),
+        "s_andn2" | "s_andn2_b32" => logic(l, &|l, a, b| {
+            let nb = l.uop(Op::Not, &[b]);
+            l.uop(Op::BitwiseAnd, &[a, nb])
+        }),
+        "s_orn2" | "s_orn2_b32" => logic(l, &|l, a, b| {
+            let nb = l.uop(Op::Not, &[b]);
+            l.uop(Op::BitwiseOr, &[a, nb])
+        }),
+        "s_nand" | "s_nand_b32" => logic(l, &|l, a, b| {
+            let r = l.uop(Op::BitwiseAnd, &[a, b]);
+            l.uop(Op::Not, &[r])
+        }),
+        "s_nor" | "s_nor_b32" => logic(l, &|l, a, b| {
+            let r = l.uop(Op::BitwiseOr, &[a, b]);
+            l.uop(Op::Not, &[r])
+        }),
+        "s_xnor" | "s_xnor_b32" => logic(l, &|l, a, b| {
+            let r = l.uop(Op::BitwiseXor, &[a, b]);
+            l.uop(Op::Not, &[r])
+        }),
+        "s_not" | "s_not_b32" => {
+            let mut any = None;
+            for d in 0..dwords {
+                let a = s(l, 0, d)?;
+                let r = not(l, a);
+                l.write_dst(dst, d, r)?;
+                any = Some(match any {
+                    None => r,
+                    Some(p) => l.uop(Op::BitwiseOr, &[p, r]),
+                });
+            }
+            let nz = l.ne0(any.unwrap());
+            l.set_scc(nz);
+            Ok(())
+        }
+        _ if name.contains("_saveexec_") || name.contains("_wrexec_") => {
+            let b = name.trim_end_matches("_b32").trim_end_matches("_b64");
+            saveexec(l, name, b, dst, src)
+        }
+        _ => sop32(l, inst, name, dst, src, simm, ones, zero),
+    }
+}
+
+// s_<op>_saveexec_b32/b64: D = EXEC, EXEC = op(S0, EXEC), SCC = EXEC != 0; s_<op>_wrexec: EXEC = op(...), D = EXEC
+fn saveexec(l: &mut Lower, name: &str, base: &str, dst: Option<Operand>, src: &[Operand]) -> R {
+    let wide = name.ends_with("_b64");
+    let words = 1 + u8::from(wide);
+    let op = base
+        .trim_end_matches("_saveexec")
+        .trim_end_matches("_wrexec");
+    let mut new = Vec::new();
+    let mut old = Vec::new();
+    for d in 0..words {
+        let e = l.get(Reg::S(EXEC + d));
+        let a = l.word(src.first().ok_or(())?, d)?;
+        let (ne, na) = (l.uop(Op::Not, &[e]), l.uop(Op::Not, &[a]));
+        let r = match op {
+            "s_and" => l.uop(Op::BitwiseAnd, &[a, e]),
+            "s_or" => l.uop(Op::BitwiseOr, &[a, e]),
+            "s_xor" => l.uop(Op::BitwiseXor, &[a, e]),
+            "s_andn1" => l.uop(Op::BitwiseAnd, &[na, e]),
+            "s_andn2" => l.uop(Op::BitwiseAnd, &[a, ne]),
+            "s_orn1" => l.uop(Op::BitwiseOr, &[na, e]),
+            "s_orn2" => l.uop(Op::BitwiseOr, &[a, ne]),
+            "s_nand" => {
+                let r = l.uop(Op::BitwiseAnd, &[a, e]);
+                l.uop(Op::Not, &[r])
+            }
+            "s_nor" => {
+                let r = l.uop(Op::BitwiseOr, &[a, e]);
+                l.uop(Op::Not, &[r])
+            }
+            "s_xnor" => {
+                let r = l.uop(Op::BitwiseXor, &[a, e]);
+                l.uop(Op::Not, &[r])
+            }
+            _ => return Err(()),
+        };
+        new.push(r);
+        old.push(e);
+    }
+    let wrexec = base.ends_with("_wrexec");
+    for d in 0..words {
+        l.set(Reg::S(EXEC + d), new[d as usize]);
+    }
+    let any = if wide {
+        l.uop(Op::BitwiseOr, &[new[0], new[1]])
+    } else {
+        new[0]
+    };
+    let nz = l.ne0(any);
+    l.set_scc(nz);
+    for d in 0..words {
+        let x = if wrexec {
+            new[d as usize]
+        } else {
+            old[d as usize]
+        };
+        l.write_dst(dst, d, x)?;
+    }
+    Ok(())
+}
+
+fn bool_sel(l: &mut Lower, c: Id) -> Id {
+    l.b2u(c)
+}
+
+// Bit field extract of `width` bits at `off` (both already reduced), widths of 32 and more keep everything
+fn bfe(l: &mut Lower, x: Id, off: Id, width: Id, signed: bool) -> Id {
+    let sh_op: Op = if signed {
+        Op::ShiftRightArithmetic
+    } else {
+        Op::ShiftRightLogical
+    };
+    let t = l.uop(sh_op, &[x, off]);
+    let k32 = l.u(32);
+    let full = l.bop(Op::UGreaterThanEqual, &[width, k32]);
+    let zero_w = {
+        let z = l.u(0);
+        l.bop(Op::IEqual, &[width, z])
+    };
+    let r = if signed {
+        let k31 = l.u(31);
+        let w31 = l.uop(Op::BitwiseAnd, &[width, k31]);
+        let back = l.uop(Op::ISub, &[k32, w31]);
+        let back = l.uop(Op::BitwiseAnd, &[back, k31]);
+        let up = l.uop(Op::ShiftLeftLogical, &[t, back]);
+        l.uop(Op::ShiftRightArithmetic, &[up, back])
+    } else {
+        let one = l.u(1);
+        let k31 = l.u(31);
+        let w31 = l.uop(Op::BitwiseAnd, &[width, k31]);
+        let bit = l.uop(Op::ShiftLeftLogical, &[one, w31]);
+        let mask = l.uop(Op::ISub, &[bit, one]);
+        l.uop(Op::BitwiseAnd, &[t, mask])
+    };
+    let r = l.select_u(full, t, r);
+    let z = l.u(0);
+    l.select_u(zero_w, z, r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sop32(
+    l: &mut Lower,
+    _inst: &Inst,
+    name: &str,
+    dst: Option<Operand>,
+    src: &[Operand],
+    simm: Option<u32>,
+    ones: Id,
+    zero: Id,
+) -> R {
+    let s = |l: &mut Lower, k: usize| -> R<Id> { l.word(src.get(k).ok_or(())?, 0) };
+    let s64 = |l: &mut Lower, k: usize| -> R<Id> {
+        let o = src.get(k).ok_or(())?;
+        let (lo, hi) = (l.word(o, 0)?, l.word(o, 1)?);
+        Ok(join64(l, lo, hi))
+    };
+    let out = |l: &mut Lower, x: Id| l.write_dst(dst, 0, x);
+    let out64 = |l: &mut Lower, x: Id| -> R {
+        let (lo, hi) = split64(l, x);
+        l.write_dst(dst, 0, lo)?;
+        l.write_dst(dst, 1, hi)
+    };
+    let _ = (ones, zero);
+    // SOPK reads its destination as the first source
+    let dst_word = |l: &mut Lower| -> R<Id> {
+        match dst {
+            Some(Operand::Scalar { code, .. }) if code <= 127 => Ok(l.get(Reg::S(code))),
+            _ => Err(()),
+        }
+    };
+    let cmp = |l: &mut Lower, opcode: Op, a: Id, b: Id| {
+        let c = l.bop(opcode, &[a, b]);
+        l.set_scc(c);
+    };
+    match name {
+        "s_add_u32" | "s_sub_u32" | "s_addc_u32" | "s_subb_u32" => {
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let wide = l.t.ulong;
+            let (a64, b64) = (
+                l.op(Op::UConvert, wide, &[a]),
+                l.op(Op::UConvert, wide, &[b]),
+            );
+            let add = name.starts_with("s_add");
+            let mut r = l.op(if add { Op::IAdd } else { Op::ISub }, wide, &[a64, b64]);
+            if name.ends_with("c_u32") || name.ends_with("b_u32") {
+                let c = l.scc();
+                let c = bool_sel(l, c);
+                let c64 = l.op(Op::UConvert, wide, &[c]);
+                r = l.op(if add { Op::IAdd } else { Op::ISub }, wide, &[r, c64]);
+            }
+            let lo = l.uop(Op::UConvert, &[r]);
+            let k32 = l.ul(32);
+            let hi = l.op(Op::ShiftRightLogical, wide, &[r, k32]);
+            let hi = l.uop(Op::UConvert, &[hi]);
+            let c = l.ne0(hi);
+            out(l, lo)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_add_i32" | "s_sub_i32" | "s_addk_i32" => {
+            let (a, b) = match name {
+                "s_addk_i32" => (dst_word(l)?, l.u(simm.ok_or(())?)),
+                _ => (s(l, 0)?, s(l, 1)?),
+            };
+            let add = name != "s_sub_i32";
+            let r = l.uop(if add { Op::IAdd } else { Op::ISub }, &[a, b]);
+            // Overflow: the operands' signs agree (add) or differ (sub) and the result's sign differs from a's
+            let ab = l.uop(Op::BitwiseXor, &[a, b]);
+            let ar = l.uop(Op::BitwiseXor, &[a, r]);
+            let nab = l.uop(Op::Not, &[ab]);
+            let x = l.uop(Op::BitwiseAnd, &[if add { nab } else { ab }, ar]);
+            let k31 = l.u(31);
+            let sign = l.uop(Op::ShiftRightLogical, &[x, k31]);
+            let c = l.ne0(sign);
+            out(l, r)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_mul_i32" | "s_mulk_i32" => {
+            let (a, b) = match name {
+                "s_mulk_i32" => (dst_word(l)?, l.u(simm.ok_or(())?)),
+                _ => (s(l, 0)?, s(l, 1)?),
+            };
+            let r = l.uop(Op::IMul, &[a, b]);
+            out(l, r)
+        }
+        "s_mul_hi_u32" | "s_mul_hi_i32" => {
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let r = mul_hi(l, a, b, name.ends_with("i32"));
+            out(l, r)
+        }
+        "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => {
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let k31 = l.u(31);
+            let b = l.uop(Op::BitwiseAnd, &[b, k31]);
+            let opc = match name {
+                "s_lshl_b32" => Op::ShiftLeftLogical,
+                "s_lshr_b32" => Op::ShiftRightLogical,
+                _ => Op::ShiftRightArithmetic,
+            };
+            let r = l.uop(opc, &[a, b]);
+            let c = l.ne0(r);
+            out(l, r)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
+            let a = s64(l, 0)?;
+            let b = s(l, 1)?;
+            let k63 = l.u(63);
+            let b = l.uop(Op::BitwiseAnd, &[b, k63]);
+            let opc = match name {
+                "s_lshl_b64" => Op::ShiftLeftLogical,
+                "s_lshr_b64" => Op::ShiftRightLogical,
+                _ => Op::ShiftRightArithmetic,
+            };
+            let r = l.op(opc, l.t.ulong, &[a, b]);
+            let z = l.ul(0);
+            let c = l.bop(Op::INotEqual, &[r, z]);
+            out64(l, r)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
+            let n = u64::from(name.as_bytes()[6] - b'0');
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let wide = l.t.ulong;
+            let a64 = l.op(Op::UConvert, wide, &[a]);
+            let b64 = l.op(Op::UConvert, wide, &[b]);
+            let kn = l.ul(n);
+            let sh = l.op(Op::ShiftLeftLogical, wide, &[a64, kn]);
+            let r = l.op(Op::IAdd, wide, &[sh, b64]);
+            let lo = l.uop(Op::UConvert, &[r]);
+            let k32 = l.ul(32);
+            let hi = l.op(Op::ShiftRightLogical, wide, &[r, k32]);
+            let hi = l.uop(Op::UConvert, &[hi]);
+            let c = l.ne0(hi);
+            out(l, lo)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_bfe_u32" | "s_bfe_i32" => {
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let k31 = l.u(31);
+            let off = l.uop(Op::BitwiseAnd, &[b, k31]);
+            let (k16, k7) = (l.u(16), l.u(7));
+            let width = l.uop(Op::BitFieldUExtract, &[b, k16, k7]);
+            let r = bfe(l, a, off, width, name.ends_with("i32"));
+            let c = l.ne0(r);
+            out(l, r)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_bfe_u64" | "s_bfe_i64" => {
+            let a = s64(l, 0)?;
+            let b = s(l, 1)?;
+            let k63 = l.u(63);
+            let off = l.uop(Op::BitwiseAnd, &[b, k63]);
+            let (k16, k7) = (l.u(16), l.u(7));
+            let width = l.uop(Op::BitFieldUExtract, &[b, k16, k7]);
+            let wide = l.t.ulong;
+            let signed = name.ends_with("i64");
+            let t = l.op(
+                if signed {
+                    Op::ShiftRightArithmetic
+                } else {
+                    Op::ShiftRightLogical
+                },
+                wide,
+                &[a, off],
+            );
+            let k64 = l.u(64);
+            let full = l.bop(Op::UGreaterThanEqual, &[width, k64]);
+            let w63 = l.uop(Op::BitwiseAnd, &[width, k63]);
+            let back = l.uop(Op::ISub, &[k64, w63]);
+            let back = l.uop(Op::BitwiseAnd, &[back, k63]);
+            let r = if signed {
+                let up = l.op(Op::ShiftLeftLogical, wide, &[t, back]);
+                l.op(Op::ShiftRightArithmetic, wide, &[up, back])
+            } else {
+                let one = l.ul(1);
+                let bit = l.op(Op::ShiftLeftLogical, wide, &[one, w63]);
+                let mask = l.op(Op::ISub, wide, &[bit, one]);
+                l.op(Op::BitwiseAnd, wide, &[t, mask])
+            };
+            let r = l.op(Op::Select, wide, &[full, t, r]);
+            let z = l.u(0);
+            let zw = l.bop(Op::IEqual, &[width, z]);
+            let z64 = l.ul(0);
+            let r = l.op(Op::Select, wide, &[zw, z64, r]);
+            let c = l.bop(Op::INotEqual, &[r, z64]);
+            out64(l, r)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_bfm_b32" => {
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let r = bfm(l, a, b);
+            out(l, r)
+        }
+        "s_bfm_b64" => {
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let k63 = l.u(63);
+            let (a, b) = (
+                l.uop(Op::BitwiseAnd, &[a, k63]),
+                l.uop(Op::BitwiseAnd, &[b, k63]),
+            );
+            let wide = l.t.ulong;
+            let one = l.ul(1);
+            let bit = l.op(Op::ShiftLeftLogical, wide, &[one, a]);
+            let mask = l.op(Op::ISub, wide, &[bit, one]);
+            let r = l.op(Op::ShiftLeftLogical, wide, &[mask, b]);
+            out64(l, r)
+        }
+        "s_min_u32" | "s_min_i32" | "s_max_u32" | "s_max_i32" => {
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let opc = match name {
+                "s_min_u32" => Op::ULessThan,
+                "s_min_i32" => Op::SLessThan,
+                "s_max_u32" => Op::UGreaterThan,
+                _ => Op::SGreaterThan,
+            };
+            let c = l.bop(opc, &[a, b]);
+            let r = l.select_u(c, a, b);
+            out(l, r)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_absdiff_i32" => {
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let d = l.uop(Op::ISub, &[a, b]);
+            let r = l.ext(l.t.uint, Glsl::SAbs, &[d]);
+            let c = l.ne0(r);
+            out(l, r)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_abs_i32" => {
+            let a = s(l, 0)?;
+            let r = l.ext(l.t.uint, Glsl::SAbs, &[a]);
+            let c = l.ne0(r);
+            out(l, r)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_sext_i32_i8" | "s_sext_i32_i16" => {
+            let a = s(l, 0)?;
+            let (z, w) = (l.u(0), l.u(if name.ends_with("i8") { 8 } else { 16 }));
+            let r = l.uop(Op::BitFieldSExtract, &[a, z, w]);
+            out(l, r)
+        }
+        "s_brev_b32" => {
+            let a = s(l, 0)?;
+            let r = l.uop(Op::BitReverse, &[a]);
+            out(l, r)
+        }
+        "s_bcnt1_i32_b32" | "s_bcnt1_i32_b64" | "s_bcnt0_i32_b32" | "s_bcnt0_i32_b64" => {
+            let words = if name.ends_with("b64") { 2 } else { 1 };
+            let mut r = l.u(0);
+            for d in 0..words {
+                let mut a = l.word(src.first().ok_or(())?, d)?;
+                if name.starts_with("s_bcnt0") {
+                    a = l.uop(Op::Not, &[a]);
+                }
+                let n = l.uop(Op::BitCount, &[a]);
+                r = l.uop(Op::IAdd, &[r, n]);
+            }
+            let c = l.ne0(r);
+            out(l, r)?;
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_ff1_i32_b32" | "s_ff1_i32_b64" => {
+            let lo = s(l, 0)?;
+            let flo = l.ext(l.t.uint, Glsl::FindILsb, &[lo]);
+            let r = if name.ends_with("b64") {
+                let hi = l.word(src.first().ok_or(())?, 1)?;
+                let fhi = l.ext(l.t.uint, Glsl::FindILsb, &[hi]);
+                let k32 = l.u(32);
+                let fhi32 = l.uop(Op::IAdd, &[fhi, k32]);
+                let m1 = l.u(u32::MAX);
+                let found_hi = l.bop(Op::INotEqual, &[fhi, m1]);
+                let hi_r = l.select_u(found_hi, fhi32, fhi);
+                let found_lo = l.ne0(lo);
+                l.select_u(found_lo, flo, hi_r)
+            } else {
+                flo
+            };
+            out(l, r)
+        }
+        "s_flbit_i32_b32" => {
+            let a = s(l, 0)?;
+            let msb = l.ext(l.t.uint, Glsl::FindUMsb, &[a]);
+            let k31 = l.u(31);
+            let r = l.uop(Op::ISub, &[k31, msb]);
+            let none = {
+                let z = l.u(0);
+                l.bop(Op::IEqual, &[a, z])
+            };
+            let m1 = l.u(u32::MAX);
+            let r = l.select_u(none, m1, r);
+            out(l, r)
+        }
+        "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hl_b32_b16" | "s_pack_hh_b32_b16" => {
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let sel = name.as_bytes()[7];
+            let half = |l: &mut Lower, x: Id, high: bool| {
+                let k = l.u(if high { 16 } else { 0 });
+                let w = l.u(16);
+                l.uop(Op::BitFieldUExtract, &[x, k, w])
+            };
+            let lo = half(l, a, name.as_bytes()[7] == b'h');
+            let _ = sel;
+            let hi = half(l, b, name.as_bytes()[8] == b'h');
+            let k16 = l.u(16);
+            let hi = l.uop(Op::ShiftLeftLogical, &[hi, k16]);
+            let r = l.uop(Op::BitwiseOr, &[lo, hi]);
+            out(l, r)
+        }
+        "s_bitcmp0_b32" | "s_bitcmp1_b32" => {
+            let (a, b) = (s(l, 0)?, s(l, 1)?);
+            let k31 = l.u(31);
+            let b = l.uop(Op::BitwiseAnd, &[b, k31]);
+            let t = l.uop(Op::ShiftRightLogical, &[a, b]);
+            let one = l.u(1);
+            let bit = l.uop(Op::BitwiseAnd, &[t, one]);
+            let c = if name == "s_bitcmp1_b32" {
+                l.ne0(bit)
+            } else {
+                let z = l.u(0);
+                l.bop(Op::IEqual, &[bit, z])
+            };
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_bitset0_b32" | "s_bitset1_b32" => {
+            let b = s(l, 0)?;
+            let old = dst_word(l)?;
+            let k31 = l.u(31);
+            let b = l.uop(Op::BitwiseAnd, &[b, k31]);
+            let one = l.u(1);
+            let bit = l.uop(Op::ShiftLeftLogical, &[one, b]);
+            let r = if name == "s_bitset1_b32" {
+                l.uop(Op::BitwiseOr, &[old, bit])
+            } else {
+                let nb = l.uop(Op::Not, &[bit]);
+                l.uop(Op::BitwiseAnd, &[old, nb])
+            };
+            out(l, r)
+        }
+        _ if name.starts_with("s_cmp_") || name.starts_with("s_cmpk_") => {
+            let k = name.starts_with("s_cmpk_");
+            let rest = name
+                .trim_start_matches("s_cmpk_")
+                .trim_start_matches("s_cmp_");
+            let (rel, ty) = rest.split_once('_').ok_or(())?;
+            if ty == "u64" {
+                let (a, b) = (s64(l, 0)?, s64(l, 1)?);
+                let opc = match rel {
+                    "eq" => Op::IEqual,
+                    "lg" => Op::INotEqual,
+                    _ => return Err(()),
+                };
+                cmp(l, opc, a, b);
+                return Ok(());
+            }
+            let a = s(l, 0)?;
+            let b = match (k, ty) {
+                (true, "u32") => l.u(u32::from(simm.ok_or(())? as u16)),
+                (true, _) => l.u(simm.ok_or(())?),
+                _ => s(l, 1)?,
+            };
+            let signed = ty == "i32";
+            let opc = match (rel, signed) {
+                ("eq", _) => Op::IEqual,
+                ("lg", _) => Op::INotEqual,
+                ("gt", false) => Op::UGreaterThan,
+                ("gt", true) => Op::SGreaterThan,
+                ("ge", false) => Op::UGreaterThanEqual,
+                ("ge", true) => Op::SGreaterThanEqual,
+                ("lt", false) => Op::ULessThan,
+                ("lt", true) => Op::SLessThan,
+                ("le", false) => Op::ULessThanEqual,
+                ("le", true) => Op::SLessThanEqual,
+                _ => return Err(()),
+            };
+            cmp(l, opc, a, b);
+            Ok(())
+        }
+        _ => Err(()),
+    }
+}
+
+fn bfm(l: &mut Lower, a: Id, b: Id) -> Id {
+    let k31 = l.u(31);
+    let (a, b) = (
+        l.uop(Op::BitwiseAnd, &[a, k31]),
+        l.uop(Op::BitwiseAnd, &[b, k31]),
+    );
+    let one = l.u(1);
+    let bit = l.uop(Op::ShiftLeftLogical, &[one, a]);
+    let mask = l.uop(Op::ISub, &[bit, one]);
+    l.uop(Op::ShiftLeftLogical, &[mask, b])
+}
+
+fn join64(l: &mut Lower, lo: Id, hi: Id) -> Id {
+    let wide = l.t.ulong;
+    let lo = l.op(Op::UConvert, wide, &[lo]);
+    let hi = l.op(Op::UConvert, wide, &[hi]);
+    let k32 = l.ul(32);
+    let hi = l.op(Op::ShiftLeftLogical, wide, &[hi, k32]);
+    l.op(Op::BitwiseOr, wide, &[hi, lo])
+}
+
+fn split64(l: &mut Lower, x: Id) -> (Id, Id) {
+    let lo = l.uop(Op::UConvert, &[x]);
+    let k32 = l.ul(32);
+    let hi = l.op(Op::ShiftRightLogical, l.t.ulong, &[x, k32]);
+    let hi = l.uop(Op::UConvert, &[hi]);
+    (lo, hi)
+}
+
+fn mul_hi(l: &mut Lower, a: Id, b: Id, signed: bool) -> Id {
+    let wide = l.t.ulong;
+    let conv = if signed { Op::SConvert } else { Op::UConvert };
+    let (a, b) = (l.op(conv, wide, &[a]), l.op(conv, wide, &[b]));
+    let p = l.op(Op::IMul, wide, &[a, b]);
+    let k32 = l.ul(32);
+    let hi = l.op(Op::ShiftRightLogical, wide, &[p, k32]);
+    l.uop(Op::UConvert, &[hi])
+}
+
+// ---- SMEM ----
+
+// tools/rdna2spirv.py scalar_load: dword i at (base & ~3) + (sOFF & ~3) + (IMM & ~3) + 4i, s_buffer_load bounded per
+// dword by NUM_RECORDS (times the stride when it is not 0), out of range 0 and memory not read
+fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
+    let Fields::Smem {
+        data,
+        base,
+        offset,
+        soffset,
+        ..
+    } = inst.fields.clone()
+    else {
+        return Err(());
+    };
+    let n: u8 = match name.rsplit_once('x') {
+        Some((_, k)) if name.contains("dwordx") => k.parse().map_err(|_| ())?,
+        _ if name.ends_with("_dword") => 1,
+        _ => return Err(()),
+    };
+    let sbuf = name.starts_with("s_buffer_load_");
+    if !sbuf && !name.starts_with("s_load_") {
+        return Err(());
+    }
+    let Some(Operand::Scalar { code: dcode, .. }) = data else {
+        return Err(());
+    };
+    let wide = l.t.ulong;
+    let lo = l.word(&base, 0)?;
+    let word1 = l.word(&base, 1)?;
+    let hi = if sbuf {
+        let m = l.u(0xFFFF);
+        l.uop(Op::BitwiseAnd, &[word1, m])
+    } else {
+        word1
+    };
+    let imm: i64 = if sbuf {
+        i64::from(offset as u32)
+    } else {
+        i64::from(offset)
+    };
+    let imm = imm & !3;
+    let off64 = match soffset {
+        Operand::Scalar { code: NULL, .. } => l.ul(imm as u64),
+        o => {
+            let r = l.word(&o, 0)?;
+            let m = l.u(0xFFFF_FFFC);
+            let r4 = l.uop(Op::BitwiseAnd, &[r, m]);
+            let r64 = l.op(Op::UConvert, wide, &[r4]);
+            if imm != 0 {
+                let k = l.ul(imm as u64);
+                l.op(Op::IAdd, wide, &[r64, k])
+            } else {
+                r64
+            }
+        }
+    };
+    let m = l.u(0xFFFF_FFFC);
+    let lo4 = l.uop(Op::BitwiseAnd, &[lo, m]);
+    let addr = join64(l, lo4, hi);
+    let full = l.op(Op::IAdd, wide, &[addr, off64]);
+    let hb = l.heap_base();
+    let host = l.op(Op::IAdd, wide, &[hb, full]);
+    let rt = l.m.runtime_array(l.t.uint, 4);
+    let ptr_arr = l.m.pointer(StorageClass::PhysicalStorageBuffer, rt);
+    let ptr_uint = l.m.pointer(StorageClass::PhysicalStorageBuffer, l.t.uint);
+    let ptr = l.op(Op::ConvertUToPtr, ptr_arr, &[host]);
+    let load = |l: &mut Lower, idx: Id| -> Id {
+        let p = l.op(Op::AccessChain, ptr_uint, &[ptr, idx]);
+        let id = l.m.id();
+        l.m.emit(
+            Op::Load,
+            &[l.t.uint, id, p, MemoryAccess::Aligned.word(), 4],
+        );
+        id
+    };
+    let mut vals = Vec::new();
+    if sbuf {
+        let nr = l.word(&base, 2)?;
+        let (k16, k14) = (l.u(16), l.u(14));
+        let stride = l.uop(Op::BitFieldUExtract, &[word1, k16, k14]);
+        let nr64 = l.op(Op::UConvert, wide, &[nr]);
+        let st64 = l.op(Op::UConvert, wide, &[stride]);
+        let prod = l.op(Op::IMul, wide, &[nr64, st64]);
+        let z = l.u(0);
+        let raw = l.bop(Op::IEqual, &[stride, z]);
+        let lim = l.op(Op::Select, wide, &[raw, nr64, prod]);
+        let oks: Vec<Id> = (0..u64::from(n))
+            .map(|i| {
+                let k = l.ul(4 * i + 4);
+                let end = l.op(Op::IAdd, wide, &[off64, k]);
+                l.bop(Op::UGreaterThanEqual, &[lim, end])
+            })
+            .collect();
+        // One selection on dword 0 covers the load: the ends grow with i
+        let pre: Vec<Id> = Vec::new();
+        let _ = pre;
+        let merge = l.begin_if(oks[0]);
+        let mut got = Vec::new();
+        for i in 0..usize::from(n) {
+            let idx = if i == 0 {
+                l.u(0)
+            } else {
+                let (ki, z) = (l.u(i as u32), l.u(0));
+                l.select_u(oks[i], ki, z)
+            };
+            let g = load(l, idx);
+            let v = if i == 0 {
+                g
+            } else {
+                let z = l.u(0);
+                l.select_u(oks[i], g, z)
+            };
+            got.push(v);
+        }
+        for (i, &g) in got.iter().enumerate() {
+            l.write_s(dcode + i as u8, g)?;
+        }
+        // Out of range: zeros, written on the other way round the selection
+        let not_ok = l.bop(Op::LogicalNot, &[oks[0]]);
+        l.end_if(merge);
+        let merge = l.begin_if(not_ok);
+        let z = l.u(0);
+        for i in 0..n {
+            l.write_s(dcode + i, z)?;
+        }
+        l.end_if(merge);
+        vals.clear();
+        return Ok(());
+    }
+    for i in 0..n {
+        let idx = l.u(u32::from(i));
+        vals.push(load(l, idx));
+    }
+    for (i, v) in vals.into_iter().enumerate() {
+        l.write_s(dcode + i as u8, v)?;
+    }
+    Ok(())
+}
+
+// ---- VALU ----
+
+struct V<'v> {
+    v: &'v Valu,
+    guard: Option<Bool>,
+}
+
+impl Lower<'_> {
+    fn src_u(&mut self, v: &Valu, k: usize) -> R<Id> {
+        self.word(v.src.get(k).ok_or(())?, 0)
+    }
+
+    // A float source with its VOP3 abs and neg modifiers
+    fn src_f(&mut self, v: &Valu, k: usize) -> R<Id> {
+        let u = self.src_u(v, k)?;
+        let mut f = self.tof(u);
+        if v.abs >> k & 1 != 0 {
+            f = self.ext(self.t.float, Glsl::FAbs, &[f]);
+        }
+        if v.neg >> k & 1 != 0 {
+            f = self.fop(Op::FNegate, &[f]);
+        }
+        Ok(f)
+    }
+
+    // Output modifier, then clamp to [0, 1]
+    fn out_f(&mut self, v: &Valu, mut f: Id) -> Id {
+        if v.omod != 0 {
+            let k = self.fk([1.0, 2.0, 4.0, 0.5][usize::from(v.omod & 3)]);
+            f = self.fop(Op::FMul, &[f, k]);
+        }
+        if v.clamp {
+            let (z, o) = (self.fk(0.0), self.fk(1.0));
+            f = self.ext(self.t.float, Glsl::FClamp, &[f, z, o]);
+        }
+        self.tou(f)
+    }
+
+    // A VGPR result: lanes outside the guard keep the old value
+    fn write_v(&mut self, w: &V, d: u8, x: Id) -> R {
+        let Some(Operand::Vector { reg, .. }) = w.v.dst else {
+            return Err(());
+        };
+        let r = Reg::V(reg.checked_add(d).ok_or(())?);
+        let x = match w.guard {
+            Some(g) => {
+                let c = self.boolean(g);
+                let old = self.get(r);
+                self.select_u(c, x, old)
+            }
+            None => x,
+        };
+        self.set(r, x);
+        Ok(())
+    }
+
+    fn guard_bool(&mut self, w: &V) -> Id {
+        match w.guard {
+            Some(g) => self.boolean(g),
+            None => self.bk(true),
+        }
+    }
+
+    // A lane-mask result (compare, carry): the lanes where it holds among those running, as data, and the lane's
+    // own bit for the Bools
+    fn write_mask(&mut self, inst: &Inst, w: &V, dst: Option<Operand>, bit: Id) -> R {
+        let g = self.guard_bool(w);
+        let on = self.bop(Op::LogicalAnd, &[g, bit]);
+        let (lo, hi) = self.ballot(on);
+        let code = match dst {
+            Some(Operand::Scalar { code, .. }) => code,
+            _ => return Err(()),
+        };
+        if let Some(v) = inst.write(Reg::S(code)) {
+            self.lane_defs.push((v, bit));
+        }
+        self.write_s(code, lo)?;
+        if self.wave64 {
+            self.write_s(code + 1, hi)?;
+        }
+        Ok(())
+    }
+
+    // The lane's bit of a lane-mask source: the Bool the structure knows for it, else its data
+    fn mask_src(&mut self, inst: &Inst, o: &Operand) -> R<Id> {
+        let Operand::Scalar { code, .. } = *o else {
+            let x = self.word(o, 0)?;
+            return Ok(self.lane_bit(x, None));
+        };
+        if code == NULL {
+            return Ok(self.bk(false));
+        }
+        if let Some(v) = inst.read(Reg::S(code)) {
+            if let Some(&b) = self.st.masks.get(&v).or_else(|| self.st.other.get(&v)) {
+                return Ok(self.boolean(b));
+            }
+        }
+        let lo = self.word(o, 0)?;
+        let hi = if self.wave64 {
+            Some(self.word(o, 1)?)
+        } else {
+            None
+        };
+        Ok(self.lane_bit(lo, hi))
+    }
+}
+
+fn base_name(name: &str) -> &str {
+    for suf in ["_e32", "_e64", "_sdwa", "_dpp"] {
+        if let Some(b) = name.strip_suffix(suf) {
+            return b;
+        }
+    }
+    name
+}
+
+fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -> R {
+    let name = base_name(name);
+    let w = V { v, guard };
+    // Half-register selects of 32-bit operations
+    if v.opsel != 0
+        && !name.ends_with("_f16")
+        && !name.ends_with("_b16")
+        && !name.ends_with("_u16")
+        && !name.ends_with("_i16")
+    {
+        return Err(());
+    }
+    if name.starts_with("v_cmp") {
+        return vcmp(l, inst, name, &w);
+    }
+    let f1 = |l: &mut Lower, glsl: Glsl| -> R {
+        let x = l.src_f(v, 0)?;
+        let r = l.ext(l.t.float, glsl, &[x]);
+        let r = l.out_f(v, r);
+        l.write_v(&w, 0, r)
+    };
+    let f2 = |l: &mut Lower, opc: Op, rev: bool| -> R {
+        let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
+        let (a, b) = if rev { (b, a) } else { (a, b) };
+        let r = l.fop(opc, &[a, b]);
+        let r = l.out_f(v, r);
+        l.write_v(&w, 0, r)
+    };
+    let u2 = |l: &mut Lower, opc: Op, rev: bool| -> R {
+        let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+        let (a, b) = if rev { (b, a) } else { (a, b) };
+        let r = l.uop(opc, &[a, b]);
+        l.write_v(&w, 0, r)
+    };
+    let shift_rev = |l: &mut Lower, opc: Op| -> R {
+        let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+        let k31 = l.u(31);
+        let a = l.uop(Op::BitwiseAnd, &[a, k31]);
+        let r = l.uop(opc, &[b, a]);
+        l.write_v(&w, 0, r)
+    };
+    let gl2u = |l: &mut Lower, glsl: Glsl| -> R {
+        let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+        let r = l.ext(l.t.uint, glsl, &[a, b]);
+        l.write_v(&w, 0, r)
+    };
+    let gl3u = |l: &mut Lower, glsl: Glsl| -> R {
+        let (a, b, c) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+        let r = l.ext(l.t.uint, glsl, &[a, b]);
+        let r = l.ext(l.t.uint, glsl, &[r, c]);
+        l.write_v(&w, 0, r)
+    };
+    match name {
+        "v_mov_b32" | "v_mov_b32_e32" => {
+            let x = l.src_u(v, 0)?;
+            l.write_v(&w, 0, x)
+        }
+        "v_cndmask_b32" => {
+            let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            // Float modifiers apply when present
+            let (a, b) = if v.abs != 0 || v.neg != 0 {
+                let (fa, fb) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
+                (l.tou(fa), l.tou(fb))
+            } else {
+                (a, b)
+            };
+            let c = l.mask_src(inst, v.src.get(2).ok_or(())?)?;
+            let r = l.select_u(c, b, a);
+            l.write_v(&w, 0, r)
+        }
+        "v_add_f32" => f2(l, Op::FAdd, false),
+        "v_sub_f32" => f2(l, Op::FSub, false),
+        "v_subrev_f32" => f2(l, Op::FSub, true),
+        "v_mul_f32" => f2(l, Op::FMul, false),
+        "v_mul_legacy_f32" => {
+            // 0 times anything (inf, NaN) is 0
+            let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
+            let r = l.fop(Op::FMul, &[a, b]);
+            let z = l.fk(0.0);
+            let za = l.bop(Op::FOrdEqual, &[a, z]);
+            let zb = l.bop(Op::FOrdEqual, &[b, z]);
+            let either = l.bop(Op::LogicalOr, &[za, zb]);
+            let r = l.op(Op::Select, l.t.float, &[either, z, r]);
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_max_f32" | "v_min_f32" => {
+            let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
+            let r = l.ext(
+                l.t.float,
+                if name == "v_max_f32" {
+                    Glsl::NMax
+                } else {
+                    Glsl::NMin
+                },
+                &[a, b],
+            );
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_max3_f32" | "v_min3_f32" => {
+            let (a, b, c) = (l.src_f(v, 0)?, l.src_f(v, 1)?, l.src_f(v, 2)?);
+            let g = if name == "v_max3_f32" {
+                Glsl::NMax
+            } else {
+                Glsl::NMin
+            };
+            let r = l.ext(l.t.float, g, &[a, b]);
+            let r = l.ext(l.t.float, g, &[r, c]);
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_med3_f32" => {
+            let (a, b, c) = (l.src_f(v, 0)?, l.src_f(v, 1)?, l.src_f(v, 2)?);
+            let lo = l.ext(l.t.float, Glsl::NMin, &[a, b]);
+            let hi = l.ext(l.t.float, Glsl::NMax, &[a, b]);
+            let m = l.ext(l.t.float, Glsl::NMin, &[hi, c]);
+            let r = l.ext(l.t.float, Glsl::NMax, &[lo, m]);
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_fma_f32" | "v_fmac_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
+            let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
+            let c = if name == "v_fmac_f32" {
+                let Some(d) = v.dst else { return Err(()) };
+                let u = l.word(&d, 0)?;
+                l.tof(u)
+            } else {
+                l.src_f(v, 2)?
+            };
+            let r = l.ext(l.t.float, Glsl::Fma, &[a, b, c]);
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_mac_f32" | "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mac_legacy_f32"
+        | "v_mad_legacy_f32" => {
+            if name.contains("legacy") {
+                return Err(());
+            }
+            let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
+            let c = if name == "v_mac_f32" {
+                let Some(d) = v.dst else { return Err(()) };
+                let u = l.word(&d, 0)?;
+                l.tof(u)
+            } else {
+                l.src_f(v, 2)?
+            };
+            let p = l.fop(Op::FMul, &[a, b]);
+            let r = l.fop(Op::FAdd, &[p, c]);
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_rcp_f32" | "v_rcp_iflag_f32" => {
+            let x = l.src_f(v, 0)?;
+            let one = l.fk(1.0);
+            let r = l.fop(Op::FDiv, &[one, x]);
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_rsq_f32" => f1(l, Glsl::InverseSqrt),
+        "v_sqrt_f32" => f1(l, Glsl::Sqrt),
+        "v_exp_f32" => f1(l, Glsl::Exp2),
+        "v_log_f32" => f1(l, Glsl::Log2),
+        "v_floor_f32" => f1(l, Glsl::Floor),
+        "v_ceil_f32" => f1(l, Glsl::Ceil),
+        "v_fract_f32" => f1(l, Glsl::Fract),
+        "v_trunc_f32" => f1(l, Glsl::Trunc),
+        "v_rndne_f32" => f1(l, Glsl::RoundEven),
+        "v_sin_f32" | "v_cos_f32" => {
+            // The argument is in turns
+            let x = l.src_f(v, 0)?;
+            let k = l.fk(std::f32::consts::TAU);
+            let x = l.fop(Op::FMul, &[x, k]);
+            let r = l.ext(
+                l.t.float,
+                if name == "v_sin_f32" {
+                    Glsl::Sin
+                } else {
+                    Glsl::Cos
+                },
+                &[x],
+            );
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_cvt_f32_u32" | "v_cvt_f32_i32" => {
+            let x = l.src_u(v, 0)?;
+            let r = l.fop(
+                if name == "v_cvt_f32_u32" {
+                    Op::ConvertUToF
+                } else {
+                    Op::ConvertSToF
+                },
+                &[x],
+            );
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+            let x = l.src_u(v, 0)?;
+            let byte = u32::from(name.as_bytes()[name.len() - 1] - b'0');
+            let (off, k8) = (l.u(8 * byte), l.u(8));
+            let b = l.uop(Op::BitFieldUExtract, &[x, off, k8]);
+            let r = l.fop(Op::ConvertUToF, &[b]);
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_cvt_u32_f32" | "v_cvt_i32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
+            // tools/rdna2spirv.py: the conversion only sees in-range operands; out of range saturates, NaN is 0
+            let mut f = l.src_f(v, 0)?;
+            match name {
+                "v_cvt_flr_i32_f32" => f = l.ext(l.t.float, Glsl::Floor, &[f]),
+                "v_cvt_rpi_i32_f32" => {
+                    let h = l.fk(0.5);
+                    let s = l.fop(Op::FAdd, &[f, h]);
+                    f = l.ext(l.t.float, Glsl::Floor, &[s]);
+                }
+                _ => {}
+            }
+            let bits = l.tou(f);
+            let zero = l.u(0);
+            let past_inf = l.u(0x7F80_0001);
+            let (in_range, saturated) = if name == "v_cvt_u32_f32" {
+                let lim = l.u(0x4F80_0000);
+                let in_range = l.bop(Op::ULessThan, &[bits, lim]);
+                let positive = l.bop(Op::ULessThan, &[bits, past_inf]);
+                let m = l.u(u32::MAX);
+                (in_range, l.select_u(positive, m, zero))
+            } else {
+                let k = l.u(0x7FFF_FFFF);
+                let mag = l.uop(Op::BitwiseAnd, &[bits, k]);
+                let lim = l.u(0x4F00_0000);
+                let in_range = l.bop(Op::ULessThan, &[mag, lim]);
+                let negative = l.bop(Op::INotEqual, &[bits, mag]);
+                let not_nan = l.bop(Op::ULessThan, &[mag, past_inf]);
+                let (kmin, kmax) = (l.u(0x8000_0000), l.u(0x7FFF_FFFF));
+                let bound = l.select_u(negative, kmin, kmax);
+                (in_range, l.select_u(not_nan, bound, zero))
+            };
+            let safe = l.select_u(in_range, bits, zero);
+            let x = l.tof(safe);
+            let conv = l.uop(
+                if name == "v_cvt_u32_f32" {
+                    Op::ConvertFToU
+                } else {
+                    Op::ConvertFToS
+                },
+                &[x],
+            );
+            let r = l.select_u(in_range, conv, saturated);
+            l.write_v(&w, 0, r)
+        }
+        "v_add_nc_u32" | "v_add_u32" => u2(l, Op::IAdd, false),
+        "v_sub_nc_u32" | "v_sub_u32" => u2(l, Op::ISub, false),
+        "v_subrev_nc_u32" | "v_subrev_u32" => u2(l, Op::ISub, true),
+        "v_and_b32" => u2(l, Op::BitwiseAnd, false),
+        "v_or_b32" => u2(l, Op::BitwiseOr, false),
+        "v_xor_b32" => u2(l, Op::BitwiseXor, false),
+        "v_xnor_b32" => {
+            let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let x = l.uop(Op::BitwiseXor, &[a, b]);
+            let r = l.uop(Op::Not, &[x]);
+            l.write_v(&w, 0, r)
+        }
+        "v_not_b32" => {
+            let a = l.src_u(v, 0)?;
+            let r = l.uop(Op::Not, &[a]);
+            l.write_v(&w, 0, r)
+        }
+        "v_bfrev_b32" => {
+            let a = l.src_u(v, 0)?;
+            let r = l.uop(Op::BitReverse, &[a]);
+            l.write_v(&w, 0, r)
+        }
+        "v_bcnt_u32_b32" => {
+            let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let n = l.uop(Op::BitCount, &[a]);
+            let r = l.uop(Op::IAdd, &[n, b]);
+            l.write_v(&w, 0, r)
+        }
+        "v_ffbl_b32" => {
+            let a = l.src_u(v, 0)?;
+            let r = l.ext(l.t.uint, Glsl::FindILsb, &[a]);
+            l.write_v(&w, 0, r)
+        }
+        "v_ffbh_u32" | "v_ffbh_i32" => {
+            let a = l.src_u(v, 0)?;
+            let signed = name == "v_ffbh_i32";
+            let msb = l.ext(
+                l.t.uint,
+                if signed {
+                    Glsl::FindSMsb
+                } else {
+                    Glsl::FindUMsb
+                },
+                &[a],
+            );
+            let k31 = l.u(31);
+            let r = l.uop(Op::ISub, &[k31, msb]);
+            let m1 = l.u(u32::MAX);
+            let none = l.bop(Op::IEqual, &[msb, m1]);
+            let r = l.select_u(none, m1, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_lshlrev_b32" => shift_rev(l, Op::ShiftLeftLogical),
+        "v_lshrrev_b32" => shift_rev(l, Op::ShiftRightLogical),
+        "v_ashrrev_i32" => shift_rev(l, Op::ShiftRightArithmetic),
+        "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
+            let s = l.src_u(v, 0)?;
+            let o = v.src.get(1).ok_or(())?;
+            let (lo, hi) = (l.word(o, 0)?, l.word(o, 1)?);
+            let x = join64(l, lo, hi);
+            let k63 = l.u(63);
+            let s = l.uop(Op::BitwiseAnd, &[s, k63]);
+            let opc = match name {
+                "v_lshlrev_b64" => Op::ShiftLeftLogical,
+                "v_lshrrev_b64" => Op::ShiftRightLogical,
+                _ => Op::ShiftRightArithmetic,
+            };
+            let r = l.op(opc, l.t.ulong, &[x, s]);
+            let (rl, rh) = split64(l, r);
+            l.write_v(&w, 0, rl)?;
+            l.write_v(&w, 1, rh)
+        }
+        "v_lshl_add_u32" | "v_add_lshl_u32" | "v_lshl_or_b32" | "v_and_or_b32" | "v_or3_b32"
+        | "v_xad_u32" | "v_add3_u32" | "v_xor3_b32" => {
+            let (a, b, c) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let k31 = l.u(31);
+            let r = match name {
+                "v_lshl_add_u32" => {
+                    let b = l.uop(Op::BitwiseAnd, &[b, k31]);
+                    let t = l.uop(Op::ShiftLeftLogical, &[a, b]);
+                    l.uop(Op::IAdd, &[t, c])
+                }
+                "v_add_lshl_u32" => {
+                    let t = l.uop(Op::IAdd, &[a, b]);
+                    let c = l.uop(Op::BitwiseAnd, &[c, k31]);
+                    l.uop(Op::ShiftLeftLogical, &[t, c])
+                }
+                "v_lshl_or_b32" => {
+                    let b = l.uop(Op::BitwiseAnd, &[b, k31]);
+                    let t = l.uop(Op::ShiftLeftLogical, &[a, b]);
+                    l.uop(Op::BitwiseOr, &[t, c])
+                }
+                "v_and_or_b32" => {
+                    let t = l.uop(Op::BitwiseAnd, &[a, b]);
+                    l.uop(Op::BitwiseOr, &[t, c])
+                }
+                "v_or3_b32" => {
+                    let t = l.uop(Op::BitwiseOr, &[a, b]);
+                    l.uop(Op::BitwiseOr, &[t, c])
+                }
+                "v_xor3_b32" => {
+                    let t = l.uop(Op::BitwiseXor, &[a, b]);
+                    l.uop(Op::BitwiseXor, &[t, c])
+                }
+                "v_xad_u32" => {
+                    let t = l.uop(Op::BitwiseXor, &[a, b]);
+                    l.uop(Op::IAdd, &[t, c])
+                }
+                _ => {
+                    let t = l.uop(Op::IAdd, &[a, b]);
+                    l.uop(Op::IAdd, &[t, c])
+                }
+            };
+            l.write_v(&w, 0, r)
+        }
+        "v_bfe_u32" | "v_bfe_i32" => {
+            let (a, b, c) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let k31 = l.u(31);
+            let off = l.uop(Op::BitwiseAnd, &[b, k31]);
+            let width = l.uop(Op::BitwiseAnd, &[c, k31]);
+            let r = bfe(l, a, off, width, name == "v_bfe_i32");
+            l.write_v(&w, 0, r)
+        }
+        "v_bfi_b32" => {
+            let (a, b, c) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let t = l.uop(Op::BitwiseAnd, &[a, b]);
+            let na = l.uop(Op::Not, &[a]);
+            let e = l.uop(Op::BitwiseAnd, &[na, c]);
+            let r = l.uop(Op::BitwiseOr, &[t, e]);
+            l.write_v(&w, 0, r)
+        }
+        "v_bfm_b32" => {
+            let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let r = bfm(l, a, b);
+            l.write_v(&w, 0, r)
+        }
+        "v_alignbit_b32" | "v_alignbyte_b32" => {
+            let (a, b, c) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let x = join64(l, b, a);
+            let s = if name == "v_alignbit_b32" {
+                let k31 = l.u(31);
+                l.uop(Op::BitwiseAnd, &[c, k31])
+            } else {
+                let k3 = l.u(3);
+                let t = l.uop(Op::BitwiseAnd, &[c, k3]);
+                let k3s = l.u(3);
+                l.uop(Op::ShiftLeftLogical, &[t, k3s])
+            };
+            let r = l.op(Op::ShiftRightLogical, l.t.ulong, &[x, s]);
+            let r = l.uop(Op::UConvert, &[r]);
+            l.write_v(&w, 0, r)
+        }
+        "v_mul_lo_u32" | "v_mul_lo_i32" => u2(l, Op::IMul, false),
+        "v_mul_hi_u32" | "v_mul_hi_i32" => {
+            let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let r = mul_hi(l, a, b, name == "v_mul_hi_i32");
+            l.write_v(&w, 0, r)
+        }
+        "v_mul_u32_u24" | "v_mul_i32_i24" | "v_mul_hi_u32_u24" | "v_mul_hi_i32_i24"
+        | "v_mad_u32_u24" | "v_mad_i32_i24" => {
+            let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let signed = name.contains("i24");
+            let (z, k24) = (l.u(0), l.u(24));
+            let ext = if signed {
+                Op::BitFieldSExtract
+            } else {
+                Op::BitFieldUExtract
+            };
+            let a = l.uop(ext, &[a, z, k24]);
+            let b = l.uop(ext, &[b, z, k24]);
+            let r = if name.contains("_hi_") {
+                mul_hi(l, a, b, signed)
+            } else {
+                l.uop(Op::IMul, &[a, b])
+            };
+            let r = if name.starts_with("v_mad") {
+                let c = l.src_u(v, 2)?;
+                l.uop(Op::IAdd, &[r, c])
+            } else {
+                r
+            };
+            l.write_v(&w, 0, r)
+        }
+        "v_max_u32" => gl2u(l, Glsl::UMax),
+        "v_max_i32" => gl2u(l, Glsl::SMax),
+        "v_min_u32" => gl2u(l, Glsl::UMin),
+        "v_min_i32" => gl2u(l, Glsl::SMin),
+        "v_max3_u32" => gl3u(l, Glsl::UMax),
+        "v_max3_i32" => gl3u(l, Glsl::SMax),
+        "v_min3_u32" => gl3u(l, Glsl::UMin),
+        "v_min3_i32" => gl3u(l, Glsl::SMin),
+        "v_med3_u32" | "v_med3_i32" => {
+            let (a, b, c) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let (mn, mx) = if name == "v_med3_u32" {
+                (Glsl::UMin, Glsl::UMax)
+            } else {
+                (Glsl::SMin, Glsl::SMax)
+            };
+            let lo = l.ext(l.t.uint, mn, &[a, b]);
+            let hi = l.ext(l.t.uint, mx, &[a, b]);
+            let m = l.ext(l.t.uint, mn, &[hi, c]);
+            let r = l.ext(l.t.uint, mx, &[lo, m]);
+            l.write_v(&w, 0, r)
+        }
+        "v_sad_u32" => {
+            let (a, b, c) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let hi = l.ext(l.t.uint, Glsl::UMax, &[a, b]);
+            let lo = l.ext(l.t.uint, Glsl::UMin, &[a, b]);
+            let d = l.uop(Op::ISub, &[hi, lo]);
+            let r = l.uop(Op::IAdd, &[d, c]);
+            l.write_v(&w, 0, r)
+        }
+        "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_addc_co_u32" | "v_subb_co_u32"
+        | "v_subbrev_co_u32" => {
+            let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let rev = name.contains("rev");
+            let (a, b) = if rev { (b, a) } else { (a, b) };
+            let add = name.starts_with("v_add");
+            let wide = l.t.ulong;
+            let (a64, b64) = (
+                l.op(Op::UConvert, wide, &[a]),
+                l.op(Op::UConvert, wide, &[b]),
+            );
+            let mut r = l.op(if add { Op::IAdd } else { Op::ISub }, wide, &[a64, b64]);
+            if name.contains("addc") || name.contains("subb") {
+                let c = l.mask_src(inst, v.src.get(2).ok_or(())?)?;
+                let c = l.b2u(c);
+                let c64 = l.op(Op::UConvert, wide, &[c]);
+                r = l.op(if add { Op::IAdd } else { Op::ISub }, wide, &[r, c64]);
+            }
+            let (lo, hi) = split64(l, r);
+            let carry = l.ne0(hi);
+            if v.clamp {
+                return Err(());
+            }
+            l.write_v(&w, 0, lo)?;
+            l.write_mask(inst, &w, v.carry, carry)
+        }
+        "v_readfirstlane_b32" => {
+            if guard.is_some() {
+                return Err(());
+            }
+            let x = l.src_u(v, 0)?;
+            let r = l.broadcast_first(x);
+            l.write_dst(v.dst, 0, r)
+        }
+        _ => Err(()),
+    }
+}
+
+fn vcmp(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> R {
+    let v = w.v;
+    let x = name.starts_with("v_cmpx_");
+    let rest = name
+        .trim_start_matches("v_cmpx_")
+        .trim_start_matches("v_cmp_");
+    let (rel, ty) = rest.rsplit_once('_').ok_or(())?;
+    let bit = match ty {
+        "f32" => {
+            let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
+            let nan = |l: &mut Lower, f: Id| l.bop(Op::IsNan, &[f]);
+            match rel {
+                "f" => l.bk(false),
+                "tru" => l.bk(true),
+                "o" | "u" => {
+                    let (na, nb) = (nan(l, a), nan(l, b));
+                    let u = l.bop(Op::LogicalOr, &[na, nb]);
+                    if rel == "u" {
+                        u
+                    } else {
+                        l.bop(Op::LogicalNot, &[u])
+                    }
+                }
+                _ => {
+                    let opc = match rel {
+                        "lt" => Op::FOrdLessThan,
+                        "eq" => Op::FOrdEqual,
+                        "le" => Op::FOrdLessThanEqual,
+                        "gt" => Op::FOrdGreaterThan,
+                        "lg" => Op::FOrdNotEqual,
+                        "ge" => Op::FOrdGreaterThanEqual,
+                        "nge" => Op::FUnordLessThan,
+                        "nlg" => Op::FUnordEqual,
+                        "ngt" => Op::FUnordLessThanEqual,
+                        "nle" => Op::FUnordGreaterThan,
+                        "neq" => Op::FUnordNotEqual,
+                        "nlt" => Op::FUnordGreaterThanEqual,
+                        _ => return Err(()),
+                    };
+                    l.bop(opc, &[a, b])
+                }
+            }
+        }
+        "u32" | "i32" => {
+            let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let s = ty == "i32";
+            let opc = match (rel, s) {
+                ("f", _) => return finish(l, inst, w, x, false),
+                ("t", _) => return finish(l, inst, w, x, true),
+                ("eq", _) => Op::IEqual,
+                ("ne" | "lg", _) => Op::INotEqual,
+                ("lt", false) => Op::ULessThan,
+                ("lt", true) => Op::SLessThan,
+                ("le", false) => Op::ULessThanEqual,
+                ("le", true) => Op::SLessThanEqual,
+                ("gt", false) => Op::UGreaterThan,
+                ("gt", true) => Op::SGreaterThan,
+                ("ge", false) => Op::UGreaterThanEqual,
+                ("ge", true) => Op::SGreaterThanEqual,
+                _ => return Err(()),
+            };
+            l.bop(opc, &[a, b])
+        }
+        _ => return Err(()),
+    };
+    let dst = if x {
+        Some(Operand::Scalar {
+            code: EXEC,
+            dwords: 1,
+        })
+    } else {
+        v.dst
+    };
+    l.write_mask(inst, w, dst, bit)
+}
+
+fn finish(l: &mut Lower, inst: &Inst, w: &V, x: bool, k: bool) -> R {
+    let bit = l.bk(k);
+    let dst = if x {
+        Some(Operand::Scalar {
+            code: EXEC,
+            dwords: 1,
+        })
+    } else {
+        w.v.dst
+    };
+    l.write_mask(inst, w, dst, bit)
+}

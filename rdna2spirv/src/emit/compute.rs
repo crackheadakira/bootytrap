@@ -1,0 +1,821 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use victory_shader::ir::{self, Reg, Value};
+use victory_shader::structure::{Atom, Bool, LaneExit, Structured};
+
+use crate::cfg_structure::Item;
+use crate::front::{Cs, Source};
+use crate::spirv::builder::{Id, Module};
+use crate::spirv::enums::{
+    AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+    FunctionControl, Glsl, LoopControl, MemoryModel, Op, Scope, SelectionControl, StorageClass,
+};
+use crate::structurize::{Graph, Merge, Origin, Term};
+
+const PC_END: u32 = u32::MAX;
+
+// Scratch registers of the emitter itself, past every real operand code
+const SELECTOR: Reg = Reg::S(250);
+const PC: Reg = Reg::S(251);
+
+pub struct Types {
+    pub void: Id,
+    pub bool: Id,
+    pub uint: Id,
+    pub float: Id,
+    pub ulong: Id,
+    pub v3uint: Id,
+    pub v4uint: Id,
+}
+
+pub struct Lower<'a> {
+    pub m: Module,
+    pub p: &'a ir::Program,
+    pub st: &'a Structured,
+    pub cs: &'a Cs,
+    pub wave64: bool,
+    pub t: Types,
+    push: Id,
+    wg_id: Id,
+    local_id: Id,
+    lane_id: Id,
+    glsl: Option<Id>,
+    heap_base: Option<Id>,
+    regs: HashMap<Reg, Id>,
+    atoms: HashSet<Atom>,
+    atom_vars: HashMap<Atom, Id>,
+    cache: HashMap<Reg, Id>,
+    atom_cache: HashMap<Atom, Id>,
+    bool_cache: HashMap<Bool, Id>,
+    lane: Option<Id>,
+
+    /// Per-lane compare or carry bits the current instruction produced, by the value it writes
+    pub lane_defs: Vec<(Value, Id)>,
+    pub unsupported: BTreeSet<String>,
+}
+
+pub fn compute_module(
+    src: &Source,
+    p: &ir::Program,
+    st: &Structured,
+    natural: Option<&Graph>,
+    numbered: Option<(&[Term], &[Item])>,
+) -> Result<Vec<u32>, String> {
+    let cs = src.cs.as_ref().ok_or("not a compute program")?;
+    let mut m = Module::new();
+    for cap in [
+        Capability::Shader,
+        Capability::Int64,
+        Capability::GroupNonUniform,
+        Capability::GroupNonUniformBallot,
+        Capability::PhysicalStorageBufferAddresses,
+        Capability::SignedZeroInfNanPreserve,
+        Capability::DenormPreserve,
+    ] {
+        m.capability(cap);
+    }
+    m.memory_model(
+        AddressingModel::PhysicalStorageBuffer64,
+        MemoryModel::GLSL450,
+    );
+    let t = Types {
+        void: m.void(),
+        bool: m.bool(),
+        uint: m.uint(),
+        float: m.float(32),
+        ulong: m.int(64, false),
+        v3uint: 0,
+        v4uint: 0,
+    };
+    let t = Types {
+        v3uint: m.vector(t.uint, 3),
+        v4uint: m.vector(t.uint, 4),
+        ..t
+    };
+    let push = push_block(&mut m, &t);
+    let input = |m: &mut Module, ty: Id, builtin: BuiltIn| {
+        let ptr = m.pointer(StorageClass::Input, ty);
+        let v = m.global_variable(ptr, StorageClass::Input);
+        m.decorate(v, Decoration::BuiltIn, &[builtin.word()]);
+        v
+    };
+    let wg_id = input(&mut m, t.v3uint, BuiltIn::WorkgroupId);
+    let local_id = input(&mut m, t.v3uint, BuiltIn::LocalInvocationId);
+    let lane_id = input(&mut m, t.uint, BuiltIn::SubgroupLocalInvocationId);
+    let mut atoms = HashSet::new();
+    let mut note = |b: Bool| {
+        for a in st.bools.support(b) {
+            if !matches!(a, Atom::Quad(_) | Atom::Constant(_)) {
+                atoms.insert(a);
+            }
+        }
+    };
+    st.masks
+        .values()
+        .chain(st.other.values())
+        .for_each(|&b| note(b));
+    st.guards.iter().flatten().flatten().for_each(|&b| note(b));
+    for exit in &st.exits {
+        if let LaneExit::Branch { when, .. } = *exit {
+            note(when);
+        }
+    }
+    let mut l = Lower {
+        m,
+        p,
+        st,
+        cs,
+        wave64: src.wave64,
+        t,
+        push,
+        wg_id,
+        local_id,
+        lane_id,
+        glsl: None,
+        heap_base: None,
+        regs: HashMap::new(),
+        atoms,
+        atom_vars: HashMap::new(),
+        cache: HashMap::new(),
+        atom_cache: HashMap::new(),
+        bool_cache: HashMap::new(),
+        lane: None,
+        lane_defs: Vec::new(),
+        unsupported: BTreeSet::new(),
+    };
+    let main = l.m.id();
+    // The body first, into its own buffer: the entry block declares every variable the body turned out to need
+    let saved = std::mem::take(&mut l.m.code);
+    let first = l.m.id();
+    l.m.emit(Op::Label, &[first]);
+    l.new_block();
+    l.entry_setup();
+    match (natural, numbered) {
+        (Some(g), _) => l.natural(g)?,
+        (None, Some((terms, items))) => l.numbered(terms, items),
+        _ => return Err("no structure".into()),
+    }
+    let body = std::mem::replace(&mut l.m.code, saved);
+    if !l.unsupported.is_empty() {
+        return Err(format!(
+            "unsupported: {}",
+            l.unsupported.iter().cloned().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    let void = l.t.void;
+    let fty = l.m.function_type(void);
+    l.m.emit(
+        Op::Function,
+        &[void, main, FunctionControl::None.word(), fty],
+    );
+    let entry = l.m.id();
+    l.m.emit(Op::Label, &[entry]);
+    let bool_ptr = l.m.pointer(StorageClass::Function, l.t.bool);
+    let uint_ptr = l.m.pointer(StorageClass::Function, l.t.uint);
+    let mut vars: Vec<(Id, Id)> = l
+        .regs
+        .iter()
+        .map(|(&r, &v)| (v, if r == Reg::Scc { bool_ptr } else { uint_ptr }))
+        .collect();
+    vars.extend(l.atom_vars.values().map(|&v| (v, bool_ptr)));
+    vars.sort_unstable();
+    for (v, ptr) in vars {
+        l.m.emit(Op::Variable, &[ptr, v, StorageClass::Function.word()]);
+    }
+    l.m.emit(Op::Branch, &[first]);
+    l.m.code.extend(body);
+    l.m.emit(Op::FunctionEnd, &[]);
+    let interface = [l.push, l.wg_id, l.local_id, l.lane_id];
+    l.m.entry_point(ExecutionModel::GLCompute, main, "main", &interface);
+    l.m.execution_mode(main, ExecutionMode::LocalSize, &l.cs.size);
+    l.m.execution_mode(main, ExecutionMode::SignedZeroInfNanPreserve, &[32]);
+    Ok(l.m.finish())
+}
+
+// s0..s31, then heap_base and code_base as dword pairs: runtime/src/vulkan_replay.h ShaderUserData
+fn push_block(m: &mut Module, t: &Types) -> Id {
+    let n32 = m.constant(t.uint, 32);
+    let arr = m.array(t.uint, n32);
+    m.decorate(arr, Decoration::ArrayStride, &[4]);
+    let st = m.struct_type(&[arr, t.uint, t.uint, t.uint, t.uint]);
+    m.decorate(st, Decoration::Block, &[]);
+    for (i, off) in [0u32, 128, 132, 136, 140].into_iter().enumerate() {
+        m.member_decorate(st, i as u32, Decoration::Offset, &[off]);
+    }
+    let ptr = m.pointer(StorageClass::PushConstant, st);
+    m.global_variable(ptr, StorageClass::PushConstant)
+}
+
+impl Lower<'_> {
+    pub fn new_block(&mut self) {
+        self.cache.clear();
+        self.atom_cache.clear();
+        self.bool_cache.clear();
+        self.lane = None;
+    }
+
+    pub fn u(&mut self, k: u32) -> Id {
+        self.m.constant(self.t.uint, k)
+    }
+
+    pub fn ul(&mut self, k: u64) -> Id {
+        self.m.constant64(self.t.ulong, k)
+    }
+
+    pub fn fk(&mut self, k: f32) -> Id {
+        self.m.constant(self.t.float, k.to_bits())
+    }
+
+    pub fn bk(&mut self, k: bool) -> Id {
+        self.m.constant_bool(k)
+    }
+
+    pub fn op(&mut self, opcode: Op, ty: Id, args: &[Id]) -> Id {
+        self.m.value(opcode, ty, args)
+    }
+
+    pub fn uop(&mut self, opcode: Op, args: &[Id]) -> Id {
+        self.m.value(opcode, self.t.uint, args)
+    }
+
+    pub fn bop(&mut self, opcode: Op, args: &[Id]) -> Id {
+        self.m.value(opcode, self.t.bool, args)
+    }
+
+    pub fn fop(&mut self, opcode: Op, args: &[Id]) -> Id {
+        self.m.value(opcode, self.t.float, args)
+    }
+
+    pub fn ext(&mut self, ty: Id, inst: Glsl, args: &[Id]) -> Id {
+        let set = match self.glsl {
+            Some(s) => s,
+            None => {
+                let s = self.m.ext_inst_import("GLSL.std.450");
+                self.glsl = Some(s);
+                s
+            }
+        };
+        let mut ops = vec![set, inst.word()];
+        ops.extend_from_slice(args);
+        self.m.value(Op::ExtInst, ty, &ops)
+    }
+
+    pub fn select_u(&mut self, c: Id, a: Id, b: Id) -> Id {
+        self.m.value(Op::Select, self.t.uint, &[c, a, b])
+    }
+
+    pub fn ne0(&mut self, x: Id) -> Id {
+        let z = self.u(0);
+        self.bop(Op::INotEqual, &[x, z])
+    }
+
+    pub fn b2u(&mut self, b: Id) -> Id {
+        let (one, zero) = (self.u(1), self.u(0));
+        self.select_u(b, one, zero)
+    }
+
+    pub fn tof(&mut self, x: Id) -> Id {
+        self.m.value(Op::Bitcast, self.t.float, &[x])
+    }
+
+    pub fn tou(&mut self, x: Id) -> Id {
+        self.m.value(Op::Bitcast, self.t.uint, &[x])
+    }
+
+    fn reg_var(&mut self, r: Reg) -> Id {
+        if let Some(&v) = self.regs.get(&r) {
+            return v;
+        }
+        let v = self.m.id();
+        self.regs.insert(r, v);
+        v
+    }
+
+    pub fn get(&mut self, r: Reg) -> Id {
+        if let Some(&x) = self.cache.get(&r) {
+            return x;
+        }
+        let var = self.reg_var(r);
+        let ty = if r == Reg::Scc {
+            self.t.bool
+        } else {
+            self.t.uint
+        };
+        let x = self.m.value(Op::Load, ty, &[var]);
+        self.cache.insert(r, x);
+        x
+    }
+
+    pub fn set(&mut self, r: Reg, x: Id) {
+        let var = self.reg_var(r);
+        self.m.emit(Op::Store, &[var, x]);
+        self.cache.insert(r, x);
+    }
+
+    // A value a Bool refers to, kept in a variable of its own: the register may be overwritten before the use
+    fn def_atom(&mut self, a: Atom, x: Id) {
+        let var = self.atom_var(a);
+        self.m.emit(Op::Store, &[var, x]);
+        self.atom_cache.insert(a, x);
+    }
+
+    fn atom_var(&mut self, a: Atom) -> Id {
+        if let Some(&v) = self.atom_vars.get(&a) {
+            return v;
+        }
+        let v = self.m.id();
+        self.atom_vars.insert(a, v);
+        v
+    }
+
+    fn load_atom(&mut self, a: Atom) -> Option<Id> {
+        if let Some(&x) = self.atom_cache.get(&a) {
+            return Some(x);
+        }
+        let var = *self.atom_vars.get(&a)?;
+        let x = self.m.value(Op::Load, self.t.bool, &[var]);
+        self.atom_cache.insert(a, x);
+        Some(x)
+    }
+
+    pub fn lane_index(&mut self) -> Id {
+        if let Some(l) = self.lane {
+            return l;
+        }
+        let l = self.m.value(Op::Load, self.t.uint, &[self.lane_id]);
+        self.lane = Some(l);
+        l
+    }
+
+    /// This lane's bit of the mask `lo`, `hi` (wave64; `lo` alone covers wave32)
+    pub fn lane_bit(&mut self, lo: Id, hi: Option<Id>) -> Id {
+        let lane = self.lane_index();
+        let word = match hi {
+            Some(hi) => {
+                let k32 = self.u(32);
+                let low = self.bop(Op::ULessThan, &[lane, k32]);
+                self.select_u(low, lo, hi)
+            }
+            None => lo,
+        };
+        let k31 = self.u(31);
+        let sh = self.uop(Op::BitwiseAnd, &[lane, k31]);
+        let t = self.uop(Op::ShiftRightLogical, &[word, sh]);
+        let one = self.u(1);
+        let bit = self.uop(Op::BitwiseAnd, &[t, one]);
+        self.ne0(bit)
+    }
+
+    /// The lanes where `b` holds, as the mask words a VALU compare writes
+    pub fn ballot(&mut self, b: Id) -> (Id, Id) {
+        let scope = self.u(Scope::Subgroup.word());
+        let v = self
+            .m
+            .value(Op::GroupNonUniformBallot, self.t.v4uint, &[scope, b]);
+        let lo = self.m.value(Op::CompositeExtract, self.t.uint, &[v, 0]);
+        let hi = if self.wave64 {
+            self.m.value(Op::CompositeExtract, self.t.uint, &[v, 1])
+        } else {
+            self.u(0)
+        };
+        (lo, hi)
+    }
+
+    pub fn broadcast_first(&mut self, x: Id) -> Id {
+        let scope = self.u(Scope::Subgroup.word());
+        self.m
+            .value(Op::GroupNonUniformBroadcastFirst, self.t.uint, &[scope, x])
+    }
+
+    pub fn heap_base(&mut self) -> Id {
+        self.heap_base.expect("set up in the entry block")
+    }
+
+    pub fn boolean(&mut self, b: Bool) -> Id {
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return self.m.constant_bool(b == Bool::TRUE);
+        }
+        if let Some(&x) = self.bool_cache.get(&b) {
+            return x;
+        }
+        let (atom, lo, hi) = self.st.bools.node(b).expect("not a constant");
+        let a = self.atom(atom);
+        let x = match (lo, hi) {
+            (Bool::FALSE, Bool::TRUE) => a,
+            (Bool::TRUE, Bool::FALSE) => self.bop(Op::LogicalNot, &[a]),
+            (Bool::FALSE, h) => {
+                let h = self.boolean(h);
+                self.bop(Op::LogicalAnd, &[a, h])
+            }
+            (l, Bool::TRUE) => {
+                let l = self.boolean(l);
+                self.bop(Op::LogicalOr, &[a, l])
+            }
+            (l, h) => {
+                let l = self.boolean(l);
+                let h = self.boolean(h);
+                self.m.value(Op::Select, self.t.bool, &[a, h, l])
+            }
+        };
+        self.bool_cache.insert(b, x);
+        x
+    }
+
+    fn atom(&mut self, a: Atom) -> Id {
+        match a {
+            // "Some lane of the quad is set" is taken as true, as VIctory's DXIL emitter does: the lanes it adds only
+            // feed derivatives
+            Atom::Quad(_) => self.m.constant_bool(true),
+            Atom::Constant(k) => {
+                let (lo, hi) = (self.u(k as u32), self.u((k >> 32) as u32));
+                let hi = self.wave64.then_some(hi);
+                self.lane_bit(lo, hi)
+            }
+            _ => match self.load_atom(a) {
+                Some(x) => x,
+                None => {
+                    let kind = match a {
+                        Atom::Lane(_) => "atom:lane",
+                        Atom::Uniform(_) => "atom:uniform",
+                        Atom::Phi(_) => "atom:phi",
+                        _ => "atom:opaque",
+                    };
+                    self.unsupported.insert(kind.into());
+                    self.m.constant_bool(true)
+                }
+            },
+        }
+    }
+
+    // What an atom of value `v` written to `reg` is: SCC itself, or a data word tested
+    fn define_atoms(
+        &mut self,
+        reg: Reg,
+        v: Value,
+        high: Option<Value>,
+        high_word: impl FnOnce(&mut Self) -> Option<Id>,
+    ) {
+        if self.atoms.contains(&Atom::Uniform(v)) {
+            let x = self.get(reg);
+            let x = if reg == Reg::Scc { x } else { self.ne0(x) };
+            self.def_atom(Atom::Uniform(v), x);
+        }
+        if self.atoms.contains(&Atom::Opaque(v)) && reg != Reg::Scc {
+            let lo = self.get(reg);
+            let hi = if self.wave64 {
+                high.and(high_word(self))
+            } else {
+                None
+            };
+            let bit = self.lane_bit(lo, hi);
+            self.def_atom(Atom::Opaque(v), bit);
+        }
+    }
+
+    // After each instruction: the atoms its results stand for
+    pub fn after(&mut self, inst: &ir::Inst) {
+        let lane_defs = std::mem::take(&mut self.lane_defs);
+        for &(reg, v) in &inst.writes {
+            if self.atoms.contains(&Atom::Lane(v)) {
+                match lane_defs.iter().find(|d| d.0 == v) {
+                    Some(&(_, bit)) => self.def_atom(Atom::Lane(v), bit),
+                    None => {
+                        self.unsupported.insert(format!("lanebits:{}", inst.name()));
+                    }
+                }
+            }
+            let next = pair_next(reg);
+            let high = next.and_then(|n| inst.write(n));
+            self.define_atoms(reg, v, high, |l| next.map(|n| l.get(n)));
+        }
+    }
+
+    fn block_entry_atoms(&mut self, b: usize) {
+        let phis = self.p.blocks[b].phis.clone();
+        for ph in &phis {
+            let next = pair_next(ph.reg);
+            let high = next.and_then(|n| phis.iter().find(|q| q.reg == n).map(|q| q.value));
+            self.define_atoms(ph.reg, ph.value, high, |l| next.map(|n| l.get(n)));
+        }
+    }
+
+    // Compute contract (tools/rdna2spirv.py set-up): user data from the push block, then the enabled workgroup ids,
+    // TG_SIZE, and thread ids in v0..v2; EXEC is every launched lane
+    fn entry_setup(&mut self) {
+        let k = |l: &mut Self, i: u32| l.u(i);
+        let pc_uint = self.m.pointer(StorageClass::PushConstant, self.t.uint);
+        let words: Vec<Id> = (1..=2)
+            .map(|i| {
+                let idx = k(self, i);
+                let p = self.m.value(Op::AccessChain, pc_uint, &[self.push, idx]);
+                let w = self.m.value(Op::Load, self.t.uint, &[p]);
+                self.m.value(Op::UConvert, self.t.ulong, &[w])
+            })
+            .collect();
+        let k32 = self.ul(32);
+        let hi = self
+            .m
+            .value(Op::ShiftLeftLogical, self.t.ulong, &[words[1], k32]);
+        let base = self.m.value(Op::BitwiseOr, self.t.ulong, &[hi, words[0]]);
+        self.heap_base = Some(base);
+        let user = self.cs.user_sgprs;
+        let tgid = self.cs.tgid.clone();
+        let inputs = self.p.inputs.clone();
+        let (mut wg, mut local) = (None, None);
+        let all = self.bk(true);
+        let (exec_lo, exec_hi) = self.ballot(all);
+        for &(reg, value) in &inputs {
+            let x = match reg {
+                Reg::S(c) if u32::from(c) < user => {
+                    let (zero, idx) = (self.u(0), self.u(u32::from(c)));
+                    let p = self
+                        .m
+                        .value(Op::AccessChain, pc_uint, &[self.push, zero, idx]);
+                    Some(self.m.value(Op::Load, self.t.uint, &[p]))
+                }
+                Reg::S(c) if u32::from(c) >= user && u32::from(c) - user < tgid.len() as u32 => {
+                    let w = *wg.get_or_insert_with(|| {
+                        self.m.value(Op::Load, self.t.v3uint, &[self.wg_id])
+                    });
+                    let comp = tgid[(u32::from(c) - user) as usize];
+                    Some(self.m.value(Op::CompositeExtract, self.t.uint, &[w, comp]))
+                }
+                Reg::S(c) if self.cs.tg_size && u32::from(c) == user + tgid.len() as u32 => {
+                    let l = *local.get_or_insert_with(|| {
+                        self.m.value(Op::Load, self.t.v3uint, &[self.local_id])
+                    });
+                    Some(self.tg_size(l))
+                }
+                Reg::V(c) if u32::from(c) <= self.cs.tid => {
+                    let l = *local.get_or_insert_with(|| {
+                        self.m.value(Op::Load, self.t.v3uint, &[self.local_id])
+                    });
+                    Some(
+                        self.m
+                            .value(Op::CompositeExtract, self.t.uint, &[l, u32::from(c)]),
+                    )
+                }
+                Reg::S(ir::EXEC) => Some(exec_lo),
+                Reg::S(127) => Some(exec_hi),
+                // Read before written: what the console leaves there is no contract, zero is as good as any
+                _ => Some(self.u(0)),
+            };
+            if let Some(x) = x {
+                self.set(reg, x);
+            }
+            let _ = value;
+        }
+        for &(reg, value) in &inputs {
+            let next = pair_next(reg);
+            let high = next.and_then(|n| inputs.iter().find(|i| i.0 == n).map(|i| i.1));
+            self.define_atoms(reg, value, high, |l| next.map(|n| l.get(n)));
+        }
+    }
+
+    // TG_SIZE: waves of the group in [5:0], this wave's index in [11:6]
+    fn tg_size(&mut self, local: Id) -> Id {
+        let [sx, sy, sz] = self.cs.size;
+        let width = if self.wave64 { 64 } else { 32 };
+        let x = self.m.value(Op::CompositeExtract, self.t.uint, &[local, 0]);
+        let y = self.m.value(Op::CompositeExtract, self.t.uint, &[local, 1]);
+        let z = self.m.value(Op::CompositeExtract, self.t.uint, &[local, 2]);
+        let (ksx, ksxy) = (self.u(sx), self.u(sx * sy));
+        let yx = self.uop(Op::IMul, &[y, ksx]);
+        let zxy = self.uop(Op::IMul, &[z, ksxy]);
+        let xy = self.uop(Op::IAdd, &[x, yx]);
+        let lin = self.uop(Op::IAdd, &[xy, zxy]);
+        let shift = self.u(if width == 64 { 6 } else { 5 });
+        let wave = self.uop(Op::ShiftRightLogical, &[lin, shift]);
+        let six = self.u(6);
+        let index = self.uop(Op::ShiftLeftLogical, &[wave, six]);
+        let waves = self.u((sx * sy * sz).div_ceil(width));
+        self.uop(Op::BitwiseOr, &[index, waves])
+    }
+
+    fn block_body(&mut self, b: usize) {
+        self.block_entry_atoms(b);
+        let p = self.p;
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let guard = self.st.guards[b][i];
+            super::insn::lower(self, b, i, inst, guard);
+            self.after(inst);
+        }
+        self.mask_phi_edges(b);
+    }
+
+    // A lane mask joined at a successor's entry: its lane bit, stored on the way out of each predecessor. All bits
+    // first, then the stores: one may read another's old value
+    fn mask_phi_edges(&mut self, b: usize) {
+        let mut stores = Vec::new();
+        for succ in self.p.blocks[b].exit.successors() {
+            let block = &self.p.blocks[succ];
+            let Some(k) = block.preds.iter().position(|&q| q == b) else {
+                continue;
+            };
+            let phis: Vec<(Value, Value, Reg)> = block
+                .phis
+                .iter()
+                .filter(|ph| self.atoms.contains(&Atom::Phi(ph.value)))
+                .map(|ph| (ph.value, ph.args[k], ph.reg))
+                .collect();
+            for (value, arg, reg) in phis {
+                let bit = match self.st.masks.get(&arg).or_else(|| self.st.other.get(&arg)) {
+                    Some(&mb) => self.boolean(mb),
+                    // Data joined with masks where the wave takes one edge: the lane's own bit of the number
+                    None => {
+                        let lo = self.get(reg);
+                        let hi = match pair_next(reg) {
+                            Some(n) if self.wave64 => Some(self.get(n)),
+                            _ => None,
+                        };
+                        self.lane_bit(lo, hi)
+                    }
+                };
+                stores.push((value, bit));
+            }
+        }
+        for (value, bit) in stores {
+            let var = self.atom_var(Atom::Phi(value));
+            self.m.emit(Op::Store, &[var, bit]);
+        }
+    }
+
+    fn branch_condition(&mut self, b: usize) -> Id {
+        match self.st.exits[b] {
+            LaneExit::Branch { when, .. } => self.boolean(when),
+            _ => self.m.constant_bool(true),
+        }
+    }
+
+    fn natural(&mut self, g: &Graph) -> Result<(), String> {
+        let labels: Vec<Id> = g.nodes.iter().map(|_| self.m.id()).collect();
+        self.m.emit(Op::Branch, &[labels[g.order[0]]]);
+        for &v in &g.order {
+            let n = &g.nodes[v];
+            self.m.emit(Op::Label, &[labels[v]]);
+            self.new_block();
+            let branch_of = match n.origin {
+                Origin::Block(b) => {
+                    self.block_body(b);
+                    Some(b)
+                }
+                Origin::Branch(b) => Some(b),
+                _ => None,
+            };
+            self.exit_arms(g, v);
+            let cond = match (&n.term, branch_of) {
+                (Term::Branch(a, c), Some(b)) if a != c => Some(self.branch_condition(b)),
+                (Term::Branch(a, c), None) if a != c => return Err("a branch with no block".into()),
+                _ => None,
+            };
+            match n.merge {
+                Merge::None => {}
+                Merge::Selection(m) => self.m.emit(
+                    Op::SelectionMerge,
+                    &[labels[m], SelectionControl::None.word()],
+                ),
+                Merge::Loop { merge, cont } => self.m.emit(
+                    Op::LoopMerge,
+                    &[labels[merge], labels[cont], LoopControl::None.word()],
+                ),
+            }
+            match &n.term {
+                Term::Jump(t) => self.m.emit(Op::Branch, &[labels[*t]]),
+                Term::Branch(a, c) => match cond {
+                    Some(cond) => self
+                        .m
+                        .emit(Op::BranchConditional, &[cond, labels[*a], labels[*c]]),
+                    None => self.m.emit(Op::Branch, &[labels[*a]]),
+                },
+                Term::Switch(arms) => {
+                    let sel = self.get(SELECTOR);
+                    let mut ops = vec![sel, labels[arms[0]]];
+                    for (i, &a) in arms.iter().enumerate().skip(1) {
+                        ops.push(i as u32);
+                        ops.push(labels[a]);
+                    }
+                    self.m.emit(Op::Switch, &ops);
+                }
+                Term::Return => self.m.emit(Op::Return, &[]),
+                Term::Unreachable => self.m.emit(Op::Unreachable, &[]),
+            }
+        }
+        Ok(())
+    }
+
+    // Edges into a loop's exit dispatch say which exit they take
+    fn exit_arms(&mut self, g: &Graph, v: usize) {
+        let arms: Vec<(usize, usize)> = (0..2)
+            .filter_map(|slot| g.exit_arm.get(&(v, slot)).map(|&a| (slot, a)))
+            .collect();
+        let value = match (&g.nodes[v].term, arms.as_slice()) {
+            (_, []) => return,
+            (Term::Branch(a, c), [(0, x), (1, y)]) if a == c => {
+                let (Origin::Block(b) | Origin::Branch(b)) = g.nodes[v].origin else {
+                    self.unsupported.insert("exit dispatch".into());
+                    return;
+                };
+                let cond = self.branch_condition(b);
+                let (x, y) = (self.u(*x as u32), self.u(*y as u32));
+                self.select_u(cond, x, y)
+            }
+            (_, [(_, a), ..]) => self.u(*a as u32),
+        };
+        self.set(SELECTOR, value);
+    }
+
+    fn numbered(&mut self, terms: &[Term], items: &[Item]) {
+        let zero = self.u(0);
+        self.set(PC, zero);
+        let start = self.m.id();
+        self.m.emit(Op::Branch, &[start]);
+        self.m.emit(Op::Label, &[start]);
+        self.new_block();
+        self.items(terms, items);
+        self.m.emit(Op::Return, &[]);
+    }
+
+    fn pc_is(&mut self, b: usize) -> Id {
+        let v = self.get(PC);
+        let n = self.u(b as u32);
+        self.bop(Op::IEqual, &[v, n])
+    }
+
+    fn items(&mut self, terms: &[Term], items: &[Item]) {
+        for item in items {
+            match item {
+                Item::Block(b) => {
+                    self.block_body(*b);
+                    let next = match &terms[*b] {
+                        Term::Jump(t) => self.u(*t as u32),
+                        Term::Branch(a, c) => {
+                            let cond = self.branch_condition(*b);
+                            let (a, c) = (self.u(*a as u32), self.u(*c as u32));
+                            self.select_u(cond, a, c)
+                        }
+                        _ => self.u(PC_END),
+                    };
+                    self.set(PC, next);
+                }
+                Item::Guard(b, inner) => {
+                    let c = self.pc_is(*b);
+                    let (then, merge) = (self.m.id(), self.m.id());
+                    self.m
+                        .emit(Op::SelectionMerge, &[merge, SelectionControl::None.word()]);
+                    self.m.emit(Op::BranchConditional, &[c, then, merge]);
+                    self.m.emit(Op::Label, &[then]);
+                    self.new_block();
+                    self.items(terms, inner);
+                    self.m.emit(Op::Branch, &[merge]);
+                    self.m.emit(Op::Label, &[merge]);
+                    self.new_block();
+                }
+                Item::Loop(b, inner) => {
+                    let (header, body, cont, merge) =
+                        (self.m.id(), self.m.id(), self.m.id(), self.m.id());
+                    self.m.emit(Op::Branch, &[header]);
+                    self.m.emit(Op::Label, &[header]);
+                    self.m
+                        .emit(Op::LoopMerge, &[merge, cont, LoopControl::None.word()]);
+                    self.m.emit(Op::Branch, &[body]);
+                    self.m.emit(Op::Label, &[body]);
+                    self.new_block();
+                    self.items(terms, inner);
+                    self.m.emit(Op::Branch, &[cont]);
+                    self.m.emit(Op::Label, &[cont]);
+                    self.new_block();
+                    let c = self.pc_is(*b);
+                    self.m.emit(Op::BranchConditional, &[c, header, merge]);
+                    self.m.emit(Op::Label, &[merge]);
+                    self.new_block();
+                }
+            }
+        }
+    }
+
+    /// Code inside `if (c)`: the caller's emission between `begin_if` and `end_if`
+    pub fn begin_if(&mut self, c: Id) -> Id {
+        let (then, merge) = (self.m.id(), self.m.id());
+        self.m
+            .emit(Op::SelectionMerge, &[merge, SelectionControl::None.word()]);
+        self.m.emit(Op::BranchConditional, &[c, then, merge]);
+        self.m.emit(Op::Label, &[then]);
+        // Loads made inside may not dominate what follows
+        self.new_block();
+        merge
+    }
+
+    pub fn end_if(&mut self, merge: Id) {
+        self.m.emit(Op::Branch, &[merge]);
+        self.m.emit(Op::Label, &[merge]);
+        self.new_block();
+    }
+}
+
+// The other dword of a wave64 lane mask held in an SGPR pair
+fn pair_next(reg: Reg) -> Option<Reg> {
+    match reg {
+        Reg::S(c) if c % 2 == 0 && c < 127 => Some(Reg::S(c + 1)),
+        _ => None,
+    }
+}

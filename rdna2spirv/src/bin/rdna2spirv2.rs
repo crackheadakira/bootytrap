@@ -31,6 +31,11 @@ struct Tally {
     natural: usize,
     numbered: usize,
     refused: BTreeMap<String, (usize, String)>,
+    emitted: usize,
+    emit_failed: usize,
+
+    /// Instruction name -> (programs using it unsupported, programs it alone blocks)
+    missing: BTreeMap<String, (usize, usize)>,
 
     /// Every refusal in full, with --why
     why: Option<Vec<(String, String)>>,
@@ -54,12 +59,13 @@ fn group(e: &str) -> String {
     e.split(" at ").next().unwrap_or(&e).to_owned()
 }
 
-fn one(path: &str, cf: Option<&PathBuf>, t: &Mutex<Tally>) {
+fn one(path: &str, cf: Option<&PathBuf>, out: Option<&PathBuf>, t: &Mutex<Tally>) {
     let name = std::path::Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(path)
         .to_owned();
+    let tally = t;
     t.lock().unwrap().listings += 1;
     let src = match front::load(path) {
         Ok(s) => s,
@@ -79,6 +85,35 @@ fn one(path: &str, cf: Option<&PathBuf>, t: &Mutex<Tally>) {
     };
     t.structured += 1;
     t.blocks += program.blocks.len();
+    if let Some(dir) = out {
+        drop(t);
+        let r = emit_one(&src, &program, &s);
+        let mut t = tally.lock().unwrap();
+        match r {
+            Ok(words) => {
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                if std::fs::write(dir.join(format!("{name}.spv")), bytes).is_ok() {
+                    t.emitted += 1;
+                }
+            }
+            Err(e) => {
+                t.emit_failed += 1;
+                match e.strip_prefix("unsupported: ") {
+                    Some(names) => {
+                        let names: Vec<&str> = names.split(' ').collect();
+                        let alone = names.len() == 1;
+                        for n in names {
+                            let e = t.missing.entry(n.to_owned()).or_default();
+                            e.0 += 1;
+                            e.1 += usize::from(alone);
+                        }
+                    }
+                    None => t.refuse(format!("emit: {e}"), &name),
+                }
+            }
+        }
+        return;
+    }
     if let Some(dir) = cf {
         match structurize::structurize(program.blocks.len(), &s) {
             Ok(g) => {
@@ -184,10 +219,27 @@ fn one(path: &str, cf: Option<&PathBuf>, t: &Mutex<Tally>) {
     }
 }
 
+fn emit_one(
+    src: &front::Source,
+    program: &ir::Program,
+    s: &victory_shader::structure::Structured,
+) -> Result<Vec<u32>, String> {
+    let g = structurize::structurize(program.blocks.len(), s)?;
+    if structurize::violations(&g).is_empty() {
+        return emit::compute::compute_module(src, program, s, Some(&g), None);
+    }
+    let terms = structurize::lane_terms(program.blocks.len(), s)?;
+    let succ: Vec<Vec<usize>> = terms.iter().map(|x| x.succ()).collect();
+    let items = cfg_structure::structure(&succ).ok_or("irreducible")?;
+    emit::compute::compute_module(src, program, s, None, Some((&terms, &items)))
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(dir) = args.next() else {
-        eprintln!("usage: rdna2spirv2 <folder of .s listings> [--why] [--cf <out dir>]");
+        eprintln!(
+            "usage: rdna2spirv2 <folder of .s listings> [--why] [--cf <out dir>] [--emit <out dir>]"
+        );
         std::process::exit(2);
     };
     let rest: Vec<String> = args.collect();
@@ -197,7 +249,12 @@ fn main() {
         .position(|a| a == "--cf")
         .and_then(|i| rest.get(i + 1))
         .map(PathBuf::from);
-    if let Some(d) = &cf {
+    let out = rest
+        .iter()
+        .position(|a| a == "--emit")
+        .and_then(|i| rest.get(i + 1))
+        .map(PathBuf::from);
+    for d in cf.iter().chain(&out) {
         let _ = std::fs::create_dir_all(d);
     }
     let listings = front::listings(&PathBuf::from(&dir));
@@ -211,7 +268,7 @@ fn main() {
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
             s.spawn(|| {
                 while let Some(p) = listings.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    one(p, cf.as_ref(), &t);
+                    one(p, cf.as_ref(), out.as_ref(), &t);
                 }
             });
         }
@@ -247,6 +304,15 @@ fn main() {
             "  of those, tails to the end: {} blocks, {} instructions along them",
             t.tail_targets, t.tail_insts
         );
+    }
+    if out.is_some() {
+        println!("modules {}, refused {}", t.emitted, t.emit_failed);
+        let mut missing: Vec<_> = t.missing.iter().collect();
+        missing.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        for (n, (uses, alone)) in missing.iter().take(80) {
+            println!("  {uses:>6} {alone:>5}  {n}");
+        }
+        println!("  ({} names)", missing.len());
     }
     let mut refused: Vec<_> = t.refused.into_iter().collect();
     refused.sort_by(|a, b| b.1.0.cmp(&a.1.0));

@@ -14,6 +14,38 @@ pub struct Source {
 
     /// Read from the blob, not rebuilt from the listing's encodings
     pub from_blob: bool,
+    pub cs: Option<Cs>,
+}
+
+pub struct Cs {
+    pub user_sgprs: u32,
+
+    /// Workgroup id components whose SGPRs follow the user data, in order
+    pub tgid: Vec<u32>,
+
+    /// Thread id components in v0..v2, minus one
+    pub tid: u32,
+    pub size: [u32; 3],
+    pub tg_size: bool,
+    pub lds_bytes: u32,
+}
+
+fn cs(path: &str, name: &str) -> Result<Cs, Unsupported> {
+    // COMPUTE_PGM_RSRC2: USER_SGPR [5:1], TGID_X/Y/Z_EN [9:7], TG_SIZE_EN [10], TIDIG_COMP_CNT [12:11], LDS_SIZE
+    // [23:15] in 512-byte units
+    let (rsrc2, x, y, z) = crate::codegen::translate::cs_dispatch_state(path, name)?;
+    let size = [x, y, z].map(|v| u32::try_from(v).unwrap_or(0));
+    if !(1..=1024).contains(&(size[0] * size[1] * size[2])) {
+        return Err(Unsupported("CS group size".into()));
+    }
+    Ok(Cs {
+        user_sgprs: (rsrc2 >> 1) & 31,
+        tgid: (0..3).filter(|c| (rsrc2 >> (7 + c)) & 1 != 0).collect(),
+        tid: (rsrc2 >> 11) & 3,
+        size,
+        tg_size: (rsrc2 >> 10) & 1 != 0,
+        lds_bytes: ((rsrc2 >> 15) & 0x1ff) * 512,
+    })
 }
 
 pub fn load(path: &str) -> Result<Source, Unsupported> {
@@ -26,6 +58,11 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
         None => (listing_code(&parsed)?, false),
     };
     let vgprs = fspx_vgprs(path, &parsed.name).unwrap_or_else(|| named_vgprs(&text));
+    let cs = if pre.stage == "cs" {
+        Some(cs(path, &parsed.name)?)
+    } else {
+        None
+    };
     Ok(Source {
         name: parsed.name,
         stage: pre.stage,
@@ -33,6 +70,7 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
         vgprs,
         code,
         from_blob,
+        cs,
     })
 }
 
