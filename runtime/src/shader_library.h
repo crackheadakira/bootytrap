@@ -28,8 +28,10 @@
 #include <unordered_map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <cstdio>
 
+#include "log.h"
 #include "prof.h"
 
 namespace bootytrap {
@@ -907,13 +909,18 @@ public:
             if (const auto it = present_.find(entry.name); it != present_.end()) return it->second;
             if (cache_.count(entry.name)) return true;
         }
-        auto path = dir_;
-        path += "/" + entry.name + ".spv";
         bool ok = false;
-        if (std::FILE* f = open_binary(path)) {
-            std::uint32_t head[5] = {};
-            ok = std::fread(head, 4, 5, f) == 5 && head[0] == 0x07230203;
-            std::fclose(f);
+        if (const auto bits = module_bits(entry); bits && (*bits & kPresentKnown)) {
+            ok = (*bits & kPresent) != 0;
+        } else {
+            auto path = dir_;
+            path += "/" + entry.name + ".spv";
+            if (std::FILE* f = open_binary(path)) {
+                std::uint32_t head[5] = {};
+                ok = std::fread(head, 4, 5, f) == 5 && head[0] == 0x07230203;
+                std::fclose(f);
+            }
+            add_module_bits(entry, kPresentKnown | (ok ? kPresent : 0));
         }
         std::lock_guard lock(cache_mutex_);
         present_[entry.name] = ok;
@@ -923,7 +930,139 @@ public:
     // A copy, for a caller that patches the words.
     std::vector<std::uint32_t> spirv(const ShaderEntry& entry) const { return *spirv_shared(entry); }
 
+    // What callers learned from a module's words, kept across runs in <dir>/module_facts.bin while the module's size
+    // and write time stay the same: boot made ~70,000 pipelines whose checks read ~17,000 whole modules (sp124: 20 s
+    // of the title's job workers in fopen and fread). Bits 0-7 are the library's, the rest the caller's. Empty when
+    // the module's file is unknown or changed since.
+    std::optional<std::uint32_t> module_bits(const ShaderEntry& entry) const {
+        FactsStore& store = facts_store();
+        std::lock_guard lock(store.mutex);
+        const auto it = store.modules.find(entry.name);
+        if (it == store.modules.end() || !it->second.stored) return std::nullopt;
+        return it->second.bits;
+    }
+
+    void add_module_bits(const ShaderEntry& entry, std::uint32_t bits) const {
+        FactsStore& store = facts_store();
+        std::lock_guard lock(store.mutex);
+        const auto it = store.modules.find(entry.name);
+        if (it == store.modules.end()) return;
+        FactsStore::Module& m = it->second;
+        const std::uint32_t merged = (m.stored ? m.bits : 0) | bits;
+        if (m.stored && merged == m.bits) return;
+        m.bits = merged;
+        m.stored = true;
+        if (!store.out) return;
+        // One record per write, checked on load: a run that ends mid-write loses only its last record.
+        std::vector<std::uint8_t> rec(24 + entry.name.size() + 4);
+        const std::uint16_t name_bytes = std::uint16_t(entry.name.size());
+        std::memcpy(rec.data(), &name_bytes, 2);
+        std::memcpy(rec.data() + 4, &merged, 4);
+        std::memcpy(rec.data() + 8, &m.size, 8);
+        std::memcpy(rec.data() + 16, &m.time, 8);
+        std::memcpy(rec.data() + 24, entry.name.data(), entry.name.size());
+        const std::uint32_t sum = facts_checksum(rec.data(), rec.size() - 4);
+        std::memcpy(rec.data() + rec.size() - 4, &sum, 4);
+        std::fwrite(rec.data(), 1, rec.size(), store.out);
+        std::fflush(store.out);
+    }
+
+    static constexpr std::uint32_t kPresentKnown = 1, kPresent = 2;
+
 private:
+    struct FactsStore {
+        struct Module {
+            std::uint64_t size = 0, time = 0;
+            std::uint32_t bits = 0;
+            bool stored = false;
+        };
+        std::mutex mutex;
+        std::unordered_map<std::string, Module> modules;  // every <name>.spv under dir_, by name
+        std::FILE* out = nullptr;
+    };
+
+    static std::uint32_t facts_checksum(const std::uint8_t* p, std::size_t n) {
+        std::uint32_t h = 2166136261u;
+        for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 16777619u;
+        return h;
+    }
+
+    // Built on first use: one listing of dir_ and its subfolders for every module's stamp, then the records whose
+    // stamp still matches.
+    FactsStore& facts_store() const {
+        std::call_once(facts_once_, [this] {
+            BT_SECTION("module facts load");
+            FactsStore& store = *facts_;
+            std::error_code ec;
+            // Names by cutting the folder off the listed paths: std::filesystem::relative canonicalizes both, and in
+            // Wine those calls took 3 s over 29,000 modules (s10a).
+            const std::filesystem::path::string_type root = dir_.native();
+            for (auto it = std::filesystem::recursive_directory_iterator(dir_, ec);
+                 !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+                const std::filesystem::directory_entry& e = *it;
+                if (e.path().extension() != ".spv") continue;
+                std::error_code fail;
+                const std::uint64_t size = e.file_size(fail);
+                if (fail) continue;
+                const auto time = e.last_write_time(fail);
+                if (fail) continue;
+                const auto& full = e.path().native();
+                if (full.size() < root.size() + 5 || full.compare(0, root.size(), root) != 0) continue;
+                std::size_t from = root.size();
+                while (from < full.size() && (full[from] == '/' || full[from] == '\\')) ++from;
+                std::string name;
+                name.reserve(full.size() - from - 4);
+                for (std::size_t i = from; i + 4 < full.size(); ++i)
+                    name.push_back(full[i] == '\\' ? '/' : char(full[i]));  // index names are ASCII
+                FactsStore::Module m;
+                m.size = size;
+                m.time = std::uint64_t(time.time_since_epoch().count());
+                store.modules.emplace(std::move(name), m);
+            }
+            const auto path = dir_ / "module_facts.bin";
+            std::size_t good = 0;
+            if (std::FILE* f = open_binary(path)) {
+                std::vector<std::uint8_t> data;
+                std::uint8_t chunk[1 << 16];
+                for (std::size_t n; (n = std::fread(chunk, 1, sizeof(chunk), f)) > 0;) data.insert(data.end(), chunk, chunk + n);
+                std::fclose(f);
+                std::size_t at = 0;
+                while (at + 28 <= data.size()) {
+                    std::uint16_t name_bytes = 0;
+                    std::memcpy(&name_bytes, data.data() + at, 2);
+                    const std::size_t len = 24 + std::size_t(name_bytes) + 4;
+                    if (at + len > data.size()) break;
+                    std::uint32_t sum = 0;
+                    std::memcpy(&sum, data.data() + at + len - 4, 4);
+                    if (sum != facts_checksum(data.data() + at, len - 4)) break;
+                    std::uint32_t bits = 0;
+                    std::uint64_t size = 0, time = 0;
+                    std::memcpy(&bits, data.data() + at + 4, 4);
+                    std::memcpy(&size, data.data() + at + 8, 8);
+                    std::memcpy(&time, data.data() + at + 16, 8);
+                    const std::string name(reinterpret_cast<const char*>(data.data() + at + 24), name_bytes);
+                    if (const auto it = store.modules.find(name);
+                        it != store.modules.end() && it->second.size == size && it->second.time == time) {
+                        it->second.bits = bits;
+                        it->second.stored = true;
+                        ++good;
+                    }
+                    at += len;
+                }
+                // A damaged tail is cut off, so new records do not land after it.
+                if (at != data.size()) std::filesystem::resize_file(path, at, ec);
+            }
+#ifdef _WIN32
+            store.out = _wfopen(path.c_str(), L"ab");
+#else
+            store.out = std::fopen(path.c_str(), "ab");
+#endif
+            BT_INFO("shaders", "module facts: %zu modules listed, %zu with stored facts\n", store.modules.size(), good);
+        });
+        return *facts_;
+    }
+
+
     static std::FILE* open_binary(const std::filesystem::path& path) {
 #ifdef _WIN32
         return _wfopen(path.c_str(), L"rb");
@@ -936,6 +1075,8 @@ private:
     mutable std::unordered_map<std::string, bool> present_;  // module_present, under cache_mutex_
     mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<std::uint32_t>>> cache_;
     mutable std::size_t cache_bytes_ = 0;
+    mutable std::once_flag facts_once_;
+    std::unique_ptr<FactsStore> facts_ = std::make_unique<FactsStore>();
     mutable std::unordered_map<std::string, bool> ambiguous_;  // program_candidates: fspx code sha256 -> modules differ
 
     // A non-negative integer field, or 0 when it is missing, not a number or out of range.
