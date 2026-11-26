@@ -87,6 +87,20 @@ std::vector<TitleMirror> g_mirrors;
 
 thread_local bool t_formats_from_targets = false;
 
+// DEBUG: live texture memory by how the texture was made (placed at a title VA by device slot 133, or otherwise) and
+// whether the GPU writes it (render target, depth, UAV), for the texture breakdown report: where the texture VRAM is
+std::atomic<std::uint64_t> g_texture_bytes[4], g_texture_count[4];
+thread_local bool t_placed_at_title = false;
+const char* const kTextureAccounts[4] = {"slot 133 GPU-written", "slot 133 read-only", "other GPU-written",
+                                         "other read-only"};
+void texture_accounting(std::uint64_t (&bytes)[4], std::uint64_t (&count)[4], const char* const*& names) {
+    for (int i = 0; i < 4; ++i) {
+        bytes[i] = g_texture_bytes[i].load();
+        count[i] = g_texture_count[i].load();
+    }
+    names = kTextureAccounts;
+}
+
 void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint8_t* title, std::uint8_t* mirror) {
     std::unique_lock lock(g_mirrors_mutex);
     g_mirrors.push_back({va, size, title, mirror});
@@ -4094,6 +4108,10 @@ public:
         : device_(device), desc_(desc), heap_(heap), heap_flags_(heap_flags), placed_(true), va_(placed_va) {}
 
     ~Resource() override {
+        if (texture_account_ >= 0) {
+            g_texture_bytes[texture_account_] -= texture_account_bytes_;
+            --g_texture_count[texture_account_];
+        }
         if (accel_) {
             device_.context->unregister_acceleration_structure(gpu_va_);
             if (buffer_va_ && buffer_va_ != gpu_va_) device_.context->unregister_acceleration_structure(buffer_va_);
@@ -4643,6 +4661,14 @@ public:
             if (!memory_ || vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) != VK_SUCCESS)
                 return E_OUTOFMEMORY;
         }
+        {
+            constexpr auto gpu_written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            texture_account_ = (t_placed_at_title ? 0 : 2) + ((desc_.Flags & gpu_written) ? 0 : 1);
+            texture_account_bytes_ = requirements.size;
+            g_texture_bytes[texture_account_] += requirements.size;
+            ++g_texture_count[texture_account_];
+        }
 
         bootytrap::ResourceBinding binding{};
         binding.image = image_;
@@ -5111,6 +5137,8 @@ private:
     bool sparse_image_ = false;
     std::uint32_t sparse_memory_types_ = 0;  // what its tiles may be bound to
     std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> title_tiles_;  // tile -> pool (block, tile)
+    int texture_account_ = -1;  // DEBUG: kTextureAccounts index of its memory, -1 for none
+    VkDeviceSize texture_account_bytes_ = 0;
     bool placed_ = false;
     bootytrap::ResourceBinding binding_{};  // a texture's, as registered with the context
     bool host_transfer_ = false;          // created with VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT
@@ -10116,8 +10144,10 @@ public:
                 heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
                 heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
             }
+            t_placed_at_title = true;
             const HRESULT made = create_committed(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, 0,
                                                   nullptr, riid, out);
+            t_placed_at_title = false;
             if (SUCCEEDED(made) && out && *out)
                 if (auto* r = Resource::from<Resource>(static_cast<ID3D12Resource*>(*out)))
                     r->set_title_va(reinterpret_cast<std::uint64_t>(address));
