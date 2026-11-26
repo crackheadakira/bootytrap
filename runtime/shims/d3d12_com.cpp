@@ -150,6 +150,42 @@ private:
     UINT stride_;
 };
 
+// Argument arrays share the console lists' upload memory with the title (list slot 148), so they take it in chunks
+// of a 64 KiB block, not whole blocks: one block per command allocator ran the 16 MiB out (sp99, the BVH builder's own
+// upload request came back null)
+class ArgumentChunks {
+public:
+    static constexpr std::size_t kChunk = 4096;
+    static constexpr std::size_t kBlock = 64 * 1024;
+
+    static void* take() {
+        std::lock_guard lock(mutex());
+        auto& free = chunks();
+        if (free.empty()) {
+            auto* block = static_cast<std::uint8_t*>(title_upload_block(kBlock));
+            if (!block) return nullptr;
+            for (std::size_t at = kBlock; at > 0; at -= kChunk) free.push_back(block + at - kChunk);
+        }
+        void* chunk = free.back();
+        free.pop_back();
+        return chunk;
+    }
+    static void give_back(void* chunk) {
+        std::lock_guard lock(mutex());
+        chunks().push_back(chunk);
+    }
+
+private:
+    static std::mutex& mutex() {
+        static std::mutex m;
+        return m;
+    }
+    static std::vector<void*>& chunks() {
+        static std::vector<void*> c;
+        return c;
+    }
+};
+
 class CommandAllocator final
     : public Child<CommandAllocator, ID3D12CommandAllocatorStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable,
                     ID3D12CommandAllocator> {
@@ -161,8 +197,39 @@ public:
     // Lists own their recorded commands, so there is nothing to free. As on the PC runtime (D3D-51, measured by
     // d3d12_vulkan_device_test): E_FAIL while a list is recording into this allocator, and S_OK while its lists are
     // still executing on the GPU (keeping that safe is the application's job on D3D12 too).
-    HRESULT STDMETHODCALLTYPE Reset() override { return recording_ ? E_FAIL : S_OK; }
+    HRESULT STDMETHODCALLTYPE Reset() override {
+        if (recording_) return E_FAIL;
+        next_block_ = 0;  // the GPU is done with every list recorded here: their argument arrays are free again
+        used_ = kArgumentBlock;
+        return S_OK;
+    }
+    ~CommandAllocator() override {
+        for (void* block : blocks_) ArgumentChunks::give_back(block);
+    }
     D3D12_COMMAND_LIST_TYPE type() const { return type_; }
+
+    // The console's root argument array, which shaders reach through s[0:1] (XboxBvhBuilder's CalculateMortonCodes
+    // reads all its root arguments there): `count` dwords copied into upload memory in the GPU window, alive until
+    // Reset. Its console VA, and the block that holds it in `block`; 0 when no upload memory is left
+    std::uint64_t argument_array(const std::uint32_t* dwords, std::size_t count, std::uint64_t& block) {
+        const std::size_t bytes = (count * 4 + 63) & ~std::size_t(63);
+        if (!bytes || bytes > kArgumentBlock) return 0;
+        if (used_ + bytes > kArgumentBlock) {
+            if (next_block_ == blocks_.size()) {
+                void* fresh = ArgumentChunks::take();
+                if (!fresh) return 0;
+                blocks_.push_back(fresh);
+            }
+            current_ = static_cast<std::uint8_t*>(blocks_[next_block_++]);
+            used_ = 0;
+        }
+        std::uint8_t* at = current_ + used_;
+        std::memcpy(at, dwords, count * 4);
+        used_ += bytes;
+        block = reinterpret_cast<std::uint64_t>(current_);
+        return reinterpret_cast<std::uint64_t>(at);
+    }
+    static constexpr std::size_t kArgumentBlock = ArgumentChunks::kChunk;
     // The one list that is recording into this allocator, or null. D3D12 allows one at a time.
     const void* recording() const { return recording_; }
     void set_recording(const void* list) { recording_ = list; }
@@ -176,6 +243,10 @@ public:
 private:
     D3D12_COMMAND_LIST_TYPE type_;
     const void* recording_ = nullptr;
+    std::vector<void*> blocks_;  // upload blocks for argument arrays, reused from the first after Reset
+    std::size_t next_block_ = 0;
+    std::uint8_t* current_ = nullptr;
+    std::size_t used_ = kArgumentBlock;
 };
 
 class GraphicsCommandList final
@@ -235,6 +306,7 @@ public:
         record_into(command_allocator);
         invalid_ = false;
         calls_.clear();
+        argument_blocks_.clear();
         release_held();  // what the old recording used: it was replayed at ExecuteCommandLists
         reset_state(state);  // Reset returns every list state to its default
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) set_initial_pipeline(state);  // reset_state holds it
@@ -1205,6 +1277,7 @@ private:
     bootytrap::CommandList list_;
     bool invalid_ = false;
     std::source_location invalid_at_{};  // the first rejected call (check)
+    std::vector<std::uint64_t> argument_blocks_;
     UINT front_stencil_ref_ = 0;
     UINT back_stencil_ref_ = 0;
     RootState compute_;
@@ -1309,8 +1382,27 @@ private:
 
     void record_dispatch(UINT x, UINT y, UINT z) {
         if (!compute_pipeline_ || !compute_.layout) return check(false);
-        check(list_.dispatch({compute_pipeline_, compute_.data, x, y, z}));
+        auto data = compute_.data;
+        // s[0:1]: the root arguments (the user data from s4 to the layout's end) as an array in memory, as the console
+        // passes them; a shader that reads them there and not from s4.. finds the same values
+        const std::uint32_t end = std::min<std::uint32_t>(compute_.layout->compute_end, rt::rootsig::kMaxUserSgprs);
+        if (allocator_ && end != rt::rootsig::kNoSgpr && end > 4) {
+            std::uint64_t block = 0;
+            if (const std::uint64_t va = allocator_->argument_array(data.data() + 4, end - 4, block)) {
+                data[0] = std::uint32_t(va);
+                data[1] = std::uint32_t(va >> 32);
+                if (argument_blocks_.empty() || argument_blocks_.back() != block) argument_blocks_.push_back(block);
+            }
+        }
+        check(list_.dispatch({compute_pipeline_, data, x, y, z}));
     }
+
+public:
+    // The upload blocks this recording's argument arrays are in: referenced at each ExecuteCommandLists, so the GPU
+    // window binds their pages
+    const std::vector<std::uint64_t>& argument_blocks() const { return argument_blocks_; }
+
+private:
 
     // The views block a draw records. Rebuilt only when the render targets or the bound vertex buffers change.
     const std::shared_ptr<const bootytrap::DrawViews>& draw_views() {
@@ -1538,6 +1630,8 @@ public:
             recorded.push_back(&list->commands());
             graphics.push_back(list);
         }
+        for (const GraphicsCommandList* list : graphics)
+            for (const std::uint64_t block : list->argument_blocks()) sync_title_mirror(block, CommandAllocator::kArgumentBlock);
         bootytrap::unresolved_what().clear();  // an empty reason: an exit not named yet
         last_result_ = queue_.execute(recorded, [&graphics] { return pin_lists(graphics); });
         d3d12_trace::record(method, last_result_ == bootytrap::ReplayResult::success ? "ok" : "failed");
