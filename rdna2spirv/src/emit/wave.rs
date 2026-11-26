@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use victory_shader::emit::wave::{self, Section, Shape};
+use victory_shader::emit::wave::{self, Section, Shape, Sym};
 use victory_shader::gfx10::Fields;
 use victory_shader::ir::{Inst, Program, Reg, Value};
 use victory_shader::structure::Structured;
@@ -175,7 +175,12 @@ pub fn section(l: &mut Lower, insts: &[Inst], sec: &Section) {
                 continue;
             }
             let Some(&sh) = sec.shapes.get(&w) else {
-                l.unsupported.insert("wave-section:unsimulated".into());
+                match lane_sets(l, sec, w, &before) {
+                    Ok(x) => l.set(reg, x),
+                    Err(why) => {
+                        l.unsupported.insert(format!("wave-section:{why}"));
+                    }
+                }
                 continue;
             };
             match shape(l, sh, &before) {
@@ -268,5 +273,136 @@ fn overwrites(inst: &Inst, reg: Reg) -> bool {
         Fields::Buffer { lds: false, tfe: false, .. } | Fields::Ds { .. } | Fields::Flat { lds: false, .. } => true,
         Fields::Image { tfe: false, lwe: false, d16: false, .. } => true,
         _ => false,
+    }
+}
+
+/// A value whose lanes hold `op` over different lane sets of `mask ? src : ident` (a row's sum, a half-wave sum read
+/// back with v_readlane): each lane folds the masked source of every lane in its own set, read by shuffle; a lane
+/// outside the mask, which is not running here, gives the identity, as it holds on the console
+fn lane_sets(
+    l: &mut Lower,
+    sec: &Section,
+    w: Value,
+    before: &HashMap<Value, Id>,
+) -> Result<Id, &'static str> {
+    let wave_len = if l.wave64 { 64 } else { 32 };
+    let syms: Vec<Sym> = match (sec.lanes.get(&w), sec.uniform.get(&w)) {
+        (Some(v), _) => v.clone(),
+        (None, Some(&u)) => vec![u; wave_len],
+        _ => return Err("unsimulated"),
+    };
+    let mut common: Option<(Value, Value, u32)> = None;
+    let mut op: Option<wave::Op> = None;
+    let mut sets = Vec::with_capacity(wave_len);
+    let mut consts = Vec::new();
+    for (lane, s) in syms.iter().enumerate() {
+        match *s {
+            Sym::Red {
+                op: o,
+                src,
+                mask,
+                ident,
+                lanes,
+            } => {
+                if common.is_some_and(|c| c != (src, mask, ident)) {
+                    return Err("mixed");
+                }
+                common = Some((src, mask, ident));
+                if let Some(o) = o {
+                    if op.is_some_and(|p| p != o) {
+                        return Err("mixed");
+                    }
+                    op = Some(o);
+                }
+                sets.push(lanes);
+            }
+            Sym::K(k) => {
+                consts.push((lane, k));
+                sets.push(0);
+            }
+            _ => return Err("unsimulated"),
+        }
+    }
+    let (src, mask, ident) = common.ok_or("unsimulated")?;
+    // A constant lane is the identity (an exclusive prefix's first lane)
+    if consts.iter().any(|&(_, k)| k != ident) {
+        return Err("mixed");
+    }
+    let op = op.unwrap_or(wave::Op::Or);
+    if op == wave::Op::AddH {
+        return Err("half");
+    }
+    let &m = l.st.masks.get(&mask).ok_or("mask")?;
+    let on = l.boolean(m);
+    let x = *before.get(&src).ok_or("source")?;
+    let id = l.u(ident);
+    let masked = l.select_u(on, x, id);
+    let (blo, bhi) = l.ballot(on);
+    let union = sets.iter().fold(0u64, |a, &b| a | b);
+    // This lane's set: a constant when every lane has the same one, else from a table by lane
+    let same = sets.iter().all(|&s| s == sets[0]);
+    let (set_lo, set_hi) = if same {
+        (l.u(sets[0] as u32), l.u((sets[0] >> 32) as u32))
+    } else {
+        let lo: Vec<u32> = sets.iter().map(|&s| s as u32).collect();
+        let hi: Vec<u32> = sets.iter().map(|&s| (s >> 32) as u32).collect();
+        let (tlo, thi) = (l.private_table(&lo), l.private_table(&hi));
+        let lane = l.lane_index();
+        (l.table_word(tlo, lane), l.table_word(thi, lane))
+    };
+    let scope = l.u(Scope::Subgroup.word());
+    l.need(Capability::GroupNonUniformShuffle);
+    let me = l.lane_index();
+    let mut acc = id;
+    for j in (0..wave_len as u32).filter(|j| union >> j & 1 != 0) {
+        let (word, bit) = if j < 32 { (blo, j) } else { (bhi, j - 32) };
+        let kb = l.u(bit);
+        let one = l.u(1);
+        let t = l.uop(Op::ShiftRightLogical, &[word, kb]);
+        let t = l.uop(Op::BitwiseAnd, &[t, one]);
+        let on_j = l.ne0(t);
+        let kj = l.u(j);
+        let safe = l.select_u(on_j, kj, me);
+        let xj = l.op(Op::GroupNonUniformShuffle, l.t.uint, &[scope, masked, safe]);
+        let xj = l.select_u(on_j, xj, id);
+        let sw = if j < 32 { set_lo } else { set_hi };
+        let ts = l.uop(Op::ShiftRightLogical, &[sw, kb]);
+        let ts = l.uop(Op::BitwiseAnd, &[ts, one]);
+        let inc = l.ne0(ts);
+        let next = combine(l, op, acc, xj);
+        acc = l.select_u(inc, next, acc);
+    }
+    Ok(acc)
+}
+
+fn combine(l: &mut Lower, op: wave::Op, a: Id, b: Id) -> Id {
+    use crate::spirv::enums::Glsl;
+    use wave::Op as W;
+    let uint = l.t.uint;
+    match op {
+        W::AddU => l.uop(Op::IAdd, &[a, b]),
+        W::AddF => {
+            let (fa, fb) = (l.tof(a), l.tof(b));
+            let r = l.fop(Op::FAdd, &[fa, fb]);
+            l.tou(r)
+        }
+        W::MinU => l.ext(uint, Glsl::UMin, &[a, b]),
+        W::MaxU => l.ext(uint, Glsl::UMax, &[a, b]),
+        W::MinI => l.ext(uint, Glsl::SMin, &[a, b]),
+        W::MaxI => l.ext(uint, Glsl::SMax, &[a, b]),
+        W::MinF | W::MaxF => {
+            let (fa, fb) = (l.tof(a), l.tof(b));
+            let g = if op == W::MinF {
+                Glsl::NMin
+            } else {
+                Glsl::NMax
+            };
+            let r = l.ext(l.t.float, g, &[fa, fb]);
+            l.tou(r)
+        }
+        W::Or => l.uop(Op::BitwiseOr, &[a, b]),
+        W::And => l.uop(Op::BitwiseAnd, &[a, b]),
+        W::Xor => l.uop(Op::BitwiseXor, &[a, b]),
+        W::AddH => a,
     }
 }

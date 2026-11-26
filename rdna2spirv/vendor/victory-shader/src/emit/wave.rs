@@ -125,6 +125,9 @@ pub enum Shape {
 pub struct Section {
     pub end: usize,
     pub shapes: HashMap<Value, Shape>,
+    /// What each lane holds of every VGPR value the section writes, and the scalar values it writes, as simulated
+    pub lanes: HashMap<Value, Vec<Sym>>,
+    pub uniform: HashMap<Value, Sym>,
 }
 
 /// Every whole-wave section of `block`, by start index.
@@ -162,8 +165,17 @@ pub fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         let Some(end) = end else {
             break;
         };
-        let shapes = simulate(&insts[i + 1..end], wave, saved);
-        out.insert(i, Section { end, shapes });
+        let (vec, uni) = simulate(&insts[i + 1..end], wave, saved);
+        let shapes = shapes(vec.clone(), uni.clone(), wave);
+        out.insert(
+            i,
+            Section {
+                end,
+                shapes,
+                lanes: vec,
+                uniform: uni,
+            },
+        );
         i = end + 1;
     }
     out
@@ -312,7 +324,11 @@ fn half(op: Op, a: Sym, b: Option<Sym>, old: Sym) -> Sym {
     }
 }
 
-fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
+fn simulate(
+    insts: &[Inst],
+    wave: u32,
+    saved: Value,
+) -> (HashMap<Value, Vec<Sym>>, HashMap<Value, Sym>) {
     let all = if wave == 64 {
         u64::MAX
     } else {
@@ -333,7 +349,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 .then(|| constant(inst))
                 .flatten();
             let Some(k) = lo else {
-                return shapes(vec, uni, wave);
+                return (vec, uni);
             };
             exec = (if name == "s_mov_b64" {
                 k
@@ -348,7 +364,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 .then(|| constant(inst))
                 .flatten()
             else {
-                return shapes(vec, uni, wave);
+                return (vec, uni);
             };
             exec = ((exec & 0xFFFF_FFFF) | ((k & 0xFFFF_FFFF) << 32)) & all;
             continue;
@@ -582,7 +598,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             .collect();
         vec.insert(dst, merged);
     }
-    shapes(vec, uni, wave)
+    (vec, uni)
 }
 
 fn constant(inst: &Inst) -> Option<u64> {
@@ -1081,13 +1097,13 @@ mod tests {
         };
 
         let (zero_shape, v0_in, saved) = run(128);
-        assert_eq!(
-            zero_shape,
-            Some(Shape::Half(Op::AddH, v0_in, saved, 0, 31))
-        );
+        assert_eq!(zero_shape, Some(Shape::Half(Op::AddH, v0_in, saved, 0, 31)));
         for c in 240..=248u16 {
             let (shape, _, _) = run(c);
-            assert_eq!(shape, None, "inline float const {c} was treated as identity");
+            assert_eq!(
+                shape, None,
+                "inline float const {c} was treated as identity"
+            );
         }
     }
 }

@@ -5,9 +5,9 @@ use crate::spirv::enums::{FunctionControl, Glsl, LoopControl, Op, SelectionContr
 
 impl Lower<'_> {
     // A constant table in a Private variable
-    fn private_table(&mut self, data: &[u32]) -> Id {
+    pub(super) fn private_table(&mut self, data: &[u32]) -> Id {
         let len = self.u(data.len() as u32);
-        let arr = self.m.array(self.t.uint, len);
+        let arr = self.m.array_unique(self.t.uint, len);
         let parts: Vec<Id> = data.iter().map(|&w| self.u(w)).collect();
         let init = self.m.constant_composite(arr, &parts);
         let ptr = self.m.pointer(StorageClass::Private, arr);
@@ -18,7 +18,7 @@ impl Lower<'_> {
         var
     }
 
-    fn table_word(&mut self, table: Id, index: Id) -> Id {
+    pub(super) fn table_word(&mut self, table: Id, index: Id) -> Id {
         let ptr = self.m.pointer(StorageClass::Private, self.t.uint);
         let p = self.op(Op::AccessChain, ptr, &[table, index]);
         self.op(Op::Load, self.t.uint, &[p])

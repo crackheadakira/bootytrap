@@ -202,6 +202,13 @@ impl Module {
         words(&mut self.code, opcode, operands);
     }
 
+    /// An array type of its own, never shared: a layout decoration on another array of the same shape stays off it
+    pub fn array_unique(&mut self, element: Id, length: Id) -> Id {
+        let id = self.id();
+        words(&mut self.globals, Op::TypeArray, &[id, element, length]);
+        id
+    }
+
     pub fn array(&mut self, element: Id, length: Id) -> Id {
         self.intern(
             Key::Array(element, length),
