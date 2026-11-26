@@ -1,0 +1,100 @@
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 911db79..3673c50 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -28,6 +28,7 @@
+ #include <dlfcn.h>
+ #include <pthread.h>
+ #include <unistd.h>
++#include <sys/mman.h>
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -1300,6 +1301,67 @@ static VkResult win32u_vkGetMemoryWin32HandlePropertiesKHR( VkDevice client_devi
+     return VK_SUCCESS;
+ }
+ 
++/* Bootytrap: map [offset, offset + size) of exportable memory at a chosen address, as many times as asked, through
++ * the memory's dma-buf. Placed mapping maps a memory object once, at one address; console title memory maps one
++ * physical page at several. */
++#define VK_STRUCTURE_TYPE_BOOTYTRAP_MEMORY_ALIAS_INFO ((VkStructureType)0x42545401)
++typedef struct
++{
++    VkStructureType sType;
++    const void *pNext;
++    void *address;
++    VkDeviceSize offset;
++    VkDeviceSize size;
++} VkBootytrapMemoryAliasInfo;
++
++static const VkBootytrapMemoryAliasInfo *find_alias_info( const void *next )
++{
++    const VkBaseInStructure *s;
++    for (s = next; s; s = s->pNext)
++        if (s->sType == VK_STRUCTURE_TYPE_BOOTYTRAP_MEMORY_ALIAS_INFO) return (const VkBootytrapMemoryAliasInfo *)s;
++    return NULL;
++}
++
++static VkResult map_memory_alias( struct device_memory *memory, const VkBootytrapMemoryAliasInfo *alias, void **data )
++{
++    void *address = alias->address;
++    SIZE_T size = alias->size;
++    void *mapped;
++    int fd;
++
++    if (!memory->local || !address || !size) return VK_ERROR_MEMORY_MAP_FAILED;
++    if ((fd = d3dkmt_object_get_fd( memory->local )) < 0) return VK_ERROR_MEMORY_MAP_FAILED;
++    /* committed for Wine first, as the placed path does, then the dma-buf over it */
++    if (NtAllocateVirtualMemory( GetCurrentProcess(), &address, 0, &size, MEM_COMMIT, PAGE_READWRITE ) &&
++        NtAllocateVirtualMemory( GetCurrentProcess(), &address, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
++    {
++        close( fd );
++        ERR( "cannot commit %p + %#lx for an alias\n", alias->address, (unsigned long)alias->size );
++        return VK_ERROR_MEMORY_MAP_FAILED;
++    }
++    mapped = mmap( alias->address, alias->size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, alias->offset );
++    close( fd );
++    if (mapped != alias->address)
++    {
++        ERR( "mmap of the dma-buf at %p failed\n", alias->address );
++        return VK_ERROR_MEMORY_MAP_FAILED;
++    }
++    *data = mapped;
++    return VK_SUCCESS;
++}
++
++static VkResult unmap_memory_alias( const VkBootytrapMemoryAliasInfo *alias )
++{
++    void *address = alias->address;
++    SIZE_T size = alias->size;
++    /* private zero pages back under Wine's committed view, then decommitted: the range stays reserved */
++    if (mmap( alias->address, alias->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0 ) !=
++        alias->address)
++        return VK_ERROR_MEMORY_MAP_FAILED;
++    NtFreeVirtualMemory( GetCurrentProcess(), &address, &size, MEM_DECOMMIT );
++    return VK_SUCCESS;
++}
++
+ static VkResult win32u_vkMapMemory2KHR( VkDevice client_device, const VkMemoryMapInfoKHR *map_info, void **data )
+ {
+     struct vulkan_device *device = vulkan_device_from_handle( client_device );
+@@ -1311,6 +1373,9 @@ static VkResult win32u_vkMapMemory2KHR( VkDevice client_device, const VkMemoryMa
+         .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT,
+     };
+     VkResult res;
++    const VkBootytrapMemoryAliasInfo *alias = find_alias_info( map_info->pNext );
++
++    if (alias) return map_memory_alias( memory, alias, data );
+ 
+     info.memory = memory->obj.host.device_memory;
+     if (memory->vm_map)
+@@ -1395,7 +1460,9 @@ static VkResult win32u_vkUnmapMemory2KHR( VkDevice client_device, const VkMemory
+     struct device_memory *memory = device_memory_from_handle( unmap_info->memory );
+     VkMemoryUnmapInfoKHR info;
+     VkResult res;
++    const VkBootytrapMemoryAliasInfo *alias = find_alias_info( unmap_info->pNext );
+ 
++    if (alias) return unmap_memory_alias( alias );
+     if (memory->vm_map && physical_device->external_memory_align) return VK_SUCCESS;
+ 
+     if (!device->p_vkUnmapMemory2KHR)

@@ -27,6 +27,7 @@
 #include <iterator>
 #include <set>
 #include <shared_mutex>
+#include <thread>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -550,8 +551,88 @@ void* xmem_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, ULON
     return console_virtual_alloc(address, size, allocation_type, host_protection(protect), true);
 }
 
+// DEBUG: BOOTYTRAP_XMEM_BUDGET=1: every 10 s, the bytes committed in the title's GPU-visible XMemVirtualAlloc
+// reservations (a PAGE_GRAPHICS_* half), by protection word and by private or mapped (physical) pages, and the
+// physical pages allocated by attribute word: the budget of backing title memory with GPU memory (Phase 0.2 of the
+// title-memory plan)
+struct BudgetRegion {
+    uintptr_t base;
+    SIZE_T size;
+    DWORD protect;
+};
+std::mutex g_budget_mutex;
+std::vector<BudgetRegion> g_budget_regions;
+std::map<ULONG64, ULONG64> g_budget_physical;  // attribute word -> pages
+
+bool budget_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_XMEM_BUDGET");
+        return v && *v == '1';
+    }();
+    return on;
+}
+
+void budget_report() {
+    std::vector<BudgetRegion> regions;
+    std::map<ULONG64, ULONG64> physical_pages;
+    {
+        std::lock_guard lock(g_budget_mutex);
+        regions = g_budget_regions;
+        physical_pages = g_budget_physical;
+    }
+    std::map<DWORD, std::pair<ULONG64, ULONG64>> by_protect;  // protect -> (private, mapped) committed bytes
+    for (const BudgetRegion& r : regions) {
+        for (uintptr_t at = r.base; at < r.base + r.size;) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
+            const uintptr_t end = std::min<uintptr_t>(reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize,
+                                                      r.base + r.size);
+            if (end <= at) break;
+            if (mbi.State == MEM_COMMIT) {
+                auto& slot = by_protect[r.protect];
+                (mbi.Type == MEM_MAPPED ? slot.second : slot.first) += end - at;
+            }
+            at = end;
+        }
+    }
+    std::string text;
+    for (const auto& [protect, bytes] : by_protect) {
+        char one[96];
+        std::snprintf(one, sizeof one, " 0x%lx: %llu MiB private + %llu MiB mapped;", protect,
+                      (unsigned long long)(bytes.first >> 20), (unsigned long long)(bytes.second >> 20));
+        text += one;
+    }
+    std::string phys;
+    for (const auto& [attributes, pages] : physical_pages) {
+        char one[64];
+        std::snprintf(one, sizeof one, " 0x%llx: %llu MiB;", (unsigned long long)attributes,
+                      (unsigned long long)(pages * kXmemPageSize64k >> 20));
+        phys += one;
+    }
+    BT_INFO("xmem", "budget: GPU-visible reservations %zu, committed by protection:%s physical pages:%s\n",
+            regions.size(), text.c_str(), phys.c_str());
+}
+
+void budget_note_region(void* p, SIZE_T size, DWORD protect) {
+    if (!budget_on() || !p || !(protect & kGraphicsProtectionMask)) return;
+    static std::once_flag started;
+    {
+        std::lock_guard lock(g_budget_mutex);
+        g_budget_regions.push_back({reinterpret_cast<uintptr_t>(p), size, protect});
+    }
+    std::call_once(started, [] {
+        std::thread([] {
+            for (;;) {
+                Sleep(10000);
+                budget_report();
+            }
+        }).detach();
+    });
+}
+
 void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type, ULONGLONG attributes, DWORD protect) {
     void* p = xmem_virtual_alloc(address, size, allocation_type, attributes, protect, _ReturnAddress());
+    if (!address) budget_note_region(p, size, protect);
     if (xmem_log_min()) {
         bool watched = false;
         {
@@ -961,6 +1042,10 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
         }
     }
     *count = got;
+    if (budget_on()) {
+        std::lock_guard budget(g_budget_mutex);
+        g_budget_physical[attributes] += got;
+    }
     return TRUE;
 }
 

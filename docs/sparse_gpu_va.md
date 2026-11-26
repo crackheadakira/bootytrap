@@ -215,6 +215,53 @@ one sparse tile or the tail. Built (`create_sparse_title_texture`, `sync_sparse_
   filled; an unmapped page's tile is unbound and returns to the pool after a quarantine.
 - Not sparse: 4 KiB-swizzled textures (path B: a page holds pieces of several mips), arrays, volumes, CPU-mapped ones.
 
+## Title memory slabs (2026-11-26)
+
+The copies are what keep breaking: crash B was a sync cap of 16 descriptors a table, crash C (fspx/dfc40c19) a 174 MiB
+title buffer reached through the heap pointer, synced at most 4 MiB and not at all on that path. Title memory the GPU
+reads becomes **shared memory** instead: exportable `VkDeviceMemory` slabs, bound into the window at every GPU VA and
+mapped at every CPU VA the title maps a page to.
+
+### Phase 0 results
+
+**Alias maps (patches/wine/0002).** win32u's `vkMapMemory2KHR`/`vkUnmapMemory2KHR` take a private struct
+(`VK_STRUCTURE_TYPE_BOOTYTRAP_MEMORY_ALIAS_INFO` = 0x42545401: address, offset, size) and map that range of exportable
+memory there through its dma-buf, any number of times. Checked with the job scratch `poc8_win.cpp` under
+`~/Games/leonida-work/proton-11-alias`, RX 6750 XT:
+
+| Check | GTT slab (cached) | VRAM slab (host-visible) |
+|---|---|---|
+| CPU write at one alias, read at the other (both ways) | pass | pass |
+| GPU writes through the window seen at both aliases | 16/16 | 16/16 |
+| `VirtualQuery` on an alias | MEM_COMMIT, PAGE_READWRITE, MEM_PRIVATE | same |
+| `VirtualProtect` on an alias | succeeds | succeeds |
+| unmap one alias: the other unchanged, the range reserved again; remap shows the data | pass | pass |
+
+Submit + wait: 0.046 ms with 2 exportable slabs, 0.069 ms with 52 (exportable memory costs by count).
+
+**What the title maps (Ghidra).** Physical pages are mapped at several CPU addresses: the pool (attributes 0x380) at
+`pool_va` and in the CPU view, the transient resources' 0x280 pages at each resource that shares them
+(`FUN_142473e20` / `FUN_142474660`). The CPU never reads through `pool_va` (`DAT_1471bfaa8`: tested for null, passed to
+slot 31). The callers of `XMemMapPhysicalPages` are 0x141e6c110, 0x142474660, 0x142216940, 0x141e86440, 0x142473090;
+of `XMemMapPhysicalPagesScatter` 0x140f2c470 and 0x140b18dc0.
+
+**Budget (run h24, `BOOTYTRAP_XMEM_BUDGET=1`).** GPU-visible title memory, unique bytes:
+
+| What | MiB | Placement |
+|---|---|---|
+| physical 0x380 (the streaming pool) | 6,236 | stays on sections: its pages reach the GPU as detiled textures (sp45: 0 MiB of window pages read as buffers); a GPU memory read of one is logged |
+| physical 0x280 (transient, aliased 2.4x: 2,162 MiB of mappings) | 895 | VRAM slab |
+| private 0x2404 (GPU read-write, write-combined) | 2,199 | VRAM slab |
+| private 0x22004 (GPU read-write, coherent) | 2,331 | GTT slab |
+| private 0x2004 | 42 | VRAM slab |
+
+VRAM: about 3.1 GiB of slabs against about 5.9 GiB free after textures (5 GiB) and the desktop; the window and arena
+copies (1.9 + 2.2 GiB in h23) go. GTT: 2.3 of 7.9 GiB.
+
+**Order.** The title commits 3.5 GB of GPU-visible memory and allocates 710 MB of physical pages before
+`D3D12XboxCreateDevice`, so the runtime creates its Vulkan device at startup and the D3D12 device adopts it
+(`create_vulkan_device_standalone` splits into a cached core and the device object).
+
 ## Migration
 
 Each step keeps the arena for whatever has not moved, so the game runs after every step.
