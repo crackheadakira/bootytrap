@@ -396,6 +396,16 @@ void sync_table_buffers(std::uint64_t table, unsigned count);
 // write watches xmem.cpp adds), registered by main.cpp; without it every copy goes ahead
 using WrittenQuery = bool (*)(std::uint64_t va, std::uint64_t size);
 void set_written_query(WrittenQuery query);
+// One region to write into a texture from CPU memory, as WriteToSubresource takes it (2D: depth pitch unused)
+struct TextureWrite {
+    UINT subresource;
+    D3D12_BOX box;
+    const void* data;
+    UINT row_pitch;
+};
+// Writes many regions of one of this layer's textures with one staging buffer and one submission; false when a region
+// is invalid or the copy fails
+bool write_texture_regions(ID3D12Resource* resource, const TextureWrite* writes, std::size_t count);
 // The diagnostic run (src/diag_log.h): what backs a GPU VA, whether a T#'s words are registered as a bindless image
 // (1, 0, -1 without a device), and a texture's mip 0 written to `file` with a one-line summary.
 std::string diag_describe_va(std::uint64_t va);

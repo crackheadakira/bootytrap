@@ -23,6 +23,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <map>
+#include <source_location>
 #include "../src/log.h"
 
 namespace rt::d3d12 {
@@ -214,9 +216,10 @@ public:
     // reports it.
     HRESULT STDMETHODCALLTYPE Close() override {
         constexpr auto method = "ID3D12GraphicsCommandList::Close";
-        if (list_.queries_open()) invalid_ = true;
+        check(!list_.queries_open());
         if (!list_.close()) return d3d12_trace::result(method, E_FAIL);
         stop_recording();
+        if (invalid_) note_invalid_close(invalid_at_);
         return d3d12_trace::result(method, invalid_ ? E_INVALIDARG : S_OK);
     }
 
@@ -969,8 +972,25 @@ private:
         return out;
     }
 
-    void check(bool ok) {
-        if (!ok) invalid_ = true;
+    // A call D3D12 would reject: the list fails its Close, which logs the first such call's site
+    void check(bool ok, std::source_location where = std::source_location::current()) {
+        if (ok) return;
+        if (!invalid_) invalid_at_ = where;
+        invalid_ = true;
+    }
+
+    // Per rejecting call site: the first 4 failed Closes it caused, then each time their count doubles
+    static void note_invalid_close(const std::source_location& where) {
+        static std::mutex mutex;
+        static std::map<std::pair<const char*, std::uint_least32_t>, unsigned long long> counts;
+        unsigned long long n = 0;
+        {
+            std::lock_guard lock(mutex);
+            n = ++counts[{where.function_name(), where.line()}];
+        }
+        if (n <= 4 || (n & (n - 1)) == 0)
+            BT_WARN("d3d12", "ID3D12GraphicsCommandList::Close: E_INVALIDARG; the list went invalid at %s (line %u) "
+                    "(%llu so far)\n", where.function_name(), unsigned(where.line()), n);
     }
 
     void stop_recording() {
@@ -1056,6 +1076,10 @@ private:
     struct RootState {
         const RootArgumentLayout* layout = nullptr;
         std::array<std::uint32_t, rt::rootsig::kMaxUserSgprs> data{};
+        // One past the last register root constants wrote beyond their parameter (constants): those registers stay the
+        // constants', so the heap pointer does not overwrite them (sp97: 4 constants into a 3-constant parameter whose
+        // shaders read s13 as the 4th constant, where the layout put the heap pointer)
+        std::uint32_t constants_end = 0;
     };
 
     // D3D12 leaves root arguments undefined after a root-signature change; they start at zero here. Setting the
@@ -1071,6 +1095,7 @@ private:
         hold(signature);  // state.layout points into it
         state.layout = layout;
         state.data = {};
+        state.constants_end = 0;
         heap_pointer(state);
         if (signature && !state.layout) stub("ID3D12GraphicsCommandList::Set*RootSignature(foreign root signature)");
         // CreateRootSignature accepted it for the other bind point only (its log line says why).
@@ -1087,7 +1112,7 @@ private:
     void heap_pointer(RootState& state) {
         if (!state.layout || !resource_heap_va_) return;
         const std::uint32_t at = is_compute(state) ? state.layout->compute_end : state.layout->graphics_end;
-        if (at < rt::rootsig::kMaxUserSgprs) state.data[at] = resource_heap_va_;
+        if (at < rt::rootsig::kMaxUserSgprs && at >= state.constants_end) state.data[at] = resource_heap_va_;
     }
 
     // The parameter's first user-data dword at this bind point (RootArgumentLayout).
@@ -1132,10 +1157,32 @@ private:
         }
         const RootArgumentLayout::Parameter* p = parameter(state, index, rt::rootsig::ParamType::Constants);
         if (!p) return;
-        if (!data || std::uint64_t(offset) + count > p->constant_count) return check(false);
+        if (!data) return check(false);
+        if (std::uint64_t(offset) + count > p->constant_count) {
+            // The console writes the dwords on into the following user-data registers without a bounds check, and the
+            // retail title relies on it (sp96: SetComputeRoot32BitConstants(3, 4, .., 0) on a 3-constant parameter)
+            static std::atomic<unsigned> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                std::string layout;
+                for (std::size_t i = 0; i < state.layout->parameters.size(); ++i) {
+                    const auto& q = state.layout->parameters[i];
+                    char b[64];
+                    std::snprintf(b, sizeof(b), " p%zu type %d count %u at %u", i, int(q.type),
+                                  unsigned(q.constant_count), unsigned(first_dword(state, q)));
+                    layout += b;
+                }
+                BT_WARN("d3d12", "Set%sRoot32BitConstants(%u, %u, offset %u) runs past the parameter's %u constants; "
+                        "written on as the console does. Layout:%s, end %u\n",
+                        is_compute(state) ? "Compute" : "Graphics", index, count, offset, unsigned(p->constant_count),
+                        layout.c_str(), unsigned(is_compute(state) ? state.layout->compute_end
+                                                                   : state.layout->graphics_end));
+            }
+        }
         const auto* values = static_cast<const std::uint32_t*>(data);
         const std::uint32_t first = first_dword(state, *p);
         for (UINT i = 0; i < count; ++i) write(state, first + offset + i, values[i]);
+        if (std::uint64_t(offset) + count > p->constant_count)
+            state.constants_end = std::max<std::uint32_t>(state.constants_end, first + offset + count);
     }
 
     void address(RootState& state, UINT index, std::uint64_t va, rt::rootsig::ParamType type) {
@@ -1157,6 +1204,7 @@ private:
     CommandAllocator* allocator_ = nullptr;  // referenced while the list is open
     bootytrap::CommandList list_;
     bool invalid_ = false;
+    std::source_location invalid_at_{};  // the first rejected call (check)
     UINT front_stencil_ref_ = 0;
     UINT back_stencil_ref_ = 0;
     RootState compute_;
