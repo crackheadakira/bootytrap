@@ -83,6 +83,12 @@ The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of 
   - Every SGPR and SCC read is a `OpGroupNonUniformBroadcastFirst`. After a per-lane join the compiler can't prove
     a scalar uniform and turned scalar work (the descriptor probe loop) into vector work. It is exact under
     VIctory's join rule: every lane reading an SGPR after a join sees the console's value.
+- 2026-11-27: 2,539 of 2,704 FSPX programs translate (93.9%), every module `spirv-val` clean. Added since: typed
+  buffer formats (the Python's decoder and encoder as module functions), buffer/global/image/DS atomics, LDS and
+  barriers, whole-wave sections as subgroup reduce/scan (VIctory `emit/wave.rs`, made public) with values over
+  per-lane sets folded by shuffles, DPP and permlane outside sections, f16 with MODE.FP_ROUND and the Python's exact
+  rounding helpers, `NoContraction` on every float op, d16/a16 image forms, `s_getpc`. Left: 82 programs with section
+  lanes VIctory's simulation leaves unknown, 64 BVH (M5), 32 `image_gather4_l(_o)`, a few one-offs.
 - Open: VIctory's DXIL emitter checks that rule per join (`dead_on_edge`, "a join of mismatched values") and refuses
   programs that break it. We don't run that check yet, so such a program is mistranslated rather than refused.
 
