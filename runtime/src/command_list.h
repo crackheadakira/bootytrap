@@ -382,7 +382,12 @@ struct Dispatch {
     std::uint32_t x;
     std::uint32_t y;
     std::uint32_t z;
+    const void* call_site = nullptr;  // the title's call of the console method that recorded it (recording_call_site)
 };
+
+// The title's call site of the console list method being recorded on this thread, set by the Xbox list proxy: a
+// Dispatch keeps it, so a captured or hung dispatch names the game code that made it.
+inline thread_local const void* recording_call_site = nullptr;
 
 // D3D12_VIEWPORT.
 struct Viewport {
@@ -748,7 +753,9 @@ public:
     bool dispatch(const Dispatch& dispatch) {
         if (!dispatch.pipeline) return false;
         if (!dispatch.x || !dispatch.y || !dispatch.z) return !closed_;
-        return append(dispatch);
+        Dispatch recorded = dispatch;
+        if (!recorded.call_site) recorded.call_site = recording_call_site;
+        return append(recorded);
     }
 
     // A draw with no vertices or instances, or a mesh draw with no thread groups, does nothing in D3D12, and is

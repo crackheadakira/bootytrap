@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -55,7 +56,18 @@ inline std::atomic<std::uint64_t> next_serial{1};
 inline std::atomic<bool> reported{false};
 // Prints a hung dispatch's inputs (set by the Vulkan device); run on a thread of its own, as the report can come from
 // a thread that holds the submit mutex.
+// A list the GPU started and has not moved on in for 2 s: most likely a hung dispatch. The first such stall writes
+// the list as <capture dir>\\stall\\list_<serial>.txt and logs the pipeline it stopped at: a GPU reset can end the
+// process before a device loss is ever reported, and RADV's own hang report (RADV_DEBUG=hang) names no pipeline.
+inline void start_stall_watch();
+inline void write_list_file(const std::string& dir, const ListRecord& r, std::uint32_t done);
+
 inline void (*dump_inputs)(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) = nullptr;
+// Saves 64 KiB pages (console VAs) into a dump folder as dump_inputs does, adding their range lines to its
+// dispatch.txt (set by the Vulkan device): the live capture's answers to a replay (VulkanQueue::capture_and_stop)
+inline void (*save_pages)(const std::string& dir, const std::vector<std::uint64_t>& pages) = nullptr;
+// The capture dir's subfolder dump_inputs writes: gpu-hang, or dispatch-capture (VulkanQueue, BOOTYTRAP_CAPTURE_DISPATCH)
+inline const char* dump_folder = "gpu-hang";
 // Names a command's pipeline (set by the Xbox device: its creation origin).
 inline std::string (*describe)(std::uintptr_t pipeline) = nullptr;
 
@@ -136,10 +148,59 @@ inline bool init(VkDevice device, PFN_vkGetDeviceProcAddr get, const VkPhysicalD
     records.resize(kSlots);
     slots = static_cast<volatile Slot*>(mapped);
     BT_INFO("gpu markers", "on: a marker after every replayed command, %u list slots\n", kSlots);
+    start_stall_watch();
     return true;
 }
 
 inline bool on() { return slots != nullptr; }
+
+inline void start_stall_watch() {
+    const char* dir = std::getenv("BOOTYTRAP_CAPTURE_DIR");
+    if (!dir || !*dir) return;
+    std::thread([dir = std::string(dir) + "\\stall"] {
+        std::uint64_t serial = 0;
+        std::uint32_t done = 0;
+        auto since = std::chrono::steady_clock::now();
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            // The oldest list that started and has not finished
+            std::uint64_t oldest = 0;
+            std::uint32_t at = 0;
+            {
+                std::lock_guard lock(records_mutex);
+                for (std::uint32_t s = 0; s < kSlots; ++s) {
+                    const ListRecord& r = records[s];
+                    if (!r.serial || slots[s].started != std::uint32_t(r.serial) || slots[s].done >= r.count) continue;
+                    if (!oldest || r.serial < oldest) {
+                        oldest = r.serial;
+                        at = slots[s].done;
+                    }
+                }
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (!oldest || oldest != serial || at != done) {
+                serial = oldest;
+                done = at;
+                since = now;
+                continue;
+            }
+            if (now - since < std::chrono::seconds(2)) continue;
+            {
+                std::lock_guard lock(records_mutex);
+                for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
+                    const ListRecord& r = records[slot];
+                    if (r.serial != serial) continue;
+                    write_list_file(dir, r, done);
+                    BT_WARN("gpu markers", "list %llu has not moved past command %u for 2 s: %s %s\n",
+                            (unsigned long long)serial, done, done < r.count ? kind_name(r.kinds[done]) : "?",
+                            done < r.count ? pipeline_name(r.pipelines[done]).c_str() : "?");
+                    break;
+                }
+            }
+            return;
+        }
+    }).detach();
+}
 
 // A slot for a list about to be written into a command buffer (kSlots when off); marks its start.
 template<typename Commands, typename PipelineOf, typename UserDataOf>
@@ -173,6 +234,42 @@ inline void reached(VkCommandBuffer cb, std::uint32_t slot, std::uint32_t comple
     write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buffer, slot * sizeof(Slot) + 4, completed);
 }
 
+// One unfinished list as <dir>\\list_<serial>.txt, one line per command (dispatches: user SGPRs, then the group
+// counts), `done` marked as where it stopped. records_mutex held.
+inline void write_list_file(const std::string& dir, const ListRecord& r, std::uint32_t done) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    char name[96];
+    std::snprintf(name, sizeof(name), "\\list_%llu.txt", (unsigned long long)r.serial);
+    std::FILE* f = std::fopen((dir + name).c_str(), "w");
+    if (!f) {
+        BT_WARN("gpu markers", "cannot write %s%s\n", dir.c_str(), name);
+        return;
+    }
+        std::fprintf(f, "list %llu: %u of %u commands done\n", (unsigned long long)r.serial, done, r.count);
+        for (std::uint32_t i = 0; i < r.count; ++i) {
+            std::fprintf(f, "%u %s %s%s", i, kind_name(r.kinds[i]), pipeline_name(r.pipelines[i]).c_str(),
+                         i == done ? "  <- stopped here" : "");
+            if (i < r.user_data.size() && r.kinds[i] == 23) {
+                std::fprintf(f, " |");
+                for (std::uint32_t w : r.user_data[i]) std::fprintf(f, " %08x", w);
+            } else if (i < r.user_data.size() && std::strcmp(kind_name(r.kinds[i]), "LabelWait") == 0) {
+                const auto& w = r.user_data[i];
+                const std::uint64_t address = w[0] | std::uint64_t(w[1]) << 32, reference = w[2] | std::uint64_t(w[3]) << 32;
+                std::fprintf(f, " | 0x%llx func %u reference 0x%llx", (unsigned long long)address, w[4],
+                             (unsigned long long)reference);
+            } else if (i < r.user_data.size() && std::strcmp(kind_name(r.kinds[i]), "LabelWrite") == 0) {
+                const auto& w = r.user_data[i];
+                const std::uint64_t address = w[0] | std::uint64_t(w[1]) << 32, value = w[2] | std::uint64_t(w[3]) << 32;
+                std::fprintf(f, " | 0x%llx = 0x%llx%s", (unsigned long long)address, (unsigned long long)value,
+                             w[4] ? " (timestamp)" : "");
+            }
+            std::fprintf(f, "\n");
+        }
+    std::fclose(f);
+    BT_WARN("gpu markers", "list %llu's commands are in %s%s\n", (unsigned long long)r.serial, dir.c_str(), name);
+}
+
 // Once, at the first sign of a lost device: the lists the GPU started and did not finish, oldest first.
 inline void report() {
     if (!on() || reported.exchange(true)) return;
@@ -195,40 +292,7 @@ inline void report() {
     // <capture dir>\gpu-hang\list_<serial>.txt, one line per command (dispatches: user SGPRs, then the group counts)
     if (const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR"); c && *c) {
         const std::string dir = std::string(c) + "\\gpu-hang";
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);  // the input dump makes it too, later, on its own thread
-        for (std::size_t k = 0; k < open.size() && k < 8; ++k) {
-            const ListRecord& r = records[open[k].slot];
-            char name[96];
-            std::snprintf(name, sizeof(name), "\\list_%llu.txt", (unsigned long long)r.serial);
-            std::FILE* f = std::fopen((dir + name).c_str(), "w");
-            if (!f) {
-                BT_WARN("gpu markers", "cannot write %s%s\n", dir.c_str(), name);
-                continue;
-            }
-            std::fprintf(f, "list %llu: %u of %u commands done\n", (unsigned long long)r.serial, open[k].done, r.count);
-            for (std::uint32_t i = 0; i < r.count; ++i) {
-                std::fprintf(f, "%u %s %s%s", i, kind_name(r.kinds[i]), pipeline_name(r.pipelines[i]).c_str(),
-                             i == open[k].done ? "  <- stopped here" : "");
-                if (i < r.user_data.size() && r.kinds[i] == 23) {
-                    std::fprintf(f, " |");
-                    for (std::uint32_t w : r.user_data[i]) std::fprintf(f, " %08x", w);
-                } else if (i < r.user_data.size() && std::strcmp(kind_name(r.kinds[i]), "LabelWait") == 0) {
-                    const auto& w = r.user_data[i];
-                    const std::uint64_t address = w[0] | std::uint64_t(w[1]) << 32, reference = w[2] | std::uint64_t(w[3]) << 32;
-                    std::fprintf(f, " | 0x%llx func %u reference 0x%llx", (unsigned long long)address, w[4],
-                                 (unsigned long long)reference);
-                } else if (i < r.user_data.size() && std::strcmp(kind_name(r.kinds[i]), "LabelWrite") == 0) {
-                    const auto& w = r.user_data[i];
-                    const std::uint64_t address = w[0] | std::uint64_t(w[1]) << 32, value = w[2] | std::uint64_t(w[3]) << 32;
-                    std::fprintf(f, " | 0x%llx = 0x%llx%s", (unsigned long long)address, (unsigned long long)value,
-                                 w[4] ? " (timestamp)" : "");
-                }
-                std::fprintf(f, "\n");
-            }
-            std::fclose(f);
-            BT_WARN("gpu markers", "list %llu's commands are in %s%s\n", (unsigned long long)r.serial, dir.c_str(), name);
-        }
+        for (std::size_t k = 0; k < open.size() && k < 8; ++k) write_list_file(dir, records[open[k].slot], open[k].done);
     }
     if (!open.empty()) {  // how often the commands it stopped at ran to the end before, in the lists still recorded
         const ListRecord& hung = records[open[0].slot];
