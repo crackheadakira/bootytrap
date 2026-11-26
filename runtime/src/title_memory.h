@@ -147,6 +147,13 @@ public:
         return vkUnmapMemory2KHR_(device_, &info) == VK_SUCCESS;
     }
 
+    VkDeviceSize size(VkDeviceMemory memory) const {
+        std::lock_guard lock(mutex_);
+        for (const Slab& s : slabs_)
+            if (s.memory == memory) return s.size;
+        return 0;
+    }
+
     VkDeviceSize allocated(Placement p) const {
         std::lock_guard lock(mutex_);
         return allocated_[int(p)];

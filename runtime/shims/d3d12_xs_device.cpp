@@ -6666,16 +6666,27 @@ bool listen_gpu_pages() {
 void take_gpu_page_events(std::vector<rt::xmem::GpuPageEvent>& out) {
     std::lock_guard lock(g_gpu_pages_mutex);
     if (!g_gpu_pages_listening) return;
-    // XMem's CPU mappings are not bound: the window's pages are copies, and the title's CPU writes through them would
-    // go unseen (the arena keeps copying those below 4 GiB). Taking them keeps XMem recording DirectStorage's writes.
+    // XMem's section mappings are not bound: the window's pages are copies, and the title's CPU writes through them
+    // would go unseen (the arena keeps copying those below 4 GiB). Its slab pages are: the window binds the slab's
+    // memory itself, the bytes the title writes. Taking the rest keeps XMem recording DirectStorage's writes.
     static std::vector<rt::xmem::GpuPageEvent> cpu_mappings;
     cpu_mappings.clear();
     g_gpu_pages.take(cpu_mappings);
+    for (const auto& e : cpu_mappings)
+        if (e.slab) out.push_back(e);
     out.insert(out.end(), g_gpu_view_events.begin(), g_gpu_view_events.end());
     g_gpu_view_events.clear();
     pull_written_locked();
     for (const auto& e : g_written_for_window) out.push_back({~std::uint64_t(0), e.section, e.offset});
     g_written_for_window.clear();
+}
+
+bool title_slab_backed(std::uint64_t va, std::uint64_t size) {
+    static const bool copies = [] {
+        const char* v = std::getenv("BOOTYTRAP_TITLE_COPIES");
+        return v && *v == '1';
+    }();
+    return !copies && g_gpu_pages.slab_backed && g_gpu_pages.slab_backed(va, size);
 }
 
 void* gpu_section_view(void* section, std::uint64_t& size) {

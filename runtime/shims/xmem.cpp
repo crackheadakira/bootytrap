@@ -452,7 +452,9 @@ void note_virtual_alloc(ULONGLONG attributes, DWORD allocation_type, DWORD prote
 namespace physical {
 void* reserve_placeholder(void* address, SIZE_T size, DWORD allocation_type);
 bool inside_placeholder(uintptr_t va, SIZE_T size);
+void* slab_virtual_alloc(SIZE_T size, DWORD allocation_type, DWORD protect);
 }  // namespace physical
+bool slabs_on();
 
 // Title allocations given a write watch the title did not ask for: the GPU copy paths (rt::xmem::title_written) read
 // and reset it to copy only what the title wrote since. The title's own XMemGetWriteWatch never meets these, since an
@@ -537,6 +539,8 @@ void* xmem_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, ULON
         // physical-page views are mapped over.
         return address;
     }
+    if (!address && (operation & MEM_RESERVE) && (operation & MEM_COMMIT) && slabs_on())
+        if (void* p = physical::slab_virtual_alloc(size, allocation_type, protect)) return p;
     // 64 KiB guest pages are left out: the physical-page mapper maps its views over those ranges
     const bool watch = add_watches() && !address && (operation & MEM_RESERVE) && (operation & MEM_COMMIT) &&
                        !(operation & MEM_WRITE_WATCH) && (allocation_type & kXmemPageModeMask) != kXmem64kPages;
@@ -735,6 +739,17 @@ BOOL WINAPI XMemTransferMemory(uint32_t type, SIZE_T size) {
 // zeroed when allocated, as AllocateUserPhysicalPages does; a mapping is always PAGE_READWRITE for the CPU. Not done:
 // releasing a region that holds views (VirtualFree on it fails while views remain) and committing ordinary pages into
 // a region that was converted to placeholders.
+// The title memory slabs (rt::xmem::set_title_slabs); none until main registers them. BOOTYTRAP_TITLE_SLABS=0 keeps
+// all title memory in sections and private pages, as before.
+rt::xmem::TitleSlabs g_slabs{};
+bool slabs_on() {
+    static const bool off = [] {
+        const char* v = std::getenv("BOOTYTRAP_TITLE_SLABS");
+        return v && *v == '0';
+    }();
+    return !off && g_slabs.allocate;
+}
+
 namespace physical {
 
 constexpr SIZE_T kPage = kXmemPageSize64k;
@@ -744,10 +759,11 @@ constexpr unsigned kFrameShift = 4;            // 64 KiB page = 16 frames of 4 K
 constexpr ULONG_PTR page_number(size_t index) { return (kFirstPageNumber + index) << kFrameShift; }
 
 struct Frame {
-    HANDLE section = nullptr;
+    HANDLE section = nullptr;  // for a slab page, its VkDeviceMemory
     ULONG64 offset = 0;
     uint32_t mappings = 0;  // views of this page that are currently mapped
     bool allocated = false;
+    bool slab = false;  // a page of a GPU memory slab (title_memory.h), mapped as aliases of it
 };
 
 struct State {
@@ -769,7 +785,20 @@ struct State {
         ULONG64 size = 0;
         void* view = nullptr;
     };
-    std::unordered_map<HANDLE, Section> sections;
+    std::unordered_map<HANDLE, Section> sections;  // slabs too, keyed by their memory, with a view of all of each
+
+    // Slab pages are aliases (patches/wine/0002), not views: they go into ordinary reservations, `alias_regions`
+    // (base -> end and the pages aliased there now), never into placeholders. A placeholder region holding no view is
+    // made an ordinary reservation when a slab page is first mapped into it, and the other way round.
+    struct AliasRegion {
+        uintptr_t end = 0;
+        size_t pages = 0;
+    };
+    std::map<uintptr_t, AliasRegion> alias_regions;
+    std::vector<ULONG_PTR> free_slab_pages;
+    // GPU-visible XMemVirtualAlloc commits in slabs (slab_virtual_alloc): base -> its run
+    std::map<uintptr_t, rt::xmem::SlabRun> private_runs;
+
     bool gpu_listening = false;
     std::vector<rt::xmem::GpuPageEvent> gpu_events;
     std::vector<rt::xmem::GpuPageEvent> gpu_written;  // pages pages_io wrote (va 0)
@@ -833,7 +862,18 @@ Frame* frame(State& s, ULONG_PTR page) {
     return f.allocated ? &f : nullptr;
 }
 
-bool zero_frame(const Frame& f) {
+// A page with no mapping left that is not allocated goes back to its free list
+void page_released(State& s, const Frame& f, ULONG_PTR page) {
+    if (!f.allocated && f.mappings == 0 && f.section) (f.slab ? s.free_slab_pages : s.free_pages).push_back(page);
+}
+
+bool zero_frame(State& s, const Frame& f) {
+    if (f.slab) {
+        const auto it = s.sections.find(f.section);
+        if (it == s.sections.end() || !it->second.view) return false;
+        std::memset(static_cast<std::uint8_t*>(it->second.view) + f.offset, 0, kPage);
+        return true;
+    }
     void* view = MapViewOfFile(f.section, FILE_MAP_WRITE, static_cast<DWORD>(f.offset >> 32),
                                static_cast<DWORD>(f.offset), kPage);
     if (!view) return false;
@@ -848,6 +888,16 @@ bool ensure_placeholder(State& s, uintptr_t va) {
     if (it != s.regions.begin()) {
         --it;
         if (va >= it->first && va + kPage <= it->second) return true;
+    }
+    if (auto a = s.alias_regions.upper_bound(va); a != s.alias_regions.begin() && std::prev(a)->second.end > va) {
+        --a;
+        if (a->second.pages) {
+            BT_WARN("xmem", "a section page mapped at 0x%llx, in a region holding slab pages\n",
+                    static_cast<unsigned long long>(va));
+            SetLastError(ERROR_INVALID_ADDRESS);
+            return false;
+        }
+        s.alias_regions.erase(a);
     }
     const VirtualAlloc2Fn alloc2 = placeholder_alloc2();
     if (!alloc2 || !map_view_of_file3() || !unmap_view_of_file2()) {
@@ -901,7 +951,7 @@ bool unmap_page(State& s, uintptr_t va) {
         Frame& f = s.frames[index];
         if (f.mappings) --f.mappings;
         // A page freed while it was mapped becomes reusable when its last view goes.
-        if (!f.allocated && f.mappings == 0 && f.section) s.free_pages.push_back(it->second);
+        page_released(s, f, it->second);
     }
     s.views.erase(it);
     return true;
@@ -983,11 +1033,17 @@ void* reserve_placeholder(void* address, SIZE_T size, DWORD allocation_type) {
 bool inside_placeholder(uintptr_t va, SIZE_T size) {
     State& s = state();
     const Locked lock(s);
+    if (auto a = s.alias_regions.upper_bound(va); a != s.alias_regions.begin()) {  // was a placeholder (ensure_alias_region)
+        --a;
+        if (va >= a->first && va + size <= a->second.end) return true;
+    }
     auto it = s.regions.upper_bound(va);
     if (it == s.regions.begin()) return false;
     --it;
     return va >= it->first && va + size <= it->second;
 }
+
+void* slab_view(State& s, std::uint64_t memory);
 
 }  // namespace physical
 
@@ -1002,14 +1058,18 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
 
     physical::State& s = physical::state();
     const physical::Locked lock(s);
+    // Pages the GPU reads live in a VRAM slab (docs/sparse_gpu_va.md, "Title memory slabs"), but the 6.2 GB streaming
+    // pool (0x380): the GPU reads it through slot 31 alone, as textures
+    const bool slab = slabs_on() && attributes != 0x380;
+    std::vector<ULONG_PTR>& free_list = slab ? s.free_slab_pages : s.free_pages;
     ULONG_PTR got = 0;
     // Freed pages first, zeroed as fresh ones are.
-    while (got < wanted && !s.free_pages.empty()) {
-        const ULONG_PTR page = s.free_pages.back();
-        s.free_pages.pop_back();
+    while (got < wanted && !free_list.empty()) {
+        const ULONG_PTR page = free_list.back();
+        free_list.pop_back();
         physical::Frame& f = s.frames[(page >> physical::kFrameShift) - physical::kFirstPageNumber];
         if (f.allocated || f.mappings) continue;
-        if (!physical::zero_frame(f)) continue;
+        if (!physical::zero_frame(s, f)) continue;
         f.allocated = true;
         pages[got++] = page;
     }
@@ -1021,6 +1081,34 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
             return got != 0;
         }
         const ULONG64 bytes = static_cast<ULONG64>(rest) * physical::kPage;
+        rt::xmem::SlabRun run;
+        if (slab && g_slabs.allocate(rt::xmem::SlabPlacement::vram, bytes, run)) {
+            if (auto* view = static_cast<std::uint8_t*>(physical::slab_view(s, run.memory))) {
+                std::memset(view + run.offset, 0, bytes);
+                for (ULONG_PTR i = 0; i < rest; ++i) {
+                    physical::Frame f;
+                    f.section = reinterpret_cast<HANDLE>(run.memory);
+                    f.offset = run.offset + static_cast<ULONG64>(i) * physical::kPage;
+                    f.allocated = true;
+                    f.slab = true;
+                    s.frames.push_back(f);
+                    pages[got++] = physical::page_number(s.frames.size() - 1);
+                }
+                *count = got;
+                if (budget_on()) {
+                    std::lock_guard budget(g_budget_mutex);
+                    g_budget_physical[attributes] += got;
+                }
+                return TRUE;
+            }
+            g_slabs.free(run);
+        }
+        if (slab) {
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 8)
+                BT_WARN("xmem", "no slab for %llu physical pages (attributes 0x%llx): a section instead\n",
+                        static_cast<unsigned long long>(rest), static_cast<unsigned long long>(attributes));
+        }
         HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
                                             static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes), nullptr);
         if (!section) {
@@ -1064,7 +1152,7 @@ BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, const ULONG_PTR* pages) {
             continue;
         }
         f->allocated = false;
-        if (f->mappings == 0) s.free_pages.push_back(pages[i]);
+        physical::page_released(s, *f, pages[i]);
     }
     if (!ok) SetLastError(ERROR_INVALID_PARAMETER);
     return ok;
@@ -1120,7 +1208,7 @@ bool unmap_range(State& s, uintptr_t begin, uintptr_t end) {
             if (index < s.frames.size()) {
                 Frame& f = s.frames[index];
                 if (f.mappings) --f.mappings;
-                if (!f.allocated && f.mappings == 0 && f.section) s.free_pages.push_back(v->second);
+                page_released(s, f, v->second);
             }
             s.views.erase(v);
         }
@@ -1187,6 +1275,229 @@ struct MapStats {
 };
 MapStats g_map_stats;
 
+// The frame behind a view, allocated or not
+const Frame* view_frame(const State& s, ULONG_PTR page) {
+    const ULONG_PTR index = (page >> kFrameShift) - kFirstPageNumber;
+    return index < s.frames.size() ? &s.frames[index] : nullptr;
+}
+
+// A view of all of the slab `memory`, kept for the life of the process: what pages_io, zeroing and the D3D12 layer
+// (section_view) read and write its pages through. Top-down, far above the GPU window and the title's VAs: h27's view
+// landed under 4 GiB next to a thread stack, and a GPU range over that stack had the arena copy 710 MB of BAR-mapped
+// VRAM from it every frame.
+void* slab_view(State& s, std::uint64_t memory) {
+    State::Section& section = s.sections[reinterpret_cast<HANDLE>(memory)];
+    if (section.view) return section.view;
+    const std::uint64_t size = g_slabs.size(memory);
+    void* const at = size ? VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS) : nullptr;
+    if (!at || !g_slabs.map({memory, 0, size}, at)) {
+        BT_WARN("xmem", "no CPU view of a slab of %llu MiB\n", static_cast<unsigned long long>(size >> 20));
+        if (at) VirtualFree(at, 0, MEM_RELEASE);
+        s.sections.erase(reinterpret_cast<HANDLE>(memory));
+        return nullptr;
+    }
+    section.size = size;
+    section.view = at;
+    return at;
+}
+
+State::AliasRegion* alias_region(State& s, uintptr_t begin, uintptr_t end) {
+    auto it = s.alias_regions.upper_bound(begin);
+    if (it == s.alias_regions.begin()) return nullptr;
+    --it;
+    return begin >= it->first && end <= it->second.end ? &it->second : nullptr;
+}
+
+// The ordinary reservation holding [begin, end) for slab aliases: recorded as an alias region on first use. A
+// placeholder region there (the title reserves some as placeholders: FUN_141e86440's 185 MB) is released, holding no
+// view, and reserved again as one ordinary range.
+bool ensure_alias_region(State& s, uintptr_t begin, uintptr_t end) {
+    if (alias_region(s, begin, end)) return true;
+    if (auto r = s.regions.upper_bound(begin); r != s.regions.begin() && std::prev(r)->second > begin) {
+        --r;
+        const uintptr_t base = r->first, limit = r->second;
+        if (end > limit) {
+            SetLastError(ERROR_INVALID_ADDRESS);
+            return false;
+        }
+        if (auto run = s.runs.lower_bound(base); run != s.runs.end() && run->first < limit) {
+            BT_WARN("xmem", "slab pages mapped at 0x%llx, in a placeholder region holding section views\n",
+                    static_cast<unsigned long long>(begin));
+            SetLastError(ERROR_INVALID_ADDRESS);
+            return false;
+        }
+        for (uintptr_t at = base; at < limit;) {
+            MEMORY_BASIC_INFORMATION m{};
+            if (!VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof(m))) return false;
+            if (m.State == MEM_FREE) {
+                at = reinterpret_cast<uintptr_t>(m.BaseAddress) + m.RegionSize;
+                continue;
+            }
+            if (m.State != MEM_RESERVE || !VirtualFree(m.AllocationBase, 0, MEM_RELEASE)) {
+                BT_WARN("xmem", "could not release the placeholder at 0x%llx for slab pages (state 0x%lx, error %lu)\n",
+                        static_cast<unsigned long long>(at), m.State, GetLastError());
+                return false;
+            }
+        }
+        if (VirtualAlloc(reinterpret_cast<void*>(base), limit - base, MEM_RESERVE, PAGE_NOACCESS) !=
+            reinterpret_cast<void*>(base)) {
+            BT_WARN("xmem", "could not reserve 0x%llx..0x%llx again for slab pages (error %lu)\n",
+                    static_cast<unsigned long long>(base), static_cast<unsigned long long>(limit), GetLastError());
+            SetLastError(ERROR_INVALID_ADDRESS);
+            return false;
+        }
+        s.regions.erase(r);
+        for (auto piece = s.pieces.lower_bound(base); piece != s.pieces.end() && piece->first < limit;)
+            piece = s.pieces.erase(piece);
+        s.alias_regions[base] = {limit, 0};
+        return true;
+    }
+    MEMORY_BASIC_INFORMATION info{};
+    if (!VirtualQuery(reinterpret_cast<void*>(begin), &info, sizeof(info)) || info.State == MEM_FREE) {
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(info.AllocationBase);
+    uintptr_t limit = base;
+    for (;;) {
+        MEMORY_BASIC_INFORMATION part{};
+        if (!VirtualQuery(reinterpret_cast<void*>(limit), &part, sizeof(part)) || part.AllocationBase != info.AllocationBase)
+            break;
+        limit = reinterpret_cast<uintptr_t>(part.BaseAddress) + part.RegionSize;
+    }
+    if (end > limit) {
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return false;
+    }
+    s.alias_regions[base] = {limit, 0};
+    return true;
+}
+
+// Ends the slab aliases in [begin, end) (an alias region), in runs of consecutive aliased pages
+bool alias_unmap(State& s, uintptr_t begin, uintptr_t end) {
+    State::AliasRegion* region = alias_region(s, begin, end);
+    for (uintptr_t a = begin; a < end;) {
+        const auto v = s.views.find(a);
+        if (v == s.views.end()) {
+            a += kPage;
+            continue;
+        }
+        uintptr_t stop = a;
+        while (stop < end && s.views.count(stop)) stop += kPage;
+        const Frame* first = view_frame(s, v->second);
+        if (!first || !g_slabs.unmap(reinterpret_cast<std::uint64_t>(first->section), reinterpret_cast<void*>(a),
+                                     stop - a))
+            return false;
+        for (; a < stop; a += kPage) {
+            const auto w = s.views.find(a);
+            const ULONG_PTR index = (w->second >> kFrameShift) - kFirstPageNumber;
+            if (index < s.frames.size()) {
+                Frame& f = s.frames[index];
+                if (f.mappings) --f.mappings;
+                page_released(s, f, w->second);
+            }
+            s.views.erase(w);
+            if (region && region->pages) --region->pages;
+        }
+    }
+    return true;
+}
+
+// Aliases slab pages[0..n) at va, va + kPage, ... (inside an alias region), one map per run of consecutive offsets of
+// one slab. What was aliased there is replaced.
+bool alias_map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
+    State::AliasRegion* region = alias_region(s, va, va + n * kPage);
+    if (!region) {
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const auto v = s.views.find(va + i * kPage);
+        if (v == s.views.end()) continue;
+        const ULONG_PTR index = (v->second >> kFrameShift) - kFirstPageNumber;
+        if (index < s.frames.size()) {
+            Frame& f = s.frames[index];
+            if (f.mappings) --f.mappings;
+            page_released(s, f, v->second);
+        }
+        s.views.erase(v);
+        if (region->pages) --region->pages;
+    }
+    for (size_t done = 0; done < n;) {
+        const Frame* first = frame(s, pages[done]);
+        if (!first || !first->slab) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        size_t m = 1;
+        while (done + m < n) {
+            const Frame* f = frame(s, pages[done + m]);
+            if (!f || f->section != first->section || f->offset != first->offset + m * kPage) break;
+            ++m;
+        }
+        const uintptr_t at = va + done * kPage;
+        if (!g_slabs.map({reinterpret_cast<std::uint64_t>(first->section), first->offset, m * kPage},
+                         reinterpret_cast<void*>(at))) {
+            BT_WARN("xmem", "alias map of %zu slab pages at 0x%llx failed\n", m, static_cast<unsigned long long>(at));
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        for (size_t i = 0; i < m; ++i) {
+            ++frame(s, pages[done + i])->mappings;
+            s.views[at + i * kPage] = pages[done + i];
+            ++region->pages;
+        }
+        done += m;
+    }
+    return true;
+}
+
+// XMemVirtualAlloc(null, MEM_RESERVE | MEM_COMMIT) of memory the GPU reads or writes (a PAGE_GRAPHICS_* access bit),
+// in a slab: reserved as before, then all of it aliased to a zeroed slab run, which the window binds at the same VAs.
+// Coherent memory (PAGE_GRAPHICS_COHERENT) goes to GTT, the rest to VRAM. Measured (h24): 0x2404 2.2 GB and 0x22004
+// 2.3 GB, a few calls, made once. Null when the protection has no GPU access or no slab can take it (the caller then
+// allocates as before). Not done: the title freeing them (VirtualFree is the host's), which would leave the run in
+// use and bound.
+void* slab_virtual_alloc(SIZE_T size, DWORD allocation_type, DWORD protect) {
+    constexpr DWORD kGpuAccess = 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000;  // PAGE_GRAPHICS_READONLY ..
+    constexpr DWORD kGpuCoherent = 0x20000;                                      // PAGE_GRAPHICS_COHERENT
+    if (!(protect & kGpuAccess)) return nullptr;
+    SIZE_T guest_page = 0;
+    if (!guest_page_size(allocation_type, guest_page)) return nullptr;
+    SIZE_T bytes = 0;
+    if (!round_up_size(size, std::max<SIZE_T>(guest_page, kPage), bytes)) return nullptr;
+    // BOOTYTRAP_SLAB_HEAPS=gtt: all of them in GTT (while the copy paths still hold VRAM)
+    static const bool all_gtt = [] {
+        const char* v = std::getenv("BOOTYTRAP_SLAB_HEAPS");
+        return v && std::strcmp(v, "gtt") == 0;
+    }();
+    const auto placement =
+        (all_gtt || (protect & kGpuCoherent)) ? rt::xmem::SlabPlacement::gtt : rt::xmem::SlabPlacement::vram;
+    rt::xmem::SlabRun run;
+    if (!g_slabs.allocate(placement, bytes, run)) {
+        BT_WARN("xmem", "no slab for %zu MiB of GPU memory (protect 0x%lx)\n", bytes >> 20, protect);
+        return nullptr;
+    }
+    void* const p = console_virtual_alloc(nullptr, bytes, allocation_type & ~MEM_COMMIT, PAGE_READWRITE, true);
+    if (!p || !g_slabs.map(run, p)) {
+        BT_WARN("xmem", "could not alias %zu MiB of GPU memory (protect 0x%lx) at %p\n", bytes >> 20, protect, p);
+        if (p) VirtualFree(p, 0, MEM_RELEASE);
+        g_slabs.free(run);
+        return nullptr;
+    }
+    std::memset(p, 0, bytes);
+    State& s = state();
+    const Locked lock(s);
+    s.private_runs[reinterpret_cast<uintptr_t>(p)] = run;
+    if (s.gpu_listening)
+        for (std::uint64_t at = 0; at < bytes; at += kPage)
+            s.gpu_events.push_back(
+                {reinterpret_cast<uintptr_t>(p) + at, reinterpret_cast<void*>(run.memory), run.offset + at, true});
+    BT_INFO("xmem", "GPU memory %p + %zu MiB (protect 0x%lx) in a %s slab\n", p, bytes >> 20, protect,
+            placement == rt::xmem::SlabPlacement::gtt ? "GTT" : "VRAM");
+    return p;
+}
+
 // Maps (or, where pages[i] is 0, unmaps) each pages[i] at vas[i], grouping consecutive addresses into runs.
 bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t count) {
     {
@@ -1221,23 +1532,44 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
     } done_timer{t0};
     (void)t1;
     (void)freq;
+    enum class Kind { unmap, section, slab };
+    const auto kind_of = [&](size_t k) {
+        if (!pages || pages[k] == 0) return Kind::unmap;
+        const Frame* f = frame(s, pages[k]);
+        return f && f->slab ? Kind::slab : Kind::section;
+    };
+    std::vector<bool> was_slab;
     for (size_t i = 0; i < count;) {
         size_t j = i + 1;
-        const bool unmap = !pages || pages[i] == 0;
-        while (j < count && vas[j] == vas[j - 1] + kPage && (!pages || pages[j] == 0) == unmap) ++j;
+        const Kind kind = kind_of(i);
+        while (j < count && vas[j] == vas[j - 1] + kPage && kind_of(j) == kind) ++j;
         const uintptr_t begin = vas[i], end = vas[j - 1] + kPage;
         if (begin == 0 || (begin & (kPage - 1)) != 0) {
             SetLastError(ERROR_INVALID_PARAMETER);
             return false;
         }
-        for (uintptr_t a = begin; a < end; a += kPage)
-            if (!ensure_placeholder(s, a)) return false;
-        if (!unmap_range(s, begin, end)) return false;
-        if (!unmap && !map_run(s, begin, pages + i, j - i)) return false;
+        if (s.gpu_listening) {
+            was_slab.assign(j - i, false);
+            for (size_t k = i; k < j; ++k)
+                if (const auto v = s.views.find(vas[k]); v != s.views.end())
+                    if (const Frame* f = view_frame(s, v->second); f && f->slab) was_slab[k - i] = true;
+        }
+        if (kind == Kind::slab) {
+            if (!ensure_alias_region(s, begin, end) || !alias_map_run(s, begin, pages + i, j - i)) return false;
+        } else if (kind == Kind::unmap && alias_region(s, begin, end)) {
+            if (!alias_unmap(s, begin, end)) return false;
+        } else {
+            for (uintptr_t a = begin; a < end; a += kPage)
+                if (!ensure_placeholder(s, a)) return false;
+            if (!unmap_range(s, begin, end)) return false;
+            if (kind == Kind::section && !map_run(s, begin, pages + i, j - i)) return false;
+        }
         if (s.gpu_listening) {
             for (size_t k = i; k < j; ++k) {
-                const Frame* f = unmap ? nullptr : frame(s, pages[k]);
-                s.gpu_events.push_back({vas[k], f ? f->section : nullptr, f ? f->offset : 0});
+                const Frame* f = kind == Kind::unmap ? nullptr : frame(s, pages[k]);
+                if (kind == Kind::slab) s.gpu_events.push_back({vas[k], f->section, f->offset, true});
+                else if (was_slab[k - i]) s.gpu_events.push_back({vas[k], nullptr, 0, true});
+                else s.gpu_events.push_back({vas[k], f ? f->section : nullptr, f ? f->offset : 0});
             }
         }
         i = j;
@@ -1354,10 +1686,20 @@ int range_mapped(std::uint64_t va, std::uint64_t size) {
     {
         physical::State& s = physical::state();
         const physical::Locked lock(s);
-        auto region = s.regions.upper_bound(uintptr_t(va));
-        if (region != s.regions.begin()) {
-            --region;
-            if (va + size <= region->second) {
+        const auto inside = [&](uintptr_t& end) {
+            if (auto r = s.regions.upper_bound(uintptr_t(va)); r != s.regions.begin() && std::prev(r)->second > va) {
+                end = std::prev(r)->second;
+                return true;
+            }
+            if (auto a = s.alias_regions.upper_bound(uintptr_t(va));
+                a != s.alias_regions.begin() && std::prev(a)->second.end > va) {
+                end = std::prev(a)->second.end;
+                return true;
+            }
+            return false;
+        };
+        if (uintptr_t region_end = 0; inside(region_end)) {
+            if (va + size <= region_end) {
                 for (uintptr_t page = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1); page < va + size;
                      page += physical::kPage)
                     if (!s.views.count(page)) return 0;
@@ -1403,12 +1745,39 @@ void take_gpu_events(std::vector<GpuPageEvent>& out) {
                 if (index >= s.frames.size()) continue;
                 f = &s.frames[index];
             }
-            out.push_back({va, f->section, f->offset});
+            out.push_back({va, f->section, f->offset, f->slab});
         }
+        for (const auto& [base, run] : s.private_runs)
+            for (std::uint64_t at = 0; at < run.bytes; at += physical::kPage)
+                out.push_back({base + at, reinterpret_cast<void*>(run.memory), run.offset + at, true});
         return;
     }
     out.insert(out.end(), s.gpu_events.begin(), s.gpu_events.end());
     s.gpu_events.clear();
+}
+
+bool slab_backed(std::uint64_t va, std::uint64_t size) {
+    if (!size || !g_slabs.allocate) return false;
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    if (auto r = s.private_runs.upper_bound(uintptr_t(va)); r != s.private_runs.begin()) {
+        --r;
+        if (va >= r->first && va + size <= r->first + r->second.bytes) return true;
+    }
+    for (uintptr_t page = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1); page < va + size; page += physical::kPage) {
+        const auto v = s.views.find(page);
+        if (v == s.views.end()) return false;
+        const physical::Frame* f = physical::view_frame(s, v->second);
+        if (!f || !f->slab) return false;
+    }
+    return true;
+}
+
+void set_title_slabs(const TitleSlabs& slabs) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    g_slabs = slabs;
+    BT_INFO("xmem", "title memory slabs %s\n", slabs_on() ? "on" : "off (BOOTYTRAP_TITLE_SLABS=0)");
 }
 
 void take_gpu_written(std::vector<GpuPageEvent>& out) {
@@ -1463,7 +1832,7 @@ bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_
             if (!it->second.view) return false;
             const std::size_t n = std::min<std::size_t>(physical::kPage - at, size - done);
             spans.push_back({static_cast<std::uint8_t*>(it->second.view) + f->offset + at, n});
-            if (write) written.push_back({0, f->section, f->offset});
+            if (write && !f->slab) written.push_back({0, f->section, f->offset});
             done += n;
         }
     }

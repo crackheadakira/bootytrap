@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../src/gfx10_descriptors.h"
+#include "xmem_gpu.h"
 #include "../src/vulkan_backend.h"
 
 #include <functional>
@@ -225,6 +226,8 @@ const VulkanDeviceInfo* vulkan_core_info();
 namespace bootytrap::title_memory { class Slabs; }
 namespace rt::d3d12 {
 bootytrap::title_memory::Slabs* title_memory_slabs();
+// The slabs as XMem takes them (rt::xmem::set_title_slabs); all null without slabs
+rt::xmem::TitleSlabs title_slab_api();
 HRESULT create_vulkan_device_standalone(REFIID riid, void** out,
                                         QueueTestSettings queue_test_settings = QueueTestSettings::apply);
 
