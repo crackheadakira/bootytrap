@@ -267,6 +267,8 @@ class _Module:
             t[res] = ("struct", a)
         elif op == "OpTypePointer":
             self.ptr_types[res] = (a[0], a[1])
+        elif op in ("OpTypeImage", "OpTypeSampler", "OpTypeSampledImage"):
+            t[res] = ("opaque", op)  # declared; using one is reported (_NotModelled)
         elif op == "OpConstant":
             k = t[a[0]]
             if k[0] == "int":
@@ -289,7 +291,8 @@ class _Module:
             cls, pointee = self.ptr_types[a[0]]
             if a[1] != cls:
                 raise UnsupportedConstruct("OpVariable storage class mismatch")
-            if cls not in ("Input", "Output", "PushConstant", "Private", "Workgroup"):
+            if cls not in ("Input", "Output", "PushConstant", "Private", "Workgroup", "UniformConstant", "StorageBuffer",
+                           "Uniform"):
                 raise UnsupportedConstruct(f"global variable in storage class {cls}")
             self.globals.append((res, cls, pointee, a[2] if len(a) > 2 else None))
         else:
@@ -384,6 +387,9 @@ class _Wave:
                     box = [value]
                 elif cls == "Workgroup":
                     box = self.shared.setdefault(vid, [mod.zero(pointee)])
+                elif cls in ("UniformConstant", "StorageBuffer", "Uniform"):
+                    # Descriptor bindings (images, samplers, bindless buffers): a replay that reads one says so
+                    box = [_NotModelled(f"{cls} variable {vid}")]
                 else:
                     box = [_copy(mod.consts[init]) if init else mod.zero(pointee)]
                     if cls == "Output":
@@ -404,6 +410,8 @@ class _Wave:
             raise _UsedPoison(v)
         if isinstance(v, _BuiltinNotModelled):
             raise UnsupportedConstruct(f"BuiltIn {v.name} is not modelled")
+        if isinstance(v, _NotModelled):
+            raise UnsupportedConstruct(f"{v.name} is not modelled")
         return v
 
     def int_of(self, lane, x):
@@ -1117,6 +1125,13 @@ class _Wave:
 
 
 class _BuiltinNotModelled:
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+
+class _NotModelled:
     __slots__ = ("name",)
 
     def __init__(self, name):
