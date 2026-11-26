@@ -63,6 +63,9 @@ pub struct Lower<'a> {
     pub(super) samplers: Option<Id>,
     pub(super) desc_map: Option<Id>,
     pub(super) desc_fn: Option<Id>,
+    pub(super) fmt_size: Option<Id>,
+    pub(super) fmt_desc: Option<Id>,
+    pub(super) fmt_load_fn: Option<Id>,
 
     /// Descriptor lookups made in this block, by their key words
     pub(super) desc_cache: HashMap<[Id; 8], Id>,
@@ -170,6 +173,9 @@ pub fn compute_module(
         samplers: None,
         desc_map: None,
         desc_fn: None,
+        fmt_size: None,
+        fmt_desc: None,
+        fmt_load_fn: None,
         desc_cache: HashMap::new(),
         fmt_cache: HashMap::new(),
         scopes: Vec::new(),
@@ -220,6 +226,9 @@ pub fn compute_module(
     l.m.emit(Op::FunctionEnd, &[]);
     if let Some(f) = l.desc_fn {
         l.desc_lookup_function(f);
+    }
+    if let Some(f) = l.fmt_load_fn {
+        l.fmt_load_function(f);
     }
     let mut interface = vec![l.push, l.wg_id, l.local_id, l.lane_id];
     interface.extend(l.interface.iter().copied());

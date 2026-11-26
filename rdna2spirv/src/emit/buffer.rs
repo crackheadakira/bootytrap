@@ -29,6 +29,10 @@ pub struct Access {
     p3: Id,
     sw3: Id,
     modes: [Id; 3],
+
+    /// The scratch swizzle (SWIZZLE_ENABLE and ADD_TID_ENABLE without idxen), where typed formats over 4 bytes are
+    /// suppressed
+    scratch: Id,
 }
 
 impl Lower<'_> {
@@ -140,7 +144,13 @@ impl Lower<'_> {
             let k = self.u(i as u32 + 1);
             *slot = self.bop(Op::IEqual, &[mode, k]);
         }
+        let scratch = if idxen {
+            self.bk(false)
+        } else {
+            self.ne0(swz_u)
+        };
         Ok(Access {
+            scratch,
             addr,
             step,
             words: d,
@@ -158,8 +168,12 @@ impl Lower<'_> {
 
     /// Whether an access part ending `end` bytes after the first byte is in range
     fn in_range(&mut self, a: &Access, end: u64) -> Id {
-        let wide = self.t.ulong;
         let k = self.ul(end);
+        self.in_range_to(a, k)
+    }
+
+    fn in_range_to(&mut self, a: &Access, k: Id) -> Id {
+        let wide = self.t.ulong;
         let e0 = self.op(Op::IAdd, wide, &[a.off64, k]);
         let off_ok = self.bop(Op::ULessThanEqual, &[e0, a.stride64]);
         let ok0 = self.bop(Op::LogicalAnd, &[a.p1, off_ok]);
@@ -252,6 +266,14 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
         store_dwords(l, inst, n(rest)?, guard)
     } else {
         match name {
+            "buffer_load_format_x"
+            | "buffer_load_format_xy"
+            | "buffer_load_format_xyz"
+            | "buffer_load_format_xyzw"
+            | "tbuffer_load_format_x"
+            | "tbuffer_load_format_xy"
+            | "tbuffer_load_format_xyz"
+            | "tbuffer_load_format_xyzw" => load_format(l, inst, name, guard),
             "buffer_load_ubyte" => load_sub(l, inst, 1, false, guard),
             "buffer_load_sbyte" => load_sub(l, inst, 1, true, guard),
             "buffer_load_ushort" => load_sub(l, inst, 2, false, guard),
@@ -385,3 +407,92 @@ fn store_dwords(l: &mut Lower, inst: &Inst, n: u8, guard: Option<Bool>) -> R {
     }
     Ok(())
 }
+
+// A typed load (tools/rdna2spirv.py buffer_load_format): the format from the V# (word 3 [18:12]) or the tbuffer
+// instruction, the element all in range or not at all, up to 5 dwords for an element that starts mid-dword
+fn load_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
+    let Fields::Buffer { format, .. } = inst.fields else {
+        return Err(());
+    };
+    let reg = data_reg(inst)?;
+    let n = name.rsplit('_').next().map_or(0, |s| s.len()) as u32;
+    let a = l.access(inst)?;
+    let wide = l.t.ulong;
+    let (k12, k7) = (l.u(12), l.u(7));
+    let v_fmt = l.uop(Op::BitFieldUExtract, &[a.words[3], k12, k7]);
+    let (fmt, size, mut ok) = match (name.starts_with("tbuffer"), format) {
+        (true, Some(f)) => {
+            let f = u32::from(f);
+            let known = super::format_tables::FORMAT_SIZE
+                .get(f as usize)
+                .copied()
+                .unwrap_or(0);
+            let end = l.ul(u64::from(if known == 0 { 4 } else { known }));
+            let ok = l.in_range_to(&a, end);
+            // An INVALID V# format is an unbound resource, even with the instruction's own format
+            let bound = l.ne0(v_fmt);
+            let ok = l.bop(Op::LogicalAnd, &[ok, bound]);
+            (l.u(f), l.u(known), ok)
+        }
+        (false, _) => {
+            let size = l.fmt_size_of(v_fmt);
+            let zero = l.u(0);
+            let unknown = l.bop(Op::IEqual, &[size, zero]);
+            let k4 = l.u(4);
+            let elem = l.select_u(unknown, k4, size);
+            let end = l.op(Op::UConvert, wide, &[elem]);
+            (v_fmt, size, l.in_range_to(&a, end))
+        }
+        _ => return Err(()),
+    };
+    let k4 = l.u(4);
+    let small = l.bop(Op::ULessThanEqual, &[size, k4]);
+    let not_scratch = l.bop(Op::LogicalNot, &[a.scratch]);
+    let allowed = l.bop(Op::LogicalOr, &[not_scratch, small]);
+    ok = l.bop(Op::LogicalAnd, &[ok, allowed]);
+    let alo = l.uop(Op::UConvert, &[a.addr]);
+    let k3 = l.u(3);
+    let b3 = l.uop(Op::BitwiseAnd, &[alo, k3]);
+    let k8 = l.u(8);
+    let bsh = l.uop(Op::IMul, &[b3, k8]);
+    let b64 = l.op(Op::UConvert, wide, &[b3]);
+    let aligned = l.op(Op::ISub, wide, &[a.addr, b64]);
+    let zero = l.u(0);
+    let known = l.ne0(size);
+    let sum = l.uop(Op::IAdd, &[b3, size]);
+    let sum3 = l.uop(Op::IAdd, &[sum, k3]);
+    let k2 = l.u(2);
+    let n2 = l.uop(Op::ShiftRightLogical, &[sum3, k2]);
+    let one = l.u(1);
+    let need = l.select_u(known, n2, one);
+    for k in 0..5 {
+        l.set(Reg::S(SCRATCH + k), zero);
+    }
+    let g = l.guard_id(guard);
+    let go = l.bop(Op::LogicalAnd, &[g, ok]);
+    let merge = l.begin_if(go);
+    let arr = l.psb_words(aligned);
+    for k in 0..5u32 {
+        let kk = l.u(k);
+        let take = l.bop(Op::ULessThan, &[kk, need]);
+        let z = l.u(0);
+        let idx = l.select_u(take, kk, z);
+        let p = l.psb_word(arr, idx);
+        let x = l.load_word(p);
+        l.set(Reg::S(SCRATCH + k as u8), x);
+    }
+    l.end_if(merge);
+    let mut words = [0; 5];
+    for (k, w) in words.iter_mut().enumerate() {
+        *w = l.get(Reg::S(SCRATCH + k as u8));
+    }
+    let r = l.fmt_load(fmt, a.words[3], bsh, ok, n, &words);
+    for c in 0..n {
+        let x = l.m.value(Op::CompositeExtract, l.t.uint, &[r, c]);
+        l.put_v(reg + c as u8, guard, x);
+    }
+    Ok(())
+}
+
+// Emitter scratch registers past every operand code: the loaded window of a typed access
+const SCRATCH: u8 = 200;
