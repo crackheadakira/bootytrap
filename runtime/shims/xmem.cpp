@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -63,13 +64,52 @@ void note_attributes(const char* api, uint64_t attributes, size_t size, const vo
     rt::startup_trace::event("xmem_attributes", fields);
 }
 
+// DEBUG: BOOTYTRAP_XMEM_LOG=<bytes>: every XMemAlloc/XMemAllocDefault of at least that size, and its free, as a log
+// line with the block, the attributes and the caller (the FSPX hang's item array lay in memory that later held program
+// code: which allocation owned it, and when it was freed)
+size_t xmem_log_min() {
+    static const size_t min = [] {
+        const char* v = std::getenv("BOOTYTRAP_XMEM_LOG");
+        return v && *v ? size_t(std::strtoull(v, nullptr, 0)) : size_t(0);
+    }();
+    return min;
+}
+std::mutex xmem_log_mutex;
+std::unordered_map<void*, size_t> xmem_logged;
+
+void* log_alloc(const char* api, void* p, size_t size, uint64_t attributes, const void* caller) {
+    const size_t min = xmem_log_min();
+    if (!min || size < min || !p) return p;
+    {
+        const std::lock_guard lock(xmem_log_mutex);
+        xmem_logged[p] = size;
+    }
+    BT_INFO("xmem", "%s %p + 0x%zx attributes 0x%llx caller %p t %llu\n", api, p, size, (unsigned long long)attributes,
+            caller, (unsigned long long)GetTickCount64());
+    return p;
+}
+
+void log_free(const char* api, void* p, const void* caller) {
+    if (!xmem_log_min() || !p) return;
+    size_t size = 0;
+    {
+        const std::lock_guard lock(xmem_log_mutex);
+        const auto it = xmem_logged.find(p);
+        if (it == xmem_logged.end()) return;
+        size = it->second;
+        xmem_logged.erase(it);
+    }
+    BT_INFO("xmem", "%s %p + 0x%zx caller %p t %llu\n", api, p, size, caller, (unsigned long long)GetTickCount64());
+}
+
 void* __stdcall XMemAlloc(size_t size, uint64_t attributes) {
     note_attributes("XMemAlloc", attributes, size, _ReturnAddress());
-    return _aligned_malloc(size ? size : 1, kAlign);
+    return log_alloc("XMemAlloc", _aligned_malloc(size ? size : 1, kAlign), size, attributes, _ReturnAddress());
 }
 
 void __stdcall XMemFree(void* p, uint64_t attributes) {
     note_attributes("XMemFree", attributes, kNoSize, _ReturnAddress());
+    log_free("XMemFree", p, _ReturnAddress());
     _aligned_free(p);
 }
 
@@ -78,11 +118,12 @@ void __stdcall XMemFree(void* p, uint64_t attributes) {
 // tail-calls XMemAllocDefault (RVA 0x4deb540 -> import thunk 0x5f3fd40). Same block as XMemAlloc.
 void* __stdcall XMemAllocDefault(size_t size, uint64_t attributes) {
     note_attributes("XMemAllocDefault", attributes, size, _ReturnAddress());
-    return _aligned_malloc(size ? size : 1, kAlign);
+    return log_alloc("XMemAllocDefault", _aligned_malloc(size ? size : 1, kAlign), size, attributes, _ReturnAddress());
 }
 
 void __stdcall XMemFreeDefault(void* p, uint64_t attributes) {
     note_attributes("XMemFreeDefault", attributes, kNoSize, _ReturnAddress());
+    log_free("XMemFreeDefault", p, _ReturnAddress());
     _aligned_free(p);
 }
 
@@ -473,7 +514,8 @@ struct CommitStateChange {
     ~CommitStateChange() { ReservedRuns::get().changed(); }
 };
 
-void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type, ULONGLONG attributes, DWORD protect) {
+void* xmem_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, ULONGLONG attributes, DWORD protect,
+                         const void* caller) {
     const CommitStateChange commit_state_change;
     // Host-backed support covers ordinary, 64 KiB, 2 MiB and 4 MiB guest pages (#4531). The attribute word (memory
     // type, GPU access; measured 0x3, 0x21, 0x23, 0x27, 0x181, 0x183, 0x283) has no host meaning: the host has one
@@ -483,7 +525,7 @@ void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type,
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    note_virtual_alloc(attributes, allocation_type, protect, size, _ReturnAddress());
+    note_virtual_alloc(attributes, allocation_type, protect, size, caller);
     const DWORD operation = allocation_type & ~(kConsoleAllocationTags | kXmemPageModeMask);
     if ((operation & MEM_RESERVE_PLACEHOLDER) && (operation & MEM_RESERVE) && !(operation & MEM_COMMIT)) {
         return physical::reserve_placeholder(address, size, allocation_type);
@@ -506,6 +548,21 @@ void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type,
         }
     }
     return console_virtual_alloc(address, size, allocation_type, host_protection(protect), true);
+}
+
+void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type, ULONGLONG attributes, DWORD protect) {
+    void* p = xmem_virtual_alloc(address, size, allocation_type, attributes, protect, _ReturnAddress());
+    if (xmem_log_min()) {
+        bool watched = false;
+        {
+            std::shared_lock lock(g_watch_mutex);
+            watched = p && g_watched.count(reinterpret_cast<uintptr_t>(p));
+        }
+        BT_INFO("xmem", "XMemVirtualAlloc %p + 0x%zx type 0x%lx attributes 0x%llx protect 0x%lx -> %p%s caller %p t %llu\n",
+                address, size, allocation_type, (unsigned long long)attributes, protect, p,
+                watched ? " (write watch)" : "", _ReturnAddress(), (unsigned long long)GetTickCount64());
+    }
+    return p;
 }
 
 UINT WINAPI XMemGetWriteWatch(DWORD flags, void* base_address, SIZE_T region_size, void** addresses, ULONG_PTR* count,

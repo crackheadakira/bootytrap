@@ -2880,6 +2880,18 @@ private:
             for (std::size_t li = 0; li < lists.size() && !cut; ++li) {
                 const auto commands = lists[li]->commands();
                 for (std::size_t ci = 0; ci < commands.size(); ++ci) {
+                    if (const auto* d = std::get_if<Dispatch>(&commands[ci]); d && probes(*d)) {
+                        std::array<std::uint32_t, 35> data{};
+                        std::copy(d->user_data.begin(), d->user_data.end(), data.begin());
+                        data[32] = d->x;
+                        data[33] = d->y;
+                        data[34] = d->z;
+                        static std::atomic<unsigned> named{0};
+                        if (named.fetch_add(1, std::memory_order_relaxed) < 32)
+                            BT_WARN("probe", "dispatch %s (%u x %u x %u), recorded from the title's call at %p\n",
+                                    gpu_markers::pipeline_name(d->pipeline).c_str(), d->x, d->y, d->z, d->call_site);
+                        gpu_markers::probe_inputs(data, d->pipeline);
+                    }
                     if (const auto* d = std::get_if<Dispatch>(&commands[ci]); d && captures(*d)) {
                         CommandList prefix, tail;
                         lists[li]->split(ci, prefix, tail);
@@ -2970,6 +2982,23 @@ private:
         }();
         return spec;
     }
+    // DEBUG: BOOTYTRAP_PROBE_DISPATCH=<pipeline name prefix>: the first 32 such dispatches are logged by
+    // gpu_markers::probe_inputs as they are submitted, and the run goes on
+    static bool probes(const Dispatch& d) {
+        static const std::string prefix = [] {
+            const char* v = std::getenv("BOOTYTRAP_PROBE_DISPATCH");
+            return std::string(v ? v : "");
+        }();
+        if (prefix.empty() || !gpu_markers::probe_inputs) return false;
+        if (gpu_markers::pipeline_name(d.pipeline).rfind(prefix, 0) != 0) return false;
+        // BOOTYTRAP_PROBE_ALL=1: every such dispatch, not only the first 32
+        static const bool all = [] {
+            const char* v = std::getenv("BOOTYTRAP_PROBE_ALL");
+            return v && *v == '1';
+        }();
+        static std::atomic<unsigned> seen{0};
+        return all || seen.fetch_add(1, std::memory_order_relaxed) < 32;
+    }
     static bool captures(const Dispatch& d) {
         const CaptureSpec& spec = capture_spec();
         if (spec.prefix.empty() || gpu_markers::pipeline_name(d.pipeline).rfind(spec.prefix, 0) != 0) return false;
@@ -3019,7 +3048,10 @@ private:
         data[32] = d.x;
         data[33] = d.y;
         data[34] = d.z;
-        if (gpu_markers::dump_inputs) {
+        if (gpu_markers::probe_inputs) gpu_markers::probe_inputs(data, d.pipeline);
+        // BOOTYTRAP_CAPTURE_LIGHT=1: the probe's log lines only, no page files
+        const char* light = std::getenv("BOOTYTRAP_CAPTURE_LIGHT");
+        if (gpu_markers::dump_inputs && !(light && *light == '1')) {
             gpu_markers::dump_folder = "dispatch-capture";
             gpu_markers::dump_inputs(data, d.pipeline);
         }
