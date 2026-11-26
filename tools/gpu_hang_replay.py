@@ -29,6 +29,9 @@ ap.add_argument("--max-steps", type=int, default=50_000_000, help="per wave (def
 ap.add_argument("--trace", default="", help="comma-separated ids for the interpreter to trace")
 ap.add_argument("--values", default="", help="comma-separated result ids whose first values to print (lowest lane)")
 ap.add_argument("--count", type=int, default=6, help="how many values of each traced id to print (default 6)")
+ap.add_argument("--serve", action="store_true",
+                help="a live capture (BOOTYTRAP_CAPTURE_SERVE=1): ask the waiting game for the missing pages, replay again")
+ap.add_argument("--release", action="store_true", help="with --serve: end the waiting game once nothing is missing")
 args = ap.parse_args()
 wave2.TRACE.update(x for x in args.trace.split(",") if x)
 wave2.VALUES.update((x, 0) for x in args.values.split(",") if x)
@@ -165,3 +168,34 @@ for kind, rid, addr, lane in wave2.UNKNOWN:
 print(len(wave2.UNKNOWN), "accesses outside the dumped ranges; by (kind, id, console VA page):")
 for k, n in seen.most_common(20):
     print(" ", k[0], k[1], hex(k[2]), n)
+pages = Counter()
+for (kind, rid, page), n in seen.items():
+    pages[(kind, page)] += n
+print(len(pages), "pages outside the dumped ranges; by (kind, console VA page):")
+for (kind, page), n in pages.most_common(40):
+    print(" ", kind, hex(page), n)
+
+# A live capture: the missing pages are asked of the game that captured the dispatch, and the replay runs again with
+# them (up to 8 rounds). An empty need.txt (--release) lets that game end.
+if args.serve:
+    import os
+    import time
+    need = f"{dump}/need.txt"
+    missing = sorted({page for (_, page) in pages})
+    round_ = int(os.environ.get("GPU_HANG_REPLAY_ROUND", "1"))
+    if not missing or round_ >= 8:
+        if args.release:
+            open(need, "w").close()
+        print("nothing missing" if not missing else "8 rounds: stopping", flush=True)
+    else:
+        with open(need, "w") as f:
+            f.write("".join(f"{page:x}\n" for page in missing))
+        print(f"round {round_}: asked for {len(missing)} page(s)", flush=True)
+        for _ in range(3000):
+            if not os.path.exists(need):
+                break
+            time.sleep(0.2)
+        else:
+            sys.exit("the captured game did not answer in 10 minutes")
+        os.environ["GPU_HANG_REPLAY_ROUND"] = str(round_ + 1)
+        os.execv(sys.executable, [sys.executable, "-I"] + sys.argv)

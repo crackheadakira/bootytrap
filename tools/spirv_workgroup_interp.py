@@ -965,6 +965,9 @@ class _Wave:
                 neg = (math.copysign(1.0, x) * math.copysign(1.0, y)) < 0
                 return F(0xFF800000 if neg else 0x7F800000)
             return _f32_pack(x / y)
+        if op in ("OpIsNan", "OpIsInf"):
+            x = _f32_unpack(self.val(lane, a[1]))
+            return math.isnan(x) if op == "OpIsNan" else math.isinf(x)
         if op in ("OpFOrdEqual", "OpFOrdNotEqual", "OpFOrdLessThan", "OpFOrdGreaterThan",
                   "OpFOrdLessThanEqual", "OpFOrdGreaterThanEqual",
                   "OpFUnordEqual", "OpFUnordNotEqual", "OpFUnordLessThan", "OpFUnordGreaterThan",
@@ -995,6 +998,8 @@ class _Wave:
                 bw = m.bits(m.id_type.get(a[1], a[0])) if m.types.get(m.id_type.get(a[1]), ("",))[0] == "int" else 32
                 v = _signed(v, bw)
             return _f32_pack(float(v))
+        if op == "OpExtInst" and not self._int_ext(a) and m.types.get(a[0], ("",))[0] == "float":
+            return self.float_ext(lane, a)
         if op.startswith("OpF") or op == "OpExtInst" and not self._int_ext(a):
             raise UnsupportedConstruct(f"{op}: float arithmetic is not modelled here")
         if op == "OpExtInst":
@@ -1072,6 +1077,62 @@ class _Wave:
             p = (x * y) & 0xFFFFFFFFFFFFFFFF
             return (p & MASK, p >> 32)
         raise UnsupportedConstruct(op)
+
+    # GLSL.std.450 on scalar f32. Ceil, Trunc, RoundEven, FAbs, NMin/NMax and FClamp are exact; Fma is computed in double
+    # and rounded once to f32 (the product of two f32 is exact in a double). Sqrt, InverseSqrt, Log2, Exp2, Sin and Cos
+    # are the precise values, where the GPU's are approximations: close enough to follow a replay's control flow, which
+    # a value on a rounding edge could still turn.
+    def float_ext(self, lane, a):
+        if a[1] not in ("%glsl", "%1"):
+            raise UnsupportedConstruct(f"extended instruction set {a[1]}")
+        name = a[2]
+        x = [_f32_unpack(self.val(lane, v)) for v in a[3:]]
+        nan = float("nan")
+
+        def n_min(p, q):
+            return q if math.isnan(p) else p if math.isnan(q) else min(p, q)
+
+        def n_max(p, q):
+            return q if math.isnan(p) else p if math.isnan(q) else max(p, q)
+
+        def guarded(f, v):
+            try:
+                return f(v)
+            except (ValueError, OverflowError):
+                return nan
+        if name == "Fma":
+            r = x[0] * x[1] + x[2]
+        elif name in ("NMin", "FMin"):
+            r = n_min(x[0], x[1])
+        elif name in ("NMax", "FMax"):
+            r = n_max(x[0], x[1])
+        elif name in ("FClamp", "NClamp"):
+            r = n_min(n_max(x[0], x[1]), x[2])
+        elif name == "FAbs":
+            return F(_f32_pack(x[0]).bits & 0x7FFFFFFF)
+        elif name == "Ceil":
+            r = float(math.ceil(x[0])) if math.isfinite(x[0]) else x[0]
+        elif name == "Floor":
+            r = float(math.floor(x[0])) if math.isfinite(x[0]) else x[0]
+        elif name == "Trunc":
+            r = float(math.trunc(x[0])) if math.isfinite(x[0]) else x[0]
+        elif name == "RoundEven":
+            r = float(round(x[0])) if math.isfinite(x[0]) else x[0]
+        elif name == "Sqrt":
+            r = guarded(math.sqrt, x[0]) if x[0] >= 0 or math.isnan(x[0]) else nan
+        elif name == "InverseSqrt":
+            r = (math.inf if x[0] == 0 else 1.0 / math.sqrt(x[0])) if x[0] >= 0 else nan
+        elif name == "Log2":
+            r = (-math.inf if x[0] == 0 else guarded(math.log2, x[0])) if x[0] >= 0 else nan
+        elif name == "Exp2":
+            r = guarded(lambda v: 2.0 ** v, x[0])
+        elif name == "Sin":
+            r = guarded(math.sin, x[0])
+        elif name == "Cos":
+            r = guarded(math.cos, x[0])
+        else:
+            raise UnsupportedConstruct(f"GLSL.std.450 {name} on a float")
+        return _f32_pack(r)
 
     @staticmethod
     def _int_ext(a):
