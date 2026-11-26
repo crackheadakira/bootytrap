@@ -1353,6 +1353,57 @@ public:
         pipelines_.erase(id);
         graphics_pipelines_.erase(id);
     }
+
+    // The compute pipelines `lists` dispatch that are not compiled yet, compiled before a queue takes its lock, all at
+    // once: a replay that met them compiled each in turn on the submitting thread with the queue's state lock held, and
+    // the label poller, which takes every queue's lock, waited behind it (h28: 18 s of compiles at ~3.8 s each, the run
+    // ended on the freeze watch). A pipeline a worker is already compiling is waited for. BOOTYTRAP_PRECOMPILE=0: off.
+    void compile_pipelines_for(std::span<const CommandList* const> lists) {
+        static const bool on = [] {
+            const char* v = std::getenv("BOOTYTRAP_PRECOMPILE");
+            return !(v && *v == '0');
+        }();
+        if (!on) return;
+        std::vector<std::uintptr_t> ids;
+        for (const CommandList* list : lists)
+            for (const auto& command : list->commands()) {
+                std::uintptr_t id = 0;
+                if (const auto* d = std::get_if<Dispatch>(&command)) id = d->pipeline;
+                else if (const auto* e = std::get_if<ExecuteIndirect>(&command); e && e->kind == IndirectKind::dispatch)
+                    id = e->pipeline;
+                if (id && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+            }
+        if (ids.empty()) return;
+        std::vector<std::shared_ptr<DeferredCompile>> missing;
+        {
+            std::shared_lock lock(resource_mutex_);
+            for (const std::uintptr_t id : ids) {
+                const auto it = pipelines_.find(id);
+                if (it == pipelines_.end() || !it->second.deferred) continue;
+                std::lock_guard d(it->second.deferred->mutex);
+                if (!it->second.deferred->done) missing.push_back(it->second.deferred);
+            }
+        }
+        if (missing.empty()) return;
+        const auto start = std::chrono::steady_clock::now();
+        // Each on a thread of its own but the last, which this thread runs; run_if_unclaimed lets a compile-pool
+        // worker that took one first keep it. At most 4 at a time (half the hardware threads on smaller CPUs): RADV takes
+        // gigabytes over the largest translated modules (CompileBudget), and runs turn that budget off.
+        const std::size_t width = std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 1, 4);
+        for (std::size_t first = 0; first < missing.size(); first += width) {
+            const std::size_t end = std::min(missing.size(), first + width);
+            std::vector<std::thread> helpers;
+            for (std::size_t i = first; i + 1 < end; ++i)
+                helpers.emplace_back([d = missing[i]] { d->run_if_unclaimed(); });
+            missing[end - 1]->run_if_unclaimed();
+            for (std::thread& t : helpers) t.join();
+        }
+        for (const auto& d : missing) d->wait();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        static std::atomic<int> logged{0};
+        if (ms > 100 && logged.fetch_add(1, std::memory_order_relaxed) < 64)
+            BT_INFO("d3d12", "compiled %zu compute pipelines ahead of a submission in %.0f ms\n", missing.size(), ms);
+    }
     void add_graphics_pipeline(std::uintptr_t id, const GraphicsPipeline& pipeline) {
         std::unique_lock lock(resource_mutex_);
         graphics_pipelines_[id] = pipeline;
@@ -2079,6 +2130,7 @@ public:
     using PinFn = std::function<std::shared_ptr<void>()>;
 
     ReplayResult execute(std::span<const CommandList* const> lists, const PinFn& pin = {}) {
+        context_.compile_pipelines_for(lists);  // outside state_mutex_: compiles here hold no other queue
         ReplayResult result = ReplayResult::success;
         bool held = false;
         std::vector<std::shared_ptr<void>> retired;  // destroyed after state_mutex_ is released
