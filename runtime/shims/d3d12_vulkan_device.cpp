@@ -13468,6 +13468,15 @@ bool write_texture_regions(ID3D12Resource* resource, const TextureWrite* writes,
     return r && SUCCEEDED(r->write_regions(writes, count));
 }
 
+void title_tile_pool_stats(std::uint64_t& allocated, std::uint64_t& free_tiles) {
+    allocated = free_tiles = 0;
+    DeviceState* state = g_arena_state;
+    if (!state) return;
+    std::lock_guard lock(state->staging_mutex);
+    allocated = state->tile_pool.blocks.size() * DeviceState::TilePool::kBlock;
+    free_tiles = state->tile_pool.free.size();
+}
+
 bool title_tiles(ID3D12Resource* resource, const std::uint32_t* map, std::size_t map_count, const std::uint32_t* unmap,
                  std::size_t unmap_count) {
     DeviceState* state = g_arena_state;

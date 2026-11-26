@@ -5227,6 +5227,8 @@ void upload_title_texture(const TitleTexture& t) {
 }
 
 // Called before every ExecuteCommandLists: textures whose bytes the title wrote are filled again.
+void report_texture_breakdown();  // DEBUG: below, with the sparse refusal counts
+
 void refresh_title_textures() {
     // Outside the registry lock: a worker's last Release of a texture destroys it, and its watch takes the lock.
     TitleFillPool::get().drain();
@@ -5287,6 +5289,7 @@ void refresh_title_textures() {
                     streamed, g_title_textures.size() - streamed, view_vas.size(), view_mip_above0,
                     (unsigned long long)(view_bytes >> 20), (unsigned long long)(view_used >> 20),
                     g_retired_textures.size());
+            report_texture_breakdown();
         }
     }
     std::vector<const TitleTexture*> unmapped;
@@ -5399,6 +5402,61 @@ void refresh_title_textures() {
 // A title texture as a sparse image (docs/sparse_gpu_va.md section 6): a 2D single-slice texture in a 64 KiB console
 // layout whose pages are not mapped on the CPU (slot 31's view holds them) is made a reserved resource, whose tiles
 // sync_sparse_texture binds page by page. E_NOTIMPL when it does not qualify; BOOTYTRAP_SPARSE_TEXTURES=0 turns it off.
+// DEBUG: why title textures were not made sparse, as counts and console bytes (the texture breakdown report)
+enum SparseRefusal { kRefuseOff, kRefuseSwizzle, kRefuseShape, kRefuseGpuWritten, kRefuseCpuMapped, kRefuseCreate,
+                     kRefuseCount };
+const char* const kRefusalNames[kRefuseCount] = {"off", "not 64 KiB", "array/3D/MSAA", "GPU-written", "CPU-mapped",
+                                                 "create failed"};
+std::atomic<std::uint64_t> g_refusals[kRefuseCount], g_refusal_bytes[kRefuseCount];
+void note_refusal(SparseRefusal why, const D3D12_RESOURCE_DESC& title_desc, std::uint32_t swizzle) {
+    ++g_refusals[why];
+    D3D12_RESOURCE_DESC desc = title_desc;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    if (swizzle) g_refusal_bytes[why] += rt::xg::tiled_size(desc, swizzle);
+}
+
+// DEBUG (every 5 s with the live textures report, the caller holding g_title_textures_mutex): title texture memory by
+// origin (slot 133 streamed, slot 70 views), console tiling (64 KiB: modes 9/10; 4 KiB; linear) and dense or sparse,
+// as console bytes and, for streamed ones, the bytes of their pages slot 31 maps now; the sparse tile pool; why
+// textures were not made sparse. What 5b's budget (docs/sparse_gpu_va.md) needs: where the texture VRAM goes.
+void report_texture_breakdown() {
+    struct Sum {
+        std::uint64_t count = 0, bytes = 0, mapped = 0;
+    };
+    std::map<std::string, Sum> sums;
+    for (const TitleTexture& t : g_title_textures) {
+        const std::uint32_t sw = t.swizzle;
+        const char* tiling = sw == 9 || sw == 10 ? "64K" : sw == 0 ? "linear" : sw <= 8 ? "4K" : "other";
+        char key[64];
+        std::snprintf(key, sizeof key, "%u/%s/%s/sw%u", t.origin, tiling, t.sparse ? "sparse" : "dense", sw);
+        Sum& sum = sums[key];
+        ++sum.count;
+        sum.bytes += t.size;
+        for (const GpuBacking& page : t.gpu_pages) sum.mapped += page.first ? 0x10000 : 0;
+    }
+    std::string text;
+    for (const auto& [key, sum] : sums) {
+        char one[128];
+        std::snprintf(one, sizeof one, " %s: %llu, %llu MiB (%llu MiB mapped);", key.c_str(),
+                      (unsigned long long)sum.count, (unsigned long long)(sum.bytes >> 20),
+                      (unsigned long long)(sum.mapped >> 20));
+        text += one;
+    }
+    std::uint64_t pool = 0, free_tiles = 0;
+    rt::d3d12::title_tile_pool_stats(pool, free_tiles);
+    std::string refusals;
+    for (int i = 0; i < kRefuseCount; ++i) {
+        if (!g_refusals[i]) continue;
+        char one[96];
+        std::snprintf(one, sizeof one, " %s %llu (%llu MiB);", kRefusalNames[i], (unsigned long long)g_refusals[i].load(),
+                      (unsigned long long)(g_refusal_bytes[i].load() >> 20));
+        refusals += one;
+    }
+    BT_INFO("texture breakdown", "origin/tiling/kind/swizzle: count, console MiB (mapped):%s | tile pool %llu MiB, %llu "
+            "MiB free | not sparse (since start):%s\n", text.c_str(), (unsigned long long)(pool >> 20),
+            (unsigned long long)((free_tiles * 0x10000) >> 20), refusals.c_str());
+}
+
 HRESULT create_sparse_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DESC& title_desc, std::uint64_t va,
                                     REFIID riid, void** out) {
     static const bool enabled = [] {
@@ -5408,18 +5466,25 @@ HRESULT create_sparse_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DES
     constexpr std::uint32_t kGpuWritten = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const std::uint32_t swizzle = title_swizzle(title_desc);
-    if (!enabled || !real || (swizzle != 9 && swizzle != 10) ||
-        title_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || title_desc.DepthOrArraySize != 1 ||
-        title_desc.SampleDesc.Count > 1 || (static_cast<std::uint32_t>(title_desc.Flags) & kGpuWritten))
+    const auto refuse = [&](SparseRefusal why) {
+        note_refusal(why, title_desc, swizzle);
         return E_NOTIMPL;
+    };
+    if (!enabled || !real) return refuse(kRefuseOff);
+    if (swizzle != 9 && swizzle != 10) return refuse(kRefuseSwizzle);
+    if (title_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || title_desc.DepthOrArraySize != 1 ||
+        title_desc.SampleDesc.Count > 1)
+        return refuse(kRefuseShape);
+    if (static_cast<std::uint32_t>(title_desc.Flags) & kGpuWritten) return refuse(kRefuseGpuWritten);
     D3D12_RESOURCE_DESC desc = title_desc;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     const std::uint64_t size = rt::xg::tiled_size(desc, swizzle);
-    if (!size || title_range_mapped(va, size)) return E_NOTIMPL;
+    if (!size || title_range_mapped(va, size)) return refuse(kRefuseCpuMapped);
     desc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
     desc.Alignment = 0;
     desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     const HRESULT hr = real->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, riid, out);
+    if (FAILED(hr)) note_refusal(kRefuseCreate, title_desc, swizzle);
     // Its console address, as slot 133's handler records it for the committed textures it makes.
     if (SUCCEEDED(hr) && out && *out) d3d12::set_resource_title_va(static_cast<ID3D12Resource*>(*out), va);
     return hr;
