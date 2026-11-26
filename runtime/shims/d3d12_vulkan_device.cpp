@@ -758,12 +758,29 @@ ModuleFacts module_facts(const bootytrap::ShaderLibrary& library, const bootytra
         std::lock_guard lock(g_module_facts_mutex);
         if (const auto it = g_module_facts.find(&entry); it != g_module_facts.end()) return it->second;
     }
+    // Kept across runs by the library (module_bits), so a boot reads no module only to check it.
+    enum : std::uint32_t { kKnown = 1u << 8, kLoaded = 1u << 9, kValid = 1u << 10, kFully = 1u << 11,
+                           kPostDepth = 1u << 12, kWritable = 1u << 13 };
     ModuleFacts facts;
-    const auto words = library.spirv_shared(entry);
-    if (!words->empty()) {
-        facts.loaded = true;
-        facts.inner = bootytrap::conservative_raster::inner_coverage_requirements(*words);
-        facts.writable_storage = bootytrap::spirv_declares_writable_storage(*words);
+    if (const auto bits = library.module_bits(entry); bits && (*bits & kKnown)) {
+        facts.loaded = *bits & kLoaded;
+        facts.inner.valid = *bits & kValid;
+        facts.inner.fully_covered = *bits & kFully;
+        facts.inner.post_depth = *bits & kPostDepth;
+        facts.writable_storage = *bits & kWritable;
+    } else {
+        const auto words = library.spirv_shared(entry);
+        if (!words->empty()) {
+            facts.loaded = true;
+            facts.inner = bootytrap::conservative_raster::inner_coverage_requirements(*words);
+            facts.writable_storage = bootytrap::spirv_declares_writable_storage(*words);
+        }
+        // A module that did not load is asked again next run (it may be translated by then).
+        if (facts.loaded)
+            library.add_module_bits(entry, kKnown | kLoaded | (facts.inner.valid ? kValid : 0) |
+                                               (facts.inner.fully_covered ? kFully : 0) |
+                                               (facts.inner.post_depth ? kPostDepth : 0) |
+                                               (facts.writable_storage ? kWritable : 0));
     }
     std::lock_guard lock(g_module_facts_mutex);
     g_module_facts.emplace(&entry, facts);
