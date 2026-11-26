@@ -68,6 +68,9 @@ pub struct Lower<'a> {
     pub(super) fmt_load_fn: Option<Id>,
     pub(super) fmt_encode_fn: Option<Id>,
 
+    /// Values written inside a whole-wave section and read outside it
+    pub(super) section_out: HashSet<Value>,
+
     /// Descriptor lookups made in this block, by their key words
     pub(super) desc_cache: HashMap<[Id; 8], Id>,
 
@@ -178,6 +181,7 @@ pub fn compute_module(
         fmt_desc: None,
         fmt_load_fn: None,
         fmt_encode_fn: None,
+        section_out: super::wave::section_out(p, st),
         desc_cache: HashMap::new(),
         fmt_cache: HashMap::new(),
         scopes: Vec::new(),
@@ -761,10 +765,20 @@ impl Lower<'_> {
     fn block_body(&mut self, b: usize) {
         self.block_entry_atoms(b);
         let p = self.p;
-        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+        let insts = &p.blocks[b].insts;
+        let sections = victory_shader::emit::wave::sections(p, b);
+        let mut i = 0;
+        while i < insts.len() {
+            let inst = &insts[i];
             let guard = self.st.guards[b][i];
             super::insn::lower(self, b, i, inst, guard);
             self.after(inst);
+            if let Some(sec) = sections.get(&i) {
+                super::wave::section(self, &insts[i + 1..sec.end], sec);
+                i = sec.end;
+                continue;
+            }
+            i += 1;
         }
         self.mask_phi_edges(b);
     }

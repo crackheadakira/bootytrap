@@ -12,3 +12,5 @@ Kept as close to upstream as we can, so later upstream revisions can be merged i
   `63bcca4`), the workspace lints copied in.
 - `src/emit/lower.rs`: three tests' DXIL validation (the Windows-only `emit::validator`) marked `#[cfg(windows)]`, so
   the crate's tests build on Linux.
+- `src/emit/wave.rs` and its module: `sections`, `Section`, `Shape`, `Op` and `Sym` public (they were
+  `pub(crate)`), for rdna2spirv's lowering of whole-wave sections.

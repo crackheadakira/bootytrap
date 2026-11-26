@@ -5,6 +5,7 @@ mod format_tables;
 mod image;
 mod insn;
 mod valu16;
+mod wave;
 
 use crate::cfg_structure::Item;
 use crate::spirv::builder::{Id, Module};
