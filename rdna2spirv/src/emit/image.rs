@@ -368,6 +368,15 @@ impl Lower<'_> {
 
     // Whether T# word 1's FORMAT is a UINT or a SINT one
     fn format_class(&mut self, word1: Id) -> (Id, Id) {
+        if let Some(&c) = self.fmt_cache.get(&word1) {
+            return c;
+        }
+        let c = self.format_class_test(word1);
+        self.fmt_cache.insert(word1, c);
+        c
+    }
+
+    fn format_class_test(&mut self, word1: Id) -> (Id, Id) {
         let (k20, k9) = (self.u(20), self.u(9));
         let fmt = self.uop(Op::BitFieldUExtract, &[word1, k20, k9]);
         let k5 = self.u(5);
@@ -445,26 +454,27 @@ impl Lower<'_> {
             .emit(Op::SelectionMerge, &[e2, SelectionControl::None.word()]);
         self.m.emit(Op::BranchConditional, &[use_s, s_lbl, rest]);
         self.m.emit(Op::Label, &[s_lbl]);
-        self.new_block();
+        self.scope_enter();
         arm(self, 2);
         self.m.emit(Op::Branch, &[e2]);
         self.m.emit(Op::Label, &[rest]);
-        self.new_block();
+        self.scope_arm();
         self.m
             .emit(Op::SelectionMerge, &[e3, SelectionControl::None.word()]);
         self.m.emit(Op::BranchConditional, &[use_u, u_lbl, f_lbl]);
         self.m.emit(Op::Label, &[u_lbl]);
-        self.new_block();
+        self.scope_enter();
         arm(self, 1);
         self.m.emit(Op::Branch, &[e3]);
         self.m.emit(Op::Label, &[f_lbl]);
-        self.new_block();
+        self.scope_arm();
         arm(self, 0);
         self.m.emit(Op::Branch, &[e3]);
         self.m.emit(Op::Label, &[e3]);
+        self.scope_exit();
         self.m.emit(Op::Branch, &[e2]);
         self.m.emit(Op::Label, &[e2]);
-        self.new_block();
+        self.scope_exit();
         Ok(())
     }
 
@@ -587,20 +597,26 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
     l.m.emit(Op::SelectionMerge, &[e2, SelectionControl::None.word()]);
     l.m.emit(Op::BranchConditional, &[is_s, s_lbl, rest]);
     l.m.emit(Op::Label, &[s_lbl]);
+    l.scope_enter();
     write(l, 2, v4s);
     l.m.emit(Op::Branch, &[e2]);
     l.m.emit(Op::Label, &[rest]);
+    l.scope_arm();
     l.m.emit(Op::SelectionMerge, &[e3, SelectionControl::None.word()]);
     l.m.emit(Op::BranchConditional, &[is_u, u_lbl, f_lbl]);
     l.m.emit(Op::Label, &[u_lbl]);
+    l.scope_enter();
     write(l, 1, v4u);
     l.m.emit(Op::Branch, &[e3]);
     l.m.emit(Op::Label, &[f_lbl]);
+    l.scope_arm();
     write(l, 0, v4f);
     l.m.emit(Op::Branch, &[e3]);
     l.m.emit(Op::Label, &[e3]);
+    l.scope_exit();
     l.m.emit(Op::Branch, &[e2]);
     l.m.emit(Op::Label, &[e2]);
+    l.scope_exit();
     l.end_if(merge);
     Ok(())
 }

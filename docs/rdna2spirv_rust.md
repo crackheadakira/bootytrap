@@ -67,6 +67,24 @@ The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of 
   - Consequence for M2: values that cross blocks live in scalar Function variables, one per register dword, not in
     phis. The no-predication measurement on `f01d477f` (2.9-4.1 s) was made with exactly that form. Natural
     structuring for more programs, and phis where it applies, are later optimisations, judged by compile time.
+- M2 so far: SALU/VALU (f32, int, f16, SDWA, class, cube), SMEM, raw buffers, spills, typed images and the T#/S#
+  lookup. 371 FSPX programs translate, all `spirv-val` clean, all 371 compute pipelines build on RADV.
+- Early compile check on those 371 (RX 6750 XT, RADV Mesa 26.2.7, shader cache off, each pipeline alone):
+  - compile time 6.0 s against 6.4 s for the Python output, median ratio 1.00. These are the simplest programs,
+    where the Python predicates little; the gain is expected on the large ones, not measurable until they translate.
+  - ISA: instructions -5%, VGPRs -8%, VALU -18%, SMEM -10%, branches -11%.
+  - ACO's "Latency" and "Inverse Throughput" come out 1.5x higher. That is the estimate's weighting, not slower
+    code: `aco_statistics.cpp` scales a block by 0.5 per enclosing uniform if and 0.75 per divergent if, and the
+    Python wraps its code in uniform "any lane" ifs nested up to 18 deep. The final assembly of the worst case has
+    the same loads, waits and EXEC writes. Not comparable between the two translators.
+- Two fixes from it:
+  - Values known before a selection opened inside one instruction (format branches, bounds checks, guards) stay
+    cached after it. Each image op had repeated the descriptor probe: 512 calls in one program, the Python 2.
+  - Every SGPR and SCC read is a `OpGroupNonUniformBroadcastFirst`. After a per-lane join the compiler can't prove
+    a scalar uniform and turned scalar work (the descriptor probe loop) into vector work. It is exact under
+    VIctory's join rule: every lane reading an SGPR after a join sees the console's value.
+- Open: VIctory's DXIL emitter checks that rule per join (`dead_on_edge`, "a join of mismatched values") and refuses
+  programs that break it. We don't run that check yet, so such a program is mistranslated rather than refused.
 
 ## The parity port (superseded 2026-11-26)
 

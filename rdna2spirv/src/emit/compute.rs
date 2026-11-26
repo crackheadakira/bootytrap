@@ -66,6 +66,12 @@ pub struct Lower<'a> {
 
     /// Descriptor lookups made in this block, by their key words
     pub(super) desc_cache: HashMap<[Id; 8], Id>,
+
+    /// FORMAT class tests (uint, sint) by T# word 1
+    pub(super) fmt_cache: HashMap<Id, (Id, Id)>,
+
+    /// Selections opened inside one instruction: what was known before, and what the arms wrote
+    scopes: Vec<Selection>,
     pub unsupported: BTreeSet<String>,
 }
 
@@ -165,6 +171,8 @@ pub fn compute_module(
         desc_map: None,
         desc_fn: None,
         desc_cache: HashMap::new(),
+        fmt_cache: HashMap::new(),
+        scopes: Vec::new(),
         unsupported: BTreeSet::new(),
     };
     let main = l.m.id();
@@ -235,6 +243,22 @@ fn push_block(m: &mut Module, t: &Types) -> Id {
     m.global_variable(ptr, StorageClass::PushConstant)
 }
 
+#[derive(Clone)]
+struct Known {
+    cache: HashMap<Reg, Id>,
+    atom_cache: HashMap<Atom, Id>,
+    bool_cache: HashMap<Bool, Id>,
+    lane: Option<Id>,
+    desc_cache: HashMap<[Id; 8], Id>,
+    fmt_cache: HashMap<Id, (Id, Id)>,
+}
+
+struct Selection {
+    before: Known,
+    regs: HashSet<Reg>,
+    atoms: bool,
+}
+
 impl Lower<'_> {
     pub fn new_block(&mut self) {
         self.cache.clear();
@@ -242,6 +266,60 @@ impl Lower<'_> {
         self.bool_cache.clear();
         self.lane = None;
         self.desc_cache.clear();
+        self.fmt_cache.clear();
+    }
+
+    fn known(&self) -> Known {
+        Known {
+            cache: self.cache.clone(),
+            atom_cache: self.atom_cache.clone(),
+            bool_cache: self.bool_cache.clone(),
+            lane: self.lane,
+            desc_cache: self.desc_cache.clone(),
+            fmt_cache: self.fmt_cache.clone(),
+        }
+    }
+
+    fn restore(&mut self, k: Known) {
+        self.cache = k.cache;
+        self.atom_cache = k.atom_cache;
+        self.bool_cache = k.bool_cache;
+        self.lane = k.lane;
+        self.desc_cache = k.desc_cache;
+        self.fmt_cache = k.fmt_cache;
+    }
+
+    /// A selection inside an instruction: everything known before it stays valid in its arms and after its merge
+    /// (it dominates both), except the registers and atoms an arm writes
+    pub fn scope_enter(&mut self) {
+        let before = self.known();
+        self.scopes.push(Selection {
+            before,
+            regs: HashSet::new(),
+            atoms: false,
+        });
+    }
+
+    /// The start of the next arm: what an earlier arm computed does not dominate it
+    pub fn scope_arm(&mut self) {
+        let before = self.scopes.last().expect("in a scope").before.clone();
+        self.restore(before);
+    }
+
+    pub fn scope_exit(&mut self) {
+        let sc = self.scopes.pop().expect("in a scope");
+        self.restore(sc.before);
+        for r in &sc.regs {
+            self.cache.remove(r);
+        }
+        if sc.atoms {
+            self.atom_cache.clear();
+            self.bool_cache.clear();
+        }
+        if let Some(outer) = self.scopes.last_mut() {
+            outer.regs.extend(sc.regs);
+            outer.atoms |= sc.atoms;
+        }
     }
 
     pub fn need(&mut self, cap: Capability) {
@@ -337,7 +415,15 @@ impl Lower<'_> {
         } else {
             self.t.uint
         };
-        let x = self.m.value(Op::Load, ty, &[var]);
+        let mut x = self.m.value(Op::Load, ty, &[var]);
+        // A scalar register the same in every lane that reads it (VIctory's join rules): the compiler is told so,
+        // or a per-lane join makes it treat everything computed from it as vector work
+        if matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c < 128) {
+            let scope = self.u(Scope::Subgroup.word());
+            x = self
+                .m
+                .value(Op::GroupNonUniformBroadcastFirst, ty, &[scope, x]);
+        }
         self.cache.insert(r, x);
         x
     }
@@ -346,6 +432,9 @@ impl Lower<'_> {
         let var = self.reg_var(r);
         self.m.emit(Op::Store, &[var, x]);
         self.cache.insert(r, x);
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.regs.insert(r);
+        }
     }
 
     // A value a Bool refers to, kept in a variable of its own: the register may be overwritten before the use
@@ -353,6 +442,9 @@ impl Lower<'_> {
         let var = self.atom_var(a);
         self.m.emit(Op::Store, &[var, x]);
         self.atom_cache.insert(a, x);
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.atoms = true;
+        }
     }
 
     fn atom_var(&mut self, a: Atom) -> Id {
@@ -860,15 +952,14 @@ impl Lower<'_> {
             .emit(Op::SelectionMerge, &[merge, SelectionControl::None.word()]);
         self.m.emit(Op::BranchConditional, &[c, then, merge]);
         self.m.emit(Op::Label, &[then]);
-        // Loads made inside may not dominate what follows
-        self.new_block();
+        self.scope_enter();
         merge
     }
 
     pub fn end_if(&mut self, merge: Id) {
         self.m.emit(Op::Branch, &[merge]);
         self.m.emit(Op::Label, &[merge]);
-        self.new_block();
+        self.scope_exit();
     }
 }
 
