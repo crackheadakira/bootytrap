@@ -52,6 +52,22 @@ compiles vary by about 25%); then game runs.
 
 The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of the runtime contract.
 
+**Progress.**
+- M0 (`89b183cc3`): `rdna2spirv2 <listings>` builds and structures every program through the vendored crate, with
+  code read from the FSSM/FSPX blob at the listing header's range (listings drop undecodable words). FSPX: 2,704 of
+  2,713, the 8 the Python refuses too plus 1 decode refusal. GPU test listings: 266 of 268 (2 VOP3 `v_interp`).
+- M1: `--cf <dir>` writes control-flow-only modules, and every one passes `spirv-val` (FSPX 2,704, tests 266).
+  - Dead per-lane edges are pruned first, as VIctory's DXIL emitter does (`reach` and `Bools::meet`): the then
+    part's skip of its else is no edge.
+  - Then each program is structured one of two ways. Natural SPIR-V constructs (`src/structurize.rs`) are used where
+    they express it (807 FSPX programs, 256 tests). The rest use the block-number form (`src/cfg_structure.rs`, the
+    Python's scheme; 1,897 FSPX programs).
+  - What the natural form cannot take is mostly the compiler's short-circuit conditions: one block reached from
+    branches at different depths (`if (!a || !b) X`).
+  - Consequence for M2: values that cross blocks live in scalar Function variables, one per register dword, not in
+    phis. The no-predication measurement on `f01d477f` (2.9-4.1 s) was made with exactly that form. Natural
+    structuring for more programs, and phis where it applies, are later optimisations, judged by compile time.
+
 ## The parity port (superseded 2026-11-26)
 
 Status: in progress. Ported and identical to the Python (2026-11-24/25):
