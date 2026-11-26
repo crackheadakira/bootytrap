@@ -167,6 +167,9 @@ struct VulkanDeviceInfo {
     // (VK_EXT_map_memory_placed, exposed by patches/wine): the sparse GPU window, docs/sparse_gpu_va.md.
     bool capture_replay = false;
     bool map_memory_placed = false;
+    // VK_KHR_external_memory_win32: exportable memory, which patches/wine/0002 maps at several CPU addresses (the
+    // title memory slabs, title_memory.h)
+    bool external_memory_win32 = false;
     // Optional VK_KHR_acceleration_structure + VK_KHR_deferred_host_operations + VK_KHR_ray_query are enabled:
     // GetRaytracingAccelerationStructurePrebuildInfo and BuildRaytracingAccelerationStructure (BLAS + TLAS) work.
     bool ray_tracing = false;
@@ -211,6 +214,17 @@ HRESULT create_vulkan_device(const VulkanDeviceInfo& info, REFIID riid, void** o
 // tests apply them: the game's device (d3d12_xs, BOOTYTRAP_D3D12=vulkan) passes `ignore`, so a variable left set does
 // not serialize the game's queues; it says once that it ignores them.
 enum class QueueTestSettings { apply, ignore };
+// The Vulkan instance, device and queues create_vulkan_device_standalone runs on, made ahead of the D3D12 device: the
+// runtime does it at startup so the title's GPU memory slabs (title_memory.h) have a device before D3D12XboxCreateDevice.
+// The first standalone device adopts it. vulkan_core_info: null until made.
+HRESULT create_vulkan_core(QueueTestSettings queue_test_settings);
+const VulkanDeviceInfo* vulkan_core_info();
+// The title memory slabs on the startup core's device (title_memory.h); null without one, or without
+// VK_KHR_external_memory_win32 and VK_EXT_map_memory_placed.
+}  // namespace rt::d3d12
+namespace bootytrap::title_memory { class Slabs; }
+namespace rt::d3d12 {
+bootytrap::title_memory::Slabs* title_memory_slabs();
 HRESULT create_vulkan_device_standalone(REFIID riid, void** out,
                                         QueueTestSettings queue_test_settings = QueueTestSettings::apply);
 

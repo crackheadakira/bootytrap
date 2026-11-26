@@ -44,3 +44,21 @@ Then copy the Proton release (`cp -a`, not the Steam install itself) and replace
 | `dlls/win32u/x86_64-windows/win32u.dll` | `files/lib/wine/x86_64-windows/win32u.dll` |
 | `dlls/winex11.drv/winex11.so` | `files/lib/wine/x86_64-unix/winex11.so` |
 | `dlls/winex11.drv/x86_64-windows/winex11.drv` | `files/lib/wine/x86_64-windows/winex11.drv` |
+
+## 0002: alias maps of exportable memory
+
+The title memory slabs (docs/sparse_gpu_va.md, "Title memory slabs") need one memory object mapped at several CPU
+addresses, as the console maps one physical page at several. Placed mapping maps a whole memory object once. With this
+patch, win32u's `vkMapMemory2KHR` takes a private structure in its `pNext` chain, `VkBootytrapMemoryAliasInfo`
+(`sType` 0x42545401; address, offset, size): it commits the address for Wine, as the placed path does, and maps that
+range of the memory's dma-buf there with `mmap(MAP_SHARED | MAP_FIXED)`, any number of times. The memory must be
+exportable (`VkExportMemoryAllocateInfo`, KMT handles are enough). The same structure on `vkUnmapMemory2KHR` puts zero
+pages back and decommits the range, which stays reserved.
+
+Checked with a throwaway program on RADV (RX 6750 XT), GTT and host-visible VRAM memory: CPU writes at one alias read
+back at the other, GPU writes through a sparse buffer the memory is bound to show at both, `VirtualQuery` reports the
+range committed read-write, and unmapping one alias leaves the other intact. 52 exportable allocations cost 0.02 ms per
+submit.
+
+Only `win32u` changes: apply 0001 and 0002, `make dlls/win32u/all`, and replace `files/lib/wine/x86_64-unix/win32u.so`
+in the Proton copy (run-game.sh uses `~/Games/leonida-work/proton-11-alias`).
