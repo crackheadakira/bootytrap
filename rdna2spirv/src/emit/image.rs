@@ -615,9 +615,8 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
             atomic(l, inst, &name["image_atomic_".len()..], guard)
         }
         "image_sample" | "image_sample_lz" | "image_sample_l" | "image_sample_b"
-        | "image_sample_c_lz" | "image_sample_c_l" | "image_sample_c" | "image_gather4_lz" => {
-            sample(l, inst, name, guard)
-        }
+        | "image_sample_c_lz" | "image_sample_c_l" | "image_sample_c" | "image_gather4_lz"
+        | "image_gather4_lz_o" => sample(l, inst, name, guard),
         _ => return None,
     };
     Some(r)
@@ -808,9 +807,11 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     let img = decode(inst).map_err(|why| {
         l.unsupported.insert(format!("{}:{why}", inst.name()));
     })?;
+    let offset_form = name.ends_with("_o");
     let kind = name
         .trim_start_matches("image_sample")
-        .trim_start_matches("image_gather4");
+        .trim_start_matches("image_gather4")
+        .trim_end_matches("_o");
     let gather = name.starts_with("image_gather4");
     if img.glc {
         l.unsupported.insert(format!(
@@ -843,7 +844,29 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     } else {
         words.iter().map(|&w| l.tof(w)).collect()
     };
-    // Address order: bias, z-compare, coordinates, LOD
+    // Address order: texel offset (a whole dword, x in [5:0] and y in [13:8], signed), bias, z-compare, coordinates,
+    // LOD
+    let offset = if offset_form {
+        if img.a16 || f.is_empty() {
+            return Err(());
+        }
+        let word = l.tou(f.remove(0));
+        let k6 = l.u(6);
+        let sint = l.sint();
+        let parts: Vec<Id> = [0u32, 8]
+            .iter()
+            .map(|&o| {
+                let ko = l.u(o);
+                let v = l.uop(Op::BitFieldSExtract, &[word, ko, k6]);
+                l.op(Op::Bitcast, sint, &[v])
+            })
+            .collect();
+        let v2 = l.m.vector(sint, 2);
+        l.need(Capability::ImageGatherExtended);
+        Some(l.op(Op::CompositeConstruct, v2, &parts))
+    } else {
+        None
+    };
     let bias = if kind == "_b" {
         Some(f.remove(0))
     } else {
@@ -925,7 +948,14 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         let si = sampled(l, im, class);
         if gather {
             let c = l.u(component);
-            l.op(Op::ImageGather, v4, &[si, uv, c])
+            match offset {
+                Some(o) => l.op(
+                    Op::ImageGather,
+                    v4,
+                    &[si, uv, c, ImageOperands::Offset.word(), o],
+                ),
+                None => l.op(Op::ImageGather, v4, &[si, uv, c]),
+            }
         } else {
             l.op(
                 Op::ImageSampleExplicitLod,

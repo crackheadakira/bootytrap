@@ -235,6 +235,7 @@ spirv_enum! {
         GroupNonUniformArithmetic = 63,
         GroupNonUniformShuffle = 65,
         GroupNonUniformQuad = 68,
+        ImageGatherExtended = 25,
     }
 }
 
