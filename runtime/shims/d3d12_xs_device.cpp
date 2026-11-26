@@ -5455,6 +5455,17 @@ void report_texture_breakdown() {
     BT_INFO("texture breakdown", "origin/tiling/kind/swizzle: count, console MiB (mapped):%s | tile pool %llu MiB, %llu "
             "MiB free | not sparse (since start):%s\n", text.c_str(), (unsigned long long)(pool >> 20),
             (unsigned long long)((free_tiles * 0x10000) >> 20), refusals.c_str());
+    std::uint64_t account_bytes[4], account_count[4];
+    const char* const* names = nullptr;
+    rt::d3d12::texture_accounting(account_bytes, account_count, names);
+    std::string accounts;
+    for (int i = 0; i < 4; ++i) {
+        char one[96];
+        std::snprintf(one, sizeof one, " %s %llu, %llu MiB;", names[i], (unsigned long long)account_count[i],
+                      (unsigned long long)(account_bytes[i] >> 20));
+        accounts += one;
+    }
+    BT_INFO("texture breakdown", "texture memory live, Vulkan sizes:%s\n", accounts.c_str());
 }
 
 HRESULT create_sparse_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DESC& title_desc, std::uint64_t va,

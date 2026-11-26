@@ -404,6 +404,8 @@ void residency_report();
 // unbinds `unmap` tiles, so a WriteToSubresource that follows fills them (docs/sparse_gpu_va.md section 6).
 // DEBUG: the title-texture tile pool: bytes allocated in blocks and tiles free in them (quarantined ones count as used)
 void title_tile_pool_stats(std::uint64_t& allocated, std::uint64_t& free_tiles);
+// DEBUG: live texture memory and counts by how the texture was made (names: what each index is)
+void texture_accounting(std::uint64_t (&bytes)[4], std::uint64_t (&count)[4], const char* const*& names);
 bool title_tiles(ID3D12Resource* resource, const std::uint32_t* map, std::size_t map_count, const std::uint32_t* unmap,
                  std::size_t unmap_count);
 // Whether `resource` is a sparse image of this layer (title_tiles can bind its tiles).
