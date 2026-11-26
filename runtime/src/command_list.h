@@ -383,6 +383,9 @@ struct Dispatch {
     std::uint32_t y;
     std::uint32_t z;
     const void* call_site = nullptr;  // the title's call of the console method that recorded it (recording_call_site)
+    // Thread counts per dimension (0: none): a console dispatch with USE_THREAD_DIMENSIONS whose counts are not whole
+    // groups runs its last groups partial; x, y, z are then the groups that cover them (push-constant dwords 36..38)
+    std::array<std::uint32_t, 3> thread_limit{};
 };
 
 // The title's call site of the console list method being recorded on this thread, set by the Xbox list proxy: a

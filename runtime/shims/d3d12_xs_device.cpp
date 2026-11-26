@@ -2482,11 +2482,52 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     // The compute group (docs/d3d12_command_objects.md, "the compute root-binding group keeps its PC order four slots
     // later"): console 33/35/37/39/41/43/45 are PC 29/31/33/35/37/39/41. Console 80 is a Dispatch with one more word.
     case 14:
-    case 80:
         table_reach(self, self->compute_bound);
         trace_captured_dispatch(self);
         l->Dispatch(UINT(a1), UINT(a2), UINT(a3));
         break;
+    case 80: {
+        // DispatchX(x, y, z, initiator): the last word holds COMPUTE_DISPATCH_INITIATOR bits. USE_THREAD_DIMENSIONS
+        // (bit 5) makes x, y, z thread counts, launched as whole groups without PARTIAL_TG_EN (bit 1):
+        // XboxBvhBuilder's DecompressHeader (0x8020) and Box16/Box32Rehydration (0x20) count threads, and dispatching
+        // them as groups ran 32 or 64 times their threads over the BVH they rewrite in place (h14, h15)
+        table_reach(self, self->compute_bound);
+        trace_captured_dispatch(self);
+        UINT x = UINT(a1), y = UINT(a2), z = UINT(a3);
+        if (a4 & 0x20) {
+            std::array<std::uint32_t, 3> group{};
+            bool partial = false;
+            if (d3d12::pipeline_local_size(self->pipeline, group, &partial) && group[0] && group[1] && group[2]) {
+                // The hardware runs the last group of each dimension partial, with only the threads asked for:
+                // Box16/Box32Rehydration have no guard of their own (h14-h20: extra threads wrote nodes past the BVH)
+                const std::array<std::uint32_t, 3> threads{x, y, z};
+                x = (x + group[0] - 1) / group[0];
+                y = (y + group[1] - 1) / group[1];
+                z = (z + group[2] - 1) / group[2];
+                const bool whole = threads[0] % group[0] == 0 && threads[1] % group[1] == 0 && threads[2] % group[2] == 0;
+                if (!whole && partial && d3d12::dispatch_threads(l, {x, y, z}, threads)) break;
+                if (!whole && !partial) {
+                    static std::atomic<bool> told{false};
+                    if (!told.exchange(true))
+                        BT_WARN("console list", "DispatchX of %u x %u x %u threads for a pipeline translated without "
+                                "--thread-limit: its last groups run whole\n", threads[0], threads[1], threads[2]);
+                }
+            } else {
+                static std::atomic<bool> told{false};
+                if (!told.exchange(true))
+                    BT_WARN("console list", "DispatchX with thread dimensions (0x%llx) for a pipeline without a known "
+                            "group size: dispatched as groups\n", (unsigned long long)a4);
+            }
+        }
+        if (a4 & 0x2) {
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true))
+                BT_WARN("console list", "DispatchX with PARTIAL_TG_EN (0x%llx): the last group runs whole\n",
+                        (unsigned long long)a4);
+        }
+        l->Dispatch(x, y, z);
+        break;
+    }
     case 33:
         if (self->compute_root != reinterpret_cast<ID3D12RootSignature*>(a1))
             self->compute_bound.params = self->compute_bound.set = 0;

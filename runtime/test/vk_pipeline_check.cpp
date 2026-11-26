@@ -505,11 +505,15 @@ constexpr uint32_t required_push_bytes(uint32_t push_constant_bytes, uint32_t pc
     return raw > (std::numeric_limits<uint32_t>::max() - 3u) ? raw : ((raw + 3u) & ~3u);
 }
 
-constexpr uint32_t runtime_compute_push_bytes = 144;  // sizeof(bootytrap::ShaderUserData)
+// The runtime's compute layouts (shared_pipeline_layout): 144 bytes, or 160 for a module translated with
+// --thread-limit (push_constant_bytes 160). The same sizes here, so the pipelines stage warms the cache the runtime hits.
+constexpr uint32_t runtime_compute_push_bytes = 144;  // bootytrap::kUserDataBytes
+constexpr uint32_t runtime_thread_limit_push_bytes = 160;  // bootytrap::kThreadLimitUserDataBytes
 
 bool uses_runtime_compute_layout(const ShaderMeta& meta) {
     return meta.stage == "cs" && meta.no_set0_bindings && !meta.pc_tail_bytes &&
-           required_push_bytes(meta.push_constant_bytes, meta.pc_tail_bytes) == runtime_compute_push_bytes;
+           (required_push_bytes(meta.push_constant_bytes, meta.pc_tail_bytes) == runtime_compute_push_bytes ||
+            required_push_bytes(meta.push_constant_bytes, meta.pc_tail_bytes) == runtime_thread_limit_push_bytes);
 }
 
 static_assert(required_push_bytes(0, 0) == 144);
@@ -1360,19 +1364,24 @@ int main(int argc, char** argv) {
         const uint32_t need_pc = required_push_bytes(meta.push_constant_bytes, meta.pc_tail_bytes);
         return layouts.at({need_pc, meta.pc_tail_bytes != 0});
     };
-    VkPipelineLayout runtime_compute_layout = VK_NULL_HANDLE;
-    if (runtime_compute_push_bytes <= props.limits.maxPushConstantsSize &&
-        std::any_of(work.begin(), work.end(), [](const Item& item) {
-            return uses_runtime_compute_layout(*item.second);
-        })) {
-        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, runtime_compute_push_bytes};
+    std::map<uint32_t, VkPipelineLayout> runtime_compute_layouts;  // by push-constant bytes
+    for (const uint32_t bytes : {runtime_compute_push_bytes, runtime_thread_limit_push_bytes}) {
+        if (bytes > props.limits.maxPushConstantsSize ||
+            !std::any_of(work.begin(), work.end(), [bytes](const Item& item) {
+                return uses_runtime_compute_layout(*item.second) &&
+                       required_push_bytes(item.second->push_constant_bytes, item.second->pc_tail_bytes) == bytes;
+            }))
+            continue;
+        const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, bytes};
         VkPipelineLayoutCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         info.pushConstantRangeCount = 1;
         info.pPushConstantRanges = &push;
-        if (VkResult r = vkCreatePipelineLayout(dev, &info, nullptr, &runtime_compute_layout)) {
-            std::fprintf(stderr, "runtime compute pipeline layout %d\n", r);
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        if (VkResult r = vkCreatePipelineLayout(dev, &info, nullptr, &layout)) {
+            std::fprintf(stderr, "runtime compute pipeline layout (%u bytes) %d\n", bytes, r);
             return 1;
         }
+        runtime_compute_layouts[bytes] = layout;
     }
     VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     std::vector<char> seed;
@@ -1658,7 +1667,8 @@ int main(int argc, char** argv) {
                         const auto request = runtime_compute_subgroup(meta);
                         bootytrap::apply_subgroup_request(request, reqSg, cpi.stage);
                         sg_forced = request.size != 0;
-                        cpi.layout = runtime_compute_layout;
+                        cpi.layout = runtime_compute_layouts.at(
+                            required_push_bytes(meta.push_constant_bytes, meta.pc_tail_bytes));
                     } else {
                         reqSg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
                         reqSg.requiredSubgroupSize = meta.subgroup_size;

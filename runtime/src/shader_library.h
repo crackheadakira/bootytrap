@@ -733,6 +733,9 @@ struct ShaderEntry {
     std::size_t binding_count = 0;  // set-0 bindings the module declares
     std::uint32_t push_constant_bytes = 0;
     std::array<std::uint32_t, 3> local_size{1, 1, 1};
+    // Translated with --thread-limit (index "thread_limit_dwords"): lanes past push-constant dwords 36..38 start
+    // inactive, so a dispatch can run partial groups
+    bool thread_limit = false;
     // Workgroup memory the module declares: its LDS array plus what --wave64-emulate adds (SHADER-309). A compute
     // pipeline needs it at or under the device's maxComputeSharedMemorySize (32768 on some drivers).
     std::uint32_t lds_bytes = 0;
@@ -1141,6 +1144,7 @@ private:
             if (const Json* b = meta.find("bindings"); b && b->kind == Json::Kind::array) e.binding_count = b->array.size();
             e.push_constant_bytes = u32(meta.find("push_constant_bytes"));
             e.lds_bytes = u32(meta.find("lds_bytes"));
+            e.thread_limit = meta.find("thread_limit_dwords") != nullptr;
             if (const Json* l = meta.find("local_size"); l && l->kind == Json::Kind::array)
                 for (std::size_t i = 0; i < l->array.size() && i < 3; ++i) e.local_size[i] = u32(&l->array[i]);
             if (const Json* c = meta.find("uses_code_base"); c && c->kind == Json::Kind::boolean) e.uses_code_base = c->boolean;

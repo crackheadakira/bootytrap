@@ -717,16 +717,19 @@ struct PsoTimer {
     }
 };
 
-// The pipeline layouts: one per (device, push-constant stages, set 0 or none), shared by every pipeline and kept for the
-// device's life. They were made and destroyed per pipeline (~70,000 at boot) for a handful of distinct layouts.
+// The pipeline layouts: one per (device, push-constant stages, set 0 or none, push-constant bytes), shared by every
+// pipeline and kept for the device's life. They were made and destroyed per pipeline (~70,000 at boot) for a handful of
+// distinct layouts.
 VkPipelineLayout shared_pipeline_layout(VkDevice device, PFN_vkCreatePipelineLayout create, VkShaderStageFlags push_stages,
-                                        VkDescriptorSetLayout set0) {
+                                        VkDescriptorSetLayout set0,
+                                        std::uint32_t push_bytes = bootytrap::kUserDataBytes) {
     static std::mutex mutex;
-    static std::map<std::tuple<VkDevice, VkShaderStageFlags, VkDescriptorSetLayout>, VkPipelineLayout> layouts;
+    static std::map<std::tuple<VkDevice, VkShaderStageFlags, VkDescriptorSetLayout, std::uint32_t>, VkPipelineLayout>
+        layouts;
     std::lock_guard lock(mutex);
-    const auto key = std::make_tuple(device, push_stages, set0);
+    const auto key = std::make_tuple(device, push_stages, set0, push_bytes);
     if (const auto it = layouts.find(key); it != layouts.end()) return it->second;
-    const VkPushConstantRange push{push_stages, 0, sizeof(bootytrap::ShaderUserData)};
+    const VkPushConstantRange push{push_stages, 0, push_bytes};
     VkPipelineLayoutCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     info.pushConstantRangeCount = 1;
     info.pPushConstantRanges = &push;
@@ -5620,7 +5623,7 @@ public:
     // so pipelines are refused there with the limit named instead of breaking VUID-VkPushConstantRange-size-00298.
     bool push_constants_fit() const {
         const std::uint32_t limit = device_.info.max_push_constants_size;
-        if (limit == 0 || limit >= sizeof(bootytrap::ShaderUserData)) return true;  // 0: not queried
+        if (limit == 0 || limit >= bootytrap::kUserDataBytes) return true;  // 0: not queried
         log_once("pipelines need 144 bytes of push constants (uniform-buffer fallback not built yet); "
                  "maxPushConstantsSize",
                  int(limit));
@@ -6366,7 +6369,9 @@ public:
             set0_layout = device_.bindless->layout();
             pipeline_.bindless_set = device_.bindless->set();
         }
-        pipeline_.layout = shared_pipeline_layout(dev, vk.vkCreatePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, set0_layout);
+        pipeline_.push_bytes = entry->thread_limit ? bootytrap::kThreadLimitUserDataBytes : bootytrap::kUserDataBytes;
+        pipeline_.layout = shared_pipeline_layout(dev, vk.vkCreatePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, set0_layout,
+                                                  pipeline_.push_bytes);
         if (!pipeline_.layout) return E_FAIL;
         VkComputePipelineCreateInfo pipeline_info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pipeline_info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -6436,6 +6441,7 @@ public:
         pipeline_.code_base = offset;
         device_.context->add_pipeline(id(), pipeline_);
         note_table_extents(id(), {entry});
+        note_local_size(id(), entry->local_size, entry->thread_limit);
         bootytrap::gpu_markers::name_pipeline(id(), entry->name, offset);  // DEBUG: BOOTYTRAP_GPU_MARKERS
         registered_ = true;
         return S_OK;
@@ -11674,9 +11680,30 @@ void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::Sh
     g_table_extents[id] = merged;
 }
 
+struct LocalSize {
+    std::array<std::uint32_t, 3> size;
+    bool thread_limit;
+};
+std::unordered_map<std::uintptr_t, LocalSize> g_local_sizes;  // by pipeline id, under the same mutex
+
+void note_local_size(std::uintptr_t id, const std::array<std::uint32_t, 3>& size, bool thread_limit) {
+    std::lock_guard lock(g_table_extents_mutex);
+    g_local_sizes[id] = {size, thread_limit};
+}
+
+bool pipeline_local_size(const void* pipeline, std::array<std::uint32_t, 3>& out, bool* thread_limit) {
+    std::lock_guard lock(g_table_extents_mutex);
+    const auto it = g_local_sizes.find(reinterpret_cast<std::uintptr_t>(pipeline));
+    if (it == g_local_sizes.end()) return false;
+    out = it->second.size;
+    if (thread_limit) *thread_limit = it->second.thread_limit;
+    return true;
+}
+
 void forget_table_extents(std::uintptr_t id) {
     std::lock_guard lock(g_table_extents_mutex);
     g_table_extents.erase(id);
+    g_local_sizes.erase(id);
 }
 
 bool pipeline_table_extents(const void* pipeline, std::array<std::int32_t, 32>& out) {
