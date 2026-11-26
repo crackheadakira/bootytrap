@@ -1193,6 +1193,7 @@ struct Probe {
     std::uint32_t recorded = 0;
     std::uint32_t recorded_work = 0;  // draws and dispatches among them
     bool executed = false;
+    bool stop_here = false;  // BOOTYTRAP_STOP_AT=bvh: this list binds a bvh/ pipeline (stop_at_bvh)
     // Descriptor tables bound this time, with the descriptors their root parameter reaches: on submit they are copied
     // from the title-placed heap and the buffers their descriptors name are brought up to date.
     struct Table {
@@ -2395,6 +2396,18 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l) {
 
 ID3D12Resource* resource(std::uint64_t object) { return reinterpret_cast<ID3D12Resource*>(unwrap_object(object)); }
 
+// BOOTYTRAP_STOP_AT=bvh: the run ends before the first list that binds a bvh/ pipeline is submitted, with a package
+// (<capture>\stop\). The BVH builds start where the loading screen hands over to gameplay, and they are what hangs the
+// GPU today (sp111-sp124): runs stopped here cover boot to the end of loading, the same span each time, without a
+// GPU reset
+bool stop_at_bvh() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_STOP_AT");
+        return v && !std::strcmp(v, "bvh");
+    }();
+    return on;
+}
+
 // A buffer range a copy or an indirect command reads or writes: brought up to date and bound like a root view's
 void sync_buffer(ID3D12Resource* r, std::uint64_t offset, std::uint64_t size) {
     if (!r) return;
@@ -2489,6 +2502,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
             }
             self->recorded = self->recorded_work = 0;
             self->executed = false;
+            self->stop_here = false;
         }
         const HRESULT hr = l->Reset(allocator, reinterpret_cast<ID3D12PipelineState*>(a2));
         self->labels.clear();
@@ -2594,6 +2608,9 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 23: l->OMSetBlendFactor(reinterpret_cast<const FLOAT*>(a1)); break;
     case 24: l->OMSetStencilRef(UINT(a1)); break;
     case 25:
+        if (stop_at_bvh() && !self->stop_here &&
+            bootytrap::gpu_markers::pipeline_name(std::uintptr_t(a1)).rfind("bvh/", 0) == 0)
+            self->stop_here = true;
         self->pipeline = reinterpret_cast<void*>(a1);
         l->SetPipelineState(reinterpret_cast<ID3D12PipelineState*>(a1));
         break;
@@ -2963,9 +2980,8 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
     {
         const std::int64_t before = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
         bootytrap::stats::present_x.hit();
-        if (before)
-            bootytrap::stats::frame_histogram().add(bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed) -
-                                                    before);
+        const std::int64_t at = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
+        bootytrap::stats::frame_histogram().add(before ? at - before : 0, at);
         bootytrap::pe_sampler::note_frame(bootytrap::stats::present_x.count.load(std::memory_order_relaxed));
     }
     bootytrap::stats::present_x_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
@@ -3284,6 +3300,15 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                     if (list_probe::is_probe(lists[i])) {
                         ++probes;
                         const auto* probe = static_cast<const list_probe::Probe*>(lists[i]);
+                        if (probe->stop_here) {
+                            const std::string dir = bootytrap::run_report::write_package(
+                                "stop", "stopped before the first BVH build was submitted (BOOTYTRAP_STOP_AT=bvh)");
+                            BT_INFO("list-probe", "first BVH build reached: run ended before submitting it; package in "
+                                    "%s\n", dir.c_str());
+                            std::fflush(stdout);
+                            std::fflush(stderr);
+                            TerminateProcess(GetCurrentProcess(), 0x53544F50);  // "STOP"
+                        }
                         if (probe->open) {
                             static auto& open_exec = bootytrap::stats::named("lists.executed_while_open");
                             if (open_exec.fetch_add(1, std::memory_order_relaxed) < 8)
@@ -3310,10 +3335,13 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         kept[n++] = reinterpret_cast<std::uint64_t>(lists[i]);
                     }
                 }
+                std::vector<std::pair<std::uint64_t, unsigned>> buffer_tables;
+                buffer_tables.reserve(tables.size());
                 for (const auto& [table, most] : tables) {
                     d3d12::sync_table_descriptors(table, most);
-                    d3d12::sync_table_buffers(table, 16);
+                    buffer_tables.push_back({table, 16});
                 }
+                d3d12::sync_tables_buffers(buffer_tables);
                 if (probes) d3d12::diff_placed_heaps();
                 if (probes) {
                     static std::atomic<std::uint64_t> executes{0};
@@ -3621,9 +3649,8 @@ HRESULT proxy_create_fence(DeviceProxy* self, std::uint64_t initial_value, std::
 // runtime allocator does not answer the tag, and its lists would take a proxy for their own allocator.
 bool resolves_allocator_proxies(IUnknown* allocator) {
     void* found = nullptr;
-    if (FAILED(allocator->QueryInterface(kBootytrapCommandAllocatorTag, &found)) || !found) return false;
-    static_cast<IUnknown*>(found)->Release();  // the implementation pointer starts with its IUnknown chain
-    return true;
+    // The tag query adds no reference (d3d12_com_object.h, Object::QueryInterface): nothing to release
+    return SUCCEEDED(allocator->QueryInterface(kBootytrapCommandAllocatorTag, &found)) && found;
 }
 
 // Device slot 9: CreateCommandAllocator(type, riid, out). An allocator proxy where the list side resolves it (see
@@ -4795,6 +4822,7 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr) {
 
 TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D12_RESOURCE_DESC& desc,
                                 ID3D12Resource* resource, std::uint32_t swizzle) {
+    BT_SECTION("title texture create");
     if (const std::uint64_t tiled = rt::xg::tiled_size(desc, swizzle)) size = tiled;
     else {
         if (swizzle && (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || desc.DepthOrArraySize > 1)) {
@@ -4909,6 +4937,7 @@ void sync_sparse_texture(const TitleTexture& t, const std::set<GpuBacking>* writ
 }
 
 void upload_title_texture(const TitleTexture& t) {
+    BT_SECTION("title texture fill (detile, upload)");
     if (t.sparse && !t.gpu_pages.empty()) {
         sync_sparse_texture(t, nullptr);
         return;

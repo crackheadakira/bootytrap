@@ -20,7 +20,8 @@ def find(run):
         return run
     folders = [run] if os.path.isdir(run) else [os.path.join(CAPTURES, run)]
     for folder in folders:
-        for sub in ("freeze/summary.json", "gpu-hang/summary.json", "summary.json", "summary.partial.json"):
+        for sub in ("stop/summary.json", "freeze/summary.json", "gpu-hang/summary.json", "summary.json",
+                    "summary.partial.json"):
             path = os.path.join(folder, sub)
             if os.path.isfile(path):
                 return path
@@ -79,6 +80,17 @@ def main():
     print("frames")
     table([(k, get(a, "frames", k), get(b, "frames", k) if two else None)
            for k in ("count", "avg_ms", "p50_ms", "p95_ms", "p99_ms", "max_ms", "over_50ms")], two)
+
+    print("fps per 10 s window")
+    ta, tb = a.get("fps_per_10s", []), (b.get("fps_per_10s", []) if two else [])
+    for i in range(max(len(ta), len(tb))):
+        va = ta[i] if i < len(ta) else None
+        vb = tb[i] if i < len(tb) else None
+        if two:
+            print("  %4d s %8s %8s  %s" % (i * 10, number(va) if va is not None else "-",
+                                         number(vb) if vb is not None else "-", change(va, vb)))
+        else:
+            print("  %4d s %8s" % (i * 10, number(va)))
 
     print("CPU sections (total ms; avg us; max ms)")
     names = list(dict.fromkeys(list(a.get("sections", {})) + (list(b.get("sections", {})) if two else [])))

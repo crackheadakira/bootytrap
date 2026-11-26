@@ -30,6 +30,8 @@
 #include <mutex>
 #include <cstdio>
 
+#include "prof.h"
+
 namespace bootytrap {
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -870,6 +872,7 @@ public:
             std::lock_guard lock(cache_mutex_);
             if (const auto it = cache_.find(entry.name); it != cache_.end()) return it->second;
         }
+        BT_SECTION("spirv load");
         auto path = dir_;
         path += "/" + entry.name + ".spv";
         std::vector<std::uint32_t> words;

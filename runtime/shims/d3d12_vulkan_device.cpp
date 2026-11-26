@@ -2543,6 +2543,7 @@ struct DeviceState {
     VkDeviceMemory allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags required,
                             VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags* chosen = nullptr,
                             bool device_address = false, std::uint32_t* chosen_type = nullptr) const {
+        BT_SECTION("vk allocate");
         VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
         flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         for (const std::uint32_t i :
@@ -2568,6 +2569,142 @@ struct DeviceState {
             }
         }
         return VK_NULL_HANDLE;
+    }
+
+    // Committed textures up to kMaxPooled bytes come from shared 256 MiB device-local blocks, not one allocation each
+    // (sp124: the loading screen's render thread spent 405 samples in vkAllocateMemory for textures, and libdrm's VA
+    // manager was 2.5% of sp122). First fit in a per-block free list at each image's own alignment: only images are
+    // pooled, and only optimal-tiling ones, so bufferImageGranularity does not apply between neighbours (s3b: rounding
+    // every texture to 64 KiB cost about 1.5 GB of VRAM over 15k textures). A range goes back once the GPU is done
+    // with it (VulkanContext::defer_call); one empty block is kept, others are freed.
+    struct ImagePool {
+        // Small textures only, best fit, in 64 MiB blocks: textures retire in waves while loading, and with 128 MiB
+        // blocks taking up to 16 MiB each the holes left 46 blocks (5.9 GB) holding 3.4 GB in s6a
+        static constexpr VkDeviceSize kBlock = VkDeviceSize(64) << 20;
+        static constexpr VkDeviceSize kMaxPooled = VkDeviceSize(4) << 20;
+        static constexpr VkDeviceSize kAlign = 256;  // the least any image needs
+        struct Block {
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            std::uint32_t type = 0;
+            VkMemoryPropertyFlags flags = 0;
+            std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> size
+            VkDeviceSize used = 0;
+        };
+        std::mutex mutex;
+        std::vector<std::unique_ptr<Block>> blocks;
+    };
+    struct PoolAllocation {
+        ImagePool::Block* block = nullptr;
+        VkDeviceSize offset = 0, size = 0;
+    };
+    mutable ImagePool image_pool;
+
+    // The smallest hole of the block that fits; its waste in `waste`. False when none fits
+    static bool pool_fit(const ImagePool::Block& b, VkDeviceSize size, VkDeviceSize align, VkDeviceSize& offset,
+                         VkDeviceSize& waste) {
+        bool found = false;
+        for (const auto& [start, length] : b.free) {
+            const VkDeviceSize at = (start + align - 1) / align * align;
+            if (at + size > start + length) continue;
+            const VkDeviceSize left = start + length - at - size;
+            if (!found || left < waste) {
+                found = true;
+                offset = start;
+                waste = left;
+            }
+        }
+        return found;
+    }
+
+    static bool pool_carve(ImagePool::Block& b, VkDeviceSize size, VkDeviceSize align, PoolAllocation& out) {
+        VkDeviceSize hole = 0, waste = 0;
+        if (!pool_fit(b, size, align, hole, waste)) return false;
+        {
+            const auto it = b.free.find(hole);
+            const VkDeviceSize start = it->first, length = it->second;
+            const VkDeviceSize at = (start + align - 1) / align * align;
+            b.free.erase(it);
+            if (at > start) b.free[start] = at - start;
+            if (at + size < start + length) b.free[at + size] = start + length - (at + size);
+            b.used += size;
+            out = {&b, at, size};
+        }
+        return true;
+    }
+
+    // False when the request is too large to pool or no device-local block can be had: the caller allocates it
+    bool pool_allocate(const VkMemoryRequirements& requirements, PoolAllocation& out, VkMemoryPropertyFlags* chosen) const {
+        if (requirements.size > ImagePool::kMaxPooled) return false;
+        BT_SECTION("vk allocate (pooled)");
+        const VkDeviceSize align = std::max<VkDeviceSize>(requirements.alignment, ImagePool::kAlign);
+        const VkDeviceSize size = (requirements.size + align - 1) / align * align;
+        static auto& pooled_bytes = bootytrap::stats::named("image_pool.bytes_used");
+        pooled_bytes.fetch_add(std::int64_t(size), std::memory_order_relaxed);
+        std::lock_guard lock(image_pool.mutex);
+        // Best fit over all blocks: the hole that leaves the least
+        ImagePool::Block* best = nullptr;
+        VkDeviceSize best_waste = 0;
+        for (auto& b : image_pool.blocks) {
+            VkDeviceSize offset = 0, waste = 0;
+            if (((requirements.memoryTypeBits >> b->type) & 1) && pool_fit(*b, size, align, offset, waste) &&
+                (!best || waste < best_waste)) {
+                best = b.get();
+                best_waste = waste;
+            }
+        }
+        if (best && pool_carve(*best, size, align, out)) {
+            if (chosen) *chosen = best->flags;
+            return true;
+        }
+        VkMemoryRequirements block = requirements;
+        block.size = ImagePool::kBlock;
+        auto b = std::make_unique<ImagePool::Block>();
+        b->memory = allocate(block, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &b->flags, false, &b->type);
+        if (!b->memory) return false;
+        b->free[0] = ImagePool::kBlock;
+        static auto& blocks = bootytrap::stats::named("image_pool.blocks");
+        blocks.fetch_add(1, std::memory_order_relaxed);
+        if (!pool_carve(*b, size, align, out)) {
+            context->vk.vkFreeMemory(info.device, b->memory, nullptr);
+            return false;
+        }
+        if (chosen) *chosen = b->flags;
+        image_pool.blocks.push_back(std::move(b));
+        return true;
+    }
+
+    // Once the GPU is done with the range (defer_call)
+    void pool_release(const PoolAllocation& a) const {
+        std::lock_guard lock(image_pool.mutex);
+        ImagePool::Block& b = *a.block;
+        auto it = b.free.emplace(a.offset, a.size).first;
+        if (const auto next = std::next(it); next != b.free.end() && it->first + it->second == next->first) {
+            it->second += next->second;
+            b.free.erase(next);
+        }
+        if (it != b.free.begin()) {
+            const auto previous = std::prev(it);
+            if (previous->first + previous->second == it->first) {
+                previous->second += it->second;
+                b.free.erase(it);
+            }
+        }
+        b.used -= a.size;
+        static auto& pooled_bytes = bootytrap::stats::named("image_pool.bytes_used");
+        pooled_bytes.fetch_sub(std::int64_t(a.size), std::memory_order_relaxed);
+        if (b.used) return;
+        // Empty: keep it when it is the only empty block
+        std::size_t empty = 0;
+        for (const auto& other : image_pool.blocks) empty += other->used == 0;
+        if (empty < 2) return;
+        for (auto i = image_pool.blocks.begin(); i != image_pool.blocks.end(); ++i)
+            if (i->get() == &b) {
+                context->vk.vkFreeMemory(info.device, b.memory, nullptr);
+                image_pool.blocks.erase(i);
+                static auto& freed = bootytrap::stats::named("image_pool.blocks_freed");
+                freed.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
     }
 };
 
@@ -2644,6 +2781,7 @@ void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_
 // to the same VA in the arena, where shaders read it. Its 64 KiB pages are taken out of the arena's free list on first
 // use; a page the layer already handed out is left alone.
 bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
+    BT_SECTION("sync_title_arena");
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || va >= state->arena.size) return false;
     size = std::min<std::uint64_t>(size, state->arena.size - va);
@@ -3035,7 +3173,11 @@ bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::
 
 void set_written_query(WrittenQuery query) { g_written_query.store(query, std::memory_order_release); }
 
-void sync_table_buffers(std::uint64_t table, unsigned count) {
+namespace {
+
+// The buffer ranges the first `count` buffer descriptors (V#) of a table name, merged into `ranges` (base -> largest
+// size, capped at 4 MiB as a root view is)
+void collect_table_buffers(std::uint64_t table, unsigned count, std::unordered_map<std::uint64_t, std::uint64_t>& ranges) {
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || !table || table + count * descriptor_size > state->arena.size) return;
     if (!state->arena_backed(table, count * descriptor_size)) return;
@@ -3049,9 +3191,30 @@ void sync_table_buffers(std::uint64_t table, unsigned count) {
         const std::uint64_t base = d[0] | std::uint64_t(d[1] & 0xffff) << 32;
         const std::uint64_t stride = (d[1] >> 16) & 0x3fff;
         const bool raw = ((d[3] >> 28) & 3) == 3;  // OOB_SELECT raw: NUM_RECORDS is bytes, whatever the stride
-        const std::uint64_t bytes = stride && !raw ? stride * d[2] : d[2];
-        sync_title_mirror(base, std::min<std::uint64_t>(bytes, 4u << 20));
+        const std::uint64_t bytes = std::min<std::uint64_t>(stride && !raw ? stride * d[2] : d[2], 4u << 20);
+        auto& most = ranges[base];
+        most = std::max(most, bytes);
     }
+}
+
+}  // namespace
+
+void sync_table_buffers(std::uint64_t table, unsigned count) {
+    BT_SECTION("sync_table_buffers");
+    std::unordered_map<std::uint64_t, std::uint64_t> ranges;
+    collect_table_buffers(table, count, ranges);
+    for (const auto& [base, bytes] : ranges) sync_title_mirror(base, bytes);
+}
+
+// The buffers of every table of a submission, each synced once (sp125: the same buffers sit in many tables; 20k calls
+// cost 7.7 s, each buffer's pages noted again per table)
+void sync_tables_buffers(std::span<const std::pair<std::uint64_t, unsigned>> tables) {
+    BT_SECTION("sync_table_buffers");
+    std::unordered_map<std::uint64_t, std::uint64_t> ranges;
+    for (const auto& [table, count] : tables) collect_table_buffers(table, count, ranges);
+    static auto& unique = bootytrap::stats::named("table_buffers.synced");
+    unique.fetch_add(std::int64_t(ranges.size()), std::memory_order_relaxed);
+    for (const auto& [base, bytes] : ranges) sync_title_mirror(base, bytes);
 }
 
 namespace {
@@ -3497,6 +3660,8 @@ public:
             device_.context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::image, image_);
         if (buffer_) device_.context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::buffer, buffer_);
         if (memory_) device_.context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::device_memory, memory_);
+        if (pooled_.block)  // after the image: the deletion queue runs in order
+            device_.context->defer_call([device = &device_, range = pooled_] { device->pool_release(range); });
     }
 
     bootytrap::ResourceId id() const { return resource_id(this); }
@@ -4017,9 +4182,14 @@ public:
         VkMemoryRequirements requirements{};
         vk.vkGetImageMemoryRequirements(device_.info.device, image_, &requirements);
         const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::texture);
-        memory_ = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_);
-        if (!memory_ || vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) != VK_SUCCESS)
-            return E_OUTOFMEMORY;
+        if (device_.pool_allocate(requirements, pooled_, &memory_flags_)) {
+            if (vk.vkBindImageMemory(device_.info.device, image_, pooled_.block->memory, pooled_.offset) != VK_SUCCESS)
+                return E_OUTOFMEMORY;
+        } else {
+            memory_ = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_);
+            if (!memory_ || vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) != VK_SUCCESS)
+                return E_OUTOFMEMORY;
+        }
 
         bootytrap::ResourceBinding binding{};
         binding.image = image_;
@@ -4470,6 +4640,7 @@ private:
     VkImage image_ = VK_NULL_HANDLE;
     VkBuffer buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
+    DeviceState::PoolAllocation pooled_;  // a committed texture's range of the image pool (memory_ then null)
     bool window_mirror_ = false;  // a window range whose pages are copied in on reference (create_mirror_buffer)
     VkMemoryPropertyFlags memory_flags_ = 0;
     VkAccelerationStructureKHR accel_ = VK_NULL_HANDLE;

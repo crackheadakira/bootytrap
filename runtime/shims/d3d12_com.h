@@ -392,6 +392,8 @@ bool sparse_texture(ID3D12Resource* resource);
 // The buffers the first `count` descriptors of a table at arena offset `table` name, brought up to date from title
 // memory (sync_title_mirror).
 void sync_table_buffers(std::uint64_t table, unsigned count);
+// The same for every table of a submission at once: a buffer several tables name is brought up to date once
+void sync_tables_buffers(std::span<const std::pair<std::uint64_t, unsigned>> tables);
 // Whether the title may have written [va, va + size) since the last call for it (rt::xmem::title_written over the
 // write watches xmem.cpp adds), registered by main.cpp; without it every copy goes ahead
 using WrittenQuery = bool (*)(std::uint64_t va, std::uint64_t size);

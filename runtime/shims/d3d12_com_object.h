@@ -29,11 +29,18 @@ public:
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = --refs_;
         if (!left) {
+            // One thread destroys: a reference taken and dropped while another is destroying (s4b: a title texture
+            // synced while the title released it) must not run this a second time and delete the object twice
+            if (destroying_.exchange(true, std::memory_order_acq_rel)) return left;
             // Interfaces in private data go first, while the object is whole: a watcher released here may still
             // use it (the XS device's TitleTextureWatch waits for a thread uploading into the texture). Deleted only
-            // if nothing took a reference meanwhile.
+            // if nothing took a reference meanwhile; such a reference's last Release destroys it later.
             release_private_interfaces();
-            if (refs_ == 0) delete static_cast<Derived*>(this);
+            if (refs_ == 0) {
+                delete static_cast<Derived*>(this);
+                return left;
+            }
+            destroying_.store(false, std::memory_order_release);
         }
         return left;
     }
@@ -42,7 +49,10 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (riid == Derived::kTag) {
+            // The implementation for from(), without a reference: an internal downcast must not change the count
+            // (a transient AddRef/Release on an object being destroyed destroyed it a second time, s4b)
             *out = static_cast<Derived*>(this);
+            return S_OK;
         } else if (riid == __uuidof(IUnknown) || ((riid == __uuidof(Interfaces)) || ...)) {
             *out = static_cast<Stubs*>(this);  // one inheritance chain: every interface shares this pointer
         } else {
@@ -120,8 +130,7 @@ public:
     static T* from(IUnknown* object) {
         if (!object) return nullptr;
         void* implementation = nullptr;
-        if (FAILED(object->QueryInterface(T::kTag, &implementation))) return nullptr;
-        static_cast<T*>(implementation)->Release();  // the caller holds its own reference
+        if (FAILED(object->QueryInterface(T::kTag, &implementation))) return nullptr;  // adds no reference
         return static_cast<T*>(implementation);
     }
 
@@ -174,6 +183,7 @@ private:
     }
 
     std::atomic<ULONG> refs_{1};
+    std::atomic<bool> destroying_{false};  // a Release reached zero and is destroying (Release)
     std::mutex data_mutex_;
     std::vector<PrivateData> data_;
 };

@@ -66,7 +66,12 @@ struct FrameHistogram {
     std::array<std::atomic<std::uint32_t>, kBuckets> buckets{};
     std::atomic<std::int64_t> max_ns{0}, total_ns{0};
     std::atomic<std::uint64_t> frames{0}, hitches{0};  // hitches: frames over 50 ms
-    void add(std::int64_t ns) {
+    // Frames presented in each 10 s since the process started (the first hour), for the run summary's timeline
+    static constexpr int kWindows = 360;
+    std::array<std::atomic<std::uint32_t>, kWindows> windows{};
+    void add(std::int64_t ns, std::int64_t at_ns) {
+        const std::int64_t window = (at_ns - process_start_ns) / 10'000'000'000ll;
+        if (window >= 0 && window < kWindows) windows[std::size_t(window)].fetch_add(1, std::memory_order_relaxed);
         if (ns <= 0) return;
         const std::int64_t bucket = ns / 250000;
         buckets[std::size_t(bucket < kBuckets - 1 ? bucket : kBuckets - 1)].fetch_add(1, std::memory_order_relaxed);
