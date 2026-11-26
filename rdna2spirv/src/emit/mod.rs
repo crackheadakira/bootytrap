@@ -4,6 +4,7 @@ mod format;
 mod format_tables;
 mod image;
 mod insn;
+mod lds;
 mod valu16;
 mod wave;
 

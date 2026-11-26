@@ -70,6 +70,8 @@ pub struct Lower<'a> {
 
     /// Values written inside a whole-wave section and read outside it
     pub(super) section_out: HashSet<Value>,
+    pub(super) lds_var: Option<Id>,
+    pub(super) lds_len: Option<u32>,
 
     /// Descriptor lookups made in this block, by their key words
     pub(super) desc_cache: HashMap<[Id; 8], Id>,
@@ -182,6 +184,8 @@ pub fn compute_module(
         fmt_load_fn: None,
         fmt_encode_fn: None,
         section_out: super::wave::section_out(p, st),
+        lds_var: None,
+        lds_len: super::lds::lds_dwords(p, cs.lds_bytes),
         desc_cache: HashMap::new(),
         fmt_cache: HashMap::new(),
         scopes: Vec::new(),
@@ -444,6 +448,11 @@ impl Lower<'_> {
         }
         self.cache.insert(r, x);
         x
+    }
+
+    /// Drop a register's cached value: the next read loads it again (a loop changes it behind the cache)
+    pub fn forget(&mut self, r: Reg) {
+        self.cache.remove(&r);
     }
 
     pub fn set(&mut self, r: Reg, x: Id) {

@@ -1,0 +1,333 @@
+use victory_shader::gfx10::{Fields, Operand};
+use victory_shader::ir::{Inst, Program, Reg};
+use victory_shader::structure::Bool;
+
+use super::compute::Lower;
+use crate::spirv::builder::Id;
+use crate::spirv::enums::{Op, StorageClass};
+
+type R<T = ()> = Result<T, ()>;
+
+const WORKGROUP: u32 = 2;
+
+/// LDS dwords for a program (tools/rdna2spirv.py): the power of two covering the RSRC2 allocation and every
+/// constant offset, at most 64 KiB; `None` when a constant offset reaches past the allocation, which the hardware
+/// reads as 0 and drops writes to (SHADER-309, not modelled yet)
+pub fn lds_dwords(p: &Program, declared_bytes: u32) -> Option<u32> {
+    let mut need = 0u32;
+    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+        if let Fields::Ds {
+            offset0,
+            offset1,
+            gds: false,
+            ..
+        } = inst.fields
+        {
+            need = need.max(const_extent(inst.name(), offset0, offset1));
+        }
+    }
+    if need > declared_bytes.max(4) && declared_bytes != 0 {
+        return None;
+    }
+    let mut n = 16;
+    while n * 4 < declared_bytes.max(need) {
+        n *= 2;
+    }
+    Some(n.min(16384))
+}
+
+fn data_bytes(name: &str) -> u32 {
+    if name.contains("b128") {
+        16
+    } else if name.contains("b96") {
+        12
+    } else if name.contains("b64") || name.contains("2_b64") {
+        8
+    } else if name.contains("u8") || name.contains("i8") || name.contains("b8") {
+        1
+    } else if name.contains("u16") || name.contains("i16") || name.contains("b16") {
+        2
+    } else {
+        4
+    }
+}
+
+// The last byte a constant offset reaches, past the address
+fn const_extent(name: &str, o0: u8, o1: u8) -> u32 {
+    let size = data_bytes(name);
+    if name.contains("2st64") {
+        u32::from(o0.max(o1)) * size * 64 + size
+    } else if name.contains("read2") || name.contains("write2") {
+        u32::from(o0.max(o1)) * size + size
+    } else {
+        (u32::from(o0) | u32::from(o1) << 8) + size
+    }
+}
+
+impl Lower<'_> {
+    fn lds(&mut self) -> R<Id> {
+        if let Some(v) = self.lds_var {
+            return Ok(v);
+        }
+        let n = self.lds_len.ok_or(())?;
+        let kn = self.u(n);
+        let arr = self.m.array(self.t.uint, kn);
+        let ptr = self.m.pointer(StorageClass::Workgroup, arr);
+        let var = self.m.global_variable(ptr, StorageClass::Workgroup);
+        self.interface.push(var);
+        self.lds_var = Some(var);
+        Ok(var)
+    }
+
+    // The dword at byte address `addr` + `off`, wrapped to the array
+    fn lds_word(&mut self, addr: Id, off: u32) -> R<Id> {
+        let var = self.lds()?;
+        let n = self.lds_len.ok_or(())?;
+        let ko = self.u(off);
+        let a = self.uop(Op::IAdd, &[addr, ko]);
+        let k2 = self.u(2);
+        let i = self.uop(Op::ShiftRightLogical, &[a, k2]);
+        let km = self.u(n - 1);
+        let i = self.uop(Op::BitwiseAnd, &[i, km]);
+        let ptr = self.m.pointer(StorageClass::Workgroup, self.t.uint);
+        Ok(self.op(Op::AccessChain, ptr, &[var, i]))
+    }
+
+    fn put_vgpr(&mut self, reg: u8, guard: Option<Bool>, x: Id) {
+        let r = Reg::V(reg);
+        let x = match guard {
+            Some(g) => {
+                let c = self.boolean(g);
+                let old = self.get(r);
+                self.select_u(c, x, old)
+            }
+            None => x,
+        };
+        self.set(r, x);
+    }
+}
+
+pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
+    let Fields::Ds {
+        dst,
+        addr,
+        ref data,
+        offset0,
+        offset1,
+        gds,
+    } = inst.fields
+    else {
+        return Err(());
+    };
+    if gds {
+        return Err(());
+    }
+    let address = match addr {
+        Some(Operand::Vector { reg, .. }) => l.get(Reg::V(reg)),
+        _ => return Err(()),
+    };
+    let dst_reg = match dst {
+        Some(Operand::Vector { reg, .. }) => Some(reg),
+        _ => None,
+    };
+    let data_reg = |k: usize| match data.get(k) {
+        Some(&Operand::Vector { reg, .. }) => Ok(reg),
+        _ => Err(()),
+    };
+    let off16 = u32::from(offset0) | u32::from(offset1) << 8;
+    let go = match guard {
+        Some(g) => l.boolean(g),
+        None => l.bk(true),
+    };
+    match name {
+        "ds_write_b32" | "ds_write_b64" | "ds_write_b96" | "ds_write_b128" => {
+            let n = data_bytes(name) / 4;
+            let d = data_reg(0)?;
+            let vals: Vec<Id> = (0..n).map(|k| l.get(Reg::V(d + k as u8))).collect();
+            let merge = l.begin_if(go);
+            for (k, &v) in vals.iter().enumerate() {
+                let p = l.lds_word(address, off16 + 4 * k as u32)?;
+                l.m.emit(Op::Store, &[p, v]);
+            }
+            l.end_if(merge);
+            Ok(())
+        }
+        "ds_read_b32" | "ds_read_b64" | "ds_read_b96" | "ds_read_b128" => {
+            let n = data_bytes(name) / 4;
+            let d = dst_reg.ok_or(())?;
+            for k in 0..n {
+                let p = l.lds_word(address, off16 + 4 * k)?;
+                let x = l.op(Op::Load, l.t.uint, &[p]);
+                l.put_vgpr(d + k as u8, guard, x);
+            }
+            Ok(())
+        }
+        _ if name.starts_with("ds_write2") || name.starts_with("ds_read2") => {
+            let size = data_bytes(name);
+            let scale = if name.contains("st64") {
+                size * 64
+            } else {
+                size
+            };
+            let words = size / 4;
+            let offs = [u32::from(offset0) * scale, u32::from(offset1) * scale];
+            if name.starts_with("ds_write2") {
+                let mut vals = Vec::new();
+                for (k, _) in offs.iter().enumerate() {
+                    let d = data_reg(k)?;
+                    vals.push(
+                        (0..words)
+                            .map(|w| l.get(Reg::V(d + w as u8)))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                let merge = l.begin_if(go);
+                for (k, &o) in offs.iter().enumerate() {
+                    for w in 0..words {
+                        let p = l.lds_word(address, o + 4 * w)?;
+                        l.m.emit(Op::Store, &[p, vals[k][w as usize]]);
+                    }
+                }
+                l.end_if(merge);
+            } else {
+                let d = dst_reg.ok_or(())?;
+                let mut r = d;
+                for &o in &offs {
+                    for w in 0..words {
+                        let p = l.lds_word(address, o + 4 * w)?;
+                        let x = l.op(Op::Load, l.t.uint, &[p]);
+                        l.put_vgpr(r, guard, x);
+                        r += 1;
+                    }
+                }
+            }
+            Ok(())
+        }
+        "ds_read_u8" | "ds_read_i8" | "ds_read_u16" | "ds_read_i16" => {
+            let d = dst_reg.ok_or(())?;
+            let signed = name.contains("_i");
+            let width = if name.ends_with('8') { 8 } else { 16 };
+            let ko = l.u(off16);
+            let a = l.uop(Op::IAdd, &[address, ko]);
+            let k3 = l.u(3);
+            let byte = l.uop(Op::BitwiseAnd, &[a, k3]);
+            let sh = l.uop(Op::ShiftLeftLogical, &[byte, k3]);
+            let p = l.lds_word(address, off16)?;
+            let w0 = l.op(Op::Load, l.t.uint, &[p]);
+            let word = if width == 16 {
+                // A short at byte 3 also takes byte 0 of the next dword (unaligned mode, as gfx1036 reads it)
+                let p1 = l.lds_word(address, off16 + 1)?;
+                let w1 = l.op(Op::Load, l.t.uint, &[p1]);
+                let lo = l.uop(Op::ShiftRightLogical, &[w0, sh]);
+                let k24 = l.u(24);
+                let up = l.uop(Op::ShiftLeftLogical, &[w1, k24]);
+                let k8 = l.u(8);
+                let up = l.uop(Op::ShiftRightLogical, &[up, k8]);
+                let cross = l.bop(Op::IEqual, &[byte, k3]);
+                let both = l.uop(Op::BitwiseOr, &[lo, up]);
+                l.select_u(cross, both, lo)
+            } else {
+                l.uop(Op::ShiftRightLogical, &[w0, sh])
+            };
+            let (z, kw) = (l.u(0), l.u(width));
+            let ext = if signed {
+                Op::BitFieldSExtract
+            } else {
+                Op::BitFieldUExtract
+            };
+            let x = l.uop(ext, &[word, z, kw]);
+            l.put_vgpr(d, guard, x);
+            Ok(())
+        }
+        "ds_write_b8" | "ds_write_b16" | "ds_write_b8_d16_hi" | "ds_write_b16_d16_hi" => {
+            // Into the dword with atomic and/or, so neighbouring bytes another lane writes are kept
+            let d = data_reg(0)?;
+            let mut v = l.get(Reg::V(d));
+            if name.ends_with("d16_hi") {
+                let k16 = l.u(16);
+                v = l.uop(Op::ShiftRightLogical, &[v, k16]);
+            }
+            let width = if name.starts_with("ds_write_b8") {
+                8
+            } else {
+                16
+            };
+            let ko = l.u(off16);
+            let a = l.uop(Op::IAdd, &[address, ko]);
+            let k3 = l.u(3);
+            let byte = l.uop(Op::BitwiseAnd, &[a, k3]);
+            let sh = l.uop(Op::ShiftLeftLogical, &[byte, k3]);
+            let fm = l.u((1u32 << width) - 1);
+            let field = l.uop(Op::BitwiseAnd, &[v, fm]);
+            let merge = l.begin_if(go);
+            let mask = l.uop(Op::ShiftLeftLogical, &[fm, sh]);
+            let inv = l.uop(Op::Not, &[mask]);
+            let vs = l.uop(Op::ShiftLeftLogical, &[field, sh]);
+            let p = l.lds_word(address, off16)?;
+            l.atomic_scoped(p, "and", inv, None, WORKGROUP)?;
+            l.atomic_scoped(p, "or", vs, None, WORKGROUP)?;
+            if width == 16 {
+                let cross = l.bop(Op::IEqual, &[byte, k3]);
+                let inner = l.begin_if(cross);
+                let p1 = l.lds_word(address, off16 + 1)?;
+                let kff = l.u(0xFFFF_FF00);
+                let k8 = l.u(8);
+                let hi = l.uop(Op::ShiftRightLogical, &[field, k8]);
+                l.atomic_scoped(p1, "and", kff, None, WORKGROUP)?;
+                l.atomic_scoped(p1, "or", hi, None, WORKGROUP)?;
+                l.end_if(inner);
+            }
+            l.end_if(merge);
+            Ok(())
+        }
+        _ => {
+            // Atomics: M = op(M, DATA); the _rtn_ forms return the old value
+            let rtn = name.contains("_rtn_") || name == "ds_wrxchg_rtn_b32";
+            let base = name.replace("_rtn_", "_");
+            let kind = match base.as_str() {
+                "ds_add_u32" => "add",
+                "ds_sub_u32" => "sub",
+                "ds_rsub_u32" => "rsub",
+                "ds_inc_u32" => "inc",
+                "ds_dec_u32" => "dec",
+                "ds_min_i32" => "smin",
+                "ds_max_i32" => "smax",
+                "ds_min_u32" => "umin",
+                "ds_max_u32" => "umax",
+                "ds_and_b32" => "and",
+                "ds_or_b32" => "or",
+                "ds_xor_b32" => "xor",
+                "ds_wrxchg_b32" | "ds_wrxchg_rtn_b32" => "swap",
+                "ds_cmpst_b32" => "cmpswap",
+                "ds_add_f32" => "fadd",
+                "ds_min_f32" => "fmin",
+                "ds_max_f32" => "fmax",
+                _ => return Err(()),
+            };
+            let d0 = data_reg(0)?;
+            let v0 = l.get(Reg::V(d0));
+            // ds_cmpst: DATA is the compare value, DATA2 the new one
+            let (val, cmp) = if kind == "cmpswap" {
+                let d1 = data_reg(1)?;
+                (l.get(Reg::V(d1)), Some(v0))
+            } else {
+                (v0, None)
+            };
+            let merge = l.begin_if(go);
+            let p = l.lds_word(address, off16)?;
+            let old = l.atomic_scoped(p, kind, val, cmp, WORKGROUP)?;
+            if rtn {
+                let d = dst_reg.ok_or(())?;
+                l.set(Reg::V(d), old);
+            }
+            l.end_if(merge);
+            Ok(())
+        }
+    }
+}
+
+// s_barrier: the workgroup meets, LDS ordered (the console orders it with s_waitcnt before)
+pub fn barrier(l: &mut Lower) {
+    let (wg, sem) = (l.u(WORKGROUP), l.u(0x108));
+    l.m.emit(Op::ControlBarrier, &[wg, wg, sem]);
+}

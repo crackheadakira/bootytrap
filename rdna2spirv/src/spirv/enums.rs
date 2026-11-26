@@ -163,6 +163,17 @@ spirv_enum! {
         GroupNonUniformShuffleXor = 346,
         GroupNonUniformQuadBroadcast = 365,
         GroupNonUniformQuadSwap = 366,
+        AtomicLoad = 227,
+        AtomicExchange = 229,
+        AtomicCompareExchange = 230,
+        AtomicIAdd = 234,
+        AtomicISub = 235,
+        AtomicSMin = 236,
+        AtomicUMin = 237,
+        AtomicSMax = 238,
+        AtomicUMax = 239,
+        AtomicXor = 242,
+        ControlBarrier = 224,
     }
 }
 
@@ -259,6 +270,7 @@ spirv_enum! {
         UniformConstant = 0,
         Private = 6,
         StorageBuffer = 12,
+        Workgroup = 4,
     }
 }
 
@@ -286,6 +298,8 @@ spirv_enum! {
 spirv_enum! {
     Scope: u32, "Scope" {
         Subgroup = 3,
+        Workgroup = 2,
+        Device = 1,
     }
 }
 
