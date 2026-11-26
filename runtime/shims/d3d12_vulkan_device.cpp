@@ -2588,113 +2588,75 @@ struct DeviceState {
         return VK_NULL_HANDLE;
     }
 
-    // Committed textures up to kMaxPooled bytes come from shared 256 MiB device-local blocks, not one allocation each
-    // (sp124: the loading screen's render thread spent 405 samples in vkAllocateMemory for textures, and libdrm's VA
-    // manager was 2.5% of sp122). First fit in a per-block free list at each image's own alignment: only images are
-    // pooled, and only optimal-tiling ones, so bufferImageGranularity does not apply between neighbours (s3b: rounding
-    // every texture to 64 KiB cost about 1.5 GB of VRAM over 15k textures). A range goes back once the GPU is done
-    // with it (VulkanContext::defer_call); one empty block is kept, others are freed.
+    // Committed textures up to kMaxPooled bytes come from shared device-local blocks, not one allocation each (sp124:
+    // the loading screen's render thread spent 405 samples in vkAllocateMemory for textures, and libdrm's VA manager
+    // was 2.5% of sp122). Only optimal-tiling images are pooled, so bufferImageGranularity does not apply between
+    // neighbours. Blocks are 64 KiB pages: a texture up to kSlabMax takes a slot of a slab, a run of pages holding
+    // slots of one size class; a larger one takes a run of pages of its own. A best-fit byte allocator left 0.8-1.9 GB
+    // of holes the next wave of textures did not fit (s17/s18: 2 GB used in 2.8-4 GB of blocks), and no block ever
+    // emptied; same-sized slots are reused exactly, and a slab with no slot in use gives its pages back. Blocks are
+    // small so a wave's few survivors pin little (s19, 64 MiB blocks with slabs: still 1.15 GB unused). A range goes
+    // back once the GPU is done with it (VulkanContext::defer_call); one empty block is kept, others are freed.
     struct ImagePool {
-        // Small textures only, best fit, in 64 MiB blocks: textures retire in waves while loading, and with 128 MiB
-        // blocks taking up to 16 MiB each the holes left 46 blocks (5.9 GB) holding 3.4 GB in s6a
-        static constexpr VkDeviceSize kBlock = VkDeviceSize(64) << 20;
+        static constexpr VkDeviceSize kBlock = VkDeviceSize(8) << 20;
+        static constexpr VkDeviceSize kPage = VkDeviceSize(64) << 10;
+        static constexpr std::uint32_t kPages = std::uint32_t(kBlock / kPage);
         static constexpr VkDeviceSize kMaxPooled = VkDeviceSize(4) << 20;
-        static constexpr VkDeviceSize kAlign = 256;  // the least any image needs
+        static constexpr VkDeviceSize kSlabMax = VkDeviceSize(256) << 10;
+        static constexpr std::uint32_t kSlabPages = 16;  // 1 MiB: at least 4 slots of the largest class, 8 a block
+        static constexpr VkDeviceSize kAlign = 256;      // the least any image needs
+        struct Block;
+        struct Slab {
+            Block* block = nullptr;
+            std::uint32_t first_page = 0;
+            VkDeviceSize slot = 0;
+            std::vector<std::uint32_t> free;  // slot indices
+            std::uint32_t used = 0;
+        };
         struct Block {
             VkDeviceMemory memory = VK_NULL_HANDLE;
             std::uint32_t type = 0;
             VkMemoryPropertyFlags flags = 0;
-            std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> size
-            VkDeviceSize used = 0;
+            std::map<std::uint32_t, std::uint32_t> free;  // first page -> pages
+            std::uint32_t used_pages = 0;
         };
         std::mutex mutex;
         std::vector<std::unique_ptr<Block>> blocks;
+        // Slabs with a free slot, by (memory type, slot size); every slab is owned here until it empties.
+        std::map<std::pair<std::uint32_t, VkDeviceSize>, std::vector<Slab*>> partial;
+        std::vector<std::unique_ptr<Slab>> slabs;
     };
     struct PoolAllocation {
         ImagePool::Block* block = nullptr;
         VkDeviceSize offset = 0, size = 0;
+        ImagePool::Slab* slab = nullptr;  // null: a run of `size / kPage` pages
     };
     mutable ImagePool image_pool;
 
-    // The smallest hole of the block that fits; its waste in `waste`. False when none fits
-    static bool pool_fit(const ImagePool::Block& b, VkDeviceSize size, VkDeviceSize align, VkDeviceSize& offset,
-                         VkDeviceSize& waste) {
-        bool found = false;
-        for (const auto& [start, length] : b.free) {
-            const VkDeviceSize at = (start + align - 1) / align * align;
-            if (at + size > start + length) continue;
-            const VkDeviceSize left = start + length - at - size;
-            if (!found || left < waste) {
-                found = true;
-                offset = start;
-                waste = left;
-            }
-        }
-        return found;
+    // Four classes per power of two: a slot is at most a quarter larger than the texture.
+    static VkDeviceSize pool_class(VkDeviceSize size) {
+        VkDeviceSize top = ImagePool::kAlign;
+        while (top * 2 <= size) top *= 2;
+        const VkDeviceSize step = std::max<VkDeviceSize>(top / 4, 1);
+        return (size + step - 1) / step * step;
     }
 
-    static bool pool_carve(ImagePool::Block& b, VkDeviceSize size, VkDeviceSize align, PoolAllocation& out) {
-        VkDeviceSize hole = 0, waste = 0;
-        if (!pool_fit(b, size, align, hole, waste)) return false;
-        {
-            const auto it = b.free.find(hole);
-            const VkDeviceSize start = it->first, length = it->second;
-            const VkDeviceSize at = (start + align - 1) / align * align;
-            b.free.erase(it);
-            if (at > start) b.free[start] = at - start;
-            if (at + size < start + length) b.free[at + size] = start + length - (at + size);
-            b.used += size;
-            out = {&b, at, size};
-        }
+    // The smallest run of free pages that holds `pages`, taken out of the block's free list; false when none does
+    static bool pool_take_pages(ImagePool::Block& b, std::uint32_t pages, std::uint32_t& first) {
+        auto best = b.free.end();
+        for (auto it = b.free.begin(); it != b.free.end(); ++it)
+            if (it->second >= pages && (best == b.free.end() || it->second < best->second)) best = it;
+        if (best == b.free.end()) return false;
+        first = best->first;
+        const std::uint32_t left = best->second - pages;
+        b.free.erase(best);
+        if (left) b.free[first + pages] = left;
+        b.used_pages += pages;
         return true;
     }
 
-    // False when the request is too large to pool or no device-local block can be had: the caller allocates it
-    bool pool_allocate(const VkMemoryRequirements& requirements, PoolAllocation& out, VkMemoryPropertyFlags* chosen) const {
-        if (requirements.size > ImagePool::kMaxPooled) return false;
-        BT_SECTION("vk allocate (pooled)");
-        const VkDeviceSize align = std::max<VkDeviceSize>(requirements.alignment, ImagePool::kAlign);
-        const VkDeviceSize size = (requirements.size + align - 1) / align * align;
-        static auto& pooled_bytes = bootytrap::stats::named("image_pool.bytes_used");
-        pooled_bytes.fetch_add(std::int64_t(size), std::memory_order_relaxed);
-        std::lock_guard lock(image_pool.mutex);
-        // Best fit over all blocks: the hole that leaves the least
-        ImagePool::Block* best = nullptr;
-        VkDeviceSize best_waste = 0;
-        for (auto& b : image_pool.blocks) {
-            VkDeviceSize offset = 0, waste = 0;
-            if (((requirements.memoryTypeBits >> b->type) & 1) && pool_fit(*b, size, align, offset, waste) &&
-                (!best || waste < best_waste)) {
-                best = b.get();
-                best_waste = waste;
-            }
-        }
-        if (best && pool_carve(*best, size, align, out)) {
-            if (chosen) *chosen = best->flags;
-            return true;
-        }
-        VkMemoryRequirements block = requirements;
-        block.size = ImagePool::kBlock;
-        auto b = std::make_unique<ImagePool::Block>();
-        b->memory = allocate(block, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &b->flags, false, &b->type);
-        if (!b->memory) return false;
-        b->free[0] = ImagePool::kBlock;
-        static auto& blocks = bootytrap::stats::named("image_pool.blocks");
-        blocks.fetch_add(1, std::memory_order_relaxed);
-        if (!pool_carve(*b, size, align, out)) {
-            context->vk.vkFreeMemory(info.device, b->memory, nullptr);
-            return false;
-        }
-        if (chosen) *chosen = b->flags;
-        image_pool.blocks.push_back(std::move(b));
-        return true;
-    }
-
-    // Once the GPU is done with the range (defer_call)
-    void pool_release(const PoolAllocation& a) const {
-        std::lock_guard lock(image_pool.mutex);
-        ImagePool::Block& b = *a.block;
-        auto it = b.free.emplace(a.offset, a.size).first;
+    static void pool_give_pages(ImagePool::Block& b, std::uint32_t first, std::uint32_t pages) {
+        auto it = b.free.emplace(first, pages).first;
         if (const auto next = std::next(it); next != b.free.end() && it->first + it->second == next->first) {
             it->second += next->second;
             b.free.erase(next);
@@ -2706,13 +2668,105 @@ struct DeviceState {
                 b.free.erase(it);
             }
         }
-        b.used -= a.size;
+        b.used_pages -= pages;
+    }
+
+    // With the pool's mutex held: pages from the fullest block of a usable type that has room, else a new block
+    ImagePool::Block* pool_pages(std::uint32_t type_bits, const VkMemoryRequirements& requirements, std::uint32_t pages,
+                                 std::uint32_t& first) const {
+        std::vector<ImagePool::Block*> order;
+        for (auto& b : image_pool.blocks)
+            if ((type_bits >> b->type) & 1) order.push_back(b.get());
+        // Fullest first, so emptier blocks drain and can be freed
+        std::sort(order.begin(), order.end(), [](auto* x, auto* y) { return x->used_pages > y->used_pages; });
+        for (ImagePool::Block* b : order)
+            if (pool_take_pages(*b, pages, first)) return b;
+        VkMemoryRequirements block = requirements;
+        block.size = ImagePool::kBlock;
+        auto b = std::make_unique<ImagePool::Block>();
+        b->memory = allocate(block, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &b->flags, false, &b->type);
+        if (!b->memory) return nullptr;
+        b->free[0] = ImagePool::kPages;
+        static auto& blocks = bootytrap::stats::named("image_pool.blocks");
+        blocks.fetch_add(1, std::memory_order_relaxed);
+        if (!pool_take_pages(*b, pages, first)) {
+            context->vk.vkFreeMemory(info.device, b->memory, nullptr);
+            return nullptr;
+        }
+        image_pool.blocks.push_back(std::move(b));
+        return image_pool.blocks.back().get();
+    }
+
+    // False when the request is too large to pool or no device-local block can be had: the caller allocates it
+    bool pool_allocate(const VkMemoryRequirements& requirements, PoolAllocation& out, VkMemoryPropertyFlags* chosen) const {
+        if (requirements.size > ImagePool::kMaxPooled || requirements.alignment > ImagePool::kPage) return false;
+        BT_SECTION("vk allocate (pooled)");
+        const VkDeviceSize align = std::max<VkDeviceSize>(requirements.alignment, ImagePool::kAlign);
+        VkDeviceSize size = (requirements.size + align - 1) / align * align;
+        std::lock_guard lock(image_pool.mutex);
+        if (size > ImagePool::kSlabMax) {
+            const auto pages = std::uint32_t((size + ImagePool::kPage - 1) / ImagePool::kPage);
+            std::uint32_t first = 0;
+            ImagePool::Block* b = pool_pages(requirements.memoryTypeBits, requirements, pages, first);
+            if (!b) return false;
+            out = {b, VkDeviceSize(first) * ImagePool::kPage, VkDeviceSize(pages) * ImagePool::kPage, nullptr};
+        } else {
+            // A multiple of the alignment, so every slot of a slab (page-aligned) is aligned
+            size = (pool_class(size) + align - 1) / align * align;
+            ImagePool::Slab* slab = nullptr;
+            for (auto& [key, list] : image_pool.partial) {
+                if (key.second != size || !((requirements.memoryTypeBits >> key.first) & 1) || list.empty()) continue;
+                slab = list.back();
+                break;
+            }
+            if (!slab) {
+                std::uint32_t first = 0;
+                ImagePool::Block* b = pool_pages(requirements.memoryTypeBits, requirements, ImagePool::kSlabPages, first);
+                if (!b) return false;
+                auto made = std::make_unique<ImagePool::Slab>();
+                made->block = b;
+                made->first_page = first;
+                made->slot = size;
+                const auto slots = std::uint32_t(ImagePool::kSlabPages * ImagePool::kPage / size);
+                for (std::uint32_t i = slots; i-- > 0;) made->free.push_back(i);
+                slab = made.get();
+                image_pool.slabs.push_back(std::move(made));
+                image_pool.partial[{b->type, size}].push_back(slab);
+            }
+            const std::uint32_t index = slab->free.back();
+            slab->free.pop_back();
+            ++slab->used;
+            if (slab->free.empty()) std::erase(image_pool.partial[{slab->block->type, size}], slab);
+            out = {slab->block, VkDeviceSize(slab->first_page) * ImagePool::kPage + index * size, size, slab};
+        }
+        static auto& pooled_bytes = bootytrap::stats::named("image_pool.bytes_used");
+        pooled_bytes.fetch_add(std::int64_t(out.size), std::memory_order_relaxed);
+        if (chosen) *chosen = out.block->flags;
+        return true;
+    }
+
+    // Once the GPU is done with the range (defer_call)
+    void pool_release(const PoolAllocation& a) const {
+        std::lock_guard lock(image_pool.mutex);
+        ImagePool::Block& b = *a.block;
+        if (ImagePool::Slab* slab = a.slab) {
+            const auto key = std::make_pair(b.type, slab->slot);
+            if (slab->free.empty()) image_pool.partial[key].push_back(slab);
+            slab->free.push_back(std::uint32_t((a.offset - VkDeviceSize(slab->first_page) * ImagePool::kPage) / slab->slot));
+            if (--slab->used == 0) {
+                std::erase(image_pool.partial[key], slab);
+                pool_give_pages(b, slab->first_page, ImagePool::kSlabPages);
+                std::erase_if(image_pool.slabs, [&](const auto& s) { return s.get() == slab; });
+            }
+        } else {
+            pool_give_pages(b, std::uint32_t(a.offset / ImagePool::kPage), std::uint32_t(a.size / ImagePool::kPage));
+        }
         static auto& pooled_bytes = bootytrap::stats::named("image_pool.bytes_used");
         pooled_bytes.fetch_sub(std::int64_t(a.size), std::memory_order_relaxed);
-        if (b.used) return;
+        if (b.used_pages) return;
         // Empty: keep it when it is the only empty block
         std::size_t empty = 0;
-        for (const auto& other : image_pool.blocks) empty += other->used == 0;
+        for (const auto& other : image_pool.blocks) empty += other->used_pages == 0;
         if (empty < 2) return;
         for (auto i = image_pool.blocks.begin(); i != image_pool.blocks.end(); ++i)
             if (i->get() == &b) {
