@@ -26,6 +26,7 @@ carve/
 build/
 build-*/
 bin/
+!rdna2spirv/src/bin/
 obj/
 __pycache__/
 *.pyc
