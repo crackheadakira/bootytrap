@@ -405,4 +405,261 @@ impl Lower<'_> {
         let r1 = self.uop(Op::BitwiseOr, &[ms, kinf]);
         self.select_u(inf, r1, r0)
     }
+
+    /// The 4 words a typed store writes for a run-time FORMAT (tools/rdna2spirv.py format_encode_call), zeros for one
+    /// outside the table. `lists`: raw float bits, the same with NaN as 0 (NORM and SCALED), the B/R-swapped view for
+    /// formats 50 and 56, integers, sign-extended d16 integers, then the channels a 2-component V# store takes
+    pub fn fmt_encode(&mut self, fmt: Id, lists: &[Id; 28]) -> Id {
+        let f = match self.fmt_encode_fn {
+            Some(f) => f,
+            None => {
+                let f = self.m.id();
+                self.fmt_encode_fn = Some(f);
+                f
+            }
+        };
+        let mut args = vec![f, fmt];
+        args.extend_from_slice(lists);
+        self.op(Op::FunctionCall, self.t.v4uint, &args)
+    }
+
+    pub fn fmt_encode_function(&mut self, f: Id) {
+        let uint = self.t.uint;
+        let v4 = self.t.v4uint;
+        let fty = self.m.function_type_params(v4, &[uint; 29]);
+        self.m
+            .emit(Op::Function, &[v4, f, FunctionControl::None.word(), fty]);
+        let p: Vec<Id> = (0..29)
+            .map(|_| {
+                let id = self.m.id();
+                self.m.emit(Op::FunctionParameter, &[uint, id]);
+                id
+            })
+            .collect();
+        let entry = self.m.id();
+        self.m.emit(Op::Label, &[entry]);
+        self.new_block();
+        let fmt = p[0];
+        let list = |g: usize| &p[1 + 4 * g..5 + 4 * g];
+        let two = &p[21..29];
+        let zero = self.u(0);
+        for &(code, size, kind, widths) in FORMATS.iter() {
+            let kc = self.u(code);
+            let e = self.bop(Op::IEqual, &[fmt, kc]);
+            let (yes, next) = (self.m.id(), self.m.id());
+            self.m
+                .emit(Op::SelectionMerge, &[next, SelectionControl::None.word()]);
+            self.m.emit(Op::BranchConditional, &[e, yes, next]);
+            self.m.emit(Op::Label, &[yes]);
+            let scaled = matches!(
+                kind,
+                Kind::Unorm | Kind::Snorm | Kind::Uscaled | Kind::Sscaled
+            );
+            let mut source: Vec<Id> = if code == 50 || code == 56 {
+                list(2).to_vec()
+            } else if scaled {
+                list(1).to_vec()
+            } else {
+                list(0).to_vec()
+            };
+            let signed = matches!(kind, Kind::I32 | Kind::Sint);
+            let mut ints: Vec<Id> = if signed {
+                list(4).to_vec()
+            } else {
+                list(3).to_vec()
+            };
+            // Through a V# a 2-component format takes the channels DST_SEL picks, swizzled at the store site
+            if widths.len() == 2 {
+                source = if scaled {
+                    two[0..2].to_vec()
+                } else {
+                    two[2..4].to_vec()
+                };
+                ints = if signed {
+                    two[6..8].to_vec()
+                } else {
+                    two[4..6].to_vec()
+                };
+            }
+            let mut words = self.encode_element(size, kind, widths, &source, &ints);
+            words.resize(4, zero);
+            let res = self.op(Op::CompositeConstruct, v4, &words);
+            self.m.emit(Op::ReturnValue, &[res]);
+            self.m.emit(Op::Label, &[next]);
+        }
+        let res = self.op(Op::CompositeConstruct, v4, &[zero; 4]);
+        self.m.emit(Op::ReturnValue, &[res]);
+        self.m.emit(Op::FunctionEnd, &[]);
+    }
+
+    // tools/rdna2spirv.py encode_format: whole dwords, an element under 4 bytes in the low bits of one
+    fn encode_element(
+        &mut self,
+        size: u32,
+        kind: Kind,
+        widths: &[u32],
+        fc: &[Id],
+        ic: &[Id],
+    ) -> Vec<Id> {
+        let n = widths.len();
+        match kind {
+            Kind::F32 => return fc[..n].to_vec(),
+            Kind::U32 | Kind::I32 => return ic[..n].to_vec(),
+            _ => {}
+        }
+        let zero = self.u(0);
+        let mut words = vec![zero; size.div_ceil(4).max(1) as usize];
+        let mut bit = 0;
+        for (c, &w) in widths.iter().enumerate() {
+            let field = match kind {
+                Kind::F16 => {
+                    let f = self.tof(fc[c]);
+                    self.mem_f16(f)
+                }
+                Kind::Unorm | Kind::Uscaled => self.encode_norm(fc[c], w, false),
+                Kind::Snorm | Kind::Sscaled => self.encode_norm(fc[c], w, true),
+                Kind::Sint => {
+                    let lo = self.u((-(1i64 << (w - 1))) as u32);
+                    let hi = self.u((1 << (w - 1)) - 1);
+                    self.ext(self.t.uint, Glsl::SClamp, &[ic[c], lo, hi])
+                }
+                Kind::Ufloat => self.ufloat_encode(fc[c], w),
+                _ => {
+                    let max = self.u(((1u64 << w) - 1) as u32);
+                    self.ext(self.t.uint, Glsl::UMin, &[ic[c], max])
+                }
+            };
+            let wi = (bit / 32) as usize;
+            let (off, wd) = (self.u(bit % 32), self.u(w));
+            words[wi] = self.uop(Op::BitFieldInsert, &[words[wi], field, off, wd]);
+            bit += w;
+        }
+        words
+    }
+
+    /// f32 to f16 as the buffer unit narrows: toward zero, finite values past the range +-65504, f32 denormals +-0,
+    /// a NaN keeps its sign and top 10 payload bits unquieted, 1 if those are 0 (measured on gfx1036)
+    pub fn mem_f16(&mut self, f: Id) -> Id {
+        let h = self.f16_bits(f, true);
+        let x = self.tou(f);
+        let k7f = self.u(0x7FFF_FFFF);
+        let mag = self.uop(Op::BitwiseAnd, &[x, k7f]);
+        let kinf = self.u(0x7F80_0000);
+        let nan = self.bop(Op::UGreaterThan, &[mag, kinf]);
+        let (k13, k10) = (self.u(13), self.u(10));
+        let top = self.uop(Op::BitFieldUExtract, &[x, k13, k10]);
+        let zero = self.u(0);
+        let is0 = self.bop(Op::IEqual, &[top, zero]);
+        let one = self.u(1);
+        let keep = self.select_u(is0, one, top);
+        let k16 = self.u(16);
+        let sg = self.uop(Op::ShiftRightLogical, &[x, k16]);
+        let k8000 = self.u(0x8000);
+        let sgm = self.uop(Op::BitwiseAnd, &[sg, k8000]);
+        let k7c = self.u(0x7C00);
+        let kn = self.uop(Op::BitwiseOr, &[keep, k7c]);
+        let nb = self.uop(Op::BitwiseOr, &[sgm, kn]);
+        self.select_u(nan, nb, h)
+    }
+
+    /// UNORM/SNORM channel bits from f32 bits (NaN already 0): the exact clamp(x) * scale rounded once, ties away
+    /// from zero (tools/rdna2spirv.py encode_norm_bits, measured on gfx1036)
+    fn encode_norm(&mut self, u: Id, w: u32, signed: bool) -> Id {
+        let scale = if signed {
+            (1u64 << (w - 1)) - 1
+        } else {
+            (1u64 << w) - 1
+        };
+        let wide = self.t.ulong;
+        let k31 = self.u(31);
+        let sign = self.uop(Op::ShiftRightLogical, &[u, k31]);
+        let neg = self.ne0(sign);
+        let k7f = self.u(0x7FFF_FFFF);
+        let a = self.uop(Op::BitwiseAnd, &[u, k7f]);
+        let ksmall = self.u(0x3700_0000);
+        let small = self.bop(Op::ULessThan, &[a, ksmall]);
+        let kone = self.u(0x3F80_0000);
+        let ge1 = self.bop(Op::UGreaterThanEqual, &[a, kone]);
+        let k23 = self.u(23);
+        let exp = self.uop(Op::ShiftRightLogical, &[a, k23]);
+        let (k110, k126, k150) = (self.u(110), self.u(126), self.u(150));
+        let ec = self.ext(self.t.uint, Glsl::UMax, &[exp, k110]);
+        let ec2 = self.ext(self.t.uint, Glsl::UMin, &[ec, k126]);
+        let shift = self.uop(Op::ISub, &[k150, ec2]);
+        let sh64 = self.op(Op::UConvert, wide, &[shift]);
+        let one = self.u(1);
+        let sh1 = self.uop(Op::ISub, &[shift, one]);
+        let sh1_64 = self.op(Op::UConvert, wide, &[sh1]);
+        let kman = self.u(0x7F_FFFF);
+        let mant = self.uop(Op::BitwiseAnd, &[a, kman]);
+        let khid = self.u(0x80_0000);
+        let m = self.uop(Op::BitwiseOr, &[mant, khid]);
+        let m64 = self.op(Op::UConvert, wide, &[m]);
+        let ks = self.ul(scale);
+        let p = self.op(Op::IMul, wide, &[m64, ks]);
+        let one64 = self.ul(1);
+        let half = self.op(Op::ShiftLeftLogical, wide, &[one64, sh1_64]);
+        let ps = self.op(Op::IAdd, wide, &[p, half]);
+        let q64 = self.op(Op::ShiftRightLogical, wide, &[ps, sh64]);
+        let q = self.uop(Op::UConvert, &[q64]);
+        let zero = self.u(0);
+        let mag1 = self.select_u(small, zero, q);
+        let kscale = self.u(scale as u32);
+        let mag = self.select_u(ge1, kscale, mag1);
+        if signed {
+            let nmag = self.uop(Op::ISub, &[zero, mag]);
+            self.select_u(neg, nmag, mag)
+        } else {
+            self.select_u(neg, zero, mag)
+        }
+    }
+
+    /// The w-bit unsigned float of f32 bits (tools/rdna2spirv.py ufloat_encode_bits): toward zero, past the largest
+    /// finite value that value, negatives and zeros 0, +inf infinity, a NaN keeps its top payload bits or 1
+    fn ufloat_encode(&mut self, x: Id, w: u32) -> Id {
+        let mb = w - 5;
+        let k7f = self.u(0x7FFF_FFFF);
+        let a = self.uop(Op::BitwiseAnd, &[x, k7f]);
+        let k31 = self.u(31);
+        let sg = self.uop(Op::ShiftRightLogical, &[x, k31]);
+        let k23 = self.u(23);
+        let ex = self.uop(Op::ShiftRightLogical, &[a, k23]);
+        let kman = self.u(0x7F_FFFF);
+        let hid = self.uop(Op::BitwiseAnd, &[a, kman]);
+        let khid = self.u(0x80_0000);
+        let sig = self.uop(Op::BitwiseOr, &[hid, khid]);
+        let kd = self.u(136 - mb);
+        let sh0 = self.uop(Op::ISub, &[kd, ex]);
+        let shc = self.ext(self.t.uint, Glsl::UMin, &[sh0, k31]);
+        let dn = self.uop(Op::ShiftRightLogical, &[sig, shc]);
+        let kb = self.u(112 << 23);
+        let nr0 = self.uop(Op::ISub, &[a, kb]);
+        let kdrop = self.u(23 - mb);
+        let nr = self.uop(Op::ShiftRightLogical, &[nr0, kdrop]);
+        let nm = self.uop(Op::ShiftRightLogical, &[a, kdrop]);
+        let kmm = self.u((1 << mb) - 1);
+        let nm1 = self.uop(Op::BitwiseAnd, &[nm, kmm]);
+        let zero = self.u(0);
+        let nz = self.bop(Op::IEqual, &[nm1, zero]);
+        let one = self.u(1);
+        let nmant = self.select_u(nz, one, nm1);
+        let kinfm = self.u(31 << mb);
+        let nanb = self.uop(Op::BitwiseOr, &[nmant, kinfm]);
+        let kinf = self.u(0x7F80_0000);
+        let isnan = self.bop(Op::UGreaterThan, &[a, kinf]);
+        let isinf = self.bop(Op::IEqual, &[a, kinf]);
+        let kbig = self.u(0x4780_0000);
+        let big = self.bop(Op::UGreaterThanEqual, &[a, kbig]);
+        let knorm = self.u(0x3880_0000);
+        let norm = self.bop(Op::UGreaterThanEqual, &[a, knorm]);
+        let r0 = self.select_u(norm, nr, dn);
+        let kmax = self.u((30 << mb) | ((1 << mb) - 1));
+        let r1 = self.select_u(big, kmax, r0);
+        let r2 = self.select_u(isinf, kinfm, r1);
+        let r3 = self.select_u(isnan, nanb, r2);
+        let neg = self.ne0(sg);
+        let snan = self.bop(Op::LogicalNot, &[isnan]);
+        let ng = self.bop(Op::LogicalAnd, &[neg, snan]);
+        self.select_u(ng, zero, r3)
+    }
 }

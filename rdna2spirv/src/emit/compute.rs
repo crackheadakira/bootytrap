@@ -66,6 +66,7 @@ pub struct Lower<'a> {
     pub(super) fmt_size: Option<Id>,
     pub(super) fmt_desc: Option<Id>,
     pub(super) fmt_load_fn: Option<Id>,
+    pub(super) fmt_encode_fn: Option<Id>,
 
     /// Descriptor lookups made in this block, by their key words
     pub(super) desc_cache: HashMap<[Id; 8], Id>,
@@ -176,6 +177,7 @@ pub fn compute_module(
         fmt_size: None,
         fmt_desc: None,
         fmt_load_fn: None,
+        fmt_encode_fn: None,
         desc_cache: HashMap::new(),
         fmt_cache: HashMap::new(),
         scopes: Vec::new(),
@@ -229,6 +231,9 @@ pub fn compute_module(
     }
     if let Some(f) = l.fmt_load_fn {
         l.fmt_load_function(f);
+    }
+    if let Some(f) = l.fmt_encode_fn {
+        l.fmt_encode_function(f);
     }
     let mut interface = vec![l.push, l.wg_id, l.local_id, l.lane_id];
     interface.extend(l.interface.iter().copied());
