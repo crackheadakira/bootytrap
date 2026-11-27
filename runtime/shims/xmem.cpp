@@ -1787,6 +1787,21 @@ void take_gpu_written(std::vector<GpuPageEvent>& out) {
     s.gpu_written.clear();
 }
 
+void note_va_written(std::uint64_t va, std::size_t size) {
+    if (!size) return;
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    if (!s.gpu_listening) return;
+    for (uintptr_t page = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1); page < va + size; page += physical::kPage) {
+        const auto v = s.views.find(page);
+        if (v == s.views.end()) continue;
+        const physical::Frame* f = physical::view_frame(s, v->second);
+        if (!f || f->slab || !f->section) continue;
+        const std::uint64_t lo = std::max<std::uint64_t>(va, page), hi = std::min<std::uint64_t>(va + size, page + physical::kPage);
+        s.gpu_written.push_back({0, f->section, f->offset, false, std::uint32_t(lo - page), std::uint32_t(hi - page)});
+    }
+}
+
 void* section_view(void* section, std::uint64_t& size) {
     physical::State& s = physical::state();
     const physical::Locked lock(s);
@@ -1841,7 +1856,8 @@ bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_
             if (!it->second.view) return false;
             const std::size_t n = std::min<std::size_t>(physical::kPage - at, size - done);
             spans.push_back({static_cast<std::uint8_t*>(it->second.view) + f->offset + at, n});
-            if (write && !f->slab) written.push_back({0, f->section, f->offset});
+            if (write && !f->slab)
+                written.push_back({0, f->section, f->offset, false, std::uint32_t(at), std::uint32_t(at + n)});
             done += n;
         }
     }

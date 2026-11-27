@@ -45,12 +45,17 @@ using namespace dsx;
 namespace rt::dstorage {
 using PagesIo = bool (*)(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write);
 void set_pages_io(PagesIo io);
+using VaWritten = void (*)(std::uint64_t va, std::size_t size);
+void set_va_written(VaWritten written);
 }  // namespace rt::dstorage
 
 namespace {
 
 // Physical-page I/O for requests whose destination or source is a page array (rt::xmem::pages_io, set by main).
 std::atomic<rt::dstorage::PagesIo> g_pages_io{nullptr};
+// Told about every memory-destination write (rt::xmem::note_va_written, set by main): the D3D12 layer's copies of the
+// pages written must follow
+std::atomic<rt::dstorage::VaWritten> g_va_written{nullptr};
 
 // ---- Logging ------------------------------------------------------------------------------------------------------
 
@@ -961,7 +966,10 @@ private:
                        ? S_OK
                        : E_DSTORAGE_ACCESS_VIOLATION;
         }
-        return guarded_move(r.Destination, data, size) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
+        if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
+        if (const rt::dstorage::VaWritten written = g_va_written.load(std::memory_order_acquire))
+            written(reinterpret_cast<std::uint64_t>(r.Destination), size);
+        return S_OK;
     }
 
     // An uncompressed request with a physical-page source or destination, through a buffer.
@@ -1149,10 +1157,18 @@ private:
             if (!e.file_counted) return E_DSTORAGE_FILE_NOT_OPEN;
         }
         if (r.SourceSize == 0) return S_OK;  // nothing to move; the reference does not say this fails
-        if (memory) return guarded_move(r.Destination, r.Source, r.SourceSize) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
-        // ReadFile writes the destination from the kernel, which a guarded page would refuse (src/write_tracker.h).
-        bootytrap::write_tracker::prepare_write(r.Destination, r.SourceSize);
-        return read_file_range(e.file->handle(), r.FileOffset, r.Destination, r.SourceSize);
+        HRESULT hr = S_OK;
+        if (memory) {
+            hr = guarded_move(r.Destination, r.Source, r.SourceSize) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
+        } else {
+            // ReadFile writes the destination from the kernel, which a guarded page would refuse (src/write_tracker.h).
+            bootytrap::write_tracker::prepare_write(r.Destination, r.SourceSize);
+            hr = read_file_range(e.file->handle(), r.FileOffset, r.Destination, r.SourceSize);
+        }
+        if (SUCCEEDED(hr))
+            if (const rt::dstorage::VaWritten written = g_va_written.load(std::memory_order_acquire))
+                written(reinterpret_cast<std::uint64_t>(r.Destination), r.SourceSize);
+        return hr;
     }
 
     void set_pending(int delta) {
@@ -1402,6 +1418,7 @@ HRESULT WINAPI dstorage_get_factory(REFIID riid, void** ppv) {
 }  // namespace
 
 void rt::dstorage::set_pages_io(PagesIo io) { g_pages_io.store(io, std::memory_order_release); }
+void rt::dstorage::set_va_written(VaWritten written) { g_va_written.store(written, std::memory_order_release); }
 
 // The console module names; docs/directstorage.md has the evidence and the confidence for each.
 SHIM_TABLE(dstorage,
