@@ -16622,6 +16622,7 @@ def _assemble_promoting(mc_command, text, mattr):
             lines[i] = f"{m.group(1)}{m.group(2)}_e64{m.group(4) or ''}"
             changed = True
         if not changed:
+            _assemble_promoting.last_error = next((ln for ln in r.stderr.splitlines() if "error:" in ln), "")
             return None
     return None
 
@@ -16658,7 +16659,8 @@ def rust_translate(path):
                 if code is not None:
                     break
             if code is None:
-                raise Unsupported("rust: llvm-mc could not assemble the listing")
+                why = getattr(_assemble_promoting, "last_error", "")
+                raise Unsupported("rust: llvm-mc could not assemble the listing" + (": " + why if why else ""))
             text = header + "\n" + code
         with open(os.path.join(tmp, "disasm", name + ".s"), "w", encoding="utf-8", newline="\n") as f:
             f.write(text)

@@ -232,35 +232,51 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
             l.write_f64(w, r)
         })(),
         "v_frexp_mant_f64" | "v_frexp_exp_i32_f64" => frexp_f64(l, w, name == "v_frexp_mant_f64"),
-        // S0 * 2^S1, S1 clamped to [-2100, 2100] (past any f64's reach) in two exact power-of-two multiplies, each
-        // rounded to nearest even as the hardware's one is
+        // S0 * 2^S1, S1 clamped to [-2100, 2100] (past any f64's reach) and split in three parts of the same sign,
+        // each at most 700: every factor 2^part is a normal f64, the products before the last exact, and only the
+        // last can round (to nearest even), as the hardware's one rounding does
         "v_ldexp_f64" => (|| {
             let f64t = l.m.float(64);
-            let x = l.src_f64(v, 0)?;
+            let (xlo, xhi) = f64_bits(l, w, 0)?;
+            let xbits = join64(l, xlo, xhi);
+            let x = l.op(Op::Bitcast, f64t, &[xbits]);
             let n = l.src_u(v, 1)?;
             let sint = l.sint();
-            let ni = l.op(Op::Bitcast, sint, &[n]);
-            let (lo, hi) = (l.u((-2100i32) as u32), l.u(2100));
-            let (lo, hi) = (
-                l.op(Op::Bitcast, sint, &[lo]),
-                l.op(Op::Bitcast, sint, &[hi]),
-            );
-            let nc = l.ext(sint, Glsl::SClamp, &[ni, lo, hi]);
-            let k2 = l.u(2);
-            let k2 = l.op(Op::Bitcast, sint, &[k2]);
-            let a = l.op(Op::SDiv, sint, &[nc, k2]);
-            let b = l.op(Op::ISub, sint, &[nc, a]);
-            let p = |l: &mut Lower, e: Id| {
-                // 2^e for |e| <= 1050 as the f64 bits (1023 + e) << 52, below the normal range a denormal
-                let ef = l.op(Op::ConvertSToF, f64t, &[e]);
-                let two = l.constant_f64(2.0);
-                l.ext(f64t, Glsl::Pow, &[two, ef])
+            let ci = |l: &mut Lower, k: i32| {
+                let u = l.u(k as u32);
+                l.op(Op::Bitcast, sint, &[u])
             };
-            let pa = p(l, a);
-            let pb = p(l, b);
-            let m1 = l.op(Op::FMul, f64t, &[x, pa]);
-            let r = l.op(Op::FMul, f64t, &[m1, pb]);
-            l.write_f64(w, r)
+            let ni = l.op(Op::Bitcast, sint, &[n]);
+            let (lo, hi) = (ci(l, -2100), ci(l, 2100));
+            let nc = l.ext(sint, Glsl::SClamp, &[ni, lo, hi]);
+            let (k3, k2) = (ci(l, 3), ci(l, 2));
+            let a = l.op(Op::SDiv, sint, &[nc, k3]);
+            let rest = l.op(Op::ISub, sint, &[nc, a]);
+            let b = l.op(Op::SDiv, sint, &[rest, k2]);
+            let c = l.op(Op::ISub, sint, &[rest, b]);
+            let mut r = x;
+            for e in [a, b, c] {
+                // 2^e as the bits (e + 1023) << 52
+                let k1023 = ci(l, 1023);
+                let biased = l.op(Op::IAdd, sint, &[e, k1023]);
+                let bu = l.op(Op::Bitcast, l.t.uint, &[biased]);
+                let wide = l.op(Op::UConvert, l.t.ulong, &[bu]);
+                let k52 = l.ul(52);
+                let bits = l.op(Op::ShiftLeftLogical, l.t.ulong, &[wide, k52]);
+                let p = l.op(Op::Bitcast, f64t, &[bits]);
+                r = l.op(Op::FMul, f64t, &[r, p]);
+            }
+            // +-0, inf and NaN (quiet or signaling) pass unchanged; a multiply would quiet the NaN
+            let kexp = l.ul(0x7FF0_0000_0000_0000);
+            let e = l.op(Op::BitwiseAnd, l.t.ulong, &[xbits, kexp]);
+            let top = l.bop(Op::IEqual, &[e, kexp]);
+            let kmag = l.ul(0x7FFF_FFFF_FFFF_FFFF);
+            let mag = l.op(Op::BitwiseAnd, l.t.ulong, &[xbits, kmag]);
+            let z = l.ul(0);
+            let zero = l.bop(Op::IEqual, &[mag, z]);
+            let keep = l.bop(Op::LogicalOr, &[top, zero]);
+            let r = l.op(Op::Select, f64t, &[keep, x, r]);
+            write_f64_no_omod(l, w, r)
         })(),
         _ => return None,
     };
@@ -490,6 +506,19 @@ fn frexp_ldexp_f16(l: &mut Lower, name: &str, w: &V) -> R {
 fn f64_bits(l: &mut Lower, w: &V, k: usize) -> R<(Id, Id)> {
     let v = w.v;
     let o = *v.src.get(k).ok_or(())?;
+    // a float inline constant is the double's bits
+    if let victory_shader::gfx10::Operand::Const(c @ 240..=247) = o {
+        let f = [0.5f64, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0][usize::from(c - 240)];
+        let b = f.to_bits();
+        let mut hi = (b >> 32) as u32;
+        if v.abs >> k & 1 != 0 {
+            hi &= 0x7FFF_FFFF;
+        }
+        if v.neg >> k & 1 != 0 {
+            hi ^= 0x8000_0000;
+        }
+        return Ok((l.u(b as u32), l.u(hi)));
+    }
     let (lo, mut hi) = (l.word(&o, 0)?, l.word(&o, 1)?);
     if let victory_shader::gfx10::Operand::Literal(x) = o {
         // a 64-bit operand's literal is its high dword
@@ -537,6 +566,22 @@ fn class64(l: &mut Lower, lo: Id, hi: Id) -> Id {
     let low = l.select_u(man0, zero, denorm);
     let r = l.select_u(bottom, low, normal);
     l.select_u(top, special, r)
+}
+
+// An f64 result whose VOP3 omod the hardware ignores under the game's MODE (denorm16_64 = 3, measured on gfx1036 by
+// tools/rdna2spirv.py for v_div_fixup_f64, v_frexp_mant_f64 and v_ldexp_f64); clamp still applies
+fn write_f64_no_omod(l: &mut Lower, w: &V, d: Id) -> R {
+    let plain = victory_shader::gfx10::Valu {
+        omod: 0,
+        ..w.v.clone()
+    };
+    l.write_f64(
+        &V {
+            v: &plain,
+            guard: w.guard,
+        },
+        d,
+    )
 }
 
 // div_fixup at 16 and 64 bits (tools/rdna2spirv.py): NaN(S2) -> S2, NaN(S1) -> S1, 0/0 or inf/inf -> -qNaN,
@@ -593,7 +638,22 @@ fn div_fixup(l: &mut Lower, w: &V, wide: bool) -> R {
     let zz = l.bop(Op::LogicalAnd, &[z1, z2]);
     let ii = l.bop(Op::LogicalAnd, &[inf1, inf2]);
     let ind = l.bop(Op::LogicalOr, &[zz, ii]);
-    let zero = l.bop(Op::LogicalOr, &[inf1, z2]);
+    let mut zero = l.bop(Op::LogicalOr, &[inf1, z2]);
+    if wide {
+        // e(S2) - e(S1) <= -1076 underflows to +-0, no overflow check (measured on gfx1036)
+        let (k52, k7ff) = (l.ul(52), l.ul(0x7FF));
+        let e = |l: &mut Lower, x: Id| {
+            let sh = l.op(Op::ShiftRightLogical, ty, &[x, k52]);
+            l.op(Op::BitwiseAnd, ty, &[sh, k7ff])
+        };
+        let (e1, e2) = (e(l, s[1]), e(l, s[2]));
+        let d = l.op(Op::ISub, ty, &[e2, e1]);
+        let slong = l.m.int(64, true);
+        let di = l.op(Op::Bitcast, slong, &[d]);
+        let lim = l.m.constant64(slong, (-1075i64) as u64);
+        let uf = l.bop(Op::SLessThan, &[di, lim]);
+        zero = l.bop(Op::LogicalOr, &[zero, uf]);
+    }
     let i1 = l.bop(Op::LogicalOr, &[z1, inf2]);
     let to_inf = l.bop(Op::LogicalOr, &[i1, nan0]);
     let sel = |l: &mut Lower, c: Id, a: Id, b: Id| l.op(Op::Select, ty, &[c, a, b]);
@@ -606,17 +666,7 @@ fn div_fixup(l: &mut Lower, w: &V, wide: bool) -> R {
     if wide {
         let f64t = l.m.float(64);
         let d = l.op(Op::Bitcast, f64t, &[r]);
-        let plain = victory_shader::gfx10::Valu {
-            omod: 0,
-            ..v.clone()
-        };
-        return l.write_f64(
-            &V {
-                v: &plain,
-                guard: w.guard,
-            },
-            d,
-        );
+        return write_f64_no_omod(l, w, d);
     }
     let h = if v.clamp {
         let f = l.f16_to_f32(r);
@@ -685,5 +735,5 @@ fn frexp_f64(l: &mut Lower, w: &V, mant: bool) -> R {
     };
     let f64t = l.m.float(64);
     let d = l.op(Op::Bitcast, f64t, &[r]);
-    l.write_f64(w, d)
+    write_f64_no_omod(l, w, d)
 }
