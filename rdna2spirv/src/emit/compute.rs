@@ -1198,7 +1198,9 @@ impl Lower<'_> {
                 }
                 Reg::S(ir::EXEC) => Some(exec_lo),
                 Reg::S(127) => Some(exec_hi),
-                // Read before written: what the console leaves there is no contract, zero is as good as any
+                // Read before written: what the console leaves there is no contract, zero (SCC false) is as good
+                // as any
+                Reg::Scc => Some(self.bk(false)),
                 _ => Some(self.u(0)),
             };
             if let Some(x) = x {
