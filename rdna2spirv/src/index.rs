@@ -4,7 +4,6 @@ use serde_json::{Map, Value, json};
 
 use crate::emit::Emitted;
 use crate::front::Source;
-use crate::pystr::Json;
 use crate::spirv::enums::Capability;
 
 /// The device feature a capability needs (tools/rdna2spirv.py shader_meta, plus the ones only the Rust translator
@@ -94,18 +93,6 @@ fn scan(words: &[u32]) -> Module {
         i += n;
     }
     m
-}
-
-pub fn to_value(j: &Json) -> Value {
-    match j {
-        Json::Null => Value::Null,
-        Json::Bool(b) => Value::Bool(*b),
-        Json::Int(i) => i64::try_from(*i).map_or_else(|_| json!(*i as f64), |v| json!(v)),
-        Json::Float(f) => json!(f),
-        Json::Str(s) => Value::String(s.clone()),
-        Json::List(l) => Value::Array(l.iter().map(to_value).collect()),
-        Json::Map(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), to_value(v))).collect()),
-    }
 }
 
 fn sha256(path: &std::path::Path) -> Option<String> {

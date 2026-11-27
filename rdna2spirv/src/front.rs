@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::listing;
-use crate::prelude::{self, Unsupported};
+use crate::sidecar::{self, Unsupported};
 
 pub struct Source {
     pub name: String,
@@ -236,7 +236,7 @@ fn ps(path: &str, name: &str) -> Result<Ps, Unsupported> {
         .collect();
     targets.sort_unstable();
     targets.dedup();
-    let (fssm_p, _, _) = prelude::native_paths(path, name);
+    let (fssm_p, _, _) = sidecar::native_paths(path, name);
     let blob = std::fs::read(fssm_p).unwrap_or_default();
     let (interpolants, fp16) = crate::fssm::interpolants(&blob);
     let flat = crate::fssm::read_methods(&blob)
@@ -271,7 +271,7 @@ pub struct Cs {
 fn cs(path: &str, name: &str) -> Result<Cs, Unsupported> {
     // COMPUTE_PGM_RSRC2: USER_SGPR [5:1], TGID_X/Y/Z_EN [9:7], TG_SIZE_EN [10], TIDIG_COMP_CNT [12:11], LDS_SIZE
     // [23:15] in 512-byte units
-    let (rsrc2, x, y, z) = crate::codegen::translate::cs_dispatch_state(path, name)?;
+    let (rsrc2, x, y, z) = crate::sidecar::cs_dispatch_state(path, name)?;
     let size = [x, y, z].map(|v| u32::try_from(v).unwrap_or(0));
     if !(1..=1024).contains(&(size[0] * size[1] * size[2])) {
         return Err(Unsupported("CS group size".into()));
@@ -289,7 +289,7 @@ fn cs(path: &str, name: &str) -> Result<Cs, Unsupported> {
 pub fn load(path: &str) -> Result<Source, Unsupported> {
     let text = std::fs::read_to_string(path).map_err(|e| Unsupported(format!("read: {e}")))?;
     let lst = listing::read(path, &text);
-    let stage = prelude::stage_of(&lst.name, path);
+    let stage = sidecar::stage_of(&lst.name, path);
     if !["vs", "ps", "cs", "ms", "gs"].contains(&stage.as_str()) {
         return Err(Unsupported(format!("stage {stage}")));
     }
@@ -350,7 +350,7 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
 // code reads as (tools/rdna2spirv.py prelude)
 fn wave64(path: &str, lst: &listing::Listing, stage: &str) -> Result<bool, Unsupported> {
     let (code64, code32, strict64) = lst.wave_marks();
-    let (fssm_p, _, _) = prelude::native_paths(path, &lst.name);
+    let (fssm_p, _, _) = sidecar::native_paths(path, &lst.name);
     let fssm_ws = std::fs::read(&fssm_p).ok().and_then(|b| {
         crate::fssm::wave_size(&b[..b.len().min(crate::fssm::WAVE_FLAGS_OFFSET + 4)])
     });
@@ -364,7 +364,7 @@ fn wave64(path: &str, lst: &listing::Listing, stage: &str) -> Result<bool, Unsup
         }
         return Ok(ws == 64);
     }
-    if let Some(ws) = prelude::fspx_wave_size(path, &lst.name) {
+    if let Some(ws) = sidecar::fspx_wave_size(path, &lst.name) {
         if ws == 32 && strict64 {
             return bad("FSPX wave32 dispatch state contradicts wave64 code");
         }
@@ -398,7 +398,7 @@ fn no_halts(code: &mut [u8], parsed: &listing::Listing) {
 fn blob_code(path: &str, parsed: &listing::Listing) -> Option<Vec<u8>> {
     let end = usize::try_from(parsed.code_end?).ok()?;
     let start = usize::try_from(parsed.code_start).ok()?;
-    let blob = prelude::native_blob(path, &parsed.name).ok()?;
+    let blob = sidecar::native_blob(path, &parsed.name).ok()?;
     (start < end && end <= blob.len()).then(|| blob[start..end].to_vec())
 }
 
@@ -454,7 +454,7 @@ fn listing_code(parsed: &listing::Listing) -> Result<Vec<u8>, Unsupported> {
 }
 
 fn fspx_vgprs(path: &str, name: &str) -> Option<u16> {
-    let (_, _, json) = prelude::native_paths(path, name);
+    let (_, _, json) = sidecar::native_paths(path, name);
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(json).ok()?).ok()?;
     u16::try_from(v.get("vgprs")?.as_u64()?).ok()
 }
