@@ -1162,7 +1162,7 @@ impl Lower<'_> {
         };
         let x = match w.guard {
             Some(g) => {
-                let c = self.boolean(g);
+                let c = self.guard_on(g);
                 let old = self.get(r);
                 self.select_u(c, x, old)
             }
@@ -1181,7 +1181,7 @@ impl Lower<'_> {
 
     pub(super) fn guard_bool(&mut self, w: &V) -> Id {
         match w.guard {
-            Some(g) => self.boolean(g),
+            Some(g) => self.guard_on(g),
             None => self.bk(true),
         }
     }
@@ -1207,18 +1207,13 @@ impl Lower<'_> {
     }
 
     // The lane's bit of a lane-mask source: the Bool the structure knows for it, else its data
-    pub(super) fn mask_src(&mut self, inst: &Inst, o: &Operand) -> R<Id> {
+    pub(super) fn mask_src(&mut self, _inst: &Inst, o: &Operand) -> R<Id> {
         let Operand::Scalar { code, .. } = *o else {
             let x = self.word(o, 0)?;
             return Ok(self.lane_bit(x, None));
         };
         if code == NULL {
             return Ok(self.bk(false));
-        }
-        if let Some(v) = inst.read(Reg::S(code)) {
-            if let Some(&b) = self.st.masks.get(&v).or_else(|| self.st.other.get(&v)) {
-                return Ok(self.boolean(b));
-            }
         }
         let lo = self.word(o, 0)?;
         let hi = if self.wave64 {
@@ -1795,7 +1790,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             let r = match guard {
                 None => l.broadcast_first(x),
                 Some(g) => {
-                    let on = l.boolean(g);
+                    let on = l.guard_on(g);
                     let (lo, hi) = l.ballot(on);
                     let first = l.lowest_lane(lo, hi);
                     l.broadcast(x, first)
@@ -1955,7 +1950,7 @@ impl Lower<'_> {
     ) -> (Id, Id) {
         let on = match guard {
             _ if fi => self.bk(true),
-            Some(g) => self.boolean(g),
+            Some(g) => self.guard_on(g),
             None => self.bk(true),
         };
         let (lo, hi) = self.ballot(on);

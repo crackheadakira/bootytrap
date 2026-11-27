@@ -160,14 +160,45 @@ int main(int argc, char** argv) {
     }
     f2.features.shaderInt64 = int64 ? VK_TRUE : VK_FALSE;
     f2.pNext = &f12;
+    // VKC_SUBGROUP_SIZE (check.py: the wave size the translator recorded), as vk_compute_test and the runtime's PSOs
+    // request it: a wave32 shader left to the device's default runs 64-wide on AMD
+    const char* sg_env = std::getenv("VKC_SUBGROUP_SIZE");
+    const uint32_t req_sg = sg_env ? uint32_t(std::atoi(sg_env)) : 0u;
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT sgf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+    bool size_control = false;
+    if (req_sg) {
+        LOADI(vkGetPhysicalDeviceProperties2);
+        LOADI(vkGetPhysicalDeviceFeatures2);
+        VkPhysicalDeviceSubgroupSizeControlPropertiesEXT sgp{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        props.pNext = &sgp;
+        vkGetPhysicalDeviceProperties2(pd, &props);
+        VkPhysicalDeviceSubgroupSizeControlFeaturesEXT have_sg{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 have2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        have2.pNext = &have_sg;
+        vkGetPhysicalDeviceFeatures2(pd, &have2);
+        size_control = have_sg.subgroupSizeControl && req_sg >= sgp.minSubgroupSize && req_sg <= sgp.maxSubgroupSize &&
+                       (sgp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+        if (size_control) {
+            sgf.subgroupSizeControl = VK_TRUE;
+            sgf.pNext = f12.pNext;
+            f12.pNext = &sgf;
+        }
+    }
     bootytrap::vk_test::ShaderFma fma;      // OpFmaKHR (rdna2spirv.py --fma khr)
     fma.query(gipa, inst, pd);
     if (!fma.accepts(code.data(), code.size(), argv[1])) return 77;
     fma.link_after(&f2);
     const char* fma_extension = fma.extension();
+    const char* extensions[2];
+    uint32_t extension_count = 0;
+    if (fma.supported()) extensions[extension_count++] = fma_extension;
+    if (size_control) extensions[extension_count++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci; dci.pNext = &f2;
-    if (fma.supported()) { dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = &fma_extension; }
+    dci.enabledExtensionCount = extension_count; dci.ppEnabledExtensionNames = extension_count ? extensions : nullptr;
     VkDevice dev;
     CHECK(vkCreateDevice(pd, &dci, nullptr, &dev));
 #define LOADD(name) auto name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(dev, #name))
@@ -370,6 +401,10 @@ int main(int argc, char** argv) {
     VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sm; cpi.stage.pName = "main";
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT req_size{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT};
+    req_size.requiredSubgroupSize = req_sg;
+    if (size_control) cpi.stage.pNext = &req_size;
     cpi.layout = pl;
     VkPipeline pipe; CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe));
 
