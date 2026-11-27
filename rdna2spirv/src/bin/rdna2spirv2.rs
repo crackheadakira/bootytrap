@@ -92,7 +92,9 @@ fn one(path: &str, cf: Option<&PathBuf>, out: Option<&PathBuf>, t: &Mutex<Tally>
         match r {
             Ok(words) => {
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                if std::fs::write(dir.join(format!("{name}.spv")), bytes).is_ok() {
+                if dir.as_os_str() == "-"
+                    || std::fs::write(dir.join(format!("{name}.spv")), bytes).is_ok()
+                {
                     t.emitted += 1;
                 }
             }
@@ -254,7 +256,7 @@ fn main() {
         .position(|a| a == "--emit")
         .and_then(|i| rest.get(i + 1))
         .map(PathBuf::from);
-    for d in cf.iter().chain(&out) {
+    for d in cf.iter().chain(&out).filter(|d| d.as_os_str() != "-") {
         let _ = std::fs::create_dir_all(d);
     }
     let listings = front::listings(&PathBuf::from(&dir));

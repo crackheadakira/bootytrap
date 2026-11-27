@@ -1115,6 +1115,51 @@ impl Lower<'_> {
         Ok(f)
     }
 
+    // A subnormal reads as signed zero: v_mad/v_mac and the legacy multiplies flush whatever MODE says
+    pub(super) fn flush_f32(&mut self, f: Id) -> Id {
+        let a = self.ext(self.t.float, Glsl::FAbs, &[f]);
+        let min = self.fk(f32::MIN_POSITIVE);
+        let small = self.bop(Op::FOrdLessThan, &[a, min]);
+        let u = self.tou(f);
+        let sign = self.u(0x8000_0000);
+        let s = self.uop(Op::BitwiseAnd, &[u, sign]);
+        let z = self.tof(s);
+        self.op(Op::Select, self.t.float, &[small, z, f])
+    }
+
+    // 0 times anything (inf, NaN) is 0, after the operand flush; the product flushed
+    pub(super) fn legacy_mul(&mut self, a: Id, b: Id) -> Id {
+        let (a, b) = (self.flush_f32(a), self.flush_f32(b));
+        let m = self.fop(Op::FMul, &[a, b]);
+        let m = self.flush_f32(m);
+        let z = self.fk(0.0);
+        let za = self.bop(Op::FOrdEqual, &[a, z]);
+        let zb = self.bop(Op::FOrdEqual, &[b, z]);
+        let either = self.bop(Op::LogicalOr, &[za, zb]);
+        self.op(Op::Select, self.t.float, &[either, z, m])
+    }
+
+    // sin/cos of x turns: reduced in turns first (x - RoundEven(x) is exact, a zero keeps its sign), and +0 where
+    // the hardware is exact, sin at an odd half turn and cos at an odd quarter turn
+    pub(super) fn turns(&mut self, x: Id, sin: bool) -> Id {
+        let rnd = self.ext(self.t.float, Glsl::RoundEven, &[x]);
+        let d = self.fop(Op::FSub, &[x, rnd]);
+        let z = self.fk(0.0);
+        let zero = self.bop(Op::FOrdEqual, &[x, z]);
+        let t = self.op(Op::Select, self.t.float, &[zero, x, d]);
+        let k = self.fk(std::f32::consts::TAU);
+        let arg = self.fop(Op::FMul, &[t, k]);
+        let r = self.ext(
+            self.t.float,
+            if sin { Glsl::Sin } else { Glsl::Cos },
+            &[arg],
+        );
+        let ad = self.ext(self.t.float, Glsl::FAbs, &[d]);
+        let at = self.fk(if sin { 0.5 } else { 0.25 });
+        let hit = self.bop(Op::FOrdEqual, &[ad, at]);
+        self.op(Op::Select, self.t.float, &[hit, z, r])
+    }
+
     // Output modifier, then clamp to [0, 1]
     pub(super) fn out_f(&mut self, v: &Valu, mut f: Id) -> Id {
         if v.omod != 0 {
@@ -1313,15 +1358,18 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         "v_subrev_f32" => f2(l, Op::FSub, true),
         "v_mul_f32" => f2(l, Op::FMul, false),
         "v_mul_legacy_f32" => {
-            // 0 times anything (inf, NaN) is 0
             let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
-            let r = l.fop(Op::FMul, &[a, b]);
-            let z = l.fk(0.0);
-            let za = l.bop(Op::FOrdEqual, &[a, z]);
-            let zb = l.bop(Op::FOrdEqual, &[b, z]);
-            let either = l.bop(Op::LogicalOr, &[za, zb]);
-            let r = l.op(Op::Select, l.t.float, &[either, z, r]);
-            let r = l.out_f(v, r);
+            let r = l.legacy_mul(a, b);
+            let o = l.out_f(v, r);
+            let o = l.tof(o);
+            let mut r = l.flush_f32(o);
+            if v.omod != 0 {
+                // omod with IEEE off makes -0 +0
+                let z = l.fk(0.0);
+                let is_z = l.bop(Op::FOrdEqual, &[r, z]);
+                r = l.op(Op::Select, l.t.float, &[is_z, z, r]);
+            }
+            let r = l.tou(r);
             l.write_v(&w, 0, r)
         }
         "v_max_f32" | "v_min_f32" => {
@@ -1374,20 +1422,30 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         }
         "v_mac_f32" | "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mac_legacy_f32"
         | "v_mad_legacy_f32" => {
-            if name.contains("legacy") {
-                return Err(());
-            }
             let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
-            let c = if name == "v_mac_f32" {
+            let (a, b) = (l.flush_f32(a), l.flush_f32(b));
+            let c = if name.starts_with("v_mac") {
                 let Some(d) = v.dst else { return Err(()) };
                 let u = l.word(&d, 0)?;
                 l.tof(u)
             } else {
                 l.src_f(v, 2)?
             };
-            let p = l.fop(Op::FMul, &[a, b]);
+            let c = l.flush_f32(c);
+            let p = if name.contains("legacy") {
+                l.legacy_mul(a, b)
+            } else {
+                let p = l.fop(Op::FMul, &[a, b]);
+                l.flush_f32(p)
+            };
             let r = l.fop(Op::FAdd, &[p, c]);
-            let r = l.out_f(v, r);
+            let mut r = l.flush_f32(r);
+            if v.omod != 0 || v.clamp {
+                let o = l.out_f(v, r);
+                let o = l.tof(o);
+                r = l.flush_f32(o);
+            }
+            let r = l.tou(r);
             l.write_v(&w, 0, r)
         }
         "v_rcp_f32" | "v_rcp_iflag_f32" => {
@@ -1407,19 +1465,8 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         "v_trunc_f32" => f1(l, Glsl::Trunc),
         "v_rndne_f32" => f1(l, Glsl::RoundEven),
         "v_sin_f32" | "v_cos_f32" => {
-            // The argument is in turns
             let x = l.src_f(v, 0)?;
-            let k = l.fk(std::f32::consts::TAU);
-            let x = l.fop(Op::FMul, &[x, k]);
-            let r = l.ext(
-                l.t.float,
-                if name == "v_sin_f32" {
-                    Glsl::Sin
-                } else {
-                    Glsl::Cos
-                },
-                &[x],
-            );
+            let r = l.turns(x, name == "v_sin_f32");
             let r = l.out_f(v, r);
             l.write_v(&w, 0, r)
         }
@@ -1620,6 +1667,45 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             let e = l.uop(Op::BitwiseAnd, &[na, c]);
             let r = l.uop(Op::BitwiseOr, &[t, e]);
             l.write_v(&w, 0, r)
+        }
+        "v_perm_b32" => {
+            // selector byte: 0-7 a byte of {src0, src1}, 8-11 a 16-bit half's sign, 12 zero, 13+ 0xff
+            let (a, b, c) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let x = join64(l, b, a);
+            let mut out = l.u(0);
+            for i in 0..4u32 {
+                let (o, k8) = (l.u(8 * i), l.u(8));
+                let sb = l.uop(Op::BitFieldUExtract, &[c, o, k8]);
+                let k7 = l.u(7);
+                let lo3 = l.uop(Op::BitwiseAnd, &[sb, k7]);
+                let k3s = l.u(3);
+                let sh = l.uop(Op::ShiftLeftLogical, &[lo3, k3s]);
+                let pick = l.op(Op::ShiftRightLogical, l.t.ulong, &[x, sh]);
+                let pick = l.uop(Op::UConvert, &[pick]);
+                let k3 = l.u(3);
+                let half = l.uop(Op::BitwiseAnd, &[sb, k3]);
+                let (k4, k15) = (l.u(4), l.u(15));
+                let bit = l.uop(Op::ShiftLeftLogical, &[half, k4]);
+                let bit = l.uop(Op::IAdd, &[bit, k15]);
+                let sign = l.op(Op::ShiftRightLogical, l.t.ulong, &[x, bit]);
+                let sign = l.uop(Op::UConvert, &[sign]);
+                let (one, ff, z) = (l.u(1), l.u(0xff), l.u(0));
+                let sign = l.uop(Op::BitwiseAnd, &[sign, one]);
+                let sign = l.uop(Op::IMul, &[sign, ff]);
+                let k13 = l.u(13);
+                let big = l.bop(Op::UGreaterThanEqual, &[sb, k13]);
+                let fixed = l.op(Op::Select, l.t.uint, &[big, ff, z]);
+                let kfc = l.u(0xfc);
+                let hi = l.uop(Op::BitwiseAnd, &[sb, kfc]);
+                let is_sign = l.bop(Op::IEqual, &[hi, k8]);
+                let fixed = l.op(Op::Select, l.t.uint, &[is_sign, sign, fixed]);
+                let byte = l.bop(Op::ULessThan, &[sb, k8]);
+                let val = l.op(Op::Select, l.t.uint, &[byte, pick, fixed]);
+                let val = l.uop(Op::BitwiseAnd, &[val, ff]);
+                let val = l.uop(Op::ShiftLeftLogical, &[val, o]);
+                out = l.uop(Op::BitwiseOr, &[out, val]);
+            }
+            l.write_v(&w, 0, out)
         }
         "v_bfm_b32" => {
             let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);

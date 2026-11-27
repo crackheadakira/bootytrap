@@ -1,4 +1,4 @@
-use victory_shader::gfx10::Operand;
+use victory_shader::gfx10::{Encoding, Operand};
 use victory_shader::ir::{Inst, Reg};
 
 use super::compute::Lower;
@@ -60,6 +60,95 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                 l.write_half(w, h)
             })()
         }
+        "v_lshrrev_b16" | "v_lshlrev_b16" | "v_ashrrev_i16" | "v_add_u16" | "v_sub_u16"
+        | "v_subrev_u16" | "v_mul_lo_u16" | "v_max_u16" | "v_min_u16" | "v_max_i16"
+        | "v_min_i16" | "v_add_nc_u16" | "v_sub_nc_u16" | "v_add_nc_i16" | "v_sub_nc_i16" => {
+            (|| {
+                let signed = name.ends_with("i16");
+                let (x, y) = (l.half_int(w, 0, signed)?, l.half_int(w, 1, signed)?);
+                let r = match name {
+                    "v_lshrrev_b16" | "v_lshlrev_b16" | "v_ashrrev_i16" => {
+                        let k15 = l.u(15);
+                        let sh = l.uop(Op::BitwiseAnd, &[x, k15]);
+                        let op = match name {
+                            "v_lshrrev_b16" => Op::ShiftRightLogical,
+                            "v_lshlrev_b16" => Op::ShiftLeftLogical,
+                            _ => Op::ShiftRightArithmetic,
+                        };
+                        l.uop(op, &[y, sh])
+                    }
+                    "v_add_u16" | "v_add_nc_u16" | "v_add_nc_i16" => l.uop(Op::IAdd, &[x, y]),
+                    "v_sub_u16" | "v_sub_nc_u16" | "v_sub_nc_i16" => l.uop(Op::ISub, &[x, y]),
+                    "v_subrev_u16" => l.uop(Op::ISub, &[y, x]),
+                    "v_mul_lo_u16" => l.uop(Op::IMul, &[x, y]),
+                    "v_max_u16" => l.ext(l.t.uint, Glsl::UMax, &[x, y]),
+                    "v_min_u16" => l.ext(l.t.uint, Glsl::UMin, &[x, y]),
+                    "v_max_i16" => l.ext(l.t.uint, Glsl::SMax, &[x, y]),
+                    _ => l.ext(l.t.uint, Glsl::SMin, &[x, y]),
+                };
+                let r = if v.clamp {
+                    match name {
+                        // the exact sum of the 16-bit values saturates
+                        "v_add_u16" | "v_add_nc_u16" => {
+                            let m = l.u(0xFFFF);
+                            l.ext(l.t.uint, Glsl::UMin, &[r, m])
+                        }
+                        "v_sub_u16" | "v_sub_nc_u16" | "v_subrev_u16" => {
+                            let (z, m) = (l.u(0), l.u(0xFFFF));
+                            let under = l.bop(Op::UGreaterThan, &[r, m]);
+                            l.select_u(under, z, r)
+                        }
+                        "v_add_nc_i16" | "v_sub_nc_i16" => {
+                            let (lo, hi) = (l.u(0xFFFF_8000), l.u(0x7FFF));
+                            let r = l.ext(l.t.uint, Glsl::SMax, &[r, lo]);
+                            l.ext(l.t.uint, Glsl::SMin, &[r, hi])
+                        }
+                        _ => return Err(()),
+                    }
+                } else {
+                    r
+                };
+                let m = l.u(0xFFFF);
+                let r = l.uop(Op::BitwiseAnd, &[r, m]);
+                l.write_lo16(inst, w, r)
+            })()
+        }
+        "v_pk_lshlrev_b16" | "v_pk_lshrrev_b16" | "v_pk_ashrrev_i16" => (|| {
+            if v.clamp || v.neg != 0 || v.neg_hi != 0 {
+                return Err(());
+            }
+            let signed = name.ends_with("i16");
+            let (amt, val) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let mut halves = [0; 2];
+            for (h, sel) in [v.opsel, v.opsel_hi].into_iter().enumerate() {
+                let (k15, k16, z) = (l.u(15), l.u(16), l.u(0));
+                let a = if sel & 1 != 0 {
+                    l.uop(Op::ShiftRightLogical, &[amt, k16])
+                } else {
+                    amt
+                };
+                let a = l.uop(Op::BitwiseAnd, &[a, k15]);
+                // high halves by a shift, not a field extract at 16 (a driver miscompiled that)
+                let x = match (sel >> 1 & 1 != 0, signed) {
+                    (true, true) => l.uop(Op::ShiftRightArithmetic, &[val, k16]),
+                    (true, false) => l.uop(Op::ShiftRightLogical, &[val, k16]),
+                    (false, true) => l.uop(Op::BitFieldSExtract, &[val, z, k16]),
+                    (false, false) => l.uop(Op::BitFieldUExtract, &[val, z, k16]),
+                };
+                let op = match name {
+                    "v_pk_lshlrev_b16" => Op::ShiftLeftLogical,
+                    "v_pk_lshrrev_b16" => Op::ShiftRightLogical,
+                    _ => Op::ShiftRightArithmetic,
+                };
+                let r = l.uop(op, &[x, a]);
+                let m = l.u(0xFFFF);
+                halves[h] = l.uop(Op::BitwiseAnd, &[r, m]);
+            }
+            let k16 = l.u(16);
+            let hi = l.uop(Op::ShiftLeftLogical, &[halves[1], k16]);
+            let r = l.uop(Op::BitwiseOr, &[halves[0], hi]);
+            l.write_v(w, 0, r)
+        })(),
         "v_mad_u32_u16" | "v_mad_i32_i16" => (|| {
             let signed = name == "v_mad_i32_i16";
             let (a, b) = (l.half_int(w, 0, signed)?, l.half_int(w, 1, signed)?);
@@ -104,6 +193,14 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                 guard: w.guard,
             };
             l.write_v(&plain, 0, r)
+        })(),
+        // sin ignores MODE rounding on hardware; cos is assumed the same
+        "v_sin_f16" | "v_cos_f16" => (|| {
+            let x = l.half_f(w, 0)?;
+            let r = l.turns(x, name == "v_sin_f16");
+            let r = l.f16_omod_clamp(w, r);
+            let h = l.f16_bits(r, false);
+            l.write_half(w, h)
         })(),
         "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_exp_f16" | "v_log_f16" => (|| {
             let x = l.half_f(w, 0)?;
@@ -678,6 +775,15 @@ impl Lower<'_> {
 
     /// A 16-bit result into the destination's low half, or its high half with op_sel bit 3 or an SDWA WORD_1
     /// select; the other half is kept (GFX10), or zero with an SDWA pad
+    // A 16-bit integer result: VOP3 keeps the other half (op_sel picks the half), VOP2 zeroes the high half
+    fn write_lo16(&mut self, inst: &Inst, w: &V, x: Id) -> R {
+        if inst.machine.encoding == Encoding::Vop3 || w.v.sdwa.is_some() {
+            self.write_half(w, x)
+        } else {
+            self.write_v(w, 0, x)
+        }
+    }
+
     pub(super) fn write_half(&mut self, w: &V, x: Id) -> R {
         self.write_half_at(w, x, None)
     }

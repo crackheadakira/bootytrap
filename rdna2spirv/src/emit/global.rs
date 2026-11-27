@@ -208,7 +208,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             let merge = l.begin_if(go);
             let arr = l.va_words(aligned);
             let p0 = l.va_word(arr, 0);
-            let w0 = l.op(Op::Load, l.t.uint, &[p0]);
+            let w0 = l.op(Op::Load, l.t.uint, &[p0, MemoryAccess::Aligned.word(), 4]);
             let short = name.ends_with("short");
             let raw = if short {
                 // A short at byte 3 takes byte 0 of the next dword
@@ -218,7 +218,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
                 let i1 = l.select_u(cross, one, z);
                 let ptr = l.m.pointer(StorageClass::PhysicalStorageBuffer, l.t.uint);
                 let p1 = l.op(Op::AccessChain, ptr, &[arr, i1]);
-                let w1 = l.op(Op::Load, l.t.uint, &[p1]);
+                let w1 = l.op(Op::Load, l.t.uint, &[p1, MemoryAccess::Aligned.word(), 4]);
                 let lo = l.uop(Op::ShiftRightLogical, &[w0, sh]);
                 let k8 = l.u(8);
                 let hb = l.uop(Op::BitFieldUExtract, &[w1, z, k8]);
