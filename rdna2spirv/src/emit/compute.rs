@@ -75,6 +75,9 @@ pub struct Lower<'a> {
 
     /// Values written inside a whole-wave section and read outside it
     pub(super) section_out: HashSet<Value>,
+
+    /// The value each register holds, as written in emission order
+    reg_value: HashMap<Reg, Value>,
     pub(super) lds_var: Option<Id>,
 
     /// The program writes MODE.FP_ROUND: f16 results follow the mode it holds (tools/rdna2spirv.py round_mode)
@@ -207,6 +210,7 @@ pub fn compute_module(
         fmt_load_fn: None,
         fmt_encode_fn: None,
         section_out: super::wave::section_out(p, st),
+        reg_value: p.inputs.iter().copied().collect(),
         lds_var: None,
         dpp_src0: None,
         coherent: HashSet::new(),
@@ -693,11 +697,8 @@ impl Lower<'_> {
         }
         if self.atoms.contains(&Atom::Opaque(v)) && reg != Reg::Scc {
             let lo = self.get(reg);
-            let hi = if self.wave64 {
-                high.and(high_word(self))
-            } else {
-                None
-            };
+            let _ = high;
+            let hi = if self.wave64 { high_word(self) } else { None };
             let bit = self.lane_bit(lo, hi);
             self.def_atom(Atom::Opaque(v), bit);
         }
@@ -719,6 +720,29 @@ impl Lower<'_> {
             let high = next.and_then(|n| inst.write(n));
             self.define_atoms(reg, v, high, |l| next.map(|n| l.get(n)));
         }
+        for &(reg, v) in &inst.writes {
+            self.reg_value.insert(reg, v);
+        }
+        // The high dword of a pair written on its own: an opaque mask the low dword holds takes the new one
+        if self.wave64 {
+            for &(reg, _) in &inst.writes {
+                let Reg::S(c) = reg else { continue };
+                if c % 2 == 0 || c > 127 {
+                    continue;
+                }
+                let low = Reg::S(c - 1);
+                if inst.write(low).is_some() {
+                    continue;
+                }
+                if let Some(&lo_v) = self.reg_value.get(&low)
+                    && self.atoms.contains(&Atom::Opaque(lo_v))
+                {
+                    let (lo, hi) = (self.get(low), self.get(reg));
+                    let bit = self.lane_bit(lo, Some(hi));
+                    self.def_atom(Atom::Opaque(lo_v), bit);
+                }
+            }
+        }
     }
 
     fn block_entry_atoms(&mut self, b: usize) {
@@ -727,6 +751,9 @@ impl Lower<'_> {
             let next = pair_next(ph.reg);
             let high = next.and_then(|n| phis.iter().find(|q| q.reg == n).map(|q| q.value));
             self.define_atoms(ph.reg, ph.value, high, |l| next.map(|n| l.get(n)));
+        }
+        for ph in &phis {
+            self.reg_value.insert(ph.reg, ph.value);
         }
     }
 
