@@ -599,7 +599,21 @@ fn load_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R
     let fixed = format
         .filter(|_| name.starts_with("tbuffer"))
         .map(u32::from);
-    let is_int = l.fmt_kind(fmt, fixed, &[Kind::U32, Kind::I32, Kind::Uint, Kind::Sint]);
+    // Invalid and reserved codes come back as integers (gfx1036: a d16 OOB DST_SEL 1 reads 1, not f16 1.0)
+    let float = l.fmt_kind(
+        fmt,
+        fixed,
+        &[
+            Kind::F32,
+            Kind::F16,
+            Kind::Unorm,
+            Kind::Snorm,
+            Kind::Uscaled,
+            Kind::Sscaled,
+            Kind::Ufloat,
+        ],
+    );
+    let is_int = l.bop(Op::LogicalNot, &[float]);
     let signed = l.fmt_kind(fmt, fixed, &[Kind::I32, Kind::Sint]);
     let is_norm = l.fmt_kind(fmt, fixed, &[Kind::Unorm, Kind::Snorm]);
     let is_f32 = l.fmt_kind(fmt, fixed, &[Kind::F32]);

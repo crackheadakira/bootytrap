@@ -180,7 +180,7 @@ class BufferSwizzle(unittest.TestCase):
                                                   "s_waitcnt vmcnt(0)", f"buffer_store_dwordx{n} {regs}, off, s[0:3], 0"],
                                          prologue=())
                     memory = self.run_spv(spv, lane=lane)
-                    self.assertEqual([a - BASE for a in memory.reads], inside)
+                    self.assertEqual(sorted({a - BASE for a in memory.reads}), inside)   # the addresses read; a window may read one twice
                     want = [tv._pattern_word(o) for o in inside] + [0] * outside
                     self.assertEqual([memory.get(4 * k) for k in range(n)], want)
                     spv = self.translate(lines + [*[f"v_mov_b32 v{3 + k}, {0x11111111 * (k + 1):#x}" for k in range(n)],
@@ -212,7 +212,7 @@ class BufferSwizzle(unittest.TestCase):
                                                   "s_waitcnt vmcnt(0)", f"buffer_store_dwordx{n} {regs}, off, s[0:3], 0"],
                                          prologue=())
                     memory = self.run_spv(spv, lane=LANE)
-                    self.assertEqual([a - BASE for a in memory.reads], inside)
+                    self.assertEqual(sorted({a - BASE for a in memory.reads}), inside)
                     want = [tv._pattern_word(o) for o in inside] + [0] * outside
                     self.assertEqual([memory.get(4 * k) for k in range(n)], want)
                     spv = self.translate(lines + [*[f"v_mov_b32 v{3 + k}, {0x11111111 * (k + 1):#x}" for k in range(n)],
