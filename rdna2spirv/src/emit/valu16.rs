@@ -1065,7 +1065,7 @@ impl Lower<'_> {
         self.select_u(z, rtz, rne)
     }
 
-    fn toward_zero(&mut self) -> Id {
+    pub(super) fn toward_zero(&mut self) -> Id {
         let m = self.get(super::compute::MODE_ROUND);
         let k3 = self.u(3);
         self.bop(Op::IEqual, &[m, k3])

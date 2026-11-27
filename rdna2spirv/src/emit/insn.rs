@@ -1287,6 +1287,50 @@ impl Lower<'_> {
         Ok(())
     }
 
+    // x + y under MODE.FP_ROUND (tools/rdna2spirv.py f64_add_mode): the nearest sum `r` steps one ulp toward zero when
+    // the mode is toward zero and r rounded away from zero (the FastTwoSum error, |a| >= |b| so it stays finite, has
+    // r's opposite sign) or overflowed from finite operands (inf becomes DBL_MAX)
+    pub(super) fn f64_add_mode(&mut self, x: Id, y: Id, r: Id) -> Id {
+        let f64t = self.m.float(64);
+        let wide = self.t.ulong;
+        let bits = |l: &mut Self, d: Id| l.op(Op::Bitcast, wide, &[d]);
+        let (xb, yb) = (bits(self, x), bits(self, y));
+        let km = self.ul(0x7FFF_FFFF_FFFF_FFFF);
+        let ax = self.op(Op::BitwiseAnd, wide, &[xb, km]);
+        let ay = self.op(Op::BitwiseAnd, wide, &[yb, km]);
+        let swap = self.bop(Op::ULessThan, &[ax, ay]);
+        let a = self.op(Op::Select, f64t, &[swap, y, x]);
+        let b = self.op(Op::Select, f64t, &[swap, x, y]);
+        let bb = self.op(Op::FSub, f64t, &[r, a]);
+        let e = self.op(Op::FSub, f64t, &[b, bb]);
+        let z = self.constant_f64(0.0);
+        let rp = self.bop(Op::FOrdGreaterThan, &[r, z]);
+        let rn = self.bop(Op::FOrdLessThan, &[r, z]);
+        let ep = self.bop(Op::FOrdGreaterThan, &[e, z]);
+        let en = self.bop(Op::FOrdLessThan, &[e, z]);
+        let a1 = self.bop(Op::LogicalAnd, &[rp, en]);
+        let a2 = self.bop(Op::LogicalAnd, &[rn, ep]);
+        let away = self.bop(Op::LogicalOr, &[a1, a2]);
+        let ri = self.bop(Op::IsInf, &[r]);
+        let mut bad = self.bk(false);
+        for d in [x, y] {
+            let i = self.bop(Op::IsInf, &[d]);
+            let n = self.bop(Op::IsNan, &[d]);
+            let o = self.bop(Op::LogicalOr, &[i, n]);
+            bad = self.bop(Op::LogicalOr, &[bad, o]);
+        }
+        let fin = self.bop(Op::LogicalNot, &[bad]);
+        let of = self.bop(Op::LogicalAnd, &[ri, fin]);
+        let any = self.bop(Op::LogicalOr, &[away, of]);
+        let tz = self.toward_zero();
+        let step = self.bop(Op::LogicalAnd, &[any, tz]);
+        let rb = bits(self, r);
+        let one = self.ul(1);
+        let back = self.op(Op::ISub, wide, &[rb, one]);
+        let out = self.op(Op::Select, wide, &[step, back, rb]);
+        self.op(Op::Bitcast, f64t, &[out])
+    }
+
     pub(super) fn constant_f64(&mut self, x: f64) -> Id {
         let f64t = self.m.float(64);
         self.m.constant64(f64t, x.to_bits())
@@ -1684,16 +1728,17 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             l.write_v(&w, 0, r)
         }
         "v_add_f64" | "v_rcp_f64" | "v_rsq_f64" | "v_sqrt_f64" => {
-            // MODE rounds the f64 sum itself (tools/rdna2spirv.py f64_add_mode), not ported yet
-            if name == "v_add_f64" && l.round_mode {
-                return Err(());
-            }
             let f64t = l.m.float(64);
             let x = l.src_f64(v, 0)?;
             let r = match name {
                 "v_add_f64" => {
                     let y = l.src_f64(v, 1)?;
-                    l.op(Op::FAdd, f64t, &[x, y])
+                    let r = l.op(Op::FAdd, f64t, &[x, y]);
+                    if l.round_mode {
+                        l.f64_add_mode(x, y, r)
+                    } else {
+                        r
+                    }
                 }
                 "v_rcp_f64" => {
                     let one = l.constant_f64(1.0);
