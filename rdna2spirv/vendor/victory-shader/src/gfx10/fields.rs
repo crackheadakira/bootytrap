@@ -820,8 +820,11 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
+    // a16 packs the coordinates and LOD/clamp only: without G16 the
+    // derivatives keep a dword each (LLVM AMDGPU getAddrSizeMIMGOp; llvm-mc
+    // takes v[8:12] for a 2D image_sample_d ... a16)
     if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
+        whole + 2 * derivs + packed.div_ceil(2)
     } else {
         whole + 2 * derivs + packed
     }

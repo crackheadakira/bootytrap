@@ -1177,17 +1177,36 @@ impl Lower<'_> {
         Ok(self.uop(ext, &[x, o, w]))
     }
 
-    // A float source with its VOP3 abs and neg modifiers
+    // A float source with its VOP3 abs and neg modifiers, which only clear or flip the sign bit: FAbs and FNegate
+    // may quiet a signaling NaN, and a move (v_cndmask) keeps it
     pub(super) fn src_f(&mut self, v: &Valu, k: usize) -> R<Id> {
-        let u = self.src_u(v, k)?;
-        let mut f = self.tof(u);
+        let mut u = self.src_u(v, k)?;
         if v.abs >> k & 1 != 0 {
-            f = self.ext(self.t.float, Glsl::FAbs, &[f]);
+            let m = self.u(0x7FFF_FFFF);
+            u = self.uop(Op::BitwiseAnd, &[u, m]);
         }
         if v.neg >> k & 1 != 0 {
-            f = self.fop(Op::FNegate, &[f]);
+            let m = self.u(0x8000_0000);
+            u = self.uop(Op::BitwiseXor, &[u, m]);
         }
-        Ok(f)
+        Ok(self.tof(u))
+    }
+
+    // The median by NMin/NMax, which no NaN operand makes undefined; with any NaN operand the hardware gives the
+    // NaN-ignoring min3 (measured on an RX 6800, docs/design.md)
+    pub(super) fn med3(&mut self, a: Id, b: Id, c: Id) -> Id {
+        let lo = self.ext(self.t.float, Glsl::NMin, &[a, b]);
+        let hi = self.ext(self.t.float, Glsl::NMax, &[a, b]);
+        let m1 = self.ext(self.t.float, Glsl::NMax, &[c, lo]);
+        let m = self.ext(self.t.float, Glsl::NMin, &[m1, hi]);
+        let mn = self.ext(self.t.float, Glsl::NMin, &[lo, c]);
+        let nans: Vec<Id> = [a, b, c]
+            .iter()
+            .map(|&x| self.bop(Op::IsNan, &[x]))
+            .collect();
+        let ab = self.bop(Op::LogicalOr, &[nans[0], nans[1]]);
+        let any = self.bop(Op::LogicalOr, &[ab, nans[2]]);
+        self.op(Op::Select, self.t.float, &[any, mn, m])
     }
 
     // A subnormal reads as signed zero: v_mad/v_mac and the legacy multiplies flush whatever MODE says
@@ -1274,8 +1293,13 @@ impl Lower<'_> {
 
     // A double into the destination pair; a binary64 destination takes only clamp (denorm_mode_16_64 = 3 ignores
     // omod, measured on gfx1036)
+    // Output modifiers in VOP3 order: the multiply, then the clamp
     pub(super) fn write_f64(&mut self, w: &V, mut d: Id) -> R {
         let f64t = self.m.float(64);
+        if w.v.omod != 0 {
+            let k = self.constant_f64([1.0, 2.0, 4.0, 0.5][usize::from(w.v.omod & 3)]);
+            d = self.op(Op::FMul, f64t, &[d, k]);
+        }
         if w.v.clamp {
             let (z, o) = (self.constant_f64(0.0), self.constant_f64(1.0));
             d = self.ext(f64t, Glsl::FClamp, &[d, z, o]);
@@ -1675,10 +1699,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         }
         "v_med3_f32" => {
             let (a, b, c) = (l.src_f(v, 0)?, l.src_f(v, 1)?, l.src_f(v, 2)?);
-            let lo = l.ext(l.t.float, Glsl::NMin, &[a, b]);
-            let hi = l.ext(l.t.float, Glsl::NMax, &[a, b]);
-            let m = l.ext(l.t.float, Glsl::NMin, &[hi, c]);
-            let r = l.ext(l.t.float, Glsl::NMax, &[lo, m]);
+            let r = l.med3(a, b, c);
             let r = l.out_f(v, r);
             l.write_v(&w, 0, r)
         }

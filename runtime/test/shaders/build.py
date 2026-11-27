@@ -206,7 +206,7 @@ def rust_translate(work, names):
             continue
         module = rust / (n + ".spv")
         val = module.is_file() and subprocess.run(
-            ["spirv-val", "--target-env", "vulkan1.3", str(module)], capture_output=True, text=True)
+            ["spirv-val", "--target-env", "vulkan1.3", "--allow-offset-texture-operand", str(module)], capture_output=True, text=True)
         valid = bool(val) and val.returncode == 0
         if val and not valid:
             print(f"rust translator module {n} fails spirv-val: {(val.stdout + val.stderr).strip().splitlines()[0]}")

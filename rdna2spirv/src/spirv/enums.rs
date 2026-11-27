@@ -20,6 +20,10 @@ macro_rules! spirv_enum {
 
 spirv_enum! {
     Op: u16, "Op" {
+        ImageSampleImplicitLod = 87,
+        ImageSampleDrefImplicitLod = 89,
+        DPdx = 207,
+        DPdy = 208,
         TerminateInvocation = 4416,
         DemoteToHelperInvocation = 5380,
         VectorShuffle = 79,
@@ -221,6 +225,7 @@ spirv_enum! {
 
 spirv_enum! {
     Capability: u32, "Capability" {
+        MinLod = 42,
         GroupNonUniformClustered = 67,
         DemoteToHelperInvocation = 5379,
         FragmentBarycentricKHR = 5284,
@@ -445,6 +450,8 @@ spirv_enum! {
     ImageOperands: u32, "ImageOperands" {
         Bias = 1,
         Lod = 2,
+        Grad = 4,
         Offset = 16,
+        MinLod = 128,
     }
 }
