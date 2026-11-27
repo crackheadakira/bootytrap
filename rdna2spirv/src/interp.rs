@@ -1187,6 +1187,8 @@ impl<'m> Run<'m> {
                 let (bits, _, _) = m.scalar(ty);
                 let old = match self.load(l, &p)? {
                     Val::S(x) => x,
+                    // a replay: workgroup memory nothing wrote yet holds some number on the GPU, here 0
+                    Val::Undef if self.cfg.unmapped_zero => 0,
                     _ => return Err("atomic on undefined memory".into()),
                 };
                 let arg = |k: usize| self.s(l, w[k]);
