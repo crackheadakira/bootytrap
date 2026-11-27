@@ -26,8 +26,8 @@ inputs, and check.py reports it as SKIP.
 With BOOTYTRAP_PC_TAIL_UBO=1, every shader is translated with --pc-tail-ubo (s0..s31 in 128 push-constant bytes, the
 heap base and code base in a uniform block at set 1), for devices whose maxPushConstantsSize is 128; set it for
 check.py too, whose test programs then bind that block (runtime/test/vk_pc_tail.h).
-With BOOTYTRAP_TRANSLATOR=rust, the compute and graphics tests the Rust translator (rdna2spirv2) translates use its modules instead
-of the Python's (rust_translate).
+The Rust translator (rdna2spirv2, built with cargo) translates the tests and writes their index; BOOTYTRAP_TRANSLATOR=python,
+and the switches above that only the Python translator has, translate with tools/rdna2spirv.py instead.
 """
 import json
 import os
@@ -165,6 +165,8 @@ def translate_tests(work, names):
             (work / (n + ".dxbc")).write_bytes(gs_container())
         else:
             (work / (n + ".dxbc")).write_bytes(bytes(32))  # chunk count 0
+    if uses_rust_translator():
+        return subprocess.run([rust_translator(), str(disasm), "--out", str(spirv)]).returncode
     cmd = [sys.executable, "-I", TRANSLATOR, disasm, "--out", spirv]
     if os.environ.get("BOOTYTRAP_W64_EMULATE") == "1":   # wave64 on 32-wide subgroups (compute shaders only)
         cmd.append("--wave64-emulate")
@@ -179,51 +181,32 @@ def translate_tests(work, names):
     # 128-byte push constants: the tail in a set-1 uniform block. The values the test programs accept (vk_pc_tail.h).
     if (os.environ.get("BOOTYTRAP_PC_TAIL_UBO") or "").strip().lower() in ("1", "true", "yes", "on"):
         cmd.append("--pc-tail-ubo")
-    # The Python translator runs as itself; BOOTYTRAP_TRANSLATOR=rust swaps the Rust modules in afterwards
-    env = {k: v for k, v in os.environ.items() if k != "BOOTYTRAP_TRANSLATOR"}
-    status = subprocess.run(cmd, env=env).returncode
-    if status == 0 and os.environ.get("BOOTYTRAP_TRANSLATOR") == "rust":
-        rust_translate(work, names)
-    return status
+    return subprocess.run(cmd).returncode
 
 
-def rust_translate(work, names):
-    """BOOTYTRAP_TRANSLATOR=rust: the Rust translator (rdna2spirv/src/bin/rdna2spirv2.rs, RDNA2SPIRV2 or its release
-    build) translates the compute and graphics tests again, and each module it makes, and spirv-val passes, replaces the Python's.
-    The Python's index entry stays for the runtime contract, marked "translator": "rust"; a test the Rust translator
-    refuses keeps the Python's module."""
-    exe = os.environ.get("RDNA2SPIRV2") or os.path.join(
-        HERE, "..", "..", "..", "rdna2spirv", "target", "release", "rdna2spirv2" + (".exe" if os.name == "nt" else ""))
-    rust, spirv = work / "rust", work / "spirv"
-    run = subprocess.run([exe, str(work / "disasm"), "--why", "--emit", str(rust)], capture_output=True, text=True)
-    if run.returncode:
-        sys.exit("rdna2spirv2 failed:\n" + run.stdout + run.stderr)
-    index_path = spirv / "index.json"
-    index = json.loads(index_path.read_text(encoding="utf-8"))
-    replaced, refused = [], []
-    for n in names:
-        if not n.startswith(("cs_", "ps_", "vs_", "gs_", "ms_")):
-            continue
-        module = rust / (n + ".spv")
-        val = module.is_file() and subprocess.run(
-            ["spirv-val", "--target-env", "vulkan1.3", "--allow-offset-texture-operand", str(module)], capture_output=True, text=True)
-        valid = bool(val) and val.returncode == 0
-        if val and not valid:
-            print(f"rust translator module {n} fails spirv-val: {(val.stdout + val.stderr).strip().splitlines()[0]}")
-        if valid and n in index:
-            (spirv / (n + ".spv")).write_bytes(module.read_bytes())
-            subprocess.run(["spirv-dis", str(module), "-o", str(spirv / (n + ".spvasm"))], check=True)
-            index[n]["translator"] = "rust"
-            replaced.append(n)
-        else:
-            refused.append(n)
-    index_path.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8", newline="\n")
-    why = dict(ln.split(": ", 1) for ln in run.stdout.splitlines() if ": " in ln and not ln.startswith(" "))
-    for n in refused:
-        if n in why:
-            print(f"rust translator refused {n}: {why[n]}")
-    print(f"rust translator: {len(replaced)} compute and graphics tests replaced, {len(refused)} kept the Python's"
-          + (": " + ", ".join(refused) if refused else ""))
+# Switches only the Python translator (tools/rdna2spirv.py) has; set, the tests are translated by it
+PYTHON_ONLY = ("BOOTYTRAP_W64_EMULATE", "BOOTYTRAP_BARY_FALLBACK", "BOOTYTRAP_F16_INTERP_FALLBACK",
+               "BOOTYTRAP_TEXOFF_FALLBACK", "BOOTYTRAP_PC_TAIL_UBO")
+
+
+def uses_rust_translator():
+    """The Rust translator (rdna2spirv2) unless BOOTYTRAP_TRANSLATOR=python, a Python-only switch or a --fma other
+    than glsl asks for the Python's, as make_game.py decides."""
+    if os.environ.get("BOOTYTRAP_TRANSLATOR", "rust") == "python":
+        return False
+    if os.environ.get("BOOTYTRAP_FMA") in ("khr", "exact"):
+        return False
+    return not any((os.environ.get(k) or "").strip().lower() in ("1", "true", "yes", "on") for k in PYTHON_ONLY)
+
+
+def rust_translator():
+    """RDNA2SPIRV2, or the release build of rdna2spirv/src/bin/rdna2spirv2.rs (cargo builds what changed)."""
+    if os.environ.get("RDNA2SPIRV2"):
+        return os.environ["RDNA2SPIRV2"]
+    root = os.path.join(HERE, "..", "..", "..", "rdna2spirv")
+    subprocess.run(["cargo", "build", "--release", "--quiet", "--manifest-path", os.path.join(root, "Cargo.toml"),
+                    "--bin", "rdna2spirv2"], check=True)
+    return os.path.join(root, "target", "release", "rdna2spirv2" + (".exe" if os.name == "nt" else ""))
 
 
 def main():
@@ -276,9 +259,10 @@ def main():
         combined.update(validated)
         index.write_text(json.dumps(combined, indent=2) + "\n", encoding="utf-8", newline="\n")
         for n in validated:
-            for suffix in (".spv", ".spvasm"):
+            for suffix in (".spv", ".spvasm"):   # the Rust translator writes no .spvasm text
                 artifact = built / (n + suffix)
-                artifact.replace(spirv / artifact.name)
+                if suffix == ".spv" or artifact.is_file():
+                    artifact.replace(spirv / artifact.name)
             sidecar = work / "fssm" / (n + ".fssm")
             published = not n.startswith("cs_") or cs_fssm_extra(os.path.join(HERE, n + ".asm"))
             if published and sidecar.is_file():
