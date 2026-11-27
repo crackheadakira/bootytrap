@@ -252,7 +252,7 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
         // Bit-exact on the word: biased exponent 126 kept with sign and fraction; zero and denormals +-0, inf and NaN
         // unchanged
         "v_frexp_mant_f32" => (|| {
-            let x = l.src_u(v, 0)?;
+            let x = l.src_bits(v, 0)?;
             let (k23, k8) = (l.u(23), l.u(8));
             let e = l.uop(Op::BitFieldUExtract, &[x, k23, k8]);
             let one = l.u(1);
@@ -271,6 +271,22 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
             let r = l.select_u(isnorm, m, other);
             let f = l.tof(r);
             let r = l.out_f(v, f);
+            l.write_v(w, 0, r)
+        })(),
+        // The biased exponent - 126 of a normal input (x = mant * 2^exp, mant in [0.5, 1)); zero, denormals, inf and
+        // NaN give 0
+        "v_frexp_exp_i32_f32" => (|| {
+            let x = l.src_bits(v, 0)?;
+            let (k23, k8) = (l.u(23), l.u(8));
+            let e = l.uop(Op::BitFieldUExtract, &[x, k23, k8]);
+            let one = l.u(1);
+            let em1 = l.uop(Op::ISub, &[e, one]);
+            let k254 = l.u(254);
+            let isnorm = l.bop(Op::ULessThan, &[em1, k254]);
+            let k126 = l.u(126);
+            let ex = l.uop(Op::ISub, &[e, k126]);
+            let z = l.u(0);
+            let r = l.select_u(isnorm, ex, z);
             l.write_v(w, 0, r)
         })(),
         "v_div_fixup_f32" => div_fixup_f32(l, w),

@@ -551,7 +551,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
         // Bit-exact on the binary32 word (tools/rdna2spirv.py): zero and denormals read as zero, inf and NaN pass
         // through; the exponent added after clamping S1 to [-512, 512], then saturating to +-inf or +-0
         "v_ldexp_f32" => (|| {
-            let x = l.src_u(v, 0)?;
+            let x = l.src_bits(v, 0)?;
             let n = l.src_u(v, 1)?;
             let (k23, k8) = (l.u(23), l.u(8));
             let e = l.uop(Op::BitFieldUExtract, &[x, k23, k8]);

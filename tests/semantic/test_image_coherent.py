@@ -13,6 +13,7 @@ which variable and component type every read and write uses, the decorations, ca
 that plain accesses keep the sampled path, and that a coherent read the translator cannot model is refused.
 """
 import os
+import subprocess
 import re
 import shutil
 import tempfile
@@ -168,7 +169,9 @@ class Validation(unittest.TestCase):
                     sa, sv = os.path.join(tmp, f"{dim}.spvasm"), os.path.join(tmp, f"{dim}.spv")
                     with open(sa, "w", encoding="utf-8") as f:
                         f.write(rmw(dim))
-                    result = rdna2spirv.assemble_spirv(sa, sv)
+                    result = subprocess.run(["spirv-as", "--target-env", "vulkan1.3", sa, "-o", sv], capture_output=True, text=True)
+                    if result.returncode == 0:
+                        result = subprocess.run(["spirv-val", "--target-env", "vulkan1.3", sv], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
 

@@ -16607,6 +16607,8 @@ def _assemble_promoting(mc_command, text, mattr):
     the _e64 form, which the hand-written tests mean; such lines are promoted, a few rounds at most."""
     # llvm-mc takes clamp before the output multiplier only (v_fract_f32_e64 v0, v1 clamp mul:2)
     lines = [re.sub(r"\b((?:mul|div):\d)\s+clamp\b", r"clamp \1", ln) for ln in text.splitlines()]
+    # lg is the old name of ne on integer compares
+    lines = [re.sub(r"^(\s*v_cmpx?_)lg(_[iu](?:16|32|64))(?![0-9])", r"\1ne\2", ln) for ln in lines]
     # gfx10's v_cmpx writes EXEC only: a vcc destination is the tests' old spelling
     lines = [re.sub(r"^(\s*v_cmpx_\w+\s+)vcc(?:_lo)?,\s*", r"\1", ln) for ln in lines]
     opsel = {}      # line -> OPSEL bits llvm-mc has no operand for (op_sel on the VOP3 form of a VOP1/VOP2 f16 op)
@@ -16636,7 +16638,10 @@ def _assemble_promoting(mc_command, text, mattr):
             sel = re.search(r"\s+op_sel:\[([01,\s]+)\]", lines[i])
             if sel and i not in opsel:
                 bits = [int(b) for b in sel.group(1).split(",")]
-                val = sum(b << k for k, b in enumerate(bits[:-1])) | (bits[-1] << 3)
+                if lines[i].lstrip().startswith("v_cmp"):
+                    val = sum(b << k for k, b in enumerate(bits))      # a compare's entries are its sources only
+                else:
+                    val = sum(b << k for k, b in enumerate(bits[:-1])) | (bits[-1] << 3)
                 opsel[i] = val
                 lines[i] = lines[i][:sel.start()] + lines[i][sel.end():]
                 # op_sel is in the VOP3 encoding only
