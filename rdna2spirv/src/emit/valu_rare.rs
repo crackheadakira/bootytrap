@@ -303,7 +303,7 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
             l.compare_result(_inst, w, name, bit)
         })(),
         "v_rndne_f64" | "v_trunc_f64" | "v_floor_f64" | "v_ceil_f64" => (|| {
-            let f64t = l.m.float(64);
+            let f64t = l.f64_type();
             let x = l.src_f64(v, 0)?;
             let g = match name {
                 "v_rndne_f64" => Glsl::RoundEven,
@@ -315,7 +315,7 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
             l.write_f64(w, r)
         })(),
         "v_cvt_f64_u32" | "v_cvt_f64_i32" => (|| {
-            let f64t = l.m.float(64);
+            let f64t = l.f64_type();
             let x = l.src_u(v, 0)?;
             let r = if name == "v_cvt_f64_i32" {
                 let sint = l.sint();
@@ -331,7 +331,7 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
         // each at most 700: every factor 2^part is a normal f64, the products before the last exact, and only the
         // last can round (to nearest even), as the hardware's one rounding does
         "v_ldexp_f64" => (|| {
-            let f64t = l.m.float(64);
+            let f64t = l.f64_type();
             let (xlo, xhi) = f64_bits(l, w, 0)?;
             let xbits = join64(l, xlo, xhi);
             let x = l.op(Op::Bitcast, f64t, &[xbits]);
@@ -759,7 +759,7 @@ fn div_fixup(l: &mut Lower, w: &V, wide: bool) -> R {
     let r4 = sel(l, nan1, s[1], r3);
     let r = sel(l, nan2, s[2], r4);
     if wide {
-        let f64t = l.m.float(64);
+        let f64t = l.f64_type();
         let d = l.op(Op::Bitcast, f64t, &[r]);
         return write_f64_no_omod(l, w, d);
     }
@@ -828,7 +828,13 @@ fn frexp_f64(l: &mut Lower, w: &V, mant: bool) -> R {
         let r = l.select_u(isnorm, ne, r);
         return l.write_v(w, 0, r);
     };
-    let f64t = l.m.float(64);
+    // the bits as they are without clamp: no double, no Float64 (Intel Arc has no shaderFloat64)
+    if !w.v.clamp {
+        let (lo, hi) = split64(l, r);
+        l.write_v(w, 0, lo)?;
+        return l.write_v(w, 1, hi);
+    }
+    let f64t = l.f64_type();
     let d = l.op(Op::Bitcast, f64t, &[r]);
     write_f64_no_omod(l, w, d)
 }
