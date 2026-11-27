@@ -363,33 +363,40 @@ def run_fragment(text, inputs=None, push_constants=None, memory=None):
     Returns {output_variable_name: tuple_of_32bit_words}. Float outputs are returned as their bit patterns.
     A module with a subgroup operation is rejected here; see run_workgroup.
     """
+    rust = os.environ.get("BOOTYTRAP_TRANSLATOR") == "rust"
+    lane = 0
+    if rust:
+        # lane local_id.x of a 1-D dispatch unless the test names it
+        inputs = dict(inputs or {})
+        lane = inputs.setdefault("%sg_lane", (inputs.get("%local_id") or (0,))[0])
     gen = _invocation(text, inputs, push_constants, memory)
     try:
         req = next(gen)
     except StopIteration as done:
         return done.value
-    if os.environ.get("BOOTYTRAP_TRANSLATOR") != "rust":
+    if not rust:
         gen.close()
         raise UnsupportedConstruct(f"{req[0]} in a single invocation (use run_workgroup)")
     # The Rust translator reads every scalar register through a subgroup operation (BroadcastFirst) and guards
-    # through ballots: one invocation runs as lane 0, the only running lane of its subgroup.
+    # through ballots: one invocation runs as the only running lane of its subgroup.
     while True:
         try:
-            req = gen.send(_one_lane(req))
+            req = gen.send(_one_lane(req, lane))
         except StopIteration as done:
             return done.value
 
 
-def _one_lane(req):
+def _one_lane(req, lane):
     kind, _, value, ident = req
     if kind == "OpGroupNonUniformBallot":
-        return (int(bool(value)), 0, 0, 0)
+        bits = int(bool(value)) << lane
+        return tuple((bits >> (32 * w)) & MASK for w in range(4))
     if kind in ("OpGroupNonUniformAny", "OpGroupNonUniformAll"):
         return bool(value)
     if kind in ("OpGroupNonUniformBitwiseOr", "OpGroupNonUniformBroadcastFirst"):
         return value
     if kind in ("OpGroupNonUniformShuffle", "OpGroupNonUniformBroadcast"):
-        return value if ident == 0 else UNDEF
+        return value if ident == lane else UNDEF
     if kind == "OpControlBarrier":
         return None
     raise UnsupportedConstruct(kind)
@@ -444,8 +451,16 @@ def run_workgroup(text, invocations, subgroup_size, inputs_for=None, push_consta
     helpers = frozenset(helpers)
     if len(slots) != invocations or len(set(slots)) != invocations or min(slots, default=0) < 0:
         raise ValueError("lanes: one distinct non-negative slot per invocation")
-    gens = [_invocation(text, (inputs_for(i) if inputs_for else None), push_constants, memory, step=True,
-                        workgroup=workgroup, resources=resources)
+    def inputs_of(i):
+        got = inputs_for(i) if inputs_for else None
+        if os.environ.get("BOOTYTRAP_TRANSLATOR") == "rust":
+            # the Rust translator reads the lane from SubgroupLocalInvocationId: the invocation's slot
+            got = dict(got or {})
+            got.setdefault("%sg_lane", slots[i] % subgroup_size)
+        return got
+
+    gens = [_invocation(text, inputs_of(i), push_constants, memory, step=True, workgroup=workgroup,
+                        resources=resources)
             for i in range(invocations)]
     pending = [None] * invocations             # what each invocation yielded last; None once it has returned
     invocation_outputs = [None] * invocations

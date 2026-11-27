@@ -1,0 +1,1960 @@
+// A SPIR-V interpreter for the compute modules the emitter writes: one workgroup, its invocations stepped in lockstep
+// one instruction at a time (the lanes at the lowest program position first, so lanes reconverge after a branch or
+// loop as a wave does), subgroup operations over the lanes that reach them together, PhysicalStorageBuffer memory as
+// a word map, the push block from its Offset layout, builtins from their decorations
+
+use std::collections::HashMap;
+
+const SCOPE_SUBGROUP: u64 = 3;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Val {
+    S(u64),
+    C(Vec<Val>),
+    P(Ptr),
+    Undef,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ptr {
+    // a variable's value tree, `path` into it
+    Var { var: u32, path: Vec<u32>, ty: u32 },
+    // byte-addressed: PhysicalStorageBuffer memory or the push block
+    Psb { addr: u64, ty: u32 },
+    Push { off: u32, ty: u32 },
+}
+
+#[derive(Clone, Debug)]
+enum Ty {
+    Void,
+    Bool,
+    Int(u32, bool),
+    Float(u32),
+    Vector(u32, u32),
+    Array(u32, u32),
+    RuntimeArray(u32),
+    Struct(Vec<u32>),
+    // storage class, pointee
+    Pointer(#[allow(dead_code)] u32, u32),
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct Inst {
+    op: u16,
+    w: Vec<u32>,
+}
+
+struct Function {
+    params: Vec<u32>,
+    blocks: Vec<(u32, Vec<Inst>)>,
+    label: HashMap<u32, usize>,
+}
+
+pub struct Module {
+    types: HashMap<u32, Ty>,
+    consts: HashMap<u32, Val>,
+    globals: HashMap<u32, (u32, u32)>,
+    builtin: HashMap<u32, u32>,
+    offsets: HashMap<(u32, u32), u32>,
+    strides: HashMap<u32, u32>,
+    funcs: HashMap<u32, Function>,
+    func_order: Vec<u32>,
+    entry: u32,
+    glsl: u32,
+    types_of: HashMap<u32, u32>,
+}
+
+// opcodes (SPIR-V 1.6 grammar)
+#[allow(dead_code)]
+mod op {
+    pub const EXT_INST_IMPORT: u16 = 11;
+    pub const EXT_INST: u16 = 12;
+    pub const ENTRY_POINT: u16 = 15;
+    pub const TYPE_VOID: u16 = 19;
+    pub const TYPE_BOOL: u16 = 20;
+    pub const TYPE_INT: u16 = 21;
+    pub const TYPE_FLOAT: u16 = 22;
+    pub const TYPE_VECTOR: u16 = 23;
+    pub const TYPE_ARRAY: u16 = 28;
+    pub const TYPE_RUNTIME_ARRAY: u16 = 29;
+    pub const TYPE_STRUCT: u16 = 30;
+    pub const TYPE_POINTER: u16 = 32;
+    pub const CONSTANT_TRUE: u16 = 41;
+    pub const CONSTANT_FALSE: u16 = 42;
+    pub const CONSTANT: u16 = 43;
+    pub const CONSTANT_COMPOSITE: u16 = 44;
+    pub const CONSTANT_NULL: u16 = 46;
+    pub const UNDEF: u16 = 1;
+    pub const FUNCTION: u16 = 54;
+    pub const FUNCTION_PARAMETER: u16 = 55;
+    pub const FUNCTION_END: u16 = 56;
+    pub const FUNCTION_CALL: u16 = 57;
+    pub const VARIABLE: u16 = 59;
+    pub const LOAD: u16 = 61;
+    pub const STORE: u16 = 62;
+    pub const ACCESS_CHAIN: u16 = 65;
+    pub const IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
+    pub const DECORATE: u16 = 71;
+    pub const MEMBER_DECORATE: u16 = 72;
+    pub const VECTOR_EXTRACT_DYNAMIC: u16 = 77;
+    pub const VECTOR_SHUFFLE: u16 = 79;
+    pub const COMPOSITE_CONSTRUCT: u16 = 80;
+    pub const COMPOSITE_EXTRACT: u16 = 81;
+    pub const COMPOSITE_INSERT: u16 = 82;
+    pub const COPY_OBJECT: u16 = 83;
+    pub const CONVERT_F_TO_U: u16 = 109;
+    pub const CONVERT_F_TO_S: u16 = 110;
+    pub const CONVERT_S_TO_F: u16 = 111;
+    pub const CONVERT_U_TO_F: u16 = 112;
+    pub const U_CONVERT: u16 = 113;
+    pub const S_CONVERT: u16 = 114;
+    pub const F_CONVERT: u16 = 115;
+    pub const CONVERT_U_TO_PTR: u16 = 120;
+    pub const BITCAST: u16 = 124;
+    pub const S_NEGATE: u16 = 126;
+    pub const F_NEGATE: u16 = 127;
+    pub const I_ADD: u16 = 128;
+    pub const F_ADD: u16 = 129;
+    pub const I_SUB: u16 = 130;
+    pub const F_SUB: u16 = 131;
+    pub const I_MUL: u16 = 132;
+    pub const F_MUL: u16 = 133;
+    pub const U_DIV: u16 = 134;
+    pub const S_DIV: u16 = 135;
+    pub const F_DIV: u16 = 136;
+    pub const U_MOD: u16 = 137;
+    pub const S_REM: u16 = 138;
+    pub const S_MOD: u16 = 139;
+    pub const F_REM: u16 = 140;
+    pub const F_MOD: u16 = 141;
+    pub const I_ADD_CARRY: u16 = 149;
+    pub const I_SUB_BORROW: u16 = 150;
+    pub const U_MUL_EXTENDED: u16 = 151;
+    pub const S_MUL_EXTENDED: u16 = 152;
+    pub const IS_NAN: u16 = 156;
+    pub const IS_INF: u16 = 157;
+    pub const LOGICAL_EQUAL: u16 = 164;
+    pub const LOGICAL_NOT_EQUAL: u16 = 165;
+    pub const LOGICAL_OR: u16 = 166;
+    pub const LOGICAL_AND: u16 = 167;
+    pub const LOGICAL_NOT: u16 = 168;
+    pub const SELECT: u16 = 169;
+    pub const I_EQUAL: u16 = 170;
+    pub const I_NOT_EQUAL: u16 = 171;
+    pub const U_GREATER_THAN: u16 = 172;
+    pub const S_GREATER_THAN: u16 = 173;
+    pub const U_GREATER_THAN_EQUAL: u16 = 174;
+    pub const S_GREATER_THAN_EQUAL: u16 = 175;
+    pub const U_LESS_THAN: u16 = 176;
+    pub const S_LESS_THAN: u16 = 177;
+    pub const U_LESS_THAN_EQUAL: u16 = 178;
+    pub const S_LESS_THAN_EQUAL: u16 = 179;
+    pub const F_ORD_EQUAL: u16 = 180;
+    pub const F_UNORD_EQUAL: u16 = 181;
+    pub const F_ORD_NOT_EQUAL: u16 = 182;
+    pub const F_UNORD_NOT_EQUAL: u16 = 183;
+    pub const F_ORD_LESS_THAN: u16 = 184;
+    pub const F_UNORD_LESS_THAN: u16 = 185;
+    pub const F_ORD_GREATER_THAN: u16 = 186;
+    pub const F_UNORD_GREATER_THAN: u16 = 187;
+    pub const F_ORD_LESS_THAN_EQUAL: u16 = 188;
+    pub const F_UNORD_LESS_THAN_EQUAL: u16 = 189;
+    pub const F_ORD_GREATER_THAN_EQUAL: u16 = 190;
+    pub const F_UNORD_GREATER_THAN_EQUAL: u16 = 191;
+    pub const SHIFT_RIGHT_LOGICAL: u16 = 194;
+    pub const SHIFT_RIGHT_ARITHMETIC: u16 = 195;
+    pub const SHIFT_LEFT_LOGICAL: u16 = 196;
+    pub const BITWISE_OR: u16 = 197;
+    pub const BITWISE_XOR: u16 = 198;
+    pub const BITWISE_AND: u16 = 199;
+    pub const NOT: u16 = 200;
+    pub const BIT_FIELD_INSERT: u16 = 201;
+    pub const BIT_FIELD_S_EXTRACT: u16 = 202;
+    pub const BIT_FIELD_U_EXTRACT: u16 = 203;
+    pub const BIT_REVERSE: u16 = 204;
+    pub const BIT_COUNT: u16 = 205;
+    pub const CONTROL_BARRIER: u16 = 224;
+    pub const MEMORY_BARRIER: u16 = 225;
+    pub const ATOMIC_LOAD: u16 = 227;
+    pub const ATOMIC_STORE: u16 = 228;
+    pub const ATOMIC_EXCHANGE: u16 = 229;
+    pub const ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+    pub const ATOMIC_I_INCREMENT: u16 = 232;
+    pub const ATOMIC_I_DECREMENT: u16 = 233;
+    pub const ATOMIC_I_ADD: u16 = 234;
+    pub const ATOMIC_I_SUB: u16 = 235;
+    pub const ATOMIC_S_MIN: u16 = 236;
+    pub const ATOMIC_U_MIN: u16 = 237;
+    pub const ATOMIC_S_MAX: u16 = 238;
+    pub const ATOMIC_U_MAX: u16 = 239;
+    pub const ATOMIC_AND: u16 = 240;
+    pub const ATOMIC_OR: u16 = 241;
+    pub const ATOMIC_XOR: u16 = 242;
+    pub const PHI: u16 = 245;
+    pub const LOOP_MERGE: u16 = 246;
+    pub const SELECTION_MERGE: u16 = 247;
+    pub const LABEL: u16 = 248;
+    pub const BRANCH: u16 = 249;
+    pub const BRANCH_CONDITIONAL: u16 = 250;
+    pub const SWITCH: u16 = 251;
+    pub const RETURN: u16 = 253;
+    pub const RETURN_VALUE: u16 = 254;
+    pub const UNREACHABLE: u16 = 255;
+    pub const NAME: u16 = 5;
+    pub const GROUP_ELECT: u16 = 333;
+    pub const GROUP_ALL: u16 = 334;
+    pub const GROUP_ANY: u16 = 335;
+    pub const GROUP_BROADCAST: u16 = 337;
+    pub const GROUP_BROADCAST_FIRST: u16 = 338;
+    pub const GROUP_BALLOT: u16 = 339;
+    pub const GROUP_BALLOT_BIT_EXTRACT: u16 = 341;
+    pub const GROUP_BALLOT_BIT_COUNT: u16 = 342;
+    pub const GROUP_BALLOT_FIND_LSB: u16 = 343;
+    pub const GROUP_BALLOT_FIND_MSB: u16 = 344;
+    pub const GROUP_SHUFFLE: u16 = 345;
+    pub const GROUP_SHUFFLE_XOR: u16 = 346;
+    pub const GROUP_SHUFFLE_UP: u16 = 347;
+    pub const GROUP_SHUFFLE_DOWN: u16 = 348;
+    pub const GROUP_I_ADD: u16 = 349;
+    pub const GROUP_F_ADD: u16 = 350;
+    pub const GROUP_I_MUL: u16 = 351;
+    pub const GROUP_S_MIN: u16 = 353;
+    pub const GROUP_U_MIN: u16 = 354;
+    pub const GROUP_F_MIN: u16 = 355;
+    pub const GROUP_S_MAX: u16 = 356;
+    pub const GROUP_U_MAX: u16 = 357;
+    pub const GROUP_F_MAX: u16 = 358;
+    pub const GROUP_BITWISE_AND: u16 = 359;
+    pub const GROUP_BITWISE_OR: u16 = 360;
+    pub const GROUP_BITWISE_XOR: u16 = 361;
+    pub const GROUP_QUAD_BROADCAST: u16 = 365;
+    pub const GROUP_QUAD_SWAP: u16 = 366;
+}
+
+const DEC_BUILTIN: u32 = 11;
+const DEC_ARRAY_STRIDE: u32 = 6;
+const DEC_OFFSET: u32 = 35;
+const SC_INPUT: u32 = 1;
+const SC_WORKGROUP: u32 = 4;
+const SC_PUSH_CONSTANT: u32 = 9;
+
+pub const BI_NUM_WORKGROUPS: u32 = 24;
+pub const BI_WORKGROUP_ID: u32 = 26;
+pub const BI_LOCAL_INVOCATION_ID: u32 = 27;
+pub const BI_GLOBAL_INVOCATION_ID: u32 = 28;
+pub const BI_LOCAL_INVOCATION_INDEX: u32 = 29;
+pub const BI_SUBGROUP_SIZE: u32 = 36;
+pub const BI_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+pub const BI_SUBGROUP_ID: u32 = 40;
+
+impl Module {
+    pub fn parse(words: &[u32]) -> Result<Module, String> {
+        if words.len() < 5 || words[0] != 0x0723_0203 {
+            return Err("not a SPIR-V module".into());
+        }
+        let mut m = Module {
+            types: HashMap::new(),
+            consts: HashMap::new(),
+            globals: HashMap::new(),
+            builtin: HashMap::new(),
+            offsets: HashMap::new(),
+            strides: HashMap::new(),
+            funcs: HashMap::new(),
+            func_order: Vec::new(),
+            entry: 0,
+            glsl: u32::MAX,
+            types_of: HashMap::new(),
+        };
+        let mut i = 5;
+        let mut cur: Option<(u32, Function)> = None;
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            let opc = (words[i] & 0xffff) as u16;
+            if n == 0 || i + n > words.len() {
+                return Err("bad instruction length".into());
+            }
+            let w = words[i + 1..i + n].to_vec();
+            i += n;
+            if has_result_type(opc) && w.len() >= 2 {
+                m.types_of.insert(w[1], w[0]);
+            }
+            match opc {
+                op::EXT_INST_IMPORT => m.glsl = w[0],
+                op::ENTRY_POINT => m.entry = w[1],
+                op::TYPE_VOID => {
+                    m.types.insert(w[0], Ty::Void);
+                }
+                op::TYPE_BOOL => {
+                    m.types.insert(w[0], Ty::Bool);
+                }
+                op::TYPE_INT => {
+                    m.types.insert(w[0], Ty::Int(w[1], w[2] != 0));
+                }
+                op::TYPE_FLOAT => {
+                    m.types.insert(w[0], Ty::Float(w[1]));
+                }
+                op::TYPE_VECTOR => {
+                    m.types.insert(w[0], Ty::Vector(w[1], w[2]));
+                }
+                op::TYPE_ARRAY => {
+                    let len = m.const_u(w[2]) as u32;
+                    m.types.insert(w[0], Ty::Array(w[1], len));
+                }
+                op::TYPE_RUNTIME_ARRAY => {
+                    m.types.insert(w[0], Ty::RuntimeArray(w[1]));
+                }
+                op::TYPE_STRUCT => {
+                    m.types.insert(w[0], Ty::Struct(w[1..].to_vec()));
+                }
+                op::TYPE_POINTER => {
+                    m.types.insert(w[0], Ty::Pointer(w[1], w[2]));
+                }
+                19..=39 => {
+                    m.types.insert(w[0], Ty::Other);
+                }
+                op::CONSTANT_TRUE => {
+                    m.consts.insert(w[1], Val::S(1));
+                }
+                op::CONSTANT_FALSE => {
+                    m.consts.insert(w[1], Val::S(0));
+                }
+                op::CONSTANT => {
+                    let v = w[2] as u64 | w.get(3).map_or(0, |&h| (h as u64) << 32);
+                    m.consts.insert(w[1], Val::S(v));
+                }
+                op::CONSTANT_COMPOSITE => {
+                    let parts = w[2..].iter().map(|c| m.consts[c].clone()).collect();
+                    m.consts.insert(w[1], Val::C(parts));
+                }
+                op::CONSTANT_NULL => {
+                    let z = m.zero(w[0]);
+                    m.consts.insert(w[1], z);
+                }
+                op::DECORATE => match w[1] {
+                    DEC_BUILTIN => {
+                        m.builtin.insert(w[0], w[2]);
+                    }
+                    DEC_ARRAY_STRIDE => {
+                        m.strides.insert(w[0], w[2]);
+                    }
+                    _ => {}
+                },
+                op::MEMBER_DECORATE if w[2] == DEC_OFFSET => {
+                    m.offsets.insert((w[0], w[1]), w[3]);
+                }
+                op::VARIABLE if cur.is_none() => {
+                    m.globals.insert(w[1], (w[0], w[2]));
+                    if let Some(&init) = w.get(3) {
+                        let v = m.consts.get(&init).cloned().unwrap_or(Val::Undef);
+                        m.consts.insert(u32::MAX - w[1], v);
+                    }
+                }
+                op::FUNCTION => {
+                    cur = Some((
+                        w[1],
+                        Function {
+                            params: Vec::new(),
+                            blocks: Vec::new(),
+                            label: HashMap::new(),
+                        },
+                    ));
+                }
+                op::FUNCTION_PARAMETER => {
+                    cur.as_mut()
+                        .ok_or("parameter outside a function")?
+                        .1
+                        .params
+                        .push(w[1]);
+                }
+                op::LABEL => {
+                    let f = &mut cur.as_mut().ok_or("label outside a function")?.1;
+                    f.label.insert(w[0], f.blocks.len());
+                    f.blocks.push((w[0], Vec::new()));
+                }
+                op::FUNCTION_END => {
+                    let (id, f) = cur.take().ok_or("stray OpFunctionEnd")?;
+                    m.func_order.push(id);
+                    m.funcs.insert(id, f);
+                }
+                op::NAME => {}
+                _ => {
+                    if let Some((_, f)) = cur.as_mut() {
+                        if let Some(b) = f.blocks.last_mut() {
+                            b.1.push(Inst { op: opc, w });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(m)
+    }
+
+    fn const_u(&self, id: u32) -> u64 {
+        match self.consts.get(&id) {
+            Some(Val::S(v)) => *v,
+            _ => 0,
+        }
+    }
+
+    fn zero(&self, ty: u32) -> Val {
+        match self.types.get(&ty) {
+            Some(Ty::Vector(e, n)) => Val::C((0..*n).map(|_| self.zero(*e)).collect()),
+            Some(Ty::Array(e, n)) => Val::C((0..*n).map(|_| self.zero(*e)).collect()),
+            Some(Ty::Struct(ms)) => Val::C(ms.iter().map(|&t| self.zero(t)).collect()),
+            _ => Val::S(0),
+        }
+    }
+
+    fn undef_of(&self, ty: u32) -> Val {
+        match self.types.get(&ty) {
+            Some(Ty::Vector(e, n)) => Val::C((0..*n).map(|_| self.undef_of(*e)).collect()),
+            Some(Ty::Array(e, n)) => Val::C((0..*n).map(|_| self.undef_of(*e)).collect()),
+            Some(Ty::Struct(ms)) => Val::C(ms.iter().map(|&t| self.undef_of(t)).collect()),
+            _ => Val::Undef,
+        }
+    }
+
+    // (bits, float) of a scalar or a vector's element type
+    fn scalar(&self, ty: u32) -> (u32, bool, bool) {
+        match self.types.get(&ty) {
+            Some(Ty::Bool) => (1, false, false),
+            Some(Ty::Int(w, s)) => (*w, *s, false),
+            Some(Ty::Float(w)) => (*w, false, true),
+            Some(Ty::Vector(e, _)) => self.scalar(*e),
+            _ => (32, false, false),
+        }
+    }
+
+    fn size_of(&self, ty: u32) -> u32 {
+        match self.types.get(&ty) {
+            Some(Ty::Int(w, _)) | Some(Ty::Float(w)) => w / 8,
+            Some(Ty::Bool) => 4,
+            Some(Ty::Vector(e, n)) => self.size_of(*e) * n,
+            Some(Ty::Array(e, n)) => self.strides.get(&ty).copied().unwrap_or(self.size_of(*e)) * n,
+            Some(Ty::Struct(ms)) => {
+                let last = ms.len() as u32 - 1;
+                self.offsets.get(&(ty, last)).copied().unwrap_or(0)
+                    + self.size_of(ms[last as usize])
+            }
+            _ => 4,
+        }
+    }
+
+    // the byte offset and type of member `i` of an explicitly laid out aggregate
+    fn member(&self, ty: u32, i: u32) -> Result<(u32, u32), String> {
+        match self.types.get(&ty) {
+            Some(Ty::Struct(ms)) => Ok((
+                self.offsets.get(&(ty, i)).copied().unwrap_or(0),
+                ms[i as usize],
+            )),
+            Some(Ty::Array(e, _)) | Some(Ty::RuntimeArray(e)) => {
+                let stride = self.strides.get(&ty).copied().unwrap_or(self.size_of(*e));
+                Ok((stride.wrapping_mul(i), *e))
+            }
+            Some(Ty::Vector(e, _)) => Ok((self.size_of(*e) * i, *e)),
+            t => Err(format!("access into {t:?}")),
+        }
+    }
+}
+
+/// What one run of a workgroup starts from
+pub struct Config {
+    pub group: [u32; 3],
+    pub workgroup_id: [u32; 3],
+    pub num_workgroups: [u32; 3],
+    pub subgroup: u32,
+    /// invocations that run (the rest of the group does not exist)
+    pub running: u32,
+    pub push: Vec<u32>,
+    pub memory: HashMap<u64, u32>,
+}
+
+impl Config {
+    pub fn new(threads: u32, subgroup: u32) -> Config {
+        Config {
+            group: [threads, 1, 1],
+            workgroup_id: [0; 3],
+            num_workgroups: [1; 3],
+            subgroup,
+            running: threads,
+            push: vec![0; 36],
+            memory: HashMap::new(),
+        }
+    }
+}
+
+struct Frame {
+    func: u32,
+    block: usize,
+    pc: usize,
+    prev: u32,
+    vals: HashMap<u32, Val>,
+    ret_to: Option<u32>,
+}
+
+struct Lane {
+    index: u32,
+    frames: Vec<Frame>,
+    vars: HashMap<u32, Val>,
+    done: bool,
+}
+
+pub struct Run<'m> {
+    m: &'m Module,
+    cfg: Config,
+    lanes: Vec<Lane>,
+    shared: HashMap<u32, Val>,
+    pub steps: u64,
+}
+
+impl<'m> Run<'m> {
+    pub fn new(m: &'m Module, cfg: Config) -> Run<'m> {
+        let mut shared = HashMap::new();
+        for (&v, &(_, sc)) in &m.globals {
+            if sc == SC_WORKGROUP {
+                let ty = m.globals[&v].0;
+                let pointee = match m.types.get(&ty) {
+                    Some(Ty::Pointer(_, t)) => *t,
+                    _ => ty,
+                };
+                shared.insert(v, m.undef_of(pointee));
+            }
+        }
+        let lanes = (0..cfg.running)
+            .map(|index| Lane {
+                index,
+                frames: vec![Frame {
+                    func: m.entry,
+                    block: 0,
+                    pc: 0,
+                    prev: 0,
+                    vals: HashMap::new(),
+                    ret_to: None,
+                }],
+                vars: HashMap::new(),
+                done: false,
+            })
+            .collect();
+        Run {
+            m,
+            cfg,
+            lanes,
+            shared,
+            steps: 0,
+        }
+    }
+
+    pub fn memory(&self) -> &HashMap<u64, u32> {
+        &self.cfg.memory
+    }
+
+    // a lane's position: (function order, block, instruction) per frame, compared in order
+    fn position(&self, l: usize) -> Vec<(usize, usize, usize)> {
+        self.lanes[l]
+            .frames
+            .iter()
+            .map(|f| {
+                let fo = self
+                    .m
+                    .func_order
+                    .iter()
+                    .position(|&x| x == f.func)
+                    .unwrap_or(0);
+                (fo, f.block, f.pc)
+            })
+            .collect()
+    }
+
+    pub fn run(&mut self) -> Result<(), String> {
+        loop {
+            let live: Vec<usize> = (0..self.lanes.len())
+                .filter(|&l| !self.lanes[l].done)
+                .collect();
+            if live.is_empty() {
+                return Ok(());
+            }
+            self.steps += 1;
+            if self.steps > 5_000_000 {
+                return Err("step limit".into());
+            }
+            let pos: Vec<_> = live.iter().map(|&l| self.position(l)).collect();
+            let min = pos.iter().min().unwrap().clone();
+            let at: Vec<usize> = live
+                .iter()
+                .zip(&pos)
+                .filter(|(_, p)| **p == min)
+                .map(|(&l, _)| l)
+                .collect();
+            let inst = self.inst(at[0]).clone();
+            if is_sync(inst.op) {
+                self.sync(&at, &inst, live.len())?;
+                continue;
+            }
+            for &l in &at {
+                self.step(l)
+                    .map_err(|e| format!("{e} (opcode {} {:?}, lane {l})", inst.op, inst.w))?;
+            }
+        }
+    }
+
+    fn inst(&self, l: usize) -> &Inst {
+        let f = self.lanes[l].frames.last().unwrap();
+        &self.m.funcs[&f.func].blocks[f.block].1[f.pc]
+    }
+
+    fn frame(&mut self, l: usize) -> &mut Frame {
+        self.lanes[l].frames.last_mut().unwrap()
+    }
+
+    fn get(&self, l: usize, id: u32) -> Result<Val, String> {
+        if let Some(v) = self.lanes[l].frames.last().unwrap().vals.get(&id) {
+            return Ok(v.clone());
+        }
+        if let Some(v) = self.m.consts.get(&id) {
+            return Ok(v.clone());
+        }
+        if let Some(&(ty, sc)) = self.m.globals.get(&id) {
+            let pointee = match self.m.types.get(&ty) {
+                Some(Ty::Pointer(_, t)) => *t,
+                _ => ty,
+            };
+            if sc == SC_PUSH_CONSTANT {
+                return Ok(Val::P(Ptr::Push {
+                    off: 0,
+                    ty: pointee,
+                }));
+            }
+            return Ok(Val::P(Ptr::Var {
+                var: id,
+                path: Vec::new(),
+                ty: pointee,
+            }));
+        }
+        Err(format!("value %{id} not defined"))
+    }
+
+    fn s(&self, l: usize, id: u32) -> Result<u64, String> {
+        match self.get(l, id)? {
+            Val::S(v) => Ok(v),
+            Val::Undef => Err(format!("%{id} is undefined where a value is needed")),
+            v => Err(format!("%{id} is not a scalar: {v:?}")),
+        }
+    }
+
+    fn set(&mut self, l: usize, id: u32, v: Val) {
+        self.frame(l).vals.insert(id, v);
+    }
+
+    fn advance(&mut self, l: usize) {
+        self.frame(l).pc += 1;
+    }
+
+    fn branch(&mut self, l: usize, target: u32) -> Result<(), String> {
+        let (func, block) = {
+            let f = self.frame(l);
+            (f.func, f.block)
+        };
+        let cur = self.m.funcs[&func].blocks[block].0;
+        let b = *self.m.funcs[&func]
+            .label
+            .get(&target)
+            .ok_or("branch to an unknown label")?;
+        let f = self.frame(l);
+        f.prev = cur;
+        f.block = b;
+        f.pc = 0;
+        // phis read the edge
+        let phis: Vec<Inst> = self.m.funcs[&func].blocks[b]
+            .1
+            .iter()
+            .take_while(|i| i.op == op::PHI)
+            .cloned()
+            .collect();
+        let mut vals = Vec::new();
+        for p in &phis {
+            let pair = p.w[2..]
+                .chunks(2)
+                .find(|c| c[1] == cur)
+                .ok_or("phi without the incoming edge")?;
+            vals.push((p.w[1], self.get(l, pair[0])?));
+        }
+        for (id, v) in vals {
+            self.set(l, id, v);
+        }
+        self.frame(l).pc = phis.len();
+        Ok(())
+    }
+
+    fn read_var(&self, l: usize, var: u32) -> Val {
+        let (_, sc) = self.m.globals.get(&var).copied().unwrap_or((0, 0));
+        let v = if sc == SC_WORKGROUP {
+            self.shared.get(&var)
+        } else {
+            self.lanes[l].vars.get(&var)
+        };
+        v.cloned()
+            .or_else(|| self.m.consts.get(&(u32::MAX - var)).cloned())
+            .unwrap_or(Val::Undef)
+    }
+
+    fn input(&self, l: usize, var: u32) -> Result<Val, String> {
+        let bi = *self
+            .m
+            .builtin
+            .get(&var)
+            .ok_or("an input without a builtin")?;
+        let g = self.cfg.group;
+        let i = self.lanes[l].index;
+        let local = [i % g[0], i / g[0] % g[1], i / (g[0] * g[1])];
+        let v3 = |a: [u32; 3]| Val::C(a.iter().map(|&x| Val::S(x as u64)).collect());
+        Ok(match bi {
+            BI_LOCAL_INVOCATION_ID => v3(local),
+            BI_WORKGROUP_ID => v3(self.cfg.workgroup_id),
+            BI_NUM_WORKGROUPS => v3(self.cfg.num_workgroups),
+            BI_GLOBAL_INVOCATION_ID => {
+                let w = self.cfg.workgroup_id;
+                v3([0, 1, 2].map(|c| w[c] * g[c] + local[c]))
+            }
+            BI_LOCAL_INVOCATION_INDEX => Val::S(i as u64),
+            BI_SUBGROUP_LOCAL_INVOCATION_ID => Val::S((i % self.cfg.subgroup) as u64),
+            BI_SUBGROUP_ID => Val::S((i / self.cfg.subgroup) as u64),
+            BI_SUBGROUP_SIZE => Val::S(self.cfg.subgroup as u64),
+            b => return Err(format!("builtin {b}")),
+        })
+    }
+
+    fn load(&self, l: usize, p: &Ptr) -> Result<Val, String> {
+        match p {
+            Ptr::Var { var, path, .. } => {
+                let (_, sc) = self.m.globals.get(var).copied().unwrap_or((0, 0));
+                let mut v = if sc == SC_INPUT {
+                    self.input(l, *var)?
+                } else {
+                    self.read_var(l, *var)
+                };
+                for &i in path {
+                    v = match v {
+                        Val::C(mut parts) if (i as usize) < parts.len() => {
+                            parts.swap_remove(i as usize)
+                        }
+                        Val::Undef => Val::Undef,
+                        _ => return Err("load past a value".into()),
+                    };
+                }
+                Ok(v)
+            }
+            Ptr::Psb { addr, ty } => self.load_bytes(*addr, *ty, &|a| {
+                if a % 4 != 0 {
+                    return Err(format!("unaligned PSB access at {a:#x}"));
+                }
+                Ok(self
+                    .cfg
+                    .memory
+                    .get(&a)
+                    .copied()
+                    .map_or(Val::Undef, |w| Val::S(w as u64)))
+            }),
+            Ptr::Push { off, ty } => self.load_bytes(*off as u64, *ty, &|a| {
+                Ok(Val::S(
+                    self.cfg.push.get((a / 4) as usize).copied().unwrap_or(0) as u64,
+                ))
+            }),
+        }
+    }
+
+    fn load_bytes(
+        &self,
+        addr: u64,
+        ty: u32,
+        word: &dyn Fn(u64) -> Result<Val, String>,
+    ) -> Result<Val, String> {
+        match self.m.types.get(&ty) {
+            Some(Ty::Int(64, _)) | Some(Ty::Float(64)) => match (word(addr)?, word(addr + 4)?) {
+                (Val::S(lo), Val::S(hi)) => Ok(Val::S(lo | hi << 32)),
+                _ => Ok(Val::Undef),
+            },
+            Some(Ty::Int(..)) | Some(Ty::Float(_)) | Some(Ty::Bool) => word(addr),
+            Some(Ty::Vector(..)) | Some(Ty::Array(..)) | Some(Ty::Struct(_)) => {
+                let n = match self.m.types.get(&ty) {
+                    Some(Ty::Vector(_, n)) | Some(Ty::Array(_, n)) => *n,
+                    Some(Ty::Struct(ms)) => ms.len() as u32,
+                    _ => 0,
+                };
+                let mut parts = Vec::new();
+                for i in 0..n {
+                    let (o, t) = self.m.member(ty, i)?;
+                    parts.push(self.load_bytes(addr + o as u64, t, word)?);
+                }
+                Ok(Val::C(parts))
+            }
+            t => Err(format!("load of {t:?}")),
+        }
+    }
+
+    fn store(&mut self, l: usize, p: &Ptr, v: Val) -> Result<(), String> {
+        match p {
+            Ptr::Var { var, path, .. } => {
+                let (_, sc) = self.m.globals.get(var).copied().unwrap_or((0, 0));
+                let mut root = self.read_var(l, *var);
+                set_path(&mut root, path, v)?;
+                if sc == SC_WORKGROUP {
+                    self.shared.insert(*var, root);
+                } else {
+                    self.lanes[l].vars.insert(*var, root);
+                }
+                Ok(())
+            }
+            Ptr::Psb { addr, ty } => self.store_bytes(*addr, *ty, v),
+            Ptr::Push { .. } => Err("store to the push block".into()),
+        }
+    }
+
+    fn store_bytes(&mut self, addr: u64, ty: u32, v: Val) -> Result<(), String> {
+        if addr % 4 != 0 {
+            return Err(format!("unaligned PSB store at {addr:#x}"));
+        }
+        match (self.m.types.get(&ty).cloned(), v) {
+            (Some(Ty::Int(64, _)) | Some(Ty::Float(64)), Val::S(x)) => {
+                self.cfg.memory.insert(addr, x as u32);
+                self.cfg.memory.insert(addr + 4, (x >> 32) as u32);
+                Ok(())
+            }
+            (_, Val::S(x)) => {
+                self.cfg.memory.insert(addr, x as u32);
+                Ok(())
+            }
+            (Some(_), Val::C(parts)) => {
+                for (i, part) in parts.into_iter().enumerate() {
+                    let (o, t) = self.m.member(ty, i as u32)?;
+                    self.store_bytes(addr + o as u64, t, part)?;
+                }
+                Ok(())
+            }
+            (_, Val::Undef) => Err(format!("store of an undefined value at {addr:#x}")),
+            (t, v) => Err(format!("store of {v:?} as {t:?}")),
+        }
+    }
+
+    fn chain(&self, l: usize, base: Ptr, idx: &[u32], result_ty: u32) -> Result<Ptr, String> {
+        let pointee = match self.m.types.get(&result_ty) {
+            Some(Ty::Pointer(_, t)) => *t,
+            _ => result_ty,
+        };
+        Ok(match base {
+            Ptr::Var { var, mut path, .. } => {
+                for &i in idx {
+                    path.push(self.s(l, i)? as u32);
+                }
+                Ptr::Var {
+                    var,
+                    path,
+                    ty: pointee,
+                }
+            }
+            Ptr::Psb { mut addr, mut ty } => {
+                for &i in idx {
+                    let k = self.s(l, i)?;
+                    let (o, t) = self.m.member(ty, k as u32)?;
+                    let stride = match self.m.types.get(&ty) {
+                        Some(Ty::Array(..)) | Some(Ty::RuntimeArray(_)) => {
+                            self.m.strides.get(&ty).copied().unwrap_or(4) as u64
+                        }
+                        _ => 0,
+                    };
+                    addr = if stride != 0 {
+                        addr.wrapping_add(stride.wrapping_mul(k))
+                    } else {
+                        addr + o as u64
+                    };
+                    ty = t;
+                }
+                Ptr::Psb { addr, ty: pointee }
+            }
+            Ptr::Push { mut off, mut ty } => {
+                for &i in idx {
+                    let k = self.s(l, i)? as u32;
+                    let (o, t) = self.m.member(ty, k)?;
+                    off += o;
+                    ty = t;
+                }
+                Ptr::Push { off, ty: pointee }
+            }
+        })
+    }
+
+    fn step(&mut self, l: usize) -> Result<(), String> {
+        let inst = self.inst(l).clone();
+        let w = &inst.w;
+        let m = self.m;
+        match inst.op {
+            op::SELECTION_MERGE | op::LOOP_MERGE | op::MEMORY_BARRIER | op::NAME => self.advance(l),
+            op::BRANCH => self.branch(l, w[0])?,
+            op::BRANCH_CONDITIONAL => {
+                let c = self.s(l, w[0])? != 0;
+                self.branch(l, if c { w[1] } else { w[2] })?;
+            }
+            op::SWITCH => {
+                let x = self.s(l, w[0])?;
+                let mut t = w[1];
+                for c in w[2..].chunks(2) {
+                    if c[0] as u64 == x & 0xffff_ffff {
+                        t = c[1];
+                    }
+                }
+                self.branch(l, t)?;
+            }
+            op::RETURN | op::RETURN_VALUE => {
+                let v = if inst.op == op::RETURN_VALUE {
+                    Some(self.get(l, w[0])?)
+                } else {
+                    None
+                };
+                let f = self.lanes[l].frames.pop().unwrap();
+                if self.lanes[l].frames.is_empty() {
+                    self.lanes[l].done = true;
+                } else {
+                    if let (Some(id), Some(v)) = (f.ret_to, v) {
+                        self.set(l, id, v);
+                    }
+                    self.advance(l);
+                }
+            }
+            op::UNREACHABLE => return Err("OpUnreachable reached".into()),
+            op::FUNCTION_CALL => {
+                let callee = &m.funcs[&w[2]];
+                let mut vals = HashMap::new();
+                for (k, &p) in callee.params.iter().enumerate() {
+                    vals.insert(p, self.get(l, w[3 + k])?);
+                }
+                self.lanes[l].frames.push(Frame {
+                    func: w[2],
+                    block: 0,
+                    pc: 0,
+                    prev: 0,
+                    vals,
+                    ret_to: Some(w[1]),
+                });
+                // the caller advances on return
+            }
+            op::VARIABLE => {
+                // a Function variable: one per frame, kept with the lane's variables under its id
+                let init = match w.get(3) {
+                    Some(&i) => self.get(l, i)?,
+                    None => Val::Undef,
+                };
+                self.lanes[l].vars.insert(w[1], init);
+                let pointee = match m.types.get(&w[0]) {
+                    Some(Ty::Pointer(_, t)) => *t,
+                    _ => w[0],
+                };
+                self.set(
+                    l,
+                    w[1],
+                    Val::P(Ptr::Var {
+                        var: w[1],
+                        path: Vec::new(),
+                        ty: pointee,
+                    }),
+                );
+                self.advance(l);
+            }
+            _ => {
+                let v = self.value(l, &inst)?;
+                if let Some((id, v)) = v {
+                    if std::env::var_os("RDNA2SPIRV_TRACE").is_some()
+                        && has_undef(&v)
+                        && inst.op != op::UNDEF
+                    {
+                        eprintln!(
+                            "lane {l}: %{id} undefined from opcode {} {:?}",
+                            inst.op, inst.w
+                        );
+                    }
+                    self.set(l, id, v);
+                }
+                self.advance(l);
+            }
+        }
+        Ok(())
+    }
+
+    // an instruction with no control effect: its result, if it has one
+    fn value(&mut self, l: usize, inst: &Inst) -> Result<Option<(u32, Val)>, String> {
+        let w = &inst.w;
+        let m = self.m;
+        let ty = w.first().copied().unwrap_or(0);
+        let id = w.get(1).copied().unwrap_or(0);
+        let out = |v: Val| Ok(Some((id, v)));
+        match inst.op {
+            op::UNDEF => out(m.undef_of(ty)),
+            op::LOAD => {
+                let Val::P(p) = self.get(l, w[2])? else {
+                    return Err("load through a non-pointer".into());
+                };
+                let v = self.load(l, &p)?;
+                out(v)
+            }
+            op::STORE => {
+                let Val::P(p) = self.get(l, w[0])? else {
+                    return Err("store through a non-pointer".into());
+                };
+                let v = self.get(l, w[1])?;
+                if matches!(v, Val::Undef) && !matches!(p, Ptr::Var { .. }) {
+                    return Err(format!("OpStore of an undefined value %{} to memory", w[1]));
+                }
+                self.store(l, &p, v)?;
+                Ok(None)
+            }
+            op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN => {
+                let Val::P(base) = self.get(l, w[2])? else {
+                    return Err("access chain on a non-pointer".into());
+                };
+                let p = self.chain(l, base, &w[3..], ty)?;
+                out(Val::P(p))
+            }
+            op::CONVERT_U_TO_PTR => {
+                let a = self.s(l, w[2])?;
+                let pointee = match m.types.get(&ty) {
+                    Some(Ty::Pointer(_, t)) => *t,
+                    _ => ty,
+                };
+                out(Val::P(Ptr::Psb {
+                    addr: a,
+                    ty: pointee,
+                }))
+            }
+            op::COPY_OBJECT => out(self.get(l, w[2])?),
+            op::COMPOSITE_CONSTRUCT => {
+                let mut parts = Vec::new();
+                for &c in &w[2..] {
+                    match (m.types.get(&ty), self.get(l, c)?) {
+                        // vector of vectors flattens
+                        (Some(Ty::Vector(..)), Val::C(inner)) => parts.extend(inner),
+                        (_, v) => parts.push(v),
+                    }
+                }
+                out(Val::C(parts))
+            }
+            op::COMPOSITE_EXTRACT => {
+                let mut v = self.get(l, w[2])?;
+                for &i in &w[3..] {
+                    v = match v {
+                        Val::C(mut p) => p.swap_remove(i as usize),
+                        Val::Undef => Val::Undef,
+                        _ => return Err("extract from a scalar".into()),
+                    };
+                }
+                out(v)
+            }
+            op::COMPOSITE_INSERT => {
+                let mut c = self.get(l, w[3])?;
+                let path: Vec<u32> = w[4..].to_vec();
+                set_path(&mut c, &path, self.get(l, w[2])?)?;
+                out(c)
+            }
+            op::VECTOR_EXTRACT_DYNAMIC => {
+                let v = self.get(l, w[2])?;
+                let i = self.s(l, w[3])? as usize;
+                match v {
+                    Val::C(p) => out(p.get(i).cloned().unwrap_or(Val::Undef)),
+                    _ => Err("dynamic extract from a scalar".into()),
+                }
+            }
+            op::VECTOR_SHUFFLE => {
+                let (Val::C(a), Val::C(b)) = (self.get(l, w[2])?, self.get(l, w[3])?) else {
+                    return Err("shuffle of non-vectors".into());
+                };
+                let all: Vec<Val> = a.into_iter().chain(b).collect();
+                out(Val::C(
+                    w[4..]
+                        .iter()
+                        .map(|&k| all.get(k as usize).cloned().unwrap_or(Val::Undef))
+                        .collect(),
+                ))
+            }
+            op::SELECT => {
+                let c = self.get(l, w[2])?;
+                let (a, b) = (self.get(l, w[3])?, self.get(l, w[4])?);
+                out(match c {
+                    Val::S(c) => {
+                        if c != 0 {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                    Val::C(cs) => {
+                        let (Val::C(a), Val::C(b)) = (a, b) else {
+                            return Err("vector select of scalars".into());
+                        };
+                        Val::C(
+                            cs.iter()
+                                .zip(a.into_iter().zip(b))
+                                .map(|(c, (x, y))| if *c == Val::S(0) { y } else { x })
+                                .collect(),
+                        )
+                    }
+                    _ => return Err("select on an undefined condition".into()),
+                })
+            }
+            op::EXT_INST => {
+                if w[2] != m.glsl {
+                    return Err("an extended instruction set other than GLSL.std.450".into());
+                }
+                let args: Vec<Val> = w[4..]
+                    .iter()
+                    .map(|&a| self.get(l, a))
+                    .collect::<Result<_, _>>()?;
+                let (bits, _, _) = m.scalar(ty);
+                out(lanewise_n(&args, &mut |xs| glsl(w[3], xs, bits))?)
+            }
+            op::I_ADD_CARRY | op::I_SUB_BORROW | op::U_MUL_EXTENDED | op::S_MUL_EXTENDED => {
+                let (a, b) = (self.s(l, w[2])?, self.s(l, w[3])?);
+                let mem = match m.types.get(&ty) {
+                    Some(Ty::Struct(ms)) => ms[0],
+                    _ => ty,
+                };
+                let (bits, _, _) = m.scalar(mem);
+                let mask = mask(bits);
+                let (lo, hi) = match inst.op {
+                    op::I_ADD_CARRY => {
+                        let s = (a & mask) + (b & mask);
+                        (s & mask, (s >> bits) & 1)
+                    }
+                    op::I_SUB_BORROW => {
+                        ((a.wrapping_sub(b)) & mask, ((a & mask) < (b & mask)) as u64)
+                    }
+                    op::U_MUL_EXTENDED => {
+                        let p = (a & mask) as u128 * (b & mask) as u128;
+                        ((p as u64) & mask, ((p >> bits) as u64) & mask)
+                    }
+                    _ => {
+                        let p = sext(a, bits) as i128 * sext(b, bits) as i128;
+                        ((p as u64) & mask, ((p >> bits) as u64) & mask)
+                    }
+                };
+                out(Val::C(vec![Val::S(lo), Val::S(hi)]))
+            }
+            op::ATOMIC_LOAD => {
+                let Val::P(p) = self.get(l, w[2])? else {
+                    return Err("atomic on a non-pointer".into());
+                };
+                out(self.load(l, &p)?)
+            }
+            op::ATOMIC_STORE => {
+                let Val::P(p) = self.get(l, w[0])? else {
+                    return Err("atomic on a non-pointer".into());
+                };
+                let v = self.get(l, w[3])?;
+                self.store(l, &p, v)?;
+                Ok(None)
+            }
+            op::ATOMIC_EXCHANGE..=op::ATOMIC_XOR => {
+                let Val::P(p) = self.get(l, w[2])? else {
+                    return Err("atomic on a non-pointer".into());
+                };
+                let (bits, _, _) = m.scalar(ty);
+                let old = match self.load(l, &p)? {
+                    Val::S(x) => x,
+                    _ => return Err("atomic on undefined memory".into()),
+                };
+                let arg = |k: usize| self.s(l, w[k]);
+                let mk = mask(bits);
+                let new = match inst.op {
+                    op::ATOMIC_EXCHANGE => arg(5)?,
+                    op::ATOMIC_COMPARE_EXCHANGE => {
+                        let (v, cmp) = (arg(6)?, arg(7)?);
+                        if old & mk == cmp & mk { v } else { old }
+                    }
+                    op::ATOMIC_I_INCREMENT => old.wrapping_add(1),
+                    op::ATOMIC_I_DECREMENT => old.wrapping_sub(1),
+                    op::ATOMIC_I_ADD => old.wrapping_add(arg(5)?),
+                    op::ATOMIC_I_SUB => old.wrapping_sub(arg(5)?),
+                    op::ATOMIC_S_MIN => {
+                        let a = arg(5)?;
+                        if sext(a, bits) < sext(old, bits) {
+                            a
+                        } else {
+                            old
+                        }
+                    }
+                    op::ATOMIC_S_MAX => {
+                        let a = arg(5)?;
+                        if sext(a, bits) > sext(old, bits) {
+                            a
+                        } else {
+                            old
+                        }
+                    }
+                    op::ATOMIC_U_MIN => old.min(arg(5)? & mk),
+                    op::ATOMIC_U_MAX => old.max(arg(5)? & mk),
+                    op::ATOMIC_AND => old & arg(5)?,
+                    op::ATOMIC_OR => old | arg(5)?,
+                    op::ATOMIC_XOR => old ^ arg(5)?,
+                    o => return Err(format!("atomic opcode {o}")),
+                };
+                self.store(l, &p, Val::S(new & mk))?;
+                out(Val::S(old))
+            }
+            _ => {
+                let args: Vec<Val> = w[2..]
+                    .iter()
+                    .map(|&a| self.get(l, a))
+                    .collect::<Result<_, _>>()?;
+                let opnd_ty = self.type_of_operand(l, w.get(2).copied())?;
+                let v = arith(m, inst.op, ty, opnd_ty, &args)?;
+                out(v)
+            }
+        }
+    }
+
+    // the type of an operand, for ops whose result type does not give the operands' (compares, conversions)
+    fn type_of_operand(&self, _l: usize, id: Option<u32>) -> Result<u32, String> {
+        let Some(id) = id else { return Ok(0) };
+        Ok(*self.m.types_of.get(&id).unwrap_or(&0))
+    }
+
+    // the subgroup operations and barriers: every lane at this instruction answers together
+    fn sync(&mut self, at: &[usize], inst: &Inst, live: usize) -> Result<(), String> {
+        let m = self.m;
+        if inst.op == op::CONTROL_BARRIER {
+            let scope = self.s(at[0], inst.w[0])?;
+            if scope != SCOPE_SUBGROUP && at.len() != live {
+                return Err("a workgroup barrier not reached by every invocation".into());
+            }
+            for &l in at {
+                self.advance(l);
+            }
+            return Ok(());
+        }
+        let w = &inst.w;
+        let (ty, id) = (w[0], w[1]);
+        if self.s(at[0], w[2])? != SCOPE_SUBGROUP {
+            return Err("a non-subgroup scope".into());
+        }
+        let sub = self.cfg.subgroup;
+        let mut results = Vec::new();
+        for &l in at {
+            let me = self.lanes[l].index;
+            let group: Vec<usize> = at
+                .iter()
+                .copied()
+                .filter(|&o| self.lanes[o].index / sub == me / sub)
+                .collect();
+            let lane_of = |o: usize| self.lanes[o].index % sub;
+            let value_at = |k: usize| -> Result<Val, String> {
+                Ok(Val::C(
+                    group
+                        .iter()
+                        .map(|&o| self.get(o, w[k]))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ))
+            };
+            let lanes: Vec<u32> = group.iter().map(|&o| lane_of(o)).collect();
+            let vals = |k: usize| -> Result<Vec<Val>, String> {
+                let Val::C(v) = value_at(k)? else {
+                    unreachable!()
+                };
+                Ok(v)
+            };
+            let from_lane = |k: usize, src: u64| -> Result<Val, String> {
+                let v = vals(k)?;
+                Ok(lanes
+                    .iter()
+                    .position(|&x| x as u64 == src)
+                    .map_or(Val::Undef, |p| v[p].clone()))
+            };
+            let r = match inst.op {
+                op::GROUP_ELECT => Val::S((lanes.iter().min() == Some(&lane_of(l))) as u64),
+                op::GROUP_ALL | op::GROUP_ANY => {
+                    let v = vals(3)?;
+                    let t = v.iter().map(|x| *x == Val::S(1));
+                    Val::S(if inst.op == op::GROUP_ALL {
+                        t.clone().all(|b| b)
+                    } else {
+                        t.clone().any(|b| b)
+                    } as u64)
+                }
+                op::GROUP_BALLOT => {
+                    let v = vals(3)?;
+                    let mut bits = 0u128;
+                    for (k, x) in v.iter().enumerate() {
+                        if *x == Val::S(1) {
+                            bits |= 1 << lanes[k];
+                        }
+                    }
+                    Val::C(
+                        (0..4)
+                            .map(|q| Val::S(((bits >> (32 * q)) as u64) & 0xffff_ffff))
+                            .collect(),
+                    )
+                }
+                op::GROUP_BROADCAST_FIRST => {
+                    let v = vals(3)?;
+                    let first = (0..lanes.len()).min_by_key(|&k| lanes[k]).unwrap();
+                    v[first].clone()
+                }
+                op::GROUP_BROADCAST | op::GROUP_SHUFFLE | op::GROUP_QUAD_BROADCAST => {
+                    let src = self.s(l, w[4])?;
+                    let src = match inst.op {
+                        op::GROUP_QUAD_BROADCAST => (lane_of(l) as u64 & !3) | (src & 3),
+                        _ => src,
+                    };
+                    from_lane(3, src)?
+                }
+                op::GROUP_SHUFFLE_XOR => from_lane(3, lane_of(l) as u64 ^ self.s(l, w[4])?)?,
+                op::GROUP_SHUFFLE_UP => {
+                    from_lane(3, (lane_of(l) as u64).wrapping_sub(self.s(l, w[4])?))?
+                }
+                op::GROUP_SHUFFLE_DOWN => from_lane(3, lane_of(l) as u64 + self.s(l, w[4])?)?,
+                op::GROUP_QUAD_SWAP => {
+                    let dir = self.s(l, w[4])?;
+                    let me = lane_of(l) as u64;
+                    from_lane(3, me ^ [1, 2, 3][dir as usize % 3])?
+                }
+                op::GROUP_BALLOT_BIT_EXTRACT => {
+                    let b = ballot_bits(&self.get(l, w[3])?)?;
+                    let i = self.s(l, w[4])?;
+                    Val::S(((b >> i) & 1) as u64)
+                }
+                op::GROUP_BALLOT_BIT_COUNT
+                | op::GROUP_BALLOT_FIND_LSB
+                | op::GROUP_BALLOT_FIND_MSB => {
+                    let k = if inst.op == op::GROUP_BALLOT_BIT_COUNT {
+                        4
+                    } else {
+                        3
+                    };
+                    let b = ballot_bits(&self.get(l, w[k])?)?;
+                    match inst.op {
+                        op::GROUP_BALLOT_BIT_COUNT => {
+                            let mine = lane_of(l);
+                            let b = match w[3] {
+                                0 => b,
+                                1 => b & ((2u128 << mine) - 1),
+                                _ => b & ((1u128 << mine) - 1),
+                            };
+                            Val::S(b.count_ones() as u64)
+                        }
+                        op::GROUP_BALLOT_FIND_LSB if b != 0 => Val::S(b.trailing_zeros() as u64),
+                        op::GROUP_BALLOT_FIND_MSB if b != 0 => {
+                            Val::S(127 - b.leading_zeros() as u64)
+                        }
+                        _ => Val::Undef,
+                    }
+                }
+                op::GROUP_I_ADD..=op::GROUP_BITWISE_XOR => {
+                    let kind = w[3];
+                    let v = vals(4)?;
+                    let mine = lane_of(l);
+                    let (bits, signed, float) = m.scalar(ty);
+                    let _ = signed;
+                    let mut order: Vec<usize> = (0..lanes.len()).collect();
+                    order.sort_by_key(|&k| lanes[k]);
+                    let pick: Vec<&Val> = order
+                        .iter()
+                        .filter(|&&k| match kind {
+                            0 => true,
+                            1 => lanes[k] <= mine,
+                            2 => lanes[k] < mine,
+                            _ => true,
+                        })
+                        .map(|&k| &v[k])
+                        .collect();
+                    let id_val = identity(inst.op, bits, float);
+                    let mut acc = id_val;
+                    for x in pick {
+                        let Val::S(x) = x else {
+                            return Err("a reduction over an undefined value".into());
+                        };
+                        acc = reduce(inst.op, acc, *x, bits);
+                    }
+                    Val::S(acc)
+                }
+                o => return Err(format!("subgroup opcode {o}")),
+            };
+            results.push(r);
+        }
+        for (k, &l) in at.iter().enumerate() {
+            self.set(l, id, results[k].clone());
+            self.advance(l);
+        }
+        let _ = ty;
+        Ok(())
+    }
+}
+
+fn has_undef(v: &Val) -> bool {
+    match v {
+        Val::Undef => true,
+        Val::C(p) => p.iter().any(has_undef),
+        _ => false,
+    }
+}
+
+fn has_result_type(o: u16) -> bool {
+    match o {
+        op::CONSTANT_TRUE..=op::CONSTANT_NULL
+        | op::UNDEF
+        | op::FUNCTION_PARAMETER
+        | op::VARIABLE => true,
+        op::STORE
+        | op::BRANCH
+        | op::BRANCH_CONDITIONAL
+        | op::SWITCH
+        | op::RETURN
+        | op::RETURN_VALUE
+        | op::UNREACHABLE
+        | op::SELECTION_MERGE
+        | op::LOOP_MERGE
+        | op::CONTROL_BARRIER
+        | op::MEMORY_BARRIER
+        | op::ATOMIC_STORE
+        | op::LABEL
+        | op::FUNCTION
+        | op::FUNCTION_END => false,
+        o => o >= op::LOAD,
+    }
+}
+
+fn is_sync(o: u16) -> bool {
+    o == op::CONTROL_BARRIER || (op::GROUP_ELECT..=op::GROUP_QUAD_SWAP).contains(&o)
+}
+
+fn ballot_bits(v: &Val) -> Result<u128, String> {
+    let Val::C(p) = v else {
+        return Err("a ballot that is not a uvec4".into());
+    };
+    let mut b = 0u128;
+    for (q, x) in p.iter().enumerate() {
+        if let Val::S(x) = x {
+            b |= (*x as u128 & 0xffff_ffff) << (32 * q);
+        }
+    }
+    Ok(b)
+}
+
+fn identity(o: u16, bits: u32, float: bool) -> u64 {
+    match o {
+        op::GROUP_I_ADD | op::GROUP_BITWISE_OR | op::GROUP_BITWISE_XOR | op::GROUP_U_MAX => 0,
+        op::GROUP_F_ADD => 0,
+        op::GROUP_I_MUL => 1,
+        op::GROUP_U_MIN | op::GROUP_BITWISE_AND => mask(bits),
+        op::GROUP_S_MIN => mask(bits) >> 1,
+        op::GROUP_S_MAX => 1 << (bits - 1),
+        op::GROUP_F_MIN if float => f32::INFINITY.to_bits() as u64,
+        op::GROUP_F_MAX if float => f32::NEG_INFINITY.to_bits() as u64,
+        _ => 0,
+    }
+}
+
+fn reduce(o: u16, a: u64, b: u64, bits: u32) -> u64 {
+    let mk = mask(bits);
+    let f = |x: u64| f32::from_bits(x as u32);
+    match o {
+        op::GROUP_I_ADD => a.wrapping_add(b) & mk,
+        op::GROUP_I_MUL => a.wrapping_mul(b) & mk,
+        op::GROUP_F_ADD => (f(a) + f(b)).to_bits() as u64,
+        op::GROUP_F_MIN => {
+            if f(b).is_nan() {
+                a
+            } else if f(a).is_nan() {
+                b
+            } else {
+                f(a).min(f(b)).to_bits() as u64
+            }
+        }
+        op::GROUP_F_MAX => {
+            if f(b).is_nan() {
+                a
+            } else if f(a).is_nan() {
+                b
+            } else {
+                f(a).max(f(b)).to_bits() as u64
+            }
+        }
+        op::GROUP_U_MIN => a.min(b & mk),
+        op::GROUP_U_MAX => a.max(b & mk),
+        op::GROUP_S_MIN => {
+            if sext(b, bits) < sext(a, bits) {
+                b & mk
+            } else {
+                a
+            }
+        }
+        op::GROUP_S_MAX => {
+            if sext(b, bits) > sext(a, bits) {
+                b & mk
+            } else {
+                a
+            }
+        }
+        op::GROUP_BITWISE_AND => a & b,
+        op::GROUP_BITWISE_OR => a | b,
+        _ => a ^ b,
+    }
+}
+
+fn set_path(root: &mut Val, path: &[u32], v: Val) -> Result<(), String> {
+    let Some((&i, rest)) = path.split_first() else {
+        *root = v;
+        return Ok(());
+    };
+    match root {
+        Val::C(parts) => {
+            if parts.len() <= i as usize {
+                parts.resize(i as usize + 1, Val::Undef);
+            }
+            set_path(&mut parts[i as usize], rest, v)
+        }
+        Val::Undef => {
+            // an undefined aggregate takes shape as it is written
+            let mut parts = vec![Val::Undef; i as usize + 1];
+            set_path(&mut parts[i as usize], rest, v)?;
+            *root = Val::C(parts);
+            Ok(())
+        }
+        Val::S(_) | Val::P(_) => Err("store into a scalar".into()),
+    }
+}
+
+fn mask(bits: u32) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+fn sext(x: u64, bits: u32) -> i64 {
+    if bits >= 64 {
+        x as i64
+    } else {
+        ((x << (64 - bits)) as i64) >> (64 - bits)
+    }
+}
+
+// a scalar function applied to each lane of vector operands (scalars broadcast)
+fn lanewise_n(
+    args: &[Val],
+    f: &mut dyn FnMut(&[u64]) -> Result<Val, String>,
+) -> Result<Val, String> {
+    let n = args.iter().find_map(|a| match a {
+        Val::C(p) => Some(p.len()),
+        _ => None,
+    });
+    match n {
+        None => {
+            let mut xs = Vec::new();
+            for a in args {
+                match a {
+                    Val::S(x) => xs.push(*x),
+                    _ => return Ok(Val::Undef),
+                }
+            }
+            f(&xs)
+        }
+        Some(n) => {
+            let mut out = Vec::new();
+            for k in 0..n {
+                let lane: Vec<Val> = args
+                    .iter()
+                    .map(|a| match a {
+                        Val::C(p) => p[k].clone(),
+                        s => s.clone(),
+                    })
+                    .collect();
+                out.push(lanewise_n(&lane, f)?);
+            }
+            Ok(Val::C(out))
+        }
+    }
+}
+
+fn f32v(x: u64) -> f32 {
+    f32::from_bits(x as u32)
+}
+
+fn fb(x: f32) -> Val {
+    Val::S(x.to_bits() as u64)
+}
+
+pub fn f16_to_f32(h: u32) -> f32 {
+    let (s, e, m) = ((h >> 15) & 1, (h >> 10) & 0x1f, h & 0x3ff);
+    let mag = if e == 0 {
+        m as f32 * (2f32).powi(-24)
+    } else if e == 31 {
+        if m == 0 { f32::INFINITY } else { f32::NAN }
+    } else {
+        (1.0 + m as f32 / 1024.0) * (2f32).powi(e as i32 - 15)
+    };
+    if s == 1 { -mag } else { mag }
+}
+
+fn glsl(code: u32, x: &[u64], bits: u32) -> Result<Val, String> {
+    let a = || f32v(x[0]);
+    let b = || f32v(x[1]);
+    let c = || f32v(x[2]);
+    Ok(match code {
+        1 => fb(a().round()),
+        2 => fb(a().round_ties_even()),
+        3 => fb(a().trunc()),
+        4 => fb(a().abs()),
+        5 => Val::S((sext(x[0], bits).unsigned_abs()) & mask(bits)),
+        6 => fb(if a().is_nan() {
+            a()
+        } else if a() > 0.0 {
+            1.0
+        } else if a() < 0.0 {
+            -1.0
+        } else {
+            a()
+        }),
+        8 => fb(a().floor()),
+        9 => fb(a().ceil()),
+        10 => fb(a() - a().floor()),
+        13 => fb(a().sin()),
+        14 => fb(a().cos()),
+        15 => fb(a().tan()),
+        26 => fb(a().powf(b())),
+        27 => fb(a().exp()),
+        28 => fb(a().ln()),
+        29 => fb(a().exp2()),
+        30 => fb(a().log2()),
+        31 => fb(a().sqrt()),
+        32 => fb(1.0 / a().sqrt()),
+        37 => fb(if b() < a() { b() } else { a() }),
+        38 => Val::S(x[0].min(x[1]) & mask(bits)),
+        39 => Val::S(
+            if sext(x[0], bits) < sext(x[1], bits) {
+                x[0]
+            } else {
+                x[1]
+            } & mask(bits),
+        ),
+        40 => fb(if a() < b() { b() } else { a() }),
+        41 => Val::S(x[0].max(x[1]) & mask(bits)),
+        42 => Val::S(
+            if sext(x[0], bits) > sext(x[1], bits) {
+                x[0]
+            } else {
+                x[1]
+            } & mask(bits),
+        ),
+        43 => fb(a().max(b()).min(c())),
+        44 => Val::S(x[0].max(x[1]).min(x[2])),
+        45 => Val::S(
+            (sext(x[0], bits).max(sext(x[1], bits)).min(sext(x[2], bits)) as u64) & mask(bits),
+        ),
+        46 => fb(a() * (1.0 - c()) + b() * c()),
+        50 => fb(a().mul_add(b(), c())),
+        53 => fb(a() * (2f32).powi(sext(x[1], 32) as i32)),
+        58 => {
+            let lo = f32_to_f16(a()) as u64;
+            let hi = f32_to_f16(b()) as u64;
+            Val::S(lo | hi << 16)
+        }
+        62 => {
+            let w = x[0] as u32;
+            return Ok(Val::C(vec![
+                fb(f16_to_f32(w & 0xffff)),
+                fb(f16_to_f32(w >> 16)),
+            ]));
+        }
+        73 => Val::S(if x[0] & mask(bits) == 0 {
+            u64::MAX & mask(bits)
+        } else {
+            x[0].trailing_zeros() as u64
+        }),
+        74 => {
+            let v = sext(x[0], bits);
+            let v = if v < 0 { !v } else { v };
+            Val::S(if v == 0 {
+                mask(bits)
+            } else {
+                63 - v.leading_zeros() as u64
+            })
+        }
+        75 => Val::S(if x[0] & mask(bits) == 0 {
+            mask(bits)
+        } else {
+            63 - x[0].leading_zeros() as u64
+        }),
+        79 => fb(if b() < a() || a().is_nan() { b() } else { a() }),
+        80 => fb(if b() > a() || a().is_nan() { b() } else { a() }),
+        81 => {
+            let lo = if a().is_nan() { b() } else { a().max(b()) };
+            fb(if lo.is_nan() { c() } else { lo.min(c()) })
+        }
+        k => return Err(format!("GLSL.std.450 {k}")),
+    })
+}
+
+pub fn f32_to_f16(f: f32) -> u32 {
+    let x = f.to_bits();
+    let s = (x >> 16) & 0x8000;
+    let e = ((x >> 23) & 0xff) as i32;
+    let m = x & 0x7f_ffff;
+    if e == 255 {
+        return s | 0x7c00 | if m != 0 { 0x200 } else { 0 };
+    }
+    let e2 = e - 127 + 15;
+    if e2 >= 31 {
+        return s | 0x7c00;
+    }
+    if e2 <= 0 {
+        if e2 < -10 {
+            return s;
+        }
+        let m = m | 0x80_0000;
+        let shift = (14 - e2) as u32;
+        let half = m >> shift;
+        let rem = m & ((1 << shift) - 1);
+        let mid = 1 << (shift - 1);
+        let r = if rem > mid || (rem == mid && half & 1 == 1) {
+            half + 1
+        } else {
+            half
+        };
+        return s | r;
+    }
+    let half = ((e2 as u32) << 10) | (m >> 13);
+    let rem = m & 0x1fff;
+    let r = if rem > 0x1000 || (rem == 0x1000 && half & 1 == 1) {
+        half + 1
+    } else {
+        half
+    };
+    s | r
+}
+
+// the arithmetic, logical, compare and conversion ops, lanewise
+fn arith(m: &Module, o: u16, ty: u32, opnd_ty: u32, args: &[Val]) -> Result<Val, String> {
+    let (rbits, rsigned, rfloat) = m.scalar(ty);
+    let (obits, _, ofloat) = if opnd_ty != 0 {
+        m.scalar(opnd_ty)
+    } else {
+        (rbits, rsigned, rfloat)
+    };
+    let rm = mask(rbits);
+    let om = mask(obits);
+    let b = |x: bool| Val::S(x as u64);
+    if o == op::BITCAST {
+        // between equal-width scalars and vectors of 32-bit words
+        return Ok(bitcast(m, ty, &args[0]));
+    }
+    lanewise_n(args, &mut |x: &[u64]| {
+        let fa = || f32v(x[0]);
+        let fbb = || f32v(x[1]);
+        let fa64 = || f64::from_bits(x[0]);
+        let fl = |v: f64| {
+            if rbits == 64 {
+                Val::S(v.to_bits())
+            } else {
+                fb(v as f32)
+            }
+        };
+        let ff = |i: usize| {
+            if obits == 64 {
+                f64::from_bits(x[i])
+            } else {
+                f32v(x[i]) as f64
+            }
+        };
+        let _ = (fa, fbb, fa64);
+        Ok(match o {
+            op::S_NEGATE => Val::S(x[0].wrapping_neg() & rm),
+            op::F_NEGATE => {
+                if rbits == 64 {
+                    Val::S(x[0] ^ (1 << 63))
+                } else {
+                    Val::S((x[0] ^ 0x8000_0000) & 0xffff_ffff)
+                }
+            }
+            op::I_ADD => Val::S(x[0].wrapping_add(x[1]) & rm),
+            op::I_SUB => Val::S(x[0].wrapping_sub(x[1]) & rm),
+            op::I_MUL => Val::S(x[0].wrapping_mul(x[1]) & rm),
+            op::U_DIV => Val::S(if x[1] & rm == 0 {
+                rm
+            } else {
+                (x[0] & rm) / (x[1] & rm)
+            }),
+            op::U_MOD => Val::S(if x[1] & rm == 0 {
+                0
+            } else {
+                (x[0] & rm) % (x[1] & rm)
+            }),
+            op::S_DIV => {
+                let (a, d) = (sext(x[0], rbits), sext(x[1], rbits));
+                Val::S(if d == 0 {
+                    rm
+                } else {
+                    a.wrapping_div(d) as u64 & rm
+                })
+            }
+            op::S_REM | op::S_MOD => {
+                let (a, d) = (sext(x[0], rbits), sext(x[1], rbits));
+                Val::S(if d == 0 {
+                    0
+                } else if o == op::S_REM {
+                    a.wrapping_rem(d) as u64 & rm
+                } else {
+                    a.rem_euclid(d.abs()) as u64 & rm
+                })
+            }
+            op::F_ADD => fl(ff(0) + ff(1)),
+            op::F_SUB => fl(ff(0) - ff(1)),
+            op::F_MUL => {
+                if rbits == 64 {
+                    fl(ff(0) * ff(1))
+                } else {
+                    fb(f32v(x[0]) * f32v(x[1]))
+                }
+            }
+            op::F_DIV => {
+                if rbits == 64 {
+                    fl(ff(0) / ff(1))
+                } else {
+                    fb(f32v(x[0]) / f32v(x[1]))
+                }
+            }
+            op::F_REM | op::F_MOD => fb(f32v(x[0]) % f32v(x[1])),
+            op::IS_NAN => b(ff(0).is_nan()),
+            op::IS_INF => b(ff(0).is_infinite()),
+            op::LOGICAL_EQUAL => b(x[0] == x[1]),
+            op::LOGICAL_NOT_EQUAL => b(x[0] != x[1]),
+            op::LOGICAL_OR => b(x[0] != 0 || x[1] != 0),
+            op::LOGICAL_AND => b(x[0] != 0 && x[1] != 0),
+            op::LOGICAL_NOT => b(x[0] == 0),
+            op::I_EQUAL => b(x[0] & om == x[1] & om),
+            op::I_NOT_EQUAL => b(x[0] & om != x[1] & om),
+            op::U_GREATER_THAN => b(x[0] & om > x[1] & om),
+            op::U_GREATER_THAN_EQUAL => b(x[0] & om >= x[1] & om),
+            op::U_LESS_THAN => b(x[0] & om < x[1] & om),
+            op::U_LESS_THAN_EQUAL => b(x[0] & om <= x[1] & om),
+            op::S_GREATER_THAN => b(sext(x[0], obits) > sext(x[1], obits)),
+            op::S_GREATER_THAN_EQUAL => b(sext(x[0], obits) >= sext(x[1], obits)),
+            op::S_LESS_THAN => b(sext(x[0], obits) < sext(x[1], obits)),
+            op::S_LESS_THAN_EQUAL => b(sext(x[0], obits) <= sext(x[1], obits)),
+            op::F_ORD_EQUAL..=op::F_UNORD_GREATER_THAN_EQUAL => {
+                let (p, q) = (ff(0), ff(1));
+                let unord = p.is_nan() || q.is_nan();
+                let r = match (o - op::F_ORD_EQUAL) / 2 {
+                    0 => p == q,
+                    1 => p != q,
+                    2 => p < q,
+                    3 => p > q,
+                    4 => p <= q,
+                    _ => p >= q,
+                };
+                let ordered = (o - op::F_ORD_EQUAL) % 2 == 0;
+                b(if unord { !ordered } else { r })
+            }
+            op::SHIFT_RIGHT_LOGICAL => Val::S(((x[0] & rm) >> (x[1] % rbits as u64)) & rm),
+            op::SHIFT_RIGHT_ARITHMETIC => {
+                Val::S((sext(x[0], rbits) >> (x[1] % rbits as u64)) as u64 & rm)
+            }
+            op::SHIFT_LEFT_LOGICAL => Val::S((x[0] << (x[1] % rbits as u64)) & rm),
+            op::BITWISE_OR => Val::S((x[0] | x[1]) & rm),
+            op::BITWISE_XOR => Val::S((x[0] ^ x[1]) & rm),
+            op::BITWISE_AND => Val::S(x[0] & x[1] & rm),
+            op::NOT => Val::S(!x[0] & rm),
+            op::BIT_FIELD_INSERT => {
+                let (off, cnt) = (x[2] as u32, x[3] as u32);
+                if cnt == 0 {
+                    Val::S(x[0] & rm)
+                } else {
+                    let fm = mask(cnt) << off;
+                    Val::S(((x[0] & !fm) | ((x[1] << off) & fm)) & rm)
+                }
+            }
+            op::BIT_FIELD_S_EXTRACT | op::BIT_FIELD_U_EXTRACT => {
+                let (off, cnt) = (x[1] as u32, x[2] as u32);
+                if cnt == 0 {
+                    Val::S(0)
+                } else {
+                    let f = (x[0] >> off) & mask(cnt);
+                    Val::S(if o == op::BIT_FIELD_S_EXTRACT {
+                        sext(f, cnt) as u64 & rm
+                    } else {
+                        f
+                    })
+                }
+            }
+            op::BIT_REVERSE => Val::S((x[0].reverse_bits() >> (64 - rbits)) & rm),
+            op::BIT_COUNT => Val::S((x[0] & om).count_ones() as u64),
+            op::CONVERT_F_TO_U => {
+                let v = ff(0);
+                Val::S(if v.is_nan() { 0 } else { (v as u64).min(rm) })
+            }
+            op::CONVERT_F_TO_S => {
+                let v = ff(0);
+                Val::S(if v.is_nan() {
+                    0
+                } else {
+                    (v as i64).clamp(sext(rm >> 1, 64).wrapping_neg() - 1, (rm >> 1) as i64) as u64
+                        & rm
+                })
+            }
+            op::CONVERT_U_TO_F => fl((x[0] & om) as f64),
+            op::CONVERT_S_TO_F => {
+                if rbits == 64 {
+                    fl(sext(x[0], obits) as f64)
+                } else {
+                    fb(sext(x[0], obits) as f32)
+                }
+            }
+            op::U_CONVERT => Val::S(x[0] & om & rm),
+            op::S_CONVERT => Val::S(sext(x[0], obits) as u64 & rm),
+            op::F_CONVERT => {
+                if rbits == 64 {
+                    Val::S((f32v(x[0]) as f64).to_bits())
+                } else if ofloat && obits == 64 {
+                    fb(f64::from_bits(x[0]) as f32)
+                } else {
+                    Val::S(x[0])
+                }
+            }
+            k => return Err(format!("opcode {k}")),
+        })
+    })
+}
+
+fn bitcast(m: &Module, ty: u32, v: &Val) -> Val {
+    let flat = |v: &Val| -> Option<Vec<u64>> {
+        match v {
+            Val::S(x) => Some(vec![*x]),
+            Val::C(p) => p
+                .iter()
+                .map(|x| if let Val::S(y) = x { Some(*y) } else { None })
+                .collect(),
+            _ => None,
+        }
+    };
+    let Some(src) = flat(v) else {
+        return Val::Undef;
+    };
+    let total_bits = match v {
+        Val::C(p) => p.len() as u32 * 32,
+        _ => 0,
+    };
+    let (rbits, _, _) = m.scalar(ty);
+    match m.types.get(&ty) {
+        Some(Ty::Vector(_, n)) if src.len() == 1 => {
+            // a 64-bit scalar into two words
+            Val::C(
+                (0..*n)
+                    .map(|k| Val::S((src[0] >> (32 * k)) & 0xffff_ffff))
+                    .collect(),
+            )
+        }
+        _ if src.len() > 1 && total_bits == 64 && rbits == 64 => {
+            Val::S(src[0] & 0xffff_ffff | src[1] << 32)
+        }
+        _ => match v {
+            Val::C(_) => v.clone(),
+            _ => Val::S(src[0] & mask(rbits)),
+        },
+    }
+}

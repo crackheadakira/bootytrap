@@ -77,6 +77,7 @@ impl Lower<'_> {
         let arr = self.m.array(self.t.uint, kn);
         let ptr = self.m.pointer(StorageClass::Workgroup, arr);
         let var = self.m.global_variable(ptr, StorageClass::Workgroup);
+        self.m.name(var, "lds");
         self.interface.push(var);
         self.lds_var = Some(var);
         Ok(var)

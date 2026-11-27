@@ -158,6 +158,15 @@ pub fn compute_module(
     let wg_id = input(&mut m, t.v3uint, BuiltIn::WorkgroupId);
     let local_id = input(&mut m, t.v3uint, BuiltIn::LocalInvocationId);
     let lane_id = input(&mut m, t.uint, BuiltIn::SubgroupLocalInvocationId);
+    // The Python translator's names, which the semantic tests feed inputs by
+    for (v, n) in [
+        (wg_id, "wg_id"),
+        (local_id, "local_id"),
+        (lane_id, "sg_lane"),
+        (push, "pc"),
+    ] {
+        m.name(v, n);
+    }
     let mut atoms = HashSet::new();
     let mut note = |b: Bool| {
         for a in st.bools.support(b) {
