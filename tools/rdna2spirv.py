@@ -16607,6 +16607,9 @@ def _assemble_promoting(mc_command, text, mattr):
     the _e64 form, which the hand-written tests mean; such lines are promoted, a few rounds at most."""
     # llvm-mc takes clamp before the output multiplier only (v_fract_f32_e64 v0, v1 clamp mul:2)
     lines = [re.sub(r"\b((?:mul|div):\d)\s+clamp\b", r"clamp \1", ln) for ln in text.splitlines()]
+    # a 32-bit scalar op on exec or vcc means their low dword (llvm-mc wants exec_lo / vcc_lo)
+    lines = [re.sub(r"\b(exec|vcc)\b(?!_)", r"\1_lo", ln) if re.match(r"^\s*s_\w+_b32\b", ln) else ln
+             for ln in lines]
     # lg is the old name of ne on integer compares
     lines = [re.sub(r"^(\s*v_cmpx?_)lg(_[iu](?:16|32|64))(?![0-9])", r"\1ne\2", ln) for ln in lines]
     # gfx10's v_cmpx writes EXEC only: a vcc destination is the tests' old spelling

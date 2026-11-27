@@ -83,6 +83,73 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
             let r = l.op(Op::UConvert, l.t.uint, &[sum]);
             l.write_v(w, 0, r)
         })(),
+        // Four byte-SADs of the 32-bit windows S0[8k+31:8k] of the 64-bit S0 against S1 (RDNA ISA): qsad/mqsad_pk
+        // into u16 halves on S2's, mqsad_u32 into four dwords; the m forms skip a byte where S1's is 0
+        "v_qsad_pk_u16_u8" | "v_mqsad_pk_u16_u8" | "v_mqsad_u32_u8" => (|| {
+            if v.clamp {
+                return Err(());
+            }
+            let masked = name.starts_with("v_mqsad");
+            let wide = name == "v_mqsad_u32_u8";
+            let (x_lo, x_hi) = src64_words(l, w, 0)?;
+            let y = l.src_u(v, 1)?;
+            let o2 = *v.src.get(2).ok_or(())?;
+            let accs: Vec<Id> = if wide {
+                (0..4).map(|k| l.word(&o2, k)).collect::<R<_>>()?
+            } else {
+                let (c_lo, c_hi) = src64_words(l, w, 2)?;
+                let (k0, k16) = (l.u(0), l.u(16));
+                let mut out = Vec::new();
+                for k in 0..4 {
+                    let c = if k < 2 { c_lo } else { c_hi };
+                    let off = if k % 2 == 0 { k0 } else { k16 };
+                    out.push(l.uop(Op::BitFieldUExtract, &[c, off, k16]));
+                }
+                out
+            };
+            let k8 = l.u(8);
+            let mut sums = Vec::new();
+            for (k, &acc) in accs.iter().enumerate() {
+                let win = if k == 0 {
+                    x_lo
+                } else {
+                    let (a, b) = (l.u(8 * k as u32), l.u(32 - 8 * k as u32));
+                    let t1 = l.uop(Op::ShiftRightLogical, &[x_lo, a]);
+                    let t2 = l.uop(Op::ShiftLeftLogical, &[x_hi, b]);
+                    l.uop(Op::BitwiseOr, &[t1, t2])
+                };
+                let mut total = acc;
+                for off in [0u32, 8, 16, 24] {
+                    let ko = l.u(off);
+                    let xb = l.uop(Op::BitFieldUExtract, &[win, ko, k8]);
+                    let yb = l.uop(Op::BitFieldUExtract, &[y, ko, k8]);
+                    let hi = l.ext(l.t.uint, Glsl::UMax, &[xb, yb]);
+                    let lo = l.ext(l.t.uint, Glsl::UMin, &[xb, yb]);
+                    let mut d = l.uop(Op::ISub, &[hi, lo]);
+                    if masked {
+                        let nz = l.ne0(yb);
+                        let z = l.u(0);
+                        d = l.select_u(nz, d, z);
+                    }
+                    total = l.uop(Op::IAdd, &[total, d]);
+                }
+                sums.push(total);
+            }
+            if wide {
+                for (k, &x) in sums.iter().enumerate() {
+                    l.write_v(w, k as u8, x)?;
+                }
+                return Ok(());
+            }
+            let (km, k16) = (l.u(0xFFFF), l.u(16));
+            for half in 0..2 {
+                let lo = l.uop(Op::BitwiseAnd, &[sums[2 * half], km]);
+                let hi = l.uop(Op::ShiftLeftLogical, &[sums[2 * half + 1], k16]);
+                let x = l.uop(Op::BitwiseOr, &[lo, hi]);
+                l.write_v(w, half as u8, x)?;
+            }
+            Ok(())
+        })(),
         // 32-bit add/sub without carry; clamp saturates the signed result, toward x's sign
         "v_add_nc_i32" | "v_sub_nc_i32" => (|| {
             let (x, y) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
@@ -971,4 +1038,13 @@ impl Lower<'_> {
         let g = self.ext(fl, Glsl::Fma, &[x, y, z]);
         sel(self, special, g, rr)
     }
+}
+
+// A 64-bit integer source's two dwords: a literal is zero-extended
+fn src64_words(l: &mut Lower, w: &V, k: usize) -> R<(Id, Id)> {
+    let o = *w.v.src.get(k).ok_or(())?;
+    if let victory_shader::gfx10::Operand::Literal(x) = o {
+        return Ok((l.u(x), l.u(0)));
+    }
+    Ok((l.word(&o, 0)?, l.word(&o, 1)?))
 }

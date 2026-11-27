@@ -86,6 +86,15 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         {
             Ok(())
         }
+        // MODE.FP_ROUND: f32 at nearest even only, f16/f64 [3:2] nearest even or toward zero (as s_setreg)
+        Fields::Sopp { imm } if name == "s_round_mode" => match (imm & 3, (imm >> 2) & 3) {
+            (0, half @ (0 | 3)) => {
+                let k = l.u(u32::from(half));
+                l.set(super::compute::MODE_ROUND, k);
+                Ok(())
+            }
+            _ => Err(()),
+        },
         Fields::Sopp { .. } if name == "s_barrier" => {
             super::lds::barrier(l);
             Ok(())
@@ -891,6 +900,30 @@ fn sop32(
             let r = l.uop(Op::BitwiseOr, &[lo, hi]);
             out(l, r)
         }
+        // bit S1 & 63 of the pair S0
+        "s_bitcmp0_b64" | "s_bitcmp1_b64" => {
+            let o = *src.first().ok_or(())?;
+            let (lo, hi) = (l.word(&o, 0)?, l.word(&o, 1)?);
+            let b = s(l, 1)?;
+            let k63 = l.u(63);
+            let b = l.uop(Op::BitwiseAnd, &[b, k63]);
+            let k32 = l.u(32);
+            let upper = l.bop(Op::UGreaterThanEqual, &[b, k32]);
+            let word = l.select_u(upper, hi, lo);
+            let k31 = l.u(31);
+            let sh = l.uop(Op::BitwiseAnd, &[b, k31]);
+            let t = l.uop(Op::ShiftRightLogical, &[word, sh]);
+            let one = l.u(1);
+            let bit = l.uop(Op::BitwiseAnd, &[t, one]);
+            let c = if name == "s_bitcmp1_b64" {
+                l.ne0(bit)
+            } else {
+                let z = l.u(0);
+                l.bop(Op::IEqual, &[bit, z])
+            };
+            l.set_scc(c);
+            Ok(())
+        }
         "s_bitcmp0_b32" | "s_bitcmp1_b32" => {
             let (a, b) = (s(l, 0)?, s(l, 1)?);
             let k31 = l.u(31);
@@ -1066,6 +1099,26 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     else {
         return Err(());
     };
+    // The 64-bit clocks: s_memtime the shader clock, s_memrealtime the constant-rate one (VK_KHR_shader_clock)
+    if name == "s_memtime" || name == "s_memrealtime" {
+        let Some(Operand::Scalar { code, .. }) = data else {
+            return Err(());
+        };
+        let device = name == "s_memrealtime";
+        l.need(crate::spirv::enums::Capability::ShaderClockKHR);
+        l.clocks.insert(if device {
+            "shaderDeviceClock"
+        } else {
+            "shaderSubgroupClock"
+        });
+        let scope = l.u(if device { 1 } else { 3 });
+        let v2 = l.m.vector(l.t.uint, 2);
+        let c = l.op(Op::ReadClockKHR, v2, &[scope]);
+        let lo = l.m.value(Op::CompositeExtract, l.t.uint, &[c, 0]);
+        let hi = l.m.value(Op::CompositeExtract, l.t.uint, &[c, 1]);
+        l.write_s(code, lo)?;
+        return l.write_s(code + 1, hi);
+    }
     // An SMEM encoding with only a destination: the wave's index in its workgroup
     if name == "s_get_waveid_in_workgroup" {
         let Some(Operand::Scalar { code, .. }) = data else {
@@ -2450,9 +2503,13 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             }
             let (lo, hi) = split64(l, r);
             let carry = l.ne0(hi);
-            if v.clamp {
-                return Err(());
-            }
+            // clamp saturates D on the carry or borrow, which still goes to sdst (gfx1035/gfx1036)
+            let lo = if v.clamp {
+                let sat = l.u(if add { u32::MAX } else { 0 });
+                l.select_u(carry, sat, lo)
+            } else {
+                lo
+            };
             // the carry mask's ballot before any write: an emulated exchange replays the instruction (emulate.rs)
             l.write_mask_after(inst, &w, v.carry, carry, |l| l.write_v(&w, 0, lo))
         }

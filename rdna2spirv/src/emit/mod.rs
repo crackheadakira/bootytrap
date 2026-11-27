@@ -53,6 +53,8 @@ pub struct Info {
     pub params: Vec<u32>,
     /// --wave64-emulate made it exact on any subgroup size
     pub emulated: bool,
+    /// Device features of the shader clocks it reads
+    pub clocks: Vec<&'static str>,
 }
 
 // How v_fma_* round once: GLSL Fma (a driver may round twice), OpFmaKHR (VK_KHR_shader_fma) or emulated from

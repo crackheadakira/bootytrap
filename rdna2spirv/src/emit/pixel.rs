@@ -157,12 +157,12 @@ impl Frag {
 // accumulating (mac) or SDWA-preserving write keeps; not as the old value the IR gives every write for the lanes off
 // EXEC (tools/rdna2spirv.py read_before_write_vgprs)
 fn raw_read(p: &ir::Program, v: Value) -> bool {
-    // With EXEC written or a branch, a masked write keeps the hardware I/J in some lanes (tools/rdna2spirv.py)
-    let conditional = p.blocks.len() > 1
-        || p.blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| i.writes.iter().any(|w| matches!(w.0, Reg::S(126 | 127))));
+    // In a program that interpolates, with EXEC written or a branch, a masked write keeps the hardware I/J in
+    // some lanes (tools/rdna2spirv.py, computed I/J pairs)
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let conditional = insts().any(|i| i.name().starts_with("v_interp_p"))
+        && (p.blocks.len() > 1
+            || insts().any(|i| i.writes.iter().any(|w| matches!(w.0, Reg::S(126 | 127)))));
     p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
         !i.name().starts_with("v_interp")
             && i.reads
