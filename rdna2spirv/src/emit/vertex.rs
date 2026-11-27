@@ -40,6 +40,14 @@ impl Vert {
     }
 }
 
+impl Vert {
+    pub(super) fn info(&self, i: &mut super::Info) {
+        i.outputs = self.params.keys().copied().collect();
+        i.clip = self.clip.map(|_| self.facts.clip);
+        i.cull = self.cull.map(|_| self.facts.cull);
+    }
+}
+
 impl Lower<'_> {
     fn vert(&mut self) -> &mut Vert {
         self.vert.as_mut().expect("a vertex shader")

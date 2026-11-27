@@ -102,8 +102,8 @@ fn one(
         let r = emit::translate_built(&src, &program, &s);
         let mut t = tally.lock().unwrap();
         match r {
-            Ok(words) => {
-                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            Ok(emitted) => {
+                let bytes: Vec<u8> = emitted.words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 if dir.as_os_str() == "-"
                     || std::fs::write(dir.join(format!("{name}.spv")), bytes).is_ok()
                 {
@@ -236,7 +236,156 @@ fn one(
     }
 }
 
+// The production run (tools/rdna2spirv.py's driver): each listing translated and validated into <out>/<name>.spv,
+// a refused one's earlier module removed, and index.json (the entries the runtime creates pipelines from) merged
+// with the one there and renamed into place last, so its presence means the run finished
+fn produce(
+    dir: &str,
+    out: &std::path::Path,
+    validate: bool,
+    limit: Option<usize>,
+    modules: bool,
+) -> i32 {
+    if let Err(e) = std::fs::create_dir_all(out) {
+        eprintln!("cannot create {}: {e}", out.display());
+        return 2;
+    }
+    let mut listings = front::listings(&PathBuf::from(dir));
+    if let Some(n) = limit {
+        listings.truncate(n);
+    }
+    let index_path = out.join("index.json");
+    let mut index: serde_json::Map<String, serde_json::Value> = std::fs::read(&index_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(&index_path);
+    let results = Mutex::new(Vec::new());
+    let next = AtomicUsize::new(0);
+    let started = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
+            s.spawn(|| {
+                while let Some(p) = listings.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let r = produce_one(p, out, validate, modules);
+                    results.lock().unwrap().push(r);
+                }
+            });
+        }
+    });
+    let mut why: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut ok, mut total) = (0, 0);
+    for (name, r) in results.into_inner().unwrap() {
+        total += 1;
+        match r {
+            Ok(entry) => {
+                ok += 1;
+                index.insert(name, entry);
+            }
+            Err(e) => {
+                index.remove(&name);
+                *why.entry(group(&e)).or_default() += 1;
+            }
+        }
+    }
+    let tmp = out.join("index.json.tmp");
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(index)).unwrap_or_default();
+    if std::fs::write(&tmp, text + "\n").is_err() || std::fs::rename(&tmp, &index_path).is_err() {
+        eprintln!("cannot write {}", index_path.display());
+        return 2;
+    }
+    println!(
+        "{total} shaders: {ok} translated{}, {:.1} s",
+        if validate { " and pass spirv-val" } else { "" },
+        started.elapsed().as_secs_f64()
+    );
+    let mut why: Vec<_> = why.into_iter().collect();
+    why.sort_by(|a, b| b.1.cmp(&a.1));
+    for (w, n) in why.iter().take(25) {
+        println!("  {n:6}  {w}");
+    }
+    0
+}
+
+fn produce_one(
+    path: &str,
+    out: &std::path::Path,
+    validate: bool,
+    modules: bool,
+) -> (String, Result<serde_json::Value, String>) {
+    let name = std::path::Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path)
+        .to_owned();
+    let spv = out.join(format!("{name}.spv"));
+    let r = (|| {
+        let src = front::load(path).map_err(|e| format!("input: {}", e.0))?;
+        let emitted = std::panic::catch_unwind(|| emit::translate(&src))
+            .map_err(|_| "panic".to_string())??;
+        if !modules {
+            let build = rdna2spirv::codegen::translate::meta(path).map_err(|e| e.0);
+            return Ok(rdna2spirv::index::entry(path, &src, &emitted, build));
+        }
+        let bytes: Vec<u8> = emitted.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let tmp = out.join(format!("{name}.spv.tmp"));
+        std::fs::write(&tmp, bytes).map_err(|e| format!("write: {e}"))?;
+        if validate {
+            let exe = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".into());
+            let v = std::process::Command::new(&exe)
+                .args([
+                    "--target-env",
+                    "vulkan1.3",
+                    "--allow-offset-texture-operand",
+                ])
+                .arg(&tmp)
+                .output()
+                .map_err(|e| format!("{exe}: {e}"))?;
+            if !v.status.success() {
+                let _ = std::fs::remove_file(&tmp);
+                let msg = String::from_utf8_lossy(&v.stderr)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                return Err(format!("INVALID: {msg}"));
+            }
+        }
+        std::fs::rename(&tmp, &spv).map_err(|e| format!("rename: {e}"))?;
+        let build = rdna2spirv::codegen::translate::meta(path).map_err(|e| e.0);
+        Ok(rdna2spirv::index::entry(path, &src, &emitted, build))
+    })();
+    if r.is_err() && modules {
+        let _ = std::fs::remove_file(&spv);
+    }
+    (name, r)
+}
+
 fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(i) = argv.iter().position(|a| a == "--out") {
+        let (Some(dir), Some(out)) = (argv.get(1), argv.get(i + 1)) else {
+            eprintln!(
+                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N]"
+            );
+            std::process::exit(2);
+        };
+        let limit = argv
+            .iter()
+            .position(|a| a == "--limit")
+            .and_then(|i| argv.get(i + 1))
+            .and_then(|n| n.parse().ok());
+        let validate = !argv.iter().any(|a| a == "--no-validate");
+        // --index-only: the entries without the modules, to compare an index without the disk for a full set
+        let modules = !argv.iter().any(|a| a == "--index-only");
+        std::process::exit(produce(
+            dir,
+            std::path::Path::new(out),
+            validate,
+            limit,
+            modules,
+        ));
+    }
     let mut args = std::env::args().skip(1);
     let Some(dir) = args.next() else {
         eprintln!(

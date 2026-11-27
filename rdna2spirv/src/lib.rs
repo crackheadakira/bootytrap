@@ -7,6 +7,7 @@ pub mod dxbc;
 pub mod emit;
 pub mod front;
 pub mod fssm;
+pub mod index;
 pub mod ir;
 pub mod lane_masks;
 pub mod listing;

@@ -42,6 +42,7 @@ pub struct Frag {
     /// A primitive-ordered section (POPS): the whole shader runs inside a fragment-shader interlock instead
     /// (tools/rdna2spirv.py uses_pops)
     pub(super) pops: bool,
+    system: BTreeSet<String>,
 }
 
 // A v_interp's attribute, the register it interpolates with (or the vertex a mov selects), its `high` half
@@ -147,16 +148,45 @@ impl Frag {
             ij,
             per_vertex,
             pops,
+            system: BTreeSet::new(),
         }
     }
 }
 
-// Whether input value `v` is read other than as a v_interp barycentric
+// Whether input value `v` is read other than as a v_interp barycentric: as a source operand, or as the old value an
+// accumulating (mac) or SDWA-preserving write keeps; not as the old value the IR gives every write for the lanes off
+// EXEC (tools/rdna2spirv.py read_before_write_vgprs)
 fn raw_read(p: &ir::Program, v: Value) -> bool {
-    p.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .any(|i| !i.name().starts_with("v_interp") && i.reads.iter().any(|r| r.1 == v))
+    p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        !i.name().starts_with("v_interp") && i.reads.iter().any(|r| r.1 == v && source_read(i, r.0))
+    })
+}
+
+fn source_read(inst: &Inst, reg: Reg) -> bool {
+    if !inst.writes.iter().any(|w| w.0 == reg) {
+        return true;
+    }
+    let Reg::V(n) = reg else {
+        return true;
+    };
+    match &inst.fields {
+        Fields::Valu(v) => {
+            let mentions = v.src.iter().any(|o| {
+                matches!(*o, Operand::Vector { reg: r, dwords } if (r..r.saturating_add(dwords.max(1))).contains(&n))
+            });
+            mentions || inst.name().contains("mac") || v.sdwa.is_some_and(|sd| sd.dst_unused == 2)
+        }
+        _ => false,
+    }
+}
+
+impl Frag {
+    pub(super) fn info(&self, i: &mut super::Info) {
+        i.outputs = self.outputs.keys().copied().collect();
+        i.inputs = self.inputs.keys().copied().collect();
+        i.writes_depth = self.depth.is_some();
+        i.ps_system_inputs = self.system.iter().cloned().collect();
+    }
 }
 
 impl Lower<'_> {
@@ -194,6 +224,8 @@ impl Lower<'_> {
             if !raw_read(p, value) {
                 return None;
             }
+            let comp = if reg == 0 { "bary_i" } else { "bary_j" };
+            self.frag().system.insert(comp.into());
             let bary = self.bary();
             let v3 = self.m.vector(self.t.float, 3);
             let bc = self.m.value(Op::Load, v3, &[bary]);
@@ -208,6 +240,7 @@ impl Lower<'_> {
         let comps: Vec<u32> = (0..4).filter(|c| pos >> c & 1 != 0).collect();
         let k = usize::from(reg - 2);
         if let Some(&c) = comps.get(k) {
+            self.frag().system.insert(c.to_string());
             let fc = match self.frag().frag_coord {
                 Some(v) => v,
                 None => {
@@ -223,6 +256,7 @@ impl Lower<'_> {
             return Some(self.tou(f));
         }
         if k == comps.len() && self.frag().facts.front {
+            self.frag().system.insert("front".into());
             let ff = match self.frag().front {
                 Some(v) => v,
                 None => {
