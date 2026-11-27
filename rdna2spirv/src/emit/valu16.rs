@@ -766,11 +766,25 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
         "v_cmp_class_f32" | "v_cmpx_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f16" => (|| {
             let half = name.ends_with("f16");
             let bits = if half {
-                l.half_src(w, 0, true)?
+                let mut h = l.half_src(w, 0, true)?;
+                if v.abs & 1 != 0 {
+                    let m = l.u(0x7FFF);
+                    h = l.uop(Op::BitwiseAnd, &[h, m]);
+                }
+                if v.neg & 1 != 0 {
+                    let m = l.u(0x8000);
+                    h = l.uop(Op::BitwiseXor, &[h, m]);
+                }
+                h
             } else {
                 l.src_bits(v, 0)?
             };
-            let mask = l.src_u(v, 1)?;
+            // an f16 compare's float constant mask is binary16, SDWA selects applied
+            let mask = if half {
+                l.half_src(w, 1, true)?
+            } else {
+                l.src_u(v, 1)?
+            };
             let class = l.float_class(bits, half);
             let t = l.uop(Op::ShiftRightLogical, &[mask, class]);
             let one = l.u(1);

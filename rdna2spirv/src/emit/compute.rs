@@ -108,6 +108,11 @@ pub struct Lower<'a> {
     pub(super) dpp_src0: Option<Id>,
     pub(super) dpp_write: Option<Id>,
     pub(super) lds_len: Option<u32>,
+    // SHADER-309: the declared dwords when a constant offset reaches past them; accesses are bounds-checked
+    pub(super) lds_checked: Option<u32>,
+    pub(super) lds_ok: HashMap<Id, Id>,
+    // a compute program's declared LDS dwords
+    pub(super) lds_declared: Option<u32>,
 
     /// Descriptor lookups made in this block, by their key words
     pub(super) desc_cache: HashMap<[Id; 8], Id>,
@@ -239,6 +244,13 @@ pub fn compute_module(
             }
         }
     }
+    // a compute program's constant LDS offset past its non-zero allocation (lds::lds_dwords): checked accesses
+    let lds_checked = match (&src.ms, cs) {
+        (None, Some(c)) if c.lds_bytes != 0 && super::lds::lds_dwords(p, c.lds_bytes).is_none() => {
+            Some(c.lds_bytes.div_ceil(4))
+        }
+        _ => None,
+    };
     let mut l = Lower {
         m,
         p,
@@ -307,8 +319,14 @@ pub fn compute_module(
                 }
                 n
             }),
-            None => super::lds::lds_dwords(p, cs.map_or(0, |c| c.lds_bytes)),
+            None => super::lds::lds_dwords(p, cs.map_or(0, |c| c.lds_bytes))
+                .or_else(|| lds_checked.map(|n| n + 1)),
         },
+        lds_checked,
+        lds_ok: HashMap::new(),
+        lds_declared: cs
+            .filter(|c| src.ms.is_none() && c.lds_bytes != 0)
+            .map(|c| c.lds_bytes.div_ceil(4)),
         desc_cache: HashMap::new(),
         fmt_cache: HashMap::new(),
         scopes: Vec::new(),
