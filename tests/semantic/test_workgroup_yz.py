@@ -82,14 +82,18 @@ def run_groups(groups, spv=None):
     # V# for s[0:3]: base 0, NUM_RECORDS max, OOB_SELECT = 3 (RAW, so the byte offset is bounded by
     # NUM_RECORDS rather than by a zero stride; see docs/buffer_bounds.md).
     pc = [0, 0, 0xFFFFFFFF, 0x30000000] + [0] * 28
-    return si.run_workgroup(
-        _SPV if spv is None else spv,
-        len(groups),
-        32,
-        inputs_for=lambda i: {"%wg_id": groups[i], "%local_id": (0, 0, 0), "%sg_lane": i},
-        push_constants=pc,
-        memory={},
-    )
+    # each group its own one-invocation workgroup: the group id is uniform across a subgroup
+    memory = {}
+    for g in groups:
+        si.run_workgroup(
+            _SPV if spv is None else spv,
+            1,
+            32,
+            inputs_for=lambda i, g=g: {"%wg_id": g, "%local_id": (0, 0, 0), "%sg_lane": 0},
+            push_constants=pc,
+            memory=memory,
+        )
+    return memory
 
 
 def bins(mem, count=20):
