@@ -612,6 +612,9 @@ struct ExecuteIndirect {
     // as it is.
     std::uintptr_t pipeline = 0;
     std::array<std::uint32_t, 32> user_data{};
+    // The argument and count records' GPU addresses (console VAs), for a hang dump of an indirect dispatch
+    std::uint64_t argument_va = 0;
+    std::uint64_t count_va = 0;
 };
 
 // Triangle geometry descriptor for a BLAS build (ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure).

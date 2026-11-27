@@ -3652,6 +3652,12 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             out[32] = d->x;
             out[33] = d->y;
             out[34] = d->z;
+        } else if (const auto* e = std::get_if<ExecuteIndirect>(&c); e && e->kind == IndirectKind::dispatch) {
+            // an indirect dispatch: its group counts are in GPU memory; their address, and z = ~0 to tell it apart
+            std::copy(e->user_data.begin(), e->user_data.end(), out.begin());
+            out[32] = std::uint32_t(e->argument_va);
+            out[33] = std::uint32_t(e->argument_va >> 32);
+            out[34] = ~0u;
         } else if (const auto* w = std::get_if<LabelWait>(&c)) {
             out[0] = std::uint32_t(w->address);
             out[1] = std::uint32_t(w->address >> 32);

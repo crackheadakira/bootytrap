@@ -3209,9 +3209,19 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     }
     const bootytrap::gpu_markers::PipelineName info = bootytrap::gpu_markers::pipeline_info(pipeline);
     std::FILE* index = dir.empty() ? nullptr : std::fopen((dir + "\\dispatch.txt").c_str(), "w");
+    // An indirect dispatch (ExecuteIndirect; z = ~0) names its arguments' address: the first record's group counts,
+    // as the GPU sees them
+    const bool indirect = user_data[34] == ~0u;
+    const std::uint64_t argument_va = indirect ? user_data[32] | (std::uint64_t(user_data[33]) << 32) : 0;
+    std::uint32_t groups[3] = {user_data[32], user_data[33], user_data[34]};
+    if (indirect) {
+        std::uint32_t gpu[4] = {}, cpu[4] = {};
+        state->diag_view(argument_va, gpu, cpu, 12);
+        std::copy(gpu, gpu + 3, groups);
+    }
     if (index) {
         std::fprintf(index, "shader %s\ngroups %u %u %u\nheap_base 0x%llx\ncode_base 0x%llx\nuser_sgprs", info.shader.c_str(),
-                     user_data[32], user_data[33], user_data[34],
+                     groups[0], groups[1], groups[2],
                      (unsigned long long)state->context->heap_base(), (unsigned long long)info.code_base);
         for (int i = 0; i < 32; ++i) std::fprintf(index, " %08x", user_data[i]);
         std::fprintf(index, "\n");
@@ -3285,6 +3295,10 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
                      sources.c_str());
         std::fflush(index);
     };
+    if (indirect) {
+        if (index) std::fprintf(index, "indirect %011llx\n", (unsigned long long)argument_va);
+        save_now(argument_va, 0x1000, false);
+    }
     // Saved after the log lines, smallest first: the process ends soon after the device is lost (sp63 ended while
     // a 16 MiB range of a table the shader does not read was being copied out of VRAM).
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
