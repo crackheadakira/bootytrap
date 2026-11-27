@@ -87,8 +87,6 @@ class FrameReadbackTest(unittest.TestCase):
                 output = io.StringIO()
                 with (patch.object(rgt, "assemble_to_s", side_effect=lambda _mc, _src, dst, _name: Path(dst).touch()),
                       patch.object(rgt, "spirv_as"),
-                      patch.object(rgt, "bary_fallback", return_value=False),
-                      patch.object(rgt, "f16_interp_fallback", return_value=False),
                       patch.object(rgt.subprocess, "run", side_effect=launch),
                       contextlib.redirect_stdout(output)):
                     self.assertEqual(rgt.run_suite(args, tmp), expected, output.getvalue())
@@ -564,118 +562,6 @@ class SubgroupPinSkip(unittest.TestCase):
                      "cs_barrier_early_end", "cs_w32_lds_u8_d16"):
             with self.subTest(name=name):
                 self.assertNotIn(name, rgt.WAVE32_PIN_DUMPS)
-
-
-class ComputedIJWithoutPerVertexInputs(unittest.TestCase):
-    """ps_ij_computed (SHADER-177): without PerVertexKHR inputs (--bary-fallback, --f16-interp-fallback, the latter on
-    by default on MoltenVK) the translator refuses the computed I/J pair, so there is no .spv. Both runners SKIP it
-    there, before their missing-.spv check; a missing .spv without a fallback stays a translation failure."""
-    NAME = "ps_ij_computed"
-
-    def run_suite(self, bary, f16):
-        with tempfile.TemporaryDirectory() as tmp:
-            args = SimpleNamespace(filter=self.NAME, build=tmp, llvm_mc="unused")
-            env = {"BOOTYTRAP_BARY_FALLBACK": "1" if bary else "0", "BOOTYTRAP_F16_INTERP_FALLBACK": "1" if f16 else "0"}
-            out = io.StringIO()
-            with (patch.dict(rgt.os.environ, env),
-                  patch.object(rgt, "assemble_to_s", side_effect=lambda _mc, _src, dst, _name: Path(dst).touch()),
-                  patch.object(rgt, "spirv_as"),
-                  patch.object(rgt, "run_cmd", return_value=(0, "1 shaders: 0 translated, 0 pass spirv-val")),   # refused
-                  contextlib.redirect_stdout(out), contextlib.redirect_stderr(out)):
-                rc = rgt.run_suite(args, tmp)
-            return rc, out.getvalue()
-
-    def test_run_gpu_tests_skips_under_either_fallback(self):
-        for bary, f16 in ((True, False), (False, True)):
-            with self.subTest(bary=bary, f16=f16):
-                rc, out = self.run_suite(bary, f16)
-                self.assertIn("SKIP (computed I/J pairs need PerVertexKHR inputs", out)
-                self.assertIn("0/1 passed, 1 skipped", out)
-                self.assertNotIn("missing .spv", out)
-                self.assertEqual(rc, 0, out)
-
-    def test_run_gpu_tests_missing_spv_without_fallback_still_fails(self):
-        rc, out = self.run_suite(False, False)
-        self.assertIn("missing .spv (translation failed)", out)
-        self.assertEqual(rc, 1, out)
-
-    def test_check_py_skips_before_its_spv_check(self):
-        import check
-        with tempfile.TemporaryDirectory() as tmp:
-            for bary, f16 in ((True, False), (False, True)):
-                with self.subTest(bary=bary, f16=f16), \
-                        patch.object(check, "BARY_FALLBACK", bary), patch.object(check, "F16_HALVES", f16):
-                    self.assertIsInstance(check.pixel_test("unused", tmp, self.NAME), check.Skip)
-            with patch.object(check, "BARY_FALLBACK", False), patch.object(check, "F16_HALVES", False):
-                self.assertEqual(check.pixel_test("unused", tmp, self.NAME), f"missing {self.NAME}.spv")
-
-
-class F16InterpUnderBaryFallback(unittest.TestCase):
-    """ps_interp_f16_high and ms_f16_pack under BOOTYTRAP_BARY_FALLBACK=1. --bary-fallback alone has no PerVertexKHR
-    inputs, so the f16 halves can't be interpolated and both are skipped. With --f16-interp-fallback as well (on by
-    itself where the device has no fragmentShaderBarycentric, the usual reason for the bary fallback) the pixel shader
-    reads the decoded halves its producer exports, so both run (llvmpipe, which has neither: both pass)."""
-    SKIP = "SKIP (per-vertex f16 interpolants need barycentrics)"
-    DRAWN = "unsupported: drawn by the stub harness"
-
-    def run_suite(self, name, bary, f16):
-        drawn = []
-
-        def run_cmd(cmd, env=None, gpu=True):
-            if rgt.TRANSLATOR in cmd:   # the translator publishes a module for every input
-                out = cmd[cmd.index("--out") + 1]
-                for s in os.listdir(cmd[cmd.index(rgt.TRANSLATOR) + 1]):
-                    Path(out, Path(s).stem + ".spv").touch()
-                return 0, ""
-            if os.path.basename(cmd[0]).startswith("vk_harness"):
-                drawn.append(cmd)
-                return rgt.UNSUPPORTED, self.DRAWN
-            return 0, ""
-
-        with tempfile.TemporaryDirectory() as tmp:
-            args = SimpleNamespace(filter=name, build=tmp, llvm_mc="unused")
-            env = {"BOOTYTRAP_BARY_FALLBACK": "1" if bary else "0", "BOOTYTRAP_F16_INTERP_FALLBACK": "1" if f16 else "0"}
-            out = io.StringIO()
-            with (patch.dict(rgt.os.environ, env),
-                  patch.dict(sys.modules, {"bary_fallback_gs": SimpleNamespace(build_for_index=lambda _d: [])}),
-                  patch.object(rgt, "assemble_to_s", side_effect=lambda _mc, _src, dst, _name: Path(dst).touch()),
-                  patch.object(rgt, "spirv_as"),
-                  patch.object(rgt, "run_cmd", side_effect=run_cmd),
-                  contextlib.redirect_stdout(out), contextlib.redirect_stderr(out)):
-                rc = rgt.run_suite(args, tmp)
-        return rc, out.getvalue(), drawn
-
-    def test_run_gpu_tests_draws_them_with_the_f16_fallback(self):
-        for name in ("ps_interp_f16_high", "ms_f16_pack"):
-            with self.subTest(name=name):
-                rc, out, drawn = self.run_suite(name, bary=True, f16=True)
-                self.assertNotIn(self.SKIP, out)
-                self.assertIn(self.DRAWN, out)
-                self.assertEqual(len(drawn), 1, out)
-                self.assertTrue(drawn[0][2].endswith("ps_interp_f16_high.spv"), drawn)
-                self.assertEqual(rc, 0, out)
-
-    def test_run_gpu_tests_skips_them_under_the_bary_fallback_alone(self):
-        for name in ("ps_interp_f16_high", "ms_f16_pack"):
-            with self.subTest(name=name):
-                rc, out, drawn = self.run_suite(name, bary=True, f16=False)
-                self.assertIn(self.SKIP, out)
-                self.assertEqual(drawn, [], out)
-                self.assertEqual(rc, 0, out)
-
-    def test_check_py_draws_it_with_the_f16_fallback(self):
-        import check
-        name = "ps_interp_f16_high"
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, name + ".spv").touch()
-            with patch.object(check, "pixels", return_value=(check.Skip("x"), self.DRAWN)):
-                for bary, f16, want in ((True, True, f"SKIP ({self.DRAWN})"),
-                                        (True, False, "SKIP (per-vertex interpolants need "
-                                                      "VK_KHR_fragment_shader_barycentric)"),
-                                        (False, True, f"SKIP ({self.DRAWN})")):
-                    with self.subTest(bary=bary, f16=f16), \
-                            patch.object(check, "BARY_FALLBACK", bary), patch.object(check, "F16_HALVES", f16):
-                        self.assertEqual(check.pixel_test("unused", tmp, name), want)
 
 
 class TestProgramThatDiesBeforeItsVerdict(unittest.TestCase):

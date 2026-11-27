@@ -37,11 +37,11 @@ from check import SIGNED_MIP_TEST, UINT_MIP_TEST
 from check import HEAP_INIT_EXPECTED, heap_init_env   # cs_heap_init: vk_compute_test's VKC_HEAP_INIT
 from check import judged_words, words_match   # dump words not judged on some devices (cs_signed_zero_nan)
 from check import TEXOFF_ARGS, texoff_problem   # ps_texoff's expected words and arguments live in check.py
-from check import TEXOFF_FALLBACK, texoff_env   # BOOTYTRAP_TEXOFF_FALLBACK=1: texel offsets without maintenance8
+from check import texoff_env   # ps_texoff needs VK_KHR_maintenance8
 from check import gpu_test_timeout, timed_out   # per-program time limit (BOOTYTRAP_GPU_TEST_TIMEOUT)
 from check import failure   # "exit <status>: <last lines>", check.py's detail for a program that exited non-zero
 from check import run_readback
-from check import MESH_COMPUTE, mesh_env   # BOOTYTRAP_MESH_COMPUTE=1: mesh shaders as compute + a generated VS
+from check import mesh_env
 from check import (WAVE32_LANE_DUMPS, WAVE32_LANE_ENV, bitmask_perm_narrow_skip, narrow_subgroup_skip,
                    unpinned_subgroup_skip, vcmpx_forms_narrow_skip, wave32_lane_skip)   # as in check.py
 from check import PIXEL_VERTEX, VINT_ENV, interp_f16_high_problem, ij_computed_problem, mandelbrot_problem   # pixel producers and checks
@@ -303,52 +303,11 @@ def run_cmd(cmd: list[str], env: dict | None = None, gpu: bool = True, *,
     return p.returncode, (p.stdout + "\n" + p.stderr).strip()
 
 
-def bary_fallback() -> bool:
-    """BOOTYTRAP_BARY_FALLBACK=1: pixel shaders that read raw barycentrics are translated with --bary-fallback and drawn
-    through their pass-through geometry shader (tools/bary_fallback_gs.py), so they run on a device without
-    VK_KHR_fragment_shader_barycentric (NVIDIA Pascal, for one)."""
-    return (os.environ.get("BOOTYTRAP_BARY_FALLBACK") or "").strip().lower() in ("1", "true", "yes", "on")
-
-
-def f16_interp_fallback() -> bool:
-    """BOOTYTRAP_F16_INTERP_FALLBACK=1 (or 0): translate with --f16-interp-fallback, so ps_interp_f16_high reads the f16
-    halves its producer exports decoded instead of PerVertexKHR inputs. Unset, it is on where the device can't
-    compile PerVertexKHR: tools/vk_subgroup_info.py reports per_vertex_inputs false (MoltenVK)."""
-    v = (os.environ.get("BOOTYTRAP_F16_INTERP_FALLBACK") or "").strip().lower()
-    if v in ("1", "true", "yes", "on"):
-        return True
-    if v in ("0", "false", "no", "off"):
-        return False
-    return _device_per_vertex() is False
-
-
-_PER_VERTEX = []
-
-
-def _device_per_vertex():
-    """per_vertex_inputs from tools/vk_subgroup_info.py for the device the tests run on (cached), or None."""
-    if not _PER_VERTEX:
-        answer = None
-        try:
-            r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "vk_subgroup_info.py")],
-                               capture_output=True, text=True, timeout=60)
-            answer = json.loads(r.stdout.strip().splitlines()[-1]).get("per_vertex_inputs")
-        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-            pass
-        _PER_VERTEX.append(answer)
-    return _PER_VERTEX[0]
-
-
 def w64_emulated() -> bool:
     # Wave64 emulation on: the suite runs every wave64 check without asking for a 64-wide
     # subgroup, matching check.py (W64_EMULATED). Accepts "1"/"true"/"yes"/"on" and tolerates
     # the trailing space cmd.exe's `set VAR=1 &` leaves in the value.
     return (os.environ.get("BOOTYTRAP_W64_EMULATE") or "").strip().lower() in ("1", "true", "yes", "on")
-def pc_tail_ubo() -> bool:
-    # BOOTYTRAP_PC_TAIL_UBO=1: translate with --pc-tail-ubo (s0..s31 in 128 push-constant bytes, the tail in a uniform
-    # block at set 1), for devices whose maxPushConstantsSize is 128. The test programs read the same variable
-    # (runtime/test/vk_pc_tail.h) and bind the block; same accepted values as BOOTYTRAP_W64_EMULATE.
-    return (os.environ.get("BOOTYTRAP_PC_TAIL_UBO") or "").strip().lower() in ("1", "true", "yes", "on")
 def wavemask_check(vk_compute: str, spv: str, env: dict | None, emulated: bool) -> tuple[bool | None, str]:
     """cs_wavemask, as in check.py: (passed, detail), passed None for a skip. The native build needs a 64-wide
     subgroup and skips where the device has none; with BOOTYTRAP_W64_EMULATE=1 it was translated with
@@ -880,20 +839,9 @@ def run_suite(a, work: str) -> int:
             cmd.append("--no-validate")
         if w64_emulated():   # wave64 compute/mesh exact on any subgroup size
             cmd.append("--wave64-emulate")
-        if bary_fallback():   # raw barycentrics from an interpolated input, fed by a pass-through GS
-            cmd.append("--bary-fallback")
-        if f16_interp_fallback():   # *_f16 interps from decoded-half inputs, no PerVertexKHR (MoltenVK)
-            cmd.append("--f16-interp-fallback")
-        if TEXOFF_FALLBACK:   # image_sample*_o: offset folded into the coordinate, no VK_KHR_maintenance8
-            cmd.append("--texel-offset-fallback")
-        if MESH_COMPUTE:   # mesh shaders as compute writing to a buffer, drawn by tools/mesh_compute_vs.py
-            cmd.append("--mesh-compute")
-        if pc_tail_ubo():   # 128 push-constant bytes; heap base and code base from a uniform block at set 1
-            cmd.append("--pc-tail-ubo")
         if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):   # GLSL Fma, OpFmaKHR or emulated (docs/design.md)
             cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
-        if uses_rust_translator() and not (w64_emulated() or bary_fallback() or f16_interp_fallback()
-                                           or TEXOFF_FALLBACK or MESH_COMPUTE or pc_tail_ubo()):
+        if uses_rust_translator() and not w64_emulated():
             # The Rust translator (the default): it validates and writes the index itself
             cmd = [rust_translator(), selected_disasm, "--out", spirv_dir] + (["--no-validate"] if no_validate else [])
             if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):
@@ -903,16 +851,6 @@ def run_suite(a, work: str) -> int:
     print(out)
     if rc != 0:
         return 1
-    if bary_fallback():
-        import bary_fallback_gs
-        for gs in bary_fallback_gs.build_for_index(spirv_dir):
-            print("bary fallback GS:", os.path.basename(gs))
-
-    if MESH_COMPUTE:
-        import mesh_compute_vs
-        for vs_spv in mesh_compute_vs.build_for_index(spirv_dir):
-            print("mesh compute VS:", os.path.basename(vs_spv))
-
     # 3. Build helper SPIR-V shaders
     vs_tri = os.path.join(spirv_dir, "vs_tri.spv")
     fs_passthru = os.path.join(spirv_dir, "fs_passthru.spv")
@@ -937,12 +875,6 @@ def run_suite(a, work: str) -> int:
     for fname in asm_files:
         name = os.path.splitext(fname)[0]
         spv = os.path.join(spirv_dir, f"{name}.spv")
-        if name == "ps_ij_computed" and (bary_fallback() or f16_interp_fallback()):
-            # Before the .spv check: without PerVertexKHR inputs the translator refuses a computed I/J pair, so there
-            # is no .spv (the f16 fallback is on by default where PerVertexKHR doesn't compile: MoltenVK).
-            results.append((name, None, "SKIP (computed I/J pairs need PerVertexKHR inputs: "
-                                        "no --bary-fallback / --f16-interp-fallback)"))
-            continue
         if not os.path.isfile(spv):
             results.append((name, False, "missing .spv (translation failed)"))
             continue
@@ -1361,16 +1293,8 @@ def run_suite(a, work: str) -> int:
             raw = os.path.join(raw_dir, f"{name}.raw")
             vs = os.path.join(spirv_dir, "vs_ids.spv") if name == "ps_flat" else vs_tri   # check.py draws ps_flat with vs_ids
             if name in PIXEL_VERTEX:
-                # --bary-fallback alone has no PerVertexKHR inputs, so the f16 halves can't be interpolated; with
-                # --f16-interp-fallback too (on by itself without fragmentShaderBarycentric) it reads decoded halves.
-                if name == "ps_interp_f16_high" and bary_fallback() and not f16_interp_fallback():
-                    results.append((name, None, "SKIP (per-vertex f16 interpolants need barycentrics)"))
-                    continue
                 vs = os.path.join(spirv_dir, PIXEL_VERTEX[name] + ".spv")
             env = dict(gfx_env or os.environ, **PIXEL_ENV[name]) if name in PIXEL_ENV else gfx_env
-            bary_gs = os.path.join(spirv_dir, f"{name}.bary_gs.spv")
-            if bary_fallback() and os.path.isfile(bary_gs):   # --bary-fallback PS: barycentrics from this GS
-                env = dict(env or os.environ, VKH_GS=bary_gs, VKH_GS_HELPER="1")
             rc, msg = run_readback(raw, run_cmd, [vk_harness, vs, spv, raw], env=env)
             if rc == 77:   # vk_harness: the device lacks a feature this shader needs (e.g. barycentrics)
                 results.append((name, None, unsupported_skip(msg)))
@@ -1532,11 +1456,8 @@ def run_suite(a, work: str) -> int:
                 results.append((name, ok, detail))
         elif name == "ms_f16_pack":   # mesh producer of packed f16 params, drawn with ps_interp_f16_high
             raw = os.path.join(raw_dir, f"{name}.raw")
-            env = mesh_env(spirv_dir, name, gfx_env)   # VKH_MESH=1, or the --mesh-compute pass and its VS
+            env = mesh_env(spirv_dir, name, gfx_env)
             fs = os.path.join(spirv_dir, "ps_interp_f16_high.spv")
-            if bary_fallback() and not f16_interp_fallback():
-                results.append((name, None, "SKIP (per-vertex f16 interpolants need barycentrics)"))
-                continue
             rc, msg = run_readback(raw, run_cmd, [vk_harness, spv, fs, raw], env=env)
             if rc == UNSUPPORTED:
                 results.append((name, None, unsupported_skip(msg)))

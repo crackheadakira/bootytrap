@@ -19,7 +19,6 @@ on:
       - ".github/workflows/runtime.yml"
       - ".gitattributes"
       - "tools/hw_oracle/**"
-      - "tools/bary_fallback_gs.py"
       - "tools/cf_diff.py"
       - "tools/cf_ref.py"
       - "tools/cfg_structure.py"
@@ -33,7 +32,6 @@ on:
       - "tools/gfx10_formats.json"
       - "tools/lane_masks.py"
       - "tools/mc_command.py"
-      - "tools/mesh_compute_vs.py"
       - "tools/rdna2spirv.py"
       - "tools/report_paths.py"
       - "tools/shader_carve.py"
@@ -57,7 +55,6 @@ on:
       - ".github/workflows/runtime.yml"
       - ".gitattributes"
       - "tools/hw_oracle/**"
-      - "tools/bary_fallback_gs.py"
       - "tools/cf_diff.py"
       - "tools/cf_ref.py"
       - "tools/cfg_structure.py"
@@ -71,7 +68,6 @@ on:
       - "tools/gfx10_formats.json"
       - "tools/lane_masks.py"
       - "tools/mc_command.py"
-      - "tools/mesh_compute_vs.py"
       - "tools/rdna2spirv.py"
       - "tools/report_paths.py"
       - "tools/shader_carve.py"
@@ -471,28 +467,6 @@ jobs:
         env:
           BOOTYTRAP_W64_EMULATE: "1"
         run: python3 -I scripts/run_gpu_tests.py --build runtime/build --llvm-mc /usr/lib/llvm-19/bin/llvm-mc --work "$RUNNER_TEMP/gpu-w64" --filter cs_
-      - name: GPU tests on llvmpipe with the barycentric fallback
-        # llvmpipe has no VK_KHR_fragment_shader_barycentric, so the native run skips the pixel shaders that read raw
-        # barycentrics. Under --bary-fallback they read them from an input a pass-through geometry shader feeds
-        # (tools/bary_fallback_gs.py), the path for GPUs without the extension (NVIDIA Pascal). Every shader that
-        # got such a geometry shader has to pass here, not skip.
-        shell: bash
-        env:
-          BOOTYTRAP_BARY_FALLBACK: "1"
-        run: |
-          log="$RUNNER_TEMP/gpu-bary.log"
-          python3 -I scripts/run_gpu_tests.py --build runtime/build --llvm-mc /usr/lib/llvm-19/bin/llvm-mc --work "$RUNNER_TEMP/gpu-bary" | tee "$log"
-          names=$(sed -n 's/^bary fallback GS: \(.*\)\.bary_gs\.spv$/\1/p' "$log")
-          if [ -z "$names" ]; then
-            echo "::error::no barycentric fallback geometry shader was built"
-            exit 1
-          fi
-          while read -r name; do
-            if ! grep -Eq "^  PASS  ${name}( |\$)" "$log"; then
-              echo "::error::$name did not pass under the barycentric fallback"
-              exit 1
-            fi
-          done <<< "$names"
 
   # Builds the runtime on an Apple Silicon Mac and runs its tests and the hand-written GPU tests on MoltenVK. The
   # hosted runner is a VM whose Metal device is "Apple Paravirtual device" (MTLGPUFamilyMac2, not Apple7), so

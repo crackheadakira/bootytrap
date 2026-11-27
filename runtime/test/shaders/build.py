@@ -19,15 +19,9 @@ The comment at the top of each .asm says which test program to run on the result
 With BOOTYTRAP_FMA=khr (or glsl, or exact), the fused multiply-adds are translated with --fma khr (OpFmaKHR, which needs
 VK_KHR_shader_fma; the test programs enable it when the device has it, else they exit 77), --fma glsl, or --fma exact
 (a single rounding built from plain f32 ops, for a driver that splits GLSL Fma and has no VK_KHR_shader_fma).
-With BOOTYTRAP_BARY_FALLBACK=1, pixel shaders that read raw barycentrics are translated with --bary-fallback, and
-each gets a pass-through geometry shader, <name>.bary_gs.spv, that check.py draws it with (tools/bary_fallback_gs.py).
-Under that or BOOTYTRAP_F16_INTERP_FALLBACK=1, ps_ij_computed isn't built: its computed I/J pair needs PerVertexKHR
-inputs, and check.py reports it as SKIP.
-With BOOTYTRAP_PC_TAIL_UBO=1, every shader is translated with --pc-tail-ubo (s0..s31 in 128 push-constant bytes, the
-heap base and code base in a uniform block at set 1), for devices whose maxPushConstantsSize is 128; set it for
-check.py too, whose test programs then bind that block (runtime/test/vk_pc_tail.h).
-The Rust translator (rdna2spirv2, built with cargo) translates the tests and writes their index; BOOTYTRAP_TRANSLATOR=python,
-and the switches above that only the Python translator has, translate with tools/rdna2spirv.py instead.
+With BOOTYTRAP_W64_EMULATE=1 the wave64 compute shaders are translated with --wave64-emulate.
+The Rust translator (rdna2spirv2, built with cargo) translates the tests and writes their index; BOOTYTRAP_TRANSLATOR=python
+translates with tools/rdna2spirv.py instead, as does BOOTYTRAP_W64_EMULATE=1 until the Rust translator has it.
 """
 import json
 import os
@@ -46,8 +40,6 @@ import mc_command  # noqa: E402
 
 MC = mc_command.mc_command()
 RSRC2, GROUP = 0x8088, (64, 1, 1)
-# Not built under BOOTYTRAP_BARY_FALLBACK=1 or BOOTYTRAP_F16_INTERP_FALLBACK=1 (see main).
-NEEDS_PER_VERTEX_INPUTS = ("ps_ij_computed",)
 sys.path.insert(0, HERE)  # this script is also run with python -I
 from compute_fixture import compute_header, shift_user_data, user_data_shift  # noqa: E402
 
@@ -171,23 +163,13 @@ def translate_tests(work, names):
     cmd = [sys.executable, "-I", TRANSLATOR, disasm, "--out", spirv]
     if os.environ.get("BOOTYTRAP_W64_EMULATE") == "1":   # wave64 on 32-wide subgroups (compute shaders only)
         cmd.append("--wave64-emulate")
-    if os.environ.get("BOOTYTRAP_BARY_FALLBACK") == "1":   # raw barycentrics without VK_KHR_fragment_shader_barycentric
-        cmd.append("--bary-fallback")
     if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):   # GLSL Fma (default), OpFmaKHR, or emulated
         cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
-    if os.environ.get("BOOTYTRAP_F16_INTERP_FALLBACK") == "1":   # f16 interpolation without PerVertexKHR (MoltenVK)
-        cmd.append("--f16-interp-fallback")
-    if os.environ.get("BOOTYTRAP_TEXOFF_FALLBACK") == "1":   # texel offsets without VK_KHR_maintenance8
-        cmd.append("--texel-offset-fallback")
-    # 128-byte push constants: the tail in a set-1 uniform block. The values the test programs accept (vk_pc_tail.h).
-    if (os.environ.get("BOOTYTRAP_PC_TAIL_UBO") or "").strip().lower() in ("1", "true", "yes", "on"):
-        cmd.append("--pc-tail-ubo")
     return subprocess.run(cmd).returncode
 
 
 # Switches only the Python translator (tools/rdna2spirv.py) has; set, the tests are translated by it
-PYTHON_ONLY = ("BOOTYTRAP_W64_EMULATE", "BOOTYTRAP_BARY_FALLBACK", "BOOTYTRAP_F16_INTERP_FALLBACK",
-               "BOOTYTRAP_TEXOFF_FALLBACK", "BOOTYTRAP_PC_TAIL_UBO")
+PYTHON_ONLY = ("BOOTYTRAP_W64_EMULATE",)
 
 
 def uses_rust_translator():
@@ -229,14 +211,6 @@ def main():
     if skipped:
         print("not built (need a DXBC container with signatures):", ", ".join(skipped))
     names = [n for n in names if n not in skipped]
-    # A computed I/J pair needs PerVertexKHR inputs, which both fallbacks take away: the translator refuses it there,
-    # and check.py and run_gpu_tests.py report it as SKIP. Leave it out instead of losing the whole batch.
-    if os.environ.get("BOOTYTRAP_BARY_FALLBACK") == "1" or os.environ.get("BOOTYTRAP_F16_INTERP_FALLBACK") == "1":
-        per_vertex = [n for n in names if n in NEEDS_PER_VERTEX_INPUTS]
-        if per_vertex:
-            print("not built (computed I/J pairs need PerVertexKHR inputs, off under the fallback):",
-                  ", ".join(per_vertex))
-        names = [n for n in names if n not in per_vertex]
     if not names:
         return 0
     out.mkdir(parents=True, exist_ok=True)
@@ -271,10 +245,6 @@ def main():
         sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "tools"))
         import spirv_stubs
         spirv_stubs.generate_for_index(str(spirv), combined)
-        if os.environ.get("BOOTYTRAP_BARY_FALLBACK") == "1":
-            # The pass-through geometry shader each --bary-fallback PS is drawn with (<name>.bary_gs.spv).
-            import bary_fallback_gs
-            bary_fallback_gs.build_for_index(str(spirv))
     return 0
 
 

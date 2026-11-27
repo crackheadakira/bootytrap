@@ -163,6 +163,29 @@ The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of 
     branch (SHADER-575).
   - Not compiled or run in game yet; the index entries are still the Python's (M6).
 
+## Translator switches dropped with the Python translator (2026-11-27)
+
+Only `--wave64-emulate` is being ported to Rust: it decides whether the game's wave64 compute and mesh shaders can
+run on 32-wide subgroups at all (NVIDIA, Intel). `--fma glsl|khr|exact` is ported. The rest were workarounds for
+devices the runtime no longer targets: it requires Vulkan 1.3 with `shaderDemoteToHelperInvocation`, and MoltenVK
+gives way to KosmicKrisp (Vulkan 1.4). The Rust translator never had them and they go with `tools/rdna2spirv.py`; they are removed from
+`make_game.py` (arguments, GPU probes,
+`translator_flags.txt` is now always empty and a folder that recorded flags is translated again),
+`runtime/test/shaders/build.py`, `check.py`, `scripts/run_gpu_tests.py`, the CI workflow and the tests.
+
+| Switch | What it did | For |
+|---|---|---|
+| `--bary-fallback` | raw barycentrics from an interpolated input fed by a pass-through GS (`tools/bary_fallback_gs.py`) | no `VK_KHR_fragment_shader_barycentric` (NVIDIA Pascal) |
+| `--texel-offset-fallback` | `image_sample*_o`'s run-time offset folded into the coordinate | no `VK_KHR_maintenance8` (Pascal) |
+| `--f16-interp-fallback` | f16 interpolants exported decoded to f32, read as ordinary inputs | no `PerVertexKHR` (MoltenVK) |
+| `--pc-tail-ubo` | s0..s31 in 128 push-constant bytes, heap and code base in a set-1 uniform block | `maxPushConstantsSize` < 144 |
+| `--mesh-compute` | mesh shaders as compute writing a buffer, drawn by a generated VS (`tools/mesh_compute_vs.py`) | no `VK_EXT_mesh_shader`; also RDNA1 on the AMD Windows driver, where native mesh modules can't run |
+| `--no-float-controls` | no `SignedZeroInfNanPreserve`/`DenormPreserve` execution modes | drivers without those float controls |
+
+Such a device now fails pipeline creation or skips the shader instead. Left in the runtime, inert without the
+metadata: the readers of `f16_halves`, `bary_fallback_input`, `pc_tail` and `mesh_compute` index fields and the test
+harness paths behind `VKH_GS`, `VKH_MESH_COMPUTE` and `vk_pc_tail.h`.
+
 ## The parity port (superseded 2026-11-26)
 
 Status: in progress. Ported and identical to the Python (2026-11-24/25):

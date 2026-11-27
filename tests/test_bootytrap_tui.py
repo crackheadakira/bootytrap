@@ -307,7 +307,7 @@ class SerialOverlapTest(unittest.TestCase):
                 make_game.run_build_stages(
                     ["shaders", "assets", "runtime", "pipelines"],
                     game=game, work=work, out=out, v={}, wav=False, jobs=2,
-                    runtime_build=None, emulate=False, keep_emulated=True, fallbacks=(),
+                    runtime_build=None, emulate=False, keep_emulated=True,
                     overlap=False)
         self.assertEqual(order, ["shaders", "assets", "runtime", "pipelines"])
 
@@ -343,7 +343,7 @@ class SerialOverlapTest(unittest.TestCase):
                 make_game.run_build_stages(
                     ["shaders", "assets", "runtime", "pipelines"],
                     game=game, work=work, out=out, v={}, wav=False, jobs=2,
-                    runtime_build=None, emulate=False, keep_emulated=True, fallbacks=(),
+                    runtime_build=None, emulate=False, keep_emulated=True,
                     overlap=True)
         self.assertIn("end-runtime", order)
         self.assertIn("start-pipelines", order)

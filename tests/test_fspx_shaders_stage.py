@@ -170,10 +170,10 @@ class FspxStage(unittest.TestCase):
             with open(os.path.join(self.spirv, "index.json"), "w") as f:
                 json.dump(index, f)
 
-    def run_step(self, signature="llvm-mc 23", emulate=False, fallbacks=()):
+    def run_step(self, signature="llvm-mc 23", emulate=False):
         self.calls = []
         with mock.patch.object(make_game, "py", self.fake_py), mock.patch.object(make_game, "log", lambda *a: None):
-            make_game.fspx_shaders(self.game, self.work, signature, emulate=emulate, fallbacks=fallbacks)
+            make_game.fspx_shaders(self.game, self.work, signature, emulate=emulate)
         return [tool for tool, _ in self.calls]
 
     def test_runs_once_then_nothing(self):
@@ -266,16 +266,12 @@ class FspxStage(unittest.TestCase):
         self.assertEqual(self.run_step(signature="llvm-mc 24"), ["fspx_unpack.py", "rdna2spirv.py"])
         self.assertEqual(self.run_step(signature="llvm-mc 24", emulate=True), ["fspx_unpack.py", "rdna2spirv.py"])
         self.assertIn("--wave64-emulate", self.calls[1][1])
-        flags = ("--no-float-controls",)
-        self.assertEqual(self.run_step(signature="llvm-mc 24", emulate=True, fallbacks=flags),
-                         ["fspx_unpack.py", "rdna2spirv.py"])
-        self.assertIn("--no-float-controls", self.calls[1][1])
         self.write_dll(program() + b"\0\0\x80\xbf")
-        self.assertEqual(self.run_step(signature="llvm-mc 24", emulate=True, fallbacks=flags),
+        self.assertEqual(self.run_step(signature="llvm-mc 24", emulate=True),
                          ["fspx_unpack.py", "rdna2spirv.py"])
-        self.assertEqual(self.run_step(signature="llvm-mc 24", emulate=True, fallbacks=flags), [])
+        self.assertEqual(self.run_step(signature="llvm-mc 24", emulate=True), [])
         with mock.patch.object(make_game, "translation_sources_digest", return_value="another translator"):
-            self.assertEqual(self.run_step(signature="llvm-mc 24", emulate=True, fallbacks=flags),
+            self.assertEqual(self.run_step(signature="llvm-mc 24", emulate=True),
                              ["fspx_unpack.py", "rdna2spirv.py"])
 
     def test_same_keys_with_different_modules_fail_the_step(self):
@@ -359,7 +355,7 @@ class ShadersStageWithTheDll(unittest.TestCase):
                     with open(os.path.join(out, "upscaler_00.spv"), "wb") as f:
                         f.write(b"synthetic module")
 
-            def fake_translate(disasm, spirv, jobs, emulate=False, fallbacks=()):
+            def fake_translate(disasm, spirv, jobs, emulate=False):
                 ran.append("translate")
                 touch(spirv, "index.json")
 

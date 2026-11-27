@@ -591,7 +591,6 @@ class PreflightPrerequisiteTest(PreflightTestBase):
             assets_exported=mock.Mock(return_value=False),
             shader_outputs_reusable=mock.Mock(return_value=False),
             wave64_settings=mock.Mock(return_value=(False, False)),
-            runtime_gpu_per_vertex=mock.Mock(return_value=True),
             log=mock.DEFAULT,
             shaders=mock.DEFAULT,
             assets=mock.DEFAULT,
