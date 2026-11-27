@@ -122,7 +122,11 @@ The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of 
     one EXEC: `f01d477f` had 3,900 such variables, 46,856 SGPR spills and compiled in 16.1 s; now 498 variables,
     3,180 spills, 5.9 s. The Bools stay for every static decision (structuring, pruning, joins) and for whole-wave
     section masks.
-  - Not measured yet: the 2 slow pipelines the Rust translator still refuses (`b04d38ea`, `4313990a`).
+  - Not measured yet: the 2 slow pipelines (`b04d38ea`, `4313990a`), translated in console mode since 2026-11-27.
+  - 2026-11-27: FSPX 2,705 of 2,705 (one more than the Python's 2,704: the `s_sethalt` program), game compute 2,560
+    of 2,568, all spirv-val clean; all 112 compute GPU tests on the Rust modules, 103 of 104 passing (per-lane
+    `cs_w64x_branch`; console mode passes all 104). `cargo test` has its own fixtures and SPIR-V interpreter
+    (`rdna2spirv/tests`). Known gap kept from the Python: 64-bit image atomics (dmask 0x3) on the low dword only.
   - Game run h39 (2026-11-27): the Python's `spirv` folder hardlinked to `spirv-rust` with the 2,539 Rust FSPX
     modules linked in (`fspx/rust_modules.txt`), the Python's index entries unchanged (every Rust module reading
     `code_base` has `uses_code_base`). It stopped at the black screen right after loading (frame 1941, a label
