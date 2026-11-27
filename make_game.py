@@ -1308,6 +1308,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         rust_translate(disasm, spirv, emulate)
     verify_translation_completeness(dxbc, spirv)
     exe_shaders(game, work, signature, executable, emulate=emulate)
+    bvh_shaders(game, work, signature, emulate=emulate)
     fspx_shaders(game, work, signature, emulate=emulate, jobs=jobs)
     log("shaders: done")
 
@@ -1346,6 +1347,43 @@ def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulat
     py("shader_disasm.py", os.path.join(carve, "fssm"), "--unpack-index", os.path.join(carve, "fssm_index.json"),
        "--out", os.path.join(carve, "disasm"), "--mcpu", "gfx1013", "--jobs", 1)
     py("fssm_program_keys.py", os.path.join(carve, "fssm"))
+    rust_translate(os.path.join(carve, "disasm"), spirv, emulate)
+    with open(settings_file, "w", encoding="utf-8", newline="\n") as f:
+        f.write(settings + "\n")
+
+
+BVH_DLL = "XboxBvhBuilder.dll"
+BVH_TOOLS = ("pe_shader_containers.py", "fssm_unpack.py", "shader_disasm.py")   # with TRANSLATION_SOURCES
+
+
+def bvh_shaders(game: str, work: str, mc_signature: str, emulate: bool = False) -> None:
+    """The compute shaders XboxBvhBuilder.dll embeds (the raytracing acceleration-structure builder): its DXBC
+    containers carry the console program as XBCH, which fssm_unpack.py turns into FSSM, so they take the corpus path
+    into <work>/shaders/spirv/bvh, where the runtime's shader library loads their index. Runs whole; reused while the
+    DLL, the tools and the translator settings match bvh_build.json."""
+    image = os.path.join(game, BVH_DLL)
+    if not os.path.isfile(image):
+        log(f"shaders: no {BVH_DLL}, so no BVH builder shaders to translate")
+        return
+    carve = os.path.join(work, "shaders", "bvh")
+    spirv = os.path.join(work, "shaders", "spirv", "bvh")
+    translated = os.path.join(spirv, "index.json")
+    settings_file = os.path.join(spirv, "bvh_build.json")
+    settings = json.dumps({"image": file_sha256(image), "tools": sources_digest(TOOLS, BVH_TOOLS),
+                           "translator": translation_sources_digest(),
+                           "llvm": mc_signature, "wave64_emulate": emulate},
+                          sort_keys=True)
+    if read_shader_setting(settings_file) == settings and os.path.isfile(translated):
+        return
+    log(f"shaders: extracting and translating the shaders {BVH_DLL} embeds")
+    drop(translated, settings_file)
+    for folder in (carve, spirv):
+        if os.path.isdir(folder):
+            shutil.rmtree(folder)
+    py("pe_shader_containers.py", image, "--extract", carve)
+    py("fssm_unpack.py", carve, "--carve-index", os.path.join(carve, "index.json"))
+    py("shader_disasm.py", os.path.join(carve, "fssm"), "--unpack-index", os.path.join(carve, "fssm_index.json"),
+       "--out", os.path.join(carve, "disasm"), "--mcpu", "gfx1013", "--jobs", 1)
     rust_translate(os.path.join(carve, "disasm"), spirv, emulate)
     with open(settings_file, "w", encoding="utf-8", newline="\n") as f:
         f.write(settings + "\n")
