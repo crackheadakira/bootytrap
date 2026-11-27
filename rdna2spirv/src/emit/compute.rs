@@ -123,6 +123,7 @@ pub struct Lower<'a> {
     pub(super) half_wave: bool,
     pub(super) frag: Option<super::pixel::Frag>,
     pub(super) vert: Option<super::vertex::Vert>,
+    pub(super) geo: Option<super::geometry::Geo>,
 
     /// Function-scope variables beyond the registers, with their initial value
     pub(super) fn_vars: Vec<(Id, Id, Option<Id>)>,
@@ -137,8 +138,8 @@ pub fn compute_module(
     console: &[bool],
 ) -> Result<Vec<u32>, String> {
     let cs = src.cs.as_ref();
-    if cs.is_none() && src.ps.is_none() && src.vs.is_none() {
-        return Err("not a compute, pixel or vertex program".into());
+    if cs.is_none() && src.ps.is_none() && src.vs.is_none() && src.gs.is_none() {
+        return Err("not a compute, pixel, vertex or geometry program".into());
     }
     let pixel = src.ps.is_some();
     let graphics = cs.is_none();
@@ -302,6 +303,7 @@ pub fn compute_module(
         half_wave: graphics && !src.wave64,
         frag: src.ps.clone().map(|ps| super::pixel::Frag::new(ps, p)),
         vert: src.vs.clone().map(super::vertex::Vert::new),
+        geo: src.gs.clone().map(super::geometry::Geo::new),
         fn_vars: Vec::new(),
     };
     let preds: Vec<usize> = l
@@ -389,6 +391,15 @@ pub fn compute_module(
         }
         None if l.vert.is_some() => {
             l.m.entry_point(ExecutionModel::Vertex, main, "main", &interface);
+        }
+        None if l.geo.is_some() => {
+            l.need(Capability::Geometry);
+            l.m.entry_point(ExecutionModel::Geometry, main, "main", &interface);
+            let maxv = l.geo.as_ref().expect("geometry").facts.maxv;
+            l.m.execution_mode(main, ExecutionMode::Triangles, &[]);
+            l.m.execution_mode(main, ExecutionMode::Invocations, &[1]);
+            l.m.execution_mode(main, ExecutionMode::OutputTriangleStrip, &[]);
+            l.m.execution_mode(main, ExecutionMode::OutputVertices, &[maxv]);
         }
         None => {
             l.m.entry_point(ExecutionModel::Fragment, main, "main", &interface);
@@ -973,6 +984,7 @@ impl Lower<'_> {
         let (exec_lo, exec_hi) = self.ballot(all);
         for &(reg, value) in &inputs {
             let x = match reg {
+                Reg::V(0 | 1) | Reg::S(3) if self.geo.is_some() => self.gs_input(reg),
                 Reg::S(c) if u32::from(c) < user => {
                     let (zero, idx) = (self.u(0), self.u(u32::from(c)));
                     let p = self

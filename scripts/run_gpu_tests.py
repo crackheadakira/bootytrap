@@ -24,7 +24,7 @@ TRANSLATOR = os.path.join(ROOT, "tools", "rdna2spirv.py")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import mc_command  # noqa: E402
 sys.path.insert(0, SHADER_DIR)
-from build import CLIP_CASES, clip_container, shader_source
+from build import CLIP_CASES, clip_container, rust_translate, shader_source
 from check import (Skip, clip_test, fmt_1010102_test, fmt_d16_xyz_test, fmt_int_narrow_test, fmt_sint32_test,
                    fmt_xy_xyz_test, tbuffer_store_test)
 from check import compute_unsupported   # vk_compute_test's exit 77 over a feature the module needs
@@ -47,7 +47,7 @@ from check import (WAVE32_LANE_DUMPS, WAVE32_LANE_ENV, bitmask_perm_narrow_skip,
 from check import PIXEL_VERTEX, VINT_ENV, interp_f16_high_problem, ij_computed_problem, mandelbrot_problem   # pixel producers and checks
 from check import barycentric_problem
 from check import NAN_PAYLOAD_TEST, nan_payload_problem
-from check import GET_LOD_TESTS, STORE_WORDS, get_lod_test, store_words_problem   # TEST-184: image atomics and queries
+from check import GET_LOD_TESTS, STORE_WORDS, get_lod_test, store_env, store_words_problem   # TEST-184: image atomics and queries
 from check import wide_pixel_skip   # ps_w64x_readlane: judged only where the fragment stage was required 64-wide
 from check import FMA_FUSED_ENV, judge_fma_fused   # cs_fma_fused: strict under BOOTYTRAP_FMA=khr, fused/split under glsl
 from check import bary_persp_problem   # ps_persp_bary's perspective-correct reference
@@ -892,11 +892,15 @@ def run_suite(a, work: str) -> int:
             cmd.append("--pc-tail-ubo")
         if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):   # GLSL Fma, OpFmaKHR or emulated (docs/design.md)
             cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
-        rc, out = run_cmd(cmd, gpu=False)
+        # The Python translator runs as itself; BOOTYTRAP_TRANSLATOR=rust swaps the Rust modules in afterwards
+        env = {k: v for k, v in os.environ.items() if k != "BOOTYTRAP_TRANSLATOR"}
+        rc, out = run_cmd(cmd, env=env, gpu=False)
     print("=== rdna2spirv.py ===")
     print(out)
     if rc != 0:
         return 1
+    if os.environ.get("BOOTYTRAP_TRANSLATOR") == "rust":   # the Rust translator's modules where it makes valid ones
+        rust_translate(Path(work), [os.path.splitext(f)[0] for f in asm_files])
     if bary_fallback():
         import bary_fallback_gs
         for gs in bary_fallback_gs.build_for_index(spirv_dir):
@@ -963,7 +967,8 @@ def run_suite(a, work: str) -> int:
         elif name in STORE_WORDS:
             # TEST-184: image atomics (cs_imgatomic, cs_imgatomic3d) and image_get_resinfo (cs_resinfo). vk_store_test
             # binds the images and prints the r32 ones after the dispatch; the expected words are check.py's.
-            rc, msg = run_cmd([vk_store, spv, "words"])
+            # The wave size the translator recorded, as check.py's store_env (the runtime requires it as well)
+            rc, msg = run_cmd([vk_store, spv, "words"], env=store_env(spirv_dir, name))
             if rc == UNSUPPORTED:
                 results.append((name, None, unsupported_skip(msg)))
             elif rc != 0:

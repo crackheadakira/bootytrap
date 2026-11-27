@@ -3,6 +3,7 @@ mod bvh;
 pub mod compute;
 mod format;
 mod format_tables;
+mod geometry;
 mod global;
 mod image;
 mod insn;
