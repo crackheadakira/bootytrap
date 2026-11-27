@@ -10,6 +10,9 @@ pub struct Source {
     pub vgprs: u16,
     pub code: Vec<u8>,
 
+    /// Where `code` starts in the bytes the runtime puts at code base (the listing's code range)
+    pub code_start: u32,
+
     /// Read from the blob, not rebuilt from the listing's encodings
     pub from_blob: bool,
     pub cs: Option<Cs>,
@@ -337,6 +340,7 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
         wave64,
         vgprs,
         code,
+        code_start: u32::try_from(lst.code_start).unwrap_or(0),
         from_blob,
         cs,
         ps,
@@ -420,6 +424,7 @@ pub fn compute_of_text(
             no_halts(&mut code, &lst);
             code
         },
+        code_start: u32::try_from(lst.code_start).unwrap_or(0),
         from_blob: false,
         cs: Some(cs),
         ps: None,
