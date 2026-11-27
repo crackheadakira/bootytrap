@@ -14,8 +14,8 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
     let r = match name {
         // Integer dot products into a 32-bit accumulator, summed in 64 bits so clamp saturates the exact total; only
         // the default op_sel/op_sel_hi and no source modifiers, as tools/rdna2spirv.py takes them
-        "v_dot2_i32_i16" | "v_dot2_u32_u16" | "v_dot4_i32_i8" | "v_dot4_u32_u8"
-        | "v_dot8_i32_i4" | "v_dot8_u32_u4" => (|| {
+        // (v_dot4_i32_i8, which the game uses, is valu16's)
+        "v_dot2_i32_i16" | "v_dot2_u32_u16" | "v_dot4_u32_u8" | "v_dot8_i32_i4" | "v_dot8_u32_u4" => (|| {
             if v.opsel != 0
                 || v.opsel_hi != 0b111
                 || v.neg | v.neg_hi | v.abs != 0
