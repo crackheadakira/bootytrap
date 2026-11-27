@@ -14,6 +14,10 @@ struct GpuPageEvent {
     void* section;
     std::uint64_t offset;
     bool slab = false;
+    // A written page's bytes written, [begin, end) in the page: the window copies only those, so what the GPU wrote
+    // to the rest of the page in place stays (XboxBvhBuilder rehydrates BVHs inside streamed pool pages)
+    std::uint32_t begin = 0;
+    std::uint32_t end = 0x10000;
 };
 
 // The title memory slabs (runtime/src/title_memory.h) as XMem uses them, without Vulkan: `memory` is a VkDeviceMemory.
@@ -54,6 +58,10 @@ void take_gpu_events(std::vector<GpuPageEvent>& out);
 void* section_view(void* section, std::uint64_t& size);
 bool backing(std::uint64_t va, void*& section, std::uint64_t& offset);
 void take_gpu_written(std::vector<GpuPageEvent>& out);
+// Records the section pages under [va, va + size) as written, as pages_io's writes are: a DirectStorage request with a
+// memory destination writes title VAs directly, and the window's copies of those pages must follow (crash A, sp126:
+// a BVH streamed into a pool page whose window copy still held an older, rehydrated structure)
+void note_va_written(std::uint64_t va, std::size_t size);
 bool slab_backed(std::uint64_t va, std::uint64_t size);
 
 }  // namespace rt::xmem
