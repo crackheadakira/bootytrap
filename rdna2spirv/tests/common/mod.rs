@@ -1,12 +1,10 @@
-pub mod interp;
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
 use rdna2spirv::front::{self, Cs};
 
-pub use interp::{Config, Module, Run};
+pub use rdna2spirv::interp::{Config, Module, Run};
 
 /// The module of tests/fixtures/<name>.s, a compute program of `threads` x 1 x 1 with `user_sgprs`, checked by
 /// spirv-val

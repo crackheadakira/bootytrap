@@ -4,6 +4,7 @@ pub mod emit;
 pub mod front;
 pub mod fssm;
 pub mod index;
+pub mod interp;
 pub mod listing;
 pub mod meta;
 pub mod sidecar;
