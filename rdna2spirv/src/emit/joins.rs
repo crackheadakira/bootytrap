@@ -73,3 +73,47 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
     }
     out
 }
+
+/// Loops a lane can leave on its own (a branch on per-lane data), by header: the scalar registers the body writes.
+/// On the console the wave kept running the body for the lanes still in it, so after the loop every lane sees the
+/// values of the last iteration any lane ran
+pub fn divergent_loops(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
+    let scalar_cmp = scalar_compares(p);
+    let mut out = HashMap::new();
+    for h in 0..p.blocks.len() {
+        let Some(latch) = p.blocks[h].preds.iter().copied().filter(|&q| q >= h).max() else {
+            continue;
+        };
+        let per_lane = (h..=latch).any(|b| match st.exits[b] {
+            LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } if taken != not_taken => st.bools.support(when).iter().any(|a| match a {
+                Atom::Uniform(_) => false,
+                Atom::Lane(v) => !scalar_cmp.contains(v),
+                _ => true,
+            }),
+            _ => false,
+        });
+        if !per_lane {
+            continue;
+        }
+        let mut regs: Vec<Reg> = p.blocks[h..=latch]
+            .iter()
+            .flat_map(|b| {
+                b.phis
+                    .iter()
+                    .map(|ph| ph.reg)
+                    .chain(b.insts.iter().flat_map(|i| i.writes.iter().map(|w| w.0)))
+            })
+            .filter(|r| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if *c < 106))
+            .collect();
+        regs.sort_unstable();
+        regs.dedup();
+        if !regs.is_empty() {
+            out.insert(h, regs);
+        }
+    }
+    out
+}
