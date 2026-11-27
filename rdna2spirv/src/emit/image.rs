@@ -73,6 +73,7 @@ impl View {
     }
 }
 
+#[derive(Clone)]
 struct Img {
     data: u8,
     addr: Vec<Reg>,
@@ -617,7 +618,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
         }
         "image_sample" | "image_sample_lz" | "image_sample_l" | "image_sample_b"
         | "image_sample_c_lz" | "image_sample_c_l" | "image_sample_c" | "image_gather4_lz"
-        | "image_gather4_lz_o" => sample(l, inst, name, guard),
+        | "image_gather4_lz_o" | "image_gather4_l" | "image_gather4_l_o" => sample(l, inst, name, guard),
         _ => return None,
     };
     Some(r)
@@ -1007,6 +1008,12 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     if gather && img.dmask.count_ones() != 1 {
         return Err(());
     }
+    if gather && kind == "_l" {
+        if view != View::D2 || img.cube {
+            return Err(());
+        }
+        return gather_l(l, &img, index, uv, lod, offset, guard);
+    }
     let component = img.dmask.trailing_zeros();
     let typed = view == View::D2;
     let read = |l: &mut Lower, im: Id, class: u8| {
@@ -1062,6 +1069,178 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         l.write_components(&out, u, guard);
     }
     Ok(())
+}
+
+// image_gather4_l (tools/rdna2spirv.py): Vulkan gathers take no LOD, so the 2x2 footprint is fetched at mip
+// round(LOD) (ties up, after the S#'s MIN_LOD/MAX_LOD), clamped to the view's levels, in gather order (u0,v1) (u1,v1)
+// (u1,v0) (u0,v0), each texel through the S#'s CLAMP_X/CLAMP_Y address mode, border taps the border colour's channel.
+// The S# is read at run time: the half-border modes clamp to the edge and a border colour from the table is
+// transparent black (the Python translator's run-time approximations)
+fn gather_l(
+    l: &mut Lower,
+    img: &Img,
+    index: Id,
+    uv: Id,
+    lod: Id,
+    offset: Option<Id>,
+    guard: Option<Bool>,
+) -> R {
+    use crate::spirv::enums::Glsl;
+    let smp = img.sampler.ok_or(())?;
+    let (w0, w1, w3) = (l.word(&smp, 0)?, l.word(&smp, 1)?, l.word(&smp, 3)?);
+    let k3 = l.u(3);
+    let mode = |l: &mut Lower, at: u32| {
+        let ko = l.u(at);
+        l.uop(Op::BitFieldUExtract, &[w0, ko, k3])
+    };
+    let (mx, my) = (mode(l, 0), mode(l, 3));
+    let sint = l.sint();
+    let v2i = l.m.vector(sint, 2);
+    let v2f = l.m.vector(l.t.float, 2);
+    let si = |l: &mut Lower, x: i32| l.u(x as u32);
+    let to_i = |l: &mut Lower, x: Id| l.op(Op::Bitcast, sint, &[x]);
+    l.need(Capability::ImageQuery);
+    let im0 = l.load_image(Binding::Sampled(View::D2, 0), index);
+    let levels = l.op(Op::ImageQueryLevels, sint, &[im0]);
+    let one_u = si(l, 1);
+    let one = to_i(l, one_u);
+    let last = l.op(Op::ISub, sint, &[levels, one]);
+    // FMax then FMin, not FClamp: an AMD driver miscompiled the run-time FClamp here (Python #1032)
+    let (k12, scale) = (l.u(12), l.fk(1.0 / 256.0));
+    let mut limits = [0; 2];
+    for (i, at) in [0u32, 12].into_iter().enumerate() {
+        let ko = l.u(at);
+        let raw = l.uop(Op::BitFieldUExtract, &[w1, ko, k12]);
+        let f = l.fop(Op::ConvertUToF, &[raw]);
+        limits[i] = l.fop(Op::FMul, &[f, scale]);
+    }
+    let lo = l.ext(l.t.float, Glsl::FMax, &[lod, limits[0]]);
+    let lod = l.ext(l.t.float, Glsl::FMin, &[lo, limits[1]]);
+    // floor + (fraction >= 0.5): exact, where Floor(lod + 0.5) rounds the sum
+    let rl = l.ext(l.t.float, Glsl::Floor, &[lod]);
+    let fr = l.fop(Op::FSub, &[lod, rl]);
+    let half = l.fk(0.5);
+    let up = l.bop(Op::FOrdGreaterThanEqual, &[fr, half]);
+    let fl = l.op(Op::ConvertFToS, sint, &[rl]);
+    let zero_u = si(l, 0);
+    let zero = to_i(l, zero_u);
+    let inc = l.op(Op::Select, sint, &[up, one, zero]);
+    let mi = l.op(Op::IAdd, sint, &[fl, inc]);
+    let mz = l.ext(sint, Glsl::SMax, &[mi, zero]);
+    let mip = l.ext(sint, Glsl::SMin, &[mz, last]);
+    let size = l.op(Op::ImageQuerySizeLod, v2i, &[im0, mip]);
+    let szf = l.op(Op::ConvertSToF, v2f, &[size]);
+    let st = l.op(Op::FMul, v2f, &[uv, szf]);
+    let halves = l.op(Op::CompositeConstruct, v2f, &[half, half]);
+    let st = l.op(Op::FSub, v2f, &[st, halves]);
+    let flo = l.ext(v2f, Glsl::Floor, &[st]);
+    let mut i0 = l.op(Op::ConvertFToS, v2i, &[flo]);
+    if let Some(o) = offset {
+        i0 = l.op(Op::IAdd, v2i, &[i0, o]);
+    }
+    let ones = l.op(Op::CompositeConstruct, v2i, &[one, one]);
+    let i1 = l.op(Op::IAdd, v2i, &[i0, ones]);
+    let comp = |l: &mut Lower, v: Id, k: u32| l.m.value(Op::CompositeExtract, sint, &[v, k]);
+    let (x0, y0, x1, y1) = (comp(l, i0, 0), comp(l, i0, 1), comp(l, i1, 0), comp(l, i1, 1));
+    let (sx, sy) = (comp(l, size, 0), comp(l, size, 1));
+    let ax = [gather_addr(l, x0, sx, mx), gather_addr(l, x1, sx, mx)];
+    let ay = [gather_addr(l, y0, sy, my), gather_addr(l, y1, sy, my)];
+    let mut taps = Vec::new();
+    for (x, y) in [(ax[0], ay[1]), (ax[1], ay[1]), (ax[1], ay[0]), (ax[0], ay[0])] {
+        let c = l.op(Op::CompositeConstruct, v2i, &[x.0, y.0]);
+        let out = l.bop(Op::LogicalOr, &[x.1, y.1]);
+        taps.push((c, out));
+    }
+    // BORDER_COLOR_TYPE (S# word 3 [31:30]): 1 opaque black, 2 opaque white
+    let ch = img.dmask.trailing_zeros();
+    let k30 = l.u(30);
+    let bkind = l.uop(Op::ShiftRightLogical, &[w3, k30]);
+    let k2 = l.u(2);
+    let mut border_one = l.bop(Op::IEqual, &[bkind, k2]);
+    if ch == 3 {
+        let black = l.bop(Op::IEqual, &[bkind, one_u]);
+        border_one = l.bop(Op::LogicalOr, &[border_one, black]);
+    }
+    let read = move |l: &mut Lower, im: Id, class: u8| {
+        let ty = l.component_type(class);
+        let v4 = l.m.vector(ty, 4);
+        let (z, o) = if class == 0 {
+            (l.fk(0.0), l.fk(1.0))
+        } else {
+            (l.u(0), l.u(1))
+        };
+        let (z, o) = if class == 2 {
+            (l.op(Op::Bitcast, ty, &[z]), l.op(Op::Bitcast, ty, &[o]))
+        } else {
+            (z, o)
+        };
+        let border = l.op(Op::Select, ty, &[border_one, o, z]);
+        let mut parts = Vec::new();
+        for &(c, out) in &taps {
+            let t = l.op(Op::ImageFetch, v4, &[im, c, ImageOperands::Lod.word(), mip]);
+            let x = l.m.value(Op::CompositeExtract, ty, &[t, ch]);
+            parts.push(l.op(Op::Select, ty, &[out, border, x]));
+        }
+        l.op(Op::CompositeConstruct, v4, &parts)
+    };
+    let gather_img = Img {
+        dmask: 0xF,
+        ..img.clone()
+    };
+    l.read_typed(&gather_img, index, guard, &read, &|l, class| {
+        l.load_image(Binding::Sampled(View::D2, class), index)
+    })
+}
+
+// A texel coordinate through a run-time address mode on an axis of n texels: 0 wrap, 1 mirror, 2 clamp, 3 mirror
+// once, 6 clamp border, 7 mirror once border (the half-border modes clamp); and whether a border mode puts it outside
+fn gather_addr(l: &mut Lower, c: Id, n: Id, mode: Id) -> (Id, Id) {
+    use crate::spirv::enums::Glsl;
+    let sint = l.sint();
+    let iu = |l: &mut Lower, x: u32| {
+        let u = l.u(x);
+        l.op(Op::Bitcast, sint, &[u])
+    };
+    let (zero, one) = (iu(l, 0), iu(l, 1));
+    let nm1 = l.op(Op::ISub, sint, &[n, one]);
+    // SRem plus the period when negative: an AMD driver gave OpSMod the dividend's sign (Python)
+    let modulo = |l: &mut Lower, x: Id, m: Id| {
+        let r = l.op(Op::SRem, sint, &[x, m]);
+        let neg = l.bop(Op::SLessThan, &[r, zero]);
+        let up = l.op(Op::IAdd, sint, &[r, m]);
+        l.op(Op::Select, sint, &[neg, up, r])
+    };
+    let clamp = l.ext(sint, Glsl::SClamp, &[c, zero, nm1]);
+    let wrap = modulo(l, c, n);
+    let n2 = l.op(Op::IAdd, sint, &[n, n]);
+    let p = modulo(l, c, n2);
+    let hi = l.op(Op::ISub, sint, &[n2, one]);
+    let rf = l.op(Op::ISub, sint, &[hi, p]);
+    let lt = l.bop(Op::SLessThan, &[p, n]);
+    let mirror = l.op(Op::Select, sint, &[lt, p, rf]);
+    let neg = l.op(Op::ISub, sint, &[zero, c]);
+    let refl = l.op(Op::ISub, sint, &[neg, one]);
+    let ge = l.bop(Op::SGreaterThanEqual, &[c, zero]);
+    let mo = l.op(Op::Select, sint, &[ge, c, refl]);
+    let once = l.ext(sint, Glsl::SClamp, &[mo, zero, nm1]);
+    let mut r = clamp;
+    for (val, res) in [(3u32, once), (1, mirror), (0, wrap), (7, once)] {
+        let k = l.u(val);
+        let eq = l.bop(Op::IEqual, &[mode, k]);
+        r = l.op(Op::Select, sint, &[eq, res, r]);
+    }
+    let outside = |l: &mut Lower, v: Id| {
+        let a = l.bop(Op::SLessThan, &[v, zero]);
+        let b = l.bop(Op::SGreaterThan, &[v, nm1]);
+        l.bop(Op::LogicalOr, &[a, b])
+    };
+    let (o6, o7) = (outside(l, c), outside(l, mo));
+    let (k6, k7) = (l.u(6), l.u(7));
+    let is6 = l.bop(Op::IEqual, &[mode, k6]);
+    let is7 = l.bop(Op::IEqual, &[mode, k7]);
+    let b6 = l.bop(Op::LogicalAnd, &[is6, o6]);
+    let b7 = l.bop(Op::LogicalAnd, &[is7, o7]);
+    (r, l.bop(Op::LogicalOr, &[b6, b7]))
 }
 
 // tools/rdna2spirv.py image_atomic: the texel of the r32ui view (2D binding 4, 3D binding 7) at the T#'s index;
