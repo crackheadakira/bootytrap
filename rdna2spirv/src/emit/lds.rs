@@ -26,7 +26,14 @@ pub fn lds_dwords(p: &Program, declared_bytes: u32) -> Option<u32> {
             ..
         } = inst.fields
         {
-            need = need.max(const_extent(inst.name(), offset0, offset1));
+            // the cross-lane ones carry a pattern or a lane offset there, not an LDS address
+            let name = inst.name();
+            if !matches!(
+                name,
+                "ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32"
+            ) {
+                need = need.max(const_extent(name, offset0, offset1));
+            }
         }
     }
     if need > declared_bytes.max(4) && declared_bytes != 0 {
