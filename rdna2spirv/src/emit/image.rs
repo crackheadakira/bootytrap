@@ -820,8 +820,7 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
                 let (off, k16) = (l.u(16 * u32::from(pos % 2)), l.u(16));
                 let u = l.uop(Op::BitFieldUExtract, &[r, off, k16]);
                 let si = l.uop(Op::BitFieldSExtract, &[r, off, k16]);
-                let v2 = l.m.vector(l.t.float, 2);
-                let pair = l.ext(v2, crate::spirv::enums::Glsl::UnpackHalf2x16, &[u]);
+                let pair = l.unpack_half2(u);
                 let f = l.m.value(Op::CompositeExtract, l.t.float, &[pair, 0]);
                 fv.push(f);
                 uv.push(u);
@@ -951,7 +950,6 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         let w_off = usize::from(offset_form);
         let w_bias = usize::from(has_bias);
         let whole = w_off + w_bias + usize::from(compare) + if grads { 2 * grad_width } else { 0 };
-        let v2 = l.m.vector(l.t.float, 2);
         let mut out = Vec::new();
         for (i, &w) in words.iter().enumerate() {
             let bias = (w_off..w_off + w_bias).contains(&i);
@@ -959,7 +957,7 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
                 out.push(l.tof(w));
                 continue;
             }
-            let pair = l.ext(v2, crate::spirv::enums::Glsl::UnpackHalf2x16, &[w]);
+            let pair = l.unpack_half2(w);
             for k in if i < whole { 0..1 } else { 0..2 } {
                 out.push(l.m.value(Op::CompositeExtract, l.t.float, &[pair, k]));
             }
@@ -1220,7 +1218,7 @@ fn get_lod(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
     let v2 = l.m.vector(l.t.float, 2);
     let uv = if img.a16 {
         let w = l.get(*img.addr.first().ok_or(())?);
-        l.ext(v2, crate::spirv::enums::Glsl::UnpackHalf2x16, &[w])
+        l.unpack_half2(w)
     } else {
         if img.addr.len() < 2 {
             return Err(());

@@ -804,6 +804,8 @@ fn effects(
                 regs(data.as_ref().ok_or_else(unsupported)?, &mut w)?;
             }
             "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => {}
+            // address-translation prefetches: no register or memory effect
+            "s_atc_probe" | "s_atc_probe_buffer" => {}
             _ if name.contains("_load_") || name.contains("_store_") => {
                 regs(base, &mut r)?;
                 regs(soffset, &mut r)?;

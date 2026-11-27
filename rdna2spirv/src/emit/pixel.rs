@@ -157,8 +157,17 @@ impl Frag {
 // accumulating (mac) or SDWA-preserving write keeps; not as the old value the IR gives every write for the lanes off
 // EXEC (tools/rdna2spirv.py read_before_write_vgprs)
 fn raw_read(p: &ir::Program, v: Value) -> bool {
+    // With EXEC written or a branch, a masked write keeps the hardware I/J in some lanes (tools/rdna2spirv.py)
+    let conditional = p.blocks.len() > 1
+        || p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| i.writes.iter().any(|w| matches!(w.0, Reg::S(126 | 127))));
     p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        !i.name().starts_with("v_interp") && i.reads.iter().any(|r| r.1 == v && source_read(i, r.0))
+        !i.name().starts_with("v_interp")
+            && i.reads
+                .iter()
+                .any(|r| r.1 == v && (conditional || source_read(i, r.0)))
     })
 }
 
@@ -174,7 +183,10 @@ fn source_read(inst: &Inst, reg: Reg) -> bool {
             let mentions = v.src.iter().any(|o| {
                 matches!(*o, Operand::Vector { reg: r, dwords } if (r..r.saturating_add(dwords.max(1))).contains(&n))
             });
-            mentions || inst.name().contains("mac") || v.sdwa.is_some_and(|sd| sd.dst_unused == 2)
+            mentions
+                || inst.name().contains("mac")
+                || inst.name().starts_with("v_swap")
+                || v.sdwa.is_some_and(|sd| sd.dst_unused == 2)
         }
         _ => false,
     }
@@ -307,9 +319,8 @@ impl Lower<'_> {
         match half {
             None => f,
             Some(high) => {
-                let v2 = self.m.vector(self.t.float, 2);
                 let u = self.tou(f);
-                let pair = self.ext(v2, Glsl::UnpackHalf2x16, &[u]);
+                let pair = self.unpack_half2(u);
                 self.m
                     .value(Op::CompositeExtract, self.t.float, &[pair, u32::from(high)])
             }
@@ -356,7 +367,7 @@ impl Lower<'_> {
         let z = self.fk(0.0);
         let pair = self.m.value(Op::CompositeConstruct, v2, &[f, z]);
         let h = self.ext(self.t.uint, Glsl::PackHalf2x16, &[pair]);
-        let back = self.ext(v2, Glsl::UnpackHalf2x16, &[h]);
+        let back = self.unpack_half2(h);
         self.m.value(Op::CompositeExtract, self.t.float, &[back, 0])
     }
 
@@ -596,7 +607,6 @@ impl Lower<'_> {
         let var = self.output(rt);
         let v4 = self.m.vector(self.t.float, 4);
         let old = self.m.value(Op::Load, v4, &[var]);
-        let v2 = self.m.vector(self.t.float, 2);
         let mut comps = Vec::with_capacity(4);
         for (c, o) in src.iter().enumerate() {
             let x = match o {
@@ -605,7 +615,7 @@ impl Lower<'_> {
                     .value(Op::CompositeExtract, self.t.float, &[old, c as u32]),
                 Some(o) if compr => {
                     let u = self.word(o, 0)?;
-                    let h = self.ext(v2, Glsl::UnpackHalf2x16, &[u]);
+                    let h = self.unpack_half2(u);
                     self.m
                         .value(Op::CompositeExtract, self.t.float, &[h, c as u32 & 1])
                 }

@@ -29,3 +29,5 @@ Kept as close to upstream as we can, so later upstream revisions can be merged i
   the attribute, source 1 the i/j VGPR, or for `v_interp_mov_f32` its vertex select as `Operand::Const`.
 - `src/gfx10/opcodes.rs` (2026-11-27): VOP3P 0x018 `v_dot8_i32_i4` was missing from the table (gfx1011+, LLVM
   `VOP3PInstructions.td`).
+- `src/ir.rs` (2026-11-27): `s_atc_probe` and `s_atc_probe_buffer` (address-translation prefetches) build as no-ops
+  instead of being refused.

@@ -811,7 +811,8 @@ class RawBufferTailBounds(unittest.TestCase):
         support.run_fragment(spv, inputs={"%wg_id": (0, 0, 0), "%local_id": (0, 0, 0)},
                              push_constants=[0, 0, 0x100, 0x31016FAC] + [0] * 28, memory=memory)
         words = [dict.get(memory, 4 * i) for i in range(n)]
-        return words, [a - VEC_REGION - base_low for a in memory.reads]
+        # the addresses read, each once: a window may read a word inside the bound twice
+        return words, list(dict.fromkeys(a - VEC_REGION - base_low for a in memory.reads))
 
     def check(self, line, n, want, **kw):
         """want: per dword, the byte offset O + 4*i whose data it holds, or None for 0 (and no load)."""

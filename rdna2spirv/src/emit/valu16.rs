@@ -490,7 +490,6 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
         })(),
         // NMax/NMin per half; both NaN gives source 0's half (tools/rdna2spirv.py v_pk_min/max_f16)
         "v_pk_max_f16" | "v_pk_min_f16" => (|| {
-            let v2 = l.m.vector(l.t.float, 2);
             let mut out = [0; 2];
             let mut raw = [[0; 2]; 2];
             let mut vals = [[0; 2]; 2];
@@ -500,7 +499,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                     Operand::Const(c @ 240..=248) => l.u(F16_INLINE[usize::from(c - 240)]),
                     o => l.word(&o, 0)?,
                 };
-                let pair = l.ext(v2, Glsl::UnpackHalf2x16, &[word]);
+                let pair = l.unpack_half2(word);
                 for (half, (sel, neg)) in [(v.opsel, v.neg), (v.opsel_hi, v.neg_hi)]
                     .into_iter()
                     .enumerate()
@@ -672,7 +671,6 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
         // neg and neg_hi; inline constants are an f16 low half over a zero high half
         "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_fma_f16" | "v_pk_fmac_f16" => (|| {
             let ns = if name == "v_pk_fma_f16" { 3 } else { 2 };
-            let v2 = l.m.vector(l.t.float, 2);
             let mut lanes = [[0; 3]; 2];
             // v_pk_fmac_f16 is VOP2 only: no op_sel_hi field, the high halves always pair up
             let opsel_hi = if name == "v_pk_fmac_f16" {
@@ -686,7 +684,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                     Operand::Const(c @ 240..=248) => l.u(F16_INLINE[usize::from(c - 240)]),
                     o => l.word(&o, 0)?,
                 };
-                let pair = l.ext(v2, Glsl::UnpackHalf2x16, &[word]);
+                let pair = l.unpack_half2(word);
                 for (half, (sel, neg)) in [(v.opsel, v.neg), (opsel_hi, v.neg_hi)]
                     .into_iter()
                     .enumerate()
@@ -708,7 +706,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                     return Err(());
                 };
                 let d = l.get(Reg::V(reg));
-                let pair = l.ext(v2, Glsl::UnpackHalf2x16, &[d]);
+                let pair = l.unpack_half2(d);
                 for (half, slot) in lanes.iter_mut().enumerate() {
                     slot[2] =
                         l.m.value(Op::CompositeExtract, l.t.float, &[pair, half as u32]);
@@ -948,8 +946,7 @@ impl Lower<'_> {
     }
 
     pub(super) fn f16_to_f32(&mut self, h: Id) -> Id {
-        let v2 = self.m.vector(self.t.float, 2);
-        let pair = self.ext(v2, Glsl::UnpackHalf2x16, &[h]);
+        let pair = self.unpack_half2(h);
         self.m.value(Op::CompositeExtract, self.t.float, &[pair, 0])
     }
 
@@ -1150,6 +1147,19 @@ impl Lower<'_> {
         let mut keep = true;
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
+                // WORD_0 with UNUSED_SEXT: the result sign-extended over the high half
+                (4, 1) => {
+                    let (z, k16) = (self.u(0), self.u(16));
+                    let r = self.uop(Op::BitFieldSExtract, &[x, z, k16]);
+                    let plain = V {
+                        v: &victory_shader::gfx10::Valu {
+                            dst: v.dst,
+                            ..Default::default()
+                        },
+                        guard: w.guard,
+                    };
+                    return self.write_v(&plain, 0, r);
+                }
                 (4, 2) => {}
                 (5, 2) => high = true,
                 (4 | 6, _) => keep = false,
@@ -1372,5 +1382,51 @@ impl Lower<'_> {
         let mx = self.uop(Op::BitwiseOr, &[sg, kmax]);
         let f = self.select_u(ovf, mx, out);
         self.tof(f)
+    }
+}
+
+impl Lower<'_> {
+    /// UnpackHalf2x16 decoded by hand: a driver may flush f16 denormals there (NVIDIA RTX 5060 Ti, 610.88: 0x0040
+    /// gives 0), and the hardware keeps them. Normals and inf/NaN re-bias their bits; a denormal is its mantissa
+    /// times 2^-24, a normal f32
+    pub(super) fn unpack_half2(&mut self, word: Id) -> Id {
+        let k16 = self.u(16);
+        let hi = self.uop(Op::ShiftRightLogical, &[word, k16]);
+        let km = self.u(0xFFFF);
+        let lo = self.uop(Op::BitwiseAnd, &[word, km]);
+        let (a, b) = (self.half_to_f32(lo), self.half_to_f32(hi));
+        let v2 = self.m.vector(self.t.float, 2);
+        self.op(Op::CompositeConstruct, v2, &[a, b])
+    }
+
+    fn half_to_f32(&mut self, h: Id) -> Id {
+        let (k15, k16, k10, k13, k23) =
+            (self.u(15), self.u(16), self.u(10), self.u(13), self.u(23));
+        let one = self.u(1);
+        let s = self.uop(Op::BitFieldUExtract, &[h, k15, one]);
+        let sign = self.uop(Op::ShiftLeftLogical, &[s, k15]);
+        let sign = self.uop(Op::ShiftLeftLogical, &[sign, k16]);
+        let k5 = self.u(5);
+        let e = self.uop(Op::BitFieldUExtract, &[h, k10, k5]);
+        let z = self.u(0);
+        let m = self.uop(Op::BitFieldUExtract, &[h, z, k10]);
+        let mbits = self.uop(Op::ShiftLeftLogical, &[m, k13]);
+        let k112 = self.u(112);
+        let eb = self.uop(Op::IAdd, &[e, k112]);
+        let eb = self.uop(Op::ShiftLeftLogical, &[eb, k23]);
+        let normal = self.uop(Op::BitwiseOr, &[eb, mbits]);
+        let kinf = self.u(0x7F80_0000);
+        let special = self.uop(Op::BitwiseOr, &[kinf, mbits]);
+        let mf = self.op(Op::ConvertUToF, self.t.float, &[m]);
+        let scale = self.fk(2f32.powi(-24));
+        let df = self.fop(Op::FMul, &[mf, scale]);
+        let den = self.tou(df);
+        let k31 = self.u(31);
+        let is_den = self.bop(Op::IEqual, &[e, z]);
+        let is_special = self.bop(Op::IEqual, &[e, k31]);
+        let mag = self.select_u(is_special, special, normal);
+        let mag = self.select_u(is_den, den, mag);
+        let bits = self.uop(Op::BitwiseOr, &[sign, mag]);
+        self.tof(bits)
     }
 }

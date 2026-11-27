@@ -331,7 +331,6 @@ fn boxes(
 ) -> [Id; 4] {
     let float = l.t.float;
     let (zero, inf, ninf) = (l.fk(0.0), l.fk(f32::INFINITY), l.fk(f32::NEG_INFINITY));
-    let v2 = l.m.vector(float, 2);
     let mut dist = Vec::new();
     let mut idx = Vec::new();
     for i in 0..4u32 {
@@ -348,7 +347,7 @@ fn boxes(
         for c in 0..3 {
             let k = l.u(4 + 3 * i + c);
             let x = ldw(l, arr, k);
-            let pair = l.ext(v2, Glsl::UnpackHalf2x16, &[x]);
+            let pair = l.unpack_half2(x);
             for h in 0..2 {
                 m16.push(l.m.value(Op::CompositeExtract, float, &[pair, h]));
             }
