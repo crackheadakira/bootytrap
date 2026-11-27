@@ -1160,6 +1160,63 @@ impl Lower<'_> {
         self.op(Op::Select, self.t.float, &[hit, z, r])
     }
 
+    /// An f64 source (tools/rdna2spirv.py f64_source_words): a register pair, an integer inline constant as its
+    /// sign-extended 64 bits, a float one as the double, a literal as the high dword; then abs and neg
+    pub(super) fn src_f64(&mut self, v: &Valu, k: usize) -> R<Id> {
+        let o = *v.src.get(k).ok_or(())?;
+        let (lo, hi) = match o {
+            Operand::Vector { dwords: 2, .. } | Operand::Scalar { dwords: 2, .. } => (self.word(&o, 0)?, self.word(&o, 1)?),
+            Operand::Literal(x) => (self.u(0), self.u(x)),
+            Operand::Const(c @ 240..=248) => {
+                let d: f64 = match c {
+                    248 => 0.159_154_943_091_895_35,
+                    _ => f64::from(f32::from_bits(inline(c).ok_or(())?)),
+                };
+                let b = d.to_bits();
+                (self.u(b as u32), self.u((b >> 32) as u32))
+            }
+            Operand::Const(c @ 128..=208) => {
+                let b = i64::from(inline(c).ok_or(())? as i32) as u64;
+                (self.u(b as u32), self.u((b >> 32) as u32))
+            }
+            _ => return Err(()),
+        };
+        self.need(crate::spirv::enums::Capability::Float64);
+        let f64t = self.m.float(64);
+        let v2 = self.m.vector(self.t.uint, 2);
+        let pair = self.op(Op::CompositeConstruct, v2, &[lo, hi]);
+        let mut d = self.op(Op::Bitcast, f64t, &[pair]);
+        if v.abs >> k & 1 != 0 {
+            d = self.ext(f64t, Glsl::FAbs, &[d]);
+        }
+        if v.neg >> k & 1 != 0 {
+            d = self.op(Op::FNegate, f64t, &[d]);
+        }
+        Ok(d)
+    }
+
+    // A double into the destination pair; a binary64 destination takes only clamp (denorm_mode_16_64 = 3 ignores
+    // omod, measured on gfx1036)
+    pub(super) fn write_f64(&mut self, w: &V, mut d: Id) -> R {
+        let f64t = self.m.float(64);
+        if w.v.clamp {
+            let (z, o) = (self.constant_f64(0.0), self.constant_f64(1.0));
+            d = self.ext(f64t, Glsl::FClamp, &[d, z, o]);
+        }
+        let v2 = self.m.vector(self.t.uint, 2);
+        let pair = self.op(Op::Bitcast, v2, &[d]);
+        for k in 0..2u32 {
+            let x = self.m.value(Op::CompositeExtract, self.t.uint, &[pair, k]);
+            self.write_v(w, k as u8, x)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn constant_f64(&mut self, x: f64) -> Id {
+        let f64t = self.m.float(64);
+        self.m.constant64(f64t, x.to_bits())
+    }
+
     // Output modifier, then clamp to [0, 1]
     pub(super) fn out_f(&mut self, v: &Valu, mut f: Id) -> Id {
         if v.omod != 0 {
@@ -1279,6 +1336,95 @@ fn base_name(name: &str) -> &str {
     name
 }
 
+// VGPR[base + M0] reads and writes over the registers VIctory's range bounds give the index (the instruction's reads
+// and writes); movrelsd_2 and swaprel take the source offset from M0[9:0] and the destination's from M0[25:16]. An
+// index past the file reads v0 and drops the write (tools/rdna2spirv.py relative_vgpr_ptr)
+fn movrel(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -> R {
+    let (Some(Operand::Vector { reg: d, .. }), Some(&Operand::Vector { reg: s, .. })) = (v.dst, v.src.first()) else {
+        return Err(());
+    };
+    let m0 = l.get(Reg::S(victory_shader::ir::M0));
+    let (src_off, dst_off) = if matches!(name, "v_movrelsd_2_b32" | "v_swaprel_b32") {
+        let (k, k16) = (l.u(0x3ff), l.u(16));
+        let lo = l.uop(Op::BitwiseAnd, &[m0, k]);
+        let hi = l.uop(Op::ShiftRightLogical, &[m0, k16]);
+        (lo, l.uop(Op::BitwiseAnd, &[hi, k]))
+    } else {
+        (m0, m0)
+    };
+    let regs = |list: &[(Reg, victory_shader::ir::Value)], base: u8| {
+        let mut r: Vec<u8> = list
+            .iter()
+            .filter_map(|&(x, _)| match x {
+                Reg::V(n) if n >= base => Some(n),
+                _ => None,
+            })
+            .collect();
+        r.sort_unstable();
+        r.dedup();
+        r
+    };
+    let read = |l: &mut Lower, base: u8, off: Id| {
+        let kb = l.u(u32::from(base));
+        let idx = l.uop(Op::IAdd, &[kb, off]);
+        let mut x = l.get(Reg::V(0));
+        for r in regs(&inst.reads, base) {
+            let kr = l.u(u32::from(r));
+            let hit = l.bop(Op::IEqual, &[idx, kr]);
+            let val = l.get(Reg::V(r));
+            x = l.select_u(hit, val, x);
+        }
+        x
+    };
+    let write = |l: &mut Lower, base: u8, off: Id, x: Id| {
+        let kb = l.u(u32::from(base));
+        let idx = l.uop(Op::IAdd, &[kb, off]);
+        let on = l.guard_id(guard);
+        for r in regs(&inst.writes, base) {
+            let kr = l.u(u32::from(r));
+            let hit = l.bop(Op::IEqual, &[idx, kr]);
+            let go = l.bop(Op::LogicalAnd, &[hit, on]);
+            let old = l.get(Reg::V(r));
+            let nv = l.select_u(go, x, old);
+            l.set(Reg::V(r), nv);
+        }
+    };
+    match name {
+        "v_movrels_b32" => {
+            let x = read(l, s, src_off);
+            let on = l.guard_id(guard);
+            let old = l.get(Reg::V(d));
+            let nv = l.select_u(on, x, old);
+            l.set(Reg::V(d), nv);
+        }
+        "v_movreld_b32" => {
+            let x = l.get(Reg::V(s));
+            write(l, d, dst_off, x);
+        }
+        "v_swaprel_b32" => {
+            // both read first; both slots valid or neither written
+            let a = read(l, d, dst_off);
+            let b = read(l, s, src_off);
+            let (kd, ks, k256) = (l.u(u32::from(d)), l.u(u32::from(s)), l.u(256));
+            let di = l.uop(Op::IAdd, &[kd, dst_off]);
+            let si = l.uop(Op::IAdd, &[ks, src_off]);
+            let dv = l.bop(Op::ULessThan, &[di, k256]);
+            let sv = l.bop(Op::ULessThan, &[si, k256]);
+            let both = l.bop(Op::LogicalAnd, &[dv, sv]);
+            let big = l.u(0x400);
+            let dst_off = l.select_u(both, dst_off, big);
+            let src_off = l.select_u(both, src_off, big);
+            write(l, d, dst_off, b);
+            write(l, s, src_off, a);
+        }
+        _ => {
+            let x = read(l, s, src_off);
+            write(l, d, dst_off, x);
+        }
+    }
+    Ok(())
+}
+
 fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -> R {
     let name = base_name(name);
     let w = V { v, guard };
@@ -1297,6 +1443,12 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
     }
     if name.starts_with("v_cmp") && !name.contains("class") {
         return vcmp(l, inst, name, &w);
+    }
+    if matches!(
+        name,
+        "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" | "v_movrelsd_2_b32" | "v_swaprel_b32"
+    ) {
+        return movrel(l, inst, name, v, guard);
     }
     let f1 = |l: &mut Lower, glsl: Glsl| -> R {
         let x = l.src_f(v, 0)?;
@@ -1447,6 +1599,33 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             }
             let r = l.tou(r);
             l.write_v(&w, 0, r)
+        }
+        "v_cvt_f32_f64" => {
+            let x = l.src_f64(v, 0)?;
+            let r = l.fop(Op::FConvert, &[x]);
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        "v_add_f64" | "v_rcp_f64" | "v_rsq_f64" | "v_sqrt_f64" => {
+            // MODE rounds the f64 sum itself (tools/rdna2spirv.py f64_add_mode), not ported yet
+            if name == "v_add_f64" && l.round_mode {
+                return Err(());
+            }
+            let f64t = l.m.float(64);
+            let x = l.src_f64(v, 0)?;
+            let r = match name {
+                "v_add_f64" => {
+                    let y = l.src_f64(v, 1)?;
+                    l.op(Op::FAdd, f64t, &[x, y])
+                }
+                "v_rcp_f64" => {
+                    let one = l.constant_f64(1.0);
+                    l.op(Op::FDiv, f64t, &[one, x])
+                }
+                "v_rsq_f64" => l.ext(f64t, Glsl::InverseSqrt, &[x]),
+                _ => l.ext(f64t, Glsl::Sqrt, &[x]),
+            };
+            l.write_f64(&w, r)
         }
         "v_rcp_f32" | "v_rcp_iflag_f32" => {
             let x = l.src_f(v, 0)?;

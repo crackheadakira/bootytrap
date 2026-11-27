@@ -202,20 +202,88 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let h = l.f16_bits(r, false);
             l.write_half(w, h)
         })(),
-        "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_exp_f16" | "v_log_f16" => (|| {
-            let x = l.half_f(w, 0)?;
-            let r = match name {
+        // tools/rdna2spirv.py f16 unary: SPIR-V's undefined edges replaced by the hardware's (rcp(+-0) = +-inf,
+        // rsq(<= 0) and sqrt(< 0) a negative quiet NaN, rsq(+-0) = +-inf); rcp, rsq, sqrt, exp and log ignore MODE
+        // rounding; fract of an infinity is the negative quiet NaN and never rounds up to 1
+        "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_exp_f16" | "v_log_f16" | "v_floor_f16"
+        | "v_ceil_f16" | "v_trunc_f16" | "v_rndne_f16" | "v_fract_f16" => (|| {
+            let mut x = l.half_f(w, 0)?;
+            let fract = name == "v_fract_f16";
+            let inf = l.bop(Op::IsInf, &[x]);
+            if fract && v.clamp {
+                let z = l.fk(0.0);
+                x = l.op(Op::Select, l.t.float, &[inf, z, x]);
+            }
+            let z = l.fk(0.0);
+            let zero = l.bop(Op::FOrdEqual, &[x, z]);
+            let below = l.bop(Op::FOrdLessThan, &[x, z]);
+            let edge = matches!(name, "v_rcp_f16" | "v_rsq_f16" | "v_sqrt_f16");
+            let arg = if edge {
+                let bad = match name {
+                    "v_rcp_f16" => zero,
+                    "v_rsq_f16" => l.bop(Op::FOrdLessThanEqual, &[x, z]),
+                    _ => below,
+                };
+                let one = l.fk(1.0);
+                l.op(Op::Select, l.t.float, &[bad, one, x])
+            } else {
+                x
+            };
+            let mut r = match name {
                 "v_rcp_f16" => {
                     let one = l.fk(1.0);
-                    l.fop(Op::FDiv, &[one, x])
+                    l.fop(Op::FDiv, &[one, arg])
                 }
-                "v_sqrt_f16" => l.ext(l.t.float, Glsl::Sqrt, &[x]),
-                "v_rsq_f16" => l.ext(l.t.float, Glsl::InverseSqrt, &[x]),
-                "v_exp_f16" => l.ext(l.t.float, Glsl::Exp2, &[x]),
-                _ => l.ext(l.t.float, Glsl::Log2, &[x]),
+                "v_sqrt_f16" => l.ext(l.t.float, Glsl::Sqrt, &[arg]),
+                "v_rsq_f16" => l.ext(l.t.float, Glsl::InverseSqrt, &[arg]),
+                "v_exp_f16" => l.ext(l.t.float, Glsl::Exp2, &[arg]),
+                "v_log_f16" => l.ext(l.t.float, Glsl::Log2, &[arg]),
+                "v_floor_f16" => l.ext(l.t.float, Glsl::Floor, &[arg]),
+                "v_ceil_f16" => l.ext(l.t.float, Glsl::Ceil, &[arg]),
+                "v_trunc_f16" => l.ext(l.t.float, Glsl::Trunc, &[arg]),
+                "v_rndne_f16" => l.ext(l.t.float, Glsl::RoundEven, &[arg]),
+                _ => l.ext(l.t.float, Glsl::Fract, &[arg]),
             };
-            let r = l.f16_omod_clamp(w, r);
-            let h = l.f16_res(r);
+            let nan = {
+                let k = l.u(0xFFC0_0000);
+                l.tof(k)
+            };
+            if edge {
+                let xb = l.tou(x);
+                let ks = l.u(0x8000_0000);
+                let sg = l.uop(Op::BitwiseAnd, &[xb, ks]);
+                let ki = l.u(0x7F80_0000);
+                let ib = l.uop(Op::BitwiseOr, &[sg, ki]);
+                let infv = l.tof(ib);
+                if name != "v_sqrt_f16" {
+                    r = l.op(Op::Select, l.t.float, &[zero, infv, r]);
+                }
+                if name != "v_rcp_f16" {
+                    r = l.op(Op::Select, l.t.float, &[below, nan, r]);
+                }
+            }
+            if fract {
+                // a Fract that rounded up to 1.0 is the largest float below it
+                let one = l.fk(1.0);
+                let is1 = l.bop(Op::FOrdEqual, &[r, one]);
+                let k = l.u(0x3F7F_FFFF);
+                let below1 = l.tof(k);
+                r = l.op(Op::Select, l.t.float, &[is1, below1, r]);
+            }
+            let mut r = l.f16_omod_clamp(w, r);
+            if fract && !v.clamp {
+                r = l.op(Op::Select, l.t.float, &[inf, nan, r]);
+            }
+            let mode = !matches!(
+                name,
+                "v_rcp_f16" | "v_rsq_f16" | "v_sqrt_f16" | "v_exp_f16" | "v_log_f16"
+            );
+            let mut h = if mode { l.f16_res(r) } else { l.f16_bits(r, false) };
+            if fract {
+                let (k1, kb) = (l.u(0x3C00), l.u(0x3BFF));
+                let one = l.bop(Op::IEqual, &[h, k1]);
+                h = l.select_u(one, kb, h);
+            }
             l.write_half(w, h)
         })(),
         // Rounded once to f16 (tools/rdna2spirv.py fma_f16_odd); fmac accumulates into the destination's low half

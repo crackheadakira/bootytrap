@@ -1593,6 +1593,21 @@ pub fn f16_to_f32(h: u32) -> f32 {
 }
 
 fn glsl(code: u32, x: &[u64], bits: u32) -> Result<Val, String> {
+    if bits == 64 {
+        let d = |i: usize| f64::from_bits(x[i]);
+        let r = match code {
+            4 => d(0).abs(),
+            8 => d(0).floor(),
+            9 => d(0).ceil(),
+            3 => d(0).trunc(),
+            31 => d(0).sqrt(),
+            32 => 1.0 / d(0).sqrt(),
+            43 => d(0).max(d(1)).min(d(2)),
+            50 => d(0).mul_add(d(1), d(2)),
+            k => return Err(format!("GLSL.std.450 {k} on doubles")),
+        };
+        return Ok(Val::S(r.to_bits()));
+    }
     let a = || f32v(x[0]);
     let b = || f32v(x[1]);
     let c = || f32v(x[2]);
