@@ -73,7 +73,10 @@ pub fn translate_built(
     // RDNA2SPIRV_CONSOLE=1: console mode for every program; =region: around every section, whether every lane
     // reaches it or not; both to check the modes on the GPU tests
     match std::env::var("RDNA2SPIRV_CONSOLE").as_deref() {
-        Ok("region") => return console(src, program, s, &console_regions(program, s, true)),
+        Ok("region") => {
+            let targets = section_blocks(program, s, true);
+            return console(src, program, s, &console_regions(program, s, &targets));
+        }
         Ok(_) => return console(src, program, s, &vec![true; program.blocks.len()]),
         Err(_) => {}
     }
@@ -90,7 +93,7 @@ pub fn translate_built(
     match lane {
         // A whole-wave section the per-lane form can't express: the console wave's own control flow around it
         Err(e) if e.contains("wave-section:") => {
-            let regions = console_regions(program, s, false);
+            let regions = console_regions(program, s, &section_blocks(program, s, false));
             if std::env::var_os("RDNA2SPIRV_DEBUG_REGION").is_some() {
                 let k = regions.iter().filter(|&&r| r).count();
                 eprintln!(
@@ -115,10 +118,24 @@ pub fn translate_built(
 // The blocks to run as the console wave: for each block with a whole-wave section that not every lane reaches, the
 // region from the nearest dominator every lane reaches to its immediate post-dominator, single entry and exit on the
 // console's graph (widened up the dominator tree until it is; at worst the whole program)
-fn console_regions(
+// Blocks with a whole-wave section the per-lane form can't take (`every`: whether every lane reaches them or not)
+fn section_blocks(
     program: &victory_shader::ir::Program,
     s: &victory_shader::structure::Structured,
     every: bool,
+) -> Vec<bool> {
+    let whole = compute::whole_wave(program, s);
+    (0..program.blocks.len())
+        .map(|b| {
+            (!whole[b] || every) && !victory_shader::emit::wave::sections(program, b).is_empty()
+        })
+        .collect()
+}
+
+fn console_regions(
+    program: &victory_shader::ir::Program,
+    s: &victory_shader::structure::Structured,
+    targets: &[bool],
 ) -> Vec<bool> {
     let n = program.blocks.len();
     let succ: Vec<Vec<usize>> = program.blocks.iter().map(|b| b.exit.successors()).collect();
@@ -138,7 +155,7 @@ fn console_regions(
     let whole = compute::whole_wave(program, s);
     let mut mask = vec![false; n];
     for b in 0..n {
-        if (whole[b] && !every) || victory_shader::emit::wave::sections(program, b).is_empty() {
+        if !targets[b] {
             continue;
         }
         let mut d = b;

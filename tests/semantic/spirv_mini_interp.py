@@ -115,6 +115,24 @@ _PURE = frozenset({
 })
 
 
+def spirv_float(text, width=32):
+    """A float literal as spirv-dis prints it: decimal, or hexadecimal (0x1.8p+3), where an exponent past the
+    format's range is its inf (no fraction) or NaN (the fraction its payload's top bits)."""
+    t = text.strip()
+    if "0x" not in t:
+        return float(t)
+    m = re.fullmatch(r"(-?)0x([01])(?:\.([0-9a-fA-F]*))?p([+-]?\d+)", t)
+    if m is None:
+        return float.fromhex(t)
+    sign, frac, exp = m.group(1), m.group(3) or "", int(m.group(4))
+    top = 128 if width == 32 else 1024 if width == 64 else 16
+    if exp >= top:
+        if frac.strip("0"):
+            return float("nan")
+        return float("-inf") if sign else float("inf")
+    return float.fromhex(t)
+
+
 def f32(x):
     """Round a Python float to binary32 (overflow to infinity)."""
     try:
@@ -639,7 +657,8 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
         elif op == "OpConstant":
             k = types.t[a[0]]
             if k[0] == "float":
-                constants[res] = values[res] = f32(float(a[1])) if k[1] == 32 else float(a[1])
+                constants[res] = values[res] = (f32(spirv_float(a[1])) if k[1] == 32
+                                                    else spirv_float(a[1], k[1]))
             elif k[0] == "int":
                 constants[res] = values[res] = int(a[1]) & ((1 << k[1]) - 1)
                 id_type[res] = a[0]
