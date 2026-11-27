@@ -1,8 +1,6 @@
 use std::path::Path;
 
-use regex::Regex;
-
-use crate::ir;
+use crate::listing;
 use crate::prelude::{self, Unsupported};
 
 pub struct Source {
@@ -50,24 +48,33 @@ fn cs(path: &str, name: &str) -> Result<Cs, Unsupported> {
 
 pub fn load(path: &str) -> Result<Source, Unsupported> {
     let text = std::fs::read_to_string(path).map_err(|e| Unsupported(format!("read: {e}")))?;
-    let parsed = ir::parse_text(path, &text);
-    let pre = prelude::prelude(path)?;
+    let lst = listing::read(path, &text);
+    let stage = prelude::stage_of(&lst.name, path);
+    if !["vs", "ps", "cs", "ms", "gs"].contains(&stage.as_str()) {
+        return Err(Unsupported(format!("stage {stage}")));
+    }
+    if lst.insns.is_empty() {
+        return Err(Unsupported(
+            "no instructions (nothing tab-indented?)".into(),
+        ));
+    }
+    let wave64 = wave64(path, &lst, &stage)?;
     // Listings drop the words llvm-mc cannot decode (data in the code), so the blob is the truth where there is one
-    let (mut code, from_blob) = match blob_code(path, &parsed) {
+    let (mut code, from_blob) = match blob_code(path, &lst) {
         Some(code) => (code, true),
-        None => (listing_code(&parsed)?, false),
+        None => (listing_code(&lst)?, false),
     };
-    no_halts(&mut code, &parsed);
-    let vgprs = fspx_vgprs(path, &parsed.name).unwrap_or_else(|| named_vgprs(&text));
-    let cs = if pre.stage == "cs" {
-        Some(cs(path, &parsed.name)?)
+    no_halts(&mut code, &lst);
+    let vgprs = fspx_vgprs(path, &lst.name).unwrap_or_else(|| granule(lst.named_vgprs()));
+    let cs = if stage == "cs" {
+        Some(cs(path, &lst.name)?)
     } else {
         None
     };
     Ok(Source {
-        name: parsed.name,
-        stage: pre.stage,
-        wave64: pre.wave64,
+        name: lst.name,
+        stage,
+        wave64,
         vgprs,
         code,
         from_blob,
@@ -75,9 +82,44 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
     })
 }
 
+// The wave size the FSSM header or the FSPX dispatch state gives, refused when the code says otherwise; else what the
+// code reads as (tools/rdna2spirv.py prelude)
+fn wave64(path: &str, lst: &listing::Listing, stage: &str) -> Result<bool, Unsupported> {
+    let (code64, code32, strict64) = lst.wave_marks();
+    let (fssm_p, _, _) = prelude::native_paths(path, &lst.name);
+    let fssm_ws = std::fs::read(&fssm_p).ok().and_then(|b| {
+        crate::fssm::wave_size(&b[..b.len().min(crate::fssm::WAVE_FLAGS_OFFSET + 4)])
+    });
+    let bad = |m: &str| Err(Unsupported(m.into()));
+    if let Some(ws) = fssm_ws {
+        if ws == 32 && code64 {
+            return bad("FSSM wave32 header contradicts wave64 code");
+        }
+        if ws == 64 && code32 {
+            return bad("FSSM wave64 header contradicts wave32 code");
+        }
+        return Ok(ws == 64);
+    }
+    if let Some(ws) = prelude::fspx_wave_size(path, &lst.name) {
+        if ws == 32 && strict64 {
+            return bad("FSPX wave32 dispatch state contradicts wave64 code");
+        }
+        if ws == 64 && code32 {
+            return bad("FSPX wave64 dispatch state contradicts wave32 code");
+        }
+        return Ok(ws == 64);
+    }
+    Ok(code64 || stage == "ms")
+}
+
+// Up to the allocation granule of 8, at most 256
+fn granule(n: u16) -> u16 {
+    (n.max(1).div_ceil(8) * 8).min(256)
+}
+
 // s_sethalt as s_nop: the FSPX program that has one halts on an error path just before s_endpgm, where the wave would
 // wait for a debugger that never comes; ending there is what it means without one
-fn no_halts(code: &mut [u8], parsed: &ir::ParsedFile) {
+fn no_halts(code: &mut [u8], parsed: &listing::Listing) {
     const S_NOP: [u8; 4] = [0x00, 0x00, 0x80, 0xbf];
     for ins in parsed.insns.iter().filter(|i| i.op == "s_sethalt") {
         let at = usize::try_from(ins.pc - parsed.code_start).unwrap_or(usize::MAX);
@@ -89,7 +131,7 @@ fn no_halts(code: &mut [u8], parsed: &ir::ParsedFile) {
     }
 }
 
-fn blob_code(path: &str, parsed: &ir::ParsedFile) -> Option<Vec<u8>> {
+fn blob_code(path: &str, parsed: &listing::Listing) -> Option<Vec<u8>> {
     let end = usize::try_from(parsed.code_end?).ok()?;
     let start = usize::try_from(parsed.code_start).ok()?;
     let blob = prelude::native_blob(path, &parsed.name).ok()?;
@@ -103,15 +145,15 @@ pub fn compute_of_text(
     wave64: bool,
     cs: Cs,
 ) -> Result<Source, Unsupported> {
+    let lst = listing::read("listing.s", text);
     Ok(Source {
         name: name.into(),
         stage: "cs".into(),
         wave64,
-        vgprs: named_vgprs(text),
+        vgprs: granule(lst.named_vgprs()),
         code: {
-            let parsed = ir::parse_text("listing.s", text);
-            let mut code = listing_code(&parsed)?;
-            no_halts(&mut code, &parsed);
+            let mut code = listing_code(&lst)?;
+            no_halts(&mut code, &lst);
             code
         },
         from_blob: false,
@@ -119,7 +161,7 @@ pub fn compute_of_text(
     })
 }
 
-fn listing_code(parsed: &ir::ParsedFile) -> Result<Vec<u8>, Unsupported> {
+fn listing_code(parsed: &listing::Listing) -> Result<Vec<u8>, Unsupported> {
     if parsed.invalid != 0 {
         return Err(Unsupported(format!(
             "{} undecoded words and no blob to read them from",
@@ -135,15 +177,10 @@ fn listing_code(parsed: &ir::ParsedFile) -> Result<Vec<u8>, Unsupported> {
                 ins.pc
             )));
         }
-        let hex = ins.enc.as_deref().unwrap_or("");
-        if hex.is_empty() || hex.len() % 2 != 0 {
+        let Some(enc) = &ins.enc else {
             return Err(Unsupported(format!("no encoding at {:#x}", ins.pc)));
-        }
-        for i in (0..hex.len()).step_by(2) {
-            let byte = u8::from_str_radix(&hex[i..i + 2], 16)
-                .map_err(|_| Unsupported(format!("bad encoding at {:#x}", ins.pc)))?;
-            code.push(byte);
-        }
+        };
+        code.extend_from_slice(enc);
     }
     Ok(code)
 }
@@ -152,25 +189,6 @@ fn fspx_vgprs(path: &str, name: &str) -> Option<u16> {
     let (_, _, json) = prelude::native_paths(path, name);
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(json).ok()?).ok()?;
     u16::try_from(v.get("vgprs")?.as_u64()?).ok()
-}
-
-// Highest VGPR named plus one, rounded up to the allocation granule of 8
-fn named_vgprs(text: &str) -> u16 {
-    let single = Regex::new(r"\bv(\d+)\b").unwrap();
-    let range = Regex::new(r"\bv\[(\d+):(\d+)\]").unwrap();
-    let mut top = 0u32;
-    for line in text.lines().filter(|l| l.starts_with('\t')) {
-        let code = line.split(';').next().unwrap_or("");
-        for c in single.captures_iter(code) {
-            top = top.max(c[1].parse::<u32>().unwrap_or(0) + 1);
-        }
-        for c in range.captures_iter(code) {
-            top = top.max(c[2].parse::<u32>().unwrap_or(0) + 1);
-        }
-    }
-    u16::try_from(top.max(1).div_ceil(8) * 8)
-        .unwrap_or(256)
-        .min(256)
 }
 
 pub fn listings(dir: &Path) -> Vec<String> {

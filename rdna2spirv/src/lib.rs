@@ -9,6 +9,7 @@ pub mod front;
 pub mod fssm;
 pub mod ir;
 pub mod lane_masks;
+pub mod listing;
 pub mod prelude;
 pub mod pystr;
 pub mod shader_meta;
