@@ -841,11 +841,13 @@ def run_suite(a, work: str) -> int:
             cmd.append("--wave64-emulate")
         if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):   # GLSL Fma, OpFmaKHR or emulated (docs/design.md)
             cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
-        if uses_rust_translator() and not w64_emulated():
+        if uses_rust_translator():
             # The Rust translator (the default): it validates and writes the index itself
             cmd = [rust_translator(), selected_disasm, "--out", spirv_dir] + (["--no-validate"] if no_validate else [])
             if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):
                 cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
+            if w64_emulated():
+                cmd.append("--wave64-emulate")
         rc, out = run_cmd(cmd, gpu=False)
     print("=== translator ===")
     print(out)

@@ -1,6 +1,7 @@
 mod buffer;
 mod bvh;
 pub mod compute;
+mod emulate;
 mod format;
 mod format_tables;
 mod geometry;
@@ -50,6 +51,8 @@ pub struct Info {
     pub cull: Option<u32>,
     /// Mesh: the params exported
     pub params: Vec<u32>,
+    /// --wave64-emulate made it exact on any subgroup size
+    pub emulated: bool,
 }
 
 // How v_fma_* round once: GLSL Fma (a driver may round twice), OpFmaKHR (VK_KHR_shader_fma) or emulated from
@@ -59,6 +62,17 @@ pub enum Fma {
     Glsl,
     Khr,
     Exact,
+}
+
+static EMULATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// --wave64-emulate: wave64 compute and mesh programs exact on any subgroup size (emulate.rs)
+pub fn set_emulate_wave64(on: bool) {
+    EMULATE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn emulate_wave64() -> bool {
+    EMULATE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static FMA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -103,6 +117,23 @@ pub fn translate_built(
         }
         Ok(_) => return console(src, program, s, &vec![true; program.blocks.len()]),
         Err(_) => {}
+    }
+    // --wave64-emulate: the console form as a flat dispatch, no structure needed (emulate.rs)
+    if emulate_wave64() && src.wave64 && (src.cs.is_some() || src.ms.is_some()) {
+        use victory_shader::ir::Exit;
+        let terms: Vec<Term> = program
+            .blocks
+            .iter()
+            .map(|b| match b.exit {
+                Exit::Jump(t) => Ok(Term::Jump(t)),
+                Exit::Branch { taken, not_taken } if taken == not_taken => Ok(Term::Jump(taken)),
+                Exit::Branch { taken, not_taken } => Ok(Term::Branch(taken, not_taken)),
+                Exit::End => Ok(Term::Return),
+                Exit::Indirect => Err("indirect branch (s_setpc)".to_string()),
+            })
+            .collect::<Result<_, _>>()?;
+        let all = vec![true; program.blocks.len()];
+        return compute::compute_module(src, program, s, None, Some((&terms, &[])), &all);
     }
     let lane = (|| {
         let g = crate::structurize::structurize(program.blocks.len(), s)?;

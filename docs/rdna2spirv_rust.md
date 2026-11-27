@@ -165,8 +165,8 @@ The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of 
 
 ## Translator switches dropped with the Python translator (2026-11-27)
 
-Only `--wave64-emulate` is being ported to Rust: it decides whether the game's wave64 compute and mesh shaders can
-run on 32-wide subgroups at all (NVIDIA, Intel). `--fma glsl|khr|exact` is ported. The rest were workarounds for
+Only `--wave64-emulate` is ported to Rust (see below): it decides whether the game's wave64 compute and mesh shaders
+can run on 32-wide subgroups at all (NVIDIA, Intel). `--fma glsl|khr|exact` is ported. The rest were workarounds for
 devices the runtime no longer targets: it requires Vulkan 1.3 with `shaderDemoteToHelperInvocation`, and MoltenVK
 gives way to KosmicKrisp (Vulkan 1.4). The Rust translator never had them and they go with `tools/rdna2spirv.py`; they are removed from
 `make_game.py` (arguments, GPU probes,
@@ -185,6 +185,38 @@ gives way to KosmicKrisp (Vulkan 1.4). The Rust translator never had them and th
 Such a device now fails pipeline creation or skips the shader instead. Left in the runtime, inert without the
 metadata: the readers of `f16_halves`, `bary_fallback_input`, `pc_tail` and `mesh_compute` index fields and the test
 harness paths behind `VKH_GS`, `VKH_MESH_COMPUTE` and `vk_pc_tail.h`.
+
+## --wave64-emulate in Rust (2026-11-27)
+
+`rdna2spirv/src/emit/emulate.rs`. A wave64 compute or mesh program is translated with no subgroup operation, exact on
+any subgroup size, the way the Python did it (`Gen.x_round`), without its planner (`wave64_emulate_opt.py`).
+- The program runs in console form (control flow from the mask data, every vector instruction predicated on EXEC)
+  as a flat switch over *parts* of its blocks, inside a round loop that every invocation of the group takes together,
+  with one workgroup barrier per round. Block b's first part is numbered b, the rest from the block count up.
+- A cross-lane operation (ballot, shuffle, broadcast, readlane, readfirstlane, DPP, permlane, ds_swizzle/bpermute,
+  ds_append) is an exchange through `x_buf` in workgroup memory. Its pass sends, a store or an atomic OR of the lane's
+  bit, and ends the part. After the barrier the next part replays the instruction, which reads what was sent. The rest
+  of the sending pass is emitted under a never-taken branch, so the lowering code needs no change. An instruction with
+  several exchanges keeps the earlier ones' results in Function variables.
+- Two rules make the replay exact, and a program that breaks them is refused by name:
+  - no write before an exchange in the same instruction (`write_mask_after` ballots the carry of `v_add_co*` and
+    `v_mad_*64` before their results);
+  - no exchange inside a selection.
+  An instruction's own effect that must happen once (`ds_append`'s atomic) is skipped on replay (`emu_replaying`).
+- A ballot of mask data (the EXEC guard) or of a constant needs no exchange: it is the mask's existing lanes.
+- `s_barrier` makes the wave wait from the next round until every running invocation waits; ended waves don't count.
+- `x_buf` holds `data[2][waves*64]` by round parity, then `masks[3][waves][2]`, `live[3]` and `arrive[3]` by round
+  mod 3 (a slot is reset two rounds after it is written).
+- The index entry has `wave64_exchange: "workgroup"`, `subgroup_size: null`, `wave64_emulated: true`,
+  `control_flow: "emulated wave64 rounds"`, and `lds_bytes` including `x_buf`.
+
+Coverage: with the switch, all 26,503 game programs (2,689 wave64 compute and 9,282 mesh among them) and all 2,713
+FSPX programs translate and pass spirv-val. A program of more than 8,192 parts dispatches through a switch on
+`pc >> 13` around one inner switch per group (spirv-val takes 16,383 cases at most; two game programs have 21k parts).
+On the RX 6750 XT with pipelines pinned to 32-wide subgroups (`VKC_SUBGROUP_SIZE=32`, `VKH_SUBGROUP_SIZE=32`), the
+GPU suite passes 224/240 with the switch (16 skipped, run by other harnesses), as it does without it. It is a correctness fallback:
+a barrier per exchange round, about one per compare, as the Python's without its planner. Coalescing independent
+exchanges into one round is the lever when it is too slow.
 
 ## The parity port (superseded 2026-11-26)
 

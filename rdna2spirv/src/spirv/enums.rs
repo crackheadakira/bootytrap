@@ -35,6 +35,7 @@ spirv_enum! {
         DPdy = 208,
         TerminateInvocation = 4416,
         FmaKHR = 4427,
+        UMod = 137,
         DemoteToHelperInvocation = 5380,
         VectorShuffle = 79,
         Undef = 1,

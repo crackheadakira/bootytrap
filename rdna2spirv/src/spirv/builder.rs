@@ -44,6 +44,27 @@ pub struct Module {
     globals: Vec<u32>,
     pub code: Vec<u32>,
     interned: HashMap<Key, Id>,
+    // Function code instructions that write memory or variables: stores, image writes, atomics
+    pub effects: usize,
+}
+
+fn writes_memory(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Store
+            | Op::ImageWrite
+            | Op::AtomicAnd
+            | Op::AtomicOr
+            | Op::AtomicXor
+            | Op::AtomicExchange
+            | Op::AtomicCompareExchange
+            | Op::AtomicIAdd
+            | Op::AtomicISub
+            | Op::AtomicSMin
+            | Op::AtomicUMin
+            | Op::AtomicSMax
+            | Op::AtomicUMax
+    )
 }
 
 fn words(out: &mut Vec<u32>, opcode: Op, operands: &[u32]) {
@@ -204,6 +225,7 @@ impl Module {
     }
 
     pub fn emit(&mut self, opcode: Op, operands: &[u32]) {
+        self.effects += usize::from(writes_memory(opcode));
         words(&mut self.code, opcode, operands);
     }
 
@@ -368,6 +390,7 @@ impl Module {
 
     /// A value-producing instruction in function code
     pub fn value(&mut self, opcode: Op, ty: Id, operands: &[u32]) -> Id {
+        self.effects += usize::from(writes_memory(opcode));
         let id = self.id();
         // The hardware rounds each float operation on its own; a driver must not fuse or reorder them
         // (tools/rdna2spirv.py no_contraction, measured differences without it)

@@ -1311,7 +1311,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(sources + "\n")
         if rust:
-            rust_translate(disasm, spirv)
+            rust_translate(disasm, spirv, emulate)
         else:
             translate(disasm, spirv, jobs, emulate=emulate)
     verify_translation_completeness(dxbc, spirv)
@@ -1356,7 +1356,7 @@ def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulat
     py("fssm_program_keys.py", os.path.join(carve, "fssm"))
     extra = ["--wave64-emulate"] if emulate else []
     if uses_rust_translator(emulate):
-        rust_translate(os.path.join(carve, "disasm"), spirv)
+        rust_translate(os.path.join(carve, "disasm"), spirv, emulate)
     else:
         py("rdna2spirv.py", os.path.join(carve, "disasm"), "--out", spirv, "--no-asm", *extra)
     with open(settings_file, "w", encoding="utf-8", newline="\n") as f:
@@ -1443,7 +1443,7 @@ def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
     py("fspx_unpack.py", *inputs, "--out", unpacked, "--disasm", "--jobs", jobs)
     extra = ["--wave64-emulate"] if emulate else []
     if uses_rust_translator(emulate):
-        rust_translate(os.path.join(unpacked, "disasm"), spirv)
+        rust_translate(os.path.join(unpacked, "disasm"), spirv, emulate)
     elif archive and jobs > 1:   # thousands of programs with the archive's; the DLL's 29 take seconds on one
         drop(os.path.join(spirv, SHARD_PLAN))   # parts of the run before name modules that were just removed
         translate(os.path.join(unpacked, "disasm"), spirv, jobs, emulate=emulate)
@@ -1613,9 +1613,9 @@ def rust_sources_digest() -> str:
 
 
 def uses_rust_translator(emulate: bool = False) -> bool:
-    """The Rust translator (rdna2spirv2) is the default; BOOTYTRAP_TRANSLATOR=python picks tools/rdna2spirv.py,
-    and so does --wave64-emulate until the Rust one has it (docs/rdna2spirv_rust.md)."""
-    return os.environ.get("BOOTYTRAP_TRANSLATOR", "rust") != "python" and not emulate
+    """The Rust translator (rdna2spirv2) is the default, --wave64-emulate too; BOOTYTRAP_TRANSLATOR=python picks
+    tools/rdna2spirv.py."""
+    return os.environ.get("BOOTYTRAP_TRANSLATOR", "rust") != "python"
 
 
 def translation_sources_digest(rust: bool = False) -> str:
@@ -1640,13 +1640,14 @@ def rust_translator() -> str:
     return _RUST_EXE[0]
 
 
-def rust_translate(disasm: str, spirv: str) -> None:
+def rust_translate(disasm: str, spirv: str, emulate: bool = False) -> None:
     """The Rust translator over a folder of listings, all cores: every module checked with spirv-val, index.json
     renamed into place when all are done; then the partner stubs. An index without its stubs is withdrawn, so a run
     stopped in between translates again."""
     need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
-    log(f"  rdna2spirv2 {disasm} --out {spirv}")
-    run([rust_translator(), disasm, "--out", spirv])
+    extra = ["--wave64-emulate"] if emulate else []
+    log(f"  rdna2spirv2 {disasm} --out {spirv}" + "".join(" " + x for x in extra))
+    run([rust_translator(), disasm, "--out", spirv, *extra])
     try:
         py("spirv_stubs.py", spirv)
     except BaseException:

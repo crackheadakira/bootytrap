@@ -363,6 +363,9 @@ fn produce_one(
 
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
+    if argv.iter().any(|a| a == "--wave64-emulate") {
+        rdna2spirv::emit::set_emulate_wave64(true);
+    }
     match argv
         .iter()
         .position(|a| a == "--fma")
@@ -380,7 +383,7 @@ fn main() {
     if let Some(i) = argv.iter().position(|a| a == "--out") {
         let (Some(dir), Some(out)) = (argv.get(1), argv.get(i + 1)) else {
             eprintln!(
-                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact]"
+                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate]"
             );
             std::process::exit(2);
         };
