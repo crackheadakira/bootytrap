@@ -468,6 +468,9 @@ pub struct Config {
     pub running: u32,
     pub push: Vec<u32>,
     pub memory: HashMap<u64, u32>,
+    pub max_steps: u64,
+    /// memory nothing was loaded into reads as 0 and is recorded (Run::unmapped), as a GPU hang dump's unmapped pages
+    pub unmapped_zero: bool,
 }
 
 impl Config {
@@ -480,6 +483,8 @@ impl Config {
             running: threads,
             push: vec![0; 36],
             memory: HashMap::new(),
+            max_steps: 5_000_000,
+            unmapped_zero: false,
         }
     }
 }
@@ -506,6 +511,12 @@ pub struct Run<'m> {
     lanes: Vec<Lane>,
     shared: HashMap<u32, Val>,
     pub steps: u64,
+    /// lane steps by subgroup
+    pub wave_steps: Vec<u64>,
+    /// lane steps by (function, block label)
+    pub block_steps: HashMap<(u32, u32), u64>,
+    /// unmapped dword addresses read, with the first lane that read each
+    pub unmapped: std::cell::RefCell<std::collections::BTreeMap<u64, u32>>,
 }
 
 impl<'m> Run<'m> {
@@ -536,12 +547,16 @@ impl<'m> Run<'m> {
                 done: false,
             })
             .collect();
+        let waves = cfg.running.div_ceil(cfg.subgroup.max(1)) as usize;
         Run {
             m,
             cfg,
             lanes,
             shared,
             steps: 0,
+            wave_steps: vec![0; waves],
+            block_steps: HashMap::new(),
+            unmapped: Default::default(),
         }
     }
 
@@ -575,7 +590,7 @@ impl<'m> Run<'m> {
                 return Ok(());
             }
             self.steps += 1;
-            if self.steps > 5_000_000 {
+            if self.steps > self.cfg.max_steps {
                 return Err("step limit".into());
             }
             let pos: Vec<_> = live.iter().map(|&l| self.position(l)).collect();
@@ -587,6 +602,13 @@ impl<'m> Run<'m> {
                 .map(|(&l, _)| l)
                 .collect();
             let inst = self.inst(at[0]).clone();
+            let f = self.lanes[at[0]].frames.last().unwrap();
+            let label = self.m.funcs[&f.func].blocks[f.block].0;
+            *self.block_steps.entry((f.func, label)).or_default() += at.len() as u64;
+            for &l in &at {
+                let w = (self.lanes[l].index / self.cfg.subgroup.max(1)) as usize;
+                self.wave_steps[w] += 1;
+            }
             if is_sync(inst.op) {
                 self.sync(&at, &inst, live.len())?;
                 continue;
@@ -748,12 +770,17 @@ impl<'m> Run<'m> {
                 if a % 4 != 0 {
                     return Err(format!("unaligned PSB access at {a:#x}"));
                 }
-                Ok(self
-                    .cfg
-                    .memory
-                    .get(&a)
-                    .copied()
-                    .map_or(Val::Undef, |w| Val::S(w as u64)))
+                match self.cfg.memory.get(&a) {
+                    Some(&w) => Ok(Val::S(w as u64)),
+                    None if self.cfg.unmapped_zero => {
+                        self.unmapped
+                            .borrow_mut()
+                            .entry(a)
+                            .or_insert(self.lanes[l].index);
+                        Ok(Val::S(0))
+                    }
+                    None => Ok(Val::Undef),
+                }
             }),
             Ptr::Push { off, ty } => self.load_bytes(*off as u64, *ty, &|a| {
                 Ok(Val::S(
