@@ -193,13 +193,13 @@ fn replay(shader: &str, dir: &str, group: u32, wave: u32, max_steps: u64) -> Res
             (lo, lo.wrapping_add(*size))
         })
         .collect();
-    let mut pages: BTreeMap<u64, (u64, u32)> = BTreeMap::new();
-    for (&addr, &lane) in run.unmapped.borrow().iter() {
+    let mut pages: BTreeMap<u64, (u64, u32, u32)> = BTreeMap::new();
+    for (&addr, &(lane, _, label)) in run.unmapped.borrow().iter() {
         if spans.iter().any(|&(lo, hi)| lo <= addr && addr < hi) {
             continue;
         }
         let page = addr.wrapping_sub(dump.heap_base) >> 16 << 16;
-        let e = pages.entry(page).or_insert((0, lane));
+        let e = pages.entry(page).or_insert((0, lane, label));
         e.0 += 1;
     }
     let total: u64 = pages.values().map(|p| p.0).sum();
@@ -208,8 +208,8 @@ fn replay(shader: &str, dir: &str, group: u32, wave: u32, max_steps: u64) -> Res
     );
     let mut by_count: Vec<_> = pages.into_iter().collect();
     by_count.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-    for (page, (n, lane)) in by_count.iter().take(40) {
-        println!("  {page:#013x}: {n} (lane {lane})");
+    for (page, (n, lane, label)) in by_count.iter().take(40) {
+        println!("  {page:#013x}: {n} (lane {lane}, block %{label})");
     }
     Ok(())
 }

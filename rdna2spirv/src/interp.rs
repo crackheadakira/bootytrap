@@ -515,8 +515,8 @@ pub struct Run<'m> {
     pub wave_steps: Vec<u64>,
     /// lane steps by (function, block label)
     pub block_steps: HashMap<(u32, u32), u64>,
-    /// unmapped dword addresses read, with the first lane that read each
-    pub unmapped: std::cell::RefCell<std::collections::BTreeMap<u64, u32>>,
+    /// unmapped dword addresses read, with the first lane that read each and its (function, block label)
+    pub unmapped: std::cell::RefCell<std::collections::BTreeMap<u64, (u32, u32, u32)>>,
 }
 
 impl<'m> Run<'m> {
@@ -773,10 +773,13 @@ impl<'m> Run<'m> {
                 match self.cfg.memory.get(&a) {
                     Some(&w) => Ok(Val::S(w as u64)),
                     None if self.cfg.unmapped_zero => {
-                        self.unmapped
-                            .borrow_mut()
-                            .entry(a)
-                            .or_insert(self.lanes[l].index);
+                        let f = self.lanes[l].frames.last().unwrap();
+                        let label = self.m.funcs[&f.func].blocks[f.block].0;
+                        self.unmapped.borrow_mut().entry(a).or_insert((
+                            self.lanes[l].index,
+                            f.func,
+                            label,
+                        ));
                         Ok(Val::S(0))
                     }
                     None => Ok(Val::Undef),
