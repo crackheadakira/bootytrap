@@ -1111,6 +1111,22 @@ impl Lower<'_> {
         }
     }
 
+    /// s_get_waveid_in_workgroup: thread i of the group is in wave i / the wave size (compute only)
+    pub(super) fn wave_in_group(&mut self) -> Option<Id> {
+        let [sx, sy, _] = self.cs?.size;
+        let l = self.m.value(Op::Load, self.t.v3uint, &[self.local_id]);
+        let x = self.m.value(Op::CompositeExtract, self.t.uint, &[l, 0]);
+        let y = self.m.value(Op::CompositeExtract, self.t.uint, &[l, 1]);
+        let z = self.m.value(Op::CompositeExtract, self.t.uint, &[l, 2]);
+        let (ksx, ksxy) = (self.u(sx), self.u(sx * sy));
+        let yx = self.uop(Op::IMul, &[y, ksx]);
+        let zxy = self.uop(Op::IMul, &[z, ksxy]);
+        let xy = self.uop(Op::IAdd, &[x, yx]);
+        let lin = self.uop(Op::IAdd, &[xy, zxy]);
+        let sh = self.u(if self.wave64 { 6 } else { 5 });
+        Some(self.uop(Op::ShiftRightLogical, &[lin, sh]))
+    }
+
     // TG_SIZE: waves of the group in [5:0], this wave's index in [11:6]
     fn tg_size(&mut self, local: Id) -> Id {
         let [sx, sy, sz] = self.cs.expect("a compute program").size;
