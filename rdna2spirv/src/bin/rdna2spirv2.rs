@@ -43,13 +43,13 @@ struct Tally {
 
 impl Tally {
     fn refuse(&mut self, full: String, name: &str) {
-        if let Some(w) = self.why.as_mut() {
-            w.push((name.to_owned(), full.clone()));
-        }
         self.refused
             .entry(group(&full))
             .or_insert((0, name.to_owned()))
             .0 += 1;
+        if let Some(w) = self.why.as_mut() {
+            w.push((name.to_owned(), full));
+        }
     }
 }
 

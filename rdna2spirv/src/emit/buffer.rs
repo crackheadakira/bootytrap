@@ -708,7 +708,7 @@ fn store_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> 
     for v in [&mut fc, &mut ic, &mut sic] {
         v.resize(4, zero);
     }
-    let mut norm4 = normalized.clone();
+    let mut norm4 = normalized;
     norm4.resize(4, zero);
     // The runtime names B8G8R8A8 and A2R10G10B10 UNORM with selectors Z, Y, X, W
     let kfff = l.u(0xFFF);
