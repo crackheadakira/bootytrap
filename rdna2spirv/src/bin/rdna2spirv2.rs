@@ -321,11 +321,12 @@ fn produce_one(
     let spv = out.join(format!("{name}.spv"));
     let r = (|| {
         let src = front::load(path).map_err(|e| format!("input: {}", e.0))?;
-        let emitted = std::panic::catch_unwind(|| emit::translate(&src))
+        let (program, s) = emit::build(&src)?;
+        let emitted = std::panic::catch_unwind(|| emit::translate_built(&src, &program, &s))
             .map_err(|_| "panic".to_string())??;
+        let meta = rdna2spirv::meta::collect(path, &src, &program);
         if !modules {
-            let build = rdna2spirv::codegen::translate::meta(path).map_err(|e| e.0);
-            return Ok(rdna2spirv::index::entry(path, &src, &emitted, build));
+            return Ok(rdna2spirv::index::entry(path, &src, &emitted, meta));
         }
         let bytes: Vec<u8> = emitted.words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let tmp = out.join(format!("{name}.spv.tmp"));
@@ -352,8 +353,7 @@ fn produce_one(
             }
         }
         std::fs::rename(&tmp, &spv).map_err(|e| format!("rename: {e}"))?;
-        let build = rdna2spirv::codegen::translate::meta(path).map_err(|e| e.0);
-        Ok(rdna2spirv::index::entry(path, &src, &emitted, build))
+        Ok(rdna2spirv::index::entry(path, &src, &emitted, meta))
     })();
     if r.is_err() && modules {
         let _ = std::fs::remove_file(&spv);

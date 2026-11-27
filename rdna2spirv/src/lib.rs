@@ -11,6 +11,7 @@ pub mod index;
 pub mod ir;
 pub mod lane_masks;
 pub mod listing;
+pub mod meta;
 pub mod prelude;
 pub mod pystr;
 pub mod shader_meta;

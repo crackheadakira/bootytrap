@@ -120,8 +120,8 @@ fn sha256(path: &std::path::Path) -> Option<String> {
 }
 
 /// The index entry the runtime creates the pipeline from (the fields of tools/rdna2spirv.py shader_meta, default
-/// mode), `build` the shader_meta.collect fields (hashes, signatures, user-SGPR reads, table extents...)
-pub fn entry(path: &str, src: &Source, e: &Emitted, build: Result<Json, String>) -> Value {
+/// mode), with `meta` from meta::collect (hashes, signatures, user-SGPR reads, table extents...)
+pub fn entry(path: &str, src: &Source, e: &Emitted, meta: Map<String, Value>) -> Value {
     let module = scan(&e.words);
     let info = &e.info;
     let mut m = Map::new();
@@ -261,13 +261,6 @@ pub fn entry(path: &str, src: &Source, e: &Emitted, build: Result<Json, String>)
         put("inputs", json!(info.inputs));
     }
     put("translator", json!("rust"));
-    match build.map(|b| to_value(&b)) {
-        Ok(Value::Object(b)) => m.extend(b),
-        Ok(_) => {}
-        // Metadata must never cost a translation (the Python's driver records the error the same way)
-        Err(e) => {
-            m.insert("meta_error".into(), json!(e));
-        }
-    }
+    m.extend(meta);
     Value::Object(m)
 }

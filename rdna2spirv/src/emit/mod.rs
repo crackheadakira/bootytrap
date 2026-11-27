@@ -94,6 +94,20 @@ pub fn fma_mode() -> Fma {
 /// A compute program's module: decoded and structured by victory-shader, emitted with natural constructs where they
 /// express the per-lane graph and the block-number form otherwise
 pub fn translate(src: &crate::front::Source) -> Result<Emitted, String> {
+    let (program, s) = build(src)?;
+    translate_built(src, &program, &s)
+}
+
+/// The program decoded into victory-shader's IR and structured
+pub fn build(
+    src: &crate::front::Source,
+) -> Result<
+    (
+        victory_shader::ir::Program,
+        victory_shader::structure::Structured,
+    ),
+    String,
+> {
     let built =
         std::panic::catch_unwind(|| victory_shader::range::build(&src.code, src.wave64, src.vgprs));
     let (program, structured) = match built {
@@ -102,7 +116,7 @@ pub fn translate(src: &crate::front::Source) -> Result<Emitted, String> {
         Err(_) => return Err("ir: panic".into()),
     };
     let s = structured.map_err(|e| format!("structure: {e}"))?;
-    translate_built(src, &program, &s)
+    Ok((program, s))
 }
 
 pub fn translate_built(
