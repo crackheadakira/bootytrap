@@ -20,6 +20,35 @@ use crate::structurize::{Graph, Merge, Term};
 
 const PC_END: u32 = u32::MAX;
 
+/// A compute program's module: decoded and structured by victory-shader, emitted with natural constructs where they
+/// express the per-lane graph and the block-number form otherwise
+pub fn translate(src: &crate::front::Source) -> Result<Vec<u32>, String> {
+    let built =
+        std::panic::catch_unwind(|| victory_shader::range::build(&src.code, src.wave64, src.vgprs));
+    let (program, structured) = match built {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return Err(format!("ir: {e}")),
+        Err(_) => return Err("ir: panic".into()),
+    };
+    let s = structured.map_err(|e| format!("structure: {e}"))?;
+    translate_built(src, &program, &s)
+}
+
+pub fn translate_built(
+    src: &crate::front::Source,
+    program: &victory_shader::ir::Program,
+    s: &victory_shader::structure::Structured,
+) -> Result<Vec<u32>, String> {
+    let g = crate::structurize::structurize(program.blocks.len(), s)?;
+    if crate::structurize::violations(&g).is_empty() {
+        return compute::compute_module(src, program, s, Some(&g), None);
+    }
+    let terms = crate::structurize::lane_terms(program.blocks.len(), s)?;
+    let succ: Vec<Vec<usize>> = terms.iter().map(|x| x.succ()).collect();
+    let items = crate::cfg_structure::structure(&succ).ok_or("irreducible")?;
+    compute::compute_module(src, program, s, None, Some((&terms, &items)))
+}
+
 // M1: the structured graph alone, every condition and selector undefined, for spirv-val to judge the structure
 pub fn control_flow_module(g: &Graph, local_size: [u32; 3]) -> Vec<u32> {
     let mut m = Module::new();

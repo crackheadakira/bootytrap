@@ -81,6 +81,24 @@ fn blob_code(path: &str, parsed: &ir::ParsedFile) -> Option<Vec<u8>> {
     (start < end && end <= blob.len()).then(|| blob[start..end].to_vec())
 }
 
+/// A compute program from listing text with `; encoding: [..]` comments and its dispatch state, no files
+pub fn compute_of_text(
+    name: &str,
+    text: &str,
+    wave64: bool,
+    cs: Cs,
+) -> Result<Source, Unsupported> {
+    Ok(Source {
+        name: name.into(),
+        stage: "cs".into(),
+        wave64,
+        vgprs: named_vgprs(text),
+        code: listing_code(&ir::parse_text("listing.s", text))?,
+        from_blob: false,
+        cs: Some(cs),
+    })
+}
+
 fn listing_code(parsed: &ir::ParsedFile) -> Result<Vec<u8>, Unsupported> {
     if parsed.invalid != 0 {
         return Err(Unsupported(format!(

@@ -87,7 +87,7 @@ fn one(path: &str, cf: Option<&PathBuf>, out: Option<&PathBuf>, t: &Mutex<Tally>
     t.blocks += program.blocks.len();
     if let Some(dir) = out {
         drop(t);
-        let r = emit_one(&src, &program, &s);
+        let r = emit::translate_built(&src, &program, &s);
         let mut t = tally.lock().unwrap();
         match r {
             Ok(words) => {
@@ -219,21 +219,6 @@ fn one(path: &str, cf: Option<&PathBuf>, out: Option<&PathBuf>, t: &Mutex<Tally>
             }
         }
     }
-}
-
-fn emit_one(
-    src: &front::Source,
-    program: &ir::Program,
-    s: &victory_shader::structure::Structured,
-) -> Result<Vec<u32>, String> {
-    let g = structurize::structurize(program.blocks.len(), s)?;
-    if structurize::violations(&g).is_empty() {
-        return emit::compute::compute_module(src, program, s, Some(&g), None);
-    }
-    let terms = structurize::lane_terms(program.blocks.len(), s)?;
-    let succ: Vec<Vec<usize>> = terms.iter().map(|x| x.succ()).collect();
-    let items = cfg_structure::structure(&succ).ok_or("irreducible")?;
-    emit::compute::compute_module(src, program, s, None, Some((&terms, &items)))
 }
 
 fn main() {

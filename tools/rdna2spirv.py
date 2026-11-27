@@ -16619,10 +16619,16 @@ def rust_translate(path):
             if os.path.isfile(os.path.join(root, side)):
                 os.makedirs(os.path.dirname(os.path.join(tmp, side)), exist_ok=True)
                 shutil.copyfile(os.path.join(root, side), os.path.join(tmp, side))
-        if "; encoding:" not in text:
+        encodings = re.findall(r"; encoding: \[([^\]]*)\]", text)
+        if not encodings or all(set(e.replace("0x", "").replace(",", "").strip()) <= {"0"} for e in encodings):
+            # no encodings, or the placeholder zeros of synthetic tests: assembled from the text
+            text = re.sub(r"\s*; encoding: \[[^\]]*\]", "", text)
+            if not re.search(r"^\s*s_endpgm\b", text, re.M):
+                text += "\n\ts_endpgm\n"       # the listing's end is the program's end, as parse_file reads it
             header = next((ln for ln in text.splitlines() if ln.strip().startswith(";")), "; " + name)
+            named = re.search(r"^\s*;\s*mattr:\s*(\S+)", text, re.M)
             code = None
-            for mattr in ([], ["-mattr=+wavefrontsize64"]):
+            for mattr in ([["-mattr=" + named.group(1)]] if named else [[], ["-mattr=+wavefrontsize64"]]):
                 r = mc_command.run(mc_command.mc_command() + ["-triple=amdgcn--amdpal", "-mcpu=gfx1013", "-show-encoding"]
                                    + mattr, input=text, capture_output=True, text=True)
                 if r.returncode == 0 and "error:" not in r.stderr:
@@ -16639,8 +16645,10 @@ def rust_translate(path):
         run = subprocess.run([exe, os.path.join(tmp, "disasm"), "--emit", out, "--why"], capture_output=True, text=True)
         spv = os.path.join(out, name + ".spv")
         if not os.path.isfile(spv):
-            why = [ln for ln in run.stdout.splitlines() if ln.startswith(name + ":")] or run.stdout.splitlines()[-1:]
-            raise Unsupported("rust: " + (why[0] if why else "no module"))
+            lines = run.stdout.splitlines()
+            missing = [m.group(1) for m in (re.match(r"^\s+\d+\s+\d+\s+(\S+)$", ln) for ln in lines) if m]
+            why = [ln for ln in lines if ln.startswith(name + ":")]
+            raise Unsupported("rust: " + (" ".join(missing) if missing else why[0] if why else "no module"))
         text = subprocess.run(["spirv-dis", "--no-header", spv], capture_output=True, text=True, check=True).stdout
         # the interpreters know the GLSL.std.450 import by the name this translator gives it
         m = re.search(r'^\s*(%\w+) = OpExtInstImport "GLSL.std.450"', text, re.M)

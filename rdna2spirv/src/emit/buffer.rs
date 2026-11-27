@@ -273,7 +273,15 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
             | "tbuffer_load_format_x"
             | "tbuffer_load_format_xy"
             | "tbuffer_load_format_xyz"
-            | "tbuffer_load_format_xyzw" => load_format(l, inst, name, guard),
+            | "tbuffer_load_format_xyzw"
+            | "buffer_load_format_d16_x"
+            | "buffer_load_format_d16_xy"
+            | "buffer_load_format_d16_xyz"
+            | "buffer_load_format_d16_xyzw"
+            | "tbuffer_load_format_d16_x"
+            | "tbuffer_load_format_d16_xy"
+            | "tbuffer_load_format_d16_xyz"
+            | "tbuffer_load_format_d16_xyzw" => load_format(l, inst, name, guard),
             _ if name.starts_with("buffer_store_format_")
                 || name.starts_with("tbuffer_store_format_") =>
             {
@@ -507,11 +515,63 @@ fn load_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R
         _ => a.words[3],
     };
     let r = l.fmt_load(fmt, sel, bsh, ok, n, &words);
+    if !name.contains("_d16_") {
+        for c in 0..n {
+            let x = l.m.value(Op::CompositeExtract, l.t.uint, &[r, c]);
+            l.put_v(reg + c as u8, guard, x);
+        }
+        return Ok(());
+    }
+    // Two per register: floats narrowed to f16 by the format's rule, integers saturated by signedness; an odd last
+    // one keeps its register's high half
+    use super::format_tables::Kind;
+    let fixed = format
+        .filter(|_| name.starts_with("tbuffer"))
+        .map(u32::from);
+    let is_int = l.fmt_kind(fmt, fixed, &[Kind::U32, Kind::I32, Kind::Uint, Kind::Sint]);
+    let signed = l.fmt_kind(fmt, fixed, &[Kind::I32, Kind::Sint]);
+    let is_norm = l.fmt_kind(fmt, fixed, &[Kind::Unorm, Kind::Snorm]);
+    let is_f32 = l.fmt_kind(fmt, fixed, &[Kind::F32]);
+    let mut halves = Vec::new();
     for c in 0..n {
         let x = l.m.value(Op::CompositeExtract, l.t.uint, &[r, c]);
-        l.put_v(reg + c as u8, guard, x);
+        let f = l.d16_norm_f16(x, is_norm, is_f32);
+        let km = l.u(0xFFFF);
+        let u = l.ext(l.t.uint, Glsl::UMin, &[x, km]);
+        let (lo, hi) = (l.u(0xFFFF_8000), l.u(0x7FFF));
+        let sc = l.ext(l.t.uint, Glsl::SClamp, &[x, lo, hi]);
+        let sc = l.uop(Op::BitwiseAnd, &[sc, km]);
+        let i = l.select_u(signed, sc, u);
+        halves.push(l.select_u(is_int, i, f));
     }
+    l.put_halves(reg, &halves, guard, true);
     Ok(())
+}
+
+impl Lower<'_> {
+    // Whether the buffer format `fmt` is one of `kinds`: a constant for an instruction's own format
+    fn fmt_kind(
+        &mut self,
+        fmt: Id,
+        fixed: Option<u32>,
+        kinds: &[super::format_tables::Kind],
+    ) -> Id {
+        let codes = super::format_tables::FORMATS
+            .iter()
+            .filter(|e| kinds.contains(&e.2))
+            .map(|e| e.0);
+        if let Some(f) = fixed {
+            let hit = codes.clone().any(|c| c == f);
+            return self.bk(hit);
+        }
+        let mut acc = self.bk(false);
+        for c in codes {
+            let k = self.u(c);
+            let e = self.bop(Op::IEqual, &[fmt, k]);
+            acc = self.bop(Op::LogicalOr, &[acc, e]);
+        }
+        acc
+    }
 }
 
 // Emitter scratch registers past every operand code: the loaded window of a typed access

@@ -495,7 +495,7 @@ impl Lower<'_> {
 
     /// f16 of a decoded f32 for a d16 result: nearest even, except the two UNORM/SNORM quotients the hardware
     /// rounds once (1 ulp lower), and 32-bit float formats toward zero (measured on gfx1031 and gfx1036)
-    fn d16_norm_f16(&mut self, bits: Id, is_norm: Id, is_f32: Id) -> Id {
+    pub(super) fn d16_norm_f16(&mut self, bits: Id, is_norm: Id, is_f32: Id) -> Id {
         let f = self.tof(bits);
         let rne = self.f16_bits(f, false);
         let rtz = self.mem_f16(f);
@@ -611,6 +611,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
     let r = match name {
         "image_load" | "image_load_mip" => load(l, inst, name == "image_load_mip", guard),
         "image_store" => store(l, inst, guard),
+        "image_get_resinfo" => resinfo(l, inst, guard),
         _ if name.starts_with("image_atomic_") => {
             atomic(l, inst, &name["image_atomic_".len()..], guard)
         }
@@ -620,6 +621,72 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
         _ => return None,
     };
     Some(r)
+}
+
+// [width, height, depth, levels] of the mip in the address VGPR, as gfx1036 returns them: past the view's last level
+// the sizes are 0 (and not queried, which SPIR-V leaves undefined), a 2D image's depth is 0, and a 2D array's is its
+// layer count minified like a 3D depth by BASE_LEVEL (T# word 3 [15:12]) + level
+fn resinfo(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
+    let img = decode(inst).map_err(|_| ())?;
+    let array = match (img.view, img.cube) {
+        (View::D2, _) => false,
+        (View::D2Array, false) => true,
+        _ => return Err(()),
+    };
+    if img.a16 || img.d16 {
+        return Err(());
+    }
+    let level = l.get(*img.addr.first().ok_or(())?);
+    let index = l.desc_index(&img.rsrc, 8)?;
+    l.need(Capability::ImageQuery);
+    let im = l.load_image(Binding::Sampled(img.view, 0), index);
+    let sint = l.sint();
+    let levels = l.op(Op::ImageQueryLevels, sint, &[im]);
+    let levels = l.op(Op::Bitcast, l.t.uint, &[levels]);
+    let ok = l.bop(Op::ULessThan, &[level, levels]);
+    let z = l.u(0);
+    let safe = l.select_u(ok, level, z);
+    let safe = l.op(Op::Bitcast, sint, &[safe]);
+    let n = if array { 3 } else { 2 };
+    let vt = l.m.vector(sint, n);
+    let size = l.op(Op::ImageQuerySizeLod, vt, &[im, safe]);
+    let mut vals = Vec::new();
+    for axis in 0..n {
+        let e = l.m.value(Op::CompositeExtract, sint, &[size, axis]);
+        vals.push(l.op(Op::Bitcast, l.t.uint, &[e]));
+    }
+    if array {
+        let w3 = l.word(&img.rsrc, 3)?;
+        let (k12, k4) = (l.u(12), l.u(4));
+        let base = l.uop(Op::BitFieldUExtract, &[w3, k12, k4]);
+        let shift = l.uop(Op::IAdd, &[base, level]);
+        let mini = l.uop(Op::ShiftRightLogical, &[vals[2], shift]);
+        let one = l.u(1);
+        vals[2] = l.ext(l.t.uint, crate::spirv::enums::Glsl::UMax, &[mini, one]);
+    } else {
+        vals.push(z);
+    }
+    for v in vals.iter_mut() {
+        *v = l.select_u(ok, *v, z);
+    }
+    vals.push(levels);
+    let mut reg = img.data;
+    for (c, &v) in vals.iter().enumerate() {
+        if img.dmask >> c & 1 != 0 {
+            let r = Reg::V(reg);
+            let v = match guard {
+                Some(g) => {
+                    let b = l.guard_on(g);
+                    let old = l.get(r);
+                    l.select_u(b, v, old)
+                }
+                None => v,
+            };
+            l.set(r, v);
+            reg += 1;
+        }
+    }
+    Ok(())
 }
 
 // The address words, or under a16 their 16-bit halves, low first: integer coordinates (and a mip level)
