@@ -29,6 +29,7 @@ operation, as in SPIR-V); float is a Python float rounded to binary32 (one made 
 32-bit pattern, so a signalling NaN comes back out unchanged). Binary64 supports the word-pair bitcasts,
 round-to-integral operations and their result modifiers. Vectors are tuples; arrays are lists; bool is bool.
 """
+import os
 import math
 import re
 import struct
@@ -367,8 +368,31 @@ def run_fragment(text, inputs=None, push_constants=None, memory=None):
         req = next(gen)
     except StopIteration as done:
         return done.value
-    gen.close()
-    raise UnsupportedConstruct(f"{req[0]} in a single invocation (use run_workgroup)")
+    if os.environ.get("BOOTYTRAP_TRANSLATOR") != "rust":
+        gen.close()
+        raise UnsupportedConstruct(f"{req[0]} in a single invocation (use run_workgroup)")
+    # The Rust translator reads every scalar register through a subgroup operation (BroadcastFirst) and guards
+    # through ballots: one invocation runs as lane 0, the only running lane of its subgroup.
+    while True:
+        try:
+            req = gen.send(_one_lane(req))
+        except StopIteration as done:
+            return done.value
+
+
+def _one_lane(req):
+    kind, _, value, ident = req
+    if kind == "OpGroupNonUniformBallot":
+        return (int(bool(value)), 0, 0, 0)
+    if kind in ("OpGroupNonUniformAny", "OpGroupNonUniformAll"):
+        return bool(value)
+    if kind in ("OpGroupNonUniformBitwiseOr", "OpGroupNonUniformBroadcastFirst"):
+        return value
+    if kind in ("OpGroupNonUniformShuffle", "OpGroupNonUniformBroadcast"):
+        return value if ident == 0 else UNDEF
+    if kind == "OpControlBarrier":
+        return None
+    raise UnsupportedConstruct(kind)
 
 
 class UndefinedResult(Exception):
@@ -471,7 +495,7 @@ def run_workgroup(text, invocations, subgroup_size, inputs_for=None, push_consta
                 results.append(None)           # everyone is here: the "same point" check above is the barrier
             elif kind == "OpGroupNonUniformBroadcastFirst":
                 results.append(group[min(group)][2] if group else UNDEF)   # the lowest running lane's value
-            elif kind == "OpGroupNonUniformShuffle":
+            elif kind in ("OpGroupNonUniformShuffle", "OpGroupNonUniformBroadcast"):
                 if not 0 <= ident < subgroup_size:
                     if out_of_range == "raise":
                         raise UndefinedResult(f"invocation {i}: shuffle from lane {ident} of a "
@@ -1014,9 +1038,9 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
             if types.t[a[0]][0] != "int" or val(a[1]) != 3:
                 raise UnsupportedConstruct("OpGroupNonUniformBroadcastFirst other than a Subgroup-scope integer")
             values[res] = yield (op, pc - 1, val(a[2]), None)
-        elif op == "OpGroupNonUniformShuffle":
+        elif op in ("OpGroupNonUniformShuffle", "OpGroupNonUniformBroadcast"):
             if types.t[a[0]][0] != "int" or val(a[1]) != 3:
-                raise UnsupportedConstruct("OpGroupNonUniformShuffle other than a Subgroup-scope integer")
+                raise UnsupportedConstruct(f"{op} other than a Subgroup-scope integer")
             values[res] = yield (op, pc - 1, val(a[2]), val(a[3]))
         elif op == "OpGroupNonUniformBallot":
             # OpGroupNonUniformBallot <uvec4 type> <scope> <bool predicate>

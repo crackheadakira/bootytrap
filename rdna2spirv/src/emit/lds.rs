@@ -239,6 +239,41 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             Ok(())
         }
         // vD = vData from lane ((vAddr + offset) / 4) mod 32 of its own half wave; a lane that is off gives 0
+        "ds_swizzle_b32" => {
+            // offset 0x0000-0x7fff: lane ((lane & and) | or) ^ xor within 32; 0x8000-0xbfff: quad permute
+            let d = dst_reg.ok_or(())?;
+            let lane = l.lane_index();
+            let src = match off16 {
+                0..=0x7fff => {
+                    let and = l.u(off16 & 0x1f | 0xffff_ffe0);
+                    let t = l.uop(Op::BitwiseAnd, &[lane, and]);
+                    let or = l.u(off16 >> 5 & 0x1f);
+                    let t = l.uop(Op::BitwiseOr, &[t, or]);
+                    let xor = l.u(off16 >> 10 & 0x1f);
+                    l.uop(Op::BitwiseXor, &[t, xor])
+                }
+                0x8000..=0xbfff => {
+                    let k3 = l.u(3);
+                    let sel = l.uop(Op::BitwiseAnd, &[lane, k3]);
+                    let kq = l.u(!3);
+                    let base = l.uop(Op::BitwiseAnd, &[lane, kq]);
+                    let mut pick = l.u(off16 & 3);
+                    for i in 1..4u32 {
+                        let ki = l.u(i);
+                        let e = l.bop(Op::IEqual, &[sel, ki]);
+                        let p = l.u(off16 >> (2 * i) & 3);
+                        pick = l.select_u(e, p, pick);
+                    }
+                    l.uop(Op::BitwiseOr, &[base, pick])
+                }
+                _ => return Err(()),
+            };
+            let (val, ok) = l.cross_read_guard(address, src, false, guard);
+            let z = l.u(0);
+            let r = l.select_u(ok, val, z);
+            l.put_vgpr(d, guard, r);
+            Ok(())
+        }
         "ds_bpermute_b32" => {
             let d = dst_reg.ok_or(())?;
             let data = l.get(Reg::V(data_reg(0)?));

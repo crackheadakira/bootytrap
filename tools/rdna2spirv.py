@@ -16601,7 +16601,55 @@ def fspx_wave_size(path, name):
     return None if not isinstance(wave32, bool) else (32 if wave32 else 64)
 
 
+def rust_translate(path):
+    """BOOTYTRAP_TRANSLATOR=rust: the Rust translator (rdna2spirv/src/bin/rdna2spirv2.rs, RDNA2SPIRV2 or its release
+    build) translates the listing instead, and translate() returns its module as spirv-dis text. A listing without
+    encodings (hand-written tests) is assembled by llvm-mc first, as wave64 when it only assembles so; the sidecars
+    the listing has (<root>/<name>.dxbc, fssm/, fspx/) go along. A program it refuses raises Unsupported."""
+    import shutil
+    import mc_command
+    name = os.path.splitext(os.path.basename(path))[0]
+    root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    with tempfile.TemporaryDirectory() as tmp:
+        os.mkdir(os.path.join(tmp, "disasm"))
+        for side in (name + ".dxbc", os.path.join("fssm", name + ".fssm"), os.path.join("fspx", name + ".code"),
+                     os.path.join("fspx", name + ".json"), os.path.join("fspx", name + ".state")):
+            if os.path.isfile(os.path.join(root, side)):
+                os.makedirs(os.path.dirname(os.path.join(tmp, side)), exist_ok=True)
+                shutil.copyfile(os.path.join(root, side), os.path.join(tmp, side))
+        if "; encoding:" not in text:
+            header = next((ln for ln in text.splitlines() if ln.strip().startswith(";")), "; " + name)
+            code = None
+            for mattr in ([], ["-mattr=+wavefrontsize64"]):
+                r = mc_command.run(mc_command.mc_command() + ["-triple=amdgcn--amdpal", "-mcpu=gfx1013", "-show-encoding"]
+                                   + mattr, input=text, capture_output=True, text=True)
+                if r.returncode == 0 and "error:" not in r.stderr:
+                    code = "".join(ln for ln in r.stdout.splitlines(keepends=True) if not ln.lstrip().startswith("."))
+                    break
+            if code is None:
+                raise Unsupported("rust: llvm-mc could not assemble the listing")
+            text = header + "\n" + code
+        with open(os.path.join(tmp, "disasm", name + ".s"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        exe = os.environ.get("RDNA2SPIRV2") or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rdna2spirv", "target", "release", "rdna2spirv2")
+        out = os.path.join(tmp, "rust")
+        run = subprocess.run([exe, os.path.join(tmp, "disasm"), "--emit", out, "--why"], capture_output=True, text=True)
+        spv = os.path.join(out, name + ".spv")
+        if not os.path.isfile(spv):
+            why = [ln for ln in run.stdout.splitlines() if ln.startswith(name + ":")] or run.stdout.splitlines()[-1:]
+            raise Unsupported("rust: " + (why[0] if why else "no module"))
+        text = subprocess.run(["spirv-dis", "--no-header", spv], capture_output=True, text=True, check=True).stdout
+        # the interpreters know the GLSL.std.450 import by the name this translator gives it
+        m = re.search(r'^\s*(%\w+) = OpExtInstImport "GLSL.std.450"', text, re.M)
+        return re.sub(re.escape(m.group(1)) + r"\b", "%glsl", text) if m else text
+
+
 def translate(path):
+    if os.environ.get("BOOTYTRAP_TRANSLATOR") == "rust":
+        return rust_translate(path)
     info = parse_file(path)
     stage = stage_of(info["name"], path)
     if stage not in ("vs", "ps", "cs", "ms", "gs"):
