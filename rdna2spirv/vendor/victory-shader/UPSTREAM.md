@@ -31,3 +31,5 @@ Kept as close to upstream as we can, so later upstream revisions can be merged i
   `VOP3PInstructions.td`).
 - `src/ir.rs` (2026-11-27): `s_atc_probe` and `s_atc_probe_buffer` (address-translation prefetches) build as no-ops
   instead of being refused.
+- `src/ir.rs` (2026-11-27): `s_movrels_b32/b64` build: they read M0 and s0..s107 (the emitter selects SGPR[S0 + M0]);
+  the unsupported-op test uses `s_movreld_b32` instead.

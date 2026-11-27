@@ -900,6 +900,33 @@ fn sop32(
             let r = l.uop(Op::BitwiseOr, &[lo, hi]);
             out(l, r)
         }
+        // D = SGPR[S0 + M0] (the b64 form the pair there); s0..s107 as written, the index wrapping to 128 slots,
+        // the rest read as 0; SCC unchanged
+        "s_movrels_b32" | "s_movrels_b64" => {
+            let Some(Operand::Scalar { code: base, .. }) = src.first().copied() else {
+                return Err(());
+            };
+            let n = if name.ends_with("_b64") { 2 } else { 1 };
+            let m0 = l.get(Reg::S(124));
+            let regs: Vec<Id> = (0..108).map(|c| l.get(Reg::S(c))).collect();
+            for k in 0..n {
+                let kb = l.u(u32::from(base) + k);
+                let i = l.uop(Op::IAdd, &[kb, m0]);
+                let k127 = l.u(127);
+                let i = l.uop(Op::BitwiseAnd, &[i, k127]);
+                let mut r = l.u(0);
+                for (c, &x) in regs.iter().enumerate() {
+                    let kc = l.u(c as u32);
+                    let hit = l.bop(Op::IEqual, &[i, kc]);
+                    r = l.select_u(hit, x, r);
+                }
+                let Some(Operand::Scalar { code, .. }) = dst else {
+                    return Err(());
+                };
+                l.write_s(code + k as u8, r)?;
+            }
+            Ok(())
+        }
         // bit S1 & 63 of the pair S0
         "s_bitcmp0_b64" | "s_bitcmp1_b64" => {
             let o = *src.first().ok_or(())?;
