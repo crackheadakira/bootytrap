@@ -202,7 +202,7 @@ def rust_translate(work, names):
     index = json.loads(index_path.read_text(encoding="utf-8"))
     replaced, refused = [], []
     for n in names:
-        if not n.startswith(("cs_", "ps_", "vs_", "gs_")):
+        if not n.startswith(("cs_", "ps_", "vs_", "gs_", "ms_")):
             continue
         module = rust / (n + ".spv")
         val = module.is_file() and subprocess.run(

@@ -20,6 +20,7 @@ macro_rules! spirv_enum {
 
 spirv_enum! {
     Op: u16, "Op" {
+        SetMeshOutputsEXT = 5295,
         ConstantNull = 46,
         CompositeInsert = 82,
         EmitVertex = 218,
@@ -232,6 +233,7 @@ spirv_enum! {
 
 spirv_enum! {
     Capability: u32, "Capability" {
+        MeshShadingEXT = 5283,
         Geometry = 2,
         ClipDistance = 32,
         CullDistance = 33,
@@ -285,6 +287,7 @@ spirv_enum! {
 
 spirv_enum! {
     ExecutionModel: u32, "ExecutionModel" {
+        MeshEXT = 5365,
         Geometry = 3,
         Vertex = 0,
         Fragment = 4,
@@ -294,6 +297,8 @@ spirv_enum! {
 
 spirv_enum! {
     ExecutionMode: u32, "ExecutionMode" {
+        OutputPrimitivesEXT = 5270,
+        OutputTrianglesEXT = 5298,
         Invocations = 0,
         Triangles = 22,
         OutputVertices = 26,
@@ -324,6 +329,7 @@ spirv_enum! {
 
 spirv_enum! {
     Decoration: u32, "Decoration" {
+        PerPrimitiveEXT = 5271,
         Location = 30,
         Flat = 14,
         PerVertexKHR = 5285,
@@ -341,6 +347,10 @@ spirv_enum! {
 
 spirv_enum! {
     BuiltIn: u32, "BuiltIn" {
+        NumWorkgroups = 24,
+        LocalInvocationIndex = 29,
+        PrimitiveTriangleIndicesEXT = 5296,
+        CullPrimitiveEXT = 5299,
         Position = 0,
         ClipDistance = 3,
         CullDistance = 4,

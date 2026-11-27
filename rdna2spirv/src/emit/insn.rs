@@ -73,6 +73,8 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         Fields::Vintrp { .. } if l.frag.is_some() => l.interp(inst, name, guard),
         Fields::Exp { .. } if l.frag.is_some() => l.export(inst, guard),
         Fields::Exp { .. } if l.vert.is_some() => l.vs_export(inst, guard),
+        Fields::Exp { .. } if l.mesh.is_some() => l.ms_export(inst, guard),
+        Fields::Sopp { imm } if name == "s_sendmsg" && l.mesh.is_some() => l.ms_sendmsg(*imm),
         Fields::Sopp { imm } if name == "s_sendmsg" && l.geo.is_some() => l.gs_sendmsg(*imm),
         // The end of a POPS section: the interlock ends at the shader's end, a longer section in the same order
         Fields::Sopp { imm }

@@ -1504,7 +1504,7 @@ def run_suite(a, work: str) -> int:
                 ok, detail = check_grad(raw, 0.0, 0.0)
                 results.append((name, ok, detail))
         elif name == "ms_v5_workgroup":
-            rc, msg = run_cmd(["spirv-val", "--target-env", "vulkan1.2", spv])
+            rc, msg = run_cmd(["spirv-val", "--target-env", "vulkan1.3", spv])
             if rc:
                 results.append((name, False, msg))
                 continue
