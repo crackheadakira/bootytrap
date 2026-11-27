@@ -336,7 +336,7 @@ fn sop(
         "s_setpc" => Ok(()),
         "s_getpc" => {
             // The address of the next instruction: code base + its offset in the blob
-            let next = (inst.machine.offset + 4 * inst.machine.words.len()) as u32;
+            let next = l.code_start + (inst.machine.offset + 4 * inst.machine.words.len()) as u32;
             let (lo, hi) = l.code_base();
             let k = l.u(next);
             let st = l.m.struct_type_cached2(l.t.uint);

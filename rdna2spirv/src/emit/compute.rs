@@ -141,6 +141,7 @@ pub struct Lower<'a> {
     /// Function-scope variables beyond the registers, with their initial value
     pub(super) fn_vars: Vec<(Id, Id, Option<Id>)>,
     pub(super) uses_code_base: bool,
+    pub(super) code_start: u32,
 }
 
 pub fn compute_module(
@@ -360,6 +361,7 @@ pub fn compute_module(
         mesh: src.ms.clone().map(|ms| super::mesh::Mesh::new(ms, p)),
         fn_vars: Vec::new(),
         uses_code_base: false,
+        code_start: src.code_start,
         bit_src: HashMap::new(),
         emu: None,
         clocks: BTreeSet::new(),
