@@ -133,6 +133,16 @@ def spirv_float(text, width=32):
     return float.fromhex(t)
 
 
+def fma_f64(x, y, z):
+    """x * y + z rounded once to binary64 (math.fma), with IEEE results where math.fma raises."""
+    try:
+        return math.fma(x, y, z)
+    except ValueError:      # an invalid operation (inf * 0, inf - inf): a NaN
+        return math.nan
+    except OverflowError:   # finite operands, a result past the binary64 range
+        return math.copysign(math.inf, x * y if math.isfinite(x * y) and abs(x * y) > abs(z) else z)
+
+
 def f32(x):
     """Round a Python float to binary32 (overflow to infinity)."""
     try:
@@ -1135,12 +1145,19 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
             values[res] = x or y
         elif op == "OpLogicalNot":
             values[res] = not val(a[1])
+        elif op in ("OpLogicalEqual", "OpLogicalNotEqual"):
+            x, y = val(a[1]), val(a[2])
+            if not (isinstance(x, bool) and isinstance(y, bool)):
+                raise UnsupportedConstruct(f"{op} on non-bool")
+            values[res] = (x == y) == (op == "OpLogicalEqual")
         elif op in ("OpFAdd", "OpFSub", "OpFMul", "OpFDiv"):
             x, y = val(a[1]), val(a[2])
             if types.t[a[0]] == ("float", 64):
-                if op != "OpFMul":
-                    raise UnsupportedConstruct(f"{op} on binary64")
-                values[res] = x * y
+                # Python floats are binary64: one IEEE rounding each, overflow to inf, inf - inf a NaN
+                if op == "OpFDiv" and y == 0.0:
+                    raise UnsupportedConstruct("OpFDiv by zero (undefined in SPIR-V)")
+                values[res] = {"OpFAdd": lambda: x + y, "OpFSub": lambda: x - y, "OpFMul": lambda: x * y,
+                               "OpFDiv": lambda: x / y}[op]()
                 continue
 
             def _fdiv(p, q):
@@ -1242,6 +1259,8 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
                 values[res] = (half_to_float(args[0]), half_to_float(args[0] >> 16))
             elif name == "PackHalf2x16":
                 values[res] = float_to_half(args[0][0]) | (float_to_half(args[0][1]) << 16)
+            elif name == "Fma" and types.t[a[0]] == ("float", 64):
+                values[res] = fma_f64(*args)
             elif name == "Fma":
                 # Exact product and sum, one rounding to binary32 (fma_f32).
                 x, y, z = args
