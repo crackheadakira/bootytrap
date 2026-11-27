@@ -296,16 +296,18 @@ impl Lower<'_> {
         Ok(())
     }
 
-    /// s_sendmsg GS_ALLOC_REQ: m0 = vertices | primitives << 12, the same in every lane; invocation 0 stores it
+    /// s_sendmsg GS_ALLOC_REQ: m0 = vertices | primitives << 12, the same in every lane; one invocation of the wave
+    /// that sends it stores it. Not invocation 0: a program can send from its last wave only (ms_wave_info_s3), and
+    /// the counts were then never stored (the Python's rule, SHADER-766, left them uninitialized there)
     pub(super) fn ms_sendmsg(&mut self, imm: u16) -> R {
         if imm & 15 != MSG_GS_ALLOC_REQ {
             return Err(());
         }
         let m0 = self.get(Reg::S(M0));
-        let li = self.mesh().local_index;
-        let lidx = self.m.value(Op::Load, self.t.uint, &[li]);
-        let z = self.u(0);
-        let lead = self.bop(Op::IEqual, &[lidx, z]);
+        let scope = self.u(Scope::Subgroup.word());
+        let lead = self
+            .m
+            .value(Op::GroupNonUniformElect, self.t.bool, &[scope]);
         let counts = self.mesh().counts;
         let merge = self.begin_if(lead);
         self.m.emit(Op::Store, &[counts, m0]);
