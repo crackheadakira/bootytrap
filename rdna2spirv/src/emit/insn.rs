@@ -1210,6 +1210,12 @@ impl Lower<'_> {
         Ok(self.uop(ext, &[x, o, w]))
     }
 
+    // A source's bits with VOP3 abs and neg applied to the sign bit
+    pub(super) fn src_bits(&mut self, v: &Valu, k: usize) -> R<Id> {
+        let f = self.src_f(v, k)?;
+        Ok(self.tou(f))
+    }
+
     // A float source with its VOP3 abs and neg modifiers, which only clear or flip the sign bit: FAbs and FNegate
     // may quiet a signaling NaN, and a move (v_cndmask) keeps it
     pub(super) fn src_f(&mut self, v: &Valu, k: usize) -> R<Id> {
@@ -1608,6 +1614,9 @@ fn movrel(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>)
 fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -> R {
     let name = base_name(name);
     let w = V { v, guard };
+    if let Some(r) = super::valu_rare::lower(l, inst, name, &w) {
+        return r;
+    }
     if let Some(r) = super::valu16::lower(l, inst, name, &w) {
         return r;
     }
@@ -2465,6 +2474,10 @@ fn vcmp(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> R {
         "u32" | "i32" => {
             let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
             int_compare(l, rel, ty == "i32", a, b)?
+        }
+        "f64" => {
+            let (a, b) = (l.src_f64(v, 0)?, l.src_f64(v, 1)?);
+            float_compare(l, rel, a, b)?
         }
         "u64" | "i64" => {
             let mut x = [0; 2];

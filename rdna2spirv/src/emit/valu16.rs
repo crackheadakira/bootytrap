@@ -901,7 +901,7 @@ impl Lower<'_> {
         Ok(self.uop(Op::BitwiseAnd, &[x, m]))
     }
 
-    fn half_int(&mut self, w: &V, k: usize, signed: bool) -> R<Id> {
+    pub(super) fn half_int(&mut self, w: &V, k: usize, signed: bool) -> R<Id> {
         let h = self.half_src(w, k, false)?;
         if !signed {
             return Ok(h);
@@ -1155,7 +1155,7 @@ impl Lower<'_> {
         self.select_u(top, special, r)
     }
 
-    fn compare_result(&mut self, inst: &Inst, w: &V, name: &str, bit: Id) -> R {
+    pub(super) fn compare_result(&mut self, inst: &Inst, w: &V, name: &str, bit: Id) -> R {
         let dst = if name.starts_with("v_cmpx") {
             Some(Operand::Scalar {
                 code: victory_shader::ir::EXEC,
@@ -1248,7 +1248,7 @@ impl Lower<'_> {
 
     /// fma of f16 values (widened) as the round-to-odd f32, which narrows to f16 exactly in any direction
     /// (tools/rdna2spirv.py fma_f16_odd): the product is exact in f32, TwoSum gives the sum's error
-    fn fma_f16_odd(&mut self, x: Id, y: Id, z: Id) -> Id {
+    pub(super) fn fma_f16_odd(&mut self, x: Id, y: Id, z: Id) -> Id {
         let pr = self.fop(Op::FMul, &[x, y]);
         let s = self.fop(Op::FAdd, &[pr, z]);
         let bb = self.fop(Op::FSub, &[s, pr]);

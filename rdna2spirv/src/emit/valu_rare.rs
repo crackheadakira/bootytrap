@@ -1,0 +1,689 @@
+use victory_shader::ir::Inst;
+
+use super::compute::Lower;
+use super::insn::{V, join64, split64};
+use crate::spirv::builder::Id;
+use crate::spirv::enums::{Glsl, Op};
+
+type R<T = ()> = Result<T, ()>;
+
+// Instructions no game program here uses, ported from tools/rdna2spirv.py with its hardware measurements so the
+// semantic suite keeps testing them
+pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
+    let v = w.v;
+    let r = match name {
+        // 32-bit add/sub without carry; clamp saturates the signed result, toward x's sign
+        "v_add_nc_i32" | "v_sub_nc_i32" => (|| {
+            let (x, y) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let sub = name == "v_sub_nc_i32";
+            let wr = l.uop(if sub { Op::ISub } else { Op::IAdd }, &[x, y]);
+            let r = if v.clamp {
+                let t1 = if sub {
+                    l.uop(Op::BitwiseXor, &[x, y])
+                } else {
+                    l.uop(Op::BitwiseXor, &[y, wr])
+                };
+                let t2 = l.uop(Op::BitwiseXor, &[x, wr]);
+                let ovm = l.uop(Op::BitwiseAnd, &[t1, t2]);
+                let k31 = l.u(31);
+                let ovb = l.uop(Op::ShiftRightLogical, &[ovm, k31]);
+                let ov = l.ne0(ovb);
+                let xb = l.uop(Op::ShiftRightLogical, &[x, k31]);
+                let neg = l.ne0(xb);
+                let (lo, hi) = (l.u(0x8000_0000), l.u(0x7FFF_FFFF));
+                let lim = l.select_u(neg, lo, hi);
+                l.select_u(ov, lim, wr)
+            } else {
+                wr
+            };
+            l.write_v(w, 0, r)
+        })(),
+        // The unsigned forms' clamp saturates to [0, 0xFFFFFFFF] on the carry or borrow
+        "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" if v.clamp => (|| {
+            let (mut x, mut y) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            if name == "v_subrev_nc_u32" {
+                (x, y) = (y, x);
+            }
+            let sub = name != "v_add_nc_u32";
+            let pair = l.m.struct_type_cached2(l.t.uint);
+            let s = l.op(
+                if sub { Op::ISubBorrow } else { Op::IAddCarry },
+                pair,
+                &[x, y],
+            );
+            let wr = l.m.value(Op::CompositeExtract, l.t.uint, &[s, 0]);
+            let c = l.m.value(Op::CompositeExtract, l.t.uint, &[s, 1]);
+            let cb = l.ne0(c);
+            let sat = l.u(if sub { 0 } else { u32::MAX });
+            let r = l.select_u(cb, sat, wr);
+            l.write_v(w, 0, r)
+        })(),
+        // D.16 = S0 * S1 + S2 on the halves op_sel picks, in 32 bits, clamp saturating the whole result; the other
+        // half of D kept
+        "v_mad_u16" | "v_mad_i16" => (|| {
+            let signed = name == "v_mad_i16";
+            let (x, y, z) = (
+                l.half_int(w, 0, signed)?,
+                l.half_int(w, 1, signed)?,
+                l.half_int(w, 2, signed)?,
+            );
+            let p = l.uop(Op::IMul, &[x, y]);
+            let mut t = l.uop(Op::IAdd, &[p, z]);
+            if v.clamp {
+                t = if signed {
+                    let sint = l.sint();
+                    let ti = l.op(Op::Bitcast, sint, &[t]);
+                    let (lo, hi) = (l.u(0xFFFF_8000), l.u(0x7FFF));
+                    let (lo, hi) = (
+                        l.op(Op::Bitcast, sint, &[lo]),
+                        l.op(Op::Bitcast, sint, &[hi]),
+                    );
+                    let a = l.ext(sint, Glsl::SMax, &[ti, lo]);
+                    let b = l.ext(sint, Glsl::SMin, &[a, hi]);
+                    l.op(Op::Bitcast, l.t.uint, &[b])
+                } else {
+                    let m = l.u(0xFFFF);
+                    l.ext(l.t.uint, Glsl::UMin, &[t, m])
+                };
+            }
+            let m = l.u(0xFFFF);
+            let lo = l.uop(Op::BitwiseAnd, &[t, m]);
+            l.write_half(w, lo)
+        })(),
+        "v_min3_i16" | "v_min3_u16" | "v_max3_i16" | "v_max3_u16" | "v_med3_i16" | "v_med3_u16" => {
+            (|| {
+                let signed = name.ends_with("_i16");
+                let vals = [
+                    l.half_int(w, 0, signed)?,
+                    l.half_int(w, 1, signed)?,
+                    l.half_int(w, 2, signed)?,
+                ];
+                let ty = if signed { l.sint() } else { l.t.uint };
+                let [x, y, z] = vals.map(|u| {
+                    if signed {
+                        l.op(Op::Bitcast, ty, &[u])
+                    } else {
+                        u
+                    }
+                });
+                let (min, max) = if signed {
+                    (Glsl::SMin, Glsl::SMax)
+                } else {
+                    (Glsl::UMin, Glsl::UMax)
+                };
+                let m = if name.contains("med3") {
+                    let lo = l.ext(ty, min, &[x, y]);
+                    let hi = l.ext(ty, max, &[x, y]);
+                    let a = l.ext(ty, max, &[z, lo]);
+                    l.ext(ty, min, &[a, hi])
+                } else {
+                    let f = if name.contains("min3") { min } else { max };
+                    let a = l.ext(ty, f, &[x, y]);
+                    l.ext(ty, f, &[a, z])
+                };
+                let u = if signed {
+                    l.op(Op::Bitcast, l.t.uint, &[m])
+                } else {
+                    m
+                };
+                let k = l.u(0xFFFF);
+                let lo = l.uop(Op::BitwiseAnd, &[u, k]);
+                l.write_half(w, lo)
+            })()
+        }
+        // In print order a * b + c (fmamk: S0 * K + S1, fmaak: S0 * S1 + K), rounded once to f16, the high half kept
+        "v_fmamk_f16" | "v_fmaak_f16" => (|| {
+            let (a, b, c) = (l.half_f(w, 0)?, l.half_f(w, 1)?, l.half_f(w, 2)?);
+            let r = l.fma_f16_odd(a, b, c);
+            let h = l.f16_res(r);
+            l.write_half(w, h)
+        })(),
+        "v_frexp_mant_f16" | "v_frexp_exp_i16_f16" | "v_ldexp_f16" => frexp_ldexp_f16(l, name, w),
+        "v_cvt_norm_i16_f16" | "v_cvt_norm_u16_f16" => (|| {
+            let snorm = name == "v_cvt_norm_i16_f16";
+            let x = l.half_f(w, 0)?;
+            let nan = l.bop(Op::IsNan, &[x]);
+            let z = l.fk(0.0);
+            let xs = l.op(Op::Select, l.t.float, &[nan, z, x]);
+            let (lo_b, one) = (l.fk(if snorm { -1.0 } else { 0.0 }), l.fk(1.0));
+            let cl = l.ext(l.t.float, Glsl::FClamp, &[xs, lo_b, one]);
+            let r = norm16(l, cl, snorm);
+            let k = l.u(0xFFFF);
+            let lo = l.uop(Op::BitwiseAnd, &[r, k]);
+            l.write_half(w, lo)
+        })(),
+        "v_cvt_pknorm_i16_f16" | "v_cvt_pknorm_u16_f16" => (|| {
+            let snorm = name == "v_cvt_pknorm_i16_f16";
+            let mut halves = [0; 2];
+            for (k, h) in halves.iter_mut().enumerate() {
+                let x = l.half_f(w, k)?;
+                let nan = l.bop(Op::IsNan, &[x]);
+                let z = l.fk(0.0);
+                let xs = l.op(Op::Select, l.t.float, &[nan, z, x]);
+                let (lo_b, one) = (l.fk(if snorm { -1.0 } else { 0.0 }), l.fk(1.0));
+                let cl = l.ext(l.t.float, Glsl::FClamp, &[xs, lo_b, one]);
+                let r = norm16(l, cl, snorm);
+                let m = l.u(0xFFFF);
+                *h = l.uop(Op::BitwiseAnd, &[r, m]);
+            }
+            let k16 = l.u(16);
+            let hi = l.uop(Op::ShiftLeftLogical, &[halves[1], k16]);
+            let r = l.uop(Op::BitwiseOr, &[halves[0], hi]);
+            l.write_v(w, 0, r)
+        })(),
+        // Bit-exact on the word: biased exponent 126 kept with sign and fraction; zero and denormals +-0, inf and NaN
+        // unchanged
+        "v_frexp_mant_f32" => (|| {
+            let x = l.src_u(v, 0)?;
+            let (k23, k8) = (l.u(23), l.u(8));
+            let e = l.uop(Op::BitFieldUExtract, &[x, k23, k8]);
+            let one = l.u(1);
+            let em1 = l.uop(Op::ISub, &[e, one]);
+            let k254 = l.u(254);
+            let isnorm = l.bop(Op::ULessThan, &[em1, k254]);
+            let z = l.u(0);
+            let isden = l.bop(Op::IEqual, &[e, z]);
+            let ks = l.u(0x8000_0000);
+            let sgn = l.uop(Op::BitwiseAnd, &[x, ks]);
+            let other = l.select_u(isden, sgn, x);
+            let km = l.u(0x807F_FFFF);
+            let keep = l.uop(Op::BitwiseAnd, &[x, km]);
+            let ke = l.u(0x3F00_0000);
+            let m = l.uop(Op::BitwiseOr, &[keep, ke]);
+            let r = l.select_u(isnorm, m, other);
+            let f = l.tof(r);
+            let r = l.out_f(v, f);
+            l.write_v(w, 0, r)
+        })(),
+        "v_div_fixup_f32" => div_fixup_f32(l, w),
+        "v_div_fixup_f16" | "v_div_fixup_f64" => div_fixup(l, w, name == "v_div_fixup_f64"),
+        "v_cmp_class_f64" | "v_cmpx_class_f64" => (|| {
+            let (lo, hi) = f64_bits(l, w, 0)?;
+            let mask = l.src_u(v, 1)?;
+            let class = class64(l, lo, hi);
+            let t = l.uop(Op::ShiftRightLogical, &[mask, class]);
+            let one = l.u(1);
+            let t = l.uop(Op::BitwiseAnd, &[t, one]);
+            let bit = l.ne0(t);
+            l.compare_result(_inst, w, name, bit)
+        })(),
+        "v_rndne_f64" | "v_trunc_f64" | "v_floor_f64" | "v_ceil_f64" => (|| {
+            let f64t = l.m.float(64);
+            let x = l.src_f64(v, 0)?;
+            let g = match name {
+                "v_rndne_f64" => Glsl::RoundEven,
+                "v_trunc_f64" => Glsl::Trunc,
+                "v_floor_f64" => Glsl::Floor,
+                _ => Glsl::Ceil,
+            };
+            let r = l.ext(f64t, g, &[x]);
+            l.write_f64(w, r)
+        })(),
+        "v_cvt_f64_u32" | "v_cvt_f64_i32" => (|| {
+            let f64t = l.m.float(64);
+            let x = l.src_u(v, 0)?;
+            let r = if name == "v_cvt_f64_i32" {
+                let sint = l.sint();
+                let i = l.op(Op::Bitcast, sint, &[x]);
+                l.op(Op::ConvertSToF, f64t, &[i])
+            } else {
+                l.op(Op::ConvertUToF, f64t, &[x])
+            };
+            l.write_f64(w, r)
+        })(),
+        "v_frexp_mant_f64" | "v_frexp_exp_i32_f64" => frexp_f64(l, w, name == "v_frexp_mant_f64"),
+        // S0 * 2^S1, S1 clamped to [-2100, 2100] (past any f64's reach) in two exact power-of-two multiplies, each
+        // rounded to nearest even as the hardware's one is
+        "v_ldexp_f64" => (|| {
+            let f64t = l.m.float(64);
+            let x = l.src_f64(v, 0)?;
+            let n = l.src_u(v, 1)?;
+            let sint = l.sint();
+            let ni = l.op(Op::Bitcast, sint, &[n]);
+            let (lo, hi) = (l.u((-2100i32) as u32), l.u(2100));
+            let (lo, hi) = (
+                l.op(Op::Bitcast, sint, &[lo]),
+                l.op(Op::Bitcast, sint, &[hi]),
+            );
+            let nc = l.ext(sint, Glsl::SClamp, &[ni, lo, hi]);
+            let k2 = l.u(2);
+            let k2 = l.op(Op::Bitcast, sint, &[k2]);
+            let a = l.op(Op::SDiv, sint, &[nc, k2]);
+            let b = l.op(Op::ISub, sint, &[nc, a]);
+            let p = |l: &mut Lower, e: Id| {
+                // 2^e for |e| <= 1050 as the f64 bits (1023 + e) << 52, below the normal range a denormal
+                let ef = l.op(Op::ConvertSToF, f64t, &[e]);
+                let two = l.constant_f64(2.0);
+                l.ext(f64t, Glsl::Pow, &[two, ef])
+            };
+            let pa = p(l, a);
+            let pb = p(l, b);
+            let m1 = l.op(Op::FMul, f64t, &[x, pa]);
+            let r = l.op(Op::FMul, f64t, &[m1, pb]);
+            l.write_f64(w, r)
+        })(),
+        _ => return None,
+    };
+    Some(r)
+}
+
+// D = div_fixup(S0 quotient, S1 denominator, S2 numerator), measured on gfx1036 under the game's MODE (IEEE=0,
+// denorm32=0, DX10_CLAMP=1), tools/rdna2spirv.py: abs and neg act on the bits; S1/S2 subnormals count as zero; the
+// priority is NaN(S2), NaN(S1), 0/0 or inf/inf -> -qNaN, zero(S2) or inf(S1) -> +-0, zero(S1) or inf(S2) -> +-inf,
+// an exponent gap of 151 or more -> +-0, NaN(S0) -> +-inf, else S0 with the result's sign; omod then clamp (NaN to 0)
+fn div_fixup_f32(l: &mut Lower, w: &V) -> R {
+    let v = w.v;
+    let s: Vec<Id> = (0..3).map(|k| l.src_bits(v, k)).collect::<R<_>>()?;
+    let (s1, s2) = (s[1], s[2]);
+    let u = |l: &mut Lower, k: u32| l.u(k);
+    let ks = u(l, 0x8000_0000);
+    let sx = l.uop(Op::BitwiseXor, &[s1, s2]);
+    let sign_out = l.uop(Op::BitwiseAnd, &[sx, ks]);
+    let ka = u(l, 0x7FFF_FFFF);
+    let abs: Vec<Id> = s.iter().map(|&x| l.uop(Op::BitwiseAnd, &[x, ka])).collect();
+    let (inf, min) = (u(l, 0x7F80_0000), u(l, 0x0080_0000));
+    let nan: Vec<Id> = abs
+        .iter()
+        .map(|&a| l.bop(Op::UGreaterThan, &[a, inf]))
+        .collect();
+    let inf1 = l.bop(Op::IEqual, &[abs[1], inf]);
+    let inf2 = l.bop(Op::IEqual, &[abs[2], inf]);
+    let zero1 = l.bop(Op::ULessThan, &[abs[1], min]);
+    let zero2 = l.bop(Op::ULessThan, &[abs[2], min]);
+    let k23 = u(l, 23);
+    let e1 = l.uop(Op::ShiftRightLogical, &[abs[1], k23]);
+    let e2 = l.uop(Op::ShiftRightLogical, &[abs[2], k23]);
+    let ge = l.bop(Op::UGreaterThanEqual, &[e1, e2]);
+    let d = l.uop(Op::ISub, &[e1, e2]);
+    let k151 = u(l, 151);
+    let far = l.bop(Op::UGreaterThanEqual, &[d, k151]);
+    let uf = l.bop(Op::LogicalAnd, &[ge, far]);
+    let signed_inf = l.uop(Op::BitwiseOr, &[sign_out, inf]);
+    let signed_s0 = l.uop(Op::BitwiseOr, &[sign_out, abs[0]]);
+    let bz = l.bop(Op::LogicalAnd, &[zero1, zero2]);
+    let bi = l.bop(Op::LogicalAnd, &[inf1, inf2]);
+    let indet = l.bop(Op::LogicalOr, &[bz, bi]);
+    let to_zero = l.bop(Op::LogicalOr, &[zero2, inf1]);
+    let to_inf = l.bop(Op::LogicalOr, &[zero1, inf2]);
+    let mut r = l.select_u(nan[0], signed_inf, signed_s0);
+    r = l.select_u(uf, sign_out, r);
+    r = l.select_u(to_inf, signed_inf, r);
+    r = l.select_u(to_zero, sign_out, r);
+    let qn = u(l, 0xFFC0_0000);
+    r = l.select_u(indet, qn, r);
+    r = l.select_u(nan[1], s1, r);
+    r = l.select_u(nan[2], s2, r);
+    if v.omod != 0 || v.clamp {
+        let mut f = l.tof(r);
+        if v.omod != 0 {
+            let k = l.fk([1.0, 2.0, 4.0, 0.5][usize::from(v.omod & 3)]);
+            f = l.fop(Op::FMul, &[f, k]);
+        }
+        if v.clamp {
+            let isn = l.bop(Op::IsNan, &[f]);
+            let (z, o) = (l.fk(0.0), l.fk(1.0));
+            let safe = l.op(Op::Select, l.t.float, &[isn, z, f]);
+            f = l.ext(l.t.float, Glsl::FClamp, &[safe, z, o]);
+        }
+        r = l.tou(f);
+    }
+    l.write_v(w, 0, r)
+}
+
+// round_even(cl * scale) as the 16-bit integer bits; for |cl| >= 0.25 cl * (scale + 1) is an exact even integer, so
+// that minus RoundEven(cl) avoids the f32 double rounding near ties (tools/rdna2spirv.py v_cvt_norm)
+fn norm16(l: &mut Lower, cl: Id, snorm: bool) -> Id {
+    let (sc, sc1) = if snorm {
+        (32767.0, 32768.0)
+    } else {
+        (65535.0, 65536.0)
+    };
+    let ax = l.ext(l.t.float, Glsl::FAbs, &[cl]);
+    let q = l.fk(0.25);
+    let big = l.bop(Op::FOrdGreaterThanEqual, &[ax, q]);
+    let k1 = l.fk(sc1);
+    let hp = l.fop(Op::FMul, &[cl, k1]);
+    let rc = l.ext(l.t.float, Glsl::RoundEven, &[cl]);
+    let rbig = l.fop(Op::FSub, &[hp, rc]);
+    let k = l.fk(sc);
+    let ps = l.fop(Op::FMul, &[cl, k]);
+    let rsm = l.ext(l.t.float, Glsl::RoundEven, &[ps]);
+    let rn = l.op(Op::Select, l.t.float, &[big, rbig, rsm]);
+    if snorm {
+        let sint = l.sint();
+        let i = l.op(Op::ConvertFToS, sint, &[rn]);
+        l.op(Op::Bitcast, l.t.uint, &[i])
+    } else {
+        l.uop(Op::ConvertFToU, &[rn])
+    }
+}
+
+// tools/rdna2spirv.py v_frexp_mant_f16 / v_frexp_exp_i16_f16 / v_ldexp_f16: bit-exact on the f16 word, measured on
+// gfx1036 over every input; denormals kept and normalized, ldexp rounding a result below the normal range to nearest
+// even; clamp clamps the float results to [0, 1], omod a no-op
+fn frexp_ldexp_f16(l: &mut Lower, name: &str, w: &V) -> R {
+    let v = w.v;
+    let mut x = l.half_src(w, 0, true)?;
+    if v.abs & 1 != 0 {
+        let m = l.u(0x7FFF);
+        x = l.uop(Op::BitwiseAnd, &[x, m]);
+    }
+    if v.neg & 1 != 0 {
+        let m = l.u(0x8000);
+        x = l.uop(Op::BitwiseXor, &[x, m]);
+    }
+    let u = |l: &mut Lower, k: u32| l.u(k);
+    let (k10, k5) = (u(l, 10), u(l, 5));
+    let e = l.uop(Op::BitFieldUExtract, &[x, k10, k5]);
+    let one = u(l, 1);
+    let em1 = l.uop(Op::ISub, &[e, one]);
+    let k30 = u(l, 30);
+    let isnorm = l.bop(Op::ULessThan, &[em1, k30]);
+    let z = u(l, 0);
+    let isden = l.bop(Op::IEqual, &[e, z]);
+    let k8000 = u(l, 0x8000);
+    let sgn = l.uop(Op::BitwiseAnd, &[x, k8000]);
+    let other = l.select_u(isden, sgn, x);
+    let k3ff = u(l, 0x3FF);
+    let frac = l.uop(Op::BitwiseAnd, &[x, k3ff]);
+    let nz = l.ne0(frac);
+    let sub = l.bop(Op::LogicalAnd, &[isden, nz]);
+    let fin = l.bop(Op::LogicalOr, &[isnorm, sub]);
+    let k400 = u(l, 0x400);
+    let wide = l.uop(Op::BitwiseOr, &[frac, k400]);
+    let sig = l.select_u(isnorm, wide, frac);
+    let msb = l.ext(l.t.uint, Glsl::FindUMsb, &[sig]);
+    let lsh = l.uop(Op::ISub, &[k10, msb]);
+    let lshc = l.ext(l.t.uint, Glsl::UMin, &[lsh, k10]);
+    let sig11 = l.uop(Op::ShiftLeftLogical, &[sig, lshc]);
+    let ef0 = l.select_u(isnorm, e, one);
+    let ef = l.uop(Op::ISub, &[ef0, lshc]);
+    let r = match name {
+        "v_frexp_exp_i16_f16" => {
+            let k14 = u(l, 14);
+            let ex = l.uop(Op::ISub, &[ef, k14]);
+            l.select_u(fin, ex, z)
+        }
+        "v_frexp_mant_f16" => {
+            let lo10 = l.uop(Op::BitwiseAnd, &[sig11, k3ff]);
+            let keep = l.uop(Op::BitwiseOr, &[sgn, lo10]);
+            let k = u(l, 0x3800);
+            let m = l.uop(Op::BitwiseOr, &[keep, k]);
+            l.select_u(fin, m, other)
+        }
+        _ => {
+            // S1 a signed 16-bit integer clamped to [-64, 64] added to the exponent field: past 30 inf, at 0 or
+            // below a denormal, shifted right by 1 - field and rounded to nearest even
+            let n16 = l.half_int(w, 1, true)?;
+            let k64 = u(l, 64);
+            let nb = l.uop(Op::IAdd, &[n16, k64]);
+            let k129 = u(l, 129);
+            let small = l.bop(Op::ULessThan, &[nb, k129]);
+            let k31 = u(l, 31);
+            let negb = l.uop(Op::ShiftRightLogical, &[n16, k31]);
+            let neg = l.ne0(negb);
+            let (kneg, kpos) = (u(l, 0xFFFF_FFC0), u(l, 64));
+            let lim = l.select_u(neg, kneg, kpos);
+            let nc = l.select_u(small, n16, lim);
+            let e2 = l.uop(Op::IAdd, &[ef, nc]);
+            let e2m1 = l.uop(Op::ISub, &[e2, one]);
+            let valid = l.bop(Op::ULessThan, &[e2m1, k30]);
+            let posb = l.uop(Op::ShiftRightLogical, &[e2, k31]);
+            let pos = l.bop(Op::IEqual, &[posb, z]);
+            let e2nz = l.ne0(e2);
+            let over = l.bop(Op::LogicalAnd, &[pos, e2nz]);
+            let sh = l.uop(Op::ShiftLeftLogical, &[e2, k10]);
+            let lo10 = l.uop(Op::BitwiseAnd, &[sig11, k3ff]);
+            let keep = l.uop(Op::BitwiseOr, &[sgn, lo10]);
+            let norm = l.uop(Op::BitwiseOr, &[keep, sh]);
+            let k7c = u(l, 0x7C00);
+            let inf = l.uop(Op::BitwiseOr, &[sgn, k7c]);
+            let sint = l.sint();
+            let (one_i, twelve) = (l.op(Op::Bitcast, sint, &[one]), u(l, 12));
+            let twelve_i = l.op(Op::Bitcast, sint, &[twelve]);
+            let e2i = l.op(Op::Bitcast, sint, &[e2]);
+            let rs = l.op(Op::ISub, sint, &[one_i, e2i]);
+            let rsc = l.ext(sint, Glsl::SClamp, &[rs, one_i, twelve_i]);
+            let rsu = l.op(Op::Bitcast, l.t.uint, &[rsc]);
+            let q = l.uop(Op::ShiftRightLogical, &[sig11, rsu]);
+            let hm = l.uop(Op::ShiftLeftLogical, &[one, rsu]);
+            let half = l.uop(Op::ShiftRightLogical, &[hm, one]);
+            let mask = l.uop(Op::ISub, &[hm, one]);
+            let rem = l.uop(Op::BitwiseAnd, &[sig11, mask]);
+            let gt = l.bop(Op::UGreaterThan, &[rem, half]);
+            let eq = l.bop(Op::IEqual, &[rem, half]);
+            let oddb = l.uop(Op::BitwiseAnd, &[q, one]);
+            let odd = l.ne0(oddb);
+            let tie = l.bop(Op::LogicalAnd, &[eq, odd]);
+            let up = l.bop(Op::LogicalOr, &[gt, tie]);
+            let inc = l.select_u(up, one, z);
+            let qd = l.uop(Op::IAdd, &[q, inc]);
+            let den = l.uop(Op::BitwiseOr, &[sgn, qd]);
+            let ov = l.select_u(over, inf, den);
+            let scaled = l.select_u(valid, norm, ov);
+            l.select_u(fin, scaled, other)
+        }
+    };
+    let kffff = u(l, 0xFFFF);
+    let mut lo = l.uop(Op::BitwiseAnd, &[r, kffff]);
+    if v.clamp && name != "v_frexp_exp_i16_f16" {
+        // negative or NaN to +0, above 1.0 to 1.0
+        let k15 = u(l, 15);
+        let s15 = l.uop(Op::ShiftRightLogical, &[lo, k15]);
+        let is_neg = l.ne0(s15);
+        let e16 = l.uop(Op::BitFieldUExtract, &[lo, k10, k5]);
+        let k31 = u(l, 31);
+        let e31 = l.bop(Op::IEqual, &[e16, k31]);
+        let f16 = l.uop(Op::BitwiseAnd, &[lo, k3ff]);
+        let hf = l.ne0(f16);
+        let nan = l.bop(Op::LogicalAnd, &[e31, hf]);
+        let zero_out = l.bop(Op::LogicalOr, &[is_neg, nan]);
+        let k3c = u(l, 0x3C00);
+        let gt1 = l.bop(Op::UGreaterThan, &[lo, k3c]);
+        let c1 = l.select_u(gt1, k3c, lo);
+        lo = l.select_u(zero_out, z, c1);
+    }
+    l.write_half(w, lo)
+}
+
+// The (lo, hi) words of an f64 source, VOP3 abs and neg applied to the sign bit
+fn f64_bits(l: &mut Lower, w: &V, k: usize) -> R<(Id, Id)> {
+    let v = w.v;
+    let o = *v.src.get(k).ok_or(())?;
+    let (lo, mut hi) = (l.word(&o, 0)?, l.word(&o, 1)?);
+    if let victory_shader::gfx10::Operand::Literal(x) = o {
+        // a 64-bit operand's literal is its high dword
+        hi = l.u(x);
+        let z = l.u(0);
+        return Ok((z, hi));
+    }
+    if v.abs >> k & 1 != 0 {
+        let m = l.u(0x7FFF_FFFF);
+        hi = l.uop(Op::BitwiseAnd, &[hi, m]);
+    }
+    if v.neg >> k & 1 != 0 {
+        let m = l.u(0x8000_0000);
+        hi = l.uop(Op::BitwiseXor, &[hi, m]);
+    }
+    Ok((lo, hi))
+}
+
+// The v_cmp_class bit index of an f64: 0 sNaN, 1 qNaN, 2 -inf, 3 -normal, 4 -denormal, 5 -0, 6 +0, 7 +denormal,
+// 8 +normal, 9 +inf
+fn class64(l: &mut Lower, lo: Id, hi: Id) -> Id {
+    let (k20, k11) = (l.u(20), l.u(11));
+    let exp = l.uop(Op::BitFieldUExtract, &[hi, k20, k11]);
+    let km = l.u(0xF_FFFF);
+    let mh = l.uop(Op::BitwiseAnd, &[hi, km]);
+    let mor = l.uop(Op::BitwiseOr, &[mh, lo]);
+    let z = l.u(0);
+    let man0 = l.bop(Op::IEqual, &[mor, z]);
+    let (k31, one, k19) = (l.u(31), l.u(1), l.u(19));
+    let sign = l.uop(Op::ShiftRightLogical, &[hi, k31]);
+    let neg = l.ne0(sign);
+    let pick = |l: &mut Lower, n: u32, p: u32| {
+        let (n, p) = (l.u(n), l.u(p));
+        l.select_u(neg, n, p)
+    };
+    let normal = pick(l, 3, 8);
+    let denorm = pick(l, 4, 7);
+    let zero = pick(l, 5, 6);
+    let inf = pick(l, 2, 9);
+    let quiet = l.uop(Op::BitFieldUExtract, &[hi, k19, one]);
+    let emax = l.u(0x7FF);
+    let top = l.bop(Op::IEqual, &[exp, emax]);
+    let bottom = l.bop(Op::IEqual, &[exp, z]);
+    let special = l.select_u(man0, inf, quiet);
+    let low = l.select_u(man0, zero, denorm);
+    let r = l.select_u(bottom, low, normal);
+    l.select_u(top, special, r)
+}
+
+// div_fixup at 16 and 64 bits (tools/rdna2spirv.py): NaN(S2) -> S2, NaN(S1) -> S1, 0/0 or inf/inf -> -qNaN,
+// x/inf or 0/y -> +-0, x/0, inf/y or NaN(S0) -> +-inf, else S0 with the sign of S1 ^ S2; clamp applies, an omod is
+// ignored on these results under the game's MODE (measured on gfx1036)
+fn div_fixup(l: &mut Lower, w: &V, wide: bool) -> R {
+    let v = w.v;
+    let ty = if wide { l.t.ulong } else { l.t.uint };
+    let k = |l: &mut Lower, x: u64| if wide { l.ul(x) } else { l.u(x as u32) };
+    let mut s = Vec::new();
+    for i in 0..3 {
+        let x = if wide {
+            let (lo, hi) = f64_bits(l, w, i)?;
+            join64(l, lo, hi)
+        } else {
+            let mut h = l.half_src(w, i, true)?;
+            if v.abs >> i & 1 != 0 {
+                let m = l.u(0x7FFF);
+                h = l.uop(Op::BitwiseAnd, &[h, m]);
+            }
+            if v.neg >> i & 1 != 0 {
+                let m = l.u(0x8000);
+                h = l.uop(Op::BitwiseXor, &[h, m]);
+            }
+            h
+        };
+        s.push(x);
+    }
+    let (signb, inf, indet) = if wide {
+        (
+            1u64 << 63,
+            0x7FF0_0000_0000_0000u64,
+            0xFFF8_0000_0000_0000u64,
+        )
+    } else {
+        (0x8000, 0x7C00, 0xFE00)
+    };
+    let (kmag, kinf, z) = (k(l, signb - 1), k(l, inf), k(l, 0));
+    let cls = |l: &mut Lower, x: Id| {
+        let mag = l.op(Op::BitwiseAnd, ty, &[x, kmag]);
+        let iz = l.bop(Op::IEqual, &[mag, z]);
+        let ii = l.bop(Op::IEqual, &[mag, kinf]);
+        let inan = l.bop(Op::UGreaterThan, &[mag, kinf]);
+        (mag, iz, ii, inan)
+    };
+    let (m0, _, _, nan0) = cls(l, s[0]);
+    let (_, z1, inf1, nan1) = cls(l, s[1]);
+    let (_, z2, inf2, nan2) = cls(l, s[2]);
+    let ks = k(l, signb);
+    let sx = l.op(Op::BitwiseXor, ty, &[s[1], s[2]]);
+    let sgn = l.op(Op::BitwiseAnd, ty, &[sx, ks]);
+    let inf_out = l.op(Op::BitwiseOr, ty, &[sgn, kinf]);
+    let norm_out = l.op(Op::BitwiseOr, ty, &[sgn, m0]);
+    let zz = l.bop(Op::LogicalAnd, &[z1, z2]);
+    let ii = l.bop(Op::LogicalAnd, &[inf1, inf2]);
+    let ind = l.bop(Op::LogicalOr, &[zz, ii]);
+    let zero = l.bop(Op::LogicalOr, &[inf1, z2]);
+    let i1 = l.bop(Op::LogicalOr, &[z1, inf2]);
+    let to_inf = l.bop(Op::LogicalOr, &[i1, nan0]);
+    let sel = |l: &mut Lower, c: Id, a: Id, b: Id| l.op(Op::Select, ty, &[c, a, b]);
+    let r1 = sel(l, to_inf, inf_out, norm_out);
+    let r2 = sel(l, zero, sgn, r1);
+    let kind = k(l, indet);
+    let r3 = sel(l, ind, kind, r2);
+    let r4 = sel(l, nan1, s[1], r3);
+    let r = sel(l, nan2, s[2], r4);
+    if wide {
+        let f64t = l.m.float(64);
+        let d = l.op(Op::Bitcast, f64t, &[r]);
+        let plain = victory_shader::gfx10::Valu {
+            omod: 0,
+            ..v.clone()
+        };
+        return l.write_f64(
+            &V {
+                v: &plain,
+                guard: w.guard,
+            },
+            d,
+        );
+    }
+    let h = if v.clamp {
+        let f = l.f16_to_f32(r);
+        let (zf, o) = (l.fk(0.0), l.fk(1.0));
+        let c = l.ext(l.t.float, Glsl::FClamp, &[f, zf, o]);
+        l.f16_bits(c, false)
+    } else {
+        r
+    };
+    l.write_half(w, h)
+}
+
+// frexp of an f64 (tools/rdna2spirv.py, measured on gfx1036): a normal input's mantissa in [0.5, 1) with its sign and
+// exponent e - 1022; a subnormal normalized, exponent msb - 1073; +-0 and inf/NaN unchanged with exponent 0
+fn frexp_f64(l: &mut Lower, w: &V, mant: bool) -> R {
+    let (lo, hi) = f64_bits(l, w, 0)?;
+    let x = join64(l, lo, hi);
+    let wide = l.t.ulong;
+    let k = |l: &mut Lower, v: u64| l.ul(v);
+    let (k52, k11) = (k(l, 52), k(l, 0x7FF));
+    let es = l.op(Op::ShiftRightLogical, wide, &[x, k52]);
+    let e = l.op(Op::BitwiseAnd, wide, &[es, k11]);
+    let one = k(l, 1);
+    let em1 = l.op(Op::ISub, wide, &[e, one]);
+    let k2046 = k(l, 2046);
+    let isnorm = l.bop(Op::ULessThan, &[em1, k2046]);
+    let z = k(l, 0);
+    let e0 = l.bop(Op::IEqual, &[e, z]);
+    let kfrac = k(l, (1 << 52) - 1);
+    let frac = l.op(Op::BitwiseAnd, wide, &[x, kfrac]);
+    let fnz = l.bop(Op::INotEqual, &[frac, z]);
+    let sub = l.bop(Op::LogicalAnd, &[e0, fnz]);
+    let ks = k(l, 1 << 63);
+    let sgn = l.op(Op::BitwiseAnd, wide, &[x, ks]);
+    // the subnormal's top bit: FindUMsb over the two words
+    let (flo, fhi) = split64(l, frac);
+    let mh = l.ext(l.t.uint, Glsl::FindUMsb, &[fhi]);
+    let ml = l.ext(l.t.uint, Glsl::FindUMsb, &[flo]);
+    let k32 = l.u(32);
+    let mh32 = l.uop(Op::IAdd, &[mh, k32]);
+    let z32 = l.u(0);
+    let has_hi = l.bop(Op::INotEqual, &[fhi, z32]);
+    let msb = l.select_u(has_hi, mh32, ml);
+    let r = if mant {
+        let kexp = k(l, 1022 << 52);
+        let nm = l.op(Op::BitwiseOr, wide, &[sgn, frac]);
+        let normal = l.op(Op::BitwiseOr, wide, &[nm, kexp]);
+        let k52u = l.u(52);
+        let shift = l.uop(Op::ISub, &[k52u, msb]);
+        let shl = l.op(Op::UConvert, wide, &[shift]);
+        let sh = l.op(Op::ShiftLeftLogical, wide, &[frac, shl]);
+        let sf = l.op(Op::BitwiseAnd, wide, &[sh, kfrac]);
+        let sm = l.op(Op::BitwiseOr, wide, &[sgn, sf]);
+        let subm = l.op(Op::BitwiseOr, wide, &[sm, kexp]);
+        let r = l.op(Op::Select, wide, &[sub, subm, x]);
+        l.op(Op::Select, wide, &[isnorm, normal, r])
+    } else {
+        let el = l.op(Op::UConvert, l.t.uint, &[e]);
+        let k1022 = l.u(1022);
+        let ne = l.uop(Op::ISub, &[el, k1022]);
+        let k1073 = l.u(1073);
+        let se = l.uop(Op::ISub, &[msb, k1073]);
+        let r = l.select_u(sub, se, z32);
+        let r = l.select_u(isnorm, ne, r);
+        return l.write_v(w, 0, r);
+    };
+    let f64t = l.m.float(64);
+    let d = l.op(Op::Bitcast, f64t, &[r]);
+    l.write_f64(w, d)
+}

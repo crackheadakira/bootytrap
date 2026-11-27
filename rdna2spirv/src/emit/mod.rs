@@ -12,6 +12,7 @@ mod lds;
 mod mesh;
 mod pixel;
 mod valu16;
+mod valu_rare;
 mod vertex;
 mod wave;
 
