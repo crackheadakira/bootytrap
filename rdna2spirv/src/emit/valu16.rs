@@ -868,18 +868,29 @@ impl Lower<'_> {
     pub(super) fn half_src(&mut self, w: &V, k: usize, float: bool) -> R<Id> {
         let v = w.v;
         let o = *v.src.get(k).ok_or(())?;
-        let mut high = v.opsel >> k & 1 != 0;
-        if let Some(sd) = v.sdwa.filter(|_| k < 2) {
-            match sd.src_sel[k] {
-                4 | 6 => {}
-                5 => high = true,
-                _ => return Err(()),
-            }
-        }
+        let high = v.opsel >> k & 1 != 0;
         let x = match o {
             Operand::Const(c @ 240..=248) if float => self.u(F16_INLINE[usize::from(c - 240)]),
             o => self.word(&o, 0)?,
         };
+        // SDWA narrows the 32 bits (a float constant's f16 over a zero high half) to the selected byte or word
+        if let Some(sd) = v.sdwa.filter(|_| k < 2) {
+            let (off, width) = match sd.src_sel[k] {
+                s @ 0..=3 => (8 * u32::from(s), 8),
+                s @ 4..=5 => (16 * u32::from(s - 4), 16),
+                6 => (0, 16),
+                _ => return Err(()),
+            };
+            let ext = if sd.sext >> k & 1 != 0 {
+                Op::BitFieldSExtract
+            } else {
+                Op::BitFieldUExtract
+            };
+            let (o, wd) = (self.u(off), self.u(width));
+            let x = self.uop(ext, &[x, o, wd]);
+            let m = self.u(0xFFFF);
+            return Ok(self.uop(Op::BitwiseAnd, &[x, m]));
+        }
         let x = if high {
             let k16 = self.u(16);
             self.uop(Op::ShiftRightLogical, &[x, k16])

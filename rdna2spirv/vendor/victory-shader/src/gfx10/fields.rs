@@ -579,6 +579,9 @@ impl Instruction {
                                 chan: (code >> 6 & 3) as u8,
                                 high: code >> 8 & 1 == 1,
                             }
+                        } else if i == 1 && name == "v_interp_mov_f32" {
+                            // The vertex (0 p10, 1 p20, 2 p0), as the VINTRP form gives it
+                            Operand::Const(code as u8)
                         } else if i == 2 && carry_in {
                             source(code, lanes, w(2))
                         } else {
@@ -616,6 +619,9 @@ impl Instruction {
 
 /// VOP3-only opcodes that take two sources (the rest take three).
 const VOP3_TWO_SOURCES: &[&str] = &[
+    "v_interp_p1_f32",
+    "v_interp_p2_f32",
+    "v_interp_mov_f32",
     "v_add_f64",
     "v_mul_f64",
     "v_min_f64",
