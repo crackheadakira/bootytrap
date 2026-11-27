@@ -44,7 +44,8 @@ TOOLS_DIR = os.environ.get("BOOTYTRAP_TOOLS_DIR") or os.path.join(ROOT, "tools")
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-import rdna2spirv  # noqa: E402
+import rdna2spirv
+import spirv_mini_interp as si  # noqa: E402  # noqa: E402
 
 MASK32 = 0xFFFFFFFF
 STUB_DXBC = b"DXBC" + bytes(24) + struct.pack("<I", 0) + bytes(4)
@@ -952,25 +953,25 @@ class TestStructuredSpirvIfThenExecution(unittest.TestCase):
         # s0 = 2 != 1 -> SCC = 0 -> s_cbranch_scc0 IS taken, skipping s1=55. Result = 10.
         spv = translate_disassembly_lines(self._build_if_then_shader("s_cbranch_scc0", s0_val=2, compare_val=1))
         self.assertIn("OpSelectionMerge", spv)
-        res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+        res = si.run_fragment(spv)["%out_mrt0"]
         self.assertEqual(res, (10, 10, 10, 10))
 
     def test_s_cbranch_scc0_not_taken_executes_assignment(self):
         # s0 = 1 == 1 -> SCC = 1 -> s_cbranch_scc0 NOT taken, executing s1=55. Result = 55.
         spv = translate_disassembly_lines(self._build_if_then_shader("s_cbranch_scc0", s0_val=1, compare_val=1))
-        res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+        res = si.run_fragment(spv)["%out_mrt0"]
         self.assertEqual(res, (55, 55, 55, 55))
 
     def test_s_cbranch_scc1_taken_skips_assignment(self):
         # s0 = 1 == 1 -> SCC = 1 -> s_cbranch_scc1 IS taken, skipping s1=55. Result = 10.
         spv = translate_disassembly_lines(self._build_if_then_shader("s_cbranch_scc1", s0_val=1, compare_val=1))
-        res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+        res = si.run_fragment(spv)["%out_mrt0"]
         self.assertEqual(res, (10, 10, 10, 10))
 
     def test_s_cbranch_scc1_not_taken_executes_assignment(self):
         # s0 = 2 != 1 -> SCC = 0 -> s_cbranch_scc1 NOT taken, executing s1=55. Result = 55.
         spv = translate_disassembly_lines(self._build_if_then_shader("s_cbranch_scc1", s0_val=2, compare_val=1))
-        res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+        res = si.run_fragment(spv)["%out_mrt0"]
         self.assertEqual(res, (55, 55, 55, 55))
 
 
@@ -993,12 +994,12 @@ class TestStructuredSpirvDiamondExecution(unittest.TestCase):
 
     def test_diamond_then_branch_taken(self):
         spv = translate_disassembly_lines(self._build_diamond_shader(s0_val=7))
-        res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+        res = si.run_fragment(spv)["%out_mrt0"]
         self.assertEqual(res, (100, 100, 100, 100))
 
     def test_diamond_else_branch_taken(self):
         spv = translate_disassembly_lines(self._build_diamond_shader(s0_val=9))
-        res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+        res = si.run_fragment(spv)["%out_mrt0"]
         self.assertEqual(res, (200, 200, 200, 200))
 
 
@@ -1022,17 +1023,17 @@ class TestStructuredSpirvLoopExecution(unittest.TestCase):
     def test_single_iteration_loop(self):
         spv = translate_disassembly_lines(self._build_loop_shader(iterations=1, step=25))
         self.assertIn("OpLoopMerge", spv)
-        res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+        res = si.run_fragment(spv)["%out_mrt0"]
         self.assertEqual(res, (25, 25, 25, 25))
 
     def test_multi_iteration_loop(self):
         spv = translate_disassembly_lines(self._build_loop_shader(iterations=5, step=7))
-        res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+        res = si.run_fragment(spv)["%out_mrt0"]
         self.assertEqual(res, (35, 35, 35, 35))
 
     def test_larger_iteration_loop(self):
         spv = translate_disassembly_lines(self._build_loop_shader(iterations=12, step=10))
-        res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+        res = si.run_fragment(spv)["%out_mrt0"]
         self.assertEqual(res, (120, 120, 120, 120))
 
 
@@ -1091,7 +1092,7 @@ class TestStructuredSpirvNestedBranchControlFlow(unittest.TestCase):
         for outer, inner, expected in cases:
             with self.subTest(outer=outer, inner=inner):
                 spv = translate_disassembly_lines(self._build_nested_shader(outer, inner))
-                res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+                res = si.run_fragment(spv)["%out_mrt0"]
                 self.assertEqual(res, (expected, expected, expected, expected))
 
 
@@ -1143,7 +1144,7 @@ class TestMultiWayDispatchLadder(unittest.TestCase):
         for sel, expected in cases:
             with self.subTest(selector=sel):
                 spv = translate_disassembly_lines(self._build_dispatch_shader(sel))
-                res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+                res = si.run_fragment(spv)["%out_mrt0"]
                 self.assertEqual(res, (expected, expected, expected, expected))
 
 
@@ -1168,13 +1169,13 @@ class TestNegativeControlsAndFaultDetection(unittest.TestCase):
             "\texp mrt0 v0, v0, v0, v0 done vm ; encoding: [0x0f,0x08,0x00,0xf8,0x00,0x00,0x00,0x00]",
             "\ts_endpgm ; encoding: [0x00,0x00,0x81,0xbf]",
         ])
-        baseline_res = StructuredBranchInterp(spv).run()["%out_mrt0"]
+        baseline_res = si.run_fragment(spv)["%out_mrt0"]
         self.assertEqual(baseline_res, (100, 100, 100, 100))
 
         # Invert condition by replacing OpIEqual with OpINotEqual
         self.assertIn("OpIEqual", spv)
         bad_spv = spv.replace("OpIEqual", "OpINotEqual", 1)
-        bad_res = StructuredBranchInterp(bad_spv).run()["%out_mrt0"]
+        bad_res = si.run_fragment(bad_spv)["%out_mrt0"]
         self.assertNotEqual(bad_res, baseline_res)
         self.assertEqual(bad_res, (200, 200, 200, 200))
 
