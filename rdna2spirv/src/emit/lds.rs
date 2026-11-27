@@ -79,6 +79,12 @@ impl Lower<'_> {
         if let Some(v) = self.lds_var {
             return Ok(v);
         }
+        // Vulkan has no workgroup memory in pixel and vertex shaders
+        if self.frag.is_some() || self.vert.is_some() {
+            self.unsupported
+                .insert("LDS in a pixel or vertex shader".into());
+            return Err(());
+        }
         let n = self.lds_len.ok_or(())?;
         let kn = self.u(n);
         let arr = self.m.array(self.t.uint, kn);
