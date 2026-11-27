@@ -179,7 +179,9 @@ def translate_tests(work, names):
     # 128-byte push constants: the tail in a set-1 uniform block. The values the test programs accept (vk_pc_tail.h).
     if (os.environ.get("BOOTYTRAP_PC_TAIL_UBO") or "").strip().lower() in ("1", "true", "yes", "on"):
         cmd.append("--pc-tail-ubo")
-    status = subprocess.run(cmd).returncode
+    # The Python translator runs as itself; BOOTYTRAP_TRANSLATOR=rust swaps the Rust modules in afterwards
+    env = {k: v for k, v in os.environ.items() if k != "BOOTYTRAP_TRANSLATOR"}
+    status = subprocess.run(cmd, env=env).returncode
     if status == 0 and os.environ.get("BOOTYTRAP_TRANSLATOR") == "rust":
         rust_translate(work, names)
     return status
