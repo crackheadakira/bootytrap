@@ -141,7 +141,8 @@ pub fn entry(path: &str, src: &Source, e: &Emitted, build: Result<Json, String>)
     );
     put("capabilities", json!(module.caps));
     put("extensions", json!(module.exts));
-    let feats: BTreeSet<&str> = module.caps.iter().filter_map(|c| feature(c)).collect();
+    let mut feats: BTreeSet<&str> = module.caps.iter().filter_map(|c| feature(c)).collect();
+    feats.extend(info.clocks.iter().copied());
     put("features", json!(feats));
     put("bindings", json!(module.bindings));
     put("push_constant_bytes", json!(144));

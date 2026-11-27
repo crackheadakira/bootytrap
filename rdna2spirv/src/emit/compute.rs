@@ -63,6 +63,8 @@ pub struct Lower<'a> {
     pub(super) bit_src: HashMap<Id, (Id, Option<Id>)>,
     /// --wave64-emulate: the exchange state
     pub(super) emu: Option<super::emulate::Emu>,
+    /// The clock features s_memtime (shaderSubgroupClock) and s_memrealtime (shaderDeviceClock) need
+    pub(super) clocks: BTreeSet<&'static str>,
 
     /// Per-lane compare or carry bits the current instruction produced, by the value it writes
     pub lane_defs: Vec<(Value, Id)>,
@@ -327,7 +329,7 @@ pub fn compute_module(
             .blocks
             .iter()
             .flat_map(|b| &b.insts)
-            .any(|i| i.name().starts_with("s_setreg")),
+            .any(|i| i.name().starts_with("s_setreg") || i.name() == "s_round_mode"),
         // A mesh program's group-shared size, grown to every constant offset (tools/rdna2spirv.py)
         lds_len: match &src.ms {
             Some(ms) => super::lds::lds_dwords(p, 0).map(|n| {
@@ -358,6 +360,7 @@ pub fn compute_module(
         uses_code_base: false,
         bit_src: HashMap::new(),
         emu: None,
+        clocks: BTreeSet::new(),
     };
     let preds: Vec<usize> = l
         .console_joins
@@ -621,6 +624,9 @@ impl Lower<'_> {
             }
             if cap == Capability::FMAKHR {
                 self.m.extension("SPV_KHR_fma");
+            }
+            if cap == Capability::ShaderClockKHR {
+                self.m.extension("SPV_KHR_shader_clock");
             }
         }
     }
@@ -933,6 +939,7 @@ impl Lower<'_> {
                 0
             } + self.emu.as_ref().map_or(0, |e| e.dwords()),
             emulated: self.emu.is_some(),
+            clocks: self.clocks.iter().copied().collect(),
             ..Default::default()
         };
         if let Some(f) = &self.frag {
