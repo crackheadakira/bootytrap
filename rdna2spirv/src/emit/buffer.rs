@@ -681,9 +681,9 @@ fn store_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> 
     for c in 0..n {
         if d16 {
             let r = l.get(Reg::V(reg + (c / 2) as u8));
-            let (off, k16) = (l.u(16 * (c as u32 % 2)), l.u(16));
-            let u = l.uop(Op::BitFieldUExtract, &[r, off, k16]);
-            let s = l.uop(Op::BitFieldSExtract, &[r, off, k16]);
+            let off = 16 * (c as u32 % 2);
+            let u = l.field(r, off, 16, false);
+            let s = l.field(r, off, 16, true);
             let pair = l.unpack_half2(u);
             let f = l.m.value(Op::CompositeExtract, l.t.float, &[pair, 0]);
             fc.push(l.tou(f));

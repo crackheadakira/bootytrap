@@ -98,12 +98,10 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
                 (0..4).map(|k| l.word(&o2, k)).collect::<R<_>>()?
             } else {
                 let (c_lo, c_hi) = src64_words(l, w, 2)?;
-                let (k0, k16) = (l.u(0), l.u(16));
                 let mut out = Vec::new();
                 for k in 0..4 {
                     let c = if k < 2 { c_lo } else { c_hi };
-                    let off = if k % 2 == 0 { k0 } else { k16 };
-                    out.push(l.uop(Op::BitFieldUExtract, &[c, off, k16]));
+                    out.push(l.field(c, 16 * (k % 2), 16, false));
                 }
                 out
             };
