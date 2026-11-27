@@ -217,8 +217,9 @@ fn enc_len(ins: &Insn) -> i64 {
 
 /// `fold_far_branches`: s_getpc / s_add(c) or s_sub(b) / s_setpc into one s_branch with an explicit byte target.
 pub fn fold_far_branches(insns: Vec<Insn>) -> Vec<Insn> {
-    let mut out = Vec::with_capacity(insns.len());
+    let mut folds: Vec<(usize, Insn)> = Vec::new();
     let mut i = 0;
+
     while i < insns.len() {
         let w = &insns[i..(i + 4).min(insns.len())];
         let ops4: Vec<&str> = w.iter().map(|x| base_op(&x.op)).collect();
@@ -226,6 +227,7 @@ pub fn fold_far_branches(insns: Vec<Insn>) -> Vec<Insn> {
             ["s_getpc_b64", "s_add_u32", "s_addc_u32", "s_setpc_b64"],
             ["s_getpc_b64", "s_sub_u32", "s_subb_u32", "s_setpc_b64"],
         ];
+
         if w.len() == 4
             && w.iter()
                 .all(|x| x.enc.as_ref().is_some_and(|e| !e.is_empty()))
@@ -236,21 +238,26 @@ pub fn fold_far_branches(insns: Vec<Insn>) -> Vec<Insn> {
                 Some(Reg::One(r)) => Some(*r),
                 _ => None,
             };
+
             let r = if g.args.first().is_some_and(|a| a.k == "sgpr") {
                 reg_of(&g.args[0])
             } else {
                 None
             };
+
             let imm = |o: Option<&Operand>| {
                 o.filter(|x| x.k == "imm").and_then(|x| match x.v {
                     Some(Val::Int(v)) => Some(v),
                     _ => None,
                 })
             };
+
             let regs2 =
                 |ins: &Insn| -> Vec<Option<i64>> { ins.args.iter().take(2).map(reg_of).collect() };
+
             let mut ok = false;
             let mut k: i128 = 0;
+
             if let Some(r) = r {
                 let (a2, c2) = (imm(ad.args.get(2)), imm(ac.args.get(2)));
                 ok = regs2(ad) == vec![Some(r), Some(r)]
@@ -258,39 +265,68 @@ pub fn fold_far_branches(insns: Vec<Insn>) -> Vec<Insn> {
                     && regs2(ac) == vec![Some(r + 1), Some(r + 1)]
                     && c2.is_some()
                     && sp.args.first().and_then(reg_of) == Some(r);
+
                 if ok {
                     k = a2.unwrap() & 0xFFFF_FFFF;
                     let hi = c2.unwrap() & 0xFFFF_FFFF;
+
                     if hi == 0xFFFF_FFFF {
                         k -= 1 << 32;
                     } else if hi != 0 {
                         ok = false;
                     }
+
                     if ops4[1] == "s_sub_u32" {
                         k = -k;
                     }
                 }
             }
+
             if ok {
                 let enc: String = w.iter().map(|x| x.enc.clone().unwrap()).collect();
-                out.push(Insn {
-                    op: "s_branch".into(),
-                    args: vec![],
-                    mods: vec![],
-                    enc: Some(enc),
-                    pc: g.pc,
-                    target: Some(g.pc as i128 + 4 + k),
-                    normalized: None,
-                    seq: None,
-                    ij: None,
-                });
+
+                folds.push((
+                    i,
+                    Insn {
+                        op: "s_branch".into(),
+                        args: vec![],
+                        mods: vec![],
+                        enc: Some(enc),
+                        pc: g.pc,
+                        target: Some(g.pc as i128 + 4 + k),
+                        normalized: None,
+                        seq: None,
+                        ij: None,
+                    },
+                ));
+
                 i += 4;
                 continue;
             }
         }
-        out.push(insns[i].clone());
+
         i += 1;
     }
+
+    if folds.is_empty() {
+        return insns;
+    }
+
+    let mut out = Vec::with_capacity(insns.len());
+    let mut folds = folds.into_iter().peekable();
+    let mut skip = 0;
+
+    for (k, ins) in insns.into_iter().enumerate() {
+        if skip > 0 {
+            skip -= 1;
+        } else if folds.peek().is_some_and(|f| f.0 == k) {
+            out.push(folds.next().unwrap().1);
+            skip = 3;
+        } else {
+            out.push(ins);
+        }
+    }
+
     out
 }
 
@@ -342,7 +378,8 @@ pub fn reachable_code(insns: Vec<Insn>, code_end: Option<i64>) -> Result<Vec<Ins
             }
         }
     }
-    Ok(seen.into_iter().map(|k| insns[k].clone()).collect())
+    let mut insns: Vec<Option<Insn>> = insns.into_iter().map(Some).collect();
+    Ok(seen.into_iter().filter_map(|k| insns[k].take()).collect())
 }
 
 /// `writes_exec`: whether an instruction can change EXEC.
@@ -703,8 +740,12 @@ fn branch_target(ins: &Insn) -> Result<i128, Unsupported> {
 
 /// Leaders, blocks and successor edges, as `translate()` builds them before node splitting.
 pub fn basic_blocks(insns: &[Insn]) -> Result<Blocks, Unsupported> {
+    basic_blocks_owned(insns.to_vec())
+}
+
+pub fn basic_blocks_owned(insns: Vec<Insn>) -> Result<Blocks, Unsupported> {
     let mut leaders: BTreeSet<i128> = BTreeSet::from([i128::from(insns[0].pc)]);
-    for ins in insns {
+    for ins in &insns {
         if BRANCHES.contains(&base_op(&ins.op)) {
             leaders.insert(branch_target(ins)?);
             leaders.insert(i128::from(next_pc(ins)));
@@ -735,7 +776,7 @@ pub fn basic_blocks(insns: &[Insn]) -> Result<Blocks, Unsupported> {
         } else {
             cur as usize
         };
-        blocks[at].push(ins.clone());
+        blocks[at].push(ins);
     }
     let mut raw_edges = Vec::with_capacity(blocks.len());
     for (n, blk) in blocks.iter().enumerate() {

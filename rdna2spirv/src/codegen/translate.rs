@@ -455,7 +455,7 @@ pub fn translate(path: &str) -> R<(String, Gen)> {
 
 /// The blocks and successors `translate()` hands `shader_meta.collect` and the lane-mask analysis: one block for a
 /// straight program, else the basic blocks after node splitting.
-pub fn blocks_of(insns: &[Insn], branchy: bool) -> R<(Vec<Vec<Insn>>, Vec<Vec<usize>>)> {
+pub fn blocks_of(insns: Vec<Insn>, branchy: bool) -> R<(Vec<Vec<Insn>>, Vec<Vec<usize>>)> {
     if insns
         .iter()
         .any(|i| BRANCHES.contains(&base_op(&i.op)) && i.enc.as_ref().is_none_or(|e| e.is_empty()))
@@ -463,9 +463,9 @@ pub fn blocks_of(insns: &[Insn], branchy: bool) -> R<(Vec<Vec<Insn>>, Vec<Vec<us
         return unsupported("branch without encoding");
     }
     if !branchy {
-        return Ok((vec![insns.to_vec()], vec![vec![]]));
+        return Ok((vec![insns], vec![vec![]]));
     }
-    let b = crate::prelude::basic_blocks(insns)?;
+    let b = crate::prelude::basic_blocks_owned(insns)?;
     let (mut blocks, mut edges) = (b.blocks, b.raw_edges);
     if let Some((split, orig)) = crate::cfg_structure::split_irreducible(&edges) {
         if split.len() > blocks.len() {
@@ -491,7 +491,7 @@ pub fn blocks_of(insns: &[Insn], branchy: bool) -> R<(Vec<Vec<Insn>>, Vec<Vec<us
 /// The phase 2 metadata check: `shader_meta.collect` on the blocks `translate()` builds.
 pub fn meta(path: &str) -> R<Json> {
     let (g, insns, branchy) = setup(path)?;
-    let (blocks, succ) = blocks_of(&insns, branchy)?;
+    let (blocks, succ) = blocks_of(insns, branchy)?;
     let user_limit = g.cs.as_ref().map_or(super::USER_SGPRS, |c| c.user);
     let system: &[i64] = if g.stage == "ms" || g.stage == "gs" {
         &[3]

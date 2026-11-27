@@ -261,6 +261,7 @@ struct Patterns {
     hdr: Regex,
     sendmsg: Regex,
     modwords: FancyRegex,
+    modgate: Regex,
 }
 
 fn patterns() -> &'static Patterns {
@@ -288,6 +289,16 @@ fn patterns() -> &'static Patterns {
                 r"dst_sel:\S+|dst_unused:\S+|src0_sel:\S+|src1_sel:\S+|high|dpp8:\[[^\]]*\]|",
                 r"row_mirror|row_half_mirror|row_shl:\d+|row_shr:\d+|row_ror:\d+|row_share:\d+|",
                 r"row_xmask:\d+|quad_perm:\[[^\]]*\])(?=\s|,|$)"))
+            .unwrap(),
+            // modwords without its lookahead: matches wherever modwords can, so no match skips it
+                        modgate: Regex::new(concat!(
+                r"\b(offset:(?:swizzle\([^)]*\)|\S+)|offen|idxen|glc|slc|dlc|lds|tfe|unorm|da|d16|a16|nv|r128|lwe|clamp|",
+                r"mul:\d+|div:\d+|op_sel(?:_hi)?:\[[^\]]*\]|neg_lo:\[[^\]]*\]|neg_hi:\[[^\]]*\]|",
+                r"dmask:\S+|dim:\S+|format:\S+|done|vm|compr|row_mask:\S+|bank_mask:\S+|",
+                r"bound_ctrl:\S+|fi:\S+|offset0:\S+|offset1:\S+|gds|inst_offset:\S+|",
+                r"dst_sel:\S+|dst_unused:\S+|src0_sel:\S+|src1_sel:\S+|high|dpp8:\[[^\]]*\]|",
+                r"row_mirror|row_half_mirror|row_shl:\d+|row_shr:\d+|row_ror:\d+|row_share:\d+|",
+                r"row_xmask:\d+|quad_perm:\[[^\]]*\])"))
             .unwrap(),
         }
     })
@@ -620,7 +631,7 @@ pub fn parse_line(line: &str) -> Option<Insn> {
             .into_owned();
     }
     let mut mods = Vec::new();
-    if !rest.is_empty() {
+    if !rest.is_empty() && p.modgate.is_match(&rest) {
         let mut out = String::new();
         let mut last = 0;
         for m in p.modwords.captures_iter(&rest) {
