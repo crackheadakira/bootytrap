@@ -221,6 +221,8 @@ spirv_enum! {
         Float16 = 9,
         Float64 = 10,
         Int64 = 11,
+        Int64Atomics = 12,
+        Int64ImageEXT = 5016,
         Int16 = 22,
         GroupNonUniform = 61,
         GroupNonUniformBallot = 64,
@@ -417,6 +419,7 @@ spirv_enum! {
     ImageFormat: u32, "ImageFormat" {
         Unknown = 0,
         R32ui = 33,
+        R64ui = 40,
     }
 }
 

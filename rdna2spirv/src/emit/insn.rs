@@ -985,7 +985,7 @@ fn bfm(l: &mut Lower, a: Id, b: Id) -> Id {
     l.uop(Op::ShiftLeftLogical, &[mask, b])
 }
 
-fn join64(l: &mut Lower, lo: Id, hi: Id) -> Id {
+pub(super) fn join64(l: &mut Lower, lo: Id, hi: Id) -> Id {
     let wide = l.t.ulong;
     let lo = l.op(Op::UConvert, wide, &[lo]);
     let hi = l.op(Op::UConvert, wide, &[hi]);
@@ -994,7 +994,7 @@ fn join64(l: &mut Lower, lo: Id, hi: Id) -> Id {
     l.op(Op::BitwiseOr, wide, &[hi, lo])
 }
 
-fn split64(l: &mut Lower, x: Id) -> (Id, Id) {
+pub(super) fn split64(l: &mut Lower, x: Id) -> (Id, Id) {
     let lo = l.uop(Op::UConvert, &[x]);
     let k32 = l.ul(32);
     let hi = l.op(Op::ShiftRightLogical, l.t.ulong, &[x, k32]);

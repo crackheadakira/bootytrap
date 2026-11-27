@@ -566,6 +566,10 @@ STORE_WORDS = {
     "cs_resinfo": ({**dict(enumerate([16, 4, 0, 5, 8, 2, 0, 5, 2, 1, 0, 5, 4, 1, 0xABCD])), 16: 2, 17: 5, 18: 5,
                     20: 0, 21: 0, 22: 0, 23: 5},
                    {}, {}),
+    # 64-bit image atomics (dmask 0x3) on the r64 image (a fourth image, 128 words: low, high per texel, filled with
+    # 300 + i, i): cases 0..4 change texels 0, 3 and 4; the sint image gets each case's old texel (cs_imgatomic64)
+    "cs_imgatomic64": ({}, dict(enumerate([300, 0, 301, 1, 302, 2, 303, 3, 304, 4])), {},
+                       {0: 0, 1: 1, 6: 5, 7: 0, 8: 0x12F, 9: 5}),
 }
 # TEST-184: image_get_lod on vk_texture_test's textures. Per fixture, its draws: S# word 1 (MIN_LOD [11:0], MAX_LOD
 # [23:12], 4.8 fixed point), whether the two-mip texture is drawn, and mrt0, as derived in the .asm header:
@@ -1393,6 +1397,16 @@ def store_words(name):
 
 def store_words_problem(output, name):
     """Judge what vk_store_test printed in "words" mode: "" when every image holds store_words(name)."""
+    if len(STORE_WORDS[name]) > 3:
+        m = re.search(r"^r64 words:((?: 0x[0-9a-f]{8}){128})$", output, re.MULTILINE)
+        if not m:
+            return "vk_store_test printed no r64 words"
+        got = [int(word, 16) for word in m.group(1).split()]
+        want = [STORE_WORDS[name][3].get(i, 300 + i // 2 if i % 2 == 0 else i // 2) for i in range(128)]
+        bad = [i for i in range(128) if got[i] != want[i]]
+        if bad:
+            i = bad[0]
+            return f"{len(bad)} of 128 r64 words differ; first word {i}: got {got[i]:#010x}, expected {want[i]:#010x}"
     for image, want in zip(STORE_IMAGES, store_words(name)):
         m = re.search(rf"^{image} words:((?: 0x[0-9a-f]{{8}}){{64}})$", output, re.MULTILINE)
         if not m:

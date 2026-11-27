@@ -447,6 +447,9 @@ impl Lower<'_> {
     pub fn need(&mut self, cap: Capability) {
         if self.caps.insert(cap) {
             self.m.capability(cap);
+            if cap == Capability::Int64ImageEXT {
+                self.m.extension("SPV_EXT_shader_image_int64");
+            }
         }
     }
 
