@@ -211,6 +211,262 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
             let r = l.out_f(v, r);
             l.write_v(w, 0, r)
         })(),
+        // The scaled FMA of IEEE division (tools/rdna2spirv.py, measured on gfx1036): VCC 0 is fma(S0, S1, S2), VCC 1
+        // that times 2^64 (f32) / 2^128 (f64) when |S2| >= 2, else times 2^-64 / 2^-128 with pre-scaling where the
+        // product could overflow, a sticky bit for a tiny S2, and (f64) the subnormal half-ULP tie corrected
+        "v_div_fmas_f32" => (|| {
+            let (v_x, v_y, v_z) = (l.src_f(v, 0)?, l.src_f(v, 1)?, l.src_f(v, 2)?);
+            let v_vcc_b = vcc_bit(l);
+            let v_ax = l.ext(l.t.float, Glsl::FAbs, &[v_x]);
+            let v_ay = l.ext(l.t.float, Glsl::FAbs, &[v_y]);
+            let v_az = l.ext(l.t.float, Glsl::FAbs, &[v_z]);
+            let v_f_plain = l.fma(v_x, v_y, v_z);
+            let k1 = l.fk(f32::from_bits(0x40000000));
+            let v_scale_up = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_az, k1]);
+            let k2 = l.fk(f32::from_bits(0x5f800000));
+            let v_f_up = l.op(Op::FMul, l.t.float, &[v_f_plain, k2]);
+            let k3 = l.fk(f32::from_bits(0x5f800000));
+            let v_gx64 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ax, k3]);
+            let k4 = l.fk(f32::from_bits(0x3f800000));
+            let v_gy1 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ay, k4]);
+            let v_bx = l.op(Op::LogicalAnd, l.t.bool, &[v_gx64, v_gy1]);
+            let k5 = l.fk(f32::from_bits(0x5f800000));
+            let v_gy64 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ay, k5]);
+            let k6 = l.fk(f32::from_bits(0x3f800000));
+            let v_gx1 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ax, k6]);
+            let v_by = l.op(Op::LogicalAnd, l.t.bool, &[v_gy64, v_gx1]);
+            let k7 = l.fk(f32::from_bits(0x4f800000));
+            let v_gx32 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ax, k7]);
+            let k8 = l.fk(f32::from_bits(0x4f800000));
+            let v_gy32 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ay, k8]);
+            let v_bxy = l.op(Op::LogicalAnd, l.t.bool, &[v_gx32, v_gy32]);
+            let v_b1 = l.op(Op::LogicalOr, l.t.bool, &[v_bx, v_by]);
+            let v_big = l.op(Op::LogicalOr, l.t.bool, &[v_b1, v_bxy]);
+            let k9 = l.fk(f32::from_bits(0x1f800000));
+            let v_xm64 = l.op(Op::FMul, l.t.float, &[v_x, k9]);
+            let k10 = l.fk(f32::from_bits(0x1f800000));
+            let v_ym64 = l.op(Op::FMul, l.t.float, &[v_y, k10]);
+            let k11 = l.fk(f32::from_bits(0x2f800000));
+            let v_xm32 = l.op(Op::FMul, l.t.float, &[v_x, k11]);
+            let k12 = l.fk(f32::from_bits(0x2f800000));
+            let v_ym32 = l.op(Op::FMul, l.t.float, &[v_y, k12]);
+            let v_xs1 = l.op(Op::Select, l.t.float, &[v_by, v_x, v_xm32]);
+            let v_xs = l.op(Op::Select, l.t.float, &[v_bx, v_xm64, v_xs1]);
+            let v_ys1 = l.op(Op::Select, l.t.float, &[v_by, v_ym64, v_ym32]);
+            let v_ys = l.op(Op::Select, l.t.float, &[v_bx, v_y, v_ys1]);
+            let v_zu = l.op(Op::Bitcast, l.t.uint, &[v_z]);
+            let k13 = l.u(0x7fffffff);
+            let v_zmag = l.op(Op::BitwiseAnd, l.t.uint, &[v_zu, k13]);
+            let k14 = l.u(0x0);
+            let v_znz = l.op(Op::INotEqual, l.t.bool, &[v_zmag, k14]);
+            let k15 = l.u(0x20800000);
+            let v_zlt = l.op(Op::ULessThan, l.t.bool, &[v_zmag, k15]);
+            let v_ztiny = l.op(Op::LogicalAnd, l.t.bool, &[v_znz, v_zlt]);
+            let k16 = l.u(0x80000000);
+            let v_zsgn = l.op(Op::BitwiseAnd, l.t.uint, &[v_zu, k16]);
+            let k17 = l.u(0x800000);
+            let v_zst_u = l.op(Op::BitwiseOr, l.t.uint, &[v_zsgn, k17]);
+            let v_zst = l.op(Op::Bitcast, l.t.float, &[v_zst_u]);
+            let k18 = l.fk(f32::from_bits(0x1f800000));
+            let v_z_sc = l.op(Op::FMul, l.t.float, &[v_z, k18]);
+            let v_zs = l.op(Op::Select, l.t.float, &[v_ztiny, v_zst, v_z_sc]);
+            let v_f_pre = l.fma(v_xs, v_ys, v_zs);
+            let k19 = l.fk(f32::from_bits(0x1f800000));
+            let v_f_post = l.op(Op::FMul, l.t.float, &[v_f_plain, k19]);
+            let v_f_dn = l.op(Op::Select, l.t.float, &[v_big, v_f_pre, v_f_post]);
+            let v_sc = l.op(Op::Select, l.t.float, &[v_scale_up, v_f_up, v_f_dn]);
+            let v_r = l.op(Op::Select, l.t.float, &[v_vcc_b, v_sc, v_f_plain]);
+            let r = l.flush_f32(v_r);
+            let r = if v.omod != 0 || v.clamp {
+                let u = l.out_f(v, r);
+                let f = l.tof(u);
+                if v.omod != 0 { l.flush_f32(f) } else { f }
+            } else {
+                r
+            };
+            let r = l.tou(r);
+            l.write_v(w, 0, r)
+        })(),
+        "v_div_fmas_f64" => (|| {
+            let f64t = l.f64_type();
+            let v2u = l.m.vector(l.t.uint, 2);
+            let (v_x, v_y, v_z) = (l.src_f64(v, 0)?, l.src_f64(v, 1)?, l.src_f64(v, 2)?);
+            let v_vcc_b = vcc_bit(l);
+            let v_ax = l.ext(f64t, Glsl::FAbs, &[v_x]);
+            let v_ay = l.ext(f64t, Glsl::FAbs, &[v_y]);
+            let v_az = l.ext(f64t, Glsl::FAbs, &[v_z]);
+            let v_f_plain = l.ext(f64t, Glsl::Fma, &[v_x, v_y, v_z]);
+            let k1 = l.dk(0x4000000000000000);
+            let v_scale_up = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_az, k1]);
+            let k2 = l.dk(0x47f0000000000000);
+            let v_f_up = l.op(Op::FMul, f64t, &[v_f_plain, k2]);
+            let k3 = l.dk(0x47f0000000000000);
+            let v_gx128 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ax, k3]);
+            let k4 = l.dk(0x3ff0000000000000);
+            let v_gy1 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ay, k4]);
+            let v_bx = l.op(Op::LogicalAnd, l.t.bool, &[v_gx128, v_gy1]);
+            let k5 = l.dk(0x47f0000000000000);
+            let v_gy128 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ay, k5]);
+            let k6 = l.dk(0x3ff0000000000000);
+            let v_gx1 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ax, k6]);
+            let v_by = l.op(Op::LogicalAnd, l.t.bool, &[v_gy128, v_gx1]);
+            let k7 = l.dk(0x43f0000000000000);
+            let v_gx64 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ax, k7]);
+            let k8 = l.dk(0x43f0000000000000);
+            let v_gy64 = l.op(Op::FOrdGreaterThanEqual, l.t.bool, &[v_ay, k8]);
+            let v_bxy = l.op(Op::LogicalAnd, l.t.bool, &[v_gx64, v_gy64]);
+            let v_b1 = l.op(Op::LogicalOr, l.t.bool, &[v_bx, v_by]);
+            let v_big = l.op(Op::LogicalOr, l.t.bool, &[v_b1, v_bxy]);
+            let k9 = l.dk(0x37f0000000000000);
+            let v_xm128 = l.op(Op::FMul, f64t, &[v_x, k9]);
+            let k10 = l.dk(0x37f0000000000000);
+            let v_ym128 = l.op(Op::FMul, f64t, &[v_y, k10]);
+            let k11 = l.dk(0x3bf0000000000000);
+            let v_xm64 = l.op(Op::FMul, f64t, &[v_x, k11]);
+            let k12 = l.dk(0x3bf0000000000000);
+            let v_ym64 = l.op(Op::FMul, f64t, &[v_y, k12]);
+            let v_xs1 = l.op(Op::Select, f64t, &[v_by, v_x, v_xm64]);
+            let v_xs = l.op(Op::Select, f64t, &[v_bx, v_xm128, v_xs1]);
+            let v_ys1 = l.op(Op::Select, f64t, &[v_by, v_ym128, v_ym64]);
+            let v_ys = l.op(Op::Select, f64t, &[v_bx, v_y, v_ys1]);
+            let v_zv2 = l.op(Op::Bitcast, v2u, &[v_z]);
+            let v_zlo = l.m.value(Op::CompositeExtract, l.t.uint, &[v_zv2, 0]);
+            let v_zhi = l.m.value(Op::CompositeExtract, l.t.uint, &[v_zv2, 1]);
+            let k13 = l.u(0x7fffffff);
+            let v_zmag_hi = l.op(Op::BitwiseAnd, l.t.uint, &[v_zhi, k13]);
+            let v_zmag_or = l.op(Op::BitwiseOr, l.t.uint, &[v_zmag_hi, v_zlo]);
+            let k14 = l.u(0x0);
+            let v_znz = l.op(Op::INotEqual, l.t.bool, &[v_zmag_or, k14]);
+            let k15 = l.u(0x7ff00000);
+            let v_zexp = l.op(Op::BitwiseAnd, l.t.uint, &[v_zhi, k15]);
+            let k16 = l.u(0x8100000);
+            let v_zlt = l.op(Op::ULessThan, l.t.bool, &[v_zexp, k16]);
+            let v_ztiny = l.op(Op::LogicalAnd, l.t.bool, &[v_znz, v_zlt]);
+            let k17 = l.u(0x80000000);
+            let v_zsgn = l.op(Op::BitwiseAnd, l.t.uint, &[v_zhi, k17]);
+            let k18 = l.u(0x100000);
+            let v_zst_hi = l.op(Op::BitwiseOr, l.t.uint, &[v_zsgn, k18]);
+            let k19 = l.u(0x0);
+            let v_zst_v2 = l.op(Op::CompositeConstruct, v2u, &[k19, v_zst_hi]);
+            let v_zst = l.op(Op::Bitcast, f64t, &[v_zst_v2]);
+            let k20 = l.dk(0x37f0000000000000);
+            let v_z_sc = l.op(Op::FMul, f64t, &[v_z, k20]);
+            let v_zs = l.op(Op::Select, f64t, &[v_ztiny, v_zst, v_z_sc]);
+            let v_f_pre = l.ext(f64t, Glsl::Fma, &[v_xs, v_ys, v_zs]);
+            let v_pv2 = l.op(Op::Bitcast, v2u, &[v_f_plain]);
+            let v_plo = l.m.value(Op::CompositeExtract, l.t.uint, &[v_pv2, 0]);
+            let v_phi = l.m.value(Op::CompositeExtract, l.t.uint, &[v_pv2, 1]);
+            let k21 = l.u(0x14);
+            let v_pe_shift = l.op(Op::ShiftRightLogical, l.t.uint, &[v_phi, k21]);
+            let k22 = l.u(0x7ff);
+            let v_pe_exp = l.op(Op::BitwiseAnd, l.t.uint, &[v_pe_shift, k22]);
+            let k23 = l.u(0x4c);
+            let v_e_ge = l.op(Op::UGreaterThanEqual, l.t.bool, &[v_pe_exp, k23]);
+            let k24 = l.u(0x80);
+            let v_e_le = l.op(Op::ULessThanEqual, l.t.bool, &[v_pe_exp, k24]);
+            let v_in_rng = l.op(Op::LogicalAnd, l.t.bool, &[v_e_ge, v_e_le]);
+            let k25 = l.u(0x81);
+            let v_sh_raw = l.op(Op::ISub, l.t.uint, &[k25, v_pe_exp]);
+            let k26 = l.u(0x1);
+            let v_sh_c = l.op(Op::Select, l.t.uint, &[v_in_rng, v_sh_raw, k26]);
+            let k27 = l.u(0x20);
+            let v_sh_is_hi = l.op(Op::UGreaterThan, l.t.bool, &[v_sh_c, k27]);
+            let k28 = l.u(0x1);
+            let v_sh_lo = l.op(Op::Select, l.t.uint, &[v_sh_is_hi, k28, v_sh_c]);
+            let k29 = l.u(0x20);
+            let v_lo_shr = l.op(Op::ISub, l.t.uint, &[k29, v_sh_lo]);
+            let k30 = l.u(0xffffffff);
+            let v_lo_mask = l.op(Op::ShiftRightLogical, l.t.uint, &[k30, v_lo_shr]);
+            let k31 = l.u(0x1);
+            let v_lo_m1 = l.op(Op::ISub, l.t.uint, &[v_sh_lo, k31]);
+            let k32 = l.u(0x1);
+            let v_lo_half = l.op(Op::ShiftLeftLogical, l.t.uint, &[k32, v_lo_m1]);
+            let v_lo_and = l.op(Op::BitwiseAnd, l.t.uint, &[v_plo, v_lo_mask]);
+            let v_tie_lo = l.op(Op::IEqual, l.t.bool, &[v_lo_and, v_lo_half]);
+            let k33 = l.u(0x20);
+            let v_sh2_raw = l.op(Op::ISub, l.t.uint, &[v_sh_c, k33]);
+            let k34 = l.u(0x1);
+            let v_sh2 = l.op(Op::Select, l.t.uint, &[v_sh_is_hi, v_sh2_raw, k34]);
+            let k35 = l.u(0xfffff);
+            let v_hi_m = l.op(Op::BitwiseAnd, l.t.uint, &[v_phi, k35]);
+            let k36 = l.u(0x100000);
+            let v_hi_sig = l.op(Op::BitwiseOr, l.t.uint, &[v_hi_m, k36]);
+            let k37 = l.u(0x20);
+            let v_hi_shr = l.op(Op::ISub, l.t.uint, &[k37, v_sh2]);
+            let k38 = l.u(0xffffffff);
+            let v_hi_mask = l.op(Op::ShiftRightLogical, l.t.uint, &[k38, v_hi_shr]);
+            let k39 = l.u(0x1);
+            let v_hi_m1 = l.op(Op::ISub, l.t.uint, &[v_sh2, k39]);
+            let k40 = l.u(0x1);
+            let v_hi_half = l.op(Op::ShiftLeftLogical, l.t.uint, &[k40, v_hi_m1]);
+            let v_hi_and = l.op(Op::BitwiseAnd, l.t.uint, &[v_hi_sig, v_hi_mask]);
+            let v_hi_eq = l.op(Op::IEqual, l.t.bool, &[v_hi_and, v_hi_half]);
+            let k41 = l.u(0x0);
+            let v_lo_z = l.op(Op::IEqual, l.t.bool, &[v_plo, k41]);
+            let v_tie_hi = l.op(Op::LogicalAnd, l.t.bool, &[v_lo_z, v_hi_eq]);
+            let v_is_tie = l.op(Op::Select, l.t.bool, &[v_sh_is_hi, v_tie_hi, v_tie_lo]);
+            let v_d0 = l.dk(0x0);
+            let v_pmul = l.op(Op::FMul, f64t, &[v_x, v_y]);
+            let v_np = l.op(Op::FNegate, f64t, &[v_pmul]);
+            let v_pe_raw = l.ext(f64t, Glsl::Fma, &[v_x, v_y, v_np]);
+            let v_p_z = l.op(Op::FOrdEqual, l.t.bool, &[v_pmul, v_d0]);
+            let v_x_nz = l.op(Op::FOrdNotEqual, l.t.bool, &[v_x, v_d0]);
+            let v_y_nz = l.op(Op::FOrdNotEqual, l.t.bool, &[v_y, v_d0]);
+            let v_xy_nz = l.op(Op::LogicalAnd, l.t.bool, &[v_x_nz, v_y_nz]);
+            let v_p_uf = l.op(Op::LogicalAnd, l.t.bool, &[v_p_z, v_xy_nz]);
+            let v_xv2 = l.op(Op::Bitcast, v2u, &[v_x]);
+            let v_xhi = l.m.value(Op::CompositeExtract, l.t.uint, &[v_xv2, 1]);
+            let v_yv2 = l.op(Op::Bitcast, v2u, &[v_y]);
+            let v_yhi = l.m.value(Op::CompositeExtract, l.t.uint, &[v_yv2, 1]);
+            let v_xysgn = l.op(Op::BitwiseXor, l.t.uint, &[v_xhi, v_yhi]);
+            let k42 = l.u(0x80000000);
+            let v_psgn = l.op(Op::BitwiseAnd, l.t.uint, &[v_xysgn, k42]);
+            let k43 = l.u(0x1);
+            let v_pe_uf_v2 = l.op(Op::CompositeConstruct, v2u, &[k43, v_psgn]);
+            let v_pe_uf = l.op(Op::Bitcast, f64t, &[v_pe_uf_v2]);
+            let v_pe = l.op(Op::Select, f64t, &[v_p_uf, v_pe_uf, v_pe_raw]);
+            let v_ssum = l.op(Op::FAdd, f64t, &[v_pmul, v_z]);
+            let v_sv = l.op(Op::FSub, f64t, &[v_ssum, v_pmul]);
+            let v_s_sv = l.op(Op::FSub, f64t, &[v_ssum, v_sv]);
+            let v_p_err = l.op(Op::FSub, f64t, &[v_pmul, v_s_sv]);
+            let v_z_err = l.op(Op::FSub, f64t, &[v_z, v_sv]);
+            let v_se = l.op(Op::FAdd, f64t, &[v_p_err, v_z_err]);
+            let v_s_df = l.op(Op::FSub, f64t, &[v_ssum, v_f_plain]);
+            let v_s_df_se = l.op(Op::FAdd, f64t, &[v_s_df, v_se]);
+            let v_rem = l.op(Op::FAdd, f64t, &[v_s_df_se, v_pe]);
+            let v_rem_nz = l.op(Op::FOrdNotEqual, l.t.bool, &[v_rem, v_d0]);
+            let v_rem_pos = l.op(Op::FOrdGreaterThan, l.t.bool, &[v_rem, v_d0]);
+            let v_phi_pos = l.op(Op::FOrdGreaterThan, l.t.bool, &[v_f_plain, v_d0]);
+            let v_same_sgn = l.op(Op::LogicalEqual, l.t.bool, &[v_rem_pos, v_phi_pos]);
+            let v_adj1 = l.op(Op::LogicalAnd, l.t.bool, &[v_in_rng, v_is_tie]);
+            let v_do_adj = l.op(Op::LogicalAnd, l.t.bool, &[v_adj1, v_rem_nz]);
+            let k44 = l.u(0x1);
+            let v_lo_inc = l.op(Op::IAdd, l.t.uint, &[v_plo, k44]);
+            let k45 = l.u(0xffffffff);
+            let v_lo_max = l.op(Op::IEqual, l.t.bool, &[v_plo, k45]);
+            let k46 = l.u(0x1);
+            let k47 = l.u(0x0);
+            let v_c_inc = l.op(Op::Select, l.t.uint, &[v_lo_max, k46, k47]);
+            let v_hi_inc = l.op(Op::IAdd, l.t.uint, &[v_phi, v_c_inc]);
+            let k48 = l.u(0x1);
+            let v_lo_dec = l.op(Op::ISub, l.t.uint, &[v_plo, k48]);
+            let k49 = l.u(0x1);
+            let k50 = l.u(0x0);
+            let v_c_dec = l.op(Op::Select, l.t.uint, &[v_lo_z, k49, k50]);
+            let v_hi_dec = l.op(Op::ISub, l.t.uint, &[v_phi, v_c_dec]);
+            let v_n_lo = l.op(Op::Select, l.t.uint, &[v_same_sgn, v_lo_inc, v_lo_dec]);
+            let v_n_hi = l.op(Op::Select, l.t.uint, &[v_same_sgn, v_hi_inc, v_hi_dec]);
+            let v_adj_lo = l.op(Op::Select, l.t.uint, &[v_do_adj, v_n_lo, v_plo]);
+            let v_adj_hi = l.op(Op::Select, l.t.uint, &[v_do_adj, v_n_hi, v_phi]);
+            let v_adj_v2 = l.op(Op::CompositeConstruct, v2u, &[v_adj_lo, v_adj_hi]);
+            let v_p_adj = l.op(Op::Bitcast, f64t, &[v_adj_v2]);
+            let k51 = l.dk(0x37f0000000000000);
+            let v_f_post = l.op(Op::FMul, f64t, &[v_p_adj, k51]);
+            let v_f_dn = l.op(Op::Select, f64t, &[v_big, v_f_pre, v_f_post]);
+            let v_sc = l.op(Op::Select, f64t, &[v_scale_up, v_f_up, v_f_dn]);
+            let v_r = l.op(Op::Select, f64t, &[v_vcc_b, v_sc, v_f_plain]);
+            l.write_f64(w, v_r)
+        })(),
         // 32-bit add/sub without carry; clamp saturates the signed result, toward x's sign
         "v_add_nc_i32" | "v_sub_nc_i32" => (|| {
             let (x, y) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
@@ -1108,4 +1364,15 @@ fn src64_words(l: &mut Lower, w: &V, k: usize) -> R<(Id, Id)> {
         return Ok((l.u(x), l.u(0)));
     }
     Ok((l.word(&o, 0)?, l.word(&o, 1)?))
+}
+
+// This lane's VCC bit
+fn vcc_bit(l: &mut Lower) -> Id {
+    let lo = l.get(victory_shader::ir::Reg::S(106));
+    let hi = if l.wave64 {
+        Some(l.get(victory_shader::ir::Reg::S(107)))
+    } else {
+        None
+    };
+    l.lane_bit(lo, hi)
 }

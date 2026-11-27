@@ -339,7 +339,7 @@ def run_f64_u(ux: int, uy: int, uz: int, vcc: bool, insn: str = "v_div_fmas_f64 
         vcc_set,
         insn,
     ])
-    mrt0 = _eval_spv_f64_mrt0(spv)
+    mrt0 = si.run_fragment(spv)["%out_mrt0"]
     return ((mrt0[1] & 0xFFFFFFFF) << 32) | (mrt0[0] & 0xFFFFFFFF)
 
 
