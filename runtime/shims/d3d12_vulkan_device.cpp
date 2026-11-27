@@ -1484,6 +1484,18 @@ struct DeviceState {
         ++window.pages_copied;
     }
 
+    // The bytes [begin, end) of a section page, written by DirectStorage, into its slot: the rest of the slot keeps what
+    // the GPU wrote there
+    void copy_window_bytes(const SectionPage& page, std::uint32_t slot, std::uint32_t begin, std::uint32_t end) {
+        end = std::min<std::uint32_t>(end, Window::kPage);
+        if (!page.section || begin >= end) return;
+        std::uint64_t size = 0;
+        const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(page.section, size));
+        if (!view || page.offset + Window::kPage > size) return;
+        std::memcpy(slot_mapped(slot) + begin, view + page.offset + begin, end - begin);
+        ++window.pages_copied;
+    }
+
     // DEBUG (BOOTYTRAP_GPU_MARKERS): a section page (title memory XMem maps for the GPU) copied into its slot again,
     // as DirectStorage's writes are, while the slot holds GPU writes made since its last copy: they are lost (sp107:
     // BVH node headers a pass wrote read back as the buffer's initial boxes)
@@ -1780,9 +1792,13 @@ struct DeviceState {
             }
             if (e.va == ~std::uint64_t(0)) {  // DirectStorage wrote the page: its copy, if it has one, follows
                 if (const auto it = window.backed.find({e.section, e.offset}); it != window.backed.end()) {
-                    section_recopy_check = recopy_check_on();
-                    copy_window_page({e.section, e.offset}, it->second.slot);
-                    section_recopy_check = false;
+                    if (e.begin == 0 && e.end >= Window::kPage) {
+                        section_recopy_check = recopy_check_on();
+                        copy_window_page({e.section, e.offset}, it->second.slot);
+                        section_recopy_check = false;
+                    } else {
+                        copy_window_bytes({e.section, e.offset}, it->second.slot, e.begin, e.end);
+                    }
                 }
                 continue;
             }
@@ -12087,6 +12103,69 @@ void* title_upload_block(std::size_t bytes) {
     std::uint8_t* p = g_upload_base + g_upload_next;
     g_upload_next += bytes;
     return p;
+}
+
+// A title page the GPU writes in place (XboxBvhBuilder's rehydration and copies) seen by the GPU as itself, not as a
+// window copy: the 2 MiB of XMem's persistent view of its section around it, imported as GPU memory
+// (VK_EXT_external_memory_host), so the title's CPU reads see what the GPU wrote, as in the console's one memory (crash
+// A: the game picks the BVHs to rehydrate by the header bit the GPU clears). Chunks stay imported; a failed one is not
+// tried again.
+bool import_title_page(void* section, std::uint64_t offset, std::uint64_t& memory, std::uint64_t& memory_offset) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->get_host_pointer_properties || !state->info.host_pointer_alignment) return false;
+    constexpr std::uint64_t kChunk = 2ull << 20;
+    std::uint64_t size = 0;
+    auto* view = static_cast<std::uint8_t*>(rt::d3d12_xs::gpu_section_view(section, size));
+    if (!view || offset >= size) return false;
+    const std::uint64_t base = offset & ~(kChunk - 1);
+    const std::uint64_t bytes = std::min(kChunk, size - base);
+    static std::mutex mutex;
+    static std::map<std::pair<void*, std::uint64_t>, VkDeviceMemory> chunks;
+    std::lock_guard lock(mutex);
+    const auto found = chunks.find({section, base});
+    VkDeviceMemory got = found != chunks.end() ? found->second : VK_NULL_HANDLE;
+    if (found == chunks.end()) {
+        void* const host = view + base;
+        const VkDeviceSize alignment = state->info.host_pointer_alignment;
+        VkMemoryHostPointerPropertiesEXT properties{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        const bool aligned = !((reinterpret_cast<std::uintptr_t>(host) | bytes) & (alignment - 1));
+        const std::uint32_t types =
+            aligned && state->get_host_pointer_properties(state->info.device,
+                                                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host,
+                                                          &properties) == VK_SUCCESS
+                ? properties.memoryTypeBits & state->window.memory_types
+                : 0;
+        VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+        import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        import.pHostPointer = host;
+        VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &import};
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        for (const VkMemoryPropertyFlags want :
+             {VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+              VkMemoryPropertyFlags(0)}) {
+            for (std::uint32_t i = 0; i < state->memory.memoryTypeCount && !got; ++i) {
+                if (!(types & (1u << i)) || (state->memory.memoryTypes[i].propertyFlags & want) != want) continue;
+                VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
+                allocate.allocationSize = bytes;
+                allocate.memoryTypeIndex = i;
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::host_import);
+                if (state->context->vk.vkAllocateMemory(state->info.device, &allocate, nullptr, &got) != VK_SUCCESS)
+                    got = VK_NULL_HANDLE;
+            }
+            if (got) break;
+        }
+        chunks[{section, base}] = got;
+        static std::atomic<int> told{0};
+        if (!got && told.fetch_add(1, std::memory_order_relaxed) < 8)
+            BT_WARN("d3d12", "title page import failed: section %p + 0x%llx (%llu KiB, types 0x%x, aligned %d)\n",
+                    section, (unsigned long long)base, (unsigned long long)(bytes >> 10), types, aligned ? 1 : 0);
+        else if (got && (chunks.size() & (chunks.size() - 1)) == 0)
+            BT_INFO("d3d12", "title pages the GPU writes, imported: %zu chunks of 2 MiB\n", chunks.size());
+    }
+    if (!got) return false;
+    memory = reinterpret_cast<std::uint64_t>(got);
+    memory_offset = offset - base;
+    return true;
 }
 
 void release_title_upload_block(void* block, std::size_t bytes) {
