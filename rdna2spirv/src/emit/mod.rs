@@ -42,47 +42,160 @@ pub fn translate_built(
 ) -> Result<Vec<u32>, String> {
     // RDNA2SPIRV_CONSOLE=1: console mode for every program, to check it on the GPU tests
     if std::env::var_os("RDNA2SPIRV_CONSOLE").is_some() {
-        return console(src, program, s);
+        return console(src, program, s, &vec![true; program.blocks.len()]);
     }
     let lane = (|| {
         let g = crate::structurize::structurize(program.blocks.len(), s)?;
         if crate::structurize::violations(&g).is_empty() {
-            return compute::compute_module(src, program, s, Some(&g), None, false);
+            return compute::compute_module(src, program, s, Some(&g), None, &[]);
         }
         let terms = crate::structurize::lane_terms(program.blocks.len(), s)?;
         let succ: Vec<Vec<usize>> = terms.iter().map(|x| x.succ()).collect();
         let items = crate::cfg_structure::structure(&succ).ok_or("irreducible")?;
-        compute::compute_module(src, program, s, None, Some((&terms, &items)), false)
+        compute::compute_module(src, program, s, None, Some((&terms, &items)), &[])
     })();
     match lane {
-        // A whole-wave section the per-lane form can't express: the console wave's own control flow
+        // A whole-wave section the per-lane form can't express: the console wave's own control flow around it
         Err(e) if e.contains("wave-section:") => {
-            console(src, program, s).map_err(|c| format!("{e}; console: {c}"))
+            let regions = console_regions(program, s);
+            if std::env::var_os("RDNA2SPIRV_DEBUG_REGION").is_some() {
+                let k = regions.iter().filter(|&&r| r).count();
+                eprintln!(
+                    "{}: console region {k} of {} blocks",
+                    src.name,
+                    regions.len()
+                );
+            }
+            console(src, program, s, &regions)
+                .or_else(|r| {
+                    if std::env::var_os("RDNA2SPIRV_DEBUG_REGION").is_some() {
+                        eprintln!("{}: region failed: {r}", src.name);
+                    }
+                    console(src, program, s, &vec![true; program.blocks.len()])
+                })
+                .map_err(|c| format!("{e}; console: {c}"))
         }
         r => r,
     }
 }
 
+// The blocks to run as the console wave: for each block with a whole-wave section that not every lane reaches, the
+// region from the nearest dominator every lane reaches to its immediate post-dominator, single entry and exit on the
+// console's graph (widened up the dominator tree until it is; at worst the whole program)
+fn console_regions(
+    program: &victory_shader::ir::Program,
+    s: &victory_shader::structure::Structured,
+) -> Vec<bool> {
+    let n = program.blocks.len();
+    let succ: Vec<Vec<usize>> = program.blocks.iter().map(|b| b.exit.successors()).collect();
+    let mut preds = vec![Vec::new(); n + 1];
+    for (b, ss) in succ.iter().enumerate() {
+        if ss.is_empty() {
+            preds[n].push(b);
+        }
+        for &t in ss {
+            preds[t].push(b);
+        }
+    }
+    // the reversed graph from a virtual exit n
+    let rev: Vec<Vec<usize>> = preds.clone();
+    let (idom, _) = crate::structurize::dominators(&succ, 0);
+    let (ipdom, _) = crate::structurize::dominators(&rev, n);
+    let whole = compute::whole_wave(program, s);
+    let mut mask = vec![false; n];
+    for b in 0..n {
+        if whole[b] || victory_shader::emit::wave::sections(program, b).is_empty() {
+            continue;
+        }
+        let mut d = b;
+        loop {
+            while !whole[d] {
+                match idom[d] {
+                    Some(up) if up != d => d = up,
+                    _ => break,
+                }
+            }
+            // the nearest post-dominator of d that also post-dominates b: b can come after d's own
+            let mut after_b = vec![false; n + 1];
+            let mut x = b;
+            while let Some(up) = ipdom[x].filter(|&u| u != x) {
+                after_b[up] = true;
+                x = up;
+                if up == n {
+                    break;
+                }
+            }
+            after_b[n] = true;
+            let mut p = ipdom[d].unwrap_or(n);
+            while !after_b[p] {
+                p = ipdom[p].filter(|&u| u != p).unwrap_or(n);
+            }
+            // forward from d, stopping at p
+            let mut region = vec![false; n];
+            let mut work = vec![d];
+            while let Some(x) = work.pop() {
+                if x == p || region[x] {
+                    continue;
+                }
+                region[x] = true;
+                work.extend(succ[x].iter().copied());
+            }
+            let sese = (0..n).all(|x| !region[x] || x == d || preds[x].iter().all(|&q| region[q]));
+            if sese || d == 0 {
+                if sese {
+                    for x in 0..n {
+                        mask[x] |= region[x];
+                    }
+                } else {
+                    mask.iter_mut().for_each(|m| *m = true);
+                }
+                break;
+            }
+            match idom[d] {
+                Some(up) if up != d => d = up,
+                _ => {
+                    mask.iter_mut().for_each(|m| *m = true);
+                    break;
+                }
+            }
+        }
+    }
+    mask
+}
+
+// Console terms in the `region` blocks, the per-lane ones elsewhere, structured by block number
 fn console(
     src: &crate::front::Source,
     program: &victory_shader::ir::Program,
     s: &victory_shader::structure::Structured,
+    region: &[bool],
 ) -> Result<Vec<u32>, String> {
     use victory_shader::ir::Exit;
+    let lane = if region.iter().all(|&r| r) {
+        Vec::new()
+    } else {
+        crate::structurize::lane_terms(program.blocks.len(), s)?
+    };
     let terms: Vec<Term> = program
         .blocks
         .iter()
-        .map(|b| match b.exit {
-            Exit::Jump(t) => Ok(Term::Jump(t)),
-            Exit::Branch { taken, not_taken } if taken == not_taken => Ok(Term::Jump(taken)),
-            Exit::Branch { taken, not_taken } => Ok(Term::Branch(taken, not_taken)),
-            Exit::End => Ok(Term::Return),
-            Exit::Indirect => Err("indirect branch (s_setpc)".to_string()),
+        .enumerate()
+        .map(|(i, b)| {
+            if !region[i] {
+                return Ok(lane[i].clone());
+            }
+            match b.exit {
+                Exit::Jump(t) => Ok(Term::Jump(t)),
+                Exit::Branch { taken, not_taken } if taken == not_taken => Ok(Term::Jump(taken)),
+                Exit::Branch { taken, not_taken } => Ok(Term::Branch(taken, not_taken)),
+                Exit::End => Ok(Term::Return),
+                Exit::Indirect => Err("indirect branch (s_setpc)".to_string()),
+            }
         })
         .collect::<Result<_, _>>()?;
     let succ: Vec<Vec<usize>> = terms.iter().map(|x| x.succ()).collect();
     let items = crate::cfg_structure::structure(&succ).ok_or("irreducible")?;
-    compute::compute_module(src, program, s, None, Some((&terms, &items)), true)
+    compute::compute_module(src, program, s, None, Some((&terms, &items)), region)
 }
 
 // M1: the structured graph alone, every condition and selector undefined, for spirv-val to judge the structure
