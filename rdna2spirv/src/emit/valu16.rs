@@ -22,10 +22,17 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let r = l.out_f(v, f);
             l.write_v(w, 0, r)
         })(),
+        // Rounded, then the omod on the f16 (f16_omod), then the clamp, as an RX 6800 applies them
         "v_cvt_f16_f32" => (|| {
             let f = l.src_f(v, 0)?;
-            let f = l.f16_omod_clamp(w, f);
             let h = l.f16_res(f);
+            let mut h = l.f16_omod(v.omod, h);
+            if v.clamp {
+                let f = l.f16_to_f32(h);
+                let (z, o) = (l.fk(0.0), l.fk(1.0));
+                let c = l.ext(l.t.float, Glsl::FClamp, &[f, z, o]);
+                h = l.f16_bits(c, false);
+            }
             l.write_half(w, h)
         })(),
         "v_cvt_pkrtz_f16_f32" => (|| {
@@ -255,12 +262,56 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let r = l.uop(Op::BitwiseOr, &[halves[0], hi]);
             l.write_v(w, 0, r)
         })(),
+        // Measured on gfx1036 (runtime/test/shaders/ps_valu16_mad_sel.asm): op_sel bit 2 adds S2's high half
+        // zero-extended (the i16 op too), clamp saturates the 32-bit sum, op_sel bit 3 shifts the result into D's
+        // high half
         "v_mad_u32_u16" | "v_mad_i32_i16" => (|| {
             let signed = name == "v_mad_i32_i16";
             let (a, b) = (l.half_int(w, 0, signed)?, l.half_int(w, 1, signed)?);
-            let c = l.src_u(v, 2)?;
+            let mut c = l.src_u(v, 2)?;
+            if v.opsel >> 2 & 1 != 0 {
+                let k16 = l.u(16);
+                c = l.uop(Op::ShiftRightLogical, &[c, k16]);
+            }
             let p = l.uop(Op::IMul, &[a, b]);
-            let r = l.uop(Op::IAdd, &[p, c]);
+            let mut r = l.uop(Op::IAdd, &[p, c]);
+            if v.clamp {
+                let wide = l.t.ulong;
+                let pw = if signed {
+                    let slong = l.m.int(64, true);
+                    let sint = l.sint();
+                    let ps = l.op(Op::Bitcast, sint, &[p]);
+                    let pl = l.op(Op::SConvert, slong, &[ps]);
+                    let cw = if v.opsel >> 2 & 1 != 0 {
+                        let cl = l.op(Op::UConvert, wide, &[c]);
+                        l.op(Op::Bitcast, slong, &[cl])
+                    } else {
+                        let cs = l.op(Op::Bitcast, sint, &[c]);
+                        l.op(Op::SConvert, slong, &[cs])
+                    };
+                    let sum = l.op(Op::IAdd, slong, &[pl, cw]);
+                    let (lo, hi) = (
+                        l.m.constant64(slong, (i32::MIN as i64) as u64),
+                        l.m.constant64(slong, i32::MAX as u64),
+                    );
+                    let below = l.bop(Op::SLessThan, &[sum, lo]);
+                    let above = l.bop(Op::SGreaterThan, &[sum, hi]);
+                    let s1 = l.op(Op::Select, slong, &[below, lo, sum]);
+                    l.op(Op::Select, slong, &[above, hi, s1])
+                } else {
+                    let pl = l.op(Op::UConvert, wide, &[p]);
+                    let cl = l.op(Op::UConvert, wide, &[c]);
+                    let sum = l.op(Op::IAdd, wide, &[pl, cl]);
+                    let hi = l.ul(u64::from(u32::MAX));
+                    let above = l.bop(Op::UGreaterThan, &[sum, hi]);
+                    l.op(Op::Select, wide, &[above, hi, sum])
+                };
+                r = l.op(Op::UConvert, l.t.uint, &[pw]);
+            }
+            if v.opsel >> 3 & 1 != 0 {
+                let k16 = l.u(16);
+                r = l.uop(Op::ShiftLeftLogical, &[r, k16]);
+            }
             l.write_v(w, 0, r)
         })(),
         "v_fma_mix_f32" => (|| {
@@ -394,6 +445,24 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                 let one = l.bop(Op::IEqual, &[h, k1]);
                 h = l.select_u(one, kb, h);
             }
+            l.write_half(w, h)
+        })(),
+        "v_med3_f16" | "v_min3_f16" | "v_max3_f16" => (|| {
+            let (a, b, c) = (l.half_f(w, 0)?, l.half_f(w, 1)?, l.half_f(w, 2)?);
+            let r = match name {
+                "v_med3_f16" => l.med3(a, b, c),
+                _ => {
+                    let g = if name == "v_max3_f16" {
+                        Glsl::NMax
+                    } else {
+                        Glsl::NMin
+                    };
+                    let r = l.ext(l.t.float, g, &[a, b]);
+                    l.ext(l.t.float, g, &[r, c])
+                }
+            };
+            let r = l.f16_omod_clamp(w, r);
+            let h = l.f16_res(r);
             l.write_half(w, h)
         })(),
         // Rounded once to f16 (tools/rdna2spirv.py fma_f16_odd); fmac accumulates into the destination's low half
@@ -866,6 +935,50 @@ impl Lower<'_> {
             f = self.fop(Op::FNegate, &[f]);
         }
         Ok(f)
+    }
+
+    // mul:2 / mul:4 / div:2 on rounded f16 bits, as measured on RDNA2 (tools/rdna2spirv.py f16_omod): the IEEE-off,
+    // f16-denormals-flushed mode a compiler emits an omod for, so a zero or denormal gives +0, div:2 of a smallest
+    // normal its signed zero, inf and NaN pass, and an overflow is ±inf (±65504 toward zero)
+    fn f16_omod(&mut self, omod: u8, h: Id) -> Id {
+        let d: i32 = match omod & 3 {
+            0 => return h,
+            1 => 1,
+            2 => 2,
+            _ => -1,
+        };
+        let k10 = self.u(10);
+        let sh = self.uop(Op::ShiftRightLogical, &[h, k10]);
+        let k31 = self.u(31);
+        let e = self.uop(Op::BitwiseAnd, &[sh, k31]);
+        let special = self.bop(Op::IEqual, &[e, k31]);
+        let z = self.u(0);
+        let tiny = self.bop(Op::IEqual, &[e, z]);
+        let k8000 = self.u(0x8000);
+        let sign = self.uop(Op::BitwiseAnd, &[h, k8000]);
+        let scaled = if d < 0 {
+            let k = self.u(1 << 10);
+            let sub = self.uop(Op::ISub, &[h, k]);
+            let one = self.u(1);
+            let under = self.bop(Op::IEqual, &[e, one]);
+            self.select_u(under, sign, sub)
+        } else {
+            let k = self.u((d as u32) << 10);
+            let add = self.uop(Op::IAdd, &[h, k]);
+            let lim = self.u(31 - d as u32);
+            let over = self.bop(Op::UGreaterThanEqual, &[e, lim]);
+            let k7c = self.u(0x7C00);
+            let mut inf = self.uop(Op::BitwiseOr, &[sign, k7c]);
+            if self.round_mode {
+                let k7b = self.u(0x7BFF);
+                let top = self.uop(Op::BitwiseOr, &[sign, k7b]);
+                let tz = self.toward_zero();
+                inf = self.select_u(tz, top, inf);
+            }
+            self.select_u(over, inf, add)
+        };
+        let r = self.select_u(tiny, z, scaled);
+        self.select_u(special, h, r)
     }
 
     fn f16_omod_clamp(&mut self, w: &V, mut f: Id) -> Id {

@@ -21,3 +21,6 @@ Kept as close to upstream as we can, so later upstream revisions can be merged i
   `MAX_MEMO` slots (a collision overwrites; the map cleared itself when full and recomputed), and `implies` walks the
   two BDDs for a lane with `a` and not `b` instead of building `a & !b`. The 2,705 FSPX modules are byte-identical;
   rdna2spirv's FSPX census 110.5 s -> 70.6 s.
+- `src/gfx10/fields.rs` (2026-11-27, correctness): `image_addr_dwords` keeps an a16 sample's derivatives a dword
+  each (they were counted as f16 pairs); without G16 only the coordinates and LOD/clamp are packed (LLVM AMDGPU
+  `getAddrSizeMIMGOp`, llvm-mc's gfx1013 operand check).

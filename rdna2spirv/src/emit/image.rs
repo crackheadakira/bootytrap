@@ -144,7 +144,7 @@ fn decode(inst: &Inst) -> Result<Img, &'static str> {
 }
 
 impl Lower<'_> {
-    fn sint(&mut self) -> Id {
+    pub(super) fn sint(&mut self) -> Id {
         self.m.int(32, true)
     }
 
@@ -631,11 +631,10 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
         _ if name.starts_with("image_atomic_") => {
             atomic(l, inst, &name["image_atomic_".len()..], guard)
         }
-        "image_sample" | "image_sample_lz" | "image_sample_l" | "image_sample_b"
-        | "image_sample_c_lz" | "image_sample_c_l" | "image_sample_c" | "image_gather4_lz"
-        | "image_gather4_lz_o" | "image_gather4_l" | "image_gather4_l_o" => {
+        "image_gather4_lz" | "image_gather4_lz_o" | "image_gather4_l" | "image_gather4_l_o" => {
             sample(l, inst, name, guard)
         }
+        _ if name.starts_with("image_sample") => sample(l, inst, name, guard),
         _ => return None,
     };
     Some(r)
@@ -904,36 +903,55 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
     Ok(())
 }
 
-// Compute programs have no derivatives: implicit forms sample LOD 0, or the bias (tools/rdna2spirv.py image_op).
-// 2D explicit-LOD samples and 2D gathers pick the view class from FORMAT; the rest read the float view
+// Address order (GFX10 MIMG): texel offset, bias, z-compare, gradients, coordinates, then LOD or clamp. In a pixel
+// shader the implicit forms take their LOD from derivatives; compute programs have none, so those sample LOD 0, or
+// the bias, raised to the clamp (tools/rdna2spirv.py image_op). 2D samples without a bias, clamp, gradients or
+// offset, and 2D gathers, pick the view class from FORMAT; the rest read the float view
 fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     let img = decode(inst).map_err(|why| {
         l.unsupported.insert(format!("{}:{why}", inst.name()));
     })?;
-    let offset_form = name.ends_with("_o");
-    let kind = name
-        .trim_start_matches("image_sample")
-        .trim_start_matches("image_gather4")
-        .trim_end_matches("_o");
     let gather = name.starts_with("image_gather4");
+    let mut kind = name
+        .trim_start_matches("image_sample")
+        .trim_start_matches("image_gather4");
+    let offset_form = kind.ends_with("_o");
+    kind = kind.trim_end_matches("_o");
+    let clamp = kind.ends_with("_cl");
+    kind = kind.trim_end_matches("_cl");
     if img.glc {
-        l.unsupported.insert(format!(
-            "{}:{}",
-            inst.name(),
-            if img.glc { "glc" } else { "d16" }
-        ));
+        l.unsupported.insert(format!("{}:glc", inst.name()));
+        return Err(());
+    }
+    if !matches!(
+        kind,
+        "" | "_lz" | "_l" | "_b" | "_c" | "_c_lz" | "_c_l" | "_c_b" | "_d"
+    ) {
         return Err(());
     }
     let n = img.view.coords();
+    let has_bias = matches!(kind, "_b" | "_c_b");
+    let compare = kind.starts_with("_c");
+    let grads = kind == "_d";
+    let grad_width = match img.view {
+        View::D1 => 1,
+        View::D3 => 3,
+        _ => 2,
+    };
+    if grads && img.cube {
+        return Err(());
+    }
     let words: Vec<Id> = img.addr.iter().map(|&r| l.get(r)).collect();
     let mut f: Vec<Id> = if img.a16 {
-        // tools/rdna2spirv.py: a z-compare keeps its whole dword, a bias is the low half of its own, the
-        // coordinates and LOD come in f16 pairs, low half first
-        let whole = usize::from(kind == "_b") + usize::from(kind.starts_with("_c"));
+        // tools/rdna2spirv.py: a texel offset, z-compare and gradients keep a whole dword, a bias is the low half
+        // of its own, the coordinates and LOD or clamp come in f16 pairs, low half first
+        let w_off = usize::from(offset_form);
+        let w_bias = usize::from(has_bias);
+        let whole = w_off + w_bias + usize::from(compare) + if grads { 2 * grad_width } else { 0 };
         let v2 = l.m.vector(l.t.float, 2);
         let mut out = Vec::new();
         for (i, &w) in words.iter().enumerate() {
-            let bias = kind == "_b" && i == 0;
+            let bias = (w_off..w_off + w_bias).contains(&i);
             if i < whole && !bias {
                 out.push(l.tof(w));
                 continue;
@@ -947,42 +965,61 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     } else {
         words.iter().map(|&w| l.tof(w)).collect()
     };
-    // Address order: texel offset (a whole dword, x in [5:0] and y in [13:8], signed), bias, z-compare, coordinates,
-    // LOD
+    // The texel offset: signed 6-bit fields, x in [5:0], y in [13:8], z in [21:16]
     let offset = if offset_form {
-        if img.a16 || f.is_empty() {
+        if f.is_empty() {
             return Err(());
         }
         let word = l.tou(f.remove(0));
         let k6 = l.u(6);
         let sint = l.sint();
-        let parts: Vec<Id> = [0u32, 8]
-            .iter()
-            .map(|&o| {
-                let ko = l.u(o);
+        let comps = match img.view {
+            View::D1 => 1,
+            View::D3 => 3,
+            _ => 2,
+        };
+        let parts: Vec<Id> = (0..comps)
+            .map(|k| {
+                let ko = l.u(8 * k);
                 let v = l.uop(Op::BitFieldSExtract, &[word, ko, k6]);
                 l.op(Op::Bitcast, sint, &[v])
             })
             .collect();
-        let v2 = l.m.vector(sint, 2);
         l.need(Capability::ImageGatherExtended);
-        Some(l.op(Op::CompositeConstruct, v2, &parts))
+        Some(if comps == 1 {
+            parts[0]
+        } else {
+            let vt = l.m.vector(sint, comps);
+            l.op(Op::CompositeConstruct, vt, &parts)
+        })
     } else {
         None
     };
-    let bias = if kind == "_b" {
-        Some(f.remove(0))
-    } else {
-        None
-    };
-    let dref = if kind.starts_with("_c") {
-        Some(f.remove(0))
+    let bias = if has_bias { Some(f.remove(0)) } else { None };
+    let dref = if compare { Some(f.remove(0)) } else { None };
+    let gradients = if grads {
+        if f.len() < 2 * grad_width {
+            return Err(());
+        }
+        let g: Vec<Id> = f.drain(..2 * grad_width).collect();
+        let dx = l.vec_of(l.t.float, &g[..grad_width]);
+        let dy = l.vec_of(l.t.float, &g[grad_width..]);
+        Some((dx, dy))
     } else {
         None
     };
     if f.len() < n {
         return Err(());
     }
+    let minlod = if clamp {
+        if !matches!(kind, "" | "_b" | "_c" | "_c_b" | "_d") {
+            return Err(());
+        }
+        l.need(Capability::MinLod);
+        Some(*f.get(n).ok_or(())?)
+    } else {
+        None
+    };
     if img.cube {
         let one = l.fk(1.0);
         let s = l.fop(Op::FSub, &[f[0], one]);
@@ -997,12 +1034,62 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         f[1] = t;
         f[2] = layer;
     }
+    let implicit = l.frag.is_some() && matches!(kind, "" | "_b" | "_c" | "_c_b") && !gather;
     let lod = match kind {
         "_l" | "_c_l" => *f.get(n).ok_or(())?,
-        "_b" => bias.ok_or(())?,
+        "_b" | "_c_b" => bias.ok_or(())?,
         _ => l.fk(0.0),
     };
+    // Without derivatives the clamp raises the base LOD
+    let lod = match minlod {
+        Some(m) if !implicit && !grads => {
+            l.ext(l.t.float, crate::spirv::enums::Glsl::FMax, &[lod, m])
+        }
+        _ => lod,
+    };
     let uv = l.vec_of(l.t.float, &f[..n]);
+    let typed = img.view == View::D2
+        && (gather || (matches!(kind, "" | "_l" | "_lz") && !clamp && offset.is_none()));
+    // Derivatives before the per-format branch, where they would be taken in divergent control flow
+    let typed_grads = if typed && implicit {
+        let vt = l.m.vector(l.t.float, 2);
+        Some((l.op(Op::DPdx, vt, &[uv]), l.op(Op::DPdy, vt, &[uv])))
+    } else {
+        None
+    };
+    // Image operands in mask order: Bias or Lod or Grad, Offset, MinLod
+    let operands = move |l: &mut Lower| -> Vec<Id> {
+        let mut mask = 0;
+        let mut vals = Vec::new();
+        if let Some((dx, dy)) = gradients.or(typed_grads) {
+            mask |= ImageOperands::Grad.word();
+            vals.extend([dx, dy]);
+        } else if implicit {
+            if let Some(b) = bias {
+                mask |= ImageOperands::Bias.word();
+                vals.push(b);
+            }
+        } else {
+            mask |= ImageOperands::Lod.word();
+            vals.push(lod);
+        }
+        if let Some(o) = offset {
+            mask |= ImageOperands::Offset.word();
+            vals.push(o);
+        }
+        if let Some(m) = minlod.filter(|_| implicit || grads) {
+            mask |= ImageOperands::MinLod.word();
+            vals.push(m);
+        }
+        let _ = l;
+        if mask == 0 {
+            return vec![];
+        }
+        let mut out = vec![mask];
+        out.extend(vals);
+        out
+    };
+    let explicit = !implicit || typed_grads.is_some() || grads;
     let index = l.desc_index(&img.rsrc, 8)?;
     let smp_index = l.desc_index(img.sampler.as_ref().ok_or(())?, 4)?;
     let smp = l.load_sampler(smp_index);
@@ -1018,9 +1105,15 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         }
         let im = l.load_image(Binding::Sampled(view, 0), index);
         let si = sampled(l, im, 0);
+        let mut ops = vec![si, uv, dref];
+        ops.extend(operands(l));
         let d = l.fop(
-            Op::ImageSampleDrefExplicitLod,
-            &[si, uv, dref, ImageOperands::Lod.word(), lod],
+            if explicit {
+                Op::ImageSampleDrefExplicitLod
+            } else {
+                Op::ImageSampleDrefImplicitLod
+            },
+            &ops,
         );
         // d16: the compare result as an f16 in the low half
         let u = if img.d16 {
@@ -1050,7 +1143,6 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         return gather_l(l, &img, index, uv, lod, offset, guard);
     }
     let component = img.dmask.trailing_zeros();
-    let typed = view == View::D2;
     let read = |l: &mut Lower, im: Id, class: u8| {
         let ty = l.component_type(class);
         let v4 = l.m.vector(ty, 4);
@@ -1066,10 +1158,16 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
                 None => l.op(Op::ImageGather, v4, &[si, uv, c]),
             }
         } else {
+            let mut ops = vec![si, uv];
+            ops.extend(operands(l));
             l.op(
-                Op::ImageSampleExplicitLod,
+                if explicit {
+                    Op::ImageSampleExplicitLod
+                } else {
+                    Op::ImageSampleImplicitLod
+                },
                 v4,
-                &[si, uv, ImageOperands::Lod.word(), lod],
+                &ops,
             )
         }
     };
