@@ -15,6 +15,55 @@ pub struct Source {
     pub cs: Option<Cs>,
     pub ps: Option<Ps>,
     pub vs: Option<Vs>,
+    pub gs: Option<Gs>,
+}
+
+#[derive(Clone)]
+pub struct Gs {
+    /// ISG1 registers and their system value (1 SV_Position), and OSG1's
+    pub ins: Vec<(u32, u32)>,
+    pub outs: Vec<(u32, u32)>,
+
+    /// Output registers per emitted vertex, and the vertices: one per `GS_OP_EMIT` message
+    pub nreg: u32,
+    pub maxv: u32,
+}
+
+// tools/rdna2spirv.py: a register is one input (SV_Position or not throughout), the emits bound the strip
+fn gs(path: &str, lst: &listing::Listing) -> Result<Gs, Unsupported> {
+    let bad = || Unsupported("gs signature".into());
+    let mut ins: Vec<(u32, u32)> = Vec::new();
+    for (reg, _, sv, _) in crate::dxbc::input_signature(path, &lst.name)? {
+        let (reg, sv) = (reg as u32, sv as u32);
+        match ins.iter().find(|i| i.0 == reg) {
+            Some(i) if (i.1 == 1) != (sv == 1) => return Err(bad()),
+            Some(_) => {}
+            None => ins.push((reg, sv)),
+        }
+    }
+    ins.sort_unstable();
+    let outs: Vec<(u32, u32)> = crate::dxbc::output_signature(path, &lst.name)?
+        .into_iter()
+        .map(|(r, sv)| (r as u32, sv as u32))
+        .collect();
+    if ins.is_empty() || outs.is_empty() {
+        return Err(bad());
+    }
+    let maxv = lst
+        .insns
+        .iter()
+        .filter(|i| i.op == "s_sendmsg" && i.operands.contains("GS_OP_EMIT"))
+        .count() as u32;
+    if !(1..=64).contains(&maxv) {
+        return Err(Unsupported("gs emit count".into()));
+    }
+    let nreg = outs.iter().map(|o| o.0).max().unwrap_or(0) + 1;
+    Ok(Gs {
+        ins,
+        outs,
+        nreg,
+        maxv,
+    })
 }
 
 #[derive(Clone)]
@@ -215,6 +264,11 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
     } else {
         None
     };
+    let gs = if stage == "gs" {
+        Some(gs(path, &lst)?)
+    } else {
+        None
+    };
     Ok(Source {
         name: lst.name,
         stage,
@@ -225,6 +279,7 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
         cs,
         ps,
         vs,
+        gs,
     })
 }
 
@@ -306,6 +361,7 @@ pub fn compute_of_text(
         cs: Some(cs),
         ps: None,
         vs: None,
+        gs: None,
     })
 }
 

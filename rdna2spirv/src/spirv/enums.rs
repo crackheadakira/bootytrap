@@ -20,6 +20,10 @@ macro_rules! spirv_enum {
 
 spirv_enum! {
     Op: u16, "Op" {
+        ConstantNull = 46,
+        CompositeInsert = 82,
+        EmitVertex = 218,
+        EndPrimitive = 219,
         BeginInvocationInterlockEXT = 5364,
         EndInvocationInterlockEXT = 5365,
         ImageQueryLod = 105,
@@ -228,6 +232,7 @@ spirv_enum! {
 
 spirv_enum! {
     Capability: u32, "Capability" {
+        Geometry = 2,
         ClipDistance = 32,
         CullDistance = 33,
         ShaderLayer = 69,
@@ -280,6 +285,7 @@ spirv_enum! {
 
 spirv_enum! {
     ExecutionModel: u32, "ExecutionModel" {
+        Geometry = 3,
         Vertex = 0,
         Fragment = 4,
         GLCompute = 5,
@@ -288,6 +294,10 @@ spirv_enum! {
 
 spirv_enum! {
     ExecutionMode: u32, "ExecutionMode" {
+        Invocations = 0,
+        Triangles = 22,
+        OutputVertices = 26,
+        OutputTriangleStrip = 29,
         PixelInterlockOrderedEXT = 5366,
         OriginUpperLeft = 7,
         DepthReplacing = 12,

@@ -27,6 +27,7 @@ enum Key {
     True,
     False,
     Undef(Id),
+    Null(Id),
 }
 
 #[derive(Default)]
@@ -192,6 +193,10 @@ impl Module {
         } else {
             self.intern(Key::False, Op::ConstantFalse, &[ty], true)
         }
+    }
+
+    pub fn constant_null(&mut self, ty: Id) -> Id {
+        self.intern(Key::Null(ty), Op::ConstantNull, &[ty], true)
     }
 
     pub fn undef(&mut self, ty: Id) -> Id {

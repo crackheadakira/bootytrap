@@ -67,11 +67,13 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         Fields::Valu(v) => valu(l, inst, name, v, guard),
         Fields::Buffer { .. } => super::buffer::lower(l, inst, name, guard).unwrap_or(Err(())),
         Fields::Image { .. } => super::image::lower(l, inst, name, guard).unwrap_or(Err(())),
+        Fields::Ds { .. } if l.geo.is_some() => l.gs_ds(inst, name, guard),
         Fields::Ds { .. } => super::lds::lower(l, inst, name, guard),
         Fields::Flat { .. } => super::global::lower(l, inst, name, guard),
         Fields::Vintrp { .. } if l.frag.is_some() => l.interp(inst, name, guard),
         Fields::Exp { .. } if l.frag.is_some() => l.export(inst, guard),
         Fields::Exp { .. } if l.vert.is_some() => l.vs_export(inst, guard),
+        Fields::Sopp { imm } if name == "s_sendmsg" && l.geo.is_some() => l.gs_sendmsg(*imm),
         // The end of a POPS section: the interlock ends at the shader's end, a longer section in the same order
         Fields::Sopp { imm }
             if name == "s_sendmsg"
