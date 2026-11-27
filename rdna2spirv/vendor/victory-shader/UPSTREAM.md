@@ -27,3 +27,5 @@ Kept as close to upstream as we can, so later upstream revisions can be merged i
 - `src/gfx10/opcodes.rs`, `src/gfx10/fields.rs` (2026-11-27): the VOP3 forms of `v_interp_p1_f32`, `v_interp_p2_f32`
   and `v_interp_mov_f32` (0x200-0x202, which carry clamp and omod), decoded like the f16 interpolations: source 0
   the attribute, source 1 the i/j VGPR, or for `v_interp_mov_f32` its vertex select as `Operand::Const`.
+- `src/gfx10/opcodes.rs` (2026-11-27): VOP3P 0x018 `v_dot8_i32_i4` was missing from the table (gfx1011+, LLVM
+  `VOP3PInstructions.td`).

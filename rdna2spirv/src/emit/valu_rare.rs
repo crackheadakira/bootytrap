@@ -12,6 +12,76 @@ type R<T = ()> = Result<T, ()>;
 pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
     let v = w.v;
     let r = match name {
+        // Integer dot products into a 32-bit accumulator, summed in 64 bits so clamp saturates the exact total; only
+        // the default op_sel/op_sel_hi and no source modifiers, as tools/rdna2spirv.py takes them
+        "v_dot2_i32_i16" | "v_dot2_u32_u16" | "v_dot4_i32_i8" | "v_dot4_u32_u8"
+        | "v_dot8_i32_i4" | "v_dot8_u32_u4" => (|| {
+            if v.opsel != 0
+                || v.opsel_hi != 0b111
+                || v.neg | v.neg_hi | v.abs != 0
+                || v.omod != 0
+                || v.sdwa.is_some()
+                || v.dpp.is_some()
+            {
+                return Err(());
+            }
+            let width: u32 = match &name[5..6] {
+                "2" => 16,
+                "4" => 8,
+                _ => 4,
+            };
+            let signed = name.ends_with("i16") || name.ends_with("i8") || name.ends_with("i4");
+            let (a, b, c) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let (long, sint) = if signed {
+                (l.m.int(64, true), l.sint())
+            } else {
+                (l.t.ulong, l.t.uint)
+            };
+            let widen = |l: &mut Lower, x: Id| {
+                if signed {
+                    let x = l.op(Op::Bitcast, sint, &[x]);
+                    l.op(Op::SConvert, long, &[x])
+                } else {
+                    l.op(Op::UConvert, long, &[x])
+                }
+            };
+            let ext = if signed {
+                Op::BitFieldSExtract
+            } else {
+                Op::BitFieldUExtract
+            };
+            let mut sum = widen(l, c);
+            let k = l.u(width);
+            for off in (0..32).step_by(width as usize) {
+                let o = l.u(off);
+                let x = l.uop(ext, &[a, o, k]);
+                let y = l.uop(ext, &[b, o, k]);
+                let (x, y) = (widen(l, x), widen(l, y));
+                let p = l.op(Op::IMul, long, &[x, y]);
+                sum = l.op(Op::IAdd, long, &[sum, p]);
+            }
+            if v.clamp {
+                let (lo, hi) = if signed {
+                    (
+                        l.m.constant64(long, (i32::MIN as i64) as u64),
+                        l.m.constant64(long, i32::MAX as u64),
+                    )
+                } else {
+                    (l.ul(0), l.ul(u64::from(u32::MAX)))
+                };
+                let (lt, gt) = if signed {
+                    (Op::SLessThan, Op::SGreaterThan)
+                } else {
+                    (Op::ULessThan, Op::UGreaterThan)
+                };
+                let below = l.bop(lt, &[sum, lo]);
+                let above = l.bop(gt, &[sum, hi]);
+                let s1 = l.op(Op::Select, long, &[below, lo, sum]);
+                sum = l.op(Op::Select, long, &[above, hi, s1]);
+            }
+            let r = l.op(Op::UConvert, l.t.uint, &[sum]);
+            l.write_v(w, 0, r)
+        })(),
         // 32-bit add/sub without carry; clamp saturates the signed result, toward x's sign
         "v_add_nc_i32" | "v_sub_nc_i32" => (|| {
             let (x, y) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
