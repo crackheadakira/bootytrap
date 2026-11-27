@@ -20,6 +20,7 @@ macro_rules! spirv_enum {
 
 spirv_enum! {
     Op: u16, "Op" {
+        ImageQueryLod = 105,
         ImageSampleImplicitLod = 87,
         ImageSampleDrefImplicitLod = 89,
         DPdx = 207,

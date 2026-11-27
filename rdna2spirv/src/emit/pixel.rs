@@ -32,6 +32,28 @@ pub struct Frag {
     /// The input value each plain v_mov_b32 copy holds
     roots: HashMap<Value, Value>,
     ij: [Option<Value>; 2],
+
+    /// Attributes read per vertex (PerVertexKHR): through an f16 interpolation, a p10/p20 vertex, both a flat and
+    /// an interpolated read, or an interpolation of an i/j the program computed (tools/rdna2spirv.py per_vertex)
+    per_vertex: BTreeSet<u32>,
+}
+
+// A v_interp's attribute, the register it interpolates with (or the vertex a mov selects), its `high` half
+fn interp_operands(inst: &Inst) -> Option<(u8, u8, bool, Operand)> {
+    match &inst.fields {
+        Fields::Vintrp {
+            src,
+            attr: Operand::Attr { index, chan, high },
+            ..
+        } => Some((*index, *chan, *high, *src)),
+        Fields::Valu(v) => match (v.src.first(), v.src.get(1)) {
+            (Some(Operand::Attr { index, chan, high }), Some(src)) => {
+                Some((*index, *chan, *high, *src))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 impl Frag {
@@ -60,6 +82,38 @@ impl Frag {
             }
         }
         let input = |r: u8| p.inputs.iter().find(|i| i.0 == Reg::V(r)).map(|i| i.1);
+        let ij = [input(0), input(1)];
+        let (mut flat, mut smooth, mut per_vertex) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+            let name = inst.name();
+            let Some((index, _, _, src)) = interp_operands(inst) else {
+                continue;
+            };
+            let n = u32::from(index);
+            match (name, src) {
+                ("v_interp_mov_f32", Operand::Const(2)) => {
+                    flat.insert(n);
+                }
+                ("v_interp_mov_f32", _) => {
+                    per_vertex.insert(n);
+                }
+                ("v_interp_p1_f32" | "v_interp_p2_f32", Operand::Vector { reg, .. }) => {
+                    smooth.insert(n);
+                    let which = usize::from(name == "v_interp_p2_f32");
+                    let root = inst
+                        .read(Reg::V(reg))
+                        .map(|v| roots.get(&v).copied().unwrap_or(v));
+                    if root.is_none() || root != ij[which] {
+                        per_vertex.insert(n);
+                    }
+                }
+                _ => {
+                    per_vertex.insert(n);
+                }
+            }
+        }
+        per_vertex.extend(flat.intersection(&smooth));
         Frag {
             facts,
             inputs: BTreeMap::new(),
@@ -77,7 +131,8 @@ impl Frag {
                 .flat_map(|b| &b.insts)
                 .any(|i| matches!(i.fields, Fields::Exp { .. })),
             roots,
-            ij: [input(0), input(1)],
+            ij,
+            per_vertex,
         }
     }
 }
@@ -173,22 +228,78 @@ impl Lower<'_> {
         if let Some(&v) = self.frag().inputs.get(&n) {
             return v;
         }
+        let per_vertex = self.frag().per_vertex.contains(&n);
         let v4 = self.m.vector(self.t.float, 4);
-        let ptr = self.m.pointer(StorageClass::Input, v4);
+        let ty = if per_vertex {
+            self.bary();
+            let k3 = self.u(3);
+            self.m.array(v4, k3)
+        } else {
+            v4
+        };
+        let ptr = self.m.pointer(StorageClass::Input, ty);
         let v = self.m.global_variable(ptr, StorageClass::Input);
         self.m.decorate(v, Decoration::Location, &[n]);
+        if per_vertex {
+            self.m.decorate(v, Decoration::PerVertexKHR, &[]);
+        }
         self.m.name(v, &format!("in_attr{n}"));
         self.interface.push(v);
         self.frag().inputs.insert(n, v);
         v
     }
 
-    fn attribute(&mut self, n: u32, chan: u32) -> Id {
+    // Channel `chan` of vertex `k`'s raw attribute word, or its f16 half `high` decoded
+    fn vertex_value(&mut self, n: u32, chan: u32, k: u32, half: Option<bool>) -> Id {
         let var = self.attr_var(n);
         let ptr = self.m.pointer(StorageClass::Input, self.t.float);
-        let k = self.u(chan);
-        let p = self.m.value(Op::AccessChain, ptr, &[var, k]);
-        self.m.value(Op::Load, self.t.float, &[p])
+        let (kk, kc) = (self.u(k), self.u(chan));
+        let p = self.m.value(Op::AccessChain, ptr, &[var, kk, kc]);
+        let f = self.m.value(Op::Load, self.t.float, &[p]);
+        match half {
+            None => f,
+            Some(high) => {
+                let v2 = self.m.vector(self.t.float, 2);
+                let u = self.tou(f);
+                let pair = self.ext(v2, Glsl::UnpackHalf2x16, &[u]);
+                self.m
+                    .value(Op::CompositeExtract, self.t.float, &[pair, u32::from(high)])
+            }
+        }
+    }
+
+    // BaryCoordKHR .y / .z: AMD's i and j, the weights of vertices 1 and 2
+    fn bary_weight(&mut self, which: u32) -> Id {
+        let bary = self.bary();
+        let v3 = self.m.vector(self.t.float, 3);
+        let bc = self.m.value(Op::Load, v3, &[bary]);
+        self.m
+            .value(Op::CompositeExtract, self.t.float, &[bc, which + 1])
+    }
+
+    /// Channel `chan` of attribute n interpolated at the pixel (flat: the provoking vertex's), the f16 `half` of
+    /// its raw word for the f16 forms: P0 + i(P1 - P0) + j(P2 - P0) per vertex, as AMD weighs it
+    fn attribute(&mut self, n: u32, chan: u32, flat: bool, half: Option<bool>) -> Id {
+        if !self.frag().per_vertex.contains(&n) {
+            let var = self.attr_var(n);
+            let ptr = self.m.pointer(StorageClass::Input, self.t.float);
+            let k = self.u(chan);
+            let p = self.m.value(Op::AccessChain, ptr, &[var, k]);
+            return self.m.value(Op::Load, self.t.float, &[p]);
+        }
+        let p0 = self.vertex_value(n, chan, 0, half);
+        if flat {
+            return p0;
+        }
+        let (i, j) = (self.bary_weight(0), self.bary_weight(1));
+        let p1 = self.vertex_value(n, chan, 1, half);
+        let p2 = self.vertex_value(n, chan, 2, half);
+        let d1 = self.fop(Op::FSub, &[p1, p0]);
+        let d2 = self.fop(Op::FSub, &[p2, p0]);
+        let m1 = self.fop(Op::FMul, &[d1, i]);
+        let s = self.fop(Op::FAdd, &[p0, m1]);
+        let m2 = self.fop(Op::FMul, &[d2, j]);
+        self.fop(Op::FAdd, &[s, m2])
     }
 
     // To the nearest f16 and back: a 16-bit interpolant only has f16 precision
@@ -201,37 +312,128 @@ impl Lower<'_> {
         self.m.value(Op::CompositeExtract, self.t.float, &[back, 0])
     }
 
-    /// v_interp_p1/p2_f32 of the hardware barycentric pair as the attribute interpolated (both write the whole
-    /// value), v_interp_mov_f32 p0 as the provoking vertex's, its input Flat
+    // The i (p1) or j (p2) a v_interp weighs with: the hardware pair as BaryCoordKHR, else the register's value
+    fn ij_weight(&mut self, inst: &Inst, reg: u8, which: usize) -> R<Id> {
+        let v = inst.read(Reg::V(reg)).ok_or(())?;
+        let f = self.frag();
+        let root = f.roots.get(&v).copied().unwrap_or(v);
+        if Some(root) == f.ij[which] {
+            return Ok(self.bary_weight(which as u32));
+        }
+        let u = self.get(Reg::V(reg));
+        Ok(self.tof(u))
+    }
+
+    /// The interpolations (VINTRP and VOP3 forms). A plain input: v_interp_p1/p2_f32 of the hardware pair both write
+    /// the attribute interpolated, v_interp_mov_f32 p0 the provoking vertex's (the input Flat). A per-vertex input:
+    /// p1 = P0 + I(P1 - P0) and p2 = D + J(P2 - P0) with the registers' I and J, as the hardware computes them; the
+    /// f16 forms the half interpolated (p1ll/p1lv an f32, p2_f16 an f16 in the low half, the high half kept); a mov
+    /// of p10 / p20 the delta P1 - P0 / P2 - P0. VOP3 clamp and omod apply to p2 and mov
     pub(super) fn interp(&mut self, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
-        let Fields::Vintrp { dst, src, attr } = inst.fields else {
-            return Err(());
+        let (index, chan, high, src) = interp_operands(inst).ok_or(())?;
+        let d = match &inst.fields {
+            Fields::Vintrp {
+                dst: Operand::Vector { reg, .. },
+                ..
+            } => *reg,
+            Fields::Valu(v) => match v.dst {
+                Some(Operand::Vector { reg, .. }) => reg,
+                _ => return Err(()),
+            },
+            _ => return Err(()),
         };
-        let (Operand::Attr { index, chan, .. }, Operand::Vector { reg: d, .. }) = (attr, dst)
-        else {
-            return Err(());
+        let valu = match &inst.fields {
+            Fields::Valu(v) => Some(v),
+            _ => None,
         };
-        let n = u32::from(index);
-        match (name, src) {
+        if valu.is_some_and(|v| v.neg != 0 || v.abs != 0) {
+            return Err(());
+        }
+        let (n, chan) = (u32::from(index), u32::from(chan));
+        let per_vertex = self.frag().per_vertex.contains(&n);
+        let fp16 = n < 128 && self.frag().facts.fp16 >> n & 1 != 0;
+        let mut half16 = false;
+        let x = match (name, src) {
             ("v_interp_p1_f32" | "v_interp_p2_f32", Operand::Vector { reg, .. }) => {
-                let which = usize::from(name == "v_interp_p2_f32");
+                let p2 = name == "v_interp_p2_f32";
+                self.frag().interpolated.insert(n);
+                if per_vertex {
+                    let w = self.ij_weight(inst, reg, usize::from(p2))?;
+                    let p0 = self.vertex_value(n, chan, 0, None);
+                    let pk = self.vertex_value(n, chan, 1 + u32::from(p2), None);
+                    let dk = self.fop(Op::FSub, &[pk, p0]);
+                    let m = self.fop(Op::FMul, &[dk, w]);
+                    let base = if p2 {
+                        let old = self.get(Reg::V(d));
+                        self.tof(old)
+                    } else {
+                        p0
+                    };
+                    self.fop(Op::FAdd, &[base, m])
+                } else {
+                    let v = inst.read(Reg::V(reg)).ok_or(())?;
+                    let f = self.frag();
+                    let root = f.roots.get(&v).copied().unwrap_or(v);
+                    if Some(root) != f.ij[usize::from(p2)] {
+                        return Err(());
+                    }
+                    let x = self.attribute(n, chan, false, None);
+                    if fp16 { self.f16_roundtrip(x) } else { x }
+                }
+            }
+            ("v_interp_mov_f32", Operand::Const(2)) => {
+                let x = self.attribute(n, chan, true, None);
+                if fp16 { self.f16_roundtrip(x) } else { x }
+            }
+            ("v_interp_mov_f32", Operand::Const(k @ 0..=1)) => {
+                if fp16 {
+                    return Err(());
+                }
+                let p0 = self.vertex_value(n, chan, 0, None);
+                let pk = self.vertex_value(n, chan, 1 + u32::from(k), None);
+                self.fop(Op::FSub, &[pk, p0])
+            }
+            (
+                "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16",
+                Operand::Vector { reg, .. },
+            ) => {
+                let p2 = name == "v_interp_p2_f16";
                 let v = inst.read(Reg::V(reg)).ok_or(())?;
                 let f = self.frag();
                 let root = f.roots.get(&v).copied().unwrap_or(v);
-                if Some(root) != f.ij[which] {
+                if Some(root) != f.ij[usize::from(p2)] {
                     return Err(());
                 }
                 f.interpolated.insert(n);
+                half16 = p2;
+                self.attribute(n, chan, false, Some(high))
             }
-            ("v_interp_mov_f32", Operand::Const(2)) => {}
             _ => return Err(()),
-        }
-        let mut x = self.attribute(n, u32::from(chan));
-        if n < 128 && self.frag().facts.fp16 >> n & 1 != 0 {
-            x = self.f16_roundtrip(x);
-        }
-        let x = self.tou(x);
+        };
+        let x = match valu {
+            Some(v) if name == "v_interp_p2_f16" => {
+                let x = if v.clamp {
+                    let (z, o) = (self.fk(0.0), self.fk(1.0));
+                    self.ext(self.t.float, Glsl::FClamp, &[x, z, o])
+                } else {
+                    x
+                };
+                self.f16_res(x)
+            }
+            Some(v) if name != "v_interp_p1_f32" && !name.starts_with("v_interp_p1l") => {
+                self.out_f(v, x)
+            }
+            _ => self.tou(x),
+        };
         let r = Reg::V(d);
+        let x = if half16 {
+            let old = self.get(r);
+            let hi = self.u(0xFFFF_0000);
+            let keep = self.uop(Op::BitwiseAnd, &[old, hi]);
+            self.uop(Op::BitwiseOr, &[keep, x])
+        } else {
+            x
+        };
         let x = match guard {
             Some(g) => {
                 let c = self.guard_on(g);

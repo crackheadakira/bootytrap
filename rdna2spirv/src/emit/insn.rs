@@ -58,6 +58,9 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
     let done = match &inst.fields {
         Fields::Sop { dst, src, imm } => sop(l, inst, name, *dst, src, *imm),
         Fields::Smem { .. } => smem(l, inst, name),
+        Fields::Valu(_) if l.frag.is_some() && name.starts_with("v_interp_") => {
+            l.interp(inst, name, guard)
+        }
         Fields::Valu(v) if v.dpp.is_some() => valu_dpp(l, inst, name, v, guard),
         Fields::Valu(v) => valu(l, inst, name, v, guard),
         Fields::Buffer { .. } => super::buffer::lower(l, inst, name, guard).unwrap_or(Err(())),
@@ -807,11 +810,16 @@ fn sop32(
             l.set_scc(c);
             Ok(())
         }
-        "s_ff1_i32_b32" | "s_ff1_i32_b64" => {
+        // The lowest set (ff1) or clear (ff0) bit, -1 if none
+        "s_ff1_i32_b32" | "s_ff1_i32_b64" | "s_ff0_i32_b32" | "s_ff0_i32_b64" => {
+            let zero = name.starts_with("s_ff0");
+            let not = |l: &mut Lower, x: Id| if zero { l.uop(Op::Not, &[x]) } else { x };
             let lo = s(l, 0)?;
+            let lo = not(l, lo);
             let flo = l.ext(l.t.uint, Glsl::FindILsb, &[lo]);
             let r = if name.ends_with("b64") {
                 let hi = l.word(src.first().ok_or(())?, 1)?;
+                let hi = not(l, hi);
                 let fhi = l.ext(l.t.uint, Glsl::FindILsb, &[hi]);
                 let k32 = l.u(32);
                 let fhi32 = l.uop(Op::IAdd, &[fhi, k32]);
@@ -1694,6 +1702,19 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             };
             let r = l.ext(l.t.float, g, &[a, b]);
             let r = l.ext(l.t.float, g, &[r, c]);
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
+        // The 4-bit signed value / 16, exact
+        "v_cvt_off_f32_i4" => {
+            let x = l.src_u(v, 0)?;
+            let (z, k4) = (l.u(0), l.u(4));
+            let i4 = l.uop(Op::BitFieldSExtract, &[x, z, k4]);
+            let sint = l.sint();
+            let si = l.op(Op::Bitcast, sint, &[i4]);
+            let f = l.fop(Op::ConvertSToF, &[si]);
+            let k = l.fk(0.0625);
+            let r = l.fop(Op::FMul, &[f, k]);
             let r = l.out_f(v, r);
             l.write_v(&w, 0, r)
         }

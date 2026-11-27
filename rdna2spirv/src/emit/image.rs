@@ -625,6 +625,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
         "image_load" | "image_load_mip" => load(l, inst, name == "image_load_mip", guard),
         "image_store" => store(l, inst, guard),
         "image_get_resinfo" => resinfo(l, inst, guard),
+        "image_get_lod" => get_lod(l, inst, guard),
         "image_bvh_intersect_ray" | "image_bvh64_intersect_ray" => {
             super::bvh::lower(l, inst, name, guard)
         }
@@ -1201,6 +1202,53 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     } else {
         l.write_components(&out, u, guard);
     }
+    Ok(())
+}
+
+// (clamped, unclamped) LOD of a 2D or 2D array sample as OpImageQueryLod gives it, the layer no part of it; a pixel
+// shader's only (tools/rdna2spirv.py image_get_lod)
+fn get_lod(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
+    let img = decode(inst).map_err(|_| ())?;
+    if l.frag.is_none() || img.cube || !matches!(img.view, View::D2 | View::D2Array) {
+        return Err(());
+    }
+    let v2 = l.m.vector(l.t.float, 2);
+    let uv = if img.a16 {
+        let w = l.get(*img.addr.first().ok_or(())?);
+        l.ext(v2, crate::spirv::enums::Glsl::UnpackHalf2x16, &[w])
+    } else {
+        if img.addr.len() < 2 {
+            return Err(());
+        }
+        let f: Vec<Id> = img.addr[..2]
+            .iter()
+            .map(|&r| {
+                let u = l.get(r);
+                l.tof(u)
+            })
+            .collect();
+        l.op(Op::CompositeConstruct, v2, &f)
+    };
+    let index = l.desc_index(&img.rsrc, 8)?;
+    let smp_index = l.desc_index(img.sampler.as_ref().ok_or(())?, 4)?;
+    let smp = l.load_sampler(smp_index);
+    let im = l.load_image(Binding::Sampled(img.view, 0), index);
+    let ity = l.image_type_of(Binding::Sampled(img.view, 0));
+    let sty = l.m.sampled_image_type(ity);
+    let si = l.op(Op::SampledImage, sty, &[im, smp]);
+    l.need(Capability::ImageQuery);
+    let q = l.op(Op::ImageQueryLod, v2, &[si, uv]);
+    let v2u = l.m.vector(l.t.uint, 2);
+    let qu = l.op(Op::Bitcast, v2u, &[q]);
+    let x = l.m.value(Op::CompositeExtract, l.t.uint, &[qu, 0]);
+    let y = l.m.value(Op::CompositeExtract, l.t.uint, &[qu, 1]);
+    let z = l.u(0);
+    let v4 = l.m.value(Op::CompositeConstruct, l.t.v4uint, &[x, y, z, z]);
+    let out = Img {
+        dmask: img.dmask & 3,
+        ..img
+    };
+    l.write_components(&out, v4, guard);
     Ok(())
 }
 
