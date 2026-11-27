@@ -339,6 +339,10 @@ narrow console mode to the region that needs it: from the per-lane branch before
 rejoin, the rest of the program per lane. The cause is structural, not the simulator alone: after a per-lane branch
 only some invocations are present, and a section reads lanes that went elsewhere.
 
+Measured 2026-11-27 (`vk_pipeline_check`, shader cache off, 3 compiles each, RX 6750 XT): `b04d38ea` 5.24-5.76 s
+against the Python's 3.91-4.20 s, `4313990a` 5.51-6.17 s against 4.51-5.45 s; the modules are 4.5 / 4.1 MB against
+2.6 / 2.3 MB. Console mode is 20-35% slower than the Python here: the region-only form is what these need.
+
 ## FSPX refusals fixed in the Python (2026-11-25), to port
 
 The 276 FSPX compute programs the title's pipelines failed on (run sp17), and the commits that fixed them in the
