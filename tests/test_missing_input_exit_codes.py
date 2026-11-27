@@ -16,7 +16,6 @@ TOOLS = os.path.join(ROOT, "tools")
 MISSING_INPUT_TOOLS = (
     "analyze_4240_full",
     "audio_config",
-    "bary_fallback_gs",
     "content_definitions",
     "cpu_ref",
     "gamedata_maps",

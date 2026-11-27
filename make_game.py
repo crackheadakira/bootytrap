@@ -820,8 +820,7 @@ def pipeline_check_prerequisite(runtime_selected: bool = False) -> str:
 
 
 def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | None = None, *,
-              emulate: bool = False, keep_emulated: bool = False,
-              fallbacks: tuple[str, ...] = (), jobs: int = 1) -> None:
+              emulate: bool = False, keep_emulated: bool = False, jobs: int = 1) -> None:
     """Find every missing prerequisite before a long build starts, and list them all at once."""
     if "runtime" in stages and runtime_build:
         absent = [n for n in RUNTIME_FILES if not os.path.isfile(os.path.join(runtime_build, n))]
@@ -875,7 +874,7 @@ def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | N
     os.makedirs(work, exist_ok=True)
     free_gb = shutil.disk_usage(work).free / 2**30
     need_gb = sum(need.values())
-    if free_gb < need_gb and need.get("shaders") and shader_outputs_reusable(work, emulate, keep_emulated, fallbacks):
+    if free_gb < need_gb and need.get("shaders") and shader_outputs_reusable(work, emulate, keep_emulated):
         log(f"preflight: the shaders in {work} can be reused; not counting their {need['shaders']} GB")
         need_gb -= need["shaders"]
     # An export stopped part-way (no xma.done yet) has already put some of the 370 GB on the drive, and the rerun
@@ -1089,11 +1088,6 @@ def requested_shader_mode(had: str, emulate: bool, keep_emulated: bool) -> str:
     return "on" if emulate or (had == "on" and keep_emulated) else "off"
 
 
-def translator_flags_setting(fallbacks: tuple[str, ...]) -> str:
-    """The recorded form of the translator fallback flags in spirv/translator_flags.txt (empty means none)."""
-    return " ".join(fallbacks)
-
-
 def llvm_mc_signature() -> str:
     command = mc_command()
     command[0] = shutil.which(command[0]) or command[0]
@@ -1166,8 +1160,7 @@ def disassembly_status(dxbc: str, signature: str) -> tuple[bool, bool, set[str]]
     return bool(done) and listings == expected, True, expected
 
 
-def shader_outputs_reusable(work: str, emulate: bool, keep_emulated: bool,
-                            fallbacks: tuple[str, ...] = ()) -> bool:
+def shader_outputs_reusable(work: str, emulate: bool, keep_emulated: bool) -> bool:
     """Check whether the shader stage can resume without carving, unpacking or translating again."""
     sh = os.path.join(work, "shaders")
     dxbc = os.path.join(sh, "dxbc")
@@ -1178,9 +1171,9 @@ def shader_outputs_reusable(work: str, emulate: bool, keep_emulated: bool,
         return False
     had = read_shader_setting(os.path.join(spirv, "wave64_emulate.txt"), default="off")
     return (had == requested_shader_mode(had, emulate, keep_emulated)
-            and read_shader_setting(os.path.join(spirv, "translator_flags.txt")) == translator_flags_setting(fallbacks)
+            and read_shader_setting(os.path.join(spirv, "translator_flags.txt")) == ""
             and read_shader_setting(os.path.join(spirv, "translation_sources.sha256"))
-            == translation_sources_digest(uses_rust_translator(emulate, fallbacks))
+            == translation_sources_digest(uses_rust_translator(emulate))
             and os.path.isfile(os.path.join(dxbc, "disasm.done"))
             and disassembly_status(dxbc, llvm_mc_signature())[0])
 
@@ -1209,7 +1202,7 @@ def translated_index_is_empty(index: str) -> bool:
 
 
 def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulated: bool = False,
-            fallbacks: tuple[str, ...] = (), executable: str = "") -> None:
+            executable: str = "") -> None:
     src = os.path.join(game, "shaders.rpf")
     sh = os.path.join(work, "shaders")
     dxbc = os.path.join(sh, "dxbc")
@@ -1269,7 +1262,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
     # it (from before the file existed), with an unreadable one or with another one is translated again; carving, unpacking and
     # disassembly stay current.
     sources_file = os.path.join(spirv, "translation_sources.sha256")
-    sources = translation_sources_digest(uses_rust_translator(emulate, fallbacks))
+    sources = translation_sources_digest(uses_rust_translator(emulate))
     if os.path.isfile(translated) and read_shader_setting(sources_file) != sources:
         log("shaders: no matching translator fingerprint for the existing shaders: translating again")
         drop(translated)
@@ -1289,15 +1282,12 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         log(f"shaders: wave64 emulation is now {want} (the shaders were translated with it {had}): "
             "translating again")
         drop(translated)
-    # The translation also depends on the fallback flags (--no-float-controls, --bary-fallback,
-    # --texel-offset-fallback, --mesh-compute), so they are kept beside it like the wave64 mode. A folder from
-    # before the file existed was translated without them.
+    # A folder translated with the dropped fallback flags (docs/rdna2spirv_rust.md) records them here
     flags_file = os.path.join(spirv, "translator_flags.txt")
-    want_flags = translator_flags_setting(fallbacks)
     had_flags = read_shader_setting(flags_file)
-    if had_flags != want_flags and os.path.isfile(translated):
-        log(f"shaders: the fallback flags are now {want_flags or 'none'} (the shaders were translated with "
-            f"{had_flags or 'none'}): translating again")
+    if had_flags and os.path.isfile(translated):
+        log(f"shaders: the shaders were translated with {had_flags}, which the translator no longer has: "
+            "translating again")
         drop(translated)
     if os.path.isfile(translated) and translated_index_is_empty(translated):
         # An empty merge, or an index that cannot be read, is not a finished translation. The shard plan goes with it:
@@ -1305,7 +1295,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         log("shaders: the saved translated index names no shaders: translating again")
         drop(translated, shard_plan)
     if not os.path.isfile(translated):
-        rust = uses_rust_translator(emulate, fallbacks)
+        rust = uses_rust_translator(emulate)
         if not rust:
             need("spirv-as", "Install the Vulkan SDK (it includes spirv-as and spirv-val) and reopen the terminal.")
         need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
@@ -1317,24 +1307,23 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         with open(mode_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(want + "\n")
         with open(flags_file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(want_flags + "\n")
+            f.write("\n")
         with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(sources + "\n")
         if rust:
             rust_translate(disasm, spirv)
         else:
-            translate(disasm, spirv, jobs, emulate=emulate, fallbacks=fallbacks)
+            translate(disasm, spirv, jobs, emulate=emulate)
     verify_translation_completeness(dxbc, spirv)
-    exe_shaders(game, work, signature, executable, emulate=emulate, fallbacks=fallbacks)
-    fspx_shaders(game, work, signature, emulate=emulate, fallbacks=fallbacks, jobs=jobs)
+    exe_shaders(game, work, signature, executable, emulate=emulate)
+    fspx_shaders(game, work, signature, emulate=emulate, jobs=jobs)
     log("shaders: done")
 
 
 EXE_TOOLS = ("shader_carve.py", "fssm_unpack.py", "shader_disasm.py", "fssm_program_keys.py")   # with TRANSLATION_SOURCES
 
 
-def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulate: bool = False,
-                fallbacks: tuple[str, ...] = ()) -> None:
+def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulate: bool = False) -> None:
     """The shaders the executable embeds (docs/embedded_shaders.md): effects RAGE keeps in the image, their programs
     stored as is or deflated (SGD5 records). shader_carve.py --raw carves both into <work>/shaders/exe; they are
     unpacked, disassembled and translated into <work>/shaders/spirv/exe, where the runtime's shader library finds them
@@ -1350,8 +1339,8 @@ def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulat
     keys = os.path.join(carve, "fssm", "program_keys.tsv")
     settings_file = os.path.join(spirv, "exe_build.json")
     settings = json.dumps({"image": file_sha256(image), "tools": sources_digest(TOOLS, EXE_TOOLS),
-                           "translator": translation_sources_digest(uses_rust_translator(emulate, fallbacks)),
-                           "llvm": mc_signature, "wave64_emulate": emulate, "fallbacks": list(fallbacks)},
+                           "translator": translation_sources_digest(uses_rust_translator(emulate)),
+                           "llvm": mc_signature, "wave64_emulate": emulate},
                           sort_keys=True)
     if read_shader_setting(settings_file) == settings and os.path.isfile(translated) and os.path.isfile(keys):
         return
@@ -1365,8 +1354,8 @@ def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulat
     py("shader_disasm.py", os.path.join(carve, "fssm"), "--unpack-index", os.path.join(carve, "fssm_index.json"),
        "--out", os.path.join(carve, "disasm"), "--mcpu", "gfx1013", "--jobs", 1)
     py("fssm_program_keys.py", os.path.join(carve, "fssm"))
-    extra = (["--wave64-emulate"] if emulate else []) + list(fallbacks)
-    if uses_rust_translator(emulate, fallbacks):
+    extra = ["--wave64-emulate"] if emulate else []
+    if uses_rust_translator(emulate):
         rust_translate(os.path.join(carve, "disasm"), spirv)
     else:
         py("rdna2spirv.py", os.path.join(carve, "disasm"), "--out", spirv, "--no-asm", *extra)
@@ -1387,15 +1376,15 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def fspx_settings(dll: str, mc_signature: str, emulate: bool, fallbacks: tuple[str, ...], archive: str = "") -> str:
+def fspx_settings(dll: str, mc_signature: str, emulate: bool, archive: str = "") -> str:
     """What the FSPX outputs depend on, as one line: the DLL, shaders.rpf (when the game has it), the unpacking and
-    translating tools, llvm-mc, the wave64 mode and the fallback flags."""
+    translating tools, llvm-mc and the wave64 mode."""
     tools = hashlib.sha256()
     for name in FSPX_TOOLS:
         tools.update(f"{name}\0".encode() + bytes.fromhex(file_sha256(os.path.join(TOOLS, name))))
     settings = {"dll": file_sha256(dll), "tools": tools.hexdigest(),
-                "translator": translation_sources_digest(uses_rust_translator(emulate, fallbacks)),
-                "llvm_mc": mc_signature, "wave64_emulate": bool(emulate), "fallbacks": list(fallbacks)}
+                "translator": translation_sources_digest(uses_rust_translator(emulate)),
+                "llvm_mc": mc_signature, "wave64_emulate": bool(emulate)}
     if archive:
         settings["archive"] = file_sha256(archive)
     return json.dumps(settings, sort_keys=True)
@@ -1411,8 +1400,7 @@ def fspx_cache_complete(spirv: str) -> bool:
     return isinstance(index, dict) and bool(index) and all(os.path.isfile(os.path.join(spirv, name + ".spv")) for name in index)
 
 
-def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
-                 fallbacks: tuple[str, ...] = (), jobs: int = 1) -> None:
+def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False, jobs: int = 1) -> None:
     """The native compute programs (docs/fspx.md): the FidelityFX DLL's and the title's own, which shaders.rpf keeps
     in a native program store that tools/fspx_rpf_extract.py extracts as FSPX payloads into <work>/shaders/fspx-rpf.
     tools/fspx_unpack.py unpacks and disassembles both into <work>/shaders/fspx, rdna2spirv.py translates them (on
@@ -1432,7 +1420,7 @@ def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
     archive = os.path.join(game, FSPX_ARCHIVE)
     if not os.path.isfile(archive):
         archive = ""
-    settings = fspx_settings(dll, mc_signature, emulate, fallbacks, archive)
+    settings = fspx_settings(dll, mc_signature, emulate, archive)
     if read_shader_setting(settings_file) == settings and fspx_cache_complete(spirv):
         return
     log(f"shaders: unpacking and translating the FSPX programs of {FSPX_DLL}" +
@@ -1453,12 +1441,12 @@ def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
         py("fspx_rpf_extract.py", archive, "--out", extracted)
         inputs.append(extracted)
     py("fspx_unpack.py", *inputs, "--out", unpacked, "--disasm", "--jobs", jobs)
-    extra = (["--wave64-emulate"] if emulate else []) + list(fallbacks)
-    if uses_rust_translator(emulate, fallbacks):
+    extra = ["--wave64-emulate"] if emulate else []
+    if uses_rust_translator(emulate):
         rust_translate(os.path.join(unpacked, "disasm"), spirv)
     elif archive and jobs > 1:   # thousands of programs with the archive's; the DLL's 29 take seconds on one
         drop(os.path.join(spirv, SHARD_PLAN))   # parts of the run before name modules that were just removed
-        translate(os.path.join(unpacked, "disasm"), spirv, jobs, emulate=emulate, fallbacks=fallbacks)
+        translate(os.path.join(unpacked, "disasm"), spirv, jobs, emulate=emulate)
     else:
         py("rdna2spirv.py", os.path.join(unpacked, "disasm"), "--out", spirv, "--no-asm", *extra)
     clash = fspx_key_clash(spirv)
@@ -1500,36 +1488,6 @@ def fspx_key_clash(spirv: str):
 
 WAVE64_MODES = ("auto", "on", "off")
 
-# The translator's fallback flags make_game.py can forward, and the argparse attribute each one reads.
-FALLBACK_FLAGS = (("--no-float-controls", "no_float_controls"), ("--bary-fallback", "bary_fallback"),
-                  ("--texel-offset-fallback", "texel_offset_fallback"), ("--mesh-compute", "mesh_compute"),
-                  ("--f16-interp-fallback", "f16_interp_fallback"), ("--pc-tail-ubo", "pc_tail_ubo"))
-
-
-def fallback_flags(a) -> tuple[str, ...]:
-    """The fallback flags the parsed arguments ask for, in a stable order (the order they are recorded in)."""
-    return tuple(flag for flag, attr in FALLBACK_FLAGS if getattr(a, attr, False))
-
-
-def recorded_fallback_flags(work: str) -> tuple[str, ...]:
-    """The fallback flags the translation in `work` was made with (spirv/translator_flags.txt), () when there is none."""
-    return tuple(read_shader_setting(os.path.join(work, "shaders", "spirv", "translator_flags.txt")).split())
-
-
-def keep_recorded_fallback(flag: str, work: str) -> bool:
-    """Whether an automatic fallback flag stays on when the GPU probe can't tell if the GPU needs it.
-
-    The probe answers differently from run to run (a GPU asleep or hidden, a missing Vulkan loader, its 60 s
-    timeout). Dropping the flag then would translate the whole corpus without it, and the next run that can ask
-    would translate it a third time. A flag the probe turned on was needed by the GPU it last reached, so a
-    translation made with it is kept, as wave64 emulation is; a probe that answers still decides."""
-    if flag not in recorded_fallback_flags(work):
-        return False
-    log(f"shaders: couldn't ask the GPU the runtime would use whether it needs {flag}; the shaders were translated "
-        "with it and it stays on instead of translating them all again (a run that can ask the GPU decides again)")
-    return True
-
-
 def smallest_max_subgroup(vulkaninfo_text: str):
     """The smallest maxSubgroupSize vulkaninfo reports over all devices (text or --json output), or None."""
     size = r'maxSubgroupSize"?\s*[=:]\s*(\d+)'
@@ -1552,7 +1510,7 @@ def smallest_max_subgroup(vulkaninfo_text: str):
     return min(per_device)
 
 
-def wave64_settings(mode: str, *, mesh_compute: bool = False) -> tuple[bool, bool]:
+def wave64_settings(mode: str) -> tuple[bool, bool]:
     """Return whether to translate with emulation and whether to reuse emulated shaders. A wave64 compute or mesh
     shader is only exact without it when the GPU gives it 64-wide subgroups; with it, it is exact on any subgroup
     size, at the cost of a workgroup barrier per segment. "auto" keeps emulation off on native-wave64 RDNA1/2
@@ -1564,9 +1522,9 @@ def wave64_settings(mode: str, *, mesh_compute: bool = False) -> tuple[bool, boo
         return False, False
     gpu = runtime_gpu_info()
     rdna1 = gpu.get("rdna1_amd_windows", False)
-    # On RDNA1 the native mesh modules cannot run. Both the default build's compute pipelines and
-    # any mesh shaders translated with --mesh-compute use the GPU's compute subgroup capabilities.
-    compute_only = mesh_compute or (rdna1 and gpu.get("mesh_in_supported_stages") is False)
+    # On RDNA1 the native mesh modules cannot run; the default build's compute pipelines use the GPU's compute
+    # subgroup capabilities.
+    compute_only = rdna1 and gpu.get("mesh_in_supported_stages") is False
     native64 = gpu.get("native64")
     if compute_only:
         native64 = gpu.get("native64_compute", native64)
@@ -1599,9 +1557,9 @@ def wave64_settings(mode: str, *, mesh_compute: bool = False) -> tuple[bool, boo
     return on, True
 
 
-def wave64_emulate(mode: str, *, mesh_compute: bool = False) -> bool:
+def wave64_emulate(mode: str) -> bool:
     """Whether a new translation uses wave64 emulation."""
-    return wave64_settings(mode, mesh_compute=mesh_compute)[0]
+    return wave64_settings(mode)[0]
 
 
 def runtime_gpu_info() -> dict:
@@ -1613,24 +1571,6 @@ def runtime_gpu_info() -> dict:
         return info if isinstance(info, dict) and "error" not in info else {}
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return {}
-
-
-def runtime_gpu_per_vertex():
-    """per_vertex_inputs as tools/vk_subgroup_info.py answers for the GPU the runtime would use: False where the
-    driver can't compile PerVertexKHR (MoltenVK) or lacks fragmentShaderBarycentric, None when it can't tell."""
-    try:
-        r = subprocess.run([sys.executable, "-I", os.path.join(TOOLS, "vk_subgroup_info.py")],
-                           capture_output=True, text=True, timeout=60)
-        v = json.loads(r.stdout.strip().splitlines()[-1]).get("per_vertex_inputs")
-        return None if v is None else bool(v)
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        return None
-
-
-def runtime_gpu_max_push_constants():
-    """max_push_constants_size as tools/vk_subgroup_info.py answers for the GPU the runtime would use, or None."""
-    v = runtime_gpu_info().get("max_push_constants_size")
-    return int(v) if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
 
 
 # Source and data files that produce the translated modules, metadata and partner stubs.
@@ -1672,10 +1612,10 @@ def rust_sources_digest() -> str:
     return h.hexdigest()
 
 
-def uses_rust_translator(emulate: bool = False, fallbacks: tuple[str, ...] = ()) -> bool:
+def uses_rust_translator(emulate: bool = False) -> bool:
     """The Rust translator (rdna2spirv2) is the default; BOOTYTRAP_TRANSLATOR=python picks tools/rdna2spirv.py,
-    and so do --wave64-emulate and the fallback flags, which only the Python has (docs/rdna2spirv_rust.md)."""
-    return os.environ.get("BOOTYTRAP_TRANSLATOR", "rust") != "python" and not emulate and not fallbacks
+    and so does --wave64-emulate until the Rust one has it (docs/rdna2spirv_rust.md)."""
+    return os.environ.get("BOOTYTRAP_TRANSLATOR", "rust") != "python" and not emulate
 
 
 def translation_sources_digest(rust: bool = False) -> str:
@@ -1777,18 +1717,16 @@ def _stop_procs(procs: list) -> None:
             pass
 
 
-def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
-              fallbacks: tuple[str, ...] = ()) -> None:
+def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False) -> None:
     """rdna2spirv.py runs on one core: start one --shard per job side by side, then merge their index parts.
 
     A shard publishes shard<i>.json and then index.part<i>.json. Both are needed to reuse it. A run stopped
-    part-way, or during the merge, keeps those parts when it resumes with the same --jobs, wave64 mode, fallback
-    flags and translator source, and starts only the shards that have none. shaders() drops the plan whenever an
+    part-way, or during the merge, keeps those parts when it resumes with the same --jobs, wave64 mode and
+    translator source, and starts only the shards that have none. shaders() drops the plan whenever an
     earlier step reruns."""
     os.makedirs(spirv, exist_ok=True)
     plan_path = os.path.join(spirv, SHARD_PLAN)
-    plan = {"jobs": jobs, "wave64_emulate": bool(emulate), "fallbacks": list(fallbacks),
-            "translator": translator_digest()}
+    plan = {"jobs": jobs, "wave64_emulate": bool(emulate), "translator": translator_digest()}
     try:
         with open(plan_path, encoding="utf-8") as f:
             same = json.load(f) == plan
@@ -1811,7 +1749,6 @@ def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False,
         log(f"  keeping {jobs - len(todo)} of {jobs} shards finished by the run before")
     tool = os.path.join(TOOLS, "rdna2spirv.py")
     extra = ["--wave64-emulate"] if emulate else []
-    extra.extend(fallbacks)
     if todo:
         which = f"0..{jobs - 1}" if len(todo) == jobs else ",".join(str(i) for i in todo)
         log(f"  rdna2spirv.py {disasm} --out {spirv} --shard {which}/{jobs}" + "".join(" " + e for e in extra))
@@ -2555,7 +2492,7 @@ def _invoke_stage(name: str, fn) -> None:
 
 def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, wav: bool, jobs: int,
                      runtime_build: str | None, emulate: bool, keep_emulated: bool,
-                     fallbacks: tuple[str, ...], overlap: bool = True) -> None:
+                     overlap: bool = True) -> None:
     """Run build stages after check. With overlap=True (default), shaders/assets/runtime share the machine and
     pipelines starts once shaders (and a selected runtime rebuild) are ready. With overlap=False, stages run in order."""
     cpu_heavy = [s for s in ("shaders", "assets") if s in stages]
@@ -2565,7 +2502,7 @@ def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, w
     progress = StageBoard([s for s in ("shaders", "assets", "runtime", "pipelines") if s in stages])
 
     def fn_shaders():
-        shaders(game, work, shader_jobs, emulate=emulate, keep_emulated=keep_emulated, fallbacks=fallbacks,
+        shaders(game, work, shader_jobs, emulate=emulate, keep_emulated=keep_emulated,
                 executable=v.get("expected_exe", ""))
 
     def fn_assets():
@@ -2681,27 +2618,6 @@ def main() -> int:
                     help="translate wave64 compute and mesh shaders to be exact on any subgroup size (needed on "
                          "32-wide GPUs: NVIDIA, Intel). auto (default) checks GPU subgroup support and prefers "
                          "native wave64 on affected AMD Windows drivers")
-    ap.add_argument("--no-float-controls", action="store_true",
-                    help="translate without SignedZeroInfNanPreserve and DenormPreserve (Depends on: #664), for "
-                         "devices whose vk_pipeline_check skips a shader without "
-                         "shaderSignedZeroInfNanPreserveFloat32 or shaderDenormPreserveFloat16")
-    ap.add_argument("--bary-fallback", action="store_true",
-                    help="translate raw barycentric reads from an interpolated vec3 input (with a pass-through "
-                         "geometry shader the runtime draws), for devices without "
-                         "VK_KHR_fragment_shader_barycentric")
-    ap.add_argument("--texel-offset-fallback", action="store_true",
-                    help="fold the run-time texel offset of image_sample*_o into the coordinate, for devices "
-                         "without VK_KHR_maintenance8")
-    ap.add_argument("--f16-interp-fallback", action="store_true",
-                    help="16-bit interpolation from decoded halves the vertex/mesh shader exports instead of "
-                         "PerVertexKHR inputs; on by itself when the runtime's GPU can't use them (MoltenVK)")
-    ap.add_argument("--mesh-compute", action="store_true",
-                    help="translate mesh shaders to compute shaders writing an output buffer, for devices "
-                         "without VK_EXT_mesh_shader")
-    ap.add_argument("--pc-tail-ubo", action="store_true",
-                    help="keep s0..s31 in 128 push-constant bytes and move heap/code base to a set-1 uniform "
-                         "block; on by itself when the runtime's GPU reports maxPushConstantsSize below what "
-                         "the shaders need (144, or 152 with --mesh-compute)")
     ap.add_argument("--no-tui", action="store_true",
                     help="plain console logs (default when stdout is not a TTY); skip the BOOTYTRAP setup screen "
                          "and per-stage log view")
@@ -2765,26 +2681,8 @@ def main() -> int:
             stages = [s for s in stages if s not in WINDOWS_ONLY]
             log(f"{', '.join(WINDOWS_ONLY)}: left out, the cross-build needs {'; '.join(lacking)} "
                 "(or pass --runtime-build)")
-    emulate, keep_emulated = (wave64_settings(a.wave64_emulate, mesh_compute=a.mesh_compute) if "shaders" in stages
+    emulate, keep_emulated = (wave64_settings(a.wave64_emulate) if "shaders" in stages
                               else (False, a.wave64_emulate == "auto"))
-    if "shaders" in stages and not a.f16_interp_fallback:
-        per_vertex = runtime_gpu_per_vertex()
-        if per_vertex is False:
-            log("shaders: the GPU the runtime would use can't take PerVertexKHR inputs (MoltenVK, or no "
-                "fragmentShaderBarycentric): translating with --f16-interp-fallback")
-            a.f16_interp_fallback = True
-        elif per_vertex is None:
-            a.f16_interp_fallback = keep_recorded_fallback("--f16-interp-fallback", work)
-    if "shaders" in stages and not a.pc_tail_ubo:
-        need_pc = 152 if a.mesh_compute else 144
-        max_pc = runtime_gpu_max_push_constants()
-        if max_pc is None:
-            a.pc_tail_ubo = keep_recorded_fallback("--pc-tail-ubo", work)
-        elif max_pc < need_pc:
-            log(f"shaders: the GPU the runtime would use reports maxPushConstantsSize = {max_pc} (< {need_pc}): "
-                "translating with --pc-tail-ubo")
-            a.pc_tail_ubo = True
-    fallbacks = fallback_flags(a) if "shaders" in stages else ()
     overlap = True
     a.jobs = bootytrap_tui.clamp_jobs(a.jobs)
     use_tui = bootytrap_tui.tui_eligible(a.no_tui)
@@ -2792,8 +2690,7 @@ def main() -> int:
         cfg = bootytrap_tui.run_setup(a.jobs, default_overlap=True)
         a.jobs = bootytrap_tui.clamp_jobs(cfg.jobs)
         overlap = cfg.overlap
-    preflight(stages, work, a.wav, runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-              fallbacks=fallbacks, jobs=a.jobs)
+    preflight(stages, work, a.wav, runtime_build, emulate=emulate, keep_emulated=keep_emulated, jobs=a.jobs)
     if not a.out and icloud_documents():
         for note in icloud_default_notes():
             log(note)
@@ -2806,12 +2703,12 @@ def main() -> int:
             tui_board.set_summary(f"build 0% · {', '.join(build_stages)}")
             run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
                              runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                             fallbacks=fallbacks, overlap=overlap)
+                             overlap=overlap)
             tui_board.set_summary(f"finished in {(time.time() - t0) / 60:.0f} min")
     else:
         run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
                          runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                         fallbacks=fallbacks, overlap=overlap)
+                         overlap=overlap)
     log(f"finished in {(time.time() - t0) / 60:.0f} min")
     return 0
 

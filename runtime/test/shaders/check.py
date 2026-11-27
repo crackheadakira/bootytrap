@@ -348,12 +348,6 @@ PK_MUL_LO_WORDS = [0x00009E88, 0x03675433, 0x00230000, 0x00077F6C] * 2
 # Wave64-only dump tests (mostly the x = cross-half checks): exact results need 64 lanes, or an emulation of them
 # on narrower subgroups. cs_dpp_w64 is not cross-half, but its lane id needs both halves.
 W64_EMULATED = os.environ.get("BOOTYTRAP_W64_EMULATE") == "1"
-# BOOTYTRAP_BARY_FALLBACK=1 (set for build.py too): a pixel shader that reads raw barycentrics was translated with
-# --bary-fallback and is drawn through its pass-through geometry shader, <name>.bary_gs.spv.
-BARY_FALLBACK = os.environ.get("BOOTYTRAP_BARY_FALLBACK") == "1"
-# BOOTYTRAP_F16_INTERP_FALLBACK=1 (as build.py reads it): *_f16 interps were translated from decoded-half inputs, with no
-# PerVertexKHR inputs at all, so the translator refuses a computed I/J pair (ps_ij_computed) there.
-F16_HALVES = os.environ.get("BOOTYTRAP_F16_INTERP_FALLBACK") == "1"
 W64X_DUMPS = [("cs_dpp_w64", [1, 0, 3, 2, 5, 4, 7, 6]),
               ("cs_w64x_readlane", [121, 121, 16, 97, 16, 100, 100, 121]),
               ("cs_w64x_writelane", [4660, 77, 99, 2748, 0, 0, 4660, 99]),
@@ -751,27 +745,9 @@ def check_mesh_v5(data):
     return f"{len(errors)}/24 mismatches; first {errors[0]}" if errors else ""
 
 
-# BOOTYTRAP_MESH_COMPUTE=1 (for run_gpu_tests.py, which builds the mesh fixtures): the mesh shaders were translated
-# with rdna2spirv.py --mesh-compute, and vk_harness dispatches each as compute and draws its slots with the vertex
-# shader tools/mesh_compute_vs.py wrote (<name>.mesh_vs.spv), so they run without VK_EXT_mesh_shader.
-MESH_COMPUTE = os.environ.get("BOOTYTRAP_MESH_COMPUTE") == "1"
-
-
 def mesh_env(spirv, name, base=None):
-    """vk_harness environment for mesh shader `name`: VKH_MESH=1, or under BOOTYTRAP_MESH_COMPUTE=1 the
-    --mesh-compute variables (vertex shader, slot bytes and primitive count from index.json's mesh_compute)."""
+    """vk_harness environment for mesh shader `name`: VKH_MESH=1."""
     env = dict(base if base is not None else os.environ)
-    if MESH_COMPUTE:
-        vs = Path(spirv) / f"{name}.mesh_vs.spv"
-        try:
-            with open(Path(spirv) / "index.json", encoding="utf-8") as f:
-                lay = json.load(f).get(name, {}).get("mesh_compute")
-        except (OSError, ValueError):
-            lay = None
-        if lay and vs.is_file():
-            env.update(VKH_MESH_COMPUTE=str(vs), VKH_MESH_SLOT=str(lay["slot_bytes"]),
-                       VKH_MESH_PRIMS=str(lay["max_primitives"]))
-            return env
     env["VKH_MESH"] = "1"
     return env
 
@@ -1290,9 +1266,6 @@ def pixels(tools, spirv, name, fmt, vertex="vs_ids"):
     env = dict(os.environ, VKH_SUBGROUP_SIZE=str(sg)) if sg else None
     if name in PIXEL_ENV:
         env = dict(env or os.environ, **PIXEL_ENV[name])
-    gs = os.path.join(spirv, name + ".bary_gs.spv")
-    if BARY_FALLBACK and os.path.isfile(gs):
-        env = dict(env or os.environ, VKH_GS=gs, VKH_GS_HELPER="1")
     with tempfile.TemporaryDirectory(prefix="bootytrap-pixels-") as tmp:
         raw = Path(tmp) / "pixels.raw"
         code, out = run(os.path.join(tools, "vk_harness" + EXE), os.path.join(spirv, vertex + ".spv"),
@@ -1335,18 +1308,13 @@ def texoff_words(px, py, name="ps_texoff"):
             by | by << 4 | y0 << 8 | y0 << 12)
 
 
-# BOOTYTRAP_TEXOFF_FALLBACK=1 (set for build.py too): image_sample*_o was translated with --texel-offset-fallback, so
-# ps_texoff runs without VK_KHR_maintenance8 and every offset is defined, whatever the device's texel offset limits.
-TEXOFF_FALLBACK = os.environ.get("BOOTYTRAP_TEXOFF_FALLBACK") == "1"
-
-
 def texoff_problem(data, output, all_offsets=None, name="ps_texoff"):
     """Judge ps_texoff's 64x64 RGBA32 dump: (failure text or "", what was covered). The +16 / -32 sample (bits 8-15
     of .y) is only defined, and so only judged, where vk_texture_test printed texel offset limits that cover it."""
     m = re.search(r"texel offset limits: (-?\d+)\.\.(-?\d+)", output)
     wide = bool(m) and int(m.group(1)) <= -32 and int(m.group(2)) >= 16
-    if TEXOFF_FALLBACK if all_offsets is None else all_offsets:
-        wide = True                    # the offset is a coordinate shift: no device limit applies
+    if all_offsets:
+        wide = True
     if len(data) != 64 * 64 * 16:
         return "vk_texture_test returned an unexpected pixel count", ""
     if name == "ps_texoff_forms":
@@ -1356,8 +1324,7 @@ def texoff_problem(data, output, all_offsets=None, name="ps_texoff"):
     bad = [(i, got) for i, got in enumerate(px)
            if any((g ^ w) & k for g, w, k in zip(got, texoff_words(i % 64, i // 64, name), keep))]
     limits = f"{m.group(1)}..{m.group(2)}" if m else "unknown"
-    covered = ("offsets +16/-32 judged" + (" (texel offset fallback)" if wide and not (
-        bool(m) and int(m.group(1)) <= -32 and int(m.group(2)) >= 16) else "")) if wide else f"offsets +16/-32 not judged (device texel offset limits {limits})"
+    covered = "offsets +16/-32 judged" if wide else f"offsets +16/-32 not judged (device texel offset limits {limits})"
     if name == "ps_texoff_forms":
         covered = "offsets -4..3 on image_sample_o, image_sample_b_o and image_gather4_l_o"
     if not bad:
@@ -1368,10 +1335,9 @@ def texoff_problem(data, output, all_offsets=None, name="ps_texoff"):
 
 
 def texoff_env(base=None):
-    """vk_texture_test environment for ps_texoff: it needs VK_KHR_maintenance8 unless translated with the fallback."""
+    """vk_texture_test environment for ps_texoff: it needs VK_KHR_maintenance8."""
     env = dict(base if base is not None else os.environ)
-    if not TEXOFF_FALLBACK:
-        env["VKT_NEED_MAINTENANCE8"] = "1"
+    env["VKT_NEED_MAINTENANCE8"] = "1"
     return env
 
 
@@ -1661,15 +1627,10 @@ def nan_payload_problem(px, out):
 
 def pixel_test(tools, spirv, name):
     path = os.path.join(spirv, name + ".spv")
-    if name == "ps_ij_computed" and (BARY_FALLBACK or F16_HALVES):
-        # Before the .spv check: without PerVertexKHR inputs the translator refuses a computed I/J pair (no .spv).
-        return Skip("SKIP (computed I/J pairs need PerVertexKHR inputs: no --bary-fallback / --f16-interp-fallback)")
     if not os.path.isfile(path):
         return f"missing {name}.spv"
     if name in ("ps_texoff", "ps_texoff_implicit", "ps_texoff_forms"):
         return texoff_test(tools, spirv, name)
-    if name == "ps_interp_f16_high" and BARY_FALLBACK and not F16_HALVES:   # with F16_HALVES it reads decoded halves
-        return Skip("SKIP (per-vertex interpolants need VK_KHR_fragment_shader_barycentric)")
     fmt = "<4f" if name in ("ps_bary", "ps_persp_bary") else "<2I2f" if name in ("ps_flat", "ps_uniform_branch", "ps_scc_mask32") else "<4I"
     px, out = pixels(tools, spirv, name, fmt, PIXEL_VERTEX.get(name, "vs_ids"))
     if isinstance(px, Skip):   # exit 77: the device cannot run this shader (e.g. no barycentrics)

@@ -200,7 +200,7 @@ class ShadersStageTest(unittest.TestCase):
             elif tool == "shader_disasm.py":
                 write(os.path.join(self.dxbc, "disasm", "shader.s"), "synthetic listing\n")
 
-        def fake_translate(disasm, spirv, jobs, emulate=False, fallbacks=()):
+        def fake_translate(disasm, spirv, jobs, emulate=False):
             ran.append("translate")
             write(os.path.join(self.spirv, "index.json"), json.dumps({"shader_0": {"stage": "ps"}}))
 

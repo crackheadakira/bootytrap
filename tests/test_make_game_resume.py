@@ -60,7 +60,7 @@ class ResumeShardsTest(unittest.TestCase):
     def test_a_fresh_run_starts_every_shard_and_records_its_plan(self):
         self.assertEqual(self.translate(3), [0, 1, 2])
         with open(os.path.join(self.spirv, make_game.SHARD_PLAN), encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"jobs": 3, "wave64_emulate": False, "fallbacks": [],
+            self.assertEqual(json.load(f), {"jobs": 3, "wave64_emulate": False,
                                             "translator": "d1"})
 
     def test_a_stop_during_the_merge_only_merges_again(self):
@@ -140,7 +140,7 @@ class EarlierStepDropsThePlanTest(unittest.TestCase):
                 json.dump({"jobs": 2, "wave64_emulate": False, "translator": "d1"}, f)
             seen = {}
 
-            def fake_translate(disasm, out, jobs, emulate=False, fallbacks=()):
+            def fake_translate(disasm, out, jobs, emulate=False):
                 seen["plan"] = os.path.exists(plan)
             def fake_disassemble(*args):
                 disasm = os.path.join(dxbc, "disasm")

@@ -152,7 +152,7 @@ class DetectionGapsTest(unittest.TestCase):
         self.assertEqual(make_game.smallest_max_subgroup(real_format(("A", 64, ALL))), 64)
         self.assertEqual(make_game.smallest_max_subgroup(real_format(("A", 64, ALL), ("B", 32, ALL))), 32)
 
-    def decide(self, vulkaninfo, tool, *, mesh_compute=False):
+    def decide(self, vulkaninfo, tool):
         def fake_run(args, **kw):
             if os.path.basename(str(args[-1])) == "vk_subgroup_info.py":
                 return subprocess.CompletedProcess(args, 0 if "native64" in tool else 1, stdout=tool, stderr="")
@@ -160,7 +160,7 @@ class DetectionGapsTest(unittest.TestCase):
         with mock.patch.object(make_game.shutil, "which", return_value="vulkaninfo"), \
                 mock.patch.object(make_game.subprocess, "run", side_effect=fake_run), \
                 mock.patch.object(make_game, "log", lambda *a: None):
-            return make_game.wave64_emulate("auto", mesh_compute=mesh_compute)
+            return make_game.wave64_emulate("auto")
 
     def test_64_wide_but_without_the_mesh_stage_bit_turns_emulation_on(self):
         no_mesh = [s for s in ALL if "MESH" not in s]
@@ -172,12 +172,6 @@ class DetectionGapsTest(unittest.TestCase):
 
     def test_64_wide_and_confirmed_by_the_runtime_check_leaves_it_off(self):
         self.assertFalse(self.decide(real_format(("A", 64, ALL)), '{"native64": true}'))
-
-    def test_mesh_compute_uses_compute_wave64_capability(self):
-        text = real_format(("Compute-only GPU", 64, ["SHADER_STAGE_COMPUTE_BIT"]))
-        self.assertFalse(self.decide(text, '{"native64": false, "native64_compute": true}', mesh_compute=True))
-        self.assertTrue(self.decide(text, '{"native64": false, "native64_compute": false}', mesh_compute=True))
-        self.assertTrue(self.decide(text, '{"native64": false, "native64_compute": true}'))
 
     def test_an_unreadable_runtime_check_does_not_change_the_vulkaninfo_answer(self):
         self.assertFalse(self.decide(real_format(("A", 64, ALL)), '{"error": "no Vulkan loader found"}'))
@@ -238,7 +232,7 @@ class Rdna2AmdWindowsTest(unittest.TestCase):
 class KeepEmulatedFlagTest(unittest.TestCase):
     """Only the default auto may keep emulated shaders; an explicit on or off is taken as given."""
 
-    def settings(self, mode, gpu=None, max_sizes=(64,), *, mesh_compute=False):
+    def settings(self, mode, gpu=None, max_sizes=(64,)):
         def fake_run(args, **kwargs):
             if os.path.basename(str(args[-1])) == "vk_subgroup_info.py":
                 stdout = json.dumps(gpu or {})
@@ -251,22 +245,17 @@ class KeepEmulatedFlagTest(unittest.TestCase):
             os.makedirs(game)
             argv = ["make_game.py", "--game", game, "--out", os.path.join(tmp, "o"), "--work", os.path.join(tmp, "w"),
                     "--stages", "shaders", "--no-tui", "--wave64-emulate", mode]
-            if mesh_compute:
-                argv.append("--mesh-compute")
             with mock.patch.object(sys, "argv", argv), mock.patch.object(make_game, "below_normal"), \
                     mock.patch.object(make_game, "log", lambda *a: None), \
                     mock.patch.object(make_game, "check", return_value={"expected_exe": "g.exe"}), \
                     mock.patch.object(make_game, "preflight") as preflight, \
                     mock.patch.object(make_game.shutil, "which", return_value="vulkaninfo"), \
                     mock.patch.object(make_game.subprocess, "run", side_effect=fake_run), \
-                    mock.patch.object(make_game, "runtime_gpu_per_vertex", return_value=True), \
-                    mock.patch.object(make_game, "runtime_gpu_max_push_constants", return_value=256), \
                     mock.patch.object(make_game, "shaders") as sh:
                 make_game.main()
-            keys = ("emulate", "keep_emulated", "fallbacks")
+            keys = ("emulate", "keep_emulated")
             self.assertEqual(tuple(preflight.call_args.kwargs[key] for key in keys),
                              tuple(sh.call_args.kwargs[key] for key in keys))
-            self.assertEqual(sh.call_args.kwargs["fallbacks"], ("--mesh-compute",) if mesh_compute else ())
             return sh.call_args.kwargs["emulate"], sh.call_args.kwargs["keep_emulated"]
 
     def test_only_auto_keeps(self):
@@ -284,18 +273,10 @@ class KeepEmulatedFlagTest(unittest.TestCase):
     def test_rdna1_amd_windows_uses_native_compute_and_rebuilds_emulated_outputs(self):
         gpu = {"device": "AMD Radeon RX 5700", "rdna1_amd_windows": True, "native64": False,
                "native64_compute": True, "mesh_in_supported_stages": False}
-        for mesh_compute in (False, True):
-            for max_sizes in ((), (64,), (64, 32)):
-                with self.subTest(mesh_compute=mesh_compute, max_sizes=max_sizes):
-                    self.assertEqual(self.settings("auto", gpu, max_sizes, mesh_compute=mesh_compute),
-                                     (False, False))
-        self.assertEqual(self.settings("auto", dict(gpu, native64_compute=False), mesh_compute=True), (True, True))
-        self.assertEqual(self.settings("on", gpu, mesh_compute=True), (True, False))
-
-    def test_mesh_compute_flag_reaches_auto_decision(self):
-        gpu = {"native64": False, "native64_compute": True, "mesh_in_supported_stages": False}
-        self.assertEqual(self.settings("auto", gpu, mesh_compute=True), (False, True))
-        self.assertEqual(self.settings("auto", gpu), (True, True))
+        for max_sizes in ((), (64,), (64, 32)):
+            with self.subTest(max_sizes=max_sizes):
+                self.assertEqual(self.settings("auto", gpu, max_sizes), (False, False))
+        self.assertEqual(self.settings("on", gpu), (True, False))
 
 
 class SubgroupInfoToolTest(unittest.TestCase):

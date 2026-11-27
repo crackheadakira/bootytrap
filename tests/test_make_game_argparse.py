@@ -246,7 +246,7 @@ class StageValidationAndSequencingTest(unittest.TestCase):
 
         manager.shaders.assert_called_once_with(
             os.path.abspath(self.game_dir), os.path.abspath(self.work_dir), unittest.mock.ANY,
-            emulate=unittest.mock.ANY, keep_emulated=True, fallbacks=unittest.mock.ANY)
+            emulate=unittest.mock.ANY, keep_emulated=True)
         manager.assets.assert_called_once_with(
             os.path.abspath(self.game_dir), os.path.abspath(self.work_dir), False, unittest.mock.ANY,
             dump_jobs=unittest.mock.ANY)
@@ -325,17 +325,15 @@ class JobsHandlingTest(unittest.TestCase):
                         with patch("make_game.preflight") as mock_preflight:
                             with patch("make_game.log"):
                                 with patch("make_game.shaders") as mock_shaders, \
-                                        patch("make_game.wave64_settings", return_value=(True, True)) as probe, \
-                                        patch("make_game.runtime_gpu_per_vertex", return_value=None), \
-                                        patch("make_game.runtime_gpu_max_push_constants", return_value=None):
+                                        patch("make_game.wave64_settings", return_value=(True, True)) as probe:
                                     ret = make_game.main()
                                     self.assertEqual(ret, 0)
-                                    probe.assert_called_once_with("auto", mesh_compute=False)
+                                    probe.assert_called_once_with("auto")
                                     mock_preflight.assert_called_once_with(
                                         ["shaders"], os.path.abspath(work), False, None,
-                                        emulate=True, keep_emulated=True, fallbacks=(), jobs=6)
+                                        emulate=True, keep_emulated=True, jobs=6)
                                     mock_shaders.assert_called_once_with(os.path.abspath(game), os.path.abspath(work), 6,
-                                                                         emulate=True, keep_emulated=True, fallbacks=())
+                                                                         emulate=True, keep_emulated=True)
 
     def test_custom_jobs_forwarded_to_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
