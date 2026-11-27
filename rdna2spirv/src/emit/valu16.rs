@@ -469,7 +469,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let (a, b) = (l.get(Reg::V(d)), l.get(Reg::V(s0)));
             let (a2, b2) = match w.guard {
                 Some(g) => {
-                    let c = l.boolean(g);
+                    let c = l.guard_on(g);
                     (l.select_u(c, b, a), l.select_u(c, a, b))
                 }
                 None => (b, a),

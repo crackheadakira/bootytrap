@@ -100,7 +100,7 @@ impl Lower<'_> {
         let r = Reg::V(reg);
         let x = match guard {
             Some(g) => {
-                let c = self.boolean(g);
+                let c = self.guard_on(g);
                 let old = self.get(r);
                 self.select_u(c, x, old)
             }
@@ -140,7 +140,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     };
     let off16 = u32::from(offset0) | u32::from(offset1) << 8;
     let go = match guard {
-        Some(g) => l.boolean(g),
+        Some(g) => l.guard_on(g),
         None => l.bk(true),
     };
     match name {
@@ -401,7 +401,7 @@ pub fn barrier(l: &mut Lower) {
 impl Lower<'_> {
     fn guard_bool_of(&mut self, guard: Option<Bool>) -> Id {
         match guard {
-            Some(g) => self.boolean(g),
+            Some(g) => self.guard_on(g),
             None => self.bk(true),
         }
     }

@@ -483,7 +483,7 @@ impl Lower<'_> {
             };
             let w = match guard {
                 Some(g) => {
-                    let b = self.boolean(g);
+                    let b = self.guard_on(g);
                     let old = self.get(reg);
                     self.select_u(b, w, old)
                 }
@@ -522,7 +522,7 @@ impl Lower<'_> {
                 let reg = Reg::V(r);
                 let x = match guard {
                     Some(g) => {
-                        let b = self.boolean(g);
+                        let b = self.guard_on(g);
                         let old = self.get(reg);
                         self.select_u(b, x, old)
                     }
@@ -756,7 +756,7 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
     let word1 = l.word(&img.rsrc, 1)?;
     let (is_u, is_s) = l.format_class(word1);
     let go = match guard {
-        Some(g) => l.boolean(g),
+        Some(g) => l.guard_on(g),
         None => l.bk(true),
     };
     let merge = l.begin_if(go);
@@ -928,7 +928,7 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         let reg = Reg::V(img.data);
         let u = match guard {
             Some(g) => {
-                let b = l.boolean(g);
+                let b = l.guard_on(g);
                 let old = l.get(reg);
                 l.select_u(b, u, old)
             }
@@ -1036,7 +1036,7 @@ fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
     };
     let index = l.desc_index(&img.rsrc, 8)?;
     let go = match guard {
-        Some(g) => l.boolean(g),
+        Some(g) => l.guard_on(g),
         None => l.bk(true),
     };
     let merge = l.begin_if(go);

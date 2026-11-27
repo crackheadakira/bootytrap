@@ -232,7 +232,7 @@ impl Lower<'_> {
 
     fn guard_id(&mut self, guard: Option<Bool>) -> Id {
         match guard {
-            Some(g) => self.boolean(g),
+            Some(g) => self.guard_on(g),
             None => self.bk(true),
         }
     }
@@ -242,7 +242,7 @@ impl Lower<'_> {
         let r = Reg::V(reg);
         let x = match guard {
             Some(g) => {
-                let c = self.boolean(g);
+                let c = self.guard_on(g);
                 let old = self.get(r);
                 self.select_u(c, x, old)
             }

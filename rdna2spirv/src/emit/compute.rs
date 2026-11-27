@@ -166,14 +166,32 @@ pub fn compute_module(
             }
         }
     };
-    st.masks
-        .values()
-        .chain(st.other.values())
-        .for_each(|&b| note(b));
-    st.guards.iter().flatten().flatten().for_each(|&b| note(b));
-    for exit in &st.exits {
-        if let LaneExit::Branch { when, .. } = *exit {
-            note(when);
+    // Guards, branch conditions and mask operands are read from the mask data at run time (guard_on,
+    // branch_condition): a guard over atoms keeps every atom it mentions alive, a lane mask (an SGPR pair) each.
+    // Only whole-wave sections lower their masks through the Bools
+    use victory_shader::emit::wave::{Shape, Sym};
+    for b in 0..p.blocks.len() {
+        for sec in victory_shader::emit::wave::sections(p, b).values() {
+            let mut masks: Vec<Value> = sec
+                .shapes
+                .values()
+                .filter_map(|sh| match *sh {
+                    Shape::Masked(_, m, _)
+                    | Shape::Active(_, _, m, _)
+                    | Shape::Prefix(_, _, m, _, _) => Some(m),
+                    _ => None,
+                })
+                .collect();
+            let syms = sec.lanes.values().flatten().chain(sec.uniform.values());
+            masks.extend(syms.filter_map(|s| match *s {
+                Sym::Red { mask, .. } => Some(mask),
+                _ => None,
+            }));
+            for m in masks {
+                if let Some(&b) = st.masks.get(&m) {
+                    note(b);
+                }
+            }
         }
     }
     let mut l = Lower {
@@ -944,35 +962,28 @@ impl Lower<'_> {
         self.m.value(Op::Load, ty, &[var])
     }
 
-    // A lane mask joined at a successor's entry: its lane bit, stored on the way out of each predecessor. All bits
-    // first, then the stores: one may read another's old value
+    // A lane mask joined at a successor's entry: the lane's bit of the register pair at the end of each predecessor.
+    // All bits first, then the stores: one may read another's old value
     fn mask_phi_edges(&mut self, b: usize) {
         let mut stores = Vec::new();
         for succ in self.p.blocks[b].exit.successors() {
             let block = &self.p.blocks[succ];
-            let Some(k) = block.preds.iter().position(|&q| q == b) else {
+            if !block.preds.contains(&b) {
                 continue;
-            };
-            let phis: Vec<(Value, Value, Reg)> = block
+            }
+            let phis: Vec<(Value, Reg)> = block
                 .phis
                 .iter()
                 .filter(|ph| self.atoms.contains(&Atom::Phi(ph.value)))
-                .map(|ph| (ph.value, ph.args[k], ph.reg))
+                .map(|ph| (ph.value, ph.reg))
                 .collect();
-            for (value, arg, reg) in phis {
-                let bit = match self.st.masks.get(&arg).or_else(|| self.st.other.get(&arg)) {
-                    Some(&mb) => self.boolean(mb),
-                    // Data joined with masks where the wave takes one edge: the lane's own bit of the number
-                    None => {
-                        let lo = self.get(reg);
-                        let hi = match pair_next(reg) {
-                            Some(n) if self.wave64 => Some(self.get(n)),
-                            _ => None,
-                        };
-                        self.lane_bit(lo, hi)
-                    }
+            for (value, reg) in phis {
+                let lo = self.get(reg);
+                let hi = match pair_next(reg) {
+                    Some(n) if self.wave64 => Some(self.get(n)),
+                    _ => None,
                 };
-                stores.push((value, bit));
+                stores.push((value, self.lane_bit(lo, hi)));
             }
         }
         for (value, bit) in stores {
@@ -981,11 +992,51 @@ impl Lower<'_> {
         }
     }
 
+    // The lane's branch, from the branch instruction's own test of the mask data, as VIctory's structure builds its
+    // condition (structure.rs branch): execz on EXEC, vccz on VCC and EXEC, scc on SCC
     fn branch_condition(&mut self, b: usize) -> Id {
-        match self.st.exits[b] {
-            LaneExit::Branch { when, .. } => self.boolean(when),
-            _ => self.m.constant_bool(true),
+        let LaneExit::Branch { when, .. } = self.st.exits[b] else {
+            return self.m.constant_bool(true);
+        };
+        let name = self.p.blocks[b].insts.last().map_or("", |i| i.name());
+        if !name.starts_with("s_cbranch_") {
+            return self.boolean(when);
         }
+        let exec = self.exec_on();
+        match name {
+            "s_cbranch_execz" => self.bop(Op::LogicalNot, &[exec]),
+            "s_cbranch_execnz" => exec,
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => {
+                let lo = self.get(Reg::S(ir::VCC));
+                let hi = self.wave64.then(|| self.get(Reg::S(ir::VCC + 1)));
+                let vcc = self.lane_bit(lo, hi);
+                let any = self.bop(Op::LogicalAnd, &[vcc, exec]);
+                if name == "s_cbranch_vccnz" {
+                    any
+                } else {
+                    self.bop(Op::LogicalNot, &[any])
+                }
+            }
+            "s_cbranch_scc1" => self.get(Reg::Scc),
+            "s_cbranch_scc0" => {
+                let scc = self.get(Reg::Scc);
+                self.bop(Op::LogicalNot, &[scc])
+            }
+            _ => self.boolean(when),
+        }
+    }
+
+    /// Whether this lane is in EXEC, from the EXEC data
+    pub fn exec_on(&mut self) -> Id {
+        let lo = self.get(Reg::S(ir::EXEC));
+        let hi = self.wave64.then(|| self.get(Reg::S(ir::EXEC + 1)));
+        self.lane_bit(lo, hi)
+    }
+
+    /// A vector instruction's guard: the lane's EXEC bit, which the Bools' guard equals for a lane that reaches it,
+    /// without keeping every atom the guard mentions alive
+    pub fn guard_on(&mut self, _g: Bool) -> Id {
+        self.exec_on()
     }
 
     fn natural(&mut self, g: &Graph) -> Result<(), String> {

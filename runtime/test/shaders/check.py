@@ -1406,12 +1406,18 @@ def store_words_problem(output, name):
     return ""
 
 
+def store_env(spirv, name):
+    """vk_store_test's environment: the wave size the translator recorded (VKC_SUBGROUP_SIZE), as for vk_compute_test."""
+    sg = subgroup_size(spirv, name)
+    return dict(os.environ, VKC_SUBGROUP_SIZE=str(sg)) if sg else None
+
+
 def store_words_test(tools, spirv, name):
     """A STORE_WORDS fixture through vk_store_test's "words" mode (it binds the images and prints them)."""
     shader = os.path.join(spirv, name + ".spv")
     if not os.path.isfile(shader):
         return f"missing {name}.spv"
-    code, out = run(os.path.join(tools, "vk_store_test" + EXE), shader, "words")
+    code, out = run(os.path.join(tools, "vk_store_test" + EXE), shader, "words", env=store_env(spirv, name))
     if code == UNSUPPORTED:   # vk_store_test: the device lacks a feature its images need
         m = re.search(r"unsupported: .*", out)
         return Skip(f"SKIP ({m.group(0) if m else 'unsupported device'})")
@@ -1790,7 +1796,8 @@ def main():
         results.append(("ms_v5_workgroup", mesh_v5_test(tools, spirv, Path(tmp) / "groups.raw")))
     for name, args in (("cs_imgstore", []), ("cs_imgload", ["load"]), ("cs_imgload_d16", ["load-d16"]),
                        ("cs_sample_lz_int_d16", ["load-d16"])):
-        code, out = run(os.path.join(tools, "vk_store_test" + EXE), os.path.join(spirv, name + ".spv"), *args)
+        code, out = run(os.path.join(tools, "vk_store_test" + EXE), os.path.join(spirv, name + ".spv"), *args,
+                        env=store_env(spirv, name))
         if code == UNSUPPORTED:   # vk_store_test: the device lacks a feature this test needs
             m = re.search(r"unsupported: .*", out)
             results.append((name, Skip(f"SKIP ({m.group(0) if m else 'unsupported device'})")))

@@ -100,6 +100,30 @@ The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of 
   the same count. In the block-number form lanes reach a join together only when the same pass takes them there.
   VIctory's own check (`dead_on_edge`, "a join of mismatched values") is about the kinds of the joined values (SCC
   against SGPR data, masks against data, missing values); those cases are masks for us, made by the Bools.
+- M3, 2026-11-27 (RX 6750 XT, RADV Mesa 26.2.7):
+  - GPU tests: `BOOTYTRAP_TRANSLATOR=rust runtime/test/shaders/build.py` replaces each compute test's module with
+    the Rust translator's where it translates one (92 of 112; the rest keep the Python's). `check.py`: 103 of 104
+    compute tests pass. The one left, `cs_w64x_branch` cases A and B, puts VCC in one lane and branches on it with
+    `s_cbranch_vccnz`: the console's wave branches as a whole, VIctory's per-lane form sends only that lane (its
+    stated assumption, structure.rs: compiled code tests a mask only where each lane can decide alone). The Python
+    output passes all 104.
+  - `vk_store_test` now requests the wave size the index records (`VKC_SUBGROUP_SIZE`, passed by `check.py`), as
+    `vk_compute_test` and the runtime's PSOs do: a wave32 test ran 64 wide on RADV.
+  - Fixes the tests found: an opaque mask whose high dword is written by a later instruction (separate `s_mov` of
+    the EXEC halves) now takes it; `v_readfirstlane` with EXEC = 0 reads lane 0; tbuffer loads use the identity
+    selectors of their own format, not the V#'s DST_SEL.
+  - `spirv-val`: all 2,539 FSPX modules.
+  - Compile time, the 8 of h34's 10 slowest FSPX pipelines that translate (each alone, 3 runs, shader cache off,
+    native `vk_pipeline_check`): 9.81 s against 17.10 s for the Python output (median of 3 each), every one 0.50 to
+    0.61 of the Python's. `f01d477f`, 9.5 s in the game: 5.9 s against 9.6 s.
+  - What that took: guards, branch conditions and mask operands are read from the mask data (the lane's EXEC, VCC
+    or mask register bit) at run time, not as VIctory's Bools over atoms. A guard deep in nested ifs is a formula over
+    every enclosing condition's atom, each kept alive as a lane mask (an SGPR pair in wave64) where the console keeps
+    one EXEC: `f01d477f` had 3,900 such variables, 46,856 SGPR spills and compiled in 16.1 s; now 498 variables,
+    3,180 spills, 5.9 s. The Bools stay for every static decision (structuring, pruning, joins) and for whole-wave
+    section masks.
+  - Not measured yet: the 2 slow pipelines the Rust translator still refuses (`b04d38ea`, `4313990a`), and the
+    game run (M3 step 4, held back).
 
 ## The parity port (superseded 2026-11-26)
 
