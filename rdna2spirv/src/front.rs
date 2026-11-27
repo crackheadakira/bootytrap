@@ -112,7 +112,7 @@ pub fn compute_of_text(
             let parsed = ir::parse_text("listing.s", text);
             let mut code = listing_code(&parsed)?;
             no_halts(&mut code, &parsed);
-            code
+                    code
         },
         from_blob: false,
         cs: Some(cs),

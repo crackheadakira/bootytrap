@@ -295,6 +295,9 @@ fn sop(
             let b = name.trim_end_matches("_b32").trim_end_matches("_b64");
             saveexec(l, name, b, dst, src)
         }
+        // A far jump VIctory's IR resolved into the block's exit (gfx10 far_jump); an indirect one is refused with
+        // the exit
+        "s_setpc" => Ok(()),
         "s_getpc" => {
             // The address of the next instruction: code base + its offset in the blob
             let next = (inst.machine.offset + 4 * inst.machine.words.len()) as u32;
