@@ -16607,6 +16607,8 @@ def _assemble_promoting(mc_command, text, mattr):
     the _e64 form, which the hand-written tests mean; such lines are promoted, a few rounds at most."""
     # llvm-mc takes clamp before the output multiplier only (v_fract_f32_e64 v0, v1 clamp mul:2)
     lines = [re.sub(r"\b((?:mul|div):\d)\s+clamp\b", r"clamp \1", ln) for ln in text.splitlines()]
+    # gfx10's v_cmpx writes EXEC only: a vcc destination is the tests' old spelling
+    lines = [re.sub(r"^(\s*v_cmpx_\w+\s+)vcc(?:_lo)?,\s*", r"\1", ln) for ln in lines]
     opsel = {}      # line -> OPSEL bits llvm-mc has no operand for (op_sel on the VOP3 form of a VOP1/VOP2 f16 op)
     mcpu = "gfx1013"
     for _ in range(7):
@@ -16669,6 +16671,21 @@ def _patch_opsel(lines, out, opsel):
     return "".join(out)
 
 
+def _encodings_as_form_hints(text):
+    """`text` without its encoding comments, a line whose bytes are VOP3 (8 bytes, bits [31:26] 0x35) spelled _e64
+    so llvm-mc picks the same form."""
+    out = []
+    for ln in text.splitlines():
+        m = re.search(r"\s*; encoding: \[([^\]]*)\]", ln)
+        if m:
+            b = [int(x, 16) for x in m.group(1).replace(" ", "").split(",") if x]
+            ln = ln[:m.start()] + ln[m.end():]
+            if len(b) == 8 and (b[3] >> 2) == 0x35:
+                ln = re.sub(r"^(\s*v_\w+?)(?:_e32)?(\s|$)", lambda k: k.group(1) + ("" if k.group(1).endswith("_e64") else "_e64") + k.group(2), ln, count=1)
+        out.append(ln)
+    return "\n".join(out) + "\n"
+
+
 def _text_over_encodings(mc_command, text, encodings):
     """`text` with each instruction's bytes replaced by llvm-mc's for its text, when they differ but keep their sizes:
     hand-written tests copy encodings from other lines, and the text is what they mean (the Python translator reads
@@ -16709,6 +16726,11 @@ def rust_translate(path):
                 os.makedirs(os.path.dirname(os.path.join(tmp, side)), exist_ok=True)
                 shutil.copyfile(os.path.join(root, side), os.path.join(tmp, side))
         encodings = re.findall(r"; encoding: \[([^\]]*)\]", text)
+        insns = [ln for ln in text.splitlines() if (t := ln.strip()) and not t.startswith((";", ".")) and not t.endswith(":")]
+        if encodings and len(encodings) < len(insns):
+            # bytes on some lines only: form hints (VOP2 or VOP3) for the text, which is assembled
+            text = _encodings_as_form_hints(text)
+            encodings = []
         if encodings and not all(set(e.replace("0x", "").replace(",", "").strip()) <= {"0"} for e in encodings):
             text = _text_over_encodings(mc_command, text, encodings)
         if not encodings or all(set(e.replace("0x", "").replace(",", "").strip()) <= {"0"} for e in encodings):

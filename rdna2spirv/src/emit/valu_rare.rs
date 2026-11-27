@@ -222,7 +222,12 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
             let lo = l.uop(Op::BitwiseAnd, &[r, k]);
             l.write_half(w, lo)
         })(),
+        // op_sel[2] shifts the packed result left by 16 (D.lo zero); clamp is a no-op, omod refused (gfx1036, every
+        // f16 input)
         "v_cvt_pknorm_i16_f16" | "v_cvt_pknorm_u16_f16" => (|| {
+            if v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+                return Err(());
+            }
             let snorm = name == "v_cvt_pknorm_i16_f16";
             let mut halves = [0; 2];
             for (k, h) in halves.iter_mut().enumerate() {
@@ -238,7 +243,10 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
             }
             let k16 = l.u(16);
             let hi = l.uop(Op::ShiftLeftLogical, &[halves[1], k16]);
-            let r = l.uop(Op::BitwiseOr, &[halves[0], hi]);
+            let mut r = l.uop(Op::BitwiseOr, &[halves[0], hi]);
+            if v.opsel >> 3 & 1 != 0 {
+                r = l.uop(Op::ShiftLeftLogical, &[r, k16]);
+            }
             l.write_v(w, 0, r)
         })(),
         // Bit-exact on the word: biased exponent 126 kept with sign and fraction; zero and denormals +-0, inf and NaN
