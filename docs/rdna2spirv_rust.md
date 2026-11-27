@@ -356,6 +356,14 @@ against the Python's 3.91-4.20 s, `b04d38ea` 5.51-6.17 s against 4.51-5.45 s; th
 Targets: the BDD's tables (hasher, layout; a vendored change, UPSTREAM.md), the listing parser (no regex, or only
 what the blob doesn't give), the structurizer's per-node recomputation.
 
+Done the same day, outputs byte-identical (every module hash compared):
+- VIctory's BDD: a direct-mapped `ite` table (the map cleared itself when full) and a node-free `implies`.
+- `src/listing.rs`: the Rust pipeline reads listings with string scanning, no regex, and `front::load` no longer runs
+  the parity port's `prelude` (a second full parse) for the stage and wave size.
+- FSPX census 110.5 s -> 44.1 s, game compute 118.9 s -> 53.6 s (12 threads). FSPX now 2,713 of 2,713: the 8
+  `amd_fidelityfx_upscaler_xbox_*` shaders the prelude refused ("fall-through into undecodable words") use
+  `v_dot4_i32_i8`, which llvm-mc decodes for no desktop target; the code comes from the blob, so they translate.
+
 ## FSPX refusals fixed in the Python (2026-11-25), to port
 
 The 276 FSPX compute programs the title's pipelines failed on (run sp17), and the commits that fixed them in the
