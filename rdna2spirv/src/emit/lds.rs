@@ -15,7 +15,7 @@ const APPEND: u8 = 211;
 
 /// LDS dwords for a program (tools/rdna2spirv.py): the power of two covering the RSRC2 allocation and every
 /// constant offset, at most 64 KiB; `None` when a constant offset reaches past the allocation, which the hardware
-/// reads as 0 and drops writes to (SHADER-309, not modelled yet)
+/// reads as 0 and drops writes to (SHADER-309: the array is the declared size, bounds-checked)
 pub fn lds_dwords(p: &Program, declared_bytes: u32) -> Option<u32> {
     let mut need = 0u32;
     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
@@ -90,7 +90,8 @@ impl Lower<'_> {
         Ok(var)
     }
 
-    // The dword at byte address `addr` + `off`, wrapped to the array
+    // The dword at byte address `addr` + `off`, wrapped to the array; bounds-checked (SHADER-309) past the
+    // declared size: out of range is the sink dword after it, which reads and atomics answer 0 for
     fn lds_word(&mut self, addr: Id, off: u32) -> R<Id> {
         let var = self.lds()?;
         let n = self.lds_len.ok_or(())?;
@@ -98,10 +99,53 @@ impl Lower<'_> {
         let a = self.uop(Op::IAdd, &[addr, ko]);
         let k2 = self.u(2);
         let i = self.uop(Op::ShiftRightLogical, &[a, k2]);
+        let ptr = self.m.pointer(StorageClass::Workgroup, self.t.uint);
+        if let Some(size) = self.lds_checked {
+            let ks = self.u(size);
+            let ok = self.bop(Op::ULessThan, &[i, ks]);
+            let i = self.select_u(ok, i, ks);
+            let p = self.op(Op::AccessChain, ptr, &[var, i]);
+            self.lds_ok.insert(p, ok);
+            return Ok(p);
+        }
         let km = self.u(n - 1);
         let i = self.uop(Op::BitwiseAnd, &[i, km]);
-        let ptr = self.m.pointer(StorageClass::Workgroup, self.t.uint);
         Ok(self.op(Op::AccessChain, ptr, &[var, i]))
+    }
+
+    // Whether the dword after a short's first byte is inside the allocation: the checked array's own test, or the
+    // declared size (a short ending past it is dropped, not wrapped: gfx1036, #3817)
+    fn lds_next_ok(&mut self, p1: Id, addr: Id, off: u32) -> Option<Id> {
+        if let Some(ok) = self.lds_ok.get(&p1).copied() {
+            return Some(ok);
+        }
+        let d = self.lds_declared?;
+        let ko = self.u(off);
+        let a = self.uop(Op::IAdd, &[addr, ko]);
+        let k2 = self.u(2);
+        let i = self.uop(Op::ShiftRightLogical, &[a, k2]);
+        let kd = self.u(d);
+        Some(self.bop(Op::ULessThan, &[i, kd]))
+    }
+
+    fn lds_mask(&mut self, p: Id, x: Id) -> Id {
+        match self.lds_ok.get(&p).copied() {
+            Some(ok) => {
+                let z = self.u(0);
+                self.select_u(ok, x, z)
+            }
+            None => x,
+        }
+    }
+
+    fn lds_load(&mut self, p: Id) -> Id {
+        let x = self.op(Op::Load, self.t.uint, &[p]);
+        self.lds_mask(p, x)
+    }
+
+    fn lds_atomic(&mut self, p: Id, kind: &str, val: Id, cmp: Option<Id>) -> R<Id> {
+        let old = self.atomic_scoped(p, kind, val, cmp, WORKGROUP)?;
+        Ok(self.lds_mask(p, old))
     }
 
     fn put_vgpr(&mut self, reg: u8, guard: Option<Bool>, x: Id) {
@@ -183,7 +227,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             let base = l.uop(Op::BitwiseAnd, &[m0, km]);
             let p = l.lds_word(base, off16)?;
             let kind = if name == "ds_append" { "add" } else { "sub" };
-            let old = l.atomic_scoped(p, kind, count, None, WORKGROUP)?;
+            let old = l.lds_atomic(p, kind, count, None)?;
             l.set(Reg::S(APPEND), old);
             l.end_if(merge);
             // Every lane on reads the leader's result; the leader is the subgroup's first running lane
@@ -209,7 +253,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             let d = dst_reg.ok_or(())?;
             for k in 0..n {
                 let p = l.lds_word(address, off16 + 4 * k)?;
-                let x = l.op(Op::Load, l.t.uint, &[p]);
+                let x = l.lds_load(p);
                 l.put_vgpr(d + k as u8, guard, x);
             }
             Ok(())
@@ -247,7 +291,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
                 for &o in &offs {
                     for w in 0..words {
                         let p = l.lds_word(address, o + 4 * w)?;
-                        let x = l.op(Op::Load, l.t.uint, &[p]);
+                        let x = l.lds_load(p);
                         l.put_vgpr(r, guard, x);
                         r += 1;
                     }
@@ -313,7 +357,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             for (k, &o) in offs.iter().enumerate() {
                 for w in 0..words {
                     let p = l.lds_word(address, o + 4 * w)?;
-                    let old = l.atomic_scoped(p, "swap", vals[k][w as usize], None, WORKGROUP)?;
+                    let old = l.lds_atomic(p, "swap", vals[k][w as usize], None)?;
                     l.set(Reg::V(d + (k as u32 * words + w) as u8), old);
                 }
             }
@@ -394,19 +438,29 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             let byte = l.uop(Op::BitwiseAnd, &[a, k3]);
             let sh = l.uop(Op::ShiftLeftLogical, &[byte, k3]);
             let p = l.lds_word(address, off16)?;
-            let w0 = l.op(Op::Load, l.t.uint, &[p]);
+            let w0 = l.lds_load(p);
             let word = if width == 16 {
                 // A short at byte 3 also takes byte 0 of the next dword (unaligned mode, as gfx1036 reads it)
                 let p1 = l.lds_word(address, off16 + 1)?;
-                let w1 = l.op(Op::Load, l.t.uint, &[p1]);
+                let w1 = l.lds_load(p1);
                 let lo = l.uop(Op::ShiftRightLogical, &[w0, sh]);
                 let k24 = l.u(24);
                 let up = l.uop(Op::ShiftLeftLogical, &[w1, k24]);
-                let k8 = l.u(8);
-                let up = l.uop(Op::ShiftRightLogical, &[up, k8]);
+                let k16 = l.u(16);
+                let up = l.uop(Op::ShiftRightLogical, &[up, k16]);
                 let cross = l.bop(Op::IEqual, &[byte, k3]);
                 let both = l.uop(Op::BitwiseOr, &[lo, up]);
-                l.select_u(cross, both, lo)
+                let r = l.select_u(cross, both, lo);
+                // a short ending past the allocation reads 0 as a whole
+                match l.lds_next_ok(p1, address, off16 + 1) {
+                    Some(ok1) => {
+                        let out = l.bop(Op::LogicalNot, &[ok1]);
+                        let drop = l.bop(Op::LogicalAnd, &[cross, out]);
+                        let z = l.u(0);
+                        l.select_u(drop, z, r)
+                    }
+                    None => r,
+                }
             } else {
                 l.uop(Op::ShiftRightLogical, &[w0, sh])
             };
@@ -448,20 +502,35 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             let field = l.uop(Op::BitwiseAnd, &[v, fm]);
             let merge = l.begin_if(go);
             let mask = l.uop(Op::ShiftLeftLogical, &[fm, sh]);
-            let inv = l.uop(Op::Not, &[mask]);
-            let vs = l.uop(Op::ShiftLeftLogical, &[field, sh]);
+            let mut inv = l.uop(Op::Not, &[mask]);
+            let mut vs = l.uop(Op::ShiftLeftLogical, &[field, sh]);
             let p = l.lds_word(address, off16)?;
-            l.atomic_scoped(p, "and", inv, None, WORKGROUP)?;
-            l.atomic_scoped(p, "or", vs, None, WORKGROUP)?;
+            let cross = l.bop(Op::IEqual, &[byte, k3]);
+            let p1 = l.lds_word(address, off16 + 1)?;
+            // a short ending past the allocation is dropped as a whole
+            let mut drop = None;
+            if let (16, Some(ok1)) = (width, l.lds_next_ok(p1, address, off16 + 1)) {
+                let out = l.bop(Op::LogicalNot, &[ok1]);
+                let d = l.bop(Op::LogicalAnd, &[cross, out]);
+                let (all, z) = (l.u(u32::MAX), l.u(0));
+                inv = l.select_u(d, all, inv);
+                vs = l.select_u(d, z, vs);
+                drop = Some(d);
+            }
+            l.lds_atomic(p, "and", inv, None)?;
+            l.lds_atomic(p, "or", vs, None)?;
             if width == 16 {
-                let cross = l.bop(Op::IEqual, &[byte, k3]);
                 let inner = l.begin_if(cross);
-                let p1 = l.lds_word(address, off16 + 1)?;
-                let kff = l.u(0xFFFF_FF00);
+                let mut kff = l.u(0xFFFF_FF00);
                 let k8 = l.u(8);
-                let hi = l.uop(Op::ShiftRightLogical, &[field, k8]);
-                l.atomic_scoped(p1, "and", kff, None, WORKGROUP)?;
-                l.atomic_scoped(p1, "or", hi, None, WORKGROUP)?;
+                let mut hi = l.uop(Op::ShiftRightLogical, &[field, k8]);
+                if let Some(d) = drop {
+                    let (all, z) = (l.u(u32::MAX), l.u(0));
+                    kff = l.select_u(d, all, kff);
+                    hi = l.select_u(d, z, hi);
+                }
+                l.lds_atomic(p1, "and", kff, None)?;
+                l.lds_atomic(p1, "or", hi, None)?;
                 l.end_if(inner);
             }
             l.end_if(merge);
@@ -479,7 +548,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             if name == "ds_read_addtid_b32" {
                 let d = dst_reg.ok_or(())?;
                 let p = l.lds_word(a, off16)?;
-                let x = l.op(Op::Load, l.t.uint, &[p]);
+                let x = l.lds_load(p);
                 l.put_vgpr(d, guard, x);
             } else {
                 let d = data_reg(0)?;
@@ -507,7 +576,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             let mut olds = Vec::new();
             for (k, &v) in vals.iter().enumerate() {
                 let p = l.lds_word(address, off16 + 4 * k as u32)?;
-                olds.push(l.atomic_scoped(p, kind, v, None, WORKGROUP)?);
+                olds.push(l.lds_atomic(p, kind, v, None)?);
             }
             if name.contains("_rtn_") {
                 let d = dst_reg.ok_or(())?;
@@ -525,8 +594,8 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             let inv = l.uop(Op::Not, &[m]);
             let merge = l.begin_if(go);
             let p = l.lds_word(address, off16)?;
-            let old = l.atomic_scoped(p, "and", inv, None, WORKGROUP)?;
-            l.atomic_scoped(p, "or", x, None, WORKGROUP)?;
+            let old = l.lds_atomic(p, "and", inv, None)?;
+            l.lds_atomic(p, "or", x, None)?;
             if name == "ds_mskor_rtn_b32" {
                 let d = dst_reg.ok_or(())?;
                 l.set(Reg::V(d), old);
@@ -570,7 +639,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             };
             let merge = l.begin_if(go);
             let p = l.lds_word(address, off16)?;
-            let old = l.atomic_scoped(p, kind, val, cmp, WORKGROUP)?;
+            let old = l.lds_atomic(p, kind, val, cmp)?;
             if rtn {
                 let d = dst_reg.ok_or(())?;
                 l.set(Reg::V(d), old);
