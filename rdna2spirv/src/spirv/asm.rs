@@ -191,7 +191,6 @@ fn py_splitlines(text: &str) -> Vec<&str> {
     lines
 }
 
-
 /// One line's tokens, `;` comments outside quoted strings stripped (`_tokenize_line`). Every token is a slice of
 /// the line: a quoted one runs from its opening quote to its closing quote, escapes kept.
 fn tokenize<'a>(line: &'a str, lineno: usize, tokens: &mut Vec<&'a str>) -> Result<()> {

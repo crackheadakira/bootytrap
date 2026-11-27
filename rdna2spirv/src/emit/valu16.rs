@@ -1315,7 +1315,7 @@ impl Lower<'_> {
     }
 
     // One ulp toward the error's sign when `need` holds and r is even: the round-to-odd value
-    fn to_odd(&mut self, r: Id, err_bits: Id, need: Id) -> Id {
+    fn round_to_odd(&mut self, r: Id, err_bits: Id, need: Id) -> Id {
         let rbits = self.tou(r);
         let one = self.u(1);
         let lsb = self.uop(Op::BitwiseAnd, &[rbits, one]);
@@ -1346,7 +1346,7 @@ impl Lower<'_> {
         let fin = self.bop(Op::FOrdEqual, &[err, err]);
         let inexact = self.bop(Op::LogicalAnd, &[nz, fin]);
         let eb = self.tou(err);
-        let r = self.to_odd(s, eb, inexact);
+        let r = self.round_to_odd(s, eb, inexact);
         self.tof(r)
     }
 
@@ -1392,7 +1392,7 @@ impl Lower<'_> {
         let need = self.bop(Op::LogicalAnd, &[inexact2, fin]);
         let eb0 = self.tou(res);
         let eb = self.select_u(tiny, tsign, eb0);
-        let out = self.to_odd(r, eb, need);
+        let out = self.round_to_odd(r, eb, need);
         let ri = self.bop(Op::IsInf, &[r]);
         let xi = self.bop(Op::IsInf, &[x]);
         let yi = self.bop(Op::IsInf, &[y]);

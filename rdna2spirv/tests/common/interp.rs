@@ -1678,7 +1678,7 @@ fn glsl(code: u32, x: &[u64], bits: u32) -> Result<Val, String> {
             ]));
         }
         73 => Val::S(if x[0] & mask(bits) == 0 {
-            u64::MAX & mask(bits)
+            mask(bits)
         } else {
             x[0].trailing_zeros() as u64
         }),
