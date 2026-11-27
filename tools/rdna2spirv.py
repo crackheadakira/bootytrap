@@ -16716,6 +16716,15 @@ def _text_over_encodings(mc_command, text, encodings):
     return text
 
 
+class RustGen:
+    """translate.last_gen for a Rust translation: its index entry, which shader_meta returns, and the fields of it
+    tests read off the Python translator's generator."""
+    def __init__(self, meta):
+        self.meta = meta
+        self.wave64 = bool(meta.get("wave64"))
+        self.control_flow = meta.get("control_flow")
+
+
 def rust_translate(path):
     """BOOTYTRAP_TRANSLATOR=rust: the Rust translator (rdna2spirv/src/bin/rdna2spirv2.rs, RDNA2SPIRV2 or its release
     build) translates the listing instead, and translate() returns its module as spirv-dis text. A listing without
@@ -16764,14 +16773,19 @@ def rust_translate(path):
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rdna2spirv", "target", "release", "rdna2spirv2")
         out = os.path.join(tmp, "rust")
         fma = ["--fma", "khr" if FMA_KHR else "exact"] if FMA_KHR or FMA_EXACT else []
-        run = subprocess.run([exe, os.path.join(tmp, "disasm"), "--emit", out, "--why"] + fma,
-                             capture_output=True, text=True)
+        # the production run (module and index entry); the census run only for why a program is refused
+        subprocess.run([exe, os.path.join(tmp, "disasm"), "--out", out, "--no-validate"] + fma,
+                       capture_output=True, text=True)
         spv = os.path.join(out, name + ".spv")
         if not os.path.isfile(spv):
+            run = subprocess.run([exe, os.path.join(tmp, "disasm"), "--emit", os.path.join(tmp, "why"), "--why"] + fma,
+                                 capture_output=True, text=True)
             lines = run.stdout.splitlines()
             missing = [m.group(1) for m in (re.match(r"^\s+\d+\s+\d+\s+(\S+)$", ln) for ln in lines) if m]
             why = [ln for ln in lines if ln.startswith(name + ":")]
             raise Unsupported("rust: " + (" ".join(missing) if missing else why[0] if why else "no module"))
+        with open(os.path.join(out, "index.json"), encoding="utf-8") as f:
+            translate.last_gen = RustGen(_json.load(f).get(name, {}))
         text = subprocess.run(["spirv-dis", "--no-header", spv], capture_output=True, text=True, check=True).stdout
         # the interpreters know the GLSL.std.450 import by the name this translator gives it
         m = re.search(r'^\s*(%\w+) = OpExtInstImport "GLSL.std.450"', text, re.M)
@@ -17910,6 +17924,8 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
     Vulkan features/extensions it requires, descriptor bindings (set 0), push-constant size, workgroup size,
     LDS bytes, mesh/geometry limits, the input/output locations, plus identity metadata (src/fssm hashes and
     the full ISG1 vertex-input signature) for PSO lookup and corpus auditing."""
+    if isinstance(g, RustGen):
+        return g.meta
     caps = sorted(set(re.findall(r"OpCapability (\w+)", asm)))
     exts = sorted(set(re.findall(r'OpExtension "([^"]+)"', asm)))
     # Set 0 only: --pc-tail-ubo's %pc_tail is in set 1 and recorded as "pc_tail".
