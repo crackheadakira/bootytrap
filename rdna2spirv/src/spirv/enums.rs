@@ -20,6 +20,7 @@ macro_rules! spirv_enum {
 
 spirv_enum! {
     Op: u16, "Op" {
+        SDiv = 135,
         SetMeshOutputsEXT = 5295,
         ConstantNull = 46,
         CompositeInsert = 82,
@@ -199,6 +200,8 @@ spirv_enum! {
 
 spirv_enum! {
     Glsl: u32, "GLSL.std.450" {
+        Pow = 26,
+        UClamp = 44,
         PackHalf2x16 = 58,
         RoundEven = 2,
         Trunc = 3,

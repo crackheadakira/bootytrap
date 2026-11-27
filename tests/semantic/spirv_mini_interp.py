@@ -787,9 +787,12 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
             raise UnsupportedConstruct(f"{op} reached by falling through")
         if op in _IGNORED:
             continue
-        if op == "OpKill":
+        if op in ("OpKill", "OpTerminateInvocation"):
             killed = True
             break
+        if op == "OpDemoteToHelperInvocation":   # a helper from here on: it runs on, its outputs are dropped
+            killed = True
+            continue
         if op == "OpBranch":
             if a[0] not in labels:
                 raise UnsupportedConstruct(f"unknown branch target {a[0]}")
@@ -946,7 +949,15 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
         elif op == "OpBitcast":
             k, v = types.t[a[0]], val(a[1])
             source = types.t.get(id_type.get(a[1]))
-            if k == ("float", 64) and types.is_word_pair(source):
+            # an int value is a 64-bit word when the result is 64 bits wide, a float one a double where the result
+            # is 64-bit or a word pair (the source type is not recorded for every instruction)
+            if k == ("float", 64) and isinstance(v, int):
+                values[res] = struct.unpack("<d", struct.pack("<Q", v & (2**64 - 1)))[0]
+            elif k == ("int", 64) and isinstance(v, float):
+                values[res] = struct.unpack("<Q", struct.pack("<d", v))[0]
+            elif types.is_word_pair(k) and isinstance(v, float) and source in (None, ("float", 64)):
+                values[res] = struct.unpack("<II", struct.pack("<d", v))
+            elif k == ("float", 64) and types.is_word_pair(source):
                 values[res] = struct.unpack("<d", struct.pack("<II", *v))[0]
             elif source == ("float", 64) and types.is_word_pair(k):
                 values[res] = struct.unpack("<II", struct.pack("<d", v))
@@ -963,7 +974,7 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
                 values[res] = tuple((bits_f32(c) if isinstance(c, int) else c) if to_float else
                                     (f32_bits(c) if isinstance(c, float) else c & MASK) for c in v)
             else:
-                raise UnsupportedConstruct("OpBitcast between these types")
+                raise UnsupportedConstruct(f"OpBitcast between these types ({source} -> {k}, {type(v).__name__})")
         elif op == "OpCompositeExtract":
             v = val(a[1])
             for i in a[2:]:
@@ -1009,6 +1020,13 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
             values[res] = (val(a[1]) - val(a[2])) & wmask(a[0])
         elif op == "OpIMul":
             values[res] = (val(a[1]) * val(a[2])) & wmask(a[0])
+        elif op in ("OpSDiv", "OpUDiv"):   # SDiv rounds toward zero; a zero divisor is undefined in SPIR-V
+            bits = types.bits(a[0])
+            x, y = (sval(a[1]), sval(a[2])) if op == "OpSDiv" else (val(a[1]), val(a[2]))
+            if y == 0:
+                raise UnsupportedConstruct(f"{op} by zero")
+            q = abs(x) // abs(y) * (1 if (x < 0) == (y < 0) else -1)
+            values[res] = q & ((1 << bits) - 1)
         elif op == "OpUConvert":
             values[res] = val(a[1]) & wmask(a[0])
         elif op == "OpSConvert":

@@ -16601,6 +16601,31 @@ def fspx_wave_size(path, name):
     return None if not isinstance(wave32, bool) else (32 if wave32 else 64)
 
 
+def _assemble_promoting(mc_command, text, mattr):
+    """llvm-mc's listing of `text`, or None. A line it refuses in a VOP1/VOP2/VOPC form (a constant or SGPR as
+    source 1, which only the VOP3 encoding holds: v_cndmask_b32_e32 v0, 0, 1, vcc_lo) is the same instruction in
+    the _e64 form, which the hand-written tests mean; such lines are promoted, a few rounds at most."""
+    lines = text.splitlines()
+    for _ in range(4):
+        r = mc_command.run(mc_command.mc_command() + ["-triple=amdgcn--amdpal", "-mcpu=gfx1013", "-show-encoding"]
+                           + mattr, input="\n".join(lines) + "\n", capture_output=True, text=True)
+        if r.returncode == 0 and "error:" not in r.stderr:
+            return "".join(ln for ln in r.stdout.splitlines(keepends=True) if not ln.lstrip().startswith("."))
+        bad = {int(m.group(1)) - 1 for m in re.finditer(r"<stdin>:(\d+):\d+: error", r.stderr)}
+        changed = False
+        for i in sorted(bad):
+            if i >= len(lines):
+                continue
+            m = re.match(r"(\s*)(v_\w+?)(_e32)?(\s.*)?$", lines[i])
+            if not m or m.group(2).endswith(("_e64", "_sdwa", "_dpp")):
+                continue
+            lines[i] = f"{m.group(1)}{m.group(2)}_e64{m.group(4) or ''}"
+            changed = True
+        if not changed:
+            return None
+    return None
+
+
 def rust_translate(path):
     """BOOTYTRAP_TRANSLATOR=rust: the Rust translator (rdna2spirv/src/bin/rdna2spirv2.rs, RDNA2SPIRV2 or its release
     build) translates the listing instead, and translate() returns its module as spirv-dis text. A listing without
@@ -16629,10 +16654,8 @@ def rust_translate(path):
             named = re.search(r"^\s*;\s*mattr:\s*(\S+)", text, re.M)
             code = None
             for mattr in ([["-mattr=" + named.group(1)]] if named else [[], ["-mattr=+wavefrontsize64"]]):
-                r = mc_command.run(mc_command.mc_command() + ["-triple=amdgcn--amdpal", "-mcpu=gfx1013", "-show-encoding"]
-                                   + mattr, input=text, capture_output=True, text=True)
-                if r.returncode == 0 and "error:" not in r.stderr:
-                    code = "".join(ln for ln in r.stdout.splitlines(keepends=True) if not ln.lstrip().startswith("."))
+                code = _assemble_promoting(mc_command, text, mattr)
+                if code is not None:
                     break
             if code is None:
                 raise Unsupported("rust: llvm-mc could not assemble the listing")
