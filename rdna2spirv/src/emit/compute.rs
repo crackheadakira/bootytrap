@@ -97,6 +97,7 @@ pub struct Lower<'a> {
 
     /// Per-lane joins of scalar registers merged as the console's wave sees them, and the blocks before them
     console_joins: HashMap<usize, Vec<Reg>>,
+    divergent_loops: HashMap<usize, Vec<Reg>>,
     join_preds: HashSet<usize>,
 
     /// Per block, the console wave's own control flow: every invocation takes the block and branches as the wave
@@ -316,6 +317,7 @@ pub fn compute_module(
             .enumerate()
             .map(|(b, w)| w || console.get(b) == Some(&true))
             .collect(),
+        divergent_loops: super::joins::divergent_loops(p, st),
         console_joins: super::joins::console_joins(p, st)
             .into_iter()
             .filter(|(b, _)| console.get(*b) != Some(&true))
@@ -1393,6 +1395,38 @@ impl Lower<'_> {
         }
     }
 
+    // At a divergent loop's merge: every scalar register the loop writes from the lane that ran the most
+    // iterations, the one the console wave ran last, and the counter back to 0 for the next entry
+    fn settle_loop(&mut self, var: Id, regs: &[Reg]) {
+        let c = self.m.value(Op::Load, self.t.uint, &[var]);
+        self.need(Capability::GroupNonUniformArithmetic);
+        let scope = self.u(Scope::Subgroup.word());
+        let max = if self.half_wave {
+            self.need(Capability::GroupNonUniformClustered);
+            let k32 = self.u(32);
+            self.m
+                .value(Op::GroupNonUniformUMax, self.t.uint, &[scope, 3, c, k32])
+        } else {
+            self.m
+                .value(Op::GroupNonUniformUMax, self.t.uint, &[scope, 0, c])
+        };
+        let on = self.bop(Op::IEqual, &[c, max]);
+        let (lo, hi) = self.ballot(on);
+        let last = self.lowest_lane(lo, hi);
+        for &r in regs {
+            let ty = if r == Reg::Scc {
+                self.t.bool
+            } else {
+                self.t.uint
+            };
+            let x = self.get_raw(r);
+            let v = self.shuffle(ty, x, last);
+            self.set(r, v);
+        }
+        let z = self.u(0);
+        self.m.emit(Op::Store, &[var, z]);
+    }
+
     // A register's own value in this lane, not made uniform
     fn get_raw(&mut self, r: Reg) -> Id {
         let var = self.reg_var(r);
@@ -1516,11 +1550,41 @@ impl Lower<'_> {
 
     fn natural(&mut self, g: &Graph) -> Result<(), String> {
         let labels: Vec<Id> = g.nodes.iter().map(|_| self.m.id()).collect();
+        // Per divergent loop: its iteration counter, by header node, and the registers to settle, by merge node
+        let mut counters: HashMap<usize, Id> = HashMap::new();
+        let mut settle: HashMap<usize, Vec<(Id, Vec<Reg>)>> = HashMap::new();
+        for (v, n) in g.nodes.iter().enumerate() {
+            let (Merge::Loop { merge, .. }, Origin::Block(h) | Origin::Branch(h)) =
+                (n.merge, n.origin)
+            else {
+                continue;
+            };
+            let Some(regs) = self.divergent_loops.get(&h).cloned() else {
+                continue;
+            };
+            let var = self.m.id();
+            let ptr = self.m.pointer(StorageClass::Function, self.t.uint);
+            let z = self.u(0);
+            self.fn_vars.push((var, ptr, Some(z)));
+            counters.insert(v, var);
+            settle.entry(merge).or_default().push((var, regs));
+        }
         self.m.emit(Op::Branch, &[labels[g.order[0]]]);
         for &v in &g.order {
-            let n = &g.nodes[v];
             self.m.emit(Op::Label, &[labels[v]]);
             self.new_block();
+            if let Some(loops) = settle.get(&v) {
+                for (var, regs) in loops.clone() {
+                    self.settle_loop(var, &regs);
+                }
+            }
+            if let Some(&var) = counters.get(&v) {
+                let c = self.m.value(Op::Load, self.t.uint, &[var]);
+                let one = self.u(1);
+                let c = self.uop(Op::IAdd, &[c, one]);
+                self.m.emit(Op::Store, &[var, c]);
+            }
+            let n = &g.nodes[v];
             let branch_of = match n.origin {
                 Origin::Block(b) => {
                     self.block_body(b);
@@ -1644,6 +1708,16 @@ impl Lower<'_> {
                     self.new_block();
                 }
                 Item::Loop(b, inner) => {
+                    let counter = match self.divergent_loops.get(b).cloned() {
+                        Some(regs) if !self.console[*b] => {
+                            let var = self.m.id();
+                            let ptr = self.m.pointer(StorageClass::Function, self.t.uint);
+                            let z = self.u(0);
+                            self.fn_vars.push((var, ptr, Some(z)));
+                            Some((var, regs))
+                        }
+                        _ => None,
+                    };
                     let (header, body, cont, merge) =
                         (self.m.id(), self.m.id(), self.m.id(), self.m.id());
                     self.m.emit(Op::Branch, &[header]);
@@ -1653,6 +1727,12 @@ impl Lower<'_> {
                     self.m.emit(Op::Branch, &[body]);
                     self.m.emit(Op::Label, &[body]);
                     self.new_block();
+                    if let Some((var, _)) = &counter {
+                        let c = self.m.value(Op::Load, self.t.uint, &[*var]);
+                        let one = self.u(1);
+                        let c = self.uop(Op::IAdd, &[c, one]);
+                        self.m.emit(Op::Store, &[*var, c]);
+                    }
                     self.items(terms, inner);
                     self.m.emit(Op::Branch, &[cont]);
                     self.m.emit(Op::Label, &[cont]);
@@ -1661,6 +1741,9 @@ impl Lower<'_> {
                     self.m.emit(Op::BranchConditional, &[c, header, merge]);
                     self.m.emit(Op::Label, &[merge]);
                     self.new_block();
+                    if let Some((var, regs)) = counter {
+                        self.settle_loop(var, &regs);
+                    }
                 }
             }
         }
