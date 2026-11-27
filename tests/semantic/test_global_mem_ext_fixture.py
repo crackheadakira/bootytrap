@@ -56,8 +56,8 @@ class GlobalMemExtFixture(unittest.TestCase):
     def test_translated_shader(self):
         spv = support.translate_fixture("cs_global_mem_ext", fssm=FSSM)
         mem = {}
-        si.run_workgroup(spv, 64, 64, inputs_for=lambda i: {"%wg_id": (0, 0, 0), "%local_id": (i, 0, 0),
-                                                             "%sg_lane": i},
+        si.run_workgroup(spv, 64, 32, inputs_for=lambda i: {"%wg_id": (0, 0, 0), "%local_id": (i, 0, 0),
+                                                             "%sg_lane": i % 32},
                          push_constants=VSHARP + [0] * 32, memory=mem)
         for k, want in enumerate(EXPECTED):
             with self.subTest(word=k):
