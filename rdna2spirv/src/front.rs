@@ -53,10 +53,11 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
     let parsed = ir::parse_text(path, &text);
     let pre = prelude::prelude(path)?;
     // Listings drop the words llvm-mc cannot decode (data in the code), so the blob is the truth where there is one
-    let (code, from_blob) = match blob_code(path, &parsed) {
+    let (mut code, from_blob) = match blob_code(path, &parsed) {
         Some(code) => (code, true),
         None => (listing_code(&parsed)?, false),
     };
+    no_halts(&mut code, &parsed);
     let vgprs = fspx_vgprs(path, &parsed.name).unwrap_or_else(|| named_vgprs(&text));
     let cs = if pre.stage == "cs" {
         Some(cs(path, &parsed.name)?)
@@ -72,6 +73,20 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
         from_blob,
         cs,
     })
+}
+
+// s_sethalt as s_nop: the FSPX program that has one halts on an error path just before s_endpgm, where the wave would
+// wait for a debugger that never comes; ending there is what it means without one
+fn no_halts(code: &mut [u8], parsed: &ir::ParsedFile) {
+    const S_NOP: [u8; 4] = [0x00, 0x00, 0x80, 0xbf];
+    for ins in parsed.insns.iter().filter(|i| i.op == "s_sethalt") {
+        let at = usize::try_from(ins.pc - parsed.code_start).unwrap_or(usize::MAX);
+        if let Some(w) = code.get_mut(at..at + 4) {
+            if w[2] == 0x8d && w[3] == 0xbf {
+                w.copy_from_slice(&S_NOP);
+            }
+        }
+    }
 }
 
 fn blob_code(path: &str, parsed: &ir::ParsedFile) -> Option<Vec<u8>> {
@@ -93,7 +108,12 @@ pub fn compute_of_text(
         stage: "cs".into(),
         wave64,
         vgprs: named_vgprs(text),
-        code: listing_code(&ir::parse_text("listing.s", text))?,
+        code: {
+            let parsed = ir::parse_text("listing.s", text);
+            let mut code = listing_code(&parsed)?;
+            no_halts(&mut code, &parsed);
+            code
+        },
         from_blob: false,
         cs: Some(cs),
     })

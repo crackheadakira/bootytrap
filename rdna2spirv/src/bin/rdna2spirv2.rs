@@ -100,6 +100,9 @@ fn one(path: &str, cf: Option<&PathBuf>, out: Option<&PathBuf>, t: &Mutex<Tally>
             }
             Err(e) => {
                 t.emit_failed += 1;
+                if let Some(w) = t.why.as_mut() {
+                    w.push((name.clone(), e.clone()));
+                }
                 match e.strip_prefix("unsupported: ") {
                     Some(names) => {
                         let names: Vec<&str> = names.split(' ').collect();

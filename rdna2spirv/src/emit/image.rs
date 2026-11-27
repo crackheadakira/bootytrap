@@ -713,12 +713,10 @@ fn load(l: &mut Lower, inst: &Inst, mip: bool, guard: Option<Bool>) -> R {
     let img = decode(inst).map_err(|why| {
         l.unsupported.insert(format!("{}:{why}", inst.name()));
     })?;
-    if img.glc {
-        l.unsupported.insert(format!(
-            "{}:{}",
-            inst.name(),
-            if img.glc { "glc" } else { "d16" }
-        ));
+    // glc: a coherent read through the storage view the stores write (tools/rdna2spirv.py image_load_coherent): a
+    // sampled read has no coherent form. One mip only, so a glc image_load_mip stays refused
+    if img.glc && mip {
+        l.unsupported.insert(format!("{}:glc", inst.name()));
         return Err(());
     }
     let n = img.view.coords();
@@ -740,6 +738,26 @@ fn load(l: &mut Lower, inst: &Inst, mip: bool, guard: Option<Bool>) -> R {
     let iv = l.vec_of(sint, &coords);
     let index = l.desc_index(&img.rsrc, 8)?;
     let view = img.view;
+    if img.glc {
+        l.need(Capability::StorageImageReadWithoutFormat);
+        return l.read_typed(
+            &img,
+            index,
+            guard,
+            &|l, im, class| {
+                let ty = l.component_type(class);
+                let v4 = l.m.vector(ty, 4);
+                l.op(Op::ImageRead, v4, &[im, iv])
+            },
+            &|l, class| {
+                let var = l.image_array(Binding::Storage(view, class));
+                if l.coherent.insert(var) {
+                    l.m.decorate(var, Decoration::Coherent, &[]);
+                }
+                l.load_image(Binding::Storage(view, class), index)
+            },
+        );
+    }
     l.read_typed(
         &img,
         index,
@@ -1267,8 +1285,11 @@ fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
         | "cmpswap" | "fcmpswap" | "inc" | "dec" | "fmin" | "fmax" => kind,
         _ => return Err(()),
     };
-    let one_dword =
-        img.dmask.count_ones() == 1 || (kind.ends_with("cmpswap") && img.dmask.count_ones() == 2);
+    // dmask 0x3 on the other ops is a 64-bit atomic: done on the low dword, as the Python translator does until the
+    // runtime binds R64 views (Int64ImageEXT), a known gap for values that carry into the high dword
+    let one_dword = img.dmask.count_ones() == 1
+        || (img.dmask == 0x3 && !matches!(kind, "inc" | "dec" | "fmin" | "fmax"))
+        || (kind.ends_with("cmpswap") && img.dmask.count_ones() == 2);
     if img.d16 || !matches!(img.view, View::D2 | View::D3) || !one_dword {
         return Err(());
     }
