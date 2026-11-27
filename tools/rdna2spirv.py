@@ -16639,6 +16639,10 @@ def _assemble_promoting(mc_command, text, mattr):
                 val = sum(b << k for k, b in enumerate(bits[:-1])) | (bits[-1] << 3)
                 opsel[i] = val
                 lines[i] = lines[i][:sel.start()] + lines[i][sel.end():]
+                # op_sel is in the VOP3 encoding only
+                lines[i] = re.sub(r"^(\s*v_\w+?)(?:_e32)?(\s|$)",
+                                  lambda k: k.group(1) + ("" if k.group(1).endswith("_e64") else "_e64") + k.group(2),
+                                  lines[i], count=1)
                 changed = True
                 continue
             m = re.match(r"(\s*)(v_\w+?)(_e32)?(\s.*)?$", lines[i])
