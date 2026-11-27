@@ -32,6 +32,8 @@ pub enum Binding {
     Storage(View, u8),
     /// The r32ui storage views image atomics use: binding 4 (2D), 7 (3D)
     R32ui(View),
+    /// The r64ui storage views of 64-bit image atomics: binding 26 (2D)
+    R64ui(View),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -170,6 +172,11 @@ impl Lower<'_> {
                 self.m
                     .image_type(self.t.uint, v.dim(), false, 2, ImageFormat::R32ui)
             }
+            Binding::R64ui(v) => {
+                let ulong = self.t.ulong;
+                self.m
+                    .image_type(ulong, v.dim(), false, 2, ImageFormat::R64ui)
+            }
         }
     }
 
@@ -187,6 +194,7 @@ impl Lower<'_> {
             Binding::Storage(v, class) => 8 + 3 * v.index() + u32::from(class),
             Binding::R32ui(View::D3) => 7,
             Binding::R32ui(_) => 4,
+            Binding::R64ui(_) => 26,
         };
         self.m.decorate(var, Decoration::DescriptorSet, &[0]);
         self.m.decorate(var, Decoration::Binding, &[binding]);
@@ -206,6 +214,11 @@ impl Lower<'_> {
                 }
             }
             Binding::R32ui(_) => self.need(Capability::StorageImageArrayDynamicIndexing),
+            Binding::R64ui(_) => {
+                self.need(Capability::StorageImageArrayDynamicIndexing);
+                self.need(Capability::Int64ImageEXT);
+                self.need(Capability::Int64Atomics);
+            }
         }
         self.interface.push(var);
         self.images.insert(b, var);
@@ -1276,6 +1289,65 @@ fn gather_addr(l: &mut Lower, c: Id, n: Id, mode: Id) -> (Id, Id) {
     (r, l.bop(Op::LogicalOr, &[b6, b7]))
 }
 
+// A 64-bit image atomic (dmask 0x3): the 2D texel through the r64ui view, the value the data pair; with glc the
+// pair gets the old value
+fn atomic64(l: &mut Lower, inst: &Inst, img: &Img, kind: &str, guard: Option<Bool>) -> R {
+    let Fields::Image { cache, .. } = inst.fields else {
+        return Err(());
+    };
+    if img.d16 || img.view != View::D2 || img.cube {
+        return Err(());
+    }
+    let address = int_address(l, img);
+    if address.len() < 2 {
+        return Err(());
+    }
+    let sint = l.sint();
+    let coords: Vec<Id> = address[..2]
+        .iter()
+        .map(|&x| l.op(Op::Bitcast, sint, &[x]))
+        .collect();
+    let iv = l.vec_of(sint, &coords);
+    let (lo, hi) = (l.get(Reg::V(img.data)), l.get(Reg::V(img.data + 1)));
+    let val = super::insn::join64(l, lo, hi);
+    let index = l.desc_index(&img.rsrc, 8)?;
+    let go = match guard {
+        Some(g) => l.guard_on(g),
+        None => l.bk(true),
+    };
+    let merge = l.begin_if(go);
+    let b = Binding::R64ui(View::D2);
+    let arr = l.image_array(b);
+    let ity = l.image_type_of(b);
+    let ptr_img = l.m.pointer(StorageClass::UniformConstant, ity);
+    let pimg = l.op(Op::AccessChain, ptr_img, &[arr, index]);
+    let ulong = l.t.ulong;
+    let ptr_texel = l.m.pointer(StorageClass::Image, ulong);
+    let zero = l.u(0);
+    let texel = l.op(Op::ImageTexelPointer, ptr_texel, &[pimg, iv, zero]);
+    let opcode = match kind {
+        "add" => Op::AtomicIAdd,
+        "sub" => Op::AtomicISub,
+        "smin" => Op::AtomicSMin,
+        "umin" => Op::AtomicUMin,
+        "smax" => Op::AtomicSMax,
+        "umax" => Op::AtomicUMax,
+        "and" => Op::AtomicAnd,
+        "or" => Op::AtomicOr,
+        "xor" => Op::AtomicXor,
+        _ => Op::AtomicExchange,
+    };
+    let (device, relaxed) = (l.u(1), l.u(0));
+    let old = l.op(opcode, ulong, &[texel, device, relaxed, val]);
+    if cache.glc {
+        let (olo, ohi) = super::insn::split64(l, old);
+        l.set(Reg::V(img.data), olo);
+        l.set(Reg::V(img.data + 1), ohi);
+    }
+    l.end_if(merge);
+    Ok(())
+}
+
 // tools/rdna2spirv.py image_atomic: the texel of the r32ui view (2D binding 4, 3D binding 7) at the T#'s index;
 // lanes the guard turns off don't touch memory and keep vdata; with glc vdata gets the old value. cmpswap takes the
 // new value, then the compare one
@@ -1288,11 +1360,17 @@ fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
         | "cmpswap" | "fcmpswap" | "inc" | "dec" | "fmin" | "fmax" => kind,
         _ => return Err(()),
     };
-    // dmask 0x3 on the other ops is a 64-bit atomic: done on the low dword, as the Python translator does until the
-    // runtime binds R64 views (Int64ImageEXT), a known gap for values that carry into the high dword
-    let one_dword = img.dmask.count_ones() == 1
-        || (img.dmask == 0x3 && !matches!(kind, "inc" | "dec" | "fmin" | "fmax"))
-        || (kind.ends_with("cmpswap") && img.dmask.count_ones() == 2);
+    // dmask 0x3 on the other ops is a 64-bit atomic on the texel pair, through the image's R64 view (binding 26)
+    let wide = img.dmask == 0x3
+        && matches!(
+            kind,
+            "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor" | "swap"
+        );
+    if wide {
+        return atomic64(l, inst, &img, kind, guard);
+    }
+    let one_dword =
+        img.dmask.count_ones() == 1 || (kind.ends_with("cmpswap") && img.dmask.count_ones() == 2);
     if img.d16 || !matches!(img.view, View::D2 | View::D3) || !one_dword {
         return Err(());
     }

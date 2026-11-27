@@ -126,7 +126,9 @@ The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of 
   - 2026-11-27: FSPX 2,705 of 2,705 (one more than the Python's 2,704: the `s_sethalt` program), game compute 2,560
     of 2,568, all spirv-val clean; all 112 compute GPU tests on the Rust modules, 103 of 104 passing (per-lane
     `cs_w64x_branch`; console mode passes all 104). `cargo test` has its own fixtures and SPIR-V interpreter
-    (`rdna2spirv/tests`). Known gap kept from the Python: 64-bit image atomics (dmask 0x3) on the low dword only.
+    (`rdna2spirv/tests`). 64-bit image atomics (dmask 0x3), done on the low dword by the Python, are 64-bit since the same day: an R64ui
+    view at set 0 binding 26 (`Int64ImageEXT`), which the runtime binds for 2D R32G32_UINT UAVs (mutable with
+    R64_UINT) on devices with VK_EXT_shader_image_atomic_int64; GPU test `cs_imgatomic64`.
   - Game run h39 (2026-11-27): the Python's `spirv` folder hardlinked to `spirv-rust` with the 2,539 Rust FSPX
     modules linked in (`fspx/rust_modules.txt`), the Python's index entries unchanged (every Rust module reading
     `code_base` has `uses_code_base`). It stopped at the black screen right after loading (frame 1941, a label

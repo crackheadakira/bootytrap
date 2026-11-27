@@ -16,6 +16,9 @@
 // at binding 7, where 2D and 3D image atomics address their image, and at index 4 of the sampled array a 16x4 rgba8
 // image with all five mip levels (never read, only queried), behind the T# the runtime writes for such an image.
 // "signed-zero" checks three direct float stores and all remaining RGBA32 guard words (SHADER-605).
+// A words-mode module that declares Int64ImageEXT (cs_imgatomic64.asm) also gets an 8x8 r64 uint image at binding 26
+// (every element), filled with (i << 32) | (300 + i), printed after the dispatch as "r64 words:" (low, high per
+// texel); the device needs VK_EXT_shader_image_atomic_int64, else it exits 77.
 #include "vulkan_loader.h"
 #include "vk_device_pick.h"
 #include "vk_shader_fma.h"
@@ -160,6 +163,24 @@ int main(int argc, char** argv) {
     }
     f2.features.shaderInt64 = int64 ? VK_TRUE : VK_FALSE;
     f2.pNext = &f12;
+    const bool r64 = words_mode && spirv_declares_capability(code.data(), code.size(), 5016);
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT i64f{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    if (r64) {
+        LOADI(vkGetPhysicalDeviceFeatures2);
+        VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT have_i64{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 have2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        have2.pNext = &have_i64;
+        vkGetPhysicalDeviceFeatures2(pd, &have2);
+        if (!have_i64.shaderImageInt64Atomics) {
+            std::printf("unsupported: shaderImageInt64Atomics\n");
+            return 77;
+        }
+        i64f.shaderImageInt64Atomics = VK_TRUE;
+        i64f.pNext = f12.pNext;
+        f12.pNext = &i64f;
+    }
     // VKC_SUBGROUP_SIZE (check.py: the wave size the translator recorded), as vk_compute_test and the runtime's PSOs
     // request it: a wave32 shader left to the device's default runs 64-wide on AMD
     const char* sg_env = std::getenv("VKC_SUBGROUP_SIZE");
@@ -192,8 +213,9 @@ int main(int argc, char** argv) {
     if (!fma.accepts(code.data(), code.size(), argv[1])) return 77;
     fma.link_after(&f2);
     const char* fma_extension = fma.extension();
-    const char* extensions[2];
+    const char* extensions[3];
     uint32_t extension_count = 0;
+    if (r64) extensions[extension_count++] = VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME;
     if (fma.supported()) extensions[extension_count++] = fma_extension;
     if (size_control) extensions[extension_count++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -318,6 +340,23 @@ int main(int argc, char** argv) {
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         CHECK(vkCreateImageView(dev, &vi, nullptr, &vol_view));
     }
+    VkImage img64{}; VkImageView view64{};
+    if (r64) {
+        VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R64_UINT; ii.extent = {W, W, 1};
+        ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        CHECK(vkCreateImage(dev, &ii, nullptr, &img64));
+        VkMemoryRequirements mr; vkGetImageMemoryRequirements(dev, img64, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size; mai.memoryTypeIndex = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VkDeviceMemory m; CHECK(vkAllocateMemory(dev, &mai, nullptr, &m));
+        CHECK(vkBindImageMemory(dev, img64, m, 0));
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = img64; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R64_UINT;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        CHECK(vkCreateImageView(dev, &vi, nullptr, &view64));
+    }
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     VkSampler sampler; CHECK(vkCreateSampler(dev, &sci, nullptr, &sampler));
     // Set 0: binding 0 = sampled images, 1 = samplers, 2 = hash table, 8/9/10 = float/uint/sint 2D storage image arrays.
@@ -327,21 +366,22 @@ int main(int argc, char** argv) {
     // valid descriptors. Bindings 4 and 7 = the 2D and 3D r32ui storage images of the image atomics: the uint image
     // and the volume, in every element.
     constexpr uint32_t N = 5;
-    VkDescriptorSetLayoutBinding b[8]{};
+    VkDescriptorSetLayoutBinding b[9]{};
     b[0] = {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, N, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     b[1] = {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     b[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     for (int k = 0; k < 3; k++) b[3 + k] = {uint32_t(8 + k), VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, N, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     b[6] = {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, N, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     b[7] = {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, N, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    b[8] = {26, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, N, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dli.bindingCount = 8; dli.pBindings = b;
+    dli.bindingCount = r64 ? 9 : 8; dli.pBindings = b;
     VkDescriptorSetLayout dsl; CHECK(vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl));
     VkDescriptorPoolSize ps[4] = {
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, N},
         {VK_DESCRIPTOR_TYPE_SAMPLER, 1},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5 * N},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6 * N},
     };
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 1; dpi.poolSizeCount = 4; dpi.pPoolSizes = ps;
@@ -358,7 +398,7 @@ int main(int argc, char** argv) {
     VkDescriptorImageInfo smpi{sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     VkDescriptorImageInfo dii[3][N];
     VkDescriptorImageInfo r32ui[N], r32ui_3d[N];
-    VkWriteDescriptorSet wr[8]{};
+    VkWriteDescriptorSet wr[9]{};
     for (auto& w : wr) { w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = ds; w.descriptorCount = 1; }
     wr[0].dstBinding = 0; wr[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wr[0].pImageInfo = sii;
     wr[0].descriptorCount = N;
@@ -375,7 +415,11 @@ int main(int argc, char** argv) {
     for (uint32_t e = 0; e < N; e++) r32ui_3d[e] = {VK_NULL_HANDLE, vol_view, VK_IMAGE_LAYOUT_GENERAL};
     wr[7].dstBinding = 7; wr[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     wr[7].pImageInfo = r32ui_3d; wr[7].descriptorCount = N;
-    vkUpdateDescriptorSets(dev, 8, wr, 0, nullptr);
+    VkDescriptorImageInfo r64ui[N];
+    for (uint32_t e = 0; e < N; e++) r64ui[e] = {VK_NULL_HANDLE, view64, VK_IMAGE_LAYOUT_GENERAL};
+    wr[8].dstBinding = 26; wr[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    wr[8].pImageInfo = r64ui; wr[8].descriptorCount = N;
+    vkUpdateDescriptorSets(dev, r64 ? 9 : 8, wr, 0, nullptr);
 
     VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smi.codeSize = code.size(); smi.pCode = reinterpret_cast<const uint32_t*>(code.data());
@@ -487,6 +531,28 @@ int main(int argc, char** argv) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
                              0, nullptr, 1, &vol_ib);
     }
+    VkBuffer fill64{}, rb64{}; void* rb64p = nullptr;
+    VkImageMemoryBarrier ib64{};
+    if (r64) {
+        void* mapped;
+        CHECK(make_buffer(W * W * 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &fill64, &mapped));
+        for (uint32_t i = 0; i < W * W; i++) static_cast<uint64_t*>(mapped)[i] = uint64_t(i) << 32 | (300 + i);
+        CHECK(make_buffer(W * W * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb64, &rb64p));
+        ib64 = ib[0];
+        ib64.image = img64; ib64.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib64.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib64.srcAccessMask = 0;
+        ib64.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &ib64);
+        VkBufferImageCopy bic{};
+        bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bic.imageExtent = {W, W, 1};
+        vkCmdCopyBufferToImage(cmd, fill64, img64, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        ib64.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; ib64.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib64.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib64.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &ib64);
+    }
     if (first_fill < 3) {
         for (int k = first_fill; k < 3; k++) {
             VkBufferImageCopy bic{};
@@ -531,6 +597,16 @@ int main(int argc, char** argv) {
         bic.imageSubresource = vol_layers; bic.imageExtent = {VOL, VOL, VOL};
         vkCmdCopyImageToBuffer(cmd, vol, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vol_rb, 1, &bic);
     }
+    if (r64) {
+        ib64.oldLayout = VK_IMAGE_LAYOUT_GENERAL; ib64.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        ib64.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        ib64.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &ib64);
+        VkBufferImageCopy bic{};
+        bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bic.imageExtent = {W, W, 1};
+        vkCmdCopyImageToBuffer(cmd, img64, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb64, 1, &bic);
+    }
     // Make every copy's readback writes visible to the host before it reads the mapped buffers.
     VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -565,6 +641,11 @@ int main(int argc, char** argv) {
         for (int k = 0; k < 3; k++) {
             std::printf("%s words:", names[k]);
             for (uint32_t i = 0; i < W * W; i++) std::printf(" 0x%08x", static_cast<const uint32_t*>(words[k])[i]);
+            std::printf("\n");
+        }
+        if (r64) {
+            std::printf("r64 words:");
+            for (uint32_t i = 0; i < 2 * W * W; i++) std::printf(" 0x%08x", static_cast<const uint32_t*>(rb64p)[i]);
             std::printf("\n");
         }
         return 0;

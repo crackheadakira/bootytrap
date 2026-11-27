@@ -846,6 +846,8 @@ constexpr VkFormat srgb_storage_format(VkFormat format) {
 // (texture_storage_format), so the pixel shader's alpha lands in the one channel and blends with the alpha factors,
 // as on D3D12. Without it an A8 render target is refused, and Scaleform's mask passes with it.
 std::atomic<bool> a_unorm_attachments{false};
+// The device has shaderImageInt64Atomics: R32G32_UINT UAV textures are made mutable with R64_UINT (TextureCreateInfo)
+std::atomic<bool> r64_atomic_views{false};
 
 // ClearUnorderedAccessView* with rectangles clears through an attachment (vkCmdClearAttachments).
 struct TextureCreateInfo {
@@ -892,6 +894,15 @@ struct TextureCreateInfo {
         if (desc.Format == DXGI_FORMAT_A8_UNORM && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
             a_unorm_attachments.load(std::memory_order_relaxed))
             info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        // A 2D R32G32_UINT UAV may take 64-bit image atomics (D3D12 SM 6.6): mutable with R64_UINT, its r64ui view
+        if ((info.usage & VK_IMAGE_USAGE_STORAGE_BIT) && format.format == VK_FORMAT_R32G32_UINT && !volume && !one_d &&
+            info.samples == VK_SAMPLE_COUNT_1_BIT && r64_atomic_views.load(std::memory_order_relaxed)) {
+            info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            view_formats = {VK_FORMAT_R32G32_UINT, VK_FORMAT_R64_UINT};
+            format_list.viewFormatCount = 2;
+            format_list.pViewFormats = view_formats.data();
+            info.pNext = &format_list;
+        }
         if (format.r9g9b9e5_as_r32_uint) {
             // R32_UINT owns storage and attachment usages; E5B9G9R9 views restrict usage to SAMPLED_BIT.
             info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -2392,6 +2403,7 @@ struct DeviceState {
         VkImageView sampled;
         VkImageView storage;  // the same range without a component mapping, for the storage bindings; or null
         std::uint64_t address;
+        VkImageView storage64 = VK_NULL_HANDLE;  // R64_UINT view of an R32G32_UINT storage view: 64-bit atomics
     };
     std::unique_ptr<bootytrap::BindlessSet> bindless;
     std::mutex descriptor_mutex;  // the set and the containers below
@@ -2466,6 +2478,8 @@ struct DeviceState {
         context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::bindless_slot, slot_handle);
         context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::image_view, entry.sampled);
         if (entry.storage) context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::image_view, entry.storage);
+        if (entry.storage64)
+            context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::image_view, entry.storage64);
     }
 
     // Gives the T# `words` a view in set 0 and an entry in the hash table, unless it has them. `storage`: shaders
@@ -2578,6 +2592,20 @@ struct DeviceState {
             const int numeric = numeric_class(storage_format);
             (numeric == 1 ? views.as_uint : numeric == 2 ? views.as_sint : views.as_float) = entry.storage;
             if (storage_format == VK_FORMAT_R32_UINT) views.r32ui = entry.storage;
+            // A 64-bit atomic UAV (D3D12's R32G32_UINT): the same texels as R64_UINT, which the image is mutable with
+            // (TextureCreateInfo), for the r64ui binding
+            if (storage_format == VK_FORMAT_R32G32_UINT && info.image_int64_atomics &&
+                dimension == bootytrap::ImageDimension::dim_2d) {
+                VkImageViewCreateInfo r64_info = storage_info;
+                r64_info.format = VK_FORMAT_R64_UINT;
+                VkImageViewUsageCreateInfo r64_usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+                r64_usage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+                r64_info.pNext = &r64_usage;
+                if (vk.vkCreateImageView(info.device, &r64_info, nullptr, &entry.storage64) == VK_SUCCESS)
+                    views.r64ui = entry.storage64;
+                else
+                    log_once("no R64_UINT view of an R32G32_UINT storage image; dimension", int(dimension));
+            }
         }
         // Every state a shader can read or write the texture in is GENERAL (ResourceBinding::sampled_in_general).
         entry.index = bindless->add_image(dimension, entry.sampled, VK_IMAGE_LAYOUT_GENERAL, views, sampled_class);
@@ -2585,6 +2613,7 @@ struct DeviceState {
             log_once("a bindless image array is full; dimension", int(dimension));
             vk.vkDestroyImageView(info.device, entry.sampled, nullptr);
             if (entry.storage) vk.vkDestroyImageView(info.device, entry.storage, nullptr);
+            if (entry.storage64) vk.vkDestroyImageView(info.device, entry.storage64, nullptr);
             return false;
         }
         if (existing != image_entries.end()) {
@@ -8171,6 +8200,7 @@ public:
         bootytrap::BindlessFeatures features{};
         features.update_after_bind = true;  // VulkanDeviceInfo::bindless promises it
         features.partially_bound = state_.info.bindless_partially_bound;
+        features.image_int64 = state_.info.image_int64_atomics;
         const auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
             state_.info.get_instance_proc(state_.info.instance, "vkGetPhysicalDeviceProperties2"));
         if (get_properties) {
@@ -12890,6 +12920,8 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     VkPhysicalDeviceRayQueryFeaturesKHR rq_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_int64_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     bool buffer_markers = false;  // DEBUG: BOOTYTRAP_GPU_MARKERS (gpu_markers.h)
     {
         std::uint32_t extension_count = 0;
@@ -12912,6 +12944,11 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
                 has_dho = true;
             } else if (!std::strcmp(e.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
                 has_rq = true;
+            } else if (!std::strcmp(e.extensionName, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME)) {
+                VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &image_int64_features};
+                vkGetPhysicalDeviceFeatures2(info.physical, &features);
+                info.image_int64_atomics = image_int64_features.shaderImageInt64Atomics == VK_TRUE;
+                r64_atomic_views.store(info.image_int64_atomics, std::memory_order_relaxed);
             } else if (!std::strcmp(e.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mesh_features};
                 vkGetPhysicalDeviceFeatures2(info.physical, &features);
@@ -12952,8 +12989,15 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     // are not used.
     VkPhysicalDeviceMeshShaderFeaturesEXT enable_mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     enable_mesh.meshShader = VK_TRUE;
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT enable_image_int64{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
+    enable_image_int64.shaderImageInt64Atomics = VK_TRUE;
 
     void* ext_chain = nullptr;
+    if (info.image_int64_atomics) {
+        enable_image_int64.pNext = ext_chain;
+        ext_chain = &enable_image_int64;
+    }
     if (info.mesh_shader) {
         enable_mesh.pNext = ext_chain;
         ext_chain = &enable_mesh;
@@ -13375,6 +13419,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     if (has_swapchain && instance_has_surface) device_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (swapchain_m1_name) device_extensions.push_back(swapchain_m1_name);
     if (info.mesh_shader) device_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    if (info.image_int64_atomics) device_extensions.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
     if (buffer_markers) device_extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
     if (info.ray_tracing) {
         device_extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
