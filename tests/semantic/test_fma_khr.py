@@ -119,12 +119,12 @@ class FmaKhrTests(unittest.TestCase):
             asm, out = os.path.join(tmp, "m.spvasm"), os.path.join(tmp, "m.spv")
             with open(asm, "w", encoding="utf-8") as f:
                 f.write(spv)
-            made = subprocess.run(["spirv-as", asm, "-o", out, "--target-env", "vulkan1.2"], capture_output=True, text=True)
+            made = subprocess.run(["spirv-as", asm, "-o", out, "--target-env", "vulkan1.3"], capture_output=True, text=True)
             if (not require_tools and made.returncode
                     and made.stderr.rstrip().endswith("Invalid capability 'FMAKHR'.")):
                 self.skipTest("spirv-as lacks SPV_KHR_fma")
             self.assertEqual(made.returncode, 0, made.stderr)
-            checked = subprocess.run(["spirv-val", "--target-env", "vulkan1.2", "--allow-offset-texture-operand", out],
+            checked = subprocess.run(["spirv-val", "--target-env", "vulkan1.3", "--allow-offset-texture-operand", out],
                                      capture_output=True, text=True)
             # A newer assembler can be paired with an older validator. 6030 is the FMAKHR capability operand.
             if (not require_tools and checked.returncode

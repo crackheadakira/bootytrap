@@ -448,13 +448,13 @@ class GlobalDwordx3MetadataAndValidationTests(unittest.TestCase):
         for label, spv in modules:
             with self.subTest(mode=label):
                 assembled = subprocess.run(
-                    [SPIRV_AS, "--target-env", "vulkan1.2", "-", "-o", "-"],
+                    [SPIRV_AS, "--target-env", "vulkan1.3", "-", "-o", "-"],
                     input=spv.encode("utf-8"),
                     capture_output=True,
                 )
                 self.assertEqual(assembled.returncode, 0, assembled.stderr.decode("utf-8", "replace"))
                 validated = subprocess.run(
-                    [SPIRV_VAL, "--target-env", "vulkan1.2", "-"],
+                    [SPIRV_VAL, "--target-env", "vulkan1.3", "-"],
                     input=assembled.stdout,
                     capture_output=True,
                 )

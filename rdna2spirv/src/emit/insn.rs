@@ -1239,14 +1239,23 @@ impl Lower<'_> {
         Ok(self.tof(u))
     }
 
+    // NMin/NMax that keep `x` bit for bit when `y` is NaN: with both NaN the hardware returns source 0 (RDNA2 S0
+    // priority, tools/rdna2spirv.py nminmax_f32)
+    pub(super) fn nminmax(&mut self, g: Glsl, x: Id, y: Id) -> Id {
+        let r = self.ext(self.t.float, g, &[x, y]);
+        let ny = self.bop(Op::IsNan, &[y]);
+        self.op(Op::Select, self.t.float, &[ny, x, r])
+    }
+
     // The median by NMin/NMax, which no NaN operand makes undefined; with any NaN operand the hardware gives the
-    // NaN-ignoring min3 (measured on an RX 6800, docs/design.md)
+    // NaN-ignoring min3 (measured on an RX 6800, docs/design.md), source 0 kept when every operand is NaN
     pub(super) fn med3(&mut self, a: Id, b: Id, c: Id) -> Id {
         let lo = self.ext(self.t.float, Glsl::NMin, &[a, b]);
         let hi = self.ext(self.t.float, Glsl::NMax, &[a, b]);
         let m1 = self.ext(self.t.float, Glsl::NMax, &[c, lo]);
         let m = self.ext(self.t.float, Glsl::NMin, &[m1, hi]);
-        let mn = self.ext(self.t.float, Glsl::NMin, &[lo, c]);
+        let mn1 = self.nminmax(Glsl::NMin, a, b);
+        let mn = self.nminmax(Glsl::NMin, mn1, c);
         let nans: Vec<Id> = [a, b, c]
             .iter()
             .map(|&x| self.bop(Op::IsNan, &[x]))
@@ -1254,6 +1263,42 @@ impl Lower<'_> {
         let ab = self.bop(Op::LogicalOr, &[nans[0], nans[1]]);
         let any = self.bop(Op::LogicalOr, &[ab, nans[2]]);
         self.op(Op::Select, self.t.float, &[any, mn, m])
+    }
+
+    // v_floor/v_ceil/v_fract_f32 as RDNA2 computes them in the game's MODE (IEEE 0, f32 denormals flushed), measured
+    // on gfx1036 (tools/rdna2spirv.py round_f32_flushed): a denormal operand is a zero of its sign, a NaN passes
+    // unchanged (signaling ones too), fract(+-inf) is 0xffc00000 and a fract that rounds up to 1.0 is 0x3f7fffff
+    pub(super) fn round_f32_flushed(&mut self, g: Glsl, x: Id) -> Id {
+        let bits = self.tou(x);
+        let (km, ke, ks) = (
+            self.u(0x7FFF_FFFF),
+            self.u(0x7F80_0000),
+            self.u(0x8000_0000),
+        );
+        let mag = self.uop(Op::BitwiseAnd, &[bits, km]);
+        let exp = self.uop(Op::BitwiseAnd, &[bits, ke]);
+        let z = self.u(0);
+        let den = self.bop(Op::IEqual, &[exp, z]);
+        let sgn = self.uop(Op::BitwiseAnd, &[bits, ks]);
+        let sz = self.select_u(den, sgn, bits);
+        let xf = self.tof(sz);
+        let mut r = self.ext(self.t.float, g, &[xf]);
+        if g == Glsl::Fract {
+            let one = self.fk(1.0);
+            let is1 = self.bop(Op::FOrdEqual, &[r, one]);
+            let below = self.u(0x3F7F_FFFF);
+            let below = self.tof(below);
+            r = self.op(Op::Select, self.t.float, &[is1, below, r]);
+        }
+        let rb = self.tou(r);
+        let nan = self.bop(Op::UGreaterThan, &[mag, ke]);
+        let mut keep = self.select_u(nan, bits, rb);
+        if g == Glsl::Fract {
+            let inf = self.bop(Op::IEqual, &[mag, ke]);
+            let q = self.u(0xFFC0_0000);
+            keep = self.select_u(inf, q, keep);
+        }
+        self.tof(keep)
     }
 
     // A subnormal reads as signed zero: v_mad/v_mac and the legacy multiplies flush whatever MODE says
@@ -1726,15 +1771,12 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         }
         "v_max_f32" | "v_min_f32" => {
             let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
-            let r = l.ext(
-                l.t.float,
-                if name == "v_max_f32" {
-                    Glsl::NMax
-                } else {
-                    Glsl::NMin
-                },
-                &[a, b],
-            );
+            let g = if name == "v_max_f32" {
+                Glsl::NMax
+            } else {
+                Glsl::NMin
+            };
+            let r = l.nminmax(g, a, b);
             let r = l.out_f(v, r);
             l.write_v(&w, 0, r)
         }
@@ -1745,8 +1787,8 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             } else {
                 Glsl::NMin
             };
-            let r = l.ext(l.t.float, g, &[a, b]);
-            let r = l.ext(l.t.float, g, &[r, c]);
+            let r = l.nminmax(g, a, b);
+            let r = l.nminmax(g, r, c);
             let r = l.out_f(v, r);
             l.write_v(&w, 0, r)
         }
@@ -1849,9 +1891,17 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         "v_sqrt_f32" => f1(l, Glsl::Sqrt),
         "v_exp_f32" => f1(l, Glsl::Exp2),
         "v_log_f32" => f1(l, Glsl::Log2),
-        "v_floor_f32" => f1(l, Glsl::Floor),
-        "v_ceil_f32" => f1(l, Glsl::Ceil),
-        "v_fract_f32" => f1(l, Glsl::Fract),
+        "v_floor_f32" | "v_ceil_f32" | "v_fract_f32" => {
+            let x = l.src_f(v, 0)?;
+            let g = match name {
+                "v_floor_f32" => Glsl::Floor,
+                "v_ceil_f32" => Glsl::Ceil,
+                _ => Glsl::Fract,
+            };
+            let r = l.round_f32_flushed(g, x);
+            let r = l.out_f(v, r);
+            l.write_v(&w, 0, r)
+        }
         "v_trunc_f32" => f1(l, Glsl::Trunc),
         "v_rndne_f32" => f1(l, Glsl::RoundEven),
         "v_sin_f32" | "v_cos_f32" => {
@@ -1882,18 +1932,41 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             let r = l.out_f(v, r);
             l.write_v(&w, 0, r)
         }
-        "v_cvt_u32_f32" | "v_cvt_i32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
-            // tools/rdna2spirv.py: the conversion only sees in-range operands; out of range saturates, NaN is 0
-            let mut f = l.src_f(v, 0)?;
-            match name {
-                "v_cvt_flr_i32_f32" => f = l.ext(l.t.float, Glsl::Floor, &[f]),
-                "v_cvt_rpi_i32_f32" => {
-                    let h = l.fk(0.5);
-                    let s = l.fop(Op::FAdd, &[f, h]);
-                    f = l.ext(l.t.float, Glsl::Floor, &[s]);
-                }
-                _ => {}
+        // Measured on gfx1035/gfx1036 (tools/rdna2spirv.py): sat_i32(floor(S0)), rpi floor(S0 + 0.5) exactly as
+        // floor + (frac >= 0.5); |x| >= 2^31, inf and NaN saturate by x's sign bit; a denormal operand is zero
+        "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
+            let x = l.src_f(v, 0)?;
+            let bits = l.tou(x);
+            let (km, klim, ke) = (l.u(0x7FFF_FFFF), l.u(0x4F00_0000), l.u(0x7F80_0000));
+            let mag = l.uop(Op::BitwiseAnd, &[bits, km]);
+            let in_range = l.bop(Op::ULessThan, &[mag, klim]);
+            let neg = l.bop(Op::INotEqual, &[bits, mag]);
+            let (kmin, kmax) = (l.u(0x8000_0000), l.u(0x7FFF_FFFF));
+            let bound = l.select_u(neg, kmin, kmax);
+            let e = l.uop(Op::BitwiseAnd, &[bits, ke]);
+            let z = l.u(0);
+            let norm = l.bop(Op::INotEqual, &[e, z]);
+            let keep = l.bop(Op::LogicalAnd, &[in_range, norm]);
+            let safe = l.select_u(keep, bits, z);
+            let sf = l.tof(safe);
+            let mut fl = l.ext(l.t.float, Glsl::Floor, &[sf]);
+            if name == "v_cvt_rpi_i32_f32" {
+                let frac = l.fop(Op::FSub, &[sf, fl]);
+                let h = l.fk(0.5);
+                let ge = l.bop(Op::FOrdGreaterThanEqual, &[frac, h]);
+                let one = l.fk(1.0);
+                let up = l.fop(Op::FAdd, &[fl, one]);
+                fl = l.op(Op::Select, l.t.float, &[ge, up, fl]);
             }
+            let sint = l.sint();
+            let i = l.op(Op::ConvertFToS, sint, &[fl]);
+            let c = l.op(Op::Bitcast, l.t.uint, &[i]);
+            let r = l.select_u(in_range, c, bound);
+            l.write_v(&w, 0, r)
+        }
+        "v_cvt_u32_f32" | "v_cvt_i32_f32" => {
+            // tools/rdna2spirv.py: the conversion only sees in-range operands; out of range saturates, NaN is 0
+            let f = l.src_f(v, 0)?;
             let bits = l.tou(f);
             let zero = l.u(0);
             let past_inf = l.u(0x7F80_0001);

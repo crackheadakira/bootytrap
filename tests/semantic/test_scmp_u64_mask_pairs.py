@@ -226,7 +226,7 @@ class Wave64SplitMaskPairTests(unittest.TestCase):
         spv = translate_cs("cs_w64_emul_split", asm, threads=64, emulate=True)
         self.assertNotIn("OpGroupNonUniform", spv)
         self.assertIn("%x_buf", spv)
-        binary = spirv_asm.assemble(spv, target_env="vulkan1.2")
+        binary = spirv_asm.assemble(spv, target_env="vulkan1.3")
         self.assertGreater(len(binary), 20)
 
 

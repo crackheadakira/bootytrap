@@ -35,8 +35,8 @@ def spirv_val(spv):
         src, out = os.path.join(d, "s.spvasm"), os.path.join(d, "s.spv")
         with open(src, "w", encoding="utf-8") as f:
             f.write(spv)
-        for cmd in (["spirv-as", "--target-env", "vulkan1.2", src, "-o", out],
-                    ["spirv-val", "--target-env", "vulkan1.2", out]):
+        for cmd in (["spirv-as", "--target-env", "vulkan1.3", src, "-o", out],
+                    ["spirv-val", "--target-env", "vulkan1.3", out]):
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode:
                 return r.stderr or r.stdout

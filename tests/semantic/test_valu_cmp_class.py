@@ -59,11 +59,11 @@ def _validate_spv(spvasm):
         return
     with tempfile.TemporaryDirectory() as tmp:
         spv = os.path.join(tmp, "out.spv")
-        r = subprocess.run([spirv_as, "--target-env", "vulkan1.2", "-o", spv, "-"],
+        r = subprocess.run([spirv_as, "--target-env", "vulkan1.3", "-o", spv, "-"],
                            input=spvasm, text=True, capture_output=True)
         if r.returncode:
             raise AssertionError(f"spirv-as failed:\n{r.stderr}")
-        r = subprocess.run([spirv_val, "--target-env", "vulkan1.2", spv],
+        r = subprocess.run([spirv_val, "--target-env", "vulkan1.3", spv],
                            capture_output=True, text=True)
         if r.returncode:
             raise AssertionError(f"spirv-val failed:\n{r.stderr}")

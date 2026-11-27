@@ -502,9 +502,9 @@ class AllNaNSrc0PayloadTests(unittest.TestCase):
             "exp mrt0 v0, v0, v0, v0 done vm",
             "s_endpgm",
         ]))
-        bin_spv = subprocess.run([spirv_as, "--target-env", "vulkan1.2", "-o", "-", "-"],
+        bin_spv = subprocess.run([spirv_as, "--target-env", "vulkan1.3", "-o", "-", "-"],
                                  input=spv.encode("utf-8"), check=True, stdout=subprocess.PIPE).stdout
-        subprocess.run([spirv_val, "--target-env", "vulkan1.2", "-"], input=bin_spv, check=True)
+        subprocess.run([spirv_val, "--target-env", "vulkan1.3", "-"], input=bin_spv, check=True)
 
 
 class InterpreterOps(unittest.TestCase):

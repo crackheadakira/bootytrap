@@ -86,8 +86,8 @@ def spirv_validate(spv, *, allow_offset=False):
         a, b = os.path.join(tmp, "m.spvasm"), os.path.join(tmp, "m.spv")
         with open(a, "w", encoding="utf-8", newline="\n") as f:
             f.write(spv)
-        subprocess.run(["spirv-as", "--target-env", "vulkan1.2", a, "-o", b], check=True)
-        cmd = ["spirv-val", "--target-env", "vulkan1.2"]
+        subprocess.run(["spirv-as", "--target-env", "vulkan1.3", a, "-o", b], check=True)
+        cmd = ["spirv-val", "--target-env", "vulkan1.3"]
         if allow_offset:
             cmd.append("--allow-offset-texture-operand")
         cmd.append(b)

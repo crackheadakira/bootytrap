@@ -31,7 +31,7 @@ class Int32ToFloat64(unittest.TestCase):
                          foldable.splitlines())
         with tempfile.TemporaryDirectory() as tmp:
             binary, folded = Path(tmp) / "int32.spv", Path(tmp) / "folded.spv"
-            subprocess.run(["spirv-as", "--target-env", "vulkan1.2", "-o", binary, "-"],
+            subprocess.run(["spirv-as", "--target-env", "vulkan1.3", "-o", binary, "-"],
                            input=foldable, text=True, check=True)
             subprocess.run(["spirv-opt", "-O", binary, "-o", folded], check=True)
             listing = subprocess.check_output(["spirv-dis", "--raw-id", folded], text=True)

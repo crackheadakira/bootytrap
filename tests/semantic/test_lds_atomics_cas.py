@@ -403,7 +403,7 @@ class LdsCasAtomics(unittest.TestCase):
     def test_bounds_checked_cas_spirv_assembly(self):
         for label, spv in self._bounds_validation_modules():
             with self.subTest(case=label):
-                binary = spirv_asm.assemble(spv, target_env="vulkan1.2")
+                binary = spirv_asm.assemble(spv, target_env="vulkan1.3")
                 self.assertEqual(struct.unpack_from("<I", binary, 0)[0], 0x07230203)
 
     @unittest.skipUnless(shutil.which("spirv-val"), "needs spirv-val")
@@ -413,8 +413,8 @@ class LdsCasAtomics(unittest.TestCase):
                 with self.subTest(case=label):
                     spv_path = os.path.join(tmp, f"{label}.spv")
                     with open(spv_path, "wb") as f:
-                        f.write(spirv_asm.assemble(spv, target_env="vulkan1.2"))
-                    res = subprocess.run(["spirv-val", "--target-env", "vulkan1.2", spv_path],
+                        f.write(spirv_asm.assemble(spv, target_env="vulkan1.3"))
+                    res = subprocess.run(["spirv-val", "--target-env", "vulkan1.3", spv_path],
                                          capture_output=True, text=True)
                     if res.returncode != 0:
                         self.fail(f"spirv-val failed for {label}: {res.stderr}")

@@ -49,8 +49,8 @@ def _translate(lines):
             bin_p = os.path.join(td, "s.spv")
             with open(asm_p, "w", encoding="utf-8") as f:
                 f.write(spv)
-            subprocess.run(["spirv-as", "--target-env", "vulkan1.2", asm_p, "-o", bin_p], check=True)
-            subprocess.run(["spirv-val", "--target-env", "vulkan1.2", bin_p], check=True)
+            subprocess.run(["spirv-as", "--target-env", "vulkan1.3", asm_p, "-o", bin_p], check=True)
+            subprocess.run(["spirv-val", "--target-env", "vulkan1.3", bin_p], check=True)
     return spv
 
 

@@ -228,8 +228,8 @@ class BaryFallbackGeometryShader(unittest.TestCase):
                 with open(asm, "w", encoding="utf-8", newline="\n") as f:
                     f.write(bary_fallback_gs.gs_spvasm([0, 1, 5], 6, clip, cull))
                 spv = os.path.join(tmp, "gs.spv")
-                for cmd in (["spirv-as", "--target-env", "vulkan1.2", asm, "-o", spv],
-                            ["spirv-val", "--target-env", "vulkan1.2", spv]):
+                for cmd in (["spirv-as", "--target-env", "vulkan1.3", asm, "-o", spv],
+                            ["spirv-val", "--target-env", "vulkan1.3", spv]):
                     r = subprocess.run(cmd, capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 

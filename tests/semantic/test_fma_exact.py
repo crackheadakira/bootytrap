@@ -194,10 +194,10 @@ class FmaExactTests(unittest.TestCase):
             asm, out = os.path.join(tmp, "m.spvasm"), os.path.join(tmp, "m.spv")
             with open(asm, "w", encoding="utf-8") as f:
                 f.write(spv)
-            made = subprocess.run(["spirv-as", asm, "-o", out, "--target-env", "vulkan1.2"], capture_output=True,
+            made = subprocess.run(["spirv-as", asm, "-o", out, "--target-env", "vulkan1.3"], capture_output=True,
                                   text=True)
             self.assertEqual(made.returncode, 0, made.stderr)
-            checked = subprocess.run(["spirv-val", "--target-env", "vulkan1.2", out], capture_output=True, text=True)
+            checked = subprocess.run(["spirv-val", "--target-env", "vulkan1.3", out], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
 
 

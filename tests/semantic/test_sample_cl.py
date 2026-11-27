@@ -120,8 +120,8 @@ class SampleCl(unittest.TestCase):
                         a, b = os.path.join(tmp, "m.spvasm"), os.path.join(tmp, "m.spv")
                         with open(a, "w", encoding="utf-8", newline="\n") as f:
                             f.write(spv)
-                        subprocess.run(["spirv-as", "--target-env", "vulkan1.2", a, "-o", b], check=True)
-                        subprocess.run(["spirv-val", "--target-env", "vulkan1.2", "--allow-offset-texture-operand", b],
+                        subprocess.run(["spirv-as", "--target-env", "vulkan1.3", a, "-o", b], check=True)
+                        subprocess.run(["spirv-val", "--target-env", "vulkan1.3", "--allow-offset-texture-operand", b],
                                        check=True)
 
 

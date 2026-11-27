@@ -55,8 +55,8 @@ def _validate(spvasm: str) -> None:
         with open(sa, "w", encoding="utf-8", newline="\n") as f:
             f.write(spvasm)
         for cmd in (
-            [SPIRV_AS, sa, "-o", sv, "--target-env", "vulkan1.2"],
-            [SPIRV_VAL, "--target-env", "vulkan1.2", "--allow-offset-texture-operand", sv],
+            [SPIRV_AS, sa, "-o", sv, "--target-env", "vulkan1.3"],
+            [SPIRV_VAL, "--target-env", "vulkan1.3", "--allow-offset-texture-operand", sv],
         ):
             r = subprocess.run(cmd, capture_output=True, text=True)
             if r.returncode != 0:

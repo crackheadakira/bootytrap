@@ -85,8 +85,8 @@ class MeshCullStoreTests(unittest.TestCase):
                     asm, out = os.path.join(tmp, "ms.spvasm"), os.path.join(tmp, "ms.spv")
                     with open(asm, "w", encoding="utf-8", newline="\n") as f:
                         f.write(spv)
-                    for cmd in (["spirv-as", "--target-env", "vulkan1.2", asm, "-o", out],
-                                ["spirv-val", "--target-env", "vulkan1.2", out]):
+                    for cmd in (["spirv-as", "--target-env", "vulkan1.3", asm, "-o", out],
+                                ["spirv-val", "--target-env", "vulkan1.3", out]):
                         r = subprocess.run(cmd, capture_output=True, text=True)
                         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
