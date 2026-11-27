@@ -122,6 +122,7 @@ pub struct Lower<'a> {
     /// A wave32 pixel shader: its wave is one 32-lane half of a subgroup that may be 64 wide
     pub(super) half_wave: bool,
     pub(super) frag: Option<super::pixel::Frag>,
+    pub(super) vert: Option<super::vertex::Vert>,
 
     /// Function-scope variables beyond the registers, with their initial value
     pub(super) fn_vars: Vec<(Id, Id, Option<Id>)>,
@@ -136,10 +137,11 @@ pub fn compute_module(
     console: &[bool],
 ) -> Result<Vec<u32>, String> {
     let cs = src.cs.as_ref();
-    if cs.is_none() && src.ps.is_none() {
-        return Err("not a compute or pixel program".into());
+    if cs.is_none() && src.ps.is_none() && src.vs.is_none() {
+        return Err("not a compute, pixel or vertex program".into());
     }
     let pixel = src.ps.is_some();
+    let graphics = cs.is_none();
 
     let mut m = Module::new();
     for cap in [
@@ -178,7 +180,7 @@ pub fn compute_module(
         m.decorate(v, Decoration::BuiltIn, &[builtin.word()]);
         v
     };
-    let (wg_id, local_id) = if pixel {
+    let (wg_id, local_id) = if graphics {
         (0, 0)
     } else {
         (
@@ -192,8 +194,8 @@ pub fn compute_module(
     if pixel {
         m.decorate(lane_id, Decoration::Flat, &[]);
     }
-    m.name(push, if pixel { "user_data" } else { "pc" });
-    if !pixel {
+    m.name(push, if graphics { "user_data" } else { "pc" });
+    if !graphics {
         m.name(wg_id, "wg_id");
         m.name(local_id, "local_id");
     }
@@ -297,8 +299,9 @@ pub fn compute_module(
         fmt_cache: HashMap::new(),
         scopes: Vec::new(),
         unsupported: BTreeSet::new(),
-        half_wave: pixel && !src.wave64,
+        half_wave: graphics && !src.wave64,
         frag: src.ps.clone().map(|ps| super::pixel::Frag::new(ps, p)),
+        vert: src.vs.clone().map(super::vertex::Vert::new),
         fn_vars: Vec::new(),
     };
     let preds: Vec<usize> = l
@@ -383,6 +386,9 @@ pub fn compute_module(
         Some(cs) => {
             l.m.entry_point(ExecutionModel::GLCompute, main, "main", &interface);
             l.m.execution_mode(main, ExecutionMode::LocalSize, &cs.size);
+        }
+        None if l.vert.is_some() => {
+            l.m.entry_point(ExecutionModel::Vertex, main, "main", &interface);
         }
         None => {
             l.m.entry_point(ExecutionModel::Fragment, main, "main", &interface);
@@ -988,6 +994,13 @@ impl Lower<'_> {
                     Some(self.tg_size(l))
                 }
                 Reg::V(c) if self.frag.is_some() => self.ps_input(c, value),
+                Reg::V(c) if self.vert.is_some() => match self.vs_input(c) {
+                    Ok(x) => x,
+                    Err(()) => {
+                        self.unsupported.insert("fetch-mapping".into());
+                        None
+                    }
+                },
                 Reg::V(c) if tid.is_some_and(|t| u32::from(c) <= t) => {
                     let l = *local.get_or_insert_with(|| {
                         self.m.value(Op::Load, self.t.v3uint, &[self.local_id])

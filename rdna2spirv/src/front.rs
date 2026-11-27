@@ -14,6 +14,98 @@ pub struct Source {
     pub from_blob: bool,
     pub cs: Option<Cs>,
     pub ps: Option<Ps>,
+    pub vs: Option<Vs>,
+}
+
+#[derive(Clone)]
+pub struct Vs {
+    /// The vertex inputs the fetch program loads: ISG1 register (the Location) and component type (1 uint, 2 sint,
+    /// else float), channel c into v(4 + 4r + c)
+    pub inputs: Vec<(u32, u32)>,
+
+    /// pos1..pos3 export components: (clip, index) of ClipDistance or CullDistance, by export and component
+    pub pos_map: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, (bool, u32)>>,
+
+    /// System values of the misc vector at pos1 (4 layer, 5 viewport, 23 shading rate)
+    pub misc: Vec<u32>,
+    pub clip: u32,
+    pub cull: u32,
+}
+
+/// tools/rdna2spirv.py pos_export_layout (Mesa ac_nir_export_position): pos1 holds the misc vector when any misc
+/// output is declared, then the clip distances before the cull distances, packed into pos exports, 8 at most
+pub fn pos_export_layout(osg1: &[(i64, i64, i64, i64, i64)]) -> Vs {
+    let misc: Vec<u32> = osg1
+        .iter()
+        .map(|e| e.2 as u32)
+        .filter(|sv| matches!(sv, 4 | 5 | 23))
+        .collect();
+    let elems = |sv: i64| {
+        let mut v: Vec<(i64, i64, i64)> = osg1
+            .iter()
+            .filter(|e| e.2 == sv)
+            .map(|e| (e.1, e.0, e.3))
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let mut slots = Vec::new();
+    let (mut clip, mut cull) = (0u32, 0u32);
+    for (_, _, mask) in elems(2) {
+        for c in 0..4 {
+            if mask >> c & 1 != 0 {
+                slots.push((true, clip));
+                clip += 1;
+            }
+        }
+    }
+    for (_, _, mask) in elems(3) {
+        for c in 0..4 {
+            if mask >> c & 1 != 0 {
+                slots.push((false, cull));
+                cull += 1;
+            }
+        }
+    }
+    let base = if misc.is_empty() { 1 } else { 2 };
+    let mut pos_map = std::collections::BTreeMap::new();
+    for (k, t) in slots.into_iter().take(8).enumerate() {
+        let k = k as u32;
+        pos_map
+            .entry(base + k / 4)
+            .or_insert_with(std::collections::BTreeMap::new)
+            .insert(k % 4, t);
+    }
+    let clip = clip.min(8);
+    Vs {
+        inputs: vec![],
+        pos_map,
+        misc,
+        clip,
+        cull: cull.min(8 - clip),
+    }
+}
+
+// The vertex inputs, one per ISG1 register (a packed register declares two elements); a register whose elements
+// disagree on the component type has no single Vulkan input
+fn vs(path: &str, name: &str) -> Result<Vs, Unsupported> {
+    let mut v = pos_export_layout(&crate::dxbc::output_signature_full(path, name)?);
+    for (reg, _, sv, ctype) in crate::dxbc::input_signature(path, name)? {
+        if sv != 0 {
+            continue;
+        }
+        let (reg, ctype) = (reg as u32, ctype as u32);
+        match v.inputs.iter().find(|i| i.0 == reg) {
+            Some(i) if i.1 != ctype => {
+                return Err(Unsupported(
+                    "vertex input register with mixed component types".into(),
+                ));
+            }
+            Some(_) => {}
+            None => v.inputs.push((reg, ctype)),
+        }
+    }
+    Ok(v)
 }
 
 #[derive(Clone)]
@@ -118,6 +210,11 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
     } else {
         None
     };
+    let vs = if stage == "vs" {
+        Some(vs(path, &lst.name)?)
+    } else {
+        None
+    };
     Ok(Source {
         name: lst.name,
         stage,
@@ -127,6 +224,7 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
         from_blob,
         cs,
         ps,
+        vs,
     })
 }
 
@@ -207,6 +305,7 @@ pub fn compute_of_text(
         from_blob: false,
         cs: Some(cs),
         ps: None,
+        vs: None,
     })
 }
 

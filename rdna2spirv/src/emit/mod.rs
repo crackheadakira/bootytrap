@@ -10,6 +10,7 @@ mod joins;
 mod lds;
 mod pixel;
 mod valu16;
+mod vertex;
 mod wave;
 
 use crate::cfg_structure::Item;

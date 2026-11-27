@@ -56,6 +56,8 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         return;
     }
     let done = match &inst.fields {
+        // The call to the driver's fetch program: its vertex inputs are loaded at entry
+        Fields::Sop { .. } if name == "s_swappc_b64" && l.vert.is_some() => Ok(()),
         Fields::Sop { dst, src, imm } => sop(l, inst, name, *dst, src, *imm),
         Fields::Smem { .. } => smem(l, inst, name),
         Fields::Valu(_) if l.frag.is_some() && name.starts_with("v_interp_") => {
@@ -69,6 +71,7 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         Fields::Flat { .. } => super::global::lower(l, inst, name, guard),
         Fields::Vintrp { .. } if l.frag.is_some() => l.interp(inst, name, guard),
         Fields::Exp { .. } if l.frag.is_some() => l.export(inst, guard),
+        Fields::Exp { .. } if l.vert.is_some() => l.vs_export(inst, guard),
         // The end of a POPS section: the interlock ends at the shader's end, a longer section in the same order
         Fields::Sopp { imm }
             if name == "s_sendmsg"
