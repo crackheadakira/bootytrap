@@ -32,6 +32,7 @@ fn feature(cap: &str) -> Option<&'static str> {
         "DrawParameters" => "shaderDrawParameters",
         "Int64ImageEXT" => "shaderImageInt64Atomics",
         "DemoteToHelperInvocation" => "shaderDemoteToHelperInvocation",
+        "FMAKHR" => "shaderFmaFloat32",
         _ => return None,
     })
 }
@@ -130,7 +131,14 @@ pub fn entry(path: &str, src: &Source, e: &Emitted, build: Result<Json, String>)
     put("stage", json!(src.stage));
     put("wave64", json!(src.wave64));
     put("control_flow", json!(info.control_flow));
-    put("fma", json!("glsl"));
+    put(
+        "fma",
+        json!(match crate::emit::fma_mode() {
+            crate::emit::Fma::Glsl => "glsl",
+            crate::emit::Fma::Khr => "khr",
+            crate::emit::Fma::Exact => "exact",
+        }),
+    );
     put("capabilities", json!(module.caps));
     put("extensions", json!(module.exts));
     let feats: BTreeSet<&str> = module.caps.iter().filter_map(|c| feature(c)).collect();

@@ -363,10 +363,24 @@ fn produce_one(
 
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
+    match argv
+        .iter()
+        .position(|a| a == "--fma")
+        .and_then(|i| argv.get(i + 1))
+        .map(String::as_str)
+    {
+        None | Some("glsl") => {}
+        Some("khr") => rdna2spirv::emit::set_fma(rdna2spirv::emit::Fma::Khr),
+        Some("exact") => rdna2spirv::emit::set_fma(rdna2spirv::emit::Fma::Exact),
+        Some(m) => {
+            eprintln!("--fma {m}: glsl, khr or exact");
+            std::process::exit(2);
+        }
+    }
     if let Some(i) = argv.iter().position(|a| a == "--out") {
         let (Some(dir), Some(out)) = (argv.get(1), argv.get(i + 1)) else {
             eprintln!(
-                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N]"
+                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact]"
             );
             std::process::exit(2);
         };

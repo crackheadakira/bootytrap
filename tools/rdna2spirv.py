@@ -16732,7 +16732,9 @@ def rust_translate(path):
         exe = os.environ.get("RDNA2SPIRV2") or os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rdna2spirv", "target", "release", "rdna2spirv2")
         out = os.path.join(tmp, "rust")
-        run = subprocess.run([exe, os.path.join(tmp, "disasm"), "--emit", out, "--why"], capture_output=True, text=True)
+        fma = ["--fma", "khr" if FMA_KHR else "exact"] if FMA_KHR or FMA_EXACT else []
+        run = subprocess.run([exe, os.path.join(tmp, "disasm"), "--emit", out, "--why"] + fma,
+                             capture_output=True, text=True)
         spv = os.path.join(out, name + ".spv")
         if not os.path.isfile(spv):
             lines = run.stdout.splitlines()

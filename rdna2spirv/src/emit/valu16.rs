@@ -322,7 +322,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             for (k, slot) in x.iter_mut().enumerate() {
                 *slot = l.mix_src(w, k)?;
             }
-            let r = l.ext(l.t.float, Glsl::Fma, &x);
+            let r = l.fma(x[0], x[1], x[2]);
             let r = l.out_f(v, r);
             l.write_v(w, 0, r)
         })(),
@@ -1304,11 +1304,10 @@ impl Lower<'_> {
     /// fma of f32 operands as the round-to-odd f32 (tools/rdna2spirv.py fma_mix_odd): Fma corrected by the sign of
     /// the exact residual, a tiny product taking the product's sign, an overflow of finite operands +-FLT_MAX
     fn fma_mix_odd(&mut self, x: Id, y: Id, z: Id) -> Id {
-        let fl = self.t.float;
-        let r = self.ext(fl, Glsl::Fma, &[x, y, z]);
+        let r = self.fma(x, y, z);
         let p = self.fop(Op::FMul, &[x, y]);
         let np = self.fop(Op::FNegate, &[p]);
-        let pe = self.ext(fl, Glsl::Fma, &[x, y, np]);
+        let pe = self.fma(x, y, np);
         let s = self.fop(Op::FAdd, &[p, z]);
         let bb = self.fop(Op::FSub, &[s, p]);
         let sb = self.fop(Op::FSub, &[s, bb]);

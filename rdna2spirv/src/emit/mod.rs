@@ -52,6 +52,29 @@ pub struct Info {
     pub params: Vec<u32>,
 }
 
+// How v_fma_* round once: GLSL Fma (a driver may round twice), OpFmaKHR (VK_KHR_shader_fma) or emulated from
+// single-rounded f32 operations (tools/rdna2spirv.py --fma)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fma {
+    Glsl,
+    Khr,
+    Exact,
+}
+
+static FMA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_fma(mode: Fma) {
+    FMA.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn fma_mode() -> Fma {
+    match FMA.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Fma::Khr,
+        2 => Fma::Exact,
+        _ => Fma::Glsl,
+    }
+}
+
 /// A compute program's module: decoded and structured by victory-shader, emitted with natural constructs where they
 /// express the per-lane graph and the block-number form otherwise
 pub fn translate(src: &crate::front::Source) -> Result<Emitted, String> {

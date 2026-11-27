@@ -564,6 +564,9 @@ impl Lower<'_> {
             if cap == Capability::Int64ImageEXT {
                 self.m.extension("SPV_EXT_shader_image_int64");
             }
+            if cap == Capability::FMAKHR {
+                self.m.extension("SPV_KHR_fma");
+            }
         }
     }
 

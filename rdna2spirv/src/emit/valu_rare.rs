@@ -807,3 +807,137 @@ fn frexp_f64(l: &mut Lower, w: &V, mant: bool) -> R {
     let d = l.op(Op::Bitcast, f64t, &[r]);
     write_f64_no_omod(l, w, d)
 }
+
+impl Lower<'_> {
+    // x * y + z rounded once, as every v_fma_* f32 form is (tools/rdna2spirv.py emit_fma)
+    pub(super) fn fma(&mut self, x: Id, y: Id, z: Id) -> Id {
+        match super::fma_mode() {
+            super::Fma::Glsl => self.ext(self.t.float, Glsl::Fma, &[x, y, z]),
+            super::Fma::Khr => {
+                self.need(crate::spirv::enums::Capability::FMAKHR);
+                self.m.value(Op::FmaKHR, self.t.float, &[x, y, z])
+            }
+            super::Fma::Exact => self.fma_exact(x, y, z),
+        }
+    }
+
+    // Boldo and Melquiond's emulated FMA from single-rounded NoContraction operations (tools/rdna2spirv.py
+    // fma_exact): power-of-two scaling into the normal range, Dekker's product, TwoSum, a round-to-odd sum of the
+    // error terms and one final rounding; infinite or NaN operands and results take the plain Fma
+    fn fma_exact(&mut self, x: Id, y: Id, z: Id) -> Id {
+        let fl = self.t.float;
+        let mag = |l: &mut Self, v: Id| {
+            let b = l.tou(v);
+            let m = l.u(0x7FFF_FFFF);
+            l.uop(Op::BitwiseAnd, &[b, m])
+        };
+        let below = |l: &mut Self, m: Id, k: u32| {
+            let k = l.u(k);
+            l.bop(Op::ULessThan, &[m, k])
+        };
+        let above = |l: &mut Self, m: Id, k: u32| {
+            let k = l.u(k);
+            l.bop(Op::UGreaterThan, &[m, k])
+        };
+        let sel = |l: &mut Self, c: Id, a: Id, b: Id| l.op(Op::Select, fl, &[c, a, b]);
+        let one = self.fk(1.0);
+        let (up64, dn64, up96, dn96) = (
+            self.fk(2f32.powi(64)),
+            self.fk(2f32.powi(-64)),
+            self.fk(2f32.powi(96)),
+            self.fk(2f32.powi(-96)),
+        );
+        let (mx, my, mz) = (mag(self, x), mag(self, y), mag(self, z));
+        let p0 = self.fop(Op::FMul, &[x, y]);
+        let mp0 = mag(self, p0);
+        let (b1, b2) = (above(self, mp0, 0x7E7F_FFFF), above(self, mz, 0x7E7F_FFFF));
+        let big = self.bop(Op::LogicalOr, &[b1, b2]);
+        let (t1, t2) = (below(self, mp0, 0x1980_0000), below(self, mz, 0x2880_0000));
+        let tiny = self.bop(Op::LogicalAnd, &[t1, t2]);
+        let xsm = self.bop(Op::ULessThan, &[mx, my]);
+        let (a, b) = (sel(self, xsm, one, dn64), sel(self, xsm, up96, one));
+        let b = sel(self, tiny, b, one);
+        let fx = sel(self, big, a, b);
+        let (a, b) = (sel(self, xsm, dn64, one), sel(self, xsm, one, up96));
+        let b = sel(self, tiny, b, one);
+        let fy = sel(self, big, a, b);
+        let b = sel(self, tiny, up96, one);
+        let fz = sel(self, big, dn64, b);
+        let b = sel(self, tiny, dn96, one);
+        let fr = sel(self, big, up64, b);
+        let x1 = self.fop(Op::FMul, &[x, fx]);
+        let y1 = self.fop(Op::FMul, &[y, fy]);
+        let z1 = self.fop(Op::FMul, &[z, fz]);
+        let (mx1, my1) = (mag(self, x1), mag(self, y1));
+        let (c1, c2) = (below(self, mx1, 0x0D80_0000), above(self, my1, 0x3580_0000));
+        let bx = self.bop(Op::LogicalAnd, &[c1, c2]);
+        let (c1, c2) = (below(self, my1, 0x0D80_0000), above(self, mx1, 0x3580_0000));
+        let by = self.bop(Op::LogicalAnd, &[c1, c2]);
+        let s = sel(self, by, dn64, one);
+        let s = sel(self, bx, up64, s);
+        let xa = self.fop(Op::FMul, &[x1, s]);
+        let s = sel(self, by, up64, one);
+        let s = sel(self, bx, dn64, s);
+        let ya = self.fop(Op::FMul, &[y1, s]);
+        let p = self.fop(Op::FMul, &[xa, ya]);
+        let split = |l: &mut Self, v: Id| {
+            let b = l.tou(v);
+            let m = l.u(0xFFFF_F000);
+            let h = l.uop(Op::BitwiseAnd, &[b, m]);
+            let hi = l.tof(h);
+            let lo = l.fop(Op::FSub, &[v, hi]);
+            (hi, lo)
+        };
+        let ((xh, xl), (yh, yl)) = (split(self, xa), split(self, ya));
+        let hh = self.fop(Op::FMul, &[xh, yh]);
+        let t1 = self.fop(Op::FSub, &[hh, p]);
+        let hl = self.fop(Op::FMul, &[xh, yl]);
+        let t2 = self.fop(Op::FAdd, &[t1, hl]);
+        let lh = self.fop(Op::FMul, &[xl, yh]);
+        let t3 = self.fop(Op::FAdd, &[t2, lh]);
+        let ll = self.fop(Op::FMul, &[xl, yl]);
+        let pe = self.fop(Op::FAdd, &[t3, ll]);
+        let two_sum = |l: &mut Self, a: Id, b: Id| {
+            let s = l.fop(Op::FAdd, &[a, b]);
+            let bb = l.fop(Op::FSub, &[s, a]);
+            let sb = l.fop(Op::FSub, &[s, bb]);
+            let da = l.fop(Op::FSub, &[a, sb]);
+            let db = l.fop(Op::FSub, &[b, bb]);
+            (s, l.fop(Op::FAdd, &[da, db]))
+        };
+        let (th, tl) = two_sum(self, p, z1);
+        let (s, e) = two_sum(self, tl, pe);
+        let (sbits, ebits) = (self.tou(s), self.tou(e));
+        let k1 = self.u(1);
+        let lsb = self.uop(Op::BitwiseAnd, &[sbits, k1]);
+        let k0 = self.u(0);
+        let even = self.bop(Op::IEqual, &[lsb, k0]);
+        let zf = self.fk(0.0);
+        let nz = self.bop(Op::FUnordNotEqual, &[e, zf]);
+        let fin = self.bop(Op::FOrdEqual, &[e, e]);
+        let inexact = self.bop(Op::LogicalAnd, &[nz, fin]);
+        let xe = self.uop(Op::BitwiseXor, &[sbits, ebits]);
+        let same = below(self, xe, 0x8000_0000);
+        let inc = self.uop(Op::IAdd, &[sbits, k1]);
+        let dec = self.uop(Op::ISub, &[sbits, k1]);
+        let adj = self.select_u(same, inc, dec);
+        let odd = self.bop(Op::LogicalAnd, &[even, inexact]);
+        let vb = self.select_u(odd, adj, sbits);
+        let v = self.tof(vb);
+        let vz = self.bop(Op::FOrdEqual, &[v, zf]);
+        let sum = self.fop(Op::FAdd, &[th, v]);
+        let rs = sel(self, vz, th, sum);
+        let rr = self.fop(Op::FMul, &[rs, fr]);
+        let (s1, s2, s3) = (
+            above(self, mx, 0x7F7F_FFFF),
+            above(self, my, 0x7F7F_FFFF),
+            above(self, mz, 0x7F7F_FFFF),
+        );
+        let nan = self.bop(Op::IsNan, &[rr]);
+        let o1 = self.bop(Op::LogicalOr, &[s1, s2]);
+        let o2 = self.bop(Op::LogicalOr, &[s3, nan]);
+        let special = self.bop(Op::LogicalOr, &[o1, o2]);
+        let g = self.ext(fl, Glsl::Fma, &[x, y, z]);
+        sel(self, special, g, rr)
+    }
+}
