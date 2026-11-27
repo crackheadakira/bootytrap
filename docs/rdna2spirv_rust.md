@@ -343,6 +343,19 @@ Measured 2026-11-27 (`vk_pipeline_check`, shader cache off, 3 compiles each, RX 
 against the Python's 3.91-4.20 s, `b04d38ea` 5.51-6.17 s against 4.51-5.45 s; the modules are 4.1 / 4.5 MB against
 2.3 / 2.6 MB. Console mode is 20-35% slower than the Python here: the region-only form is what these need.
 
+## Translation profile (2026-11-27)
+
+`samply record` of the census (release + debuginfo, 12 threads): FSPX 2,705 programs in 128 s, game compute 2,568 in
+135 s. Inclusive, FSPX / game:
+- VIctory's structuring (`structure_as`) 45 / 53%, nearly all of it the Bools BDD: `Bools::ite` 43 / 52%, `Bools::mk`
+  27 / 33% (22 / 30% self), its unique and memo hash maps about 10% self.
+- Listing parsing (`front::load`) 29 / 23%: `ir::parse_text` 26 / 20%, `fancy_regex` 15 / 12%, `prelude` 15 / 12%,
+  although the code bytes come from the blob.
+- Our structurizer 13%: `violations`, `dominators`, `rpo`.
+- Emission (`compute_module`) 4 / 3%.
+Targets: the BDD's tables (hasher, layout; a vendored change, UPSTREAM.md), the listing parser (no regex, or only
+what the blob doesn't give), the structurizer's per-node recomputation.
+
 ## FSPX refusals fixed in the Python (2026-11-25), to port
 
 The 276 FSPX compute programs the title's pipelines failed on (run sp17), and the commits that fixed them in the
