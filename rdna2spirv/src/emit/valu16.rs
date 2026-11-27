@@ -506,8 +506,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                 {
                     let s = u32::from(sel >> k & 1);
                     let mut f = l.m.value(Op::CompositeExtract, l.t.float, &[pair, s]);
-                    let (off, k16) = (l.u(16 * s), l.u(16));
-                    let mut bits = l.uop(Op::BitFieldUExtract, &[word, off, k16]);
+                    let mut bits = l.field(word, 16 * s, 16, false);
                     if neg >> k & 1 != 0 {
                         f = l.fop(Op::FNegate, &[f]);
                         let m = l.u(0x8000);
@@ -903,24 +902,14 @@ impl Lower<'_> {
                 6 => (0, 16),
                 _ => return Err(()),
             };
-            let ext = if sd.sext >> k & 1 != 0 {
-                Op::BitFieldSExtract
-            } else {
-                Op::BitFieldUExtract
-            };
-            let (o, wd) = (self.u(off), self.u(width));
-            let x = self.uop(ext, &[x, o, wd]);
+            let x = self.field(x, off, width, sd.sext >> k & 1 != 0);
+            if off + width == 32 && sd.sext >> k & 1 == 0 {
+                return Ok(x);
+            }
             let m = self.u(0xFFFF);
             return Ok(self.uop(Op::BitwiseAnd, &[x, m]));
         }
-        let x = if high {
-            let k16 = self.u(16);
-            self.uop(Op::ShiftRightLogical, &[x, k16])
-        } else {
-            x
-        };
-        let m = self.u(0xFFFF);
-        Ok(self.uop(Op::BitwiseAnd, &[x, m]))
+        Ok(self.field(x, if high { 16 } else { 0 }, 16, false))
     }
 
     pub(super) fn half_int(&mut self, w: &V, k: usize, signed: bool) -> R<Id> {
@@ -928,8 +917,44 @@ impl Lower<'_> {
         if !signed {
             return Ok(h);
         }
-        let (z, k16) = (self.u(0), self.u(16));
-        Ok(self.uop(Op::BitFieldSExtract, &[h, z, k16]))
+        Ok(self.field(h, 0, 16, true))
+    }
+
+    /// Bits [off, off + width) of `x`, zero- or sign-extended. A field ending at bit 31 is the right shift alone,
+    /// another one shifts and masks: AMD's Windows compiler takes a field extract's offset 16 mod 16 (driver
+    /// 25.10.36, gfx1036) and drops the shift of `(x >> 16) & 0xFFFF` feeding an add, multiply or shift (22.40,
+    /// 24.10) (docs/design.md, "16-bit high-half reads")
+    pub(super) fn field(&mut self, x: Id, off: u32, width: u32, signed: bool) -> Id {
+        if off == 0 && width == 32 {
+            return x;
+        }
+        if off + width == 32 {
+            let k = self.u(off);
+            return if signed {
+                let sint = self.sint();
+                let xs = self.op(Op::Bitcast, sint, &[x]);
+                let r = self.op(Op::ShiftRightArithmetic, sint, &[xs, k]);
+                self.op(Op::Bitcast, self.t.uint, &[r])
+            } else {
+                self.uop(Op::ShiftRightLogical, &[x, k])
+            };
+        }
+        if signed {
+            let (kl, kr) = (self.u(32 - off - width), self.u(32 - width));
+            let up = self.uop(Op::ShiftLeftLogical, &[x, kl]);
+            let sint = self.sint();
+            let us = self.op(Op::Bitcast, sint, &[up]);
+            let r = self.op(Op::ShiftRightArithmetic, sint, &[us, kr]);
+            return self.op(Op::Bitcast, self.t.uint, &[r]);
+        }
+        let shifted = if off == 0 {
+            x
+        } else {
+            let k = self.u(off);
+            self.uop(Op::ShiftRightLogical, &[x, k])
+        };
+        let m = self.u(((1u64 << width) - 1) as u32);
+        self.uop(Op::BitwiseAnd, &[shifted, m])
     }
 
     /// An f16 source as an f32 (exact) with its abs and neg modifiers

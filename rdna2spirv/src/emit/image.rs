@@ -817,9 +817,9 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
         for c in 0..4 {
             if img.dmask >> c & 1 != 0 {
                 let r = l.get(Reg::V(img.data + pos / 2));
-                let (off, k16) = (l.u(16 * u32::from(pos % 2)), l.u(16));
-                let u = l.uop(Op::BitFieldUExtract, &[r, off, k16]);
-                let si = l.uop(Op::BitFieldSExtract, &[r, off, k16]);
+                let off = 16 * u32::from(pos % 2);
+                let u = l.field(r, off, 16, false);
+                let si = l.field(r, off, 16, true);
                 let pair = l.unpack_half2(u);
                 let f = l.m.value(Op::CompositeExtract, l.t.float, &[pair, 0]);
                 fv.push(f);
