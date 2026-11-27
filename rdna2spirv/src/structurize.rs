@@ -358,25 +358,38 @@ fn selections(g: &mut Graph) -> Result<(), String> {
         .map(|(i, _)| i)
         .collect();
     let mut done: HashSet<usize> = HashSet::new();
+    // Recomputed after a forwarding block, which moves post-dominators; a dead merge is an unreachable leaf and
+    // changes neither tree
+    let mut trees: Option<(Vec<Option<usize>>, Vec<usize>, Vec<Option<usize>>, usize)> = None;
     loop {
-        // Recomputed after every change: a forwarding block moves post-dominators
-        collapse(g);
-        let succ = g.succ();
-        let (idom, rpo) = dominators(&succ, 0);
+        let (idom, rpo, ipdom, exit) = trees.get_or_insert_with(|| {
+            collapse(g);
+            let succ = g.succ();
+            let (idom, rpo) = dominators(&succ, 0);
+            let (ipdom, exit) = post_dominators(&succ, &g.nodes);
+            (idom, rpo, ipdom, exit)
+        });
         let Some(b) = rpo.iter().copied().find(|&b| {
             !done.contains(&b) && matches!(g.nodes[b].term, Term::Branch(..) | Term::Switch(_))
         }) else {
             return Ok(());
         };
         done.insert(b);
-        let pdom = post_dominator(&succ, &g.nodes, b);
+        let pdom = match ipdom[b] {
+            Some(p) if p != *exit && p != b => Some(p),
+            _ => None,
+        };
         let merge = match pdom {
             Some(p)
                 if !loop_parts.contains(&p) && !claimed.contains(&p) && !headers.contains(&p) =>
             {
                 p
             }
-            Some(p) if !loop_parts.contains(&p) => forward(g, &idom, b, p),
+            Some(p) if !loop_parts.contains(&p) => {
+                let f = forward(g, idom, b, p);
+                trees = None;
+                f
+            }
             _ => {
                 g.dead_merges += 1;
                 g.add(Origin::DeadMerge, Term::Unreachable)
@@ -387,9 +400,8 @@ fn selections(g: &mut Graph) -> Result<(), String> {
     }
 }
 
-// The immediate post-dominator of `b` with back edges cut (a continue block ends its loop body): None where the arms
-// only meet past the end
-fn post_dominator(succ: &[Vec<usize>], nodes: &[Node], b: usize) -> Option<usize> {
+// Immediate post-dominators with back edges cut (a continue block ends its loop body), and the virtual exit node
+fn post_dominators(succ: &[Vec<usize>], nodes: &[Node]) -> (Vec<Option<usize>>, usize) {
     let n = succ.len();
     let exit = n;
     let mut rev = vec![Vec::new(); n + 1];
@@ -403,10 +415,7 @@ fn post_dominator(succ: &[Vec<usize>], nodes: &[Node], b: usize) -> Option<usize
         }
     }
     let (ipdom, _) = dominators(&rev, exit);
-    match ipdom[b] {
-        Some(p) if p != exit && p != b => Some(p),
-        _ => None,
-    }
+    (ipdom, exit)
 }
 
 // A block that takes over the edges into `p` from inside the construct `b` heads, so `b` merges there and `p` stays the
@@ -470,20 +479,61 @@ fn order(g: &mut Graph) {
 /// target, as (selection header, edge source, edge target)
 pub fn violations(g: &Graph) -> Vec<(usize, usize, usize)> {
     let succ = g.succ();
+    let n = succ.len();
+    if n == 0 {
+        return Vec::new();
+    }
     let (idom, _) = dominators(&succ, 0);
     let reached = |v: usize| idom[v].is_some();
-    let loops: Vec<(usize, usize, usize)> = g
+    // Dominator tree preorder: `a` dominates `v` exactly when v's number lies in a's subtree range
+    let mut kids = vec![Vec::new(); n];
+    for v in 0..n {
+        if let Some(p) = idom[v]
+            && p != v
+        {
+            kids[p].push(v);
+        }
+    }
+    let mut pre = vec![usize::MAX; n];
+    let mut end = vec![0; n];
+    let mut by_pre = Vec::with_capacity(n);
+    pre[0] = 0;
+    by_pre.push(0);
+    let mut stack = vec![(0usize, 0usize)];
+    while let Some(&mut (v, ref mut i)) = stack.last_mut() {
+        if let Some(&w) = kids[v].get(*i) {
+            *i += 1;
+            pre[w] = by_pre.len();
+            by_pre.push(w);
+            stack.push((w, 0));
+        } else {
+            end[v] = by_pre.len();
+            stack.pop();
+        }
+    }
+    let dom = |a: usize, v: usize| pre[a] <= pre[v] && pre[v] < end[a];
+    let inside =
+        |v: usize, h: usize, m: usize| reached(v) && dom(h, v) && !(reached(m) && dom(m, v));
+    let members = |h: usize, m: usize| {
+        let mut out: Vec<usize> = by_pre[pre[h]..end[h]]
+            .iter()
+            .copied()
+            .filter(|&v| !(reached(m) && dom(m, v)))
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let loops: Vec<(usize, usize, usize, usize)> = g
         .nodes
         .iter()
         .enumerate()
         .filter_map(|(h, n)| match n.merge {
-            Merge::Loop { merge, cont } if reached(h) => Some((h, merge, cont)),
+            Merge::Loop { merge, cont } if reached(h) => {
+                Some((h, merge, cont, members(h, merge).len()))
+            }
             _ => None,
         })
         .collect();
-    let inside = |v: usize, h: usize, m: usize| {
-        reached(v) && dominates(&idom, h, v) && !(reached(m) && dominates(&idom, m, v))
-    };
     let mut out = Vec::new();
     for (b, n) in g.nodes.iter().enumerate() {
         let Merge::Selection(m) = n.merge else {
@@ -494,13 +544,13 @@ pub fn violations(g: &Graph) -> Vec<(usize, usize, usize)> {
         }
         let innermost = loops
             .iter()
-            .filter(|&&(h, lm, _)| h != b && inside(b, h, lm))
-            .min_by_key(|&&(h, lm, _)| (0..succ.len()).filter(|&v| inside(v, h, lm)).count());
-        for v in (0..succ.len()).filter(|&v| inside(v, b, m)) {
+            .filter(|&&(h, lm, _, _)| h != b && inside(b, h, lm))
+            .min_by_key(|&&(_, _, _, size)| size);
+        for v in members(b, m) {
             for &t in &succ[v] {
                 let ok = t == m
                     || inside(t, b, m)
-                    || innermost.is_some_and(|&(_, lm, lc)| t == lm || t == lc);
+                    || innermost.is_some_and(|&(_, lm, lc, _)| t == lm || t == lc);
                 if !ok {
                     out.push((b, v, t));
                 }
