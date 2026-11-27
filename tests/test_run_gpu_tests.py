@@ -78,7 +78,7 @@ class FrameReadbackTest(unittest.TestCase):
                 args = SimpleNamespace(filter="ps_ops.asm", build=tmp, llvm_mc="unused")
 
                 def launch(cmd, **kwargs):
-                    if cmd[:3] == [sys.executable, "-I", rgt.TRANSLATOR]:
+                    if os.path.basename(str(cmd[0])).startswith("rdna2spirv2"):
                         (Path(tmp) / "spirv" / f"{name}.spv").touch()
                     elif writes_frame:
                         raw.write_bytes(pixels)
@@ -106,7 +106,7 @@ class TextureTestOnASmallPushConstantDevice(unittest.TestCase):
             args = SimpleNamespace(filter=name, build=tmp, llvm_mc="unused", require_pass=require_pass)
 
             def launch(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
-                if cmd[:3] == [sys.executable, "-I", rgt.TRANSLATOR]:
+                if os.path.basename(str(cmd[0])).startswith("rdna2spirv2"):
                     (Path(tmp) / "spirv" / f"{name}.spv").touch()
                     return SimpleNamespace(returncode=0, stdout="", stderr="")
                 return SimpleNamespace(returncode=77, stdout="", stderr=self.UNSUPPORTED_MSG)
@@ -328,7 +328,7 @@ class FilterWithoutRunnableCases(unittest.TestCase):
         self.assertIn("--filter 'cs_bench_mix' selected cs_bench_mix but no runnable GPU test cases", err)
         self.assertIn("inputs without a GPU test row", err)
         self.assertIn("benchmark tool", err)
-        self.assertIn("=== rdna2spirv.py ===", out)
+        self.assertIn("=== translator ===", out)
         self.assertNotIn("0/0 passed", out)
 
     def test_translation_failure_stays_a_failure(self):
@@ -491,7 +491,7 @@ class Wave32LaneDumps(unittest.TestCase):
                         self.assertIn("exit 1", verdict)
 
                 def launch(cmd, **kwargs):
-                    if cmd[:3] == [sys.executable, "-I", rgt.TRANSLATOR]:
+                    if os.path.basename(str(cmd[0])).startswith("rdna2spirv2"):
                         (Path(tmp) / "spirv" / f"{name}.spv").touch()
                         return 0, ""
                     return code, msg
@@ -582,7 +582,7 @@ class TestProgramThatDiesBeforeItsVerdict(unittest.TestCase):
             args = SimpleNamespace(filter=name + ".asm", build=tmp, llvm_mc="unused", require_pass=False)   # one row
 
             def launch(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
-                if cmd[:3] == [sys.executable, "-I", rgt.TRANSLATOR]:
+                if os.path.basename(str(cmd[0])).startswith("rdna2spirv2"):
                     (Path(tmp) / "spirv" / f"{name}.spv").touch()
                     return SimpleNamespace(returncode=0, stdout="", stderr="")
                 return SimpleNamespace(returncode=code, stdout="", stderr=printed)

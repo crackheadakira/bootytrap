@@ -355,7 +355,7 @@ class ShadersStageWithTheDll(unittest.TestCase):
                     with open(os.path.join(out, "upscaler_00.spv"), "wb") as f:
                         f.write(b"synthetic module")
 
-            def fake_translate(disasm, spirv, jobs, emulate=False):
+            def fake_translate(disasm, spirv, emulate=False):
                 ran.append("translate")
                 touch(spirv, "index.json")
 
@@ -363,7 +363,7 @@ class ShadersStageWithTheDll(unittest.TestCase):
                 ran.clear()
                 with mock.patch.object(make_game, "py", fake_py), \
                         mock.patch.object(make_game, "need", lambda *a: None), \
-                        mock.patch.object(make_game, "translate", fake_translate), \
+                        mock.patch.object(make_game, "rust_translate", fake_translate), \
                         mock.patch.object(make_game, "llvm_mc_signature", return_value="llvm-mc 23"), \
                         mock.patch.object(make_game, "log", lambda *a: None):
                     make_game.shaders(game, work, 2)

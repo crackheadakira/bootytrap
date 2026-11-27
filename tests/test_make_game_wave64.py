@@ -344,40 +344,6 @@ class SubgroupInfoToolTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1 if "error" in info else 0)
 
 
-class TranslateFlagTest(unittest.TestCase):
-    """translate() passes --wave64-emulate to every shard, and only when asked."""
-
-    def shard_args(self, emulate):
-        started = []
-
-        class FakeProc:
-            def __init__(self, args):
-                started.append(args)
-                self.stdout = None
-
-            def poll(self):
-                return 0
-
-            def wait(self):
-                return 0
-        with tempfile.TemporaryDirectory() as spirv, \
-                mock.patch.object(make_game.subprocess, "Popen", side_effect=FakeProc), \
-                mock.patch.object(make_game, "py") as py, \
-                mock.patch.object(make_game, "log", lambda *a: None):
-            make_game.translate("disasm", spirv, 3, emulate=emulate)
-        self.assertEqual(py.call_count, 1)                    # the --merge step
-        self.assertNotIn("--wave64-emulate", py.call_args.args)
-        return started
-
-    def test_emulated_shards_get_the_flag(self):
-        shards = self.shard_args(True)
-        self.assertEqual(len(shards), 3)
-        for args in shards:
-            self.assertEqual(args.count("--wave64-emulate"), 1, args)
-
-    def test_native_shards_do_not(self):
-        for args in self.shard_args(False):
-            self.assertNotIn("--wave64-emulate", args)
 
 
 class ArgumentTest(unittest.TestCase):

@@ -20,11 +20,10 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHADER_DIR = os.path.join(ROOT, "runtime", "test", "shaders")
 
-TRANSLATOR = os.path.join(ROOT, "tools", "rdna2spirv.py")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import mc_command  # noqa: E402
 sys.path.insert(0, SHADER_DIR)
-from build import CLIP_CASES, clip_container, rust_translator, shader_source, uses_rust_translator
+from build import CLIP_CASES, clip_container, rust_translator, shader_source
 from check import (Skip, clip_test, fmt_1010102_test, fmt_d16_xyz_test, fmt_int_narrow_test, fmt_sint32_test,
                    fmt_xy_xyz_test, tbuffer_store_test)
 from check import compute_unsupported   # vk_compute_test's exit 77 over a feature the module needs
@@ -830,24 +829,14 @@ def run_suite(a, work: str) -> int:
     with tempfile.TemporaryDirectory(prefix="disasm-", dir=work) as selected_disasm:
         for path in disasm_files:
             shutil.copyfile(path, os.path.join(selected_disasm, os.path.basename(path)))
-        cmd = [sys.executable, "-I", TRANSLATOR, selected_disasm, "--out", spirv_dir]
-        if assembler == "python":
-            cmd += ["--assembler", "python"]
-        if no_validate:
-            if not explicit_no_validate:
-                print("note: spirv-val not found on PATH; translating with --no-validate", flush=True)
-            cmd.append("--no-validate")
+        if no_validate and not explicit_no_validate:
+            print("note: spirv-val not found on PATH; translating with --no-validate", flush=True)
+        # The Rust translator validates and writes the index itself
+        cmd = [rust_translator(), selected_disasm, "--out", spirv_dir] + (["--no-validate"] if no_validate else [])
+        if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):   # GLSL Fma, OpFmaKHR or emulated
+            cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
         if w64_emulated():   # wave64 compute/mesh exact on any subgroup size
             cmd.append("--wave64-emulate")
-        if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):   # GLSL Fma, OpFmaKHR or emulated (docs/design.md)
-            cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
-        if uses_rust_translator():
-            # The Rust translator (the default): it validates and writes the index itself
-            cmd = [rust_translator(), selected_disasm, "--out", spirv_dir] + (["--no-validate"] if no_validate else [])
-            if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):
-                cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
-            if w64_emulated():
-                cmd.append("--wave64-emulate")
         rc, out = run_cmd(cmd, gpu=False)
     print("=== translator ===")
     print(out)
