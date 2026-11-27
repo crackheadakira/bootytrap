@@ -16608,16 +16608,27 @@ def _assemble_promoting(mc_command, text, mattr):
     # llvm-mc takes clamp before the output multiplier only (v_fract_f32_e64 v0, v1 clamp mul:2)
     lines = [re.sub(r"\b((?:mul|div):\d)\s+clamp\b", r"clamp \1", ln) for ln in text.splitlines()]
     opsel = {}      # line -> OPSEL bits llvm-mc has no operand for (op_sel on the VOP3 form of a VOP1/VOP2 f16 op)
-    for _ in range(6):
-        r = mc_command.run(mc_command.mc_command() + ["-triple=amdgcn--amdpal", "-mcpu=gfx1013", "-show-encoding"]
+    mcpu = "gfx1013"
+    for _ in range(7):
+        r = mc_command.run(mc_command.mc_command() + ["-triple=amdgcn--amdpal", "-mcpu=" + mcpu, "-show-encoding"]
                            + mattr, input="\n".join(lines) + "\n", capture_output=True, text=True)
         if r.returncode == 0 and "error:" not in r.stderr:
             out = [ln for ln in r.stdout.splitlines(keepends=True) if not ln.lstrip().startswith(".")]
             return _patch_opsel(lines, out, opsel) if opsel else "".join(out)
+        if mcpu == "gfx1013" and "not supported on this GPU" in r.stderr:
+            mcpu = "gfx1030"        # the v_dot ops, which gfx1013 lacks and the measured gfx1036 has
+            continue
         bad = {int(m.group(1)) - 1 for m in re.finditer(r"<stdin>:(\d+):\d+: error", r.stderr)}
         changed = False
         for i in sorted(bad):
             if i >= len(lines):
+                continue
+            # llvm-mc has no op_sel operands on v_dot4/v_dot8; their defaults are what it encodes
+            if lines[i].lstrip().startswith("v_dot"):
+                kept = re.sub(r"\s+op_sel:\[0(?:,\s*0)*\]|\s+op_sel_hi:\[1(?:,\s*1)*\]", "", lines[i])
+                if kept != lines[i]:
+                    lines[i] = kept
+                    changed = True
                 continue
             # RDNA2's VOP3 encoding has OPSEL [14:11] for every op: entries are the sources, the last the destination
             sel = re.search(r"\s+op_sel:\[([01,\s]+)\]", lines[i])
@@ -16658,6 +16669,27 @@ def _patch_opsel(lines, out, opsel):
     return "".join(out)
 
 
+def _text_over_encodings(mc_command, text, encodings):
+    """`text` with each instruction's bytes replaced by llvm-mc's for its text, when they differ but keep their sizes:
+    hand-written tests copy encodings from other lines, and the text is what they mean (the Python translator reads
+    only the text). A listing that does not assemble line for line keeps its bytes."""
+    stripped = re.sub(r"\s*; encoding: \[[^\]]*\]", "", text)
+    named = re.search(r"^\s*;\s*mattr:\s*(\S+)", text, re.M)
+    for mattr in ([["-mattr=" + named.group(1)]] if named else [[], ["-mattr=+wavefrontsize64"]]):
+        code = _assemble_promoting(mc_command, stripped, mattr)
+        if code is None:
+            continue
+        got = re.findall(r"; encoding: \[([^\]]*)\]", code)
+        if len(got) != len(encodings):
+            return text
+        norm = lambda e: [int(x, 16) for x in e.replace(" ", "").split(",") if x]
+        if any(len(norm(a)) != len(norm(b)) for a, b in zip(got, encodings)):
+            return text
+        it = iter(got)
+        return re.sub(r"; encoding: \[[^\]]*\]", lambda m: "; encoding: [" + next(it) + "]", text)
+    return text
+
+
 def rust_translate(path):
     """BOOTYTRAP_TRANSLATOR=rust: the Rust translator (rdna2spirv/src/bin/rdna2spirv2.rs, RDNA2SPIRV2 or its release
     build) translates the listing instead, and translate() returns its module as spirv-dis text. A listing without
@@ -16677,6 +16709,8 @@ def rust_translate(path):
                 os.makedirs(os.path.dirname(os.path.join(tmp, side)), exist_ok=True)
                 shutil.copyfile(os.path.join(root, side), os.path.join(tmp, side))
         encodings = re.findall(r"; encoding: \[([^\]]*)\]", text)
+        if encodings and not all(set(e.replace("0x", "").replace(",", "").strip()) <= {"0"} for e in encodings):
+            text = _text_over_encodings(mc_command, text, encodings)
         if not encodings or all(set(e.replace("0x", "").replace(",", "").strip()) <= {"0"} for e in encodings):
             # no encodings, or the placeholder zeros of synthetic tests: assembled from the text
             text = re.sub(r"\s*; encoding: \[[^\]]*\]", "", text)

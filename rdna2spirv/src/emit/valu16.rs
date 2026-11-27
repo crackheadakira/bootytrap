@@ -674,6 +674,12 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let ns = if name == "v_pk_fma_f16" { 3 } else { 2 };
             let v2 = l.m.vector(l.t.float, 2);
             let mut lanes = [[0; 3]; 2];
+            // v_pk_fmac_f16 is VOP2 only: no op_sel_hi field, the high halves always pair up
+            let opsel_hi = if name == "v_pk_fmac_f16" {
+                0b111
+            } else {
+                v.opsel_hi
+            };
             for k in 0..ns {
                 let o = *v.src.get(k).ok_or(())?;
                 let word = match o {
@@ -681,7 +687,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                     o => l.word(&o, 0)?,
                 };
                 let pair = l.ext(v2, Glsl::UnpackHalf2x16, &[word]);
-                for (half, (sel, neg)) in [(v.opsel, v.neg), (v.opsel_hi, v.neg_hi)]
+                for (half, (sel, neg)) in [(v.opsel, v.neg), (opsel_hi, v.neg_hi)]
                     .into_iter()
                     .enumerate()
                 {
@@ -762,7 +768,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let bits = if half {
                 l.half_src(w, 0, true)?
             } else {
-                l.src_u(v, 0)?
+                l.src_bits(v, 0)?
             };
             let mask = l.src_u(v, 1)?;
             let class = l.float_class(bits, half);

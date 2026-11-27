@@ -601,7 +601,8 @@ fn sop32(
             );
             let add = name.starts_with("s_add");
             let mut r = l.op(if add { Op::IAdd } else { Op::ISub }, wide, &[a64, b64]);
-            if name.ends_with("c_u32") || name.ends_with("b_u32") {
+            // the carry/borrow-in forms only (s_sub_u32 also ends in "b_u32")
+            if matches!(name, "s_addc_u32" | "s_subb_u32") {
                 let c = l.scc();
                 let c = bool_sel(l, c);
                 let c64 = l.op(Op::UConvert, wide, &[c]);
