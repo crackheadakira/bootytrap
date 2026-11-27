@@ -39,14 +39,49 @@ pub fn translate_built(
     program: &victory_shader::ir::Program,
     s: &victory_shader::structure::Structured,
 ) -> Result<Vec<u32>, String> {
-    let g = crate::structurize::structurize(program.blocks.len(), s)?;
-    if crate::structurize::violations(&g).is_empty() {
-        return compute::compute_module(src, program, s, Some(&g), None);
+    // RDNA2SPIRV_CONSOLE=1: console mode for every program, to check it on the GPU tests
+    if std::env::var_os("RDNA2SPIRV_CONSOLE").is_some() {
+        return console(src, program, s);
     }
-    let terms = crate::structurize::lane_terms(program.blocks.len(), s)?;
+    let lane = (|| {
+        let g = crate::structurize::structurize(program.blocks.len(), s)?;
+        if crate::structurize::violations(&g).is_empty() {
+            return compute::compute_module(src, program, s, Some(&g), None, false);
+        }
+        let terms = crate::structurize::lane_terms(program.blocks.len(), s)?;
+        let succ: Vec<Vec<usize>> = terms.iter().map(|x| x.succ()).collect();
+        let items = crate::cfg_structure::structure(&succ).ok_or("irreducible")?;
+        compute::compute_module(src, program, s, None, Some((&terms, &items)), false)
+    })();
+    match lane {
+        // A whole-wave section the per-lane form can't express: the console wave's own control flow
+        Err(e) if e.contains("wave-section:") => {
+            console(src, program, s).map_err(|c| format!("{e}; console: {c}"))
+        }
+        r => r,
+    }
+}
+
+fn console(
+    src: &crate::front::Source,
+    program: &victory_shader::ir::Program,
+    s: &victory_shader::structure::Structured,
+) -> Result<Vec<u32>, String> {
+    use victory_shader::ir::Exit;
+    let terms: Vec<Term> = program
+        .blocks
+        .iter()
+        .map(|b| match b.exit {
+            Exit::Jump(t) => Ok(Term::Jump(t)),
+            Exit::Branch { taken, not_taken } if taken == not_taken => Ok(Term::Jump(taken)),
+            Exit::Branch { taken, not_taken } => Ok(Term::Branch(taken, not_taken)),
+            Exit::End => Ok(Term::Return),
+            Exit::Indirect => Err("indirect branch (s_setpc)".to_string()),
+        })
+        .collect::<Result<_, _>>()?;
     let succ: Vec<Vec<usize>> = terms.iter().map(|x| x.succ()).collect();
     let items = crate::cfg_structure::structure(&succ).ok_or("irreducible")?;
-    compute::compute_module(src, program, s, None, Some((&terms, &items)))
+    compute::compute_module(src, program, s, None, Some((&terms, &items)), true)
 }
 
 // M1: the structured graph alone, every condition and selector undefined, for spirv-val to judge the structure

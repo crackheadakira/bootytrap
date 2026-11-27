@@ -1235,7 +1235,9 @@ impl Lower<'_> {
     pub(super) fn src_f64(&mut self, v: &Valu, k: usize) -> R<Id> {
         let o = *v.src.get(k).ok_or(())?;
         let (lo, hi) = match o {
-            Operand::Vector { dwords: 2, .. } | Operand::Scalar { dwords: 2, .. } => (self.word(&o, 0)?, self.word(&o, 1)?),
+            Operand::Vector { dwords: 2, .. } | Operand::Scalar { dwords: 2, .. } => {
+                (self.word(&o, 0)?, self.word(&o, 1)?)
+            }
             Operand::Literal(x) => (self.u(0), self.u(x)),
             Operand::Const(c @ 240..=248) => {
                 let d: f64 = match c {
@@ -1410,7 +1412,9 @@ fn base_name(name: &str) -> &str {
 // and writes); movrelsd_2 and swaprel take the source offset from M0[9:0] and the destination's from M0[25:16]. An
 // index past the file reads v0 and drops the write (tools/rdna2spirv.py relative_vgpr_ptr)
 fn movrel(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -> R {
-    let (Some(Operand::Vector { reg: d, .. }), Some(&Operand::Vector { reg: s, .. })) = (v.dst, v.src.first()) else {
+    let (Some(Operand::Vector { reg: d, .. }), Some(&Operand::Vector { reg: s, .. })) =
+        (v.dst, v.src.first())
+    else {
         return Err(());
     };
     let m0 = l.get(Reg::S(victory_shader::ir::M0));
@@ -2166,9 +2170,15 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             };
             let wide = l.t.ulong;
             let (x64, y64) = if signed {
-                (l.op(Op::SConvert, wide, &[x]), l.op(Op::SConvert, wide, &[y]))
+                (
+                    l.op(Op::SConvert, wide, &[x]),
+                    l.op(Op::SConvert, wide, &[y]),
+                )
             } else {
-                (l.op(Op::UConvert, wide, &[x]), l.op(Op::UConvert, wide, &[y]))
+                (
+                    l.op(Op::UConvert, wide, &[x]),
+                    l.op(Op::UConvert, wide, &[y]),
+                )
             };
             let p = l.op(Op::IMul, wide, &[x64, y64]);
             let c = join64(l, c_lo, c_hi);

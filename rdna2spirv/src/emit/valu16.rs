@@ -343,7 +343,11 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                 name,
                 "v_rcp_f16" | "v_rsq_f16" | "v_sqrt_f16" | "v_exp_f16" | "v_log_f16"
             );
-            let mut h = if mode { l.f16_res(r) } else { l.f16_bits(r, false) };
+            let mut h = if mode {
+                l.f16_res(r)
+            } else {
+                l.f16_bits(r, false)
+            };
             if fract {
                 let (k1, kb) = (l.u(0x3C00), l.u(0x3BFF));
                 let one = l.bop(Op::IEqual, &[h, k1]);
