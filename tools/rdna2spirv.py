@@ -16618,6 +16618,7 @@ def _assemble_promoting(mc_command, text, mattr):
                            + mattr, input="\n".join(lines) + "\n", capture_output=True, text=True)
         if r.returncode == 0 and "error:" not in r.stderr:
             out = [ln for ln in r.stdout.splitlines(keepends=True) if not ln.lstrip().startswith(".")]
+            out = _resolve_branch_fixups(out)
             return _patch_opsel(lines, out, opsel) if opsel else "".join(out)
         if mcpu == "gfx1013" and "not supported on this GPU" in r.stderr:
             mcpu = "gfx1030"        # the v_dot ops, which gfx1013 lacks and the measured gfx1036 has
@@ -16662,6 +16663,61 @@ def _assemble_promoting(mc_command, text, mattr):
                 err[at] + (" | " + err[at + 1].strip() if at + 1 < len(err) else ""))
             return None
     return None
+
+
+def _branches_to_labels(text):
+    """`text` with each numeric branch offset turned into a label at its target, by the layout the placeholder
+    encodings give: llvm-mc may encode an instruction in another size (a VOPC with an SGPR in VOP3), and the label
+    keeps the branch on the instruction the test meant."""
+    lines = text.splitlines()
+    at, pcs = 0, {}
+    for k, ln in enumerate(lines):
+        m = re.search(r"; encoding: \[([^\]]*)\]", ln)
+        if m and ln.split(";", 1)[0].strip():
+            pcs[k] = at
+            at += len(m.group(1).split(","))
+    by_pc = {pc: k for k, pc in pcs.items()}
+    labels = {}
+    for k, pc in pcs.items():
+        m = re.match(r"^(\s*)(s_branch|s_cbranch_\w+)\s+(-?\d+)\s*(;.*)?$", lines[k])
+        if not m:
+            continue
+        size = len(re.search(r"\[([^\]]*)\]", lines[k]).group(1).split(","))
+        target = pc + size + 4 * int(m.group(3))
+        if target not in by_pc:
+            continue
+        name = labels.setdefault(by_pc[target], f"_b{target}")
+        lines[k] = f"{m.group(1)}{m.group(2)} {name} ; encoding: [{','.join(['0x00'] * size)}]"
+    for k in sorted(labels, reverse=True):
+        lines.insert(k, labels[k] + ":")
+    return "\n".join(lines) + "\n"
+
+
+def _resolve_branch_fixups(out):
+    """llvm-mc's listing with each branch to a label resolved: -show-encoding leaves the SOPP offset as fixup bytes
+    (`A`), here the dword offset from the next instruction to the label."""
+    labels, at, pcs = {}, 0, []
+    for k, ln in enumerate(out):
+        t = ln.split(";", 1)[0].strip()
+        m = re.search(r"encoding: \[([^\]]*)\]", ln)
+        if t.endswith(":") and not m:
+            labels[t[:-1]] = at
+        if m and t:
+            pcs.append((k, at))
+            at += len(m.group(1).split(","))
+    for k, pc in pcs:
+        ln = out[k]
+        m = re.search(r"encoding: \[([^\]]*)\]", ln)
+        if "A" not in m.group(1):
+            continue
+        target = ln.split(";", 1)[0].split()[-1]
+        if target not in labels:
+            continue
+        rel = ((labels[target] - (pc + 4)) // 4) & 0xFFFF
+        b = m.group(1).split(",")
+        b[0], b[1] = f"0x{rel & 0xFF:02x}", f"0x{rel >> 8:02x}"
+        out[k] = ln[:m.start(1)] + ",".join(b) + ln[m.end(1):]
+    return out
 
 
 def _patch_opsel(lines, out, opsel):
@@ -16753,6 +16809,8 @@ def rust_translate(path):
             text = _text_over_encodings(mc_command, text, encodings)
         if not encodings or all(set(e.replace("0x", "").replace(",", "").strip()) <= {"0"} for e in encodings):
             # no encodings, or the placeholder zeros of synthetic tests: assembled from the text
+            if encodings:
+                text = _branches_to_labels(text)
             text = re.sub(r"\s*; encoding: \[[^\]]*\]", "", text)
             if not re.search(r"^\s*s_endpgm\b", text, re.M):
                 text += "\n\ts_endpgm\n"       # the listing's end is the program's end, as parse_file reads it
