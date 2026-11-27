@@ -1374,7 +1374,7 @@ impl Lower<'_> {
             _ => return Err(()),
         };
         self.need(crate::spirv::enums::Capability::Float64);
-        let f64t = self.m.float(64);
+        let f64t = self.f64_type();
         let v2 = self.m.vector(self.t.uint, 2);
         let pair = self.op(Op::CompositeConstruct, v2, &[lo, hi]);
         let mut d = self.op(Op::Bitcast, f64t, &[pair]);
@@ -1391,7 +1391,7 @@ impl Lower<'_> {
     // omod, measured on gfx1036)
     // Output modifiers in VOP3 order: the multiply, then the clamp
     pub(super) fn write_f64(&mut self, w: &V, mut d: Id) -> R {
-        let f64t = self.m.float(64);
+        let f64t = self.f64_type();
         if w.v.omod != 0 {
             let k = self.constant_f64([1.0, 2.0, 4.0, 0.5][usize::from(w.v.omod & 3)]);
             d = self.op(Op::FMul, f64t, &[d, k]);
@@ -1416,7 +1416,7 @@ impl Lower<'_> {
     // the mode is toward zero and r rounded away from zero (the FastTwoSum error, |a| >= |b| so it stays finite, has
     // r's opposite sign) or overflowed from finite operands (inf becomes DBL_MAX)
     pub(super) fn f64_add_mode(&mut self, x: Id, y: Id, r: Id) -> Id {
-        let f64t = self.m.float(64);
+        let f64t = self.f64_type();
         let wide = self.t.ulong;
         let bits = |l: &mut Self, d: Id| l.op(Op::Bitcast, wide, &[d]);
         let (xb, yb) = (bits(self, x), bits(self, y));
@@ -1457,7 +1457,7 @@ impl Lower<'_> {
     }
 
     pub(super) fn constant_f64(&mut self, x: f64) -> Id {
-        let f64t = self.m.float(64);
+        let f64t = self.f64_type();
         self.m.constant64(f64t, x.to_bits())
     }
 
@@ -1876,7 +1876,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             l.write_v(&w, 0, r)
         }
         "v_add_f64" | "v_rcp_f64" | "v_rsq_f64" | "v_sqrt_f64" => {
-            let f64t = l.m.float(64);
+            let f64t = l.f64_type();
             let x = l.src_f64(v, 0)?;
             let r = match name {
                 "v_add_f64" => {

@@ -625,6 +625,12 @@ impl Lower<'_> {
         }
     }
 
+    /// The double type, with the Float64 capability it needs
+    pub fn f64_type(&mut self) -> Id {
+        self.need(Capability::Float64);
+        self.m.float(64)
+    }
+
     pub fn u(&mut self, k: u32) -> Id {
         self.m.constant(self.t.uint, k)
     }
