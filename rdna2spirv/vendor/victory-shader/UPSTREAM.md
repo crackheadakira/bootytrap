@@ -17,3 +17,7 @@ Kept as close to upstream as we can, so later upstream revisions can be merged i
 - `src/emit/wave.rs`: `Section` also carries the simulated per-lane and scalar symbols (`lanes`, `uniform`), and
   `simulate` returns those maps (`shapes` is called on them in `sections`), for values whose lanes no single shape
   covers.
+- `src/structure.rs` (2026-11-27, speed, results unchanged): the `ite` memo is a direct-mapped computed table of
+  `MAX_MEMO` slots (a collision overwrites; the map cleared itself when full and recomputed), and `implies` walks the
+  two BDDs for a lane with `a` and not `b` instead of building `a & !b`. The 2,705 FSPX modules are byte-identical;
+  rdna2spirv's FSPX census 110.5 s -> 70.6 s.
