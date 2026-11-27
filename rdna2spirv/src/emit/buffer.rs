@@ -494,7 +494,19 @@ fn load_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R
     for (k, w) in words.iter_mut().enumerate() {
         *w = l.get(Reg::S(SCRATCH + k as u8));
     }
-    let r = l.fmt_load(fmt, a.words[3], bsh, ok, n, &words);
+    // MTBUF takes the identity selectors with its format (X000 .. XYZW); the V#'s DST_SEL is for MUBUF only
+    let sel = match (name.starts_with("tbuffer"), format) {
+        (true, Some(f)) => {
+            let channels = super::format_tables::FORMATS
+                .iter()
+                .find(|e| e.0 == u32::from(f))
+                .map_or(0, |e| e.3.len() as u32);
+            let k = (0..channels).fold(0, |acc, c| acc | (4 + c) << (3 * c));
+            l.u(k)
+        }
+        _ => a.words[3],
+    };
+    let r = l.fmt_load(fmt, sel, bsh, ok, n, &words);
     for c in 0..n {
         let x = l.m.value(Op::CompositeExtract, l.t.uint, &[r, c]);
         l.put_v(reg + c as u8, guard, x);

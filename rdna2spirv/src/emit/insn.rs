@@ -1927,13 +1927,17 @@ pub(super) fn int_compare(l: &mut Lower, rel: &str, signed: bool, a: Id, b: Id) 
 }
 
 impl Lower<'_> {
+    // The lowest lane set in a lane mask; lane 0 for none, as v_readfirstlane reads with EXEC = 0
     pub(super) fn lowest_lane(&mut self, lo: Id, hi: Id) -> Id {
         let l0 = self.ext(self.t.uint, Glsl::FindILsb, &[lo]);
         let h0 = self.ext(self.t.uint, Glsl::FindILsb, &[hi]);
         let k32 = self.u(32);
         let h32 = self.uop(Op::IAdd, &[h0, k32]);
         let has_lo = self.ne0(lo);
-        self.select_u(has_lo, l0, h32)
+        let has_hi = self.ne0(hi);
+        let zero = self.u(0);
+        let from_hi = self.select_u(has_hi, h32, zero);
+        self.select_u(has_lo, l0, from_hi)
     }
 
     /// Another lane's `x` and whether that lane gives it: on in EXEC (the guard), or with FI running here at all; a
