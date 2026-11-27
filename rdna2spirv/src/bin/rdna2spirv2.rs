@@ -59,15 +59,27 @@ fn group(e: &str) -> String {
     e.split(" at ").next().unwrap_or(&e).to_owned()
 }
 
-fn one(path: &str, cf: Option<&PathBuf>, out: Option<&PathBuf>, t: &Mutex<Tally>) {
+fn one(
+    path: &str,
+    stage: Option<&str>,
+    cf: Option<&PathBuf>,
+    out: Option<&PathBuf>,
+    t: &Mutex<Tally>,
+) {
     let name = std::path::Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(path)
         .to_owned();
     let tally = t;
+    let src = front::load(path);
+    if let (Some(want), Ok(src)) = (stage, &src) {
+        if src.stage != want {
+            return;
+        }
+    }
     t.lock().unwrap().listings += 1;
-    let src = match front::load(path) {
+    let src = match src {
         Ok(s) => s,
         Err(e) => return t.lock().unwrap().refuse(format!("input: {}", e.0), &name),
     };
@@ -228,12 +240,17 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let Some(dir) = args.next() else {
         eprintln!(
-            "usage: rdna2spirv2 <folder of .s listings> [--why] [--cf <out dir>] [--emit <out dir>]"
+            "usage: rdna2spirv2 <folder of .s listings> [--why] [--stage cs|ps|vs|ms|gs] [--cf <out dir>] [--emit <out dir>]"
         );
         std::process::exit(2);
     };
     let rest: Vec<String> = args.collect();
     let why = rest.iter().any(|a| a == "--why");
+    let stage = rest
+        .iter()
+        .position(|a| a == "--stage")
+        .and_then(|i| rest.get(i + 1))
+        .cloned();
     let cf = rest
         .iter()
         .position(|a| a == "--cf")
@@ -258,7 +275,7 @@ fn main() {
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
             s.spawn(|| {
                 while let Some(p) = listings.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    one(p, cf.as_ref(), out.as_ref(), &t);
+                    one(p, stage.as_deref(), cf.as_ref(), out.as_ref(), &t);
                 }
             });
         }
