@@ -196,6 +196,8 @@ impl Lower<'_> {
 
     fn write_dst(&mut self, dst: Option<Operand>, d: u8, x: Id) -> R {
         match dst {
+            // a null destination's later dwords are not s126 (EXEC) and on: nothing is written
+            Some(Operand::Scalar { code: NULL, .. }) => Ok(()),
             Some(Operand::Scalar { code, .. }) => self.write_s(code + d, x),
             _ => Err(()),
         }
@@ -923,7 +925,9 @@ fn sop32(
                 let Some(Operand::Scalar { code, .. }) = dst else {
                     return Err(());
                 };
-                l.write_s(code + k as u8, r)?;
+                if code != NULL {
+                    l.write_s(code + k as u8, r)?;
+                }
             }
             Ok(())
         }
@@ -1143,6 +1147,9 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
         let c = l.op(Op::ReadClockKHR, v2, &[scope]);
         let lo = l.m.value(Op::CompositeExtract, l.t.uint, &[c, 0]);
         let hi = l.m.value(Op::CompositeExtract, l.t.uint, &[c, 1]);
+        if code == NULL {
+            return Ok(());
+        }
         l.write_s(code, lo)?;
         return l.write_s(code + 1, hi);
     }
@@ -1635,6 +1642,10 @@ impl Lower<'_> {
             Some(Operand::Scalar { code, .. }) => code,
             _ => return Err(()),
         };
+        // a null destination keeps no mask; its pair's high dword would be s126, EXEC
+        if code == NULL {
+            return Ok(());
+        }
         if let Some(v) = inst.write(Reg::S(code)) {
             self.lane_defs.push((v, bit));
         }
