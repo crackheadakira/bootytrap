@@ -613,6 +613,9 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
         "image_load" | "image_load_mip" => load(l, inst, name == "image_load_mip", guard),
         "image_store" => store(l, inst, guard),
         "image_get_resinfo" => resinfo(l, inst, guard),
+        "image_bvh_intersect_ray" | "image_bvh64_intersect_ray" => {
+            super::bvh::lower(l, inst, name, guard)
+        }
         _ if name.starts_with("image_atomic_") => {
             atomic(l, inst, &name["image_atomic_".len()..], guard)
         }

@@ -193,7 +193,7 @@ impl Lower<'_> {
             .value(Op::Select, self.t.bool, &[a.modes[2], ok3, s2])
     }
 
-    fn psb_words(&mut self, va: Id) -> Id {
+    pub(super) fn psb_words(&mut self, va: Id) -> Id {
         let wide = self.t.ulong;
         let hb = self.heap_base();
         let host = self.op(Op::IAdd, wide, &[hb, va]);
@@ -202,14 +202,14 @@ impl Lower<'_> {
         self.op(Op::ConvertUToPtr, ptr, &[host])
     }
 
-    fn psb_word(&mut self, arr: Id, index: Id) -> Id {
+    pub(super) fn psb_word(&mut self, arr: Id, index: Id) -> Id {
         let ptr = self
             .m
             .pointer(StorageClass::PhysicalStorageBuffer, self.t.uint);
         self.op(Op::AccessChain, ptr, &[arr, index])
     }
 
-    fn load_word(&mut self, p: Id) -> Id {
+    pub(super) fn load_word(&mut self, p: Id) -> Id {
         let id = self.m.id();
         self.m.emit(
             Op::Load,
