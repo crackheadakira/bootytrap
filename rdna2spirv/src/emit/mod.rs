@@ -40,9 +40,12 @@ pub fn translate_built(
     program: &victory_shader::ir::Program,
     s: &victory_shader::structure::Structured,
 ) -> Result<Vec<u32>, String> {
-    // RDNA2SPIRV_CONSOLE=1: console mode for every program, to check it on the GPU tests
-    if std::env::var_os("RDNA2SPIRV_CONSOLE").is_some() {
-        return console(src, program, s, &vec![true; program.blocks.len()]);
+    // RDNA2SPIRV_CONSOLE=1: console mode for every program; =region: around every section, whether every lane
+    // reaches it or not; both to check the modes on the GPU tests
+    match std::env::var("RDNA2SPIRV_CONSOLE").as_deref() {
+        Ok("region") => return console(src, program, s, &console_regions(program, s, true)),
+        Ok(_) => return console(src, program, s, &vec![true; program.blocks.len()]),
+        Err(_) => {}
     }
     let lane = (|| {
         let g = crate::structurize::structurize(program.blocks.len(), s)?;
@@ -57,7 +60,7 @@ pub fn translate_built(
     match lane {
         // A whole-wave section the per-lane form can't express: the console wave's own control flow around it
         Err(e) if e.contains("wave-section:") => {
-            let regions = console_regions(program, s);
+            let regions = console_regions(program, s, false);
             if std::env::var_os("RDNA2SPIRV_DEBUG_REGION").is_some() {
                 let k = regions.iter().filter(|&&r| r).count();
                 eprintln!(
@@ -85,6 +88,7 @@ pub fn translate_built(
 fn console_regions(
     program: &victory_shader::ir::Program,
     s: &victory_shader::structure::Structured,
+    every: bool,
 ) -> Vec<bool> {
     let n = program.blocks.len();
     let succ: Vec<Vec<usize>> = program.blocks.iter().map(|b| b.exit.successors()).collect();
@@ -104,7 +108,7 @@ fn console_regions(
     let whole = compute::whole_wave(program, s);
     let mut mask = vec![false; n];
     for b in 0..n {
-        if whole[b] || victory_shader::emit::wave::sections(program, b).is_empty() {
+        if (whole[b] && !every) || victory_shader::emit::wave::sections(program, b).is_empty() {
             continue;
         }
         let mut d = b;
