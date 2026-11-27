@@ -161,7 +161,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         let d = reg_of(data)?;
         let n = if wide { 2 } else { 1 };
         let vals: Vec<Id> = (0..n).map(|k| l.get(Reg::V(d + k))).collect();
-        let cmp = if kind == "cmpswap" {
+        let cmp = if kind == "cmpswap" || kind == "fcmpswap" {
             Some(l.get(Reg::V(d + 1)))
         } else {
             None

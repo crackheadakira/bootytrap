@@ -113,6 +113,71 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                 l.write_lo16(inst, w, r)
             })()
         }
+        // tools/rdna2spirv.py: each half from op_sel / op_sel_hi, computed alone and wrapped to 16 bits; clamp
+        // saturates add, sub and mad (a no-op on mul_lo, max, min, measured on gfx1036); constants are dwords
+        "v_pk_add_u16" | "v_pk_add_i16" | "v_pk_sub_u16" | "v_pk_sub_i16" | "v_pk_mul_lo_u16"
+        | "v_pk_mad_u16" | "v_pk_mad_i16" | "v_pk_max_u16" | "v_pk_max_i16" | "v_pk_min_u16"
+        | "v_pk_min_i16" => (|| {
+            if v.neg != 0 || v.neg_hi != 0 {
+                return Err(());
+            }
+            let ns = if name.contains("_mad_") { 3 } else { 2 };
+            let kind = name["v_pk_".len()..].rsplit_once('_').map_or("", |x| x.0);
+            let signed = name.ends_with("i16");
+            let clamp = v.clamp && matches!(kind, "add" | "sub" | "mad");
+            let srcs: Vec<Id> = (0..ns).map(|k| l.src_u(v, k)).collect::<R<_>>()?;
+            let mut halves = [0; 2];
+            for (h, sel) in [v.opsel, v.opsel_hi].into_iter().enumerate() {
+                let mut x = Vec::new();
+                for (k, &src) in srcs.iter().enumerate() {
+                    let (z, k16) = (l.u(0), l.u(16));
+                    x.push(match (sel >> k & 1 != 0, signed) {
+                        (true, true) => l.uop(Op::ShiftRightArithmetic, &[src, k16]),
+                        (true, false) => l.uop(Op::ShiftRightLogical, &[src, k16]),
+                        (false, true) => l.uop(Op::BitFieldSExtract, &[src, z, k16]),
+                        (false, false) => l.uop(Op::BitFieldUExtract, &[src, z, k16]),
+                    });
+                }
+                let mut r = match kind {
+                    "add" => l.uop(Op::IAdd, &[x[0], x[1]]),
+                    "sub" => l.uop(Op::ISub, &[x[0], x[1]]),
+                    "mul_lo" => {
+                        // ((x << 16) * y) >> 16, not (x * y) & 0xffff: an AMD driver dropped that mask
+                        let k16 = l.u(16);
+                        let xs = l.uop(Op::ShiftLeftLogical, &[x[0], k16]);
+                        let p = l.uop(Op::IMul, &[xs, x[1]]);
+                        l.uop(Op::ShiftRightLogical, &[p, k16])
+                    }
+                    "mad" => {
+                        let p = l.uop(Op::IMul, &[x[0], x[1]]);
+                        l.uop(Op::IAdd, &[p, x[2]])
+                    }
+                    "max" if signed => l.ext(l.t.uint, Glsl::SMax, &[x[0], x[1]]),
+                    "max" => l.ext(l.t.uint, Glsl::UMax, &[x[0], x[1]]),
+                    _ if signed => l.ext(l.t.uint, Glsl::SMin, &[x[0], x[1]]),
+                    _ => l.ext(l.t.uint, Glsl::UMin, &[x[0], x[1]]),
+                };
+                if clamp {
+                    r = if signed {
+                        let (lo, hi) = (l.u(0xFFFF_8000), l.u(0x7FFF));
+                        l.ext(l.t.uint, Glsl::SClamp, &[r, lo, hi])
+                    } else if kind == "sub" {
+                        let lt = l.bop(Op::ULessThan, &[x[0], x[1]]);
+                        let z = l.u(0);
+                        l.select_u(lt, z, r)
+                    } else {
+                        let m = l.u(0xFFFF);
+                        l.ext(l.t.uint, Glsl::UMin, &[r, m])
+                    };
+                }
+                let m = l.u(0xFFFF);
+                halves[h] = l.uop(Op::BitwiseAnd, &[r, m]);
+            }
+            let k16 = l.u(16);
+            let hi = l.uop(Op::ShiftLeftLogical, &[halves[1], k16]);
+            let r = l.uop(Op::BitwiseOr, &[halves[0], hi]);
+            l.write_v(w, 0, r)
+        })(),
         "v_pk_lshlrev_b16" | "v_pk_lshrrev_b16" | "v_pk_ashrrev_i16" => (|| {
             if v.clamp || v.neg != 0 || v.neg_hi != 0 {
                 return Err(());

@@ -1252,11 +1252,11 @@ fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
     })?;
     let kind = match kind {
         "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor" | "swap"
-        | "cmpswap" | "inc" | "dec" | "fmin" | "fmax" => kind,
+        | "cmpswap" | "fcmpswap" | "inc" | "dec" | "fmin" | "fmax" => kind,
         _ => return Err(()),
     };
     let one_dword =
-        img.dmask.count_ones() == 1 || (kind == "cmpswap" && img.dmask.count_ones() == 2);
+        img.dmask.count_ones() == 1 || (kind.ends_with("cmpswap") && img.dmask.count_ones() == 2);
     if img.d16 || !matches!(img.view, View::D2 | View::D3) || !one_dword {
         return Err(());
     }
@@ -1275,7 +1275,7 @@ fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
         .collect();
     let iv = l.vec_of(sint, &coords);
     let val = l.get(Reg::V(img.data));
-    let cmp = if kind == "cmpswap" {
+    let cmp = if kind.ends_with("cmpswap") {
         Some(l.get(Reg::V(img.data + 1)))
     } else {
         None

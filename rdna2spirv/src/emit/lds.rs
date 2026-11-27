@@ -275,6 +275,71 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             l.put_vgpr(d, guard, r);
             Ok(())
         }
+        "ds_nop" => Ok(()),
+        // two exchanges at offset0 and offset1 (in elements, st64: 64 elements), the old values into vdst, vdst+n
+        "ds_wrxchg2_rtn_b32" | "ds_wrxchg2st64_rtn_b32" | "ds_wrxchg2_rtn_b64" | "ds_wrxchg2st64_rtn_b64" => {
+            let d = dst_reg.ok_or(())?;
+            let words: u32 = if name.ends_with("b64") { 2 } else { 1 };
+            let scale = 4 * words * if name.contains("st64") { 64 } else { 1 };
+            let offs = [u32::from(offset0) * scale, u32::from(offset1) * scale];
+            let mut vals = Vec::new();
+            for k in 0..2 {
+                let r = data_reg(k)?;
+                vals.push((0..words).map(|w| l.get(Reg::V(r + w as u8))).collect::<Vec<_>>());
+            }
+            let merge = l.begin_if(go);
+            for (k, &o) in offs.iter().enumerate() {
+                for w in 0..words {
+                    let p = l.lds_word(address, o + 4 * w)?;
+                    let old = l.atomic_scoped(p, "swap", vals[k][w as usize], None, WORKGROUP)?;
+                    l.set(Reg::V(d + (k as u32 * words + w) as u8), old);
+                }
+            }
+            l.end_if(merge);
+            Ok(())
+        }
+        // forward permute: each lane on in EXEC sends DATA to lane ((ADDR + offset) / 4) mod 32 of its own half; a lane
+        // nobody sends to gets 0, the highest sender wins; scanned per destination as Vulkan has no scatter
+        "ds_permute_b32" => {
+            let d = dst_reg.ok_or(())?;
+            let data = l.get(Reg::V(data_reg(0)?));
+            let ko = l.u(off16);
+            let a = l.uop(Op::IAdd, &[address, ko]);
+            let (k2, k31) = (l.u(2), l.u(31));
+            let t = l.uop(Op::ShiftRightLogical, &[a, k2]);
+            let t = l.uop(Op::BitwiseAnd, &[t, k31]);
+            let one = l.u(1);
+            let t1 = l.uop(Op::IAdd, &[t, one]);
+            let on = l.guard_id(guard);
+            let z = l.u(0);
+            let t1 = l.select_u(on, t1, z);
+            let (lo, hi) = l.ballot(on);
+            let lane = l.lane_index();
+            let me = l.uop(Op::BitwiseAnd, &[lane, k31]);
+            let me1 = l.uop(Op::IAdd, &[me, one]);
+            let half = if l.wave64 {
+                let k32 = l.u(32);
+                l.uop(Op::BitwiseAnd, &[lane, k32])
+            } else {
+                z
+            };
+            l.need(crate::spirv::enums::Capability::GroupNonUniformShuffle);
+            let scope = l.u(crate::spirv::enums::Scope::Subgroup.word());
+            let mut r = z;
+            for s in 0..32u32 {
+                let ks = l.u(s);
+                let src = l.uop(Op::BitwiseOr, &[half, ks]);
+                let present = l.lane_bit_at(lo, hi, src);
+                let safe = l.select_u(present, src, lane);
+                let ts = l.op(Op::GroupNonUniformShuffle, l.t.uint, &[scope, t1, safe]);
+                let vs = l.op(Op::GroupNonUniformShuffle, l.t.uint, &[scope, data, safe]);
+                let to_me = l.bop(Op::IEqual, &[ts, me1]);
+                let hit = l.bop(Op::LogicalAnd, &[present, to_me]);
+                r = l.select_u(hit, vs, r);
+            }
+            l.put_vgpr(d, guard, r);
+            Ok(())
+        }
         "ds_bpermute_b32" => {
             let d = dst_reg.ok_or(())?;
             let data = l.get(Reg::V(data_reg(0)?));
@@ -401,6 +466,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
                 "ds_xor_b32" => "xor",
                 "ds_wrxchg_b32" | "ds_wrxchg_rtn_b32" => "swap",
                 "ds_cmpst_b32" => "cmpswap",
+                "ds_cmpst_f32" => "fcmpswap",
                 "ds_add_f32" => "fadd",
                 "ds_min_f32" => "fmin",
                 "ds_max_f32" => "fmax",
@@ -409,7 +475,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             let d0 = data_reg(0)?;
             let v0 = l.get(Reg::V(d0));
             // ds_cmpst: DATA is the compare value, DATA2 the new one
-            let (val, cmp) = if kind == "cmpswap" {
+            let (val, cmp) = if kind == "cmpswap" || kind == "fcmpswap" {
                 let d1 = data_reg(1)?;
                 (l.get(Reg::V(d1)), Some(v0))
             } else {
