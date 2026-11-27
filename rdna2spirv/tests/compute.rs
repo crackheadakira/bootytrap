@@ -107,3 +107,40 @@ fn d16_typed_loads_narrow_and_saturate() {
         assert_eq!(l, [Some(0x3800_3bfd), Some(0x0005_ffff)]);
     }
 }
+
+#[test]
+fn movrels_movreld_through_m0() {
+    let m = translate("movrel", 2, false, 4);
+    let mem = run(&m, 2, 32, &out_push(), HashMap::new());
+    // M0 = 2 (lane 0 is the first lane): v5 = v[1 + 2] = 12, then v[1 + 2] = 99
+    for l in lanes(&mem, 2, 2) {
+        assert_eq!(l, [Some(12), Some(99)]);
+    }
+}
+
+#[test]
+fn f64_convert_add_sqrt() {
+    let m = translate("f64", 2, false, 4);
+    let mem = run(&m, 2, 32, &out_push(), HashMap::new());
+    // 1.5 -> f32 (and negated); 1.5 + the f64 inline 1.0 = 2.5; sqrt of the f64 inline 4.0 = 2.0
+    for l in lanes(&mem, 2, 8).iter() {
+        assert_eq!(
+            l[..6],
+            [Some(0x3fc0_0000), Some(0xbfc0_0000), Some(0), Some(0x4004_0000), Some(0), Some(0x4000_0000)]
+        );
+    }
+}
+
+#[test]
+fn f16_unary_hardware_edges() {
+    let m = translate("f16_unary", 2, false, 4);
+    let mem = run(&m, 2, 32, &out_push(), HashMap::new());
+    // rcp(+0) = +inf, rcp(-0) = -inf, sqrt(-1) = the negative quiet NaN 0xfe00; floor 1.5 = 1, trunc -1.5 = -1,
+    // rndne 1.5 = 2; fract(+inf) = 0xfe00; fract of the smallest negative denormal rounds to 1 and becomes 0x3bff
+    for l in lanes(&mem, 2, 8) {
+        assert_eq!(
+            l,
+            [0x7c00, 0xfc00, 0xfe00, 0x3c00, 0xbc00, 0x4000, 0xfe00, 0x3bff].map(Some)
+        );
+    }
+}

@@ -57,6 +57,7 @@ spirv_enum! {
         ConvertUToF = 112,
         UConvert = 113,
         SConvert = 114,
+        FConvert = 115,
         ConvertUToPtr = 120,
         Bitcast = 124,
         SNegate = 126,

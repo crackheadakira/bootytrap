@@ -230,7 +230,7 @@ impl Lower<'_> {
         self.uop(Op::IMul, &[i, q])
     }
 
-    fn guard_id(&mut self, guard: Option<Bool>) -> Id {
+    pub(super) fn guard_id(&mut self, guard: Option<Bool>) -> Id {
         match guard {
             Some(g) => self.guard_on(g),
             None => self.bk(true),
