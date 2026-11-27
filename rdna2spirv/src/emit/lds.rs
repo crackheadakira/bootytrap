@@ -138,7 +138,13 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     }
     let address = match addr {
         Some(Operand::Vector { reg, .. }) => l.get(Reg::V(reg)),
-        None if name == "ds_append" || name == "ds_consume" => l.u(0),
+        None if matches!(
+            name,
+            "ds_append" | "ds_consume" | "ds_read_addtid_b32" | "ds_write_addtid_b32"
+        ) =>
+        {
+            l.u(0)
+        }
         _ => return Err(()),
     };
     let dst_reg = match dst {
@@ -457,6 +463,73 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
                 l.atomic_scoped(p1, "and", kff, None, WORKGROUP)?;
                 l.atomic_scoped(p1, "or", hi, None, WORKGROUP)?;
                 l.end_if(inner);
+            }
+            l.end_if(merge);
+            Ok(())
+        }
+        // LDS_BASE + offset + M0[15:0] + 4 * the lane in the wave (RDNA2 ISA)
+        "ds_read_addtid_b32" | "ds_write_addtid_b32" => {
+            let m0 = l.get(Reg::S(124));
+            let km = l.u(0xFFFF);
+            let base = l.uop(Op::BitwiseAnd, &[m0, km]);
+            let lane = l.lane_index();
+            let k2 = l.u(2);
+            let lb = l.uop(Op::ShiftLeftLogical, &[lane, k2]);
+            let a = l.uop(Op::IAdd, &[base, lb]);
+            if name == "ds_read_addtid_b32" {
+                let d = dst_reg.ok_or(())?;
+                let p = l.lds_word(a, off16)?;
+                let x = l.op(Op::Load, l.t.uint, &[p]);
+                l.put_vgpr(d, guard, x);
+            } else {
+                let d = data_reg(0)?;
+                let x = l.get(Reg::V(d));
+                let merge = l.begin_if(go);
+                let p = l.lds_word(a, off16)?;
+                l.m.emit(Op::Store, &[p, x]);
+                l.end_if(merge);
+            }
+            Ok(())
+        }
+        // M = M op D on a 64-bit element, one 32-bit atomic per dword: a bitwise op leaves exactly the memory a 64-bit
+        // one would; the _rtn_ form's old pair is two reads (tools/rdna2spirv.py)
+        "ds_and_b64" | "ds_or_b64" | "ds_xor_b64" | "ds_and_rtn_b64" | "ds_or_rtn_b64"
+        | "ds_xor_rtn_b64" | "ds_wrxchg_rtn_b64" => {
+            let kind = match name.split('_').nth(1) {
+                Some("and") => "and",
+                Some("or") => "or",
+                Some("xor") => "xor",
+                _ => "swap",
+            };
+            let d0 = data_reg(0)?;
+            let vals = [l.get(Reg::V(d0)), l.get(Reg::V(d0 + 1))];
+            let merge = l.begin_if(go);
+            let mut olds = Vec::new();
+            for (k, &v) in vals.iter().enumerate() {
+                let p = l.lds_word(address, off16 + 4 * k as u32)?;
+                olds.push(l.atomic_scoped(p, kind, v, None, WORKGROUP)?);
+            }
+            if name.contains("_rtn_") {
+                let d = dst_reg.ok_or(())?;
+                for (k, &o) in olds.iter().enumerate() {
+                    l.set(Reg::V(d + k as u8), o);
+                }
+            }
+            l.end_if(merge);
+            Ok(())
+        }
+        // M = (M & ~DATA) | DATA2 as an AND then an OR: exact unless another lane's op on the dword lands between
+        // them; the _rtn_ form returns the old M exactly (tools/rdna2spirv.py)
+        "ds_mskor_b32" | "ds_mskor_rtn_b32" => {
+            let (m, x) = (l.get(Reg::V(data_reg(0)?)), l.get(Reg::V(data_reg(1)?)));
+            let inv = l.uop(Op::Not, &[m]);
+            let merge = l.begin_if(go);
+            let p = l.lds_word(address, off16)?;
+            let old = l.atomic_scoped(p, "and", inv, None, WORKGROUP)?;
+            l.atomic_scoped(p, "or", x, None, WORKGROUP)?;
+            if name == "ds_mskor_rtn_b32" {
+                let d = dst_reg.ok_or(())?;
+                l.set(Reg::V(d), old);
             }
             l.end_if(merge);
             Ok(())

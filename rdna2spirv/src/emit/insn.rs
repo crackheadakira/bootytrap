@@ -1062,6 +1062,14 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     else {
         return Err(());
     };
+    // An SMEM encoding with only a destination: the wave's index in its workgroup
+    if name == "s_get_waveid_in_workgroup" {
+        let Some(Operand::Scalar { code, .. }) = data else {
+            return Err(());
+        };
+        let r = l.wave_in_group().ok_or(())?;
+        return l.write_s(code, r);
+    }
     let n: u8 = match name.rsplit_once('x') {
         Some((_, k)) if name.contains("dwordx") => k.parse().map_err(|_| ())?,
         _ if name.ends_with("_dword") => 1,
