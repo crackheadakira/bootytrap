@@ -1,4 +1,5 @@
 mod buffer;
+mod bvh;
 pub mod compute;
 mod format;
 mod format_tables;
