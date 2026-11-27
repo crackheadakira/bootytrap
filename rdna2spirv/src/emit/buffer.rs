@@ -290,10 +290,21 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
             _ if name.starts_with("buffer_atomic_") => {
                 atomic(l, inst, &name["buffer_atomic_".len()..], guard)
             }
-            "buffer_load_ubyte" => load_sub(l, inst, 1, false, guard),
-            "buffer_load_sbyte" => load_sub(l, inst, 1, true, guard),
-            "buffer_load_ushort" => load_sub(l, inst, 2, false, guard),
-            "buffer_load_sshort" => load_sub(l, inst, 2, true, guard),
+            "buffer_load_ubyte" => load_sub(l, inst, 1, false, None, guard),
+            "buffer_load_sbyte" => load_sub(l, inst, 1, true, None, guard),
+            "buffer_load_ushort" => load_sub(l, inst, 2, false, None, guard),
+            "buffer_load_sshort" => load_sub(l, inst, 2, true, None, guard),
+            // d16: one 16-bit half of vdata, the other kept
+            "buffer_load_ubyte_d16" => load_sub(l, inst, 1, false, Some(0), guard),
+            "buffer_load_ubyte_d16_hi" => load_sub(l, inst, 1, false, Some(1), guard),
+            "buffer_load_sbyte_d16" => load_sub(l, inst, 1, true, Some(0), guard),
+            "buffer_load_sbyte_d16_hi" => load_sub(l, inst, 1, true, Some(1), guard),
+            "buffer_load_short_d16" => load_sub(l, inst, 2, false, Some(0), guard),
+            "buffer_load_short_d16_hi" => load_sub(l, inst, 2, false, Some(1), guard),
+            "buffer_store_byte" => store_sub(l, inst, 1, 0, guard),
+            "buffer_store_byte_d16_hi" => store_sub(l, inst, 1, 1, guard),
+            "buffer_store_short" => store_sub(l, inst, 2, 0, guard),
+            "buffer_store_short_d16_hi" => store_sub(l, inst, 2, 1, guard),
             _ => return None,
         }
     };
@@ -348,12 +359,28 @@ fn load_dwords(l: &mut Lower, inst: &Inst, n: u8, guard: Option<Bool>) -> R {
 
 // tools/rdna2spirv.py buffer_load_sub: the aligned dword holding the first byte, and the next one when a short
 // crosses into it
-fn load_sub(l: &mut Lower, inst: &Inst, bytes: u64, signed: bool, guard: Option<Bool>) -> R {
+fn load_sub(
+    l: &mut Lower,
+    inst: &Inst,
+    bytes: u64,
+    signed: bool,
+    half: Option<u32>,
+    guard: Option<Bool>,
+) -> R {
     let reg = data_reg(inst)?;
     let a = l.access(inst)?;
     let ok = l.in_range(&a, bytes);
     let z = l.u(0);
-    l.put_v(reg, guard, z);
+    let old = l.get(Reg::V(reg));
+    let place = |l: &mut Lower, x: Id| match half {
+        Some(h) => {
+            let (o, k16) = (l.u(16 * h), l.u(16));
+            l.uop(Op::BitFieldInsert, &[old, x, o, k16])
+        }
+        None => x,
+    };
+    let zero = place(l, z);
+    l.put_v(reg, guard, zero);
     let g = l.guard_id(guard);
     let go = l.bop(Op::LogicalAnd, &[g, ok]);
     let merge = l.begin_if(go);
@@ -392,7 +419,51 @@ fn load_sub(l: &mut Lower, inst: &Inst, bytes: u64, signed: bool, guard: Option<
         let k16 = l.u(16);
         l.uop(ext, &[raw, z, k16])
     };
+    let val = place(l, val);
     l.set(Reg::V(reg), val);
+    l.end_if(merge);
+    Ok(())
+}
+
+// buffer_store_byte / short: the low 8 / 16 bits of vdata (the _d16_hi forms the high half), in range or not at all,
+// each byte merged into its dword with atomic and / or; a short at byte 3 reaches the access's next dword
+fn store_sub(l: &mut Lower, inst: &Inst, bytes: u64, half: u32, guard: Option<Bool>) -> R {
+    let reg = data_reg(inst)?;
+    let a = l.access(inst)?;
+    let ok = l.in_range(&a, bytes);
+    let data = l.get(Reg::V(reg));
+    let g = l.guard_id(guard);
+    let go = l.bop(Op::LogicalAnd, &[g, ok]);
+    let merge = l.begin_if(go);
+    let wide = l.t.ulong;
+    let alo = l.uop(Op::UConvert, &[a.addr]);
+    let k3 = l.u(3);
+    let b3 = l.uop(Op::BitwiseAnd, &[alo, k3]);
+    let b64 = l.op(Op::UConvert, wide, &[b3]);
+    let aligned = l.op(Op::ISub, wide, &[a.addr, b64]);
+    let arr = l.psb_words(aligned);
+    for k in 0..bytes as u32 {
+        let (idx, sh) = if k == 0 {
+            (l.u(0), l.uop(Op::ShiftLeftLogical, &[b3, k3]))
+        } else {
+            let cross = l.bop(Op::IEqual, &[b3, k3]);
+            let (one, z) = (l.u(1), l.u(0));
+            let i1 = l.select_u(cross, one, z);
+            let i1 = l.dword_index(&a, i1);
+            let next = l.uop(Op::IAdd, &[b3, one]);
+            let next = l.uop(Op::ShiftLeftLogical, &[next, k3]);
+            (i1, l.select_u(cross, z, next))
+        };
+        let p = l.psb_word(arr, idx);
+        let (o, k8) = (l.u(16 * half + 8 * k), l.u(8));
+        let byte = l.uop(Op::BitFieldUExtract, &[data, o, k8]);
+        let kff = l.u(0xFF);
+        let mask = l.uop(Op::ShiftLeftLogical, &[kff, sh]);
+        let inv = l.uop(Op::Not, &[mask]);
+        let vs = l.uop(Op::ShiftLeftLogical, &[byte, sh]);
+        l.atomic_word(p, "and", inv, None)?;
+        l.atomic_word(p, "or", vs, None)?;
+    }
     l.end_if(merge);
     Ok(())
 }

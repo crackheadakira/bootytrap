@@ -194,9 +194,18 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         return Ok(());
     }
     match name {
-        "global_load_ubyte" | "global_load_sbyte" | "global_load_ushort" | "global_load_sshort" => {
+        "global_load_ubyte" | "global_load_sbyte" | "global_load_ushort" | "global_load_sshort"
+        | "global_load_ubyte_d16" | "global_load_ubyte_d16_hi" | "global_load_sbyte_d16"
+        | "global_load_sbyte_d16_hi" | "global_load_short_d16" | "global_load_short_d16_hi" => {
+            // d16: one 16-bit half of vdata, the other kept
+            let half = name.contains("_d16").then(|| u32::from(name.ends_with("_hi")));
+            let name = match name {
+                "global_load_short_d16" | "global_load_short_d16_hi" => "global_load_ushort",
+                n => n.split("_d16").next().unwrap_or(n),
+            };
             let va = l.global_va(inst)?;
             let reg = reg_of(dst)?;
+            let old = l.get(Reg::V(reg));
             let wide = l.t.ulong;
             let alo = l.uop(Op::UConvert, &[va]);
             let k3 = l.u(3);
@@ -235,6 +244,13 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
                 Op::BitFieldUExtract
             };
             let x = l.uop(ext, &[raw, z, kw]);
+            let x = match half {
+                Some(h) => {
+                    let (o, k16) = (l.u(16 * h), l.u(16));
+                    l.uop(Op::BitFieldInsert, &[old, x, o, k16])
+                }
+                None => x,
+            };
             l.set(Reg::V(reg), x);
             l.end_if(merge);
             Ok(())
