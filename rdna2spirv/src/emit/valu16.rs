@@ -36,7 +36,48 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let r = l.uop(Op::BitwiseOr, &[lo, hi]);
             l.write_v(w, 0, r)
         })(),
-        "v_cvt_f16_u16" | "v_cvt_f16_i16" | "v_cvt_u16_f16" | "v_cvt_i16_f16" => return None,
+        // the low half (op_sel / SDWA pick halves), the other half of the destination kept; int -> f16 rounds as
+        // every f16 result after omod and clamp; f16 -> int truncates, saturates to 16 bits (infinities too) and
+        // gives 0 for NaN, output modifiers refused (tools/rdna2spirv.py)
+        "v_cvt_f16_u16" | "v_cvt_f16_i16" => (|| {
+            let signed = name == "v_cvt_f16_i16";
+            let x = l.half_int(w, 0, signed)?;
+            let f = if signed {
+                l.fop(Op::ConvertSToF, &[x])
+            } else {
+                l.fop(Op::ConvertUToF, &[x])
+            };
+            let f = l.f16_omod_clamp(w, f);
+            let h = l.f16_res(f);
+            l.write_half(w, h)
+        })(),
+        "v_cvt_u16_f16" | "v_cvt_i16_f16" => (|| {
+            if v.clamp || v.omod != 0 {
+                return Err(());
+            }
+            let signed = name == "v_cvt_i16_f16";
+            let x = l.half_f(w, 0)?;
+            let nan = l.bop(Op::IsNan, &[x]);
+            let z = l.fk(0.0);
+            let x = l.op(Op::Select, l.t.float, &[nan, z, x]);
+            let t = l.ext(l.t.float, Glsl::Trunc, &[x]);
+            let (lo, hi) = if signed {
+                (l.fk(-32768.0), l.fk(32767.0))
+            } else {
+                (l.fk(0.0), l.fk(65535.0))
+            };
+            let c = l.ext(l.t.float, Glsl::FClamp, &[t, lo, hi]);
+            let u = if signed {
+                let si = l.m.int(32, true);
+                let i = l.op(Op::ConvertFToS, si, &[c]);
+                l.op(Op::Bitcast, l.t.uint, &[i])
+            } else {
+                l.op(Op::ConvertFToU, l.t.uint, &[c])
+            };
+            let km = l.u(0xFFFF);
+            let h = l.uop(Op::BitwiseAnd, &[u, km]);
+            l.write_half(w, h)
+        })(),
         // f16 sums, differences and products are exact in f32 and round once (VIctory's valu16)
         "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_max_f16" | "v_min_f16" => {
             (|| {

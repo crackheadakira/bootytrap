@@ -2480,8 +2480,22 @@ impl Lower<'_> {
 // row_mask and bank_mask turn off write nothing
 fn valu_dpp(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -> R {
     use victory_shader::gfx10::Dpp;
-    if name.starts_with("v_cmp") {
-        return Err(());
+    // A compare writes its lane's mask bit, which the DPP write mask does not gate: taken where every lane writes,
+    // full row and bank masks with bound_ctrl, or DPP8 (tools/rdna2spirv.py)
+    let compare = name.starts_with("v_cmp");
+    if compare {
+        let every = match v.dpp.ok_or(())? {
+            Dpp::Lanes { .. } => true,
+            Dpp::Row {
+                row_mask,
+                bank_mask,
+                bound_ctrl,
+                ..
+            } => row_mask == 0xF && bank_mask == 0xF && bound_ctrl,
+        };
+        if !every {
+            return Err(());
+        }
     }
     let w = V { v, guard };
     let x = l.word(v.src.first().ok_or(())?, 0)?;
@@ -2574,7 +2588,7 @@ fn valu_dpp(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool
     let gives = if bound { l.bk(true) } else { got };
     let write = l.bop(Op::LogicalAnd, &[enabled, gives]);
     l.dpp_src0 = Some(src0);
-    l.dpp_write = Some(write);
+    l.dpp_write = (!compare).then_some(write);
     let r = valu(l, inst, name, v, guard);
     l.dpp_src0 = None;
     l.dpp_write = None;
