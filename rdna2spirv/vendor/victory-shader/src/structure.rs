@@ -67,7 +67,9 @@ pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
     unique: Map<(u32, Bool, Bool), Bool>,
-    memo: Map<(Bool, Bool, Bool), Bool>,
+    /// The `ite` computed table: direct-mapped, a colliding result
+    /// overwrites the old one (no growth, no clearing).
+    memo: Vec<(Bool, Bool, Bool, Bool)>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -149,6 +151,16 @@ const MAX_MEET: usize = 1 << 16;
 /// Cap the `ite` memo table so complex shaders cannot trigger multi-tens-of-MB
 /// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
 const MAX_MEMO: usize = 1 << 18;
+/// Slots of the `ite` computed table, `MAX_MEMO` as before: 4 MiB.
+const MEMO_SLOTS: usize = MAX_MEMO;
+
+fn memo_slot(f: Bool, g: Bool, h: Bool) -> usize {
+    let mut x = Fx::default();
+    x.write_u32(f.0);
+    x.write_u32(g.0);
+    x.write_u32(h.0);
+    (x.finish() >> 40) as usize & (MEMO_SLOTS - 1)
+}
 
 impl Bools {
     fn new() -> Self {
@@ -158,7 +170,7 @@ impl Bools {
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
             unique: Map::default(),
-            memo: Map::default(),
+            memo: vec![(Bool(u32::MAX), Bool::FALSE, Bool::FALSE, Bool::FALSE); MEMO_SLOTS],
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -247,7 +259,9 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        if let Some(&r) = self.memo.get(&(f, g, h)) {
+        let slot = memo_slot(f, g, h);
+        let (mf, mg, mh, r) = self.memo[slot];
+        if (mf, mg, mh) == (f, g, h) {
             return r;
         }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
@@ -257,10 +271,7 @@ impl Bools {
         let hi = self.ite(f1, g1, h1);
         let r = self.mk(v, lo, hi);
         if !self.overflow {
-            if self.memo.len() >= MAX_MEMO {
-                self.memo.clear();
-            }
-            self.memo.insert((f, g, h), r);
+            self.memo[slot] = (f, g, h, r);
         }
         r
     }
@@ -344,9 +355,35 @@ impl Bools {
         }
     }
 
+    /// Whether every lane where `a` holds has `b`: no lane has `a` and not
+    /// `b`, found by a walk of both that builds no node.
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+        !self.and_not_sat(a, b, &mut Set::default())
+    }
+
+    /// Whether `a` and not `b` hold in some lane; `unsat` holds the pairs
+    /// already found to have none.
+    fn and_not_sat(&self, a: Bool, b: Bool, unsat: &mut Set<(Bool, Bool)>) -> bool {
+        if a == Bool::FALSE || b == Bool::TRUE || a == b {
+            return false;
+        }
+        if b == Bool::FALSE {
+            return true;
+        }
+        if a == Bool::TRUE && self.nodes[b.0 as usize].0 == TERMINAL {
+            return b == Bool::FALSE;
+        }
+        if unsat.contains(&(a, b)) {
+            return false;
+        }
+        let top = |x: Bool| self.nodes[x.0 as usize].0;
+        let v = top(a).min(top(b));
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        if self.and_not_sat(a0, b0, unsat) || self.and_not_sat(a1, b1, unsat) {
+            return true;
+        }
+        unsat.insert((a, b));
+        false
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
