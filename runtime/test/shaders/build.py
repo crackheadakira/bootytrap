@@ -26,7 +26,7 @@ inputs, and check.py reports it as SKIP.
 With BOOTYTRAP_PC_TAIL_UBO=1, every shader is translated with --pc-tail-ubo (s0..s31 in 128 push-constant bytes, the
 heap base and code base in a uniform block at set 1), for devices whose maxPushConstantsSize is 128; set it for
 check.py too, whose test programs then bind that block (runtime/test/vk_pc_tail.h).
-With BOOTYTRAP_TRANSLATOR=rust, the compute tests the Rust translator (rdna2spirv2) translates use its modules instead
+With BOOTYTRAP_TRANSLATOR=rust, the compute and pixel tests the Rust translator (rdna2spirv2) translates use its modules instead
 of the Python's (rust_translate).
 """
 import json
@@ -189,24 +189,27 @@ def translate_tests(work, names):
 
 def rust_translate(work, names):
     """BOOTYTRAP_TRANSLATOR=rust: the Rust translator (rdna2spirv/src/bin/rdna2spirv2.rs, RDNA2SPIRV2 or its release
-    build) translates the compute tests again, and each module it makes, and spirv-val passes, replaces the Python's.
+    build) translates the compute and pixel tests again, and each module it makes, and spirv-val passes, replaces the Python's.
     The Python's index entry stays for the runtime contract, marked "translator": "rust"; a test the Rust translator
     refuses keeps the Python's module."""
     exe = os.environ.get("RDNA2SPIRV2") or os.path.join(
         HERE, "..", "..", "..", "rdna2spirv", "target", "release", "rdna2spirv2" + (".exe" if os.name == "nt" else ""))
     rust, spirv = work / "rust", work / "spirv"
-    run = subprocess.run([exe, str(work / "disasm"), "--emit", str(rust)], capture_output=True, text=True)
+    run = subprocess.run([exe, str(work / "disasm"), "--why", "--emit", str(rust)], capture_output=True, text=True)
     if run.returncode:
         sys.exit("rdna2spirv2 failed:\n" + run.stdout + run.stderr)
     index_path = spirv / "index.json"
     index = json.loads(index_path.read_text(encoding="utf-8"))
     replaced, refused = [], []
     for n in names:
-        if not n.startswith("cs_"):
+        if not n.startswith(("cs_", "ps_")):
             continue
         module = rust / (n + ".spv")
-        valid = module.is_file() and subprocess.run(
-            ["spirv-val", "--target-env", "vulkan1.3", str(module)], capture_output=True).returncode == 0
+        val = module.is_file() and subprocess.run(
+            ["spirv-val", "--target-env", "vulkan1.3", str(module)], capture_output=True, text=True)
+        valid = bool(val) and val.returncode == 0
+        if val and not valid:
+            print(f"rust translator module {n} fails spirv-val: {(val.stdout + val.stderr).strip().splitlines()[0]}")
         if valid and n in index:
             (spirv / (n + ".spv")).write_bytes(module.read_bytes())
             subprocess.run(["spirv-dis", str(module), "-o", str(spirv / (n + ".spvasm"))], check=True)
@@ -215,7 +218,11 @@ def rust_translate(work, names):
         else:
             refused.append(n)
     index_path.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8", newline="\n")
-    print(f"rust translator: {len(replaced)} compute tests replaced, {len(refused)} kept the Python's"
+    why = dict(ln.split(": ", 1) for ln in run.stdout.splitlines() if ": " in ln and not ln.startswith(" "))
+    for n in refused:
+        if n in why:
+            print(f"rust translator refused {n}: {why[n]}")
+    print(f"rust translator: {len(replaced)} compute and pixel tests replaced, {len(refused)} kept the Python's"
           + (": " + ", ".join(refused) if refused else ""))
 
 

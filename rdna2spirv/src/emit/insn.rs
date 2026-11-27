@@ -64,6 +64,8 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         Fields::Image { .. } => super::image::lower(l, inst, name, guard).unwrap_or(Err(())),
         Fields::Ds { .. } => super::lds::lower(l, inst, name, guard),
         Fields::Flat { .. } => super::global::lower(l, inst, name, guard),
+        Fields::Vintrp { .. } if l.frag.is_some() => l.interp(inst, name, guard),
+        Fields::Exp { .. } if l.frag.is_some() => l.export(inst, guard),
         Fields::Sopp { .. } if name == "s_barrier" => {
             super::lds::barrier(l);
             Ok(())
@@ -2504,9 +2506,7 @@ impl Lower<'_> {
         let ok = self.lane_bit_at(lo, hi, src);
         let me = self.lane_index();
         let safe = self.select_u(ok, src, me);
-        self.need(crate::spirv::enums::Capability::GroupNonUniformShuffle);
-        let scope = self.u(crate::spirv::enums::Scope::Subgroup.word());
-        let val = self.op(Op::GroupNonUniformShuffle, self.t.uint, &[scope, x, safe]);
+        let val = self.shuffle(self.t.uint, x, safe);
         (val, ok)
     }
 

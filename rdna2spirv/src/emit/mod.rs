@@ -8,6 +8,7 @@ mod image;
 mod insn;
 mod joins;
 mod lds;
+mod pixel;
 mod valu16;
 mod wave;
 

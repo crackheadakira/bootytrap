@@ -13,6 +13,48 @@ pub struct Source {
     /// Read from the blob, not rebuilt from the listing's encodings
     pub from_blob: bool,
     pub cs: Option<Cs>,
+    pub ps: Option<Ps>,
+}
+
+#[derive(Clone)]
+pub struct Ps {
+    /// The SV_Position components the code reads (ISG1 read mask), which arrive in v2.. in order
+    pub pos: u8,
+    /// SV_IsFrontFace is an input: the VGPR after the position components
+    pub front: bool,
+
+    /// SV_Target semantic indices (OSG1), sorted: `exp mrtK` writes the K-th
+    pub targets: Vec<u32>,
+
+    /// The FSSM pixel-input table: its length (every position a declared input) and the 16-bit positions
+    pub interpolants: usize,
+    pub fp16: u128,
+}
+
+// Pixel-shader system VGPRs: v0-v1 the barycentric pair, then the SV_Position components read, then front face
+// (tools/rdna2spirv.py, docs/design.md "PS system inputs")
+fn ps(path: &str, name: &str) -> Result<Ps, Unsupported> {
+    let sig = crate::dxbc::input_signature_full(path, name)?;
+    let pos = sig.iter().find(|e| e.0 == 1).map_or(0, |e| e.2 & 0xf);
+    let front = sig.iter().any(|e| e.0 == 9);
+    let mut targets: Vec<u32> = crate::dxbc::output_signature_full(path, name)?
+        .into_iter()
+        .filter(|e| e.2 == 64)
+        .map(|e| e.1 as u32)
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let (fssm_p, _, _) = prelude::native_paths(path, name);
+    let (interpolants, fp16) = std::fs::read(fssm_p)
+        .map(|b| crate::fssm::interpolants(&b))
+        .unwrap_or((0, 0));
+    Ok(Ps {
+        pos,
+        front,
+        targets,
+        interpolants,
+        fp16,
+    })
 }
 
 pub struct Cs {
@@ -71,6 +113,11 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
     } else {
         None
     };
+    let ps = if stage == "ps" {
+        Some(ps(path, &lst.name)?)
+    } else {
+        None
+    };
     Ok(Source {
         name: lst.name,
         stage,
@@ -79,6 +126,7 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
         code,
         from_blob,
         cs,
+        ps,
     })
 }
 
@@ -158,6 +206,7 @@ pub fn compute_of_text(
         },
         from_blob: false,
         cs: Some(cs),
+        ps: None,
     })
 }
 

@@ -37,7 +37,7 @@ pub struct Lower<'a> {
     pub m: Module,
     pub p: &'a ir::Program,
     pub st: &'a Structured,
-    pub cs: &'a Cs,
+    pub cs: Option<&'a Cs>,
     pub wave64: bool,
     pub t: Types,
     push: Id,
@@ -118,6 +118,13 @@ pub struct Lower<'a> {
     /// Selections opened inside one instruction: what was known before, and what the arms wrote
     scopes: Vec<Selection>,
     pub unsupported: BTreeSet<String>,
+
+    /// A wave32 pixel shader: its wave is one 32-lane half of a subgroup that may be 64 wide
+    pub(super) half_wave: bool,
+    pub(super) frag: Option<super::pixel::Frag>,
+
+    /// Function-scope variables beyond the registers, with their initial value
+    pub(super) fn_vars: Vec<(Id, Id, Option<Id>)>,
 }
 
 pub fn compute_module(
@@ -128,7 +135,11 @@ pub fn compute_module(
     numbered: Option<(&[Term], &[Item])>,
     console: &[bool],
 ) -> Result<Vec<u32>, String> {
-    let cs = src.cs.as_ref().ok_or("not a compute program")?;
+    let cs = src.cs.as_ref();
+    if cs.is_none() && src.ps.is_none() {
+        return Err("not a compute or pixel program".into());
+    }
+    let pixel = src.ps.is_some();
 
     let mut m = Module::new();
     for cap in [
@@ -167,17 +178,24 @@ pub fn compute_module(
         m.decorate(v, Decoration::BuiltIn, &[builtin.word()]);
         v
     };
-    let wg_id = input(&mut m, t.v3uint, BuiltIn::WorkgroupId);
-    let local_id = input(&mut m, t.v3uint, BuiltIn::LocalInvocationId);
+    let (wg_id, local_id) = if pixel {
+        (0, 0)
+    } else {
+        (
+            input(&mut m, t.v3uint, BuiltIn::WorkgroupId),
+            input(&mut m, t.v3uint, BuiltIn::LocalInvocationId),
+        )
+    };
     let lane_id = input(&mut m, t.uint, BuiltIn::SubgroupLocalInvocationId);
     // The Python translator's names, which the semantic tests feed inputs by
-    for (v, n) in [
-        (wg_id, "wg_id"),
-        (local_id, "local_id"),
-        (lane_id, "sg_lane"),
-        (push, "pc"),
-    ] {
-        m.name(v, n);
+    m.name(lane_id, "sg_lane");
+    if pixel {
+        m.decorate(lane_id, Decoration::Flat, &[]);
+    }
+    m.name(push, if pixel { "user_data" } else { "pc" });
+    if !pixel {
+        m.name(wg_id, "wg_id");
+        m.name(local_id, "local_id");
     }
     let mut atoms = HashSet::new();
     let mut note = |b: Bool| {
@@ -274,11 +292,14 @@ pub fn compute_module(
             .iter()
             .flat_map(|b| &b.insts)
             .any(|i| i.name().starts_with("s_setreg")),
-        lds_len: super::lds::lds_dwords(p, cs.lds_bytes),
+        lds_len: super::lds::lds_dwords(p, cs.map_or(0, |c| c.lds_bytes)),
         desc_cache: HashMap::new(),
         fmt_cache: HashMap::new(),
         scopes: Vec::new(),
         unsupported: BTreeSet::new(),
+        half_wave: pixel && !src.wave64,
+        frag: src.ps.clone().map(|ps| super::pixel::Frag::new(ps, p)),
+        fn_vars: Vec::new(),
     };
     let preds: Vec<usize> = l
         .console_joins
@@ -297,6 +318,9 @@ pub fn compute_module(
         (Some(g), _) => l.natural(g)?,
         (None, Some((terms, items))) => l.numbered(terms, items),
         _ => return Err("no structure".into()),
+    }
+    if l.frag.is_some() {
+        l.pixel_finish();
     }
     let body = std::mem::replace(&mut l.m.code, saved);
     if !l.unsupported.is_empty() {
@@ -326,6 +350,11 @@ pub fn compute_module(
     for (v, ptr) in vars {
         l.m.emit(Op::Variable, &[ptr, v, StorageClass::Function.word()]);
     }
+    for (v, ptr, init) in std::mem::take(&mut l.fn_vars) {
+        let mut ops = vec![ptr, v, StorageClass::Function.word()];
+        ops.extend(init);
+        l.m.emit(Op::Variable, &ops);
+    }
     l.m.emit(Op::Branch, &[first]);
     l.m.code.extend(body);
     l.m.emit(Op::FunctionEnd, &[]);
@@ -338,10 +367,24 @@ pub fn compute_module(
     if let Some(f) = l.fmt_encode_fn {
         l.fmt_encode_function(f);
     }
-    let mut interface = vec![l.push, l.wg_id, l.local_id, l.lane_id];
+    let mut interface = vec![l.push, l.lane_id];
+    if l.cs.is_some() {
+        interface.extend([l.wg_id, l.local_id]);
+    }
     interface.extend(l.interface.iter().copied());
-    l.m.entry_point(ExecutionModel::GLCompute, main, "main", &interface);
-    l.m.execution_mode(main, ExecutionMode::LocalSize, &l.cs.size);
+    match l.cs {
+        Some(cs) => {
+            l.m.entry_point(ExecutionModel::GLCompute, main, "main", &interface);
+            l.m.execution_mode(main, ExecutionMode::LocalSize, &cs.size);
+        }
+        None => {
+            l.m.entry_point(ExecutionModel::Fragment, main, "main", &interface);
+            l.m.execution_mode(main, ExecutionMode::OriginUpperLeft, &[]);
+            if l.frag.as_ref().is_some_and(|f| f.depth.is_some()) {
+                l.m.execution_mode(main, ExecutionMode::DepthReplacing, &[]);
+            }
+        }
+    }
     l.m.execution_mode(main, ExecutionMode::SignedZeroInfNanPreserve, &[32]);
     Ok(l.m.finish())
 }
@@ -544,10 +587,7 @@ impl Lower<'_> {
         // A scalar register the same in every lane that reads it (VIctory's join rules): the compiler is told so,
         // or a per-lane join makes it treat everything computed from it as vector work
         if matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c < 128) {
-            let scope = self.u(Scope::Subgroup.word());
-            x = self
-                .m
-                .value(Op::GroupNonUniformBroadcastFirst, ty, &[scope, x]);
+            x = self.first_lane_value(ty, x);
         }
         self.cache.insert(r, x);
         x
@@ -596,13 +636,58 @@ impl Lower<'_> {
         Some(x)
     }
 
+    /// The lane in the program's wave: a wave32 pixel shader may run in either half of a 64-wide subgroup
     pub fn lane_index(&mut self) -> Id {
         if let Some(l) = self.lane {
             return l;
         }
-        let l = self.m.value(Op::Load, self.t.uint, &[self.lane_id]);
+        let mut l = self.m.value(Op::Load, self.t.uint, &[self.lane_id]);
+        if self.half_wave {
+            let k31 = self.u(31);
+            l = self.uop(Op::BitwiseAnd, &[l, k31]);
+        }
         self.lane = Some(l);
         l
+    }
+
+    // Bit 5 of the subgroup lane: which 32-lane half this wave32 pixel wave is
+    fn half_base(&mut self) -> Id {
+        let sg = self.m.value(Op::Load, self.t.uint, &[self.lane_id]);
+        let k32 = self.u(32);
+        self.uop(Op::BitwiseAnd, &[sg, k32])
+    }
+
+    /// `x` from lane `lane` of the program's wave
+    pub fn shuffle(&mut self, ty: Id, x: Id, lane: Id) -> Id {
+        let lane = if self.half_wave {
+            let base = self.half_base();
+            let k31 = self.u(31);
+            let l = self.uop(Op::BitwiseAnd, &[lane, k31]);
+            self.uop(Op::BitwiseOr, &[base, l])
+        } else {
+            lane
+        };
+        self.need(Capability::GroupNonUniformShuffle);
+        let scope = self.u(Scope::Subgroup.word());
+        self.m
+            .value(Op::GroupNonUniformShuffle, ty, &[scope, x, lane])
+    }
+
+    /// `x` from the lowest running lane of the program's wave
+    pub fn first_lane_value(&mut self, ty: Id, x: Id) -> Id {
+        let scope = self.u(Scope::Subgroup.word());
+        if !self.half_wave {
+            return self
+                .m
+                .value(Op::GroupNonUniformBroadcastFirst, ty, &[scope, x]);
+        }
+        let t = self.bk(true);
+        let (lo, _) = self.ballot(t);
+        let low = self.ext(self.t.uint, Glsl::FindILsb, &[lo]);
+        let z = self.u(0);
+        let none = self.bop(Op::IEqual, &[lo, z]);
+        let first = self.select_u(none, z, low);
+        self.shuffle(ty, x, first)
     }
 
     /// This lane's bit of the mask `lo`, `hi` (wave64; `lo` alone covers wave32)
@@ -640,6 +725,13 @@ impl Lower<'_> {
             .m
             .value(Op::GroupNonUniformBallot, self.t.v4uint, &[scope, b]);
         let lo = self.m.value(Op::CompositeExtract, self.t.uint, &[v, 0]);
+        if self.half_wave {
+            let hi = self.m.value(Op::CompositeExtract, self.t.uint, &[v, 1]);
+            let base = self.half_base();
+            let upper = self.ne0(base);
+            let word = self.select_u(upper, hi, lo);
+            return (word, self.u(0));
+        }
         let hi = if self.wave64 {
             self.m.value(Op::CompositeExtract, self.t.uint, &[v, 1])
         } else {
@@ -655,15 +747,16 @@ impl Lower<'_> {
     }
 
     pub fn broadcast(&mut self, x: Id, lane: Id) -> Id {
+        if self.half_wave {
+            return self.shuffle(self.t.uint, x, lane);
+        }
         let scope = self.u(Scope::Subgroup.word());
         self.m
             .value(Op::GroupNonUniformBroadcast, self.t.uint, &[scope, x, lane])
     }
 
     pub fn broadcast_first(&mut self, x: Id) -> Id {
-        let scope = self.u(Scope::Subgroup.word());
-        self.m
-            .value(Op::GroupNonUniformBroadcastFirst, self.t.uint, &[scope, x])
+        self.first_lane_value(self.t.uint, x)
     }
 
     /// The code base: where the runtime put this program's blob in the console VA window (push dwords 34-35)
@@ -852,8 +945,10 @@ impl Lower<'_> {
             let zero = self.u(0);
             self.set(MODE_ROUND, zero);
         }
-        let user = self.cs.user_sgprs;
-        let tgid = self.cs.tgid.clone();
+        // A graphics stage gets s0..s31 from the push block
+        let user = self.cs.map_or(32, |c| c.user_sgprs);
+        let tgid = self.cs.map(|c| c.tgid.clone()).unwrap_or_default();
+        let (tg_size, tid) = self.cs.map_or((false, None), |c| (c.tg_size, Some(c.tid)));
         let inputs = self.p.inputs.clone();
         let (mut wg, mut local) = (None, None);
         let all = self.bk(true);
@@ -874,13 +969,14 @@ impl Lower<'_> {
                     let comp = tgid[(u32::from(c) - user) as usize];
                     Some(self.m.value(Op::CompositeExtract, self.t.uint, &[w, comp]))
                 }
-                Reg::S(c) if self.cs.tg_size && u32::from(c) == user + tgid.len() as u32 => {
+                Reg::S(c) if tg_size && u32::from(c) == user + tgid.len() as u32 => {
                     let l = *local.get_or_insert_with(|| {
                         self.m.value(Op::Load, self.t.v3uint, &[self.local_id])
                     });
                     Some(self.tg_size(l))
                 }
-                Reg::V(c) if u32::from(c) <= self.cs.tid => {
+                Reg::V(c) if self.frag.is_some() => self.ps_input(c, value),
+                Reg::V(c) if tid.is_some_and(|t| u32::from(c) <= t) => {
                     let l = *local.get_or_insert_with(|| {
                         self.m.value(Op::Load, self.t.v3uint, &[self.local_id])
                     });
@@ -897,7 +993,6 @@ impl Lower<'_> {
             if let Some(x) = x {
                 self.set(reg, x);
             }
-            let _ = value;
         }
         for &(reg, value) in &inputs {
             let next = pair_next(reg);
@@ -908,7 +1003,7 @@ impl Lower<'_> {
 
     // TG_SIZE: waves of the group in [5:0], this wave's index in [11:6]
     fn tg_size(&mut self, local: Id) -> Id {
-        let [sx, sy, sz] = self.cs.size;
+        let [sx, sy, sz] = self.cs.expect("a compute program").size;
         let width = if self.wave64 { 64 } else { 32 };
         let x = self.m.value(Op::CompositeExtract, self.t.uint, &[local, 0]);
         let y = self.m.value(Op::CompositeExtract, self.t.uint, &[local, 1]);
@@ -935,6 +1030,9 @@ impl Lower<'_> {
         let mut i = 0;
         while i < insts.len() {
             let inst = &insts[i];
+            if self.frag.is_some() && self.st.discards.contains_key(&(b, i)) {
+                self.discard();
+            }
             let guard = if self.console[b] && !self.lane_whole[b] {
                 let scalar = matches!(
                     inst.fields,
@@ -1002,10 +1100,13 @@ impl Lower<'_> {
                 } else {
                     self.t.uint
                 };
-                let scope = self.u(Scope::Subgroup.word());
-                let v = self
-                    .m
-                    .value(Op::GroupNonUniformBroadcast, ty, &[scope, x, first]);
+                let v = if self.half_wave {
+                    self.shuffle(ty, x, first)
+                } else {
+                    let scope = self.u(Scope::Subgroup.word());
+                    self.m
+                        .value(Op::GroupNonUniformBroadcast, ty, &[scope, x, first])
+                };
                 acc = self.m.value(Op::Select, ty, &[any, v, acc]);
             }
             self.set(r, acc);
@@ -1189,7 +1290,10 @@ impl Lower<'_> {
                     }
                     self.m.emit(Op::Switch, &ops);
                 }
-                Term::Return => self.m.emit(Op::Return, &[]),
+                Term::Return => {
+                    self.pixel_end();
+                    self.m.emit(Op::Return, &[]);
+                }
                 Term::Unreachable => self.m.emit(Op::Unreachable, &[]),
             }
         }
@@ -1225,6 +1329,7 @@ impl Lower<'_> {
         self.m.emit(Op::Label, &[start]);
         self.new_block();
         self.items(terms, items);
+        self.pixel_end();
         self.m.emit(Op::Return, &[]);
     }
 

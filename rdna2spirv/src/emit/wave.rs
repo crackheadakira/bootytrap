@@ -12,6 +12,7 @@ use crate::spirv::enums::{Capability, Op, Scope};
 // GroupOperation
 const REDUCE: u32 = 0;
 const INCLUSIVE_SCAN: u32 = 1;
+const CLUSTERED_REDUCE: u32 = 3;
 const EXCLUSIVE_SCAN: u32 = 2;
 
 /// Values a whole-wave section writes that something outside it reads, a phi included (VIctory lower.rs
@@ -233,12 +234,28 @@ fn shape(l: &mut Lower, sh: Shape, before: &HashMap<Value, Id>) -> Result<Id, &'
     };
     l.need(Capability::GroupNonUniformArithmetic);
     let scope = l.u(Scope::Subgroup.word());
+    // A wave32 pixel wave is one 32-lane cluster of its subgroup; a scan has no clustered form
+    let mut tail = vec![];
+    let group = if l.half_wave {
+        if group != REDUCE {
+            return Err("a prefix scan in a wave32 pixel shader");
+        }
+        l.need(Capability::GroupNonUniformClustered);
+        tail.push(l.u(32));
+        CLUSTERED_REDUCE
+    } else {
+        group
+    };
     Ok(if float {
         let f = l.tof(x);
-        let r = l.op(opcode, l.t.float, &[scope, group, f]);
+        let mut ops = vec![scope, group, f];
+        ops.extend(&tail);
+        let r = l.op(opcode, l.t.float, &ops);
         l.tou(r)
     } else {
-        l.op(opcode, l.t.uint, &[scope, group, x])
+        let mut ops = vec![scope, group, x];
+        ops.extend(&tail);
+        l.op(opcode, l.t.uint, &ops)
     })
 }
 
@@ -350,8 +367,6 @@ fn lane_sets(
         let lane = l.lane_index();
         (l.table_word(tlo, lane), l.table_word(thi, lane))
     };
-    let scope = l.u(Scope::Subgroup.word());
-    l.need(Capability::GroupNonUniformShuffle);
     let me = l.lane_index();
     let mut acc = id;
     for j in (0..wave_len as u32).filter(|j| union >> j & 1 != 0) {
@@ -363,7 +378,7 @@ fn lane_sets(
         let on_j = l.ne0(t);
         let kj = l.u(j);
         let safe = l.select_u(on_j, kj, me);
-        let xj = l.op(Op::GroupNonUniformShuffle, l.t.uint, &[scope, masked, safe]);
+        let xj = l.shuffle(l.t.uint, masked, safe);
         let xj = l.select_u(on_j, xj, id);
         let sw = if j < 32 { set_lo } else { set_hi };
         let ts = l.uop(Op::ShiftRightLogical, &[sw, kb]);

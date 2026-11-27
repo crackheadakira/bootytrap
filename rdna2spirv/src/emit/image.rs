@@ -6,7 +6,7 @@ use super::compute::Lower;
 use crate::spirv::builder::Id;
 use crate::spirv::enums::{
     Capability, Decoration, Dim, FunctionControl, ImageFormat, ImageOperands, LoopControl, Op,
-    Scope, SelectionControl, StorageClass,
+    SelectionControl, StorageClass,
 };
 
 type R<T = ()> = Result<T, ()>;
@@ -296,8 +296,7 @@ impl Lower<'_> {
         let mut ops = vec![f];
         ops.extend_from_slice(&words);
         let r = self.op(Op::FunctionCall, self.t.uint, &ops);
-        let scope = self.u(Scope::Subgroup.word());
-        let r = self.op(Op::GroupNonUniformBroadcastFirst, self.t.uint, &[scope, r]);
+        let r = self.broadcast_first(r);
         self.desc_cache.insert(words, r);
         Ok(r)
     }
