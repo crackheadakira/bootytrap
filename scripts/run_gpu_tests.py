@@ -24,7 +24,7 @@ TRANSLATOR = os.path.join(ROOT, "tools", "rdna2spirv.py")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import mc_command  # noqa: E402
 sys.path.insert(0, SHADER_DIR)
-from build import CLIP_CASES, clip_container, rust_translate, shader_source
+from build import CLIP_CASES, clip_container, rust_translator, shader_source, uses_rust_translator
 from check import (Skip, clip_test, fmt_1010102_test, fmt_d16_xyz_test, fmt_int_narrow_test, fmt_sint32_test,
                    fmt_xy_xyz_test, tbuffer_store_test)
 from check import compute_unsupported   # vk_compute_test's exit 77 over a feature the module needs
@@ -892,15 +892,15 @@ def run_suite(a, work: str) -> int:
             cmd.append("--pc-tail-ubo")
         if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):   # GLSL Fma, OpFmaKHR or emulated (docs/design.md)
             cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
-        # The Python translator runs as itself; BOOTYTRAP_TRANSLATOR=rust swaps the Rust modules in afterwards
-        env = {k: v for k, v in os.environ.items() if k != "BOOTYTRAP_TRANSLATOR"}
-        rc, out = run_cmd(cmd, env=env, gpu=False)
-    print("=== rdna2spirv.py ===")
+        if uses_rust_translator() and not (w64_emulated() or bary_fallback() or f16_interp_fallback()
+                                           or TEXOFF_FALLBACK or MESH_COMPUTE or pc_tail_ubo()):
+            # The Rust translator (the default): it validates and writes the index itself
+            cmd = [rust_translator(), selected_disasm, "--out", spirv_dir] + (["--no-validate"] if no_validate else [])
+        rc, out = run_cmd(cmd, gpu=False)
+    print("=== translator ===")
     print(out)
     if rc != 0:
         return 1
-    if os.environ.get("BOOTYTRAP_TRANSLATOR") == "rust":   # the Rust translator's modules where it makes valid ones
-        rust_translate(Path(work), [os.path.splitext(f)[0] for f in asm_files])
     if bary_fallback():
         import bary_fallback_gs
         for gs in bary_fallback_gs.build_for_index(spirv_dir):

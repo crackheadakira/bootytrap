@@ -12,6 +12,14 @@ if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
 endif()
 
+# What the translated test shaders depend on: test/shaders/build.py runs the Rust translator (rdna2spirv2, built with
+# cargo), so a change to its sources or the vendored victory-shader's translates them again.
+file(GLOB_RECURSE BOOTYTRAP_TRANSLATOR_SOURCES CONFIGURE_DEPENDS
+     ${CMAKE_CURRENT_SOURCE_DIR}/../rdna2spirv/src/*.rs
+     ${CMAKE_CURRENT_SOURCE_DIR}/../rdna2spirv/vendor/victory-shader/src/*.rs)
+list(APPEND BOOTYTRAP_TRANSLATOR_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../rdna2spirv/Cargo.toml
+     ${CMAKE_CURRENT_SOURCE_DIR}/../rdna2spirv/Cargo.lock)
+
 # The lowest log level compiled in (src/log.h): error, warn, info or debug. Lower levels' calls compile to nothing.
 set(BOOTYTRAP_LOG_LEVEL "debug" CACHE STRING "Lowest runtime log level compiled in: error, warn, info or debug")
 set_property(CACHE BOOTYTRAP_LOG_LEVEL PROPERTY STRINGS error warn info debug)
@@ -2240,7 +2248,7 @@ if(TARGET Vulkan::Headers)
     set_tests_properties(d3d12_first_light PROPERTIES SKIP_RETURN_CODE 77)
 
     # M1.5 (D3D-53): a draw whose VS and PS are translator output. test/shaders/vs_m15.asm and ps_m15.asm are assembled
-    # with llvm-mc and translated by tools/rdna2spirv.py through test/shaders/build.py, which also writes the FSSM
+    # with llvm-mc and translated by the Rust translator through test/shaders/build.py, which also writes the FSSM
     # programs their index entries are keyed by. Needs llvm-mc with the AMDGPU target (LLVM_MC in the environment, as
     # for the other shader tests, or llvm-mc on PATH or in C:/msys64/ucrt64/bin) and the Vulkan SDK's spirv-as and
     # spirv-val; without them the test is not built.
@@ -2269,7 +2277,7 @@ if(TARGET Vulkan::Headers)
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/compute_fixture.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/vs_m15.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/ps_m15.asm
-                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/rdna2spirv.py
+                ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating vs_m15 and ps_m15 for the translated draw test"
         VERBATIM)
       add_executable(d3d12_translated_draw_test test/d3d12_translated_draw_test.cpp shims/d3d12_xs_device.cpp
@@ -2296,7 +2304,7 @@ if(TARGET Vulkan::Headers)
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/vs_ids.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/ps_tex.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/ps_imgatomic.asm
-                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/rdna2spirv.py
+                ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating vs_ids, ps_tex and ps_imgatomic for vk_bindless_test"
         VERBATIM)
       add_custom_target(vk_bindless_shaders ALL DEPENDS ${BOOTYTRAP_BINDLESS_FILES})
@@ -2326,7 +2334,7 @@ if(TARGET Vulkan::Headers)
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/ps_m2.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/ps_m2_uoff.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/ps_m2_literal.asm
-                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/rdna2spirv.py
+                ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating vs_m2 and ps_m2 for the textured draw test"
         VERBATIM)
       add_executable(d3d12_m2_textured_test test/d3d12_m2_textured_test.cpp shims/d3d12_xs_device.cpp
@@ -2354,7 +2362,7 @@ if(TARGET Vulkan::Headers)
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/vs_m2.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/ps_m2.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/ps_m2_array.asm
-                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/rdna2spirv.py
+                ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating vs_m2, ps_m2 and ps_m2_array for the M2 formats test"
         VERBATIM)
       add_executable(d3d12_m2_formats_test test/d3d12_m2_formats_test.cpp shims/d3d12_xs_device.cpp
@@ -2386,7 +2394,7 @@ if(TARGET Vulkan::Headers)
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/vs_m2.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/ps_m3_post.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/ps_m3_query.asm
-                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/rdna2spirv.py
+                ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating M3 frame and single-output occlusion-probe shaders"
         VERBATIM)
       add_executable(d3d12_m3_frame_test test/d3d12_m3_frame_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_M3_FILES})
@@ -2419,7 +2427,7 @@ if(TARGET Vulkan::Headers)
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/compute_fixture.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/cs_m4_fill.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/cs_m4_indirect.asm
-                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/rdna2spirv.py
+                ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating cs_m4_fill and cs_m4_indirect for the compute test"
         VERBATIM)
       add_executable(d3d12_m4_compute_test test/d3d12_m4_compute_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_M4_FILES})
@@ -2449,7 +2457,7 @@ if(TARGET Vulkan::Headers)
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/compute_fixture.py
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/cs_buf_typed.asm
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/cs_buf_counter.asm
-                ${CMAKE_CURRENT_SOURCE_DIR}/../tools/rdna2spirv.py
+                ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating cs_buf_typed and cs_buf_counter for the buffer UAV test"
         VERBATIM)
       add_executable(d3d12_buffer_uav_test test/d3d12_buffer_uav_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_BUFFER_UAV_FILES})
@@ -2832,7 +2840,8 @@ if(TARGET Vulkan::Headers)
     set_tests_properties(d3d12_conservative_tier3_reference PROPERTIES SKIP_RETURN_CODE 77)
 
     # Subgroup size control in PSOs, end to end: runtime/test/shaders/cs_w64x_readlane.asm translated natively and with
-    # --wave64-emulate, and cs_wqm_w32.asm, built here with tools/rdna2spirv.py through test/shaders/build.py. Needs
+    # --wave64-emulate (by tools/rdna2spirv.py, which alone has it), and cs_wqm_w32.asm, built here through
+    # test/shaders/build.py. Needs
     # llvm-mc with the AMDGPU target (LLVM_MC in the environment, as for the other shader tests, or llvm-mc on PATH)
     # and the Vulkan SDK's spirv tools; without them the test is not built.
     if(DEFINED ENV{LLVM_MC})
@@ -2860,7 +2869,7 @@ if(TARGET Vulkan::Headers)
           DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/build.py
                   ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/compute_fixture.py
                   ${CMAKE_CURRENT_SOURCE_DIR}/test/shaders/${shader}.asm
-                  ${CMAKE_CURRENT_SOURCE_DIR}/../tools/rdna2spirv.py
+                  ${BOOTYTRAP_TRANSLATOR_SOURCES}
           COMMENT "Translating ${shader} for the subgroup size test (${folder})"
           VERBATIM)
         list(APPEND BOOTYTRAP_SG_INDEXES ${index})
