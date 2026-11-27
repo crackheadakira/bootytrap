@@ -339,16 +339,14 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             } else {
                 z
             };
-            l.need(crate::spirv::enums::Capability::GroupNonUniformShuffle);
-            let scope = l.u(crate::spirv::enums::Scope::Subgroup.word());
             let mut r = z;
             for s in 0..32u32 {
                 let ks = l.u(s);
                 let src = l.uop(Op::BitwiseOr, &[half, ks]);
                 let present = l.lane_bit_at(lo, hi, src);
                 let safe = l.select_u(present, src, lane);
-                let ts = l.op(Op::GroupNonUniformShuffle, l.t.uint, &[scope, t1, safe]);
-                let vs = l.op(Op::GroupNonUniformShuffle, l.t.uint, &[scope, data, safe]);
+                let ts = l.shuffle(l.t.uint, t1, safe);
+                let vs = l.shuffle(l.t.uint, data, safe);
                 let to_me = l.bop(Op::IEqual, &[ts, me1]);
                 let hit = l.bop(Op::LogicalAnd, &[present, to_me]);
                 r = l.select_u(hit, vs, r);

@@ -20,6 +20,9 @@ macro_rules! spirv_enum {
 
 spirv_enum! {
     Op: u16, "Op" {
+        TerminateInvocation = 4416,
+        DemoteToHelperInvocation = 5380,
+        VectorShuffle = 79,
         Undef = 1,
         Name = 5,
         Extension = 10,
@@ -184,6 +187,7 @@ spirv_enum! {
 
 spirv_enum! {
     Glsl: u32, "GLSL.std.450" {
+        PackHalf2x16 = 58,
         RoundEven = 2,
         Trunc = 3,
         FAbs = 4,
@@ -217,6 +221,9 @@ spirv_enum! {
 
 spirv_enum! {
     Capability: u32, "Capability" {
+        GroupNonUniformClustered = 67,
+        DemoteToHelperInvocation = 5379,
+        FragmentBarycentricKHR = 5284,
         Shader = 1,
         Float16 = 9,
         Float64 = 10,
@@ -259,12 +266,15 @@ spirv_enum! {
 
 spirv_enum! {
     ExecutionModel: u32, "ExecutionModel" {
+        Fragment = 4,
         GLCompute = 5,
     }
 }
 
 spirv_enum! {
     ExecutionMode: u32, "ExecutionMode" {
+        OriginUpperLeft = 7,
+        DepthReplacing = 12,
         LocalSize = 17,
         DenormPreserve = 4459,
         SignedZeroInfNanPreserve = 4461,
@@ -273,6 +283,7 @@ spirv_enum! {
 
 spirv_enum! {
     StorageClass: u32, "StorageClass" {
+        Output = 3,
         Input = 1,
         Function = 7,
         PushConstant = 9,
@@ -287,6 +298,9 @@ spirv_enum! {
 
 spirv_enum! {
     Decoration: u32, "Decoration" {
+        Location = 30,
+        Flat = 14,
+        PerVertexKHR = 5285,
         Block = 2,
         ArrayStride = 6,
         BuiltIn = 11,
@@ -301,6 +315,10 @@ spirv_enum! {
 
 spirv_enum! {
     BuiltIn: u32, "BuiltIn" {
+        FragCoord = 15,
+        FrontFacing = 17,
+        FragDepth = 22,
+        BaryCoordKHR = 5286,
         WorkgroupId = 26,
         LocalInvocationId = 27,
         SubgroupLocalInvocationId = 41,
