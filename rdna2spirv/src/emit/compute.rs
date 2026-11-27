@@ -91,6 +91,11 @@ pub struct Lower<'a> {
     console_joins: HashMap<usize, Vec<Reg>>,
     join_preds: HashSet<usize>,
 
+    /// The console wave's own control flow: every invocation takes each block in code order and branches as the wave
+    /// does, vector instructions predicated on the EXEC data, so every whole-wave section runs as written (where
+    /// VIctory's per-lane form can't express one)
+    pub(super) console: bool,
+
     /// Storage views a coherent (glc) access made Coherent
     pub(super) coherent: HashSet<Id>,
 
@@ -115,6 +120,7 @@ pub fn compute_module(
     st: &Structured,
     natural: Option<&Graph>,
     numbered: Option<(&[Term], &[Item])>,
+    console: bool,
 ) -> Result<Vec<u32>, String> {
     let cs = src.cs.as_ref().ok_or("not a compute program")?;
 
@@ -241,8 +247,17 @@ pub fn compute_module(
         lds_var: None,
         dpp_src0: None,
         coherent: HashSet::new(),
-        whole_wave: whole_wave(p, st),
-        console_joins: super::joins::console_joins(p, st),
+        whole_wave: if console {
+            vec![true; p.blocks.len()]
+        } else {
+            whole_wave(p, st)
+        },
+        console_joins: if console {
+            HashMap::new()
+        } else {
+            super::joins::console_joins(p, st)
+        },
+        console,
         join_preds: HashSet::new(),
         dpp_write: None,
         round_mode: p
@@ -894,13 +909,24 @@ impl Lower<'_> {
         let mut i = 0;
         while i < insts.len() {
             let inst = &insts[i];
-            let guard = self.st.guards[b][i];
+            let guard = if self.console {
+                let scalar = matches!(
+                    inst.fields,
+                    victory_shader::gfx10::Fields::Sop { .. }
+                        | victory_shader::gfx10::Fields::Smem { .. }
+                );
+                (!scalar).then_some(Bool::TRUE)
+            } else {
+                self.st.guards[b][i]
+            };
             super::insn::lower(self, b, i, inst, guard);
             self.after(inst);
             if let Some(sec) = sections.get(&i) {
                 let inner = &insts[i + 1..sec.end];
                 // Where every console lane runs here, the section's own instructions are exact as they are
-                if !super::wave::all_shaped(self, inner, sec) && self.whole_wave[b] {
+                if self.console
+                    || (!super::wave::all_shaped(self, inner, sec) && self.whole_wave[b])
+                {
                     i += 1;
                     continue;
                 }
@@ -1008,6 +1034,9 @@ impl Lower<'_> {
             return self.m.constant_bool(true);
         };
         let name = self.p.blocks[b].insts.last().map_or("", |i| i.name());
+        if self.console {
+            return self.wave_branch(name);
+        }
         if !name.starts_with("s_cbranch_") {
             return self.boolean(when);
         }
@@ -1032,6 +1061,42 @@ impl Lower<'_> {
                 self.bop(Op::LogicalNot, &[scc])
             }
             _ => self.boolean(when),
+        }
+    }
+
+    // The console wave's branch, the same in every invocation: execz when no lane is in EXEC, vccz when no lane has
+    // VCC and EXEC both, scc on SCC
+    fn wave_branch(&mut self, name: &str) -> Id {
+        let words = if self.wave64 { 2 } else { 1 };
+        let any = |l: &mut Self, vcc: bool| {
+            let mut acc = l.u(0);
+            for d in 0..words {
+                let mut w = l.get(Reg::S(ir::EXEC + d));
+                if vcc {
+                    let v = l.get(Reg::S(ir::VCC + d));
+                    w = l.uop(Op::BitwiseAnd, &[w, v]);
+                }
+                acc = l.uop(Op::BitwiseOr, &[acc, w]);
+            }
+            l.ne0(acc)
+        };
+        match name {
+            "s_cbranch_execz" => {
+                let a = any(self, false);
+                self.bop(Op::LogicalNot, &[a])
+            }
+            "s_cbranch_execnz" => any(self, false),
+            "s_cbranch_vccnz" => any(self, true),
+            "s_cbranch_vccz" => {
+                let a = any(self, true);
+                self.bop(Op::LogicalNot, &[a])
+            }
+            "s_cbranch_scc1" => self.get(Reg::Scc),
+            "s_cbranch_scc0" => {
+                let scc = self.get(Reg::Scc);
+                self.bop(Op::LogicalNot, &[scc])
+            }
+            _ => self.m.constant_bool(true),
         }
     }
 

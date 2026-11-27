@@ -618,7 +618,9 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
         }
         "image_sample" | "image_sample_lz" | "image_sample_l" | "image_sample_b"
         | "image_sample_c_lz" | "image_sample_c_l" | "image_sample_c" | "image_gather4_lz"
-        | "image_gather4_lz_o" | "image_gather4_l" | "image_gather4_l_o" => sample(l, inst, name, guard),
+        | "image_gather4_lz_o" | "image_gather4_l" | "image_gather4_l_o" => {
+            sample(l, inst, name, guard)
+        }
         _ => return None,
     };
     Some(r)
@@ -1141,12 +1143,22 @@ fn gather_l(
     let ones = l.op(Op::CompositeConstruct, v2i, &[one, one]);
     let i1 = l.op(Op::IAdd, v2i, &[i0, ones]);
     let comp = |l: &mut Lower, v: Id, k: u32| l.m.value(Op::CompositeExtract, sint, &[v, k]);
-    let (x0, y0, x1, y1) = (comp(l, i0, 0), comp(l, i0, 1), comp(l, i1, 0), comp(l, i1, 1));
+    let (x0, y0, x1, y1) = (
+        comp(l, i0, 0),
+        comp(l, i0, 1),
+        comp(l, i1, 0),
+        comp(l, i1, 1),
+    );
     let (sx, sy) = (comp(l, size, 0), comp(l, size, 1));
     let ax = [gather_addr(l, x0, sx, mx), gather_addr(l, x1, sx, mx)];
     let ay = [gather_addr(l, y0, sy, my), gather_addr(l, y1, sy, my)];
     let mut taps = Vec::new();
-    for (x, y) in [(ax[0], ay[1]), (ax[1], ay[1]), (ax[1], ay[0]), (ax[0], ay[0])] {
+    for (x, y) in [
+        (ax[0], ay[1]),
+        (ax[1], ay[1]),
+        (ax[1], ay[0]),
+        (ax[0], ay[0]),
+    ] {
         let c = l.op(Op::CompositeConstruct, v2i, &[x.0, y.0]);
         let out = l.bop(Op::LogicalOr, &[x.1, y.1]);
         taps.push((c, out));

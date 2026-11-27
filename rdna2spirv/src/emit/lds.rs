@@ -279,7 +279,10 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             Ok(())
         }
         // two exchanges at offset0 and offset1 (in elements, st64: 64 elements), the old values into vdst, vdst+n
-        "ds_wrxchg2_rtn_b32" | "ds_wrxchg2st64_rtn_b32" | "ds_wrxchg2_rtn_b64" | "ds_wrxchg2st64_rtn_b64" => {
+        "ds_wrxchg2_rtn_b32"
+        | "ds_wrxchg2st64_rtn_b32"
+        | "ds_wrxchg2_rtn_b64"
+        | "ds_wrxchg2st64_rtn_b64" => {
             let d = dst_reg.ok_or(())?;
             let words: u32 = if name.ends_with("b64") { 2 } else { 1 };
             let scale = 4 * words * if name.contains("st64") { 64 } else { 1 };
@@ -287,7 +290,11 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             let mut vals = Vec::new();
             for k in 0..2 {
                 let r = data_reg(k)?;
-                vals.push((0..words).map(|w| l.get(Reg::V(r + w as u8))).collect::<Vec<_>>());
+                vals.push(
+                    (0..words)
+                        .map(|w| l.get(Reg::V(r + w as u8)))
+                        .collect::<Vec<_>>(),
+                );
             }
             let merge = l.begin_if(go);
             for (k, &o) in offs.iter().enumerate() {

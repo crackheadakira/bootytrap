@@ -323,6 +323,18 @@ longer has to match it, only be correct. From then on the translator and the SPI
 the semantic tests and the game itself instead of by byte comparison. Until then nothing is "improved" in the port:
 a change that alters output is a parity failure, however good it is.
 
+## To optimize later: console mode (2026-11-27)
+
+A program with a whole-wave section VIctory's simulation can't express (`wave-section:unsimulated`, 82 FSPX
+programs, among them the slow `b04d38ea` and `4313990a`) is translated in console mode (`emit::translate_built`,
+`Lower::console`). Every invocation takes the console wave's blocks in code order, branches as the wave does
+(`wave_branch`: execz, vccz, scc over the whole mask) and predicates vector instructions on the EXEC data, so the
+sections run as written. That is the Python translator's model, with its cost: predicated code, so likely slower
+compiles and more GPU work than the per-lane form. Measure those programs (compile time, `vk_pipeline_check`) and
+narrow console mode to the region that needs it: from the per-lane branch before the section to where the lanes
+rejoin, the rest of the program per lane. The cause is structural, not the simulator alone: after a per-lane branch
+only some invocations are present, and a section reads lanes that went elsewhere.
+
 ## FSPX refusals fixed in the Python (2026-11-25), to port
 
 The 276 FSPX compute programs the title's pipelines failed on (run sp17), and the commits that fixed them in the
