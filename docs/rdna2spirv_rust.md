@@ -218,9 +218,18 @@ GPU suite passes 224/240 with the switch (16 skipped, run by other harnesses), a
 a barrier per exchange round, about one per compare, as the Python's without its planner. Coalescing independent
 exchanges into one round is the lever when it is too slow.
 
-## The parity port (superseded 2026-11-26)
+## The parity port (superseded 2026-11-26, removed 2026-11-27)
 
-Status: in progress. Ported and identical to the Python (2026-11-24/25):
+Removed 2026-11-27 (git history keeps it): `src/codegen/`, `src/ir.rs`, `src/prelude.rs`, `src/shader_meta.rs`,
+`src/pystr.rs`, `src/lane_masks.rs`, `src/synth.rs` and the `rdna2spirv` binary (`src/main.rs`). The index metadata
+they produced comes from `src/meta.rs`, an SGPR dataflow over VIctory's decoded program (no second listing parse);
+the sidecar readers moved to `src/sidecar.rs`. Against the old output: identical on the game corpus but for 3 extra
+descriptor strides; on FSPX the 8 programs the old parser refused get fields, and the rest differ where the new pass
+sees more (VCC used as a spill slot, the decoded register effects instead of operand positions): larger table extents,
+extra literal samplers, and `ptr64_lo` for waterfall pointers whose high dword is a carry. The table below and the
+phases are the history of that port.
+
+Status at the time: in progress. Ported and identical to the Python (2026-11-24/25):
 
 | Stage | Python | Rust | Checked on |
 |---|---|---|---|
@@ -457,6 +466,11 @@ Done the same day, outputs byte-identical (every module hash compared):
 - FSPX census 110.5 s -> 44.1 s, game compute 118.9 s -> 53.6 s (12 threads). FSPX now 2,713 of 2,713: the 8
   `amd_fidelityfx_upscaler_xbox_*` shaders the prelude refused ("fall-through into undecodable words") use
   `v_dot4_i32_i8`, which llvm-mc decodes for no desktop target; the code comes from the blob, so they translate.
+
+Later the same day (87ea26eb2, 169c078b9 and the parity-port removal), outputs checked as above: the structurizer
+computes its dominator trees once instead of per branch and checks violations from dominator-tree ranges, the
+metadata pass runs on the decoded program, and spirv-val stays the largest remaining cost (54% of a validated run).
+FSPX without validation 74 s -> 32.5 s, game set 86 s (12 threads).
 
 ## FSPX refusals fixed in the Python (2026-11-25), to port
 

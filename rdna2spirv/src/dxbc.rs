@@ -1,7 +1,6 @@
 //! The DXBC container next to a listing's folder: input/output signatures and the mesh PSV0 (`rdna2spirv.py`).
 
-use crate::codegen::{MsInfo, R, unsupported};
-use crate::prelude::{Unsupported, root_of};
+use crate::sidecar::{MsInfo, R, Unsupported, root_of, unsupported};
 
 fn u32_at(d: &[u8], o: usize) -> R<u32> {
     d.get(o..o + 4)
