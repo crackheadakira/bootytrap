@@ -63,6 +63,9 @@ inline void start_stall_watch();
 inline void write_list_file(const std::string& dir, const ListRecord& r, std::uint32_t done);
 
 inline void (*dump_inputs)(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) = nullptr;
+// Set by the first dump_inputs call (stall watch or device loss): a later one, after a reset lost VRAM, would only
+// overwrite it with what the reset left
+inline std::atomic<bool> inputs_dumped{false};
 // The captured dispatch's descriptors and buffers, GPU against title, as log lines (set by the Vulkan device)
 inline void (*probe_inputs)(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) = nullptr;
 // Saves 64 KiB pages (console VAs) into a dump folder as dump_inputs does, adding their range lines to its
@@ -199,6 +202,8 @@ inline void start_stall_watch() {
             if (reported || now - since < std::chrono::milliseconds(stall_ms)) continue;
             // Every list the GPU started and has not finished, the oldest first in the log: with several queues the
             // one that hangs need not be the oldest
+            std::array<std::uint32_t, 35> stuck_data{};
+            std::uintptr_t stuck_pipeline = 0;
             {
                 std::lock_guard lock(records_mutex);
                 for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
@@ -210,8 +215,18 @@ inline void start_stall_watch() {
                     BT_WARN("gpu markers", "list %llu has not finished, at command %u of %u (%ld ms after the oldest "
                             "stopped): %s %s\n", (unsigned long long)r.serial, d, r.count, stall_ms,
                             kind_name(r.kinds[d]), pipeline_name(r.pipelines[d]).c_str());
+                    const bool dispatch = r.kinds[d] == 23 || (r.kinds[d] == 21 && r.user_data[d][34] == ~0u);
+                    if (dispatch && !stuck_pipeline && d < r.user_data.size()) {
+                        stuck_data = r.user_data[d];
+                        stuck_pipeline = r.pipelines[d];
+                    }
                 }
             }
+            // The stuck dispatch's inputs, once a run, while the GPU still holds them: a hang the kernel resets
+            // without the title seeing a device loss (sp135) leaves no gpu-hang dump otherwise. Its own thread: the
+            // dump takes the submit mutex, which a stuck submission may hold.
+            if (stuck_pipeline && dump_inputs && !inputs_dumped.exchange(true))
+                std::thread([stuck_data, stuck_pipeline] { dump_inputs(stuck_data, stuck_pipeline); }).detach();
             reported = true;
         }
     }).detach();
@@ -335,7 +350,8 @@ inline void report() {
         const ListRecord& r = records[open[0].slot];
         // Dispatch, or ExecuteIndirect of dispatches (z = ~0: its arguments' address instead of group counts)
         if (open[0].done < r.count &&
-            (r.kinds[open[0].done] == 23 || (r.kinds[open[0].done] == 21 && r.user_data[open[0].done][34] == ~0u)))
+            (r.kinds[open[0].done] == 23 || (r.kinds[open[0].done] == 21 && r.user_data[open[0].done][34] == ~0u)) &&
+            !inputs_dumped.exchange(true))
             std::thread([data = r.user_data[open[0].done], p = r.pipelines[open[0].done]] { dump_inputs(data, p); })
                 .detach();
     }
