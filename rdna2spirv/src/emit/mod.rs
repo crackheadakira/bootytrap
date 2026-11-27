@@ -9,6 +9,7 @@ mod image;
 mod insn;
 mod joins;
 mod lds;
+mod mesh;
 mod pixel;
 mod valu16;
 mod vertex;

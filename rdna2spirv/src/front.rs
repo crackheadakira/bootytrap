@@ -16,6 +16,44 @@ pub struct Source {
     pub ps: Option<Ps>,
     pub vs: Option<Vs>,
     pub gs: Option<Gs>,
+    pub ms: Option<Ms>,
+}
+
+#[derive(Clone)]
+pub struct Ms {
+    /// PSV0: the HLSL group (lane n of the group is thread n), the output limits and group-shared bytes
+    pub size: [u32; 3],
+    pub threads: u32,
+    pub maxv: u32,
+    pub maxp: u32,
+    pub shared: u32,
+
+    /// pos1..pos3 as clip and cull distances (OSG1, as a vertex shader's)
+    pub layout: Vs,
+}
+
+// Mesh programs run as one NGG wave64 stage; PSV0 gives the group and its limits, triangles only
+// (tools/rdna2spirv.py)
+fn ms(path: &str, name: &str) -> Result<Ms, Unsupported> {
+    let psv = crate::dxbc::mesh_psv(path, name)?.ok_or_else(|| Unsupported("mesh PSV0".into()))?;
+    if psv.topology != 2 {
+        return Err(Unsupported(format!("mesh topology {}", psv.topology)));
+    }
+    if !(1..=1024).contains(&psv.threads)
+        || !(1..=256).contains(&psv.maxv)
+        || !(1..=512).contains(&psv.maxp)
+    {
+        return Err(Unsupported("mesh limits".into()));
+    }
+    let (x, y, z) = psv.size;
+    Ok(Ms {
+        size: [x as u32, y as u32, z as u32],
+        threads: psv.threads as u32,
+        maxv: psv.maxv as u32,
+        maxp: psv.maxp as u32,
+        shared: psv.shared as u32,
+        layout: pos_export_layout(&crate::dxbc::output_signature_full(path, name)?),
+    })
 }
 
 #[derive(Clone)]
@@ -269,6 +307,11 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
     } else {
         None
     };
+    let ms = if stage == "ms" {
+        Some(ms(path, &lst.name)?)
+    } else {
+        None
+    };
     Ok(Source {
         name: lst.name,
         stage,
@@ -280,6 +323,7 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
         ps,
         vs,
         gs,
+        ms,
     })
 }
 
@@ -362,6 +406,7 @@ pub fn compute_of_text(
         ps: None,
         vs: None,
         gs: None,
+        ms: None,
     })
 }
 

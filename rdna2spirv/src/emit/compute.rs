@@ -124,6 +124,7 @@ pub struct Lower<'a> {
     pub(super) frag: Option<super::pixel::Frag>,
     pub(super) vert: Option<super::vertex::Vert>,
     pub(super) geo: Option<super::geometry::Geo>,
+    pub(super) mesh: Option<super::mesh::Mesh>,
 
     /// Function-scope variables beyond the registers, with their initial value
     pub(super) fn_vars: Vec<(Id, Id, Option<Id>)>,
@@ -138,7 +139,8 @@ pub fn compute_module(
     console: &[bool],
 ) -> Result<Vec<u32>, String> {
     let cs = src.cs.as_ref();
-    if cs.is_none() && src.ps.is_none() && src.vs.is_none() && src.gs.is_none() {
+    if cs.is_none() && src.ps.is_none() && src.vs.is_none() && src.gs.is_none() && src.ms.is_none()
+    {
         return Err("not a compute, pixel, vertex or geometry program".into());
     }
     let pixel = src.ps.is_some();
@@ -295,7 +297,17 @@ pub fn compute_module(
             .iter()
             .flat_map(|b| &b.insts)
             .any(|i| i.name().starts_with("s_setreg")),
-        lds_len: super::lds::lds_dwords(p, cs.map_or(0, |c| c.lds_bytes)),
+        // A mesh program's group-shared size, grown to every constant offset (tools/rdna2spirv.py)
+        lds_len: match &src.ms {
+            Some(ms) => super::lds::lds_dwords(p, 0).map(|n| {
+                let mut n = n;
+                while n * 4 < ms.shared && n < 16384 {
+                    n *= 2;
+                }
+                n
+            }),
+            None => super::lds::lds_dwords(p, cs.map_or(0, |c| c.lds_bytes)),
+        },
         desc_cache: HashMap::new(),
         fmt_cache: HashMap::new(),
         scopes: Vec::new(),
@@ -304,6 +316,7 @@ pub fn compute_module(
         frag: src.ps.clone().map(|ps| super::pixel::Frag::new(ps, p)),
         vert: src.vs.clone().map(super::vertex::Vert::new),
         geo: src.gs.clone().map(super::geometry::Geo::new),
+        mesh: src.ms.clone().map(|ms| super::mesh::Mesh::new(ms, p)),
         fn_vars: Vec::new(),
     };
     let preds: Vec<usize> = l
@@ -318,7 +331,15 @@ pub fn compute_module(
     let first = l.m.id();
     l.m.emit(Op::Label, &[first]);
     l.new_block();
+    if l.mesh.is_some() {
+        l.mesh_setup();
+    }
     l.entry_setup();
+    if l.mesh.is_some()
+        && natural.is_some_and(|g| g.nodes.iter().filter(|n| n.term == Term::Return).count() > 1)
+    {
+        return Err("a mesh program with several exits".into());
+    }
     if l.frag.as_ref().is_some_and(|f| f.pops) {
         if natural.is_some_and(|g| g.nodes.iter().filter(|n| n.term == Term::Return).count() > 1) {
             return Err("a POPS interlock with several exits".into());
@@ -392,6 +413,14 @@ pub fn compute_module(
         None if l.vert.is_some() => {
             l.m.entry_point(ExecutionModel::Vertex, main, "main", &interface);
         }
+        None if l.mesh.is_some() => {
+            let ms = l.mesh.as_ref().expect("mesh").facts.clone();
+            l.m.entry_point(ExecutionModel::MeshEXT, main, "main", &interface);
+            l.m.execution_mode(main, ExecutionMode::LocalSize, &ms.size);
+            l.m.execution_mode(main, ExecutionMode::OutputVertices, &[ms.maxv]);
+            l.m.execution_mode(main, ExecutionMode::OutputPrimitivesEXT, &[ms.maxp]);
+            l.m.execution_mode(main, ExecutionMode::OutputTrianglesEXT, &[]);
+        }
         None if l.geo.is_some() => {
             l.need(Capability::Geometry);
             l.m.entry_point(ExecutionModel::Geometry, main, "main", &interface);
@@ -420,8 +449,9 @@ pub fn compute_module(
 
 // s0..s31, then heap_base and code_base as dword pairs: runtime/src/vulkan_replay.h ShaderUserData
 fn push_block(m: &mut Module, t: &Types) -> Id {
+    // Its own type: the stride decoration must not reach another uint[32] (LDS, a Workgroup array, has none)
     let n32 = m.constant(t.uint, 32);
-    let arr = m.array(t.uint, n32);
+    let arr = m.array_unique(t.uint, n32);
     m.decorate(arr, Decoration::ArrayStride, &[4]);
     let st = m.struct_type(&[arr, t.uint, t.uint, t.uint, t.uint]);
     m.decorate(st, Decoration::Block, &[]);
@@ -985,6 +1015,7 @@ impl Lower<'_> {
         for &(reg, value) in &inputs {
             let x = match reg {
                 Reg::V(0 | 1) | Reg::S(3) if self.geo.is_some() => self.gs_input(reg),
+                Reg::V(5) | Reg::S(3) if self.mesh.is_some() => self.ms_input(reg),
                 Reg::S(c) if u32::from(c) < user => {
                     let (zero, idx) = (self.u(0), self.u(u32::from(c)));
                     let p = self
@@ -1328,6 +1359,7 @@ impl Lower<'_> {
                     self.m.emit(Op::Switch, &ops);
                 }
                 Term::Return => {
+                    self.mesh_end();
                     self.pixel_end();
                     self.m.emit(Op::Return, &[]);
                 }
@@ -1366,6 +1398,7 @@ impl Lower<'_> {
         self.m.emit(Op::Label, &[start]);
         self.new_block();
         self.items(terms, items);
+        self.mesh_end();
         self.pixel_end();
         self.m.emit(Op::Return, &[]);
     }
