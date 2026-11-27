@@ -88,6 +88,11 @@ bool detile_page(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::ui
                  std::uint32_t& tile_x, std::uint32_t& tile_y);
 }
 
+namespace rt::d3d12 {
+void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_t size);
+bool import_title_page(void* section, std::uint64_t offset, std::uint64_t& memory, std::uint64_t& memory_offset);
+}
+
 namespace rt::d3d12_xs {
 namespace {
 
@@ -1160,6 +1165,9 @@ void rect_corner(const D3D12_INPUT_ELEMENT_DESC& e, const std::uint8_t* v0, cons
 
 bool diag_xmem_backing(std::uint64_t va, void*& section, std::uint64_t& offset);
 bool diag_gpu_view_backing(std::uint64_t va, void*& section, std::uint64_t& offset);
+void bvh_watch_bind(std::uint32_t list, void* pipeline, UINT param, std::uint64_t va);
+void bvh_watch_dispatch(std::uint32_t list, void* pipeline);
+void bvh_coherent_bind(void* pipeline, std::uint64_t va);
 namespace list_probe {
 
 // {c3827890-4024-474c-98cf-645b51dc4874}
@@ -2484,6 +2492,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 14:
         table_reach(self, self->compute_bound);
         trace_captured_dispatch(self);
+        bvh_watch_dispatch(self->id, self->pipeline);
         l->Dispatch(UINT(a1), UINT(a2), UINT(a3));
         break;
     case 80: {
@@ -2493,6 +2502,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         // them as groups ran 32 or 64 times their threads over the BVH they rewrite in place (h14, h15)
         table_reach(self, self->compute_bound);
         trace_captured_dispatch(self);
+        bvh_watch_dispatch(self->id, self->pipeline);
         UINT x = UINT(a1), y = UINT(a2), z = UINT(a3);
         if (a4 & 0x20) {
             std::array<std::uint32_t, 3> group{};
@@ -2560,6 +2570,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
               // builder's root UAVs were never bound, so its passes read zeros)
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
         d3d12::sync_title_mirror(a2, 4u << 20);  // a root view has no size: the table buffers' 4 MiB cap
+        bvh_coherent_bind(self->pipeline, a2);
+        bvh_watch_bind(self->id, self->pipeline, UINT(a1), a2);
         l->SetComputeRootUnorderedAccessView(UINT(a1), a2);
         break;
     case 20: {
@@ -3021,6 +3033,209 @@ bool diag_gpu_view_backing(std::uint64_t va, void*& section, std::uint64_t& offs
     offset = it->second.second;
     return true;
 }
+// DEBUG (crash A, BOOTYTRAP_BVH_WATCH=1): XboxBvhBuilder's in-place passes, watched as their lists are recorded.
+// A LeafRehydration of a structure already rehydrated (its header word read through the title's CPU view, and the
+// DirectStorage writes into its pages since the first time), the pages the bvh/ passes write through root UAVs, and
+// DirectStorage writes into those pages, whose window copies are then copied again over what the GPU wrote.
+namespace bvh_watch {
+bool on() {
+    static const bool v = [] {
+        const char* e = std::getenv("BOOTYTRAP_BVH_WATCH");
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+std::mutex mutex;
+using Key = std::pair<void*, std::uint64_t>;  // the page's section and offset: what DirectStorage's writes name
+std::map<Key, std::uint64_t> pages;           // pages bvh/ passes write -> DirectStorage writes into them since
+std::set<std::uint64_t> page_vas;
+std::uint64_t ds_over = 0;
+struct Structure {
+    std::uint32_t passes = 0;
+    std::uint32_t first_list = 0;
+    std::uint64_t ds_at_first = 0;
+    std::uint64_t first_va = 0;
+};
+// By the header's physical page and its offset in it: window copies belong to pages, which the title can map at
+// several VAs
+std::map<Key, Structure> rehydrated;
+std::size_t next_report = 64;
+
+bool page_key(std::uint64_t page, Key& key) {
+    void* section = nullptr;
+    std::uint64_t offset = 0;
+    if (!diag_gpu_view_backing(page, section, offset) && !diag_xmem_backing(page, section, offset)) return false;
+    key = {section, offset};
+    return true;
+}
+
+// The first two words of the header at `va` as the title's CPU reads them (XboxBvhBuilder reads the raw VA), zeros
+// where nothing is readable
+bool header(std::uint64_t va, std::uint32_t (&w)[2]) {
+    std::uint8_t bytes[8] = {};
+    rt::d3d12::copy_readable(bytes, va, 8);
+    std::memcpy(w, bytes, 8);
+    return w[0] || w[1];
+}
+std::unordered_map<std::uint32_t, std::uint64_t> source;  // list -> root UAV 1 last bound by a bvh/ pass
+}  // namespace bvh_watch
+
+void bvh_watch_bind(std::uint32_t list, void* pipeline, UINT param, std::uint64_t va) {
+    if (!bvh_watch::on() || !va || !pipeline) return;
+    const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(pipeline));
+    if (name.rfind("bvh/", 0) != 0) return;
+    std::uint32_t w[2] = {};
+    const bool have = bvh_watch::header(va, w);
+    // An XboxBvh4Header (version 6 in the low half of flags) gives the structure's size; else one page
+    const std::uint64_t bytes = have && (w[0] & 0xFFFF) == 6 ? 64 * (std::uint64_t(w[1]) + 1) : 0x10000;
+    std::vector<std::pair<std::uint64_t, bvh_watch::Key>> keys;
+    for (std::uint64_t page = va & ~std::uint64_t(0xFFFF); page < va + bytes; page += 0x10000) {
+        bvh_watch::Key key;
+        if (bvh_watch::page_key(page, key)) keys.push_back({page, key});
+    }
+    std::lock_guard lock(bvh_watch::mutex);
+    std::uint64_t ds = 0;
+    for (const auto& [page, key] : keys) {
+        bvh_watch::page_vas.insert(page);
+        ds += bvh_watch::pages.emplace(key, 0).first->second;
+    }
+    if (param == 1) bvh_watch::source[list] = va;
+    if (bvh_watch::page_vas.size() >= bvh_watch::next_report) {
+        bvh_watch::next_report *= 2;
+        std::size_t runs = 0;
+        std::uint64_t last = 0;
+        for (const std::uint64_t page : bvh_watch::page_vas) {
+            if (!runs || page != last + 0x10000) ++runs;
+            last = page;
+        }
+        BT_WARN("bvh watch", "%zu pages (%zu MiB) written by bvh/ passes in %zu runs of contiguous VAs, %zu section "
+                "pages; %zu structures rehydrated; DirectStorage wrote into those pages %llu times\n",
+                bvh_watch::page_vas.size(), bvh_watch::page_vas.size() >> 4, runs, bvh_watch::pages.size(),
+                bvh_watch::rehydrated.size(), (unsigned long long)bvh_watch::ds_over);
+    }
+}
+
+// A LeafRehydration dispatch: its Source (root UAV 1) rehydrated by an earlier one is the in-place double pass
+void bvh_watch_dispatch(std::uint32_t list, void* pipeline) {
+    if (!bvh_watch::on() || !pipeline) return;
+    if (bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(pipeline)) != "bvh/LeafRehydration")
+        return;
+    std::uint64_t va = 0;
+    {
+        std::lock_guard lock(bvh_watch::mutex);
+        const auto it = bvh_watch::source.find(list);
+        if (it == bvh_watch::source.end()) return;
+        va = it->second;
+    }
+    std::uint32_t w[2] = {};
+    const bool have = bvh_watch::header(va, w);
+    std::vector<bvh_watch::Key> keys;
+    const std::uint64_t bytes = have && (w[0] & 0xFFFF) == 6 ? 64 * (std::uint64_t(w[1]) + 1) : 0x10000;
+    for (std::uint64_t page = va & ~std::uint64_t(0xFFFF); page < va + bytes; page += 0x10000) {
+        bvh_watch::Key key;
+        if (bvh_watch::page_key(page, key)) keys.push_back(key);
+    }
+    std::lock_guard lock(bvh_watch::mutex);
+    std::uint64_t ds = 0;
+    for (const bvh_watch::Key& key : keys)
+        if (const auto p = bvh_watch::pages.find(key); p != bvh_watch::pages.end()) ds += p->second;
+    if (keys.empty()) return;
+    const bvh_watch::Key at{keys.front().first, keys.front().second + (va & 0xFFFF)};
+    bvh_watch::Structure& st = bvh_watch::rehydrated[at];
+    if (st.passes++ == 0) {
+        st.first_list = list;
+        st.ds_at_first = ds;
+        st.first_va = va;
+        return;
+    }
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 64)
+        BT_WARN("bvh watch", "L%u rehydrates the structure at section %p + 0x%llx again (pass %u, VA 0x%llx, first at "
+                "VA 0x%llx in L%u): title header flags 0x%08x (%s), DirectStorage wrote its pages %llu times since\n",
+                list, at.first, (unsigned long long)at.second, st.passes, (unsigned long long)va,
+                (unsigned long long)st.first_va, st.first_list, w[0],
+                have ? ((w[0] & 0x1000000) ? "dehydrated" : "rehydrated") : "unreadable",
+                (unsigned long long)(ds - st.ds_at_first));
+}
+
+// DirectStorage's writes into pages bvh/ passes write: the window copies them again over the GPU's results
+void bvh_watch_written(const rt::xmem::GpuPageEvent* events, std::size_t n) {
+    if (!bvh_watch::on() || !n) return;
+    std::lock_guard lock(bvh_watch::mutex);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto it = bvh_watch::pages.find({events[i].section, events[i].offset});
+        if (it == bvh_watch::pages.end()) continue;
+        ++it->second;
+        if (++bvh_watch::ds_over <= 32)
+            BT_WARN("bvh watch", "DirectStorage wrote a page bvh/ passes write (section %p + 0x%llx): its window copy "
+                    "is copied again over the GPU's writes\n", events[i].section, (unsigned long long)events[i].offset);
+    }
+}
+
+// Slot 31's pages the GPU writes in place, bound to the title's own memory (bvh_coherent_bind): (section, offset) ->
+// (imported VkDeviceMemory, offset), and the VAs bound so
+std::map<std::pair<void*, std::uint64_t>, std::pair<void*, std::uint64_t>> g_gpu_view_imported;
+std::unordered_set<std::uint64_t> g_gpu_view_direct;
+
+// A bvh/ pass's root UAV over slot 31's pages: XboxBvhBuilder rehydrates and copies BVHs in place there, and the game
+// reads their headers on the CPU to pick what to rehydrate (gfx::Bvh_RehydrateDehydrated, crash A). Those pages are
+// bound to the title's own memory from now on, imported (rt::d3d12::import_title_page), instead of a window copy the
+// CPU never sees: the structure the header at `va` gives, else the 4 MiB a root view is taken to reach.
+// BOOTYTRAP_BVH_COHERENT=0 keeps the copies.
+void bvh_coherent_bind(void* pipeline, std::uint64_t va) {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_BVH_COHERENT");
+        return !(v && v[0] == '0');
+    }();
+    if (!on || !va || !pipeline) return;
+    if (bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(pipeline)).rfind("bvh/", 0) != 0) return;
+    constexpr std::uint64_t kPage = 0x10000;
+    std::vector<std::pair<std::uint64_t, std::pair<void*, std::uint64_t>>> todo;
+    std::uint32_t header[2] = {};
+    {
+        std::lock_guard lock(g_gpu_pages_mutex);
+        const auto first = g_gpu_view_pages.find(va & ~(kPage - 1));
+        if (first == g_gpu_view_pages.end()) return;  // not slot 31's: slab memory or the arena, already shared
+        std::uint64_t size = 0;
+        if (g_gpu_pages.section_view && (va & (kPage - 1)) <= kPage - 8)
+            if (const auto* view = static_cast<const std::uint8_t*>(g_gpu_pages.section_view(first->second.first, size));
+                view && first->second.second + kPage <= size)
+                std::memcpy(header, view + first->second.second + (va & (kPage - 1)), 8);
+        const std::uint64_t bytes = (header[0] & 0xFFFF) == 6 ? 64 * (std::uint64_t(header[1]) + 1) : 4u << 20;
+        for (std::uint64_t page = va & ~(kPage - 1); page < va + bytes; page += kPage) {
+            if (g_gpu_view_direct.count(page)) continue;
+            const auto it = g_gpu_view_pages.find(page);
+            if (it != g_gpu_view_pages.end()) todo.push_back({page, it->second});
+        }
+    }
+    if (todo.empty()) return;
+    // Imported outside the lock: the import takes the section view, which takes g_gpu_pages_mutex
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> imported(todo.size());
+    std::vector<bool> ok(todo.size());
+    for (std::size_t i = 0; i < todo.size(); ++i)
+        ok[i] = rt::d3d12::import_title_page(todo[i].second.first, todo[i].second.second, imported[i].first,
+                                             imported[i].second);
+    std::lock_guard lock(g_gpu_pages_mutex);
+    std::size_t bound = 0;
+    for (std::size_t i = 0; i < todo.size(); ++i) {
+        if (!ok[i]) continue;
+        const auto it = g_gpu_view_pages.find(todo[i].first);
+        if (it == g_gpu_view_pages.end() || it->second != todo[i].second || g_gpu_view_direct.count(todo[i].first))
+            continue;  // slot 31 changed it meanwhile
+        void* const memory = reinterpret_cast<void*>(imported[i].first);
+        g_gpu_view_imported[todo[i].second] = {memory, imported[i].second};
+        g_gpu_view_events.push_back({todo[i].first, memory, imported[i].second, true});
+        g_gpu_view_direct.insert(todo[i].first);
+        ++bound;
+    }
+    static std::size_t next_report = 64;
+    if (g_gpu_view_direct.size() >= next_report) {
+        next_report *= 2;
+        BT_INFO("d3d12_xs", "BVH pages bound to the title's own memory: %zu\n", g_gpu_view_direct.size());
+    }
+    (void)bound;
+}
+
 std::atomic<std::uint64_t> g_gpu_view_epoch{0};
 // The page VAs slot 31 mapped or unmapped since the textures last looked (under g_gpu_pages_mutex): the refresh looks
 // up again only the title textures over them.
@@ -3032,6 +3247,7 @@ void pull_written_locked() {
     if (!g_gpu_pages_listening || !g_gpu_pages.take_written) return;
     const std::size_t first = g_written_for_window.size();
     g_gpu_pages.take_written(g_written_for_window);
+    bvh_watch_written(g_written_for_window.data() + first, g_written_for_window.size() - first);
     g_written_for_textures.insert(g_written_for_textures.end(), g_written_for_window.begin() + std::ptrdiff_t(first),
                                   g_written_for_window.end());
 }
@@ -3053,7 +3269,8 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
             const GpuPageRange range = batches[b].ranges[r];
             for (std::uint32_t i = 0; i < range.count; ++i, va += kPage) {
                 if (range.kind == 2) {
-                    g_gpu_view_events.push_back({va, nullptr, 0});
+                    // a page bound to the title's own memory (bvh_coherent) is unbound as a slab page is
+                    g_gpu_view_events.push_back({va, nullptr, 0, g_gpu_view_direct.erase(va) != 0});
                     g_view_changed_for_textures.push_back(va);
                     g_gpu_view_pages.erase(va);
                     ++unmapped;
@@ -3066,7 +3283,13 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                     ++missing;
                     continue;
                 }
-                g_gpu_view_events.push_back({va, section, offset});
+                if (const auto d = g_gpu_view_imported.find({section, offset}); d != g_gpu_view_imported.end()) {
+                    g_gpu_view_events.push_back({va, d->second.first, d->second.second, true});
+                    g_gpu_view_direct.insert(va);
+                } else {
+                    if (g_gpu_view_direct.erase(va)) g_gpu_view_events.push_back({va, nullptr, 0, true});
+                    g_gpu_view_events.push_back({va, section, offset});
+                }
                 g_view_changed_for_textures.push_back(va);
                 g_gpu_view_pages[va] = {section, offset};
                 ++mapped;
@@ -6778,7 +7001,8 @@ void take_gpu_page_events(std::vector<rt::xmem::GpuPageEvent>& out) {
     out.insert(out.end(), g_gpu_view_events.begin(), g_gpu_view_events.end());
     g_gpu_view_events.clear();
     pull_written_locked();
-    for (const auto& e : g_written_for_window) out.push_back({~std::uint64_t(0), e.section, e.offset});
+    for (const auto& e : g_written_for_window)
+        out.push_back({~std::uint64_t(0), e.section, e.offset, false, e.begin, e.end});
     g_written_for_window.clear();
 }
 
