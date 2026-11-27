@@ -952,7 +952,7 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
             values[res] = old
         elif op == "OpSelect":
             if not isinstance(val(a[1]), bool):
-                raise UnsupportedConstruct("OpSelect with a non-scalar-bool condition")
+                raise UnsupportedConstruct(f"OpSelect with a non-scalar-bool condition: {a[1]} = {val(a[1])!r}")
             values[res] = val(a[2]) if val(a[1]) else val(a[3])
         elif op == "OpCopyObject":
             values[res] = val(a[1])
@@ -1097,12 +1097,12 @@ def _invocation(text, inputs, push_constants, memory, step=False, workgroup=None
             # refuses it, as it does a subgroup operation: a barrier belongs to a workgroup.
             yield (op, pc - 1, None, None)
         elif op == "OpGroupNonUniformBroadcastFirst":
-            if types.t[a[0]][0] != "int" or val(a[1]) != 3:
-                raise UnsupportedConstruct("OpGroupNonUniformBroadcastFirst other than a Subgroup-scope integer")
+            if types.t[a[0]][0] not in ("int", "bool", "float") or val(a[1]) != 3:
+                raise UnsupportedConstruct("OpGroupNonUniformBroadcastFirst other than a Subgroup-scope scalar")
             values[res] = yield (op, pc - 1, val(a[2]), None)
         elif op in ("OpGroupNonUniformShuffle", "OpGroupNonUniformBroadcast"):
-            if types.t[a[0]][0] != "int" or val(a[1]) != 3:
-                raise UnsupportedConstruct(f"{op} other than a Subgroup-scope integer")
+            if types.t[a[0]][0] not in ("int", "bool", "float") or val(a[1]) != 3:
+                raise UnsupportedConstruct(f"{op} other than a Subgroup-scope scalar")
             values[res] = yield (op, pc - 1, val(a[2]), val(a[3]))
         elif op == "OpGroupNonUniformBallot":
             # OpGroupNonUniformBallot <uvec4 type> <scope> <bool predicate>
