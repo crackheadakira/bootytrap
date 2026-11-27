@@ -1821,7 +1821,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             } else {
                 l.src_f(v, 2)?
             };
-            let r = l.ext(l.t.float, Glsl::Fma, &[a, b, c]);
+            let r = l.fma(a, b, c);
             let r = l.out_f(v, r);
             l.write_v(&w, 0, r)
         }
@@ -2339,7 +2339,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
                 let m = l.fop(Op::FMul, &[c, scale]);
                 let re = l.ext(l.t.float, Glsl::RoundEven, &[m]);
                 let nm = l.fop(Op::FNegate, &[m]);
-                let e = l.ext(l.t.float, Glsl::Fma, &[c, scale, nm]);
+                let e = l.fma(c, scale, nm);
                 let fl = l.ext(l.t.float, Glsl::Floor, &[m]);
                 let fr = l.fop(Op::FSub, &[m, fl]);
                 let khalf = l.fk(0.5);

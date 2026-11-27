@@ -166,7 +166,8 @@ def translate_tests(work, names):
         else:
             (work / (n + ".dxbc")).write_bytes(bytes(32))  # chunk count 0
     if uses_rust_translator():
-        return subprocess.run([rust_translator(), str(disasm), "--out", str(spirv)]).returncode
+        fma = ["--fma", os.environ["BOOTYTRAP_FMA"]] if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact") else []
+        return subprocess.run([rust_translator(), str(disasm), "--out", str(spirv)] + fma).returncode
     cmd = [sys.executable, "-I", TRANSLATOR, disasm, "--out", spirv]
     if os.environ.get("BOOTYTRAP_W64_EMULATE") == "1":   # wave64 on 32-wide subgroups (compute shaders only)
         cmd.append("--wave64-emulate")
@@ -190,11 +191,9 @@ PYTHON_ONLY = ("BOOTYTRAP_W64_EMULATE", "BOOTYTRAP_BARY_FALLBACK", "BOOTYTRAP_F1
 
 
 def uses_rust_translator():
-    """The Rust translator (rdna2spirv2) unless BOOTYTRAP_TRANSLATOR=python, a Python-only switch or a --fma other
-    than glsl asks for the Python's, as make_game.py decides."""
+    """The Rust translator (rdna2spirv2) unless BOOTYTRAP_TRANSLATOR=python or a Python-only switch asks for the
+    Python's, as make_game.py decides."""
     if os.environ.get("BOOTYTRAP_TRANSLATOR", "rust") == "python":
-        return False
-    if os.environ.get("BOOTYTRAP_FMA") in ("khr", "exact"):
         return False
     return not any((os.environ.get(k) or "").strip().lower() in ("1", "true", "yes", "on") for k in PYTHON_ONLY)
 

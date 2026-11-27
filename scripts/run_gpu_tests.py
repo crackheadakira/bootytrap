@@ -896,6 +896,8 @@ def run_suite(a, work: str) -> int:
                                            or TEXOFF_FALLBACK or MESH_COMPUTE or pc_tail_ubo()):
             # The Rust translator (the default): it validates and writes the index itself
             cmd = [rust_translator(), selected_disasm, "--out", spirv_dir] + (["--no-validate"] if no_validate else [])
+            if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact"):
+                cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
         rc, out = run_cmd(cmd, gpu=False)
     print("=== translator ===")
     print(out)
