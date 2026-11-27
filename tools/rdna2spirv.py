@@ -16776,6 +16776,10 @@ def _text_over_encodings(mc_command, text, encodings):
     return text
 
 
+class InvalidSpirv(AssertionError):
+    """The Rust translator's module failed spirv-val: a translator bug, never an expected refusal."""
+
+
 class RustGen:
     """translate.last_gen for a Rust translation: its index entry, which shader_meta returns, and the fields of it
     tests read off the Python translator's generator."""
@@ -16844,9 +16848,11 @@ def rust_translate(path):
         if WAVE64_EMULATE:
             fma.append("--wave64-emulate")
         # the production run (module and index entry); the census run only for why a program is refused
-        subprocess.run([exe, os.path.join(tmp, "disasm"), "--out", out, "--no-validate"] + fma,
-                       capture_output=True, text=True)
+        prod = subprocess.run([exe, os.path.join(tmp, "disasm"), "--out", out] + fma, capture_output=True, text=True)
         spv = os.path.join(out, name + ".spv")
+        invalid = [ln.strip() for ln in prod.stdout.splitlines() if "INVALID" in ln]
+        if invalid:
+            raise InvalidSpirv("rust: " + invalid[0])
         if not os.path.isfile(spv):
             run = subprocess.run([exe, os.path.join(tmp, "disasm"), "--emit", os.path.join(tmp, "why"), "--why"] + fma,
                                  capture_output=True, text=True)
