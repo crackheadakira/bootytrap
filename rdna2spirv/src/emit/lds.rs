@@ -220,18 +220,24 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             let mine = l.bop(Op::IEqual, &[me, first]);
             let lead = l.bop(Op::LogicalAnd, &[on, mine]);
             let zero = l.u(0);
-            l.set(Reg::S(APPEND), zero);
-            let merge = l.begin_if(lead);
-            let m0 = l.get(Reg::S(124));
-            let km = l.u(0xFFFF);
-            let base = l.uop(Op::BitwiseAnd, &[m0, km]);
-            let p = l.lds_word(base, off16)?;
-            let kind = if name == "ds_append" { "add" } else { "sub" };
-            let old = l.lds_atomic(p, kind, count, None)?;
-            l.set(Reg::S(APPEND), old);
-            l.end_if(merge);
+            // emulated: the atomic once, in the pass before the broadcast's exchange (emulate.rs)
+            let replay = l.emu_replaying();
+            let from = l.m.effects;
+            if !replay {
+                l.set(Reg::S(APPEND), zero);
+                let merge = l.begin_if(lead);
+                let m0 = l.get(Reg::S(124));
+                let km = l.u(0xFFFF);
+                let base = l.uop(Op::BitwiseAnd, &[m0, km]);
+                let p = l.lds_word(base, off16)?;
+                let kind = if name == "ds_append" { "add" } else { "sub" };
+                let old = l.lds_atomic(p, kind, count, None)?;
+                l.set(Reg::S(APPEND), old);
+                l.end_if(merge);
+            }
+            l.emu_own(from);
             // Every lane on reads the leader's result; the leader is the subgroup's first running lane
-            let got = l.get(Reg::S(APPEND));
+            let got = if replay { zero } else { l.get(Reg::S(APPEND)) };
             let r = l.broadcast(got, first);
             l.put_vgpr(d, guard, r);
             Ok(())

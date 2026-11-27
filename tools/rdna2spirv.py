@@ -16773,6 +16773,8 @@ def rust_translate(path):
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rdna2spirv", "target", "release", "rdna2spirv2")
         out = os.path.join(tmp, "rust")
         fma = ["--fma", "khr" if FMA_KHR else "exact"] if FMA_KHR or FMA_EXACT else []
+        if WAVE64_EMULATE:
+            fma.append("--wave64-emulate")
         # the production run (module and index entry); the census run only for why a program is refused
         subprocess.run([exe, os.path.join(tmp, "disasm"), "--out", out, "--no-validate"] + fma,
                        capture_output=True, text=True)

@@ -19,9 +19,9 @@ The comment at the top of each .asm says which test program to run on the result
 With BOOTYTRAP_FMA=khr (or glsl, or exact), the fused multiply-adds are translated with --fma khr (OpFmaKHR, which needs
 VK_KHR_shader_fma; the test programs enable it when the device has it, else they exit 77), --fma glsl, or --fma exact
 (a single rounding built from plain f32 ops, for a driver that splits GLSL Fma and has no VK_KHR_shader_fma).
-With BOOTYTRAP_W64_EMULATE=1 the wave64 compute shaders are translated with --wave64-emulate.
+With BOOTYTRAP_W64_EMULATE=1 the wave64 compute and mesh shaders are translated with --wave64-emulate.
 The Rust translator (rdna2spirv2, built with cargo) translates the tests and writes their index; BOOTYTRAP_TRANSLATOR=python
-translates with tools/rdna2spirv.py instead, as does BOOTYTRAP_W64_EMULATE=1 until the Rust translator has it.
+translates with tools/rdna2spirv.py instead.
 """
 import json
 import os
@@ -159,7 +159,8 @@ def translate_tests(work, names):
             (work / (n + ".dxbc")).write_bytes(bytes(32))  # chunk count 0
     if uses_rust_translator():
         fma = ["--fma", os.environ["BOOTYTRAP_FMA"]] if os.environ.get("BOOTYTRAP_FMA") in ("glsl", "khr", "exact") else []
-        return subprocess.run([rust_translator(), str(disasm), "--out", str(spirv)] + fma).returncode
+        emulate = ["--wave64-emulate"] if os.environ.get("BOOTYTRAP_W64_EMULATE") == "1" else []
+        return subprocess.run([rust_translator(), str(disasm), "--out", str(spirv)] + fma + emulate).returncode
     cmd = [sys.executable, "-I", TRANSLATOR, disasm, "--out", spirv]
     if os.environ.get("BOOTYTRAP_W64_EMULATE") == "1":   # wave64 on 32-wide subgroups (compute shaders only)
         cmd.append("--wave64-emulate")
@@ -168,16 +169,9 @@ def translate_tests(work, names):
     return subprocess.run(cmd).returncode
 
 
-# Switches only the Python translator (tools/rdna2spirv.py) has; set, the tests are translated by it
-PYTHON_ONLY = ("BOOTYTRAP_W64_EMULATE",)
-
-
 def uses_rust_translator():
-    """The Rust translator (rdna2spirv2) unless BOOTYTRAP_TRANSLATOR=python or a Python-only switch asks for the
-    Python's, as make_game.py decides."""
-    if os.environ.get("BOOTYTRAP_TRANSLATOR", "rust") == "python":
-        return False
-    return not any((os.environ.get(k) or "").strip().lower() in ("1", "true", "yes", "on") for k in PYTHON_ONLY)
+    """The Rust translator (rdna2spirv2) unless BOOTYTRAP_TRANSLATOR=python, as make_game.py decides."""
+    return os.environ.get("BOOTYTRAP_TRANSLATOR", "rust") != "python"
 
 
 def rust_translator():

@@ -145,11 +145,22 @@ pub fn entry(path: &str, src: &Source, e: &Emitted, build: Result<Json, String>)
     put("features", json!(feats));
     put("bindings", json!(module.bindings));
     put("push_constant_bytes", json!(144));
-    put("subgroup_size", json!(if src.wave64 { 64 } else { 32 }));
+    put(
+        "subgroup_size",
+        if info.emulated {
+            Value::Null
+        } else {
+            json!(if src.wave64 { 64 } else { 32 })
+        },
+    );
     put(
         "wave64_emulated",
-        json!(src.wave64 && matches!(src.stage.as_str(), "vs" | "ps" | "gs")),
+        json!(src.wave64 && (matches!(src.stage.as_str(), "vs" | "ps" | "gs") || info.emulated)),
     );
+    if info.emulated {
+        // no subgroup operation: the cross-lane data goes through x_buf in workgroup memory
+        put("wave64_exchange", json!("workgroup"));
+    }
     if module.sample_offset {
         put("needs_maintenance8", json!(true));
     }

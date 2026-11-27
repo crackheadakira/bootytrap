@@ -90,7 +90,8 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         }
         _ => Err(()),
     };
-    if done.is_err() {
+    // the rest of an emulated instruction's pass after its exchange never runs (emulate.rs)
+    if done.is_err() && !l.emu_sent() {
         let suffix = match &inst.fields {
             Fields::Valu(v) if v.dpp.is_some() => "+dpp",
             Fields::Valu(v) if v.sdwa.is_some() => "+sdwa",
@@ -1532,9 +1533,22 @@ impl Lower<'_> {
     // A lane-mask result (compare, carry): the lanes where it holds among those running, as data, and the lane's
     // own bit for the Bools
     pub(super) fn write_mask(&mut self, inst: &Inst, w: &V, dst: Option<Operand>, bit: Id) -> R {
+        self.write_mask_after(inst, w, dst, bit, |_| Ok(()))
+    }
+
+    // write_mask, with `first` writing the instruction's other results between the ballot and the mask
+    pub(super) fn write_mask_after(
+        &mut self,
+        inst: &Inst,
+        w: &V,
+        dst: Option<Operand>,
+        bit: Id,
+        first: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         let g = self.guard_bool(w);
         let on = self.bop(Op::LogicalAnd, &[g, bit]);
         let (lo, hi) = self.ballot(on);
+        first(self)?;
         let code = match dst {
             Some(Operand::Scalar { code, .. }) => code,
             _ => return Err(()),
@@ -2408,9 +2422,10 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
                 // the unsigned sum wrapped: r < p
                 l.bop(Op::ULessThan, &[r, p])
             };
-            l.write_v(&w, 0, r_lo)?;
-            l.write_v(&w, 1, r_hi)?;
-            l.write_mask(inst, &w, v.carry, bit64)
+            l.write_mask_after(inst, &w, v.carry, bit64, |l| {
+                l.write_v(&w, 0, r_lo)?;
+                l.write_v(&w, 1, r_hi)
+            })
         }
         "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
         | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" | "v_addc_co_u32" | "v_subb_co_u32"
@@ -2436,8 +2451,8 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             if v.clamp {
                 return Err(());
             }
-            l.write_v(&w, 0, lo)?;
-            l.write_mask(inst, &w, v.carry, carry)
+            // the carry mask's ballot before any write: an emulated exchange replays the instruction (emulate.rs)
+            l.write_mask_after(inst, &w, v.carry, carry, |l| l.write_v(&w, 0, lo))
         }
         "v_cubema_f32" | "v_cubeid_f32" | "v_cubesc_f32" | "v_cubetc_f32" => {
             // tools/rdna2spirv.py: major axis Z if |z| >= |x|, |y|, else Y if |y| >= |x|, else X; faces +X0 -X1 +Y2

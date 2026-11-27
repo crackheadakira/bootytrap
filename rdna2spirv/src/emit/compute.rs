@@ -12,7 +12,7 @@ use crate::spirv::enums::{
 };
 use crate::structurize::{Graph, Merge, Origin, Term};
 
-const PC_END: u32 = u32::MAX;
+pub(super) const PC_END: u32 = u32::MAX;
 
 /// MODE.FP_ROUND[3:2] as the program last wrote it: 0 nearest even, 3 toward zero
 pub const MODE_ROUND: Reg = Reg::S(220);
@@ -21,7 +21,7 @@ pub const MODE_ROUND: Reg = Reg::S(220);
 const SELECTOR: Reg = Reg::S(250);
 // The block this lane ran last, for the console merge of scalar joins
 const CAME_FROM: Reg = Reg::S(230);
-const PC: Reg = Reg::S(251);
+pub(super) const PC: Reg = Reg::S(251);
 
 pub struct Types {
     pub void: Id,
@@ -59,6 +59,10 @@ pub struct Lower<'a> {
     /// A lane's bit of a mask's dword values, where the values were read
     bit_cache: HashMap<(Id, Option<Id>), Id>,
     lane: Option<Id>,
+    /// A lane's bit by the mask words it was read from (lane_bit)
+    pub(super) bit_src: HashMap<Id, (Id, Option<Id>)>,
+    /// --wave64-emulate: the exchange state
+    pub(super) emu: Option<super::emulate::Emu>,
 
     /// Per-lane compare or carry bits the current instruction produced, by the value it writes
     pub lane_defs: Vec<(Value, Id)>,
@@ -151,18 +155,25 @@ pub fn compute_module(
     }
     let pixel = src.ps.is_some();
     let graphics = cs.is_none();
+    let emulate = super::emulate_wave64()
+        && src.wave64
+        && (cs.is_some() || src.ms.is_some())
+        && numbered.is_some()
+        && console.iter().all(|&c| c);
 
     let mut m = Module::new();
     for cap in [
         Capability::Shader,
         Capability::Int64,
-        Capability::GroupNonUniform,
-        Capability::GroupNonUniformBallot,
         Capability::PhysicalStorageBufferAddresses,
         Capability::SignedZeroInfNanPreserve,
         Capability::DenormPreserve,
     ] {
         m.capability(cap);
+    }
+    if !emulate {
+        m.capability(Capability::GroupNonUniform);
+        m.capability(Capability::GroupNonUniformBallot);
     }
     m.memory_model(
         AddressingModel::PhysicalStorageBuffer64,
@@ -197,9 +208,16 @@ pub fn compute_module(
             input(&mut m, t.v3uint, BuiltIn::LocalInvocationId),
         )
     };
-    let lane_id = input(&mut m, t.uint, BuiltIn::SubgroupLocalInvocationId);
+    // An emulated wave64 program has its lane from LocalInvocationId instead
+    let lane_id = if emulate {
+        0
+    } else {
+        input(&mut m, t.uint, BuiltIn::SubgroupLocalInvocationId)
+    };
     // The Python translator's names, which the semantic tests feed inputs by
-    m.name(lane_id, "sg_lane");
+    if lane_id != 0 {
+        m.name(lane_id, "sg_lane");
+    }
     if pixel {
         m.decorate(lane_id, Decoration::Flat, &[]);
     }
@@ -338,6 +356,8 @@ pub fn compute_module(
         mesh: src.ms.clone().map(|ms| super::mesh::Mesh::new(ms, p)),
         fn_vars: Vec::new(),
         uses_code_base: false,
+        bit_src: HashMap::new(),
+        emu: None,
     };
     let preds: Vec<usize> = l
         .console_joins
@@ -346,6 +366,7 @@ pub fn compute_module(
         .collect();
     l.join_preds.extend(preds);
     let main = l.m.id();
+    l.m.name(main, "main");
     // The body first, into its own buffer: the entry block declares every variable the body turned out to need
     let saved = std::mem::take(&mut l.m.code);
     let first = l.m.id();
@@ -353,6 +374,17 @@ pub fn compute_module(
     l.new_block();
     if l.mesh.is_some() {
         l.mesh_setup();
+    }
+    if emulate {
+        let (threads, li) = match &src.ms {
+            Some(ms) => (ms.size.iter().product(), l.mesh_local_index()),
+            None => {
+                let c = cs.expect("a compute program");
+                let local = l.m.value(Op::Load, l.t.v3uint, &[l.local_id]);
+                (c.size.iter().product(), l.linear_local(local))
+            }
+        };
+        l.emu_setup(threads, li, p.blocks.len());
     }
     l.entry_setup();
     if l.mesh.is_some()
@@ -369,6 +401,7 @@ pub fn compute_module(
     }
     match (natural, numbered) {
         (Some(g), _) => l.natural(g)?,
+        (None, Some((terms, _))) if l.emu.is_some() => l.emulated(terms),
         (None, Some((terms, items))) => l.numbered(terms, items),
         _ => return Err("no structure".into()),
     }
@@ -389,6 +422,7 @@ pub fn compute_module(
         &[void, main, FunctionControl::None.word(), fty],
     );
     let entry = l.m.id();
+    l.m.name(entry, "entry");
     l.m.emit(Op::Label, &[entry]);
     let bool_ptr = l.m.pointer(StorageClass::Function, l.t.bool);
     let uint_ptr = l.m.pointer(StorageClass::Function, l.t.uint);
@@ -420,7 +454,10 @@ pub fn compute_module(
     if let Some(f) = l.fmt_encode_fn {
         l.fmt_encode_function(f);
     }
-    let mut interface = vec![l.push, l.lane_id];
+    let mut interface = vec![l.push];
+    if l.lane_id != 0 {
+        interface.push(l.lane_id);
+    }
     if l.cs.is_some() {
         interface.extend([l.wg_id, l.local_id]);
     }
@@ -678,7 +715,7 @@ impl Lower<'_> {
         let mut x = self.m.value(Op::Load, ty, &[var]);
         // A scalar register the same in every lane that reads it (VIctory's join rules): the compiler is told so,
         // or a per-lane join makes it treat everything computed from it as vector work
-        if matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c < 128) {
+        if self.emu.is_none() && (matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c < 128)) {
             x = self.first_lane_value(ty, x);
         }
         self.cache.insert(r, x);
@@ -730,6 +767,9 @@ impl Lower<'_> {
 
     /// The lane in the program's wave: a wave32 pixel shader may run in either half of a 64-wide subgroup
     pub fn lane_index(&mut self) -> Id {
+        if let Some(e) = &self.emu {
+            return e.lane;
+        }
         if let Some(l) = self.lane {
             return l;
         }
@@ -751,6 +791,9 @@ impl Lower<'_> {
 
     /// `x` from lane `lane` of the program's wave
     pub fn shuffle(&mut self, ty: Id, x: Id, lane: Id) -> Id {
+        if self.emu.is_some() {
+            return self.emu_shuffle_typed(ty, x, lane);
+        }
         let lane = if self.half_wave {
             let base = self.half_base();
             let k31 = self.u(31);
@@ -767,6 +810,10 @@ impl Lower<'_> {
 
     /// `x` from the lowest running lane of the program's wave
     pub fn first_lane_value(&mut self, ty: Id, x: Id) -> Id {
+        if self.emu.is_some() {
+            let z = self.u(0);
+            return self.emu_shuffle_typed(ty, x, z);
+        }
         let scope = self.u(Scope::Subgroup.word());
         if !self.half_wave {
             return self
@@ -789,6 +836,7 @@ impl Lower<'_> {
         }
         let b = self.lane_bit_uncached(lo, hi);
         self.bit_cache.insert((lo, hi), b);
+        self.bit_src.insert(b, (lo, hi));
         b
     }
 
@@ -812,6 +860,9 @@ impl Lower<'_> {
 
     /// The lanes where `b` holds, as the mask words a VALU compare writes
     pub fn ballot(&mut self, b: Id) -> (Id, Id) {
+        if self.emu.is_some() {
+            return self.x_ballot(b);
+        }
         let scope = self.u(Scope::Subgroup.word());
         let v = self
             .m
@@ -834,11 +885,18 @@ impl Lower<'_> {
 
     /// A spilled SGPR value restored by v_readlane
     pub fn kept(&mut self, v: Value) -> Result<Id, ()> {
-        let var = *self.kept_vars.get(&v).ok_or(())?;
+        if !self.kept.contains(&v) {
+            return Err(());
+        }
+        // made by whichever comes first in emission order, the definition or this read
+        let var = *self.kept_vars.entry(v).or_insert_with(|| self.m.id());
         Ok(self.m.value(Op::Load, self.t.uint, &[var]))
     }
 
     pub fn broadcast(&mut self, x: Id, lane: Id) -> Id {
+        if self.emu.is_some() {
+            return self.x_shuffle(x, lane);
+        }
         if self.half_wave {
             return self.shuffle(self.t.uint, x, lane);
         }
@@ -853,7 +911,9 @@ impl Lower<'_> {
 
     fn info(&self, p: &ir::Program, natural: bool) -> super::Info {
         let mut i = super::Info {
-            control_flow: if p.blocks.len() <= 1 {
+            control_flow: if self.emu.is_some() {
+                "emulated wave64 rounds"
+            } else if p.blocks.len() <= 1 {
                 "straight line"
             } else if natural {
                 "structured"
@@ -865,7 +925,8 @@ impl Lower<'_> {
                 self.lds_len.unwrap_or(0)
             } else {
                 0
-            },
+            } + self.emu.as_ref().map_or(0, |e| e.dwords()),
+            emulated: self.emu.is_some(),
             ..Default::default()
         };
         if let Some(f) = &self.frag {
@@ -1166,6 +1227,57 @@ impl Lower<'_> {
         let index = self.uop(Op::ShiftLeftLogical, &[wave, six]);
         let waves = self.u((sx * sy * sz).div_ceil(width));
         self.uop(Op::BitwiseOr, &[index, waves])
+    }
+
+    // An emulated program's block entry and exit (block_body's): every lane came through one predecessor, as the
+    // console wave did, so there is no per-lane scalar join
+    pub(super) fn block_start(&mut self, b: usize) {
+        self.block_entry_atoms(b);
+    }
+
+    pub(super) fn block_end(&mut self, b: usize) {
+        self.mask_phi_edges(b);
+        if self.join_preds.contains(&b) {
+            let k = self.u(b as u32);
+            self.set(CAME_FROM, k);
+        }
+    }
+
+    pub(super) fn branch_condition_pub(&mut self, b: usize) -> Id {
+        self.branch_condition(b)
+    }
+
+    pub(super) fn scopes_depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    // This invocation's index in its group from LocalInvocationId
+    pub(super) fn linear_local(&mut self, local: Id) -> Id {
+        let [sx, sy, _] = self.cs.expect("a compute program").size;
+        let x = self.m.value(Op::CompositeExtract, self.t.uint, &[local, 0]);
+        let y = self.m.value(Op::CompositeExtract, self.t.uint, &[local, 1]);
+        let z = self.m.value(Op::CompositeExtract, self.t.uint, &[local, 2]);
+        let (ksx, ksxy) = (self.u(sx), self.u(sx * sy));
+        let yx = self.uop(Op::IMul, &[y, ksx]);
+        let zxy = self.uop(Op::IMul, &[z, ksxy]);
+        let xy = self.uop(Op::IAdd, &[x, yx]);
+        self.uop(Op::IAdd, &[xy, zxy])
+    }
+
+    // shuffle of a uint or bool through the exchange
+    fn emu_shuffle_typed(&mut self, ty: Id, x: Id, lane: Id) -> Id {
+        if ty == self.t.uint {
+            return self.x_shuffle(x, lane);
+        }
+        if ty == self.t.bool {
+            let (one, z) = (self.u(1), self.u(0));
+            let w = self.select_u(x, one, z);
+            let r = self.x_shuffle(w, lane);
+            return self.ne0(r);
+        }
+        self.unsupported
+            .insert("emulate: a shuffle of another type".into());
+        x
     }
 
     fn block_body(&mut self, b: usize) {
