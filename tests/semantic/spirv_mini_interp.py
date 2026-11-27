@@ -391,7 +391,7 @@ def run_fragment(text, inputs=None, push_constants=None, memory=None):
     Returns {output_variable_name: tuple_of_32bit_words}. Float outputs are returned as their bit patterns.
     A module with a subgroup operation is rejected here; see run_workgroup.
     """
-    rust = os.environ.get("BOOTYTRAP_TRANSLATOR") == "rust"
+    rust = True     # the Rust translator's modules (the Python translator's are gone)
     lane = 0
     if rust:
         # lane local_id.x of a 1-D dispatch unless the test names it
@@ -480,11 +480,9 @@ def run_workgroup(text, invocations, subgroup_size, inputs_for=None, push_consta
     if len(slots) != invocations or len(set(slots)) != invocations or min(slots, default=0) < 0:
         raise ValueError("lanes: one distinct non-negative slot per invocation")
     def inputs_of(i):
-        got = inputs_for(i) if inputs_for else None
-        if os.environ.get("BOOTYTRAP_TRANSLATOR") == "rust":
-            # the Rust translator reads the lane from SubgroupLocalInvocationId: the invocation's slot
-            got = dict(got or {})
-            got.setdefault("%sg_lane", slots[i] % subgroup_size)
+        # the Rust translator reads the lane from SubgroupLocalInvocationId: the invocation's slot
+        got = dict(inputs_for(i) if inputs_for else {})
+        got.setdefault("%sg_lane", slots[i] % subgroup_size)
         return got
 
     gens = [_invocation(text, inputs_of(i), push_constants, memory, step=True, workgroup=workgroup,

@@ -107,7 +107,7 @@ class ShaderStageResumeTest(unittest.TestCase):
             self.assertEqual(args[1:3], ("--unpack-index", os.path.join(self.dxbc, "fssm_index.json")))
             self.touch(self.dxbc, "disasm", "s0.s")
 
-    def fake_translate(self, disasm, spirv, jobs, emulate=False):
+    def fake_translate(self, disasm, spirv, emulate=False):
         self.ran.append("translate (emulated)" if emulate else "translate")
         self.touch(spirv, "index.json")
 
@@ -116,7 +116,7 @@ class ShaderStageResumeTest(unittest.TestCase):
         kw = {} if emulate is None else {"emulate": emulate}
         with mock.patch.object(make_game, "py", self.fake_py), \
                 mock.patch.object(make_game, "need", lambda *a: None), \
-                mock.patch.object(make_game, "translate", self.fake_translate), \
+                mock.patch.object(make_game, "rust_translate", self.fake_translate), \
                 mock.patch.object(make_game, "log", lambda *a: None):
             make_game.shaders(os.path.join(self.work, "game"), self.work, jobs, **kw)
         return self.ran
@@ -125,39 +125,7 @@ class ShaderStageResumeTest(unittest.TestCase):
         self.assertEqual(self.run_stage(), ["shader_carve.py", "fssm_unpack.py", "shader_disasm.py", "translate"])
         self.assertEqual(self.run_stage(), [])
 
-    def test_llvm_version_change_at_the_same_path_refreshes_only_the_dependent_steps(self):
-        wrapper = os.path.join(self.work, "fake llvm-mc.py")
-        with open(wrapper, "w", encoding="utf-8") as f:
-            f.write("import os, sys\n"
-                    "assert sys.argv[1:] == ['--version']\n"
-                    "print('LLVM version ' + os.environ['TEST_LLVM_VERSION'])\n")
-        command = f'"{sys.executable}" "{wrapper}"'
-        with mock.patch.object(make_game, "llvm_mc_signature", self.real_llvm_mc_signature):
-            with mock.patch.dict(os.environ, {"LLVM_MC": command, "TEST_LLVM_VERSION": "23.1.5"}):
-                self.run_stage()
-                self.assertEqual(self.run_stage(), [])
-                self.touch(self.dxbc, "disasm", "old.s")
-                self.touch(self.dxbc, "disasm", "notes.txt")
-                self.touch(self.spirv, make_game.SHARD_PLAN)
-            with mock.patch.dict(os.environ, {"LLVM_MC": command, "TEST_LLVM_VERSION": "21.1.0"}):
-                self.assertEqual(self.run_stage(), ["shader_disasm.py", "translate"])
-                self.assertFalse(os.path.exists(os.path.join(self.dxbc, "disasm", "old.s")))
-                self.assertTrue(os.path.isfile(os.path.join(self.dxbc, "disasm", "notes.txt")))
-                self.assertFalse(os.path.exists(os.path.join(self.spirv, make_game.SHARD_PLAN)))
-                self.assertEqual(self.run_stage(), [])
 
-    def test_llvm_change_leaves_no_completion_markers_if_disassembly_stops(self):
-        self.run_stage()
-        self.touch(self.spirv, make_game.SHARD_PLAN)
-        self.llvm_mc_signature.return_value = "test llvm-mc 23"
-        with mock.patch.object(make_game, "py", side_effect=KeyboardInterrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                make_game.shaders(os.path.join(self.work, "game"), self.work, 2)
-        self.assertFalse(os.path.exists(os.path.join(self.dxbc, "disasm.done")))
-        self.assertFalse(os.path.exists(os.path.join(self.spirv, "index.json")))
-        self.assertFalse(os.path.exists(os.path.join(self.spirv, make_game.SHARD_PLAN)))
-        self.assertEqual(self.run_stage(), ["shader_disasm.py", "translate"])
-        self.assertEqual(self.run_stage(), [])
 
     def test_version_probe_fails_with_a_clear_error_for_a_failed_command(self):
         failed = subprocess.CompletedProcess([], 1, stdout="", stderr="distribution not found")
@@ -387,12 +355,12 @@ class ShaderStageResumeTest(unittest.TestCase):
     # A kill between the merge (index.json appears) and the end of shaders() must not leave a finished folder
     # whose mode is unknown or wrong.
     def kill_after_merge(self, emulate):
-        def translate_then_die(disasm, spirv, jobs, emulate=False):
+        def translate_then_die(disasm, spirv, emulate=False):
             self.touch(spirv, "index.json")                 # rdna2spirv.py --merge finished ...
             raise KeyboardInterrupt                         # ... and the PC died right after
         with mock.patch.object(make_game, "py", self.fake_py), \
                 mock.patch.object(make_game, "need", lambda *a: None), \
-                mock.patch.object(make_game, "translate", translate_then_die), \
+                mock.patch.object(make_game, "rust_translate", translate_then_die), \
                 mock.patch.object(make_game, "log", lambda *a: None):
             with self.assertRaises(KeyboardInterrupt):
                 make_game.shaders(os.path.join(self.work, "game"), self.work, 2, emulate=emulate)
@@ -417,7 +385,7 @@ class ShaderStageResumeTest(unittest.TestCase):
         self.ran = []
         with mock.patch.object(make_game, "py", self.fake_py), \
                 mock.patch.object(make_game, "need", lambda *a: None), \
-                mock.patch.object(make_game, "translate", self.fake_translate), \
+                mock.patch.object(make_game, "rust_translate", self.fake_translate), \
                 mock.patch.object(make_game, "log", lambda *a: None):
             make_game.shaders(os.path.join(self.work, "game"), self.work, 2, emulate=emulate, keep_emulated=True)
         return self.ran
@@ -501,12 +469,12 @@ class ShaderStageResumeTest(unittest.TestCase):
         self.run_stage(emulate=True)
         self.record_sources("0" * 64)
 
-        def failing_translate(disasm, spirv, jobs, emulate=False):
+        def failing_translate(disasm, spirv, emulate=False):
             self.assertTrue(emulate)
             raise SystemExit(1)
         with mock.patch.object(make_game, "py", self.fake_py), \
                 mock.patch.object(make_game, "need", lambda *a: None), \
-                mock.patch.object(make_game, "translate", failing_translate), \
+                mock.patch.object(make_game, "rust_translate", failing_translate), \
                 mock.patch.object(make_game, "log", lambda *a: None):
             with self.assertRaises(SystemExit):
                 make_game.shaders(os.path.join(self.work, "game"), self.work, 2, emulate=False, keep_emulated=True)

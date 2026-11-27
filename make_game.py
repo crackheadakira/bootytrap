@@ -1173,7 +1173,7 @@ def shader_outputs_reusable(work: str, emulate: bool, keep_emulated: bool) -> bo
     return (had == requested_shader_mode(had, emulate, keep_emulated)
             and read_shader_setting(os.path.join(spirv, "translator_flags.txt")) == ""
             and read_shader_setting(os.path.join(spirv, "translation_sources.sha256"))
-            == translation_sources_digest(uses_rust_translator(emulate))
+            == translation_sources_digest()
             and os.path.isfile(os.path.join(dxbc, "disasm.done"))
             and disassembly_status(dxbc, llvm_mc_signature())[0])
 
@@ -1213,21 +1213,20 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
     unpacked = os.path.join(dxbc, "fssm_index.json")      # fssm_unpack.py, the same
     disassembly_started = os.path.join(dxbc, "disasm.started")
     disassembled = os.path.join(dxbc, "disasm.done")      # records LLVM and the listings produced
-    translated = os.path.join(spirv, "index.json")        # rdna2spirv.py --merge, renamed into place
-    shard_plan = os.path.join(spirv, SHARD_PLAN)          # lets translate() keep finished shards; see there
+    translated = os.path.join(spirv, "index.json")        # rdna2spirv2 --out, renamed into place
     signature = llvm_mc_signature()
     if not os.path.isfile(carved):
         log("shaders: carving shaders.rpf")
-        drop(translated, shard_plan, disassembled, disassembly_started, unpacked)
+        drop(translated, disassembled, disassembly_started, unpacked)
         py("shader_carve.py", src, dxbc)
     program_keys = os.path.join(dxbc, "fssm", "program_keys.tsv")   # device slot 57's lookup (fssm_program_keys.py)
     if unpacked_shader_stems(dxbc) is None:
         log("shaders: unpacking native code")
-        drop(translated, shard_plan, disassembled, disassembly_started, program_keys)
+        drop(translated, disassembled, disassembly_started, program_keys)
         py("fssm_unpack.py", dxbc, "--carve-index", carved)
     if not os.path.isfile(program_keys):
         py("fssm_program_keys.py", os.path.join(dxbc, "fssm"))
-    # rdna2spirv.py finds index.json, the .dxbc files and fssm/ in the parent of the .s files' folder, so the
+    # The translator finds index.json, the .dxbc files and fssm/ in the parent of the .s files' folder, so the
     # disassembly must sit inside the carve folder: next to it, every stage reads as "?" and is rejected.
     disasm = os.path.join(dxbc, "disasm")
     complete, resume, expected = disassembly_status(dxbc, signature)
@@ -1235,7 +1234,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         if os.path.isfile(disassembled) or os.path.isfile(translated):
             log("shaders: llvm-mc changed or the saved disassembly could not be verified")
         log("shaders: resuming disassembly (gfx1013)" if resume else "shaders: disassembling (gfx1013)")
-        drop(translated, shard_plan)
+        drop(translated)
         if not resume:
             drop(disassembly_started, disassembled)
         prepare_shader_disassembly(work, disasm, resume)
@@ -1262,7 +1261,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
     # it (from before the file existed), with an unreadable one or with another one is translated again; carving, unpacking and
     # disassembly stay current.
     sources_file = os.path.join(spirv, "translation_sources.sha256")
-    sources = translation_sources_digest(uses_rust_translator(emulate))
+    sources = translation_sources_digest()
     if os.path.isfile(translated) and read_shader_setting(sources_file) != sources:
         log("shaders: no matching translator fingerprint for the existing shaders: translating again")
         drop(translated)
@@ -1290,19 +1289,15 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
             "translating again")
         drop(translated)
     if os.path.isfile(translated) and translated_index_is_empty(translated):
-        # An empty merge, or an index that cannot be read, is not a finished translation. The shard plan goes with it:
-        # its parts are what the empty merge read, so a retry has to translate them again rather than reuse them.
+        # An empty index, or one that cannot be read, is not a finished translation
         log("shaders: the saved translated index names no shaders: translating again")
-        drop(translated, shard_plan)
+        drop(translated)
     if not os.path.isfile(translated):
-        rust = uses_rust_translator(emulate)
-        if not rust:
-            need("spirv-as", "Install the Vulkan SDK (it includes spirv-as and spirv-val) and reopen the terminal.")
         need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
-        log("shaders: translating RDNA2 to SPIR-V" + ("" if rust else f" on {jobs} processes (the longest step)"))
+        log("shaders: translating RDNA2 to SPIR-V")
         # The mode and the translator's digest go down before the translation starts, while there is no index.json:
         # a stop at any point then leaves either no index (translated again) or an index with the right mode and
-        # digest, never a guessed one. rdna2spirv.py --merge writes index.json last, after the stubs.
+        # digest, never a guessed one. The translator writes index.json last.
         os.makedirs(spirv, exist_ok=True)
         with open(mode_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(want + "\n")
@@ -1310,10 +1305,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
             f.write("\n")
         with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(sources + "\n")
-        if rust:
-            rust_translate(disasm, spirv, emulate)
-        else:
-            translate(disasm, spirv, jobs, emulate=emulate)
+        rust_translate(disasm, spirv, emulate)
     verify_translation_completeness(dxbc, spirv)
     exe_shaders(game, work, signature, executable, emulate=emulate)
     fspx_shaders(game, work, signature, emulate=emulate, jobs=jobs)
@@ -1339,7 +1331,7 @@ def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulat
     keys = os.path.join(carve, "fssm", "program_keys.tsv")
     settings_file = os.path.join(spirv, "exe_build.json")
     settings = json.dumps({"image": file_sha256(image), "tools": sources_digest(TOOLS, EXE_TOOLS),
-                           "translator": translation_sources_digest(uses_rust_translator(emulate)),
+                           "translator": translation_sources_digest(),
                            "llvm": mc_signature, "wave64_emulate": emulate},
                           sort_keys=True)
     if read_shader_setting(settings_file) == settings and os.path.isfile(translated) and os.path.isfile(keys):
@@ -1354,11 +1346,7 @@ def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulat
     py("shader_disasm.py", os.path.join(carve, "fssm"), "--unpack-index", os.path.join(carve, "fssm_index.json"),
        "--out", os.path.join(carve, "disasm"), "--mcpu", "gfx1013", "--jobs", 1)
     py("fssm_program_keys.py", os.path.join(carve, "fssm"))
-    extra = ["--wave64-emulate"] if emulate else []
-    if uses_rust_translator(emulate):
-        rust_translate(os.path.join(carve, "disasm"), spirv, emulate)
-    else:
-        py("rdna2spirv.py", os.path.join(carve, "disasm"), "--out", spirv, "--no-asm", *extra)
+    rust_translate(os.path.join(carve, "disasm"), spirv, emulate)
     with open(settings_file, "w", encoding="utf-8", newline="\n") as f:
         f.write(settings + "\n")
 
@@ -1383,7 +1371,7 @@ def fspx_settings(dll: str, mc_signature: str, emulate: bool, archive: str = "")
     for name in FSPX_TOOLS:
         tools.update(f"{name}\0".encode() + bytes.fromhex(file_sha256(os.path.join(TOOLS, name))))
     settings = {"dll": file_sha256(dll), "tools": tools.hexdigest(),
-                "translator": translation_sources_digest(uses_rust_translator(emulate)),
+                "translator": translation_sources_digest(),
                 "llvm_mc": mc_signature, "wave64_emulate": bool(emulate)}
     if archive:
         settings["archive"] = file_sha256(archive)
@@ -1441,14 +1429,7 @@ def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
         py("fspx_rpf_extract.py", archive, "--out", extracted)
         inputs.append(extracted)
     py("fspx_unpack.py", *inputs, "--out", unpacked, "--disasm", "--jobs", jobs)
-    extra = ["--wave64-emulate"] if emulate else []
-    if uses_rust_translator(emulate):
-        rust_translate(os.path.join(unpacked, "disasm"), spirv, emulate)
-    elif archive and jobs > 1:   # thousands of programs with the archive's; the DLL's 29 take seconds on one
-        drop(os.path.join(spirv, SHARD_PLAN))   # parts of the run before name modules that were just removed
-        translate(os.path.join(unpacked, "disasm"), spirv, jobs, emulate=emulate)
-    else:
-        py("rdna2spirv.py", os.path.join(unpacked, "disasm"), "--out", spirv, "--no-asm", *extra)
+    rust_translate(os.path.join(unpacked, "disasm"), spirv, emulate)
     clash = fspx_key_clash(spirv)
     if clash:
         drop(translated)   # the runtime must not load an index whose keys pick between different modules
@@ -1574,9 +1555,7 @@ def runtime_gpu_info() -> dict:
 
 
 # Source and data files that produce the translated modules, metadata and partner stubs.
-TRANSLATION_SOURCES = ("rdna2spirv.py", "shader_ir.py", "cfg_structure.py", "fssm_header.py", "lane_masks.py", "wave64_halves.py",
-                       "wave64_emulate_opt.py", "shader_meta.py", "spirv_stubs.py", "spirv_asm.py", "spirv_asm_tables.py",
-                       "spirv_opt.py", "report_paths.py", "replace_retry.py", "gfx10_formats.json")
+TRANSLATION_SOURCES = ("spirv_stubs.py",)   # the partner stubs it writes after the Rust translator
 
 
 def sources_digest(folder: str, names, lead: str = "") -> str:
@@ -1612,16 +1591,9 @@ def rust_sources_digest() -> str:
     return h.hexdigest()
 
 
-def uses_rust_translator(emulate: bool = False) -> bool:
-    """The Rust translator (rdna2spirv2) is the default, --wave64-emulate too; BOOTYTRAP_TRANSLATOR=python picks
-    tools/rdna2spirv.py."""
-    return os.environ.get("BOOTYTRAP_TRANSLATOR", "rust") != "python"
-
-
-def translation_sources_digest(rust: bool = False) -> str:
-    """SHA-256 over the name and exact bytes of each TRANSLATION_SOURCES file, and the Rust sources when they make
-    the modules (spirv_stubs.py still runs after it)."""
-    return sources_digest(TOOLS, TRANSLATION_SOURCES, lead=rust_sources_digest() if rust else "")
+def translation_sources_digest() -> str:
+    """SHA-256 over the Rust translator's sources and spirv_stubs.py, which runs after it."""
+    return sources_digest(TOOLS, TRANSLATION_SOURCES, lead=rust_sources_digest())
 
 
 _RUST_EXE: list[str] = []
@@ -1662,9 +1634,6 @@ def drop(*paths: str) -> None:
             os.remove(p)
 
 
-SHARD_PLAN = "shards.json"   # beside the index parts: the --jobs, mode and translator source that made them
-
-
 def drop_index(index: str) -> str:
     """Remove a translated index the next run must not take as finished; "" once it is gone.
 
@@ -1679,140 +1648,6 @@ def drop_index(index: str) -> str:
     except OSError as error:
         return f" {index} could not be removed ({error.strerror or error}): delete it before running the shaders stage again."
     return ""
-
-
-def translator_digest() -> str:
-    """SHA-256 over every file directly in tools/: rdna2spirv.py, the modules it imports and the data it reads
-    (gfx10_formats.json). Any change there counts, so parts made by other code are never merged with new ones."""
-    import hashlib
-    h = hashlib.sha256()
-    for name in sorted(os.listdir(TOOLS)):
-        path = os.path.join(TOOLS, name)
-        if os.path.isfile(path):
-            with open(path, "rb") as f:
-                h.update(name.encode("utf-8") + b"\0" + f.read() + b"\0")
-    return h.hexdigest()
-
-
-def _stop_procs(procs: list) -> None:
-    """Terminate and reap any child processes still running after an interrupted or failed launch."""
-    for p in procs:
-        if p.poll() is None:
-            try:
-                p.terminate()
-            except OSError:
-                pass
-    for p in procs:
-        try:
-            p.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            try:
-                p.kill()
-            except OSError:
-                pass
-            try:
-                p.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        except OSError:
-            pass
-
-
-def translate(disasm: str, spirv: str, jobs: int, emulate: bool = False) -> None:
-    """rdna2spirv.py runs on one core: start one --shard per job side by side, then merge their index parts.
-
-    A shard publishes shard<i>.json and then index.part<i>.json. Both are needed to reuse it. A run stopped
-    part-way, or during the merge, keeps those parts when it resumes with the same --jobs, wave64 mode and
-    translator source, and starts only the shards that have none. shaders() drops the plan whenever an
-    earlier step reruns."""
-    os.makedirs(spirv, exist_ok=True)
-    plan_path = os.path.join(spirv, SHARD_PLAN)
-    plan = {"jobs": jobs, "wave64_emulate": bool(emulate), "translator": translator_digest()}
-    try:
-        with open(plan_path, encoding="utf-8") as f:
-            same = json.load(f) == plan
-    except (OSError, ValueError):
-        same = False
-    if not same:
-        # Parts from another --jobs would be merged in too, and parts from another mode, flags or translator are
-        # wrong. They go before the new plan is written: a stop in between must not leave old parts under a new plan.
-        for f in os.listdir(spirv):
-            if (f.startswith("index.part") and f.endswith(".json")) or re.fullmatch(r"shard\d+\.json", f):
-                os.remove(os.path.join(spirv, f))
-        with open(plan_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(plan, f)
-    todo = [
-        i for i in range(jobs)
-        if not (os.path.isfile(os.path.join(spirv, f"index.part{i}.json"))
-                and os.path.isfile(os.path.join(spirv, f"shard{i}.json")))
-    ]
-    if len(todo) < jobs:
-        log(f"  keeping {jobs - len(todo)} of {jobs} shards finished by the run before")
-    tool = os.path.join(TOOLS, "rdna2spirv.py")
-    extra = ["--wave64-emulate"] if emulate else []
-    if todo:
-        which = f"0..{jobs - 1}" if len(todo) == jobs else ",".join(str(i) for i in todo)
-        log(f"  rdna2spirv.py {disasm} --out {spirv} --shard {which}/{jobs}" + "".join(" " + e for e in extra))
-    # --no-asm: keep only the .spv modules; the .spvasm text would add ~35 GB for the corpus
-    board = bootytrap_tui.current_board()
-    stage = bootytrap_tui.current_stage()
-    popen_kw = bootytrap_tui.capture_popen_kwargs() if board is not None else {}
-    procs: dict[int, object] = {}
-    pumps: dict[int, threading.Thread] = {}
-    bad = []
-    try:
-        for i in todo:
-            procs[i] = subprocess.Popen(
-                [sys.executable, "-I", tool, disasm, "--out", spirv, "--shard", f"{i}/{jobs}",
-                 "--no-asm", *extra], **popen_kw)
-        if board is not None:
-            for i, p in procs.items():
-                t = threading.Thread(target=bootytrap_tui.pump_process, args=(p, stage, board), daemon=True)
-                pumps[i] = t
-                t.start()
-        progress = Progress("shaders: translate", jobs, every_s=10.0)
-        progress.set(jobs - len(todo), force=True)
-        while procs:
-            for i, p in list(procs.items()):
-                code = p.poll()
-                if code is None:
-                    continue
-                del procs[i]
-                if i in pumps:
-                    pumps[i].join(timeout=30)
-                    del pumps[i]
-                if code != 0:
-                    bad.append(f"shard {i} exited with {code}")
-                progress.tick(force=True)
-            if procs:
-                time.sleep(1.0)
-    except BaseException:
-        _stop_procs(list(procs.values()))
-        raise
-    if bad:
-        # An older index describes the corpus from the run before: keeping it would make the next run take the
-        # failed translation as finished. The next successful --merge writes it again.
-        fail("rdna2spirv.py: " + ", ".join(bad) + "." + drop_index(os.path.join(spirv, "index.json")))
-    py("rdna2spirv.py", disasm, "--out", spirv, "--merge")
-    index = os.path.join(spirv, "index.json")
-    if os.path.isfile(index):
-        # Present but empty or unreadable: the merge published nothing, and the next run would read that as finished.
-        try:
-            with open(index, encoding="utf-8") as f:
-                merged = json.load(f)
-        except (OSError, ValueError) as e:
-            fail(f"rdna2spirv.py --merge wrote an unreadable {index}: {getattr(e, 'strerror', None) or e}."
-                 + drop_index(index))
-        if not merged:
-            # A marker left behind would look like a finished translation to the next run; drop it with the failure.
-            left = drop_index(index)
-            # The plan would make the retry reuse the same empty parts even after the disassembly was repaired.
-            try:
-                os.remove(plan_path)
-            except OSError:
-                pass
-            fail("rdna2spirv.py translated 0 shaders, so the empty index is not kept. Run the shaders stage again; "
-                 "if it happens again, the disassembly logged above is why." + left)
 
 
 def verify_translation_completeness(dxbc: str, spirv: str) -> None:

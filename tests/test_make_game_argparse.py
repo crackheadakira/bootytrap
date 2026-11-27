@@ -353,24 +353,6 @@ class JobsHandlingTest(unittest.TestCase):
                                     mock_assets.assert_called_once_with(
                                         os.path.abspath(game), os.path.abspath(work), True, 10, dump_jobs=None)
 
-    def test_translate_spawns_exact_job_count(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            disasm = os.path.join(tmp, "disasm")
-            spirv = os.path.join(tmp, "spirv")
-            os.makedirs(disasm)
-            mock_proc = MagicMock()
-            mock_proc.poll.return_value = 0
-            with patch("subprocess.Popen", return_value=mock_proc) as mock_popen:
-                with patch("make_game.py") as mock_py:
-                    with patch("make_game.log"):
-                        make_game.translate(disasm, spirv, jobs=4)
-                        self.assertEqual(mock_popen.call_count, 4)
-                        for i in range(4):
-                            args = mock_popen.call_args_list[i][0][0]
-                            self.assertIn("--shard", args)
-                            shard_idx = args.index("--shard")
-                            self.assertEqual(args[shard_idx + 1], f"{i}/4")
-                        mock_py.assert_called_once_with("rdna2spirv.py", disasm, "--out", spirv, "--merge")
 
 
 class WavValidationTest(unittest.TestCase):
