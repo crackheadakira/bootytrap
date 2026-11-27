@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
 #define LI(n) const auto n = reinterpret_cast<PFN_##n>(gipa(inst, #n))
     LI(vkCreateInstance);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.apiVersion = VK_API_VERSION_1_2;
+    app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     CHECK(vkCreateInstance(&ici, nullptr, &inst));
@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
     for (auto d : pds) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(d, &p);
-        if (p.apiVersion < VK_API_VERSION_1_2 || !bootytrap::vulkan_device_wanted(p.deviceName)) continue;
+        if (p.apiVersion < VK_API_VERSION_1_3 || !bootytrap::vulkan_device_wanted(p.deviceName)) continue;
         // the runtime's pick: the first device of the highest rank (native driver over Dozen, #915)
         if (const int rank = bootytrap::vulkan_device_rank(static_cast<int>(p.deviceType), p.vendorID);
             rank > best_rank) {

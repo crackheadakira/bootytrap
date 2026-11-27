@@ -422,8 +422,9 @@ int main(int argc, char** argv) {
         chain = &f11;
     }
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    if (f13q.subgroupSizeControl) {
-        f13.subgroupSizeControl = VK_TRUE;
+    if (f13q.subgroupSizeControl || f13q.shaderDemoteToHelperInvocation) {
+        f13.subgroupSizeControl = f13q.subgroupSizeControl;
+        f13.shaderDemoteToHelperInvocation = f13q.shaderDemoteToHelperInvocation;
         f13.pNext = chain;
         chain = &f13;
     }

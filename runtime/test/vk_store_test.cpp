@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
     VkInstance inst = VK_NULL_HANDLE;
     LOADI(vkCreateInstance);
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.apiVersion = VK_API_VERSION_1_2;
+    app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     CHECK(vkCreateInstance(&ici, nullptr, &inst));
