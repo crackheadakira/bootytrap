@@ -744,6 +744,17 @@ fn effects(
     );
     match fields {
         Fields::Sop { dst, src, .. } => {
+            // s_movrels reads SGPR[S0 + M0]: M0 and every SGPR up to VCC, the emitter picking one
+            if name.starts_with("s_movrels_") {
+                r.push((Reg::S(M0), NONE));
+                for c in 0..108 {
+                    r.push((Reg::S(c), NONE));
+                }
+                if let Some(d) = dst {
+                    regs(d, &mut w)?;
+                }
+                return Ok(Some((r, w)));
+            }
             if name.starts_with("s_movrel")
                 || name.starts_with("s_subvector_loop")
                 || matches!(name, "s_call_b64" | "s_rfe_b64")
@@ -1236,7 +1247,7 @@ mod tests {
 
     #[test]
     fn reports_what_it_cannot_express() {
-        let code: Vec<u8> = [0xBE80_2E01_u32, S_ENDPGM] // s_movrels_b32 s0, s1
+        let code: Vec<u8> = [0xBE80_3001_u32, S_ENDPGM] // s_movreld_b32 s0, s1
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
@@ -1244,7 +1255,7 @@ mod tests {
             build(&code, false, 256),
             Err(ShaderError::Unsupported {
                 offset: 0,
-                what: "s_movrels_b32"
+                what: "s_movreld_b32"
             })
         );
     }
