@@ -6,7 +6,7 @@ use victory_shader::structure::Bool;
 use super::compute::Lower;
 use crate::front::Vs;
 use crate::spirv::builder::Id;
-use crate::spirv::enums::{BuiltIn, Capability, Decoration, Glsl, Op, StorageClass};
+use crate::spirv::enums::{BuiltIn, Capability, Decoration, Op, StorageClass};
 
 type R<T = ()> = Result<T, ()>;
 
@@ -239,13 +239,12 @@ impl Lower<'_> {
             Some(g) => self.guard_on(g),
             None => self.bk(true),
         };
-        let v2 = self.m.vector(self.t.float, 2);
         let mut comps: [Option<Id>; 4] = [None; 4];
         for (c, o) in src.iter().enumerate() {
             let Some(o) = o else { continue };
             let u = self.word(o, 0)?;
             comps[c] = Some(if compr {
-                let h = self.ext(v2, Glsl::UnpackHalf2x16, &[u]);
+                let h = self.unpack_half2(u);
                 self.m
                     .value(Op::CompositeExtract, self.t.float, &[h, c as u32 & 1])
             } else {

@@ -21,6 +21,8 @@ const SKIPPED: &[&str] = &[
     "s_cbranch_execnz",
     "s_endpgm",
     "s_nop",
+    "s_atc_probe",
+    "s_atc_probe_buffer",
     "s_sleep",
     "s_waitcnt",
     "s_waitcnt_vscnt",
@@ -2739,7 +2741,8 @@ fn valu_dpp(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool
             let kn = l.u(!7);
             let base = l.uop(Op::BitwiseAnd, &[lane, kn]);
             let src = l.uop(Op::BitwiseOr, &[base, pick]);
-            (src, l.bk(true), l.bk(true), false, fi)
+            // DPP8 has no bound_ctrl: a source lane off in EXEC reads 0 without FI, as bound_ctrl:1 does
+            (src, l.bk(true), l.bk(true), true, fi)
         }
         Dpp::Row {
             ctrl,

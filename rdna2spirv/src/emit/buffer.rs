@@ -684,8 +684,7 @@ fn store_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> 
             let (off, k16) = (l.u(16 * (c as u32 % 2)), l.u(16));
             let u = l.uop(Op::BitFieldUExtract, &[r, off, k16]);
             let s = l.uop(Op::BitFieldSExtract, &[r, off, k16]);
-            let v2 = l.m.vector(l.t.float, 2);
-            let pair = l.ext(v2, Glsl::UnpackHalf2x16, &[u]);
+            let pair = l.unpack_half2(u);
             let f = l.m.value(Op::CompositeExtract, l.t.float, &[pair, 0]);
             fc.push(l.tou(f));
             ic.push(u);
