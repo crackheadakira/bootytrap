@@ -126,7 +126,14 @@ fn f64_convert_add_sqrt() {
     for l in lanes(&mem, 2, 8).iter() {
         assert_eq!(
             l[..6],
-            [Some(0x3fc0_0000), Some(0xbfc0_0000), Some(0), Some(0x4004_0000), Some(0), Some(0x4000_0000)]
+            [
+                Some(0x3fc0_0000),
+                Some(0xbfc0_0000),
+                Some(0),
+                Some(0x4004_0000),
+                Some(0),
+                Some(0x4000_0000)
+            ]
         );
     }
 }
@@ -140,7 +147,10 @@ fn f16_unary_hardware_edges() {
     for l in lanes(&mem, 2, 8) {
         assert_eq!(
             l,
-            [0x7c00, 0xfc00, 0xfe00, 0x3c00, 0xbc00, 0x4000, 0xfe00, 0x3bff].map(Some)
+            [
+                0x7c00, 0xfc00, 0xfe00, 0x3c00, 0xbc00, 0x4000, 0xfe00, 0x3bff
+            ]
+            .map(Some)
         );
     }
 }
