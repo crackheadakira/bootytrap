@@ -193,7 +193,7 @@ class FrexpLdexpF16ModsSemanticTests(unittest.TestCase):
                     spv_path = os.path.join(d, "test.spv")
                     with open(sa_path, "w", encoding="utf-8", newline="\n") as f:
                         f.write(spv_text)
-                    rdna2spirv.assemble_spirv(sa_path, spv_path)
+                    subprocess.run(["spirv-as", "--target-env", "vulkan1.3", sa_path, "-o", spv_path], check=True)
                     res = subprocess.run(
                         ["spirv-val", "--target-env", "vulkan1.3", spv_path],
                         capture_output=True, text=True,
