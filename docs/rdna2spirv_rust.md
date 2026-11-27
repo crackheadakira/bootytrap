@@ -134,6 +134,34 @@ The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of 
     `code_base` has `uses_code_base`). It stopped at the black screen right after loading (frame 1941, a label
     hold), as h34-h37 did, so it never went in-game: 1 FSPX compile over 2 s against 7 in h36/h37 says nothing, as
     the pipelines that stalled there may never have been created. Not a measurement of the stalls.
+- M4, graphics stages (2026-11-27). Every game program translates and passes `spirv-val`: PS 12,101, MS 9,282, VS
+  2,236, GS 195 (censuses 26 s, 16 s, 7 s, 5 s on 12 threads; `rdna2spirv2 <listings> --stage <s> --emit <dir>`).
+  GPU tests: `scripts/run_gpu_tests.py` and `build.py` take the switch (`BOOTYTRAP_TRANSLATOR=rust`) for every stage;
+  all 246 test modules are the Rust translator's and 223 of 240 pass, against 222 with the Python's (the Rust
+  translator fails only `cs_w64x_branch`; the Python fails `cs_imgatomic64`, which it refuses, and
+  `ms_wave_info_s3`). The interface names and locations are the Python's, so its index entries stay valid.
+  - Pixel (`emit/pixel.rs`): v0-v1 the barycentrics (BaryCoordKHR .y/.z where read raw), then the SV_Position
+    components ISG1 reads, then front face; `in_attrN` per FSSM table position, Flat unless read by p1/p2.
+    `v_interp_p1/p2_f32` of the hardware pair both write the interpolated attribute. An attribute read through an f16
+    form, a p10/p20 mov, both ways, or with a computed i/j is a PerVertexKHR input: p1 = P0 + I(P1 - P0), p2 = D +
+    J(P2 - P0) with the registers' I and J, as the hardware computes them. VOP3 interp forms (clamp, omod) were
+    added to VIctory's decoder (`UPSTREAM.md`). Exports: `mrtK` the K-th SV_Target, `mrtz` x the depth; a pixel is
+    written when its lane was in EXEC at the last `vm` and color export (the Python's rule), a lane with no export
+    at all is killed (VIctory's); VIctory's discards become `OpDemoteToHelperInvocation`, which needs a Vulkan 1.3
+    device (the runtime requires one since 81567b5ba). Implicit-LOD samples (Grad from derivatives taken before the
+    per-format branch for typed 2D), `_cl`/`_d`/`_o`, `image_get_lod`, POPS as a fragment-shader interlock.
+  - A wave32 graphics program may run in either half of a 64-wide subgroup (RADV can't require a fragment size):
+    lanes, ballots, shuffles and broadcasts map into the wave's half, reductions are 32-lane clustered, scans are
+    refused there.
+  - Vertex (`emit/vertex.rs`): v0/v3 the zero-based vertex and instance ids, v(4 + 4r + c) the fetch program's
+    input r (`vin{r}`), `s_swappc_b64` a no-op; `out_pos`, `out_param{n}`, clip/cull distances and the misc
+    vector's layer and viewport (`pos_export_layout`).
+  - Geometry (`emit/geometry.rs`): the Python's LDS-ring model (inputs at dword 64 i, a staged output slot per
+    emit, `GS_OP_EMIT`/`CUT`).
+  - Mesh (`emit/mesh.rs`): PSV0 limits, v5 and s3 from the group and local index, exports staged per invocation
+    and written after `OpSetMeshOutputsEXT` with the GS_ALLOC_REQ counts, the culled flag on either side of a
+    branch (SHADER-575).
+  - Not compiled or run in game yet; the index entries are still the Python's (M6).
 
 ## The parity port (superseded 2026-11-26)
 
