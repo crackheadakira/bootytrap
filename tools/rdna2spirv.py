@@ -16766,7 +16766,8 @@ def _text_over_encodings(mc_command, text, encodings):
             return text
         norm = lambda e: [int(x, 16) for x in e.replace(" ", "").split(",") if x]
         if any(len(norm(a)) != len(norm(b)) for a, b in zip(got, encodings)):
-            return text
+            # made-up bytes of another size: the text, its branches kept on their targets (None: assemble it)
+            return None
         it = iter(got)
         return re.sub(r"; encoding: \[[^\]]*\]", lambda m: "; encoding: [" + next(it) + "]", text)
     return text
@@ -16806,7 +16807,13 @@ def rust_translate(path):
             text = _encodings_as_form_hints(text)
             encodings = []
         if encodings and not all(set(e.replace("0x", "").replace(",", "").strip()) <= {"0"} for e in encodings):
-            text = _text_over_encodings(mc_command, text, encodings)
+            over = _text_over_encodings(mc_command, text, encodings)
+            if over is None:
+                text = re.sub(r"; encoding: \[([^\]]*)\]",
+                              lambda m: "; encoding: [" + ",".join(["0x00"] * len(m.group(1).split(","))) + "]", text)
+                encodings = re.findall(r"; encoding: \[([^\]]*)\]", text)
+            else:
+                text = over
         if not encodings or all(set(e.replace("0x", "").replace(",", "").strip()) <= {"0"} for e in encodings):
             # no encodings, or the placeholder zeros of synthetic tests: assembled from the text
             if encodings:
