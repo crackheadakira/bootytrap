@@ -56,6 +56,8 @@ pub struct Lower<'a> {
     cache: HashMap<Reg, Id>,
     atom_cache: HashMap<Atom, Id>,
     bool_cache: HashMap<Bool, Id>,
+    /// A lane's bit of a mask's dword values, where the values were read
+    bit_cache: HashMap<(Id, Option<Id>), Id>,
     lane: Option<Id>,
 
     /// Per-lane compare or carry bits the current instruction produced, by the value it writes
@@ -91,10 +93,14 @@ pub struct Lower<'a> {
     console_joins: HashMap<usize, Vec<Reg>>,
     join_preds: HashSet<usize>,
 
-    /// The console wave's own control flow: every invocation takes each block in code order and branches as the wave
-    /// does, vector instructions predicated on the EXEC data, so every whole-wave section runs as written (where
+    /// Per block, the console wave's own control flow: every invocation takes the block and branches as the wave
+    /// does, vector instructions predicated on the EXEC data, so a whole-wave section there runs as written (where
     /// VIctory's per-lane form can't express one)
-    pub(super) console: bool,
+    pub(super) console: Vec<bool>,
+
+    /// Blocks every lane reaches in the per-lane form: there a console block keeps VIctory's guards (a vector
+    /// instruction with none runs with every lane's EXEC bit set)
+    lane_whole: Vec<bool>,
 
     /// Storage views a coherent (glc) access made Coherent
     pub(super) coherent: HashSet<Id>,
@@ -120,7 +126,7 @@ pub fn compute_module(
     st: &Structured,
     natural: Option<&Graph>,
     numbered: Option<(&[Term], &[Item])>,
-    console: bool,
+    console: &[bool],
 ) -> Result<Vec<u32>, String> {
     let cs = src.cs.as_ref().ok_or("not a compute program")?;
 
@@ -230,6 +236,7 @@ pub fn compute_module(
         cache: HashMap::new(),
         atom_cache: HashMap::new(),
         bool_cache: HashMap::new(),
+        bit_cache: HashMap::new(),
         lane: None,
         lane_defs: Vec::new(),
         interface: Vec::new(),
@@ -247,17 +254,19 @@ pub fn compute_module(
         lds_var: None,
         dpp_src0: None,
         coherent: HashSet::new(),
-        whole_wave: if console {
-            vec![true; p.blocks.len()]
-        } else {
-            whole_wave(p, st)
-        },
-        console_joins: if console {
-            HashMap::new()
-        } else {
-            super::joins::console_joins(p, st)
-        },
-        console,
+        lane_whole: whole_wave(p, st),
+        whole_wave: whole_wave(p, st)
+            .into_iter()
+            .enumerate()
+            .map(|(b, w)| w || console.get(b) == Some(&true))
+            .collect(),
+        console_joins: super::joins::console_joins(p, st)
+            .into_iter()
+            .filter(|(b, _)| console.get(*b) != Some(&true))
+            .collect(),
+        console: (0..p.blocks.len())
+            .map(|b| console.get(b) == Some(&true))
+            .collect(),
         join_preds: HashSet::new(),
         dpp_write: None,
         round_mode: p
@@ -356,6 +365,8 @@ struct Known {
     cache: HashMap<Reg, Id>,
     atom_cache: HashMap<Atom, Id>,
     bool_cache: HashMap<Bool, Id>,
+    /// A lane's bit of a mask's dword values, where the values were read
+    bit_cache: HashMap<(Id, Option<Id>), Id>,
     lane: Option<Id>,
     desc_cache: HashMap<[Id; 8], Id>,
     fmt_cache: HashMap<Id, (Id, Id)>,
@@ -372,6 +383,7 @@ impl Lower<'_> {
         self.cache.clear();
         self.atom_cache.clear();
         self.bool_cache.clear();
+        self.bit_cache.clear();
         self.lane = None;
         self.desc_cache.clear();
         self.fmt_cache.clear();
@@ -382,6 +394,7 @@ impl Lower<'_> {
             cache: self.cache.clone(),
             atom_cache: self.atom_cache.clone(),
             bool_cache: self.bool_cache.clone(),
+            bit_cache: self.bit_cache.clone(),
             lane: self.lane,
             desc_cache: self.desc_cache.clone(),
             fmt_cache: self.fmt_cache.clone(),
@@ -392,6 +405,7 @@ impl Lower<'_> {
         self.cache = k.cache;
         self.atom_cache = k.atom_cache;
         self.bool_cache = k.bool_cache;
+        self.bit_cache = k.bit_cache;
         self.lane = k.lane;
         self.desc_cache = k.desc_cache;
         self.fmt_cache = k.fmt_cache;
@@ -590,6 +604,15 @@ impl Lower<'_> {
 
     /// This lane's bit of the mask `lo`, `hi` (wave64; `lo` alone covers wave32)
     pub fn lane_bit(&mut self, lo: Id, hi: Option<Id>) -> Id {
+        if let Some(&b) = self.bit_cache.get(&(lo, hi)) {
+            return b;
+        }
+        let b = self.lane_bit_uncached(lo, hi);
+        self.bit_cache.insert((lo, hi), b);
+        b
+    }
+
+    fn lane_bit_uncached(&mut self, lo: Id, hi: Option<Id>) -> Id {
         let lane = self.lane_index();
         let word = match hi {
             Some(hi) => {
@@ -909,7 +932,7 @@ impl Lower<'_> {
         let mut i = 0;
         while i < insts.len() {
             let inst = &insts[i];
-            let guard = if self.console {
+            let guard = if self.console[b] && !self.lane_whole[b] {
                 let scalar = matches!(
                     inst.fields,
                     victory_shader::gfx10::Fields::Sop { .. }
@@ -924,7 +947,7 @@ impl Lower<'_> {
             if let Some(sec) = sections.get(&i) {
                 let inner = &insts[i + 1..sec.end];
                 // Where every console lane runs here, the section's own instructions are exact as they are
-                if self.console
+                if self.console[b]
                     || (!super::wave::all_shaped(self, inner, sec) && self.whole_wave[b])
                 {
                     i += 1;
@@ -1030,13 +1053,14 @@ impl Lower<'_> {
     // The lane's branch, from the branch instruction's own test of the mask data, as VIctory's structure builds its
     // condition (structure.rs branch): execz on EXEC, vccz on VCC and EXEC, scc on SCC
     fn branch_condition(&mut self, b: usize) -> Id {
+        let name = self.p.blocks[b].insts.last().map_or("", |i| i.name());
+        // before the per-lane exit: a branch no lane takes alone is still the wave's
+        if self.console[b] {
+            return self.wave_branch(name);
+        }
         let LaneExit::Branch { when, .. } = self.st.exits[b] else {
             return self.m.constant_bool(true);
         };
-        let name = self.p.blocks[b].insts.last().map_or("", |i| i.name());
-        if self.console {
-            return self.wave_branch(name);
-        }
         if !name.starts_with("s_cbranch_") {
             return self.boolean(when);
         }
@@ -1287,7 +1311,7 @@ fn pair_next(reg: Reg) -> Option<Reg> {
 
 // The greatest fixpoint of: the entry, and blocks whose every predecessor is one and reaches them by a jump or a
 // branch on SCC values only
-fn whole_wave(p: &ir::Program, st: &Structured) -> Vec<bool> {
+pub(super) fn whole_wave(p: &ir::Program, st: &Structured) -> Vec<bool> {
     let n = p.blocks.len();
     let mut w = vec![true; n];
     let uniform_edge = |q: usize| match st.exits[q] {

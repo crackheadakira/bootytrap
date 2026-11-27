@@ -136,7 +136,7 @@ pub fn lane_terms(blocks: usize, st: &Structured) -> Result<Vec<Term>, String> {
 }
 
 // Cooper, Harvey and Kennedy over the given successor lists from `entry`; None where unreachable
-fn dominators(succ: &[Vec<usize>], entry: usize) -> (Vec<Option<usize>>, Vec<usize>) {
+pub(crate) fn dominators(succ: &[Vec<usize>], entry: usize) -> (Vec<Option<usize>>, Vec<usize>) {
     let n = succ.len();
     let rpo = rpo(succ, entry);
     let mut index = vec![usize::MAX; n];

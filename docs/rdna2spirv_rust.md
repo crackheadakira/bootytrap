@@ -343,6 +343,15 @@ Measured 2026-11-27 (`vk_pipeline_check`, shader cache off, 3 compiles each, RX 
 against the Python's 3.91-4.20 s, `b04d38ea` 5.51-6.17 s against 4.51-5.45 s; the modules are 4.1 / 4.5 MB against
 2.3 / 2.6 MB. Console mode is 20-35% slower than the Python here: the region-only form is what these need.
 
+Done 2026-11-27: console mode covers only the region around each section that not every lane reaches (from the
+nearest dominator every lane reaches to a post-dominator past the section, widened until single entry and exit),
+blocks every lane reaches keep VIctory's guards, and a lane's mask bit is computed once per mask value
+(`Lower::bit_cache`). Also fixed: a console block's branch was taken from VIctory's per-lane exit first. Same
+measurement: `4313990a` 4.10-4.24 s (Python 3.91-4.20), `b04d38ea` 4.93-5.20 s (Python 4.51-5.45); modules 2.8 / 3.1
+MB. Their regions are still 648 of 657 and 697 of 708 blocks: their sections are spread through the program. The
+8-pipeline sample is 0.51-0.71 s each against the Python's 0.90-1.25 (f01d477f 6.6-6.9 s against 9.6; it was 5.9 s
+before the v_mad/v_mac denormal flush).
+
 ## Translation profile (2026-11-27)
 
 `samply record` of the census (release + debuginfo, 12 threads): FSPX 2,705 programs in 128 s, game compute 2,568 in
