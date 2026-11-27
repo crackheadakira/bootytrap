@@ -228,6 +228,11 @@ spirv_enum! {
 
 spirv_enum! {
     Capability: u32, "Capability" {
+        ClipDistance = 32,
+        CullDistance = 33,
+        ShaderLayer = 69,
+        ShaderViewportIndex = 70,
+        DrawParameters = 4427,
         FragmentShaderPixelInterlockEXT = 5378,
         MinLod = 42,
         GroupNonUniformClustered = 67,
@@ -275,6 +280,7 @@ spirv_enum! {
 
 spirv_enum! {
     ExecutionModel: u32, "ExecutionModel" {
+        Vertex = 0,
         Fragment = 4,
         GLCompute = 5,
     }
@@ -325,6 +331,15 @@ spirv_enum! {
 
 spirv_enum! {
     BuiltIn: u32, "BuiltIn" {
+        Position = 0,
+        ClipDistance = 3,
+        CullDistance = 4,
+        Layer = 9,
+        ViewportIndex = 10,
+        VertexIndex = 42,
+        InstanceIndex = 43,
+        BaseVertex = 4424,
+        BaseInstance = 4425,
         FragCoord = 15,
         FrontFacing = 17,
         FragDepth = 22,
