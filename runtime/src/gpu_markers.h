@@ -265,7 +265,7 @@ inline void write_list_file(const std::string& dir, const ListRecord& r, std::ui
         for (std::uint32_t i = 0; i < r.count; ++i) {
             std::fprintf(f, "%u %s %s%s", i, kind_name(r.kinds[i]), pipeline_name(r.pipelines[i]).c_str(),
                          i == done ? "  <- stopped here" : "");
-            if (i < r.user_data.size() && r.kinds[i] == 23) {
+            if (i < r.user_data.size() && (r.kinds[i] == 23 || (r.kinds[i] == 21 && r.user_data[i][34] == ~0u))) {
                 std::fprintf(f, " |");
                 for (std::uint32_t w : r.user_data[i]) std::fprintf(f, " %08x", w);
             } else if (i < r.user_data.size() && std::strcmp(kind_name(r.kinds[i]), "LabelWait") == 0) {
@@ -333,7 +333,9 @@ inline void report() {
     }
     if (!open.empty() && dump_inputs) {
         const ListRecord& r = records[open[0].slot];
-        if (open[0].done < r.count && r.kinds[open[0].done] == 23)  // Dispatch
+        // Dispatch, or ExecuteIndirect of dispatches (z = ~0: its arguments' address instead of group counts)
+        if (open[0].done < r.count &&
+            (r.kinds[open[0].done] == 23 || (r.kinds[open[0].done] == 21 && r.user_data[open[0].done][34] == ~0u)))
             std::thread([data = r.user_data[open[0].done], p = r.pipelines[open[0].done]] { dump_inputs(data, p); })
                 .detach();
     }

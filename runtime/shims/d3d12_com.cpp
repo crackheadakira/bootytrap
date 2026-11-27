@@ -901,6 +901,8 @@ public:
         cmd.argument_offset = argument_buffer_offset;
         cmd.count_buffer = count_buffer ? resource_id(count_buffer) : 0;
         cmd.count_offset = count_buffer ? count_buffer_offset : 0;
+        cmd.argument_va = argument_buffer->GetGPUVirtualAddress() + argument_buffer_offset;
+        cmd.count_va = count_buffer ? count_buffer->GetGPUVirtualAddress() + count_buffer_offset : 0;
         if (kind == bootytrap::IndirectKind::dispatch && max_command_count) {  // the pipeline and root arguments a Dispatch would record
             if (!compute_pipeline_ || !compute_.layout) return check(false);
             cmd.pipeline = compute_pipeline_;
