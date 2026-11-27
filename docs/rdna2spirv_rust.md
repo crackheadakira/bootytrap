@@ -125,9 +125,9 @@ The phase 3 `_insn` dispatch below is retired. Phases 1-2 stay as the source of 
   - Not measured yet: the 2 slow pipelines the Rust translator still refuses (`b04d38ea`, `4313990a`).
   - Game run h39 (2026-11-27): the Python's `spirv` folder hardlinked to `spirv-rust` with the 2,539 Rust FSPX
     modules linked in (`fspx/rust_modules.txt`), the Python's index entries unchanged (every Rust module reading
-    `code_base` has `uses_code_base`). FSPX compiles over 2 s: 1 (2.9 s, a Python module) against 7 of 8.5-13 s in
-    h36 and h37. Ended at frame 1941 on the known label hold (a batch waiting on a label nobody writes,
-    bootytrap label fork/join), as h34 did; h37 ended on a device loss. No device loss or exception in h39.
+    `code_base` has `uses_code_base`). It stopped at the black screen right after loading (frame 1941, a label
+    hold), as h34-h37 did, so it never went in-game: 1 FSPX compile over 2 s against 7 in h36/h37 says nothing, as
+    the pipelines that stalled there may never have been created. Not a measurement of the stalls.
 
 ## The parity port (superseded 2026-11-26)
 
