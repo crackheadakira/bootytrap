@@ -25,9 +25,35 @@ use crate::structurize::{Graph, Merge, Term};
 
 const PC_END: u32 = u32::MAX;
 
+/// A module and what its emission used, for the index entry
+pub struct Emitted {
+    pub words: Vec<u32>,
+    pub info: Info,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Info {
+    /// "straight line", "structured" (natural constructs) or "dispatch loop" (the block-number form)
+    pub control_flow: &'static str,
+    pub uses_code_base: bool,
+    /// LDS words the module declares (0 without LDS)
+    pub lds_dwords: u32,
+    /// Pixel: render targets written and attribute locations read; vertex: the params exported
+    pub outputs: Vec<u32>,
+    pub inputs: Vec<u32>,
+    /// Pixel: the system values the entry seeds (FragCoord components, "front", "bary_i", "bary_j")
+    pub ps_system_inputs: Vec<String>,
+    pub writes_depth: bool,
+    /// Vertex: the clip and cull distances written, when any are
+    pub clip: Option<u32>,
+    pub cull: Option<u32>,
+    /// Mesh: the params exported
+    pub params: Vec<u32>,
+}
+
 /// A compute program's module: decoded and structured by victory-shader, emitted with natural constructs where they
 /// express the per-lane graph and the block-number form otherwise
-pub fn translate(src: &crate::front::Source) -> Result<Vec<u32>, String> {
+pub fn translate(src: &crate::front::Source) -> Result<Emitted, String> {
     let built =
         std::panic::catch_unwind(|| victory_shader::range::build(&src.code, src.wave64, src.vgprs));
     let (program, structured) = match built {
@@ -43,7 +69,7 @@ pub fn translate_built(
     src: &crate::front::Source,
     program: &victory_shader::ir::Program,
     s: &victory_shader::structure::Structured,
-) -> Result<Vec<u32>, String> {
+) -> Result<Emitted, String> {
     // RDNA2SPIRV_CONSOLE=1: console mode for every program; =region: around every section, whether every lane
     // reaches it or not; both to check the modes on the GPU tests
     match std::env::var("RDNA2SPIRV_CONSOLE").as_deref() {
@@ -177,7 +203,7 @@ fn console(
     program: &victory_shader::ir::Program,
     s: &victory_shader::structure::Structured,
     region: &[bool],
-) -> Result<Vec<u32>, String> {
+) -> Result<Emitted, String> {
     use victory_shader::ir::Exit;
     let lane = if region.iter().all(|&r| r) {
         Vec::new()

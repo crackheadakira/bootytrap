@@ -1,7 +1,7 @@
 //! Build-time metadata for the index (`tools/shader_meta.py`): user-SGPR roles, descriptor strides, literal
 //! samplers, the ISG1 input signature, SFI0 heap-indexing flags and the blob hashes.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
@@ -290,6 +290,54 @@ struct Events {
     literal_samplers: BTreeSet<Vec<u64>>,
     table_loads: bool,
     truncates_high: bool,
+    /// User SGPR -> bytes read of the table it points at, None when an offset is known only at run time
+    table_extent: BTreeMap<i64, Option<u64>>,
+}
+
+/// `_record_table_extent`: how far a scalar load reads into the table a user SGPR points at, the byte past its last
+/// dword when the pointer is the user SGPR itself and the offset a constant, else dynamic
+fn record_table_extent(ev: &mut Events, sym: &Sym, slots: &[Slot], op: &str, ins: &Insn) {
+    let tag = slot_tag(sym, &slots[0]);
+    let Some(u) = user_of(tag) else {
+        return;
+    };
+    if matches!(tag, Some(Tag::UserOff(_))) || ev.table_extent.get(&u) == Some(&None) {
+        ev.table_extent.insert(u, None);
+        return;
+    }
+    let a = &ins.args;
+    let mut off = if a.len() >= 3 {
+        const_of(sym, &a[2])
+    } else {
+        Some(0)
+    };
+    for m in &ins.mods {
+        if let Some(v) = m.strip_prefix("offset:") {
+            let extra = v.strip_prefix("0x").map_or_else(
+                || v.parse::<i64>().ok(),
+                |h| i64::from_str_radix(h, 16).ok(),
+            );
+            off = match (off, extra) {
+                (Some(o), Some(e)) => Some(o.wrapping_add(e as u64)),
+                _ => None,
+            };
+        }
+    }
+    let width = match op {
+        "s_load_dword" => Some(1),
+        "s_load_dwordx2" => Some(2),
+        "s_load_dwordx4" => Some(4),
+        "s_load_dwordx8" => Some(8),
+        "s_load_dwordx16" => Some(16),
+        _ => None,
+    };
+    let (Some(off), Some(width)) = (off, width) else {
+        ev.table_extent.insert(u, None);
+        return;
+    };
+    let end = (off & 0xFFFFF) + 4 * width;
+    let e = ev.table_extent.entry(u).or_insert(Some(0));
+    *e = e.map(|x| x.max(end));
 }
 
 fn record_ptr_pair(ev: &mut Events, sym: &Sym, slots: &[Slot], desc: bool) {
@@ -349,6 +397,9 @@ fn step_state(
             if let Some(slots) = sgpr_slots(&a[1], 2, true) {
                 let desc = ["s_load_dwordx4", "s_load_dwordx8", "s_load_dwordx16"].contains(&op);
                 record_ptr_pair(ev, sym, &slots, desc);
+                if op.starts_with("s_load_dword") {
+                    record_table_extent(ev, sym, &slots, op, ins);
+                }
                 if desc {
                     if let Slot::Num(r) = slots[0] {
                         ev.strides.extend(get_set(ptr_stride, r));
@@ -715,6 +766,7 @@ pub struct InsInfo {
     pub literal_samplers: Vec<Vec<u64>>,
     pub table_loads: bool,
     pub truncates_high: bool,
+    pub table_extent: BTreeMap<i64, Option<u64>>,
 }
 
 /// `analyse_instructions`.
@@ -732,6 +784,7 @@ pub fn analyse_instructions(
             literal_samplers: vec![],
             table_loads: false,
             truncates_high: false,
+            table_extent: BTreeMap::new(),
         };
     }
     let user_range: HashSet<i64> = (0..user_limit).filter(|r| !system.contains(r)).collect();
@@ -872,6 +925,7 @@ pub fn analyse_instructions(
         literal_samplers: ev.literal_samplers.into_iter().collect(),
         table_loads: ev.table_loads,
         truncates_high: ev.truncates_high,
+        table_extent: ev.table_extent,
     }
 }
 
@@ -1018,6 +1072,21 @@ pub fn collect(
             ),
         ));
     }
+    // Always written, so an empty list (no table read) is told from an index made before the field existed; the
+    // runtime sizes its per-submit table copy from it (d3d12_xs_device.cpp table_count)
+    let extents = info
+        .table_extent
+        .iter()
+        .map(|(&r, &v)| {
+            let mut row = vec![("sgpr".to_string(), Json::Int(i128::from(r)))];
+            row.push(match v {
+                Some(b) => ("bytes".into(), Json::Int(i128::from(b))),
+                None => ("dynamic".into(), Json::Bool(true)),
+            });
+            Json::Map(row)
+        })
+        .collect();
+    meta.push(("table_extents".into(), Json::List(extents)));
     if !info.literal_samplers.is_empty() {
         meta.push((
             "literal_samplers".into(),

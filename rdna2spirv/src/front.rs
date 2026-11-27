@@ -117,6 +117,11 @@ pub struct Vs {
     pub misc: Vec<u32>,
     pub clip: u32,
     pub cull: u32,
+
+    /// The program calls the driver's fetch program (s_swappc_b64), and the ISG1 vertex inputs then (register,
+    /// mask, system value, component type)
+    pub fetch: bool,
+    pub signature: Vec<(i64, i64, i64, i64)>,
 }
 
 /// tools/rdna2spirv.py pos_export_layout (Mesa ac_nir_export_position): pos1 holds the misc vector when any misc
@@ -170,17 +175,22 @@ pub fn pos_export_layout(osg1: &[(i64, i64, i64, i64, i64)]) -> Vs {
         misc,
         clip,
         cull: cull.min(8 - clip),
+        fetch: false,
+        signature: vec![],
     }
 }
 
 // The vertex inputs, one per ISG1 register (a packed register declares two elements); a register whose elements
 // disagree on the component type has no single Vulkan input
-fn vs(path: &str, name: &str) -> Result<Vs, Unsupported> {
+fn vs(path: &str, lst: &listing::Listing) -> Result<Vs, Unsupported> {
+    let name = &lst.name;
     let mut v = pos_export_layout(&crate::dxbc::output_signature_full(path, name)?);
-    for (reg, _, sv, ctype) in crate::dxbc::input_signature(path, name)? {
+    v.fetch = lst.insns.iter().any(|i| i.op == "s_swappc_b64");
+    for (reg, mask, sv, ctype) in crate::dxbc::input_signature(path, name)? {
         if sv != 0 {
             continue;
         }
+        v.signature.push((reg, mask, sv, ctype));
         let (reg, ctype) = (reg as u32, ctype as u32);
         match v.inputs.iter().find(|i| i.0 == reg) {
             Some(i) if i.1 != ctype => {
@@ -208,6 +218,9 @@ pub struct Ps {
     /// The FSSM pixel-input table: its length (every position a declared input) and the 16-bit positions
     pub interpolants: usize,
     pub fp16: u128,
+
+    /// The table positions read through v_interp_mov (read method bit 0)
+    pub flat: Vec<usize>,
 }
 
 // Pixel-shader system VGPRs: v0-v1 the barycentric pair, then the SV_Position components read, then front face
@@ -224,15 +237,21 @@ fn ps(path: &str, name: &str) -> Result<Ps, Unsupported> {
     targets.sort_unstable();
     targets.dedup();
     let (fssm_p, _, _) = prelude::native_paths(path, name);
-    let (interpolants, fp16) = std::fs::read(fssm_p)
-        .map(|b| crate::fssm::interpolants(&b))
-        .unwrap_or((0, 0));
+    let blob = std::fs::read(fssm_p).unwrap_or_default();
+    let (interpolants, fp16) = crate::fssm::interpolants(&blob);
+    let flat = crate::fssm::read_methods(&blob)
+        .iter()
+        .enumerate()
+        .filter(|m| *m.1 == crate::fssm::READ_MOV)
+        .map(|m| m.0)
+        .collect();
     Ok(Ps {
         pos,
         front,
         targets,
         interpolants,
         fp16,
+        flat,
     })
 }
 
@@ -298,7 +317,7 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
         None
     };
     let vs = if stage == "vs" {
-        Some(vs(path, &lst.name)?)
+        Some(vs(path, &lst)?)
     } else {
         None
     };

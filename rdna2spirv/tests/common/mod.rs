@@ -25,7 +25,9 @@ pub fn translate(name: &str, threads: u32, wave64: bool, user_sgprs: u32) -> Vec
     };
     let src = front::compute_of_text(name, &text, wave64, cs)
         .unwrap_or_else(|e| panic!("{name}: {}", e.0));
-    let words = rdna2spirv::emit::translate(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let words = rdna2spirv::emit::translate(&src)
+        .unwrap_or_else(|e| panic!("{name}: {e}"))
+        .words;
     validate(name, &words);
     if let Ok(dir) = std::env::var("RDNA2SPIRV_TEST_DUMP") {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

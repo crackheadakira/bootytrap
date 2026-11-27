@@ -82,6 +82,12 @@ impl Mesh {
     }
 }
 
+impl Mesh {
+    pub(super) fn info(&self, i: &mut super::Info) {
+        i.params = self.params.iter().copied().collect();
+    }
+}
+
 impl Lower<'_> {
     fn mesh(&mut self) -> &mut Mesh {
         self.mesh.as_mut().expect("a mesh shader")

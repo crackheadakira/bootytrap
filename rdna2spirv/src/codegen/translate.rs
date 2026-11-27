@@ -186,10 +186,8 @@ pub fn setup(path: &str) -> R<(Gen, Vec<Insn>, bool)> {
         g.ms = Some(psv);
     }
     if stage == "cs" {
+        // TG_SIZE_EN [10] is the Python's tg_size since 2026-11-25, no refusal
         let (rsrc2, lx, ly, lz) = cs_dispatch_state(path, name)?;
-        if (rsrc2 >> 10) & 1 != 0 {
-            return unsupported("CS thread-group-size SGPR");
-        }
         if !(1..=1024).contains(&(lx * ly * lz)) {
             return unsupported("CS group size");
         }

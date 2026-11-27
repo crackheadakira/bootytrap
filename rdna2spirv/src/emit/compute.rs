@@ -128,6 +128,7 @@ pub struct Lower<'a> {
 
     /// Function-scope variables beyond the registers, with their initial value
     pub(super) fn_vars: Vec<(Id, Id, Option<Id>)>,
+    pub(super) uses_code_base: bool,
 }
 
 pub fn compute_module(
@@ -137,7 +138,7 @@ pub fn compute_module(
     natural: Option<&Graph>,
     numbered: Option<(&[Term], &[Item])>,
     console: &[bool],
-) -> Result<Vec<u32>, String> {
+) -> Result<super::Emitted, String> {
     let cs = src.cs.as_ref();
     if cs.is_none() && src.ps.is_none() && src.vs.is_none() && src.gs.is_none() && src.ms.is_none()
     {
@@ -318,6 +319,7 @@ pub fn compute_module(
         geo: src.gs.clone().map(super::geometry::Geo::new),
         mesh: src.ms.clone().map(|ms| super::mesh::Mesh::new(ms, p)),
         fn_vars: Vec::new(),
+        uses_code_base: false,
     };
     let preds: Vec<usize> = l
         .console_joins
@@ -444,7 +446,17 @@ pub fn compute_module(
         }
     }
     l.m.execution_mode(main, ExecutionMode::SignedZeroInfNanPreserve, &[32]);
-    Ok(l.m.finish())
+    // The same for doubles, which Vulkan otherwise lets the driver treat as never NaN, inf or -0 (SHADER-597)
+    if l.caps.contains(&Capability::Float64) {
+        l.m.execution_mode(main, ExecutionMode::SignedZeroInfNanPreserve, &[64]);
+    }
+    // f16 denormals kept, as RDNA2 keeps them: a driver may otherwise flush one on its way into f32 (SHADER-526)
+    l.m.execution_mode(main, ExecutionMode::DenormPreserve, &[16]);
+    let info = l.info(p, natural.is_some());
+    Ok(super::Emitted {
+        words: l.m.finish(),
+        info,
+    })
 }
 
 // s0..s31, then heap_base and code_base as dword pairs: runtime/src/vulkan_replay.h ShaderUserData
@@ -818,8 +830,38 @@ impl Lower<'_> {
         self.first_lane_value(self.t.uint, x)
     }
 
+    fn info(&self, p: &ir::Program, natural: bool) -> super::Info {
+        let mut i = super::Info {
+            control_flow: if p.blocks.len() <= 1 {
+                "straight line"
+            } else if natural {
+                "structured"
+            } else {
+                "dispatch loop"
+            },
+            uses_code_base: self.uses_code_base,
+            lds_dwords: if self.lds_var.is_some() {
+                self.lds_len.unwrap_or(0)
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        if let Some(f) = &self.frag {
+            f.info(&mut i);
+        }
+        if let Some(v) = &self.vert {
+            v.info(&mut i);
+        }
+        if let Some(m) = &self.mesh {
+            m.info(&mut i);
+        }
+        i
+    }
+
     /// The code base: where the runtime put this program's blob in the console VA window (push dwords 34-35)
     pub fn code_base(&mut self) -> (Id, Id) {
+        self.uses_code_base = true;
         let pc_uint = self.m.pointer(StorageClass::PushConstant, self.t.uint);
         let mut w = [0; 2];
         for (k, slot) in w.iter_mut().enumerate() {

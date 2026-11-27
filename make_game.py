@@ -1179,7 +1179,8 @@ def shader_outputs_reusable(work: str, emulate: bool, keep_emulated: bool,
     had = read_shader_setting(os.path.join(spirv, "wave64_emulate.txt"), default="off")
     return (had == requested_shader_mode(had, emulate, keep_emulated)
             and read_shader_setting(os.path.join(spirv, "translator_flags.txt")) == translator_flags_setting(fallbacks)
-            and read_shader_setting(os.path.join(spirv, "translation_sources.sha256")) == translation_sources_digest()
+            and read_shader_setting(os.path.join(spirv, "translation_sources.sha256"))
+            == translation_sources_digest(uses_rust_translator(emulate, fallbacks))
             and os.path.isfile(os.path.join(dxbc, "disasm.done"))
             and disassembly_status(dxbc, llvm_mc_signature())[0])
 
@@ -1268,7 +1269,7 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
     # it (from before the file existed), with an unreadable one or with another one is translated again; carving, unpacking and
     # disassembly stay current.
     sources_file = os.path.join(spirv, "translation_sources.sha256")
-    sources = translation_sources_digest()
+    sources = translation_sources_digest(uses_rust_translator(emulate, fallbacks))
     if os.path.isfile(translated) and read_shader_setting(sources_file) != sources:
         log("shaders: no matching translator fingerprint for the existing shaders: translating again")
         drop(translated)
@@ -1304,9 +1305,11 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         log("shaders: the saved translated index names no shaders: translating again")
         drop(translated, shard_plan)
     if not os.path.isfile(translated):
-        need("spirv-as", "Install the Vulkan SDK (it includes spirv-as and spirv-val) and reopen the terminal.")
+        rust = uses_rust_translator(emulate, fallbacks)
+        if not rust:
+            need("spirv-as", "Install the Vulkan SDK (it includes spirv-as and spirv-val) and reopen the terminal.")
         need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
-        log(f"shaders: translating RDNA2 to SPIR-V on {jobs} processes (the longest step)")
+        log("shaders: translating RDNA2 to SPIR-V" + ("" if rust else f" on {jobs} processes (the longest step)"))
         # The mode and the translator's digest go down before the translation starts, while there is no index.json:
         # a stop at any point then leaves either no index (translated again) or an index with the right mode and
         # digest, never a guessed one. rdna2spirv.py --merge writes index.json last, after the stubs.
@@ -1317,7 +1320,10 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
             f.write(want_flags + "\n")
         with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(sources + "\n")
-        translate(disasm, spirv, jobs, emulate=emulate, fallbacks=fallbacks)
+        if rust:
+            rust_translate(disasm, spirv)
+        else:
+            translate(disasm, spirv, jobs, emulate=emulate, fallbacks=fallbacks)
     verify_translation_completeness(dxbc, spirv)
     exe_shaders(game, work, signature, executable, emulate=emulate, fallbacks=fallbacks)
     fspx_shaders(game, work, signature, emulate=emulate, fallbacks=fallbacks, jobs=jobs)
@@ -1344,8 +1350,9 @@ def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulat
     keys = os.path.join(carve, "fssm", "program_keys.tsv")
     settings_file = os.path.join(spirv, "exe_build.json")
     settings = json.dumps({"image": file_sha256(image), "tools": sources_digest(TOOLS, EXE_TOOLS),
-                           "translator": translation_sources_digest(), "llvm": mc_signature,
-                           "wave64_emulate": emulate, "fallbacks": list(fallbacks)}, sort_keys=True)
+                           "translator": translation_sources_digest(uses_rust_translator(emulate, fallbacks)),
+                           "llvm": mc_signature, "wave64_emulate": emulate, "fallbacks": list(fallbacks)},
+                          sort_keys=True)
     if read_shader_setting(settings_file) == settings and os.path.isfile(translated) and os.path.isfile(keys):
         return
     log(f"shaders: carving and translating the shaders {executable} embeds")
@@ -1359,7 +1366,10 @@ def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulat
        "--out", os.path.join(carve, "disasm"), "--mcpu", "gfx1013", "--jobs", 1)
     py("fssm_program_keys.py", os.path.join(carve, "fssm"))
     extra = (["--wave64-emulate"] if emulate else []) + list(fallbacks)
-    py("rdna2spirv.py", os.path.join(carve, "disasm"), "--out", spirv, "--no-asm", *extra)
+    if uses_rust_translator(emulate, fallbacks):
+        rust_translate(os.path.join(carve, "disasm"), spirv)
+    else:
+        py("rdna2spirv.py", os.path.join(carve, "disasm"), "--out", spirv, "--no-asm", *extra)
     with open(settings_file, "w", encoding="utf-8", newline="\n") as f:
         f.write(settings + "\n")
 
@@ -1383,7 +1393,8 @@ def fspx_settings(dll: str, mc_signature: str, emulate: bool, fallbacks: tuple[s
     tools = hashlib.sha256()
     for name in FSPX_TOOLS:
         tools.update(f"{name}\0".encode() + bytes.fromhex(file_sha256(os.path.join(TOOLS, name))))
-    settings = {"dll": file_sha256(dll), "tools": tools.hexdigest(), "translator": translation_sources_digest(),
+    settings = {"dll": file_sha256(dll), "tools": tools.hexdigest(),
+                "translator": translation_sources_digest(uses_rust_translator(emulate, fallbacks)),
                 "llvm_mc": mc_signature, "wave64_emulate": bool(emulate), "fallbacks": list(fallbacks)}
     if archive:
         settings["archive"] = file_sha256(archive)
@@ -1443,7 +1454,9 @@ def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
         inputs.append(extracted)
     py("fspx_unpack.py", *inputs, "--out", unpacked, "--disasm", "--jobs", jobs)
     extra = (["--wave64-emulate"] if emulate else []) + list(fallbacks)
-    if archive and jobs > 1:   # thousands of programs with the archive's; the DLL's 29 take seconds on one
+    if uses_rust_translator(emulate, fallbacks):
+        rust_translate(os.path.join(unpacked, "disasm"), spirv)
+    elif archive and jobs > 1:   # thousands of programs with the archive's; the DLL's 29 take seconds on one
         drop(os.path.join(spirv, SHARD_PLAN))   # parts of the run before name modules that were just removed
         translate(os.path.join(unpacked, "disasm"), spirv, jobs, emulate=emulate, fallbacks=fallbacks)
     else:
@@ -1637,9 +1650,68 @@ def sources_digest(folder: str, names, lead: str = "") -> str:
     return h.hexdigest()
 
 
-def translation_sources_digest() -> str:
-    """SHA-256 over the name and exact bytes of each TRANSLATION_SOURCES file."""
-    return sources_digest(TOOLS, TRANSLATION_SOURCES)
+RUST_TRANSLATOR = os.path.join(ROOT, "rdna2spirv")
+
+
+def rust_sources_digest() -> str:
+    """SHA-256 over the Rust translator's sources: rdna2spirv/src, the vendored victory-shader's, the manifests and
+    the lock file. Any change there translates again."""
+    h = hashlib.sha256()
+    parts = [os.path.join(RUST_TRANSLATOR, "src"), os.path.join(RUST_TRANSLATOR, "vendor", "victory-shader", "src")]
+    files = [os.path.join(RUST_TRANSLATOR, n) for n in ("Cargo.toml", "Cargo.lock")]
+    files.append(os.path.join(RUST_TRANSLATOR, "vendor", "victory-shader", "Cargo.toml"))
+    for top in parts:
+        for folder, dirs, names in os.walk(top):
+            dirs.sort()
+            files.extend(os.path.join(folder, n) for n in sorted(names) if n.endswith(".rs"))
+    for path in files:
+        with open(path, "rb") as f:
+            data = f.read()
+        h.update(f"{os.path.relpath(path, RUST_TRANSLATOR)}\0{len(data)}\0".encode())
+        h.update(data)
+    return h.hexdigest()
+
+
+def uses_rust_translator(emulate: bool = False, fallbacks: tuple[str, ...] = ()) -> bool:
+    """The Rust translator (rdna2spirv2) is the default; BOOTYTRAP_TRANSLATOR=python picks tools/rdna2spirv.py,
+    and so do --wave64-emulate and the fallback flags, which only the Python has (docs/rdna2spirv_rust.md)."""
+    return os.environ.get("BOOTYTRAP_TRANSLATOR", "rust") != "python" and not emulate and not fallbacks
+
+
+def translation_sources_digest(rust: bool = False) -> str:
+    """SHA-256 over the name and exact bytes of each TRANSLATION_SOURCES file, and the Rust sources when they make
+    the modules (spirv_stubs.py still runs after it)."""
+    return sources_digest(TOOLS, TRANSLATION_SOURCES, lead=rust_sources_digest() if rust else "")
+
+
+_RUST_EXE: list[str] = []
+
+
+def rust_translator() -> str:
+    """rdna2spirv2, built (cargo build --release) once per run: cargo rebuilds only what changed."""
+    if not _RUST_EXE:
+        need("cargo", "Install Rust (https://rustup.rs) and reopen the terminal.")
+        run(["cargo", "build", "--release", "--manifest-path", os.path.join(RUST_TRANSLATOR, "Cargo.toml"),
+             "--bin", "rdna2spirv2"])
+        exe = os.path.join(RUST_TRANSLATOR, "target", "release", "rdna2spirv2" + (".exe" if os.name == "nt" else ""))
+        if not os.path.isfile(exe):
+            fail(f"shaders: cargo did not build {exe}")
+        _RUST_EXE.append(exe)
+    return _RUST_EXE[0]
+
+
+def rust_translate(disasm: str, spirv: str) -> None:
+    """The Rust translator over a folder of listings, all cores: every module checked with spirv-val, index.json
+    renamed into place when all are done; then the partner stubs. An index without its stubs is withdrawn, so a run
+    stopped in between translates again."""
+    need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
+    log(f"  rdna2spirv2 {disasm} --out {spirv}")
+    run([rust_translator(), disasm, "--out", spirv])
+    try:
+        py("spirv_stubs.py", spirv)
+    except BaseException:
+        drop(os.path.join(spirv, "index.json"))
+        raise
 
 
 def drop(*paths: str) -> None:
