@@ -878,8 +878,8 @@ impl Lower<'_> {
                     &[p, device, relaxed, relaxed, val, cmp],
                 ));
             }
-            "inc" | "dec" | "csub" | "fmin" | "fmax" | "fadd" | "rsub" => {
-                return Ok(self.atomic_cas(p, kind, val, scope));
+            "inc" | "dec" | "csub" | "fmin" | "fmax" | "fadd" | "rsub" | "fcmpswap" => {
+                return Ok(self.atomic_cas(p, kind, val, cmp, scope));
             }
             _ => return Err(()),
         };
@@ -888,8 +888,9 @@ impl Lower<'_> {
 
     // tools/rdna2spirv.py atomic_inc_dec_cas and the fmin/fmax loop: a compare-exchange loop on the word
     //   inc: M = M >= D ? 0 : M + 1;  dec: M = (M == 0 || M > D) ? D : M - 1;  csub: M = D > M ? 0 : M - D
-    //   fmin/fmax: NMin/NMax of the floats
-    fn atomic_cas(&mut self, p: Id, kind: &str, val: Id, scope: u32) -> Id {
+    //   fmin/fmax: NMin/NMax of the floats; fcmpswap: D where M equals the compare value as binary32 (-0 == +0, a NaN
+    //   never matches), which is not the bitwise compare OpAtomicCompareExchange makes
+    fn atomic_cas(&mut self, p: Id, kind: &str, val: Id, cmp: Option<Id>, scope: u32) -> Id {
         let uint = self.t.uint;
         let (device, relaxed) = (self.u(scope), self.u(0));
         let first = self.op(Op::AtomicLoad, uint, &[p, device, relaxed]);
@@ -927,6 +928,12 @@ impl Lower<'_> {
                 self.select_u(wrap, zero, step)
             }
             "rsub" => self.uop(Op::ISub, &[val, cur]),
+            "fcmpswap" => {
+                let c = cmp.unwrap_or(zero);
+                let (a, b) = (self.tof(cur), self.tof(c));
+                let eq = self.bop(Op::FOrdEqual, &[a, b]);
+                self.select_u(eq, val, cur)
+            }
             "fadd" => {
                 let (a, b) = (self.tof(cur), self.tof(val));
                 let r = self.fop(Op::FAdd, &[a, b]);
@@ -987,7 +994,7 @@ fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
     let ok = l.bop(Op::LogicalAnd, &[ok, aligned]);
     let n = if wide { 2 } else { 1 };
     let vals: Vec<Id> = (0..n).map(|w| l.get(Reg::V(reg + w))).collect();
-    let cmp = if kind == "cmpswap" {
+    let cmp = if kind == "cmpswap" || kind == "fcmpswap" {
         Some(l.get(Reg::V(reg + 1)))
     } else {
         None

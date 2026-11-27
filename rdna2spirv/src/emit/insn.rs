@@ -334,8 +334,31 @@ fn sop(
             Ok(())
         }
         // Leading zeros of the 64-bit value, -1 for 0
+        "s_flbit_i32" if !wide => {
+            // the bits from 31 before the first that differs from the sign; -1 for 0 and -1
+            let x = s(l, 0, 0)?;
+            let m = l.ext(l.t.uint, Glsl::FindSMsb, &[x]);
+            let k31 = l.u(31);
+            let r = l.uop(Op::ISub, &[k31, m]);
+            let m1 = l.u(u32::MAX);
+            let none = l.bop(Op::IEqual, &[m, m1]);
+            let r = l.select_u(none, m1, r);
+            l.write_dst(dst, 0, r)
+        }
         "s_flbit_i32" => {
-            let (lo, hi) = (s(l, 0, 0)?, s(l, 0, 1)?);
+            // b64: the zeros from bit 63 before the first 1; i64: the same of ~S0 when S0 < 0 (the bits before the
+            // first that differs from the sign); -1 when there is none
+            let (mut lo, mut hi) = (s(l, 0, 0)?, s(l, 0, 1)?);
+            if name == "s_flbit_i32_i64" {
+                let si = l.m.int(32, true);
+                let hs = l.op(Op::Bitcast, si, &[hi]);
+                let z = l.u(0);
+                let zs = l.op(Op::Bitcast, si, &[z]);
+                let neg = l.bop(Op::SLessThan, &[hs, zs]);
+                let (nlo, nhi) = (l.uop(Op::Not, &[lo]), l.uop(Op::Not, &[hi]));
+                lo = l.select_u(neg, nlo, lo);
+                hi = l.select_u(neg, nhi, hi);
+            }
             let mh = l.ext(l.t.uint, Glsl::FindUMsb, &[hi]);
             let ml = l.ext(l.t.uint, Glsl::FindUMsb, &[lo]);
             let k31 = l.u(31);
@@ -839,6 +862,53 @@ fn sop32(
                 let z = l.u(0);
                 l.bop(Op::IEqual, &[bit, z])
             };
+            l.set_scc(c);
+            Ok(())
+        }
+        "s_bitset0_b64" | "s_bitset1_b64" => {
+            // D[S0 & 63] = 0 / 1 in the pair D; SCC unchanged
+            let b = s(l, 0)?;
+            let lo = dst_word(l)?;
+            let hi = match dst {
+                Some(Operand::Scalar { code, .. }) if code < 127 => l.get(Reg::S(code + 1)),
+                _ => return Err(()),
+            };
+            let wide = l.t.ulong;
+            let old = join64(l, lo, hi);
+            let k63 = l.u(63);
+            let b = l.uop(Op::BitwiseAnd, &[b, k63]);
+            let one = l.ul(1);
+            let bit = l.op(Op::ShiftLeftLogical, wide, &[one, b]);
+            let r = if name == "s_bitset1_b64" {
+                l.op(Op::BitwiseOr, wide, &[old, bit])
+            } else {
+                let nb = l.op(Op::Not, wide, &[bit]);
+                l.op(Op::BitwiseAnd, wide, &[old, nb])
+            };
+            out64(l, r)
+        }
+        "s_quadmask_b32" | "s_quadmask_b64" => {
+            // D[i] = OR of S0[4i + 3 : 4i]; SCC = D != 0
+            let words = if name.ends_with("b64") { 2 } else { 1 };
+            let mut r = l.u(0);
+            for d in 0..words {
+                let x = l.word(src.first().ok_or(())?, d)?;
+                for q in 0..8u32 {
+                    let (o, k4) = (l.u(4 * q), l.u(4));
+                    let nib = l.uop(Op::BitFieldUExtract, &[x, o, k4]);
+                    let any = l.ne0(nib);
+                    let bit = l.b2u(any);
+                    let sh = l.u(8 * d as u32 + q);
+                    let bit = l.uop(Op::ShiftLeftLogical, &[bit, sh]);
+                    r = l.uop(Op::BitwiseOr, &[r, bit]);
+                }
+            }
+            let c = l.ne0(r);
+            out(l, r)?;
+            if words == 2 {
+                let z = l.u(0);
+                l.write_dst(dst, 1, z)?;
+            }
             l.set_scc(c);
             Ok(())
         }
@@ -1959,13 +2029,167 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             let r = l.ext(l.t.uint, mx, &[lo, m]);
             l.write_v(&w, 0, r)
         }
-        "v_sad_u32" => {
+        // S2 + the sum of |S0 - S1| over bytes, halves or the dword (sad_hi: the byte sum << 16), wrapping; msad
+        // skips the bytes where S1's is 0
+        "v_sad_u8" | "v_sad_hi_u8" | "v_sad_u16" | "v_sad_u32" | "v_msad_u8" => {
+            if v.clamp {
+                return Err(());
+            }
             let (a, b, c) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
-            let hi = l.ext(l.t.uint, Glsl::UMax, &[a, b]);
-            let lo = l.ext(l.t.uint, Glsl::UMin, &[a, b]);
-            let d = l.uop(Op::ISub, &[hi, lo]);
-            let r = l.uop(Op::IAdd, &[d, c]);
+            let width = match name {
+                "v_sad_u16" => 16,
+                "v_sad_u32" => 32,
+                _ => 8,
+            };
+            let mut total = l.u(0);
+            for off in (0..32).step_by(width as usize) {
+                let (x, y) = if width == 32 {
+                    (a, b)
+                } else {
+                    let (o, kw) = (l.u(off), l.u(width));
+                    (
+                        l.uop(Op::BitFieldUExtract, &[a, o, kw]),
+                        l.uop(Op::BitFieldUExtract, &[b, o, kw]),
+                    )
+                };
+                let hi = l.ext(l.t.uint, Glsl::UMax, &[x, y]);
+                let lo = l.ext(l.t.uint, Glsl::UMin, &[x, y]);
+                let mut d = l.uop(Op::ISub, &[hi, lo]);
+                if name == "v_msad_u8" {
+                    let nz = l.ne0(y);
+                    let z = l.u(0);
+                    d = l.select_u(nz, d, z);
+                }
+                total = l.uop(Op::IAdd, &[total, d]);
+            }
+            if name == "v_sad_hi_u8" {
+                let k16 = l.u(16);
+                total = l.uop(Op::ShiftLeftLogical, &[total, k16]);
+            }
+            let r = l.uop(Op::IAdd, &[total, c]);
             l.write_v(&w, 0, r)
+        }
+        // per byte, x + y = 2 (x & y) + (x ^ y), the low bits cleared before the shift; an odd sum rounds up where
+        // S2's bit is set
+        "v_lerp_u8" => {
+            if v.clamp {
+                return Err(());
+            }
+            let (x, y, z) = (l.src_u(v, 0)?, l.src_u(v, 1)?, l.src_u(v, 2)?);
+            let diff = l.uop(Op::BitwiseXor, &[x, y]);
+            let shared = l.uop(Op::BitwiseAnd, &[x, y]);
+            let kfe = l.u(0xFEFE_FEFE);
+            let even = l.uop(Op::BitwiseAnd, &[diff, kfe]);
+            let one = l.u(1);
+            let half = l.uop(Op::ShiftRightLogical, &[even, one]);
+            let rb = l.uop(Op::BitwiseAnd, &[diff, z]);
+            let k01 = l.u(0x0101_0101);
+            let round = l.uop(Op::BitwiseAnd, &[rb, k01]);
+            let avg = l.uop(Op::IAdd, &[shared, half]);
+            let r = l.uop(Op::IAdd, &[avg, round]);
+            l.write_v(&w, 0, r)
+        }
+        "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {
+            let signed = name == "v_cvt_pk_i16_i32";
+            let mut halves = [0; 2];
+            for (k, h) in halves.iter_mut().enumerate() {
+                let x = l.src_u(v, k)?;
+                let km = l.u(0xFFFF);
+                *h = if signed {
+                    let (lo, hi) = (l.u(0xFFFF_8000), l.u(0x7FFF));
+                    let c = l.ext(l.t.uint, Glsl::SClamp, &[x, lo, hi]);
+                    l.uop(Op::BitwiseAnd, &[c, km])
+                } else {
+                    l.ext(l.t.uint, Glsl::UMin, &[x, km])
+                };
+            }
+            let k16 = l.u(16);
+            let hi = l.uop(Op::ShiftLeftLogical, &[halves[1], k16]);
+            let r = l.uop(Op::BitwiseOr, &[halves[0], hi]);
+            l.write_v(&w, 0, r)
+        }
+        // norm16 of each f32: NaN 0, clamped to [-1, 1] or [0, 1], times 32767 or 65535, the exact product rounded
+        // once (a tie of the f32 product goes by the sign of its Fma error); VOP3 clamp is a no-op (gfx1036)
+        "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32" => {
+            let snorm = name == "v_cvt_pknorm_i16_f32";
+            let mut halves = [0; 2];
+            for (k, h) in halves.iter_mut().enumerate() {
+                let f = l.src_f(v, k)?;
+                let nan = l.bop(Op::IsNan, &[f]);
+                let z = l.fk(0.0);
+                let f = l.op(Op::Select, l.t.float, &[nan, z, f]);
+                let (lo, one) = (l.fk(if snorm { -1.0 } else { 0.0 }), l.fk(1.0));
+                let c = l.ext(l.t.float, Glsl::FClamp, &[f, lo, one]);
+                let scale = l.fk(if snorm { 32767.0 } else { 65535.0 });
+                let m = l.fop(Op::FMul, &[c, scale]);
+                let re = l.ext(l.t.float, Glsl::RoundEven, &[m]);
+                let nm = l.fop(Op::FNegate, &[m]);
+                let e = l.ext(l.t.float, Glsl::Fma, &[c, scale, nm]);
+                let fl = l.ext(l.t.float, Glsl::Floor, &[m]);
+                let fr = l.fop(Op::FSub, &[m, fl]);
+                let khalf = l.fk(0.5);
+                let tie = l.bop(Op::FOrdEqual, &[fr, khalf]);
+                let epos = l.bop(Op::FOrdGreaterThan, &[e, z]);
+                let eneg = l.bop(Op::FOrdLessThan, &[e, z]);
+                let up = l.fop(Op::FAdd, &[fl, one]);
+                let pick = l.op(Op::Select, l.t.float, &[epos, up, re]);
+                let adj = l.op(Op::Select, l.t.float, &[eneg, fl, pick]);
+                let rr = l.op(Op::Select, l.t.float, &[tie, adj, re]);
+                let i = if snorm {
+                    let si = l.m.int(32, true);
+                    let x = l.op(Op::ConvertFToS, si, &[rr]);
+                    l.op(Op::Bitcast, l.t.uint, &[x])
+                } else {
+                    l.op(Op::ConvertFToU, l.t.uint, &[rr])
+                };
+                let km = l.u(0xFFFF);
+                *h = l.uop(Op::BitwiseAnd, &[i, km]);
+            }
+            let k16 = l.u(16);
+            let hi = l.uop(Op::ShiftLeftLogical, &[halves[1], k16]);
+            let r = l.uop(Op::BitwiseOr, &[halves[0], hi]);
+            l.write_v(&w, 0, r)
+        }
+        // {sdst, D pair} = S0 * S1 + S2 as 65 bits: sdst gets bit 64 (the carry for u64, the exact sum's sign for i64);
+        // a 32-bit literal or inline constant S2 is sign-extended
+        "v_mad_u64_u32" | "v_mad_i64_i32" => {
+            if v.clamp {
+                return Err(());
+            }
+            let signed = name == "v_mad_i64_i32";
+            let (x, y) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            let o2 = *v.src.get(2).ok_or(())?;
+            let c_lo = l.word(&o2, 0)?;
+            let c_hi = match o2 {
+                Operand::Literal(k) => l.u(if (k as i32) < 0 { u32::MAX } else { 0 }),
+                _ => l.word(&o2, 1)?,
+            };
+            let wide = l.t.ulong;
+            let (x64, y64) = if signed {
+                (l.op(Op::SConvert, wide, &[x]), l.op(Op::SConvert, wide, &[y]))
+            } else {
+                (l.op(Op::UConvert, wide, &[x]), l.op(Op::UConvert, wide, &[y]))
+            };
+            let p = l.op(Op::IMul, wide, &[x64, y64]);
+            let c = join64(l, c_lo, c_hi);
+            let r = l.op(Op::IAdd, wide, &[p, c]);
+            let (r_lo, r_hi) = split64(l, r);
+            let k31 = l.u(31);
+            let bit64 = if signed {
+                let (_, p_hi) = split64(l, p);
+                let sp = l.uop(Op::ShiftRightLogical, &[p_hi, k31]);
+                let sc = l.uop(Op::ShiftRightLogical, &[c_hi, k31]);
+                let sr = l.uop(Op::ShiftRightLogical, &[r_hi, k31]);
+                let same = l.bop(Op::IEqual, &[sp, sc]);
+                let neg = l.select_u(same, sp, sr);
+                l.ne0(neg)
+            } else {
+                // the unsigned sum wrapped: r < p
+                l.bop(Op::ULessThan, &[r, p])
+            };
+            l.write_v(&w, 0, r_lo)?;
+            l.write_v(&w, 1, r_hi)?;
+            l.write_mask(inst, &w, v.carry, bit64)
         }
         "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
         | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" | "v_addc_co_u32" | "v_subb_co_u32"
@@ -2228,7 +2452,7 @@ impl Lower<'_> {
         (val, ok)
     }
 
-    fn lane_bit_at(&mut self, lo: Id, hi: Id, lane: Id) -> Id {
+    pub(super) fn lane_bit_at(&mut self, lo: Id, hi: Id, lane: Id) -> Id {
         let k32 = self.u(32);
         let low = self.bop(Op::ULessThan, &[lane, k32]);
         let word = self.select_u(low, lo, hi);
