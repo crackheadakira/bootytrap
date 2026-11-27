@@ -104,7 +104,10 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                     _ => l.ext(l.t.float, Glsl::NMin, &[a, b]),
                 };
                 let r = l.f16_omod_clamp(w, r);
-                let h = l.f16_res(r);
+                let mut h = l.f16_res(r);
+                if name.starts_with("v_max") || name.starts_with("v_min") {
+                    h = l.f16_all_nan_src0(w, &[a, b], h)?;
+                }
                 l.write_half(w, h)
             })()
         }
@@ -463,6 +466,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             };
             let r = l.f16_omod_clamp(w, r);
             let h = l.f16_res(r);
+            let h = l.f16_all_nan_src0(w, &[a, b, c], h)?;
             l.write_half(w, h)
         })(),
         // Rounded once to f16 (tools/rdna2spirv.py fma_f16_odd); fmac accumulates into the destination's low half
@@ -936,8 +940,11 @@ impl Lower<'_> {
             let h = self.half_src(w, k, true)?;
             self.f16_to_f32(h)
         } else {
+            // f32 operands flush a denormal to a signed zero under the game's MODE (measured on gfx1036,
+            // tools/rdna2spirv.py fma_mix_srcs)
             let u = self.word(v.src.get(k).ok_or(())?, 0)?;
-            self.tof(u)
+            let f = self.tof(u);
+            self.flush_f32(f)
         };
         if v.neg_hi >> k & 1 != 0 {
             f = self.ext(self.t.float, Glsl::FAbs, &[f]);
@@ -946,6 +953,29 @@ impl Lower<'_> {
             f = self.fop(Op::FNegate, &[f]);
         }
         Ok(f)
+    }
+
+    /// f16 min/max/med3 with every operand NaN: source 0's half as it is, abs and neg on its bits (measured on
+    /// gfx1036, tools/rdna2spirv.py _finish_f16_minmax_out); clamp still makes it 0
+    pub(super) fn f16_all_nan_src0(&mut self, w: &V, vals: &[Id], h: Id) -> R<Id> {
+        if w.v.clamp {
+            return Ok(h);
+        }
+        let mut raw = self.half_src(w, 0, true)?;
+        if w.v.abs & 1 != 0 {
+            let m = self.u(0x7FFF);
+            raw = self.uop(Op::BitwiseAnd, &[raw, m]);
+        }
+        if w.v.neg & 1 != 0 {
+            let m = self.u(0x8000);
+            raw = self.uop(Op::BitwiseXor, &[raw, m]);
+        }
+        let mut all = self.bk(true);
+        for &x in vals {
+            let n = self.bop(Op::IsNan, &[x]);
+            all = self.bop(Op::LogicalAnd, &[all, n]);
+        }
+        Ok(self.select_u(all, raw, h))
     }
 
     // mul:2 / mul:4 / div:2 on rounded f16 bits, as measured on RDNA2 (tools/rdna2spirv.py f16_omod): the IEEE-off,

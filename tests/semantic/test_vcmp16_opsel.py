@@ -474,7 +474,7 @@ class ConstantsAndLiteralsOpSelTests(unittest.TestCase):
                 with open(sa_path, "w", encoding="utf-8") as f:
                     f.write(spv_text)
                 rdna2spirv.assemble_spirv(sa_path, spv_path)
-                res = subprocess.run(["spirv-val", "--target-env", "vulkan1.2", spv_path], capture_output=True, text=True)
+                res = subprocess.run(["spirv-val", "--target-env", "vulkan1.3", spv_path], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, f"spirv-val failed for {tag}: {res.stderr}")
 
 

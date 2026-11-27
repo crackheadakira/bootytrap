@@ -322,11 +322,11 @@ class OobTypedLoadDstSelTests(unittest.TestCase):
                 for idx, mod_text in enumerate((spv_w64, spv_emu)):
                     spv_bin = os.path.join(td, f"mod_{idx}.spv")
                     subprocess.run(
-                        [spirv_as, "--target-env", "vulkan1.2", "-", "-o", spv_bin],
+                        [spirv_as, "--target-env", "vulkan1.3", "-", "-o", spv_bin],
                         input=mod_text.encode("utf-8"),
                         check=True,
                     )
-                    subprocess.run([spirv_val, "--target-env", "vulkan1.2", spv_bin], check=True)
+                    subprocess.run([spirv_val, "--target-env", "vulkan1.3", spv_bin], check=True)
 
 
 if __name__ == "__main__":

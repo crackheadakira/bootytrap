@@ -16605,16 +16605,28 @@ def _assemble_promoting(mc_command, text, mattr):
     """llvm-mc's listing of `text`, or None. A line it refuses in a VOP1/VOP2/VOPC form (a constant or SGPR as
     source 1, which only the VOP3 encoding holds: v_cndmask_b32_e32 v0, 0, 1, vcc_lo) is the same instruction in
     the _e64 form, which the hand-written tests mean; such lines are promoted, a few rounds at most."""
-    lines = text.splitlines()
-    for _ in range(4):
+    # llvm-mc takes clamp before the output multiplier only (v_fract_f32_e64 v0, v1 clamp mul:2)
+    lines = [re.sub(r"\b((?:mul|div):\d)\s+clamp\b", r"clamp \1", ln) for ln in text.splitlines()]
+    opsel = {}      # line -> OPSEL bits llvm-mc has no operand for (op_sel on the VOP3 form of a VOP1/VOP2 f16 op)
+    for _ in range(6):
         r = mc_command.run(mc_command.mc_command() + ["-triple=amdgcn--amdpal", "-mcpu=gfx1013", "-show-encoding"]
                            + mattr, input="\n".join(lines) + "\n", capture_output=True, text=True)
         if r.returncode == 0 and "error:" not in r.stderr:
-            return "".join(ln for ln in r.stdout.splitlines(keepends=True) if not ln.lstrip().startswith("."))
+            out = [ln for ln in r.stdout.splitlines(keepends=True) if not ln.lstrip().startswith(".")]
+            return _patch_opsel(lines, out, opsel) if opsel else "".join(out)
         bad = {int(m.group(1)) - 1 for m in re.finditer(r"<stdin>:(\d+):\d+: error", r.stderr)}
         changed = False
         for i in sorted(bad):
             if i >= len(lines):
+                continue
+            # RDNA2's VOP3 encoding has OPSEL [14:11] for every op: entries are the sources, the last the destination
+            sel = re.search(r"\s+op_sel:\[([01,\s]+)\]", lines[i])
+            if sel and i not in opsel:
+                bits = [int(b) for b in sel.group(1).split(",")]
+                val = sum(b << k for k, b in enumerate(bits[:-1])) | (bits[-1] << 3)
+                opsel[i] = val
+                lines[i] = lines[i][:sel.start()] + lines[i][sel.end():]
+                changed = True
                 continue
             m = re.match(r"(\s*)(v_\w+?)(_e32)?(\s.*)?$", lines[i])
             if not m or m.group(2).endswith(("_e64", "_sdwa", "_dpp")):
@@ -16622,9 +16634,28 @@ def _assemble_promoting(mc_command, text, mattr):
             lines[i] = f"{m.group(1)}{m.group(2)}_e64{m.group(4) or ''}"
             changed = True
         if not changed:
-            _assemble_promoting.last_error = next((ln for ln in r.stderr.splitlines() if "error:" in ln), "")
+            err = r.stderr.splitlines()
+            at = next((i for i, ln in enumerate(err) if "error:" in ln), None)
+            _assemble_promoting.last_error = "" if at is None else (
+                err[at] + (" | " + err[at + 1].strip() if at + 1 < len(err) else ""))
             return None
     return None
+
+
+def _patch_opsel(lines, out, opsel):
+    """llvm-mc's listing `out` of `lines`, with OPSEL [14:11] set in the VOP3 words of the lines in `opsel`."""
+    def is_insn(ln):
+        t = ln.strip()
+        return bool(t) and not t.startswith((";", ".")) and not t.endswith(":")
+    which = [i for i, ln in enumerate(lines) if is_insn(ln)]
+    printed = [k for k, ln in enumerate(out) if "; encoding:" in ln]
+    for n, k in enumerate(printed):
+        if n < len(which) and which[n] in opsel:
+            m = re.search(r"encoding: \[([^\]]*)\]", out[k])
+            b = [int(x, 16) for x in m.group(1).split(",")]
+            b[1] |= opsel[which[n]] << 3
+            out[k] = out[k][:m.start(1)] + ",".join(f"0x{x:02x}" for x in b) + out[k][m.end(1):]
+    return "".join(out)
 
 
 def rust_translate(path):

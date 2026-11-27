@@ -177,8 +177,8 @@ class CvtPknormF16ModsSemanticTests(unittest.TestCase):
             spvbin = os.path.join(td, "shader.spv")
             with open(spvasm, "w", encoding="utf-8", newline="\n") as f:
                 f.write(spv)
-            subprocess.run([spirv_as, "--target-env", "vulkan1.2", spvasm, "-o", spvbin], check=True)
-            subprocess.run([spirv_val, "--target-env", "vulkan1.2", spvbin], check=True)
+            subprocess.run([spirv_as, "--target-env", "vulkan1.3", spvasm, "-o", spvbin], check=True)
+            subprocess.run([spirv_val, "--target-env", "vulkan1.3", spvbin], check=True)
 
 
 if __name__ == "__main__":

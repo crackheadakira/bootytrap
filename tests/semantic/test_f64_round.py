@@ -87,5 +87,5 @@ class F64RoundTests(unittest.TestCase):
             asm = Path(directory) / "shader.spvasm"
             binary = asm.with_suffix(".spv")
             asm.write_text(fixture(), encoding="ascii")
-            subprocess.run(["spirv-as", "--target-env", "vulkan1.2", str(asm), "-o", str(binary)], check=True)
-            subprocess.run(["spirv-val", "--target-env", "vulkan1.2", str(binary)], check=True)
+            subprocess.run(["spirv-as", "--target-env", "vulkan1.3", str(asm), "-o", str(binary)], check=True)
+            subprocess.run(["spirv-val", "--target-env", "vulkan1.3", str(binary)], check=True)

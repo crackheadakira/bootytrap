@@ -254,10 +254,10 @@ class CvtPknormF16Tests(unittest.TestCase):
                 "v_cvt_pknorm_u16_f16 v0, v0, 0.5 op_sel:[0,0]",
             ])
             spv_bin = os.path.join(_TMP_DIR.name, "cvt_pknorm_f16.spv")
-            p1 = subprocess.run([SPIRV_AS, "--target-env", "vulkan1.2", "-", "-o", spv_bin],
+            p1 = subprocess.run([SPIRV_AS, "--target-env", "vulkan1.3", "-", "-o", spv_bin],
                                 input=spv.encode("utf-8"), capture_output=True)
             self.assertEqual(p1.returncode, 0, p1.stderr.decode("utf-8", "replace"))
-            p2 = subprocess.run([SPIRV_VAL, "--target-env", "vulkan1.2", spv_bin], capture_output=True)
+            p2 = subprocess.run([SPIRV_VAL, "--target-env", "vulkan1.3", spv_bin], capture_output=True)
             self.assertEqual(p2.returncode, 0, p2.stderr.decode("utf-8", "replace"))
 
 

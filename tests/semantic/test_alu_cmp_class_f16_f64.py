@@ -102,10 +102,10 @@ def validate_spirv(spv: str):
     if not SPIRV_AS or not SPIRV_VAL:
         return
     spv_bin = os.path.join(_TMP_DIR.name, "cmp_class.spv")
-    p1 = subprocess.run([SPIRV_AS, "--target-env", "vulkan1.2", "-", "-o", spv_bin],
+    p1 = subprocess.run([SPIRV_AS, "--target-env", "vulkan1.3", "-", "-o", spv_bin],
                         input=spv.encode("utf-8"), capture_output=True)
     assert p1.returncode == 0, p1.stderr.decode("utf-8", "replace")
-    p2 = subprocess.run([SPIRV_VAL, "--target-env", "vulkan1.2", spv_bin], capture_output=True)
+    p2 = subprocess.run([SPIRV_VAL, "--target-env", "vulkan1.3", spv_bin], capture_output=True)
     assert p2.returncode == 0, p2.stderr.decode("utf-8", "replace")
 
 

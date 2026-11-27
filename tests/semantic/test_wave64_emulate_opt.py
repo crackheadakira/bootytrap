@@ -1498,7 +1498,7 @@ class StructuredEmulationTests(unittest.TestCase):
         self.assertEqual(spv.count("OpFunctionCall %uint %x_pre_data_fn"), 1)
         # Verify binary SPIR-V assembly with tools/spirv_asm.py
         import spirv_asm
-        binary = spirv_asm.assemble(spv, target_env="vulkan1.2")
+        binary = spirv_asm.assemble(spv, target_env="vulkan1.3")
         self.assertEqual(binary[:4], struct.pack("<I", 0x07230203))
         mem, _ = run_emulated_workgroup(spv, (64, 1, 1), push_constants=VSHARP + [0] * 28)
         for l in range(64):

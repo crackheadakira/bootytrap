@@ -7,7 +7,7 @@ an ordinary f32 and no f32 denormal is involved: the 16-bit mode is what governs
 driver emits for it. Without the mode NVIDIA flushed that conversion and the same test read lane y as 0x0000 on an
 RTX 3090 (driver 610.88) and an RTX 4070 SUPER (610.88), 4096/4096 pixels; with it, 4096/4096 pixels exact.
 
-SPV_KHR_float_controls is core since SPIR-V 1.4, so the mode needs no extension at `--target-env vulkan1.2` (the
+SPV_KHR_float_controls is core since SPIR-V 1.4, so the mode needs no extension at `--target-env vulkan1.3` (the
 header the assembler writes is 1.5). The index lists the device property it needs, shaderDenormPreserveFloat16, next
 to shaderSignedZeroInfNanPreserveFloat32: `vk_pipeline_check` skips a shader where the device reports false, and
 `--no-float-controls` leaves both modes out.
@@ -91,10 +91,10 @@ class F16DenormPreserveTests(unittest.TestCase):
             asm, out = os.path.join(tmp, "m.spvasm"), os.path.join(tmp, "m.spv")
             with open(asm, "w", encoding="utf-8", newline="\n") as f:
                 f.write(support.translate_fixture("ps_sdwa_f16_const"))
-            made = subprocess.run(["spirv-as", asm, "-o", out, "--target-env", "vulkan1.2"],
+            made = subprocess.run(["spirv-as", asm, "-o", out, "--target-env", "vulkan1.3"],
                                   capture_output=True, text=True)
             self.assertEqual(made.returncode, 0, made.stderr)
-            checked = subprocess.run(["spirv-val", "--target-env", "vulkan1.2",
+            checked = subprocess.run(["spirv-val", "--target-env", "vulkan1.3",
                                       "--allow-offset-texture-operand", out], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
 

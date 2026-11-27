@@ -61,8 +61,8 @@ def _validate_spirv(spvasm):
         spv_p = os.path.join(td, "mod.spv")
         with open(asm_p, "w", encoding="utf-8", newline="\n") as f:
             f.write(spvasm)
-        subprocess.run([sa, "--target-env", "vulkan1.2", asm_p, "-o", spv_p], check=True)
-        subprocess.run([sv, "--target-env", "vulkan1.2", spv_p], check=True)
+        subprocess.run([sa, "--target-env", "vulkan1.3", asm_p, "-o", spv_p], check=True)
+        subprocess.run([sv, "--target-env", "vulkan1.3", spv_p], check=True)
 
 
 def _active_loads_in_main(spvasm):

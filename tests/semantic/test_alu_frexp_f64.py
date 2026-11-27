@@ -114,10 +114,10 @@ def validate_spirv(spv_text: str):
         bin_p = os.path.join(d, "s.spv")
         with open(asm_p, "w", encoding="utf-8") as f:
             f.write(spv_text)
-        r1 = subprocess.run([spirv_as, "--target-env", "vulkan1.2", asm_p, "-o", bin_p], capture_output=True, text=True)
+        r1 = subprocess.run([spirv_as, "--target-env", "vulkan1.3", asm_p, "-o", bin_p], capture_output=True, text=True)
         if r1.returncode != 0:
             raise AssertionError(f"spirv-as failed: {r1.stderr}")
-        r2 = subprocess.run([spirv_val, "--target-env", "vulkan1.2", bin_p], capture_output=True, text=True)
+        r2 = subprocess.run([spirv_val, "--target-env", "vulkan1.3", bin_p], capture_output=True, text=True)
         if r2.returncode != 0:
             raise AssertionError(f"spirv-val failed: {r2.stderr}")
 

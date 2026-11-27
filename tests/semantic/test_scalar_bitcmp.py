@@ -422,10 +422,10 @@ class TestRdna2SpirvBitcmpEmission(unittest.TestCase):
                 spvbin = os.path.join(tmp, "m.spv")
                 with open(spvasm, "w", encoding="utf-8", newline="\n") as f:
                     f.write(spv)
-                r1 = subprocess.run([spirv_as, "--target-env", "vulkan1.2", spvasm, "-o", spvbin],
+                r1 = subprocess.run([spirv_as, "--target-env", "vulkan1.3", spvasm, "-o", spvbin],
                                     capture_output=True, text=True)
                 self.assertEqual(r1.returncode, 0, r1.stderr)
-                r2 = subprocess.run([spirv_val, "--target-env", "vulkan1.2", spvbin],
+                r2 = subprocess.run([spirv_val, "--target-env", "vulkan1.3", spvbin],
                                     capture_output=True, text=True)
                 self.assertEqual(r2.returncode, 0, r2.stderr)
         mem = si.run_workgroup(

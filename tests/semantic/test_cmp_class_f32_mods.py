@@ -278,8 +278,8 @@ class CmpClassF32ModsTests(unittest.TestCase):
             bin_p = os.path.join(td, "m.spv")
             with open(asm_p, "w", encoding="utf-8", newline="\n") as f:
                 f.write(spv)
-            subprocess.run([spirv_as, "--target-env", "vulkan1.2", asm_p, "-o", bin_p], check=True)
-            subprocess.run([spirv_val, "--target-env", "vulkan1.2", bin_p], check=True)
+            subprocess.run([spirv_as, "--target-env", "vulkan1.3", asm_p, "-o", bin_p], check=True)
+            subprocess.run([spirv_val, "--target-env", "vulkan1.3", bin_p], check=True)
 
 
 if __name__ == "__main__":

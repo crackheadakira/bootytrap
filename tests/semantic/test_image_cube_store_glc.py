@@ -8,7 +8,7 @@ These tests verify:
 - image_store and coherent image_load (glc / glc dlc) on dim:SQ_RSRC_IMG_CUBE across dmask subsets, a16, d16,
   unorm, and both CS and PS stages;
 - llvm-mc -triple=amdgcn -mcpu=gfx1030 binary assemble -> disassemble round-trip into rdna2spirv;
-- spirv-val --target-env vulkan1.2 validation of every generated SPIR-V module.
+- spirv-val --target-env vulkan1.3 validation of every generated SPIR-V module.
 """
 import os
 import re
@@ -63,11 +63,11 @@ def validate_spirv(spvasm):
         sv = os.path.join(tmp, "cube.spv")
         with open(sa, "w", encoding="utf-8", newline="\n") as f:
             f.write(spvasm)
-        as_res = subprocess.run(["spirv-as", "--target-env", "vulkan1.2", sa, "-o", sv],
+        as_res = subprocess.run(["spirv-as", "--target-env", "vulkan1.3", sa, "-o", sv],
                                 capture_output=True, text=True, check=False)
         if as_res.returncode != 0:
             raise AssertionError(f"spirv-as failed:\n{as_res.stderr}{as_res.stdout}")
-        val_res = subprocess.run(["spirv-val", "--target-env", "vulkan1.2", sv],
+        val_res = subprocess.run(["spirv-val", "--target-env", "vulkan1.3", sv],
                                  capture_output=True, text=True, check=False)
         if val_res.returncode != 0:
             raise AssertionError(f"spirv-val failed:\n{val_res.stderr}{val_res.stdout}")
