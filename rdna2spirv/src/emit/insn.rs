@@ -69,6 +69,14 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
         Fields::Flat { .. } => super::global::lower(l, inst, name, guard),
         Fields::Vintrp { .. } if l.frag.is_some() => l.interp(inst, name, guard),
         Fields::Exp { .. } if l.frag.is_some() => l.export(inst, guard),
+        // The end of a POPS section: the interlock ends at the shader's end, a longer section in the same order
+        Fields::Sopp { imm }
+            if name == "s_sendmsg"
+                && l.frag.is_some()
+                && imm & 15 == super::pixel::MSG_ORDERED_PS_DONE =>
+        {
+            Ok(())
+        }
         Fields::Sopp { .. } if name == "s_barrier" => {
             super::lds::barrier(l);
             Ok(())
@@ -140,6 +148,8 @@ impl Lower<'_> {
                 self.b2u(s)
             }
             Operand::Const(251..=253) => self.u(0),
+            // The interlock orders the pixels: the wave waits for nobody, and the runtime's collision word is 0
+            Operand::Const(super::pixel::POPS_EXITING_WAVE_ID) if self.frag.is_some() => self.u(0),
             Operand::Const(c) => {
                 let x = inline(c).ok_or(())?;
                 match d {
@@ -406,6 +416,14 @@ fn sop(
             let (lo, hi) = split64(l, r);
             l.write_dst(dst, 0, lo)?;
             l.write_dst(dst, 1, hi)
+        }
+        "s_setreg_b32" => {
+            // The POPS packer and other non-MODE registers mean nothing here (tools/rdna2spirv.py mode_write)
+            let hw = imm.ok_or(())?;
+            if hw & 63 == 1 {
+                return Err(());
+            }
+            Ok(())
         }
         "s_setreg_imm32_b32" => {
             // tools/rdna2spirv.py mode_write: only MODE.FP_ROUND[3:2] as a whole, nearest even or toward zero; other

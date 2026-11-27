@@ -314,6 +314,13 @@ pub fn compute_module(
     l.m.emit(Op::Label, &[first]);
     l.new_block();
     l.entry_setup();
+    if l.frag.as_ref().is_some_and(|f| f.pops) {
+        if natural.is_some_and(|g| g.nodes.iter().filter(|n| n.term == Term::Return).count() > 1) {
+            return Err("a POPS interlock with several exits".into());
+        }
+        // The entry block runs once, in uniform control flow
+        l.m.emit(Op::BeginInvocationInterlockEXT, &[]);
+    }
     match (natural, numbered) {
         (Some(g), _) => l.natural(g)?,
         (None, Some((terms, items))) => l.numbered(terms, items),
@@ -380,6 +387,11 @@ pub fn compute_module(
         None => {
             l.m.entry_point(ExecutionModel::Fragment, main, "main", &interface);
             l.m.execution_mode(main, ExecutionMode::OriginUpperLeft, &[]);
+            if l.frag.as_ref().is_some_and(|f| f.pops) {
+                l.need(Capability::FragmentShaderPixelInterlockEXT);
+                l.m.extension("SPV_EXT_fragment_shader_interlock");
+                l.m.execution_mode(main, ExecutionMode::PixelInterlockOrderedEXT, &[]);
+            }
             if l.frag.as_ref().is_some_and(|f| f.depth.is_some()) {
                 l.m.execution_mode(main, ExecutionMode::DepthReplacing, &[]);
             }

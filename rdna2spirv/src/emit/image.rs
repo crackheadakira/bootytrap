@@ -908,6 +908,12 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
 // shader the implicit forms take their LOD from derivatives; compute programs have none, so those sample LOD 0, or
 // the bias, raised to the clamp (tools/rdna2spirv.py image_op). 2D samples without a bias, clamp, gradients or
 // offset, and 2D gathers, pick the view class from FORMAT; the rest read the float view
+// A refusal that says which part of the instruction the lowering has no form for
+fn refuse(l: &mut Lower, inst: &Inst, why: &str) -> R {
+    l.unsupported.insert(format!("{}:{why}", inst.name()));
+    Err(())
+}
+
 fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     let img = decode(inst).map_err(|why| {
         l.unsupported.insert(format!("{}:{why}", inst.name()));
@@ -921,14 +927,13 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     let clamp = kind.ends_with("_cl");
     kind = kind.trim_end_matches("_cl");
     if img.glc {
-        l.unsupported.insert(format!("{}:glc", inst.name()));
-        return Err(());
+        return refuse(l, inst, "glc");
     }
     if !matches!(
         kind,
         "" | "_lz" | "_l" | "_b" | "_c" | "_c_lz" | "_c_l" | "_c_b" | "_d"
     ) {
-        return Err(());
+        return refuse(l, inst, "form");
     }
     let n = img.view.coords();
     let has_bias = matches!(kind, "_b" | "_c_b");
@@ -939,9 +944,6 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         View::D3 => 3,
         _ => 2,
     };
-    if grads && img.cube {
-        return Err(());
-    }
     let words: Vec<Id> = img.addr.iter().map(|&r| l.get(r)).collect();
     let mut f: Vec<Id> = if img.a16 {
         // tools/rdna2spirv.py: a texel offset, z-compare and gradients keep a whole dword, a bias is the low half
@@ -969,7 +971,7 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     // The texel offset: signed 6-bit fields, x in [5:0], y in [13:8], z in [21:16]
     let offset = if offset_form {
         if f.is_empty() {
-            return Err(());
+            return refuse(l, inst, "offset");
         }
         let word = l.tou(f.remove(0));
         let k6 = l.u(6);
@@ -1000,7 +1002,7 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     let dref = if compare { Some(f.remove(0)) } else { None };
     let gradients = if grads {
         if f.len() < 2 * grad_width {
-            return Err(());
+            return refuse(l, inst, "gradients");
         }
         let g: Vec<Id> = f.drain(..2 * grad_width).collect();
         let dx = l.vec_of(l.t.float, &g[..grad_width]);
@@ -1010,14 +1012,17 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         None
     };
     if f.len() < n {
-        return Err(());
+        return refuse(l, inst, "coordinates");
     }
     let minlod = if clamp {
         if !matches!(kind, "" | "_b" | "_c" | "_c_b" | "_d") {
-            return Err(());
+            return refuse(l, inst, "clamp form");
         }
         l.need(Capability::MinLod);
-        Some(*f.get(n).ok_or(())?)
+        match f.get(n) {
+            Some(&m) => Some(m),
+            None => return refuse(l, inst, "clamp operand"),
+        }
     } else {
         None
     };
@@ -1102,7 +1107,7 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     };
     if let Some(dref) = dref {
         if img.dmask != 1 {
-            return Err(());
+            return refuse(l, inst, "compare dmask");
         }
         let im = l.load_image(Binding::Sampled(view, 0), index);
         let si = sampled(l, im, 0);
@@ -1135,11 +1140,11 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         return Ok(());
     }
     if gather && img.dmask.count_ones() != 1 {
-        return Err(());
+        return refuse(l, inst, "gather dmask");
     }
     if gather && kind == "_l" {
         if view != View::D2 || img.cube {
-            return Err(());
+            return refuse(l, inst, "gather_l view");
         }
         return gather_l(l, &img, index, uv, lod, offset, guard);
     }

@@ -11,6 +11,8 @@ use crate::spirv::enums::{BuiltIn, Capability, Decoration, Glsl, Op, StorageClas
 
 type R<T = ()> = Result<T, ()>;
 
+pub(super) const POPS_EXITING_WAVE_ID: u8 = 239;
+pub(super) const MSG_ORDERED_PS_DONE: u16 = 7;
 const MRTZ: u8 = 8;
 const NULL_TARGET: u8 = 9;
 
@@ -36,6 +38,10 @@ pub struct Frag {
     /// Attributes read per vertex (PerVertexKHR): through an f16 interpolation, a p10/p20 vertex, both a flat and
     /// an interpolated read, or an interpolation of an i/j the program computed (tools/rdna2spirv.py per_vertex)
     per_vertex: BTreeSet<u32>,
+
+    /// A primitive-ordered section (POPS): the whole shader runs inside a fragment-shader interlock instead
+    /// (tools/rdna2spirv.py uses_pops)
+    pub(super) pops: bool,
 }
 
 // A v_interp's attribute, the register it interpolates with (or the vertex a mov selects), its `high` half
@@ -114,6 +120,13 @@ impl Frag {
             }
         }
         per_vertex.extend(flat.intersection(&smooth));
+        let pops = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let pops_src = matches!(&i.fields, Fields::Sop { src, .. }
+                if src.iter().any(|o| matches!(o, Operand::Const(POPS_EXITING_WAVE_ID))));
+            pops_src
+                || matches!(i.fields, Fields::Sopp { imm } if i.name() == "s_sendmsg"
+                    && imm & 15 == MSG_ORDERED_PS_DONE)
+        });
         Frag {
             facts,
             inputs: BTreeMap::new(),
@@ -133,6 +146,7 @@ impl Frag {
             roots,
             ij,
             per_vertex,
+            pops,
         }
     }
 }
@@ -591,6 +605,10 @@ impl Lower<'_> {
         let Some(f) = self.frag.as_ref() else {
             return;
         };
+        if f.pops {
+            self.m.emit(Op::EndInvocationInterlockEXT, &[]);
+        }
+        let f = self.frag.as_ref().expect("a pixel shader");
         if !f.exports {
             return;
         }

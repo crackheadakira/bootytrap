@@ -20,6 +20,8 @@ macro_rules! spirv_enum {
 
 spirv_enum! {
     Op: u16, "Op" {
+        BeginInvocationInterlockEXT = 5364,
+        EndInvocationInterlockEXT = 5365,
         ImageQueryLod = 105,
         ImageSampleImplicitLod = 87,
         ImageSampleDrefImplicitLod = 89,
@@ -226,6 +228,7 @@ spirv_enum! {
 
 spirv_enum! {
     Capability: u32, "Capability" {
+        FragmentShaderPixelInterlockEXT = 5378,
         MinLod = 42,
         GroupNonUniformClustered = 67,
         DemoteToHelperInvocation = 5379,
@@ -279,6 +282,7 @@ spirv_enum! {
 
 spirv_enum! {
     ExecutionMode: u32, "ExecutionMode" {
+        PixelInterlockOrderedEXT = 5366,
         OriginUpperLeft = 7,
         DepthReplacing = 12,
         LocalSize = 17,
