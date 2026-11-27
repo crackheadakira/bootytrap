@@ -308,10 +308,28 @@ class _Module:
         return k[1]
 
 
+def spirv_float(text, width=32):
+    """A float literal as spirv-dis prints it: decimal, or hexadecimal (0x1.8p+3), where an exponent past the
+    format's range is its inf (no fraction) or NaN (the fraction its payload's top bits)."""
+    t = text.strip()
+    if "0x" not in t:
+        return float(t)
+    m = re.fullmatch(r"(-?)0x([01])(?:\.([0-9a-fA-F]*))?p([+-]?\d+)", t)
+    if m is None:
+        return float.fromhex(t)
+    sign, frac, exp = m.group(1), m.group(3) or "", int(m.group(4))
+    top = 128 if width == 32 else 1024 if width == 64 else 16
+    if exp >= top:
+        if frac.strip("0"):
+            return float("nan")
+        return float("-inf") if sign else float("inf")
+    return float.fromhex(t)
+
+
 def _float_literal_bits(text):
     import struct
     try:
-        return struct.unpack("<I", struct.pack("<f", float(text)))[0]
+        return struct.unpack("<I", struct.pack("<f", spirv_float(text)))[0]
     except (OverflowError, ValueError):
         raise UnsupportedConstruct(f"float literal {text!r}") from None
 

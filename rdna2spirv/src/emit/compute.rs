@@ -1282,17 +1282,10 @@ impl Lower<'_> {
         match name {
             "s_cbranch_execz" => self.bop(Op::LogicalNot, &[exec]),
             "s_cbranch_execnz" => exec,
-            "s_cbranch_vccz" | "s_cbranch_vccnz" => {
-                let lo = self.get(Reg::S(ir::VCC));
-                let hi = self.wave64.then(|| self.get(Reg::S(ir::VCC + 1)));
-                let vcc = self.lane_bit(lo, hi);
-                let any = self.bop(Op::LogicalAnd, &[vcc, exec]);
-                if name == "s_cbranch_vccnz" {
-                    any
-                } else {
-                    self.bop(Op::LogicalNot, &[any])
-                }
-            }
+            // The wave's decision, from the VCC and EXEC data: the console branches every lane when any lane has
+            // both, and the lane's own bit is that only where VCC is the same in every lane, as compiled code has it
+            // (VIctory structure.rs); cs_w64x_branch sets one lane's
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => self.wave_branch(name),
             "s_cbranch_scc1" => self.get(Reg::Scc),
             "s_cbranch_scc0" => {
                 let scc = self.get(Reg::Scc);
