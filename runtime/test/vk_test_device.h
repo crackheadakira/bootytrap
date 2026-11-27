@@ -289,14 +289,12 @@ public:
         VkPhysicalDeviceProperties chosen{};
         int best_rank = -1;
         const auto features2_of = instance_fn<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2");
-        const auto device_extensions_of =
-            instance_fn<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
         bootytrap::Vulkan13Features candidate13;
         for (auto candidate : devices) {
             VkPhysicalDeviceProperties props{};
             properties_of(candidate, &props);
             if (!bootytrap::vulkan_device_wanted(props.deviceName)) continue;
-            candidate13.query(candidate, props.apiVersion, features2_of, device_extensions_of);
+            candidate13.query(candidate, props.apiVersion, features2_of);
             if (!candidate13.usable()) continue;
             std::uint32_t family_count = 0;
             families_of(candidate, &family_count, nullptr);
@@ -329,7 +327,7 @@ public:
                                  "VK_KHR_synchronization2) with a graphics queue\n");
             return DeviceStatus::unavailable;
         }
-        std::printf("device: %s%s%s\n", chosen.deviceName, v13_.core ? "" : " (Vulkan 1.2 + KHR extensions)",
+        std::printf("device: %s%s\n", chosen.deviceName,
                     validation ? " (validation on)" : "");
 
         VkPhysicalDeviceVulkan11Features features11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
@@ -566,7 +564,6 @@ public:
         device_info.pEnabledFeatures = &enable;
         enabled = enable;
         std::vector<const char*> device_extensions;
-        v13_.add_extensions(device_extensions);
         conservative_rasterization = std::any_of(extensions.begin(), extensions.end(), [](const auto& e) {
             return std::strcmp(e.extensionName, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME) == 0;
         });
@@ -778,7 +775,7 @@ private:
     VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
     VkCommandPool pool_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memory_{};
-    bootytrap::Vulkan13Features v13_;  // the chosen device's dynamicRendering/synchronization2 path
+    bootytrap::Vulkan13Features v13_;
     std::vector<std::pair<VkImage, VkDeviceMemory>> images_;
     std::vector<std::pair<VkBuffer, VkDeviceMemory>> buffers_;
 };

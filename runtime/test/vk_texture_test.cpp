@@ -160,7 +160,7 @@ int main(int argc, char** argv) {
     VkInstance inst = VK_NULL_HANDLE;
 #define LI(n) auto n = reinterpret_cast<PFN_##n>(gipa(inst, #n))
     LI(vkCreateInstance);
-    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_2;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
     const VkResult instance_result = vkCreateInstance(&ici, nullptr, &inst);
     if (instance_result == VK_ERROR_INCOMPATIBLE_DRIVER) return 77;  // no ICD, as on a GPU-less runner

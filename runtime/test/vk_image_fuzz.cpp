@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
                                                      .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
                                                                     VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
                                                      .pfnUserCallback = on_message};
-    VkApplicationInfo app{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2};
+    VkApplicationInfo app{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo ici{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
     if (validation) {
         std::uint32_t count = 0;
@@ -203,7 +203,7 @@ int main(int argc, char** argv) {
     for (auto d : pds) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(d, &p);
-        if (p.apiVersion < VK_API_VERSION_1_2 || !bootytrap::vulkan_device_wanted(p.deviceName)) continue;
+        if (p.apiVersion < VK_API_VERSION_1_3 || !bootytrap::vulkan_device_wanted(p.deviceName)) continue;
         // the runtime's pick: the first device of the highest rank (native driver over Dozen, #915)
         if (const int rank = bootytrap::vulkan_device_rank(static_cast<int>(p.deviceType), p.vendorID);
             rank > best_rank) {

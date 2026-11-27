@@ -12868,7 +12868,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(candidate, &props);
         if (!bootytrap::vulkan_device_wanted(props.deviceName)) continue;
-        candidate13.query(candidate, props.apiVersion, vkGetPhysicalDeviceFeatures2, vkEnumerateDeviceExtensionProperties);
+        candidate13.query(candidate, props.apiVersion, vkGetPhysicalDeviceFeatures2);
         if (!candidate13.usable()) continue;
         VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f11};
@@ -12900,16 +12900,10 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     }
     if (!info.physical)
         return fail(bootytrap::vulkan_device_filter().empty()
-                        ? "no Vulkan 1.3 GPU (or 1.2 with VK_KHR_dynamic_rendering and VK_KHR_synchronization2) with "
-                          "dynamicRendering, synchronization2, timelineSemaphore and separateDepthStencilLayouts"
-                        : "no GPU named by BOOTYTRAP_VK_DEVICE has Vulkan 1.3 (or 1.2 with VK_KHR_dynamic_rendering and "
-                          "VK_KHR_synchronization2) with dynamicRendering, synchronization2, timelineSemaphore and "
-                          "separateDepthStencilLayouts");
-    if (!v13.core)
-        BT_INFO("d3d12", "Vulkan 1.2 device: dynamicRendering and synchronization2 through their KHR "
-                             "extensions; %s\n",
-                     v13.extended_dynamic_state ? "extended dynamic state through VK_EXT_extended_dynamic_state(2)"
-                                                : "no extended dynamic state, so no graphics pipelines");
+                        ? "no Vulkan 1.3 GPU with dynamicRendering, synchronization2, shaderDemoteToHelperInvocation, "
+                          "timelineSemaphore and separateDepthStencilLayouts"
+                        : "no GPU named by BOOTYTRAP_VK_DEVICE has Vulkan 1.3 with dynamicRendering, synchronization2, "
+                          "shaderDemoteToHelperInvocation, timelineSemaphore and separateDepthStencilLayouts");
 
     // VK_EXT_conditional_rendering for SetPredication, VK_KHR_swapchain for DXGI presentation, and optional
     // VK_KHR_acceleration_structure + VK_KHR_ray_query for hardware BVH builds (BLAS + TLAS).
@@ -13392,7 +13386,6 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     device_info.pQueueCreateInfos = queue_infos.data();
     device_info.pEnabledFeatures = &enable;
     std::vector<const char*> device_extensions;
-    v13.add_extensions(device_extensions);
     if (info.conservative_rasterization) device_extensions.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
     if (info.image_view_min_lod) device_extensions.push_back(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     if (info.vertex_attribute_divisor) device_extensions.push_back(divisor_extension);
