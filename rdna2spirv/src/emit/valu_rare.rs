@@ -150,6 +150,67 @@ pub fn lower(l: &mut Lower, _inst: &Inst, name: &str, w: &V) -> Option<R> {
             }
             Ok(())
         })(),
+        // D = S0.lo*S1.lo + S0.hi*S1.hi + acc, products and sums rounded singly in f32 (tools/rdna2spirv.py):
+        // acc is S2 for VOP3P v_dot2_f32_f16, the old D for VOP2 v_dot2c_f32_f16, an f32 denormal there flushed;
+        // op_sel/op_sel_hi pick the halves, neg_lo/neg_hi negate them
+        "v_dot2_f32_f16" | "v_dot2c_f32_f16" => (|| {
+            if v.sdwa.is_some() || v.dpp.is_some() || v.abs != 0 || v.omod != 0 {
+                return Err(());
+            }
+            let vop3p = name == "v_dot2_f32_f16";
+            let (sel, selhi) = if vop3p {
+                (v.opsel, v.opsel_hi)
+            } else {
+                (0b000, 0b111)
+            };
+            if vop3p && (sel >> 2 & 1 != 0 || selhi >> 2 & 1 == 0 || v.neg_hi >> 2 & 1 != 0) {
+                return Err(());
+            }
+            let mut halves = [[0; 2]; 2];
+            for (k, pair) in halves.iter_mut().enumerate() {
+                let o = *v.src.get(k).ok_or(())?;
+                let word = match o {
+                    victory_shader::gfx10::Operand::Const(c @ 240..=248) => {
+                        l.u(super::valu16::F16_INLINE[usize::from(c - 240)])
+                    }
+                    o => l.word(&o, 0)?,
+                };
+                let both = l.unpack_half2(word);
+                for (j, slot) in pair.iter_mut().enumerate() {
+                    let s = if j == 0 { sel } else { selhi };
+                    let mut f = l.m.value(
+                        Op::CompositeExtract,
+                        l.t.float,
+                        &[both, u32::from(s >> k & 1)],
+                    );
+                    let neg = if j == 0 { v.neg } else { v.neg_hi };
+                    if vop3p && neg >> k & 1 != 0 {
+                        f = l.fop(Op::FNegate, &[f]);
+                    }
+                    *slot = f;
+                }
+            }
+            let acc = if vop3p {
+                let a = l.src_f(v, 2)?;
+                let a = l.flush_f32(a);
+                if v.neg >> 2 & 1 != 0 {
+                    l.fop(Op::FNegate, &[a])
+                } else {
+                    a
+                }
+            } else {
+                let Some(d) = v.dst else { return Err(()) };
+                let u = l.word(&d, 0)?;
+                let f = l.tof(u);
+                l.flush_f32(f)
+            };
+            let p0 = l.fop(Op::FMul, &[halves[0][0], halves[1][0]]);
+            let p1 = l.fop(Op::FMul, &[halves[0][1], halves[1][1]]);
+            let s = l.fop(Op::FAdd, &[p0, p1]);
+            let r = l.fop(Op::FAdd, &[s, acc]);
+            let r = l.out_f(v, r);
+            l.write_v(w, 0, r)
+        })(),
         // 32-bit add/sub without carry; clamp saturates the signed result, toward x's sign
         "v_add_nc_i32" | "v_sub_nc_i32" => (|| {
             let (x, y) = (l.src_u(v, 0)?, l.src_u(v, 1)?);

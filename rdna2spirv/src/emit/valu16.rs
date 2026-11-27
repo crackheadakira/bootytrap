@@ -9,7 +9,7 @@ use crate::spirv::enums::{Glsl, Op};
 type R<T = ()> = Result<T, ()>;
 
 // GFX10 inline float constants of a 16-bit operation are f16 values
-const F16_INLINE: [u32; 9] = [
+pub(super) const F16_INLINE: [u32; 9] = [
     0x3800, 0xB800, 0x3C00, 0xBC00, 0x4000, 0xC000, 0x4400, 0xC400, 0x3118,
 ];
 
