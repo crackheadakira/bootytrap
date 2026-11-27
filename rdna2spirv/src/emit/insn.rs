@@ -1339,9 +1339,12 @@ impl Lower<'_> {
             let k = self.constant_f64([1.0, 2.0, 4.0, 0.5][usize::from(w.v.omod & 3)]);
             d = self.op(Op::FMul, f64t, &[d, k]);
         }
+        // DX10_CLAMP: a NaN clamps to +0
         if w.v.clamp {
             let (z, o) = (self.constant_f64(0.0), self.constant_f64(1.0));
-            d = self.ext(f64t, Glsl::FClamp, &[d, z, o]);
+            let nan = self.bop(Op::IsNan, &[d]);
+            let s = self.op(Op::Select, f64t, &[nan, z, d]);
+            d = self.ext(f64t, Glsl::FClamp, &[s, z, o]);
         }
         let v2 = self.m.vector(self.t.uint, 2);
         let pair = self.op(Op::Bitcast, v2, &[d]);
