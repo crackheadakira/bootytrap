@@ -60,7 +60,7 @@ fn const_extent(name: &str, o0: u8, o1: u8) -> u32 {
     let size = data_bytes(name);
     if name.contains("2st64") {
         u32::from(o0.max(o1)) * size * 64 + size
-    } else if name.contains("read2") || name.contains("write2") {
+    } else if name.contains("read2") || name.contains("write2") || name.contains("wrxchg2") {
         u32::from(o0.max(o1)) * size + size
     } else {
         (u32::from(o0) | u32::from(o1) << 8) + size
@@ -125,6 +125,9 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     };
     if gds {
         return Err(());
+    }
+    if name == "ds_nop" {
+        return Ok(());
     }
     let address = match addr {
         Some(Operand::Vector { reg, .. }) => l.get(Reg::V(reg)),
@@ -275,7 +278,6 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
             l.put_vgpr(d, guard, r);
             Ok(())
         }
-        "ds_nop" => Ok(()),
         // two exchanges at offset0 and offset1 (in elements, st64: 64 elements), the old values into vdst, vdst+n
         "ds_wrxchg2_rtn_b32" | "ds_wrxchg2st64_rtn_b32" | "ds_wrxchg2_rtn_b64" | "ds_wrxchg2st64_rtn_b64" => {
             let d = dst_reg.ok_or(())?;
