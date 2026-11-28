@@ -211,10 +211,8 @@ impl Lower<'_> {
 
     pub(super) fn load_word(&mut self, p: Id) -> Id {
         let id = self.m.id();
-        self.m.emit(
-            Op::Load,
-            &[self.t.uint, id, p, MemoryAccess::Aligned.word(), 4],
-        );
+        self.m
+            .emit(Op::Load, &[self.t.uint, id, p, self.load_access(), 4]);
         id
     }
 

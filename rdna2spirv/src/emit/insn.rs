@@ -4,7 +4,7 @@ use victory_shader::structure::Bool;
 
 use super::compute::Lower;
 use crate::spirv::builder::Id;
-use crate::spirv::enums::{Glsl, MemoryAccess, Op, StorageClass};
+use crate::spirv::enums::{Glsl, Op, StorageClass};
 
 type R<T = ()> = Result<T, ()>;
 
@@ -57,6 +57,13 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
     if SKIPPED.contains(&name) {
         return;
     }
+    l.coherent_load = name.contains("load")
+        && match &inst.fields {
+            Fields::Smem { cache, .. }
+            | Fields::Buffer { cache, .. }
+            | Fields::Flat { cache, .. } => cache.glc,
+            _ => false,
+        };
     let done = match &inst.fields {
         // The call to the driver's fetch program: its vertex inputs are loaded at entry
         Fields::Sop { .. } if name == "s_swappc_b64" && l.vert.is_some() => Ok(()),
@@ -1216,10 +1223,7 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     let load = |l: &mut Lower, idx: Id| -> Id {
         let p = l.op(Op::AccessChain, ptr_uint, &[ptr, idx]);
         let id = l.m.id();
-        l.m.emit(
-            Op::Load,
-            &[l.t.uint, id, p, MemoryAccess::Aligned.word(), 4],
-        );
+        l.m.emit(Op::Load, &[l.t.uint, id, p, l.load_access(), 4]);
         id
     };
     if sbuf {
