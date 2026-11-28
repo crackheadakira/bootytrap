@@ -176,6 +176,7 @@ class _Module:
         self.blocks = {}
         self.entry = None
         self.id_type = {}
+        self.glsl_ids = {"%glsl", "%1"}  # the GLSL.std.450 import: the Rust translator numbers it like any id
         cur = None
         in_body = False
         merge_line = None           # (opcode, line) of a merge whose branch has not been seen yet
@@ -188,6 +189,8 @@ class _Module:
                 raise UnsupportedConstruct(f"cannot parse line: {line!r}")
             res, op, rest = m.groups()
             a = rest.split()
+            if op == "OpExtInstImport" and res and '"GLSL.std.450"' in rest:
+                self.glsl_ids.add(res)
             if in_body:
                 if merge_line is not None:
                     if op not in _MERGE_FOLLOW[merge_line[0]]:
@@ -715,6 +718,19 @@ class _Wave:
                      "OpGroupNonUniformBitwiseXor": r ^ v, "OpGroupNonUniformIAdd": r + v}[op]
             for i in members:
                 L[i].values[res] = r & w
+        elif op in ("OpGroupNonUniformFMin", "OpGroupNonUniformFMax", "OpGroupNonUniformFAdd"):
+            # f32 reductions; a NaN operand is skipped by FMin/FMax, as the hardware's v_min/v_max do
+            kind = a[2]
+            if kind != "Reduce":
+                raise UnsupportedConstruct(f"{op} {kind}")
+            fs = [_f32_unpack(self.val(L[i], a[3])) for i in members]
+            if op == "OpGroupNonUniformFAdd":
+                r = sum(fs)
+            else:
+                real = [f for f in fs if not math.isnan(f)] or fs[:1]
+                r = min(real) if op == "OpGroupNonUniformFMin" else max(real)
+            for i in members:
+                L[i].values[res] = _f32_pack(r)
         elif op in ("OpGroupNonUniformShuffle", "OpGroupNonUniformBroadcast"):
             src_vals = {i: self.raw(L[i], a[2]) for i in members}
             for i in members:
@@ -1083,7 +1099,7 @@ class _Wave:
     # are the precise values, where the GPU's are approximations: close enough to follow a replay's control flow, which
     # a value on a rounding edge could still turn.
     def float_ext(self, lane, a):
-        if a[1] not in ("%glsl", "%1"):
+        if a[1] not in self.m.glsl_ids:
             raise UnsupportedConstruct(f"extended instruction set {a[1]}")
         name = a[2]
         x = [_f32_unpack(self.val(lane, v)) for v in a[3:]]
@@ -1140,7 +1156,7 @@ class _Wave:
                                          "FindSMsb", "UClamp", "SClamp")
 
     def ext(self, lane, a):
-        if a[1] not in ("%glsl", "%1"):
+        if a[1] not in self.m.glsl_ids:
             raise UnsupportedConstruct(f"extended instruction set {a[1]}")
         name = a[2]
         args = [self.int_of(lane, x) for x in a[3:]]
