@@ -877,6 +877,12 @@ def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | N
     if free_gb < need_gb and need.get("shaders") and shader_outputs_reusable(work, emulate, keep_emulated):
         log(f"preflight: the shaders in {work} can be reused; not counting their {need['shaders']} GB")
         need_gb -= need["shaders"]
+    # A rerun writes its outputs over the earlier run's in <work>/shaders, so only the rest of the estimate is new
+    elif free_gb < need_gb and need.get("shaders"):
+        done_gb = min(_tree_bytes(os.path.join(work, "shaders")) // 2**30, need["shaders"])
+        if done_gb:
+            log(f"preflight: {done_gb} GB of shader outputs are already in {work}; not counting them again")
+            need_gb -= done_gb
     # An export stopped part-way (no xma.done yet) has already put some of the 370 GB on the drive, and the rerun
     # skips the steps it finished. Only walked when the space is short, so a build with room to spare reads no
     # folder.
