@@ -907,6 +907,7 @@ public:
             if (!compute_pipeline_ || !compute_.layout) return check(false);
             cmd.pipeline = compute_pipeline_;
             cmd.user_data = compute_.data;
+            argument_array(cmd.user_data);  // its dispatches read s[0:1] as a Dispatch's do
         } else if (max_command_count) {  // the state a draw would record (record_draw, DispatchMesh)
             const bool mesh = kind == bootytrap::IndirectKind::dispatch_mesh;
             if (!graphics_pipeline_ || !graphics_.layout || (!mesh && !topology_)) return check(false);
@@ -1182,6 +1183,9 @@ private:
         // constants', so the heap pointer does not overwrite them (sp97: 4 constants into a 3-constant parameter whose
         // shaders read s13 as the 4th constant, where the layout put the heap pointer)
         std::uint32_t constants_end = 0;
+        // compute: the spilled parameters' dwords (RootArgumentLayout::spill_offset), behind the placed ones in the
+        // argument array at s[0:1]
+        std::vector<std::uint32_t> spill;
     };
 
     // D3D12 leaves root arguments undefined after a root-signature change; they start at zero here. Setting the
@@ -1198,6 +1202,7 @@ private:
         state.layout = layout;
         state.data = {};
         state.constants_end = 0;
+        state.spill.assign(layout && is_compute(state) ? layout->compute_spill_dwords : 0, 0);
         heap_pointer(state);
         if (signature && !state.layout) stub("ID3D12GraphicsCommandList::Set*RootSignature(foreign root signature)");
         // CreateRootSignature accepted it for the other bind point only (its log line says why).
@@ -1230,6 +1235,29 @@ private:
             return nullptr;
         }
         return &state.layout->parameters[index];
+    }
+
+    bool spilled(const RootState& state, const RootArgumentLayout::Parameter& p) const {
+        return is_compute(state) && p.compute_offset == rt::rootsig::kNoSgpr && p.spill_offset != rt::rootsig::kNoSgpr;
+    }
+    void spill_write(RootState& state, std::uint32_t dword, std::uint32_t value) {
+        if (dword < state.spill.size()) state.spill[dword] = value;
+    }
+
+    // The argument array behind s[0:1], as the console passes it: the user data from s4 to the placed parameters' end,
+    // then the spilled parameters; its VA goes to data[0..1]
+    void argument_array(std::array<std::uint32_t, rt::rootsig::kMaxUserSgprs>& data) {
+        if (!allocator_ || !compute_.layout) return;
+        const std::uint32_t end = std::min<std::uint32_t>(compute_.layout->compute_end, rt::rootsig::kMaxUserSgprs);
+        if (end == rt::rootsig::kNoSgpr || (end <= 4 && compute_.spill.empty())) return;
+        std::vector<std::uint32_t> dwords(data.begin() + std::min<std::uint32_t>(4, end), data.begin() + end);
+        dwords.insert(dwords.end(), compute_.spill.begin(), compute_.spill.end());
+        std::uint64_t block = 0;
+        if (const std::uint64_t va = allocator_->argument_array(dwords.data(), dwords.size(), block)) {
+            data[0] = std::uint32_t(va);
+            data[1] = std::uint32_t(va >> 32);
+            if (argument_blocks_.empty() || argument_blocks_.back() != block) argument_blocks_.push_back(block);
+        }
     }
 
     // Dwords beyond the 32 user registers are what the console spills to memory; that layout is still open.
@@ -1281,6 +1309,10 @@ private:
             }
         }
         const auto* values = static_cast<const std::uint32_t*>(data);
+        if (spilled(state, *p)) {
+            for (UINT i = 0; i < count; ++i) spill_write(state, p->spill_offset + offset + i, values[i]);
+            return;
+        }
         const std::uint32_t first = first_dword(state, *p);
         for (UINT i = 0; i < count; ++i) write(state, first + offset + i, values[i]);
         if (std::uint64_t(offset) + count > p->constant_count)
@@ -1294,6 +1326,11 @@ private:
             return;
         const RootArgumentLayout::Parameter* p = parameter(state, index, type);
         if (!p) return;
+        if (spilled(state, *p)) {  // a table is one dword there too, a root view both halves
+            spill_write(state, p->spill_offset, std::uint32_t(va));
+            if (type != rt::rootsig::ParamType::Table) spill_write(state, p->spill_offset + 1, std::uint32_t(va >> 32));
+            return;
+        }
         const std::uint32_t first = first_dword(state, *p);
         write(state, first, std::uint32_t(va));
         // In the console layouts a descriptor table is one dword, the 32-bit VA of its first descriptor (the heaps
@@ -1414,17 +1451,9 @@ private:
     void record_dispatch(UINT x, UINT y, UINT z, std::array<std::uint32_t, 3> thread_limit = {}) {
         if (!compute_pipeline_ || !compute_.layout) return check(false);
         auto data = compute_.data;
-        // s[0:1]: the root arguments (the user data from s4 to the layout's end) as an array in memory, as the console
-        // passes them; a shader that reads them there and not from s4.. finds the same values
-        const std::uint32_t end = std::min<std::uint32_t>(compute_.layout->compute_end, rt::rootsig::kMaxUserSgprs);
-        if (allocator_ && end != rt::rootsig::kNoSgpr && end > 4) {
-            std::uint64_t block = 0;
-            if (const std::uint64_t va = allocator_->argument_array(data.data() + 4, end - 4, block)) {
-                data[0] = std::uint32_t(va);
-                data[1] = std::uint32_t(va >> 32);
-                if (argument_blocks_.empty() || argument_blocks_.back() != block) argument_blocks_.push_back(block);
-            }
-        }
+        // s[0:1]: the root arguments as an array in memory, as the console passes them; a shader that reads them there
+        // and not from s4.. finds the same values, and the spilled parameters only there
+        argument_array(data);
         bootytrap::Dispatch d{compute_pipeline_, data, x, y, z};
         d.thread_limit = thread_limit;
         check(list_.dispatch(d));

@@ -500,6 +500,9 @@ struct RootArgumentLayout {
         std::uint32_t user_offset;     // graphics: first dword; unused for a parameter with no dwords
         std::uint32_t constant_count;  // constants only
         std::uint32_t compute_offset = rt::rootsig::kNoSgpr;  // compute: first user SGPR
+        // compute, a parameter in the console's spill array (no SGPRs): its first dword in the spilled part, which the
+        // argument array behind s[0:1] has right after the placed parameters' dwords
+        std::uint32_t spill_offset = rt::rootsig::kNoSgpr;
         // A table: how many descriptors from its start its ranges reach (an unbounded range counts
         // kUnboundedTableDescriptors), the bytes copied from a title-placed heap when the table is submitted.
         std::uint32_t table_descriptors = 0;
@@ -514,6 +517,7 @@ struct RootArgumentLayout {
     // as a dynamically indexed table, never written, so the GPU read descriptors at VA 0 and faulted).
     std::uint32_t compute_end = rt::rootsig::kNoSgpr;
     std::uint32_t graphics_end = rt::rootsig::kNoSgpr;
+    std::uint32_t compute_spill_dwords = 0;  // the spilled parameters' dwords (spill_offset)
 };
 
 // For the command list: the argument layout of a root signature from a Vulkan device, and the id it records for a

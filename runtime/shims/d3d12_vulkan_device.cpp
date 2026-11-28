@@ -9623,8 +9623,8 @@ public:
             std::uint32_t spilled = 0;
             rt::rootsig::StagePackResult partial = rt::rootsig::pack_stage_spilling(parsed.sig, stage, spilled);
             if (!partial.ok) return r;
-            BT_INFO("d3d12", "root signature (%zu params): %s parameters %u.. go to the console's spill array, which is "
-                    "not modelled (their arguments are not supplied); 0..%u are placed from s%u\n",
+            BT_INFO("d3d12", "root signature (%zu params): %s parameters %u.. go to the console's spill array, "
+                    "behind s[0:1] after the placed ones; 0..%u are placed from s%u\n",
                     parsed.sig.params.size(), name, spilled, spilled ? spilled - 1 : 0, partial.base);
             return partial;
         };
@@ -9657,6 +9657,13 @@ public:
             if (vertex.ok) first = vertex.first_sgpr[i];
             layout.parameters.push_back({parsed.sig.params[i].type, first, parsed.sig.params[i].num_values,
                                          compute.ok ? compute.first_sgpr[i] : rt::rootsig::kNoSgpr});
+            // A parameter the console spills: the next dwords of the spill array, in parameter order (LoadTriangles
+            // reads XboxBvhBuilder's 14 root constants, its parameter 8, at s[0:1] + 0x40, right after parameters 0..7)
+            if (compute.ok && compute.first_sgpr[i] == rt::rootsig::kNoSgpr) {
+                layout.parameters.back().spill_offset = layout.compute_spill_dwords;
+                layout.compute_spill_dwords +=
+                    rt::rootsig::stage_dwords(parsed.sig.params[i].type, parsed.sig.params[i].num_values);
+            }
             std::uint32_t end = 0, reach = 0;
             for (const rt::rootsig::DescriptorRange& range : parsed.sig.params[i].ranges) {
                 const std::uint32_t start = range.offset_in_table == rt::rootsig::kRangeOffsetAppend
