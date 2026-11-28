@@ -168,7 +168,11 @@ pub fn translate_built(
         let sizes: Vec<usize> = program.blocks.iter().map(|b| b.insts.len()).collect();
         let g = crate::structurize::structurize_with_copies(program.blocks.len(), s, &sizes)?;
         if !FORCE_NUMBERED.with(|f| f.get()) && crate::structurize::violations(&g).is_empty() {
-            return compute::compute_module(src, program, s, Some(&g), None, &[]);
+            // A mesh program or a POPS interlock needs its one exit, which the block-number form has
+            match compute::compute_module(src, program, s, Some(&g), None, &[]) {
+                Err(e) if e.contains("several exits") => {}
+                r => return r,
+            }
         }
         let terms = crate::structurize::lane_terms(program.blocks.len(), s)?;
         let succ: Vec<Vec<usize>> = terms.iter().map(|x| x.succ()).collect();
