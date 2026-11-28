@@ -67,6 +67,11 @@ inline PFN_vkCmdPipelineBarrier pipeline_barrier = nullptr;
 inline void (*bvh_snapshot)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs, std::uint32_t slot,
                             std::uint32_t command) = nullptr;
 inline void (*bvh_snapshot_check)(bool stalled) = nullptr;
+// DEBUG (BOOTYTRAP_TABLE_SNAPSHOT=<shader prefix>[,...], set by the Vulkan device): before each matching dispatch,
+// the tables its user SGPRs name, copied on the GPU; a hang dump of that dispatch saves these instead of the tables
+// as they are when it runs, which the title may have refilled by then (sp198)
+inline void (*table_snapshot)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs,
+                              std::uint32_t slot, std::uint32_t command) = nullptr;
 inline void (*copy_snapshot)(std::uint64_t src_va, std::uint64_t dst_va, std::uint64_t size, std::uint32_t slot,
                              std::uint32_t command) = nullptr;
 inline bool make_host_buffer(VkDeviceSize size, VkBuffer& out, VkDeviceMemory& memory, void*& mapped);
@@ -89,6 +94,9 @@ inline void (*dump_inputs)(const std::array<std::uint32_t, 35>& user_data, std::
 // Set by the first dump_inputs call (stall watch or device loss): a later one, after a reset lost VRAM, would only
 // overwrite it with what the reset left
 inline std::atomic<bool> inputs_dumped{false};
+// The list and command dump_inputs is called for
+inline std::atomic<std::uint64_t> dump_serial{0};
+inline std::atomic<std::uint32_t> dump_command{0};
 // The captured dispatch's descriptors and buffers, GPU against title, as log lines (set by the Vulkan device)
 inline void (*probe_inputs)(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) = nullptr;
 // Saves 64 KiB pages (console VAs) into a dump folder as dump_inputs does, adding their range lines to its
@@ -397,6 +405,8 @@ inline void start_stall_watch() {
             // one that hangs need not be the oldest
             std::array<std::uint32_t, 35> stuck_data{};
             std::uintptr_t stuck_pipeline = 0;
+            std::uint64_t stuck_serial = 0;
+            std::uint32_t stuck_command = 0;
             {
                 std::lock_guard lock(records_mutex);
                 for (std::uint32_t slot = 0; slot < kSlots; ++slot) {
@@ -415,6 +425,8 @@ inline void start_stall_watch() {
                     if (dispatch && !stuck_pipeline && d < r.user_data.size()) {
                         stuck_data = r.user_data[d];
                         stuck_pipeline = r.pipelines[d];
+                        stuck_serial = r.serial;
+                        stuck_command = d;
                     }
                 }
             }
@@ -422,8 +434,11 @@ inline void start_stall_watch() {
             // The stuck dispatch's inputs, once a run, while the GPU still holds them: a hang the kernel resets
             // without the title seeing a device loss (sp135) leaves no gpu-hang dump otherwise. Its own thread: the
             // dump takes the submit mutex, which a stuck submission may hold.
-            if (stuck_pipeline && dump_inputs && !inputs_dumped.exchange(true))
+            if (stuck_pipeline && dump_inputs && !inputs_dumped.exchange(true)) {
+                dump_serial = stuck_serial;
+                dump_command = stuck_command;
                 std::thread([stuck_data, stuck_pipeline] { dump_inputs(stuck_data, stuck_pipeline); }).detach();
+            }
             reported = true;
         }
     }).detach();
@@ -506,7 +521,11 @@ inline void write_list_file(const std::string& dir, const ListRecord& r, std::ui
         for (std::uint32_t i = 0; i < r.count; ++i) {
             std::fprintf(f, "%u %s %s%s", i, kind_name(r.kinds[i]), pipeline_name(r.pipelines[i]).c_str(),
                          i == done ? "  <- stopped here" : "");
-            if (i < r.user_data.size() && (r.kinds[i] == 23 || (r.kinds[i] == 21 && r.user_data[i][34] == ~0u))) {
+            const bool has_data = i < r.user_data.size() &&
+                                  std::any_of(r.user_data[i].begin(), r.user_data[i].begin() + 32,
+                                              [](std::uint32_t w) { return w != 0; });
+            if (i < r.user_data.size() &&
+                (r.kinds[i] == 23 || (r.kinds[i] == 21 && r.user_data[i][34] == ~0u) || has_data)) {
                 std::fprintf(f, " |");
                 for (std::uint32_t w : r.user_data[i]) std::fprintf(f, " %08x", w);
                 if (std::uint32_t g[3]; r.kinds[i] == 21 && captured_args(r.serial, i, g))
@@ -612,9 +631,12 @@ inline void report() {
         // Dispatch, or ExecuteIndirect of dispatches (z = ~0: its arguments' address instead of group counts)
         if (open[0].done < r.count &&
             (r.kinds[open[0].done] == 23 || (r.kinds[open[0].done] == 21 && r.user_data[open[0].done][34] == ~0u)) &&
-            !inputs_dumped.exchange(true))
+            !inputs_dumped.exchange(true)) {
+            dump_serial = r.serial;
+            dump_command = open[0].done;
             std::thread([data = r.user_data[open[0].done], p = r.pipelines[open[0].done]] { dump_inputs(data, p); })
                 .detach();
+        }
     }
     for (std::size_t k = 0; k < open.size() && k < 8; ++k) {
         const ListRecord& r = records[open[k].slot];
