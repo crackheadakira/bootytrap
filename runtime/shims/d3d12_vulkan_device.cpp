@@ -3196,6 +3196,109 @@ void save_dump_pages(const std::string& dir, const std::vector<std::uint64_t>& p
 // DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
 // address is read as a descriptor table: its first 0x60 bytes, and each buffer descriptor (V#) in it decoded with the
 // first 64 bytes it points at, as the GPU sees them next to the title's own bytes.
+namespace {
+
+// DEBUG (BOOTYTRAP_TABLE_SNAPSHOT): the tables of the matching dispatches, as the GPU holds them just before each, in
+// a 64 MiB host ring; the hang dump of one of them saves these bytes in place of the tables' state when it runs
+struct TableSnapshot {
+    std::uint64_t serial = 0;
+    std::uint32_t command = 0;
+    std::uint64_t va = 0, bytes = 0, offset = 0;
+};
+constexpr std::uint64_t kTableRing = 64ull << 20;
+std::mutex g_table_snaps_mutex;
+std::deque<TableSnapshot> g_table_snaps;
+VkBuffer g_table_ring = VK_NULL_HANDLE;
+VkDeviceMemory g_table_ring_memory = VK_NULL_HANDLE;
+const std::uint8_t* g_table_ring_mapped = nullptr;
+std::uint64_t g_table_ring_at = 0;
+
+const std::vector<std::string>& table_snapshot_prefixes() {
+    static const std::vector<std::string> prefixes = [] {
+        std::vector<std::string> out;
+        const char* v = std::getenv("BOOTYTRAP_TABLE_SNAPSHOT");
+        for (std::string rest = v ? v : ""; !rest.empty();) {
+            const std::size_t comma = rest.find(',');
+            if (comma) out.push_back(rest.substr(0, comma));
+            rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+        }
+        return out;
+    }();
+    return prefixes;
+}
+
+void table_snapshot_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs, std::uint32_t slot,
+                           std::uint32_t command) {
+    DeviceState* state = g_arena_state;
+    if (!state || slot >= bootytrap::gpu_markers::kSlots) return;
+    const std::string name = bootytrap::gpu_markers::pipeline_name(pipeline);
+    const auto& prefixes = table_snapshot_prefixes();
+    if (std::none_of(prefixes.begin(), prefixes.end(), [&](const std::string& p) { return name.rfind(p, 0) == 0; }))
+        return;
+    std::array<std::int32_t, 32> extents{};
+    const bool extents_known = pipeline_table_extents(reinterpret_cast<const void*>(pipeline), extents);
+    std::uint64_t serial = 0;
+    {
+        std::lock_guard records(bootytrap::gpu_markers::records_mutex);
+        serial = bootytrap::gpu_markers::records[slot].serial;
+    }
+    std::lock_guard lock(g_table_snaps_mutex);
+    if (!g_table_ring) {
+        void* mapped = nullptr;
+        if (!bootytrap::gpu_markers::make_host_buffer(kTableRing, g_table_ring, g_table_ring_memory, mapped)) return;
+        g_table_ring_mapped = static_cast<const std::uint8_t*>(mapped);
+    }
+    std::vector<VkBufferCopy> regions;
+    std::vector<std::size_t> buffers;
+    for (int i = 0; i < 16; ++i) {
+        const std::uint64_t table = sgprs[i];
+        if (table < 0x10000 || table % 16 || (extents_known && !extents[i])) continue;
+        const std::uint64_t bytes = !extents_known ? 0x100 : extents[i] < 0 ? 0x10000
+                                  : std::max<std::uint64_t>(0x100, std::uint64_t(extents[i]));
+        const std::size_t index = std::size_t(table / DeviceState::Window::kBuffer);
+        const VkDeviceSize in = table % DeviceState::Window::kBuffer;
+        if (index >= state->window.buffers.size() || in + bytes > DeviceState::Window::kBuffer) continue;
+        if (g_table_ring_at + bytes > kTableRing) g_table_ring_at = 0;
+        const std::uint64_t at = g_table_ring_at;
+        g_table_ring_at += (bytes + 255) & ~255ull;
+        while (!g_table_snaps.empty()) {  // the oldest entries the new one overwrites
+            const TableSnapshot& o = g_table_snaps.front();
+            if (o.offset + o.bytes <= at || o.offset >= at + bytes) break;
+            g_table_snaps.pop_front();
+        }
+        g_table_snaps.push_back({serial, command, table, bytes, at});
+        regions.push_back({in, at, bytes});
+        buffers.push_back(index);
+    }
+    if (regions.empty()) return;
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    bootytrap::gpu_markers::pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+                                             &before, 0, nullptr, 0, nullptr);
+    for (std::size_t k = 0; k < regions.size(); ++k)
+        bootytrap::gpu_markers::copy_buffer(cb, state->window.buffers[buffers[k]], g_table_ring, 1, &regions[k]);
+    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    after.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    bootytrap::gpu_markers::pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                             1, &after, 0, nullptr, 0, nullptr);
+}
+
+// The snapshots of one dispatch, (va, bytes) and their bytes
+std::vector<std::pair<TableSnapshot, std::vector<std::uint8_t>>> table_snapshots_of(std::uint64_t serial,
+                                                                                     std::uint32_t command) {
+    std::vector<std::pair<TableSnapshot, std::vector<std::uint8_t>>> out;
+    std::lock_guard lock(g_table_snaps_mutex);
+    for (const TableSnapshot& t : g_table_snaps)
+        if (t.serial == serial && t.command == command)
+            out.push_back({t, std::vector<std::uint8_t>(g_table_ring_mapped + t.offset,
+                                                        g_table_ring_mapped + t.offset + t.bytes)});
+    return out;
+}
+
+}  // namespace
+
 void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) {
     DeviceState* state = g_arena_state;
     if (!state || !state->context) return;
@@ -3209,6 +3312,34 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     }
     const bootytrap::gpu_markers::PipelineName info = bootytrap::gpu_markers::pipeline_info(pipeline);
     std::FILE* index = dir.empty() ? nullptr : std::fopen((dir + "\\dispatch.txt").c_str(), "w");
+    // The dispatch's tables as the GPU held them before it ran (BOOTYTRAP_TABLE_SNAPSHOT): every read below sees
+    // those bytes over the current state
+    const auto snaps = table_snapshots_of(bootytrap::gpu_markers::dump_serial, bootytrap::gpu_markers::dump_command);
+    const auto view = [&](std::uint64_t va, std::uint32_t* gpu, std::uint32_t* cpu, std::size_t n) {
+        std::string where = state->diag_view(va, gpu, cpu, n);
+        for (const auto& [t, bytes] : snaps) {
+            const std::uint64_t lo = std::max(va, t.va), hi = std::min(va + n, t.va + t.bytes);
+            if (lo >= hi) continue;
+            std::memcpy(reinterpret_cast<std::uint8_t*>(gpu) + (lo - va), bytes.data() + (lo - t.va), std::size_t(hi - lo));
+            if (where.find("snapshot") == std::string::npos) where += " snapshot";
+        }
+        return where;
+    };
+    for (const auto& [t, bytes] : snaps) {
+        std::vector<std::uint8_t> now(bytes.size()), title(bytes.size());
+        state->diag_view(t.va, reinterpret_cast<std::uint32_t*>(now.data()), reinterpret_cast<std::uint32_t*>(title.data()),
+                         now.size());
+        std::uint64_t differ = 0, first = ~0ull;
+        for (std::size_t w = 0; w + 4 <= bytes.size(); w += 4)
+            if (std::memcmp(bytes.data() + w, now.data() + w, 4)) {
+                if (first == ~0ull) first = w;
+                ++differ;
+            }
+        char at[32] = "";
+        if (first != ~0ull) std::snprintf(at, sizeof at, ", first at +0x%llx", (unsigned long long)first);
+        BT_WARN("gpu markers", "table 0x%llx + 0x%llx snapshot before the dispatch: %llu dwords differ from now%s\n",
+                (unsigned long long)t.va, (unsigned long long)t.bytes, (unsigned long long)differ, at);
+    }
     // An indirect dispatch (ExecuteIndirect; z = ~0) names its arguments' address: the first record's group counts,
     // as the GPU sees them
     const bool indirect = user_data[34] == ~0u;
@@ -3216,7 +3347,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     std::uint32_t groups[3] = {user_data[32], user_data[33], user_data[34]};
     if (indirect) {
         std::uint32_t gpu[4] = {}, cpu[4] = {};
-        state->diag_view(argument_va, gpu, cpu, 12);
+        view(argument_va, gpu, cpu, 12);
         std::copy(gpu, gpu + 3, groups);
     }
     if (index) {
@@ -3278,7 +3409,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
             const std::uint64_t n = std::min<std::uint64_t>(va + bytes - at,
                                                             DeviceState::Window::kPage - (at % DeviceState::Window::kPage));
             std::fill(gpu.begin(), gpu.end(), 0);
-            const std::string where = state->diag_view(at, gpu.data(), cpu.data(), std::size_t(n));
+            const std::string where = view(at, gpu.data(), cpu.data(), std::size_t(n));
             std::fwrite(gpu.data(), 1, std::size_t(n), f);
             for (std::size_t w = (16 - at % 16) % 16 / 4; follow && w + 3 < n / 4; w += 4) {
                 const std::uint32_t* v = gpu.data() + w;
@@ -3341,20 +3472,20 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         const std::uint64_t reach = !extents_known ? 0x100 : extents[i] < 0 ? 0x10000
                                   : std::max<std::uint64_t>(0x100, std::uint64_t(extents[i]));
         std::uint32_t gpu[64] = {}, cpu[64] = {};
-        const std::string where = state->diag_view(table, gpu, cpu, sizeof(gpu));
+        const std::string where = view(table, gpu, cpu, sizeof(gpu));
         save(table, reach);
         BT_WARN("gpu markers", "  s%d = 0x%llx as a table (%s, read to +0x%llx): GPU%s%s\n", i, (unsigned long long)table,
                 where.c_str(), (unsigned long long)reach, words(gpu, 64).c_str(),
                 std::memcmp(gpu, cpu, sizeof(gpu)) ? (" | TITLE" + words(cpu, 64)).c_str() : "");
         int printed = 0;
         for (std::uint64_t chunk = 0; chunk < reach; chunk += 0x100) {
-        if (chunk) state->diag_view(table + chunk, gpu, cpu, sizeof(gpu));
+        if (chunk) view(table + chunk, gpu, cpu, sizeof(gpu));
         for (int d = 0; d < 16; ++d) {
             const std::uint32_t* v = gpu + d * 4;
             const std::uint64_t base = v[0] | (std::uint64_t(v[1] & 0xffff) << 32);
             if (!base || !v[2]) continue;
             std::uint32_t g[16] = {}, c[16] = {};
-            const std::string at = state->diag_view(base, g, c, sizeof(g));
+            const std::string at = view(base, g, c, sizeof(g));
             {
                 const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
                 const bool raw = ((v[3] >> 28) & 3) == 3;
@@ -3377,7 +3508,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         const std::uint64_t at = pointer(user_data[i], i == 0 ? (user_data[1] & 0xff) : user_data[i + 1]);
         if (!at) continue;
         std::uint32_t gpu[64] = {}, cpu[64] = {};
-        const std::string where = state->diag_view(at, gpu, cpu, sizeof(gpu));
+        const std::string where = view(at, gpu, cpu, sizeof(gpu));
         save(at, 4u << 20);  // as far as a root view is referenced (BVH buffers run past 64 KiB, sp106)
         BT_WARN("gpu markers", "  s[%d:%d] = 0x%llx as an address (%s): GPU%s%s\n", i, i + 1, (unsigned long long)at,
                 where.c_str(), words(gpu, 32).c_str(),
@@ -3388,7 +3519,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
             const std::uint64_t shifted = std::uint64_t(gpu[k]) << 8;
             if (gpu[k] && shifted >= 0x10000 && shifted < state->window.size) {
                 std::uint32_t g[16] = {}, c[16] = {};
-                const std::string w = state->diag_view(shifted, g, c, sizeof(g));
+                const std::string w = view(shifted, g, c, sizeof(g));
                 save(shifted, 0x1000);
                 BT_WARN("gpu markers", "    argument %d << 8 = 0x%llx (%s): GPU%s%s\n", k, (unsigned long long)shifted,
                         w.c_str(), words(g, 16).c_str(),
@@ -14032,6 +14163,11 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         if (!bootytrap::gpu_markers::init(owned.device, vkGetDeviceProcAddr, memory))
             BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the marker ring could not be made\n");
         bootytrap::gpu_markers::dump_inputs = &dump_hung_dispatch;
+        if (!table_snapshot_prefixes().empty()) {
+            bootytrap::gpu_markers::table_snapshot = &table_snapshot_record;
+            BT_INFO("gpu markers", "BOOTYTRAP_TABLE_SNAPSHOT: tables of %zu shader prefixes copied before each dispatch\n",
+                    table_snapshot_prefixes().size());
+        }
         bootytrap::gpu_markers::probe_inputs = &probe_dispatch;
         bootytrap::gpu_markers::save_pages = &save_dump_pages;
     } else if (bootytrap::gpu_markers::requested()) {

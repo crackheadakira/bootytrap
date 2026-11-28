@@ -3695,7 +3695,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
     const std::uint32_t marker_slot = gpu_markers::begin(command_buffer, commands, [](const Command& c) -> std::uintptr_t {
         if (const auto* d = std::get_if<Dispatch>(&c)) return d->pipeline;
         if (const auto* d = std::get_if<Draw>(&c)) return d->pipeline;
-        if (const auto* d = std::get_if<ExecuteIndirect>(&c)) return std::uintptr_t(d->pipeline);
+        if (const auto* d = std::get_if<ExecuteIndirect>(&c))
+            return d->draw ? std::uintptr_t(d->draw->pipeline) : std::uintptr_t(d->pipeline);
         return 0;
     }, [](const Command& c) {
         std::array<std::uint32_t, 35> out{};
@@ -3710,6 +3711,10 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             out[32] = std::uint32_t(e->argument_va);
             out[33] = std::uint32_t(e->argument_va >> 32);
             out[34] = ~0u;
+        } else if (const Draw* d = detail::draw_state(c)) {
+            // a draw's root arguments (an indirect draw's recorded state): what its shaders read from s8..
+            std::copy(d->user_data.begin(), d->user_data.begin() + std::min<std::size_t>(32, d->user_data.size()),
+                      out.begin());
         } else if (const auto* w = std::get_if<LabelWait>(&c)) {
             out[0] = std::uint32_t(w->address);
             out[1] = std::uint32_t(w->address >> 32);
@@ -4006,6 +4011,12 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 vk.emit_predicated_copy(command_buffer, p.predicated_copy);
                 begin_statistics();
             } else if (!p.buffer_copies.empty()) {
+                if (gpu_markers::copy_snapshot && p.source.va && p.binding.va)
+                    for (const VkBufferCopy& r : p.buffer_copies)
+                        if (r.srcOffset >= p.source.buffer_offset && r.dstOffset >= p.binding.buffer_offset)
+                            gpu_markers::copy_snapshot(p.source.va + (r.srcOffset - p.source.buffer_offset),
+                                                       p.binding.va + (r.dstOffset - p.binding.buffer_offset), r.size,
+                                                       marker_slot, std::uint32_t(i));
                 vk.copy_buffer(command_buffer, p.source.buffer, p.binding.buffer, std::uint32_t(p.buffer_copies.size()),
                                p.buffer_copies.data());
             } else if (p.staged) {
@@ -4317,7 +4328,17 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                         }
                         vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                           p.pipeline.push_bytes, &data);
+                        if (gpu_markers::bvh_snapshot)
+                            gpu_markers::bvh_snapshot(command_buffer, std::uintptr_t(ind->pipeline), data.s, marker_slot,
+                                                      std::uint32_t(i));
+                        if (gpu_markers::table_snapshot)
+                            gpu_markers::table_snapshot(command_buffer, std::uintptr_t(ind->pipeline), data.s,
+                                                        marker_slot, std::uint32_t(i));
                     }
+                    gpu_markers::capture_args(command_buffer,
+                                              ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
+                                              ind->count_buffer ? p.counted_dispatch.offset : arguments, marker_slot,
+                                              std::uint32_t(i));
                     for (std::uint32_t k = 0; k < ind->max_count; ++k) {
                         bootytrap::stats::indirect_dispatches.hit();
                         vk.dispatch_indirect(command_buffer,
@@ -4339,6 +4360,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
             const VkBufferCopy region{p.memory_src_offset, p.memory_dst_offset, memory->size};
+            if (gpu_markers::copy_snapshot)
+                gpu_markers::copy_snapshot(memory->src_va, memory->dst_va, memory->size, marker_slot, std::uint32_t(i));
             vk.copy_buffer(command_buffer, p.memory_src, p.memory_dst, 1, &region);
             detail::memory_barrier(vk, command_buffer, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
@@ -4416,6 +4439,12 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.pipeline.push_bytes,
                               &data);
             bootytrap::stats::dispatches.hit();
+            if (gpu_markers::bvh_snapshot)
+                gpu_markers::bvh_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,
+                                          std::uint32_t(i));
+            if (gpu_markers::table_snapshot)
+                gpu_markers::table_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,
+                                            std::uint32_t(i));
             vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
         } else if (const Draw* draw = detail::draw_state(command)) {
             const detail::PreparedDraw& d = prepared.draws[p.draw];
