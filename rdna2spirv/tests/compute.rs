@@ -175,3 +175,20 @@ fn waterfall_drops_lanes_after_their_round() {
         }
     }
 }
+
+// A DispatchX with USE_THREAD_DIMENSIONS launches only the threads it names: past the count in push dword 36 a lane
+// returns at entry, stores nothing and is not in EXEC for the others
+#[test]
+fn thread_limit_runs_a_partial_group() {
+    for (name, wave64, subgroup) in [("waterfall", false, 32), ("waterfall64", true, 64)] {
+        let m = translate(name, 32, wave64, 4);
+        let mut push = out_push();
+        push.resize(40, 0);
+        push[36] = 20;
+        let mem = run(&m, 32, subgroup, &push, HashMap::new());
+        for (i, l) in lanes(&mem, 32, 1).iter().enumerate() {
+            let want = (i < 20).then_some(100 + (i as u32 >> 3));
+            assert_eq!(*l, [want], "{name} lane {i}");
+        }
+    }
+}

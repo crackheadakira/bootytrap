@@ -38,7 +38,10 @@ pub fn translate(name: &str, threads: u32, wave64: bool, user_sgprs: u32) -> Vec
 pub fn validate(name: &str, words: &[u32]) {
     let dir = std::env::temp_dir().join(format!("rdna2spirv-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join(format!("{name}.spv"));
+    // tests translating the same fixture run in parallel: one file each
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = dir.join(format!("{name}-{n}.spv"));
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(&file, bytes).unwrap();
     let exe = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".into());

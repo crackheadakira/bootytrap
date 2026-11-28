@@ -55,6 +55,9 @@ pub struct Info {
     pub emulated: bool,
     /// Device features of the shader clocks it reads
     pub clocks: Vec<&'static str>,
+    /// Lanes past the thread counts in push dwords 36..38 return at entry: a DispatchX with USE_THREAD_DIMENSIONS runs
+    /// its last groups partial
+    pub thread_limit: bool,
 }
 
 // How v_fma_* round once: GLSL Fma (a driver may round twice), OpFmaKHR (VK_KHR_shader_fma) or emulated from

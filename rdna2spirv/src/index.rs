@@ -132,7 +132,13 @@ pub fn entry(path: &str, src: &Source, e: &Emitted, meta: Map<String, Value>) ->
     feats.extend(info.clocks.iter().copied());
     put("features", json!(feats));
     put("bindings", json!(module.bindings));
-    put("push_constant_bytes", json!(144));
+    put(
+        "push_constant_bytes",
+        json!(if info.thread_limit { 160 } else { 144 }),
+    );
+    if info.thread_limit {
+        put("thread_limit_dwords", json!([36, 37, 38]));
+    }
     put(
         "subgroup_size",
         if info.emulated {
