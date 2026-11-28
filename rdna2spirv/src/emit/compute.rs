@@ -266,6 +266,23 @@ pub fn compute_module(
             }
         }
     }
+    // An scc branch on a lane mask's SCC runs per lane on the mask's own bit (branch_condition)
+    for (b, block) in p.blocks.iter().enumerate() {
+        let scc = block
+            .insts
+            .last()
+            .is_some_and(|i| i.name().starts_with("s_cbranch_scc"));
+        if let (true, LaneExit::Branch { when, .. }) = (scc, st.exits[b]) {
+            if !st
+                .bools
+                .support(when)
+                .iter()
+                .all(|a| matches!(a, Atom::Uniform(_)))
+            {
+                note(when);
+            }
+        }
+    }
     // a compute program's constant LDS offset past its non-zero allocation (lds::lds_dwords): checked accesses
     let lds_checked = match (&src.ms, cs) {
         (None, Some(c)) if c.lds_bytes != 0 && super::lds::lds_dwords(p, c.lds_bytes).is_none() => {
@@ -1492,6 +1509,18 @@ impl Lower<'_> {
             // both, and the lane's own bit is that only where VCC is the same in every lane, as compiled code has it
             // (VIctory structure.rs); cs_w64x_branch sets one lane's
             "s_cbranch_vccz" | "s_cbranch_vccnz" => self.wave_branch(name),
+            // SCC from a lane mask (s_andn2_wrexec's new EXEC) is the lane's own bit per lane: a lane leaves the
+            // waterfall after its turn
+            "s_cbranch_scc1" | "s_cbranch_scc0"
+                if !self
+                    .st
+                    .bools
+                    .support(when)
+                    .iter()
+                    .all(|a| matches!(a, Atom::Uniform(_))) =>
+            {
+                self.boolean(when)
+            }
             "s_cbranch_scc1" => self.get(Reg::Scc),
             "s_cbranch_scc0" => {
                 let scc = self.get(Reg::Scc);

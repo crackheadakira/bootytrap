@@ -154,3 +154,24 @@ fn f16_unary_hardware_edges() {
         );
     }
 }
+
+// A descriptor-style waterfall: each round takes the first lane's key, runs the lanes with that key and drops them
+// from the loop; a lane that had its turn leaves, so the next round's first lane is a new key
+#[test]
+fn waterfall_drops_lanes_after_their_round() {
+    for (name, wave64, threads, subgroup) in [
+        ("waterfall", false, 32, 32),
+        ("waterfall64", true, 32, 64),
+        ("waterfall64", true, 64, 64),
+    ] {
+        let m = translate(name, threads, wave64, 4);
+        let mem = run(&m, threads, subgroup, &out_push(), HashMap::new());
+        for (i, l) in lanes(&mem, threads as usize, 1).iter().enumerate() {
+            assert_eq!(
+                *l,
+                [Some(100 + (i as u32 >> 3))],
+                "{name} {threads} lane {i}"
+            );
+        }
+    }
+}
