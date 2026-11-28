@@ -18,6 +18,8 @@ struct Dump {
     sgprs: Vec<u32>,
     groups: [u32; 3],
     ranges: Vec<(u64, u64, String)>,
+    // descriptor-bound storage buffers (set, binding, file): the bindless descriptor hash table
+    buffers: Vec<(u32, u32, String)>,
 }
 
 fn hex(s: &str) -> Result<u64, String> {
@@ -29,9 +31,17 @@ fn read_dump(dir: &str) -> Result<Dump, String> {
         .map_err(|e| format!("dispatch.txt: {e}"))?;
     let mut info: HashMap<&str, &str> = HashMap::new();
     let mut ranges = Vec::new();
+    let mut buffers = Vec::new();
     for line in text.lines() {
         let (k, rest) = line.trim().split_once(' ').unwrap_or((line, ""));
-        if k == "range" {
+        if k == "buffer" {
+            let f: Vec<&str> = rest.split_whitespace().collect();
+            if let [set, binding, name, ..] = f.as_slice()
+                && let (Ok(set), Ok(binding)) = (set.parse(), binding.parse())
+            {
+                buffers.push((set, binding, name.to_string()));
+            }
+        } else if k == "range" {
             let mut f = rest.split_whitespace();
             let (va, size, name) = (f.next(), f.next(), f.next());
             if let (Some(va), Some(size), Some(name)) = (va, size, name) {
@@ -66,6 +76,7 @@ fn read_dump(dir: &str) -> Result<Dump, String> {
             g.get(2).copied().unwrap_or(1),
         ],
         ranges,
+        buffers,
     })
 }
 
@@ -169,6 +180,22 @@ fn replay(
     cfg.num_workgroups = dump.groups;
     cfg.max_steps = max_steps;
     cfg.unmapped_zero = true;
+    // Each bound storage buffer at an address of its own, far from the heap
+    for (k, (set, binding, name)) in dump.buffers.iter().enumerate() {
+        let data = std::fs::read(format!("{dir}/{name}")).map_err(|e| format!("{name}: {e}"))?;
+        let base = 0x7f00_0000_0000u64 + ((k as u64) << 36);
+        for (i, c) in data.chunks_exact(4).enumerate() {
+            let w = u32::from_le_bytes(c.try_into().unwrap());
+            if w != 0 {
+                memory.insert(base + 4 * i as u64, w);
+            }
+        }
+        cfg.buffers.insert((*set, *binding), base);
+        println!(
+            "set {set} binding {binding}: {} bytes from {name}",
+            data.len()
+        );
+    }
     cfg.memory = memory;
     cfg.find = find;
     for (k, &s) in dump.sgprs.iter().take(32).enumerate() {

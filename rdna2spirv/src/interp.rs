@@ -58,6 +58,9 @@ pub struct Module {
     builtin: HashMap<u32, u32>,
     offsets: HashMap<(u32, u32), u32>,
     strides: HashMap<u32, u32>,
+    // a global's (descriptor set, binding)
+    sets: HashMap<u32, u32>,
+    bindings: HashMap<u32, u32>,
     funcs: HashMap<u32, Function>,
     func_order: Vec<u32>,
     entry: u32,
@@ -235,6 +238,9 @@ mod op {
 const DEC_BUILTIN: u32 = 11;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_OFFSET: u32 = 35;
+const DEC_BINDING: u32 = 33;
+const DEC_DESCRIPTOR_SET: u32 = 34;
+const SC_STORAGE_BUFFER: u32 = 12;
 const SC_INPUT: u32 = 1;
 const SC_WORKGROUP: u32 = 4;
 const SC_PUSH_CONSTANT: u32 = 9;
@@ -260,6 +266,8 @@ impl Module {
             builtin: HashMap::new(),
             offsets: HashMap::new(),
             strides: HashMap::new(),
+            sets: HashMap::new(),
+            bindings: HashMap::new(),
             funcs: HashMap::new(),
             func_order: Vec::new(),
             entry: 0,
@@ -337,6 +345,12 @@ impl Module {
                     }
                     DEC_ARRAY_STRIDE => {
                         m.strides.insert(w[0], w[2]);
+                    }
+                    DEC_DESCRIPTOR_SET => {
+                        m.sets.insert(w[0], w[2]);
+                    }
+                    DEC_BINDING => {
+                        m.bindings.insert(w[0], w[2]);
                     }
                     _ => {}
                 },
@@ -473,6 +487,8 @@ pub struct Config {
     pub unmapped_zero: bool,
     /// dword values whose loads from memory are recorded (Run::found): where a bad value came from
     pub find: Vec<u32>,
+    /// storage buffers bound by (descriptor set, binding): their contents are in `memory` at this address
+    pub buffers: HashMap<(u32, u32), u64>,
 }
 
 impl Config {
@@ -488,6 +504,7 @@ impl Config {
             max_steps: 5_000_000,
             unmapped_zero: false,
             find: Vec::new(),
+            buffers: HashMap::new(),
         }
     }
 }
@@ -652,6 +669,13 @@ impl<'m> Run<'m> {
                     off: 0,
                     ty: pointee,
                 }));
+            }
+            if sc == SC_STORAGE_BUFFER
+                && let (Some(&set), Some(&binding)) =
+                    (self.m.sets.get(&id), self.m.bindings.get(&id))
+                && let Some(&addr) = self.cfg.buffers.get(&(set, binding))
+            {
+                return Ok(Val::P(Ptr::Psb { addr, ty: pointee }));
             }
             return Ok(Val::P(Ptr::Var {
                 var: id,
