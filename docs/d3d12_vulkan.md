@@ -2849,6 +2849,29 @@ timeline semaphore, registered with the holds (section 4.4, Wait before Signal),
   with its semaphore's highest submitted value. Label holds lasting 2 s without a break write a `label-hold` stacks
   package; `BOOTYTRAP_STOP_AT=label-hold` ends the run there.
 
+#### Compile holds
+
+Compute pipelines compile when a dispatch first needs them (`PipelineState::create_compute`; eager compiles kept
+gigabytes of RADV host memory). RADV takes 4-10 s over the larger translated FSPX programs.
+
+The title's submission thread used to compile a batch's missing pipelines inside `ExecuteCommandLists`. In sp175 one
+such batch carried a fork label write. Every queue that joined on it waited, and the run ended on the freeze watch.
+Now:
+
+- **A list starts the compile when it sets the pipeline.** `SetPipelineState` calls
+  `DeferredCompile::prefetch`, which queues the compile at the front of the compile pool. The title records lists
+  seconds before it executes them (6.3 s for the batch above).
+- **A batch whose pipelines are still compiling is held,** like a label wait (`VulkanContext::pending_compiles`,
+  `Deferred::compiles`), and `ExecuteCommandLists` returns. Later work on that queue queues behind it, so the queue's
+  order and its fences and labels are unchanged.
+- **Released by the last compile:** a finished compile asks the label poller thread for a pump
+  (`QueueHolds::request_pump`), and the batch runs there. The compile may finish inside a replay that holds a queue's
+  lock, so the pump does not run on the compiling thread.
+- **The freeze watch treats compile activity as progress.** It ends a run only when neither a present nor a compile
+  start or finish happened within its window. The state report lists a held batch's pending pipelines; the overlay
+  shows them under Queues.
+- **`BOOTYTRAP_COMPILE_HOLD=0`** compiles inline in `ExecuteCommandLists` as before.
+
 ### 4.5 Swapchain and present
 
 The game package does not include `dxgi.dll`, so the executable imports it from the system (or from the GDK).

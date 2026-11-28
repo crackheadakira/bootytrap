@@ -800,6 +800,16 @@ struct DeferredCompile {
     // pipeline was last needed (acquire), in steady_clock milliseconds.
     std::function<void()> recipe;
     std::int64_t last_used_ms = 0;
+    // Posted to the compile pool already (prefetch), so dispatches recording it again don't post it twice; urgent: also
+    // posted ahead of the pool's other work, for a batch held until it is done
+    std::atomic<bool> queued{false};
+    std::atomic<bool> urgent_queued{false};
+    std::string name;  // the shader's, for the state report of a batch held for it
+    // Set once at startup: the compile pool's front (d3d12_vulkan_device.cpp), and the queue holds' pump, called when a
+    // compile finishes so a batch held for it runs (VulkanQueue::execute)
+    static inline void (*post)(std::function<void()>, bool urgent) = nullptr;
+    static inline void (*on_finish)(void*) = nullptr;
+    static inline void* on_finish_context = nullptr;
 
     static std::int64_t now_ms() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -826,8 +836,33 @@ struct DeferredCompile {
         pipeline = VK_NULL_HANDLE;
         done = false;
         started = false;
+        queued.store(false, std::memory_order_relaxed);
+        urgent_queued.store(false, std::memory_order_relaxed);
         job = recipe;
         return evicted;
+    }
+
+    // Starts the compile ahead of the first dispatch, on a compile-pool worker in the order lists set pipelines; urgent
+    // (a batch is held until it is done) also ahead of that queue. Marks the pipeline used, so it is not evicted before
+    // the dispatch that needs it runs. True while it is not done yet.
+    static bool prefetch(const std::shared_ptr<DeferredCompile>& d, bool urgent = false) {
+        {
+            std::lock_guard lock(d->mutex);
+            d->last_used_ms = now_ms();
+            if (d->done) return false;
+            if (d->started) return true;
+            if (!d->job) return false;
+        }
+        if (!post) return true;
+        if (!d->queued.exchange(true, std::memory_order_acq_rel)) post([d] { d->run_if_unclaimed(); }, false);
+        if (urgent && !d->urgent_queued.exchange(true, std::memory_order_acq_rel))
+            post([d] { d->run_if_unclaimed(); }, true);
+        return true;
+    }
+
+    bool is_done() {
+        std::lock_guard lock(mutex);
+        return done;
     }
 
     // Runs the job unless it already ran or is running. True when this call ran it.
@@ -904,6 +939,7 @@ struct DeferredCompile {
             done = true;
         }
         ready.notify_all();
+        if (on_finish) on_finish(on_finish_context);
     }
 };
 

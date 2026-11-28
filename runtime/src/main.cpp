@@ -350,6 +350,17 @@ static DWORD WINAPI freeze_watch(void*) {
         }
         const std::int64_t last = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
         if (!limit || !last || last == frozen_after || now - last < limit) continue;
+        // Pipeline compiles a held batch waits for (VulkanQueue::execute) are progress: the frames stop until they finish
+        if (const std::int64_t compiled = bootytrap::stats::compile_last_event_ns.load(std::memory_order_relaxed);
+            now - compiled < limit) {
+            static std::int64_t told_for = 0;
+            if (told_for != last) {
+                told_for = last;
+                BT_INFO("freeze", "no present for %.1f s, but pipelines are compiling (last start or finish %.1f s ago): "
+                        "waiting\n", double(now - last) / 1e9, double(now - compiled) / 1e9);
+            }
+            continue;
+        }
         frozen_after = last;  // one package per freeze
         const std::string base = bootytrap::run_report::capture_dir();
         if (base.empty()) {

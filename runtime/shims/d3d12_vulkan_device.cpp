@@ -6030,40 +6030,84 @@ public:
         const char* v = std::getenv("BOOTYTRAP_COMPILE_THREADS");
         const unsigned asked = v ? unsigned(std::strtoul(v, nullptr, 10)) : 0;
         const unsigned n = asked ? asked : std::max(1u, std::thread::hardware_concurrency() / 4);
-        BT_INFO("d3d12", "%u pipeline compile threads\n", n);
-        for (unsigned i = 0; i < n; ++i)
-            threads_.emplace_back([this] {
-                for (;;) {
-                    std::function<void()> task;
-                    {
-                        std::unique_lock lock(mutex_);
-                        wake_.wait(lock, [&] { return !tasks_.empty(); });
-                        task = std::move(tasks_.front());
-                        tasks_.pop_front();
-                    }
-                    task();
-                }
-            });
+        BT_INFO("d3d12", "%u pipeline compile threads, and one more for held batches' compiles\n", n);
+        for (unsigned i = 0; i < n; ++i) threads_.emplace_back([this] { work(false); });
+        // A batch held for its pipelines (VulkanQueue::execute) gets the width the submission's own compile pass had
+        threads_.emplace_back([this] { work(true); });
     }
-    void post(std::function<void()> task) {
+    // In the order lists set the pipelines (prefetch); urgent: a held batch waits for it, so ahead of the rest
+    void post(std::function<void()> task, bool urgent) {
         {
             std::lock_guard lock(mutex_);
-            tasks_.push_back(std::move(task));
+            (urgent ? urgent_ : tasks_).push_back(std::move(task));
+            counts();
         }
-        wake_.notify_one();
+        if (urgent) wake_.notify_all();
+        else wake_.notify_one();
     }
 
 private:
+    void work(bool urgent_only) {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock lock(mutex_);
+                wake_.wait(lock, [&] { return !urgent_.empty() || (!urgent_only && !tasks_.empty()); });
+                auto& from = !urgent_.empty() ? urgent_ : tasks_;
+                task = std::move(from.front());
+                from.pop_front();
+                counts();
+            }
+            report();
+            task();
+        }
+    }
+    void counts() {  // mutex_ held
+        bootytrap::stats::compile_queued.store(std::int64_t(tasks_.size() + urgent_.size()), std::memory_order_relaxed);
+        bootytrap::stats::compile_queued_urgent.store(std::int64_t(urgent_.size()), std::memory_order_relaxed);
+    }
+    // Every 5 s while batches are held for compiles: the backlog and what runs
+    void report() {
+        const std::int64_t now = bootytrap::stats::now_ns();
+        std::int64_t last = last_report_.load(std::memory_order_relaxed);
+        if (now - last < 5'000'000'000ll || !last_report_.compare_exchange_strong(last, now)) return;
+        std::size_t held = 0, running = 0;
+        {
+            auto& h = bootytrap::stats::compile_holds();
+            std::lock_guard lock(h.mutex);
+            held = h.held.size();
+        }
+        if (!held) return;
+        {
+            auto& c = bootytrap::stats::compiles();
+            std::lock_guard lock(c.mutex);
+            running = c.running.size();
+        }
+        // Written by the worker that just took a task, before it starts: that compile is not in `running` yet
+        BT_INFO("d3d12", "compile pool: %lld queued (%lld for held batches), %zu running and 1 starting, %zu batches held "
+                "for compiles\n", (long long)bootytrap::stats::compile_queued.load(),
+                (long long)bootytrap::stats::compile_queued_urgent.load(), running, held);
+    }
+
     std::mutex mutex_;
     std::condition_variable wake_;
-    std::deque<std::function<void()>> tasks_;
+    std::deque<std::function<void()>> tasks_, urgent_;
     std::vector<std::thread> threads_;
+    std::atomic<std::int64_t> last_report_{0};
 };
 
 CompilePool& compile_pool() {
     static CompilePool* pool = new CompilePool;  // never destroyed: its threads live as long as the process
     return *pool;
 }
+
+// The pool's front for DeferredCompile::prefetch, set before any pipeline exists; the pool starts on first use
+const bool g_compile_front_hook = [] {
+    bootytrap::DeferredCompile::post = [](std::function<void()> task, bool urgent) {
+        compile_pool().post(std::move(task), urgent);
+    };
+    return true;
+}();
 
 // Bounds the SPIR-V being compiled at once. The driver's memory during a compile grows with the module (RADV took
 // gigabytes over the 4-5 MiB translated modules: RaytracingResolve, the largest FSPX programs), and six of those at
@@ -6207,6 +6251,10 @@ public:
     }
 
     bool compute() const { return registered_ && !is_graphics_; }
+    // A list set it: its compile starts now, ahead of the dispatch (DeferredCompile::prefetch)
+    void prefetch_compute() const {
+        if (compute() && pipeline_.deferred) bootytrap::DeferredCompile::prefetch(pipeline_.deferred);
+    }
     bool graphics() const { return registered_ && is_graphics_; }
     const std::vector<bootytrap::SubgroupRequest>& subgroup_requests() const { return subgroup_requests_; }
 
@@ -6916,6 +6964,7 @@ public:
         // compute pipelines on its job workers during boot, so a synchronous compile held every worker and stalled the
         // boot. A dispatch that needs the pipeline first waits for it (VulkanContext's compute_pipeline lookup).
         pipeline_.deferred = std::make_shared<bootytrap::DeferredCompile>();
+        pipeline_.deferred->name = entry->name;
         {
             auto deferred = pipeline_.deferred;
             const std::weak_ptr<bootytrap::DeferredCompile> owner = deferred;  // the kept recipe must not keep it alive
@@ -6959,7 +7008,7 @@ public:
             // Compiled when a dispatch first needs it: the title describes tens of thousands of pipelines at boot and
             // RADV keeps host memory for every compiled one (heaptrack, run heap1: 5.3 GiB under vkCreateComputePipelines,
             // 61,000 pipeline objects alive at 150 s). BOOTYTRAP_COMPUTE_EAGER=1 compiles each in the background at once.
-            if (compute_eager()) compile_pool().post([deferred] { deferred->run_if_unclaimed(); });
+            if (compute_eager()) compile_pool().post([deferred] { deferred->run_if_unclaimed(); }, false);
         }
 
         // The code base: shaders read constant tables embedded in their own program through s_getpc_b64. The
@@ -12325,6 +12374,10 @@ bool pipeline_table_extents(const void* pipeline, std::array<std::int32_t, 32>& 
 std::uintptr_t compute_pipeline_id(ID3D12PipelineState* pipeline) {
     const PipelineState* p = PipelineState::from<PipelineState>(pipeline);
     return p && p->compute() ? p->id() : 0;
+}
+
+void prefetch_compute_pipeline(ID3D12PipelineState* pipeline) {
+    if (const PipelineState* p = PipelineState::from<PipelineState>(pipeline)) p->prefetch_compute();
 }
 
 std::uintptr_t graphics_pipeline_id(ID3D12PipelineState* pipeline) {

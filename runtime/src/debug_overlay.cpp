@@ -389,6 +389,18 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
             pass_at = c.pass_at_ns;
             pass_start = c.pass_start_ns;
         }
+        {
+            stats::CompileHolds& ch = stats::compile_holds();
+            std::size_t waiting = 0;
+            {
+                std::lock_guard lock(ch.mutex);
+                waiting = ch.held.size();
+            }
+            ImGui::TextColored(waiting ? ImVec4(1, 0.6f, 0.3f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1),
+                               "batches held for compiles: %zu (Queues)   queued %lld, %lld of them for held batches",
+                               waiting, (long long)stats::compile_queued.load(),
+                               (long long)stats::compile_queued_urgent.load());
+        }
         if (pass_running)
             ImGui::TextColored(ImVec4(1, 0.5f, 0.3f, 1), "a submission is compiling %llu pipelines, %.1f s so far",
                                (unsigned long long)pass_running, ms(now - pass_start) / 1000.0);
@@ -429,6 +441,22 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         for (std::size_t i = 0; i < held.size() && i < 4; ++i)
             ImGui::Text("  %6.2f s  label 0x%llx >= 0x%llx", ms(now - held[i].since_ns) / 1000.0,
                         (unsigned long long)held[i].address, (unsigned long long)held[i].reference);
+        // Batches waiting for their compute pipelines to compile (VulkanQueue::execute holds them instead of compiling
+        // on the title's submission thread); what queues behind them on the same queue waits too
+        stats::CompileHolds& ch = stats::compile_holds();
+        std::vector<stats::CompileHold> compiling;
+        {
+            std::lock_guard lock(ch.mutex);
+            compiling.assign(ch.held.begin(), ch.held.end());
+        }
+        std::sort(compiling.begin(), compiling.end(),
+                  [](const stats::CompileHold& a, const stats::CompileHold& b) { return a.since_ns < b.since_ns; });
+        const double oldest_compile = compiling.empty() ? 0.0 : ms(now - compiling.front().since_ns) / 1000.0;
+        ImGui::TextColored(oldest_compile > 1.0 ? ImVec4(1, 0.6f, 0.3f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1),
+                           "held on pipeline compiles %zu", compiling.size());
+        for (std::size_t i = 0; i < compiling.size() && i < 4; ++i)
+            ImGui::Text("  %6.2f s  %u pipeline(s): %s", ms(now - compiling[i].since_ns) / 1000.0,
+                        compiling[i].pipelines, compiling[i].names);
     }
     if (ImGui::CollapsingHeader("Streaming", ImGuiTreeNodeFlags_DefaultOpen)) {
         stall_text("DirectStorage", stats::dstorage_requests);

@@ -252,6 +252,10 @@ inline Compiles& compiles() {
     static Compiles c;
     return c;
 }
+// The last compile start or finish (now_ns): progress for the freeze watch while a batch waits for compiles
+inline std::atomic<std::int64_t> compile_last_event_ns{0};
+// The compile pool's backlog (d3d12_vulkan_device.cpp CompilePool): tasks waiting, and those for held batches
+inline std::atomic<std::int64_t> compile_queued{0}, compile_queued_urgent{0};
 inline std::uint64_t compile_started(const char* name) {
     Compiles& c = compiles();
     std::lock_guard lock(c.mutex);
@@ -260,12 +264,14 @@ inline std::uint64_t compile_started(const char* name) {
     std::snprintf(e.name, sizeof e.name, "%s", name ? name : "?");
     e.start_ns = now_ns();
     c.running.push_back(e);
+    compile_last_event_ns.store(e.start_ns, std::memory_order_relaxed);
     return e.id;
 }
 // Slow ones (500 ms or more) are kept for the list
 inline void compile_finished(std::uint64_t id) {
     Compiles& c = compiles();
     std::lock_guard lock(c.mutex);
+    compile_last_event_ns.store(now_ns(), std::memory_order_relaxed);
     for (auto it = c.running.begin(); it != c.running.end(); ++it) {
         if (it->id != id) continue;
         CompileEvent e = *it;
@@ -309,6 +315,37 @@ inline void label_hold_begin(std::uint64_t seq, std::uint64_t address, std::uint
     LabelHolds& h = label_holds();
     std::lock_guard lock(h.mutex);
     h.held.push_back({seq, address, reference, now_ns()});
+}
+// Batches held until their compute pipelines are compiled (the overlay's Queues section), by hold sequence number
+struct CompileHold {
+    std::uint64_t seq = 0;
+    std::int64_t since_ns = 0;
+    std::uint32_t pipelines = 0;
+    char names[96] = {};
+};
+struct CompileHolds {
+    std::mutex mutex;
+    std::deque<CompileHold> held;
+};
+inline CompileHolds& compile_holds() {
+    static CompileHolds h;
+    return h;
+}
+inline void compile_hold_begin(std::uint64_t seq, std::uint32_t pipelines, const std::string& names) {
+    CompileHolds& h = compile_holds();
+    std::lock_guard lock(h.mutex);
+    CompileHold c{seq, now_ns(), pipelines, {}};
+    std::snprintf(c.names, sizeof c.names, "%s", names.c_str());
+    h.held.push_back(c);
+}
+inline void compile_hold_end(std::uint64_t seq) {
+    CompileHolds& h = compile_holds();
+    std::lock_guard lock(h.mutex);
+    for (auto it = h.held.begin(); it != h.held.end(); ++it)
+        if (it->seq == seq) {
+            h.held.erase(it);
+            return;
+        }
 }
 inline void label_hold_end(std::uint64_t seq) {
     LabelHolds& h = label_holds();
