@@ -37,6 +37,7 @@
 
 #include <vulkan/vulkan_win32.h>
 #include "../src/title_memory.h"
+#include "../src/bvh_probe.h"
 #ifdef _MSC_VER
 #pragma comment(lib, "advapi32.lib")
 #endif
@@ -208,7 +209,8 @@ void log_once(const char* what, int value) {
 // queues share a VkQueue runs on any GPU; both together give the Intel UHD 770 on Windows and lavapipe (one family,
 // one queue). BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY=N (1 to 16): at most N VkQueues per queue family (unset, or not a
 // number from 1 to 16: 16). BOOTYTRAP_VK_GRAPHICS_FAMILY_ONLY=1: COMPUTE and COPY queues use the graphics family, as on
-// a GPU without async compute or transfer families. The game's device ignores both (QueueTestSettings::ignore).
+// a GPU without async compute or transfer families. The game's device honours them too: RADV_DEBUG=hang reports only
+// GFX-queue hangs, so a compute-queue hang needs both (=1) to be debugged with it.
 
 // The setting's value, or false when it is unset; set but ignored, it says so.
 bool queue_test_setting(const char* name, char* text, size_t size, rt::d3d12::QueueTestSettings settings) {
@@ -1314,6 +1316,10 @@ struct DeviceState {
         std::unordered_set<std::uint64_t> cpu_unreadable;  // referenced pages with nothing readable, retried later
         std::vector<std::pair<std::uint64_t, std::uint64_t>> mirrors_gone;  // ranges to unbind at the next flush
         std::set<std::uint64_t> title_pages;  // pages below arena_bound bound to title memory, not the arena
+        // Placed descriptor heaps whose title memory is on slabs: their arena pages bound to that slab memory itself
+        // (no copies), or back to the arena (null memory) when the heap goes; drained by the next flush
+        std::mutex heap_binds_mutex;
+        std::vector<std::tuple<std::uint64_t, VkDeviceMemory, VkDeviceSize>> heap_binds;
         std::mutex bound_mutex;               // DEBUG: every page bound to title memory, for the residency report
         std::unordered_set<std::uint64_t> bound_pages;
         std::vector<rt::xmem::GpuPageEvent> events;
@@ -1325,6 +1331,7 @@ struct DeviceState {
         std::mutex image_binds_mutex;
         std::vector<ImageBinds> image_binds;
         std::uint64_t pages_bound = 0, pages_unbound = 0, pages_copied = 0, bind_calls = 0, failed = 0;
+        std::uint64_t hazard_binds = 0, hazard_waits = 0;  // slot-31 remaps bound after all earlier GPU work
         std::uint64_t cpu_pages_bound = 0;
     } window;
 
@@ -1550,7 +1557,8 @@ struct DeviceState {
             if (view && p.offset + Window::kPage <= size) std::memcpy(cpu, view + p.offset + (va - page), n);
         };
         if (const auto it = window.direct.find(page); it != window.direct.end()) {
-            cpu_of({reinterpret_cast<void*>(it->second.first), it->second.second});
+            // gpu_section_view has no view of slab memory (it read zeros): the title's own VA, the same memory
+            copy_readable(reinterpret_cast<std::uint8_t*>(cpu), va, n);
             std::memcpy(gpu, cpu, n);  // the same bytes: the slab is what the window binds there
             return "slab page";
         }
@@ -1668,6 +1676,7 @@ struct DeviceState {
     // caller holds the submit mutex. Returns the progress value a submit waits for.
     std::uint64_t flush_window(VkQueue queue) {
         auto& vk = context->vk;
+        bool hazard = false;  // set below: the page changes include a slot-31 remap the console idles the GPU for
         const auto bind = [&](const std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>>& pages) {
             std::vector<std::vector<VkSparseMemoryBind>> per_buffer(window.buffers.size());
             for (const auto& [va, backing] : pages) {
@@ -1689,15 +1698,28 @@ struct DeviceState {
                 if (!per_buffer[k].empty())
                     infos.push_back({window.buffers[k], std::uint32_t(per_buffer[k].size()), per_buffer[k].data()});
             if (infos.empty()) return;
-            const std::uint64_t wait = window.value, signal = window.value + 1;
+            const std::uint64_t signal = window.value + 1;
+            std::vector<VkSemaphore> wait_semaphores;
+            std::vector<std::uint64_t> wait_values;
+            if (window.value) {
+                wait_semaphores.push_back(window.progress);
+                wait_values.push_back(window.value);
+            }
+            // CopyPageMappingsBatchX without NO_HAZARD: every queue's earlier work finishes on the old mapping first
+            if (hazard)
+                for (const auto& [semaphore, value] : context->last_submitted_locked()) {
+                    wait_semaphores.push_back(semaphore);
+                    wait_values.push_back(value);
+                    ++window.hazard_waits;
+                }
             VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-            timeline.waitSemaphoreValueCount = wait ? 1 : 0;
-            timeline.pWaitSemaphoreValues = &wait;
+            timeline.waitSemaphoreValueCount = std::uint32_t(wait_values.size());
+            timeline.pWaitSemaphoreValues = wait_values.data();
             timeline.signalSemaphoreValueCount = 1;
             timeline.pSignalSemaphoreValues = &signal;
             VkBindSparseInfo sparse{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, &timeline};
-            sparse.waitSemaphoreCount = wait ? 1 : 0;
-            sparse.pWaitSemaphores = &window.progress;
+            sparse.waitSemaphoreCount = std::uint32_t(wait_semaphores.size());
+            sparse.pWaitSemaphores = wait_semaphores.data();
             sparse.bufferBindCount = std::uint32_t(infos.size());
             sparse.pBufferBinds = infos.data();
             sparse.signalSemaphoreCount = 1;
@@ -1715,6 +1737,24 @@ struct DeviceState {
                                  pages.size(), int(result));
             }
         };
+        std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> heap_pages;
+        {
+            std::vector<std::tuple<std::uint64_t, VkDeviceMemory, VkDeviceSize>> heap_binds;
+            {
+                std::lock_guard lock(window.heap_binds_mutex);
+                heap_binds.swap(window.heap_binds);
+            }
+            for (const auto& [va, memory, offset] : heap_binds) {
+                if (memory) {
+                    window.title_pages.insert(va);
+                    heap_pages[va] = {memory, offset};
+                } else {
+                    window.title_pages.erase(va);
+                    std::lock_guard lock(arena.mutex);
+                    heap_pages[va] = arena_backing(va);
+                }
+            }
+        }
         if (arena.lazy) {
             std::vector<std::size_t> chunks;
             {
@@ -1730,6 +1770,7 @@ struct DeviceState {
             }
             bind(chunk_pages);
         }
+        bind(heap_pages);
         if (window.arena_pending && !arena.lazy) {
             window.arena_pending = false;
             std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> arena_pages;
@@ -1741,6 +1782,10 @@ struct DeviceState {
         ++window.flushes;
         window.events.clear();
         rt::d3d12_xs::take_gpu_page_events(window.events);
+        for (const auto& e : window.events) hazard = hazard || e.hazard;
+        if (hazard && (++window.hazard_binds & (window.hazard_binds - 1)) == 0)
+            BT_INFO("d3d12", "GPU window: %llu slot-31 remaps bound after all earlier GPU work (%llu queue waits)\n",
+                    (unsigned long long)window.hazard_binds, (unsigned long long)window.hazard_waits);
         std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> pages;  // the last change of each page
         // Where a VA goes when no title page is bound there: the arena's chunk below its end, else nothing.
         const auto fallback = [&](std::uint64_t va) -> std::pair<VkDeviceMemory, VkDeviceSize> {
@@ -3195,10 +3240,184 @@ void save_dump_pages(const std::string& dir, const std::vector<std::uint64_t>& p
     std::fclose(index);
 }
 
-// DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
-// address is read as a descriptor table: its first 0x60 bytes, and each buffer descriptor (V#) in it decoded with the
-// first 64 bytes it points at, as the GPU sees them next to the title's own bytes.
+}  // namespace rt::d3d12
+namespace rt::d3d12_xs {
+std::uint32_t bvh_record_count(std::uint64_t va);
+}
+namespace rt::d3d12 {
 namespace {
+
+// DEBUG (BOOTYTRAP_BVH_SNAPSHOT=1, with the markers): each bvh/LeafRehydration dispatch's leaf geometry indices as
+// the GPU reads them, copied on the GPU just before it, next to the title's bytes at submit. LeafRehydration
+// (bvh/disasm/LeafRehydration.s): root table at s[0:1] (low 40 bits); Source = qword root+0x4c, records = qword
+// root+0x5c (D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, 0x30 each); leaf i of group g has a 24-bit geometry index at
+// Source + dword root+0xc + g * 0x20000 + 3 * (i % 0x800), g = i / 0x800, for i < dword root+0x2c. An index past the
+// record count is what sent sp143's lane to a garbage transform pointer.
+// Each Source LeafRehydration was dispatched on: how often, and the last list and command
+struct SourceSeen {
+    std::uint32_t times = 0;
+    std::uint64_t serial = 0;
+    std::uint32_t command = 0;
+};
+struct BvhSnapshot {
+    std::uint64_t serial = 0;
+    std::uint32_t slot = 0, command = 0;
+    std::uint64_t source = 0, records = 0, bytes = 0;
+    std::uint32_t leaf_offset = 0, leaves = 0, descs = 0;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    const std::uint8_t* gpu = nullptr;
+    std::vector<std::uint8_t> cpu;  // the title's bytes at submit, as diag_view reads them (CPU side)
+    std::vector<std::string> kinds; // diag_view's name of each 64 KiB page at submit
+    bool fspx = false;              // fspx/7899cf05: its per-group 24-byte records, not leaf indices
+    std::uint64_t record_v[2] = {}; // the records' V# and the constant buffer's V# base, for the report
+    std::uint32_t cb0 = 0;          // the constant buffer's first dword: the records' byte offset
+    SourceSeen before;              // LeafRehydration on this Source earlier in the run
+    std::uint32_t header0 = 0;      // the header's first dword (bit 24: still dehydrated) as the GPU sees it at submit
+    std::int64_t ns = 0;            // when it was recorded
+};
+std::mutex g_bvh_snaps_mutex;
+std::vector<BvhSnapshot> g_bvh_snaps;
+std::mutex g_bvh_seen_mutex;
+std::unordered_map<std::uint64_t, SourceSeen> g_bvh_seen;
+
+bool bvh_snapshot_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_BVH_SNAPSHOT");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
+void bvh_snapshot_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs, std::uint32_t slot,
+                         std::uint32_t command) {
+    DeviceState* state = g_arena_state;
+    if (!state || !bvh_snapshot_on()) return;
+    const std::string name = bootytrap::gpu_markers::pipeline_name(pipeline);
+    if (name.rfind("fspx/7899cf05", 0) == 0) {
+        // fspx/7899cf05 (disasm): s4 = a V# table, the constant buffer's V# at s4 + 0x20 and its dword 0 the records'
+        // byte offset; the records' V# at s7 + s6 * 32; workgroup g reads 24 bytes at offset (cb0 & ~3) + g * 24
+        BvhSnapshot s;
+        s.fspx = true;
+        std::uint32_t g[4] = {}, c[4] = {};
+        state->diag_view(std::uint64_t(sgprs[4]) + 0x20, g, c, 16);
+        const std::uint64_t cbuf = g[0] | (std::uint64_t(g[1] & 0xffff) << 32);
+        state->diag_view(std::uint64_t(sgprs[7]) + std::uint64_t(sgprs[6]) * 32, g, c, 16);
+        const std::uint64_t rec = g[0] | (std::uint64_t(g[1] & 0xffff) << 32);
+        state->diag_view(cbuf, g, c, 4);
+        s.cb0 = g[0];
+        s.record_v[0] = rec;
+        s.record_v[1] = cbuf;
+        s.source = rec + (s.cb0 & ~3u);
+        s.bytes = 4096ull * 24;  // the group count is only known on the GPU: room for 4096 groups
+        {
+            std::lock_guard records(bootytrap::gpu_markers::records_mutex);
+            s.serial = slot < bootytrap::gpu_markers::kSlots ? bootytrap::gpu_markers::records[slot].serial : 0;
+        }
+        s.slot = slot;
+        s.command = command;
+        const VkDeviceSize in = s.source % DeviceState::Window::kBuffer;
+        const std::size_t index = std::size_t(s.source / DeviceState::Window::kBuffer);
+        if (!rec || index >= state->window.buffers.size() || in + s.bytes > DeviceState::Window::kBuffer) {
+            BT_WARN("bvh snapshot", "fspx records: V# base 0x%llx cb 0x%llx cb0 0x%x: outside the window\n",
+                    (unsigned long long)rec, (unsigned long long)cbuf, s.cb0);
+            return;
+        }
+        void* mapped = nullptr;
+        if (!bootytrap::gpu_markers::make_host_buffer(s.bytes, s.buffer, s.memory, mapped)) return;
+        s.gpu = static_cast<const std::uint8_t*>(mapped);
+        s.cpu.resize(s.bytes);
+        std::vector<std::uint32_t> gpu_page(DeviceState::Window::kPage / 4);
+        for (std::uint64_t at = 0; at < s.bytes; at += DeviceState::Window::kPage)
+            s.kinds.push_back(state->diag_view(s.source + at, gpu_page.data(),
+                                               reinterpret_cast<std::uint32_t*>(s.cpu.data() + at),
+                                               std::size_t(std::min<std::uint64_t>(DeviceState::Window::kPage, s.bytes - at))));
+        VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bootytrap::gpu_markers::pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                 0, 1, &before, 0, nullptr, 0, nullptr);
+        const VkBufferCopy region{in, 0, s.bytes};
+        bootytrap::gpu_markers::copy_buffer(cb, state->window.buffers[index], s.buffer, 1, &region);
+        VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        after.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        bootytrap::gpu_markers::pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                                 0, 1, &after, 0, nullptr, 0, nullptr);
+        std::lock_guard lock(g_bvh_snaps_mutex);
+        g_bvh_snaps.push_back(std::move(s));
+        return;
+    }
+    if (name != "bvh/LeafRehydration") return;
+    const std::uint64_t root = sgprs[0] | (std::uint64_t(sgprs[1] & 0xff) << 32);
+    std::uint32_t gpu_root[0x20] = {}, cpu_root[0x20] = {};
+    state->diag_view(root, gpu_root, cpu_root, sizeof(gpu_root));
+    BvhSnapshot s;
+    s.ns = bootytrap::stats::now_ns();
+    s.source = gpu_root[0x4c / 4] | (std::uint64_t(gpu_root[0x50 / 4]) << 32);
+    s.records = gpu_root[0x5c / 4] | (std::uint64_t(gpu_root[0x60 / 4]) << 32);
+    s.leaf_offset = gpu_root[0x0c / 4];
+    s.leaves = gpu_root[0x2c / 4];
+    s.descs = rt::d3d12_xs::bvh_record_count(s.records);
+    const std::uint64_t groups = (std::uint64_t(s.leaves) + 0x7ff) / 0x800;
+    s.bytes = std::min<std::uint64_t>(s.leaf_offset + groups * 0x20000, 64ull << 20);
+    s.bytes = (s.bytes + 0xffff) & ~0xffffull;
+    {
+        std::lock_guard records(bootytrap::gpu_markers::records_mutex);
+        s.serial = slot < bootytrap::gpu_markers::kSlots ? bootytrap::gpu_markers::records[slot].serial : 0;
+    }
+    s.slot = slot;
+    s.command = command;
+    if (s.source) {
+        std::lock_guard seen(g_bvh_seen_mutex);
+        SourceSeen& e = g_bvh_seen[s.source];
+        s.before = e;
+        ++e.times;
+        e.serial = s.serial;
+        e.command = command;
+        std::uint32_t g[2] = {}, c[2] = {};
+        state->diag_view(s.source, g, c, 4);
+        s.header0 = g[0];
+    }
+    if (!s.source || !s.leaves || !s.bytes) {
+        BT_WARN("bvh snapshot", "list %llu command %u: root 0x%llx gives no Source (0x%llx) or leaves (%u)\n",
+                (unsigned long long)s.serial, command, (unsigned long long)root, (unsigned long long)s.source,
+                s.leaves);
+        return;
+    }
+    // The bytes as the GPU's buffers hold them at the Source VA (the window buffer that VA falls in)
+    const VkDeviceSize in = s.source % DeviceState::Window::kBuffer;
+    const std::size_t index = std::size_t(s.source / DeviceState::Window::kBuffer);
+    if (index >= state->window.buffers.size() || in + s.bytes > DeviceState::Window::kBuffer) {
+        BT_WARN("bvh snapshot", "Source 0x%llx + 0x%llx is outside the window buffers\n", (unsigned long long)s.source,
+                (unsigned long long)s.bytes);
+        return;
+    }
+    void* mapped = nullptr;
+    if (!bootytrap::gpu_markers::make_host_buffer(s.bytes, s.buffer, s.memory, mapped)) return;
+    s.gpu = static_cast<const std::uint8_t*>(mapped);
+    // The title's bytes now and the kind of each page, read on the CPU at submit
+    s.cpu.resize(s.bytes);
+    std::vector<std::uint32_t> gpu_page(DeviceState::Window::kPage / 4);
+    for (std::uint64_t at = 0; at < s.bytes; at += DeviceState::Window::kPage)
+        s.kinds.push_back(state->diag_view(s.source + at, gpu_page.data(),
+                                           reinterpret_cast<std::uint32_t*>(s.cpu.data() + at),
+                                           std::size_t(std::min<std::uint64_t>(DeviceState::Window::kPage, s.bytes - at))));
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    bootytrap::gpu_markers::pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+                                             &before, 0, nullptr, 0, nullptr);
+    const VkBufferCopy region{in, 0, s.bytes};
+    bootytrap::gpu_markers::copy_buffer(cb, state->window.buffers[index], s.buffer, 1, &region);
+    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};  // the dispatch rewrites Source in place: not before
+    after.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    bootytrap::gpu_markers::pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                             1, &after, 0, nullptr, 0, nullptr);
+    std::lock_guard lock(g_bvh_snaps_mutex);
+    g_bvh_snaps.push_back(std::move(s));
+}
 
 // DEBUG (BOOTYTRAP_TABLE_SNAPSHOT): the tables of the matching dispatches, as the GPU holds them just before each, in
 // a 64 MiB host ring; the hang dump of one of them saves these bytes in place of the tables' state when it runs
@@ -3299,8 +3518,249 @@ std::vector<std::pair<TableSnapshot, std::vector<std::uint8_t>>> table_snapshots
     return out;
 }
 
+// Every buffer copy the replay recorded lately: where from, where to, and what its source pages were at submit
+struct CopyRecord {
+    std::uint64_t serial = 0;
+    std::uint32_t command = 0;
+    std::uint64_t src = 0, dst = 0, size = 0;
+    std::vector<std::string> src_kinds;  // one per 64 KiB source page, up to 16
+};
+std::mutex g_copy_records_mutex;
+std::deque<CopyRecord> g_copy_records;
+
+void copy_snapshot_record(std::uint64_t src, std::uint64_t dst, std::uint64_t size, std::uint32_t slot,
+                          std::uint32_t command) {
+    DeviceState* state = g_arena_state;
+    if (!state || !size) return;
+    CopyRecord r;
+    {
+        std::lock_guard records(bootytrap::gpu_markers::records_mutex);
+        r.serial = slot < bootytrap::gpu_markers::kSlots ? bootytrap::gpu_markers::records[slot].serial : 0;
+    }
+    r.command = command;
+    r.src = src;
+    r.dst = dst;
+    r.size = size;
+    std::uint32_t g[4], c[4];
+    for (std::uint64_t at = src & ~0xffffull; at < src + size && r.src_kinds.size() < 16; at += 0x10000)
+        r.src_kinds.push_back(state->diag_view(std::max(at, src), g, c, 4));
+    std::lock_guard lock(g_copy_records_mutex);
+    g_copy_records.push_back(std::move(r));
+    if (g_copy_records.size() > 65536) g_copy_records.pop_front();
+}
+
+// The latest copy that wrote `va`, before command `command` of list `serial`
+bool copy_into(std::uint64_t va, std::uint64_t serial, std::uint32_t command, CopyRecord& out) {
+    std::lock_guard lock(g_copy_records_mutex);
+    for (auto it = g_copy_records.rbegin(); it != g_copy_records.rend(); ++it) {
+        if (it->serial == serial && it->command >= command) continue;
+        if (it->dst <= va && va < it->dst + it->size) {
+            out = *it;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::uint32_t leaf_index(const std::uint8_t* bytes, std::uint64_t size, std::uint64_t at) {
+    if (at + 3 > size) return ~0u;
+    return bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16);
+}
+
+void fspx_records_report(const BvhSnapshot& s, const char* when) {
+    std::uint32_t groups[3] = {};
+    bool known = false;
+    {
+        std::lock_guard records(bootytrap::gpu_markers::records_mutex);
+        known = bootytrap::gpu_markers::captured_args(s.serial, s.command, groups);
+    }
+    const std::uint64_t n = std::min<std::uint64_t>(known ? groups[0] : 4096, s.bytes / 24);
+    const auto* g = reinterpret_cast<const std::uint32_t*>(s.gpu);
+    const auto* c = reinterpret_cast<const std::uint32_t*>(s.cpu.data());
+    std::uint32_t lo[6], hi[6];
+    for (int k = 0; k < 6; ++k) lo[k] = ~0u, hi[k] = 0;
+    std::uint64_t differ = 0;
+    for (std::uint64_t i = 0; i < n; ++i)
+        for (int k = 0; k < 6; ++k) {
+            lo[k] = std::min(lo[k], g[i * 6 + k]);
+            hi[k] = std::max(hi[k], g[i * 6 + k]);
+            differ += g[i * 6 + k] != c[i * 6 + k];
+        }
+    static std::atomic<unsigned> told{0};
+    if (told.fetch_add(1) >= 24) return;
+    BT_WARN("bvh snapshot", "%s: list %llu command %u fspx/7899cf05: %llu groups%s; records V# 0x%llx + cb0 0x%x (cb at "
+            "0x%llx) = 0x%llx, page at submit: %s; %llu dwords differ from the CPU view at submit\n", when,
+            (unsigned long long)s.serial, s.command, (unsigned long long)n, known ? "" : " (group count unknown)",
+            (unsigned long long)s.record_v[0], s.cb0, (unsigned long long)s.record_v[1], (unsigned long long)s.source,
+            s.kinds.empty() ? "?" : s.kinds.front().c_str(), (unsigned long long)differ);
+    BT_WARN("bvh snapshot", "  dword ranges: [0] %08x..%08x [1] %08x..%08x [2] %08x..%08x [3] %08x..%08x [4] %08x..%08x "
+            "[5] %08x..%08x\n", lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], lo[3], hi[3], lo[4], hi[4], lo[5], hi[5]);
+    for (std::uint64_t i = 0; i < n && i < 6; ++i)
+        BT_WARN("bvh snapshot", "  group %llu: %08x %08x %08x %08x %08x %08x\n", (unsigned long long)i, g[i * 6],
+                g[i * 6 + 1], g[i * 6 + 2], g[i * 6 + 3], g[i * 6 + 4], g[i * 6 + 5]);
+}
+
+void bvh_snapshot_report(const BvhSnapshot& s, const char* when) {
+    if (s.fspx) {
+        fspx_records_report(s, when);
+        return;
+    }
+    std::uint64_t bad_gpu = 0, bad_cpu = 0, differ = 0;
+    std::uint32_t first_bad = ~0u, first_gpu = 0, first_cpu = 0;
+    std::map<std::uint64_t, std::uint64_t> differ_pages;  // page offset -> leaves whose index differs
+    for (std::uint32_t i = 0; i < s.leaves; ++i) {
+        const std::uint64_t at = s.leaf_offset + std::uint64_t(i / 0x800) * 0x20000 + 3ull * (i % 0x800);
+        const std::uint32_t g = leaf_index(s.gpu, s.bytes, at), c = leaf_index(s.cpu.data(), s.bytes, at);
+        const bool gb = s.descs ? g >= s.descs : g == ~0u, cb = s.descs ? c >= s.descs : c == ~0u;
+        bad_gpu += gb;
+        bad_cpu += cb;
+        if (g != c) {
+            ++differ;
+            ++differ_pages[at & ~0xffffull];
+        }
+        if (gb && first_bad == ~0u) {
+            first_bad = i;
+            first_gpu = g;
+            first_cpu = c;
+        }
+    }
+    if (s.before.times)
+        BT_WARN("bvh snapshot", "%s: list %llu command %u: Source 0x%llx REHYDRATED AGAIN: %u time(s) before, last in "
+                "list %llu command %u; header word 0 at submit 0x%08x (bit 24 %s); %llu of %u indices out of range\n",
+                when, (unsigned long long)s.serial, s.command, (unsigned long long)s.source, s.before.times,
+                (unsigned long long)s.before.serial, s.before.command, s.header0,
+                (s.header0 >> 24 & 1) ? "set: dehydrated" : "clear: already rehydrated", (unsigned long long)bad_gpu,
+                s.leaves);
+    if (!bad_gpu && !bad_cpu && !differ) {
+        static std::atomic<unsigned> fine{0};
+        if (fine.fetch_add(1) < 8)
+            BT_INFO("bvh snapshot", "%s: list %llu command %u: Source 0x%llx, %u leaves, %u records: all indices valid, "
+                    "GPU = title\n", when, (unsigned long long)s.serial, s.command, (unsigned long long)s.source,
+                    s.leaves, s.descs);
+        return;
+    }
+    if (bad_gpu && !s.before.times)
+        BT_WARN("bvh snapshot", "%s: list %llu command %u: first LeafRehydration of Source 0x%llx in this run; header "
+                "word 0 at submit 0x%08x (bit 24 %s)\n", when, (unsigned long long)s.serial, s.command,
+                (unsigned long long)s.source, s.header0, (s.header0 >> 24 & 1) ? "set" : "clear");
+    BT_WARN("bvh snapshot", "%s: list %llu command %u: Source 0x%llx (+0x%llx bytes), %u leaves, %u records "
+            "(records 0x%llx): %llu indices out of range as the GPU reads them, %llu in the title's bytes at submit, "
+            "%llu differ; first bad leaf %u: GPU %u, title %u\n", when, (unsigned long long)s.serial, s.command,
+            (unsigned long long)s.source, (unsigned long long)s.bytes, s.leaves, s.descs,
+            (unsigned long long)s.records, (unsigned long long)bad_gpu, (unsigned long long)bad_cpu,
+            (unsigned long long)differ, first_bad, first_gpu, first_cpu);
+    if (first_bad != ~0u) {
+        const std::uint64_t at = s.leaf_offset + std::uint64_t(first_bad / 0x800) * 0x20000 + 3ull * (first_bad % 0x800);
+        CopyRecord c;
+        if (!copy_into(s.source + at, s.serial, s.command, c)) {
+            BT_WARN("bvh snapshot", "  no recorded copy wrote the first bad leaf's index (VA 0x%llx)\n",
+                    (unsigned long long)(s.source + at));
+        } else {
+            // The same leaves in the copy's source, as the title's bytes are now (CPU)
+            const std::uint64_t delta = c.src - c.dst;
+            std::uint64_t src_bad = 0, checked = 0;
+            std::uint32_t first_src = ~0u;
+            for (std::uint32_t i = 0; i < s.leaves; ++i) {
+                const std::uint64_t dva = s.source + s.leaf_offset + std::uint64_t(i / 0x800) * 0x20000 + 3ull * (i % 0x800);
+                if (dva < c.dst || dva + 3 > c.dst + c.size) continue;
+                std::uint32_t g4[2] = {}, c4[2] = {};
+                g_arena_state->diag_view(dva + delta, g4, c4, 4);
+                const std::uint32_t v = c4[0] & 0xffffff;
+                ++checked;
+                if (s.descs && v >= s.descs) {
+                    ++src_bad;
+                    if (first_src == ~0u) first_src = v;
+                }
+            }
+            BT_WARN("bvh snapshot", "  written by list %llu command %u: copy 0x%llx -> 0x%llx (+0x%llx); in its source "
+                    "(title bytes now, CPU side): %llu of %llu leaf indices out of range (first %u); source pages at submit: %s%s\n",
+                    (unsigned long long)c.serial, c.command, (unsigned long long)c.src, (unsigned long long)c.dst,
+                    (unsigned long long)c.size, (unsigned long long)src_bad, (unsigned long long)checked, first_src,
+                    c.src_kinds.empty() ? "?" : c.src_kinds.front().c_str(), c.src_kinds.size() > 1 ? " ..." : "");
+            std::string kinds;
+            for (const auto& k : c.src_kinds) kinds += "[" + k + "] ";
+            BT_WARN("bvh snapshot", "    source page kinds: %s\n", kinds.c_str());
+        }
+    }
+    if (bad_gpu) {
+        // What wrote the Source range before it ran: DirectStorage and bvh/ passes' root UAVs (bvh_probe), and the
+        // other VAs the window binds its first page's memory at
+        for (const auto& w : bootytrap::bvh_probe::overlapping(s.source, s.source + s.bytes, 12))
+            BT_WARN("bvh snapshot", "  wrote 0x%llx..0x%llx %+.1f ms from the record: %s%s\n", (unsigned long long)w.lo,
+                    (unsigned long long)w.hi, double(w.ns - s.ns) / 1e6, w.what.c_str(),
+                    w.list ? (" (list " + std::to_string(w.list) + ", root UAV " + std::to_string(w.param) + ")").c_str()
+                           : "");
+        std::uint32_t gpu_word = 0;
+        std::memcpy(&gpu_word, s.gpu, 4);
+        BT_WARN("bvh snapshot", "  header word 0 as the GPU read it 0x%08x; %s\n", gpu_word,
+                rt::d3d12_xs::bvh_probe_describe(s.source).c_str());
+        // Physical-page writes (DirectStorage) into the Source's own pages, wherever they were mapped then
+        for (std::uint64_t at = 0; at < s.bytes; at += DeviceState::Window::kPage) {
+            void* section = nullptr;
+            std::uint64_t offset = 0;
+            if (!rt::d3d12_xs::bvh_probe_backing(s.source + at, section, offset)) continue;
+            const std::uint64_t lo = offset + (at ? 0 : (s.source & 0xFFFF));
+            for (const auto& w : bootytrap::bvh_probe::overlapping_physical(section, lo, offset + 0x10000, 6))
+                BT_WARN("bvh snapshot", "  Source+0x%llx's page (section %p + 0x%llx): %s wrote +0x%llx..+0x%llx of it "
+                        "%+.1f ms from the record\n", (unsigned long long)at, section, (unsigned long long)offset,
+                        w.what.c_str(), (unsigned long long)(w.lo - offset), (unsigned long long)(w.hi - offset),
+                        double(w.ns - s.ns) / 1e6);
+        }
+        DeviceState* state = g_arena_state;
+        const std::uint64_t page = s.source & ~(DeviceState::Window::kPage - 1);
+        if (const auto d = state->window.direct.find(page); d != state->window.direct.end()) {
+            std::string aliases;
+            unsigned count = 0;
+            for (const auto& [va, at] : state->window.direct) {
+                if (at != d->second || va == page || count++ >= 8) continue;
+                char t[24];
+                std::snprintf(t, sizeof(t), " 0x%llx", (unsigned long long)va);
+                aliases += t;
+            }
+            BT_WARN("bvh snapshot", "  first page's slab memory (offset 0x%llx) is also bound at %u other VAs:%s\n",
+                    (unsigned long long)d->second.second, count, aliases.empty() ? " none" : aliases.c_str());
+        }
+    }
+    unsigned shown = 0;
+    for (const auto& [page, n] : differ_pages) {
+        if (shown++ >= 16) break;
+        const std::size_t k = std::size_t(page / DeviceState::Window::kPage);
+        BT_WARN("bvh snapshot", "  page Source+0x%llx (VA 0x%llx): %llu leaf indices differ; page at submit: %s\n",
+                (unsigned long long)page, (unsigned long long)(s.source + page), (unsigned long long)n,
+                k < s.kinds.size() ? s.kinds[k].c_str() : "?");
+    }
+}
+
+void bvh_snapshot_check(bool stalled) {
+    std::vector<BvhSnapshot> ready;
+    {
+        std::lock_guard lock(g_bvh_snaps_mutex);
+        if (g_bvh_snaps.empty()) return;
+        std::lock_guard records(bootytrap::gpu_markers::records_mutex);
+        for (auto it = g_bvh_snaps.begin(); it != g_bvh_snaps.end();) {
+            const auto& slot = bootytrap::gpu_markers::slots[it->slot];
+            const bool moved_on = bootytrap::gpu_markers::records[it->slot].serial != it->serial;
+            const bool started = slot.started == std::uint32_t(it->serial);
+            // past the dispatch, or (at a stall) at it: the copy before it has run
+            if (moved_on || (started && (slot.done > it->command || (stalled && slot.done == it->command)))) {
+                ready.push_back(std::move(*it));
+                it = g_bvh_snaps.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& s : ready) {
+        bvh_snapshot_report(s, stalled ? "at the stall" : "after the dispatch");
+        bootytrap::gpu_markers::free_host_buffer(s.buffer, s.memory);
+    }
+}
+
 }  // namespace
 
+// DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
+// address is read as a descriptor table: its first 0x60 bytes, and each buffer descriptor (V#) in it decoded with the
+// first 64 bytes it points at, as the GPU sees them next to the title's own bytes.
 void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) {
     DeviceState* state = g_arena_state;
     if (!state || !state->context) return;
@@ -3882,21 +4342,20 @@ void set_written_query(WrittenQuery query) { g_written_query.store(query, std::m
 
 namespace {
 
+bool read_placed_title(std::uint64_t va, std::uint8_t* out, std::size_t bytes);
+
 // The buffer ranges the first `count` buffer descriptors (V#) of a table name, merged into `ranges` (base -> largest
 // size, capped at 4 MiB as a root view is)
 void collect_table_buffers(std::uint64_t table, unsigned count, std::unordered_map<std::uint64_t, std::uint64_t>& ranges) {
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || !table) return;
-    // One read of the whole table: the arena is BAR-mapped device memory, where every small read is a round trip
+    // Read where the title wrote the table, never from the arena: the arena is BAR-mapped device memory, which the CPU
+    // reads uncached (sp213: this read was a third of the submit thread in the world). A table in a placed descriptor
+    // heap is in the heap's title memory; any other is the title's memory at its VA, which the arena only mirrors
     std::vector<std::uint8_t> copy(std::size_t(count) * descriptor_size);
-    // A table in slab memory is read where the title wrote it, wherever it is: the arena's copy is no longer kept
-    if (rt::d3d12_xs::title_slab_backed(table, copy.size())) {
-        copy_readable(copy.data(), table, copy.size());
-    } else {
-        if (table + count * descriptor_size > state->arena.size) return;
-        if (!state->arena_backed(table, count * descriptor_size)) return;
-        std::memcpy(copy.data(), state->arena.mapped + table, copy.size());
-    }
+    static auto& scanned = bootytrap::stats::named("table_buffers.scanned_bytes");
+    scanned.fetch_add(std::int64_t(copy.size()), std::memory_order_relaxed);
+    if (!read_placed_title(table, copy.data(), copy.size())) copy_readable(copy.data(), table, copy.size());
     for (unsigned i = 0; i < count; ++i) {
         std::uint32_t d[4];
         std::memcpy(d, copy.data() + std::size_t(i) * descriptor_size, sizeof(d));
@@ -4241,6 +4700,11 @@ struct PlacedHeap {
     const std::uint8_t* cpu;
     std::uint8_t* arena;
     std::size_t bytes;
+    // What the arena holds, in RAM: the arena is BAR-mapped, so a sync compares here and writes only what changed
+    std::shared_ptr<std::uint8_t[]> shadow;
+    // The heap's arena pages are bound to its title memory's slab pages: the GPU reads what the title wrote, nothing
+    // is copied, and the shadow (kept by mirror_placed) is only read for the V#s a submit's tables name
+    bool direct = false;
 };
 std::atomic<DescriptorHeapPlacement> g_heap_placement{nullptr};
 std::mutex g_placed_heaps_mutex;
@@ -4249,13 +4713,61 @@ std::vector<PlacedHeap> g_placed_heaps;
 // Heap-indexing shaders read any slot of the heap, not only the bound tables sync_table_descriptors copies per submit,
 // so a descriptor the layer writes into a placed heap reaches the arena at once. The title's own descriptor writes
 // (bindless slots via device slots 17/18/24, game_scarlett_master 0x14555eb70, 0x140164ee0) all come through here.
+// DEBUG (BOOTYTRAP_WATCH_DESCRIPTOR=<console VA of a descriptor slot>): every write the layer makes there, with the
+// bytes and the game code that asked for it
+void watch_descriptor_write(std::uint64_t va, const std::uint8_t* bytes, std::size_t size) {
+    static const std::uint64_t watched = [] {
+        const char* v = std::getenv("BOOTYTRAP_WATCH_DESCRIPTOR");
+        return v && *v ? std::strtoull(v, nullptr, 0) : 0ull;
+    }();
+    if (!watched || watched < va || watched >= va + size) return;
+    static std::atomic<unsigned> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) >= 64) return;
+    std::uint32_t d[8] = {};
+    std::memcpy(d, bytes + (watched - va), std::min<std::size_t>(32, va + size - watched));
+    void* frames[24] = {};
+    const USHORT n = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
+    std::string chain;
+    const auto game = reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr));
+    for (USHORT f = 0; f < n; ++f) {
+        const auto a = reinterpret_cast<std::uintptr_t>(frames[f]);
+        char text[32];
+        std::snprintf(text, sizeof(text), " %llx", (unsigned long long)a);
+        if (a >= 0x140000000 && a < 0x150000000) chain += text;  // the game's own code
+    }
+    (void)game;
+    BT_WARN("descriptor watch", "0x%llx written (%zu bytes from 0x%llx): %08x %08x %08x %08x %08x %08x %08x %08x; as a "
+            "V#: base 0x%llx stride %u records %u; game frames:%s\n", (unsigned long long)watched, size,
+            (unsigned long long)va, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+            (unsigned long long)(d[0] | (std::uint64_t(d[1] & 0xffff) << 32)), (d[1] >> 16) & 0x3fff, d[2],
+            chain.c_str());
+}
+
+// The title-side bytes at arena VA `va` when a placed descriptor heap covers [va, va + bytes)
+bool read_placed_title(std::uint64_t va, std::uint8_t* out, std::size_t bytes) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->arena.mapped) return false;
+    std::lock_guard lock(g_placed_heaps_mutex);
+    for (const PlacedHeap& h : g_placed_heaps) {
+        const std::uint64_t start = std::uint64_t(h.arena - state->arena.mapped);
+        if (va < start || va + bytes > start + h.bytes) continue;
+        std::memcpy(out, (h.direct ? h.shadow.get() : h.cpu) + (va - start), bytes);
+        return true;
+    }
+    return false;
+}
+
 void mirror_placed(std::uintptr_t cpu, std::size_t bytes) {
     if (!cpu || !bytes) return;
     const auto* p = reinterpret_cast<const std::uint8_t*>(cpu);
     std::lock_guard lock(g_placed_heaps_mutex);
     for (const PlacedHeap& h : g_placed_heaps) {
         if (p < h.cpu || p >= h.cpu + h.bytes) continue;
-        std::memcpy(h.arena + (p - h.cpu), p, std::min(bytes, std::size_t(h.cpu + h.bytes - p)));
+        const std::size_t n = std::min(bytes, std::size_t(h.cpu + h.bytes - p));
+        if (!h.direct) std::memcpy(h.arena + (p - h.cpu), p, n);
+        std::memcpy(h.shadow.get() + (p - h.cpu), p, n);
+        if (g_arena_state && g_arena_state->arena.mapped)
+            watch_descriptor_write(std::uint64_t(h.arena - g_arena_state->arena.mapped) + std::uint64_t(p - h.cpu), p, n);
         return;
     }
 }
@@ -4265,6 +4777,26 @@ struct PlacedWrite {
     std::size_t bytes;
     ~PlacedWrite() { mirror_placed(cpu, bytes); }
 };
+
+// Binds a placed heap's arena pages to the slab pages of its title memory, when both are whole 64 KiB pages and every
+// one is on a slab: the GPU then reads the descriptors the title writes, with nothing copied per submit (sp213-sp215:
+// the copies and compares read slab memory, which the CPU maps uncached, and took 70% of the submit thread)
+bool place_direct(DeviceState& device, VkDeviceSize arena_va, const std::uint8_t* title, std::size_t bytes) {
+    constexpr VkDeviceSize kPage = DeviceState::Window::kPage;
+    const auto title_va = reinterpret_cast<std::uint64_t>(title);
+    const char* off = std::getenv("BOOTYTRAP_HEAP_DIRECT");
+    if ((off && *off == '0') || device.window.buffers.empty() || arena_va % kPage || title_va % kPage || bytes % kPage)
+        return false;
+    std::vector<std::tuple<std::uint64_t, VkDeviceMemory, VkDeviceSize>> binds;
+    for (std::size_t at = 0; at < bytes; at += kPage) {
+        std::uint64_t memory = 0, offset = 0;
+        if (!rt::d3d12_xs::title_slab_page(title_va + at, memory, offset)) return false;
+        binds.emplace_back(arena_va + at, reinterpret_cast<VkDeviceMemory>(memory), VkDeviceSize(offset));
+    }
+    std::lock_guard lock(device.window.heap_binds_mutex);
+    device.window.heap_binds.insert(device.window.heap_binds.end(), binds.begin(), binds.end());
+    return true;
+}
 
 class DescriptorHeap final
     : public Child<DescriptorHeap, ID3D12DescriptorHeapStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable,
@@ -4281,7 +4813,9 @@ public:
     DescriptorHeap(DeviceState& device, const D3D12_DESCRIPTOR_HEAP_DESC& desc) : device_(device), desc_(desc) {
         const VkDeviceSize bytes = VkDeviceSize(desc.NumDescriptors) * kDescriptorSize;
         if ((desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && device.arena.mapped) {
-            if (!device.arena_allocate(bytes, 256, arena_offset_, DeviceState::arena_descriptor_heap)) {
+            // 64 KiB for a heap that may be bound page by page to its title memory's slab pages (place_direct)
+            const VkDeviceSize alignment = bytes >= DeviceState::Window::kPage ? DeviceState::Window::kPage : 256;
+            if (!device.arena_allocate(bytes, alignment, arena_offset_, DeviceState::arena_descriptor_heap)) {
                 log_once("GPU address arena full (raise BOOTYTRAP_ARENA_MB); shader-visible heap size in KiB:",
                          int(std::min<VkDeviceSize>(bytes / 1024, INT_MAX)));
                 return;
@@ -4294,7 +4828,19 @@ public:
                     placed_ = true;
                     cpu_ = title;
                     std::lock_guard lock(g_placed_heaps_mutex);
-                    g_placed_heaps.push_back({title, device.arena.mapped + arena_offset_, std::size_t(bytes)});
+                    g_placed_heaps.push_back({title, device.arena.mapped + arena_offset_, std::size_t(bytes),
+                                              std::shared_ptr<std::uint8_t[]>(new std::uint8_t[std::size_t(bytes)]())});
+                    const bool direct = place_direct(device, arena_offset_, title, std::size_t(bytes));
+                    if (direct) g_placed_heaps.back().direct = true;
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    VirtualQuery(title, &mbi, sizeof(mbi));
+                    BT_INFO("d3d12", "placed descriptor heap %p + %llu bytes: %s, host protect 0x%lx type 0x%lx\n",
+                            static_cast<void*>(title), (unsigned long long)bytes,
+                            direct ? "on title slabs, bound at its GPU address (no copies)"
+                            : rt::d3d12_xs::title_slab_backed(reinterpret_cast<std::uint64_t>(title), std::size_t(bytes))
+                                ? "on a title slab, copied (not page-aligned)"
+                                : "not on a slab, copied",
+                            (unsigned long)mbi.Protect, (unsigned long)mbi.Type);
                 }
             }
         } else {
@@ -4306,6 +4852,12 @@ public:
     ~DescriptorHeap() override {
         if (placed_) {
             std::lock_guard lock(g_placed_heaps_mutex);
+            for (const PlacedHeap& h : g_placed_heaps)
+                if (h.cpu == cpu_ && h.direct) {
+                    std::lock_guard binds(device_.window.heap_binds_mutex);
+                    for (std::size_t at = 0; at < h.bytes; at += DeviceState::Window::kPage)
+                        device_.window.heap_binds.emplace_back(arena_offset_ + at, VK_NULL_HANDLE, 0);
+                }
             std::erase_if(g_placed_heaps, [this](const PlacedHeap& h) { return h.cpu == cpu_; });
         }
         if (in_arena_) device_.arena_release(arena_offset_, VkDeviceSize(desc_.NumDescriptors) * kDescriptorSize,
@@ -6479,6 +7031,280 @@ void warm_fspx_pipelines(DeviceState& device) {
         Sleep(15000);
         ExitProcess(0);
     }
+}
+
+// DEBUG (BOOTYTRAP_PROBE_DISPATCH=<fspx name prefix>[@x,y,z], default 79,1,1): after the warm-up, one FSPX compute
+// pipeline is created as create_compute makes it and dispatched once on the device's queue, its tables (user SGPRs
+// s4, s5) and heap all in one zeroed buffer, then the process ends. Whether the waves of a pipeline launch at all,
+// without the game (sp207-sp211: fspx/2ef0991b's ExecuteIndirect never drained, SPI busy, no wave active)
+void probe_fspx_dispatch(DeviceState& device) {
+    const char* spec = std::getenv("BOOTYTRAP_PROBE_DISPATCH");
+    if (!spec || !*spec) return;
+    std::string prefix = spec;
+    std::uint32_t groups[3] = {79, 1, 1};
+    if (const auto at = prefix.find('@'); at != std::string::npos) {
+        std::sscanf(prefix.c_str() + at + 1, "%u,%u,%u", &groups[0], &groups[1], &groups[2]);
+        prefix.resize(at);
+    }
+    if (prefix.rfind("fspx/", 0) != 0) prefix = "fspx/" + prefix;
+    const auto finish = [](int code) {
+        std::fflush(stdout);
+        std::fflush(stderr);
+        ExitProcess(code);
+    };
+    const bootytrap::ShaderLibrary* library = device.library();
+    const bootytrap::ShaderEntry* entry = nullptr;
+    if (library)
+        for (const bootytrap::ShaderEntry* e : library->fspx_programs())
+            if (e->stage == "cs" && e->name.rfind(prefix, 0) == 0) entry = e;
+    if (!entry) {
+        BT_WARN("probe", "no FSPX compute program %s\n", prefix.c_str());
+        finish(1);
+    }
+    auto& vk = device.context->vk;
+    const VkDevice dev = device.info.device;
+    const auto words = library->spirv_shared(*entry);
+    VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    module_info.codeSize = words->size() * 4;
+    module_info.pCode = words->data();
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (words->empty() || vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) {
+        BT_WARN("probe", "%s: no shader module\n", entry->name.c_str());
+        finish(1);
+    }
+    const std::uint32_t push_bytes = entry->thread_limit ? bootytrap::kThreadLimitUserDataBytes : bootytrap::kUserDataBytes;
+    const bool uses_set = entry->binding_count && device.bindless;
+    const VkPipelineLayout layout = shared_pipeline_layout(dev, vk.vkCreatePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                                           uses_set ? device.bindless->layout() : VK_NULL_HANDLE,
+                                                           push_bytes);
+    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    info.stage.module = module;
+    info.stage.pName = "main";
+    info.layout = layout;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size{};
+    bootytrap::apply_subgroup_request(bootytrap::decide_subgroup_size(*entry, device.info.subgroup), size, info.stage);
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    {
+        const DeviceState::PipelineCacheRef cache = device.lease_pipeline_cache();
+        if (!layout || vk.vkCreateComputePipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
+            BT_WARN("probe", "%s: no pipeline\n", entry->name.c_str());
+            finish(1);
+        }
+    }
+    vk.vkDestroyShaderModule(dev, module, nullptr);
+
+    // One zeroed host-visible buffer is the heap: the tables at console VAs 0x10000 and 0x20000 and whatever they name
+    constexpr VkDeviceSize kBytes = 64ull << 20;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = kBytes;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (vk.vkCreateBuffer(dev, &bi, nullptr, &buffer) != VK_SUCCESS) finish(1);
+    VkMemoryRequirements req{};
+    vk.vkGetBufferMemoryRequirements(dev, buffer, &req);
+    VkPhysicalDeviceMemoryProperties props{};
+    if (const auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+            device.info.get_instance_proc(device.info.instance, "vkGetPhysicalDeviceMemoryProperties")))
+        get_props(device.info.physical, &props);
+    constexpr VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    std::uint32_t type = UINT32_MAX;
+    for (std::uint32_t t = 0; t < props.memoryTypeCount && type == UINT32_MAX; ++t)
+        if ((req.memoryTypeBits >> t & 1) && (props.memoryTypes[t].propertyFlags & want) == want) type = t;
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    if (type == UINT32_MAX || vk.vkAllocateMemory(dev, &ai, nullptr, &memory) != VK_SUCCESS ||
+        vk.vkBindBufferMemory(dev, buffer, memory, 0) != VK_SUCCESS ||
+        vk.vkMapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+        BT_WARN("probe", "no host-visible buffer\n");
+        finish(1);
+    }
+    std::memset(mapped, 0, std::size_t(kBytes));
+    VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    bda.buffer = buffer;
+    bootytrap::ShaderUserData data{};
+    data.s[4] = 0x10000;
+    data.s[5] = 0x20000;
+    data.heap_base = vk.vkGetBufferDeviceAddress(dev, &bda);
+
+    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pi.queueFamilyIndex = device.info.queue_family;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandBufferCount = 1;
+    if (vk.vkCreateCommandPool(dev, &pi, nullptr, &pool) != VK_SUCCESS) finish(1);
+    cai.commandPool = pool;
+    if (vk.vkAllocateCommandBuffers(dev, &cai, &cb) != VK_SUCCESS) finish(1);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    vk.vkBeginCommandBuffer(cb, &begin);
+    if (uses_set) {
+        std::lock_guard lock(device.descriptor_mutex);
+        if (!device.bindless->fallbacks_ready()) device.bindless->record_fallback_init(cb);
+        device.bindless->flush(cb, 0);
+        const VkDescriptorSet set = device.bindless->set();
+        vk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+    }
+    vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vk.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, &data);
+    vk.vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
+    vk.vkEndCommandBuffer(cb);
+
+    VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};
+    VkSemaphore done = VK_NULL_HANDLE;
+    vk.vkCreateSemaphore(dev, &sci, nullptr, &done);
+    const std::uint64_t one = 1;
+    VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    ts.signalSemaphoreValueCount = 1;
+    ts.pSignalSemaphoreValues = &one;
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cb;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &done;
+    BT_INFO("probe", "%s: dispatching %ux%ux%u groups (heap 0x%llx, %s)\n", entry->name.c_str(), groups[0], groups[1],
+            groups[2], (unsigned long long)data.heap_base, uses_set ? "bindless set bound" : "no set");
+    const ULONGLONG start = GetTickCount64();
+    VkResult r = vk.vkQueueSubmit(device.info.queue, 1, &submit, VK_NULL_HANDLE);
+    if (r == VK_SUCCESS) {
+        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wait.semaphoreCount = 1;
+        wait.pSemaphores = &done;
+        wait.pValues = &one;
+        r = vk.vkWaitSemaphores(dev, &wait, 10ull * 1000 * 1000 * 1000);
+    }
+    const ULONGLONG took = GetTickCount64() - start;
+    if (r == VK_SUCCESS)
+        BT_INFO("probe", "%s: finished in %llu ms\n", entry->name.c_str(), (unsigned long long)took);
+    else
+        BT_WARN("probe", "%s: not finished after %llu ms (%d)\n", entry->name.c_str(), (unsigned long long)took, int(r));
+    finish(r == VK_SUCCESS ? 0 : 2);
+}
+
+// DEBUG (BOOTYTRAP_PROBE_SPIN=<SPIR-V file>): a compute shader whose lanes poll a flag (push constants: its device
+// address) is dispatched 79x1x1; at 1.5 s the log names it as a stalled list, which makes run-game.sh dump the waves
+// with umr; at 5 s the flag is set and the dispatch must finish. Checks that umr lists running waves on this device
+void probe_spin_dispatch(DeviceState& device) {
+    const char* path = std::getenv("BOOTYTRAP_PROBE_SPIN");
+    if (!path || !*path) return;
+    const auto finish = [](int code) {
+        std::fflush(stdout);
+        std::fflush(stderr);
+        ExitProcess(code);
+    };
+    std::ifstream f(path, std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (bytes.size() < 20 || bytes.size() % 4) {
+        BT_WARN("probe", "spin: cannot read %s\n", path);
+        finish(1);
+    }
+    auto& vk = device.context->vk;
+    const VkDevice dev = device.info.device;
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = bytes.size();
+    mi.pCode = reinterpret_cast<const std::uint32_t*>(bytes.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vk.vkCreateShaderModule(dev, &mi, nullptr, &module) != VK_SUCCESS) finish(1);
+    const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &range;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (vk.vkCreatePipelineLayout(dev, &li, nullptr, &layout) != VK_SUCCESS) finish(1);
+    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    info.stage.module = module;
+    info.stage.pName = "main";
+    info.layout = layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (vk.vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) != VK_SUCCESS) finish(1);
+
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = 4096;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (vk.vkCreateBuffer(dev, &bi, nullptr, &buffer) != VK_SUCCESS) finish(1);
+    VkMemoryRequirements req{};
+    vk.vkGetBufferMemoryRequirements(dev, buffer, &req);
+    VkPhysicalDeviceMemoryProperties props{};
+    if (const auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+            device.info.get_instance_proc(device.info.instance, "vkGetPhysicalDeviceMemoryProperties")))
+        get_props(device.info.physical, &props);
+    constexpr VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    std::uint32_t type = UINT32_MAX;
+    for (std::uint32_t t = 0; t < props.memoryTypeCount && type == UINT32_MAX; ++t)
+        if ((req.memoryTypeBits >> t & 1) && (props.memoryTypes[t].propertyFlags & want) == want) type = t;
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    if (type == UINT32_MAX || vk.vkAllocateMemory(dev, &ai, nullptr, &memory) != VK_SUCCESS ||
+        vk.vkBindBufferMemory(dev, buffer, memory, 0) != VK_SUCCESS ||
+        vk.vkMapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+        finish(1);
+    auto* flag = static_cast<volatile std::uint32_t*>(mapped);
+    flag[0] = 0;
+    VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    bda.buffer = buffer;
+    const std::uint64_t address = vk.vkGetBufferDeviceAddress(dev, &bda);
+
+    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pi.queueFamilyIndex = device.info.queue_family;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    if (vk.vkCreateCommandPool(dev, &pi, nullptr, &pool) != VK_SUCCESS) finish(1);
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = pool;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (vk.vkAllocateCommandBuffers(dev, &cai, &cb) != VK_SUCCESS) finish(1);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    vk.vkBeginCommandBuffer(cb, &begin);
+    vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vk.vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &address);
+    vk.vkCmdDispatch(cb, 79, 1, 1);
+    vk.vkEndCommandBuffer(cb);
+    VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};
+    VkSemaphore done = VK_NULL_HANDLE;
+    vk.vkCreateSemaphore(dev, &sci, nullptr, &done);
+    const std::uint64_t one = 1;
+    VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    ts.signalSemaphoreValueCount = 1;
+    ts.pSignalSemaphoreValues = &one;
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cb;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &done;
+    if (vk.vkQueueSubmit(device.info.queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) finish(1);
+    VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    wait.semaphoreCount = 1;
+    wait.pSemaphores = &done;
+    wait.pValues = &one;
+    Sleep(1500);
+    const bool early = vk.vkWaitSemaphores(dev, &wait, 0) == VK_SUCCESS;
+    BT_WARN("probe", "spin: list 0 has not finished, at command 0 (spinning on purpose%s, the flag is set at 5 s)\n",
+            early ? "; but it already finished" : "");
+    Sleep(3500);
+    flag[0] = 1;
+    const VkResult r = vk.vkWaitSemaphores(dev, &wait, 3ull * 1000 * 1000 * 1000);
+    BT_INFO("probe", "spin: %s after the flag was set\n", r == VK_SUCCESS ? "finished" : "NOT finished");
+    Sleep(1000);
+    finish(r == VK_SUCCESS ? 0 : 2);
 }
 
 class PipelineState final
@@ -8814,6 +9640,8 @@ public:
         }
 
         if (warm_fspx_on()) warm_fspx_pipelines(state_);
+        probe_spin_dispatch(state_);
+        probe_fspx_dispatch(state_);
     }
 
     // Set 0 of every translated shader that declares bindings: images, samplers and the descriptor hash table
@@ -13116,9 +13944,38 @@ void sync_table_descriptors(std::uint64_t table, std::uint32_t count) {
     for (const PlacedHeap& h : g_placed_heaps) {
         const std::uint64_t start = std::uint64_t(h.arena - state->arena.mapped);
         if (table < start || table >= start + h.bytes) continue;
-        const std::uint64_t offset = table - start;
-        const std::size_t bytes = std::size_t(std::min<std::uint64_t>(std::uint64_t(count) * descriptor_size, h.bytes - offset));
-        std::memcpy(h.arena + offset, h.cpu + offset, bytes);
+        if (h.direct) return;  // the GPU reads the title's bytes there
+        const std::size_t offset = std::size_t(table - start);
+        const std::size_t end =
+            offset + std::size_t(std::min<std::uint64_t>(std::uint64_t(count) * descriptor_size, h.bytes - offset));
+        // Only the descriptors that changed since the last write reach the BAR, in runs (sp213: the whole tables
+        // of every submit were rewritten, a third of the submit thread in the world)
+        std::uint8_t* shadow = h.shadow.get();
+        static auto& compared = bootytrap::stats::named("table_descriptors.compared_bytes");
+        static auto& written = bootytrap::stats::named("table_descriptors.written_bytes");
+        static auto& calls = bootytrap::stats::named("table_descriptors.calls");
+        static auto& widest = bootytrap::stats::named("table_descriptors.widest_bytes");
+        compared.fetch_add(std::int64_t(end - offset), std::memory_order_relaxed);
+        calls.fetch_add(1, std::memory_order_relaxed);
+        for (std::int64_t w = widest.load(std::memory_order_relaxed); std::int64_t(end - offset) > w &&
+             !widest.compare_exchange_weak(w, std::int64_t(end - offset), std::memory_order_relaxed);) {}
+        for (std::size_t at = offset; at < end;) {
+            const std::size_t n = std::min<std::size_t>(descriptor_size, end - at);
+            if (!std::memcmp(h.cpu + at, shadow + at, n)) {
+                at += n;
+                continue;
+            }
+            std::size_t run = at + n;
+            while (run < end) {
+                const std::size_t m = std::min<std::size_t>(descriptor_size, end - run);
+                if (!std::memcmp(h.cpu + run, shadow + run, m)) break;
+                run += m;
+            }
+            std::memcpy(h.arena + at, h.cpu + at, run - at);
+            std::memcpy(shadow + at, h.cpu + at, run - at);
+            written.fetch_add(std::int64_t(run - at), std::memory_order_relaxed);
+            at = run;
+        }
         return;
     }
 }
@@ -14169,6 +15026,12 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
             bootytrap::gpu_markers::table_snapshot = &table_snapshot_record;
             BT_INFO("gpu markers", "BOOTYTRAP_TABLE_SNAPSHOT: tables of %zu shader prefixes copied before each dispatch\n",
                     table_snapshot_prefixes().size());
+        }
+        if (bvh_snapshot_on()) {
+            bootytrap::gpu_markers::bvh_snapshot = &bvh_snapshot_record;
+            bootytrap::gpu_markers::bvh_snapshot_check = &bvh_snapshot_check;
+            bootytrap::gpu_markers::copy_snapshot = &copy_snapshot_record;
+            BT_INFO("gpu markers", "BOOTYTRAP_BVH_SNAPSHOT: LeafRehydration leaf indices copied before each dispatch\n");
         }
         bootytrap::gpu_markers::probe_inputs = &probe_dispatch;
         bootytrap::gpu_markers::save_pages = &save_dump_pages;

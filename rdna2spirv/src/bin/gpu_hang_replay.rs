@@ -246,6 +246,9 @@ fn replay(
         println!("  %{f} %{label}: {n}");
     }
 
+    for (binding, (max, n)) in run.descriptor_indices.borrow().iter() {
+        println!("descriptor binding {binding}: {n} accesses, highest index {max} (0x{max:x})");
+    }
     for (id, v) in run.traced.borrow().iter() {
         println!("  %{id} = {v}");
     }

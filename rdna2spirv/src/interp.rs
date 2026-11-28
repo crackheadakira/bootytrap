@@ -244,6 +244,7 @@ const SC_STORAGE_BUFFER: u32 = 12;
 const SC_INPUT: u32 = 1;
 const SC_WORKGROUP: u32 = 4;
 const SC_PUSH_CONSTANT: u32 = 9;
+const SC_UNIFORM_CONSTANT: u32 = 0;
 
 pub const BI_NUM_WORKGROUPS: u32 = 24;
 pub const BI_WORKGROUP_ID: u32 = 26;
@@ -547,6 +548,8 @@ pub struct Run<'m> {
     pub found: std::cell::RefCell<Vec<(u64, u32, u32, u32, u32)>>,
     /// lane 0's values of Config::trace ids, in order
     pub traced: std::cell::RefCell<Vec<(u32, String)>>,
+    /// indices into descriptor arrays (UniformConstant globals): binding -> (highest index, accesses)
+    pub descriptor_indices: std::cell::RefCell<std::collections::BTreeMap<u32, (u64, u64)>>,
 }
 
 impl<'m> Run<'m> {
@@ -589,6 +592,7 @@ impl<'m> Run<'m> {
             unmapped: Default::default(),
             found: Default::default(),
             traced: Default::default(),
+            descriptor_indices: Default::default(),
         }
     }
 
@@ -1106,6 +1110,18 @@ impl<'m> Run<'m> {
                 let Val::P(base) = self.get(l, w[2])? else {
                     return Err("access chain on a non-pointer".into());
                 };
+                if let Ptr::Var { var, path, .. } = &base
+                    && path.is_empty()
+                    && w.len() > 3
+                    && matches!(self.m.globals.get(var), Some(&(_, SC_UNIFORM_CONSTANT)))
+                    && let Some(&binding) = self.m.bindings.get(var)
+                {
+                    let k = self.s(l, w[3])?;
+                    let mut d = self.descriptor_indices.borrow_mut();
+                    let e = d.entry(binding).or_insert((0, 0));
+                    e.0 = e.0.max(k);
+                    e.1 += 1;
+                }
                 let p = self.chain(l, base, &w[3..], ty)?;
                 out(Val::P(p))
             }

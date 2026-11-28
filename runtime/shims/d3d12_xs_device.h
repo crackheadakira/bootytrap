@@ -52,6 +52,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <cstdint>
@@ -205,4 +206,9 @@ void reset_device_proxy_stats();
 // proxy report their console size to (gta6rt sets it). Null by default.
 void set_title_xmem_alloc(void* (*alloc)(std::size_t, std::uint64_t));
 
+// DEBUG (crash A, BOOTYTRAP_BVH_SNAPSHOT): the slot-31 page behind `gpu_va`, whether it is bound to title memory, and
+// the title's CPU alias of it (g_stream_cpu_view) with the header word the title's CPU reads there
+std::string bvh_probe_describe(std::uint64_t gpu_va);
+// The (section, offset) of the slot-31 page behind `gpu_va`; false when none
+bool bvh_probe_backing(std::uint64_t gpu_va, void*& section, std::uint64_t& offset);
 }  // namespace rt::d3d12_xs

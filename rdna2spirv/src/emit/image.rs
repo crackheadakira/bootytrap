@@ -301,6 +301,14 @@ impl Lower<'_> {
         Ok(r)
     }
 
+    /// `go` for a write through the T# at `index`: none when it names no image (index 0). The console drops writes
+    /// through a null descriptor and reads it as zero; the fallback images every miss shares then stay zero instead
+    /// of passing one shader's stores to another's reads (sp198, sp201: fspx/2ef0991b sampled its own stores)
+    fn bound_only(&mut self, go: Id, index: Id) -> Id {
+        let named = self.ne0(index);
+        self.bop(Op::LogicalAnd, &[go, named])
+    }
+
     /// The bindless index of an image's T# in the array its instruction's view reads. The runtime tags each entry's
     /// index with its T#'s view (bits 24.., view + 1; 0 untagged): another view's index gives the fallback 0, as it
     /// would read past the end of a shorter array (sp197, sp199: set 0 descriptor reads off the pool faulted)
@@ -877,6 +885,7 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
         Some(g) => l.guard_on(g),
         None => l.bk(true),
     };
+    let go = l.bound_only(go, index);
     let merge = l.begin_if(go);
     let view = img.view;
     let glc = img.glc;
@@ -1479,6 +1488,7 @@ fn atomic64(l: &mut Lower, inst: &Inst, img: &Img, kind: &str, guard: Option<Boo
         Some(g) => l.guard_on(g),
         None => l.bk(true),
     };
+    let go = l.bound_only(go, index);
     let merge = l.begin_if(go);
     let b = Binding::R64ui(View::D2);
     let arr = l.image_array(b);
@@ -1563,6 +1573,7 @@ fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
         Some(g) => l.guard_on(g),
         None => l.bk(true),
     };
+    let go = l.bound_only(go, index);
     let merge = l.begin_if(go);
     let b = Binding::R32ui(img.view);
     let arr = l.image_array(b);

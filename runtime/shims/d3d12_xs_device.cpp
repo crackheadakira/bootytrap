@@ -26,6 +26,7 @@
 #include "d3d12_trace.h"
 #include "xbox_present.h"
 #include "../src/pe_sampler.h"
+#include "../src/bvh_probe.h"
 #include "../src/copy_heaps.h"
 #include "../src/gpu_markers.h"
 #include "../src/memory_report.h"
@@ -92,6 +93,22 @@ namespace rt::d3d12 {
 void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_t size);
 bool import_title_page(void* section, std::uint64_t offset, std::uint64_t& memory, std::uint64_t& memory_offset);
 }
+
+namespace rt::d3d12_xs {
+// DEBUG (BOOTYTRAP_BVH_SNAPSHOT): the geometry record count of each LeafRehydration records block, by its VA
+std::mutex g_bvh_records_mutex;
+std::unordered_map<std::uint64_t, std::uint32_t> g_bvh_records;
+void note_bvh_records(std::uint64_t va, std::uint32_t count) {
+    std::lock_guard lock(g_bvh_records_mutex);
+    if (g_bvh_records.size() > 65536) g_bvh_records.clear();
+    g_bvh_records[va] = count;
+}
+std::uint32_t bvh_record_count(std::uint64_t va) {
+    std::lock_guard lock(g_bvh_records_mutex);
+    const auto it = g_bvh_records.find(va);
+    return it == g_bvh_records.end() ? 0 : it->second;
+}
+}  // namespace rt::d3d12_xs
 
 namespace rt::d3d12_xs {
 namespace {
@@ -1168,6 +1185,7 @@ bool diag_gpu_view_backing(std::uint64_t va, void*& section, std::uint64_t& offs
 void bvh_watch_bind(std::uint32_t list, void* pipeline, UINT param, std::uint64_t va);
 void bvh_watch_dispatch(std::uint32_t list, void* pipeline);
 void bvh_coherent_bind(void* pipeline, std::uint64_t va);
+std::string describe_bvh_page(std::uint64_t gpu_va);
 namespace list_probe {
 
 // {c3827890-4024-474c-98cf-645b51dc4874}
@@ -1195,6 +1213,10 @@ struct Probe {
     std::uint32_t recorded_work = 0;  // draws and dispatches among them
     bool executed = false;
     bool stop_here = false;  // BOOTYTRAP_STOP_AT=bvh: this list binds a bvh/ pipeline (stop_at_bvh)
+    // DEBUG (BOOTYTRAP_LABEL_TRACE=1): label writes recorded since the last Reset, (address, value), and when the list
+    // closed (ms, 0 while open), for the fork write that never reaches a submission
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> label_writes;
+    long long closed_ms = 0;
     // Descriptor tables bound this time, with the descriptors their root parameter reaches: on submit they are copied
     // from the title-placed heap and the buffers their descriptors name are brought up to date.
     struct Table {
@@ -1219,6 +1241,7 @@ struct Probe {
     };
     std::vector<UploadBlock> upload_blocks;
     std::size_t upload_used = 0;  // in the last block
+    std::uint64_t upload_last = 0, upload_last_bytes = 0;  // the last slot-148 allocation (geometry records)
     ID3D12CommandAllocator* allocator = nullptr;  // the one recorded into now: upload_blocks go back with its Reset
     ID3D12RootSignature* graphics_root = nullptr;  // the last slot 34
     ID3D12RootSignature* compute_root = nullptr;   // the last slot 33
@@ -2409,6 +2432,14 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 9: {  // Close
         if (!self->open) return hr_to_u64(S_OK);
         self->open = false;
+        if (bootytrap::label_trace_on() && !self->label_writes.empty()) {
+            self->closed_ms = bootytrap::label_trace_ms();
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 200000)
+                BT_INFO("label trace", "L%u closed with %zu label write(s), first 0x%llx = 0x%llx, on thread %lu at %lld ms\n",
+                        self->id, self->label_writes.size(), (unsigned long long)self->label_writes[0].first,
+                        (unsigned long long)self->label_writes[0].second, GetCurrentThreadId(), self->closed_ms);
+        }
         if (self->diag) diag_snapshot_targets(self, l);
         return hr_to_u64(l->Close());
     }
@@ -2434,6 +2465,12 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
                     BT_WARN("list-probe", "list %u reset with %u commands (%u draws/dispatches) it never executed (%lld "
                             "such resets so far)\n", self->id, self->recorded, self->recorded_work, (long long)n);
             }
+            if (bootytrap::label_trace_on() && !self->label_writes.empty() && !self->executed)
+                BT_WARN("label trace", "L%u reset with %zu label write(s) never executed, first 0x%llx = 0x%llx\n",
+                        self->id, self->label_writes.size(), (unsigned long long)self->label_writes[0].first,
+                        (unsigned long long)self->label_writes[0].second);
+            self->label_writes.clear();
+            self->closed_ms = 0;
             self->recorded = self->recorded_work = 0;
             self->executed = false;
             self->stop_here = false;
@@ -2564,6 +2601,20 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 43:
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
         d3d12::sync_title_mirror(a2, 4u << 20);
+        // The BVH builder's geometry records (slot 148 memory, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC): LeafRehydration
+        // reads their index and vertex buffers at raw VAs no root view names, so they are referenced here (crash A,
+        // sp141/sp142: unreferenced pages read as stale window bytes, the indices sent the vertex fetch off the heap)
+        if (a2 && a2 == self->upload_last && self->upload_last_bytes % 0x30 == 0 &&
+            bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline)) ==
+                "bvh/LeafRehydration") {
+            note_bvh_records(a2, std::uint32_t(self->upload_last_bytes / 0x30));
+            const auto* r = reinterpret_cast<const std::uint64_t*>(a2);
+            for (std::size_t i = 0; i < self->upload_last_bytes / 0x30; ++i, r += 6) {
+                const std::uint64_t index_count = r[2] & 0xffffffffull, vertex_count = r[2] >> 32;
+                if (r[3] && index_count) d3d12::sync_title_mirror(r[3], index_count * 4);
+                if (r[4] && vertex_count) d3d12::sync_title_mirror(r[4], vertex_count * std::max<std::uint64_t>(r[5], 12));
+            }
+        }
         l->SetComputeRootShaderResourceView(UINT(a1), a2);
         break;
     case 45:  // referenced like the root CBV and SRV: the window binds title pages on reference (sp102: the BVH
@@ -2572,6 +2623,12 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         d3d12::sync_title_mirror(a2, 4u << 20);  // a root view has no size: the table buffers' 4 MiB cap
         bvh_coherent_bind(self->pipeline, a2);
         bvh_watch_bind(self->id, self->pipeline, UINT(a1), a2);
+        if (bootytrap::bvh_probe::on() && a2 && self->pipeline) {
+            const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
+            if (name.rfind("bvh/", 0) == 0)
+                bootytrap::bvh_probe::note(a2, 4u << 20, (name + " [" + describe_bvh_page(a2) + "]").c_str(), self->id,
+                                           UINT(a1));
+        }
         l->SetComputeRootUnorderedAccessView(UINT(a1), a2);
         break;
     case 20: {
@@ -2698,6 +2755,21 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         ID3D12Resource* count = resource(a5);
         sync_buffer(arguments, a4, 64 * 1024);
         sync_buffer(count, a6, 4);
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 48) {
+            const std::uint64_t va = arguments ? arguments->GetGPUVirtualAddress() : 0;
+            const std::uint64_t width = arguments ? arguments->GetDesc().Width : 0;
+            const std::uint64_t count_va = count ? count->GetGPUVirtualAddress() + a6 : 0;
+            std::uint32_t w[8]{}, n = 0;
+            if (va) d3d12::copy_readable(reinterpret_cast<std::uint8_t*>(w), va + a4, sizeof(w));
+            if (count_va) d3d12::copy_readable(reinterpret_cast<std::uint8_t*>(&n), count_va, 4);
+            BT_INFO("d3d12_xs",
+                    "slot 61 ExecuteIndirect: signature %p max %llu arguments va %011llx width %llx offset %llx count "
+                    "va %011llx (%u) first %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                    unwrap_object(a1), (unsigned long long)a2, (unsigned long long)va, (unsigned long long)width,
+                    (unsigned long long)a4, (unsigned long long)count_va, n, w[0], w[1], w[2], w[3], w[4], w[5], w[6],
+                    w[7]);
+        }
         l->ExecuteIndirect(reinterpret_cast<ID3D12CommandSignature*>(unwrap_object(a1)), UINT(a2), arguments, a4,
                            count, a6);
         break;
@@ -2754,6 +2826,39 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->IASetVertexBuffers(UINT(a1), UINT(a2), reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3));
         break;
     case 148: {
+        // DEBUG (crash A): who asks the BVH builder to rehydrate: the call chain from here up into the game, for
+        // the first calls (the game's caller of the rehydrate interface slot is reached through a vtable)
+        static std::atomic<unsigned> traced{0};
+        void* frames[40] = {};
+        const USHORT n = traced.load(std::memory_order_relaxed) < 6 ? RtlCaptureStackBackTrace(0, 40, frames, nullptr) : 0;
+        bool rehydrate = false;  // a frame in XboxBvhBuilder::RehydrateBatched (0x180014700..0x18001548a)
+        for (USHORT f = 0; f < n; ++f) {
+            const auto a = reinterpret_cast<std::uintptr_t>(frames[f]);
+            rehydrate = rehydrate || (a >= 0x180014700 && a < 0x18001548a);
+        }
+        if (rehydrate && traced.fetch_add(1, std::memory_order_relaxed) < 6) {
+            std::string chain;
+            for (USHORT f = 0; f < n; ++f) {
+                HMODULE module = nullptr;
+                char name[MAX_PATH] = "?";
+                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       static_cast<LPCSTR>(frames[f]), &module) && module) {
+                    GetModuleFileNameA(module, name, MAX_PATH);
+                    const char* base = std::strrchr(name, '\\');
+                    char text[160];
+                    std::snprintf(text, sizeof(text), " %s+0x%llx", base ? base + 1 : name,
+                                  (unsigned long long)(reinterpret_cast<std::uintptr_t>(frames[f]) -
+                                                       reinterpret_cast<std::uintptr_t>(module)));
+                    chain += text;
+                } else {
+                    char text[40];
+                    std::snprintf(text, sizeof(text), " %p", frames[f]);
+                    chain += text;
+                }
+            }
+            BT_WARN("bvh caller", "slot 148 from RehydrateBatched (%llu bytes) call chain:%s\n", (unsigned long long)a1, chain.c_str());
+        }
         // (bytes, alignment) -> CPU memory the GPU reads at the same address: the BVH builder's upload buffer
         // (docs/d3d12_command_objects.md 3.3a), passed on as a root SRV address (slot 43). It throws E_FAIL on null.
         const std::size_t bytes = std::size_t(a1);
@@ -2767,18 +2872,23 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
             at = 0;
         }
         self->upload_used = at + bytes;
-        return reinterpret_cast<std::uint64_t>(self->upload_blocks.back().base + at);
+        self->upload_last = reinterpret_cast<std::uint64_t>(self->upload_blocks.back().base + at);
+        self->upload_last_bytes = bytes;
+        return self->upload_last;
     }
     case 71:  // (address, value): a 32-bit label
         d3d12::label_write(l, {a1, a2 & 0xffffffffull, 4, false});
         bootytrap::label_trace_recorded(a1, a2, t_caller, self->id, self->desc[0], GetCurrentThreadId());
+        if (bootytrap::label_trace_on()) self->label_writes.push_back({a1, a2 & 0xffffffffull});
         break;
     // Write64BitValueX(address, value, flush, flags): flags 1 is a timestamp (the query path, RVA 0x2482ae0); else
     // the value, e.g. the frame label FUN_1406c6630 writes (address, frame counter, 0x800, 0) that slot 74 waits for
     case 72:
         d3d12::label_write(l, {a1, a2, 8, (a4 & 1) != 0});
-        if (!(a4 & 1))
+        if (!(a4 & 1)) {
             bootytrap::label_trace_recorded(a1, a2, t_caller, self->id, self->desc[0], GetCurrentThreadId());
+            if (bootytrap::label_trace_on()) self->label_writes.push_back({a1, a2});
+        }
         break;
     // Wait32BitValueX(address, comparison, reference, mask, flags) and Wait64BitValueX(address, comparison,
     // reference, flags). Before, 74 was a label write, which wrote the reference the title waits for (RVA 0x2484ad0)
@@ -3177,6 +3287,50 @@ void bvh_watch_written(const rt::xmem::GpuPageEvent* events, std::size_t n) {
 std::map<std::pair<void*, std::uint64_t>, std::pair<void*, std::uint64_t>> g_gpu_view_imported;
 std::unordered_set<std::uint64_t> g_gpu_view_direct;
 
+std::string describe_bvh_page(std::uint64_t gpu_va) {
+    constexpr std::uint64_t kPage = 0x10000;
+    const std::uint64_t page = gpu_va & ~(kPage - 1);
+    char text[512];
+    int at = 0;
+    {
+        std::lock_guard lock(g_gpu_pages_mutex);
+        const auto it = g_gpu_view_pages.find(page);
+        if (it == g_gpu_view_pages.end()) {
+            at += std::snprintf(text + at, sizeof(text) - at, "GPU page not slot-31 mapped");
+        } else {
+            const auto imp = g_gpu_view_imported.find(it->second);
+            at += std::snprintf(text + at, sizeof(text) - at, "GPU page = section %p + 0x%llx, %s", it->second.first,
+                                (unsigned long long)it->second.second,
+                                g_gpu_view_direct.count(page) ? (imp != g_gpu_view_imported.end() ? "bound to title memory"
+                                                                                                    : "direct, not imported?")
+                                                              : "WINDOW COPY");
+        }
+    }
+    const std::uint8_t* image = bootytrap::bvh_probe::image();
+    if (!image) return text;
+    std::uint64_t cpu_view = 0, view_size = 0, gpu_view = 0;
+    std::memcpy(&cpu_view, image + 0x9e1dac0, 8);
+    std::memcpy(&view_size, image + 0x9e1dac8, 8);
+    std::memcpy(&gpu_view, image + 0x9e1dad0, 8);
+    if (gpu_va < gpu_view || gpu_va >= gpu_view + view_size) {
+        std::snprintf(text + at, sizeof(text) - at, "; outside the stream view 0x%llx + 0x%llx (CPU reads the same VA)",
+                      (unsigned long long)gpu_view, (unsigned long long)view_size);
+        return text;
+    }
+    const std::uint64_t cpu = gpu_va - gpu_view + cpu_view;
+    std::uint8_t word[4] = {};
+    rt::d3d12::copy_readable(word, cpu, 4);
+    std::uint32_t w = 0;
+    std::memcpy(&w, word, 4);
+    void* section = nullptr;
+    std::uint64_t offset = 0;
+    const bool mapped = diag_xmem_backing(cpu & ~(kPage - 1), section, offset);
+    std::snprintf(text + at, sizeof(text) - at, "; CPU alias 0x%llx = %s%p + 0x%llx, header word 0 there 0x%08x (bit 24 %s)",
+                  (unsigned long long)cpu, mapped ? "section " : "UNMAPPED ", section, (unsigned long long)offset, w,
+                  (w >> 24 & 1) ? "set: dehydrated" : "clear");
+    return text;
+}
+
 // A bvh/ pass's root UAV over slot 31's pages: XboxBvhBuilder rehydrates and copies BVHs in place there, and the game
 // reads their headers on the CPU to pick what to rehydrate (gfx::Bvh_RehydrateDehydrated, crash A). Those pages are
 // bound to the title's own memory from now on, imported (rt::d3d12::import_title_page), instead of a window copy the
@@ -3191,21 +3345,20 @@ void bvh_coherent_bind(void* pipeline, std::uint64_t va) {
     if (bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(pipeline)).rfind("bvh/", 0) != 0) return;
     constexpr std::uint64_t kPage = 0x10000;
     std::vector<std::pair<std::uint64_t, std::pair<void*, std::uint64_t>>> todo;
-    std::uint32_t header[2] = {};
     {
         std::lock_guard lock(g_gpu_pages_mutex);
         const auto first = g_gpu_view_pages.find(va & ~(kPage - 1));
         if (first == g_gpu_view_pages.end()) return;  // not slot 31's: slab memory or the arena, already shared
-        std::uint64_t size = 0;
-        if (g_gpu_pages.section_view && (va & (kPage - 1)) <= kPage - 8)
-            if (const auto* view = static_cast<const std::uint8_t*>(g_gpu_pages.section_view(first->second.first, size));
-                view && first->second.second + kPage <= size)
-                std::memcpy(header, view + first->second.second + (va & (kPage - 1)), 8);
-        const std::uint64_t bytes = (header[0] & 0xFFFF) == 6 ? 64 * (std::uint64_t(header[1]) + 1) : 4u << 20;
-        for (std::uint64_t page = va & ~(kPage - 1); page < va + bytes; page += kPage) {
-            if (g_gpu_view_direct.count(page)) continue;
-            const auto it = g_gpu_view_pages.find(page);
-            if (it != g_gpu_view_pages.end()) todo.push_back({page, it->second});
+        // The whole streamed object: the run of slot-31 pages from the view on, contiguous in one section. The
+        // header gives no total size (64 * (word 1 + 1) is where its level table sits, so binding that much left the
+        // leaf pages as window copies: sp141-sp143, LeafRehydration read stale geometry indices)
+        constexpr std::uint64_t kMaxBytes = 64ull << 20;
+        for (std::uint64_t step = 0; step < kMaxBytes; step += kPage) {
+            const auto it = g_gpu_view_pages.find(first->first + step);
+            if (it == g_gpu_view_pages.end() || it->second.first != first->second.first ||
+                it->second.second != first->second.second + step)
+                break;
+            if (!g_gpu_view_direct.count(it->first)) todo.push_back({it->first, it->second});
         }
     }
     if (todo.empty()) return;
@@ -3258,15 +3411,25 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> g_gpu_unbound_ranges;  // b
 // A pool page is the page the title maps at pool_va + index * 64 KiB (it maps the whole pool there at setup), so the
 // GPU-only mapping shows that page's memory.
 void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::uint64_t pool_va,
-                   std::uint32_t pool_pages) {
+                   std::uint32_t pool_pages, std::uint32_t flags) {
     constexpr std::uint64_t kPage = 0x10000;
     std::lock_guard lock(g_gpu_pages_mutex);
     if (!g_gpu_pages_listening || !g_gpu_pages.backing || !batches) return;
     std::uint64_t mapped = 0, unmapped = 0, missing = 0;
+    const std::size_t first_event = g_gpu_view_events.size();
     for (std::uint32_t b = 0; b < batch_count; ++b) {
         std::uint64_t va = batches[b].va;
         for (std::uint32_t r = 0; r < batches[b].range_count; ++r) {
             const GpuPageRange range = batches[b].ranges[r];
+            if (range.kind <= 1 && range.count > 1) {  // DEBUG: how often the range type decides what is mapped
+                static std::atomic<std::uint64_t> seen[2]{};
+                const std::uint64_t n = seen[range.kind].fetch_add(1, std::memory_order_relaxed) + 1;
+                if ((n & (n - 1)) == 0)
+                    BT_INFO("d3d12_xs", "queue slot 31: %llu %s ranges of more than one page so far (this one: pool page "
+                            "%u x %u at VA 0x%llx)\n", (unsigned long long)n,
+                            range.kind ? "constant-page" : "incrementing", range.pool_page, range.count,
+                            (unsigned long long)va);
+            }
             for (std::uint32_t i = 0; i < range.count; ++i, va += kPage) {
                 if (range.kind == 2) {
                     // a page bound to the title's own memory (bvh_coherent) is unbound as a slab page is
@@ -3278,8 +3441,12 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                 }
                 void* section = nullptr;
                 std::uint64_t offset = 0;
-                const std::uint64_t page = std::uint64_t(range.pool_page) + i;
-                if (range.kind != 1 || page >= pool_pages || !g_gpu_pages.backing(pool_va + page * kPage, section, offset)) {
+                // D3D12XBOX_PAGE_MAPPING_RANGE_TYPE: 0 incrementing pool pages, 1 the same pool page for
+                // every destination page, 2 null pages (above), 3 a range to skip. Type 1 was taken as incrementing
+                // before: a constant range longer than a page mapped the pool pages after its own (other data)
+                const std::uint64_t page = std::uint64_t(range.pool_page) + (range.kind == 0 ? i : 0);
+                if ((range.kind != 0 && range.kind != 1) || page >= pool_pages ||
+                    !g_gpu_pages.backing(pool_va + page * kPage, section, offset)) {
                     ++missing;
                     continue;
                 }
@@ -3296,6 +3463,12 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
             }
         }
     }
+    static const bool hazards = [] {
+        const char* v = std::getenv("BOOTYTRAP_PAGE_HAZARD");
+        return !(v && v[0] == '0');
+    }();
+    if (hazards && !(flags & 1))  // D3D12XBOX_PAGE_MAPPING_FLAG_NO_HAZARD
+        for (std::size_t i = first_event; i < g_gpu_view_events.size(); ++i) g_gpu_view_events[i].hazard = true;
     if (mapped || unmapped) g_gpu_view_epoch.fetch_add(1, std::memory_order_release);
     static std::atomic<int> logged{0}, odd{0};
     if (missing ? odd.fetch_add(1, std::memory_order_relaxed) < 20 : logged.fetch_add(1, std::memory_order_relaxed) < 4)
@@ -3455,7 +3628,8 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         if constexpr (K == ChildKind::queue && Slot == 31) {
             // The console's batched GPU page mapping (docs/sparse_gpu_va.md section 3): (batch count, batches, pool
             // VA, pool pages, flags), the pool being device slot 74's. The sparse GPU window binds the pages.
-            map_gpu_pages(std::uint32_t(a1), reinterpret_cast<const GpuPageBatch*>(a2), a3, std::uint32_t(a4));
+            map_gpu_pages(std::uint32_t(a1), reinterpret_cast<const GpuPageBatch*>(a2), a3, std::uint32_t(a4),
+                          std::uint32_t(a5));
             d3d12_trace::record(child_trace_name<K>(Slot), "ok");
             return hr_to_u64(S_OK);
         }
@@ -3517,6 +3691,16 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                             std::fflush(stdout);
                             std::fflush(stderr);
                             TerminateProcess(GetCurrentProcess(), 0x53544F50);  // "STOP"
+                        }
+                        if (bootytrap::label_trace_on() && !probe->label_writes.empty()) {
+                            static std::atomic<int> told{0};
+                            if (told.fetch_add(1, std::memory_order_relaxed) < 200000)
+                                BT_INFO("label trace", "L%u executed on queue %p (real %p) (closed at %lld ms, now %lld ms) with %zu label "
+                                        "write(s), first 0x%llx = 0x%llx, on thread %lu\n", probe->id,
+                                        static_cast<void*>(self), static_cast<void*>(self->real), probe->closed_ms,
+                                        bootytrap::label_trace_ms(), probe->label_writes.size(),
+                                        (unsigned long long)probe->label_writes[0].first,
+                                        (unsigned long long)probe->label_writes[0].second, GetCurrentThreadId());
                         }
                         if (probe->open) {
                             static auto& open_exec = bootytrap::stats::named("lists.executed_while_open");
@@ -5886,6 +6070,11 @@ void register_gpu_texture(std::uint64_t va, ID3D12Resource* resource) {
 
 }  // namespace (reopened below)
 
+std::string bvh_probe_describe(std::uint64_t gpu_va) { return describe_bvh_page(gpu_va); }
+bool bvh_probe_backing(std::uint64_t gpu_va, void*& section, std::uint64_t& offset) {
+    return diag_gpu_view_backing(gpu_va & ~std::uint64_t(0xFFFF), section, offset);
+}
+
 // DEBUG: the live GPU-written textures at console addresses: how many, the bytes the layer allocates for them (each its
 // own image), and the footprint of their address ranges (what they take where overlapping ones share memory, as on
 // the console). docs/sparse_gpu_va.md section 6.
@@ -6059,6 +6248,29 @@ void proxy_buffer_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC* 
                          srv.Buffer.NumElements, element);
         return;
     }
+    // A buffer view of memory no placed resource covers (stream pool pages slot 31 maps, upload memory): the console
+    // views any GPU VA, so the V# is written from the VA itself, as slot 71's UAVs are
+    if (srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER && va) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = srv.Format;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav.Buffer.FirstElement = srv.Buffer.FirstElement;
+        uav.Buffer.NumElements = srv.Buffer.NumElements;
+        uav.Buffer.StructureByteStride = srv.Buffer.StructureByteStride;
+        uav.Buffer.Flags = (srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? D3D12_BUFFER_UAV_FLAG_RAW
+                                                                          : D3D12_BUFFER_UAV_FLAG_NONE;
+        const bool written = d3d12::write_buffer_uav_at(uav, va, resource_desc ? resource_desc->Width : 0,
+                                                        D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
+        static std::atomic<std::uint64_t> at_va{0}, refused{0};
+        const std::uint64_t n = (written ? at_va : refused).fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0)
+            BT_INFO("d3d12_xs", "slot 70 buffer views outside the placed resources: %llu written from the VA, %llu "
+                    "refused (this one 0x%llx, format %u, %u elements, stride %u -> %s)\n",
+                    (unsigned long long)at_va.load(), (unsigned long long)refused.load(), (unsigned long long)va,
+                    unsigned(srv.Format), srv.Buffer.NumElements, srv.Buffer.StructureByteStride,
+                    written ? "written" : "refused");
+        if (written) return;
+    }
     // Not a buffer the layer has: a null view of the same kind keeps the slot defined.
     D3D12_SHADER_RESOURCE_VIEW_DESC null_desc = srv;
     null_desc.Buffer.FirstElement = 0;
@@ -6175,8 +6387,8 @@ HRESULT proxy_create_command_signature(DeviceProxy* self, const D3D12_COMMAND_SI
     const HRESULT hr = self->real->CreateCommandSignature(&pc, root, *riid, out);
     static std::atomic<unsigned> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 16 || FAILED(hr))
-        BT_INFO("d3d12_xs", "slot 41 CreateCommandSignature: stride %u types [%s] -> 0x%08lx\n",
-                     desc->ByteStride, types.c_str(), static_cast<unsigned long>(hr));
+        BT_INFO("d3d12_xs", "slot 41 CreateCommandSignature: stride %u types [%s] -> 0x%08lx %p\n",
+                     desc->ByteStride, types.c_str(), static_cast<unsigned long>(hr), out ? *out : nullptr);
     return hr;
 }
 

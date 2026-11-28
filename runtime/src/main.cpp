@@ -39,6 +39,7 @@
 #include "base_reservation.h"
 #include "code_hooks.h"
 #include "copy_heaps.h"
+#include "bvh_probe.h"
 #include "file_watch.h"
 #include "game_patches.h"
 #include "mods.h"
@@ -914,6 +915,7 @@ int wmain(int argc, wchar_t** argv) {
         bootytrap::file_watch::install(main_module.base);
         bootytrap::game_patches::install(main_module.base);
         bootytrap::copy_heaps::set_image_base(main_module.base);
+        bootytrap::bvh_probe::image() = main_module.base;
         if (run) rt::process::set_command_line(image.filename().wstring(), game_args);
         std::exception_ptr init_failure;
         if (init || run) {
@@ -978,6 +980,7 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("running %s\n", main_module.name.c_str());
         std::fflush(stdout);
         bootytrap::diag::install_bink_hooks(main_module.base);
+        bootytrap::diag::install_bvh_overlap_hooks(main_module.base);
         disable_hang_watchdog(main_module.base);
         image_watch::install(main_module.base);
         write_watch::install();
@@ -987,7 +990,7 @@ int wmain(int argc, wchar_t** argv) {
         // The title commits GPU-visible memory before it creates its device: the Vulkan device it will get is made
         // now, so title memory can live in GPU memory slabs from the first allocation (docs/sparse_gpu_va.md)
         if (const char* backend = std::getenv("BOOTYTRAP_D3D12"); backend && std::strcmp(backend, "vulkan") == 0) {
-            if (FAILED(rt::d3d12::create_vulkan_core(rt::d3d12::QueueTestSettings::ignore)))
+            if (FAILED(rt::d3d12::create_vulkan_core(rt::d3d12::QueueTestSettings::apply)))
                 std::fprintf(stderr, "warning: the Vulkan device could not be made at startup\n");
             else if (const rt::xmem::TitleSlabs slabs = rt::d3d12::title_slab_api(); slabs.allocate)
                 rt::xmem::set_title_slabs(slabs);

@@ -3673,6 +3673,26 @@ inline void close_labels(VkCommandBuffer command_buffer, const ReplayFunctions& 
 // `open_labels` counts the debug labels begun and not yet ended in this command buffer: an EndEvent with none open
 // is dropped (Vulkan requires a matching begin), and the caller ends what is still open before it ends the buffer
 // (close_labels). Without it, the list's own events are balanced at its end.
+// DEBUG (BOOTYTRAP_SKIP_DISPATCH=<pipeline name prefix>): dispatches of such pipelines are not recorded (their
+// bindings and markers are): whether a stall needs that dispatch or only the state of the queue around it
+inline bool skip_dispatch(std::uintptr_t pipeline) {
+    static const std::string prefix = [] {
+        const char* v = std::getenv("BOOTYTRAP_SKIP_DISPATCH");
+        return std::string(v ? v : "");
+    }();
+    if (prefix.empty() || !pipeline) return false;
+    static std::mutex mutex;
+    static std::unordered_map<std::uintptr_t, bool> known;
+    std::lock_guard lock(mutex);
+    const auto it = known.find(pipeline);
+    if (it != known.end()) return it->second;
+    const bool skip = gpu_markers::pipeline_name(pipeline).rfind(prefix, 0) == 0;
+    if (skip) BT_INFO("replay", "BOOTYTRAP_SKIP_DISPATCH: dispatches of %s are skipped\n",
+                      gpu_markers::pipeline_name(pipeline).c_str());
+    known.emplace(pipeline, skip);
+    return skip;
+}
+
 inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, const ReplayFunctions& vk,
                  LayoutTracker* tracker = nullptr, std::uint32_t* open_labels = nullptr) {
     std::uint32_t own_labels = 0;
@@ -4339,7 +4359,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                               ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
                                               ind->count_buffer ? p.counted_dispatch.offset : arguments, marker_slot,
                                               std::uint32_t(i));
-                    for (std::uint32_t k = 0; k < ind->max_count; ++k) {
+                    for (std::uint32_t k = 0; k < ind->max_count && !skip_dispatch(std::uintptr_t(ind->pipeline)); ++k) {
                         bootytrap::stats::indirect_dispatches.hit();
                         vk.dispatch_indirect(command_buffer,
                             ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
@@ -4445,7 +4465,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             if (gpu_markers::table_snapshot)
                 gpu_markers::table_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,
                                             std::uint32_t(i));
-            vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
+            if (!skip_dispatch(std::uintptr_t(dispatch->pipeline)))
+                vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
         } else if (const Draw* draw = detail::draw_state(command)) {
             const detail::PreparedDraw& d = prepared.draws[p.draw];
             constexpr VkAccessFlags color_access =
