@@ -21,6 +21,7 @@ carve/
 *.glb
 *.ogg
 *.wav
+*.bin
 
 # ---- build output and caches ----
 build/

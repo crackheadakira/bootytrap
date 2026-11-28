@@ -33,6 +33,7 @@
 #include "dstorage_xs_abi.h"
 #include "zlib.h"
 #include "../src/dstorage_trace.h"
+#include "../src/bvh_probe.h"
 #include "../src/overlay_stats.h"
 #include "../src/diag_log.h"
 #include "../src/bcpack.h"
@@ -967,6 +968,7 @@ private:
                        : E_DSTORAGE_ACCESS_VIOLATION;
         }
         if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
+        bootytrap::bvh_probe::note(reinterpret_cast<std::uint64_t>(r.Destination), size, "dstorage");
         if (const rt::dstorage::VaWritten written = g_va_written.load(std::memory_order_acquire))
             written(reinterpret_cast<std::uint64_t>(r.Destination), size);
         return S_OK;

@@ -40,7 +40,11 @@ struct ListRecord {
     std::vector<std::uint8_t> kinds;
     std::vector<std::uintptr_t> pipelines;
     std::vector<std::array<std::uint32_t, 35>> user_data;  // per command: a dispatch's 32 user SGPRs and x, y, z
+    const void* queue = nullptr;  // the D3D12 queue (VulkanQueue) the list was recorded for
 };
+
+// The queue whose lists this thread records now (set by VulkanQueue around its emit)
+inline thread_local const void* recording_queue = nullptr;
 
 inline bool requested() {
     const char* v = std::getenv("BOOTYTRAP_GPU_MARKERS");
@@ -415,8 +419,8 @@ inline void start_stall_watch() {
                         continue;
                     const std::uint32_t d = slots[slot].done;
                     write_list_file(dir, r, d);
-                    BT_WARN("gpu markers", "list %llu has not finished, at command %u of %u (%ld ms after the oldest "
-                            "stopped): %s %s\n", (unsigned long long)r.serial, d, r.count, stall_ms,
+                    BT_WARN("gpu markers", "list %llu (queue %p) has not finished, at command %u of %u (%ld ms after "
+                            "the oldest stopped): %s %s\n", (unsigned long long)r.serial, r.queue, d, r.count, stall_ms,
                             kind_name(r.kinds[d]), pipeline_name(r.pipelines[d]).c_str());
                     if (std::uint32_t g[3]; d < r.count && r.kinds[d] == 21 && captured_args(r.serial, d, g))
                         BT_WARN("gpu markers", "list %llu command %u read group counts %u %u %u\n",
@@ -454,6 +458,7 @@ std::uint32_t begin(VkCommandBuffer cb, const Commands& commands, PipelineOf&& p
         std::lock_guard lock(records_mutex);
         ListRecord& r = records[slot];
         r.serial = serial;
+        r.queue = recording_queue;
         r.count = std::uint32_t(commands.size());
         r.kinds.resize(commands.size());
         r.pipelines.resize(commands.size());

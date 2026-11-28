@@ -9,6 +9,7 @@
 // ASSUMPTION: the attribute word is not decoded by the measured call sites (one passes 0x5e50000). Until a call
 // site shows the alignment/type fields, every block is 64-byte aligned (covers cache lines and SIMD) and a size of
 // zero is rounded up to one byte so the result is a stable, non-null pointer that XMemFree can release.
+#include "../src/bvh_probe.h"
 #include "../src/diag_log.h"
 #include <windows.h>
 #include <intrin.h>
@@ -1856,6 +1857,7 @@ bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_
             if (!it->second.view) return false;
             const std::size_t n = std::min<std::size_t>(physical::kPage - at, size - done);
             spans.push_back({static_cast<std::uint8_t*>(it->second.view) + f->offset + at, n});
+            if (write) bootytrap::bvh_probe::note_physical(f->section, f->offset + at, n, "dstorage physical pages");
             if (write && !f->slab)
                 written.push_back({0, f->section, f->offset, false, std::uint32_t(at), std::uint32_t(at + n)});
             done += n;

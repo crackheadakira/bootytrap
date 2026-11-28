@@ -1652,7 +1652,13 @@ public:
     void record_submit_locked(VkSemaphore progress, std::uint64_t value) {
         const auto ticket = submitted_ticket_.fetch_add(1, std::memory_order_acq_rel) + 1;
         retire_tickets_.record(ticket, progress, value);
+        if (progress) {
+            auto& last = last_submitted_[progress];
+            last = std::max(last, value);
+        }
     }
+    // Each queue's timeline and the last value submitted on it; submit_mutex held
+    const std::unordered_map<VkSemaphore, std::uint64_t>& last_submitted_locked() const { return last_submitted_; }
     void retire_queue_idle_locked(VkSemaphore progress) {
         retire_tickets_.queue_idle(progress);
     }
@@ -1840,6 +1846,7 @@ private:
     alignas(64) std::mutex views_mutex_;
     alignas(64) std::mutex submit_mutex_;
     std::function<std::uint64_t(VkQueue)> window_flush_;  // set_window_flush
+    std::unordered_map<VkSemaphore, std::uint64_t> last_submitted_;  // record_submit_locked
     VkSemaphore window_progress_ = VK_NULL_HANDLE;
     RetireTickets<VkSemaphore> retire_tickets_;
     std::atomic<std::uint64_t> submitted_ticket_{0};
@@ -2158,6 +2165,37 @@ public:
     // the lists as soon as the call returns).
     using PinFn = std::function<std::shared_ptr<void>()>;
 
+    // DEBUG (BOOTYTRAP_LABEL_TRACE=1): a held batch's label waits (R, address >= reference) and writes (W, address = value)
+    // in stream order, with the queue, to tell a fork/join inside one submission from a write another queue lost
+    void trace_held_labels(const char* what, const std::vector<CommandList>& lists) const {
+        if (!label_trace_on()) return;
+        std::string order;
+        unsigned shown = 0, lists_with = 0;
+        for (const CommandList& list : lists) {
+            bool any = false;
+            for (const Command& c : list.commands()) {
+                char item[64] = {};
+                if (const auto* w = std::get_if<LabelWait>(&c))
+                    std::snprintf(item, sizeof(item), " R%llx>=%llx", (unsigned long long)w->address,
+                                  (unsigned long long)w->reference);
+                else if (const auto* w = std::get_if<LabelWrite>(&c); w && !w->timestamp)
+                    std::snprintf(item, sizeof(item), " W%llx=%llx", (unsigned long long)w->address,
+                                  (unsigned long long)w->value);
+                if (!item[0]) continue;
+                any = true;
+                if (shown++ < 24) order += item;
+            }
+            if (any) {
+                ++lists_with;
+                order += " |";
+            }
+        }
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 20000)
+            BT_INFO("label trace", "queue %p holds %s of %zu list(s) at %lld ms; label ops in %u:%s\n",
+                    static_cast<const void*>(this), what, lists.size(), label_trace_ms(), lists_with, order.c_str());
+    }
+
     ReplayResult execute(std::span<const CommandList* const> lists, const PinFn& pin = {}) {
         // Outside state_mutex_; started on the compile pool, not compiled here (the batch is held until they are done)
         std::vector<std::shared_ptr<DeferredCompile>> compiles = context_.pending_compiles(lists);
@@ -2171,6 +2209,7 @@ public:
                 result = execute_split(lists, rest);
                 if (rest) {
                     if (pin) rest->pins.push_back(pin());
+                    trace_held_labels("the rest of a batch", rest->lists);
                     hold(std::move(*rest));
                     held = true;
                 }
@@ -2183,6 +2222,9 @@ public:
                 op.lists.reserve(lists.size());
                 for (const CommandList* list : lists) op.lists.push_back(*list);
                 if (pin) op.pins.push_back(pin());
+                trace_held_labels(compiles.empty() ? "a whole batch (queue already holding)"
+                                                   : "a whole batch (its pipelines compiling)",
+                                  op.lists);
                 if (!compiles.empty()) {
                     ++compile_stats_.held;
                     op.compiles = std::move(compiles);
@@ -2736,7 +2778,9 @@ private:
         std::uint32_t open_labels = 0;  // events may span the lists of one ExecuteCommandLists
         for (std::size_t i = 0; i < lists.size(); ++i) {
             const auto& list = prepared[i];
+            gpu_markers::recording_queue = this;
             emit(list, command_buffer, replay, &next_tracker, &open_labels);
+            gpu_markers::recording_queue = nullptr;
             wrote_readback |= list.wrote_readback;
             readback_stages |= list.readback_src_stages;
         }
@@ -2904,7 +2948,9 @@ private:
     void report(std::FILE* f) {
         std::unique_lock state(state_mutex_, std::defer_lock);
         for (int i = 0; i < 20 && !state.try_lock(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        std::fprintf(f, "queue %p: device lost %d, completed ticket %llu%s\n", static_cast<void*>(this),
+        static const char* const queue_kinds[] = {"direct", "compute", "copy"};
+        std::fprintf(f, "queue %p (%s, VkQueue %p, family %u): device lost %d, completed ticket %llu%s\n",
+                     static_cast<void*>(this), queue_kinds[std::min(2, int(kind_))], static_cast<void*>(queue_), family_,
                      int(context_.is_device_lost()), (unsigned long long)completed(),
                      state.owns_lock() ? "" : "; its state lock is held by another thread for over 200 ms");
         if (!state.owns_lock()) return;

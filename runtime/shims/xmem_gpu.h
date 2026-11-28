@@ -18,6 +18,9 @@ struct GpuPageEvent {
     // to the rest of the page in place stays (XboxBvhBuilder rehydrates BVHs inside streamed pool pages)
     std::uint32_t begin = 0;
     std::uint32_t end = 0x10000;
+    // Queue slot 31 without D3D12XBOX_PAGE_MAPPING_FLAG_NO_HAZARD: the console idles the GPU before the mapping
+    // changes, so the bind waits for all work submitted before it
+    bool hazard = false;
 };
 
 // The title memory slabs (runtime/src/title_memory.h) as XMem uses them, without Vulkan: `memory` is a VkDeviceMemory.

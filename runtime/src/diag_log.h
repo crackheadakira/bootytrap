@@ -121,6 +121,9 @@ inline bool end_capture_if_done(bool dumps_pending) {
 
 // src/diag_flow.cpp
 void install_bink_hooks(std::uint8_t* image_base);
+// DEBUG (crash A, BOOTYTRAP_BVH_OVERLAP=1): XboxBvhBuilder's build, prebuild and rehydrate imports wrapped; each
+// rehydrate Source checked against what builds recorded on the same list just before wrote (Dest, scratch)
+void install_bvh_overlap_hooks(std::uint8_t* image_base);
 void* wrap_api(const ::_GUID& class_id, void* inner);
 void note_open(const wchar_t* path, const void* caller);
 void note_file(const char* api, const wchar_t* path, unsigned long error, const void* caller);
