@@ -50,6 +50,27 @@ inline bool requested() {
 inline PFN_vkCmdWriteBufferMarkerAMD write = nullptr;
 inline VkBuffer buffer = VK_NULL_HANDLE;
 inline volatile Slot* slots = nullptr;
+// The group counts each indirect dispatch read, copied on the GPU just before it (a ring; tags say whose)
+constexpr std::uint32_t kArgSlots = 8192;
+struct ArgTag {
+    std::uint64_t serial;
+    std::uint32_t command;
+};
+inline VkBuffer arg_buffer = VK_NULL_HANDLE;
+inline volatile std::uint32_t* arg_words = nullptr;
+inline std::array<ArgTag, kArgSlots> arg_tags{};
+inline std::atomic<std::uint32_t> next_arg{0};
+inline PFN_vkCmdCopyBuffer copy_buffer = nullptr;
+inline PFN_vkCmdPipelineBarrier pipeline_barrier = nullptr;
+// DEBUG (BOOTYTRAP_BVH_SNAPSHOT=1, set by the Vulkan device): before each bvh/LeafRehydration dispatch, the bytes it
+// reads as the GPU sees them, copied on the GPU; checked once the GPU is past it (and at a stall)
+inline void (*bvh_snapshot)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs, std::uint32_t slot,
+                            std::uint32_t command) = nullptr;
+inline void (*bvh_snapshot_check)(bool stalled) = nullptr;
+inline void (*copy_snapshot)(std::uint64_t src_va, std::uint64_t dst_va, std::uint64_t size, std::uint32_t slot,
+                             std::uint32_t command) = nullptr;
+inline bool make_host_buffer(VkDeviceSize size, VkBuffer& out, VkDeviceMemory& memory, void*& mapped);
+inline void free_host_buffer(VkBuffer buffer, VkDeviceMemory memory);
 inline std::mutex records_mutex;
 inline std::vector<ListRecord> records;
 inline std::atomic<std::uint64_t> next_serial{1};
@@ -60,6 +81,8 @@ inline std::atomic<bool> reported{false};
 // the list as <capture dir>\\stall\\list_<serial>.txt and logs the pipeline it stopped at: a GPU reset can end the
 // process before a device loss is ever reported, and RADV's own hang report (RADV_DEBUG=hang) names no pipeline.
 inline void start_stall_watch();
+inline void start_fault_watch();
+inline bool captured_args(std::uint64_t serial, std::uint32_t command, std::uint32_t (&out)[3]);
 inline void write_list_file(const std::string& dir, const ListRecord& r, std::uint32_t done);
 
 inline void (*dump_inputs)(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) = nullptr;
@@ -119,6 +142,16 @@ inline const char* kind_name(std::uint8_t kind) {
 }
 
 // Creates the ring; the device must have VK_AMD_buffer_marker enabled.
+inline VkDevice g_device = VK_NULL_HANDLE;
+inline PFN_vkCreateBuffer g_create_buffer = nullptr;
+inline PFN_vkGetBufferMemoryRequirements g_requirements_of = nullptr;
+inline PFN_vkAllocateMemory g_allocate = nullptr;
+inline PFN_vkBindBufferMemory g_bind = nullptr;
+inline PFN_vkMapMemory g_map = nullptr;
+inline PFN_vkDestroyBuffer g_destroy_buffer = nullptr;
+inline PFN_vkFreeMemory g_free = nullptr;
+inline VkPhysicalDeviceMemoryProperties g_memory{};
+
 inline bool init(VkDevice device, PFN_vkGetDeviceProcAddr get, const VkPhysicalDeviceMemoryProperties& memory) {
     write = reinterpret_cast<PFN_vkCmdWriteBufferMarkerAMD>(get(device, "vkCmdWriteBufferMarkerAMD"));
     const auto create_buffer = reinterpret_cast<PFN_vkCreateBuffer>(get(device, "vkCreateBuffer"));
@@ -128,36 +161,195 @@ inline bool init(VkDevice device, PFN_vkGetDeviceProcAddr get, const VkPhysicalD
     const auto bind = reinterpret_cast<PFN_vkBindBufferMemory>(get(device, "vkBindBufferMemory"));
     const auto map = reinterpret_cast<PFN_vkMapMemory>(get(device, "vkMapMemory"));
     if (!write || !create_buffer || !requirements_of || !allocate || !bind || !map) return false;
-    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = kSlots * sizeof(Slot);
-    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (create_buffer(device, &info, nullptr, &buffer) != VK_SUCCESS) return false;
-    VkMemoryRequirements req{};
-    requirements_of(device, buffer, &req);
-    constexpr VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    std::uint32_t type = UINT32_MAX;
-    for (std::uint32_t i = 0; i < memory.memoryTypeCount && type == UINT32_MAX; ++i)
-        if ((req.memoryTypeBits >> i & 1) && (memory.memoryTypes[i].propertyFlags & want) == want &&
-            !(memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-            type = i;
-    if (type == UINT32_MAX) return false;
-    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = type;
-    VkDeviceMemory mem = VK_NULL_HANDLE;
+    copy_buffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(get(device, "vkCmdCopyBuffer"));
+    pipeline_barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(get(device, "vkCmdPipelineBarrier"));
+    g_device = device;
+    g_create_buffer = create_buffer;
+    g_requirements_of = requirements_of;
+    g_allocate = allocate;
+    g_bind = bind;
+    g_map = map;
+    g_destroy_buffer = reinterpret_cast<PFN_vkDestroyBuffer>(get(device, "vkDestroyBuffer"));
+    g_free = reinterpret_cast<PFN_vkFreeMemory>(get(device, "vkFreeMemory"));
+    g_memory = memory;
+    const auto host_buffer = [&](VkDeviceSize size, VkBuffer& out, void*& mapped) {
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = size;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (create_buffer(device, &info, nullptr, &out) != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        requirements_of(device, out, &req);
+        constexpr VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        std::uint32_t type = UINT32_MAX;
+        for (std::uint32_t i = 0; i < memory.memoryTypeCount && type == UINT32_MAX; ++i)
+            if ((req.memoryTypeBits >> i & 1) && (memory.memoryTypes[i].propertyFlags & want) == want &&
+                !(memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                type = i;
+        if (type == UINT32_MAX) return false;
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.allocationSize = req.size;
+        alloc.memoryTypeIndex = type;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (allocate(device, &alloc, nullptr, &mem) != VK_SUCCESS || bind(device, out, mem, 0) != VK_SUCCESS ||
+            map(device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+            return false;
+        std::memset(mapped, 0, size);
+        return true;
+    };
     void* mapped = nullptr;
-    if (allocate(device, &alloc, nullptr, &mem) != VK_SUCCESS || bind(device, buffer, mem, 0) != VK_SUCCESS ||
-        map(device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
-        return false;
-    std::memset(mapped, 0, kSlots * sizeof(Slot));
+    if (!host_buffer(kSlots * sizeof(Slot), buffer, mapped)) return false;
+    void* args = nullptr;
+    if (copy_buffer && pipeline_barrier && host_buffer(kArgSlots * 16, arg_buffer, args))
+        arg_words = static_cast<volatile std::uint32_t*>(args);
     records.resize(kSlots);
     slots = static_cast<volatile Slot*>(mapped);
     BT_INFO("gpu markers", "on: a marker after every replayed command, %u list slots\n", kSlots);
     start_stall_watch();
+    start_fault_watch();
     return true;
 }
 
 inline bool on() { return slots != nullptr; }
+
+// Fault watch: a sampler records, with the wall clock, each change in how far a recent list has got (the marker slots,
+// every millisecond); run-game.sh writes the kernel's timestamp of a GE1 page fault to <capture>\ge1-trigger, and the
+// lists the GPU had started and not finished at that moment are logged with the command each was at, and written to
+// <capture>\ge1-<n>. The fault does not stop the GPU (the read gets zeros), so a dump of what runs when the line
+// arrives, tens of ms later, would show other work.
+struct Progress {
+    std::int64_t us;  // system clock, microseconds since 1970: the kernel log's realtime stamps
+    std::uint64_t serial;
+    std::uint32_t done;
+};
+constexpr std::size_t kProgress = 1u << 20;
+inline std::mutex progress_mutex;
+inline std::vector<Progress> progress;  // a ring
+inline std::size_t progress_next = 0;
+
+inline std::int64_t wall_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+inline void report_fault_at(const std::string& dir, std::int64_t at_us, unsigned n) {
+    // Each list's last change at or before the fault, and whether it had started before it
+    std::unordered_map<std::uint64_t, std::uint32_t> state;
+    std::unordered_map<std::uint64_t, std::int64_t> first_seen;
+    std::size_t held = 0, nearby = 0;
+    std::int64_t oldest = INT64_MAX, newest = INT64_MIN;
+    {
+        std::lock_guard lock(progress_mutex);
+        const std::size_t size = progress.size();
+        for (std::size_t k = 0; k < size; ++k) {
+            const Progress& e = progress[(progress_next + k) % size];
+            if (!e.serial) continue;
+            ++held;
+            oldest = std::min(oldest, e.us);
+            newest = std::max(newest, e.us);
+            if (e.us > at_us - 50000 && e.us < at_us + 50000) ++nearby;
+            if (e.us > at_us) continue;
+            state[e.serial] = e.done;
+            first_seen.emplace(e.serial, e.us);
+        }
+    }
+    // Lists with progress within 5 ms either side: a list that starts and ends between two samples shows only as done
+    {
+        struct Near {
+            std::int64_t first_us = 0;
+            std::uint32_t before = ~0u, after = ~0u;
+        };
+        std::unordered_map<std::uint64_t, Near> around;
+        {
+            std::lock_guard lock(progress_mutex);
+            const std::size_t size = progress.size();
+            for (std::size_t k = 0; k < size; ++k) {
+                const Progress& e = progress[(progress_next + k) % size];
+                if (!e.serial || e.us < at_us - 5000 || e.us > at_us + 5000) continue;
+                Near& a = around[e.serial];
+                if (!a.first_us) a.first_us = e.us;
+                if (e.us <= at_us) a.before = e.done;
+                else if (a.after == ~0u) a.after = e.done;
+            }
+        }
+        char sub[32];
+        std::snprintf(sub, sizeof(sub), "\\ge1-%u-near", n);
+        std::lock_guard lock(records_mutex);
+        for (const auto& [serial, a] : around) {
+            const ListRecord& r = records[serial % kSlots];
+            if (r.serial != serial || !r.count || r.kinds.size() < r.count || r.pipelines.size() < r.count) continue;
+            const std::uint32_t at = a.before != ~0u ? a.before : 0;
+            BT_WARN("gpu markers", "GE1 fault %u near: list %llu (%u commands), %s %u, %s %u, first seen %+lld us; at "
+                    "command %u: %s %s\n", n, (unsigned long long)serial, r.count, "done before", a.before == ~0u ? 0 : a.before,
+                    "after", a.after == ~0u ? r.count : a.after, (long long)(a.first_us - at_us), std::min(at, r.count - 1),
+                    kind_name(r.kinds[std::min(at, r.count - 1)]), pipeline_name(r.pipelines[std::min(at, r.count - 1)]).c_str());
+            write_list_file(dir + sub, r, at);
+        }
+    }
+    BT_WARN("gpu markers", "GE1 fault %u: %zu progress records from %lld to %lld us (fault %lld us after the oldest, "
+            "%lld us before the newest, now %lld), %zu within 50 ms of it\n", n, held, (long long)oldest,
+            (long long)newest, (long long)(at_us - oldest), (long long)(newest - at_us), (long long)wall_us(), nearby);
+    char sub[32];
+    std::snprintf(sub, sizeof(sub), "\\ge1-%u", n);
+    const std::string out = dir + sub;
+    std::size_t shown = 0;
+    std::lock_guard lock(records_mutex);
+    for (const auto& [serial, done] : state) {
+        const ListRecord& r = records[serial % kSlots];
+        if (r.serial != serial || done >= r.count || r.kinds.size() < r.count || r.pipelines.size() < r.count)
+            continue;  // finished by then, or its record reused since
+        const std::int64_t age_ms = (at_us - first_seen[serial]) / 1000;
+        BT_WARN("gpu markers", "GE1 fault %u: list %llu was at command %u of %u (seen %lld ms before): %s %s\n", n,
+                (unsigned long long)serial, done, r.count, (long long)age_ms, kind_name(r.kinds[done]),
+                pipeline_name(r.pipelines[done]).c_str());
+        write_list_file(out, r, done);
+        ++shown;
+    }
+    BT_WARN("gpu markers", "GE1 fault %u at %lld us: %zu list(s) in flight, their commands in %s\n", n,
+            (long long)at_us, shown, out.c_str());
+}
+
+inline void start_fault_watch() {
+    const char* dir_env = std::getenv("BOOTYTRAP_CAPTURE_DIR");
+    if (!dir_env || !*dir_env) return;
+    progress.assign(kProgress, Progress{});
+    const std::string dir = dir_env;
+    std::thread([] {
+        std::vector<std::uint32_t> last(kSlots, ~0u);
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const std::uint64_t end = next_serial.load(std::memory_order_relaxed);
+            const std::uint64_t begin = end > 1024 ? end - 1024 : 1;
+            const std::int64_t now = wall_us();
+            for (std::uint64_t serial = begin; serial < end; ++serial) {
+                const std::uint32_t slot = std::uint32_t(serial % kSlots);
+                if (slots[slot].started != std::uint32_t(serial)) continue;
+                const std::uint32_t done = slots[slot].done;
+                const std::uint32_t key = done ^ (std::uint32_t(serial) << 20);
+                if (last[slot] == key) continue;
+                last[slot] = key;
+                std::lock_guard lock(progress_mutex);
+                progress[progress_next] = {now, serial, done};
+                progress_next = (progress_next + 1) % progress.size();
+            }
+        }
+    }).detach();
+    std::thread([dir] {
+        const std::string trigger = dir + "\\ge1-trigger";
+        unsigned n = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            std::FILE* f = std::fopen(trigger.c_str(), "r");
+            if (!f) continue;
+            long long us = 0;
+            std::vector<long long> stamps;
+            while (std::fscanf(f, "%lld", &us) == 1) stamps.push_back(us);
+            std::fclose(f);
+            std::remove(trigger.c_str());
+            for (const long long t : stamps) report_fault_at(dir, t, ++n);
+        }
+    }).detach();
+    BT_INFO("gpu markers", "fault watch on: list progress sampled every 1 ms for GE1 faults\n");
+}
 
 inline void start_stall_watch() {
     const char* dir = std::getenv("BOOTYTRAP_CAPTURE_DIR");
@@ -173,6 +365,7 @@ inline void start_stall_watch() {
         auto since = std::chrono::steady_clock::now();
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(std::min(200L, stall_ms / 4)));
+            if (bvh_snapshot_check) bvh_snapshot_check(false);
             // The oldest list that started and has not finished
             std::uint64_t oldest = 0;
             std::uint32_t at = 0;
@@ -215,6 +408,9 @@ inline void start_stall_watch() {
                     BT_WARN("gpu markers", "list %llu has not finished, at command %u of %u (%ld ms after the oldest "
                             "stopped): %s %s\n", (unsigned long long)r.serial, d, r.count, stall_ms,
                             kind_name(r.kinds[d]), pipeline_name(r.pipelines[d]).c_str());
+                    if (std::uint32_t g[3]; d < r.count && r.kinds[d] == 21 && captured_args(r.serial, d, g))
+                        BT_WARN("gpu markers", "list %llu command %u read group counts %u %u %u\n",
+                                (unsigned long long)r.serial, d, g[0], g[1], g[2]);
                     const bool dispatch = r.kinds[d] == 23 || (r.kinds[d] == 21 && r.user_data[d][34] == ~0u);
                     if (dispatch && !stuck_pipeline && d < r.user_data.size()) {
                         stuck_data = r.user_data[d];
@@ -222,6 +418,7 @@ inline void start_stall_watch() {
                     }
                 }
             }
+            if (bvh_snapshot_check) bvh_snapshot_check(true);
             // The stuck dispatch's inputs, once a run, while the GPU still holds them: a hang the kernel resets
             // without the title seeing a device loss (sp135) leaves no gpu-hang dump otherwise. Its own thread: the
             // dump takes the submit mutex, which a stuck submission may hold.
@@ -264,6 +461,35 @@ inline void reached(VkCommandBuffer cb, std::uint32_t slot, std::uint32_t comple
     write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buffer, slot * sizeof(Slot) + 4, completed);
 }
 
+// Copies an indirect dispatch's group counts as the GPU sees them, after the writes before it
+inline void capture_args(VkCommandBuffer cb, VkBuffer source, VkDeviceSize offset, std::uint32_t slot,
+                         std::uint32_t command) {
+    if (slot >= kSlots || !arg_words) return;
+    const std::uint32_t at = next_arg.fetch_add(1) % kArgSlots;
+    {
+        std::lock_guard lock(records_mutex);
+        arg_tags[at] = {records[slot].serial, command};
+    }
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr,
+                     0, nullptr);
+    const VkBufferCopy region{offset, VkDeviceSize(at) * 16, 12};
+    copy_buffer(cb, source, arg_buffer, 1, &region);
+}
+
+// The captured group counts of command `command` of list `serial`; records_mutex held
+inline bool captured_args(std::uint64_t serial, std::uint32_t command, std::uint32_t (&out)[3]) {
+    if (!arg_words) return false;
+    for (std::uint32_t k = 0; k < kArgSlots; ++k)
+        if (arg_tags[k].serial == serial && arg_tags[k].command == command) {
+            for (int c = 0; c < 3; ++c) out[c] = arg_words[k * 4 + c];
+            return true;
+        }
+    return false;
+}
+
 // One unfinished list as <dir>\\list_<serial>.txt, one line per command (dispatches: user SGPRs, then the group
 // counts), `done` marked as where it stopped. records_mutex held.
 inline void write_list_file(const std::string& dir, const ListRecord& r, std::uint32_t done) {
@@ -283,6 +509,8 @@ inline void write_list_file(const std::string& dir, const ListRecord& r, std::ui
             if (i < r.user_data.size() && (r.kinds[i] == 23 || (r.kinds[i] == 21 && r.user_data[i][34] == ~0u))) {
                 std::fprintf(f, " |");
                 for (std::uint32_t w : r.user_data[i]) std::fprintf(f, " %08x", w);
+                if (std::uint32_t g[3]; r.kinds[i] == 21 && captured_args(r.serial, i, g))
+                    std::fprintf(f, " | groups read %u %u %u", g[0], g[1], g[2]);
             } else if (i < r.user_data.size() && std::strcmp(kind_name(r.kinds[i]), "LabelWait") == 0) {
                 const auto& w = r.user_data[i];
                 const std::uint64_t address = w[0] | std::uint64_t(w[1]) << 32, reference = w[2] | std::uint64_t(w[3]) << 32;
@@ -298,6 +526,39 @@ inline void write_list_file(const std::string& dir, const ListRecord& r, std::ui
         }
     std::fclose(f);
     BT_WARN("gpu markers", "list %llu's commands are in %s%s\n", (unsigned long long)r.serial, dir.c_str(), name);
+}
+
+inline bool make_host_buffer(VkDeviceSize size, VkBuffer& out, VkDeviceMemory& memory, void*& mapped) {
+    if (!g_device || !g_create_buffer) return false;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = size;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (g_create_buffer(g_device, &info, nullptr, &out) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    g_requirements_of(g_device, out, &req);
+    constexpr VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    std::uint32_t type = UINT32_MAX;
+    for (std::uint32_t i = 0; i < g_memory.memoryTypeCount && type == UINT32_MAX; ++i)
+        if ((req.memoryTypeBits >> i & 1) && (g_memory.memoryTypes[i].propertyFlags & want) == want &&
+            !(g_memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            type = i;
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = type;
+    if (type == UINT32_MAX || g_allocate(g_device, &alloc, nullptr, &memory) != VK_SUCCESS) {
+        g_destroy_buffer(g_device, out, nullptr);
+        return false;
+    }
+    if (g_bind(g_device, out, memory, 0) != VK_SUCCESS || g_map(g_device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+        free_host_buffer(out, memory);
+        return false;
+    }
+    return true;
+}
+
+inline void free_host_buffer(VkBuffer buffer, VkDeviceMemory memory) {
+    if (buffer) g_destroy_buffer(g_device, buffer, nullptr);
+    if (memory) g_free(g_device, memory, nullptr);
 }
 
 // Once, at the first sign of a lost device: the lists the GPU started and did not finish, oldest first.
