@@ -7173,8 +7173,18 @@ private:
         {
             const CompileBudget::Hold hold(compile_budget(), spirv_bytes);
             const DeviceState::PipelineCacheRef cache = device_.lease_pipeline_cache();
+            // Reported as compile activity: the freeze watch waits for compiles, and graphics pipelines built on the
+            // submission path (format_variant) stop the presents meanwhile
+            std::string name = "graphics";
+            for (const Recipe::Code& code : r.codes)
+                if (code.entry) name += " " + code.entry->name;
+            const ULONGLONG start = GetTickCount64();
+            const std::uint64_t compile_id = bootytrap::stats::compile_started(name.c_str());
             if (vk.vkCreateGraphicsPipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
                 pipeline = VK_NULL_HANDLE;
+            bootytrap::stats::compile_finished(compile_id);
+            if (const ULONGLONG took = GetTickCount64() - start; took > 2000)
+                BT_INFO("d3d12", "%s pipeline compiled in %llu ms\n", name.c_str(), (unsigned long long)took);
         }
         destroy_modules();
         return pipeline;
