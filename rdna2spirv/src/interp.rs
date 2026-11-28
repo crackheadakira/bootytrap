@@ -489,6 +489,10 @@ pub struct Config {
     pub find: Vec<u32>,
     /// storage buffers bound by (descriptor set, binding): their contents are in `memory` at this address
     pub buffers: HashMap<(u32, u32), u64>,
+    /// image reads give zero and image writes do nothing (no image contents in a hang dump): control flow only
+    pub stub_images: bool,
+    /// result ids whose values lane 0 gets are recorded (Run::traced), the first 16 of each
+    pub trace: Vec<u32>,
 }
 
 impl Config {
@@ -505,6 +509,8 @@ impl Config {
             unmapped_zero: false,
             find: Vec::new(),
             buffers: HashMap::new(),
+            stub_images: false,
+            trace: Vec::new(),
         }
     }
 }
@@ -539,6 +545,8 @@ pub struct Run<'m> {
     pub unmapped: std::cell::RefCell<std::collections::BTreeMap<u64, (u32, u32, u32)>>,
     /// loads of a Config::find value: (address, value, lane, function, block label), the first 256
     pub found: std::cell::RefCell<Vec<(u64, u32, u32, u32, u32)>>,
+    /// lane 0's values of Config::trace ids, in order
+    pub traced: std::cell::RefCell<Vec<(u32, String)>>,
 }
 
 impl<'m> Run<'m> {
@@ -580,6 +588,7 @@ impl<'m> Run<'m> {
             block_steps: HashMap::new(),
             unmapped: Default::default(),
             found: Default::default(),
+            traced: Default::default(),
         }
     }
 
@@ -695,6 +704,12 @@ impl<'m> Run<'m> {
     }
 
     fn set(&mut self, l: usize, id: u32, v: Val) {
+        if self.cfg.trace.contains(&id) && self.lanes[l].index == 0 {
+            let mut t = self.traced.borrow_mut();
+            if t.iter().filter(|e| e.0 == id).count() < 16 {
+                t.push((id, format!("{v:?}")));
+            }
+        }
         self.frame(l).vals.insert(id, v);
     }
 
@@ -961,6 +976,14 @@ impl<'m> Run<'m> {
         let w = &inst.w;
         let m = self.m;
         match inst.op {
+            // Config::stub_images: image reads give zero, image writes do nothing (OpSampledImage, OpImageSample*,
+            // OpImageFetch, OpImageGather*, OpImageRead, OpImage, OpImageQuery*; OpImageWrite)
+            99 if self.cfg.stub_images => self.advance(l),
+            o if self.cfg.stub_images && (86..=107).contains(&o) => {
+                let z = self.m.zero(w[0]);
+                self.set(l, w[1], z);
+                self.advance(l);
+            }
             op::SELECTION_MERGE | op::LOOP_MERGE | op::MEMORY_BARRIER | op::NAME => self.advance(l),
             op::BRANCH => self.branch(l, w[0])?,
             op::BRANCH_CONDITIONAL => {
