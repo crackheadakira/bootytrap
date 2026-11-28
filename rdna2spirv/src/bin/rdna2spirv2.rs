@@ -328,10 +328,13 @@ fn produce_one(
         if !modules {
             return Ok(rdna2spirv::index::entry(path, &src, &emitted, meta));
         }
-        let bytes: Vec<u8> = emitted.words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let tmp = out.join(format!("{name}.spv.tmp"));
-        std::fs::write(&tmp, bytes).map_err(|e| format!("write: {e}"))?;
-        if validate {
+        let check = |words: &[u32]| -> Result<(), String> {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(&tmp, bytes).map_err(|e| format!("write: {e}"))?;
+            if !validate {
+                return Ok(());
+            }
             let exe = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".into());
             let v = std::process::Command::new(&exe)
                 .args([
@@ -342,15 +345,28 @@ fn produce_one(
                 .arg(&tmp)
                 .output()
                 .map_err(|e| format!("{exe}: {e}"))?;
-            if !v.status.success() {
-                let _ = std::fs::remove_file(&tmp);
-                let msg = String::from_utf8_lossy(&v.stderr)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_owned();
-                return Err(format!("INVALID: {msg}"));
+            if v.status.success() {
+                return Ok(());
             }
+            let _ = std::fs::remove_file(&tmp);
+            let msg = String::from_utf8_lossy(&v.stderr)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            Err(format!("INVALID: {msg}"))
+        };
+        let mut emitted = emitted;
+        if let Err(e) = check(&emitted.words) {
+            // Natural constructs the validator refuses: the block-number form instead
+            if emitted.info.control_flow != "structured" {
+                return Err(e);
+            }
+            emit::set_force_numbered(true);
+            let again = std::panic::catch_unwind(|| emit::translate_built(&src, &program, &s));
+            emit::set_force_numbered(false);
+            emitted = again.map_err(|_| "panic".to_string())??;
+            check(&emitted.words).map_err(|n| format!("{e}; block-number form: {n}"))?;
         }
         std::fs::rename(&tmp, &spv).map_err(|e| format!("rename: {e}"))?;
         Ok(rdna2spirv::index::entry(path, &src, &emitted, meta))

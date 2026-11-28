@@ -1680,6 +1680,19 @@ impl Lower<'_> {
                 self.m.emit(Op::Store, &[var, c]);
             }
             let n = &g.nodes[v];
+            // A loop header's merge goes in its first block, the back edge's target: the node's instructions can open
+            // blocks of their own (guarded side effects), so they follow in a body block (a guarded store in a loop
+            // header put OpLoopMerge in a later block and spirv-val refused the back edge)
+            if let Merge::Loop { merge, cont } = n.merge {
+                let body = self.m.id();
+                self.m.emit(
+                    Op::LoopMerge,
+                    &[labels[merge], labels[cont], LoopControl::None.word()],
+                );
+                self.m.emit(Op::Branch, &[body]);
+                self.m.emit(Op::Label, &[body]);
+                self.new_block();
+            }
             let branch_of = match n.origin {
                 Origin::Block(b) => {
                     self.block_body(b);
@@ -1694,16 +1707,15 @@ impl Lower<'_> {
                 (Term::Branch(a, c), None) if a != c => return Err("a branch with no block".into()),
                 _ => None,
             };
+            // A selection whose branch has one target (a Branch(a, a), or no condition left) selects nothing: no merge,
+            // spirv-val takes OpSelectionMerge only before OpBranchConditional or OpSwitch
+            let two_way = cond.is_some() || matches!(n.term, Term::Switch(_));
             match n.merge {
-                Merge::None => {}
-                Merge::Selection(m) => self.m.emit(
+                Merge::Selection(m) if two_way => self.m.emit(
                     Op::SelectionMerge,
                     &[labels[m], SelectionControl::None.word()],
                 ),
-                Merge::Loop { merge, cont } => self.m.emit(
-                    Op::LoopMerge,
-                    &[labels[merge], labels[cont], LoopControl::None.word()],
-                ),
+                _ => {}
             }
             match &n.term {
                 Term::Jump(t) => self.m.emit(Op::Branch, &[labels[*t]]),
