@@ -547,6 +547,15 @@ pub fn violations(g: &Graph) -> Vec<(usize, usize, usize)> {
             .filter(|&&(h, lm, _, _)| h != b && inside(b, h, lm))
             .min_by_key(|&&(_, _, _, size)| size);
         for v in members(b, m) {
+            // The enclosing loop's continue construct is not part of the selection, the back edge in it neither
+            // (a branch to the continue target from an arm is a continue), and nor is what follows the loop's merge (a
+            // branch there is a break): counting them sent loops whose latch branches to continue or exit, and code
+            // after such a loop, to the dispatch loop
+            if innermost.is_some_and(|&(_, lm, lc, _)| {
+                (reached(lc) && dom(lc, v)) || (reached(lm) && dom(lm, v))
+            }) {
+                continue;
+            }
             for &t in &succ[v] {
                 let ok = t == m
                     || inside(t, b, m)

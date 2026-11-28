@@ -76,6 +76,16 @@ pub fn set_emulate_wave64(on: bool) {
     EMULATE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+thread_local! {
+    static FORCE_NUMBERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The block-number form even where natural constructs would do: for a module whose natural form spirv-val refuses
+/// (rdna2spirv2 emits it again so), as the structurizer's check passes some shapes the validator does not
+pub fn set_force_numbered(on: bool) {
+    FORCE_NUMBERED.with(|f| f.set(on));
+}
+
 pub fn emulate_wave64() -> bool {
     EMULATE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -156,7 +166,7 @@ pub fn translate_built(
     }
     let lane = (|| {
         let g = crate::structurize::structurize(program.blocks.len(), s)?;
-        if crate::structurize::violations(&g).is_empty() {
+        if !FORCE_NUMBERED.with(|f| f.get()) && crate::structurize::violations(&g).is_empty() {
             return compute::compute_module(src, program, s, Some(&g), None, &[]);
         }
         let terms = crate::structurize::lane_terms(program.blocks.len(), s)?;
