@@ -9,6 +9,12 @@ pub enum Term {
 
     /// Arm `i` for edges whose `exit_arm` is `i` (a loop's exit dispatch)
     Switch(Vec<usize>),
+
+    /// On the route register: the case whose value it holds, else `default`
+    Route {
+        default: usize,
+        cases: Vec<(u32, usize)>,
+    },
     Return,
     Unreachable,
 }
@@ -30,6 +36,12 @@ pub enum Origin {
     Continue,
     Exit,
     DeadMerge,
+
+    /// Where the edges leaving a selection meet, sent on by the route register (route_exits)
+    Route,
+
+    /// The header of the loop of one iteration a selection runs in for route_exits
+    Once,
 }
 
 #[derive(Clone, Debug)]
@@ -42,13 +54,17 @@ pub struct Node {
     pub base: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub order: Vec<usize>,
 
     /// (node, successor slot) -> the arm of the exit dispatch that edge takes
     pub exit_arm: HashMap<(usize, usize), usize>,
+
+    /// (node, successor slot) -> the value that edge leaves in the route register
+    pub route_set: HashMap<(usize, usize), u32>,
+
     pub loops: usize,
     pub forwarders: usize,
     pub dead_merges: usize,
@@ -60,6 +76,9 @@ impl Term {
             Term::Jump(t) => vec![*t],
             Term::Branch(a, b) => vec![*a, *b],
             Term::Switch(arms) => arms.clone(),
+            Term::Route { default, cases } => std::iter::once(*default)
+                .chain(cases.iter().map(|&(_, t)| t))
+                .collect(),
             Term::Return | Term::Unreachable => vec![],
         }
     }
@@ -69,6 +88,8 @@ impl Term {
             Term::Jump(t) => *t = to,
             Term::Branch(a, b) => *(if slot == 0 { a } else { b }) = to,
             Term::Switch(arms) => arms[slot] = to,
+            Term::Route { default, .. } if slot == 0 => *default = to,
+            Term::Route { cases, .. } => cases[slot - 1].1 = to,
             Term::Return | Term::Unreachable => unreachable!("no successor slot {slot}"),
         }
     }
@@ -131,7 +152,11 @@ pub fn structurize_with_copies(
     st: &Structured,
     sizes: &[usize],
 ) -> Result<Graph, String> {
-    let mut base: Vec<(Origin, Term)> = lane_terms(blocks, st)?
+    structure_terms(lane_terms(blocks, st)?, sizes)
+}
+
+fn structure_terms(terms: Vec<Term>, sizes: &[usize]) -> Result<Graph, String> {
+    let mut base: Vec<(Origin, Term)> = terms
         .into_iter()
         .enumerate()
         .map(|(b, t)| (Origin::Block(b), t))
@@ -139,8 +164,12 @@ pub fn structurize_with_copies(
     let mut budget: usize = sizes.iter().sum();
     let mut g = build(&base)?;
     let mut first = usize::MAX;
+    let mut best: Option<(usize, Graph)> = None;
     for _ in 0..COPY_ROUNDS {
         let v = violations(&g);
+        if best.as_ref().is_none_or(|(n, _)| v.len() < *n) {
+            best = Some((v.len(), g.clone()));
+        }
         // Four times the violations it started with: diverging, the copies' successors reach more shared blocks (the large
         // FSPX programs, 178 to 1910 over ten rounds), and it takes the block-number form anyway. Some get worse for a
         // round before they converge, so a single worse round is no stop
@@ -192,6 +221,12 @@ pub fn structurize_with_copies(
             Err(_) => break, // a copy made the graph irreducible: keep the last good one
         };
     }
+    if let Some((n, b)) = best
+        && n < violations(&g).len()
+    {
+        g = b;
+    }
+    route(&mut g);
     Ok(g)
 }
 
@@ -398,10 +433,7 @@ fn normalize_loop(g: &mut Graph, h: usize) -> Result<(), String> {
         }
     }
     let merge = match targets.len() {
-        0 => {
-            g.dead_merges += 1;
-            g.add(Origin::DeadMerge, Term::Unreachable)
-        }
+        0 => g.add(Origin::DeadMerge, Term::Unreachable),
         1 => g.add(Origin::Exit, Term::Jump(targets[0])),
         _ => g.add(Origin::Exit, Term::Switch(targets.clone())),
     };
@@ -437,6 +469,7 @@ fn normalize_loop(g: &mut Graph, h: usize) -> Result<(), String> {
 
 fn selections(g: &mut Graph) -> Result<(), String> {
     let mut claimed: HashSet<usize> = HashSet::new();
+    let mut claimer: HashMap<usize, usize> = HashMap::new();
     let mut loop_parts: HashSet<usize> = HashSet::new();
     for n in &g.nodes {
         if let Merge::Loop { merge, cont } = n.merge {
@@ -455,44 +488,121 @@ fn selections(g: &mut Graph) -> Result<(), String> {
     let mut done: HashSet<usize> = HashSet::new();
     // Recomputed after a forwarding block, which moves post-dominators; a dead merge is an unreachable leaf and
     // changes neither tree
-    let mut trees: Option<(Vec<Option<usize>>, Vec<usize>, Vec<Option<usize>>, usize)> = None;
+    let mut trees: Option<(Tree, Vec<Option<usize>>, usize)> = None;
     loop {
-        let (idom, rpo, ipdom, exit) = trees.get_or_insert_with(|| {
+        let (tree, ipdom, exit) = trees.get_or_insert_with(|| {
             collapse(g);
             let succ = g.succ();
-            let (idom, rpo) = dominators(&succ, 0);
+            let tree = Tree::new(&succ);
             let (ipdom, exit) = post_dominators(&succ, &g.nodes);
-            (idom, rpo, ipdom, exit)
+            (tree, ipdom, exit)
         });
-        let Some(b) = rpo.iter().copied().find(|&b| {
-            !done.contains(&b) && matches!(g.nodes[b].term, Term::Branch(..) | Term::Switch(_))
+        let Some(b) = tree.rpo.iter().copied().find(|&b| {
+            !done.contains(&b)
+                && matches!(
+                    g.nodes[b].term,
+                    Term::Branch(..) | Term::Switch(_) | Term::Route { .. }
+                )
         }) else {
             return Ok(());
         };
         done.insert(b);
-        let pdom = match ipdom[b] {
-            Some(p) if p != *exit && p != b => Some(p),
-            _ => None,
+        let (pdom, rejoined) = match ipdom[b] {
+            Some(p) if p == *exit => (rejoin(g, tree, b), true),
+            Some(p) if p != b => (Some(p), false),
+            _ => (None, false),
         };
+        // A selection inside this one that took the merge first gives it up for a forwarding block of its own:
+        // forwarding this one's edges would take the inner one's with them, which then left it by the outer merge
+        if let Some(p) = pdom
+            && let Some(&c) = claimer.get(&p)
+            && c != b
+            && tree.dom(b, c)
+        {
+            let outer = outer_merges(&claimer, tree, c);
+            let idom = tree.idom.clone();
+            let f = forward(g, &idom, c, p, &outer);
+            g.nodes[c].merge = Merge::Selection(f);
+            claimed.insert(f);
+            claimer.insert(f, c);
+            claimed.remove(&p);
+            claimer.remove(&p);
+            trees = None;
+        }
+        let (tree, _, _) = trees.get_or_insert_with(|| {
+            collapse(g);
+            let succ = g.succ();
+            let tree = Tree::new(&succ);
+            let (ipdom, exit) = post_dominators(&succ, &g.nodes);
+            (tree, ipdom, exit)
+        });
         let merge = match pdom {
             Some(p)
-                if !loop_parts.contains(&p) && !claimed.contains(&p) && !headers.contains(&p) =>
+                if !rejoined
+                    && tree.dom(b, p)
+                    && !loop_parts.contains(&p)
+                    && !claimed.contains(&p)
+                    && !headers.contains(&p) =>
             {
                 p
             }
             Some(p) if !loop_parts.contains(&p) => {
-                let f = forward(g, idom, b, p);
+                let outer = outer_merges(&claimer, tree, b);
+                let idom = tree.idom.clone();
+                let f = forward(g, &idom, b, p, &outer);
                 trees = None;
                 f
             }
-            _ => {
-                g.dead_merges += 1;
-                g.add(Origin::DeadMerge, Term::Unreachable)
-            }
+            _ => g.add(Origin::DeadMerge, Term::Unreachable),
         };
         claimed.insert(merge);
+        claimer.insert(merge, b);
         g.nodes[b].merge = Merge::Selection(merge);
     }
+}
+
+// The merges of the selections around `b` already given one
+fn outer_merges(claimer: &HashMap<usize, usize>, tree: &Tree, b: usize) -> Vec<usize> {
+    claimer
+        .iter()
+        .filter(|&(&m, &h)| h != b && tree.inside(b, h, m))
+        .map(|(&m, _)| m)
+        .collect()
+}
+
+// Where a selection some of whose arms return goes on: the one block outside what it dominates that its blocks branch
+// to, leaving out the innermost loop's back edge, continue construct, merge and what follows it. Merging there (through
+// a forwarding block it dominates) keeps the code after an early return out of the selection; an unreachable merge
+// made all of it part of the selection, and its branch to the enclosing merge an edge leaving it
+fn rejoin(g: &Graph, tree: &Tree, b: usize) -> Option<usize> {
+    let innermost = g
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(h, n)| match n.merge {
+            Merge::Loop { merge, cont } if h != b && tree.inside(b, h, merge) => {
+                Some((h, merge, cont))
+            }
+            _ => None,
+        })
+        .max_by_key(|&(h, _, _)| tree.pre[h]);
+    let mut out = None;
+    for &v in tree.subtree(b) {
+        if innermost.is_some_and(|(_, lm, lc)| tree.dom(lc, v) || tree.dom(lm, v)) {
+            continue;
+        }
+        for t in g.nodes[v].term.succ() {
+            if tree.dom(b, t) || innermost.is_some_and(|(h, lm, lc)| t == h || t == lm || t == lc) {
+                continue;
+            }
+            match out {
+                None => out = Some(t),
+                Some(x) if x == t => {}
+                _ => return None,
+            }
+        }
+    }
+    out
 }
 
 // Immediate post-dominators with back edges cut (a continue block ends its loop body), and the virtual exit node
@@ -514,12 +624,18 @@ fn post_dominators(succ: &[Vec<usize>], nodes: &[Node]) -> (Vec<Option<usize>>, 
 }
 
 // A block that takes over the edges into `p` from inside the construct `b` heads, so `b` merges there and `p` stays the
-// merge of the construct that claimed it
-fn forward(g: &mut Graph, idom: &[Option<usize>], b: usize, p: usize) -> usize {
+// merge of the construct that claimed it. What follows the merge of a construct around `b` is not in b's (an outer
+// selection whose other arm returns has its merge dominated by `b`)
+fn forward(g: &mut Graph, idom: &[Option<usize>], b: usize, p: usize, outer: &[usize]) -> usize {
     let f = g.add(Origin::Forward, Term::Jump(p));
-    g.forwarders += 1;
     for v in 0..g.nodes.len() - 1 {
-        if idom.get(v).copied().flatten().is_none() || !dominates(idom, b, v) || v == p {
+        if idom.get(v).copied().flatten().is_none()
+            || !dominates(idom, b, v)
+            || v == p
+            || outer
+                .iter()
+                .any(|&m| idom.get(m).copied().flatten().is_some() && dominates(idom, m, v))
+        {
             continue;
         }
         for (slot, t) in g.nodes[v].term.succ().into_iter().enumerate() {
@@ -531,17 +647,30 @@ fn forward(g: &mut Graph, idom: &[Option<usize>], b: usize, p: usize) -> usize {
     f
 }
 
-// A branch whose arms now meet at one block is a jump there, unless they pick different arms of an exit dispatch
+// A branch whose arms now meet at one block is a jump there, unless they pick different arms of an exit dispatch or
+// leave different routes; a route node's cases to its default go, and with them all of it but the jump
 fn collapse(g: &mut Graph) {
     for v in 0..g.nodes.len() {
         if let Term::Branch(a, b) = g.nodes[v].term
             && a == b
             && g.exit_arm.get(&(v, 0)) == g.exit_arm.get(&(v, 1))
+            && g.route_set.get(&(v, 0)) == g.route_set.get(&(v, 1))
         {
             g.nodes[v].term = Term::Jump(a);
             if let Some(arm) = g.exit_arm.remove(&(v, 0)) {
                 g.exit_arm.remove(&(v, 1));
                 g.exit_arm.insert((v, 0), arm);
+            }
+            if let Some(r) = g.route_set.remove(&(v, 0)) {
+                g.route_set.remove(&(v, 1));
+                g.route_set.insert((v, 0), r);
+            }
+        }
+        if let Term::Route { default, cases } = &mut g.nodes[v].term {
+            let d = *default;
+            cases.retain(|&(_, t)| t != d);
+            if cases.is_empty() {
+                g.nodes[v].term = Term::Jump(d);
             }
         }
     }
@@ -567,99 +696,752 @@ fn order(g: &mut Graph) {
         }
         i += 1;
     }
+    g.forwarders = order
+        .iter()
+        .filter(|&&v| g.nodes[v].origin == Origin::Forward)
+        .count();
+    g.dead_merges = order
+        .iter()
+        .filter(|&&v| g.nodes[v].origin == Origin::DeadMerge)
+        .count();
     g.order = order;
+}
+
+// The dominator tree in preorder: `a` dominates `v` exactly when v's number lies in a's subtree range
+struct Tree {
+    idom: Vec<Option<usize>>,
+    rpo: Vec<usize>,
+    pre: Vec<usize>,
+    end: Vec<usize>,
+    by_pre: Vec<usize>,
+}
+
+impl Tree {
+    fn new(succ: &[Vec<usize>]) -> Tree {
+        let n = succ.len();
+        let (idom, rpo) = dominators(succ, 0);
+        let mut kids = vec![Vec::new(); n];
+        for v in 0..n {
+            if let Some(p) = idom[v]
+                && p != v
+            {
+                kids[p].push(v);
+            }
+        }
+        let mut pre = vec![usize::MAX; n];
+        let mut end = vec![0; n];
+        let mut by_pre = Vec::with_capacity(n);
+        pre[0] = 0;
+        by_pre.push(0);
+        let mut stack = vec![(0usize, 0usize)];
+        while let Some(&mut (v, ref mut i)) = stack.last_mut() {
+            if let Some(&w) = kids[v].get(*i) {
+                *i += 1;
+                pre[w] = by_pre.len();
+                by_pre.push(w);
+                stack.push((w, 0));
+            } else {
+                end[v] = by_pre.len();
+                stack.pop();
+            }
+        }
+        Tree {
+            idom,
+            rpo,
+            pre,
+            end,
+            by_pre,
+        }
+    }
+
+    fn reached(&self, v: usize) -> bool {
+        self.idom.get(v).is_some_and(|d| d.is_some())
+    }
+
+    fn dom(&self, a: usize, v: usize) -> bool {
+        self.reached(a)
+            && self.reached(v)
+            && self.pre[a] <= self.pre[v]
+            && self.pre[v] < self.end[a]
+    }
+
+    fn subtree(&self, a: usize) -> &[usize] {
+        if !self.reached(a) {
+            return &[];
+        }
+        &self.by_pre[self.pre[a]..self.end[a]]
+    }
+
+    fn inside(&self, v: usize, h: usize, m: usize) -> bool {
+        self.dom(h, v) && !self.dom(m, v)
+    }
+}
+
+// The selections and loops of a structured graph, by dominance
+struct Shape {
+    succ: Vec<Vec<usize>>,
+    t: Tree,
+    loop_parts: HashSet<usize>,
+    /// (header, merge, the innermost enclosing loop's merge and continue target)
+    sels: Vec<(usize, usize, Option<(usize, usize)>)>,
+    sel_of: HashMap<usize, usize>,
+}
+
+impl Shape {
+    fn new(g: &Graph) -> Shape {
+        let succ = g.succ();
+        let t = Tree::new(&succ);
+        let mut loop_parts = HashSet::new();
+        let loops: Vec<(usize, usize, usize, usize)> = g
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(h, n)| match n.merge {
+                Merge::Loop { merge, cont } if t.reached(h) => {
+                    loop_parts.extend([h, merge, cont]);
+                    let size = t.subtree(h).iter().filter(|&&v| !t.dom(merge, v)).count();
+                    Some((h, merge, cont, size))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut sels = Vec::new();
+        let mut sel_of = HashMap::new();
+        for (b, n) in g.nodes.iter().enumerate() {
+            let Merge::Selection(m) = n.merge else {
+                continue;
+            };
+            if !t.reached(b) {
+                continue;
+            }
+            let innermost = loops
+                .iter()
+                .filter(|&&(h, lm, _, _)| h != b && t.inside(b, h, lm))
+                .min_by_key(|&&(_, _, _, size)| size)
+                .map(|&(_, lm, lc, _)| (lm, lc));
+            sel_of.insert(b, sels.len());
+            sels.push((b, m, innermost));
+        }
+        Shape {
+            succ,
+            t,
+            loop_parts,
+            sels,
+            sel_of,
+        }
+    }
+
+    // The enclosing loop's continue construct is not part of the selection, the back edge in it neither (a branch to
+    // the continue target from an arm is a continue), and nor is what follows the loop's merge (a branch there is a
+    // break): counting them sent loops whose latch branches to continue or exit, and code after such a loop, to the
+    // dispatch loop
+    fn member(&self, s: usize, v: usize) -> bool {
+        let (h, m, lp) = self.sels[s];
+        self.t.inside(v, h, m) && !lp.is_some_and(|(lm, lc)| self.t.dom(lc, v) || self.t.dom(lm, v))
+    }
+
+    fn legal(&self, s: usize, to: usize) -> bool {
+        let (h, m, lp) = self.sels[s];
+        to == m || self.t.inside(to, h, m) || lp.is_some_and(|(lm, lc)| to == lm || to == lc)
+    }
+
+    fn violations(&self) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        for (s, &(h, _, _)) in self.sels.iter().enumerate() {
+            let mut members: Vec<usize> = self
+                .t
+                .subtree(h)
+                .iter()
+                .copied()
+                .filter(|&v| self.member(s, v))
+                .collect();
+            members.sort_unstable();
+            for &v in &members {
+                for &to in &self.succ[v] {
+                    if !self.legal(s, to) {
+                        out.push((h, v, to));
+                    }
+                }
+            }
+            // An edge into the construct from outside other than to its header: from what follows its merge, to a
+            // block the header still dominates
+            for &v in self.t.subtree(h) {
+                if self.member(s, v) || self.t.dom(h, v) && !self.t.reached(v) {
+                    continue;
+                }
+                for &to in &self.succ[v] {
+                    if to != h && self.member(s, to) && !self.t.dom(to, v) {
+                        out.push((h, v, to));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // An edge of violations() that enters the selection instead of leaving it
+    fn enters(&self, h: usize, v: usize, to: usize) -> bool {
+        let s = self.sel_of[&h];
+        !self.member(s, v) && self.member(s, to)
+    }
+
+    // The selections `v` is a member of, innermost first
+    fn enclosing(&self, v: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut a = v;
+        loop {
+            if let Some(&s) = self.sel_of.get(&a)
+                && self.member(s, v)
+            {
+                out.push(s);
+            }
+            match self.t.idom[a] {
+                Some(p) if p != a => a = p,
+                _ => return out,
+            }
+        }
+    }
 }
 
 /// Edges that leave a selection other than to its merge or to the innermost enclosing loop's merge or continue
 /// target, as (selection header, edge source, edge target)
 pub fn violations(g: &Graph) -> Vec<(usize, usize, usize)> {
-    let succ = g.succ();
-    let n = succ.len();
-    if n == 0 {
+    if g.nodes.is_empty() {
         return Vec::new();
     }
-    let (idom, _) = dominators(&succ, 0);
-    let reached = |v: usize| idom[v].is_some();
-    // Dominator tree preorder: `a` dominates `v` exactly when v's number lies in a's subtree range
-    let mut kids = vec![Vec::new(); n];
-    for v in 0..n {
-        if let Some(p) = idom[v]
-            && p != v
-        {
-            kids[p].push(v);
-        }
+    Shape::new(g).violations()
+}
+
+/// At most this many rounds of route_exits, and this many in a row that leave no fewer violations
+const ROUTE_ROUNDS: usize = 64;
+const ROUTE_STALE: usize = 4;
+
+// route_exits until no edge leaves its selections the wrong way, keeping the graph with the fewest that do
+fn route(g: &mut Graph) {
+    let mut best_v = violations(g).len();
+    if best_v == 0 {
+        return;
     }
-    let mut pre = vec![usize::MAX; n];
-    let mut end = vec![0; n];
-    let mut by_pre = Vec::with_capacity(n);
-    pre[0] = 0;
-    by_pre.push(0);
-    let mut stack = vec![(0usize, 0usize)];
-    while let Some(&mut (v, ref mut i)) = stack.last_mut() {
-        if let Some(&w) = kids[v].get(*i) {
-            *i += 1;
-            pre[w] = by_pre.len();
-            by_pre.push(w);
-            stack.push((w, 0));
+    let mut best = g.clone();
+    let mut stale = 0;
+    for _ in 0..ROUTE_ROUNDS {
+        if !route_exits(g) {
+            break;
+        }
+        reset_selections(g);
+        if selections(g).is_err() {
+            break;
+        }
+        let v = violations(g).len();
+        if v < best_v {
+            best_v = v;
+            best = g.clone();
+            stale = 0;
+            if v == 0 {
+                break;
+            }
         } else {
-            end[v] = by_pre.len();
-            stack.pop();
+            stale += 1;
+            if stale >= ROUTE_STALE {
+                break;
+            }
         }
     }
-    let dom = |a: usize, v: usize| pre[a] <= pre[v] && pre[v] < end[a];
-    let inside =
-        |v: usize, h: usize, m: usize| reached(v) && dom(h, v) && !(reached(m) && dom(m, v));
-    let members = |h: usize, m: usize| {
-        let mut out: Vec<usize> = by_pre[pre[h]..end[h]]
+    *g = best;
+    case_blocks(g);
+    order(g);
+}
+
+// A switch's targets lie in its construct (or are its merge): a route node's edge to what it does not dominate, the
+// break to an outer loop's merge, goes through a block of its own
+fn case_blocks(g: &mut Graph) {
+    let tree = Tree::new(&g.succ());
+    for r in 0..g.nodes.len() {
+        if !tree.reached(r) || !matches!(g.nodes[r].term, Term::Route { .. }) {
+            continue;
+        }
+        let merge = match g.nodes[r].merge {
+            Merge::Selection(m) => Some(m),
+            _ => None,
+        };
+        for (slot, w) in g.nodes[r].term.succ().into_iter().enumerate() {
+            if Some(w) != merge && !tree.dom(r, w) {
+                let stub = g.add(Origin::Forward, Term::Jump(w));
+                g.nodes[r].term.retarget(slot, stub);
+            }
+        }
+    }
+}
+
+/// One round: a selection some edge leaves the wrong way runs inside a loop of one iteration, whose merge is a route
+/// node: every edge out of the selection becomes a break to it, with the target's node number + 1 in the route register
+/// (0 for the selection's own merge), and the route node branches on to the target. The selection wrapped is the
+/// outermost one the edge may not leave. A target that is a join inside the innermost selection all its edges come
+/// from (`if (a) X; else if (b) X; else Y`, X in neither arm's construct) moves after that selection, behind the route
+/// node, with what it dominates. False when nothing changed
+fn route_exits(g: &mut Graph) -> bool {
+    if g.nodes.is_empty() {
+        return false;
+    }
+    let shape = Shape::new(g);
+    let viol = shape.violations();
+    if viol.is_empty() {
+        return false;
+    }
+    let tree = &shape.t;
+    let n = g.nodes.len();
+    let mut preds: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for v in 0..n {
+        if tree.reached(v) {
+            for (slot, &w) in shape.succ[v].iter().enumerate() {
+                preds[w].push((v, slot));
+            }
+        }
+    }
+    // Selection -> the targets that move behind its route node
+    let mut wraps: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut lifts: HashMap<usize, Option<usize>> = HashMap::new();
+    for &(h, v, t) in &viol {
+        if shape.enters(h, v, t) {
+            let movable = t != 0
+                && !shape.loop_parts.contains(&t)
+                && !matches!(
+                    g.nodes[t].origin,
+                    Origin::Route | Origin::Exit | Origin::Continue
+                );
+            if movable {
+                let w = wraps.entry(shape.sel_of[&h]).or_default();
+                if !w.contains(&t) {
+                    w.push(t);
+                }
+            }
+            continue;
+        }
+        let tp: Vec<usize> = preds[t]
             .iter()
-            .copied()
-            .filter(|&v| !(reached(m) && dom(m, v)))
+            .map(|&(p, _)| p)
+            .filter(|&p| !tree.dom(t, p))
             .collect();
-        out.sort_unstable();
-        out
+        let lift = *lifts.entry(t).or_insert_with(|| {
+            (t != 0
+                && !shape.loop_parts.contains(&t)
+                && !matches!(
+                    g.nodes[t].origin,
+                    Origin::Route | Origin::Exit | Origin::Continue
+                ))
+            .then(|| {
+                shape
+                    .enclosing(tp[0])
+                    .into_iter()
+                    .find(|&s| tp.iter().all(|&q| shape.member(s, q)))
+            })
+            .flatten()
+            .filter(|&s| {
+                let (h, m, _) = shape.sels[s];
+                tree.inside(t, h, m)
+            })
+        });
+        match lift {
+            Some(c) => {
+                let w = wraps.entry(c).or_default();
+                if !w.contains(&t) {
+                    w.push(t);
+                }
+            }
+            None => {
+                let Some(s) = shape
+                    .enclosing(v)
+                    .into_iter()
+                    .filter(|&s| !shape.legal(s, t))
+                    .last()
+                else {
+                    continue;
+                };
+                wraps.entry(s).or_default();
+            }
+        }
+    }
+    // Only the outermost of nested ones this round
+    let chosen: Vec<usize> = wraps
+        .keys()
+        .copied()
+        .filter(|&s| {
+            let h = shape.sels[s].0;
+            !wraps.keys().any(|&o| o != s && shape.member(o, h))
+        })
+        .collect();
+    if chosen.is_empty() {
+        return false;
+    }
+    // In a fixed order: the same program gives the same module, which the shader caches key on
+    let mut chosen = chosen;
+    chosen.sort_unstable();
+    for s in chosen {
+        wrap(g, &shape, &preds, s, &wraps[&s]);
+    }
+    true
+}
+
+fn wrap(g: &mut Graph, shape: &Shape, preds: &[Vec<(usize, usize)>], s: usize, moved: &[usize]) {
+    let tree = &shape.t;
+    let (header_of, m, _) = shape.sels[s];
+    let mut h = header_of;
+    // The entry stays node 0 and a loop's merge where its breaks go: the branch moves to a block of its own, as a loop
+    // header's does, and the new loop starts there
+    let split = h == 0 || shape.loop_parts.contains(&h);
+    if split {
+        let term = std::mem::replace(&mut g.nodes[h].term, Term::Unreachable);
+        let origin = match g.nodes[h].origin {
+            Origin::Block(b) => Origin::Branch(b),
+            o => o,
+        };
+        let b = g.add(origin, term);
+        g.nodes[b].base = g.nodes[h].base;
+        for slot in 0..g.nodes[b].term.succ().len() {
+            if let Some(a) = g.exit_arm.remove(&(h, slot)) {
+                g.exit_arm.insert((b, slot), a);
+            }
+            if let Some(r) = g.route_set.remove(&(h, slot)) {
+                g.route_set.insert((b, slot), r);
+            }
+        }
+        h = b;
+    }
+    let default = if matches!(g.nodes[m].origin, Origin::DeadMerge) || moved.contains(&m) {
+        usize::MAX
+    } else {
+        m
     };
-    let loops: Vec<(usize, usize, usize, usize)> = g
-        .nodes
+    let lm = g.add(
+        Origin::Route,
+        Term::Route {
+            default,
+            cases: Vec::new(),
+        },
+    );
+    let header = g.add(Origin::Once, Term::Jump(h));
+    let cont = g.add(Origin::Continue, Term::Jump(header));
+    g.nodes[header].merge = Merge::Loop { merge: lm, cont };
+    g.loops += 1;
+    if split {
+        g.nodes[header_of].term = Term::Jump(header);
+    } else {
+        for &(p, slot) in &preds[h] {
+            g.nodes[p].term.retarget(slot, header);
+        }
+    }
+    let mut members: Vec<usize> = tree
+        .subtree(header_of)
         .iter()
-        .enumerate()
-        .filter_map(|(h, n)| match n.merge {
-            Merge::Loop { merge, cont } if reached(h) => {
-                Some((h, merge, cont, members(h, merge).len()))
+        .copied()
+        .filter(|&v| {
+            shape.member(s, v)
+                && !(split && v == header_of)
+                && !moved.iter().any(|&t| tree.dom(t, v))
+        })
+        .collect();
+    if split {
+        members.push(h);
+    }
+    for v in members {
+        let now = g.nodes[v].term.succ();
+        for (slot, w) in now.into_iter().enumerate() {
+            // An edge another wrap of this round moved waits for the next
+            if v < shape.succ.len() && shape.succ[v].get(slot) != Some(&w) {
+                continue;
+            }
+            // The enclosing loop's continue target and merge too: inside the new loop they are no break or continue
+            let leaves = moved.contains(&w) || (w != lm && w != h && !shape.member(s, w));
+            if !leaves {
+                continue;
+            }
+            // A value this edge already leaves for a route node further on stays: the break goes to a block that sets
+            // it again on the way there
+            let carried = match &g.nodes[v].term {
+                Term::Route { cases, .. } if slot > 0 => Some(cases[slot - 1].0),
+                Term::Route { .. } => None,
+                _ => g.route_set.get(&(v, slot)).copied(),
+            };
+            let w = match carried {
+                Some(r) => {
+                    let stub = g.add(Origin::Forward, Term::Jump(w));
+                    g.route_set.insert((stub, 0), r);
+                    stub
+                }
+                None => w,
+            };
+            let value = if w == m && !moved.contains(&w) {
+                0
+            } else {
+                w as u32 + 1
+            };
+            if value != 0
+                && let Term::Route { cases, .. } = &mut g.nodes[lm].term
+                && !cases.iter().any(|&(k, _)| k == value)
+            {
+                cases.push((value, w));
+            }
+            redirect(g, v, slot, lm, value);
+        }
+    }
+    if let Term::Route { default, cases } = &mut g.nodes[lm].term
+        && *default == usize::MAX
+    {
+        *default = cases.first().map_or(m, |&(_, t)| t);
+    }
+}
+
+// Send one edge to a route node with `value`: a route node passes the value it switched on, so its edge only goes
+// there directly when that is the value
+fn redirect(g: &mut Graph, v: usize, slot: usize, to: usize, value: u32) {
+    if let Term::Route { cases, .. } = &g.nodes[v].term {
+        let carried = if slot == 0 { 0 } else { cases[slot - 1].0 };
+        if carried != value {
+            let stub = g.add(Origin::Forward, Term::Jump(to));
+            g.route_set.insert((stub, 0), value);
+            g.nodes[v].term.retarget(slot, stub);
+            return;
+        }
+    } else {
+        g.route_set.insert((v, slot), value);
+    }
+    g.nodes[v].term.retarget(slot, to);
+}
+
+// Selections are made again after route_exits: their merges go, and so do the forwarding blocks that only pass an edge
+// on (selections makes the ones still needed)
+fn reset_selections(g: &mut Graph) {
+    for n in &mut g.nodes {
+        if matches!(n.merge, Merge::Selection(_)) {
+            n.merge = Merge::None;
+        }
+    }
+    let n = g.nodes.len();
+    let fwd: Vec<Option<usize>> = (0..n)
+        .map(|f| match (g.nodes[f].origin, &g.nodes[f].term) {
+            (Origin::Forward, Term::Jump(p))
+                if !g.route_set.contains_key(&(f, 0)) && !g.exit_arm.contains_key(&(f, 0)) =>
+            {
+                Some(*p)
             }
             _ => None,
         })
         .collect();
-    let mut out = Vec::new();
-    for (b, n) in g.nodes.iter().enumerate() {
-        let Merge::Selection(m) = n.merge else {
-            continue;
-        };
-        if !reached(b) {
+    let resolve = |mut v: usize| {
+        for _ in 0..n {
+            match fwd[v] {
+                Some(p) => v = p,
+                None => break,
+            }
+        }
+        v
+    };
+    for v in 0..n {
+        if fwd[v].is_some() {
             continue;
         }
-        let innermost = loops
-            .iter()
-            .filter(|&&(h, lm, _, _)| h != b && inside(b, h, lm))
-            .min_by_key(|&&(_, _, _, size)| size);
-        for v in members(b, m) {
-            // The enclosing loop's continue construct is not part of the selection, the back edge in it neither
-            // (a branch to the continue target from an arm is a continue), and nor is what follows the loop's merge (a
-            // branch there is a break): counting them sent loops whose latch branches to continue or exit, and code
-            // after such a loop, to the dispatch loop
-            if innermost.is_some_and(|&(_, lm, lc, _)| {
-                (reached(lc) && dom(lc, v)) || (reached(lm) && dom(lm, v))
-            }) {
-                continue;
-            }
-            for &t in &succ[v] {
-                let ok = t == m
-                    || inside(t, b, m)
-                    || innermost.is_some_and(|&(_, lm, lc, _)| t == lm || t == lc);
-                if !ok {
-                    out.push((b, v, t));
-                }
+        for (slot, t) in g.nodes[v].term.succ().into_iter().enumerate() {
+            let to = resolve(t);
+            if to != t {
+                g.nodes[v].term.retarget(slot, to);
             }
         }
     }
-    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    // The arm block `b` takes on its `k`th visit
+    fn decide(seed: u64, b: usize, k: usize) -> usize {
+        let mut r = Rng(seed ^ (b as u64).wrapping_mul(0x9e37_79b9) ^ (k as u64) << 40);
+        r.next();
+        (r.next() & 1) as usize
+    }
+
+    const STEPS: usize = 4000;
+
+    fn walk_terms(terms: &[Term], seed: u64) -> Vec<usize> {
+        let mut seen = vec![0; terms.len()];
+        let (mut v, mut out) = (0, Vec::new());
+        while out.len() < STEPS {
+            out.push(v);
+            let k = seen[v];
+            seen[v] += 1;
+            v = match terms[v] {
+                Term::Jump(t) => t,
+                Term::Branch(a, c) => [a, c][decide(seed, v, k)],
+                _ => break,
+            };
+        }
+        out
+    }
+
+    fn walk_graph(g: &Graph, blocks: usize, seed: u64) -> Vec<usize> {
+        let mut seen = vec![0; blocks];
+        let (mut v, mut out) = (0, Vec::new());
+        let (mut sel, mut route) = (0usize, 0u32);
+        let mut k = 0;
+        for _ in 0..STEPS * 64 {
+            if out.len() >= STEPS {
+                break;
+            }
+            let n = &g.nodes[v];
+            match n.origin {
+                Origin::Block(b) => {
+                    out.push(b);
+                    k = seen[b];
+                    seen[b] += 1;
+                }
+                Origin::Branch(b) => k = seen[b] - 1,
+                _ => {}
+            }
+            let slot = match &n.term {
+                Term::Jump(_) => 0,
+                Term::Branch(..) => {
+                    let (Origin::Block(b) | Origin::Branch(b)) = n.origin else {
+                        panic!("branch node {v} {:?}", n.origin)
+                    };
+                    decide(seed, b, k)
+                }
+                Term::Switch(_) => sel,
+                Term::Route { cases, .. } => cases
+                    .iter()
+                    .position(|&(c, _)| c == route)
+                    .map_or(0, |i| i + 1),
+                Term::Return | Term::Unreachable => break,
+            };
+            if let Some(&a) = g.exit_arm.get(&(v, slot)) {
+                sel = a;
+            }
+            // As the emitter stores it: a slot that sets nothing takes the first value another slot sets
+            let sets: Vec<u32> = (0..n.term.succ().len())
+                .filter_map(|s| g.route_set.get(&(v, s)).copied())
+                .collect();
+            if let Some(&r) = g.route_set.get(&(v, slot)).or(sets.first()) {
+                route = r;
+            }
+            v = n.term.succ()[slot];
+        }
+        out
+    }
+
+    // A forward graph with some loops: edges to later blocks, back edges from blocks their target dominates
+    fn random_terms(r: &mut Rng, n: usize) -> Vec<Term> {
+        let mut terms: Vec<Term> = (0..n)
+            .map(|i| {
+                if i + 1 == n {
+                    return Term::Return;
+                }
+                let far = |r: &mut Rng| i + 1 + r.below((n - i - 1).min(12));
+                match r.below(10) {
+                    0 => Term::Return,
+                    1..=4 => Term::Jump(far(r)),
+                    _ => {
+                        let (a, c) = (far(r), far(r));
+                        if a == c {
+                            Term::Jump(a)
+                        } else {
+                            Term::Branch(a, c)
+                        }
+                    }
+                }
+            })
+            .collect();
+        for _ in 0..r.below(4) {
+            let succ: Vec<Vec<usize>> = terms.iter().map(|t| t.succ()).collect();
+            let (idom, _) = dominators(&succ, 0);
+            let j = 1 + r.below(n - 1);
+            if idom[j].is_none() {
+                continue;
+            }
+            let Term::Jump(t) = terms[j] else { continue };
+            let mut h = j;
+            for _ in 0..r.below(4) {
+                if let Some(p) = idom[h].filter(|&p| p != 0) {
+                    h = p;
+                }
+            }
+            if h != 0 && h != t {
+                terms[j] = Term::Branch(h, t);
+            }
+        }
+        terms
+    }
+
+    #[test]
+    fn routed_graphs_take_the_lane_paths() {
+        let mut r = Rng(7);
+        let (mut structured, mut total) = (0, 0);
+        for case in 0..20000 {
+            let n = 4 + r.below(40);
+            let terms = random_terms(&mut r, n);
+            let sizes = vec![1000; n];
+            let Ok(g) = structure_terms(terms.clone(), &sizes) else {
+                continue;
+            };
+            total += 1;
+            if violations(&g).is_empty() {
+                structured += 1;
+            }
+            for seed in 0..8 {
+                let want = walk_terms(&terms, seed);
+                let got = walk_graph(&g, n, seed);
+                if got != want {
+                    for (i, n) in g.nodes.iter().enumerate() {
+                        let rs: Vec<_> = (0..4)
+                            .filter_map(|s| g.route_set.get(&(i, s)).map(|r| (s, *r)))
+                            .collect();
+                        let ea: Vec<_> = (0..4)
+                            .filter_map(|s| g.exit_arm.get(&(i, s)).map(|r| (s, *r)))
+                            .collect();
+                        eprintln!(
+                            "{i}: {:?} {:?} {:?} route {rs:?} arm {ea:?}",
+                            n.origin, n.merge, n.term
+                        );
+                    }
+                }
+                assert_eq!(got, want, "case {case} seed {seed} terms {terms:?}");
+            }
+        }
+        eprintln!("{structured} of {total} structured");
+        assert!(
+            structured * 10 >= total * 9,
+            "{structured} of {total} structured"
+        );
+    }
+
+    // if (a) X; else if (b) X; else Y, with X too large to copy
+    #[test]
+    fn shared_arm_is_structured() {
+        let terms = vec![
+            Term::Branch(2, 1),
+            Term::Branch(2, 3),
+            Term::Jump(4),
+            Term::Jump(4),
+            Term::Return,
+        ];
+        let g = structure_terms(terms.clone(), &[1000; 5]).unwrap();
+        assert!(violations(&g).is_empty());
+        for seed in 0..8 {
+            assert_eq!(walk_graph(&g, 5, seed), walk_terms(&terms, seed));
+        }
+    }
 }
