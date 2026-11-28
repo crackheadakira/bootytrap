@@ -100,7 +100,7 @@ fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 3 {
         eprintln!(
-            "usage: gpu_hang_replay <shader.spv> <dump dir> [--group N] [--wave 32|64] [--max-steps N] [--find HEX,HEX]"
+            "usage: gpu_hang_replay <shader.spv> <dump dir> [--group N] [--wave 32|64] [--max-steps N] [--find HEX,HEX] [--trace ID,ID]"
         );
         return ExitCode::from(2);
     }
@@ -127,7 +127,18 @@ fn main() -> ExitCode {
                 .collect()
         })
         .unwrap_or_default();
-    match replay(&argv[1], &argv[2], group, wave, max_steps, find) {
+    // --trace: SPIR-V result ids whose values lane 0 gets are printed (decimal ids, as spirv-dis --raw-id shows them)
+    let trace: Vec<u32> = argv
+        .iter()
+        .position(|a| a == "--trace")
+        .and_then(|i| argv.get(i + 1))
+        .map(|v| {
+            v.split(',')
+                .filter_map(|x| x.trim_start_matches('%').parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    match replay(&argv[1], &argv[2], group, wave, max_steps, find, trace) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("gpu_hang_replay: {e}");
@@ -143,6 +154,7 @@ fn replay(
     wave: u32,
     max_steps: u64,
     find: Vec<u32>,
+    trace: Vec<u32>,
 ) -> Result<(), String> {
     let dump = read_dump(dir)?;
     let bytes = std::fs::read(shader).map_err(|e| format!("{shader}: {e}"))?;
@@ -198,6 +210,9 @@ fn replay(
     }
     cfg.memory = memory;
     cfg.find = find;
+    cfg.trace = trace;
+    cfg.stub_images = true; // the dump has no image contents: image reads give zero
+    println!("image reads give zero (the dump has no image contents)");
     for (k, &s) in dump.sgprs.iter().take(32).enumerate() {
         cfg.push[k] = s;
     }
@@ -231,6 +246,9 @@ fn replay(
         println!("  %{f} %{label}: {n}");
     }
 
+    for (id, v) in run.traced.borrow().iter() {
+        println!("  %{id} = {v}");
+    }
     if !run.found.borrow().is_empty() {
         println!("loads of the --find values (console VA, value, lane, block):");
         for &(addr, w, lane, _, label) in run.found.borrow().iter() {
