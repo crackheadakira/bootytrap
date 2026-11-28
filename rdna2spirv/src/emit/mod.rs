@@ -165,7 +165,8 @@ pub fn translate_built(
         return compute::compute_module(src, program, s, None, Some((&terms, &[])), &all);
     }
     let lane = (|| {
-        let g = crate::structurize::structurize(program.blocks.len(), s)?;
+        let sizes: Vec<usize> = program.blocks.iter().map(|b| b.insts.len()).collect();
+        let g = crate::structurize::structurize_with_copies(program.blocks.len(), s, &sizes)?;
         if !FORCE_NUMBERED.with(|f| f.get()) && crate::structurize::violations(&g).is_empty() {
             return compute::compute_module(src, program, s, Some(&g), None, &[]);
         }

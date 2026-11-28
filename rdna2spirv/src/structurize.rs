@@ -37,6 +37,9 @@ pub struct Node {
     pub origin: Origin,
     pub term: Term,
     pub merge: Merge,
+    /// The node of the per-lane graph it was built from (structurize_with_copies), usize::MAX for one the
+    /// structuring added (continue, exit, forwarding and dead merge blocks)
+    pub base: usize,
 }
 
 #[derive(Debug, Default)]
@@ -77,6 +80,7 @@ impl Graph {
             origin,
             term,
             merge: Merge::None,
+            base: usize::MAX,
         });
         self.nodes.len() - 1
     }
@@ -91,13 +95,103 @@ impl Graph {
 /// its immediate post-dominator, a forwarding block where that block already merges another construct, or an
 /// unreachable block where its arms only leave by break, continue or return
 pub fn structurize(blocks: usize, st: &Structured) -> Result<Graph, String> {
+    let base: Vec<(Origin, Term)> = lane_terms(blocks, st)?
+        .into_iter()
+        .enumerate()
+        .map(|(b, t)| (Origin::Block(b), t))
+        .collect();
+    build(&base)
+}
+
+fn build(base: &[(Origin, Term)]) -> Result<Graph, String> {
     let mut g = Graph::default();
-    for (b, term) in lane_terms(blocks, st)?.into_iter().enumerate() {
-        g.add(Origin::Block(b), term);
+    for (i, (origin, term)) in base.iter().enumerate() {
+        let v = g.add(*origin, term.clone());
+        g.nodes[v].base = i;
     }
     loops(&mut g)?;
     selections(&mut g)?;
     order(&mut g);
+    Ok(g)
+}
+
+/// Copied blocks at most this many instructions, all copies together at most the program's own instructions, and at
+/// most this many rounds
+const COPY_BLOCK_MAX: usize = 64;
+const COPY_ROUNDS: usize = 32;
+
+/// `structurize`, with the blocks edges jump to from inside a selection they cannot leave copied for those edges (tail
+/// duplication): a block two branches of different nesting reach (`if (a) X; else if (b) X; else Y`, the console's
+/// skips to the end) is in neither selection, and one such edge sent the whole program to the block-number form.
+/// Each round copies, per selection and target block, the target for the edges from inside that selection, and
+/// structures again; a copy keeps the original's successors, which a later round copies in turn where needed.
+/// `sizes`: each block's instruction count. The last graph is returned, violations and all, when the budget ends.
+pub fn structurize_with_copies(
+    blocks: usize,
+    st: &Structured,
+    sizes: &[usize],
+) -> Result<Graph, String> {
+    let mut base: Vec<(Origin, Term)> = lane_terms(blocks, st)?
+        .into_iter()
+        .enumerate()
+        .map(|(b, t)| (Origin::Block(b), t))
+        .collect();
+    let mut budget: usize = sizes.iter().sum();
+    let mut g = build(&base)?;
+    let mut first = usize::MAX;
+    for _ in 0..COPY_ROUNDS {
+        let v = violations(&g);
+        // Four times the violations it started with: diverging, the copies' successors reach more shared blocks (the large
+        // FSPX programs, 178 to 1910 over ten rounds), and it takes the block-number form anyway. Some get worse for a
+        // round before they converge, so a single worse round is no stop
+        if v.is_empty() || v.len() > first.saturating_mul(4) {
+            break;
+        }
+        first = first.min(v.len());
+        let mut copies: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut changed = false;
+        for (h, from, to) in v {
+            let (fb, tb) = (g.nodes[from].base, g.nodes[to].base);
+            if fb == usize::MAX
+                || tb == usize::MAX
+                || matches!(g.nodes[to].merge, Merge::Loop { .. })
+            {
+                continue;
+            }
+            let Origin::Block(block) = base[tb].0 else {
+                continue;
+            };
+            if !base[fb].1.succ().contains(&tb) {
+                continue;
+            }
+            let copy = match copies.get(&(h, tb)) {
+                Some(&c) => c,
+                None => {
+                    let size = sizes.get(block).copied().unwrap_or(usize::MAX);
+                    if size > COPY_BLOCK_MAX || size > budget {
+                        continue;
+                    }
+                    budget -= size;
+                    base.push(base[tb].clone());
+                    copies.insert((h, tb), base.len() - 1);
+                    base.len() - 1
+                }
+            };
+            for slot in 0..base[fb].1.succ().len() {
+                if base[fb].1.succ()[slot] == tb {
+                    base[fb].1.retarget(slot, copy);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        g = match build(&base) {
+            Ok(next) => next,
+            Err(_) => break, // a copy made the graph irreducible: keep the last good one
+        };
+    }
     Ok(g)
 }
 
@@ -326,6 +420,7 @@ fn normalize_loop(g: &mut Graph, h: usize) -> Result<(), String> {
             o => o,
         };
         let split = g.add(origin, term);
+        g.nodes[split].base = g.nodes[h].base;
         for slot in 0..g.nodes[split].term.succ().len() {
             if let Some(arm) = g.exit_arm.remove(&(h, slot)) {
                 g.exit_arm.insert((split, slot), arm);
