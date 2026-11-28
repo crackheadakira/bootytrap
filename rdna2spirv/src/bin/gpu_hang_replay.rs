@@ -1,7 +1,7 @@
 // Replays one workgroup of a translated compute shader from a GPU hang dump (gta6rt with BOOTYTRAP_GPU_MARKERS=1
 // writes captures/<run>/gpu-hang: dispatch.txt and one .bin per memory range the hung dispatch reads).
 //
-//     gpu_hang_replay <shader.spv> <dump dir> [--group N] [--wave 32|64] [--max-steps N]
+//     gpu_hang_replay <shader.spv> <dump dir> [--group N] [--wave 32|64] [--max-steps N] [--find HEX,HEX]
 //
 // The ranges are loaded at heap base + console VA, the user SGPRs, heap base and code base become the push block,
 // and the whole workgroup runs in the SPIR-V interpreter. The report: steps per wave, the hottest blocks (a loop
@@ -89,7 +89,7 @@ fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 3 {
         eprintln!(
-            "usage: gpu_hang_replay <shader.spv> <dump dir> [--group N] [--wave 32|64] [--max-steps N]"
+            "usage: gpu_hang_replay <shader.spv> <dump dir> [--group N] [--wave 32|64] [--max-steps N] [--find HEX,HEX]"
         );
         return ExitCode::from(2);
     }
@@ -105,7 +105,18 @@ fn main() -> ExitCode {
         opt("--wave", 64) as u32,
         opt("--max-steps", 50_000_000),
     );
-    match replay(&argv[1], &argv[2], group, wave, max_steps) {
+    // --find: dword values whose loads are listed with their console VA (where a bad pointer came from)
+    let find: Vec<u32> = argv
+        .iter()
+        .position(|a| a == "--find")
+        .and_then(|i| argv.get(i + 1))
+        .map(|v| {
+            v.split(',')
+                .filter_map(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    match replay(&argv[1], &argv[2], group, wave, max_steps, find) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("gpu_hang_replay: {e}");
@@ -114,7 +125,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn replay(shader: &str, dir: &str, group: u32, wave: u32, max_steps: u64) -> Result<(), String> {
+fn replay(
+    shader: &str,
+    dir: &str,
+    group: u32,
+    wave: u32,
+    max_steps: u64,
+    find: Vec<u32>,
+) -> Result<(), String> {
     let dump = read_dump(dir)?;
     let bytes = std::fs::read(shader).map_err(|e| format!("{shader}: {e}"))?;
     let words: Vec<u32> = bytes
@@ -152,6 +170,7 @@ fn replay(shader: &str, dir: &str, group: u32, wave: u32, max_steps: u64) -> Res
     cfg.max_steps = max_steps;
     cfg.unmapped_zero = true;
     cfg.memory = memory;
+    cfg.find = find;
     for (k, &s) in dump.sgprs.iter().take(32).enumerate() {
         cfg.push[k] = s;
     }
@@ -185,6 +204,15 @@ fn replay(shader: &str, dir: &str, group: u32, wave: u32, max_steps: u64) -> Res
         println!("  %{f} %{label}: {n}");
     }
 
+    if !run.found.borrow().is_empty() {
+        println!("loads of the --find values (console VA, value, lane, block):");
+        for &(addr, w, lane, _, label) in run.found.borrow().iter() {
+            println!(
+                "  {:#013x}: {w:08x} (lane {lane}, block %{label})",
+                addr.wrapping_sub(dump.heap_base)
+            );
+        }
+    }
     let spans: Vec<(u64, u64)> = dump
         .ranges
         .iter()
