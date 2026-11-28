@@ -819,6 +819,16 @@ public:
         return lookup(fspx_entries_, stage, fspx_code_sha256);
     }
 
+    // Every translation matched by FSPX code hash, in index order per hash
+    std::vector<const ShaderEntry*> fspx_programs() const {
+        std::vector<const ShaderEntry*> out;
+        for (const auto& [key, list] : fspx_entries_)
+            for (const ShaderEntry& e : list) out.push_back(&e);
+        return out;
+    }
+
+    const std::filesystem::path& directory() const { return dir_; }
+
     // The entries for a program compute_program() found, by the key of its kind (docs/fspx.md, "Build and run-time
     // lookup"):
     //   - FSSM: by fssm_sha256, as before;
