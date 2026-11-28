@@ -481,7 +481,7 @@ impl Config {
             num_workgroups: [1; 3],
             subgroup,
             running: threads,
-            push: vec![0; 36],
+            push: vec![0; 40],
             memory: HashMap::new(),
             max_steps: 5_000_000,
             unmapped_zero: false,

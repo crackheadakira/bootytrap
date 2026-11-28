@@ -164,6 +164,15 @@ pub fn compute_module(
         && (cs.is_some() || src.ms.is_some())
         && numbered.is_some()
         && console.iter().all(|&c| c);
+    // Lanes past a DispatchX's thread counts leave at entry; a barrier would wait for them, so programs with one
+    // keep running whole groups
+    let thread_limit = cs.is_some()
+        && !emulate
+        && !p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| i.name() == "s_barrier");
 
     let mut m = Module::new();
     for cap in [
@@ -197,7 +206,7 @@ pub fn compute_module(
         v4uint: m.vector(t.uint, 4),
         ..t
     };
-    let push = push_block(&mut m, &t);
+    let push = push_block(&mut m, &t, thread_limit);
     let input = |m: &mut Module, ty: Id, builtin: BuiltIn| {
         let ptr = m.pointer(StorageClass::Input, ty);
         let v = m.global_variable(ptr, StorageClass::Input);
@@ -410,6 +419,9 @@ pub fn compute_module(
         };
         l.emu_setup(threads, li, p.blocks.len());
     }
+    if thread_limit {
+        l.thread_limit_exit();
+    }
     l.entry_setup();
     if l.mesh.is_some()
         && natural.is_some_and(|g| g.nodes.iter().filter(|n| n.term == Term::Return).count() > 1)
@@ -531,23 +543,29 @@ pub fn compute_module(
     }
     // f16 denormals kept, as RDNA2 keeps them: a driver may otherwise flush one on its way into f32 (SHADER-526)
     l.m.execution_mode(main, ExecutionMode::DenormPreserve, &[16]);
-    let info = l.info(p, natural.is_some());
+    let mut info = l.info(p, natural.is_some());
+    info.thread_limit = thread_limit;
     Ok(super::Emitted {
         words: l.m.finish(),
         info,
     })
 }
 
-// s0..s31, then heap_base and code_base as dword pairs: runtime/src/vulkan_replay.h ShaderUserData
-fn push_block(m: &mut Module, t: &Types) -> Id {
+// s0..s31, then heap_base and code_base as dword pairs: runtime/src/vulkan_replay.h ShaderUserData; with
+// `thread_limit` the thread counts in dwords 36..38 and a pad dword (160 bytes)
+fn push_block(m: &mut Module, t: &Types, thread_limit: bool) -> Id {
     // Its own type: the stride decoration must not reach another uint[32] (LDS, a Workgroup array, has none)
     let n32 = m.constant(t.uint, 32);
     let arr = m.array_unique(t.uint, n32);
     m.decorate(arr, Decoration::ArrayStride, &[4]);
-    let st = m.struct_type(&[arr, t.uint, t.uint, t.uint, t.uint]);
+    let words = if thread_limit { 8 } else { 4 };
+    let mut members = vec![arr];
+    members.extend(std::iter::repeat_n(t.uint, words));
+    let st = m.struct_type(&members);
     m.decorate(st, Decoration::Block, &[]);
-    for (i, off) in [0u32, 128, 132, 136, 140].into_iter().enumerate() {
-        m.member_decorate(st, i as u32, Decoration::Offset, &[off]);
+    for i in 0..=words as u32 {
+        let off = if i == 0 { 0 } else { 128 + 4 * (i - 1) };
+        m.member_decorate(st, i, Decoration::Offset, &[off]);
     }
     let ptr = m.pointer(StorageClass::PushConstant, st);
     m.global_variable(ptr, StorageClass::PushConstant)
@@ -1233,6 +1251,38 @@ impl Lower<'_> {
             let high = next.and_then(|n| inputs.iter().find(|i| i.0 == n).map(|i| i.1));
             self.define_atoms(reg, value, high, |l| next.map(|n| l.get(n)));
         }
+    }
+
+    // A lane whose global thread id reaches a non-zero count in push dwords 36..38 returns before EXEC is taken from
+    // the lanes that run (entry_setup), as the console launches only the threads a DispatchX names
+    fn thread_limit_exit(&mut self) {
+        let size = self.cs.expect("a compute program").size;
+        let pc_uint = self.m.pointer(StorageClass::PushConstant, self.t.uint);
+        let wg = self.m.value(Op::Load, self.t.v3uint, &[self.wg_id]);
+        let local = self.m.value(Op::Load, self.t.v3uint, &[self.local_id]);
+        let mut active = self.bk(true);
+        for c in 0..3u32 {
+            let member = self.u(5 + c);
+            let p = self.m.value(Op::AccessChain, pc_uint, &[self.push, member]);
+            let limit = self.m.value(Op::Load, self.t.uint, &[p]);
+            let w = self.m.value(Op::CompositeExtract, self.t.uint, &[wg, c]);
+            let lo = self.m.value(Op::CompositeExtract, self.t.uint, &[local, c]);
+            let k = self.u(size[c as usize]);
+            let base = self.uop(Op::IMul, &[w, k]);
+            let id = self.uop(Op::IAdd, &[base, lo]);
+            let zero = self.u(0);
+            let none = self.bop(Op::IEqual, &[limit, zero]);
+            let under = self.bop(Op::ULessThan, &[id, limit]);
+            let ok = self.bop(Op::LogicalOr, &[none, under]);
+            active = self.bop(Op::LogicalAnd, &[active, ok]);
+        }
+        let (run, leave) = (self.m.id(), self.m.id());
+        self.m.emit(Op::SelectionMerge, &[run, 0]);
+        self.m.emit(Op::BranchConditional, &[active, run, leave]);
+        self.m.emit(Op::Label, &[leave]);
+        self.m.emit(Op::Return, &[]);
+        self.m.emit(Op::Label, &[run]);
+        self.new_block();
     }
 
     /// s_get_waveid_in_workgroup: thread i of the group is in wave i / the wave size (compute only)
