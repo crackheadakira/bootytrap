@@ -471,6 +471,8 @@ pub struct Config {
     pub max_steps: u64,
     /// memory nothing was loaded into reads as 0 and is recorded (Run::unmapped), as a GPU hang dump's unmapped pages
     pub unmapped_zero: bool,
+    /// dword values whose loads from memory are recorded (Run::found): where a bad value came from
+    pub find: Vec<u32>,
 }
 
 impl Config {
@@ -485,6 +487,7 @@ impl Config {
             memory: HashMap::new(),
             max_steps: 5_000_000,
             unmapped_zero: false,
+            find: Vec::new(),
         }
     }
 }
@@ -517,6 +520,8 @@ pub struct Run<'m> {
     pub block_steps: HashMap<(u32, u32), u64>,
     /// unmapped dword addresses read, with the first lane that read each and its (function, block label)
     pub unmapped: std::cell::RefCell<std::collections::BTreeMap<u64, (u32, u32, u32)>>,
+    /// loads of a Config::find value: (address, value, lane, function, block label), the first 256
+    pub found: std::cell::RefCell<Vec<(u64, u32, u32, u32, u32)>>,
 }
 
 impl<'m> Run<'m> {
@@ -557,6 +562,7 @@ impl<'m> Run<'m> {
             wave_steps: vec![0; waves],
             block_steps: HashMap::new(),
             unmapped: Default::default(),
+            found: Default::default(),
         }
     }
 
@@ -771,7 +777,20 @@ impl<'m> Run<'m> {
                     return Err(format!("unaligned PSB access at {a:#x}"));
                 }
                 match self.cfg.memory.get(&a) {
-                    Some(&w) => Ok(Val::S(w as u64)),
+                    Some(&w) => {
+                        if self.cfg.find.contains(&w) && self.found.borrow().len() < 256 {
+                            let f = self.lanes[l].frames.last().unwrap();
+                            let label = self.m.funcs[&f.func].blocks[f.block].0;
+                            self.found.borrow_mut().push((
+                                a,
+                                w,
+                                self.lanes[l].index,
+                                f.func,
+                                label,
+                            ));
+                        }
+                        Ok(Val::S(w as u64))
+                    }
                     None if self.cfg.unmapped_zero => {
                         let f = self.lanes[l].frames.last().unwrap();
                         let label = self.m.funcs[&f.func].blocks[f.block].0;
