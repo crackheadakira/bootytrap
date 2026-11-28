@@ -151,15 +151,20 @@ const MAX_MEET: usize = 1 << 16;
 /// Cap the `ite` memo table so complex shaders cannot trigger multi-tens-of-MB
 /// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
 const MAX_MEMO: usize = 1 << 18;
-/// Slots of the `ite` computed table, `MAX_MEMO` as before: 4 MiB.
+/// Most slots of the `ite` computed table, `MAX_MEMO` as before: 4 MiB.
 const MEMO_SLOTS: usize = MAX_MEMO;
+/// Its first size. The table grows with the node table, so a small program's ite results stay in cache instead of
+/// spreading over 4 MiB (a fresh 4 MiB table per program was most of the structuring time)
+const MEMO_START: usize = 1 << 12;
+const MEMO_EMPTY: (Bool, Bool, Bool, Bool) =
+    (Bool(u32::MAX), Bool::FALSE, Bool::FALSE, Bool::FALSE);
 
-fn memo_slot(f: Bool, g: Bool, h: Bool) -> usize {
+fn memo_slot(f: Bool, g: Bool, h: Bool, slots: usize) -> usize {
     let mut x = Fx::default();
     x.write_u32(f.0);
     x.write_u32(g.0);
     x.write_u32(h.0);
-    (x.finish() >> 40) as usize & (MEMO_SLOTS - 1)
+    (x.finish() >> 40) as usize & (slots - 1)
 }
 
 impl Bools {
@@ -170,7 +175,7 @@ impl Bools {
                 (TERMINAL, Bool::TRUE, Bool::TRUE),
             ],
             unique: Map::default(),
-            memo: vec![(Bool(u32::MAX), Bool::FALSE, Bool::FALSE, Bool::FALSE); MEMO_SLOTS],
+            memo: vec![MEMO_EMPTY; MEMO_START],
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -235,6 +240,10 @@ impl Bools {
         let b = Bool(self.nodes.len() as u32);
         self.nodes.push((v, lo, hi));
         self.unique.insert((v, lo, hi), b);
+        // Cached results stay valid, but slots move with the size: a grown table starts empty
+        if self.nodes.len() > self.memo.len() && self.memo.len() < MEMO_SLOTS {
+            self.memo = vec![MEMO_EMPTY; (self.memo.len() * 4).min(MEMO_SLOTS)];
+        }
         b
     }
 
@@ -259,7 +268,7 @@ impl Bools {
         if (g, h) == (Bool::TRUE, Bool::FALSE) {
             return f;
         }
-        let slot = memo_slot(f, g, h);
+        let slot = memo_slot(f, g, h, self.memo.len());
         let (mf, mg, mh, r) = self.memo[slot];
         if (mf, mg, mh) == (f, g, h) {
             return r;
