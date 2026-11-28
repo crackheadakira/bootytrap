@@ -6359,6 +6359,7 @@ public:
         for (const auto& [unbound, built] : variants_) vk.vkDestroyPipeline(dev, built, nullptr);
         for (const auto& [formats, built] : format_variants_)
             if (built) vk.vkDestroyPipeline(dev, built, nullptr);
+        destroy_libraries();
 
         if (code_bytes_) device_.arena_release(code_base_, code_bytes_, DeviceState::arena_shader);
     }
@@ -7235,8 +7236,218 @@ private:
                              depth_bound ? graphics_.depth_aspects : 0);
     }
 
+    // Graphics pipeline libraries (VK_EXT_graphics_pipeline_library): the vertex input, pre-rasterization and
+    // fragment shader parts are built once per PSO and kept, a fragment output part (blend, multisample, formats) per
+    // format key, and each variant is a fast link of them, no shader compiled. Whole pipelines for every format
+    // variant compiled the stages again each time, on the submission path for console pipelines, and RADV kept them
+    // all (sp193: presents stopped for the compiles; sp194: the run hit its memory limit). VK_NULL_HANDLE when a part
+    // fails: build_formats then makes a whole pipeline.
+    VkPipeline link_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
+                            VkImageAspectFlags depth_aspects) const {
+        std::lock_guard lock(lib_mutex_);
+        if (libs_failed_) return VK_NULL_HANDLE;
+        const Recipe& r = recipe_;
+        auto& vk = device_.context->vk;
+        const VkDevice dev = device_.info.device;
+        std::string name = "graphics";
+        for (const Recipe::Code& code : r.codes)
+            if (code.entry) name += " " + code.entry->name;
+        const auto create = [&](VkGraphicsPipelineCreateInfo info, VkGraphicsPipelineLibraryFlagsEXT parts,
+                                const char* what) -> VkPipeline {
+            VkGraphicsPipelineLibraryCreateInfoEXT lib{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+                                                       info.pNext, parts};
+            info.pNext = &lib;
+            info.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+            info.layout = graphics_.layout;
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            const DeviceState::PipelineCacheRef cache = device_.lease_pipeline_cache();
+            const ULONGLONG start = GetTickCount64();
+            const std::uint64_t compile_id = bootytrap::stats::compile_started(name.c_str());
+            if (vk.vkCreateGraphicsPipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
+                pipeline = VK_NULL_HANDLE;
+            bootytrap::stats::compile_finished(compile_id);
+            if (const ULONGLONG took = GetTickCount64() - start; took > 2000)
+                BT_INFO("d3d12", "%s %s library compiled in %llu ms\n", name.c_str(), what, (unsigned long long)took);
+            return pipeline;
+        };
+
+        if (!shader_libs_built_) {
+            shader_libs_built_ = true;
+            const bootytrap::ShaderLibrary* library = device_.library();
+            std::vector<VkShaderModule> modules;
+            std::vector<VkPipelineShaderStageCreateInfo> pre_stages, frag_stages;
+            bool ok = true;
+            for (std::size_t i = 0; i < r.stages.size() && ok; ++i) {
+                const Recipe::Code& code = r.codes[i];
+                std::shared_ptr<const std::vector<std::uint32_t>> loaded;
+                const std::vector<std::uint32_t>* words = code.words.get();
+                if (!words) {
+                    if (!library || !code.entry) {
+                        ok = false;
+                        break;
+                    }
+                    loaded = library->spirv_shared(*code.entry);
+                    words = loaded.get();
+                }
+                VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                module_info.codeSize = words->size() * 4;
+                module_info.pCode = words->data();
+                VkShaderModule module = VK_NULL_HANDLE;
+                if (words->empty() || vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) {
+                    ok = false;
+                    break;
+                }
+                modules.push_back(module);
+                VkPipelineShaderStageCreateInfo stage = r.stages[i];
+                stage.module = module;
+                (stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT ? frag_stages : pre_stages).push_back(stage);
+            }
+            const VkPipelineRenderingCreateInfo no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            VkPipelineMultisampleStateCreateInfo multisample = r.multisample;
+            multisample.pSampleMask = &r.sample_mask;
+            if (ok && !r.mesh) {  // vertex input: bindings, attributes, input assembly
+                static constexpr VkDynamicState vi_dynamic[] = {VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
+                                                                VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
+                                                                VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
+                VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dynamic.dynamicStateCount = std::uint32_t(std::size(vi_dynamic)) - (r.bindings.empty() ? 1 : 0);
+                dynamic.pDynamicStates = vi_dynamic;
+                VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+                VkPipelineVertexInputDivisorStateCreateInfoEXT divisor_state{
+                    VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT};
+                if (!r.divisors.empty()) {
+                    divisor_state.vertexBindingDivisorCount = std::uint32_t(r.divisors.size());
+                    divisor_state.pVertexBindingDivisors = r.divisors.data();
+                    vertex_input.pNext = &divisor_state;
+                }
+                vertex_input.vertexBindingDescriptionCount = std::uint32_t(r.bindings.size());
+                vertex_input.pVertexBindingDescriptions = r.bindings.data();
+                vertex_input.vertexAttributeDescriptionCount = std::uint32_t(r.attributes.size());
+                vertex_input.pVertexAttributeDescriptions = r.attributes.data();
+                VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+                info.pVertexInputState = &vertex_input;
+                info.pInputAssemblyState = &r.assembly;
+                info.pDynamicState = &dynamic;
+                vi_lib_ = create(info, VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT, "vertex input");
+                ok = vi_lib_ != VK_NULL_HANDLE;
+            }
+            if (ok) {  // pre-rasterization: VS/GS or MS, viewport, rasterization
+                static constexpr VkDynamicState pre_dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+                VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dynamic.dynamicStateCount = std::uint32_t(std::size(pre_dynamic));
+                dynamic.pDynamicStates = pre_dynamic;
+                VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+                viewport.viewportCount = 1;
+                viewport.scissorCount = 1;
+                VkPipelineRasterizationStateCreateInfo raster = r.raster;
+                VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
+                if (r.conservative) {
+                    conservative.conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
+                    conservative.pNext = raster.pNext;
+                    raster.pNext = &conservative;
+                }
+                VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &no_formats};
+                info.stageCount = std::uint32_t(pre_stages.size());
+                info.pStages = pre_stages.data();
+                info.pViewportState = &viewport;
+                info.pRasterizationState = &raster;
+                info.pDynamicState = &dynamic;
+                pre_lib_ = create(info, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
+                                  "pre-rasterization");
+                ok = pre_lib_ != VK_NULL_HANDLE;
+            }
+            if (ok) {  // fragment shader: PS, depth and stencil, multisample
+                static constexpr VkDynamicState frag_dynamic[] = {VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+                VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dynamic.dynamicStateCount = std::uint32_t(std::size(frag_dynamic));
+                dynamic.pDynamicStates = frag_dynamic;
+                VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &no_formats};
+                info.stageCount = std::uint32_t(frag_stages.size());
+                info.pStages = frag_stages.data();
+                info.pDepthStencilState = &r.depth;
+                info.pMultisampleState = &multisample;
+                info.pDynamicState = &dynamic;
+                frag_lib_ = create(info, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, "fragment shader");
+                ok = frag_lib_ != VK_NULL_HANDLE;
+            }
+            for (VkShaderModule module : modules) vk.vkDestroyShaderModule(dev, module, nullptr);
+            if (!ok) {
+                destroy_libraries();
+                libs_failed_ = true;
+                log_once("a graphics pipeline library could not be built; whole pipelines for this PSO, stages",
+                         int(r.stages.size()));
+                return VK_NULL_HANDLE;
+            }
+        }
+
+        // Fragment output: blend, multisample, the formats; one per format key
+        std::vector<std::uint32_t> key(colors.begin(), colors.end());
+        key.push_back(std::uint32_t(depth_format));
+        key.push_back(std::uint32_t(depth_aspects));
+        VkPipeline& output = output_libs_[key];
+        if (!output) {
+            static constexpr VkDynamicState out_dynamic[] = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+            VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+            dynamic.dynamicStateCount = std::uint32_t(std::size(out_dynamic));
+            dynamic.pDynamicStates = out_dynamic;
+            VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            rendering.colorAttachmentCount = std::uint32_t(colors.size());
+            rendering.pColorAttachmentFormats = colors.data();
+            if (depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) rendering.depthAttachmentFormat = depth_format;
+            if (depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) rendering.stencilAttachmentFormat = depth_format;
+            VkPipelineMultisampleStateCreateInfo multisample = r.multisample;
+            multisample.pSampleMask = &r.sample_mask;
+            VkPipelineColorBlendStateCreateInfo blend = r.blend;
+            blend.attachmentCount = std::uint32_t(r.blends.size());
+            blend.pAttachments = r.blends.data();
+            VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rendering};
+            info.pColorBlendState = &blend;
+            info.pMultisampleState = &multisample;
+            info.pDynamicState = &dynamic;
+            output = create(info, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT, "fragment output");
+            if (!output) {
+                output_libs_.erase(key);
+                return VK_NULL_HANDLE;
+            }
+        }
+
+        // The link: no link-time optimisation, so no shader is compiled here
+        std::vector<VkPipeline> parts;
+        if (vi_lib_) parts.push_back(vi_lib_);
+        parts.push_back(pre_lib_);
+        parts.push_back(frag_lib_);
+        parts.push_back(output);
+        VkPipelineLibraryCreateInfoKHR libraries{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
+        libraries.libraryCount = std::uint32_t(parts.size());
+        libraries.pLibraries = parts.data();
+        VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &libraries};
+        info.layout = graphics_.layout;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        const DeviceState::PipelineCacheRef cache = device_.lease_pipeline_cache();
+        if (vk.vkCreateGraphicsPipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
+            pipeline = VK_NULL_HANDLE;
+        bootytrap::stats::named("gpl.links").fetch_add(1, std::memory_order_relaxed);
+        return pipeline;
+    }
+
+    void destroy_libraries() const {
+        auto& vk = device_.context->vk;
+        const VkDevice dev = device_.info.device;
+        for (VkPipeline* lib : {&vi_lib_, &pre_lib_, &frag_lib_})
+            if (*lib) {
+                vk.vkDestroyPipeline(dev, *lib, nullptr);
+                *lib = VK_NULL_HANDLE;
+            }
+        for (const auto& [key, lib] : output_libs_)
+            if (lib) vk.vkDestroyPipeline(dev, lib, nullptr);
+        output_libs_.clear();
+    }
+
     VkPipeline build_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
                              VkImageAspectFlags depth_aspects) const {
+        if (device_.info.graphics_pipeline_library)
+            if (const VkPipeline linked = link_formats(colors, depth_format, depth_aspects)) return linked;
         // The stride state is last: a pipeline without vertex bindings (a full-screen pass that builds its vertices
         // from SV_VertexID) leaves it out, since no vkCmdBindVertexBuffers2 would ever set it
         // (VUID-vkCmdDraw-pStrides-04913).
@@ -7406,6 +7617,11 @@ private:
     std::mutex variants_mutex_;
     std::map<std::uint32_t, VkPipeline> variants_;
     std::map<std::vector<std::uint32_t>, VkPipeline> format_variants_;
+    // Graphics pipeline libraries (link_formats), under lib_mutex_
+    mutable std::mutex lib_mutex_;
+    mutable bool shader_libs_built_ = false, libs_failed_ = false;
+    mutable VkPipeline vi_lib_ = VK_NULL_HANDLE, pre_lib_ = VK_NULL_HANDLE, frag_lib_ = VK_NULL_HANDLE;
+    mutable std::map<std::vector<std::uint32_t>, VkPipeline> output_libs_;
     VkDeviceSize code_base_ = 0;
     VkDeviceSize code_bytes_ = 0;
     bool registered_ = false;
@@ -13244,6 +13460,9 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     VkPhysicalDeviceRayQueryFeaturesKHR rq_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_features{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    bool has_gpl = false, has_pipeline_library = false;
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_int64_features{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     bool buffer_markers = false;  // DEBUG: BOOTYTRAP_GPU_MARKERS (gpu_markers.h)
@@ -13273,6 +13492,12 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
                 vkGetPhysicalDeviceFeatures2(info.physical, &features);
                 info.image_int64_atomics = image_int64_features.shaderImageInt64Atomics == VK_TRUE;
                 r64_atomic_views.store(info.image_int64_atomics, std::memory_order_relaxed);
+            } else if (!std::strcmp(e.extensionName, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+                VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &gpl_features};
+                vkGetPhysicalDeviceFeatures2(info.physical, &features);
+                has_gpl = gpl_features.graphicsPipelineLibrary == VK_TRUE;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+                has_pipeline_library = true;
             } else if (!std::strcmp(e.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mesh_features};
                 vkGetPhysicalDeviceFeatures2(info.physical, &features);
@@ -13281,6 +13506,13 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         }
         if (!info.mesh_shader)
             BT_INFO("d3d12", "the GPU has no VK_EXT_mesh_shader: mesh-shader PSOs are unsupported\n");
+        {
+            const char* v = std::getenv("BOOTYTRAP_GPL");
+            info.graphics_pipeline_library = has_gpl && has_pipeline_library && !(v && v[0] == '0');
+            BT_INFO("d3d12", "graphics pipeline libraries %s\n",
+                    info.graphics_pipeline_library ? "on: shader stages compiled once per PSO, variants linked"
+                    : has_gpl && has_pipeline_library ? "off (BOOTYTRAP_GPL=0)" : "unavailable: whole pipelines");
+        }
         if (has_as && has_dho && has_rq && chosen12.bufferDeviceAddress) {
             as_features.pNext = &rq_features;
             VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &as_features};
@@ -13313,6 +13545,9 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     // are not used.
     VkPhysicalDeviceMeshShaderFeaturesEXT enable_mesh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     enable_mesh.meshShader = VK_TRUE;
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT enable_gpl{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    enable_gpl.graphicsPipelineLibrary = VK_TRUE;
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT enable_image_int64{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     enable_image_int64.shaderImageInt64Atomics = VK_TRUE;
@@ -13325,6 +13560,10 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     if (info.mesh_shader) {
         enable_mesh.pNext = ext_chain;
         ext_chain = &enable_mesh;
+    }
+    if (info.graphics_pipeline_library) {
+        enable_gpl.pNext = ext_chain;
+        ext_chain = &enable_gpl;
     }
     if (info.ray_tracing) {
         enable_rq.pNext = ext_chain;
@@ -13742,6 +13981,10 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     if (has_swapchain && instance_has_surface) device_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (swapchain_m1_name) device_extensions.push_back(swapchain_m1_name);
     if (info.mesh_shader) device_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    if (info.graphics_pipeline_library) {
+        device_extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        device_extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    }
     if (info.image_int64_atomics) device_extensions.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
     if (buffer_markers) device_extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
     if (info.ray_tracing) {

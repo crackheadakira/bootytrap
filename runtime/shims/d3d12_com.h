@@ -185,6 +185,10 @@ struct VulkanDeviceInfo {
     bool mesh_shader = false;
     // VK_EXT_shader_image_atomic_int64 shaderImageInt64Atomics: 64-bit image atomics (the r64ui binding)
     bool image_int64_atomics = false;
+    // VK_EXT_graphics_pipeline_library (with VK_KHR_pipeline_library) and its graphicsPipelineLibrary feature are
+    // enabled on `device`: graphics PSOs compile their shader stages once, as libraries, and each variant for the
+    // formats a draw binds is a fast link of them (BOOTYTRAP_GPL=0 builds whole pipelines instead)
+    bool graphics_pipeline_library = false;
     // The core features enabled on `device`. Graphics PSOs that need independentBlend, fillModeNonSolid,
     // depthBiasClamp or dualSrcBlend are refused unless it is set here.
     VkPhysicalDeviceFeatures features{};
