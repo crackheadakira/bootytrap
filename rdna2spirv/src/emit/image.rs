@@ -301,6 +301,22 @@ impl Lower<'_> {
         Ok(r)
     }
 
+    /// The bindless index of an image's T# in the array its instruction's view reads. The runtime tags each entry's
+    /// index with its T#'s view (bits 24.., view + 1; 0 untagged): another view's index gives the fallback 0, as it
+    /// would read past the end of a shorter array (sp197, sp199: set 0 descriptor reads off the pool faulted)
+    fn image_index(&mut self, img: &Img) -> R<Id> {
+        let raw = self.desc_index(&img.rsrc, 8)?;
+        let (k24, low) = (self.u(24), self.u(0x00ff_ffff));
+        let tag = self.uop(Op::ShiftRightLogical, &[raw, k24]);
+        let index = self.uop(Op::BitwiseAnd, &[raw, low]);
+        let zero = self.u(0);
+        let want = self.u(img.view.index() + 1);
+        let untagged = self.bop(Op::IEqual, &[tag, zero]);
+        let same = self.bop(Op::IEqual, &[tag, want]);
+        let ok = self.bop(Op::LogicalOr, &[untagged, same]);
+        Ok(self.select_u(ok, index, zero))
+    }
+
     /// The probe as one function every lookup calls (tools/rdna2spirv.py desc_probe): FNV-1a of the 8 words, then
     /// up to PROBES slots of 10 words (key[0..7], index, pad) after the mask word; a miss gives index 0
     pub fn desc_lookup_function(&mut self, f: Id) {
@@ -655,7 +671,7 @@ fn resinfo(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
         return Err(());
     }
     let level = l.get(*img.addr.first().ok_or(())?);
-    let index = l.desc_index(&img.rsrc, 8)?;
+    let index = l.image_index(&img)?;
     l.need(Capability::ImageQuery);
     let im = l.load_image(Binding::Sampled(img.view, 0), index);
     let sint = l.sint();
@@ -751,7 +767,7 @@ fn load(l: &mut Lower, inst: &Inst, mip: bool, guard: Option<Bool>) -> R {
         l.op(Op::Bitcast, sint, &[z])
     };
     let iv = l.vec_of(sint, &coords);
-    let index = l.desc_index(&img.rsrc, 8)?;
+    let index = l.image_index(&img)?;
     let view = img.view;
     if img.glc {
         l.need(Capability::StorageImageReadWithoutFormat);
@@ -854,7 +870,7 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
         let v4s = l.op(Op::Bitcast, v4s_t, &[v4u]);
         (v4u, v4f, v4s)
     };
-    let index = l.desc_index(&img.rsrc, 8)?;
+    let index = l.image_index(&img)?;
     let word1 = l.word(&img.rsrc, 1)?;
     let (is_u, is_s) = l.format_class(word1);
     let go = match guard {
@@ -1094,7 +1110,7 @@ fn sample(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         out
     };
     let explicit = !implicit || typed_grads.is_some() || grads;
-    let index = l.desc_index(&img.rsrc, 8)?;
+    let index = l.image_index(&img)?;
     let smp_index = l.desc_index(img.sampler.as_ref().ok_or(())?, 4)?;
     let smp = l.load_sampler(smp_index);
     let view = img.view;
@@ -1232,7 +1248,7 @@ fn get_lod(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
             .collect();
         l.op(Op::CompositeConstruct, v2, &f)
     };
-    let index = l.desc_index(&img.rsrc, 8)?;
+    let index = l.image_index(&img)?;
     let smp_index = l.desc_index(img.sampler.as_ref().ok_or(())?, 4)?;
     let smp = l.load_sampler(smp_index);
     let im = l.load_image(Binding::Sampled(img.view, 0), index);
@@ -1458,7 +1474,7 @@ fn atomic64(l: &mut Lower, inst: &Inst, img: &Img, kind: &str, guard: Option<Boo
     let iv = l.vec_of(sint, &coords);
     let (lo, hi) = (l.get(Reg::V(img.data)), l.get(Reg::V(img.data + 1)));
     let val = super::insn::join64(l, lo, hi);
-    let index = l.desc_index(&img.rsrc, 8)?;
+    let index = l.image_index(&img)?;
     let go = match guard {
         Some(g) => l.guard_on(g),
         None => l.bk(true),
@@ -1542,7 +1558,7 @@ fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
     } else {
         None
     };
-    let index = l.desc_index(&img.rsrc, 8)?;
+    let index = l.image_index(&img)?;
     let go = match guard {
         Some(g) => l.guard_on(g),
         None => l.bk(true),

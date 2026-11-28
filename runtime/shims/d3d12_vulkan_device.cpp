@@ -2639,7 +2639,9 @@ struct DeviceState {
             image_entries.emplace(words, entry);
             image_keys.emplace(image.address, words);
         }
-        bindless->insert_key(words, entry.index);
+        // The index word carries the view the T# is in (bits 24.., dimension + 1): a shader whose instruction reads
+        // another view's array gets the fallback rather than an index past that array's end (rdna2spirv image_index)
+        bindless->insert_key(words, entry.index | (std::uint32_t(dimension) + 1) << 24);
         return true;
     }
 
