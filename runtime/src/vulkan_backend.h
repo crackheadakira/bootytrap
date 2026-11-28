@@ -960,6 +960,9 @@ public:
                   bool conditional_rendering = false, bool ray_tracing = false, bool xdxr = false)
         : device_(device), tracker_(separate_depth_stencil_layouts), ray_tracing_(ray_tracing) {
         loaded_ = vk.load(get, device);
+        // A finished compile may release a batch held for it (VulkanQueue::execute)
+        DeferredCompile::on_finish_context = this;
+        DeferredCompile::on_finish = [](void* c) { static_cast<VulkanContext*>(c)->holds().request_pump(); };
         replay_.pipeline_barrier = vk.vkCmdPipelineBarrier;
         replay_.clear_color_image = vk.vkCmdClearColorImage;
         replay_.clear_depth_stencil_image = vk.vkCmdClearDepthStencilImage;
@@ -1364,26 +1367,7 @@ public:
             return !(v && *v == '0');
         }();
         if (!on) return;
-        std::vector<std::uintptr_t> ids;
-        for (const CommandList* list : lists)
-            for (const auto& command : list->commands()) {
-                std::uintptr_t id = 0;
-                if (const auto* d = std::get_if<Dispatch>(&command)) id = d->pipeline;
-                else if (const auto* e = std::get_if<ExecuteIndirect>(&command); e && e->kind == IndirectKind::dispatch)
-                    id = e->pipeline;
-                if (id && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
-            }
-        if (ids.empty()) return;
-        std::vector<std::shared_ptr<DeferredCompile>> missing;
-        {
-            std::shared_lock lock(resource_mutex_);
-            for (const std::uintptr_t id : ids) {
-                const auto it = pipelines_.find(id);
-                if (it == pipelines_.end() || !it->second.deferred) continue;
-                std::lock_guard d(it->second.deferred->mutex);
-                if (!it->second.deferred->done) missing.push_back(it->second.deferred);
-            }
-        }
+        const std::vector<std::shared_ptr<DeferredCompile>> missing = uncompiled(lists);
         if (missing.empty()) return;
         stats::compile_pass_begin(missing.size());
         const auto start = std::chrono::steady_clock::now();
@@ -1405,6 +1389,49 @@ public:
         static std::atomic<int> logged{0};
         if (ms > 100 && logged.fetch_add(1, std::memory_order_relaxed) < 64)
             BT_INFO("d3d12", "compiled %zu compute pipelines ahead of a submission in %.0f ms\n", missing.size(), ms);
+    }
+
+    // The compute pipelines `lists` dispatch that are not compiled yet
+    std::vector<std::shared_ptr<DeferredCompile>> uncompiled(std::span<const CommandList* const> lists) {
+        std::vector<std::uintptr_t> ids;
+        for (const CommandList* list : lists)
+            for (const auto& command : list->commands()) {
+                std::uintptr_t id = 0;
+                if (const auto* d = std::get_if<Dispatch>(&command)) id = d->pipeline;
+                else if (const auto* e = std::get_if<ExecuteIndirect>(&command); e && e->kind == IndirectKind::dispatch)
+                    id = e->pipeline;
+                if (id && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+            }
+        std::vector<std::shared_ptr<DeferredCompile>> missing;
+        if (ids.empty()) return missing;
+        std::shared_lock lock(resource_mutex_);
+        for (const std::uintptr_t id : ids) {
+            const auto it = pipelines_.find(id);
+            if (it == pipelines_.end() || !it->second.deferred) continue;
+            std::lock_guard d(it->second.deferred->mutex);
+            if (!it->second.deferred->done) missing.push_back(it->second.deferred);
+        }
+        return missing;
+    }
+
+    // What a batch still waits for before it can be recorded: its uncompiled compute pipelines, each started on the
+    // compile pool (front) if it is not compiling yet. The submitting thread holds the batch instead of compiling
+    // (VulkanQueue::execute): the title's submission thread compiling FSPX pipelines inline (4-10 s each) held a
+    // label fork write back from every queue that joined on it, and the run ended on the freeze watch (sp175).
+    // BOOTYTRAP_COMPILE_HOLD=0 compiles inline as before.
+    std::vector<std::shared_ptr<DeferredCompile>> pending_compiles(std::span<const CommandList* const> lists) {
+        static const bool on = [] {
+            const char* v = std::getenv("BOOTYTRAP_COMPILE_HOLD");
+            return !(v && *v == '0');
+        }();
+        if (!on || !DeferredCompile::post) {  // nothing would compile a held batch's pipelines
+            compile_pipelines_for(lists);
+            return {};
+        }
+        std::vector<std::shared_ptr<DeferredCompile>> pending = uncompiled(lists);
+        std::erase_if(pending,
+                      [](const std::shared_ptr<DeferredCompile>& d) { return !DeferredCompile::prefetch(d, true); });
+        return pending;
     }
     void add_graphics_pipeline(std::uintptr_t id, const GraphicsPipeline& pipeline) {
         std::unique_lock lock(resource_mutex_);
@@ -2132,13 +2159,14 @@ public:
     using PinFn = std::function<std::shared_ptr<void>()>;
 
     ReplayResult execute(std::span<const CommandList* const> lists, const PinFn& pin = {}) {
-        context_.compile_pipelines_for(lists);  // outside state_mutex_: compiles here hold no other queue
+        // Outside state_mutex_; started on the compile pool, not compiled here (the batch is held until they are done)
+        std::vector<std::shared_ptr<DeferredCompile>> compiles = context_.pending_compiles(lists);
         ReplayResult result = ReplayResult::success;
         bool held = false;
         std::vector<std::shared_ptr<void>> retired;  // destroyed after state_mutex_ is released
         {
             std::lock_guard state(state_mutex_);
-            if (!must_hold()) {
+            if (!must_hold() && compiles.empty()) {
                 std::optional<Deferred> rest;
                 result = execute_split(lists, rest);
                 if (rest) {
@@ -2155,6 +2183,10 @@ public:
                 op.lists.reserve(lists.size());
                 for (const CommandList* list : lists) op.lists.push_back(*list);
                 if (pin) op.pins.push_back(pin());
+                if (!compiles.empty()) {
+                    ++compile_stats_.held;
+                    op.compiles = std::move(compiles);
+                }
                 hold(std::move(op));
                 held = true;
             }
@@ -2848,6 +2880,9 @@ private:
         std::optional<LabelWait> label_wait;
         VkSemaphore label_semaphore = VK_NULL_HANDLE;  // null: the wait is not one a semaphore stands for
         std::chrono::steady_clock::time_point held_at{};
+        // A batch whose compute pipelines are still compiling (VulkanContext::pending_compiles): it runs once all are
+        // done, on the thread whose compile finished last (DeferredCompile::on_finish pumps the holds)
+        std::vector<std::shared_ptr<DeferredCompile>> compiles;
     };
 
     // Label waits (the console list's Wait32/64BitValueX), per queue, logged every 5 s when one was held
@@ -2857,6 +2892,12 @@ private:
         std::chrono::steady_clock::time_point last_report{};
     };
     LabelStats label_stats_;  // under state_mutex_
+    // Batches held for their pipeline compiles (execute), under state_mutex_
+    struct CompileStats {
+        std::uint64_t held = 0, released = 0;
+        double hold_ms = 0, max_hold_ms = 0;
+    };
+    CompileStats compile_stats_;
 
     // State reporter (run_report.h): what this queue holds and why. The state lock is only tried, for 200 ms: on a
     // freeze its holder may be the stuck thread, which is then said instead
@@ -2885,6 +2926,17 @@ private:
             if (op.kind == Deferred::Kind::signal)
                 std::fprintf(f, ", signals %p to %llu", static_cast<void*>(op.fence), (unsigned long long)op.value);
             std::fprintf(f, "\n");
+            if (!op.compiles.empty()) {
+                std::size_t pending = 0;
+                std::string names;
+                for (const auto& d : op.compiles)
+                    if (!d->is_done()) {
+                        if (pending++ < 8) names += " " + d->name;
+                    }
+                std::fprintf(f, "    waits for %zu of %zu pipeline compile(s):%s (compile pool: %lld queued, %lld for held "
+                             "batches)\n", pending, op.compiles.size(), names.c_str(),
+                             (long long)stats::compile_queued.load(), (long long)stats::compile_queued_urgent.load());
+            }
             if (op.label_wait) {
                 const LabelWait& w = *op.label_wait;
                 std::fprintf(f, "    label wait 0x%llx (%u bytes) func %u reference 0x%llx: value now 0x%llx, %s; ",
@@ -3140,6 +3192,7 @@ private:
             context_.holds().label_holds_changed(-1);
             stats::label_hold_end(op.seq);
         }
+        if (!op.compiles.empty()) stats::compile_hold_end(op.seq);
         --stats::label_holds().operations;
     }
 
@@ -3190,6 +3243,15 @@ private:
         if (op.label_wait) {
             context_.holds().label_holds_changed(1);
             stats::label_hold_begin(op.seq, op.label_wait->address, op.label_wait->reference);
+        }
+        if (!op.compiles.empty() && !front) {
+            std::string names;
+            for (const auto& d : op.compiles) {
+                if (names.size() > 80) break;
+                names += names.empty() ? "" : " ";
+                names += d->name.substr(0, 24);
+            }
+            stats::compile_hold_begin(op.seq, std::uint32_t(op.compiles.size()), names);
         }
         ++stats::label_holds().operations;
         if (front) {  // the rest of a released batch: ahead of what was held behind it, with the waits left to it
@@ -3266,6 +3328,8 @@ private:
     }
 
     bool ready(const Deferred& op) const {
+        for (const auto& d : op.compiles)
+            if (DeferredCompile::prefetch(d, true)) return false;  // still compiling (an evicted one is started again)
         if (waits_pending(op.waits, op.wait_values)) return false;
         if (!op.label_wait || label_met(*op.label_wait)) return true;
         return op.label_semaphore && !context_.holds().pending(op.label_semaphore, op.label_wait->reference);
@@ -3287,6 +3351,19 @@ private:
                     label_stats_.hold_ms += ms;
                     label_stats_.max_hold_ms = std::max(label_stats_.max_hold_ms, ms);
                     ++label_stats_.released;
+                }
+                if (!op.compiles.empty()) {
+                    const double ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - op.held_at).count();
+                    compile_stats_.hold_ms += ms;
+                    compile_stats_.max_hold_ms = std::max(compile_stats_.max_hold_ms, ms);
+                    ++compile_stats_.released;
+                    static std::atomic<int> told{0};
+                    if (ms > 500 && told.fetch_add(1, std::memory_order_relaxed) < 256)
+                        BT_INFO("d3d12", "queue %p ran a batch held %.0f ms for %zu pipeline compile(s) (%llu compile "
+                                "holds, %.0f ms at most)\n", static_cast<void*>(this), ms, op.compiles.size(),
+                                (unsigned long long)compile_stats_.held, compile_stats_.max_hold_ms);
+                    op.compiles.clear();
                 }
                 if (!context_.is_device_lost())
                     if (std::optional<Deferred> rest = run(op)) hold(std::move(*rest), true);
@@ -3347,11 +3424,13 @@ private:
                 if (op.kind == Deferred::Kind::signal) context_.cancel_fence_waits(op.fence);
             context_.holds().held_changed(-static_cast<std::int64_t>(held_.size()));
             stats::label_holds().operations -= static_cast<std::int64_t>(held_.size());
-            for (const Deferred& op : held_)
+            for (const Deferred& op : held_) {
                 if (op.label_wait) {
                     context_.holds().label_holds_changed(-1);
                     stats::label_hold_end(op.seq);
                 }
+                if (!op.compiles.empty()) stats::compile_hold_end(op.seq);
+            }
             dropped.swap(held_);
         }
         // The pins (fences, pipeline states) are released here, outside the lock.

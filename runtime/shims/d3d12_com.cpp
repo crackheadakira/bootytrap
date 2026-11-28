@@ -1364,6 +1364,7 @@ private:
     void set_pipeline(ID3D12PipelineState* state) {
         hold(state);
         compute_pipeline_ = compute_pipeline_id(state);
+        if (compute_pipeline_) prefetch_compute_pipeline(state);
         graphics_pipeline_ = graphics_pipeline_id(state);
         if (state && !compute_pipeline_ && !graphics_pipeline_)
             stub("ID3D12GraphicsCommandList::SetPipelineState(pipeline from another device)");

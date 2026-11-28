@@ -82,6 +82,18 @@ public:
         poll_cv_.notify_one();
     }
 
+    // A pump on the poller thread, soon: for a caller that may hold a queue's lock (a compile finishing inside a replay
+    // releases batches held for it, and a pump there would take that queue's lock again)
+    void request_pump() {
+        pump_requested_.store(true, std::memory_order_release);
+        std::lock_guard lock(poll_mutex_);
+        if (!poller_.joinable() && !stop_poll_) {
+            poller_ = std::thread([this] { poll_labels(); });
+            poller_started_.store(true);
+        }
+        poll_cv_.notify_one();
+    }
+
     void add_fence(Semaphore semaphore, std::uint64_t initial) {
         std::lock_guard lock(mutex_);
         fences_[semaphore] = initial;
@@ -253,9 +265,13 @@ private:
         poller_tid_.store(thread_id());
         std::unique_lock lock(poll_mutex_);
         for (;;) {
-            poll_cv_.wait(lock, [this] { return stop_poll_ || label_holds_.load(std::memory_order_acquire) > 0; });
+            poll_cv_.wait(lock, [this] {
+                return stop_poll_ || label_holds_.load(std::memory_order_acquire) > 0 ||
+                       pump_requested_.load(std::memory_order_acquire);
+            });
             if (stop_poll_) return;
             lock.unlock();
+            if (pump_requested_.exchange(false, std::memory_order_acq_rel)) pump_ready();
             auto beat = std::chrono::steady_clock::now();
             std::uint64_t pumps = 0;
             for (unsigned spin = 0; label_holds_.load(std::memory_order_acquire) > 0; ++spin) {
@@ -340,6 +356,7 @@ private:
     std::atomic<std::int64_t> label_holds_{0};
     std::mutex poll_mutex_;
     std::condition_variable poll_cv_;
+    std::atomic<bool> pump_requested_{false};
     bool stop_poll_ = false;
     std::thread poller_;
     // For the state report

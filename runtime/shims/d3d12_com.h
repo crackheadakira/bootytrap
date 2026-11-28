@@ -516,6 +516,8 @@ struct RootArgumentLayout {
 // compute pipeline state (0: not a compute PSO of a Vulkan device).
 const RootArgumentLayout* root_signature_layout(ID3D12RootSignature* signature);
 std::uintptr_t compute_pipeline_id(ID3D12PipelineState* pipeline);
+// Starts a compute pipeline's compile when a list sets it, ahead of the batch that dispatches it
+void prefetch_compute_pipeline(ID3D12PipelineState* pipeline);
 std::uintptr_t graphics_pipeline_id(ID3D12PipelineState* pipeline);
 // What each stage of a Vulkan device's PSO asked for (src/subgroup_size.h), in creation order; null for another PSO.
 const std::vector<bootytrap::SubgroupRequest>* pipeline_subgroup_requests(ID3D12PipelineState* pipeline);
