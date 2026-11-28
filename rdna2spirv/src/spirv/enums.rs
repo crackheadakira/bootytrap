@@ -388,6 +388,7 @@ spirv_enum! {
 
 spirv_enum! {
     MemoryAccess: u32, "MemoryAccess" {
+        Volatile = 1,
         Aligned = 2,
     }
 }

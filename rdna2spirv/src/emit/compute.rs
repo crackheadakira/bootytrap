@@ -113,6 +113,8 @@ pub struct Lower<'a> {
     pub(super) coherent: HashSet<Id>,
 
     pub(super) dpp_src0: Option<Id>,
+    /// The instruction being lowered is a glc memory load: it misses L0 and L1 (MISS_EVICT), as globallycoherent
+    pub(super) coherent_load: bool,
     pub(super) dpp_write: Option<Id>,
     pub(super) lds_len: Option<u32>,
     // SHADER-309: the declared dwords when a constant offset reaches past them; accesses are bounds-checked
@@ -337,6 +339,7 @@ pub fn compute_module(
         reg_value: p.inputs.iter().copied().collect(),
         lds_var: None,
         dpp_src0: None,
+        coherent_load: false,
         coherent: HashSet::new(),
         lane_whole: whole_wave(p, st),
         whole_wave: whole_wave(p, st)
@@ -590,6 +593,17 @@ struct Selection {
 }
 
 impl Lower<'_> {
+    /// A word load's memory operands: Aligned 4, and Volatile for a glc load, which ACO emits glc dlc like the console's
+    /// (another workgroup's store, written through to L2, is seen at once)
+    pub(super) fn load_access(&self) -> u32 {
+        let v = if self.coherent_load {
+            crate::spirv::enums::MemoryAccess::Volatile.word()
+        } else {
+            0
+        };
+        crate::spirv::enums::MemoryAccess::Aligned.word() | v
+    }
+
     pub fn new_block(&mut self) {
         self.cache.clear();
         self.atom_cache.clear();
