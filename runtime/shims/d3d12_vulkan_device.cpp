@@ -3226,6 +3226,16 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         for (int i = 0; i < 32; ++i) std::fprintf(index, " %08x", user_data[i]);
         std::fprintf(index, "\n");
     }
+    // The bindless set's descriptor hash table (set 0, binding 2), which a shader that samples or loads images reads to
+    // turn a T# into an index: gpu_hang_replay binds it there
+    if (index && state->bindless) {
+        const std::vector<std::uint8_t> table = state->bindless->table_bytes();
+        if (std::FILE* f = std::fopen((dir + "\\set0_binding2.bin").c_str(), "wb")) {
+            std::fwrite(table.data(), 1, table.size(), f);
+            std::fclose(f);
+            std::fprintf(index, "buffer 0 2 set0_binding2.bin\n");
+        }
+    }
     // 64 KiB pages that 64-bit title addresses in the saved ranges point at, with the address's offset in its range:
     // saved after the ranges, nearest the start of a range first (sp114: an argument array's pointers at +0x18 lost
     // the cap to pages ordered by address)

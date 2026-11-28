@@ -325,6 +325,12 @@ inline bool size_bindings(BindlessFeatures& features, const VkPhysicalDeviceLimi
 
 class BindlessSet {
 public:
+    // The descriptor hash table as the shaders read it (binding 2), for a hang dump's offline replay
+    std::vector<std::uint8_t> table_bytes() const {
+        std::vector<std::uint8_t> bytes(table_.size_bytes());
+        table_.write_to_buffer(bytes.data());
+        return bytes;
+    }
     BindlessSet(PFN_vkGetDeviceProcAddr get, VkDevice device, const VkPhysicalDeviceMemoryProperties& memory,
                 BindlessFeatures features = {})
         : device_(device), memory_(memory), features_(features) {
