@@ -615,6 +615,11 @@ struct ExecuteIndirect {
     // The argument and count records' GPU addresses (console VAs), for a hang dump of an indirect dispatch
     std::uint64_t argument_va = 0;
     std::uint64_t count_va = 0;
+    // A draw kind: the state a Draw records (pipeline, root arguments, targets, index and vertex buffers, viewport,
+    // scissor, blend and stencil), which the indirect draws run with as a draw does. The counts in it are unused.
+    // Without it the indirect draws ran on whatever the command buffer had: no rendering scope, no pipeline, and no
+    // index buffer, which RADV fetches from VA 0 (GE1 page faults at VA 0, sp176-sp192)
+    std::shared_ptr<const Draw> draw;
 };
 
 // Triangle geometry descriptor for a BLAS build (ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure).
