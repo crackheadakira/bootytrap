@@ -2331,6 +2331,14 @@ namespace detail {
 
 // Resolves a draw's pipeline, attachments and buffers. Attachment views take the pipeline's formats, so a
 // typeless texture is viewed as the format the pipeline renders.
+// A draw's state: a Draw, or an indirect draw's recorded with it
+template <typename Command>
+const Draw* draw_state(const Command& c) {
+    if (const auto* d = std::get_if<Draw>(&c)) return d;
+    if (const auto* e = std::get_if<ExecuteIndirect>(&c); e && e->kind != IndirectKind::dispatch) return e->draw.get();
+    return nullptr;
+}
+
 template<typename Resolve>
 ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunctions& vk, PreparedDraw& p) {
     if (!vk.graphics_pipeline || !vk.buffer_at || !vk.image_view || !vk.begin_rendering || !vk.end_rendering ||
@@ -3327,6 +3335,14 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 if (pipeline->bindless_set && !vk.bind_descriptor_sets) return BOOTYTRAP_UNSUPPORTED();
                 p.pipeline = *pipeline;
             }
+            if (ind->kind != IndirectKind::dispatch && ind->draw) {  // the draw state it was recorded with, as a Draw's
+                if (out.draw_count == out.draws.size()) out.draws.emplace_back();
+                auto& prepared_draw = out.draws[out.draw_count];
+                prepared_draw.reset();
+                p.draw = std::uint32_t(out.draw_count++);
+                if (const auto r = detail::prepare_draw(*ind->draw, resolve, vk, prepared_draw); r != ReplayResult::success)
+                    return r;
+            }
         } else if (const auto* build = std::get_if<BuildAccelerationStructure>(&command)) {
             p.khr_instances = 0;
             if (vk.xdxr_check) {
@@ -4252,7 +4268,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
             vk.copy_buffer(command_buffer, p.source.buffer, p.binding.buffer, 1, p.buffer_copies.data());
-        } else if (const auto* ind = std::get_if<ExecuteIndirect>(&command)) {
+        } else if (const auto* ind = std::get_if<ExecuteIndirect>(&command);
+                   ind && (ind->kind == IndirectKind::dispatch || !ind->draw)) {
             const VkDeviceSize arguments = p.binding.buffer_offset + ind->argument_offset;
             if (ind->count_buffer && ind->kind != IndirectKind::dispatch) {
                 const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;
@@ -4400,7 +4417,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                               &data);
             bootytrap::stats::dispatches.hit();
             vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
-        } else if (const auto* draw = std::get_if<Draw>(&command)) {
+        } else if (const Draw* draw = detail::draw_state(command)) {
             const detail::PreparedDraw& d = prepared.draws[p.draw];
             constexpr VkAccessFlags color_access =
                 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -4480,7 +4497,31 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
                                         &d.vertex_sizes[slot], &d.vertex_strides[slot]);
             }
-            if (draw->mesh) {
+            if (const auto* ind = std::get_if<ExecuteIndirect>(&command)) {
+                const VkDeviceSize arguments = p.binding.buffer_offset + ind->argument_offset;
+                const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;
+                bootytrap::stats::indirect_draws.hit();
+                if (ind->kind == IndirectKind::draw_indexed)
+                    vk.bind_index_buffer(command_buffer, d.index_buffer, d.index_offset, d.index_type);
+                if (ind->count_buffer) {
+                    if (ind->kind == IndirectKind::draw)
+                        vk.draw_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer, count,
+                                               ind->max_count, ind->stride);
+                    else if (ind->kind == IndirectKind::draw_indexed)
+                        vk.draw_indexed_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
+                                                       count, ind->max_count, ind->stride);
+                    else
+                        vk.draw_mesh_tasks_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
+                                                          count, ind->max_count, ind->stride);
+                } else if (ind->kind == IndirectKind::draw) {
+                    vk.draw_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
+                } else if (ind->kind == IndirectKind::draw_indexed) {
+                    vk.draw_indexed_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
+                } else {
+                    vk.draw_mesh_tasks_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count,
+                                                ind->stride);
+                }
+            } else if (draw->mesh) {
                 bootytrap::stats::mesh_draws.hit();
                 vk.draw_mesh_tasks(command_buffer, draw->count, draw->instances, draw->first);
             } else if (draw->indexed) {

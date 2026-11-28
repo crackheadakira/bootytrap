@@ -907,6 +907,16 @@ public:
             if (!compute_pipeline_ || !compute_.layout) return check(false);
             cmd.pipeline = compute_pipeline_;
             cmd.user_data = compute_.data;
+        } else if (max_command_count) {  // the state a draw would record (record_draw, DispatchMesh)
+            const bool mesh = kind == bootytrap::IndirectKind::dispatch_mesh;
+            if (!graphics_pipeline_ || !graphics_.layout || (!mesh && !topology_)) return check(false);
+            if (!(viewport_.width > 0) || !(viewport_.height > 0)) return;  // as record_draw: nothing is rasterized
+            bootytrap::Draw draw{graphics_pipeline_, graphics_.data, draw_views(), depth_, mesh ? decltype(index_){} : index_,
+                                 mesh ? decltype(topology_){} : topology_, viewport_, scissor_, blend_factor_,
+                                 front_stencil_ref_, back_stencil_ref_, kind == bootytrap::IndirectKind::draw_indexed,
+                                 1, 1, mesh ? 1u : 0u, 0, 0};
+            draw.mesh = mesh;
+            cmd.draw = std::make_shared<const bootytrap::Draw>(std::move(draw));
         }
         check(list_.execute_indirect(cmd));
     }
