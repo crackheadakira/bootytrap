@@ -19,6 +19,8 @@ pub const MODE_ROUND: Reg = Reg::S(220);
 
 // Scratch registers of the emitter itself, past every real operand code
 const SELECTOR: Reg = Reg::S(250);
+// The route nodes' value: the node an edge leaving several selections goes to, + 1
+const ROUTE: Reg = Reg::S(252);
 // The block this lane ran last, for the console merge of scalar joins
 const CAME_FROM: Reg = Reg::S(230);
 pub(super) const PC: Reg = Reg::S(251);
@@ -1702,6 +1704,7 @@ impl Lower<'_> {
                 _ => None,
             };
             self.exit_arms(g, v);
+            self.route_value(g, v);
             let cond = match (&n.term, branch_of) {
                 (Term::Branch(a, c), Some(b)) if a != c => Some(self.branch_condition(b)),
                 (Term::Branch(a, c), None) if a != c => return Err("a branch with no block".into()),
@@ -1709,7 +1712,13 @@ impl Lower<'_> {
             };
             // A selection whose branch has one target (a Branch(a, a), or no condition left) selects nothing: no merge,
             // spirv-val takes OpSelectionMerge only before OpBranchConditional or OpSwitch
-            let two_way = cond.is_some() || matches!(n.term, Term::Switch(_));
+            // Switch values are loaded before the merge instruction, which has to come right before the branch
+            let switch_on = match n.term {
+                Term::Switch(_) => Some(self.get(SELECTOR)),
+                Term::Route { .. } => Some(self.get(ROUTE)),
+                _ => None,
+            };
+            let two_way = cond.is_some() || switch_on.is_some();
             match n.merge {
                 Merge::Selection(m) if two_way => self.m.emit(
                     Op::SelectionMerge,
@@ -1726,11 +1735,18 @@ impl Lower<'_> {
                     None => self.m.emit(Op::Branch, &[labels[*a]]),
                 },
                 Term::Switch(arms) => {
-                    let sel = self.get(SELECTOR);
-                    let mut ops = vec![sel, labels[arms[0]]];
+                    let mut ops = vec![switch_on.unwrap(), labels[arms[0]]];
                     for (i, &a) in arms.iter().enumerate().skip(1) {
                         ops.push(i as u32);
                         ops.push(labels[a]);
+                    }
+                    self.m.emit(Op::Switch, &ops);
+                }
+                Term::Route { default, cases } => {
+                    let mut ops = vec![switch_on.unwrap(), labels[*default]];
+                    for &(k, t) in cases {
+                        ops.push(k);
+                        ops.push(labels[t]);
                     }
                     self.m.emit(Op::Switch, &ops);
                 }
@@ -1764,6 +1780,57 @@ impl Lower<'_> {
             (_, [(_, a), ..]) => self.u(*a as u32),
         };
         self.set(SELECTOR, value);
+    }
+
+    // Edges into route nodes say where they go on. Only a route node reads the value and every edge into one from
+    // elsewhere sets it, so an arm that sets none can take another arm's value
+    fn route_value(&mut self, g: &Graph, v: usize) {
+        let slots = g.nodes[v].term.succ().len();
+        let sets: Vec<(usize, u32)> = (0..slots)
+            .filter_map(|slot| g.route_set.get(&(v, slot)).map(|&r| (slot, r)))
+            .collect();
+        let Some(&(_, first)) = sets.first() else {
+            return;
+        };
+        let value = if sets.iter().all(|&(_, r)| r == first) {
+            self.u(first)
+        } else {
+            match &g.nodes[v].term {
+                Term::Branch(..) => {
+                    let (Origin::Block(b) | Origin::Branch(b)) = g.nodes[v].origin else {
+                        self.unsupported.insert("route value".into());
+                        return;
+                    };
+                    let of = |slot: usize| {
+                        sets.iter()
+                            .find(|&&(s, _)| s == slot)
+                            .map_or(first, |&(_, r)| r)
+                    };
+                    let cond = self.branch_condition(b);
+                    let (x, y) = (self.u(of(0)), self.u(of(1)));
+                    self.select_u(cond, x, y)
+                }
+                Term::Switch(_) => {
+                    let sel = self.get(SELECTOR);
+                    let mut value = self.u(first);
+                    for &(slot, r) in &sets {
+                        if slot == 0 || r == first {
+                            continue;
+                        }
+                        let k = self.u(slot as u32);
+                        let is = self.bop(Op::IEqual, &[sel, k]);
+                        let x = self.u(r);
+                        value = self.select_u(is, x, value);
+                    }
+                    value
+                }
+                _ => {
+                    self.unsupported.insert("route value".into());
+                    return;
+                }
+            }
+        };
+        self.set(ROUTE, value);
     }
 
     fn numbered(&mut self, terms: &[Term], items: &[Item]) {

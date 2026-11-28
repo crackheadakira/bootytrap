@@ -382,6 +382,14 @@ pub fn control_flow_module(g: &Graph, local_size: [u32; 3]) -> Vec<u32> {
                 }
                 m.emit(Op::Switch, &ops);
             }
+            Term::Route { default, cases } => {
+                let mut ops = vec![selector, labels[*default]];
+                for &(k, t) in cases {
+                    ops.push(k);
+                    ops.push(labels[t]);
+                }
+                m.emit(Op::Switch, &ops);
+            }
             Term::Return => m.emit(Op::Return, &[]),
             Term::Unreachable => m.emit(Op::Unreachable, &[]),
         }
@@ -425,7 +433,9 @@ impl BlockNumbers<'_> {
                             self.m.emit(Op::Select, &[self.uint, v, self.cond, a, c]);
                             v
                         }
-                        Term::Switch(_) => unreachable!("lane graphs have no dispatch"),
+                        Term::Switch(_) | Term::Route { .. } => {
+                            unreachable!("lane graphs have no dispatch")
+                        }
                         Term::Return | Term::Unreachable => self.number(PC_END),
                     };
                     self.m.emit(Op::Store, &[self.pc, next]);
