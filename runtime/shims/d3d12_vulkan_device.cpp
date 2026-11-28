@@ -6166,6 +6166,178 @@ CompileBudget& compile_budget() {
     return *budget;
 }
 
+// BOOTYTRAP_WARM=fspx: before the title gets its device, every FSPX compute pipeline is compiled once as create_compute
+// makes it (layout, push block, subgroup size), so Mesa's disk cache holds them and the game's own compiles are hits.
+// BOOTYTRAP_WARM_THREADS workers (default: every hardware thread), largest modules first; a compile starts while the
+// SPIR-V in flight stays within BOOTYTRAP_WARM_BUDGET_MB (default 16) and free memory above BOOTYTRAP_WARM_RESERVE_MB
+// (default 3072), or when none runs (sp180, sp181: compiles of the large modules side by side ran out of memory).
+// The game goes on afterwards; BOOTYTRAP_WARM_EXIT=1 ends the process instead, once Mesa has had time to write the
+// last entries.
+bool warm_fspx_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_WARM");
+        return v && std::string_view(v) == "fspx";
+    }();
+    return on;
+}
+
+std::uint64_t env_u64(const char* name, std::uint64_t fallback) {
+    const char* v = std::getenv(name);
+    return v && *v ? std::strtoull(v, nullptr, 10) : fallback;
+}
+
+void warm_fspx_pipelines(DeviceState& device) {
+    const bootytrap::ShaderLibrary* library = device.library();
+    if (!library) {
+        BT_WARN("warm", "no translated shaders: nothing to warm\n");
+        return;
+    }
+    auto& vk = device.context->vk;
+    const VkDevice dev = device.info.device;
+    std::uint32_t max_lds = UINT32_MAX;
+    if (const auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+            device.info.get_instance_proc ? device.info.get_instance_proc(device.info.instance,
+                                                                            "vkGetPhysicalDeviceProperties")
+                                          : nullptr)) {
+        VkPhysicalDeviceProperties props{};
+        get_props(device.info.physical, &props);
+        max_lds = props.limits.maxComputeSharedMemorySize;
+    }
+    struct Job {
+        const bootytrap::ShaderEntry* entry;
+        std::uintmax_t bytes;
+    };
+    std::vector<Job> jobs;
+    std::size_t skipped = 0;
+    for (const bootytrap::ShaderEntry* e : library->fspx_programs()) {
+        if (e->stage != "cs" || (e->binding_count && !device.bindless) || e->lds_bytes > max_lds) {
+            ++skipped;
+            continue;
+        }
+        std::error_code ec;
+        const auto bytes = std::filesystem::file_size(library->directory() / (e->name + ".spv"), ec);
+        if (ec) {
+            ++skipped;
+            continue;
+        }
+        jobs.push_back({e, bytes});
+    }
+    std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.bytes > b.bytes; });
+
+    const unsigned threads = unsigned(env_u64("BOOTYTRAP_WARM_THREADS", std::max(1u, std::thread::hardware_concurrency())));
+    const std::uint64_t budget = env_u64("BOOTYTRAP_WARM_BUDGET_MB", 16) << 20;
+    const std::uint64_t reserve = env_u64("BOOTYTRAP_WARM_RESERVE_MB", 3072) << 20;
+
+    std::mutex mutex;
+    std::condition_variable freed;
+    std::uint64_t in_flight = 0;
+    unsigned running = 0;
+    std::atomic<std::size_t> next{0}, done{0}, failed{0};
+    const ULONGLONG start = GetTickCount64();
+    // The process's cgroup (run-game.sh's scope, MemoryMax=10G) ends it well before the machine runs out, so free
+    // memory is the smaller of the two; the cgroup files through Wine's Z: drive
+    std::string cgroup_dir;
+    if (std::ifstream f("Z:/proc/self/cgroup"); f) {
+        std::string line;
+        while (std::getline(f, line))
+            if (line.rfind("0::", 0) == 0) cgroup_dir = "Z:/sys/fs/cgroup" + line.substr(3);
+    }
+    const auto read_u64 = [](const std::string& path) -> std::optional<std::uint64_t> {
+        std::ifstream f(path);
+        std::string v;
+        if (!f || !(f >> v) || v == "max") return std::nullopt;
+        return std::strtoull(v.c_str(), nullptr, 10);
+    };
+    const auto available = [&] {
+        MEMORYSTATUSEX ms{sizeof(ms)};
+        std::uint64_t free = GlobalMemoryStatusEx(&ms) ? std::uint64_t(ms.ullAvailPhys) : UINT64_MAX;
+        if (!cgroup_dir.empty())
+            if (const auto max = read_u64(cgroup_dir + "/memory.max"))
+                if (const auto current = read_u64(cgroup_dir + "/memory.current"))
+                    free = std::min(free, *max > *current ? *max - *current : 0);
+        return free;
+    };
+    BT_INFO("warm", "compiling %zu FSPX pipelines on %u threads (%zu skipped), %llu MiB of SPIR-V at once, %llu MiB "
+            "of memory kept free; %llu MiB free now%s\n", jobs.size(), threads, skipped,
+            (unsigned long long)(budget >> 20), (unsigned long long)(reserve >> 20),
+            (unsigned long long)(available() >> 20), cgroup_dir.empty() ? "" : " (cgroup limit counted)");
+    const auto work = [&] {
+        for (;;) {
+            const std::size_t i = next.fetch_add(1);
+            if (i >= jobs.size()) return;
+            const Job& job = jobs[i];
+            {
+                std::unique_lock lock(mutex);
+                while (running && (in_flight + job.bytes > budget || available() < reserve))
+                    freed.wait_for(lock, std::chrono::milliseconds(50));
+                in_flight += job.bytes;
+                ++running;
+            }
+            const bootytrap::ShaderEntry& entry = *job.entry;
+            bool ok = false;
+            const auto words = library->spirv_shared(entry);
+            VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            module_info.codeSize = words->size() * 4;
+            module_info.pCode = words->data();
+            VkShaderModule module = VK_NULL_HANDLE;
+            if (!words->empty() && vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) == VK_SUCCESS) {
+                const std::uint32_t push_bytes =
+                    entry.thread_limit ? bootytrap::kThreadLimitUserDataBytes : bootytrap::kUserDataBytes;
+                const VkPipelineLayout layout = shared_pipeline_layout(
+                    dev, vk.vkCreatePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                    entry.binding_count ? device.bindless->layout() : VK_NULL_HANDLE, push_bytes);
+                VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                info.stage.module = module;
+                info.stage.pName = "main";
+                info.layout = layout;
+                VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size{};
+                bootytrap::apply_subgroup_request(bootytrap::decide_subgroup_size(entry, device.info.subgroup), size,
+                                                  info.stage);
+                VkPipeline pipeline = VK_NULL_HANDLE;
+                if (layout) {
+                    const DeviceState::PipelineCacheRef cache = device.lease_pipeline_cache();
+                    ok = vk.vkCreateComputePipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) == VK_SUCCESS;
+                }
+                if (pipeline) vk.vkDestroyPipeline(dev, pipeline, nullptr);
+                vk.vkDestroyShaderModule(dev, module, nullptr);
+            }
+            if (!ok) {
+                failed.fetch_add(1);
+                BT_WARN("warm", "%s did not compile\n", entry.name.c_str());
+            }
+            {
+                std::lock_guard lock(mutex);
+                in_flight -= job.bytes;
+                --running;
+            }
+            freed.notify_all();
+            done.fetch_add(1);
+        }
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < threads; ++t) pool.emplace_back(work);
+    while (done.load() < jobs.size()) {
+        Sleep(10000);
+        const double s = double(GetTickCount64() - start) / 1000.0;
+        const std::size_t d = done.load();
+        BT_INFO("warm", "%zu of %zu FSPX pipelines in %.0f s, %zu failed; %llu MiB free\n", d, jobs.size(), s,
+                failed.load(), (unsigned long long)(available() >> 20));
+    }
+    for (auto& t : pool) t.join();
+    BT_INFO("warm", "%zu FSPX pipelines compiled in %.0f s, %zu failed\n", jobs.size() - failed.load(),
+            double(GetTickCount64() - start) / 1000.0, failed.load());
+    const char* exit = std::getenv("BOOTYTRAP_WARM_EXIT");
+    if (exit && *exit == '1') {
+        BT_INFO("warm", "ending the process (BOOTYTRAP_WARM_EXIT=1) after giving the shader cache 15 s\n");
+        std::fflush(stdout);
+        std::fflush(stderr);
+        Sleep(15000);
+        ExitProcess(0);
+    }
+}
+
 class PipelineState final
     : public Child<PipelineState, XboxPipelineStateStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable,
                    ID3D12PipelineState> {
@@ -8281,6 +8453,8 @@ public:
                     state_.sparse_buffer_memory_types = requirements.memoryTypeBits;
             }
         }
+
+        if (warm_fspx_on()) warm_fspx_pipelines(state_);
     }
 
     // Set 0 of every translated shader that declares bindings: images, samplers and the descriptor hash table
