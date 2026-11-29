@@ -4528,6 +4528,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             const GraphicsPipeline& graphics = *d.graphics;
             if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) rendering.pDepthAttachment = &depth;
             if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) rendering.pStencilAttachment = &depth;
+            if (gpu_markers::draw_probe)
+                gpu_markers::draw_probe(command_buffer, std::uintptr_t(draw->pipeline), draw->user_data.data());
             const auto* stat_indirect = std::get_if<ExecuteIndirect>(&command);
             const std::uint32_t stat_slot =
                 gpu_markers::draw_stat_pool && !prepared.statistics_segment_count && vk.begin_query && vk.end_query

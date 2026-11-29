@@ -134,6 +134,9 @@ inline void (*bvh_snapshot_check)(bool stalled) = nullptr;
 // DEBUG (BOOTYTRAP_TABLE_SNAPSHOT=<shader prefix>[,...], set by the Vulkan device): before each matching dispatch,
 // the tables its user SGPRs name, copied on the GPU; a hang dump of that dispatch saves these instead of the tables
 // as they are when it runs, which the title may have refilled by then (sp198)
+// DEBUG (BOOTYTRAP_DRAW_PROBE, set by the Vulkan device): before a draw's rendering scope, its user SGPRs and what they
+// point to, as the CPU and the GPU see it
+inline void (*draw_probe)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs) = nullptr;
 inline void (*table_snapshot)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs,
                               std::uint32_t slot, std::uint32_t command) = nullptr;
 inline void (*copy_snapshot)(std::uint64_t src_va, std::uint64_t dst_va, std::uint64_t size, std::uint32_t slot,
