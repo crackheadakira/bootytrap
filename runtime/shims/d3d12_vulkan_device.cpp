@@ -890,6 +890,9 @@ std::atomic<bool> r64_atomic_views{false};
 // The device samples E5B9G9R9 views of a mutable R32_UINT image (DeviceState::r32_uint_lists_e5)
 std::atomic<bool> r32_uint_e5_views{false};
 
+// Set while the device creates a depth twin (Device::depth_twin), which its binding then says
+thread_local bool creating_depth_twin = false;
+
 // An R32_UINT UAV texture is mutable with E5B9G9R9: the console casts it to R9G9B9E5 shader views, compute packing
 // the texels the lighting volumes and probes sample later (sp253: 2D, array, 3D and cube views)
 bool lists_e5_views(const D3D12_RESOURCE_DESC& desc) {
@@ -4984,6 +4987,8 @@ public:
         : device_(device), desc_(desc), heap_(heap), heap_flags_(heap_flags), placed_(true), va_(placed_va) {}
 
     ~Resource() override {
+        for (ID3D12Resource* twin : twins_)
+            if (twin) twin->Release();
         if (texture_account_ >= 0) {
             g_texture_bytes[texture_account_] -= texture_account_bytes_;
             --g_texture_count[texture_account_];
@@ -5034,6 +5039,15 @@ public:
     bool r9g9b9e5_as_r32_uint() const { return r9g9b9e5_as_r32_uint_; }
     bool e5_views() const { return image_ && lists_e5_views(desc_); }                  // R32_UINT with R9G9B9E5 views
     bool srgb_twin() const { return image_ && lists_srgb_twin(desc_, format_); }       // sRGB with UNORM views
+    // The colour twin of a depth texture's plane (0 depth, 1 stencil) its UAVs write, once one was asked for
+    ID3D12Resource* twin(UINT plane) const {
+        std::lock_guard lock(twin_mutex_);
+        return plane < twins_.size() ? twins_[plane] : nullptr;
+    }
+    void set_twin(UINT plane, ID3D12Resource* twin) const {
+        std::lock_guard lock(twin_mutex_);
+        twins_[plane] = twin;
+    }
     VkImageAspectFlags aspects() const { return aspects_; }
     bool rgb96() const { return rgb96_; }                        // a 96-bit texture in an RGBA32 image
     std::uint64_t image_address() const { return image_address_; }  // what a T# names the texture by
@@ -5445,6 +5459,7 @@ public:
         binding_.image = image_;
         binding_.format = format_;
         binding_.aspects = aspects_;
+        binding_.depth_twin = creating_depth_twin;
         if (lists_srgb_twin(desc_, format_)) binding_.unorm_twin = srgb_storage_format(format_);
         binding_.width = sparse->image_extent.width;
         binding_.height = sparse->image_extent.height;
@@ -5611,6 +5626,7 @@ public:
         binding.typeless = format.typeless && format.aspects == VK_IMAGE_ASPECT_COLOR_BIT;  // views name their format
         binding.castable_view_formats = !view_formats_.empty();  // a castable list made the image mutable
         if (lists_srgb_twin(desc_, format.format)) binding.unorm_twin = srgb_storage_format(format.format);
+        binding.depth_twin = creating_depth_twin;
         binding.rgb96 = format.rgb96;
         binding.depth24_as_float = format.d24_as_float;
         binding.depth24 = format.d24;
@@ -6180,6 +6196,8 @@ private:
     std::vector<VkFormat> view_formats_;  // creation-time castable list; empty means no restriction
     std::vector<DXGI_FORMAT> castable_formats_;  // the same list as the application gave it
     bool r9g9b9e5_as_r32_uint_ = false;
+    mutable std::mutex twin_mutex_;
+    mutable std::array<ID3D12Resource*, 2> twins_{};  // owned
     std::uint64_t image_address_ = 0;  // what a T# names the texture by
     bool rgb96_ = false;
     VkImageAspectFlags aspects_ = 0;
@@ -11490,6 +11508,68 @@ public:
         }
     }
 
+    // A UAV of one plane of a depth texture, as a view of that plane's colour twin (Resource::twin): the console
+    // decompresses depth for compute, no GPU here stores to a depth format. The title's barriers copy between the
+    // two (sync_depth_twins in the xs layer).
+    void depth_plane_uav(const Resource& r, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                         D3D12_CPU_DESCRIPTOR_HANDLE destination) {
+        const D3D12_RESOURCE_DESC& rd = r.desc();
+        UINT plane = 0;
+        if (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D) plane = desc->Texture2D.PlaneSlice;
+        if (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) plane = desc->Texture2DArray.PlaneSlice;
+        if (desc && (desc->Format == DXGI_FORMAT_R8_UINT || desc->Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
+                     desc->Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT || desc->Format == kXboxX16G8))
+            plane = 1;
+        const VkImageAspectFlags aspect = plane ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+        const bool array = rd.DepthOrArraySize > 1;
+        const bool dimension_ok = !desc ? rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D :
+            desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D || desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        if (plane > 1 || !(r.aspects() & aspect) || rd.SampleDesc.Count != 1 || !dimension_ok) {
+            log_once("depth texture UAV with no colour twin; resource format", int(rd.Format));
+            return;
+        }
+        ID3D12Resource* twin = r.twin(plane);
+        if (!twin) {
+            static std::mutex creating;
+            std::lock_guard lock(creating);
+            twin = r.twin(plane);
+            if (!twin) {
+                D3D12_RESOURCE_DESC t = rd;
+                t.Format = plane ? DXGI_FORMAT_R8_UINT
+                                 : r.format() == VK_FORMAT_D16_UNORM ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R32_FLOAT;
+                t.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                t.Alignment = 0;
+                t.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                D3D12_HEAP_PROPERTIES heap{};
+                heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+                creating_depth_twin = true;
+                const HRESULT hr = CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &t,
+                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                           __uuidof(ID3D12Resource), reinterpret_cast<void**>(&twin));
+                creating_depth_twin = false;
+                if (FAILED(hr) || !twin) {
+                    log_once("depth twin creation failed; HRESULT", int(hr));
+                    return;
+                }
+                r.set_twin(plane, twin);
+                BT_INFO("d3d12", "depth twin: %llux%u x%u, %u mips, DXGI format %d plane %u -> twin format %d\n",
+                        (unsigned long long)rd.Width, rd.Height, unsigned(rd.DepthOrArraySize), unsigned(rd.MipLevels),
+                        int(rd.Format), plane, int(t.Format));
+            }
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        if (desc) {
+            view = *desc;
+        } else {
+            view.ViewDimension = array ? D3D12_UAV_DIMENSION_TEXTURE2DARRAY : D3D12_UAV_DIMENSION_TEXTURE2D;
+            if (array) view.Texture2DArray.ArraySize = rd.DepthOrArraySize;
+        }
+        view.Format = twin->GetDesc().Format;
+        if (view.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D) view.Texture2D.PlaneSlice = 0;
+        else view.Texture2DArray.PlaneSlice = 0;
+        CreateUnorderedAccessView(twin, nullptr, &view, destination);
+    }
+
     // An unordered-access view of a texture is a T# too, of one mip; set 0 also holds it as a storage image.
     void STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D12Resource* resource, ID3D12Resource* counter,
                                                      const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
@@ -11510,6 +11590,9 @@ public:
             return;
         }
         if (!(r->desc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+            // The console writes depth and stencil planes from compute; here the view writes the plane's colour twin
+            if (r->desc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                return depth_plane_uav(*r, desc, destination);
             log_once("unordered-access view of a texture created without ALLOW_UNORDERED_ACCESS; flags",
                      int(r->desc().Flags));
             return;
@@ -13607,6 +13690,11 @@ std::shared_ptr<const bootytrap::TileHeapAllocation> tile_heap(ID3D12Heap* heap,
                                                            bool image, std::uint32_t memory_types) {
     auto* object = Heap::from<Heap>(heap);
     return object ? object->tiles(context, image, memory_types) : nullptr;
+}
+
+ID3D12Resource* depth_twin(ID3D12Resource* resource, UINT plane) {
+    const auto* object = Resource::from<Resource>(resource);
+    return object ? object->twin(plane) : nullptr;
 }
 
 bool is_sparse_image(ID3D12Resource* resource) {

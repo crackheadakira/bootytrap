@@ -94,6 +94,9 @@ struct ResourceBinding {
     bool castable_view_formats = false;  // A creation-time castable list made the image mutable (D3D-85/D3D-90),
                                          // so views may reinterpret it as typeless resources do.
     VkFormat unorm_twin = VK_FORMAT_UNDEFINED;  // an sRGB image mutable with this UNORM format, which its views may name
+    // The colour image that stands in for one plane of a depth texture in its UAVs (no GPU stores to depth formats):
+    // R16_UNORM or R32_SFLOAT for depth, R8_UINT for stencil, synced by copies at the title's UAV barriers
+    bool depth_twin = false;
     // D24_UNORM_S8_UINT stored as D32_SFLOAT_S8_UINT (the GPU has no D24): footprint copies of the depth plane convert
     // (depth24.h) and clears quantise to 24 bits.
     bool depth24_as_float = false;
@@ -528,6 +531,10 @@ inline bool depth_colour_pair(const ResourceBinding& a, const ResourceBinding& b
     const auto depth_only = [](const ResourceBinding& r) {
         return r.aspects == VK_IMAGE_ASPECT_DEPTH_BIT && !r.depth24_as_float;
     };
+    // A depth twin copies to and from its plane as raw texels, whatever the plane's format (D32S8 too)
+    if (a.depth_twin != b.depth_twin && a.image && b.image && a.samples == 1 && b.samples == 1 &&
+        ((a.depth_twin ? b : a).aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)))
+        return true;
     const ResourceBinding *depth = &a, *colour = &b;
     if (!depth_only(*depth)) std::swap(depth, colour);
     return depth_only(*depth) && colour->aspects == VK_IMAGE_ASPECT_COLOR_BIT && a.image && b.image &&
