@@ -93,6 +93,7 @@ struct ResourceBinding {
     bool typeless = false;  // A TYPELESS color resource: views name a format of its family (D3D-275).
     bool castable_view_formats = false;  // A creation-time castable list made the image mutable (D3D-85/D3D-90),
                                          // so views may reinterpret it as typeless resources do.
+    VkFormat unorm_twin = VK_FORMAT_UNDEFINED;  // an sRGB image mutable with this UNORM format, which its views may name
     // D24_UNORM_S8_UINT stored as D32_SFLOAT_S8_UINT (the GPU has no D24): footprint copies of the depth plane convert
     // (depth24.h) and clears quantise to 24 bits.
     bool depth24_as_float = false;
@@ -1466,6 +1467,7 @@ inline VkFormat color_view_format(const ResourceBinding& resource, const TargetV
     const auto format = static_cast<VkFormat>(target.format);
     const int family = typeless_view_family(format);
     if (!family) return VK_FORMAT_UNDEFINED;
+    if (format == resource.unorm_twin) return format;
     if (!resource.typeless && !resource.castable_view_formats)
         return format == resource.format ? format : VK_FORMAT_UNDEFINED;
     const bool other_order = resource.castable_view_formats && rgba8_any_order(format) &&

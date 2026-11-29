@@ -887,6 +887,23 @@ constexpr VkFormat srgb_storage_format(VkFormat format) {
 std::atomic<bool> a_unorm_attachments{false};
 // The device has shaderImageInt64Atomics: R32G32_UINT UAV textures are made mutable with R64_UINT (TextureCreateInfo)
 std::atomic<bool> r64_atomic_views{false};
+// The device samples E5B9G9R9 views of a mutable R32_UINT image (DeviceState::r32_uint_lists_e5)
+std::atomic<bool> r32_uint_e5_views{false};
+
+// An R32_UINT UAV texture is mutable with E5B9G9R9: the console casts it to R9G9B9E5 shader views, compute packing
+// the texels the lighting volumes and probes sample later (sp253: 2D, array, 3D and cube views)
+bool lists_e5_views(const D3D12_RESOURCE_DESC& desc) {
+    return desc.Format == DXGI_FORMAT_R32_UINT && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+           desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && desc.SampleDesc.Count <= 1 &&
+           r32_uint_e5_views.load(std::memory_order_relaxed);
+}
+
+// An 8-bit sRGB texture with unordered access or render-target use is mutable with its UNORM twin: storage views
+// need UNORM, and the console draws into sRGB textures through UNORM render-target views (sp253)
+bool lists_srgb_twin(const D3D12_RESOURCE_DESC& desc, VkFormat format) {
+    return srgb_storage_format(format) != format &&
+           (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET));
+}
 
 // ClearUnorderedAccessView* with rectangles clears through an attachment (vkCmdClearAttachments).
 struct TextureCreateInfo {
@@ -917,10 +934,8 @@ struct TextureCreateInfo {
                 info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }
         if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-        // An sRGB texture with unordered access (the console allows it; render targets made at boot): the image is
-        // mutable with its UNORM twin, which its storage views use, so it keeps its sRGB format everywhere else.
-        if ((info.usage & VK_IMAGE_USAGE_STORAGE_BIT) && srgb_storage_format(format.format) != format.format &&
-            !format.r9g9b9e5_as_r32_uint) {
+        // The image keeps its sRGB format everywhere but in its storage and UNORM render-target views.
+        if (lists_srgb_twin(desc, format.format) && !format.r9g9b9e5_as_r32_uint) {
             info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             view_formats = {format.format, srgb_storage_format(format.format)};
             format_list.viewFormatCount = 2;
@@ -944,6 +959,13 @@ struct TextureCreateInfo {
         }
         if (format.r9g9b9e5_as_r32_uint) {
             // R32_UINT owns storage and attachment usages; E5B9G9R9 views restrict usage to SAMPLED_BIT.
+            info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            view_formats = {VK_FORMAT_R32_UINT, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32};
+            format_list.viewFormatCount = 2;
+            format_list.pViewFormats = view_formats.data();
+            info.pNext = &format_list;
+        }
+        if (lists_e5_views(desc)) {
             info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             view_formats = {VK_FORMAT_R32_UINT, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32};
             format_list.viewFormatCount = 2;
@@ -2295,7 +2317,11 @@ struct DeviceState {
 
     // Whether the GPU needs and supports backing R9G9B9E5_SHAREDEXP UAV textures with a mutable R32_UINT image.
     bool probe_r9g9b9e5_uav_emulation() const {
-        if (storage_usable(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)) return false;
+        return !storage_usable(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) && r32_uint_lists_e5();
+    }
+
+    // Whether a storage R32_UINT image can be mutable with sampled E5B9G9R9 views.
+    bool r32_uint_lists_e5() const {
         if (!image_format_properties2 || !storage_usable(VK_FORMAT_R32_UINT) ||
             !sampled_usable(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32))
             return false;
@@ -2425,10 +2451,10 @@ struct DeviceState {
             // 0x34413f asks for one and stops when the size is refused). They are stored as R8_UNORM like the 2D
             // shader-resource ones; a depth-stencil or multisampled one is still refused.
             if (desc.SampleDesc.Count != 1 || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return {};
-            if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-                (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
-                log_once("A8_UNORM beyond a 2D shader resource is stored as R8_UNORM; a render target or UAV write "
-                         "of alpha lands in R only where the view swizzles; resource flags",
+            // Shader views swizzle R into alpha and render targets draw through A8_UNORM_KHR views (CreateRenderTargetView);
+            // only a UAV writes R8 as it is.
+            if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                log_once("A8_UNORM UAV texture stored as R8_UNORM; its alpha writes land in R; resource flags",
                          int(desc.Flags));
         }
         if (desc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
@@ -2463,7 +2489,7 @@ struct DeviceState {
             return {};
         format.d24 = format.format == VK_FORMAT_D24_UNORM_S8_UINT;  // native or not: clears are quantised
         if (format.format == VK_FORMAT_D24_UNORM_S8_UINT && !depth_usable(format.format)) {
-            log_once("D24_UNORM_S8_UINT unavailable, using D32_SFLOAT_S8_UINT; format", desc.Format);
+            log_once("depth-stencil texture stored as D32_SFLOAT_S8_UINT (no D24_UNORM_S8_UINT here); DXGI format", desc.Format);
             format.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
             format.d24_as_float = true;
         }
@@ -2585,7 +2611,7 @@ struct DeviceState {
     // shorter. False when set 0 cannot show the image; the descriptor then finds the fallback at index 0.
     bool bind_image(const bootytrap::gfx10::ImageWords& words, const bootytrap::gfx10::Image& image, VkImage vk_image,
                     VkFormat image_format, VkImageAspectFlags aspects, bool storage,
-                    bool allow_channel_cast = false, bool r9g9b9e5_as_r32_uint = false) {
+                    bool allow_channel_cast = false, bool r9g9b9e5_as_r32_uint = false, bool e5_views = false) {
         namespace g = bootytrap::gfx10;
         std::lock_guard lock(descriptor_mutex);
         if (!bindless) return false;
@@ -2617,6 +2643,9 @@ struct DeviceState {
         const VkFormat logical_format = r9g9b9e5_as_r32_uint ? VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 : image_format;
         VkFormat view_format =
             stencil ? image_format : g::vulkan_view_format(logical_format, image.format, allow_channel_cast);
+        if (view_format == VK_FORMAT_UNDEFINED && e5_views && !storage &&
+            image.format == g::format_from_vulkan(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32))
+            view_format = VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
         VkFormat channels_format = view_format;  // whose channels the T#'s swizzle selects from
         if (view_format == VK_FORMAT_UNDEFINED) {  // a 96-bit texture's T# names RGB32; its image is RGBA32
             view_format = rgb96_view_format(image_format, image.format);
@@ -2638,7 +2667,7 @@ struct DeviceState {
         view_info.viewType = g::vulkan_view_type(image.type);
         view_info.format = view_format;
         VkImageViewUsageCreateInfo sampled_usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
-        if (r9g9b9e5_as_r32_uint) {
+        if (r9g9b9e5_as_r32_uint || (e5_views && view_format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)) {
             sampled_usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
             view_info.pNext = &sampled_usage;
         }
@@ -4439,7 +4468,7 @@ namespace {
 Format texture_format(const DeviceState& device, const D3D12_RESOURCE_DESC& desc) {
     Format format = vulkan_format(desc.Format, desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     if (format.format == VK_FORMAT_D24_UNORM_S8_UINT && !device.depth_usable(format.format)) {
-        log_once("D24_UNORM_S8_UINT unavailable, using D32_SFLOAT_S8_UINT; format", desc.Format);
+        log_once("depth-stencil texture stored as D32_SFLOAT_S8_UINT (no D24_UNORM_S8_UINT here); DXGI format", desc.Format);
         format.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
     }
     if (format.format == VK_FORMAT_UNDEFINED) log_once("texture format not supported yet:", desc.Format);
@@ -5003,6 +5032,8 @@ public:
     }
     bool has_castable_formats() const { return !castable_formats_.empty(); }
     bool r9g9b9e5_as_r32_uint() const { return r9g9b9e5_as_r32_uint_; }
+    bool e5_views() const { return image_ && lists_e5_views(desc_); }                  // R32_UINT with R9G9B9E5 views
+    bool srgb_twin() const { return image_ && lists_srgb_twin(desc_, format_); }       // sRGB with UNORM views
     VkImageAspectFlags aspects() const { return aspects_; }
     bool rgb96() const { return rgb96_; }                        // a 96-bit texture in an RGBA32 image
     std::uint64_t image_address() const { return image_address_; }  // what a T# names the texture by
@@ -5414,6 +5445,7 @@ public:
         binding_.image = image_;
         binding_.format = format_;
         binding_.aspects = aspects_;
+        if (lists_srgb_twin(desc_, format_)) binding_.unorm_twin = srgb_storage_format(format_);
         binding_.width = sparse->image_extent.width;
         binding_.height = sparse->image_extent.height;
         binding_.mip_levels = create.info.mipLevels;
@@ -5460,17 +5492,24 @@ public:
             view_formats_ = castable;
             if (std::find(view_formats_.begin(), view_formats_.end(), format.format) == view_formats_.end())
                 view_formats_.push_back(format.format);
-            if (format.r9g9b9e5_as_r32_uint) {
+            if (format.r9g9b9e5_as_r32_uint || lists_e5_views(desc_)) {
                 // The R9G9B9E5 emulation needs its E5B9G9R9 views whatever the list names (TextureCreateInfo).
                 for (VkFormat pair : {VK_FORMAT_R32_UINT, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32})
                     if (std::find(view_formats_.begin(), view_formats_.end(), pair) == view_formats_.end())
                         view_formats_.push_back(pair);
             }
+            const VkFormat twin = srgb_storage_format(format.format);
+            if (lists_srgb_twin(desc_, format.format) &&
+                std::find(view_formats_.begin(), view_formats_.end(), twin) == view_formats_.end())
+                view_formats_.push_back(twin);
             info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
             create.format_list.viewFormatCount = std::uint32_t(view_formats_.size());
             create.format_list.pViewFormats = view_formats_.data();
-            create.format_list.pNext = info.pNext;
-            info.pNext = &create.format_list;
+            // TextureCreateInfo may have chained the list already; it replaces that list's formats
+            if (info.pNext != &create.format_list) {
+                create.format_list.pNext = info.pNext;
+                info.pNext = &create.format_list;
+            }
         }
         const std::uint32_t samples = info.samples;
         // Textures the CPU reads and writes (WriteToSubresource/ReadFromSubresource) copy on the host when they can.
@@ -5571,6 +5610,7 @@ public:
         binding.image = image_;
         binding.typeless = format.typeless && format.aspects == VK_IMAGE_ASPECT_COLOR_BIT;  // views name their format
         binding.castable_view_formats = !view_formats_.empty();  // a castable list made the image mutable
+        if (lists_srgb_twin(desc_, format.format)) binding.unorm_twin = srgb_storage_format(format.format);
         binding.rgb96 = format.rgb96;
         binding.depth24_as_float = format.d24_as_float;
         binding.depth24 = format.d24;
@@ -9204,9 +9244,12 @@ bool image_descriptor(const Resource& resource, const TextureView& view, bootytr
     }
     if (msaa) {
         // The MS bindings expose typed colour SRVs. An MS view has one mip and can name an array slice range.
+        // The depth plane of a multisample depth texture is the exception: it is viewed in the image's own format
+        // (the depth checks below), and its view samples as float.
         const Format format = texture_storage_format(desc.Format, false);
-        if (resource.aspects() != VK_IMAGE_ASPECT_COLOR_BIT || format.typeless ||
-            (view.format != DXGI_FORMAT_UNKNOWN && view.format != desc.Format)) {
+        const bool depth_plane_ms = (resource.aspects() & VK_IMAGE_ASPECT_DEPTH_BIT) && !stencil;
+        if (!depth_plane_ms && (resource.aspects() != VK_IMAGE_ASPECT_COLOR_BIT || format.typeless ||
+                                (view.format != DXGI_FORMAT_UNKNOWN && view.format != desc.Format))) {
             log_once("multisample shader view requires a matching typed colour format:", int(desc.Format));
             return false;
         }
@@ -9223,7 +9266,8 @@ bool image_descriptor(const Resource& resource, const TextureView& view, bootytr
         const bool compatible = vulkan_format(desc.Format, false).typeless
             ? desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS &&
               (view.format == DXGI_FORMAT_R8G8B8A8_UNORM || view.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
-            : view.format == DXGI_FORMAT_UNKNOWN || view.format == desc.Format;
+            : view.format == DXGI_FORMAT_UNKNOWN || view.format == desc.Format ||
+              (view.format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && resource.e5_views());
         if (!compatible) {
             log_once("unsupported volume SRV format for this resource:", int(view.format));
             return false;
@@ -9267,7 +9311,9 @@ bool image_descriptor(const Resource& resource, const TextureView& view, bootytr
             log_once("view format from another typeless family (B8G8R8X8 and B8G8R8A8):", int(view.format));
             return false;
         }
-        if ((view.format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) != (desc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
+        const bool e5_cast = view.format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && resource.e5_views();
+        if ((view.format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) != (desc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) &&
+            !e5_cast) {
             log_once("incompatible R9G9B9E5 view format:", int(view.format));
             return false;
         }
@@ -9299,6 +9345,8 @@ bool image_descriptor(const Resource& resource, const TextureView& view, bootytr
     if (stencil) {
         view_format = resource.format();
     } else if (code && rgb96) {
+        view_format = named;
+    } else if (code && named == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 && resource.e5_views()) {
         view_format = named;
     } else if (code) {
         view_format = g::vulkan_view_format(resource_format, code, resource.has_view_format_list());
@@ -9553,6 +9601,7 @@ public:
             !device_properties || !queue_families)
             return;
         state_.r9g9b9e5_uav_emulated = state_.probe_r9g9b9e5_uav_emulation();
+        r32_uint_e5_views.store(state_.r32_uint_lists_e5(), std::memory_order_relaxed);
         memory_properties(info.physical, &state_.memory);
         {
             char text[4] = {};
@@ -11032,7 +11081,11 @@ public:
                 const bool listed = requested == rd.Format ||
                                     (r && r->has_view_format_list() &&
                                      r->allows_view_format(vulkan_format(requested, false).format));
-                if (typeless_color || cast_listed ||
+                // A UNORM view of an sRGB texture: the image lists its UNORM twin (lists_srgb_twin).
+                const bool srgb_unorm = requested != rd.Format && r && r->srgb_twin() &&
+                                        vulkan_format(requested, false).format ==
+                                            srgb_storage_format(vulkan_format(rd.Format, false).format);
+                if (typeless_color || cast_listed || srgb_unorm ||
                     (requested != rd.Format && listed && rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM)) {
                     const bool msaa = rd.SampleDesc.Count > 1;
                     const bool plain_1d = !msaa && desc && desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE1D;
@@ -13204,7 +13257,7 @@ private:
         const bootytrap::gfx10::ImageWords words = bootytrap::gfx10::encode(image);
         const bool registered = state_.bind_image(words, image, resource.image(), resource.format(),
                                                   resource.aspects(), storage, resource.has_view_format_list(),
-                                                  resource.r9g9b9e5_as_r32_uint());
+                                                  resource.r9g9b9e5_as_r32_uint(), resource.e5_views());
         if (registered && resource.sparse_image()) state_.context->note_shader_image(resource.id());
         if (bootytrap::gfx10::multisampled(image.type) && !registered) return;
         std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
