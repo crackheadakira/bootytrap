@@ -234,8 +234,42 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
                 const CONTEXT& c = *info.ContextRecord;
                 f += ",\"regs\":" + quote("rax=" + hex(c.Rax) + " rbx=" + hex(c.Rbx) + " rcx=" + hex(c.Rcx) +
                                           " rdx=" + hex(c.Rdx) + " rsi=" + hex(c.Rsi) + " rdi=" + hex(c.Rdi) +
-                                          " r8=" + hex(c.R8) + " r9=" + hex(c.R9) + " r14=" + hex(c.R14) +
-                                          " r15=" + hex(c.R15) + " rsp=" + hex(c.Rsp));
+                                          " rbp=" + hex(c.Rbp) + " r8=" + hex(c.R8) + " r9=" + hex(c.R9) +
+                                          " r10=" + hex(c.R10) + " r11=" + hex(c.R11) + " r12=" + hex(c.R12) +
+                                          " r13=" + hex(c.R13) + " r14=" + hex(c.R14) + " r15=" + hex(c.R15) +
+                                          " rsp=" + hex(c.Rsp));
+                // A null-pointer read or write (address under 64 KiB): what each register points to, 256 bytes from
+                // it, so the object whose field was null is in the record (sp256-sp262: a model's +0x10)
+                if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2 &&
+                    r.ExceptionInformation[0] != 8 && r.ExceptionInformation[1] < 0x10000) {
+                    const std::pair<const char*, DWORD64> regs[] = {
+                        {"rax", c.Rax}, {"rbx", c.Rbx}, {"rcx", c.Rcx}, {"rdx", c.Rdx}, {"rsi", c.Rsi},
+                        {"rdi", c.Rdi}, {"rbp", c.Rbp}, {"r8", c.R8},   {"r9", c.R9},   {"r10", c.R10},
+                        {"r11", c.R11}, {"r12", c.R12}, {"r13", c.R13}, {"r14", c.R14}, {"r15", c.R15}};
+                    for (const auto& [name, value] : regs) {
+                        MEMORY_BASIC_INFORMATION m{};
+                        if (value < 0x10000 || !VirtualQuery(reinterpret_cast<const void*>(value), &m, sizeof(m)) ||
+                            m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !m.Protect)
+                            continue;
+                        std::uint8_t bytes[256];
+                        SIZE_T got = 0;
+                        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(value), bytes,
+                                               sizeof(bytes), &got) || !got)
+                            continue;
+                        std::string words;
+                        for (SIZE_T i = 0; i + 8 <= got; i += 8) {
+                            std::uint64_t w = 0;
+                            std::memcpy(&w, bytes + i, 8);
+                            if (!words.empty()) words += " ";
+                            words += hex(w);
+                        }
+                        event("pointee", "\"reg\":" + quote(name) + ",\"value\":" + quote(hex(value)) +
+                                             ",\"memory\":" + quote("type=" + hex(m.Type) + " protect=" +
+                                                                    hex(m.Protect) + " base=" +
+                                                                    hex(reinterpret_cast<uint64_t>(m.AllocationBase))) +
+                                             ",\"words\":" + quote(words));
+                    }
+                }
             }
             if (info.ContextRecord) f += ",\"stack\":" + stack_from(*info.ContextRecord);
             event("exception", f);
