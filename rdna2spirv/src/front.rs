@@ -22,6 +22,13 @@ pub struct Source {
     pub ms: Option<Ms>,
 }
 
+/// The push-block slot a user SGPR is read from. The console starts a mesh shader's root data at s16 and every other
+/// graphics stage's at s8, and all of them share one block filled in the s8 layout, so a mesh shader reads its s16+
+/// from 8 slots lower (no mesh shader of the title reads s8..s15)
+pub fn user_push_slot(mesh: bool, sgpr: u32) -> u32 {
+    if mesh && sgpr >= 16 { sgpr - 8 } else { sgpr }
+}
+
 #[derive(Clone)]
 pub struct Ms {
     /// PSV0: the HLSL group (lane n of the group is thread n), the output limits and group-shared bytes

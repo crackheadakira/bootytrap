@@ -1237,7 +1237,8 @@ impl Lower<'_> {
                 Reg::V(0 | 1) | Reg::S(3) if self.geo.is_some() => self.gs_input(reg),
                 Reg::V(5) | Reg::S(3) if self.mesh.is_some() => self.ms_input(reg),
                 Reg::S(c) if u32::from(c) < user => {
-                    let (zero, idx) = (self.u(0), self.u(u32::from(c)));
+                    let slot = crate::front::user_push_slot(self.mesh.is_some(), u32::from(c));
+                    let (zero, idx) = (self.u(0), self.u(slot));
                     let p = self
                         .m
                         .value(Op::AccessChain, pc_uint, &[self.push, zero, idx]);
