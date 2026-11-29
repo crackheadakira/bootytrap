@@ -101,6 +101,16 @@ inline bool note(const char* tag, const std::string& key, const char* line) {
     return true;
 }
 
+// The kinds so far, in the order they first came (the overlay's Errors section)
+inline std::vector<Kind> snapshot() {
+    Book& b = book();
+    std::vector<Kind> kinds;
+    std::lock_guard lock(b.mutex);
+    kinds.reserve(b.order.size());
+    for (const std::string& key : b.order) kinds.push_back(b.kinds.at(key));
+    return kinds;
+}
+
 // The kinds as a JSON array, most frequent first, for the run summary; `quote` writes a JSON string
 template <typename Quote>
 void write_json(std::FILE* f, Quote&& quote) {
