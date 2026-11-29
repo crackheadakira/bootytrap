@@ -42,3 +42,4 @@ __pycache__/
 
 .vscode
 .cache
+compile_commands.json
