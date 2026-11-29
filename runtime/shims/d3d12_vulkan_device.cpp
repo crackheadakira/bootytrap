@@ -3595,8 +3595,8 @@ std::vector<std::pair<TableSnapshot, std::vector<std::uint8_t>>> table_snapshots
 
 // DEBUG (BOOTYTRAP_DRAW_PROBE=<part of a pipeline name>[,...]): for the draws whose pipeline name contains one of the
 // parts, at most one every 2 s and 12 in all, the user SGPRs; for each that looks like a 32-bit pointer, and each pair
-// that looks like a 64-bit one, the first 64 bytes the CPU sees there and, where those start with a buffer descriptor,
-// 64 bytes at its base. The same ranges are copied through the GPU window and compared 2 s later.
+// that looks like a 64-bit one, the first 256 bytes the CPU sees there and, where those start with a buffer descriptor,
+// 256 bytes at its base. The same ranges are copied through the GPU window and compared 2 s later.
 struct DrawProbeRange {
     std::string label;
     std::uint64_t va = 0;
@@ -3611,7 +3611,7 @@ VkDeviceMemory g_draw_probe_ring_memory = VK_NULL_HANDLE;
 const std::uint8_t* g_draw_probe_ring_mapped = nullptr;
 std::uint64_t g_draw_probe_ring_at = 0;
 constexpr std::uint64_t kDrawProbeRing = 1u << 20;
-constexpr std::uint64_t kDrawProbeBytes = 64;
+constexpr std::uint64_t kDrawProbeBytes = 256;
 
 const std::vector<std::string>& draw_probe_parts() {
     static const std::vector<std::string> parts = [] {
@@ -3639,22 +3639,60 @@ std::string probe_words(const std::uint8_t* bytes, std::size_t n) {
     return out;
 }
 
+bool read_placed_title(std::uint64_t va, std::uint8_t* out, std::size_t bytes);
+
+// The CPU's bytes at a console VA: title memory, or a title-placed descriptor heap's own bytes
 bool probe_cpu_read(std::uint64_t va, std::vector<std::uint8_t>& out) {
     out.assign(kDrawProbeBytes, 0);
     SIZE_T got = 0;
-    return va >= 0x10000 && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va), out.data(),
-                                              out.size(), &got) && got == out.size();
+    if (va < 0x10000) return false;
+    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va), out.data(), out.size(), &got) &&
+        got == out.size())
+        return true;
+    return read_placed_title(va, out.data(), out.size());
 }
 
-void draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs) {
+// BOOTYTRAP_MESH_CAPTURE=1: a probed draw also gets a buffer's address in user-data slots 30-31, where a mesh shader
+// translated to capture (a debug build of the translator) writes what workgroup 0's lanes output, 16 words a lane
+VkBuffer g_mesh_capture = VK_NULL_HANDLE;
+VkDeviceMemory g_mesh_capture_memory = VK_NULL_HANDLE;
+std::uint32_t* g_mesh_capture_words = nullptr;
+VkDeviceAddress g_mesh_capture_address = 0;
+bool g_mesh_capture_pending = false;
+std::chrono::steady_clock::time_point g_mesh_capture_when;
+constexpr std::size_t kMeshCaptureWords = 128 * 16;
+
+void log_mesh_capture() {
+    unsigned written = 0;
+    for (std::size_t lane = 0; lane < 128; ++lane) {
+        const std::uint32_t* w = g_mesh_capture_words + lane * 16;
+        if (w[11] != 0xC0FFEE) continue;
+        ++written;
+        float pos[4];
+        std::memcpy(pos, w + 4, sizeof(pos));
+        if (lane < 40 || lane == 127)
+            BT_INFO("mesh capture", "  lane %3u counts 0x%08x vtx %u prim %u pos (%g, %g, %g, %g) prim 0x%08x = %u %u %u%s "
+                    "nv %u np %u\n", w[0], w[1], w[2], w[3], pos[0], pos[1], pos[2], pos[3], w[8], w[8] & 0x1ff,
+                    (w[8] >> 10) & 0x1ff, (w[8] >> 20) & 0x1ff, (w[8] >> 31) ? " culled" : "", w[9], w[10]);
+    }
+    BT_INFO("mesh capture", "%u lanes wrote their outputs\n", written);
+}
+
+std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs) {
     DeviceState* state = g_arena_state;
-    if (!state) return;
+    if (!state) return 0;
     const std::string name = bootytrap::gpu_markers::pipeline_name(pipeline);
     const auto& parts = draw_probe_parts();
     if (std::none_of(parts.begin(), parts.end(), [&](const std::string& p) { return name.find(p) != std::string::npos; }))
-        return;
+        return 0;
     std::lock_guard lock(g_draw_probe_mutex);
     const auto now = std::chrono::steady_clock::now();
+    if (g_mesh_capture_pending && now - g_mesh_capture_when >= std::chrono::seconds(2)) {
+        log_mesh_capture();
+        g_mesh_capture_pending = false;
+    }
+    // The buffer descriptors in the GPU's copy of a table (whose CPU side can read as zeros: sp267), probed below
+    std::vector<std::pair<std::string, std::uint64_t>> follow;
     // The GPU's view of earlier probes, once their command buffers have long finished
     for (auto it = g_draw_probe_pending.begin(); it != g_draw_probe_pending.end();) {
         if (now - it->when < std::chrono::seconds(2)) {
@@ -3662,6 +3700,18 @@ void draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::u
             continue;
         }
         const std::uint8_t* gpu = g_draw_probe_ring_mapped + it->at;
+        if (it->label.find("V#") == std::string::npos) {
+            for (std::size_t at = 0; at + 16 <= it->cpu.size(); at += 16) {
+                std::uint32_t w[4];
+                std::memcpy(w, gpu + at, 16);
+                const std::uint64_t base = w[0] | (std::uint64_t(w[1] & 0xFFFF) << 32);
+                if (base < 0x10000 || base % 4 || !w[2] || !w[3]) continue;
+                char tag[48];
+                std::snprintf(tag, sizeof(tag), "->gpuV#@0x%zx", at);
+                follow.push_back({it->label + tag, base});
+                if (w[2] > 0x190) follow.push_back({it->label + tag + "+0x190", base + 0x190});
+            }
+        }
         if (std::memcmp(gpu, it->cpu.data(), it->cpu.size()) == 0)
             BT_INFO("draw probe", "  %s 0x%llx: GPU same\n", it->label.c_str(), (unsigned long long)it->va);
         else
@@ -3671,20 +3721,24 @@ void draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::u
     }
     static int probes = 0;
     static auto last = now - std::chrono::seconds(10);
-    if (probes >= 12 || now - last < std::chrono::seconds(2)) return;
-    ++probes;
-    last = now;
+    const bool new_draw = probes < 12 && now - last >= std::chrono::seconds(2);
+    if (!new_draw && follow.empty()) return 0;
+    if (new_draw) {
+        ++probes;
+        last = now;
+    }
     if (!g_draw_probe_ring) {
         void* mapped = nullptr;
         if (!bootytrap::gpu_markers::make_host_buffer(kDrawProbeRing, g_draw_probe_ring, g_draw_probe_ring_memory,
                                                       mapped))
-            return;
+            return 0;
         g_draw_probe_ring_mapped = static_cast<const std::uint8_t*>(mapped);
     }
-    BT_INFO("draw probe", "draw %d of %s: sgprs %s\n", probes, name.substr(0, 120).c_str(),
-            probe_words(reinterpret_cast<const std::uint8_t*>(sgprs), 32 * 4).c_str());
     std::vector<std::pair<std::string, std::uint64_t>> targets;
-    for (int i = 0; i < 32; ++i) {
+    if (new_draw)
+        BT_INFO("draw probe", "draw %d of %s: sgprs %s\n", probes, name.substr(0, 120).c_str(),
+                probe_words(reinterpret_cast<const std::uint8_t*>(sgprs), 32 * 4).c_str());
+    for (int i = 0; i < 32 && new_draw; ++i) {
         if (sgprs[i] >= 0x10000 && sgprs[i] % 4 == 0) targets.push_back({"s" + std::to_string(i), sgprs[i]});
         const std::uint64_t pair = sgprs[i] | (std::uint64_t(i < 31 ? sgprs[i + 1] : 0) << 32);
         if (i < 31 && sgprs[i + 1] && (sgprs[i + 1] & 0xFFFF0000u) == 0 && pair % 4 == 0)
@@ -3697,12 +3751,13 @@ void draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::u
         r.label = label;
         r.va = va;
         r.when = now;
-        if (!probe_cpu_read(va, r.cpu)) {
+        // Memory the CPU cannot read is still compared: the GPU side then shows what the shader gets there
+        const bool cpu_ok = probe_cpu_read(va, r.cpu);
+        if (cpu_ok)
+            BT_INFO("draw probe", "  %s 0x%llx: CPU %s\n", label.c_str(), (unsigned long long)va,
+                    probe_words(r.cpu.data(), r.cpu.size()).c_str());
+        else
             BT_INFO("draw probe", "  %s 0x%llx: CPU cannot read\n", label.c_str(), (unsigned long long)va);
-            return std::vector<std::uint8_t>{};
-        }
-        BT_INFO("draw probe", "  %s 0x%llx: CPU %s\n", label.c_str(), (unsigned long long)va,
-                probe_words(r.cpu.data(), r.cpu.size()).c_str());
         const std::size_t index = std::size_t(va / DeviceState::Window::kBuffer);
         const VkDeviceSize in = va % DeviceState::Window::kBuffer;
         if (index < state->window.buffers.size() && in + kDrawProbeBytes <= DeviceState::Window::kBuffer) {
@@ -3711,23 +3766,53 @@ void draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::u
             g_draw_probe_ring_at += kDrawProbeBytes;
             regions.push_back({in, r.at, kDrawProbeBytes});
             buffers.push_back(index);
+            if (!cpu_ok) r.cpu.assign(kDrawProbeBytes, 0xEE);  // never equal: the GPU words are always printed
             g_draw_probe_pending.push_back(r);
         } else {
-            BT_INFO("draw probe", "  %s 0x%llx: outside the GPU window\n", label.c_str(), (unsigned long long)va);
+            BT_INFO("draw probe", "  %s 0x%llx: outside the GPU window (%zu buffers of 0x%llx)\n", label.c_str(),
+                    (unsigned long long)va, state->window.buffers.size(),
+                    (unsigned long long)DeviceState::Window::kBuffer);
         }
-        return r.cpu;
+        return cpu_ok ? r.cpu : std::vector<std::uint8_t>{};
     };
+    for (const auto& [label, va] : follow) probe(label, va);
     for (const auto& [label, va] : targets) {
         const std::vector<std::uint8_t> cpu = probe(label, va);
-        if (cpu.size() < 16) continue;
-        // A buffer descriptor (V#) at the pointer: base in word 0 and word 1's low 16 bits
-        std::uint32_t w0 = 0, w1 = 0;
-        std::memcpy(&w0, cpu.data(), 4);
-        std::memcpy(&w1, cpu.data() + 4, 4);
-        const std::uint64_t base = w0 | (std::uint64_t(w1 & 0xFFFF) << 32);
-        if (base >= 0x10000 && base % 4 == 0) probe(label + "->V#base", base);
+        // Every buffer descriptor (V#) in it, 16 bytes apart: base in word 0 and word 1's low 16 bits, records in
+        // word 2; its first bytes, and those from 0x190 (a mesh shader's matrix at 0x1d0, sp266)
+        for (std::size_t at = 0; at + 16 <= cpu.size(); at += 16) {
+            std::uint32_t w[4];
+            std::memcpy(w, cpu.data() + at, 16);
+            const std::uint64_t base = w[0] | (std::uint64_t(w[1] & 0xFFFF) << 32);
+            if (base < 0x10000 || base % 4 || !w[2] || !w[3]) continue;
+            char tag[48];
+            std::snprintf(tag, sizeof(tag), "->V#@0x%zx", at);
+            probe(label + tag, base);
+            if (w[2] > 0x190) probe(label + tag + "+0x190", base + 0x190);
+        }
     }
-    if (regions.empty()) return;
+    std::uint64_t capture = 0;
+    static const bool mesh_capture = [] {
+        const char* v = std::getenv("BOOTYTRAP_MESH_CAPTURE");
+        return v && *v && *v != '0';
+    }();
+    if (new_draw && mesh_capture && !g_mesh_capture_pending) {
+        if (!g_mesh_capture) {
+            void* mapped = nullptr;
+            if (!bootytrap::gpu_markers::make_host_buffer(kMeshCaptureWords * 4, g_mesh_capture, g_mesh_capture_memory,
+                                                          mapped, &g_mesh_capture_address))
+                g_mesh_capture_address = 0;
+            g_mesh_capture_words = static_cast<std::uint32_t*>(mapped);
+        }
+        if (g_mesh_capture_address) {
+            std::memset(g_mesh_capture_words, 0xAB, kMeshCaptureWords * 4);
+            g_mesh_capture_pending = true;
+            g_mesh_capture_when = now;
+            capture = g_mesh_capture_address;
+            BT_INFO("mesh capture", "draw %d captures workgroup 0's outputs\n", probes);
+        }
+    }
+    if (regions.empty()) return capture;
     VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -3740,6 +3825,7 @@ void draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::u
     after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     bootytrap::gpu_markers::pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
                                              1, &after, 0, nullptr, 0, nullptr);
+    return capture;
 }
 
 // Every buffer copy the replay recorded lately: where from, where to, and what its source pages were at submit
@@ -8113,6 +8199,27 @@ public:
             raster.depthBiasSlopeFactor = r.SlopeScaledDepthBias;
         }
         raster.lineWidth = 1.0f;
+        // DEBUG (BOOTYTRAP_PIPE_CULL_NONE / BOOTYTRAP_PIPE_DEPTH_ALWAYS = <parts of shader names>[,...]): the matching
+        // pipelines cull no faces / pass every depth and stencil test, to tell where their primitives are lost
+        std::string stage_names;
+        for (const Recipe::Code& code : recipe_.codes)
+            if (code.entry) stage_names += code.entry->name + " ";
+        const auto debug_match = [&](const char* variable) {
+            const char* v = std::getenv(variable);
+            for (std::string rest = v ? v : ""; !rest.empty();) {
+                const std::size_t comma = rest.find(',');
+                const std::string part = rest.substr(0, comma);
+                if (!part.empty() && stage_names.find(part) != std::string::npos) return true;
+                rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+            }
+            return false;
+        };
+        const bool debug_cull_none = debug_match("BOOTYTRAP_PIPE_CULL_NONE");
+        const bool debug_depth_always = debug_match("BOOTYTRAP_PIPE_DEPTH_ALWAYS");
+        if (debug_cull_none) raster.cullMode = VK_CULL_MODE_NONE;
+        if (debug_cull_none || debug_depth_always)
+            BT_INFO("d3d12", "debug pipeline state for %s:%s%s\n", stage_names.c_str(),
+                    debug_cull_none ? " cull none" : "", debug_depth_always ? " depth/stencil always pass" : "");
         // No depth clipping: fragments outside the viewport's depth range are kept and their depth clamped to it, as
         // D3D12 clamps output depth to MinDepth..MaxDepth anyway (needs depthClamp, checked below).
         raster.depthClampEnable = r.DepthClipEnable ? VK_FALSE : VK_TRUE;
@@ -8131,6 +8238,10 @@ public:
         depth.stencilTestEnable = ds.StencilEnable;
         depth.front = stencil_face(ds.FrontFace, ds.StencilReadMask, ds.StencilWriteMask);
         depth.back = stencil_face(ds.BackFace, ds.StencilReadMask, ds.StencilWriteMask);
+        if (debug_depth_always) {
+            depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+            depth.stencilTestEnable = VK_FALSE;
+        }
 
         std::vector<VkPipelineColorBlendAttachmentState> blends(desc.NumRenderTargets);
         for (UINT i = 0; i < desc.NumRenderTargets; ++i) {
