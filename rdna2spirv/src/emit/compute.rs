@@ -90,6 +90,9 @@ pub struct Lower<'a> {
 
     /// The value each register holds, as written in emission order
     reg_value: HashMap<Reg, Value>,
+    /// SGPR values that are one constant on every path (known.rs), and the values the instruction being lowered reads
+    known: HashMap<Value, u32>,
+    reads: HashMap<Reg, Value>,
     pub(super) lds_var: Option<Id>,
 
     /// The program writes MODE.FP_ROUND: f16 results follow the mode it holds (tools/rdna2spirv.py round_mode)
@@ -342,6 +345,8 @@ pub fn compute_module(
         fmt_encode_fn: None,
         section_out: super::wave::section_out(p, st),
         reg_value: p.inputs.iter().copied().collect(),
+        known: super::known::constants(p, &st.restored),
+        reads: HashMap::new(),
         lds_var: None,
         dpp_src0: None,
         coherent_load: false,
@@ -784,6 +789,11 @@ impl Lower<'_> {
     }
 
     pub fn get(&mut self, r: Reg) -> Id {
+        if matches!(r, Reg::S(c) if c < 106)
+            && let Some(k) = self.reads.get(&r).and_then(|v| self.known.get(v))
+        {
+            return self.u(*k);
+        }
         if let Some(&x) = self.cache.get(&r) {
             return x;
         }
@@ -1426,7 +1436,9 @@ impl Lower<'_> {
             } else {
                 self.st.guards[b][i]
             };
+            self.reads = inst.reads.iter().copied().collect();
             super::insn::lower(self, b, i, inst, guard);
+            self.reads.clear();
             self.after(inst);
             if let Some(sec) = sections.get(&i) {
                 let inner = &insts[i + 1..sec.end];

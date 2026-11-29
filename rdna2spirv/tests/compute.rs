@@ -67,9 +67,12 @@ fn rdna_scalar_join_uses_one_native_election_and_matches_portable() {
     let rdna = rdna2spirv::emit::with_rdna_profile(true, || translate("scalar_join", 4, false, 4));
     let results = |module| run(module, 4, 32, &out_push(), HashMap::new());
     assert_eq!(results(&portable), results(&rdna));
-    assert_eq!(instructions(&rdna)
-        .filter(|op| op[0] & 0xffff == Op::GroupNonUniformUMax.word())
-        .count(), 1);
+    assert_eq!(
+        instructions(&rdna)
+            .filter(|op| op[0] & 0xffff == Op::GroupNonUniformUMax.word())
+            .count(),
+        1
+    );
     assert!(instructions(&rdna).any(|op| op[0] & 0xffff == Op::CopyObject.word()));
 }
 
@@ -94,7 +97,12 @@ fn median_shares_minimum_and_nan_tests() {
     for lane in lanes(&mem, 4, 4) {
         assert_eq!(
             lane,
-            [Some(0x7f80_0001), Some(0x3f80_0000), Some(0x4000_0000), None]
+            [
+                Some(0x7f80_0001),
+                Some(0x3f80_0000),
+                Some(0x4000_0000),
+                None
+            ]
         );
     }
     let mins = instructions(&m)
@@ -296,4 +304,18 @@ fn thread_limit_runs_a_partial_group() {
             assert_eq!(*l, [want], "{name} lane {i}");
         }
     }
+}
+
+#[test]
+fn scalar_constants_survive_swaps_spills_and_joins() {
+    let m = translate("known_scalar", 4, false, 4);
+    let mem = run(&m, 4, 32, &out_push(), HashMap::new());
+    for lane in lanes(&mem, 4, 2) {
+        assert_eq!(lane, [Some(1), Some(7)]);
+    }
+    let first_lane = instructions(&m)
+        .filter(|op| op[0] & 0xffff == Op::GroupNonUniformBroadcastFirst.word())
+        .count();
+    // s11 and s9 after the join are constants, not reloads (10 without known.rs)
+    assert_eq!(first_lane, 8);
 }
