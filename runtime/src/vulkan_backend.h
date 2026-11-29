@@ -1987,6 +1987,16 @@ private:
 // the work it waits for: Vulkan itself would accept the wait (timeline semaphores allow wait-before-signal), but the
 // layout tracker follows replay order. Holding on the CPU also keeps a Wait and the Signal that satisfies it from
 // landing on one VkQueue in the wrong order, which would never make progress on the GPU.
+// Texture uploads the layer makes for the batch this thread is about to execute (title texture refreshes inside
+// ExecuteCommandLists): VulkanQueue::execute runs their lists first in that batch, so the copies are ordered before
+// the lists that read them and the CPU never waits for the GPU (sp217: each upload waited for the graphics ring to go
+// idle, a fifth of the submit thread). `keep` holds the staging buffer until the GPU is past the batch.
+struct PendingUpload {
+    CommandList list;
+    std::shared_ptr<void> keep;
+};
+inline thread_local std::vector<PendingUpload>* pending_uploads = nullptr;
+
 class VulkanQueue : private QueueHolds<VkSemaphore>::Holder {
 public:
     enum class QueueKind : std::uint8_t { direct, compute, copy };
@@ -2197,6 +2207,23 @@ public:
     }
 
     ReplayResult execute(std::span<const CommandList* const> lists, const PinFn& pin = {}) {
+        if (pending_uploads && !pending_uploads->empty()) {
+            std::vector<PendingUpload> uploads;
+            uploads.swap(*pending_uploads);
+            std::vector<const CommandList*> all;
+            auto keeps = std::make_shared<std::vector<std::shared_ptr<void>>>();
+            for (const PendingUpload& u : uploads) {
+                all.push_back(&u.list);
+                keeps->push_back(u.keep);
+            }
+            all.insert(all.end(), lists.begin(), lists.end());
+            const PinFn with_uploads = [&pin, keeps]() -> std::shared_ptr<void> {
+                return std::make_shared<std::pair<std::shared_ptr<void>, decltype(keeps)>>(pin ? pin() : nullptr, keeps);
+            };
+            const ReplayResult result = execute(std::span<const CommandList* const>(all), with_uploads);
+            context_.defer_call([keeps]() {});  // the staging buffers go once the GPU is past this submission
+            return result;
+        }
         // Outside state_mutex_; started on the compile pool, not compiled here (the batch is held until they are done)
         std::vector<std::shared_ptr<DeferredCompile>> compiles = context_.pending_compiles(lists);
         ReplayResult result = ReplayResult::success;
@@ -3286,7 +3313,32 @@ private:
     void hold(Deferred&& op, bool front = false) {
         if (!op.seq || !front) op.seq = context_.holds().next_seq();
         if (!op.held_at.time_since_epoch().count()) op.held_at = std::chrono::steady_clock::now();
+        if (label_trace_on()) {
+            static const char* const kinds[] = {"batch", "signal", "marker"};
+            std::string why;
+            char t[96];
+            for (std::size_t k = 0; k < op.waits.size() && k < 4; ++k) {
+                std::snprintf(t, sizeof t, " wait %p>=%llu", static_cast<void*>(op.waits[k]),
+                              (unsigned long long)op.wait_values[k]);
+                why += t;
+            }
+            if (op.kind == Deferred::Kind::signal) {
+                std::snprintf(t, sizeof t, " signals %p=%llu", static_cast<void*>(op.fence), (unsigned long long)op.value);
+                why += t;
+            }
+            if (op.label_wait) {
+                std::snprintf(t, sizeof t, " label 0x%llx>=0x%llx", (unsigned long long)op.label_wait->address,
+                              (unsigned long long)op.label_wait->reference);
+                why += t;
+            }
+            if (!op.compiles.empty()) why += " compiles " + std::to_string(op.compiles.size());
+            if (!held_.empty()) why += " behind " + std::to_string(held_.size()) + " held";
+            BT_INFO("label trace", "queue %p holds %s seq %llu%s at %lld ms:%s\n", static_cast<void*>(this),
+                    kinds[static_cast<int>(op.kind)], (unsigned long long)op.seq, front ? " (front)" : "",
+                    label_trace_ms(), why.c_str());
+        }
         if (op.label_wait) {
+            label_trace_await(op.label_wait->address, true);
             context_.holds().label_holds_changed(1);
             stats::label_hold_begin(op.seq, op.label_wait->address, op.label_wait->reference);
         }
@@ -3330,6 +3382,12 @@ private:
         wait_pins_ = std::move(op.wait_pins);  // the fences stay alive until the submission has consumed their waits
         switch (op.kind) {
         case Deferred::Kind::batch: {
+            if (op.label_wait) label_trace_await(op.label_wait->address, false);
+            if (label_trace_on())
+                BT_INFO("label trace", "queue %p releases held batch seq %llu (%zu list(s)) at %lld ms, held %lld ms\n",
+                        static_cast<void*>(this), (unsigned long long)op.seq, op.lists.size(), label_trace_ms(),
+                        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - op.held_at).count());
             std::vector<const CommandList*> lists;
             for (const CommandList& list : op.lists) lists.push_back(&list);
             // The pipeline states and root signatures of the lists are in op.pins (see execute()): they live until
@@ -3359,6 +3417,12 @@ private:
             break;
         }
         case Deferred::Kind::signal:
+            if (label_trace_on())
+                BT_INFO("label trace", "queue %p releases held signal seq %llu (%p=%llu) at %lld ms, held %lld ms\n",
+                        static_cast<void*>(this), (unsigned long long)op.seq, static_cast<void*>(op.fence),
+                        (unsigned long long)op.value, label_trace_ms(),
+                        (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - op.held_at).count());
             if (!submit(VK_NULL_HANDLE, op.fence, op.value))
                 BT_WARN("d3d12", "a held Signal failed when it was released\n");
             break;
@@ -3386,7 +3450,14 @@ private:
         std::vector<std::shared_ptr<void>> retired;
         bool released = false;
         {
-            std::lock_guard state(state_mutex_);
+            // Tried, not waited for: this queue may be recording a batch under its lock for hundreds of ms, and a pump
+            // that waited here kept every other queue's ready holds behind it (sp223: label writes submitted, the
+            // compute batches waiting for them released 510 ms later). Its turn comes with the next pump.
+            std::unique_lock state(state_mutex_, std::try_to_lock);
+            if (!state) {
+                context_.holds().request_pump();
+                return false;
+            }
             while (!held_.empty() && (context_.is_device_lost() || ready(held_.front()))) {
                 Deferred op = std::move(held_.front());
                 held_.pop_front();

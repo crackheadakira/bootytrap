@@ -4891,6 +4891,10 @@ private:
     bool placed_ = false;  // cpu_ is title memory (set_descriptor_heap_placement), mirrored to the arena range
 };
 
+// Deferred uploads' staging buffers, unregistered and freed by reap_staging (outside the queues' locks)
+std::mutex g_reap_mutex;
+std::vector<std::function<void()>> g_reap;
+
 class Resource final
     : public Child<Resource, ID3D12ResourceStubs, ID3D12Object, ID3D12DeviceChild, ID3D12Pageable, ID3D12Resource> {
 public:
@@ -5739,7 +5743,22 @@ public:
             size += pitches[i] * r.rows * r.slices;
         }
         if (!size) return S_OK;
-        Staging staging;
+        // A deferred upload's staging is not freed by its last owner, which can be the deletion queue's drain inside
+        // a queue's recording, where remove_resource would take the resource lock again (sp218 hung so): it goes to
+        // reap_staging, which unregisters and frees it outside those locks
+        std::shared_ptr<Staging> held(new Staging, [](Staging* st) {
+            if (!st->registered) {
+                delete st;
+                return;
+            }
+            std::lock_guard lock(g_reap_mutex);
+            g_reap.push_back([st] {
+                Resource* target = st->target;
+                delete st;
+                if (target) target->Release();
+            });
+        });
+        Staging& staging = *held;
         if (!staging.create(device_, size, false)) return E_OUTOFMEMORY;
         bootytrap::CommandList list;
         for (std::size_t i = 0; i < count; ++i) {
@@ -5761,6 +5780,14 @@ public:
                 return E_INVALIDARG;
         }
         if (!list.close()) return E_INVALIDARG;
+        if (bootytrap::pending_uploads) {  // inside ExecuteCommandLists: first in its batch, no wait
+            device_.context->add_resource(staging.id(), staging.binding);
+            staging.registered = true;
+            AddRef();  // release_retired_textures may drop it before the batch is recorded
+            staging.target = this;
+            bootytrap::pending_uploads->push_back({std::move(list), held});
+            return S_OK;
+        }
         return staging.execute(device_, list) ? S_OK : E_FAIL;
     }
 
@@ -5935,6 +5962,8 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         void* mapped = nullptr;
         DeviceState* device = nullptr;
+        bool registered = false;  // added to the context for a deferred upload (bootytrap::pending_uploads)
+        Resource* target = nullptr;  // a deferred upload's texture, referenced until its batch has run (sp221)
 
         bootytrap::ResourceId id() const { return reinterpret_cast<bootytrap::ResourceId>(&binding); }
 
@@ -5982,6 +6011,7 @@ private:
 
         ~Staging() {
             if (!device) return;
+            if (registered) device->context->remove_resource(id());  // only from reap_staging, outside queue locks
             auto& vk = device->context->vk;
             if (memory) vk.vkFreeMemory(device->info.device, memory, nullptr);  // unmaps it
             if (binding.buffer) vk.vkDestroyBuffer(device->info.device, binding.buffer, nullptr);
@@ -15284,6 +15314,46 @@ bool sparse_texture(ID3D12Resource* resource) {
 bool write_texture_regions(ID3D12Resource* resource, const TextureWrite* writes, std::size_t count) {
     Resource* r = resource ? Resource::from<Resource>(resource) : nullptr;
     return r && SUCCEEDED(r->write_regions(writes, count));
+}
+
+namespace {
+thread_local std::vector<bootytrap::PendingUpload> g_thread_uploads;
+}
+
+void reap_staging() {
+    std::vector<std::function<void()>> reap;
+    {
+        std::lock_guard lock(g_reap_mutex);
+        reap.swap(g_reap);
+    }
+    for (const auto& free_it : reap) free_it();
+}
+
+void begin_deferred_uploads() {
+    reap_staging();
+    bootytrap::pending_uploads = &g_thread_uploads;
+}
+
+// Uploads no batch took (the call did not reach a queue): run as before, waiting for them
+void end_deferred_uploads() {
+    bootytrap::pending_uploads = nullptr;
+    if (g_thread_uploads.empty()) return;
+    std::vector<bootytrap::PendingUpload> left;
+    left.swap(g_thread_uploads);
+    DeviceState* state = g_arena_state;
+    if (!state) return;
+    std::vector<const bootytrap::CommandList*> lists;
+    for (const auto& u : left) lists.push_back(&u.list);
+    std::lock_guard lock(state->staging_mutex);
+    if (!state->staging_queue)
+        state->staging_queue =
+            std::make_unique<bootytrap::VulkanQueue>(*state->context, state->info.queue, state->info.queue_family);
+    if (state->staging_queue->ok()) {
+        state->staging_queue->execute(lists);
+        state->staging_queue->idle();
+    }
+    left.clear();
+    reap_staging();
 }
 
 void title_tile_pool_stats(std::uint64_t& allocated, std::uint64_t& free_tiles) {

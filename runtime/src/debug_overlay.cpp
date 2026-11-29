@@ -233,14 +233,22 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     }
     delta(total_calls, s.prev_calls, s.frame_calls);
 
-    float avg = 0, lo = 1e9f, hi = 0;
+    float lo = 1e9f, hi = 0;
     const std::size_t filled = static_cast<std::size_t>(std::min<std::uint64_t>(s.frames, s.frame_ms.size()));
     for (std::size_t i = 0; i < filled; ++i) {
-        avg += s.frame_ms[i];
         lo = std::min(lo, s.frame_ms[i]);
         hi = std::max(hi, s.frame_ms[i]);
     }
-    avg = filled ? avg / float(filled) : 0;
+    // FPS over the newest ~0.5 s of frames, not all 240: a 240-frame mean lagged MangoHud by seconds and one stall
+    // dragged it down for 240 frames after
+    float recent_ms = 0;
+    std::size_t recent = 0;
+    while (recent < filled && recent_ms < 500.0f) {
+        const std::size_t slot = (s.frame_slot - 1 - recent + s.frame_ms.size()) % s.frame_ms.size();
+        recent_ms += s.frame_ms[slot];
+        ++recent;
+    }
+    const float avg = recent ? recent_ms / float(recent) : 0;
 
     PROCESS_MEMORY_COUNTERS_EX memory{};
     memory.cb = sizeof(memory);
@@ -300,7 +308,8 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         ImGui::Text("Time %d:%04.1f since launch   frame %llu", int(seconds / 60), seconds - 60.0 * int(seconds / 60),
                     static_cast<unsigned long long>(stats::present_x.count.load()));
     }
-    ImGui::Text("FPS %.1f   frame %.2f ms (min %.2f, max %.2f)", avg > 0 ? 1000.0f / avg : 0.0f, avg, lo, hi);
+    ImGui::Text("FPS %.1f   frame %.2f ms (min %.2f, max %.2f over %zu frames)", avg > 0 ? 1000.0f / avg : 0.0f,
+                frame_time, lo, hi, filled);
     char overlay_text[32];
     std::snprintf(overlay_text, sizeof(overlay_text), "%.2f ms", frame_time);
     ImGui::PlotLines("##frames", s.frame_ms.data(), int(s.frame_ms.size()), int(s.frame_slot % s.frame_ms.size()),

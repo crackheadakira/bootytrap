@@ -2432,7 +2432,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 9: {  // Close
         if (!self->open) return hr_to_u64(S_OK);
         self->open = false;
-        if (bootytrap::label_trace_on() && !self->label_writes.empty()) {
+        if (bootytrap::label_trace_lists() && !self->label_writes.empty()) {
             self->closed_ms = bootytrap::label_trace_ms();
             static std::atomic<int> told{0};
             if (told.fetch_add(1, std::memory_order_relaxed) < 200000)
@@ -3004,6 +3004,7 @@ HRESULT create(const std::uint32_t* desc, REFIID iid, void** out, ID3D12Device* 
 // reference on the fence and live as long as the process.
 struct FenceMirror {
     std::atomic<std::uint64_t> value{0};
+    long long changed_ms = 0;  // label trace: when the value last changed
     ID3D12Fence* fence = nullptr;
     HANDLE event = nullptr;
 };
@@ -3012,6 +3013,13 @@ DWORD WINAPI fence_mirror_thread(void* param) {
     auto* m = static_cast<FenceMirror*>(param);
     for (;;) {
         const std::uint64_t v = m->fence->GetCompletedValue();
+        if (bootytrap::label_trace_on() && v != m->value.load(std::memory_order_relaxed)) {
+            const long long now = bootytrap::label_trace_ms();
+            if (now - m->changed_ms >= 50)  // only after a stall: at frame rate every fence moves each frame
+                BT_INFO("label trace", "fence %p reaches %llu for the title at %lld ms, %lld ms after its last change\n",
+                        d3d12::fence_semaphore_of(m->fence), (unsigned long long)v, now, now - m->changed_ms);
+            m->changed_ms = now;
+        }
         m->value.store(v, std::memory_order_release);
         if (v == UINT64_MAX) return 0;
         if (SUCCEEDED(m->fence->SetEventOnCompletion(v + 1, m->event))) WaitForSingleObject(m->event, 100);
@@ -3667,9 +3675,19 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         }
         // ExecuteCommandLists(count, lists): command-list probes never reach the real queue.
         std::uint64_t kept[64];
+        struct UploadScope {
+            bool on = false;
+            ~UploadScope() {
+                if (on) d3d12::end_deferred_uploads();
+            }
+        } uploads;
         if constexpr (K == ChildKind::queue && Fwd == 10) {
             BT_SECTION("probe.execute_lists (title sync, tables)");
             bootytrap::copy_heaps::note_execute();
+            if (const char* v = std::getenv("BOOTYTRAP_SYNC_UPLOADS"); !v || *v != '1') {
+                d3d12::begin_deferred_uploads();
+                uploads.on = true;
+            }
             refresh_title_textures();
             release_retired_textures();
             const auto count = static_cast<std::uint32_t>(a1);
@@ -3692,7 +3710,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                             std::fflush(stderr);
                             TerminateProcess(GetCurrentProcess(), 0x53544F50);  // "STOP"
                         }
-                        if (bootytrap::label_trace_on() && !probe->label_writes.empty()) {
+                        if (bootytrap::label_trace_lists() && !probe->label_writes.empty()) {
                             static std::atomic<int> told{0};
                             if (told.fetch_add(1, std::memory_order_relaxed) < 200000)
                                 BT_INFO("label trace", "L%u executed on queue %p (real %p) (closed at %lld ms, now %lld ms) with %zu label "

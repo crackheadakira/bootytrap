@@ -2174,3 +2174,11 @@ bool recorded_commands(ID3D12GraphicsCommandList* list, std::vector<bootytrap::C
 }
 
 }  // namespace rt::d3d12
+
+namespace rt::d3d12 {
+// DEBUG (label trace): the VkSemaphore behind one of this layer's fences, as held Signals name it; null otherwise
+const void* fence_semaphore_of(ID3D12Fence* fence) {
+    const Fence* f = fence ? Fence::from(fence) : nullptr;
+    return f ? static_cast<const void*>(f->semaphore()) : nullptr;
+}
+}  // namespace rt::d3d12
