@@ -1044,8 +1044,20 @@ pub fn collect(path: &str, src: &Source, p: &Program) -> Map<String, Value> {
     };
     let info = analyse(p, user_limit, system, src.stage == "vs");
     let ev = info.events;
+    // Both lists name push-block slots, which for a mesh shader are its SGPRs moved down (front::user_push_slot)
+    let mesh = src.stage == "ms";
+    let slot = |r: i64| i64::from(crate::front::user_push_slot(mesh, r as u32));
     if !info.user_sgpr_reads.is_empty() {
-        meta.insert("user_sgpr_reads".into(), Value::Array(info.user_sgpr_reads));
+        let mut reads = info.user_sgpr_reads;
+        for row in &mut reads {
+            if let Some(r) = row["sgpr"].as_i64() {
+                row["sgpr"] = json!(slot(r));
+            }
+            if let Some(pair) = row.get("pair").and_then(|p| p.as_array()).cloned() {
+                row["pair"] = json!(pair.iter().filter_map(|v| v.as_i64()).map(slot).collect::<Vec<_>>());
+            }
+        }
+        meta.insert("user_sgpr_reads".into(), Value::Array(reads));
     }
     if !ev.strides.is_empty() {
         meta.insert("descriptor_strides".into(), json!(ev.strides));
@@ -1056,8 +1068,8 @@ pub fn collect(path: &str, src: &Source, p: &Program) -> Map<String, Value> {
         .table_extent
         .iter()
         .map(|(&r, &v)| match v {
-            Some(b) => json!({"sgpr": r, "bytes": b}),
-            None => json!({"sgpr": r, "dynamic": true}),
+            Some(b) => json!({"sgpr": slot(r), "bytes": b}),
+            None => json!({"sgpr": slot(r), "dynamic": true}),
         })
         .collect();
     meta.insert("table_extents".into(), Value::Array(extents));
