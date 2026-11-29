@@ -919,7 +919,7 @@ private:
             const OverlayDevice device{instance_, physical_, context_.device(), queue_family_, queue_,
                                        get_instance_, vkGetDeviceProcAddr_, &context_.submit_mutex()};
             const OverlayFrame frame{images_[image], format_, extent_, std::uint32_t(images_.size()),
-                                     presented_.load(), hdr_active_};
+                                     presented_.load(), hdr_active_, swapchains_made_};
             overlay_.draw(device, commands, frame);
         }
 #endif
@@ -1207,6 +1207,10 @@ private:
         swapchain_srgb_ = srgb;
         swapchain_hdr_req_ = hdr;
         stale_ = false;
+        if (++swapchains_made_ <= 64)
+            BT_INFO("present", "swapchain %llu: %ux%u, format %d, %zu images, %s\n",
+                    (unsigned long long)swapchains_made_, extent.width, extent.height, int(format_), images_.size(),
+                    vsync ? "vsync" : "no vsync");
         return true;
     }
 
@@ -1298,6 +1302,7 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
     std::uint64_t frame_index_ = 0;
     std::atomic<std::uint64_t> presented_{0};
+    std::uint64_t swapchains_made_ = 0;  // the overlay drops its views of the old swapchain's images
     bool vsync_ = true;
     bool stale_ = false;
     bool ok_ = false;
