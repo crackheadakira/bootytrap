@@ -2071,6 +2071,7 @@ public:
             destroy_khr_stages(slot.khr_instances);
             free_events_.insert(free_events_.end(), slot.events.begin(), slot.events.end());
             if (slot.timing) vk.vkDestroyQueryPool(context_.device(), slot.timing, nullptr);
+            if (slot.boundary) vk.vkDestroyQueryPool(context_.device(), slot.boundary, nullptr);
         }
         for (VkEvent event : free_events_) vk.vkDestroyEvent(context_.device(), event, nullptr);
     }
@@ -2803,6 +2804,35 @@ private:
         bool wrote_readback = false;
         VkPipelineStageFlags2 readback_stages = 0;
         std::uint32_t open_labels = 0;  // events may span the lists of one ExecuteCommandLists
+        slot->serials.clear();
+        if (gpu_time_on()) gpu_markers::emitted = &slot->serials;
+        slot->boundary_times.tags.clear();
+        if (gpu_time_draws() && gpu_markers::on() && context_.timestamp_period() > 0) {
+            std::uint32_t need = 0;
+            for (const CommandList* list : lists) need += std::uint32_t(list->commands().size()) + 1;
+            auto& bt = slot->boundary_times;
+            if (need > bt.capacity && slot->boundary) {
+                context_.vk.vkDestroyQueryPool(context_.device(), slot->boundary, nullptr);
+                slot->boundary = VK_NULL_HANDLE;
+            }
+            if (!slot->boundary) {
+                std::uint32_t capacity = 256;
+                while (capacity < need) capacity *= 2;
+                VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                info.queryCount = capacity;
+                bt.capacity = context_.vk.vkCreateQueryPool(context_.device(), &info, nullptr, &slot->boundary) == VK_SUCCESS
+                                  ? capacity
+                                  : 0;
+                if (!bt.capacity) slot->boundary = VK_NULL_HANDLE;
+            }
+            if (slot->boundary) {
+                context_.vk.vkCmdResetQueryPool(command_buffer, slot->boundary, 0, bt.capacity);
+                bt.pool = slot->boundary;
+                bt.write_timestamp = context_.vk.vkCmdWriteTimestamp;
+                gpu_markers::boundary_times = &bt;
+            }
+        }
         for (std::size_t i = 0; i < lists.size(); ++i) {
             const auto& list = prepared[i];
             gpu_markers::recording_queue = this;
@@ -2811,6 +2841,8 @@ private:
             wrote_readback |= list.wrote_readback;
             readback_stages |= list.readback_src_stages;
         }
+        gpu_markers::emitted = nullptr;
+        gpu_markers::boundary_times = nullptr;
         close_labels(command_buffer, replay, open_labels);
         // Only flush GPU writes to the host domain when this batch actually wrote to a readback buffer.
         if (wrote_readback) {
@@ -3565,12 +3597,23 @@ private:
         // BOOTYTRAP_GPU_TIME=1: timestamps at the start and end of this command buffer, read when it is recycled
         VkQueryPool timing = VK_NULL_HANDLE;
         bool timed = false;
+        std::vector<std::uint64_t> serials;  // the marked lists in it, named when it runs long
+        VkQueryPool boundary = VK_NULL_HANDLE;  // BOOTYTRAP_GPU_TIME=draws: a timestamp per command boundary
+        gpu_markers::BoundaryTimes boundary_times;
     };
 
     static bool gpu_time_on() {
         static const bool on = [] {
             const char* v = std::getenv("BOOTYTRAP_GPU_TIME");
-            return v && v[0] == '1';
+            return v && (v[0] == '1' || std::strcmp(v, "draws") == 0);
+        }();
+        return on;
+    }
+
+    static bool gpu_time_draws() {
+        static const bool on = [] {
+            const char* v = std::getenv("BOOTYTRAP_GPU_TIME");
+            return v && std::strcmp(v, "draws") == 0;
         }();
         return on;
     }
@@ -3587,8 +3630,27 @@ private:
             return;
         static auto& busy = stats::named("gpu.command_buffer_us");
         static auto& count = stats::named("gpu.command_buffers");
-        busy.fetch_add(std::int64_t(double(t[1] - t[0]) * context_.timestamp_period() / 1000.0), std::memory_order_relaxed);
+        const double us = double(t[1] - t[0]) * context_.timestamp_period() / 1000.0;
+        busy.fetch_add(std::int64_t(us), std::memory_order_relaxed);
         count.fetch_add(1, std::memory_order_relaxed);
+        // BOOTYTRAP_GPU_TIME_LOG_MS (default 50): command buffers that ran at least this long on the GPU, with their lists
+        static const double log_ms = [] {
+            const char* v = std::getenv("BOOTYTRAP_GPU_TIME_LOG_MS");
+            return v && *v ? std::atof(v) : 50.0;
+        }();
+        if (us / 1000.0 < log_ms) return;
+        std::vector<std::string> slowest;
+        const auto& bt = slot.boundary_times;
+        if (slot.boundary && !bt.tags.empty()) {
+            std::vector<std::uint64_t> ticks(bt.tags.size());
+            if (context_.vk.vkGetQueryPoolResults(context_.device(), slot.boundary, 0, std::uint32_t(ticks.size()),
+                                                  ticks.size() * sizeof(ticks[0]), ticks.data(), sizeof(ticks[0]),
+                                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                slowest = gpu_markers::slowest_commands(bt, ticks, context_.timestamp_period(), 12);
+        }
+        BT_INFO("gpu time", "queue %p command buffer ran %.1f ms on the GPU: %s\n", static_cast<const void*>(this),
+                us / 1000.0, gpu_markers::list_summary(slot.serials).c_str());
+        for (const std::string& line : slowest) BT_INFO("gpu time", "%s\n", line.c_str());
     }
 
     struct PendingBindings {
