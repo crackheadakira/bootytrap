@@ -68,6 +68,8 @@ HRESULT set_event_on_multiple_fence_completion(bootytrap::VulkanContext& context
 std::shared_ptr<const bootytrap::TileHeapAllocation> tile_heap(ID3D12Heap* heap, const bootytrap::VulkanContext& context,
                                                            bool image, std::uint32_t memory_types);
 bool is_sparse_image(ID3D12Resource* resource);
+// The colour twin a depth texture's plane (0 depth, 1 stencil) has once a UAV of it was made; null otherwise.
+ID3D12Resource* depth_twin(ID3D12Resource* resource, UINT plane);
 
 // The Vulkan objects a D3D12 device runs on. Vulkan 1.3 with dynamicRendering, synchronization2, timelineSemaphore
 // and (when separate_depth_stencil_layouts is set) separateDepthStencilLayouts enabled.

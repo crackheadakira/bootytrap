@@ -43,6 +43,7 @@
 #include "d3d12_xs_alloc_size.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <unordered_set>
 #include <atomic>
@@ -2407,6 +2408,124 @@ void full_barrier(ID3D12GraphicsCommandList* l) {
     l->ResourceBarrier(1, &full);
 }
 
+// ---- Depth twins ----
+// A depth texture's UAVs write colour twins of its planes (d3d12::depth_twin). The title's barriers move the plane
+// in and out of UAV use: entering it copies the plane into its twin, leaving it copies the twin back. The copies sit
+// between the full barrier the title's barrier became and one more.
+
+bool uav_use(std::uint32_t layout, std::uint32_t access) {
+    if (layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS || layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS ||
+        layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS)
+        return true;
+    return access != D3D12_BARRIER_ACCESS_NO_ACCESS && (access & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+}
+
+bool has_depth_twin(ID3D12Resource* r) { return r && (d3d12::depth_twin(r, 0) || d3d12::depth_twin(r, 1)); }
+
+// Copies every subresource of `range` (NumMipLevels 0: IndexOrFirstMipLevel is one subresource index, or all)
+// between the depth texture and its twins: into the twins when `into`, back otherwise. The number of copies.
+unsigned copy_depth_twins(ID3D12GraphicsCommandList* l, ID3D12Resource* depth,
+                          const D3D12_BARRIER_SUBRESOURCE_RANGE& range, bool into) {
+    const D3D12_RESOURCE_DESC desc = depth->GetDesc();
+    const UINT mips = desc.MipLevels, slices = desc.DepthOrArraySize;
+    UINT mip = 0, mip_count = mips, slice = 0, slice_count = slices, plane = 0, plane_count = 2;
+    if (!range.NumMipLevels) {
+        if (range.IndexOrFirstMipLevel != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
+            const UINT index = range.IndexOrFirstMipLevel;
+            mip = index % mips;
+            slice = index / mips % slices;
+            plane = index / (mips * slices);
+            mip_count = slice_count = plane_count = 1;
+        }
+    } else {
+        mip = range.IndexOrFirstMipLevel;
+        mip_count = range.NumMipLevels;
+        slice = range.FirstArraySlice;
+        slice_count = range.NumArraySlices;
+        plane = range.FirstPlane;
+        plane_count = range.NumPlanes;
+    }
+    unsigned copies = 0;
+    for (UINT p = plane; p < plane + plane_count && p < 2; ++p) {
+        ID3D12Resource* twin = d3d12::depth_twin(depth, p);
+        if (!twin) continue;
+        for (UINT s = slice; s < slice + slice_count && s < slices; ++s) {
+            for (UINT m = mip; m < mip + mip_count && m < mips; ++m) {
+                D3D12_TEXTURE_COPY_LOCATION plane_location{depth, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                plane_location.SubresourceIndex = m + s * mips + p * mips * slices;
+                D3D12_TEXTURE_COPY_LOCATION twin_location{twin, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+                twin_location.SubresourceIndex = m + s * mips;
+                if (into) l->CopyTextureRegion(&twin_location, 0, 0, 0, &plane_location, nullptr);
+                else l->CopyTextureRegion(&plane_location, 0, 0, 0, &twin_location, nullptr);
+                ++copies;
+            }
+        }
+    }
+    return copies;
+}
+
+// The first barriers of each kind on a twinned texture, and the copies, for the run log
+void note_twin_barrier(const char* kind, std::uint32_t before, std::uint32_t after, std::uint32_t access_before,
+                       std::uint32_t access_after, unsigned copies) {
+    static std::mutex mutex;
+    static std::vector<std::array<std::uint32_t, 5>> seen;
+    static std::atomic<std::uint64_t> total{0}, syncs{0};
+    if (copies) {
+        const std::uint64_t n = syncs.fetch_add(1, std::memory_order_relaxed) + 1;
+        total.fetch_add(copies, std::memory_order_relaxed);
+        if ((n & (n - 1)) == 0)
+            BT_INFO("d3d12_xs", "depth twins: %llu syncs, %llu copies\n", (unsigned long long)n,
+                    (unsigned long long)total.load(std::memory_order_relaxed));
+    }
+    const std::array<std::uint32_t, 5> key{kind[0] == 'l' ? 1u : 0u, before, after, access_before, access_after};
+    std::lock_guard lock(mutex);
+    if (seen.size() >= 32 || std::find(seen.begin(), seen.end(), key) != seen.end()) return;
+    seen.push_back(key);
+    BT_INFO("d3d12_xs", "depth twin barrier (%s): %u -> %u, access 0x%x -> 0x%x: %u copies\n", kind, before, after,
+            access_before, access_after, copies);
+}
+
+// The title's enhanced Barrier(groups, D3D12_BARRIER_GROUP*): the console's structures are the PC ones
+void sync_depth_twins(ID3D12GraphicsCommandList* l, std::uint64_t count, std::uint64_t groups) {
+    const auto* g = reinterpret_cast<const D3D12_BARRIER_GROUP*>(groups);
+    if (!g) return;
+    unsigned copies = 0;
+    for (std::uint64_t i = 0; i < count; ++i) {
+        if (g[i].Type != D3D12_BARRIER_TYPE_TEXTURE || !g[i].pTextureBarriers) continue;
+        for (UINT32 b = 0; b < g[i].NumBarriers; ++b) {
+            const D3D12_TEXTURE_BARRIER& t = g[i].pTextureBarriers[b];
+            ID3D12Resource* depth = resource(reinterpret_cast<std::uint64_t>(t.pResource));
+            if (!has_depth_twin(depth)) continue;
+            const bool before = uav_use(t.LayoutBefore, t.AccessBefore), after = uav_use(t.LayoutAfter, t.AccessAfter);
+            const unsigned n = before != after ? copy_depth_twins(l, depth, t.Subresources, after) : 0;
+            note_twin_barrier("enhanced", t.LayoutBefore, t.LayoutAfter, t.AccessBefore, t.AccessAfter, n);
+            copies += n;
+        }
+    }
+    if (copies) full_barrier(l);
+}
+
+// The title's ResourceBarrier(count, D3D12_RESOURCE_BARRIER*): transitions by state
+void sync_depth_twins_legacy(ID3D12GraphicsCommandList* l, std::uint64_t count, std::uint64_t barriers) {
+    const auto* b = reinterpret_cast<const D3D12_RESOURCE_BARRIER*>(barriers);
+    if (!b) return;
+    unsigned copies = 0;
+    for (std::uint64_t i = 0; i < count; ++i) {
+        if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
+        const auto& t = b[i].Transition;
+        ID3D12Resource* depth = resource(reinterpret_cast<std::uint64_t>(t.pResource));
+        if (!has_depth_twin(depth)) continue;
+        const bool before = t.StateBefore & D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const bool after = t.StateAfter & D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        D3D12_BARRIER_SUBRESOURCE_RANGE range{};
+        range.IndexOrFirstMipLevel = t.Subresource;
+        const unsigned n = before != after ? copy_depth_twins(l, depth, range, after) : 0;
+        note_twin_barrier("legacy", t.StateBefore, t.StateAfter, 0, 0, n);
+        copies += n;
+    }
+    if (copies) full_barrier(l);
+}
+
 ID3D12GraphicsCommandList6* list6(Probe* self) {
     if (!self->real6 && self->real &&
         SUCCEEDED(self->real->QueryInterface(__uuidof(ID3D12GraphicsCommandList6),
@@ -2678,7 +2797,13 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     // one full barrier, every write before every later access. Without them nothing ordered dependent passes (sp110:
     // XboxBvhBuilder's rehydration read initial boxes where an earlier pass writes node headers)
     case 146:
-    case 26: full_barrier(l); break;
+        full_barrier(l);
+        sync_depth_twins(l, a1, a2);
+        break;
+    case 26:
+        full_barrier(l);
+        sync_depth_twins_legacy(l, a1, a2);
+        break;
     // The graphics root views keep the PC order four slots later, as the compute ones (VA, sized like those)
     case 38: l->SetGraphicsRoot32BitConstant(UINT(a1), UINT(a2), UINT(a3)); break;
     case 42:
