@@ -587,6 +587,20 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
             }
         }
     }
+    if (const std::vector<errors::Kind> kinds = errors::snapshot();
+        ImGui::CollapsingHeader(("Errors: " + std::to_string(kinds.size()) + " kinds###errors").c_str(),
+                                ImGuiTreeNodeFlags_DefaultOpen)) {
+        // What errors.log holds: every kind of warning, refusal and unforwarded call, the newest kind first
+        if (kinds.empty()) ImGui::TextUnformatted("none");
+        for (std::size_t i = kinds.size(); i-- > 0 && kinds.size() - i <= 20;) {
+            std::string text = kinds[i].first;
+            if (text.rfind("[rt] ", 0) == 0) text.erase(0, 5);
+            if (text.size() > 110) text = text.substr(0, 107) + "...";
+            ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%7llu  %6.1fs  %s",
+                               static_cast<unsigned long long>(kinds[i].count), kinds[i].first_s, text.c_str());
+        }
+        if (kinds.size() > 20) ImGui::TextDisabled("%zu older kinds in errors.log", kinds.size() - 20);
+    }
     if (ImGui::CollapsingHeader("Failures", ImGuiTreeNodeFlags_DefaultOpen)) {
         // Methods with failed or unsupported calls, most first, then the latest such calls.
         std::vector<const Row*> bad;
