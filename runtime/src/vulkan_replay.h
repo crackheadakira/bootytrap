@@ -4528,7 +4528,16 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             const GraphicsPipeline& graphics = *d.graphics;
             if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) rendering.pDepthAttachment = &depth;
             if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) rendering.pStencilAttachment = &depth;
+            const auto* stat_indirect = std::get_if<ExecuteIndirect>(&command);
+            const std::uint32_t stat_slot =
+                gpu_markers::draw_stat_pool && !prepared.statistics_segment_count && vk.begin_query && vk.end_query
+                    ? gpu_markers::draw_stats_reset(command_buffer, vk.reset_query_pool, std::uintptr_t(draw->pipeline),
+                                                    stat_indirect ? stat_indirect->kind == IndirectKind::dispatch_mesh
+                                                                  : draw->mesh)
+                    : gpu_markers::kDrawStatSlots;
             vk.begin_rendering(command_buffer, &rendering);
+            if (stat_slot < gpu_markers::kDrawStatSlots)
+                vk.begin_query(command_buffer, gpu_markers::draw_stat_pool, stat_slot, 0);
 
             ShaderUserData data{};
             std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
@@ -4605,7 +4614,15 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 bootytrap::stats::draws.hit();
                 vk.draw(command_buffer, draw->count, draw->instances, draw->first, draw->first_instance);
             }
+            if (stat_slot < gpu_markers::kDrawStatSlots)
+                vk.end_query(command_buffer, gpu_markers::draw_stat_pool, stat_slot);
             vk.end_rendering(command_buffer);
+            if (const auto* ind = std::get_if<ExecuteIndirect>(&command); ind && gpu_markers::draw_arg_words)
+                gpu_markers::capture_draw_args(command_buffer, p.binding.buffer,
+                                               p.binding.buffer_offset + ind->argument_offset,
+                                               ind->count_buffer ? p.source.buffer : VK_NULL_HANDLE,
+                                               p.source.buffer_offset + ind->count_offset,
+                                               std::uintptr_t(draw->pipeline), ind->kind == IndirectKind::dispatch_mesh);
         }
     }
     gpu_markers::reached(command_buffer, marker_slot, std::uint32_t(commands.size()));
