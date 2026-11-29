@@ -11,12 +11,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
-#include <filesystem>
 #include <cstdlib>
 #include <cstring>
-#include <chrono>
+#include <filesystem>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -45,6 +46,16 @@ struct ListRecord {
 
 // The queue whose lists this thread records now (set by VulkanQueue around its emit)
 inline thread_local const void* recording_queue = nullptr;
+// The serials of the lists this thread writes into one command buffer (BOOTYTRAP_GPU_TIME: named by a slow one)
+inline thread_local std::vector<std::uint64_t>* emitted = nullptr;
+// BOOTYTRAP_GPU_TIME=draws: a timestamp at every command boundary of the command buffer this thread records
+struct BoundaryTimes {
+    PFN_vkCmdWriteTimestamp write_timestamp = nullptr;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    std::uint32_t capacity = 0;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> tags;  // per query: list serial, commands done before it
+};
+inline thread_local BoundaryTimes* boundary_times = nullptr;
 
 inline bool requested() {
     const char* v = std::getenv("BOOTYTRAP_GPU_MARKERS");
@@ -454,6 +465,7 @@ std::uint32_t begin(VkCommandBuffer cb, const Commands& commands, PipelineOf&& p
     if (!on()) return kSlots;
     const std::uint64_t serial = next_serial.fetch_add(1);
     const std::uint32_t slot = std::uint32_t(serial % kSlots);
+    if (emitted) emitted->push_back(serial);
     {
         std::lock_guard lock(records_mutex);
         ListRecord& r = records[slot];
@@ -475,16 +487,90 @@ std::uint32_t begin(VkCommandBuffer cb, const Commands& commands, PipelineOf&& p
     return slot;
 }
 
+// The lists of a command buffer: serial range, commands, and its most used pipelines with their counts
+inline std::string list_summary(const std::vector<std::uint64_t>& serials) {
+    if (serials.empty()) return "no marked lists";
+    std::map<std::uintptr_t, std::uint32_t> uses;
+    std::uint32_t commands = 0;
+    {
+        std::lock_guard lock(records_mutex);
+        for (const std::uint64_t serial : serials) {
+            const ListRecord& r = records[serial % kSlots];
+            if (r.serial != serial) continue;
+            commands += r.count;
+            for (const std::uintptr_t p : r.pipelines)
+                if (p) ++uses[p];
+        }
+    }
+    std::vector<std::pair<std::uint32_t, std::uintptr_t>> top;
+    for (const auto& [p, n] : uses) top.emplace_back(n, p);
+    std::sort(top.rbegin(), top.rend());
+    std::string out = "lists " + std::to_string(serials.front()) + ".." + std::to_string(serials.back()) + " (" +
+                      std::to_string(serials.size()) + "), " + std::to_string(commands) + " commands, " +
+                      std::to_string(uses.size()) + " pipelines:";
+    for (std::size_t i = 0; i < top.size() && i < 6; ++i)
+        out += " " + pipeline_name(top[i].second) + " x" + std::to_string(top[i].first);
+    return out;
+}
+
 // Commands [0, completed) of the slot's list are done once the GPU passes this point.
 inline void reached(VkCommandBuffer cb, std::uint32_t slot, std::uint32_t completed) {
     if (slot >= kSlots) return;
     write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buffer, slot * sizeof(Slot) + 4, completed);
+    if (BoundaryTimes* t = boundary_times; t && t->tags.size() < t->capacity) {
+        std::uint64_t serial;
+        {
+            std::lock_guard lock(records_mutex);
+            serial = records[slot].serial;
+        }
+        t->write_timestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t->pool, std::uint32_t(t->tags.size()));
+        t->tags.emplace_back(serial, completed);
+    }
+}
+
+// The commands that took longest between their boundary timestamps (`ticks` per query, in ns per tick)
+inline std::vector<std::string> slowest_commands(const BoundaryTimes& t, const std::vector<std::uint64_t>& ticks,
+                                                 double ns_per_tick, std::size_t show) {
+    struct Item {
+        double ms;
+        std::uint64_t serial;
+        std::uint32_t command;
+    };
+    std::vector<Item> items;
+    for (std::size_t i = 1; i < t.tags.size() && i < ticks.size(); ++i) {
+        const auto& [serial, done] = t.tags[i];
+        if (t.tags[i - 1].first != serial || t.tags[i - 1].second + 1 != done || ticks[i] < ticks[i - 1]) continue;
+        items.push_back({double(ticks[i] - ticks[i - 1]) * ns_per_tick / 1e6, serial, done - 1});
+    }
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.ms > b.ms; });
+    std::vector<std::string> lines;
+    char line[160];
+    for (std::size_t i = 0; i < items.size() && i < show; ++i) {
+        std::string out;
+        std::uint32_t groups[3];
+        const bool counted = captured_args(items[i].serial, items[i].command, groups);
+        std::lock_guard lock(records_mutex);
+        const ListRecord& r = records[items[i].serial % kSlots];
+        const bool known = r.serial == items[i].serial && items[i].command < r.count;
+        std::snprintf(line, sizeof(line), "  %7.2f ms list %llu command %u %s ", items[i].ms,
+                      (unsigned long long)items[i].serial, items[i].command,
+                      known ? kind_name(r.kinds[items[i].command]) : "?");
+        out += line;
+        if (counted) {
+            std::snprintf(line, sizeof(line), "groups %u x %u x %u ", groups[0], groups[1], groups[2]);
+            out += line;
+        }
+        if (known) out += pipeline_name(r.pipelines[items[i].command]).substr(0, 120);
+        lines.push_back(std::move(out));
+    }
+    return lines;
 }
 
 // Copies an indirect dispatch's group counts as the GPU sees them, after the writes before it
-inline void capture_args(VkCommandBuffer cb, VkBuffer source, VkDeviceSize offset, std::uint32_t slot,
-                         std::uint32_t command) {
-    if (slot >= kSlots || !arg_words) return;
+// Returns the ring entry the copy went to (kArgSlots when none)
+inline std::uint32_t capture_args(VkCommandBuffer cb, VkBuffer source, VkDeviceSize offset, std::uint32_t slot,
+                                  std::uint32_t command) {
+    if (slot >= kSlots || !arg_words) return kArgSlots;
     const std::uint32_t at = next_arg.fetch_add(1) % kArgSlots;
     {
         std::lock_guard lock(records_mutex);
@@ -497,6 +583,25 @@ inline void capture_args(VkCommandBuffer cb, VkBuffer source, VkDeviceSize offse
                      0, nullptr);
     const VkBufferCopy region{offset, VkDeviceSize(at) * 16, 12};
     copy_buffer(cb, source, arg_buffer, 1, &region);
+    return at;
+}
+
+// DEBUG (BOOTYTRAP_ARGS_COPY=1): an indirect dispatch reads its group counts from the capture copy, not title memory
+inline bool args_copy_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_ARGS_COPY");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+// The capture copy at `at`, ready for an indirect dispatch to read
+inline void args_ready(VkCommandBuffer cb) {
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &barrier, 0,
+                     nullptr, 0, nullptr);
 }
 
 // The captured group counts of command `command` of list `serial`; records_mutex held

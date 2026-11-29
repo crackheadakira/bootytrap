@@ -4355,16 +4355,29 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                             gpu_markers::table_snapshot(command_buffer, std::uintptr_t(ind->pipeline), data.s,
                                                         marker_slot, std::uint32_t(i));
                     }
-                    gpu_markers::capture_args(command_buffer,
-                                              ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
-                                              ind->count_buffer ? p.counted_dispatch.offset : arguments, marker_slot,
-                                              std::uint32_t(i));
-                    for (std::uint32_t k = 0; k < ind->max_count && !skip_dispatch(std::uintptr_t(ind->pipeline)); ++k) {
+                    const std::uint32_t copied = gpu_markers::capture_args(
+                        command_buffer, ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
+                        ind->count_buffer ? p.counted_dispatch.offset : arguments, marker_slot, std::uint32_t(i));
+                    static auto& via_copy = bootytrap::stats::named("indirect.dispatch_from_copy");
+                    static auto& counted = bootytrap::stats::named("indirect.dispatch_counted");
+                    static auto& several = bootytrap::stats::named("indirect.dispatch_several");
+                    if (ind->count_buffer) counted.fetch_add(1, std::memory_order_relaxed);
+                    else if (ind->max_count > 1) several.fetch_add(1, std::memory_order_relaxed);
+                    if (gpu_markers::args_copy_on() && copied < gpu_markers::kArgSlots && !ind->count_buffer &&
+                        ind->max_count == 1 && !skip_dispatch(std::uintptr_t(ind->pipeline))) {
+                        via_copy.fetch_add(1, std::memory_order_relaxed);
                         bootytrap::stats::indirect_dispatches.hit();
-                        vk.dispatch_indirect(command_buffer,
-                            ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
-                            (ind->count_buffer ? p.counted_dispatch.offset + VkDeviceSize(k) * 12
-                                               : arguments + VkDeviceSize(k) * ind->stride));
+                        gpu_markers::args_ready(command_buffer);
+                        vk.dispatch_indirect(command_buffer, gpu_markers::arg_buffer, VkDeviceSize(copied) * 16);
+                    } else {
+                        for (std::uint32_t k = 0; k < ind->max_count && !skip_dispatch(std::uintptr_t(ind->pipeline));
+                             ++k) {
+                            bootytrap::stats::indirect_dispatches.hit();
+                            vk.dispatch_indirect(command_buffer,
+                                ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
+                                (ind->count_buffer ? p.counted_dispatch.offset + VkDeviceSize(k) * 12
+                                                   : arguments + VkDeviceSize(k) * ind->stride));
+                        }
                     }
                 }
             }
