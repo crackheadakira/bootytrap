@@ -56,6 +56,8 @@
 #include <cstring>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
+#include <array>
 #include <mutex>
 #include <chrono>
 #include <functional>
@@ -98,6 +100,7 @@ std::vector<TitleMirror> g_mirrors;
 }  // namespace
 
 thread_local bool t_formats_from_targets = false;
+thread_local bool t_depth_bounds = false;
 
 // DEBUG: live texture memory by how the texture was made (placed at a title VA by device slot 133, or otherwise) and
 // whether the GPU writes it (render target, depth, UAV), for the texture breakdown report: where the texture VRAM is
@@ -386,6 +389,218 @@ void report_subgroup_unavailable(const bootytrap::ShaderEntry& entry, const boot
     else if (request.wanted == 64)
         BT_INFO("d3d12", "no emulation exists for wave64 %s shaders yet (docs/d3d12_vulkan.md, "
                              "subgroup size)\n", entry.stage.c_str());
+}
+
+// The translator's specialization constant that turns a pixel shader's OMSetSampleMaskX mask on (rdna2spirv
+// QUAD_MASK_SPEC_ID), set for the draws that carry a mask (GraphicsPipeline::format_variant)
+constexpr std::uint32_t kQuadMaskSpecId = 30;
+const VkSpecializationInfo* quad_mask_specialization() {
+    static const VkSpecializationMapEntry entry{kQuadMaskSpecId, 0, sizeof(VkBool32)};
+    static const VkBool32 on = VK_TRUE;
+    static const VkSpecializationInfo info{1, &entry, sizeof(VkBool32), &on};
+    return &info;
+}
+
+// A geometry shader that completes the console's RECTLIST rectangles behind the vertex shader `vs` (the
+// translator's: Position and vec4 outputs at locations): per triangle, the corner R whose x it shares with one
+// corner and whose y with the other is the right angle (the GPU completes a rectangle that way, whatever the order),
+// and the strip R, P, Q, V with V = P + Q - R for every output; a component equal in all three corners is copied
+// bit for bit (flat integers the pixel shader reads). False, with `why`, for an interface it does not take.
+bool rect_geometry_shader(const std::vector<std::uint32_t>& vs, std::vector<std::uint32_t>& out, std::string& why) {
+    if (vs.size() < 5 || vs[0] != 0x07230203u) {
+        why = "the vertex shader is not SPIR-V";
+        return false;
+    }
+    std::unordered_map<std::uint32_t, std::uint32_t> locations, builtins, pointees, var_types;
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> vectors;
+    std::unordered_set<std::uint32_t> floats, other_decorated;
+    std::vector<std::uint32_t> outputs;
+    for (std::size_t i = 5; i < vs.size();) {
+        const std::uint32_t op = vs[i] & 0xffffu, n = vs[i] >> 16;
+        if (!n || i + n > vs.size()) {
+            why = "the vertex shader's module does not parse";
+            return false;
+        }
+        const std::uint32_t* w = &vs[i];
+        switch (op) {
+        case 71:  // OpDecorate
+            if (n > 3 && w[2] == 30) locations[w[1]] = w[3];
+            else if (n > 3 && w[2] == 11) builtins[w[1]] = w[3];
+            else if (w[2] == 31 || w[2] == 2 || w[2] == 3) other_decorated.insert(w[1]);  // Component, Block
+            break;
+        case 22: if (n > 2 && w[2] == 32) floats.insert(w[1]); break;     // OpTypeFloat
+        case 23: if (n > 3) vectors[w[1]] = {w[2], w[3]}; break;          // OpTypeVector
+        case 32: if (n > 3 && w[2] == 3) pointees[w[1]] = w[3]; break;    // OpTypePointer Output
+        case 59:                                                           // OpVariable
+            if (n > 3 && w[3] == 3) {
+                outputs.push_back(w[2]);
+                var_types[w[2]] = w[1];
+            }
+            break;
+        default: break;
+        }
+        i += n;
+    }
+    std::vector<std::uint32_t> slots;  // UINT32_MAX for Position, else the location
+    for (const std::uint32_t id : outputs) {
+        const auto type = pointees.find(var_types[id]);
+        const auto vec = type == pointees.end() ? vectors.end() : vectors.find(type->second);
+        if (vec == vectors.end() || !floats.count(vec->second.first) || vec->second.second != 4 ||
+            other_decorated.count(id)) {
+            why = "a vertex shader output that is not a plain vec4";
+            return false;
+        }
+        if (const auto b = builtins.find(id); b != builtins.end()) {
+            if (b->second != 0) {
+                why = "a vertex shader built-in output other than Position, " + std::to_string(b->second);
+                return false;
+            }
+            slots.push_back(UINT32_MAX);
+        } else if (const auto l = locations.find(id); l != locations.end()) {
+            slots.push_back(l->second);
+        } else {
+            why = "a vertex shader output without a location";
+            return false;
+        }
+    }
+    const auto position = std::find(slots.begin(), slots.end(), UINT32_MAX);
+    if (position == slots.end()) {
+        why = "a vertex shader without a Position output";
+        return false;
+    }
+    std::rotate(slots.begin(), position, position + 1);  // Position first
+
+    std::uint32_t bound = 1;
+    const auto id = [&] { return bound++; };
+    const std::uint32_t t_void = id(), t_fn = id(), t_f32 = id(), t_v4f = id(), t_bool = id(), t_v4b = id(),
+                        t_u32 = id(), t_v4u = id(), c0 = id(), c1 = id(), c2 = id(), c3 = id(), t_arr = id(),
+                        p_in_arr = id(), p_in_v4 = id(), p_out_v4 = id(), f_main = id(), l_main = id();
+    std::vector<std::uint32_t> in_vars, out_vars;
+    for (std::size_t s = 0; s < slots.size(); ++s) {
+        in_vars.push_back(id());
+        out_vars.push_back(id());
+    }
+    std::vector<std::uint32_t> head, body;
+    const auto put = [](std::vector<std::uint32_t>& v, std::uint32_t op, std::initializer_list<std::uint32_t> a) {
+        v.push_back(std::uint32_t(a.size() + 1) << 16 | op);
+        v.insert(v.end(), a);
+    };
+    put(head, 17, {2});     // OpCapability Geometry
+    put(head, 14, {0, 1});  // OpMemoryModel Logical GLSL450
+    {
+        std::vector<std::uint32_t> entry{3, f_main, 0x6e69616du, 0};  // Geometry, "main"
+        entry.insert(entry.end(), in_vars.begin(), in_vars.end());
+        entry.insert(entry.end(), out_vars.begin(), out_vars.end());
+        head.push_back(std::uint32_t(entry.size() + 1) << 16 | 15);
+        head.insert(head.end(), entry.begin(), entry.end());
+    }
+    put(head, 16, {f_main, 22});     // Triangles
+    put(head, 16, {f_main, 29});     // OutputTriangleStrip
+    put(head, 16, {f_main, 26, 4});  // OutputVertices 4
+    put(head, 16, {f_main, 0, 1});   // Invocations 1
+    for (std::size_t s = 0; s < slots.size(); ++s)
+        for (const std::uint32_t var : {in_vars[s], out_vars[s]}) {
+            if (slots[s] == UINT32_MAX) put(head, 71, {var, 11, 0});  // BuiltIn Position
+            else put(head, 71, {var, 30, slots[s]});                  // Location
+        }
+    put(head, 19, {t_void});
+    put(head, 33, {t_fn, t_void});
+    put(head, 22, {t_f32, 32});
+    put(head, 23, {t_v4f, t_f32, 4});
+    put(head, 20, {t_bool});
+    put(head, 23, {t_v4b, t_bool, 4});
+    put(head, 21, {t_u32, 32, 0});
+    put(head, 23, {t_v4u, t_u32, 4});
+    put(head, 43, {t_u32, c0, 0});
+    put(head, 43, {t_u32, c1, 1});
+    put(head, 43, {t_u32, c2, 2});
+    put(head, 43, {t_u32, c3, 3});
+    put(head, 28, {t_arr, t_v4f, c3});
+    put(head, 32, {p_in_arr, 1, t_arr});
+    put(head, 32, {p_in_v4, 1, t_v4f});
+    put(head, 32, {p_out_v4, 3, t_v4f});
+    for (std::size_t s = 0; s < slots.size(); ++s) {
+        put(head, 59, {p_in_arr, in_vars[s], 1});
+        put(head, 59, {p_out_v4, out_vars[s], 3});
+    }
+
+    put(body, 54, {t_void, f_main, 0, t_fn});
+    put(body, 248, {l_main});
+    std::vector<std::array<std::uint32_t, 3>> a(slots.size());
+    const std::uint32_t corner[3] = {c0, c1, c2};
+    for (std::size_t s = 0; s < slots.size(); ++s)
+        for (int i = 0; i < 3; ++i) {
+            const std::uint32_t ptr = id();
+            put(body, 65, {p_in_v4, ptr, in_vars[s], corner[i]});
+            a[s][i] = id();
+            put(body, 61, {t_v4f, a[s][i], ptr});
+        }
+    const auto op2 = [&](std::uint32_t op, std::uint32_t type, std::uint32_t x, std::uint32_t y) {
+        const std::uint32_t r = id();
+        put(body, op, {type, r, x, y});
+        return r;
+    };
+    std::uint32_t x[3], y[3];
+    for (int i = 0; i < 3; ++i) {
+        x[i] = id();
+        put(body, 81, {t_f32, x[i], a[0][i], 0});
+        y[i] = id();
+        put(body, 81, {t_f32, y[i], a[0][i], 1});
+    }
+    // corner k is the right angle when it shares x with one other corner and y with the remaining one
+    std::uint32_t right[3];
+    for (int k = 0; k < 3; ++k) {
+        const int p = (k + 1) % 3, q = (k + 2) % 3;
+        const std::uint32_t one = op2(167, t_bool, op2(180, t_bool, x[k], x[p]), op2(180, t_bool, y[k], y[q]));
+        const std::uint32_t two = op2(167, t_bool, op2(180, t_bool, x[k], x[q]), op2(180, t_bool, y[k], y[p]));
+        right[k] = op2(166, t_bool, one, two);
+    }
+    const std::uint32_t other = op2(166, t_bool, right[1], right[2]);
+    const std::uint32_t none = id();
+    put(body, 168, {t_bool, none, other});
+    const std::uint32_t is0 = op2(166, t_bool, right[0], none);  // no right angle: corner 0
+    const std::uint32_t not0 = id();
+    put(body, 168, {t_bool, not0, is0});
+    const std::uint32_t is1 = op2(167, t_bool, not0, right[1]);
+    const auto splat = [&](std::uint32_t b) {
+        const std::uint32_t r = id();
+        put(body, 80, {t_v4b, r, b, b, b, b});
+        return r;
+    };
+    const std::uint32_t pick0 = splat(is0), pick1 = splat(is1);
+    const auto select = [&](std::uint32_t cond, std::uint32_t t, std::uint32_t f) {
+        const std::uint32_t r = id();
+        put(body, 169, {t_v4f, r, cond, t, f});
+        return r;
+    };
+    const auto bits = [&](std::uint32_t v) {
+        const std::uint32_t r = id();
+        put(body, 124, {t_v4u, r, v});
+        return r;
+    };
+    std::vector<std::array<std::uint32_t, 4>> v(slots.size());  // R, P, Q, V
+    for (std::size_t s = 0; s < slots.size(); ++s) {
+        const auto& c = a[s];
+        const std::uint32_t r = select(pick0, c[0], select(pick1, c[1], c[2]));
+        const std::uint32_t p = select(pick0, c[1], select(pick1, c[2], c[0]));
+        const std::uint32_t q = select(pick0, c[2], select(pick1, c[0], c[1]));
+        const std::uint32_t sum = op2(131, t_v4f, op2(129, t_v4f, p, q), r);
+        const std::uint32_t rb = bits(r);
+        const std::uint32_t same = op2(167, t_v4b, op2(170, t_v4b, rb, bits(p)), op2(170, t_v4b, rb, bits(q)));
+        v[s] = {r, p, q, select(same, r, sum)};
+    }
+    for (int vertex = 0; vertex < 4; ++vertex) {
+        for (std::size_t s = 0; s < slots.size(); ++s) put(body, 62, {out_vars[s], v[s][vertex]});
+        put(body, 218, {});  // OpEmitVertex
+    }
+    put(body, 219, {});  // OpEndPrimitive
+    put(body, 253, {});  // OpReturn
+    put(body, 56, {});   // OpFunctionEnd
+
+    out = {0x07230203u, 0x00010000u, 0, bound, 0};
+    out.insert(out.end(), head.begin(), head.end());
+    out.insert(out.end(), body.begin(), body.end());
+    return true;
 }
 
 struct Format {
@@ -6947,6 +7162,7 @@ struct PipelineStream {
     D3D12_SHADER_BYTECODE as{};
     bool has_cs = false;
     bool has_graphics_stage = false;  // VS, PS, DS, HS, GS, AS or MS
+    bool depth_bounds = false;        // DEPTH_STENCIL1/2 DepthBoundsTestEnable
 };
 
 HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, PipelineStream& out) {
@@ -7056,10 +7272,7 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1: {
             D3D12_DEPTH_STENCIL_DESC1 d{};
             take(d);
-            if (ok && d.DepthBoundsTestEnable) {
-                log_once("depth-bounds tests are not supported yet; stream subobject", int(type));
-                return E_NOTIMPL;
-            }
+            if (ok) out.depth_bounds = d.DepthBoundsTestEnable;
             g.DepthStencilState = {d.DepthEnable, d.DepthWriteMask, d.DepthFunc, d.StencilEnable, d.StencilReadMask,
                                    d.StencilWriteMask, d.FrontFace, d.BackFace};
             break;
@@ -7068,10 +7281,7 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
             D3D12_DEPTH_STENCIL_DESC2 d{};
             take(d);
             if (!ok) break;
-            if (d.DepthBoundsTestEnable) {
-                log_once("depth-bounds tests are not supported yet; stream subobject", int(type));
-                return E_NOTIMPL;
-            }
+            out.depth_bounds = d.DepthBoundsTestEnable;
             // Separate front and back stencil masks are not modelled (one read and one write mask per PSO).
             if (d.StencilEnable && (d.FrontFace.StencilReadMask != d.BackFace.StencilReadMask ||
                                     d.FrontFace.StencilWriteMask != d.BackFace.StencilWriteMask)) {
@@ -7729,6 +7939,13 @@ public:
     static constexpr GUID kTag{0x8d2f6c14, 0xb0e7, 0x4a93, {0x9c, 0x58, 0x1f, 0x4a, 0x7e, 0x3b, 0x6d, 0x20}};
     explicit PipelineState(DeviceState& device) : device_(device) { ++bootytrap::stats::pipelines_alive; }
 
+    std::string stage_names() const {
+        std::string out;
+        for (const Recipe::Code& code : recipe_.codes)
+            if (code.entry) out += (out.empty() ? "" : " ") + code.entry->name;
+        return out;
+    }
+
     ~PipelineState() override {
         --bootytrap::stats::pipelines_alive;
         auto& vk = device_.context->vk;
@@ -8238,6 +8455,15 @@ public:
         depth.stencilTestEnable = ds.StencilEnable;
         depth.front = stencil_face(ds.FrontFace, ds.StencilReadMask, ds.StencilWriteMask);
         depth.back = stencil_face(ds.BackFace, ds.StencilReadMask, ds.StencilWriteMask);
+        if (t_depth_bounds) {  // the bounds are dynamic state, set per draw from the list's OMSetDepthBounds
+            if (device_.info.features.depthBounds) {
+                depth.depthBoundsTestEnable = VK_TRUE;
+                depth.minDepthBounds = 0.0f;
+                depth.maxDepthBounds = 1.0f;
+            } else {
+                log_once("a depth-bounds test without the depthBounds feature; drawn without it", 0);
+            }
+        }
         if (debug_depth_always) {
             depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
             depth.stencilTestEnable = VK_FALSE;
@@ -8414,6 +8640,7 @@ public:
         graphics_.samples = samples;
         recipe_.sample_mask = sample_mask;
         recipe_.depth = depth;
+        graphics_.depth_bounds = depth.depthBoundsTestEnable;
         recipe_.blends = std::move(blends);
         recipe_.blend = blend;
         // A console pipeline (device slot 57/55) is built per draw for the formats it binds (format_variant), so it
@@ -8422,11 +8649,12 @@ public:
         graphics_.pipeline = t_formats_from_targets ? VK_NULL_HANDLE : build(0);
         if (!graphics_.pipeline && !t_formats_from_targets) return E_FAIL;
         graphics_.variant = [this](std::uint32_t unbound) { return variant(unbound); };
-        if (t_formats_from_targets) {
-            graphics_.formats_from_targets = true;
-            graphics_.format_variant = [this](const std::vector<VkFormat>& colors, VkFormat depth,
-                                              VkImageAspectFlags aspects) { return format_variant(colors, depth, aspects); };
-        }
+        // Console pipelines take every draw's formats from its targets; the others use it for RECTLIST draws
+        graphics_.formats_from_targets = t_formats_from_targets;
+        graphics_.format_variant = [this](const std::vector<VkFormat>& colors, VkFormat depth,
+                                          VkImageAspectFlags aspects, bool quad_mask, bool rect) {
+            return format_variant(colors, depth, aspects, quad_mask, rect);
+        };
 
         if (code_stage) {
             const auto fssm = shader_fssm(*code_stage->info, code_stage->code);
@@ -8650,8 +8878,56 @@ private:
     // variant compiled the stages again each time, on the submission path for console pipelines, and RADV kept them
     // all (sp193: presents stopped for the compiles; sp194: the run hit its memory limit). VK_NULL_HANDLE when a part
     // fails: build_formats then makes a whole pipeline.
+    // The vertex shader's stage and the RECTLIST geometry shader made for it (rect_geometry_shader), their modules
+    // in `modules` for the caller to destroy. False, noted in the errors book, when there is none to make.
+    bool rect_stages(std::vector<VkShaderModule>& modules, std::vector<VkPipelineShaderStageCreateInfo>& stages) const {
+        const Recipe& r = recipe_;
+        auto& vk = device_.context->vk;
+        const VkDevice dev = device_.info.device;
+        std::string why;
+        const auto refuse = [&](const std::string& reason) {
+            const std::string key = "RECTLIST drawn as triangles: " + reason;
+            const std::string line = "[rt] d3d12: " + key + "; pipeline " + stage_names();
+            if (bootytrap::errors::note("d3d12", key, line.c_str())) BT_INFO("d3d12", "%s\n", line.c_str() + 12);
+            return false;
+        };
+        if (!device_.info.features.geometryShader) return refuse("no geometryShader feature");
+        const bootytrap::ShaderLibrary* library = device_.library();
+        for (std::size_t i = 0; i < r.stages.size(); ++i) {
+            if (r.stages[i].stage != VK_SHADER_STAGE_VERTEX_BIT) continue;
+            const Recipe::Code& code = r.codes[i];
+            std::shared_ptr<const std::vector<std::uint32_t>> loaded;
+            const std::vector<std::uint32_t>* words = code.words.get();
+            if (!words && library && code.entry) {
+                loaded = library->spirv_shared(*code.entry);
+                words = loaded.get();
+            }
+            if (!words || words->empty()) return refuse("the vertex shader's SPIR-V is missing");
+            std::vector<std::uint32_t> gs;
+            if (!rect_geometry_shader(*words, gs, why)) return refuse(why);
+            for (const std::vector<std::uint32_t>* module_words : {words, static_cast<const std::vector<std::uint32_t>*>(&gs)}) {
+                VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                module_info.codeSize = module_words->size() * 4;
+                module_info.pCode = module_words->data();
+                VkShaderModule module = VK_NULL_HANDLE;
+                if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS)
+                    return refuse("a shader module could not be made");
+                modules.push_back(module);
+            }
+            VkPipelineShaderStageCreateInfo vertex = r.stages[i];
+            vertex.module = modules[0];
+            VkPipelineShaderStageCreateInfo geometry{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            geometry.stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+            geometry.module = modules[1];
+            geometry.pName = "main";
+            stages = {vertex, geometry};
+            return true;
+        }
+        return refuse("a pipeline without a vertex shader");
+    }
+
     VkPipeline link_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
-                            VkImageAspectFlags depth_aspects) const {
+                            VkImageAspectFlags depth_aspects, bool quad_mask, bool rect) const {
         std::lock_guard lock(lib_mutex_);
         if (libs_failed_) return VK_NULL_HANDLE;
         const Recipe& r = recipe_;
@@ -8677,6 +8953,34 @@ private:
             if (const ULONGLONG took = GetTickCount64() - start; took > 2000)
                 BT_INFO("d3d12", "%s %s library compiled in %llu ms\n", name.c_str(), what, (unsigned long long)took);
             return pipeline;
+        };
+
+        // pre-rasterization: VS/GS or MS, viewport, rasterization
+        const auto pre_raster = [&](const std::vector<VkPipelineShaderStageCreateInfo>& stages,
+                                    const char* what) -> VkPipeline {
+            static constexpr VkDynamicState pre_dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+            dynamic.dynamicStateCount = std::uint32_t(std::size(pre_dynamic));
+            dynamic.pDynamicStates = pre_dynamic;
+            VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+            viewport.viewportCount = 1;
+            viewport.scissorCount = 1;
+            VkPipelineRasterizationStateCreateInfo raster = r.raster;
+            VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{
+                VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
+            if (r.conservative) {
+                conservative.conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
+                conservative.pNext = raster.pNext;
+                raster.pNext = &conservative;
+            }
+            const VkPipelineRenderingCreateInfo no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &no_formats};
+            info.stageCount = std::uint32_t(stages.size());
+            info.pStages = stages.data();
+            info.pViewportState = &viewport;
+            info.pRasterizationState = &raster;
+            info.pDynamicState = &dynamic;
+            return create(info, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT, what);
         };
 
         if (!shader_libs_built_) {
@@ -8740,35 +9044,14 @@ private:
                 ok = vi_lib_ != VK_NULL_HANDLE;
             }
             if (ok) {  // pre-rasterization: VS/GS or MS, viewport, rasterization
-                static constexpr VkDynamicState pre_dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-                VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-                dynamic.dynamicStateCount = std::uint32_t(std::size(pre_dynamic));
-                dynamic.pDynamicStates = pre_dynamic;
-                VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-                viewport.viewportCount = 1;
-                viewport.scissorCount = 1;
-                VkPipelineRasterizationStateCreateInfo raster = r.raster;
-                VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{
-                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT};
-                if (r.conservative) {
-                    conservative.conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
-                    conservative.pNext = raster.pNext;
-                    raster.pNext = &conservative;
-                }
-                VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &no_formats};
-                info.stageCount = std::uint32_t(pre_stages.size());
-                info.pStages = pre_stages.data();
-                info.pViewportState = &viewport;
-                info.pRasterizationState = &raster;
-                info.pDynamicState = &dynamic;
-                pre_lib_ = create(info, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
-                                  "pre-rasterization");
+                pre_lib_ = pre_raster(pre_stages, "pre-rasterization");
                 ok = pre_lib_ != VK_NULL_HANDLE;
             }
             if (ok) {  // fragment shader: PS, depth and stencil, multisample
-                static constexpr VkDynamicState frag_dynamic[] = {VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+                static constexpr VkDynamicState frag_dynamic[] = {VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                                                  VK_DYNAMIC_STATE_DEPTH_BOUNDS};
                 VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-                dynamic.dynamicStateCount = std::uint32_t(std::size(frag_dynamic));
+                dynamic.dynamicStateCount = r.depth.depthBoundsTestEnable ? 2 : 1;
                 dynamic.pDynamicStates = frag_dynamic;
                 VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &no_formats};
                 info.stageCount = std::uint32_t(frag_stages.size());
@@ -8787,6 +9070,72 @@ private:
                          int(r.stages.size()));
                 return VK_NULL_HANDLE;
             }
+        }
+
+        // The pixel shader specialized for an OMSetSampleMaskX mask, its own fragment-shader part, built on first use
+        VkPipeline frag = frag_lib_;
+        if (quad_mask && !frag_quad_lib_ && !frag_quad_failed_) {
+            frag_quad_failed_ = true;
+            const bootytrap::ShaderLibrary* library = device_.library();
+            for (std::size_t i = 0; i < r.stages.size(); ++i) {
+                if (r.stages[i].stage != VK_SHADER_STAGE_FRAGMENT_BIT) continue;
+                const Recipe::Code& code = r.codes[i];
+                std::shared_ptr<const std::vector<std::uint32_t>> loaded;
+                const std::vector<std::uint32_t>* words = code.words.get();
+                if (!words && library && code.entry) {
+                    loaded = library->spirv_shared(*code.entry);
+                    words = loaded.get();
+                }
+                VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                VkShaderModule module = VK_NULL_HANDLE;
+                if (words && !words->empty()) {
+                    module_info.codeSize = words->size() * 4;
+                    module_info.pCode = words->data();
+                    if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) module = VK_NULL_HANDLE;
+                }
+                if (!module) break;
+                VkPipelineShaderStageCreateInfo stage = r.stages[i];
+                stage.module = module;
+                stage.pSpecializationInfo = quad_mask_specialization();
+                static constexpr VkDynamicState frag_dynamic[] = {VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                                                  VK_DYNAMIC_STATE_DEPTH_BOUNDS};
+                VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dynamic.dynamicStateCount = r.depth.depthBoundsTestEnable ? 2 : 1;
+                dynamic.pDynamicStates = frag_dynamic;
+                const VkPipelineRenderingCreateInfo no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+                VkPipelineMultisampleStateCreateInfo multisample = r.multisample;
+                multisample.pSampleMask = &r.sample_mask;
+                VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &no_formats};
+                info.stageCount = 1;
+                info.pStages = &stage;
+                info.pDepthStencilState = &r.depth;
+                info.pMultisampleState = &multisample;
+                info.pDynamicState = &dynamic;
+                frag_quad_lib_ = create(info, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, "quad-masked fragment shader");
+                frag_quad_failed_ = !frag_quad_lib_;
+                vk.vkDestroyShaderModule(dev, module, nullptr);
+                break;
+            }
+            // No pixel shader: nothing applies the mask, so the draw writes depth to every pixel of the quad
+            if (frag_quad_failed_) log_once("an OMSetSampleMaskX mask on a pipeline whose pixel shader cannot take it; stages", int(r.stages.size()));
+        }
+        if (quad_mask && frag_quad_lib_) frag = frag_quad_lib_;
+
+        // The vertex shader and a geometry shader completing RECTLIST rectangles, built on first use
+        VkPipeline pre = pre_lib_;
+        if (rect && !pre_rect_lib_ && !pre_rect_failed_) {
+            pre_rect_failed_ = true;
+            std::vector<VkShaderModule> modules;
+            std::vector<VkPipelineShaderStageCreateInfo> stages;
+            if (rect_stages(modules, stages)) {
+                pre_rect_lib_ = pre_raster(stages, "rect-list pre-rasterization");
+                pre_rect_failed_ = !pre_rect_lib_;
+            }
+            for (VkShaderModule module : modules) vk.vkDestroyShaderModule(dev, module, nullptr);
+        }
+        if (rect) {
+            if (!pre_rect_lib_) return VK_NULL_HANDLE;  // build_formats tries a whole pipeline
+            pre = pre_rect_lib_;
         }
 
         // Fragment output: blend, multisample, the formats; one per format key
@@ -8823,8 +9172,8 @@ private:
         // The link: no link-time optimisation, so no shader is compiled here
         std::vector<VkPipeline> parts;
         if (vi_lib_) parts.push_back(vi_lib_);
-        parts.push_back(pre_lib_);
-        parts.push_back(frag_lib_);
+        parts.push_back(pre);
+        parts.push_back(frag);
         parts.push_back(output);
         VkPipelineLibraryCreateInfoKHR libraries{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
         libraries.libraryCount = std::uint32_t(parts.size());
@@ -8842,7 +9191,7 @@ private:
     void destroy_libraries() const {
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
-        for (VkPipeline* lib : {&vi_lib_, &pre_lib_, &frag_lib_})
+        for (VkPipeline* lib : {&vi_lib_, &pre_lib_, &frag_lib_, &frag_quad_lib_, &pre_rect_lib_})
             if (*lib) {
                 vk.vkDestroyPipeline(dev, *lib, nullptr);
                 *lib = VK_NULL_HANDLE;
@@ -8853,9 +9202,10 @@ private:
     }
 
     VkPipeline build_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
-                             VkImageAspectFlags depth_aspects) const {
+                             VkImageAspectFlags depth_aspects, bool quad_mask = false, bool rect = false) const {
         if (device_.info.graphics_pipeline_library)
-            if (const VkPipeline linked = link_formats(colors, depth_format, depth_aspects)) return linked;
+            if (const VkPipeline linked = link_formats(colors, depth_format, depth_aspects, quad_mask, rect))
+                return linked;
         // The stride state is last: a pipeline without vertex bindings (a full-screen pass that builds its vertices
         // from SV_VertexID) leaves it out, since no vkCmdBindVertexBuffers2 would ever set it
         // (VUID-vkCmdDraw-pStrides-04913).
@@ -8905,14 +9255,16 @@ private:
         static constexpr VkDynamicState mesh_dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
                                                                  VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                                                                  VK_DYNAMIC_STATE_BLEND_CONSTANTS};
-        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        std::vector<VkDynamicState> dynamic_list;
         if (r.mesh) {
-            dynamic.dynamicStateCount = std::uint32_t(std::size(mesh_dynamic_states));
-            dynamic.pDynamicStates = mesh_dynamic_states;
+            dynamic_list.assign(std::begin(mesh_dynamic_states), std::end(mesh_dynamic_states));
         } else {
-            dynamic.dynamicStateCount = std::uint32_t(std::size(dynamic_states)) - (r.bindings.empty() ? 1 : 0);
-            dynamic.pDynamicStates = dynamic_states;
+            dynamic_list.assign(std::begin(dynamic_states), std::end(dynamic_states) - (r.bindings.empty() ? 1 : 0));
         }
+        if (r.depth.depthBoundsTestEnable) dynamic_list.push_back(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
+        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dynamic.dynamicStateCount = std::uint32_t(dynamic_list.size());
+        dynamic.pDynamicStates = dynamic_list.data();
 
         auto& vk = device_.context->vk;
         const VkDevice dev = device_.info.device;
@@ -8938,10 +9290,25 @@ private:
             if (words->empty() || vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) break;
             modules.push_back(module);
             stages[i].module = module;
+            if (quad_mask && stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+                stages[i].pSpecializationInfo = quad_mask_specialization();
         }
         if (modules.size() != stages.size()) {
             destroy_modules();
             return VK_NULL_HANDLE;
+        }
+        if (rect) {  // the vertex shader's stage gives way to it and the RECTLIST geometry shader
+            std::vector<VkShaderModule> rect_modules;
+            std::vector<VkPipelineShaderStageCreateInfo> rect_pair;
+            const bool made = rect_stages(rect_modules, rect_pair);
+            modules.insert(modules.end(), rect_modules.begin(), rect_modules.end());
+            if (!made) {
+                destroy_modules();
+                return VK_NULL_HANDLE;
+            }
+            for (auto& stage : stages)
+                if (stage.stage == VK_SHADER_STAGE_VERTEX_BIT) stage = rect_pair[0];
+            stages.push_back(rect_pair[1]);
         }
         std::size_t spirv_bytes = 0;
         for (std::size_t i = 0; i < stages.size(); ++i)
@@ -8982,13 +9349,17 @@ private:
     }
 
     // A console pipeline's pipeline for the formats a draw binds (bootytrap::GraphicsPipeline::format_variant).
-    VkPipeline format_variant(const std::vector<VkFormat>& colors, VkFormat depth, VkImageAspectFlags aspects) {
+    VkPipeline format_variant(const std::vector<VkFormat>& colors, VkFormat depth, VkImageAspectFlags aspects,
+                              bool quad_mask, bool rect) {
         std::vector<std::uint32_t> key(colors.begin(), colors.end());
         key.push_back(std::uint32_t(depth));
         key.push_back(std::uint32_t(aspects));
+        key.push_back(quad_mask);
+        key.push_back(rect);
         std::lock_guard lock(variants_mutex_);
         if (const auto it = format_variants_.find(key); it != format_variants_.end()) return it->second;
-        const VkPipeline pipeline = build_formats(colors, depth, aspects);
+        VkPipeline pipeline = build_formats(colors, depth, aspects, quad_mask, rect);
+        if (!pipeline && rect) pipeline = build_formats(colors, depth, aspects, quad_mask);  // as triangles, noted
         if (!pipeline) log_once("a console pipeline could not be built for the bound formats; colour 0", int(colors.empty() ? 0 : colors[0]));
         // DEBUG: what an A8 target is drawn with (sp23: Scaleform's gradient mask stayed zero, the legal text with it).
         for (std::size_t i = 0; i < colors.size() && i < recipe_.blends.size(); ++i) {
@@ -9029,6 +9400,10 @@ private:
     mutable std::mutex lib_mutex_;
     mutable bool shader_libs_built_ = false, libs_failed_ = false;
     mutable VkPipeline vi_lib_ = VK_NULL_HANDLE, pre_lib_ = VK_NULL_HANDLE, frag_lib_ = VK_NULL_HANDLE;
+    mutable VkPipeline frag_quad_lib_ = VK_NULL_HANDLE;  // the pixel shader specialized for OMSetSampleMaskX
+    mutable VkPipeline pre_rect_lib_ = VK_NULL_HANDLE;   // the vertex shader with the RECTLIST geometry shader
+    mutable bool pre_rect_failed_ = false;
+    mutable bool frag_quad_failed_ = false;
     mutable std::map<std::vector<std::uint32_t>, VkPipeline> output_libs_;
     VkDeviceSize code_base_ = 0;
     VkDeviceSize code_bytes_ = 0;
@@ -11261,8 +11636,11 @@ public:
         storage.unpack(stream.compute.CS);
         auto* pipeline = new PipelineState(state_);
         pipeline->attach_device(identity());
+        const bool bounds_before = t_depth_bounds;
+        t_depth_bounds = bounds_before || stream.depth_bounds;
         const HRESULT hr = stream.has_cs ? pipeline->create_compute(stream.compute)
                                          : pipeline->create_graphics(stream.graphics, &stream.ms, &stream.as);
+        t_depth_bounds = bounds_before;
         if (FAILED(hr)) {
             pipeline->Release();
             return d3d12_trace::result(method, hr);
@@ -14267,6 +14645,11 @@ void note_local_size(std::uintptr_t id, const std::array<std::uint32_t, 3>& size
     g_local_sizes[id] = {size, thread_limit};
 }
 
+std::string pipeline_stage_names(void* pipeline) {
+    const PipelineState* ps = PipelineState::from<PipelineState>(static_cast<IUnknown*>(pipeline));
+    return ps ? ps->stage_names() : std::string();
+}
+
 bool pipeline_local_size(const void* pipeline, std::array<std::uint32_t, 3>& out, bool* thread_limit) {
     std::lock_guard lock(g_table_extents_mutex);
     const auto it = g_local_sizes.find(reinterpret_cast<std::uintptr_t>(pipeline));
@@ -15403,6 +15786,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     enable.logicOp = chosen_features.logicOp;
     enable.depthClamp = chosen_features.depthClamp;
     enable.geometryShader = chosen_features.geometryShader;  // translated geometry shaders (195 in the corpus)
+    enable.depthBounds = chosen_features.depthBounds;  // console pipelines' depth-bounds test (OMSetDepthBoundsX)
     // What translated shaders declare (the index's `features`): 64-bit integers in most of the corpus (25,803 of
     // 26,503 entries), doubles, 16-bit integers, clip and cull distances in a few vertex shaders, image stores
     // without a format (StorageImageWriteWithoutFormat), gather offsets (ImageGatherExtended) and LOD-clamped samples

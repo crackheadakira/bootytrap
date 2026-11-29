@@ -431,6 +431,10 @@ struct DrawViews {
 // and index buffers and the topology.
 // Render targets and vertex buffer views are inlined (8 simultaneous targets, 32 input slots), eliminating heap allocations
 // during command list recording (D3D-289).
+// The console's RECTLIST: three corners per rectangle, the GPU makes the fourth. Kept in Draw::topology for the
+// replay, which draws it as a triangle list through a geometry shader that completes each rectangle.
+constexpr std::uint32_t kRectListTopology = 0x11;
+
 struct Draw {
     std::uintptr_t pipeline = 0;
     std::array<std::uint32_t, 32> user_data{};
@@ -450,6 +454,7 @@ struct Draw {
     std::int32_t base_vertex = 0;
     std::uint32_t first_instance = 0;
     bool mesh = false;
+    std::array<float, 2> depth_bounds{0.0f, 1.0f};  // OMSetDepthBounds; applied where the pipeline tests them
 };
 
 // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT and D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT.

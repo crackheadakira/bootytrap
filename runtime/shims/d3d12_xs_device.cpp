@@ -1111,76 +1111,6 @@ HRESULT xs_schedule_frame_event(std::uint32_t event, std::uint32_t offset_us, st
 bool console_pipeline_layout(void* pipeline, std::vector<D3D12_INPUT_ELEMENT_DESC>& out);
 std::string pipeline_origin(void* pipeline);
 
-// RECTLIST (console topology 0x11): three corners per rectangle, the fourth made by the hardware. Drawn as two
-// triangles from a copy of the vertices with v3 = v0 + v2 - v1 per input element, right for vertex shaders affine in
-// their inputs (full-screen and UI rectangles). The copies go to an upload ring.
-struct RectRing {
-    std::mutex mutex;
-    ID3D12Resource* buffer = nullptr;
-    std::uint8_t* mapped = nullptr;
-    std::uint64_t gpu = 0, size = 16u << 20, at = 0;
-};
-RectRing g_rect_ring;
-
-bool rect_ring_alloc(ID3D12GraphicsCommandList* list, std::uint64_t bytes, std::uint8_t*& cpu, std::uint64_t& gpu) {
-    std::lock_guard lock(g_rect_ring.mutex);
-    if (!g_rect_ring.buffer) {
-        ID3D12Device* device = nullptr;
-        if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
-        const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = g_rect_ring.size;
-        desc.Height = 1;
-        desc.DepthOrArraySize = 1;
-        desc.MipLevels = 1;
-        desc.SampleDesc = {1, 0};
-        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                           D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                           IID_PPV_ARGS(&g_rect_ring.buffer));
-        device->Release();
-        if (FAILED(hr)) return false;
-        void* p = nullptr;
-        if (FAILED(g_rect_ring.buffer->Map(0, nullptr, &p))) return false;
-        g_rect_ring.mapped = static_cast<std::uint8_t*>(p);
-        g_rect_ring.gpu = g_rect_ring.buffer->GetGPUVirtualAddress();
-    }
-    bytes = (bytes + 255) & ~std::uint64_t(255);
-    if (bytes > g_rect_ring.size) return false;
-    if (g_rect_ring.at + bytes > g_rect_ring.size) g_rect_ring.at = 0;
-    cpu = g_rect_ring.mapped + g_rect_ring.at;
-    gpu = g_rect_ring.gpu + g_rect_ring.at;
-    g_rect_ring.at += bytes;
-    return true;
-}
-
-// v3 = v0 + v2 - v1 for one element; formats not handled take v0's bytes.
-void rect_corner(const D3D12_INPUT_ELEMENT_DESC& e, const std::uint8_t* v0, const std::uint8_t* v1,
-                 const std::uint8_t* v2, std::uint8_t* v3) {
-    const auto floats = [&](unsigned n) {
-        for (unsigned i = 0; i < n; ++i) {
-            float a, b, c;
-            std::memcpy(&a, v0 + 4 * i, 4);
-            std::memcpy(&b, v1 + 4 * i, 4);
-            std::memcpy(&c, v2 + 4 * i, 4);
-            const float r = a + c - b;
-            std::memcpy(v3 + 4 * i, &r, 4);
-        }
-    };
-    switch (e.Format) {
-    case DXGI_FORMAT_R32G32B32A32_FLOAT: floats(4); break;
-    case DXGI_FORMAT_R32G32B32_FLOAT: floats(3); break;
-    case DXGI_FORMAT_R32G32_FLOAT: floats(2); break;
-    case DXGI_FORMAT_R32_FLOAT: floats(1); break;
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-        for (int i = 0; i < 4; ++i) v3[i] = std::uint8_t(std::clamp(int(v0[i]) + int(v2[i]) - int(v1[i]), 0, 255));
-        break;
-    default: break;  // v0's bytes, already there
-    }
-}
-
 bool diag_xmem_backing(std::uint64_t va, void*& section, std::uint64_t& offset);
 bool diag_gpu_view_backing(std::uint64_t va, void*& section, std::uint64_t& offset);
 void bvh_watch_bind(std::uint32_t list, void* pipeline, UINT param, std::uint64_t va);
@@ -1537,11 +1467,30 @@ std::string diag_resource(ID3D12Resource* r) {
     return text;
 }
 
+// A capture's readbacks stop at BOOTYTRAP_CAPTURE_MB (default 1024) of estimated texels: every target of two frames
+// was more than the run's memory (sp278: host memory up 130-300 MB every 250 ms until the run was killed)
 void diag_queue_dump(ID3D12Resource* r, const char* kind) {
     if (!r) return;
+    static const std::uint64_t budget = [] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_MB");
+        return std::uint64_t(v && *v ? std::strtoull(v, nullptr, 10) : 1024) << 20;
+    }();
+    static std::uint64_t queued_bytes = 0;
     std::lock_guard lock(g_diag_mutex);
     for (void* q : g_diag_queued)
         if (q == r) return;
+    if (g_diag_queued.empty()) queued_bytes = 0;  // a new capture
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    const std::uint64_t bytes = d.Width * std::max<std::uint64_t>(1, d.Height) *
+                                std::max<std::uint64_t>(1, d.DepthOrArraySize) * 8;  // up to 8 bytes a texel
+    if (queued_bytes + bytes > budget) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            BT_INFO("capture", "readbacks over BOOTYTRAP_CAPTURE_MB (%llu MiB): the remaining targets are not dumped\n",
+                    (unsigned long long)(budget >> 20));
+        return;
+    }
+    queued_bytes += bytes;
     g_diag_queued.push_back(r);
     r->AddRef();
     char name[96];
@@ -1690,7 +1639,7 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
     }
     case 52: {
         const auto* c = reinterpret_cast<const float*>(a2);
-        dg::log("L%u slot 52 (ignored; ClearRenderTargetView?) on %s color %.3f %.3f %.3f %.3f", self->id,
+        dg::log("L%u slot 52 (ClearRenderTargetView) on %s color %.3f %.3f %.3f %.3f", self->id,
                 diag_resource(diag_target(a1)).c_str(), c ? c[0] : 0.f, c ? c[1] : 0.f, c ? c[2] : 0.f, c ? c[3] : 0.f);
         break;
     }
@@ -2051,7 +2000,7 @@ void diag_movies() {
 }
 
 bool g_diag_titles_dumped = false;  // this diagnostic run's or capture's title textures are queued
-// BOOTYTRAP_CAPTURE_TEXTURES=1: a capture also dumps every live title texture (thousands of files, gigabytes)
+// BOOTYTRAP_CAPTURE_TEXTURES=<N> (1 or "on": 256): a capture also dumps the N largest live title textures
 bool diag_title_textures_wanted() {
     static const bool on = [] {
         const char* v = std::getenv("BOOTYTRAP_CAPTURE_TEXTURES");
@@ -2152,91 +2101,6 @@ void diag_after_present() {
             --g_diag_dumps_pending;
         }
     }).detach();
-}
-
-// The vertex of a rectangle's three whose corner is the right angle, by the POSITION element's x and y: the one sharing
-// its x with one of the others and its y with the other (the GPU completes a RECTLIST that way, whatever the order:
-// the title's blits pass top-left, bottom-left, bottom-right, its UI top-left, top-right, bottom-left). 1 when the
-// layout has no float POSITION or no vertex fits.
-int rect_right_angle(const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout, const std::uint8_t* const v[3]) {
-    const D3D12_INPUT_ELEMENT_DESC* position = nullptr;
-    for (const auto& e : layout)
-        if (e.SemanticIndex == 0 && e.SemanticName && _stricmp(e.SemanticName, "POSITION") == 0 &&
-            (e.Format == DXGI_FORMAT_R32G32_FLOAT || e.Format == DXGI_FORMAT_R32G32B32_FLOAT ||
-             e.Format == DXGI_FORMAT_R32G32B32A32_FLOAT))
-            position = &e;
-    if (!position) return 1;
-    float x[3], y[3];
-    for (int i = 0; i < 3; ++i) {
-        std::memcpy(&x[i], v[i] + position->AlignedByteOffset, 4);
-        std::memcpy(&y[i], v[i] + position->AlignedByteOffset + 4, 4);
-    }
-    for (int k = 0; k < 3; ++k) {
-        const int a = (k + 1) % 3, b = (k + 2) % 3;
-        if ((x[k] == x[a] && y[k] == y[b]) || (x[k] == x[b] && y[k] == y[a])) return k;
-    }
-    return 1;
-}
-
-// A RECTLIST draw from vertex buffer slot 0 as two triangles per rectangle (RectRing above). False when it cannot
-// be emulated (no layout, another slot, a count not a multiple of 3): the caller draws the triangles as given.
-bool draw_rects(Probe* self, ID3D12GraphicsCommandList* l, UINT count, UINT instances, UINT first, UINT first_instance) {
-    std::vector<D3D12_INPUT_ELEMENT_DESC> layout;
-    const D3D12_VERTEX_BUFFER_VIEW& vb = self->vb0;
-    if (!count || count % 3 || !vb.BufferLocation || !vb.StrideInBytes ||
-        !console_pipeline_layout(self->pipeline, layout))
-        return false;
-    for (const auto& e : layout)
-        if (e.InputSlot != 0 || e.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA) return false;
-    const UINT stride = vb.StrideInBytes;
-    if (std::uint64_t(first + count) * stride > vb.SizeInBytes) return false;
-    const auto* src = reinterpret_cast<const std::uint8_t*>(vb.BufferLocation) + std::uint64_t(first) * stride;
-    const UINT rects = count / 3;
-    std::uint8_t* cpu = nullptr;
-    std::uint64_t gpu = 0;
-    if (!rect_ring_alloc(l, std::uint64_t(rects) * 6 * stride, cpu, gpu)) return false;
-    for (UINT r = 0; r < rects; ++r) {
-        // Rotated so the right angle is the middle vertex (a rotation keeps the winding); v3 is opposite it.
-        const std::uint8_t* const given[3] = {src + (3 * r + 0) * stride, src + (3 * r + 1) * stride,
-                                              src + (3 * r + 2) * stride};
-        const int k = rect_right_angle(layout, given);
-        if (self->diag && r < 4) {  // DEBUG, uncommitted: what a captured RECTLIST is made of
-            std::string text;
-            for (const auto& e : layout) text += std::string(" ") + (e.SemanticName ? e.SemanticName : "?") +
-                                                 std::to_string(e.SemanticIndex) + "@" + std::to_string(e.AlignedByteOffset) +
-                                                 "/f" + std::to_string(int(e.Format));
-            bootytrap::diag::log("L%u RECT %u of %u: layout%s; corner %d", self->id, r, rects, text.c_str(), k);
-            for (int i = 0; i < 3; ++i) {
-                float f[6] = {};
-                std::memcpy(f, given[i], std::min<std::size_t>(sizeof(f), stride));
-                bootytrap::diag::log("L%u   v%d: %g %g %g %g %g %g", self->id, i, f[0], f[1], f[2], f[3], f[4], f[5]);
-            }
-        }
-        const std::uint8_t* v0 = given[(k + 2) % 3];
-        const std::uint8_t* v1 = given[k];
-        const std::uint8_t* v2 = given[(k + 1) % 3];
-        std::uint8_t* o = cpu + std::uint64_t(r) * 6 * stride;
-        std::memcpy(o, v0, stride);
-        std::memcpy(o + stride, v1, stride);
-        std::memcpy(o + 2 * stride, v2, stride);
-        std::memcpy(o + 3 * stride, v0, stride);
-        std::memcpy(o + 4 * stride, v2, stride);
-        std::uint8_t* v3 = o + 5 * stride;
-        std::memcpy(v3, v0, stride);
-        for (const auto& e : layout) {
-            if (e.AlignedByteOffset >= stride) continue;
-            const UINT at = e.AlignedByteOffset;
-            rect_corner(e, v0 + at, v1 + at, v2 + at, v3 + at);
-        }
-    }
-    const D3D12_VERTEX_BUFFER_VIEW copy{gpu, rects * 6 * stride, stride};
-    l->IASetVertexBuffers(0, 1, &copy);
-    l->DrawInstanced(rects * 6, instances, 0, first_instance);
-    l->IASetVertexBuffers(0, 1, &vb);
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true))
-        BT_DEBUG("console list", "RECTLIST draws are drawn as two triangles per rectangle\n");
-    return true;
 }
 
 // A captured list's render and depth targets as it leaves them: each copied into a readback buffer by the list itself
@@ -2688,8 +2552,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     switch (slot) {
     case 12:
         table_reach(self, self->graphics_bound);
-        if (!(self->rect && draw_rects(self, l, UINT(a1), UINT(a2), UINT(a3), UINT(a4))))
-            l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4));
+        l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4));
         if (self->diag) diag_snapshot_draw(self, l);
         break;
     case 13:
@@ -2805,12 +2668,12 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->SetComputeRootUnorderedAccessView(UINT(a1), a2);
         break;
     case 20: {
+        // RECTLIST (0x11) goes through as is: the replay draws it as a triangle list through a geometry shader that
+        // completes each rectangle (bootytrap::kRectListTopology)
         auto topology = static_cast<D3D12_PRIMITIVE_TOPOLOGY>(a1);
-        if (a1 > D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ && a1 < D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) {
-            static std::atomic<bool> logged{false};
-            if (!logged.exchange(true))
-                BT_INFO("console list", "topology %llu is console-only, drawn as a triangle list\n",
-                             static_cast<unsigned long long>(a1));
+        if (a1 > D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ && a1 < D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
+            a1 != 0x11) {
+            note_unforwarded(slot, "a console-only topology, drawn as a triangle list", a1);
             topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         }
         self->rect = a1 == 0x11;
@@ -2986,21 +2849,30 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         break;
     }
     case 101: return 0;  // DriverHintX(feature, value)
-    case 75: note_unforwarded(slot, "pixel shader depth order not emulated", a1, a2); break;
-    case 126: note_unforwarded(slot, "variable rate shading not emulated", a1, a2); break;
-    case 131:
-    case 132: note_unforwarded(slot, "the pipe syncs are not emulated (lists keep the title's barriers)", a1, a2); break;
-    case 142: {  // OMSetSampleMaskX(16-bit mask per pixel of a 2x2 quad): overrides the pipeline's until the next one
-        note_unforwarded(slot, "no per-quad sample mask yet", a1);
-        static std::mutex mutex;
-        static std::vector<std::uint64_t> seen;
-        std::lock_guard lock(mutex);
-        if (seen.size() < 16 && std::find(seen.begin(), seen.end(), a1) == seen.end()) {
-            seen.push_back(a1);
-            BT_INFO("console list", "OMSetSampleMaskX value 0x%016llx\n", (unsigned long long)a1);
-        }
+    // A Z-order hint (early, re or late Z): the driver picks the order, the image is the same
+    case 75:
+        // SetPixelShaderDepthForceZOrderX(ForceOrder): FALSE is the default ordering Vulkan has. TRUE lets the pixel
+        // shader's own directive pick late Z, early Z then late Z, re-Z or early Z then re-Z: when the depth test
+        // runs, which changes the image only for shaders with side effects
+        if (a1 & 0xffffffffu) note_unforwarded(slot, "ForceOrder TRUE: the shader's Z-order directive is not applied", a1);
+        break;
+    case 126: {
+        // RSSetShadingRate(base rate, combiners[2]): full rate is exact while the base is 1x1 and both combiners pass
+        // it through (no shader exports a rate, no shading-rate image is set)
+        std::uint32_t combiners[2] = {};
+        if (a2) std::memcpy(combiners, reinterpret_cast<const void*>(a2), sizeof(combiners));
+        if ((a1 & 0xffffffffu) != 0 || combiners[0] != 0 || combiners[1] != 0)
+            note_unforwarded(slot, "a coarse shading rate (base, combiners): drawn at full rate", a1, combiners[0],
+                             combiners[1]);
         break;
     }
+    // SyncTopOfPipeX / SyncBottomOfPipeX(sync flags, control flags, VA, size): partial flushes and cache writebacks or
+    // invalidations, the console's own barriers between passes. A full barrier orders at least as much.
+    case 131:
+    case 132: full_barrier(l); break;
+    case 142:  // OMSetSampleMaskX(16-bit mask per pixel of a 2x2 quad): overrides the pipeline's until the next one
+        if (!d3d12::set_quad_sample_mask(l, a1)) note_unforwarded(slot, "a list of another module", a1);
+        break;
     case 47:
         if (const auto* v = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1))
             d3d12::sync_title_mirror(v->BufferLocation, v->SizeInBytes);
@@ -3124,11 +2996,15 @@ std::uint64_t WINAPI probe_slot(Probe* self, std::uint64_t a1, std::uint64_t a2,
 }
 
 // Slots with float arguments, which the integer thunks cannot read: the floats arrive in XMM registers
-// OMSetDepthBounds(min, max): slot 70 (the console's, RVA 0x33396) and GCL1's 109. Recorded only: this layer has no
-// depth-bounds test (pipelines that enable it are refused), so the PC list leaves the method unimplemented
+// OMSetDepthBounds(min, max): slot 70 (the console's OMSetDepthBoundsX) and GCL1's 109. The bounds apply to the
+// draws of pipelines whose DB_DEPTH_CONTROL enables the test (SavedPipeline::depth_bounds)
 template <unsigned Slot>
 void WINAPI probe_depth_bounds(Probe* self, float min, float max) {
     record(Slot, self, {std::bit_cast<std::uint32_t>(min), std::bit_cast<std::uint32_t>(max)}, _ReturnAddress());
+    if (!self->open || !self->real) return;
+    if (!d3d12::set_depth_bounds(self->real, min, max))
+        note_unforwarded(Slot, "a list of another module (bounds as float bits)", std::bit_cast<std::uint32_t>(min),
+                         std::bit_cast<std::uint32_t>(max));
 }
 
 // ClearDepthStencilView(view, flags, depth, stencil, rect count, rects): the depth in XMM3
@@ -4069,6 +3945,150 @@ std::uint64_t forward_device(DeviceProxy* self, std::uint64_t a1, std::uint64_t 
     return reinterpret_cast<Fn>(self->real_vtable[Slot])(self->real, a1, a2, a3, a4, a5);
 }
 
+// The console device's methods by slot (its function tables in order, after IUnknown and ID3D12Object) and the PC
+// device's slot of the method with that name, -1 where the PC has none (the console's own methods)
+struct XboxDeviceMethod {
+    const char* name;
+    int pc;
+};
+constexpr XboxDeviceMethod kXboxDeviceMethods[] = {
+    {"QueryInterface", 0},
+    {"AddRef", 1},
+    {"Release", 2},
+    {"GetPrivateData", 3},
+    {"SetPrivateData", 4},
+    {"SetPrivateDataInterface", 5},
+    {"SetName", 6},
+    {"GetNodeCount", 7},
+    {"CreateCommandQueue", 8},
+    {"CreateCommandAllocator", 9},
+    {"CreateGraphicsPipelineState", 10},
+    {"CreateComputePipelineState", 11},
+    {"CreateCommandList", 12},
+    {"CheckFeatureSupport", 13},
+    {"CreateDescriptorHeap", 14},
+    {"GetDescriptorHandleIncrementSize", 15},
+    {"CreateRootSignature", 16},
+    {"CreateConstantBufferView", 17},
+    {"CreateShaderResourceView", 18},
+    {"CreateUnorderedAccessView", 19},
+    {"CreateRenderTargetView", 20},
+    {"CreateDepthStencilView", 21},
+    {"CreateSampler", 22},
+    {"CopyDescriptors", 23},
+    {"CopyDescriptorsSimple", 24},
+    {"GetResourceAllocationInfo", 25},
+    {"GetCustomHeapProperties", 26},
+    {"CreateCommittedResource", 27},
+    {"CreateHeap", 28},
+    {"CreatePlacedResource", 29},
+    {"CreateReservedResource", 30},
+    {"CreateSharedHandle", 31},
+    {"OpenSharedHandle", 32},
+    {"OpenSharedHandleByName", 33},
+    {"MakeResident", 34},
+    {"Evict", 35},
+    {"CreateFence", 36},
+    {"GetDeviceRemovedReason", 37},
+    {"GetCopyableFootprints", 38},
+    {"CreateQueryHeap", 39},
+    {"SetStablePowerState", 40},
+    {"CreateCommandSignature", 41},
+    {"GetResourceTiling", 42},
+    {"GetAdapterLuid", 43},
+    {"CreatePlacedResourceX", -1},
+    {"CreateComponentPlacedResourceX", -1},
+    {"CreatePlacedShaderResourceViewX", -1},
+    {"CreatePlacedUnorderedAccessViewX", -1},
+    {"CreateCommandQueueX", -1},
+    {"SetDriverHintX", -1},
+    {"SetHangCallbacksX", -1},
+    {"ReportGpuHangX", -1},
+    {"SetDebugFlagsX", -1},
+    {"GetDebugFlagsX", -1},
+    {"SetDebugCallbackX", -1},
+    {"CreateDerivedGraphicsPipelineStateX", -1},
+    {"SerializeGraphicsPipelineStateX", -1},
+    {"DeserializeGraphicsPipelineStateX", -1},
+    {"EnableManualGraphicsTLBInvalidationX", -1},
+    {"GetDefaultMSAAParametersX", -1},
+    {"CreateGraphicsPipelineStateX", -1},
+    {"CreateSamplerX", -1},
+    {"CreateComputePipelineStateX", -1},
+    {"CreateDerivedComputePipelineStateX", -1},
+    {"RegisterCustomFenceLocationX", -1},
+    {"UnregisterCustomFenceLocationX", -1},
+    {"SerializeComputePipelineStateX", -1},
+    {"DeserializeComputePipelineStateX", -1},
+    {"GetGpuHardwareConfigurationX", -1},
+    {"SetDebugErrorFilterX", -1},
+    {"CreatePlacedRawShaderResourceViewX", -1},
+    {"CreatePlacedRawUnorderedAccessViewX", -1},
+    {"SetGpuMemoryPriorityX", -1},
+    {"CreateCommandListX", -1},
+    {"RegisterPagePoolX", -1},
+    {"UnregisterPagePoolX", -1},
+    {"CreateCommittedResourceX", -1},
+    {"CreateComponentPlacedResourceX1", -1},
+    {"SetFrameIntervalX", -1},
+    {"ScheduleFrameEventX", -1},
+    {"WaitFrameEventX", -1},
+    {"GetFrameStatisticsX", -1},
+    {"CreateCounterSetX", -1},
+    {"CreatePipelineLibrary", 44},
+    {"SetEventOnMultipleFenceCompletion", 45},
+    {"SetResidencyPriority", 46},
+    {"CreatePipelineState", 47},
+    {"OpenExistingHeapFromAddress", 48},
+    {"OpenExistingHeapFromFileMapping", 49},
+    {"EnqueueMakeResident", 50},
+    {"CreateCommandList1", 51},
+    {"CreateProtectedResourceSession", 52},
+    {"CreateCommittedResource1", 53},
+    {"CreateHeap1", 54},
+    {"CreateReservedResource1", 55},
+    {"GetResourceAllocationInfo1", 56},
+    {"CreateLifetimeTracker", 57},
+    {"RemoveDevice", 58},
+    {"EnumerateMetaCommands", 59},
+    {"EnumerateMetaCommandParameters", 60},
+    {"CreateMetaCommand", 61},
+    {"CreateStateObject", 62},
+    {"GetRaytracingAccelerationStructurePrebuildInfo", 63},
+    {"CheckDriverMatchingIdentifier", 64},
+    {"StoreDXRStateObjectDescX_DeprecatedUnused", -1},
+    {"SetBackgroundProcessingMode", 65},
+    {"GetResourceAllocationInfo2", 68},
+    {"CreateCommittedResource2", 69},
+    {"CreatePlacedResource1", 70},
+    {"CreateSamplerFeedbackUnorderedAccessViewX", -1},
+    {"GetCopyableFootprints1", 72},
+    {"CreateMinMipShaderResourceViewX", -1},
+    {"GetRaytracingAccelerationStructurePrebuildInfoX", -1},
+    {"GetShaderResourceViewPRTLODIndexX", -1},
+    {"SetShaderResourceViewPRTLODIndexX", -1},
+    {"AddBlobToGpuHangDumpX", -1},
+    {"RegisterPagePool2X", -1},
+    {"SetShaderRecompileCallbackX", -1},
+    {"SetCompileTimeShaderPdbPathX", -1},
+    {"XboxReserved1", -1},
+};
+
+int xbox_device_pc_slot(unsigned slot) {
+    return slot < std::size(kXboxDeviceMethods) ? kXboxDeviceMethods[slot].pc : -1;
+}
+
+// A device slot this layer does not forward: never silent. The first call of each, with its arguments, goes to the
+// log and errors.log (its own kind there), every call to the error counts.
+void note_device_unforwarded(unsigned slot, const char* why, std::uint64_t a1, std::uint64_t a2) {
+    const char* name = slot < std::size(kXboxDeviceMethods) ? kXboxDeviceMethods[slot].name : "unknown";
+    char key[112], line[320];
+    std::snprintf(key, sizeof(key), "device slot %u (%s) not forwarded", slot, name);
+    std::snprintf(line, sizeof(line), "[rt] d3d12_xs: %s: %s; first args 0x%llx 0x%llx", key, why,
+                  (unsigned long long)a1, (unsigned long long)a2);
+    if (bootytrap::errors::note("d3d12_xs", key, line)) BT_INFO("d3d12_xs", "%s\n", line + 15);
+}
+
 // A device slot past the PC device's vtable (the real device predates the interface): E_NOTIMPL, logged once per
 // slot. The generic thunk and the slots the proxy handles itself (31/34/35/45/46/50, 75) log the same line.
 HRESULT refuse_beyond_device(unsigned slot, unsigned slot_count) {
@@ -4201,22 +4221,6 @@ HRESULT proxy_create_command_list_x(DeviceProxy* self, std::uint64_t desc_word, 
     if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(allocator_word);
     auto* initial_state = reinterpret_cast<ID3D12PipelineState*>(initial_state_word);
     return self->real->CreateCommandList(0, type, allocator, initial_state, *riid, out);
-}
-
-// Device slot 75: ID3D12Device9::CreateCommandQueue1(desc, creator_id, riid, out), called by slot index.
-HRESULT proxy_create_command_queue1(DeviceProxy* self, std::uint64_t desc, std::uint64_t creator_id,
-                                    const IID* riid, void** out) {
-    note_slot(75);
-    if (out) *out = nullptr;  // as slot 8
-    if (self->slot_count <= 75) return refuse_beyond_device(75, self->slot_count);  // predates ID3D12Device9
-    if (!riid) return E_POINTER;
-    using Fn = HRESULT(WINAPI*)(ID3D12Device*, std::uint64_t, std::uint64_t, const IID*, void**);
-    const auto create = reinterpret_cast<Fn>(self->real_vtable[75]);
-    if (!out) return create(self->real, desc, creator_id, riid, nullptr);
-    void* created = nullptr;
-    const HRESULT hr = create(self->real, desc, creator_id, &__uuidof(ID3D12CommandQueue), &created);
-    if (FAILED(hr)) return hr;
-    return wrap_child<ChildKind::queue>(static_cast<IUnknown*>(created), self, riid, out);
 }
 
 // Device slot 36: CreateFence(initial_value, flags, riid, out).
@@ -4767,6 +4771,7 @@ struct SavedPipeline {
     D3D12_SHADER_BYTECODE ms{};  // a mesh pipeline's mesh shader (desc.VS is then empty)
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::vector<std::string> names;
+    bool depth_bounds = false;  // DB_DEPTH_CONTROL.DEPTH_BOUNDS_ENABLE: the draws test OMSetDepthBoundsX's bounds
 
     void fix() {  // the pointers into this object's own storage
         for (std::size_t i = 0; i < elements.size(); ++i) elements[i].SemanticName = names[i].c_str();
@@ -4778,9 +4783,10 @@ std::unordered_map<void*, std::shared_ptr<SavedPipeline>> g_saved_pipelines;
 
 void save_pipeline(void* pipeline, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& elements, const std::vector<std::string>& names,
-                   std::string origin, D3D12_SHADER_BYTECODE ms = {}) {
+                   std::string origin, D3D12_SHADER_BYTECODE ms = {}, bool depth_bounds = false) {
     auto saved = std::make_shared<SavedPipeline>();
     saved->origin = std::move(origin);
+    saved->depth_bounds = depth_bounds;
     saved->desc = desc;
     saved->ms = ms;
     saved->elements = elements;
@@ -4830,18 +4836,21 @@ HRESULT create_pipeline(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STAT
 std::string pipeline_origin(void* pipeline) {
     std::lock_guard lock(g_saved_pipelines_mutex);
     const auto it = g_saved_pipelines.find(pipeline);
-    if (it == g_saved_pipelines.end()) return "not slot 57/55 (slot 86 stream or built-in)";
+    if (it == g_saved_pipelines.end()) return "not slot 57/55: " + d3d12::pipeline_stage_names(pipeline);
     // DEBUG: the rest of the state, for the mask quad that draws a hollow frame (sp26-sp28)
     const auto& d = it->second->desc;
     const auto& r = d.RasterizerState;
     char text[400];
     std::snprintf(text, sizeof(text), " | raster fill %d cull %d ccw %d clip %d msaa %d aa %d forced %u conservative %d; "
-                  "samples %u mask 0x%x; rt0 format %d of %u; ds depth %d stencil %d; elements",
+                  "samples %u mask 0x%x; rt0 format %d of %u; ds depth %d write %d func %d stencil %d; elements",
                   int(r.FillMode), int(r.CullMode), r.FrontCounterClockwise, r.DepthClipEnable, r.MultisampleEnable,
                   r.AntialiasedLineEnable, r.ForcedSampleCount, int(r.ConservativeRaster), d.SampleDesc.Count,
                   d.SampleMask, int(d.RTVFormats[0]), d.NumRenderTargets, d.DepthStencilState.DepthEnable,
+                  d.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL, int(d.DepthStencilState.DepthFunc),
                   d.DepthStencilState.StencilEnable);
-    std::string out = it->second->origin + text;
+    std::string out = it->second->origin;
+    if (out.rfind("slot 86", 0) == 0) out += " " + d3d12::pipeline_stage_names(pipeline);
+    out += text;
     for (const auto& e : it->second->elements) {
         std::snprintf(text, sizeof(text), " %s%u fmt %d slot %u @%u", e.SemanticName, e.SemanticIndex, int(e.Format),
                       e.InputSlot, e.AlignedByteOffset);
@@ -5038,6 +5047,7 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
     ds.DepthWriteMask = (depth >> 2 & 1) ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
     ds.DepthFunc = D3D12_COMPARISON_FUNC((depth >> 4 & 7) + 1);
     ds.StencilEnable = (depth & 1) != 0;
+    const bool depth_bounds = (depth >> 3 & 1) != 0;  // DEPTH_BOUNDS_ENABLE
     ds.StencilReadMask = UINT8(masks >> 8);
     ds.StencilWriteMask = UINT8(masks >> 16);
     ds.FrontFace = {stencil_op(stencil & 0xf), stencil_op(stencil >> 8 & 0xf), stencil_op(stencil >> 4 & 0xf),
@@ -5052,15 +5062,17 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
     pc.SampleDesc = {1, 0};
 
     rt::d3d12::t_formats_from_targets = true;
+    rt::d3d12::t_depth_bounds = depth_bounds;
     const std::int64_t t1 = qpc_ns();
     const HRESULT hr = create_pipeline(self->real, pc, ms_code, *riid, out);
     const std::int64_t t2 = qpc_ns();
     g_slot57.create_ns += std::uint64_t(t2 - t1);
     rt::d3d12::t_formats_from_targets = false;
+    rt::d3d12::t_depth_bounds = false;
     if (SUCCEEDED(hr) && *out)
         save_pipeline(*out, pc, elements, names,
                       (ms ? "slot57 ms=" + ms_name : "slot57 vs=" + vs_name) + " ps=" + (ps ? ps_name : std::string("-")),
-                      ms_code);
+                      ms_code, depth_bounds);
     g_slot57.save_ns += std::uint64_t(qpc_ns() - t2);
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
@@ -5147,13 +5159,15 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
         }
     }
     rt::d3d12::t_formats_from_targets = true;
+    rt::d3d12::t_depth_bounds = derived.depth_bounds;  // records replace a desc without bounds: the base's stays
     const HRESULT hr = create_pipeline(self->real, derived.desc, derived.ms, *riid, out);
     rt::d3d12::t_formats_from_targets = false;
+    rt::d3d12::t_depth_bounds = false;
     if (SUCCEEDED(hr) && *out) {
         char from[64];
         std::snprintf(from, sizeof(from), "slot55 from %p (%u records", base, count);
         save_pipeline(*out, derived.desc, derived.elements, derived.names, from + kinds + "): " + saved->origin,
-                      derived.ms);
+                      derived.ms, derived.depth_bounds);
     }
     static std::atomic<int> failures{0};
     if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 32)
@@ -6235,13 +6249,26 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
     g_title_textures.push_back(t);
 }
 
+// The largest live title textures, BOOTYTRAP_CAPTURE_TEXTURES of them (1 or "on": 256). All of them, 13,755 in sp274,
+// stalled the frame that queued their readbacks, and the capture was never written.
 void list_probe::diag_queue_title_textures() {
     std::vector<ID3D12Resource*> textures;
     {
         std::lock_guard lock(g_title_textures_mutex);
         for (const TitleTexture& t : g_title_textures) textures.push_back(t.resource);
     }
-    bootytrap::diag::log("title textures: %zu", textures.size());
+    const std::size_t live = textures.size();
+    std::size_t limit = 256;
+    if (const char* v = std::getenv("BOOTYTRAP_CAPTURE_TEXTURES"); v && std::strtoull(v, nullptr, 10) > 1)
+        limit = std::size_t(std::strtoull(v, nullptr, 10));
+    const auto texels = [](ID3D12Resource* r) {
+        const D3D12_RESOURCE_DESC d = r->GetDesc();
+        return d.Width * d.Height * d.DepthOrArraySize;
+    };
+    std::stable_sort(textures.begin(), textures.end(),
+                     [&](ID3D12Resource* a, ID3D12Resource* b) { return texels(a) > texels(b); });
+    if (textures.size() > limit) textures.resize(limit);
+    bootytrap::diag::log("title textures: %zu of %zu live, the largest", textures.size(), live);
     for (ID3D12Resource* r : textures) {
         bootytrap::diag::log("  title texture %s", diag_resource(r).c_str());
         diag_queue_dump(r, "title");
@@ -7070,11 +7097,19 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
                          static_cast<unsigned long long>(info->SizeInBytes),
                          static_cast<unsigned long long>(info->Alignment));
         return reinterpret_cast<std::uint64_t>(ret);
-    } else if constexpr (Slot == 31 ||Slot == 34 || Slot == 35 || Slot == 45 || Slot == 46 || Slot == 50) {
+    } else if constexpr (Slot == 31 || Slot == 34 || Slot == 35) {
         return hr_to_u64(proxy_unwrapping_call<Slot>(self, a1, a2, a3, a4, a5));
-    } else if constexpr (Slot == 75) {
-        return hr_to_u64(proxy_create_command_queue1(self, a1, a2, reinterpret_cast<const IID*>(a3),
-                                                     reinterpret_cast<void**>(a4)));
+    } else if constexpr (Slot == 84 || Slot == 85 || Slot == 89) {
+        // SetEventOnMultipleFenceCompletion, SetResidencyPriority, EnqueueMakeResident: the PC's slots 45, 46 and 50
+        // (the console's Device1+ methods come after its own 44-82)
+        return hr_to_u64(proxy_unwrapping_call<Slot == 84 ? 45u : Slot == 85 ? 46u : 50u>(self, a1, a2, a3, a4, a5));
+    } else if constexpr (Slot == 81) {
+        // GetFrameStatisticsX(token, types, count, statistics): no frame statistics here, which the GDK answers with
+        // S_FALSE ("not one of the requested statistics is available yet") and no entries
+        note_slot(Slot);
+        note_device_unforwarded(Slot, "no frame statistics: S_FALSE, none available", a1, a2);
+        if (auto* count = reinterpret_cast<UINT*>(a3)) *count = 0;
+        return hr_to_u64(S_FALSE);
     } else if constexpr (Slot == 14) {
         return hr_to_u64(proxy_create_descriptor_heap(
             self, reinterpret_cast<const D3D12_DESCRIPTOR_HEAP_DESC*>(a1),
@@ -7252,7 +7287,15 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             return hr_to_u64(proxy_create_command_list_x(self, a1, a2, a3, reinterpret_cast<const IID*>(a4),
                                                          reinterpret_cast<void**>(a5)));
         }
-        if (Slot >= self->slot_count) return hr_to_u64(refuse_beyond_device(Slot, self->slot_count));
+        // The PC method of the same name: the console's own methods (44-82) have none, and its Device1+ methods sit 39
+        // slots later than on the PC. Forwarding by index called unrelated PC methods (slot 81, GetFrameStatisticsX,
+        // went to OpenExistingHeapFromAddress1).
+        const int pc = xbox_device_pc_slot(Slot);
+        if (pc < 0) {
+            note_device_unforwarded(Slot, "no PC method of this name", a1, a2);
+            return hr_to_u64(E_NOTIMPL);
+        }
+        if (unsigned(pc) >= self->slot_count) return hr_to_u64(refuse_beyond_device(Slot, self->slot_count));
 
         // The PC vtable entry, called with the PC device as `this`. Integer/pointer arguments, the hidden
         // struct-return pointer and any stack arguments keep their positions; XMM registers are untouched.
@@ -7260,7 +7303,7 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
                                                  std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
                                                  std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
                                                  std::uint64_t, std::uint64_t, std::uint64_t);
-        auto fn = reinterpret_cast<ForwardFn>(self->real_vtable[Slot]);
+        auto fn = reinterpret_cast<ForwardFn>(self->real_vtable[pc]);
         return fn(self->real, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
     }
 }
