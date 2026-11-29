@@ -14,6 +14,8 @@ type R<T = ()> = Result<T, ()>;
 pub(super) const POPS_EXITING_WAVE_ID: u8 = 239;
 pub(super) const MSG_ORDERED_PS_DONE: u16 = 7;
 const MRTZ: u8 = 8;
+/// The specialization constant that turns the per-quad sample mask on (the runtime's kQuadMaskSpecId)
+pub const QUAD_MASK_SPEC_ID: u32 = 30;
 const NULL_TARGET: u8 = 9;
 
 pub struct Frag {
@@ -652,6 +654,7 @@ impl Lower<'_> {
         if f.pops {
             self.m.emit(Op::EndInvocationInterlockEXT, &[]);
         }
+        self.quad_sample_mask();
         let f = self.frag.as_ref().expect("a pixel shader");
         if !f.exports {
             return;
@@ -686,6 +689,65 @@ impl Lower<'_> {
         self.m.emit(Op::Label, &[dead]);
         self.m.emit(Op::TerminateInvocation, &[]);
         self.m.emit(Op::Label, &[live]);
+    }
+
+    /// The console's per-quad sample mask (OMSetSampleMaskX): 16 bits for each pixel of a 2x2 quad, X0Y0 lowest, in
+    /// push slots 30-31. This pixel's 16 bits become its output sample mask, which Vulkan ANDs with coverage; without
+    /// it, interleaved passes drew every pixel (sp270). Only where the pipeline sets specialization constant
+    /// QUAD_MASK_SPEC_ID: otherwise the driver drops it, and the shader writes no sample mask (early Z stays possible).
+    fn quad_sample_mask(&mut self) {
+        let on = self.m.spec_constant_false(QUAD_MASK_SPEC_ID);
+        let merge = self.begin_if(on);
+        self.quad_sample_mask_store();
+        self.end_if(merge);
+    }
+
+    fn quad_sample_mask_store(&mut self) {
+        let pc_uint = self.m.pointer(StorageClass::PushConstant, self.t.uint);
+        let zero = self.u(0);
+        let mut w = [0; 2];
+        for (k, slot) in w.iter_mut().enumerate() {
+            let idx = self.u(30 + k as u32);
+            let p = self.m.value(Op::AccessChain, pc_uint, &[self.push, zero, idx]);
+            *slot = self.m.value(Op::Load, self.t.uint, &[p]);
+        }
+        let fc = match self.frag().frag_coord {
+            Some(v) => v,
+            None => {
+                let v4 = self.m.vector(self.t.float, 4);
+                let v = self.builtin_input(v4, BuiltIn::FragCoord, "frag_coord");
+                self.frag().frag_coord = Some(v);
+                v
+            }
+        };
+        let v4 = self.m.vector(self.t.float, 4);
+        let xy = self.m.value(Op::Load, v4, &[fc]);
+        let one = self.u(1);
+        let mut bit = [0; 2];
+        for (c, b) in bit.iter_mut().enumerate() {
+            let f = self.m.value(Op::CompositeExtract, self.t.float, &[xy, c as u32]);
+            let u = self.op(Op::ConvertFToU, self.t.uint, &[f]);
+            *b = self.uop(Op::BitwiseAnd, &[u, one]);
+        }
+        // X0Y1 and X1Y1 are in the high word; X1 pixels in the upper 16 bits of their word
+        let upper_row = self.bop(Op::INotEqual, &[bit[1], zero]);
+        let word = self.op(Op::Select, self.t.uint, &[upper_row, w[1], w[0]]);
+        let k16 = self.u(16);
+        let shift = self.uop(Op::IMul, &[bit[0], k16]);
+        let shifted = self.uop(Op::ShiftRightLogical, &[word, shift]);
+        let kffff = self.u(0xFFFF);
+        let mask = self.uop(Op::BitwiseAnd, &[shifted, kffff]);
+        let int = self.m.int(32, true);
+        let mask = self.op(Op::Bitcast, int, &[mask]);
+        let arr = self.m.array(int, one);
+        let ptr = self.m.pointer(StorageClass::Output, arr);
+        let out = self.m.global_variable(ptr, StorageClass::Output);
+        self.m.decorate(out, Decoration::BuiltIn, &[BuiltIn::SampleMask.word()]);
+        self.m.name(out, "out_sample_mask");
+        self.interface.push(out);
+        let pi = self.m.pointer(StorageClass::Output, int);
+        let p = self.m.value(Op::AccessChain, pi, &[out, zero]);
+        self.m.emit(Op::Store, &[p, mask]);
     }
 
     /// Every FSSM table position is a declared input, Flat unless read through v_interp_p1/p2

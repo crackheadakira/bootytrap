@@ -42,7 +42,7 @@ pub struct Lower<'a> {
     pub cs: Option<&'a Cs>,
     pub wave64: bool,
     pub t: Types,
-    push: Id,
+    pub(super) push: Id,
     wg_id: Id,
     local_id: Id,
     lane_id: Id,
