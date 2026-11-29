@@ -2542,11 +2542,57 @@ ID3D12GraphicsCommandList6* list6(Probe* self) {
     return self->real6;
 }
 
-// A slot this layer knows and does not forward, once per slot
-void note_unforwarded(unsigned slot, const char* what) {
-    static std::atomic<bool> told[kSlots];
-    if (slot < kSlots && !told[slot].exchange(true))
-        BT_INFO("console list", "slot %u (%s) is not forwarded\n", slot, what);
+// The console command list's methods by slot, from slot 9: its function tables in order (CommandList, then the 1-6
+// extensions, DispatchMesh at 129)
+constexpr const char* kListSlotNames[] = {
+    "Close", "Reset", "ClearState", "DrawInstanced", "DrawIndexedInstanced", "Dispatch", "CopyBufferRegion",
+    "CopyTextureRegion", "CopyResource", "CopyTiles", "ResolveSubresource", "IASetPrimitiveTopology",
+    "RSSetViewports", "RSSetScissorRects", "OMSetBlendFactor", "OMSetStencilRef", "SetPipelineState",
+    "ResourceBarrier", "ExecuteBundle", "BeginQuery", "EndQuery", "ResolveQueryData", "SetPredication",
+    "SetDescriptorHeaps", "SetComputeRootSignature", "SetGraphicsRootSignature", "SetComputeRootDescriptorTable",
+    "SetGraphicsRootDescriptorTable", "SetComputeRoot32BitConstant", "SetGraphicsRoot32BitConstant",
+    "SetComputeRoot32BitConstants", "SetGraphicsRoot32BitConstants", "SetComputeRootConstantBufferView",
+    "SetGraphicsRootConstantBufferView", "SetComputeRootShaderResourceView", "SetGraphicsRootShaderResourceView",
+    "SetComputeRootUnorderedAccessView", "SetGraphicsRootUnorderedAccessView", "IASetIndexBuffer",
+    "IASetVertexBuffers", "SOSetTargets", "OMSetRenderTargets", "ClearDepthStencilView", "ClearRenderTargetView",
+    "ClearUnorderedAccessViewUint", "ClearUnorderedAccessViewFloat", "DiscardResource", "SetMarker", "BeginEvent",
+    "EndEvent", "InsertGpuMarker", "InsertTimingMarker", "ExecuteIndirect", "CopyMemoryToMemoryX",
+    "FillMemoryWith32BitValueX", "FillMemoryWith64BitValueX", "FillMemoryWith128BitValueX",
+    "SetOcclusionQueryControlX", "SetPerfectOcclusionQueriesX", "SetHiStencilControlX", "FlushPipelineX",
+    "OMSetDepthBoundsX", "Write32BitValueBottomOfPipeX", "Write64BitValueBottomOfPipeX", "Wait32BitValueX",
+    "Wait64BitValueX", "SetPixelShaderDepthForceZOrderX", "ExecuteIndirectBundleX", "SetupOrderedAppendCounterX",
+    "WriteGDSX", "ReadGDSX", "DispatchX", "SetHiStencilStateX", "RSSetMSAAParametersX", "DrawIndexedX", "NopX",
+    "CopyTextureRegionX", "CopyResourceX", "Deprecated_SetPredicationBufferX", "Deprecated_AdvancePredicationX",
+    "ExecuteCommandListsX", "Write32BitValueTopOfPipeX", "Write64BitValueTopOfPipeX",
+    "Write32BitValueBottomOfShaderX", "GetExecutionCommandSizeX", "CloseBundleX", "KickoffX", "RSSetDepthBiasX",
+    "SetGraphicsShaderLimitsX", "SetComputeShaderLimitsX", "SetResourceCompressionStateX", "DispatchMeshX",
+    "DriverHintX", "StartCountersX", "SampleCountersX", "StopCountersX", "SetDeferredPrimitiveBatchBinningX",
+    "DeferredPrimitiveBreakBatchX", "AtomicCopyBufferUINT", "AtomicCopyBufferUINT64", "OMSetDepthBounds",
+    "SetSamplePositions", "ResolveSubresourceRegion", "SetViewInstanceMask", "WriteBufferImmediate",
+    "SetProtectedResourceSession", "BeginRenderPass", "EndRenderPass", "InitializeMetaCommand", "ExecuteMetaCommand",
+    "BuildRaytracingAccelerationStructure", "EmitRaytracingAccelerationStructurePostbuildInfo",
+    "CopyRaytracingAccelerationStructure", "SetPipelineState1", "DispatchRays", "CpuValidateResultX",
+    "BuildRaytracingAccelerationStructureFromCanonicalBVH", "RSSetShadingRate", "RSSetShadingRateImage",
+    "RSSetShadingRateX", "DispatchMesh", "BuildRaytracingAccelerationStructureBatchedX", "SyncTopOfPipeX",
+    "SyncBottomOfPipeX", "BuildRaytracingAccelerationStructureBatched2X", "DispatchRaysX", "PrefetchMemoryX",
+    "PrefetchPipelineStateX", "Write32BitValueBottomOfPipe2X", "Write64BitValueBottomOfPipe2X", "ResetX",
+    "ResourceBarrierX", "SetShaderScratchSpaceX", "OMSetSampleMaskX", "WritePRTLODStatisticsX",
+    "EnableLiveDebuggingX",
+};
+
+const char* list_slot_name(unsigned slot) {
+    return slot >= 9 && slot - 9 < std::size(kListSlotNames) ? kListSlotNames[slot - 9] : "unknown";
+}
+
+// A slot this layer does not forward: never silent. The first call of each slot, with its arguments, goes to the log
+// and errors.log (its own kind there), every call to the error counts.
+void note_unforwarded(unsigned slot, const char* why, std::uint64_t a1 = 0, std::uint64_t a2 = 0, std::uint64_t a3 = 0,
+                      std::uint64_t a4 = 0) {
+    char key[96], line[320];
+    std::snprintf(key, sizeof(key), "list slot %u (%s) not forwarded", slot, list_slot_name(slot));
+    std::snprintf(line, sizeof(line), "[rt] console list: %s: %s; first args 0x%llx 0x%llx 0x%llx 0x%llx", key, why,
+                  (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, (unsigned long long)a4);
+    if (bootytrap::errors::note("console list", key, line)) BT_INFO("console list", "%s\n", line + 19);  // without its "[rt] console list: "
 }
 
 std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
@@ -2940,11 +2986,21 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         break;
     }
     case 101: return 0;  // DriverHintX(feature, value)
-    case 75:             // SetPixelShaderDepthOrderX
-    case 126:            // RSSetShadingRateX
-    case 131:            // the top and bottom of pipe syncs
-    case 132:
-    case 142: break;     // (u64) from the state flush, unidentified
+    case 75: note_unforwarded(slot, "pixel shader depth order not emulated", a1, a2); break;
+    case 126: note_unforwarded(slot, "variable rate shading not emulated", a1, a2); break;
+    case 131:
+    case 132: note_unforwarded(slot, "the pipe syncs are not emulated (lists keep the title's barriers)", a1, a2); break;
+    case 142: {  // OMSetSampleMaskX(16-bit mask per pixel of a 2x2 quad): overrides the pipeline's until the next one
+        note_unforwarded(slot, "no per-quad sample mask yet", a1);
+        static std::mutex mutex;
+        static std::vector<std::uint64_t> seen;
+        std::lock_guard lock(mutex);
+        if (seen.size() < 16 && std::find(seen.begin(), seen.end(), a1) == seen.end()) {
+            seen.push_back(a1);
+            BT_INFO("console list", "OMSetSampleMaskX value 0x%016llx\n", (unsigned long long)a1);
+        }
+        break;
+    }
     case 47:
         if (const auto* v = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1))
             d3d12::sync_title_mirror(v->BufferLocation, v->SizeInBytes);
@@ -3031,7 +3087,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->OMSetRenderTargets(UINT(a1), reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a2), BOOL(a3),
                               reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a4));
         break;
-    default: break;
+    default: note_unforwarded(slot, "no case in the forwarding switch", a1, a2, a3, a4); break;
     }
     return 0;
 }
@@ -4936,8 +4992,13 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
     if (!ms && !input_layout(d, elements, names)) return refuse("input layout");   // a mesh pipeline has none
     pc.InputLayout = {elements.data(), UINT(elements.size())};
 
+    // The fixed-function registers sit 0x54 bytes later in a mesh pipeline's block (0x1d8/0x1e8 bytes, against 0x17c):
+    // its GS/mesh shader registers before them take 21 more dwords (sp270: CB_TARGET_MASK at 0xcc, PA_SC_AA_MASK at
+    // 0x144). Read at the vertex layout, a mesh pipeline's sample mask was 0x80000 and no sample survived.
+    const std::size_t fixed = ms ? 0x54 : 0;
+    const auto state = [&](std::size_t offset) { return reg(d, offset + fixed); };
     // CB_TARGET_MASK: four bits per target; the highest target written sets the count.
-    const std::uint32_t target_mask = reg(d, 0x78);
+    const std::uint32_t target_mask = state(0x78);
     UINT targets = 0;
     for (UINT i = 0; i < 8; ++i)
         if (target_mask >> (4 * i) & 0xf) targets = i + 1;
@@ -4947,7 +5008,7 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
 
     pc.BlendState.IndependentBlendEnable = TRUE;
     for (UINT i = 0; i < 8; ++i) {
-        const std::uint32_t c = reg(d, 0xd0 + 4 * i);  // CB_BLENDi_CONTROL
+        const std::uint32_t c = state(0xd0 + 4 * i);  // CB_BLENDi_CONTROL
         auto& rt = pc.BlendState.RenderTarget[i];
         rt.BlendEnable = (c >> 30 & 1) != 0;
         rt.SrcBlend = blend_factor(c & 0x1f);
@@ -4960,18 +5021,18 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
         rt.LogicOp = D3D12_LOGIC_OP_NOOP;
         rt.RenderTargetWriteMask = UINT8(target_mask >> (4 * i) & 0xf);
     }
-    pc.SampleMask = reg(d, 0xf0);
+    pc.SampleMask = state(0xf0);
 
-    const std::uint32_t mode = reg(d, 0xa0);  // PA_SU_SC_MODE_CNTL
+    const std::uint32_t mode = state(0xa0);  // PA_SU_SC_MODE_CNTL
     pc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pc.RasterizerState.CullMode = (mode & 2) ? D3D12_CULL_MODE_BACK : (mode & 1) ? D3D12_CULL_MODE_FRONT
                                                                                  : D3D12_CULL_MODE_NONE;
     pc.RasterizerState.FrontCounterClockwise = (mode & 4) ? FALSE : TRUE;
     pc.RasterizerState.DepthClipEnable = TRUE;
 
-    const std::uint32_t depth = reg(d, 0xb8);    // DB_DEPTH_CONTROL
-    const std::uint32_t stencil = reg(d, 0xbc);  // DB_STENCIL_CONTROL
-    const std::uint32_t masks = reg(d, 0xc0);    // DB_STENCILREFMASK
+    const std::uint32_t depth = state(0xb8);    // DB_DEPTH_CONTROL
+    const std::uint32_t stencil = state(0xbc);  // DB_STENCIL_CONTROL
+    const std::uint32_t masks = state(0xc0);    // DB_STENCILREFMASK
     auto& ds = pc.DepthStencilState;
     ds.DepthEnable = (depth >> 1 & 1) != 0;
     ds.DepthWriteMask = (depth >> 2 & 1) ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
