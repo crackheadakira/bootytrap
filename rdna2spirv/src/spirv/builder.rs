@@ -12,6 +12,7 @@ type Expression = (u32, Id, [u32; 5]);
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     Void,
+    SpecFalse(u32),
     Bool,
     Int(u32, bool),
     Float(u32),
@@ -274,6 +275,17 @@ impl Module {
         } else {
             self.intern(Key::False, Op::ConstantFalse, &[ty], true)
         }
+    }
+
+    /// A boolean specialization constant, false unless the pipeline specializes `spec_id`
+    pub fn spec_constant_false(&mut self, spec_id: u32) -> Id {
+        if let Some(&id) = self.interned.get(&Key::SpecFalse(spec_id)) {
+            return id;
+        }
+        let ty = self.bool();
+        let id = self.intern(Key::SpecFalse(spec_id), Op::SpecConstantFalse, &[ty], true);
+        self.decorate(id, Decoration::SpecId, &[spec_id]);
+        id
     }
 
     pub fn constant_null(&mut self, ty: Id) -> Id {
