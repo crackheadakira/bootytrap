@@ -1060,6 +1060,67 @@ bootytrap::FramePacer& device_pacer() {
     return pacer;
 }
 
+// GetFrameStatisticsX(token, types, &count, statistics): the device pacer's origin, present and display times of the
+// token, as the console's D3D12XBOX_FRAME_STATISTICS (56 bytes: the type, then a union aligned to 8) with
+// QueryPerformanceCounter times. A requested type with no statistics is left out, as the docs describe for one that
+// is not available yet; RENDER, INPUT, interval and power-scaling entries are never produced here (noted). S_OK with
+// one or more entries, S_FALSE with none.
+HRESULT xs_get_frame_statistics(std::uint64_t token, std::uint32_t types, UINT* count, std::uint8_t* out) {
+    constexpr std::uint32_t kEvent = 0x2, kPresent = 0x1000, kDisplay = 0x10000;
+    constexpr std::size_t kEntry = 56, kUnion = 8;
+    if (!count) return E_INVALIDARG;
+    if (types & ~(kEvent | kPresent | kDisplay)) {
+        const std::string key = "GetFrameStatisticsX types never produced: 0x" +
+                                [&] { char t[16]; std::snprintf(t, sizeof(t), "%x", types & ~(kEvent | kPresent | kDisplay)); return std::string(t); }();
+        const std::string line = "[rt] d3d12_xs: " + key + " (no render, input, interval or power-scaling timing here)";
+        if (bootytrap::errors::note("d3d12_xs", key, line.c_str())) BT_INFO("d3d12_xs", "%s\n", line.c_str() + 15);
+    }
+    std::uint32_t mask = 0;
+    if (types & kEvent) mask |= bootytrap::stat_frame_event;
+    if (types & kPresent) mask |= bootytrap::stat_present;
+    if (types & kDisplay) mask |= bootytrap::stat_display;
+    bootytrap::FrameStatistic found[3];
+    std::uint32_t n = 3;
+    device_pacer().get_frame_statistics(token, mask, &n, found);
+    if (!out) {
+        *count = n;
+        return n ? S_OK : S_FALSE;
+    }
+    LARGE_INTEGER qpc, frequency;
+    QueryPerformanceCounter(&qpc);
+    QueryPerformanceFrequency(&frequency);
+    const std::uint64_t now_us = device_pacer().now_us();
+    const auto to_qpc = [&](std::uint64_t us) {
+        const double back = double(now_us > us ? now_us - us : 0) * double(frequency.QuadPart) / 1e6;
+        return std::uint64_t(double(qpc.QuadPart) - back);
+    };
+    const UINT written = std::min<UINT>(n, *count);
+    for (UINT i = 0; i < written; ++i) {
+        std::uint8_t* e = out + i * kEntry;
+        std::memset(e, 0, kEntry);
+        const std::uint64_t t = to_qpc(found[i].time_us);
+        const auto put64 = [&](std::size_t at, std::uint64_t v) { std::memcpy(e + kUnion + at, &v, 8); };
+        std::uint32_t type;
+        if (found[i].type == bootytrap::stat_frame_event) {  // EventType 0 (the origin), wait call, signal, return
+            type = kEvent;
+            put64(8, t), put64(16, t), put64(24, t);
+        } else if (found[i].type == bootytrap::stat_present) {  // one plane, one view; call, queue, return, GPU
+            type = kPresent;
+            e[kUnion + 1] = 1, e[kUnion + 2] = 1;
+            put64(8, t), put64(16, t), put64(24, t), put64(32, t);
+            const std::uint16_t swap_mask = 1;
+            std::memcpy(e + kUnion + 42, &swap_mask, 2);
+        } else {  // vsync, flip, percent scanned
+            type = kDisplay;
+            put64(8, t), put64(16, t);
+            std::memcpy(e + kUnion + 24, &found[i].percent_scanned, 4);
+        }
+        std::memcpy(e, &type, 4);
+    }
+    *count = written;
+    return written ? S_OK : S_FALSE;
+}
+
 HRESULT xs_set_frame_interval(std::uint64_t output, std::uint32_t period_us, std::uint32_t latency,
                               std::uint32_t flags) {
     const HRESULT hr = HRESULT(device_pacer().set_frame_interval(period_us, latency, flags));
@@ -1177,6 +1238,7 @@ struct Probe {
     ID3D12RootSignature* graphics_root = nullptr;  // the last slot 34
     ID3D12RootSignature* compute_root = nullptr;   // the last slot 33
     bool rect = false;                 // topology 0x11 (RECTLIST) is set
+    bool force_z_order = false;        // SetPixelShaderDepthForceZOrderX(TRUE) is in effect
     void* pipeline = nullptr;          // the last SetPipelineState
     D3D12_VERTEX_BUFFER_VIEW vb0{};    // the vertex buffer in slot 0
     bool diag = false;                 // recorded during a frame the diagnostic run logs (src/diag_log.h)
@@ -2459,6 +2521,23 @@ void note_unforwarded(unsigned slot, const char* why, std::uint64_t a1 = 0, std:
     if (bootytrap::errors::note("console list", key, line)) BT_INFO("console list", "%s\n", line + 19);  // without its "[rt] console list: "
 }
 
+// A pipeline drawn under SetPixelShaderDepthForceZOrderX(TRUE): its pixel shader's own Z-order directive (late Z,
+// early Z then late Z, re-Z, early Z then re-Z) picks when the depth test runs. The image is the same under every
+// order unless the pixel shader has side effects (stores, image writes, atomics): only those pipelines are noted.
+void note_force_z_order(Probe* self) {
+    static std::mutex mutex;
+    static std::unordered_set<void*> seen;
+    {
+        std::lock_guard lock(mutex);
+        if (!seen.insert(self->pipeline).second) return;
+    }
+    if (!d3d12::pipeline_pixel_side_effects(self->pipeline)) return;
+    const std::string origin = pipeline_origin(self->pipeline);
+    const std::string key = "ForceOrder TRUE draws with " + origin.substr(0, origin.find(" | "));
+    const std::string line = "[rt] console list: " + key + " (a pixel shader with side effects; its Z order is not applied)";
+    if (bootytrap::errors::note("console list", key, line.c_str())) BT_INFO("console list", "%s\n", line.c_str() + 19);
+}
+
 std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                       std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7, std::uint64_t a8,
                       std::uint64_t a9) {
@@ -2526,6 +2605,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->upload_used = 0;
         self->graphics_root = self->compute_root = nullptr;
         self->rect = false;
+        self->force_z_order = false;
         self->pipeline = nullptr;
         self->vb0 = {};
         self->diag = bootytrap::diag::frame_active();
@@ -2549,6 +2629,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     ++self->recorded;
     if (slot == 12 || slot == 13 || slot == 14 || slot == 61 || slot == 80 || slot == 100 || slot == 129)
         ++self->recorded_work;
+    if (self->force_z_order && (slot == 12 || slot == 13 || slot == 61 || slot == 100 || slot == 129))
+        note_force_z_order(self);
     switch (slot) {
     case 12:
         table_reach(self, self->graphics_bound);
@@ -2854,7 +2936,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         // SetPixelShaderDepthForceZOrderX(ForceOrder): FALSE is the default ordering Vulkan has. TRUE lets the pixel
         // shader's own directive pick late Z, early Z then late Z, re-Z or early Z then re-Z: when the depth test
         // runs, which changes the image only for shaders with side effects
-        if (a1 & 0xffffffffu) note_unforwarded(slot, "ForceOrder TRUE: the shader's Z-order directive is not applied", a1);
+        self->force_z_order = (a1 & 0xffffffffu) != 0;
         break;
     case 126: {
         // RSSetShadingRate(base rate, combiners[2]): full rate is exact while the base is 1x1 and both combiners pass
@@ -3148,6 +3230,7 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
     if (plane && count) presentation->note_issued_token(plane->Token);
     HRESULT hr = presentation->PresentX(static_cast<UINT>(count), plane,
                                         reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
+    if (SUCCEEDED(hr) && plane && count && plane->Token) device_pacer().note_present(plane->Token);
     {
         const std::int64_t before = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
         bootytrap::stats::present_x.hit();
@@ -7104,12 +7187,9 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         // (the console's Device1+ methods come after its own 44-82)
         return hr_to_u64(proxy_unwrapping_call<Slot == 84 ? 45u : Slot == 85 ? 46u : 50u>(self, a1, a2, a3, a4, a5));
     } else if constexpr (Slot == 81) {
-        // GetFrameStatisticsX(token, types, count, statistics): no frame statistics here, which the GDK answers with
-        // S_FALSE ("not one of the requested statistics is available yet") and no entries
         note_slot(Slot);
-        note_device_unforwarded(Slot, "no frame statistics: S_FALSE, none available", a1, a2);
-        if (auto* count = reinterpret_cast<UINT*>(a3)) *count = 0;
-        return hr_to_u64(S_FALSE);
+        return hr_to_u64(xs_get_frame_statistics(a1, std::uint32_t(a2), reinterpret_cast<UINT*>(a3),
+                                                 reinterpret_cast<std::uint8_t*>(a4)));
     } else if constexpr (Slot == 14) {
         return hr_to_u64(proxy_create_descriptor_heap(
             self, reinterpret_cast<const D3D12_DESCRIPTOR_HEAP_DESC*>(a1),
