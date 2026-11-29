@@ -1797,12 +1797,32 @@ void detach_keyboard_pad() {
     g_keyboard = {};
 }
 
-// Keeps the cursor inside the game window while it has focus, so a click cannot land on another window, and releases
-// it on focus loss. Only with raw input (a clipped plain cursor would stop the stick at the window edge) and only for
+// BOOTYTRAP_CLIP_CURSOR=1: keeps the cursor inside the game window while it has focus, so a click cannot land on
+// another window, and releases it on focus loss. Off by default: a clipped cursor could only leave by switching
+// windows. Only with raw input (a clipped plain cursor would stop the stick at the window edge) and only for
 // a real foreground window of this process: not KeyboardPadMode::Always over a terminal, nor a test's fake focus.
 // Re-applied every 100 ms, because Windows drops the clip on some focus and resize changes.
 bool g_clipped = false;
 uint64_t g_clip_at = 0;
+
+bool clip_wanted() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_CLIP_CURSOR");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
+// The title's window class has no cursor (a console title has no use for one), so the pointer vanished over it. The
+// arrow goes on the class of each foreground window of this process that lacks one.
+void show_cursor_over(HWND w) {
+    static HWND done = nullptr;
+    if (!w || w == done) return;
+    done = w;
+    if (GetClassLongPtrW(w, GCLP_HCURSOR)) return;
+    SetClassLongPtrW(w, GCLP_HCURSOR, reinterpret_cast<LONG_PTR>(LoadCursorW(nullptr, IDC_ARROW)));
+    BT_INFO("gameinput", "the game window's class had no cursor: the arrow is shown over it\n");
+}
 
 void clip_cursor(bool want) {
     if (!want) {
@@ -1901,7 +1921,9 @@ void update_keyboard_pad() {
         g_keyboard.right_x = g_keyboard.right_y = 0;
         g_keyboard.have_cursor = false;
     }
-    clip_cursor(active && g_raw_ready && g_cursor_pos.load() == system_cursor_pos && foreground_is_ours());
+    if (foreground_is_ours()) show_cursor_over(GetForegroundWindow());
+    clip_cursor(clip_wanted() && active && g_raw_ready && g_cursor_pos.load() == system_cursor_pos &&
+                foreground_is_ours());
     for (const auto& b : kKeyBindings) SDL_SetJoystickVirtualButton(g_keyboard.js, b.sdl_button, down[b.sdl_button]);
     const int reach = lx && ly ? kStickDiagonal : kStickFull;
     SDL_SetJoystickVirtualAxis(g_keyboard.js, SDL_GAMEPAD_AXIS_LEFTX, static_cast<Sint16>(lx * reach));
