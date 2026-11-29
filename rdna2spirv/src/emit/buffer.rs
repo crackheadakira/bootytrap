@@ -20,7 +20,7 @@ pub struct Access {
     /// Bytes from one dword to the next: 4, or 4 * index_stride in the scratch swizzle
     pub step: Id,
     pub words: [Id; 4],
-    idx: Id,
+    nr64: Id,
     off64: Id,
     offs64: Id,
     stride64: Id,
@@ -154,7 +154,7 @@ impl Lower<'_> {
             addr,
             step,
             words: d,
-            idx,
+            nr64,
             off64,
             offs64,
             stride64,
@@ -178,8 +178,7 @@ impl Lower<'_> {
         let off_ok = self.bop(Op::ULessThanEqual, &[e0, a.stride64]);
         let ok0 = self.bop(Op::LogicalAnd, &[a.p1, off_ok]);
         let e3 = self.op(Op::IAdd, wide, &[a.offs64, k]);
-        let nr64 = self.op(Op::UConvert, wide, &[a.words[2]]);
-        let raw = self.bop(Op::ULessThanEqual, &[e3, nr64]);
+        let raw = self.bop(Op::ULessThanEqual, &[e3, a.nr64]);
         let swz = self.bop(Op::LogicalAnd, &[a.p3, off_ok]);
         let ok3 = self.m.value(Op::Select, self.t.bool, &[a.sw3, swz, raw]);
         let s1 = self
@@ -188,7 +187,6 @@ impl Lower<'_> {
         let s2 = self
             .m
             .value(Op::Select, self.t.bool, &[a.modes[1], a.p2, s1]);
-        let _ = a.idx;
         self.m
             .value(Op::Select, self.t.bool, &[a.modes[2], ok3, s2])
     }

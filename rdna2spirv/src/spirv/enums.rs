@@ -24,6 +24,7 @@ spirv_enum! {
         SetMeshOutputsEXT = 5295,
         ConstantNull = 46,
         CompositeInsert = 82,
+        CopyObject = 83,
         EmitVertex = 218,
         EndPrimitive = 219,
         BeginInvocationInterlockEXT = 5364,

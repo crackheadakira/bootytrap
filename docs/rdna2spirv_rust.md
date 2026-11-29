@@ -485,3 +485,18 @@ Python; all 276 now translate and pass spirv-val:
 | 26 + 3 | `s_bitreplicate_b64_b32` into EXEC, `s_flbit_i32_b64` of a mask | `4e0bf8158`: constant mask, the wave's real bits |
 | 46 | undecodable words | `078d3b961` (fspx_unpack): 24-byte prologue, gfx1013 decode, code runs to the s_code_end padding |
 | 3 | VOPC with DPP / DPP8 (`v_cmp_*_dpp`), which llvm-mc's gfx10 decoder lacks | shader_disasm decodes it; dpp_insn takes a compare when every lane writes |
+
+### RDNA compute profile
+
+The offline translator accepts `--shader-profile portable|rdna`. The default is
+`portable`. For a controlled comparison, use separate output directories for
+the same input listings. The RDNA profile applies to native-wave compute
+modules. It elects one scalar-join source with a subgroup unsigned maximum and
+omits scalar reload broadcasts only when reaching-value analysis proves that all
+paths carry the same literal or immutable entry value.
+
+`make_game.py --shader-profile rdna` checks that the selected device is RDNA2 on
+RADV with compute subgroup arithmetic and native wave32 and wave64. The
+`auto` setting selects the portable profile until the validation and cold RADV
+timing gates pass. A profile change refreshes translated modules using the
+existing shader listings where the input fingerprints match.

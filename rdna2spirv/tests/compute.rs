@@ -6,6 +6,7 @@ mod common;
 use std::collections::HashMap;
 
 use common::{run, translate, v_sharp, words_at};
+use rdna2spirv::spirv::enums::{Glsl, Op};
 
 const OUT: u64 = 0x1000;
 
@@ -18,6 +19,110 @@ fn lanes(mem: &HashMap<u64, u32>, threads: usize, per_lane: usize) -> Vec<Vec<Op
     (0..threads)
         .map(|i| words_at(mem, OUT + (i * per_lane * 4) as u64, per_lane))
         .collect()
+}
+
+#[test]
+fn cndmask_modifiers_preserve_nan_bits_without_bitcasts() {
+    let m = translate("cndmask_bits", 2, false, 4);
+    let mem = run(&m, 2, 32, &out_push(), HashMap::new());
+    assert_eq!(
+        words_at(&mem, OUT, 2),
+        [Some(0xff80_0002), Some(0x7f80_0001)]
+    );
+
+    assert!(instructions(&m).all(|op| op[0] & 0xffff != Op::Bitcast.word()));
+}
+
+fn instructions(words: &[u32]) -> impl Iterator<Item = &[u32]> {
+    let mut code = &words[5..];
+    std::iter::from_fn(move || {
+        let count = (*code.first()? >> 16) as usize;
+        let (inst, rest) = code.split_at(count);
+        code = rest;
+        Some(inst)
+    })
+}
+
+#[test]
+fn scalar_join_shares_each_predecessor_election() {
+    let m = translate("scalar_join", 4, false, 4);
+    let mem = run(&m, 4, 32, &out_push(), HashMap::new());
+    for lane in lanes(&mem, 4, 2) {
+        assert_eq!(lane, [Some(30), Some(40)]);
+    }
+    let ballots = instructions(&m)
+        .filter(|op| op[0] & 0xffff == Op::GroupNonUniformBallot.word())
+        .count();
+    // Two ballots for EXEC setup and the compare, then one for each incoming edge.
+    assert_eq!(ballots, 4);
+    let broadcasts = instructions(&m)
+        .filter(|op| op[0] & 0xffff == Op::GroupNonUniformBroadcast.word())
+        .count();
+    assert_eq!(broadcasts, 2);
+}
+
+#[test]
+fn rdna_scalar_join_uses_one_native_election_and_matches_portable() {
+    let portable = translate("scalar_join", 4, false, 4);
+    let rdna = rdna2spirv::emit::with_rdna_profile(true, || translate("scalar_join", 4, false, 4));
+    let results = |module| run(module, 4, 32, &out_push(), HashMap::new());
+    assert_eq!(results(&portable), results(&rdna));
+    assert_eq!(instructions(&rdna)
+        .filter(|op| op[0] & 0xffff == Op::GroupNonUniformUMax.word())
+        .count(), 1);
+    assert!(instructions(&rdna).any(|op| op[0] & 0xffff == Op::CopyObject.word()));
+}
+
+#[test]
+fn repeated_mad_reuses_operand_flushes_and_preserves_negative_zero() {
+    let m = translate("flush_reuse", 4, false, 4);
+    let mem = run(&m, 4, 32, &out_push(), HashMap::new());
+    for lane in lanes(&mem, 4, 2) {
+        assert_eq!(lane, [Some(0x8000_0000); 2]);
+    }
+    let flushes = instructions(&m)
+        .filter(|op| op[0] & 0xffff == Op::ExtInst.word() && op[4] == Glsl::FAbs.word())
+        .count();
+    // Three shared input flushes and two intermediate results per MAD.
+    assert_eq!(flushes, 7);
+}
+
+#[test]
+fn median_shares_minimum_and_nan_tests() {
+    let m = translate("med3_reuse", 4, false, 4);
+    let mem = run(&m, 4, 32, &out_push(), HashMap::new());
+    for lane in lanes(&mem, 4, 4) {
+        assert_eq!(
+            lane,
+            [Some(0x7f80_0001), Some(0x3f80_0000), Some(0x4000_0000), None]
+        );
+    }
+    let mins = instructions(&m)
+        .filter(|op| op[0] & 0xffff == Op::ExtInst.word() && op[4] == Glsl::NMin.word())
+        .count();
+    let nans = instructions(&m)
+        .filter(|op| op[0] & 0xffff == Op::IsNan.word())
+        .count();
+    assert_eq!((mins, nans), (9, 6));
+}
+
+#[test]
+fn wave64_mask_halves_and_partial_buffer_load() {
+    let m = translate("wave64_mask_bounds", 64, true, 8);
+    let data = 0x2000;
+    let mut push = out_push();
+    push.extend(v_sharp(data, 4));
+    let mem = run(
+        &m,
+        64,
+        64,
+        &push,
+        HashMap::from([(data, 0x1234), (data + 4, 0x5678)]),
+    );
+    for (lane, words) in lanes(&mem, 64, 4).iter().enumerate() {
+        let selected = if matches!(lane, 31 | 32) { 22 } else { 11 };
+        assert_eq!(*words, [Some(0x1234), Some(0), Some(selected), None]);
+    }
 }
 
 #[test]

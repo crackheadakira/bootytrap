@@ -1313,15 +1313,8 @@ impl Lower<'_> {
         Ok(self.uop(ext, &[x, o, w]))
     }
 
-    // A source's bits with VOP3 abs and neg applied to the sign bit
+    // Clear or flip the sign bit directly so moves preserve signaling NaN payloads.
     pub(super) fn src_bits(&mut self, v: &Valu, k: usize) -> R<Id> {
-        let f = self.src_f(v, k)?;
-        Ok(self.tou(f))
-    }
-
-    // A float source with its VOP3 abs and neg modifiers, which only clear or flip the sign bit: FAbs and FNegate
-    // may quiet a signaling NaN, and a move (v_cndmask) keeps it
-    pub(super) fn src_f(&mut self, v: &Valu, k: usize) -> R<Id> {
         let mut u = self.src_u(v, k)?;
         if v.abs >> k & 1 != 0 {
             let m = self.u(0x7FFF_FFFF);
@@ -1331,7 +1324,12 @@ impl Lower<'_> {
             let m = self.u(0x8000_0000);
             u = self.uop(Op::BitwiseXor, &[u, m]);
         }
-        Ok(self.tof(u))
+        Ok(u)
+    }
+
+    pub(super) fn src_f(&mut self, v: &Valu, k: usize) -> R<Id> {
+        let bits = self.src_bits(v, k)?;
+        Ok(self.tof(bits))
     }
 
     // NMin/NMax that keep `x` bit for bit when `y` is NaN: with both NaN the hardware returns source 0 (RDNA2 S0
@@ -1349,14 +1347,14 @@ impl Lower<'_> {
         let hi = self.ext(self.t.float, Glsl::NMax, &[a, b]);
         let m1 = self.ext(self.t.float, Glsl::NMax, &[c, lo]);
         let m = self.ext(self.t.float, Glsl::NMin, &[m1, hi]);
-        let mn1 = self.nminmax(Glsl::NMin, a, b);
-        let mn = self.nminmax(Glsl::NMin, mn1, c);
-        let nans: Vec<Id> = [a, b, c]
-            .iter()
-            .map(|&x| self.bop(Op::IsNan, &[x]))
-            .collect();
-        let ab = self.bop(Op::LogicalOr, &[nans[0], nans[1]]);
-        let any = self.bop(Op::LogicalOr, &[ab, nans[2]]);
+        let na = self.bop(Op::IsNan, &[a]);
+        let nb = self.bop(Op::IsNan, &[b]);
+        let nc = self.bop(Op::IsNan, &[c]);
+        let mn1 = self.op(Op::Select, self.t.float, &[nb, a, lo]);
+        let mn = self.ext(self.t.float, Glsl::NMin, &[mn1, c]);
+        let mn = self.op(Op::Select, self.t.float, &[nc, mn1, mn]);
+        let ab = self.bop(Op::LogicalOr, &[na, nb]);
+        let any = self.bop(Op::LogicalOr, &[ab, nc]);
         self.op(Op::Select, self.t.float, &[any, mn, m])
     }
 
@@ -1398,6 +1396,14 @@ impl Lower<'_> {
 
     // A subnormal reads as signed zero: v_mad/v_mac and the legacy multiplies flush whatever MODE says
     pub(super) fn flush_f32(&mut self, f: Id) -> Id {
+        let label = self.m.block_label();
+        if self.flushed_f32.0 != label {
+            self.flushed_f32.0 = label;
+            self.flushed_f32.1.clear();
+        }
+        if let Some(&flushed) = self.flushed_f32.1.get(&f) {
+            return flushed;
+        }
         let a = self.ext(self.t.float, Glsl::FAbs, &[f]);
         let min = self.fk(f32::MIN_POSITIVE);
         let small = self.bop(Op::FOrdLessThan, &[a, min]);
@@ -1405,7 +1411,10 @@ impl Lower<'_> {
         let sign = self.u(0x8000_0000);
         let s = self.uop(Op::BitwiseAnd, &[u, sign]);
         let z = self.tof(s);
-        self.op(Op::Select, self.t.float, &[small, z, f])
+        let flushed = self.op(Op::Select, self.t.float, &[small, z, f]);
+        self.flushed_f32.1.insert(f, flushed);
+        self.flushed_f32.1.insert(flushed, flushed);
+        flushed
     }
 
     // 0 times anything (inf, NaN) is 0, after the operand flush; the product flushed
@@ -1850,14 +1859,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             l.write_v(&w, 0, x)
         }
         "v_cndmask_b32" => {
-            let (a, b) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
-            // Float modifiers apply when present
-            let (a, b) = if v.abs != 0 || v.neg != 0 {
-                let (fa, fb) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
-                (l.tou(fa), l.tou(fb))
-            } else {
-                (a, b)
-            };
+            let (a, b) = (l.src_bits(v, 0)?, l.src_bits(v, 1)?);
             let c = l.mask_src(inst, v.src.get(2).ok_or(())?)?;
             let r = l.select_u(c, b, a);
             l.write_v(&w, 0, r)
@@ -2755,12 +2757,15 @@ impl Lower<'_> {
     // The lowest lane set in a lane mask; lane 0 for none, as v_readfirstlane reads with EXEC = 0
     pub(super) fn lowest_lane(&mut self, lo: Id, hi: Id) -> Id {
         let l0 = self.ext(self.t.uint, Glsl::FindILsb, &[lo]);
+        let zero = self.u(0);
+        let has_lo = self.ne0(lo);
+        if hi == zero {
+            return self.select_u(has_lo, l0, zero);
+        }
         let h0 = self.ext(self.t.uint, Glsl::FindILsb, &[hi]);
         let k32 = self.u(32);
         let h32 = self.uop(Op::IAdd, &[h0, k32]);
-        let has_lo = self.ne0(lo);
         let has_hi = self.ne0(hi);
-        let zero = self.u(0);
         let from_hi = self.select_u(has_hi, h32, zero);
         self.select_u(has_lo, l0, from_hi)
     }
