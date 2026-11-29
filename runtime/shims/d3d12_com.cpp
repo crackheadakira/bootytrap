@@ -290,6 +290,18 @@ public:
     void copy_memory(std::uint64_t dst_va, std::uint64_t src_va, std::uint64_t size) {
         check(list_.copy_memory({dst_va, src_va, size}));
     }
+    // Every draw carries the quad mask in user-data slots 30-31, which pixel shaders read where the pipeline was
+    // specialized for it (all ones: none, the pipeline's own mask alone)
+    void stamp_quad_sample_mask(bootytrap::Draw& draw) const {
+        draw.user_data[30] = std::uint32_t(quad_sample_mask_);
+        draw.user_data[31] = std::uint32_t(quad_sample_mask_ >> 32);
+        draw.depth_bounds = depth_bounds_;
+    }
+    // OMSetSampleMaskX: 16 sample bits for each pixel of a 2x2 quad, until the next pipeline (set_pipeline)
+    void set_quad_sample_mask(std::uint64_t mask) {
+        if (defer([=](GraphicsCommandList& l) { l.quad_sample_mask_ = mask; })) return;
+        quad_sample_mask_ = mask;
+    }
     // The pipeline states and root signatures the recording names (it holds a reference to each until Reset).
     const std::vector<IUnknown*>& pinned() const { return held_; }
     UINT front_stencil_ref() const { return front_stencil_ref_; }
@@ -327,6 +339,8 @@ public:
         argument_blocks_.clear();
         release_held();  // what the old recording used: it was replayed at ExecuteCommandLists
         reset_state(state);  // Reset returns every list state to its default
+        quad_sample_mask_ = ~0ull;
+        depth_bounds_ = {0.0f, 1.0f};
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) set_initial_pipeline(state);  // reset_state holds it
         return d3d12_trace::result(method, S_OK);
     }
@@ -549,6 +563,7 @@ public:
         if (!(viewport_.width > 0) || !(viewport_.height > 0)) return;  // as record_draw: nothing is rasterized
         bootytrap::Draw draw{graphics_pipeline_, graphics_.data, draw_views(), depth_, {}, 0, viewport_,
                            scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_, false, x, y, z, 0, 0};
+        stamp_quad_sample_mask(draw);
         draw.mesh = true;
         check(list_.draw(std::move(draw)));
     }
@@ -776,6 +791,13 @@ public:
             check(list_.write_immediate({params[i].Dest, params[i].Value, modes ? u(modes[i]) : 0}));
     }
 
+    // GCL1: the bounds a pipeline with the depth-bounds test compares the stored depth against (NaN reads as 0)
+    void STDMETHODCALLTYPE OMSetDepthBounds(FLOAT min, FLOAT max) override {
+        const std::array<float, 2> bounds{min == min ? min : 0.0f, max == max ? max : 0.0f};
+        if (defer([=](GraphicsCommandList& l) { l.depth_bounds_ = bounds; })) return;
+        depth_bounds_ = bounds;
+    }
+
     // GCL1. Not allowed in a bundle, as no copy is.
     void STDMETHODCALLTYPE AtomicCopyBufferUINT(ID3D12Resource* dst, UINT64 dst_offset, ID3D12Resource* src,
                                                 UINT64 src_offset, UINT count, ID3D12Resource* const* resources,
@@ -916,6 +938,7 @@ public:
                                  mesh ? decltype(topology_){} : topology_, viewport_, scissor_, blend_factor_,
                                  front_stencil_ref_, back_stencil_ref_, kind == bootytrap::IndirectKind::draw_indexed,
                                  1, 1, mesh ? 1u : 0u, 0, 0};
+            stamp_quad_sample_mask(draw);
             draw.mesh = mesh;
             cmd.draw = std::make_shared<const bootytrap::Draw>(std::move(draw));
         }
@@ -1346,6 +1369,8 @@ private:
     std::source_location invalid_at_{};  // the first rejected call (check)
     std::vector<std::uint64_t> argument_blocks_;
     UINT front_stencil_ref_ = 0;
+    std::uint64_t quad_sample_mask_ = ~0ull;  // OMSetSampleMaskX, all ones without one
+    std::array<float, 2> depth_bounds_{0.0f, 1.0f};
     UINT back_stencil_ref_ = 0;
     RootState compute_;
     RootState graphics_;
@@ -1410,6 +1435,7 @@ private:
 
     void set_pipeline(ID3D12PipelineState* state) {
         hold(state);
+        quad_sample_mask_ = ~0ull;  // a pipeline brings back its own sample mask
         compute_pipeline_ = compute_pipeline_id(state);
         if (compute_pipeline_) prefetch_compute_pipeline(state);
         graphics_pipeline_ = graphics_pipeline_id(state);
@@ -1498,6 +1524,7 @@ private:
         bootytrap::Draw draw{graphics_pipeline_, graphics_.data, draw_views(), depth_, index_, topology_, viewport_,
                            scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_, indexed, count, instances,
                            first, base_vertex, first_instance};
+        stamp_quad_sample_mask(draw);
         check(list_.draw(std::move(draw)));
     }
 };
@@ -2162,6 +2189,20 @@ bool copy_memory(ID3D12GraphicsCommandList* list, std::uint64_t dst_va, std::uin
     GraphicsCommandList* l = GraphicsCommandList::from(list);
     if (!l) return false;
     l->copy_memory(dst_va, src_va, size);
+    return true;
+}
+
+bool set_depth_bounds(ID3D12GraphicsCommandList* list, float min, float max) {
+    GraphicsCommandList* l = GraphicsCommandList::from(list);
+    if (!l) return false;
+    l->OMSetDepthBounds(min, max);
+    return true;
+}
+
+bool set_quad_sample_mask(ID3D12GraphicsCommandList* list, std::uint64_t mask) {
+    GraphicsCommandList* l = GraphicsCommandList::from(list);
+    if (!l) return false;
+    l->set_quad_sample_mask(mask);
     return true;
 }
 

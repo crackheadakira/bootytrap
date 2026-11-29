@@ -983,7 +983,11 @@ struct GraphicsPipeline {
     // A console pipeline (device slot 57) names no attachment formats: every draw takes the formats of the targets
     // it binds, through format_variant (colours by slot, VK_FORMAT_UNDEFINED where unbound; depth and its aspects).
     bool formats_from_targets = false;
-    std::function<VkPipeline(const std::vector<VkFormat>& colors, VkFormat depth, VkImageAspectFlags aspects)>
+    bool depth_bounds = false;  // tests the depth bounds, dynamic state set from each draw's Draw::depth_bounds
+    // quad_mask: the draw has an OMSetSampleMaskX mask, so its pixel shader is specialized to apply it
+    // rect: a RECTLIST draw, whose vertex shader is followed by a geometry shader that completes each rectangle
+    std::function<VkPipeline(const std::vector<VkFormat>& colors, VkFormat depth, VkImageAspectFlags aspects,
+                             bool quad_mask, bool rect)>
         format_variant;
     std::uint32_t samples = 1;  // rasterizationSamples; every bound attachment must have this count
 };
@@ -1101,6 +1105,7 @@ struct ReplayFunctions {
     PFN_vkCmdSetPrimitiveTopology set_primitive_topology = nullptr;
     PFN_vkCmdSetPrimitiveRestartEnable set_primitive_restart_enable = nullptr;
     PFN_vkCmdSetStencilReference set_stencil_reference = nullptr;
+    PFN_vkCmdSetDepthBounds set_depth_bounds = nullptr;
     PFN_vkCmdSetBlendConstants set_blend_constants = nullptr;
     PFN_vkCmdDraw draw = nullptr;
     PFN_vkCmdDrawMeshTasksEXT draw_mesh_tasks = nullptr;  // VK_EXT_mesh_shader; null: mesh draws are unsupported
@@ -2439,7 +2444,18 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
             if (p.colors[slot].id) colors[slot] = target_formats[slot];
         const VkFormat depth = p.depth.id ? p.depth.binding.format : VK_FORMAT_UNDEFINED;
         const VkImageAspectFlags aspects = p.depth.id ? p.depth.binding.aspects : 0;
-        p.pipeline = pipeline->format_variant ? pipeline->format_variant(colors, depth, aspects) : VK_NULL_HANDLE;
+        const bool quad_mask = draw.user_data[30] != ~0u || draw.user_data[31] != ~0u;  // the list's quad sample mask
+        if (quad_mask) {
+            static auto& masked = bootytrap::stats::named("draws.quad_mask");
+            masked.fetch_add(1, std::memory_order_relaxed);
+        }
+        const bool rect = !draw.mesh && draw.topology == kRectListTopology;
+        if (rect) {
+            static auto& rects = bootytrap::stats::named("draws.rect_list");
+            rects.fetch_add(1, std::memory_order_relaxed);
+        }
+        p.pipeline = pipeline->format_variant ? pipeline->format_variant(colors, depth, aspects, quad_mask, rect)
+                                              : VK_NULL_HANDLE;
         if (!p.pipeline) return unsupported_because("draw: the pipeline could not be built for the bound formats");
     }
     std::uint32_t unbound = 0;
@@ -2447,7 +2463,21 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
         if (pipeline->color_formats[slot] != VK_FORMAT_UNDEFINED && !p.colors[slot].id) unbound |= 1u << slot;
     if (pipeline->depth_format != VK_FORMAT_UNDEFINED && !p.depth.id && !pipeline->formats_from_targets)
         unbound |= GraphicsPipeline::unbound_depth;
-    if (unbound) {
+    if (!pipeline->formats_from_targets && !draw.mesh && draw.topology == kRectListTopology) {
+        // A RECTLIST draw on a pipeline with its own formats: its formats, unbound slots undefined, with the rectangle
+        // geometry shader (format_variant)
+        std::vector<VkFormat> colors(pipeline->color_formats);
+        for (std::size_t slot = 0; slot < colors.size() && slot < p.colors.size(); ++slot)
+            if (!p.colors[slot].id) colors[slot] = VK_FORMAT_UNDEFINED;
+        const bool depth = pipeline->depth_format != VK_FORMAT_UNDEFINED && p.depth.id;
+        p.pipeline = pipeline->format_variant
+                         ? pipeline->format_variant(colors, depth ? pipeline->depth_format : VK_FORMAT_UNDEFINED,
+                                                    depth ? pipeline->depth_aspects : 0, false, true)
+                         : VK_NULL_HANDLE;
+        if (!p.pipeline) return unsupported_because("draw: no RECTLIST pipeline");
+        static auto& rects = bootytrap::stats::named("draws.rect_list");
+        rects.fetch_add(1, std::memory_order_relaxed);
+    } else if (unbound) {
         p.pipeline = pipeline->variant ? pipeline->variant(unbound) : VK_NULL_HANDLE;
         if (!p.pipeline) return unsupported_because("draw: no pipeline variant for the unbound attachments");
     }
@@ -4526,8 +4556,13 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             rendering.colorAttachmentCount = std::uint32_t(d.colors.size());
             rendering.pColorAttachments = colors.data();
             const GraphicsPipeline& graphics = *d.graphics;
-            if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) rendering.pDepthAttachment = &depth;
-            if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) rendering.pStencilAttachment = &depth;
+            // A console pipeline is built for the target it draws to (format_variant), so the target's aspects count:
+            // its description names a placeholder D32S8, and a D16 shadow map bound as a stencil attachment too was
+            // never written (sp275-sp279: shadow maps and depth passes kept their clear values)
+            const VkImageAspectFlags depth_aspects =
+                graphics.formats_from_targets ? d.depth.binding.aspects : graphics.depth_aspects;
+            if (d.depth.id && (depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) rendering.pDepthAttachment = &depth;
+            if (d.depth.id && (depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) rendering.pStencilAttachment = &depth;
             const std::uint64_t capture_address =
                 gpu_markers::draw_probe
                     ? gpu_markers::draw_probe(command_buffer, std::uintptr_t(draw->pipeline), draw->user_data.data())
@@ -4580,6 +4615,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             }
             vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_FRONT_BIT, draw->stencil_front);
             vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_BACK_BIT, draw->stencil_back);
+            if (graphics.depth_bounds && vk.set_depth_bounds)
+                vk.set_depth_bounds(command_buffer, draw->depth_bounds[0], draw->depth_bounds[1]);
             vk.set_blend_constants(command_buffer, draw->blend_factor.data());
             for (std::uint32_t slot = 0; slot < d.vertex_buffers.size(); ++slot) {
                 if (!d.vertex_buffers[slot]) continue;

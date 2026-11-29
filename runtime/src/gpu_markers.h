@@ -775,7 +775,7 @@ inline void report_draw_stats() {
                 "sums %llu / %llu / %llu %s\n", (unsigned long long)t.draws, (unsigned long long)t.no_clipper,
                 (unsigned long long)t.no_primitives, (unsigned long long)t.no_fragments,
                 (unsigned long long)t.clipper, (unsigned long long)t.primitives, (unsigned long long)t.fragments,
-                pipeline_name(rows[i].first).substr(0, 130).c_str());
+                pipeline_name(rows[i].first).substr(0, 400).c_str());
     }
 }
 

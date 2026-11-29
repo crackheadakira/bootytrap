@@ -467,6 +467,8 @@ bool pipeline_table_extents(const void* pipeline, std::array<std::int32_t, 32>& 
 // slot 80 with USE_THREAD_DIMENSIONS); false when not known.
 void note_local_size(std::uintptr_t id, const std::array<std::uint32_t, 3>& size, bool thread_limit);
 // `thread_limit`: the module was translated with --thread-limit, so it can run partial groups (dispatch_threads)
+// The shader entry names of one of this layer's pipelines (empty for another object), for diagnostics.
+std::string pipeline_stage_names(void* pipeline);
 bool pipeline_local_size(const void* pipeline, std::array<std::uint32_t, 3>& out, bool* thread_limit = nullptr);
 void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::ShaderEntry*>& entries);
 // Committed memory the GPU reads at its own address (the window binds referenced title CPU pages above 4 GiB): the
@@ -493,6 +495,9 @@ bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::
 // Set while device slot 57 creates a console pipeline: the graphics pipeline made on this thread takes its attachment
 // formats from the targets each draw binds (bootytrap::GraphicsPipeline::formats_from_targets).
 extern thread_local bool t_formats_from_targets;
+// Set while a pipeline with the depth-bounds test is made (a console pipeline's DB_DEPTH_CONTROL bit 3, a stream's
+// DepthBoundsTestEnable): the pipeline takes the list's bounds per draw (GraphicsPipeline::depth_bounds)
+extern thread_local bool t_depth_bounds;
 
 // Where each root parameter's arguments go in the 32 user-data dwords the translated shaders read (docs section
 // 3.5). Built when a Vulkan device creates the root signature. A signature can be bound at either bind point, so it
@@ -567,6 +572,10 @@ bool dispatch_threads(ID3D12GraphicsCommandList* list, std::array<UINT, 3> group
 // The console list's CopyMemoryX: `size` bytes from console VA `src_va` to `dst_va`, recorded on `list` (no PC
 // method copies by address). False when `list` is not one of this module's command lists.
 bool copy_memory(ID3D12GraphicsCommandList* list, std::uint64_t dst_va, std::uint64_t src_va, std::uint64_t size);
+// The console's OMSetSampleMaskX: the quad mask this layer's list gives its draws until the next pipeline
+bool set_quad_sample_mask(ID3D12GraphicsCommandList* list, std::uint64_t mask);
+// OMSetDepthBounds on one of this layer's lists (console OMSetDepthBoundsX); false for another list
+bool set_depth_bounds(ID3D12GraphicsCommandList* list, float min, float max);
 
 // A copy of the commands `list` has recorded so far, for tests of what a bundle puts into its parent. False when
 // `list` is not one of this module's command lists.
