@@ -39,3 +39,6 @@ __pycache__/
 *.exp
 *.log
 .vs/
+
+.vscode
+.cache

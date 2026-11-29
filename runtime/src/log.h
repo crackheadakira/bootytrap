@@ -7,12 +7,23 @@
 // so their arguments are never evaluated but still compile. BT_DEBUG_ON gates whole diagnostic blocks the same way.
 // BOOTYTRAP_LOG=<level> (environment) quiets a build further at run time.
 // The *_FIRST(n, ...) forms log only the first n times their call site is reached.
+//
+// Errors: every BT_ERROR / BT_WARN line, and every bootytrap::errors::note (the layers' refusals), is counted per
+// kind (tag + format, or tag + key). The first line of each kind is appended at once to <BOOTYTRAP_CAPTURE_DIR>\errors.log
+// with the time since start, so it survives a crash; the counts go into the run summary (bootytrap::errors::write_json).
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #ifndef BOOTYTRAP_LOG_MIN
 #define BOOTYTRAP_LOG_MIN 3  // 0 error, 1 warn, 2 info, 3 debug
@@ -40,11 +51,88 @@ inline int runtime_floor() {
 
 inline bool enabled(Level level) { return static_cast<int>(level) <= runtime_floor(); }
 
-// One fwrite per line, so lines from several threads do not interleave.
+}  // namespace bootytrap::log
+
+namespace bootytrap::errors {
+
+struct Kind {
+    std::string tag;
+    std::string first;  // the first line of this kind, as logged
+    std::uint64_t count = 0;
+    double first_s = 0;
+};
+
+struct Book {
+    std::mutex mutex;
+    std::unordered_map<std::string, Kind> kinds;
+    std::vector<std::string> order;  // keys in the order they first came
+    std::FILE* file = nullptr;
+    bool opened = false;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+};
+
+inline Book& book() {
+    static Book* b = new Book;  // never destroyed: errors can come from exit handlers
+    return *b;
+}
+
+// One more of this kind; its first `line` (no trailing newline needed) goes to errors.log. True for the first.
+inline bool note(const char* tag, const std::string& key, const char* line) {
+    Book& b = book();
+    std::lock_guard lock(b.mutex);
+    auto [it, fresh] = b.kinds.try_emplace(std::string(tag) + '\x1f' + key);
+    Kind& k = it->second;
+    ++k.count;
+    if (!fresh) return false;
+    k.tag = tag;
+    k.first = line;
+    while (!k.first.empty() && k.first.back() == '\n') k.first.pop_back();
+    k.first_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - b.start).count();
+    b.order.push_back(it->first);
+    if (!b.opened) {
+        b.opened = true;
+        if (const char* dir = std::getenv("BOOTYTRAP_CAPTURE_DIR"); dir && *dir)
+            b.file = std::fopen((std::string(dir) + "\\errors.log").c_str(), "a");
+    }
+    if (b.file) {
+        std::fprintf(b.file, "%9.3f s  %s\n", k.first_s, k.first.c_str());
+        std::fflush(b.file);
+    }
+    return true;
+}
+
+// The kinds as a JSON array, most frequent first, for the run summary; `quote` writes a JSON string
+template <typename Quote>
+void write_json(std::FILE* f, Quote&& quote) {
+    Book& b = book();
+    std::vector<Kind> kinds;
+    {
+        std::lock_guard lock(b.mutex);
+        for (const std::string& key : b.order) kinds.push_back(b.kinds.at(key));
+    }
+    std::stable_sort(kinds.begin(), kinds.end(), [](const Kind& a, const Kind& c) { return a.count > c.count; });
+    std::fprintf(f, "[");
+    for (std::size_t i = 0; i < kinds.size(); ++i) {
+        std::fprintf(f, "%s\n    {\"count\": %llu, \"first_s\": %.3f, \"tag\": ", i ? "," : "",
+                     (unsigned long long)kinds[i].count, kinds[i].first_s);
+        quote(f, kinds[i].tag.c_str());
+        std::fprintf(f, ", \"first\": ");
+        quote(f, kinds[i].first.c_str());
+        std::fprintf(f, "}");
+    }
+    std::fprintf(f, "%s]", kinds.empty() ? "" : "\n  ");
+}
+
+}  // namespace bootytrap::errors
+
+namespace bootytrap::log {
+
+// One fwrite per line, so lines from several threads do not interleave. Errors and warnings are also counted, by tag
+// and format (bootytrap::errors).
 #if defined(__clang__) || defined(__GNUC__)
-__attribute__((format(printf, 2, 3)))
+__attribute__((format(printf, 3, 4)))
 #endif
-inline void write(const char* tag, const char* format, ...) {
+inline void write_at(Level level, const char* tag, const char* format, ...) {
     char line[2048];
     int n = std::snprintf(line, sizeof(line), "[rt] %s: ", tag);
     if (n < 0) return;
@@ -57,6 +145,10 @@ inline void write(const char* tag, const char* format, ...) {
     if (length == sizeof(line) - 1) length = sizeof(line) - 2;  // truncated: keep room for the newline
     if (!length || line[length - 1] != '\n') line[length++] = '\n';
     std::fwrite(line, 1, length, stderr);
+    if (level <= Level::warn) {
+        line[length - 1] = 0;
+        errors::note(tag, format, line);
+    }
 }
 
 }  // namespace bootytrap::log
@@ -66,7 +158,7 @@ inline void write(const char* tag, const char* format, ...) {
 #define BT_LOG_AT(level, tag, ...)                                                                    \
     do {                                                                                              \
         if constexpr (::bootytrap::log::compiled(level))                                              \
-            if (::bootytrap::log::enabled(level)) ::bootytrap::log::write(tag, __VA_ARGS__);         \
+            if (::bootytrap::log::enabled(level)) ::bootytrap::log::write_at(level, tag, __VA_ARGS__); \
     } while (0)
 
 #define BT_LOG_FIRST_AT(level, count, tag, ...)                                                       \
@@ -75,7 +167,7 @@ inline void write(const char* tag, const char* format, ...) {
             static std::atomic<int> bt_log_seen_{0};                                                  \
             if (::bootytrap::log::enabled(level) &&                                                   \
                 bt_log_seen_.fetch_add(1, std::memory_order_relaxed) < (count))                       \
-                ::bootytrap::log::write(tag, __VA_ARGS__);                                            \
+                ::bootytrap::log::write_at(level, tag, __VA_ARGS__);                                  \
         }                                                                                             \
     } while (0)
 

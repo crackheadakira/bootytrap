@@ -210,6 +210,10 @@ struct SetLayout {
 // 3-6 MiB (93793 descriptors on an RTX 5070).
 inline constexpr std::uint32_t max_2d_images = 65536;
 inline constexpr std::uint32_t max_storage_indices = 4096;  // in each storage array, at most its dimension's images
+// The other dimensions' sampled arrays (sp250 filled all three at their defaults: 1D 3000, 2D array 999, 3D 17 refusals)
+inline constexpr std::uint32_t max_2d_array_images = 8192;
+inline constexpr std::uint32_t max_3d_images = 4096;
+inline constexpr std::uint32_t max_1d_images = 4096;
 // A full D3D12 shader-visible sampler heap (2048) and room for literal and static S#s, within what the device can
 // create (maxSamplerAllocationCount, at least 4000) less the samplers that are not in the set.
 inline constexpr std::uint32_t max_samplers = 4096;
@@ -223,10 +227,11 @@ inline constexpr std::uint32_t growth_headroom = 64;
 // standalone samplers do not, though they count in an update-after-bind pool.
 //   1. The default counts, or as much of them as the device holds: samplers, then storage, then 2D images.
 //   2. The MS pairs that fit beside them (limit_ms_bindings, which may turn classes off).
-//   3. Growth towards the maximums above, in the same order, within maxPerSetDescriptors. That limit only says
+//   3. Growth towards the maximums above: samplers, 2D images, the 2D-array, 3D and 1D images, then storage, within
+//      maxPerSetDescriptors. That limit only says
 //      what is sure to work (vkGetDescriptorSetLayoutSupport may allow more), so it never shrinks step 1.
 // A storage array holds the smaller of the storage count and its dimension's images: add_image never gives a
-// storage view an index past the sampled array. The other bindings keep their default counts.
+// storage view an index past the sampled array. The MS and r64 bindings keep their default counts.
 // layout_supported, when given, answers vkGetDescriptorSetLayoutSupport for set 0 at the counts in its argument:
 // step 3 then also grows past maxPerSetDescriptors where the device says the layout works (Intel's Xe-LP reports
 // 6159 and supports the full sizes, D3D-219). It is asked only once the sum is above maxPerSetDescriptors.
@@ -316,6 +321,12 @@ inline bool size_bindings(BindlessFeatures& features, const VkPhysicalDeviceLimi
         limits.maxSamplerAllocationCount - std::min(limits.maxSamplerAllocationCount, reserved_samplers);
     grow(samplers, std::max(samplers, std::min(max_samplers, creatable)), growth_headroom, set_limit);
     grow(images, std::max(images, max_2d_images), growth_headroom, set_limit);
+    for (const auto [dimension, high] : {std::pair{ImageDimension::dim_2d_array, max_2d_array_images},
+                                         std::pair{ImageDimension::dim_3d, max_3d_images},
+                                         std::pair{ImageDimension::dim_1d, max_1d_images}}) {
+        std::uint32_t& n = counts[sampled_binding(dimension)];
+        grow(n, std::max(n, high), growth_headroom, set_limit);
+    }
     grow(storage, std::max(storage, max_storage_indices), growth_headroom, set_limit);
     apply(true);
     return full;

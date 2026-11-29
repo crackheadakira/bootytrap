@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "log.h"
 #include "overlay_stats.h"
 #include "prof.h"
 
@@ -133,6 +134,10 @@ inline void write_summary(const std::string& path, const char* reason) {
             std::fprintf(f, "%s%.1f", i ? ", " : "", double(h.windows[std::size_t(i)].load()) / 10.0);
         std::fprintf(f, "],\n");
     }
+    // Errors, warnings and refusals by kind (src/log.h); their first lines are in errors.log
+    std::fprintf(f, "  \"errors\": ");
+    bootytrap::errors::write_json(f, json_string);
+    std::fprintf(f, ",\n");
     // The run's switches
     std::fprintf(f, "  \"env\": {");
     bool first = true;

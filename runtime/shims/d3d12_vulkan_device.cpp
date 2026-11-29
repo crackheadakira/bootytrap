@@ -22,6 +22,7 @@
 #include "../src/depth24_fragment.h"
 #include "../src/uav_clear.h"
 #include "../src/vulkan_bindless.h"
+#include "../src/vulkan_unique_handle.h"
 #include "../src/vulkan_memory.h"
 #include "../src/resource_tiling.h"
 #include "../src/cached_pso.h"
@@ -76,6 +77,16 @@ namespace rt::d3d12 {
 // Title-placed buffers whose pages could not be imported (Resource::create_mirror_buffer): the title's range, the
 // mirror the GPU reads, and the copy between them.
 namespace {
+std::optional<bootytrap::title_memory::Placement> slab_placement(VkDeviceMemory memory);
+
+std::FILE* texture_backing_trace() {
+    static const std::unique_ptr<std::FILE, decltype(&std::fclose)> file([] {
+        const char* path = std::getenv("BOOTYTRAP_TEXTURE_BACKING");
+        return path && *path ? std::fopen(path, "w") : nullptr;
+    }(), &std::fclose);
+    return file.get();
+}
+
 struct TitleMirror {
     std::uint64_t va;
     std::uint64_t size;
@@ -198,11 +209,37 @@ constexpr D3D_ROOT_SIGNATURE_VERSION kHighestRootSignatureVersion = D3D_ROOT_SIG
 
 std::atomic<int> g_global_realtime_privilege_override{-1};
 
-void log_once(const char* what, int value) {
+// DEBUG: every distinct kind of view the title makes (view kind, dimension and format; resource dimension, format,
+// flags and samples; no description), once, in <BOOTYTRAP_CAPTURE_DIR>\\views.log; errors.log says which were refused
+template <typename Desc>
+void view_census(const char* kind, ID3D12Resource* resource, const Desc* desc) {
+    if (!resource) return;
+    const D3D12_RESOURCE_DESC rd = resource->GetDesc();
+    char key[200];
+    if (desc)
+        std::snprintf(key, sizeof(key), "%s dimension %d format %d | resource dimension %d format %d flags 0x%x samples %u",
+                      kind, int(desc->ViewDimension), int(desc->Format), int(rd.Dimension), int(rd.Format),
+                      unsigned(rd.Flags), unsigned(rd.SampleDesc.Count));
+    else
+        std::snprintf(key, sizeof(key), "%s no description | resource dimension %d format %d flags 0x%x samples %u",
+                      kind, int(rd.Dimension), int(rd.Format), unsigned(rd.Flags), unsigned(rd.SampleDesc.Count));
     static std::mutex mutex;
-    static std::set<std::pair<std::string, int>> seen;
+    static std::set<std::string> seen;
+    static std::FILE* file = [] {
+        const char* dir = std::getenv("BOOTYTRAP_CAPTURE_DIR");
+        return dir && *dir ? std::fopen((std::string(dir) + "\\views.log").c_str(), "a") : nullptr;
+    }();
     std::lock_guard lock(mutex);
-    if (seen.insert({what, value}).second) BT_INFO("d3d12", "%s %d\n", what, value);
+    if (!file || !seen.insert(key).second) return;
+    std::fprintf(file, "%s\n", key);
+    std::fflush(file);
+}
+
+// A refusal or approximation: counted every time (bootytrap::errors), printed the first time
+void log_once(const char* what, int value) {
+    const std::string key = std::string(what) + " " + std::to_string(value);
+    const std::string line = "[rt] d3d12: " + key;
+    if (bootytrap::errors::note("d3d12", key, line.c_str())) BT_INFO("d3d12", "%s\n", key.c_str());
 }
 
 // Two test settings that make the standalone device look like a GPU with fewer Vulkan queues, so the path where D3D12
@@ -2633,8 +2670,15 @@ struct DeviceState {
                                : (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                                        : VK_IMAGE_ASPECT_COLOR_BIT),
             image.first_mip, image.mip_count, image.first_layer, image.layer_count};
-        ImageEntry entry{dimension, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, image.address};
-        if (vk.vkCreateImageView(info.device, &view_info, nullptr, &entry.sampled) != VK_SUCCESS) return false;
+        using OwnedView = bootytrap::UniqueVkDeviceHandle<VkImageView>;
+        const auto create_view = [&](const VkImageViewCreateInfo& create) -> OwnedView {
+            VkImageView view = VK_NULL_HANDLE;
+            if (vk.vkCreateImageView(info.device, &create, nullptr, &view) != VK_SUCCESS) return {};
+            return {info.device, vk.vkDestroyImageView, view};
+        };
+        auto sampled = create_view(view_info);
+        if (!sampled) return false;
+        OwnedView storage_view, storage64_view;
         bootytrap::StorageViews views{};
         if (storage) {
             VkImageViewCreateInfo storage_info = view_info;
@@ -2646,13 +2690,11 @@ struct DeviceState {
                 storage_usage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
                 storage_info.pNext = &storage_usage;
             }
-            if (vk.vkCreateImageView(info.device, &storage_info, nullptr, &entry.storage) != VK_SUCCESS) {
-                vk.vkDestroyImageView(info.device, entry.sampled, nullptr);
-                return false;
-            }
+            storage_view = create_view(storage_info);
+            if (!storage_view) return false;
             const int numeric = numeric_class(storage_format);
-            (numeric == 1 ? views.as_uint : numeric == 2 ? views.as_sint : views.as_float) = entry.storage;
-            if (storage_format == VK_FORMAT_R32_UINT) views.r32ui = entry.storage;
+            (numeric == 1 ? views.as_uint : numeric == 2 ? views.as_sint : views.as_float) = storage_view.get();
+            if (storage_format == VK_FORMAT_R32_UINT) views.r32ui = storage_view.get();
             // A 64-bit atomic UAV (D3D12's R32G32_UINT): the same texels as R64_UINT, which the image is mutable with
             // (TextureCreateInfo), for the r64ui binding
             if (storage_format == VK_FORMAT_R32G32_UINT && info.image_int64_atomics &&
@@ -2662,21 +2704,22 @@ struct DeviceState {
                 VkImageViewUsageCreateInfo r64_usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
                 r64_usage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
                 r64_info.pNext = &r64_usage;
-                if (vk.vkCreateImageView(info.device, &r64_info, nullptr, &entry.storage64) == VK_SUCCESS)
-                    views.r64ui = entry.storage64;
+                storage64_view = create_view(r64_info);
+                if (storage64_view)
+                    views.r64ui = storage64_view.get();
                 else
                     log_once("no R64_UINT view of an R32G32_UINT storage image; dimension", int(dimension));
             }
         }
         // Every state a shader can read or write the texture in is GENERAL (ResourceBinding::sampled_in_general).
-        entry.index = bindless->add_image(dimension, entry.sampled, VK_IMAGE_LAYOUT_GENERAL, views, sampled_class);
-        if (!entry.index) {
+        const auto index = bindless->add_image(dimension, sampled.get(), VK_IMAGE_LAYOUT_GENERAL, views, sampled_class);
+        if (!index) {
             log_once("a bindless image array is full; dimension", int(dimension));
-            vk.vkDestroyImageView(info.device, entry.sampled, nullptr);
-            if (entry.storage) vk.vkDestroyImageView(info.device, entry.storage, nullptr);
-            if (entry.storage64) vk.vkDestroyImageView(info.device, entry.storage64, nullptr);
             return false;
         }
+        // Published views now follow the bindless entry's deferred retirement.
+        ImageEntry entry{dimension, index, sampled.release(), storage_view.release(), image.address,
+                         storage64_view.release()};
         if (existing != image_entries.end()) {
             replaced_images.push_back(existing->second);  // the read-only entry of the same bytes
             existing->second = entry;
@@ -5454,7 +5497,20 @@ public:
         }
         if (FAILED(support)) return support;
         device_.share(info);
-        VkResult created = vk.vkCreateImage(device_.info.device, &info, nullptr, &image_);
+        auto* const backing_trace = texture_backing_trace();
+        std::array<VkDeviceSize, 3> shared_bytes{};  // VRAM, GTT, unresolved
+        std::uint32_t dedicated_type = UINT32_MAX;
+        // Destroy the image before freeing its backing if creation fails.
+        bootytrap::UniqueVkDeviceHandle<VkDeviceMemory> memory;
+        bootytrap::UniqueVkDeviceHandle<VkImage> texture;
+        const auto create_image = [&] {
+            VkImage image = VK_NULL_HANDLE;
+            const VkResult result = vk.vkCreateImage(device_.info.device, &info, nullptr, &image);
+            if (result == VK_SUCCESS)
+                texture = {device_.info.device, vk.vkDestroyImage, image};
+            return result;
+        };
+        VkResult created = create_image();
         if (created != VK_SUCCESS && shared_target_va_) {
             static std::atomic<int> said{0};
             if (said.fetch_add(1, std::memory_order_relaxed) < 16)
@@ -5462,7 +5518,7 @@ public:
                         (unsigned long long)shared_target_va_, int(created));
             shared_target_va_ = 0;
             info.flags &= ~(VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
-            created = vk.vkCreateImage(device_.info.device, &info, nullptr, &image_);
+            created = create_image();
         }
         if (created != VK_SUCCESS) {
             if (created == VK_ERROR_OUT_OF_HOST_MEMORY || created == VK_ERROR_OUT_OF_DEVICE_MEMORY)
@@ -5474,27 +5530,34 @@ public:
             return E_OUTOFMEMORY;
         }
         VkMemoryRequirements requirements{};
-        vk.vkGetImageMemoryRequirements(device_.info.device, image_, &requirements);
+        vk.vkGetImageMemoryRequirements(device_.info.device, texture.get(), &requirements);
         const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::texture);
-        if (shared_target_va_ && !bind_shared_target(requirements)) {
+        if (shared_target_va_ && !bind_shared_target(texture.get(), requirements, backing_trace ? &shared_bytes : nullptr, dedicated_type)) {
             // Not shareable after all: a plain image with memory of its own, as before
-            vk.vkDestroyImage(device_.info.device, image_, nullptr);
-            image_ = VK_NULL_HANDLE;
+            texture.reset();
             shared_target_va_ = 0;
             info.flags &= ~(VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
-            if (vk.vkCreateImage(device_.info.device, &info, nullptr, &image_) != VK_SUCCESS) return E_OUTOFMEMORY;
-            vk.vkGetImageMemoryRequirements(device_.info.device, image_, &requirements);
+            if (create_image() != VK_SUCCESS) return E_OUTOFMEMORY;
+            vk.vkGetImageMemoryRequirements(device_.info.device, texture.get(), &requirements);
         }
         if (!shared_target_va_) {
             if (device_.pool_allocate(requirements, pooled_, &memory_flags_)) {
-                if (vk.vkBindImageMemory(device_.info.device, image_, pooled_.block->memory, pooled_.offset) != VK_SUCCESS)
+                if (vk.vkBindImageMemory(device_.info.device, texture.get(), pooled_.block->memory, pooled_.offset) != VK_SUCCESS) {
+                    texture.reset();
+                    device_.pool_release(pooled_);
+                    pooled_ = {};
                     return E_OUTOFMEMORY;
+                }
             } else {
-                memory_ = device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_);
-                if (!memory_ || vk.vkBindImageMemory(device_.info.device, image_, memory_, 0) != VK_SUCCESS)
+                memory = {device_.info.device, vk.vkFreeMemory,
+                          device_.allocate(requirements, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_,
+                                           false, &dedicated_type)};
+                if (!memory || vk.vkBindImageMemory(device_.info.device, texture.get(), memory.get(), 0) != VK_SUCCESS)
                     return E_OUTOFMEMORY;
+                memory_ = memory.release();
             }
         }
+        image_ = texture.release();  // subsequent failure or release follows Resource retirement
         {
             constexpr auto gpu_written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -5534,6 +5597,22 @@ public:
         aspects_ = format.aspects;
         image_address_ = device_.next_image_address.fetch_add(256);
         binding_ = binding;
+        if (backing_trace) {
+            const auto type = pooled_.block ? pooled_.block->type : dedicated_type;
+            const auto heap = type < device_.memory.memoryTypeCount ? device_.memory.memoryTypes[type].heapIndex : UINT32_MAX;
+            std::fprintf(backing_trace,
+                         "create address=%llx kind=%s image=%p dimensions=%ux%ux%u mips=%u format=%d "
+                         "tiling=%d usage=%x flags=%x memory_type=%u heap=%u memory_flags=%x image_bytes=%llu "
+                         "title_va=%llx shared_vram=%llu shared_gtt=%llu shared_unknown=%llu shared_private=%llu\n",
+                         (unsigned long long)image_address_,
+                         shared_target_va_ ? "shared" : pooled_.block ? "pooled" : "dedicated",
+                         static_cast<void*>(image_), info.extent.width, info.extent.height, info.extent.depth,
+                         info.mipLevels, int(info.format), int(info.tiling), info.usage, info.flags, type, heap,
+                         memory_flags_, (unsigned long long)requirements.size, (unsigned long long)shared_target_va_,
+                         (unsigned long long)shared_bytes[0], (unsigned long long)shared_bytes[1],
+                         (unsigned long long)shared_bytes[2], (unsigned long long)shared_own_bytes_);
+            std::fflush(backing_trace);
+        }
         if (host_transfer_) {
             // Moved to GENERAL and zero-filled on the host now, so the CPU can copy into it before any command
             // list has touched it (a first GPU use would otherwise zero-fill over what the CPU wrote).
@@ -5583,7 +5662,8 @@ public:
     // 0x142473e20: pages assigned once per heap group, never moved under a live resource). Pieces past the title's
     // pages (the driver's size includes DCC/HTILE metadata) get memory of their own. The binds are made by the next
     // window flush, before any submission that can use the image.
-    bool bind_shared_target(const VkMemoryRequirements& requirements) {
+    bool bind_shared_target(VkImage image, const VkMemoryRequirements& requirements,
+                            std::array<VkDeviceSize, 3>* shared_bytes, std::uint32_t& dedicated_type) {
         constexpr VkDeviceSize kPage = 0x10000;
         static std::atomic<int> refused{0};
         if (requirements.alignment > kPage || !requirements.size) {
@@ -5607,6 +5687,11 @@ public:
             // which the image's destroy then leaves mapped (h33: 39 amdgpu VA conflicts, then a GPU reset)
             const VkDeviceSize piece = std::min(kPage, requirements.size - i * kPage);
             const auto m = reinterpret_cast<VkDeviceMemory>(memory);
+            if (shared_bytes) {
+                const auto placement = slab_placement(m);
+                const auto index = !placement ? 2 : *placement == bootytrap::title_memory::Placement::vram ? 0 : 1;
+                (*shared_bytes)[index] += piece;
+            }
             if (!binds.empty() && binds.back().memory == m && binds.back().memoryOffset + binds.back().size == offset &&
                 binds.back().size % kPage == 0) {
                 binds.back().size += piece;
@@ -5614,17 +5699,19 @@ public:
             }
             binds.push_back({i * kPage, piece, m, offset, 0});
         }
+        bootytrap::UniqueVkDeviceHandle<VkDeviceMemory> tail;
         if (own_from < pages) {
             VkMemoryRequirements own = requirements;
             own.size = (pages - own_from) * kPage;
-            memory_ = device_.allocate(own, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_);
-            if (!memory_) {
+            tail = {device_.info.device, device_.context->vk.vkFreeMemory,
+                    device_.allocate(own, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &memory_flags_, false, &dedicated_type)};
+            if (!tail) {
                 if (refused.fetch_add(1, std::memory_order_relaxed) < 16)
                     BT_INFO("d3d12", "shared render target at 0x%llx not shared: no memory for its %llu own pages\n",
                             (unsigned long long)shared_target_va_, (unsigned long long)(pages - own_from));
                 return false;
             }
-            binds.push_back({own_from * kPage, requirements.size - own_from * kPage, memory_, 0, 0});
+            binds.push_back({own_from * kPage, requirements.size - own_from * kPage, tail.get(), 0, 0});
             shared_own_bytes_ = own.size;
         }
         static std::atomic<int> said{0};
@@ -5633,7 +5720,8 @@ public:
                     (unsigned long long)shared_target_va_, (unsigned long long)pages, (unsigned long long)own_from,
                     binds.size() - (own_from < pages ? 1 : 0));
         std::lock_guard lock(device_.window.image_binds_mutex);
-        device_.window.image_binds.push_back({image_, std::move(binds)});
+        device_.window.image_binds.push_back({image, std::move(binds)});
+        memory_ = tail.release();
         return true;
     }
 
@@ -5959,7 +6047,9 @@ private:
     // resource ID is its binding's address, which no COM resource can share.
     struct Staging {
         bootytrap::ResourceBinding binding{};
-        VkDeviceMemory memory = VK_NULL_HANDLE;
+        // The buffer is destroyed before its backing memory.
+        bootytrap::UniqueVkDeviceHandle<VkDeviceMemory> memory;
+        bootytrap::UniqueVkDeviceHandle<VkBuffer> buffer;
         void* mapped = nullptr;
         DeviceState* device = nullptr;
         bool registered = false;  // added to the context for a deferred upload (bootytrap::pending_uploads)
@@ -5977,14 +6067,18 @@ private:
             info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;  // storage: D24 depth conversion
             state.share(info);
-            if (vk.vkCreateBuffer(dev, &info, nullptr, &binding.buffer) != VK_SUCCESS) return false;
+            VkBuffer handle = VK_NULL_HANDLE;
+            if (vk.vkCreateBuffer(dev, &info, nullptr, &handle) != VK_SUCCESS) return false;
+            buffer = {dev, vk.vkDestroyBuffer, handle};
+            binding.buffer = buffer.get();
             VkMemoryRequirements requirements{};
             vk.vkGetBufferMemoryRequirements(dev, binding.buffer, &requirements);
             const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::staging);
-            memory = state.allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                    read_back ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0);
-            return memory && vk.vkBindBufferMemory(dev, binding.buffer, memory, 0) == VK_SUCCESS &&
-                   vk.vkMapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS;
+            memory = {dev, vk.vkFreeMemory,
+                      state.allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                     read_back ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0)};
+            return memory && vk.vkBindBufferMemory(dev, binding.buffer, memory.get(), 0) == VK_SUCCESS &&
+                   vk.vkMapMemory(dev, memory.get(), 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS;
         }
 
         bool execute(DeviceState& state, const bootytrap::CommandList& list) {
@@ -6010,11 +6104,8 @@ private:
         }
 
         ~Staging() {
-            if (!device) return;
-            if (registered) device->context->remove_resource(id());  // only from reap_staging, outside queue locks
-            auto& vk = device->context->vk;
-            if (memory) vk.vkFreeMemory(device->info.device, memory, nullptr);  // unmaps it
-            if (binding.buffer) vk.vkDestroyBuffer(device->info.device, binding.buffer, nullptr);
+            // Deferred uploads reach here through reap_staging after completion.
+            if (registered) device->context->remove_resource(id());
         }
     };
 
@@ -10859,6 +10950,7 @@ public:
     void STDMETHODCALLTYPE CreateRenderTargetView(ID3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
                                                   D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
         d3d12_trace::record("ID3D12Device::CreateRenderTargetView");
+        view_census("RTV", resource, desc);
         if (!destination.ptr) return;
         bootytrap::TargetView view{};
         bootytrap::ResourceId rid = 0;
@@ -10994,6 +11086,7 @@ public:
     void STDMETHODCALLTYPE CreateDepthStencilView(ID3D12Resource* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                                   D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
         d3d12_trace::record("ID3D12Device::CreateDepthStencilView");
+        view_census("DSV", resource, desc);
         if (!destination.ptr) return;
         bootytrap::TargetView view{};
         if (const Resource* r = Resource::from<Resource>(resource)) {
@@ -11092,6 +11185,7 @@ public:
                                                     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                                     D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
         d3d12_trace::record("ID3D12Device::CreateShaderResourceView");
+        view_census("SRV", resource, desc);
         const PlacedWrite mirror{destination.ptr, kDescriptorSize};
         using bootytrap::gfx10::ImageType;
         if (!destination.ptr) return;
@@ -11348,6 +11442,7 @@ public:
                                                      const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                                      D3D12_CPU_DESCRIPTOR_HANDLE destination) override {
         d3d12_trace::record("ID3D12Device::CreateUnorderedAccessView");
+        view_census("UAV", resource, desc);
         const PlacedWrite mirror{destination.ptr, kDescriptorSize};
         if (!destination.ptr) return;
         std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
@@ -11370,7 +11465,9 @@ public:
         view.mip_count = 1;
         if (!desc) {
             const bool array = r->desc().DepthOrArraySize > 1;
-            if (r->desc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && !array) {
+            if (r->desc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                view.type = bootytrap::gfx10::ImageType::image_3d;
+            else if (r->desc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && !array) {
                 view.type = bootytrap::gfx10::ImageType::image_1d;
                 view.layer_count = 1;
             } else if (array)
@@ -11395,6 +11492,19 @@ public:
                 view.layer_count = desc->Texture2DArray.ArraySize;
                 view.plane = desc->Texture2DArray.PlaneSlice;
                 break;
+            case D3D12_UAV_DIMENSION_TEXTURE3D: {
+                // A Vulkan 3D storage view holds every W slice of its mip: a view of only some of them is refused
+                const D3D12_TEX3D_UAV& volume = desc->Texture3D;
+                const UINT depth = std::max<UINT>(1, r->desc().DepthOrArraySize >> volume.MipSlice);
+                if (volume.FirstWSlice != 0 || (volume.WSize != UINT(-1) && volume.WSize != depth)) {
+                    log_once("unordered-access view of some W slices of a volume; first slice",
+                             int(volume.FirstWSlice));
+                    return;
+                }
+                view.type = bootytrap::gfx10::ImageType::image_3d;
+                view.first_mip = volume.MipSlice;
+                break;
+            }
             default:
                 log_once("unordered-access view dimension not supported:", desc->ViewDimension);
                 return;
@@ -15126,6 +15236,11 @@ namespace {
 
 bootytrap::title_memory::Slabs g_slabs;
 std::atomic<bool> g_slabs_ready{false};
+
+std::optional<bootytrap::title_memory::Placement> slab_placement(VkDeviceMemory memory) {
+    return g_slabs.placement_of(memory);
+}
+
 
 // The memory types a sparse window buffer takes: only those can be bound into the window
 std::uint32_t window_memory_types(const VulkanDeviceInfo& info) {
