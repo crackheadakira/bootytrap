@@ -254,7 +254,14 @@ pub fn entry(path: &str, src: &Source, e: &Emitted, meta: Map<String, Value>) ->
         put("inputs", json!(info.inputs));
     }
     put("translator", json!("rust"));
-    put("shader_profile", json!(if info.rdna_profile { "rdna" } else { "portable" }));
+    put(
+        "shader_profile",
+        json!(if info.rdna_profile {
+            "rdna"
+        } else {
+            "portable"
+        }),
+    );
     m.extend(meta);
     Value::Object(m)
 }

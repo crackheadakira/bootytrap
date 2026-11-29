@@ -119,7 +119,7 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
     }
 }
 
-fn inline(c: u8) -> Option<u32> {
+pub(super) fn inline(c: u8) -> Option<u32> {
     let float = |f: f32| Some(f.to_bits());
     match c {
         128..=192 => Some(u32::from(c) - 128),

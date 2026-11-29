@@ -9,6 +9,7 @@ mod global;
 mod image;
 mod insn;
 mod joins;
+mod known;
 mod lds;
 mod mesh;
 mod pixel;
@@ -85,7 +86,9 @@ pub fn with_rdna_profile<T>(on: bool, f: impl FnOnce() -> T) -> T {
     RDNA_PROFILE.with(|profile| {
         struct Restore<'a>(&'a std::cell::Cell<Option<bool>>, Option<bool>);
         impl Drop for Restore<'_> {
-            fn drop(&mut self) { self.0.set(self.1); }
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
         }
         let _restore = Restore(profile, profile.replace(Some(on)));
         f()
@@ -94,7 +97,9 @@ pub fn with_rdna_profile<T>(on: bool, f: impl FnOnce() -> T) -> T {
 
 fn rdna_profile() -> bool {
     RDNA_PROFILE.with(|profile| {
-        profile.get().unwrap_or_else(|| DEFAULT_RDNA_PROFILE.load(std::sync::atomic::Ordering::Relaxed))
+        profile
+            .get()
+            .unwrap_or_else(|| DEFAULT_RDNA_PROFILE.load(std::sync::atomic::Ordering::Relaxed))
     })
 }
 
