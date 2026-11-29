@@ -469,6 +469,8 @@ void note_local_size(std::uintptr_t id, const std::array<std::uint32_t, 3>& size
 // `thread_limit`: the module was translated with --thread-limit, so it can run partial groups (dispatch_threads)
 // The shader entry names of one of this layer's pipelines (empty for another object), for diagnostics.
 std::string pipeline_stage_names(void* pipeline);
+// Whether a pipeline's pixel shader writes memory others can see (stores, image writes, atomics); true when unknown
+bool pipeline_pixel_side_effects(void* pipeline);
 bool pipeline_local_size(const void* pipeline, std::array<std::uint32_t, 3>& out, bool* thread_limit = nullptr);
 void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::ShaderEntry*>& entries);
 // Committed memory the GPU reads at its own address (the window binds referenced title CPU pages above 4 GiB): the

@@ -326,6 +326,16 @@ public:
         retire_locked(now);
         cv_.notify_all();
     }
+    // A present of `token` timed for the statistics only, not paced: presented and shown now. For the device proxy,
+    // whose pacer issues the tokens while the presentation paces the flips.
+    void note_present(std::uint64_t token) {
+        std::lock_guard guard(mutex_);
+        const std::uint64_t now = clock_.now_us();
+        for (Record& r : records_)
+            if (r.token == token) { r.presented = r.displayed = true; r.present_us = r.display_us = now; }
+    }
+    std::uint64_t now_us() const { return clock_.now_us(); }
+
     // A blank present (no planes) carries no token: it is only counted as a frame to show. With no interval set or
     // the origin event not armed it is not paced: it shows at once and is not counted.
     void note_untokened_present() {

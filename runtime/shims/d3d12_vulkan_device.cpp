@@ -401,6 +401,32 @@ const VkSpecializationInfo* quad_mask_specialization() {
     return &info;
 }
 
+// Whether a module writes memory other invocations can see (pixel_side_effects): OpImageWrite, any atomic, or an
+// OpStore through a pointer whose storage class is not Output, Function or Private (or is unknown).
+bool spirv_side_effects(const std::vector<std::uint32_t>& words) {
+    std::unordered_map<std::uint32_t, std::uint32_t> pointer_class, type_of;
+    for (std::size_t i = 5; i < words.size();) {
+        const std::uint32_t op = words[i] & 0xffffu, n = words[i] >> 16;
+        if (!n || i + n > words.size()) return true;
+        const std::uint32_t* w = &words[i];
+        if (op == 32 && n > 2) pointer_class[w[1]] = w[2];  // OpTypePointer
+        // Instructions with a result type and id whose result can be a pointer
+        if ((op == 59 || op == 61 || op == 65 || op == 66 || op == 67 || op == 70 || op == 83 || op == 120 ||
+             op == 124 || op == 169 || op == 245) && n > 2)
+            type_of[w[2]] = w[1];
+        if (op == 99) return true;                                   // OpImageWrite
+        if ((op >= 227 && op <= 242) || op == 5250 || op == 5251) return true;  // atomics
+        if (op == 62 && n > 1) {                                     // OpStore pointer value
+            const auto type = type_of.find(w[1]);
+            const auto cls = type == type_of.end() ? pointer_class.end() : pointer_class.find(type->second);
+            if (cls == pointer_class.end()) return true;
+            if (cls->second != 3 && cls->second != 7 && cls->second != 6) return true;  // Output, Function, Private
+        }
+        i += n;
+    }
+    return false;
+}
+
 // A geometry shader that completes the console's RECTLIST rectangles behind the vertex shader `vs` (the
 // translator's: Position and vec4 outputs at locations): per triangle, the corner R whose x it shares with one
 // corner and whose y with the other is the right angle (the GPU completes a rectangle that way, whatever the order),
@@ -628,10 +654,9 @@ constexpr Format rgb96_format(VkFormat wide, bool typeless = false) {
 // depth formats when the resource allows depth-stencil; R32G8X24 and R24G8 always do, as Vulkan has no colour format
 // with their layout.
 // The console's own depth-stencil family (Xbox One/Series DXGI values past the PC ones): 16-bit depth with 8-bit
-// stencil, its depth plane as a shader resource and its stencil plane. PC D3D12 has no such format and AMD Vulkan
-// drivers no D16_UNORM_S8_UINT, so the layer treats them as the D24S8 family (D24_UNORM_S8_UINT,
-// R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT), which it stores as D32_SFLOAT_S8_UINT where D24 is not usable. Depth
-// stays a [0, 1] value; only its precision and the reported sizes differ.
+// stencil, its depth plane as a shader resource and its stencil plane. PC D3D12 has no such format; the layer stores
+// it as D16_UNORM_S8_UINT (RADV has it on RDNA2), as D32_SFLOAT_S8_UINT where that is not usable. Its views and casts
+// follow the D24S8 family's rules (R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT).
 constexpr DXGI_FORMAT kXboxD16S8 = DXGI_FORMAT(118), kXboxR16X8 = DXGI_FORMAT(119), kXboxX16G8 = DXGI_FORMAT(120);
 
 Format vulkan_format(DXGI_FORMAT format, bool depth) {
@@ -734,8 +759,8 @@ Format vulkan_format(DXGI_FORMAT format, bool depth) {
     case DXGI_FORMAT_D32_FLOAT: return {VK_FORMAT_D32_SFLOAT, d};
     case DXGI_FORMAT_D16_UNORM: return {VK_FORMAT_D16_UNORM, d};
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return {VK_FORMAT_D32_SFLOAT_S8_UINT, ds};
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case kXboxD16S8: return {VK_FORMAT_D24_UNORM_S8_UINT, ds};
+    case DXGI_FORMAT_D24_UNORM_S8_UINT: return {VK_FORMAT_D24_UNORM_S8_UINT, ds};
+    case kXboxD16S8: return {VK_FORMAT_D16_UNORM_S8_UINT, ds};
     case DXGI_FORMAT_R32_TYPELESS:
         return depth ? Format{VK_FORMAT_D32_SFLOAT, d, true} : Format{VK_FORMAT_R32_SFLOAT, color, true};
     case DXGI_FORMAT_R16_TYPELESS:
@@ -2710,6 +2735,10 @@ struct DeviceState {
             log_once("depth-stencil texture stored as D32_SFLOAT_S8_UINT (no D24_UNORM_S8_UINT here); DXGI format", desc.Format);
             format.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
             format.d24_as_float = true;
+        }
+        if (format.format == VK_FORMAT_D16_UNORM_S8_UINT && !depth_usable(format.format)) {
+            log_once("depth-stencil texture stored as D32_SFLOAT_S8_UINT (no D16_UNORM_S8_UINT here); DXGI format", desc.Format);
+            format.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
         }
         return format;
     }
@@ -4922,6 +4951,10 @@ Format texture_format(const DeviceState& device, const D3D12_RESOURCE_DESC& desc
     Format format = vulkan_format(desc.Format, desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     if (format.format == VK_FORMAT_D24_UNORM_S8_UINT && !device.depth_usable(format.format)) {
         log_once("depth-stencil texture stored as D32_SFLOAT_S8_UINT (no D24_UNORM_S8_UINT here); DXGI format", desc.Format);
+        format.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    }
+    if (format.format == VK_FORMAT_D16_UNORM_S8_UINT && !device.depth_usable(format.format)) {
+        log_once("depth-stencil texture stored as D32_SFLOAT_S8_UINT (no D16_UNORM_S8_UINT here); DXGI format", desc.Format);
         format.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
     }
     if (format.format == VK_FORMAT_UNDEFINED) log_once("texture format not supported yet:", desc.Format);
@@ -7938,6 +7971,25 @@ public:
     // {8d2f6c14-b0e7-4a93-9c58-1f4a7e3b6d20}
     static constexpr GUID kTag{0x8d2f6c14, 0xb0e7, 0x4a93, {0x9c, 0x58, 0x1f, 0x4a, 0x7e, 0x3b, 0x6d, 0x20}};
     explicit PipelineState(DeviceState& device) : device_(device) { ++bootytrap::stats::pipelines_alive; }
+
+    // Whether the pixel shader writes memory other shaders can see: an image write, an atomic, or a store through
+    // a pointer that is not an output, function or private variable. False without a pixel shader.
+    bool pixel_side_effects() const {
+        const bootytrap::ShaderLibrary* library = device_.library();
+        for (std::size_t i = 0; i < recipe_.stages.size(); ++i) {
+            if (recipe_.stages[i].stage != VK_SHADER_STAGE_FRAGMENT_BIT) continue;
+            const Recipe::Code& code = recipe_.codes[i];
+            std::shared_ptr<const std::vector<std::uint32_t>> loaded;
+            const std::vector<std::uint32_t>* words = code.words.get();
+            if (!words && library && code.entry) {
+                loaded = library->spirv_shared(*code.entry);
+                words = loaded.get();
+            }
+            if (!words) return true;  // unknown: assume it does
+            return spirv_side_effects(*words);
+        }
+        return false;
+    }
 
     std::string stage_names() const {
         std::string out;
@@ -14645,6 +14697,11 @@ void note_local_size(std::uintptr_t id, const std::array<std::uint32_t, 3>& size
     g_local_sizes[id] = {size, thread_limit};
 }
 
+bool pipeline_pixel_side_effects(void* pipeline) {
+    const PipelineState* ps = PipelineState::from<PipelineState>(static_cast<IUnknown*>(pipeline));
+    return !ps || ps->pixel_side_effects();
+}
+
 std::string pipeline_stage_names(void* pipeline) {
     const PipelineState* ps = PipelineState::from<PipelineState>(static_cast<IUnknown*>(pipeline));
     return ps ? ps->stage_names() : std::string();
@@ -14776,9 +14833,9 @@ bool depth_stencil_resolve_supported(DXGI_FORMAT format, ID3D12Resource* dst, UI
     case DXGI_FORMAT_R32_FLOAT: family = DXGI_FORMAT_D32_FLOAT, named_plane = 0; break;
     case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: family = DXGI_FORMAT_D24_UNORM_S8_UINT, named_plane = 0; break;
     case DXGI_FORMAT_X24_TYPELESS_G8_UINT: family = DXGI_FORMAT_D24_UNORM_S8_UINT, named_plane = 1; break;
-    case kXboxR16X8: family = DXGI_FORMAT_D24_UNORM_S8_UINT, named_plane = 0; break;
-    case kXboxX16G8: family = DXGI_FORMAT_D24_UNORM_S8_UINT, named_plane = 1; break;
-    case kXboxD16S8: family = DXGI_FORMAT_D24_UNORM_S8_UINT; break;
+    case kXboxR16X8: family = kXboxD16S8, named_plane = 0; break;
+    case kXboxX16G8: family = kXboxD16S8, named_plane = 1; break;
+    case kXboxD16S8: family = kXboxD16S8; break;
     case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: family = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, named_plane = 0; break;
     case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: family = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, named_plane = 1; break;
     default: break;
