@@ -86,7 +86,17 @@ inline long long label_trace_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 }
 
+// BOOTYTRAP_LABEL_TRACE=1: every list's label writes as it closes and executes, and the held batches; =held only the
+// held batches and the label records, which cost little (sp220: the per-list lines, ~100 a second, changed timing
+// enough for the game to crash in its own threading in the menus)
 inline bool label_trace_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_LABEL_TRACE");
+        return v && (v[0] == '1' || std::string_view(v) == "held");
+    }();
+    return on;
+}
+inline bool label_trace_lists() {
     static const bool on = [] {
         const char* v = std::getenv("BOOTYTRAP_LABEL_TRACE");
         return v && v[0] == '1';
@@ -118,12 +128,28 @@ inline void label_trace_recorded(std::uint64_t address, std::uint64_t value, con
     ++t.recorded;
 }
 
+// Label addresses a held operation waits for: their writes are logged as they are submitted
+inline std::unordered_map<std::uint64_t, unsigned>& label_trace_awaited() {
+    static std::unordered_map<std::uint64_t, unsigned> a;
+    return a;
+}
+inline void label_trace_await(std::uint64_t address, bool on) {
+    if (!label_trace_on()) return;
+    std::lock_guard lock(label_trace_mutex());
+    auto& a = label_trace_awaited();
+    if (on) ++a[address];
+    else if (auto it = a.find(address); it != a.end() && !--it->second) a.erase(it);
+}
+
 inline void label_trace_submitted(std::uint64_t address, const void* queue) {
     if (!label_trace_on()) return;
     std::lock_guard lock(label_trace_mutex());
     LabelTrace& t = label_traces()[address];
     t.queue = queue;
     ++t.submitted;
+    if (label_trace_awaited().count(address))
+        BT_INFO("label trace", "awaited label 0x%llx written (0x%llx) by a list submitted on queue %p at %lld ms\n",
+                (unsigned long long)address, (unsigned long long)t.recorded_value, queue, label_trace_ms());
 }
 
 inline void label_trace_written(std::uint64_t address, std::uint64_t value) {

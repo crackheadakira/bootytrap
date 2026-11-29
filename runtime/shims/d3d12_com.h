@@ -435,6 +435,11 @@ struct TextureWrite {
 // Writes many regions of one of this layer's textures with one staging buffer and one submission; false when a region
 // is invalid or the copy fails
 bool write_texture_regions(ID3D12Resource* resource, const TextureWrite* writes, std::size_t count);
+// Between these, on one thread, write_texture_regions queues its copies for that thread's next ExecuteCommandLists
+// (first in its batch) instead of waiting for the GPU; the end runs what no batch took, as before
+const void* fence_semaphore_of(ID3D12Fence* fence);
+void begin_deferred_uploads();
+void end_deferred_uploads();
 // The diagnostic run (src/diag_log.h): what backs a GPU VA, whether a T#'s words are registered as a bindless image
 // (1, 0, -1 without a device), and a texture's mip 0 written to `file` with a one-line summary.
 std::string diag_describe_va(std::uint64_t va);

@@ -271,7 +271,11 @@ private:
             });
             if (stop_poll_) return;
             lock.unlock();
-            if (pump_requested_.exchange(false, std::memory_order_acq_rel)) pump_ready();
+            if (pump_requested_.exchange(false, std::memory_order_acq_rel)) {
+                pump_ready();
+                // asked again by a queue that was busy (VulkanQueue::release_ready): not a spin on its lock
+                if (pump_requested_.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
             auto beat = std::chrono::steady_clock::now();
             std::uint64_t pumps = 0;
             for (unsigned spin = 0; label_holds_.load(std::memory_order_acquire) > 0; ++spin) {
