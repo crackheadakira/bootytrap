@@ -8,6 +8,8 @@
 #include <string>
 #include <unordered_map>
 
+#include "log.h"
+
 #ifdef _WIN32
 #include <windows.h>
 #endif

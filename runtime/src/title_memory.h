@@ -78,6 +78,14 @@ public:
 
     std::uint32_t memory_type(Placement p) const { return type_[int(p)]; }
 
+    std::optional<Placement> placement_of(VkDeviceMemory memory) const {
+        std::lock_guard lock(mutex_);
+        for (const auto& slab : slabs_) {
+            if (slab.memory == memory) return slab.placement;
+        }
+        return std::nullopt;
+    }
+
     // `bytes` rounded up to whole pages, contiguous in one slab
     std::optional<Pages> allocate(Placement placement, VkDeviceSize bytes) {
         bytes = (bytes + kPage - 1) & ~(kPage - 1);
