@@ -77,6 +77,55 @@ inline std::array<ArgTag, kArgSlots> arg_tags{};
 inline std::atomic<std::uint32_t> next_arg{0};
 inline PFN_vkCmdCopyBuffer copy_buffer = nullptr;
 inline PFN_vkCmdPipelineBarrier pipeline_barrier = nullptr;
+
+// DEBUG (BOOTYTRAP_DRAW_ARGS=1): the first words of each indirect draw's arguments (and its count), copied on the GPU
+// right after the draw into a ring, tallied per pipeline when the entry is reused: which draws drew nothing
+inline bool draw_args_requested() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_DRAW_ARGS");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+constexpr std::uint32_t kDrawArgSlots = 16384;
+constexpr std::uint32_t kDrawArgUnwritten = 0xb007b007u;
+struct DrawArgTag {
+    std::uintptr_t pipeline = 0;
+    bool mesh = false;
+    bool counted = false;
+};
+struct DrawArgTally {
+    std::uint64_t draws = 0, none = 0, zero_instances = 0, zero_elements = 0, zero_count = 0;
+};
+inline VkBuffer draw_arg_buffer = VK_NULL_HANDLE;
+inline volatile std::uint32_t* draw_arg_words = nullptr;
+inline std::array<DrawArgTag, kDrawArgSlots> draw_arg_tags{};
+inline std::atomic<std::uint32_t> next_draw_arg{0};
+inline std::mutex draw_args_mutex;
+inline std::unordered_map<std::uintptr_t, DrawArgTally> draw_args_tally;
+
+// DEBUG (BOOTYTRAP_DRAW_STATS=1): a pipeline-statistics query around each draw (primitives at the clipper, after it,
+// fragment invocations), tallied per pipeline when the entry is reused: where a draw's geometry disappears
+inline bool draw_stats_requested() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_DRAW_STATS");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+constexpr std::uint32_t kDrawStatSlots = 16384;
+struct DrawStatTally {
+    std::uint64_t draws = 0, no_clipper = 0, no_primitives = 0, no_fragments = 0;
+    std::uint64_t clipper = 0, primitives = 0, fragments = 0;
+    bool mesh = false;
+};
+inline VkQueryPool draw_stat_pool = VK_NULL_HANDLE;
+inline VkDevice draw_stat_device = VK_NULL_HANDLE;
+inline PFN_vkGetQueryPoolResults draw_stat_results = nullptr;
+inline std::array<std::pair<std::uintptr_t, bool>, kDrawStatSlots> draw_stat_tags{};
+inline std::atomic<std::uint32_t> next_draw_stat{0};
+inline std::mutex draw_stats_mutex;
+inline std::unordered_map<std::uintptr_t, DrawStatTally> draw_stats_tally;
 // DEBUG (BOOTYTRAP_BVH_SNAPSHOT=1, set by the Vulkan device): before each bvh/LeafRehydration dispatch, the bytes it
 // reads as the GPU sees them, copied on the GPU; checked once the GPU is past it (and at a stall)
 inline void (*bvh_snapshot)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs, std::uint32_t slot,
@@ -224,6 +273,26 @@ inline bool init(VkDevice device, PFN_vkGetDeviceProcAddr get, const VkPhysicalD
     void* args = nullptr;
     if (copy_buffer && pipeline_barrier && host_buffer(kArgSlots * 16, arg_buffer, args))
         arg_words = static_cast<volatile std::uint32_t*>(args);
+    if (draw_stats_requested()) {
+        const auto create_pool = reinterpret_cast<PFN_vkCreateQueryPool>(get(device, "vkCreateQueryPool"));
+        draw_stat_results = reinterpret_cast<PFN_vkGetQueryPoolResults>(get(device, "vkGetQueryPoolResults"));
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+        info.queryCount = kDrawStatSlots;
+        info.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+                                  VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
+                                  VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+        if (create_pool && draw_stat_results && create_pool(device, &info, nullptr, &draw_stat_pool) == VK_SUCCESS) {
+            draw_stat_device = device;
+            BT_INFO("gpu markers", "draw statistics: a query around every draw, tallied per pipeline\n");
+        }
+    }
+    void* draw_args = nullptr;
+    if (draw_args_requested() && copy_buffer && pipeline_barrier &&
+        host_buffer(kDrawArgSlots * 16, draw_arg_buffer, draw_args)) {
+        draw_arg_words = static_cast<volatile std::uint32_t*>(draw_args);
+        BT_INFO("gpu markers", "indirect draw arguments: copied after each draw, tallied per pipeline\n");
+    }
     records.resize(kSlots);
     slots = static_cast<volatile Slot*>(mapped);
     BT_INFO("gpu markers", "on: a marker after every replayed command, %u list slots\n", kSlots);
@@ -605,6 +674,134 @@ inline void args_ready(VkCommandBuffer cb) {
 }
 
 // The captured group counts of command `command` of list `serial`; records_mutex held
+// The tally of every reused ring entry the GPU has written (draw_args_mutex held)
+inline void tally_draw_args(std::uint32_t at) {
+    const DrawArgTag& tag = draw_arg_tags[at];
+    if (!tag.pipeline) return;
+    const volatile std::uint32_t* w = draw_arg_words + std::size_t(at) * 4;
+    if (w[0] == kDrawArgUnwritten || (tag.counted && w[3] == kDrawArgUnwritten)) return;
+    DrawArgTally& t = draw_args_tally[tag.pipeline];
+    ++t.draws;
+    // A mesh draw's three group counts; a draw's vertex or index count, then its instance count
+    const bool zero_elements = tag.mesh ? (w[0] == 0 || w[1] == 0 || w[2] == 0) : w[0] == 0;
+    const bool zero_instances = !tag.mesh && w[1] == 0;
+    const bool zero_count = tag.counted && w[3] == 0;
+    t.zero_elements += zero_elements;
+    t.zero_instances += zero_instances;
+    t.zero_count += zero_count;
+    t.none += zero_elements || zero_instances || zero_count;
+}
+
+// Every 5 s: the pipelines with the most indirect draws, and how many of those drew nothing
+inline void report_draw_args() {
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(5)) return;
+    last = now;
+    std::vector<std::pair<std::uintptr_t, DrawArgTally>> rows(draw_args_tally.begin(), draw_args_tally.end());
+    DrawArgTally all;
+    for (const auto& [p, t] : rows) {
+        all.draws += t.draws;
+        all.none += t.none;
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.draws > b.second.draws; });
+    BT_INFO("draw args", "%llu indirect draws tallied, %llu drew nothing, %zu pipelines\n",
+            (unsigned long long)all.draws, (unsigned long long)all.none, rows.size());
+    for (std::size_t i = 0; i < rows.size() && i < 30; ++i) {
+        const DrawArgTally& t = rows[i].second;
+        BT_INFO("draw args", "  %7llu draws, %7llu nothing (instances 0: %llu, elements 0: %llu, count 0: %llu) %s\n",
+                (unsigned long long)t.draws, (unsigned long long)t.none, (unsigned long long)t.zero_instances,
+                (unsigned long long)t.zero_elements, (unsigned long long)t.zero_count,
+                pipeline_name(rows[i].first).substr(0, 140).c_str());
+    }
+}
+
+// After an indirect draw, outside its render pass: its first three argument words, and its count when it has a
+// count buffer, into the ring
+inline void capture_draw_args(VkCommandBuffer cb, VkBuffer arguments, VkDeviceSize offset, VkBuffer count_buffer,
+                              VkDeviceSize count_offset, std::uintptr_t pipeline, bool mesh) {
+    if (!draw_arg_words) return;
+    const std::uint32_t at = next_draw_arg.fetch_add(1) % kDrawArgSlots;
+    {
+        std::lock_guard lock(draw_args_mutex);
+        tally_draw_args(at);
+        report_draw_args();
+        draw_arg_tags[at] = {pipeline, mesh, count_buffer != VK_NULL_HANDLE};
+        volatile std::uint32_t* w = draw_arg_words + std::size_t(at) * 4;
+        for (int i = 0; i < 4; ++i) w[i] = kDrawArgUnwritten;
+    }
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr,
+                     0, nullptr);
+    const VkBufferCopy region{offset, VkDeviceSize(at) * 16, 12};
+    copy_buffer(cb, arguments, draw_arg_buffer, 1, &region);
+    if (count_buffer) {
+        const VkBufferCopy count{count_offset, VkDeviceSize(at) * 16 + 12, 4};
+        copy_buffer(cb, count_buffer, draw_arg_buffer, 1, &count);
+    }
+}
+
+// Every 5 s: the pipelines with the most draws, and how many lost their geometry before or at the clipper
+inline void report_draw_stats() {
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(5)) return;
+    last = now;
+    std::vector<std::pair<std::uintptr_t, DrawStatTally>> rows(draw_stats_tally.begin(), draw_stats_tally.end());
+    DrawStatTally mesh, other;
+    for (const auto& [p, t] : rows) {
+        DrawStatTally& sum = t.mesh ? mesh : other;
+        sum.draws += t.draws;
+        sum.no_clipper += t.no_clipper;
+        sum.no_fragments += t.no_fragments;
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.draws > b.second.draws; });
+    BT_INFO("draw stats", "mesh draws %llu (%llu no primitives at the clipper, %llu no fragments); other draws %llu "
+            "(%llu, %llu); %zu pipelines\n", (unsigned long long)mesh.draws, (unsigned long long)mesh.no_clipper,
+            (unsigned long long)mesh.no_fragments, (unsigned long long)other.draws,
+            (unsigned long long)other.no_clipper, (unsigned long long)other.no_fragments, rows.size());
+    for (std::size_t i = 0; i < rows.size() && i < 30; ++i) {
+        const DrawStatTally& t = rows[i].second;
+        BT_INFO("draw stats", "  %6llu draws: %6llu none at clipper, %6llu none after, %6llu no fragments; "
+                "sums %llu / %llu / %llu %s\n", (unsigned long long)t.draws, (unsigned long long)t.no_clipper,
+                (unsigned long long)t.no_primitives, (unsigned long long)t.no_fragments,
+                (unsigned long long)t.clipper, (unsigned long long)t.primitives, (unsigned long long)t.fragments,
+                pipeline_name(rows[i].first).substr(0, 130).c_str());
+    }
+}
+
+// Before a draw's rendering scope: tallies the ring entry it reuses (when its results are ready), resets it and
+// names it. The query index to begin and end inside the scope; kDrawStatSlots when off.
+inline std::uint32_t draw_stats_reset(VkCommandBuffer cb, PFN_vkCmdResetQueryPool reset, std::uintptr_t pipeline,
+                                      bool mesh) {
+    if (!draw_stat_pool || !reset) return kDrawStatSlots;
+    const std::uint32_t at = next_draw_stat.fetch_add(1) % kDrawStatSlots;
+    {
+        std::lock_guard lock(draw_stats_mutex);
+        const auto [old, old_mesh] = draw_stat_tags[at];
+        std::uint64_t r[4] = {};
+        if (old && draw_stat_results(draw_stat_device, draw_stat_pool, at, 1, sizeof(r), r, sizeof(r),
+                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS &&
+            r[3]) {
+            DrawStatTally& t = draw_stats_tally[old];
+            t.mesh = old_mesh;
+            ++t.draws;
+            t.no_clipper += r[0] == 0;
+            t.no_primitives += r[1] == 0;
+            t.no_fragments += r[2] == 0;
+            t.clipper += r[0];
+            t.primitives += r[1];
+            t.fragments += r[2];
+        }
+        report_draw_stats();
+        draw_stat_tags[at] = {pipeline, mesh};
+    }
+    reset(cb, draw_stat_pool, at, 1);
+    return at;
+}
+
 inline bool captured_args(std::uint64_t serial, std::uint32_t command, std::uint32_t (&out)[3]) {
     if (!arg_words) return false;
     for (std::uint32_t k = 0; k < kArgSlots; ++k)
