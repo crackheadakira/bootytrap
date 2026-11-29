@@ -31,6 +31,7 @@ struct OverlayFrame {
     std::uint32_t image_count = 0;
     std::uint64_t presented = 0;
     bool hdr = false;
+    std::uint64_t swapchain = 0;  // which swapchain `image` belongs to; changes when the presenter replaces it
 };
 
 class DebugOverlay {

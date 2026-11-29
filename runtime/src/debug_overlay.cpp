@@ -75,7 +75,10 @@ struct DebugOverlay::State {
     PFN_vkCmdPipelineBarrier barrier = nullptr;
     PFN_vkCmdBeginRendering begin = nullptr;
     PFN_vkCmdEndRendering end = nullptr;
-    std::unordered_map<VkImage, VkImageView> views;  // views of replaced swapchains are not destroyed (debug tool)
+    PFN_vkDestroyImageView destroy_view = nullptr;
+    // Views of the current swapchain's images. A new swapchain may reuse an old image's handle, so they go with it.
+    std::unordered_map<VkImage, VkImageView> views;
+    std::uint64_t swapchain = 0;
 
     std::int64_t last_ns = 0;
     std::array<float, 240> frame_ms{};
@@ -113,11 +116,13 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     if (!s.ready) {
         s.format = frame.format;
         s.create_view = reinterpret_cast<PFN_vkCreateImageView>(device.get_device_proc(device.device, "vkCreateImageView"));
+        s.destroy_view =
+            reinterpret_cast<PFN_vkDestroyImageView>(device.get_device_proc(device.device, "vkDestroyImageView"));
         s.barrier =
             reinterpret_cast<PFN_vkCmdPipelineBarrier>(device.get_device_proc(device.device, "vkCmdPipelineBarrier"));
         s.begin = reinterpret_cast<PFN_vkCmdBeginRendering>(load("vkCmdBeginRendering", const_cast<OverlayDevice*>(&device)));
         s.end = reinterpret_cast<PFN_vkCmdEndRendering>(load("vkCmdEndRendering", const_cast<OverlayDevice*>(&device)));
-        if (!s.create_view || !s.barrier || !s.begin || !s.end) {
+        if (!s.create_view || !s.destroy_view || !s.barrier || !s.begin || !s.end) {
             BT_INFO("overlay", "Vulkan entry points missing, overlay off\n");
             s.failed = true;
             return;
@@ -174,6 +179,11 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     }
     if (frame.format != s.format) return;  // the pipeline was made for the first swapchain's format
 
+    if (frame.swapchain != s.swapchain) {  // the presenter waited for the old swapchain's work before replacing it
+        for (const auto& [image, old] : s.views) s.destroy_view(device.device, old, nullptr);
+        s.views.clear();
+        s.swapchain = frame.swapchain;
+    }
     VkImageView& view = s.views[frame.image];
     if (!view) {
         VkImageViewCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -258,8 +268,8 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(frame.extent.width), float(frame.extent.height));
     io.DeltaTime = std::max(frame_time / 1000.0f, 1e-4f);
-    {  // The mouse, while the title's window (this process's foreground window) has focus. The title hides the OS
-       // cursor, so ImGui draws its own while the pointer is over the overlay.
+    {  // The mouse, while the title's window (this process's foreground window) has focus. The OS cursor is shown
+       // over the window (gameinput's show_cursor_over), so ImGui draws none of its own.
         HWND window = GetForegroundWindow();
         DWORD process = 0;
         if (window) GetWindowThreadProcessId(window, &process);
@@ -274,7 +284,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
             io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
             io.AddMouseButtonEvent(0, false);
         }
-        io.MouseDrawCursor = io.WantCaptureMouse;  // last frame's: over or dragging the overlay
+        io.MouseDrawCursor = false;
     }
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
