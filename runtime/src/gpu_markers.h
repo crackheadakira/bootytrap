@@ -136,12 +136,14 @@ inline void (*bvh_snapshot_check)(bool stalled) = nullptr;
 // as they are when it runs, which the title may have refilled by then (sp198)
 // DEBUG (BOOTYTRAP_DRAW_PROBE, set by the Vulkan device): before a draw's rendering scope, its user SGPRs and what they
 // point to, as the CPU and the GPU see it
-inline void (*draw_probe)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs) = nullptr;
+// Returns a device address for the draw's user-data slots 30-31 (BOOTYTRAP_MESH_CAPTURE), or 0.
+inline std::uint64_t (*draw_probe)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs) = nullptr;
 inline void (*table_snapshot)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs,
                               std::uint32_t slot, std::uint32_t command) = nullptr;
 inline void (*copy_snapshot)(std::uint64_t src_va, std::uint64_t dst_va, std::uint64_t size, std::uint32_t slot,
                              std::uint32_t command) = nullptr;
-inline bool make_host_buffer(VkDeviceSize size, VkBuffer& out, VkDeviceMemory& memory, void*& mapped);
+inline bool make_host_buffer(VkDeviceSize size, VkBuffer& out, VkDeviceMemory& memory, void*& mapped,
+                             VkDeviceAddress* address = nullptr);
 inline void free_host_buffer(VkBuffer buffer, VkDeviceMemory memory);
 inline std::mutex records_mutex;
 inline std::vector<ListRecord> records;
@@ -218,6 +220,7 @@ inline const char* kind_name(std::uint8_t kind) {
 
 // Creates the ring; the device must have VK_AMD_buffer_marker enabled.
 inline VkDevice g_device = VK_NULL_HANDLE;
+inline PFN_vkGetBufferDeviceAddress g_buffer_address = nullptr;
 inline PFN_vkCreateBuffer g_create_buffer = nullptr;
 inline PFN_vkGetBufferMemoryRequirements g_requirements_of = nullptr;
 inline PFN_vkAllocateMemory g_allocate = nullptr;
@@ -239,6 +242,7 @@ inline bool init(VkDevice device, PFN_vkGetDeviceProcAddr get, const VkPhysicalD
     copy_buffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(get(device, "vkCmdCopyBuffer"));
     pipeline_barrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(get(device, "vkCmdPipelineBarrier"));
     g_device = device;
+    g_buffer_address = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(get(device, "vkGetBufferDeviceAddress"));
     g_create_buffer = create_buffer;
     g_requirements_of = requirements_of;
     g_allocate = allocate;
@@ -857,11 +861,14 @@ inline void write_list_file(const std::string& dir, const ListRecord& r, std::ui
     BT_WARN("gpu markers", "list %llu's commands are in %s%s\n", (unsigned long long)r.serial, dir.c_str(), name);
 }
 
-inline bool make_host_buffer(VkDeviceSize size, VkBuffer& out, VkDeviceMemory& memory, void*& mapped) {
+// With `address`, the buffer is also a storage buffer shaders write through its device address.
+inline bool make_host_buffer(VkDeviceSize size, VkBuffer& out, VkDeviceMemory& memory, void*& mapped,
+                             VkDeviceAddress* address) {
     if (!g_device || !g_create_buffer) return false;
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = size;
     info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (address) info.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     if (g_create_buffer(g_device, &info, nullptr, &out) != VK_SUCCESS) return false;
     VkMemoryRequirements req{};
     g_requirements_of(g_device, out, &req);
@@ -874,6 +881,9 @@ inline bool make_host_buffer(VkDeviceSize size, VkBuffer& out, VkDeviceMemory& m
     VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     alloc.allocationSize = req.size;
     alloc.memoryTypeIndex = type;
+    VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    if (address) alloc.pNext = &flags;
     if (type == UINT32_MAX || g_allocate(g_device, &alloc, nullptr, &memory) != VK_SUCCESS) {
         g_destroy_buffer(g_device, out, nullptr);
         return false;
@@ -881,6 +891,12 @@ inline bool make_host_buffer(VkDeviceSize size, VkBuffer& out, VkDeviceMemory& m
     if (g_bind(g_device, out, memory, 0) != VK_SUCCESS || g_map(g_device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
         free_host_buffer(out, memory);
         return false;
+    }
+    if (address) {
+        if (!g_buffer_address) return false;
+        VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        bda.buffer = out;
+        *address = g_buffer_address(g_device, &bda);
     }
     return true;
 }

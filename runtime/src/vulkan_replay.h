@@ -4528,8 +4528,10 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             const GraphicsPipeline& graphics = *d.graphics;
             if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) rendering.pDepthAttachment = &depth;
             if (d.depth.id && (graphics.depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) rendering.pStencilAttachment = &depth;
-            if (gpu_markers::draw_probe)
-                gpu_markers::draw_probe(command_buffer, std::uintptr_t(draw->pipeline), draw->user_data.data());
+            const std::uint64_t capture_address =
+                gpu_markers::draw_probe
+                    ? gpu_markers::draw_probe(command_buffer, std::uintptr_t(draw->pipeline), draw->user_data.data())
+                    : 0;
             const auto* stat_indirect = std::get_if<ExecuteIndirect>(&command);
             const std::uint32_t stat_slot =
                 gpu_markers::draw_stat_pool && !prepared.statistics_segment_count && vk.begin_query && vk.end_query
@@ -4545,6 +4547,10 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
             data.heap_base = vk.heap_base;
             data.code_base = graphics.code_base;
+            if (capture_address) {  // slots no stage reads (BOOTYTRAP_MESH_CAPTURE)
+                data.s[30] = std::uint32_t(capture_address);
+                data.s[31] = std::uint32_t(capture_address >> 32);
+            }
             vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
             if (graphics.bindless_set) {
                 const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
