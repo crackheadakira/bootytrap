@@ -3593,6 +3593,155 @@ std::vector<std::pair<TableSnapshot, std::vector<std::uint8_t>>> table_snapshots
     return out;
 }
 
+// DEBUG (BOOTYTRAP_DRAW_PROBE=<part of a pipeline name>[,...]): for the draws whose pipeline name contains one of the
+// parts, at most one every 2 s and 12 in all, the user SGPRs; for each that looks like a 32-bit pointer, and each pair
+// that looks like a 64-bit one, the first 64 bytes the CPU sees there and, where those start with a buffer descriptor,
+// 64 bytes at its base. The same ranges are copied through the GPU window and compared 2 s later.
+struct DrawProbeRange {
+    std::string label;
+    std::uint64_t va = 0;
+    std::uint64_t at = 0;  // in the ring
+    std::vector<std::uint8_t> cpu;
+    std::chrono::steady_clock::time_point when;
+};
+std::mutex g_draw_probe_mutex;
+std::vector<DrawProbeRange> g_draw_probe_pending;
+VkBuffer g_draw_probe_ring = VK_NULL_HANDLE;
+VkDeviceMemory g_draw_probe_ring_memory = VK_NULL_HANDLE;
+const std::uint8_t* g_draw_probe_ring_mapped = nullptr;
+std::uint64_t g_draw_probe_ring_at = 0;
+constexpr std::uint64_t kDrawProbeRing = 1u << 20;
+constexpr std::uint64_t kDrawProbeBytes = 64;
+
+const std::vector<std::string>& draw_probe_parts() {
+    static const std::vector<std::string> parts = [] {
+        std::vector<std::string> out;
+        const char* v = std::getenv("BOOTYTRAP_DRAW_PROBE");
+        for (std::string rest = v ? v : ""; !rest.empty();) {
+            const std::size_t comma = rest.find(',');
+            if (comma) out.push_back(rest.substr(0, comma));
+            rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+        }
+        return out;
+    }();
+    return parts;
+}
+
+std::string probe_words(const std::uint8_t* bytes, std::size_t n) {
+    std::string out;
+    char w[12];
+    for (std::size_t i = 0; i + 4 <= n; i += 4) {
+        std::uint32_t x = 0;
+        std::memcpy(&x, bytes + i, 4);
+        std::snprintf(w, sizeof(w), "%s%08x", out.empty() ? "" : " ", x);
+        out += w;
+    }
+    return out;
+}
+
+bool probe_cpu_read(std::uint64_t va, std::vector<std::uint8_t>& out) {
+    out.assign(kDrawProbeBytes, 0);
+    SIZE_T got = 0;
+    return va >= 0x10000 && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va), out.data(),
+                                              out.size(), &got) && got == out.size();
+}
+
+void draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs) {
+    DeviceState* state = g_arena_state;
+    if (!state) return;
+    const std::string name = bootytrap::gpu_markers::pipeline_name(pipeline);
+    const auto& parts = draw_probe_parts();
+    if (std::none_of(parts.begin(), parts.end(), [&](const std::string& p) { return name.find(p) != std::string::npos; }))
+        return;
+    std::lock_guard lock(g_draw_probe_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    // The GPU's view of earlier probes, once their command buffers have long finished
+    for (auto it = g_draw_probe_pending.begin(); it != g_draw_probe_pending.end();) {
+        if (now - it->when < std::chrono::seconds(2)) {
+            ++it;
+            continue;
+        }
+        const std::uint8_t* gpu = g_draw_probe_ring_mapped + it->at;
+        if (std::memcmp(gpu, it->cpu.data(), it->cpu.size()) == 0)
+            BT_INFO("draw probe", "  %s 0x%llx: GPU same\n", it->label.c_str(), (unsigned long long)it->va);
+        else
+            BT_INFO("draw probe", "  %s 0x%llx: GPU %s\n", it->label.c_str(), (unsigned long long)it->va,
+                    probe_words(gpu, it->cpu.size()).c_str());
+        it = g_draw_probe_pending.erase(it);
+    }
+    static int probes = 0;
+    static auto last = now - std::chrono::seconds(10);
+    if (probes >= 12 || now - last < std::chrono::seconds(2)) return;
+    ++probes;
+    last = now;
+    if (!g_draw_probe_ring) {
+        void* mapped = nullptr;
+        if (!bootytrap::gpu_markers::make_host_buffer(kDrawProbeRing, g_draw_probe_ring, g_draw_probe_ring_memory,
+                                                      mapped))
+            return;
+        g_draw_probe_ring_mapped = static_cast<const std::uint8_t*>(mapped);
+    }
+    BT_INFO("draw probe", "draw %d of %s: sgprs %s\n", probes, name.substr(0, 120).c_str(),
+            probe_words(reinterpret_cast<const std::uint8_t*>(sgprs), 32 * 4).c_str());
+    std::vector<std::pair<std::string, std::uint64_t>> targets;
+    for (int i = 0; i < 32; ++i) {
+        if (sgprs[i] >= 0x10000 && sgprs[i] % 4 == 0) targets.push_back({"s" + std::to_string(i), sgprs[i]});
+        const std::uint64_t pair = sgprs[i] | (std::uint64_t(i < 31 ? sgprs[i + 1] : 0) << 32);
+        if (i < 31 && sgprs[i + 1] && (sgprs[i + 1] & 0xFFFF0000u) == 0 && pair % 4 == 0)
+            targets.push_back({"s" + std::to_string(i) + ":s" + std::to_string(i + 1), pair});
+    }
+    std::vector<VkBufferCopy> regions;
+    std::vector<std::size_t> buffers;
+    const auto probe = [&](const std::string& label, std::uint64_t va) {
+        DrawProbeRange r;
+        r.label = label;
+        r.va = va;
+        r.when = now;
+        if (!probe_cpu_read(va, r.cpu)) {
+            BT_INFO("draw probe", "  %s 0x%llx: CPU cannot read\n", label.c_str(), (unsigned long long)va);
+            return std::vector<std::uint8_t>{};
+        }
+        BT_INFO("draw probe", "  %s 0x%llx: CPU %s\n", label.c_str(), (unsigned long long)va,
+                probe_words(r.cpu.data(), r.cpu.size()).c_str());
+        const std::size_t index = std::size_t(va / DeviceState::Window::kBuffer);
+        const VkDeviceSize in = va % DeviceState::Window::kBuffer;
+        if (index < state->window.buffers.size() && in + kDrawProbeBytes <= DeviceState::Window::kBuffer) {
+            if (g_draw_probe_ring_at + kDrawProbeBytes > kDrawProbeRing) g_draw_probe_ring_at = 0;
+            r.at = g_draw_probe_ring_at;
+            g_draw_probe_ring_at += kDrawProbeBytes;
+            regions.push_back({in, r.at, kDrawProbeBytes});
+            buffers.push_back(index);
+            g_draw_probe_pending.push_back(r);
+        } else {
+            BT_INFO("draw probe", "  %s 0x%llx: outside the GPU window\n", label.c_str(), (unsigned long long)va);
+        }
+        return r.cpu;
+    };
+    for (const auto& [label, va] : targets) {
+        const std::vector<std::uint8_t> cpu = probe(label, va);
+        if (cpu.size() < 16) continue;
+        // A buffer descriptor (V#) at the pointer: base in word 0 and word 1's low 16 bits
+        std::uint32_t w0 = 0, w1 = 0;
+        std::memcpy(&w0, cpu.data(), 4);
+        std::memcpy(&w1, cpu.data() + 4, 4);
+        const std::uint64_t base = w0 | (std::uint64_t(w1 & 0xFFFF) << 32);
+        if (base >= 0x10000 && base % 4 == 0) probe(label + "->V#base", base);
+    }
+    if (regions.empty()) return;
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    bootytrap::gpu_markers::pipeline_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+                                             &before, 0, nullptr, 0, nullptr);
+    for (std::size_t k = 0; k < regions.size(); ++k)
+        bootytrap::gpu_markers::copy_buffer(cb, state->window.buffers[buffers[k]], g_draw_probe_ring, 1, &regions[k]);
+    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    after.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    after.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    bootytrap::gpu_markers::pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                                             1, &after, 0, nullptr, 0, nullptr);
+}
+
 // Every buffer copy the replay recorded lately: where from, where to, and what its source pages were at submit
 struct CopyRecord {
     std::uint64_t serial = 0;
@@ -15303,6 +15452,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         if (!bootytrap::gpu_markers::init(owned.device, vkGetDeviceProcAddr, memory))
             BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the marker ring could not be made\n");
         bootytrap::gpu_markers::dump_inputs = &dump_hung_dispatch;
+        if (!draw_probe_parts().empty()) bootytrap::gpu_markers::draw_probe = &draw_probe_record;
         if (!table_snapshot_prefixes().empty()) {
             bootytrap::gpu_markers::table_snapshot = &table_snapshot_record;
             BT_INFO("gpu markers", "BOOTYTRAP_TABLE_SNAPSHOT: tables of %zu shader prefixes copied before each dispatch\n",
