@@ -1698,7 +1698,7 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
     case 72: dg::log("L%u timestamp @0x%llx", self->id, a1); break;
     case 74: dg::log("L%u wait64 @0x%llx func %llu ref 0x%llx", self->id, a1, a2, a3); break;
     default:
-        dg::log("L%u slot %u (not forwarded) args 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx", self->id, slot, a1, a2, a3, a4, a5);
+        dg::log("L%u slot %u args 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx", self->id, slot, a1, a2, a3, a4, a5);
         break;
     }
 }
@@ -2051,6 +2051,14 @@ void diag_movies() {
 }
 
 bool g_diag_titles_dumped = false;  // this diagnostic run's or capture's title textures are queued
+// BOOTYTRAP_CAPTURE_TEXTURES=1: a capture also dumps every live title texture (thousands of files, gigabytes)
+bool diag_title_textures_wanted() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_TEXTURES");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
 
 // At each present: the dumps that are due are read back and summarised; F11 starts a capture of the next two frames
 // (bootytrap::diag::begin_capture), whose folder closes once their dumps are written.
@@ -2116,7 +2124,7 @@ void diag_after_present() {
         std::lock_guard lock(g_diag_mutex);
         const std::uint64_t now = dg::frame();
         if (!dg::selected(now)) g_diag_queued.clear();
-        if (dg::selected(now) && !g_diag_titles_dumped) {
+        if (dg::selected(now) && !g_diag_titles_dumped && diag_title_textures_wanted()) {
             g_diag_titles_dumped = true;
             g_diag_mutex.unlock();
             diag_queue_title_textures();
