@@ -12,6 +12,7 @@ mod joins;
 mod lds;
 mod mesh;
 mod pixel;
+mod rdna;
 mod valu16;
 mod valu_rare;
 mod vertex;
@@ -53,6 +54,7 @@ pub struct Info {
     pub params: Vec<u32>,
     /// --wave64-emulate made it exact on any subgroup size
     pub emulated: bool,
+    pub rdna_profile: bool,
     /// Device features of the shader clocks it reads
     pub clocks: Vec<&'static str>,
     /// Lanes past the thread counts in push dwords 36..38 return at entry: a DispatchX with USE_THREAD_DIMENSIONS runs
@@ -67,6 +69,33 @@ pub enum Fma {
     Glsl,
     Khr,
     Exact,
+}
+
+thread_local! {
+    static RDNA_PROFILE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+static DEFAULT_RDNA_PROFILE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_default_rdna_profile(on: bool) {
+    DEFAULT_RDNA_PROFILE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn with_rdna_profile<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    RDNA_PROFILE.with(|profile| {
+        struct Restore<'a>(&'a std::cell::Cell<Option<bool>>, Option<bool>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _restore = Restore(profile, profile.replace(Some(on)));
+        f()
+    })
+}
+
+fn rdna_profile() -> bool {
+    RDNA_PROFILE.with(|profile| {
+        profile.get().unwrap_or_else(|| DEFAULT_RDNA_PROFILE.load(std::sync::atomic::Ordering::Relaxed))
+    })
 }
 
 static EMULATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

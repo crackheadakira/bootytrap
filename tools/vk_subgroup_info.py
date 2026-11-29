@@ -67,6 +67,8 @@ RDNA2_DEVICE_IDS = ((0x73A0, 0x73FF), (0x7420, 0x743F), (0x163F, 0x163F), (0x143
                     (0x1506, 0x1506), (0x164E, 0x164E), (0x13C0, 0x13C0))
 DRIVER_PROPS_SIZE = 536     # sizeof(VkPhysicalDeviceDriverProperties): 16 + driverID + 2 x char[256] + version, padded
 BARY_FEATURES_SIZE = 24     # sizeof(VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR): 16 + one VkBool32
+VK_DRIVER_ID_MESA_RADV = 3
+VK_SUBGROUP_FEATURE_ARITHMETIC_BIT = 0x4
 VK_SHADER_STAGE_COMPUTE_BIT = 0x20
 VK_SHADER_STAGE_MESH_BIT_EXT = 0x80
 VK_QUEUE_GRAPHICS_BIT = 1
@@ -287,7 +289,8 @@ def query(*, stage_caps=False) -> dict:
             if rank > chosen_rank:
                 chosen_rank = rank
                 chosen = (dev_name,
-                          subgroup.subgroupSize, subgroup.supportedStages, sg.minSubgroupSize, sg.maxSubgroupSize,
+                          subgroup.subgroupSize, subgroup.supportedStages, subgroup.supportedOperations,
+                          sg.minSubgroupSize, sg.maxSubgroupSize,
                           sg.requiredSubgroupSizeStages, sg.maxComputeWorkgroupSubgroups,
                           bool(u32(f13, F13_SUBGROUP_SIZE_CONTROL)),
                           bool(u32(bary, 16)) and u32(drv, 16) != VK_DRIVER_ID_MOLTENVK,
@@ -301,7 +304,7 @@ def query(*, stage_caps=False) -> dict:
                     "the runtime needs matches"
                 )
             raise RuntimeError("no Vulkan 1.3 GPU with the features and graphics queue the runtime needs")
-        (name, subgroup_size, supported_stages, lo, hi, required_stages, max_workgroup_subgroups,
+        (name, subgroup_size, supported_stages, supported_ops, lo, hi, required_stages, max_workgroup_subgroups,
          sgc, per_vertex, max_push_constants_size, vendor, device, driver) = chosen
         compute_required = bool(required_stages & VK_SHADER_STAGE_COMPUTE_BIT)
         mesh_required = bool(required_stages & VK_SHADER_STAGE_MESH_BIT_EXT)
@@ -311,6 +314,12 @@ def query(*, stage_caps=False) -> dict:
         default_64 = subgroup_size == 64
         compute64 = compute_supported and (default_64 or (can_require_64 and compute_required))
         mesh64 = mesh_supported and (default_64 or (can_require_64 and mesh_required))
+        compute32 = compute_supported and (
+            subgroup_size == 32 or (sgc and compute_required and lo <= 32 <= hi))
+        rdna2_radv = (vendor == AMD_VENDOR_ID and driver == VK_DRIVER_ID_MESA_RADV
+                      and any(lo <= device <= hi for lo, hi in RDNA2_DEVICE_IDS))
+        rdna_profile_supported = (rdna2_radv and compute32 and compute64
+                                  and bool(supported_ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT))
         result = {
             "device": name,
             "subgroup_size": subgroup_size,
@@ -322,6 +331,7 @@ def query(*, stage_caps=False) -> dict:
             "compute_in_supported_stages": compute_supported,
             "mesh_in_supported_stages": mesh_supported,
             "native64_compute": compute64,
+            "rdna_profile_supported": rdna_profile_supported,
             "native64": compute64 and mesh64,
             "per_vertex_inputs": per_vertex,
             "max_push_constants_size": max_push_constants_size,

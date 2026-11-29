@@ -229,6 +229,37 @@ class Rdna2AmdWindowsTest(unittest.TestCase):
         self.assertTrue(self.decide(real_format(("AMD Radeon RX 6700", 64, ALL)), self.RX6700, mode="on")[0])
 
 
+class ShaderProfileTest(unittest.TestCase):
+    def test_rdna_opt_in_and_auto_rollout_gate(self):
+        with mock.patch.object(make_game, "runtime_gpu_info",
+                               return_value={"rdna_profile_supported": True}) as probe:
+            self.assertEqual(make_game.resolve_shader_profile("auto"), "portable")
+            self.assertEqual(make_game.resolve_shader_profile("portable"), "portable")
+            probe.assert_not_called()
+            self.assertEqual(make_game.resolve_shader_profile("rdna"), "rdna")
+            with mock.patch.object(make_game, "RDNA_PROFILE_AUTO_ENABLED", True):
+                self.assertEqual(make_game.resolve_shader_profile("auto"), "rdna")
+
+    def test_unknown_or_ineligible_device_keeps_portable(self):
+        for gpu in ({}, {"rdna_profile_supported": False}):
+            with self.subTest(gpu=gpu), mock.patch.object(make_game, "runtime_gpu_info", return_value=gpu), \
+                    mock.patch.object(make_game, "RDNA_PROFILE_AUTO_ENABLED", True), \
+                    mock.patch.object(make_game, "fail", side_effect=SystemExit(1)):
+                self.assertEqual(make_game.resolve_shader_profile("auto"), "portable")
+                with self.assertRaises(SystemExit):
+                    make_game.resolve_shader_profile("rdna")
+
+    def test_profile_only_rebuild_can_keep_carved_inputs(self):
+        before = json.dumps({"tools": "current", "wave64_emulate": False})
+        rdna = json.dumps({"tools": "current", "wave64_emulate": False, "shader_profile": "rdna"})
+        changed = json.dumps({"tools": "changed", "wave64_emulate": False, "shader_profile": "rdna"})
+        self.assertTrue(make_game.profile_only_change(before, rdna))
+        self.assertTrue(make_game.profile_only_change(rdna, before))
+        self.assertFalse(make_game.profile_only_change(before, changed))
+        self.assertFalse(make_game.profile_only_change(rdna, rdna))
+        self.assertFalse(make_game.profile_only_change("broken", rdna))
+
+
 class KeepEmulatedFlagTest(unittest.TestCase):
     """Only the default auto may keep emulated shaders; an explicit on or off is taken as given."""
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::enums::{
     AddressingModel, Capability, Decoration, Dim, ExecutionMode, ExecutionModel, ImageFormat,
@@ -6,6 +6,8 @@ use super::enums::{
 };
 
 pub type Id = u32;
+
+type Expression = (u32, Id, [u32; 5]);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
@@ -44,6 +46,9 @@ pub struct Module {
     globals: Vec<u32>,
     pub code: Vec<u32>,
     interned: HashMap<Key, Id>,
+    block_bitcasts: HashMap<(Id, Id), Id>,
+    block_expressions: HashMap<Expression, Id>,
+    block_label: Id,
     // Function code instructions that write memory or variables: stores, image writes, atomics
     pub effects: usize,
 }
@@ -64,6 +69,55 @@ fn writes_memory(op: Op) -> bool {
             | Op::AtomicUMin
             | Op::AtomicSMax
             | Op::AtomicUMax
+    )
+}
+
+// These use only SSA operands or literals. Memory operations and subgroup operations are excluded.
+fn reusable(op: Op) -> bool {
+    matches!(
+        op,
+        Op::AccessChain
+            | Op::Bitcast
+            | Op::UConvert
+            | Op::SConvert
+            | Op::FConvert
+            | Op::ConvertFToU
+            | Op::ConvertFToS
+            | Op::ConvertUToF
+            | Op::ConvertSToF
+            | Op::CompositeExtract
+            | Op::CompositeConstruct
+            | Op::IAdd
+            | Op::ISub
+            | Op::IMul
+            | Op::IEqual
+            | Op::INotEqual
+            | Op::ULessThan
+            | Op::ULessThanEqual
+            | Op::UGreaterThan
+            | Op::UGreaterThanEqual
+            | Op::SLessThan
+            | Op::SLessThanEqual
+            | Op::SGreaterThan
+            | Op::SGreaterThanEqual
+            | Op::FOrdLessThan
+            | Op::FOrdGreaterThan
+            | Op::FOrdEqual
+            | Op::IsNan
+            | Op::IsInf
+            | Op::LogicalAnd
+            | Op::LogicalOr
+            | Op::LogicalNot
+            | Op::Select
+            | Op::ShiftRightLogical
+            | Op::ShiftRightArithmetic
+            | Op::ShiftLeftLogical
+            | Op::BitwiseAnd
+            | Op::BitwiseOr
+            | Op::BitwiseXor
+            | Op::BitFieldUExtract
+            | Op::BitFieldSExtract
+            | Op::BitFieldInsert
     )
 }
 
@@ -194,6 +248,12 @@ impl Module {
         self.intern(Key::Function(ret), Op::TypeFunction, &[ret], false)
     }
 
+    pub fn literal_ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.interned.iter().filter_map(|(key, &id)| {
+            matches!(key, Key::Constant(..) | Key::True | Key::False).then_some(id)
+        })
+    }
+
     pub fn constant(&mut self, ty: Id, value: u32) -> Id {
         self.intern(Key::Constant(ty, value), Op::Constant, &[ty, value], true)
     }
@@ -225,8 +285,17 @@ impl Module {
     }
 
     pub fn emit(&mut self, opcode: Op, operands: &[u32]) {
+        if opcode == Op::Label {
+            self.block_bitcasts.clear();
+            self.block_expressions.clear();
+            self.block_label = operands[0];
+        }
         self.effects += usize::from(writes_memory(opcode));
         words(&mut self.code, opcode, operands);
+    }
+
+    pub fn block_label(&self) -> Id {
+        self.block_label
     }
 
     /// An array type of its own, never shared: a layout decoration on another array of the same shape stays off it
@@ -388,8 +457,89 @@ impl Module {
         words(&mut self.extensions, Op::Extension, &string(name));
     }
 
+    /// Reuse a cast, or its original value on a round trip, within one SPIR-V block.
+    pub fn bitcast(&mut self, from: Id, to: Id, value: Id) -> Id {
+        if let Some(&cast) = self.block_bitcasts.get(&(value, to)) {
+            return cast;
+        }
+        let cast = self.value(Op::Bitcast, to, &[value]);
+        self.block_bitcasts.insert((value, to), cast);
+        self.block_bitcasts.insert((cast, from), value);
+        cast
+    }
+
+    /// Remove stores superseded before any read within the same block.
+    /// The supplied variables must be private to the invocation and accessed only by direct loads and stores.
+    pub fn remove_overwritten_stores(&mut self, variables: impl IntoIterator<Item = Id>) {
+        let variables: HashSet<_> = variables.into_iter().collect();
+        let mut pending = HashMap::new();
+        let mut overwritten = HashSet::new();
+        let mut offset = 0;
+        while offset < self.code.len() {
+            let header = self.code[offset];
+            let len = (header >> 16) as usize;
+            let op = header & 0xffff;
+            if op == Op::Label.word() {
+                pending.clear();
+            } else if op == Op::Load.word() {
+                pending.remove(&self.code[offset + 3]);
+            } else if op == Op::Store.word() {
+                let ptr = self.code[offset + 1];
+                if len != 3 {
+                    pending.remove(&ptr);
+                } else if variables.contains(&ptr) {
+                    if let Some(previous) = pending.insert(ptr, offset) {
+                        overwritten.insert(previous);
+                    }
+                }
+            }
+            offset += len;
+        }
+        if overwritten.is_empty() {
+            return;
+        }
+        let (mut read, mut write) = (0, 0);
+        while read < self.code.len() {
+            let len = (self.code[read] >> 16) as usize;
+            if !overwritten.contains(&read) {
+                self.code.copy_within(read..read + len, write);
+                write += len;
+            }
+            read += len;
+        }
+        self.code.truncate(write);
+    }
+
     /// A value-producing instruction in function code
     pub fn value(&mut self, opcode: Op, ty: Id, operands: &[u32]) -> Id {
+        if reusable(opcode) && operands.len() <= 5 {
+            return self.reuse_expression(opcode, ty, operands);
+        }
+        self.emit_value(opcode, ty, operands)
+    }
+
+    /// All GLSL extended instructions used by the shader emitter return a value without side effects.
+    pub fn glsl_value(&mut self, ty: Id, set: Id, inst: super::enums::Glsl, operands: &[Id]) -> Id {
+        let mut args = [0; 5];
+        args[..2].copy_from_slice(&[set, inst.word()]);
+        args[2..2 + operands.len()].copy_from_slice(operands);
+        self.reuse_expression(Op::ExtInst, ty, &args[..2 + operands.len()])
+    }
+
+    fn reuse_expression(&mut self, opcode: Op, ty: Id, operands: &[u32]) -> Id {
+        let mut args = [0; 5];
+        args[..operands.len()].copy_from_slice(operands);
+        // Include the operand count because an instruction can end with literal zero.
+        let key = (opcode.word() | ((operands.len() as u32) << 16), ty, args);
+        if let Some(&id) = self.block_expressions.get(&key) {
+            return id;
+        }
+        let id = self.emit_value(opcode, ty, operands);
+        self.block_expressions.insert(key, id);
+        id
+    }
+
+    fn emit_value(&mut self, opcode: Op, ty: Id, operands: &[u32]) -> Id {
         self.effects += usize::from(writes_memory(opcode));
         let id = self.id();
         // The hardware rounds each float operation on its own; a driver must not fuse or reorder them
@@ -425,5 +575,75 @@ impl Module {
             out.extend_from_slice(part);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expressions_reuse_values_without_reusing_loads_or_crossing_blocks() {
+        let mut m = Module::new();
+        let ty = m.int(32, false);
+        let ptr = m.id();
+        let label = m.id();
+        m.emit(Op::Label, &[label]);
+        let x = m.value(Op::Load, ty, &[ptr]);
+        let y = m.value(Op::Load, ty, &[ptr]);
+        assert_ne!(x, y);
+        let sum = m.value(Op::IAdd, ty, &[x, y]);
+        assert_eq!(m.value(Op::IAdd, ty, &[x, y]), sum);
+        let next = m.id();
+        m.emit(Op::Label, &[next]);
+        assert_ne!(m.value(Op::IAdd, ty, &[x, y]), sum);
+    }
+
+    #[test]
+    fn bitcasts_are_reused_only_within_their_block() {
+        let mut m = Module::new();
+        let uint = m.int(32, false);
+        let float = m.float(32);
+        let bits = m.constant(uint, 0xff80_0001);
+        let first = m.id();
+        m.emit(Op::Label, &[first]);
+
+        let value = m.bitcast(uint, float, bits);
+        assert_eq!(m.bitcast(uint, float, bits), value);
+        assert_eq!(m.bitcast(float, uint, value), bits);
+        assert_eq!(m.code.len(), 6);
+
+        let next = m.id();
+        m.emit(Op::Label, &[next]);
+        assert_ne!(m.bitcast(uint, float, bits), value);
+        assert_eq!(m.code.len(), 12);
+    }
+
+    #[test]
+    fn overwritten_stores_respect_loads_blocks_and_pointer_kind() {
+        let mut m = Module::new();
+        let register = m.id();
+        let external = m.id();
+        let uint = m.int(32, false);
+        let a = m.constant(uint, 1);
+        let b = m.constant(uint, 2);
+        let first = m.id();
+        let next = m.id();
+
+        m.emit(Op::Label, &[first]);
+        m.emit(Op::Store, &[register, a]);
+        m.emit(Op::Store, &[register, b]);
+        m.value(Op::Load, uint, &[register]);
+        m.emit(Op::Store, &[register, a]);
+        m.emit(Op::Store, &[external, a]);
+        m.emit(Op::Store, &[external, b]);
+        m.emit(Op::Branch, &[next]);
+        m.emit(Op::Label, &[next]);
+        m.emit(Op::Store, &[register, b]);
+
+        let mut expected = m.code.clone();
+        expected.drain(2..5);
+        m.remove_overwritten_stores([register]);
+        assert_eq!(m.code, expected);
     }
 }

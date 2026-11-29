@@ -820,7 +820,8 @@ def pipeline_check_prerequisite(runtime_selected: bool = False) -> str:
 
 
 def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | None = None, *,
-              emulate: bool = False, keep_emulated: bool = False, jobs: int = 1) -> None:
+              emulate: bool = False, keep_emulated: bool = False, jobs: int = 1,
+              shader_profile: str = "portable") -> None:
     """Find every missing prerequisite before a long build starts, and list them all at once."""
     if "runtime" in stages and runtime_build:
         absent = [n for n in RUNTIME_FILES if not os.path.isfile(os.path.join(runtime_build, n))]
@@ -874,7 +875,8 @@ def preflight(stages: list, work: str, wav: bool = False, runtime_build: str | N
     os.makedirs(work, exist_ok=True)
     free_gb = shutil.disk_usage(work).free / 2**30
     need_gb = sum(need.values())
-    if free_gb < need_gb and need.get("shaders") and shader_outputs_reusable(work, emulate, keep_emulated):
+    if (free_gb < need_gb and need.get("shaders")
+            and shader_outputs_reusable(work, emulate, keep_emulated, **profile_args(shader_profile))):
         log(f"preflight: the shaders in {work} can be reused; not counting their {need['shaders']} GB")
         need_gb -= need["shaders"]
     # A rerun writes its outputs over the earlier run's in <work>/shaders, so only the rest of the estimate is new
@@ -1166,7 +1168,8 @@ def disassembly_status(dxbc: str, signature: str) -> tuple[bool, bool, set[str]]
     return bool(done) and listings == expected, True, expected
 
 
-def shader_outputs_reusable(work: str, emulate: bool, keep_emulated: bool) -> bool:
+def shader_outputs_reusable(work: str, emulate: bool, keep_emulated: bool, *,
+                            shader_profile: str = "portable") -> bool:
     """Check whether the shader stage can resume without carving, unpacking or translating again."""
     sh = os.path.join(work, "shaders")
     dxbc = os.path.join(sh, "dxbc")
@@ -1177,6 +1180,7 @@ def shader_outputs_reusable(work: str, emulate: bool, keep_emulated: bool) -> bo
         return False
     had = read_shader_setting(os.path.join(spirv, "wave64_emulate.txt"), default="off")
     return (had == requested_shader_mode(had, emulate, keep_emulated)
+            and read_shader_setting(os.path.join(spirv, "shader_profile.txt"), default="portable") == shader_profile
             and read_shader_setting(os.path.join(spirv, "translator_flags.txt")) == ""
             and read_shader_setting(os.path.join(spirv, "translation_sources.sha256"))
             == translation_sources_digest()
@@ -1208,7 +1212,7 @@ def translated_index_is_empty(index: str) -> bool:
 
 
 def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulated: bool = False,
-            executable: str = "") -> None:
+            executable: str = "", *, shader_profile: str = "portable") -> None:
     src = os.path.join(game, "shaders.rpf")
     sh = os.path.join(work, "shaders")
     dxbc = os.path.join(sh, "dxbc")
@@ -1287,6 +1291,10 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
         log(f"shaders: wave64 emulation is now {want} (the shaders were translated with it {had}): "
             "translating again")
         drop(translated)
+    profile_file = os.path.join(spirv, "shader_profile.txt")
+    if os.path.isfile(translated) and read_shader_setting(profile_file, default="portable") != shader_profile:
+        log(f"shaders: profile changed to {shader_profile}, translating again")
+        drop(translated)
     # A folder translated with the dropped fallback flags (docs/rdna2spirv_rust.md) records them here
     flags_file = os.path.join(spirv, "translator_flags.txt")
     had_flags = read_shader_setting(flags_file)
@@ -1311,18 +1319,33 @@ def shaders(game: str, work: str, jobs: int, emulate: bool = False, keep_emulate
             f.write("\n")
         with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
             f.write(sources + "\n")
-        rust_translate(disasm, spirv, emulate)
+        with open(profile_file, "w", encoding="utf-8", newline="\n") as f:
+            f.write(shader_profile + "\n")
+        rust_translate(disasm, spirv, emulate, **profile_args(shader_profile))
     verify_translation_completeness(dxbc, spirv)
-    exe_shaders(game, work, signature, executable, emulate=emulate)
-    bvh_shaders(game, work, signature, emulate=emulate)
-    fspx_shaders(game, work, signature, emulate=emulate, jobs=jobs)
+    exe_shaders(game, work, signature, executable, emulate=emulate, **profile_args(shader_profile))
+    bvh_shaders(game, work, signature, emulate=emulate, **profile_args(shader_profile))
+    fspx_shaders(game, work, signature, emulate=emulate, jobs=jobs, **profile_args(shader_profile))
     log("shaders: done")
+
+
+def profile_only_change(previous: str, current: str) -> bool:
+    """The saved settings can still certify carved inputs when only the backend changed."""
+    try:
+        old, new = json.loads(previous), json.loads(current)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    return (old.pop("shader_profile", "portable") != new.pop("shader_profile", "portable")
+            and old == new)
 
 
 EXE_TOOLS = ("shader_carve.py", "fssm_unpack.py", "shader_disasm.py", "fssm_program_keys.py")   # with TRANSLATION_SOURCES
 
 
-def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulate: bool = False) -> None:
+def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulate: bool = False, *,
+                shader_profile: str = "portable") -> None:
     """The shaders the executable embeds (docs/embedded_shaders.md): effects RAGE keeps in the image, their programs
     stored as is or deflated (SGD5 records). shader_carve.py --raw carves both into <work>/shaders/exe; they are
     unpacked, disassembled and translated into <work>/shaders/spirv/exe, where the runtime's shader library finds them
@@ -1339,21 +1362,26 @@ def exe_shaders(game: str, work: str, mc_signature: str, executable: str, emulat
     settings_file = os.path.join(spirv, "exe_build.json")
     settings = json.dumps({"image": file_sha256(image), "tools": sources_digest(TOOLS, EXE_TOOLS),
                            "translator": translation_sources_digest(),
-                           "llvm": mc_signature, "wave64_emulate": emulate},
+                           "llvm": mc_signature, "wave64_emulate": emulate, "shader_profile": shader_profile},
                           sort_keys=True)
-    if read_shader_setting(settings_file) == settings and os.path.isfile(translated) and os.path.isfile(keys):
+    previous = read_shader_setting(settings_file)
+    if previous == settings and os.path.isfile(translated) and os.path.isfile(keys):
         return
-    log(f"shaders: carving and translating the shaders {executable} embeds")
-    drop(translated, settings_file)
-    for folder in (carve, spirv):
-        if os.path.isdir(folder):
-            shutil.rmtree(folder)
-    py("shader_carve.py", image, carve, "--raw")
-    py("fssm_unpack.py", carve, "--carve-index", os.path.join(carve, "index.json"))
-    py("shader_disasm.py", os.path.join(carve, "fssm"), "--unpack-index", os.path.join(carve, "fssm_index.json"),
-       "--out", os.path.join(carve, "disasm"), "--mcpu", "gfx1013", "--jobs", 1)
-    py("fssm_program_keys.py", os.path.join(carve, "fssm"))
-    rust_translate(os.path.join(carve, "disasm"), spirv, emulate)
+    if profile_only_change(previous, settings) and os.path.isdir(os.path.join(carve, "disasm")) and os.path.isfile(keys):
+        log(f"shaders: translating exe with profile {shader_profile} from existing listings")
+        drop(translated)
+    else:
+        log(f"shaders: carving and translating the shaders {executable} embeds")
+        drop(translated, settings_file)
+        for folder in (carve, spirv):
+            if os.path.isdir(folder):
+                shutil.rmtree(folder)
+        py("shader_carve.py", image, carve, "--raw")
+        py("fssm_unpack.py", carve, "--carve-index", os.path.join(carve, "index.json"))
+        py("shader_disasm.py", os.path.join(carve, "fssm"), "--unpack-index", os.path.join(carve, "fssm_index.json"),
+           "--out", os.path.join(carve, "disasm"), "--mcpu", "gfx1013", "--jobs", 1)
+        py("fssm_program_keys.py", os.path.join(carve, "fssm"))
+    rust_translate(os.path.join(carve, "disasm"), spirv, emulate, **profile_args(shader_profile))
     with open(settings_file, "w", encoding="utf-8", newline="\n") as f:
         f.write(settings + "\n")
 
@@ -1362,7 +1390,8 @@ BVH_DLL = "XboxBvhBuilder.dll"
 BVH_TOOLS = ("pe_shader_containers.py", "fssm_unpack.py", "shader_disasm.py")   # with TRANSLATION_SOURCES
 
 
-def bvh_shaders(game: str, work: str, mc_signature: str, emulate: bool = False) -> None:
+def bvh_shaders(game: str, work: str, mc_signature: str, emulate: bool = False, *,
+                shader_profile: str = "portable") -> None:
     """The compute shaders XboxBvhBuilder.dll embeds (the raytracing acceleration-structure builder): its DXBC
     containers carry the console program as XBCH, which fssm_unpack.py turns into FSSM, so they take the corpus path
     into <work>/shaders/spirv/bvh, where the runtime's shader library loads their index. Runs whole; reused while the
@@ -1377,20 +1406,25 @@ def bvh_shaders(game: str, work: str, mc_signature: str, emulate: bool = False) 
     settings_file = os.path.join(spirv, "bvh_build.json")
     settings = json.dumps({"image": file_sha256(image), "tools": sources_digest(TOOLS, BVH_TOOLS),
                            "translator": translation_sources_digest(),
-                           "llvm": mc_signature, "wave64_emulate": emulate},
+                           "llvm": mc_signature, "wave64_emulate": emulate, "shader_profile": shader_profile},
                           sort_keys=True)
-    if read_shader_setting(settings_file) == settings and os.path.isfile(translated):
+    previous = read_shader_setting(settings_file)
+    if previous == settings and os.path.isfile(translated):
         return
-    log(f"shaders: extracting and translating the shaders {BVH_DLL} embeds")
-    drop(translated, settings_file)
-    for folder in (carve, spirv):
-        if os.path.isdir(folder):
-            shutil.rmtree(folder)
-    py("pe_shader_containers.py", image, "--extract", carve)
-    py("fssm_unpack.py", carve, "--carve-index", os.path.join(carve, "index.json"))
-    py("shader_disasm.py", os.path.join(carve, "fssm"), "--unpack-index", os.path.join(carve, "fssm_index.json"),
-       "--out", os.path.join(carve, "disasm"), "--mcpu", "gfx1013", "--jobs", 1)
-    rust_translate(os.path.join(carve, "disasm"), spirv, emulate)
+    if profile_only_change(previous, settings) and os.path.isdir(os.path.join(carve, "disasm")):
+        log(f"shaders: translating bvh with profile {shader_profile} from existing listings")
+        drop(translated)
+    else:
+        log(f"shaders: extracting and translating the shaders {BVH_DLL} embeds")
+        drop(translated, settings_file)
+        for folder in (carve, spirv):
+            if os.path.isdir(folder):
+                shutil.rmtree(folder)
+        py("pe_shader_containers.py", image, "--extract", carve)
+        py("fssm_unpack.py", carve, "--carve-index", os.path.join(carve, "index.json"))
+        py("shader_disasm.py", os.path.join(carve, "fssm"), "--unpack-index", os.path.join(carve, "fssm_index.json"),
+           "--out", os.path.join(carve, "disasm"), "--mcpu", "gfx1013", "--jobs", 1)
+    rust_translate(os.path.join(carve, "disasm"), spirv, emulate, **profile_args(shader_profile))
     with open(settings_file, "w", encoding="utf-8", newline="\n") as f:
         f.write(settings + "\n")
 
@@ -1408,7 +1442,8 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def fspx_settings(dll: str, mc_signature: str, emulate: bool, archive: str = "") -> str:
+def fspx_settings(dll: str, mc_signature: str, emulate: bool, archive: str = "", *,
+                  shader_profile: str = "portable") -> str:
     """What the FSPX outputs depend on, as one line: the DLL, shaders.rpf (when the game has it), the unpacking and
     translating tools, llvm-mc and the wave64 mode."""
     tools = hashlib.sha256()
@@ -1416,7 +1451,7 @@ def fspx_settings(dll: str, mc_signature: str, emulate: bool, archive: str = "")
         tools.update(f"{name}\0".encode() + bytes.fromhex(file_sha256(os.path.join(TOOLS, name))))
     settings = {"dll": file_sha256(dll), "tools": tools.hexdigest(),
                 "translator": translation_sources_digest(),
-                "llvm_mc": mc_signature, "wave64_emulate": bool(emulate)}
+                "llvm_mc": mc_signature, "wave64_emulate": bool(emulate), "shader_profile": shader_profile}
     if archive:
         settings["archive"] = file_sha256(archive)
     return json.dumps(settings, sort_keys=True)
@@ -1432,7 +1467,8 @@ def fspx_cache_complete(spirv: str) -> bool:
     return isinstance(index, dict) and bool(index) and all(os.path.isfile(os.path.join(spirv, name + ".spv")) for name in index)
 
 
-def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False, jobs: int = 1) -> None:
+def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False, jobs: int = 1, *,
+                shader_profile: str = "portable") -> None:
     """The native compute programs (docs/fspx.md): the FidelityFX DLL's and the title's own, which shaders.rpf keeps
     in a native program store that tools/fspx_rpf_extract.py extracts as FSPX payloads into <work>/shaders/fspx-rpf.
     tools/fspx_unpack.py unpacks and disassembles both into <work>/shaders/fspx, rdna2spirv.py translates them (on
@@ -1452,28 +1488,33 @@ def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
     archive = os.path.join(game, FSPX_ARCHIVE)
     if not os.path.isfile(archive):
         archive = ""
-    settings = fspx_settings(dll, mc_signature, emulate, archive)
-    if read_shader_setting(settings_file) == settings and fspx_cache_complete(spirv):
+    settings = fspx_settings(dll, mc_signature, emulate, archive, **profile_args(shader_profile))
+    previous = read_shader_setting(settings_file)
+    if previous == settings and fspx_cache_complete(spirv):
         return
-    log(f"shaders: unpacking and translating the FSPX programs of {FSPX_DLL}" +
-        (f" and {FSPX_ARCHIVE}" if archive else ""))
-    drop(translated, settings_file)
-    # A program that no longer translates must not keep a module from the run before.
-    for folder, suffixes in ((os.path.join(unpacked, "disasm"), (".s",)), (spirv, (".spv", ".spvasm"))):
-        if os.path.isdir(folder):
-            with os.scandir(folder) as entries:
-                for entry in entries:
-                    if entry.name.endswith(suffixes) and entry.is_file(follow_symlinks=False):
-                        os.unlink(entry.path)
-    inputs = [dll]
-    if archive:
-        extracted = os.path.join(work, "shaders", "fspx-rpf")
-        if os.path.isdir(extracted):
-            shutil.rmtree(extracted)
-        py("fspx_rpf_extract.py", archive, "--out", extracted)
-        inputs.append(extracted)
-    py("fspx_unpack.py", *inputs, "--out", unpacked, "--disasm", "--jobs", jobs)
-    rust_translate(os.path.join(unpacked, "disasm"), spirv, emulate)
+    if profile_only_change(previous, settings) and os.path.isdir(os.path.join(unpacked, "disasm")):
+        log(f"shaders: translating fspx with profile {shader_profile} from existing listings")
+        drop(translated)
+    else:
+        log(f"shaders: unpacking and translating the FSPX programs of {FSPX_DLL}" +
+            (f" and {FSPX_ARCHIVE}" if archive else ""))
+        drop(translated, settings_file)
+        # A program that no longer translates must not keep a module from the run before.
+        for folder, suffixes in ((os.path.join(unpacked, "disasm"), (".s",)), (spirv, (".spv", ".spvasm"))):
+            if os.path.isdir(folder):
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if entry.name.endswith(suffixes) and entry.is_file(follow_symlinks=False):
+                            os.unlink(entry.path)
+        inputs = [dll]
+        if archive:
+            extracted = os.path.join(work, "shaders", "fspx-rpf")
+            if os.path.isdir(extracted):
+                shutil.rmtree(extracted)
+            py("fspx_rpf_extract.py", archive, "--out", extracted)
+            inputs.append(extracted)
+        py("fspx_unpack.py", *inputs, "--out", unpacked, "--disasm", "--jobs", jobs)
+    rust_translate(os.path.join(unpacked, "disasm"), spirv, emulate, **profile_args(shader_profile))
     clash = fspx_key_clash(spirv)
     if clash:
         drop(translated)   # the runtime must not load an index whose keys pick between different modules
@@ -1587,6 +1628,25 @@ def wave64_emulate(mode: str) -> bool:
     return wave64_settings(mode)[0]
 
 
+# Enable auto selection only after the cold RADV timing and correctness gates pass.
+RDNA_PROFILE_AUTO_ENABLED = False
+
+
+def resolve_shader_profile(mode: str) -> str:
+    if mode == "portable" or (mode == "auto" and not RDNA_PROFILE_AUTO_ENABLED):
+        return "portable"
+    if runtime_gpu_info().get("rdna_profile_supported") is True:
+        return "rdna"
+    if mode == "rdna":
+        fail("--shader-profile rdna requires a probed RADV RDNA2 GPU with native wave32, wave64, "
+             "and compute subgroup arithmetic.")
+    return "portable"
+
+
+def profile_args(profile: str) -> dict:
+    return {} if profile == "portable" else {"shader_profile": profile}
+
+
 def runtime_gpu_info() -> dict:
     """tools/vk_subgroup_info.py's answer for the GPU the runtime would use; {} when it can't tell."""
     try:
@@ -1656,12 +1716,15 @@ def rust_translator() -> str:
     return _RUST_EXE[0]
 
 
-def rust_translate(disasm: str, spirv: str, emulate: bool = False) -> None:
+def rust_translate(disasm: str, spirv: str, emulate: bool = False, *,
+                   shader_profile: str = "portable") -> None:
     """The Rust translator over a folder of listings, all cores: every module checked with spirv-val, index.json
     renamed into place when all are done; then the partner stubs. An index without its stubs is withdrawn, so a run
     stopped in between translates again."""
     need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
     extra = ["--wave64-emulate"] if emulate else []
+    if shader_profile != "portable":
+        extra.extend(["--shader-profile", shader_profile])
     log(f"  rdna2spirv2 {disasm} --out {spirv}" + "".join(" " + x for x in extra))
     run([rust_translator(), disasm, "--out", spirv, *extra])
     try:
@@ -2372,7 +2435,7 @@ def _invoke_stage(name: str, fn) -> None:
 
 def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, wav: bool, jobs: int,
                      runtime_build: str | None, emulate: bool, keep_emulated: bool,
-                     overlap: bool = True) -> None:
+                     overlap: bool = True, shader_profile: str = "portable") -> None:
     """Run build stages after check. With overlap=True (default), shaders/assets/runtime share the machine and
     pipelines starts once shaders (and a selected runtime rebuild) are ready. With overlap=False, stages run in order."""
     cpu_heavy = [s for s in ("shaders", "assets") if s in stages]
@@ -2383,7 +2446,7 @@ def run_build_stages(stages: list, *, game: str, work: str, out: str, v: dict, w
 
     def fn_shaders():
         shaders(game, work, shader_jobs, emulate=emulate, keep_emulated=keep_emulated,
-                executable=v.get("expected_exe", ""))
+                executable=v.get("expected_exe", ""), **profile_args(shader_profile))
 
     def fn_assets():
         assets(game, work, wav, jobs, dump_jobs=dump_jobs)
@@ -2494,6 +2557,8 @@ def main() -> int:
                     help="a Windows build of runtime/ (gta6rt.exe and gta6rt_tls_host.dll) for the runtime stage "
                          "instead of building it (off Windows: instead of the clang-cl + xwin cross-build); "
                          "on Windows, also use vk_pipeline_check.exe from DIR if present")
+    ap.add_argument("--shader-profile", choices=("auto", "portable", "rdna"), default="auto",
+                    help="select the shader translation profile (RDNA compute is currently opt-in)")
     ap.add_argument("--wave64-emulate", choices=WAVE64_MODES, default="auto",
                     help="translate wave64 compute and mesh shaders to be exact on any subgroup size (needed on "
                          "32-wide GPUs: NVIDIA, Intel). auto (default) checks GPU subgroup support and prefers "
@@ -2561,6 +2626,9 @@ def main() -> int:
             stages = [s for s in stages if s not in WINDOWS_ONLY]
             log(f"{', '.join(WINDOWS_ONLY)}: left out, the cross-build needs {'; '.join(lacking)} "
                 "(or pass --runtime-build)")
+    shader_profile = resolve_shader_profile(a.shader_profile) if "shaders" in stages else "portable"
+    if "shaders" in stages:
+        log(f"shaders: translation profile {shader_profile} (requested {a.shader_profile})")
     emulate, keep_emulated = (wave64_settings(a.wave64_emulate) if "shaders" in stages
                               else (False, a.wave64_emulate == "auto"))
     overlap = True
@@ -2570,7 +2638,8 @@ def main() -> int:
         cfg = bootytrap_tui.run_setup(a.jobs, default_overlap=True)
         a.jobs = bootytrap_tui.clamp_jobs(cfg.jobs)
         overlap = cfg.overlap
-    preflight(stages, work, a.wav, runtime_build, emulate=emulate, keep_emulated=keep_emulated, jobs=a.jobs)
+    preflight(stages, work, a.wav, runtime_build, emulate=emulate, keep_emulated=keep_emulated, jobs=a.jobs,
+              **profile_args(shader_profile))
     if not a.out and icloud_documents():
         for note in icloud_default_notes():
             log(note)
@@ -2583,12 +2652,12 @@ def main() -> int:
             tui_board.set_summary(f"build 0% · {', '.join(build_stages)}")
             run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
                              runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                             overlap=overlap)
+                             overlap=overlap, **profile_args(shader_profile))
             tui_board.set_summary(f"finished in {(time.time() - t0) / 60:.0f} min")
     else:
         run_build_stages(stages, game=game, work=work, out=out, v=v, wav=a.wav, jobs=a.jobs,
                          runtime_build=runtime_build, emulate=emulate, keep_emulated=keep_emulated,
-                         overlap=overlap)
+                         overlap=overlap, **profile_args(shader_profile))
     log(f"finished in {(time.time() - t0) / 60:.0f} min")
     return 0
 

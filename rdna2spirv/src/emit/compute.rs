@@ -49,6 +49,7 @@ pub struct Lower<'a> {
     glsl: Option<Id>,
     heap_base: Option<Id>,
     regs: HashMap<Reg, Id>,
+    rdna: Option<super::rdna::ScalarProof>,
     atoms: HashSet<Atom>,
     atom_vars: HashMap<Atom, Id>,
 
@@ -63,6 +64,7 @@ pub struct Lower<'a> {
     lane: Option<Id>,
     /// A lane's bit by the mask words it was read from (lane_bit)
     pub(super) bit_src: HashMap<Id, (Id, Option<Id>)>,
+    pub(super) flushed_f32: (Id, HashMap<Id, Id>),
     /// --wave64-emulate: the exchange state
     pub(super) emu: Option<super::emulate::Emu>,
     /// The clock features s_memtime (shaderSubgroupClock) and s_memrealtime (shaderDeviceClock) need
@@ -317,6 +319,7 @@ pub fn compute_module(
         glsl: None,
         heap_base: None,
         regs: HashMap::new(),
+        rdna: (cs.is_some() && !emulate && super::rdna_profile()).then(Default::default),
         atoms,
         atom_vars: HashMap::new(),
         kept: st.restored.values().copied().collect(),
@@ -394,6 +397,7 @@ pub fn compute_module(
         uses_code_base: false,
         code_start: src.code_start,
         bit_src: HashMap::new(),
+        flushed_f32: Default::default(),
         emu: None,
         clocks: BTreeSet::new(),
     };
@@ -449,6 +453,12 @@ pub fn compute_module(
     if l.frag.is_some() {
         l.pixel_finish();
     }
+    if let Some(proof) = &l.rdna {
+        let literals: Vec<_> = l.m.literal_ids().collect();
+        proof.simplify(&mut l.m.code, literals);
+    }
+    // Register storage is private to each invocation and only accessed by direct loads and stores.
+    l.m.remove_overwritten_stores(l.regs.values().copied());
     let body = std::mem::replace(&mut l.m.code, saved);
     if !l.unsupported.is_empty() {
         return Err(format!(
@@ -739,9 +749,7 @@ impl Lower<'_> {
                 s
             }
         };
-        let mut ops = vec![set, inst.word()];
-        ops.extend_from_slice(args);
-        self.m.value(Op::ExtInst, ty, &ops)
+        self.m.glsl_value(ty, set, inst, args)
     }
 
     pub fn select_u(&mut self, c: Id, a: Id, b: Id) -> Id {
@@ -759,11 +767,11 @@ impl Lower<'_> {
     }
 
     pub fn tof(&mut self, x: Id) -> Id {
-        self.m.value(Op::Bitcast, self.t.float, &[x])
+        self.m.bitcast(self.t.uint, self.t.float, x)
     }
 
     pub fn tou(&mut self, x: Id) -> Id {
-        self.m.value(Op::Bitcast, self.t.uint, &[x])
+        self.m.bitcast(self.t.float, self.t.uint, x)
     }
 
     fn reg_var(&mut self, r: Reg) -> Id {
@@ -789,7 +797,11 @@ impl Lower<'_> {
         // A scalar register the same in every lane that reads it (VIctory's join rules): the compiler is told so,
         // or a per-lane join makes it treat everything computed from it as vector work
         if self.emu.is_none() && (matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c < 128)) {
-            x = self.first_lane_value(ty, x);
+            let load = x;
+            x = self.first_lane_value(ty, load);
+            if let Some(proof) = &mut self.rdna {
+                proof.reloads.insert(x, (var, load));
+            }
         }
         self.cache.insert(r, x);
         x
@@ -925,9 +937,8 @@ impl Lower<'_> {
         };
         let k31 = self.u(31);
         let sh = self.uop(Op::BitwiseAnd, &[lane, k31]);
-        let t = self.uop(Op::ShiftRightLogical, &[word, sh]);
         let one = self.u(1);
-        let bit = self.uop(Op::BitwiseAnd, &[t, one]);
+        let bit = self.uop(Op::BitFieldUExtract, &[word, sh, one]);
         self.ne0(bit)
     }
 
@@ -1000,6 +1011,7 @@ impl Lower<'_> {
                 0
             } + self.emu.as_ref().map_or(0, |e| e.dwords()),
             emulated: self.emu.is_some(),
+            rdna_profile: self.rdna.is_some(),
             clocks: self.clocks.iter().copied().collect(),
             ..Default::default()
         };
@@ -1219,7 +1231,11 @@ impl Lower<'_> {
                     let p = self
                         .m
                         .value(Op::AccessChain, pc_uint, &[self.push, zero, idx]);
-                    Some(self.m.value(Op::Load, self.t.uint, &[p]))
+                    let value = self.m.value(Op::Load, self.t.uint, &[p]);
+                    if let Some(proof) = &mut self.rdna {
+                        proof.entry_values.insert(value);
+                    }
+                    Some(value)
                 }
                 Reg::S(c) if u32::from(c) >= user && u32::from(c) - user < tgid.len() as u32 => {
                     let w = *wg.get_or_insert_with(|| {
@@ -1449,35 +1465,84 @@ impl Lower<'_> {
             .collect();
         preds.sort_unstable();
         preds.dedup();
+        if preds.is_empty() {
+            return;
+        }
         let cf = self.get_raw(CAME_FROM);
+        let (any, first) = if self.rdna.is_some() && preds.len() < (1 << 26) {
+            self.rdna_join_lane(cf, &preds)
+        } else {
+            self.portable_join_lane(cf, preds)
+        };
         for r in regs {
             let x = self.get_raw(r);
-            let mut acc = x;
-            for &q in &preds {
+            let ty = if r == Reg::Scc {
+                self.t.bool
+            } else {
+                self.t.uint
+            };
+            let shared = if self.half_wave {
+                self.shuffle(ty, x, first)
+            } else {
+                let scope = self.u(Scope::Subgroup.word());
+                self.m
+                    .value(Op::GroupNonUniformBroadcast, ty, &[scope, x, first])
+            };
+            let merged = self.m.value(Op::Select, ty, &[any, shared, x]);
+            self.set(r, merged);
+        }
+    }
+
+    fn portable_join_lane(&mut self, cf: Id, preds: Vec<usize>) -> (Id, Id) {
+        let elections: Vec<_> = preds
+            .into_iter()
+            .map(|q| {
                 let kq = self.u(q as u32);
                 let on = self.bop(Op::IEqual, &[cf, kq]);
                 let (lo, hi) = self.ballot(on);
-                let any = {
-                    let w = self.uop(Op::BitwiseOr, &[lo, hi]);
-                    self.ne0(w)
+                let mask = if self.wave64 {
+                    self.uop(Op::BitwiseOr, &[lo, hi])
+                } else {
+                    lo
                 };
+                let any = self.ne0(mask);
                 let first = self.lowest_lane(lo, hi);
-                let ty = if r == Reg::Scc {
-                    self.t.bool
-                } else {
-                    self.t.uint
-                };
-                let v = if self.half_wave {
-                    self.shuffle(ty, x, first)
-                } else {
-                    let scope = self.u(Scope::Subgroup.word());
-                    self.m
-                        .value(Op::GroupNonUniformBroadcast, ty, &[scope, x, first])
-                };
-                acc = self.m.value(Op::Select, ty, &[any, v, acc]);
-            }
-            self.set(r, acc);
+                (any, first)
+            })
+            .collect();
+        let (&(mut any, mut first), later) = elections.split_first().unwrap();
+        for &(present, lane) in later {
+            first = self.select_u(present, lane, first);
+            any = self.bop(Op::LogicalOr, &[present, any]);
         }
+        (any, first)
+    }
+
+    fn rdna_join_lane(&mut self, cf: Id, preds: &[usize]) -> (Id, Id) {
+        let zero = self.u(0);
+        let mut priority = zero;
+        for (rank, &pred) in preds.iter().enumerate() {
+            let pred = self.u(pred as u32);
+            let present = self.bop(Op::IEqual, &[cf, pred]);
+            let rank = self.u(((rank as u32) + 1) << 6);
+            priority = self.select_u(present, rank, priority);
+        }
+        // Nonzero ranks sort by predecessor first, then prefer the lowest lane.
+        let lane = self.lane_index();
+        let last = self.u(63);
+        let reverse = self.uop(Op::ISub, &[last, lane]);
+        // Ineligible lanes have rank zero. If no lane has a higher rank, their low bits
+        // still elect a valid active lane for the broadcast that the caller discards.
+        let candidate = self.uop(Op::BitwiseOr, &[priority, reverse]);
+        let scope = self.u(Scope::Subgroup.word());
+        self.need(Capability::GroupNonUniformArithmetic);
+        let winner = self
+            .m
+            .value(Op::GroupNonUniformUMax, self.t.uint, &[scope, 0, candidate]);
+        let any = self.bop(Op::UGreaterThan, &[winner, last]);
+        let reverse = self.uop(Op::BitwiseAnd, &[winner, last]);
+        let first = self.uop(Op::ISub, &[last, reverse]);
+        (any, first)
     }
 
     // At a divergent loop's merge: every scalar register the loop writes from the lane that ran the most

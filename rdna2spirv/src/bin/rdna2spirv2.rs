@@ -379,6 +379,18 @@ fn produce_one(
 
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
+    for (i, arg) in argv.iter().enumerate() {
+        if arg == "--shader-profile" {
+            match argv.get(i + 1).map(String::as_str) {
+                Some("rdna") => emit::set_default_rdna_profile(true),
+                Some("portable") => emit::set_default_rdna_profile(false),
+                _ => {
+                    eprintln!("--shader-profile expects portable or rdna");
+                    std::process::exit(2);
+                }
+            }
+        }
+    }
     if argv.iter().any(|a| a == "--wave64-emulate") {
         rdna2spirv::emit::set_emulate_wave64(true);
     }
@@ -399,7 +411,7 @@ fn main() {
     if let Some(i) = argv.iter().position(|a| a == "--out") {
         let (Some(dir), Some(out)) = (argv.get(1), argv.get(i + 1)) else {
             eprintln!(
-                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate]"
+                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--shader-profile portable|rdna]"
             );
             std::process::exit(2);
         };
