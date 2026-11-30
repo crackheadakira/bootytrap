@@ -9,6 +9,11 @@ pub use rdna2spirv::interp::{Config, Module, Run};
 /// The module of tests/fixtures/<name>.s, a compute program of `threads` x 1 x 1 with `user_sgprs`, checked by
 /// spirv-val
 pub fn translate(name: &str, threads: u32, wave64: bool, user_sgprs: u32) -> Vec<u32> {
+    translate_with(name, threads, wave64, user_sgprs, false)
+}
+
+/// translate, with the TG_SIZE system SGPR after the user SGPRs and TGID_X when `tg_size`
+pub fn translate_with(name: &str, threads: u32, wave64: bool, user_sgprs: u32, tg_size: bool) -> Vec<u32> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(format!("{name}.s"));
@@ -18,7 +23,7 @@ pub fn translate(name: &str, threads: u32, wave64: bool, user_sgprs: u32) -> Vec
         tgid: vec![0],
         tid: 0,
         size: [threads, 1, 1],
-        tg_size: false,
+        tg_size,
         lds_bytes: 0,
     };
     let src = front::compute_of_text(name, &text, wave64, cs)

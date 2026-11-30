@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::HashMap;
 
-use common::{run, translate, v_sharp, words_at};
+use common::{run, translate, translate_with, v_sharp, words_at};
 use rdna2spirv::spirv::enums::{Glsl, Op};
 
 const OUT: u64 = 0x1000;
@@ -318,4 +318,15 @@ fn scalar_constants_survive_swaps_spills_and_joins() {
         .count();
     // s11 and s9 after the join are constants, not reloads (10 without known.rs)
     assert_eq!(first_lane, 8);
+}
+
+// 64 threads in wave32: each half reads its own wave index from [24:20] and [11:6], the wave count from [5:0]
+#[test]
+fn tg_size_wave_index_in_both_fields() {
+    let m = translate_with("tg_size_wave32", 64, false, 4, true);
+    let mem = run(&m, 64, 32, &out_push(), HashMap::new());
+    for (i, lane) in lanes(&mem, 64, 4).iter().enumerate() {
+        let wave = (i / 32) as u32;
+        assert_eq!(lane[..3], [Some(wave), Some(wave << 6), Some(2)], "lane {i}");
+    }
 }
