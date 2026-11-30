@@ -1,5 +1,6 @@
 // DEBUG: the list probe's per-draw snapshots: resources, buffers, targets, draws and step inputs.
 #include "d3d12/xs/proxy.h"
+#include "memory/descriptor_read.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -378,16 +379,8 @@ void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) 
             }
             const std::size_t n = std::size_t(t.count) * d3d12::descriptor_size / 4;
             std::vector<std::uint32_t> w(n, 0);
-            std::uint64_t heap_va = 0, heap_bytes = 0;
-            const void* title = nullptr;
-            if (!d3d12::diag_read_placed_title(t.va, w.data(), n * 4, &heap_va, &heap_bytes, &title)) {
-                for (std::size_t d = 0; d < n; d += d3d12::descriptor_size / 4) {
-                    SIZE_T got = 0;
-                    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(std::uintptr_t(t.va) + d * 4),
-                                           w.data() + d, d3d12::descriptor_size, &got))
-                        break;
-                }
-            }
+            const rt::memory::ReadResult read =
+                rt::memory::read_table(t.va, w.data(), n * 4, rt::memory::TableSide::truth);
             // The raw words, for an offline replay of the step (the decoded lines below drop fields it needs)
             {
                 std::uint64_t h = 1469598103934665603ull;
@@ -404,8 +397,8 @@ void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) 
                         std::fwrite(w.data(), 4, w.size(), f);
                         std::fclose(f);
                     }
-                dg::log("L%u STEP %u table[%u] (s%u) 0x%x words %zu: %s", self->id, step, p, bound->sgpr[p], t.va, w.size(),
-                        nm);
+                dg::log("L%u STEP %u table[%u] (s%u) 0x%x words %zu: %s [%s]", self->id, step, p, bound->sgpr[p], t.va,
+                        w.size(), nm, rt::memory::source_name(read.source));
             }
             for (std::size_t q = 0; q + 4 <= n; q += 4) {
                 const std::uint32_t* v = w.data() + q;

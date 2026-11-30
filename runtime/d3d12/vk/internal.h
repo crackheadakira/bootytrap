@@ -35,6 +35,8 @@
 
 #include <vulkan/vulkan_win32.h>
 #include "memory/title_memory.h"
+#include "memory/descriptor_read.h"
+#include "memory/initial_contents.h"
 #include "diag/bvh_probe.h"
 #include "core/switches.h"
 #ifdef _MSC_VER
@@ -100,6 +102,7 @@ void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint
 bool sync_title_arena(std::uint64_t va, std::uint64_t size);
 bool mirror_in_arena(const std::uint8_t* mirror);
 void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_t size);
+bool title_readable(std::uint64_t source, std::uint64_t size);
 extern std::mutex g_referenced_mutex;
 extern std::unordered_set<std::uint64_t> g_referenced_pages;
 void take_pending_references(std::unordered_set<std::uint64_t>& out);

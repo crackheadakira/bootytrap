@@ -4,48 +4,92 @@
 namespace rt::d3d12 {
 // ---- the diagnostic run (diag/diag_log.h) ----
 
-std::string diag_describe_va(std::uint64_t va) {
-    char text[160];
+namespace {
+using rt::memory::ReadResult;
+using rt::memory::Source;
+using rt::memory::VaInfo;
+using rt::memory::VaKind;
+
+VaInfo classify_va(std::uint64_t va, std::uint64_t) {
+    VaInfo info;
+    info.va = va;
     {
         std::shared_lock lock(g_mirrors_mutex);
         for (const TitleMirror& m : g_mirrors)
             if (va >= m.va && va < m.va + m.size) {
-                std::snprintf(text, sizeof(text), "mirror 0x%llx+0x%llx", (unsigned long long)m.va,
-                              (unsigned long long)(va - m.va));
-                return text;
+                info.kind = VaKind::mirror;
+                info.gpu = mirror_in_arena(m.mirror) ? Source::arena : Source::window_slot;
+                info.base = m.va;
+                info.size = m.size;
+                return info;
             }
     }
     {
         std::lock_guard lock(g_title_arena_mutex);
-        if (const auto it = g_title_arena_pages.find(va / (64 * 1024)); it != g_title_arena_pages.end())
-            return it->second ? "title page copied into the arena" : "title page the arena could not take";
+        if (const auto it = g_title_arena_pages.find(va / (64 * 1024)); it != g_title_arena_pages.end()) {
+            info.kind = it->second ? VaKind::title_arena_page : VaKind::title_arena_refused;
+            info.gpu = it->second ? Source::arena : Source::none;
+            return info;
+        }
     }
     DeviceState* state = g_arena_state;
     if (state && state->context) {
         bootytrap::ResourceId id = 0;
         std::uint64_t start = 0, size = 0;
         if (state->context->buffer_resource_at(va, id, start, size)) {
-            std::snprintf(text, sizeof(text), "layer buffer %p +0x%llx of 0x%llx", reinterpret_cast<void*>(id),
-                          (unsigned long long)(va - start), (unsigned long long)size);
-            return text;
+            info.kind = VaKind::layer_buffer;
+            info.gpu = Source::layer_resource;
+            info.resource = reinterpret_cast<std::uint64_t>(reinterpret_cast<void*>(id));
+            info.base = start;
+            info.size = size;
+            return info;
         }
     }
     if (state && va / DeviceState::Window::kBuffer < state->window.buffers.size()) {
         // Diagnostics only: the maps are read without their flush-side locks
         const auto& w = state->window;
         const std::uint64_t page = va & ~(DeviceState::Window::kPage - 1);
-        const char* kind = w.direct.count(page)      ? "title slab page"
-                           : w.bound.count(page)     ? "title page bound (copied slot)"
-                           : w.cpu_pages.count(page) ? "title CPU page bound"
-                           : w.mapped.count(page)    ? "title page mapped, not bound yet"
-                                                     : "nothing bound";
-        std::snprintf(text, sizeof(text), "GPU window: %s", kind);
-        return text;
+        const Source unbound = page < w.arena_bound ? Source::arena : Source::zeros;
+        info.kind = w.direct.count(page)      ? VaKind::window_slab
+                    : w.bound.count(page)     ? VaKind::window_bound
+                    : w.cpu_pages.count(page) ? VaKind::window_cpu_page
+                    : w.mapped.count(page)    ? VaKind::window_mapped
+                                              : VaKind::window_unbound;
+        info.gpu = info.kind == VaKind::window_slab        ? Source::title_slab
+                   : info.kind == VaKind::window_bound    ? Source::window_slot
+                   : info.kind == VaKind::window_cpu_page ? Source::title_cpu
+                                                          : unbound;
+        return info;
     }
     MEMORY_BASIC_INFORMATION mbi{};
     const bool title = VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT;
-    return title ? "UNBACKED (title memory the GPU never sees)" : "UNBACKED (not even title memory)";
+    info.kind = title ? VaKind::unbacked_title : VaKind::unbacked;
+    return info;
 }
+
+ReadResult read_title_va(std::uint64_t va, void* out, std::size_t n) {
+    // A table in a placed heap: the title's bytes, what the GPU reads where the heap is on slab pages (the arena's CPU
+    // address and the heap's shadow both miss descriptors the title copies in raw, sp303/sp313)
+    std::uint64_t heap_va = 0, heap_bytes = 0;
+    const void* title = nullptr;
+    if (diag_read_placed_title(va, out, n, &heap_va, &heap_bytes, &title)) return {Source::placed_heap_title, n, true};
+    SIZE_T got = 0;
+    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va), out, n, &got) && got == n)
+        return {Source::title_cpu, n, true};
+    return {};
+}
+
+ReadResult read_arena(std::uint64_t va, void* out, std::size_t n) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->arena.mapped || va + n > state->arena.size || !state->arena_backed(va, n)) return {};
+    std::memcpy(out, state->arena.mapped + va, n);
+    return {Source::arena, n, true};
+}
+
+const rt::memory::VaResolver kVaResolver{&classify_va, &read_title_va, &read_arena, &title_readable, &read_table_view};
+// From the start: each answer checks for the arena's device itself, as the functions it replaced did
+const bool kVaResolverSet = (rt::memory::set_va_resolver(&kVaResolver), true);
+}  // namespace
 
 // DEBUG: how much of the window's bound title memory the GPU reads as memory, and how much only backs textures; and
 // how much of the mirrors is ever referenced (docs/sparse_gpu_va.md section 6). Lower bounds for "referenced": the
@@ -92,13 +136,6 @@ void residency_report() {
             "buffers, %llu MiB both, %llu MiB neither | mirrors: %llu MiB, %llu MiB referenced | %llu MiB referenced "
             "in all, %zu texture ranges\n", mib(bound), mib(texture_only), mib(buffer_only), mib(both), mib(neither),
             (unsigned long long)(mirror_bytes >> 20), mib(mirror_referenced), mib(referenced.size()), textures.size());
-}
-
-bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes) {
-    DeviceState* state = g_arena_state;
-    if (!state || !state->arena.mapped || va + bytes > state->arena.size || !state->arena_backed(va, bytes)) return false;
-    std::memcpy(out, state->arena.mapped + va, bytes);
-    return true;
 }
 
 // DEBUG: pages a replay asked for (gpu_markers::save_pages), as the GPU sees them, appended to the dump's index
@@ -434,21 +471,10 @@ std::string probe_words(const std::uint8_t* bytes, std::size_t n) {
 }
 
 // The CPU's bytes at a console VA: title memory, or a title-placed descriptor heap's own bytes
-bool probe_cpu_read(std::uint64_t va, std::vector<std::uint8_t>& out) {
+rt::memory::ReadResult probe_cpu_read(std::uint64_t va, std::vector<std::uint8_t>& out) {
     out.assign(kDrawProbeBytes, 0);
-    SIZE_T got = 0;
-    if (va < 0x10000) return false;
-    // A table in a placed heap: the title's bytes, what the GPU reads where the heap is on slab pages (the arena's CPU
-    // address and the heap's shadow both miss descriptors the title copies in raw, sp303/sp313)
-    {
-        std::uint64_t heap_va = 0, heap_bytes = 0;
-        const void* title = nullptr;
-        if (diag_read_placed_title(va, out.data(), out.size(), &heap_va, &heap_bytes, &title)) return true;
-    }
-    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va), out.data(), out.size(), &got) &&
-        got == out.size())
-        return true;
-    return read_placed_title(va, out.data(), out.size());
+    if (va < 0x10000) return {};
+    return rt::memory::read_title(va, out.data(), out.size());
 }
 
 // BOOTYTRAP_MESH_CAPTURE=1: a probed draw also gets a buffer's address in user-data slots 30-31, where a mesh shader
@@ -576,7 +602,8 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
         r.va = va;
         r.when = now;
         // Memory the CPU cannot read is still compared: the GPU side then shows what the shader gets there
-        const bool cpu_ok = probe_cpu_read(va, r.cpu);
+        const rt::memory::ReadResult cpu_read = probe_cpu_read(va, r.cpu);
+        const bool cpu_ok = cpu_read.complete;
         if (dumping && cpu_ok) {
             char nm[64];
             std::snprintf(nm, sizeof nm, "_%llx.bin", (unsigned long long)va);
@@ -586,8 +613,8 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
             }
         }
         if (cpu_ok)
-            BT_INFO("draw probe", "  %s 0x%llx: CPU %s\n", label.c_str(), (unsigned long long)va,
-                    probe_words(r.cpu.data(), r.cpu.size()).c_str());
+            BT_INFO("draw probe", "  %s 0x%llx: CPU (%s) %s\n", label.c_str(), (unsigned long long)va,
+                    rt::memory::source_name(cpu_read.source), probe_words(r.cpu.data(), r.cpu.size()).c_str());
         else
             BT_INFO("draw probe", "  %s 0x%llx: CPU cannot read\n", label.c_str(), (unsigned long long)va);
         const std::size_t index = std::size_t(va / DeviceState::Window::kBuffer);

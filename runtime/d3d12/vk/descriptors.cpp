@@ -304,7 +304,8 @@ void collect_table_buffers(std::uint64_t table, unsigned count, std::unordered_m
     std::vector<std::uint8_t> copy(std::size_t(count) * descriptor_size);
     static auto& scanned = bootytrap::stats::named("table_buffers.scanned_bytes");
     scanned.fetch_add(std::int64_t(copy.size()), std::memory_order_relaxed);
-    if (!read_placed_title(table, copy.data(), copy.size())) copy_readable(copy.data(), table, copy.size());
+    if (read_placed_title(table, copy.data(), copy.size()) == rt::memory::Source::none)
+        copy_readable(copy.data(), table, copy.size());
     for (unsigned i = 0; i < count; ++i) {
         std::uint32_t d[4];
         std::memcpy(d, copy.data() + std::size_t(i) * descriptor_size, sizeof(d));
@@ -373,17 +374,18 @@ void watch_descriptor_write(std::uint64_t va, const std::uint8_t* bytes, std::si
 }
 
 // The title-side bytes at arena VA `va` when a placed descriptor heap covers [va, va + bytes)
-bool read_placed_title(std::uint64_t va, std::uint8_t* out, std::size_t bytes) {
+rt::memory::Source read_placed_title(std::uint64_t va, std::uint8_t* out, std::size_t bytes) {
+    using rt::memory::Source;
     DeviceState* state = g_arena_state;
-    if (!state || !state->arena.mapped) return false;
+    if (!state || !state->arena.mapped) return Source::none;
     std::lock_guard lock(g_placed_heaps_mutex);
     for (const PlacedHeap& h : g_placed_heaps) {
         const std::uint64_t start = std::uint64_t(h.arena - state->arena.mapped);
         if (va < start || va + bytes > start + h.bytes) continue;
         std::memcpy(out, (h.direct ? h.shadow.get() : h.cpu) + (va - start), bytes);
-        return true;
+        return h.direct ? Source::placed_heap_shadow : Source::placed_heap_title;
     }
-    return false;
+    return Source::none;
 }
 
 void mirror_placed(std::uintptr_t cpu, std::size_t bytes) {
@@ -1485,6 +1487,36 @@ bool diag_read_placed_title(std::uint64_t va, void* out, std::size_t bytes, std:
         return true;
     }
     return false;
+}
+
+rt::memory::ReadResult read_table_view(std::uint64_t table_va, void* out, std::size_t n, rt::memory::TableSide side,
+                                       rt::memory::PlacedHeapRange* heap) {
+    using rt::memory::Source;
+    using rt::memory::TableSide;
+    if (side == TableSide::gpu_now) return rt::memory::read_gpu(table_va, out, n);
+    auto* bytes = static_cast<std::uint8_t*>(out);
+    if (side == TableSide::fast) {
+        if (const Source source = read_placed_title(table_va, bytes, n); source != Source::none)
+            return {source, n, true};
+        copy_readable(bytes, table_va, n);
+        return {Source::title_cpu, n, title_readable(table_va, n)};
+    }
+    rt::memory::PlacedHeapRange found;
+    if (diag_read_placed_title(table_va, out, n, &found.va, &found.bytes, &found.title)) {
+        if (heap) *heap = found;
+        return {Source::placed_heap_title, n, true};
+    }
+    if (side == TableSide::placed_title) return {};
+    // A descriptor at a time: a read that runs into an unreadable page fails whole
+    std::size_t done = 0;
+    for (; done < n; done += descriptor_size) {
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(std::uintptr_t(table_va) + done),
+                               bytes + done, std::min<std::size_t>(descriptor_size, n - done), &got))
+            break;
+    }
+    done = std::min(done, n);
+    return {Source::title_cpu, done, done == n};
 }
 
 void sync_table_descriptors(std::uint64_t table, std::uint32_t count) {

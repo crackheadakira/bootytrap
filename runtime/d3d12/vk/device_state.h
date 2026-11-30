@@ -636,7 +636,7 @@ extern std::mutex g_image_ids_mutex;
 extern std::unordered_map<std::uint64_t, ID3D12Resource*> g_image_ids;
 const std::vector<std::string>& draw_probe_parts();
 
-bool read_placed_title(std::uint64_t va, std::uint8_t* out, std::size_t bytes);
+rt::memory::Source read_placed_title(std::uint64_t va, std::uint8_t* out, std::size_t bytes);
 std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs);
 void copy_snapshot_record(std::uint64_t src, std::uint64_t dst, std::uint64_t size, std::uint32_t slot,
                           std::uint32_t command);
@@ -646,6 +646,8 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
 
 bool diag_read_placed_title(std::uint64_t va, void* out, std::size_t bytes, std::uint64_t* heap_va, std::uint64_t* heap_bytes,
                             const void** title);
+rt::memory::ReadResult read_table_view(std::uint64_t table_va, void* out, std::size_t n, rt::memory::TableSide side,
+                                       rt::memory::PlacedHeapRange* heap);
 void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline);
 
 namespace vkd {

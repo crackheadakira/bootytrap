@@ -1,5 +1,6 @@
 // DEBUG: the list probe's diagnostic capture: dumps, the readback arena and pool, calls, tables, images, movies.
 #include "d3d12/xs/proxy.h"
+#include "memory/descriptor_read.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -324,7 +325,7 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
             std::uint32_t index = 0, gpu_index = 0;
             std::memcpy(&index, reinterpret_cast<const std::uint8_t*>(ib.BufferLocation) + (a3 + i) * isize, isize);
             char g[24];
-            if (rt::d3d12::diag_read_arena(ib.BufferLocation + (a3 + i) * isize, &gpu_index, isize))
+            if (rt::memory::read_gpu(ib.BufferLocation + (a3 + i) * isize, &gpu_index, isize).complete)
                 std::snprintf(g, sizeof(g), " %u", gpu_index);
             else
                 std::snprintf(g, sizeof(g), " ?");
@@ -349,7 +350,7 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
             std::uint32_t gpu[8] = {};
             const unsigned n = std::min(vb.StrideInBytes / 4, 8u);
             std::string gpu_words = " (no arena copy)";
-            if (rt::d3d12::diag_read_arena(vb.BufferLocation + vertex * vb.StrideInBytes, gpu, n * 4)) {
+            if (rt::memory::read_gpu(vb.BufferLocation + vertex * vb.StrideInBytes, gpu, n * 4).complete) {
                 gpu_words = std::memcmp(gpu, w, n * 4) == 0 ? " (arena copy identical)" : " ARENA DIFFERS:";
                 if (std::memcmp(gpu, w, n * 4) != 0)
                     for (unsigned k = 0; k < n; ++k) {
@@ -397,12 +398,12 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
         dg::log("L%u constants [%llu] x%llu at %llu:%s", self->id, a1, a2, a4, values.c_str());
         break;
     }
-    case 44: dg::log("L%u root CBV [%llu] = 0x%llx: %s", self->id, a1, a2, rt::d3d12::diag_describe_va(a2).c_str()); break;
+    case 44: dg::log("L%u root CBV [%llu] = 0x%llx: %s", self->id, a1, a2, rt::memory::classify(a2, 1).describe().c_str()); break;
     case 47: {
         const auto* v = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1);
         self->diag_ib = v ? *v : D3D12_INDEX_BUFFER_VIEW{};
         if (v) dg::log("L%u index buffer 0x%llx size %u fmt %u: %s", self->id, (unsigned long long)v->BufferLocation,
-                       v->SizeInBytes, unsigned(v->Format), v->BufferLocation ? rt::d3d12::diag_describe_va(v->BufferLocation).c_str() : "-");
+                       v->SizeInBytes, unsigned(v->Format), v->BufferLocation ? rt::memory::classify(v->BufferLocation, v->SizeInBytes).describe().c_str() : "-");
         else dg::log("L%u index buffer null", self->id);
         break;
     }
@@ -412,7 +413,7 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
             if (a1 + i == 0) self->diag_vb0 = v;
             dg::log("L%u vertex buffer [%llu] 0x%llx stride %u size %u: %s", self->id, a1 + i,
                     (unsigned long long)v.BufferLocation, v.StrideInBytes, v.SizeInBytes,
-                    v.BufferLocation ? rt::d3d12::diag_describe_va(v.BufferLocation).c_str() : "-");
+                    v.BufferLocation ? rt::memory::classify(v.BufferLocation, v.SizeInBytes).describe().c_str() : "-");
         }
         break;
     case 50: {
@@ -475,11 +476,15 @@ void diag_tables(const Probe& probe) {
         {  // DEBUG, uncommitted: both sides of the table's first 16 descriptors
             std::uint32_t arena[16 * 8] = {}, title[16 * 8] = {};
             const std::size_t bytes = 16 * rt::d3d12::descriptor_size;
-            const bool have_arena = bytes <= sizeof(arena) && rt::d3d12::diag_read_arena(table, arena, bytes);
-            std::uint64_t heap_va = 0, heap_bytes = 0;
-            const void* title_base = nullptr;
-            const bool placed = bytes <= sizeof(title) &&
-                                rt::d3d12::diag_read_placed_title(table, title, bytes, &heap_va, &heap_bytes, &title_base);
+            const bool have_arena =
+                bytes <= sizeof(arena) &&
+                rt::memory::read_table(table, arena, bytes, rt::memory::TableSide::gpu_now).complete;
+            rt::memory::PlacedHeapRange heap;
+            const bool placed =
+                bytes <= sizeof(title) &&
+                rt::memory::read_table(table, title, bytes, rt::memory::TableSide::placed_title, &heap).complete;
+            const std::uint64_t heap_va = heap.va;
+            const void* title_base = heap.title;
             unsigned arena_nonzero = 0, title_nonzero = 0, differ = 0;
             for (std::size_t w = 0; w < bytes / 4; ++w) {
                 arena_nonzero += arena[w] != 0;
@@ -492,13 +497,15 @@ void diag_tables(const Probe& probe) {
             dg::log("  table 0x%x: title nonzero words (descriptor.word):%s", table, nonzero.c_str());
             dg::log("  table 0x%x: arena %s, %u nonzero words; %s heap 0x%llx+0x%llx (title %p): %u nonzero words, %u differ;"
                     " title words %08x %08x %08x %08x %08x %08x %08x %08x",
-                    table, have_arena ? "read" : "unreadable", arena_nonzero, placed ? "placed" : "NO placed",
+                    table, have_arena ? "read [arena]" : "unreadable", arena_nonzero,
+                    placed ? "placed [placed_heap_title]" : "NO placed",
                     (unsigned long long)heap_va, (unsigned long long)(table - heap_va), title_base, title_nonzero,
                     differ, title[0], title[1], title[2], title[3], title[4], title[5], title[6], title[7]);
         }
         for (unsigned i = 0; i < 16; ++i) {
             std::uint32_t w[8];
-            if (!rt::d3d12::diag_read_arena(table + i * rt::d3d12::descriptor_size, w, sizeof(w))) break;
+            const std::uint64_t at = table + i * rt::d3d12::descriptor_size;
+            if (!rt::memory::read_table(at, w, sizeof(w), rt::memory::TableSide::gpu_now).complete) break;
             if (!w[0] && !w[1] && !w[2] && !w[3]) continue;
             if ((w[3] >> 28) >= 8) {
                 const std::uint64_t base = (std::uint64_t(w[0]) | std::uint64_t(w[1] & 0xff) << 32) << 8;
@@ -512,10 +519,10 @@ void diag_tables(const Probe& probe) {
                 const std::uint64_t base = std::uint64_t(w[0]) | std::uint64_t(w[1] & 0xffff) << 32;
                 const unsigned stride = (w[1] >> 16) & 0x3fff;
                 dg::log("  table 0x%x[%u] V# 0x%llx stride %u records %u: %s", table, i, (unsigned long long)base,
-                        stride, w[2], rt::d3d12::diag_describe_va(base).c_str());
+                        stride, w[2], rt::memory::classify(base, 1).describe().c_str());
                 float f[16] = {};  // DEBUG, uncommitted: what the GPU reads there (the arena at that VA)
-                if (rt::d3d12::diag_read_arena(base, f, sizeof(f)))
-                    dg::log("    data: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", f[0], f[1], f[2], f[3],
+                if (rt::memory::read_gpu(base, f, sizeof(f)).complete)
+                    dg::log("    data [arena]: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", f[0], f[1], f[2], f[3],
                             f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
             }
         }

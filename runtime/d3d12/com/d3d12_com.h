@@ -442,11 +442,9 @@ bool write_texture_regions(ID3D12Resource* resource, const TextureWrite* writes,
 const void* fence_semaphore_of(ID3D12Fence* fence);
 void begin_deferred_uploads();
 void end_deferred_uploads();
-// The diagnostic run (diag/diag_log.h): what backs a GPU VA, whether a T#'s words are registered as a bindless image
-// (1, 0, -1 without a device), and a texture's mip 0 written to `file` with a one-line summary.
-std::string diag_describe_va(std::uint64_t va);
+// The diagnostic run (diag/diag_log.h): whether a T#'s words are registered as a bindless image (1, 0, -1 without a
+// device), and a texture's mip 0 written to `file` with a one-line summary.
 int diag_tsharp_status(const std::uint32_t words[8]);
-bool diag_read_arena(std::uint64_t va, void* out, std::size_t bytes);
 // A descriptor table about to be submitted (console list slots 35/36): its `count` descriptors at arena VA `table`
 // are copied from the title-placed heap holding them, whose CPU half the title writes. Nothing for a heap in the arena.
 void sync_table_descriptors(std::uint64_t table, std::uint32_t count);
@@ -492,8 +490,6 @@ void release_title_upload_block(void* block, std::size_t bytes);
 // ran). False, keeping nothing, when `allocator` is not one of this layer's.
 bool retire_upload_blocks(ID3D12CommandAllocator* allocator, void* block, std::size_t bytes);
 void forget_table_extents(std::uintptr_t id);
-bool diag_read_placed_title(std::uint64_t va, void* out, std::size_t bytes, std::uint64_t* heap_va,
-                            std::uint64_t* heap_bytes, const void** title);
 bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary);
 // The resource a T# names by its image address (Resource::image_address), with a reference; null when none
 ID3D12Resource* diag_image_resource(std::uint64_t image_address);

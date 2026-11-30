@@ -1,5 +1,6 @@
 // The console command list probe: find-VA, modes and records, depth twins, the forwarding switch, slot thunks.
 #include "d3d12/xs/proxy.h"
+#include "memory/descriptor_read.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -53,27 +54,19 @@ void find_va_tables(Probe* self, const Probe::Bound& bound) {
         // and the arena copy (a heap not on a slab, copied per submit)
         const std::size_t n = std::size_t(t.count) * d3d12::descriptor_size / 4;
         words.assign(2 * n, 0);
-        std::uint64_t heap_va = 0, heap_bytes = 0;
-        const void* title = nullptr;
-        if (!d3d12::diag_read_placed_title(t.va, words.data(), n * 4, &heap_va, &heap_bytes, &title)) {
-            // Not in a placed heap: the title's memory at the table's VA, a descriptor at a time (a 2 KiB read that
-            // runs into an unreadable page fails whole)
-            for (std::size_t d = 0; d < n; d += d3d12::descriptor_size / 4) {
-                SIZE_T got = 0;
-                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(std::uintptr_t(t.va) + d * 4),
-                                       words.data() + d, d3d12::descriptor_size, &got))
-                    break;
-            }
-        }
-        const bool arena = d3d12::diag_read_arena(t.va, words.data() + n, n * 4);
+        rt::memory::PlacedHeapRange heap;
+        const rt::memory::ReadResult title =
+            rt::memory::read_table(t.va, words.data(), n * 4, rt::memory::TableSide::truth, &heap);
+        const bool arena =
+            rt::memory::read_table(t.va, words.data() + n, n * 4, rt::memory::TableSide::gpu_now).complete;
         static std::atomic<int> checked{0};
         if (checked.fetch_add(1) < 6) {
             const auto title_words = std::count_if(words.begin(), words.begin() + n, [](std::uint32_t w) { return w; });
             const auto arena_words = std::count_if(words.begin() + n, words.end(), [](std::uint32_t w) { return w; });
             BT_INFO("find va", "self-check: L%u table [%u] 0x%x x%u: placed heap %s (heap 0x%llx), %lld nonzero title "
-                    "words, arena %s with %lld\n", self->id, p, t.va, t.count, title ? "yes" : "no",
-                    (unsigned long long)heap_va, (long long)title_words, arena ? "read" : "not readable",
-                    (long long)arena_words);
+                    "words [%s], arena %s with %lld\n", self->id, p, t.va, t.count, heap.title ? "yes" : "no",
+                    (unsigned long long)heap.va, (long long)title_words, rt::memory::source_name(title.source),
+                    arena ? "read" : "not readable", (long long)arena_words);
         }
         for (std::size_t at = 0; at + 4 <= words.size(); at += 4) {
             const std::uint64_t base = words[at] | (std::uint64_t(words[at + 1] & 0xffff) << 32);
