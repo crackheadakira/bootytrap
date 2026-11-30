@@ -149,20 +149,27 @@ impl Vs {
     }
 }
 
-// A register exported to two params keeps the first; the later ones get a spare location no input reads
 fn param_locations(path: &str, name: &str) -> std::collections::BTreeMap<u32, u32> {
     let (fssm_p, _, _) = sidecar::native_paths(path, name);
     let table = crate::fssm::param_registers(&std::fs::read(fssm_p).unwrap_or_default());
-    let mut out = std::collections::BTreeMap::new();
-    let mut spare = (0..32u32).rev().filter(|l| table.iter().all(|e| e.1 != *l));
-    for &(param, reg) in &table {
-        let taken = out.values().any(|&l| l == reg);
-        let location = if taken { spare.next() } else { Some(reg) };
-        if let Some(l) = location {
-            out.entry(param).or_insert(l);
+    let locations = link_locations(table.iter().map(|e| e.1));
+    table.iter().map(|e| e.0).zip(locations).collect()
+}
+
+// A register split over two params (xy in one, zw in another) keeps it for the first; each later one takes the next
+// location down from 31, in table order on both sides, above every register used (21 at most)
+fn link_locations(regs: impl Iterator<Item = u32>) -> Vec<u32> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut spare = 31;
+    regs.map(|r| {
+        if seen.insert(r) {
+            r
+        } else {
+            spare -= 1;
+            spare + 1
         }
-    }
-    out
+    })
+    .collect()
 }
 
 /// tools/rdna2spirv.py pos_export_layout (Mesa ac_nir_export_position): pos1 holds the misc vector when any misc
@@ -291,10 +298,11 @@ fn ps(path: &str, name: &str) -> Result<Ps, Unsupported> {
     let (fssm_p, _, _) = sidecar::native_paths(path, name);
     let blob = std::fs::read(fssm_p).unwrap_or_default();
     let (interpolants, fp16) = crate::fssm::interpolants(&blob);
-    let locations = crate::fssm::pixel_inputs(&blob)
-        .iter()
-        .map(|e| u32::from(e.semantic))
-        .collect();
+    let locations = link_locations(
+        crate::fssm::pixel_inputs(&blob)
+            .iter()
+            .map(|e| u32::from(e.semantic)),
+    );
     let flat = crate::fssm::read_methods(&blob)
         .iter()
         .enumerate()
