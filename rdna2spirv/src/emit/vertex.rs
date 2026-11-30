@@ -42,7 +42,11 @@ impl Vert {
 
 impl Vert {
     pub(super) fn info(&self, i: &mut super::Info) {
-        i.outputs = self.params.keys().copied().collect();
+        i.outputs = self
+            .params
+            .keys()
+            .map(|&n| self.facts.param_location(n))
+            .collect();
         i.clip = self.clip.map(|_| self.facts.clip);
         i.cull = self.cull.map(|_| self.facts.cull);
     }
@@ -302,7 +306,12 @@ impl Lower<'_> {
                 Some(&v) => v,
                 None => {
                     let v4 = self.m.vector(self.t.float, 4);
-                    let v = self.vs_output(v4, (Decoration::Location, n), &format!("out_param{n}"));
+                    let location = self.vert().facts.param_location(n);
+                    let v = self.vs_output(
+                        v4,
+                        (Decoration::Location, location),
+                        &format!("out_param{n}"),
+                    );
                     self.vert().params.insert(n, v);
                     v
                 }

@@ -84,7 +84,11 @@ impl Mesh {
 
 impl Mesh {
     pub(super) fn info(&self, i: &mut super::Info) {
-        i.params = self.params.iter().copied().collect();
+        i.params = self
+            .params
+            .iter()
+            .map(|&n| self.facts.layout.param_location(n))
+            .collect();
     }
 }
 
@@ -407,7 +411,8 @@ impl Lower<'_> {
         for n in params {
             let ty = self.m.array(v4, kmv);
             let v = out(self, ty, &format!("ms_out_param{n}"));
-            self.m.decorate(v, Decoration::Location, &[n]);
+            let location = self.mesh().facts.layout.param_location(n);
+            self.m.decorate(v, Decoration::Location, &[location]);
             param_vars.push((n, v));
         }
         let kmp = self.u(maxp);
@@ -514,7 +519,9 @@ impl Lower<'_> {
         let mut w = [0; 2];
         for (k, slot) in w.iter_mut().enumerate() {
             let idx = self.u(30 + k as u32);
-            let p = self.m.value(Op::AccessChain, pc_uint, &[self.push, zero, idx]);
+            let p = self
+                .m
+                .value(Op::AccessChain, pc_uint, &[self.push, zero, idx]);
             *slot = self.m.value(Op::Load, self.t.uint, &[p]);
         }
         let wide = self.t.ulong;
@@ -560,7 +567,9 @@ impl Lower<'_> {
         words.push(nv);
         words.push(np);
         words.push(self.u(0xC0FFEE));
-        let pw = self.m.pointer(StorageClass::PhysicalStorageBuffer, self.t.uint);
+        let pw = self
+            .m
+            .pointer(StorageClass::PhysicalStorageBuffer, self.t.uint);
         for (k, &x) in words.iter().enumerate() {
             let ki = self.u(k as u32);
             let p = self.m.value(Op::AccessChain, pw, &[arr, ki]);

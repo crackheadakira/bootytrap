@@ -197,7 +197,11 @@ fn source_read(inst: &Inst, reg: Reg) -> bool {
 impl Frag {
     pub(super) fn info(&self, i: &mut super::Info) {
         i.outputs = self.outputs.keys().copied().collect();
-        i.inputs = self.inputs.keys().copied().collect();
+        i.inputs = self
+            .inputs
+            .keys()
+            .map(|&n| self.facts.location(n))
+            .collect();
         i.writes_depth = self.depth.is_some();
         i.ps_system_inputs = self.system.iter().cloned().collect();
     }
@@ -301,7 +305,8 @@ impl Lower<'_> {
         };
         let ptr = self.m.pointer(StorageClass::Input, ty);
         let v = self.m.global_variable(ptr, StorageClass::Input);
-        self.m.decorate(v, Decoration::Location, &[n]);
+        let location = self.frag().facts.location(n);
+        self.m.decorate(v, Decoration::Location, &[location]);
         if per_vertex {
             self.m.decorate(v, Decoration::PerVertexKHR, &[]);
         }

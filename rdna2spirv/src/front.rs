@@ -65,7 +65,10 @@ fn ms(path: &str, name: &str) -> Result<Ms, Unsupported> {
         maxv: psv.maxv as u32,
         maxp: psv.maxp as u32,
         shared: psv.shared as u32,
-        layout: pos_export_layout(&crate::dxbc::output_signature_full(path, name)?),
+        layout: Vs {
+            param_locations: param_locations(path, name),
+            ..pos_export_layout(&crate::dxbc::output_signature_full(path, name)?)
+        },
     })
 }
 
@@ -135,6 +138,31 @@ pub struct Vs {
     /// mask, system value, component type)
     pub fetch: bool,
     pub signature: Vec<(i64, i64, i64, i64)>,
+
+    /// Param N's Location: its output register from the FSSM output table, N without one
+    pub param_locations: std::collections::BTreeMap<u32, u32>,
+}
+
+impl Vs {
+    pub fn param_location(&self, n: u32) -> u32 {
+        self.param_locations.get(&n).copied().unwrap_or(n)
+    }
+}
+
+// A register exported to two params keeps the first; the later ones get a spare location no input reads
+fn param_locations(path: &str, name: &str) -> std::collections::BTreeMap<u32, u32> {
+    let (fssm_p, _, _) = sidecar::native_paths(path, name);
+    let table = crate::fssm::param_registers(&std::fs::read(fssm_p).unwrap_or_default());
+    let mut out = std::collections::BTreeMap::new();
+    let mut spare = (0..32u32).rev().filter(|l| table.iter().all(|e| e.1 != *l));
+    for &(param, reg) in &table {
+        let taken = out.values().any(|&l| l == reg);
+        let location = if taken { spare.next() } else { Some(reg) };
+        if let Some(l) = location {
+            out.entry(param).or_insert(l);
+        }
+    }
+    out
 }
 
 /// tools/rdna2spirv.py pos_export_layout (Mesa ac_nir_export_position): pos1 holds the misc vector when any misc
@@ -190,6 +218,7 @@ pub fn pos_export_layout(osg1: &[(i64, i64, i64, i64, i64)]) -> Vs {
         cull: cull.min(8 - clip),
         fetch: false,
         signature: vec![],
+        param_locations: Default::default(),
     }
 }
 
@@ -199,6 +228,7 @@ fn vs(path: &str, lst: &listing::Listing) -> Result<Vs, Unsupported> {
     let name = &lst.name;
     let mut v = pos_export_layout(&crate::dxbc::output_signature_full(path, name)?);
     v.fetch = lst.insns.iter().any(|i| i.op == "s_swappc_b64");
+    v.param_locations = param_locations(path, name);
     for (reg, mask, sv, ctype) in crate::dxbc::input_signature(path, name)? {
         if sv != 0 {
             continue;
@@ -234,6 +264,15 @@ pub struct Ps {
 
     /// The table positions read through v_interp_mov (read method bit 0)
     pub flat: Vec<usize>,
+
+    /// Each table position's input register, the Location the vertex side exports it at
+    pub locations: Vec<u32>,
+}
+
+impl Ps {
+    pub fn location(&self, n: u32) -> u32 {
+        self.locations.get(n as usize).copied().unwrap_or(n)
+    }
 }
 
 // Pixel-shader system VGPRs: v0-v1 the barycentric pair, then the SV_Position components read, then front face
@@ -252,6 +291,10 @@ fn ps(path: &str, name: &str) -> Result<Ps, Unsupported> {
     let (fssm_p, _, _) = sidecar::native_paths(path, name);
     let blob = std::fs::read(fssm_p).unwrap_or_default();
     let (interpolants, fp16) = crate::fssm::interpolants(&blob);
+    let locations = crate::fssm::pixel_inputs(&blob)
+        .iter()
+        .map(|e| u32::from(e.semantic))
+        .collect();
     let flat = crate::fssm::read_methods(&blob)
         .iter()
         .enumerate()
@@ -265,6 +308,7 @@ fn ps(path: &str, name: &str) -> Result<Ps, Unsupported> {
         interpolants,
         fp16,
         flat,
+        locations,
     })
 }
 
@@ -345,7 +389,9 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
         None
     };
     let notes = match &cs {
-        Some(c) if c.tg_size => tg_size_unfilled(&lst, c.user_sgprs + c.tgid.len() as u32).into_iter().collect(),
+        Some(c) if c.tg_size => tg_size_unfilled(&lst, c.user_sgprs + c.tgid.len() as u32)
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     };
     Ok(Source {
@@ -526,13 +572,22 @@ fn tg_size_unfilled(lst: &listing::Listing, sgpr: u32) -> Option<String> {
             None
         } else {
             match line.op.as_str() {
-                "s_bfe_u32" | "s_bfe_i32" if covers(ops[1]) => ops.get(2).and_then(|t| literal(t)).map(|f| {
-                    let (offset, width) = (f & 31, (f >> 16) & 0x7f);
-                    let field = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
-                    field.checked_shl(offset).unwrap_or(0)
-                }),
+                "s_bfe_u32" | "s_bfe_i32" if covers(ops[1]) => {
+                    ops.get(2).and_then(|t| literal(t)).map(|f| {
+                        let (offset, width) = (f & 31, (f >> 16) & 0x7f);
+                        let field = if width >= 32 {
+                            u32::MAX
+                        } else {
+                            (1u32 << width) - 1
+                        };
+                        field.checked_shl(offset).unwrap_or(0)
+                    })
+                }
                 "s_and_b32" => ops.iter().skip(1).find_map(|t| literal(t)),
-                "s_lshr_b32" if covers(ops[1]) => ops.get(2).and_then(|t| literal(t)).map(|n| u32::MAX << (n & 31)),
+                "s_lshr_b32" if covers(ops[1]) => ops
+                    .get(2)
+                    .and_then(|t| literal(t))
+                    .map(|n| u32::MAX << (n & 31)),
                 _ => None,
             }
         };
@@ -547,7 +602,10 @@ fn tg_size_unfilled(lst: &listing::Listing, sgpr: u32) -> Option<String> {
                 ));
             }
         }
-        if ops.first().is_some_and(|t| covers(t)) && !line.op.starts_with("s_cmp") && !line.op.starts_with("s_bitcmp") {
+        if ops.first().is_some_and(|t| covers(t))
+            && !line.op.starts_with("s_cmp")
+            && !line.op.starts_with("s_bitcmp")
+        {
             return None;
         }
     }
