@@ -657,7 +657,7 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
             }
         }
     }
-    {   // DEBUG, uncommitted: compute pipeline creation progress during boot.
+    if (sw::get(sw::REPORTS)) {  // DEBUG: compute pipeline creation progress during boot.
         static std::atomic<std::uint64_t> created{0};
         static const ULONGLONG first = GetTickCount64();
         const std::uint64_t n = created.fetch_add(1, std::memory_order_relaxed) + 1;

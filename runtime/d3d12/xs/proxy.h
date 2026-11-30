@@ -68,7 +68,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         const HRESULT presented = queue_present_x(self, a1, a2, a3);
         list_probe::diag_after_present();
         release_retired_textures();
-        {  // DEBUG, uncommitted: presents every 2 s, next to the compile-wait line
+        if (sw::get(sw::REPORTS)) {  // DEBUG: presents every 2 s, next to the compile-wait line
             static std::atomic<ULONGLONG> last{0};
             static std::atomic<std::uint64_t> at_last{0};
             const ULONGLONG now = GetTickCount64();
@@ -80,7 +80,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                              before ? double(count - previous) * 1000.0 / double(now - before) : 0.0);
             }
         }
-        {  // DEBUG: the layer's device memory every 5 s (memory/memory_report.h)
+        if (sw::get(sw::REPORTS)) {  // DEBUG: the layer's device memory every 5 s (memory/memory_report.h)
             static std::atomic<ULONGLONG> last{0};
             const ULONGLONG now = GetTickCount64();
             ULONGLONG before = last.load();
@@ -155,7 +155,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         }
         if constexpr (K == ChildKind::queue && Fwd == 10) bootytrap::stats::execute_lists.hit();
         if constexpr (K == ChildKind::queue && (Fwd == kQueueSignal || Fwd == kQueueWait)) a1 = unwrap_object(a1);
-        if constexpr (K == ChildKind::queue && (Fwd == kQueueSignal || Fwd == kQueueWait)) {  // DEBUG, uncommitted
+        if constexpr (K == ChildKind::queue && (Fwd == kQueueSignal || Fwd == kQueueWait)) {  // DEBUG
             if (bootytrap::diag::on() && a1) {
                 static std::atomic<unsigned> logged{0};
                 const std::uint64_t done = reinterpret_cast<ID3D12Fence*>(a1)->GetCompletedValue();

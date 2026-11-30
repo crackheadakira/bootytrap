@@ -304,7 +304,8 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
         bootytrap::pe_sampler::note_frame(bootytrap::stats::present_x.count.load(std::memory_order_relaxed));
     }
     bootytrap::stats::present_x_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    {  // DEBUG: the boot timeline at the first presents (and every 1000th), seconds since the process started
+    // DEBUG: the boot timeline at the first presents (and every 1000th), seconds since the process started
+    if (sw::get(sw::REPORTS)) {
         namespace st = bootytrap::stats;
         const std::uint64_t n = st::present_x.count.load(std::memory_order_relaxed);
         if (n <= 3 || n % 1000 == 0) {

@@ -311,59 +311,10 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
     case 139: dg::log("L%u reset", self->id); break;
     case 9: dg::log("L%u close", self->id); break;
     case 12: dg::log("L%u DRAW %llu verts x %llu inst (first %llu)%s", self->id, a1, a2, a3, self->rect ? " RECTLIST" : ""); break;
-    case 13: {
+    case 13:
         dg::log("L%u DRAW INDEXED %llu idx x %llu inst (first index %llu, base vertex %lld)", self->id, a1, a2, a3,
                 (long long)std::int32_t(a4));
-        // DEBUG: a small draw's indices and vertices (sp26: Scaleform's 6-index mask quad drew a hollow frame).
-        const auto& ib = self->diag_ib;
-        const auto& vb = self->diag_vb0;
-        if (a1 > 12 || !ib.BufferLocation || !vb.BufferLocation || !vb.StrideInBytes) break;
-        const unsigned isize = ib.Format == DXGI_FORMAT_R32_UINT ? 4 : 2;
-        if ((a3 + a1) * isize > ib.SizeInBytes) break;
-        std::string text, gpu_text;
-        for (std::uint64_t i = 0; i < a1; ++i) {
-            std::uint32_t index = 0, gpu_index = 0;
-            std::memcpy(&index, reinterpret_cast<const std::uint8_t*>(ib.BufferLocation) + (a3 + i) * isize, isize);
-            char g[24];
-            if (rt::memory::read_gpu(ib.BufferLocation + (a3 + i) * isize, &gpu_index, isize).complete)
-                std::snprintf(g, sizeof(g), " %u", gpu_index);
-            else
-                std::snprintf(g, sizeof(g), " ?");
-            gpu_text += g;
-            const std::uint64_t vertex = std::uint64_t(std::int64_t(index) + std::int32_t(a4));
-            char b[48];
-            std::snprintf(b, sizeof(b), " %u", index);
-            text += b;
-            if ((vertex + 1) * vb.StrideInBytes > vb.SizeInBytes) {
-                dg::log("L%u   index %u: vertex past the buffer", self->id, index);
-                continue;
-            }
-            const auto* w = reinterpret_cast<const std::uint32_t*>(vb.BufferLocation + vertex * vb.StrideInBytes);
-            std::string words;
-            for (unsigned k = 0; k < vb.StrideInBytes / 4 && k < 8; ++k) {
-                float f;
-                std::memcpy(&f, &w[k], 4);
-                char c[40];
-                std::snprintf(c, sizeof(c), " %08x(%g)", w[k], f);
-                words += c;
-            }
-            std::uint32_t gpu[8] = {};
-            const unsigned n = std::min(vb.StrideInBytes / 4, 8u);
-            std::string gpu_words = " (no arena copy)";
-            if (rt::memory::read_gpu(vb.BufferLocation + vertex * vb.StrideInBytes, gpu, n * 4).complete) {
-                gpu_words = std::memcmp(gpu, w, n * 4) == 0 ? " (arena copy identical)" : " ARENA DIFFERS:";
-                if (std::memcmp(gpu, w, n * 4) != 0)
-                    for (unsigned k = 0; k < n; ++k) {
-                        char c[16];
-                        std::snprintf(c, sizeof(c), " %08x", gpu[k]);
-                        gpu_words += c;
-                    }
-            }
-            dg::log("L%u   vertex %llu:%s%s", self->id, (unsigned long long)vertex, words.c_str(), gpu_words.c_str());
-        }
-        dg::log("L%u   indices:%s; in the arena:%s", self->id, text.c_str(), gpu_text.c_str());
         break;
-    }
     case 20: dg::log("L%u topology %llu", self->id, a1); break;
     case 21: {
         const auto* v = reinterpret_cast<const D3D12_VIEWPORT*>(a2);
@@ -401,7 +352,6 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
     case 44: dg::log("L%u root CBV [%llu] = 0x%llx: %s", self->id, a1, a2, rt::memory::classify(a2, 1).describe().c_str()); break;
     case 47: {
         const auto* v = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(a1);
-        self->diag_ib = v ? *v : D3D12_INDEX_BUFFER_VIEW{};
         if (v) dg::log("L%u index buffer 0x%llx size %u fmt %u: %s", self->id, (unsigned long long)v->BufferLocation,
                        v->SizeInBytes, unsigned(v->Format), v->BufferLocation ? rt::memory::classify(v->BufferLocation, v->SizeInBytes).describe().c_str() : "-");
         else dg::log("L%u index buffer null", self->id);
@@ -410,7 +360,6 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
     case 48:
         for (UINT i = 0; a3 && i < UINT(a2); ++i) {
             const auto& v = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3)[i];
-            if (a1 + i == 0) self->diag_vb0 = v;
             dg::log("L%u vertex buffer [%llu] 0x%llx stride %u size %u: %s", self->id, a1 + i,
                     (unsigned long long)v.BufferLocation, v.StrideInBytes, v.SizeInBytes,
                     v.BufferLocation ? rt::memory::classify(v.BufferLocation, v.SizeInBytes).describe().c_str() : "-");
@@ -473,7 +422,7 @@ void diag_tables(const Probe& probe) {
     for (const auto& [table, count] : probe.tables) {
         if (std::find(seen.begin(), seen.end(), table) != seen.end()) continue;
         seen.push_back(table);
-        {  // DEBUG, uncommitted: both sides of the table's first 16 descriptors
+        {  // DEBUG: both sides of the table's first 16 descriptors
             std::uint32_t arena[16 * 8] = {}, title[16 * 8] = {};
             const std::size_t bytes = 16 * rt::d3d12::descriptor_size;
             const bool have_arena =
@@ -520,7 +469,7 @@ void diag_tables(const Probe& probe) {
                 const unsigned stride = (w[1] >> 16) & 0x3fff;
                 dg::log("  table 0x%x[%u] V# 0x%llx stride %u records %u: %s", table, i, (unsigned long long)base,
                         stride, w[2], rt::memory::classify(base, 1).describe().c_str());
-                float f[16] = {};  // DEBUG, uncommitted: what the GPU reads there (the arena at that VA)
+                float f[16] = {};  // DEBUG: what the GPU reads there (the arena at that VA)
                 if (rt::memory::read_gpu(base, f, sizeof(f)).complete)
                     dg::log("    data [arena]: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", f[0], f[1], f[2], f[3],
                             f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
@@ -559,290 +508,6 @@ void diag_write_unlaid_titles(const std::string& dir) {
             std::fclose(f);
         }
         bootytrap::diag::log("RAW %s written", name);
-    }
-}
-
-// DEBUG, uncommitted: the 1.0.2.1 executable's movie manager (FUN_143a1ac50): instances at 0x149165b98, 0x940
-// bytes each, their count at 0x149187418; per instance the player (+8), active (+0x694), request (+0x698, the movie
-// name at +0x100 in it) and the player's state byte (+0x1c4).
-// DEBUG, uncommitted: the image lookup behind Scaleform's img:// URLs (FUN_141a2fed0 in 1.0.2.1). An image id is a
-// 64-bit key in a hash map (buckets 0x14ab42f18, bucket count 0x14ab42f20, 16-byte entries at 0x14ab42f08: key, slot,
-// next), the slot an entry of the store at 0x14ab42e88 (+0x38 entries, +0x40 entry size, +0x60 occupancy bitmap; the
-// entry's first qword the dictionary), and a dictionary +0x20 sorted name hashes, +0x28 count, +0x30 textures. Every
-// read goes through ReadProcessMemory: a fault would reach the title's crash handler.
-template <typename T>
-bool peek(std::uint64_t at, T& out) {
-    SIZE_T got = 0;
-    return at && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), &out, sizeof(T), &got) &&
-           got == sizeof(T);
-}
-std::vector<std::uint64_t> g_logo_objects, g_logo_records;
-void diag_image_store() {
-    constexpr std::uint64_t kLogo = 0xbc02a0000ull, kViewBegin = 0x7800E0000ull, kViewEnd = 0x7800E0000ull + (24ull << 30);
-    std::uint64_t buckets = 0, entries = 0, store_entries = 0, bitmap = 0;
-    std::uint32_t bucket_count = 0, stride = 0;
-    if (!peek(0x14ab42f18ull, buckets) || !peek(0x14ab42f20ull, bucket_count) || !peek(0x14ab42f08ull, entries) ||
-        !peek(0x14ab42e88ull + 0x38, store_entries) || !peek(0x14ab42e88ull + 0x40, stride) ||
-        !peek(0x14ab42e88ull + 0x60, bitmap) || bucket_count > (1u << 24)) {
-        BT_DEBUG("image store", "unreadable\n");
-        return;
-    }
-    unsigned keys = 0, no_slot = 0, unoccupied = 0, unloaded = 0, loaded = 0, gpu_view_textures = 0;
-    for (std::uint32_t b = 0; b < bucket_count; ++b) {
-        std::uint32_t index = 0;
-        if (!peek(buckets + b * 4ull, index)) break;
-        for (int guard = 0; index != 0xffffffffu && guard < 4096; ++guard) {
-            std::uint64_t key = 0;
-            std::uint32_t slot = 0, next = 0;
-            const std::uint64_t e = entries + std::uint64_t(index) * 16;
-            if (!peek(e, key) || !peek(e + 8, slot) || !peek(e + 12, next)) break;
-            ++keys;
-            index = next;
-            slot &= 0x3fffff;
-            if (slot == 0x3fffff) {
-                ++no_slot;
-                continue;
-            }
-            std::uint8_t bits = 0;
-            if (!peek(bitmap + (slot >> 3), bits) || !((bits >> (slot & 7)) & 1)) {
-                ++unoccupied;
-                continue;
-            }
-            std::uint64_t dict = 0;
-            if (!peek(store_entries + std::uint64_t(slot) * stride, dict) || !dict) {
-                ++unloaded;
-                continue;
-            }
-            ++loaded;
-            std::uint16_t count = 0;
-            std::uint64_t textures = 0, hashes = 0;
-            if (!peek(dict + 0x28, count) || !peek(dict + 0x30, textures) || !peek(dict + 0x20, hashes)) continue;
-            for (unsigned t = 0; t < count && t < 4096; ++t) {
-                std::uint64_t tex = 0;
-                std::uint32_t name = 0;
-                if (!peek(textures + t * 8ull, tex) || !tex) continue;
-                peek(hashes + t * 4ull, name);
-                std::uint64_t words[64] = {};
-                SIZE_T got = 0;
-                ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(tex), words, sizeof(words), &got);
-                static int layouts = 0;  // the first textures' first 0x100 bytes, to learn the layout
-                if (layouts < 4 && got >= 0x100) {
-                    ++layouts;
-                    std::string text;
-                    char word[24];
-                    for (unsigned w = 0; w < 32; ++w) {
-                        std::snprintf(word, sizeof(word), "%s%llx", w % 4 ? " " : " | ", (unsigned long long)words[w]);
-                        text += word;
-                    }
-                    BT_DEBUG("image store", "texture %p (dictionary %p #%u):%s\n", (void*)tex, (void*)dict,
-                                 t, text.c_str());
-                }
-                // A full address, or one shifted right by 8 in a 32-bit word (an image descriptor's base).
-                const auto* dwords = reinterpret_cast<const std::uint32_t*>(words);
-                for (unsigned w = 0; w < got / 4; ++w) {
-                    std::uint64_t va = 0;
-                    if (w % 2 == 0 && w + 1 < got / 4) {
-                        const std::uint64_t q = words[w / 2] & ~0xffull;
-                        if (q >= kViewBegin && q < kViewEnd) va = q;
-                    }
-                    if (!va && dwords[w] >= (kViewBegin >> 8) && dwords[w] < (kViewEnd >> 8))
-                        va = std::uint64_t(dwords[w]) << 8;
-                    if (!va) continue;
-                    ++gpu_view_textures;
-                    const bool logo = (va & ~0xffffull) == kLogo;
-                    if (logo || gpu_view_textures <= 6)
-                        BT_DEBUG("image store", "id 0x%llx slot %u dictionary %p texture %u name 0x%08x at "
-                                     "%p +0x%x -> 0x%llx%s\n", (unsigned long long)key, slot, (void*)dict, t, name,
-                                     (void*)tex, w * 4, (unsigned long long)va, logo ? "  <== the logo" : "");
-                    break;
-                }
-            }
-        }
-    }
-    {  // the logo's texture object anywhere in committed memory below 64 GiB: +0x18 holds its data address
-        static bool scanned = false;
-        static ULONGLONG first = GetTickCount64();
-        if (!scanned && GetTickCount64() - first > 75000) {
-            scanned = true;
-            std::vector<std::uint64_t> buffer(1 << 17);
-            std::uint64_t hits = 0;
-            for (std::uint64_t at = 0x10000; at < (64ull << 30);) {
-                MEMORY_BASIC_INFORMATION mbi{};
-                if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
-                const std::uint64_t base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress), end = base + mbi.RegionSize;
-                if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && mbi.RegionSize < (8ull << 30))
-                    for (std::uint64_t p = base; p < end; p += buffer.size() * 8) {
-                        SIZE_T got = 0;
-                        const std::size_t want = std::size_t(std::min<std::uint64_t>(buffer.size() * 8, end - p));
-                        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(p), buffer.data(), want, &got))
-                            continue;
-                        for (std::size_t i = 0; i + 4 < got / 8; ++i) {  // texture objects with data in the GPU-only view
-                            static unsigned textures_seen = 0;
-                            if (buffer[i] == 0x1461ecdb0ull && buffer[i + 3] >= kViewBegin && buffer[i + 3] < kViewEnd)
-                                ++textures_seen;
-                            if (buffer[i] == 0x1461ecdb0ull && (buffer[i + 3] & ~0xffffull) == kLogo) {
-                                g_logo_objects.push_back(p + i * 8);
-                                BT_DEBUG("image store", "texture object %p: %llx %llx data 0x%llx%s\n",
-                                             (void*)(p + i * 8), (unsigned long long)buffer[i + 1],
-                                             (unsigned long long)buffer[i + 2], (unsigned long long)buffer[i + 3],
-                                             (buffer[i + 3] & ~0xffffull) == kLogo ? "  <== the logo" : "");
-                            }
-                            if (p + 8 * buffer.size() >= end && i + 5 >= got / 8 && base == 0)
-                                BT_DEBUG("image store", "%u GPU-view texture objects\n", textures_seen);
-                        }
-                        for (std::size_t i = 0; i < got / 8; ++i) {
-                            if (buffer[i] != kLogo || hits >= 12) continue;
-                            ++hits;
-                            const std::uint64_t object = p + i * 8 - 0x18;
-                            if (mbi.AllocationBase != reinterpret_cast<void*>(0x101900000ull)) g_logo_records.push_back(object);
-                            std::uint64_t head[16] = {};
-                            SIZE_T n = 0;
-                            ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(object), head, sizeof(head), &n);
-                            BT_DEBUG("image store", "logo address at %p (region %p+0x%llx, type 0x%lx): "
-                                         "%llx %llx %llx %llx %llx %llx %llx %llx\n", (void*)(p + i * 8),
-                                         mbi.AllocationBase, (unsigned long long)(p + i * 8 - base), mbi.Type,
-                                         (unsigned long long)head[0], (unsigned long long)head[1],
-                                         (unsigned long long)head[2], (unsigned long long)head[3],
-                                         (unsigned long long)head[4], (unsigned long long)head[5],
-                                         (unsigned long long)head[6], (unsigned long long)head[7]);
-                            // who points at that object: a dictionary's texture array
-                            for (std::uint64_t q = base; q < end && hits < 12; q += buffer.size() * 8) {
-                                std::vector<std::uint64_t> b2(buffer.size());
-                                SIZE_T g2 = 0;
-                                const std::size_t w2 = std::size_t(std::min<std::uint64_t>(b2.size() * 8, end - q));
-                                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(q), b2.data(), w2, &g2))
-                                    continue;
-                                for (std::size_t j = 0; j < g2 / 8; ++j)
-                                    if (b2[j] == object)
-                                        BT_DEBUG("image store", "  object %p is named at %p\n", (void*)object,
-                                                     (void*)(q + j * 8));
-                            }
-                        }
-                    }
-                if (end <= at) break;
-                at = end;
-            }
-            for (const std::uint64_t record : g_logo_records) {  // the allocator record: dump what it points at
-                std::uint64_t rec[8] = {};
-                SIZE_T n = 0;
-                ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(record), rec, sizeof(rec), &n);
-                for (int f = 1; f < 8; ++f) {
-                    const std::uint64_t target = rec[f];
-                    if (target < 0x10000 || target >= (64ull << 30) || (target & 7)) continue;
-                    std::uint64_t obj[32] = {};
-                    SIZE_T got = 0;
-                    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(target), obj, sizeof(obj), &got)) continue;
-                    std::string text;
-                    char word[40];
-                    for (unsigned w = 0; w < got / 8; ++w) {
-                        const bool image = obj[w] >= 0x140000000ull && obj[w] < 0x14b000000ull;
-                        std::snprintf(word, sizeof(word), "%s%llx%s", w % 4 ? " " : " | ", (unsigned long long)obj[w], image ? "*" : "");
-                        text += word;
-                    }
-                    BT_DEBUG("image store", "record %p field %d -> %p:%s\n", (void*)record, f, (void*)target, text.c_str());
-                }
-            }
-            {  // the record's second address against the GPU view's page: the same physical page?
-                for (const std::uint64_t record : g_logo_records) {
-                    std::uint64_t rec[6] = {};
-                    SIZE_T n = 0;
-                    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(record), rec, sizeof(rec), &n);
-                    const std::uint64_t cpu = rec[5], gpu = rec[3];
-                    MEMORY_BASIC_INFORMATION m{};
-                    VirtualQuery(reinterpret_cast<void*>(cpu), &m, sizeof(m));
-                    void* cpu_section = nullptr;
-                    std::uint64_t cpu_offset = 0;
-                    const bool cpu_mapped = diag_xmem_backing(cpu, cpu_section, cpu_offset);
-                    std::pair<void*, std::uint64_t> gpu_backing{nullptr, 0};
-                    diag_gpu_view_backing(gpu, gpu_backing.first, gpu_backing.second);
-                    BT_DEBUG("image store", "page 0x%llx (GPU view: section %p +0x%llx) vs 0x%llx (state 0x%lx "
-                                 "type 0x%lx protect 0x%lx, allocation %p; XMem: %s section %p +0x%llx)\n",
-                                 (unsigned long long)gpu, gpu_backing.first, (unsigned long long)gpu_backing.second,
-                                 (unsigned long long)cpu, m.State, m.Type, m.Protect, m.AllocationBase,
-                                 cpu_mapped ? "mapped" : "not mapped", cpu_section, (unsigned long long)cpu_offset);
-                }
-            }
-            BT_DEBUG("image store", "logo scan done, %llu hit(s), %zu logo texture object(s)\n",
-                         (unsigned long long)hits, g_logo_objects.size());
-            for (const std::uint64_t object : g_logo_objects) {  // who names the object: its dictionary's texture array
-                std::uint64_t head[14] = {};
-                SIZE_T n = 0;
-                ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(object), head, sizeof(head), &n);
-                BT_DEBUG("image store", "logo object %p: %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
-                             (void*)object, (unsigned long long)head[0], (unsigned long long)head[1], (unsigned long long)head[2],
-                             (unsigned long long)head[3], (unsigned long long)head[4], (unsigned long long)head[5],
-                             (unsigned long long)head[6], (unsigned long long)head[7], (unsigned long long)head[8],
-                             (unsigned long long)head[9], (unsigned long long)head[10], (unsigned long long)head[11],
-                             (unsigned long long)head[12], (unsigned long long)head[13]);
-                MEMORY_BASIC_INFORMATION mbi{};
-                VirtualQuery(reinterpret_cast<void*>(object), &mbi, sizeof(mbi));
-                const std::uint64_t rb = reinterpret_cast<std::uint64_t>(mbi.AllocationBase);
-                for (std::uint64_t q = rb; q < rb + (256ull << 20);) {
-                    MEMORY_BASIC_INFORMATION m2{};
-                    if (!VirtualQuery(reinterpret_cast<void*>(q), &m2, sizeof(m2)) || m2.AllocationBase != mbi.AllocationBase) break;
-                    const std::uint64_t e2 = reinterpret_cast<std::uint64_t>(m2.BaseAddress) + m2.RegionSize;
-                    if (m2.State == MEM_COMMIT)
-                        for (std::uint64_t r = q; r < e2; r += buffer.size() * 8) {
-                            SIZE_T g = 0;
-                            const std::size_t w = std::size_t(std::min<std::uint64_t>(buffer.size() * 8, e2 - r));
-                            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(r), buffer.data(), w, &g)) continue;
-                            for (std::size_t j = 0; j < g / 8; ++j) {
-                                if (buffer[j] != object) continue;
-                                // a dictionary's array: the dictionary has the array pointer at +0x30
-                                const std::uint64_t at = r + j * 8;
-                                BT_DEBUG("image store", "  named at %p\n", (void*)at);
-                            }
-                        }
-                    q = e2;
-                }
-            }
-            // raw store entries of every slot, grouped by their non-pointer fields
-            std::map<std::string, std::pair<unsigned, unsigned>> patterns;
-            for (std::uint32_t slot = 0; slot < 4096; ++slot) {
-                std::uint8_t bits = 0;
-                if (!peek(bitmap + (slot >> 3), bits) || !((bits >> (slot & 7)) & 1)) continue;
-                std::uint8_t raw[64] = {};
-                SIZE_T n = 0;
-                ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(store_entries + std::uint64_t(slot) * stride),
-                                  raw, std::min<std::uint32_t>(stride, 64), &n);
-                std::string key;
-                char hex[4];
-                for (std::uint32_t b = 8; b < std::min<std::uint32_t>(stride, 64); ++b) {
-                    std::snprintf(hex, sizeof(hex), "%02x", raw[b]);
-                    key += hex;
-                }
-                std::uint64_t obj = 0;
-                std::memcpy(&obj, raw, 8);
-                auto& pt = patterns[std::string(obj ? "L " : "- ") + key];
-                if (!pt.first++) pt.second = slot;
-            }
-            BT_DEBUG("image store", "entry size %u, %zu patterns\n", stride, patterns.size());
-            unsigned shown = 0;
-            for (const auto& [k, v] : patterns)
-                if (shown++ < 40) BT_DEBUG("image store", "  %4u x %s (e.g. slot %u)\n", v.first, k.c_str(), v.second);
-        }
-    }
-    BT_DEBUG("image store", "%u ids: %u without a slot, %u slots unoccupied, %u dictionaries not loaded, "
-                 "%u loaded; %u textures in the GPU-only view\n", keys, no_slot, unoccupied, unloaded, loaded,
-                 gpu_view_textures);
-}
-
-void diag_movies() {
-    namespace dg = bootytrap::diag;
-    const int count = *reinterpret_cast<const volatile int*>(0x149187418ull);
-    dg::log("MOVIES count %d", count);
-    for (int i = 0; i < count && i < 8; ++i) {
-        const auto* m = reinterpret_cast<const std::uint8_t*>(0x149165b98ull + std::uint64_t(i) * 0x940);
-        std::uint64_t player = 0;
-        std::memcpy(&player, m + 8, 8);
-        char name[65] = {};
-        std::memcpy(name, m + 0x698 + 0x100, 64);
-        for (char& c : name) if (c && (c < 32 || c > 126)) c = '?';
-        int f5f4 = 0;
-        std::memcpy(&f5f4, m + 0x5f4, 4);
-        dg::log("  movie %d: player 0x%llx active %u name \"%s\" +0x5f4 %d +0x520 %u +0x50e %u +0x5f0 %u state %d", i,
-                (unsigned long long)player, m[0x694], name, f5f4, unsigned(*reinterpret_cast<const std::uint16_t*>(m + 0x520)),
-                m[0x50e], m[0x5f0], player ? int(*reinterpret_cast<const std::uint8_t*>(player + 0x1c4)) : -1);
     }
 }
 
@@ -947,16 +612,8 @@ void diag_after_present() {
             TerminateProcess(GetCurrentProcess(), 0);
         }
     }
-    if constexpr (BT_DEBUG_ON) {  // BOOTYTRAP_DIAG_IMAGES=1: the image store, every 15 s
-        static ULONGLONG last = GetTickCount64();
-        if (sw::get(sw::DIAG_IMAGES) && GetTickCount64() - last >= 15000) {
-            last = GetTickCount64();
-            diag_image_store();
-        }
-    }
     namespace dg = bootytrap::diag;
     if (!dg::on()) return;
-    if (dg::frame() % 300 == 0) diag_movies();
     std::vector<DiagDump> due;
     {
         std::lock_guard lock(g_diag_mutex);

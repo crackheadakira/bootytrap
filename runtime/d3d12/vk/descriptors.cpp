@@ -747,13 +747,6 @@ void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource* resource, 
                 view.format = static_cast<bootytrap::ColorViewFormat>(VK_FORMAT_R8_UNORM);
             else
                 view = {};
-            // DEBUG: Scaleform's gradient mask (an A8 target) stayed zero in sp23 and no A8 pipeline was built in sp24.
-            BT_INFO_FIRST(16, "d3d12", "A8 RTV: resource %llux%u format %d flags 0x%x, view format %d dimension %d "
-                          "-> %s\n", (unsigned long long)rd.Width, rd.Height, int(rd.Format), unsigned(rd.Flags),
-                          desc ? int(desc->Format) : -1, desc ? int(desc->ViewDimension) : -1,
-                          !view.resource                                ? "REFUSED"
-                          : int(view.format) == int(VK_FORMAT_R8_UNORM) ? "R8 view"
-                                                                        : "A8 view");
         } else if (rd.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
                    (desc && desc->Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
             if (rd.Format != DXGI_FORMAT_R9G9B9E5_SHAREDEXP || !(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||

@@ -4,6 +4,7 @@
 #include <vulkan/vulkan.h>
 #include "core/overlay_stats.h"
 #include "core/log.h"
+#include "core/switches.h"
 
 #include <atomic>
 #include <chrono>
@@ -168,7 +169,7 @@ struct DeferredCompile {
         return pipeline;
     }
     VkPipeline wait() {
-        // DEBUG, uncommitted: how long replay waits for compiles (logged every 2 s while waits happen).
+        // DEBUG: how long replay waits for compiles (logged every 2 s while waits happen).
         struct WaitStats {
             std::atomic<std::uint64_t> waits{0}, waited_ns{0}, inline_runs{0}, inline_ns{0};
             std::atomic<std::int64_t> last_report{0};
@@ -200,7 +201,8 @@ struct DeferredCompile {
         const std::int64_t now_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(end.time_since_epoch()).count();
         std::int64_t last = stats.last_report.load();
-        if (now_ms - last >= 2000 && stats.last_report.compare_exchange_strong(last, now_ms))
+        if (bootytrap::sw::get(bootytrap::sw::REPORTS) && now_ms - last >= 2000 &&
+            stats.last_report.compare_exchange_strong(last, now_ms))
             BT_DEBUG("compile waits", "%llu waits, %.0f ms waited; %llu compiled inline, %.0f ms\n",
                          (unsigned long long)stats.waits.load(), double(stats.waited_ns.load()) / 1e6,
                          (unsigned long long)stats.inline_runs.load(), double(stats.inline_ns.load()) / 1e6);

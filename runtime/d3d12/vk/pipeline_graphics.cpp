@@ -508,7 +508,7 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
                                          : vulkan_format(desc.RTVFormats[i], false).format;
         if (graphics_.color_formats[i] == VK_FORMAT_UNDEFINED) {
             log_once("render-target format not supported yet:", desc.RTVFormats[i]);
-            // DEBUG, uncommitted: which pipelines the unsupported target format refuses.
+            // DEBUG: which pipelines the unsupported target format refuses.
             BT_DEBUG_FIRST(40, "d3d12", "RT format %d refused for vs=%s ps=%s (target %u of %u)\n",
                            int(desc.RTVFormats[i]), stages[0].entry ? stages[0].entry->name.c_str() : "-",
                            stages[2].entry ? stages[2].entry->name.c_str() : "-", i, desc.NumRenderTargets);
@@ -1116,16 +1116,6 @@ VkPipeline PipelineState::format_variant(const std::vector<VkFormat>& colors, Vk
     VkPipeline pipeline = build_formats(colors, depth, aspects, quad_mask, rect);
     if (!pipeline && rect) pipeline = build_formats(colors, depth, aspects, quad_mask);  // as triangles, noted
     if (!pipeline) log_once("a console pipeline could not be built for the bound formats; colour 0", int(colors.empty() ? 0 : colors[0]));
-    // DEBUG: what an A8 target is drawn with (sp23: Scaleform's gradient mask stayed zero, the legal text with it).
-    for (std::size_t i = 0; i < colors.size() && i < recipe_.blends.size(); ++i) {
-        if (colors[i] != VK_FORMAT_A8_UNORM_KHR) continue;
-        const auto& b = recipe_.blends[i];
-        BT_INFO_FIRST(24, "d3d12", "A8 target %zu: pipeline %s, write mask 0x%x, blend %u (colour %d %d op %d, "
-                      "alpha %d %d op %d)\n", i, pipeline ? "built" : "FAILED", unsigned(b.colorWriteMask),
-                      unsigned(b.blendEnable), int(b.srcColorBlendFactor), int(b.dstColorBlendFactor),
-                      int(b.colorBlendOp), int(b.srcAlphaBlendFactor), int(b.dstAlphaBlendFactor),
-                      int(b.alphaBlendOp));
-    }
     format_variants_.emplace(std::move(key), pipeline);
     return pipeline;
 }

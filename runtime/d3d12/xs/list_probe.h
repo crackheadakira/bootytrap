@@ -99,8 +99,6 @@ struct Probe {
     ID3D12Resource* diag_rt0 = nullptr;  // the render target in slot 0, snapshot after each draw (diag_snapshot_draw)
     UINT diag_rt0_sub = 0;
     std::array<std::pair<ID3D12Resource*, UINT>, 8> diag_rts{};  // every render target slot (BOOTYTRAP_CAPTURE_DRAW_RT)
-    D3D12_INDEX_BUFFER_VIEW diag_ib{};   // the views small indexed draws print their vertices from
-    D3D12_VERTEX_BUFFER_VIEW diag_vb0{};
     unsigned diag_draws = 0;             // draws this diag list recorded
     bool diag_steps = false;             // BOOTYTRAP_CAPTURE_STEPS matched a pipeline in this list
     unsigned diag_step_snaps = 0;

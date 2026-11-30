@@ -15,7 +15,6 @@
 // The executable links thunks for IXUserImpl slots 3-5, 7-14, 19-25 and 33-34 and IXUserGamertagImpl slot 3
 // (tools/gdk_runtime_calls.py, from the file alone; docs/runtime_imports.md). None of them is a private or PC-only
 // slot; those still log once when called.
-#include "diag/diag_log.h"
 #include <windows.h>
 
 #include <atomic>
@@ -149,9 +148,6 @@ const char kAddByIdIdentity = 0;
 const char kResolveIdentity = 0;
 
 HRESULT CALLBACK add_provider(XAsyncOp op, const XAsyncProviderData* data) {
-    // DEBUG: when each stage runs (the title waited minutes for this operation's completion)
-    bootytrap::diag::log("XUSERADD op %d async %p queue %p thread %lu", int(op), static_cast<void*>(data->async),
-                       data->async ? static_cast<void*>(data->async->queue) : nullptr, GetCurrentThreadId());
     switch (op) {
     case XAsyncOp::Begin:
         return XAsyncSchedule(data->async, 0);
