@@ -1256,6 +1256,7 @@ struct Probe {
     std::vector<std::pair<ID3D12Resource*, UINT>> diag_targets;
     ID3D12Resource* diag_rt0 = nullptr;  // the render target in slot 0, snapshot after each draw (diag_snapshot_draw)
     UINT diag_rt0_sub = 0;
+    std::array<std::pair<ID3D12Resource*, UINT>, 8> diag_rts{};  // every render target slot (BOOTYTRAP_CAPTURE_DRAW_RT)
     D3D12_INDEX_BUFFER_VIEW diag_ib{};   // the views small indexed draws print their vertices from
     D3D12_VERTEX_BUFFER_VIEW diag_vb0{};
     unsigned diag_draws = 0;             // draws this diag list recorded
@@ -2053,10 +2054,12 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
             const UINT sub = diag_target_sub(h, &view);
             dg::log("L%u RENDER TARGET %u: %s%s", self->id, i, diag_resource(r).c_str(), view.c_str());
             if (i == 0) self->diag_rt0 = r, self->diag_rt0_sub = sub;
+            if (i < 8) self->diag_rts[i] = {r, sub};
             const std::pair<ID3D12Resource*, UINT> key{r, sub};
             if (r && std::find(self->diag_targets.begin(), self->diag_targets.end(), key) == self->diag_targets.end())
                 self->diag_targets.push_back(key);
         }
+        for (UINT i = UINT(a1); i < 8; ++i) self->diag_rts[i] = {};
         if (!a1) self->diag_rt0 = nullptr;
         if (a4) {
             const std::uint64_t h = *reinterpret_cast<const std::uint64_t*>(a4);
@@ -2863,73 +2866,90 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l, const char* s
         }
         if (self->diag_step_snaps++ >= per_list) return;
     }
-    ID3D12Resource* target = self->diag_rt0;
-    if (!target) return;
-    static const std::uint64_t budget = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_DRAW_MB");
-        return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 768) << 20;
+    // BOOTYTRAP_CAPTURE_DRAW_RT=<index>[,...] (default 0): the render targets snapshot after each draw (4: the G-buffer's
+    // velocity, sp358)
+    static const std::vector<unsigned> draw_rts = [] {
+        std::vector<unsigned> out;
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_DRAW_RT");
+        for (std::string rest = v ? v : "0"; !rest.empty();) {
+            const std::size_t comma = rest.find(',');
+            const unsigned k = unsigned(std::strtoul(rest.substr(0, comma).c_str(), nullptr, 10));
+            if (k < 8) out.push_back(k);
+            rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+        }
+        return out;
     }();
-    static const D3D12_BOX rect = [] {
-        D3D12_BOX b{0, 0, 0, ~0u, ~0u, 1};
-        unsigned x = 0, y = 0, w = 0, h = 0;
-        if (const char* v = std::getenv("BOOTYTRAP_CAPTURE_RECT"); v && std::sscanf(v, "%u,%u,%u,%u", &x, &y, &w, &h) == 4)
-            b = {x, y, 0, x + w, y + h, 1};
-        return b;
-    }();
-    const D3D12_RESOURCE_DESC desc = target->GetDesc();
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
-    const UINT sub = self->diag_rt0_sub, mip = sub % std::max<UINT>(1, desc.MipLevels);
-    const UINT mip_w = std::max<UINT>(1, UINT(desc.Width) >> mip), mip_h = std::max<UINT>(1, desc.Height >> mip);
-    D3D12_BOX box = rect;
-    box.right = std::min<UINT>(box.right, mip_w);
-    box.bottom = std::min<UINT>(box.bottom, mip_h);
-    if (box.left >= box.right || box.top >= box.bottom) return;
-    ID3D12Device* device = nullptr;
-    if (FAILED(target->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
-    D3D12_RESOURCE_DESC crop = desc;
-    crop.Width = box.right - box.left;
-    crop.Height = box.bottom - box.top;
-    crop.MipLevels = 1;
-    crop.DepthOrArraySize = 1;
-    DiagDump d{};
-    UINT64 total = 0;
-    device->GetCopyableFootprints(&crop, 0, 1, 0, &d.footprint, &d.rows, &d.row_bytes, &total);
-    if (!total || g_diag_draw_bytes.fetch_add(total) + total > budget) {
+    for (const unsigned rt_index : draw_rts) {
+        ID3D12Resource* target = rt_index ? self->diag_rts[rt_index].first : self->diag_rt0;
+        const UINT rt_sub = rt_index ? self->diag_rts[rt_index].second : self->diag_rt0_sub;
+        if (!target) continue;
+        static const std::uint64_t budget = [] {
+            const char* v = std::getenv("BOOTYTRAP_CAPTURE_DRAW_MB");
+            return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 768) << 20;
+        }();
+        static const D3D12_BOX rect = [] {
+            D3D12_BOX b{0, 0, 0, ~0u, ~0u, 1};
+            unsigned x = 0, y = 0, w = 0, h = 0;
+            if (const char* v = std::getenv("BOOTYTRAP_CAPTURE_RECT"); v && std::sscanf(v, "%u,%u,%u,%u", &x, &y, &w, &h) == 4)
+                b = {x, y, 0, x + w, y + h, 1};
+            return b;
+        }();
+        const D3D12_RESOURCE_DESC desc = target->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) continue;
+        const UINT sub = rt_sub, mip = sub % std::max<UINT>(1, desc.MipLevels);
+        const UINT mip_w = std::max<UINT>(1, UINT(desc.Width) >> mip), mip_h = std::max<UINT>(1, desc.Height >> mip);
+        D3D12_BOX box = rect;
+        box.right = std::min<UINT>(box.right, mip_w);
+        box.bottom = std::min<UINT>(box.bottom, mip_h);
+        if (box.left >= box.right || box.top >= box.bottom) continue;
+        ID3D12Device* device = nullptr;
+        if (FAILED(target->GetDevice(IID_PPV_ARGS(&device))) || !device) continue;
+        D3D12_RESOURCE_DESC crop = desc;
+        crop.Width = box.right - box.left;
+        crop.Height = box.bottom - box.top;
+        crop.MipLevels = 1;
+        crop.DepthOrArraySize = 1;
+        DiagDump d{};
+        UINT64 total = 0;
+        device->GetCopyableFootprints(&crop, 0, 1, 0, &d.footprint, &d.rows, &d.row_bytes, &total);
+        if (!total || g_diag_draw_bytes.fetch_add(total) + total > budget) {
+            device->Release();
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) dg::log("L%u draw %u: draw snapshots over BOOTYTRAP_CAPTURE_DRAW_MB, no more", self->id, draw);
+            continue;
+        }
+        const std::uint64_t offset = diag_arena_take(device, total);
         device->Release();
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true)) dg::log("L%u draw %u: draw snapshots over BOOTYTRAP_CAPTURE_DRAW_MB, no more", self->id, draw);
-        return;
+        if (offset == ~0ull) {
+            dg::log("SKIP L%u draw %u: %llu bytes, BOOTYTRAP_CAPTURE_POOL_MB full", self->id, draw, (unsigned long long)total);
+            continue;
+        }
+        d.readback = g_diag_arena.buffer;
+        d.footprint.Offset = offset;
+        d.list = self->id;
+        d.bytes = total;
+        D3D12_TEXTURE_COPY_LOCATION dst{d.readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        dst.PlacedFootprint = d.footprint;
+        D3D12_TEXTURE_COPY_LOCATION src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        src.SubresourceIndex = sub;
+        l->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        target->AddRef();
+        d.resource = target;
+        d.width = box.right - box.left;
+        d.height = box.bottom - box.top;
+        char name[96], when[96];
+        std::snprintf(name, sizeof(name), "f%llu_L%u_d%03u_rt%s_%p%s", (unsigned long long)dg::frame(), self->id, draw,
+                      rt_index ? std::to_string(rt_index).c_str() : "", static_cast<void*>(target),
+                      sub ? ("_s" + std::to_string(sub)).c_str() : "");
+        std::snprintf(when, sizeof(when), "after %s %u, rect %u,%u %ux%u", kind, draw, box.left,
+                      box.top, d.width, d.height);
+        d.name = name;
+        d.when = when;
+        d.due = dg::frame() + 3;
+        dg::log("L%u   -> %s %u snapshot %s", self->id, kind, draw, name);
+        std::lock_guard lock(g_diag_mutex);
+        g_diag_dumps.push_back(std::move(d));
     }
-    const std::uint64_t offset = diag_arena_take(device, total);
-    device->Release();
-    if (offset == ~0ull) {
-        dg::log("SKIP L%u draw %u: %llu bytes, BOOTYTRAP_CAPTURE_POOL_MB full", self->id, draw, (unsigned long long)total);
-        return;
-    }
-    d.readback = g_diag_arena.buffer;
-    d.footprint.Offset = offset;
-    d.list = self->id;
-    d.bytes = total;
-    D3D12_TEXTURE_COPY_LOCATION dst{d.readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-    dst.PlacedFootprint = d.footprint;
-    D3D12_TEXTURE_COPY_LOCATION src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-    src.SubresourceIndex = sub;
-    l->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
-    target->AddRef();
-    d.resource = target;
-    d.width = box.right - box.left;
-    d.height = box.bottom - box.top;
-    char name[96], when[96];
-    std::snprintf(name, sizeof(name), "f%llu_L%u_d%03u_rt_%p%s", (unsigned long long)dg::frame(), self->id, draw,
-                  static_cast<void*>(target), sub ? ("_s" + std::to_string(sub)).c_str() : "");
-    std::snprintf(when, sizeof(when), "after %s %u, rect %u,%u %ux%u", kind, draw, box.left,
-                  box.top, d.width, d.height);
-    d.name = name;
-    d.when = when;
-    d.due = dg::frame() + 3;
-    dg::log("L%u   -> %s %u snapshot %s", self->id, kind, draw, name);
-    std::lock_guard lock(g_diag_mutex);
-    g_diag_dumps.push_back(std::move(d));
 }
 
 // DEBUG (BOOTYTRAP_SNAPSHOT_FIRST=<part of a pipeline name>[,...], BOOTYTRAP_SNAPSHOT_LISTS=N, default 3): the first N
@@ -3475,6 +3495,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 139: {  // ResetX(allocator, initial state, flags)
         self->diag_targets.clear();
         self->diag_rt0 = nullptr;
+        self->diag_rts = {};
         self->diag_draws = 0;
         self->diag_steps = false;
         self->diag_step_snaps = 0;
@@ -3839,7 +3860,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
             }
         }
         // The arguments and count as this ExecuteIndirect reads them (GPU-written: the CPU's view is stale)
-        if (self->diag && diag_snap_allowed(self) && arguments) {
+        if (self->diag && self->snap_only_hit && arguments) {  // filtered lists only: 64 KiB each filled sp356's pool
             const unsigned step = self->diag_steps_done ? self->diag_steps_done - 1 : 0;
             char name[96];
             std::snprintf(name, sizeof(name), "f%llu_L%u_s%03u_ei_args_%p", (unsigned long long)bootytrap::diag::frame(),
@@ -3871,6 +3892,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 129:    // DispatchMesh(x, y, z)
         table_reach(self, self->graphics_bound);
         if (auto* l6 = list6(self)) l6->DispatchMesh(UINT(a1), UINT(a2), UINT(a3));
+        if (self->diag) diag_snapshot_draw(self, l, "mesh");
         break;
     case 107:
     case 108: note_unforwarded(slot, "AtomicCopyBufferUINT/UINT64"); break;
@@ -5916,12 +5938,18 @@ std::string pipeline_origin(void* pipeline) {
     const auto& r = d.RasterizerState;
     char text[400];
     std::snprintf(text, sizeof(text), " | raster fill %d cull %d ccw %d clip %d msaa %d aa %d forced %u conservative %d; "
-                  "samples %u mask 0x%x; rt0 format %d of %u; ds depth %d write %d func %d stencil %d; elements",
+                  "samples %u mask 0x%x; rt0 format %d of %u; ds depth %d write %d func %d stencil %d masks %x/%x front "
+                  "%d/%d/%d/%d back %d/%d/%d/%d; elements",
                   int(r.FillMode), int(r.CullMode), r.FrontCounterClockwise, r.DepthClipEnable, r.MultisampleEnable,
                   r.AntialiasedLineEnable, r.ForcedSampleCount, int(r.ConservativeRaster), d.SampleDesc.Count,
                   d.SampleMask, int(d.RTVFormats[0]), d.NumRenderTargets, d.DepthStencilState.DepthEnable,
                   d.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL, int(d.DepthStencilState.DepthFunc),
-                  d.DepthStencilState.StencilEnable);
+                  d.DepthStencilState.StencilEnable, d.DepthStencilState.StencilReadMask,
+                  d.DepthStencilState.StencilWriteMask, int(d.DepthStencilState.FrontFace.StencilFailOp),
+                  int(d.DepthStencilState.FrontFace.StencilDepthFailOp), int(d.DepthStencilState.FrontFace.StencilPassOp),
+                  int(d.DepthStencilState.FrontFace.StencilFunc), int(d.DepthStencilState.BackFace.StencilFailOp),
+                  int(d.DepthStencilState.BackFace.StencilDepthFailOp), int(d.DepthStencilState.BackFace.StencilPassOp),
+                  int(d.DepthStencilState.BackFace.StencilFunc));
     std::string out = it->second->origin;
     if (out.rfind("slot 86", 0) == 0)
         out += " " + d3d12::pipeline_stage_names(pipeline) + " | " + d3d12::pipeline_depth_summary(pipeline);
@@ -6132,6 +6160,30 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
                                                    stencil_op(stencil >> 16 & 0xf),
                                                    D3D12_COMPARISON_FUNC((depth >> 20 & 7) + 1)}
                       : ds.FrontFace;
+    // DEBUG: GFX10 stencil ops D3D12 has no exact form for (ONES, REPLACE_OP and ADD/SUB_OP_CLAMP with STENCILOPVAL,
+    // AND..XNOR), once per register combination with the stages: the hair visibility pass drew nothing (sp358)
+    if (ds.StencilEnable) {
+        const std::uint32_t opval = masks >> 24;
+        bool inexact = false;
+        for (int k = 0; k < 6; ++k) {
+            if (k >= 3 && !(depth >> 7 & 1)) break;
+            const std::uint32_t op = stencil >> (4 * k) & 0xf;
+            inexact |= op == 2 || op >= 10 || (op == 4 && opval != (masks & 0xff)) || ((op == 5 || op == 6) && opval != 1);
+        }
+        static std::mutex said_mutex;
+        static std::set<std::uint64_t> said;
+        const std::uint64_t key = std::uint64_t(stencil) << 32 ^ masks ^ std::uint64_t(depth & 0x7ff) << 48;
+        bool fresh = false;
+        {
+            std::lock_guard lock(said_mutex);
+            fresh = inexact && said.size() < 512 && said.insert(key).second;
+        }
+        if (fresh)
+            BT_INFO("d3d12_xs", "stencil ops not exact: DB_DEPTH_CONTROL 0x%x DB_STENCIL_CONTROL 0x%x DB_STENCILREFMASK 0x%x "
+                    "(ops fail/pass/zfail %u/%u/%u, opval 0x%x, func %u) for %s %s\n", depth, stencil, masks,
+                    stencil & 0xf, stencil >> 4 & 0xf, stencil >> 8 & 0xf, opval, depth >> 8 & 7,
+                    ms ? ms_name.c_str() : vs_name.c_str(), ps ? ps_name.c_str() : "-");
+    }
 
     pc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     pc.SampleDesc = {1, 0};
