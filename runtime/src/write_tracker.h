@@ -169,12 +169,10 @@ template <class Copy> bool sync(Cursor& c, std::uintptr_t from, std::uintptr_t t
             const DWORD error = GetLastError();
             MEMORY_BASIC_INFORMATION mbi{};
             VirtualQuery(reinterpret_cast<void*>(g.base + p * kPage), &mbi, sizeof(mbi));
-            static std::atomic<int> logged{0};
-            if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
-                BT_WARN("write tracker", "pages at %p (+%zu) cannot be made read-only (error %lu, "
-                             "protect 0x%lx, type 0x%lx); they are copied at every sync\n",
-                             reinterpret_cast<void*>(g.base + p * kPage), (q - p) * kPage, error, mbi.Protect,
-                             mbi.Type);
+            BT_WARN_FIRST(4, "write tracker", "pages at %p (+%zu) cannot be made read-only (error %lu, "
+                                  "protect 0x%lx, type 0x%lx); they are copied at every sync\n",
+                                  reinterpret_cast<void*>(g.base + p * kPage), (q - p) * kPage, error, mbi.Protect,
+                                  mbi.Type);
             for (std::size_t i = p; i < q; ++i) {
                 g.guarded[i].store(0, std::memory_order_release);
                 g.excluded[i].store(1, std::memory_order_release);

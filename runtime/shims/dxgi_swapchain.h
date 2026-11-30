@@ -16,6 +16,7 @@
 #include <vulkan/vulkan.h>
 
 #include "../src/vulkan_backend.h"
+#include "../src/vulkan_memory.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -323,22 +324,8 @@ private:
             }
             VkMemoryRequirements req{};
             fn_.image_mem_req(device_, img, &req);
-            std::uint32_t mem_idx = UINT32_MAX;
-            for (std::uint32_t m = 0; m < mp.memoryTypeCount; ++m) {
-                if ((req.memoryTypeBits & (1u << m)) &&
-                    (mp.memoryTypes[m].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-                    mem_idx = m;
-                    break;
-                }
-            }
-            if (mem_idx == UINT32_MAX) {
-                for (std::uint32_t m = 0; m < mp.memoryTypeCount; ++m) {
-                    if (req.memoryTypeBits & (1u << m)) {
-                        mem_idx = m;
-                        break;
-                    }
-                }
-            }
+            const std::uint32_t mem_idx =
+                first_memory_type(mp, req.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             mai.allocationSize = req.size;
             mai.memoryTypeIndex = mem_idx;

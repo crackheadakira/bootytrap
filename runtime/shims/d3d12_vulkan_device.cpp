@@ -244,8 +244,7 @@ void view_census(const char* kind, ID3D12Resource* resource, const Desc* desc) {
 // A refusal or approximation: counted every time (bootytrap::errors), printed the first time
 void log_once(const char* what, int value) {
     const std::string key = std::string(what) + " " + std::to_string(value);
-    const std::string line = "[rt] d3d12: " + key;
-    if (bootytrap::errors::note("d3d12", key, line.c_str())) BT_INFO("d3d12", "%s\n", key.c_str());
+    bootytrap::log::once("d3d12", key, key, true);
 }
 
 // Two test settings that make the standalone device look like a GPU with fewer Vulkan queues, so the path where D3D12
@@ -1645,9 +1644,7 @@ struct DeviceState {
             void* mapped = nullptr;
             if (!block.memory || vk.vkMapMemory(info.device, block.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
                 if (block.memory) vk.vkFreeMemory(info.device, block.memory, nullptr);
-                static std::atomic<int> said{0};
-                if (said.fetch_add(1, std::memory_order_relaxed) < 8)
-                    BT_WARN("d3d12", "GPU window: no memory for another block of page slots\n");
+                BT_WARN_FIRST(8, "d3d12", "GPU window: no memory for another block of page slots\n");
                 return false;
             }
             block.mapped = static_cast<std::uint8_t*>(mapped);
@@ -2006,10 +2003,8 @@ struct DeviceState {
             } else {
                 ++window.failed;
                 if (result == VK_ERROR_DEVICE_LOST) context->mark_device_lost();
-                static std::atomic<int> logged{0};
-                if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-                    BT_DEBUG("d3d12", "GPU window: vkQueueBindSparse of %zu pages failed (%d)\n",
-                                 pages.size(), int(result));
+                BT_DEBUG_FIRST(8, "d3d12", "GPU window: vkQueueBindSparse of %zu pages failed (%d)\n", pages.size(),
+                               int(result));
             }
         };
         std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> heap_pages;
@@ -2084,10 +2079,8 @@ struct DeviceState {
         for (const auto& e : window.events) {
             if (e.slab && e.va != ~std::uint64_t(0)) {
                 if (e.va % Window::kPage || e.va >= window.size) {
-                    static std::atomic<int> logged{0};
-                    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-                        BT_WARN("d3d12", "GPU window: slab page at 0x%llx is outside it\n",
-                                static_cast<unsigned long long>(e.va));
+                    BT_WARN_FIRST(8, "d3d12", "GPU window: slab page at 0x%llx is outside it\n",
+                                  static_cast<unsigned long long>(e.va));
                     continue;
                 }
                 unbind(e.va);
@@ -2123,9 +2116,8 @@ struct DeviceState {
                 continue;
             }
             if (e.va % Window::kPage || e.va >= window.size) {
-                static std::atomic<int> logged{0};
-                if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-                    BT_DEBUG("d3d12", "GPU window: page 0x%llx is outside it\n", static_cast<unsigned long long>(e.va));
+                BT_DEBUG_FIRST(8, "d3d12", "GPU window: page 0x%llx is outside it\n",
+                               static_cast<unsigned long long>(e.va));
                 continue;
             }
             if (const auto d = window.direct.find(e.va); d != window.direct.end()) {  // slab memory bound there
@@ -2321,9 +2313,7 @@ struct DeviceState {
             if (!memory || !vk.vkMapMemory2KHR || vk.vkMapMemory2KHR(info.device, &map, &mapped) != VK_SUCCESS ||
                 mapped != arena.mapped + at) {
                 if (memory) vk.vkFreeMemory(info.device, memory, nullptr);
-                static std::atomic<int> said{0};
-                if (said.fetch_add(1, std::memory_order_relaxed) < 8)
-                    BT_WARN("d3d12", "GPU address arena: chunk %zu could not be backed\n", k);
+                BT_WARN_FIRST(8, "d3d12", "GPU address arena: chunk %zu could not be backed\n", k);
                 return false;
             }
             arena.chunks[k] = memory;
@@ -3389,10 +3379,9 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
             const bool readable = VirtualQuery(reinterpret_cast<void*>(page * kPage), &mbi, sizeof(mbi)) &&
                                   mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
             it->second = readable && state->arena_reserve(page * kPage, kPage);
-            static std::atomic<int> logged{0};
-            if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-                BT_INFO("d3d12", "title page 0x%llx copied into the arena: %s\n",
-                             static_cast<unsigned long long>(page * kPage), it->second ? "yes" : "no (taken or unreadable)");
+            BT_INFO_FIRST(8, "d3d12", "title page 0x%llx copied into the arena: %s\n",
+                          static_cast<unsigned long long>(page * kPage),
+                          it->second ? "yes" : "no (taken or unreadable)");
         }
         if (!it->second) continue;
         if (!watch_path(1)) {
@@ -4231,11 +4220,9 @@ void bvh_snapshot_report(const BvhSnapshot& s, const char* when) {
                 (s.header0 >> 24 & 1) ? "set: dehydrated" : "clear: already rehydrated", (unsigned long long)bad_gpu,
                 s.leaves);
     if (!bad_gpu && !bad_cpu && !differ) {
-        static std::atomic<unsigned> fine{0};
-        if (fine.fetch_add(1) < 8)
-            BT_INFO("bvh snapshot", "%s: list %llu command %u: Source 0x%llx, %u leaves, %u records: all indices valid, "
-                    "GPU = title\n", when, (unsigned long long)s.serial, s.command, (unsigned long long)s.source,
-                    s.leaves, s.descs);
+        BT_INFO_FIRST(8, "bvh snapshot", "%s: list %llu command %u: Source 0x%llx, %u leaves, %u records: all indices "
+                      "valid, GPU = title\n", when, (unsigned long long)s.serial, s.command,
+                      (unsigned long long)s.source, s.leaves, s.descs);
         return;
     }
     if (bad_gpu && !s.before.times)
@@ -6001,13 +5988,12 @@ public:
         if (tail ? image_requirements.imageMipTailFirstLod != tiling.standard_mips ||
                        image_requirements.imageMipTailSize != VkDeviceSize(tiling.packed_tiles) * bootytrap::tile_size_in_bytes
                  : image_requirements.imageMipTailFirstLod < create.info.mipLevels && image_requirements.imageMipTailSize) {
-            static std::atomic<int> said{0};
-            if (said.fetch_add(1, std::memory_order_relaxed) < 8)
-                BT_INFO("d3d12", "sparse image %llux%u format %d mips %u: the driver's mip tail (from mip %u, %llu bytes) is "
-                        "not the packed tail (from mip %u, %u tiles); a full image instead\n",
-                        (unsigned long long)desc_.Width, desc_.Height, int(desc_.Format), unsigned(create.info.mipLevels),
-                        image_requirements.imageMipTailFirstLod, (unsigned long long)image_requirements.imageMipTailSize,
-                        tiling.standard_mips, tiling.packed_tiles);
+            BT_INFO_FIRST(8, "d3d12", "sparse image %llux%u format %d mips %u: the driver's mip tail (from mip %u, "
+                          "%llu bytes) is not the packed tail (from mip %u, %u tiles); a full image instead\n",
+                          (unsigned long long)desc_.Width, desc_.Height, int(desc_.Format),
+                          unsigned(create.info.mipLevels), image_requirements.imageMipTailFirstLod,
+                          (unsigned long long)image_requirements.imageMipTailSize, tiling.standard_mips,
+                          tiling.packed_tiles);
             return E_NOTIMPL;
         }
 
@@ -6136,10 +6122,8 @@ public:
         };
         VkResult created = create_image();
         if (created != VK_SUCCESS && shared_target_va_) {
-            static std::atomic<int> said{0};
-            if (said.fetch_add(1, std::memory_order_relaxed) < 16)
-                BT_INFO("d3d12", "shared render target at 0x%llx not shared: vkCreateImage with sparse binding gave %d\n",
-                        (unsigned long long)shared_target_va_, int(created));
+            BT_INFO_FIRST(16, "d3d12", "shared render target at 0x%llx not shared: vkCreateImage with sparse binding "
+                          "gave %d\n", (unsigned long long)shared_target_va_, int(created));
             shared_target_va_ = 0;
             info.flags &= ~(VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_ALIASED_BIT);
             created = create_image();
@@ -6296,7 +6280,7 @@ public:
     bool bind_shared_target(VkImage image, const VkMemoryRequirements& requirements,
                             std::array<VkDeviceSize, 3>* shared_bytes, std::uint32_t& dedicated_type) {
         constexpr VkDeviceSize kPage = 0x10000;
-        static std::atomic<int> refused{0};
+        static std::atomic<int> refused{0};  // the two refusals below share one limit
         if (requirements.alignment > kPage || !requirements.size) {
             if (refused.fetch_add(1, std::memory_order_relaxed) < 16)
                 BT_INFO("d3d12", "shared render target at 0x%llx not shared: size 0x%llx alignment 0x%llx\n",
@@ -6345,11 +6329,9 @@ public:
             binds.push_back({own_from * kPage, requirements.size - own_from * kPage, tail.get(), 0, 0});
             shared_own_bytes_ = own.size;
         }
-        static std::atomic<int> said{0};
-        if (said.fetch_add(1, std::memory_order_relaxed) < 16)
-            BT_INFO("d3d12", "shared render target at 0x%llx: %llu pages, %llu of them the title's in %zu runs\n",
-                    (unsigned long long)shared_target_va_, (unsigned long long)pages, (unsigned long long)own_from,
-                    binds.size() - (own_from < pages ? 1 : 0));
+        BT_INFO_FIRST(16, "d3d12", "shared render target at 0x%llx: %llu pages, %llu of them the title's in %zu runs\n",
+                      (unsigned long long)shared_target_va_, (unsigned long long)pages, (unsigned long long)own_from,
+                      binds.size() - (own_from < pages ? 1 : 0));
         std::lock_guard lock(device_.window.image_binds_mutex);
         device_.window.image_binds.push_back({image, std::move(binds)});
         memory_ = tail.release();
@@ -7837,10 +7819,8 @@ void probe_fspx_dispatch(DeviceState& device) {
     if (const auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
             device.info.get_instance_proc(device.info.instance, "vkGetPhysicalDeviceMemoryProperties")))
         get_props(device.info.physical, &props);
-    constexpr VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    std::uint32_t type = UINT32_MAX;
-    for (std::uint32_t t = 0; t < props.memoryTypeCount && type == UINT32_MAX; ++t)
-        if ((req.memoryTypeBits >> t & 1) && (props.memoryTypes[t].propertyFlags & want) == want) type = t;
+    const std::uint32_t type = bootytrap::first_memory_type(
+        props, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
@@ -7968,10 +7948,8 @@ void probe_spin_dispatch(DeviceState& device) {
     if (const auto get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
             device.info.get_instance_proc(device.info.instance, "vkGetPhysicalDeviceMemoryProperties")))
         get_props(device.info.physical, &props);
-    constexpr VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    std::uint32_t type = UINT32_MAX;
-    for (std::uint32_t t = 0; t < props.memoryTypeCount && type == UINT32_MAX; ++t)
-        if ((req.memoryTypeBits >> t & 1) && (props.memoryTypes[t].propertyFlags & want) == want) type = t;
+    const std::uint32_t type = bootytrap::first_memory_type(
+        props, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
@@ -8680,11 +8658,9 @@ public:
             if (graphics_.color_formats[i] == VK_FORMAT_UNDEFINED) {
                 log_once("render-target format not supported yet:", desc.RTVFormats[i]);
                 // DEBUG, uncommitted: which pipelines the unsupported target format refuses.
-                static std::atomic<int> named{0};
-                if (named.fetch_add(1, std::memory_order_relaxed) < 40)
-                    BT_DEBUG("d3d12", "RT format %d refused for vs=%s ps=%s (target %u of %u)\n",
-                                 int(desc.RTVFormats[i]), stages[0].entry ? stages[0].entry->name.c_str() : "-",
-                                 stages[2].entry ? stages[2].entry->name.c_str() : "-", i, desc.NumRenderTargets);
+                BT_DEBUG_FIRST(40, "d3d12", "RT format %d refused for vs=%s ps=%s (target %u of %u)\n",
+                               int(desc.RTVFormats[i]), stages[0].entry ? stages[0].entry->name.c_str() : "-",
+                               stages[2].entry ? stages[2].entry->name.c_str() : "-", i, desc.NumRenderTargets);
                 return E_INVALIDARG;
             }
         }
@@ -9496,13 +9472,12 @@ private:
         // DEBUG: what an A8 target is drawn with (sp23: Scaleform's gradient mask stayed zero, the legal text with it).
         for (std::size_t i = 0; i < colors.size() && i < recipe_.blends.size(); ++i) {
             if (colors[i] != VK_FORMAT_A8_UNORM_KHR) continue;
-            static std::atomic<int> said{0};
             const auto& b = recipe_.blends[i];
-            if (said.fetch_add(1, std::memory_order_relaxed) < 24)
-                BT_INFO("d3d12", "A8 target %zu: pipeline %s, write mask 0x%x, blend %u (colour %d %d op %d, alpha %d %d op "
-                        "%d)\n", i, pipeline ? "built" : "FAILED", unsigned(b.colorWriteMask), unsigned(b.blendEnable),
-                        int(b.srcColorBlendFactor), int(b.dstColorBlendFactor), int(b.colorBlendOp),
-                        int(b.srcAlphaBlendFactor), int(b.dstAlphaBlendFactor), int(b.alphaBlendOp));
+            BT_INFO_FIRST(24, "d3d12", "A8 target %zu: pipeline %s, write mask 0x%x, blend %u (colour %d %d op %d, "
+                          "alpha %d %d op %d)\n", i, pipeline ? "built" : "FAILED", unsigned(b.colorWriteMask),
+                          unsigned(b.blendEnable), int(b.srcColorBlendFactor), int(b.dstColorBlendFactor),
+                          int(b.colorBlendOp), int(b.srcAlphaBlendFactor), int(b.dstAlphaBlendFactor),
+                          int(b.alphaBlendOp));
         }
         format_variants_.emplace(std::move(key), pipeline);
         return pipeline;
@@ -10880,10 +10855,8 @@ public:
         if (!lazy_off && state_.info.map_memory_placed && vk.vkMapMemory2KHR && !state_.window.buffers.empty()) {
             constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             const std::uint32_t usable = requirements.memoryTypeBits & state_.window.memory_types;
-            std::uint32_t type = UINT32_MAX;
-            for (const VkMemoryPropertyFlags want : {host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, host})
-                for (std::uint32_t i = 0; i < state_.memory.memoryTypeCount && type == UINT32_MAX; ++i)
-                    if ((usable & (1u << i)) && (state_.memory.memoryTypes[i].propertyFlags & want) == want) type = i;
+            const std::uint32_t type =
+                bootytrap::first_memory_type(state_.memory, usable, host, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             void* reserved = type == UINT32_MAX ? nullptr
                                                 : VirtualAlloc(nullptr, SIZE_T(info.size), MEM_RESERVE, PAGE_NOACCESS);
             if (reserved) {
@@ -11831,12 +11804,12 @@ public:
                 else
                     view = {};
                 // DEBUG: Scaleform's gradient mask (an A8 target) stayed zero in sp23 and no A8 pipeline was built in sp24.
-                static std::atomic<int> said{0};
-                if (said.fetch_add(1, std::memory_order_relaxed) < 16)
-                    BT_INFO("d3d12", "A8 RTV: resource %llux%u format %d flags 0x%x, view format %d dimension %d -> %s\n",
-                            (unsigned long long)rd.Width, rd.Height, int(rd.Format), unsigned(rd.Flags),
-                            desc ? int(desc->Format) : -1, desc ? int(desc->ViewDimension) : -1,
-                            !view.resource ? "REFUSED" : int(view.format) == int(VK_FORMAT_R8_UNORM) ? "R8 view" : "A8 view");
+                BT_INFO_FIRST(16, "d3d12", "A8 RTV: resource %llux%u format %d flags 0x%x, view format %d dimension %d "
+                              "-> %s\n", (unsigned long long)rd.Width, rd.Height, int(rd.Format), unsigned(rd.Flags),
+                              desc ? int(desc->Format) : -1, desc ? int(desc->ViewDimension) : -1,
+                              !view.resource                                ? "REFUSED"
+                              : int(view.format) == int(VK_FORMAT_R8_UNORM) ? "R8 view"
+                                                                            : "A8 view");
             } else if (rd.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
                        (desc && desc->Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
                 if (rd.Format != DXGI_FORMAT_R9G9B9E5_SHAREDEXP || !(rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
@@ -14640,11 +14613,11 @@ bool import_title_page(void* section, std::uint64_t offset, std::uint64_t& memor
             if (got) break;
         }
         chunks[{section, base}] = got;
-        static std::atomic<int> told{0};
-        if (!got && told.fetch_add(1, std::memory_order_relaxed) < 8)
-            BT_WARN("d3d12", "title page import failed: section %p + 0x%llx (%llu KiB, types 0x%x, aligned %d)\n",
-                    section, (unsigned long long)base, (unsigned long long)(bytes >> 10), types, aligned ? 1 : 0);
-        else if (got && (chunks.size() & (chunks.size() - 1)) == 0)
+        if (!got)
+            BT_WARN_FIRST(8, "d3d12", "title page import failed: section %p + 0x%llx (%llu KiB, types 0x%x, "
+                          "aligned %d)\n", section, (unsigned long long)base, (unsigned long long)(bytes >> 10), types,
+                          aligned ? 1 : 0);
+        else if ((chunks.size() & (chunks.size() - 1)) == 0)
             BT_INFO("d3d12", "title pages the GPU writes, imported: %zu chunks of 2 MiB\n", chunks.size());
     }
     if (!got) return false;

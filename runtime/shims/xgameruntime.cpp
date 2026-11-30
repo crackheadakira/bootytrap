@@ -175,9 +175,7 @@ ULONG STDMETHODCALLTYPE object_release(void* self) {
 
 // A private slot whose signature isn't public: logged once, answers 0 (S_OK / false / nothing to do).
 template <int Slot> uint64_t STDMETHODCALLTYPE private_slot(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XThreadingImpl private slot %d called; answering 0\n", Slot);
+    BT_INFO_FIRST(1, "xgameruntime", "XThreadingImpl private slot %d called; answering 0\n", Slot);
     return 0;
 }
 
@@ -185,10 +183,8 @@ template <int Slot> uint64_t STDMETHODCALLTYPE private_slot(void*) {
 // is not measured. Refuse it: answering S_OK would tell the caller its async call has begun while no provider ever
 // receives XAsyncOp::Begin, so its completion never arrives.
 HRESULT STDMETHODCALLTYPE begin_alloc_not_provided(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XThreadingImpl slot 8 (XAsyncBeginAlloc) called; not provided, "
-                             "returning E_NOTIMPL\n");
+    BT_INFO_FIRST(1, "xgameruntime", "XThreadingImpl slot 8 (XAsyncBeginAlloc) called; not provided, "
+                                  "returning E_NOTIMPL\n");
     return E_NOTIMPL;
 }
 
@@ -248,10 +244,8 @@ std::mutex g_error_mutex{};   // guards g_error_callback + g_error_context as on
 
 // HRESULT XErrorReport(HRESULT, const char*) (xgameruntime-docs' XErrorReport.md): S_OK once reported.
 HRESULT STDMETHODCALLTYPE error_report(void*, HRESULT hr, const char* message) {
-    static std::atomic<int> s_logged{0};
-    if (s_logged.fetch_add(1) < 64)
-        BT_INFO("xgameruntime", "XErrorReport(0x%08lx, %s)\n", static_cast<unsigned long>(hr),
-                     message ? message : "(null)");
+    BT_INFO_FIRST(64, "xgameruntime", "XErrorReport(0x%08lx, %s)\n", static_cast<unsigned long>(hr),
+                           message ? message : "(null)");
     std::lock_guard<std::mutex> lock(g_error_mutex);
     if (XErrorCallback cb = g_error_callback.load()) cb(hr, message, g_error_context.load());
     return S_OK;
@@ -1003,9 +997,7 @@ constexpr GUID kPackage4 = {0x0b9d556e, 0xab70, 0x43f4, {0xba, 0xa0, 0x99, 0x99,
 const GUID* const kPackageIids[] = {&kPackage1, &kPackage2, &kPackage3, &kPackage4, nullptr};
 
 template <int Slot> HRESULT STDMETHODCALLTYPE package_not_implemented(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XPackageImpl slot %d not implemented offline (E_NOTIMPL)\n", Slot);
+    BT_INFO_FIRST(1, "xgameruntime", "XPackageImpl slot %d not implemented offline (E_NOTIMPL)\n", Slot);
     return E_NOTIMPL;
 }
 HRESULT STDMETHODCALLTYPE pkg_identifier(void*, size_t size, char* buffer) {
@@ -1304,9 +1296,7 @@ HRESULT STDMETHODCALLTYPE game_get_title_id(void*, uint32_t* title_id) {
     if (!title_id) return E_INVALIDARG;
     uint32_t id = 0;
     if (!package_title_id(id)) {
-        static std::atomic<bool> s_logged{false};
-        if (!s_logged.exchange(true))
-            BT_INFO("xgameruntime", "XGameGetXboxTitleId: no <TitleId> in MicrosoftGame.Config\n");
+        BT_INFO_FIRST(1, "xgameruntime", "XGameGetXboxTitleId: no <TitleId> in MicrosoftGame.Config\n");
         return E_FAIL;
     }
     *title_id = id;
@@ -1323,9 +1313,7 @@ void STDMETHODCALLTYPE game_launch_new(void*, const char* exe_path, const char* 
 // HRESULT XLaunchRestartOnCrash(const char* args, uint32_t reserved): asks the console to restart the title after a
 // crash. Nothing restarts the process here; it succeeds with nothing registered.
 HRESULT STDMETHODCALLTYPE game_restart_on_crash(void*, const char*, uint32_t) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XLaunchRestartOnCrash: no restart is registered offline\n");
+    BT_INFO_FIRST(1, "xgameruntime", "XLaunchRestartOnCrash: no restart is registered offline\n");
     return S_OK;
 }
 

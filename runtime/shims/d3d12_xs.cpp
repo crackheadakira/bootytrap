@@ -79,10 +79,8 @@ HRESULT WINAPI serialize_root_signature(const D3D12_VERSIONED_ROOT_SIGNATURE_DES
             if (error) *error = nullptr;
             return E_INVALIDARG;
         }
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true))
-            BT_INFO("d3d12_xs", "the host d3d12.dll serializes root signatures only up to 1.1; version 1.2 "
-                         "descriptions without static sampler flags are serialized as 1.1\n");
+        BT_INFO_FIRST(1, "d3d12_xs", "the host d3d12.dll serializes root signatures only up to 1.1; version 1.2 "
+                              "descriptions without static sampler flags are serialized as 1.1\n");
         return fn(&v11, blob, error);
     }
     return fn(&cleared, blob, error);
@@ -149,11 +147,8 @@ HRESULT WINAPI D3D12XboxCreateDevice(IUnknown* adapter, const void* params, cons
         BT_INFO("d3d12_xs", "D3D12XboxCreateDevice params = null\n");
     }
 
-    static std::atomic<bool> proxy_logged{false};
-    if (!proxy_logged.exchange(true, std::memory_order_relaxed)) {
-        BT_INFO("d3d12_xs", "D3D12XboxCreateDevice: wrapping the PC ID3D12Device in the Xbox-ABI proxy "
-                     "(slot 62 -> CreateComputePipelineState, slot 76 -> CreateCommittedResource).\n");
-    }
+    BT_INFO_FIRST(1, "d3d12_xs", "D3D12XboxCreateDevice: wrapping the PC ID3D12Device in the Xbox-ABI proxy "
+                          "(slot 62 -> CreateComputePipelineState, slot 76 -> CreateCommittedResource).\n");
 
 #ifdef BOOTYTRAP_VULKAN_DEVICE
     // Opt-in until the Vulkan device covers the first frame: BOOTYTRAP_D3D12=vulkan puts the Vulkan-backed device

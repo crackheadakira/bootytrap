@@ -69,12 +69,7 @@ std::mutex& log_mutex() {
     return *m;
 }
 
-void log_once(const std::string& key, const std::string& line) {
-    static auto* seen = new std::set<std::string>;
-    std::lock_guard lock(log_mutex());
-    if (!seen->insert(key).second) return;
-    BT_INFO("dstorage", "%s\n", line.c_str());
-}
+void log_once(const std::string& key, const std::string& line) { bootytrap::log::once("dstorage", key, line); }
 
 std::string guid_text(const GUID& g) {
     char b[48];
@@ -884,12 +879,10 @@ private:
         if (hr == E_NOTIMPL) bootytrap::stats::ds_unimplemented.hit();
         else if (FAILED(hr)) bootytrap::stats::ds_failed.hit();
         if (FAILED(hr)) {  // DEBUG, uncommitted: which requests fail
-            static std::atomic<int> logged{0};
-            if (logged.fetch_add(1, std::memory_order_relaxed) < 60)
-                BT_DEBUG("dstorage", "request failed 0x%08lx: options 0x%016llx source %u bytes "
-                             "destination %u bytes intermediate %u\n", static_cast<unsigned long>(hr),
-                             static_cast<unsigned long long>(e.request.Options.AsUINT64), e.request.SourceSize,
-                             e.request.DestinationSize, e.request.IntermediateSize);
+            BT_DEBUG_FIRST(60, "dstorage", "request failed 0x%08lx: options 0x%016llx source %u bytes "
+                                   "destination %u bytes intermediate %u\n", static_cast<unsigned long>(hr),
+                                   static_cast<unsigned long long>(e.request.Options.AsUINT64), e.request.SourceSize,
+                                   e.request.DestinationSize, e.request.IntermediateSize);
         }
         return hr;
     }

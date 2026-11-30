@@ -429,9 +429,7 @@ HRESULT open_provider(XUserHandle user, const char* config_id, XGameSaveProvider
     p->serial = g_next_serial++;
     g_providers.insert(p);
     *out = p;
-    static std::atomic<int> s_logged{0};
-    if (s_logged.fetch_add(1) == 0)
-        BT_INFO("xgamesave", "offline provider for \"%s\" at %ls\n", config_id, user_dir.c_str());
+    BT_INFO_FIRST(1, "xgamesave", "offline provider for \"%s\" at %ls\n", config_id, user_dir.c_str());
     return S_OK;
 }
 

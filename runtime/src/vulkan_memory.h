@@ -56,6 +56,16 @@ inline std::vector<std::uint32_t> memory_type_order(const VkPhysicalDeviceMemory
     return order;
 }
 
+// The first memory type in `type_bits` with every `required | preferred` flag, else the first with `required`;
+// UINT32_MAX when none has them. No heap-size check: memory_type_order is for allocations that need one.
+inline std::uint32_t first_memory_type(const VkPhysicalDeviceMemoryProperties& memory, std::uint32_t type_bits,
+                                       VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = 0) {
+    for (const VkMemoryPropertyFlags flags : {required | preferred, required})
+        for (std::uint32_t i = 0; i < memory.memoryTypeCount && i < VK_MAX_MEMORY_TYPES; ++i)
+            if ((type_bits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags) return i;
+    return UINT32_MAX;
+}
+
 // D3D-299: true when an allocation that preferred DEVICE_LOCAL without needing host access (a texture, a default-heap
 // buffer outside the arena) got a type without it, so the GPU now reads it from system memory. A host-visible
 // allocation (the arena, an upload heap) in system memory is the memory type policy without Resizable BAR, not this.

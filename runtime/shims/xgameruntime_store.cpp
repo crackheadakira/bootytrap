@@ -120,17 +120,13 @@ template <class T> void close_handle(std::unordered_set<const void*>& set, T* h)
 // XAsyncBlock is never used and no callback runs; its Result/ResultSize partners return the same error. Their
 // arguments don't matter, so the functions take none (x64: the caller owns the argument area).
 template <int Slot> HRESULT STDMETHODCALLTYPE offline_failure(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XStoreImpl slot %d is not available offline (E_FAIL)\n", Slot);
+    BT_INFO_FIRST(1, "xgameruntime", "XStoreImpl slot %d is not available offline (E_FAIL)\n", Slot);
     return E_FAIL;
 }
 
 // A slot the docs don't name, or name without a signature: E_NOTIMPL, so nothing reads outputs it didn't write.
 template <int Slot> HRESULT STDMETHODCALLTYPE unknown_slot(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XStoreImpl slot %d (no documented signature) called; E_NOTIMPL\n", Slot);
+    BT_INFO_FIRST(1, "xgameruntime", "XStoreImpl slot %d (no documented signature) called; E_NOTIMPL\n", Slot);
     return E_NOTIMPL;
 }
 
@@ -193,9 +189,7 @@ HRESULT begin(XStoreContextHandle context, XAsyncBlock* async, const char* ident
 HRESULT STDMETHODCALLTYPE store_create_context(void*, XUserHandle, XStoreContextHandle* out) {
     if (!out) return E_POINTER;
     *out = new_handle<XStoreContext>(g_contexts);
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XStore offline: the game license is active, no add-ons, no updates\n");
+    BT_INFO_FIRST(1, "xgameruntime", "XStore offline: the game license is active, no add-ons, no updates\n");
     return S_OK;
 }
 

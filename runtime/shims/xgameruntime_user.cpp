@@ -267,15 +267,11 @@ HRESULT STDMETHODCALLTYPE user_get_state(void*, XUserHandle user, XUserState* st
 // instead of reading outputs nothing wrote. Slot 47, IXUserImpl6's undocumented XUserIsSignOutPresent, is read as a
 // bool, where E_NOTIMPL's low byte (1) would mean true, so it answers 0 (false: nothing signs out offline).
 template <int Slot> HRESULT STDMETHODCALLTYPE unknown_slot(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XUserImpl slot %d has no public signature; answering E_NOTIMPL\n", Slot);
+    BT_INFO_FIRST(1, "xgameruntime", "XUserImpl slot %d has no public signature; answering E_NOTIMPL\n", Slot);
     return E_NOTIMPL;
 }
 template <int Slot> uint64_t STDMETHODCALLTYPE private_slot(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XUserImpl private slot %d called; answering 0\n", Slot);
+    BT_INFO_FIRST(1, "xgameruntime", "XUserImpl private slot %d called; answering 0\n", Slot);
     return 0;
 }
 
@@ -283,10 +279,8 @@ template <int Slot> uint64_t STDMETHODCALLTYPE private_slot(void*) {
 // before starting, so the XAsyncBlock is never used and no callback runs; its Result/ResultSize partners return the
 // same error. Their arguments don't matter, so the functions take none (x64: the caller owns the argument area).
 template <int Slot, HRESULT Error> HRESULT STDMETHODCALLTYPE offline_failure(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XUserImpl slot %d is not available offline (HRESULT 0x%08lx)\n", Slot,
-                     static_cast<unsigned long>(Error));
+    BT_INFO_FIRST(1, "xgameruntime", "XUserImpl slot %d is not available offline (HRESULT 0x%08lx)\n", Slot,
+                          static_cast<unsigned long>(Error));
     return Error;
 }
 

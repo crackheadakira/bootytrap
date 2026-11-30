@@ -81,9 +81,7 @@ HRESULT answer(ClassObject* object, const GUID* begin, const GUID* end, REFIID i
 
 // A slot the docs don't name: E_NOTIMPL, so nothing reads outputs it didn't write.
 template <const char* Class, int Slot> HRESULT STDMETHODCALLTYPE unknown_slot(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "%s slot %d (unknown in the docs) called; E_NOTIMPL\n", Class, Slot);
+    BT_INFO_FIRST(1, "xgameruntime", "%s slot %d (unknown in the docs) called; E_NOTIMPL\n", Class, Slot);
     return E_NOTIMPL;
 }
 
@@ -91,9 +89,7 @@ template <const char* Class, int Slot> HRESULT STDMETHODCALLTYPE unknown_slot(vo
 // and no callback runs; its Result partners return the same error. Arguments don't matter (x64: the caller owns the
 // argument area).
 template <const char* Class, int Slot> HRESULT STDMETHODCALLTYPE offline_failure(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "%s slot %d is not available offline (E_FAIL)\n", Class, Slot);
+    BT_INFO_FIRST(1, "xgameruntime", "%s slot %d is not available offline (E_FAIL)\n", Class, Slot);
     return E_FAIL;
 }
 
@@ -317,9 +313,7 @@ bool STDMETHODCALLTYPE streaming_unregister(void*) { return true; }
 // one reading a bool (al) sees false, since its low byte is 0. The slots returning an enum or a count are the ones
 // above, answered explicitly.
 template <int Slot> HRESULT STDMETHODCALLTYPE client_not_connected(void*) {
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XGameStreamingImpl slot %d: no streaming client offline\n", Slot);
+    BT_INFO_FIRST(1, "xgameruntime", "XGameStreamingImpl slot %d: no streaming client offline\n", Slot);
     return E_GAMESTREAMING_NOT_INITIALIZED;
 }
 static_assert((static_cast<uint32_t>(E_GAMESTREAMING_NOT_INITIALIZED) & 0xFF) == 0, "reads as false in al");
@@ -396,10 +390,8 @@ bool hdr_requested() { return bootytrap::sw::get(bootytrap::sw::HDR); }
 uint32_t STDMETHODCALLTYPE display_try_enable_hdr(void*, XDisplayHdrModePreference, XDisplayHdrModeInfo* info) {
     const bool on = hdr_requested();
     if (info) *info = on ? XDisplayHdrModeInfo{0.01f, 1000.0f, 1000.0f} : XDisplayHdrModeInfo{};
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true))
-        BT_INFO("xgameruntime", "XDisplayTryEnableHdrMode: HDR %s\n",
-                     on ? "enabled (BOOTYTRAP_HDR=1)" : "disabled (SDR output; BOOTYTRAP_HDR=1 asks for HDR)");
+    BT_INFO_FIRST(1, "xgameruntime", "XDisplayTryEnableHdrMode: HDR %s\n",
+                          on ? "enabled (BOOTYTRAP_HDR=1)" : "disabled (SDR output; BOOTYTRAP_HDR=1 asks for HDR)");
     return static_cast<uint32_t>(on ? XDisplayHdrModeResult::Enabled : XDisplayHdrModeResult::Disabled);
 }
 

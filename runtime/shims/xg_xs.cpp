@@ -316,10 +316,8 @@ std::uintptr_t xg_get_resource_tiling(Computer* c, std::uintptr_t tiles, std::ui
     const std::uint32_t mips = c->layout.mip_levels, slices = c->array_slices;
     const auto whole = static_cast<UINT>(c->layout.size_bytes / kResourceAlign);
     if (!t.standard) {
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true))
-            BT_INFO("xg_xs", "GetResourceTiling of a texture without a standard tile shape (dimension %d, "
-                         "format %d): reported packed whole\n", int(c->desc.Dimension), int(c->desc.Format));
+        BT_INFO_FIRST(1, "xg_xs", "GetResourceTiling of a texture without a standard tile shape (dimension %d, "
+                              "format %d): reported packed whole\n", int(c->desc.Dimension), int(c->desc.Format));
     }
     if (tiles) *reinterpret_cast<UINT*>(tiles) = t.standard ? t.tiles_per_slice : whole;
     if (packed) {
@@ -369,12 +367,10 @@ std::uint64_t console_size(const Computer& c, std::uint64_t& alignment) {
     if (!mode || c.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return 0;
     const std::uint64_t size = rt::xg::tiled_size(c.desc, mode);
     alignment = mode == 5 ? 4096 : 65536;
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
-        BT_INFO("xg_xs", "size of %llux%ux%u format %d mips %u, layout 0x%x: 0x%llx console, 0x%llx linear\n",
-                (unsigned long long)c.desc.Width, c.desc.Height, unsigned(c.desc.DepthOrArraySize),
-                int(c.desc.Format), c.desc.MipLevels, word, (unsigned long long)size,
-                (unsigned long long)c.layout.size_bytes);
+    BT_INFO_FIRST(16, "xg_xs", "size of %llux%ux%u format %d mips %u, layout 0x%x: 0x%llx console, 0x%llx linear\n",
+                      (unsigned long long)c.desc.Width, c.desc.Height, unsigned(c.desc.DepthOrArraySize),
+                      int(c.desc.Format), c.desc.MipLevels, word, (unsigned long long)size,
+                      (unsigned long long)c.layout.size_bytes);
     return size;
 }
 
@@ -415,23 +411,20 @@ std::uintptr_t xg_mip_offset(Computer* c, std::uintptr_t plane, std::uintptr_t m
 // violation on an unaligned, unmapped address): such an argument is logged and clamped to the nearest element.
 std::uintptr_t xg_texel_offset(Computer* c, std::uintptr_t plane, std::uintptr_t mip, std::uintptr_t x,
                                std::uintptr_t y, std::uintptr_t z, std::uintptr_t sample) {
-    static std::atomic<int> logged{0}, outside{0};
     void* const from = __builtin_return_address(0);
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-        BT_INFO("xg_xs", "GetTexelElementOffsetBytes(plane %llu, mip %llu, x %llu, y %llu, z %llu, sample %llu) from %p, "
-                         "%llux%u format %u, layout 0x%x\n",
-                (unsigned long long)plane, (unsigned long long)mip, (unsigned long long)x, (unsigned long long)y,
-                (unsigned long long)z, (unsigned long long)sample, from,
-                (unsigned long long)c->desc.Width, c->desc.Height, unsigned(c->desc.Format), unsigned(c->desc.Layout));
+    BT_INFO_FIRST(8, "xg_xs", "GetTexelElementOffsetBytes(plane %llu, mip %llu, x %llu, y %llu, z %llu, sample %llu) "
+                  "from %p, %llux%u format %u, layout 0x%x\n",
+                  (unsigned long long)plane, (unsigned long long)mip, (unsigned long long)x, (unsigned long long)y,
+                  (unsigned long long)z, (unsigned long long)sample, from, (unsigned long long)c->desc.Width,
+                  c->desc.Height, unsigned(c->desc.Format), unsigned(c->desc.Layout));
     const auto report = [&](const char* layout, std::uint32_t mips, std::uint32_t w, std::uint32_t h, std::uint32_t d) {
-        if (outside.fetch_add(1, std::memory_order_relaxed) < 64)
-            BT_WARN("xg_xs", "GetTexelElementOffsetBytes outside the %s layout, clamped: plane %llu mip %llu x %llu y %llu "
-                    "z %llu sample %llu; %llux%ux%u format %u, %u mips (desc %u), layout 0x%x; mip extent %ux%u, %u "
-                    "slices; from %p\n", layout, (unsigned long long)plane, (unsigned long long)mip,
-                    (unsigned long long)x, (unsigned long long)y, (unsigned long long)z, (unsigned long long)sample,
-                    (unsigned long long)c->desc.Width, c->desc.Height, unsigned(c->desc.DepthOrArraySize),
-                    unsigned(c->desc.Format), mips, unsigned(c->desc.MipLevels), unsigned(c->desc.Layout), w, h, d,
-                    from);
+        BT_WARN_FIRST(64, "xg_xs", "GetTexelElementOffsetBytes outside the %s layout, clamped: plane %llu mip %llu x "
+                      "%llu y %llu z %llu sample %llu; %llux%ux%u format %u, %u mips (desc %u), layout 0x%x; mip "
+                      "extent %ux%u, %u slices; from %p\n", layout, (unsigned long long)plane, (unsigned long long)mip,
+                      (unsigned long long)x, (unsigned long long)y, (unsigned long long)z, (unsigned long long)sample,
+                      (unsigned long long)c->desc.Width, c->desc.Height, unsigned(c->desc.DepthOrArraySize),
+                      unsigned(c->desc.Format), mips, unsigned(c->desc.MipLevels), unsigned(c->desc.Layout), w, h, d,
+                      from);
     };
     const auto word = static_cast<std::uint32_t>(c->desc.Layout);
     const std::uint32_t mode = word == 0 ? 5 : (word & ~0xFFu) == 0x100 ? (word & 0xFF) : 0;
@@ -473,9 +466,7 @@ std::uintptr_t xg_texel_offset(Computer* c, std::uintptr_t plane, std::uintptr_t
 template <int N>
 std::uintptr_t xg_unknown(Computer*, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
                           std::uintptr_t) {
-    static std::atomic<bool> said{false};
-    if (!said.exchange(true))
-        BT_INFO("xg_xs", "texture computer slot %d (+0x%x) is not implemented; E_NOTIMPL\n", N, N * 8);
+    BT_INFO_FIRST(1, "xg_xs", "texture computer slot %d (+0x%x) is not implemented; E_NOTIMPL\n", N, N * 8);
     return hr(E_NOTIMPL);
 }
 
@@ -509,13 +500,11 @@ HRESULT __stdcall XGCreateTextureComputer(const D3D12_RESOURCE_DESC* desc, void*
     if (!c) return E_OUTOFMEMORY;
     c->desc = *desc;
     build_layout(*c);
-    static std::atomic<unsigned> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 6)
-        BT_INFO("xg_xs", "texture computer: dimension %d %llux%ux%u mips %u format %u -> %llu bytes "
-                             "(linear)\n",
-                     static_cast<int>(desc->Dimension), static_cast<unsigned long long>(desc->Width), desc->Height,
-                     static_cast<unsigned>(desc->DepthOrArraySize), c->layout.mip_levels,
-                     static_cast<unsigned>(desc->Format), static_cast<unsigned long long>(c->layout.size_bytes));
+    BT_INFO_FIRST(6, "xg_xs", "texture computer: dimension %d %llux%ux%u mips %u format %u -> %llu bytes "
+                                  "(linear)\n",
+                          static_cast<int>(desc->Dimension), static_cast<unsigned long long>(desc->Width), desc->Height,
+                          static_cast<unsigned>(desc->DepthOrArraySize), c->layout.mip_levels,
+                          static_cast<unsigned>(desc->Format), static_cast<unsigned long long>(c->layout.size_bytes));
     *out = c;
     return S_OK;
 }

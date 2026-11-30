@@ -19,6 +19,7 @@
 #include "vulkan13_features.h"
 #include "vulkan_depth24.h"
 #include "vulkan_indirect_dispatch_count.h"
+#include "vulkan_memory.h"
 #include "vulkan_scratch.h"
 #include "vulkan_replay.h"
 #include "queue_families.h"
@@ -174,16 +175,9 @@ public:
         if (vk_.vkCreateBuffer(device_, &buffer, nullptr, &scratch_) != VK_SUCCESS) return false;
         VkMemoryRequirements requirements{};
         vk_.vkGetBufferMemoryRequirements(device_, scratch_, &requirements);
-        auto type = memory.memoryTypeCount;
-        for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
-            if (!(requirements.memoryTypeBits & (1u << i))) continue;
-            if (type == memory.memoryTypeCount) type = i;
-            if (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
-                type = i;
-                break;
-            }
-        }
-        if (type == memory.memoryTypeCount) return false;
+        const std::uint32_t type =
+            first_memory_type(memory, requirements.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (type == UINT32_MAX) return false;
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = requirements.size;
         allocation.memoryTypeIndex = type;
@@ -1384,9 +1378,9 @@ public:
         for (const auto& d : missing) d->wait();
         stats::compile_pass_end();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        static std::atomic<int> logged{0};
-        if (ms > 100 && logged.fetch_add(1, std::memory_order_relaxed) < 64)
-            BT_INFO("d3d12", "compiled %zu compute pipelines ahead of a submission in %.0f ms\n", missing.size(), ms);
+        if (ms > 100)
+            BT_INFO_FIRST(64, "d3d12", "compiled %zu compute pipelines ahead of a submission in %.0f ms\n",
+                          missing.size(), ms);
     }
 
     // The compute pipelines `lists` dispatch that are not compiled yet
@@ -2195,10 +2189,8 @@ public:
                 order += " |";
             }
         }
-        static std::atomic<int> told{0};
-        if (told.fetch_add(1, std::memory_order_relaxed) < 20000)
-            BT_INFO("label trace", "queue %p holds %s of %zu list(s) at %lld ms; label ops in %u:%s\n",
-                    static_cast<const void*>(this), what, lists.size(), label_trace_ms(), lists_with, order.c_str());
+        BT_INFO_FIRST(20000, "label trace", "queue %p holds %s of %zu list(s) at %lld ms; label ops in %u:%s\n",
+                      static_cast<const void*>(this), what, lists.size(), label_trace_ms(), lists_with, order.c_str());
     }
 
     ReplayResult execute(std::span<const CommandList* const> lists, const PinFn& pin = {}) {
@@ -2395,15 +2387,8 @@ private:
             const auto& memory = context_.occlusion_resolve_memory_;
             constexpr VkMemoryPropertyFlags host_flags =
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            std::uint32_t type = memory.memoryTypeCount;
-            for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
-                if (!(requirements.memoryTypeBits & (1u << i))) continue;
-                if ((memory.memoryTypes[i].propertyFlags & host_flags) == host_flags) {
-                    type = i;
-                    break;
-                }
-            }
-            if (type == memory.memoryTypeCount) {
+            const std::uint32_t type = first_memory_type(memory, requirements.memoryTypeBits, host_flags);
+            if (type == UINT32_MAX) {
                 discard();
                 return BOOTYTRAP_UNSUPPORTED();
             }
@@ -3089,10 +3074,8 @@ private:
                         e && e->kind == IndirectKind::dispatch && e->pipeline && probes_pipeline(e->pipeline)) {
                         std::array<std::uint32_t, 35> data{};
                         std::copy(e->user_data.begin(), e->user_data.end(), data.begin());
-                        static std::atomic<unsigned> named{0};
-                        if (named.fetch_add(1, std::memory_order_relaxed) < 32)
-                            BT_WARN("probe", "ExecuteIndirect %s (up to %u dispatches)\n",
-                                    gpu_markers::pipeline_name(e->pipeline).c_str(), e->max_count);
+                        BT_WARN_FIRST(32, "probe", "ExecuteIndirect %s (up to %u dispatches)\n",
+                                      gpu_markers::pipeline_name(e->pipeline).c_str(), e->max_count);
                         gpu_markers::probe_inputs(data, e->pipeline);
                     }
                     if (const auto* d = std::get_if<Dispatch>(&commands[ci]); d && probes(*d)) {
@@ -3101,10 +3084,8 @@ private:
                         data[32] = d->x;
                         data[33] = d->y;
                         data[34] = d->z;
-                        static std::atomic<unsigned> named{0};
-                        if (named.fetch_add(1, std::memory_order_relaxed) < 32)
-                            BT_WARN("probe", "dispatch %s (%u x %u x %u), recorded from the title's call at %p\n",
-                                    gpu_markers::pipeline_name(d->pipeline).c_str(), d->x, d->y, d->z, d->call_site);
+                        BT_WARN_FIRST(32, "probe", "dispatch %s (%u x %u x %u), recorded from the title's call at %p\n",
+                                      gpu_markers::pipeline_name(d->pipeline).c_str(), d->x, d->y, d->z, d->call_site);
                         gpu_markers::probe_inputs(data, d->pipeline);
                     }
                     if (const auto* d = std::get_if<Dispatch>(&commands[ci]); d && captures(*d)) {
@@ -3491,11 +3472,11 @@ private:
                     compile_stats_.hold_ms += ms;
                     compile_stats_.max_hold_ms = std::max(compile_stats_.max_hold_ms, ms);
                     ++compile_stats_.released;
-                    static std::atomic<int> told{0};
-                    if (ms > 500 && told.fetch_add(1, std::memory_order_relaxed) < 256)
-                        BT_INFO("d3d12", "queue %p ran a batch held %.0f ms for %zu pipeline compile(s) (%llu compile "
-                                "holds, %.0f ms at most)\n", static_cast<void*>(this), ms, op.compiles.size(),
-                                (unsigned long long)compile_stats_.held, compile_stats_.max_hold_ms);
+                    if (ms > 500)
+                        BT_INFO_FIRST(256, "d3d12", "queue %p ran a batch held %.0f ms for %zu pipeline compile(s) "
+                                      "(%llu compile holds, %.0f ms at most)\n", static_cast<void*>(this), ms,
+                                      op.compiles.size(), (unsigned long long)compile_stats_.held,
+                                      compile_stats_.max_hold_ms);
                     op.compiles.clear();
                 }
                 if (!context_.is_device_lost())
