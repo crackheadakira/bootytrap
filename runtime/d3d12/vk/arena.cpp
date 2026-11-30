@@ -1,0 +1,892 @@
+// DeviceState's window over the GPU address arena, the arena allocator and the image memory pool.
+#include "d3d12/vk/device.h"
+
+namespace rt::d3d12 {
+namespace vkd {
+bool DeviceState::window_slot(std::uint32_t& slot) {
+    while (!window.quarantine.empty() && window.quarantine.front().first + Window::kSlotQuarantine <= window.flushes) {
+        window.free_slots.push_back(window.quarantine.front().second);
+        window.quarantine.pop_front();
+    }
+    if (window.free_slots.empty()) {
+        auto& vk = context->vk;
+        WindowBlock block;
+        for (const VkMemoryPropertyFlags want :
+             {VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+              VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)}) {
+            for (std::uint32_t i = 0; i < memory.memoryTypeCount && !block.memory; ++i) {
+                if (!(window.memory_types & (1u << i)) || (memory.memoryTypes[i].propertyFlags & want) != want)
+                    continue;
+                VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                allocate.allocationSize = Window::kBlock;
+                allocate.memoryTypeIndex = i;
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::gpu_window);
+                if (vk.vkAllocateMemory(info.device, &allocate, nullptr, &block.memory) != VK_SUCCESS)
+                    block.memory = VK_NULL_HANDLE;
+            }
+            if (block.memory) break;
+        }
+        void* mapped = nullptr;
+        if (!block.memory || vk.vkMapMemory(info.device, block.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+            if (block.memory) vk.vkFreeMemory(info.device, block.memory, nullptr);
+            BT_WARN_FIRST(8, "d3d12", "GPU window: no memory for another block of page slots\n");
+            return false;
+        }
+        block.mapped = static_cast<std::uint8_t*>(mapped);
+        const std::uint32_t first = std::uint32_t(window.blocks.size()) * Window::kSlotsPerBlock;
+        window.blocks.push_back(block);
+        for (std::uint32_t i = Window::kSlotsPerBlock; i-- > 0;) window.free_slots.push_back(first + i);
+    }
+    slot = window.free_slots.back();
+    window.free_slots.pop_back();
+    return true;
+}
+
+std::uint64_t DeviceState::page_hash(const std::uint8_t* p) {
+    std::uint64_t h = 0x9E3779B97F4A7C15ull;
+    for (std::size_t i = 0; i < Window::kPage; i += 8) {
+        std::uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0xff51afd7ed558ccdull;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+void DeviceState::note_mirror_overwrite(std::uint64_t va, std::uint32_t slot) {
+    if (!recopy_check) return;
+    const auto last = slot_copy_hash.find(slot);
+    if (last == slot_copy_hash.end()) return;
+    ++mirror_recopies;
+    static thread_local std::vector<std::uint8_t> title;
+    title.assign(Window::kPage, 0);
+    copy_readable(title.data(), va, Window::kPage);
+    const std::uint8_t* gpu = slot_mapped(slot);
+    const bool gpu_wrote = page_hash(gpu) != last->second, cpu_wrote = page_hash(title.data()) != last->second;
+    mirror_cpu_changes += cpu_wrote;
+    if (!gpu_wrote) return;
+    ++mirror_overwrites;
+    mirror_both += cpu_wrote;
+    std::size_t differ = 0, first = Window::kPage;
+    for (std::size_t i = 0; i < Window::kPage; i += 4)
+        if (std::memcmp(title.data() + i, gpu + i, 4)) {
+            ++differ;
+            first = std::min(first, i);
+        }
+    if (overwritten_pages.insert(va).second && overwritten_pages.size() <= 32) {
+        std::uint32_t t = 0, g = 0;
+        if (first < Window::kPage) {
+            std::memcpy(&t, title.data() + first, 4);
+            std::memcpy(&g, gpu + first, 4);
+        }
+        BT_WARN("gpu markers", "mirror page 0x%llx copied again over GPU writes%s: %zu words differ from the title, "
+                "first at +0x%zx (GPU %08x, title %08x)\n", (unsigned long long)va,
+                cpu_wrote ? " (the title changed it too)" : "", differ, first, g, t);
+    }
+}
+
+void DeviceState::copy_window_page(const SectionPage& page, std::uint32_t slot) {
+    if (!page.section) {  // a mirror page: the title's own memory at that VA, zeros where none is readable
+        const auto previous = mirror_source.find(slot);
+        const bool holds_it = previous != mirror_source.end() && previous->second.first == page.offset;
+        if (watch_path(2) && !title_written(page.offset, Window::kPage) && holds_it) {
+            ++mirror_unchanged;
+            return;
+        }
+        bootytrap::copy_heaps::note(bootytrap::copy_heaps::kMirrorChecked, page.offset, Window::kPage);
+        static thread_local std::vector<std::uint8_t> title;
+        title.assign(Window::kPage, 0);
+        copy_readable(title.data(), page.offset, Window::kPage);
+        const std::uint64_t hash = page_hash(title.data());
+        if (const auto it = mirror_source.find(slot);
+            it != mirror_source.end() && it->second.first == page.offset && it->second.second == hash) {
+            ++mirror_unchanged;
+            return;
+        }
+        if (recopy_check_on()) note_mirror_overwrite(page.offset, slot);
+        std::memcpy(slot_mapped(slot), title.data(), Window::kPage);
+        bootytrap::copy_heaps::note(bootytrap::copy_heaps::kMirrorCopied, page.offset, Window::kPage);
+        mirror_source[slot] = {page.offset, hash};
+        note_mirror_copied(slot);
+        ++window.pages_copied;
+        return;
+    }
+    mirror_source.erase(slot);
+    std::uint64_t size = 0;
+    const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(page.section, size));
+    if (!view || page.offset + Window::kPage > size) return;
+    if (section_recopy_check) note_section_overwrite(page, slot, view + page.offset);
+    std::memcpy(slot_mapped(slot), view + page.offset, Window::kPage);
+    if (recopy_check_on()) slot_copy_hash[slot] = page_hash(slot_mapped(slot));
+    ++window.pages_copied;
+}
+
+void DeviceState::copy_window_bytes(const SectionPage& page, std::uint32_t slot, std::uint32_t begin, std::uint32_t end) {
+    end = std::min<std::uint32_t>(end, Window::kPage);
+    if (!page.section || begin >= end) return;
+    std::uint64_t size = 0;
+    const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(page.section, size));
+    if (!view || page.offset + Window::kPage > size) return;
+    std::memcpy(slot_mapped(slot) + begin, view + page.offset + begin, end - begin);
+    ++window.pages_copied;
+}
+
+void DeviceState::note_section_overwrite(const SectionPage& page, std::uint32_t slot, const std::uint8_t* title) {
+    const auto last = slot_copy_hash.find(slot);
+    if (last == slot_copy_hash.end()) return;
+    ++section_recopies;
+    const std::uint8_t* gpu = slot_mapped(slot);
+    if (page_hash(gpu) == last->second) return;
+    ++section_overwrites;
+    std::size_t differ = 0, first = Window::kPage;
+    for (std::size_t i = 0; i < Window::kPage; i += 4)
+        if (std::memcmp(title + i, gpu + i, 4)) {
+            ++differ;
+            first = std::min(first, i);
+        }
+    const std::uint64_t key = reinterpret_cast<std::uint64_t>(page.section) ^ (page.offset << 1);
+    if (!overwritten_sections.insert(key).second || overwritten_sections.size() > 32) return;
+    std::uint64_t va = 0;
+    for (const auto& [v, p] : window.bound)
+        if (p.section == page.section && p.offset == page.offset) {
+            va = v;
+            break;
+        }
+    std::uint32_t t = 0, g = 0;
+    if (first < Window::kPage) {
+        std::memcpy(&t, title + first, 4);
+        std::memcpy(&g, gpu + first, 4);
+    }
+    BT_WARN("gpu markers", "section page (VA 0x%llx, offset 0x%llx) copied again over GPU writes: %zu words differ "
+            "from the title, first at +0x%zx (GPU %08x, title %08x)\n", (unsigned long long)va,
+            (unsigned long long)page.offset, differ, first, g, t);
+}
+
+std::string DeviceState::diag_view(std::uint64_t va, std::uint32_t* gpu, std::uint32_t* cpu, std::size_t n) {
+    const std::uint64_t page = va & ~(Window::kPage - 1);
+    n = std::min<std::size_t>(n, std::size_t(page + Window::kPage - va));
+    std::memset(gpu, 0, n);
+    std::memset(cpu, 0, n);
+    const auto cpu_of = [&](const SectionPage& p) {
+        if (!p.section) {
+            copy_readable(reinterpret_cast<std::uint8_t*>(cpu), va, n);
+            return;
+        }
+        std::uint64_t size = 0;
+        const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(p.section, size));
+        if (view && p.offset + Window::kPage <= size) std::memcpy(cpu, view + p.offset + (va - page), n);
+    };
+    if (const auto it = window.direct.find(page); it != window.direct.end()) {
+        // gpu_section_view has no view of slab memory (it read zeros): the title's own VA, the same memory
+        copy_readable(reinterpret_cast<std::uint8_t*>(cpu), va, n);
+        std::memcpy(gpu, cpu, n);  // the same bytes: the slab is what the window binds there
+        return "slab page";
+    }
+    if (const auto it = window.bound.find(page); it != window.bound.end()) {
+        cpu_of(it->second);
+        if (const auto b = window.backed.find(it->second); b != window.backed.end()) {
+            std::memcpy(gpu, slot_mapped(b->second.slot) + (va - page), n);
+            return it->second.section ? "bound title page" : "bound mirror page";
+        }
+        return "bound, no slot";
+    }
+    const bool in_arena = page < window.arena_bound;
+    if (const auto it = window.mapped.find(page); it != window.mapped.end()) {
+        cpu_of(it->second);
+        return in_arena ? "MAPPED TITLE PAGE NOT BOUND (GPU reads the arena)" : "MAPPED TITLE PAGE NOT BOUND (GPU reads 0)";
+    }
+    bool mirror = false;
+    {
+        std::lock_guard lock(window.mirrors_mutex);
+        mirror = in_window_mirror(va);
+    }
+    if (mirror) {
+        cpu_of({nullptr, va});
+        return "MIRROR PAGE NOT BOUND";
+    }
+    if (va + n <= arena.size && arena.mapped) {
+        if (arena_backed(va, n)) {  // takes arena.mutex
+            std::memcpy(gpu, arena.mapped + va, n);
+            copy_readable(reinterpret_cast<std::uint8_t*>(cpu), va, n);  // the title's memory at that VA
+            return "arena";
+        }
+        return "ARENA NOT BACKED (GPU reads 0)";
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    char text[160] = "UNMAPPED (GPU reads 0), VirtualQuery failed";
+    if (VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)))
+        std::snprintf(text, sizeof(text), "UNMAPPED (GPU reads 0); host: allocation %p, region %p + 0x%llx, state 0x%lx "
+                      "protect 0x%lx, XMem %d", mbi.AllocationBase, mbi.BaseAddress,
+                      (unsigned long long)mbi.RegionSize, mbi.State, mbi.Protect,
+                      rt::d3d12_xs::query_mapped(page, Window::kPage));
+    return text;
+}
+
+bool DeviceState::acquire_page(const SectionPage& page, std::uint32_t& slot) {
+    if (const auto it = window.backed.find(page); it != window.backed.end()) {
+        ++it->second.vas;
+        slot = it->second.slot;
+        return true;
+    }
+    if (!window_slot(slot)) return false;
+    copy_window_page(page, slot);
+    window.backed[page] = {slot, 1};
+    return true;
+}
+
+void DeviceState::count_mirror_pages(std::uint64_t va, std::uint64_t bytes, int delta) {  // window.mirrors_mutex held
+    for (std::uint64_t page = va & ~(Window::kPage - 1); page < va + bytes; page += Window::kPage) {
+        if (delta > 0) {
+            ++window.mirror_pages[page];
+        } else if (const auto it = window.mirror_pages.find(page); it != window.mirror_pages.end() && !--it->second) {
+            window.mirror_pages.erase(it);
+        }
+    }
+}
+
+void DeviceState::remove_window_mirror(std::uint64_t va) {
+    std::lock_guard lock(window.mirrors_mutex);
+    if (const auto it = window.mirrors.find(va); it != window.mirrors.end()) {
+        count_mirror_pages(it->first, it->second, -1);
+        window.mirrors_gone.push_back(*it);
+        window.mirrors.erase(it);
+    }
+}
+
+bool DeviceState::title_cpu_page(std::uint64_t page) {
+    const int mapped = rt::d3d12_xs::query_mapped(page, Window::kPage);
+    if (mapped >= 0) return mapped == 1;  // inside XMem's reservations, its own records answer
+    MEMORY_BASIC_INFORMATION mbi{};
+    for (std::uint64_t at = page; at < page + Window::kPage;) {
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return false;
+        if (mbi.State == MEM_COMMIT && mbi.Protect && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return true;
+        const std::uint64_t next = reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (next <= at) return false;
+        at = next;
+    }
+    return false;
+}
+
+void DeviceState::release_page(const SectionPage& page) {
+    const auto it = window.backed.find(page);
+    if (it == window.backed.end()) return;
+    if (--it->second.vas) return;
+    window.quarantine.push_back({window.flushes, it->second.slot});
+    window.backed.erase(it);
+}
+
+std::uint64_t DeviceState::flush_window(VkQueue queue) {
+    auto& vk = context->vk;
+    bool hazard = false;  // set below: the page changes include a slot-31 remap the console idles the GPU for
+    const auto bind = [&](const std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>>& pages) {
+        std::vector<std::vector<VkSparseMemoryBind>> per_buffer(window.buffers.size());
+        for (const auto& [va, backing] : pages) {
+            const std::size_t k = std::size_t(va / Window::kBuffer);
+            const VkDeviceSize at = va % Window::kBuffer;
+            auto& binds = per_buffer[k];
+            if (!binds.empty()) {
+                auto& last = binds.back();
+                if (last.resourceOffset + last.size == at && last.memory == backing.first &&
+                    (!last.memory || last.memoryOffset + last.size == backing.second)) {
+                    last.size += Window::kPage;
+                    continue;
+                }
+            }
+            binds.push_back({at, Window::kPage, backing.first, backing.second, 0});
+        }
+        std::vector<VkSparseBufferMemoryBindInfo> infos;
+        for (std::size_t k = 0; k < per_buffer.size(); ++k)
+            if (!per_buffer[k].empty())
+                infos.push_back({window.buffers[k], std::uint32_t(per_buffer[k].size()), per_buffer[k].data()});
+        if (infos.empty()) return;
+        const std::uint64_t signal = window.value + 1;
+        std::vector<VkSemaphore> wait_semaphores;
+        std::vector<std::uint64_t> wait_values;
+        if (window.value) {
+            wait_semaphores.push_back(window.progress);
+            wait_values.push_back(window.value);
+        }
+        // CopyPageMappingsBatchX without NO_HAZARD: every queue's earlier work finishes on the old mapping first
+        if (hazard)
+            for (const auto& [semaphore, value] : context->last_submitted_locked()) {
+                wait_semaphores.push_back(semaphore);
+                wait_values.push_back(value);
+                ++window.hazard_waits;
+            }
+        VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        timeline.waitSemaphoreValueCount = std::uint32_t(wait_values.size());
+        timeline.pWaitSemaphoreValues = wait_values.data();
+        timeline.signalSemaphoreValueCount = 1;
+        timeline.pSignalSemaphoreValues = &signal;
+        VkBindSparseInfo sparse{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, &timeline};
+        sparse.waitSemaphoreCount = std::uint32_t(wait_semaphores.size());
+        sparse.pWaitSemaphores = wait_semaphores.data();
+        sparse.bufferBindCount = std::uint32_t(infos.size());
+        sparse.pBufferBinds = infos.data();
+        sparse.signalSemaphoreCount = 1;
+        sparse.pSignalSemaphores = &window.progress;
+        const VkResult result = vk.vkQueueBindSparse(queue, 1, &sparse, VK_NULL_HANDLE);
+        ++window.bind_calls;
+        if (result == VK_SUCCESS) {
+            window.value = signal;
+        } else {
+            ++window.failed;
+            if (result == VK_ERROR_DEVICE_LOST) context->mark_device_lost();
+            BT_DEBUG_FIRST(8, "d3d12", "GPU window: vkQueueBindSparse of %zu pages failed (%d)\n", pages.size(),
+                           int(result));
+        }
+    };
+    std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> heap_pages;
+    {
+        std::vector<std::tuple<std::uint64_t, VkDeviceMemory, VkDeviceSize>> heap_binds;
+        {
+            std::lock_guard lock(window.heap_binds_mutex);
+            heap_binds.swap(window.heap_binds);
+        }
+        for (const auto& [va, memory, offset] : heap_binds) {
+            if (memory) {
+                window.title_pages.insert(va);
+                heap_pages[va] = {memory, offset};
+            } else {
+                window.title_pages.erase(va);
+                std::lock_guard lock(arena.mutex);
+                heap_pages[va] = arena_backing(va);
+            }
+        }
+    }
+    if (arena.lazy) {
+        std::vector<std::size_t> chunks;
+        {
+            std::lock_guard lock(arena.mutex);
+            chunks.swap(arena.unbound_chunks);
+        }
+        std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> chunk_pages;
+        for (const std::size_t k : chunks) {
+            const VkDeviceSize at = VkDeviceSize(k) * Arena::kChunk;
+            const VkDeviceSize end = std::min(at + Arena::kChunk, window.arena_bound);
+            for (VkDeviceSize va = at; va < end; va += Window::kPage)
+                if (!window.title_pages.count(va)) chunk_pages[va] = {arena.chunks[k], va - at};
+        }
+        bind(chunk_pages);
+    }
+    bind(heap_pages);
+    if (window.arena_pending && !arena.lazy) {
+        window.arena_pending = false;
+        std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> arena_pages;
+        // One entry per page coalesces into one bind; the map keeps the code path single.
+        for (VkDeviceSize va = 0; va < window.arena_bound; va += Window::kPage)
+            arena_pages[va] = {arena.memory, va};
+        bind(arena_pages);
+    }
+    ++window.flushes;
+    window.events.clear();
+    rt::d3d12_xs::take_gpu_page_events(window.events);
+    for (const auto& e : window.events) hazard = hazard || e.hazard;
+    if (hazard && (++window.hazard_binds & (window.hazard_binds - 1)) == 0)
+        BT_INFO("d3d12", "GPU window: %llu slot-31 remaps bound after all earlier GPU work (%llu queue waits)\n",
+                (unsigned long long)window.hazard_binds, (unsigned long long)window.hazard_waits);
+    std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> pages;  // the last change of each page
+    // Where a VA goes when no title page is bound there: the arena's chunk below its end, else nothing.
+    const auto fallback = [&](std::uint64_t va) -> std::pair<VkDeviceMemory, VkDeviceSize> {
+        if (va >= window.arena_bound) return {VK_NULL_HANDLE, 0};
+        std::lock_guard lock(arena.mutex);
+        return arena_backing(va);
+    };
+    const auto unbind = [&](std::uint64_t va) {
+        const auto it = window.bound.find(va);
+        if (it == window.bound.end()) return;
+        release_page(it->second);
+        window.bound.erase(it);
+        if (va < window.arena_bound) window.title_pages.erase(va);
+        {
+            std::lock_guard lock(window.bound_mutex);
+            window.bound_pages.erase(va);
+        }
+        pages[va] = fallback(va);
+    };
+    std::unordered_set<std::uint64_t> referenced;
+    for (const auto& e : window.events) {
+        if (e.slab && e.va != ~std::uint64_t(0)) {
+            if (e.va % Window::kPage || e.va >= window.size) {
+                BT_WARN_FIRST(8, "d3d12", "GPU window: slab page at 0x%llx is outside it\n",
+                              static_cast<unsigned long long>(e.va));
+                continue;
+            }
+            unbind(e.va);
+            window.mapped.erase(e.va);
+            if (e.section) {
+                const auto memory = reinterpret_cast<VkDeviceMemory>(e.section);
+                window.direct[e.va] = {memory, e.offset};
+                pages[e.va] = {memory, e.offset};
+                if (e.va < window.arena_bound) window.title_pages.insert(e.va);
+                std::lock_guard lock(window.bound_mutex);
+                window.bound_pages.insert(e.va);
+                ++window.direct_bound;
+            } else if (window.direct.erase(e.va)) {
+                if (e.va < window.arena_bound) window.title_pages.erase(e.va);
+                {
+                    std::lock_guard lock(window.bound_mutex);
+                    window.bound_pages.erase(e.va);
+                }
+                pages[e.va] = fallback(e.va);
+            }
+            continue;
+        }
+        if (e.va == ~std::uint64_t(0)) {  // DirectStorage wrote the page: its copy, if it has one, follows
+            if (const auto it = window.backed.find({e.section, e.offset}); it != window.backed.end()) {
+                if (e.begin == 0 && e.end >= Window::kPage) {
+                    section_recopy_check = recopy_check_on();
+                    copy_window_page({e.section, e.offset}, it->second.slot);
+                    section_recopy_check = false;
+                } else {
+                    copy_window_bytes({e.section, e.offset}, it->second.slot, e.begin, e.end);
+                }
+            }
+            continue;
+        }
+        if (e.va % Window::kPage || e.va >= window.size) {
+            BT_DEBUG_FIRST(8, "d3d12", "GPU window: page 0x%llx is outside it\n",
+                           static_cast<unsigned long long>(e.va));
+            continue;
+        }
+        if (const auto d = window.direct.find(e.va); d != window.direct.end()) {  // slab memory bound there
+            if (!e.section) continue;  // not slot 31's page to unmap
+            window.direct.erase(d);
+            if (e.va < window.arena_bound) window.title_pages.erase(e.va);
+        }
+        unbind(e.va);  // a remap or an unmap ends what was bound there
+        if (e.section) {
+            window.mapped[e.va] = {e.section, e.offset};
+            ++window.pages_bound;
+            if (window.bind_all) referenced.insert(e.va);
+        } else {
+            window.mapped.erase(e.va);
+            ++window.pages_unbound;
+        }
+    }
+    // The mapped pages submissions read since the last flush get their copy and their bind; mirror pages are
+    // copied again at every reference (the title writes them on the CPU).
+    {
+        std::unordered_set<std::uint64_t> taken;
+        take_pending_references(taken);
+        referenced.merge(taken);
+    }
+    std::lock_guard mirrors_lock(window.mirrors_mutex);
+    for (const auto& [start, bytes] : window.mirrors_gone)
+        for (std::uint64_t va = start & ~(Window::kPage - 1); va < start + bytes; va += Window::kPage)
+            if (const auto it = window.bound.find(va); it != window.bound.end() && !it->second.section) unbind(va);
+    window.mirrors_gone.clear();
+    if (window.flushes % 512 == 0) {
+        if (recopy_check_on() && mirror_recopies && window.flushes % 4096 == 0)
+            BT_WARN("gpu markers", "mirror references kept as they were (title unchanged): %llu; recopies: %llu; "
+                    "%llu over GPU writes (%llu of them changed by the title too) in %zu pages; %llu changed by the "
+                    "title\n", (unsigned long long)mirror_unchanged, (unsigned long long)mirror_recopies,
+                    (unsigned long long)mirror_overwrites, (unsigned long long)mirror_both,
+                    overwritten_pages.size(), (unsigned long long)mirror_cpu_changes);
+        if (window.direct_bound && window.flushes % 4096 == 0)
+            BT_INFO("d3d12", "GPU window: %zu slab pages bound now (%llu MiB), %zu slot pages\n",
+                    window.direct.size(), static_cast<unsigned long long>(window.direct.size() >> 4),
+                    window.bound.size());
+        if (window.cpu_pages_bound && window.flushes % 4096 == 0)
+            BT_INFO("d3d12", "GPU window: %zu title CPU pages bound as mirror pages now (%llu bound in all)\n",
+                    window.cpu_pages.size(), static_cast<unsigned long long>(window.cpu_pages_bound));
+        window.cpu_unreadable.clear();
+        for (auto it = window.cpu_pages.begin(); it != window.cpu_pages.end();) {
+            if (window.flushes - it->second > Window::kCpuPageIdle) {
+                const std::uint64_t va = it->first;
+                it = window.cpu_pages.erase(it);
+                if (const auto b = window.bound.find(va); b != window.bound.end() && !b->second.section) unbind(va);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const std::uint64_t va : referenced) {
+        if (va >= window.size || window.direct.count(va)) continue;
+        if (const auto it = window.bound.find(va); it != window.bound.end()) {
+            if (!it->second.section) {
+                if (const auto b = window.backed.find(it->second); b != window.backed.end()) {
+                    recopy_check = true;
+                    copy_window_page(it->second, b->second.slot);
+                    recopy_check = false;
+                }
+                if (const auto c = window.cpu_pages.find(va); c != window.cpu_pages.end()) c->second = window.flushes;
+            }
+            continue;
+        }
+        SectionPage page;
+        if (const auto it = window.mapped.find(va); it != window.mapped.end()) {
+            page = it->second;
+        } else if (in_window_mirror(va)) {
+            page = {nullptr, va};
+        } else if (va >= window.arena_bound && !window.cpu_unreadable.count(va)) {
+            if (!title_cpu_page(va)) {
+                window.cpu_unreadable.insert(va);
+                continue;
+            }
+            page = {nullptr, va};
+            window.cpu_pages[va] = window.flushes;
+            ++window.cpu_pages_bound;
+        } else {
+            continue;
+        }
+        std::uint32_t slot = 0;
+        const bool fresh = !window.backed.count(page);
+        if (!acquire_page(page, slot)) continue;
+        if (!page.section && !fresh) {
+            recopy_check = true;
+            copy_window_page(page, slot);
+            recopy_check = false;
+        }
+        window.bound[va] = page;
+        if (va < window.arena_bound) window.title_pages.insert(va);
+        {
+            std::lock_guard lock(window.bound_mutex);
+            window.bound_pages.insert(va);
+        }
+        pages[va] = slot_backing(slot);
+    }
+    if (!pages.empty()) bind(pages);
+    flush_image_binds(queue);
+    return window.value;
+}
+
+void DeviceState::flush_image_binds(VkQueue queue) {
+    std::vector<Window::ImageBinds> pending;
+    {
+        std::lock_guard lock(window.image_binds_mutex);
+        pending.swap(window.image_binds);
+    }
+    if (pending.empty()) return;
+    std::vector<VkSparseImageOpaqueMemoryBindInfo> infos;
+    for (const auto& p : pending) infos.push_back({p.image, std::uint32_t(p.binds.size()), p.binds.data()});
+    const std::uint64_t wait = window.value, signal = window.value + 1;
+    VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    timeline.waitSemaphoreValueCount = wait ? 1 : 0;
+    timeline.pWaitSemaphoreValues = &wait;
+    timeline.signalSemaphoreValueCount = 1;
+    timeline.pSignalSemaphoreValues = &signal;
+    VkBindSparseInfo sparse{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, &timeline};
+    sparse.waitSemaphoreCount = wait ? 1 : 0;
+    sparse.pWaitSemaphores = &window.progress;
+    sparse.imageOpaqueBindCount = std::uint32_t(infos.size());
+    sparse.pImageOpaqueBinds = infos.data();
+    sparse.signalSemaphoreCount = 1;
+    sparse.pSignalSemaphores = &window.progress;
+    const VkResult result = context->vk.vkQueueBindSparse(queue, 1, &sparse, VK_NULL_HANDLE);
+    ++window.bind_calls;
+    if (result == VK_SUCCESS) {
+        window.value = signal;
+    } else {
+        ++window.failed;
+        if (result == VK_ERROR_DEVICE_LOST) context->mark_device_lost();
+        BT_WARN("d3d12", "shared render targets: vkQueueBindSparse of %zu images failed (%d)\n", pending.size(),
+                int(result));
+    }
+}
+
+VkBufferCreateInfo DeviceState::sparse_buffer_info(VkDeviceSize bytes) const {
+    VkBufferCreateInfo result{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    result.size = bytes;
+    result.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                   VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+    result.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                   VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                   VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (info.conditional_rendering) result.usage |= VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
+    // D3D12 reserved buffers are visible to DIRECT, COPY and COMPUTE queues without exposing Vulkan
+    // queue-family ownership. Their tile bindings and accesses may use distinct families, so match the
+    // CONCURRENT sharing policy used for ordinary buffers and the GPU address arena.
+    share(result);
+    return result;
+}
+
+bool DeviceState::ensure_backed(VkDeviceSize start, VkDeviceSize bytes) {
+    if (!arena.lazy) return true;
+    if (!bytes) return true;
+    auto& vk = context->vk;
+    for (std::size_t k = start / Arena::kChunk; k <= (start + bytes - 1) / Arena::kChunk && k < arena.chunks.size(); ++k) {
+        if (arena.chunks[k]) continue;
+        const VkDeviceSize at = VkDeviceSize(k) * Arena::kChunk;
+        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocate.allocationSize = std::min(Arena::kChunk, arena.size - at);
+        allocate.memoryTypeIndex = arena.memory_type;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        {
+            const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::arena);
+            if (vk.vkAllocateMemory(info.device, &allocate, nullptr, &memory) != VK_SUCCESS) memory = VK_NULL_HANDLE;
+        }
+        VkMemoryMapPlacedInfoEXT placed{VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT};
+        placed.pPlacedAddress = arena.mapped + at;
+        VkMemoryMapInfoKHR map{VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, &placed};
+        map.flags = VK_MEMORY_MAP_PLACED_BIT_EXT;
+        map.memory = memory;
+        map.size = VK_WHOLE_SIZE;
+        void* mapped = nullptr;
+        if (!memory || !vk.vkMapMemory2KHR || vk.vkMapMemory2KHR(info.device, &map, &mapped) != VK_SUCCESS ||
+            mapped != arena.mapped + at) {
+            if (memory) vk.vkFreeMemory(info.device, memory, nullptr);
+            BT_WARN_FIRST(8, "d3d12", "GPU address arena: chunk %zu could not be backed\n", k);
+            return false;
+        }
+        arena.chunks[k] = memory;
+        arena.unbound_chunks.push_back(k);
+    }
+    return true;
+}
+
+bool DeviceState::arena_backed(VkDeviceSize va, VkDeviceSize bytes) {
+    if (!arena.lazy) return true;
+    if (!bytes || va + bytes > arena.size) return false;
+    std::lock_guard lock(arena.mutex);
+    for (std::size_t k = va / Arena::kChunk; k <= (va + bytes - 1) / Arena::kChunk; ++k)
+        if (!arena.chunks[k]) return false;
+    return true;
+}
+
+bool DeviceState::arena_reserve(VkDeviceSize start, VkDeviceSize bytes) {
+    if (!bytes || start > arena.size || bytes > arena.size - start) return false;
+    std::lock_guard lock(arena.mutex);
+    if (in_runtime_block(start, bytes)) return false;
+    if (!ensure_backed(start, bytes)) return false;
+    arena.peak_end = std::max(arena.peak_end, start + bytes);
+    return true;
+}
+
+void DeviceState::reserve_runtime_blocks(VkDeviceSize want) {
+    constexpr VkDeviceSize kGranule = 64 * 1024;
+    VkDeviceSize got = 0;
+    std::vector<std::pair<VkDeviceSize, VkDeviceSize>> free_regions;
+    for (VkDeviceSize at = kArenaReserved; at < arena.size;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
+        const VkDeviceSize base = reinterpret_cast<VkDeviceSize>(mbi.BaseAddress);
+        const VkDeviceSize end = std::min<VkDeviceSize>(base + mbi.RegionSize, arena.size);
+        if (mbi.State == MEM_FREE) {
+            const VkDeviceSize b = (std::max(base, at) + kGranule - 1) / kGranule * kGranule;
+            const VkDeviceSize e = end / kGranule * kGranule;
+            if (e > b && e - b >= (1u << 20)) free_regions.push_back({b, e - b});
+        }
+        if (end <= at) break;
+        at = end;
+    }
+    for (auto it = free_regions.rbegin(); it != free_regions.rend() && got < want; ++it) {
+        const VkDeviceSize size = std::min(it->second, want - got);
+        const VkDeviceSize offset = it->first + it->second - size;  // the top of the region
+        if (!VirtualAlloc(reinterpret_cast<void*>(offset), size, MEM_RESERVE, PAGE_NOACCESS)) continue;
+        arena.runtime.push_back({offset, size});
+        BT_INFO("d3d12", "GPU address arena: layer range [0x%llx, 0x%llx)\n", (unsigned long long)offset,
+                     (unsigned long long)(offset + size));
+        arena.free[offset] = size;
+        got += size;
+    }
+    BT_INFO("d3d12", "GPU address arena: %llu MiB of process address space reserved for the layer's "
+                 "own ranges in %zu block(s)\n", (unsigned long long)(got >> 20), arena.runtime.size());
+}
+
+bool DeviceState::arena_allocate(VkDeviceSize bytes, VkDeviceSize alignment, VkDeviceSize& out, ArenaUse use) {
+    if (!bytes || bytes > arena.size) return false;
+    std::lock_guard lock(arena.mutex);
+    for (auto it = arena.free.begin(); it != arena.free.end(); ++it) {
+        VkDeviceSize start = (it->first + alignment - 1) / alignment * alignment;
+        const VkDeviceSize end = it->first + it->second;
+        // A heap's tiles name one memory object (TileHeapAllocation): in a lazy arena it stays inside one chunk.
+        if (arena.lazy && use == arena_heap && bytes <= Arena::kChunk &&
+            start / Arena::kChunk != (start + bytes - 1) / Arena::kChunk)
+            start = (start / Arena::kChunk + 1) * Arena::kChunk;
+        if (start >= end || bytes > end - start) continue;
+        if (arena.lazy && use == arena_heap && bytes > Arena::kChunk) break;
+        if (!ensure_backed(start, bytes)) break;
+        const VkDeviceSize block = it->first;
+        arena.free.erase(it);
+        if (start > block) arena.free[block] = start - block;
+        if (start + bytes < end) arena.free[start + bytes] = end - (start + bytes);
+        out = start;
+        ++arena.allocations;
+        arena.in_use += bytes;
+        arena.peak_in_use = std::max(arena.peak_in_use, arena.in_use);
+        arena.peak_end = std::max(arena.peak_end, start + bytes);
+        arena.use_in_use[use] += bytes;
+        arena.use_peak[use] = std::max(arena.use_peak[use], arena.use_in_use[use]);
+        if (arena.log)
+            BT_INFO("d3d12", "arena %s VA 0x%llx + 0x%llx\n", kArenaUseNames[use],
+                         (unsigned long long)start, (unsigned long long)bytes);
+        return true;
+    }
+    ++arena.failures;
+    if (arena.log)
+        BT_INFO("d3d12", "arena %s: no room for 0x%llx bytes\n", kArenaUseNames[use],
+                     (unsigned long long)bytes);
+    return false;
+}
+
+void DeviceState::report_arena() {
+    std::lock_guard lock(arena.mutex);
+    if (!arena.size) return;
+    const double mib = 1.0 / (1 << 20);
+    BT_INFO("d3d12", "GPU address arena: peak end %.1f of %.1f MiB (%.1f%%), peak live %.1f MiB "
+                 "(buffers %.1f, descriptor heaps %.1f, shaders %.1f, heaps %.1f), %llu allocations, %llu refused\n",
+                 arena.peak_end * mib, arena.size * mib, 100.0 * double(arena.peak_end) / double(arena.size),
+                 arena.peak_in_use * mib, arena.use_peak[arena_buffer] * mib,
+                 arena.use_peak[arena_descriptor_heap] * mib, arena.use_peak[arena_shader] * mib,
+                 arena.use_peak[arena_heap] * mib,
+                 (unsigned long long)arena.allocations, (unsigned long long)arena.failures);
+}
+
+void DeviceState::arena_release(VkDeviceSize offset, VkDeviceSize bytes, ArenaUse use) {
+    if (!bytes) return;
+    std::lock_guard lock(arena.mutex);
+    if (!in_runtime_block(offset, bytes)) return;  // a title range (arena_reserve): never layer space
+    if (arena.log)
+        BT_INFO("d3d12", "arena %s VA 0x%llx + 0x%llx released\n", kArenaUseNames[use],
+                     (unsigned long long)offset, (unsigned long long)bytes);
+    arena.in_use -= bytes;
+    arena.use_in_use[use] -= bytes;
+    auto it = arena.free.emplace(offset, bytes).first;
+    if (auto next = std::next(it); next != arena.free.end() && it->first + it->second == next->first) {
+        it->second += next->second;
+        arena.free.erase(next);
+    }
+    if (it != arena.free.begin()) {
+        if (auto previous = std::prev(it); previous->first + previous->second == it->first) {
+            previous->second += it->second;
+            arena.free.erase(it);
+        }
+    }
+}
+
+bool DeviceState::pool_take_pages(ImagePool::Block& b, std::uint32_t pages, std::uint32_t& first) {
+    auto best = b.free.end();
+    for (auto it = b.free.begin(); it != b.free.end(); ++it)
+        if (it->second >= pages && (best == b.free.end() || it->second < best->second)) best = it;
+    if (best == b.free.end()) return false;
+    first = best->first;
+    const std::uint32_t left = best->second - pages;
+    b.free.erase(best);
+    if (left) b.free[first + pages] = left;
+    b.used_pages += pages;
+    return true;
+}
+
+void DeviceState::pool_give_pages(ImagePool::Block& b, std::uint32_t first, std::uint32_t pages) {
+    auto it = b.free.emplace(first, pages).first;
+    if (const auto next = std::next(it); next != b.free.end() && it->first + it->second == next->first) {
+        it->second += next->second;
+        b.free.erase(next);
+    }
+    if (it != b.free.begin()) {
+        const auto previous = std::prev(it);
+        if (previous->first + previous->second == it->first) {
+            previous->second += it->second;
+            b.free.erase(it);
+        }
+    }
+    b.used_pages -= pages;
+}
+
+DeviceState::ImagePool::Block* DeviceState::pool_pages(std::uint32_t type_bits, const VkMemoryRequirements& requirements, std::uint32_t pages,
+                                                       std::uint32_t& first) const {
+    std::vector<ImagePool::Block*> order;
+    for (auto& b : image_pool.blocks)
+        if ((type_bits >> b->type) & 1) order.push_back(b.get());
+    // Fullest first, so emptier blocks drain and can be freed
+    std::sort(order.begin(), order.end(), [](auto* x, auto* y) { return x->used_pages > y->used_pages; });
+    for (ImagePool::Block* b : order)
+        if (pool_take_pages(*b, pages, first)) return b;
+    VkMemoryRequirements block = requirements;
+    block.size = ImagePool::kBlock;
+    auto b = std::make_unique<ImagePool::Block>();
+    b->memory = allocate(block, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &b->flags, false, &b->type);
+    if (!b->memory) return nullptr;
+    b->free[0] = ImagePool::kPages;
+    static auto& blocks = bootytrap::stats::named("image_pool.blocks");
+    blocks.fetch_add(1, std::memory_order_relaxed);
+    if (!pool_take_pages(*b, pages, first)) {
+        context->vk.vkFreeMemory(info.device, b->memory, nullptr);
+        return nullptr;
+    }
+    image_pool.blocks.push_back(std::move(b));
+    return image_pool.blocks.back().get();
+}
+
+bool DeviceState::pool_allocate(const VkMemoryRequirements& requirements, PoolAllocation& out, VkMemoryPropertyFlags* chosen) const {
+    if (requirements.size > ImagePool::kMaxPooled || requirements.alignment > ImagePool::kPage) return false;
+    BT_SECTION("vk allocate (pooled)");
+    const VkDeviceSize align = std::max<VkDeviceSize>(requirements.alignment, ImagePool::kAlign);
+    VkDeviceSize size = (requirements.size + align - 1) / align * align;
+    std::lock_guard lock(image_pool.mutex);
+    if (size > ImagePool::kSlabMax) {
+        const auto pages = std::uint32_t((size + ImagePool::kPage - 1) / ImagePool::kPage);
+        std::uint32_t first = 0;
+        ImagePool::Block* b = pool_pages(requirements.memoryTypeBits, requirements, pages, first);
+        if (!b) return false;
+        out = {b, VkDeviceSize(first) * ImagePool::kPage, VkDeviceSize(pages) * ImagePool::kPage, nullptr};
+    } else {
+        // A multiple of the alignment, so every slot of a slab (page-aligned) is aligned
+        size = (pool_class(size) + align - 1) / align * align;
+        ImagePool::Slab* slab = nullptr;
+        for (auto& [key, list] : image_pool.partial) {
+            if (key.second != size || !((requirements.memoryTypeBits >> key.first) & 1) || list.empty()) continue;
+            slab = list.back();
+            break;
+        }
+        if (!slab) {
+            std::uint32_t first = 0;
+            ImagePool::Block* b = pool_pages(requirements.memoryTypeBits, requirements, ImagePool::kSlabPages, first);
+            if (!b) return false;
+            auto made = std::make_unique<ImagePool::Slab>();
+            made->block = b;
+            made->first_page = first;
+            made->slot = size;
+            const auto slots = std::uint32_t(ImagePool::kSlabPages * ImagePool::kPage / size);
+            for (std::uint32_t i = slots; i-- > 0;) made->free.push_back(i);
+            slab = made.get();
+            image_pool.slabs.push_back(std::move(made));
+            image_pool.partial[{b->type, size}].push_back(slab);
+        }
+        const std::uint32_t index = slab->free.back();
+        slab->free.pop_back();
+        ++slab->used;
+        if (slab->free.empty()) std::erase(image_pool.partial[{slab->block->type, size}], slab);
+        out = {slab->block, VkDeviceSize(slab->first_page) * ImagePool::kPage + index * size, size, slab};
+    }
+    static auto& pooled_bytes = bootytrap::stats::named("image_pool.bytes_used");
+    pooled_bytes.fetch_add(std::int64_t(out.size), std::memory_order_relaxed);
+    if (chosen) *chosen = out.block->flags;
+    return true;
+}
+
+void DeviceState::pool_release(const PoolAllocation& a) const {
+    std::lock_guard lock(image_pool.mutex);
+    ImagePool::Block& b = *a.block;
+    if (ImagePool::Slab* slab = a.slab) {
+        const auto key = std::make_pair(b.type, slab->slot);
+        if (slab->free.empty()) image_pool.partial[key].push_back(slab);
+        slab->free.push_back(std::uint32_t((a.offset - VkDeviceSize(slab->first_page) * ImagePool::kPage) / slab->slot));
+        if (--slab->used == 0) {
+            std::erase(image_pool.partial[key], slab);
+            pool_give_pages(b, slab->first_page, ImagePool::kSlabPages);
+            std::erase_if(image_pool.slabs, [&](const auto& s) { return s.get() == slab; });
+        }
+    } else {
+        pool_give_pages(b, std::uint32_t(a.offset / ImagePool::kPage), std::uint32_t(a.size / ImagePool::kPage));
+    }
+    static auto& pooled_bytes = bootytrap::stats::named("image_pool.bytes_used");
+    pooled_bytes.fetch_sub(std::int64_t(a.size), std::memory_order_relaxed);
+    if (b.used_pages) return;
+    // Empty: keep it when it is the only empty block
+    std::size_t empty = 0;
+    for (const auto& other : image_pool.blocks) empty += other->used_pages == 0;
+    if (empty < 2) return;
+    for (auto i = image_pool.blocks.begin(); i != image_pool.blocks.end(); ++i)
+        if (i->get() == &b) {
+            context->vk.vkFreeMemory(info.device, b.memory, nullptr);
+            image_pool.blocks.erase(i);
+            static auto& freed = bootytrap::stats::named("image_pool.blocks_freed");
+            freed.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+}
+}  // namespace vkd
+}  // namespace rt::d3d12

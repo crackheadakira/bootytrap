@@ -1,0 +1,599 @@
+// Title memory: mirrors of title-placed buffers, the title arena sync, upload blocks, slabs and title tiles.
+#include "d3d12/vk/device.h"
+
+namespace rt::d3d12 {
+namespace vkd {
+std::FILE* texture_backing_trace() {
+    static const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+        sw::is_set(sw::TEXTURE_BACKING) ? std::fopen(sw::get(sw::TEXTURE_BACKING).c_str(), "w") : nullptr, &std::fclose);
+    return file.get();
+}
+std::shared_mutex g_mirrors_mutex;
+std::vector<TitleMirror> g_mirrors;
+}  // namespace vkd
+
+thread_local bool t_formats_from_targets = false;
+thread_local bool t_depth_bounds = false;
+
+// DEBUG: live texture memory by how the texture was made (placed at a title VA by device slot 133, or otherwise) and
+// whether the GPU writes it (render target, depth, UAV), for the texture breakdown report: where the texture VRAM is
+std::atomic<std::uint64_t> g_texture_bytes[5], g_texture_count[5];
+thread_local bool t_placed_at_title = false;
+// Set around slot 133's creation of a GPU-written texture on slab pages: its title VA (Resource::bind_shared_target)
+thread_local std::uint64_t t_shared_target_va = 0;
+// EXPERIMENT (BOOTYTRAP_SHARED_TARGET_ZERO=1): shared targets are zero-filled on first use too, as the layer's own
+// images are. Their memory is shared with other resources, so this can wipe an alias's data; it tests whether the
+// sky's NaN seed is a target's initial contents (sp314)
+bool shared_target_zero() { return sw::get(sw::SHARED_TARGET_ZERO); }
+const char* const kTextureAccounts[5] = {"slot 133 GPU-written", "slot 133 read-only", "other GPU-written",
+                                         "other read-only", "slot 133 shared on slab pages"};
+void texture_accounting(std::uint64_t (&bytes)[5], std::uint64_t (&count)[5], const char* const*& names) {
+    for (int i = 0; i < 5; ++i) {
+        bytes[i] = g_texture_bytes[i].load();
+        count[i] = g_texture_count[i].load();
+    }
+    names = kTextureAccounts;
+}
+
+void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint8_t* title, std::uint8_t* mirror) {
+    std::unique_lock lock(g_mirrors_mutex);
+    g_mirrors.push_back({va, size, title, mirror});
+}
+
+// DEBUG: the 64 KiB pages submissions read as memory (buffer bindings and descriptors), for the residency report.
+std::mutex g_referenced_mutex;
+std::unordered_set<std::uint64_t> g_referenced_pages;
+
+// The pages submissions read as memory since the window's last flush: it backs the mapped ones among them (bind on
+// reference, docs/sparse_gpu_va.md section 6).
+std::unordered_set<std::uint64_t> g_pending_references;  // under g_referenced_mutex
+
+void note_referenced(std::uint64_t va, std::uint64_t size) {
+    constexpr std::uint64_t kPage = 0x10000;
+    std::lock_guard lock(g_referenced_mutex);
+    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage) {
+        g_referenced_pages.insert(page);
+        g_pending_references.insert(page);
+    }
+}
+
+void take_pending_references(std::unordered_set<std::uint64_t>& out) {
+    std::lock_guard lock(g_referenced_mutex);
+    out.swap(g_pending_references);
+    g_pending_references.clear();
+}
+
+// Title memory the GPU reads outside the slabs (docs/sparse_gpu_va.md, "Title memory slabs"): still reached through
+// copies, the remaining gap. Each committed host allocation is named once (at most 64), from the first page seen in it;
+// pages are looked up once each, as VirtualQuery inside a large reservation is slow in Wine.
+void note_outside_slabs(std::uint64_t va, std::uint64_t size) {
+    static std::mutex mutex;
+    static std::unordered_set<std::uint64_t> pages;
+    static std::set<std::uintptr_t> allocations;
+    std::lock_guard lock(mutex);
+    if (allocations.size() >= 64 || !pages.insert(va & ~std::uint64_t(0xFFFF)).second) return;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
+    if (!allocations.insert(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase)).second) return;
+    BT_WARN("title memory", "the GPU reads title memory outside the slabs: VA 0x%llx + 0x%llx; allocation %p (protect "
+            "0x%lx), region %p + 0x%llx protect 0x%lx type 0x%lx\n", (unsigned long long)va, (unsigned long long)size,
+            mbi.AllocationBase, mbi.AllocationProtect, mbi.BaseAddress, (unsigned long long)mbi.RegionSize, mbi.Protect,
+            mbi.Type);
+}
+
+void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
+    if (!va || !size) return;
+    note_referenced(va, size);
+    // Slab memory: the window shows the title's own bytes at its VAs, so only a mirror with a buffer of its own
+    // (create_mirror_buffer's last case) still needs a copy
+    const bool slab = rt::d3d12_xs::title_slab_backed(va, size);
+    if (!slab) note_outside_slabs(va, size);
+    {
+        std::shared_lock lock(g_mirrors_mutex);
+        for (const TitleMirror& m : g_mirrors) {
+            if (va < m.va || va >= m.va + m.size) continue;
+            const std::uint64_t offset = va - m.va;
+            if (slab && (m.mirror == m.title || mirror_in_arena(m.mirror))) return;
+            copy_readable(m.mirror + offset, reinterpret_cast<std::uint64_t>(m.title) + offset,
+                          std::min(size, m.size - offset));
+            return;
+        }
+    }
+    if (!slab) sync_title_arena(va, size);
+}
+
+namespace vkd {
+DeviceState* g_arena_state = nullptr;  // the device whose arena stands for the console's GPU address space
+std::mutex g_title_arena_mutex;
+std::unordered_map<std::uint64_t, bool> g_title_arena_pages;  // 64 KiB page -> copied into the arena (sync_title_arena)
+std::unordered_set<std::uint64_t> g_title_arena_primed;  // pages copied whole once, then by write watch
+std::atomic<WrittenQuery> g_written_query{nullptr};
+
+bool title_written(std::uint64_t va, std::uint64_t size) {
+    const WrittenQuery query = g_written_query.load(std::memory_order_acquire);
+    return !query || query(va, size);
+}
+
+// DEBUG: BOOTYTRAP_WRITE_WATCH_PATHS=<mask> limits the write watch to the arena copies (1) or the window's mirror pages
+// (2); the others copy as before it (default 3, both)
+bool watch_path(unsigned bit) { return (sw::get(sw::WRITE_WATCH_PATHS) & bit) != 0; }
+}  // namespace vkd
+
+// memcpy that turns an access violation into false: title memory a stale descriptor names may have been released since
+// it was first seen. No C++ objects here: a function with __try cannot have any that need unwinding.
+static bool guarded_copy(void* destination, const void* source, std::size_t size) {
+    __try {
+        std::memcpy(destination, source, size);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+// Copies the committed, readable parts of title memory [source, source + size) to the same offsets at `destination`,
+// looked up at every copy: a range can be partly committed, and the title frees memory a stale descriptor still names.
+// A fault would not be survivable: the title's vectored handler takes every access violation as its crash before
+// guarded_copy's __except sees it (a sync_title_arena read past a committed page, run rd3).
+void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_t size) {
+    // XMem's records first: VirtualQuery inside one of its large reservations walks all of it in Wine
+    // (get_vprot_range_size, 13% of the menu's CPU time in run prof3).
+    constexpr std::uint64_t kPage = 64 * 1024;
+    const int mapped = rt::d3d12_xs::query_mapped(source, size);
+    if (mapped == 1) {
+        guarded_copy(destination, reinterpret_cast<const void*>(source), std::size_t(size));
+        return;
+    }
+    if (mapped == 0) {
+        for (std::uint64_t at = source; at < source + size;) {
+            const std::uint64_t end = std::min(source + size, (at / kPage + 1) * kPage);
+            if (rt::d3d12_xs::query_mapped(at, end - at) == 1)
+                guarded_copy(destination + (at - source), reinterpret_cast<const void*>(at), std::size_t(end - at));
+            at = end;
+        }
+        return;
+    }
+    const std::uint64_t to = source + size;
+    for (std::uint64_t at = source; at < to;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return;
+        const std::uint64_t end =
+            std::min<std::uint64_t>(to, reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+        if (end <= at) return;
+        if (mbi.State == MEM_COMMIT && mbi.Protect && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            guarded_copy(destination + (at - source), reinterpret_cast<const void*>(at), std::size_t(end - at));
+        at = end;
+    }
+}
+
+bool mirror_in_arena(const std::uint8_t* mirror) {
+    const DeviceState* state = g_arena_state;
+    return state && state->arena.mapped && mirror >= state->arena.mapped && mirror < state->arena.mapped + state->arena.size;
+}
+
+// Title memory the GPU reads that no layer resource covers (a constant ring in an XMem allocation, say) is copied
+// to the same VA in the arena, where shaders read it. Its 64 KiB pages are taken out of the arena's free list on first
+// use; a page the layer already handed out is left alone.
+bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
+    BT_SECTION("sync_title_arena");
+    DeviceState* state = g_arena_state;
+    if (!state || !state->arena.mapped || va >= state->arena.size) return false;
+    size = std::min<std::uint64_t>(size, state->arena.size - va);
+    if (rt::d3d12_xs::title_slab_backed(va, size)) return true;
+    auto& pages = g_title_arena_pages;
+    constexpr std::uint64_t kPage = 64 * 1024;
+    std::lock_guard lock(g_title_arena_mutex);
+    for (std::uint64_t page = va / kPage; page <= (va + size - 1) / kPage; ++page) {
+        auto [it, fresh] = pages.emplace(page, false);
+        if (fresh) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            const bool readable = VirtualQuery(reinterpret_cast<void*>(page * kPage), &mbi, sizeof(mbi)) &&
+                                  mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+            it->second = readable && state->arena_reserve(page * kPage, kPage);
+            BT_INFO_FIRST(8, "d3d12", "title page 0x%llx copied into the arena: %s\n",
+                          static_cast<unsigned long long>(page * kPage),
+                          it->second ? "yes" : "no (taken or unreadable)");
+        }
+        if (!it->second) continue;
+        if (!watch_path(1)) {
+            const std::uint64_t from = std::max(va, page * kPage), to = std::min(va + size, (page + 1) * kPage);
+            copy_readable(state->arena.mapped + from, from, to - from);
+            continue;
+        }
+        if (g_title_arena_primed.insert(page).second) {
+            // The whole page once, after resetting its watch, so later copies need only the pages it reports
+            title_written(page * kPage, kPage);
+            copy_readable(state->arena.mapped + page * kPage, page * kPage, kPage);
+            bootytrap::copy_heaps::note(bootytrap::copy_heaps::kArena, page * kPage, kPage);
+            continue;
+        }
+        constexpr std::uint64_t kWatchPage = 4096;
+        const std::uint64_t from = std::max(va, page * kPage) & ~(kWatchPage - 1);
+        const std::uint64_t to = (std::min(va + size, (page + 1) * kPage) + kWatchPage - 1) & ~(kWatchPage - 1);
+        if (!title_written(from, to - from)) continue;
+        copy_readable(state->arena.mapped + from, from, to - from);
+        bootytrap::copy_heaps::note(bootytrap::copy_heaps::kArena, from, to - from);
+    }
+    return true;
+}
+
+void set_written_query(WrittenQuery query) { g_written_query.store(query, std::memory_order_release); }
+
+namespace vkd {
+std::mutex g_upload_mutex;
+std::uint8_t* g_upload_base = nullptr;
+std::size_t g_upload_next = 0;
+std::multimap<std::size_t, std::uint8_t*> g_upload_free;  // returned blocks by size
+std::size_t g_upload_region = 0;  // what was found: 64 MiB, or less where the address space has no such range
+}  // namespace vkd
+
+void* title_upload_block(std::size_t bytes) {
+    bytes = (bytes + 0xffff) & ~std::size_t(0xffff);
+    std::lock_guard lock(g_upload_mutex);
+    if (const auto it = g_upload_free.lower_bound(bytes); it != g_upload_free.end()) {
+        std::uint8_t* p = it->second;
+        const std::size_t have = it->first;
+        g_upload_free.erase(it);
+        if (have > bytes) g_upload_free.emplace(have - bytes, p + bytes);
+        return p;
+    }
+    if (!g_upload_base) {
+        DeviceState* state = g_arena_state;
+        if (!state || !state->window.size) return nullptr;
+        // The highest free range in [floor, top), found by walking the address space.
+        std::uint64_t largest = 0;
+        const auto highest_free = [&](std::uint64_t floor, std::uint64_t top, std::size_t want) -> std::uint64_t {
+            std::uint64_t best = 0;
+            MEMORY_BASIC_INFORMATION mbi{};
+            for (std::uint64_t at = floor; at < top;) {
+                if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
+                const std::uint64_t base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
+                const std::uint64_t end = std::min<std::uint64_t>(base + mbi.RegionSize, top);
+                if (mbi.State == MEM_FREE) {
+                    const std::uint64_t start = (std::max(base, floor) + 0xffff) & ~0xffffull;
+                    if (end > start) largest = std::max(largest, end - start);
+                    if (end > start && end - start >= want) best = (end - want) & ~0xffffull;
+                }
+                if (end <= at) break;
+                at = end;
+            }
+            return best;
+        };
+        // Above 4 GiB the window binds referenced CPU pages; the title reserves all of it in practice (sp67: no free
+        // 64 MiB between 4 and 76 GiB). Below 4 GiB the arena copies referenced title memory to the same VA
+        // (sync_title_arena), and the layer's own arena ranges are reserved in the address space, so a free range
+        // there collides with nothing.
+        const std::uint64_t high = std::max<std::uint64_t>(state->window.arena_bound, 0x100000000ull);
+        // First where Wine puts it: any committed memory inside the window works, below 4 GiB through the arena's copy
+        // of referenced title memory (sync_title_arena), above it through the window's CPU pages (sp71: a range the
+        // walk below reported free could not be allocated, as Wine keeps reserved areas it shows as free).
+        for (const std::size_t want : {std::size_t(16) << 20, std::size_t(4) << 20, std::size_t(1) << 20}) {
+            void* p = VirtualAlloc(nullptr, want, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!p) continue;
+            const auto at = reinterpret_cast<std::uint64_t>(p);
+            if (at >= 0x10000 && at + want <= state->window.size) {
+                g_upload_base = static_cast<std::uint8_t*>(p);
+                g_upload_region = want;
+                break;
+            }
+            VirtualFree(p, 0, MEM_RELEASE);
+        }
+        // Smaller regions where the space is fragmented (sp68: no free 64 MiB below 4 GiB either); the BVH
+        // builder asks for count * 40 bytes.
+        for (const std::size_t want : {std::size_t(64) << 20, std::size_t(16) << 20, std::size_t(4) << 20,
+                                       std::size_t(1) << 20}) {
+            if (g_upload_base) break;
+            std::uint64_t at = highest_free(high, state->window.size, want);
+            if (!at) at = highest_free(0x10000ull, std::min<std::uint64_t>(state->arena.size, 0x100000000ull), want);
+            if (!at) continue;
+            g_upload_base = static_cast<std::uint8_t*>(
+                VirtualAlloc(reinterpret_cast<void*>(at), want, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (g_upload_base) {
+                g_upload_region = want;
+                break;
+            }
+        }
+        if (!g_upload_base) {
+            BT_WARN("d3d12", "console list upload memory: no free 1 MiB range below the window's end (0x%llx); the "
+                    "largest free range seen is 0x%llx bytes\n", (unsigned long long)state->window.size,
+                    (unsigned long long)largest);
+            return nullptr;
+        }
+        BT_INFO("d3d12", "console list upload memory: %zu MiB at %p\n", g_upload_region >> 20, g_upload_base);
+    }
+    if (g_upload_next + bytes > g_upload_region) return nullptr;
+    std::uint8_t* p = g_upload_base + g_upload_next;
+    g_upload_next += bytes;
+    return p;
+}
+
+// A title page the GPU writes in place (XboxBvhBuilder's rehydration and copies) seen by the GPU as itself, not as a
+// window copy: the 2 MiB of XMem's persistent view of its section around it, imported as GPU memory
+// (VK_EXT_external_memory_host), so the title's CPU reads see what the GPU wrote, as in the console's one memory (crash
+// A: the game picks the BVHs to rehydrate by the header bit the GPU clears). Chunks stay imported; a failed one is not
+// tried again.
+bool import_title_page(void* section, std::uint64_t offset, std::uint64_t& memory, std::uint64_t& memory_offset) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->get_host_pointer_properties || !state->info.host_pointer_alignment) return false;
+    constexpr std::uint64_t kChunk = 2ull << 20;
+    std::uint64_t size = 0;
+    auto* view = static_cast<std::uint8_t*>(rt::d3d12_xs::gpu_section_view(section, size));
+    if (!view || offset >= size) return false;
+    const std::uint64_t base = offset & ~(kChunk - 1);
+    const std::uint64_t bytes = std::min(kChunk, size - base);
+    static std::mutex mutex;
+    static std::map<std::pair<void*, std::uint64_t>, VkDeviceMemory> chunks;
+    std::lock_guard lock(mutex);
+    const auto found = chunks.find({section, base});
+    VkDeviceMemory got = found != chunks.end() ? found->second : VK_NULL_HANDLE;
+    if (found == chunks.end()) {
+        void* const host = view + base;
+        const VkDeviceSize alignment = state->info.host_pointer_alignment;
+        VkMemoryHostPointerPropertiesEXT properties{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        const bool aligned = !((reinterpret_cast<std::uintptr_t>(host) | bytes) & (alignment - 1));
+        const std::uint32_t types =
+            aligned && state->get_host_pointer_properties(state->info.device,
+                                                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host,
+                                                          &properties) == VK_SUCCESS
+                ? properties.memoryTypeBits & state->window.memory_types
+                : 0;
+        VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+        import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        import.pHostPointer = host;
+        VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &import};
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        for (const VkMemoryPropertyFlags want :
+             {VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+              VkMemoryPropertyFlags(0)}) {
+            for (std::uint32_t i = 0; i < state->memory.memoryTypeCount && !got; ++i) {
+                if (!(types & (1u << i)) || (state->memory.memoryTypes[i].propertyFlags & want) != want) continue;
+                VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
+                allocate.allocationSize = bytes;
+                allocate.memoryTypeIndex = i;
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::host_import);
+                if (state->context->vk.vkAllocateMemory(state->info.device, &allocate, nullptr, &got) != VK_SUCCESS)
+                    got = VK_NULL_HANDLE;
+            }
+            if (got) break;
+        }
+        chunks[{section, base}] = got;
+        if (!got)
+            BT_WARN_FIRST(8, "d3d12", "title page import failed: section %p + 0x%llx (%llu KiB, types 0x%x, "
+                          "aligned %d)\n", section, (unsigned long long)base, (unsigned long long)(bytes >> 10), types,
+                          aligned ? 1 : 0);
+        else if ((chunks.size() & (chunks.size() - 1)) == 0)
+            BT_INFO("d3d12", "title pages the GPU writes, imported: %zu chunks of 2 MiB\n", chunks.size());
+    }
+    if (!got) return false;
+    memory = reinterpret_cast<std::uint64_t>(got);
+    memory_offset = offset - base;
+    return true;
+}
+
+void release_title_upload_block(void* block, std::size_t bytes) {
+    if (!block) return;
+    bytes = (bytes + 0xffff) & ~std::size_t(0xffff);
+    std::lock_guard lock(g_upload_mutex);
+    g_upload_free.emplace(bytes, static_cast<std::uint8_t*>(block));
+}
+
+namespace vkd {
+bootytrap::title_memory::Slabs g_slabs;
+std::atomic<bool> g_slabs_ready{false};
+
+std::optional<bootytrap::title_memory::Placement> slab_placement(VkDeviceMemory memory) {
+    return g_slabs.placement_of(memory);
+}
+
+// The memory types a sparse window buffer takes: only those can be bound into the window
+std::uint32_t window_memory_types(const VulkanDeviceInfo& info) {
+    const auto get = reinterpret_cast<PFN_vkGetDeviceProcAddr>(info.get_instance_proc(info.instance, "vkGetDeviceProcAddr"));
+    const auto create = reinterpret_cast<PFN_vkCreateBuffer>(get(info.device, "vkCreateBuffer"));
+    const auto requirements =
+        reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(get(info.device, "vkGetBufferMemoryRequirements"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyBuffer>(get(info.device, "vkDestroyBuffer"));
+    VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    b.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+    b.size = bootytrap::title_memory::kPage;
+    b.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (!create || !requirements || !destroy || create(info.device, &b, nullptr, &buffer) != VK_SUCCESS) return 0;
+    VkMemoryRequirements r{};
+    requirements(info.device, buffer, &r);
+    destroy(info.device, buffer, nullptr);
+    return r.memoryTypeBits;
+}
+
+// BOOTYTRAP_SLAB_SELFTEST=1: one page per placement, aliased at two addresses, written at one and read at the other
+void slab_selftest() {
+    using namespace bootytrap::title_memory;
+    for (const Placement p : {Placement::vram, Placement::gtt}) {
+        const auto pages = g_slabs.allocate(p, kPage);
+        auto* region = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4 * kPage, MEM_RESERVE, PAGE_NOACCESS));
+        auto* a = pages && region ? static_cast<volatile std::uint32_t*>(g_slabs.map(*pages, 0, kPage, region)) : nullptr;
+        auto* b = a ? static_cast<volatile std::uint32_t*>(g_slabs.map(*pages, 0, kPage, region + 2 * kPage)) : nullptr;
+        bool ok = a && b;
+        if (ok) {
+            a[3] = 0x5eed1234;
+            b[9] = 0xbeefcafe;
+            ok = b[3] == 0x5eed1234 && a[9] == 0xbeefcafe;
+        }
+        BT_INFO("title memory", "slab self-test (%s): %s\n", p == Placement::vram ? "VRAM" : "GTT", ok ? "PASS" : "FAIL");
+        if (a) g_slabs.unmap(pages->memory, const_cast<std::uint32_t*>(a), kPage);
+        if (b) g_slabs.unmap(pages->memory, const_cast<std::uint32_t*>(b), kPage);
+        if (pages) g_slabs.free(*pages);
+    }
+}
+
+void init_slabs(const VulkanDeviceInfo& info) {
+    if (!info.external_memory_win32 || !info.map_memory_placed) {
+        BT_INFO("title memory", "no slabs: VK_KHR_external_memory_win32 %s, map_memory_placed %s\n",
+                info.external_memory_win32 ? "yes" : "no", info.map_memory_placed ? "yes" : "no");
+        return;
+    }
+    const auto get = reinterpret_cast<PFN_vkGetDeviceProcAddr>(info.get_instance_proc(info.instance, "vkGetDeviceProcAddr"));
+    const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        info.get_instance_proc(info.instance, "vkGetPhysicalDeviceMemoryProperties"));
+    VkPhysicalDeviceMemoryProperties memory{};
+    properties(info.physical, &memory);
+    const std::uint32_t bindable = window_memory_types(info);
+    if (!g_slabs.init(info.device, get, memory, bindable)) {
+        BT_WARN("title memory", "no slabs: no bindable memory types for both placements (bits 0x%x)\n", bindable);
+        return;
+    }
+    g_slabs_ready.store(true, std::memory_order_release);
+    bootytrap::memory_report::extra_text = [] {
+        using bootytrap::title_memory::Placement;
+        char text[96];
+        std::snprintf(text, sizeof text, "; title memory slabs %llu MiB VRAM + %llu MiB GTT (not in the layer's sum)",
+                      (unsigned long long)(g_slabs.allocated(Placement::vram) >> 20),
+                      (unsigned long long)(g_slabs.allocated(Placement::gtt) >> 20));
+        return std::string(text);
+    };
+    BT_INFO("title memory", "slabs ready: VRAM type %u, GTT type %u\n",
+            g_slabs.memory_type(bootytrap::title_memory::Placement::vram),
+            g_slabs.memory_type(bootytrap::title_memory::Placement::gtt));
+    if (sw::get(sw::SLAB_SELFTEST)) slab_selftest();
+}
+}  // namespace vkd
+
+bootytrap::title_memory::Slabs* title_memory_slabs() {
+    return g_slabs_ready.load(std::memory_order_acquire) ? &g_slabs : nullptr;
+}
+
+rt::xmem::TitleSlabs title_slab_api() {
+    using namespace bootytrap::title_memory;
+    if (!g_slabs_ready.load(std::memory_order_acquire)) return {};
+    rt::xmem::TitleSlabs api{};
+    api.allocate = [](rt::xmem::SlabPlacement placement, std::uint64_t bytes, rt::xmem::SlabRun& out) {
+        const auto pages =
+            g_slabs.allocate(placement == rt::xmem::SlabPlacement::vram ? Placement::vram : Placement::gtt, bytes);
+        if (!pages) return false;
+        out = {reinterpret_cast<std::uint64_t>(pages->memory), pages->offset, pages->bytes};
+        return true;
+    };
+    api.free = [](const rt::xmem::SlabRun& run) {
+        g_slabs.free({reinterpret_cast<VkDeviceMemory>(run.memory), run.offset, run.bytes});
+    };
+    api.map = [](const rt::xmem::SlabRun& run, void* address) {
+        return g_slabs.map({reinterpret_cast<VkDeviceMemory>(run.memory), run.offset, run.bytes}, 0, run.bytes,
+                           address) == address;
+    };
+    api.unmap = [](std::uint64_t memory, void* address, std::uint64_t bytes) {
+        return g_slabs.unmap(reinterpret_cast<VkDeviceMemory>(memory), address, bytes);
+    };
+    api.size = [](std::uint64_t memory) { return std::uint64_t(g_slabs.size(reinterpret_cast<VkDeviceMemory>(memory))); };
+    return api;
+}
+
+namespace vkd {
+thread_local std::vector<bootytrap::PendingUpload> g_thread_uploads;
+}  // namespace vkd
+
+void reap_staging() {
+    std::vector<std::function<void()>> reap;
+    {
+        std::lock_guard lock(g_reap_mutex);
+        reap.swap(g_reap);
+    }
+    for (const auto& free_it : reap) free_it();
+}
+
+void begin_deferred_uploads() {
+    reap_staging();
+    bootytrap::pending_uploads = &g_thread_uploads;
+}
+
+// Uploads no batch took (the call did not reach a queue): run as before, waiting for them
+void end_deferred_uploads() {
+    bootytrap::pending_uploads = nullptr;
+    if (g_thread_uploads.empty()) return;
+    std::vector<bootytrap::PendingUpload> left;
+    left.swap(g_thread_uploads);
+    DeviceState* state = g_arena_state;
+    if (!state) return;
+    std::vector<const bootytrap::CommandList*> lists;
+    for (const auto& u : left) lists.push_back(&u.list);
+    std::lock_guard lock(state->staging_mutex);
+    if (!state->staging_queue)
+        state->staging_queue =
+            std::make_unique<bootytrap::VulkanQueue>(*state->context, state->info.queue, state->info.queue_family);
+    if (state->staging_queue->ok()) {
+        state->staging_queue->execute(lists);
+        state->staging_queue->idle();
+    }
+    left.clear();
+    reap_staging();
+}
+
+void title_tile_pool_stats(std::uint64_t& allocated, std::uint64_t& free_tiles) {
+    allocated = free_tiles = 0;
+    DeviceState* state = g_arena_state;
+    if (!state) return;
+    std::lock_guard lock(state->staging_mutex);
+    allocated = state->tile_pool.blocks.size() * DeviceState::TilePool::kBlock;
+    free_tiles = state->tile_pool.free.size();
+}
+
+bool title_tiles(ID3D12Resource* resource, const std::uint32_t* map, std::size_t map_count, const std::uint32_t* unmap,
+                 std::size_t unmap_count) {
+    DeviceState* state = g_arena_state;
+    if (!state || !resource || (!map_count && !unmap_count)) return false;
+    Resource* r = Resource::from<Resource>(resource);
+    if (!r || !r->sparse_image()) return false;
+    auto& vk = state->context->vk;
+    std::lock_guard lock(state->staging_mutex);
+    auto& pool = state->tile_pool;
+    ++pool.calls;
+    while (!pool.quarantine.empty() && pool.quarantine.front().first + DeviceState::TilePool::kQuarantine <= pool.calls) {
+        pool.free.push_back(pool.quarantine.front().second);
+        pool.quarantine.pop_front();
+    }
+    if (!state->staging_queue) {
+        state->staging_queue = std::make_unique<bootytrap::VulkanQueue>(*state->context, state->info.queue,
+                                                                        state->info.queue_family);
+    }
+    if (!state->staging_queue->ok()) return false;
+    std::map<std::uint64_t, bootytrap::TileMapping> changes;
+    auto& owned = r->title_tiles();  // tile index -> (block, tile)
+    for (std::size_t i = 0; i < unmap_count; ++i) {
+        const auto it = owned.find(unmap[i]);
+        if (it == owned.end()) continue;
+        pool.quarantine.push_back({pool.calls, it->second});
+        owned.erase(it);
+        changes[unmap[i]] = {};
+    }
+    for (std::size_t i = 0; i < map_count; ++i) {
+        if (owned.count(map[i])) continue;
+        if (pool.free.empty()) {
+            if (pool.memory_type == UINT32_MAX) {
+                for (std::uint32_t t = 0; t < state->memory.memoryTypeCount; ++t)
+                    if ((r->sparse_memory_types() & (1u << t)) &&
+                        (state->memory.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                        !(state->memory.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                        pool.memory_type = t;
+                        break;
+                    }
+                if (pool.memory_type == UINT32_MAX) return false;
+            }
+            VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            allocate.allocationSize = DeviceState::TilePool::kBlock;
+            allocate.memoryTypeIndex = pool.memory_type;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            {
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::texture);
+                if (vk.vkAllocateMemory(state->info.device, &allocate, nullptr, &memory) != VK_SUCCESS) return false;
+            }
+            const auto block = std::uint32_t(pool.blocks.size());
+            pool.blocks.push_back(std::make_shared<const bootytrap::TileHeapAllocation>(
+                bootytrap::TileHeapAllocation{memory, 0, DeviceState::TilePool::kBlock, pool.memory_type}));
+            const auto tiles = std::uint32_t(DeviceState::TilePool::kBlock / bootytrap::tile_size_in_bytes);
+            for (std::uint32_t t = tiles; t-- > 0;) pool.free.push_back({block, t});
+        }
+        const auto slot = pool.free.back();
+        pool.free.pop_back();
+        owned[map[i]] = slot;
+        changes[map[i]] = {pool.blocks[slot.first], VkDeviceSize(slot.second) * bootytrap::tile_size_in_bytes};
+    }
+    return changes.empty() || state->staging_queue->bind_title_tiles(r->id(), changes);
+}
+}  // namespace rt::d3d12
