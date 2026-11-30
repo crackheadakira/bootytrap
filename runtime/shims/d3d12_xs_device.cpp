@@ -1268,6 +1268,7 @@ struct Probe {
     std::unordered_map<std::uint64_t, unsigned> diag_seen_tables;  // table VA -> the step that logged it
     unsigned diag_steps_done = 0;                      // draws and dispatches of this diag list so far
     std::unordered_set<std::uint64_t> diag_step_images;  // images snapshot before the current step (exact inputs)
+    unsigned diag_exact_steps = 0;                     // steps given exact inputs (BOOTYTRAP_CAPTURE_EXACT_STEPS)
 };
 
 // The descriptors copied for a table `parameter` of `root` binds: what its ranges reach, and at least
@@ -2738,6 +2739,64 @@ const std::vector<std::string>& capture_only_parts() {
 
 bool diag_snap_allowed(const Probe* self) { return capture_only_parts().empty() || self->snap_only_hit; }
 
+// The indirect argument and count ranges ExecuteIndirect reads in BOOTYTRAP_CAPTURE_ONLY lists, any frame: a captured
+// list whose tables name one (the pass writing a filtered pass's draw counts) is captured too
+std::mutex g_capture_watch_mutex;
+std::vector<std::pair<std::uint64_t, std::uint64_t>> g_capture_watch;  // [begin, end) VAs
+
+void capture_watch_add(std::uint64_t va, std::uint64_t bytes) {
+    if (!va || !bytes) return;
+    std::lock_guard lock(g_capture_watch_mutex);
+    for (const auto& [b, e] : g_capture_watch)
+        if (b == va && e == va + bytes) return;
+    if (g_capture_watch.size() < 4096) g_capture_watch.emplace_back(va, va + bytes);
+}
+
+bool capture_watched(std::uint64_t base, std::uint64_t size) {
+    std::lock_guard lock(g_capture_watch_mutex);
+    for (const auto& [b, e] : g_capture_watch)
+        if (b < base + size && base < e) return true;
+    return false;
+}
+
+// `bytes` of a buffer from `offset`, copied by the list into the readback arena here (as diag_snapshot_resource does
+// for images); written as <name>.raw
+bool diag_snapshot_buffer(Probe* self, ID3D12GraphicsCommandList* l, ID3D12Resource* buffer, std::uint64_t offset,
+                          std::uint64_t bytes, const std::string& name, const char* when) {
+    if (!buffer || !bytes) return false;
+    const D3D12_RESOURCE_DESC desc = buffer->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || offset >= desc.Width) return false;
+    bytes = std::min<std::uint64_t>(bytes, desc.Width - offset);
+    ID3D12Device* device = nullptr;
+    if (FAILED(buffer->GetDevice(IID_PPV_ARGS(&device))) || !device) return false;
+    const std::uint64_t at = diag_arena_take(device, bytes);
+    device->Release();
+    if (at == ~0ull) {
+        bootytrap::diag::log("SKIP L%u %s: %llu bytes, BOOTYTRAP_CAPTURE_POOL_MB full", self->id, name.c_str(),
+                             (unsigned long long)bytes);
+        return false;
+    }
+    DiagDump d{};
+    d.readback = g_diag_arena.buffer;
+    d.footprint.Offset = at;
+    d.footprint.Footprint.RowPitch = UINT(bytes);
+    d.rows = 1;
+    d.row_bytes = bytes;
+    d.width = UINT(bytes);
+    d.height = 1;
+    d.list = self->id;
+    d.bytes = bytes;
+    l->CopyBufferRegion(d.readback, at, buffer, offset, bytes);
+    buffer->AddRef();
+    d.resource = buffer;
+    d.name = name;
+    d.when = when;
+    d.due = bootytrap::diag::frame() + 3;
+    std::lock_guard lock(g_diag_mutex);
+    g_diag_dumps.push_back(std::move(d));
+    return true;
+}
+
 void diag_snapshot_targets(Probe* self, ID3D12GraphicsCommandList* l) {
     if (!diag_snap_allowed(self)) {
         for (ID3D12Resource* image : self->diag_images) image->Release();
@@ -3180,6 +3239,7 @@ void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) 
     const bool compute = slot == 14 || slot == 80;
     const unsigned step = self->diag_steps_done++;
     self->diag_step_images.clear();
+    // Before the exact-step decision: the matching step is the first exact one (sp353: STEP 49 matched, 50.. exact)
     if (!self->snap_only_hit && !capture_only_parts().empty()) {
         const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
         const auto& parts = capture_only_parts();
@@ -3187,6 +3247,22 @@ void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) 
             self->snap_only_hit = true;
             dg::log("L%u capture-only match at step %u: %s", self->id, step, name.substr(0, 120).c_str());
         }
+    }
+    static const unsigned exact_steps = [] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_EXACT_STEPS");
+        return v ? unsigned(std::strtoul(v, nullptr, 10)) : 8u;
+    }();
+    const bool exact_step = self->snap_only_hit && self->diag_exact_steps < exact_steps;
+    if (exact_step) ++self->diag_exact_steps;
+    // What the list's render target holds before its first filtered step: against the draw snapshots, the areas the
+    // pass leaves unwritten
+    if (exact_step && self->diag_exact_steps == 1 && self->diag_rt0 && !compute) {
+        char name[96];
+        std::snprintf(name, sizeof(name), "f%llu_L%u_s%03u_rt_before_%p%s", (unsigned long long)dg::frame(), self->id,
+                      step, static_cast<void*>(self->diag_rt0),
+                      self->diag_rt0_sub ? ("_s" + std::to_string(self->diag_rt0_sub)).c_str() : "");
+        diag_snapshot_resource(self, l, self->diag_rt0, name, "render target before the first filtered step", false,
+                               self->diag_rt0_sub);
     }
     static std::mutex buffers_mutex;
     static std::unordered_map<std::uint64_t, std::string> written;  // content hash -> file
@@ -3203,7 +3279,7 @@ void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) 
             // snapshot at that step)
             // BOOTYTRAP_CAPTURE_ONLY lists, from their first match on: every step's tables and images, the exact inputs
             // an offline replay of that step needs
-            const bool exact = self->snap_only_hit;
+            const bool exact = exact_step;
             if (auto [it, fresh] = self->diag_seen_tables.try_emplace(t.va, step); !fresh && !exact) {
                 dg::log("L%u STEP %u table[%u] (s%u) 0x%x: as at step %u", self->id, step, p, bound->sgpr[p], t.va,
                         it->second);
@@ -3299,6 +3375,17 @@ void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) 
                 const std::uint32_t stride = (v[1] >> 16) & 0x3fff, records = v[2];
                 const bool raw = ((v[3] >> 28) & 3) == 3;
                 const std::uint64_t size = stride && !raw ? std::uint64_t(stride) * records : records;
+                static const bool follow_args = [] {
+                    const char* v = std::getenv("BOOTYTRAP_CAPTURE_FOLLOW_ARGS");
+                    return v && *v == '1';
+                }();
+                // sp352: garbage V#s (inline constants) and the 174 MiB shared pool buffer matched ~140 lists
+                if (follow_args && !self->snap_only_hit && base && records && size <= (16u << 20) &&
+                    !capture_only_parts().empty() && capture_watched(base, size)) {
+                    self->snap_only_hit = true;
+                    dg::log("L%u capture-only match at step %u: V# 0x%llx (0x%llx bytes) covers indirect arguments a "
+                            "filtered list reads", self->id, step, (unsigned long long)base, (unsigned long long)size);
+                }
                 if (!base || !records || size > (256u << 20)) {
                     dg::log("L%u STEP %u table[%u] (s%u) +0x%x words %08x %08x %08x %08x", self->id, step, p,
                             bound->sgpr[p], off, v[0], v[1], v[2], v[3]);
@@ -3398,6 +3485,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->diag_seen_images.clear();
         self->diag_seen_tables.clear();
         self->diag_step_images.clear();
+        self->diag_exact_steps = 0;
         self->diag_steps_done = 0;
         if (self->open) l->Close();
         auto* allocator = allocator_proxy_real_allocator(reinterpret_cast<void*>(a1));
@@ -3740,6 +3828,32 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
                     unwrap_object(a1), (unsigned long long)a2, (unsigned long long)va, (unsigned long long)width,
                     (unsigned long long)a4, (unsigned long long)count_va, n, w[0], w[1], w[2], w[3], w[4], w[5], w[6],
                     w[7]);
+        }
+        if (!capture_only_parts().empty() && arguments) {
+            const auto& parts = capture_only_parts();
+            const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
+            if (std::any_of(parts.begin(), parts.end(), [&](const std::string& p) { return name.find(p) != std::string::npos; })) {
+                const std::uint64_t width = arguments->GetDesc().Width;
+                capture_watch_add(arguments->GetGPUVirtualAddress() + a4, a4 < width ? std::min<std::uint64_t>(width - a4, 64u << 10) : 0);
+                if (count) capture_watch_add(count->GetGPUVirtualAddress() + a6, 4);
+            }
+        }
+        // The arguments and count as this ExecuteIndirect reads them (GPU-written: the CPU's view is stale)
+        if (self->diag && diag_snap_allowed(self) && arguments) {
+            const unsigned step = self->diag_steps_done ? self->diag_steps_done - 1 : 0;
+            char name[96];
+            std::snprintf(name, sizeof(name), "f%llu_L%u_s%03u_ei_args_%p", (unsigned long long)bootytrap::diag::frame(),
+                          self->id, step, static_cast<void*>(arguments));
+            if (diag_snapshot_buffer(self, l, arguments, a4, 64u << 10, name, "indirect arguments before the step"))
+                bootytrap::diag::log("L%u STEP %u indirect: signature %p max %llu arguments %p +0x%llx count %p +0x%llx "
+                                     "-> %s", self->id, step, unwrap_object(a1), (unsigned long long)a2,
+                                     static_cast<void*>(arguments), (unsigned long long)a4, static_cast<void*>(count),
+                                     (unsigned long long)a6, name);
+            if (count) {
+                std::snprintf(name, sizeof(name), "f%llu_L%u_s%03u_ei_count_%p", (unsigned long long)bootytrap::diag::frame(),
+                              self->id, step, static_cast<void*>(count));
+                diag_snapshot_buffer(self, l, count, a6, 4, name, "indirect count before the step");
+            }
         }
         l->ExecuteIndirect(reinterpret_cast<ID3D12CommandSignature*>(unwrap_object(a1)), UINT(a2), arguments, a4,
                            count, a6);
