@@ -362,6 +362,15 @@ static DWORD WINAPI freeze_watch(void*) {
             }
             continue;
         }
+        // An open F11 capture is progress too: its frames record every step's inputs and run for a long time (sp324)
+        if (bootytrap::diag::state().capture_end) {
+            static std::int64_t told_capture = 0;
+            if (told_capture != last) {
+                told_capture = last;
+                BT_INFO("freeze", "no present for %.1f s, but a capture is open: waiting\n", double(now - last) / 1e9);
+            }
+            continue;
+        }
         frozen_after = last;  // one package per freeze
         const std::string base = bootytrap::run_report::capture_dir();
         if (base.empty()) {

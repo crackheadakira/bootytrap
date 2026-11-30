@@ -98,8 +98,13 @@ inline bool begin_capture(std::uint64_t first) {
     std::filesystem::create_directories(s.dir, error);
     s.file = std::fopen((s.dir + "\\diag.log").c_str(), "w");
     if (!s.file) return false;
-    s.frames = {first, first + 1};
-    s.capture_end = first + 6;  // the dumps of a selected frame are read back three frames later
+    // BOOTYTRAP_CAPTURE_FRAMES=1: one frame (a capture with step inputs needs the memory, sp326)
+    static const bool one = [] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_FRAMES");
+        return v && *v == '1';
+    }();
+    s.frames = one ? std::vector<std::uint64_t>{first} : std::vector<std::uint64_t>{first, first + 1};
+    s.capture_end = first + (one ? 5 : 6);  // the dumps of a selected frame are read back three frames later
     s.on = true;
     return true;
 }

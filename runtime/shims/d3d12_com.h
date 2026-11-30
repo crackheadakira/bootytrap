@@ -495,6 +495,8 @@ void forget_table_extents(std::uintptr_t id);
 bool diag_read_placed_title(std::uint64_t va, void* out, std::size_t bytes, std::uint64_t* heap_va,
                             std::uint64_t* heap_bytes, const void** title);
 bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary);
+// The resource a T# names by its image address (Resource::image_address), with a reference; null when none
+ID3D12Resource* diag_image_resource(std::uint64_t image_address);
 // Set while device slot 57 creates a console pipeline: the graphics pipeline made on this thread takes its attachment
 // formats from the targets each draw binds (bootytrap::GraphicsPipeline::formats_from_targets).
 extern thread_local bool t_formats_from_targets;
