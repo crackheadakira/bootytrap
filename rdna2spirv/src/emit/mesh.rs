@@ -502,5 +502,70 @@ impl Lower<'_> {
         }
         self.m.emit(Op::Label, &[end]);
         self.end_if(merge);
+        if std::env::var("RDNA2SPIRV_MESH_CAPTURE").is_ok() {
+            self.mesh_capture(c, nv, np, lidx);
+        }
+    }
+
+    fn mesh_capture(&mut self, counts: Id, nv: Id, np: Id, lidx: Id) {
+        let s = self.staging();
+        let pc_uint = self.m.pointer(StorageClass::PushConstant, self.t.uint);
+        let zero = self.u(0);
+        let mut w = [0; 2];
+        for (k, slot) in w.iter_mut().enumerate() {
+            let idx = self.u(30 + k as u32);
+            let p = self.m.value(Op::AccessChain, pc_uint, &[self.push, zero, idx]);
+            *slot = self.m.value(Op::Load, self.t.uint, &[p]);
+        }
+        let wide = self.t.ulong;
+        let lo = self.m.value(Op::UConvert, wide, &[w[0]]);
+        let hi = self.m.value(Op::UConvert, wide, &[w[1]]);
+        let k32 = self.ul(32);
+        let hi = self.op(Op::ShiftLeftLogical, wide, &[hi, k32]);
+        let addr = self.op(Op::BitwiseOr, wide, &[hi, lo]);
+        let z64 = self.ul(0);
+        let has_addr = self.bop(Op::INotEqual, &[addr, z64]);
+        let wg = self.mesh().wg_id;
+        let v3 = self.t.v3uint;
+        let g = self.m.value(Op::Load, v3, &[wg]);
+        let gx = self.m.value(Op::CompositeExtract, self.t.uint, &[g, 0]);
+        let gy = self.m.value(Op::CompositeExtract, self.t.uint, &[g, 1]);
+        let gz = self.m.value(Op::CompositeExtract, self.t.uint, &[g, 2]);
+        let gxy = self.uop(Op::BitwiseOr, &[gx, gy]);
+        let gall = self.uop(Op::BitwiseOr, &[gxy, gz]);
+        let first = self.bop(Op::IEqual, &[gall, zero]);
+        let go = self.bop(Op::LogicalAnd, &[has_addr, first]);
+        let merge = self.begin_if(go);
+        let l64 = self.m.value(Op::UConvert, wide, &[lidx]);
+        let k64 = self.ul(64);
+        let off = self.op(Op::IMul, wide, &[l64, k64]);
+        let base = self.op(Op::IAdd, wide, &[addr, off]);
+        let rt = self.m.runtime_array(self.t.uint, 4);
+        let ptr = self.m.pointer(StorageClass::PhysicalStorageBuffer, rt);
+        let arr = self.op(Op::ConvertUToPtr, ptr, &[base]);
+        let v4 = self.m.vector(self.t.float, 4);
+        let hv = self.m.value(Op::Load, self.t.bool, &[s.has_vtx]);
+        let hp = self.m.value(Op::Load, self.t.bool, &[s.has_prim]);
+        let (one, nil) = (self.u(1), self.u(0));
+        let hvu = self.op(Op::Select, self.t.uint, &[hv, one, nil]);
+        let hpu = self.op(Op::Select, self.t.uint, &[hp, one, nil]);
+        let pos = self.m.value(Op::Load, v4, &[s.pos]);
+        let mut words = vec![lidx, counts, hvu, hpu];
+        for c in 0..4 {
+            let f = self.m.value(Op::CompositeExtract, self.t.float, &[pos, c]);
+            words.push(self.m.value(Op::Bitcast, self.t.uint, &[f]));
+        }
+        let prim = self.m.value(Op::Load, self.t.uint, &[s.prim]);
+        words.push(prim);
+        words.push(nv);
+        words.push(np);
+        words.push(self.u(0xC0FFEE));
+        let pw = self.m.pointer(StorageClass::PhysicalStorageBuffer, self.t.uint);
+        for (k, &x) in words.iter().enumerate() {
+            let ki = self.u(k as u32);
+            let p = self.m.value(Op::AccessChain, pw, &[arr, ki]);
+            self.m.emit(Op::Store, &[p, x, 2, 4]);
+        }
+        self.end_if(merge);
     }
 }

@@ -5003,7 +5003,8 @@ HRESULT create_pipeline(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STAT
 std::string pipeline_origin(void* pipeline) {
     std::lock_guard lock(g_saved_pipelines_mutex);
     const auto it = g_saved_pipelines.find(pipeline);
-    if (it == g_saved_pipelines.end()) return "not slot 57/55: " + d3d12::pipeline_stage_names(pipeline);
+    if (it == g_saved_pipelines.end())
+        return "not slot 57/55: " + d3d12::pipeline_stage_names(pipeline) + " | " + d3d12::pipeline_depth_summary(pipeline);
     // DEBUG: the rest of the state, for the mask quad that draws a hollow frame (sp26-sp28)
     const auto& d = it->second->desc;
     const auto& r = d.RasterizerState;
@@ -5016,7 +5017,8 @@ std::string pipeline_origin(void* pipeline) {
                   d.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL, int(d.DepthStencilState.DepthFunc),
                   d.DepthStencilState.StencilEnable);
     std::string out = it->second->origin;
-    if (out.rfind("slot 86", 0) == 0) out += " " + d3d12::pipeline_stage_names(pipeline);
+    if (out.rfind("slot 86", 0) == 0)
+        out += " " + d3d12::pipeline_stage_names(pipeline) + " | " + d3d12::pipeline_depth_summary(pipeline);
     out += text;
     for (const auto& e : it->second->elements) {
         std::snprintf(text, sizeof(text), " %s%u fmt %d slot %u @%u", e.SemanticName, e.SemanticIndex, int(e.Format),
