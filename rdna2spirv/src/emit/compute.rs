@@ -1344,7 +1344,7 @@ impl Lower<'_> {
         Some(self.uop(Op::ShiftRightLogical, &[lin, sh]))
     }
 
-    // TG_SIZE: waves of the group in [5:0], this wave's index in [11:6]
+    // TG_SIZE: waves of the group in [5:0], this wave's index in [11:6] and [24:20]
     fn tg_size(&mut self, local: Id) -> Id {
         let [sx, sy, sz] = self.cs.expect("a compute program").size;
         let width = if self.wave64 { 64 } else { 32 };
@@ -1361,7 +1361,12 @@ impl Lower<'_> {
         let six = self.u(6);
         let index = self.uop(Op::ShiftLeftLogical, &[wave, six]);
         let waves = self.u((sx * sy * sz).div_ceil(width));
-        self.uop(Op::BitwiseOr, &[index, waves])
+        let tg = self.uop(Op::BitwiseOr, &[index, waves]);
+        // The wave32 FSPX 9dc4fd9f reads its wave index from [24:20] (s_bfe_u32 0x50014); with [24:20] zero both
+        // halves wrote the same LDS slots and read the other half's unwritten ones (sp344 replay, nondeterministic)
+        let twenty = self.u(20);
+        let hi = self.uop(Op::ShiftLeftLogical, &[wave, twenty]);
+        self.uop(Op::BitwiseOr, &[tg, hi])
     }
 
     // An emulated program's block entry and exit (block_body's): every lane came through one predecessor, as the
