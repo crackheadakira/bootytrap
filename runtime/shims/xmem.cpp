@@ -40,6 +40,7 @@
 #include "xmem_gpu.h"
 #include "../src/log.h"
 #include "../src/prof.h"
+#include "../src/switches.h"
 
 namespace {
 
@@ -70,10 +71,7 @@ void note_attributes(const char* api, uint64_t attributes, size_t size, const vo
 // line with the block, the attributes and the caller (the FSPX hang's item array lay in memory that later held program
 // code: which allocation owned it, and when it was freed)
 size_t xmem_log_min() {
-    static const size_t min = [] {
-        const char* v = std::getenv("BOOTYTRAP_XMEM_LOG");
-        return v && *v ? size_t(std::strtoull(v, nullptr, 0)) : size_t(0);
-    }();
+    static const size_t min = size_t(bootytrap::sw::get(bootytrap::sw::XMEM_LOG));
     return min;
 }
 std::mutex xmem_log_mutex;
@@ -280,7 +278,7 @@ FARPROC kernelbase_proc(const char* name) {
 
 VirtualAlloc2Fn virtual_alloc2() {
     static const VirtualAlloc2Fn fn = []() -> VirtualAlloc2Fn {
-        if (GetEnvironmentVariableW(L"BOOTYTRAP_XMEM_NO_VIRTUALALLOC2", nullptr, 0) != 0) return nullptr;
+        if (bootytrap::sw::get(bootytrap::sw::XMEM_NO_VIRTUALALLOC2)) return nullptr;
         return reinterpret_cast<VirtualAlloc2Fn>(reinterpret_cast<void*>(kernelbase_proc("VirtualAlloc2")));
     }();
     return fn;
@@ -464,10 +462,7 @@ std::shared_mutex g_watch_mutex;
 std::map<uintptr_t, SIZE_T> g_watched;  // base -> size
 
 bool add_watches() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_NO_WRITE_WATCH");
-        return !(v && v[0] == '1');
-    }();
+    static const bool on = !bootytrap::sw::get(bootytrap::sw::NO_WRITE_WATCH);
     return on;
 }
 
@@ -570,11 +565,7 @@ std::vector<BudgetRegion> g_budget_regions;
 std::map<ULONG64, ULONG64> g_budget_physical;  // attribute word -> pages
 
 bool budget_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_XMEM_BUDGET");
-        return v && *v == '1';
-    }();
-    return on;
+    return bootytrap::sw::get(bootytrap::sw::XMEM_BUDGET);
 }
 
 void budget_report() {
@@ -744,11 +735,7 @@ BOOL WINAPI XMemTransferMemory(uint32_t type, SIZE_T size) {
 // all title memory in sections and private pages, as before.
 rt::xmem::TitleSlabs g_slabs{};
 bool slabs_on() {
-    static const bool off = [] {
-        const char* v = std::getenv("BOOTYTRAP_TITLE_SLABS");
-        return v && *v == '0';
-    }();
-    return !off && g_slabs.allocate;
+    return bootytrap::sw::get(bootytrap::sw::TITLE_SLABS) && g_slabs.allocate;
 }
 
 namespace physical {
@@ -1468,10 +1455,7 @@ void* slab_virtual_alloc(SIZE_T size, DWORD allocation_type, DWORD protect) {
     SIZE_T bytes = 0;
     if (!round_up_size(size, std::max<SIZE_T>(guest_page, kPage), bytes)) return nullptr;
     // BOOTYTRAP_SLAB_HEAPS=gtt: all of them in GTT (while the copy paths still hold VRAM)
-    static const bool all_gtt = [] {
-        const char* v = std::getenv("BOOTYTRAP_SLAB_HEAPS");
-        return v && std::strcmp(v, "gtt") == 0;
-    }();
+    static const bool all_gtt = bootytrap::sw::get(bootytrap::sw::SLAB_HEAPS) == "gtt";
     const auto placement =
         (all_gtt || (protect & kGpuCoherent)) ? rt::xmem::SlabPlacement::gtt : rt::xmem::SlabPlacement::vram;
     rt::xmem::SlabRun run;

@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "log.h"
+#include "switches.h"
 
 namespace bootytrap::gpu_markers {
 
@@ -57,10 +59,7 @@ struct BoundaryTimes {
 };
 inline thread_local BoundaryTimes* boundary_times = nullptr;
 
-inline bool requested() {
-    const char* v = std::getenv("BOOTYTRAP_GPU_MARKERS");
-    return v && *v && *v != '0';
-}
+inline bool requested() { return sw::get(sw::GPU_MARKERS); }
 
 inline PFN_vkCmdWriteBufferMarkerAMD write = nullptr;
 inline VkBuffer buffer = VK_NULL_HANDLE;
@@ -80,13 +79,7 @@ inline PFN_vkCmdPipelineBarrier pipeline_barrier = nullptr;
 
 // DEBUG (BOOTYTRAP_DRAW_ARGS=1): the first words of each indirect draw's arguments (and its count), copied on the GPU
 // right after the draw into a ring, tallied per pipeline when the entry is reused: which draws drew nothing
-inline bool draw_args_requested() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_DRAW_ARGS");
-        return v && *v && *v != '0';
-    }();
-    return on;
-}
+inline bool draw_args_requested() { return sw::get(sw::DRAW_ARGS); }
 constexpr std::uint32_t kDrawArgSlots = 16384;
 constexpr std::uint32_t kDrawArgUnwritten = 0xb007b007u;
 struct DrawArgTag {
@@ -106,13 +99,7 @@ inline std::unordered_map<std::uintptr_t, DrawArgTally> draw_args_tally;
 
 // DEBUG (BOOTYTRAP_DRAW_STATS=1): a pipeline-statistics query around each draw (primitives at the clipper, after it,
 // fragment invocations), tallied per pipeline when the entry is reused: where a draw's geometry disappears
-inline bool draw_stats_requested() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_DRAW_STATS");
-        return v && *v && *v != '0';
-    }();
-    return on;
-}
+inline bool draw_stats_requested() { return sw::get(sw::DRAW_STATS); }
 constexpr std::uint32_t kDrawStatSlots = 16384;
 struct DrawStatTally {
     std::uint64_t draws = 0, no_clipper = 0, no_primitives = 0, no_fragments = 0;
@@ -408,10 +395,9 @@ inline void report_fault_at(const std::string& dir, std::int64_t at_us, unsigned
 }
 
 inline void start_fault_watch() {
-    const char* dir_env = std::getenv("BOOTYTRAP_CAPTURE_DIR");
-    if (!dir_env || !*dir_env) return;
+    if (!sw::is_set(sw::CAPTURE_DIR)) return;
     progress.assign(kProgress, Progress{});
-    const std::string dir = dir_env;
+    const std::string dir = sw::get(sw::CAPTURE_DIR);
     std::thread([] {
         std::vector<std::uint32_t> last(kSlots, ~0u);
         for (;;) {
@@ -451,13 +437,11 @@ inline void start_fault_watch() {
 }
 
 inline void start_stall_watch() {
-    const char* dir = std::getenv("BOOTYTRAP_CAPTURE_DIR");
-    if (!dir || !*dir) return;
+    if (!sw::is_set(sw::CAPTURE_DIR)) return;
     // BOOTYTRAP_STALL_MS: how long the oldest unfinished list may stand still (default 2000). Below the kernel's
     // compute lockup timeout, or the reset ends the process first (h16: the ring was reset about 1 s in)
-    const char* ms_env = std::getenv("BOOTYTRAP_STALL_MS");
-    const long stall_ms = ms_env && *ms_env ? std::max(50L, std::strtol(ms_env, nullptr, 0)) : 2000L;
-    std::thread([dir = std::string(dir) + "\\stall", stall_ms] {
+    const long stall_ms = long(std::max<std::uint64_t>(50, std::min<std::uint64_t>(sw::get(sw::STALL_MS), LONG_MAX)));
+    std::thread([dir = sw::get(sw::CAPTURE_DIR) + "\\stall", stall_ms] {
         std::uint64_t serial = 0;
         std::uint32_t done = 0;
         bool reported = false;  // for this (serial, done); a stall that moves on again was only a long command
@@ -663,13 +647,7 @@ inline std::uint32_t capture_args(VkCommandBuffer cb, VkBuffer source, VkDeviceS
 }
 
 // DEBUG (BOOTYTRAP_ARGS_COPY=1): an indirect dispatch reads its group counts from the capture copy, not title memory
-inline bool args_copy_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_ARGS_COPY");
-        return v && v[0] == '1';
-    }();
-    return on;
-}
+inline bool args_copy_on() { return sw::get(sw::ARGS_COPY); }
 
 // The capture copy at `at`, ready for an indirect dispatch to read
 inline void args_ready(VkCommandBuffer cb) {
@@ -926,8 +904,8 @@ inline void report() {
             (unsigned long long)(next_serial.load() - 1));
     // Every command of each unfinished list, for the order of the passes before the hang:
     // <capture dir>\gpu-hang\list_<serial>.txt, one line per command (dispatches: user SGPRs, then the group counts)
-    if (const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR"); c && *c) {
-        const std::string dir = std::string(c) + "\\gpu-hang";
+    if (sw::is_set(sw::CAPTURE_DIR)) {
+        const std::string dir = sw::get(sw::CAPTURE_DIR) + "\\gpu-hang";
         for (std::size_t k = 0; k < open.size() && k < 8; ++k) write_list_file(dir, records[open[k].slot], open[k].done);
     }
     if (!open.empty()) {  // how often the commands it stopped at ran to the end before, in the lists still recorded

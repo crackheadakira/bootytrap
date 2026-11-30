@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "log.h"
+#include "switches.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -93,16 +94,13 @@ inline long long label_trace_ms() {
 // enough for the game to crash in its own threading in the menus)
 inline bool label_trace_on() {
     static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_LABEL_TRACE");
-        return v && (v[0] == '1' || std::string_view(v) == "held");
+        const std::string& v = sw::get(sw::LABEL_TRACE);
+        return v.starts_with('1') || v == "held";
     }();
     return on;
 }
 inline bool label_trace_lists() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_LABEL_TRACE");
-        return v && v[0] == '1';
-    }();
+    static const bool on = sw::get(sw::LABEL_TRACE).starts_with('1');
     return on;
 }
 

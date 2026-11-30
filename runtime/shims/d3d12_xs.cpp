@@ -23,6 +23,7 @@
 #include "d3d12_xs_rootsig.h"
 #include "shims.h"
 #include "../src/log.h"
+#include "../src/switches.h"
 
 namespace {
 
@@ -157,9 +158,7 @@ HRESULT WINAPI D3D12XboxCreateDevice(IUnknown* adapter, const void* params, cons
 #ifdef BOOTYTRAP_VULKAN_DEVICE
     // Opt-in until the Vulkan device covers the first frame: BOOTYTRAP_D3D12=vulkan puts the Vulkan-backed device
     // behind the same proxy instead of the host's D3D12 device.
-    char backend[16] = {};
-    size_t backend_length = 0;
-    if (getenv_s(&backend_length, backend, "BOOTYTRAP_D3D12") == 0 && std::strcmp(backend, "vulkan") == 0) {
+    if (bootytrap::sw::get(bootytrap::sw::D3D12) == "vulkan") {
         ID3D12Device* vulkan = nullptr;
         HRESULT vhr = rt::d3d12::create_vulkan_device_standalone(
             __uuidof(ID3D12Device), reinterpret_cast<void**>(&vulkan), rt::d3d12::QueueTestSettings::apply);

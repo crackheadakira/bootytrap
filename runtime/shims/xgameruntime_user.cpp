@@ -32,6 +32,7 @@
 #include <XAsyncProvider.h>
 #include <XTaskQueue.h>
 #include "../src/log.h"
+#include "../src/switches.h"
 
 namespace {
 
@@ -67,20 +68,18 @@ const char* gamertag() {
     static char tag[16] = "Player";
     static std::once_flag once;
     std::call_once(once, [] {
-        size_t length = 0;   // with the terminator; 0 when unset
-        if (getenv_s(&length, nullptr, 0, "BOOTYTRAP_GAMERTAG") != 0 || length <= 1) return;
-        if (length - 1 > 15) {
+        if (!bootytrap::sw::is_set(bootytrap::sw::GAMERTAG)) return;
+        const std::string& value = bootytrap::sw::get(bootytrap::sw::GAMERTAG);
+        if (value.size() > 15) {
             BT_INFO("xgameruntime", "BOOTYTRAP_GAMERTAG is longer than 15 characters; using \"Player\"\n");
             return;
         }
-        char value[16] = {};
-        if (getenv_s(&length, value, "BOOTYTRAP_GAMERTAG") != 0) return;
-        for (size_t i = 0; i + 1 < length; ++i)
-            if (static_cast<unsigned char>(value[i]) < 0x20 || static_cast<unsigned char>(value[i]) > 0x7e) {
+        for (const char c : value)
+            if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) > 0x7e) {
                 BT_INFO("xgameruntime", "BOOTYTRAP_GAMERTAG is not printable ASCII; using \"Player\"\n");
                 return;
             }
-        std::memcpy(tag, value, length);
+        std::memcpy(tag, value.c_str(), value.size() + 1);
     });
     return tag;
 }

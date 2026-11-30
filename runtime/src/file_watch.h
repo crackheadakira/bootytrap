@@ -17,6 +17,7 @@
 
 #include "code_hooks.h"
 #include "log.h"
+#include "switches.h"
 
 namespace bootytrap::file_watch {
 
@@ -133,8 +134,8 @@ inline void dump_file(const char* path) {
     std::string name = path;
     for (char& c : name)
         if (c == ':' || c == '/' || c == '\\') c = '_';
-    const char* dir = std::getenv("BOOTYTRAP_FILE_DUMP_DIR");
-    const std::string out = dir && *dir ? std::string(dir) + "\\" + name : name;
+    const std::string& dir = sw::get(sw::FILE_DUMP_DIR);
+    const std::string out = !dir.empty() ? dir + "\\" + name : name;
     FILE* f = std::fopen(out.c_str(), "wb");
     if (!f) {
         BT_WARN("file-dump", "'%s': cannot create %s\n", path, out.c_str());
@@ -189,9 +190,7 @@ inline bool patch_slot(uint8_t* base, uint32_t slot_rva, const void* expect, con
 }
 
 inline void load_replacements() {
-    const char* spec = std::getenv("BOOTYTRAP_FILE_REPLACE");
-    if (!spec) return;
-    std::string all = spec;
+    const std::string& all = sw::get(sw::FILE_REPLACE);
     for (std::size_t start = 0; start < all.size();) {
         std::size_t end = all.find(';', start);
         if (end == std::string::npos) end = all.size();
@@ -221,8 +220,7 @@ inline void load_replacements() {
 }
 
 inline void install_stream(uint8_t* base) {
-    g_dump_filter = std::getenv("BOOTYTRAP_FILE_DUMP");
-    if (g_dump_filter && !*g_dump_filter) g_dump_filter = nullptr;
+    g_dump_filter = sw::is_set(sw::FILE_DUMP) ? sw::get(sw::FILE_DUMP).c_str() : nullptr;
     load_replacements();
     if (!g_dump_filter && replacements().empty()) return;
     uint8_t* open = base + kStreamOpenRva;
@@ -247,11 +245,8 @@ inline void install_stream(uint8_t* base) {
 }
 
 inline void install_watch(uint8_t* base) {
-    g_filter = std::getenv("BOOTYTRAP_FILE_WATCH");
-    if (!g_filter || !*g_filter) {
-        g_filter = nullptr;
-        return;
-    }
+    g_filter = sw::is_set(sw::FILE_WATCH) ? sw::get(sw::FILE_WATCH).c_str() : nullptr;
+    if (!g_filter) return;
     uint8_t* find = base + kFindEntryByPathRva;
     uint8_t* open = base + kOpenEntryByPathRva;
     if (std::memcmp(find, kFindPrologue, sizeof(kFindPrologue)) ||

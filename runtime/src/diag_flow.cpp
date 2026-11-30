@@ -8,6 +8,7 @@
 // functions or the runtime methods seen so far takes that many.
 
 #include "diag_log.h"
+#include "switches.h"
 
 #include <windows.h>
 
@@ -245,8 +246,7 @@ long bvh_rehydrate(void* self, void* list, std::uint32_t n, const BvhBuildDesc* 
 }  // namespace
 
 void install_bvh_overlap_hooks(std::uint8_t* base) {
-    const char* v = std::getenv("BOOTYTRAP_BVH_OVERLAP");
-    if (!v || !*v || *v == '0' || !base) return;
+    if (!sw::get(sw::BVH_OVERLAP) || !base) return;
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];

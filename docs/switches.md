@@ -1,0 +1,226 @@
+# Runtime switches
+
+Generated from `runtime/src/switches.def` by `python -I tools/switches.py docs`; edit the definitions, not this page.
+
+Flags are on when set to anything but empty, `0`, `false` or `off`; an empty value counts as unset. Numbers are decimal unless the type is `hex`.
+
+## capture
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_CAPTURE_AT` | f64 | unset | Seconds after the first present to take one capture, as if F11 were pressed |
+| `BOOTYTRAP_CAPTURE_BUFFERS_MB` | u64 | `256` | MiB cap on the buffer bytes a capture's step inputs write to files |
+| `BOOTYTRAP_CAPTURE_DIR` | str | unset | Root folder for captures, run packages, errors.log, views.log and hang/stall dumps |
+| `BOOTYTRAP_CAPTURE_DISPATCH` | str | unset | <pipeline prefix>[@N]: Nth such dispatch not run, its inputs saved, then the run ends |
+| `BOOTYTRAP_CAPTURE_DRAW_MB` | u64 | `768` | MiB of readback memory one capture's per-draw target snapshots may take (0 off) |
+| `BOOTYTRAP_CAPTURE_DRAW_RT` | str | `0` | Render-target indices (0-7, comma list) snapshotted after each captured draw |
+| `BOOTYTRAP_CAPTURE_EXACT_STEPS` | u64 | `8` | Steps after a capture-only match that get exact inputs |
+| `BOOTYTRAP_CAPTURE_EXIT` | flag | `0` | End the process once the first capture is complete |
+| `BOOTYTRAP_CAPTURE_FOLLOW_ARGS` | flag | `0` | Capture-only filter also matches V#s covering watched indirect arguments |
+| `BOOTYTRAP_CAPTURE_FRAMES` | flag | `0` | Capture one frame instead of two (frees memory for step inputs) |
+| `BOOTYTRAP_CAPTURE_HOLD_S` | f64 | `0` | Seconds the present thread holds after a capture's last frame before writing the rest |
+| `BOOTYTRAP_CAPTURE_INPUTS` | flag | `1` | Log and snapshot what each captured draw/dispatch reads (descriptors, images, buffers) |
+| `BOOTYTRAP_CAPTURE_INPUTS_MB` | u64 | `4096` | MiB of readback memory a capture's step-input snapshots may take |
+| `BOOTYTRAP_CAPTURE_LIGHT` | flag | `0` | Dispatch capture/probe writes its log lines only, no page files |
+| `BOOTYTRAP_CAPTURE_MB` | u64 | `1024` | MiB of readback memory one capture's texture dumps (and separately target snapshots) take |
+| `BOOTYTRAP_CAPTURE_ONLY` | str | unset | Pipeline-name parts (comma list): image snapshots only in lists where one runs |
+| `BOOTYTRAP_CAPTURE_POOL_MB` | u64 | `1024` | MiB size of the capture pool's readback buffer |
+| `BOOTYTRAP_CAPTURE_POOL_WAIT_S` | f64 | `10` | Seconds a snapshot waits for room in the capture pool before it is skipped |
+| `BOOTYTRAP_CAPTURE_RECT` | str | unset | x,y,w,h crop of per-draw target snapshots (default the whole target) |
+| `BOOTYTRAP_CAPTURE_SERVE` | flag | `0` | After a dispatch capture, stay and serve pages a replay asks for in need.txt |
+| `BOOTYTRAP_CAPTURE_STEPS` | str | unset | Pipeline-name parts (comma list): snapshot every step from such a pipeline on |
+| `BOOTYTRAP_CAPTURE_STEPS_PER_LIST` | u64 | `24` | Most step snapshots per list with CAPTURE_STEPS |
+| `BOOTYTRAP_CAPTURE_TEXTURES` | u64 | `0` | A capture also dumps the N largest live title textures (1: 256; 0 off) |
+| `BOOTYTRAP_SNAPSHOT_FIRST` | str | unset | Pipeline-name parts (comma list): target snapshots in the first lists using one |
+| `BOOTYTRAP_SNAPSHOT_LISTS` | u64 | `3` | How many lists SNAPSHOT_FIRST snapshots |
+
+## diag
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_BCPACK_DUMP` | u64 | `0` | Dump the first N BCPack requests per BC format (packed + decoded) under CAPTURE_DIR/bcpack |
+| `BOOTYTRAP_COPY_HEAPS` | flag | `0` | Sort title memory copied per submit by game heap and log totals every 5 s |
+| `BOOTYTRAP_DIAG_DIR` | str | unset | Folder for the diagnostic run's diag.log; turns the diag log and probes on |
+| `BOOTYTRAP_DIAG_FRAMES` | str | `300,600,900` | Frame numbers (comma list) logged call by call with targets dumped, under DIAG_DIR |
+| `BOOTYTRAP_DIAG_IMAGES` | flag | `0` | Debug builds: log the image store every 15 s |
+| `BOOTYTRAP_FILE_DUMP` | str | unset | Path substring: write every file the game opens whose path contains it |
+| `BOOTYTRAP_FILE_DUMP_DIR` | str | unset | Folder for FILE_DUMP output (default the working directory) |
+| `BOOTYTRAP_FILE_WATCH` | str | unset | Path substring: log every RPF9 path lookup containing it, with archive and offset |
+| `BOOTYTRAP_FREEZE_EXIT` | flag | `1` | End the run after writing a freeze package (0 keeps it running) |
+| `BOOTYTRAP_FREEZE_MS` | u64 | `30000` | Milliseconds without a present before a freeze package is written (0 off) |
+| `BOOTYTRAP_GPU_MARKERS` | flag | `0` | Breadcrumb markers in every replayed list; on device loss, report unfinished lists |
+| `BOOTYTRAP_GPU_TIME` | str | unset | GPU timestamps: 1 = per command buffer, draws = also at every command boundary |
+| `BOOTYTRAP_GPU_TIME_LOG_MS` | f64 | `50` | With GPU_TIME, log command buffers that ran at least this many ms on the GPU |
+| `BOOTYTRAP_HEAP_DIFF` | flag | `0` | Debug builds: every 300th submit, log placed-heap slots differing from the arena |
+| `BOOTYTRAP_HITCH_MS` | u64 | `0` | Print thread stacks when no frame was presented for this many ms (0 off) |
+| `BOOTYTRAP_LABEL_TRACE` | str | unset | Label trace: 1 = every list's label writes and held batches, held = held batches only |
+| `BOOTYTRAP_LIST_TRACE` | str | unset | <first>,<count>: log every list call whose global sequence number is in that window |
+| `BOOTYTRAP_LOG` | str | `debug` | Runtime log floor: error, warn, info or debug |
+| `BOOTYTRAP_LOG_TITLE_TARGETS` | flag | `0` | Log each GPU-written texture placed at title memory and whether it is shared |
+| `BOOTYTRAP_PE_SAMPLE_HZ` | u64 | `0` | PE stack sampler rate in samples per second (0 off) |
+| `BOOTYTRAP_RESIDENCY_REPORT` | flag | `0` | Log the layer's residency report every 10 s |
+| `BOOTYTRAP_SKIP_INT3` | flag | `0` | With --trace: log each guest int3 once per address and step over it |
+| `BOOTYTRAP_STACKS` | str | unset | Seconds after launch (comma list) to print every thread's unwound stack |
+| `BOOTYTRAP_STALL_MS` | u64 | `2000` | Milliseconds the oldest unfinished GPU list may stand still before a stall dump (min 50) |
+| `BOOTYTRAP_STOP_AT` | str | unset | End the run at a package: bvh (before the first bvh/ list) or a package name (label-hold) |
+| `BOOTYTRAP_TEXDUMP` | str | `0` | Debug builds: 1 = first 512x512 GPU-view textures detiled, 2 = first 64 fills of any |
+| `BOOTYTRAP_TEXTURE_BACKING` | str | unset | File to trace title-placed buffers whose pages could not be imported |
+| `BOOTYTRAP_XMEM_BUDGET` | flag | `0` | Every 10 s, log committed GPU-visible title memory by protection and attributes |
+| `BOOTYTRAP_XMEM_LOG` | u64 | `0` | Log every XMemAlloc of at least this many bytes and its free (0 off) |
+
+## probe
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_ACCOUNT_DOUBLE` | flag | `0` | Texture accounting takes twice the PC size plus 64 KiB (heap overrun test) |
+| `BOOTYTRAP_ARGS_COPY` | flag | `0` | Indirect dispatches read group counts from the capture copy, not title memory |
+| `BOOTYTRAP_BVH_OVERLAP` | flag | `0` | Hook BVH rehydrate/build calls and log overlapping source/dest ranges |
+| `BOOTYTRAP_BVH_SNAPSHOT` | flag | `0` | Copy LeafRehydration inputs before each dispatch to find who wrote its source |
+| `BOOTYTRAP_BVH_WATCH` | flag | `0` | Watch XboxBvhBuilder's in-place passes as their lists are recorded |
+| `BOOTYTRAP_DRAW_ARGS` | flag | `0` | Copy each indirect draw's arguments into a ring, tallied per pipeline |
+| `BOOTYTRAP_DRAW_PROBE` | str | unset | Pipeline-name parts (comma list): log user SGPRs and the ranges they point at |
+| `BOOTYTRAP_DRAW_PROBE_BYTES` | u64 | `256` | Bytes each DRAW_PROBE range covers (multiple of 16, 256..65536) |
+| `BOOTYTRAP_DRAW_PROBE_DUMP` | str | unset | Dump probed draws' ranges and textures under CAPTURE_DIR/drawprobe: 1 = first, all |
+| `BOOTYTRAP_DRAW_STATS` | flag | `0` | Pipeline-statistics query around each draw, tallied per pipeline |
+| `BOOTYTRAP_FIND_VA` | hex | unset | Hex address: log draws/dispatches/targets whose bindings cover it |
+| `BOOTYTRAP_MESH_CAPTURE` | flag | `0` | Give probed mesh draws a capture buffer address in user-data slots 30-31 |
+| `BOOTYTRAP_PIPE_CULL_NONE` | str | unset | Shader-name parts (comma list): matching pipelines cull no faces |
+| `BOOTYTRAP_PIPE_DEPTH_ALWAYS` | str | unset | Shader-name parts (comma list): matching pipelines pass every depth/stencil test |
+| `BOOTYTRAP_PROBE_ALL` | flag | `0` | PROBE_DISPATCH logs every matching dispatch, not only the first 32 |
+| `BOOTYTRAP_PROBE_DISPATCH` | str | unset | Pipeline-name prefix: log the inputs of the first 32 such dispatches |
+| `BOOTYTRAP_PROBE_FSPX_ALONE` | str | unset | <fspx prefix>[@x,y,z]: dispatch that pipeline alone (default 79,1,1), then exit |
+| `BOOTYTRAP_PROBE_SPIN` | str | unset | SPIR-V file of a spinning compute shader dispatched to test wave dumps, then exit |
+| `BOOTYTRAP_RECOPY_CHECK` | flag | `0` | Hash every window page copy to tell GPU writes a recopy overwrites (slow) |
+| `BOOTYTRAP_SHARED_TARGET_ZERO` | flag | `0` | Zero shared render targets' memory at creation (may wipe aliased data) |
+| `BOOTYTRAP_SKIP_DISPATCH` | str | unset | Pipeline-name prefix: such dispatches are not recorded |
+| `BOOTYTRAP_SLAB_SELFTEST` | flag | `0` | Alias one slab page per placement at two addresses and check reads match writes |
+| `BOOTYTRAP_TABLE_SNAPSHOT` | str | unset | Shader prefixes (comma list): copy bound tables before each matching dispatch |
+| `BOOTYTRAP_WATCH_DESCRIPTOR` | u64 | `0` | Console VA of a descriptor slot (base 0, 0x ok): log every layer write to it |
+| `BOOTYTRAP_WATCH_GEN` | flag | `0` | Log each call of the title's procedural texture generator |
+| `BOOTYTRAP_WATCH_IMAGES` | flag | `0` | Log Releases of the title's CPU image objects that are no longer alive |
+| `BOOTYTRAP_WATCH_LOADER` | flag | `0` | Hook the title's texture loader call and log its texture objects |
+| `BOOTYTRAP_WRITE_WATCH` | str | unset | <hex base>[:<hex size>]: pages made read-only, writes of two 1.0f logged (size 0x10000) |
+| `BOOTYTRAP_WRITE_WATCH_NAN` | str | unset | <hex base>[:<hex size>]: with WRITE_WATCH, log writes leaving a NaN there (size 0x10) |
+| `BOOTYTRAP_WRITE_WATCH_PATHS` | u64 | `3` | Write watch mask: 1 = arena copies, 2 = window mirror pages, 3 = both |
+
+## memory
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_ARENA_LAZY` | flag | `1` | Back the GPU address arena in 64 MiB chunks as it is used (0: all up front) |
+| `BOOTYTRAP_ARENA_LOG` | flag | `0` | Log one line per arena VA handed out |
+| `BOOTYTRAP_ARENA_MB` | u64 | `256` | GPU address arena size in MiB (16..4095, capped by device limits) |
+| `BOOTYTRAP_BVH_COHERENT` | flag | `1` | bvh/ root UAV pages over slot 31 bound to title memory, not copied (0 keeps copies) |
+| `BOOTYTRAP_HEAP_DIRECT` | flag | `1` | Bind placed heaps' arena pages to their title slab pages, nothing copied (0 off) |
+| `BOOTYTRAP_HOST_IMPORT` | flag | `0` | Import title pages as host-pointer buffers instead of mirroring them |
+| `BOOTYTRAP_NO_WRITE_WATCH` | flag | `0` | Do not add write watches to title allocations (copy paths copy whole ranges) |
+| `BOOTYTRAP_PAGE_HAZARD` | flag | `1` | Slot-31 page maps without NO_HAZARD wait for prior GPU work before binding |
+| `BOOTYTRAP_SHARED_TARGETS` | flag | `1` | GPU-written textures on slab pages share them (0: own memory) |
+| `BOOTYTRAP_SLAB_HEAPS` | str | unset | gtt: put every title memory slab in GTT (default: coherent in GTT, rest in VRAM) |
+| `BOOTYTRAP_SPARSE_TEXTURES` | flag | `1` | Make qualifying title textures sparse images bound page by page |
+| `BOOTYTRAP_TITLE_COPIES` | flag | `0` | Ignore title memory slabs for copies: keep every copy path as before the slabs |
+| `BOOTYTRAP_TITLE_SLABS` | flag | `1` | Put GPU-visible title memory in GPU memory slabs (0: sections and private pages) |
+| `BOOTYTRAP_UPLOAD_SYSMEM` | flag | `0` | Upload heaps in system memory even with Resizable BAR |
+| `BOOTYTRAP_WINDOW` | flag | `0` | Create the sparse GPU window covering the console's GPU address space |
+| `BOOTYTRAP_WINDOW_BIND_ALL` | flag | `0` | GPU window binds every mapped page, not only pages a submission reads |
+| `BOOTYTRAP_WINDOW_GB` | u64 | `72` | GPU window size in GiB |
+| `BOOTYTRAP_WRITE_TRACK` | flag | `1` | Track title writes so syncs copy only written pages (0: copy whole ranges) |
+| `BOOTYTRAP_XMEM_NO_VIRTUALALLOC2` | flag | `0` | Behave as if VirtualAlloc2 were missing (test the fallback path) |
+
+## pipeline
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_COMPILE_BUDGET_MB` | u64 | `6` | MiB of SPIR-V compiled at once (0 no limit) |
+| `BOOTYTRAP_COMPILE_HOLD` | flag | `1` | Hold a batch on the compile pool until its pipelines compile (0: compile inline) |
+| `BOOTYTRAP_COMPILE_THREADS` | u64 | `0` | Pipeline compile threads (0: a quarter of the hardware threads, at least 1) |
+| `BOOTYTRAP_COMPUTE_EAGER` | flag | `0` | Compile each compute pipeline in the background at creation, not on first use |
+| `BOOTYTRAP_GPL` | flag | `1` | Use graphics pipeline libraries when the device has them (0: whole pipelines) |
+| `BOOTYTRAP_PIPELINE_CACHE` | str | unset | file: one pipeline cache seeded from and saved to pipeline_cache.bin |
+| `BOOTYTRAP_PIPELINE_CACHE_SAVE` | flag | `1` | Save the pipeline cache to pipeline_cache.bin once a minute while it grows |
+| `BOOTYTRAP_PIPELINE_EVICT_S` | u64 | `180` | Seconds an unused on-demand compute pipeline lives before eviction (0 off) |
+| `BOOTYTRAP_PRECOMPILE` | flag | `1` | Compile a submission's missing compute pipelines before taking the queue lock |
+| `BOOTYTRAP_RT_AS` | str | unset | khr: KHR acceleration-structure builds instead of XDXR BVH4 records |
+| `BOOTYTRAP_WARM` | str | unset | fspx: compile every FSPX compute pipeline once before the title gets its device |
+| `BOOTYTRAP_WARM_BUDGET_MB` | u64 | `16` | MiB of SPIR-V in flight during WARM |
+| `BOOTYTRAP_WARM_EXIT` | flag | `0` | End the process after WARM (after 15 s for the shader cache) |
+| `BOOTYTRAP_WARM_RESERVE_MB` | u64 | `3072` | MiB of free memory WARM keeps before starting another compile |
+| `BOOTYTRAP_WARM_THREADS` | u64 | unset | WARM worker threads (unset: every hardware thread) |
+
+## shaders
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_FSPX_DUMP` | str | unset | Folder: write each distinct FSPX payload as <sha256>.fspx, plus the native store |
+| `BOOTYTRAP_FSSM` | str | unset | FSSM folder (default <SHADERS>/../dxbc/fssm) |
+| `BOOTYTRAP_SHADERS` | str | unset | Translated shader folder (default from shader_path.txt next to the exe) |
+
+## queue
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_BINDLESS_IDLE_WAIT` | flag | `0` | Restore the vkDeviceWaitIdle when the bindless set changes (comparison) |
+| `BOOTYTRAP_SYNC_TEXTURE_FILL` | flag | `0` | Fill new title textures on the creating thread instead of workers |
+| `BOOTYTRAP_SYNC_UPLOADS` | flag | `0` | Run uploads in line instead of deferring them into the submission |
+| `BOOTYTRAP_VK_GRAPHICS_FAMILY_ONLY` | flag | `0` | Test: every D3D12 queue in the graphics family |
+| `BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY` | u64 | `16` | Test: at most N Vulkan queues per family (1..16) |
+
+## present
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_HDR` | flag | `0` | Report HDR as enabled to the title |
+| `BOOTYTRAP_NO_FRAME_STATS` | flag | `0` | GetFrameStatisticsX answers none (S_FALSE) |
+| `BOOTYTRAP_OVERLAY` | flag | `1` | Debug overlay drawn into each presented image (0 off) |
+| `BOOTYTRAP_PRESENT_NO_TEAR` | flag | `0` | Keep the swapchain FIFO-only, no tearing |
+| `BOOTYTRAP_SDR_EOTF` | str | `srgb` | SDR decode: srgb (piecewise) or gamma22 / 2.2 (pure power), any case |
+
+## platform
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_ANALYTICS_FORM` | str | unset | Form factor string XSystemGetAnalyticsInfo reports (default Xbox Series X) |
+| `BOOTYTRAP_CONTENT_PACKAGES` | str | unset | Installed content packages: id1=path1;id2=path2 |
+| `BOOTYTRAP_D3D12` | str | unset | vulkan: the Vulkan-backed device instead of the host's D3D12 |
+| `BOOTYTRAP_DEVICE_TYPE` | u64 | `7` | XSystemGetDeviceType value 0..8 (default 7, Series X) |
+| `BOOTYTRAP_FILE_REPLACE` | str | unset | <game path>=<host file>[;...]: the game reads the host file instead |
+| `BOOTYTRAP_GAMERTAG` | str | `Player` | Offline user's gamertag (printable ASCII, at most 15 characters) |
+| `BOOTYTRAP_GAME_DIR` | str | unset | Game folder for MicrosoftGame.Config (default --game-dir) |
+| `BOOTYTRAP_HANG_WATCHDOG` | flag | `0` | Keep the title's hang watchdog (default: its two checks patched out) |
+| `BOOTYTRAP_LIST_PROBE` | str | `log` | Xbox command-list probe at slot 73: log, stop (exit at a new slot) or off |
+| `BOOTYTRAP_LOG_GAME_EVENTS` | flag | `0` | Log every XGameEventWrite |
+| `BOOTYTRAP_PACKAGED` | flag | `1` | XPackageIsPackagedProcess answer (0 = false) |
+| `BOOTYTRAP_PACKAGE_ID` | str | unset | Package identifier of the running game (default the built-in one) |
+| `BOOTYTRAP_SAVE_DIR` | str | unset | Save folder (default %LOCALAPPDATA%/Bootytrap/saves) |
+| `BOOTYTRAP_UNIMPLEMENTED` | str | `log` | Unimplemented import policy: log, fail or stop |
+| `BOOTYTRAP_VK_DEVICE` | str | unset | Part of the Vulkan device name to use, any case (no match fails) |
+| `BOOTYTRAP_VK_VALIDATION` | flag | `0` | Enable the Vulkan validation layer with sync validation |
+| `BOOTYTRAP_XS_FRAME_INTERVAL_SLOT` | u64 | `78` | Xbox device slot for SetFrameIntervalX (3..127) |
+| `BOOTYTRAP_XS_LIST_X_SLOT` | u64 | `73` | Xbox device slot for CreateCommandListX (3..127) |
+| `BOOTYTRAP_XS_QUEUE_X_SLOT` | u64 | `48` | Xbox device slot for CreateCommandQueueX (3..127) |
+| `BOOTYTRAP_XS_SCHEDULE_EVENT_SLOT` | u64 | `79` | Xbox device slot for ScheduleFrameEventX (3..127) |
+| `BOOTYTRAP_XS_WAIT_EVENT_SLOT` | u64 | `80` | Xbox device slot for WaitFrameEventX (3..127) |
+
+## input
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_AUTO_PRESS` | str | unset | Scripted presses BUTTON@seconds (comma list; A B X Y START BACK), 200 ms each |
+| `BOOTYTRAP_CLIP_CURSOR` | flag | `0` | Keep the cursor inside the focused game window (raw input only) |
+| `BOOTYTRAP_DS_LIGHTBAR` | str | unset | DualSense light bar: RRGGBB or off (unset keeps SDL's player colour) |
+| `BOOTYTRAP_DS_TRIGGERS` | str | `rumble` | DualSense adaptive triggers: off (or 0), rumble or resistance |
+| `BOOTYTRAP_DS_TRIGGER_FREQ` | u64 | `30` | DualSense trigger rumble frequency in Hz (1..255) |
+| `BOOTYTRAP_DS_TRIGGER_GAIN` | f64 | `1` | DualSense trigger effect strength scale (0..4) |
+| `BOOTYTRAP_GAMEINPUT_THREAD` | flag | `1` | Poll input on a background thread (0: only from poll()) |
+| `BOOTYTRAP_KEYBOARD_PAD` | str | unset | Keyboard as a pad: 1/on/focus (focused), always, or 0/off |
+| `BOOTYTRAP_MOUSE_SENSITIVITY` | f64 | `1` | Mouse movement scale (0.1..10) |
+| `BOOTYTRAP_PROMPTS` | str | `auto` | Button prompts: auto, xbox, playstation/ps5, ps4, ps3, nintendo/switch, keyboard |
+| `BOOTYTRAP_PROMPTS_SWITCH_MS` | u64 | `300` | Shortest ms between two prompt-family changes (0..2000) |
+| `BOOTYTRAP_RUMBLE` | flag | `1` | Controller rumble (0 turns all rumble off) |
+
+## internal
+
+| Switch | Type | Default | What it does |
+|---|---|---|---|
+| `BOOTYTRAP_BASE_RESERVED` | str | unset | Set by gta6rt for its relaunched child: <hex base>:<hex size> of the reserved image range |
+| `BOOTYTRAP_RT_ENV_INIT` | str | unset | Never set: looked up only to make the CRT build its environment tables |

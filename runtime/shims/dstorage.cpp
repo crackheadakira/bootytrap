@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -40,6 +41,7 @@
 #include "../src/write_tracker.h"
 #include "shims.h"
 #include "../src/log.h"
+#include "../src/switches.h"
 
 using namespace dsx;
 
@@ -989,17 +991,13 @@ private:
     // BOOTYTRAP_BCPACK_DUMP=N: the first N requests of each BC format, packed input and decoded blocks, into
     // <BOOTYTRAP_CAPTURE_DIR>\\bcpack\\bc<format>_<n>.{packed,blocks}, to check the decoder against others offline
     static void dump_bcpack(int codec, const std::vector<uint8_t>& packed, const std::vector<uint8_t>& blocks, bool ok) {
-        static const int wanted = [] {
-            const char* v = std::getenv("BOOTYTRAP_BCPACK_DUMP");
-            return v && *v ? std::atoi(v) : 0;
-        }();
+        static const int wanted = int(std::min<std::uint64_t>(bootytrap::sw::get(bootytrap::sw::BCPACK_DUMP), INT_MAX));
         if (wanted <= 0) return;
         static std::atomic<int> counts[8];
         const int n = counts[codec & 7].fetch_add(1, std::memory_order_relaxed);
         if (n >= wanted) return;
-        const char* root = std::getenv("BOOTYTRAP_CAPTURE_DIR");
-        if (!root || !*root) return;
-        const std::string dir = std::string(root) + "\\bcpack";
+        if (!bootytrap::sw::is_set(bootytrap::sw::CAPTURE_DIR)) return;
+        const std::string dir = bootytrap::sw::get(bootytrap::sw::CAPTURE_DIR) + "\\bcpack";
         CreateDirectoryA(dir.c_str(), nullptr);
         const std::string base = dir + "\\bc" + std::to_string(codec) + "_" + std::to_string(n);
         for (const auto& [ext, bytes] : {std::pair<const char*, const std::vector<uint8_t>*>{".packed", &packed},

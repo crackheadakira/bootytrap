@@ -73,6 +73,9 @@
 #include <utility>
 #include <vector>
 #include "../src/log.h"
+#include "../src/switches.h"
+
+namespace sw = bootytrap::sw;
 
 namespace rt::xg {
 bool linear_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std::uint64_t& offset,
@@ -251,20 +254,12 @@ struct XboxDeviceSlotRoutes {
     unsigned list_x = 73;          // CreateCommandListX(desc, allocator, initial_state, riid, out)
 };
 
-unsigned env_device_slot(const char* name, unsigned fallback) {
-    char value[32] = {};
-    const DWORD length = GetEnvironmentVariableA(name, value, sizeof(value));
-    if (length == 0) return fallback;
-    if (length >= sizeof(value)) {
-        BT_INFO("d3d12_xs", "%s is too long for a device slot; the default is kept\n", name);
-        return fallback;
-    }
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long slot = std::strtoul(value, &end, 0);
-    if (errno != 0 || end == value || *end != '\0' || slot < 3 || slot > 127) {
-        BT_INFO("d3d12_xs", "%s=%s is not a device slot in 3..127; the default is kept\n", name,
-                     value);
+unsigned env_device_slot(sw::Key<sw::Type::u64> key, unsigned fallback) {
+    if (!sw::is_set(key)) return fallback;
+    const std::uint64_t slot = sw::get(key);
+    if (slot < 3 || slot > 127) {
+        BT_INFO("d3d12_xs", "%s=%llu is not a device slot in 3..127; the default is kept\n", sw::def(key.id).name,
+                (unsigned long long)slot);
         return fallback;
     }
     return static_cast<unsigned>(slot);
@@ -273,11 +268,11 @@ unsigned env_device_slot(const char* name, unsigned fallback) {
 const XboxDeviceSlotRoutes& xbox_device_slot_routes() {
     static const XboxDeviceSlotRoutes routes = [] {
         XboxDeviceSlotRoutes r;
-        const unsigned frame_interval = env_device_slot("BOOTYTRAP_XS_FRAME_INTERVAL_SLOT", r.frame_interval);
-        const unsigned schedule_event = env_device_slot("BOOTYTRAP_XS_SCHEDULE_EVENT_SLOT", r.schedule_event);
-        const unsigned wait_event = env_device_slot("BOOTYTRAP_XS_WAIT_EVENT_SLOT", r.wait_event);
-        const unsigned queue_x = env_device_slot("BOOTYTRAP_XS_QUEUE_X_SLOT", r.queue_x);
-        const unsigned list_x = env_device_slot("BOOTYTRAP_XS_LIST_X_SLOT", r.list_x);
+        const unsigned frame_interval = env_device_slot(sw::XS_FRAME_INTERVAL_SLOT, r.frame_interval);
+        const unsigned schedule_event = env_device_slot(sw::XS_SCHEDULE_EVENT_SLOT, r.schedule_event);
+        const unsigned wait_event = env_device_slot(sw::XS_WAIT_EVENT_SLOT, r.wait_event);
+        const unsigned queue_x = env_device_slot(sw::XS_QUEUE_X_SLOT, r.queue_x);
+        const unsigned list_x = env_device_slot(sw::XS_LIST_X_SLOT, r.list_x);
         const bool moved = frame_interval != r.frame_interval || schedule_event != r.schedule_event ||
                            wait_event != r.wait_event || queue_x != r.queue_x || list_x != r.list_x;
         r.frame_interval = frame_interval;
@@ -1071,11 +1066,7 @@ HRESULT xs_get_frame_statistics(std::uint64_t token, std::uint32_t types, UINT* 
     constexpr std::size_t kEntry = 56, kUnion = 8;
     if (!count) return E_INVALIDARG;
     // BOOTYTRAP_NO_FRAME_STATS=1: none available (S_FALSE), as before the statistics were answered
-    static const bool none = [] {
-        const char* v = std::getenv("BOOTYTRAP_NO_FRAME_STATS");
-        return v && *v == '1';
-    }();
-    if (none) {
+    if (sw::get(sw::NO_FRAME_STATS)) {
         *count = 0;
         return S_FALSE;
     }
@@ -1284,13 +1275,7 @@ std::uint32_t table_count(ID3D12RootSignature* root, UINT parameter) {
 // DEBUG (BOOTYTRAP_FIND_VA=<hex>): draws and dispatches whose bound tables hold a buffer descriptor covering that
 // address, or whose root views start at most 64 KiB below it: the pipeline, list, table and slot, the first 64
 // different (pipeline, place) pairs. Hunts the GPU writer of the sky constants' NaNs (sp304: no CPU write).
-std::uint64_t find_va_target() {
-    static const std::uint64_t va = [] {
-        const char* v = std::getenv("BOOTYTRAP_FIND_VA");
-        return v ? std::strtoull(v, nullptr, 16) : 0ull;
-    }();
-    return va;
-}
+std::uint64_t find_va_target() { return sw::get(sw::FIND_VA); }
 
 void find_va_report(Probe* self, const std::string& where) {
     static std::mutex mutex;
@@ -1446,8 +1431,7 @@ void table_reach(Probe* self, const Probe::Bound& bound) {
 // first). The pass that dispatched it is a caller of the shared Dispatch helper the call site names (FUN_1402951a0).
 void trace_captured_dispatch(Probe* self) {
     static const std::string prefix = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_DISPATCH");
-        std::string p = v ? v : "";
+        const std::string& p = sw::get(sw::CAPTURE_DISPATCH);
         return p.substr(0, p.find('@'));
     }();
     static std::atomic<bool> done{false};
@@ -1486,9 +1470,7 @@ enum class Mode { log, stop, off };
 
 Mode mode() {
     static const Mode m = [] {
-        char value[16] = {};
-        const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_LIST_PROBE", value, sizeof(value));
-        if (n == 0 || n >= sizeof(value)) return Mode::log;
+        const char* value = sw::get(sw::LIST_PROBE).c_str();
         if (_stricmp(value, "stop") == 0) return Mode::stop;
         if (_stricmp(value, "off") == 0) return Mode::off;
         return Mode::log;
@@ -1544,11 +1526,9 @@ bool should_log(std::uint64_t n) {
 // so whole frames can be read in order.
 bool in_trace_window(std::uint64_t total) {
     static const std::pair<std::uint64_t, std::uint64_t> window = [] {
-        char value[64] = {};
         std::uint64_t first = 0, count = 0;
-        if (GetEnvironmentVariableA("BOOTYTRAP_LIST_TRACE", value, sizeof(value)))
-            std::sscanf(value, "%llu,%llu", reinterpret_cast<unsigned long long*>(&first),
-                        reinterpret_cast<unsigned long long*>(&count));
+        std::sscanf(sw::get(sw::LIST_TRACE).c_str(), "%llu,%llu", reinterpret_cast<unsigned long long*>(&first),
+                    reinterpret_cast<unsigned long long*>(&count));
         return std::pair{first, count};
     }();
     return window.second && total >= window.first && total < window.first + window.second;
@@ -1674,11 +1654,7 @@ ID3D12Fence* g_diag_pool_fence = nullptr;
 std::uint64_t g_diag_pool_value = 0;
 std::condition_variable g_diag_pool_cv;
 std::uint64_t diag_pool_limit() {
-    static const std::uint64_t limit = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_POOL_MB");
-        return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 1024) << 20;
-    }();
-    return limit;
+    return sw::get(sw::CAPTURE_POOL_MB) << 20;
 }
 
 struct DiagArena {
@@ -1759,10 +1735,7 @@ std::uint64_t diag_arena_take(ID3D12Device* device, std::uint64_t bytes) {
             if (x.readback && x.submitted) return true;
         return false;
     };
-    static const auto pool_wait = std::chrono::milliseconds([] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_POOL_WAIT_S");
-        return std::int64_t((v ? std::atof(v) : 10.0) * 1000);
-    }());
+    static const auto pool_wait = std::chrono::milliseconds(std::int64_t(sw::get(sw::CAPTURE_POOL_WAIT_S) * 1000));
     std::uint64_t offset = ~0ull;
     g_diag_pool_cv.wait_for(lock, pool_wait, [&] {
         offset = diag_arena_take_locked(bytes);
@@ -1842,11 +1815,7 @@ std::string diag_resource(ID3D12Resource* r) {
 // separately its target snapshots. Every target of two frames was more than the run's memory (sp278: host memory up
 // 130-300 MB every 250 ms until the run was killed; sp283/sp285: 1.8 GB of snapshots, out of memory, nothing written)
 std::uint64_t diag_capture_budget() {
-    static const std::uint64_t budget = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_MB");
-        return std::uint64_t(v && *v ? std::strtoull(v, nullptr, 10) : 1024) << 20;
-    }();
-    return budget;
+    return sw::get(sw::CAPTURE_MB) << 20;
 }
 
 void diag_queue_dump(ID3D12Resource* r, const char* kind) {
@@ -2483,14 +2452,8 @@ void diag_movies() {
 }
 
 bool g_diag_titles_dumped = false;  // this diagnostic run's or capture's title textures are queued
-// BOOTYTRAP_CAPTURE_TEXTURES=<N> (1 or "on": 256): a capture also dumps the N largest live title textures
-bool diag_title_textures_wanted() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_TEXTURES");
-        return v && *v && *v != '0';
-    }();
-    return on;
-}
+// BOOTYTRAP_CAPTURE_TEXTURES=<N> (1: 256): a capture also dumps the N largest live title textures
+bool diag_title_textures_wanted() { return sw::get(sw::CAPTURE_TEXTURES) != 0; }
 
 // At each present: the dumps that are due are read back and summarised; F11 starts a capture of the next two frames
 // (bootytrap::diag::begin_capture), whose folder closes once their dumps are written.
@@ -2519,10 +2482,7 @@ void diag_capture_key() {
     bool pressed = latched.exchange(false, std::memory_order_relaxed);
     // BOOTYTRAP_CAPTURE_AT=<seconds>: one capture that many seconds after the first present, as if F11 were pressed.
     static const ULONGLONG first_present = GetTickCount64();
-    static const double capture_at = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_AT");
-        return v ? std::atof(v) : -1.0;
-    }();
+    static const double capture_at = sw::is_set(sw::CAPTURE_AT) ? sw::get(sw::CAPTURE_AT) : -1.0;
     static bool timed_done = false;
     if (!timed_done && capture_at >= 0 && double(GetTickCount64() - first_present) / 1000.0 >= capture_at) {
         timed_done = true;
@@ -2547,13 +2507,7 @@ std::atomic<int> g_diag_dumps_pending{0};
 
 // BOOTYTRAP_CAPTURE_HOLD_S: seconds the present thread holds after a capture's last frame before writing what is left
 // (default 0: the capture pool writes snapshots as their submissions finish)
-double capture_hold_s() {
-    static const double hold = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_HOLD_S");
-        return v ? std::atof(v) : 0.0;
-    }();
-    return hold;
-}
+double capture_hold_s() { return sw::get(sw::CAPTURE_HOLD_S); }
 
 void diag_after_present() {
     diag_capture_key();
@@ -2592,19 +2546,15 @@ void diag_after_present() {
     if (bootytrap::diag::end_capture_if_done(g_diag_dumps_pending.load() != 0)) {
         BT_INFO("capture", "complete\n");
         // BOOTYTRAP_CAPTURE_EXIT=1: the run ends with its first capture.
-        if (const char* v = std::getenv("BOOTYTRAP_CAPTURE_EXIT"); v && *v == '1') {
+        if (sw::get(sw::CAPTURE_EXIT)) {
             BT_INFO("capture", "exiting (BOOTYTRAP_CAPTURE_EXIT=1)\n");
             std::fflush(stderr);
             TerminateProcess(GetCurrentProcess(), 0);
         }
     }
     if constexpr (BT_DEBUG_ON) {  // BOOTYTRAP_DIAG_IMAGES=1: the image store, every 15 s
-        static const bool images = [] {
-            const char* v = std::getenv("BOOTYTRAP_DIAG_IMAGES");
-            return v && *v == '1';
-        }();
         static ULONGLONG last = GetTickCount64();
-        if (images && GetTickCount64() - last >= 15000) {
+        if (sw::get(sw::DIAG_IMAGES) && GetTickCount64() - last >= 15000) {
             last = GetTickCount64();
             diag_image_store();
         }
@@ -2678,10 +2628,7 @@ bool diag_snapshot_resource(Probe* self, ID3D12GraphicsCommandList* l, ID3D12Res
     bool room = true;
     {
         static std::uint64_t used[2] = {0, 0}, capture[2] = {~0ull, ~0ull};
-        static const std::uint64_t inputs_budget_bytes = [] {
-            const char* v = std::getenv("BOOTYTRAP_CAPTURE_INPUTS_MB");
-            return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 4096) << 20;
-        }();
+        static const std::uint64_t inputs_budget_bytes = sw::get(sw::CAPTURE_INPUTS_MB) << 20;
         const int k = inputs_budget ? 1 : 0;
         const auto& frames = bootytrap::diag::state().frames;
         const std::uint64_t first = frames.empty() ? 0 : frames.front();
@@ -2729,8 +2676,7 @@ bool diag_snapshot_resource(Probe* self, ID3D12GraphicsCommandList* l, ID3D12Res
 const std::vector<std::string>& capture_only_parts() {
     static const std::vector<std::string> parts = [] {
         std::vector<std::string> out;
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_ONLY");
-        for (std::string rest = v ? v : ""; !rest.empty();) {
+        for (std::string rest = sw::get(sw::CAPTURE_ONLY); !rest.empty();) {
             const std::size_t comma = rest.find(',');
             if (comma) out.push_back(rest.substr(0, comma));
             rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
@@ -2838,18 +2784,14 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l, const char* s
     namespace dg = bootytrap::diag;
     static const std::vector<std::string> steps = [] {
         std::vector<std::string> out;
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_STEPS");
-        for (std::string rest = v ? v : ""; !rest.empty();) {
+        for (std::string rest = sw::get(sw::CAPTURE_STEPS); !rest.empty();) {
             const std::size_t comma = rest.find(',');
             if (comma) out.push_back(rest.substr(0, comma));
             rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
         }
         return out;
     }();
-    static const unsigned per_list = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_STEPS_PER_LIST");
-        return v ? unsigned(std::strtoul(v, nullptr, 10)) : 24u;
-    }();
+    static const unsigned per_list = unsigned(sw::get(sw::CAPTURE_STEPS_PER_LIST));
     if (step && steps.empty() && !self->snap_forced) return;
     const char* kind = step ? step : "draw";
     const unsigned draw = self->diag_draws++;
@@ -2870,8 +2812,7 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l, const char* s
     // velocity, sp358)
     static const std::vector<unsigned> draw_rts = [] {
         std::vector<unsigned> out;
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_DRAW_RT");
-        for (std::string rest = v ? v : "0"; !rest.empty();) {
+        for (std::string rest = sw::get(sw::CAPTURE_DRAW_RT); !rest.empty();) {
             const std::size_t comma = rest.find(',');
             const unsigned k = unsigned(std::strtoul(rest.substr(0, comma).c_str(), nullptr, 10));
             if (k < 8) out.push_back(k);
@@ -2883,14 +2824,11 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l, const char* s
         ID3D12Resource* target = rt_index ? self->diag_rts[rt_index].first : self->diag_rt0;
         const UINT rt_sub = rt_index ? self->diag_rts[rt_index].second : self->diag_rt0_sub;
         if (!target) continue;
-        static const std::uint64_t budget = [] {
-            const char* v = std::getenv("BOOTYTRAP_CAPTURE_DRAW_MB");
-            return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 768) << 20;
-        }();
+        static const std::uint64_t budget = sw::get(sw::CAPTURE_DRAW_MB) << 20;
         static const D3D12_BOX rect = [] {
             D3D12_BOX b{0, 0, 0, ~0u, ~0u, 1};
             unsigned x = 0, y = 0, w = 0, h = 0;
-            if (const char* v = std::getenv("BOOTYTRAP_CAPTURE_RECT"); v && std::sscanf(v, "%u,%u,%u,%u", &x, &y, &w, &h) == 4)
+            if (std::sscanf(sw::get(sw::CAPTURE_RECT).c_str(), "%u,%u,%u,%u", &x, &y, &w, &h) == 4)
                 b = {x, y, 0, x + w, y + h, 1};
             return b;
         }();
@@ -2960,8 +2898,7 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l, const char* s
 const std::vector<std::string>& snapshot_first_parts() {
     static const std::vector<std::string> parts = [] {
         std::vector<std::string> out;
-        const char* v = std::getenv("BOOTYTRAP_SNAPSHOT_FIRST");
-        for (std::string rest = v ? v : ""; !rest.empty();) {
+        for (std::string rest = sw::get(sw::SNAPSHOT_FIRST); !rest.empty();) {
             const std::size_t comma = rest.find(',');
             if (comma) out.push_back(rest.substr(0, comma));
             rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
@@ -2974,10 +2911,7 @@ const std::vector<std::string>& snapshot_first_parts() {
 void snapshot_first(Probe* self, ID3D12GraphicsCommandList* l, const char* step) {
     if (self->diag || snapshot_first_parts().empty() || !bootytrap::diag::on()) return;
     if (!self->snap_forced) {
-        static const unsigned lists = [] {
-            const char* v = std::getenv("BOOTYTRAP_SNAPSHOT_LISTS");
-            return v ? unsigned(std::strtoul(v, nullptr, 10)) : 3u;
-        }();
+        static const unsigned lists = unsigned(sw::get(sw::SNAPSHOT_LISTS));
         static std::atomic<unsigned> taken{0};
         const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
         const auto& parts = snapshot_first_parts();
@@ -3000,10 +2934,7 @@ ID3D12Resource* resource(std::uint64_t object) { return reinterpret_cast<ID3D12R
 // GPU today (sp111-sp124): runs stopped here cover boot to the end of loading, the same span each time, without a
 // GPU reset
 bool stop_at_bvh() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_STOP_AT");
-        return v && !std::strcmp(v, "bvh");
-    }();
+    static const bool on = sw::get(sw::STOP_AT) == "bvh";
     return on;
 }
 
@@ -3251,11 +3182,7 @@ void note_force_z_order(Probe* self) {
 // (BOOTYTRAP_CAPTURE_BUFFERS_MB, default 256, caps them). BOOTYTRAP_CAPTURE_INPUTS=0 turns it off.
 void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) {
     namespace dg = bootytrap::diag;
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_INPUTS");
-        return !(v && *v == '0');
-    }();
-    if (!on || !l) return;
+    if (!sw::get(sw::CAPTURE_INPUTS) || !l) return;
     const bool compute = slot == 14 || slot == 80;
     const unsigned step = self->diag_steps_done++;
     self->diag_step_images.clear();
@@ -3268,10 +3195,7 @@ void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) 
             dg::log("L%u capture-only match at step %u: %s", self->id, step, name.substr(0, 120).c_str());
         }
     }
-    static const unsigned exact_steps = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_EXACT_STEPS");
-        return v ? unsigned(std::strtoul(v, nullptr, 10)) : 8u;
-    }();
+    static const unsigned exact_steps = unsigned(sw::get(sw::CAPTURE_EXACT_STEPS));
     const bool exact_step = self->snap_only_hit && self->diag_exact_steps < exact_steps;
     if (exact_step) ++self->diag_exact_steps;
     // What the list's render target holds before its first filtered step: against the draw snapshots, the areas the
@@ -3287,10 +3211,7 @@ void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) 
     static std::mutex buffers_mutex;
     static std::unordered_map<std::uint64_t, std::string> written;  // content hash -> file
     static std::uint64_t buffer_bytes = 0;
-    static const std::uint64_t buffer_budget = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_BUFFERS_MB");
-        return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 256) << 20;
-    }();
+    static const std::uint64_t buffer_budget = sw::get(sw::CAPTURE_BUFFERS_MB) << 20;
     for (const Probe::Bound* bound : {compute ? &self->compute_bound : &self->graphics_bound}) {
         for (std::uint64_t m = bound->params; m; m &= m - 1) {
             const unsigned p = unsigned(std::countr_zero(m));
@@ -3395,10 +3316,7 @@ void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) 
                 const std::uint32_t stride = (v[1] >> 16) & 0x3fff, records = v[2];
                 const bool raw = ((v[3] >> 28) & 3) == 3;
                 const std::uint64_t size = stride && !raw ? std::uint64_t(stride) * records : records;
-                static const bool follow_args = [] {
-                    const char* v = std::getenv("BOOTYTRAP_CAPTURE_FOLLOW_ARGS");
-                    return v && *v == '1';
-                }();
+                static const bool follow_args = sw::get(sw::CAPTURE_FOLLOW_ARGS);
                 // sp352: garbage V#s (inline constants) and the 174 MiB shared pool buffer matched ~140 lists
                 if (follow_args && !self->snap_only_hit && base && records && size <= (16u << 20) &&
                     !capture_only_parts().empty() && capture_watched(base, size)) {
@@ -4295,13 +4213,7 @@ bool diag_gpu_view_backing(std::uint64_t va, void*& section, std::uint64_t& offs
 // DirectStorage writes into its pages since the first time), the pages the bvh/ passes write through root UAVs, and
 // DirectStorage writes into those pages, whose window copies are then copied again over what the GPU wrote.
 namespace bvh_watch {
-bool on() {
-    static const bool v = [] {
-        const char* e = std::getenv("BOOTYTRAP_BVH_WATCH");
-        return e && e[0] == '1';
-    }();
-    return v;
-}
+bool on() { return sw::get(sw::BVH_WATCH); }
 std::mutex mutex;
 using Key = std::pair<void*, std::uint64_t>;  // the page's section and offset: what DirectStorage's writes name
 std::map<Key, std::uint64_t> pages;           // pages bvh/ passes write -> DirectStorage writes into them since
@@ -4484,11 +4396,7 @@ std::string describe_bvh_page(std::uint64_t gpu_va) {
 // CPU never sees: the structure the header at `va` gives, else the 4 MiB a root view is taken to reach.
 // BOOTYTRAP_BVH_COHERENT=0 keeps the copies.
 void bvh_coherent_bind(void* pipeline, std::uint64_t va) {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_BVH_COHERENT");
-        return !(v && v[0] == '0');
-    }();
-    if (!on || !va || !pipeline) return;
+    if (!sw::get(sw::BVH_COHERENT) || !va || !pipeline) return;
     if (bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(pipeline)).rfind("bvh/", 0) != 0) return;
     constexpr std::uint64_t kPage = 0x10000;
     std::vector<std::pair<std::uint64_t, std::pair<void*, std::uint64_t>>> todo;
@@ -4610,11 +4518,7 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
             }
         }
     }
-    static const bool hazards = [] {
-        const char* v = std::getenv("BOOTYTRAP_PAGE_HAZARD");
-        return !(v && v[0] == '0');
-    }();
-    if (hazards && !(flags & 1))  // D3D12XBOX_PAGE_MAPPING_FLAG_NO_HAZARD
+    if (sw::get(sw::PAGE_HAZARD) && !(flags & 1))  // D3D12XBOX_PAGE_MAPPING_FLAG_NO_HAZARD
         for (std::size_t i = first_event; i < g_gpu_view_events.size(); ++i) g_gpu_view_events[i].hazard = true;
     if (mapped || unmapped) g_gpu_view_epoch.fetch_add(1, std::memory_order_release);
     static std::atomic<int> logged{0}, odd{0};
@@ -4725,11 +4629,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             ULONGLONG before = last.load();
             if (now - before >= 5000 && last.compare_exchange_strong(before, now)) bootytrap::memory_report::report();
         }
-        static const bool residency = [] {  // DEBUG: BOOTYTRAP_RESIDENCY_REPORT=1, every 10 s (sparse_gpu_va.md 6)
-            const char* v = std::getenv("BOOTYTRAP_RESIDENCY_REPORT");
-            return v && *v && *v != '0';
-        }();
-        if (residency) {
+        if (sw::get(sw::RESIDENCY_REPORT)) {  // DEBUG: BOOTYTRAP_RESIDENCY_REPORT=1, every 10 s (sparse_gpu_va.md 6)
             static std::atomic<ULONGLONG> last{0};
             const ULONGLONG now = GetTickCount64();
             ULONGLONG before = last.load();
@@ -4824,7 +4724,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         if constexpr (K == ChildKind::queue && Fwd == 10) {
             BT_SECTION("probe.execute_lists (title sync, tables)");
             bootytrap::copy_heaps::note_execute();
-            if (const char* v = std::getenv("BOOTYTRAP_SYNC_UPLOADS"); !v || *v != '1') {
+            if (!sw::get(sw::SYNC_UPLOADS)) {
                 d3d12::begin_deferred_uploads();
                 uploads.on = true;
             }
@@ -5581,17 +5481,10 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
         pc_desc.CS.BytecodeLength = payload.size();
         // BOOTYTRAP_FSPX_DUMP=<dir>: each distinct payload as <dir>/<sha256>.fspx, for tools/fspx_unpack.py: the title
         // passes native programs from its data files here, which the build's corpus does not see.
-        static const std::wstring dump_dir = [] {
-            wchar_t text[MAX_PATH] = {};
-            const DWORD n = GetEnvironmentVariableW(L"BOOTYTRAP_FSPX_DUMP", text, MAX_PATH);
-            return n && n < MAX_PATH ? std::wstring(text) : std::wstring();
-        }();
+        static const std::wstring dump_dir = std::filesystem::path(sw::get(sw::FSPX_DUMP)).wstring();
         if (!dump_dir.empty()) {
             static std::once_flag store_once;
-            std::call_once(store_once, [] {
-                wchar_t text[MAX_PATH] = {};
-                if (GetEnvironmentVariableW(L"BOOTYTRAP_FSPX_DUMP", text, MAX_PATH)) dump_native_store(text);
-            });
+            std::call_once(store_once, [] { dump_native_store(dump_dir); });
             static std::mutex dumped_mutex;
             static std::set<std::string> dumped;
             const std::string name = bootytrap::sha256_hex(payload);
@@ -5722,9 +5615,8 @@ struct Desc {
 };
 
 std::filesystem::path fssm_directory() {
-    if (const char* dir = std::getenv("BOOTYTRAP_FSSM")) return dir;
-    if (const char* shaders = std::getenv("BOOTYTRAP_SHADERS"))
-        return std::filesystem::path(shaders).parent_path() / "dxbc" / "fssm";
+    if (sw::is_set(sw::FSSM)) return sw::get(sw::FSSM);
+    if (sw::is_set(sw::SHADERS)) return std::filesystem::path(sw::get(sw::SHADERS)).parent_path() / "dxbc" / "fssm";
     return {};
 }
 
@@ -6661,13 +6553,7 @@ public:
         return *pool;
     }
 
-    static bool enabled() {
-        static const bool on = [] {
-            const char* v = std::getenv("BOOTYTRAP_SYNC_TEXTURE_FILL");
-            return !(v && *v == '1');
-        }();
-        return on;
-    }
+    static bool enabled() { return !sw::get(sw::SYNC_TEXTURE_FILL); }
 
     // Holds a reference until the fill is done: the title may release the texture meanwhile.
     void queue(const TitleTexture& t) {
@@ -6960,10 +6846,7 @@ void upload_title_texture(const TitleTexture& t) {
             t.resource->WriteToSubresource(sub, nullptr, linear.data(), row, slice);
             // BOOTYTRAP_TEXDUMP=1: the first 512x512 GPU-view textures, detiled. =2: the first 64 fills of any
             // texture (mip 0), named with size, format, swizzle mode and fill count, to find a mis-tiled one.
-            static const char mode = [] {
-                const char* v = std::getenv("BOOTYTRAP_TEXDUMP");
-                return BT_DEBUG_ON && v ? *v : '0';
-            }();
+            static const char mode = BT_DEBUG_ON ? sw::get(sw::TEXDUMP)[0] : '0';
             const bool wanted = mode == '2' || (mode == '1' && !t.gpu_pages.empty() && t.desc.Width == 512 &&
                                                 t.desc.Height == 512);
             if (wanted && sub == 0) {
@@ -7260,10 +7143,7 @@ void report_texture_breakdown() {
 
 HRESULT create_sparse_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DESC& title_desc, std::uint64_t va,
                                     REFIID riid, void** out) {
-    static const bool enabled = [] {
-        const char* v = std::getenv("BOOTYTRAP_SPARSE_TEXTURES");
-        return !v || *v != '0';
-    }();
+    const bool enabled = sw::get(sw::SPARSE_TEXTURES);
     constexpr std::uint32_t kGpuWritten = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const std::uint32_t swizzle = title_swizzle(title_desc);
@@ -7391,8 +7271,7 @@ void list_probe::diag_queue_title_textures() {
     }
     const std::size_t live = textures.size();
     std::size_t limit = 256;
-    if (const char* v = std::getenv("BOOTYTRAP_CAPTURE_TEXTURES"); v && std::strtoull(v, nullptr, 10) > 1)
-        limit = std::size_t(std::strtoull(v, nullptr, 10));
+    if (const std::uint64_t n = sw::get(sw::CAPTURE_TEXTURES); n > 1) limit = std::size_t(n);
     const auto texels = [](ID3D12Resource* r) {
         const D3D12_RESOURCE_DESC d = r->GetDesc();
         return d.Width * d.Height * d.DepthOrArraySize;
@@ -7803,7 +7682,7 @@ HRESULT proxy_create_committed_resource3(DeviceProxy* self, const D3D12_HEAP_PRO
         // DEBUG, uncommitted: BOOTYTRAP_ACCOUNT_DOUBLE=1 takes twice the PC size and 64 KiB more (render targets keep
         // their console size: the title's budget check counts them), to test whether the title writes a texture's
         // console layout past a block sized by the PC (the heap assert at game+0x187fb).
-        static const bool doubled = std::getenv("BOOTYTRAP_ACCOUNT_DOUBLE") != nullptr;
+        const bool doubled = sw::get(sw::ACCOUNT_DOUBLE);
         if (!size) {
             size = self->real->GetResourceAllocationInfo(0, 1, &pc).SizeInBytes;
             if (doubled && size != ~0ull) size = size * 2 + 0x10000;
@@ -8603,11 +8482,7 @@ void take_gpu_page_events(std::vector<rt::xmem::GpuPageEvent>& out) {
 }
 
 bool title_slab_backed(std::uint64_t va, std::uint64_t size) {
-    static const bool copies = [] {
-        const char* v = std::getenv("BOOTYTRAP_TITLE_COPIES");
-        return v && *v == '1';
-    }();
-    return !copies && g_gpu_pages.slab_backed && g_gpu_pages.slab_backed(va, size);
+    return !sw::get(sw::TITLE_COPIES) && g_gpu_pages.slab_backed && g_gpu_pages.slab_backed(va, size);
 }
 
 bool title_slab_page(std::uint64_t va, std::uint64_t& memory, std::uint64_t& offset) {

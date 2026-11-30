@@ -15,6 +15,7 @@
 #include "shims.h"
 #include "startup_trace.h"
 #include "../src/log.h"
+#include "../src/switches.h"
 
 namespace rt::shims {
 namespace {
@@ -303,10 +304,9 @@ UnimplementedPolicy parse_unimplemented_policy(const char* text, bool* valid) {
 UnimplementedPolicy unimplemented_policy() {
     int p = g_policy.load();
     if (p < 0) {
-        char buf[32] = {};
-        const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_UNIMPLEMENTED", buf, sizeof buf);
         bool valid = true;
-        const UnimplementedPolicy parsed = parse_unimplemented_policy(n < sizeof buf ? buf : "?", &valid);
+        const UnimplementedPolicy parsed =
+            parse_unimplemented_policy(bootytrap::sw::get(bootytrap::sw::UNIMPLEMENTED).c_str(), &valid);
         if (!valid) BT_INFO("BOOTYTRAP_UNIMPLEMENTED", "expected log, fail or stop; using log\n");
         int expected = -1;
         g_policy.compare_exchange_strong(expected, static_cast<int>(parsed));

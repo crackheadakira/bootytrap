@@ -36,6 +36,7 @@
 #include <string>
 
 #include "shims.h"
+#include "../src/switches.h"
 
 namespace rt::startup_trace {
 
@@ -318,7 +319,7 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
 // so a boot can be followed past the title's soft asserts (an int3 followed by code that carries on). Off by default:
 // a console title never reaches one in a correct run, so each skipped address is a finding, not a fix.
 inline bool skip_int3(EXCEPTION_POINTERS* info) {
-    static const bool skip = GetEnvironmentVariableW(L"BOOTYTRAP_SKIP_INT3", nullptr, 0) != 0;
+    static const bool skip = bootytrap::sw::get(bootytrap::sw::SKIP_INT3);
     if (!skip || info->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT || !info->ContextRecord) return false;
     const auto* at = static_cast<const unsigned char*>(info->ExceptionRecord->ExceptionAddress);
     if (!at || *at != 0xCC || info->ContextRecord->Rip != reinterpret_cast<DWORD64>(at)) return false;

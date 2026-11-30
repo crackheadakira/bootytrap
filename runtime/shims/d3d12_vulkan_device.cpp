@@ -39,6 +39,7 @@
 #include <vulkan/vulkan_win32.h>
 #include "../src/title_memory.h"
 #include "../src/bvh_probe.h"
+#include "../src/switches.h"
 #ifdef _MSC_VER
 #pragma comment(lib, "advapi32.lib")
 #endif
@@ -74,6 +75,8 @@
 #include <vector>
 #include "../src/log.h"
 
+namespace sw = bootytrap::sw;
+
 namespace rt::d3d12 {
 
 // Title-placed buffers whose pages could not be imported (Resource::create_mirror_buffer): the title's range, the
@@ -82,10 +85,8 @@ namespace {
 std::optional<bootytrap::title_memory::Placement> slab_placement(VkDeviceMemory memory);
 
 std::FILE* texture_backing_trace() {
-    static const std::unique_ptr<std::FILE, decltype(&std::fclose)> file([] {
-        const char* path = std::getenv("BOOTYTRAP_TEXTURE_BACKING");
-        return path && *path ? std::fopen(path, "w") : nullptr;
-    }(), &std::fclose);
+    static const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+        sw::is_set(sw::TEXTURE_BACKING) ? std::fopen(sw::get(sw::TEXTURE_BACKING).c_str(), "w") : nullptr, &std::fclose);
     return file.get();
 }
 
@@ -111,13 +112,7 @@ thread_local std::uint64_t t_shared_target_va = 0;
 // EXPERIMENT (BOOTYTRAP_SHARED_TARGET_ZERO=1): shared targets are zero-filled on first use too, as the layer's own
 // images are. Their memory is shared with other resources, so this can wipe an alias's data; it tests whether the
 // sky's NaN seed is a target's initial contents (sp314)
-bool shared_target_zero() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_SHARED_TARGET_ZERO");
-        return v && *v == '1';
-    }();
-    return on;
-}
+bool shared_target_zero() { return sw::get(sw::SHARED_TARGET_ZERO); }
 const char* const kTextureAccounts[5] = {"slot 133 GPU-written", "slot 133 read-only", "other GPU-written",
                                          "other read-only", "slot 133 shared on slab pages"};
 void texture_accounting(std::uint64_t (&bytes)[5], std::uint64_t (&count)[5], const char* const*& names) {
@@ -238,10 +233,8 @@ void view_census(const char* kind, ID3D12Resource* resource, const Desc* desc) {
                       kind, int(rd.Dimension), int(rd.Format), unsigned(rd.Flags), unsigned(rd.SampleDesc.Count));
     static std::mutex mutex;
     static std::set<std::string> seen;
-    static std::FILE* file = [] {
-        const char* dir = std::getenv("BOOTYTRAP_CAPTURE_DIR");
-        return dir && *dir ? std::fopen((std::string(dir) + "\\views.log").c_str(), "a") : nullptr;
-    }();
+    static std::FILE* file =
+        sw::is_set(sw::CAPTURE_DIR) ? std::fopen((sw::get(sw::CAPTURE_DIR) + "\\views.log").c_str(), "a") : nullptr;
     std::lock_guard lock(mutex);
     if (!file || !seen.insert(key).second) return;
     std::fprintf(file, "%s\n", key);
@@ -262,37 +255,33 @@ void log_once(const char* what, int value) {
 // a GPU without async compute or transfer families. The game's device honours them too: RADV_DEBUG=hang reports only
 // GFX-queue hangs, so a compute-queue hang needs both (=1) to be debugged with it.
 
-// The setting's value, or false when it is unset; set but ignored, it says so.
-bool queue_test_setting(const char* name, char* text, size_t size, rt::d3d12::QueueTestSettings settings) {
-    size_t length = 0;
-    if (getenv_s(&length, text, size, name) != 0 || length <= 1) return false;
+// Whether the setting is set and applies; set but ignored, it says so.
+template <sw::Type T>
+bool queue_test_setting(sw::Key<T> key, rt::d3d12::QueueTestSettings settings) {
+    if (!sw::is_set(key)) return false;
     if (settings == rt::d3d12::QueueTestSettings::apply) return true;
     BT_INFO("d3d12", "%s is a test setting; the game's device ignores it (all its Vulkan queues)\n",
-                 name);
+                 sw::def(key.id).name);
     return false;
 }
 
 bool graphics_family_only(rt::d3d12::QueueTestSettings settings) {
-    char text[8] = {};
-    const bool on = queue_test_setting("BOOTYTRAP_VK_GRAPHICS_FAMILY_ONLY", text, sizeof(text), settings) &&
-                    text[0] != '0';
+    const bool on = queue_test_setting(sw::VK_GRAPHICS_FAMILY_ONLY, settings) && sw::get(sw::VK_GRAPHICS_FAMILY_ONLY);
     if (on) BT_INFO("d3d12", "BOOTYTRAP_VK_GRAPHICS_FAMILY_ONLY: every D3D12 queue in the graphics family\n");
     return on;
 }
 
 std::uint32_t max_queues_per_family(rt::d3d12::QueueTestSettings settings) {
     constexpr std::uint32_t most = 16;
-    char text[16] = {};
-    if (!queue_test_setting("BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY", text, sizeof(text), settings)) return most;
-    char* end = nullptr;
-    const unsigned long value = std::strtoul(text, &end, 10);
-    if (end == text || *end || value < 1 || value > most) {
-        BT_INFO("d3d12", "BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY=%s is not a number from 1 to %u: ignored\n",
-                     text, most);
+    if (!queue_test_setting(sw::VK_MAX_QUEUES_PER_FAMILY, settings)) return most;
+    const std::uint64_t value = sw::get(sw::VK_MAX_QUEUES_PER_FAMILY);
+    if (value < 1 || value > most) {
+        BT_INFO("d3d12", "BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY=%llu is not a number from 1 to %u: ignored\n",
+                     (unsigned long long)value, most);
         return most;
     }
-    BT_INFO("d3d12", "BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY: at most %lu Vulkan queue(s) per family\n",
-                 value);
+    BT_INFO("d3d12", "BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY: at most %llu Vulkan queue(s) per family\n",
+                 (unsigned long long)value);
     return std::uint32_t(value);
 }
 
@@ -1232,15 +1221,7 @@ struct TextureCreateInfo {
 };
 
 std::filesystem::path configured_shader_directory() {
-    constexpr wchar_t env_name[] = L"BOOTYTRAP_SHADERS";
-    if (const DWORD size = ::GetEnvironmentVariableW(env_name, nullptr, 0)) {
-        std::wstring value(size, L'\0');
-        const DWORD length = ::GetEnvironmentVariableW(env_name, value.data(), size);
-        if (length && length < size) {
-            value.resize(length);
-            return std::filesystem::path(value);
-        }
-    }
+    if (const auto dir = sw::wide(sw::SHADERS)) return std::filesystem::path(*dir);
 
     std::wstring exe(32768, L'\0');
     const DWORD length = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
@@ -1340,13 +1321,7 @@ struct DeviceState {
     std::thread compute_sweeper;
     std::atomic<bool> compute_sweeper_stop{false};
 
-    static std::int64_t evict_idle_ms() {
-        static const std::int64_t ms = [] {
-            const char* v = std::getenv("BOOTYTRAP_PIPELINE_EVICT_S");
-            return std::int64_t(v ? std::strtoll(v, nullptr, 10) : 180) * 1000;
-        }();
-        return ms;
-    }
+    static std::int64_t evict_idle_ms() { return std::int64_t(sw::get(sw::PIPELINE_EVICT_S)) * 1000; }
 
     void track_compute_pipeline(const std::shared_ptr<bootytrap::DeferredCompile>& deferred) {
         if (evict_idle_ms() <= 0) return;
@@ -1399,13 +1374,7 @@ struct DeviceState {
     PipelineCacheRef pipeline_cache_current;
     unsigned pipeline_cache_uses = 0;
 
-    static bool pipeline_cache_from_file() {
-        static const bool file = [] {
-            const char* v = std::getenv("BOOTYTRAP_PIPELINE_CACHE");
-            return v && std::string_view(v) == "file";
-        }();
-        return file;
-    }
+    static bool pipeline_cache_from_file() { return sw::get(sw::PIPELINE_CACHE) == "file"; }
 
     PipelineCacheRef lease_pipeline_cache() {
         if (pipeline_cache_from_file()) return PipelineCacheRef(pipeline_cache(), [](VkPipelineCache) {});
@@ -1434,8 +1403,8 @@ struct DeviceState {
     bool cache_saver_stop = false;
 
     void start_cache_saver() {
-        const char* off = std::getenv("BOOTYTRAP_PIPELINE_CACHE_SAVE");
-        if ((off && off[0] == '0') || !context->vk.vkGetPipelineCacheData || pipeline_cache_path().empty()) return;
+        if (!sw::get(sw::PIPELINE_CACHE_SAVE) || !context->vk.vkGetPipelineCacheData || pipeline_cache_path().empty())
+            return;
         cache_saver = std::thread([this] {
             std::size_t saved = 0;
             std::unique_lock lock(cache_saver_mutex);
@@ -1709,13 +1678,7 @@ struct DeviceState {
     // DEBUG: BOOTYTRAP_RECOPY_CHECK=1 hashes every window page copy, reading the slot back from VRAM through the BAR
     // (uncached: sp118's submits took up to 6 s with it), to tell GPU writes a recopy overwrites. Was part of
     // BOOTYTRAP_GPU_MARKERS, whose breadcrumbs are cheap enough to be on by default
-    static bool recopy_check_on() {
-        static const bool on = [] {
-            const char* v = std::getenv("BOOTYTRAP_RECOPY_CHECK");
-            return v && v[0] == '1';
-        }();
-        return on;
-    }
+    static bool recopy_check_on() { return sw::get(sw::RECOPY_CHECK); }
     static std::uint64_t page_hash(const std::uint8_t* p) {
         std::uint64_t h = 0x9E3779B97F4A7C15ull;
         for (std::size_t i = 0; i < Window::kPage; i += 8) {
@@ -3352,13 +3315,7 @@ bool title_written(std::uint64_t va, std::uint64_t size) {
 
 // DEBUG: BOOTYTRAP_WRITE_WATCH_PATHS=<mask> limits the write watch to the arena copies (1) or the window's mirror pages
 // (2); the others copy as before it (default 3, both)
-bool watch_path(unsigned bit) {
-    static const unsigned mask = [] {
-        const char* v = std::getenv("BOOTYTRAP_WRITE_WATCH_PATHS");
-        return v && *v ? unsigned(std::atoi(v)) : 3u;
-    }();
-    return (mask & bit) != 0;
-}
+bool watch_path(unsigned bit) { return (sw::get(sw::WRITE_WATCH_PATHS) & bit) != 0; }
 
 }  // namespace
 
@@ -3622,13 +3579,7 @@ std::vector<BvhSnapshot> g_bvh_snaps;
 std::mutex g_bvh_seen_mutex;
 std::unordered_map<std::uint64_t, SourceSeen> g_bvh_seen;
 
-bool bvh_snapshot_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_BVH_SNAPSHOT");
-        return v && *v && *v != '0';
-    }();
-    return on;
-}
+bool bvh_snapshot_on() { return sw::get(sw::BVH_SNAPSHOT); }
 
 void bvh_snapshot_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs, std::uint32_t slot,
                          std::uint32_t command) {
@@ -3778,8 +3729,7 @@ std::uint64_t g_table_ring_at = 0;
 const std::vector<std::string>& table_snapshot_prefixes() {
     static const std::vector<std::string> prefixes = [] {
         std::vector<std::string> out;
-        const char* v = std::getenv("BOOTYTRAP_TABLE_SNAPSHOT");
-        for (std::string rest = v ? v : ""; !rest.empty();) {
+        for (std::string rest = sw::get(sw::TABLE_SNAPSHOT); !rest.empty();) {
             const std::size_t comma = rest.find(',');
             if (comma) out.push_back(rest.substr(0, comma));
             rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
@@ -3884,17 +3834,13 @@ std::uint64_t g_draw_probe_ring_at = 0;
 constexpr std::uint64_t kDrawProbeRing = 1u << 20;
 // Bytes each probed range covers; BOOTYTRAP_DRAW_PROBE_BYTES (a multiple of 16, up to 64 KiB) raises it for shaders
 // that read constants far into a buffer (the sky's, sp303: up to +0x91c)
-const std::uint64_t kDrawProbeBytes = [] {
-    const char* v = std::getenv("BOOTYTRAP_DRAW_PROBE_BYTES");
-    const std::uint64_t n = v ? std::strtoull(v, nullptr, 0) : 256;
-    return std::clamp<std::uint64_t>(n & ~std::uint64_t(15), 256, 64u << 10);
-}();
+const std::uint64_t kDrawProbeBytes =
+    std::clamp<std::uint64_t>(sw::get(sw::DRAW_PROBE_BYTES) & ~std::uint64_t(15), 256, 64u << 10);
 
 const std::vector<std::string>& draw_probe_parts() {
     static const std::vector<std::string> parts = [] {
         std::vector<std::string> out;
-        const char* v = std::getenv("BOOTYTRAP_DRAW_PROBE");
-        for (std::string rest = v ? v : ""; !rest.empty();) {
+        for (std::string rest = sw::get(sw::DRAW_PROBE); !rest.empty();) {
             const std::size_t comma = rest.find(',');
             if (comma) out.push_back(rest.substr(0, comma));
             rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
@@ -4021,19 +3967,16 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
     // BOOTYTRAP_DRAW_PROBE_DUMP=1: the first probed draw's ranges as files, and the textures its tables name (by T#)
     // dumped 2 s later, under <capture dir>\drawprobe, for running the shader offline with its real inputs
     static const std::string dump_dir = [] {
-        const char* on = std::getenv("BOOTYTRAP_DRAW_PROBE_DUMP");
-        const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR");
-        if (!on || (*on != '1' && std::strcmp(on, "all") != 0) || !c || !*c) return std::string();
-        const std::string d = std::string(c) + "\\drawprobe";
-        CreateDirectoryA(c, nullptr);
+        const std::string& on = sw::get(sw::DRAW_PROBE_DUMP);
+        const std::string& c = sw::get(sw::CAPTURE_DIR);
+        if ((on[0] != '1' && on != "all") || c.empty()) return std::string();
+        const std::string d = c + "\\drawprobe";
+        CreateDirectoryA(c.c_str(), nullptr);
         CreateDirectoryA(d.c_str(), nullptr);
         return d;
     }();
     // =1: the first probed draw; =all: every probed draw, each into drawprobe\p<n>
-    static const bool dump_all = [] {
-        const char* on = std::getenv("BOOTYTRAP_DRAW_PROBE_DUMP");
-        return on && !std::strcmp(on, "all");
-    }();
+    static const bool dump_all = sw::get(sw::DRAW_PROBE_DUMP) == "all";
     const bool dumping = new_draw && (probes == 1 || dump_all) && !dump_dir.empty();
     const std::string dump_to = [&] {
         if (!dumping || !dump_all) return dump_dir;
@@ -4141,10 +4084,7 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
         }
     }
     std::uint64_t capture = 0;
-    static const bool mesh_capture = [] {
-        const char* v = std::getenv("BOOTYTRAP_MESH_CAPTURE");
-        return v && *v && *v != '0';
-    }();
+    static const bool mesh_capture = sw::get(sw::MESH_CAPTURE);
     if (new_draw && mesh_capture && !g_mesh_capture_pending) {
         if (!g_mesh_capture) {
             void* mapped = nullptr;
@@ -4426,9 +4366,9 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     std::lock_guard lock(state->context->submit_mutex());
     // Files for an offline replay of the dispatch: dispatch.txt, and the GPU's view of every table and buffer read.
     std::string dir;
-    if (const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR"); c && *c) {
-        dir = std::string(c) + "\\" + bootytrap::gpu_markers::dump_folder;
-        CreateDirectoryA(c, nullptr);
+    if (const std::string& c = sw::get(sw::CAPTURE_DIR); !c.empty()) {
+        dir = c + "\\" + bootytrap::gpu_markers::dump_folder;
+        CreateDirectoryA(c.c_str(), nullptr);
         CreateDirectoryA(dir.c_str(), nullptr);
     }
     const bootytrap::gpu_markers::PipelineName info = bootytrap::gpu_markers::pipeline_info(pipeline);
@@ -4709,8 +4649,8 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
             std::replace(p.begin(), p.end(), '\\', '/');
             return p;
         };
-        const char* shaders = std::getenv("BOOTYTRAP_SHADERS");
-        if (shaders && *shaders && !info.shader.empty())
+        const std::string& shaders = sw::get(sw::SHADERS);
+        if (!shaders.empty() && !info.shader.empty())
             BT_WARN("gpu markers", "replay: python3 -I tools/gpu_hang_replay.py %s/%s.spv %s\n",
                     linux_path(shaders).c_str(), info.shader.c_str(), linux_path(dir).c_str());
     }
@@ -5416,10 +5356,7 @@ std::vector<PlacedHeap> g_placed_heaps;
 // DEBUG (BOOTYTRAP_WATCH_DESCRIPTOR=<console VA of a descriptor slot>): every write the layer makes there, with the
 // bytes and the game code that asked for it
 void watch_descriptor_write(std::uint64_t va, const std::uint8_t* bytes, std::size_t size) {
-    static const std::uint64_t watched = [] {
-        const char* v = std::getenv("BOOTYTRAP_WATCH_DESCRIPTOR");
-        return v && *v ? std::strtoull(v, nullptr, 0) : 0ull;
-    }();
+    static const std::uint64_t watched = sw::get(sw::WATCH_DESCRIPTOR);
     if (!watched || watched < va || watched >= va + size) return;
     static std::atomic<unsigned> told{0};
     if (told.fetch_add(1, std::memory_order_relaxed) >= 64) return;
@@ -5484,8 +5421,8 @@ struct PlacedWrite {
 bool place_direct(DeviceState& device, VkDeviceSize arena_va, const std::uint8_t* title, std::size_t bytes) {
     constexpr VkDeviceSize kPage = DeviceState::Window::kPage;
     const auto title_va = reinterpret_cast<std::uint64_t>(title);
-    const char* off = std::getenv("BOOTYTRAP_HEAP_DIRECT");
-    if ((off && *off == '0') || device.window.buffers.empty() || arena_va % kPage || title_va % kPage || bytes % kPage)
+    if (!sw::get(sw::HEAP_DIRECT) || device.window.buffers.empty() || arena_va % kPage || title_va % kPage ||
+        bytes % kPage)
         return false;
     std::vector<std::tuple<std::uint64_t, VkDeviceMemory, VkDeviceSize>> binds;
     for (std::size_t at = 0; at < bytes; at += kPage) {
@@ -7534,8 +7471,7 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
 class CompilePool {
 public:
     CompilePool() {
-        const char* v = std::getenv("BOOTYTRAP_COMPILE_THREADS");
-        const unsigned asked = v ? unsigned(std::strtoul(v, nullptr, 10)) : 0;
+        const unsigned asked = unsigned(sw::get(sw::COMPILE_THREADS));
         const unsigned n = asked ? asked : std::max(1u, std::thread::hardware_concurrency() / 4);
         BT_INFO("d3d12", "%u pipeline compile threads, and one more for held batches' compiles\n", n);
         for (unsigned i = 0; i < n; ++i) threads_.emplace_back([this] { work(false); });
@@ -7651,22 +7587,13 @@ private:
         freed_.notify_all();
     }
 
-    std::size_t limit_ = [] {
-        const char* v = std::getenv("BOOTYTRAP_COMPILE_BUDGET_MB");
-        return std::size_t(v ? std::strtoull(v, nullptr, 10) : 6) << 20;
-    }();
+    std::size_t limit_ = std::size_t(sw::get(sw::COMPILE_BUDGET_MB)) << 20;
     std::mutex mutex_;
     std::condition_variable freed_;
     std::size_t in_flight_ = 0;
 };
 
-bool compute_eager() {
-    static const bool eager = [] {
-        const char* v = std::getenv("BOOTYTRAP_COMPUTE_EAGER");
-        return v && v[0] == '1';
-    }();
-    return eager;
-}
+bool compute_eager() { return sw::get(sw::COMPUTE_EAGER); }
 
 CompileBudget& compile_budget() {
     static CompileBudget* budget = new CompileBudget;
@@ -7680,18 +7607,7 @@ CompileBudget& compile_budget() {
 // (default 3072), or when none runs (sp180, sp181: compiles of the large modules side by side ran out of memory).
 // The game goes on afterwards; BOOTYTRAP_WARM_EXIT=1 ends the process instead, once Mesa has had time to write the
 // last entries.
-bool warm_fspx_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_WARM");
-        return v && std::string_view(v) == "fspx";
-    }();
-    return on;
-}
-
-std::uint64_t env_u64(const char* name, std::uint64_t fallback) {
-    const char* v = std::getenv(name);
-    return v && *v ? std::strtoull(v, nullptr, 10) : fallback;
-}
+bool warm_fspx_on() { return sw::get(sw::WARM) == "fspx"; }
 
 void warm_fspx_pipelines(DeviceState& device) {
     const bootytrap::ShaderLibrary* library = device.library();
@@ -7731,9 +7647,10 @@ void warm_fspx_pipelines(DeviceState& device) {
     }
     std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.bytes > b.bytes; });
 
-    const unsigned threads = unsigned(env_u64("BOOTYTRAP_WARM_THREADS", std::max(1u, std::thread::hardware_concurrency())));
-    const std::uint64_t budget = env_u64("BOOTYTRAP_WARM_BUDGET_MB", 16) << 20;
-    const std::uint64_t reserve = env_u64("BOOTYTRAP_WARM_RESERVE_MB", 3072) << 20;
+    const unsigned threads = sw::is_set(sw::WARM_THREADS) ? unsigned(sw::get(sw::WARM_THREADS))
+                                                          : std::max(1u, std::thread::hardware_concurrency());
+    const std::uint64_t budget = sw::get(sw::WARM_BUDGET_MB) << 20;
+    const std::uint64_t reserve = sw::get(sw::WARM_RESERVE_MB) << 20;
 
     std::mutex mutex;
     std::condition_variable freed;
@@ -7835,8 +7752,7 @@ void warm_fspx_pipelines(DeviceState& device) {
     for (auto& t : pool) t.join();
     BT_INFO("warm", "%zu FSPX pipelines compiled in %.0f s, %zu failed\n", jobs.size() - failed.load(),
             double(GetTickCount64() - start) / 1000.0, failed.load());
-    const char* exit = std::getenv("BOOTYTRAP_WARM_EXIT");
-    if (exit && *exit == '1') {
+    if (sw::get(sw::WARM_EXIT)) {
         BT_INFO("warm", "ending the process (BOOTYTRAP_WARM_EXIT=1) after giving the shader cache 15 s\n");
         std::fflush(stdout);
         std::fflush(stderr);
@@ -7851,9 +7767,8 @@ void warm_fspx_pipelines(DeviceState& device) {
 // s4, s5) and heap all in one zeroed buffer, then the process ends. Whether the waves of a pipeline launch at all,
 // without the game (sp207-sp211: fspx/2ef0991b's ExecuteIndirect never drained, SPI busy, no wave active)
 void probe_fspx_dispatch(DeviceState& device) {
-    const char* spec = std::getenv("BOOTYTRAP_PROBE_FSPX_ALONE");
-    if (!spec || !*spec) return;
-    std::string prefix = spec;
+    if (!sw::is_set(sw::PROBE_FSPX_ALONE)) return;
+    std::string prefix = sw::get(sw::PROBE_FSPX_ALONE);
     std::uint32_t groups[3] = {79, 1, 1};
     if (const auto at = prefix.find('@'); at != std::string::npos) {
         std::sscanf(prefix.c_str() + at + 1, "%u,%u,%u", &groups[0], &groups[1], &groups[2]);
@@ -8007,8 +7922,8 @@ void probe_fspx_dispatch(DeviceState& device) {
 // address) is dispatched 79x1x1; at 1.5 s the log names it as a stalled list, which makes run-game.sh dump the waves
 // with umr; at 5 s the flag is set and the dispatch must finish. Checks that umr lists running waves on this device
 void probe_spin_dispatch(DeviceState& device) {
-    const char* path = std::getenv("BOOTYTRAP_PROBE_SPIN");
-    if (!path || !*path) return;
+    if (!sw::is_set(sw::PROBE_SPIN)) return;
+    const char* path = sw::get(sw::PROBE_SPIN).c_str();
     const auto finish = [](int code) {
         std::fflush(stdout);
         std::fflush(stderr);
@@ -8639,9 +8554,8 @@ public:
         std::string stage_names;
         for (const Recipe::Code& code : recipe_.codes)
             if (code.entry) stage_names += code.entry->name + " ";
-        const auto debug_match = [&](const char* variable) {
-            const char* v = std::getenv(variable);
-            for (std::string rest = v ? v : ""; !rest.empty();) {
+        const auto debug_match = [&](const std::string& parts) {
+            for (std::string rest = parts; !rest.empty();) {
                 const std::size_t comma = rest.find(',');
                 const std::string part = rest.substr(0, comma);
                 if (!part.empty() && stage_names.find(part) != std::string::npos) return true;
@@ -8649,8 +8563,8 @@ public:
             }
             return false;
         };
-        const bool debug_cull_none = debug_match("BOOTYTRAP_PIPE_CULL_NONE");
-        const bool debug_depth_always = debug_match("BOOTYTRAP_PIPE_DEPTH_ALWAYS");
+        const bool debug_cull_none = debug_match(sw::get(sw::PIPE_CULL_NONE));
+        const bool debug_depth_always = debug_match(sw::get(sw::PIPE_DEPTH_ALWAYS));
         if (debug_cull_none) raster.cullMode = VK_CULL_MODE_NONE;
         if (debug_cull_none || debug_depth_always)
             BT_INFO("d3d12", "debug pipeline state for %s:%s%s\n", stage_names.c_str(),
@@ -10475,9 +10389,7 @@ public:
         r32_uint_e5_views.store(state_.r32_uint_lists_e5(), std::memory_order_relaxed);
         memory_properties(info.physical, &state_.memory);
         {
-            char text[4] = {};
-            size_t length = 0;
-            const bool sysmem = getenv_s(&length, text, "BOOTYTRAP_UPLOAD_SYSMEM") == 0 && length > 1 && text[0] != '0';
+            const bool sysmem = sw::get(sw::UPLOAD_SYSMEM);
             state_.upload_in_vram = bootytrap::resizable_bar(state_.memory) && !sysmem;
             BT_INFO("d3d12", "upload heaps in %s\n",
                          state_.upload_in_vram ? "VRAM (DEVICE_LOCAL | HOST_VISIBLE, Resizable BAR)"
@@ -10551,7 +10463,7 @@ public:
                     return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
                 });
         }
-        if (const char* w = std::getenv("BOOTYTRAP_WINDOW"); w && w[0] == '1' && state_.context->loaded())
+        if (sw::get(sw::WINDOW) && state_.context->loaded())
             create_window();
         if (info.buffer_device_address && state_.context->loaded() && !create_arena())
             BT_WARN("d3d12", "the GPU address arena could not be created\n");
@@ -10799,12 +10711,7 @@ public:
             std::lock_guard lock(state_.descriptor_mutex);
             return state_.bindless ? state_.bindless->set() : VK_NULL_HANDLE;
         });
-        {
-            char text[8] = {};
-            size_t length = 0;
-            state_.bindless_legacy_idle = getenv_s(&length, text, "BOOTYTRAP_BINDLESS_IDLE_WAIT") == 0 && length > 1 &&
-                                          text[0] != '0';
-        }
+        state_.bindless_legacy_idle = sw::read(sw::BINDLESS_IDLE_WAIT);  // d3d12_bindless_churn_test sets it per device
         state_.context->set_bindless_commit([this](bool submitted) {
             std::lock_guard lock(state_.descriptor_mutex);
             if (state_.bindless) state_.bindless->table_upload_result(submitted);
@@ -10824,8 +10731,7 @@ public:
             BT_INFO("d3d12", "GPU window: the device lacks capture/replay addresses or sparse buffers\n");
             return false;
         }
-        const char* gb = std::getenv("BOOTYTRAP_WINDOW_GB");
-        const VkDeviceSize want = VkDeviceSize(gb ? std::strtoull(gb, nullptr, 10) : 72) << 30;
+        const VkDeviceSize want = VkDeviceSize(sw::get(sw::WINDOW_GB)) << 30;
         const std::size_t count = std::size_t((want + DeviceState::Window::kBuffer - 1) / DeviceState::Window::kBuffer);
         VkBufferCreateInfo info = state_.sparse_buffer_info(DeviceState::Window::kBuffer);
         info.flags |= VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
@@ -10895,10 +10801,7 @@ public:
         if (vk.vkCreateSemaphore(state_.info.device, &semaphore, nullptr, &window.progress) != VK_SUCCESS)
             return give_up("no timeline semaphore");
         window.arena_bound = arena.size / DeviceState::Window::kPage * DeviceState::Window::kPage;
-        char bind_all[4] = {};
-        std::size_t bind_all_length = 0;
-        window.bind_all = getenv_s(&bind_all_length, bind_all, "BOOTYTRAP_WINDOW_BIND_ALL") == 0 && bind_all_length > 1 &&
-                          bind_all[0] != '0';
+        window.bind_all = sw::get(sw::WINDOW_BIND_ALL);
         if (window.bind_all) BT_INFO("d3d12", "GPU window: every mapped page bound (BOOTYTRAP_WINDOW_BIND_ALL)\n");
         window.arena_pending = true;
         window.arena_own_buffer = arena.buffer;
@@ -10919,16 +10822,15 @@ public:
     bool create_arena() {
         auto& vk = state_.context->vk;
         if (!vk.vkGetBufferDeviceAddress) return false;
-        char text[16] = {};
-        size_t length = 0;
-        const bool set = getenv_s(&length, text, "BOOTYTRAP_ARENA_MB") == 0 && length > 1;
+        const std::string megabytes = std::to_string(sw::get(sw::ARENA_MB));
+        const char* const asked = sw::is_set(sw::ARENA_MB) ? megabytes.c_str() : nullptr;
         bootytrap::ArenaLimits limits{state_.info.max_buffer_size, state_.info.max_memory_allocation_size};
         // With the window the arena's memory is bound in its first buffer, so it fits there.
         if (!state_.window.buffers.empty())
             limits.max_buffer_size = limits.max_buffer_size
                                          ? std::min<VkDeviceSize>(limits.max_buffer_size, DeviceState::Window::kBuffer)
                                          : DeviceState::Window::kBuffer;
-        bootytrap::ArenaSize size = bootytrap::decide_arena_size(set ? text : nullptr, limits);
+        bootytrap::ArenaSize size = bootytrap::decide_arena_size(asked, limits);
         auto& arena = state_.arena;
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = size.bytes;
@@ -10958,7 +10860,7 @@ public:
         // maxMemoryAllocationSize, make the buffer smaller by that much once.
         if (limits.max_allocation_size && requirements.size > limits.max_allocation_size) {
             vk.vkDestroyBuffer(state_.info.device, arena.buffer, nullptr);
-            size = bootytrap::decide_arena_size(set ? text : nullptr, limits, requirements.size - info.size);
+            size = bootytrap::decide_arena_size(asked, limits, requirements.size - info.size);
             info.size = size.bytes;
             if (!create_buffer()) return false;
             if (requirements.size > limits.max_allocation_size) {
@@ -10974,9 +10876,7 @@ public:
                          static_cast<unsigned long long>(size.requested >> 20), bootytrap::arena_cap_name(size.capped));
         // With the window and placed mapping the arena is backed chunk by chunk as its ranges are handed out
         // (ensure_backed); BOOTYTRAP_ARENA_LAZY=0 keeps the whole of it in memory from the start.
-        char lazy_text[4] = {};
-        length = 0;
-        const bool lazy_off = getenv_s(&length, lazy_text, "BOOTYTRAP_ARENA_LAZY") == 0 && length > 1 && lazy_text[0] == '0';
+        const bool lazy_off = !sw::get(sw::ARENA_LAZY);
         if (!lazy_off && state_.info.map_memory_placed && vk.vkMapMemory2KHR && !state_.window.buffers.empty()) {
             constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             const std::uint32_t usable = requirements.memoryTypeBits & state_.window.memory_types;
@@ -11003,9 +10903,7 @@ public:
                     state_.reserve_runtime_blocks(std::min<VkDeviceSize>(arena.size / 4, VkDeviceSize(512) << 20));
                     g_arena_state = &state_;
                     arena.peak_end = kArenaReserved;
-                    char log[4] = {};
-                    length = 0;
-                    arena.log = getenv_s(&length, log, "BOOTYTRAP_ARENA_LOG") == 0 && length > 1 && log[0] != '0';
+                    arena.log = sw::get(sw::ARENA_LOG);
                     state_.context->set_heap_base(arena.address);
                     state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
                     state_.context->set_arena(arena.buffer, arena.size);
@@ -11044,9 +10942,7 @@ public:
         state_.reserve_runtime_blocks(std::min<VkDeviceSize>(arena.size / 4, VkDeviceSize(512) << 20));
         g_arena_state = &state_;
         arena.peak_end = kArenaReserved;
-        char log[4] = {};
-        length = 0;
-        arena.log = getenv_s(&length, log, "BOOTYTRAP_ARENA_LOG") == 0 && length > 1 && log[0] != '0';
+        arena.log = sw::get(sw::ARENA_LOG);
         state_.context->set_heap_base(arena.address);
         state_.context->set_zero_page(arena.buffer, 0, kArenaReserved);
         state_.context->set_arena(arena.buffer, arena.size);
@@ -11690,7 +11586,7 @@ public:
                              int(RootArgumentLayout::kUnboundedTableDescriptors));
             }
             layout.parameters.back().table_descriptors = reach;
-            static const bool describe = std::getenv("BOOTYTRAP_DIAG_DIR") != nullptr;  // DEBUG, uncommitted
+            static const bool describe = sw::is_set(sw::DIAG_DIR);  // DEBUG, uncommitted
             if (describe && parsed.sig.params[i].type == rt::rootsig::ParamType::Table) {
                 std::string ranges;
                 for (const rt::rootsig::DescriptorRange& range : parsed.sig.params[i].ranges)
@@ -11706,7 +11602,7 @@ public:
         register_static_samplers(parsed.sig);
         auto* signature = new RootSignature(
             std::move(layout), bootytrap::sha256_hex({static_cast<const std::uint8_t*>(blob), size}));
-        if (std::getenv("BOOTYTRAP_DIAG_DIR")) {  // DEBUG, uncommitted: which object the lines above describe
+        if (sw::is_set(sw::DIAG_DIR)) {  // DEBUG, uncommitted: which object the lines above describe
             std::string tables;
             for (std::size_t i = 0; i < signature->layout().parameters.size(); ++i)
                 tables += " p" + std::to_string(i) + ":" +
@@ -12908,10 +12804,7 @@ public:
             }
             // A GPU-written texture on slab pages shares them (bind_shared_target); BOOTYTRAP_SHARED_TARGETS=0: own
             // memory, as before (h34: 1,175 targets shared, the layer's textures 5.2 -> 2.3 GB, picture correct)
-            static const bool shared_targets = [] {
-                const char* v = std::getenv("BOOTYTRAP_SHARED_TARGETS");
-                return !(v && *v == '0');
-            }();
+            static const bool shared_targets = sw::get(sw::SHARED_TARGETS);
             const auto va = reinterpret_cast<std::uint64_t>(address);
             if (shared_targets && (desc.Flags & gpu_written) && rt::d3d12_xs::title_slab_backed(va, 0x10000))
                 t_shared_target_va = va;
@@ -12921,10 +12814,7 @@ public:
             t_placed_at_title = false;
             // DEBUG (BOOTYTRAP_LOG_TITLE_TARGETS=1): each GPU-written texture placed at title memory, and whether it is
             // a shared target (on slab pages, no first-use zero fill), to tie a probe's T# address to its creation
-            static const bool log_targets = [] {
-                const char* v = std::getenv("BOOTYTRAP_LOG_TITLE_TARGETS");
-                return v && *v == '1';
-            }();
+            static const bool log_targets = sw::get(sw::LOG_TITLE_TARGETS);
             if (log_targets && (desc.Flags & gpu_written)) {
                 const Resource* made_r =
                     SUCCEEDED(made) && out && *out ? Resource::from<Resource>(static_cast<ID3D12Resource*>(*out)) : nullptr;
@@ -12952,10 +12842,7 @@ public:
         // Mirrored unless BOOTYTRAP_HOST_IMPORT=1: an imported user-pointer allocation costs a walk of all its pages at
         // every submission (amdgpu validates them), and with the patched libdrm XMem's pages import too: 18 fps menus
         // in run prof3, 30 mirrored (prof4).
-        static const bool import_pages = [] {
-            const char* v = std::getenv("BOOTYTRAP_HOST_IMPORT");
-            return v && *v == '1';
-        }();
+        static const bool import_pages = sw::get(sw::HOST_IMPORT);
         const HRESULT hr = import_pages ? resource->create_host_buffer(address) : E_NOTIMPL;
         if (hr == E_INVALIDARG) {
             resource->Release();
@@ -15154,10 +15041,7 @@ void sync_table_descriptors(std::uint64_t table, std::uint32_t count) {
 
 void diff_placed_heaps() {
     if constexpr (!BT_DEBUG_ON) return;
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_HEAP_DIFF");
-        return v && *v && *v != '0';
-    }();
+    static const bool on = sw::get(sw::HEAP_DIFF);
     static std::atomic<std::uint32_t> submits{0};
     if (!on || submits.fetch_add(1, std::memory_order_relaxed) % 300) return;
     DeviceState* state = g_arena_state;
@@ -15367,16 +15251,8 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     if (create_surface(info.instance, &surface_info, nullptr, &surface) != VK_SUCCESS) return nullptr;
     // BOOTYTRAP_PRESENT_NO_TEAR=1 keeps the swapchain FIFO-only (ImmediateThresholdPercent then does nothing).
-    // Any non-empty value other than "0" turns it off.
-    bool tear_allowed = true;
-    {
-        char* value = nullptr;
-        std::size_t length = 0;
-        if (_dupenv_s(&value, &length, "BOOTYTRAP_PRESENT_NO_TEAR") == 0 && value) {
-            tear_allowed = value[0] == '\0' || std::strcmp(value, "0") == 0;
-            std::free(value);
-        }
-    }
+    // Read per presenter: xbox_present_test sets it between them.
+    const bool tear_allowed = !sw::read(sw::PRESENT_NO_TEAR);
     auto presenter = std::make_unique<bootytrap::VulkanPresenter>(*d->state().context, info.get_instance_proc,
                                                                 info.instance, info.physical, info.queue,
                                                                 info.queue_family, surface,  // owns the surface
@@ -15503,9 +15379,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     VkValidationFeaturesEXT validation_features{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
     validation_features.enabledValidationFeatureCount = 1;
     validation_features.pEnabledValidationFeatures = &sync_validation;
-    char validation[8] = {};
-    size_t length = 0;
-    if (getenv_s(&length, validation, "BOOTYTRAP_VK_VALIDATION") == 0 && length > 1 && validation[0] != '0') {
+    if (sw::get(sw::VK_VALIDATION)) {
         // Ask for the layer only when the loader lists it, and say so when it does not: an instance that cannot be
         // made because of a missing layer left the caller with "Vulkan unavailable" and no hint that validation was
         // the cause. Wine does not list the Linux loader's layers to the program and refuses an explicit request for
@@ -15686,8 +15560,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         if (!info.mesh_shader)
             BT_INFO("d3d12", "the GPU has no VK_EXT_mesh_shader: mesh-shader PSOs are unsupported\n");
         {
-            const char* v = std::getenv("BOOTYTRAP_GPL");
-            info.graphics_pipeline_library = has_gpl && has_pipeline_library && !(v && v[0] == '0');
+            info.graphics_pipeline_library = has_gpl && has_pipeline_library && sw::get(sw::GPL);
             BT_INFO("d3d12", "graphics pipeline libraries %s\n",
                     info.graphics_pipeline_library ? "on: shader stages compiled once per PSO, variants linked"
                     : has_gpl && has_pipeline_library ? "off (BOOTYTRAP_GPL=0)" : "unavailable: whole pipelines");
@@ -15700,10 +15573,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         }
         // The game's translated RT shaders read XDXR BVH4 records, which a VkAccelerationStructureKHR is not
         // (docs/d3d12_vulkan.md 4.8): build those, unless BOOTYTRAP_RT_AS=khr asks for #743's KHR builds instead.
-        char rt_as[8] = {};
-        std::size_t rt_as_length = 0;
-        const bool khr = getenv_s(&rt_as_length, rt_as, "BOOTYTRAP_RT_AS") == 0 && rt_as_length > 1 &&
-                         std::strcmp(rt_as, "khr") == 0;
+        const bool khr = sw::get(sw::RT_AS) == "khr";
         if (!khr && chosen12.bufferDeviceAddress) {
             info.xdxr_acceleration_structures = true;
             info.ray_tracing = false;  // no KHR extensions: AS resources keep their console VAs
@@ -16344,7 +16214,7 @@ void init_slabs(const VulkanDeviceInfo& info) {
     BT_INFO("title memory", "slabs ready: VRAM type %u, GTT type %u\n",
             g_slabs.memory_type(bootytrap::title_memory::Placement::vram),
             g_slabs.memory_type(bootytrap::title_memory::Placement::gtt));
-    if (const char* v = std::getenv("BOOTYTRAP_SLAB_SELFTEST"); v && *v == '1') slab_selftest();
+    if (sw::get(sw::SLAB_SELFTEST)) slab_selftest();
 }
 
 }  // namespace

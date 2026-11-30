@@ -45,6 +45,7 @@
 #include <XAsyncProvider.h>
 #include <XTaskQueue.h>
 #include "../src/log.h"
+#include "../src/switches.h"
 
 namespace {
 
@@ -168,10 +169,9 @@ std::string narrow(const std::wstring& w) {
 }
 
 fs::path save_root() {
+    if (const auto dir = bootytrap::sw::wide(bootytrap::sw::SAVE_DIR)) return fs::path(*dir);
     wchar_t buffer[MAX_PATH * 2];
-    DWORD n = GetEnvironmentVariableW(L"BOOTYTRAP_SAVE_DIR", buffer, static_cast<DWORD>(std::size(buffer)));
-    if (n > 0 && n < std::size(buffer)) return fs::path(buffer);
-    n = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
     if (n > 0 && n < std::size(buffer)) return fs::path(buffer) / L"Bootytrap" / L"saves";
     return {};
 }

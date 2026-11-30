@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "overlay_stats.h"
+#include "switches.h"
 
 namespace bootytrap::bvh_probe {
 
@@ -33,13 +34,7 @@ inline State& state() {
     return *s;
 }
 
-inline bool on() {
-    static const bool v = [] {
-        const char* e = std::getenv("BOOTYTRAP_BVH_SNAPSHOT");
-        return e && *e && *e != '0';
-    }();
-    return v;
-}
+inline bool on() { return sw::get(sw::BVH_SNAPSHOT); }
 
 constexpr std::size_t kRing = 1u << 18;
 
