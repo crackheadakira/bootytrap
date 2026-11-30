@@ -2,7 +2,7 @@
 // D3D12_MESSAGE_ID_EXECUTECOMMANDLISTS_COMMANDLISTMISMATCH, 836 in d3d12sdklayers.h). Every list type on every queue
 // type, then a batch whose second list doesn't match: nothing of it may run, so the first list's copy must not land.
 // No game files; exits 77 without a Vulkan device.
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <cstdint>
 #include <cstdio>

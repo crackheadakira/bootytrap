@@ -3,7 +3,7 @@
     python -I tools/exe_checklist.py [--gdk-calls REPORT.json]... [--out checklist.md] [--root DIR]
 
 The runtime and the docs mark what was written without the executable: `// ASSUMPTION ...` or `// ... UNVERIFIED`
-comments in runtime/src and runtime/shims (C++), and `**VERIFY:**`, `**ASSUMPTION:**` or `**UNVERIFIED:**` notes in
+comments in the runtime's source folders (C++), and `**VERIFY:**`, `**ASSUMPTION:**` or `**UNVERIFIED:**` notes in
 docs/*.md, in any case (the prose spelling `**Assumption**`, `**Unverified:**` counts too; a bold term followed by
 a dash defines it and is not a note, and a marker that does not start its line or that sits in a table row is prose,
 not a note). This collects them with their file and line, the whole comment block or list item each starts, so the
@@ -33,7 +33,8 @@ from report_paths import same_report_path  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ROOT = os.path.normpath(os.path.join(HERE, ".."))
-SOURCE_DIRS = ("runtime/src", "runtime/shims")
+SOURCE_DIRS = ("runtime/core", "runtime/memory", "runtime/d3d12", "runtime/vulkan", "runtime/shaders",
+               "runtime/diag", "runtime/platform")
 SOURCE_EXTS = (".cpp", ".h", ".hpp", ".inl")
 CODE_MARK = re.compile(r"\b(ASSUMPTION|UNVERIFIED)\b")
 # The docs spell the marker in caps (`**VERIFY:**`) and in prose (`**Assumption**`, `**Unverified:**`, `**Assumptions

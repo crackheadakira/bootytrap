@@ -6,7 +6,7 @@
 ; with tools/image_query_probe.py, SHADER-388).
 ; Run: vk_store_test cs_resinfo.spv words
 ; The T# in s[8:15] is the one of that image, as Mesa's gfx10 register database lays it out (and as
-; runtime/src/gfx10_descriptors.h writes it): word 1 = FORMAT 56 (rgba8 unorm) << 20 | (width - 1 = 15) low two bits
+; runtime/d3d12/com/gfx10_descriptors.h writes it): word 1 = FORMAT 56 (rgba8 unorm) << 20 | (width - 1 = 15) low two bits
 ; << 30, word 2 = (15 >> 2) | (height - 1 = 3) << 14, word 3 = DST_SEL x, y, z, w (0xfac) | LAST_LEVEL 4 << 16 |
 ; TYPE 9 (2D) << 28, word 5 = MAX_MIP 4 << 4. vk_store_test binds a 16x4 rgba8 image with five levels behind exactly
 ; these eight words. Thread 0 stores each result word into its own texel of the uint image (T# 0x2000...), texel

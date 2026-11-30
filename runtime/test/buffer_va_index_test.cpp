@@ -1,10 +1,10 @@
-// BufferVaIndex (runtime/src/buffer_va_index.h): the VA -> buffer lookup behind VulkanContext::buffer_at. CPU only.
+// BufferVaIndex (runtime/memory/buffer_va_index.h): the VA -> buffer lookup behind VulkanContext::buffer_at. CPU only.
 //
 // Checks fixed cases (edges, aliasing placed buffers, re-registration), then random tables against a linear scan
 // with the same rule, and prints how long a lookup takes against the linear scan over every resource it replaces.
 // `--bench` times larger tables.
 
-#include "../src/buffer_va_index.h"
+#include "memory/buffer_va_index.h"
 
 #include <chrono>
 #include <cstdint>

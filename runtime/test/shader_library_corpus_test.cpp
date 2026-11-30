@@ -1,4 +1,4 @@
-// The runtime's shader lookup (src/shader_library.h) over a translated corpus from the player's own copy.
+// The runtime's shader lookup (shaders/shader_library.h) over a translated corpus from the player's own copy.
 //
 //   BOOTYTRAP_SHADERS=<work>/shaders/spirv      the translator's output (index.json and the .spv modules)
 //   BOOTYTRAP_SHADER_DXBC=<work>/shaders/dxbc   optional; the carved DXBC containers, default <spirv>/../dxbc
@@ -19,7 +19,7 @@
 //
 // Without BOOTYTRAP_SHADERS it prints SKIP and exits 77 (SKIP_RETURN_CODE). It reads the work folder in place, writes
 // nothing, and prints counts; on a failure it names at most a few shaders, which stay on your machine.
-#include "../src/shader_library.h"
+#include "shaders/shader_library.h"
 
 #include <cstdio>
 #include <cstdlib>

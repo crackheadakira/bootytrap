@@ -1,7 +1,7 @@
 #include "predicated_copy_controls.h"
 // Record synthetic draws between the physical query boundaries emitted by the Bootytrap replay queue.
 #include "vk_test_device.h"
-#include "../src/vulkan_backend.h"
+#include "vulkan/vulkan_backend.h"
 
 #include <algorithm>
 #include <cstring>

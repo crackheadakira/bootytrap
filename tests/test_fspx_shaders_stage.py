@@ -41,7 +41,7 @@ def dll_like(*containers):
 
 
 def runtime_key(bytecode):
-    """What runtime/src/shader_library.h's compute_program() hashes: the kind-6 bytes of a container's ACCC payload,
+    """What runtime/shaders/shader_library.h's compute_program() hashes: the kind-6 bytes of a container's ACCC payload,
     or a bare program as it is."""
     if bytecode[:4] == b"DXBC":
         status, entries = fspx_unpack.parse_fspx(fspx_unpack.dxbc_parts(bytecode).get(b"ACCC", b""))

@@ -1,6 +1,6 @@
 // Synthetic GPU lifetime test: gate the queue so no predicate arena can retire before all submissions exist.
 #include "vk_test_device.h"
-#include "../src/vulkan_backend.h"
+#include "vulkan/vulkan_backend.h"
 #include <array>
 #include <cstring>
 #include <cstdio>

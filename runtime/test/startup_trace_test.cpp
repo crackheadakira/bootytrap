@@ -1,4 +1,4 @@
-// Tests for the startup trace (gta6rt --trace FILE, shims/startup_trace.h).
+// Tests for the startup trace (gta6rt --trace FILE, diag/startup_trace.h).
 //
 // Everything is synthetic: the test writes a small x86-64 DLL image with two imports, one that binds to nothing
 // (an unimplemented thunk) and kernel32!OutputDebugStringA (bound to the host), plus three functions in its .text:
@@ -23,9 +23,9 @@
 #include <string>
 #include <vector>
 
-#include "../shims/shims.h"
-#include "../shims/startup_trace.h"
-#include "../src/pe_loader.h"
+#include "core/shims.h"
+#include "diag/startup_trace.h"
+#include "core/pe_loader.h"
 
 namespace {
 

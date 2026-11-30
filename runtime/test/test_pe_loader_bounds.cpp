@@ -15,17 +15,17 @@
 #include <vector>
 
 #if __has_include("../src/pe_loader.h")
-#include "../src/pe_loader.h"
+#include "core/pe_loader.h"
 #elif __has_include("pe_loader.h")
-#include "pe_loader.h"
+#include "core/pe_loader.h"
 #endif
 
 #include "free_image_base.h"
 
 #if __has_include("../shims/shims.h")
-#include "../shims/shims.h"
+#include "core/shims.h"
 #elif __has_include("shims.h")
-#include "shims.h"
+#include "core/shims.h"
 #endif
 
 namespace {

@@ -6,9 +6,9 @@
 //      hit vs. miss; clean SKIP on GPUs without VK_KHR_acceleration_structure / VK_KHR_ray_query).
 // Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation (Core + Synchronization Validation).
 
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #include "vulkan_loader.h"
-#include "../src/vulkan_device_filter.h"
+#include "vulkan/vulkan_device_filter.h"
 
 #include <cmath>
 #include <cstdint>

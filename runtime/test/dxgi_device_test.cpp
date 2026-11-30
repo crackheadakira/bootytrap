@@ -16,8 +16,8 @@
 // Exits 77 when neither a host D3D12 device nor a Vulkan device can be made. No shaders, game data or Xbox DLLs.
 #include "vk_test_device.h"
 #include "window_station.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_xs_device.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/xs/d3d12_xs_device.h"
 
 #include <d3d12.h>
 #include <dxgi1_6.h>

@@ -86,7 +86,7 @@ No mode writes to an out parameter: a function that fills one in on success leav
 the caller sees an error and can take its own failure path. Any other value is reported and treated as `log`.
 
 Whether an import returns an `HRESULT` is decided by DLL and name alone (`classify_import` in
-`shims/registry.cpp`, where each entry names its source). The list is short on purpose and every entry was checked
+`platform/registry.cpp`, where each entry names its source). The list is short on purpose and every entry was checked
 against the public Microsoft documentation: `D3D12Create*`/`D3D12Serialize*` and the D3D12 debug/experimental
 entries, `CreateDXGIFactory*` and two DXGI functions, `XGameRuntimeInitialize`, and the GDK families `XAsync*`,
 `XTaskQueue*`, `XUser*`, `XStore*`, `XGameSave*`, `XPackage*`, `XGameUi*` minus the functions the same pages document
@@ -98,7 +98,7 @@ through it.
 
 ## PE loader
 
-`src/pe_loader.cpp` maps x86-64 images at their preferred base, or elsewhere (with relocations) when
+`core/pe_loader.cpp` maps x86-64 images at their preferred base, or elsewhere (with relocations) when
 that base is taken, copies headers and sections, applies `IMAGE_REL_BASED_DIR64` relocations, binds
 imports by name or ordinal, parses the export table, sets section protections, and registers the
 image's x64 unwind table (`.pdata`) with `RtlAddFunctionTable`, so exceptions raised in or passing
@@ -187,7 +187,7 @@ Current limits, by design:
 
 ## Shims
 
-`shims/registry.cpp` holds the static tables. The current shims are:
+`platform/registry.cpp` holds the static tables. The current shims are:
 
 - `xmem.dll` — `XMemAlloc`, `XMemFree`, the measured two-argument `XMemGetWorkingSetStatistics(kind, out)`, and the
   measured three-argument
@@ -205,20 +205,20 @@ Current limits, by design:
   `D3D12CreateRootSignatureDeserializer`, with the console root-signature high byte (`0x03000000`)
   cleared on a copy before forwarding to the PC `d3d12.dll`. `D3D12XboxCreateDevice` wraps a device in
   the measured-slot Xbox-ABI proxy: the host PC `ID3D12Device` by default, or the Vulkan-backed device
-  (`shims/d3d12_vulkan_device.cpp`) when `BOOTYTRAP_D3D12=vulkan` is set and the runtime was built with the
+  (`d3d12/vk/d3d12_vulkan_device.cpp`) when `BOOTYTRAP_D3D12=vulkan` is set and the runtime was built with the
   Vulkan SDK and Python 3. The Vulkan device covers command submission, descriptor heaps, render-target and
   depth views, committed resources and copies (uploads, readbacks, BC textures), root signatures, graphics and
   compute pipeline states, draws, dispatches and `ExecuteIndirect`; see `docs/d3d12_vulkan.md` for what is
   missing.
 
 - `dstorage_xs.dll` / `xcrdapi.dll` / `dstorage.dll` — `DStorageGetFactory`: the console DirectStorage API
-  (`shims/dstorage.cpp`, declarations in `shims/dstorage_xs_abi.h`). Files open through the `GAME:` mapping and the
+  (`platform/dstorage.cpp`, declarations in `platform/dstorage_xs_abi.h`). Files open through the `GAME:` mapping and the
   overlay; each queue reads file or memory ranges into memory in order on its own worker thread and reports through
   status arrays, `ID3D12Fence` signals and events. zlib, BCPack, swizzle and physical-page requests are not done yet.
   See [docs/directstorage.md](../docs/directstorage.md) for the ABI evidence and what is unverified.
 
 - `gameinput.dll` / `xgameruntime.dll` — `GameInputCreate`: the v0 GameInput API for gamepads on SDL3
-  (`shims/gameinput.cpp`), so any controller SDL supports works, with rumble, Xbox trigger rumble, force feedback
+  (`platform/gameinput.cpp`), so any controller SDL supports works, with rumble, Xbox trigger rumble, force feedback
   and trigger haptics where SDL opens the pad as a haptic device, and on a DualSense adaptive-trigger effects and the
   lightbar. Optional and CMake-only: built when an installed SDL3 is found,
   or with `-DBOOTYTRAP_SDL3_FETCH=ON` to download the pinned release; nothing is downloaded otherwise, and the
@@ -227,7 +227,7 @@ Current limits, by design:
 
 ### What `xgameruntime.dll` reports: environment overrides
 
-The `xgameruntime` shim (`shims/xgameruntime.cpp`) answers the title's questions about the console and its package
+The `xgameruntime` shim (`platform/xgameruntime.cpp`) answers the title's questions about the console and its package
 with fixed values. Five environment variables change an answer, for trying another of the title's code paths. Each
 is read on every call, and a value that is empty or too long for its buffer is ignored.
 `tests/test_docs_env_vars.py` fails when the runtime or `make_game.py` reads a `BOOTYTRAP_*` variable that no
@@ -312,7 +312,7 @@ The PE-loader and Bink-decode tests that need the retail package are optional: w
 `BOOTYTRAP_GAME_DIR` (and, for Bink, `BOOTYTRAP_MOVIE`) is unset they print `SKIP` and exit 0. They read
 the files in place and never copy or commit game data.
 
-`shader_library_corpus_test` runs the D3D12 layer's shader lookup (`src/shader_library.h`) over a work folder
+`shader_library_corpus_test` runs the D3D12 layer's shader lookup (`shaders/shader_library.h`) over a work folder
 that `make_game.py --stages shaders` built from your copy. With `BOOTYTRAP_SHADERS=<work>/shaders/spirv` it takes
 every container in `<work>/shaders/dxbc` (or `BOOTYTRAP_SHADER_DXBC`), inflates its FSSM program and looks it up
 under the stage its DXIL program header names. Each container has to find its own `index.json` entry and a
@@ -322,7 +322,7 @@ It prints counts only; on the 1.0.2.1 corpus all 26,503 containers resolve.
 
 ## Current limits
 
-`gta6rt --run <exe> [-- args]` runs an executable's entry point inside the runtime (`shims/process.cpp` gives it its
+`gta6rt --run <exe> [-- args]` runs an executable's entry point inside the runtime (`core/process.cpp` gives it its
 own command line and turns its `exit` into the end of the run); CTest's `run_tiny_game` does that with a stand-in game.
 The game's `atexit` handlers and static destructors go to a table of the run's own (the CRT's process-wide one is
 shared with gta6rt): `exit` and a return from `main` run them newest first before the run ends, `_cexit` runs them and
@@ -379,7 +379,7 @@ Share only the lines prefixed with `[d3d12-trace]`. Other runtime diagnostics ar
 ### Startup trace: `--trace FILE`
 
 `--trace FILE` (with `--dry-run`, `--init` or `--run`, before the `--` separator) writes one JSON object per line
-to FILE, flushed per event so the file survives a crash ([shims/startup_trace.h](shims/startup_trace.h)). FILE must
+to FILE, flushed per event so the file survives a crash ([diag/startup_trace.h](diag/startup_trace.h)). FILE must
 not exist yet: the trace is created before the loader reads anything, so gta6rt refuses an existing path (exit code 2)
 rather than risk truncating an input such as the image. The file is UTF-8; `OutputDebugStringA` text is converted
 from the ANSI code page.

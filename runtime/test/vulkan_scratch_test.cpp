@@ -1,9 +1,9 @@
-// Unit tests for ScratchBuffers (runtime/src/vulkan_scratch.h). CPU-only, no Vulkan instance and no GPU:
+// Unit tests for ScratchBuffers (runtime/vulkan/vulkan_scratch.h). CPU-only, no Vulkan instance and no GPU:
 // synthetic device procs exercise alignment, minimum chunk size, failure cleanup, retire/collect/forget, and spare cap.
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
-#include "../src/vulkan_scratch.h"
+#include "vulkan/vulkan_scratch.h"
 
 #include <cstdint>
 #include <cstdio>

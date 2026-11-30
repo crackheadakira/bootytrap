@@ -21,9 +21,9 @@
 
 #include <wrl/client.h>
 
-#include "d3d12_trace.h"
-#include "d3d12_xs_device.h"
-#include "shims.h"
+#include "d3d12/com/d3d12_trace.h"
+#include "d3d12/xs/d3d12_xs_device.h"
+#include "core/shims.h"
 
 namespace {
 

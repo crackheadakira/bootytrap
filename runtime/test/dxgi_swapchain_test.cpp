@@ -1,16 +1,16 @@
 // Real Win32 HWND GPU test for the Vulkan-backed IDXGIFactory7 / IDXGISwapChain3 COM shim
-// (runtime/shims/dxgi_swapchain.h, runtime/shims/dxgi_com.{h,cpp}).
+// (runtime/platform/dxgi_swapchain.h, runtime/platform/dxgi_com.{h,cpp}).
 // No shaders or game data. Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation
 // (Core + Synchronization Validation); any validation error fails the test.
 #ifndef VK_USE_PLATFORM_WIN32_KHR
 #define VK_USE_PLATFORM_WIN32_KHR
 #endif
 
-#include "../shims/d3d12_com.h"
-#include "../shims/dxgi_com.h"
+#include "d3d12/com/d3d12_com.h"
+#include "platform/dxgi_com.h"
 #include "vulkan_loader.h"
 #include "window_station.h"
-#include "../src/vulkan_device_filter.h"
+#include "vulkan/vulkan_device_filter.h"
 
 #include <cmath>
 #include <cstdint>

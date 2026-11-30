@@ -1,6 +1,6 @@
 // Legal D3D12 no-op copies must not poison Close or emit invalid Vulkan copy commands.
 // Synthetic resources and native host WARP comparator; no game content.
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #include <dxgi1_4.h>
 #include <cstdio>
 #include <cstring>

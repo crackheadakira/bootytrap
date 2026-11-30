@@ -18,12 +18,12 @@
 // never the file name. Nothing is written anywhere: every comparison is in
 // memory, so no game data can end up in the repo or in %TEMP%.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_xs_device.h"
-#include "../shims/xbox_present.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/xs/d3d12_xs_device.h"
+#include "d3d12/xs/xbox_present.h"
 
-#include "../shims/shims.h"
-#include "../src/pe_loader.h"
+#include "core/shims.h"
+#include "core/pe_loader.h"
 
 #include <windows.h>
 
@@ -189,7 +189,7 @@ RGB decoded_at(const std::vector<uint8_t>& bgra, UINT w, UINT x, UINT y) {
 // normalized coordinates onto the source with CLAMP_TO_EDGE (so a sample outside
 // the frame repeats the edge texel) and then filters: linearly when the source
 // format reports VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT, the nearest
-// texel otherwise, which is the presenter's choice (runtime/src/vulkan_present.h,
+// texel otherwise, which is the presenter's choice (runtime/vulkan/vulkan_present.h,
 // blit_filter). At 1:1 the centre lands on a texel centre and this reduces to
 // decoded_at(x, y).
 RGB sampled_at(const std::vector<uint8_t>& bgra, UINT W, UINT H, UINT ew, UINT eh, UINT x, UINT y, bool linear) {
@@ -567,7 +567,7 @@ int main() {
 
         // The presenter filters a scaling blit linearly when the source format
         // reports linear filtering and takes the nearest texel otherwise
-        // (runtime/src/vulkan_present.h, blit_filter). Mirror that query so the
+        // (runtime/vulkan/vulkan_present.h, blit_filter). Mirror that query so the
         // expected pixels follow the filter the blit actually used.
         VkFormatProperties source_properties{};
         d.instance_fn<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties")(

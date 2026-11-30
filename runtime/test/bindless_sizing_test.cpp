@@ -4,7 +4,7 @@
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
-#include "../src/vulkan_bindless.h"
+#include "vulkan/vulkan_bindless.h"
 
 #include <cstdio>
 

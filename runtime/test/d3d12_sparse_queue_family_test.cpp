@@ -2,7 +2,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #include <wrl/client.h>
 #include <algorithm>
 #include <cstdint>

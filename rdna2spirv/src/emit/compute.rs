@@ -571,7 +571,7 @@ pub fn compute_module(
     })
 }
 
-// s0..s31, then heap_base and code_base as dword pairs: runtime/src/vulkan_replay.h ShaderUserData; with
+// s0..s31, then heap_base and code_base as dword pairs: runtime/vulkan/vulkan_replay.h ShaderUserData; with
 // `thread_limit` the thread counts in dwords 36..38 and a pad dword (160 bytes)
 fn push_block(m: &mut Module, t: &Types, thread_limit: bool) -> Id {
     // Its own type: the stride decoration must not reach another uint[32] (LDS, a Workgroup array, has none)

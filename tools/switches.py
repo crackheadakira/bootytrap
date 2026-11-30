@@ -1,11 +1,11 @@
-"""The runtime's switch definitions (runtime/src/switches.def) and the checks around them.
+"""The runtime's switch definitions (runtime/core/switches.def) and the checks around them.
 
     python -I tools/switches.py docs     # rewrite docs/switches.md from the definitions
     python -I tools/switches.py check    # raw environment reads outside switches.h, undefined names, stale docs
 
-Every BOOTYTRAP_* variable the runtime reads is defined once in switches.def and read through runtime/src/switches.h.
-`check` fails on a getenv / getenv_s / GetEnvironmentVariable of a BOOTYTRAP_ name anywhere else in runtime/src and
-runtime/shims (the allowed exceptions are listed in RAW_READS_ALLOWED), on a sw::NAME or BOOTYTRAP_NAME literal that has
+Every BOOTYTRAP_* variable the runtime reads is defined once in switches.def and read through runtime/core/switches.h.
+`check` fails on a getenv / getenv_s / GetEnvironmentVariable of a BOOTYTRAP_ name anywhere else in the runtime's
+source folders (the allowed exceptions are listed in RAW_READS_ALLOWED), on a sw::NAME or BOOTYTRAP_NAME literal that has
 no definition, and on a docs/switches.md that the definitions no longer produce.
 """
 import os
@@ -13,9 +13,10 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEF = os.path.join(ROOT, "runtime", "src", "switches.def")
+DEF = os.path.join(ROOT, "runtime", "core", "switches.def")
 DOCS = os.path.join(ROOT, "docs", "switches.md")
-CODE_DIRS = ("runtime/src", "runtime/shims")
+CODE_DIRS = ("runtime/core", "runtime/memory", "runtime/d3d12", "runtime/vulkan", "runtime/shaders", "runtime/diag",
+             "runtime/platform")
 STRING = r'"((?:[^"\\]|\\.)*)"'
 ENTRY = re.compile(r"SWITCH\(\s*(\w+)\s*,\s*(\w+)\s*,\s*" + STRING + r"\s*,\s*(\w+)\s*,\s*" + STRING + r"\s*\)", re.S)
 CATEGORIES = ("capture", "diag", "probe", "memory", "pipeline", "shaders", "queue", "present", "platform", "input",
@@ -24,10 +25,10 @@ TYPES = ("flag", "u64", "f64", "hex", "str")
 # Reads that stay raw: log.h bootstraps the log the registry warns through, and the internal handshakes are read by the
 # runtime before or around its own environment setup.
 RAW_READS_ALLOWED = {
-    "runtime/src/switches.h": None,
-    "runtime/src/log.h": {"BOOTYTRAP_LOG", "BOOTYTRAP_CAPTURE_DIR"},
-    "runtime/src/base_reservation.h": {"BOOTYTRAP_BASE_RESERVED"},
-    "runtime/shims/process.cpp": {"BOOTYTRAP_RT_ENV_INIT"},
+    "runtime/core/switches.h": None,
+    "runtime/core/log.h": {"BOOTYTRAP_LOG", "BOOTYTRAP_CAPTURE_DIR"},
+    "runtime/core/base_reservation.h": {"BOOTYTRAP_BASE_RESERVED"},
+    "runtime/core/process.cpp": {"BOOTYTRAP_RT_ENV_INIT"},
 }
 # BOOTYTRAP_ names in the code that are neither switches nor macros
 NOT_SWITCHES = {"BOOTYTRAP_AGGREGATE_DEVICE_ID"}  # gameinput's aggregate device id string
@@ -51,7 +52,7 @@ def definitions(path=DEF):
 
 def render(defs):
     lines = ["# Runtime switches", "",
-             "Generated from `runtime/src/switches.def` by `python -I tools/switches.py docs`; edit the definitions, "
+             "Generated from `runtime/core/switches.def` by `python -I tools/switches.py docs`; edit the definitions, "
              "not this page.", "",
              "Flags are on when set to anything but empty, `0`, `false` or `off`; an empty value counts as unset. "
              "Numbers are decimal unless the type is `hex`.", ""]

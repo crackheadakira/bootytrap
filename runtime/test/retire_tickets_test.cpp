@@ -1,5 +1,5 @@
 // CPU-only regression: independent queues can finish in the opposite order to host submission.
-#include "../src/retire_tickets.h"
+#include "vulkan/retire_tickets.h"
 
 #include <array>
 #include <cstdint>

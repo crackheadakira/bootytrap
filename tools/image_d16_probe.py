@@ -93,7 +93,7 @@ def geometry(dim, fmt):
 
 def image_words(dim, fmt):
     """The 8 words of a linear, one-mip GFX10.3 T# with the base address left zero (the kernel adds it).
-    Field positions as runtime/src/gfx10_descriptors.h lists them; a 1D or 2D image carries its pitch - 1 in WORD4
+    Field positions as runtime/d3d12/com/gfx10_descriptors.h lists them; a 1D or 2D image carries its pitch - 1 in WORD4
     DEPTH (GFX10.3 linear), an array its last layer and a 3D image its depth - 1."""
     kind, _, _, _ = DIMS[dim]
     code = FORMATS[fmt][0]

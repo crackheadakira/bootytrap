@@ -14,7 +14,7 @@
 #include <cstdio>
 #include <vector>
 
-#include "root_signature.h"
+#include "d3d12/com/root_signature.h"
 
 namespace {
 

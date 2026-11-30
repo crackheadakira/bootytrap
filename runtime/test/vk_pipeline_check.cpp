@@ -51,8 +51,8 @@
 #include "pipeline_cache_snapshot.h"
 #include "large_module_gate.h"
 #include "pipeline_summary.h"
-#include "../src/spirv_words.h"
-#include "../src/subgroup_size.h"
+#include "shaders/spirv_words.h"
+#include "d3d12/com/subgroup_size.h"
 
 #include <algorithm>
 #include <array>

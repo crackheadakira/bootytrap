@@ -2,7 +2,7 @@
 // address arena places every buffer) writes that range, not the start of the VkBuffer. UavView::offset is relative to
 // the resource, as copies and atomic copies already treat it. No Vulkan loader, GPU or game data: the transfer
 // functions are fakes that record the ranges they are given.
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 #include <array>
 #include <bit>
 #include <cstdint>

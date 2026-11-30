@@ -2,7 +2,7 @@
 // A pixel shader that does an image atomic, written to the translator's runtime contract (docs/design.md, "User
 // data" and "Images"), standing in for a translated one in d3d12_stores_atomics_test. The translator declares the
 // storage images of such a shader without NonWritable; this one does the same (no `readonly`), at the binding set 0
-// has for the R32ui views the atomic instructions use (binding 4, src/vulkan_bindless.h). Outside a compute shader
+// has for the R32ui views the atomic instructions use (binding 4, vulkan/vulkan_bindless.h). Outside a compute shader
 // Vulkan allows that only on a device with fragmentStoresAndAtomics (VUID-RuntimeSpirv-NonWritable-06340).
 // The test creates the pipeline and never draws with it: index 0 is the set's fallback view.
 #extension GL_EXT_nonuniform_qualifier : require

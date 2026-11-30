@@ -3,7 +3,7 @@
 // PredicateReducer::capture's compute dispatch is suppressed inside an active conditional rendering scope.
 // Check that emit() suspends conditional rendering around vkCmdUpdateBuffer for every write mode and restores
 // it so subsequent predicated commands remain gated. No GPU or game data.
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 #include <cstdint>
 #include <cstdio>
 #include <string>

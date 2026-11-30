@@ -1,5 +1,5 @@
 // VulkanQueue / VulkanContext query-state synchronization and failed-submit wait preservation regressions
-// (runtime/src/vulkan_backend.h):
+// (runtime/vulkan/vulkan_backend.h):
 //   1. VulkanContext::remove_query_pool() must serialize with tracker_mutex_ so an in-flight VulkanQueue::execute()
 //      that already unlocked resource_mutex_ cannot suffer a use-after-free in QueryReplay::commit().
 //   2. VulkanQueue::execute() must acquire tracker_mutex_ before QueryReplay::plan() so concurrent queues see
@@ -8,7 +8,7 @@
 //   4. Concurrent multi-queue query End/Resolve + add/remove_query_pool stress with zero Vulkan validation errors.
 // Skips with exit code 77 when no Vulkan 1.3 device is available. No game data.
 #include "vk_test_device.h"
-#include "../src/vulkan_backend.h"
+#include "vulkan/vulkan_backend.h"
 
 #include <atomic>
 #include <chrono>

@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "pe_loader.h"
+#include "core/pe_loader.h"
 
 namespace {
 namespace fs = std::filesystem;

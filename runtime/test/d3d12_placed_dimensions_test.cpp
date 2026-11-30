@@ -6,7 +6,7 @@
 //     array, and back out, come back unchanged.
 // No game data or shaders. BOOTYTRAP_VK_VALIDATION=1 adds VK_LAYER_KHRONOS_validation to the layer's device.
 #include "host_wine.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #include <dxgi1_4.h>
 
 #include <cstdint>

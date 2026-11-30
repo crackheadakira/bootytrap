@@ -120,7 +120,7 @@ to it holds the same save. The wrapper's header is the only place the autosave's
 
 ## Importing into the runtime
 
-The runtime's offline `XGameSaveImpl` (`runtime/shims/xgameruntime_gamesave.cpp`,
+The runtime's offline `XGameSaveImpl` (`runtime/platform/xgameruntime_gamesave.cpp`,
 [runtime_imports.md](runtime_imports.md)) keeps `XGameSave` data in
 `BOOTYTRAP_SAVE_DIR\local-user\<container>\<blob>`, defaulting to `%LOCALAPPDATA%\Bootytrap\saves`, with names
 %-encoded. `python -I tools/saves.py import <save folder>... [--out DIR] [--map OLD=CONTAINER/BLOB] [--with-packed]`

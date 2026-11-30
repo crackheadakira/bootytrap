@@ -3,7 +3,7 @@
 // answer, also the ones that arrive while that first read is in progress. Each round makes a new D3D12 device on the
 // same Vulkan device (cheap), so each round has a first use. No shaders or game data.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <atomic>
 #include <chrono>

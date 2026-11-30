@@ -6,7 +6,7 @@
 // render-target clear. Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation; any validation error
 // fails the test.
 #include "vk_test_device.h"
-#include "../src/vulkan_backend.h"
+#include "vulkan/vulkan_backend.h"
 
 #include <array>
 #include <atomic>

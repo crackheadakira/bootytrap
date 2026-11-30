@@ -1,7 +1,7 @@
 # Bink 2 decode through `rt::Loader`
 
 `bink_decode_test.cpp` is an optional Windows test that maps the package's `Bink2Scarlett.dll` with `rt::Loader`,
-checks that `xmem.dll!XMemAlloc`/`XMemFree` bind to `runtime/shims/xmem.cpp` (the IAT slot is compared with
+checks that `xmem.dll!XMemAlloc`/`XMemFree` bind to `runtime/memory/xmem.cpp` (the IAT slot is compared with
 `rt::shims::find`), and decodes a `.bk2` through the loader's export map.
 
 It runs only when both variables are set:

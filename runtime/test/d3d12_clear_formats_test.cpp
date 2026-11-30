@@ -6,7 +6,7 @@
 // usage. A format the layer cannot create yet is listed as "not exposed" and does not fail the test; any other
 // difference does.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #include <dxgi1_4.h>
 #include <array>
 #include <cstdio>

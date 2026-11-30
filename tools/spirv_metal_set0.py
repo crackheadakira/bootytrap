@@ -7,7 +7,7 @@ set 0 (sampled images at binding 0, samplers at 1, more image arrays at 3+) it c
 path only (the Vulkan module and layout stay as they are):
 
 - each set-0 runtime descriptor array becomes a sized array with that binding's capacity from
-  runtime/src/vulkan_bindless.h (`bindings`), and
+  runtime/vulkan/vulkan_bindless.h (`bindings`), and
 - each set-0 Binding becomes the first ID of its range: the capacities of all lower bindings added up.
 
 Convert the result with `spirv-cross --msl --msl-argument-buffers --msl-argument-buffer-tier 1
@@ -23,7 +23,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BINDLESS_H = os.path.join(ROOT, "runtime", "src", "vulkan_bindless.h")
+BINDLESS_H = os.path.join(ROOT, "runtime", "vulkan", "vulkan_bindless.h")
 
 
 def capacities(path=BINDLESS_H):

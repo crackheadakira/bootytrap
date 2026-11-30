@@ -1,5 +1,5 @@
 // Preparation-only checks: no Vulkan calls, loader, shaders, GPU or game data.
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 #include <cstdio>
 #define EXPECT(x) do { if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);return 1;} }while(0)
 // Non-null capability markers; prepare() never calls these entry points. Nothing is emitted by this test.

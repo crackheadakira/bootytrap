@@ -19,9 +19,9 @@
 #include <thread>
 #include <vector>
 
-#include "file_system.h"
-#include "shims.h"
-#include "startup_trace.h"
+#include "platform/file_system.h"
+#include "core/shims.h"
+#include "diag/startup_trace.h"
 
 namespace {
 

@@ -1,6 +1,6 @@
 // Synthetic byte-copy, forced descriptor windows and pending-submit lifetime regression. No game data.
 #include "vk_test_device.h"
-#include "../src/vulkan_backend.h"
+#include "vulkan/vulkan_backend.h"
 #include <array>
 #include <cstring>
 #include <cstdio>

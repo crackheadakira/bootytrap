@@ -18,7 +18,7 @@ import argparse
 import json
 import sys
 
-# Packing order mirrors runtime/src/root_signature.{h,cpp}: constants take
+# Packing order mirrors runtime/d3d12/com/root_signature.{h,cpp}: constants take
 # NumValues dwords, root descriptors and tables take 2 (VA lo/hi), static
 # samplers take none. With a stage (--model console) it mirrors pack_stage():
 # from the stage's base, a table takes ONE dword (its 32-bit VA), and the

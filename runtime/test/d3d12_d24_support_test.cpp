@@ -11,7 +11,7 @@
 //
 // Synthetic resources only; no game files.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <cstdio>
 

@@ -58,11 +58,11 @@ All 16 DLLs in the package map at their preferred base `0x180000000` with no rel
 | `vcruntime140.dll` | 110,592 | `0xf890` | 3 | 38 | 0 | 0 | exit 0 |
 | `vcruntime140_1.dll` | 49,152 | `0x3e90` | 1 | 33 | 0 | 0 | exit 0 |
 
-Since the library-loader shims (`runtime/shims/library_loader.cpp`), a module's `LoadLibrary*`, `GetModuleHandle*`, `GetProcAddress` and `FreeLibrary` imports count as shim, through `kernel32`, `kernelbase` or the `api-ms-win-core-libraryloader-*` set it names. That is why every image above has a few more shim and fewer host imports than before; the Xbox-specific imports below are unchanged. `DisableThreadLibraryCalls` is served the same way: a mapped module gets `TRUE` (the real function refuses a module the Windows loader did not map, which failed the `DllMain` of the four `msvcp140_*` satellite DLLs), and any other handle goes to the real function.
+Since the library-loader shims (`runtime/core/library_loader.cpp`), a module's `LoadLibrary*`, `GetModuleHandle*`, `GetProcAddress` and `FreeLibrary` imports count as shim, through `kernel32`, `kernelbase` or the `api-ms-win-core-libraryloader-*` set it names. That is why every image above has a few more shim and fewer host imports than before; the Xbox-specific imports below are unchanged. `DisableThreadLibraryCalls` is served the same way: a mapped module gets `TRUE` (the real function refuses a module the Windows loader did not map, which failed the `DllMain` of the four `msvcp140_*` satellite DLLs), and any other handle goes to the real function.
 
-The process shim (`runtime/shims/process.cpp`) serves `ExitProcess` and `GetCommandLineA/W` the same way: through `kernel32`, `kernelbase`, and `api-ms-win-core-processthreads-l1-1-0` and `api-ms-win-core-processenvironment-l1-1-0`, the sets the API-set umbrella libraries (`OneCore_apiset.lib`, `mincore.lib`) bind them to. `vcomp140.dll` imports `ExitProcess` from the first of these. The UCRT's `_get_narrow_winmain_command_line` and `_get_wide_winmain_command_line` are served too, so a `WinMain` executable gets the game's command line as `lpCmdLine`. `abort()` raises `SIGABRT` when the guest installed a handler (the guest's `signal()` import binds to the host CRT, so its table is the one raised here); with the default or ignore disposition, or a handler that returns, the run still ends with code 3. `run_tiny_game_abort_exit_codes` compares that with a native run of the stand-in image. The table above is `gta6rt --dry-run` on each DLL at the commit that added this paragraph.
+The process shim (`runtime/core/process.cpp`) serves `ExitProcess` and `GetCommandLineA/W` the same way: through `kernel32`, `kernelbase`, and `api-ms-win-core-processthreads-l1-1-0` and `api-ms-win-core-processenvironment-l1-1-0`, the sets the API-set umbrella libraries (`OneCore_apiset.lib`, `mincore.lib`) bind them to. `vcomp140.dll` imports `ExitProcess` from the first of these. The UCRT's `_get_narrow_winmain_command_line` and `_get_wide_winmain_command_line` are served too, so a `WinMain` executable gets the game's command line as `lpCmdLine`. `abort()` raises `SIGABRT` when the guest installed a handler (the guest's `signal()` import binds to the host CRT, so its table is the one raised here); with the default or ignore disposition, or a handler that returns, the run still ends with code 3. `run_tiny_game_abort_exit_codes` compares that with a native run of the stand-in image. The table above is `gta6rt --dry-run` on each DLL at the commit that added this paragraph.
 
-The shims added since account for the rest of the difference from the first version of the table. The UCRT's `_configure_narrow_argv`, `_configure_wide_argv`, `__p___argc`, `__p___wargv` and `abort` are served by `runtime/shims/process.cpp`, which is why almost every DLL gained one or two. The file-system calls listed in *Console paths and the write overlay* below (`CreateFile2`, `CopyFile2`, `CreateDirectoryW`, `FindFirstFileExW`, `SetFileAttributesW` and the rest) account for `msvcp140.dll`, `vcomp140.dll`, `Bink2Scarlett.dll`'s `CreateFile2` and part of the two HTTP clients. `winhttp.dll` is a module the shims own (*WinHTTP offline* below), so every `WinHttp*` import binds to it: 15 in `libHttpClient.GDK.dll` (all 16 but `WinHttpCrackUrl`) and 15 in `XCurl.dll` (all but `WinHttpQueryOption`). That is why the two HTTP clients moved the most: 11 to 26 and 9 to 24 shim imports.
+The shims added since account for the rest of the difference from the first version of the table. The UCRT's `_configure_narrow_argv`, `_configure_wide_argv`, `__p___argc`, `__p___wargv` and `abort` are served by `runtime/core/process.cpp`, which is why almost every DLL gained one or two. The file-system calls listed in *Console paths and the write overlay* below (`CreateFile2`, `CopyFile2`, `CreateDirectoryW`, `FindFirstFileExW`, `SetFileAttributesW` and the rest) account for `msvcp140.dll`, `vcomp140.dll`, `Bink2Scarlett.dll`'s `CreateFile2` and part of the two HTTP clients. `winhttp.dll` is a module the shims own (*WinHTTP offline* below), so every `WinHttp*` import binds to it: 15 in `libHttpClient.GDK.dll` (all 16 but `WinHttpCrackUrl`) and 15 in `XCurl.dll` (all but `WinHttpQueryOption`). That is why the two HTTP clients moved the most: 11 to 26 and 9 to 24 shim imports.
 
 The six unique Xbox-specific imports (eight consumer/import pairs) are exactly the set recorded in
 [`d3d12_vulkan.md` §7](d3d12_vulkan.md#7-prior-art-and-measured-xbox-abi):
@@ -173,7 +173,7 @@ A title's file calls name the console's drives, so `GAME:\data\x.sps` is a file 
 [ivall/xcl](https://github.com/ivall/xcl) (GPL-2.0-only; facts only, no code) documents for Xbox Series GDK titles that
 `GAME:` maps to the game folder and that writes go to a writable overlay instead of the package, which stays read-only.
 `gta6rt` therefore shims `CreateFileA/W`, `FindFirstFileA/W`/`FindNextFileA/W`/`FindClose`, `GetFileAttributesA/W`,
-`GetFileAttributesExA/W` and `DeleteFileA/W` (`runtime/shims/file_system.cpp`), under `kernel32.dll`, `kernelbase.dll`
+`GetFileAttributesExA/W` and `DeleteFileA/W` (`runtime/platform/file_system.cpp`), under `kernel32.dll`, `kernelbase.dll`
 and the `api-ms-win-core-file-*` sets a GDK title links against.
 
 - A `GAME:` path (any case, `\` or `/`) maps under `--game-dir`. A path without the prefix is a host path and is
@@ -240,7 +240,7 @@ and the `api-ms-win-core-file-*` sets a GDK title links against.
 
 A title asks for the console's page sizes in the allocation type of `xmem.dll!XMemVirtualAlloc` and of its own
 `VirtualAlloc` (the `kernel32.dll`, `kernelbase.dll` and `api-ms-win-core-memory-l1-1-*` imports
-`runtime/shims/xmem.cpp` serves):
+`runtime/memory/xmem.cpp` serves):
 
 | Allocation-type bits | Page size |
 |---|---|
@@ -314,20 +314,20 @@ five entry points served, the package's own libHttpClient `HCInitialize` returne
 mostly correspond one to one to the `xgameruntime.lib` functions. The executable is very likely linked the same way.
 
 Bound to the host, those calls would load the PC's Gaming Services runtime, or fail, and never reach the offline
-shims. `runtime/shims/library_loader.cpp` therefore answers `LoadLibrary*` and `GetModuleHandle*` for a module the
+shims. `runtime/core/library_loader.cpp` therefore answers `LoadLibrary*` and `GetModuleHandle*` for a module the
 shim registry owns (`rt::shims::owns_dll`: `xgameruntime.dll`, `d3d12_xs.dll`, `xmem.dll`, `gameinput.dll`, and the DirectStorage
 modules `dstorage_xs.dll`, `xcrdapi.dll` and `dstorage.dll`, [directstorage.md](directstorage.md)) with a
 pseudo-handle, and `GetProcAddress` on it resolves through the registry. A name the registry doesn't serve is `NULL`
 with `ERROR_PROC_NOT_FOUND` and is logged once. Every other module goes to the host unchanged.
 
-`runtime/shims/xgameruntime.cpp` serves the five entry points and `XErrorReport(HRESULT, const char*)`, the same
+`runtime/platform/xgameruntime.cpp` serves the five entry points and `XErrorReport(HRESULT, const char*)`, the same
 function as `IXErrorImpl` slot 3 (below), so a report reaches the callback `XErrorSetCallback` set either way. The
 initializers succeed offline and log the GDK version and mode once. `QueryApiImpl` serves `XThreadingImpl`,
 `XErrorImpl`, `XNetworkingImpl`, `XSystemImpl`, `XPersistentLocalStorageImpl`, `XPackageImpl`, `XGameImpl`,
 `XGameRuntimeFeatureImpl` and `XSystemAnalyticsImpl` (below), and `XUserImpl`, `XGameSaveImpl`, `XStoreImpl`,
 `XGameEventImpl`, `XGameUiImpl`, `XGameStreamingImpl`, `XDisplayImpl` and `XUserDeviceImpl` from xgameruntime-docs'
 layout (below); for any other class it logs
-`runtime/shims/xgameruntime.cpp` serves the five entry points. The initializers succeed offline and log the GDK
+`runtime/platform/xgameruntime.cpp` serves the five entry points. The initializers succeed offline and log the GDK
 version and mode once. `QueryApiImpl` serves `XThreadingImpl`, `XErrorImpl`, `XNetworkingImpl`, `XSystemImpl`,
 `XPersistentLocalStorageImpl`, `XPackageImpl`, `XGameImpl`, `XGameRuntimeFeatureImpl` and `XSystemAnalyticsImpl`
 (below), and `XUserImpl`, `XGameSaveImpl`, `XStoreImpl`, `XGameEventImpl`, `XGameUiImpl`, `XGameStreamingImpl`,
@@ -387,7 +387,7 @@ certificate check fails the same way, the two change registrations send the one 
 documents (on the queue's completion port, the process queue when none is given: the hint above, or port 0) and
 none after, and the three `IXNetworkingImpl2` additions are `E_NOTIMPL`.
 
-`XUserImpl` (`runtime/shims/xgameruntime_user.cpp`) is served from xgameruntime-docs' layout alone. No package DLL
+`XUserImpl` (`runtime/platform/xgameruntime_user.cpp`) is served from xgameruntime-docs' layout alone. No package DLL
 calls an `XUser*` slot (`libHttpClient.GDK.dll` only holds the GUID table). The executable links thunks for
 `IXUserImpl` slots 3-5, 7-14, 19-25 and 33-34 and `IXUserGamertagImpl` slot 3 (`tools/gdk_runtime_calls.py`, from the
 file alone): none of the slots logged on first use below, and of the offline failures only the token-and-signature
@@ -413,7 +413,7 @@ trio (23-25). What the slots must answer is still **not measured**; that is the 
 
 `xgameruntime_user_test` calls every served slot with the documented arguments.
 
-`XGameSaveImpl` (`runtime/shims/xgameruntime_gamesave.cpp`) is served from the same layout, also **not measured**:
+`XGameSaveImpl` (`runtime/platform/xgameruntime_gamesave.cpp`) is served from the same layout, also **not measured**:
 - **Interfaces:** the class id doubles as `IXGameSaveImpl`'s; `IXGameSaveImpl2` (adds the three `XGameSaveFiles`
   slots, 30-32) and `IXGameSaveImpl3` (no methods of its own) answer with the same 33-slot vtable.
 - **Storage:** `BOOTYTRAP_SAVE_DIR\local-user\<container>\<blob>`, defaulting to `%LOCALAPPDATA%\Bootytrap\saves`,
@@ -433,7 +433,7 @@ trio (23-25). What the slots must answer is still **not measured**; that is the 
 
 `xgameruntime_gamesave_test` drives every slot against a temporary `BOOTYTRAP_SAVE_DIR`.
 
-`XStoreImpl` (`runtime/shims/xgameruntime_store.cpp`), from the same layout; the game-license struct is measured
+`XStoreImpl` (`runtime/platform/xgameruntime_store.cpp`), from the same layout; the game-license struct is measured
 on the executable, the rest is not:
 - **Interfaces:** the class id doubles as `IXStoreImpl`'s; `IXStoreImpl2`-`6` answer with the same 84-slot vtable.
 - **Offline answers:** the game license is active and not a trial; a package's license is acquirable and valid;
@@ -454,7 +454,7 @@ on the executable, the rest is not:
 `xgameruntime_store_test` drives the license check, add-ons, updates, package licenses and product queries.
 
 `XGameEventImpl`, `XGameUiImpl`, `XGameStreamingImpl`, `XDisplayImpl`, `XUserDeviceImpl`, `XAccessibilityImpl` and
-`XLauncherImpl` (`runtime/shims/xgameruntime_offline.cpp`), from the same layout, also **not measured**:
+`XLauncherImpl` (`runtime/platform/xgameruntime_offline.cpp`), from the same layout, also **not measured**:
 - **`XGameEventWrite`** succeeds; the events are dropped. The first one's name is logged, and
   `BOOTYTRAP_LOG_GAME_EVENTS=1` logs each with its dimensions and measurements.
 - **Dialogs:** a message dialog's title, text and buttons go to the log (`[rt] game dialog:`), and it completes at
@@ -498,7 +498,7 @@ thunks in the code without running it and prints, per class, the interface id as
 argument count each passes after `this`). Their thunks are in the DLL but nothing in it calls them; a title linked with
 the same `xgameruntime.lib` gets the same thunks. Every slot is the function at that position of xgameruntime-docs'
 layout with the documented argument count, and each behaves as Microsoft's reference page for that function says
-(`runtime/shims/xgameruntime.cpp` cites both):
+(`runtime/platform/xgameruntime.cpp` cites both):
 
 | Class | Interface asked for | Slots (args after `this`) | Offline behaviour |
 |---|---|---|---|
@@ -533,7 +533,7 @@ the image like `libHttpClient.GDK.dll`'s. The name occurs in the image as a UTF-
 `tools/pe_inspect.py` lists among the run-time load candidates (a string is where to look, not proof of a
 `LoadLibrary`). The registry
 therefore needs no module name beyond the `xgameruntime.dll` it already has, which settles the assumption at the top of
-`runtime/shims/xgameruntime.cpp`.
+`runtime/platform/xgameruntime.cpp`.
 
 | Class | Thunks | Referenced | Served |
 |---|---:|---:|---|
@@ -579,7 +579,7 @@ table doesn't know is listed as unknown) and records each slot called up to `Rel
 `.pdata` function or a byte window without one. The slots are named from `tools/gdk_runtime_classes.json`: the ids,
 inheritance and method order of xodus-gaming/xgameruntime-docs (GPL-3.0; facts only), made with
 `python -I tools/gen_gdk_runtime_classes.py <docs clone>`. An interface's slot table is its chain's methods, base
-first, from slot 3. For each class the report says whether `runtime/shims/xgameruntime.cpp` has its class id (a
+first, from slot 3. For each class the report says whether `runtime/platform/xgameruntime.cpp` has its class id (a
 `constexpr GUID k...Class`), and for each thunk whether anything in the image reaches it: a call, tail jump, address
 load or pointer in data, directly or through an incremental-link `jmp` stub, a call from another thunk counting only
 when that thunk is reached. The argument count it prints is an estimate from the registers and stack slots written
@@ -626,7 +626,7 @@ end to end with a synthetic bundled DLL importing `xmem.dll!XMemAlloc` and `XMem
 `winhttp.dll` (`WinHttpOpen`, `Connect`, `OpenRequest`, `SendRequest`, `ReceiveResponse`, `QueryHeaders`,
 `QueryDataAvailable`, `ReadData`, `WriteData`, `AddRequestHeaders`, `SetOption`, `QueryOption`, `SetTimeouts`,
 `SetStatusCallback`, `CloseHandle`, `CrackUrl`) and nothing from Winsock. Nothing here goes online, so `gta6rt` owns
-`winhttp.dll` (`runtime/shims/winhttp_offline.cpp`) and answers all 16 in-process:
+`winhttp.dll` (`runtime/platform/winhttp_offline.cpp`) and answers all 16 in-process:
 
 - Sessions, connections and requests are local handles: no name is resolved and no socket is opened.
 - `WinHttpSendRequest` fails with `ERROR_WINHTTP_CANNOT_CONNECT`. On a `WINHTTP_FLAG_ASYNC` session it returns `TRUE`

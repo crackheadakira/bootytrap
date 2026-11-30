@@ -1,4 +1,4 @@
-// The subgroup-size decision of pipeline creation (src/subgroup_size.h) without a GPU: synthetic shader index
+// The subgroup-size decision of pipeline creation (d3d12/com/subgroup_size.h) without a GPU: synthetic shader index
 // entries against synthetic device properties, and the VkPipelineShaderStageCreateInfo chain that results.
 // The devices are the three shapes known so far:
 //   - AMD, Windows driver (measured on a Radeon 880M, 26.11.2) and current Mesa RADV on GFX10+: sizes 32..64, the
@@ -6,7 +6,7 @@
 //   - NVIDIA: every stage can be required, but the only size is 32;
 //   - an old RADV: sizes 32..64, COMPUTE only.
 // No game data.
-#include "../src/subgroup_size.h"
+#include "d3d12/com/subgroup_size.h"
 
 #include <cstdio>
 #include <string>

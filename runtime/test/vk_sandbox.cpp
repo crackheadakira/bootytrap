@@ -37,8 +37,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../src/descriptor_table.h"
-#include "../src/gfx10_descriptors.h"
+#include "vulkan/descriptor_table.h"
+#include "d3d12/com/gfx10_descriptors.h"
 
 static PFN_vkGetInstanceProcAddr gipa;
 #define CHECK(x)                                                                     \

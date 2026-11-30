@@ -32,7 +32,7 @@
 #include <string>
 #include <thread>
 
-#include "pe_loader.h"
+#include "core/pe_loader.h"
 
 extern "C" unsigned long _tls_index;  // this EXE's module TLS index, read through its TLS directory's AddressOfIndex
 

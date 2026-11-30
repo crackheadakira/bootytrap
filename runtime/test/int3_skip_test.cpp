@@ -1,4 +1,4 @@
-// BOOTYTRAP_SKIP_INT3 (shims/startup_trace.h): with the variable set and a trace open, an int3 is logged once per
+// BOOTYTRAP_SKIP_INT3 (diag/startup_trace.h): with the variable set and a trace open, an int3 is logged once per
 // address and stepped over, so execution continues. A separate executable because the variable is read once.
 #include <windows.h>
 
@@ -7,8 +7,8 @@
 #include <sstream>
 #include <string>
 
-#include "shims.h"
-#include "startup_trace.h"
+#include "core/shims.h"
+#include "diag/startup_trace.h"
 
 namespace {
 

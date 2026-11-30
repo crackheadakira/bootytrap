@@ -11,7 +11,7 @@
 //   5. not_zeroed = true (CREATE_NOT_ZEROED): zero-fill is skipped.
 // Skips with exit code 77 when no Vulkan 1.3 device with textureCompressionBC is available. No game data.
 #include "vk_test_device.h"
-#include "../src/vulkan_backend.h"
+#include "vulkan/vulkan_backend.h"
 
 #include <algorithm>
 #include <cstdint>

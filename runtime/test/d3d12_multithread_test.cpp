@@ -7,7 +7,7 @@
 // - Verifies ID3D12Device1::SetEventOnMultipleFenceCompletion (ALL and ANY) across both queues' fences.
 // Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation; any validation error fails the test.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <atomic>
 #include <cmath>

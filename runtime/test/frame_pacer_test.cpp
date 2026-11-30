@@ -1,6 +1,6 @@
-// FramePacer (src/frame_pacer.h) on a fake clock: the interval, the origin event with an offset, late waits, timeouts,
+// FramePacer (d3d12/xs/frame_pacer.h) on a fake clock: the interval, the origin event with an offset, late waits, timeouts,
 // the latency limit, tokens and their validation, statistics, and suspend/resume with re-registration. No GPU.
-#include "../src/frame_pacer.h"
+#include "d3d12/xs/frame_pacer.h"
 
 #include <chrono>
 #include <cstdio>

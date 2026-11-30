@@ -8,7 +8,7 @@
 // without a host D3D12 device only the layer's own record is printed. Set BOOTYTRAP_D3D49_VERBOSE=1 to print every
 // step.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <cstdint>
 #include <cstdio>

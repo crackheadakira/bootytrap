@@ -728,11 +728,11 @@ Even taking both projects at face value, the following remain **Open**:
 The repository already implements the public-chain objects on Vulkan:
 
 - `ID3D12CommandQueue`, `ID3D12CommandAllocator`, `ID3D12GraphicsCommandList7` and
-  `ID3D12Fence1` are defined in `runtime/shims/d3d12_com.cpp:41-352`, on the Windows SDK vtable
+  `ID3D12Fence1` are defined in `runtime/d3d12/com/d3d12_com.cpp:41-352`, on the Windows SDK vtable
   order, with generated stubs for every method they do not implement
-  (`runtime/shims/d3d12_com.h:1-5`);
+  (`runtime/d3d12/com/d3d12_com.h:1-5`);
 - `CreateCommandQueue`/`CreateCommandAllocator`/`CreateCommandList`/`CreateFence` are wired at
-  the public device slots in `runtime/shims/d3d12_vulkan_device.cpp:345-382`;
+  the public device slots in `runtime/d3d12/vk/d3d12_vulkan_device.cpp:345-382`;
 - `runtime/test/d3d12_com_test.cpp:77-153` creates all four, records clears and both barrier
   kinds, rejects an open list at `ExecuteCommandLists`, executes behind a queue `Wait`, and
   checks fence signalling and `SetEventOnCompletion`. The test is source-level evidence; this
@@ -741,7 +741,7 @@ The repository already implements the public-chain objects on Vulkan:
 The builder's `ResourceBarrier` call at `+0xd0` and `Dispatch(1,1,1)` at `+0x70` are consistent
 with the SDK slots the runtime already implements. Legacy barriers (slot 26) and enhanced
 barriers (slot 80 in GCL7) both have IR and Vulkan replay support
-(`runtime/src/command_list.h`, `runtime/src/vulkan_replay.h`; see
+(`runtime/vulkan/command_list.h`, `runtime/vulkan/vulkan_replay.h`; see
 [d3d12_vulkan.md §3.2](d3d12_vulkan.md)).
 
 ### 5.2 Implementable, but unverified against the Xbox device
@@ -750,7 +750,7 @@ A runtime can create the four objects and hand them out at the **public** device
 today. That is an assumption, not a measurement: the Xbox device was measured at
 1/14/15/16/18/19/27/38/62/76, and slots 8/9/12/36 are exactly the ones this page needs. If the
 Xbox slots differ, a generic forward-to-PC thunk calls the wrong method. The current proxy
-(`runtime/shims/d3d12_xs_device.h:1-18`) forwards every unshadowed slot in PC order and logs
+(`runtime/d3d12/xs/d3d12_xs_device.h:1-18`) forwards every unshadowed slot in PC order and logs
 first calls; a wrong slot would therefore be visible as a misnamed call, not a silent success.
 
 Queues and fences are wrapped the same way.
@@ -841,7 +841,7 @@ command object.
 
 The shipped builder's rehydrate exports name `ID3D12GraphicsCommandList8`, and
 `OMSetFrontAndBackStencilRef` is public GCL8 at slot 81. **PR #164 adds the public GCL8 interface**
-to `runtime/shims/d3d12_com.cpp`: it records the front/back values, resets them in `Reset`, answers
+to `runtime/d3d12/com/d3d12_com.cpp`: it records the front/back values, resets them in `Reset`, answers
 `IID_ID3D12GraphicsCommandList8`, and registers the `d3d12_gcl8` CTest (9/9). The values are recorded
 but not applied because this layer still has no pipeline/draw path. The builder's `+0x490` call is the
 enhanced-barrier `Barrier` at console slot 146 (section 3.3), which a console-order list routes to GCL7 slot 80.
@@ -856,7 +856,7 @@ enhanced-barrier `Barrier` at console slot 146 (section 3.3), which a console-or
 | `ID3D12GraphicsCommandList`/1–8 | Most recording methods are `void`; `Close`/`Reset` return `HRESULT`; `GetType` returns the list type; GCL8 `OMSetFrontAndBackStencilRef` is `void` | The builder's `+0xd0` and `+0x70` calls ignore RAX, consistent with `void`; no other convention measured |
 
 The `GetDesc` by-value return is the one place a generic thunk can get the ABI wrong on x64;
-the runtime implements it directly (`runtime/shims/d3d12_com.cpp:309`). No Xbox variant of that
+the runtime implements it directly (`runtime/d3d12/com/d3d12_com.cpp:309`). No Xbox variant of that
 return has been measured.
 
 ## 7. Next measurable step
@@ -891,7 +891,7 @@ than invent slots.
    first argument words (§5.2).
 
 Do not fill the unknown slots with guesses. A wrong slot is worse than a clean refusal; the
-existing device proxy already follows that rule (`runtime/shims/d3d12_xs_device.h:16-18`).
+existing device proxy already follows that rule (`runtime/d3d12/xs/d3d12_xs_device.h:16-18`).
 
 ## 8. References and provenance
 

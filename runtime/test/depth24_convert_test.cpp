@@ -1,4 +1,4 @@
-// The compute pass behind D24_UNORM_S8_UINT on a GPU without D24 (src/depth24_convert.comp, vulkan_depth24.h), checked
+// The compute pass behind D24_UNORM_S8_UINT on a GPU without D24 (shaders/builtin/depth24_convert.comp, vulkan_depth24.h), checked
 // on the GPU against the C++ reference of depth24.h over the whole 24-bit range:
 //   1. every one of the 16777216 words, upload direction: the float must be the one nearest to d / 16777215
 //      (the top byte of the word is junk and must be ignored);
@@ -12,8 +12,8 @@
 // GPU without D24. Steps 3 and 4 use converters with a 1 MiB and a 1 KiB storage range, so copies split into dispatches.
 // Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation; any validation error fails the test.
 #include "vk_test_device.h"
-#include "../src/vulkan_backend.h"
-#include "../src/vulkan_depth24.h"
+#include "vulkan/vulkan_backend.h"
+#include "vulkan/vulkan_depth24.h"
 
 #include <atomic>
 #include <cmath>

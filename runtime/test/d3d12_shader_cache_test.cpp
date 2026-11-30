@@ -5,7 +5,7 @@
 // No game data.
 #include "vk_test_device.h"
 #include "d3d12_copy_compare.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <cstdint>
 #include <cstdio>

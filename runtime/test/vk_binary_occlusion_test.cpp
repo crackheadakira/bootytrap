@@ -2,7 +2,7 @@
 // Seed an occlusion heap with independent Vulkan draws, then resolve it through the D3D12 replay queue.
 // This exercises the real GPU query copy and normalization without needing D3D12 draw commands.
 #include "vk_test_device.h"
-#include "../src/vulkan_backend.h"
+#include "vulkan/vulkan_backend.h"
 
 #include <cstring>
 #include <fstream>

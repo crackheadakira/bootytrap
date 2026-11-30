@@ -1,6 +1,6 @@
 # Runtime switches
 
-Generated from `runtime/src/switches.def` by `python -I tools/switches.py docs`; edit the definitions, not this page.
+Generated from `runtime/core/switches.def` by `python -I tools/switches.py docs`; edit the definitions, not this page.
 
 Flags are on when set to anything but empty, `0`, `false` or `off`; an empty value counts as unset. Numbers are decimal unless the type is `hex`.
 

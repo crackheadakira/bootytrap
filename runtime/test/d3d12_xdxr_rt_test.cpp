@@ -1,5 +1,5 @@
 // BuildRaytracingAccelerationStructure on the standalone Vulkan device writes XDXR BVH4 records (docs/d3d12_vulkan.md
-// 4.8, src/xdxr_build.h), the layout the game's translated traversal shaders read. A BLAS of two geometries (an
+// 4.8, vulkan/xdxr_build.h), the layout the game's translated traversal shaders read. A BLAS of two geometries (an
 // unindexed triangle soup, and an R16-indexed grid with a 16-byte stride and a 3x4 transform) and a TLAS of three
 // instances are built through the D3D12 API, sized by GetRaytracingAccelerationStructurePrebuildInfo, copied to
 // readback buffers and written to <out dir>; the BLAS is then updated in place (PERFORM_UPDATE) after its soup moves,
@@ -12,7 +12,7 @@
 // must have no pairs, since a refit rewrites the leaves one triangle each).
 // `python -I tools/xdxr_bvh.py check-build <out dir>` validates them and traces rays against brute force (ctest:
 // d3d12_xdxr_rt + d3d12_xdxr_rt_check). Exit 77 without a Vulkan device, or with BOOTYTRAP_RT_AS=khr. No game files.
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <cmath>
 #include <cstdint>

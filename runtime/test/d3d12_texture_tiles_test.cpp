@@ -1,5 +1,5 @@
 // D3D-285: compare synthetic sparse RGBA8 texture tiles on the Vulkan shim and native D3D12.
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <dxgi1_4.h>
 #include <wrl/client.h>

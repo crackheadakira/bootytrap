@@ -18,7 +18,7 @@
 // producer ran reads a zero-filled texture and fails here (and with BOOTYTRAP_VK_VALIDATION=1 under sync validation).
 // No game data.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <dxgi1_4.h>
 #include <io.h>

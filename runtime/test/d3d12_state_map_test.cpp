@@ -3,8 +3,8 @@
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
-#include "../src/vulkan_replay.h"
-#include "../src/vulkan_memory.h"  // resizable_bar, memory_type_order
+#include "vulkan/vulkan_replay.h"
+#include "vulkan/vulkan_memory.h"  // resizable_bar, memory_type_order
 
 #ifdef _WIN32
 #include <windows.h>

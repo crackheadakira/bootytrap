@@ -14,10 +14,10 @@
 #include "test_temp_dir.h"
 #include "vk_test_device.h"
 #include "host_wine.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #if defined(BOOTYTRAP_TYPELESS_VS_SPV)
 #include "d3d12_test_shaders.h"
-#include "../src/shader_library.h"
+#include "shaders/shader_library.h"
 
 #include <d3dcompiler.h>
 #endif

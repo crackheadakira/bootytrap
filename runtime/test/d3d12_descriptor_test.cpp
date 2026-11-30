@@ -25,9 +25,9 @@
 // Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation.
 #include "shader_fixture_path.h"
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_xs_device.h"
-#include "../src/gfx10_descriptors.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/xs/d3d12_xs_device.h"
+#include "d3d12/com/gfx10_descriptors.h"
 
 #include <algorithm>
 #include <array>

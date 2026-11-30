@@ -10,8 +10,8 @@
 #include <cstring>
 #include <vector>
 
-#include "d3d12_xs_rootsig.h"
-#include "shims.h"
+#include "d3d12/xs/d3d12_xs_rootsig.h"
+#include "core/shims.h"
 
 namespace {
 

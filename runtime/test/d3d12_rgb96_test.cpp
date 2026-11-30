@@ -18,7 +18,7 @@
 // No game data or shaders. Run explicitly (needs Vulkan hardware); BOOTYTRAP_VK_VALIDATION=1 checks Vulkan usage.
 #include "host_wine.h"
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #include <dxgi1_4.h>
 #include <chrono>
 #include <cstdint>

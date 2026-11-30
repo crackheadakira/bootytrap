@@ -1,7 +1,7 @@
-// src/xdxr_descs.h: the XDXR build descriptions measured in XboxBvhBuilder.dll (docs/xdxr.md). The layouts are
+// vulkan/xdxr_descs.h: the XDXR build descriptions measured in XboxBvhBuilder.dll (docs/xdxr.md). The layouts are
 // static_asserts in the header; this checks the stream lookup and the flag defaults against the DLL's measured
 // behaviour, and, where the Windows SDK is available, that the public part matches d3d12.h. No GPU, no game files.
-#include "../src/xdxr_descs.h"
+#include "vulkan/xdxr_descs.h"
 
 #include <cstdio>
 #include <cstring>

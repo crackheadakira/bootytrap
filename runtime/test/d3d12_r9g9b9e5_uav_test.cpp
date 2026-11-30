@@ -18,9 +18,9 @@
 // Synthetic data only; no game files. Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation.
 #include "vk_test_device.h"
 #include "host_wine.h"
-#include "../shims/d3d12_com.h"
-#include "../src/gfx10_descriptors.h"
-#include "../src/uav_clear.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/com/gfx10_descriptors.h"
+#include "vulkan/uav_clear.h"
 
 #include <dxgi1_4.h>
 

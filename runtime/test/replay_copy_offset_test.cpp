@@ -1,7 +1,7 @@
 // CopyResource (buffer-to-buffer) and CopyTexture (buffer <-> image, including depth24_as_float) apply
 // ResourceBinding::buffer_offset so suballocated arena buffers read and write their own range of the backing VkBuffer.
 // No Vulkan loader, GPU or game data: fake Vulkan callbacks capture the emitted copy parameters.
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 
 #include <cstdint>
 #include <cstdio>

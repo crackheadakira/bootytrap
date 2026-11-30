@@ -18,9 +18,9 @@
 #include "test_temp_dir.h"
 #include "vk_test_device.h"
 #include "d3d12_test_shaders.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_xs_device.h"
-#include "../src/shader_library.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/xs/d3d12_xs_device.h"
+#include "shaders/shader_library.h"
 
 #include <algorithm>
 #include <array>
@@ -214,7 +214,7 @@ int main() {
         EXPECT(SUCCEEDED(device->CreateGraphicsPipelineState(&instance_desc, IID_PPV_ARGS(&instanced.p))));
 
         // CachedPSO on a graphics description: what the PC runtime matches, measured on an RTX 3060
-        // (src/cached_pso.h). Flags is not part of it; every state below is.
+        // (d3d12/vk/cached_pso.h). Flags is not part of it; every state below is.
         {
             Ref<ID3DBlob> blob;
             EXPECT(pso->GetCachedBlob(&blob.p) == S_OK && blob.p && blob->GetBufferSize());

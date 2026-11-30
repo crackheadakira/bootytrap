@@ -1,4 +1,4 @@
-// Subgroup size control in PSOs, end to end through the Xbox-ABI proxy over the Vulkan device (src/subgroup_size.h):
+// Subgroup size control in PSOs, end to end through the Xbox-ABI proxy over the Vulkan device (d3d12/com/subgroup_size.h):
 // three translated compute shaders from runtime/test/shaders, each dispatched through a D3D12 PSO found by the
 // SHA-256 of its FSSM program, writing eight words through the V# in s[4:7] (four root constants in the console compute layout), read back:
 //   w64 native    cs_w64x_readlane translated natively: v_readlane across both halves of a wave64. Exact only in a
@@ -12,9 +12,9 @@
 // VK_LAYER_KHRONOS_validation; validation errors fail the test.
 #include "test_temp_dir.h"
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
-#include "../src/shader_library.h"
-#include "../shims/d3d12_xs_device.h"
+#include "d3d12/com/d3d12_com.h"
+#include "shaders/shader_library.h"
+#include "d3d12/xs/d3d12_xs_device.h"
 
 #include <array>
 #include <cstdint>

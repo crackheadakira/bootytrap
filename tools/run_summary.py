@@ -4,7 +4,7 @@
 
 A run is a summary.json, a folder holding one, or a run name looked up in the capture folders
 (~/Games/leonida-work/captures/<name>): the freeze or device-loss package's summary first, then
-summary.partial.json (written every 60 s by the runtime, src/run_report.h). With two runs every value is shown
+summary.partial.json (written every 60 s by the runtime, core/run_report.h). With two runs every value is shown
 side by side with the change; counters and sections only one run has are marked.
 """
 import argparse

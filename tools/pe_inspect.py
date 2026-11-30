@@ -101,7 +101,7 @@ class PeImage:
         self.dll_characteristics = struct.unpack_from("<H", data, opt + 70)[0]
 
         # NumberOfRvaAndSizes counts the data directories: a slot past it is not a directory, whatever bytes it
-        # holds (runtime/src/pe_loader.cpp reads them the same way). The count is the dword before the table.
+        # holds (runtime/core/pe_loader.cpp reads them the same way). The count is the dword before the table.
         opt_end = min(len(data), opt + opt_size)
         dirs = opt + (112 if self.is64 else 96)
         count = struct.unpack_from("<I", data, dirs - 4)[0] if dirs <= opt_end else 0
@@ -138,7 +138,7 @@ class PeImage:
             return (rva, end) if rva < end else None
         for s in self.sections:
             # A section is VirtualSize bytes in memory (SizeOfRawData when that is 0). File bytes past it are not
-            # mapped, as in runtime/src/pe_loader.cpp: with SizeOfRawData larger than the span to the next
+            # mapped, as in runtime/core/pe_loader.cpp: with SizeOfRawData larger than the span to the next
             # section, max(vsize, rawsize) answered the next section's RVAs from this one's raw tail.
             span = s["vsize"] or s["rawsize"]
             if s["rva"] <= rva < s["rva"] + span:

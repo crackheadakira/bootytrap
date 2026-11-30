@@ -74,7 +74,7 @@ the interception; section 8.2 turns the trace into a work list.
 
 ### 3.1 Interception and COM
 
-The current shim (`runtime/shims/d3d12_xs.cpp`) forwards only two free functions to the host `d3d12.dll`. That is
+The current shim (`runtime/d3d12/xs/d3d12_xs.cpp`) forwards only two free functions to the host `d3d12.dll`. That is
 enough for the bundled middleware's `d3d12_xs` calls, not for the game. The layer adds:
 
 - **Free functions.** Every `d3d12_xs.dll` export the executable imports. The import table is the source of truth.
@@ -187,7 +187,7 @@ frame deterministically from a capture, which is valuable for comparing against 
 
 What is implemented (all of it testable without the game):
 
-- **IR** (`runtime/src/command_list.h`): legacy barriers (transition, UAV, aliasing; split barriers record their end
+- **IR** (`runtime/vulkan/command_list.h`): legacy barriers (transition, UAV, aliasing; split barriers record their end
   half), enhanced barriers (global, buffer, texture; the half with `SyncAfter = SPLIT` is dropped and the other is
   replayed as a full barrier), `ClearRenderTargetView` / `ClearDepthStencilView`, whole view or rectangles,
   `CopyBufferRegion` / `CopyTextureRegion` / `CopyResource`, colour resolves,
@@ -199,7 +199,7 @@ What is implemented (all of it testable without the game):
   does: `STENCIL` on a `D32_FLOAT` view clears nothing and `DEPTH | STENCIL` clears the depth plane. Until 2026-11-23
   `prepare` returned `invalid_clear` for it and the whole list was dropped (D3D-437); `d3d12_clear_test` compares three
   such cases with WARP.
-- **Replay** (`runtime/src/vulkan_replay.h`): `prepare` resolves and checks a list without writing anything, `emit`
+- **Replay** (`runtime/vulkan/vulkan_replay.h`): `prepare` resolves and checks a list without writing anything, `emit`
   writes it. Legacy states map through the section 4.3 table (`vulkan_access`), enhanced barriers through
   `vulkan_sync` / `vulkan_barrier_access` / `vulkan_layout` to `vkCmdPipelineBarrier2`. Whole-view clears are
   transfer clears inside a layout round trip; rectangle clears are `vkCmdClearAttachments` in a dynamic-rendering
@@ -228,15 +228,15 @@ What is implemented (all of it testable without the game):
   **Depth ↔ colour copies** (`CopyResource` / `CopyTextureRegion` between `D32_FLOAT` and `R32_FLOAT/UINT/SINT`,
   or `D16_UNORM` and `R16_FLOAT/UNORM`, single-sampled, single-plane depth) copy the bits as the PC runtime does.
   `vkCmdCopyImage` refuses mismatched aspects, so each region goes image → scratch buffer → image
-  (`src/vulkan_scratch.h`: device-local chunks kept until the submission completes, on every GPU). Not covered:
+  (`vulkan/vulkan_scratch.h`: device-local chunks kept until the submission completes, on every GPU). Not covered:
   depth with stencil (two planes), a D24 stored as D32, and multisampled textures; they are still refused. A float
   written into a `D32_SFLOAT` image outside [0, 1] is undefined in Vulkan without `VK_EXT_depth_range_unrestricted`,
   where D3D12 keeps the bits; `d3d12_copy_xfmt_test` uses values in [0, 1).
   **D24_UNORM_S8_UINT without a native D24** (the Radeon 880M, AMD hardware generally, RADV): the layer stores
-  `D32_SFLOAT_S8_UINT` and makes it behave as D24 (`src/depth24.h`, `src/vulkan_depth24.h`). A footprint
+  `D32_SFLOAT_S8_UINT` and makes it behave as D24 (`vulkan/depth24.h`, `vulkan/vulkan_depth24.h`). A footprint
   of the depth plane holds 24-bit UNORM words (bits 0-23; the top byte is unspecified, the PC runtime reads it as
   nothing and writes 0), the stencil plane is plain bytes. An upload converts the words with a compute pass
-  (`src/depth24_convert.comp`, integer arithmetic) into a scratch buffer of floats, the nearest float to
+  (`shaders/builtin/depth24_convert.comp`, integer arithmetic) into a scratch buffer of floats, the nearest float to
   `d / 16777215`, which `vkCmdCopyBufferToImage` then moves into the image; a readback copies the image into the
   scratch and the pass writes the words (a float is multiplied by 16777215 in float and rounded to nearest, ties to
   even, which is what WARP and AMD's D3D12 driver do; NaN and negatives are 0, 1 and above the maximum). Every
@@ -253,7 +253,7 @@ What is implemented (all of it testable without the game):
   were measured to round the float product to nearest even (2.5 gives 2, 0.5 gives 0), which the tolerance
   allows; NVIDIA's D3D12 driver (and a native D24 clear in its Vulkan driver) breaks some of those ties the other way;
   the layer follows WARP and AMD there, a measurement and not a rule of the spec. **Draws** (D3D-309,
-  `src/depth24_fragment.h`): a single-sampled graphics pipeline with depth enabled and a D24 DSV stored as D32 has
+  `d3d12/vk/depth24_fragment.h`): a single-sampled graphics pipeline with depth enabled and a D24 DSV stored as D32 has
   its pixel stage write `FragDepth = quantise(z + bias)`, with D3D's bias in D24 units (`DepthBias / (2^24 - 1) +
   SlopeScaledDepthBias * max(|dz/dx|, |dz/dy|)`, clamped by `DepthBiasClamp`) and the same quantisation as
   `depth24_convert.comp`, so depth tests and stored depth match D24; the rasteriser's bias is off for these
@@ -318,7 +318,7 @@ What is implemented (all of it testable without the game):
   every slice of its mip. A V# gives a byte range: its address minus the resource's `GetGPUVirtualAddress`, and
   NUM_RECORDS bytes (stride 0, no format: raw), records (a stride: structured) or elements (a format: typed). A view
   that reaches past the end of the buffer stops there, as the hardware's bounds check would.
-  - Values follow D3D's rules (`runtime/src/uav_clear.h`): Uint copies the low bits of each value into its channel
+  - Values follow D3D's rules (`runtime/vulkan/uav_clear.h`): Uint copies the low bits of each value into its channel
     with no conversion, whatever the format's type; Float converts (UNORM/SNORM clamp and round to nearest, NaN is
     0; 16-bit and the packed 11/10-bit floats round to nearest even). A raw or structured view takes value 0 for
     every 32-bit word (Float: its bits). D3D11 calls Float on an integer view invalid and D3D12 does not say; here
@@ -359,11 +359,11 @@ What is implemented (all of it testable without the game):
   promoted state still starts from `GENERAL`, and decay changes no layout. Buffers have no layout, and
   simultaneous-access textures stay in `GENERAL` for life. With `separateDepthStencilLayouts` the depth and stencil
   planes are tracked apart, so a depth-only clear or a one-plane transition leaves the other plane where it is.
-- **Execution** (`runtime/src/vulkan_backend.h`): `VulkanContext` (registered resources, the tracker, a view cache),
+- **Execution** (`runtime/vulkan/vulkan_backend.h`): `VulkanContext` (registered resources, the tracker, a view cache),
   `VulkanQueue` (`ExecuteCommandLists` prepares every list before writing any, so a bad list submits nothing and
   leaves the tracker as it was; `Signal`; `Wait`, which is attached to the next submission because a Vulkan wait
   only holds back its own batch) and `VulkanFence` (a timeline semaphore).
-- **COM** (`runtime/shims/d3d12_com.cpp`): `ID3D12GraphicsCommandList8` (the GCL7 chain plus
+- **COM** (`runtime/d3d12/com/d3d12_com.cpp`): `ID3D12GraphicsCommandList8` (the GCL7 chain plus
   `OMSetFrontAndBackStencilRef`), `ID3D12CommandQueue`, `ID3D12CommandAllocator` and `ID3D12Fence1` (with
   `SetEventOnCompletion` events). Every method they do not implement is a stub generated at build time from the
   SDK's `d3d12.h` by `tools/gen_d3d12_stubs.py`. The stub reports its name once, so the vtables follow the SDK
@@ -372,7 +372,7 @@ What is implemented (all of it testable without the game):
   `OMSetFrontAndBackStencilRef` records its two `UINT`s on the list (and `Reset` clears them), but nothing applies
   them yet: Vulkan can set the faces with `vkCmdSetStencilReference` and a face mask, but only a pipeline that
   consumes the dynamic state can, and this layer has no pipeline or draw path.
-- **Device** (`runtime/shims/d3d12_vulkan_device.cpp`): an `ID3D12Device11` (PC ABI, 80 slots) that the Xbox-ABI
+- **Device** (`runtime/d3d12/vk/d3d12_vulkan_device.cpp`): an `ID3D12Device11` (PC ABI, 80 slots) that the Xbox-ABI
   proxy (`d3d12_xs_device.cpp`) forwards to, so slot 14's heap-handle conversion and slot 76's resource creation
   work unchanged. It creates the objects above, plus:
   - descriptor heaps whose slots are 32 bytes (`GetDescriptorHandleIncrementSize`; the console's increments are
@@ -456,7 +456,7 @@ What is implemented (all of it testable without the game):
     (BLAS + TLAS), `vkGetBufferDeviceAddress` in `ID3D12Resource::GetGPUVirtualAddress()`, and RT-aware `UAV`
     barriers (cleanly disabled/skipped on GPUs without RT).
 
-- **DXGI Swapchain** (`runtime/shims/dxgi_swapchain.h`, `runtime/shims/dxgi_com.{h,cpp}`): `IDXGIFactory4` and
+- **DXGI Swapchain** (`runtime/platform/dxgi_swapchain.h`, `runtime/platform/dxgi_com.{h,cpp}`): `IDXGIFactory4` and
   `IDXGISwapChain3` over `VK_KHR_win32_surface` + `VkSwapchainKHR`, exposed via `rt::d3d12::create_dxgi_factory`.
   Swapchain backbuffers are real `ID3D12Resource` COM objects (`BackBufferResource` inheriting from
   `ID3D12ResourceStubs`) registered directly with `VulkanContext`, supporting `CreateSwapChainForHwnd`,
@@ -529,7 +529,7 @@ What is implemented (all of it testable without the game):
 
   BC1–7 textures need `textureCompressionBC`, which the device enables when the GPU has it, as it does
   `occlusionQueryPrecise` and `pipelineStatisticsQuery` for the query heaps.
-- **Presentation** (`bootytrap::VulkanPresenter` in `runtime/src/vulkan_present.h`, which
+- **Presentation** (`bootytrap::VulkanPresenter` in `runtime/vulkan/vulkan_present.h`, which
   `rt::d3d12::create_window_presenter` makes for a device and a window). This is the part the
   `PresentX` front end uses; which of DXGI or `PresentX` the game uses is still open (question 6). It takes a back
   buffer, an ordinary texture in the D3D12 `PRESENT` state, and blits it to an acquired `VkSwapchainKHR` image,
@@ -575,8 +575,8 @@ What is implemented (all of it testable without the game):
 
 Descriptors and the bindless set (milestone M2, without the pipelines that will bind the set), from the shader's
 side inwards:
-- **`runtime/src/vulkan_bindless.h`**: set 0 includes the twenty bindings the translator declares, and
-  `DescriptorTable` (`runtime/src/descriptor_table.h`, section 5.1) behind binding 2. One set for the device.
+- **`runtime/vulkan/vulkan_bindless.h`**: set 0 includes the twenty bindings the translator declares, and
+  `DescriptorTable` (`runtime/vulkan/descriptor_table.h`, section 5.1) behind binding 2. One set for the device.
   The translator declares every array as a runtime array, so the counts are the runtime's choice. Details:
   - The device sizes the arrays once, when it creates the set. It does not recreate the set, because pipeline
     layouts are built on `bindless_set_layout()`. `bindless::size_bindings` reads the update-after-bind limits
@@ -630,7 +630,7 @@ side inwards:
     flush would do one of those, and the flush then makes a new generation instead of writing in place (D3D-314; see the
     paragraph on the flush at every `ExecuteCommandLists`, below). Erasing used to compact the probe cluster, which
     moved other keys and made every texture release wait for the whole GPU.
-- **`runtime/src/gfx10_descriptors.h`**: the T#, S# and V# structures (section 5.3), encoded and decoded, with
+- **`runtime/d3d12/com/gfx10_descriptors.h`**: the T#, S# and V# structures (section 5.3), encoded and decoded, with
   their mapping to Vulkan formats, view types, component mappings and samplers. Field positions are Mesa's
   (`src/amd/registers/gfx10-rsrc.json`) and agree with what the translator and the GPU tests already use. Bits
   that only the console's driver could give a meaning (tiling, compression metadata, performance hints) are
@@ -736,7 +736,7 @@ A typed 3D color target supports default and explicit RTVs. The default covers m
 rectangular clears of overlapping slice ranges against both Windows WARP and expected RGBA bytes.
 
 The compute path, end to end:
-- `runtime/src/shader_library.h` finds the translated SPIR-V for a shader the game hands to D3D12 (section 3.6).
+- `runtime/shaders/shader_library.h` finds the translated SPIR-V for a shader the game hands to D3D12 (section 3.6).
   It extracts the FSSM program from the DXBC container (DXIL → XDAT entry 0x0D → XBCH → zlib) and looks up its
   SHA-256 as `fssm_sha256` in `spirv/index.json`. Its own inflate, SHA-256 and JSON reader keep it free of
   dependencies (`shader_library_test`).
@@ -747,7 +747,7 @@ The compute path, end to end:
     bindings (the cheaper pipeline: a binding-free entry has no set 0 in its layout).
   - A malformed index (bad numbers or `\u` escapes) is refused with an error instead of throwing into the shim,
     and an integer field outside 0..2^32−1 reads as 0.
-- Root signatures use the model already on `main` (`runtime/src/root_signature.h`, `rt::rootsig`): `parse_rts0`
+- Root signatures use the model already on `main` (`runtime/d3d12/com/root_signature.h`, `rt::rootsig`): `parse_rts0`
   reads the serialized blob and `pack()` lays out the 32 user-data dwords by the section 3.5 default mapping,
   refusing anything that would spill. `pack_stage()` lays them out in the console layout of one stage (section 3.5,
   D3D-448); the compute bind point uses it.
@@ -755,7 +755,7 @@ The compute path, end to end:
   device-addressable buffer, 256 MiB by default (`BOOTYTRAP_ARENA_MB`, at most 4095 MiB, so every VA fits 32-bit
   table pointers).
   - It is also no larger than the device's `maxBufferSize` (Vulkan 1.3) and, counting the buffer's memory
-    requirement, `maxMemoryAllocationSize` (Vulkan 1.1), whichever is smaller (`runtime/src/arena_size.h`). When a
+    requirement, `maxMemoryAllocationSize` (Vulkan 1.1), whichever is smaller (`runtime/memory/arena_size.h`). When a
     limit cuts the request, one log line names the limit and the size used. `arena_size_test` (CPU) checks the
     decision on synthetic limits; `d3d12_compute_test` checks the arena against the device's limits and a simulated
     32 MiB `maxMemoryAllocationSize`.
@@ -896,7 +896,7 @@ The compute path, end to end:
     which Vulkan allows only with `fragmentStoresAndAtomics` (`VUID-RuntimeSpirv-NonWritable-06340`); a vertex or
     geometry shader needs `vertexPipelineStoresAndAtomics` (`-06341`). The standalone device enables both where the
     GPU has them. A graphics PSO whose stage declares writable storage (read off the module's declarations,
-    `src/spirv_stores.h`) on a device without the feature is refused with `E_NOTIMPL` and a log naming the shader.
+    `shaders/spirv_stores.h`) on a device without the feature is refused with `E_NOTIMPL` and a log naming the shader.
     `d3d12_stores_atomics_test` checks both under the validation layer.
   - **Geometry shaders:** `desc.GS` is the translator's Vulkan geometry stage (docs/design.md, "Geometry
     shaders": triangles in, a triangle strip out) between the VS and PS. It needs `geometryShader`, which the
@@ -955,7 +955,7 @@ multisampled pipelines, several viewports, primitive restart; `requiredSubgroupS
 the game's present entry point (`PresentX`; the DXGI factory/swapchain and the presenter above are what it
 - **Subgroup size (compute and graphics PSOs).** A translated shader assumes one subgroup size, and a GPU whose
   default differs runs it inexact: a wave64 shader reads lanes 32-63 of a 32-wide subgroup, and a wave32 pixel
-  shader on a 64-wide default reads the other half's lanes (AnyPS5 #487 on RDNA4). `runtime/src/subgroup_size.h`
+  shader on a 64-wide default reads the other half's lanes (AnyPS5 #487 on RDNA4). `runtime/d3d12/com/subgroup_size.h`
   decides, per stage, from the shader's index entry and what the device offers; the PSO chains the result.
   - **Index fields:** `wave64`, `subgroup_size` (64 for wave64, 32 otherwise, `null` when emulated) and
     `wave64_exchange` (present: translated with `--wave64-emulate`, exact on any size).
@@ -1515,7 +1515,7 @@ The runtime allocates image keys from `0x100000000` (4 GiB) in 256-byte steps, a
   already device-local, so rendering still uses fast memory for textures. This is slow for dynamic buffers but
   removes staging and host/console address translation from the bring-up path.
   - A memory type is only tried when its heap can hold the whole allocation (`memory_type_order` in
-    `runtime/src/vulkan_memory.h`, beside D3D-96's `resizable_bar`). Without Resizable BAR the only `DEVICE_LOCAL | HOST_VISIBLE` type sits in a
+    `runtime/vulkan/vulkan_memory.h`, beside D3D-96's `resizable_bar`). Without Resizable BAR the only `DEVICE_LOCAL | HOST_VISIBLE` type sits in a
     heap of 256 MiB or less (214 MiB on an RTX 3090 with driver 616.56), so the 256 MiB default arena lands in
     system memory there. Asking that heap for it broke VUID-vkAllocateMemory-pAllocateInfo-01713 even though the
     driver returned `VK_SUCCESS` (reported by CharlyRien).
@@ -1525,7 +1525,7 @@ The runtime allocates image keys from `0x100000000` (4 GiB) in 256-byte steps, a
   the commands that read it (D3D-76).
 - Upload-heap buffers prefer `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory when the GPU has Resizable BAR
   (D3D-96): the CPU writes them through the BAR and the GPU reads them from VRAM. `bootytrap::resizable_bar`
-  (`runtime/src/vulkan_memory.h`) calls it Resizable BAR when such a type sits in a device-local heap larger than
+  (`runtime/vulkan/vulkan_memory.h`) calls it Resizable BAR when such a type sits in a device-local heap larger than
   256 MiB. Without Resizable BAR that type lives in a window of 256 MiB or less (214 MiB on an RTX 3090) that every
   upload buffer would share, so they stay in system memory. If VRAM is full, the allocation falls back to system
   memory. The device logs which one it uses (`[rt] d3d12: upload heaps in ...`), and `BOOTYTRAP_UPLOAD_SYSMEM=1`
@@ -1676,7 +1676,7 @@ This is the least verifiable part of the layer. D3D12 gives the application a ro
 turns it into the user SGPRs (`s0..s31`) that the shader reads. The translator already copies those 32 dwords from
 push constants into `s0..s31`. The layer must produce them.
 
-The default mapping (implemented by `rt::rootsig::pack` in `runtime/src/root_signature.{h,cpp}`) follows root
+The default mapping (implemented by `rt::rootsig::pack` in `runtime/d3d12/com/root_signature.{h,cpp}`) follows root
 parameter order:
 
 | Root parameter | User-data dwords |
@@ -1718,7 +1718,7 @@ below 4 GiB). A parameter that does not fit goes, with every later one, to the s
 
 The runtime uses the console layout for the **compute** bind point only. Graphics keeps `pack()`: every stage of a
 pipeline reads `s0..s31` from one push-constant block at offset 0 (`tools/rdna2spirv.py`, `ShaderUserData` in
-`runtime/src/vulkan_replay.h`), so a mesh shader (base s16) and a pixel shader (base s8) in one pipeline would need
+`runtime/vulkan/vulkan_replay.h`), so a mesh shader (base s16) and a pixel shader (base s8) in one pipeline would need
 the same root argument at two offsets. That needs per-stage user-data windows in the translator's push-constant
 contract (D3D-448 follow-up). A root signature carries both layouts; one that only one of them can place is
 created, and binding it at the other bind point invalidates the command list (`Close` returns `E_INVALIDARG`).
@@ -2024,7 +2024,7 @@ Pipeline creation:
   The offline checker matches the runtime's layout and subgroup request for compute shaders with no descriptor
   bindings and the standard 144-byte push-constant range.
   `GetCachedBlob` records the vendor, device, driver version, `pipelineCacheUUID` and a SHA-256 of the description
-  without `Flags`, sealed by a checksum (`runtime/src/cached_pso.h`). The answers are the host's, measured on an
+  without `Flags`, sealed by a checksum (`runtime/d3d12/vk/cached_pso.h`). The answers are the host's, measured on an
   RTX 3060 and WARP: the same description is accepted; another
   shader, root signature content or state, a changed byte, a truncated blob or a pointer with size 0 give
   `E_INVALIDARG`; a null pointer with a size is ignored; another adapter gives `D3D12_ERROR_ADAPTER_NOT_FOUND` and
@@ -2085,7 +2085,7 @@ The trace will enumerate them.
 | D3D12 / Xbox object | Vulkan / layer object | Notes |
 |---|---|---|
 | `ID3D12Device` … `ID3D12Device11` | one `Device` object with the public chain plus measured Xbox overrides | The shipped BVH builder names Device11; slots 1/15/18/19/27/38 matched desktop in prior art, slot 62 is called as `CreateComputePipelineState`, slot 76 is Xbox texture creation, and heap slots 9/10 return in RAX. Unknown Xbox IIDs/slots are logged and refused. |
-| `ID3D12CommandQueue` | one leased `VkQueue` per live queue: direct queues on the graphics family, compute queues on an async-compute family and copy queues on a transfer-only (DMA) family when the GPU has them (`src/queue_families.h`), else graphics-family leases | Distinct Vulkan queues allow cross-queue waits and signals to make progress. With more than one family in use, buffers, images, the arena and staging are created `VK_SHARING_MODE_CONCURRENT` over those families, so no ownership transfers are needed. Barriers on copy and compute queues are narrowed to the stages their family has; render-target and depth clears are refused there (as in D3D12), and the D24/RGB96 copy conversions and bindless flushes stay off a transfer-only queue. Tested by `vk_queue_test`. `PresentX`, `SuspendX`, `ResumeX` are Xbox queue methods, not in the public vtable; public GDKX samples present only through them (§4.5). Call shapes known, slots **Open**. |
+| `ID3D12CommandQueue` | one leased `VkQueue` per live queue: direct queues on the graphics family, compute queues on an async-compute family and copy queues on a transfer-only (DMA) family when the GPU has them (`vulkan/queue_families.h`), else graphics-family leases | Distinct Vulkan queues allow cross-queue waits and signals to make progress. With more than one family in use, buffers, images, the arena and staging are created `VK_SHARING_MODE_CONCURRENT` over those families, so no ownership transfers are needed. Barriers on copy and compute queues are narrowed to the stages their family has; render-target and depth clears are refused there (as in D3D12), and the D24/RGB96 copy conversions and bindless flushes stay off a transfer-only queue. Tested by `vk_queue_test`. `PresentX`, `SuspendX`, `ResumeX` are Xbox queue methods, not in the public vtable; public GDKX samples present only through them (§4.5). Call shapes known, slots **Open**. |
 | `ID3D12CommandAllocator` | IR arena + `VkCommandPool` | Reset only when the previous submission's fence is complete. |
 | `ID3D12GraphicsCommandList` … `8` | `CommandList` with IR | Replay at `ExecuteCommandLists`; bundles inlined. Supports render passes, mesh dispatch, enhanced barriers; records the GCL8 front/back stencil references (applied only once a pipeline path consumes them). `Draw` views are inlined and moved into the command stream (D3D-289), eliminating per-draw heap allocations. |
 | `ID3D12RootSignature` | `RootSignature` + `VkPipelineLayout` | Deserialize the blob with the host `D3D12CreateVersionedRootSignatureDeserializer` when possible; clear the measured `0x03000000` flag byte on a copy first; fall back to a local parser. Build the user-SGPR map and static samplers. |
@@ -2309,7 +2309,7 @@ The trace will enumerate them.
   64 KiB-aligned offset; a texture at a multiple of its `GetResourceAllocationInfo` alignment (4 KiB for a small
   texture), in a heap aligned at least as much, and whole inside the heap; the heap's `DENY` flags against the
   resource; then a null output is `E_UNEXPECTED` and nothing is made.
-- `CreateReservedResource` **implemented** (`d3d12_vulkan_device.cpp`, `src/resource_tiling.h`, checked by
+- `CreateReservedResource` **implemented** (`d3d12_vulkan_device.cpp`, `vulkan/resource_tiling.h`, checked by
   `d3d12_vulkan_device_test` and `resource_tiling_test`):
   - `CreateReservedResource`, `CreateReservedResource1` (no protected sessions) and `CreateReservedResource2`
     (castable formats ignored) create sparse buffers when the device can bind and alias 64 KiB tiles and guarantees
@@ -2396,8 +2396,8 @@ The trace will enumerate them.
 - `D3D12_RESOURCE_DESC::Layout`: the public `ROW_MAJOR` and `64KB_STANDARD_SWIZZLE` values plus the Xbox `0x101`
   tiled value from slot 76. Row-major textures need `VK_IMAGE_TILING_LINEAR` (not usable for RT/DS) or a staging
   copy; `64KB_STANDARD_SWIZZLE` and `0x101` have no direct Vulkan equivalent. If the game uploads console-tiled data,
-  the layer uses a detile step. `runtime/src/resource_detile.h` (`detile_surface_64k` / `tile_surface_64k`, `resource_detile_test`)
-  and `runtime/src/gfx10_tiling.h` provide GFX10/RbPlus `SW_64KB_D` detiling. Which mode `0x101` uses, the mip tail and
+  the layer uses a detile step. `runtime/d3d12/vk/resource_detile.h` (`detile_surface_64k` / `tile_surface_64k`, `resource_detile_test`)
+  and `runtime/d3d12/xs/gfx10_tiling.h` provide GFX10/RbPlus `SW_64KB_D` detiling. Which mode `0x101` uses, the mip tail and
   upload wiring remain **Open**.
 - Formats: a `DXGI_FORMAT` → `VkFormat` table, including sRGB and typeless variants. Typeless resources get a
   concrete image format plus `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` and a `VK_KHR_image_format_list` when views cast
@@ -2433,7 +2433,7 @@ The trace will enumerate them.
   `GetCopyableFootprints` gives 12-byte texels (compared with WARP in `d3d12_rgb96_test`), and a view's T# names
   `GFX10_FORMAT_32_32_32_*`, whose swizzle reads alpha as one, so the image's fourth channel is never read.
   - `CopyTextureRegion` between a texture and a buffer is repacked by the D24 compute pass
-    (`src/depth24_convert.comp` modes 2 and 3, `Depth24Job::rgb96`): the same scratch buffers, parts and lifetime,
+    (`shaders/builtin/depth24_convert.comp` modes 2 and 3, `Depth24Job::rgb96`): the same scratch buffers, parts and lifetime,
     with texels of three words in the footprint and four in the scratch, copied as they are (an upload writes the
     fourth word as 0). The words are not interpreted, so NaN payloads, denormals and integers pass unchanged. On
     an RX 9070 XT (AMD 26.11.2) an upload and a readback take about 5 and 2 ms at 1024x1024 and about 20 and 45 ms
@@ -2464,7 +2464,7 @@ The trace will enumerate them.
   - A placed footprint must have an `Offset` that is a multiple of 512 and a `RowPitch` that is a multiple of 256
     (`D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`, `D3D12_TEXTURE_DATA_PITCH_ALIGNMENT`). Any other is refused when it is
     recorded, so `Close` returns `E_INVALIDARG` (`CommandList::valid(const CopyLocation&)` in
-    `runtime/src/command_list.h`; `command_list_test` has both cases). That is D3D12's rule for a device that
+    `runtime/vulkan/command_list.h`; `command_list_test` has both cases). That is D3D12's rule for a device that
     reports `UnrestrictedBufferTextureCopyPitchSupported` as `FALSE` in `D3D12_FEATURE_D3D12_OPTIONS13`, which this
     device does on purpose (`d3d12_vulkan_device_test` fails on a `TRUE`). The PC runtime answers differently: on an
     RTX 4090 (driver 621.14) and on WARP it reports the capability as supported, and a list with `Offset` 16 and
@@ -2475,13 +2475,13 @@ The trace will enumerate them.
     (not tested here), so a footprint that is not texel-aligned would have to be repacked through scratch memory
     the way a 96-bit one is (section 4.2). The replay already accepts any pitch that is a texel multiple and any
     offset that is one, except that a depth, stencil or 96-bit copy needs an offset that is a multiple of 4
-    (`prepare_texture_copy` in `runtime/src/vulkan_replay.h`; anything else is `unsupported` there), so accepting
+    (`prepare_texture_copy` in `runtime/vulkan/vulkan_replay.h`; anything else is `unsupported` there), so accepting
     those needs only the record-time check changed; reporting the capability needs the repack as well. What the
     console's runtime reports is not measured, and no title code that depends on it has been seen.
 - `WriteBufferImmediate` (D3D-26) → `vkCmdUpdateBuffer` of 4 bytes. The address is resolved when the list is
   executed, through `ReplayFunctions::buffer_at`: the buffer whose `ResourceBinding::va` range holds it, at
   `buffer_offset + (address - va)`. `VulkanContext` finds it by binary search over the buffers' VA ranges
-  (`runtime/src/buffer_va_index.h`, kept in step with the registered resources); aliasing placed buffers can
+  (`runtime/memory/buffer_va_index.h`, kept in step with the registered resources); aliasing placed buffers can
   overlap: the one whose range starts closest below the address and also holds the bytes the view or write needs
   wins, or, when none holds all of them, the one that starts closest below (`buffer_va_index_test`). These are the same fields and lookup as #291's arena, and the device fills
   `va` once `GetGPUVirtualAddress` lands (#157/#291); until then, a list with an immediate write is refused as
@@ -2661,7 +2661,7 @@ mapped stages/accesses, and if no single layout serves all uses, use `GENERAL` a
 ### 4.4 Fences, queues and frames in flight
 
 - One timeline semaphore per `ID3D12Fence`. Queue `Signal` = `vkQueueSubmit` signal; queue `Wait` = submit wait.
-- **Wait before Signal across queues, with resources handed over** (`src/queue_holds.h`, `VulkanQueue`; test
+- **Wait before Signal across queues, with resources handed over** (`vulkan/queue_holds.h`, `VulkanQueue`; test
   `d3d12_queue_handover_test`). Vulkan accepts a timeline wait whose signal comes later, but the layer replays every
   `ExecuteCommandLists` against one `LayoutTracker` in the order the calls arrive, so a queue that waits for work
   submitted afterwards would be recorded against the layouts from before that work (a copy list that reads a texture
@@ -2742,7 +2742,7 @@ mapped stages/accesses, and if no single layout serves all uses, use `GENERAL` a
   `VUID-VkSubmitInfo-pSignalSemaphores-03242`; `vk_presenter_sync_test` and `d3d12_m4_compute_test` (which
   submits the compute list first and releases its PSOs and root signature before the copy that feeds it) fail
   without the Present ordering and the pins.
-- **More D3D12 queues than Vulkan queues** (`pick_queue_slot` in `src/queue_families.h`, `CreateCommandQueue`;
+- **More D3D12 queues than Vulkan queues** (`pick_queue_slot` in `vulkan/queue_families.h`, `CreateCommandQueue`;
   test `d3d12_queue_share_test`). A GPU can expose fewer `VkQueue`s than a title creates D3D12 queues: the Intel
   UHD 770 on Windows and lavapipe have one family with `queueCount` 1, so the second D3D12 queue of any type was
   refused with `E_OUTOFMEMORY` ("no independent Vulkan queue available") and a title with a DIRECT and a COMPUTE
@@ -2886,12 +2886,12 @@ That import must be shimmed. The shim provides:
   toggles borderless/fullscreen; `GetFrameStatistics` is a stub.
 - `DXGI_PRESENT_TEST`/`DO_NOT_WAIT` map to a no-op/`VK_NOT_READY` path.
 
-**What exists.** The DXGI shim's `Present` (`runtime/shims/dxgi_com.cpp`) has its own surface, swapchain and
-blit (`bootytrap::VulkanSwapchain`, `runtime/shims/dxgi_swapchain.h`); `PresentX` (`runtime/shims/xbox_present.cpp`)
+**What exists.** The DXGI shim's `Present` (`runtime/platform/dxgi_com.cpp`) has its own surface, swapchain and
+blit (`bootytrap::VulkanSwapchain`, `runtime/platform/dxgi_swapchain.h`); `PresentX` (`runtime/d3d12/xs/xbox_present.cpp`)
 is implemented over `bootytrap::VulkanPresenter` (section 3.2) instead. `PresentX` takes ordinary committed
 textures and blits them at present time, which frees the game's buffer count and format from the surface's. The
 DXGI shim's `GetBuffer(i)` returns the swapchain images themselves, and switches to offscreen images blitted at
-present only when the requested size or format differs from the surface's (`runtime/shims/dxgi_swapchain.h`); its
+present only when the requested size or format differs from the surface's (`runtime/platform/dxgi_swapchain.h`); its
 buffer count is the swapchain's image count.
 
 **PresentX and frame events (GDKX).** Public Microsoft samples present on Xbox without a DXGI swapchain. Facts
@@ -2967,8 +2967,8 @@ Layer plan:
 - The DXGI `CreateSwapChain*` path stays as the fallback and for PC-style tests, not as the first-boot target.
 
 **What is implemented (the presentation core).** Everything in the plan above that does not need a slot exists as
-methods of `rt::d3d12::XboxPresentation` (`runtime/shims/xbox_present.h`), on top of the presenter of section 3.2 and
-`bootytrap::FramePacer` (`runtime/src/frame_pacer.h`, no Vulkan, no Windows headers). The struct layouts, constant
+methods of `rt::d3d12::XboxPresentation` (`runtime/d3d12/xs/xbox_present.h`), on top of the presenter of section 3.2 and
+`bootytrap::FramePacer` (`runtime/d3d12/xs/frame_pacer.h`, no Vulkan, no Windows headers). The struct layouts, constant
 values, HRESULTs and the 64-bit token are **our own provisional definitions**: the samples give call shapes and field
 names only, so the real slots, layouts and enum values are still unmeasured and the class is the surface the proxy
 will forward to. The queue-side calls ignore which queue they came on (one `VkQueue` behind all of them).
@@ -3015,7 +3015,7 @@ will forward to. The queue-side calls ignore which queue they came on (one `VkQu
 
   What the layer does. A plain single plane (SDR colour space, no placement, default filter) is the old blit, unchanged
   (`composed_presents()` does not move; the test compares the bytes of a blit with the compose pass at 1:1 and they are
-  equal). Anything else goes through `VulkanPresenter::present_planes`: a compute pass (`runtime/src/present_compose.comp`,
+  equal). Anything else goes through `VulkanPresenter::present_planes`: a compute pass (`runtime/shaders/builtin/present_compose.comp`,
   SPIR-V embedded as `depth24_convert` is, built with `glslc --target-env=vulkan1.1 -O -mfmt=c`) writes an RGBA16F image of
   the swapchain's size, and a `vkCmdBlitImage` (same size, nearest) puts it in the swapchain image, so the layer writes
   the swapchain only by transfer (no storage usage) and the capture path is unchanged. The swapchain also asks for
@@ -3198,7 +3198,7 @@ will forward to. The queue-side calls ignore which queue they came on (one `VkQu
 
 ### 4.6 Queries
 
-Implemented (`QueryHeap` in `runtime/shims/d3d12_vulkan_device.cpp`, the query commands in `command_list.h` and
+Implemented (`QueryHeap` in `runtime/d3d12/vk/d3d12_vulkan_device.cpp`, the query commands in `command_list.h` and
 `vulkan_replay.h`), checked on one GPU by `d3d12_vulkan_device_test` under the validation layer:
 
 - **Heaps.** One `VkQueryPool` per `ID3D12QueryHeap`, registered with the `VulkanContext` by its pointer, as
@@ -3348,8 +3348,8 @@ Not implemented yet:
   `VK_NV_device_generated_commands` on NVIDIA. Start with the simple signatures; the trace will show which
   signatures the game creates.
 - Predication (`SetPredication`) maps to `VK_EXT_conditional_rendering` (D3D-18). Done: `GraphicsCommandList::
-  SetPredication` records a `Predication` command (`runtime/src/command_list.h`; offset 8-byte aligned, op
-  `EQUAL_ZERO` or `NOT_EQUAL_ZERO`, a null buffer turns it off). The replay (`runtime/src/vulkan_replay.h`) begins
+  SetPredication` records a `Predication` command (`runtime/vulkan/command_list.h`; offset 8-byte aligned, op
+  `EQUAL_ZERO` or `NOT_EQUAL_ZERO`, a null buffer turns it off). The replay (`runtime/vulkan/vulkan_replay.h`) begins
   conditional rendering on the captured condition, plain for `EQUAL_ZERO` (Vulkan discards when the word is 0) and
   `VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT` for `NOT_EQUAL_ZERO`, ends it before a new predicate (it cannot
   nest) and at the end of the list (predication does not carry over to the next list). While a predicate is set,
@@ -3431,7 +3431,7 @@ own names use the `XDXR` prefix for Xbox's raytracing path:
 - It exposes standard `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC` builds, batched Xbox builds
   (`D3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2`), XDXR stream descriptions
   (`D3D12XBOX_XDXR_STREAM_DESC`), post-build offline statistics, and a `DEHYDRATE` build flag. The Xbox types are
-  not public. **Measured** from the DLL's own reads ([xdxr.md](xdxr.md), `runtime/src/xdxr_descs.h`): `BATCHED_DESC2`
+  not public. **Measured** from the DLL's own reads ([xdxr.md](xdxr.md), `runtime/vulkan/xdxr_descs.h`): `BATCHED_DESC2`
   is the public build desc, the postbuild count and pointer, and a 16-byte `XDXR_STREAM_DESC` (`0x50` bytes); the
   stream desc is a size and a pointer to 16-byte typed records. The DLL rejects the offline-statistics postbuild type
   (`0x10`) for every build, so that layout is not in the package.
@@ -3460,7 +3460,7 @@ Vulkan AS would be invisible to them. Two paths:
    it. Produce the AMD node layout in the arena, with the same geometry/instance rules the translator assumes,
    and make `GetRaytracingAccelerationStructurePrebuildInfo` return sizes for that layout.
    The layout is the XDXR BVH4 runtime form ([bvh.md](bvh.md) §3.1). `tools/xdxr_bvh.py` encodes it on the
-   CPU, with a reference traversal and a validator ([bvh.md](bvh.md) §7a). `runtime/src/xdxr_build.h` builds it on
+   CPU, with a reference traversal and a validator ([bvh.md](bvh.md) §7a). `runtime/vulkan/xdxr_build.h` builds it on
    the GPU and is checked against that reference. The standalone device uses it for `BuildRaytracingAccelerationStructure`
    and answers `GetRaytracingAccelerationStructurePrebuildInfo` from its layout, exactly. Acceleration-structure
    buffers then keep their console VAs, the addresses the records name each other by. `BOOTYTRAP_RT_AS=khr` keeps
@@ -3503,8 +3503,8 @@ to be recovered from call sites (or the NDA GDK headers, if a developer has acce
 ### 4.10 Debug markers and private data
 
 Games and middleware call these every frame (PIX events), so they must be cheap and never fail. Implemented
-(D3D-24) in `runtime/shims/d3d12_com.cpp`, `runtime/shims/d3d12_com_object.h`, `runtime/src/command_list.h`,
-`runtime/src/vulkan_replay.h` and `runtime/src/vulkan_backend.h`; tested by `runtime/test/d3d12_debug_markers_test.cpp`.
+(D3D-24) in `runtime/d3d12/com/d3d12_com.cpp`, `runtime/d3d12/com/d3d12_com_object.h`, `runtime/vulkan/command_list.h`,
+`runtime/vulkan/vulkan_replay.h` and `runtime/vulkan/vulkan_backend.h`; tested by `runtime/test/d3d12_debug_markers_test.cpp`.
 
 - **Labels, only with `VK_EXT_debug_utils`.** It is an instance extension, so `VulkanDeviceInfo::debug_utils` says
   whether the instance enabled it; `create_vulkan_device_standalone` enables it when the loader lists it. Without
@@ -3555,7 +3555,7 @@ store, load, mesh, geometry and BVH tests; this layer is the other half.
 | `s0..s31` user data | Root signature state at draw/dispatch: root constants copied, root CBV/SRV/UAV addresses and descriptor-table base addresses as 64-bit console VAs. Mapping per section 3.5; absent parameters zero. |
 | `heap_base` (dwords 32–33) | The arena's `vkGetBufferDeviceAddress`. One value per command buffer; updated only if the arena is recreated. |
 | `code_base` (dwords 34–35) | The console VA of the current shader's FSSM blob in the arena. Per-stage conflict: see below. |
-| Descriptor hash table (set 0, binding 2) | `uint mask` + entries of `key[8], index, pad`; FNV-1a over the 8 key dwords; linear probe up to 8; miss = index 0. Implemented in `runtime/src/descriptor_table.h` (`DescriptorTable`). The layer inserts every T#/S# it sees and keeps a fallback image/sampler at index 0. |
+| Descriptor hash table (set 0, binding 2) | `uint mask` + entries of `key[8], index, pad`; FNV-1a over the 8 key dwords; linear probe up to 8; miss = index 0. Implemented in `runtime/vulkan/descriptor_table.h` (`DescriptorTable`). The layer inserts every T#/S# it sees and keeps a fallback image/sampler at index 0. |
 | Bindless images (bindings 0, 3, 5, 6) | 2D, 2D-array/cube, 1D, 3D sampled-image arrays; one `VkImageView` per distinct T#. Cube textures are 6-layer 2D arrays and cube arrays 6N-layer ones, as the translator expects. |
 | Samplers (binding 1) | One `VkSampler` per distinct S#; literal S# values from shader constants are pre-registered. |
 | Storage images (bindings 4, 7, 8–19) | r32ui/float/sint views by dimension and numeric class; the layer binds each storage image into the float/uint/sint arrays of its dimension (the translator picks by the T# format at run time), with all three arrays as the safe default. |
@@ -3613,7 +3613,7 @@ struct entry {               // 10 uints = 40 bytes
 Three consequences for the runtime and table layout (additional GPU measurements follow, including AMD RDNA3):
 
 1. **In `DEVICE_LOCAL` VRAM, the hash probe itself is cheap at all three sizes:** wave-uniform full-table sweeps (`uniform_tsharp_hit`) run at `3.3–12.8 us / 1M`, divergent lookups at `24.0–71.9 us / 1M`, and the 8-probe miss at `96–483 us / 1M`.
-2. **`BindlessSet::create()` currently allocates PCIe `HOST_VISIBLE | HOST_COHERENT` system memory (`runtime/src/vulkan_bindless.h`):** once working sets exceed cache at 10k–100k entries, `host_visible` slows `uniform_tsharp_hit` by **16.5x–35.5x**, divergent T# hits by **210x–269x**, and 8-probe misses by **425x–879x** (`181,717 us / 1M` at 10k, `205,561` at 100k). `host_device_local` (ReBAR `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`) matches `device_local` within **1.4%** on every row here (largest delta 10k `divergent_miss`, `+1.4%`). Staging binding 2 to `DEVICE_LOCAL` (or preferring `DEVICE_LOCAL | HOST_VISIBLE` when small) avoids this cliff without touching the shader contract.
+2. **`BindlessSet::create()` currently allocates PCIe `HOST_VISIBLE | HOST_COHERENT` system memory (`runtime/vulkan/vulkan_bindless.h`):** once working sets exceed cache at 10k–100k entries, `host_visible` slows `uniform_tsharp_hit` by **16.5x–35.5x**, divergent T# hits by **210x–269x**, and 8-probe misses by **425x–879x** (`181,717 us / 1M` at 10k, `205,561` at 100k). `host_device_local` (ReBAR `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`) matches `device_local` within **1.4%** on every row here (largest delta 10k `divergent_miss`, `+1.4%`). Staging binding 2 to `DEVICE_LOCAL` (or preferring `DEVICE_LOCAL | HOST_VISIBLE` when small) avoids this cliff without touching the shader contract.
 3. **`bc8e604`'s bounded slot relocation keeps the table dense:** 100k settles at `524,288` slots (`19.07%` load, `20.00 MiB`, `max_probes=8`) instead of doubling to `2,097,152` on a 9-probe collision, so the large-table cost is bounded by the 8-probe window; the dominant divergent cost is the 8-probe miss (`483 us / 1M` at 100k).
 
 Raw CSV rows (297, 9 processes): [D3D-56 RTX 5080 report](https://github.com/ItsNotRexed/Leonida/issues/313#issuecomment-7084711283).
@@ -3916,7 +3916,7 @@ nothing is copied from their trees.
 | 10 | Does the game use binning, DCC, VRS, wave MMA, stream output, tessellation, or amplification shaders? | **Shaders: answered** by `tools/feature_scan.py` over all 26,503 (1.0.2.1): no hull, domain or amplification shader (DXIL program kinds: 2,236 VS, 12,101 PS, 195 GS, 2,689 CS, 9,282 MS); no `WAVE_MMA` or `SHADING_RATE` in any SFI0, and no `v_mfma`/`v_wmma`/`v_smfmac` in the disassembly; no output-signature element on a stream other than 0 (all 195 GS write stream 0 only) and no GDS / `ds_ordered_count` / GWS instruction, so no stream-output path. Also from SFI0: 10 PS need ROVs (pixel interlock), 30 shaders `TILED_RESOURCES` (see #18), 685 `ATOMIC_INT64_ON_TYPED_RESOURCE`. Binning and DCC are not shader-visible; they stay open for the PSO/stream subobjects. |
 | 11 | What should `CheckFeatureSupport` answer for UMA, resource binding tier, mesh tier, RT tier? | **Implemented** (D3D-11). Reports truthful host architecture (discrete desktop GPU: non-UMA), ResourceBindingTier 3 (descriptor indexing / bindless support), 48-bit GPU virtual address support matching the arena, and maps `D3D12_FEATURE_FORMAT_SUPPORT` to Vulkan format properties plus multisample render-target/resolve support and one quality level per supported sample count. |
 | 12 | Does the game rely on async compute or copy queues for correctness? | Trace queue creation and cross-queue fences. If only performance, serialize on one queue for boot. |
-| 13 | Is 144 bytes of push constants available on all target GPUs? | **Resolved / Measured** (D3D-14). Checked at device creation in `runtime/shims/d3d12_vulkan_device.cpp`. Measured across the test fleet (#166): NVIDIA (256 B), desktop AMD (256 B), and Apple M1/MoltenVK (4096 B) satisfy 144 B natively. A Radeon 680M on the Windows driver 22.40.84.06 and the earlier Intel Arc entries expose only the core minimum 128 B (`maxPushConstantsSize == 128`), but an Arc B580 on Windows 11 (driver 32.0.101.9175) reports 256 B (#166), so the 128 B figure for Arc depends on the OS or driver; an Arc result on Linux (Mesa ANV) would settle which side it is. `d3d12_vulkan_device_test` accepts either answer and checks that the fallback flag matches it. Below 144 B, the device logs a warning and marks `push_constants_need_fallback`, routing the 16-byte tail (dwords 32..35: heap base and code base) to a uniform-buffer fallback. |
+| 13 | Is 144 bytes of push constants available on all target GPUs? | **Resolved / Measured** (D3D-14). Checked at device creation in `runtime/d3d12/vk/d3d12_vulkan_device.cpp`. Measured across the test fleet (#166): NVIDIA (256 B), desktop AMD (256 B), and Apple M1/MoltenVK (4096 B) satisfy 144 B natively. A Radeon 680M on the Windows driver 22.40.84.06 and the earlier Intel Arc entries expose only the core minimum 128 B (`maxPushConstantsSize == 128`), but an Arc B580 on Windows 11 (driver 32.0.101.9175) reports 256 B (#166), so the 128 B figure for Arc depends on the OS or driver; an Arc result on Linux (Mesa ANV) would settle which side it is. `d3d12_vulkan_device_test` accepts either answer and checks that the fallback flag matches it. Below 144 B, the device logs a warning and marks `push_constants_need_fallback`, routing the 16-byte tail (dwords 32..35: heap base and code base) to a uniform-buffer fallback. |
 | 14 | Are there PSOs with two code-base stages? | Count from the PSO/shader hash table and the index metadata. If yes, implement per-stage code-base slots (section 5.2). **Per stage, measured** (`tools/feature_scan.py`, `s_getpc_b64` kept for data rather than a far branch): 54 VS, 93 PS, 266 MS, 263 CS, 0 GS; the translator's `uses_code_base` gives the same counts (with LLVM 23 that needs #223, without which these 1,471 shaders are rejected). So VS+PS and MS+PS pipelines with two code-base stages are possible; whether any exists depends on which shaders a PSO pairs, which is in the executable, not in `shaders.rpf`. |
 | 15 | Is `ExecuteIndirect` used with signatures Vulkan cannot express directly? | Trace `CreateCommandSignature` and `ExecuteIndirect`; implement simple signatures first, expand the complex ones with compute. The simple signatures are D3D-17 (#313). |
 | 16 | Does the game use append/consume UAV counters or typed buffer formats the translator does not model? | **Shaders: answered** by `tools/feature_scan.py` over all 26,503 (1.0.2.1, disassembled with LLVM 21.1.8 for gfx1013; SHADER-65). **No append/consume counters:** none of the 445,394 PSV0 binding records is a structured UAV with a counter, and there is no `ds_append`/`ds_consume`/GDS instruction. Typed buffers are declared in 5,359 shaders as SRVs (17,328 records) and in 2,177 as UAVs (4,005). **MTBUF** (format in the instruction): 52,890 loads in 10,278 shaders, all in five formats the translator decodes (`16_16_SNORM` 24,881, `8_8_8_8_UNORM` 19,835, `8_8_8_8_UINT` 5,099, `2_10_10_10_UNORM` 2,648, `16_16_16_16_UINT` 427), and no MTBUF store. **MUBUF** `buffer_*_format_*` (format from V# word 3): 90,316 accesses (84,908 loads, 5,408 stores) in 11,591 shaders; word 3 comes from a scalar load in 88,924 of them, is computed in 1,390, and is a literal in 2 (FORMAT 0, INVALID, which reads 0 on the hardware and in the translator). So the shaders fix no MUBUF format: the descriptors the executable writes decide it. Still open: which formats those descriptors carry; the runtime can log a V# format outside `Gen.FORMATS` (those read 0 today) when the descriptor is created or copied. Trace UAV descs and shader `buffer_*` ops; extend the translator/runtime together. **Runtime side done, console side open:** the layer writes typed buffer V#s and a counter V# (a hypothesis for where the shader finds it, section 3.4 "Buffer UAVs"); whether the game uses either is for the trace. |
@@ -4147,7 +4147,7 @@ on a PC device behind the Xbox-ABI proxy). Measured:
     refused on an RTX 5080 (616.92), created on an AMD Radeon and on WARP, where typed UAV writes round-trip; and on
     both GPUs one allocation can serve both uses, a mutable `R32_UINT` Vulkan image with `E5B9G9R9_UFLOAT_PACK32` in
     its format list, written through an `R32_UINT` storage view and sampled through an `E5B9G9R9` view.
-    **Implemented** in `d3d12_vulkan_device.cpp` and `src/uav_clear.h` (`d3d12_r9g9b9e5_uav_test`): on an RTX 3060 Ti
+    **Implemented** in `d3d12_vulkan_device.cpp` and `vulkan/uav_clear.h` (`d3d12_r9g9b9e5_uav_test`): on an RTX 3060 Ti
     (driver 621.01, `BOOTYTRAP_FSR_DEVICE=vulkan BOOTYTRAP_FSR_NO_STANDIN=1`, `BOOTYTRAP_VK_VALIDATION=1`),
     `ffxCreateContext` and `ffxDestroyContext` both return OK without `standin_slot76` and with 0 validation errors.
     Open: a float store to that format rounds differently on PC devices (@Vonsek, #864: AMD Radeon truncates the
@@ -4180,7 +4180,7 @@ on a PC device behind the Xbox-ABI proxy). Measured:
     did not know manually mapped images; with #965 it carries the DLL's base, and the DLL still does not catch it on
     that path (measured with `fsr_dispatch_test` and `BOOTYTRAP_FSR_NO_STANDIN=1`).
   - `xmem.dll!XMemGetWorkingSetStatistics` takes two arguments, `(0x20000001, stats*)`, at all seven call sites;
-    the one-argument shim wrote through the constant. Fixed in `runtime/shims/xmem.cpp`.
+    the one-argument shim wrote through the constant. Fixed in `runtime/memory/xmem.cpp`.
 
 ### A.4 Other DLLs and the executable
 

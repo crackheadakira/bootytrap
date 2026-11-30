@@ -22,11 +22,11 @@
 #include "vk_test_device.h"
 #include "d3d12_test_shaders.h"
 #include "d3d12_copy_compare.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_xs_device.h"
-#include "../src/gfx10_descriptors.h"
-#include "../src/shader_library.h"
-#include "../src/uav_clear.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/xs/d3d12_xs_device.h"
+#include "d3d12/com/gfx10_descriptors.h"
+#include "shaders/shader_library.h"
+#include "vulkan/uav_clear.h"
 
 #include <algorithm>
 #include <array>

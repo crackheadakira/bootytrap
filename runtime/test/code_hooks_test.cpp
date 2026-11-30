@@ -1,7 +1,7 @@
 // code_hooks.h: a remapping thunk and direct-call redirection, on small x64 functions written into memory. No game
 // files: the archetype lookup they stand in for takes its model hash in ecx (docs/modding.md).
-#include "../src/code_hooks.h"
-#include "../src/mods.h"
+#include "core/code_hooks.h"
+#include "core/mods.h"
 
 #include <cstdio>
 #include <cstring>

@@ -7,7 +7,7 @@
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 
 #include <cstdint>
 #include <cstdio>

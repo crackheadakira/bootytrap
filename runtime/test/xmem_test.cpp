@@ -19,8 +19,8 @@
 #include <sstream>
 #include <string>
 
-#include "shims.h"
-#include "startup_trace.h"
+#include "core/shims.h"
+#include "diag/startup_trace.h"
 
 namespace {
 
@@ -34,7 +34,7 @@ using VirtualAllocFn = decltype(&VirtualAlloc);
 using XMemGetWriteWatchFn = UINT(WINAPI*)(DWORD, void*, SIZE_T, void**, ULONG_PTR*, ULONG*);
 using XMemResetWriteWatchFn = UINT(WINAPI*)(void*, SIZE_T);
 // BOOL XMemTransferMemory(XMEM_TRANSFER_TYPE, SIZE_T): the shape Microsoft's public NetRumble and NativeAOT-Xbox
-// samples call (see runtime/shims/xmem.cpp).
+// samples call (see runtime/memory/xmem.cpp).
 using XMemTransferMemoryFn = BOOL(WINAPI*)(uint32_t, SIZE_T);
 using XMemAllocatePhysicalPagesFn = BOOL(WINAPI*)(ULONG64, ULONG_PTR*, ULONG_PTR*);
 using XMemFreePhysicalPagesFn = BOOL(WINAPI*)(ULONG_PTR, const ULONG_PTR*);

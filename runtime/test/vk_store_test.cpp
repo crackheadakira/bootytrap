@@ -24,7 +24,7 @@
 #include "vk_shader_fma.h"
 #include "vk_pc_tail.h"
 #include "spirv_capability.h"
-#include "../src/gfx10_descriptors.h"
+#include "d3d12/com/gfx10_descriptors.h"
 
 #include <cmath>
 #include <cstdio>

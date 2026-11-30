@@ -11,7 +11,7 @@
 #include "vk_test_device.h"
 #include "host_wine.h"
 #include "d3d12_subresource_copy_answers.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <cstdint>
 #include <cstdio>

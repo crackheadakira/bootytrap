@@ -189,7 +189,7 @@ The step is redone as a whole when the DLL, the unpacking or translating tools, 
 flags change (`fspx_build.json`, written last); it never makes the game's shaders translate again. A package without
 the DLL skips it.
 
-**Run time.** `ShaderLibrary::load(dir)` (`runtime/src/shader_library.h`) reads `<dir>/index.json` and then, when it
+**Run time.** `ShaderLibrary::load(dir)` (`runtime/shaders/shader_library.h`) reads `<dir>/index.json` and then, when it
 is there, `<dir>/fspx/index.json`, whose entries are named `fspx/<name>`. A missing or unreadable `fspx/index.json`
 leaves the main index loaded. Entries are found by `fssm_sha256` or by `fspx_code_sha256`, in two separate tables.
 `compute_program()` decides what a compute PSO's bytecode is looked up by:

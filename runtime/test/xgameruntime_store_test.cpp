@@ -13,7 +13,7 @@
 #include <XAsyncProvider.h>
 #include <XTaskQueue.h>
 
-#include "shims.h"
+#include "core/shims.h"
 
 namespace rt::shims {
 long xgameruntime_store_open_handles();

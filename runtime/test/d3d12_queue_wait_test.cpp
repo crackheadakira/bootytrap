@@ -1,5 +1,5 @@
 // D3D-97: cross-queue Wait-before-Signal must make progress. No game files.
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <cstdlib>
 #include <cstdio>

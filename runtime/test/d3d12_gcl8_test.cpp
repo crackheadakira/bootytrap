@@ -4,8 +4,8 @@
 //
 // The method is recorded but not applied: the backend has no pipeline or draw path that could consume per-face
 // stencil references yet (docs/d3d12_vulkan.md section 3.2).
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_trace.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/com/d3d12_trace.h"
 
 #include <cstddef>
 #include <cstdio>

@@ -15,7 +15,7 @@ Commands
   diff    <JSAV a> <JSAV b>      list blocks that were added, removed or changed between two saves
   import <save dir>... [--out DIR] [--map OLD=CONTAINER/BLOB]... [--with-packed] [--force] [--dry-run]
                                  copy the ASAV/JSAV payloads out of plain save folders into the on-disk layout
-                                 of the runtime's offline XGameSave (runtime/shims/xgameruntime_gamesave.cpp):
+                                 of the runtime's offline XGameSave (runtime/platform/xgameruntime_gamesave.cpp):
                                  DIR/local-user/<container>/<blob>, names %-encoded the same way.
                                  DIR defaults to %LOCALAPPDATA%\\Bootytrap\\saves (the shim's BOOTYTRAP_SAVE_DIR default).
                                  VERIFY: container/blob names are a guess until the executable shows them; by default
@@ -514,7 +514,7 @@ def diff(pa, pb):
 
 # ---------------------------------------------------------------------------------------------- import
 def xgs_encode(name):
-    """Same rule as encode_name() in runtime/shims/xgameruntime_gamesave.cpp: keep
+    """Same rule as encode_name() in runtime/platform/xgameruntime_gamesave.cpp: keep
     [A-Za-z0-9_-] and '.' except as the first character; everything else becomes %XX (uppercase hex) per UTF-8 byte."""
     out = []
     for c in name.encode('utf-8'):
@@ -563,7 +563,7 @@ CONTAINER_FILE_CHARS = set('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 
 
 def valid_container_name(name):
-    """XGameSaveCreateContainer's documented rule, as runtime/shims/xgameruntime_gamesave.cpp checks it: at most 256
+    """XGameSaveCreateContainer's documented rule, as runtime/platform/xgameruntime_gamesave.cpp checks it: at most 256
     characters; a path part (up to the last '/') of [A-Za-z0-9_/], then a non-empty file part of [A-Za-z0-9_.-] that
     does not end in '.' nor hold '..'. The runtime lists any folder, but the game can only open one by a valid name."""
     if not name or len(name) > 256:

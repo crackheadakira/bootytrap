@@ -1,7 +1,7 @@
 // Synthetic byte-for-byte CopyBufferRegion oracle. --warp-only measures the native reference without Vulkan.
 #include "vk_test_device.h"
 #include "host_wine.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #include <dxgi1_4.h>
 #include <array>
 #include <vector>

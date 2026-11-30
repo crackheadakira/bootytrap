@@ -53,7 +53,7 @@ loader that maps the game's executable and resolves its imports to shims. Nothin
 - Found work you won't do yourself (a bug, a missing method, a stale doc, a follow-up of your own pull request)?
   Post it in the coordination issue as `finding: <one line>`, followed by where it is (file and line), why it matters,
   and whether it needs game files or particular hardware. The coordinator checks it and lists it for others.
-- For the D3D12 → Vulkan layer (`runtime/shims/d3d12_*`, `runtime/src/vulkan_*`), also read
+- For the D3D12 → Vulkan layer (`runtime/d3d12/`, `runtime/vulkan/`), also read
   [#313](https://github.com/ItsNotRexed/Leonida/issues/313): most of that work builds on a few open pull requests,
   and it lists which D3D12 methods are still open.
 

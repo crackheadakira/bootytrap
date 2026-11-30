@@ -56,8 +56,8 @@ static std::vector<uint32_t> read_spv(const char* p) {
     return w;
 }
 
-#include "../src/descriptor_table.h"
-#include "../src/gfx10_descriptors.h"
+#include "vulkan/descriptor_table.h"
+#include "d3d12/com/gfx10_descriptors.h"
 
 static bool cube_texel_matches(const float* pixel, int tx, int ty, int face) {
     return std::fabs(pixel[0] - tx * 32 / 255.f) < 1e-3f &&

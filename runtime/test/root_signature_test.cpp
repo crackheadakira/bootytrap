@@ -1,4 +1,4 @@
-// Portable tests for runtime/src/root_signature.{h,cpp} (no windows.h).
+// Portable tests for runtime/d3d12/com/root_signature.{h,cpp} (no windows.h).
 //
 // Own main + PASS/FAIL lines like the other runtime tests; returns nonzero
 // on any failure so CTest gates on it. Everything here is hand-built: no
@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <vector>
 
-#include "root_signature.h"
+#include "d3d12/com/root_signature.h"
 
 namespace {
 

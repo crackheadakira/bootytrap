@@ -1,4 +1,4 @@
-"""Every BOOTYTRAP_* switch the runtime reads is defined in runtime/src/switches.def and read through switches.h.
+"""Every BOOTYTRAP_* switch the runtime reads is defined in runtime/core/switches.def and read through switches.h.
 
     python -I tests/test_docs_env_vars.py
 

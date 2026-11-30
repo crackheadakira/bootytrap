@@ -1,4 +1,4 @@
-// Checks the offline WinHTTP the shims give a mapped title (runtime/shims/winhttp_offline.cpp).
+// Checks the offline WinHTTP the shims give a mapped title (runtime/platform/winhttp_offline.cpp).
 //
 // Every function is resolved through rt::shims::find under winhttp.dll, so the test runs against the table the
 // runtime installs. Nothing here touches the network: the server names use the reserved .invalid top-level domain, and
@@ -15,7 +15,7 @@
 #include <cstring>
 #include <vector>
 
-#include "shims.h"
+#include "core/shims.h"
 
 namespace {
 

@@ -360,7 +360,7 @@ WAVES = (32, 64)         # alternated from case to case: a texel fetch must not 
 FORMAT_ORDER = list(FORMATS)
 _X, _Y, _Z, _W, _0, _1 = (tsharp.SEL_X, tsharp.SEL_Y, tsharp.SEL_Z, tsharp.SEL_W, tsharp.SEL_0, tsharp.SEL_1)
 # DST_SEL per model. A one-channel format reads (r, 0, 0, 1): what the translator's image view gives it
-# (format_swizzle in runtime/src/gfx10_descriptors.h) and what the CPU model says.
+# (format_swizzle in runtime/d3d12/com/gfx10_descriptors.h) and what the CPU model says.
 FORMAT_SWIZZLE = {"unorm8": (_X, _Y, _Z, _W), "half4": (_X, _Y, _Z, _W), "float4": (_X, _Y, _Z, _W),
                   "float1": (_X, _0, _0, _1), "uint8": (_X, _Y, _Z, _W), "sint8": (_X, _Y, _Z, _W)}
 

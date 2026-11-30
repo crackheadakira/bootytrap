@@ -12,10 +12,13 @@ if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
 endif()
 
+# Includes are written from runtime/: "core/log.h", "d3d12/vk/..."
+include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+
 # The console device proxy and the D3D12-on-Vulkan device, each named once here: every target that compiles them uses
 # these lists, so splitting a file into several changes only this line.
-set(BT_XS_DEVICE_SOURCES shims/d3d12_xs_device.cpp)
-set(BT_VK_DEVICE_SOURCES shims/d3d12_vulkan_device.cpp)
+set(BT_XS_DEVICE_SOURCES d3d12/xs/d3d12_xs_device.cpp)
+set(BT_VK_DEVICE_SOURCES d3d12/vk/d3d12_vulkan_device.cpp)
 
 # What the translated test shaders depend on: test/shaders/build.py runs the Rust translator (rdna2spirv2, built with
 # cargo), so a change to its sources or the vendored victory-shader's translates them again.
@@ -25,7 +28,7 @@ file(GLOB_RECURSE BOOTYTRAP_TRANSLATOR_SOURCES CONFIGURE_DEPENDS
 list(APPEND BOOTYTRAP_TRANSLATOR_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../rdna2spirv/Cargo.toml
      ${CMAKE_CURRENT_SOURCE_DIR}/../rdna2spirv/Cargo.lock)
 
-# The lowest log level compiled in (src/log.h): error, warn, info or debug. Lower levels' calls compile to nothing.
+# The lowest log level compiled in (core/log.h): error, warn, info or debug. Lower levels' calls compile to nothing.
 set(BOOTYTRAP_LOG_LEVEL "debug" CACHE STRING "Lowest runtime log level compiled in: error, warn, info or debug")
 set_property(CACHE BOOTYTRAP_LOG_LEVEL PROPERTY STRINGS error warn info debug)
 if(BOOTYTRAP_LOG_LEVEL STREQUAL "error")
@@ -83,17 +86,17 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
 
   # Root-signature flag fix, shared by the d3d12_xs shim and its tests.
   add_library(gta6rt_d3d12_xs_rootsig STATIC
-    shims/d3d12_xs_rootsig.cpp
+    d3d12/xs/d3d12_xs_rootsig.cpp
   )
-  target_include_directories(gta6rt_d3d12_xs_rootsig PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(gta6rt_d3d12_xs_rootsig PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(gta6rt_d3d12_xs_rootsig PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(gta6rt_d3d12_xs_rootsig PRIVATE /W4 /permissive- /utf-8)
 
   # Portable root-signature model + packer to user SGPRs (no d3d12.h, no windows.h).
   add_library(gta6rt_root_signature STATIC
-    src/root_signature.cpp
+    d3d12/com/root_signature.cpp
   )
-  target_include_directories(gta6rt_root_signature PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(gta6rt_root_signature PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(gta6rt_root_signature PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(gta6rt_root_signature PRIVATE /W4 /permissive- /utf-8)
 
@@ -117,7 +120,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     ${XTASKQUEUE_DIR}/Source/Task/WaitTimer_win32.cpp
   )
   target_include_directories(gta6rt_xtaskqueue
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims/xtaskqueue ${XTASKQUEUE_DIR}/Source/Task ${XTASKQUEUE_DIR}/Source/Common
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/platform/xtaskqueue ${XTASKQUEUE_DIR}/Source/Task ${XTASKQUEUE_DIR}/Source/Common
     PUBLIC ${XTASKQUEUE_DIR}/Include)
   target_compile_definitions(gta6rt_xtaskqueue PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(gta6rt_xtaskqueue PRIVATE /utf-8)  # third-party code: its own warning level
@@ -126,7 +129,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # Reserves one loader-assigned module TLS index for mapped images. Loaded from the executable's directory by
   # Loader::initialize_tls; its trivial DllMain only keeps the TLS anchor in the image. Built in the same directory as
   # the executables that map images, because the loader looks for it next to the running EXE.
-  add_library(gta6rt_tls_host SHARED src/tls_host.cpp)
+  add_library(gta6rt_tls_host SHARED core/tls_host.cpp)
   target_compile_options(gta6rt_tls_host PRIVATE /W4 /permissive- /utf-8 /GS-)
   target_compile_definitions(gta6rt_tls_host PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   set_target_properties(gta6rt_tls_host PROPERTIES
@@ -136,31 +139,31 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   )
 
   add_executable(gta6rt
-    src/main.cpp
-    src/diag_flow.cpp
-    src/pe_loader.cpp
-    shims/registry.cpp
-    shims/file_system.cpp
-    shims/winhttp_offline.cpp
-    shims/xmem.cpp
-    shims/acphal.cpp
-    shims/xapu_chad.cpp
-    shims/d3d12_xs.cpp
+    core/main.cpp
+    diag/diag_flow.cpp
+    core/pe_loader.cpp
+    platform/registry.cpp
+    platform/file_system.cpp
+    platform/winhttp_offline.cpp
+    memory/xmem.cpp
+    platform/acphal.cpp
+    platform/xapu_chad.cpp
+    d3d12/xs/d3d12_xs.cpp
     ${BT_XS_DEVICE_SOURCES}
-    shims/xgameruntime.cpp
-    shims/xgameruntime_user.cpp
-    shims/xgameruntime_gamesave.cpp
-    shims/xgameruntime_store.cpp
-    shims/xgameruntime_offline.cpp
-    shims/library_loader.cpp
-    shims/process.cpp
-    shims/dstorage.cpp
-    shims/xg_xs.cpp
+    platform/xgameruntime.cpp
+    platform/xgameruntime_user.cpp
+    platform/xgameruntime_gamesave.cpp
+    platform/xgameruntime_store.cpp
+    platform/xgameruntime_offline.cpp
+    core/library_loader.cpp
+    core/process.cpp
+    platform/dstorage.cpp
+    d3d12/xs/xg_xs.cpp
   )
   # dstorage.cpp's guarded_move turns an access violation in a title's buffer into E_DSTORAGE_ACCESS_VIOLATION with
   # __try. MSVC always catches it; clang-cl only with asynchronous exceptions (as for tiny_dll below). A source file
   # property, so gta6rt and dstorage_test both get it.
-  set_source_files_properties(shims/dstorage.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:Clang>:/EHa>")
+  set_source_files_properties(platform/dstorage.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:Clang>:/EHa>")
   # zlib's inflate for DirectStorage requests with ZlibDecompress (RFC 1950). Only the decoder's sources are built, and
   # SOURCE_SUBDIR keeps zlib's own CMakeLists out of the build.
   enable_language(C)
@@ -183,7 +186,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   target_link_libraries(gta6rt PRIVATE gta6rt_zlib)
 
   add_dependencies(gta6rt gta6rt_tls_host)
-  # The commit the runtime was built from, for the run summary (src/run_report.h)
+  # The commit the runtime was built from, for the run summary (core/run_report.h)
   add_custom_target(bootytrap_build_id
     COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR}/generated/build_id.h
             -P ${CMAKE_SOURCE_DIR}/cmake/build_id.cmake
@@ -200,7 +203,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # a thread the game starts with dwStackSize 0, a thread-pool thread, a std::thread of the shims. The D3D12 shim
   # creates Vulkan pipelines on the calling thread, the driver compiles there, and AMD's Windows compiler (26.11.2)
   # overflows 1 MB on some of the game's shaders (docs/pipeline_check.md, "Stack reserve"). run_entry already gives
-  # the entry thread 8 MB (shims/process_shim.h); this is the same number for the others. Keep it in step with
+  # the entry thread 8 MB (core/process_shim.h); this is the same number for the others. Keep it in step with
   # scripts/build_runtime.ps1.
   set(GTA6RT_STACK 8388608)
   target_link_options(gta6rt PRIVATE /OPT:NOREF ${GTA6RT_HOST_BASE} /STACK:${GTA6RT_STACK})
@@ -223,8 +226,8 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   if(D3D12_LIBRARY)
     add_executable(root_sig_test
       test/root_sig_test.cpp
-      shims/registry.cpp
-      shims/d3d12_xs.cpp
+      platform/registry.cpp
+      d3d12/xs/d3d12_xs.cpp
       ${BT_XS_DEVICE_SOURCES}
     )
     target_link_libraries(root_sig_test PRIVATE gta6rt_d3d12_xs_rootsig ${D3D12_LIBRARY})
@@ -247,8 +250,8 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     if(DXGI_LIBRARY)
       add_executable(device_proxy_test
         test/device_proxy_test.cpp
-        shims/registry.cpp
-        shims/d3d12_xs.cpp
+        platform/registry.cpp
+        d3d12/xs/d3d12_xs.cpp
         ${BT_XS_DEVICE_SOURCES}
       )
       target_link_libraries(device_proxy_test PRIVATE gta6rt_d3d12_xs_rootsig ${D3D12_LIBRARY} ${DXGI_LIBRARY})
@@ -274,10 +277,10 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # into this executable instead of reusing gta6rt's objects (which would duplicate their symbols).
   add_executable(xmem_test
     test/xmem_test.cpp
-    shims/xmem.cpp
-    shims/registry.cpp
+    memory/xmem.cpp
+    platform/registry.cpp
   )
-  target_include_directories(xmem_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(xmem_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xmem_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xmem_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xmem_test PRIVATE /OPT:NOREF)
@@ -286,10 +289,10 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # The process shim's command line: GetCommandLineW must parse (CommandLineToArgvW) back to its __wargv.
   add_executable(process_cmdline_test
     test/process_cmdline_test.cpp
-    shims/process.cpp
-    shims/registry.cpp
+    core/process.cpp
+    platform/registry.cpp
   )
-  target_include_directories(process_cmdline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(process_cmdline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(process_cmdline_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(process_cmdline_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(process_cmdline_test PRIVATE /OPT:NOREF)
@@ -298,10 +301,10 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # Console paths (GAME:) and the write overlay: the file shims resolved through the registry, over temporary folders.
   add_executable(file_system_test
     test/file_system_test.cpp
-    shims/file_system.cpp
-    shims/registry.cpp
+    platform/file_system.cpp
+    platform/registry.cpp
   )
-  target_include_directories(file_system_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(file_system_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(file_system_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(file_system_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(file_system_test PRIVATE /OPT:NOREF)
@@ -311,22 +314,22 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # GAME: paths through the file shims, queues, status arrays, fences and errors. No GPU, no game data.
   add_executable(dstorage_test
     test/dstorage_test.cpp
-    shims/dstorage.cpp
-    shims/file_system.cpp
-    shims/registry.cpp
+    platform/dstorage.cpp
+    platform/file_system.cpp
+    platform/registry.cpp
   )
-  target_include_directories(dstorage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(dstorage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(dstorage_test PRIVATE gta6rt_zlib)
   target_compile_definitions(dstorage_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(dstorage_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(dstorage_test PRIVATE /OPT:NOREF)
 
-  # BOOTYTRAP_SKIP_INT3 (shims/startup_trace.h): its own executable, the variable is read once per process.
+  # BOOTYTRAP_SKIP_INT3 (diag/startup_trace.h): its own executable, the variable is read once per process.
   add_executable(int3_skip_test
     test/int3_skip_test.cpp
-    shims/registry.cpp
+    platform/registry.cpp
   )
-  target_include_directories(int3_skip_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(int3_skip_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(int3_skip_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(int3_skip_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(int3_skip_test PRIVATE /OPT:NOREF)
@@ -334,10 +337,10 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # Offline WinHTTP for mapped images (the package's XCurl.dll and libHttpClient.GDK.dll); no network is touched.
   add_executable(winhttp_offline_test
     test/winhttp_offline_test.cpp
-    shims/winhttp_offline.cpp
-    shims/registry.cpp
+    platform/winhttp_offline.cpp
+    platform/registry.cpp
   )
-  target_include_directories(winhttp_offline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(winhttp_offline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(winhttp_offline_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(winhttp_offline_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(winhttp_offline_test PRIVATE /OPT:NOREF)
@@ -362,16 +365,16 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # a title calls it at boot. Like xmem_test it compiles its own registry.cpp.
   add_executable(xgameruntime_test
     test/xgameruntime_test.cpp
-    shims/xgameruntime.cpp
-    shims/xgameruntime_user.cpp
-    shims/xgameruntime_gamesave.cpp
-    shims/xgameruntime_store.cpp
-    shims/xgameruntime_offline.cpp
-    shims/library_loader.cpp
-    shims/registry.cpp
-    shims/file_system.cpp
+    platform/xgameruntime.cpp
+    platform/xgameruntime_user.cpp
+    platform/xgameruntime_gamesave.cpp
+    platform/xgameruntime_store.cpp
+    platform/xgameruntime_offline.cpp
+    core/library_loader.cpp
+    platform/registry.cpp
+    platform/file_system.cpp
   )
-  target_include_directories(xgameruntime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(xgameruntime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xgameruntime_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xgameruntime_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xgameruntime_test PRIVATE /OPT:NOREF)
@@ -380,16 +383,16 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # XUserImpl (offline local user) through QueryApiImpl, slot by slot as xgameruntime.lib's thunks call it.
   add_executable(xgameruntime_user_test
     test/xgameruntime_user_test.cpp
-    shims/xgameruntime.cpp
-    shims/xgameruntime_user.cpp
-    shims/xgameruntime_gamesave.cpp
-    shims/xgameruntime_store.cpp
-    shims/xgameruntime_offline.cpp
-    shims/library_loader.cpp
-    shims/registry.cpp
-    shims/file_system.cpp
+    platform/xgameruntime.cpp
+    platform/xgameruntime_user.cpp
+    platform/xgameruntime_gamesave.cpp
+    platform/xgameruntime_store.cpp
+    platform/xgameruntime_offline.cpp
+    core/library_loader.cpp
+    platform/registry.cpp
+    platform/file_system.cpp
   )
-  target_include_directories(xgameruntime_user_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(xgameruntime_user_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xgameruntime_user_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xgameruntime_user_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xgameruntime_user_test PRIVATE /OPT:NOREF)
@@ -398,16 +401,16 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # XGameSaveImpl (offline saves in BOOTYTRAP_SAVE_DIR) through QueryApiImpl, slot by slot.
   add_executable(xgameruntime_gamesave_test
     test/xgameruntime_gamesave_test.cpp
-    shims/xgameruntime.cpp
-    shims/xgameruntime_user.cpp
-    shims/xgameruntime_gamesave.cpp
-    shims/xgameruntime_store.cpp
-    shims/xgameruntime_offline.cpp
-    shims/library_loader.cpp
-    shims/registry.cpp
-    shims/file_system.cpp
+    platform/xgameruntime.cpp
+    platform/xgameruntime_user.cpp
+    platform/xgameruntime_gamesave.cpp
+    platform/xgameruntime_store.cpp
+    platform/xgameruntime_offline.cpp
+    core/library_loader.cpp
+    platform/registry.cpp
+    platform/file_system.cpp
   )
-  target_include_directories(xgameruntime_gamesave_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(xgameruntime_gamesave_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xgameruntime_gamesave_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xgameruntime_gamesave_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xgameruntime_gamesave_test PRIVATE /OPT:NOREF)
@@ -416,16 +419,16 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # XStoreImpl (offline: the game is owned, no add-ons, no updates) through QueryApiImpl, slot by slot.
   add_executable(xgameruntime_store_test
     test/xgameruntime_store_test.cpp
-    shims/xgameruntime.cpp
-    shims/xgameruntime_user.cpp
-    shims/xgameruntime_gamesave.cpp
-    shims/xgameruntime_store.cpp
-    shims/xgameruntime_offline.cpp
-    shims/library_loader.cpp
-    shims/registry.cpp
-    shims/file_system.cpp
+    platform/xgameruntime.cpp
+    platform/xgameruntime_user.cpp
+    platform/xgameruntime_gamesave.cpp
+    platform/xgameruntime_store.cpp
+    platform/xgameruntime_offline.cpp
+    core/library_loader.cpp
+    platform/registry.cpp
+    platform/file_system.cpp
   )
-  target_include_directories(xgameruntime_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(xgameruntime_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xgameruntime_store_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xgameruntime_store_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xgameruntime_store_test PRIVATE /OPT:NOREF)
@@ -434,16 +437,16 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # XGameEventImpl, XGameUiImpl, XGameStreamingImpl (offline) through QueryApiImpl.
   add_executable(xgameruntime_offline_test
     test/xgameruntime_offline_test.cpp
-    shims/xgameruntime.cpp
-    shims/xgameruntime_user.cpp
-    shims/xgameruntime_gamesave.cpp
-    shims/xgameruntime_store.cpp
-    shims/xgameruntime_offline.cpp
-    shims/library_loader.cpp
-    shims/registry.cpp
-    shims/file_system.cpp
+    platform/xgameruntime.cpp
+    platform/xgameruntime_user.cpp
+    platform/xgameruntime_gamesave.cpp
+    platform/xgameruntime_store.cpp
+    platform/xgameruntime_offline.cpp
+    core/library_loader.cpp
+    platform/registry.cpp
+    platform/file_system.cpp
   )
-  target_include_directories(xgameruntime_offline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+  target_include_directories(xgameruntime_offline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xgameruntime_offline_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xgameruntime_offline_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xgameruntime_offline_test PRIVATE /OPT:NOREF)
@@ -481,15 +484,15 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     endif()
   endif()
   if(BOOTYTRAP_SDL3 AND TARGET SDL3::SDL3-static)
-    target_sources(gta6rt PRIVATE shims/gameinput.cpp)
+    target_sources(gta6rt PRIVATE platform/gameinput.cpp)
     target_link_libraries(gta6rt PRIVATE SDL3::SDL3-static)
 
     # GameInput through the shim registry on SDL virtual joysticks: no controller, no game data.
-    add_executable(gameinput_test test/gameinput_test.cpp shims/gameinput.cpp shims/registry.cpp)
+    add_executable(gameinput_test test/gameinput_test.cpp platform/gameinput.cpp platform/registry.cpp)
     # gameinput_probe: the same shim on a real controller, run by hand (not a CTest).
-    add_executable(gameinput_probe test/gameinput_probe.cpp shims/gameinput.cpp shims/registry.cpp)
+    add_executable(gameinput_probe test/gameinput_probe.cpp platform/gameinput.cpp platform/registry.cpp)
     foreach(_gi gameinput_test gameinput_probe)
-      target_include_directories(${_gi} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+      target_include_directories(${_gi} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
       target_compile_definitions(${_gi} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
       target_compile_options(${_gi} PRIVATE /W4 /permissive- /utf-8)
       target_link_options(${_gi} PRIVATE /OPT:NOREF)
@@ -515,7 +518,7 @@ if(BUILD_TESTING)
 
   add_executable(retire_tickets_test test/retire_tickets_test.cpp)
   add_test(NAME retire_tickets COMMAND retire_tickets_test)
-  # VulkanContext::buffer_at's VA index (runtime/src/buffer_va_index.h): pure stdlib, no Vulkan instance.
+  # VulkanContext::buffer_at's VA index (runtime/memory/buffer_va_index.h): pure stdlib, no Vulkan instance.
   add_executable(buffer_va_index_test test/buffer_va_index_test.cpp)
   add_test(NAME buffer_va_index COMMAND buffer_va_index_test)
 
@@ -539,9 +542,9 @@ if(BUILD_TESTING)
   # XDXR build descriptions (docs/xdxr.md); compared with d3d12.h where the Windows SDK provides it.
   add_executable(xdxr_descs_test test/xdxr_descs_test.cpp)
   add_test(NAME xdxr_descs COMMAND xdxr_descs_test)
-  # BOOTYTRAP_VK_DEVICE name matching (runtime/src/vulkan_device_filter.h): pure stdlib, no Vulkan instance.
+  # BOOTYTRAP_VK_DEVICE name matching (runtime/vulkan/vulkan_device_filter.h): pure stdlib, no Vulkan instance.
   add_executable(vulkan_device_filter_test test/vulkan_device_filter_test.cpp)
-  target_include_directories(vulkan_device_filter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(vulkan_device_filter_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME vulkan_device_filter COMMAND vulkan_device_filter_test)
   add_executable(vk_presenter_capture_colour_test test/vk_presenter_capture_colour_test.cpp)
   add_test(NAME vk_presenter_capture_colour COMMAND vk_presenter_capture_colour_test)
@@ -555,14 +558,14 @@ if(BUILD_TESTING)
     # The file existed but no target built it, so none of its static_asserts ever ran.
     add_executable(runtime_types_test test/test_runtime_types.cpp)
     target_include_directories(runtime_types_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/shims)
+      ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME runtime_types COMMAND runtime_types_test)
 
     # Loader tests. They build their own PE images, so they need neither the game nor any other input.
     add_executable(loader_test
       test/loader_test.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
     )
     target_compile_definitions(loader_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_compile_options(loader_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
@@ -597,8 +600,8 @@ if(BUILD_TESTING)
       MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     )
 
-    add_executable(module_names_test test/module_names_test.cpp src/pe_loader.cpp shims/registry.cpp)
-    target_include_directories(module_names_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_executable(module_names_test test/module_names_test.cpp core/pe_loader.cpp platform/registry.cpp)
+    target_include_directories(module_names_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(module_names_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(module_names_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     target_link_options(module_names_test PRIVATE /OPT:NOREF)
@@ -629,15 +632,15 @@ if(BUILD_TESTING)
     # gta6rt does (no d3d12.lib is needed: d3d12_xs resolves its host entry points at run time).
     add_executable(pe_loader_test
       test/pe_loader_test.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
-      shims/xmem.cpp
-      shims/d3d12_xs.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
+      memory/xmem.cpp
+      d3d12/xs/d3d12_xs.cpp
       ${BT_XS_DEVICE_SOURCES}
     )
     target_include_directories(pe_loader_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
-      ${CMAKE_CURRENT_SOURCE_DIR}/shims
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}
     )
     target_compile_definitions(pe_loader_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(pe_loader_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
@@ -721,7 +724,7 @@ if(BUILD_TESTING)
       RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures/game/$<CONFIG>"
     )
     # The same game with no .reloc, at the default EXE base, as RT-22 asks about the real one: it can only run at
-    # 0x140000000, which arm64 Wine on macOS uses for itself (src/base_reservation.h).
+    # 0x140000000, which arm64 Wine on macOS uses for itself (core/base_reservation.h).
     add_executable(tiny_game_fixed test/fixtures/tiny_game.cpp)
     target_link_libraries(tiny_game_fixed PRIVATE xgameruntime_stub)
     target_compile_definitions(tiny_game_fixed PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -745,15 +748,15 @@ if(BUILD_TESTING)
     # base relocations (HIGHLOW included). No fixture DLL is needed; the images are written to a temporary folder.
     add_executable(test_pe_loader_bounds
       test/test_pe_loader_bounds.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
-      shims/xmem.cpp
-      shims/d3d12_xs.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
+      memory/xmem.cpp
+      d3d12/xs/d3d12_xs.cpp
       ${BT_XS_DEVICE_SOURCES}
     )
     target_include_directories(test_pe_loader_bounds PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
-      ${CMAKE_CURRENT_SOURCE_DIR}/shims
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}
     )
     target_compile_definitions(test_pe_loader_bounds PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(test_pe_loader_bounds PRIVATE /W4 /permissive- /utf-8 /EHsc)
@@ -791,11 +794,11 @@ if(BUILD_TESTING)
     # DLLs, so no shim tables are linked.
     add_executable(loader_tls_test
       test/loader_tls_test.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
     )
     target_include_directories(loader_tls_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${CMAKE_CURRENT_SOURCE_DIR}
     )
     target_compile_definitions(loader_tls_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(loader_tls_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
@@ -816,11 +819,11 @@ if(BUILD_TESTING)
     )
     add_executable(loader_tls_index0_test
       test/loader_tls_index0_test.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
     )
     target_include_directories(loader_tls_index0_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${CMAKE_CURRENT_SOURCE_DIR}
     )
     target_compile_definitions(loader_tls_index0_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
       $<$<CXX_COMPILER_ID:MSVC>:BOOTYTRAP_GA_FIXTURE_IS_GA=1>)
@@ -859,7 +862,7 @@ if(BUILD_TESTING)
       )
     endforeach()
 
-    # DisableThreadLibraryCalls from a mapped DllMain (shims/library_loader.cpp). The fixture is built without the CRT, so
+    # DisableThreadLibraryCalls from a mapped DllMain (core/library_loader.cpp). The fixture is built without the CRT, so
     # DllMain's only work is that one call. No game files.
     add_library(dll_thread_calls SHARED test/fixtures/dll_thread_calls.cpp)
     target_compile_options(dll_thread_calls PRIVATE /W4 /permissive- /utf-8 /GS-)
@@ -873,14 +876,14 @@ if(BUILD_TESTING)
     )
     add_executable(dll_thread_calls_test
       test/dll_thread_calls_test.cpp
-      src/pe_loader.cpp
-      shims/library_loader.cpp
-      shims/registry.cpp
-      shims/xmem.cpp
+      core/pe_loader.cpp
+      core/library_loader.cpp
+      platform/registry.cpp
+      memory/xmem.cpp
     )
     target_include_directories(dll_thread_calls_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/src
-      ${CMAKE_CURRENT_SOURCE_DIR}/shims
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}
     )
     target_compile_definitions(dll_thread_calls_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(dll_thread_calls_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
@@ -908,10 +911,10 @@ if(BUILD_TESTING)
       )
       add_executable(gameinput_host_test
         test/gameinput_host_test.cpp
-        src/pe_loader.cpp
-        shims/registry.cpp
+        core/pe_loader.cpp
+        platform/registry.cpp
       )
-      target_include_directories(gameinput_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+      target_include_directories(gameinput_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
       target_compile_definitions(gameinput_host_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
       target_compile_options(gameinput_host_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
       add_dependencies(gameinput_host_test gameinput_host)
@@ -923,8 +926,8 @@ if(BUILD_TESTING)
     # process (log, fail) and in child processes (default/env parsing, stop). No game files, no GPU.
     add_executable(unimplemented_policy_test
       test/unimplemented_policy_test.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
     )
     # The register-preservation check needs a caller that sets rbx/rbp/rdi/rsi/r12-r15 and xmm6-15, which MSVC x64
     # cannot do inline: test/fixtures/abi_probe.asm (MASM). Without ml64 the rest of the test still runs.
@@ -940,21 +943,21 @@ if(BUILD_TESTING)
     else()
       message(STATUS "ml64 not found: unimplemented_policy_test skips the register-preservation check")
     endif()
-    target_include_directories(unimplemented_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(unimplemented_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(unimplemented_policy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(unimplemented_policy_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8 /EHsc>)
     target_link_options(unimplemented_policy_test PRIVATE /OPT:NOREF)
     add_dependencies(unimplemented_policy_test gta6rt_tls_host)
     add_test(NAME unimplemented_policy COMMAND unimplemented_policy_test)
 
-    # gta6rt --trace FILE (shims/startup_trace.h): a synthetic image with an unimplemented import, an
+    # gta6rt --trace FILE (diag/startup_trace.h): a synthetic image with an unimplemented import, an
     # OutputDebugStringA call and a read of address 0; checks the JSON lines. No game files, no GPU.
     add_executable(startup_trace_test
       test/startup_trace_test.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
     )
-    target_include_directories(startup_trace_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(startup_trace_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(startup_trace_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(startup_trace_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     target_link_options(startup_trace_test PRIVATE /OPT:NOREF)
@@ -987,7 +990,7 @@ if(BUILD_TESTING)
   endif()
   add_executable(command_list_test test/command_list_test.cpp)
   add_test(NAME command_list COMMAND command_list_test)
-  # Which SPIR-V modules declare a storage image or buffer they may write (src/spirv_stores.h), on hand-built words.
+  # Which SPIR-V modules declare a storage image or buffer they may write (shaders/spirv_stores.h), on hand-built words.
   add_executable(spirv_stores_test test/spirv_stores_test.cpp)
   add_test(NAME spirv_stores COMMAND spirv_stores_test)
   add_executable(shader_fixture_path_test test/shader_fixture_path_test.cpp)
@@ -1011,9 +1014,9 @@ if(BUILD_TESTING)
     # Optional: skips unless BOOTYTRAP_GAME_DIR and BOOTYTRAP_MOVIE are set.
     add_executable(bink_decode_test
       test/bink_decode_test.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
-      shims/xmem.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
+      memory/xmem.cpp
     )
     target_compile_definitions(bink_decode_test PRIVATE
       WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
@@ -1028,9 +1031,9 @@ if(BUILD_TESTING)
     # offsets and the decode return values over every stream of movies.rpf (docs/movies.md section 5).
     add_executable(bink_abi_test
       test/bink_abi_test.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
-      shims/xmem.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
+      memory/xmem.cpp
     )
     target_compile_definitions(bink_abi_test PRIVATE
       WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
@@ -1045,9 +1048,9 @@ if(BUILD_TESTING)
     # The CTest entry is the headless smoke run; it skips unless BOOTYTRAP_GAME_DIR and BOOTYTRAP_MOVIE are set.
     add_executable(bink_play
       test/bink_play.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
-      shims/xmem.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
+      memory/xmem.cpp
     )
     target_compile_definitions(bink_play PRIVATE
       WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
@@ -1062,10 +1065,10 @@ if(BUILD_TESTING)
     if(D3D12_LIBRARY AND DXGI_LIBRARY)
       add_executable(fsr_dispatch_test
         test/fsr_dispatch_test.cpp
-        src/pe_loader.cpp
-        shims/registry.cpp
-        shims/xmem.cpp
-        shims/d3d12_xs.cpp
+        core/pe_loader.cpp
+        platform/registry.cpp
+        memory/xmem.cpp
+        d3d12/xs/d3d12_xs.cpp
         ${BT_XS_DEVICE_SOURCES}
       )
       target_compile_definitions(fsr_dispatch_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -1079,10 +1082,10 @@ if(BUILD_TESTING)
       # Optional: skips unless BOOTYTRAP_GAME_DIR is set. Constructs the package's XboxBvhBuilder on the device proxy.
       add_executable(bvh_builder_test
         test/bvh_builder_test.cpp
-        src/pe_loader.cpp
-        shims/registry.cpp
-        shims/xmem.cpp
-        shims/d3d12_xs.cpp
+        core/pe_loader.cpp
+        platform/registry.cpp
+        memory/xmem.cpp
+        d3d12/xs/d3d12_xs.cpp
         ${BT_XS_DEVICE_SOURCES}
       )
       target_compile_definitions(bvh_builder_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -1097,9 +1100,9 @@ if(BUILD_TESTING)
     # Optional: skips unless BOOTYTRAP_GAME_DIR and BOOTYTRAP_MOVIE_AUDIO are set.
     add_executable(bink_audio_test
       test/bink_audio_test.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
-      shims/xmem.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
+      memory/xmem.cpp
     )
     target_compile_definitions(bink_audio_test PRIVATE
       WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
@@ -1143,7 +1146,7 @@ if(BUILD_TESTING)
         test/${_context_test}_test.cpp
       )
       target_include_directories(${_context_test}_test PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/shims/xtaskqueue
+        ${CMAKE_CURRENT_SOURCE_DIR}/platform/xtaskqueue
         ${XTASKQUEUE_DIR}/Source/Task
         ${XTASKQUEUE_DIR}/Source/Common
       )
@@ -1164,7 +1167,7 @@ if(BUILD_TESTING)
 
     add_executable(wait_registration_test test/wait_registration_test.cpp)
     target_include_directories(wait_registration_test PRIVATE
-      ${CMAKE_CURRENT_SOURCE_DIR}/shims/xtaskqueue ${XTASKQUEUE_DIR}/Source/Task ${XTASKQUEUE_DIR}/Source/Common)
+      ${CMAKE_CURRENT_SOURCE_DIR}/platform/xtaskqueue ${XTASKQUEUE_DIR}/Source/Task ${XTASKQUEUE_DIR}/Source/Common)
     target_link_libraries(wait_registration_test PRIVATE gta6rt_xtaskqueue)
     foreach(_case unregister undispatched terminate parked self presignaled monitor close composite snapshot
                   cross concurrent held_snapshot admission cancel_unregister reentrant_admission
@@ -1190,7 +1193,7 @@ if(BUILD_TESTING)
     add_test(NAME xgameruntime_user_gamertag_long COMMAND xgameruntime_user_test --expect-gamertag Player)
     set_tests_properties(xgameruntime_user_gamertag_long PROPERTIES ENVIRONMENT "BOOTYTRAP_GAMERTAG=GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG")
   endif()
-  # The active-input tracker the GameInput shim feeds (src/active_input.h), on synthetic samples: no SDL, no
+  # The active-input tracker the GameInput shim feeds (platform/active_input.h), on synthetic samples: no SDL, no
   # controller, no GPU, so it builds and runs everywhere, with or without SDL3.
   add_executable(active_input_test test/active_input_test.cpp)
   if(MSVC)
@@ -1282,8 +1285,8 @@ if(BOOTYTRAP_D3D12_SHIM_TESTS)
   enable_testing()
   add_executable(d3d12_xs_root_signature_test
     test/d3d12_xs_root_signature_test.cpp
-    shims/d3d12_xs.cpp
-    shims/registry.cpp
+    d3d12/xs/d3d12_xs.cpp
+    platform/registry.cpp
     ${BT_XS_DEVICE_SOURCES}
   )
   target_include_directories(d3d12_xs_root_signature_test PRIVATE shims)
@@ -1507,7 +1510,7 @@ if(TARGET Vulkan::Headers)
   if(BUILD_TESTING)
     add_test(NAME bindless_sizing COMMAND bindless_sizing_test)
   endif()
-  # CPU-only: Vulkan 1.3 core vs 1.2 KHR/EXT feature probing and proc fallback (runtime/src/vulkan13_features.h).
+  # CPU-only: Vulkan 1.3 core vs 1.2 KHR/EXT feature probing and proc fallback (runtime/vulkan/vulkan13_features.h).
   add_executable(vulkan13_features_test test/vulkan13_features_test.cpp)
   target_link_libraries(vulkan13_features_test PRIVATE Vulkan::Headers)
   if(MSVC)
@@ -1521,7 +1524,7 @@ if(TARGET Vulkan::Headers)
     target_link_libraries(vulkan_unique_handle_test PRIVATE Vulkan::Headers)
     add_test(NAME vulkan_unique_handle COMMAND vulkan_unique_handle_test)
   endif()
-  # CPU-only: ScratchBuffers chunk alignment, retire/collect/forget, and spare cap (runtime/src/vulkan_scratch.h).
+  # CPU-only: ScratchBuffers chunk alignment, retire/collect/forget, and spare cap (runtime/vulkan/vulkan_scratch.h).
   add_executable(vulkan_scratch_test test/vulkan_scratch_test.cpp)
   target_link_libraries(vulkan_scratch_test PRIVATE Vulkan::Headers)
   if(MSVC)
@@ -1594,7 +1597,7 @@ if(TARGET Vulkan::Headers)
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_d3d12_stubs.py ${BOOTYTRAP_D3D12_HEADER}
       COMMENT "Generating D3D12 COM stubs"
       VERBATIM)
-    # Dear ImGui for the debug overlay (src/debug_overlay.cpp): the core and the Vulkan backend, loaded through the
+    # Dear ImGui for the debug overlay (diag/debug_overlay.cpp): the core and the Vulkan backend, loaded through the
     # device like the rest of the layer.
     include(FetchContent)
     FetchContent_Declare(bootytrap_imgui
@@ -1633,8 +1636,8 @@ if(TARGET Vulkan::Headers)
         "extern const unsigned int kOverlayFontSize = ${bootytrap_font_size};\n")
     endif()
 
-    add_library(gta6rt_d3d12_com STATIC shims/d3d12_com.cpp ${BT_VK_DEVICE_SOURCES} ${BT_XS_DEVICE_SOURCES} shims/xbox_present.cpp
-                shims/dxgi_com.cpp src/debug_overlay.cpp ${BOOTYTRAP_OVERLAY_FONT_CPP} ${BOOTYTRAP_STUBS})   # d3d12_vulkan_device.cpp reads the PC device behind the proxy (#224)
+    add_library(gta6rt_d3d12_com STATIC d3d12/com/d3d12_com.cpp ${BT_VK_DEVICE_SOURCES} ${BT_XS_DEVICE_SOURCES} d3d12/xs/xbox_present.cpp
+                platform/dxgi_com.cpp diag/debug_overlay.cpp ${BOOTYTRAP_OVERLAY_FONT_CPP} ${BOOTYTRAP_STUBS})   # d3d12_vulkan_device.cpp reads the PC device behind the proxy (#224)
     target_include_directories(gta6rt_d3d12_com PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(gta6rt_d3d12_com PUBLIC Vulkan::Headers gta6rt_root_signature PRIVATE gta6rt_imgui)
     target_compile_definitions(gta6rt_d3d12_com PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX BOOTYTRAP_DEBUG_OVERLAY)
@@ -2221,7 +2224,7 @@ if(TARGET Vulkan::Headers)
     add_test(NAME d3d12_f16_halves COMMAND d3d12_f16_halves_test)
     set_tests_properties(d3d12_f16_halves PROPERTIES SKIP_RETURN_CODE 77)
 
-    # PresentX and the frame events on the Vulkan device (shims/xbox_present.h), checked on swapchain pixels.
+    # PresentX and the frame events on the Vulkan device (d3d12/xs/xbox_present.h), checked on swapchain pixels.
     add_executable(xbox_present_test test/xbox_present_test.cpp)
     target_link_libraries(xbox_present_test PRIVATE gta6rt_d3d12_com user32)
     target_compile_definitions(xbox_present_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -2235,9 +2238,9 @@ if(TARGET Vulkan::Headers)
     # unless BOOTYTRAP_GAME_DIR and BOOTYTRAP_MOVIE are set; no game data is written into the repo.
     add_executable(d3d12_boot_movie_test
       test/d3d12_boot_movie_test.cpp
-      src/pe_loader.cpp
-      shims/registry.cpp
-      shims/xmem.cpp
+      core/pe_loader.cpp
+      platform/registry.cpp
+      memory/xmem.cpp
     )
     target_link_libraries(d3d12_boot_movie_test PRIVATE gta6rt_d3d12_com user32 psapi)
     target_compile_definitions(d3d12_boot_movie_test PRIVATE
@@ -2713,7 +2716,7 @@ if(TARGET Vulkan::Headers)
       add_test(NAME d3d12_geometry COMMAND d3d12_geometry_test)
       set_tests_properties(d3d12_geometry PROPERTIES SKIP_RETURN_CODE 77)
       # D3D-309: D24 depth bias and 24-bit depth in draws, with and without a pixel shader and with a geometry shader
-      # (src/depth24_fragment.h).
+      # (d3d12/vk/depth24_fragment.h).
       set(BOOTYTRAP_TEST_VS_DEPTH ${CMAKE_CURRENT_BINARY_DIR}/generated/vs_depth.spv)
       set(BOOTYTRAP_TEST_PS_DEPTH_EMPTY ${CMAKE_CURRENT_BINARY_DIR}/generated/ps_depth_empty.spv)
       set(BOOTYTRAP_TEST_PS_DEPTH_WRITE ${CMAKE_CURRENT_BINARY_DIR}/generated/ps_depth_write.spv)
@@ -3069,7 +3072,7 @@ if(TARGET Vulkan::Headers)
       target_compile_definitions(clear_color_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     endif()
     add_test(NAME clear_color COMMAND clear_color_test)
-    # FramePacer of the Xbox presentation path on a fake clock (src/frame_pacer.h); no GPU, no Vulkan.
+    # FramePacer of the Xbox presentation path on a fake clock (d3d12/xs/frame_pacer.h); no GPU, no Vulkan.
     add_executable(frame_pacer_test test/frame_pacer_test.cpp)
     find_package(Threads REQUIRED)
     target_link_libraries(frame_pacer_test PRIVATE Threads::Threads)
@@ -3116,7 +3119,7 @@ if(TARGET Vulkan::Headers)
       target_compile_definitions(replay_query_edges_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     endif()
     add_test(NAME replay_query_edges COMMAND replay_query_edges_test)
-    # GFX10 T#/S#/V# descriptor encoding and its Vulkan mappings (src/gfx10_descriptors.h).
+    # GFX10 T#/S#/V# descriptor encoding and its Vulkan mappings (d3d12/com/gfx10_descriptors.h).
     add_executable(gfx10_descriptors_test test/gfx10_descriptors_test.cpp)
     target_link_libraries(gfx10_descriptors_test PRIVATE Vulkan::Headers)
     add_test(NAME gfx10_descriptors COMMAND gfx10_descriptors_test)
@@ -3157,12 +3160,12 @@ else()
 endif()
 
 # Timed condition-variable waits on Wine 9 (#3796): every Windows executable and DLL built against the dynamic CRT
-# (/MD, the default) gets src/crt_timed_wait.cpp, which keeps msvcprt.lib's statically linked timed wait out of the
+# (/MD, the default) gets core/crt_timed_wait.cpp, which keeps msvcprt.lib's statically linked timed wait out of the
 # link so that a wait and the mutex it unlocks always use msvcp140's own layout. A target that links the CRT
 # statically (MSVC_RUNTIME_LIBRARY MultiThreaded, MultiThreadedDebug) already agrees with itself and is left alone,
 # as are the fixtures linked with /NODEFAULTLIB, which have no CRT.
 if(WIN32 AND MSVC)
-  add_library(gta6rt_crt_timed_wait OBJECT src/crt_timed_wait.cpp)
+  add_library(gta6rt_crt_timed_wait OBJECT core/crt_timed_wait.cpp)
   target_compile_definitions(gta6rt_crt_timed_wait PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(gta6rt_crt_timed_wait PRIVATE /W4 /permissive- /utf-8)
   # A timed wait is woken by a thread that takes its mutex; shared_mutex and sleep_for still work.

@@ -1,4 +1,4 @@
-// condition_variable timed waits release their mutex (src/crt_timed_wait.cpp, #3796). On Wine 9.0 the STL's
+// condition_variable timed waits release their mutex (core/crt_timed_wait.cpp, #3796). On Wine 9.0 the STL's
 // statically linked timed wait kept the mutex for the whole timeout, so a thread setting the predicate waited until
 // the wait timed out. Also checks the other definitions that file takes over: std::shared_mutex and
 // this_thread::sleep_for. No game files, no GPU.

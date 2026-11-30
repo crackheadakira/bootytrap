@@ -1,6 +1,6 @@
 // D24_UNORM_S8_UINT in draws (D3D-309): depth bias in D24 units and depth quantised to 24 bits, as D3D12 gives on
 // any device. On a GPU without a D24 attachment (AMD) the layer stores D32_SFLOAT_S8_UINT and its pixel stage writes
-// the depth D24 would hold (src/depth24_fragment.h); with a native D24 the same expectations hold, so the test runs
+// the depth D24 would hold (d3d12/vk/depth24_fragment.h); with a native D24 the same expectations hold, so the test runs
 // on both and says which path it took.
 //
 // The cases of the finding (@marquezinii, measured by @Vonsek on #291, native D3D12 on an RTX 5080, a Radeon iGPU and
@@ -17,10 +17,10 @@
 // ps_depth_write.frag, gs_depth.geom). No game data.
 #include "vk_test_device.h"
 #include "d3d12_test_shaders.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_xs_device.h"
-#include "../src/depth24.h"
-#include "../src/shader_library.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/xs/d3d12_xs_device.h"
+#include "vulkan/depth24.h"
+#include "shaders/shader_library.h"
 
 #include <algorithm>
 #include <cmath>

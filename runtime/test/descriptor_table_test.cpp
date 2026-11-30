@@ -1,7 +1,7 @@
 // Unit tests for the descriptor hash table (set 0, binding 2 contract).
 // Tests FNV-1a hashing, T#/S# key generation, probe resolution, dynamic resizing,
 // GPU buffer serialization, and multithreaded insertion.
-#include "../src/descriptor_table.h"
+#include "vulkan/descriptor_table.h"
 
 #include <cassert>
 #include <cstdio>

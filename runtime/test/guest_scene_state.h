@@ -39,7 +39,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <cstdio>
-#include "../shims/gameinput_abi.h"
+#include "platform/gameinput_abi.h"
 #include <unknwn.h>
 
 #include <cstring>

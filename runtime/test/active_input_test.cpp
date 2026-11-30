@@ -1,7 +1,7 @@
-// ActiveInputTracker (src/active_input.h) on synthetic samples with its own clock: what counts as deliberate input
+// ActiveInputTracker (platform/active_input.h) on synthetic samples with its own clock: what counts as deliberate input
 // (edges only, thresholds, baselines), the minimum time between changes, several devices of one family, a device that
 // goes and comes back, and a forced family. No SDL, no controller, no GPU.
-#include "../src/active_input.h"
+#include "platform/active_input.h"
 
 #include <cstdio>
 #include <iterator>

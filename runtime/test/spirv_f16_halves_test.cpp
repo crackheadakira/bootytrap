@@ -1,4 +1,4 @@
-// Pure-CPU tests for runtime/src/spirv_f16_halves.h (SHADER-378):
+// Pure-CPU tests for runtime/shaders/spirv_f16_halves.h (SHADER-378):
 //   - fast path when PS has no f16_halves or VS already matches all PS half locations;
 //   - in-place relocation when VS already emits the requested params at different locations;
 //   - 16-param VS (param0..param15, static halves only for 0..6) paired with a corpus-style PS (raw 0..14,
@@ -8,7 +8,7 @@
 //   - SPIR-V 1.3 vs 1.4+ OpEntryPoint interface rules for demoted Private variables;
 //   - clean failure on genuine >30 location budget overflow (leaving input buffers untouched).
 // No GPU or game files required.
-#include "../src/spirv_f16_halves.h"
+#include "shaders/spirv_f16_halves.h"
 
 #include <cstdint>
 #include <cstdio>

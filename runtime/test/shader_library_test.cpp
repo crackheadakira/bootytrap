@@ -1,7 +1,7 @@
 // Shader library pieces without a GPU: SHA-256 (FIPS 180-4 vectors), zlib inflate (stored, fixed and dynamic
 // Huffman blocks, compressed from synthetic data with Python's zlib), the JSON reader, FSSM extraction from a
 // synthetic DXBC container, and index lookup by content hash. No game data.
-#include "../src/shader_library.h"
+#include "shaders/shader_library.h"
 #include "test_temp_dir.h"
 
 #include <cstdio>

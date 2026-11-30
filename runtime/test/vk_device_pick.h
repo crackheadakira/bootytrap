@@ -9,7 +9,7 @@
 
 #include <vulkan/vulkan.h>
 
-#include "../src/vulkan_device_filter.h"
+#include "vulkan/vulkan_device_filter.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -28,7 +28,7 @@ static_assert(VK_PHYSICAL_DEVICE_TYPE_OTHER == 0 && VK_PHYSICAL_DEVICE_TYPE_INTE
                   VK_PHYSICAL_DEVICE_TYPE_CPU == 4,
               "vulkan_device_rank takes VkPhysicalDeviceType by value");
 
-// The runtime's rank (runtime/src/vulkan_device_filter.h), so the harnesses and the runtime take the same GPU.
+// The runtime's rank (runtime/vulkan/vulkan_device_filter.h), so the harnesses and the runtime take the same GPU.
 inline int device_rank(VkPhysicalDeviceType type, std::uint32_t vendor_id) {
     return bootytrap::vulkan_device_rank(static_cast<int>(type), vendor_id);
 }
