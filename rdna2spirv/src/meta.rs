@@ -1054,7 +1054,12 @@ pub fn collect(path: &str, src: &Source, p: &Program) -> Map<String, Value> {
                 row["sgpr"] = json!(slot(r));
             }
             if let Some(pair) = row.get("pair").and_then(|p| p.as_array()).cloned() {
-                row["pair"] = json!(pair.iter().filter_map(|v| v.as_i64()).map(slot).collect::<Vec<_>>());
+                row["pair"] = json!(
+                    pair.iter()
+                        .filter_map(|v| v.as_i64())
+                        .map(slot)
+                        .collect::<Vec<_>>()
+                );
             }
         }
         meta.insert("user_sgpr_reads".into(), Value::Array(reads));
