@@ -12,6 +12,11 @@ if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
 endif()
 
+# The console device proxy and the D3D12-on-Vulkan device, each named once here: every target that compiles them uses
+# these lists, so splitting a file into several changes only this line.
+set(BT_XS_DEVICE_SOURCES shims/d3d12_xs_device.cpp)
+set(BT_VK_DEVICE_SOURCES shims/d3d12_vulkan_device.cpp)
+
 # What the translated test shaders depend on: test/shaders/build.py runs the Rust translator (rdna2spirv2, built with
 # cargo), so a change to its sources or the vendored victory-shader's translates them again.
 file(GLOB_RECURSE BOOTYTRAP_TRANSLATOR_SOURCES CONFIGURE_DEPENDS
@@ -141,7 +146,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     shims/acphal.cpp
     shims/xapu_chad.cpp
     shims/d3d12_xs.cpp
-    shims/d3d12_xs_device.cpp
+    ${BT_XS_DEVICE_SOURCES}
     shims/xgameruntime.cpp
     shims/xgameruntime_user.cpp
     shims/xgameruntime_gamesave.cpp
@@ -220,7 +225,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
       test/root_sig_test.cpp
       shims/registry.cpp
       shims/d3d12_xs.cpp
-      shims/d3d12_xs_device.cpp
+      ${BT_XS_DEVICE_SOURCES}
     )
     target_link_libraries(root_sig_test PRIVATE gta6rt_d3d12_xs_rootsig ${D3D12_LIBRARY})
     target_compile_definitions(root_sig_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -244,7 +249,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
         test/device_proxy_test.cpp
         shims/registry.cpp
         shims/d3d12_xs.cpp
-        shims/d3d12_xs_device.cpp
+        ${BT_XS_DEVICE_SOURCES}
       )
       target_link_libraries(device_proxy_test PRIVATE gta6rt_d3d12_xs_rootsig ${D3D12_LIBRARY} ${DXGI_LIBRARY})
       target_compile_definitions(device_proxy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -257,7 +262,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     # patches its own import table to inject failures, so the proxy source is compiled into it alone.
     add_executable(xs_proxy_mock_test
       test/xs_proxy_mock_test.cpp
-      shims/d3d12_xs_device.cpp
+      ${BT_XS_DEVICE_SOURCES}
     )
     target_compile_definitions(xs_proxy_mock_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(xs_proxy_mock_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
@@ -628,7 +633,7 @@ if(BUILD_TESTING)
       shims/registry.cpp
       shims/xmem.cpp
       shims/d3d12_xs.cpp
-      shims/d3d12_xs_device.cpp
+      ${BT_XS_DEVICE_SOURCES}
     )
     target_include_directories(pe_loader_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -744,7 +749,7 @@ if(BUILD_TESTING)
       shims/registry.cpp
       shims/xmem.cpp
       shims/d3d12_xs.cpp
-      shims/d3d12_xs_device.cpp
+      ${BT_XS_DEVICE_SOURCES}
     )
     target_include_directories(test_pe_loader_bounds PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -1061,7 +1066,7 @@ if(BUILD_TESTING)
         shims/registry.cpp
         shims/xmem.cpp
         shims/d3d12_xs.cpp
-        shims/d3d12_xs_device.cpp
+        ${BT_XS_DEVICE_SOURCES}
       )
       target_compile_definitions(fsr_dispatch_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
       target_compile_options(fsr_dispatch_test PRIVATE /W4 /permissive- /EHsc /utf-8)
@@ -1078,7 +1083,7 @@ if(BUILD_TESTING)
         shims/registry.cpp
         shims/xmem.cpp
         shims/d3d12_xs.cpp
-        shims/d3d12_xs_device.cpp
+        ${BT_XS_DEVICE_SOURCES}
       )
       target_compile_definitions(bvh_builder_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
       target_compile_options(bvh_builder_test PRIVATE /W4 /permissive- /EHsc /utf-8)
@@ -1279,7 +1284,7 @@ if(BOOTYTRAP_D3D12_SHIM_TESTS)
     test/d3d12_xs_root_signature_test.cpp
     shims/d3d12_xs.cpp
     shims/registry.cpp
-    shims/d3d12_xs_device.cpp
+    ${BT_XS_DEVICE_SOURCES}
   )
   target_include_directories(d3d12_xs_root_signature_test PRIVATE shims)
   target_compile_definitions(d3d12_xs_root_signature_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -1628,7 +1633,7 @@ if(TARGET Vulkan::Headers)
         "extern const unsigned int kOverlayFontSize = ${bootytrap_font_size};\n")
     endif()
 
-    add_library(gta6rt_d3d12_com STATIC shims/d3d12_com.cpp shims/d3d12_vulkan_device.cpp shims/d3d12_xs_device.cpp shims/xbox_present.cpp
+    add_library(gta6rt_d3d12_com STATIC shims/d3d12_com.cpp ${BT_VK_DEVICE_SOURCES} ${BT_XS_DEVICE_SOURCES} shims/xbox_present.cpp
                 shims/dxgi_com.cpp src/debug_overlay.cpp ${BOOTYTRAP_OVERLAY_FONT_CPP} ${BOOTYTRAP_STUBS})   # d3d12_vulkan_device.cpp reads the PC device behind the proxy (#224)
     target_include_directories(gta6rt_d3d12_com PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(gta6rt_d3d12_com PUBLIC Vulkan::Headers gta6rt_root_signature PRIVATE gta6rt_imgui)
@@ -2209,7 +2214,7 @@ if(TARGET Vulkan::Headers)
     set_tests_properties(d3d12_present PROPERTIES SKIP_RETURN_CODE 77)
 
     # Per-pipeline --f16-interp-fallback linking (SHADER-378): 16-param VS + colliding PS rendered on Vulkan.
-    add_executable(d3d12_f16_halves_test test/d3d12_f16_halves_test.cpp shims/d3d12_xs_device.cpp)
+    add_executable(d3d12_f16_halves_test test/d3d12_f16_halves_test.cpp ${BT_XS_DEVICE_SOURCES})
     target_link_libraries(d3d12_f16_halves_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_f16_halves_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_f16_halves_test PRIVATE /W4 /permissive- /utf-8)
@@ -2245,7 +2250,7 @@ if(TARGET Vulkan::Headers)
 
     # First light through D3D12 (docs/first_light.md): the real model and translated VS/PS that tools/first_light.py
     # wrote to BOOTYTRAP_FIRST_LIGHT_DIR, drawn through the device proxy. Skips (77) unless that variable is set.
-    add_executable(d3d12_first_light_test test/d3d12_first_light_test.cpp shims/d3d12_xs_device.cpp)
+    add_executable(d3d12_first_light_test test/d3d12_first_light_test.cpp ${BT_XS_DEVICE_SOURCES})
     target_link_libraries(d3d12_first_light_test PRIVATE gta6rt_d3d12_com)
     target_compile_definitions(d3d12_first_light_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
     target_compile_options(d3d12_first_light_test PRIVATE /W4 /permissive- /utf-8)
@@ -2285,7 +2290,7 @@ if(TARGET Vulkan::Headers)
                 ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating vs_m15 and ps_m15 for the translated draw test"
         VERBATIM)
-      add_executable(d3d12_translated_draw_test test/d3d12_translated_draw_test.cpp shims/d3d12_xs_device.cpp
+      add_executable(d3d12_translated_draw_test test/d3d12_translated_draw_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_M15_FILES})
       target_link_libraries(d3d12_translated_draw_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_translated_draw_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -2342,7 +2347,7 @@ if(TARGET Vulkan::Headers)
                 ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating vs_m2 and ps_m2 for the textured draw test"
         VERBATIM)
-      add_executable(d3d12_m2_textured_test test/d3d12_m2_textured_test.cpp shims/d3d12_xs_device.cpp
+      add_executable(d3d12_m2_textured_test test/d3d12_m2_textured_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_M2_FILES})
       target_link_libraries(d3d12_m2_textured_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_m2_textured_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -2370,7 +2375,7 @@ if(TARGET Vulkan::Headers)
                 ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating vs_m2, ps_m2 and ps_m2_array for the M2 formats test"
         VERBATIM)
-      add_executable(d3d12_m2_formats_test test/d3d12_m2_formats_test.cpp shims/d3d12_xs_device.cpp
+      add_executable(d3d12_m2_formats_test test/d3d12_m2_formats_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_M2F_FILES})
       target_link_libraries(d3d12_m2_formats_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_m2_formats_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -2402,7 +2407,7 @@ if(TARGET Vulkan::Headers)
                 ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating M3 frame and single-output occlusion-probe shaders"
         VERBATIM)
-      add_executable(d3d12_m3_frame_test test/d3d12_m3_frame_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_M3_FILES})
+      add_executable(d3d12_m3_frame_test test/d3d12_m3_frame_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_M3_FILES})
       target_link_libraries(d3d12_m3_frame_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_m3_frame_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_M3_DIR="${BOOTYTRAP_M3_DIR}")
@@ -2435,7 +2440,7 @@ if(TARGET Vulkan::Headers)
                 ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating cs_m4_fill and cs_m4_indirect for the compute test"
         VERBATIM)
-      add_executable(d3d12_m4_compute_test test/d3d12_m4_compute_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_M4_FILES})
+      add_executable(d3d12_m4_compute_test test/d3d12_m4_compute_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_M4_FILES})
       target_link_libraries(d3d12_m4_compute_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_m4_compute_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_M4_DIR="${BOOTYTRAP_M4_DIR}")
@@ -2465,7 +2470,7 @@ if(TARGET Vulkan::Headers)
                 ${BOOTYTRAP_TRANSLATOR_SOURCES}
         COMMENT "Translating cs_buf_typed and cs_buf_counter for the buffer UAV test"
         VERBATIM)
-      add_executable(d3d12_buffer_uav_test test/d3d12_buffer_uav_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_BUFFER_UAV_FILES})
+      add_executable(d3d12_buffer_uav_test test/d3d12_buffer_uav_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_BUFFER_UAV_FILES})
       target_link_libraries(d3d12_buffer_uav_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_buffer_uav_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_BUFFER_UAV_DIR="${BOOTYTRAP_BUFFER_UAV_DIR}")
@@ -2587,7 +2592,7 @@ if(TARGET Vulkan::Headers)
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/cs_user_data.comp
         COMMENT "Compiling the compute test shader"
         VERBATIM)
-      add_executable(d3d12_compute_test test/d3d12_compute_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_TEST_CS})
+      add_executable(d3d12_compute_test test/d3d12_compute_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_TEST_CS})
       target_link_libraries(d3d12_compute_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_compute_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_CS_SPV="${BOOTYTRAP_TEST_CS}")
@@ -2595,7 +2600,7 @@ if(TARGET Vulkan::Headers)
       add_test(NAME d3d12_compute COMMAND d3d12_compute_test)
       set_tests_properties(d3d12_compute PROPERTIES SKIP_RETURN_CODE 77)
       # Compute PSOs from FSPX programs (docs/fspx.md): an ACCC container at slot 62 and a bare kind-6 program.
-      add_executable(d3d12_fspx_compute_test test/d3d12_fspx_compute_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_TEST_CS})
+      add_executable(d3d12_fspx_compute_test test/d3d12_fspx_compute_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_TEST_CS})
       target_link_libraries(d3d12_fspx_compute_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_fspx_compute_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_CS_SPV="${BOOTYTRAP_TEST_CS}")
@@ -2622,7 +2627,7 @@ if(TARGET Vulkan::Headers)
           COMMENT "Compiling the draw test shader ${source}"
           VERBATIM)
       endforeach()
-      add_executable(d3d12_draw_test test/d3d12_draw_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_TEST_VS}
+      add_executable(d3d12_draw_test test/d3d12_draw_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_TEST_VS}
                      ${BOOTYTRAP_TEST_PS} ${BOOTYTRAP_TEST_PS_UINT} ${BOOTYTRAP_TEST_VS_FULLSCREEN} ${BOOTYTRAP_TEST_VS_INT})
       target_link_libraries(d3d12_draw_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_draw_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -2689,7 +2694,7 @@ if(TARGET Vulkan::Headers)
       add_test(NAME d3d12_conservative_tier3 COMMAND d3d12_conservative_tier3_test)
       set_tests_properties(d3d12_inner_coverage_guards d3d12_inner_coverage_native d3d12_conservative_tier3
         PROPERTIES SKIP_RETURN_CODE 77)
-      add_executable(d3d12_msaa_draw_test test/d3d12_msaa_draw_test.cpp shims/d3d12_xs_device.cpp
+      add_executable(d3d12_msaa_draw_test test/d3d12_msaa_draw_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_TEST_VS} ${BOOTYTRAP_TEST_PS})
       target_link_libraries(d3d12_msaa_draw_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_msaa_draw_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -2698,7 +2703,7 @@ if(TARGET Vulkan::Headers)
       add_test(NAME d3d12_msaa_draw COMMAND d3d12_msaa_draw_test)
       set_tests_properties(d3d12_msaa_draw PROPERTIES SKIP_RETURN_CODE 77)
       # Geometry shaders: a VS+GS+PS pipeline whose GS emits each triangle twice.
-      add_executable(d3d12_geometry_test test/d3d12_geometry_test.cpp shims/d3d12_xs_device.cpp
+      add_executable(d3d12_geometry_test test/d3d12_geometry_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_TEST_VS} ${BOOTYTRAP_TEST_GS_DOUBLE} ${BOOTYTRAP_TEST_PS})
       target_link_libraries(d3d12_geometry_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_geometry_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -2725,7 +2730,7 @@ if(TARGET Vulkan::Headers)
           COMMENT "Compiling the D24 draw test shader ${source}"
           VERBATIM)
       endforeach()
-      add_executable(d3d12_depth24_draw_test test/d3d12_depth24_draw_test.cpp shims/d3d12_xs_device.cpp
+      add_executable(d3d12_depth24_draw_test test/d3d12_depth24_draw_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_TEST_VS_DEPTH} ${BOOTYTRAP_TEST_PS_DEPTH_EMPTY} ${BOOTYTRAP_TEST_PS_DEPTH_WRITE}
                      ${BOOTYTRAP_TEST_GS_DEPTH})
       target_link_libraries(d3d12_depth24_draw_test PRIVATE gta6rt_d3d12_com)
@@ -2747,7 +2752,7 @@ if(TARGET Vulkan::Headers)
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/cs_set0_sample.comp
         COMMENT "Compiling the set-0 compute test shader"
         VERBATIM)
-      add_executable(d3d12_set0_compute_test test/d3d12_set0_compute_test.cpp shims/d3d12_xs_device.cpp
+      add_executable(d3d12_set0_compute_test test/d3d12_set0_compute_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_TEST_CS_SET0_SAMPLE})
       target_link_libraries(d3d12_set0_compute_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_set0_compute_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -2757,7 +2762,7 @@ if(TARGET Vulkan::Headers)
       set_tests_properties(d3d12_set0_compute PROPERTIES SKIP_RETURN_CODE 77)
       # Bindless table churn on a direct and a compute queue: the table grows and live keys move without a
       # device-idle wait (D3D-314); the same shader, run twice (deferred retirement, and the old wait for timing).
-      add_executable(d3d12_bindless_churn_test test/d3d12_bindless_churn_test.cpp shims/d3d12_xs_device.cpp
+      add_executable(d3d12_bindless_churn_test test/d3d12_bindless_churn_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_TEST_CS_SET0_SAMPLE})
       target_link_libraries(d3d12_bindless_churn_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_bindless_churn_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -2823,7 +2828,7 @@ if(TARGET Vulkan::Headers)
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/ms_draw.mesh
         COMMENT "Compiling the mesh test shader ms_draw.mesh"
         VERBATIM)
-      add_executable(d3d12_mesh_test test/d3d12_mesh_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_TEST_MS}
+      add_executable(d3d12_mesh_test test/d3d12_mesh_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_TEST_MS}
                      ${BOOTYTRAP_TEST_PS} ${BOOTYTRAP_TEST_VS_FULLSCREEN})
       target_link_libraries(d3d12_mesh_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_mesh_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -2892,7 +2897,7 @@ if(TARGET Vulkan::Headers)
           VERBATIM)
         list(APPEND BOOTYTRAP_SG_INDEXES ${output})
       endforeach()
-      add_executable(d3d12_subgroup_test test/d3d12_subgroup_test.cpp shims/d3d12_xs_device.cpp ${BOOTYTRAP_SG_INDEXES})
+      add_executable(d3d12_subgroup_test test/d3d12_subgroup_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_SG_INDEXES})
       target_link_libraries(d3d12_subgroup_test PRIVATE gta6rt_d3d12_com)
       target_compile_definitions(d3d12_subgroup_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_SUBGROUP_SHADERS="${BOOTYTRAP_SG_DIR}")
