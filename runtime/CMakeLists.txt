@@ -18,7 +18,11 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 # The console device proxy and the D3D12-on-Vulkan device, each named once here: every target that compiles them uses
 # these lists, so splitting a file into several changes only this line.
 set(BT_XS_DEVICE_SOURCES d3d12/xs/d3d12_xs_device.cpp)
-set(BT_VK_DEVICE_SOURCES d3d12/vk/d3d12_vulkan_device.cpp)
+set(BT_VK_DEVICE_SOURCES d3d12/vk/d3d12_vulkan_device.cpp d3d12/vk/api.cpp d3d12/vk/arena.cpp d3d12/vk/core.cpp
+    d3d12/vk/descriptors.cpp d3d12/vk/device_resources.cpp d3d12/vk/diag.cpp d3d12/vk/diag_probes.cpp
+    d3d12/vk/features.cpp d3d12/vk/formats.cpp d3d12/vk/pipeline.cpp d3d12/vk/pipeline_cache.cpp
+    d3d12/vk/pipeline_graphics.cpp d3d12/vk/resource.cpp d3d12/vk/shader_cache.cpp d3d12/vk/shaders.cpp
+    d3d12/vk/title_memory.cpp)
 
 # What the translated test shaders depend on: test/shaders/build.py runs the Rust translator (rdna2spirv2, built with
 # cargo), so a change to its sources or the vendored victory-shader's translates them again.
