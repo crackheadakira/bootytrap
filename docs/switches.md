@@ -112,6 +112,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_ARENA_MB` | u64 | `256` | GPU address arena size in MiB (16..4095, capped by device limits) |
 | `BOOTYTRAP_BVH_COHERENT` | flag | `1` | bvh/ root UAV pages over slot 31 bound to title memory, not copied (0 keeps copies) |
 | `BOOTYTRAP_HEAP_DIRECT` | flag | `1` | Bind placed heaps' arena pages to their title slab pages, nothing copied (0 off) |
+| `BOOTYTRAP_HEAP_SHADOW_TRACK` | flag | `1` | Direct heaps' shadows take the title's own descriptor writes (write tracker); 0: layer writes only |
 | `BOOTYTRAP_HOST_IMPORT` | flag | `0` | Import title pages as host-pointer buffers instead of mirroring them |
 | `BOOTYTRAP_NO_WRITE_WATCH` | flag | `0` | Do not add write watches to title allocations (copy paths copy whole ranges) |
 | `BOOTYTRAP_PAGE_HAZARD` | flag | `1` | Slot-31 page maps without NO_HAZARD wait for prior GPU work before binding |

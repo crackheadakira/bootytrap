@@ -2,6 +2,7 @@
 #pragma once
 
 #include "d3d12/vk/internal.h"
+#include "memory/write_tracker.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -674,6 +675,9 @@ struct PlacedHeap {
     // The heap's arena pages are bound to its title memory's slab pages: the GPU reads what the title wrote, nothing
     // is copied, and the shadow (kept by mirror_placed) is only read for the V#s a submit's tables name
     bool direct = false;
+    // Direct heaps: the pages of `cpu` the title wrote since the shadow last copied them (write tracker), so the
+    // shadow also takes descriptors the title writes itself, not only the layer's (mirror_placed)
+    std::shared_ptr<bootytrap::write_tracker::Cursor> written;
 };
 extern std::atomic<DescriptorHeapPlacement> g_heap_placement;
 extern std::mutex g_placed_heaps_mutex;
