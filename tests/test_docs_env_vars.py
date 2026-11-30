@@ -1,96 +1,64 @@
-"""Every BOOTYTRAP_* / GTA6RT_* environment variable the runtime and make_game.py read is named in a document.
+"""Every BOOTYTRAP_* switch the runtime reads is defined in runtime/src/switches.def and read through switches.h.
 
     python -I tests/test_docs_env_vars.py
 
-`runtime/README.md` documents the runtime's variables one by one, but five that the `xgameruntime` shim reads
-(`BOOTYTRAP_DEVICE_TYPE` and four more) were in no document at all. This collects the variable names that appear as
-string literals in `runtime/src`, `runtime/shims` and `make_game.py` and checks that each is written in some
-tracked Markdown file. Sources and Markdown only: no build, no GPU, no game files.
+Runs tools/switches.py's checks:
+- no raw getenv / GetEnvironmentVariable of a BOOTYTRAP_ name outside switches.h, apart from the internal handshakes;
+- every BOOTYTRAP_ literal and sw:: name in the runtime has a definition;
+- docs/switches.md is what the definitions produce.
+
+Also checks that every GTA6RT_* / BOOTYTRAP_* name make_game.py reads is named in a tracked Markdown file. Sources
+and Markdown only: no build, no GPU, no game files.
 """
 import os
 import re
-import subprocess
+import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# A variable name as a string literal: "BOOTYTRAP_X", L"BOOTYTRAP_X" or 'BOOTYTRAP_X'.
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import switches  # noqa: E402
+
 LITERAL = re.compile(r"""["']((?:BOOTYTRAP|GTA6RT)_[A-Z0-9_]+)["']""")
-CODE = ("runtime/src/", "runtime/shims/", "make_game.py")
-# Set by the runtime for itself, not by a person: gta6rt passes the first to the copy of itself it starts with the
-# image base reserved (runtime/src/base_reservation.h), and the second is a name that is only looked up to make
-# the CRT build its environment table (runtime/shims/process.cpp).
-INTERNAL = {"BOOTYTRAP_BASE_RESERVED", "BOOTYTRAP_RT_ENV_INIT"}
 
 
-def tracked_files():
-    try:
-        out = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
-        return [p for p in out.splitlines() if p]
-    except (OSError, subprocess.CalledProcessError):
-        found = []
-        for root, dirs, files in os.walk(ROOT):
-            dirs[:] = [d for d in dirs if d not in (".git", "build", "__pycache__", "third_party")]
-            found += [os.path.relpath(os.path.join(root, f), ROOT).replace(os.sep, "/") for f in files]
-        return found
-
-
-def read(rel):
-    with open(os.path.join(ROOT, rel), encoding="utf-8", errors="replace") as f:
-        return f.read()
-
-
-def variables_read(sources):
-    """{variable: first "file:line" that names it} over `sources` ({name: text})."""
-    found = {}
-    for name in sorted(sources):
-        for number, line in enumerate(sources[name].splitlines(), 1):
-            for variable in LITERAL.findall(line):
-                found.setdefault(variable, f"{name}:{number}")
-    return found
-
-
-def undocumented(sources, pages):
-    """[(variable, where it is read)] for variables no page of `pages` ({name: text}) names as a whole word."""
-    text = "\n".join(pages.values())
-    return [(variable, where) for variable, where in sorted(variables_read(sources).items())
-            if variable not in INTERNAL and not re.search(rf"(?<![A-Z0-9_]){variable}(?![A-Z0-9_])", text)]
-
-
-class EnvironmentVariablesTest(unittest.TestCase):
+class SwitchesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        files = tracked_files()
-        cls.sources = {f: read(f) for f in files
-                       if f.startswith(CODE) and f.endswith((".cpp", ".h", ".py"))}
-        cls.pages = {f: read(f) for f in files if f.endswith(".md") and not f.startswith("third_party/")}
+        cls.defs = switches.definitions()
 
-    def test_the_scan_finds_the_variables(self):
-        # A moved folder or a changed spelling must not turn the check below into a no-op.
-        found = variables_read(self.sources)
-        self.assertGreaterEqual(len(found), 20, sorted(found))
-        for known in ("BOOTYTRAP_UNIMPLEMENTED", "BOOTYTRAP_D3D12", "BOOTYTRAP_DEVICE_TYPE"):
-            self.assertIn(known, found)
-        self.assertGreater(len(self.pages), 20)
+    def test_the_definitions_parse(self):
+        # A changed SWITCH(...) shape must not turn the checks below into no-ops
+        names = {d[0] for d in self.defs}
+        self.assertGreaterEqual(len(names), 100)
+        for known in ("UNIMPLEMENTED", "D3D12", "DEVICE_TYPE", "SHARED_TARGETS"):
+            self.assertIn(known, names)
 
-    def test_the_internal_variables_are_still_read(self):
-        self.assertEqual(sorted(INTERNAL - set(variables_read(self.sources))), [])
+    def test_the_runtime_reads_switches_only_through_the_registry(self):
+        found = switches.problems(self.defs)
+        self.assertEqual(found, [], "\n".join(found))
 
-    def test_every_variable_is_named_in_a_document(self):
-        missing = undocumented(self.sources, self.pages)
-        self.assertEqual(missing, [], "read by the code and named in no .md file:\n" + "\n".join(
-            f"  {variable} ({where})" for variable, where in missing))
+    def test_a_raw_read_and_an_undefined_name_are_reported(self):
+        defs = [("ONE", "flag", "0", "diag", "x")]
+        text = ('const char* v = std::getenv("BOOTYTRAP_ONE");\n'
+                'if (sw::get(sw::TWO)) {}\n'
+                'BT_INFO("x", "set BOOTYTRAP_THREE=1\\n");\n')
+        found = switches.problems_in("runtime/shims/x.cpp", text.splitlines(), defs)
+        self.assertEqual(found, ["runtime/shims/x.cpp:1: raw read of BOOTYTRAP_ONE; use switches.h",
+                                 "runtime/shims/x.cpp:2: sw::TWO is not defined in switches.def",
+                                 "runtime/shims/x.cpp:3: BOOTYTRAP_THREE is not defined in switches.def"])
 
-    def test_an_undocumented_variable_is_reported(self):
-        sources = {"runtime/shims/x.cpp": 'GetEnvironmentVariableA("BOOTYTRAP_ONE", s, n);\n'
-                                          'kName[] = L"BOOTYTRAP_TWO";\n// BOOTYTRAP_COMMENT is not a literal\n',
-                   "make_game.py": "os.environ.get('GTA6RT_THREE')\nos.environ.get(\"BOOTYTRAP_BASE_RESERVED\")\n"}
-        self.assertEqual(variables_read(sources),
-                         {"GTA6RT_THREE": "make_game.py:1", "BOOTYTRAP_BASE_RESERVED": "make_game.py:2",
-                          "BOOTYTRAP_ONE": "runtime/shims/x.cpp:1", "BOOTYTRAP_TWO": "runtime/shims/x.cpp:2"})
-        # A longer name that contains the variable does not document it.
-        pages = {"a.md": "Set `BOOTYTRAP_ONE=1`.", "b.md": "BOOTYTRAP_TWO_MORE and XGTA6RT_THREE"}
-        self.assertEqual(undocumented(sources, pages),
-                         [("GTA6RT_THREE", "make_game.py:1"), ("BOOTYTRAP_TWO", "runtime/shims/x.cpp:2")])
+    def test_make_game_names_are_documented(self):
+        with open(os.path.join(ROOT, "make_game.py"), encoding="utf-8") as f:
+            names = set(LITERAL.findall(f.read()))
+        defined = {"BOOTYTRAP_" + d[0] for d in self.defs}
+        pages = []
+        for root, dirs, files in os.walk(ROOT):
+            dirs[:] = [d for d in dirs if d not in (".git", "build", "third_party", "node_modules", "target")]
+            pages += [os.path.join(root, f) for f in files if f.endswith(".md")]
+        text = "\n".join(open(p, encoding="utf-8", errors="replace").read() for p in pages)
+        missing = sorted(n for n in names - defined if not re.search(rf"(?<![A-Z0-9_]){n}(?![A-Z0-9_])", text))
+        self.assertEqual(missing, [])
 
 
 if __name__ == "__main__":

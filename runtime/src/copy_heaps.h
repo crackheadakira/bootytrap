@@ -14,6 +14,7 @@
 #include <mutex>
 
 #include "log.h"
+#include "switches.h"
 
 namespace bootytrap::copy_heaps {
 
@@ -39,13 +40,7 @@ struct State {
     std::uint64_t last_report = 0;
 };
 
-inline bool on() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("BOOTYTRAP_COPY_HEAPS");
-        return v && v[0] == '1';
-    }();
-    return enabled;
-}
+inline bool on() { return sw::get(sw::COPY_HEAPS); }
 
 inline State& state() {
     static State s;

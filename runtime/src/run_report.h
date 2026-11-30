@@ -28,6 +28,7 @@
 #include "log.h"
 #include "overlay_stats.h"
 #include "prof.h"
+#include "switches.h"
 
 namespace bootytrap::run_report {
 
@@ -91,11 +92,7 @@ inline void write_state(std::FILE* f) {
 
 #ifdef _WIN32
 // <BOOTYTRAP_CAPTURE_DIR>, or empty
-inline std::string capture_dir() {
-    char dir[MAX_PATH] = {};
-    const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_CAPTURE_DIR", dir, sizeof(dir));
-    return n && n < sizeof(dir) ? std::string(dir) : std::string();
-}
+inline std::string capture_dir() { return sw::get(sw::CAPTURE_DIR); }
 
 inline void json_string(std::FILE* f, const char* s) {
     std::fputc('"', f);
@@ -265,8 +262,9 @@ inline void write_stacks_package(const char* sub, const char* reason) {
             if (stacks_writer) stacks_writer(dir + "\\stacks.txt");
             write_package(a->sub.c_str(), a->reason.c_str());
         }
-        if (const char* stop = std::getenv("BOOTYTRAP_STOP_AT"); stop && a->sub == stop) {
-            BT_ERROR("run", "%s package written; ending the run (BOOTYTRAP_STOP_AT=%s)\n", a->sub.c_str(), stop);
+        if (const std::string& stop = sw::get(sw::STOP_AT); sw::is_set(sw::STOP_AT) && a->sub == stop) {
+            BT_ERROR("run", "%s package written; ending the run (BOOTYTRAP_STOP_AT=%s)\n", a->sub.c_str(),
+                     stop.c_str());
             std::fflush(stdout);
             std::fflush(stderr);
             TerminateProcess(GetCurrentProcess(), 0x53544F50);

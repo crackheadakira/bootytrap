@@ -11,19 +11,13 @@
 #include <cstdlib>
 #include <string>
 
+#include "switches.h"
+
 namespace bootytrap {
 
 // The filter, lower-cased; empty when unset.
 inline std::string vulkan_device_filter() {
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable : 4996)  // getenv: read at device selection only
-#endif
-    const char* value = std::getenv("BOOTYTRAP_VK_DEVICE");
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-    std::string out = value ? value : "";
+    std::string out = sw::read(sw::VK_DEVICE);
     for (char& c : out) c = char(std::tolower(static_cast<unsigned char>(c)));
     return out;
 }

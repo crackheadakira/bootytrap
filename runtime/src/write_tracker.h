@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 #include "log.h"
+#include "switches.h"
 
 namespace bootytrap::write_tracker {
 
@@ -91,10 +92,7 @@ inline LONG CALLBACK handle_fault(EXCEPTION_POINTERS* info) {
 inline int track(std::uintptr_t base, std::size_t size) {
     State& s = state();
     // BOOTYTRAP_WRITE_TRACK=0: nothing is tracked and every sync copies its whole range, as before the tracker.
-    static const bool off = [] {
-        const char* v = std::getenv("BOOTYTRAP_WRITE_TRACK");
-        return v && v[0] == '0';
-    }();
+    static const bool off = !sw::get(sw::WRITE_TRACK);
     if (off) return -1;
     std::lock_guard lock(s.mutex);
     if (!s.handler) s.handler = AddVectoredExceptionHandler(1, &handle_fault);

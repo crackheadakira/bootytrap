@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "../src/log.h"
+#include "../src/switches.h"
 
 namespace rt::d3d12 {
 
@@ -34,17 +35,11 @@ XboxPresentation::XboxPresentation(std::unique_ptr<WindowPresenter> presenter, b
     // A present waiting for a swapchain image gives up once SuspendX has been called.
     presenter_->set_abort([this] { return pacer_.suspended(); });
     // BOOTYTRAP_SDR_EOTF=gamma22 (or 2.2, any case) decodes SDR with a pure power of 2.2 instead of piecewise sRGB; "srgb" or
-    // unset keeps the default; anything else (also a value too long for the buffer, ERANGE) is logged once and ignored.
-    char eotf[32] = {};
-    std::size_t eotf_length = 0;
-    const errno_t env = getenv_s(&eotf_length, eotf, "BOOTYTRAP_SDR_EOTF");
-    if (env == 0 && eotf_length > 1) {
-        if (!_stricmp(eotf, "gamma22") || !_stricmp(eotf, "2.2")) sdr_eotf_ = bootytrap::PresentPlanes::SdrEotf::gamma22;
-        else if (_stricmp(eotf, "srgb") != 0)
-            BT_INFO("present", "BOOTYTRAP_SDR_EOTF=%s is not srgb, gamma22 or 2.2: piecewise sRGB used\n", eotf);
-    } else if (env == ERANGE) {
-        BT_INFO("present", "BOOTYTRAP_SDR_EOTF is too long to be srgb, gamma22 or 2.2: piecewise sRGB used\n");
-    }
+    // unset keeps the default; anything else is logged once and ignored.
+    const char* eotf = bootytrap::sw::get(bootytrap::sw::SDR_EOTF).c_str();
+    if (!_stricmp(eotf, "gamma22") || !_stricmp(eotf, "2.2")) sdr_eotf_ = bootytrap::PresentPlanes::SdrEotf::gamma22;
+    else if (_stricmp(eotf, "srgb") != 0)
+        BT_INFO("present", "BOOTYTRAP_SDR_EOTF=%s is not srgb, gamma22 or 2.2: piecewise sRGB used\n", eotf);
     display_white_thread_ = std::thread([this] { display_white_worker(); });
 }
 

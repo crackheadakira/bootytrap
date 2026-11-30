@@ -39,6 +39,9 @@
 #include "file_system.h"
 #include "shims.h"
 #include "../src/log.h"
+#include "../src/switches.h"
+
+namespace sw = bootytrap::sw;
 
 namespace rt::shims {
 bool xgameruntime_user_query(const GUID& class_id, REFIID interface_id, void** out, HRESULT* hr);
@@ -686,12 +689,7 @@ enum class XSystemDeviceType : uint32_t {
 // XSystemDeviceType XSystemGetDeviceType(). The package is the Xbox Series build, so report Series X (Anaconda).
 // BOOTYTRAP_DEVICE_TYPE=<0..8> overrides it, for trying other code paths on day one.
 uint32_t __stdcall XSystemGetDeviceType() {
-    char s[16];
-    const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_DEVICE_TYPE", s, sizeof(s));
-    if (n > 0 && n < sizeof(s)) {
-        int v = std::atoi(s);
-        if (v >= 0 && v <= 8) return static_cast<uint32_t>(v);
-    }
+    if (const std::uint64_t v = sw::read(sw::DEVICE_TYPE); v <= 8) return static_cast<uint32_t>(v);
     return static_cast<uint32_t>(XSystemDeviceType::XboxScarlettAnaconda);
 }
 
@@ -835,10 +833,9 @@ XSystemAnalyticsInfo __stdcall XSystemGetAnalyticsInfo() {
         copy_string_padded(info.form, sizeof(info.form), "Xbox Series X");
     }
 
-    char form_override[64];
-    const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_ANALYTICS_FORM", form_override, sizeof(form_override));
-    if (n > 0 && n < sizeof(form_override)) {
-        copy_string_padded(info.form, sizeof(info.form), form_override);
+    const std::string form_override = sw::read(sw::ANALYTICS_FORM);
+    if (!form_override.empty() && form_override.size() < 64) {
+        copy_string_padded(info.form, sizeof(info.form), form_override.c_str());
     }
     return info;
 }
@@ -855,9 +852,9 @@ static_assert(sizeof(kDefaultPackageIdentifier) == XPACKAGE_IDENTIFIER_MAX_LENGT
 HRESULT __stdcall XPackageGetCurrentProcessPackageIdentifier(size_t bufferSize, char* buffer) {
     if (!buffer || bufferSize == 0) return E_INVALIDARG;
 
-    char id[XPACKAGE_IDENTIFIER_MAX_LENGTH] = {};
-    const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_PACKAGE_ID", id, sizeof(id));
-    const char* selected = (n > 0 && n < sizeof(id)) ? id : kDefaultPackageIdentifier;
+    const std::string id = sw::read(sw::PACKAGE_ID);
+    const char* selected = (!id.empty() && id.size() < XPACKAGE_IDENTIFIER_MAX_LENGTH) ? id.c_str()
+                                                                                       : kDefaultPackageIdentifier;
     const size_t len = std::strlen(selected);
 
     if (bufferSize < len + 1) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
@@ -881,19 +878,19 @@ static HRESULT resolve_package_path(const char* packageIdentifier, char* out, si
     if (!packageIdentifier || !out || out_cap == 0) return E_INVALIDARG;
 
     // Check against configured process/game package identifier; mounting the game itself is denied
-    char game_id[XPACKAGE_IDENTIFIER_MAX_LENGTH] = {};
-    const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_PACKAGE_ID", game_id, sizeof(game_id));
-    const char* process_id = (n > 0 && n < sizeof(game_id)) ? game_id : kDefaultPackageIdentifier;
+    const std::string game_id = sw::read(sw::PACKAGE_ID);
+    const char* process_id = (!game_id.empty() && game_id.size() < XPACKAGE_IDENTIFIER_MAX_LENGTH)
+                                 ? game_id.c_str()
+                                 : kDefaultPackageIdentifier;
 
     if (std::strcmp(packageIdentifier, process_id) == 0) {
         return E_ACCESSDENIED;
     }
 
     // Check optional installed content packages mapping: "id1=path1;id2=path2"
-    char mapping[1024] = {};
-    const DWORD map_len = GetEnvironmentVariableA("BOOTYTRAP_CONTENT_PACKAGES", mapping, sizeof(mapping));
-    if (map_len > 0 && map_len < sizeof(mapping)) {
-        char* token = mapping;
+    std::string mapping = sw::read(sw::CONTENT_PACKAGES);
+    if (!mapping.empty() && mapping.size() < 1024) {
+        char* token = mapping.data();
         while (token && *token) {
             char* sep = std::strchr(token, ';');
             if (sep) *sep = '\0';
@@ -981,12 +978,7 @@ HRESULT __stdcall XPackageGetMountPath(XPackageMountHandle mount, size_t pathSiz
 // bool XPackageIsPackagedProcess().
 // Returns true on Xbox Series console. BOOTYTRAP_PACKAGED=0 overrides it.
 bool __stdcall XPackageIsPackagedProcess() {
-    char s[16];
-    const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_PACKAGED", s, sizeof(s));
-    if (n > 0 && n < sizeof(s)) {
-        if (std::atoi(s) == 0) return false;
-    }
-    return true;
+    return sw::read(sw::PACKAGED);
 }
 
 // ---- XPackageImpl (asked for as IXPackageImpl3), offline ----
@@ -1026,9 +1018,8 @@ bool STDMETHODCALLTYPE pkg_is_packaged(void*) { return XPackageIsPackagedProcess
 // there is no folder or no config. Wide on purpose: a game folder named outside the ANSI code page must reach the file
 // intact.
 std::string package_config() {
-    wchar_t env[MAX_PATH] = {};
-    const DWORD n = GetEnvironmentVariableW(L"BOOTYTRAP_GAME_DIR", env, MAX_PATH);
-    const std::filesystem::path dir = (n > 0 && n < MAX_PATH) ? std::filesystem::path(env) : rt::fs::game_dir();
+    const auto env = sw::wide(sw::GAME_DIR);
+    const std::filesystem::path dir = env ? std::filesystem::path(*env) : rt::fs::game_dir();
     if (dir.empty()) return {};
     std::ifstream f(dir / L"MicrosoftGame.Config", std::ios::binary);
     if (!f) return {};

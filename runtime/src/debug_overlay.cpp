@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <vector>
 #include "log.h"
+#include "switches.h"
 
 namespace bootytrap {
 
@@ -102,10 +103,7 @@ struct DebugOverlay::State {
 };
 
 bool DebugOverlay::enabled() {
-    static const bool on = [] {
-        const char* value = std::getenv("BOOTYTRAP_OVERLAY");
-        return !value || std::strcmp(value, "0") != 0;
-    }();
+    static const bool on = sw::get(sw::OVERLAY);
     return on;
 }
 

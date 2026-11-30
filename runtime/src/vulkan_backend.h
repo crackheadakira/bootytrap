@@ -45,6 +45,7 @@
 #include <unordered_map>
 #include <vector>
 #include "log.h"
+#include "switches.h"
 
 namespace bootytrap {
 
@@ -1363,11 +1364,7 @@ public:
     // the label poller, which takes every queue's lock, waited behind it (h28: 18 s of compiles at ~3.8 s each, the run
     // ended on the freeze watch). A pipeline a worker is already compiling is waited for. BOOTYTRAP_PRECOMPILE=0: off.
     void compile_pipelines_for(std::span<const CommandList* const> lists) {
-        static const bool on = [] {
-            const char* v = std::getenv("BOOTYTRAP_PRECOMPILE");
-            return !(v && *v == '0');
-        }();
-        if (!on) return;
+        if (!sw::get(sw::PRECOMPILE)) return;
         const std::vector<std::shared_ptr<DeferredCompile>> missing = uncompiled(lists);
         if (missing.empty()) return;
         stats::compile_pass_begin(missing.size());
@@ -1421,11 +1418,7 @@ public:
     // label fork write back from every queue that joined on it, and the run ended on the freeze watch (sp175).
     // BOOTYTRAP_COMPILE_HOLD=0 compiles inline as before.
     std::vector<std::shared_ptr<DeferredCompile>> pending_compiles(std::span<const CommandList* const> lists) {
-        static const bool on = [] {
-            const char* v = std::getenv("BOOTYTRAP_COMPILE_HOLD");
-            return !(v && *v == '0');
-        }();
-        if (!on || !DeferredCompile::post) {  // nothing would compile a held batch's pipelines
+        if (!sw::get(sw::COMPILE_HOLD) || !DeferredCompile::post) {  // nothing would compile a held batch's pipelines
             compile_pipelines_for(lists);
             return {};
         }
@@ -3194,8 +3187,7 @@ private:
     static const CaptureSpec& capture_spec() {
         static const CaptureSpec spec = [] {
             CaptureSpec c;
-            const char* v = std::getenv("BOOTYTRAP_CAPTURE_DISPATCH");
-            c.prefix = v ? v : "";
+            c.prefix = sw::get(sw::CAPTURE_DISPATCH);
             if (const auto at = c.prefix.find('@'); at != std::string::npos) {
                 c.occurrence = std::max<std::uint64_t>(1, std::strtoull(c.prefix.c_str() + at + 1, nullptr, 10));
                 c.prefix.resize(at);
@@ -3208,17 +3200,11 @@ private:
     // gpu_markers::probe_inputs as they are submitted, and the run goes on
     static bool probes(const Dispatch& d) { return probes_pipeline(d.pipeline); }
     static bool probes_pipeline(std::uintptr_t pipeline) {
-        static const std::string prefix = [] {
-            const char* v = std::getenv("BOOTYTRAP_PROBE_DISPATCH");
-            return std::string(v ? v : "");
-        }();
+        const std::string& prefix = sw::get(sw::PROBE_DISPATCH);
         if (prefix.empty() || !gpu_markers::probe_inputs) return false;
         if (gpu_markers::pipeline_name(pipeline).rfind(prefix, 0) != 0) return false;
         // BOOTYTRAP_PROBE_ALL=1: every such dispatch, not only the first 32
-        static const bool all = [] {
-            const char* v = std::getenv("BOOTYTRAP_PROBE_ALL");
-            return v && *v == '1';
-        }();
+        static const bool all = sw::get(sw::PROBE_ALL);
         static std::atomic<unsigned> seen{0};
         return all || seen.fetch_add(1, std::memory_order_relaxed) < 32;
     }
@@ -3233,10 +3219,8 @@ private:
     // one hex number a line, to <dump>\\need.txt, and the pages are saved and need.txt removed. An empty need.txt
     // ends the run. The replay's addresses change from run to run, so only the same process can answer them.
     void serve_capture() {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_SERVE");
-        const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR");
-        if (!v || *v != '1' || !c || !*c || !gpu_markers::save_pages) return;
-        const std::string dir = std::string(c) + "\\dispatch-capture";
+        if (!sw::get(sw::CAPTURE_SERVE) || !sw::is_set(sw::CAPTURE_DIR) || !gpu_markers::save_pages) return;
+        const std::string dir = sw::get(sw::CAPTURE_DIR) + "\\dispatch-capture";
         const std::string need = dir + "\\need.txt";
         BT_WARN("capture", "serving pages to the replay: %s\n", need.c_str());
         for (;;) {
@@ -3273,8 +3257,7 @@ private:
         data[34] = d.z;
         if (gpu_markers::probe_inputs) gpu_markers::probe_inputs(data, d.pipeline);
         // BOOTYTRAP_CAPTURE_LIGHT=1: the probe's log lines only, no page files
-        const char* light = std::getenv("BOOTYTRAP_CAPTURE_LIGHT");
-        if (gpu_markers::dump_inputs && !(light && *light == '1')) {
+        if (gpu_markers::dump_inputs && !sw::get(sw::CAPTURE_LIGHT)) {
             gpu_markers::dump_folder = "dispatch-capture";
             gpu_markers::dump_inputs(data, d.pipeline);
         }
@@ -3605,17 +3588,14 @@ private:
 
     static bool gpu_time_on() {
         static const bool on = [] {
-            const char* v = std::getenv("BOOTYTRAP_GPU_TIME");
-            return v && (v[0] == '1' || std::strcmp(v, "draws") == 0);
+            const std::string& v = sw::get(sw::GPU_TIME);
+            return v.starts_with('1') || v == "draws";
         }();
         return on;
     }
 
     static bool gpu_time_draws() {
-        static const bool on = [] {
-            const char* v = std::getenv("BOOTYTRAP_GPU_TIME");
-            return v && std::strcmp(v, "draws") == 0;
-        }();
+        static const bool on = sw::get(sw::GPU_TIME) == "draws";
         return on;
     }
 
@@ -3635,10 +3615,7 @@ private:
         busy.fetch_add(std::int64_t(us), std::memory_order_relaxed);
         count.fetch_add(1, std::memory_order_relaxed);
         // BOOTYTRAP_GPU_TIME_LOG_MS (default 50): command buffers that ran at least this long on the GPU, with their lists
-        static const double log_ms = [] {
-            const char* v = std::getenv("BOOTYTRAP_GPU_TIME_LOG_MS");
-            return v && *v ? std::atof(v) : 50.0;
-        }();
+        static const double log_ms = sw::get(sw::GPU_TIME_LOG_MS);
         if (us / 1000.0 < log_ms) return;
         std::vector<std::string> slowest;
         const auto& bt = slot.boundary_times;

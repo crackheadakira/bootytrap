@@ -61,6 +61,7 @@
 #include <utility>
 #include <vector>
 #include "log.h"
+#include "switches.h"
 
 namespace bootytrap {
 
@@ -3716,10 +3717,7 @@ inline void close_labels(VkCommandBuffer command_buffer, const ReplayFunctions& 
 // DEBUG (BOOTYTRAP_SKIP_DISPATCH=<pipeline name prefix>): dispatches of such pipelines are not recorded (their
 // bindings and markers are): whether a stall needs that dispatch or only the state of the queue around it
 inline bool skip_dispatch(std::uintptr_t pipeline) {
-    static const std::string prefix = [] {
-        const char* v = std::getenv("BOOTYTRAP_SKIP_DISPATCH");
-        return std::string(v ? v : "");
-    }();
+    const std::string& prefix = sw::get(sw::SKIP_DISPATCH);
     if (prefix.empty() || !pipeline) return false;
     static std::mutex mutex;
     static std::unordered_map<std::uintptr_t, bool> known;

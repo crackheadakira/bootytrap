@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "switches.h"
+
 namespace bootytrap::dstorage_trace {
 
 struct Record {
@@ -33,8 +35,7 @@ inline State& state() {
 }
 
 inline bool on() {
-    static const bool enabled = GetEnvironmentVariableW(L"BOOTYTRAP_FSPX_DUMP", nullptr, 0) > 0;
-    return enabled;
+    return sw::is_set(sw::FSPX_DUMP);
 }
 
 inline void note(Record r) {

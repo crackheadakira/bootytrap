@@ -7,6 +7,7 @@
 // into <BOOTYTRAP_CAPTURE_DIR>\cap-<frame>, with its own diag.log, closed again once their dumps are written.
 
 #include "overlay_stats.h"
+#include "switches.h"
 
 #include <cstdarg>
 #include <cstdint>
@@ -34,13 +35,12 @@ struct State {
 inline State& state() {
     static State* s = [] {
         auto* st = new State;
-        if (const char* root = std::getenv("BOOTYTRAP_CAPTURE_DIR"); root && *root) st->capture_root = root;
-        if (const char* dir = std::getenv("BOOTYTRAP_DIAG_DIR"); dir && *dir) {
-            st->dir = dir;
+        st->capture_root = sw::get(sw::CAPTURE_DIR);
+        if (sw::is_set(sw::DIAG_DIR)) {
+            st->dir = sw::get(sw::DIAG_DIR);
             st->file = std::fopen((st->dir + "\\diag.log").c_str(), "w");
             st->on = st->file != nullptr;
-            const char* frames = std::getenv("BOOTYTRAP_DIAG_FRAMES");
-            std::string list = frames && *frames ? frames : "300,600,900";
+            const std::string& list = sw::get(sw::DIAG_FRAMES);
             for (std::size_t at = 0; at < list.size();) {
                 const std::size_t comma = list.find(',', at);
                 st->frames.push_back(std::strtoull(list.substr(at, comma - at).c_str(), nullptr, 10));
@@ -99,10 +99,7 @@ inline bool begin_capture(std::uint64_t first) {
     s.file = std::fopen((s.dir + "\\diag.log").c_str(), "w");
     if (!s.file) return false;
     // BOOTYTRAP_CAPTURE_FRAMES=1: one frame (a capture with step inputs needs the memory, sp326)
-    static const bool one = [] {
-        const char* v = std::getenv("BOOTYTRAP_CAPTURE_FRAMES");
-        return v && *v == '1';
-    }();
+    static const bool one = sw::get(sw::CAPTURE_FRAMES);
     s.frames = one ? std::vector<std::uint64_t>{first} : std::vector<std::uint64_t>{first, first + 1};
     s.capture_end = first + (one ? 5 : 6);  // the dumps of a selected frame are read back three frames later
     s.on = true;

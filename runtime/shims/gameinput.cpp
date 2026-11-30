@@ -53,6 +53,7 @@
 #include "gameinput_abi.h"
 #include "shims.h"
 #include "../src/log.h"
+#include "../src/switches.h"
 
 using namespace gi;
 
@@ -133,12 +134,10 @@ const rt::gameinput::HapticApi& haptics() { return *g_haptic_api.load(); }
 // ---- configuration ----------------------------------------------------------------------------------------------
 
 std::string env(const char* name) {
-    char buf[64];
-    const DWORD n = GetEnvironmentVariableA(name, buf, sizeof buf);
-    if (n == 0 || n >= sizeof buf) return {};
-    std::string s(buf, n);
-    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
+    std::optional<std::string> v = bootytrap::sw::lookup(name);
+    if (!v || v->size() >= 64) return {};
+    for (auto& c : *v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return *v;
 }
 
 rt::gameinput::Config read_config() {
@@ -166,8 +165,8 @@ rt::gameinput::Config read_config() {
             BT_INFO("gameinput", "BOOTYTRAP_DS_LIGHTBAR=%s is not RRGGBB or off, ignored\n", l.c_str());
         }
     }
-    if (env("BOOTYTRAP_RUMBLE") == "0") c.rumble = false;
-    if (env("BOOTYTRAP_GAMEINPUT_THREAD") == "0") c.background_thread = false;
+    if (!bootytrap::sw::read(bootytrap::sw::RUMBLE)) c.rumble = false;
+    if (!bootytrap::sw::read(bootytrap::sw::GAMEINPUT_THREAD)) c.background_thread = false;
     const std::string k = env("BOOTYTRAP_KEYBOARD_PAD");
     // BOOTYTRAP_AUTO_PRESS falls back to the keyboard pad when no controller is connected, with or without focus.
     if (!env("BOOTYTRAP_AUTO_PRESS").empty() && k.empty()) c.keyboard_pad = rt::gameinput::KeyboardPadMode::Always;
@@ -1030,8 +1029,7 @@ std::uint32_t scripted_buttons() {
     struct Press { SDL_GamepadButton button; ULONGLONG at_ms; };
     static const std::vector<Press> presses = [] {
         std::vector<Press> out;
-        const char* v = std::getenv("BOOTYTRAP_AUTO_PRESS");
-        for (std::string spec = v ? v : ""; !spec.empty();) {
+        for (std::string spec = bootytrap::sw::get(bootytrap::sw::AUTO_PRESS); !spec.empty();) {
             const std::size_t comma = spec.find(',');
             const std::string item = spec.substr(0, comma);
             spec = comma == std::string::npos ? "" : spec.substr(comma + 1);
@@ -1806,11 +1804,7 @@ bool g_clipped = false;
 uint64_t g_clip_at = 0;
 
 bool clip_wanted() {
-    static const bool on = [] {
-        const char* v = std::getenv("BOOTYTRAP_CLIP_CURSOR");
-        return v && *v && *v != '0';
-    }();
-    return on;
+    return bootytrap::sw::get(bootytrap::sw::CLIP_CURSOR);
 }
 
 // The title's window class has no cursor (a console title has no use for one), so the pointer vanished over it. The

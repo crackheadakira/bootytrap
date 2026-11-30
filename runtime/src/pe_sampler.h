@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +39,7 @@
 #include "pe_loader.h"
 #include "prof.h"
 #include "run_report.h"
+#include "switches.h"
 
 namespace bootytrap::pe_sampler {
 
@@ -45,10 +47,7 @@ constexpr int kMaxFrames = 96;
 constexpr unsigned kWaitStride = 16;
 
 inline int rate() {
-    static const int hz = [] {
-        const char* v = std::getenv("BOOTYTRAP_PE_SAMPLE_HZ");
-        return v ? std::max(0, std::atoi(v)) : 0;
-    }();
+    static const int hz = int(std::min<std::uint64_t>(sw::get(sw::PE_SAMPLE_HZ), INT_MAX));
     return hz;
 }
 

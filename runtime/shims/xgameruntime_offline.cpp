@@ -38,6 +38,7 @@
 #include <XAsyncProvider.h>
 #include <XTaskQueue.h>
 #include "../src/log.h"
+#include "../src/switches.h"
 
 namespace rt::shims {
 void* xgameruntime_user_new_handle();   // xgameruntime_user.cpp
@@ -102,14 +103,7 @@ constexpr char kEventName[] = "XGameEventImpl";
 constexpr GUID kEventClass = {0xbbfbdcc7, 0xbfe7, 0x409b, {0xa5, 0xca, 0xed, 0xf0, 0x54, 0x96, 0x0b, 0x4d}};
 std::atomic<long> g_events{0};
 
-bool log_every_event() {
-    static const bool on = [] {
-        char value[4] = {};
-        size_t length = 0;
-        return getenv_s(&length, value, "BOOTYTRAP_LOG_GAME_EVENTS") == 0 && length == 2 && value[0] == '1';
-    }();
-    return on;
-}
+bool log_every_event() { return bootytrap::sw::get(bootytrap::sw::LOG_GAME_EVENTS); }
 
 // 3: HRESULT XGameEventWrite(XUserHandle user, const char* serviceConfigId, const char* playSessionId,
 //                            const char* eventName, const char* dimensionsJson, const char* measurementsJson)
@@ -394,14 +388,7 @@ struct XDisplayHdrModeInfo {
     float maxFullFrameToneMapLuminance;
 };
 
-bool hdr_requested() {
-    static const bool on = [] {
-        char value[4] = {};
-        size_t length = 0;
-        return getenv_s(&length, value, "BOOTYTRAP_HDR") == 0 && length == 2 && value[0] == '1';
-    }();
-    return on;
-}
+bool hdr_requested() { return bootytrap::sw::get(bootytrap::sw::HDR); }
 
 // 4: XDisplayHdrModeResult XDisplayTryEnableHdrMode(XDisplayHdrModePreference preference, XDisplayHdrModeInfo* info)
 // The host swapchain is SDR, so HDR stays off unless BOOTYTRAP_HDR=1; then it is "enabled" with the documented

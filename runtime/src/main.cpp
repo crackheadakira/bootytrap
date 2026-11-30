@@ -17,6 +17,7 @@
 // --game-dir is also where a title's GAME: paths read from; anything it writes or deletes goes to the overlay
 // (--overlay, default <game-dir>/overlay) so the package is never modified (shims/file_system.cpp).
 #include <windows.h>
+#include <climits>
 #include <cstdint>
 
 #include <cstdio>
@@ -162,6 +163,10 @@ void install_title_heap_placement(const rt::Module& module) {
 // tables) into fixed arrays; nothing is printed until it is resumed.
 #include <tlhelp32.h>
 #include "log.h"
+#include "switches.h"
+
+namespace sw = bootytrap::sw;
+
 // Unwinds thread `id` while it is suspended into `frames` (at most 32); the frame count.
 static int unwind_thread(DWORD id, std::uint64_t* frames) {
     int depth = 0;
@@ -337,10 +342,8 @@ static DWORD WINAPI write_freeze_state(void* reason) {
 }
 
 static DWORD WINAPI freeze_watch(void*) {
-    const char* ms = std::getenv("BOOTYTRAP_FREEZE_MS");
-    const std::int64_t limit = std::int64_t(ms ? std::atoi(ms) : 30000) * 1000000;
-    const char* keep = std::getenv("BOOTYTRAP_FREEZE_EXIT");
-    const bool exit_on_freeze = !(keep && keep[0] == '0');
+    const std::int64_t limit = std::int64_t(std::min<std::uint64_t>(sw::get(sw::FREEZE_MS), INT_MAX)) * 1000000;
+    const bool exit_on_freeze = sw::get(sw::FREEZE_EXIT);
     std::int64_t partial = bootytrap::stats::now_ns(), frozen_after = 0;
     for (;;) {
         Sleep(100);
@@ -475,7 +478,7 @@ std::uint64_t release_hook(void* object) {
 }
 
 void install(std::uint8_t* base) {
-    if (!base || !std::getenv("BOOTYTRAP_WATCH_IMAGES")) return;
+    if (!base || !sw::get(sw::WATCH_IMAGES)) return;
     auto* vtable = reinterpret_cast<std::uint64_t*>(base + kVtableRva);
     if (vtable[0] != reinterpret_cast<std::uintptr_t>(base) + 0x455a6b0 ||
         vtable[2] != reinterpret_cast<std::uintptr_t>(base) + 0x183930) {
@@ -600,12 +603,13 @@ DWORD WINAPI keeper(void*) {
 }
 
 void install() {
-    const char* spec = std::getenv("BOOTYTRAP_WRITE_WATCH");
-    if (!spec) return;
+    if (!sw::is_set(sw::WRITE_WATCH)) return;
+    const char* spec = sw::get(sw::WRITE_WATCH).c_str();
     char* colon = nullptr;
     g_begin = std::strtoull(spec, &colon, 16) & ~std::uintptr_t(4095);
     g_end = g_begin + ((colon && *colon == ':') ? std::strtoull(colon + 1, nullptr, 16) : 0x10000);
-    if (const char* nan = std::getenv("BOOTYTRAP_WRITE_WATCH_NAN")) {
+    if (sw::is_set(sw::WRITE_WATCH_NAN)) {
+        const char* nan = sw::get(sw::WRITE_WATCH_NAN).c_str();
         char* c = nullptr;
         g_nan_begin = std::strtoull(nan, &c, 16);
         g_nan_end = g_nan_begin + ((c && *c == ':') ? std::strtoull(c + 1, nullptr, 16) : 0x10);
@@ -662,7 +666,7 @@ std::uint64_t gen_hook(void* source, void* desc, void* a3, void* a4) {
 }
 
 void install(std::uint8_t* base) {
-    if (!base || !std::getenv("BOOTYTRAP_WATCH_GEN")) return;
+    if (!base || !sw::get(sw::WATCH_GEN)) return;
     auto* slot = reinterpret_cast<std::uint64_t*>(base + kSlotRva);
     if (*slot != reinterpret_cast<std::uintptr_t>(base) + 0x550e2d0) {
         BT_DEBUG("gen watch", "unexpected entry at RVA 0x%x, not installed\n", kSlotRva);
@@ -724,7 +728,7 @@ std::uint64_t loader_hook(void* texture) {
 }
 
 void install(std::uint8_t* base) {
-    if (!base || !std::getenv("BOOTYTRAP_WATCH_LOADER")) return;
+    if (!base || !sw::get(sw::WATCH_LOADER)) return;
     std::uint8_t* call = base + 0x18641f;
     std::int32_t rel = 0;
     std::memcpy(&rel, call + 1, 4);
@@ -753,7 +757,7 @@ void install(std::uint8_t* base) {
 }  // namespace loader_watch
 
 static void disable_hang_watchdog(std::uint8_t* base) {
-    if (!base || std::getenv("BOOTYTRAP_HANG_WATCHDOG")) return;
+    if (!base || sw::get(sw::HANG_WATCHDOG)) return;
     patch_code(base, 0x2215bd6, {0x74, 0x06}, {0xEB}, "thread time limit");
     patch_code(base, 0x2215c70, {0x74, 0x04}, {0x66, 0x90}, "main-loop heartbeat");
 }
@@ -796,20 +800,20 @@ void set_va_written(VaWritten written);
 
 int wmain(int argc, wchar_t** argv) {
     std::set_terminate(&log_terminate);
+    sw::report_environment();
     rt::d3d12_xs::set_mapped_query(&rt::xmem::range_mapped);
     rt::d3d12::set_written_query(&rt::xmem::title_written);
     rt::dstorage::set_pages_io(&rt::xmem::pages_io);
     rt::dstorage::set_va_written(&rt::xmem::note_va_written);
     rt::d3d12_xs::set_gpu_pages({&rt::xmem::take_gpu_events, &rt::xmem::section_view, &rt::xmem::backing,
                                     &rt::xmem::take_gpu_written, &rt::xmem::slab_backed});
-    if (const char* stacks = std::getenv("BOOTYTRAP_STACKS"))
-        CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(stacks), 0, nullptr));
+    if (sw::is_set(sw::STACKS))
+        CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(sw::get(sw::STACKS).c_str()), 0, nullptr));
     bootytrap::run_report::build_id() = BOOTYTRAP_BUILD_ID;
     CloseHandle(CreateThread(nullptr, 0, freeze_watch, nullptr, 0, nullptr));
     bootytrap::pe_sampler::start();
-    if (const char* hitch = std::getenv("BOOTYTRAP_HITCH_MS"); hitch && std::atoi(hitch) > 0)
-        CloseHandle(CreateThread(nullptr, 0, hitch_watch, reinterpret_cast<void*>(std::uintptr_t(std::atoi(hitch))), 0,
-                                 nullptr));
+    if (const std::uint64_t hitch = std::min<std::uint64_t>(sw::get(sw::HITCH_MS), INT_MAX); hitch > 0)
+        CloseHandle(CreateThread(nullptr, 0, hitch_watch, reinterpret_cast<void*>(std::uintptr_t(hitch)), 0, nullptr));
     std::filesystem::path image, game_dir, overlay_dir, mods_dir;
     uint32_t archetype_lookup_rva = 0;  // --archetype-lookup RVA[,ARG]: the game's archetype lookup by hash
     int archetype_lookup_arg = 0;
@@ -1022,7 +1026,7 @@ int wmain(int argc, wchar_t** argv) {
 #ifdef BOOTYTRAP_VULKAN_DEVICE
         // The title commits GPU-visible memory before it creates its device: the Vulkan device it will get is made
         // now, so title memory can live in GPU memory slabs from the first allocation (docs/sparse_gpu_va.md)
-        if (const char* backend = std::getenv("BOOTYTRAP_D3D12"); backend && std::strcmp(backend, "vulkan") == 0) {
+        if (sw::get(sw::D3D12) == "vulkan") {
             if (FAILED(rt::d3d12::create_vulkan_core(rt::d3d12::QueueTestSettings::apply)))
                 std::fprintf(stderr, "warning: the Vulkan device could not be made at startup\n");
             else if (const rt::xmem::TitleSlabs slabs = rt::d3d12::title_slab_api(); slabs.allocate)
