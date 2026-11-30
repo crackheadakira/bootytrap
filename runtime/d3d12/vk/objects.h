@@ -39,7 +39,14 @@ public:
                     g_placed_heaps.push_back({title, device.arena.mapped + arena_offset_, std::size_t(bytes),
                                               std::shared_ptr<std::uint8_t[]>(new std::uint8_t[std::size_t(bytes)]())});
                     const bool direct = place_direct(device, arena_offset_, title, std::size_t(bytes));
-                    if (direct) g_placed_heaps.back().direct = true;
+                    if (direct) {
+                        g_placed_heaps.back().direct = true;
+                        if (sw::get(sw::HEAP_SHADOW_TRACK)) {
+                            namespace wt = bootytrap::write_tracker;
+                            g_placed_heaps.back().written = std::make_shared<wt::Cursor>(
+                                wt::cursor(wt::track(reinterpret_cast<std::uintptr_t>(title), std::size_t(bytes))));
+                        }
+                    }
                     MEMORY_BASIC_INFORMATION mbi{};
                     VirtualQuery(title, &mbi, sizeof(mbi));
                     BT_INFO("d3d12", "placed descriptor heap %p + %llu bytes: %s, host protect 0x%lx type 0x%lx\n",

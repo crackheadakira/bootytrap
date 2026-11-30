@@ -382,6 +382,19 @@ rt::memory::Source read_placed_title(std::uint64_t va, std::uint8_t* out, std::s
     for (const PlacedHeap& h : g_placed_heaps) {
         const std::uint64_t start = std::uint64_t(h.arena - state->arena.mapped);
         if (va < start || va + bytes > start + h.bytes) continue;
+        if (h.direct && h.written) {
+            // Whole tracker pages: a page counts as copied once synced, so a partial copy would leave the rest stale
+            namespace wt = bootytrap::write_tracker;
+            const auto base = reinterpret_cast<std::uintptr_t>(h.cpu);
+            const std::uintptr_t from = (base + (va - start)) & ~(wt::kPage - 1);
+            const std::uintptr_t to = std::min<std::uintptr_t>((base + (va - start) + bytes + wt::kPage - 1) & ~(wt::kPage - 1),
+                                                               base + h.bytes);
+            static auto& refreshed = bootytrap::stats::named("placed_shadow.refreshed_bytes");
+            wt::sync(*h.written, std::max(from, base), to, [&](std::uintptr_t b, std::uintptr_t e) {
+                std::memcpy(h.shadow.get() + (b - base), reinterpret_cast<const void*>(b), e - b);
+                refreshed.fetch_add(std::int64_t(e - b), std::memory_order_relaxed);
+            });
+        }
         std::memcpy(out, (h.direct ? h.shadow.get() : h.cpu) + (va - start), bytes);
         return h.direct ? Source::placed_heap_shadow : Source::placed_heap_title;
     }
