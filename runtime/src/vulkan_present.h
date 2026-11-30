@@ -26,6 +26,7 @@
 // request is ignored and the frame waits for the vblank.
 
 #include "vulkan_backend.h"
+#include "vulkan_memory.h"
 #include "vulkan_present_compose.h"
 #include "debug_overlay.h"
 
@@ -977,12 +978,7 @@ private:
         VkPhysicalDeviceMemoryProperties memory{};
         vkGetPhysicalDeviceMemoryProperties_(physical_, &memory);
         constexpr VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        std::uint32_t type = UINT32_MAX;
-        for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i)
-            if ((requirements.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & wanted) == wanted) {
-                type = i;
-                break;
-            }
+        const std::uint32_t type = first_memory_type(memory, requirements.memoryTypeBits, wanted);
         VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocate.allocationSize = requirements.size;
         allocate.memoryTypeIndex = type;

@@ -44,6 +44,7 @@
 #define VK_NO_PROTOTYPES
 #endif
 #include "descriptor_table.h"
+#include "vulkan_memory.h"
 
 #include <vulkan/vulkan.h>
 
@@ -639,9 +640,7 @@ private:
     }
 
     std::uint32_t memory_type(std::uint32_t allowed, VkMemoryPropertyFlags wanted) const {
-        for (std::uint32_t i = 0; i < memory_.memoryTypeCount; ++i)
-            if ((allowed & (1u << i)) && (memory_.memoryTypes[i].propertyFlags & wanted) == wanted) return i;
-        return 0xffffffffu;
+        return first_memory_type(memory_, allowed, wanted);
     }
 
     bool create_layout() {

@@ -163,6 +163,27 @@ inline void write_at(Level level, const char* tag, const char* format, ...) {
 
 }  // namespace bootytrap::log
 
+namespace bootytrap::log {
+
+// `line` at info level the first time `key` comes for `tag`. With `counted`, every call is also one more of its kind in
+// the run's error counts (a refusal or approximation the summary should show), and the line goes to errors.log.
+inline void once(const char* tag, const std::string& key, const std::string& line, bool counted = false) {
+    if (counted) {
+        if (errors::note(tag, key, ("[rt] " + std::string(tag) + ": " + line).c_str()))
+            if (compiled(Level::info) && enabled(Level::info)) write_at(Level::info, tag, "%s\n", line.c_str());
+        return;
+    }
+    static auto* mutex = new std::mutex;
+    static auto* seen = new std::unordered_map<std::string, bool>;
+    {
+        std::lock_guard lock(*mutex);
+        if (!seen->try_emplace(std::string(tag) + '\x1f' + key, true).second) return;
+    }
+    if (compiled(Level::info) && enabled(Level::info)) write_at(Level::info, tag, "%s\n", line.c_str());
+}
+
+}  // namespace bootytrap::log
+
 #define BT_DEBUG_ON (::bootytrap::log::kDebug)
 
 #define BT_LOG_AT(level, tag, ...)                                                                    \

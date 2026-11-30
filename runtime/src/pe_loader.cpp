@@ -914,11 +914,8 @@ void install_on_existing_threads(Module& m) {
             if (!installed) {
                 restore_thread_slot(vector, m.tls_index, block, saved);
                 VirtualFree(block, 0, MEM_RELEASE);
-                static std::atomic<bool> logged{false};
-                if (!logged.exchange(true))
-                    BT_INFO("loader", "%s: a running thread did not take its TLS block (it ended, or "
-                                         "its TLS array kept changing); mapped thread-local data is not valid on it\n",
-                                 m.name.c_str());
+                BT_INFO_FIRST(1, "loader", "%s: a running thread did not take its TLS block (it ended, or its TLS "
+                              "array kept changing); mapped thread-local data is not valid on it\n", m.name.c_str());
                 continue;
             }
             state.blocks.push_back({c.id, m.tls_slot, &m, m.tls_generation, m.tls_index, vector, saved, block});

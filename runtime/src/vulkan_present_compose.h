@@ -7,6 +7,7 @@
 // Not thread safe: the presenter calls it with its own state locked, one present at a time.
 
 #include "vulkan_backend.h"
+#include "vulkan_memory.h"
 #include "present_compose_spv.h"
 
 #include <array>
@@ -135,13 +136,8 @@ public:
         if (vk.vkCreateImage(device, &info, nullptr, &image_) != VK_SUCCESS) return false;
         VkMemoryRequirements requirements{};
         vk.vkGetImageMemoryRequirements(device, image_, &requirements);
-        std::uint32_t type = UINT32_MAX;
-        for (std::uint32_t i = 0; i < memory_.memoryTypeCount; ++i)
-            if ((requirements.memoryTypeBits & (1u << i)) &&
-                (memory_.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-                type = i;
-                break;
-            }
+        const std::uint32_t type =
+            first_memory_type(memory_, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocate.allocationSize = requirements.size;
         allocate.memoryTypeIndex = type;

@@ -70,6 +70,7 @@
 #include <string>
 #include <unordered_map>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include "../src/log.h"
@@ -182,6 +183,14 @@ bool first_call(std::atomic<bool>& seen) {
     if (seen.load(std::memory_order_relaxed)) return false;
     bool expected = false;
     return seen.compare_exchange_strong(expected, true, std::memory_order_relaxed);
+}
+
+// vtable[i] = make(std::integral_constant<unsigned, i>{}) for every slot below N.
+template <std::size_t N, class Make>
+void fill_slots(void** vtable, Make make) {
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        ((vtable[I] = make(std::integral_constant<unsigned, static_cast<unsigned>(I)>{})), ...);
+    }(std::make_index_sequence<N>{});
 }
 
 bool trace_enabled() {
@@ -348,34 +357,47 @@ unsigned long proxy_release(DeviceProxy* self) {
     return refs;
 }
 
-bool is_device_iid(const IID& iid) {
-    if (IsEqualIID(iid, __uuidof(ID3D12Device))) return true;
+// Device interfaces after ID3D12Device, newest first, with their cumulative slot counts (from d3d12.h).
 #ifdef __ID3D12Device14_INTERFACE_DEFINED__
-    if (IsEqualIID(iid, __uuidof(ID3D12Device14))) return true;
+#define XS_DEVICE14(X) X(ID3D12Device14, 83)
+#else
+#define XS_DEVICE14(X)
 #endif
 #ifdef __ID3D12Device13_INTERFACE_DEFINED__
-    if (IsEqualIID(iid, __uuidof(ID3D12Device13))) return true;
+#define XS_DEVICE13(X) X(ID3D12Device13, 82)
+#else
+#define XS_DEVICE13(X)
 #endif
 #ifdef __ID3D12Device12_INTERFACE_DEFINED__
-    if (IsEqualIID(iid, __uuidof(ID3D12Device12))) return true;
+#define XS_DEVICE12(X) X(ID3D12Device12, 81)
+#else
+#define XS_DEVICE12(X)
 #endif
 #ifdef __ID3D12Device11_INTERFACE_DEFINED__
-    if (IsEqualIID(iid, __uuidof(ID3D12Device11))) return true;
+#define XS_DEVICE11(X) X(ID3D12Device11, 80)
+#else
+#define XS_DEVICE11(X)
 #endif
 #ifdef __ID3D12Device10_INTERFACE_DEFINED__
-    if (IsEqualIID(iid, __uuidof(ID3D12Device10))) return true;
+#define XS_DEVICE10(X) X(ID3D12Device10, 79)
+#else
+#define XS_DEVICE10(X)
 #endif
 #ifdef __ID3D12Device9_INTERFACE_DEFINED__
-    if (IsEqualIID(iid, __uuidof(ID3D12Device9))) return true;
+#define XS_DEVICE9(X) X(ID3D12Device9, 76)
+#else
+#define XS_DEVICE9(X)
 #endif
-    if (IsEqualIID(iid, __uuidof(ID3D12Device8))) return true;
-    if (IsEqualIID(iid, __uuidof(ID3D12Device7))) return true;
-    if (IsEqualIID(iid, __uuidof(ID3D12Device6))) return true;
-    if (IsEqualIID(iid, __uuidof(ID3D12Device5))) return true;
-    if (IsEqualIID(iid, __uuidof(ID3D12Device4))) return true;
-    if (IsEqualIID(iid, __uuidof(ID3D12Device3))) return true;
-    if (IsEqualIID(iid, __uuidof(ID3D12Device2))) return true;
-    if (IsEqualIID(iid, __uuidof(ID3D12Device1))) return true;
+#define XS_DEVICE_VERSIONS(X)                                                                                \
+    XS_DEVICE14(X) XS_DEVICE13(X) XS_DEVICE12(X) XS_DEVICE11(X) XS_DEVICE10(X) XS_DEVICE9(X)                 \
+    X(ID3D12Device8, 73) X(ID3D12Device7, 68) X(ID3D12Device6, 66) X(ID3D12Device5, 65) X(ID3D12Device4, 57) \
+    X(ID3D12Device3, 51) X(ID3D12Device2, 48) X(ID3D12Device1, 47)
+
+bool is_device_iid(const IID& iid) {
+    if (IsEqualIID(iid, __uuidof(ID3D12Device))) return true;
+#define XS_IS_DEVICE(iface, slots) if (IsEqualIID(iid, __uuidof(iface))) return true;
+    XS_DEVICE_VERSIONS(XS_IS_DEVICE)
+#undef XS_IS_DEVICE
     return false;
 }
 
@@ -488,16 +510,12 @@ HRESULT WINAPI dxgi_get_adapter(void* self, IDXGIAdapter** out) {
 // answers is not measured, so they are refused and say so once.
 HRESULT WINAPI dxgi_create_surface(void*, const DXGI_SURFACE_DESC*, UINT, DXGI_USAGE, const DXGI_SHARED_RESOURCE*,
                                    IDXGISurface** out) {
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true, std::memory_order_relaxed))
-        BT_INFO("d3d12_xs", "IDXGIDevice::CreateSurface is not implemented; returning E_NOTIMPL\n");
+    BT_INFO_FIRST(1, "d3d12_xs", "IDXGIDevice::CreateSurface is not implemented; returning E_NOTIMPL\n");
     if (out) *out = nullptr;
     return E_NOTIMPL;
 }
 HRESULT WINAPI dxgi_query_resource_residency(void*, IUnknown* const*, DXGI_RESIDENCY*, UINT) {
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true, std::memory_order_relaxed))
-        BT_INFO("d3d12_xs", "IDXGIDevice::QueryResourceResidency is not implemented; returning E_NOTIMPL\n");
+    BT_INFO_FIRST(1, "d3d12_xs", "IDXGIDevice::QueryResourceResidency is not implemented; returning E_NOTIMPL\n");
     return E_NOTIMPL;
 }
 // The priority and the frame latency are kept and read back; nothing acts on them (the Xbox presenter's latency is
@@ -643,15 +661,10 @@ std::uint64_t WINAPI heap_slot(HeapProxy* self, std::uint64_t a1, std::uint64_t 
     }
 }
 
-template <std::size_t... I>
-void fill_heap_vtable(void** vtable, std::index_sequence<I...>) {
-    ((vtable[I] = reinterpret_cast<void*>(&heap_slot<static_cast<unsigned>(I)>) ), ...);
-}
-
 void** get_heap_vtable() {
     static void** vtable = [] {
         static void* storage[kHeapSlots];
-        fill_heap_vtable(storage, std::make_index_sequence<kHeapSlots>{});
+        fill_slots<kHeapSlots>(storage, [](auto i) { return reinterpret_cast<void*>(&heap_slot<decltype(i)::value>); });
         return storage;
     }();
     return vtable;
@@ -766,6 +779,24 @@ struct ChildStats {
     // Where the table and its reservation are: written once, before the table is handed out.
     static inline std::atomic<std::uintptr_t> table_begin{0}, table_end{0}, region_end{0};
 };
+
+template <ChildKind K>
+std::uint64_t child_slot_hits(unsigned slot) {
+    using S = ChildStats<K>;
+    start_hit_counts();
+    return slot < S::kSlots ? S::hits[slot].load(std::memory_order_relaxed) : 0;
+}
+
+template <ChildKind K>
+bool child_slot_first_call_seen(unsigned slot) {
+    using S = ChildStats<K>;
+    return slot < S::kSlots && S::first[slot].load(std::memory_order_relaxed);
+}
+
+template <ChildKind K>
+std::uint64_t child_table_overruns() {
+    return ChildStats<K>::overruns.load(std::memory_order_relaxed);
+}
 
 template <ChildKind K>
 constexpr const char* child_kind_name() {
@@ -1125,12 +1156,9 @@ HRESULT xs_get_frame_statistics(std::uint64_t token, std::uint32_t types, UINT* 
 HRESULT xs_set_frame_interval(std::uint64_t output, std::uint32_t period_us, std::uint32_t latency,
                               std::uint32_t flags) {
     const HRESULT hr = HRESULT(device_pacer().set_frame_interval(period_us, latency, flags));
-    static std::atomic<bool> shown{false};
-    if (!shown.exchange(true)) {
-        BT_INFO("d3d12_xs", "SetFrameIntervalX (slot 78) output 0x%llx period %u us latency %u flags "
-                     "0x%x -> 0x%08lx\n", static_cast<unsigned long long>(output), period_us, latency, flags,
-                     static_cast<unsigned long>(hr));
-    }
+    BT_INFO_FIRST(1, "d3d12_xs", "SetFrameIntervalX (slot 78) output 0x%llx period %u us latency %u flags "
+                 "0x%x -> 0x%08lx\n", static_cast<unsigned long long>(output), period_us, latency, flags,
+                 static_cast<unsigned long>(hr));
     return hr;
 }
 
@@ -1788,8 +1816,7 @@ void diag_pool_submitted(ID3D12CommandQueue* queue, const std::vector<unsigned>&
     }
     const std::uint64_t value = ++g_diag_pool_value;
     if (FAILED(queue->Signal(g_diag_pool_fence, value))) {
-        static std::atomic<bool> told{false};
-        if (!told.exchange(true)) BT_WARN("capture", "pool fence Signal failed: snapshots wait for the dump queue\n");
+        BT_WARN_FIRST(1, "capture", "pool fence Signal failed: snapshots wait for the dump queue\n");
         return;
     }
     std::lock_guard lock(g_diag_mutex);
@@ -1830,10 +1857,9 @@ void diag_queue_dump(ID3D12Resource* r, const char* kind) {
     const std::uint64_t bytes = d.Width * std::max<std::uint64_t>(1, d.Height) *
                                 std::max<std::uint64_t>(1, d.DepthOrArraySize) * 8;  // up to 8 bytes a texel
     if (queued_bytes + bytes > budget) {
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true))
-            BT_INFO("capture", "readbacks over BOOTYTRAP_CAPTURE_MB (%llu MiB): the remaining targets are not dumped\n",
-                    (unsigned long long)(budget >> 20));
+        BT_INFO_FIRST(1, "capture",
+                      "readbacks over BOOTYTRAP_CAPTURE_MB (%llu MiB): the remaining targets are not dumped\n",
+                      (unsigned long long)(budget >> 20));
         return;
     }
     queued_bytes += bytes;
@@ -3400,11 +3426,10 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->open = false;
         if (bootytrap::label_trace_lists() && !self->label_writes.empty()) {
             self->closed_ms = bootytrap::label_trace_ms();
-            static std::atomic<int> told{0};
-            if (told.fetch_add(1, std::memory_order_relaxed) < 200000)
-                BT_INFO("label trace", "L%u closed with %zu label write(s), first 0x%llx = 0x%llx, on thread %lu at %lld ms\n",
-                        self->id, self->label_writes.size(), (unsigned long long)self->label_writes[0].first,
-                        (unsigned long long)self->label_writes[0].second, GetCurrentThreadId(), self->closed_ms);
+            BT_INFO_FIRST(200000, "label trace",
+                    "L%u closed with %zu label write(s), first 0x%llx = 0x%llx, on thread %lu at %lld ms\n", self->id,
+                    self->label_writes.size(), (unsigned long long)self->label_writes[0].first,
+                    (unsigned long long)self->label_writes[0].second, GetCurrentThreadId(), self->closed_ms);
         }
         if (self->diag) diag_snapshot_targets(self, l);
         return hr_to_u64(l->Close());
@@ -3538,23 +3563,17 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
                 const bool whole = threads[0] % group[0] == 0 && threads[1] % group[1] == 0 && threads[2] % group[2] == 0;
                 if (!whole && partial && d3d12::dispatch_threads(l, {x, y, z}, threads)) break;
                 if (!whole && !partial) {
-                    static std::atomic<bool> told{false};
-                    if (!told.exchange(true))
-                        BT_WARN("console list", "DispatchX of %u x %u x %u threads for a pipeline translated without "
-                                "--thread-limit: its last groups run whole\n", threads[0], threads[1], threads[2]);
+                    BT_WARN_FIRST(1, "console list", "DispatchX of %u x %u x %u threads for a pipeline translated "
+                            "without --thread-limit: its last groups run whole\n", threads[0], threads[1], threads[2]);
                 }
             } else {
-                static std::atomic<bool> told{false};
-                if (!told.exchange(true))
-                    BT_WARN("console list", "DispatchX with thread dimensions (0x%llx) for a pipeline without a known "
-                            "group size: dispatched as groups\n", (unsigned long long)a4);
+                BT_WARN_FIRST(1, "console list", "DispatchX with thread dimensions (0x%llx) for a pipeline without a "
+                        "known group size: dispatched as groups\n", (unsigned long long)a4);
             }
         }
         if (a4 & 0x2) {
-            static std::atomic<bool> told{false};
-            if (!told.exchange(true))
-                BT_WARN("console list", "DispatchX with PARTIAL_TG_EN (0x%llx): the last group runs whole\n",
-                        (unsigned long long)a4);
+            BT_WARN_FIRST(1, "console list", "DispatchX with PARTIAL_TG_EN (0x%llx): the last group runs whole\n",
+                    (unsigned long long)a4);
         }
         l->Dispatch(x, y, z);
         if (self->diag) diag_snapshot_draw(self, l, "dispatch");
@@ -4007,15 +4026,10 @@ void WINAPI probe_clear_depth_stencil(Probe* self, std::uint64_t view, std::uint
                                       UINT8(stencil), UINT(count), reinterpret_cast<const D3D12_RECT*>(rects));
 }
 
-template <std::size_t... I>
-void fill(void** vtable, std::index_sequence<I...>) {
-    ((vtable[I] = reinterpret_cast<void*>(&probe_slot<static_cast<unsigned>(I)>)), ...);
-}
-
 void** get_vtable() {
     static void** vtable = [] {
         static void* storage[kSlots];
-        fill(storage, std::make_index_sequence<kSlots>{});
+        fill_slots<kSlots>(storage, [](auto i) { return reinterpret_cast<void*>(&probe_slot<decltype(i)::value>); });
         storage[51] = reinterpret_cast<void*>(&probe_clear_depth_stencil);
         storage[70] = reinterpret_cast<void*>(&probe_depth_bounds<70>);
         storage[109] = reinterpret_cast<void*>(&probe_depth_bounds<109>);
@@ -4162,13 +4176,11 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
     bootytrap::stats::present_x_last_hr.store(static_cast<std::uint32_t>(hr), std::memory_order_relaxed);
     // A refused frame still shows something (and the debug overlay with it): a blank present.
     if (FAILED(hr)) presentation->PresentX(0, nullptr, reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
-        BT_INFO("d3d12_xs", "PresentX(%llu) token %llu resources %u first %p -> 0x%08lx\n",
-                     static_cast<unsigned long long>(count), plane ? static_cast<unsigned long long>(plane->Token) : 0ull,
-                     plane ? plane->ResourceCount : 0u,
-                     plane && plane->ppResources ? static_cast<void*>(plane->ppResources[0]) : nullptr,
-                     static_cast<unsigned long>(hr));
+    BT_INFO_FIRST(4, "d3d12_xs", "PresentX(%llu) token %llu resources %u first %p -> 0x%08lx\n",
+                 static_cast<unsigned long long>(count), plane ? static_cast<unsigned long long>(plane->Token) : 0ull,
+                 plane ? plane->ResourceCount : 0u,
+                 plane && plane->ppResources ? static_cast<void*>(plane->ppResources[0]) : nullptr,
+                 static_cast<unsigned long>(hr));
     return hr;
 }
 
@@ -4317,14 +4329,13 @@ void bvh_watch_dispatch(std::uint32_t list, void* pipeline) {
         st.first_va = va;
         return;
     }
-    static std::atomic<int> told{0};
-    if (told.fetch_add(1, std::memory_order_relaxed) < 64)
-        BT_WARN("bvh watch", "L%u rehydrates the structure at section %p + 0x%llx again (pass %u, VA 0x%llx, first at "
-                "VA 0x%llx in L%u): title header flags 0x%08x (%s), DirectStorage wrote its pages %llu times since\n",
-                list, at.first, (unsigned long long)at.second, st.passes, (unsigned long long)va,
-                (unsigned long long)st.first_va, st.first_list, w[0],
-                have ? ((w[0] & 0x1000000) ? "dehydrated" : "rehydrated") : "unreadable",
-                (unsigned long long)(ds - st.ds_at_first));
+    BT_WARN_FIRST(64, "bvh watch", "L%u rehydrates the structure at section %p + 0x%llx again (pass %u, VA 0x%llx, "
+            "first at VA 0x%llx in L%u): title header flags 0x%08x (%s), DirectStorage wrote its pages %llu times "
+            "since\n",
+            list, at.first, (unsigned long long)at.second, st.passes, (unsigned long long)va,
+            (unsigned long long)st.first_va, st.first_list, w[0],
+            have ? ((w[0] & 0x1000000) ? "dehydrated" : "rehydrated") : "unreadable",
+            (unsigned long long)(ds - st.ds_at_first));
 }
 
 // DirectStorage's writes into pages bvh/ passes write: the window copies them again over the GPU's results
@@ -4664,11 +4675,9 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         // at context+0x12798), for the console runtime to take command memory from. Command lists here never record
         // into title memory (the probe's inline-packet fields stay zero), so the callback is accepted and never called.
         if constexpr (K == ChildKind::allocator && Slot == 9) {
-            static std::atomic<bool> logged{false};
-            if (!logged.exchange(true, std::memory_order_relaxed))
-                BT_DEBUG("d3d12_xs", "allocator slot 9: allocation callback 0x%llx (context 0x%llx) "
-                             "accepted; command memory stays the layer's\n",
-                             static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2));
+            BT_DEBUG_FIRST(1, "d3d12_xs", "allocator slot 9: allocation callback 0x%llx (context 0x%llx) "
+                         "accepted; command memory stays the layer's\n",
+                         static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2));
             d3d12_trace::record(child_trace_name<K>(Slot), "ok");
             return hr_to_u64(S_OK);
         }
@@ -4758,14 +4767,13 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                             TerminateProcess(GetCurrentProcess(), 0x53544F50);  // "STOP"
                         }
                         if (bootytrap::label_trace_lists() && !probe->label_writes.empty()) {
-                            static std::atomic<int> told{0};
-                            if (told.fetch_add(1, std::memory_order_relaxed) < 200000)
-                                BT_INFO("label trace", "L%u executed on queue %p (real %p) (closed at %lld ms, now %lld ms) with %zu label "
-                                        "write(s), first 0x%llx = 0x%llx, on thread %lu\n", probe->id,
-                                        static_cast<void*>(self), static_cast<void*>(self->real), probe->closed_ms,
-                                        bootytrap::label_trace_ms(), probe->label_writes.size(),
-                                        (unsigned long long)probe->label_writes[0].first,
-                                        (unsigned long long)probe->label_writes[0].second, GetCurrentThreadId());
+                            BT_INFO_FIRST(200000, "label trace", "L%u executed on queue %p (real %p) (closed at %lld "
+                                    "ms, now %lld ms) with %zu label write(s), first 0x%llx = 0x%llx, on thread %lu\n",
+                                    probe->id,
+                                    static_cast<void*>(self), static_cast<void*>(self->real), probe->closed_ms,
+                                    bootytrap::label_trace_ms(), probe->label_writes.size(),
+                                    (unsigned long long)probe->label_writes[0].first,
+                                    (unsigned long long)probe->label_writes[0].second, GetCurrentThreadId());
                         }
                         if (probe->open) {
                             static auto& open_exec = bootytrap::stats::named("lists.executed_while_open");
@@ -4836,9 +4844,10 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
     }
 }
 
-template <ChildKind K, std::size_t... I>
-void fill_child_vtable(void** vtable, std::index_sequence<I...>) {
-    ((vtable[I] = reinterpret_cast<void*>(&child_slot<K, static_cast<unsigned>(I)>)), ...);
+template <ChildKind K>
+void fill_child_vtable(void** vtable) {
+    fill_slots<ChildStats<K>::kSlots>(
+        vtable, [](auto i) { return reinterpret_cast<void*>(&child_slot<K, decltype(i)::value>); });
 }
 
 // True when the fault logger is installed (once per process; a failure is logged once).
@@ -4863,7 +4872,7 @@ void** get_child_vtable() {
         if (void* base = page >= bytes ? VirtualAlloc(nullptr, kTableRegion, MEM_RESERVE, PAGE_NOACCESS) : nullptr) {
             if (VirtualAlloc(base, page, MEM_COMMIT, PAGE_READWRITE)) {
                 auto* table = reinterpret_cast<void**>(static_cast<char*>(base) + page - bytes);
-                fill_child_vtable<K>(table, std::make_index_sequence<S::kSlots>{});
+                fill_child_vtable<K>(table);
                 DWORD old = 0;
                 if (!VirtualProtect(base, page, PAGE_READONLY, &old))  // the table works, but stays writable
                     BT_WARN("d3d12_xs", "%s proxy table stays writable (VirtualProtect error %lu)\n",
@@ -4881,7 +4890,7 @@ void** get_child_vtable() {
         // No reservation: the table still works, but a slot past it is not caught.
         BT_INFO("d3d12_xs", "%s proxy table without a guard region\n", child_kind_name<K>());
         static void* storage[S::kSlots];
-        fill_child_vtable<K>(storage, std::make_index_sequence<S::kSlots>{});
+        fill_child_vtable<K>(storage);
         return storage;
     }();
     return vtable;
@@ -5201,10 +5210,8 @@ HRESULT proxy_create_command_list_x(DeviceProxy* self, std::uint64_t desc_word, 
         type != D3D12_COMMAND_LIST_TYPE_COMPUTE && type != D3D12_COMMAND_LIST_TYPE_COPY)
         type = D3D12_COMMAND_LIST_TYPE_DIRECT;  // as the public HLE does
 
-    static std::atomic<bool> logged{false};
-    if (first_call(logged))
-        BT_INFO("d3d12_xs", "slot 73 CreateCommandListX desc words 0x%08x 0x%08x -> node mask 0, type %d\n",
-                     words[0], words[1], static_cast<int>(type));
+    BT_INFO_FIRST(1, "d3d12_xs", "slot 73 CreateCommandListX desc words 0x%08x 0x%08x -> node mask 0, type %d\n",
+                 words[0], words[1], static_cast<int>(type));
 
     // Bootytrap wraps its Vulkan allocators; a PC allocator comes back unwrapped and is passed as it is. Pipeline states
     // are not wrapped by this proxy, so initial_state is already the real object (a proxy there is passed through too).
@@ -5254,10 +5261,8 @@ HRESULT proxy_create_command_allocator(DeviceProxy* self, std::uint64_t type, co
     if (!created) return E_FAIL;
     auto* allocator = static_cast<IUnknown*>(created);
     if (!resolves_allocator_proxies(allocator)) {
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true, std::memory_order_relaxed))
-            BT_INFO("d3d12_xs", "allocators of this device are not wrapped: its command lists "
-                                 "cannot resolve an allocator proxy\n");
+        BT_INFO_FIRST(1, "d3d12_xs", "allocators of this device are not wrapped: its command lists "
+                             "cannot resolve an allocator proxy\n");
         const HRESULT asked = allocator->QueryInterface(*riid, out);
         allocator->Release();
         return asked;
@@ -5341,10 +5346,8 @@ HRESULT proxy_create_compute_pipeline_state(DeviceProxy* self, const D3D12_COMPU
                                             std::uint64_t w2, std::uint64_t w3, const IID* riid, void** out) {
     note_slot(62);
     if (w2 || w3) {
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true, std::memory_order_relaxed))
-            BT_INFO("d3d12_xs", "slot 62 extra words 0x%llx 0x%llx (ignored)\n",
-                         static_cast<unsigned long long>(w2), static_cast<unsigned long long>(w3));
+        BT_INFO_FIRST(1, "d3d12_xs", "slot 62 extra words 0x%llx 0x%llx (ignored)\n",
+                     static_cast<unsigned long long>(w2), static_cast<unsigned long long>(w3));
     }
     if (!out) return E_POINTER;
     *out = nullptr;
@@ -5372,9 +5375,7 @@ D3D12_RESOURCE_FLAGS pc_resource_flags(std::uint32_t xbox_flags) {
     std::uint32_t flags = xbox_flags & 0x7ffu;
     if ((flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
         flags &= ~std::uint32_t(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true))
-            BT_DEBUG("d3d12_xs", "a depth-stencil resource that also allows UAVs is made without UAV use\n");
+        BT_DEBUG_FIRST(1, "d3d12_xs", "a depth-stencil resource that also allows UAVs is made without UAV use\n");
     }
     return static_cast<D3D12_RESOURCE_FLAGS>(flags);
 }
@@ -5467,14 +5468,12 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
                                            {7, xbox_desc->kind7, xbox_desc->kind7_size}};
         payload = bootytrap::fspx_payload_from_parts(parts);
         if (payload.empty()) {
-            static std::atomic<bool> logged{false};
-            if (!logged.exchange(true, std::memory_order_relaxed))
-                BT_INFO("d3d12_xs", "slot 67 refused: a pointer/size pair is inconsistent or too large "
-                             "(kind0 %llu B, kind1 %llu B, kind6 %llu B, kind7 %llu B)\n",
-                             static_cast<unsigned long long>(xbox_desc->kind0_size),
-                             static_cast<unsigned long long>(xbox_desc->kind1_size),
-                             static_cast<unsigned long long>(xbox_desc->kind6_size),
-                             static_cast<unsigned long long>(xbox_desc->kind7_size));
+            BT_INFO_FIRST(1, "d3d12_xs", "slot 67 refused: a pointer/size pair is inconsistent or too large "
+                         "(kind0 %llu B, kind1 %llu B, kind6 %llu B, kind7 %llu B)\n",
+                         static_cast<unsigned long long>(xbox_desc->kind0_size),
+                         static_cast<unsigned long long>(xbox_desc->kind1_size),
+                         static_cast<unsigned long long>(xbox_desc->kind6_size),
+                         static_cast<unsigned long long>(xbox_desc->kind7_size));
             return E_INVALIDARG;
         }
         pc_desc.CS.pShaderBytecode = payload.data();
@@ -6093,9 +6092,8 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
                       (ms ? "slot57 ms=" + ms_name : "slot57 vs=" + vs_name) + " ps=" + (ps ? ps_name : std::string("-")),
                       ms_code, depth_bounds);
     g_slot57.save_ns += std::uint64_t(qpc_ns() - t2);
-    static std::atomic<int> failures{0};
-    if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 8)
-        BT_WARN("d3d12_xs", "slot 57 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
+    if (FAILED(hr))
+        BT_WARN_FIRST(8, "d3d12_xs", "slot 57 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
     return hr;
 }
 
@@ -6117,9 +6115,7 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
         if (const auto it = g_saved_pipelines.find(base); it != g_saved_pipelines.end()) saved = it->second;
     }
     if (!saved) {
-        static std::atomic<int> logged{0};
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
-            BT_INFO("d3d12_xs", "slot 55 base %p is not a console pipeline; the base is returned\n", base);
+        BT_INFO_FIRST(4, "d3d12_xs", "slot 55 base %p is not a console pipeline; the base is returned\n", base);
         return static_cast<IUnknown*>(base)->QueryInterface(*riid, out);
     }
     SavedPipeline derived = *saved;
@@ -6188,14 +6184,13 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
         save_pipeline(*out, derived.desc, derived.elements, derived.names, from + kinds + "): " + saved->origin,
                       derived.ms, derived.depth_bounds);
     }
-    static std::atomic<int> failures{0};
-    if (FAILED(hr) && failures.fetch_add(1, std::memory_order_relaxed) < 32)
-        BT_WARN("d3d12_xs", "slot 55 pipeline failed with 0x%08lx: topology type %d, strip cut %d, %u targets (rt0 %d), "
-                "ds format %d, samples %u, ms %s; base %s; records%s\n", static_cast<unsigned long>(hr),
-                int(derived.desc.PrimitiveTopologyType), int(derived.desc.IBStripCutValue),
-                derived.desc.NumRenderTargets, int(derived.desc.RTVFormats[0]), int(derived.desc.DSVFormat),
-                derived.desc.SampleDesc.Count, derived.ms.pShaderBytecode ? "yes" : "no", saved->origin.c_str(),
-                kinds.c_str());
+    if (FAILED(hr))
+        BT_WARN_FIRST(32, "d3d12_xs", "slot 55 pipeline failed with 0x%08lx: topology type %d, strip cut %d, "
+                "%u targets (rt0 %d), ds format %d, samples %u, ms %s; base %s; records%s\n",
+                static_cast<unsigned long>(hr), int(derived.desc.PrimitiveTopologyType),
+                int(derived.desc.IBStripCutValue), derived.desc.NumRenderTargets, int(derived.desc.RTVFormats[0]),
+                int(derived.desc.DSVFormat), derived.desc.SampleDesc.Count, derived.ms.pShaderBytecode ? "yes" : "no",
+                saved->origin.c_str(), kinds.c_str());
     return hr;
 }
 
@@ -6217,11 +6212,8 @@ HRESULT proxy_create_resource(DeviceProxy* self, const D3D12_HEAP_PROPERTIES* he
     pc_desc.Layout = pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
                                                                          : D3D12_TEXTURE_LAYOUT_UNKNOWN;
 
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true, std::memory_order_relaxed)) {
-        BT_INFO("d3d12_xs", "slot 76 resource: dimension=%d xbox layout=0x%x -> PC layout=0x%x\n",
-                     static_cast<int>(pc_desc.Dimension), xbox_layout, static_cast<unsigned>(pc_desc.Layout));
-    }
+    BT_INFO_FIRST(1, "d3d12_xs", "slot 76 resource: dimension=%d xbox layout=0x%x -> PC layout=0x%x\n",
+                 static_cast<int>(pc_desc.Dimension), xbox_layout, static_cast<unsigned>(pc_desc.Layout));
     return self->real->CreateCommittedResource(heap_properties, heap_flags, &pc_desc, initial_state, clear_value,
                                                *riid, out);
 }
@@ -6647,12 +6639,10 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr, bool asyn
         } else {
             upload_title_texture(t);
         }
-        static std::atomic<int> logged{0};
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
-            BT_INFO("d3d12_xs", "title texture at 0x%llx (%llux%u format %u) filled from slot 31's GPU "
-                         "view, %zu pages\n", static_cast<unsigned long long>(t.va),
-                         static_cast<unsigned long long>(t.desc.Width), t.desc.Height, unsigned(t.desc.Format),
-                         t.gpu_pages.size());
+        BT_INFO_FIRST(12, "d3d12_xs", "title texture at 0x%llx (%llux%u format %u) filled from slot 31's GPU "
+                     "view, %zu pages\n", static_cast<unsigned long long>(t.va),
+                     static_cast<unsigned long long>(t.desc.Width), t.desc.Height, unsigned(t.desc.Format),
+                     t.gpu_pages.size());
         return true;
     }
     t.written = std::make_shared<wt::Cursor>(wt::cursor(wt::track(t.va, t.size)));
@@ -6665,11 +6655,9 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr, bool asyn
         upload_title_texture(t);
     }
     if (t.made_ms && GetTickCount64() - t.made_ms > 1000) {  // DEBUG, uncommitted: a texture that had to wait
-        static std::atomic<int> said{0};
-        if (said.fetch_add(1) < 40)
-            BT_DEBUG("d3d12_xs", "title texture ready after %.1f s: slot %u at 0x%llx %llux%u format %u mips %u",
-                         double(GetTickCount64() - t.made_ms) / 1000.0, t.origin, (unsigned long long)t.va,
-                         (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format), t.desc.MipLevels);
+        BT_DEBUG_FIRST(40, "d3d12_xs", "title texture ready after %.1f s: slot %u at 0x%llx %llux%u format %u mips %u",
+                     double(GetTickCount64() - t.made_ms) / 1000.0, t.origin, (unsigned long long)t.va,
+                     (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format), t.desc.MipLevels);
     }
     return true;
 }
@@ -6680,12 +6668,10 @@ TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D1
     if (const std::uint64_t tiled = rt::xg::tiled_size(desc, swizzle)) size = tiled;
     else {
         if (swizzle && (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || desc.DepthOrArraySize > 1)) {
-            static std::atomic<int> said{0};
-            if (said.fetch_add(1, std::memory_order_relaxed) < 8)
-                BT_WARN("d3d12_xs", "3D/array title texture 0x%llx %llux%ux%u format %u mips %u: swizzle %u has no layout, "
-                        "copied as linear (%llu bytes)\n", (unsigned long long)va, (unsigned long long)desc.Width,
-                        desc.Height, unsigned(desc.DepthOrArraySize), unsigned(desc.Format), desc.MipLevels, swizzle,
-                        (unsigned long long)size);
+            BT_WARN_FIRST(8, "d3d12_xs", "3D/array title texture 0x%llx %llux%ux%u format %u mips %u: swizzle %u has "
+                    "no layout, copied as linear (%llu bytes)\n", (unsigned long long)va,
+                    (unsigned long long)desc.Width, desc.Height, unsigned(desc.DepthOrArraySize), unsigned(desc.Format),
+                    desc.MipLevels, swizzle, (unsigned long long)size);
             std::lock_guard lock(list_probe::g_unlaid_mutex);
             if (list_probe::g_unlaid_titles.size() < 64) list_probe::g_unlaid_titles.push_back({va, size, desc, swizzle, nullptr});
         }
@@ -7250,12 +7236,10 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
                     (unsigned long long)va, unsigned(desc.Format), frames.c_str());
         }
     }
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
-        BT_DEBUG("d3d12_xs", "slot 133 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x%s, %s\n",
-                     static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
-                     static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned>(title_desc.Layout),
-                     t.swizzle ? " (detiled)" : "", t.ready ? "filled from the title" : "filled once its pages are mapped");
+    BT_DEBUG_FIRST(12, "d3d12_xs", "slot 133 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x%s, %s\n",
+                 static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
+                 static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned>(title_desc.Layout),
+                 t.swizzle ? " (detiled)" : "", t.ready ? "filled from the title" : "filled once its pages are mapped");
     std::lock_guard lock(g_title_textures_mutex);
     retire_overlapping_textures(t.va, t.size);
     g_title_textures.push_back(t);
@@ -7428,12 +7412,10 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
             hr = self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
                                                      nullptr, IID_PPV_ARGS(&resource));
         }
-        static std::atomic<int> logged{0};
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 24)
-            BT_INFO("d3d12_xs", "slot 70 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x -> 0x%08lx\n",
-                         static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
-                         static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned>(title_desc.Layout),
-                         static_cast<unsigned long>(hr));
+        BT_INFO_FIRST(24, "d3d12_xs", "slot 70 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x -> 0x%08lx\n",
+                     static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
+                     static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned>(title_desc.Layout),
+                     static_cast<unsigned long>(hr));
         if (FAILED(hr)) return false;
         TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
         t.origin = 70;
@@ -7446,11 +7428,9 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
         default: break;
         }
         if (!t.ready) {
-            static std::atomic<int> waiting{0};
-            if (waiting.fetch_add(1, std::memory_order_relaxed) < 12)
-                BT_INFO("d3d12_xs", "slot 70 texture at 0x%llx (%llu bytes): pages not all mapped yet, "
-                             "filled once they are\n", static_cast<unsigned long long>(va),
-                             static_cast<unsigned long long>(size));
+            BT_INFO_FIRST(12, "d3d12_xs", "slot 70 texture at 0x%llx (%llu bytes): pages not all mapped yet, "
+                         "filled once they are\n", static_cast<unsigned long long>(va),
+                         static_cast<unsigned long long>(size));
         }
         std::lock_guard lock(g_title_textures_mutex);
         if (ID3D12Resource* other = find()) {
@@ -7603,12 +7583,10 @@ HRESULT proxy_create_sampler_x(DeviceProxy* self, const std::uint8_t* x, D3D12_C
     desc.MaxLOD = std::isnan(f32(0x28)) ? D3D12_FLOAT32_MAX : f32(0x28);
     if (desc.MaxLOD < desc.MinLOD) desc.MaxLOD = desc.MinLOD;
     self->real->CreateSampler(&desc, handle);
-    static std::atomic<unsigned> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
-        BT_INFO("d3d12_xs", "slot 61 sampler: filters %u/%u/%u/%u reduction %u address %u/%u/%u lod %g..%g "
-                     "bias %g aniso %u cmp %u -> filter 0x%x\n",
-                     u32(0x04), u32(0x08), u32(0x0c), u32(0x10), reduction_word, u32(0x18), u32(0x1c), u32(0x20),
-                     f32(0x24), f32(0x28), f32(0x30), u32(0x34), cmp, static_cast<unsigned>(desc.Filter));
+    BT_INFO_FIRST(12, "d3d12_xs", "slot 61 sampler: filters %u/%u/%u/%u reduction %u address %u/%u/%u lod %g..%g "
+                 "bias %g aniso %u cmp %u -> filter 0x%x\n",
+                 u32(0x04), u32(0x08), u32(0x0c), u32(0x10), reduction_word, u32(0x18), u32(0x1c), u32(0x20),
+                 f32(0x24), f32(0x28), f32(0x30), u32(0x34), cmp, static_cast<unsigned>(desc.Filter));
     return S_OK;
 }
 
@@ -7690,10 +7668,8 @@ HRESULT proxy_create_committed_resource3(DeviceProxy* self, const D3D12_HEAP_PRO
         if (size == ~0ull) return nullptr;
         size = (size + 0xffff) & ~UINT64{0xffff};
         void* const block = title_alloc(static_cast<std::size_t>(size), (std::uint64_t{0x80} << 16) | 0x8000);
-        static std::atomic<unsigned> shown{0};
-        if (shown.fetch_add(1, std::memory_order_relaxed) < 8)
-            BT_DEBUG("d3d12_xs", "slot 127 accounted %llu bytes through the title's XMemAlloc "
-                         "hook -> %p\n", static_cast<unsigned long long>(size), block);
+        BT_DEBUG_FIRST(8, "d3d12_xs", "slot 127 accounted %llu bytes through the title's XMemAlloc "
+                     "hook -> %p\n", static_cast<unsigned long long>(size), block);
         return block;
     };
     const PlacedAtVaHandler placed = g_placed_at_va.load(std::memory_order_acquire);
@@ -7810,13 +7786,10 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
     const auto xbox_flags = static_cast<std::uint32_t>(pc_desc.Flags);
     pc_desc.Flags = pc_resource_flags(xbox_flags);
     if (pc_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) pc_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true, std::memory_order_relaxed)) {
-        BT_INFO("d3d12_xs", "slot 133 CreatePlacedResourceX: va=%p dimension=%d width=%llu xbox flags=0x%x "
-                     "state=0x%x -> a buffer on the title's pages\n",
-                     va, static_cast<int>(pc_desc.Dimension), static_cast<unsigned long long>(pc_desc.Width),
-                     xbox_flags, state);
-    }
+    BT_INFO_FIRST(1, "d3d12_xs", "slot 133 CreatePlacedResourceX: va=%p dimension=%d width=%llu xbox flags=0x%x "
+                 "state=0x%x -> a buffer on the title's pages\n",
+                 va, static_cast<int>(pc_desc.Dimension), static_cast<unsigned long long>(pc_desc.Width),
+                 xbox_flags, state);
     if (pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
         SUCCEEDED(create_sparse_title_texture(self->real, pc_desc, reinterpret_cast<std::uint64_t>(va), *riid, out)) && *out) {
         track_title_texture(reinterpret_cast<std::uint64_t>(va), pc_desc, static_cast<ID3D12Resource*>(*out));
@@ -7824,15 +7797,13 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
     }
     const HRESULT hr = handler(self->real, va, pc_desc, *riid, out);
     if (FAILED(hr)) {
-        static std::atomic<unsigned> failed{0};
-        if (failed.fetch_add(1, std::memory_order_relaxed) < 8)
-            BT_WARN("d3d12_xs", "slot 133 failed 0x%08lx: va=%p dimension %d %llux%ux%u mips %u format %u "
-                         "samples %u xbox layout 0x%x xbox flags 0x%x\n",
-                         static_cast<unsigned long>(hr), va, static_cast<int>(pc_desc.Dimension),
-                         static_cast<unsigned long long>(pc_desc.Width), pc_desc.Height,
-                         static_cast<unsigned>(pc_desc.DepthOrArraySize), static_cast<unsigned>(pc_desc.MipLevels),
-                         static_cast<unsigned>(pc_desc.Format), pc_desc.SampleDesc.Count,
-                         static_cast<unsigned>(xbox_desc->Layout), xbox_flags);
+        BT_WARN_FIRST(8, "d3d12_xs", "slot 133 failed 0x%08lx: va=%p dimension %d %llux%ux%u mips %u format %u "
+                     "samples %u xbox layout 0x%x xbox flags 0x%x\n",
+                     static_cast<unsigned long>(hr), va, static_cast<int>(pc_desc.Dimension),
+                     static_cast<unsigned long long>(pc_desc.Width), pc_desc.Height,
+                     static_cast<unsigned>(pc_desc.DepthOrArraySize), static_cast<unsigned>(pc_desc.MipLevels),
+                     static_cast<unsigned>(pc_desc.Format), pc_desc.SampleDesc.Count,
+                     static_cast<unsigned>(xbox_desc->Layout), xbox_flags);
     }
     // A texture the GPU only reads is filled from the title's bytes now and whenever they change (TitleTexture):
     // movie frames, streamed textures and glyph atlases the title writes itself.
@@ -8010,32 +7981,29 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         if (count == 1 && xbox_descs[0].Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
             !(pc_descs[0].Flags & kTargetFlags)) {
             const auto word = static_cast<std::uint32_t>(xbox_descs[0].Layout);
-            const std::uint32_t mode = word == 0 ? 5 : (word & ~0xFFu) == 0x100 ? word & 0xFF : 0;
+            const std::uint32_t mode = word == 0 ? 5 : title_swizzle(xbox_descs[0]);
             D3D12_RESOURCE_DESC desc = xbox_descs[0];
             desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
             if (const std::uint64_t size = mode ? rt::xg::tiled_size(desc, mode) : 0) {
                 const std::uint64_t alignment = mode == 5 ? 4096 : 65536;
-                static std::atomic<unsigned> said{0};
-                if (said.fetch_add(1, std::memory_order_relaxed) < 16)
-                    BT_INFO("d3d12_xs", "slot 25: %llux%ux%u format %u mips %u layout 0x%x: 0x%llx console, 0x%llx PC\n",
-                            (unsigned long long)desc.Width, desc.Height, unsigned(desc.DepthOrArraySize),
-                            unsigned(desc.Format), unsigned(desc.MipLevels), word, (unsigned long long)size,
-                            (unsigned long long)info->SizeInBytes);
+                BT_INFO_FIRST(16, "d3d12_xs",
+                        "slot 25: %llux%ux%u format %u mips %u layout 0x%x: 0x%llx console, 0x%llx PC\n",
+                        (unsigned long long)desc.Width, desc.Height, unsigned(desc.DepthOrArraySize),
+                        unsigned(desc.Format), unsigned(desc.MipLevels), word, (unsigned long long)size,
+                        (unsigned long long)info->SizeInBytes);
                 *info = {size, alignment};
             }
         }
         if (info->SizeInBytes == ~0ull) {
-            static std::atomic<unsigned> refused{0};
-            if (refused.fetch_add(1, std::memory_order_relaxed) < 8)
-                BT_INFO("d3d12_xs", "slot 25 refused: dimension %d %llux%ux%u mips %u format %u samples %u "
-                                     "xbox layout 0x%x xbox flags 0x%x\n",
-                             static_cast<int>(xbox_descs[0].Dimension),
-                             static_cast<unsigned long long>(xbox_descs[0].Width), xbox_descs[0].Height,
-                             static_cast<unsigned>(xbox_descs[0].DepthOrArraySize),
-                             static_cast<unsigned>(xbox_descs[0].MipLevels),
-                             static_cast<unsigned>(xbox_descs[0].Format), xbox_descs[0].SampleDesc.Count,
-                             static_cast<unsigned>(xbox_descs[0].Layout),
-                             static_cast<unsigned>(xbox_descs[0].Flags));
+            BT_INFO_FIRST(8, "d3d12_xs", "slot 25 refused: dimension %d %llux%ux%u mips %u format %u samples %u "
+                                 "xbox layout 0x%x xbox flags 0x%x\n",
+                         static_cast<int>(xbox_descs[0].Dimension),
+                         static_cast<unsigned long long>(xbox_descs[0].Width), xbox_descs[0].Height,
+                         static_cast<unsigned>(xbox_descs[0].DepthOrArraySize),
+                         static_cast<unsigned>(xbox_descs[0].MipLevels),
+                         static_cast<unsigned>(xbox_descs[0].Format), xbox_descs[0].SampleDesc.Count,
+                         static_cast<unsigned>(xbox_descs[0].Layout),
+                         static_cast<unsigned>(xbox_descs[0].Flags));
         }
         return reinterpret_cast<std::uint64_t>(ret);
     } else if constexpr (Slot == 108) {
@@ -8089,24 +8057,21 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
             device4->Release();
         }
         if (info->SizeInBytes == ~0ull) {
-            static std::atomic<unsigned> refused{0};
-            if (refused.fetch_add(1, std::memory_order_relaxed) < 8)
-                BT_INFO("d3d12_xs", "slot 108 refused: dimension %d %llux%ux%u mips %u format %u samples %u "
-                                     "flags 0x%x\n",
-                             static_cast<int>(xbox_descs[0].Dimension), static_cast<unsigned long long>(xbox_descs[0].Width),
-                             xbox_descs[0].Height, static_cast<unsigned>(xbox_descs[0].DepthOrArraySize),
-                             static_cast<unsigned>(xbox_descs[0].MipLevels), static_cast<unsigned>(xbox_descs[0].Format),
-                             xbox_descs[0].SampleDesc.Count, static_cast<unsigned>(xbox_descs[0].Flags));
+            BT_INFO_FIRST(8, "d3d12_xs", "slot 108 refused: dimension %d %llux%ux%u mips %u format %u samples %u "
+                                 "flags 0x%x\n",
+                         static_cast<int>(xbox_descs[0].Dimension),
+                         static_cast<unsigned long long>(xbox_descs[0].Width), xbox_descs[0].Height,
+                         static_cast<unsigned>(xbox_descs[0].DepthOrArraySize),
+                         static_cast<unsigned>(xbox_descs[0].MipLevels), static_cast<unsigned>(xbox_descs[0].Format),
+                         xbox_descs[0].SampleDesc.Count, static_cast<unsigned>(xbox_descs[0].Flags));
         }
-        static std::atomic<unsigned> logged{0};
-        if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
-            BT_INFO("d3d12_xs", "slot 108 GetResourceAllocationInfo1 (%s order): %u desc(s), first "
-                                 "dimension %d width %llu alignment 0x%llx -> %llu bytes, alignment 0x%llx\n",
-                         xbox_order ? "Xbox" : "PC", count, static_cast<int>(xbox_descs[0].Dimension),
-                         static_cast<unsigned long long>(xbox_descs[0].Width),
-                         static_cast<unsigned long long>(xbox_descs[0].Alignment),
-                         static_cast<unsigned long long>(info->SizeInBytes),
-                         static_cast<unsigned long long>(info->Alignment));
+        BT_INFO_FIRST(4, "d3d12_xs", "slot 108 GetResourceAllocationInfo1 (%s order): %u desc(s), first "
+                             "dimension %d width %llu alignment 0x%llx -> %llu bytes, alignment 0x%llx\n",
+                     xbox_order ? "Xbox" : "PC", count, static_cast<int>(xbox_descs[0].Dimension),
+                     static_cast<unsigned long long>(xbox_descs[0].Width),
+                     static_cast<unsigned long long>(xbox_descs[0].Alignment),
+                     static_cast<unsigned long long>(info->SizeInBytes),
+                     static_cast<unsigned long long>(info->Alignment));
         return reinterpret_cast<std::uint64_t>(ret);
     } else if constexpr (Slot == 31 || Slot == 34 || Slot == 35) {
         return hr_to_u64(proxy_unwrapping_call<Slot>(self, a1, a2, a3, a4, a5));
@@ -8316,15 +8281,10 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
     }
 }
 
-template <std::size_t... I>
-void fill_vtable(void** vtable, std::index_sequence<I...>) {
-    ((vtable[I] = reinterpret_cast<void*>(&proxy_slot<static_cast<unsigned>(I)>) ), ...);
-}
-
 void** get_vtable() {
     static void** vtable = [] {
         static void* storage[kMaxSlots];
-        fill_vtable(storage, std::make_index_sequence<kMaxSlots>{});
+        fill_slots<kMaxSlots>(storage, [](auto i) { return reinterpret_cast<void*>(&proxy_slot<decltype(i)::value>); });
         return storage;
     }();
     return vtable;
@@ -8341,32 +8301,9 @@ bool supports(ID3D12Device* real, REFIID iid) {
 // Highest device interface the PC runtime exposes; its cumulative slot count (from d3d12.h) bounds forwarding.
 // Windows SDK 10.0.26100 defines ID3D12Device through ID3D12Device14 only; there is no Device15/Device16 header.
 unsigned detect_slot_count(ID3D12Device* real) {
-#ifdef __ID3D12Device14_INTERFACE_DEFINED__
-    if (supports(real, __uuidof(ID3D12Device14))) return 83;
-#endif
-#ifdef __ID3D12Device13_INTERFACE_DEFINED__
-    if (supports(real, __uuidof(ID3D12Device13))) return 82;
-#endif
-#ifdef __ID3D12Device12_INTERFACE_DEFINED__
-    if (supports(real, __uuidof(ID3D12Device12))) return 81;
-#endif
-#ifdef __ID3D12Device11_INTERFACE_DEFINED__
-    if (supports(real, __uuidof(ID3D12Device11))) return 80;
-#endif
-#ifdef __ID3D12Device10_INTERFACE_DEFINED__
-    if (supports(real, __uuidof(ID3D12Device10))) return 79;
-#endif
-#ifdef __ID3D12Device9_INTERFACE_DEFINED__
-    if (supports(real, __uuidof(ID3D12Device9))) return 76;
-#endif
-    if (supports(real, __uuidof(ID3D12Device8))) return 73;
-    if (supports(real, __uuidof(ID3D12Device7))) return 68;
-    if (supports(real, __uuidof(ID3D12Device6))) return 66;
-    if (supports(real, __uuidof(ID3D12Device5))) return 65;
-    if (supports(real, __uuidof(ID3D12Device4))) return 57;
-    if (supports(real, __uuidof(ID3D12Device3))) return 51;
-    if (supports(real, __uuidof(ID3D12Device2))) return 48;
-    if (supports(real, __uuidof(ID3D12Device1))) return 47;
+#define XS_DETECT_DEVICE(iface, slots) if (supports(real, __uuidof(iface))) return slots;
+    XS_DEVICE_VERSIONS(XS_DETECT_DEVICE)
+#undef XS_DETECT_DEVICE
     return 44;
 }
 
@@ -8556,35 +8493,17 @@ unsigned long command_object_proxy_ref_count(const void* object) {
     return static_cast<const ChildProxy*>(object)->refs.load(std::memory_order_relaxed);
 }
 
-std::uint64_t queue_slot_hits(unsigned slot) {
-    using S = ChildStats<ChildKind::queue>;
-    start_hit_counts();
-    return slot < S::kSlots ? S::hits[slot].load(std::memory_order_relaxed) : 0;
-}
+std::uint64_t queue_slot_hits(unsigned slot) { return child_slot_hits<ChildKind::queue>(slot); }
 
-bool queue_slot_first_call_seen(unsigned slot) {
-    using S = ChildStats<ChildKind::queue>;
-    return slot < S::kSlots && S::first[slot].load(std::memory_order_relaxed);
-}
+bool queue_slot_first_call_seen(unsigned slot) { return child_slot_first_call_seen<ChildKind::queue>(slot); }
 
-std::uint64_t fence_slot_hits(unsigned slot) {
-    using S = ChildStats<ChildKind::fence>;
-    start_hit_counts();
-    return slot < S::kSlots ? S::hits[slot].load(std::memory_order_relaxed) : 0;
-}
+std::uint64_t fence_slot_hits(unsigned slot) { return child_slot_hits<ChildKind::fence>(slot); }
 
-bool fence_slot_first_call_seen(unsigned slot) {
-    using S = ChildStats<ChildKind::fence>;
-    return slot < S::kSlots && S::first[slot].load(std::memory_order_relaxed);
-}
+bool fence_slot_first_call_seen(unsigned slot) { return child_slot_first_call_seen<ChildKind::fence>(slot); }
 
-std::uint64_t queue_table_overruns() {
-    return ChildStats<ChildKind::queue>::overruns.load(std::memory_order_relaxed);
-}
+std::uint64_t queue_table_overruns() { return child_table_overruns<ChildKind::queue>(); }
 
-std::uint64_t fence_table_overruns() {
-    return ChildStats<ChildKind::fence>::overruns.load(std::memory_order_relaxed);
-}
+std::uint64_t fence_table_overruns() { return child_table_overruns<ChildKind::fence>(); }
 
 bool command_object_tables_guarded() {
     get_child_vtable<ChildKind::queue>();
@@ -8595,20 +8514,11 @@ bool command_object_tables_guarded() {
            ChildStats<ChildKind::allocator>::table_end.load(std::memory_order_acquire);
 }
 
-std::uint64_t allocator_slot_hits(unsigned slot) {
-    using S = ChildStats<ChildKind::allocator>;
-    start_hit_counts();
-    return slot < S::kSlots ? S::hits[slot].load(std::memory_order_relaxed) : 0;
-}
+std::uint64_t allocator_slot_hits(unsigned slot) { return child_slot_hits<ChildKind::allocator>(slot); }
 
-bool allocator_slot_first_call_seen(unsigned slot) {
-    using S = ChildStats<ChildKind::allocator>;
-    return slot < S::kSlots && S::first[slot].load(std::memory_order_relaxed);
-}
+bool allocator_slot_first_call_seen(unsigned slot) { return child_slot_first_call_seen<ChildKind::allocator>(slot); }
 
-std::uint64_t allocator_table_overruns() {
-    return ChildStats<ChildKind::allocator>::overruns.load(std::memory_order_relaxed);
-}
+std::uint64_t allocator_table_overruns() { return child_table_overruns<ChildKind::allocator>(); }
 
 bool heap_slot_overridden(unsigned slot) {
     return slot <= 2 || slot == 7 || slot == 9 || slot == 10;
