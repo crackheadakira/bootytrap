@@ -29,7 +29,8 @@ public:
             }
             in_arena_ = true;
             cpu_ = device.arena.mapped + arena_offset_;
-            std::memset(cpu_, 0, std::size_t(bytes));
+            if (rt::memory::initial_contents(rt::memory::Origin::descriptor_heap, 0, false) == rt::memory::Initial::zero)
+                std::memset(cpu_, 0, std::size_t(bytes));
             if (const DescriptorHeapPlacement place = g_heap_placement.load(std::memory_order_acquire)) {
                 if (auto* title = static_cast<std::uint8_t*>(place(std::size_t(bytes)))) {
                     placed_ = true;

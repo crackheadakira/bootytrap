@@ -165,6 +165,32 @@ void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_
     }
 }
 
+// Whether copy_readable copies all of [source, source + size)
+bool title_readable(std::uint64_t source, std::uint64_t size) {
+    constexpr std::uint64_t kPage = 64 * 1024;
+    const int mapped = rt::d3d12_xs::query_mapped(source, size);
+    if (mapped == 1) return true;
+    if (mapped == 0) {
+        for (std::uint64_t at = source; at < source + size;) {
+            const std::uint64_t end = std::min(source + size, (at / kPage + 1) * kPage);
+            if (rt::d3d12_xs::query_mapped(at, end - at) != 1) return false;
+            at = end;
+        }
+        return true;
+    }
+    const std::uint64_t to = source + size;
+    for (std::uint64_t at = source; at < to;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return false;
+        const std::uint64_t end =
+            std::min<std::uint64_t>(to, reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+        if (end <= at) return false;
+        if (mbi.State != MEM_COMMIT || !mbi.Protect || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+        at = end;
+    }
+    return true;
+}
+
 bool mirror_in_arena(const std::uint8_t* mirror) {
     const DeviceState* state = g_arena_state;
     return state && state->arena.mapped && mirror >= state->arena.mapped && mirror < state->arena.mapped + state->arena.size;

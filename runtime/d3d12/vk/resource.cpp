@@ -2,6 +2,13 @@
 #include "d3d12/vk/device.h"
 
 namespace rt::d3d12 {
+static_assert(rt::memory::kHeapNotZeroed == D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
+namespace {
+using rt::memory::Origin;
+bool starts_zeroed(Origin origin, D3D12_HEAP_FLAGS flags, bool shared_target_zero = false) {
+    return rt::memory::initial_contents(origin, std::uint32_t(flags), shared_target_zero) == rt::memory::Initial::zero;
+}
+}  // namespace
 namespace vkd {
 bool DeviceState::memory_requirements(const VkImageCreateInfo& create, VkMemoryRequirements& out) const {
     if (FAILED(check_image_support(create))) return false;
@@ -283,7 +290,8 @@ HRESULT Resource::create_buffer(D3D12_RESOURCE_STATES initial_state) {
             return E_OUTOFMEMORY;
         }
         in_arena_ = true;
-        std::memset(device_.arena.mapped + arena_offset_, 0, std::size_t(desc_.Width));
+        if (starts_zeroed(Origin::committed_arena_buffer, heap_flags_))
+            std::memset(device_.arena.mapped + arena_offset_, 0, std::size_t(desc_.Width));
         va_ = arena_offset_;
         binding.va = va_;
         binding.buffer = device_.arena.buffer;
@@ -351,7 +359,8 @@ HRESULT Resource::create_buffer(D3D12_RESOURCE_STATES initial_state) {
     if (host) {
         if (vk.vkMapMemory(device_.info.device, memory_, 0, VK_WHOLE_SIZE, 0, &mapped_) != VK_SUCCESS)
             return E_OUTOFMEMORY;
-        std::memset(mapped_, 0, std::size_t(desc_.Width));  // committed resources start zeroed
+        if (starts_zeroed(Origin::committed_host_buffer, heap_flags_))
+            std::memset(mapped_, 0, std::size_t(desc_.Width));  // committed resources start zeroed
     }
     if (need_bda && vk.vkGetBufferDeviceAddress) {
         VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -387,7 +396,7 @@ HRESULT Resource::create_buffer(D3D12_RESOURCE_STATES initial_state) {
     device_.context->add_resource(id(), binding);
     // Committed resources start zeroed unless the heap says otherwise; the host cannot reach device-local memory,
     // so the next submission fills it (D3D-71).
-    if (!host && !(heap_flags_ & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))
+    if (!host && starts_zeroed(Origin::committed_device_buffer, heap_flags_))
         device_.context->zero_on_next_submit(id(), buffer_);
     return S_OK;
 }
@@ -669,7 +678,7 @@ HRESULT Resource::create_sparse_image(const bootytrap::ResourceTiling& tiling) {
     binding_.mip_levels = create.info.mipLevels;
     binding_.array_layers = 1;
     // An unbound tile reads as zero. Keep the layout stable once the image can share memory with an alias.
-    binding_.not_zeroed = true;
+    binding_.not_zeroed = !starts_zeroed(Origin::reserved_image, heap_flags_);
     binding_.simultaneous_access = true;
     binding_.sampled_in_general = true;
     device_.context->add_sparse_resource(id(), binding_, std::move(sparse));
@@ -679,7 +688,8 @@ HRESULT Resource::create_sparse_image(const bootytrap::ResourceTiling& tiling) {
 HRESULT Resource::create_placed_buffer() {
     if (!device_.arena.mapped) return E_OUTOFMEMORY;
     if (cpu_visible()) mapped_ = device_.arena.mapped + va_;
-    std::memset(device_.arena.mapped + va_, 0, std::size_t(desc_.Width));  // a fresh place reads as zeroed
+    if (starts_zeroed(Origin::placed_buffer, heap_flags_))
+        std::memset(device_.arena.mapped + va_, 0, std::size_t(desc_.Width));  // a fresh place reads as zeroed
     bootytrap::ResourceBinding binding{};
     binding.size = desc_.Width;
     binding.buffer = device_.arena.buffer;
@@ -844,8 +854,9 @@ HRESULT Resource::create_texture(const Format& format, const std::vector<VkForma
     binding.simultaneous_access = (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
     // A shared render target's first use does not zero its pages: other resources' contents live there, as on
     // the console, where a placed resource is not cleared either
-    binding.not_zeroed = (heap_flags_ & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) != 0 ||
-                         (shared_target_va_ != 0 && !shared_target_zero());
+    binding.not_zeroed = shared_target_va_ != 0
+                             ? !starts_zeroed(Origin::shared_target, heap_flags_, shared_target_zero())
+                             : !starts_zeroed(Origin::texture, heap_flags_);
     // With the bindless set, a view's descriptor has one layout for as long as it lives (bind_image).
     binding.sampled_in_general = device_.bindless != nullptr;
     format_ = format.format;

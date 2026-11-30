@@ -385,11 +385,11 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
             if (index >= 0x100000 || extents[i] != 0) continue;
             std::uint32_t slot[8] = {}, title[8] = {};
             const std::string where = state->diag_view(heap + std::uint64_t(index) * 32, slot, title, sizeof slot);
-            std::uint64_t heap_va = 0, heap_bytes = 0;
-            const void* title_heap = nullptr;
             std::uint32_t placed_words[8] = {};
-            const bool placed = diag_read_placed_title(heap + std::uint64_t(index) * 32, placed_words, sizeof placed_words,
-                                                       &heap_va, &heap_bytes, &title_heap);
+            const rt::memory::ReadResult placed_read =
+                rt::memory::read_table(heap + std::uint64_t(index) * 32, placed_words, sizeof placed_words,
+                                       rt::memory::TableSide::placed_title);
+            const bool placed = placed_read.complete;
             const std::uint64_t base = slot[0] | (std::uint64_t(slot[1] & 0xffff) << 32);
             const bool vsharp = (slot[3] & 0xfff) == 0xfac && base && slot[2];
             std::string result = "not a buffer descriptor";
@@ -421,7 +421,7 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
                 std::snprintf(text, sizeof text, "buffer 0x%llx + 0x%llx (%s): %llu dwords differ, first at +0x%llx "
                               "(GPU %08x, title %08x); %s", (unsigned long long)base, (unsigned long long)bytes,
                               sources.c_str(), (unsigned long long)differ, (unsigned long long)(first == ~0ull ? 0 : first),
-                              fg, fc, diag_describe_va(base).c_str());
+                              fg, fc, rt::memory::classify(base, bytes).describe().c_str());
                 result = text;
             }
             static std::atomic<unsigned> heap_lines{0};
@@ -431,7 +431,7 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
             BT_WARN("probe", "  heap s%d 0x%llx slot s%d = %u (%s): GPU %08x %08x %08x %08x | TITLE HEAP %08x %08x %08x "
                     "%08x%s; %s\n", r, (unsigned long long)heap, i, index, where.c_str(), slot[0], slot[1], slot[2],
                     slot[3], placed_words[0], placed_words[1], placed_words[2], placed_words[3],
-                    placed ? "" : " (no placed heap)", result.c_str());
+                    placed ? " [placed_heap_title]" : " (no placed heap)", result.c_str());
         }
     }
     for (int i = 4; i < 16; ++i) {
@@ -444,13 +444,17 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
             state->diag_view(table + at, gpu.data() + at / 4, cpu.data() + at / 4, std::size_t(n));
             at += n;
         }
-        std::uint64_t heap_va = 0, heap_bytes = 0;
-        const void* title_heap = nullptr;
-        const bool placed = diag_read_placed_title(table, heap.data(), heap.size() * 4, &heap_va, &heap_bytes, &title_heap);
+        rt::memory::PlacedHeapRange placed_heap;
+        const rt::memory::ReadResult placed_read = rt::memory::read_table(
+            table, heap.data(), heap.size() * 4, rt::memory::TableSide::placed_title, &placed_heap);
+        const bool placed = placed_read.complete;
+        const std::uint64_t heap_va = placed_heap.va;
+        const void* title_heap = placed_heap.title;
         BT_WARN("probe", "s%d = 0x%llx table, read to +0x%llx; %s\n", i, (unsigned long long)table,
                 (unsigned long long)reach,
                 placed ? ("placed heap at title " + std::to_string(reinterpret_cast<std::uintptr_t>(title_heap)) +
-                          " (decimal), arena 0x" + [&] { char h[24]; std::snprintf(h, sizeof h, "%llx", (unsigned long long)heap_va); return std::string(h); }())
+                          " (decimal), arena 0x" + [&] { char h[24]; std::snprintf(h, sizeof h, "%llx", (unsigned long long)heap_va); return std::string(h); }() +
+                          " [" + rt::memory::source_name(placed_read.source) + "]")
                                .c_str()
                        : "no placed heap covers it");
         for (std::size_t q = 0; q + 3 < gpu.size(); q += 4) {
@@ -479,7 +483,7 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
                             (unsigned long long)image.address, image.format,
                             int(bootytrap::gfx10::vulkan_format(image.format)), image.width, image.height,
                             image.first_mip, image.first_mip + image.mip_count - 1, unsigned(image.type),
-                            diag_describe_va(image.address).c_str());
+                            rt::memory::classify(image.address, 1).describe().c_str());
                     continue;  // an image, no buffer to follow
                 }
             }
@@ -534,7 +538,7 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
             BT_WARN("probe", "  +0x%zx V# %08x %08x %08x %08x: base 0x%llx stride %u records %u = 0x%llx bytes; %s; "
                     "%s; host %s; GPU vs title over 0x%llx: %llu dwords differ%s%s\n", q * 4, v[0], v[1], v[2], v[3],
                     (unsigned long long)base, stride, v[2], (unsigned long long)bytes, where_all.c_str(),
-                    diag_describe_va(base).c_str(), host, (unsigned long long)span, (unsigned long long)differ,
+                    rt::memory::classify(base, bytes).describe().c_str(), host, (unsigned long long)span, (unsigned long long)differ,
                     first == ~0ull ? "" : (", first at +0x" + [&] { char h[24]; std::snprintf(h, sizeof h, "%llx", (unsigned long long)first); return std::string(h); }()).c_str(),
                     pages.empty() ? "" : (" (by page" + pages + ")").c_str());
             BT_WARN("probe", "    GPU  %s\n    TITLE%s\n", gw.c_str(), cw.c_str());
