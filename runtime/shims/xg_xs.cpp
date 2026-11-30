@@ -660,11 +660,27 @@ bool console_layout(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, Cons
     return true;
 }
 
-// Single-mip volumes in SW_4KB_S: 4 KiB tiles of the 3D pattern (addrlib GFX10_SW_4K_S3_PATINFO), tiles in x, then y,
-// then z order (docs/textures_arrays.md; sp23: the 17x17x17 colour-grading LUTs came out smooth with it).
+// Volumes in SW_4KB_S: 4 KiB blocks of the 3D pattern (addrlib GFX10_SW_4K_S3_PATINFO; sp23: the 17x17x17
+// colour-grading LUTs came out smooth with it). A mipmapped volume is an array of mip chains, one per slab of
+// block_d depth slices (addrlib Gfx10Lib::ComputeSurfaceInfoMacroTiled for thick modes): each chain holds, from offset
+// 0, a 4 KiB tail block when there is a tail (the mips no wider than the block and no taller than half of it, among
+// the last 5), then the other mips from the smallest, each padded to whole blocks one slab deep. A mip's slab k is in
+// chain k; mips shallower than the volume leave the later chains' blocks for them empty. Tail mips sit in the tail
+// block at the origin addrlib's GetMipOrigin gives their 256-byte offset. sp291: the 32x32x32 R8 6-mip volume's bytes
+// had exactly this shape (tail, mip 1, mip 0's first slab; then an empty tail and mip-1 block, mip 0's second slab).
+struct VolumeMip {
+    std::uint32_t width = 0, height = 0, depth = 0;  // elements (pixels, or 4x4 blocks), depth slices
+    bool in_tail = false;
+    std::uint32_t blocks_x = 0;                       // a standard mip's padded width in blocks
+    std::uint64_t offset = 0;                         // in each chain: its blocks, or 0 (the tail block)
+    std::uint32_t tail_x = 0, tail_y = 0;             // a tail mip's origin in the tail block, in elements
+};
+
 struct VolumeLayout {
-    std::uint32_t element_bytes = 0, log = 0, block_w = 0, block_h = 0, block_d = 0, tiles_x = 0, tiles_y = 0;
-    std::uint64_t size = 0;
+    std::uint32_t element_bytes = 0, log = 0, block_w = 0, block_h = 0, block_d = 0;
+    std::uint64_t chain = 0;  // one slab's chain
+    std::uint64_t size = 0;   // all chains
+    std::vector<VolumeMip> mips;
 };
 
 // Per byte-address bit of a 4 KiB tile: 0 none, 1..: x bit n-1, -1..: y bit -n-1, 101..: z bit n-101.
@@ -676,11 +692,13 @@ constexpr std::int8_t kVolumePattern4K[5][12] = {
     {0, 0, 0, 0, 101, -1, 1, 102, -2, 2, 103, -3},
 };
 constexpr std::uint32_t kVolumeTile4K[5][3] = {{16, 16, 16}, {8, 16, 16}, {8, 16, 8}, {8, 8, 8}, {4, 8, 8}};
+// addrlib Block256_3d: the 256-byte block a tail mip's origin is counted in
+constexpr std::uint32_t kVolume256[5][2] = {{8, 4}, {4, 4}, {4, 4}, {4, 2}, {2, 2}};
 
 bool volume_layout(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, VolumeLayout& out) {
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D || swizzle != 5 || desc.MipLevels > 1) return false;
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D || swizzle != 5 || !desc.Width || !desc.Height)
+        return false;
     const FormatShape shape = format_shape(static_cast<std::uint32_t>(desc.Format));
-    if (shape.block_dim != 1) return false;
     out = {};
     switch (shape.block_bytes) {
     case 1: out.log = 0; break;
@@ -694,44 +712,84 @@ bool volume_layout(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, Volum
     out.block_w = kVolumeTile4K[out.log][0];
     out.block_h = kVolumeTile4K[out.log][1];
     out.block_d = kVolumeTile4K[out.log][2];
-    const std::uint64_t depth = std::max<UINT>(desc.DepthOrArraySize, 1);
-    out.tiles_x = std::uint32_t((desc.Width + out.block_w - 1) / out.block_w);
-    out.tiles_y = (desc.Height + out.block_h - 1) / out.block_h;
-    const std::uint64_t tiles_z = (depth + out.block_d - 1) / out.block_d;
-    out.size = std::uint64_t{out.tiles_x} * out.tiles_y * tiles_z * 4096;
-    return desc.Width && desc.Height;
+    const std::uint64_t width = desc.Width, height = desc.Height, depth = std::max<UINT>(desc.DepthOrArraySize, 1);
+    unsigned levels = 0;
+    while ((std::max({width, height, depth}) >> levels) > 0) ++levels;
+    const unsigned mips = desc.MipLevels ? desc.MipLevels : levels;
+    if (mips > levels) return false;
+    constexpr unsigned kMaxTail = 5;  // GetMaxNumMipsInTail for a 4 KiB thick block
+    const std::uint32_t tail_w = out.block_w, tail_h = out.block_h / 2;  // GetMipTailDim: 4 KiB thick halves h
+    unsigned first_tail = mips;
+    std::vector<std::uint64_t> sizes;
+    for (unsigned i = 0; i < mips; ++i) {
+        VolumeMip m;
+        const std::uint64_t pw = std::max<std::uint64_t>(1, width >> i), ph = std::max<std::uint64_t>(1, height >> i);
+        m.width = std::uint32_t((pw + shape.block_dim - 1) / shape.block_dim);
+        m.height = std::uint32_t((ph + shape.block_dim - 1) / shape.block_dim);
+        m.depth = std::uint32_t(std::max<std::uint64_t>(1, depth >> i));
+        if (mips > 1 && first_tail == mips && m.width <= tail_w && m.height <= tail_h && mips - i <= kMaxTail)
+            first_tail = i;
+        if (i >= first_tail) {
+            m.in_tail = true;
+            const unsigned entry = kMaxTail - 1 - (i - first_tail);
+            const std::uint32_t moff = entry > 6 ? (16u << entry) : (entry << 8);
+            std::uint32_t x = 0, y = 0;
+            for (unsigned bit = 0; bit < 6; ++bit) {
+                x |= ((moff >> (9 + 2 * bit)) & 1) << bit;
+                y |= ((moff >> (8 + 2 * bit)) & 1) << bit;
+            }
+            m.tail_x = x * kVolume256[out.log][0];
+            m.tail_y = y * kVolume256[out.log][1];
+            sizes.push_back(0);
+        } else {
+            m.blocks_x = (m.width + out.block_w - 1) / out.block_w;
+            const std::uint32_t blocks_y = (m.height + out.block_h - 1) / out.block_h;
+            sizes.push_back(std::uint64_t{m.blocks_x} * blocks_y * 4096);
+        }
+        out.mips.push_back(m);
+    }
+    std::uint64_t at = first_tail < mips ? 4096 : 0;
+    for (unsigned i = first_tail; i-- > 0;) {
+        out.mips[i].offset = at;
+        at += sizes[i];
+    }
+    out.chain = at;
+    out.size = at * ((depth + out.block_d - 1) / out.block_d);
+    return true;
 }
 
-bool detile_volume(const D3D12_RESOURCE_DESC& desc, const VolumeLayout& v, const std::uint8_t* base,
-                   std::vector<std::uint8_t>& linear, std::uint32_t& row_pitch, std::uint32_t& slice_pitch) {
-    const std::uint32_t w = std::uint32_t(desc.Width), h = desc.Height, d = std::max<UINT>(desc.DepthOrArraySize, 1);
-    const std::size_t eb = v.element_bytes;
-    row_pitch = std::uint32_t(w * eb);
-    slice_pitch = row_pitch * h;
-    linear.assign(std::size_t(slice_pitch) * d, std::uint8_t{0});
+// Element (x, y, z) of mip `m`: its byte offset in the volume
+std::uint64_t volume_element_offset(const VolumeLayout& v, const VolumeMip& m, std::uint32_t x, std::uint32_t y,
+                                    std::uint32_t z) {
     const auto& pattern = kVolumePattern4K[v.log];
-    // axis 0 x, 1 y, 2 z
-    const auto in_tile = [&](std::uint32_t value, int axis) {
-        std::uint32_t offset = 0;
-        for (int bit = 0; bit < 12; ++bit) {
-            const int s = pattern[bit];
-            const int source = axis == 0 ? (s > 0 && s < 100 ? s - 1 : -1)
-                             : axis == 1 ? (s < 0 ? -s - 1 : -1)
-                                         : (s >= 101 ? s - 101 : -1);
-            if (source >= 0 && (value >> source) & 1) offset |= 1u << bit;
-        }
-        return offset;
-    };
-    std::vector<std::uint32_t> x_off(w);
-    for (std::uint32_t x = 0; x < w; ++x) x_off[x] = (x / v.block_w) * 4096 + in_tile(x, 0);
-    for (std::uint32_t z = 0; z < d; ++z) {
-        const std::uint64_t z_base = std::uint64_t{z / v.block_d} * v.tiles_x * v.tiles_y * 4096 + in_tile(z, 2);
-        for (std::uint32_t y = 0; y < h; ++y) {
-            const std::uint64_t row = z_base + std::uint64_t{y / v.block_h} * v.tiles_x * 4096 + in_tile(y, 1);
-            std::uint8_t* out = linear.data() + std::size_t(z) * slice_pitch + std::size_t(y) * row_pitch;
-            for (std::uint32_t x = 0; x < w; ++x) std::memcpy(out + x * eb, base + row + x_off[x], eb);
-        }
+    const std::uint32_t tx = x + m.tail_x, ty = y + m.tail_y;
+    std::uint64_t in_block = 0;
+    for (int bit = 0; bit < 12; ++bit) {
+        const int s = pattern[bit];
+        const std::uint32_t value = s > 0 && s < 100 ? (tx >> (s - 1)) & 1 : s < 0 ? (ty >> (-s - 1)) & 1
+                                  : s >= 101 ? (z >> (s - 101)) & 1 : 0;
+        in_block |= std::uint64_t(value) << bit;
     }
+    const std::uint64_t slab = std::uint64_t{z / v.block_d} * v.chain;
+    if (m.in_tail) return slab + in_block;
+    return slab + m.offset + (std::uint64_t{y / v.block_h} * m.blocks_x + x / v.block_w) * 4096 + in_block;
+}
+
+// Mip `mip` of a volume as linear rows of elements, slices after each other
+bool detile_volume(const VolumeLayout& v, std::uint32_t mip, const std::uint8_t* base, std::uint64_t size,
+                   std::vector<std::uint8_t>& linear, std::uint32_t& row_pitch, std::uint32_t& slice_pitch) {
+    if (mip >= v.mips.size() || size < v.size) return false;
+    const VolumeMip& m = v.mips[mip];
+    const std::size_t eb = v.element_bytes;
+    row_pitch = std::uint32_t(m.width * eb);
+    slice_pitch = row_pitch * m.height;
+    linear.assign(std::size_t(slice_pitch) * m.depth, std::uint8_t{0});
+    for (std::uint32_t z = 0; z < m.depth; ++z)
+        for (std::uint32_t y = 0; y < m.height; ++y) {
+            std::uint8_t* out = linear.data() + std::size_t(z) * slice_pitch + std::size_t(y) * row_pitch;
+            for (std::uint32_t x = 0; x < m.width; ++x)
+                std::memcpy(out + x * eb, base + volume_element_offset(v, m, x, y, z), eb);
+        }
     return true;
 }
 
@@ -827,7 +885,7 @@ bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, s
                        const std::uint8_t* base, std::uint64_t size, std::vector<std::uint8_t>& linear,
                        std::uint32_t& row_pitch, std::uint32_t& slice_pitch) {
     if (VolumeLayout volume; volume_layout(desc, swizzle, volume))
-        return sub == 0 && size >= volume.size && detile_volume(desc, volume, base, linear, row_pitch, slice_pitch);
+        return detile_volume(volume, sub, base, size, linear, row_pitch, slice_pitch);
     ConsoleLayout layout;
     if (!console_layout(desc, swizzle, layout) || size < layout.size) return false;
     const std::size_t mips = layout.mips.size();
@@ -867,17 +925,11 @@ bool console_element_offset(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizz
                             std::uint32_t y, std::uint32_t z, std::uint64_t& offset, ElementExtent& extent) {
     extent = {};
     if (VolumeLayout v; volume_layout(desc, swizzle, v)) {
-        extent = {1, std::uint32_t(desc.Width), desc.Height, std::max<UINT>(desc.DepthOrArraySize, 1)};
-        if (mip != 0 || x >= extent.width || y >= extent.height || z >= extent.depth) return false;
-        const auto& pattern = kVolumePattern4K[v.log];
-        std::uint64_t in_tile = 0;
-        for (int bit = 0; bit < 12; ++bit) {
-            const int s = pattern[bit];
-            const std::uint32_t value = s > 0 && s < 100 ? (x >> (s - 1)) & 1 : s < 0 ? (y >> (-s - 1)) & 1
-                                      : s >= 101 ? (z >> (s - 101)) & 1 : 0;
-            in_tile |= std::uint64_t(value) << bit;
-        }
-        offset = ((std::uint64_t{z / v.block_d} * v.tiles_y + y / v.block_h) * v.tiles_x + x / v.block_w) * 4096 + in_tile;
+        if (mip >= v.mips.size()) return false;
+        const VolumeMip& m = v.mips[mip];
+        extent = {std::uint32_t(v.mips.size()), m.width, m.height, m.depth};
+        if (x >= m.width || y >= m.height || z >= m.depth) return false;
+        offset = volume_element_offset(v, m, x, y, z);
         return true;
     }
     ConsoleLayout layout;

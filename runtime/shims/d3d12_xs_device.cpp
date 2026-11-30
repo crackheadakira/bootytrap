@@ -1069,6 +1069,15 @@ HRESULT xs_get_frame_statistics(std::uint64_t token, std::uint32_t types, UINT* 
     constexpr std::uint32_t kEvent = 0x2, kPresent = 0x1000, kDisplay = 0x10000;
     constexpr std::size_t kEntry = 56, kUnion = 8;
     if (!count) return E_INVALIDARG;
+    // BOOTYTRAP_NO_FRAME_STATS=1: none available (S_FALSE), as before the statistics were answered
+    static const bool none = [] {
+        const char* v = std::getenv("BOOTYTRAP_NO_FRAME_STATS");
+        return v && *v == '1';
+    }();
+    if (none) {
+        *count = 0;
+        return S_FALSE;
+    }
     if (types & ~(kEvent | kPresent | kDisplay)) {
         const std::string key = "GetFrameStatisticsX types never produced: 0x" +
                                 [&] { char t[16]; std::snprintf(t, sizeof(t), "%x", types & ~(kEvent | kPresent | kDisplay)); return std::string(t); }();
@@ -1529,14 +1538,20 @@ std::string diag_resource(ID3D12Resource* r) {
     return text;
 }
 
-// A capture's readbacks stop at BOOTYTRAP_CAPTURE_MB (default 1024) of estimated texels: every target of two frames
-// was more than the run's memory (sp278: host memory up 130-300 MB every 250 ms until the run was killed)
-void diag_queue_dump(ID3D12Resource* r, const char* kind) {
-    if (!r) return;
+// BOOTYTRAP_CAPTURE_MB (default 1024): the readback memory one capture's title-texture dumps may take, and
+// separately its target snapshots. Every target of two frames was more than the run's memory (sp278: host memory up
+// 130-300 MB every 250 ms until the run was killed; sp283/sp285: 1.8 GB of snapshots, out of memory, nothing written)
+std::uint64_t diag_capture_budget() {
     static const std::uint64_t budget = [] {
         const char* v = std::getenv("BOOTYTRAP_CAPTURE_MB");
         return std::uint64_t(v && *v ? std::strtoull(v, nullptr, 10) : 1024) << 20;
     }();
+    return budget;
+}
+
+void diag_queue_dump(ID3D12Resource* r, const char* kind) {
+    if (!r) return;
+    const std::uint64_t budget = diag_capture_budget();
     static std::uint64_t queued_bytes = 0;
     std::lock_guard lock(g_diag_mutex);
     for (void* q : g_diag_queued)
@@ -1776,6 +1791,50 @@ void diag_tables(const Probe& probe) {
 }
 
 void diag_queue_title_textures();
+
+// Swizzled 3D and array title textures with no console layout here (make_title_texture copies them as linear): each
+// capture writes their bytes as the first fill read them (the title releases the pages later: sp288 faulted reading
+// them at the capture), raw_title_<va>_<w>x<h>x<d>_f<format>_m<mips>_s<swizzle>_<bytes>.bin, for working the layout
+// out offline.
+struct UnlaidTitle {
+    std::uint64_t va, size;
+    D3D12_RESOURCE_DESC desc;
+    std::uint32_t swizzle;
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes;  // from the first fill
+};
+std::mutex g_unlaid_mutex;
+std::vector<UnlaidTitle> g_unlaid_titles;
+
+void note_unlaid_title_bytes(std::uint64_t va, const std::uint8_t* bytes, std::uint64_t size) {
+    std::lock_guard lock(g_unlaid_mutex);
+    for (UnlaidTitle& t : g_unlaid_titles)
+        if (t.va == va && !t.bytes)
+            t.bytes = std::make_shared<const std::vector<std::uint8_t>>(
+                bytes, bytes + std::min<std::uint64_t>(size, 64ull << 20));
+}
+
+void diag_write_unlaid_titles(const std::string& dir) {
+    std::vector<UnlaidTitle> titles;
+    {
+        std::lock_guard lock(g_unlaid_mutex);
+        titles = g_unlaid_titles;
+    }
+    for (const UnlaidTitle& t : titles) {
+        char name[200];
+        std::snprintf(name, sizeof(name), "raw_title_%llx_%llux%ux%u_f%u_m%u_s%u_%llu.bin", (unsigned long long)t.va,
+                      (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.DepthOrArraySize),
+                      unsigned(t.desc.Format), unsigned(t.desc.MipLevels), t.swizzle, (unsigned long long)t.size);
+        if (!t.bytes) {
+            bootytrap::diag::log("RAW %s: not filled yet", name);
+            continue;
+        }
+        if (FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb")) {
+            std::fwrite(t.bytes->data(), 1, t.bytes->size(), f);
+            std::fclose(f);
+        }
+        bootytrap::diag::log("RAW %s written", name);
+    }
+}
 
 // DEBUG, uncommitted: the 1.0.2.1 executable's movie manager (FUN_143a1ac50): instances at 0x149165b98, 0x940
 // bytes each, their count at 0x149187418; per instance the player (+8), active (+0x694), request (+0x698, the movie
@@ -2135,6 +2194,13 @@ void diag_after_present() {
         std::lock_guard lock(g_diag_mutex);
         const std::uint64_t now = dg::frame();
         if (!dg::selected(now)) g_diag_queued.clear();
+        static std::string unlaid_dir;
+        if (dg::selected(now) && unlaid_dir != dg::state().dir) {
+            unlaid_dir = dg::state().dir;
+            g_diag_mutex.unlock();
+            diag_write_unlaid_titles(unlaid_dir);
+            g_diag_mutex.lock();
+        }
         if (dg::selected(now) && !g_diag_titles_dumped && diag_title_textures_wanted()) {
             g_diag_titles_dumped = true;
             g_diag_mutex.unlock();
@@ -2186,6 +2252,24 @@ void diag_snapshot_targets(Probe* self, ID3D12GraphicsCommandList* l) {
         buffer.MipLevels = 1;
         buffer.SampleDesc.Count = 1;
         buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        // The capture's snapshot memory (diag_capture_budget): later snapshots are skipped and named in the log
+        bool room = true;
+        {
+            static std::uint64_t used = 0, capture = ~0ull;
+            const auto& frames = bootytrap::diag::state().frames;
+            const std::uint64_t first = frames.empty() ? 0 : frames.front();
+            std::lock_guard lock(g_diag_mutex);
+            if (capture != first) capture = first, used = 0;
+            room = used + total <= diag_capture_budget();
+            if (room) used += total;
+        }
+        if (!room) {
+            bootytrap::diag::log("SKIP L%u %s %p: %llu bytes over BOOTYTRAP_CAPTURE_MB", self->id,
+                                 (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? "ds" : "rt",
+                                 static_cast<void*>(target), (unsigned long long)total);
+            device->Release();
+            continue;
+        }
         const bool made = total && total <= (256ull << 20) &&
                           SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
                                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
@@ -5753,8 +5837,11 @@ TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D1
             static std::atomic<int> said{0};
             if (said.fetch_add(1, std::memory_order_relaxed) < 8)
                 BT_WARN("d3d12_xs", "3D/array title texture 0x%llx %llux%ux%u format %u mips %u: swizzle %u has no layout, "
-                        "copied as linear\n", (unsigned long long)va, (unsigned long long)desc.Width, desc.Height,
-                        unsigned(desc.DepthOrArraySize), unsigned(desc.Format), desc.MipLevels, swizzle);
+                        "copied as linear (%llu bytes)\n", (unsigned long long)va, (unsigned long long)desc.Width,
+                        desc.Height, unsigned(desc.DepthOrArraySize), unsigned(desc.Format), desc.MipLevels, swizzle,
+                        (unsigned long long)size);
+            std::lock_guard lock(list_probe::g_unlaid_mutex);
+            if (list_probe::g_unlaid_titles.size() < 64) list_probe::g_unlaid_titles.push_back({va, size, desc, swizzle, nullptr});
         }
         swizzle = 0;
     }
@@ -5873,6 +5960,8 @@ void upload_title_texture(const TitleTexture& t) {
         if (!read_gpu_view(t.va, t.size, t.gpu_pages, gathered)) return;
         bytes = gathered.data();
     }
+    if (t.uploads == 1 && !t.swizzle && (t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || t.desc.DepthOrArraySize > 1))
+        list_probe::note_unlaid_title_bytes(t.va, bytes, t.size);
     // 3D textures and arrays: console_layout (xg_xs.cpp) detiles only single-slice 2D textures, so their swizzle mode
     // and size are logged for the work on their layout (sp22: the 17x17x17 colour-grading LUTs came out in Z order).
     if ((t.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || t.desc.DepthOrArraySize > 1) && t.desc.Width > 1 &&
