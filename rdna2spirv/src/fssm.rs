@@ -5,6 +5,8 @@ pub const MAGIC: &[u8; 4] = b"FSSM";
 pub const TABLE_OFFSET: usize = 0x138;
 pub const RECORD_SIZE: usize = 8;
 pub const RECORD_KIND: u8 = 6;
+pub const OUTPUT_TABLE_OFFSET: usize = 0x1DC;
+pub const OUTPUT_RECORD_SIZE: usize = 6;
 pub const FLAG_FP16: u8 = 0x10;
 pub const READ_MASK: u8 = 0x03;
 /// v_interp_mov_f32: a flat input.
@@ -37,6 +39,21 @@ pub fn pixel_inputs(blob: &[u8]) -> Vec<PixelInput> {
             flags: r[7],
         });
         offset += RECORD_SIZE;
+    }
+    out
+}
+
+/// The vertex/mesh output table at 0x1DC: 6-byte records (kind 6, 7 a clip and 8 a cull distance register), byte 1
+/// the output register, byte 2 the param it is exported to. The console links PS inputs to params by register.
+pub fn param_registers(blob: &[u8]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    if blob.len() < 4 || &blob[..4] != MAGIC {
+        return out;
+    }
+    let mut offset = OUTPUT_TABLE_OFFSET;
+    while offset + OUTPUT_RECORD_SIZE <= blob.len() && matches!(blob[offset], 6..=8) {
+        out.push((u32::from(blob[offset + 2]), u32::from(blob[offset + 1])));
+        offset += OUTPUT_RECORD_SIZE;
     }
     out
 }
