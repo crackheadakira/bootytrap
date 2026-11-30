@@ -986,65 +986,28 @@ private:
         return write_destination(e, bytes.data(), bytes.size());
     }
 
-    // BC7's built-in history from the player's own calibration: <BOOTYTRAP_BCPACK_HISTORY>/bc7_history.bin, written by
-    // tools/bcpack_history_bin.py from tools/bcpack_history_calib.py's bc7.json. Null without it: BC7 then decodes
-    // references into the history from zero, and the blocks that use them come out wrong.
-    static const bootytrap::bcpack::Bc7History* bc7_history() {
-        static const bootytrap::bcpack::Bc7History* loaded = [] () -> const bootytrap::bcpack::Bc7History* {
-            const char* dir = std::getenv("BOOTYTRAP_BCPACK_HISTORY");
-            if (!dir || !*dir) {
-                BT_INFO("dstorage", "no BOOTYTRAP_BCPACK_HISTORY: BC7 decodes without its built-in history\n");
-                return nullptr;
-            }
-            const std::string path = std::string(dir) + "\\bc7_history.bin";
-            auto* history = new bootytrap::bcpack::Bc7History;
-            char magic[4] = {};
-            std::FILE* f = std::fopen(path.c_str(), "rb");
-            const bool read = f && std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "BC7H", 4) == 0 &&
-                              std::fread(history, 1, sizeof(*history), f) == sizeof(*history);
-            if (f) std::fclose(f);
-            if (!read) {
-                delete history;
-                BT_WARN("dstorage", "%s could not be read: BC7 decodes without its built-in history\n",
-                             path.c_str());
-                return nullptr;
-            }
-            BT_INFO("dstorage", "BC7 history from %s\n", path.c_str());
-            return history;
+    // BOOTYTRAP_BCPACK_DUMP=N: the first N requests of each BC format, packed input and decoded blocks, into
+    // <BOOTYTRAP_CAPTURE_DIR>\\bcpack\\bc<format>_<n>.{packed,blocks}, to check the decoder against others offline
+    static void dump_bcpack(int codec, const std::vector<uint8_t>& packed, const std::vector<uint8_t>& blocks, bool ok) {
+        static const int wanted = [] {
+            const char* v = std::getenv("BOOTYTRAP_BCPACK_DUMP");
+            return v && *v ? std::atoi(v) : 0;
         }();
-        return loaded;
-    }
-
-    // BC6H's built-in history from the player's calibration: <BOOTYTRAP_BCPACK_HISTORY>/bc6h_history.bin, written by
-    // tools/bcpack_history_bin.py from bc6h.json. Without it BC6H decodes with unknown entries as zero.
-    static const bootytrap::bcpack::Bc6hHistory* bc6h_history() {
-        static const bootytrap::bcpack::Bc6hHistory* loaded = []() -> const bootytrap::bcpack::Bc6hHistory* {
-            const char* dir = std::getenv("BOOTYTRAP_BCPACK_HISTORY");
-            if (!dir || !*dir) return nullptr;
-            const std::string path = std::string(dir) + "\\bc6h_history.bin";
-            FILE* f = std::fopen(path.c_str(), "rb");
-            if (!f) {
-                BT_INFO("dstorage", "no %s: BC6H decodes without its built-in history\n", path.c_str());
-                return nullptr;
+        if (wanted <= 0) return;
+        static std::atomic<int> counts[8];
+        const int n = counts[codec & 7].fetch_add(1, std::memory_order_relaxed);
+        if (n >= wanted) return;
+        const char* root = std::getenv("BOOTYTRAP_CAPTURE_DIR");
+        if (!root || !*root) return;
+        const std::string dir = std::string(root) + "\\bcpack";
+        CreateDirectoryA(dir.c_str(), nullptr);
+        const std::string base = dir + "\\bc" + std::to_string(codec) + "_" + std::to_string(n);
+        for (const auto& [ext, bytes] : {std::pair<const char*, const std::vector<uint8_t>*>{".packed", &packed},
+                                         {ok ? ".blocks" : ".failed", &blocks}})
+            if (std::FILE* f = std::fopen((base + ext).c_str(), "wb")) {
+                std::fwrite(bytes->data(), 1, bytes->size(), f);
+                std::fclose(f);
             }
-            auto* history = new bootytrap::bcpack::Bc6hHistory;
-            char magic[4] = {};
-            bool ok = std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "BC6H", 4) == 0;
-            for (int e = 0; ok && e < 256; ++e)
-                for (int c = 0; ok && c < 3; ++c)
-                    ok = std::fread(history->endpoints[e][c], 2, 4, f) == 4;
-            ok = ok && std::fread(history->indices, 1, sizeof(history->indices), f) == sizeof(history->indices) &&
-                 std::fread(history->endpoint_class, 1, 256, f) == 256 && std::fread(history->index_class, 1, 256, f) == 256;
-            std::fclose(f);
-            if (!ok) {
-                BT_WARN("dstorage", "%s is not a BC6H history file; BC6H decodes without it\n", path.c_str());
-                delete history;
-                return nullptr;
-            }
-            BT_INFO("dstorage", "BC6H history from %s\n", path.c_str());
-            return history;
-        }();
-        return loaded;
     }
 
     // A BCPack request (BC1, BC3, BC4, BC5, BC6H, BC7): the chunk is rebuilt into standard BCn blocks on the CPU
@@ -1065,14 +1028,12 @@ private:
         if (const HRESULT hr = read_source(e, packed); FAILED(hr)) return hr;
         std::vector<uint8_t> blocks(r.DestinationSize);
         const bootytrap::bcpack::Result result =
-            bootytrap::bcpack::decode(packed.data(), packed.size(), codec, blocks.data(), blocks.size(),
-                                    codec == 7 ? bc7_history() : nullptr, codec == 6 ? bc6h_history() : nullptr);
+            bootytrap::bcpack::decode(packed.data(), packed.size(), codec, blocks.data(), blocks.size());
+        dump_bcpack(codec, packed, blocks, result.ok);
         if (!result.ok) {
             log_once("bcpack-error", "a BCPack chunk did not decode (E_FAIL)");
             return E_FAIL;
         }
-        if (result.unknown) log_once("bcpack-unknown", "BCPack blocks from unknown built-in history decoded from neutral endpoints");
-        if (result.inconsistent) log_once("bcpack-inconsistent", "BC6H/BC7 blocks failing their anchor or p-bit check kept as rebuilt");
         log_once("bcpack", "BCPack BC1/BC3/BC4/BC5/BC6H/BC7 requests are decoded on the CPU");
         return write_destination(e, blocks.data(), blocks.size());
     }
