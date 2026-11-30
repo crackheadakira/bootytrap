@@ -39,6 +39,9 @@ struct Tally {
 
     /// Every refusal in full, with --why
     why: Option<Vec<(String, String)>>,
+
+    /// Programs translated with something they read not provided (front::Source::notes)
+    notes: Vec<(String, String)>,
 }
 
 impl Tally {
@@ -83,6 +86,9 @@ fn one(
         Ok(s) => s,
         Err(e) => return t.lock().unwrap().refuse(format!("input: {}", e.0), &name),
     };
+    for n in &src.notes {
+        t.lock().unwrap().notes.push((name.clone(), n.clone()));
+    }
     let built = std::panic::catch_unwind(|| range::build(&src.code, src.wave64, src.vgprs));
     let (program, structured) = match built {
         Ok(Ok(x)) => x,
@@ -275,8 +281,10 @@ fn produce(
     });
     let mut why: BTreeMap<String, usize> = BTreeMap::new();
     let (mut ok, mut total) = (0, 0);
-    for (name, r) in results.into_inner().unwrap() {
+    let mut notes = Vec::new();
+    for (name, r, n) in results.into_inner().unwrap() {
         total += 1;
+        notes.extend(n.into_iter().map(|n| (name.clone(), n)));
         match r {
             Ok(entry) => {
                 ok += 1;
@@ -304,6 +312,13 @@ fn produce(
     for (w, n) in why.iter().take(25) {
         println!("  {n:6}  {w}");
     }
+    if !notes.is_empty() {
+        notes.sort();
+        println!("notes: {} (translated, but reading what the translation does not provide)", notes.len());
+        for (name, note) in &notes {
+            println!("  {name}: {note}");
+        }
+    }
     0
 }
 
@@ -312,15 +327,17 @@ fn produce_one(
     out: &std::path::Path,
     validate: bool,
     modules: bool,
-) -> (String, Result<serde_json::Value, String>) {
+) -> (String, Result<serde_json::Value, String>, Vec<String>) {
     let name = std::path::Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(path)
         .to_owned();
     let spv = out.join(format!("{name}.spv"));
+    let notes = std::cell::RefCell::new(Vec::new());
     let r = (|| {
         let src = front::load(path).map_err(|e| format!("input: {}", e.0))?;
+        notes.borrow_mut().clone_from(&src.notes);
         let (program, s) = emit::build(&src)?;
         let emitted = std::panic::catch_unwind(|| emit::translate_built(&src, &program, &s))
             .map_err(|_| "panic".to_string())??;
@@ -374,7 +391,7 @@ fn produce_one(
     if r.is_err() && modules {
         let _ = std::fs::remove_file(&spv);
     }
-    (name, r)
+    (name, r, notes.into_inner())
 }
 
 fn main() {
@@ -519,6 +536,12 @@ fn main() {
     refused.sort_by(|a, b| b.1.0.cmp(&a.1.0));
     for (why, (n, example)) in refused {
         println!("  {n:>6}  {why}  (e.g. {example})");
+    }
+    if !t.notes.is_empty() {
+        println!("notes: {} (translated, but reading what the translation does not provide)", t.notes.len());
+        for (name, note) in &t.notes {
+            println!("  {name}: {note}");
+        }
     }
     for (name, full) in t.why.unwrap_or_default() {
         println!("{name}: {full}");

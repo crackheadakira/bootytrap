@@ -20,6 +20,9 @@ pub struct Source {
     pub vs: Option<Vs>,
     pub gs: Option<Gs>,
     pub ms: Option<Ms>,
+
+    /// What the program reads that the translation does not provide, for the report (not a refusal)
+    pub notes: Vec<String>,
 }
 
 /// The push-block slot a user SGPR is read from. The console starts a mesh shader's root data at s16 and every other
@@ -341,7 +344,12 @@ pub fn load(path: &str) -> Result<Source, Unsupported> {
     } else {
         None
     };
+    let notes = match &cs {
+        Some(c) if c.tg_size => tg_size_unfilled(&lst, c.user_sgprs + c.tgid.len() as u32).into_iter().collect(),
+        _ => Vec::new(),
+    };
     Ok(Source {
+        notes,
         name: lst.name,
         stage,
         wave64,
@@ -438,6 +446,7 @@ pub fn compute_of_text(
         vs: None,
         gs: None,
         ms: None,
+        notes: Vec::new(),
     })
 }
 
@@ -483,4 +492,64 @@ pub fn listings(dir: &Path) -> Vec<String> {
         .unwrap_or_default();
     out.sort();
     out
+}
+
+/// The TG_SIZE bits the translation fills (emit::compute tg_size): wave count [5:0], wave index [11:6] and [24:20]
+pub const TG_SIZE_FILLED: u32 = 0x01f0_0fff;
+
+/// A bit-field read of the TG_SIZE SGPR (s_bfe, s_and or s_lshr with a literal) outside TG_SIZE_FILLED, up to the
+/// first write of that SGPR. The wave32 FSPX 9dc4fd9f read its wave index from [24:20] when only [11:6] was filled:
+/// both waves shared one LDS half (sp344).
+fn tg_size_unfilled(lst: &listing::Listing, sgpr: u32) -> Option<String> {
+    let covers = |tok: &str| -> bool {
+        let tok = tok.trim();
+        if let Some(r) = tok.strip_prefix("s[").and_then(|t| t.strip_suffix(']')) {
+            let mut it = r.split(':').map(|x| x.parse::<u32>().ok());
+            if let (Some(Some(a)), Some(Some(b))) = (it.next(), it.next()) {
+                return (a..=b).contains(&sgpr);
+            }
+            return false;
+        }
+        tok.strip_prefix('s').and_then(|x| x.parse::<u32>().ok()) == Some(sgpr)
+    };
+    let literal = |tok: &str| -> Option<u32> {
+        let tok = tok.trim();
+        match tok.strip_prefix("0x") {
+            Some(h) => u32::from_str_radix(h, 16).ok(),
+            None => tok.parse::<i64>().ok().map(|v| v as u32),
+        }
+    };
+    for line in &lst.insns {
+        let ops: Vec<&str> = line.operands.split(',').map(str::trim).collect();
+        let reads = ops.iter().skip(1).any(|t| covers(t));
+        let bits = if !reads {
+            None
+        } else {
+            match line.op.as_str() {
+                "s_bfe_u32" | "s_bfe_i32" if covers(ops[1]) => ops.get(2).and_then(|t| literal(t)).map(|f| {
+                    let (offset, width) = (f & 31, (f >> 16) & 0x7f);
+                    let field = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                    field.checked_shl(offset).unwrap_or(0)
+                }),
+                "s_and_b32" => ops.iter().skip(1).find_map(|t| literal(t)),
+                "s_lshr_b32" if covers(ops[1]) => ops.get(2).and_then(|t| literal(t)).map(|n| u32::MAX << (n & 31)),
+                _ => None,
+            }
+        };
+        if let Some(bits) = bits {
+            if bits & !TG_SIZE_FILLED != 0 {
+                return Some(format!(
+                    "TG_SIZE bits 0x{:08x} read, 0x{:08x} not filled ({} {})",
+                    bits,
+                    bits & !TG_SIZE_FILLED,
+                    line.op,
+                    line.operands.trim()
+                ));
+            }
+        }
+        if ops.first().is_some_and(|t| covers(t)) && !line.op.starts_with("s_cmp") && !line.op.starts_with("s_bitcmp") {
+            return None;
+        }
+    }
+    None
 }
