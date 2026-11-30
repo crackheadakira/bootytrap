@@ -327,6 +327,10 @@ fn tg_size_wave_index_in_both_fields() {
     let mem = run(&m, 64, 32, &out_push(), HashMap::new());
     for (i, lane) in lanes(&mem, 64, 4).iter().enumerate() {
         let wave = (i / 32) as u32;
-        assert_eq!(lane[..3], [Some(wave), Some(wave << 6), Some(2)], "lane {i}");
+        assert_eq!(
+            lane[..3],
+            [Some(wave), Some(wave << 6), Some(2)],
+            "lane {i}"
+        );
     }
 }

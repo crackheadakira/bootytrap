@@ -314,7 +314,10 @@ fn produce(
     }
     if !notes.is_empty() {
         notes.sort();
-        println!("notes: {} (translated, but reading what the translation does not provide)", notes.len());
+        println!(
+            "notes: {} (translated, but reading what the translation does not provide)",
+            notes.len()
+        );
         for (name, note) in &notes {
             println!("  {name}: {note}");
         }
@@ -538,7 +541,10 @@ fn main() {
         println!("  {n:>6}  {why}  (e.g. {example})");
     }
     if !t.notes.is_empty() {
-        println!("notes: {} (translated, but reading what the translation does not provide)", t.notes.len());
+        println!(
+            "notes: {} (translated, but reading what the translation does not provide)",
+            t.notes.len()
+        );
         for (name, note) in &t.notes {
             println!("  {name}: {note}");
         }

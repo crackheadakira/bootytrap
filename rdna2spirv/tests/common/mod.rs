@@ -13,7 +13,13 @@ pub fn translate(name: &str, threads: u32, wave64: bool, user_sgprs: u32) -> Vec
 }
 
 /// translate, with the TG_SIZE system SGPR after the user SGPRs and TGID_X when `tg_size`
-pub fn translate_with(name: &str, threads: u32, wave64: bool, user_sgprs: u32, tg_size: bool) -> Vec<u32> {
+pub fn translate_with(
+    name: &str,
+    threads: u32,
+    wave64: bool,
+    user_sgprs: u32,
+    tg_size: bool,
+) -> Vec<u32> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(format!("{name}.s"));
