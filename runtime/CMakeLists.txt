@@ -1642,7 +1642,7 @@ if(TARGET Vulkan::Headers)
         "extern const unsigned int kOverlayFontSize = ${bootytrap_font_size};\n")
     endif()
 
-    add_library(gta6rt_d3d12_com STATIC d3d12/com/d3d12_com.cpp ${BT_VK_DEVICE_SOURCES} ${BT_XS_DEVICE_SOURCES} d3d12/xs/xbox_present.cpp
+    add_library(gta6rt_d3d12_com STATIC d3d12/com/d3d12_com.cpp d3d12/com/command_list.cpp ${BT_VK_DEVICE_SOURCES} ${BT_XS_DEVICE_SOURCES} d3d12/xs/xbox_present.cpp
                 platform/dxgi_com.cpp diag/debug_overlay.cpp ${BOOTYTRAP_OVERLAY_FONT_CPP} ${BOOTYTRAP_STUBS})   # d3d12_vulkan_device.cpp reads the PC device behind the proxy (#224)
     target_include_directories(gta6rt_d3d12_com PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(gta6rt_d3d12_com PUBLIC Vulkan::Headers gta6rt_root_signature PRIVATE gta6rt_imgui)
