@@ -1252,14 +1252,22 @@ struct Probe {
     void* pipeline = nullptr;          // the last SetPipelineState
     D3D12_VERTEX_BUFFER_VIEW vb0{};    // the vertex buffer in slot 0
     bool diag = false;                 // recorded during a frame the diagnostic run logs (src/diag_log.h)
-    std::vector<ID3D12Resource*> diag_targets;  // render and depth targets a diag list bound, snapshot at its Close
+    // render and depth targets a diag list bound with the subresource their view writes, snapshot at its Close
+    std::vector<std::pair<ID3D12Resource*, UINT>> diag_targets;
     ID3D12Resource* diag_rt0 = nullptr;  // the render target in slot 0, snapshot after each draw (diag_snapshot_draw)
+    UINT diag_rt0_sub = 0;
     D3D12_INDEX_BUFFER_VIEW diag_ib{};   // the views small indexed draws print their vertices from
     D3D12_VERTEX_BUFFER_VIEW diag_vb0{};
     unsigned diag_draws = 0;             // draws this diag list recorded
     bool diag_steps = false;             // BOOTYTRAP_CAPTURE_STEPS matched a pipeline in this list
     unsigned diag_step_snaps = 0;
     bool snap_forced = false;            // BOOTYTRAP_SNAPSHOT_FIRST picked this list (snapshot_first)
+    bool snap_only_hit = false;          // a BOOTYTRAP_CAPTURE_ONLY pipeline ran in this list
+    std::vector<ID3D12Resource*> diag_images;          // images this diag list's steps read (references), snapshot at close
+    std::unordered_set<std::uint64_t> diag_seen_images;  // their image addresses
+    std::unordered_map<std::uint64_t, unsigned> diag_seen_tables;  // table VA -> the step that logged it
+    unsigned diag_steps_done = 0;                      // draws and dispatches of this diag list so far
+    std::unordered_set<std::uint64_t> diag_step_images;  // images snapshot before the current step (exact inputs)
 };
 
 // The descriptors copied for a table `parameter` of `root` binds: what its ranges reach, and at least
@@ -1587,14 +1595,19 @@ struct DiagDump {
     ID3D12Resource* resource;  // a reference
     std::string name;
     std::uint64_t due;  // the present count at which it is read back
-    // A render or depth target's snapshot, copied into this readback buffer by its list (diag_snapshot_targets):
-    // the target as that list left it, read back on the CPU without waiting for the queue.
-    ID3D12Resource* readback = nullptr;  // a reference
+    // A render or depth target's snapshot, copied by its list (diag_snapshot_targets) into the capture's readback
+    // arena at footprint.Offset: the target as that list left it, read back on the CPU without waiting for the queue.
+    ID3D12Resource* readback = nullptr;  // the arena (diag_arena), not a reference
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT rows = 0;
     UINT64 row_bytes = 0;
     UINT width = 0, height = 0;  // a cropped snapshot's size (0: the whole resource)
     std::string when = "snapshot at the list's end";
+    // The capture pool (diag_pool_*): the list that records the copy, and the fence value its submission signals
+    // (0 until submitted); the readback's bytes, counted against BOOTYTRAP_CAPTURE_POOL_MB until written
+    unsigned list = 0;
+    std::uint64_t submitted = 0;
+    std::uint64_t bytes = 0;
 };
 
 // Writes a snapshot's bytes (tightly packed rows) to `file` and summarises them as diag_dump_resource does.
@@ -1609,7 +1622,7 @@ bool diag_write_snapshot(const DiagDump& d, const std::string& file, std::string
     std::vector<std::uint8_t> bytes(std::size_t(d.row_bytes * d.rows));
     for (UINT r = 0; r < d.rows; ++r)
         std::memcpy(bytes.data() + r * d.row_bytes,
-                    static_cast<const std::uint8_t*>(mapped) + std::size_t(r) * d.footprint.Footprint.RowPitch,
+                    static_cast<const std::uint8_t*>(mapped) + d.footprint.Offset + std::size_t(r) * d.footprint.Footprint.RowPitch,
                     std::size_t(d.row_bytes));
     const D3D12_RANGE none{0, 0};
     d.readback->Unmap(0, &none);
@@ -1645,7 +1658,170 @@ bool diag_write_snapshot(const DiagDump& d, const std::string& file, std::string
     return true;
 }
 std::mutex g_diag_mutex;
+
 std::vector<DiagDump> g_diag_dumps;
+
+// The capture pool: readback snapshots are written as soon as the GPU has run the submission that holds their copies
+// (a fence the queue signals after each ExecuteCommandLists with captured lists, diag_pool_submitted), and their
+// range of the arena given back; a new snapshot waits for room while written-to-be snapshots are in flight, then is
+// skipped. One readback buffer of BOOTYTRAP_CAPTURE_POOL_MB (default 1024), made at the first snapshot and kept,
+// bounds the readback memory whatever the capture's size: sp326, sp329, sp330 ran out of memory holding every
+// snapshot until three frames later, and sp337 with a buffer per snapshot, whose memory a release only queues for
+// deletion (buffers host +3 GiB in 25 s with at most 1 GiB of snapshots counted).
+ID3D12Fence* g_diag_pool_fence = nullptr;
+std::uint64_t g_diag_pool_value = 0;
+std::condition_variable g_diag_pool_cv;
+std::uint64_t diag_pool_limit() {
+    static const std::uint64_t limit = [] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_POOL_MB");
+        return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 1024) << 20;
+    }();
+    return limit;
+}
+
+struct DiagArena {
+    ID3D12Resource* buffer = nullptr;
+    bool failed = false;
+    std::map<std::uint64_t, std::uint64_t> free;  // offset -> bytes, coalesced
+    std::uint64_t used = 0;
+};
+DiagArena g_diag_arena;  // g_diag_mutex
+
+// With g_diag_mutex held: the first free range that fits, placement-aligned. ~0 when none does.
+std::uint64_t diag_arena_take_locked(std::uint64_t bytes) {
+    constexpr std::uint64_t align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+    bytes = (bytes + align - 1) / align * align;
+    for (auto it = g_diag_arena.free.begin(); it != g_diag_arena.free.end(); ++it) {
+        if (it->second < bytes) continue;
+        const std::uint64_t offset = it->first, left = it->second - bytes;
+        g_diag_arena.free.erase(it);
+        if (left) g_diag_arena.free[offset + bytes] = left;
+        g_diag_arena.used += bytes;
+        return offset;
+    }
+    return ~0ull;
+}
+
+void diag_arena_give(std::uint64_t offset, std::uint64_t bytes) {
+    constexpr std::uint64_t align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+    bytes = (bytes + align - 1) / align * align;
+    {
+        std::lock_guard lock(g_diag_mutex);
+        auto it = g_diag_arena.free.emplace(offset, bytes).first;
+        if (const auto next = std::next(it); next != g_diag_arena.free.end() && it->first + it->second == next->first) {
+            it->second += next->second;
+            g_diag_arena.free.erase(next);
+        }
+        if (it != g_diag_arena.free.begin())
+            if (const auto previous = std::prev(it); previous->first + previous->second == it->first) {
+                previous->second += it->second;
+                g_diag_arena.free.erase(it);
+            }
+        g_diag_arena.used -= std::min(bytes, g_diag_arena.used);
+    }
+    g_diag_pool_cv.notify_all();
+}
+
+// A written snapshot: its arena range back, its resource released
+void diag_snapshot_done(const DiagDump& d) {
+    if (d.readback && d.bytes) diag_arena_give(d.footprint.Offset, d.bytes);
+    d.resource->Release();
+}
+
+// A range of the arena for `bytes`, waiting while submitted snapshots are being written (up to
+// BOOTYTRAP_CAPTURE_POOL_WAIT_S, default 10: a capture is slow anyway, a skipped snapshot is lost). ~0 when skipped.
+std::uint64_t diag_arena_take(ID3D12Device* device, std::uint64_t bytes) {
+    std::unique_lock lock(g_diag_mutex);
+    if (!g_diag_arena.buffer && !g_diag_arena.failed) {
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC buffer{};
+        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        buffer.Width = diag_pool_limit();
+        buffer.Height = 1;
+        buffer.DepthOrArraySize = 1;
+        buffer.MipLevels = 1;
+        buffer.SampleDesc.Count = 1;
+        buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                      nullptr, IID_PPV_ARGS(&g_diag_arena.buffer)))) {
+            g_diag_arena.free[0] = buffer.Width;
+        } else {
+            g_diag_arena.failed = true;
+            BT_WARN("capture", "readback arena of %llu MiB not made: no snapshots\n",
+                    (unsigned long long)(buffer.Width >> 20));
+        }
+    }
+    if (!g_diag_arena.buffer || bytes > diag_pool_limit()) return ~0ull;
+    const auto in_flight = [] {
+        for (const DiagDump& x : g_diag_dumps)
+            if (x.readback && x.submitted) return true;
+        return false;
+    };
+    static const auto pool_wait = std::chrono::milliseconds([] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_POOL_WAIT_S");
+        return std::int64_t((v ? std::atof(v) : 10.0) * 1000);
+    }());
+    std::uint64_t offset = ~0ull;
+    g_diag_pool_cv.wait_for(lock, pool_wait, [&] {
+        offset = diag_arena_take_locked(bytes);
+        return offset != ~0ull || !in_flight();
+    });
+    return offset;
+}
+
+// Writes the readback snapshots whose submissions the GPU has finished, and frees their pool memory
+void diag_pool_writer() {
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!g_diag_pool_fence) continue;
+        const std::uint64_t done = g_diag_pool_fence->GetCompletedValue();
+        std::vector<DiagDump> ready;
+        {
+            std::lock_guard lock(g_diag_mutex);
+            for (auto it = g_diag_dumps.begin(); it != g_diag_dumps.end();)
+                if (it->readback && it->submitted && it->submitted <= done) ready.push_back(*it), it = g_diag_dumps.erase(it);
+                else ++it;
+        }
+        if (ready.empty()) continue;
+        const std::string dir = bootytrap::diag::state().dir;
+        for (const DiagDump& d : ready) {
+            std::string summary;
+            diag_write_snapshot(d, dir + "\\" + d.name + ".raw", summary);
+            bootytrap::diag::log("DUMP %s: %s", d.name.c_str(), summary.c_str());
+            diag_snapshot_done(d);
+        }
+    }
+}
+
+// After an ExecuteCommandLists that holds captured lists: the queue signals the pool fence, and those lists'
+// snapshots wait for that value
+void diag_pool_submitted(ID3D12CommandQueue* queue, const std::vector<unsigned>& lists) {
+    if (!queue || lists.empty()) return;
+    static std::mutex signal_mutex;
+    std::lock_guard sl(signal_mutex);
+    if (!g_diag_pool_fence) {
+        // On the real device behind the Xbox proxy: the real queue cannot signal a proxy fence (sp332: "fence proxy
+        // refuses ...", Signal failed, nothing was ever written)
+        ID3D12Device* device = nullptr;
+        if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
+        ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
+        const HRESULT hr = (real ? real : device)->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_diag_pool_fence));
+        device->Release();
+        if (FAILED(hr)) BT_WARN("capture", "pool fence not created (0x%08lx): snapshots wait for the dump queue\n", (unsigned long)hr);
+        if (FAILED(hr)) return;
+        std::thread(diag_pool_writer).detach();
+    }
+    const std::uint64_t value = ++g_diag_pool_value;
+    if (FAILED(queue->Signal(g_diag_pool_fence, value))) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) BT_WARN("capture", "pool fence Signal failed: snapshots wait for the dump queue\n");
+        return;
+    }
+    std::lock_guard lock(g_diag_mutex);
+    for (DiagDump& d : g_diag_dumps)
+        if (d.readback && !d.submitted && std::find(lists.begin(), lists.end(), d.list) != lists.end())
+            d.submitted = value;
+}
 std::atomic<std::uint64_t> g_diag_draw_bytes{0};  // readback memory the current capture's draw snapshots took
 std::vector<void*> g_diag_queued;  // resources queued for the current selected frame
 
@@ -1705,10 +1881,60 @@ ID3D12Resource* diag_target(std::uint64_t handle) {
     return reinterpret_cast<ID3D12Resource*>(view.resource);
 }
 
+// The subresource a render or depth target view writes (mip + first layer x mips), and " mip M layer L" for the log
+UINT diag_target_sub(std::uint64_t handle, std::string* text = nullptr) {
+    if (!handle) return 0;
+    bootytrap::TargetView view{};
+    std::memcpy(&view, reinterpret_cast<const void*>(handle), sizeof(view));
+    auto* r = reinterpret_cast<ID3D12Resource*>(view.resource);
+    if (!r) return 0;
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    if (text) {
+        char t[64];
+        std::snprintf(t, sizeof(t), " view mip %u layer %u+%u", view.mip, view.first_layer, view.layer_count);
+        *text = t;
+    }
+    const UINT layers = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : d.DepthOrArraySize;
+    if (view.mip >= d.MipLevels || view.first_layer >= layers) return 0;
+    return view.mip + view.first_layer * d.MipLevels;
+}
+
+ID3D12Resource* resource(std::uint64_t object);
+
 void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3, std::uint64_t a4,
                std::uint64_t a5) {
     namespace dg = bootytrap::diag;
     switch (slot) {
+    // Copies, so a capture shows what writes a resource besides draws and dispatches (the lit scene reached the HDR
+    // target through a step the query tool could not see, sp331)
+    case 15:
+        dg::log("L%u COPY buffer %p +0x%llx <- %p +0x%llx, 0x%llx bytes", self->id, static_cast<void*>(resource(a1)),
+                a2, static_cast<void*>(resource(a3)), a4, a5);
+        break;
+    case 16:
+    case 85: {
+        const auto* d = reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(a1);
+        const auto* src = reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(a5);
+        if (!d || !src) break;
+        dg::log("L%u COPY region %p (%s %u) at %llu,%llu,%llu <- %p (%s %u)", self->id,
+                static_cast<void*>(resource(reinterpret_cast<std::uint64_t>(d->pResource))),
+                d->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ? "footprint" : "sub",
+                d->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ? unsigned(d->PlacedFootprint.Footprint.Format)
+                                                                    : d->SubresourceIndex,
+                a2, a3, a4, static_cast<void*>(resource(reinterpret_cast<std::uint64_t>(src->pResource))),
+                src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ? "footprint" : "sub",
+                src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ? unsigned(src->PlacedFootprint.Footprint.Format)
+                                                                      : src->SubresourceIndex);
+        break;
+    }
+    case 17:
+    case 86:
+        dg::log("L%u COPY resource %p <- %p", self->id, static_cast<void*>(resource(a1)), static_cast<void*>(resource(a2)));
+        break;
+    case 19:
+        dg::log("L%u COPY resolve %p sub %llu <- %p sub %llu", self->id, static_cast<void*>(resource(a1)), a2,
+                static_cast<void*>(resource(a3)), a4);
+        break;
     case 139: dg::log("L%u reset", self->id); break;
     case 9: dg::log("L%u close", self->id); break;
     case 12: dg::log("L%u DRAW %llu verts x %llu inst (first %llu)%s", self->id, a1, a2, a3, self->rect ? " RECTLIST" : ""); break;
@@ -1822,24 +2048,34 @@ void diag_call(Probe* self, unsigned slot, std::uint64_t a1, std::uint64_t a2, s
         for (UINT i = 0; handles && i < UINT(a1); ++i) {
             const std::uint64_t h = BOOL(a3) ? handles[0] + i * rt::d3d12::descriptor_size : handles[i];
             ID3D12Resource* r = diag_target(h);
-            dg::log("L%u RENDER TARGET %u: %s", self->id, i, diag_resource(r).c_str());
-            if (i == 0) self->diag_rt0 = r;
-            if (r && std::find(self->diag_targets.begin(), self->diag_targets.end(), r) == self->diag_targets.end())
-                self->diag_targets.push_back(r);
+            std::string view;
+            const UINT sub = diag_target_sub(h, &view);
+            dg::log("L%u RENDER TARGET %u: %s%s", self->id, i, diag_resource(r).c_str(), view.c_str());
+            if (i == 0) self->diag_rt0 = r, self->diag_rt0_sub = sub;
+            const std::pair<ID3D12Resource*, UINT> key{r, sub};
+            if (r && std::find(self->diag_targets.begin(), self->diag_targets.end(), key) == self->diag_targets.end())
+                self->diag_targets.push_back(key);
         }
         if (!a1) self->diag_rt0 = nullptr;
         if (a4) {
-            ID3D12Resource* r = diag_target(*reinterpret_cast<const std::uint64_t*>(a4));
-            dg::log("L%u DEPTH: %s", self->id, diag_resource(r).c_str());
-            if (r && std::find(self->diag_targets.begin(), self->diag_targets.end(), r) == self->diag_targets.end())
-                self->diag_targets.push_back(r);
+            const std::uint64_t h = *reinterpret_cast<const std::uint64_t*>(a4);
+            ID3D12Resource* r = diag_target(h);
+            std::string view;
+            const UINT sub = diag_target_sub(h, &view);
+            dg::log("L%u DEPTH: %s%s", self->id, diag_resource(r).c_str(), view.c_str());
+            const std::pair<ID3D12Resource*, UINT> key{r, sub};
+            if (r && std::find(self->diag_targets.begin(), self->diag_targets.end(), key) == self->diag_targets.end())
+                self->diag_targets.push_back(key);
         }
         break;
     }
     case 52: {
         const auto* c = reinterpret_cast<const float*>(a2);
-        dg::log("L%u slot 52 (ClearRenderTargetView) on %s color %.3f %.3f %.3f %.3f", self->id,
-                diag_resource(diag_target(a1)).c_str(), c ? c[0] : 0.f, c ? c[1] : 0.f, c ? c[2] : 0.f, c ? c[3] : 0.f);
+        std::string view;
+        diag_target_sub(a1, &view);
+        dg::log("L%u slot 52 (ClearRenderTargetView) on %s%s color %.3f %.3f %.3f %.3f", self->id,
+                diag_resource(diag_target(a1)).c_str(), view.c_str(), c ? c[0] : 0.f, c ? c[1] : 0.f, c ? c[2] : 0.f,
+                c ? c[3] : 0.f);
         break;
     }
     case 71: dg::log("L%u label32 @0x%llx = 0x%llx", self->id, a1, a2); break;
@@ -2257,7 +2493,26 @@ bool diag_title_textures_wanted() {
 void diag_capture_key() {
     namespace dg = bootytrap::diag;
     static bool down = false;
-    bool pressed = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+    // F11 is watched every 10 ms on its own thread and a press latched until the next present takes it: read only
+    // at presents, a tap at 1-2 fps fell between them and had to be held or spammed (sp323)
+    static std::atomic<bool> latched{false};
+    static const bool watcher = [] {
+        std::thread([] {
+            bool was = false;
+            for (;;) {
+                const bool now = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+                if (now && !was) {
+                    latched.store(true, std::memory_order_relaxed);
+                    BT_INFO("capture", "F11 down (frame %llu)\n", (unsigned long long)bootytrap::diag::frame());
+                }
+                was = now;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }).detach();
+        return true;
+    }();
+    (void)watcher;
+    bool pressed = latched.exchange(false, std::memory_order_relaxed);
     // BOOTYTRAP_CAPTURE_AT=<seconds>: one capture that many seconds after the first present, as if F11 were pressed.
     static const ULONGLONG first_present = GetTickCount64();
     static const double capture_at = [] {
@@ -2286,8 +2541,50 @@ void diag_capture_key() {
 
 std::atomic<int> g_diag_dumps_pending{0};
 
+// BOOTYTRAP_CAPTURE_HOLD_S: seconds the present thread holds after a capture's last frame before writing what is left
+// (default 0: the capture pool writes snapshots as their submissions finish)
+double capture_hold_s() {
+    static const double hold = [] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_HOLD_S");
+        return v ? std::atof(v) : 0.0;
+    }();
+    return hold;
+}
+
 void diag_after_present() {
     diag_capture_key();
+    // Once the capture's last frame is presented, this thread holds BOOTYTRAP_CAPTURE_HOLD_S (default 5) seconds for
+    // the GPU to finish the captured lists, then writes their readback snapshots here and releases them before the
+    // game records another frame: frames after the capture kept allocating on top of gigabytes of snapshots and the
+    // runs went out of memory before anything was written (sp326, sp329). Snapshots without a readback buffer (a
+    // resource read on the queue) stay with the dump queue, which can wait on the title.
+    {
+        namespace dg = bootytrap::diag;
+        static std::uint64_t held_for = ~0ull;
+        const auto& frames = dg::state().frames;
+        if (capture_hold_s() > 0 && dg::state().capture_end && !frames.empty() && dg::frame() == frames.back() + 1 &&
+            held_for != frames.back()) {
+            held_for = frames.back();
+            const double hold_s = capture_hold_s();
+            BT_INFO("capture", "holding %.1f s for the GPU, then writing the snapshots\n", hold_s);
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::int64_t(hold_s * 1000)));
+            std::vector<DiagDump> ready;
+            {
+                std::lock_guard lock(g_diag_mutex);
+                for (auto it = g_diag_dumps.begin(); it != g_diag_dumps.end();)
+                    if (it->readback) ready.push_back(*it), it = g_diag_dumps.erase(it);
+                    else ++it;
+            }
+            const std::string dir = dg::state().dir;
+            for (const DiagDump& d : ready) {
+                std::string summary;
+                diag_write_snapshot(d, dir + "\\" + d.name + ".raw", summary);
+                dg::log("DUMP %s: %s", d.name.c_str(), summary.c_str());
+                diag_snapshot_done(d);
+            }
+            BT_INFO("capture", "%zu snapshots written, the game continues\n", ready.size());
+        }
+    }
     if (bootytrap::diag::end_capture_if_done(g_diag_dumps_pending.load() != 0)) {
         BT_INFO("capture", "complete\n");
         // BOOTYTRAP_CAPTURE_EXIT=1: the run ends with its first capture.
@@ -2329,9 +2626,13 @@ void diag_after_present() {
             diag_queue_title_textures();
             g_diag_mutex.lock();
         }
+        // A snapshot in the arena waits for its list's submission while the pool fence works (its range is reused once
+        // written), 30 presents at most: a list that is never executed
         for (auto it = g_diag_dumps.begin(); it != g_diag_dumps.end();)
-            if (it->due <= now) due.push_back(*it), it = g_diag_dumps.erase(it);
-            else ++it;
+            if (it->due <= now && (!it->readback || (!it->submitted && (!g_diag_pool_fence || now >= it->due + 30))))
+                due.push_back(*it), it = g_diag_dumps.erase(it);
+            else
+                ++it;
     }
     // Read back on a worker: a GPU texture's readback waits for the queue, and the queue can be waiting on a fence the
     // title signals only after this present returns (a capture in play hung the title at the first render target).
@@ -2340,14 +2641,12 @@ void diag_after_present() {
     std::thread([due = std::move(due), dir = dg::state().dir] {
         for (const DiagDump& d : due) {
             std::string summary;
-            if (d.readback) {
+            if (d.readback)
                 diag_write_snapshot(d, dir + "\\" + d.name + ".raw", summary);
-                d.readback->Release();
-            } else {
+            else
                 rt::d3d12::diag_dump_resource(d.resource, dir + "\\" + d.name + ".raw", summary);
-            }
             dg::log("DUMP %s: %s", d.name.c_str(), summary.c_str());
-            d.resource->Release();
+            diag_snapshot_done(d);
             --g_diag_dumps_pending;
         }
     }).detach();
@@ -2356,64 +2655,114 @@ void diag_after_present() {
 // A captured list's render and depth targets as it leaves them: each copied into a readback buffer by the list itself
 // (its last commands), read and written by the dump queue a few presents later. A readback of the target itself
 // after the frame would show it much later, cleared or drawn over by then.
-void diag_snapshot_targets(Probe* self, ID3D12GraphicsCommandList* l) {
-    for (ID3D12Resource* target : self->diag_targets) {
-        const D3D12_RESOURCE_DESC desc = target->GetDesc();
-        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) continue;
-        ID3D12Device* device = nullptr;
-        if (FAILED(target->GetDevice(IID_PPV_ARGS(&device))) || !device) continue;
-        DiagDump d{};
-        UINT64 total = 0;
-        device->GetCopyableFootprints(&desc, 0, 1, 0, &d.footprint, &d.rows, &d.row_bytes, &total);
-        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
-        D3D12_RESOURCE_DESC buffer{};
-        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        buffer.Width = total;
-        buffer.Height = 1;
-        buffer.DepthOrArraySize = 1;
-        buffer.MipLevels = 1;
-        buffer.SampleDesc.Count = 1;
-        buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        // The capture's snapshot memory (diag_capture_budget): later snapshots are skipped and named in the log
-        bool room = true;
-        {
-            static std::uint64_t used = 0, capture = ~0ull;
-            const auto& frames = bootytrap::diag::state().frames;
-            const std::uint64_t first = frames.empty() ? 0 : frames.front();
-            std::lock_guard lock(g_diag_mutex);
-            if (capture != first) capture = first, used = 0;
-            room = used + total <= diag_capture_budget();
-            if (room) used += total;
-        }
-        if (!room) {
-            bootytrap::diag::log("SKIP L%u %s %p: %llu bytes over BOOTYTRAP_CAPTURE_MB", self->id,
-                                 (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? "ds" : "rt",
-                                 static_cast<void*>(target), (unsigned long long)total);
-            device->Release();
-            continue;
-        }
-        const bool made = total && total <= (256ull << 20) &&
-                          SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
-                                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                                    IID_PPV_ARGS(&d.readback)));
-        device->Release();
-        if (!made) continue;
-        D3D12_TEXTURE_COPY_LOCATION dst{d.readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-        dst.PlacedFootprint = d.footprint;
-        D3D12_TEXTURE_COPY_LOCATION src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-        src.SubresourceIndex = 0;
-        l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-        target->AddRef();
-        d.resource = target;
-        const bool depth = (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
-        char name[96];
-        std::snprintf(name, sizeof(name), "f%llu_L%u_%s_%p", (unsigned long long)bootytrap::diag::frame(), self->id,
-                      depth ? "ds" : "rt", static_cast<void*>(target));
-        d.name = name;
-        d.due = bootytrap::diag::frame() + 3;
+// Subresource 0 of `resource` copied by the list into a readback buffer here (so it shows the resource as it is at this
+// point of the list), read back and written by the dump queue a few presents later as <name>.raw. `budget` names the
+// byte budget it counts against: the capture's (BOOTYTRAP_CAPTURE_MB) or the step inputs' (BOOTYTRAP_CAPTURE_INPUTS_MB).
+// False when it was skipped.
+bool diag_snapshot_resource(Probe* self, ID3D12GraphicsCommandList* l, ID3D12Resource* resource, const std::string& name,
+                            const char* when, bool inputs_budget, UINT sub = 0) {
+    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+    ID3D12Device* device = nullptr;
+    if (FAILED(resource->GetDevice(IID_PPV_ARGS(&device))) || !device) return false;
+    DiagDump d{};
+    UINT64 total = 0;
+    device->GetCopyableFootprints(&desc, sub, 1, 0, &d.footprint, &d.rows, &d.row_bytes, &total);
+    if (sub) d.width = d.footprint.Footprint.Width, d.height = d.footprint.Footprint.Height;
+    // The capture's snapshot memory (diag_capture_budget, or the inputs' own): later snapshots are skipped and named in
+    // the log
+    bool room = true;
+    {
+        static std::uint64_t used[2] = {0, 0}, capture[2] = {~0ull, ~0ull};
+        static const std::uint64_t inputs_budget_bytes = [] {
+            const char* v = std::getenv("BOOTYTRAP_CAPTURE_INPUTS_MB");
+            return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 4096) << 20;
+        }();
+        const int k = inputs_budget ? 1 : 0;
+        const auto& frames = bootytrap::diag::state().frames;
+        const std::uint64_t first = frames.empty() ? 0 : frames.front();
         std::lock_guard lock(g_diag_mutex);
-        g_diag_dumps.push_back(std::move(d));
+        if (capture[k] != first) capture[k] = first, used[k] = 0;
+        room = used[k] + total <= (inputs_budget ? inputs_budget_bytes : diag_capture_budget());
+        if (room) used[k] += total;
     }
+    if (!room) {
+        bootytrap::diag::log("SKIP L%u %s: %llu bytes over BOOTYTRAP_CAPTURE_%s", self->id, name.c_str(),
+                             (unsigned long long)total, inputs_budget ? "INPUTS_MB" : "MB");
+        device->Release();
+        return false;
+    }
+    const std::uint64_t offset = total ? diag_arena_take(device, total) : ~0ull;
+    device->Release();
+    if (offset == ~0ull) {
+        bootytrap::diag::log("SKIP L%u %s: %llu bytes, BOOTYTRAP_CAPTURE_POOL_MB full", self->id, name.c_str(),
+                             (unsigned long long)total);
+        return false;
+    }
+    d.readback = g_diag_arena.buffer;
+    d.footprint.Offset = offset;
+    d.list = self->id;
+    d.bytes = total;
+    D3D12_TEXTURE_COPY_LOCATION dst{d.readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dst.PlacedFootprint = d.footprint;
+    D3D12_TEXTURE_COPY_LOCATION src{resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    src.SubresourceIndex = sub;
+    l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    resource->AddRef();
+    d.resource = resource;
+    d.name = name;
+    d.when = when;
+    d.due = bootytrap::diag::frame() + 3;
+    std::lock_guard lock(g_diag_mutex);
+    g_diag_dumps.push_back(std::move(d));
+    return true;
+}
+
+// BOOTYTRAP_CAPTURE_ONLY=<part of a pipeline name>[,...]: image snapshots (list-end targets and images, step inputs)
+// only in lists where such a pipeline runs, the inputs from its first draw or dispatch on; the log stays complete.
+// The pool fills with the lists recorded first before the frame's submit can drain it (sp339, sp340: the post chain's
+// scene image skipped every time).
+const std::vector<std::string>& capture_only_parts() {
+    static const std::vector<std::string> parts = [] {
+        std::vector<std::string> out;
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_ONLY");
+        for (std::string rest = v ? v : ""; !rest.empty();) {
+            const std::size_t comma = rest.find(',');
+            if (comma) out.push_back(rest.substr(0, comma));
+            rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+        }
+        return out;
+    }();
+    return parts;
+}
+
+bool diag_snap_allowed(const Probe* self) { return capture_only_parts().empty() || self->snap_only_hit; }
+
+void diag_snapshot_targets(Probe* self, ID3D12GraphicsCommandList* l) {
+    if (!diag_snap_allowed(self)) {
+        for (ID3D12Resource* image : self->diag_images) image->Release();
+        self->diag_images.clear();
+        self->diag_seen_images.clear();
+        self->diag_targets.clear();
+        return;
+    }
+    for (const auto& [target, sub] : self->diag_targets) {
+        const bool depth = (target->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+        char name[96];
+        std::snprintf(name, sizeof(name), "f%llu_L%u_%s_%p%s", (unsigned long long)bootytrap::diag::frame(), self->id,
+                      depth ? "ds" : "rt", static_cast<void*>(target), sub ? ("_s" + std::to_string(sub)).c_str() : "");
+        diag_snapshot_resource(self, l, target, name, "snapshot at the list's end", false, sub);
+    }
+    // The images the list's steps read (diag_step_inputs), as the list leaves them: a compute's outputs among them
+    for (ID3D12Resource* image : self->diag_images) {
+        char name[96];
+        std::snprintf(name, sizeof(name), "f%llu_L%u_end_img_%p", (unsigned long long)bootytrap::diag::frame(),
+                      self->id, static_cast<void*>(image));
+        diag_snapshot_resource(self, l, image, name, "input image at the list's end", true);
+        image->Release();
+    }
+    self->diag_images.clear();
+    self->diag_seen_images.clear();
     self->diag_targets.clear();
 }
 
@@ -2470,9 +2819,11 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l, const char* s
     }();
     const D3D12_RESOURCE_DESC desc = target->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
+    const UINT sub = self->diag_rt0_sub, mip = sub % std::max<UINT>(1, desc.MipLevels);
+    const UINT mip_w = std::max<UINT>(1, UINT(desc.Width) >> mip), mip_h = std::max<UINT>(1, desc.Height >> mip);
     D3D12_BOX box = rect;
-    box.right = std::min<UINT>(box.right, UINT(desc.Width));
-    box.bottom = std::min<UINT>(box.bottom, desc.Height);
+    box.right = std::min<UINT>(box.right, mip_w);
+    box.bottom = std::min<UINT>(box.bottom, mip_h);
     if (box.left >= box.right || box.top >= box.bottom) return;
     ID3D12Device* device = nullptr;
     if (FAILED(target->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
@@ -2490,32 +2841,28 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l, const char* s
         if (!said.exchange(true)) dg::log("L%u draw %u: draw snapshots over BOOTYTRAP_CAPTURE_DRAW_MB, no more", self->id, draw);
         return;
     }
-    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
-    D3D12_RESOURCE_DESC buffer{};
-    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    buffer.Width = total;
-    buffer.Height = 1;
-    buffer.DepthOrArraySize = 1;
-    buffer.MipLevels = 1;
-    buffer.SampleDesc.Count = 1;
-    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    const bool made = SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
-                                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                                 IID_PPV_ARGS(&d.readback)));
+    const std::uint64_t offset = diag_arena_take(device, total);
     device->Release();
-    if (!made) return;
+    if (offset == ~0ull) {
+        dg::log("SKIP L%u draw %u: %llu bytes, BOOTYTRAP_CAPTURE_POOL_MB full", self->id, draw, (unsigned long long)total);
+        return;
+    }
+    d.readback = g_diag_arena.buffer;
+    d.footprint.Offset = offset;
+    d.list = self->id;
+    d.bytes = total;
     D3D12_TEXTURE_COPY_LOCATION dst{d.readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
     dst.PlacedFootprint = d.footprint;
     D3D12_TEXTURE_COPY_LOCATION src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-    src.SubresourceIndex = 0;
+    src.SubresourceIndex = sub;
     l->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
     target->AddRef();
     d.resource = target;
     d.width = box.right - box.left;
     d.height = box.bottom - box.top;
     char name[96], when[96];
-    std::snprintf(name, sizeof(name), "f%llu_L%u_d%03u_rt_%p", (unsigned long long)dg::frame(), self->id, draw,
-                  static_cast<void*>(target));
+    std::snprintf(name, sizeof(name), "f%llu_L%u_d%03u_rt_%p%s", (unsigned long long)dg::frame(), self->id, draw,
+                  static_cast<void*>(target), sub ? ("_s" + std::to_string(sub)).c_str() : "");
     std::snprintf(when, sizeof(when), "after %s %u, rect %u,%u %ux%u", kind, draw, box.left,
                   box.top, d.width, d.height);
     d.name = name;
@@ -2818,11 +3165,209 @@ void note_force_z_order(Probe* self) {
     if (bootytrap::errors::note("console list", key, line.c_str())) BT_INFO("console list", "%s\n", line.c_str() + 19);
 }
 
+// DEBUG (diag capture): before each draw or dispatch of a captured list, what it reads: every descriptor of its bound
+// tables, decoded from the title's bytes (what the GPU reads where a heap is on slab pages), logged as "STEP" lines; the
+// image behind each T# snapshot here, before the step, once per list ("_in_img"), and again at the list's end
+// (diag_snapshot_targets); the bytes of each V#'s buffer as the CPU sees them now, written once per distinct content
+// (BOOTYTRAP_CAPTURE_BUFFERS_MB, default 256, caps them). BOOTYTRAP_CAPTURE_INPUTS=0 turns it off.
+void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) {
+    namespace dg = bootytrap::diag;
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_INPUTS");
+        return !(v && *v == '0');
+    }();
+    if (!on || !l) return;
+    const bool compute = slot == 14 || slot == 80;
+    const unsigned step = self->diag_steps_done++;
+    self->diag_step_images.clear();
+    if (!self->snap_only_hit && !capture_only_parts().empty()) {
+        const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
+        const auto& parts = capture_only_parts();
+        if (std::any_of(parts.begin(), parts.end(), [&](const std::string& p) { return name.find(p) != std::string::npos; })) {
+            self->snap_only_hit = true;
+            dg::log("L%u capture-only match at step %u: %s", self->id, step, name.substr(0, 120).c_str());
+        }
+    }
+    static std::mutex buffers_mutex;
+    static std::unordered_map<std::uint64_t, std::string> written;  // content hash -> file
+    static std::uint64_t buffer_bytes = 0;
+    static const std::uint64_t buffer_budget = [] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_BUFFERS_MB");
+        return std::uint64_t(v ? std::strtoull(v, nullptr, 10) : 256) << 20;
+    }();
+    for (const Probe::Bound* bound : {compute ? &self->compute_bound : &self->graphics_bound}) {
+        for (std::uint64_t m = bound->params; m; m &= m - 1) {
+            const unsigned p = unsigned(std::countr_zero(m));
+            const auto& t = self->tables[bound->table[p]];
+            // A table this list's steps already logged: a reference (its descriptors were decoded and its images
+            // snapshot at that step)
+            // BOOTYTRAP_CAPTURE_ONLY lists, from their first match on: every step's tables and images, the exact inputs
+            // an offline replay of that step needs
+            const bool exact = self->snap_only_hit;
+            if (auto [it, fresh] = self->diag_seen_tables.try_emplace(t.va, step); !fresh && !exact) {
+                dg::log("L%u STEP %u table[%u] (s%u) 0x%x: as at step %u", self->id, step, p, bound->sgpr[p], t.va,
+                        it->second);
+                continue;
+            }
+            const std::size_t n = std::size_t(t.count) * d3d12::descriptor_size / 4;
+            std::vector<std::uint32_t> w(n, 0);
+            std::uint64_t heap_va = 0, heap_bytes = 0;
+            const void* title = nullptr;
+            if (!d3d12::diag_read_placed_title(t.va, w.data(), n * 4, &heap_va, &heap_bytes, &title)) {
+                for (std::size_t d = 0; d < n; d += d3d12::descriptor_size / 4) {
+                    SIZE_T got = 0;
+                    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(std::uintptr_t(t.va) + d * 4),
+                                           w.data() + d, d3d12::descriptor_size, &got))
+                        break;
+                }
+            }
+            // The raw words, for an offline replay of the step (the decoded lines below drop fields it needs)
+            {
+                std::uint64_t h = 1469598103934665603ull;
+                for (const std::uint32_t x : w) h = (h ^ x) * 1099511628211ull;
+                char nm[96];
+                std::snprintf(nm, sizeof(nm), "tbl_%x_%016llx.bin", t.va, (unsigned long long)h);
+                bool fresh = false;
+                {
+                    std::lock_guard lock(buffers_mutex);
+                    fresh = written.emplace(h, nm).second;
+                }
+                if (fresh)
+                    if (std::FILE* f = std::fopen(dg::path(nm).c_str(), "wb")) {
+                        std::fwrite(w.data(), 4, w.size(), f);
+                        std::fclose(f);
+                    }
+                dg::log("L%u STEP %u table[%u] (s%u) 0x%x words %zu: %s", self->id, step, p, bound->sgpr[p], t.va, w.size(),
+                        nm);
+            }
+            for (std::size_t q = 0; q + 4 <= n; q += 4) {
+                const std::uint32_t* v = w.data() + q;
+                if (!v[0] && !v[1] && !v[2] && !v[3]) continue;
+                if (q % 8 == 4 && bootytrap::gfx10::is_image({v[-4], v[-3], v[-2], v[-1], v[0], v[1], v[2], v[3]}))
+                    continue;  // the second half of a T#
+                const unsigned off = unsigned(q * 4);
+                if (q % 8 == 0 && q + 8 <= n) {
+                    bootytrap::gfx10::ImageWords tw{};
+                    std::copy(v, v + 8, tw.begin());
+                    bootytrap::gfx10::Image image{};
+                    if (bootytrap::gfx10::is_image(tw)) {
+                        if (!bootytrap::gfx10::decode(tw, image)) {
+                            dg::log("L%u STEP %u table[%u] (s%u) +0x%x T# undecodable %08x %08x %08x %08x", self->id,
+                                    step, p, bound->sgpr[p], off, v[0], v[1], v[2], v[3]);
+                            continue;
+                        }
+                        ID3D12Resource* res = d3d12::diag_image_resource(image.address);
+                        dg::log("L%u STEP %u table[%u] (s%u) +0x%x T# image 0x%llx format %u %ux%u type %u mips %u..%u "
+                                "-> %p", self->id, step, p, bound->sgpr[p], off, (unsigned long long)image.address,
+                                image.format, image.width, image.height, unsigned(image.type), image.first_mip,
+                                image.first_mip + image.mip_count - 1, static_cast<void*>(res));
+                        // Once per frame across all lists (a list-end snapshot of the target or compute list that
+                        // wrote it stands for later states)
+                        bool first_in_frame = false;
+                        if (exact) {
+                            first_in_frame = self->diag_step_images.insert(image.address).second;
+                        } else if (diag_snap_allowed(self)) {
+                            static std::mutex frame_mutex;
+                            static std::unordered_set<std::uint64_t> frame_images;
+                            static std::uint64_t frame_of = ~0ull;
+                            std::lock_guard fl(frame_mutex);
+                            if (frame_of != dg::frame()) frame_of = dg::frame(), frame_images.clear();
+                            first_in_frame = frame_images.insert(image.address).second;
+                        }
+                        // Only images the GPU can write: a static texture's snapshots took most of the pool (sp339:
+                        // 1790 of 1890 skips were input images, the scene image's every snapshot among them)
+                        constexpr auto writable = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                                  D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                        if (res && !(res->GetDesc().Flags & writable)) first_in_frame = false;
+                        if (res && (res->GetDesc().Flags & writable) && self->diag_seen_images.insert(image.address).second &&
+                            compute) {
+                            res->AddRef();
+                            self->diag_images.push_back(res);  // a compute list's images, snapshot at its end
+                        }
+                        if (res && first_in_frame) {
+                            char name[96];
+                            std::snprintf(name, sizeof(name), "f%llu_L%u_s%03u_in_img_%p",
+                                          (unsigned long long)dg::frame(), self->id, step, static_cast<void*>(res));
+                            diag_snapshot_resource(self, l, res, name, "input image before the step", true);
+                        }
+                        if (res) res->Release();
+                        continue;
+                    }
+                }
+                const std::uint64_t base = v[0] | (std::uint64_t(v[1] & 0xffff) << 32);
+                const std::uint32_t stride = (v[1] >> 16) & 0x3fff, records = v[2];
+                const bool raw = ((v[3] >> 28) & 3) == 3;
+                const std::uint64_t size = stride && !raw ? std::uint64_t(stride) * records : records;
+                if (!base || !records || size > (256u << 20)) {
+                    dg::log("L%u STEP %u table[%u] (s%u) +0x%x words %08x %08x %08x %08x", self->id, step, p,
+                            bound->sgpr[p], off, v[0], v[1], v[2], v[3]);
+                    continue;
+                }
+                std::string file = "-";
+                const std::size_t bytes = std::size_t(std::min<std::uint64_t>(size, 64u << 10));
+                // Read once per (address, size) per capture: the same constants are bound by many steps
+                static std::unordered_map<std::uint64_t, std::string> by_range;
+                static std::uint64_t by_range_capture = ~0ull;
+                const std::uint64_t range_key = base * 0x9e3779b97f4a7c15ull ^ bytes;
+                {
+                    const auto& frames = dg::state().frames;
+                    const std::uint64_t capture = frames.empty() ? 0 : frames.front();
+                    std::lock_guard lock(buffers_mutex);
+                    if (by_range_capture != capture) by_range_capture = capture, by_range.clear();
+                    if (auto it = by_range.find(range_key); it != by_range.end()) file = it->second;
+                }
+                if (file != "-") {
+                    dg::log("L%u STEP %u table[%u] (s%u) +0x%x V# 0x%llx stride %u records %u = 0x%llx bytes: %s", self->id,
+                            step, p, bound->sgpr[p], off, (unsigned long long)base, stride, records,
+                            (unsigned long long)size, file.c_str());
+                    continue;
+                }
+                std::vector<std::uint8_t> data(bytes);
+                SIZE_T got = 0;
+                if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(base), data.data(), bytes, &got) &&
+                    got == bytes) {
+                    std::uint64_t h = 1469598103934665603ull;
+                    for (std::uint8_t b : data) h = (h ^ b) * 1099511628211ull;
+                    std::lock_guard lock(buffers_mutex);
+                    if (auto it = written.find(h); it != written.end()) {
+                        file = it->second;
+                    } else if (buffer_bytes + bytes <= buffer_budget) {
+                        char nm[96];
+                        std::snprintf(nm, sizeof(nm), "buf_%llx_%016llx.bin", (unsigned long long)base,
+                                      (unsigned long long)h);
+                        if (std::FILE* f = std::fopen(dg::path(nm).c_str(), "wb")) {
+                            std::fwrite(data.data(), 1, bytes, f);
+                            std::fclose(f);
+                            file = nm;
+                            written[h] = nm;
+                            buffer_bytes += bytes;
+                        }
+                    } else {
+                        file = "(over BOOTYTRAP_CAPTURE_BUFFERS_MB)";
+                    }
+                } else {
+                    file = "(CPU cannot read)";
+                }
+                {
+                    std::lock_guard lock(buffers_mutex);
+                    by_range[range_key] = file;
+                }
+                dg::log("L%u STEP %u table[%u] (s%u) +0x%x V# 0x%llx stride %u records %u = 0x%llx bytes: %s", self->id,
+                        step, p, bound->sgpr[p], off, (unsigned long long)base, stride, records,
+                        (unsigned long long)size, file.c_str());
+            }
+        }
+    }
+}
+
 std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
                       std::uint64_t a4, std::uint64_t a5, std::uint64_t a6, std::uint64_t a7, std::uint64_t a8,
                       std::uint64_t a9) {
     if (self->diag && slot != 139 && slot != 10) diag_call(self, slot, a1, a2, a3, a4, a5);
     ID3D12GraphicsCommandList* l = self->real;
+    if (self->diag && (slot == 12 || slot == 13 || slot == 14 || slot == 80 || slot == 61 || slot == 100 || slot == 129))
+        diag_step_inputs(self, l, slot);
     if (!l) return 0;
     switch (slot) {
     case 9: {  // Close
@@ -2847,6 +3392,13 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->diag_steps = false;
         self->diag_step_snaps = 0;
         self->snap_forced = false;
+        self->snap_only_hit = false;
+        for (ID3D12Resource* image : self->diag_images) image->Release();
+        self->diag_images.clear();
+        self->diag_seen_images.clear();
+        self->diag_seen_tables.clear();
+        self->diag_step_images.clear();
+        self->diag_steps_done = 0;
         if (self->open) l->Close();
         auto* allocator = allocator_proxy_real_allocator(reinterpret_cast<void*>(a1));
         if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(a1);
@@ -3336,8 +3888,11 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 74: d3d12::label_wait(l, {a1, a3, ~std::uint64_t(0), std::uint32_t(a2), 8}); break;
     case 50:
         find_va_targets(self, UINT(a1), reinterpret_cast<const std::uint64_t*>(a2), BOOL(a3));
-        if (!self->diag && !snapshot_first_parts().empty())
-            self->diag_rt0 = a1 && a2 ? diag_target(reinterpret_cast<const std::uint64_t*>(a2)[0]) : nullptr;
+        if (!self->diag && !snapshot_first_parts().empty()) {
+            const std::uint64_t h = a1 && a2 ? reinterpret_cast<const std::uint64_t*>(a2)[0] : 0;
+            self->diag_rt0 = diag_target(h);
+            self->diag_rt0_sub = diag_target_sub(h);
+        }
         l->OMSetRenderTargets(UINT(a1), reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a2), BOOL(a3),
                               reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a4));
         break;
@@ -4123,6 +4678,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         }
         // ExecuteCommandLists(count, lists): command-list probes never reach the real queue.
         std::uint64_t kept[64];
+        std::vector<unsigned> diag_submitted;  // captured lists in this ExecuteCommandLists (diag_pool_submitted)
         struct UploadScope {
             bool on = false;
             ~UploadScope() {
@@ -4191,7 +4747,10 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                             auto& most = tables[table];
                             most = std::max<std::uint32_t>(most, count);
                         }
-                        if (probe->diag) diag_tables(*probe);
+                        if (probe->diag) {
+                            diag_tables(*probe);
+                            diag_submitted.push_back(probe->id);
+                        }
                         if (probe->real && !probe->open && n < std::size(kept))
                             kept[n++] = reinterpret_cast<std::uint64_t>(probe->real);
                     } else if (n < std::size(kept)) {
@@ -4229,8 +4788,14 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                                                  std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
                                                  std::uint64_t, std::uint64_t, std::uint64_t);
         auto fn = reinterpret_cast<ForwardFn>(self->real_vtable[Fwd]);
-        if constexpr (K == ChildKind::queue && Slot == 35)
-            return fn(self->real, static_cast<std::uint32_t>(a1), a2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        if constexpr (K == ChildKind::queue && Fwd == 10) {
+            const std::uint64_t result =
+                Slot == 35 ? fn(self->real, static_cast<std::uint32_t>(a1), a2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                           : fn(self->real, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+            if (!diag_submitted.empty())
+                list_probe::diag_pool_submitted(static_cast<ID3D12CommandQueue*>(self->real), diag_submitted);
+            return result;
+        }
         return fn(self->real, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
     }
 }
@@ -5227,7 +5792,11 @@ std::string pipeline_origin(void* pipeline) {
     std::lock_guard lock(g_saved_pipelines_mutex);
     const auto it = g_saved_pipelines.find(pipeline);
     if (it == g_saved_pipelines.end())
-        return "not slot 57/55: " + d3d12::pipeline_stage_names(pipeline) + " | " + d3d12::pipeline_depth_summary(pipeline);
+        // The runtime's own name too: an FSPX compute pipeline has no stage names but fspx/<hash> (sp333)
+        // Only the registered name (fspx/<hash>, pipeline_info), not pipeline_name's describe fallback: that comes back
+        // here and locked g_saved_pipelines_mutex a second time, an abort under Wine (sp334)
+        return "not slot 57/55: " + bootytrap::gpu_markers::pipeline_info(reinterpret_cast<std::uintptr_t>(pipeline)).shader +
+               " " + d3d12::pipeline_stage_names(pipeline) + " | " + d3d12::pipeline_depth_summary(pipeline);
     // DEBUG: the rest of the state, for the mask quad that draws a hollow frame (sp26-sp28)
     const auto& d = it->second->desc;
     const auto& r = d.RasterizerState;

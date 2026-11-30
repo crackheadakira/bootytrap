@@ -4023,13 +4023,24 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
     static const std::string dump_dir = [] {
         const char* on = std::getenv("BOOTYTRAP_DRAW_PROBE_DUMP");
         const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR");
-        if (!on || *on != '1' || !c || !*c) return std::string();
+        if (!on || (*on != '1' && std::strcmp(on, "all") != 0) || !c || !*c) return std::string();
         const std::string d = std::string(c) + "\\drawprobe";
         CreateDirectoryA(c, nullptr);
         CreateDirectoryA(d.c_str(), nullptr);
         return d;
     }();
-    const bool dumping = new_draw && probes == 1 && !dump_dir.empty();
+    // =1: the first probed draw; =all: every probed draw, each into drawprobe\p<n>
+    static const bool dump_all = [] {
+        const char* on = std::getenv("BOOTYTRAP_DRAW_PROBE_DUMP");
+        return on && !std::strcmp(on, "all");
+    }();
+    const bool dumping = new_draw && (probes == 1 || dump_all) && !dump_dir.empty();
+    const std::string dump_to = [&] {
+        if (!dumping || !dump_all) return dump_dir;
+        const std::string d = dump_dir + "\\p" + std::to_string(probes);
+        CreateDirectoryA(d.c_str(), nullptr);
+        return d;
+    }();
     const auto file_name = [](std::string label) {
         for (char& ch : label)
             if (!std::isalnum(static_cast<unsigned char>(ch))) ch = '_';
@@ -4057,7 +4068,7 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
         if (dumping && cpu_ok) {
             char nm[64];
             std::snprintf(nm, sizeof nm, "_%llx.bin", (unsigned long long)va);
-            if (std::FILE* f = std::fopen((dump_dir + "\\" + file_name(label) + nm).c_str(), "wb")) {
+            if (std::FILE* f = std::fopen((dump_to + "\\" + file_name(label) + nm).c_str(), "wb")) {
                 std::fwrite(r.cpu.data(), 1, r.cpu.size(), f);
                 std::fclose(f);
             }
@@ -4101,7 +4112,7 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
                 if (res) res->AddRef();
             }
             char nm[160];
-            std::snprintf(nm, sizeof nm, "%s\\tex_%s_0x%zx_%llx_fmt%u_%ux%u.raw", dump_dir.c_str(), file_name(label).c_str(),
+            std::snprintf(nm, sizeof nm, "%s\\tex_%s_0x%zx_%llx_fmt%u_%ux%u.raw", dump_to.c_str(), file_name(label).c_str(),
                           at, (unsigned long long)image.address, image.format, image.width, image.height);
             if (!res) {
                 BT_INFO("draw probe", "  %s +0x%zx T# image 0x%llx: no resource with that ID\n", label.c_str(), at,
@@ -4956,6 +4967,14 @@ int diag_tsharp_status(const std::uint32_t words[8]) {
     std::memcpy(key.data(), words, sizeof(key));
     std::lock_guard lock(state->descriptor_mutex);
     return state->image_entries.count(key) ? 1 : 0;
+}
+
+ID3D12Resource* diag_image_resource(std::uint64_t image_address) {
+    std::lock_guard ids(g_image_ids_mutex);
+    const auto it = g_image_ids.find(image_address);
+    if (it == g_image_ids.end()) return nullptr;
+    it->second->AddRef();
+    return it->second;
 }
 
 bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary) {
