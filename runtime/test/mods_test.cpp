@@ -1,5 +1,5 @@
 // mods.h: mod.json manifests and archetype swaps (docs/modding.md). No game files.
-#include "../src/mods.h"
+#include "core/mods.h"
 
 #include <cstdio>
 #include <filesystem>

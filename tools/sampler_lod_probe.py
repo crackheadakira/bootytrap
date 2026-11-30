@@ -16,7 +16,7 @@ Two rules are computed for every row:
   - rdna2_level, the rule the hardware rows are checked against: the model the gfx1036 measurement fits (see its
     docstring; an exact half level rounds up, and the T#'s MIN_LOD clamps the fractional LOD before that rounding);
   - vulkan_level, for comparison: Vulkan's rule for the sampler and view the runtime makes of the same S# and T#
-    (runtime/src/gfx10_descriptors.h): nearest is ceil(lambda + 0.5) - 1, and VK_EXT_image_view_min_lod raises the
+    (runtime/d3d12/com/gfx10_descriptors.h): nearest is ceil(lambda + 0.5) - 1, and VK_EXT_image_view_min_lod raises the
     integer level to floor(minLod). Rows where it differs are marked "Vulkan reads n"; that is not a failure.
 DIFFERS means the hardware disagrees with the RDNA2 model, not with Vulkan.
 Standard library only; the texture is built here, no game files.
@@ -141,7 +141,7 @@ def sampler_words(s):
 
 
 def image_words(arch, t):
-    """A linear 2D R32_SFLOAT T# with LEVELS levels. Mip fields as runtime/src/gfx10_descriptors.h has them: WORD1
+    """A linear 2D R32_SFLOAT T# with LEVELS levels. Mip fields as runtime/d3d12/com/gfx10_descriptors.h has them: WORD1
     MIN_LOD [19:8] (4.8), WORD3 BASE_LEVEL [15:12] and LAST_LEVEL [19:16], WORD5 MAX_MIP [7:4]."""
     import tsharp
     if tsharp.check_arch(arch) != "gfx10":

@@ -15,8 +15,8 @@
 #include <cstdint>
 
 #include "guest_scene_trace.h"
-#include "../shims/shims.h"
-#include "../shims/gameinput.h"
+#include "core/shims.h"
+#include "platform/gameinput.h"
 
 namespace {
 

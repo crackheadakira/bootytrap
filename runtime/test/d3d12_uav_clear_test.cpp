@@ -3,15 +3,15 @@
 // section 3.4), so the test does not depend on which view-creation code is present. Every buffer and texture is
 // cleared, copied into a readback heap with D3D12 itself and compared byte for byte with a CPU model.
 //
-// First, the value conversion (src/uav_clear.h) is checked against hand-computed elements, so the model the GPU
+// First, the value conversion (vulkan/uav_clear.h) is checked against hand-computed elements, so the model the GPU
 // results are compared with is pinned to D3D's rules and not only to itself.
 //
 // No shaders or game data. Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation; any validation
 // error fails the test.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
-#include "../src/gfx10_descriptors.h"
-#include "../src/uav_clear.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/com/gfx10_descriptors.h"
+#include "vulkan/uav_clear.h"
 
 #include <array>
 #include <bit>

@@ -68,7 +68,7 @@ def test_const_reads_are_not_pointers():
 
 
 def model_two_dword_tables_from_s0():
-    """Shaders packed as runtime/src/root_signature.h does today: tables are 64-bit VAs from s0."""
+    """Shaders packed as runtime/d3d12/com/root_signature.h does today: tables are 64-bit VAs from s0."""
     return {
         "t0": {"stage": "ps", "user_sgpr_reads": reads((0, "ptr64_lo"), (1, "ptr64_hi"), (2, "ptr64_lo"), (3, "ptr64_hi"))},
         "t1": {"stage": "ps", "user_sgpr_reads": reads((0, "ptr64_lo"), (1, "ptr64_hi"), (2, "const32"))},

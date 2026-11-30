@@ -1,6 +1,6 @@
-// Unit tests for BOOTYTRAP_VK_DEVICE name matching and the device rank (runtime/src/vulkan_device_filter.h). No Vulkan
+// Unit tests for BOOTYTRAP_VK_DEVICE name matching and the device rank (runtime/vulkan/vulkan_device_filter.h). No Vulkan
 // instance and no GPU: the filter is a pure function of the environment and a device name, the rank of type and vendor.
-#include "vulkan_device_filter.h"
+#include "vulkan/vulkan_device_filter.h"
 
 #include <cstdint>
 #include <cstdio>

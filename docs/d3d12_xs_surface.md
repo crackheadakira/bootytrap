@@ -57,7 +57,7 @@ Ordinals are documented in
 [`docs/d3d12-xs-bridge.md:99-113`](https://github.com/p-portela/SCARAB/blob/d304fa2/docs/d3d12-xs-bridge.md)
 and the individual stubs in
 [`components/runtime-bridge/src/d3d12_xs_bridge.cpp`](https://github.com/p-portela/SCARAB/blob/d304fa2/components/runtime-bridge/src/d3d12_xs_bridge.cpp).
-"Bootytrap today" describes `runtime/shims/d3d12_xs.cpp` at the time of writing.
+"Bootytrap today" describes `runtime/d3d12/xs/d3d12_xs.cpp` at the time of writing.
 
 | # | Export (SCARAB's spelling) | Kind | Bootytrap today | Note |
 |---:|---|---|---|---|
@@ -700,4 +700,4 @@ Bootytrap:
 
 - [d3d12_vulkan.md](d3d12_vulkan.md) §3.5, §4.5, §7, §8.2 — the gaps this page maps onto.
 - `docs/runtime_imports.md` (runtime-imports branch) — which imports the shipped DLLs actually bind.
-- `runtime/shims/d3d12_xs.cpp` — the four functions Bootytrap serves today.
+- `runtime/d3d12/xs/d3d12_xs.cpp` — the four functions Bootytrap serves today.

@@ -23,9 +23,9 @@
 #include <thread>
 #include <vector>
 
-#include "gameinput.h"
-#include "gameinput_abi.h"
-#include "shims.h"
+#include "platform/gameinput.h"
+#include "platform/gameinput_abi.h"
+#include "core/shims.h"
 
 using namespace gi;
 

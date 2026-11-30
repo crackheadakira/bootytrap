@@ -1,4 +1,4 @@
-// DirectStorage shim (runtime/shims/dstorage.cpp): DStorageGetFactory resolved through the shim registry under its
+// DirectStorage shim (runtime/platform/dstorage.cpp): DStorageGetFactory resolved through the shim registry under its
 // three module names, driven the way a console title calls it, over synthetic files in %TEMP%. No game data, no GPU.
 #include <windows.h>
 #include <d3d12.h>
@@ -14,9 +14,9 @@
 #include <thread>
 #include <vector>
 
-#include "dstorage_xs_abi.h"
-#include "file_system.h"
-#include "shims.h"
+#include "platform/dstorage_xs_abi.h"
+#include "platform/file_system.h"
+#include "core/shims.h"
 
 using namespace dsx;
 namespace fs = std::filesystem;

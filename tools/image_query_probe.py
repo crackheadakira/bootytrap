@@ -90,7 +90,7 @@ def tsharp_words(arch, width, height, typ=TYPE_2D, depth_field=None, base=0, las
 
 def ssharp_words(mip, lo, hi, bias=0.0):
     """A GFX10 S#: wrap, bilinear min/mag, MIP_FILTER mip, MIN_LOD/MAX_LOD (unsigned 4.8), LOD_BIAS (signed 5.8)
-    (runtime/src/gfx10_descriptors.h encode() has the same layout)."""
+    (runtime/d3d12/com/gfx10_descriptors.h encode() has the same layout)."""
     word1 = int(lo * 256) | int(hi * 256) << 12
     word2 = (int(bias * 256) & 0x3FFF) | 1 << 20 | 1 << 22 | mip << 26
     return [0, word1, word2, 0]

@@ -1,4 +1,4 @@
-// DisableThreadLibraryCalls from a mapped image's DllMain (shims/library_loader.cpp).
+// DisableThreadLibraryCalls from a mapped image's DllMain (core/library_loader.cpp).
 //
 // The real function only accepts a module the Windows loader knows, so for a manually mapped image it returned FALSE
 // and a DllMain that returns its result made Loader::initialise() throw "DllMain returned FALSE". The shim answers
@@ -14,8 +14,8 @@
 #include <stdexcept>
 #include <string>
 
-#include "pe_loader.h"
-#include "shims.h"
+#include "core/pe_loader.h"
+#include "core/shims.h"
 
 namespace {
 

@@ -21,8 +21,8 @@
 #include <string>
 #include <vector>
 
-#include "base_reservation.h"
-#include "pe_loader.h"
+#include "core/base_reservation.h"
+#include "core/pe_loader.h"
 
 namespace {
 

@@ -10,7 +10,7 @@ sit next to each other.
 
 For each signature this reports two spans:
 
-  * `table2`: the layer's model, `rt::rootsig::pack` in `runtime/src/root_signature.{h,cpp}`: a constant takes
+  * `table2`: the layer's model, `rt::rootsig::pack` in `runtime/d3d12/com/root_signature.{h,cpp}`: a constant takes
     `NumValues` dwords, a root descriptor and a descriptor table take two (a 64-bit console VA);
   * `table1`: one dword per table pointer, which is the model the corpus census in section 3.5 found in the reads
     (pointer SGPRs adjacent at distance 1, and no 64-bit pointer in any PS/VS/CS/MS).
@@ -76,7 +76,7 @@ def _u32(payload, off):
 def parse_rts0(payload):
     """Decode an RTS0 payload. Returns (signature, error); the signature is None on an error.
 
-    Mirrors `rt::rootsig::parse_rts0_payload` (runtime/src/root_signature.cpp), which was measured against the PC
+    Mirrors `rt::rootsig::parse_rts0_payload` (runtime/d3d12/com/root_signature.cpp), which was measured against the PC
     serializer: header {version, num_params, params_offset, num_samplers, samplers_offset, flags}; parameter entries
     {d3d_type, visibility, payload_offset}; table ranges 20 bytes in 1.0 and 24 in 1.1/1.2, with the flags dword
     before the table offset; static samplers 13 dwords, 14 in 1.2.

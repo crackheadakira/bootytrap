@@ -1,5 +1,5 @@
 // ID3D12Object private data on the Vulkan-backed device, compared with the host PC runtime: GetPrivateData,
-// SetPrivateData, SetPrivateDataInterface and SetName (runtime/shims/d3d12_com_object.h, D3D-24). The same script
+// SetPrivateData, SetPrivateDataInterface and SetName (runtime/d3d12/com/d3d12_com_object.h, D3D-24). The same script
 // runs on the device and on a fence, a committed buffer, a command allocator and a descriptor heap of each device,
 // and records every HRESULT, every size the call writes back, the bytes it reads and the reference count of an
 // interface the object holds. The two records must be the same, step by step, and the same as Microsoft's answers
@@ -9,7 +9,7 @@
 #include "vk_test_device.h"
 #include "host_wine.h"
 #include "d3d12_private_data_answers.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <cstdint>
 #include <cstdio>

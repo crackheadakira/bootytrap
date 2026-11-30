@@ -1,10 +1,10 @@
-// Detiling and tiling round-trip verification (src/resource_detile.h), without a GPU.
+// Detiling and tiling round-trip verification (d3d12/vk/resource_detile.h), without a GPU.
 //
 // Tests bit-exact round-trip fidelity (linear -> tile -> detile == linear) across all RDNA2 64 KiB
 // swizzle patterns (Mesa addrlib GFX10_SW_64K_D_RBPLUS_PATINFO), covering 1, 2, 4, 8, and 16 bytes
 // per element, sub-tile, exact-tile, multi-tile, non-power-of-two, and block-compressed layouts.
 
-#include "../src/resource_detile.h"
+#include "d3d12/vk/resource_detile.h"
 
 #include <cstdio>
 #include <cstdint>

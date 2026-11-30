@@ -3,7 +3,7 @@
 // the plain texture, read both planes back and compare with Windows D3D12/WARP. No game data or shaders.
 // BOOTYTRAP_VK_VALIDATION=1 checks Vulkan usage.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #include <dxgi1_4.h>
 #include <algorithm>
 #include <vector>

@@ -5,11 +5,11 @@
 #pragma once
 
 #include "vulkan_loader.h"
-#include "../src/queue_families.h"
-#include "../src/vulkan_device_filter.h"
-#include "../src/vulkan13_features.h"
+#include "vulkan/queue_families.h"
+#include "vulkan/vulkan_device_filter.h"
+#include "vulkan/vulkan13_features.h"
 #include "vk_device_pick.h"
-#include "../src/subgroup_size.h"
+#include "d3d12/com/subgroup_size.h"
 
 #include <algorithm>
 #include <cstdint>

@@ -8,7 +8,7 @@
 // from CreateCommandQueue1. No shaders or game data. Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation; any validation error fails.
 #include "vk_test_device.h"
 #include "host_wine.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <cstdint>
 #include <cstring>

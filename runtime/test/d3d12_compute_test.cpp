@@ -12,11 +12,11 @@
 #include "test_temp_dir.h"
 #include "vk_test_device.h"
 #include "host_wine.h"
-#include "../shims/d3d12_com.h"
-#include "../src/gfx10_descriptors.h"
-#include "../src/cached_pso.h"
-#include "../src/shader_library.h"
-#include "../shims/d3d12_xs_device.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/com/gfx10_descriptors.h"
+#include "d3d12/vk/cached_pso.h"
+#include "shaders/shader_library.h"
+#include "d3d12/xs/d3d12_xs_device.h"
 
 #include <dxgi1_4.h>
 
@@ -378,7 +378,7 @@ int main() {
             device.p, &native_desc, nullptr, &out_null) == E_POINTER && !out_null);
         EXPECT(reinterpret_cast<XboxNativeComputePipelineFn>(slot(device.p, 67))(
             device.p, &native_desc, &pso_iid, nullptr) == E_POINTER);
-        // GetCachedBlob and CachedPSO answer as the PC runtime does (src/cached_pso.h).
+        // GetCachedBlob and CachedPSO answer as the PC runtime does (d3d12/vk/cached_pso.h).
         {
             D3D12_VERSIONED_ROOT_SIGNATURE_DESC other_desc = root_desc;
             other_desc.Desc_1_0.NumParameters = 2;
@@ -445,7 +445,7 @@ int main() {
         }
 
         // The GPU address arena is no larger than the device's maxBufferSize and maxMemoryAllocationSize
-        // (src/arena_size.h), whatever BOOTYTRAP_ARENA_MB asks for: with BOOTYTRAP_ARENA_MB=3000 on a GPU that reports
+        // (memory/arena_size.h), whatever BOOTYTRAP_ARENA_MB asks for: with BOOTYTRAP_ARENA_MB=3000 on a GPU that reports
         // 2 GiB (RX 6800), a run under BOOTYTRAP_VK_VALIDATION=1 has no vkAllocateMemory error. A device that reports
         // a 32 MiB maxMemoryAllocationSize (simulated) gets at most 32 MiB from the default 256, and a buffer past
         // that is refused.

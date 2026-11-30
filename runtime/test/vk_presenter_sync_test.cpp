@@ -1,4 +1,4 @@
-// VulkanPresenter synchronization regressions (runtime/src/vulkan_present.h):
+// VulkanPresenter synchronization regressions (runtime/vulkan/vulkan_present.h):
 //   1. A failed vkQueueSubmit rolls back LayoutTracker changes (an UNDEFINED back buffer stays UNDEFINED until a
 //      present actually submits its zero-fill).
 //   2. With enable_capture(), every frame's vkCmdCopyImageToBuffer into the shared capture buffer is preceded by a
@@ -19,7 +19,7 @@
 
 #include "vk_presenter_capture_colour.h"
 #include "vk_test_device.h"
-#include "../src/vulkan_present.h"
+#include "vulkan/vulkan_present.h"
 
 #include <array>
 #include <atomic>

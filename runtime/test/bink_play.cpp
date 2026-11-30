@@ -37,8 +37,8 @@
 #include <thread>
 #include <vector>
 
-#include "../shims/shims.h"
-#include "../src/pe_loader.h"
+#include "core/shims.h"
+#include "core/pe_loader.h"
 
 namespace {
 

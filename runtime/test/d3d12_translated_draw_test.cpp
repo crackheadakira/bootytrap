@@ -39,12 +39,12 @@
 #endif
 #include "d3d12_test_shaders.h"
 #ifndef BOOTYTRAP_M15_GUEST
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_xs_device.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/xs/d3d12_xs_device.h"
 #endif
-#include "../src/gfx10_descriptors.h"
+#include "d3d12/com/gfx10_descriptors.h"
 #ifndef BOOTYTRAP_M15_GUEST
-#include "../src/shader_library.h"
+#include "shaders/shader_library.h"
 #endif
 
 #ifdef BOOTYTRAP_GUEST_SCENE

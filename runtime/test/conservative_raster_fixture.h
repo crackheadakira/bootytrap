@@ -5,8 +5,8 @@
 #include "d3d12_copy_compare.h"
 #include "d3d12_test_shaders.h"
 #include "host_wine.h"
-#include "../src/conservative_raster.h"
-#include "../src/shader_library.h"
+#include "d3d12/vk/conservative_raster.h"
+#include "shaders/shader_library.h"
 #include <d3dcompiler.h>
 #include <array>
 #include <cmath>

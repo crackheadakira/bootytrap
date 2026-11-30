@@ -1,5 +1,5 @@
-"""Write runtime/src/bcpack_tables.h from tools/bcpack_tables.py and tools/bcpack_tables_bptc.py: the tables of the
-runtime's BCPack decoder (runtime/src/bcpack.h), so the two decoders use the same numbers.
+"""Write runtime/platform/bcpack_tables.h from tools/bcpack_tables.py and tools/bcpack_tables_bptc.py: the tables of the
+runtime's BCPack decoder (runtime/platform/bcpack.h), so the two decoders use the same numbers.
 
 Usage: python3 tools/bcpack_cpp_tables.py
 """
@@ -97,7 +97,7 @@ def main():
         "}  // namespace bootytrap::bcpack::tables",
         "",
     ]
-    path = os.path.join(HERE, "..", "runtime", "src", "bcpack_tables.h")
+    path = os.path.join(HERE, "..", "runtime", "platform", "bcpack_tables.h")
     with open(path, "w") as f:
         f.write("\n".join(out))
     print("wrote", os.path.normpath(path))

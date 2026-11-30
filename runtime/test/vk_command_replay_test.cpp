@@ -11,7 +11,7 @@
 // of one texture subresource.
 // Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation; any validation error fails the test.
 #include "vk_test_device.h"
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 
 #include <array>
 #include <cstdint>

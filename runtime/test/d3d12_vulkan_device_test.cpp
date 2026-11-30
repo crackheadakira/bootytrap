@@ -10,12 +10,12 @@
 // devices of their own, once per copy path. No shaders or game data. Set BOOTYTRAP_VK_VALIDATION=1 to run
 // under VK_LAYER_KHRONOS_validation; any validation error fails the test.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_feature_compat.h"
-#include "../shims/d3d12_xs_device.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/vk/d3d12_feature_compat.h"
+#include "d3d12/xs/d3d12_xs_device.h"
 #include "d3d12_copy_compare.h"  // D3D-46: copies compared with the host runtime
 #include "d3d12_depth24_compare.h"  // D24 clears compared with the host runtime
-#include "../src/vulkan_memory.h"  // D3D-96: resizable_bar
+#include "vulkan/vulkan_memory.h"  // D3D-96: resizable_bar
 
 #include <dxgi1_4.h>
 
@@ -1135,7 +1135,7 @@ D3D12_RESOURCE_DESC reserved_desc(D3D12_RESOURCE_DIMENSION dimension, UINT64 wid
 // GetResourceTiling against the PC runtime, for the same reserved resources. What D3D12 defines must match: the
 // tile shape, every standard mip's tile counts and its start within its array slice, and that no mip filling a
 // whole tile is packed. Which smaller mips are packed (D3D11.3 spec 5.9.2.8.5: "may or may not be packed,
-// depending on the IHV") and how many tiles they take is the driver's choice (src/resource_tiling.h), and with it
+// depending on the IHV") and how many tiles they take is the driver's choice (vulkan/resource_tiling.h), and with it
 // the slice size and the total: compared only against a host that splits at the same mip. A layout the host
 // refuses is skipped (drivers differ in what they accept); one the host accepts and ours refuses is a mismatch.
 // Returns the number of mismatches, or -1 without a host D3D12 device with tiled resources or with every layout

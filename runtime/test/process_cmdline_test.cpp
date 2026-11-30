@@ -12,8 +12,8 @@
 #include <string>
 #include <vector>
 
-#include "process_shim.h"
-#include "shims.h"
+#include "core/process_shim.h"
+#include "core/shims.h"
 
 namespace {
 int failures = 0;

@@ -17,9 +17,9 @@
 // the Vulkan part runs. --trace-d3d12 also records every proxy call on the trace channel. Exits 77 when neither a
 // host D3D12 device nor a Vulkan device can be made.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_trace.h"
-#include "../shims/d3d12_xs_device.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/com/d3d12_trace.h"
+#include "d3d12/xs/d3d12_xs_device.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>

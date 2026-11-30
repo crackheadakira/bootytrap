@@ -86,7 +86,7 @@ def inflate_store(rpf: bytes, start: int) -> bytes:
 
 
 def payload(parts) -> bytes:
-    """An FSPX payload in the layout runtime/src/shader_library.h's fspx_payload_from_parts builds: header, one
+    """An FSPX payload in the layout runtime/shaders/shader_library.h's fspx_payload_from_parts builds: header, one
     directory entry per part, the parts at 16-byte boundaries."""
     align = lambda v: (v + 15) & ~15
     at = align(16 + 16 * len(parts))

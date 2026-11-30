@@ -1,10 +1,10 @@
-// GFX10 T#, S# and V# descriptors (src/gfx10_descriptors.h): every field at the bit position Mesa's register
+// GFX10 T#, S# and V# descriptors (d3d12/com/gfx10_descriptors.h): every field at the bit position Mesa's register
 // database gives it, round trips, what the translator and the hand-written test shaders read, the format table and
 // the Vulkan mappings. Needs the Vulkan headers, not a GPU.
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
-#include "../src/gfx10_descriptors.h"
+#include "d3d12/com/gfx10_descriptors.h"
 
 #include <cstdio>
 #include <set>

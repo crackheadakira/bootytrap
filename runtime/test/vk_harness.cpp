@@ -34,8 +34,8 @@
 #include "vk_device_pick.h"
 #include "vk_shader_fma.h"
 #include "vk_pc_tail.h"
-#include "../src/descriptor_table.h"
-#include "../src/gfx10_descriptors.h"
+#include "vulkan/descriptor_table.h"
+#include "d3d12/com/gfx10_descriptors.h"
 #include "spirv_capability.h"
 
 #include <cctype>

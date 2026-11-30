@@ -1,7 +1,7 @@
 // Minimal smoke test for D3D12 1D texture creation and RTV/DSV/SRV/UAV views.
 
-#include "../shims/d3d12_com.h"
-#include "../src/gfx10_descriptors.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/com/gfx10_descriptors.h"
 
 #include <cstdio>
 #include <cstring>

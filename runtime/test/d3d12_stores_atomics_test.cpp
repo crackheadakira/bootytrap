@@ -13,10 +13,10 @@
 #include "d3d12_test_shaders.h"
 #include "shader_fixture_path.h"
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
-#include "../src/shader_library.h"
-#include "../src/spirv_stores.h"
-#include "../src/spirv_words.h"
+#include "d3d12/com/d3d12_com.h"
+#include "shaders/shader_library.h"
+#include "shaders/spirv_stores.h"
+#include "shaders/spirv_words.h"
 
 #include <atomic>
 #include <cstdlib>

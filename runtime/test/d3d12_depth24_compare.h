@@ -7,8 +7,8 @@
 // 24-bit steps, a stencil value, and the depth and stencil planes read back through a footprint.
 #pragma once
 #include "d3d12_copy_compare.h"
-#include "../src/depth24.h"
-#include "../src/gfx10_descriptors.h"
+#include "vulkan/depth24.h"
+#include "d3d12/com/gfx10_descriptors.h"
 
 #include <cmath>
 

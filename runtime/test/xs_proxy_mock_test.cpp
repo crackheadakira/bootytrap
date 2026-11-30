@@ -10,7 +10,7 @@
 //   - --fail-virtualalloc / --fail-virtualprotect / --fail-veh: the guard region's setup failing, injected by
 //     patching this executable's own import table before the first proxy table is built (one process each).
 // Every device, queue, fence and resource here is a mock that records the calls it gets. No game data, no Xbox DLLs.
-#include "../shims/d3d12_xs_device.h"
+#include "d3d12/xs/d3d12_xs_device.h"
 
 #include <d3d12.h>
 #include <windows.h>

@@ -4,8 +4,8 @@
 #include "vk_test_device.h"
 #include "d3d12_test_shaders.h"
 #include "host_wine.h"
-#include "../shims/d3d12_com.h"
-#include "../src/shader_library.h"
+#include "d3d12/com/d3d12_com.h"
+#include "shaders/shader_library.h"
 
 #include <dxgi1_4.h>
 

@@ -152,7 +152,7 @@ Microsoft's HTTP/WebSocket library for GDK titles. Its `Source/Task` folder is t
 **Licence:** MIT, which is compatible with GPL-3.0-or-later.
 
 **What we use:** the task queue's headers and Win32 sources, copied unmodified into `third_party/xtaskqueue` (commit
-and file list in its README) with the licence file. `runtime/shims/xgameruntime.cpp` registers those functions as
+and file list in its README) with the licence file. `runtime/platform/xgameruntime.cpp` registers those functions as
 `xgameruntime.dll` imports. The HTTP and WebSocket stack is not included. Unlike the projects above, this is code
 use under a compatible licence, so the MIT notice must stay with the files.
 

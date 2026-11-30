@@ -48,7 +48,7 @@ class FallbackBuildsTheHarnesses(unittest.TestCase):
         self.assertEqual(harnesses - self.programs, set(), "missing from build_runtime.ps1's cl.exe fallback")
 
     def test_the_launcher_compiles_every_source_cmake_gives_gta6rt(self):
-        """BUILD-680: main.cpp calls rt::fs::configure, but the fallback left out shims/file_system.cpp (LNK2019).
+        """BUILD-680: main.cpp calls rt::fs::configure, but the fallback left out platform/file_system.cpp (LNK2019).
         Every source of CMake's add_executable(gta6rt ...) must be in the fallback's launcher list ($files)."""
         cmake = (ROOT / "runtime" / "CMakeLists.txt").read_text(encoding="utf-8")
         block = re.search(r"add_executable\(gta6rt\s+(.*?)\)", cmake, re.S).group(1)
@@ -89,7 +89,7 @@ class FallbackBuildsTheHarnesses(unittest.TestCase):
         lines = [line for line in self.body.splitlines() if "/Fe:gta6rt.exe" in line]
         self.assertEqual(len(lines), 1)
         self.assertRegex(lines[0], rf"/Fe:gta6rt\.exe /link (\S+ )*/STACK:{reserve}( |$)")
-        shim = (ROOT / "runtime" / "shims" / "process_shim.h").read_text(encoding="utf-8")
+        shim = (ROOT / "runtime" / "core" / "process_shim.h").read_text(encoding="utf-8")
         megabytes = re.search(r"run_entry\(void\* entry, std::size_t stack_bytes = (\d+)u << 20\);", shim).group(1)
         self.assertEqual(int(megabytes) << 20, int(reserve))
 

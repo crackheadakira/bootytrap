@@ -1,6 +1,6 @@
-// The countdown behind the event-backed fence waits (shims/d3d12_fence_waiter.h), without a GPU: the ALL count keeps
+// The countdown behind the event-backed fence waits (d3d12/com/d3d12_fence_waiter.h), without a GPU: the ALL count keeps
 // the API's full unsigned range, and hits past zero (ANY) neither wrap nor set the event again.
-#include "../shims/d3d12_fence_waiter.h"
+#include "d3d12/com/d3d12_fence_waiter.h"
 
 #include <climits>
 #include <cstdio>

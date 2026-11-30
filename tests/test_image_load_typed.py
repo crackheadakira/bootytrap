@@ -235,7 +235,7 @@ class LoadOnlyShaders(unittest.TestCase):
                 m = Module(load_shader(dim))
                 self.assertFalse(m.caps & STORAGE_IMAGE_CAPS, sorted(m.caps))
                 self.assertNotIn("OpImageRead", m.text)
-                # Set 0 bindings 4 and 7-19 are storage images (runtime/src/vulkan_bindless.h).
+                # Set 0 bindings 4 and 7-19 are storage images (runtime/vulkan/vulkan_bindless.h).
                 self.assertEqual(set(m.binding.values()), {0, 1, 2, DIMS[dim][1]})
 
     def test_each_component_type_is_fetched_from_the_sampled_binding_of_its_dimension(self):

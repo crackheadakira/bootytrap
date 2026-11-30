@@ -38,11 +38,11 @@
 #include <string>
 #include <vector>
 
-#include "../shims/d3d12_xs_device.h"
-#include "../shims/shims.h"
-#include "../src/pe_loader.h"
+#include "d3d12/xs/d3d12_xs_device.h"
+#include "core/shims.h"
+#include "core/pe_loader.h"
 #ifdef BOOTYTRAP_VULKAN_DEVICE
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #endif
 
 namespace {

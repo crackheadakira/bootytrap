@@ -90,7 +90,7 @@ Read the startup trace first; the first event that is not the expected one is th
 1. **`map`** — is the executable at its preferred base (`relocated: false`), and are the expected package DLLs
    mapped? A missing module is an import-table or search-path problem.
 2. **`unimplemented_call`** — the first `dll!name` and its `caller` (module+RVA). Add a shim, a host binding or a
-   deliberate failure in `runtime/shims/registry.cpp`; rerun with `BOOTYTRAP_UNIMPLEMENTED=stop` to halt at the first
+   deliberate failure in `runtime/platform/registry.cpp`; rerun with `BOOTYTRAP_UNIMPLEMENTED=stop` to halt at the first
    remaining blocker.
 3. **`tls_callback` / `dllmain`** — a failed DllMain, or a TLS callback that faults, usually points at the CRT or
    TLS index. The summary shows the address and phase of the last observed TLS callback

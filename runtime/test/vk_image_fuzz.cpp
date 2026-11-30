@@ -6,8 +6,8 @@
 // BOOTYTRAP_VK_VALIDATION=1 runs under VK_LAYER_KHRONOS_validation; a validation error fails the run.
 #define VK_NO_PROTOTYPES
 #include "vulkan_loader.h"
-#include "../src/vulkan_device_filter.h"
-#include "../src/vulkan_bindless.h"
+#include "vulkan/vulkan_device_filter.h"
+#include "vulkan/vulkan_bindless.h"
 
 #include <cctype>
 #include <cstdint>

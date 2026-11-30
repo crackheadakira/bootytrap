@@ -1,5 +1,5 @@
 // Synthetic reserved buffers and real D3D12 heap mappings. Run the same cases on the Vulkan layer and the host.
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <dxgi1_4.h>
 #include <wrl/client.h>

@@ -22,7 +22,7 @@ carve/
 *.ogg
 *.wav
 *.bin
-!runtime/src/bcpack-tables.bin
+!runtime/platform/bcpack-tables.bin
 
 # ---- build output and caches ----
 build/

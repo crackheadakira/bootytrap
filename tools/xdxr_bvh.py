@@ -113,7 +113,7 @@ def half_round(x, up):
     conservative) and +-HALF_MAX on their inward side, so an empty box stays empty. No denormal half
     is produced: a value below the smallest normal half (2^-14) in magnitude becomes 0 or +-2^-14, whichever is on its
     side, because a decoder that flushes half denormals to zero would otherwise shrink the box. The GPU builder
-    (runtime/src/xdxr_build.comp half_directed) computes the same bits."""
+    (runtime/shaders/builtin/xdxr_build.comp half_directed) computes the same bits."""
     if x > HALF_MAX:
         return 0x7C00 if up else _half_bits(HALF_MAX)
     if x < -HALF_MAX:

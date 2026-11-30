@@ -6,7 +6,7 @@
 //   vk_ps_sweep <vs.spv> <ps.spv> <out.raw> <width> <height> <render-targets>
 //
 // Inputs follow the contract in docs/design.md and are identical on every device:
-//   set 0       the BindlessSet of runtime/src/vulkan_bindless.h with only its fallbacks: an empty descriptor
+//   set 0       the BindlessSet of runtime/vulkan/vulkan_bindless.h with only its fallbacks: an empty descriptor
 //               table, so every T# and S# the shader reads resolves to index 0 (a zero image, a nearest sampler)
 //   VKS_TEX=1   replaces the fallback (index 0) sampled images and sampler with an 8x8 gradient (r = x/8, g = y/8,
 //               b = 0.25 + 0.15 * z or layer, a = 1) in every sampled dimension (2D, 2D array of 6, 1D, 3D of
@@ -32,7 +32,7 @@
 #include "vk_device_pick.h"
 #include "ps_sweep_integer_fetch.h"
 #include "vk_shader_fma.h"
-#include "../src/vulkan_bindless.h"
+#include "vulkan/vulkan_bindless.h"
 
 #include <chrono>
 #include <cstddef>

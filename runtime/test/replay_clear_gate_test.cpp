@@ -1,7 +1,7 @@
 // Replay with vkCmdClearColorImage / vkCmdClearDepthStencilImage unset: a list that needs one of them, as a
 // whole-view clear or as the implicit zero-clear of a never-used (UNDEFINED) image, is refused as unsupported
 // instead of calling a null pointer (#634 finding by @bobcatchris). No Vulkan loader, GPU, shaders or game data.
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 #include <cstdint>
 #include <cstdio>
 

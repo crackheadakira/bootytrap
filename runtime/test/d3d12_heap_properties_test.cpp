@@ -7,7 +7,7 @@
 // resource one device refuses to create is reported and its steps aren't compared. No shaders or game data. Skips
 // (77) without a Vulkan GPU or the standalone device; without a host D3D12 device only the layer's own record is
 // printed. Set BOOTYTRAP_D3D49_VERBOSE=1 to print every value.
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <cstdint>
 #include <cstdio>

@@ -1,4 +1,4 @@
-// The XDXR BVH4 GPU builder (src/xdxr_build.comp, xdxr_build.h) on synthetic scenes. Each case is built on the
+// The XDXR BVH4 GPU builder (shaders/builtin/xdxr_build.comp, xdxr_build.h) on synthetic scenes. Each case is built on the
 // device the Vulkan loader picks and written to <out dir>/<case>.bin, the acceleration structure as the GPU left it,
 // with <case>.json describing the scene: its address and the triangles (or instances) it was built from.
 // `python -I tools/xdxr_bvh.py check-build <out dir>` then validates every structure and traces rays through it
@@ -18,7 +18,7 @@
 // (refits) of the same structure, and writes nothing.
 #include "vk_test_device.h"
 #include "xdxr_build_output.h"
-#include "../src/xdxr_build.h"
+#include "vulkan/xdxr_build.h"
 
 #include <algorithm>
 #include <chrono>

@@ -8,7 +8,7 @@
 // queries, the single-list refusal (D3D-252) and, with a pool, its replay (D3D-399). Cases 15 and 16 check queries
 // that hold mesh draws, split between the full and the mesh-compatible pool, alone and overlapping (D3D-291). No GPU or
 // game data.
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 #include <cstdint>
 #include <cstdio>
 #include <memory>

@@ -1,4 +1,4 @@
-// GPU test of the bindless set (src/vulkan_bindless.h) and the descriptor hash table (src/descriptor_table.h) with
+// GPU test of the bindless set (vulkan/vulkan_bindless.h) and the descriptor hash table (vulkan/descriptor_table.h) with
 // a translated shader. ps_tex.asm reads a T# and an S# from a descriptor table in the heap, looks both up in the
 // table at set 0 binding 2 and samples the image and sampler the indices name.
 //
@@ -24,7 +24,7 @@
 #include "vk_shader_fma.h"
 #include "vk_pc_tail.h"
 #include "spirv_capability.h"
-#include "../src/vulkan_bindless.h"
+#include "vulkan/vulkan_bindless.h"
 
 #include <algorithm>
 #include <array>

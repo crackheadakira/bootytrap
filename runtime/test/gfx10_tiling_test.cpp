@@ -1,4 +1,4 @@
-#include "../src/gfx10_tiling.h"
+#include "d3d12/xs/gfx10_tiling.h"
 
 #include <algorithm>
 #include <array>

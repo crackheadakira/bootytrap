@@ -7,7 +7,7 @@ make_game.py uses it to choose between native wave64 translation and --wave64-em
 Vulkan implementation through ctypes (standard library only), so it works before the runtime stage has built anything.
 On macOS it opens MoltenVK directly, using the same BOOTYTRAP_VULKAN_LOADER override as the C++ test tools.
 
-Device choice follows the runtime (runtime/shims/d3d12_vulkan_device.cpp, runtime/src/vulkan_device_filter.h):
+Device choice follows the runtime (runtime/d3d12/vk/d3d12_vulkan_device.cpp, runtime/vulkan/vulkan_device_filter.h):
 BOOTYTRAP_VK_DEVICE filters by deviceName substring case-insensitively (failing when nothing matches). Eligible devices
 need Vulkan 1.3 or Vulkan 1.2 with VK_KHR_dynamic_rendering and VK_KHR_synchronization2. They also need the corresponding
 feature bits, timelineSemaphore, separateDepthStencilLayouts, bufferDeviceAddress, and a graphics queue family. Among
@@ -202,7 +202,7 @@ MICROSOFT_VENDOR_ID = 0x1414   # Dozen and the Basic Render Driver; no native GP
 
 
 def device_rank(device_type: int, vendor_id: int) -> int:
-    """vulkan_device_rank() (runtime/src/vulkan_device_filter.h, #1799) and vk_device_pick.h: a native driver over
+    """vulkan_device_rank() (runtime/vulkan/vulkan_device_filter.h, #1799) and vk_device_pick.h: a native driver over
     Microsoft's layers (Dozen reports a discrete GPU, #915), then discrete > integrated > virtual > CPU > other."""
     type_rank = {2: 4, 1: 3, 3: 2, 4: 1}.get(device_type, 0)   # DISCRETE, INTEGRATED, VIRTUAL, CPU
     return (0 if vendor_id == MICROSOFT_VENDOR_ID else 10) + type_rank

@@ -1,4 +1,4 @@
-// FenceWaitDispatcher concurrency and device-lost regressions (runtime/src/vulkan_backend.h):
+// FenceWaitDispatcher concurrency and device-lost regressions (runtime/vulkan/vulkan_backend.h):
 //   1. Completion callbacks in run() execute outside mutex_, so a callback can re-entrantly call
 //      enqueue_fence_callback() and cancel_fence_waits() without deadlocking.
 //   2. Cancelled callbacks in cancel() execute outside mutex_, so a callback can re-entrantly enqueue another wait
@@ -10,7 +10,7 @@
 //   6. A re-entrant cancel() for a later callback in the same ready batch skips that callback.
 // Skips with exit code 77 when no Vulkan 1.3 device is available. No game data.
 #include "vk_test_device.h"
-#include "../src/vulkan_backend.h"
+#include "vulkan/vulkan_backend.h"
 
 #include <atomic>
 #include <chrono>

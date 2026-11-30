@@ -610,7 +610,7 @@ class MalformedSlayerTest(unittest.TestCase):
 
 class ImportTest(unittest.TestCase):
     def test_encoding_matches_the_shim(self):
-        # Same rule as encode_name() in runtime/shims/xgameruntime_gamesave.cpp.
+        # Same rule as encode_name() in runtime/platform/xgameruntime_gamesave.cpp.
         self.assertEqual(saves.xgs_encode("slot 1/main"), "slot%201%2Fmain")
         self.assertEqual(saves.xgs_encode("world.dat"), "world.dat")
         self.assertEqual(saves.xgs_encode(".hidden"), "%2Ehidden")
@@ -679,7 +679,7 @@ class ImportTest(unittest.TestCase):
                                            "--map", "SLOT3=Same/blob", "--map", "Player=same/BLOB"])
 
     def test_container_names_follow_the_runtime_rule(self):
-        # The same rule as valid_container_name() in runtime/shims/xgameruntime_gamesave.cpp.
+        # The same rule as valid_container_name() in runtime/platform/xgameruntime_gamesave.cpp.
         for good in ("SLOT3", "slots/SAVE_00.sav-1", "a/b/c"):
             self.assertTrue(saves.valid_container_name(good), good)
         for bad in ("slot 0", "a..b", "x.", "dir/", "a/b-c/d", "", "é", "a" * 257):

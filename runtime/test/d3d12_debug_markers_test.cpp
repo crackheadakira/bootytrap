@@ -6,8 +6,8 @@
 // data always run. No shaders or game data. Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation;
 // any validation error fails the test.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_xs_device.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/xs/d3d12_xs_device.h"
 
 #include <cstdint>
 #include <cstring>

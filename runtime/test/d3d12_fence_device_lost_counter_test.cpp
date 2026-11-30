@@ -1,7 +1,7 @@
 // D3D12 fence device-loss reporting when vkGetSemaphoreCounterValue first discovers a lost device.
 // The injected VkResult is synthetic and never forwarded to the physical Vulkan driver. No game data.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 
 #include <dxgi1_4.h>
 #include <atomic>

@@ -1,12 +1,12 @@
 // Synthetic regression test for the DXGI swapchain buffer-count contract (D3D-389), with no GPU and no
-// window: VulkanSwapchain (runtime/shims/dxgi_swapchain.h) runs on a fake Vulkan function table, so
+// window: VulkanSwapchain (runtime/platform/dxgi_swapchain.h) runs on a fake Vulkan function table, so
 // vkGetSwapchainImagesKHR can report more images than the app's requested BufferCount.
 //
 // DXGI rule: GetDesc/GetDesc1 report the BufferCount the app created with, and GetCurrentBackBufferIndex is
 // always below it, one stable resource per index. The shim must not expose images the driver added above
 // minImageCount, and must hide a caps.minImageCount above the request. When the native count differs, the
 // exposed buffers form an offscreen ring; each present blits the current slot into the acquired native image.
-#include "../shims/dxgi_swapchain.h"
+#include "platform/dxgi_swapchain.h"
 
 #include <cstdint>
 #include <cstdio>

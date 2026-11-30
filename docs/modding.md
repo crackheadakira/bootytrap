@@ -58,7 +58,7 @@ refused until a hook provides the game's mission state, so a mod never silently 
 PowerShell 5.1's `-Encoding utf8`). A UTF-16 file, which PowerShell 5.1's `>` writes, is skipped with
 `mod.json is UTF-16; save it as UTF-8`.
 
-The format is in `runtime/src/mods.h`; `runtime/test/mods_test.cpp` (ctest `mods`) covers it.
+The format is in `runtime/core/mods.h`; `runtime/test/mods_test.cpp` (ctest `mods`) covers it.
 
 ## The Mandy mod (`mods/mandy_prison_intro`)
 
@@ -100,7 +100,7 @@ gta6rt.exe --dry-run game_scarlett_master.exe --archetype-lookup 1A2B3C0
 
 `--archetype-lookup RVA[,ARG]` (hex RVA; `ARG` 0 when the hash is the first argument, 1 when it is the
 second, as in a member function) hooks the function right after the image is mapped, before any of its
-code runs (`runtime/src/code_hooks.h`). It does not patch the function: every direct `call` and `jmp`
+code runs (`runtime/core/code_hooks.h`). It does not patch the function: every direct `call` and `jmp`
 to it in the image's code is pointed at a thunk that passes the hash through
 `bootytrap::mods::active().remap()` and continues into the original with every other argument as it was.
 The log line reports how many call sites were redirected, so a `--dry-run` with a candidate RVA shows at
@@ -139,6 +139,6 @@ settings in `mod.json`, so a different answer changes the manifest, not the runt
 line's count of redirected calls. Leads: the code that reads the view-mode input (GTA V's
 `INPUT_NEXT_CAMERA`, an action hash), the switch over the five view-mode values that selects a camera
 metadata per mode, and the callers of the `UseFirstPersonCameraMatrix` check in the cloth code (they ask
-whether the active view is first person). The hook (`hook_image_results` in `runtime/src/code_hooks.h`) runs
+whether the active view is first person). The hook (`hook_image_results` in `runtime/core/code_hooks.h`) runs
 the original and overrides its result; it is for getters with at most four register arguments and an
 integer result. ctest `code_hooks` and `mods` cover the thunk and the override.

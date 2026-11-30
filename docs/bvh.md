@@ -974,7 +974,7 @@ tracing row): the zero edge from P to Q passes when ty = 0 ? sign(det)·tx > 0 :
 the z-dominant rows before they ran; the step above and RADV break those ties differently. Measured on gfx1030 only,
 with dyadic inputs.
 
-**GPU builder.** `runtime/src/xdxr_build.comp` with `xdxr_build.h` writes the same layout on the GPU, straight into
+**GPU builder.** `runtime/shaders/builtin/xdxr_build.comp` with `xdxr_build.h` writes the same layout on the GPU, straight into
 the destination buffer:
 
 1. one thread per triangle (TRI0 leaves, remap `0x09`) or per instance (128-byte records, the world-to-object

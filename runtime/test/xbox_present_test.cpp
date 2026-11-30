@@ -1,4 +1,4 @@
-// PresentX and the frame events (shims/xbox_present.h) on the Vulkan-backed device, checked on pixels: every case
+// PresentX and the frame events (d3d12/xs/xbox_present.h) on the Vulkan-backed device, checked on pixels: every case
 // presents to a window and reads the swapchain image back (VulkanPresenter capture). The frame events run on a
 // fake clock, so the test is fast and the order of tokens and presents is exact.
 //
@@ -12,9 +12,9 @@
 // the NVIDIA layer's known sRGB-swapchain STORAGE check makes the run skip rather than pass or fail.
 #include "vk_test_device.h"
 #include "xbox_present_readback_size.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_xs_device.h"
-#include "../shims/xbox_present.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/xs/d3d12_xs_device.h"
+#include "d3d12/xs/xbox_present.h"
 
 #include <algorithm>
 #include <chrono>
@@ -94,7 +94,7 @@ bool region_is(const Frame& frame, UINT x0, UINT y0, UINT x1, UINT y1, Px want, 
     return true;
 }
 
-// A CPU model of runtime/src/present_compose.comp, in double precision, written from the documented behaviour
+// A CPU model of runtime/shaders/builtin/present_compose.comp, in double precision, written from the documented behaviour
 // (docs/d3d12_vulkan.md section 4.5), not from the shader's code: planes scaled from a source rectangle to a
 // destination rectangle (point: the texel containing the sample; bilinear: four texels clamped inside the source
 // rectangle). SDR = piecewise sRGB (or G2.2, `gamma22`) Rec.709, HDR10 = PQ Rec.2020. Every texel is decoded to linear light,

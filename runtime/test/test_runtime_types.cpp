@@ -18,9 +18,9 @@
 #include <type_traits>
 
 #if __has_include("d3d12_xs_rootsig.h")
-#include "d3d12_xs_rootsig.h"
+#include "d3d12/xs/d3d12_xs_rootsig.h"
 #elif __has_include("../shims/d3d12_xs_rootsig.h")
-#include "../shims/d3d12_xs_rootsig.h"
+#include "d3d12/xs/d3d12_xs_rootsig.h"
 #endif
 
 namespace {

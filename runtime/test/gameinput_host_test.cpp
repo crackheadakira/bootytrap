@@ -15,7 +15,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "pe_loader.h"
+#include "core/pe_loader.h"
 
 namespace {
 

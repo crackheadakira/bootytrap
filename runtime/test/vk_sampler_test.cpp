@@ -1,4 +1,4 @@
-// GPU test of the S# and T# mip fields as src/gfx10_descriptors.h maps them to Vulkan. The pixel shader
+// GPU test of the S# and T# mip fields as d3d12/com/gfx10_descriptors.h maps them to Vulkan. The pixel shader
 // (ps_ssharp.asm) loads a T# and an S# from the heap, the translator hashes both, and this program binds the image
 // and sampler those keys name. Unlike vk_texture_test, which binds a fixed nearest sampler and one level, the
 // VkSampler here is vulkan_sampler(decode(S#)) and the view's levels come from decode(T#).
@@ -13,12 +13,12 @@
 #define VK_NO_PROTOTYPES
 #include "vulkan_loader.h"
 #include "vk_shader_fma.h"
-#include "../src/vulkan_device_filter.h"
+#include "vulkan/vulkan_device_filter.h"
 #include "vk_pc_tail.h"
 #include "vk_shader_fma.h"
 
-#include "../src/descriptor_table.h"
-#include "../src/gfx10_descriptors.h"
+#include "vulkan/descriptor_table.h"
+#include "d3d12/com/gfx10_descriptors.h"
 
 #include <cstdio>
 #include <cstdlib>

@@ -14,7 +14,7 @@
 #define VK_NO_PROTOTYPES
 #include "vulkan_loader.h"
 #include "vk_device_pick.h"
-#include "../src/descriptor_table.h"
+#include "vulkan/descriptor_table.h"
 
 #include <algorithm>
 #include <array>

@@ -2,7 +2,7 @@
 // buffer: COMPUTE_SHADER_BIT for compute-converted CopyTexture readbacks (depth24_as_float depth plane, rgb96),
 // COPY_BIT for ordinary texture/stencil/buffer copies, and TRANSFER_BIT for buffer UAV clears (CUSTOM write-back).
 // No Vulkan loader, GPU or game data.
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 
 #include <cstdint>
 #include <cstdio>

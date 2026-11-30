@@ -1,9 +1,9 @@
-// Unit tests for Vulkan13Features and device_proc_or_khr (runtime/src/vulkan13_features.h). CPU-only, no Vulkan
+// Unit tests for Vulkan13Features and device_proc_or_khr (runtime/vulkan/vulkan13_features.h). CPU-only, no Vulkan
 // instance and no GPU: synthetic callbacks exercise the pre-1.3 rejection and the 1.3 core path.
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
-#include "../src/vulkan13_features.h"
+#include "vulkan/vulkan13_features.h"
 
 #include <cstdio>
 #include <cstring>

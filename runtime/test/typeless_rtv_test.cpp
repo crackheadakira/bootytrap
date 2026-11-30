@@ -1,5 +1,5 @@
 // CPU-only replay tests for typed RGBA8 views. No Vulkan loader, GPU or game data.
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 #include <array>
 #include <cstdio>
 #include <cstring>

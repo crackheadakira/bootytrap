@@ -1,7 +1,7 @@
-// bootytrap::spirv_declares_writable_storage (src/spirv_stores.h) over hand-built SPIR-V declarations: which modules
+// bootytrap::spirv_declares_writable_storage (shaders/spirv_stores.h) over hand-built SPIR-V declarations: which modules
 // need fragmentStoresAndAtomics / vertexPipelineStoresAndAtomics outside a compute shader. No Vulkan, no GPU, no
 // shader files: only the instructions the rule looks at (types, pointers, variables, decorations) after a header.
-#include "../src/spirv_stores.h"
+#include "shaders/spirv_stores.h"
 
 #include <cstdio>
 #include <initializer_list>

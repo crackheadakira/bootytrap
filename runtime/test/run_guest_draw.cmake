@@ -54,7 +54,7 @@ if(first EQUAL -1)
 elseif(NOT first EQUAL last)
   list(APPEND failures "stdout has the line '${marker}' more than once")
 endif()
-# The device must be the shim's Vulkan device (shims/d3d12_xs.cpp logs it), not the host's D3D12 device.
+# The device must be the shim's Vulkan device (d3d12/xs/d3d12_xs.cpp logs it), not the host's D3D12 device.
 set(pointer "(0[xX])?0*[1-9A-Fa-f][0-9A-Fa-f]*")
 set(factory_line "\\[rt\\] d3d12_xs: D3D12XboxCreateDevice -> proxy ${pointer} \\(Vulkan device ${pointer}\\)")
 if(NOT "\n${err}\n" MATCHES "\n${factory_line}\n")

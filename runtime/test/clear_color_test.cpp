@@ -1,7 +1,7 @@
 // Value-level replay regression: full and rectangular integer clears must carry integer values, not float bits,
 // and normalised clears are rounded to nearest even like D3D (0.5 on 8 bits is 128).
 // No Vulkan loader, GPU, shaders or game data. Expected conversions also match the WARP differential GPU tests.
-#include "../src/vulkan_replay.h"
+#include "vulkan/vulkan_replay.h"
 #include <array>
 #include <cfenv>
 #include <cmath>

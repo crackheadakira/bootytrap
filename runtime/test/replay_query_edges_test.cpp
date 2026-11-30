@@ -2,7 +2,7 @@
 // predication around copies. These edge cases are only reached by GPU tests today; this CPU mock lets CI
 // without a GPU check replay planning, emitted commands, destination guards, and pool ownership on submit failure.
 // Shader arithmetic and Vulkan entry points are mocked; no driver is loaded. No GPU or game data.
-#include "../src/vulkan_backend.h"
+#include "vulkan/vulkan_backend.h"
 
 #include <algorithm>
 #include <array>
@@ -22,7 +22,7 @@ namespace {
 
 using namespace bootytrap;
 
-// OcclusionResolve keeps these capacities private (runtime/src/vulkan_backend.h). Pin the expected boundaries
+// OcclusionResolve keeps these capacities private (runtime/vulkan/vulkan_backend.h). Pin the expected boundaries
 // here so a change to its chunking still has an independent oracle; derive public result sizes from the IR.
 constexpr unsigned sum_capacity = 256;
 constexpr unsigned binary_capacity = 1024;

@@ -3,9 +3,9 @@
 // signals later; an ID3D12Fence1 event reports completion; the images are read back. No shaders or game data.
 // Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation; any validation error fails the test.
 #include "vk_test_device.h"
-#include "../shims/d3d12_com.h"
-#include "../shims/d3d12_trace.h"
-#include "../src/gfx10_descriptors.h"
+#include "d3d12/com/d3d12_com.h"
+#include "d3d12/com/d3d12_trace.h"
+#include "d3d12/com/gfx10_descriptors.h"
 
 #include <array>
 #include <cstdint>

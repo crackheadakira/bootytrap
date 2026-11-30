@@ -3,7 +3,7 @@
 // (WARP and native hardware adapter when DXR-capable) and verifies Bootytrap's strict
 // validation and crash-safety rules with zero Vulkan validation errors.
 // Synthetic resources only; no game content.
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #include <dxgi1_4.h>
 #include <cstdio>
 #include <cstdint>

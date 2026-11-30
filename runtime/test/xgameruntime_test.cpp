@@ -21,8 +21,8 @@
 #include <XAsyncProvider.h>
 #include <XTaskQueue.h>
 
-#include "file_system.h"
-#include "shims.h"
+#include "platform/file_system.h"
+#include "core/shims.h"
 
 namespace {
 

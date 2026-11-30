@@ -1,7 +1,7 @@
 # Bink Audio track extraction through `rt::Loader`
 
 `bink_audio_test.cpp` is an optional Windows diagnostic. It maps `Bink2Scarlett.dll` with `rt::Loader`, checks that
-`xmem.dll!XMemAlloc`/`XMemFree` bind to `runtime/shims/xmem.cpp`, enumerates the movie's audio tracks, and decodes
+`xmem.dll!XMemAlloc`/`XMemFree` bind to `runtime/memory/xmem.cpp`, enumerates the movie's audio tracks, and decodes
 one selected track to 16-bit PCM/WAV.
 
 ```sh

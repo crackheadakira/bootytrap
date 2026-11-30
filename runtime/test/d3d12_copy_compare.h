@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-#include "../shims/d3d12_com.h"
+#include "d3d12/com/d3d12_com.h"
 #include "host_adapter.h"
 
 namespace copycmp {
