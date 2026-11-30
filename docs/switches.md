@@ -127,6 +127,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_WINDOW_GB` | u64 | `72` | GPU window size in GiB |
 | `BOOTYTRAP_WRITE_TRACK` | flag | `1` | Track title writes so syncs copy only written pages (0: copy whole ranges) |
 | `BOOTYTRAP_XMEM_NO_VIRTUALALLOC2` | flag | `0` | Behave as if VirtualAlloc2 were missing (test the fallback path) |
+| `BOOTYTRAP_ZERO_RULES` | str | `d3d12` | Initial contents of new resources: d3d12 (heaps zeroed unless NOT_ZEROED, placed buffers keep aliased data, tails and arena chunks zeroed) or legacy |
 
 ## pipeline
 

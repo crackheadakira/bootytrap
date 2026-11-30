@@ -575,6 +575,8 @@ inline void initialize(const ReplayFunctions& vk, VkCommandBuffer command_buffer
         const bool can_clear = !vk.queue_stages || ((vk.queue_stages & VK_PIPELINE_STAGE_2_CLEAR_BIT) && color);
         const bool compressed = fmt.block > 1 || (!can_clear && color);
         if (resource.not_zeroed || (!can_clear && !color)) {
+            if (!resource.not_zeroed)
+                BT_WARN_FIRST(1, "replay", "first use: depth/stencil image not zeroed (queue cannot clear)\n");
             image_barrier(vk, command_buffer, resource, piece.range, VK_IMAGE_LAYOUT_UNDEFINED, layout, 0,
                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, any_memory, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         } else if (compressed) {
@@ -592,6 +594,7 @@ inline void initialize(const ReplayFunctions& vk, VkCommandBuffer command_buffer
                               zeroed ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, any_memory,
                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
             } else {
+                BT_WARN_FIRST(1, "replay", "first use: compressed image not zeroed (no zero buffer or scratch)\n");
                 image_barrier(vk, command_buffer, resource, piece.range, VK_IMAGE_LAYOUT_UNDEFINED, layout, 0,
                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, any_memory, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
             }
