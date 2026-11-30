@@ -118,6 +118,7 @@ SWITCH(WINDOW_BIND_ALL, flag, "0", memory, "GPU window binds every mapped page, 
 SWITCH(WINDOW_GB, u64, "72", memory, "GPU window size in GiB")
 SWITCH(WRITE_TRACK, flag, "1", memory, "Track title writes so syncs copy only written pages (0: copy whole ranges)")
 SWITCH(XMEM_NO_VIRTUALALLOC2, flag, "0", memory, "Behave as if VirtualAlloc2 were missing (test the fallback path)")
+SWITCH(ZERO_RULES, str, "d3d12", memory, "Initial contents of new resources: d3d12 (heaps zeroed unless NOT_ZEROED, placed buffers keep aliased data, tails and arena chunks zeroed) or legacy")
 
 // pipeline
 SWITCH(COMPILE_BUDGET_MB, u64, "6", pipeline, "MiB of SPIR-V compiled at once (0 no limit)")

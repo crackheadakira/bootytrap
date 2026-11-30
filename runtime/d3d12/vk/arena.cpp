@@ -630,6 +630,9 @@ bool DeviceState::ensure_backed(VkDeviceSize start, VkDeviceSize bytes) {
             BT_WARN_FIRST(8, "d3d12", "GPU address arena: chunk %zu could not be backed\n", k);
             return false;
         }
+        if (rt::memory::initial_contents(rt::memory::Origin::lazy_arena_chunk, 0, false, zero_rules()) ==
+            rt::memory::Initial::zero)
+            std::memset(arena.mapped + at, 0, std::size_t(allocate.allocationSize));
         arena.chunks[k] = memory;
         arena.unbound_chunks.push_back(k);
     }

@@ -97,6 +97,7 @@ extern std::atomic<std::uint64_t> g_texture_bytes[5], g_texture_count[5];
 extern thread_local bool t_placed_at_title;
 extern thread_local std::uint64_t t_shared_target_va;
 bool shared_target_zero();
+rt::memory::Rules zero_rules();  // BOOTYTRAP_ZERO_RULES
 void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint8_t* title, std::uint8_t* mirror);
 
 bool sync_title_arena(std::uint64_t va, std::uint64_t size);

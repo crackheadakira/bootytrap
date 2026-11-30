@@ -29,7 +29,8 @@ public:
             }
             in_arena_ = true;
             cpu_ = device.arena.mapped + arena_offset_;
-            if (rt::memory::initial_contents(rt::memory::Origin::descriptor_heap, 0, false) == rt::memory::Initial::zero)
+            if (rt::memory::initial_contents(rt::memory::Origin::descriptor_heap, 0, false, zero_rules()) ==
+                rt::memory::Initial::zero)
                 std::memset(cpu_, 0, std::size_t(bytes));
             if (const DescriptorHeapPlacement place = g_heap_placement.load(std::memory_order_acquire)) {
                 if (auto* title = static_cast<std::uint8_t*>(place(std::size_t(bytes)))) {
@@ -226,6 +227,7 @@ public:
     // window flush, before any submission that can use the image.
     bool bind_shared_target(VkImage image, const VkMemoryRequirements& requirements,
                             std::array<VkDeviceSize, 3>* shared_bytes, std::uint32_t& dedicated_type);
+    void zero_tail(VkDeviceMemory memory, VkDeviceSize size, std::uint32_t memory_type);
 
     //
     // The node masks read back as the one node of a single adapter (0 becomes 1), and the heap flags as the runtime
@@ -381,6 +383,7 @@ private:
     int texture_account_ = -1;  // DEBUG: kTextureAccounts index of its memory, -1 for none
     std::uint64_t shared_target_va_ = 0;  // a shared render target's title VA (share_title_pages), 0 for none
     VkDeviceSize shared_own_bytes_ = 0;   // its memory past the title's pages
+    VkBuffer tail_zero_ = VK_NULL_HANDLE;  // over that memory, for the fill that zeroes it
     VkDeviceSize texture_account_bytes_ = 0;
     bool placed_ = false;
     bootytrap::ResourceBinding binding_{};  // a texture's, as registered with the context
@@ -420,6 +423,10 @@ public:
                 backing = device_.arena_backing(offset);
             }
             const VkDeviceSize arena_offset = offset;
+            const auto initial =
+                rt::memory::initial_contents(rt::memory::Origin::heap, std::uint32_t(desc_.Flags), false, zero_rules());
+            if (initial == rt::memory::Initial::zero)
+                std::memset(device_.arena.mapped + offset, 0, std::size_t(desc_.SizeInBytes));
             allocation_ = std::shared_ptr<const bootytrap::TileHeapAllocation>(
                 new bootytrap::TileHeapAllocation{backing.first, backing.second, desc_.SizeInBytes,
                                                 device_.arena.memory_type},

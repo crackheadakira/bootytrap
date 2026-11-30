@@ -6,7 +6,8 @@ static_assert(rt::memory::kHeapNotZeroed == D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
 namespace {
 using rt::memory::Origin;
 bool starts_zeroed(Origin origin, D3D12_HEAP_FLAGS flags, bool shared_target_zero = false) {
-    return rt::memory::initial_contents(origin, std::uint32_t(flags), shared_target_zero) == rt::memory::Initial::zero;
+    return rt::memory::initial_contents(origin, std::uint32_t(flags), shared_target_zero, zero_rules()) ==
+           rt::memory::Initial::zero;
 }
 }  // namespace
 namespace vkd {
@@ -270,6 +271,7 @@ Resource::~Resource() {
     if (image_ && !sparse_image_)
         device_.context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::image, image_);
     if (buffer_) device_.context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::buffer, buffer_);
+    if (tail_zero_) device_.context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::buffer, tail_zero_);
     if (memory_) device_.context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::device_memory, memory_);
     if (pooled_.block)  // after the image: the deletion queue runs in order
         device_.context->defer_call([device = &device_, range = pooled_] { device->pool_release(range); });
@@ -958,6 +960,7 @@ bool Resource::bind_shared_target(VkImage image, const VkMemoryRequirements& req
         }
         binds.push_back({own_from * kPage, requirements.size - own_from * kPage, tail.get(), 0, 0});
         shared_own_bytes_ = own.size;
+        if (starts_zeroed(Origin::shared_target_tail, heap_flags_)) zero_tail(tail.get(), own.size, dedicated_type);
     }
     BT_INFO_FIRST(16, "d3d12", "shared render target at 0x%llx: %llu pages, %llu of them the title's in %zu runs\n",
                   (unsigned long long)shared_target_va_, (unsigned long long)pages, (unsigned long long)own_from,
@@ -966,6 +969,28 @@ bool Resource::bind_shared_target(VkImage image, const VkMemoryRequirements& req
     device_.window.image_binds.push_back({image, std::move(binds)});
     memory_ = tail.release();
     return true;
+}
+
+// The next submission fills it (zero_on_next_submit); the buffer lives as long as the resource
+void Resource::zero_tail(VkDeviceMemory memory, VkDeviceSize size, std::uint32_t memory_type) {
+    auto& vk = device_.context->vk;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = size;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    device_.share(info);
+    VkBuffer buffer = VK_NULL_HANDLE;
+    if (vk.vkCreateBuffer(device_.info.device, &info, nullptr, &buffer) != VK_SUCCESS) buffer = VK_NULL_HANDLE;
+    VkMemoryRequirements need{};
+    if (buffer) vk.vkGetBufferMemoryRequirements(device_.info.device, buffer, &need);
+    if (!buffer || !(need.memoryTypeBits >> memory_type & 1) || need.size > size ||
+        vk.vkBindBufferMemory(device_.info.device, buffer, memory, 0) != VK_SUCCESS) {
+        if (buffer) vk.vkDestroyBuffer(device_.info.device, buffer, nullptr);
+        BT_WARN_FIRST(1, "d3d12", "shared render target tail not zeroed: no buffer over its memory (type %u)\n",
+                      memory_type);
+        return;
+    }
+    tail_zero_ = buffer;
+    device_.context->zero_on_next_submit(id(), buffer);
 }
 
 HRESULT STDMETHODCALLTYPE Resource::GetHeapProperties(D3D12_HEAP_PROPERTIES* properties, D3D12_HEAP_FLAGS* flags) {

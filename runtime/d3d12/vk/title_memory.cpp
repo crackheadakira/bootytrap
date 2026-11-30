@@ -25,6 +25,10 @@ thread_local std::uint64_t t_shared_target_va = 0;
 // images are. Their memory is shared with other resources, so this can wipe an alias's data; it tests whether the
 // sky's NaN seed is a target's initial contents (sp314)
 bool shared_target_zero() { return sw::get(sw::SHARED_TARGET_ZERO); }
+rt::memory::Rules zero_rules() {
+    static const auto rules = sw::get(sw::ZERO_RULES) == "legacy" ? rt::memory::Rules::legacy : rt::memory::Rules::d3d12;
+    return rules;
+}
 const char* const kTextureAccounts[5] = {"slot 133 GPU-written", "slot 133 read-only", "other GPU-written",
                                          "other read-only", "slot 133 shared on slab pages"};
 void texture_accounting(std::uint64_t (&bytes)[5], std::uint64_t (&count)[5], const char* const*& names) {
