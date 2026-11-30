@@ -4583,7 +4583,10 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
             data.heap_base = vk.heap_base;
             data.code_base = graphics.code_base;
-            if (capture_address) {  // slots no stage reads (BOOTYTRAP_MESH_CAPTURE)
+            // BOOTYTRAP_MESH_CAPTURE: the address in slots 30-31; other mesh draws get 0 there, so a capture-built mesh
+            // shader writes nothing (the slots also carry the quad sample mask, ~0 by default: sp300 faulted on it)
+            const bool mesh = stat_indirect ? stat_indirect->kind == IndirectKind::dispatch_mesh : draw->mesh;
+            if (capture_address || (mesh && gpu_markers::draw_probe)) {
                 data.s[30] = std::uint32_t(capture_address);
                 data.s[31] = std::uint32_t(capture_address >> 32);
             }

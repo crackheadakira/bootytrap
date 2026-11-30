@@ -7991,6 +7991,16 @@ public:
         return false;
     }
 
+    // The depth and stencil state the pipeline was built with, for the diagnostic run's PIPELINE lines
+    std::string depth_summary() const {
+        const VkPipelineDepthStencilStateCreateInfo& d = recipe_.depth;
+        char text[160];
+        std::snprintf(text, sizeof(text), "vk depth test %u write %u op %d bounds %u stencil %u (front fail %d pass %d "
+                      "op %d)", d.depthTestEnable, d.depthWriteEnable, int(d.depthCompareOp), d.depthBoundsTestEnable,
+                      d.stencilTestEnable, int(d.front.failOp), int(d.front.passOp), int(d.front.compareOp));
+        return text;
+    }
+
     std::string stage_names() const {
         std::string out;
         for (const Recipe::Code& code : recipe_.codes)
@@ -14700,6 +14710,11 @@ void note_local_size(std::uintptr_t id, const std::array<std::uint32_t, 3>& size
 bool pipeline_pixel_side_effects(void* pipeline) {
     const PipelineState* ps = PipelineState::from<PipelineState>(static_cast<IUnknown*>(pipeline));
     return !ps || ps->pixel_side_effects();
+}
+
+std::string pipeline_depth_summary(void* pipeline) {
+    const PipelineState* ps = PipelineState::from<PipelineState>(static_cast<IUnknown*>(pipeline));
+    return ps ? ps->depth_summary() : std::string();
 }
 
 std::string pipeline_stage_names(void* pipeline) {
