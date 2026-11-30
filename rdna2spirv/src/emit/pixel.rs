@@ -473,11 +473,7 @@ impl Lower<'_> {
         };
         let x = match valu {
             Some(v) if name == "v_interp_p2_f16" => {
-                let x = if v.clamp {
-                    self.dx10_clamp(x)
-                } else {
-                    x
-                };
+                let x = if v.clamp { self.dx10_clamp(x) } else { x };
                 self.f16_res(x)
             }
             Some(v) if name != "v_interp_p1_f32" && !name.starts_with("v_interp_p1l") => {
@@ -707,7 +703,9 @@ impl Lower<'_> {
         let mut w = [0; 2];
         for (k, slot) in w.iter_mut().enumerate() {
             let idx = self.u(30 + k as u32);
-            let p = self.m.value(Op::AccessChain, pc_uint, &[self.push, zero, idx]);
+            let p = self
+                .m
+                .value(Op::AccessChain, pc_uint, &[self.push, zero, idx]);
             *slot = self.m.value(Op::Load, self.t.uint, &[p]);
         }
         let fc = match self.frag().frag_coord {
@@ -724,7 +722,9 @@ impl Lower<'_> {
         let one = self.u(1);
         let mut bit = [0; 2];
         for (c, b) in bit.iter_mut().enumerate() {
-            let f = self.m.value(Op::CompositeExtract, self.t.float, &[xy, c as u32]);
+            let f = self
+                .m
+                .value(Op::CompositeExtract, self.t.float, &[xy, c as u32]);
             let u = self.op(Op::ConvertFToU, self.t.uint, &[f]);
             *b = self.uop(Op::BitwiseAnd, &[u, one]);
         }
@@ -741,7 +741,8 @@ impl Lower<'_> {
         let arr = self.m.array(int, one);
         let ptr = self.m.pointer(StorageClass::Output, arr);
         let out = self.m.global_variable(ptr, StorageClass::Output);
-        self.m.decorate(out, Decoration::BuiltIn, &[BuiltIn::SampleMask.word()]);
+        self.m
+            .decorate(out, Decoration::BuiltIn, &[BuiltIn::SampleMask.word()]);
         self.m.name(out, "out_sample_mask");
         self.interface.push(out);
         let pi = self.m.pointer(StorageClass::Output, int);

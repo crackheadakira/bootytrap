@@ -508,7 +508,7 @@ fn selections(g: &mut Graph) -> Result<(), String> {
         };
         done.insert(b);
         let (pdom, rejoined) = match ipdom[b] {
-            Some(p) if p == *exit => (rejoin(g, tree, b), true),
+            Some(p) if p == *exit => (rejoin(g, tree, b, &outer_merges(&claimer, tree, b)), true),
             Some(p) if p != b => (Some(p), false),
             _ => (None, false),
         };
@@ -573,8 +573,10 @@ fn outer_merges(claimer: &HashMap<usize, usize>, tree: &Tree, b: usize) -> Vec<u
 // Where a selection some of whose arms return goes on: the one block outside what it dominates that its blocks branch
 // to, leaving out the innermost loop's back edge, continue construct, merge and what follows it. Merging there (through
 // a forwarding block it dominates) keeps the code after an early return out of the selection; an unreachable merge
-// made all of it part of the selection, and its branch to the enclosing merge an edge leaving it
-fn rejoin(g: &Graph, tree: &Tree, b: usize) -> Option<usize> {
+// made all of it part of the selection, and its branch to the enclosing merge an edge leaving it. An enclosing
+// selection's merge `b` dominates is where its edges leave too, not a block of its own: looking past it merged `b`
+// at what follows that merge and left the edge into it breaking out of two selections
+fn rejoin(g: &Graph, tree: &Tree, b: usize, outer: &[usize]) -> Option<usize> {
     let innermost = g
         .nodes
         .iter()
@@ -588,11 +590,15 @@ fn rejoin(g: &Graph, tree: &Tree, b: usize) -> Option<usize> {
         .max_by_key(|&(h, _, _)| tree.pre[h]);
     let mut out = None;
     for &v in tree.subtree(b) {
-        if innermost.is_some_and(|(_, lm, lc)| tree.dom(lc, v) || tree.dom(lm, v)) {
+        if innermost.is_some_and(|(_, lm, lc)| tree.dom(lc, v) || tree.dom(lm, v))
+            || outer.iter().any(|&m| tree.dom(m, v))
+        {
             continue;
         }
         for t in g.nodes[v].term.succ() {
-            if tree.dom(b, t) || innermost.is_some_and(|(h, lm, lc)| t == h || t == lm || t == lc) {
+            if tree.dom(b, t) && !outer.contains(&t)
+                || innermost.is_some_and(|(h, lm, lc)| t == h || t == lm || t == lc)
+            {
                 continue;
             }
             match out {
