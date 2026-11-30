@@ -474,8 +474,7 @@ impl Lower<'_> {
         let x = match valu {
             Some(v) if name == "v_interp_p2_f16" => {
                 let x = if v.clamp {
-                    let (z, o) = (self.fk(0.0), self.fk(1.0));
-                    self.ext(self.t.float, Glsl::FClamp, &[x, z, o])
+                    self.dx10_clamp(x)
                 } else {
                     x
                 };

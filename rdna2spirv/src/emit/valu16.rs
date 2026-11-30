@@ -29,8 +29,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let mut h = l.f16_omod(v.omod, h);
             if v.clamp {
                 let f = l.f16_to_f32(h);
-                let (z, o) = (l.fk(0.0), l.fk(1.0));
-                let c = l.ext(l.t.float, Glsl::FClamp, &[f, z, o]);
+                let c = l.dx10_clamp(f);
                 h = l.f16_bits(c, false);
             }
             l.write_half(w, h)
@@ -1066,8 +1065,7 @@ impl Lower<'_> {
 
     fn f16_omod_clamp(&mut self, w: &V, mut f: Id) -> Id {
         if w.v.clamp {
-            let (z, o) = (self.fk(0.0), self.fk(1.0));
-            f = self.ext(self.t.float, Glsl::FClamp, &[f, z, o]);
+            f = self.dx10_clamp(f);
         }
         f
     }

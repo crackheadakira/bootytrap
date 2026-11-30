@@ -1561,6 +1561,15 @@ impl Lower<'_> {
         self.m.constant64(f64t, x.to_bits())
     }
 
+    // The clamp bit (DX10_CLAMP): [0, 1], a NaN to +0. FClamp alone leaves a NaN undefined, and RADV kept it, so a
+    // saturate() let NaNs through that the console scrubs (sp291: NaN speckle from the hair blur on)
+    pub(super) fn dx10_clamp(&mut self, f: Id) -> Id {
+        let (z, o) = (self.fk(0.0), self.fk(1.0));
+        let nan = self.bop(Op::IsNan, &[f]);
+        let s = self.op(Op::Select, self.t.float, &[nan, z, f]);
+        self.ext(self.t.float, Glsl::FClamp, &[s, z, o])
+    }
+
     // Output modifier, then clamp to [0, 1]
     pub(super) fn out_f(&mut self, v: &Valu, mut f: Id) -> Id {
         if v.omod != 0 {
@@ -1568,8 +1577,7 @@ impl Lower<'_> {
             f = self.fop(Op::FMul, &[f, k]);
         }
         if v.clamp {
-            let (z, o) = (self.fk(0.0), self.fk(1.0));
-            f = self.ext(self.t.float, Glsl::FClamp, &[f, z, o]);
+            f = self.dx10_clamp(f);
         }
         self.tou(f)
     }
