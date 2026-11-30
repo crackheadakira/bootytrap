@@ -1601,6 +1601,14 @@ def wave64_settings(mode: str) -> tuple[bool, bool]:
             "on the AMD Windows driver and runs wave64 natively. That driver can crash on emulated wave64 code "
             "(#857), so auto uses native wave64 and rebuilds emulated outputs (--wave64-emulate on to force emulation)")
         return False, False
+    # The runtime's own device decides: the smallest size over every device turned emulation on for an RX 6750 XT
+    # once lavapipe was installed (llvmpipe's 8), and emulated BVH builds hung the GPU (sp345-sp350)
+    size = gpu.get("max_subgroup_size")
+    if size is not None:
+        on = size < 64 or native64 is False
+        log(f"shaders: the runtime's GPU ({gpu.get('device', '?')}) has maximum subgroup size {size}"
+            f"{'' if native64 is not False else ' but no 64-wide path'}: wave64 emulation {'on' if on else 'off'}")
+        return on, True
     exe = shutil.which("vulkaninfo")
     size = None
     if exe:
