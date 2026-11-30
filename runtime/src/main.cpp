@@ -490,6 +490,7 @@ void install(std::uint8_t* base) {
 // the address and the stack. Hunts the writer over the texture objects near 0x84139000 (crash at game+0x13360a3).
 namespace write_watch {
 std::uintptr_t g_begin = 0, g_end = 0;
+std::uintptr_t g_nan_begin = 0, g_nan_end = 0;
 constexpr std::uint64_t kPattern = 0x3f8000003f800000ull;
 struct Pending {
     std::uintptr_t page = 0, address = 0;
@@ -534,7 +535,18 @@ LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
         const std::uint64_t value = *reinterpret_cast<const std::uint64_t*>(p.address & ~std::uintptr_t(7));
         // Only a vtable pointer (into the image's read-only data, RVA 0x6000000 on) replaced by the pattern.
         const bool was_vtable = p.before >= 0x146000000ull && p.before < 0x14b06d000ull;
-        if (value == kPattern && was_vtable && g_reports.fetch_add(1) < 24) {
+        // BOOTYTRAP_WRITE_WATCH_NAN=<hex base>:<hex size>: instead, writes into that range that leave a NaN float in
+        // the 16 bytes around them (and the first 8 writes there at all, to name the writer)
+        bool nan_hit = false, nan_range = false;
+        if (g_nan_end) {
+            nan_range = p.address >= g_nan_begin && p.address < g_nan_end;
+            const auto* f = reinterpret_cast<const std::uint32_t*>(p.address & ~std::uintptr_t(15));
+            for (int k = 0; k < 4 && nan_range; ++k) nan_hit |= (f[k] & 0x7f800000u) == 0x7f800000u && (f[k] & 0x7fffffu);
+        }
+        static std::atomic<int> plain{0};
+        const bool report = g_nan_end ? nan_range && (nan_hit || plain.fetch_add(1) < 8)
+                                      : value == kPattern && was_vtable;
+        if (report && g_reports.fetch_add(1) < 32) {
             std::uint64_t frames[24];
             CONTEXT copy = *c;
             int depth = 0;
@@ -552,9 +564,16 @@ LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
                 }
                 if (f > 1 || copy.Rip != p.rip) frames[depth++] = copy.Rip;
             }
-            BT_INFO("write watch", "vtable 0x%llx overwritten with 0x%llx at %p by thread %lu:%s",
-                    (unsigned long long)p.before, (unsigned long long)value, reinterpret_cast<void*>(p.address),
-                    GetCurrentThreadId(), frame_list(frames, depth).c_str());
+            if (g_nan_end) {
+                const auto* f = reinterpret_cast<const std::uint32_t*>(p.address & ~std::uintptr_t(15));
+                BT_INFO("write watch", "%s write at %p (16 bytes now %08x %08x %08x %08x) by thread %lu:%s",
+                        nan_hit ? "NaN" : "a", reinterpret_cast<void*>(p.address), f[0], f[1], f[2], f[3],
+                        GetCurrentThreadId(), frame_list(frames, depth).c_str());
+            } else {
+                BT_INFO("write watch", "vtable 0x%llx overwritten with 0x%llx at %p by thread %lu:%s",
+                        (unsigned long long)p.before, (unsigned long long)value, reinterpret_cast<void*>(p.address),
+                        GetCurrentThreadId(), frame_list(frames, depth).c_str());
+            }
         }
         DWORD old = 0;
         VirtualProtect(reinterpret_cast<void*>(p.page), 4096, PAGE_READONLY, &old);
@@ -577,6 +596,11 @@ void install() {
     char* colon = nullptr;
     g_begin = std::strtoull(spec, &colon, 16) & ~std::uintptr_t(4095);
     g_end = g_begin + ((colon && *colon == ':') ? std::strtoull(colon + 1, nullptr, 16) : 0x10000);
+    if (const char* nan = std::getenv("BOOTYTRAP_WRITE_WATCH_NAN")) {
+        char* c = nullptr;
+        g_nan_begin = std::strtoull(nan, &c, 16);
+        g_nan_end = g_nan_begin + ((c && *c == ':') ? std::strtoull(c + 1, nullptr, 16) : 0x10);
+    }
     AddVectoredExceptionHandler(1, &handler);
     CloseHandle(CreateThread(nullptr, 0, keeper, nullptr, 0, nullptr));
     BT_INFO("write watch", "%p..%p read-only, writes of 0x%llx logged\n",

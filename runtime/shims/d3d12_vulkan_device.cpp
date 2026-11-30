@@ -108,6 +108,16 @@ std::atomic<std::uint64_t> g_texture_bytes[5], g_texture_count[5];
 thread_local bool t_placed_at_title = false;
 // Set around slot 133's creation of a GPU-written texture on slab pages: its title VA (Resource::bind_shared_target)
 thread_local std::uint64_t t_shared_target_va = 0;
+// EXPERIMENT (BOOTYTRAP_SHARED_TARGET_ZERO=1): shared targets are zero-filled on first use too, as the layer's own
+// images are. Their memory is shared with other resources, so this can wipe an alias's data; it tests whether the
+// sky's NaN seed is a target's initial contents (sp314)
+bool shared_target_zero() {
+    static const bool on = [] {
+        const char* v = std::getenv("BOOTYTRAP_SHARED_TARGET_ZERO");
+        return v && *v == '1';
+    }();
+    return on;
+}
 const char* const kTextureAccounts[5] = {"slot 133 GPU-written", "slot 133 read-only", "other GPU-written",
                                          "other read-only", "slot 133 shared on slab pages"};
 void texture_accounting(std::uint64_t (&bytes)[5], std::uint64_t (&count)[5], const char* const*& names) {
@@ -3849,6 +3859,11 @@ std::vector<std::pair<TableSnapshot, std::vector<std::uint8_t>>> table_snapshots
     return out;
 }
 
+// DEBUG (BOOTYTRAP_DRAW_PROBE_DUMP): image ID (what a T# names a texture by) -> the resource, for dumping the textures
+// a probed draw samples
+std::mutex g_image_ids_mutex;
+std::unordered_map<std::uint64_t, ID3D12Resource*> g_image_ids;
+
 // DEBUG (BOOTYTRAP_DRAW_PROBE=<part of a pipeline name>[,...]): for the draws whose pipeline name contains one of the
 // parts, at most one every 2 s and 12 in all, the user SGPRs; for each that looks like a 32-bit pointer, and each pair
 // that looks like a 64-bit one, the first 256 bytes the CPU sees there and, where those start with a buffer descriptor,
@@ -3867,7 +3882,13 @@ VkDeviceMemory g_draw_probe_ring_memory = VK_NULL_HANDLE;
 const std::uint8_t* g_draw_probe_ring_mapped = nullptr;
 std::uint64_t g_draw_probe_ring_at = 0;
 constexpr std::uint64_t kDrawProbeRing = 1u << 20;
-constexpr std::uint64_t kDrawProbeBytes = 256;
+// Bytes each probed range covers; BOOTYTRAP_DRAW_PROBE_BYTES (a multiple of 16, up to 64 KiB) raises it for shaders
+// that read constants far into a buffer (the sky's, sp303: up to +0x91c)
+const std::uint64_t kDrawProbeBytes = [] {
+    const char* v = std::getenv("BOOTYTRAP_DRAW_PROBE_BYTES");
+    const std::uint64_t n = v ? std::strtoull(v, nullptr, 0) : 256;
+    return std::clamp<std::uint64_t>(n & ~std::uint64_t(15), 256, 64u << 10);
+}();
 
 const std::vector<std::string>& draw_probe_parts() {
     static const std::vector<std::string> parts = [] {
@@ -3902,6 +3923,13 @@ bool probe_cpu_read(std::uint64_t va, std::vector<std::uint8_t>& out) {
     out.assign(kDrawProbeBytes, 0);
     SIZE_T got = 0;
     if (va < 0x10000) return false;
+    // A table in a placed heap: the title's bytes, what the GPU reads where the heap is on slab pages (the arena's CPU
+    // address and the heap's shadow both miss descriptors the title copies in raw, sp303/sp313)
+    {
+        std::uint64_t heap_va = 0, heap_bytes = 0;
+        const void* title = nullptr;
+        if (diag_read_placed_title(va, out.data(), out.size(), &heap_va, &heap_bytes, &title)) return true;
+    }
     if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va), out.data(), out.size(), &got) &&
         got == out.size())
         return true;
@@ -3990,6 +4018,23 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
             return 0;
         g_draw_probe_ring_mapped = static_cast<const std::uint8_t*>(mapped);
     }
+    // BOOTYTRAP_DRAW_PROBE_DUMP=1: the first probed draw's ranges as files, and the textures its tables name (by T#)
+    // dumped 2 s later, under <capture dir>\drawprobe, for running the shader offline with its real inputs
+    static const std::string dump_dir = [] {
+        const char* on = std::getenv("BOOTYTRAP_DRAW_PROBE_DUMP");
+        const char* c = std::getenv("BOOTYTRAP_CAPTURE_DIR");
+        if (!on || *on != '1' || !c || !*c) return std::string();
+        const std::string d = std::string(c) + "\\drawprobe";
+        CreateDirectoryA(c, nullptr);
+        CreateDirectoryA(d.c_str(), nullptr);
+        return d;
+    }();
+    const bool dumping = new_draw && probes == 1 && !dump_dir.empty();
+    const auto file_name = [](std::string label) {
+        for (char& ch : label)
+            if (!std::isalnum(static_cast<unsigned char>(ch))) ch = '_';
+        return label;
+    };
     std::vector<std::pair<std::string, std::uint64_t>> targets;
     if (new_draw)
         BT_INFO("draw probe", "draw %d of %s: sgprs %s\n", probes, name.substr(0, 120).c_str(),
@@ -4009,6 +4054,14 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
         r.when = now;
         // Memory the CPU cannot read is still compared: the GPU side then shows what the shader gets there
         const bool cpu_ok = probe_cpu_read(va, r.cpu);
+        if (dumping && cpu_ok) {
+            char nm[64];
+            std::snprintf(nm, sizeof nm, "_%llx.bin", (unsigned long long)va);
+            if (std::FILE* f = std::fopen((dump_dir + "\\" + file_name(label) + nm).c_str(), "wb")) {
+                std::fwrite(r.cpu.data(), 1, r.cpu.size(), f);
+                std::fclose(f);
+            }
+        }
         if (cpu_ok)
             BT_INFO("draw probe", "  %s 0x%llx: CPU %s\n", label.c_str(), (unsigned long long)va,
                     probe_words(r.cpu.data(), r.cpu.size()).c_str());
@@ -4034,6 +4087,35 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
     for (const auto& [label, va] : follow) probe(label, va);
     for (const auto& [label, va] : targets) {
         const std::vector<std::uint8_t> cpu = probe(label, va);
+        // The textures this table names, read back on a worker after 2 s (a readback here would wait on the queue the
+        // replay is filling)
+        for (std::size_t at = 0; dumping && at + 32 <= cpu.size(); at += 32) {
+            bootytrap::gfx10::ImageWords t{};
+            std::memcpy(t.data(), cpu.data() + at, 32);
+            bootytrap::gfx10::Image image{};
+            if (!bootytrap::gfx10::decode(t, image)) continue;
+            ID3D12Resource* res = nullptr;
+            {
+                std::lock_guard ids(g_image_ids_mutex);
+                if (auto it = g_image_ids.find(image.address); it != g_image_ids.end()) res = it->second;
+                if (res) res->AddRef();
+            }
+            char nm[160];
+            std::snprintf(nm, sizeof nm, "%s\\tex_%s_0x%zx_%llx_fmt%u_%ux%u.raw", dump_dir.c_str(), file_name(label).c_str(),
+                          at, (unsigned long long)image.address, image.format, image.width, image.height);
+            if (!res) {
+                BT_INFO("draw probe", "  %s +0x%zx T# image 0x%llx: no resource with that ID\n", label.c_str(), at,
+                        (unsigned long long)image.address);
+                continue;
+            }
+            std::thread([res, file = std::string(nm)] {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                std::string summary;
+                diag_dump_resource(res, file, summary);
+                BT_INFO("draw probe", "  texture dump %s: %s\n", file.c_str(), summary.c_str());
+                res->Release();
+            }).detach();
+        }
         // Every buffer descriptor (V#) in it, 16 bytes apart: base in word 0 and word 1's low 16 bits, records in
         // word 2; its first bytes, and those from 0x190 (a mesh shader's matrix at 0x1d0, sp266)
         for (std::size_t at = 0; at + 16 <= cpu.size(); at += 16) {
@@ -4781,9 +4863,33 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
         for (std::size_t q = 0; q + 3 < gpu.size(); q += 4) {
             const std::uint32_t* v = gpu.data() + q;
             const bool differs = placed && std::memcmp(v, heap.data() + q, 16) != 0;
-            if (differs)
-                BT_WARN("probe", "  +0x%zx GPU %08x %08x %08x %08x | TITLE HEAP %08x %08x %08x %08x\n", q * 4, v[0], v[1],
-                        v[2], v[3], heap[q], heap[q + 1], heap[q + 2], heap[q + 3]);
+            // Every descriptor up to the shader's reach, not only those whose copies differ (the T#s' formats, sp308)
+            BT_WARN("probe", "  +0x%zx GPU %08x %08x %08x %08x | TITLE HEAP %08x %08x %08x %08x%s\n", q * 4, v[0], v[1],
+                    v[2], v[3], heap[q], heap[q + 1], heap[q + 2], heap[q + 3], differs ? "  <- differ" : "");
+            // Decode and follow the title's words: a heap bound to its slab pages is what the GPU reads, and the
+            // arena view of it reads zeros (sp313)
+            if (placed) v = heap.data() + q;
+            // The second half of a T# (decoded at q - 4) is no descriptor of its own
+            if (q % 8 == 4 && q >= 4) {
+                bootytrap::gfx10::ImageWords prev{};
+                std::copy(v - 4, v + 4, prev.begin());
+                if (bootytrap::gfx10::is_image(prev)) continue;
+            }
+            if (q % 8 == 0 && q + 8 <= gpu.size()) {
+                bootytrap::gfx10::ImageWords words{};
+                std::copy(v, v + 8, words.begin());
+                bootytrap::gfx10::Image image{};
+                if (bootytrap::gfx10::is_image(words) && !bootytrap::gfx10::decode(words, image))
+                    continue;  // a T# whose fields don't decode: still no buffer
+                if (bootytrap::gfx10::is_image(words)) {
+                    BT_WARN("probe", "  +0x%zx T#: 0x%llx format %u (VkFormat %d) %ux%u, mips %u..%u, type %u; %s\n", q * 4,
+                            (unsigned long long)image.address, image.format,
+                            int(bootytrap::gfx10::vulkan_format(image.format)), image.width, image.height,
+                            image.first_mip, image.first_mip + image.mip_count - 1, unsigned(image.type),
+                            diag_describe_va(image.address).c_str());
+                    continue;  // an image, no buffer to follow
+                }
+            }
             const std::uint64_t base = v[0] | (std::uint64_t(v[1] & 0xffff) << 32);
             if ((v[3] & 0xfff) != 0xfac || !base || !v[2]) continue;
             const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
@@ -4795,7 +4901,9 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
                 std::snprintf(host, sizeof host, "allocation %p, region %p + 0x%llx, state 0x%lx protect 0x%lx type 0x%lx",
                               mbi.AllocationBase, mbi.BaseAddress, (unsigned long long)mbi.RegionSize, mbi.State,
                               mbi.Protect, mbi.Type);
-            const std::uint64_t span = std::min<std::uint64_t>(bytes, 4u << 20);
+            // 64 KiB at most: the compare reads window pages back through the BAR under the submit lock, and 4 MiB a
+            // dispatch froze the queues (h19, and sp315/sp316 when a T# was read as a V#)
+            const std::uint64_t span = std::min<std::uint64_t>(bytes, 64u << 10);
             std::vector<std::uint32_t> g(0x10000 / 4), c(g.size());
             std::uint64_t differ = 0, first = ~0ull;
             std::string where_all, pages;
@@ -4817,10 +4925,13 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
                 differ += page_differ;
                 at += n;
             }
-            std::uint32_t g16[16] = {}, c16[16] = {};
-            state->diag_view(base, g16, c16, sizeof g16);
+            // Up to 512 bytes of the buffer (its whole record range when smaller): constants past 64 bytes (sp308)
+            constexpr int kShown = 128;
+            const int shown = int(std::min<std::uint64_t>(kShown, std::max<std::uint64_t>(16, (span + 3) / 4)));
+            std::uint32_t g16[kShown] = {}, c16[kShown] = {};
+            state->diag_view(base, g16, c16, std::size_t(shown) * 4);
             std::string gw, cw;
-            for (int k = 0; k < 16; ++k) {
+            for (int k = 0; k < shown; ++k) {
                 char t2[12];
                 std::snprintf(t2, sizeof t2, " %08x", g16[k]);
                 gw += t2;
@@ -5482,6 +5593,10 @@ public:
         : device_(device), desc_(desc), heap_(heap), heap_flags_(heap_flags), placed_(true), va_(placed_va) {}
 
     ~Resource() override {
+        if (image_address_) {
+            std::lock_guard ids(g_image_ids_mutex);
+            if (auto it = g_image_ids.find(image_address_); it != g_image_ids.end() && it->second == this) g_image_ids.erase(it);
+        }
         for (ID3D12Resource* twin : twins_)
             if (twin) twin->Release();
         if (texture_account_ >= 0) {
@@ -5951,6 +6066,10 @@ public:
         format_ = format.format;
         aspects_ = format.aspects;
         image_address_ = device_.next_image_address.fetch_add(256);
+        {
+            std::lock_guard ids(g_image_ids_mutex);
+            g_image_ids[image_address_] = this;
+        }
         binding_.image = image_;
         binding_.format = format_;
         binding_.aspects = aspects_;
@@ -6140,13 +6259,18 @@ public:
         binding.simultaneous_access = (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0;
         // A shared render target's first use does not zero its pages: other resources' contents live there, as on
         // the console, where a placed resource is not cleared either
-        binding.not_zeroed = (heap_flags_ & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) != 0 || shared_target_va_ != 0;
+        binding.not_zeroed = (heap_flags_ & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) != 0 ||
+                             (shared_target_va_ != 0 && !shared_target_zero());
         // With the bindless set, a view's descriptor has one layout for as long as it lives (bind_image).
         binding.sampled_in_general = device_.bindless != nullptr;
         format_ = format.format;
         r9g9b9e5_as_r32_uint_ = format.r9g9b9e5_as_r32_uint;
         aspects_ = format.aspects;
         image_address_ = device_.next_image_address.fetch_add(256);
+        {
+            std::lock_guard ids(g_image_ids_mutex);
+            g_image_ids[image_address_] = this;
+        }
         binding_ = binding;
         if (backing_trace) {
             const auto type = pooled_.block ? pooled_.block->type : dedicated_type;
@@ -7702,12 +7826,13 @@ void warm_fspx_pipelines(DeviceState& device) {
     }
 }
 
-// DEBUG (BOOTYTRAP_PROBE_DISPATCH=<fspx name prefix>[@x,y,z], default 79,1,1): after the warm-up, one FSPX compute
+// DEBUG (BOOTYTRAP_PROBE_FSPX_ALONE=<fspx name prefix>[@x,y,z], default 79,1,1; was BOOTYTRAP_PROBE_DISPATCH, which
+// the in-game probe also reads, sp311): after the warm-up, one FSPX compute
 // pipeline is created as create_compute makes it and dispatched once on the device's queue, its tables (user SGPRs
 // s4, s5) and heap all in one zeroed buffer, then the process ends. Whether the waves of a pipeline launch at all,
 // without the game (sp207-sp211: fspx/2ef0991b's ExecuteIndirect never drained, SPI busy, no wave active)
 void probe_fspx_dispatch(DeviceState& device) {
-    const char* spec = std::getenv("BOOTYTRAP_PROBE_DISPATCH");
+    const char* spec = std::getenv("BOOTYTRAP_PROBE_FSPX_ALONE");
     if (!spec || !*spec) return;
     std::string prefix = spec;
     std::uint32_t groups[3] = {79, 1, 1};
@@ -12773,6 +12898,24 @@ public:
             const HRESULT made = create_committed(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, 0,
                                                   nullptr, riid, out);
             t_placed_at_title = false;
+            // DEBUG (BOOTYTRAP_LOG_TITLE_TARGETS=1): each GPU-written texture placed at title memory, and whether it is
+            // a shared target (on slab pages, no first-use zero fill), to tie a probe's T# address to its creation
+            static const bool log_targets = [] {
+                const char* v = std::getenv("BOOTYTRAP_LOG_TITLE_TARGETS");
+                return v && *v == '1';
+            }();
+            if (log_targets && (desc.Flags & gpu_written)) {
+                const Resource* made_r =
+                    SUCCEEDED(made) && out && *out ? Resource::from<Resource>(static_cast<ID3D12Resource*>(*out)) : nullptr;
+                BT_INFO("title targets", "0x%llx %llux%u x%u mips %u format %d flags 0x%x, image 0x%llx: %s%s\n",
+                        (unsigned long long)va, (unsigned long long)desc.Width, desc.Height, desc.DepthOrArraySize,
+                        desc.MipLevels, int(desc.Format), unsigned(desc.Flags),
+                        (unsigned long long)(made_r ? made_r->image_address() : 0),
+                        t_shared_target_va ? (shared_target_zero() ? "shared target (zeroed on first use: experiment)"
+                                                                    : "shared target (no zero fill)")
+                                           : "own memory (zeroed on first use)",
+                        SUCCEEDED(made) ? "" : ", creation failed");
+            }
             t_shared_target_va = 0;
             if (SUCCEEDED(made) && out && *out)
                 if (auto* r = Resource::from<Resource>(static_cast<ID3D12Resource*>(*out)))

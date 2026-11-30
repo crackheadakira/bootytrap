@@ -38,6 +38,7 @@
 #include <dxgi1_4.h>
 
 #include "../src/frame_pacer.h"
+#include "../src/gfx10_descriptors.h"
 #include "../src/diag_log.h"
 #include "../src/write_tracker.h"
 #include "d3d12_xs_alloc_size.h"
@@ -1258,6 +1259,7 @@ struct Probe {
     unsigned diag_draws = 0;             // draws this diag list recorded
     bool diag_steps = false;             // BOOTYTRAP_CAPTURE_STEPS matched a pipeline in this list
     unsigned diag_step_snaps = 0;
+    bool snap_forced = false;            // BOOTYTRAP_SNAPSHOT_FIRST picked this list (snapshot_first)
 };
 
 // The descriptors copied for a table `parameter` of `root` binds: what its ranges reach, and at least
@@ -1269,11 +1271,129 @@ std::uint32_t table_count(ID3D12RootSignature* root, UINT parameter) {
     return std::max(d3d12::root_table_descriptors(root, parameter), kMinTableDescriptors);
 }
 
+// DEBUG (BOOTYTRAP_FIND_VA=<hex>): draws and dispatches whose bound tables hold a buffer descriptor covering that
+// address, or whose root views start at most 64 KiB below it: the pipeline, list, table and slot, the first 64
+// different (pipeline, place) pairs. Hunts the GPU writer of the sky constants' NaNs (sp304: no CPU write).
+std::uint64_t find_va_target() {
+    static const std::uint64_t va = [] {
+        const char* v = std::getenv("BOOTYTRAP_FIND_VA");
+        return v ? std::strtoull(v, nullptr, 16) : 0ull;
+    }();
+    return va;
+}
+
+void find_va_report(Probe* self, const std::string& where) {
+    static std::mutex mutex;
+    static std::unordered_set<std::string> told;
+    const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
+    {
+        std::lock_guard lock(mutex);
+        const std::string key = name + where.substr(0, where.find(" 0x"));
+        if (told.size() >= 256 || !told.insert(key).second) return;
+    }
+    BT_INFO("find va", "L%u %s: %s\n", self->id, where.c_str(), name.substr(0, 160).c_str());
+}
+
+void find_va_root_view(Probe* self, const char* kind, std::uint64_t param, std::uint64_t view) {
+    const std::uint64_t target = find_va_target();
+    if (!target || view > target || target - view >= 0x10000) return;
+    char where[96];
+    std::snprintf(where, sizeof(where), "root %s [%llu] = 0x%llx (+0x%llx)", kind, (unsigned long long)param,
+                  (unsigned long long)view, (unsigned long long)(target - view));
+    find_va_report(self, where);
+}
+
+void find_va_tables(Probe* self, const Probe::Bound& bound) {
+    const std::uint64_t target = find_va_target();
+    if (!target || !self->pipeline) return;
+    std::vector<std::uint32_t> words;
+    for (std::uint64_t m = bound.params; m; m &= m - 1) {
+        const unsigned p = unsigned(std::countr_zero(m));
+        const auto& t = self->tables[bound.table[p]];
+        // Both views: the placed heap's title memory (what the GPU reads where the heap is bound to its slab pages)
+        // and the arena copy (a heap not on a slab, copied per submit)
+        const std::size_t n = std::size_t(t.count) * d3d12::descriptor_size / 4;
+        words.assign(2 * n, 0);
+        std::uint64_t heap_va = 0, heap_bytes = 0;
+        const void* title = nullptr;
+        if (!d3d12::diag_read_placed_title(t.va, words.data(), n * 4, &heap_va, &heap_bytes, &title)) {
+            // Not in a placed heap: the title's memory at the table's VA, a descriptor at a time (a 2 KiB read that
+            // runs into an unreadable page fails whole)
+            for (std::size_t d = 0; d < n; d += d3d12::descriptor_size / 4) {
+                SIZE_T got = 0;
+                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(std::uintptr_t(t.va) + d * 4),
+                                       words.data() + d, d3d12::descriptor_size, &got))
+                    break;
+            }
+        }
+        const bool arena = d3d12::diag_read_arena(t.va, words.data() + n, n * 4);
+        static std::atomic<int> checked{0};
+        if (checked.fetch_add(1) < 6) {
+            const auto title_words = std::count_if(words.begin(), words.begin() + n, [](std::uint32_t w) { return w; });
+            const auto arena_words = std::count_if(words.begin() + n, words.end(), [](std::uint32_t w) { return w; });
+            BT_INFO("find va", "self-check: L%u table [%u] 0x%x x%u: placed heap %s (heap 0x%llx), %lld nonzero title "
+                    "words, arena %s with %lld\n", self->id, p, t.va, t.count, title ? "yes" : "no",
+                    (unsigned long long)heap_va, (long long)title_words, arena ? "read" : "not readable",
+                    (long long)arena_words);
+        }
+        for (std::size_t at = 0; at + 4 <= words.size(); at += 4) {
+            const std::uint64_t base = words[at] | (std::uint64_t(words[at + 1] & 0xffff) << 32);
+            const std::uint32_t stride = (words[at + 1] >> 16) & 0x3fff, records = words[at + 2];
+            const std::uint64_t size = stride ? std::uint64_t(records) * stride : records;
+            // A real V#: a range under 256 MiB, and DST_SEL/format bits that are not a float (UI constants of 1.0f
+            // read as V#s with gigantic ranges, sp307)
+            if (!base || !words[at + 3] || size > (256u << 20) || (words[at + 3] & 0xff800000u) == 0x3f800000u ||
+                target < base || target - base >= size)
+                continue;
+            char where[128];
+            std::snprintf(where, sizeof(where), "table [%u] (s%u) 0x%x +0x%zx%s: V# 0x%llx stride %u records %u dst_sel %08x",
+                          p, bound.sgpr[p], t.va, (at % n) * 4, at >= n ? " (arena)" : " (title)", (unsigned long long)base, stride, records, words[at + 3]);
+            find_va_report(self, where);
+        }
+        // T#s (sampled or storage images) whose memory holds the address: an image's first 64 MiB from its base
+        for (std::size_t at = 0; at + 8 <= words.size(); at += 8) {
+            bootytrap::gfx10::ImageWords tsharp{};
+            std::copy(words.begin() + std::ptrdiff_t(at), words.begin() + std::ptrdiff_t(at) + 8, tsharp.begin());
+            bootytrap::gfx10::Image image{};
+            if (!bootytrap::gfx10::decode(tsharp, image) || !image.address || target < image.address ||
+                target - image.address >= (64u << 20))
+                continue;
+            char where[160];
+            std::snprintf(where, sizeof(where), "table [%u] (s%u) 0x%x +0x%zx%s: T# 0x%llx format %u %ux%u type %u",
+                          p, bound.sgpr[p], t.va, (at % n) * 4, at >= n ? " (arena)" : " (title)",
+                          (unsigned long long)image.address, image.format, image.width, image.height,
+                          unsigned(image.type));
+            find_va_report(self, where);
+        }
+    }
+}
+
+ID3D12Resource* diag_target(std::uint64_t handle);
+
+// BOOTYTRAP_FIND_VA: a render target bound by OMSetRenderTargets whose memory (its title VA) holds the address
+void find_va_targets(Probe* self, UINT count, const std::uint64_t* handles, BOOL single) {
+    const std::uint64_t target = find_va_target();
+    if (!target || !handles) return;
+    for (UINT i = 0; i < count; ++i) {
+        const std::uint64_t h = single ? handles[0] + i * d3d12::descriptor_size : handles[i];
+        ID3D12Resource* r = diag_target(h);
+        if (!r) continue;
+        const std::uint64_t va = r->GetGPUVirtualAddress();
+        if (!va || target < va || target - va >= (64u << 20)) continue;
+        const D3D12_RESOURCE_DESC d = r->GetDesc();
+        char where[160];
+        std::snprintf(where, sizeof(where), "RENDER TARGET %u = 0x%llx %llux%u format %d", i, (unsigned long long)va,
+                      (unsigned long long)d.Width, d.Height, int(d.Format));
+        find_va_report(self, where);
+    }
+}
+
 // At a draw or dispatch: each bound table is copied at least as far as the bound pipeline's shaders read it at fixed
 // offsets (the index's table_extents), for a shader reading past kMinTableDescriptors. Raised only: draws this list
 // does not see (forwarded slots) may read the same table, so the fallback stays the floor.
 void table_reach(Probe* self, const Probe::Bound& bound) {
     if (!self->pipeline) return;
+    find_va_tables(self, bound);
     std::array<std::int32_t, 32> extents{};
     if (!d3d12::pipeline_table_extents(self->pipeline, extents)) return;
     {   // DEBUG: a table the pipeline reads through a user SGPR no bound table fills (sp72: s6 never written, the
@@ -2319,10 +2439,12 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l, const char* s
         const char* v = std::getenv("BOOTYTRAP_CAPTURE_STEPS_PER_LIST");
         return v ? unsigned(std::strtoul(v, nullptr, 10)) : 24u;
     }();
-    if (step && steps.empty()) return;
+    if (step && steps.empty() && !self->snap_forced) return;
     const char* kind = step ? step : "draw";
     const unsigned draw = self->diag_draws++;
-    if (!steps.empty()) {
+    if (self->snap_forced) {
+        if (self->diag_step_snaps++ >= per_list) return;
+    } else if (!steps.empty()) {
         if (!self->diag_steps) {
             const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
             if (std::none_of(steps.begin(), steps.end(), [&](const std::string& p) { return name.find(p) != std::string::npos; }))
@@ -2402,6 +2524,47 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l, const char* s
     dg::log("L%u   -> %s %u snapshot %s", self->id, kind, draw, name);
     std::lock_guard lock(g_diag_mutex);
     g_diag_dumps.push_back(std::move(d));
+}
+
+// DEBUG (BOOTYTRAP_SNAPSHOT_FIRST=<part of a pipeline name>[,...], BOOTYTRAP_SNAPSHOT_LISTS=N, default 3): the first N
+// lists where such a pipeline draws or dispatches get render-target snapshots after it and every later draw and
+// dispatch, without a capture: the first frames of a pass (the sky's first paraboloid map, before the ambient loop is
+// poisoned, sp314), which F11 cannot reach. Needs the diag log on (BOOTYTRAP_DIAG_DIR, with BOOTYTRAP_DIAG_FRAMES
+// set past the run so no frame is captured) for the dump writer.
+const std::vector<std::string>& snapshot_first_parts() {
+    static const std::vector<std::string> parts = [] {
+        std::vector<std::string> out;
+        const char* v = std::getenv("BOOTYTRAP_SNAPSHOT_FIRST");
+        for (std::string rest = v ? v : ""; !rest.empty();) {
+            const std::size_t comma = rest.find(',');
+            if (comma) out.push_back(rest.substr(0, comma));
+            rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+        }
+        return out;
+    }();
+    return parts;
+}
+
+void snapshot_first(Probe* self, ID3D12GraphicsCommandList* l, const char* step) {
+    if (self->diag || snapshot_first_parts().empty() || !bootytrap::diag::on()) return;
+    if (!self->snap_forced) {
+        static const unsigned lists = [] {
+            const char* v = std::getenv("BOOTYTRAP_SNAPSHOT_LISTS");
+            return v ? unsigned(std::strtoul(v, nullptr, 10)) : 3u;
+        }();
+        static std::atomic<unsigned> taken{0};
+        const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
+        const auto& parts = snapshot_first_parts();
+        if (std::none_of(parts.begin(), parts.end(), [&](const std::string& p) { return name.find(p) != std::string::npos; }))
+            return;
+        if (taken.fetch_add(1) >= lists) return;
+        self->snap_forced = true;
+        self->diag_draws = 0;
+        self->diag_step_snaps = 0;
+        bootytrap::diag::log("L%u forced snapshots from %s (%s), frame %llu", self->id, step ? step : "draw",
+                             name.substr(0, 120).c_str(), (unsigned long long)bootytrap::diag::frame());
+    }
+    diag_snapshot_draw(self, l, step);
 }
 
 ID3D12Resource* resource(std::uint64_t object) { return reinterpret_cast<ID3D12Resource*>(unwrap_object(object)); }
@@ -2683,6 +2846,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->diag_draws = 0;
         self->diag_steps = false;
         self->diag_step_snaps = 0;
+        self->snap_forced = false;
         if (self->open) l->Close();
         auto* allocator = allocator_proxy_real_allocator(reinterpret_cast<void*>(a1));
         if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(a1);
@@ -2755,11 +2919,13 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         table_reach(self, self->graphics_bound);
         l->DrawInstanced(UINT(a1), UINT(a2), UINT(a3), UINT(a4));
         if (self->diag) diag_snapshot_draw(self, l);
+        else snapshot_first(self, l, nullptr);
         break;
     case 13:
         table_reach(self, self->graphics_bound);
         l->DrawIndexedInstanced(UINT(a1), UINT(a2), UINT(a3), INT(a4), UINT(a5));
         if (self->diag) diag_snapshot_draw(self, l);
+        else snapshot_first(self, l, nullptr);
         break;
     // The compute group (docs/d3d12_command_objects.md, "the compute root-binding group keeps its PC order four slots
     // later"): console 33/35/37/39/41/43/45 are PC 29/31/33/35/37/39/41. Console 80 is a Dispatch with one more word.
@@ -2769,6 +2935,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         bvh_watch_dispatch(self->id, self->pipeline);
         l->Dispatch(UINT(a1), UINT(a2), UINT(a3));
         if (self->diag) diag_snapshot_draw(self, l, "dispatch");
+        else snapshot_first(self, l, "dispatch");
         break;
     case 80: {
         // DispatchX(x, y, z, initiator): the last word holds COMPUTE_DISPATCH_INITIATOR bits. USE_THREAD_DIMENSIONS
@@ -2812,6 +2979,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         }
         l->Dispatch(x, y, z);
         if (self->diag) diag_snapshot_draw(self, l, "dispatch");
+        else snapshot_first(self, l, "dispatch");
         break;
     }
     case 33:
@@ -2835,6 +3003,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 41:
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
         d3d12::sync_title_mirror(a2, 64 * 1024);
+        find_va_root_view(self, "CBV", a1, a2);
         l->SetComputeRootConstantBufferView(UINT(a1), a2);
         break;
     case 43:
@@ -2854,6 +3023,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
                 if (r[4] && vertex_count) d3d12::sync_title_mirror(r[4], vertex_count * std::max<std::uint64_t>(r[5], 12));
             }
         }
+        find_va_root_view(self, "SRV", a1, a2);
         l->SetComputeRootShaderResourceView(UINT(a1), a2);
         break;
     case 45:  // referenced like the root CBV and SRV: the window binds title pages on reference (sp102: the BVH
@@ -2868,6 +3038,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
                 bootytrap::bvh_probe::note(a2, 4u << 20, (name + " [" + describe_bvh_page(a2) + "]").c_str(), self->id,
                                            UINT(a1));
         }
+        find_va_root_view(self, "UAV", a1, a2);
         l->SetComputeRootUnorderedAccessView(UINT(a1), a2);
         break;
     case 20: {
@@ -2928,14 +3099,17 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 38: l->SetGraphicsRoot32BitConstant(UINT(a1), UINT(a2), UINT(a3)); break;
     case 42:
         d3d12::sync_title_mirror(a2, 64 * 1024);
+        find_va_root_view(self, "gfx CBV", a1, a2);
         l->SetGraphicsRootConstantBufferView(UINT(a1), a2);
         break;
     case 44:
         d3d12::sync_title_mirror(a2, 4u << 20);
+        find_va_root_view(self, "gfx SRV", a1, a2);
         l->SetGraphicsRootShaderResourceView(UINT(a1), a2);
         break;
     case 46:
         d3d12::sync_title_mirror(a2, 4u << 20);
+        find_va_root_view(self, "gfx UAV", a1, a2);
         l->SetGraphicsRootUnorderedAccessView(UINT(a1), a2);
         break;
     case 11: l->ClearState(reinterpret_cast<ID3D12PipelineState*>(a1)); break;
@@ -3018,6 +3192,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->ExecuteIndirect(reinterpret_cast<ID3D12CommandSignature*>(unwrap_object(a1)), UINT(a2), arguments, a4,
                            count, a6);
         if (self->diag) diag_snapshot_draw(self, l, "indirect");
+        else snapshot_first(self, l, "indirect");
         break;
     }
     case 62:  // CopyMemoryX(dst VA, src VA, bytes, flags). sp112: a CPU copy faulted, its source being DirectStorage
@@ -3160,6 +3335,9 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 73: d3d12::label_wait(l, {a1, std::uint32_t(a3), a4 & 0xffffffffull, std::uint32_t(a2), 4}); break;
     case 74: d3d12::label_wait(l, {a1, a3, ~std::uint64_t(0), std::uint32_t(a2), 8}); break;
     case 50:
+        find_va_targets(self, UINT(a1), reinterpret_cast<const std::uint64_t*>(a2), BOOL(a3));
+        if (!self->diag && !snapshot_first_parts().empty())
+            self->diag_rt0 = a1 && a2 ? diag_target(reinterpret_cast<const std::uint64_t*>(a2)[0]) : nullptr;
         l->OMSetRenderTargets(UINT(a1), reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a2), BOOL(a3),
                               reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(a4));
         break;
