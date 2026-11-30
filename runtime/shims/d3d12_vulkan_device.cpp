@@ -12391,8 +12391,10 @@ public:
             twin = r.twin(plane);
             if (!twin) {
                 D3D12_RESOURCE_DESC t = rd;
-                t.Format = plane ? DXGI_FORMAT_R8_UINT
-                                 : r.format() == VK_FORMAT_D16_UNORM ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R32_FLOAT;
+                // The twin has the plane's own bits: a 32-bit twin of the console's D16S8 (stored D16_UNORM_S8_UINT)
+                // put float bits into 16-bit depth, and the tiled lighting's EQUAL test missed whole tiles (sp354)
+                const bool d16 = r.format() == VK_FORMAT_D16_UNORM || r.format() == VK_FORMAT_D16_UNORM_S8_UINT;
+                t.Format = plane ? DXGI_FORMAT_R8_UINT : d16 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R32_FLOAT;
                 t.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
                 t.Alignment = 0;
                 t.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
