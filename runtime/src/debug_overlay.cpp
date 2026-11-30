@@ -50,6 +50,7 @@ double ms(std::int64_t ns) { return static_cast<double>(ns) / 1e6; }
 // JetBrains Mono Regular, embedded by CMakeLists.txt (generated/overlay_font.cpp)
 extern const unsigned char kOverlayFont[];
 extern const unsigned int kOverlayFontSize;
+constexpr float kOverlayFontPx = 22.0f;  // the overlay font's size at 1440p
 
 namespace bootytrap {
 namespace {
@@ -134,15 +135,13 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         io.LogFilename = nullptr;
         ImGui::StyleColorsDark();
         {
-            // Loaded at the size it is drawn at (crisper than scaling): 22 px from 1440p up, 15 px below
+            // Loaded at its 1440p size; each frame scales it to the window's height (FontGlobalScale)
             ImFontConfig config;
             config.FontDataOwnedByAtlas = false;  // static data
-            const float size = frame.extent.height >= 1440 ? 22.0f : 15.0f;
-            if (!io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kOverlayFont), int(kOverlayFontSize), size,
-                                                &config)) {
+            config.OversampleH = config.OversampleV = 2;  // stays crisp scaled down
+            if (!io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kOverlayFont), int(kOverlayFontSize),
+                                                kOverlayFontPx, &config))
                 io.Fonts->AddFontDefault();
-                if (frame.extent.height >= 1440) io.FontGlobalScale = 1.5f;
-            }
         }
         if (!ImGui_ImplVulkan_LoadFunctions(load, const_cast<OverlayDevice*>(&device))) {
             BT_WARN("overlay", "ImGui could not load its Vulkan functions, overlay off\n");
@@ -267,6 +266,8 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     // ---- Window ------------------------------------------------------------------------------------------------
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(float(frame.extent.width), float(frame.extent.height));
+    // Text at a size proportional to the window: the 1440p size there, half of it at 720p
+    io.FontGlobalScale = std::clamp(float(frame.extent.height) / 1440.0f, 0.45f, 2.0f);
     io.DeltaTime = std::max(frame_time / 1000.0f, 1e-4f);
     {  // The mouse, while the title's window (this process's foreground window) has focus. The OS cursor is shown
        // over the window (gameinput's show_cursor_over), so ImGui draws none of its own.
@@ -290,9 +291,12 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     ImGui::NewFrame();
     ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.78f);
+    // At most 45% of the window's width and its height less the margins: wider content scrolls
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(io.DisplaySize.x * 0.45f, io.DisplaySize.y - 24.0f));
     ImGui::Begin("Bootytrap", nullptr,
                  ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_HorizontalScrollbar);
 
     const auto since = [&](const stats::Counter& counter) {
         const std::int64_t last = counter.last_ns.load();
@@ -590,14 +594,21 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     if (const std::vector<errors::Kind> kinds = errors::snapshot();
         ImGui::CollapsingHeader(("Errors: " + std::to_string(kinds.size()) + " kinds###errors").c_str(),
                                 ImGuiTreeNodeFlags_DefaultOpen)) {
-        // What errors.log holds: every kind of warning, refusal and unforwarded call, the newest kind first
+        // What errors.log holds: every kind of warning, refusal and unforwarded call, the newest kind first. Whole
+        // lines in a region of the window's width that scrolls sideways, so a long one does not widen the window.
         if (kinds.empty()) ImGui::TextUnformatted("none");
-        for (std::size_t i = kinds.size(); i-- > 0 && kinds.size() - i <= 20;) {
-            std::string text = kinds[i].first;
-            if (text.rfind("[rt] ", 0) == 0) text.erase(0, 5);
-            if (text.size() > 110) text = text.substr(0, 107) + "...";
-            ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%7llu  %6.1fs  %s",
-                               static_cast<unsigned long long>(kinds[i].count), kinds[i].first_s, text.c_str());
+        const std::size_t shown = std::min<std::size_t>(kinds.size(), 20);
+        if (shown) {
+            const float height = ImGui::GetTextLineHeightWithSpacing() * float(shown) + ImGui::GetStyle().ScrollbarSize +
+                                 ImGui::GetStyle().WindowPadding.y;
+            ImGui::BeginChild("errors", ImVec2(0, height), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
+            for (std::size_t i = kinds.size(); i-- > 0 && kinds.size() - i <= 20;) {
+                std::string text = kinds[i].first;
+                if (text.rfind("[rt] ", 0) == 0) text.erase(0, 5);
+                ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%7llu  %6.1fs  %s",
+                                   static_cast<unsigned long long>(kinds[i].count), kinds[i].first_s, text.c_str());
+            }
+            ImGui::EndChild();
         }
         if (kinds.size() > 20) ImGui::TextDisabled("%zu older kinds in errors.log", kinds.size() - 20);
     }
