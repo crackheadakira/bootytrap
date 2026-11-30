@@ -1256,6 +1256,8 @@ struct Probe {
     D3D12_INDEX_BUFFER_VIEW diag_ib{};   // the views small indexed draws print their vertices from
     D3D12_VERTEX_BUFFER_VIEW diag_vb0{};
     unsigned diag_draws = 0;             // draws this diag list recorded
+    bool diag_steps = false;             // BOOTYTRAP_CAPTURE_STEPS matched a pipeline in this list
+    unsigned diag_step_snaps = 0;
 };
 
 // The descriptors copied for a table `parameter` of `root` binds: what its ranges reach, and at least
@@ -2298,9 +2300,39 @@ void diag_snapshot_targets(Probe* self, ID3D12GraphicsCommandList* l) {
 // DEBUG: a captured list's render target 0 after each of its draws, copied by the list itself like
 // diag_snapshot_targets. BOOTYTRAP_CAPTURE_RECT=x,y,w,h crops it (default the whole target) and BOOTYTRAP_CAPTURE_DRAW_MB
 // (default 768, 0 off) caps the readback memory one capture's draw snapshots take.
-void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l) {
+// BOOTYTRAP_CAPTURE_STEPS=<part of a pipeline name>[,...]: only lists where such a pipeline runs, from its first draw or
+// dispatch on, every draw and dispatch after it, at most BOOTYTRAP_CAPTURE_STEPS_PER_LIST (default 24) per list.
+// `step` names a dispatch or an indirect command, snapshot only with BOOTYTRAP_CAPTURE_STEPS
+void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l, const char* step = nullptr) {
     namespace dg = bootytrap::diag;
+    static const std::vector<std::string> steps = [] {
+        std::vector<std::string> out;
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_STEPS");
+        for (std::string rest = v ? v : ""; !rest.empty();) {
+            const std::size_t comma = rest.find(',');
+            if (comma) out.push_back(rest.substr(0, comma));
+            rest = comma == std::string::npos ? "" : rest.substr(comma + 1);
+        }
+        return out;
+    }();
+    static const unsigned per_list = [] {
+        const char* v = std::getenv("BOOTYTRAP_CAPTURE_STEPS_PER_LIST");
+        return v ? unsigned(std::strtoul(v, nullptr, 10)) : 24u;
+    }();
+    if (step && steps.empty()) return;
+    const char* kind = step ? step : "draw";
     const unsigned draw = self->diag_draws++;
+    if (!steps.empty()) {
+        if (!self->diag_steps) {
+            const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
+            if (std::none_of(steps.begin(), steps.end(), [&](const std::string& p) { return name.find(p) != std::string::npos; }))
+                return;
+            self->diag_steps = true;
+            dg::log("L%u step snapshots from %s %u (%s)", self->id, kind, draw,
+                    name.substr(0, 120).c_str());
+        }
+        if (self->diag_step_snaps++ >= per_list) return;
+    }
     ID3D12Resource* target = self->diag_rt0;
     if (!target) return;
     static const std::uint64_t budget = [] {
@@ -2362,11 +2394,12 @@ void diag_snapshot_draw(Probe* self, ID3D12GraphicsCommandList* l) {
     char name[96], when[96];
     std::snprintf(name, sizeof(name), "f%llu_L%u_d%03u_rt_%p", (unsigned long long)dg::frame(), self->id, draw,
                   static_cast<void*>(target));
-    std::snprintf(when, sizeof(when), "after draw %u, rect %u,%u %ux%u", draw, box.left, box.top, d.width, d.height);
+    std::snprintf(when, sizeof(when), "after %s %u, rect %u,%u %ux%u", kind, draw, box.left,
+                  box.top, d.width, d.height);
     d.name = name;
     d.when = when;
     d.due = dg::frame() + 3;
-    dg::log("L%u   -> draw %u snapshot %s", self->id, draw, name);
+    dg::log("L%u   -> %s %u snapshot %s", self->id, kind, draw, name);
     std::lock_guard lock(g_diag_mutex);
     g_diag_dumps.push_back(std::move(d));
 }
@@ -2648,6 +2681,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->diag_targets.clear();
         self->diag_rt0 = nullptr;
         self->diag_draws = 0;
+        self->diag_steps = false;
+        self->diag_step_snaps = 0;
         if (self->open) l->Close();
         auto* allocator = allocator_proxy_real_allocator(reinterpret_cast<void*>(a1));
         if (!allocator) allocator = reinterpret_cast<ID3D12CommandAllocator*>(a1);
@@ -2733,6 +2768,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         trace_captured_dispatch(self);
         bvh_watch_dispatch(self->id, self->pipeline);
         l->Dispatch(UINT(a1), UINT(a2), UINT(a3));
+        if (self->diag) diag_snapshot_draw(self, l, "dispatch");
         break;
     case 80: {
         // DispatchX(x, y, z, initiator): the last word holds COMPUTE_DISPATCH_INITIATOR bits. USE_THREAD_DIMENSIONS
@@ -2775,6 +2811,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
                         (unsigned long long)a4);
         }
         l->Dispatch(x, y, z);
+        if (self->diag) diag_snapshot_draw(self, l, "dispatch");
         break;
     }
     case 33:
@@ -2980,6 +3017,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         }
         l->ExecuteIndirect(reinterpret_cast<ID3D12CommandSignature*>(unwrap_object(a1)), UINT(a2), arguments, a4,
                            count, a6);
+        if (self->diag) diag_snapshot_draw(self, l, "indirect");
         break;
     }
     case 62:  // CopyMemoryX(dst VA, src VA, bytes, flags). sp112: a CPU copy faulted, its source being DirectStorage
@@ -3924,6 +3962,13 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             release_retired_textures();
             const auto count = static_cast<std::uint32_t>(a1);
             const auto* lists = reinterpret_cast<void* const*>(a2);
+            if (lists && count && bootytrap::diag::on()) {
+                std::string order;
+                for (std::uint32_t i = 0; i < count; ++i)
+                    if (list_probe::is_probe(lists[i]))
+                        order += " L" + std::to_string(static_cast<const list_probe::Probe*>(lists[i])->id);
+                bootytrap::diag::log("QUEUE %p execute%s", static_cast<void*>(self), order.c_str());
+            }
             if (lists && count) {
                 std::uint32_t probes = 0, n = 0;
                 // Every table the lists bind, once: a table bound in many lists or many times is walked once

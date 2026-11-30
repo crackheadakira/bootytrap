@@ -3478,6 +3478,18 @@ std::string diag_describe_va(std::uint64_t va) {
             return text;
         }
     }
+    if (state && va / DeviceState::Window::kBuffer < state->window.buffers.size()) {
+        // Diagnostics only: the maps are read without their flush-side locks
+        const auto& w = state->window;
+        const std::uint64_t page = va & ~(DeviceState::Window::kPage - 1);
+        const char* kind = w.direct.count(page)      ? "title slab page"
+                           : w.bound.count(page)     ? "title page bound (copied slot)"
+                           : w.cpu_pages.count(page) ? "title CPU page bound"
+                           : w.mapped.count(page)    ? "title page mapped, not bound yet"
+                                                     : "nothing bound";
+        std::snprintf(text, sizeof(text), "GPU window: %s", kind);
+        return text;
+    }
     MEMORY_BASIC_INFORMATION mbi{};
     const bool title = VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT;
     return title ? "UNBACKED (title memory the GPU never sees)" : "UNBACKED (not even title memory)";
