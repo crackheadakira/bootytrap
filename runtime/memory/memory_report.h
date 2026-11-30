@@ -16,6 +16,7 @@
 #include <unordered_map>
 
 #include "core/log.h"
+#include "core/switches.h"
 
 namespace bootytrap::memory_report {
 
@@ -121,6 +122,7 @@ inline long long sysfs_mib(const char* file) {
 // each tag of the layer allocated in the same interval (sp47/sp48: GTT rose by 1.9 GiB within seconds while about
 // 2 GiB of VRAM was still free, and the guard ended the run).
 inline void start_gtt_watch() {
+    if (!sw::get(sw::REPORTS)) return;
     static std::atomic<bool> started{false};
     if (started.exchange(true)) return;
     std::thread([] {

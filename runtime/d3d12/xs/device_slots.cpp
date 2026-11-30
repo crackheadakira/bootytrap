@@ -765,20 +765,6 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         if (FAILED(hr)) {
             std::lock_guard lock(refused_mutex);
             refused.emplace(key, hr);
-            // DEBUG: the first refused streams' bytes (sp70: one with a topology type 19, which D3D12 does not have:
-            // a console value or a subobject the parse does not know).
-            static int dumped = 0;
-            if (a1 && dumped++ < 2) {
-                const auto* d = reinterpret_cast<const std::uint64_t*>(a1);
-                const auto* words = reinterpret_cast<const std::uint32_t*>(d[1]);
-                std::string text;
-                for (std::uint64_t i = 0; words && i < d[0] / 4; ++i) {
-                    char w[12];
-                    std::snprintf(w, sizeof(w), "%s%08x", i % 8 ? " " : "\n    ", words[i]);
-                    text += w;
-                }
-                BT_INFO("d3d12_xs", "refused pipeline stream (%llu bytes):%s\n", (unsigned long long)d[0], text.c_str());
-            }
         }
         static std::atomic<int> logged{0}, failed{0};
         if (logged.fetch_add(1, std::memory_order_relaxed) < 3 ||

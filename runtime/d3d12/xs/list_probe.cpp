@@ -1031,39 +1031,6 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->IASetVertexBuffers(UINT(a1), UINT(a2), reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3));
         break;
     case 148: {
-        // DEBUG (crash A): who asks the BVH builder to rehydrate: the call chain from here up into the game, for
-        // the first calls (the game's caller of the rehydrate interface slot is reached through a vtable)
-        static std::atomic<unsigned> traced{0};
-        void* frames[40] = {};
-        const USHORT n = traced.load(std::memory_order_relaxed) < 6 ? RtlCaptureStackBackTrace(0, 40, frames, nullptr) : 0;
-        bool rehydrate = false;  // a frame in XboxBvhBuilder::RehydrateBatched (0x180014700..0x18001548a)
-        for (USHORT f = 0; f < n; ++f) {
-            const auto a = reinterpret_cast<std::uintptr_t>(frames[f]);
-            rehydrate = rehydrate || (a >= 0x180014700 && a < 0x18001548a);
-        }
-        if (rehydrate && traced.fetch_add(1, std::memory_order_relaxed) < 6) {
-            std::string chain;
-            for (USHORT f = 0; f < n; ++f) {
-                HMODULE module = nullptr;
-                char name[MAX_PATH] = "?";
-                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                       static_cast<LPCSTR>(frames[f]), &module) && module) {
-                    GetModuleFileNameA(module, name, MAX_PATH);
-                    const char* base = std::strrchr(name, '\\');
-                    char text[160];
-                    std::snprintf(text, sizeof(text), " %s+0x%llx", base ? base + 1 : name,
-                                  (unsigned long long)(reinterpret_cast<std::uintptr_t>(frames[f]) -
-                                                       reinterpret_cast<std::uintptr_t>(module)));
-                    chain += text;
-                } else {
-                    char text[40];
-                    std::snprintf(text, sizeof(text), " %p", frames[f]);
-                    chain += text;
-                }
-            }
-            BT_WARN("bvh caller", "slot 148 from RehydrateBatched (%llu bytes) call chain:%s\n", (unsigned long long)a1, chain.c_str());
-        }
         // (bytes, alignment) -> CPU memory the GPU reads at the same address: the BVH builder's upload buffer
         // (docs/d3d12_command_objects.md 3.3a), passed on as a root SRV address (slot 43). It throws E_FAIL on null.
         const std::size_t bytes = std::size_t(a1);

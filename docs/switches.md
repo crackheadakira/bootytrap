@@ -42,7 +42,6 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_COPY_HEAPS` | flag | `0` | Sort title memory copied per submit by game heap and log totals every 5 s |
 | `BOOTYTRAP_DIAG_DIR` | str | unset | Folder for the diagnostic run's diag.log; turns the diag log and probes on |
 | `BOOTYTRAP_DIAG_FRAMES` | str | `300,600,900` | Frame numbers (comma list) logged call by call with targets dumped, under DIAG_DIR |
-| `BOOTYTRAP_DIAG_IMAGES` | flag | `0` | Debug builds: log the image store every 15 s |
 | `BOOTYTRAP_FILE_DUMP` | str | unset | Path substring: write every file the game opens whose path contains it |
 | `BOOTYTRAP_FILE_DUMP_DIR` | str | unset | Folder for FILE_DUMP output (default the working directory) |
 | `BOOTYTRAP_FILE_WATCH` | str | unset | Path substring: log every RPF9 path lookup containing it, with archive and offset |
@@ -58,6 +57,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_LOG` | str | `debug` | Runtime log floor: error, warn, info or debug |
 | `BOOTYTRAP_LOG_TITLE_TARGETS` | flag | `0` | Log each GPU-written texture placed at title memory and whether it is shared |
 | `BOOTYTRAP_PE_SAMPLE_HZ` | u64 | `0` | PE stack sampler rate in samples per second (0 off) |
+| `BOOTYTRAP_REPORTS` | flag | `0` | Periodic diagnostic reports: boot timeline, memory/VRAM sampler, texture and window breakdowns, compile waits |
 | `BOOTYTRAP_RESIDENCY_REPORT` | flag | `0` | Log the layer's residency report every 10 s |
 | `BOOTYTRAP_SKIP_INT3` | flag | `0` | With --trace: log each guest int3 once per address and step over it |
 | `BOOTYTRAP_STACKS` | str | unset | Seconds after launch (comma list) to print every thread's unwound stack |

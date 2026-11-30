@@ -1143,6 +1143,7 @@ struct MapTimer {
     ULONGLONG start = GetTickCount64();
     std::uint64_t views_before = t_views_made;
     ~MapTimer() {
+        if (!bootytrap::sw::get(bootytrap::sw::REPORTS)) return;
         const ULONGLONG ms = GetTickCount64() - start;
         static std::atomic<ULONGLONG> total_ms{0}, calls{0};
         total_ms += ms;
@@ -1243,7 +1244,7 @@ bool map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
     return true;
 }
 
-// DEBUG, uncommitted: how many requested pages change anything (logged every 2 s while the title maps pages).
+// DEBUG: how many requested pages change anything (logged every 2 s while the title maps pages).
 struct MapStats {
     uint64_t calls = 0, pages = 0, unchanged = 0, ns = 0;
     ULONGLONG last_report = 0;
@@ -1472,7 +1473,8 @@ void* slab_virtual_alloc(SIZE_T size, DWORD allocation_type, DWORD protect) {
 
 // Maps (or, where pages[i] is 0, unmaps) each pages[i] at vas[i], grouping consecutive addresses into runs.
 bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t count) {
-    {
+    const bool reports = bootytrap::sw::get(bootytrap::sw::REPORTS);
+    if (reports) {
         MapStats& m = g_map_stats;
         ++m.calls;
         m.pages += count;
@@ -1492,16 +1494,18 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
         }
     }
     LARGE_INTEGER t0, t1, freq;
-    QueryPerformanceCounter(&t0);
+    if (reports) QueryPerformanceCounter(&t0);
     struct Done {
         LARGE_INTEGER& t0;
+        bool on;
         ~Done() {
+            if (!on) return;
             LARGE_INTEGER t1, f;
             QueryPerformanceCounter(&t1);
             QueryPerformanceFrequency(&f);
             g_map_stats.ns += uint64_t(double(t1.QuadPart - t0.QuadPart) * 1e9 / double(f.QuadPart));
         }
-    } done_timer{t0};
+    } done_timer{t0, reports};
     (void)t1;
     (void)freq;
     enum class Kind { unmap, section, slab };
@@ -1562,10 +1566,6 @@ PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, const ULONG_PT
     const physical::Locked lock(s);
     std::vector<uintptr_t> vas(count);
     for (ULONG_PTR i = 0; i < count; ++i) vas[i] = base + i * physical::kPage;
-    if (base >= 0x7800E0000ull && base < 0x7800E0000ull + (24ull << 30)) {  // DEBUG, uncommitted: the UI texture range
-        BT_DEBUG_FIRST(20, "xmem", "map %llu pages at 0x%llx (24 GiB range at 0x7800E0000) from %p\n",
-                       static_cast<unsigned long long>(count), static_cast<unsigned long long>(base), _ReturnAddress());
-    }
     if (!physical::map_pages(s, vas.data(), pages, count)) {
         const DWORD error = GetLastError();
         BT_DEBUG("xmem", "XMemMapPhysicalPages(0x%llx, %llu) failed (error %lu)\n",
@@ -1581,15 +1581,6 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count, const
     if (count != 0 && !addresses) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
-    }
-    for (ULONG_PTR i = 0; i < count; ++i) {  // DEBUG, uncommitted: the UI texture range
-        const auto va = reinterpret_cast<uintptr_t>(addresses[i]);
-        if (va >= 0x7800E0000ull && va < 0x7800E0000ull + (24ull << 30)) {
-            BT_DEBUG_FIRST(20, "xmem", "scatter map of %llu pages touches 0x%llx (24 GiB range) from %p\n",
-                           static_cast<unsigned long long>(count), static_cast<unsigned long long>(va),
-                           _ReturnAddress());
-            break;
-        }
     }
     physical::State& s = physical::state();
     const physical::Locked lock(s);

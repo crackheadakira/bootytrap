@@ -24,10 +24,10 @@ std::vector<rt::xmem::GpuPageEvent> g_gpu_view_events;  // slot 31's, in call or
 // What slot 31 maps now, page VA -> (section, offset), for title textures in the GPU-only view, and a count of its
 // changes so a texture over them knows to look again.
 std::unordered_map<std::uint64_t, std::pair<void*, std::uint64_t>> g_gpu_view_pages;
-bool diag_xmem_backing(std::uint64_t va, void*& section, std::uint64_t& offset) {  // DEBUG, uncommitted
+bool diag_xmem_backing(std::uint64_t va, void*& section, std::uint64_t& offset) {  // DEBUG
     return g_gpu_pages.backing && g_gpu_pages.backing(va, section, offset);
 }
-bool diag_gpu_view_backing(std::uint64_t va, void*& section, std::uint64_t& offset) {  // DEBUG, uncommitted
+bool diag_gpu_view_backing(std::uint64_t va, void*& section, std::uint64_t& offset) {  // DEBUG
     std::lock_guard lock(g_gpu_pages_mutex);
     const auto it = g_gpu_view_pages.find(va);
     if (it == g_gpu_view_pages.end()) return false;
@@ -303,7 +303,8 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
         std::uint64_t va = batches[b].va;
         for (std::uint32_t r = 0; r < batches[b].range_count; ++r) {
             const GpuPageRange range = batches[b].ranges[r];
-            if (range.kind <= 1 && range.count > 1) {  // DEBUG: how often the range type decides what is mapped
+            // DEBUG: how often the range type decides what is mapped
+            if (range.kind <= 1 && range.count > 1 && sw::get(sw::REPORTS)) {
                 static std::atomic<std::uint64_t> seen[2]{};
                 const std::uint64_t n = seen[range.kind].fetch_add(1, std::memory_order_relaxed) + 1;
                 if ((n & (n - 1)) == 0)

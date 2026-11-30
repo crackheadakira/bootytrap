@@ -213,10 +213,14 @@ std::shared_ptr<const std::vector<std::uint8_t>> shader_fssm(const ShaderInfo& i
 // DEBUG: pipeline creation cost at boot (sp70: ~70,000 PSOs before the first UI). One line every 5,000 creations.
 struct PsoTimer {
     const int kind;  // 0 graphics, 1 compute
+    const bool on = sw::get(sw::REPORTS);
     const ULONGLONG start = GetTickCount64();
     LARGE_INTEGER t0{};
-    explicit PsoTimer(int k) : kind(k) { QueryPerformanceCounter(&t0); }
+    explicit PsoTimer(int k) : kind(k) {
+        if (on) QueryPerformanceCounter(&t0);
+    }
     ~PsoTimer() {
+        if (!on) return;
         static std::atomic<std::uint64_t> count[2]{}, ns[2]{};
         LARGE_INTEGER t1{}, f{};
         QueryPerformanceCounter(&t1);

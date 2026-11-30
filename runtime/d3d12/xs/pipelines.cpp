@@ -471,7 +471,8 @@ std::string pipeline_origin(void* pipeline) {
         // here and locked g_saved_pipelines_mutex a second time, an abort under Wine (sp334)
         return "not slot 57/55: " + bootytrap::gpu_markers::pipeline_info(reinterpret_cast<std::uintptr_t>(pipeline)).shader +
                " " + d3d12::pipeline_stage_names(pipeline) + " | " + d3d12::pipeline_depth_summary(pipeline);
-    // DEBUG: the rest of the state, for the mask quad that draws a hollow frame (sp26-sp28)
+    // The console state behind the PIPELINE lines of a capture: rasterizer, depth/stencil (with masks and ops) and the
+    // input layout
     const auto& d = it->second->desc;
     const auto& r = d.RasterizerState;
     char text[400];
@@ -513,71 +514,7 @@ bool console_pipeline_layout(void* pipeline, std::vector<D3D12_INPUT_ELEMENT_DES
     return true;
 }
 
-// DEBUG, uncommitted: where slot 57's time goes. Thread-summed seconds per phase, wall time since the first call, and
-// how many calls repeat a description already seen (same root signature, state, layout and program keys).
-struct Slot57Profile {
-    std::atomic<std::uint64_t> calls{0}, repeats{0}, fssm_ns{0}, create_ns{0}, save_ns{0}, total_ns{0};
-    std::atomic<std::int64_t> first{0};
-    std::mutex mutex;
-    std::unordered_map<std::uint64_t, int> seen;
-};
-Slot57Profile g_slot57;
-
-std::int64_t qpc_ns() {
-    static const std::int64_t freq = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return f.QuadPart;
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return std::int64_t(double(c.QuadPart) * 1e9 / double(freq));
-}
-
-std::uint64_t fnv(std::uint64_t h, const void* data, std::size_t size) {
-    const auto* b = static_cast<const std::uint8_t*>(data);
-    for (std::size_t i = 0; i < size; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
-}
-
-HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const void* raw, const IID* riid, void** out);
-
 HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* raw, const IID* riid, void** out) {
-    const std::int64_t start = qpc_ns();
-    std::int64_t expected = 0;
-    g_slot57.first.compare_exchange_strong(expected, start);
-    bool repeat = false;
-    if (raw) {
-        const auto& d = *static_cast<const console_pipeline::Desc*>(raw);
-        std::uint64_t h = fnv(0xcbf29ce484222325ull, &d.root_signature, 8);
-        if (d.state && d.state_size <= 0x1000) h = fnv(h, d.state, d.state_size);
-        if (d.layout && d.layout_size <= 0x10000) h = fnv(h, d.layout, d.layout_size);
-        if (d.vs && d.vs_size >= 24) h = fnv(h, d.vs, 24);
-        if (d.ps && d.ps_size >= 24) h = fnv(h, d.ps, 24);
-        std::lock_guard lock(g_slot57.mutex);
-        repeat = g_slot57.seen[h]++ > 0;
-    }
-    const HRESULT hr = proxy_create_console_graphics_pipeline_inner(self, raw, riid, out);
-    g_slot57.total_ns += std::uint64_t(qpc_ns() - start);
-    if (repeat) ++g_slot57.repeats;
-    const std::uint64_t n = ++g_slot57.calls;
-    if (n % 1000 == 0) {
-        std::size_t distinct;
-        {
-            std::lock_guard lock(g_slot57.mutex);
-            distinct = g_slot57.seen.size();
-        }
-        BT_DEBUG("slot57 profile", "%llu calls (%llu repeats, %zu distinct) over %.1f s wall; thread-summed "
-                     "%.1f s: fssm %.1f, create %.1f, save %.1f\n",
-                     (unsigned long long)n, (unsigned long long)g_slot57.repeats.load(), distinct,
-                     double(qpc_ns() - g_slot57.first.load()) / 1e9, double(g_slot57.total_ns.load()) / 1e9,
-                     double(g_slot57.fssm_ns.load()) / 1e9, double(g_slot57.create_ns.load()) / 1e9,
-                     double(g_slot57.save_ns.load()) / 1e9);
-    }
-    return hr;
-}
-
-HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const void* raw, const IID* riid, void** out) {
     note_slot(57);
     using namespace console_pipeline;
     if (!out || !riid) return E_POINTER;
@@ -601,10 +538,8 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
     };
     if (d.state_size < 0x17c || d.state_size > 0x1000) return refuse("register state size");
     std::string vs_name, ps_name;
-    const std::int64_t t0 = qpc_ns();
     const std::vector<std::uint8_t>* vs = fssm_for(d.vs, d.vs_size, &vs_name);
     const std::vector<std::uint8_t>* ps = fssm_for(d.ps, d.ps_size, &ps_name);
-    g_slot57.fssm_ns += std::uint64_t(qpc_ns() - t0);
     if (!vs && !d.vs) {
         // About half the title's console pipelines arrive with no VS pointer (sp19: 12,032 of ~25,000). The first
         // ones are dumped whole, field by field, to find where their vertex stage is.
@@ -728,17 +663,13 @@ HRESULT proxy_create_console_graphics_pipeline_inner(DeviceProxy* self, const vo
 
     rt::d3d12::t_formats_from_targets = true;
     rt::d3d12::t_depth_bounds = depth_bounds;
-    const std::int64_t t1 = qpc_ns();
     const HRESULT hr = create_pipeline(self->real, pc, ms_code, *riid, out);
-    const std::int64_t t2 = qpc_ns();
-    g_slot57.create_ns += std::uint64_t(t2 - t1);
     rt::d3d12::t_formats_from_targets = false;
     rt::d3d12::t_depth_bounds = false;
     if (SUCCEEDED(hr) && *out)
         save_pipeline(*out, pc, elements, names,
                       (ms ? "slot57 ms=" + ms_name : "slot57 vs=" + vs_name) + " ps=" + (ps ? ps_name : std::string("-")),
                       ms_code, depth_bounds);
-    g_slot57.save_ns += std::uint64_t(qpc_ns() - t2);
     if (FAILED(hr))
         BT_WARN_FIRST(8, "d3d12_xs", "slot 57 pipeline failed with 0x%08lx\n", static_cast<unsigned long>(hr));
     return hr;

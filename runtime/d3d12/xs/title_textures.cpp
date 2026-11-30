@@ -393,7 +393,8 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr, bool asyn
     } else {
         upload_title_texture(t);
     }
-    if (t.made_ms && GetTickCount64() - t.made_ms > 1000) {  // DEBUG, uncommitted: a texture that had to wait
+    // DEBUG: a texture that had to wait
+    if (t.made_ms && GetTickCount64() - t.made_ms > 1000 && sw::get(sw::REPORTS)) {
         BT_DEBUG_FIRST(40, "d3d12_xs", "title texture ready after %.1f s: slot %u at 0x%llx %llux%u format %u mips %u",
                      double(GetTickCount64() - t.made_ms) / 1000.0, t.origin, (unsigned long long)t.va,
                      (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format), t.desc.MipLevels);
@@ -621,47 +622,53 @@ void refresh_title_textures() {
     for (const auto& e : written_events) written.insert({e.section, e.offset});
     const std::uint64_t epoch = g_gpu_view_epoch.load(std::memory_order_acquire);
     std::vector<GpuBacking> now_pages;
-    if (poll) {  // DEBUG: live title textures by origin, every 5 s
+    // DEBUG: live title textures by origin, every 5 s; the breakdown also feeds the overlay's texture lines
+    if (poll) {
         static ULONGLONG said = 0;
-        if (now - said >= 5000) {
+        const bool reports = sw::get(sw::REPORTS);
+        if ((reports || sw::get(sw::OVERLAY)) && now - said >= 5000) {
             said = now;
-            std::size_t streamed = 0, view_mip_above0 = 0;
-            std::set<std::uint64_t> view_vas;
-            std::uint64_t view_bytes = 0, view_used = 0;
-            std::uint64_t streamed_bytes = 0, streamed_in_view = 0, streamed_mapped = 0;
-            for (const TitleTexture& t : g_title_textures) {
-                if (t.origin == 133) {
-                    ++streamed;
-                    streamed_bytes += t.size;
-                    // In slot 31's view: the 64 KiB pages mapped now (the console's tiles cost only where mapped).
-                    if (!t.gpu_pages.empty()) {
-                        streamed_in_view += t.size;
-                        for (const GpuBacking& page : t.gpu_pages) streamed_mapped += page.first ? 0x10000 : 0;
+            if (reports) {
+                std::size_t streamed = 0, view_mip_above0 = 0;
+                std::set<std::uint64_t> view_vas;
+                std::uint64_t view_bytes = 0, view_used = 0;
+                std::uint64_t streamed_bytes = 0, streamed_in_view = 0, streamed_mapped = 0;
+                for (const TitleTexture& t : g_title_textures) {
+                    if (t.origin == 133) {
+                        ++streamed;
+                        streamed_bytes += t.size;
+                        // In slot 31's view: the 64 KiB pages mapped now (the console's tiles cost only where mapped).
+                        if (!t.gpu_pages.empty()) {
+                            streamed_in_view += t.size;
+                            for (const GpuBacking& page : t.gpu_pages) streamed_mapped += page.first ? 0x10000 : 0;
+                        }
+                        continue;
                     }
-                    continue;
+                    view_vas.insert(t.va);
+                    view_mip_above0 += t.view_mip > 0;
+                    // Mip chain bytes from mip 0 and from the view's first mip (BC: 4x4 blocks; close enough).
+                    std::uint64_t all = 0, used = 0;
+                    std::uint64_t w = t.desc.Width, h = t.desc.Height;
+                    for (unsigned m = 0; m < std::max<unsigned>(t.desc.MipLevels, 1); ++m) {
+                        const std::uint64_t mip =
+                            std::max<std::uint64_t>(w >> m, 1) * std::max<std::uint64_t>(h >> m, 1);
+                        all += mip;
+                        if (m >= t.view_mip) used += mip;
+                    }
+                    const std::uint64_t per = all ? t.size / all : 0;
+                    view_bytes += t.size;
+                    view_used += per * used;
                 }
-                view_vas.insert(t.va);
-                view_mip_above0 += t.view_mip > 0;
-                // Mip chain bytes from mip 0 and from the view's first mip (BC: 4x4 blocks; close enough).
-                std::uint64_t all = 0, used = 0;
-                std::uint64_t w = t.desc.Width, h = t.desc.Height;
-                for (unsigned m = 0; m < std::max<unsigned>(t.desc.MipLevels, 1); ++m) {
-                    const std::uint64_t mip = std::max<std::uint64_t>(w >> m, 1) * std::max<std::uint64_t>(h >> m, 1);
-                    all += mip;
-                    if (m >= t.view_mip) used += mip;
-                }
-                const std::uint64_t per = all ? t.size / all : 0;
-                view_bytes += t.size;
-                view_used += per * used;
+                BT_INFO("d3d12_xs", "streamed textures (slot 133): %llu MiB allocated; %llu MiB of them in slot 31's "
+                        "view, of which %llu MiB mapped now\n", (unsigned long long)(streamed_bytes >> 20),
+                        (unsigned long long)(streamed_in_view >> 20), (unsigned long long)(streamed_mapped >> 20));
+                BT_INFO("d3d12_xs", "title textures live: %zu streamed (slot 133), %zu from views (slot 70) at %zu "
+                        "addresses, %zu viewed from a mip > 0, %llu MiB of which their views use %llu MiB; %zu waiting "
+                        "to be freed\n",
+                        streamed, g_title_textures.size() - streamed, view_vas.size(), view_mip_above0,
+                        (unsigned long long)(view_bytes >> 20), (unsigned long long)(view_used >> 20),
+                        g_retired_textures.size());
             }
-            BT_INFO("d3d12_xs", "streamed textures (slot 133): %llu MiB allocated; %llu MiB of them in slot 31's view, of "
-                    "which %llu MiB mapped now\n", (unsigned long long)(streamed_bytes >> 20),
-                    (unsigned long long)(streamed_in_view >> 20), (unsigned long long)(streamed_mapped >> 20));
-            BT_INFO("d3d12_xs", "title textures live: %zu streamed (slot 133), %zu from views (slot 70) at %zu addresses, "
-                    "%zu viewed from a mip > 0, %llu MiB of which their views use %llu MiB; %zu waiting to be freed\n",
-                    streamed, g_title_textures.size() - streamed, view_vas.size(), view_mip_above0,
-                    (unsigned long long)(view_bytes >> 20), (unsigned long long)(view_used >> 20),
-                    g_retired_textures.size());
             report_texture_breakdown();
         }
     }
@@ -825,20 +832,24 @@ void report_texture_breakdown() {
                       (unsigned long long)(g_refusal_bytes[i].load() >> 20));
         refusals += one;
     }
-    BT_INFO("texture breakdown", "origin/tiling/kind/swizzle: count, console MiB (mapped):%s | tile pool %llu MiB, %llu "
-            "MiB free | not sparse (since start):%s\n", text.c_str(), (unsigned long long)(pool >> 20),
-            (unsigned long long)((free_tiles * 0x10000) >> 20), refusals.c_str());
+    const bool reports = sw::get(sw::REPORTS);
+    if (reports)
+        BT_INFO("texture breakdown", "origin/tiling/kind/swizzle: count, console MiB (mapped):%s | tile pool %llu "
+                "MiB, %llu MiB free | not sparse (since start):%s\n", text.c_str(), (unsigned long long)(pool >> 20),
+                (unsigned long long)((free_tiles * 0x10000) >> 20), refusals.c_str());
     std::uint64_t account_bytes[5], account_count[5];
     const char* const* names = nullptr;
     rt::d3d12::texture_accounting(account_bytes, account_count, names);
-    std::string accounts;
-    for (int i = 0; i < 5; ++i) {
-        char one[96];
-        std::snprintf(one, sizeof one, " %s %llu, %llu MiB;", names[i], (unsigned long long)account_count[i],
-                      (unsigned long long)(account_bytes[i] >> 20));
-        accounts += one;
+    if (reports) {
+        std::string accounts;
+        for (int i = 0; i < 5; ++i) {
+            char one[96];
+            std::snprintf(one, sizeof one, " %s %llu, %llu MiB;", names[i], (unsigned long long)account_count[i],
+                          (unsigned long long)(account_bytes[i] >> 20));
+            accounts += one;
+        }
+        BT_INFO("texture breakdown", "texture memory live, Vulkan sizes:%s\n", accounts.c_str());
     }
-    BT_INFO("texture breakdown", "texture memory live, Vulkan sizes:%s\n", accounts.c_str());
     // The same for the overlay, a line each
     std::string lines;
     char one[160];
