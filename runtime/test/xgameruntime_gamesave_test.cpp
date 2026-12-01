@@ -4,12 +4,14 @@
 // game data, nothing online.
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -117,6 +119,48 @@ bool CALLBACK on_blob(const BlobInfo* info, void* context) {
     return true;
 }
 
+// VIctory/foxhound's layout: <root>\<XUID>\<configuration>\<safe name>~<FNV-1a 64>\v<N>\{manifest, 0, 1, ...}
+std::filesystem::path container_folder(const std::filesystem::path& root, const std::string& name) {
+    std::string safe;
+    char hex[4];
+    for (const char ch : name) {
+        const auto c = static_cast<unsigned char>(ch);
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            safe += ch;
+        } else {
+            std::snprintf(hex, sizeof(hex), "%%%02X", c);
+            safe += hex;
+        }
+    }
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (const char c : name) hash = (hash ^ static_cast<unsigned char>(c)) * 0x100000001b3ull;
+    char suffix[24];
+    std::snprintf(suffix, sizeof(suffix), "~%016llx", static_cast<unsigned long long>(hash));
+    return root / L"0009000000000001" / L"SCID" / (safe + suffix);
+}
+
+// The highest version's blobs, name -> size, read through its manifest; empty for no container
+std::map<std::string, uintmax_t> current_blobs(const std::filesystem::path& dir) {
+    std::map<std::string, uintmax_t> out;
+    std::error_code ec;
+    uint64_t best = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::wstring f = e.path().filename().wstring();
+        if (f.size() > 1 && f[0] == L'v' && f.find(L'.') == std::wstring::npos) best = std::max(best, std::stoull(f.substr(1)));
+    }
+    if (!best) return out;
+    const std::filesystem::path v = dir / (L"v" + std::to_wstring(best));
+    std::ifstream m(v / L"manifest", std::ios::binary);
+    std::vector<std::string> names;
+    for (uint32_t n; m.read(reinterpret_cast<char*>(&n), 4);) {
+        std::string s(n, '\0');
+        m.read(s.data(), n);
+        names.push_back(s);
+    }
+    for (size_t i = 2; i < names.size(); ++i) out[names[i]] = std::filesystem::file_size(v / std::to_wstring(i - 2), ec);
+    return out;
+}
+
 }  // namespace
 
 int main() {
@@ -148,7 +192,8 @@ int main() {
           "InitializeProvider without a user is refused");
     check(at<Init>(save, 3)(save, user, "SCID", true, &provider) == S_OK && provider,
           "InitializeProvider opens the offline provider (syncOnDemand is accepted)");
-    check(std::filesystem::is_directory(root / L"local-user"), "the provider's folder is <BOOTYTRAP_SAVE_DIR>\\local-user");
+    check(std::filesystem::is_directory(root / L"0009000000000001" / L"SCID"),
+          "the provider's folder is <BOOTYTRAP_SAVE_DIR>\\<XUID>\\<configuration>");
 
     int64_t quota = 0;
     check(at<Quota>(save, 7)(save, provider, &quota) == S_OK && quota == (int64_t{1} << 30),
@@ -165,7 +210,7 @@ int main() {
           "a container name over 256 characters is refused");
     check(at<Create>(save, 16)(save, provider, "slots/SAVE_00.sav-1", &container) == S_OK && container,
           "a name with a path part and . - in the file part is accepted");
-    check(!std::filesystem::exists(root / L"local-user" / L"slots%2FSAVE_00.sav-1"),
+    check(!std::filesystem::exists(container_folder(root, "slots/SAVE_00.sav-1")),
           "a container's folder appears on its first update, not on create");
 
     // ---- an update ----
@@ -183,9 +228,11 @@ int main() {
     check(at<Write>(save, 25)(save, update, "big", big.data(), big.size()) == E_GS_UPDATE_TOO_BIG,
           "an update past 16 MB is refused");
     check(at<Submit>(save, 27)(save, update) == S_OK, "SubmitUpdate commits");
-    const auto dir = root / L"local-user" / L"slots%2FSAVE_00.sav-1";
-    check(std::filesystem::file_size(dir / L"story") == story.size() && std::filesystem::exists(dir / L"profile%2Fmain"),
-          "the blobs are files, in tools/saves.py's layout and encoding");
+    const auto dir = container_folder(root, "slots/SAVE_00.sav-1");
+    const auto on_disk = current_blobs(dir);
+    check(on_disk.size() == 2 && on_disk.count("story") && on_disk.at("story") == story.size() &&
+              on_disk.count("profile/main"),
+          "the blobs are files of a committed version, named by its manifest (VIctory/foxhound's layout)");
     at<Close>(save, 24)(save, update);
 
     // ---- enumeration ----
@@ -255,7 +302,7 @@ int main() {
     check(at<WithAsync>(save, 28)(save, update, &async) == S_OK && finished(&async) &&
               at<AsyncOnly>(save, 29)(save, &async) == S_OK,
           "SubmitUpdateAsync commits the delete");
-    check(!std::filesystem::exists(dir / L"profile%2Fmain") && std::filesystem::exists(dir / L"story"),
+    check(!current_blobs(dir).count("profile/main") && current_blobs(dir).count("story"),
           "the deleted blob is gone, the other stays");
     Seen after;
     at<EnumContainers>(save, 14)(save, provider, &after, on_container);
@@ -337,7 +384,7 @@ int main() {
             check(at<Submit>(save, 27)(save, stale_update) == E_GS_HANDLE_EXPIRED,
                   "SubmitUpdate of an update whose container was closed is refused, though a new container has its "
                   "address");
-            check(!std::filesystem::exists(root / L"local-user" / L"second" / L"mine"),
+            check(!current_blobs(container_folder(root, "second")).count("mine"),
                   "the stale update wrote nothing into the container that took its container's address");
         }
         while (XTaskQueueDispatch(manual, XTaskQueuePort::Work, 0) ||
@@ -358,8 +405,8 @@ int main() {
         }
         at<Close>(save, 24)(save, stale_update);
         if (manual) XTaskQueueCloseHandle(manual);
-        std::filesystem::remove_all(root / L"local-user" / L"first", ec);
-        std::filesystem::remove_all(root / L"local-user" / L"second", ec);
+        std::filesystem::remove_all(container_folder(root, "first"), ec);
+        std::filesystem::remove_all(container_folder(root, "second"), ec);
     }
 
     at<Close>(save, 6)(save, provider);

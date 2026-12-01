@@ -7,15 +7,10 @@
 // codes follow Microsoft's public GDK reference (learn.microsoft.com/gaming/gdk: the XGameSave function pages and
 // "Error codes"). No GDK header or library code is used.
 //
-// Offline the saves are files, in the layout tools/saves.py imports into (docs/saves.md):
-//   <root>\local-user\<container>\<blob>      root = BOOTYTRAP_SAVE_DIR, else %LOCALAPPDATA%\Bootytrap\saves
-// Container and blob names are %-encoded: [A-Za-z0-9_-] and '.' (except as the first character) stay, every other
-// UTF-8 byte becomes %XX. A container's display name is kept in "<container>\.display", which no encoded blob name
-// can collide with (an encoded name never starts with '.'). Names ending in '~' are temporary files of an update in
-// progress; an encoded name never ends in '~' either.
-//
-// An update buffers its writes and deletes; SubmitUpdate writes every new blob to "<blob>~", then renames each over
-// its blob and removes the deleted ones, so a failed write leaves the container as it was.
+// Offline the saves are files in VIctory/foxhound's layout (see "Files" below), so the projects share saves:
+//   <root>\<XUID>\<configuration>\<container>~<hash>\v<N>\{manifest, 0, 1, ...}
+//   root = BOOTYTRAP_SAVE_DIR, else %LOCALAPPDATA%\Bootytrap\saves; foxhound's is
+//   %LOCALAPPDATA%\victory\data\<TitleId>\saves. The old "local-user" layout is moved into it on first open.
 //
 // ASSUMPTION (no executable yet): the quota is a fixed 1 GiB (the GDK says the per-user quota "is not a fixed size");
 // a blob name is at most 256 bytes (GS_MAX_BLOB_NAME_SIZE is not on the public pages); GetContainerInfo of a
@@ -182,15 +177,15 @@ fs::path save_root() {
 std::recursive_mutex g_mutex;
 
 struct XGameSaveProvider {
-    fs::path user_dir;   // <root>\local-user
+    fs::path root;   // <save root>\<XUID>\<configuration>
     std::string config_id;
     uint64_t serial = 0;
 };
 struct XGameSaveContainer {
-    fs::path user_dir;   // the provider's, copied: a container outlives a closed provider safely
+    fs::path root;   // the provider's, copied: a container outlives a closed provider safely
     std::string name;
     uint64_t serial = 0;
-    fs::path dir() const { return user_dir / widen(encode_name(name)); }
+    fs::path dir() const;
 };
 struct Op {
     bool write;
@@ -226,25 +221,74 @@ template <class T> uint64_t serial_of(const std::unordered_set<const void*>& set
     return live(set, h) ? h->serial : 0;
 }
 
-// ---- Files ----
+// ---- Files: VIctory/foxhound's layout ----
+//
+// A container is the folder "<name made safe, at most 100 bytes>~<FNV-1a 64 of the exact name, 16 hex digits>",
+// holding committed versions "v<N>"; the highest readable one is the container. A version holds "manifest"
+// (length-prefixed u32 LE strings: container name, display name, then each blob name) and blob i as the file "i".
+// An update writes "v<N+1>.new" (unchanged blobs hard-linked), flushes it and renames it to "v<N+1>"; leftovers of a
+// crash are removed on sight, as are versions below the current one. A deleted container is renamed to "*.gone"
+// first. Same rules as crates/victory-hle/src/modules/xgamesave.rs, so either project reads the other's saves.
 
-struct BlobFile {
-    std::string name;
-    uint64_t size;
-    fs::path path;
-};
+constexpr size_t kReadable = 100;
+constexpr uint64_t kOfflineXuid = 0x0009000000000001ull;   // xgameruntime_user.cpp's offline user (VIctory's XUID too)
 
-std::vector<BlobFile> list_blobs(const fs::path& dir) {
-    std::vector<BlobFile> out;
-    std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir, ec)) {
-        if (!e.is_regular_file(ec)) continue;
-        std::string name;
-        if (!decode_name(narrow(e.path().filename().wstring()), name)) continue;
-        out.push_back({name, static_cast<uint64_t>(e.file_size(ec)), e.path()});
+// Letters, digits, '-' and '_' stay, every other byte becomes %XX; never a dot
+std::string safe_name(std::string_view name) {
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (const char ch : name) {
+        const auto c = static_cast<unsigned char>(ch);
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out += ch;
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
     }
-    std::sort(out.begin(), out.end(), [](const BlobFile& a, const BlobFile& b) { return a.name < b.name; });
     return out;
+}
+
+fs::path container_dir(const fs::path& root, std::string_view name) {
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (const char c : name) hash = (hash ^ static_cast<unsigned char>(c)) * 0x100000001b3ull;
+    std::string readable = safe_name(name);
+    if (readable.size() > kReadable) readable.resize(kReadable);
+    char suffix[24];
+    std::snprintf(suffix, sizeof(suffix), "~%016llx", static_cast<unsigned long long>(hash));
+    return root / widen(readable + suffix);
+}
+
+fs::path XGameSaveContainer::dir() const { return container_dir(root, name); }
+
+fs::path provider_root(const fs::path& save_root_dir, std::string_view config_id) {
+    char xuid[20];
+    std::snprintf(xuid, sizeof(xuid), "%016llX", static_cast<unsigned long long>(kOfflineXuid));
+    return save_root_dir / xuid / widen(safe_name(config_id.empty() ? "default" : config_id));
+}
+
+std::string read_text(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()) : std::string{};
+}
+
+// Written and flushed to disk before it returns
+bool write_file(const fs::path& p, const void* data, size_t size) {
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const auto* at = static_cast<const uint8_t*>(data);
+    bool ok = true;
+    while (ok && size) {
+        DWORD wrote = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size, 1u << 30));
+        ok = WriteFile(h, at, chunk, &wrote, nullptr) && wrote == chunk;
+        at += wrote;
+        size -= wrote;
+    }
+    ok = ok && FlushFileBuffers(h);
+    CloseHandle(h);
+    return ok;
 }
 
 time_t modified_time(const fs::path& p) {
@@ -254,17 +298,132 @@ time_t modified_time(const fs::path& p) {
     return t < 116444736000000000ull ? 0 : static_cast<time_t>((t - 116444736000000000ull) / 10000000ull);
 }
 
-std::string read_text(const fs::path& p) {
-    std::ifstream f(p, std::ios::binary);
-    return f ? std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()) : std::string{};
+std::string manifest(const std::string& name, const std::string& display, const std::vector<std::string>& blobs) {
+    std::string out;
+    auto put = [&](const std::string& s) {
+        const auto n = static_cast<uint32_t>(s.size());
+        out.append(reinterpret_cast<const char*>(&n), 4);
+        out += s;
+    };
+    put(name);
+    put(display);
+    for (const std::string& b : blobs) put(b);
+    return out;
 }
 
-bool write_file(const fs::path& p, const void* data, size_t size) {
-    std::ofstream f(p, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    f.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
-    f.close();
-    return !f.fail();
+bool parse_manifest(const std::string& bytes, std::vector<std::string>& out) {
+    out.clear();
+    for (size_t at = 0; at < bytes.size();) {
+        if (bytes.size() - at < 4) return false;
+        uint32_t n;
+        std::memcpy(&n, bytes.data() + at, 4);
+        at += 4;
+        if (bytes.size() - at < n) return false;
+        out.emplace_back(bytes.substr(at, n));
+        at += n;
+    }
+    return out.size() >= 2;
+}
+
+// "v1", "v2", ... exactly; 0 for anything else ("v01", "v0", "v1.new")
+uint64_t version_number(const std::wstring& file) {
+    if (file.size() < 2 || file.size() > 20 || file[0] != L'v' || file[1] == L'0') return 0;
+    uint64_t n = 0;
+    for (size_t i = 1; i < file.size(); ++i) {
+        if (file[i] < L'0' || file[i] > L'9') return 0;
+        n = n * 10 + static_cast<uint64_t>(file[i] - L'0');
+    }
+    return n;
+}
+
+struct Version {
+    fs::path dir;
+    uint64_t highest = 0;   // the highest version number in the container's folder, readable or not
+    std::string name, display;
+    std::vector<std::string> blobs;   // blob i is the file "i"
+    fs::path blob(size_t i) const { return dir / std::to_wstring(i); }
+};
+
+// The highest version number in a container's folder, committed or not; the next commit goes above it
+uint64_t highest_version(const fs::path& dir) {
+    uint64_t highest = 0;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        std::wstring file = e.path().filename().wstring();
+        if (file.size() > 4 && file.compare(file.size() - 4, 4, L".new") == 0) file.resize(file.size() - 4);
+        highest = std::max(highest, version_number(file));
+    }
+    return highest;
+}
+
+// The container's newest readable version. Removes what a crash left (unfinished versions) and the versions below
+// the one taken. False with `unreadable` set when versions exist but none has a readable manifest: those are kept.
+bool current(const fs::path& dir, Version& out, bool& unreadable) {
+    unreadable = false;
+    std::vector<uint64_t> committed;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        const std::wstring file = e.path().filename().wstring();
+        if (file.size() > 4 && file.compare(file.size() - 4, 4, L".new") == 0) {
+            fs::remove_all(e.path(), ec);
+        } else if (const uint64_t n = version_number(file); n && e.is_directory(ec)) {
+            committed.push_back(n);
+        }
+    }
+    std::sort(committed.rbegin(), committed.rend());
+    for (size_t at = 0; at < committed.size(); ++at) {
+        const fs::path version = dir / (L"v" + std::to_wstring(committed[at]));
+        std::vector<std::string> names;
+        if (!parse_manifest(read_text(version / L"manifest"), names)) continue;
+        for (size_t old = at + 1; old < committed.size(); ++old)
+            fs::remove_all(dir / (L"v" + std::to_wstring(committed[old])), ec);
+        out.dir = version;
+        out.highest = committed.front();
+        out.name = names[0];
+        out.display = names[1];
+        out.blobs.assign(names.begin() + 2, names.end());
+        return true;
+    }
+    unreadable = !committed.empty();
+    return false;
+}
+
+// The version of container `name`; false for a missing container or another name that hashes alike
+bool current_named(const fs::path& dir, const std::string& name, Version& out) {
+    bool unreadable;
+    return current(dir, out, unreadable) && out.name == name;
+}
+
+// A blob of a new version: new data, or the previous version's file
+struct Source {
+    std::string name;
+    const std::vector<uint8_t>* data = nullptr;
+    fs::path kept;
+};
+
+bool commit_version(const fs::path& dir, uint64_t number, const std::string& name, const std::string& display,
+                    const std::vector<Source>& blobs) {
+    std::error_code ec;
+    const fs::path staged = dir / (L"v" + std::to_wstring(number) + L".new");
+    fs::remove_all(staged, ec);
+    fs::create_directories(staged, ec);
+    if (ec) return false;
+    std::vector<std::string> names;
+    for (size_t i = 0; i < blobs.size(); ++i) {
+        const fs::path path = staged / std::to_wstring(i);
+        names.push_back(blobs[i].name);
+        if (blobs[i].data) {
+            if (!write_file(path, blobs[i].data->data(), blobs[i].data->size())) return false;
+            continue;
+        }
+        // Files are never changed in place, so sharing one is safe
+        if (CreateHardLinkW(path.c_str(), blobs[i].kept.c_str(), nullptr)) continue;
+        const std::string bytes = read_text(blobs[i].kept);
+        if (!write_file(path, bytes.data(), bytes.size())) return false;
+    }
+    const std::string m = manifest(name, display, names);
+    if (!write_file(staged / L"manifest", m.data(), m.size())) return false;
+    return MoveFileExW(staged.c_str(), (dir / (L"v" + std::to_wstring(number))).c_str(), MOVEFILE_WRITE_THROUGH) != 0;
 }
 
 struct ContainerRecord {
@@ -274,76 +433,122 @@ struct ContainerRecord {
     time_t modified = 0;
 };
 
-ContainerRecord describe(const std::string& name, const fs::path& dir) {
+ContainerRecord describe(const Version& v) {
     ContainerRecord r;
-    r.name = name;
-    r.display_name = read_text(dir / L".display");
-    for (const BlobFile& b : list_blobs(dir)) {
-        ++r.blob_count;
-        r.total_size += b.size;
-        const time_t t = modified_time(b.path);
-        if (t > r.modified) r.modified = t;
+    r.name = v.name;
+    r.display_name = v.display;
+    r.blob_count = static_cast<uint32_t>(v.blobs.size());
+    for (size_t i = 0; i < v.blobs.size(); ++i) {
+        std::error_code ec;
+        r.total_size += static_cast<uint64_t>(fs::file_size(v.blob(i), ec));
+        r.modified = std::max(r.modified, modified_time(v.blob(i)));
     }
     return r;
 }
 
-std::vector<ContainerRecord> list_containers(const fs::path& user_dir, std::string_view prefix) {
-    std::vector<ContainerRecord> out;
+// Every container under a provider's root with its current version, by name; "*.gone" leftovers are removed
+std::vector<Version> containers(const fs::path& root) {
+    std::vector<Version> out;
     std::error_code ec;
-    for (const auto& e : fs::directory_iterator(user_dir, ec)) {
+    for (const auto& e : fs::directory_iterator(root, ec)) {
         if (!e.is_directory(ec)) continue;
-        std::string name;
-        if (!decode_name(narrow(e.path().filename().wstring()), name)) continue;
-        if (name.compare(0, prefix.size(), prefix) != 0) continue;
-        out.push_back(describe(name, e.path()));
+        const std::wstring file = e.path().filename().wstring();
+        if (file.size() > 5 && file.compare(file.size() - 5, 5, L".gone") == 0) {
+            fs::remove_all(e.path(), ec);
+            continue;
+        }
+        Version v;
+        bool unreadable;
+        if (file.find(L'~') != std::wstring::npos && current(e.path(), v, unreadable)) out.push_back(std::move(v));
     }
-    std::sort(out.begin(), out.end(), [](const ContainerRecord& a, const ContainerRecord& b) { return a.name < b.name; });
+    std::sort(out.begin(), out.end(), [](const Version& a, const Version& b) { return a.name < b.name; });
     return out;
 }
 
-uint64_t used_bytes(const fs::path& user_dir) {
+std::vector<ContainerRecord> list_containers(const fs::path& root, std::string_view prefix) {
+    std::vector<ContainerRecord> out;
+    for (const Version& v : containers(root))
+        if (v.name.compare(0, prefix.size(), prefix) == 0) out.push_back(describe(v));
+    return out;
+}
+
+uint64_t used_bytes(const fs::path& root) {
     uint64_t used = 0;
-    for (const ContainerRecord& c : list_containers(user_dir, {})) used += c.total_size;
+    for (const ContainerRecord& c : list_containers(root, {})) used += c.total_size;
     return used;
 }
 
-void enumerate_containers(const fs::path& user_dir, std::string_view prefix, void* context, ContainerInfoCallback cb) {
-    for (const ContainerRecord& c : list_containers(user_dir, prefix)) {
+void enumerate_containers(const fs::path& root, std::string_view prefix, void* context, ContainerInfoCallback cb) {
+    const std::vector<ContainerRecord> found = list_containers(root, prefix);
+    BT_INFO_FIRST(16, "xgamesave", "enumerate containers \"%.*s\": %zu\n", static_cast<int>(prefix.size()),
+                  prefix.data(), found.size());
+    for (const ContainerRecord& c : found) {
         const XGameSaveContainerInfo info{c.name.c_str(), c.display_name.c_str(), c.blob_count, c.total_size,
                                           c.modified, false};
         if (!cb(&info, context)) break;
     }
 }
 
+// The old Bootytrap layout, <save root>\local-user\<container>\<blob> with %-encoded names and a ".display" file:
+// each container becomes version 1 in the provider's root, then the folder is renamed to "local-user.migrated"
+void migrate_old_layout(const fs::path& save_root_dir, const fs::path& root) {
+    const fs::path old = save_root_dir / L"local-user";
+    std::error_code ec;
+    if (!fs::is_directory(old, ec)) return;
+    size_t moved = 0;
+    for (const auto& e : fs::directory_iterator(old, ec)) {
+        std::string name;
+        if (!e.is_directory(ec) || !decode_name(narrow(e.path().filename().wstring()), name)) continue;
+        const fs::path dir = container_dir(root, name);
+        Version existing;
+        if (current_named(dir, name, existing)) continue;
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> blobs;
+        for (const auto& b : fs::directory_iterator(e.path(), ec)) {
+            std::string blob;
+            if (!b.is_regular_file(ec) || !decode_name(narrow(b.path().filename().wstring()), blob)) continue;
+            const std::string bytes = read_text(b.path());
+            blobs.emplace_back(blob, std::vector<uint8_t>(bytes.begin(), bytes.end()));
+        }
+        std::sort(blobs.begin(), blobs.end());
+        std::vector<Source> sources;
+        for (const auto& [n, data] : blobs) sources.push_back({n, &data, {}});
+        if (commit_version(dir, highest_version(dir) + 1, name, read_text(e.path() / L".display"), sources)) ++moved;
+    }
+    fs::path done = save_root_dir / L"local-user.migrated";
+    for (int i = 2; fs::exists(done, ec); ++i) done = save_root_dir / (L"local-user.migrated" + std::to_wstring(i));
+    fs::rename(old, done, ec);
+    BT_INFO("xgamesave", "%zu container(s) moved from %ls to the versioned layout in %ls; the old folder is now %ls\n",
+            moved, old.c_str(), root.c_str(), done.c_str());
+}
+
 // ---- Reading blobs into the title's buffer ----
 //
-// The buffer is laid out as the GDK samples read it: an array of XGameSaveBlob, one per blob, whose info.name and
-// data point further into the same buffer (each blob's bytes 8-aligned, then its name).
+// The buffer is laid out as the title sizes it: an array of XGameSaveBlob, one per blob, then each blob's name
+// (NUL-terminated) and its bytes, packed with no padding (GTA VI asks for exactly name length + 0x19 + size per blob,
+// and stops reading its save headers when that is refused). The entries point into the same buffer.
 
 struct BlobRead {
     std::string name;
     std::vector<uint8_t> data;
 };
 
-size_t align8(size_t n) { return (n + 7) & ~size_t{7}; }
-
 size_t packed_size(const std::vector<BlobRead>& blobs) {
-    size_t n = align8(blobs.size() * sizeof(XGameSaveBlob));
-    for (const BlobRead& b : blobs) n += align8(b.data.size()) + align8(b.name.size() + 1);
+    size_t n = blobs.size() * sizeof(XGameSaveBlob);
+    for (const BlobRead& b : blobs) n += b.name.size() + 1 + b.data.size();
     return n;
 }
 
 void pack(const std::vector<BlobRead>& blobs, void* buffer) {
     auto* base = static_cast<uint8_t*>(buffer);
     auto* entries = static_cast<XGameSaveBlob*>(buffer);
-    size_t at = align8(blobs.size() * sizeof(XGameSaveBlob));
+    size_t at = blobs.size() * sizeof(XGameSaveBlob);
     for (size_t i = 0; i < blobs.size(); ++i) {
-        uint8_t* data = base + at;
-        if (!blobs[i].data.empty()) std::memcpy(data, blobs[i].data.data(), blobs[i].data.size());
-        at += align8(blobs[i].data.size());
         char* name = reinterpret_cast<char*>(base + at);
         std::memcpy(name, blobs[i].name.c_str(), blobs[i].name.size() + 1);
-        at += align8(blobs[i].name.size() + 1);
+        at += blobs[i].name.size() + 1;
+        uint8_t* data = base + at;
+        if (!blobs[i].data.empty()) std::memcpy(data, blobs[i].data.data(), blobs[i].data.size());
+        at += blobs[i].data.size();
         entries[i].info.name = name;
         entries[i].info.size = static_cast<uint32_t>(blobs[i].data.size());
         entries[i].data = data;
@@ -353,20 +558,24 @@ void pack(const std::vector<BlobRead>& blobs, void* buffer) {
 // Reads the named blobs (every blob when names is null) of a live container.
 HRESULT read_blobs(const XGameSaveContainer* c, const char* const* names, uint32_t count, std::vector<BlobRead>& out) {
     out.clear();
-    const fs::path dir = c->dir();
+    Version v;
+    const bool exists = current_named(c->dir(), c->name, v);
     std::vector<std::string> wanted;
     if (names) {
         for (uint32_t i = 0; i < count; ++i) {
             if (!valid_blob_name(names[i])) return E_INVALIDARG;
             wanted.emplace_back(names[i]);
         }
-    } else {
-        for (const BlobFile& b : list_blobs(dir)) wanted.push_back(b.name);
+    } else if (exists) {
+        wanted = v.blobs;
     }
+    BT_INFO_FIRST(32, "xgamesave", "read \"%s\": %zu blob(s)%s\n", c->name.c_str(), wanted.size(),
+                  exists ? "" : ", no such container");
     for (const std::string& name : wanted) {
-        std::ifstream f(dir / widen(encode_name(name)), std::ios::binary);
-        if (!f) return E_GS_BLOB_NOT_FOUND;
-        out.push_back({name, std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>())});
+        const auto at = std::find(v.blobs.begin(), v.blobs.end(), name);
+        if (!exists || at == v.blobs.end()) return E_GS_BLOB_NOT_FOUND;
+        const std::string bytes = read_text(v.blob(static_cast<size_t>(at - v.blobs.begin())));
+        out.push_back({name, std::vector<uint8_t>(bytes.begin(), bytes.end())});
     }
     return S_OK;
 }
@@ -376,60 +585,64 @@ HRESULT read_blobs(const XGameSaveContainer* c, const char* const* names, uint32
 HRESULT commit(XGameSaveUpdate* u) {
     XGameSaveContainer* c = u->container;
     const fs::path dir = c->dir();
-    // The quota: what the container holds after the update, plus every other container.
-    uint64_t after = used_bytes(c->user_dir);
-    for (const auto& [name, op] : u->ops) {
+    Version v;
+    const bool exists = current_named(dir, c->name, v);
+    std::vector<Source> blobs;
+    uint64_t before = 0, after = 0;
+    if (exists)
+        for (size_t i = 0; i < v.blobs.size(); ++i) {
+            std::error_code ec;
+            before += static_cast<uint64_t>(fs::file_size(v.blob(i), ec));
+            if (!u->ops.count(v.blobs[i])) blobs.push_back({v.blobs[i], nullptr, v.blob(i)});
+        }
+    for (const auto& [name, op] : u->ops)
+        if (op.write) blobs.push_back({name, &op.data, {}});
+    std::sort(blobs.begin(), blobs.end(), [](const Source& a, const Source& b) { return a.name < b.name; });
+    for (const Source& b : blobs) {
         std::error_code ec;
-        const fs::path p = dir / widen(encode_name(name));
-        const uint64_t old = fs::is_regular_file(p, ec) ? static_cast<uint64_t>(fs::file_size(p, ec)) : 0;
-        after = after - old + (op.write ? op.data.size() : 0);
+        after += b.data ? b.data->size() : static_cast<uint64_t>(fs::file_size(b.kept, ec));
     }
-    if (after > kQuotaBytes) return E_GS_QUOTA_EXCEEDED;
-
+    const uint64_t used = used_bytes(c->root);
+    if (used - std::min(used, before) + after > kQuotaBytes) return E_GS_QUOTA_EXCEEDED;
+    const std::string display = u->has_display_name ? u->display_name : exists ? v.display : std::string{};
+    BT_INFO_FIRST(32, "xgamesave", "update \"%s\": %zu blob(s), %llu bytes\n", c->name.c_str(), blobs.size(),
+                  static_cast<unsigned long long>(after));
     std::error_code ec;
     fs::create_directories(dir, ec);
-    if (ec) return E_GS_OUT_OF_LOCAL_STORAGE;
-    std::vector<std::pair<fs::path, fs::path>> renames;   // temporary -> final
-    for (const auto& [name, op] : u->ops) {
-        if (!op.write) continue;
-        const fs::path final_path = dir / widen(encode_name(name));
-        fs::path temp = final_path;
-        temp += L"~";
-        if (!write_file(temp, op.data.data(), op.data.size())) {
-            for (const auto& r : renames) fs::remove(r.first, ec);
-            fs::remove(temp, ec);
-            return E_GS_OUT_OF_LOCAL_STORAGE;
-        }
-        renames.emplace_back(temp, final_path);
-    }
-    for (const auto& [temp, final_path] : renames)
-        if (!MoveFileExW(temp.c_str(), final_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            return E_GS_OUT_OF_LOCAL_STORAGE;
-    for (const auto& [name, op] : u->ops)
-        if (!op.write) fs::remove(dir / widen(encode_name(name)), ec);
-    if (u->has_display_name) write_file(dir / L".display", u->display_name.data(), u->display_name.size());
+    if (ec || !commit_version(dir, highest_version(dir) + 1, c->name, display, blobs)) return E_GS_OUT_OF_LOCAL_STORAGE;
+    Version committed;
+    current_named(dir, c->name, committed);   // drops the version below
     return S_OK;
 }
 
 
 // ---- Operations shared by the sync slots and the async work ----
 
+// The provider's root for `config_id`, made if missing, with the old layout moved into it; empty when it can't be made
+fs::path open_root(const char* config_id) {
+    const fs::path base = save_root();
+    if (base.empty()) return {};
+    const fs::path root = provider_root(base, config_id);
+    std::error_code ec;
+    fs::create_directories(root, ec);
+    if (ec) return {};
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    migrate_old_layout(base, root);
+    return root;
+}
+
 HRESULT open_provider(XUserHandle user, const char* config_id, XGameSaveProviderHandle* out) {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!user || !config_id) return E_INVALIDARG;
-    const fs::path root = save_root();
+    const fs::path root = open_root(config_id);
     if (root.empty()) return E_GS_OUT_OF_LOCAL_STORAGE;
-    const fs::path user_dir = root / L"local-user";
-    std::error_code ec;
-    fs::create_directories(user_dir, ec);
-    if (ec) return E_GS_OUT_OF_LOCAL_STORAGE;
-    auto* p = new XGameSaveProvider{user_dir, config_id};
+    auto* p = new XGameSaveProvider{root, config_id};
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     p->serial = g_next_serial++;
     g_providers.insert(p);
     *out = p;
-    BT_INFO_FIRST(1, "xgamesave", "offline provider for \"%s\" at %ls\n", config_id, user_dir.c_str());
+    BT_INFO_FIRST(1, "xgamesave", "offline provider for \"%s\" at %ls\n", config_id, root.c_str());
     return S_OK;
 }
 
@@ -437,7 +650,7 @@ HRESULT remaining_quota(XGameSaveProviderHandle p, int64_t* remaining) {
     if (!remaining) return E_POINTER;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
-    const uint64_t used = used_bytes(p->user_dir);
+    const uint64_t used = used_bytes(p->root);
     *remaining = used >= kQuotaBytes ? 0 : static_cast<int64_t>(kQuotaBytes - used);
     return S_OK;
 }
@@ -446,9 +659,17 @@ HRESULT delete_container(XGameSaveProviderHandle p, const char* name) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
     if (!valid_container_name(name)) return E_GS_INVALID_CONTAINER_NAME;
+    BT_INFO_FIRST(16, "xgamesave", "delete \"%s\"\n", name);
+    const fs::path dir = container_dir(p->root, name);
     std::error_code ec;
-    fs::remove_all(p->user_dir / widen(encode_name(name)), ec);
-    return ec ? E_FAIL : S_OK;
+    if (!fs::exists(dir, ec)) return S_OK;
+    fs::path gone = dir;
+    gone += L".gone";
+    fs::remove_all(gone, ec);
+    fs::rename(dir, gone, ec);
+    if (ec) return E_FAIL;
+    fs::remove_all(gone, ec);
+    return S_OK;
 }
 
 HRESULT submit_update(XGameSaveUpdateHandle u) {
@@ -487,9 +708,7 @@ HRESULT do_work(Job& job, size_t& size) {
         // The handle is made when the title collects the result, so an uncollected result leaks nothing; here only
         // the folder is checked.
         if (!job.user) return E_INVALIDARG;
-        const fs::path root = save_root();
-        std::error_code ec;
-        if (root.empty() || (fs::create_directories(root / L"local-user", ec), ec)) return E_GS_OUT_OF_LOCAL_STORAGE;
+        if (open_root(job.text.c_str()).empty()) return E_GS_OUT_OF_LOCAL_STORAGE;
         size = sizeof(XGameSaveProviderHandle);
         return S_OK;
     }
@@ -666,10 +885,11 @@ HRESULT STDMETHODCALLTYPE save_container_info(void*, XGameSaveProviderHandle p, 
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
     if (!valid_container_name(name)) return E_GS_INVALID_CONTAINER_NAME;
-    const fs::path dir = p->user_dir / widen(encode_name(name));
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec)) return S_OK;
-    const ContainerRecord c = describe(name, dir);
+    Version v;
+    const bool exists = current_named(container_dir(p->root, name), name, v);
+    BT_INFO_FIRST(32, "xgamesave", "container info \"%s\"%s\n", name, exists ? "" : ": none");
+    if (!exists) return S_OK;
+    const ContainerRecord c = describe(v);
     const XGameSaveContainerInfo info{c.name.c_str(), c.display_name.c_str(), c.blob_count, c.total_size, c.modified,
                                       false};
     cb(&info, context);
@@ -681,7 +901,7 @@ HRESULT STDMETHODCALLTYPE save_enum_containers(void*, XGameSaveProviderHandle p,
     if (!cb) return E_INVALIDARG;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
-    enumerate_containers(p->user_dir, {}, context, cb);
+    enumerate_containers(p->root, {}, context, cb);
     return S_OK;
 }
 
@@ -692,7 +912,7 @@ HRESULT STDMETHODCALLTYPE save_enum_containers_by_name(void*, XGameSaveProviderH
     if (!cb) return E_INVALIDARG;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
-    enumerate_containers(p->user_dir, prefix ? std::string_view(prefix) : std::string_view{}, context, cb);
+    enumerate_containers(p->root, prefix ? std::string_view(prefix) : std::string_view{}, context, cb);
     return S_OK;
 }
 
@@ -705,7 +925,7 @@ HRESULT STDMETHODCALLTYPE save_create_container(void*, XGameSaveProviderHandle p
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!live(g_providers, p)) return E_GS_HANDLE_EXPIRED;
     if (!valid_container_name(name)) return E_GS_INVALID_CONTAINER_NAME;
-    auto* c = new XGameSaveContainer{p->user_dir, name};
+    auto* c = new XGameSaveContainer{p->root, name};
     c->serial = g_next_serial++;
     g_containers.insert(c);
     *out = c;
@@ -725,9 +945,13 @@ HRESULT enumerate_blobs(XGameSaveContainerHandle c, std::string_view prefix, voi
     if (!cb) return E_INVALIDARG;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     if (!live(g_containers, c)) return E_GS_HANDLE_EXPIRED;
-    for (const BlobFile& b : list_blobs(c->dir())) {
-        if (b.name.compare(0, prefix.size(), prefix) != 0) continue;
-        const XGameSaveBlobInfo info{b.name.c_str(), static_cast<uint32_t>(b.size)};
+    Version v;
+    if (!current_named(c->dir(), c->name, v)) return S_OK;
+    for (size_t i = 0; i < v.blobs.size(); ++i) {
+        const std::string& name = v.blobs[i];
+        if (name.compare(0, prefix.size(), prefix) != 0) continue;
+        std::error_code ec;
+        const XGameSaveBlobInfo info{name.c_str(), static_cast<uint32_t>(fs::file_size(v.blob(i), ec))};
         if (!cb(&info, context)) break;
     }
     return S_OK;
@@ -755,7 +979,11 @@ HRESULT STDMETHODCALLTYPE save_read(void*, XGameSaveContainerHandle c, const cha
     std::vector<BlobRead> blobs;
     const HRESULT hr = read_blobs(c, names, names ? *count : 0, blobs);
     if (FAILED(hr)) return hr;
-    if (size < packed_size(blobs)) return E_GS_PROVIDED_BUFFER_TOO_SMALL;
+    if (size < packed_size(blobs)) {
+        BT_WARN_FIRST(8, "xgamesave", "read \"%s\": buffer %zu bytes, %zu needed\n", c->name.c_str(), size,
+                      packed_size(blobs));
+        return E_GS_PROVIDED_BUFFER_TOO_SMALL;
+    }
     pack(blobs, out);
     *count = static_cast<uint32_t>(blobs.size());
     return S_OK;
