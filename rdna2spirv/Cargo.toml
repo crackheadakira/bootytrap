@@ -25,6 +25,11 @@ sha2 = "0.10"
 quick-xml = "0.39"
 half = "2"
 texture2ddecoder = "0.1"
+# rdc_frame --gpu: dispatches on the real GPU beside the interpreter (cargo build --features gpu)
+ash = { version = "0.38", optional = true }
+
+[features]
+gpu = ["dep:ash"]
 
 
 # The vendored VIctory crate is a member, so its tests run here (cargo test -p victory-shader)

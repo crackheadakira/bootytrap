@@ -2,9 +2,9 @@
 // after another, layer by layer and mip by mip, each 4-byte aligned), decoded and encoded by the view's format,
 // sampled with the sampler's filters and address modes. Writes stay in memory for the dispatches after.
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use half::f16;
 use rdna2spirv::interp::{Handle, ImageAccess};
@@ -39,13 +39,16 @@ impl Written {
 }
 
 pub struct Images {
-    pub store: Rc<Store>,
-    pub set: std::cell::Cell<u64>,
-    data: RefCell<HashMap<u64, Vec<u8>>>,
-    pub written: RefCell<HashMap<u64, Written>>,
+    pub store: Arc<Store>,
+    set: AtomicU64,
+    // image contents as the replay has them (capture contents, then replayed writes)
+    data: Mutex<HashMap<u64, Arc<RwLock<Vec<u8>>>>>,
+    pub written: Mutex<HashMap<u64, Written>>,
     // per image read: (view format, stats of the values the shader got)
-    pub read: RefCell<HashMap<(u64, u32), Written>>,
-    pub unsupported: RefCell<BTreeSet<String>>,
+    pub read: Mutex<HashMap<(u64, u32), Written>>,
+    pub unsupported: Mutex<BTreeSet<String>>,
+    // every image a replayed write changed
+    touched: Mutex<BTreeSet<u64>>,
 }
 
 // (bytes per texel, kind): 0 unorm, 1 float, 2 uint, 3 sint, 4 srgb, 5 packed (by format)
@@ -82,7 +85,8 @@ fn format_info(f: u32) -> Option<(usize, u8, usize)> {
         122 => (4, 5, 3),
         123 => (4, 5, 3),
         124 => (2, 0, 1),
-        126 => (4, 1, 1),
+        // D32_SFLOAT; D32_SFLOAT_S8_UINT as RenderDoc stores it: the depth plane (4 bytes a texel), then the stencil
+        126 | 130 => (4, 1, 1),
         _ => return None,
     })
 }
@@ -274,20 +278,60 @@ fn wrap(i: i64, n: i64, mode: u32) -> Option<i64> {
 }
 
 impl Images {
-    pub fn new(store: Rc<Store>, set: u64) -> Images {
+    pub fn new(store: Arc<Store>, set: u64) -> Images {
         Images {
             store,
-            set: std::cell::Cell::new(set),
-            data: RefCell::new(HashMap::new()),
-            written: RefCell::new(HashMap::new()),
-            read: RefCell::new(HashMap::new()),
-            unsupported: RefCell::new(BTreeSet::new()),
+            set: AtomicU64::new(set),
+            data: Mutex::new(HashMap::new()),
+            written: Mutex::new(HashMap::new()),
+            read: Mutex::new(HashMap::new()),
+            unsupported: Mutex::new(BTreeSet::new()),
+            touched: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    pub fn set_descriptor_set(&self, set: u64) {
+        self.set.store(set, Ordering::Relaxed)
+    }
+
+    fn set(&self) -> u64 {
+        self.set.load(Ordering::Relaxed)
+    }
+
+    /// the images replayed writes changed, whole (for a saved replay state)
+    pub fn changed(&self) -> Vec<(u64, Vec<u8>)> {
+        let ids: Vec<u64> = self.touched.lock().unwrap().iter().copied().collect();
+        let data = self.data.lock().unwrap();
+        ids.iter().filter_map(|id| Some((*id, data.get(id)?.read().unwrap().clone()))).collect()
+    }
+
+    /// mip 0, layer 0 of an image decoded as `format`: (width, height, texels as f32 RGBA)
+    pub fn decode_image(&self, id: u64, format: u32) -> Option<(u32, u32, Vec<[f32; 4]>)> {
+        let image = self.store.frame.images.get(&id)?;
+        let (bpp, ..) = format_info(image.format)?;
+        let (off, e) = Self::subresource(image, 0, 0);
+        let n = (e[0] * e[1]) as usize;
+        let out = self.with_data(id, image, |d| {
+            (0..n)
+                .map(|k| {
+                    let i = off + k * bpp;
+                    let t = if i + bpp <= d.len() { decode(format, &d[i..i + bpp]) } else { [0; 4] };
+                    t.map(f32::from_bits)
+                })
+                .collect()
+        });
+        Some((e[0], e[1], out))
+    }
+
+    /// image contents from a saved replay state
+    pub fn restore(&self, id: u64, bytes: Vec<u8>) {
+        self.data.lock().unwrap().insert(id, Arc::new(RwLock::new(bytes)));
+        self.touched.lock().unwrap().insert(id);
     }
 
     fn view(&self, h: &Handle) -> Option<(u64, &'static View, &'static Image)> {
         let f = self.store.frame;
-        let slot = f.slot(self.set.get(), h.binding, h.index)?;
+        let slot = f.slot(self.set(), h.binding, h.index)?;
         let view = f.views.get(&slot.resource)?;
         let image = f.images.get(&view.image)?;
         Some((view.image, view, image))
@@ -296,7 +340,7 @@ impl Images {
     fn sampler(&self, h: &Handle) -> Option<&'static Sampler> {
         let (b, i) = h.sampler?;
         let f = self.store.frame;
-        f.samplers.get(&f.slot(self.set.get(), b, i)?.resource)
+        f.samplers.get(&f.slot(self.set(), b, i)?.resource)
     }
 
     // byte offset of (layer, mip) and the mip's extent
@@ -315,9 +359,11 @@ impl Images {
         (off, ext(mip))
     }
 
-    fn with_data<R>(&self, id: u64, image: &Image, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-        let mut data = self.data.borrow_mut();
-        let d = data.entry(id).or_insert_with(|| {
+    fn image_data(&self, id: u64, image: &Image) -> Arc<RwLock<Vec<u8>>> {
+        if let Some(d) = self.data.lock().unwrap().get(&id) {
+            return d.clone();
+        }
+        let loaded = {
             let total = Self::subresource(image, image.layers, 0).0;
             let mut v = vec![0u8; total];
             if let Some((index, len)) = image.snapshot
@@ -327,8 +373,16 @@ impl Images {
                 v[..k].copy_from_slice(&b[..k]);
             }
             v
-        });
-        f(d)
+        };
+        self.data.lock().unwrap().entry(id).or_insert_with(|| Arc::new(RwLock::new(loaded))).clone()
+    }
+
+    fn with_data<R>(&self, id: u64, image: &Image, f: impl FnOnce(&[u8]) -> R) -> R {
+        f(&self.image_data(id, image).read().unwrap())
+    }
+
+    fn with_data_mut<R>(&self, id: u64, image: &Image, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        f(&mut self.image_data(id, image).write().unwrap())
     }
 
     fn texel(&self, id: u64, image: &Image, view: &View, layer: u32, mip: u32, x: i64, y: i64, z: i64) -> [u32; 4] {
@@ -347,18 +401,18 @@ impl Images {
             let (bx, by) = (e[0].div_ceil(4) as usize, e[1].div_ceil(4) as usize);
             let i = off + ((z as usize * by + y as usize / 4) * bx + x as usize / 4) * bb;
             if image.format == 143 || image.format == 144 {
-                self.unsupported.borrow_mut().insert("BC6H decoded clamped to 8 bits".into());
+                self.unsupported.lock().unwrap().insert("BC6H decoded clamped to 8 bits".into());
             }
             return self.with_data(id, image, |d| {
                 if i + bb <= d.len() { decode_block(image.format, &d[i..i + bb], x as usize % 4, y as usize % 4) } else { [0; 4] }
             });
         }
         let Some((bpp, ..)) = format_info(image.format) else {
-            self.unsupported.borrow_mut().insert(format!("image format {}", image.format));
+            self.unsupported.lock().unwrap().insert(format!("image format {}", image.format));
             return [0; 4];
         };
         if format_info(view.format).is_none() {
-            self.unsupported.borrow_mut().insert(format!("view format {}", view.format));
+            self.unsupported.lock().unwrap().insert(format!("view format {}", view.format));
             return [0; 4];
         }
         let (off, e) = Self::subresource(image, layer, mip);
@@ -392,7 +446,7 @@ impl Images {
     // the image behind slot 0 of binding 0 (the hash table's miss)
     fn fallback_image(&self) -> Option<u64> {
         let f = self.store.frame;
-        let slot = f.slot(self.set.get(), 0, 0)?;
+        let slot = f.slot(self.set(), 0, 0)?;
         Some(f.views.get(&slot.resource)?.image)
     }
 
@@ -403,7 +457,7 @@ impl Images {
         if format_info(format)?.0 != bpp {
             return None;
         }
-        let w = self.written.borrow();
+        let w = self.written.lock().unwrap();
         let offs = &w.get(&id)?.offsets;
         let mut st = Written::new();
         self.with_data(id, image, |d| {
@@ -421,7 +475,7 @@ impl ImageAccess for Images {
     fn sample(&self, h: &Handle, coord: &[f32], lod: f32) -> [u32; 4] {
         let Some((id, view, image)) = self.view(h) else { return [0; 4] };
         if view.view_type == 3 || view.view_type == 6 {
-            self.unsupported.borrow_mut().insert("cube sampling".into());
+            self.unsupported.lock().unwrap().insert("cube sampling".into());
         }
         let s = self.sampler(h);
         let (n, arrayed) = Self::axes(view);
@@ -494,7 +548,7 @@ impl ImageAccess for Images {
         }
         let out = if int { first_int.unwrap_or([0; 4]) } else { acc.map(f32::to_bits) };
         if !int {
-            self.read.borrow_mut().entry((id, view.format)).or_insert_with(Written::new).add(out.map(f32::from_bits));
+            self.read.lock().unwrap().entry((id, view.format)).or_insert_with(Written::new).add(out.map(f32::from_bits));
         }
         out
     }
@@ -506,7 +560,7 @@ impl ImageAccess for Images {
         let c = |k: usize| if k < n { coord.get(k).copied().unwrap_or(0) } else { 0 };
         let out = self.texel(id, image, view, layer, view.base_mip + lod, c(0), c(1), c(2));
         if !is_int(view.format) {
-            self.read.borrow_mut().entry((id, view.format)).or_insert_with(Written::new).add(out.map(f32::from_bits));
+            self.read.lock().unwrap().entry((id, view.format)).or_insert_with(Written::new).add(out.map(f32::from_bits));
         }
         out
     }
@@ -537,16 +591,19 @@ impl ImageAccess for Images {
         };
         let out = [at(x0, y0 + 1), at(x0 + 1, y0 + 1), at(x0 + 1, y0), at(x0, y0)];
         if !is_int(view.format) {
-            self.read.borrow_mut().entry((id, 1000 + component)).or_insert_with(Written::new).add(out.map(f32::from_bits));
+            self.read.lock().unwrap().entry((id, 1000 + component)).or_insert_with(Written::new).add(out.map(f32::from_bits));
         } else {
             let v = out.map(|x| x as f32);
-            self.read.borrow_mut().entry((id, 2000 + component)).or_insert_with(Written::new).add(v);
+            self.read.lock().unwrap().entry((id, 2000 + component)).or_insert_with(Written::new).add(v);
         }
         out
     }
 
     fn size(&self, h: &Handle, lod: u32) -> [u32; 3] {
         self.size_of(h, lod)
+    }
+    fn levels(&self, h: &Handle) -> u32 {
+        self.view(h).map_or(0, |(_, view, _)| view.mips)
     }
 }
 
@@ -564,7 +621,7 @@ impl Images {
 
     fn write_view(&self, id: u64, view: &View, image: &Image, coord: &[i64], t: [u32; 4]) {
         let Some((bpp, ..)) = format_info(image.format) else {
-            self.unsupported.borrow_mut().insert(format!("image format {} (write)", image.format));
+            self.unsupported.lock().unwrap().insert(format!("image format {} (write)", image.format));
             return;
         };
         let (n, arrayed) = Self::axes(view);
@@ -576,12 +633,13 @@ impl Images {
             return;
         }
         let i = off + ((z as usize * e[1] as usize + y as usize) * e[0] as usize + x as usize) * bpp;
-        self.with_data(id, image, |d| {
+        self.with_data_mut(id, image, |d| {
             if i + bpp <= d.len() {
                 encode(view.format, t, &mut d[i..i + bpp]);
             }
         });
-        let mut w = self.written.borrow_mut();
+        self.touched.lock().unwrap().insert(id);
+        let mut w = self.written.lock().unwrap();
         let s = w.entry(id).or_insert_with(Written::new);
         s.offsets.push((i, view.format));
         if is_int(view.format) {
@@ -604,7 +662,7 @@ impl Images {
 }
 
 // the one image state all runs share
-pub struct Shared(pub Rc<Images>);
+pub struct Shared(pub Arc<Images>);
 
 impl ImageAccess for Shared {
     fn sample(&self, h: &Handle, coord: &[f32], lod: f32) -> [u32; 4] {
@@ -621,6 +679,9 @@ impl ImageAccess for Shared {
     }
     fn gather(&self, h: &Handle, coord: &[f32], component: u32) -> [u32; 4] {
         self.0.gather(h, coord, component)
+    }
+    fn levels(&self, h: &Handle) -> u32 {
+        self.0.levels(h)
     }
 }
 

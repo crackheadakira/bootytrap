@@ -2,8 +2,9 @@
 // paged in by GPU address (the sparse window and descriptor-bound buffers), and the images behind the bindless
 // descriptor arrays, sampled, fetched and written by format.
 
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -12,20 +13,36 @@ use std::path::PathBuf;
 use crate::model::{Frame, WriteKind};
 
 const PAGE: u64 = 65536;
+const PAGE_SHARDS: usize = 64;
+
+// the replay's current chunk: what memory a dispatch sees
+pub struct Time(AtomicU64);
+
+impl Time {
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+    pub fn set(&self, t: u64) {
+        self.0.store(t, Ordering::Relaxed)
+    }
+}
+
+type Pages = HashMap<(u64, u64), Arc<(Vec<u8>, u64)>>;
 
 pub struct Store {
     pub frame: &'static Frame,
     bufdir: PathBuf,
-    pub time: Cell<u64>,
-    pages: RefCell<HashMap<(u64, u64), (Vec<u8>, u64)>>,
+    pub time: Time,
+    // pages of memory as of a time, sharded so threads rarely wait for each other
+    pages: Vec<Mutex<Pages>>,
     // memory-level writes per memory: (time, memory offset, bytes)
     mem_writes: HashMap<u64, Vec<(u64, u64, u64, MemData)>>,
     // the window's buffers: (address, buffer)
     windows: Vec<(u64, u64)>,
     // descriptor-bound buffers: (address, buffer, offset, size)
-    pub bound: RefCell<Vec<(u64, u64, u64, u64)>>,
-    pub missing: RefCell<BTreeSet<u64>>,
-    pub unmapped: RefCell<BTreeMap<u64, u64>>,
+    pub bound: Mutex<Vec<(u64, u64, u64, u64)>>,
+    pub missing: Mutex<BTreeSet<u64>>,
+    pub unmapped: Mutex<BTreeMap<u64, u64>>,
 }
 
 #[derive(Clone)]
@@ -81,27 +98,47 @@ impl Store {
         Store {
             frame,
             bufdir,
-            time: Cell::new(0),
-            pages: RefCell::new(HashMap::new()),
+            time: Time(AtomicU64::new(0)),
+            pages: (0..PAGE_SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             mem_writes,
             windows,
-            bound: RefCell::new(Vec::new()),
-            missing: RefCell::new(BTreeSet::new()),
-            unmapped: RefCell::new(BTreeMap::new()),
+            bound: Mutex::new(Vec::new()),
+            missing: Mutex::new(BTreeSet::new()),
+            unmapped: Mutex::new(BTreeMap::new()),
         }
     }
 
+    // an export buffer out of the ZIP on first use (<x>.zip.buffers sits beside <x>.zip)
+    fn extract(&self, index: u64) {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _one = LOCK.lock().unwrap();
+        let name = format!("{index:06}");
+        if self.bufdir.join(&name).exists() {
+            return;
+        }
+        let dir = self.bufdir.to_string_lossy();
+        let Some(zip) = dir.strip_suffix(".buffers") else { return };
+        let _ = fs::create_dir_all(&self.bufdir);
+        let _ = std::process::Command::new("unzip").arg("-qq").arg("-o").arg(zip).arg(&name).arg("-d").arg(&self.bufdir).status();
+    }
+
     pub fn path(&self, index: u64) -> PathBuf {
+        if !self.bufdir.join(format!("{index:06}")).exists() {
+            self.extract(index);
+        }
         self.bufdir.join(format!("{index:06}"))
     }
 
     // bytes of an export buffer, `len` from `offset` (empty when the export left it out)
     pub fn buffer_bytes(&self, index: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
         let path = self.bufdir.join(format!("{index:06}"));
+        if !path.exists() {
+            self.extract(index);
+        }
         let mut f = fs::File::open(&path).ok()?;
         let size = f.metadata().ok()?.len();
         if size == 0 && len > 0 {
-            self.missing.borrow_mut().insert(index);
+            self.missing.lock().unwrap().insert(index);
             return None;
         }
         f.seek(SeekFrom::Start(offset)).ok()?;
@@ -110,31 +147,33 @@ impl Store {
         Some(out)
     }
 
-    fn page(&self, mem: u64, page: u64) -> std::cell::RefMut<'_, Vec<u8>> {
+    fn page(&self, mem: u64, page: u64) -> Arc<(Vec<u8>, u64)> {
         let now = self.time.get();
-        let mut pages = self.pages.borrow_mut();
-        if !pages.contains_key(&(mem, page)) {
-            let mut bytes = vec![0u8; PAGE as usize];
-            if let Some(Some((index, size))) = self.frame.memories.get(&mem).map(|m| m.snapshot)
-                && page * PAGE < size
-                && let Some(b) = self.buffer_bytes(index, page * PAGE, PAGE.min(size - page * PAGE))
-            {
-                bytes[..b.len()].copy_from_slice(&b);
+        let shard = &self.pages[((mem.wrapping_mul(31) ^ page) % PAGE_SHARDS as u64) as usize];
+        let cached = shard.lock().unwrap().get(&(mem, page)).cloned();
+        if let Some(p) = &cached
+            && p.1 >= now
+        {
+            return p.clone();
+        }
+        // a page not loaded yet, or loaded as of an earlier time: the writes since then applied onto a copy
+        let (mut bytes, from) = match cached {
+            Some(p) => (p.0.clone(), p.1),
+            None => {
+                let mut bytes = vec![0u8; PAGE as usize];
+                if let Some(Some((index, size))) = self.frame.memories.get(&mem).map(|m| m.snapshot)
+                    && page * PAGE < size
+                    && let Some(b) = self.buffer_bytes(index, page * PAGE, PAGE.min(size - page * PAGE))
+                {
+                    bytes[..b.len()].copy_from_slice(&b);
+                }
+                (bytes, 0)
             }
-            pages.insert((mem, page), (bytes, 0));
-        }
-        let entry = pages.get_mut(&(mem, page)).unwrap();
-        if entry.1 < now {
-            let from = entry.1;
-            let mut bytes = std::mem::take(&mut entry.0);
-            drop(pages);
-            self.apply(mem, page * PAGE, &mut bytes, from, now, 0);
-            pages = self.pages.borrow_mut();
-            let entry = pages.get_mut(&(mem, page)).unwrap();
-            entry.0 = bytes;
-            entry.1 = now;
-        }
-        std::cell::RefMut::map(pages, |p| &mut p.get_mut(&(mem, page)).unwrap().0)
+        };
+        self.apply(mem, page * PAGE, &mut bytes, from, now, 0);
+        let p = Arc::new((bytes, now));
+        shard.lock().unwrap().insert((mem, page), p.clone());
+        p
     }
 
     // the writes to `mem` made in [from, to) onto `buf`, which holds the memory's bytes from `lo`
@@ -202,7 +241,7 @@ impl Store {
         };
         let p = self.page(mem, moff / PAGE);
         let i = (moff % PAGE) as usize;
-        Some(u32::from_le_bytes(p[i..i + 4].try_into().unwrap()))
+        Some(u32::from_le_bytes(p.0[i..i + 4].try_into().unwrap()))
     }
 
     // a dword at a GPU address: the window, else a descriptor-bound buffer
@@ -213,17 +252,13 @@ impl Store {
             if addr - a < self.frame.buffers[&id].size {
                 let w = self.buffer_word(id, addr - a);
                 if w.is_none() {
-                    *self.unmapped.borrow_mut().entry(addr >> 16 << 16).or_default() += 1;
+                    *self.unmapped.lock().unwrap().entry(addr >> 16 << 16).or_default() += 1;
                 }
                 return w;
             }
         }
-        for &(base, buffer, offset, size) in self.bound.borrow().iter() {
-            if addr >= base && addr - base < size {
-                return self.buffer_word(buffer, offset + addr - base);
-            }
-        }
-        None
+        let hit = self.bound.lock().unwrap().iter().find(|&&(base, _, _, size)| addr >= base && addr - base < size).copied();
+        hit.and_then(|(base, buffer, offset, _)| self.buffer_word(buffer, offset + addr - base))
     }
 
     // the GPU address of console VA 0
