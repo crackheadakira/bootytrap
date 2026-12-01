@@ -16,4 +16,8 @@ void set_command_line(const std::wstring& program, const std::vector<std::wstrin
 // the first of those happens; other game threads are left running (the host process ends them when it exits).
 int run_entry(void* entry, std::size_t stack_bytes = 8u << 20);
 
+// Ends the run with `code` as if the game had called ExitProcess: run_entry returns it, and a calling game thread
+// is parked until the host exits
+[[noreturn]] void exit_run(int code);
+
 }  // namespace rt::process

@@ -42,6 +42,8 @@
 #include "diag/copy_heaps.h"
 #include "diag/bvh_probe.h"
 #include "diag/file_watch.h"
+#include "core/window_close.h"
+#include "platform/gameinput.h"
 #include "platform/pad_output.h"
 #include "platform/rpf_replace.h"
 #include "core/game_patches.h"
@@ -954,6 +956,7 @@ int wmain(int argc, wchar_t** argv) {
         bootytrap::file_watch::install(main_module.base);
         bootytrap::rpf_replace::install(main_module.base);
         bootytrap::pad_output::install(main_module.base);
+        if (run) bootytrap::window_close::install();
         bootytrap::game_patches::install(main_module.base);
         bootytrap::copy_heaps::set_image_base(main_module.base);
         bootytrap::bvh_probe::image() = main_module.base;
@@ -1048,6 +1051,7 @@ int wmain(int argc, wchar_t** argv) {
         // handlers would run against a game that has stopped) and whose last word decides the exit status.
         // ExitProcess also skips atexit, so the TLS clone cleanup registered there is run here instead.
         rt::cleanup_tls_clones();
+        rt::gameinput::quiet_outputs();
         ExitProcess(static_cast<UINT>(code));
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

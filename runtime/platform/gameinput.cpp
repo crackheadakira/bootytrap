@@ -536,6 +536,7 @@ public:
     bool ds_bluetooth = false;       // output goes as report 0x31 through the raw handle (send_ds_bluetooth)
     uint8_t ds_bt_sent[kDsEffectSize] = {};
     uint64_t ds_bt_sent_at = 0;
+    bool ds_bt_led_reset = false;    // the one LED reset a Bluetooth pad needs before it takes a colour
 
     // Raw HID (RT-175). hid is the backend's handle, null when the pad has no HID device the backend could open;
     // hid_mu serialises every call on it, from the poll thread (reads) and the title's threads (output, features).
@@ -834,6 +835,7 @@ struct State {
     bool title_lightbar_set = false;
     uint64_t title_lightbar_gen = 0;   // bumped on every change
     float title_rumble[2] = {};        // set_title_rumble: low, high frequency motor
+    bool outputs_quiet = false;        // quiet_outputs ran: nothing more goes to the pads
 };
 
 // Never destroyed: the poll thread may still run while the process exits.
@@ -1282,6 +1284,7 @@ void open_raw(Device* d, const char* path) {
     d->hid = nullptr;
     d->hid_ids = false;
     d->ds_bluetooth = false;
+    d->ds_bt_led_reset = false;
     d->raw_in.clear();
     d->raw_out.clear();
     d->raw_feature.clear();
@@ -1591,6 +1594,13 @@ void apply_effects(Device* d, uint64_t now) {
     }
 }
 
+// SDL's DualSense light bar colour for a player slot (SDL_hidapi_ps5.c, SetLedsForPlayerIndex): blue, red, green, ...
+const uint8_t* player_rgb(int player) {
+    static const uint8_t colors[7][3] = {{0x00, 0x00, 0x40}, {0x40, 0x00, 0x00}, {0x00, 0x40, 0x00}, {0x20, 0x00, 0x20},
+                                         {0x20, 0x10, 0x00}, {0x00, 0x10, 0x10}, {0x10, 0x10, 0x10}};
+    return colors[player >= 0 ? player % 7 : 0];
+}
+
 // The DualSense's Bluetooth output report: 0x31, tag/sequence 0, magic 0x10, the 47-byte effects block, and a CRC-32
 // over the HIDP header 0xA2 and the rest (SDL's own layout, SDL_hidapi_ps5.c)
 bool send_ds_bluetooth(Device* d, const uint8_t block[kDsEffectSize]) {
@@ -1610,6 +1620,10 @@ bool send_ds_bluetooth(Device* d, const uint8_t block[kDsEffectSize]) {
 
 void apply_output(Device* d, uint64_t now) {
     State& s = g();
+    {
+        std::lock_guard lock(s.mu);
+        if (s.outputs_quiet) return;
+    }
     Rumble want;
     float haptic[kHapticMotors] = {};
     {
@@ -1665,11 +1679,22 @@ void apply_output(Device* d, uint64_t now) {
         }
         {
             std::lock_guard lock(s.mu);
-            const uint8_t* rgb = s.config.lightbar_set ? s.config.lightbar : s.title_lightbar_set ? s.title_lightbar : nullptr;
+            // Once the shim has set a colour, the pad keeps it until told otherwise: the player colour then
+            const uint8_t* rgb = s.config.lightbar_set ? s.config.lightbar
+                                 : s.title_lightbar_set ? s.title_lightbar
+                                 : d->ds_bt_led_reset   ? player_rgb(d->player)
+                                                        : nullptr;
             if (rgb) {
                 block[1] |= 0x04;
                 std::memcpy(block + 44, rgb, 3);
             }
+        }
+        // After its connection light animation a Bluetooth DualSense takes a colour only once the LED state was reset
+        // (SDL_hidapi_ps5.c, HIDAPI_DriverPS5_CheckPendingLEDReset)
+        if ((block[1] & 0x04) && !d->ds_bt_led_reset) {
+            uint8_t reset[kDsEffectSize] = {};
+            reset[1] = 0x08;
+            d->ds_bt_led_reset = send_ds_bluetooth(d, reset);
         }
         const bool changed = std::memcmp(block, d->ds_bt_sent, sizeof(block)) != 0;
         if (changed || now - d->ds_bt_sent_at > kRumbleRefreshUs) {
@@ -2747,6 +2772,39 @@ void set_title_trigger_effect(int trigger, const uint8_t effect[11]) {
     std::lock_guard lock(s.mu);
     std::memcpy(s.title_effect[trigger], effect, 11);
     s.title_effect_set[trigger] = true;
+}
+
+void quiet_outputs() {
+    State& s = g();
+    std::lock_guard poll(s.poll_mu);  // the poll thread is between polls, so SDL is free
+    std::lock_guard lock(s.mu);
+    if (s.outputs_quiet) return;
+    s.outputs_quiet = true;
+    if (!s.sdl_ready) return;
+    for (Device* d : s.connected) {
+        if (!d->pad) continue;
+        if (d->ds_bluetooth) {
+            uint8_t block[kDsEffectSize] = {};
+            block[0] = 0x01 | 0x02 | 0x04 | 0x08;  // rumble 0, trigger effects given (off)
+            block[10] = block[21] = 0x05;
+            if (d->ds_bt_led_reset) {  // the colour the pad had before the shim changed it
+                block[1] = 0x04;
+                std::memcpy(block + 44, player_rgb(d->player), 3);
+            }
+            send_ds_bluetooth(d, block);
+            continue;
+        }
+        if (d->has_rumble) SDL_RumbleGamepad(d->pad, 0, 0, 0);
+        if (d->has_trigger_rumble) SDL_RumbleGamepadTriggers(d->pad, 0, 0, 0);
+        if (d->is_dualsense) {
+            uint8_t block[kDsEffectSize] = {};
+            block[0] = 0x04 | 0x08;
+            block[10] = block[21] = 0x05;
+            SDL_SendGamepadEffect(d->pad, block, sizeof block);
+            SDL_SetGamepadPlayerIndex(d->pad, d->player);
+        }
+    }
+    BT_INFO("gameinput", "outputs quieted: rumble and trigger effects off\n");
 }
 
 void set_title_rumble(int motor, float level) {
