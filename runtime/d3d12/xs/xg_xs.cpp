@@ -538,6 +538,20 @@ bool linear_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std:
     return true;
 }
 
+// The title packs small linear textures closer than the 64 KiB a resource's size is rounded to (sp431: its 1x1
+// default textures sit 4 KiB apart), so the range a texture covers at its address ends with its last subresource.
+std::uint64_t linear_extent(const D3D12_RESOURCE_DESC& desc) {
+    Computer c{};
+    c.desc = desc;
+    build_layout(c);
+    std::uint64_t end = 0;
+    for (std::uint32_t m = 0; m < c.layout.mip_levels && m < kMaxMips; ++m) {
+        const MipRecord& r = c.layout.plane[0].mip[m];
+        end = std::max(end, r.offset_bytes + r.size_bytes);
+    }
+    return end;
+}
+
 // ---- The console layout of textures the title streams into its own memory ---------------------------------------
 //
 // Streamed texture data lands in the texture's memory in the console's own layout (DirectStorage writes each archive

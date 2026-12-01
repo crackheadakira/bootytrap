@@ -960,6 +960,7 @@ void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc
     std::uint64_t offset = 0, size = 0;
     std::uint32_t row = 0, slice = 0;
     if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return;
+    if (const std::uint64_t extent = rt::xg::linear_extent(desc)) size = extent;
     TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
     t.origin = 133;
     // No reference of ours: the title frees the texture by releasing it, and the watch drops the entry then.
@@ -1130,6 +1131,7 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
         return true;
     }
     if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return false;
+    if (const std::uint64_t extent = rt::xg::linear_extent(desc)) size = extent;
     const auto find = [&] {
         ID3D12Resource* found = nullptr;
         g_title_textures.at(va, [&](TitleTextureList::iterator it) {
