@@ -45,6 +45,8 @@ pub struct Lower<'a> {
     pub(super) push: Id,
     wg_id: Id,
     local_id: Id,
+    /// A group whose last wave is partial runs padded to whole waves (LocalSize linear): its real thread count
+    pad: Option<u32>,
     lane_id: Id,
     glsl: Option<Id>,
     bootytrap: Option<Id>,
@@ -70,6 +72,8 @@ pub struct Lower<'a> {
     pub(super) emu: Option<super::emulate::Emu>,
     /// The clock features s_memtime (shaderSubgroupClock) and s_memrealtime (shaderDeviceClock) need
     pub(super) clocks: BTreeSet<&'static str>,
+    /// Whole-subgroup reductions: every invocation holds the total, as every lane does on the console
+    pub(super) reduced: HashSet<Id>,
 
     /// Per-lane compare or carry bits the current instruction produced, by the value it writes
     pub lane_defs: Vec<(Value, Id)>,
@@ -322,6 +326,13 @@ pub fn compute_module(
         push,
         wg_id,
         local_id,
+        // the console runs every wave with all its lanes, the ones past the group's threads with EXEC clear, and
+        // whole-wave code (s_or_saveexec -1, v_readlane 63) reads them
+        pad: cs.filter(|_| !emulate && src.ms.is_none()).and_then(|c| {
+            let n: u32 = c.size.iter().product();
+            let w = if src.wave64 { 64 } else { 32 };
+            (n % w != 0).then_some(n)
+        }),
         lane_id,
         glsl: None,
         bootytrap: None,
@@ -416,6 +427,7 @@ pub fn compute_module(
         flushed_f32: Default::default(),
         emu: None,
         clocks: BTreeSet::new(),
+        reduced: HashSet::new(),
     };
     let preds: Vec<usize> = l
         .console_joins
@@ -532,7 +544,13 @@ pub fn compute_module(
     match l.cs {
         Some(cs) => {
             l.m.entry_point(ExecutionModel::GLCompute, main, "main", &interface);
-            l.m.execution_mode(main, ExecutionMode::LocalSize, &cs.size);
+            match l.pad {
+                Some(n) => {
+                    let w = if l.wave64 { 64 } else { 32 };
+                    l.m.execution_mode(main, ExecutionMode::LocalSize, &[n.div_ceil(w) * w, 1, 1]);
+                }
+                None => l.m.execution_mode(main, ExecutionMode::LocalSize, &cs.size),
+            }
         }
         None if l.vert.is_some() => {
             l.m.entry_point(ExecutionModel::Vertex, main, "main", &interface);
@@ -1253,7 +1271,10 @@ impl Lower<'_> {
         let (tg_size, tid) = self.cs.map_or((false, None), |c| (c.tg_size, Some(c.tid)));
         let inputs = self.p.inputs.clone();
         let (mut wg, mut local) = (None, None);
-        let all = self.bk(true);
+        let all = match self.pad_lane() {
+            Some(pad) => self.m.value(Op::LogicalNot, self.t.bool, &[pad]),
+            None => self.bk(true),
+        };
         let (exec_lo, exec_hi) = self.ballot(all);
         for &(reg, value) in &inputs {
             let x = match reg {
@@ -1280,7 +1301,7 @@ impl Lower<'_> {
                 }
                 Reg::S(c) if tg_size && u32::from(c) == user + tgid.len() as u32 => {
                     let l = *local.get_or_insert_with(|| {
-                        self.m.value(Op::Load, self.t.v3uint, &[self.local_id])
+                        self.console_local()
                     });
                     Some(self.tg_size(l))
                 }
@@ -1294,7 +1315,7 @@ impl Lower<'_> {
                 },
                 Reg::V(c) if tid.is_some_and(|t| u32::from(c) <= t) => {
                     let l = *local.get_or_insert_with(|| {
-                        self.m.value(Op::Load, self.t.v3uint, &[self.local_id])
+                        self.console_local()
                     });
                     Some(
                         self.m
@@ -1325,7 +1346,7 @@ impl Lower<'_> {
         let size = self.cs.expect("a compute program").size;
         let pc_uint = self.m.pointer(StorageClass::PushConstant, self.t.uint);
         let wg = self.m.value(Op::Load, self.t.v3uint, &[self.wg_id]);
-        let local = self.m.value(Op::Load, self.t.v3uint, &[self.local_id]);
+        let local = self.console_local();
         let mut active = self.bk(true);
         for c in 0..3u32 {
             let member = self.u(5 + c);
@@ -1342,6 +1363,10 @@ impl Lower<'_> {
             let ok = self.bop(Op::LogicalOr, &[none, under]);
             active = self.bop(Op::LogicalAnd, &[active, ok]);
         }
+        // padding lanes stay for the whole-wave code; their EXEC bit is clear anyway
+        if let Some(pad) = self.pad_lane() {
+            active = self.bop(Op::LogicalOr, &[active, pad]);
+        }
         let (run, leave) = (self.m.id(), self.m.id());
         self.m.emit(Op::SelectionMerge, &[run, 0]);
         self.m.emit(Op::BranchConditional, &[active, run, leave]);
@@ -1354,7 +1379,7 @@ impl Lower<'_> {
     /// s_get_waveid_in_workgroup: thread i of the group is in wave i / the wave size (compute only)
     pub(super) fn wave_in_group(&mut self) -> Option<Id> {
         let [sx, sy, _] = self.cs?.size;
-        let l = self.m.value(Op::Load, self.t.v3uint, &[self.local_id]);
+        let l = self.console_local();
         let x = self.m.value(Op::CompositeExtract, self.t.uint, &[l, 0]);
         let y = self.m.value(Op::CompositeExtract, self.t.uint, &[l, 1]);
         let z = self.m.value(Op::CompositeExtract, self.t.uint, &[l, 2]);
@@ -1412,6 +1437,31 @@ impl Lower<'_> {
 
     pub(super) fn scopes_depth(&self) -> usize {
         self.scopes.len()
+    }
+
+    // LocalInvocationId as the console numbers the group's threads: from the linear index when padded
+    fn console_local(&mut self) -> Id {
+        let l = self.m.value(Op::Load, self.t.v3uint, &[self.local_id]);
+        if self.pad.is_none() {
+            return l;
+        }
+        let [sx, sy, _] = self.cs.expect("a compute program").size;
+        let i = self.m.value(Op::CompositeExtract, self.t.uint, &[l, 0]);
+        let (ksx, ksy, ksxy) = (self.u(sx), self.u(sy), self.u(sx * sy));
+        let x = self.uop(Op::UMod, &[i, ksx]);
+        let row = self.uop(Op::UDiv, &[i, ksx]);
+        let y = self.uop(Op::UMod, &[row, ksy]);
+        let z = self.uop(Op::UDiv, &[i, ksxy]);
+        self.m.value(Op::CompositeConstruct, self.t.v3uint, &[x, y, z])
+    }
+
+    // whether this invocation is a padding lane past the group's threads (None when the group is not padded)
+    fn pad_lane(&mut self) -> Option<Id> {
+        let n = self.pad?;
+        let l = self.m.value(Op::Load, self.t.v3uint, &[self.local_id]);
+        let i = self.m.value(Op::CompositeExtract, self.t.uint, &[l, 0]);
+        let k = self.u(n);
+        Some(self.bop(Op::UGreaterThanEqual, &[i, k]))
     }
 
     // This invocation's index in its group from LocalInvocationId
