@@ -38,6 +38,7 @@
 #include "core/overlay_stats.h"
 #include "diag/diag_log.h"
 #include "platform/bcpack.h"
+#include "platform/virtual_reads.h"
 #include "memory/write_tracker.h"
 #include "core/shims.h"
 #include "core/log.h"
@@ -450,6 +451,12 @@ HRESULT read_error(DWORD error) {
 
 // Reads exactly "size" bytes at "offset" of a synchronous handle into "destination".
 HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint32_t size) {
+    switch (bootytrap::virtual_reads::read(offset, destination, size, guarded_move)) {
+        case bootytrap::virtual_reads::Result::NotVirtual: break;
+        case bootytrap::virtual_reads::Result::Ok: return S_OK;
+        case bootytrap::virtual_reads::Result::Unmapped: return E_DSTORAGE_END_OF_FILE;
+        case bootytrap::virtual_reads::Result::Fault: return E_DSTORAGE_ACCESS_VIOLATION;
+    }
     LARGE_INTEGER length{};
     if (!GetFileSizeEx(handle, &length)) return HRESULT_FROM_WIN32(GetLastError());
     const uint64_t file_size = static_cast<uint64_t>(length.QuadPart);

@@ -169,6 +169,7 @@ SWITCH(LIST_PROBE, str, "log", platform, "Xbox command-list probe at slot 73: lo
 SWITCH(LOG_GAME_EVENTS, flag, "0", platform, "Log every XGameEventWrite")
 SWITCH(PACKAGED, flag, "1", platform, "XPackageIsPackagedProcess answer (0 = false)")
 SWITCH(PACKAGE_ID, str, "", platform, "Package identifier of the running game (default the built-in one)")
+SWITCH(RPF_REPLACE, str, "", platform, "<path hash>=<host file>[;...]: the host file replaces that RPF9 entry, any size")
 SWITCH(SAVE_DIR, str, "", platform, "Save folder (default %LOCALAPPDATA%/Bootytrap/saves)")
 SWITCH(UNIMPLEMENTED, str, "log", platform, "Unimplemented import policy: log, fail or stop")
 SWITCH(VK_DEVICE, str, "", platform, "Part of the Vulkan device name to use, any case (no match fails)")

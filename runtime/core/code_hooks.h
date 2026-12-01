@@ -102,6 +102,34 @@ inline uint8_t* make_result_thunk(const void* close_to, ResultFn fn, const void*
     return t;
 }
 
+// A thunk near `close_to` that jumps to `to`, for redirected rel32 calls to a function anywhere in memory
+inline uint8_t* make_jump_thunk(const void* close_to, const void* to) {
+    uint8_t* t = alloc_near(close_to, 4096);
+    if (!t) return nullptr;
+    t[0] = 0x48;
+    t[1] = 0xB8;  // mov rax, to
+    const auto v = reinterpret_cast<uint64_t>(to);
+    std::memcpy(t + 2, &v, 8);
+    t[10] = 0xFF;
+    t[11] = 0xE0;  // jmp rax
+    DWORD old = 0;
+    VirtualProtect(t, 4096, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), t, 12);
+    return t;
+}
+
+// Replaces the pointer at `slot_rva` (a vtable slot) with `with`, only when it still holds `expect`
+inline bool patch_slot(uint8_t* base, uint32_t slot_rva, const void* expect, const void* with) {
+    auto* slot = reinterpret_cast<const void**>(base + slot_rva);
+    if (*slot != expect) return false;
+    DWORD old = 0;
+    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old)) return false;
+    *slot = with;
+    DWORD ignored = 0;
+    VirtualProtect(slot, sizeof(*slot), old, &ignored);
+    return true;
+}
+
 // Points every E8/E9 rel32 in [begin, begin + size) whose target is `target` at `thunk`. The range must be writable.
 // Returns how many were rewritten.
 inline std::size_t redirect_direct_branches(uint8_t* begin, std::size_t size, const uint8_t* target,

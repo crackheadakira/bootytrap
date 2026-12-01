@@ -170,8 +170,8 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # __try. MSVC always catches it; clang-cl only with asynchronous exceptions (as for tiny_dll below). A source file
   # property, so gta6rt and dstorage_test both get it.
   set_source_files_properties(platform/dstorage.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:Clang>:/EHa>")
-  # zlib's inflate for DirectStorage requests with ZlibDecompress (RFC 1950). Only the decoder's sources are built, and
-  # SOURCE_SUBDIR keeps zlib's own CMakeLists out of the build.
+  # zlib: inflate for DirectStorage requests with ZlibDecompress (RFC 1950), deflate for replaced RPF9 entries
+  # (platform/rpf_replace.h). SOURCE_SUBDIR keeps zlib's own CMakeLists out of the build.
   enable_language(C)
   include(FetchContent)
   FetchContent_Declare(bootytrap_zlib
@@ -182,10 +182,13 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   FetchContent_MakeAvailable(bootytrap_zlib)
   add_library(gta6rt_zlib STATIC
     ${bootytrap_zlib_SOURCE_DIR}/adler32.c
+    ${bootytrap_zlib_SOURCE_DIR}/compress.c
     ${bootytrap_zlib_SOURCE_DIR}/crc32.c
+    ${bootytrap_zlib_SOURCE_DIR}/deflate.c
     ${bootytrap_zlib_SOURCE_DIR}/inffast.c
     ${bootytrap_zlib_SOURCE_DIR}/inflate.c
     ${bootytrap_zlib_SOURCE_DIR}/inftrees.c
+    ${bootytrap_zlib_SOURCE_DIR}/trees.c
     ${bootytrap_zlib_SOURCE_DIR}/zutil.c)
   target_include_directories(gta6rt_zlib PUBLIC ${bootytrap_zlib_SOURCE_DIR})
   target_compile_definitions(gta6rt_zlib PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)

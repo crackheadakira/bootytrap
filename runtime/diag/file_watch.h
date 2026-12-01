@@ -163,32 +163,6 @@ inline void* stream_open(const char* path, int read_only) {
     return stream;
 }
 
-inline uint8_t* make_jump_thunk(const void* close_to, const void* to) {
-    uint8_t* t = hooks::alloc_near(close_to, 4096);
-    if (!t) return nullptr;
-    t[0] = 0x48;
-    t[1] = 0xB8;
-    const auto v = reinterpret_cast<uint64_t>(to);
-    std::memcpy(t + 2, &v, 8);
-    t[10] = 0xFF;
-    t[11] = 0xE0;
-    DWORD old = 0;
-    VirtualProtect(t, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), t, 12);
-    return t;
-}
-
-inline bool patch_slot(uint8_t* base, uint32_t slot_rva, const void* expect, const void* with) {
-    auto* slot = reinterpret_cast<const void**>(base + slot_rva);
-    if (*slot != expect) return false;
-    DWORD old = 0;
-    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old)) return false;
-    *slot = with;
-    DWORD ignored = 0;
-    VirtualProtect(slot, sizeof(*slot), old, &ignored);
-    return true;
-}
-
 inline void load_replacements() {
     const std::string& all = sw::get(sw::FILE_REPLACE);
     for (std::size_t start = 0; start < all.size();) {
@@ -238,7 +212,7 @@ inline void install_stream(uint8_t* base) {
     g_stream_read = reinterpret_cast<StreamReadFn>(read);
     g_stream_close = reinterpret_cast<StreamCloseFn>(close);
     const auto r = hooks::redirect_image_calls(base, kStreamOpenRva, [](uint8_t* target) {
-        return make_jump_thunk(target, reinterpret_cast<const void*>(&stream_open));
+        return hooks::make_jump_thunk(target, reinterpret_cast<const void*>(&stream_open));
     });
     BT_INFO("file-dump", "stream open %s, %zu direct call(s): dump '%s', %zu replacement(s)\n",
             r.ok ? "hooked" : r.error, r.redirected, g_dump_filter ? g_dump_filter : "", replacements().size());
@@ -259,10 +233,10 @@ inline void install_watch(uint8_t* base) {
     g_open = reinterpret_cast<OpenFn>(open);
     g_entry_offset = reinterpret_cast<OffsetFn>(base + kGetEntryOffsetRva);
     const auto r = hooks::redirect_image_calls(base, kFindEntryByPathRva, [](uint8_t* target) {
-        return make_jump_thunk(target, reinterpret_cast<const void*>(&find_entry));
+        return hooks::make_jump_thunk(target, reinterpret_cast<const void*>(&find_entry));
     });
-    const bool find_slot = patch_slot(base, kFindSlotRva, find, reinterpret_cast<const void*>(&find_entry));
-    const bool open_slot = patch_slot(base, kOpenSlotRva, open, reinterpret_cast<const void*>(&open_entry));
+    const bool find_slot = hooks::patch_slot(base, kFindSlotRva, find, reinterpret_cast<const void*>(&find_entry));
+    const bool open_slot = hooks::patch_slot(base, kOpenSlotRva, open, reinterpret_cast<const void*>(&open_entry));
     BT_INFO("file-watch", "filter '%s': find %s, %zu direct call(s), vtable slots find %d open %d\n", g_filter,
             r.ok ? "hooked" : r.error, r.redirected, find_slot, open_slot);
 }
