@@ -384,14 +384,17 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
             let mut run = Run::new(&module, cfg);
             let res = run.run();
             let reads: Vec<(u64, u8)> = run.reads.borrow().iter().map(|(&a, &f)| (a, f)).collect();
-            (run.steps, res.err(), run.traced.borrow().clone(), reads)
+            let writes: Vec<u64> = run.writes.borrow().iter().copied().collect();
+            (run.steps, res.err(), run.traced.borrow().clone(), reads, writes)
         });
         let mut steps = 0u64;
         let mut errors = Vec::new();
         let mut reads = std::collections::BTreeMap::new();
-        for (g, (st, err, traced, rd)) in results {
+        let mut stores = std::collections::BTreeSet::new();
+        for (g, (st, err, traced, rd, wr)) in results {
             steps += st;
             reads.extend(rd);
+            stores.extend(wr);
             if let Some(e) = err {
                 errors.push((g, e));
             }
@@ -416,14 +419,21 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
         if std::env::var("RDC_READS").is_ok_and(|v| v == "1") {
             crate::draw::read_ranges(&reads);
         }
+        // the GPU checks only where the interpreter saw all the memory it read: a read of unmapped memory there means
+        // the GPU could address memory the job does not bind
+        let unmapped = reads.values().filter(|&&f| f == rdna2spirv::interp::READ_UNMAPPED).count();
+        let gpu_ok = unmapped == 0 && errors.is_empty();
+        if (o.gpu || o.oracle.is_some()) && !gpu_ok {
+            println!("  GPU checks skipped: {unmapped} unmapped reads, {} group errors", errors.len());
+        }
         #[allow(unused_mut)]
         let mut translated: Option<std::collections::BTreeMap<u64, Vec<u8>>> = None;
         #[cfg(feature = "gpu")]
-        if let Some(dev) = &device {
-            translated = Some(compare_on_gpu(dev, &store, &gpu, &o, &spirv, &words, heap_base, groups, &before_map, &now, &reads)?);
+        if let Some(dev) = device.as_ref().filter(|_| gpu_ok) {
+            translated = Some(compare_on_gpu(dev, &store, &gpu, &o, &spirv, &words, heap_base, groups, &before_map, &now, &job_pages(&reads, &stores))?);
         }
-        if let Some(dir) = &o.oracle {
-            if let Err(e) = compare_with_console(dir, &store, &spirv, &words, heap_base, groups, &before_map, &now, &reads, translated.as_ref()) {
+        if let Some(dir) = o.oracle.as_ref().filter(|_| gpu_ok) {
+            if let Err(e) = compare_with_console(dir, &store, &spirv, &words, heap_base, groups, &before_map, &now, &job_pages(&reads, &stores), translated.as_ref()) {
                 println!("  console code: {e}");
             }
         }
@@ -600,16 +610,12 @@ fn compare_on_gpu(
     groups: [u32; 3],
     before: &HashMap<u64, u32>,
     after: &HashMap<u64, u32>,
-    reads: &std::collections::BTreeMap<u64, u8>,
+    page_set: &std::collections::BTreeSet<u64>,
 ) -> Result<std::collections::BTreeMap<u64, Vec<u8>>, String> {
     const PAGE: u64 = 65536;
-    let written: Vec<u64> = after.iter().filter(|(a, v)| before.get(a) != Some(v)).map(|(a, _)| *a).collect();
-    let mut pages: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
     let pre = |a: u64| before.get(&a).copied().or_else(|| store.word(a)).unwrap_or(0);
-    for a in reads.keys().chain(written.iter()) {
-        let p = a & !(PAGE - 1);
-        pages.entry(p).or_insert_with(|| (0..PAGE / 4).flat_map(|k| pre(p + 4 * k).to_le_bytes()).collect());
-    }
+    let pages: std::collections::BTreeMap<u64, Vec<u8>> =
+        page_set.iter().map(|&p| (p, (0..PAGE / 4).flat_map(|k| pre(p + 4 * k).to_le_bytes()).collect())).collect();
     let t0 = std::time::Instant::now();
     let out = dev.dispatch(spirv, words, o.wave, groups, heap, &pages)?;
     let mut diffs = Vec::new();
@@ -707,7 +713,7 @@ fn compare_with_console(
     groups: [u32; 3],
     before: &HashMap<u64, u32>,
     after: &HashMap<u64, u32>,
-    reads: &std::collections::BTreeMap<u64, u8>,
+    page_set: &std::collections::BTreeSet<u64>,
     translated: Option<&std::collections::BTreeMap<u64, Vec<u8>>>,
 ) -> Result<(), String> {
     const PAGE: u64 = 65536;
@@ -722,14 +728,11 @@ fn compare_with_console(
     let wave = if meta["wave32"].as_bool().unwrap_or(false) { 32 } else { 64 };
     let written: Vec<u64> = after.iter().filter(|(a, v)| before.get(a) != Some(v)).map(|(a, _)| *a).collect();
     let pre = |a: u64| before.get(&a).copied().or_else(|| store.word(a)).unwrap_or(0);
-    let mut pages: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
-    for a in reads.keys().chain(written.iter()) {
-        let p = a & !(PAGE - 1);
-        if p < heap {
-            return Err(format!("address {a:#x} below the heap base"));
-        }
-        pages.entry(p).or_insert_with(|| (0..PAGE / 4).flat_map(|k| pre(p + 4 * k).to_le_bytes()).collect());
+    if let Some(&p) = page_set.iter().find(|&&p| p < heap) {
+        return Err(format!("page {p:#x} below the heap base: not submitted"));
     }
+    let mut pages: std::collections::BTreeMap<u64, Vec<u8>> =
+        page_set.iter().map(|&p| (p, (0..PAGE / 4).flat_map(|k| pre(p + 4 * k).to_le_bytes()).collect())).collect();
     // RDC_ORACLE_POISON=1: the dwords the interpreter wrote start as 0xCDCDCDCD, so every console store shows
     if std::env::var("RDC_ORACLE_POISON").is_ok_and(|v| v == "1") {
         for a in &written {
@@ -815,4 +818,20 @@ fn compare_with_console(
         println!("    VA {:#x}: before {b:08x} console {c:08x} ({}) translated {t:08x} ({})", a.wrapping_sub(base), f(*c), f(*t));
     }
     Ok(())
+}
+
+// the pages a GPU job maps: every page the dispatch read or stored to in the interpreter, and one guard page on either
+// side (the console code may read a little past what the translation did)
+fn job_pages(reads: &std::collections::BTreeMap<u64, u8>, stores: &std::collections::BTreeSet<u64>) -> std::collections::BTreeSet<u64> {
+    const PAGE: u64 = 65536;
+    let mut pages = std::collections::BTreeSet::new();
+    for a in reads.keys().chain(stores.iter()) {
+        let p = a & !(PAGE - 1);
+        pages.insert(p);
+        pages.insert(p.wrapping_add(PAGE));
+        if p >= PAGE {
+            pages.insert(p - PAGE);
+        }
+    }
+    pages
 }

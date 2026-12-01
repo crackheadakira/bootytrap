@@ -759,7 +759,7 @@ pub struct Config {
     pub trace: Vec<u32>,
     /// a dword of memory nothing was stored to: asked before `unmapped_zero` applies (memory paged in on demand)
     pub pager: Option<Box<dyn Fn(u64) -> Option<u32>>>,
-    /// record every PSB dword read in Run::reads
+    /// record every PSB dword read in Run::reads and every dword stored in Run::writes
     pub log_reads: bool,
     /// image contents: image operations go here (unless `stub_images`)
     pub images: Option<Box<dyn ImageAccess>>,
@@ -829,6 +829,8 @@ pub struct Run<'m> {
     pub found: std::cell::RefCell<Vec<(u64, u32, u32, u32, u32)>>,
     /// with Config::log_reads: PSB dwords read, by where they came from (READ_MEMORY, READ_PAGER, READ_UNMAPPED)
     pub reads: std::cell::RefCell<std::collections::BTreeMap<u64, u8>>,
+    /// with Config::log_reads: PSB dwords stored to (whether or not the value changed)
+    pub writes: std::cell::RefCell<std::collections::BTreeSet<u64>>,
     /// lane 0's values of Config::trace ids, in order
     pub traced: std::cell::RefCell<Vec<(u32, String)>>,
     /// indices into descriptor arrays (UniformConstant globals): binding -> (highest index, accesses)
@@ -878,6 +880,7 @@ impl<'m> Run<'m> {
             unmapped: Default::default(),
             found: Default::default(),
             reads: Default::default(),
+            writes: Default::default(),
             traced: Default::default(),
             descriptor_indices: Default::default(),
         }
@@ -1256,6 +1259,9 @@ impl<'m> Run<'m> {
     }
 
     fn mem_insert(&mut self, a: u64, v: u32) {
+        if self.cfg.log_reads {
+            self.writes.borrow_mut().insert(a);
+        }
         match &self.cfg.shared_memory {
             Some(m) => m.insert(a, v),
             None => {
