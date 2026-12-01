@@ -814,6 +814,9 @@ pub fn report_images(images: &Images, set0: Option<&crate::gpu::Set0>, image_out
         if let Ok(dir) = std::env::var("RDC_GPU_DUMP") {
             let _ = std::fs::write(Path::new(&dir).join(format!("{id}.gpu")), g);
             let _ = std::fs::write(Path::new(&dir).join(format!("{id}.interp")), &now);
+            let offs: Vec<u8> = images.journal_offsets(*id).iter().flat_map(|o| (*o as u64).to_le_bytes()).collect();
+            let _ = std::fs::write(Path::new(&dir).join(format!("{id}.wrote")), offs);
+            let _ = std::fs::write(Path::new(&dir).join(format!("{id}.before")), &before);
         }
         let img = set0.and_then(|s| s.images.iter().find(|i| i.id == *id)).unwrap();
         let bpp = crate::images::texel_bytes(img.format).unwrap_or(4);
@@ -821,10 +824,33 @@ pub fn report_images(images: &Images, set0: Option<&crate::gpu::Set0>, image_out
         let mut first = Vec::new();
         let wrote = images.journal_offsets(*id);
         let (mut w_differ, mut w_same) = (0u64, 0u64);
+        let mut w_first = Vec::new();
         for &o in &wrote {
             if o + bpp <= g.len() {
-                if g[o..o + bpp] == now[o..o + bpp] { w_same += 1 } else { w_differ += 1 }
+                if g[o..o + bpp] == now[o..o + bpp] {
+                    w_same += 1
+                } else {
+                    w_differ += 1;
+                    if w_first.len() < 6 {
+                        // the texel's place in the first subresource it falls in
+                        let at = img.regions.iter().rev().find(|r| r.2 <= o).map(|r| {
+                            let t = (o - r.2) / bpp;
+                            let w = r.3[0] as usize;
+                            format!("layer {} mip {} ({}, {})", r.0, r.1, t % w, t / w % r.3[1] as usize)
+                        });
+                        w_first.push(format!(
+                            "{}: before {:?} interpreter {:?} GPU {:?}",
+                            at.unwrap_or_default(),
+                            crate::images::decode_texel(img.format, &before[o..o + bpp]),
+                            crate::images::decode_texel(img.format, &now[o..o + bpp]),
+                            crate::images::decode_texel(img.format, &g[o..o + bpp])
+                        ));
+                    }
+                }
             }
+        }
+        for f in &w_first {
+            println!("    written: {f}");
         }
         let unpoisoned = img.regions.iter().map(|r| r.2..r.2 + (r.3[0] * r.3[1] * r.3[2]) as usize * bpp).flat_map(|r| r.step_by(bpp)).filter(|&o| o + bpp <= g.len() && g[o..o + bpp].iter().any(|&b| b != 0xab)).count();
         println!("  GPU image {id}: of {} texels the interpreter wrote, {w_same} match, {w_differ} differ; {unpoisoned} texels not 0xab", wrote.len());
