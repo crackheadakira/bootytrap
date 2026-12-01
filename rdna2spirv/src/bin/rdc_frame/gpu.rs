@@ -47,8 +47,13 @@ impl Gpu {
         }
         let (pdev, name) = chosen.ok_or("no GPU")?;
         let families = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+        // a compute-only family first: a fault there resets that queue, not the one the desktop draws with
         let want = vk::QueueFlags::COMPUTE | vk::QueueFlags::SPARSE_BINDING;
-        let family = families.iter().position(|f| f.queue_flags.contains(want)).ok_or("no compute queue with sparse binding")? as u32;
+        let family = families
+            .iter()
+            .position(|f| f.queue_flags.contains(want) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .or_else(|| families.iter().position(|f| f.queue_flags.contains(want)))
+            .ok_or("no compute queue with sparse binding")? as u32;
 
         {
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default();

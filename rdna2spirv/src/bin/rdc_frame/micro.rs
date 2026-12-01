@@ -43,6 +43,7 @@ pub fn micro(args: &[String]) -> Result<(), String> {
     let mem = Arc::new(SharedMemory::default());
     let threads = size[0] * size[1] * size[2];
     let mut errors = Vec::new();
+    let mut touched = std::collections::BTreeSet::new();
     for g in 0..groups {
         let mut cfg = Config::new(threads, wave);
         cfg.group = size;
@@ -51,10 +52,24 @@ pub fn micro(args: &[String]) -> Result<(), String> {
         cfg.unmapped_zero = true;
         cfg.push[..40].copy_from_slice(&push[..40]);
         cfg.shared_memory = Some(mem.clone());
+        cfg.log_reads = true;
         let mut run = Run::new(&module, cfg);
         if let Err(e) = run.run() {
             errors.push(e);
         }
+        touched.extend(run.reads.borrow().keys().copied());
+        touched.extend(run.writes.borrow().iter().copied());
+    }
+    // the gate: nothing goes to the GPU when the program touched memory outside the one page the jobs map
+    let (lo, hi) = (HEAP + page_va, HEAP + page_va + PAGE);
+    if let Some(&a) = touched.iter().find(|&&a| a < lo || a >= hi) {
+        return Err(format!(
+            "the program touches console VA {:#x}, outside --page {page_va:#x}: not submitted to the GPU",
+            a.wrapping_sub(HEAP)
+        ));
+    }
+    if !errors.is_empty() {
+        return Err(format!("interpreter error, not submitted to the GPU: {}", errors[0]));
     }
     let interp: Vec<u32> = (0..dwords as u64).map(|k| mem.get(HEAP + page_va + 4 * k).unwrap_or(0)).collect();
 
