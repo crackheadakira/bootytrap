@@ -39,6 +39,7 @@
 #include "diag/diag_log.h"
 #include "platform/bcpack.h"
 #include "platform/virtual_reads.h"
+#include "diag/copy_ledger.h"
 #include "memory/write_tracker.h"
 #include "core/shims.h"
 #include "core/log.h"
@@ -477,6 +478,7 @@ HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint3
             if ((error == ERROR_NOACCESS || error == ERROR_INVALID_USER_BUFFER) && retries++ < 8 &&
                 touch_pages(out + done, size - done)) {
                 bootytrap::write_tracker::prepare_write(out + done, size - done);
+                bootytrap::copy_ledger::unguard(out + done, size - done);
                 continue;
             }
             return read_error(error);
@@ -965,10 +967,12 @@ private:
             const rt::dstorage::PagesIo io = g_pages_io.load(std::memory_order_acquire);
             if (!r.DestinationPageArray || !io) return E_INVALIDARG;
             log_once("pages", "physical-page destinations are written through XMem's page sections");
+            bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, size);
             return io(r.DestinationPageArray, r.DestinationPageOffset, const_cast<uint8_t*>(data), size, true)
                        ? S_OK
                        : E_DSTORAGE_ACCESS_VIOLATION;
         }
+        bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, size);
         if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
         bootytrap::bvh_probe::note(reinterpret_cast<std::uint64_t>(r.Destination), size, "dstorage");
         if (const rt::dstorage::VaWritten written = g_va_written.load(std::memory_order_acquire))
@@ -1124,6 +1128,8 @@ private:
         } else {
             // ReadFile writes the destination from the kernel, which a guarded page would refuse (memory/write_tracker.h).
             bootytrap::write_tracker::prepare_write(r.Destination, r.SourceSize);
+            bootytrap::copy_ledger::unguard(r.Destination, r.SourceSize);
+            bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, r.SourceSize);
             hr = read_file_range(e.file->handle(), r.FileOffset, r.Destination, r.SourceSize);
         }
         if (SUCCEEDED(hr))

@@ -1,6 +1,8 @@
 // Title memory: mirrors of title-placed buffers, the title arena sync, upload blocks, slabs and title tiles.
 #include "d3d12/vk/device.h"
+#include "core/shims.h"
 #include "memory/readable.h"
+#include "diag/copy_ledger.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -80,10 +82,12 @@ void note_outside_slabs(std::uint64_t va, std::uint64_t size) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
     if (!allocations.insert(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase)).second) return;
+    const rt::memory::OwnerInfo owner = rt::memory::title_owner(va);
     BT_WARN("title memory", "the GPU reads title memory outside the slabs: VA 0x%llx + 0x%llx; allocation %p (protect "
-            "0x%lx), region %p + 0x%llx protect 0x%lx type 0x%lx\n", (unsigned long long)va, (unsigned long long)size,
-            mbi.AllocationBase, mbi.AllocationProtect, mbi.BaseAddress, (unsigned long long)mbi.RegionSize, mbi.Protect,
-            mbi.Type);
+            "0x%lx), region %p + 0x%llx protect 0x%lx type 0x%lx; %s%s%s\n", (unsigned long long)va,
+            (unsigned long long)size, mbi.AllocationBase, mbi.AllocationProtect, mbi.BaseAddress,
+            (unsigned long long)mbi.RegionSize, mbi.Protect, mbi.Type, rt::memory::owner_name(owner.owner),
+            owner.caller ? " from " : "", owner.caller ? rt::shims::module_offset(owner.caller).c_str() : "");
 }
 
 void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
@@ -99,12 +103,47 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
             if (va < m.va || va >= m.va + m.size) continue;
             const std::uint64_t offset = va - m.va;
             if (slab && (m.mirror == m.title || mirror_in_arena(m.mirror))) return;
-            copy_readable(m.mirror + offset, reinterpret_cast<std::uint64_t>(m.title) + offset,
-                          std::min(size, m.size - offset));
+            const std::uint64_t src = reinterpret_cast<std::uint64_t>(m.title) + offset, n = std::min(size, m.size - offset);
+            namespace ledger = bootytrap::copy_ledger;
+            ledger::unguard(reinterpret_cast<const void*>(src), n);
+            copy_readable(m.mirror + offset, src, n);
+            ledger::note(ledger::kMirror, n, src);
             return;
         }
     }
     if (!slab) sync_title_arena(va, size);
+}
+
+// sp399: the title leaves constants such as 0xbf800000 and 0x13f4ccccd in root view slots its shaders do not read,
+// and the tables' minimum of 64 descriptors reads past what a root signature declares; a flat cap copied the host
+// heap, the layer's own objects and Wine's stacks at those numbers, about 85 GB in 2 minutes
+void sync_title_capped(std::uint64_t va, std::uint64_t cap, const char* what, const char* who) {
+    static const bool clip = sw::get(sw::ROOT_VIEW_CLIP);
+    if (!clip) {
+        sync_title_mirror(va, cap);
+        return;
+    }
+    if (!va || !cap) return;
+    static auto& skipped = bootytrap::stats::named("title_capped.skipped");
+    static auto& clipped = bootytrap::stats::named("title_capped.clipped_bytes");
+    const std::uint64_t n = rt::memory::title_extent(va, cap);
+    if (n) {
+        if (n < cap) clipped.fetch_add(std::int64_t(cap - n), std::memory_order_relaxed);
+        sync_title_mirror(va, n);
+        return;
+    }
+    skipped.fetch_add(1, std::memory_order_relaxed);
+    // Once per host allocation (and once for addresses in none), up to 64
+    MEMORY_BASIC_INFORMATION m{};
+    VirtualQuery(reinterpret_cast<void*>(va), &m, sizeof(m));
+    static std::mutex mutex;
+    static std::unordered_set<std::uintptr_t> told;
+    {
+        std::lock_guard lock(mutex);
+        if (told.size() >= 64 || !told.insert(reinterpret_cast<std::uintptr_t>(m.AllocationBase)).second) return;
+    }
+    BT_INFO("title memory", "%s at 0x%llx is in no title memory, not copied (allocation %p type 0x%lx protect 0x%lx)%s%s\n",
+            what, static_cast<unsigned long long>(va), m.AllocationBase, m.Type, m.Protect, *who ? ": " : "", who);
 }
 
 namespace vkd {
@@ -200,15 +239,21 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
                           it->second ? "yes" : "no (taken or unreadable)");
         }
         if (!it->second) continue;
+        namespace ledger = bootytrap::copy_ledger;
+        const auto arena_copy = [&](std::uint64_t from, std::uint64_t n) {
+            ledger::unguard(reinterpret_cast<const void*>(from), n);
+            copy_readable(state->arena.mapped + from, from, n);
+            ledger::note(ledger::kArena, n, from);
+        };
         if (!watch_path(1)) {
             const std::uint64_t from = std::max(va, page * kPage), to = std::min(va + size, (page + 1) * kPage);
-            copy_readable(state->arena.mapped + from, from, to - from);
+            arena_copy(from, to - from);
             continue;
         }
         if (g_title_arena_primed.insert(page).second) {
             // The whole page once, after resetting its watch, so later copies need only the pages it reports
             title_written(page * kPage, kPage);
-            copy_readable(state->arena.mapped + page * kPage, page * kPage, kPage);
+            arena_copy(page * kPage, kPage);
             bootytrap::copy_heaps::note(bootytrap::copy_heaps::kArena, page * kPage, kPage);
             continue;
         }
@@ -216,7 +261,7 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
         const std::uint64_t from = std::max(va, page * kPage) & ~(kWatchPage - 1);
         const std::uint64_t to = (std::min(va + size, (page + 1) * kPage) + kWatchPage - 1) & ~(kWatchPage - 1);
         if (!title_written(from, to - from)) continue;
-        copy_readable(state->arena.mapped + from, from, to - from);
+        arena_copy(from, to - from);
         bootytrap::copy_heaps::note(bootytrap::copy_heaps::kArena, from, to - from);
     }
     return true;
@@ -305,6 +350,7 @@ void* title_upload_block(std::size_t bytes) {
             return nullptr;
         }
         BT_INFO("d3d12", "console list upload memory: %zu MiB at %p\n", g_upload_region >> 20, g_upload_base);
+        rt::memory::note_title_allocation(g_upload_base, g_upload_region, rt::memory::Owner::layer);
     }
     if (g_upload_next + bytes > g_upload_region) return nullptr;
     std::uint8_t* p = g_upload_base + g_upload_next;

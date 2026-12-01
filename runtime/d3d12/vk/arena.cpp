@@ -1,6 +1,7 @@
 // DeviceState's window over the GPU address arena, the arena allocator and the image memory pool.
 #include "d3d12/vk/device.h"
 #include "memory/readable.h"
+#include "diag/copy_ledger.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -97,7 +98,10 @@ void DeviceState::copy_window_page(const SectionPage& page, std::uint32_t slot) 
         bootytrap::copy_heaps::note(bootytrap::copy_heaps::kMirrorChecked, page.offset, Window::kPage);
         static thread_local std::vector<std::uint8_t> title;
         title.assign(Window::kPage, 0);
+        namespace ledger = bootytrap::copy_ledger;
+        ledger::unguard(reinterpret_cast<const void*>(page.offset), Window::kPage);
         copy_readable(title.data(), page.offset, Window::kPage);
+        ledger::note(ledger::kWindowChecked, Window::kPage, page.offset);
         const std::uint64_t hash = page_hash(title.data());
         if (const auto it = mirror_source.find(slot);
             it != mirror_source.end() && it->second.first == page.offset && it->second.second == hash) {
@@ -106,6 +110,7 @@ void DeviceState::copy_window_page(const SectionPage& page, std::uint32_t slot) 
         }
         if (recopy_check_on()) note_mirror_overwrite(page.offset, slot);
         std::memcpy(slot_mapped(slot), title.data(), Window::kPage);
+        ledger::note(ledger::kWindowCopied, Window::kPage);
         bootytrap::copy_heaps::note(bootytrap::copy_heaps::kMirrorCopied, page.offset, Window::kPage);
         mirror_source[slot] = {page.offset, hash};
         note_mirror_copied(slot);
@@ -118,6 +123,7 @@ void DeviceState::copy_window_page(const SectionPage& page, std::uint32_t slot) 
     if (!view || page.offset + Window::kPage > size) return;
     if (section_recopy_check) note_section_overwrite(page, slot, view + page.offset);
     std::memcpy(slot_mapped(slot), view + page.offset, Window::kPage);
+    bootytrap::copy_ledger::note(bootytrap::copy_ledger::kWindowSection, Window::kPage);
     if (recopy_check_on()) slot_copy_hash[slot] = page_hash(slot_mapped(slot));
     ++window.pages_copied;
 }
@@ -129,6 +135,7 @@ void DeviceState::copy_window_bytes(const SectionPage& page, std::uint32_t slot,
     const auto* view = static_cast<const std::uint8_t*>(rt::d3d12_xs::gpu_section_view(page.section, size));
     if (!view || page.offset + Window::kPage > size) return;
     std::memcpy(slot_mapped(slot) + begin, view + page.offset + begin, end - begin);
+    bootytrap::copy_ledger::note(bootytrap::copy_ledger::kWindowSection, end - begin);
     ++window.pages_copied;
 }
 

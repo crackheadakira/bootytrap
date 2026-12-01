@@ -406,6 +406,9 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
 
 // Copies [va, va + size) of a mirrored title-placed buffer from the title's pages into the memory the GPU reads.
 void sync_title_mirror(std::uint64_t va, std::uint64_t size);
+// The same for a read with no known size, `cap` bytes from `va`: with BOOTYTRAP_ROOT_VIEW_CLIP only the title memory
+// there (cut at the end of its allocation, nothing outside it). `what` and `who` name it in the log of skips.
+void sync_title_capped(std::uint64_t va, std::uint64_t cap, const char* what, const char* who = "");
 // DEBUG: logs how much of the window's bound title memory and of the mirrors submissions read (docs/sparse_gpu_va.md 6).
 void residency_report();
 // Binds `map` tiles of a sparse title texture (a reserved 2D resource of this layer) to its own device-local tiles and

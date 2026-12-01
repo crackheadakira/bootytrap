@@ -43,6 +43,7 @@
 #include "diag/bvh_probe.h"
 #include "diag/file_watch.h"
 #include "core/window_close.h"
+#include "diag/copy_ledger.h"
 #include "platform/gameinput.h"
 #include "platform/pad_output.h"
 #include "platform/rpf_replace.h"
@@ -957,6 +958,8 @@ int wmain(int argc, wchar_t** argv) {
         bootytrap::file_watch::install(main_module.base);
         bootytrap::rpf_replace::install(main_module.base);
         bootytrap::pad_output::install(main_module.base);
+        bootytrap::copy_ledger::install(main_module.base);
+        rt::memory::note_title_allocation(main_module.base, main_module.size, rt::memory::Owner::image);
         if (run) bootytrap::window_close::install();
         bootytrap::game_patches::install(main_module.base);
         bootytrap::copy_heaps::set_image_base(main_module.base);
@@ -1053,6 +1056,7 @@ int wmain(int argc, wchar_t** argv) {
         // ExitProcess also skips atexit, so the TLS clone cleanup registered there is run here instead.
         rt::cleanup_tls_clones();
         rt::gameinput::quiet_outputs();
+        bootytrap::copy_ledger::report();
         ExitProcess(static_cast<UINT>(code));
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

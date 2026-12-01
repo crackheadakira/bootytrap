@@ -1,5 +1,7 @@
 // Resource: buffer and texture creation, mapping, CPU copies and uploads; memory allocation and creation checks.
 #include "d3d12/vk/device.h"
+#include "diag/copy_ledger.h"
+#include "memory/readable.h"
 
 namespace rt::d3d12 {
 static_assert(rt::memory::kHeapNotZeroed == D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
@@ -245,6 +247,7 @@ std::mutex g_reap_mutex;
 std::vector<std::function<void()>> g_reap;
 
 Resource::~Resource() {
+    if (mapped_) rt::memory::forget_title_allocation(mapped_, rt::memory::Owner::layer_mapped);
     if (image_address_) {
         std::lock_guard ids(g_image_ids_mutex);
         if (auto it = g_image_ids.find(image_address_); it != g_image_ids.end() && it->second == this) g_image_ids.erase(it);
@@ -257,6 +260,7 @@ Resource::~Resource() {
     }
     if (accel_) {
         device_.context->unregister_acceleration_structure(gpu_va_);
+        rt::memory::forget_device_address(gpu_va_);
         if (buffer_va_ && buffer_va_ != gpu_va_) device_.context->unregister_acceleration_structure(buffer_va_);
         device_.context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::acceleration_structure, accel_);
     }
@@ -314,6 +318,7 @@ HRESULT Resource::create_buffer(D3D12_RESOURCE_STATES initial_state) {
             if (vk.vkCreateAccelerationStructureKHR(device_.info.device, &asci, nullptr, &accel_) == VK_SUCCESS) {
                 gpu_va_ = device_.arena.address + va_;
                 device_.context->register_acceleration_structure(gpu_va_, accel_);
+                rt::memory::note_device_address(gpu_va_, desc_.Width);
             }
         }
         device_.context->add_resource(id(), binding);
@@ -361,6 +366,7 @@ HRESULT Resource::create_buffer(D3D12_RESOURCE_STATES initial_state) {
     if (host) {
         if (vk.vkMapMemory(device_.info.device, memory_, 0, VK_WHOLE_SIZE, 0, &mapped_) != VK_SUCCESS)
             return E_OUTOFMEMORY;
+        rt::memory::note_title_allocation(mapped_, desc_.Width, rt::memory::Owner::layer_mapped);
         if (starts_zeroed(Origin::committed_host_buffer, heap_flags_))
             std::memset(mapped_, 0, std::size_t(desc_.Width));  // committed resources start zeroed
     }
@@ -384,6 +390,7 @@ HRESULT Resource::create_buffer(D3D12_RESOURCE_STATES initial_state) {
             const std::uint64_t as_va = vk.vkGetAccelerationStructureDeviceAddressKHR(device_.info.device, &dai);
             if (as_va) gpu_va_ = as_va;
             device_.context->register_acceleration_structure(gpu_va_, accel_);
+            rt::memory::note_device_address(gpu_va_, desc_.Width);
             if (buffer_va_ && buffer_va_ != gpu_va_)
                 device_.context->register_acceleration_structure(buffer_va_, accel_);
         }
@@ -495,6 +502,7 @@ HRESULT Resource::create_mirror_buffer(void* address) {
         // Slab memory: the window binds the title's pages there, so the title's bytes are the buffer's
         const bool slab = rt::d3d12_xs::title_slab_backed(start, desc_.Width);
         mapped_ = slab ? address : device_.arena.mapped + start;
+        if (!slab) rt::memory::note_title_allocation(mapped_, desc_.Width, rt::memory::Owner::layer_mapped);
         va_ = start;
         bootytrap::ResourceBinding binding{};
         binding.size = desc_.Width;
@@ -564,6 +572,7 @@ HRESULT Resource::create_mirror_buffer(void* address) {
     void* mirror = nullptr;
     if (vk.vkMapMemory(device_.info.device, memory_, 0, VK_WHOLE_SIZE, 0, &mirror) != VK_SUCCESS) return E_OUTOFMEMORY;
     mapped_ = mirror;
+    rt::memory::note_title_allocation(mapped_, desc_.Width, rt::memory::Owner::layer_mapped);
     va_ = start;
     if (need_bda && vk.vkGetBufferDeviceAddress) {
         VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
@@ -689,7 +698,10 @@ HRESULT Resource::create_sparse_image(const bootytrap::ResourceTiling& tiling) {
 
 HRESULT Resource::create_placed_buffer() {
     if (!device_.arena.mapped) return E_OUTOFMEMORY;
-    if (cpu_visible()) mapped_ = device_.arena.mapped + va_;
+    if (cpu_visible()) {
+        mapped_ = device_.arena.mapped + va_;
+        rt::memory::note_title_allocation(mapped_, desc_.Width, rt::memory::Owner::layer_mapped);
+    }
     if (starts_zeroed(Origin::placed_buffer, heap_flags_))
         std::memset(device_.arena.mapped + va_, 0, std::size_t(desc_.Width));  // a fresh place reads as zeroed
     bootytrap::ResourceBinding binding{};
@@ -1076,6 +1088,7 @@ HRESULT Resource::write_regions(const TextureWrite* writes, std::size_t count) {
         size += pitches[i] * r.rows * r.slices;
     }
     if (!size) return S_OK;
+    bootytrap::copy_ledger::note(bootytrap::copy_ledger::kUpload, size);
     // A deferred upload's staging is not freed by its last owner, which can be the deletion queue's drain inside
     // a queue's recording, where remove_resource would take the resource lock again (sp218 hung so): it goes to
     // reap_staging, which unregisters and frees it outside those locks
@@ -1158,6 +1171,8 @@ HRESULT Resource::cpu_copy(bool write, UINT subresource, const D3D12_BOX* box, v
     Region r{};
     if (!region(subresource, box, r)) return E_INVALIDARG;
     if (!r.rows || !r.slices) return S_OK;  // an empty box: nothing to copy
+    bootytrap::copy_ledger::note(write ? bootytrap::copy_ledger::kUpload : bootytrap::copy_ledger::kReadback,
+                                 r.row_bytes * r.rows * r.slices);
     // The pitches are not checked, as on the host runtime: rows or slices that overlap (a pitch smaller than a
     // row, or 0) are copied in order, row by row and slice by slice, so on a read the last one wins.
     if (!cpu_visible())

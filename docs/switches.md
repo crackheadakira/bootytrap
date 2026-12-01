@@ -40,6 +40,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 |---|---|---|---|
 | `BOOTYTRAP_BCPACK_DUMP` | u64 | `0` | Dump the first N BCPack requests per BC format (packed + decoded) under CAPTURE_DIR/bcpack |
 | `BOOTYTRAP_COPY_HEAPS` | flag | `0` | Sort title memory copied per submit by game heap and log totals every 5 s |
+| `BOOTYTRAP_COPY_LEDGER` | str | unset | owners: copied bytes by who allocated their title memory; touch: also guard title pages copied for the GPU until the title touches them (diag/copy_ledger.h; system calls into them fail) |
 | `BOOTYTRAP_DIAG_DIR` | str | unset | Folder for the diagnostic run's diag.log; turns the diag log and probes on |
 | `BOOTYTRAP_DIAG_FRAMES` | str | `300,600,900` | Frame numbers (comma list) logged call by call with targets dumped, under DIAG_DIR |
 | `BOOTYTRAP_FILE_DUMP` | str | unset | Path substring: write every file the game opens whose path contains it |
@@ -116,6 +117,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_HOST_IMPORT` | flag | `0` | Import title pages as host-pointer buffers instead of mirroring them |
 | `BOOTYTRAP_NO_WRITE_WATCH` | flag | `0` | Do not add write watches to title allocations (copy paths copy whole ranges) |
 | `BOOTYTRAP_PAGE_HAZARD` | flag | `1` | Slot-31 page maps without NO_HAZARD wait for prior GPU work before binding |
+| `BOOTYTRAP_ROOT_VIEW_CLIP` | flag | `0` | Copy for a root view or a table's buffer descriptor only the title memory at its VA (cut at the allocation's end), not a flat 64 KiB / 4 MiB |
 | `BOOTYTRAP_SHARED_TARGETS` | flag | `1` | GPU-written textures on slab pages share them (0: own memory) |
 | `BOOTYTRAP_SLAB_HEAPS` | str | unset | gtt: put every title memory slab in GTT (default: coherent in GTT, rest in VRAM) |
 | `BOOTYTRAP_SPARSE_TEXTURES` | flag | `1` | Make qualifying title textures sparse images bound page by page |

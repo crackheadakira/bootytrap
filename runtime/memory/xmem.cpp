@@ -37,6 +37,7 @@
 
 #include "core/shims.h"
 #include "diag/startup_trace.h"
+#include "memory/readable.h"
 #include "memory/xmem_gpu.h"
 #include "core/log.h"
 #include "core/prof.h"
@@ -102,15 +103,34 @@ void log_free(const char* api, void* p, const void* caller) {
     BT_INFO("xmem", "%s %p + 0x%zx caller %p t %llu\n", api, p, size, caller, (unsigned long long)GetTickCount64());
 }
 
+// XMemAlloc blocks noted as the title's memory (rt::memory::note_title_allocation), for the switches that ask what is
+// the title's: ROOT_VIEW_CLIP and COPY_LEDGER
+static bool track_blocks() {
+    static const bool on = bootytrap::sw::get(bootytrap::sw::ROOT_VIEW_CLIP) ||
+                           !bootytrap::sw::get(bootytrap::sw::COPY_LEDGER).empty();
+    return on;
+}
+
+static void* heap_alloc(size_t size, const void* caller) {
+    void* p = _aligned_malloc(size ? size : 1, kAlign);
+    if (track_blocks()) rt::memory::note_title_allocation(p, size ? size : 1, rt::memory::Owner::xmem_heap, caller);
+    return p;
+}
+
+static void heap_free(void* p) {
+    if (track_blocks()) rt::memory::forget_title_allocation(p);
+    _aligned_free(p);
+}
+
 void* __stdcall XMemAlloc(size_t size, uint64_t attributes) {
     note_attributes("XMemAlloc", attributes, size, _ReturnAddress());
-    return log_alloc("XMemAlloc", _aligned_malloc(size ? size : 1, kAlign), size, attributes, _ReturnAddress());
+    return log_alloc("XMemAlloc", heap_alloc(size, _ReturnAddress()), size, attributes, _ReturnAddress());
 }
 
 void __stdcall XMemFree(void* p, uint64_t attributes) {
     note_attributes("XMemFree", attributes, kNoSize, _ReturnAddress());
     log_free("XMemFree", p, _ReturnAddress());
-    _aligned_free(p);
+    heap_free(p);
 }
 
 // XMemAllocDefault / XMemFreeDefault: the GDK's own allocator, which a title's allocation hooks (the executable's
@@ -118,13 +138,13 @@ void __stdcall XMemFree(void* p, uint64_t attributes) {
 // tail-calls XMemAllocDefault (RVA 0x4deb540 -> import thunk 0x5f3fd40). Same block as XMemAlloc.
 void* __stdcall XMemAllocDefault(size_t size, uint64_t attributes) {
     note_attributes("XMemAllocDefault", attributes, size, _ReturnAddress());
-    return log_alloc("XMemAllocDefault", _aligned_malloc(size ? size : 1, kAlign), size, attributes, _ReturnAddress());
+    return log_alloc("XMemAllocDefault", heap_alloc(size, _ReturnAddress()), size, attributes, _ReturnAddress());
 }
 
 void __stdcall XMemFreeDefault(void* p, uint64_t attributes) {
     note_attributes("XMemFreeDefault", attributes, kNoSize, _ReturnAddress());
     log_free("XMemFreeDefault", p, _ReturnAddress());
-    _aligned_free(p);
+    heap_free(p);
 }
 
 // Measured call sites pass a zeroed 64-byte structure. Only the MEMORY_BASIC_INFORMATION-compatible prefix is
@@ -342,7 +362,8 @@ void* reserve_aligned(SIZE_T size, SIZE_T alignment, DWORD host_type, DWORD prot
 // XMemVirtualAlloc's and a title's VirtualAlloc's common part. `default_operation`: no MEM_RESERVE/MEM_COMMIT/MEM_RESET
 // bit means reserve and commit (XMemVirtualAlloc); a title's VirtualAlloc requires an operation, as on Win32.
 // `protect` is already in host form (host_protection).
-void* console_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, DWORD protect, bool default_operation) {
+void* console_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, DWORD protect, bool default_operation,
+                            rt::memory::Owner owner, const void* caller) {
     if (size == 0) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
@@ -414,9 +435,13 @@ void* console_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, D
     // left to the host to refuse.
     if (address == nullptr && guest_page > system_info.dwAllocationGranularity &&
         (host_type & (MEM_RESERVE | MEM_COMMIT))) {
-        return reserve_aligned(size, guest_page, host_type, protect);
+        void* p = reserve_aligned(size, guest_page, host_type, protect);
+        rt::memory::note_title_allocation(p, size, owner, caller);
+        return p;
     }
-    return VirtualAlloc(address, size, host_type, protect);
+    void* p = VirtualAlloc(address, size, host_type, protect);
+    if (host_type & MEM_RESERVE) rt::memory::note_title_allocation(p, size, owner, caller);
+    return p;
 }
 
 // gta6rt --trace FILE / stderr: the first XMemVirtualAlloc for each distinct (attributes, type, protect) word, so a
@@ -530,19 +555,23 @@ void* xmem_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, ULON
         return address;
     }
     if (!address && (operation & MEM_RESERVE) && (operation & MEM_COMMIT) && slabs_on())
-        if (void* p = physical::slab_virtual_alloc(size, allocation_type, protect)) return p;
+        if (void* p = physical::slab_virtual_alloc(size, allocation_type, protect)) {
+            rt::memory::note_title_allocation(p, size, rt::memory::Owner::slab, caller);
+            return p;
+        }
     // 64 KiB guest pages are left out: the physical-page mapper maps its views over those ranges
     const bool watch = add_watches() && !address && (operation & MEM_RESERVE) && (operation & MEM_COMMIT) &&
                        !(operation & MEM_WRITE_WATCH) && (allocation_type & kXmemPageModeMask) != kXmem64kPages;
     if (watch) {
         if (void* p = console_virtual_alloc(address, size, allocation_type | MEM_WRITE_WATCH, host_protection(protect),
-                                            true)) {
+                                            true, rt::memory::Owner::xmem_virtual, caller)) {
             std::unique_lock lock(g_watch_mutex);
             g_watched[reinterpret_cast<uintptr_t>(p)] = size;
             return p;
         }
     }
-    return console_virtual_alloc(address, size, allocation_type, host_protection(protect), true);
+    return console_virtual_alloc(address, size, allocation_type, host_protection(protect), true,
+                                 rt::memory::Owner::xmem_virtual, caller);
 }
 
 // DEBUG: BOOTYTRAP_XMEM_BUDGET=1: every 10 s, the bytes committed in the title's GPU-visible XMemVirtualAlloc
@@ -1451,7 +1480,8 @@ void* slab_virtual_alloc(SIZE_T size, DWORD allocation_type, DWORD protect) {
         BT_WARN("xmem", "no slab for %zu MiB of GPU memory (protect 0x%lx)\n", bytes >> 20, protect);
         return nullptr;
     }
-    void* const p = console_virtual_alloc(nullptr, bytes, allocation_type & ~MEM_COMMIT, PAGE_READWRITE, true);
+    void* const p = console_virtual_alloc(nullptr, bytes, allocation_type & ~MEM_COMMIT, PAGE_READWRITE, true,
+                                          rt::memory::Owner::slab, nullptr);
     if (!p || !g_slabs.map(run, p)) {
         BT_WARN("xmem", "could not alias %zu MiB of GPU memory (protect 0x%lx) at %p\n", bytes >> 20, protect, p);
         if (p) VirtualFree(p, 0, MEM_RELEASE);
@@ -1609,9 +1639,13 @@ LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_ty
     allocation_type &= ~kConsoleAllocationTags;
     protect = host_protection(protect);
     if (allocation_type & (kXmemLargePages | kXmem4MbPages)) {
-        return console_virtual_alloc(address, size, allocation_type, protect, false);
+        return console_virtual_alloc(address, size, allocation_type, protect, false, rt::memory::Owner::title_virtual,
+                                     _ReturnAddress());
     }
-    return VirtualAlloc(address, size, allocation_type, protect);
+    void* p = VirtualAlloc(address, size, allocation_type, protect);
+    if (allocation_type & MEM_RESERVE)
+        rt::memory::note_title_allocation(p, size, rt::memory::Owner::title_virtual, _ReturnAddress());
+    return p;
 }
 
 }  // namespace

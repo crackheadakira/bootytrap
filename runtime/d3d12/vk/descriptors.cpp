@@ -1,5 +1,6 @@
 // Descriptors: placed descriptor heaps, image and sampler descriptors, the bindless registry, view creation.
 #include "d3d12/vk/device.h"
+#include "diag/copy_ledger.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -304,8 +305,14 @@ void collect_table_buffers(std::uint64_t table, unsigned count, std::unordered_m
     std::vector<std::uint8_t> copy(std::size_t(count) * descriptor_size);
     static auto& scanned = bootytrap::stats::named("table_buffers.scanned_bytes");
     scanned.fetch_add(std::int64_t(copy.size()), std::memory_order_relaxed);
-    if (read_placed_title(table, copy.data(), copy.size()) == rt::memory::Source::none)
+    namespace ledger = bootytrap::copy_ledger;
+    if (read_placed_title(table, copy.data(), copy.size()) == rt::memory::Source::none) {
+        ledger::unguard(reinterpret_cast<const void*>(table), copy.size());
         copy_readable(copy.data(), table, copy.size());
+        ledger::note(ledger::kTableScan, copy.size(), table);
+    } else {
+        ledger::note(ledger::kTableScan, copy.size());
+    }
     for (unsigned i = 0; i < count; ++i) {
         std::uint32_t d[4];
         std::memcpy(d, copy.data() + std::size_t(i) * descriptor_size, sizeof(d));
@@ -324,7 +331,7 @@ void sync_table_buffers(std::uint64_t table, unsigned count) {
     BT_SECTION("sync_table_buffers");
     std::unordered_map<std::uint64_t, std::uint64_t> ranges;
     collect_table_buffers(table, count, ranges);
-    for (const auto& [base, bytes] : ranges) sync_title_mirror(base, bytes);
+    for (const auto& [base, bytes] : ranges) sync_title_capped(base, bytes, "table buffer");
 }
 
 // The buffers of every table of a submission, each synced once (sp125: the same buffers sit in many tables; 20k calls
@@ -335,7 +342,7 @@ void sync_tables_buffers(std::span<const std::pair<std::uint64_t, unsigned>> tab
     for (const auto& [table, count] : tables) collect_table_buffers(table, count, ranges);
     static auto& unique = bootytrap::stats::named("table_buffers.synced");
     unique.fetch_add(std::int64_t(ranges.size()), std::memory_order_relaxed);
-    for (const auto& [base, bytes] : ranges) sync_title_mirror(base, bytes);
+    for (const auto& [base, bytes] : ranges) sync_title_capped(base, bytes, "table buffer");
 }
 
 namespace vkd {
@@ -390,10 +397,15 @@ rt::memory::Source read_placed_title(std::uint64_t va, std::uint8_t* out, std::s
             const std::uintptr_t to = std::min<std::uintptr_t>((base + (va - start) + bytes + wt::kPage - 1) & ~(wt::kPage - 1),
                                                                base + h.bytes);
             static auto& refreshed = bootytrap::stats::named("placed_shadow.refreshed_bytes");
-            wt::sync(*h.written, std::max(from, base), to, [&](std::uintptr_t b, std::uintptr_t e) {
-                std::memcpy(h.shadow.get() + (b - base), reinterpret_cast<const void*>(b), e - b);
-                refreshed.fetch_add(std::int64_t(e - b), std::memory_order_relaxed);
-            });
+            const std::uintptr_t need = base + (va - start);
+            wt::sync(
+                *h.written, std::max(from, base), to,
+                [&](std::uintptr_t b, std::uintptr_t e) {
+                    std::memcpy(h.shadow.get() + (b - base), reinterpret_cast<const void*>(b), e - b);
+                    refreshed.fetch_add(std::int64_t(e - b), std::memory_order_relaxed);
+                    bootytrap::copy_ledger::note(bootytrap::copy_ledger::kPlacedShadow, e - b);
+                },
+                need, need + bytes);
         }
         std::memcpy(out, (h.direct ? h.shadow.get() : h.cpu) + (va - start), bytes);
         return h.direct ? Source::placed_heap_shadow : Source::placed_heap_title;
@@ -410,6 +422,7 @@ void mirror_placed(std::uintptr_t cpu, std::size_t bytes) {
         const std::size_t n = std::min(bytes, std::size_t(h.cpu + h.bytes - p));
         if (!h.direct) std::memcpy(h.arena + (p - h.cpu), p, n);
         std::memcpy(h.shadow.get() + (p - h.cpu), p, n);
+        bootytrap::copy_ledger::note(bootytrap::copy_ledger::kPlacedWrite, h.direct ? n : 2 * n);
         if (g_arena_state && g_arena_state->arena.mapped)
             watch_descriptor_write(std::uint64_t(h.arena - g_arena_state->arena.mapped) + std::uint64_t(p - h.cpu), p, n);
         return;
@@ -1561,6 +1574,7 @@ void sync_table_descriptors(std::uint64_t table, std::uint32_t count) {
             }
             std::memcpy(h.arena + at, h.cpu + at, run - at);
             std::memcpy(shadow + at, h.cpu + at, run - at);
+            bootytrap::copy_ledger::note(bootytrap::copy_ledger::kTableDescriptors, run - at);
             written.fetch_add(std::int64_t(run - at), std::memory_order_relaxed);
             at = run;
         }

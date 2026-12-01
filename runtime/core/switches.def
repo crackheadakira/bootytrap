@@ -33,6 +33,7 @@ SWITCH(SNAPSHOT_LISTS, u64, "3", capture, "How many lists SNAPSHOT_FIRST snapsho
 // diag
 SWITCH(BCPACK_DUMP, u64, "0", diag, "Dump the first N BCPack requests per BC format (packed + decoded) under CAPTURE_DIR/bcpack")
 SWITCH(COPY_HEAPS, flag, "0", diag, "Sort title memory copied per submit by game heap and log totals every 5 s")
+SWITCH(COPY_LEDGER, str, "", diag, "owners: copied bytes by who allocated their title memory; touch: also guard title pages copied for the GPU until the title touches them (diag/copy_ledger.h; system calls into them fail)")
 SWITCH(DIAG_DIR, str, "", diag, "Folder for the diagnostic run's diag.log; turns the diag log and probes on")
 
 // 600
@@ -100,6 +101,7 @@ SWITCH(WRITE_WATCH_PATHS, u64, "3", probe, "Write watch mask: 1 = arena copies, 
 // memory
 SWITCH(ARENA_LAZY, flag, "1", memory, "Back the GPU address arena in 64 MiB chunks as it is used (0: all up front)")
 SWITCH(ARENA_LOG, flag, "0", memory, "Log one line per arena VA handed out")
+SWITCH(ROOT_VIEW_CLIP, flag, "0", memory, "Copy for a root view or a table's buffer descriptor only the title memory at its VA (cut at the allocation's end), not a flat 64 KiB / 4 MiB")
 SWITCH(ARENA_MB, u64, "256", memory, "GPU address arena size in MiB (16..4095, capped by device limits)")
 SWITCH(BVH_COHERENT, flag, "1", memory, "bvh/ root UAV pages over slot 31 bound to title memory, not copied (0 keeps copies)")
 SWITCH(HEAP_DIRECT, flag, "1", memory, "Bind placed heaps' arena pages to their title slab pages, nothing copied (0 off)")
