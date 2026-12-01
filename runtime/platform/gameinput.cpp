@@ -1601,7 +1601,11 @@ bool send_ds_bluetooth(Device* d, const uint8_t block[kDsEffectSize]) {
     crc = SDL_crc32(crc, report, sizeof(report) - 4);
     std::memcpy(report + sizeof(report) - 4, &crc, 4);
     std::lock_guard lock(d->hid_mu);
-    return d->hid && d->hid_backend->write(d->hid, report, sizeof(report)) == static_cast<int>(sizeof(report));
+    if (!d->hid) return false;
+    // hidapi on Windows writes the device's longest output report, so the count can exceed the 78 bytes given
+    const int n = d->hid_backend->write(d->hid, report, sizeof(report));
+    BT_INFO_FIRST(1, "gameinput", "%s: Bluetooth effects report write returned %d\n", d->name.c_str(), n);
+    return n > 0;
 }
 
 void apply_output(Device* d, uint64_t now) {
