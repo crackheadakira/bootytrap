@@ -49,6 +49,11 @@ pub struct Images {
     pub unsupported: Mutex<BTreeSet<String>>,
     // every image a replayed write changed
     touched: Mutex<BTreeSet<u64>>,
+    // descriptor slots the shaders used (binding, index): images, then samplers
+    pub used_images: Mutex<BTreeSet<(u32, u64)>>,
+    pub used_samplers: Mutex<BTreeSet<(u32, u64)>>,
+    // while Some: (image, byte offset, bytes before) of every texel write, to rebuild the state a dispatch started from
+    journal: Mutex<Option<Vec<(u64, usize, Vec<u8>)>>>,
 }
 
 // (bytes per texel, kind): 0 unorm, 1 float, 2 uint, 3 sint, 4 srgb, 5 packed (by format)
@@ -147,6 +152,17 @@ fn f11(v: u32, mbits: u32) -> f32 {
 }
 
 // a texel as 4 dwords: floats as their bits, integers as they are
+pub fn texel_bytes(f: u32) -> Option<usize> {
+    format_info(f).map(|x| x.0).or(block_bytes(f))
+}
+
+pub fn decode_texel(f: u32, b: &[u8]) -> [f32; 4] {
+    if block_bytes(f).is_some() {
+        return [f32::NAN; 4];
+    }
+    decode(f, b).map(f32::from_bits)
+}
+
 fn decode(f: u32, b: &[u8]) -> [u32; 4] {
     let Some((bytes, kind, ch)) = format_info(f) else { return [0; 4] };
     let fb = |x: f32| x.to_bits();
@@ -287,6 +303,9 @@ impl Images {
             read: Mutex::new(HashMap::new()),
             unsupported: Mutex::new(BTreeSet::new()),
             touched: Mutex::new(BTreeSet::new()),
+            used_images: Mutex::new(BTreeSet::new()),
+            used_samplers: Mutex::new(BTreeSet::new()),
+            journal: Mutex::new(None),
         }
     }
 
@@ -323,6 +342,46 @@ impl Images {
         Some((e[0], e[1], out))
     }
 
+    /// start a dispatch: forget the slots used so far, journal texel writes
+    pub fn begin_dispatch(&self) {
+        self.used_images.lock().unwrap().clear();
+        self.used_samplers.lock().unwrap().clear();
+        *self.journal.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// an image's bytes as the replay has them now, and as they were before the journalled writes
+    pub fn bytes_now_and_before(&self, id: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+        let image = self.store.frame.images.get(&id)?;
+        let now = self.with_data(id, image, |d| d.to_vec());
+        let mut before = now.clone();
+        if let Some(j) = self.journal.lock().unwrap().as_ref() {
+            for (img, off, old) in j.iter().rev() {
+                if *img == id {
+                    before[*off..*off + old.len()].copy_from_slice(old);
+                }
+            }
+        }
+        Some((now, before))
+    }
+
+    /// byte offsets of the texels the journalled writes changed in an image
+    pub fn journal_offsets(&self, id: u64) -> BTreeSet<usize> {
+        self.journal.lock().unwrap().iter().flatten().filter(|j| j.0 == id).map(|j| j.1).collect()
+    }
+
+    /// where each (layer, mip) of an image starts in its bytes, with the mip's extent
+    pub fn layout(&self, id: u64) -> Vec<(u32, u32, usize, [u32; 3])> {
+        let Some(image) = self.store.frame.images.get(&id) else { return Vec::new() };
+        let mut out = Vec::new();
+        for layer in 0..image.layers.max(1) {
+            for mip in 0..image.mips.max(1) {
+                let (off, e) = Self::subresource(image, layer, mip);
+                out.push((layer, mip, off, e));
+            }
+        }
+        out
+    }
+
     /// image contents from a saved replay state
     pub fn restore(&self, id: u64, bytes: Vec<u8>) {
         self.data.lock().unwrap().insert(id, Arc::new(RwLock::new(bytes)));
@@ -330,6 +389,7 @@ impl Images {
     }
 
     fn view(&self, h: &Handle) -> Option<(u64, &'static View, &'static Image)> {
+        self.used_images.lock().unwrap().insert((h.binding, h.index));
         let f = self.store.frame;
         let slot = f.slot(self.set(), h.binding, h.index)?;
         let view = f.views.get(&slot.resource)?;
@@ -339,6 +399,7 @@ impl Images {
 
     fn sampler(&self, h: &Handle) -> Option<&'static Sampler> {
         let (b, i) = h.sampler?;
+        self.used_samplers.lock().unwrap().insert((b, i));
         let f = self.store.frame;
         f.samplers.get(&f.slot(self.set(), b, i)?.resource)
     }
@@ -635,6 +696,9 @@ impl Images {
         let i = off + ((z as usize * e[1] as usize + y as usize) * e[0] as usize + x as usize) * bpp;
         self.with_data_mut(id, image, |d| {
             if i + bpp <= d.len() {
+                if let Some(j) = self.journal.lock().unwrap().as_mut() {
+                    j.push((id, i, d[i..i + bpp].to_vec()));
+                }
                 encode(view.format, t, &mut d[i..i + bpp]);
             }
         });

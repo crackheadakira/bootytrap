@@ -118,7 +118,7 @@ pub fn micro(args: &[String]) -> Result<(), String> {
         let dev = crate::gpu::Gpu::new()?;
         let mut pages = BTreeMap::new();
         pages.insert(HEAP + page_va, vec![0u8; PAGE as usize]);
-        let r = dev.dispatch(&words, &push, wave, [groups, 1, 1], HEAP, &pages)?;
+        let (r, _) = dev.dispatch(&words, &push, wave, [groups, 1, 1], HEAP, &pages, None)?;
         let b = &r[&(HEAP + page_va)];
         Some((0..dwords).map(|k| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap())).collect())
     };

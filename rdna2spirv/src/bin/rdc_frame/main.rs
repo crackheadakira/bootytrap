@@ -20,6 +20,8 @@ mod draw;
 mod events;
 #[cfg(feature = "gpu")]
 mod gpu;
+#[cfg(feature = "gpu")]
+mod gpureplay;
 mod images;
 mod micro;
 mod model;
@@ -55,6 +57,16 @@ fn main() {
                 gpu_carry: args.iter().any(|a| a == "--gpu-carry"),
                 oracle: opt("--oracle").map(PathBuf::from),
             };
+            // --gpu-replay [--sample N]: the GPU runs the frame over a mirror of its memory, N interpreted groups check each dispatch
+            #[cfg(feature = "gpu")]
+            if args.iter().any(|a| a == "--gpu-replay") {
+                let sample = opt("--sample").and_then(|v| v.parse().ok()).unwrap_or(16);
+                if let Err(e) = gpureplay::replay_on_gpu(PathBuf::from(&args[2]), o, sample) {
+                    eprintln!("rdc_frame replay: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             if let Err(e) = run::replay(PathBuf::from(&args[2]), o) {
                 eprintln!("rdc_frame replay: {e}");
                 std::process::exit(1);

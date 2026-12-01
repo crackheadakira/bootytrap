@@ -121,6 +121,8 @@ pub struct Frame {
     pub set_layout: HashMap<u64, u64>,
     pub sets: HashMap<u64, Vec<Slot>>,
     pub pipelines: HashMap<u64, u64>, // compute pipeline -> shader module
+    pub pipeline_wave: HashMap<u64, u32>, // compute pipeline -> required subgroup size
+    pub module_wave: HashMap<u64, u32>,   // shader module -> required subgroup size of the stage it was created with
     pub module_code: HashMap<u64, u64>, // shader module -> buffer index of its SPIR-V
     pub writes: Vec<Write>,
     pub dispatches: Vec<Dispatch>,
@@ -233,6 +235,17 @@ impl Frame {
                 }
                 "vkCreateGraphicsPipelines" => {
                     let p = n(&c, "Pipeline");
+                    // a stage's subgroup size is in its pNext, ahead of its module
+                    let mut wave = None;
+                    for (path, v) in &c.fields {
+                        if path.ends_with("requiredSubgroupSize") {
+                            wave = v.parse().ok();
+                        } else if path.ends_with("pStages/struct/module")
+                            && let Some(w) = wave.take()
+                        {
+                            f.module_wave.insert(v.parse().unwrap_or(0), w);
+                        }
+                    }
                     let stages = each(&c, "pStages/struct/stage");
                     let modules = each(&c, "pStages/struct/module");
                     f.gfx_stages.insert(p, stages.iter().zip(modules.iter()).map(|(&s, &m)| (s as u32, m)).collect());
@@ -246,6 +259,10 @@ impl Frame {
                 }
                 "vkCreateComputePipelines" => {
                     f.pipelines.insert(n(&c, "Pipeline"), n(&c, "CreateInfo/stage/module"));
+                    if let Some(w) = c.all("requiredSubgroupSize").next().and_then(|v| v.parse().ok()) {
+                        f.pipeline_wave.insert(n(&c, "Pipeline"), w);
+                        f.module_wave.insert(n(&c, "CreateInfo/stage/module"), w);
+                    }
                 }
                 "vkCreateShaderModule" => {
                     f.module_code.insert(n(&c, "ShaderModule"), n(&c, "CreateInfo/pCode"));
