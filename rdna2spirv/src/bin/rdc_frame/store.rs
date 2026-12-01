@@ -261,6 +261,36 @@ impl Store {
         hit.and_then(|(base, buffer, offset, _)| self.buffer_word(buffer, offset + addr - base))
     }
 
+    // a 64 KiB page at a GPU address (64 KiB aligned) as the capture has it, None where nothing backs it: one memory
+    // page copied when the buffer's backing lines up with memory pages, else dword by dword
+    pub fn page_bytes(&self, addr: u64) -> Option<Vec<u8>> {
+        let k = self.windows.partition_point(|&(a, _)| a <= addr);
+        if k > 0 {
+            let (a, id) = self.windows[k - 1];
+            let b = &self.frame.buffers[&id];
+            let off = addr - a;
+            if off < b.size {
+                let backing = if let Some((m, mo)) = b.bind {
+                    Some((m, mo + off))
+                } else if b.page_size == PAGE {
+                    b.pages.get((off / PAGE) as usize).copied().flatten()
+                } else {
+                    None
+                };
+                if let Some((m, mo)) = backing
+                    && mo % PAGE == 0
+                {
+                    return Some(self.page(m, mo / PAGE).0.clone());
+                }
+            }
+        }
+        let words: Vec<Option<u32>> = (0..PAGE / 4).map(|i| self.word(addr + 4 * i)).collect();
+        if words.iter().all(|w| w.is_none()) {
+            return None;
+        }
+        Some(words.iter().flat_map(|w| w.unwrap_or(0).to_le_bytes()).collect())
+    }
+
     // the GPU address of console VA 0
     pub fn window_base(&self) -> u64 {
         self.windows.first().map(|w| w.0).unwrap_or(0)
