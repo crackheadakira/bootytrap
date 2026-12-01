@@ -5,6 +5,38 @@
 
 use std::collections::HashMap;
 
+// RDNA2SPIRV_TRACE: report undefined results (read once: the check runs per instruction)
+fn trace_undef() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RDNA2SPIRV_TRACE").is_some())
+}
+
+// SPIR-V ids and addresses as keys: a multiply-rotate hash, not SipHash (most of the interpreter's time otherwise)
+#[derive(Default, Clone, Copy)]
+pub struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+pub type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
+
 const SCOPE_SUBGROUP: u64 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +78,10 @@ pub trait ImageAccess {
     fn size(&self, image: &Handle, lod: u32) -> [u32; 3];
     /// OpImageGather: `component` of the 4 texels a bilinear sample at `coord` reads (i0j1, i1j1, i1j0, i0j0)
     fn gather(&self, image: &Handle, coord: &[f32], component: u32) -> [u32; 4];
+    /// OpImageQueryLevels: the view's mip levels
+    fn levels(&self, _image: &Handle) -> u32 {
+        1
+    }
 }
 
 /// An Input or Output variable of the entry point
@@ -60,6 +96,8 @@ pub struct Interface {
     /// Flat (or an integer type): not interpolated; NoPerspective: linear in screen space
     pub flat: bool,
     pub no_perspective: bool,
+    /// a mesh shader output per primitive (PerPrimitiveEXT on the variable or a block member)
+    pub per_primitive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -98,26 +136,29 @@ struct Inst {
 struct Function {
     params: Vec<u32>,
     blocks: Vec<(u32, Vec<Inst>)>,
-    label: HashMap<u32, usize>,
+    label: IdMap<u32, usize>,
 }
 
 pub struct Module {
-    types: HashMap<u32, Ty>,
-    consts: HashMap<u32, Val>,
-    globals: HashMap<u32, (u32, u32)>,
-    builtin: HashMap<u32, u32>,
-    offsets: HashMap<(u32, u32), u32>,
-    strides: HashMap<u32, u32>,
+    types: IdMap<u32, Ty>,
+    consts: IdMap<u32, Val>,
+    globals: IdMap<u32, (u32, u32)>,
+    builtin: IdMap<u32, u32>,
+    offsets: IdMap<(u32, u32), u32>,
+    strides: IdMap<u32, u32>,
     // a global's (descriptor set, binding)
-    sets: HashMap<u32, u32>,
-    bindings: HashMap<u32, u32>,
-    locations: HashMap<u32, u32>,
-    interp_mode: HashMap<u32, u32>,
-    funcs: HashMap<u32, Function>,
+    sets: IdMap<u32, u32>,
+    bindings: IdMap<u32, u32>,
+    locations: IdMap<u32, u32>,
+    interp_mode: IdMap<u32, u32>,
+    // variables and struct types decorated PerPrimitiveEXT
+    per_primitive: std::collections::HashSet<u32>,
+    model: u32,
+    funcs: IdMap<u32, Function>,
     func_order: Vec<u32>,
     entry: u32,
     glsl: u32,
-    types_of: HashMap<u32, u32>,
+    types_of: IdMap<u32, u32>,
 }
 
 // opcodes (SPIR-V 1.6 grammar)
@@ -293,12 +334,19 @@ const DEC_OFFSET: u32 = 35;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_LOCATION: u32 = 30;
+const DEC_PER_PRIMITIVE: u32 = 5271;
+const MODEL_MESH: u32 = 5365;
+const OP_SET_MESH_OUTPUTS: u16 = 5295;
 const SC_STORAGE_BUFFER: u32 = 12;
 const SC_INPUT: u32 = 1;
 const SC_OUTPUT: u32 = 3;
 const SC_WORKGROUP: u32 = 4;
 const SC_PUSH_CONSTANT: u32 = 9;
 const SC_UNIFORM_CONSTANT: u32 = 0;
+
+pub const READ_MEMORY: u8 = 0;
+pub const READ_PAGER: u8 = 1;
+pub const READ_UNMAPPED: u8 = 2;
 
 pub const BI_NUM_WORKGROUPS: u32 = 24;
 pub const BI_WORKGROUP_ID: u32 = 26;
@@ -315,21 +363,23 @@ impl Module {
             return Err("not a SPIR-V module".into());
         }
         let mut m = Module {
-            types: HashMap::new(),
-            consts: HashMap::new(),
-            globals: HashMap::new(),
-            builtin: HashMap::new(),
-            offsets: HashMap::new(),
-            strides: HashMap::new(),
-            sets: HashMap::new(),
-            bindings: HashMap::new(),
-            locations: HashMap::new(),
-            interp_mode: HashMap::new(),
-            funcs: HashMap::new(),
+            types: IdMap::default(),
+            consts: IdMap::default(),
+            globals: IdMap::default(),
+            builtin: IdMap::default(),
+            offsets: IdMap::default(),
+            strides: IdMap::default(),
+            sets: IdMap::default(),
+            bindings: IdMap::default(),
+            locations: IdMap::default(),
+            interp_mode: IdMap::default(),
+            per_primitive: Default::default(),
+            model: 0,
+            funcs: IdMap::default(),
             func_order: Vec::new(),
             entry: 0,
             glsl: u32::MAX,
-            types_of: HashMap::new(),
+            types_of: IdMap::default(),
         };
         let mut i = 5;
         let mut cur: Option<(u32, Function)> = None;
@@ -346,7 +396,10 @@ impl Module {
             }
             match opc {
                 op::EXT_INST_IMPORT => m.glsl = w[0],
-                op::ENTRY_POINT => m.entry = w[1],
+                op::ENTRY_POINT => {
+                    m.model = w[0];
+                    m.entry = w[1];
+                }
                 op::TYPE_VOID => {
                     m.types.insert(w[0], Ty::Void);
                 }
@@ -445,10 +498,16 @@ impl Module {
                     14 | 13 => {
                         m.interp_mode.insert(w[0], w[1]);
                     }
+                    DEC_PER_PRIMITIVE => {
+                        m.per_primitive.insert(w[0]);
+                    }
                     _ => {}
                 },
                 op::MEMBER_DECORATE if w[2] == DEC_OFFSET => {
                     m.offsets.insert((w[0], w[1]), w[3]);
+                }
+                op::MEMBER_DECORATE if w[2] == DEC_PER_PRIMITIVE => {
+                    m.per_primitive.insert(w[0]);
                 }
                 op::VARIABLE if cur.is_none() => {
                     m.globals.insert(w[1], (w[0], w[2]));
@@ -463,7 +522,7 @@ impl Module {
                         Function {
                             params: Vec::new(),
                             blocks: Vec::new(),
-                            label: HashMap::new(),
+                            label: IdMap::default(),
                         },
                     ));
                 }
@@ -526,10 +585,22 @@ impl Module {
                 components,
                 flat: int || self.interp_mode.get(&var) == Some(&14),
                 no_perspective: self.interp_mode.get(&var) == Some(&13),
+                per_primitive: self.per_primitive.contains(&var)
+                    || self.per_primitive.contains(&pointee)
+                    || matches!(self.types.get(&pointee), Some(Ty::Array(e, _)) if self.per_primitive.contains(e)),
             });
         }
         out.sort_by_key(|i| i.var);
         out
+    }
+
+    pub fn is_mesh(&self) -> bool {
+        self.model == MODEL_MESH
+    }
+
+    // Workgroup variables, and a mesh shader's outputs: one value the whole workgroup writes
+    fn shared_class(&self, sc: u32) -> bool {
+        sc == SC_WORKGROUP || (sc == SC_OUTPUT && self.model == MODEL_MESH)
     }
 
     fn const_u(&self, id: u32) -> u64 {
@@ -600,6 +671,69 @@ impl Module {
     }
 }
 
+/// Memory the workgroups of a dispatch share while they run on several threads: sharded maps, atomics serialized
+pub struct SharedMemory {
+    shards: Vec<std::sync::Mutex<IdMap<u64, u32>>>,
+    atomic: std::sync::Mutex<()>,
+}
+
+impl Default for SharedMemory {
+    fn default() -> Self {
+        SharedMemory::from_map(HashMap::new())
+    }
+}
+
+impl SharedMemory {
+    const SHARDS: u64 = 64;
+
+    pub fn from_map(map: HashMap<u64, u32>) -> SharedMemory {
+        let mut shards: Vec<IdMap<u64, u32>> = (0..Self::SHARDS).map(|_| IdMap::default()).collect();
+        for (a, v) in map {
+            shards[Self::shard(a)].insert(a, v);
+        }
+        SharedMemory { shards: shards.into_iter().map(std::sync::Mutex::new).collect(), atomic: Default::default() }
+    }
+
+    fn shard(a: u64) -> usize {
+        ((a >> 6) % Self::SHARDS) as usize
+    }
+
+    pub fn get(&self, a: u64) -> Option<u32> {
+        self.shards[Self::shard(a)].lock().unwrap().get(&a).copied()
+    }
+
+    pub fn insert(&self, a: u64, v: u32) {
+        self.shards[Self::shard(a)].lock().unwrap().insert(a, v);
+    }
+
+    pub fn remove(&self, a: u64) {
+        self.shards[Self::shard(a)].lock().unwrap().remove(&a);
+    }
+
+    pub fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().unwrap().len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// keep the dwords `keep` says yes to
+    pub fn retain(&self, keep: impl Fn(u64) -> bool) {
+        for s in &self.shards {
+            s.lock().unwrap().retain(|&a, _| keep(a));
+        }
+    }
+
+    pub fn to_map(&self) -> HashMap<u64, u32> {
+        let mut out = HashMap::new();
+        for s in &self.shards {
+            out.extend(s.lock().unwrap().iter().map(|(&a, &v)| (a, v)));
+        }
+        out
+    }
+}
+
 /// What one run of a workgroup starts from
 pub struct Config {
     pub group: [u32; 3],
@@ -610,6 +744,8 @@ pub struct Config {
     pub running: u32,
     pub push: Vec<u32>,
     pub memory: HashMap<u64, u32>,
+    /// memory shared with runs on other threads: used instead of `memory` when set
+    pub shared_memory: Option<std::sync::Arc<SharedMemory>>,
     pub max_steps: u64,
     /// memory nothing was loaded into reads as 0 and is recorded (Run::unmapped), as a GPU hang dump's unmapped pages
     pub unmapped_zero: bool,
@@ -623,6 +759,8 @@ pub struct Config {
     pub trace: Vec<u32>,
     /// a dword of memory nothing was stored to: asked before `unmapped_zero` applies (memory paged in on demand)
     pub pager: Option<Box<dyn Fn(u64) -> Option<u32>>>,
+    /// record every PSB dword read in Run::reads
+    pub log_reads: bool,
     /// image contents: image operations go here (unless `stub_images`)
     pub images: Option<Box<dyn ImageAccess>>,
     /// per lane (lane index, Input variable): the value it reads (fragment varyings, FragCoord, VertexIndex)
@@ -639,6 +777,7 @@ impl Config {
             running: threads,
             push: vec![0; 40],
             memory: HashMap::new(),
+            shared_memory: None,
             max_steps: 5_000_000,
             unmapped_zero: false,
             find: Vec::new(),
@@ -646,6 +785,7 @@ impl Config {
             stub_images: false,
             trace: Vec::new(),
             pager: None,
+            log_reads: false,
             images: None,
             lane_inputs: HashMap::new(),
         }
@@ -657,14 +797,14 @@ struct Frame {
     block: usize,
     pc: usize,
     prev: u32,
-    vals: HashMap<u32, Val>,
+    vals: IdMap<u32, Val>,
     ret_to: Option<u32>,
 }
 
 struct Lane {
     index: u32,
     frames: Vec<Frame>,
-    vars: HashMap<u32, Val>,
+    vars: IdMap<u32, Val>,
     done: bool,
     helper: bool,
 }
@@ -673,7 +813,11 @@ pub struct Run<'m> {
     m: &'m Module,
     cfg: Config,
     lanes: Vec<Lane>,
-    shared: HashMap<u32, Val>,
+    shared: IdMap<u32, Val>,
+    // a function's place in the module (positions compare by it)
+    rank: IdMap<u32, usize>,
+    /// OpSetMeshOutputsEXT: (vertices, primitives)
+    pub mesh_counts: Option<(u32, u32)>,
     pub steps: u64,
     /// lane steps by subgroup
     pub wave_steps: Vec<u64>,
@@ -683,6 +827,8 @@ pub struct Run<'m> {
     pub unmapped: std::cell::RefCell<std::collections::BTreeMap<u64, (u32, u32, u32)>>,
     /// loads of a Config::find value: (address, value, lane, function, block label), the first 256
     pub found: std::cell::RefCell<Vec<(u64, u32, u32, u32, u32)>>,
+    /// with Config::log_reads: PSB dwords read, by where they came from (READ_MEMORY, READ_PAGER, READ_UNMAPPED)
+    pub reads: std::cell::RefCell<std::collections::BTreeMap<u64, u8>>,
     /// lane 0's values of Config::trace ids, in order
     pub traced: std::cell::RefCell<Vec<(u32, String)>>,
     /// indices into descriptor arrays (UniformConstant globals): binding -> (highest index, accesses)
@@ -691,9 +837,9 @@ pub struct Run<'m> {
 
 impl<'m> Run<'m> {
     pub fn new(m: &'m Module, cfg: Config) -> Run<'m> {
-        let mut shared = HashMap::new();
+        let mut shared = IdMap::default();
         for (&v, &(_, sc)) in &m.globals {
-            if sc == SC_WORKGROUP {
+            if m.shared_class(sc) {
                 let ty = m.globals[&v].0;
                 let pointee = match m.types.get(&ty) {
                     Some(Ty::Pointer(_, t)) => *t,
@@ -710,10 +856,10 @@ impl<'m> Run<'m> {
                     block: 0,
                     pc: 0,
                     prev: 0,
-                    vals: HashMap::new(),
+                    vals: IdMap::default(),
                     ret_to: None,
                 }],
-                vars: HashMap::new(),
+                vars: IdMap::default(),
                 done: false,
                 helper: false,
             })
@@ -724,11 +870,14 @@ impl<'m> Run<'m> {
             cfg,
             lanes,
             shared,
+            rank: m.func_order.iter().enumerate().map(|(k, &f)| (f, k)).collect(),
+            mesh_counts: None,
             steps: 0,
             wave_steps: vec![0; waves],
             block_steps: HashMap::new(),
             unmapped: Default::default(),
             found: Default::default(),
+            reads: Default::default(),
             traced: Default::default(),
             descriptor_indices: Default::default(),
         }
@@ -748,6 +897,11 @@ impl<'m> Run<'m> {
         self.lanes[lane].helper
     }
 
+    /// a workgroup-wide variable (Workgroup, or a mesh shader's Output) after the run
+    pub fn shared_var(&self, var: u32) -> Val {
+        self.shared.get(&var).cloned().unwrap_or(Val::Undef)
+    }
+
     /// the memory after the run (with its stores), for the run after it
     pub fn into_memory(self) -> HashMap<u64, u32> {
         self.cfg.memory
@@ -758,38 +912,41 @@ impl<'m> Run<'m> {
         self.lanes[l]
             .frames
             .iter()
-            .map(|f| {
-                let fo = self
-                    .m
-                    .func_order
-                    .iter()
-                    .position(|&x| x == f.func)
-                    .unwrap_or(0);
-                (fo, f.block, f.pc)
-            })
+            .map(|f| (self.rank.get(&f.func).copied().unwrap_or(0), f.block, f.pc))
             .collect()
     }
 
     pub fn run(&mut self) -> Result<(), String> {
-        loop {
-            let live: Vec<usize> = (0..self.lanes.len())
-                .filter(|&l| !self.lanes[l].done)
-                .collect();
-            if live.is_empty() {
-                return Ok(());
+        // lanes by position: each step runs the lanes at the earliest one and puts back only those
+        let mut queue: std::collections::BTreeMap<Vec<(usize, usize, usize)>, Vec<usize>> = Default::default();
+        let mut live_n = 0usize;
+        for l in 0..self.lanes.len() {
+            if !self.lanes[l].done {
+                queue.entry(self.position(l)).or_default().push(l);
+                live_n += 1;
             }
+        }
+        loop {
+            let Some(first) = queue.keys().next().cloned() else {
+                return Ok(());
+            };
             self.steps += 1;
             if self.steps > self.cfg.max_steps {
                 return Err("step limit".into());
             }
-            let pos: Vec<_> = live.iter().map(|&l| self.position(l)).collect();
-            let min = pos.iter().min().unwrap().clone();
-            let at: Vec<usize> = live
-                .iter()
-                .zip(&pos)
-                .filter(|(_, p)| **p == min)
-                .map(|(&l, _)| l)
-                .collect();
+            let mut key = first;
+            // a workgroup barrier holds its lanes until every live wave has a lane there; the waves still on their way
+            // (further in program order, about to end or to loop back to it) run first
+            if self.is_workgroup_barrier(queue[&key][0])? {
+                let live: Vec<usize> = queue.values().flatten().copied().collect();
+                if self.barrier_waits(&queue[&key], &live)?
+                    && let Some(next) = queue.keys().nth(1).cloned()
+                {
+                    key = next;
+                }
+            }
+            let mut at = queue.remove(&key).unwrap();
+            at.sort_unstable();
             let inst = self.inst(at[0]).clone();
             let f = self.lanes[at[0]].frames.last().unwrap();
             let label = self.m.funcs[&f.func].blocks[f.block].0;
@@ -799,14 +956,37 @@ impl<'m> Run<'m> {
                 self.wave_steps[w] += 1;
             }
             if is_sync(inst.op) {
-                self.sync(&at, &inst, live.len())?;
-                continue;
+                self.sync(&at, &inst, live_n)?;
+            } else {
+                for &l in &at {
+                    self.step(l)
+                        .map_err(|e| format!("{e} (opcode {} {:?}, lane {l})", inst.op, inst.w))?;
+                }
             }
             for &l in &at {
-                self.step(l)
-                    .map_err(|e| format!("{e} (opcode {} {:?}, lane {l})", inst.op, inst.w))?;
+                if self.lanes[l].done {
+                    live_n -= 1;
+                } else {
+                    queue.entry(self.position(l)).or_default().push(l);
+                }
             }
         }
+    }
+
+    fn is_workgroup_barrier(&self, l: usize) -> Result<bool, String> {
+        let inst = self.inst(l);
+        Ok(inst.op == op::CONTROL_BARRIER && self.s(l, inst.w[0])? != SCOPE_SUBGROUP)
+    }
+
+    // lanes at a workgroup-scope barrier that some live wave has not reached
+    fn barrier_waits(&self, at: &[usize], live: &[usize]) -> Result<bool, String> {
+        let inst = self.inst(at[0]);
+        if inst.op != op::CONTROL_BARRIER || self.s(at[0], inst.w[0])? == SCOPE_SUBGROUP {
+            return Ok(false);
+        }
+        let wave = |l: usize| self.lanes[l].index / self.cfg.subgroup.max(1);
+        let arrived: std::collections::HashSet<u32> = at.iter().map(|&l| wave(l)).collect();
+        Ok(live.iter().any(|&l| !arrived.contains(&wave(l))))
     }
 
     fn inst(&self, l: usize) -> &Inst {
@@ -912,7 +1092,7 @@ impl<'m> Run<'m> {
 
     fn read_var(&self, l: usize, var: u32) -> Val {
         let (_, sc) = self.m.globals.get(&var).copied().unwrap_or((0, 0));
-        let v = if sc == SC_WORKGROUP {
+        let v = if self.m.shared_class(sc) {
             self.shared.get(&var)
         } else {
             self.lanes[l].vars.get(&var)
@@ -975,8 +1155,22 @@ impl<'m> Run<'m> {
                 if a % 4 != 0 {
                     return Err(format!("unaligned PSB access at {a:#x}"));
                 }
-                match self.cfg.memory.get(&a) {
-                    Some(&w) => {
+                let stored = match &self.cfg.shared_memory {
+                    Some(m) => m.get(a),
+                    None => self.cfg.memory.get(&a).copied(),
+                };
+                if self.cfg.log_reads {
+                    let from = if stored.is_some() {
+                        READ_MEMORY
+                    } else if self.cfg.pager.as_ref().and_then(|p| p(a)).is_some() {
+                        READ_PAGER
+                    } else {
+                        READ_UNMAPPED
+                    };
+                    self.reads.borrow_mut().insert(a, from);
+                }
+                match stored {
+                    Some(w) => {
                         if self.cfg.find.contains(&w) && self.found.borrow().len() < 256 {
                             let f = self.lanes[l].frames.last().unwrap();
                             let label = self.m.funcs[&f.func].blocks[f.block].0;
@@ -1049,7 +1243,7 @@ impl<'m> Run<'m> {
                 let (_, sc) = self.m.globals.get(var).copied().unwrap_or((0, 0));
                 let mut root = self.read_var(l, *var);
                 set_path(&mut root, path, v)?;
-                if sc == SC_WORKGROUP {
+                if self.m.shared_class(sc) {
                     self.shared.insert(*var, root);
                 } else {
                     self.lanes[l].vars.insert(*var, root);
@@ -1061,18 +1255,27 @@ impl<'m> Run<'m> {
         }
     }
 
+    fn mem_insert(&mut self, a: u64, v: u32) {
+        match &self.cfg.shared_memory {
+            Some(m) => m.insert(a, v),
+            None => {
+                self.cfg.memory.insert(a, v);
+            }
+        }
+    }
+
     fn store_bytes(&mut self, addr: u64, ty: u32, v: Val) -> Result<(), String> {
         if addr % 4 != 0 {
             return Err(format!("unaligned PSB store at {addr:#x}"));
         }
         match (self.m.types.get(&ty).cloned(), v) {
             (Some(Ty::Int(64, _)) | Some(Ty::Float(64)), Val::S(x)) => {
-                self.cfg.memory.insert(addr, x as u32);
-                self.cfg.memory.insert(addr + 4, (x >> 32) as u32);
+                self.mem_insert(addr, x as u32);
+                self.mem_insert(addr + 4, (x >> 32) as u32);
                 Ok(())
             }
             (_, Val::S(x)) => {
-                self.cfg.memory.insert(addr, x as u32);
+                self.mem_insert(addr, x as u32);
                 Ok(())
             }
             (Some(_), Val::C(parts)) => {
@@ -1182,7 +1385,7 @@ impl<'m> Run<'m> {
             op::UNREACHABLE => return Err("OpUnreachable reached".into()),
             op::FUNCTION_CALL => {
                 let callee = &m.funcs[&w[2]];
-                let mut vals = HashMap::new();
+                let mut vals = IdMap::default();
                 for (k, &p) in callee.params.iter().enumerate() {
                     vals.insert(p, self.get(l, w[3 + k])?);
                 }
@@ -1221,7 +1424,7 @@ impl<'m> Run<'m> {
             _ => {
                 let v = self.value(l, &inst)?;
                 if let Some((id, v)) = v {
-                    if std::env::var_os("RDNA2SPIRV_TRACE").is_some()
+                    if trace_undef()
                         && has_undef(&v)
                         && inst.op != op::UNDEF
                     {
@@ -1387,6 +1590,11 @@ impl<'m> Run<'m> {
                     if n == 1 { Val::S(s[0] as u64) } else { Val::C(s[..n.min(3)].iter().map(|&x| Val::S(x as u64)).collect()) },
                 )))
             }
+            // OpImageQueryLevels
+            106 => {
+                let img = handle(self.get(l, w[2])?)?;
+                Ok(Some((w[1], Val::S(images.levels(&img) as u64))))
+            }
             o => Err(format!("image opcode {o} is not modelled")),
         }
     }
@@ -1408,6 +1616,15 @@ impl<'m> Run<'m> {
         }
         if inst.op == 5381 {
             return Ok(Some((w[1], Val::S(self.lanes[l].helper as u64))));
+        }
+        if inst.op == OP_SET_MESH_OUTPUTS {
+            let count = |v: Val| match v {
+                Val::S(x) => Ok(x as u32),
+                _ => Err("undefined mesh output count".to_string()),
+            };
+            let counts = (count(self.get(l, w[0])?)?, count(self.get(l, w[1])?)?);
+            self.mesh_counts = Some(counts);
+            return Ok(None);
         }
         match inst.op {
             op::UNDEF => out(m.undef_of(ty)),
@@ -1605,6 +1822,8 @@ impl<'m> Run<'m> {
                 let Val::P(p) = self.get(l, w[2])? else {
                     return Err("atomic on a non-pointer".into());
                 };
+                let shared = self.cfg.shared_memory.clone();
+                let _serial = shared.as_ref().map(|m| m.atomic.lock().unwrap());
                 let (bits, _, _) = m.scalar(ty);
                 let old = match self.load(l, &p)? {
                     Val::S(x) => x,
@@ -1671,6 +1890,66 @@ impl<'m> Run<'m> {
     // the subgroup operations and barriers: every lane at this instruction answers together
     fn sync(&mut self, at: &[usize], inst: &Inst, live: usize) -> Result<(), String> {
         let m = self.m;
+        // OpImageSampleImplicitLod: the LOD from the quad's coordinate differences (fine), then an explicit-LOD sample
+        if inst.op == 87 {
+            let w = &inst.w;
+            let coords = |s: &Self, l: usize| -> Result<Vec<f32>, String> {
+                Ok(match s.get(l, w[3])? {
+                    Val::S(x) => vec![f32::from_bits(x as u32)],
+                    Val::C(p) => p.into_iter().map(|x| if let Val::S(x) = x { f32::from_bits(x as u32) } else { 0.0 }).collect(),
+                    _ => vec![0.0],
+                })
+            };
+            let mut results = Vec::new();
+            for &l in at {
+                let me = self.lanes[l].index as usize;
+                let base = me & !3;
+                let (x, y) = (me & 1, (me >> 1) & 1);
+                let lane_at = |k: usize| (0..self.lanes.len()).find(|&o| self.lanes[o].index as usize == base + k && at.contains(&o)).unwrap_or(l);
+                let c = |k: usize| coords(self, lane_at(k));
+                let (c00, c10) = (c(y * 2)?, c(y * 2 + 1)?);
+                let (c0, c1) = (c(x)?, c(2 + x)?);
+                let img = match self.get(l, w[2])? {
+                    Val::H(h) => h,
+                    v => return Err(format!("image operand is not an image handle: {v:?}")),
+                };
+                let images = self.cfg.images.as_ref().unwrap();
+                let size = images.size(&img, 0);
+                let len = |a: &[f32], b: &[f32]| {
+                    a.iter().zip(b).zip(size.iter()).map(|((p, q), s)| ((q - p) * *s as f32).powi(2)).sum::<f32>().sqrt()
+                };
+                let rho = len(&c00, &c10).max(len(&c0, &c1));
+                let mut lod = if rho > 0.0 { rho.log2() } else { -16.0 };
+                let mut coord = coords(self, l)?;
+                if let Some(&mask) = w.get(4) {
+                    let mut k = 5;
+                    if mask & 1 != 0 {
+                        lod += f32::from_bits(self.s(l, w[k])? as u32);
+                        k += 1;
+                    }
+                    if mask & 0x18 != 0 {
+                        let off: Vec<i64> = match self.get(l, w[k])? {
+                            Val::S(v) => vec![v as u32 as i32 as i64],
+                            Val::C(p) => p.into_iter().map(|v| if let Val::S(v) = v { v as u32 as i32 as i64 } else { 0 }).collect(),
+                            _ => vec![],
+                        };
+                        let mip = lod.max(0.0).round() as u32;
+                        for (k, d) in off.iter().enumerate().take(coord.len()) {
+                            let n = (size.get(k).copied().unwrap_or(1) >> mip).max(1) as f32;
+                            coord[k] += *d as f32 / n;
+                        }
+                    }
+                }
+                let t = images.sample(&img, &coord, lod);
+                results.push(Val::C(t.iter().map(|&x| Val::S(x as u64)).collect()));
+            }
+            for (k, &l) in at.iter().enumerate() {
+                self.set(l, w[1], results[k].clone());
+                self.advance(l);
+            }
+            let _ = live;
+            return Ok(());
+        }
         // OpDPdx/OpDPdy/OpFwidth (Fine, Coarse): lanes are 2x2 quads, lane = quad * 4 + y * 2 + x
         if (207..=215).contains(&inst.op) {
             let w = &inst.w;
@@ -1715,8 +1994,13 @@ impl<'m> Run<'m> {
         }
         if inst.op == op::CONTROL_BARRIER {
             let scope = self.s(at[0], inst.w[0])?;
+            // a barrier waits for waves: lanes masked off in a wave that reached it do not hold it
             if scope != SCOPE_SUBGROUP && at.len() != live {
-                return Err("a workgroup barrier not reached by every invocation".into());
+                let wave = |l: usize| self.lanes[l].index / self.cfg.subgroup.max(1);
+                let arrived: std::collections::HashSet<u32> = at.iter().map(|&l| wave(l)).collect();
+                if (0..self.lanes.len()).any(|l| !self.lanes[l].done && !arrived.contains(&wave(l))) {
+                    return Err("a workgroup barrier not reached by every wave".into());
+                }
             }
             for &l in at {
                 self.advance(l);
@@ -1908,13 +2192,14 @@ fn has_result_type(o: u16) -> bool {
         | op::ATOMIC_STORE
         | op::LABEL
         | op::FUNCTION
-        | op::FUNCTION_END => false,
+        | op::FUNCTION_END
+        | OP_SET_MESH_OUTPUTS => false,
         o => o >= op::LOAD,
     }
 }
 
 fn is_sync(o: u16) -> bool {
-    o == op::CONTROL_BARRIER || (op::GROUP_ELECT..=op::GROUP_QUAD_SWAP).contains(&o) || (207..=215).contains(&o)
+    o == op::CONTROL_BARRIER || (op::GROUP_ELECT..=op::GROUP_QUAD_SWAP).contains(&o) || (207..=215).contains(&o) || o == 87
 }
 
 fn ballot_bits(v: &Val) -> Result<u128, String> {
