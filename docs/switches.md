@@ -117,6 +117,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_HOST_IMPORT` | flag | `0` | Import title pages as host-pointer buffers instead of mirroring them |
 | `BOOTYTRAP_NO_WRITE_WATCH` | flag | `0` | Do not add write watches to title allocations (copy paths copy whole ranges) |
 | `BOOTYTRAP_PAGE_HAZARD` | flag | `1` | Slot-31 page maps without NO_HAZARD wait for prior GPU work before binding |
+| `BOOTYTRAP_RETIRED_KEYS_ALIAS` | flag | `0` | A title texture replaced at its address keeps its T# keys, pointed at the replacement (the console T# reads what is there now) |
 | `BOOTYTRAP_ROOT_VIEW_CLIP` | flag | `0` | Copy for a root view or a table's buffer descriptor only the title memory at its VA (cut at the allocation's end), not a flat 64 KiB / 4 MiB |
 | `BOOTYTRAP_SHARED_TARGETS` | flag | `1` | GPU-written textures on slab pages share them (0: own memory) |
 | `BOOTYTRAP_SLAB_HEAPS` | str | unset | gtt: put every title memory slab in GTT (default: coherent in GTT, rest in VRAM) |

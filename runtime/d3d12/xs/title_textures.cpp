@@ -184,6 +184,7 @@ TitleTextureList g_title_textures;
 struct RetiredTexture {
     ID3D12Resource* resource;
     std::uint64_t after_present, after_execute, after_ms;
+    std::uint64_t va = 0;  // replaced by another texture at this console address (0: its pages went)
 };
 std::vector<RetiredTexture> g_retired_textures;  // under g_title_textures_mutex
 // Presents alone are too slow a clock while loading (sp39: 0.2 to 0.9 a second, so retired textures waited up to 40 s
@@ -205,7 +206,13 @@ void retire_overlapping_textures(std::uint64_t va, std::uint64_t size) {
         if (t.va != va && (t.size < kPage || size < kPage)) continue;
         if (t.resource && t.owned)
             g_retired_textures.push_back({t.resource, now + kRetireAfterPresents, executes + kRetireAfterExecutes,
-                                          ms + kRetireAfterMs});
+                                          ms + kRetireAfterMs, t.va});
+        static const bool log_retire = sw::get(sw::LOG_TITLE_TARGETS);
+        if (log_retire)
+            BT_INFO("title targets", "retired 0x%llx (%llux%u format %u, image 0x%llx): replaced by a texture at 0x%llx "
+                    "size 0x%llx\n", (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
+                    unsigned(t.desc.Format), (unsigned long long)(t.resource ? d3d12::image_address_of(t.resource) : 0),
+                    (unsigned long long)va, (unsigned long long)size);
         g_title_textures.erase(it);
     }
 }
@@ -216,13 +223,35 @@ void release_retired_textures() {
     const std::uint64_t executes = bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed);
     const std::uint64_t ms = GetTickCount64();
     std::vector<ID3D12Resource*> release;
+    std::vector<std::tuple<ID3D12Resource*, ID3D12Resource*, std::uint64_t>> aliases;  // (old, replacement, va)
+    static const bool alias_keys = sw::get(sw::RETIRED_KEYS_ALIAS);
     {
         std::lock_guard lock(g_title_textures_mutex);
         std::erase_if(g_retired_textures, [&](const RetiredTexture& r) {
             if (r.after_present > now && (r.after_execute > executes || r.after_ms > ms)) return false;
             release.push_back(r.resource);
+            if (alias_keys && r.va) {
+                ID3D12Resource* replacement = nullptr;
+                g_title_textures.at(r.va, [&](TitleTextureList::iterator it) {
+                    if (it->va == r.va && it->resource && !replacement) replacement = it->resource;
+                });
+                if (replacement) {
+                    replacement->AddRef();
+                    aliases.push_back({r.resource, replacement, r.va});
+                }
+            }
             return true;
         });
+    }
+    // The title may still hold the old T# (a copy in a table it wrote once): the console reads the address, so the
+    // old key finds the texture there now rather than the fallback
+    for (const auto& [old_resource, replacement, va] : aliases) {
+        std::uint64_t from = 0, to = 0;
+        const bool done = d3d12::alias_retired_texture(old_resource, replacement, from, to);
+        BT_INFO_FIRST(64, "retired keys", "title texture at 0x%llx: image 0x%llx's T# keys %s image 0x%llx\n",
+                      (unsigned long long)va, (unsigned long long)from, done ? "now find" : "have no view of",
+                      (unsigned long long)to);
+        replacement->Release();
     }
     for (ID3D12Resource* r : release) r->Release();
     static std::atomic<std::uint64_t> released{0};
@@ -731,6 +760,12 @@ void refresh_title_textures() {
             if (t.resource && t.owned)
                 g_retired_textures.push_back({t.resource, presents + kRetireAfterPresents,
                                               executes + kRetireAfterExecutes, now + kRetireAfterMs});
+            static const bool log_retire = sw::get(sw::LOG_TITLE_TARGETS);
+            if (log_retire)
+                BT_INFO("title targets", "retired 0x%llx (%llux%u format %u, image 0x%llx): its pages were unmapped\n",
+                        (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
+                        unsigned(t.desc.Format),
+                        (unsigned long long)(t.resource ? d3d12::image_address_of(t.resource) : 0));
             return true;
         });
     }
@@ -1166,6 +1201,11 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                      static_cast<unsigned long long>(va), static_cast<unsigned long long>(desc.Width), desc.Height,
                      static_cast<unsigned>(desc.Format), desc.MipLevels, static_cast<unsigned>(title_desc.Layout),
                      static_cast<unsigned long>(hr));
+        static const bool log_made = sw::get(sw::LOG_TITLE_TARGETS);
+        if (log_made && SUCCEEDED(hr))
+            BT_INFO("title targets", "slot 70 texture at 0x%llx: %llux%u format %u, image 0x%llx\n",
+                    (unsigned long long)va, (unsigned long long)desc.Width, desc.Height, unsigned(desc.Format),
+                    (unsigned long long)d3d12::image_address_of(resource));
         if (FAILED(hr)) return false;
         TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
         t.origin = 70;

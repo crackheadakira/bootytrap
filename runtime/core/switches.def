@@ -110,6 +110,7 @@ SWITCH(HEAP_SHADOW_TRACK, flag, "1", memory, "Direct heaps' shadows take the tit
 SWITCH(HOST_IMPORT, flag, "0", memory, "Import title pages as host-pointer buffers instead of mirroring them")
 SWITCH(NO_WRITE_WATCH, flag, "0", memory, "Do not add write watches to title allocations (copy paths copy whole ranges)")
 SWITCH(PAGE_HAZARD, flag, "1", memory, "Slot-31 page maps without NO_HAZARD wait for prior GPU work before binding")
+SWITCH(RETIRED_KEYS_ALIAS, flag, "0", memory, "A title texture replaced at its address keeps its T# keys, pointed at the replacement (the console T# reads what is there now)")
 SWITCH(SHARED_TARGETS, flag, "1", memory, "GPU-written textures on slab pages share them (0: own memory)")
 SWITCH(SLAB_HEAPS, str, "", memory, "gtt: put every title memory slab in GTT (default: coherent in GTT, rest in VRAM)")
 SWITCH(SPARSE_TEXTURES, flag, "1", memory, "Make qualifying title textures sparse images bound page by page")
