@@ -42,6 +42,7 @@
 #include "diag/copy_heaps.h"
 #include "diag/bvh_probe.h"
 #include "diag/file_watch.h"
+#include "platform/pad_output.h"
 #include "platform/rpf_replace.h"
 #include "core/game_patches.h"
 #include "core/mods.h"
@@ -952,6 +953,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         bootytrap::file_watch::install(main_module.base);
         bootytrap::rpf_replace::install(main_module.base);
+        bootytrap::pad_output::install(main_module.base);
         bootytrap::game_patches::install(main_module.base);
         bootytrap::copy_heaps::set_image_base(main_module.base);
         bootytrap::bvh_probe::image() = main_module.base;

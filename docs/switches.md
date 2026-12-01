@@ -57,7 +57,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_LOG` | str | `debug` | Runtime log floor: error, warn, info or debug |
 | `BOOTYTRAP_LOG_TITLE_TARGETS` | flag | `0` | Log each GPU-written texture placed at title memory and whether it is shared |
 | `BOOTYTRAP_PE_SAMPLE_HZ` | u64 | `0` | PE stack sampler rate in samples per second (0 off) |
-| `BOOTYTRAP_REPORTS` | flag | `0` | Periodic diagnostic reports: boot timeline, memory/VRAM sampler, texture and window breakdowns, compile waits |
+| `BOOTYTRAP_REPORTS` | flag | `0` | Periodic diagnostic reports: boot timeline, memory/VRAM sampler, texture and window breakdowns, compile waits, pad output histogram |
 | `BOOTYTRAP_RESIDENCY_REPORT` | flag | `0` | Log the layer's residency report every 10 s |
 | `BOOTYTRAP_SKIP_INT3` | flag | `0` | With --trace: log each guest int3 once per address and step over it |
 | `BOOTYTRAP_STACKS` | str | unset | Seconds after launch (comma list) to print every thread's unwound stack |
@@ -211,7 +211,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_AUTO_PRESS` | str | unset | Scripted presses BUTTON@seconds (comma list; A B X Y START BACK), 200 ms each |
 | `BOOTYTRAP_CLIP_CURSOR` | flag | `0` | Keep the cursor inside the focused game window (raw input only) |
 | `BOOTYTRAP_DS_LIGHTBAR` | str | unset | DualSense light bar: RRGGBB or off (unset keeps SDL's player colour) |
-| `BOOTYTRAP_DS_TRIGGERS` | str | `rumble` | DualSense adaptive triggers: off (or 0), rumble or resistance |
+| `BOOTYTRAP_DS_TRIGGERS` | str | `game` | DualSense adaptive triggers: game (its own effects, else rumble), rumble, resistance or off (0) |
 | `BOOTYTRAP_DS_TRIGGER_FREQ` | u64 | `30` | DualSense trigger rumble frequency in Hz (1..255) |
 | `BOOTYTRAP_DS_TRIGGER_GAIN` | f64 | `1` | DualSense trigger effect strength scale (0..4) |
 | `BOOTYTRAP_GAMEINPUT_THREAD` | flag | `1` | Poll input on a background thread (0: only from poll()) |
