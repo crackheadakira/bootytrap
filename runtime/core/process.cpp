@@ -333,6 +333,8 @@ int run_entry(void* entry, size_t stack_bytes) {
     return g_exit_code.load();
 }
 
+void exit_run(int code) { end_run(code); }
+
 }  // namespace rt::process
 
 namespace {

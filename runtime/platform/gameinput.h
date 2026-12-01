@@ -60,6 +60,9 @@ void poll();
 // bar colour is used unless BOOTYTRAP_DS_LIGHTBAR is set; `set` false gives the pad its player colour back.
 void set_title_trigger_effect(int trigger, const uint8_t effect[11]);
 void set_title_lightbar(bool set, uint8_t r, uint8_t g, uint8_t b);
+// Rumble and trigger effects off on every pad, and nothing sent after this; for the end of the run (the pads
+// keep trigger effects until told otherwise)
+void quiet_outputs();
 // A rumble floor for motor 0 (low frequency) or 1 (high frequency), 0..1, under what the title sets (tests)
 void set_title_rumble(int motor, float level);
 
