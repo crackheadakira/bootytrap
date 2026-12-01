@@ -91,11 +91,23 @@ pub struct Draw {
     pub sets: Vec<u64>,
     pub push: Vec<u8>,
     pub vertex_count: u32,
+    pub instance_count: u32,
     pub first_vertex: u32,
     pub first_instance: u32,
+    // vkCmdDrawIndirect: buffer, offset, draw count, stride
+    pub indirect: Option<(u64, u64, u32, u32)>,
     pub color_views: Vec<u64>,
+    pub depth_view: u64,
     pub viewport: [f32; 4],
     pub area: [u32; 4],
+    pub mesh: Option<MeshTasks>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MeshTasks {
+    Groups([u32; 3]),
+    // buffer, offset, draw count, stride
+    Indirect(u64, u64, u32, u32),
 }
 
 #[derive(Default)]
@@ -138,7 +150,7 @@ impl Frame {
         let mut push_bytes: HashMap<u64, Vec<(u32, u64)>> = HashMap::new();
         let mut gpipeline: HashMap<u64, u64> = HashMap::new();
         let mut gsets: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut targets: HashMap<u64, (Vec<u64>, [u32; 4])> = HashMap::new();
+        let mut targets: HashMap<u64, (Vec<u64>, u64, [u32; 4])> = HashMap::new();
         let mut viewport: HashMap<u64, [f32; 4]> = HashMap::new();
         let mut draw_push: HashMap<u64, Vec<(u32, u64)>> = HashMap::new();
         chunks(xml, |c| {
@@ -361,31 +373,52 @@ impl Frame {
                 }
                 "vkCmdBeginRendering" => {
                     let views = each(&c, "pColorAttachments/struct/imageView");
+                    let depth = n(&c, "pRenderingInfo/pDepthAttachment/imageView");
                     let area = [
                         n(&c, "pRenderingInfo/renderArea/offset/x") as u32,
                         n(&c, "pRenderingInfo/renderArea/offset/y") as u32,
                         n(&c, "pRenderingInfo/renderArea/extent/width") as u32,
                         n(&c, "pRenderingInfo/renderArea/extent/height") as u32,
                     ];
-                    targets.insert(cb, (views, area));
+                    targets.insert(cb, (views, depth, area));
                 }
                 "vkCmdSetViewport" => {
                     let fl = |k: &str| c.all(k).next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
                     viewport.insert(cb, [fl("/x"), fl("/y"), fl("/width"), fl("/height")]);
                 }
-                "vkCmdDraw" => {
-                    let (views, area) = targets.get(&cb).cloned().unwrap_or_default();
+                "vkCmdDraw" | "vkCmdDrawIndirect" | "vkCmdDrawMeshTasksEXT" | "vkCmdDrawMeshTasksIndirectEXT" => {
+                    let (views, depth, area) = targets.get(&cb).cloned().unwrap_or_default();
+                    let mesh = match c.name.as_str() {
+                        "vkCmdDrawMeshTasksEXT" => Some(MeshTasks::Groups([
+                            n(&c, "groupCountX") as u32,
+                            n(&c, "groupCountY") as u32,
+                            n(&c, "groupCountZ") as u32,
+                        ])),
+                        "vkCmdDrawMeshTasksIndirectEXT" => Some(MeshTasks::Indirect(
+                            n(&c, "buffer"),
+                            n(&c, "offset"),
+                            n(&c, "drawCount") as u32,
+                            n(&c, "stride") as u32,
+                        )),
+                        _ => None,
+                    };
                     f.draws.push(Draw {
                         at: c.index,
                         pipeline: gpipeline.get(&cb).copied().unwrap_or(0),
                         sets: gsets.get(&cb).cloned().unwrap_or_default(),
                         push: Vec::new(),
                         vertex_count: n(&c, "vertexCount") as u32,
+                        instance_count: (n(&c, "instanceCount") as u32).max(1),
                         first_vertex: n(&c, "firstVertex") as u32,
                         first_instance: n(&c, "firstInstance") as u32,
+                        indirect: (c.name == "vkCmdDrawIndirect").then(|| {
+                            (n(&c, "buffer"), n(&c, "offset"), n(&c, "count") as u32, n(&c, "stride") as u32)
+                        }),
                         color_views: views,
+                        depth_view: depth,
                         viewport: viewport.get(&cb).copied().unwrap_or([0.0, 0.0, area[2] as f32, area[3] as f32]),
                         area,
+                        mesh,
                     });
                     draw_push.insert(c.index, push.get(&cb).cloned().unwrap_or_default().into_iter().map(|(s, b)| (s as u32, b)).collect());
                 }

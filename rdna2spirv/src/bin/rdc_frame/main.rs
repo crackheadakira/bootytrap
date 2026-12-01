@@ -4,13 +4,24 @@
 //   rdc_frame events <capture.zip.xml> <shaders dir> <out.tsv>
 //       the frame's commands in recorded order, pipelines named after the translated shaders their modules hash to
 //   rdc_frame replay <capture.zip.xml> <chunk>[,<chunk>...] [--groups A-B] [--wave 32|64] [--trace ID,ID] [--max-steps N]
-//       the dispatches recorded at those chunk indices run in the SPIR-V interpreter, in order, from the frame's state
+//                    [--save STATE] [--load STATE]
+//       the dispatches and draws recorded at those chunk indices run in the SPIR-V interpreter, in order, from the
+//       frame's state, workgroups on RDC_THREADS threads (every core by default); --save writes the replayed memory
+//       and images after the list, --load starts from such a file (chunks up to its last are skipped); --gpu (a build
+//       with --features gpu) also runs each dispatch on the GPU from the same memory and compares what both wrote,
+//       --gpu-carry goes on from the GPU's result; --oracle <shaders dir> runs the console's own program of each FSPX
+//       dispatch on the GPU (tools/hw_oracle/hw_replay_drm, RDC_ORACLE_BIN, RDC_DRM_NODE) and compares
 //   rdc_frame peek <capture.zip.xml> <chunk> <console VA hex> [descriptors]
 //       32-byte descriptors at that VA as of the chunk, each looked up in the descriptor hash table
+//   rdc_frame dump <capture.zip.xml> <chunk> <GPU address hex> [dwords]
+//       memory at a GPU address as of the chunk (capture contents and CPU writes, no replayed GPU writes)
 
 mod draw;
 mod events;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod images;
+mod micro;
 mod model;
 mod peek;
 mod run;
@@ -38,6 +49,11 @@ fn main() {
                 wave: opt("--wave").and_then(|v| v.parse().ok()).unwrap_or(64),
                 trace: list(opt("--trace")).into_iter().map(|x| x as u32).collect(),
                 max_steps: opt("--max-steps").and_then(|v| v.parse().ok()).unwrap_or(50_000_000),
+                load: opt("--load").map(PathBuf::from),
+                save: opt("--save").map(PathBuf::from),
+                gpu: args.iter().any(|a| a == "--gpu" || a == "--gpu-carry"),
+                gpu_carry: args.iter().any(|a| a == "--gpu-carry"),
+                oracle: opt("--oracle").map(PathBuf::from),
             };
             if let Err(e) = run::replay(PathBuf::from(&args[2]), o) {
                 eprintln!("rdc_frame replay: {e}");
@@ -49,6 +65,30 @@ fn main() {
             let n = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(16);
             if let Err(e) = peek::peek(PathBuf::from(&args[2]), args[3].parse().unwrap_or(0), hex(&args[4]), n) {
                 eprintln!("rdc_frame peek: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("micro") if args.len() >= 3 => {
+            if let Err(e) = micro::micro(&args[1..]) {
+                eprintln!("rdc_frame micro: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("image") if args.len() >= 6 => {
+            let fmt = args.get(6).and_then(|v| v.parse().ok());
+            if let Err(e) = peek::image(PathBuf::from(&args[2]), args[3].parse().unwrap_or(0), args[4].parse().unwrap_or(0), &args[5], fmt) {
+                eprintln!("rdc_frame image: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("images") if args.len() >= 3 => {
+            let _ = peek::list_images(PathBuf::from(&args[2]), args.get(3).and_then(|v| v.parse().ok()).unwrap_or(1600));
+        }
+        Some("dump") if args.len() >= 5 => {
+            let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0);
+            let n = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(64);
+            if let Err(e) = peek::dump(PathBuf::from(&args[2]), args[3].parse().unwrap_or(0), hex(&args[4]), n) {
+                eprintln!("rdc_frame dump: {e}");
                 std::process::exit(1);
             }
         }
