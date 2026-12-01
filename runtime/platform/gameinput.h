@@ -20,8 +20,9 @@ bool add_ref_if_live(std::atomic<Count>& refs) {
     return n != 0;
 }
 
-// How the impulse-trigger motors (GameInputRumbleParams::leftTrigger/rightTrigger) reach a DualSense.
-enum class DsTriggerMode { Off, Rumble, Resistance };
+// How the impulse-trigger motors (GameInputRumbleParams::leftTrigger/rightTrigger) reach a DualSense. Game: the
+// title's own trigger effects (set_title_trigger_effect) on a trigger it has set one for, Rumble on the other.
+enum class DsTriggerMode { Off, Rumble, Resistance, Game };
 
 // The keyboard pad: one extra virtual gamepad driven by the keyboard. Focused reads keys only while a window of this
 // process is in the foreground; Always reads them whatever has focus (console tools such as gameinput_probe).
@@ -32,7 +33,7 @@ struct Config {
     // whatever is in use; unset or auto follows the devices.
     std::optional<bootytrap::InputFamily> prompts;
     uint32_t prompts_switch_ms = 300;  // BOOTYTRAP_PROMPTS_SWITCH_MS, 0..2000: shortest time between two changes
-    DsTriggerMode ds_triggers = DsTriggerMode::Rumble;  // BOOTYTRAP_DS_TRIGGERS=off|rumble|resistance
+    DsTriggerMode ds_triggers = DsTriggerMode::Game;  // BOOTYTRAP_DS_TRIGGERS=off|rumble|resistance|game
     float ds_trigger_gain = 1.0f;                       // BOOTYTRAP_DS_TRIGGER_GAIN, 0..4, scales the effect strength
     float mouse_sensitivity = 1.0f;                     // BOOTYTRAP_MOUSE_SENSITIVITY, 0.1..10, scales mouse movement
     uint8_t ds_trigger_frequency = 30;                  // BOOTYTRAP_DS_TRIGGER_FREQ, Hz for the rumble mode, 1..255
@@ -53,6 +54,12 @@ void reload_config();
 // owns them. With the background thread on (the default) this runs every 2 ms by itself; with it off
 // (BOOTYTRAP_GAMEINPUT_THREAD=0) a test calls it, always from the same thread, because SDL's joystick calls must be.
 void poll();
+
+// The title's own DualSense output, from its pad output commands (platform/pad_output.h). `effect` is the 11-byte
+// trigger block of the DualSense output report, trigger 0 is L2 and 1 is R2; used with DsTriggerMode::Game. The light
+// bar colour is used unless BOOTYTRAP_DS_LIGHTBAR is set; `set` false gives the pad its player colour back.
+void set_title_trigger_effect(int trigger, const uint8_t effect[11]);
+void set_title_lightbar(bool set, uint8_t r, uint8_t g, uint8_t b);
 
 // Number of gamepads currently open by the backend (tests, gameinput_probe).
 int connected_count();

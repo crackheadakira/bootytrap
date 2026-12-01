@@ -284,7 +284,7 @@ line is logged when it takes effect); tracking goes on underneath, so clearing i
 
 | variable | default | effect |
 |---|---|---|
-| `BOOTYTRAP_DS_TRIGGERS` | `rumble` | DualSense trigger effects: `off`, `rumble` or `resistance` (above) |
+| `BOOTYTRAP_DS_TRIGGERS` | `game` | DualSense trigger effects: `game` (the title's own adaptive-trigger effects from its pad output commands, `runtime/platform/pad_output.h`, and `rumble` on a trigger it has set none for), `off`, `rumble` or `resistance` (above) |
 | `BOOTYTRAP_DS_TRIGGER_GAIN` | `1` | scales the trigger level before it becomes an effect, 0..4 |
 | `BOOTYTRAP_DS_TRIGGER_FREQ` | `30` | vibration frequency of the `rumble` mode, 1..255 |
 | `BOOTYTRAP_DS_LIGHTBAR` | unset | `RRGGBB` (hex) sets the DualSense/DualShock 4 lightbar when the pad connects; `off` turns it dark; unset keeps SDL's player colour |

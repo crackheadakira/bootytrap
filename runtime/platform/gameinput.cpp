@@ -145,7 +145,8 @@ rt::gameinput::Config read_config() {
     const std::string t = env("BOOTYTRAP_DS_TRIGGERS");
     if (t == "off" || t == "0") c.ds_triggers = rt::gameinput::DsTriggerMode::Off;
     else if (t == "resistance") c.ds_triggers = rt::gameinput::DsTriggerMode::Resistance;
-    else if (!t.empty() && t != "rumble") BT_INFO("gameinput", "BOOTYTRAP_DS_TRIGGERS=%s unknown, using rumble\n", t.c_str());
+    else if (t == "rumble") c.ds_triggers = rt::gameinput::DsTriggerMode::Rumble;
+    else if (!t.empty() && t != "game") BT_INFO("gameinput", "BOOTYTRAP_DS_TRIGGERS=%s unknown, using game\n", t.c_str());
     if (const std::string g = env("BOOTYTRAP_DS_TRIGGER_GAIN"); !g.empty())
         c.ds_trigger_gain = std::clamp(static_cast<float>(std::atof(g.c_str())), 0.0f, 4.0f);
     if (const std::string g = env("BOOTYTRAP_MOUSE_SENSITIVITY"); !g.empty())
@@ -531,6 +532,7 @@ public:
     uint64_t last_reading_us = 0;  // for the motion cadence: readings stream at ~125 Hz on pads with sensors
     uint64_t motors_sent_at = 0, triggers_sent_at = 0, battery_at = 0;
     bool ds_sent_once = false;
+    uint64_t lightbar_gen_sent = 0;  // State::title_lightbar_gen last applied
 
     // Raw HID (RT-175). hid is the backend's handle, null when the pad has no HID device the backend could open;
     // hid_mu serialises every call on it, from the poll thread (reads) and the title's threads (output, features).
@@ -823,6 +825,11 @@ struct State {
     bool sdl_ready = false, sdl_failed = false;
     bool thread_started = false;
     std::atomic<DWORD> delivering_thread{0};  // written by the delivering thread, read unlocked by UnregisterCallback
+    uint8_t title_effect[2][11] = {};  // set_title_trigger_effect: L2, R2
+    bool title_effect_set[2] = {};
+    uint8_t title_lightbar[3] = {};    // set_title_lightbar
+    bool title_lightbar_set = false;
+    uint64_t title_lightbar_gen = 0;   // bumped on every change
 };
 
 // Never destroyed: the poll thread may still run while the process exits.
@@ -1605,6 +1612,11 @@ void apply_output(Device* d, uint64_t now) {
             uint8_t right[11], left[11];
             ds_effect(want.right, right);
             ds_effect(want.left, left);
+            if (s.config.ds_triggers == rt::gameinput::DsTriggerMode::Game) {
+                std::lock_guard lock(s.mu);
+                if (s.title_effect_set[0]) std::memcpy(left, s.title_effect[0], 11);
+                if (s.title_effect_set[1]) std::memcpy(right, s.title_effect[1], 11);
+            }
             if (!d->ds_sent_once || std::memcmp(right, o.ds_right, 11) || std::memcmp(left, o.ds_left, 11)) {
                 uint8_t block[kDsEffectSize] = {};
                 block[0] = 0x04 | 0x08;  // valid flags: right and left trigger effect
@@ -1617,7 +1629,24 @@ void apply_output(Device* d, uint64_t now) {
                 }
             }
         }
-    } else if (d->has_trigger_rumble) {
+    }
+    if (d->is_dualsense && !s.config.lightbar_set) {
+        bool set;
+        uint8_t rgb[3];
+        uint64_t gen;
+        {
+            std::lock_guard lock(s.mu);
+            set = s.title_lightbar_set;
+            std::memcpy(rgb, s.title_lightbar, 3);
+            gen = s.title_lightbar_gen;
+        }
+        if (gen != d->lightbar_gen_sent) {
+            if (set) SDL_SetGamepadLED(d->pad, rgb[0], rgb[1], rgb[2]);
+            else SDL_SetGamepadPlayerIndex(d->pad, d->player);
+            d->lightbar_gen_sent = gen;
+        }
+    }
+    if (!d->is_dualsense && d->has_trigger_rumble) {
         const uint16_t l = to_u16(want.left), r = to_u16(want.right);
         const bool stale = (l || r) && now - d->triggers_sent_at > kRumbleRefreshUs;
         if (l != o.left || r != o.right || stale) {
@@ -2629,6 +2658,24 @@ HRESULT WINAPI GameInputCreate(IGameInput** out) {
 }  // namespace
 
 namespace rt::gameinput {
+
+void set_title_trigger_effect(int trigger, const uint8_t effect[11]) {
+    if (trigger < 0 || trigger > 1) return;
+    State& s = g();
+    std::lock_guard lock(s.mu);
+    std::memcpy(s.title_effect[trigger], effect, 11);
+    s.title_effect_set[trigger] = true;
+}
+
+void set_title_lightbar(bool set, uint8_t r, uint8_t g_, uint8_t b) {
+    State& s = g();
+    std::lock_guard lock(s.mu);
+    const uint8_t rgb[3] = {r, g_, b};
+    if (set == s.title_lightbar_set && (!set || !std::memcmp(rgb, s.title_lightbar, 3))) return;
+    s.title_lightbar_set = set;
+    std::memcpy(s.title_lightbar, rgb, 3);
+    ++s.title_lightbar_gen;
+}
 
 const Config& config() {
     ensure_started();
