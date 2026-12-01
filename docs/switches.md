@@ -124,7 +124,10 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_SPARSE_TEXTURES` | flag | `1` | Make qualifying title textures sparse images bound page by page |
 | `BOOTYTRAP_TABLE_EXTENTS_EXACT` | flag | `0` | Copy a bound descriptor table as far as the shaders that use it read (index table_extents), the 64-descriptor floor only where that is unknown |
 | `BOOTYTRAP_TITLE_COPIES` | flag | `0` | Ignore title memory slabs for copies: keep every copy path as before the slabs |
+| `BOOTYTRAP_TITLE_RESIDENT_OVERLAP` | flag | `0` | Slot 70 title textures overlap others only by their view's resident mips (tail-first chain), not the whole chain |
 | `BOOTYTRAP_TITLE_SLABS` | flag | `1` | Put GPU-visible title memory in GPU memory slabs (0: sections and private pages) |
+| `BOOTYTRAP_TITLE_STREAMER_RETIRE` | flag | `0` | Retire slot 70 title textures when the game's texture streamer swaps, releases or destroys their block (hooks on FUN_145454ca0 / FUN_144fb03f0) |
+| `BOOTYTRAP_TITLE_VIEW_MIPS` | flag | `0` | A dense slot 70 title texture viewed from mip m > 0 gets an image of mips m.. only (the console holds only those), the view rebased |
 | `BOOTYTRAP_UPLOAD_SYSMEM` | flag | `0` | Upload heaps in system memory even with Resizable BAR |
 | `BOOTYTRAP_WINDOW` | flag | `0` | Create the sparse GPU window covering the console's GPU address space |
 | `BOOTYTRAP_WINDOW_BIND_ALL` | flag | `0` | GPU window binds every mapped page, not only pages a submission reads |

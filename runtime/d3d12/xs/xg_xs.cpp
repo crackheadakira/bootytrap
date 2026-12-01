@@ -875,6 +875,17 @@ bool detile_page(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::ui
     return false;  // past the texture's tiles
 }
 
+// The bytes from a texture's address that hold its mips from `first_mip` on. console_layout stores the chain tail first
+// and the standard mips from the smallest, so a streamed texture whose view starts at `first_mip` (TexStream_MipTilesFromXG,
+// the more detailed mips not streamed in yet) ends where mip first_mip - 1 would begin. 0 when there is no such layout.
+std::uint64_t resident_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t first_mip) {
+    ConsoleLayout layout;
+    if (!console_layout(desc, swizzle, layout)) return 0;
+    if (first_mip == 0 || first_mip > layout.mips.size() || desc.DepthOrArraySize > 1) return layout.size;
+    const ConsoleMip& next = layout.mips[first_mip - 1];
+    return next.in_tail || next.offset == 0 ? layout.size : next.offset;
+}
+
 // The bytes a texture with this layout word takes in title memory: the console layout's size, or 0 when it has none.
 std::uint64_t tiled_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle) {
     if (VolumeLayout volume; volume_layout(desc, swizzle, volume)) return volume.size;

@@ -74,6 +74,38 @@ inline uint8_t* make_remap_thunk(const void* close_to, int arg, RemapFn fn, cons
     return t;
 }
 
+using ObserveFn = void (*)(uint64_t arg0, uint64_t arg1);
+
+// A thunk that shows `fn` the first two arguments whole (rcx, rdx), then runs the original with every argument register
+// and xmm0-3 as the caller left them: for an event the layer only watches. Stack as make_remap_thunk's.
+inline uint8_t* make_observe_thunk(const void* close_to, ObserveFn fn, const void* original) {
+    uint8_t* t = alloc_near(close_to, 4096);
+    if (!t) return nullptr;
+    uint8_t* p = t;
+    auto put = [&](std::initializer_list<uint8_t> bytes) { for (uint8_t b : bytes) *p++ = b; };
+    auto put64 = [&](uint64_t v) { std::memcpy(p, &v, 8); p += 8; };
+    put({0x51, 0x52, 0x41, 0x50, 0x41, 0x51});        // push rcx, rdx, r8, r9
+    put({0x48, 0x83, 0xEC, 0x68});                    // sub rsp, 0x68
+    put({0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20});        // movdqu [rsp+0x20], xmm0
+    put({0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x30});        // movdqu [rsp+0x30], xmm1
+    put({0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x40});        // movdqu [rsp+0x40], xmm2
+    put({0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x50});        // movdqu [rsp+0x50], xmm3
+    put({0x48, 0xB8}); put64(reinterpret_cast<uint64_t>(fn));         // mov rax, fn
+    put({0xFF, 0xD0});                                 // call rax (rcx, rdx: the caller's)
+    put({0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20});        // movdqu xmm0, [rsp+0x20]
+    put({0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x30});        // movdqu xmm1, [rsp+0x30]
+    put({0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x40});        // movdqu xmm2, [rsp+0x40]
+    put({0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x50});        // movdqu xmm3, [rsp+0x50]
+    put({0x48, 0x83, 0xC4, 0x68});                    // add rsp, 0x68
+    put({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});        // pop r9, r8, rdx, rcx
+    put({0x48, 0xB8}); put64(reinterpret_cast<uint64_t>(original));   // mov rax, original
+    put({0xFF, 0xE0});                                 // jmp rax
+    DWORD old = 0;
+    VirtualProtect(t, 4096, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), t, p - t);
+    return t;
+}
+
 using ResultFn = uint32_t (*)(uint32_t result, uint32_t arg0);
 
 // A thunk that runs the original and then passes (its 32-bit result, its first argument) through `fn`, returning
@@ -199,6 +231,12 @@ inline HookResult hook_image_calls(uint8_t* base, uint32_t target_rva, RemapFn f
     if (arg != 0 && arg != 1) return HookResult{false, 0, "only argument 0 or 1 can be remapped"};
     return redirect_image_calls(base, target_rva,
                                 [&](uint8_t* target) { return make_remap_thunk(target, arg, fn, target); });
+}
+
+// The observer hook: every direct call shows `fn` its first two arguments, then the original runs unchanged.
+inline HookResult hook_image_observe(uint8_t* base, uint32_t target_rva, ObserveFn fn) {
+    return redirect_image_calls(base, target_rva,
+                                [&](uint8_t* target) { return make_observe_thunk(target, fn, target); });
 }
 
 // The result-override hook (view-mode getter): every direct call's result goes through `fn` with the first argument.

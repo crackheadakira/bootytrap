@@ -2,6 +2,9 @@
 #include "d3d12/xs/proxy.h"
 #include "memory/readable.h"
 #include "diag/copy_ledger.h"
+#include "core/code_hooks.h"
+#include <cstring>
+#include <atomic>
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -31,6 +34,10 @@ struct TitleTexture {
     std::uint32_t origin = 0;   // DEBUG, uncommitted: the device slot that made it (70 or 133)
     bool owned = false;         // `resource` holds a reference of the layer's (slot 70's textures; slot 133's are the title's)
     std::uint32_t view_mip = 0;  // DEBUG: the most detailed mip slot 70's view reads (mip streaming: the rest unused)
+    // The bytes the overlap check counts (0: size): a streamed texture holds only its view's mips at its address
+    std::uint64_t footprint = 0;
+    // TITLE_VIEW_MIPS: the image holds the console mips from this one on (its mip 0 is console mip `mip_offset`)
+    std::uint32_t mip_offset = 0;
     // A sparse image (docs/sparse_gpu_va.md section 6): a tile has memory only while its page is in slot 31's view.
     // `bound` is the page each index was last filled from (null: unbound), `page_tile` its D3D12 tile index;
     // `tilings` and `packed_start` are the image's GetResourceTiling.
@@ -41,6 +48,8 @@ struct TitleTexture {
     std::uint32_t packed_start = 0, packed_tiles = 0;
     ULONGLONG made_ms = 0;      // DEBUG, uncommitted: when
 };
+
+std::uint64_t footprint_of(const TitleTexture& t) { return t.footprint ? t.footprint : t.size; }
 
 // The swizzle mode of a title texture's layout word, 0x100 | mode (FUN_144ecc940); 0 for any other word.
 std::uint32_t title_swizzle(const D3D12_RESOURCE_DESC& title_desc) {
@@ -130,7 +139,7 @@ public:
         std::vector<iterator> out;
         const std::uint64_t from = va > max_size_ ? va - max_size_ : 0;
         for (auto i = by_va_.lower_bound(from); i != by_va_.end() && i->first < va + size; ++i)
-            if (i->first + i->second->size > va) out.push_back(i->second);
+            if (i->first + footprint_of(*i->second) > va) out.push_back(i->second);
         return out;
     }
 
@@ -192,29 +201,76 @@ std::vector<RetiredTexture> g_retired_textures;  // under g_title_textures_mutex
 // until the GPU is done with it; the wait covers lists recorded but not yet submitted.
 constexpr std::uint64_t kRetireAfterPresents = 8, kRetireAfterExecutes = 64, kRetireAfterMs = 500;
 
+// With g_title_textures_mutex held: one entry leaves the list, its image released some presents later. `why` and `at`
+// for the log.
+void retire_entry(TitleTextureList::iterator it, const char* why, std::uint64_t at, std::uint64_t size) {
+    const TitleTexture& t = *it;
+    if (t.resource && t.owned)
+        g_retired_textures.push_back({t.resource,
+                                      bootytrap::stats::present_x.count.load(std::memory_order_relaxed) + kRetireAfterPresents,
+                                      bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed) + kRetireAfterExecutes,
+                                      GetTickCount64() + kRetireAfterMs, t.va});
+    static const bool log_retire = sw::get(sw::LOG_TITLE_TARGETS);
+    if (log_retire)
+        BT_INFO("title targets", "retired 0x%llx (%llux%u format %u, image 0x%llx): %s at 0x%llx size 0x%llx\n",
+                (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format),
+                (unsigned long long)(t.resource ? d3d12::image_address_of(t.resource) : 0), why,
+                (unsigned long long)at, (unsigned long long)size);
+    g_title_textures.erase(it);
+}
+
 // With g_title_textures_mutex held: the entries a texture at [va, va + size) replaces.
 void retire_overlapping_textures(std::uint64_t va, std::uint64_t size) {
-    const std::uint64_t now = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
-    const std::uint64_t executes = bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed);
-    const std::uint64_t ms = GetTickCount64();
     // The same address, or page-sized textures overlapping: small ones sit packed closer than their linear sizes here
     // (sp38: 128x1 colour ramps 0x220 apart retired each other, and the legal screen's background and the spinner
     // went white or away once their images were released).
     constexpr std::uint64_t kPage = 64 * 1024;
     for (const TitleTextureList::iterator it : g_title_textures.overlapping(va, size)) {
         const TitleTexture& t = *it;
-        if (t.va != va && (t.size < kPage || size < kPage)) continue;
-        if (t.resource && t.owned)
-            g_retired_textures.push_back({t.resource, now + kRetireAfterPresents, executes + kRetireAfterExecutes,
-                                          ms + kRetireAfterMs, t.va});
-        static const bool log_retire = sw::get(sw::LOG_TITLE_TARGETS);
-        if (log_retire)
-            BT_INFO("title targets", "retired 0x%llx (%llux%u format %u, image 0x%llx): replaced by a texture at 0x%llx "
-                    "size 0x%llx\n", (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
-                    unsigned(t.desc.Format), (unsigned long long)(t.resource ? d3d12::image_address_of(t.resource) : 0),
-                    (unsigned long long)va, (unsigned long long)size);
-        g_title_textures.erase(it);
+        if (t.va != va && (footprint_of(t) < kPage || size < kPage)) continue;
+        retire_entry(it, "replaced by a texture", va, size);
     }
+}
+
+// The texture streamer's own lifetime events (Ghidra, 2026-12-01). A streamed texture object holds its block's GPU
+// address at +0x18 (StreamGpuToCpu reads it). FUN_145454ca0 (RVA 0x5454ca0) gives the object a new block when more mips
+// stream in (TexStream_RequestMips; second argument the new object) or drops it (eviction, FUN_1443c4d90; second
+// argument null); FUN_144fb03f0 (RVA 0x4fb03f0) tears the object down at its last Release (FUN_144fb0380). In each case
+// the views slot 70 made at the old block are done, which the address overlap check (4 KiB packed tail-first chains)
+// could only guess.
+void retire_textures_at(std::uint64_t va, const char* why) {
+    static std::atomic<std::uint64_t> calls{0}, hits{0};
+    const std::uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!va) return;
+    std::lock_guard lock(g_title_textures_mutex);
+    std::vector<TitleTextureList::iterator> at;
+    g_title_textures.at(va, [&](TitleTextureList::iterator it) { if (it->origin == 70) at.push_back(it); });
+    static const bool log_retire = sw::get(sw::LOG_TITLE_TARGETS);
+    if (log_retire && (n <= 40 || (n & (n - 1)) == 0)) {
+        // DEBUG: how the streamer's block addresses line up with slot 70's views
+        std::uint64_t near_va = 0;
+        for (const TitleTextureList::iterator it : g_title_textures.overlapping(va > 0x10000 ? va - 0x10000 : 0, 0x20000))
+            if (!near_va || (it->va > va ? it->va - va : va - it->va) < (near_va > va ? near_va - va : va - near_va))
+                near_va = it->va;
+        BT_INFO("title targets", "streamer event %llu (%s): block 0x%llx, %zu view(s) there, nearest title texture 0x%llx, "
+                "%llu retired so far\n", (unsigned long long)n, why, (unsigned long long)va, at.size(),
+                (unsigned long long)near_va, (unsigned long long)hits.load());
+    }
+    hits.fetch_add(at.size(), std::memory_order_relaxed);
+    for (const TitleTextureList::iterator it : at) retire_entry(it, why, va, 0);
+}
+
+// The GPU address a texture object's views are made at: the title's own FUN_144ecc8f0 (RVA 0x4ecc8f0; +0x20's
+// allocation or +0x18, a CPU address, moved into the streaming GPU view), which FUN_14501f530 passes to slot 70. Only
+// for objects of the texture class (first vtable entry FUN_145eb1f70, RVA 0x5eb1f70, the 0x50-byte object both hooked
+// functions free), so no virtual call runs on another class. 0 otherwise.
+std::uint8_t* g_image_base = nullptr;
+std::uint64_t texture_block(std::uint64_t object) {
+    if (!object || !g_image_base) return 0;
+    const auto* vtable = *reinterpret_cast<void* const* const*>(object);
+    if (!vtable || vtable[0] != g_image_base + 0x5eb1f70) return 0;
+    using GpuAddress = std::uint64_t (*)(std::uint64_t);
+    return reinterpret_cast<GpuAddress>(g_image_base + 0x4ecc8f0)(object);
 }
 
 // Called at each present and submission: the retired textures old enough are released.
@@ -429,7 +485,7 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr, bool asyn
 }
 
 TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D12_RESOURCE_DESC& desc,
-                                ID3D12Resource* resource, std::uint32_t swizzle) {
+                                ID3D12Resource* resource, std::uint32_t swizzle, std::uint32_t mip_offset = 0) {
     BT_SECTION("title texture create");
     if (const std::uint64_t tiled = rt::xg::tiled_size(desc, swizzle)) size = tiled;
     else {
@@ -445,6 +501,7 @@ TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D1
     }
     TitleTexture t{va, size, desc, resource, nullptr};
     t.swizzle = swizzle;
+    t.mip_offset = mip_offset;  // before the first fill below
     if ((swizzle == 9 || swizzle == 10) && rt::d3d12::sparse_texture(resource)) {
         ID3D12Device* device = nullptr;
         if (SUCCEEDED(resource->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) && device) {
@@ -599,11 +656,11 @@ void upload_title_texture(const TitleTexture& t) {
     }
     if (t.swizzle) {
         std::vector<std::uint8_t> linear;
-        for (unsigned sub = 0; sub < subresource_count(t.desc); ++sub) {
+        for (unsigned sub = t.mip_offset; sub < subresource_count(t.desc); ++sub) {
             std::uint32_t row = 0, slice = 0;
             if (!rt::xg::tiled_subresource(t.desc, t.swizzle, sub, bytes, t.size, linear, row, slice))
                 break;
-            t.resource->WriteToSubresource(sub, nullptr, linear.data(), row, slice);
+            t.resource->WriteToSubresource(sub - t.mip_offset, nullptr, linear.data(), row, slice);
             // BOOTYTRAP_TEXDUMP=1: the first 512x512 GPU-view textures, detiled. =2: the first 64 fills of any
             // texture (mip 0), named with size, format, swizzle mode and fill count, to find a mis-tiled one.
             static const char mode = BT_DEBUG_ON ? sw::get(sw::TEXDUMP)[0] : '0';
@@ -626,11 +683,11 @@ void upload_title_texture(const TitleTexture& t) {
         }
         return;
     }
-    for (unsigned sub = 0; sub < subresource_count(t.desc); ++sub) {
+    for (unsigned sub = t.mip_offset; sub < subresource_count(t.desc); ++sub) {
         std::uint64_t offset = 0, total = 0;
         std::uint32_t row = 0, slice = 0;
         if (!rt::xg::linear_subresource(t.desc, sub, offset, row, slice, total) || offset >= t.size) break;
-        t.resource->WriteToSubresource(sub, nullptr, bytes + offset, row, slice);
+        t.resource->WriteToSubresource(sub - t.mip_offset, nullptr, bytes + offset, row, slice);
     }
 }
 
@@ -1167,13 +1224,45 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
     }
     if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return false;
     if (const std::uint64_t extent = rt::xg::linear_extent(desc)) size = extent;
+    // The most detailed mip the view reads. TITLE_VIEW_MIPS: a dense single-slice 2D texture viewed from mip m > 0 (a
+    // streamed one whose detailed mips are not in yet) gets an image of mips m.. only, as the console holds only those;
+    // the full chain was 3.0 of 3.7 GiB of the live slot 70 textures in sp444.
+    std::uint32_t view_mip = 0;
+    switch (srv.ViewDimension) {
+    case D3D12_SRV_DIMENSION_TEXTURE2D: view_mip = srv.Texture2D.MostDetailedMip; break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: view_mip = srv.Texture2DArray.MostDetailedMip; break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBE: view_mip = srv.TextureCube.MostDetailedMip; break;
+    case D3D12_SRV_DIMENSION_TEXTURE3D: view_mip = srv.Texture3D.MostDetailedMip; break;
+    default: break;
+    }
+    static const bool view_mips = sw::get(sw::TITLE_VIEW_MIPS);
+    const std::uint32_t swizzle_word = title_swizzle(title_desc);
+    const bool dense_layout = swizzle_word != 9 && swizzle_word != 10;
+    std::uint32_t trim = view_mips && dense_layout && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                                       desc.DepthOrArraySize == 1 && srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+                                       view_mip < desc.MipLevels
+                                   ? view_mip
+                                   : 0;
+    // The view as the image has it: mip m of the console is the image's mip 0
+    const auto view_of = [&](std::uint32_t mip_offset) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC v = srv;
+        if (mip_offset && v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+            v.Texture2D.MostDetailedMip -= std::min(mip_offset, v.Texture2D.MostDetailedMip);
+            v.Texture2D.ResourceMinLODClamp = std::max(0.0f, v.Texture2D.ResourceMinLODClamp - float(mip_offset));
+        }
+        return v;
+    };
+    std::uint32_t found_offset = 0;
     const auto find = [&] {
         ID3D12Resource* found = nullptr;
         g_title_textures.at(va, [&](TitleTextureList::iterator it) {
             const TitleTexture& t = *it;
             if (t.desc.Width == desc.Width && t.desc.Height == desc.Height && t.desc.Format == desc.Format &&
-                t.desc.MipLevels == desc.MipLevels && t.desc.DepthOrArraySize == desc.DepthOrArraySize)
+                t.desc.MipLevels == desc.MipLevels && t.desc.DepthOrArraySize == desc.DepthOrArraySize &&
+                t.mip_offset <= view_mip) {
                 found = t.resource;
+                found_offset = t.mip_offset;
+            }
         });
         return found;
     };
@@ -1182,19 +1271,31 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
         std::lock_guard lock(g_title_textures_mutex);
         resource = find();
     }
+    if (resource) {
+        const D3D12_SHADER_RESOURCE_VIEW_DESC v = view_of(found_offset);
+        self->real->CreateShaderResourceView(resource, &v, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
+        return true;
+    }
     // Made outside the lock, which every submission's refresh takes; a thread that made the same texture meanwhile
     // wins, and this one is dropped.
     if (!resource) {
         D3D12_RESOURCE_DESC sparse_desc = desc;
         sparse_desc.Layout = title_desc.Layout;  // the Xbox layout word: its swizzle mode
         HRESULT hr = create_sparse_title_texture(self->real, sparse_desc, va, IID_PPV_ARGS(&resource));
+        if (SUCCEEDED(hr)) trim = 0;  // a sparse image has the whole chain
         if (FAILED(hr)) {
             resource = nullptr;
             D3D12_HEAP_PROPERTIES heap{};
             heap.Type = D3D12_HEAP_TYPE_CUSTOM;
             heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
             heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
-            hr = self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_DESC image = desc;
+            if (trim) {
+                image.Width = std::max<UINT64>(1, desc.Width >> trim);
+                image.Height = std::max<UINT>(1, desc.Height >> trim);
+                image.MipLevels = UINT16(desc.MipLevels - trim);
+            }
+            hr = self->real->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &image, D3D12_RESOURCE_STATE_COMMON,
                                                      nullptr, IID_PPV_ARGS(&resource));
         }
         BT_INFO_FIRST(24, "d3d12_xs", "slot 70 texture at 0x%llx: %llux%u format %u mips %u layout 0x%x -> 0x%08lx\n",
@@ -1207,7 +1308,7 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                     (unsigned long long)va, (unsigned long long)desc.Width, desc.Height, unsigned(desc.Format),
                     (unsigned long long)d3d12::image_address_of(resource));
         if (FAILED(hr)) return false;
-        TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
+        TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc), trim);
         t.origin = 70;
         t.owned = true;
         switch (srv.ViewDimension) {
@@ -1217,6 +1318,14 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
         case D3D12_SRV_DIMENSION_TEXTURE3D: t.view_mip = srv.Texture3D.MostDetailedMip; break;
         default: break;
         }
+        static const bool resident_overlap = sw::get(sw::TITLE_RESIDENT_OVERLAP);
+        if (resident_overlap && t.view_mip && t.swizzle)
+            if (const std::uint64_t resident = rt::xg::resident_size(desc, t.swizzle, t.view_mip); resident && resident < t.size)
+                t.footprint = resident;
+        if (log_made)
+            BT_INFO("title targets", "slot 70 view of image 0x%llx: mips from %u, swizzle %u, footprint 0x%llx of 0x%llx\n",
+                    (unsigned long long)d3d12::image_address_of(resource), t.view_mip, t.swizzle,
+                    (unsigned long long)footprint_of(t), (unsigned long long)t.size);
         if (!t.ready) {
             BT_INFO_FIRST(12, "d3d12_xs", "slot 70 texture at 0x%llx (%llu bytes): pages not all mapped yet, "
                          "filled once they are\n", static_cast<unsigned long long>(va),
@@ -1227,12 +1336,55 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
             resource->Release();
             resource = other;
         } else {
-            retire_overlapping_textures(t.va, t.size);
+            found_offset = trim;
+            retire_overlapping_textures(t.va, footprint_of(t));
             g_title_textures.push_back(t);
         }
     }
-    self->real->CreateShaderResourceView(resource, &srv, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
+    const D3D12_SHADER_RESOURCE_VIEW_DESC v = view_of(found_offset);
+    self->real->CreateShaderResourceView(resource, &v, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
     return true;
 }
 }  // namespace xsd
+
+void install_streamer_hooks(std::uint8_t* base) {
+    if (!sw::get(sw::TITLE_STREAMER_RETIRE) || !base) return;
+    // the hooks call the title's FUN_144ecc8f0: none goes in unless it is the function measured
+    static const std::uint8_t gpu_address_prologue[8] = {0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xC8, 0x48};
+    if (std::memcmp(base + 0x4ecc8f0, gpu_address_prologue, sizeof(gpu_address_prologue)) != 0) {
+        BT_WARN("d3d12_xs", "streamer hooks: RVA 0x4ECC8F0 is not the texture GPU address function (another build?), "
+                "none installed\n");
+        return;
+    }
+    xsd::g_image_base = base;
+    struct Hook {
+        std::uint32_t rva;
+        std::uint8_t prologue[8];
+        bootytrap::hooks::ObserveFn fn;
+        const char* name;
+    };
+    static const Hook hooks[] = {
+        {0x5454ca0, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53},
+         [](std::uint64_t object, std::uint64_t replacement) {
+             const std::uint64_t old_block = xsd::texture_block(object);
+             if (old_block != xsd::texture_block(replacement))
+                 xsd::retire_textures_at(old_block, replacement ? "block superseded by the streamer" : "block released by the streamer");
+         },
+         "texture block swap/release"},
+        {0x4fb03f0, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x85, 0xC9},
+         [](std::uint64_t object, std::uint64_t) { xsd::retire_textures_at(xsd::texture_block(object), "texture destroyed by the title"); },
+         "texture teardown"},
+    };
+    for (const Hook& h : hooks) {
+        if (!h.fn) continue;
+        if (std::memcmp(base + h.rva, h.prologue, sizeof(h.prologue)) != 0) {
+            BT_WARN("d3d12_xs", "streamer hook %s: RVA 0x%X does not start as expected (another build?), not hooked\n",
+                    h.name, h.rva);
+            continue;
+        }
+        const auto r = bootytrap::hooks::hook_image_observe(base, h.rva, h.fn);
+        BT_INFO("d3d12_xs", "streamer hook %s at RVA 0x%X: %s, %zu direct call(s)\n", h.name, h.rva,
+                r.ok ? "hooked" : r.error, r.redirected);
+    }
+}
 }  // namespace rt::d3d12_xs
