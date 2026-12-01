@@ -795,6 +795,12 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                 return l.write_dst_scalar(v.dst, x);
             }
             let x = l.src_u(v, 0)?;
+            // a whole-wave total is in every lane; the lane named may have left this path here (s_or_saveexec -1
+            // inside a branch), so the first one running reads it
+            if l.reduced.contains(&x) {
+                let r = l.broadcast_first(x);
+                return l.write_dst_scalar(v.dst, r);
+            }
             let lane = l.src_u(v, 1)?;
             let k = l.u(if l.wave64 { 63 } else { 31 });
             let lane = l.uop(Op::BitwiseAnd, &[lane, k]);

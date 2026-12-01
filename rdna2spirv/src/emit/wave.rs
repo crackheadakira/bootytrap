@@ -246,7 +246,7 @@ fn shape(l: &mut Lower, sh: Shape, before: &HashMap<Value, Id>) -> Result<Id, &'
     } else {
         group
     };
-    Ok(if float {
+    let r = if float {
         let f = l.tof(x);
         let mut ops = vec![scope, group, f];
         ops.extend(&tail);
@@ -256,7 +256,11 @@ fn shape(l: &mut Lower, sh: Shape, before: &HashMap<Value, Id>) -> Result<Id, &'
         let mut ops = vec![scope, group, x];
         ops.extend(&tail);
         l.op(opcode, l.t.uint, &ops)
-    })
+    };
+    if group == REDUCE {
+        l.reduced.insert(r);
+    }
+    Ok(r)
 }
 
 // Whether an unguarded instruction's read of `reg` is only the old value its write replaces in every lane (the IR
