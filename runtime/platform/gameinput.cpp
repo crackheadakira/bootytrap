@@ -533,6 +533,9 @@ public:
     uint64_t motors_sent_at = 0, triggers_sent_at = 0, battery_at = 0;
     bool ds_sent_once = false;
     uint64_t lightbar_gen_sent = 0;  // State::title_lightbar_gen last applied
+    bool ds_bluetooth = false;       // output goes as report 0x31 through the raw handle (send_ds_bluetooth)
+    uint8_t ds_bt_sent[kDsEffectSize] = {};
+    uint64_t ds_bt_sent_at = 0;
 
     // Raw HID (RT-175). hid is the backend's handle, null when the pad has no HID device the backend could open;
     // hid_mu serialises every call on it, from the poll thread (reads) and the title's threads (output, features).
@@ -830,6 +833,7 @@ struct State {
     uint8_t title_lightbar[3] = {};    // set_title_lightbar
     bool title_lightbar_set = false;
     uint64_t title_lightbar_gen = 0;   // bumped on every change
+    float title_rumble[2] = {};        // set_title_rumble: low, high frequency motor
 };
 
 // Never destroyed: the poll thread may still run while the process exits.
@@ -1277,6 +1281,7 @@ void open_raw(Device* d, const char* path) {
     if (d->hid) d->hid_backend->close(d->hid);
     d->hid = nullptr;
     d->hid_ids = false;
+    d->ds_bluetooth = false;
     d->raw_in.clear();
     d->raw_out.clear();
     d->raw_feature.clear();
@@ -1310,6 +1315,14 @@ void open_raw(Device* d, const char* path) {
     }
     d->hid = h;
     d->hid_backend = b;
+    // A DualSense on Bluetooth takes output report 0x31, not USB's 0x02. SDL's hidapi tells the two apart by a
+    // BTHENUM compatible id, which Wine's winebus does not give (every device is WINEBUS\WINE_COMP_HID), so under Wine
+    // it writes USB reports the pad drops. The descriptor still declares 0x31, and the shim writes that itself.
+    d->ds_bluetooth = d->is_dualsense &&
+                      std::any_of(d->raw_out.begin(), d->raw_out.end(), [](const auto& r) { return r.id == 0x31; });
+    if (d->ds_bluetooth)
+        BT_INFO("gameinput", "%s: on Bluetooth, rumble, trigger effects and light bar go as report 0x31\n",
+                d->name.c_str());
     GameInputDeviceInfo& i = d->info;
     i.supportedInput |= GameInputKindRawDeviceReport;
     i.inputReportCount = static_cast<uint32_t>(d->raw_in.size());
@@ -1578,6 +1591,19 @@ void apply_effects(Device* d, uint64_t now) {
     }
 }
 
+// The DualSense's Bluetooth output report: 0x31, tag/sequence 0, magic 0x10, the 47-byte effects block, and a CRC-32
+// over the HIDP header 0xA2 and the rest (SDL's own layout, SDL_hidapi_ps5.c)
+bool send_ds_bluetooth(Device* d, const uint8_t block[kDsEffectSize]) {
+    uint8_t report[78] = {0x31, 0x00, 0x10};
+    std::memcpy(report + 3, block, kDsEffectSize);
+    const uint8_t header = 0xA2;
+    Uint32 crc = SDL_crc32(0, &header, 1);
+    crc = SDL_crc32(crc, report, sizeof(report) - 4);
+    std::memcpy(report + sizeof(report) - 4, &crc, 4);
+    std::lock_guard lock(d->hid_mu);
+    return d->hid && d->hid_backend->write(d->hid, report, sizeof(report)) == static_cast<int>(sizeof(report));
+}
+
 void apply_output(Device* d, uint64_t now) {
     State& s = g();
     Rumble want;
@@ -1588,6 +1614,11 @@ void apply_output(Device* d, uint64_t now) {
         for (uint32_t m = 0; m < d->haptic_motors; ++m)
             if (!d->haptic_until[m] || now < d->haptic_until[m]) haptic[m] = d->haptic_intensity[m];
     }
+    {
+        std::lock_guard lock(s.mu);
+        want.low = std::max(want.low, s.title_rumble[0]);
+        want.high = std::max(want.high, s.title_rumble[1]);
+    }
     const bool muted = !s.config.rumble;
     if (muted) want = {};
     // The haptic motors sit on the trigger motors, so their intensity and SetRumbleState's trigger level go out on one
@@ -1596,17 +1627,58 @@ void apply_output(Device* d, uint64_t now) {
     want.right = std::max(want.right, muted ? 0.0f : haptic[1]);
     rt::gameinput::OutputState& o = d->sent;
 
-    if (d->has_rumble) {
+    if (d->has_rumble && !d->ds_bluetooth) {
         const uint16_t lo = to_u16(want.low), hi = to_u16(want.high);
         const bool stale = (lo || hi) && now - d->motors_sent_at > kRumbleRefreshUs;
         if (lo != o.low || hi != o.high || stale) {
-            SDL_RumbleGamepad(d->pad, lo, hi, kRumbleDurationMs);
+            if (!SDL_RumbleGamepad(d->pad, lo, hi, kRumbleDurationMs))
+                BT_WARN_FIRST(4, "gameinput", "%s: SDL_RumbleGamepad failed: %s\n", d->name.c_str(), SDL_GetError());
+            else
+                BT_INFO_FIRST(2, "gameinput", "%s: rumble %u/%u sent\n", d->name.c_str(), lo, hi);
             o.low = lo;
             o.high = hi;
             d->motors_sent_at = now;
         }
     }
-    if (d->is_dualsense) {
+    if (d->ds_bluetooth) {
+        uint8_t block[kDsEffectSize] = {};
+        const uint8_t lo = static_cast<uint8_t>(to_u16(want.low) >> 8), hi = static_cast<uint8_t>(to_u16(want.high) >> 8);
+        if (lo || hi) {
+            block[0] |= 0x01 | 0x02;  // rumble emulation, audio haptics off
+            block[38] |= 0x04;        // full-strength rumble on firmware 2.24 and newer
+            block[2] = hi;            // right (small) motor
+            block[3] = lo;            // left (large) motor
+        }
+        if (s.config.ds_triggers != rt::gameinput::DsTriggerMode::Off) {
+            block[0] |= 0x04 | 0x08;
+            ds_effect(want.right, block + 10);
+            ds_effect(want.left, block + 21);
+            std::lock_guard lock(s.mu);
+            if (s.config.ds_triggers == rt::gameinput::DsTriggerMode::Game) {
+                if (s.title_effect_set[1]) std::memcpy(block + 10, s.title_effect[1], 11);
+                if (s.title_effect_set[0]) std::memcpy(block + 21, s.title_effect[0], 11);
+            }
+        }
+        {
+            std::lock_guard lock(s.mu);
+            const uint8_t* rgb = s.config.lightbar_set ? s.config.lightbar : s.title_lightbar_set ? s.title_lightbar : nullptr;
+            if (rgb) {
+                block[1] |= 0x04;
+                std::memcpy(block + 44, rgb, 3);
+            }
+        }
+        const bool changed = std::memcmp(block, d->ds_bt_sent, sizeof(block)) != 0;
+        if (changed || now - d->ds_bt_sent_at > kRumbleRefreshUs) {
+            if (send_ds_bluetooth(d, block)) {
+                BT_INFO_FIRST(4, "gameinput", "%s: Bluetooth effects sent: rumble %u/%u, L2 mode 0x%02x, R2 mode 0x%02x\n",
+                              d->name.c_str(), lo, hi, block[21], block[10]);
+                std::memcpy(d->ds_bt_sent, block, sizeof(block));
+                d->ds_bt_sent_at = now;
+            } else {
+                BT_WARN_FIRST(4, "gameinput", "%s: the Bluetooth effects report could not be written\n", d->name.c_str());
+            }
+        }
+    } else if (d->is_dualsense) {
         // BOOTYTRAP_DS_TRIGGERS=off leaves the triggers alone.
         if (s.config.ds_triggers != rt::gameinput::DsTriggerMode::Off) {
             uint8_t right[11], left[11];
@@ -1622,7 +1694,13 @@ void apply_output(Device* d, uint64_t now) {
                 block[0] = 0x04 | 0x08;  // valid flags: right and left trigger effect
                 std::memcpy(block + 10, right, 11);
                 std::memcpy(block + 21, left, 11);
-                if (SDL_SendGamepadEffect(d->pad, block, sizeof block)) {
+                const bool sent = SDL_SendGamepadEffect(d->pad, block, sizeof block);
+                if (!sent)
+                    BT_WARN_FIRST(4, "gameinput", "%s: SDL_SendGamepadEffect failed: %s\n", d->name.c_str(), SDL_GetError());
+                else
+                    BT_INFO_FIRST(4, "gameinput", "%s: trigger effects sent, L2 mode 0x%02x, R2 mode 0x%02x\n",
+                                  d->name.c_str(), left[0], right[0]);
+                if (sent) {
                     std::memcpy(o.ds_right, right, 11);
                     std::memcpy(o.ds_left, left, 11);
                     d->ds_sent_once = true;
@@ -1630,7 +1708,7 @@ void apply_output(Device* d, uint64_t now) {
             }
         }
     }
-    if (d->is_dualsense && !s.config.lightbar_set) {
+    if (d->is_dualsense && !d->ds_bluetooth && !s.config.lightbar_set) {
         bool set;
         uint8_t rgb[3];
         uint64_t gen;
@@ -2665,6 +2743,13 @@ void set_title_trigger_effect(int trigger, const uint8_t effect[11]) {
     std::lock_guard lock(s.mu);
     std::memcpy(s.title_effect[trigger], effect, 11);
     s.title_effect_set[trigger] = true;
+}
+
+void set_title_rumble(int motor, float level) {
+    if (motor < 0 || motor > 1) return;
+    State& s = g();
+    std::lock_guard lock(s.mu);
+    s.title_rumble[motor] = std::clamp(level, 0.0f, 1.0f);
 }
 
 void set_title_lightbar(bool set, uint8_t r, uint8_t g_, uint8_t b) {
