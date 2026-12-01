@@ -108,6 +108,16 @@ pub fn replay_on_gpu(xml: PathBuf, o: Options, sample: u32) -> Result<(), String
         let interp_s = t1.elapsed().as_secs_f64();
         // the whole dispatch on the GPU
         let set = gpu_set0(frame, &store, &images, set0, true)?;
+        // RDC_GPU_SLOTS=1: the slots the sample used
+        if std::env::var("RDC_GPU_SLOTS").is_ok_and(|v| v == "1") {
+            for v in &set.views {
+                let i = &set.images[v.2];
+                println!("  view {}[{}]: image {} {:?} fmt {} mips {}, view type {} fmt {} mips {}+{} layers {}+{}", v.0, v.1, i.id, i.extent, i.format, i.mips, v.3, v.4, v.5, v.6, v.7, v.8);
+            }
+            for s in &set.samplers {
+                println!("  sampler {}[{}]: mag {} min {} mip {} address {:?}", s.0, s.1, s.2, s.3, s.4, s.5);
+            }
+        }
         let t2 = std::time::Instant::now();
         let image_out = dev.dispatch_mirror(&spirv, &words, wave, groups, &set, &mirror).map_err(|e| format!("chunk {at}: {e}"))?;
         let gpu_s = t2.elapsed().as_secs_f64();
