@@ -675,6 +675,11 @@ HRESULT Resource::create_sparse_image(const bootytrap::ResourceTiling& tiling) {
     format_ = format.format;
     aspects_ = format.aspects;
     image_address_ = device_.next_image_address.fetch_add(256);
+    // DEBUG (BOOTYTRAP_LOG_TITLE_TARGETS): every image's T# address with its description, to name a T# in a dump
+    if (static const bool log_images = sw::get(sw::LOG_TITLE_TARGETS); log_images)
+        BT_INFO("title targets", "image 0x%llx: %llux%u x%u mips %u format %d flags 0x%x\n",
+                (unsigned long long)image_address_, (unsigned long long)desc_.Width, desc_.Height,
+                unsigned(desc_.DepthOrArraySize), unsigned(desc_.MipLevels), int(desc_.Format), unsigned(desc_.Flags));
     {
         std::lock_guard ids(g_image_ids_mutex);
         g_image_ids[image_address_] = this;
@@ -877,6 +882,11 @@ HRESULT Resource::create_texture(const Format& format, const std::vector<VkForma
     r9g9b9e5_as_r32_uint_ = format.r9g9b9e5_as_r32_uint;
     aspects_ = format.aspects;
     image_address_ = device_.next_image_address.fetch_add(256);
+    // DEBUG (BOOTYTRAP_LOG_TITLE_TARGETS): every image's T# address with its description, to name a T# in a dump
+    if (static const bool log_images = sw::get(sw::LOG_TITLE_TARGETS); log_images)
+        BT_INFO("title targets", "image 0x%llx: %llux%u x%u mips %u format %d flags 0x%x\n",
+                (unsigned long long)image_address_, (unsigned long long)desc_.Width, desc_.Height,
+                unsigned(desc_.DepthOrArraySize), unsigned(desc_.MipLevels), int(desc_.Format), unsigned(desc_.Flags));
     {
         std::lock_guard ids(g_image_ids_mutex);
         g_image_ids[image_address_] = this;

@@ -210,9 +210,63 @@ bool DeviceState::bind_image(const bootytrap::gfx10::ImageWords& words, const bo
     return true;
 }
 
+bool DeviceState::alias_image(std::uint64_t old_address, std::uint64_t new_address) {
+    std::lock_guard lock(descriptor_mutex);
+    if (!bindless || old_address == new_address) return false;
+    const auto target = [&](bootytrap::ImageDimension dimension) -> const ImageEntry* {
+        const auto [first, last] = image_keys.equal_range(new_address);
+        for (auto it = first; it != last; ++it) {
+            const auto e = image_entries.find(it->second);
+            if (e != image_entries.end() && e->second.dimension == dimension) return &e->second;
+        }
+        return nullptr;
+    };
+    bool any = false;
+    std::vector<std::pair<bootytrap::DescriptorKey, bootytrap::ImageDimension>> moved;
+    const auto [first, last] = image_keys.equal_range(old_address);
+    for (auto it = first; it != last;) {
+        const auto e = image_entries.find(it->second);
+        const ImageEntry* to = e != image_entries.end() ? target(e->second.dimension) : nullptr;
+        if (!to) {
+            ++it;
+            continue;
+        }
+        bindless->insert_key(it->second, to->index | (std::uint32_t(to->dimension) + 1) << 24);
+        moved.push_back({it->second, to->dimension});
+        release(e->second);
+        image_entries.erase(e);
+        it = image_keys.erase(it);
+        any = true;
+    }
+    // keys aliased to the old texture before follow it to the new one
+    const auto [af, al] = alias_keys.equal_range(old_address);
+    for (auto it = af; it != al;) {
+        if (const ImageEntry* to = target(it->second.second)) {
+            bindless->insert_key(it->second.first, to->index | (std::uint32_t(to->dimension) + 1) << 24);
+            moved.push_back(it->second);
+            it = alias_keys.erase(it);
+            any = true;
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& m : moved) alias_keys.emplace(new_address, m);
+    return any;
+}
+
 void DeviceState::forget_image(std::uint64_t address) {
     std::lock_guard lock(descriptor_mutex);
     if (!bindless) return;
+    // DEBUG (BOOTYTRAP_LOG_TITLE_TARGETS): which textures' T#s leave the hash table
+    static const bool log_forget = sw::get(sw::LOG_TITLE_TARGETS);
+    if (log_forget)
+        BT_INFO("title targets", "image 0x%llx forgotten: %zu keys, %zu aliased keys\n", (unsigned long long)address,
+                size_t(image_keys.count(address)), size_t(alias_keys.count(address)));
+    {
+        const auto [af, al] = alias_keys.equal_range(address);
+        for (auto it = af; it != al; ++it) bindless->erase_key(it->second.first);
+        alias_keys.erase(af, al);
+    }
     const auto [first, last] = image_keys.equal_range(address);
     for (auto it = first; it != last; ++it) {
         const auto entry = image_entries.find(it->second);
@@ -1446,6 +1500,21 @@ void Device::write_image_descriptor(const Resource& resource, const TextureView&
     std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
 }
 }  // namespace vkd
+
+std::uint64_t image_address_of(ID3D12Resource* resource) {
+    const vkd::Resource* r = vkd::Resource::from<vkd::Resource>(resource);
+    return r ? r->image_address() : 0;
+}
+
+bool alias_retired_texture(ID3D12Resource* old_resource, ID3D12Resource* replacement, std::uint64_t& old_address,
+                           std::uint64_t& new_address) {
+    const vkd::Resource* o = vkd::Resource::from<vkd::Resource>(old_resource);
+    const vkd::Resource* n = vkd::Resource::from<vkd::Resource>(replacement);
+    if (!o || !n || !o->image_address() || !n->image_address()) return false;
+    old_address = o->image_address();
+    new_address = n->image_address();
+    return const_cast<vkd::DeviceState&>(o->device_state()).alias_image(old_address, new_address);
+}
 
 bool write_buffer_uav_at(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, std::uint64_t va, std::uint64_t width,
                          D3D12_CPU_DESCRIPTOR_HANDLE destination) {

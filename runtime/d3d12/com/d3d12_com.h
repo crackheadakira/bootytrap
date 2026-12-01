@@ -481,6 +481,12 @@ void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::Sh
 // the V# CreateUnorderedAccessView would write for a buffer there. False, writing nothing, for a view it cannot express.
 bool write_buffer_uav_at(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, std::uint64_t va, std::uint64_t width,
                          D3D12_CPU_DESCRIPTOR_HANDLE destination);
+// BOOTYTRAP_RETIRED_KEYS_ALIAS: the T#s of a released title texture find its replacement at the same address (their
+// image addresses out). False when either is not a layer texture or the replacement has no matching view yet.
+bool alias_retired_texture(ID3D12Resource* old_resource, ID3D12Resource* replacement, std::uint64_t& old_address,
+                           std::uint64_t& new_address);
+// The address a layer texture's T#s name it by (0 for anything else): ties a T# in a dump to its texture.
+std::uint64_t image_address_of(ID3D12Resource* resource);
 void* title_upload_block(std::size_t bytes);
 // A graphics pipeline stream's input layout (copied; `names` own the semantic names), false for compute or a stream
 // that does not parse: the console list's RECTLIST expansion needs it for slot-86 pipelines (draw_rects).

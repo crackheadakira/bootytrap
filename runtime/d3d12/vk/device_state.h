@@ -491,6 +491,8 @@ struct DeviceState {
     std::atomic<bool> bindless_cap_logged{false};
     std::map<bootytrap::DescriptorKey, ImageEntry> image_entries;
     std::multimap<std::uint64_t, bootytrap::DescriptorKey> image_keys;  // by the texture's address
+    // keys of released textures pointed at another texture's index (alias_image), by that texture's address
+    std::multimap<std::uint64_t, std::pair<bootytrap::DescriptorKey, bootytrap::ImageDimension>> alias_keys;
     std::vector<ImageEntry> replaced_images;  // kept until their texture goes: work in flight may still use them
     std::map<bootytrap::DescriptorKey, VkSampler> sampler_entries;
     struct CustomBorderColor {
@@ -522,6 +524,11 @@ struct DeviceState {
 
     // The texture at `address` is gone: its views leave set 0 and its T#s the hash table.
     void forget_image(std::uint64_t address);
+
+    // The T#s of the texture at `old_address` find the one at `new_address` from now on, per dimension (a title
+    // texture replaced at its console address: the console's T# reads whatever is there now). False when the
+    // replacement has no view of a matching dimension yet.
+    bool alias_image(std::uint64_t old_address, std::uint64_t new_address);
 
     // Gives the S# `words` a sampler in set 0 and an entry in the hash table, unless it has them.
     bool bind_sampler(const bootytrap::gfx10::SamplerWords& words);
