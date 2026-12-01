@@ -61,6 +61,8 @@ namespace rt::xg {
 bool linear_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std::uint64_t& offset,
                         std::uint32_t& row_pitch, std::uint32_t& slice_pitch, std::uint64_t& total);
 std::uint64_t tiled_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle);
+// The bytes from a tiled texture's address holding its mips from `first_mip` on (the tail-first chain's resident part)
+std::uint64_t resident_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t first_mip);
 // The bytes a linear texture's data spans (the end of its last subresource), without the 64 KiB its size is rounded to
 std::uint64_t linear_extent(const D3D12_RESOURCE_DESC& desc);
 bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t sub,
