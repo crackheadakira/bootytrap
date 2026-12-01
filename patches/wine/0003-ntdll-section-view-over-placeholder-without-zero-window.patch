@@ -1,0 +1,51 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index d5b9341..88487e9 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2067,7 +2067,7 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+  *
+  * Change the protection of a range of pages.
+  */
+-static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
++static void set_vprot_table( struct file_view *view, void *base, size_t size, BYTE vprot )
+ {
+     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
+     {
+@@ -2080,9 +2080,18 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
+         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
+         set_page_vprot( base, size, vprot );
+     }
++}
++
++static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
++{
++    set_vprot_table( view, base, size, vprot );
+     return !mprotect_range( base, size, 0, 0 );
+ }
+ 
++/* map_view() for a section view over a placeholder: the file is mapped over it right after (map_file_into_view), so
++ * the placeholder's anonymous pages are not made accessible first; they would read as zeros until then. */
++#define MEM_WINE_SECTION_VIEW 0x00000001
++
+ 
+ /***********************************************************************
+  *           set_protection
+@@ -2518,7 +2527,8 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         TRACE( "found view %p, size %p, protect %#x.\n", view->base, (void *)view->size, view->protect );
+ 
+         view->protect = vprot | VPROT_PLACEHOLDER;
+-        set_vprot( view, base, size, vprot );
++        if (alloc_type & MEM_WINE_SECTION_VIEW) set_vprot_table( view, base, size, vprot );
++        else set_vprot( view, base, size, vprot );
+         if (vprot & VPROT_WRITEWATCH)
+         {
+             kernel_writewatch_register_range( view, base, size );
+@@ -3801,7 +3811,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+-    res = map_view( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
++    res = map_view( &view, base, size, alloc_type | MEM_WINE_SECTION_VIEW, vprot, limit_low, limit_high, 0 );
+     if (res) goto done;
+ 
+     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );

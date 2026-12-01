@@ -62,3 +62,21 @@ submit.
 
 Only `win32u` changes: apply 0001 and 0002, `make dlls/win32u/all`, and replace `files/lib/wine/x86_64-unix/win32u.so`
 in the Proton copy (run-game.sh uses `~/Games/leonida-work/proton-11-alias`).
+
+## 0003: section views over a placeholder without a zero window
+
+`MapViewOfFile3(MEM_REPLACE_PLACEHOLDER)` reused the placeholder's anonymous pages: `map_view` made them accessible
+(`set_vprot` → `mprotect`) before `map_file_into_view` mapped the section over them with `mmap(MAP_FIXED)`. In between,
+another thread reading the range got zeros instead of a fault. The runtime remaps title memory runs this way
+(memory/xmem.cpp `unmap_range` / `map_run`, every page of the run, changed or not), and its `remap_fault` handler only
+covers reads that fault: a game thread read a vtable or pointer as 0 and crashed (sp432 and sp446 at
+`game+0x4e8b4be`, the object on a page being remapped at that moment). With the patch, a section view's placeholder
+keeps its protection until the file is mapped (`set_vprot_table` updates Wine's page table only); the existing
+`mprotect_range` after the mmap applies it.
+
+Checked with a throwaway program under Proton 11.0-2e: four threads reading a qword of a 4-page run while another
+unmaps the run to a placeholder and maps it again (whole, or split as `map_run` does), 20,000 cycles. Before: 5.2 to
+11.3 million of 67 to 232 million reads returned 0. After: none, every read in the window faulted instead.
+
+Only `ntdll`'s Unix side changes: apply 0003, `make dlls/ntdll/all`, and replace `files/lib/wine/x86_64-unix/ntdll.so`
+in the Proton copy (`proton-11-alias`; the original is kept beside it as `ntdll.so.orig-0826`).
