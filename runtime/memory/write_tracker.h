@@ -129,12 +129,20 @@ inline Cursor cursor(int region) {
 
 // Calls copy(begin, end) for each run of pages written since this cursor last copied them, inside [from, to), after
 // guarding them (the whole range when the cursor's region is not tracked). Returns whether anything was copied.
-template <class Copy> bool sync(Cursor& c, std::uintptr_t from, std::uintptr_t to, Copy&& copy) {
-    if (c.region < 0) {   // not tracked (switched off, or no region left): the whole range, every time
-        if (from >= to) return false;
-        copy(from, to);
+// Pages that are never guarded (untracked or excluded) are copied on every call, so only [need_from, need_to) of them:
+// the bytes the caller reads, not its page-rounded range (sp394: whole pages of GPU-imported descriptor heaps read
+// over the bus for every table, 21 s of the replay thread in 90 s)
+template <class Copy>
+bool sync(Cursor& c, std::uintptr_t from, std::uintptr_t to, Copy&& copy, std::uintptr_t need_from = 0,
+          std::uintptr_t need_to = ~std::uintptr_t(0)) {
+    const auto every_time = [&](std::uintptr_t b, std::uintptr_t e) {
+        b = std::max(b, need_from);
+        e = std::min(e, need_to);
+        if (b >= e) return false;
+        copy(b, e);
         return true;
-    }
+    };
+    if (c.region < 0) return every_time(from, to);   // not tracked (switched off, or no region left)
     Region& g = state().regions[c.region];
     const std::uintptr_t end_of_region = g.base + g.pages * kPage;
     if (from < g.base) from = g.base;
@@ -145,8 +153,7 @@ template <class Copy> bool sync(Cursor& c, std::uintptr_t from, std::uintptr_t t
     const std::size_t last = (to - g.base + kPage - 1) / kPage;
     while (p < last) {
         if (g.excluded[p].load(std::memory_order_acquire)) {   // imported by the GPU: copied every time, never guarded
-            copy(std::max(from, g.base + p * kPage), std::min(to, g.base + (p + 1) * kPage));
-            any = true;
+            any |= every_time(std::max(from, g.base + p * kPage), std::min(to, g.base + (p + 1) * kPage));
             ++p;
             continue;
         }
@@ -210,6 +217,26 @@ inline void exclude(const void* address, std::size_t size) {
             VirtualProtect(reinterpret_cast<void*>(g.base + p * kPage), kPage, PAGE_READWRITE, &old);
         }
     }
+}
+
+// Whether some region watches the page holding `address`
+inline bool watched(std::uintptr_t address) {
+    State& s = state();
+    const int n = s.count.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        const Region& g = s.regions[i];
+        if (address >= g.base && address < g.base + g.pages * kPage) return true;
+    }
+    return false;
+}
+
+// Whether `address` lies in memory the GPU imports (exclude())
+inline bool excluded(std::uintptr_t address) {
+    State& s = state();
+    std::lock_guard lock(s.mutex);
+    for (const auto& [begin, end] : s.exclusions)
+        if (address >= begin && address < end) return true;
+    return false;
 }
 
 // Makes [address, address + size) writable before a write the fault cannot catch (a system call), counting it as

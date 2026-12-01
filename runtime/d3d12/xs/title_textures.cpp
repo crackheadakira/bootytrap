@@ -1,6 +1,7 @@
 // Title textures: textures the title lays out in its own memory, their uploads, refresh and sparse backing.
 #include "d3d12/xs/proxy.h"
 #include "memory/readable.h"
+#include "diag/copy_ledger.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -484,6 +485,7 @@ void sync_sparse_texture(const TitleTexture& t, const std::set<GpuBacking>* writ
             if (!rt::xg::detile_page(t.desc, t.swizzle, p, view + t.gpu_pages[p].second, page.rects, page.storage, tail,
                                      mip, tx, ty))
                 continue;
+            bootytrap::copy_ledger::note(bootytrap::copy_ledger::kTextureSparse, 0x10000);
             std::uint32_t tile = ~0u;
             if (tail) {
                 if (t.packed_tiles) tile = t.packed_start;
@@ -522,6 +524,13 @@ void upload_title_texture(const TitleTexture& t) {
         return;
     }
     ++t.uploads;
+    namespace ledger = bootytrap::copy_ledger;
+    // The title's bytes read for this fill, counted (and with the touch check guarded again) when it returns
+    struct Counted {
+        const TitleTexture& t;
+        ~Counted() { ledger::note(ledger::kTextureFill, t.size, t.gpu_pages.empty() ? t.va : 0); }
+    } counted{t};
+    if (t.gpu_pages.empty()) ledger::unguard(reinterpret_cast<const void*>(t.va), t.size);
     std::vector<std::uint8_t> gathered;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(t.va);
     if (!t.gpu_pages.empty()) {

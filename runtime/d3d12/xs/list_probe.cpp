@@ -17,6 +17,18 @@ std::uint32_t table_count(ID3D12RootSignature* root, UINT parameter) {
     return std::max(d3d12::root_table_descriptors(root, parameter), kMinTableDescriptors);
 }
 
+// A root view carries no size: `cap` bytes from its VA (d3d12::sync_title_capped)
+void sync_root_view(Probe* self, const char* kind, std::uint64_t va, std::uint64_t cap) {
+    static const bool clip = sw::get(sw::ROOT_VIEW_CLIP);
+    if (!clip) {
+        d3d12::sync_title_mirror(va, cap);
+        return;
+    }
+    const std::string who =
+        bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline)).substr(0, 120);
+    d3d12::sync_title_capped(va, cap, kind, who.c_str());
+}
+
 // DEBUG (BOOTYTRAP_FIND_VA=<hex>): draws and dispatches whose bound tables hold a buffer descriptor covering that
 // address, or whose root views start at most 64 KiB below it: the pipeline, list, table and slot, the first 64
 // different (pipeline, place) pairs. Hunts the GPU writer of the sky constants' NaNs (sp304: no CPU write).
@@ -740,13 +752,13 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         break;
     case 41:
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
-        d3d12::sync_title_mirror(a2, 64 * 1024);
+        sync_root_view(self, "CBV", a2, 64 * 1024);
         find_va_root_view(self, "CBV", a1, a2);
         l->SetComputeRootConstantBufferView(UINT(a1), a2);
         break;
     case 43:
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
-        d3d12::sync_title_mirror(a2, 4u << 20);
+        sync_root_view(self, "SRV", a2, 4u << 20);
         // The BVH builder's geometry records (slot 148 memory, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC): LeafRehydration
         // reads their index and vertex buffers at raw VAs no root view names, so they are referenced here (crash A,
         // sp141/sp142: unreferenced pages read as stale window bytes, the indices sent the vertex fetch off the heap)
@@ -767,7 +779,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 45:  // referenced like the root CBV and SRV: the window binds title pages on reference (sp102: the BVH
               // builder's root UAVs were never bound, so its passes read zeros)
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
-        d3d12::sync_title_mirror(a2, 4u << 20);  // a root view has no size: the table buffers' 4 MiB cap
+        sync_root_view(self, "UAV", a2, 4u << 20);  // a root view has no size: the table buffers' 4 MiB cap
         bvh_coherent_bind(self->pipeline, a2);
         bvh_watch_bind(self->id, self->pipeline, UINT(a1), a2);
         if (bootytrap::bvh_probe::on() && a2 && self->pipeline) {
@@ -836,17 +848,17 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     // The graphics root views keep the PC order four slots later, as the compute ones (VA, sized like those)
     case 38: l->SetGraphicsRoot32BitConstant(UINT(a1), UINT(a2), UINT(a3)); break;
     case 42:
-        d3d12::sync_title_mirror(a2, 64 * 1024);
+        sync_root_view(self, "gfx CBV", a2, 64 * 1024);
         find_va_root_view(self, "gfx CBV", a1, a2);
         l->SetGraphicsRootConstantBufferView(UINT(a1), a2);
         break;
     case 44:
-        d3d12::sync_title_mirror(a2, 4u << 20);
+        sync_root_view(self, "gfx SRV", a2, 4u << 20);
         find_va_root_view(self, "gfx SRV", a1, a2);
         l->SetGraphicsRootShaderResourceView(UINT(a1), a2);
         break;
     case 46:
-        d3d12::sync_title_mirror(a2, 4u << 20);
+        sync_root_view(self, "gfx UAV", a2, 4u << 20);
         find_va_root_view(self, "gfx UAV", a1, a2);
         l->SetGraphicsRootUnorderedAccessView(UINT(a1), a2);
         break;
