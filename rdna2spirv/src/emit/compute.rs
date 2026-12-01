@@ -123,6 +123,9 @@ pub struct Lower<'a> {
     pub(super) dpp_src0: Option<Id>,
     /// The instruction being lowered is a glc memory load: it misses L0 and L1 (MISS_EVICT), as globallycoherent
     pub(super) coherent_load: bool,
+    // waves of a group share buffer memory across s_barrier without LDS: the console runs them in CU mode (one L0),
+    // RADV in WGP mode (two L0s), so every buffer load is coherent (Volatile: glc dlc) as one L0 would make it
+    pub(super) waves_share_memory: bool,
     pub(super) dpp_write: Option<Id>,
     pub(super) lds_len: Option<u32>,
     // SHADER-309: the declared dwords when a constant offset reaches past them; accesses are bounds-checked
@@ -352,6 +355,12 @@ pub fn compute_module(
         lds_var: None,
         dpp_src0: None,
         coherent_load: false,
+        waves_share_memory: cs.is_some_and(|c| {
+            let wave = if src.wave64 { 64 } else { 32 };
+            c.lds_bytes == 0
+                && c.size.iter().product::<u32>() > wave
+                && p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+        }),
         coherent: HashSet::new(),
         lane_whole: whole_wave(p, st),
         whole_wave: whole_wave(p, st)
@@ -615,7 +624,7 @@ impl Lower<'_> {
     /// A word load's memory operands: Aligned 4, and Volatile for a glc load, which ACO emits glc dlc like the console's
     /// (another workgroup's store, written through to L2, is seen at once)
     pub(super) fn load_access(&self) -> u32 {
-        let v = if self.coherent_load {
+        let v = if self.coherent_load || self.waves_share_memory {
             crate::spirv::enums::MemoryAccess::Volatile.word()
         } else {
             0
