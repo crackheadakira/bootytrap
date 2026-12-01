@@ -1430,7 +1430,7 @@ def bvh_shaders(game: str, work: str, mc_signature: str, emulate: bool = False, 
 
 
 FSPX_DLL = "amd_fidelityfx_upscaler_xbox.dll"
-FSPX_TOOLS = ("fspx_unpack.py", "shader_disasm.py", "fspx_rpf_extract.py")   # with TRANSLATION_SOURCES, what the FSPX outputs come from
+FSPX_TOOLS = ("fspx_unpack.py", "shader_disasm.py", "fspx_rpf_extract.py", "fspx_names.py")   # with TRANSLATION_SOURCES, what the FSPX outputs come from
 FSPX_ARCHIVE = "shaders.rpf"   # its native program store (tools/fspx_rpf_extract.py)
 
 
@@ -1515,6 +1515,8 @@ def fspx_shaders(game: str, work: str, mc_signature: str, emulate: bool = False,
             inputs.append(extracted)
         py("fspx_unpack.py", *inputs, "--out", unpacked, "--disasm", "--jobs", jobs)
     rust_translate(os.path.join(unpacked, "disasm"), spirv, emulate, **profile_args(shader_profile))
+    if os.path.isdir(os.path.join(work, "shaders", "dxbc")):
+        py("fspx_names.py", os.path.join(work, "shaders"))   # names for logs and capture filters (fspx/names.tsv)
     clash = fspx_key_clash(spirv)
     if clash:
         drop(translated)   # the runtime must not load an index whose keys pick between different modules

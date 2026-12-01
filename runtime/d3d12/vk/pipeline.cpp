@@ -700,6 +700,8 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
         const auto create_module = vk.vkCreateShaderModule;
         const auto destroy_module = vk.vkDestroyShaderModule;
         const std::string name = entry->name;
+        // The overlay's compile list: a named FSPX program by its shader name
+        const std::string shown = entry->label.empty() ? name : entry->label.substr(0, entry->label.find('|'));
         const void* const size_here = &required_size;  // what pipeline_info's stage chains, on this stack
         deferred->job = [=]() mutable {
             VkComputePipelineCreateInfo info = pipeline_info;
@@ -707,7 +709,7 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
             size.pNext = nullptr;
             if (info.stage.pNext == size_here) info.stage.pNext = &size;
             const ULONGLONG start = GetTickCount64();
-            const std::uint64_t compile_id = bootytrap::stats::compile_started(name.c_str());
+            const std::uint64_t compile_id = bootytrap::stats::compile_started(shown.c_str());
             VkPipeline built = VK_NULL_HANDLE;
             const auto words = library->spirv_shared(*entry);
             VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -750,7 +752,8 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
     device_.context->add_pipeline(id(), pipeline_);
     note_table_extents(id(), {entry});
     note_local_size(id(), entry->local_size, entry->thread_limit);
-    bootytrap::gpu_markers::name_pipeline(id(), entry->name, offset);  // DEBUG: BOOTYTRAP_GPU_MARKERS
+    bootytrap::gpu_markers::name_pipeline(id(), entry->label.empty() ? entry->name : entry->name + " " + entry->label,
+                                          offset);  // DEBUG: BOOTYTRAP_GPU_MARKERS
     registered_ = true;
     return S_OK;
 }
