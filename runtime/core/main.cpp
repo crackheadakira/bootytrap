@@ -322,6 +322,7 @@ static DWORD WINAPI hitch_watch(void* threshold) {
 #include "core/run_report.h"
 #include "build_id.h"
 #include "diag/pe_sampler.h"
+#include "memory/readable.h"
 static void write_stacks(const std::string& path) {
     static DWORD ids[1024];
     static std::uint64_t frames[1024][32];
@@ -805,7 +806,7 @@ void set_va_written(VaWritten written);
 int wmain(int argc, wchar_t** argv) {
     std::set_terminate(&log_terminate);
     sw::report_environment();
-    rt::d3d12_xs::set_mapped_query(&rt::xmem::range_mapped);
+    rt::memory::set_mapped_query(&rt::xmem::range_mapped);
     rt::d3d12::set_written_query(&rt::xmem::title_written);
     rt::dstorage::set_pages_io(&rt::xmem::pages_io);
     rt::dstorage::set_va_written(&rt::xmem::note_va_written);

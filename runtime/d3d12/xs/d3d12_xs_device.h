@@ -115,9 +115,6 @@ using TitleVaHandler = void (*)(ID3D12Resource* resource, std::uint64_t va);
 void set_title_va_handler(TitleVaHandler handler);
 
 // Whether title memory is mapped (1), not (0), or unknown to XMem (-1): rt::xmem::range_mapped, registered by main.
-using MappedQuery = int (*)(std::uint64_t va, std::uint64_t size);
-void set_mapped_query(MappedQuery query);
-int query_mapped(std::uint64_t va, std::uint64_t size);  // the registered query; -1 without one
 
 // The sparse GPU window's pages (docs/sparse_gpu_va.md): XMem's mappings (registered by main) and the pages queue
 // slot 31 maps for the GPU alone. Nothing is recorded until listen_gpu_pages (the window's creation);

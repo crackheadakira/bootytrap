@@ -1,5 +1,6 @@
 // DEBUG: residency and VA reports, BVH, table, draw-probe and copy snapshots.
 #include "d3d12/vk/device.h"
+#include "memory/readable.h"
 
 namespace rt::d3d12 {
 // ---- the diagnostic run (diag/diag_log.h) ----
@@ -61,8 +62,7 @@ VaInfo classify_va(std::uint64_t va, std::uint64_t) {
                                                           : unbound;
         return info;
     }
-    MEMORY_BASIC_INFORMATION mbi{};
-    const bool title = VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT;
+    const bool title = rt::memory::readable(va, 1);
     info.kind = title ? VaKind::unbacked_title : VaKind::unbacked;
     return info;
 }
