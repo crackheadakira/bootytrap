@@ -726,6 +726,8 @@ struct SignatureElement {
 
 struct ShaderEntry {
     std::string name;
+    // An FSPX program: the shaders it was compiled from (<dir>/fspx/names.tsv, tools/fspx_names.py), "|"-joined
+    std::string label;
     std::string stage;  // "vs", "ps", "cs", "ms", "gs"
     std::string fssm_sha256;
     std::string fspx_code_sha256;   // an FSPX program (docs/fspx.md): the SHA-256 of its kind-6 bytes
@@ -787,7 +789,15 @@ public:
         }
         try {
             const auto ignore = [](const std::string&) { return false; };
-            if (std::ifstream(dir / "fspx/index.json", std::ios::binary)) load_index(dir / "fspx", "fspx/", ignore);
+            if (std::ifstream(dir / "fspx/index.json", std::ios::binary)) {
+                labels_.clear();
+                std::ifstream names(dir / "fspx/names.tsv", std::ios::binary);
+                for (std::string line; std::getline(names, line);)
+                    if (const std::size_t tab = line.find('\t'); tab != std::string::npos)
+                        labels_["fspx/" + line.substr(0, tab)] = line.substr(tab + 1);
+                load_index(dir / "fspx", "fspx/", ignore);
+                labels_.clear();
+            }
             // XboxBvhBuilder.dll's embedded FSSM programs (docs/embedded_shaders.md), translated into <dir>/bvh.
             if (std::ifstream(dir / "bvh/index.json", std::ios::binary)) load_index(dir / "bvh", "bvh/", ignore);
             // The executable's own containers (its built-in clear and blit programs), translated into <dir>/exe.
@@ -1146,6 +1156,7 @@ private:
             if ((!by_fssm && !by_fspx) || !stage || stage->kind != Json::Kind::string) continue;
             ShaderEntry e;
             e.name = prefix + name;
+            if (const auto label = labels_.find(e.name); label != labels_.end()) e.label = label->second;
             e.stage = stage->string;
             if (by_fssm) e.fssm_sha256 = hash->string;
             if (by_fspx) e.fspx_code_sha256 = code_hash->string;
@@ -1219,6 +1230,7 @@ private:
     }
 
     std::filesystem::path dir_;
+    std::unordered_map<std::string, std::string> labels_;  // while the fspx index loads: names.tsv by entry name
     std::size_t count_ = 0;
     std::size_t fspx_count_ = 0;
     // Entries by (stage, fssm_sha256) and by (stage, fspx_code_sha256), in index order.

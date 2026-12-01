@@ -235,7 +235,7 @@ inline std::atomic<std::uint64_t> slab_vram_bytes{0}, slab_gtt_bytes{0};
 // compile pass a submission makes before it takes its queue lock (VulkanContext::compile_pipelines_for)
 struct CompileEvent {
     std::uint64_t id = 0;
-    char name[72] = {};
+    char name[128] = {};
     std::int64_t start_ns = 0;
     double ms = 0;
 };
