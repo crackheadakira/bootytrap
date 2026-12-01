@@ -1,0 +1,32 @@
+# Patched RADV: the hardware BVH test for the ray-tracing shaders
+
+About 64 of the game's shaders (`sr_tracing_*`, `rtdirectionalshadows_*`, `indirect_diffuse_lighting_*` ...) walk
+Microsoft's XDXR traversal loop and test each BVH node with `image_bvh64_intersect_ray`. SPIR-V has no such
+instruction, so `rdna2spirv` emulates it over buffer reads (`rdna2spirv/src/emit/bvh.rs`). RADV already emits the
+hardware instruction for its own ray tracing, from the NIR intrinsic `bvh64_intersect_ray_amd`.
+
+`bootytrap-bvh.patch` (against Mesa 26.2.7) adds an extended instruction set, `Bootytrap.AMD`, to `spirv_to_nir`:
+
+| opcode | form | NIR |
+|---|---|---|
+| 1 | `uvec4 BvhIntersectRay(uvec4 descriptor, uvec2 node, float extent, vec3 origin, vec3 dir, vec3 inv_dir)` | `bvh64_intersect_ray_amd`, descriptor through `read_first_invocation` |
+
+`rdna2spirv2 --bvh-native` emits that call with the console's own operands (descriptor, node pointer, ray), so the
+game's BVH data and builder stay as they are and only the node test moves onto the GPU's ray accelerators. spirv-val
+does not know the set: the translator validates a twin of each module with every call replaced by `OpUndef`.
+
+This is for one machine (an RDNA2+ AMD card on Linux); a stock driver refuses the modules.
+
+## Build
+
+```sh
+tar xf mesa-26.2.7.tar.xz && cd mesa-26.2.7
+patch -p1 < .../tools/radv/bootytrap-bvh.patch
+meson setup build --prefix=<work>/radv/install -Dbuildtype=release -Dvulkan-drivers=amd -Dgallium-drivers= \
+  -Dplatforms=x11,wayland -Dllvm=disabled -Dvideo-codecs= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+  -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dvulkan-layers= -Dtools=
+ninja -C build install
+```
+
+Runs then take `VK_ICD_FILENAMES=<work>/radv/install/share/vulkan/icd.d/radeon_icd.x86_64.json`. The driver's
+shader caches are keyed by its build, so the first boot with it compiles every pipeline again.

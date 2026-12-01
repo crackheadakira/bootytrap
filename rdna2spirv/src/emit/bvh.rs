@@ -43,6 +43,9 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
         return Err(());
     }
     let desc: Vec<Id> = (0..4).map(|k| l.word(&rsrc, k)).collect::<R<_>>()?;
+    if super::bvh_native() {
+        return native(l, is64, &desc, &regs, d, guard);
+    }
     let wide = l.t.ulong;
     let u64of = |l: &mut Lower, lo: Id, hi: Id| {
         let lo = l.op(Op::UConvert, wide, &[lo]);
@@ -116,6 +119,50 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     let m1 = l.u(u32::MAX);
     for &r in &outs {
         l.set(Reg::V(r), m1);
+    }
+    l.end_if(merge);
+    Ok(())
+}
+
+/// The extended instruction set a patched RADV maps onto nir_bvh64_intersect_ray_amd (tools/radv/README.md)
+pub const BOOTYTRAP_SET: &str = "Bootytrap.AMD";
+/// Opcode 1: uvec4 BvhIntersectRay(uvec4 descriptor, uvec2 node, float extent, vec3 origin, vec3 dir, vec3 inv_dir)
+pub const BVH_INTERSECT_RAY: u32 = 1;
+
+// The console's own operands, unchanged: the hardware instruction reads the same descriptor and node pointer
+fn native(l: &mut Lower, is64: bool, desc: &[Id], regs: &[u8], d: u8, guard: Option<Bool>) -> R {
+    let (uint, float) = (l.t.uint, l.t.float);
+    let v4u = l.m.vector(uint, 4);
+    let v2u = l.m.vector(uint, 2);
+    let v3f = l.m.vector(float, 3);
+    let desc4 = l.op(Op::CompositeConstruct, v4u, desc);
+    let lo = l.get(Reg::V(regs[0]));
+    let hi = if is64 { l.get(Reg::V(regs[1])) } else { l.u(0) };
+    let node = l.op(Op::CompositeConstruct, v2u, &[lo, hi]);
+    let rest = &regs[if is64 { 2 } else { 1 }..];
+    let f = |l: &mut Lower, r: u8| {
+        let x = l.get(Reg::V(r));
+        l.tof(x)
+    };
+    let tmax = f(l, rest[0]);
+    let vec3 = |l: &mut Lower, at: usize| {
+        let c: Vec<Id> = rest[at..at + 3].iter().map(|&r| f(l, r)).collect();
+        l.op(Op::CompositeConstruct, v3f, &c)
+    };
+    let org = vec3(l, 1);
+    let dir = vec3(l, 4);
+    let inv = vec3(l, 7);
+    let go = l.guard_id(guard);
+    let merge = l.begin_if(go);
+    let set = l.bootytrap_set();
+    let r = l.op(
+        Op::ExtInst,
+        v4u,
+        &[set, BVH_INTERSECT_RAY, desc4, node, tmax, org, dir, inv],
+    );
+    for k in 0..4u32 {
+        let x = l.op(Op::CompositeExtract, uint, &[r, k]);
+        l.set(Reg::V(d + k as u8), x);
     }
     l.end_if(merge);
     Ok(())

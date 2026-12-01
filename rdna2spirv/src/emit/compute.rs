@@ -47,6 +47,7 @@ pub struct Lower<'a> {
     local_id: Id,
     lane_id: Id,
     glsl: Option<Id>,
+    bootytrap: Option<Id>,
     heap_base: Option<Id>,
     regs: HashMap<Reg, Id>,
     rdna: Option<super::rdna::ScalarProof>,
@@ -320,6 +321,7 @@ pub fn compute_module(
         local_id,
         lane_id,
         glsl: None,
+        bootytrap: None,
         heap_base: None,
         regs: HashMap::new(),
         rdna: (cs.is_some() && !emulate && super::rdna_profile()).then(Default::default),
@@ -755,6 +757,18 @@ impl Lower<'_> {
             }
         };
         self.m.glsl_value(ty, set, inst, args)
+    }
+
+    /// The Bootytrap.AMD extended instruction set (bvh.rs), imported on first use
+    pub fn bootytrap_set(&mut self) -> Id {
+        match self.bootytrap {
+            Some(s) => s,
+            None => {
+                let s = self.m.ext_inst_import(super::bvh::BOOTYTRAP_SET);
+                self.bootytrap = Some(s);
+                s
+            }
+        }
     }
 
     pub fn select_u(&mut self, c: Id, a: Id, b: Id) -> Id {
