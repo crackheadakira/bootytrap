@@ -167,6 +167,7 @@ SWITCH(GAME_DIR, str, "", platform, "Game folder for MicrosoftGame.Config (defau
 SWITCH(HANG_WATCHDOG, flag, "0", platform, "Keep the title's hang watchdog (default: its two checks patched out)")
 SWITCH(LIST_PROBE, str, "log", platform, "Xbox command-list probe at slot 73: log, stop (exit at a new slot) or off")
 SWITCH(LOG_GAME_EVENTS, flag, "0", platform, "Log every XGameEventWrite")
+SWITCH(PAD_TEST, str, "", platform, "<type>,<target>,<byte>,...[;...]: pad output commands forwarded every frame (pad_output.h)")
 SWITCH(PACKAGED, flag, "1", platform, "XPackageIsPackagedProcess answer (0 = false)")
 SWITCH(PACKAGE_ID, str, "", platform, "Package identifier of the running game (default the built-in one)")
 SWITCH(RPF_REPLACE, str, "", platform, "<path hash>=<host file>[;...]: the host file replaces that RPF9 entry, any size")

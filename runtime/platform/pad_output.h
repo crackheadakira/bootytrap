@@ -12,6 +12,8 @@
 // The SDK parameters become the DualSense's raw effect blocks the way the public trigger-effect generators encode
 // them (feedback/multi-position 0x21, weapon 0x25, vibration 0x26, off 0x05).
 // The first payloads of each (type, target) are logged; BOOTYTRAP_REPORTS adds a periodic histogram.
+// BOOTYTRAP_PAD_TEST forwards made-up commands every frame, to try the DualSense side without the gameplay that
+// sends them. The title builds them with explicit targets, e.g. vibration on L2/R2 in FUN_1441c2fb0.
 // For game_scarlett_master.exe 1.0.2.1
 #pragma once
 
@@ -22,8 +24,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "core/code_hooks.h"
 #include "core/log.h"
@@ -152,26 +156,75 @@ inline void report() {
     if (!line.empty()) BT_INFO("pad-output", "histogram (type/target:count, periodic):%s\n", line.c_str());
 }
 
+inline void forward(int type, int target, const uint8_t* payload) {
+    if (type == 1) {
+        rt::gameinput::set_title_lightbar(true, payload[0], payload[1], payload[2]);
+    } else if (type == 2 && target == 4) {
+        rt::gameinput::set_title_lightbar(false, 0, 0, 0);
+    } else if (target == 2 || target == 3) {
+        uint8_t effect[11];
+        if (encode_effect(type, payload, effect)) rt::gameinput::set_title_trigger_effect(target - 2, effect);
+    }
+}
+
+struct TestCommand {
+    int type, target;
+    uint8_t payload[16];
+};
+
+// BOOTYTRAP_PAD_TEST=<type>,<target>,<byte>,...[;...]: commands forwarded every frame as if the title sent them
+inline const std::vector<TestCommand>& test_commands() {
+    static const std::vector<TestCommand> list = [] {
+        std::vector<TestCommand> out;
+        const std::string& all = sw::get(sw::PAD_TEST);
+        for (size_t start = 0; start < all.size();) {
+            size_t end = all.find(';', start);
+            if (end == std::string::npos) end = all.size();
+            TestCommand c{-1, -1, {}};
+            int field = 0;
+            for (const char* p = all.c_str() + start; p < all.c_str() + end; ++field) {
+                char* next = nullptr;
+                const long v = std::strtol(p, &next, 0);
+                if (next == p) break;
+                if (field == 0) c.type = int(v);
+                else if (field == 1) c.target = int(v);
+                else if (field - 2 < 16) c.payload[field - 2] = uint8_t(v);
+                p = *next == ',' ? next + 1 : next;
+            }
+            if (c.type >= 0 && c.target >= 0) {
+                out.push_back(c);
+                BT_INFO("pad-output", "test command: type %d target %d, %d payload byte(s)\n", c.type, c.target,
+                        std::max(field - 2, 0));
+            } else {
+                BT_WARN("pad-output", "BOOTYTRAP_PAD_TEST item '%s' is not <type>,<target>,<byte>,...\n",
+                        all.substr(start, end - start).c_str());
+            }
+            start = end + 1;
+        }
+        return out;
+    }();
+    return list;
+}
+
+// A test command: type 0 on target 0/1 is a rumble level (byte 0..255) for that motor, the rest go as the title's
+inline void forward_test(const TestCommand& c) {
+    if (c.type == 0 && (c.target == 0 || c.target == 1)) rt::gameinput::set_title_rumble(c.target, c.payload[0] / 255.0f);
+    else forward(c.type, c.target, c.payload);
+}
+
 inline void apply(void* pad, CommandList* list) {
     g_apply(pad, list);
-    if (!list) return;
-    for (uint32_t i = 0; i < list->count; ++i) {
-        auto* command = static_cast<uint8_t*>(list->items[i]);
-        if (!command) continue;
-        const int type = (*reinterpret_cast<TypeFn const*>(*reinterpret_cast<uint8_t**>(command) + 8))(command);
-        int target;
-        std::memcpy(&target, command + 8, 4);
-        const uint8_t* payload = command + 0x10;
-        note(type, target, payload);
-        if (type == 1) {
-            rt::gameinput::set_title_lightbar(true, payload[0], payload[1], payload[2]);
-        } else if (type == 2 && target == 4) {
-            rt::gameinput::set_title_lightbar(false, 0, 0, 0);
-        } else if (target == 2 || target == 3) {
-            uint8_t effect[11];
-            if (encode_effect(type, payload, effect)) rt::gameinput::set_title_trigger_effect(target - 2, effect);
+    if (list)
+        for (uint32_t i = 0; i < list->count; ++i) {
+            auto* command = static_cast<uint8_t*>(list->items[i]);
+            if (!command) continue;
+            const int type = (*reinterpret_cast<TypeFn const*>(*reinterpret_cast<uint8_t**>(command) + 8))(command);
+            int target;
+            std::memcpy(&target, command + 8, 4);
+            note(type, target, command + 0x10);
+            forward(type, target, command + 0x10);
         }
-    }
+    for (const TestCommand& c : test_commands()) forward_test(c);
     report();
 }
 
@@ -185,6 +238,8 @@ inline void install(uint8_t* base) {
     g_apply = reinterpret_cast<ApplyFn>(fn);
     const bool slot = hooks::patch_slot(base, kApplySlotRva, fn, reinterpret_cast<const void*>(&apply));
     BT_INFO("pad-output", "ApplyOutputCommands %s\n", slot ? "hooked" : "not hooked: the vtable slot differs");
+    // The title sends pad output only from the first load on; the shim keeps these and applies them from the start
+    for (const TestCommand& c : test_commands()) forward_test(c);
 }
 
 }  // namespace bootytrap::pad_output

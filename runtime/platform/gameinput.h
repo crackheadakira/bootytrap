@@ -60,6 +60,8 @@ void poll();
 // bar colour is used unless BOOTYTRAP_DS_LIGHTBAR is set; `set` false gives the pad its player colour back.
 void set_title_trigger_effect(int trigger, const uint8_t effect[11]);
 void set_title_lightbar(bool set, uint8_t r, uint8_t g, uint8_t b);
+// A rumble floor for motor 0 (low frequency) or 1 (high frequency), 0..1, under what the title sets (tests)
+void set_title_rumble(int motor, float level);
 
 // Number of gamepads currently open by the backend (tests, gameinput_probe).
 int connected_count();
