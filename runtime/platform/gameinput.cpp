@@ -1601,6 +1601,15 @@ const uint8_t* player_rgb(int player) {
     return colors[player >= 0 ? player % 7 : 0];
 }
 
+// The colour and the player LEDs under the touchpad (SDL's pattern; | 0x20 switches without a fade): the LED reset a
+// Bluetooth pad needs before a colour clears both, so every colour goes out with them
+void set_ds_bt_light(uint8_t block[kDsEffectSize], const uint8_t rgb[3], int player) {
+    static const uint8_t lights[7] = {0x04, 0x0A, 0x15, 0x1B, 0x1F, 0x11, 0x0E};
+    block[1] |= 0x04 | 0x10;
+    std::memcpy(block + 44, rgb, 3);
+    block[43] = static_cast<uint8_t>(lights[player >= 0 ? player % 7 : 0] | 0x20);
+}
+
 // The DualSense's Bluetooth output report: 0x31, tag/sequence 0, magic 0x10, the 47-byte effects block, and a CRC-32
 // over the HIDP header 0xA2 and the rest (SDL's own layout, SDL_hidapi_ps5.c)
 bool send_ds_bluetooth(Device* d, const uint8_t block[kDsEffectSize]) {
@@ -1684,10 +1693,7 @@ void apply_output(Device* d, uint64_t now) {
                                  : s.title_lightbar_set ? s.title_lightbar
                                  : d->ds_bt_led_reset   ? player_rgb(d->player)
                                                         : nullptr;
-            if (rgb) {
-                block[1] |= 0x04;
-                std::memcpy(block + 44, rgb, 3);
-            }
+            if (rgb) set_ds_bt_light(block, rgb, d->player);
         }
         // After its connection light animation a Bluetooth DualSense takes a colour only once the LED state was reset
         // (SDL_hidapi_ps5.c, HIDAPI_DriverPS5_CheckPendingLEDReset)
@@ -2787,10 +2793,7 @@ void quiet_outputs() {
             uint8_t block[kDsEffectSize] = {};
             block[0] = 0x01 | 0x02 | 0x04 | 0x08;  // rumble 0, trigger effects given (off)
             block[10] = block[21] = 0x05;
-            if (d->ds_bt_led_reset) {  // the colour the pad had before the shim changed it
-                block[1] = 0x04;
-                std::memcpy(block + 44, player_rgb(d->player), 3);
-            }
+            if (d->ds_bt_led_reset) set_ds_bt_light(block, player_rgb(d->player), d->player);
             send_ds_bluetooth(d, block);
             continue;
         }
