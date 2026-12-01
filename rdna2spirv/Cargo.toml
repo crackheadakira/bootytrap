@@ -22,6 +22,9 @@ panic = "unwind"
 victory-shader = { path = "vendor/victory-shader" }
 serde_json = "1"
 sha2 = "0.10"
+quick-xml = "0.39"
+half = "2"
+texture2ddecoder = "0.1"
 
 
 # The vendored VIctory crate is a member, so its tests run here (cargo test -p victory-shader)
