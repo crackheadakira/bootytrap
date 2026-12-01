@@ -2,6 +2,8 @@
 #include "d3d12/xs/proxy.h"
 #include "memory/descriptor_read.h"
 
+#include <set>
+
 namespace rt::d3d12_xs {
 namespace xsd {
 namespace list_probe {
@@ -13,8 +15,34 @@ constexpr DWORD kStopExitCode = 0x4C495354;
 // declares (the UI and blit shaders read 4-6 descriptors from a table whose signature holds one CBV), and the arena is
 // a mirror of the title's heap, so copying past a table's end is never wrong.
 constexpr std::uint32_t kMinTableDescriptors = 64;
+// BOOTYTRAP_TABLE_EXTENTS_EXACT: a bound table starts at its root signature's reach and the draws that use it raise it
+// to what the bound pipeline's shaders read (table_reach); the 64 floor only where those reads are not known. The
+// floor copied stale heap slots past the table, which decoded as buffers at junk addresses (sp399-sp404).
+bool exact_tables() {
+    static const bool on = sw::get(sw::TABLE_EXTENTS_EXACT);
+    return on;
+}
+
 std::uint32_t table_count(ID3D12RootSignature* root, UINT parameter) {
-    return std::max(d3d12::root_table_descriptors(root, parameter), kMinTableDescriptors);
+    const std::uint32_t reach = d3d12::root_table_descriptors(root, parameter);
+    return exact_tables() ? std::max<std::uint32_t>(reach, 1) : std::max(reach, kMinTableDescriptors);
+}
+
+// With exact tables: a table a draw reads where the pipeline's reads are unknown gets the floor, logged once per
+// (pipeline, user SGPR)
+void table_fallback(Probe* self, Probe::Table& t, unsigned sgpr, const char* why) {
+    t.count = std::max(t.count, kMinTableDescriptors);
+    static auto& fallbacks = bootytrap::stats::named("tables.extent_fallbacks");
+    fallbacks.fetch_add(1, std::memory_order_relaxed);
+    static std::mutex mutex;
+    static std::set<std::pair<void*, unsigned>> told;
+    {
+        std::lock_guard lock(mutex);
+        if (told.size() >= 64 || !told.insert({self->pipeline, sgpr}).second) return;
+    }
+    BT_INFO("console list", "table through s%u copied at the %u-descriptor floor (%s): %s\n", sgpr,
+            kMinTableDescriptors, why,
+            bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline)).substr(0, 120).c_str());
 }
 
 // A root view carries no size: `cap` bytes from its VA (d3d12::sync_title_capped)
@@ -137,7 +165,14 @@ void table_reach(Probe* self, const Probe::Bound& bound) {
     if (!self->pipeline) return;
     find_va_tables(self, bound);
     std::array<std::int32_t, 32> extents{};
-    if (!d3d12::pipeline_table_extents(self->pipeline, extents)) return;
+    if (!d3d12::pipeline_table_extents(self->pipeline, extents)) {
+        if (exact_tables())
+            for (std::uint64_t m = bound.params; m; m &= m - 1) {
+                const unsigned p = unsigned(std::countr_zero(m));
+                table_fallback(self, self->tables[bound.table[p]], bound.sgpr[p], "no extents for the pipeline");
+            }
+        return;
+    }
     {   // DEBUG: a table the pipeline reads through a user SGPR no bound table fills (sp72: s6 never written, the
         // shader indexed a table at address 0 and the GPU faulted). Once per pipeline.
         const bool compute = &bound == &self->compute_bound;
@@ -166,6 +201,10 @@ void table_reach(Probe* self, const Probe::Bound& bound) {
     for (std::uint64_t m = bound.params; m; m &= m - 1) {
         const unsigned p = unsigned(std::countr_zero(m));
         const std::uint32_t sgpr = bound.sgpr[p];
+        if (exact_tables() && sgpr < extents.size() && extents[sgpr] == bootytrap::ShaderEntry::kTableDynamic) {
+            table_fallback(self, self->tables[bound.table[p]], sgpr, "read at offsets known only at run time");
+            continue;
+        }
         if (sgpr >= extents.size() || extents[sgpr] <= 0) continue;
         const std::uint32_t need = (std::uint32_t(extents[sgpr]) + d3d12::descriptor_size - 1) / d3d12::descriptor_size;
         auto& t = self->tables[bound.table[p]];
