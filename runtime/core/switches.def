@@ -101,6 +101,7 @@ SWITCH(WRITE_WATCH_PATHS, u64, "3", probe, "Write watch mask: 1 = arena copies, 
 // memory
 SWITCH(ARENA_LAZY, flag, "1", memory, "Back the GPU address arena in 64 MiB chunks as it is used (0: all up front)")
 SWITCH(ARENA_LOG, flag, "0", memory, "Log one line per arena VA handed out")
+SWITCH(TABLE_EXTENTS_EXACT, flag, "0", memory, "Copy a bound descriptor table as far as the shaders that use it read (index table_extents), the 64-descriptor floor only where that is unknown")
 SWITCH(ROOT_VIEW_CLIP, flag, "0", memory, "Copy for a root view or a table's buffer descriptor only the title memory at its VA (cut at the allocation's end), not a flat 64 KiB / 4 MiB")
 SWITCH(ARENA_MB, u64, "256", memory, "GPU address arena size in MiB (16..4095, capped by device limits)")
 SWITCH(BVH_COHERENT, flag, "1", memory, "bvh/ root UAV pages over slot 31 bound to title memory, not copied (0 keeps copies)")
