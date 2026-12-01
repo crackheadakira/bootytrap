@@ -584,12 +584,6 @@ unsigned device_proxy_slot_count(const void* device) {
 }
 
 void set_title_va_handler(TitleVaHandler handler) { g_title_va.store(handler, std::memory_order_release); }
-void set_mapped_query(MappedQuery query) { g_mapped_query.store(query, std::memory_order_release); }
-
-int query_mapped(std::uint64_t va, std::uint64_t size) {
-    const MappedQuery query = g_mapped_query.load(std::memory_order_acquire);
-    return query ? query(va, size) : -1;
-}
 
 void set_gpu_pages(const rt::xmem::GpuPages& pages) {
     std::lock_guard lock(g_gpu_pages_mutex);

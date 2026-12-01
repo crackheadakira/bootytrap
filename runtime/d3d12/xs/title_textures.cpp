@@ -1,5 +1,6 @@
 // Title textures: textures the title lays out in its own memory, their uploads, refresh and sparse backing.
 #include "d3d12/xs/proxy.h"
+#include "memory/readable.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -242,8 +243,6 @@ bool title_texture_written(TitleTexture& t) {
 
 void upload_title_texture(const TitleTexture& t);
 
-std::atomic<MappedQuery> g_mapped_query{nullptr};
-
 // Unmapped runs one refresh pass found (VirtualQuery's region for an uncommitted address): later textures in them are
 // not asked about again in that pass.
 using Holes = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
@@ -252,10 +251,7 @@ using Holes = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
 // regions; VirtualQuery only for other memory, as it walks a whole unmapped reservation in Wine (run fps3: 65k calls
 // a minute from the waiting textures took the menus from 30 to 5 fps).
 bool title_range_mapped(std::uint64_t va, std::uint64_t size, Holes* holes = nullptr) {
-    if (const MappedQuery query = g_mapped_query.load(std::memory_order_acquire)) {
-        const int mapped = query(va, size);
-        if (mapped >= 0) return mapped == 1;
-    }
+    if (const int mapped = rt::memory::query_mapped(va, size); mapped >= 0) return mapped == 1;
     for (std::uint64_t at = va; at < va + size;) {
         if (holes)
             for (const auto& [begin, end] : *holes)
@@ -265,7 +261,7 @@ bool title_range_mapped(std::uint64_t va, std::uint64_t size, Holes* holes = nul
         const auto base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
         const std::uint64_t next = base + mbi.RegionSize;
         if (next <= at) return false;
-        if (mbi.State != MEM_COMMIT) {
+        if (!rt::memory::region_readable(mbi)) {
             if (holes) holes->emplace_back(base, next);
             return false;
         }

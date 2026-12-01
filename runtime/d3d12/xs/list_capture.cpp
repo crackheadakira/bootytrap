@@ -1,6 +1,7 @@
 // DEBUG: the list probe's diagnostic capture: dumps, the readback arena and pool, calls, tables, images, movies.
 #include "d3d12/xs/proxy.h"
 #include "memory/descriptor_read.h"
+#include "memory/readable.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -249,18 +250,22 @@ void diag_queue_dump(ID3D12Resource* r, const char* kind) {
     g_diag_dumps.push_back({r, name, bootytrap::diag::frame() + 3});
 }
 
-ID3D12Resource* diag_target(std::uint64_t handle) {
-    if (!handle) return nullptr;
-    bootytrap::TargetView view{};
+// The target view record behind a CPU descriptor handle the title passed; false for a handle nothing readable backs
+bool read_target_view(std::uint64_t handle, bootytrap::TargetView& view) {
+    if (!handle || !rt::memory::readable(handle, sizeof(view))) return false;
     std::memcpy(&view, reinterpret_cast<const void*>(handle), sizeof(view));
-    return reinterpret_cast<ID3D12Resource*>(view.resource);
+    return true;
+}
+
+ID3D12Resource* diag_target(std::uint64_t handle) {
+    bootytrap::TargetView view{};
+    return read_target_view(handle, view) ? reinterpret_cast<ID3D12Resource*>(view.resource) : nullptr;
 }
 
 // The subresource a render or depth target view writes (mip + first layer x mips), and " mip M layer L" for the log
 UINT diag_target_sub(std::uint64_t handle, std::string* text) {
-    if (!handle) return 0;
     bootytrap::TargetView view{};
-    std::memcpy(&view, reinterpret_cast<const void*>(handle), sizeof(view));
+    if (!read_target_view(handle, view)) return 0;
     auto* r = reinterpret_cast<ID3D12Resource*>(view.resource);
     if (!r) return 0;
     const D3D12_RESOURCE_DESC d = r->GetDesc();

@@ -1,5 +1,6 @@
 // Title memory: mirrors of title-placed buffers, the title arena sync, upload blocks, slabs and title tiles.
 #include "d3d12/vk/device.h"
+#include "memory/readable.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -142,7 +143,7 @@ void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_
     // XMem's records first: VirtualQuery inside one of its large reservations walks all of it in Wine
     // (get_vprot_range_size, 13% of the menu's CPU time in run prof3).
     constexpr std::uint64_t kPage = 64 * 1024;
-    const int mapped = rt::d3d12_xs::query_mapped(source, size);
+    const int mapped = rt::memory::query_mapped(source, size);
     if (mapped == 1) {
         guarded_copy(destination, reinterpret_cast<const void*>(source), std::size_t(size));
         return;
@@ -150,7 +151,7 @@ void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_
     if (mapped == 0) {
         for (std::uint64_t at = source; at < source + size;) {
             const std::uint64_t end = std::min(source + size, (at / kPage + 1) * kPage);
-            if (rt::d3d12_xs::query_mapped(at, end - at) == 1)
+            if (rt::memory::query_mapped(at, end - at) == 1)
                 guarded_copy(destination + (at - source), reinterpret_cast<const void*>(at), std::size_t(end - at));
             at = end;
         }
@@ -163,37 +164,14 @@ void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_
         const std::uint64_t end =
             std::min<std::uint64_t>(to, reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
         if (end <= at) return;
-        if (mbi.State == MEM_COMMIT && mbi.Protect && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        if (rt::memory::region_readable(mbi))
             guarded_copy(destination + (at - source), reinterpret_cast<const void*>(at), std::size_t(end - at));
         at = end;
     }
 }
 
 // Whether copy_readable copies all of [source, source + size)
-bool title_readable(std::uint64_t source, std::uint64_t size) {
-    constexpr std::uint64_t kPage = 64 * 1024;
-    const int mapped = rt::d3d12_xs::query_mapped(source, size);
-    if (mapped == 1) return true;
-    if (mapped == 0) {
-        for (std::uint64_t at = source; at < source + size;) {
-            const std::uint64_t end = std::min(source + size, (at / kPage + 1) * kPage);
-            if (rt::d3d12_xs::query_mapped(at, end - at) != 1) return false;
-            at = end;
-        }
-        return true;
-    }
-    const std::uint64_t to = source + size;
-    for (std::uint64_t at = source; at < to;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return false;
-        const std::uint64_t end =
-            std::min<std::uint64_t>(to, reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
-        if (end <= at) return false;
-        if (mbi.State != MEM_COMMIT || !mbi.Protect || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
-        at = end;
-    }
-    return true;
-}
+bool title_readable(std::uint64_t source, std::uint64_t size) { return rt::memory::readable(source, size); }
 
 bool mirror_in_arena(const std::uint8_t* mirror) {
     const DeviceState* state = g_arena_state;
@@ -215,9 +193,7 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
     for (std::uint64_t page = va / kPage; page <= (va + size - 1) / kPage; ++page) {
         auto [it, fresh] = pages.emplace(page, false);
         if (fresh) {
-            MEMORY_BASIC_INFORMATION mbi{};
-            const bool readable = VirtualQuery(reinterpret_cast<void*>(page * kPage), &mbi, sizeof(mbi)) &&
-                                  mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+            const bool readable = rt::memory::readable(page * kPage, kPage, rt::memory::Need::any);
             it->second = readable && state->arena_reserve(page * kPage, kPage);
             BT_INFO_FIRST(8, "d3d12", "title page 0x%llx copied into the arena: %s\n",
                           static_cast<unsigned long long>(page * kPage),

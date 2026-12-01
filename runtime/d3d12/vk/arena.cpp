@@ -1,5 +1,6 @@
 // DeviceState's window over the GPU address arena, the arena allocator and the image memory pool.
 #include "d3d12/vk/device.h"
+#include "memory/readable.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -218,7 +219,7 @@ std::string DeviceState::diag_view(std::uint64_t va, std::uint32_t* gpu, std::ui
         std::snprintf(text, sizeof(text), "UNMAPPED (GPU reads 0); host: allocation %p, region %p + 0x%llx, state 0x%lx "
                       "protect 0x%lx, XMem %d", mbi.AllocationBase, mbi.BaseAddress,
                       (unsigned long long)mbi.RegionSize, mbi.State, mbi.Protect,
-                      rt::d3d12_xs::query_mapped(page, Window::kPage));
+                      rt::memory::query_mapped(page, Window::kPage));
     return text;
 }
 
@@ -254,17 +255,7 @@ void DeviceState::remove_window_mirror(std::uint64_t va) {
 }
 
 bool DeviceState::title_cpu_page(std::uint64_t page) {
-    const int mapped = rt::d3d12_xs::query_mapped(page, Window::kPage);
-    if (mapped >= 0) return mapped == 1;  // inside XMem's reservations, its own records answer
-    MEMORY_BASIC_INFORMATION mbi{};
-    for (std::uint64_t at = page; at < page + Window::kPage;) {
-        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return false;
-        if (mbi.State == MEM_COMMIT && mbi.Protect && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return true;
-        const std::uint64_t next = reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (next <= at) return false;
-        at = next;
-    }
-    return false;
+    return rt::memory::readable(page, Window::kPage, rt::memory::Need::any);
 }
 
 void DeviceState::release_page(const SectionPage& page) {

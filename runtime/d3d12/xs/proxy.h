@@ -394,7 +394,6 @@ HRESULT proxy_create_resource(DeviceProxy* self, const D3D12_HEAP_PROPERTIES* he
                               D3D12_RESOURCE_STATES initial_state, const D3D12_CLEAR_VALUE* clear_value,
                               const IID* riid, void** out);
 std::uint32_t title_swizzle(const D3D12_RESOURCE_DESC& title_desc);
-extern std::atomic<MappedQuery> g_mapped_query;
 HRESULT create_sparse_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DESC& title_desc, std::uint64_t va,
                                     REFIID riid, void** out);
 void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc, ID3D12Resource* resource);
