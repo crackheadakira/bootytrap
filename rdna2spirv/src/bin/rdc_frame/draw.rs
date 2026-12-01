@@ -216,6 +216,7 @@ pub fn run_draw(
         let tile = covered[k as usize];
         let (tx0, ty0) = (ax + (tile % tiles_x) * 8, ay + (tile / tiles_x) * 8);
         let mut cfg = group_config(64, [64, 1, 1], o, &words, &buffers, gpu, store, images);
+        cfg.subgroup = frame.module_wave.get(&fs_id).copied().unwrap_or(o.wave);
         let mut lane_px = Vec::new();
         for lane in 0..64u32 {
             let q = lane / 4;
@@ -321,6 +322,7 @@ fn vertex_stage(
             let chunk = &pairs[r as usize * 64..((r as usize + 1) * 64).min(pairs.len())];
             let n = chunk.len() as u32;
             let mut cfg = group_config(n, [n, 1, 1], o, words, buffers, gpu, store, images);
+            cfg.subgroup = frame.module_wave.get(&vs_id).copied().unwrap_or(o.wave);
             for (lane, &(inst, vert)) in chunk.iter().enumerate() {
                 let lane = lane as u32;
                 for i in vs_io.iter().filter(|i| !i.output) {
@@ -416,6 +418,7 @@ fn mesh_stage(
         let (lo, hi) = o.groups.map(|(a, b)| (a, b.min(total))).unwrap_or((0, total));
         let results = parallel(lo, hi, |g| {
             let mut cfg = group_config(threads, size, o, words, buffers, gpu, store, images);
+            cfg.subgroup = frame.module_wave.get(&mesh_id).copied().unwrap_or(o.wave);
             cfg.workgroup_id = [g % groups[0], g / groups[0] % groups[1], g / (groups[0] * groups[1])];
             cfg.num_workgroups = *groups;
             cfg.log_reads = true;
