@@ -355,6 +355,17 @@ fn produce_one(
             if !validate {
                 return Ok(());
             }
+            // spirv-val refuses an unknown instruction set: it checks a twin with each Bootytrap.AMD call as an
+            // OpUndef of its result type, and the module as written is what stays on disk
+            let twin = validation_twin(words);
+            let checked = if twin.len() != words.len() || twin != words {
+                let t = out.join(format!("{name}.twin.spv.tmp"));
+                let bytes: Vec<u8> = twin.iter().flat_map(|w| w.to_le_bytes()).collect();
+                std::fs::write(&t, bytes).map_err(|e| format!("write: {e}"))?;
+                Some(t)
+            } else {
+                None
+            };
             let exe = std::env::var("SPIRV_VAL").unwrap_or_else(|_| "spirv-val".into());
             let v = std::process::Command::new(&exe)
                 .args([
@@ -362,9 +373,12 @@ fn produce_one(
                     "vulkan1.3",
                     "--allow-offset-texture-operand",
                 ])
-                .arg(&tmp)
+                .arg(checked.as_ref().unwrap_or(&tmp))
                 .output()
                 .map_err(|e| format!("{exe}: {e}"))?;
+            if let Some(t) = &checked {
+                let _ = std::fs::remove_file(t);
+            }
             if v.status.success() {
                 return Ok(());
             }
@@ -414,6 +428,9 @@ fn main() {
     if argv.iter().any(|a| a == "--wave64-emulate") {
         rdna2spirv::emit::set_emulate_wave64(true);
     }
+    if argv.iter().any(|a| a == "--bvh-native") {
+        rdna2spirv::emit::set_bvh_native(true);
+    }
     match argv
         .iter()
         .position(|a| a == "--fma")
@@ -431,7 +448,7 @@ fn main() {
     if let Some(i) = argv.iter().position(|a| a == "--out") {
         let (Some(dir), Some(out)) = (argv.get(1), argv.get(i + 1)) else {
             eprintln!(
-                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--shader-profile portable|rdna]"
+                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--shader-profile portable|rdna]"
             );
             std::process::exit(2);
         };
@@ -552,4 +569,49 @@ fn main() {
     for (name, full) in t.why.unwrap_or_default() {
         println!("{name}: {full}");
     }
+}
+
+/// The module with every call of the Bootytrap.AMD set (emit/bvh.rs) replaced by OpUndef of its result type and the
+/// import dropped, for spirv-val; the same words when the module has none
+fn validation_twin(words: &[u32]) -> Vec<u32> {
+    const EXT_INST_IMPORT: u32 = 11;
+    const EXT_INST: u32 = 12;
+    const UNDEF: u32 = 1;
+    let name: Vec<u8> = rdna2spirv::emit::bvh::BOOTYTRAP_SET.bytes().collect();
+    let mut set = None;
+    let mut at = 5;
+    while at < words.len() {
+        let (len, op) = ((words[at] >> 16) as usize, words[at] & 0xffff);
+        if len == 0 {
+            return words.to_vec();
+        }
+        if op == EXT_INST_IMPORT && at + len <= words.len() {
+            let bytes: Vec<u8> = words[at + 2..at + len]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            if bytes.split(|&b| b == 0).next() == Some(&name[..]) {
+                set = Some(words[at + 1]);
+                break;
+            }
+        }
+        at += len;
+    }
+    let Some(set) = set else {
+        return words.to_vec();
+    };
+    let mut out = words[..5].to_vec();
+    let mut at = 5;
+    while at < words.len() {
+        let (len, op) = ((words[at] >> 16) as usize, words[at] & 0xffff);
+        let inst = &words[at..(at + len).min(words.len())];
+        if op == EXT_INST_IMPORT && inst.get(1) == Some(&set) {
+        } else if op == EXT_INST && inst.get(3) == Some(&set) {
+            out.extend_from_slice(&[(3 << 16) | UNDEF, inst[1], inst[2]]);
+        } else {
+            out.extend_from_slice(inst);
+        }
+        at += len.max(1);
+    }
+    out
 }

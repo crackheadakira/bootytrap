@@ -1,5 +1,5 @@
 mod buffer;
-mod bvh;
+pub mod bvh;
 pub mod compute;
 mod emulate;
 mod format;
@@ -101,6 +101,18 @@ fn rdna_profile() -> bool {
             .get()
             .unwrap_or_else(|| DEFAULT_RDNA_PROFILE.load(std::sync::atomic::Ordering::Relaxed))
     })
+}
+
+static BVH_NATIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// --bvh-native: image_bvh(64)_intersect_ray as one call of the Bootytrap.AMD set, which a patched RADV runs as the
+/// hardware instruction (bvh.rs), instead of the emulation over buffer reads
+pub fn set_bvh_native(on: bool) {
+    BVH_NATIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn bvh_native() -> bool {
+    BVH_NATIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static EMULATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

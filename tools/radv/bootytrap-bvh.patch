@@ -1,0 +1,39 @@
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -971,6 +971,27 @@
+ }
+ 
+ 
++/* Bootytrap: the console's image_bvh64_intersect_ray, operands as the console gave them (rdna2spirv emit/bvh.rs).
++ * The descriptor is a scalar register on the console, so the first lane's is every lane's. */
++static bool
++vtn_handle_bootytrap_amd(struct vtn_builder *b, SpvOp ext_opcode,
++                         const uint32_t *w, unsigned count)
++{
++   switch (w[4]) {
++   case 1: {
++      vtn_fail_if(count != 11, "Bootytrap.AMD BvhIntersectRay takes 6 operands");
++      nir_def *desc = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[5]));
++      nir_def *r = nir_bvh64_intersect_ray_amd(&b->nb, 32, desc, vtn_get_nir_ssa(b, w[6]),
++                                               vtn_get_nir_ssa(b, w[7]), vtn_get_nir_ssa(b, w[8]),
++                                               vtn_get_nir_ssa(b, w[9]), vtn_get_nir_ssa(b, w[10]));
++      vtn_push_nir_ssa(b, w[2], r);
++      return true;
++   }
++   default:
++      vtn_fail("Unknown Bootytrap.AMD instruction %u", w[4]);
++   }
++}
++
+ static void
+ vtn_handle_extension(struct vtn_builder *b, SpvOp opcode,
+                      const uint32_t *w, unsigned count)
+@@ -1008,6 +1029,8 @@
+          val->ext_handler = vtn_handle_dxil_quirk;
+       } else if (strstr(ext, "NonSemantic.") == ext) {
+          val->ext_handler = vtn_handle_non_semantic_instruction;
++      } else if (strcmp(ext, "Bootytrap.AMD") == 0) {
++         val->ext_handler = vtn_handle_bootytrap_amd;
+       } else if (strstr(ext, "MesaInternal") == ext) {
+          val->ext_handler = vtn_handle_mesa_internal;
+       } else {
