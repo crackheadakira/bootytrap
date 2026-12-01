@@ -889,9 +889,11 @@ impl Lower<'_> {
         let v = w.v;
         let o = *v.src.get(k).ok_or(())?;
         let high = v.opsel >> k & 1 != 0;
-        let x = match o {
-            Operand::Const(c @ 240..=248) if float => self.u(F16_INLINE[usize::from(c - 240)]),
-            o => self.word(&o, 0)?,
+        // DPP: source 0 is the permuted lane's register (valu_dpp)
+        let x = match (k, self.dpp_src0, o) {
+            (0, Some(d), _) => d,
+            (_, _, Operand::Const(c @ 240..=248)) if float => self.u(F16_INLINE[usize::from(c - 240)]),
+            (_, _, o) => self.word(&o, 0)?,
         };
         // SDWA narrows the 32 bits (a float constant's f16 over a zero high half) to the selected byte or word
         if let Some(sd) = v.sdwa.filter(|_| k < 2) {
