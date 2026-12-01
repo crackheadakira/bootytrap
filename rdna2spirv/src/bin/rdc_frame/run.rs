@@ -423,17 +423,24 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
         // the GPU could address memory the job does not bind
         let unmapped = reads.values().filter(|&&f| f == rdna2spirv::interp::READ_UNMAPPED).count();
         let gpu_ok = unmapped == 0 && errors.is_empty();
+        // the Vulkan runner binds no descriptor sets: a shader that read images or set 0 buffers is the oracle's only
+        let uses_descriptors = !images.read.lock().unwrap().is_empty()
+            || !images.written.lock().unwrap().is_empty()
+            || reads.keys().any(|&a| a >= BOUND_BASE && a < heap_base);
+        if o.gpu && gpu_ok && uses_descriptors {
+            println!("  translated shader on the GPU skipped: it reads images or descriptor-bound buffers");
+        }
         if (o.gpu || o.oracle.is_some()) && !gpu_ok {
             println!("  GPU checks skipped: {unmapped} unmapped reads, {} group errors", errors.len());
         }
         #[allow(unused_mut)]
         let mut translated: Option<std::collections::BTreeMap<u64, Vec<u8>>> = None;
         #[cfg(feature = "gpu")]
-        if let Some(dev) = device.as_ref().filter(|_| gpu_ok) {
+        if let Some(dev) = device.as_ref().filter(|_| gpu_ok && !uses_descriptors) {
             translated = Some(compare_on_gpu(dev, &store, &gpu, &o, &spirv, &words, heap_base, groups, &before_map, &now, &job_pages(&reads, &stores))?);
         }
         if let Some(dir) = o.oracle.as_ref().filter(|_| gpu_ok) {
-            if let Err(e) = compare_with_console(dir, &store, &spirv, &words, heap_base, groups, &before_map, &now, &job_pages(&reads, &stores), translated.as_ref()) {
+            if let Err(e) = compare_with_console(dir, &store, &spirv, &words, heap_base, groups, &before_map, &now, &job_pages(&reads, &stores), &reads, translated.as_ref()) {
                 println!("  console code: {e}");
             }
         }
@@ -714,6 +721,7 @@ fn compare_with_console(
     before: &HashMap<u64, u32>,
     after: &HashMap<u64, u32>,
     page_set: &std::collections::BTreeSet<u64>,
+    reads: &std::collections::BTreeMap<u64, u8>,
     translated: Option<&std::collections::BTreeMap<u64, Vec<u8>>>,
 ) -> Result<(), String> {
     const PAGE: u64 = 65536;
@@ -728,11 +736,60 @@ fn compare_with_console(
     let wave = if meta["wave32"].as_bool().unwrap_or(false) { 32 } else { 64 };
     let written: Vec<u64> = after.iter().filter(|(a, v)| before.get(a) != Some(v)).map(|(a, _)| *a).collect();
     let pre = |a: u64| before.get(&a).copied().or_else(|| store.word(a)).unwrap_or(0);
-    if let Some(&p) = page_set.iter().find(|&&p| p < heap) {
-        return Err(format!("page {p:#x} below the heap base: not submitted"));
+    // the translation's own descriptor-bound buffers (BOUND_BASE) are not console memory: the console code never sees them
+    let mut want: std::collections::BTreeSet<u64> = page_set.iter().copied().filter(|&p| p >= heap).collect();
+    // the textures behind every T# the dispatch read: the console code samples them from memory
+    let read_words: std::collections::BTreeSet<u64> = reads.keys().copied().collect();
+    let mut textures = 0usize;
+    for &a in read_words.iter().filter(|&&a| a % 32 == 0 && a >= heap) {
+        if !(1..8).all(|k| read_words.contains(&(a + 4 * k))) {
+            continue;
+        }
+        let w: Vec<u32> = (0..8).map(|k| pre(a + 4 * k)).collect();
+        let Some((va, bytes)) = texture_extent(&w) else { continue };
+        if bytes > 512 << 20 {
+            return Err(format!("a T# at {:#x} spans {} MiB: not submitted", a - heap, bytes >> 20));
+        }
+        let lo = (heap + va) & !(PAGE - 1);
+        for p in (lo..heap + va + bytes).step_by(PAGE as usize) {
+            want.insert(p);
+        }
+        textures += 1;
     }
-    let mut pages: std::collections::BTreeMap<u64, Vec<u8>> =
-        page_set.iter().map(|&p| (p, (0..PAGE / 4).flat_map(|k| pre(p + 4 * k).to_le_bytes()).collect())).collect();
+    let mut pages: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
+    for &p in &want {
+        // replayed writes over the capture's page
+        let mut bytes = store.page_bytes(p).unwrap_or_else(|| vec![0u8; PAGE as usize]);
+        for k in 0..(PAGE / 4) as usize {
+            if let Some(v) = before.get(&(p + 4 * k as u64)) {
+                bytes[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        pages.insert(p, bytes);
+    }
+    // format-0 buffer descriptors the dispatch read get a valid format (32_FLOAT, as Mesa builds them): this GPU drops
+    // raw accesses through FORMAT 0, the console evidently does not
+    let mut patched = std::collections::BTreeSet::new();
+    for &a in read_words.iter().filter(|&&a| a % 16 == 0 && a >= heap) {
+        if !(1..4).all(|k| read_words.contains(&(a + 4 * k))) {
+            continue;
+        }
+        let w: Vec<u32> = (0..4).map(|k| pre(a + 4 * k)).collect();
+        let sel_ok = (0..4).all(|i| matches!((w[3] >> (3 * i)) & 7, 0 | 1 | 4 | 5 | 6 | 7)) && w[3] & 0xFFF != 0;
+        let plausible = w[3] >> 30 == 0 && (w[3] >> 12) & 0x7F == 0 && w[3] & 0x0FF8_0000 == 0 && sel_ok && w[2] != 0 && (w[1] & 0xFFFF) < 0x20;
+        if plausible {
+            let p = (a + 12) & !(PAGE - 1);
+            if let Some(b) = pages.get_mut(&p) {
+                let o = ((a + 12) - p) as usize;
+                b[o..o + 4].copy_from_slice(&(w[3] | 22 << 12).to_le_bytes());
+                patched.insert(a + 12);
+                println!("    V# at VA {:#x}: {:08x} {:08x} {:08x} {:08x} given FORMAT 32_FLOAT", a - heap, w[0], w[1], w[2], w[3]);
+            }
+        }
+    }
+    if textures > 0 {
+        println!("  console code: {textures} textures mapped from the capture");
+    }
     // RDC_ORACLE_POISON=1: the dwords the interpreter wrote start as 0xCDCDCDCD, so every console store shows
     if std::env::var("RDC_ORACLE_POISON").is_ok_and(|v| v == "1") {
         for a in &written {
@@ -768,6 +825,17 @@ fn compare_with_console(
     std::fs::write(dir.join("job.txt"), job).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("pages.bin"), &blob).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("code.bin"), &code).map_err(|e| e.to_string())?;
+    // RDC_ORACLE_DRY=1: the job is built and described, nothing goes to the GPU
+    if std::env::var("RDC_ORACLE_DRY").is_ok_and(|v| v == "1") {
+        let backed = pages.keys().filter(|&&p| store.page_bytes(p).is_some()).count();
+        println!(
+            "  console code {name} (dry run): {} pages ({backed} with capture data), {textures} textures, {} V#s patched",
+            pages.len(),
+            patched.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        return Ok(());
+    }
     let launcher = std::env::var("RDC_ORACLE_BIN").unwrap_or_else(|_| "hw_replay_drm".into());
     let node = std::env::var("RDC_DRM_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
     let t0 = std::time::Instant::now();
@@ -795,6 +863,9 @@ fn compare_with_console(
                 Some(t) => u32::from_le_bytes(t[p][4 * k..4 * k + 4].try_into().unwrap()),
                 None => after.get(&a).copied().unwrap_or(before_v),
             };
+            if patched.contains(&a) {
+                continue;
+            }
             changed += (console != before_v) as u64;
             if console != other {
                 diffs.push((a, before_v, console, other));
@@ -834,4 +905,41 @@ fn job_pages(reads: &std::collections::BTreeMap<u64, u8>, stores: &std::collecti
         }
     }
     pages
+}
+
+// a T#'s texture: (console VA, bytes to map) for all its mips and layers, rounded up generously (GFX10 swizzled
+// layouts pad mips and tiles), None when the words are not a plausible image descriptor
+fn texture_extent(w: &[u32]) -> Option<(u64, u64)> {
+    let ty = w[3] >> 28;
+    if ty < 8 || (0..4).any(|i| !matches!((w[3] >> (3 * i)) & 7, 0 | 1 | 4 | 5 | 6 | 7)) {
+        return None;
+    }
+    let va = ((((w[1] & 0xFF) as u64) << 32) | w[0] as u64) << 8;
+    if va == 0 || va >= 1 << 40 {
+        return None;
+    }
+    let format = (w[1] >> 20) & 0x1FF;
+    let width = (((w[1] >> 30) & 3) | ((w[2] & 0xFFF) << 2)) as u64 + 1;
+    let height = ((w[2] >> 14) & 0x3FFF) as u64 + 1;
+    let last = (w[4] & 0x1FFF) as u64;
+    let layers = if ty == 10 { 1 } else { last + 1 };
+    let depth = if ty == 10 { last + 1 } else { 1 };
+    let mips = ((w[5] >> 4) & 0xF) as u64 + 1;
+    // bytes per texel by GFX10 format code; block-compressed codes (above 100) at most 1 byte a texel
+    let bpp: u64 = match format {
+        1..=6 => 1,
+        7..=19 => 2,
+        20..=61 => 4,
+        62..=71 => 8,
+        72..=74 => 12,
+        75..=77 => 16,
+        _ if format > 100 => 1,
+        _ => 4,
+    };
+    let mut bytes = 0u64;
+    for m in 0..mips {
+        let (x, y, z) = ((width >> m).max(1), (height >> m).max(1), (depth >> m).max(1));
+        bytes += x.next_multiple_of(256) * y.next_multiple_of(64) * z * bpp;
+    }
+    Some((va, bytes * layers + (256 << 10)))
 }
