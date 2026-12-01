@@ -193,6 +193,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_LOG_GAME_EVENTS` | flag | `0` | Log every XGameEventWrite |
 | `BOOTYTRAP_PACKAGED` | flag | `1` | XPackageIsPackagedProcess answer (0 = false) |
 | `BOOTYTRAP_PACKAGE_ID` | str | unset | Package identifier of the running game (default the built-in one) |
+| `BOOTYTRAP_RPF_REPLACE` | str | unset | <path hash>=<host file>[;...]: the host file replaces that RPF9 entry, any size |
 | `BOOTYTRAP_SAVE_DIR` | str | unset | Save folder (default %LOCALAPPDATA%/Bootytrap/saves) |
 | `BOOTYTRAP_UNIMPLEMENTED` | str | `log` | Unimplemented import policy: log, fail or stop |
 | `BOOTYTRAP_VK_DEVICE` | str | unset | Part of the Vulkan device name to use, any case (no match fails) |
