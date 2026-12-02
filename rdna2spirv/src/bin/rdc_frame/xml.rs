@@ -18,15 +18,24 @@ pub struct Chunk {
 
 impl Chunk {
     pub fn get(&self, path: &str) -> Option<&str> {
-        self.fields.iter().find(|(p, _)| p == path).map(|(_, v)| v.as_str())
+        self.fields
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, v)| v.as_str())
     }
     pub fn all<'a>(&'a self, suffix: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.fields.iter().filter(move |(p, _)| p.ends_with(suffix)).map(|(_, v)| v.as_str())
+        self.fields
+            .iter()
+            .filter(move |(p, _)| p.ends_with(suffix))
+            .map(|(_, v)| v.as_str())
     }
 }
 
 pub fn chunks(path: &Path, mut each: impl FnMut(Chunk)) {
-    let mut reader = Reader::from_reader(BufReader::with_capacity(1 << 20, fs::File::open(path).expect("xml")));
+    let mut reader = Reader::from_reader(BufReader::with_capacity(
+        1 << 20,
+        fs::File::open(path).expect("xml"),
+    ));
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut stack: Vec<String> = Vec::new();
@@ -47,7 +56,11 @@ pub fn chunks(path: &Path, mut each: impl FnMut(Chunk)) {
                     }
                 }
                 if tag == "chunk" {
-                    cur = Some(Chunk { index, name, fields: Vec::new() });
+                    cur = Some(Chunk {
+                        index,
+                        name,
+                        fields: Vec::new(),
+                    });
                     stack.clear();
                 } else if cur.is_some() {
                     stack.push(if name.is_empty() { tag } else { name });
@@ -104,10 +117,20 @@ pub fn sha(bytes: &[u8]) -> String {
 
 pub fn extract(zip: &Path, dir: &Path, indices: &[u64]) {
     fs::create_dir_all(dir).unwrap();
-    let missing: Vec<String> =
-        indices.iter().map(|i| format!("{i:06}")).filter(|n| !dir.join(n).exists()).collect();
+    let missing: Vec<String> = indices
+        .iter()
+        .map(|i| format!("{i:06}"))
+        .filter(|n| !dir.join(n).exists())
+        .collect();
     for batch in missing.chunks(2000) {
-        let st = Command::new("unzip").arg("-qq").arg("-o").arg(zip).args(batch).arg("-d").arg(dir).status();
+        let st = Command::new("unzip")
+            .arg("-qq")
+            .arg("-o")
+            .arg(zip)
+            .args(batch)
+            .arg("-d")
+            .arg(dir)
+            .status();
         if !st.map(|s| s.success()).unwrap_or(false) {
             eprintln!("rdc_frame: unzip of {} buffers failed", batch.len());
         }

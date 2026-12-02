@@ -23,7 +23,11 @@ pub struct Written {
 
 impl Written {
     pub fn new() -> Written {
-        Written { min: [f32::INFINITY; 4], max: [f32::NEG_INFINITY; 4], ..Default::default() }
+        Written {
+            min: [f32::INFINITY; 4],
+            max: [f32::NEG_INFINITY; 4],
+            ..Default::default()
+        }
     }
     pub fn add(&mut self, v: [f32; 4]) {
         self.texels += 1;
@@ -85,6 +89,8 @@ fn format_info(f: u32) -> Option<(usize, u8, usize)> {
         100 => (4, 1, 1),
         101 => (8, 2, 2),
         103 => (8, 1, 2),
+        // R64_UINT: the two dwords of an R32G32_UINT texel (64-bit atomic views)
+        110 => (8, 2, 2),
         107 => (16, 2, 4),
         109 => (16, 1, 4),
         122 => (4, 5, 3),
@@ -138,7 +144,11 @@ pub fn is_int(f: u32) -> bool {
 }
 
 fn srgb(x: f32) -> f32 {
-    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 fn f11(v: u32, mbits: u32) -> f32 {
@@ -148,12 +158,39 @@ fn f11(v: u32, mbits: u32) -> f32 {
     if e == 31 {
         return if m == 0 { f32::INFINITY } else { f32::NAN };
     }
-    if e == 0 { m as f32 / scale * 2f32.powi(-14) } else { (1.0 + m as f32 / scale) * 2f32.powi(e as i32 - 15) }
+    if e == 0 {
+        m as f32 / scale * 2f32.powi(-14)
+    } else {
+        (1.0 + m as f32 / scale) * 2f32.powi(e as i32 - 15)
+    }
 }
 
 // a texel as 4 dwords: floats as their bits, integers as they are
 pub fn texel_bytes(f: u32) -> Option<usize> {
     format_info(f).map(|x| x.0).or(block_bytes(f))
+}
+
+// texels of a float format holding a NaN or infinity, and the texels looked at
+pub fn nonfinite_texels(f: u32, bytes: &[u8]) -> (usize, usize) {
+    let Some((n, kind, ch)) = format_info(f) else {
+        return (0, 0);
+    };
+    if !matches!(kind, 1 | 5) {
+        return (0, 0);
+    }
+    let mut bad = 0;
+    let mut all = 0;
+    for t in bytes.chunks_exact(n) {
+        let v = decode(f, t);
+        all += 1;
+        if v[..ch.min(4)]
+            .iter()
+            .any(|&x| !f32::from_bits(x).is_finite())
+        {
+            bad += 1;
+        }
+    }
+    (bad, all)
 }
 
 pub fn decode_texel(f: u32, b: &[u8]) -> [f32; 4] {
@@ -164,9 +201,20 @@ pub fn decode_texel(f: u32, b: &[u8]) -> [f32; 4] {
 }
 
 fn decode(f: u32, b: &[u8]) -> [u32; 4] {
-    let Some((bytes, kind, ch)) = format_info(f) else { return [0; 4] };
+    let Some((bytes, kind, ch)) = format_info(f) else {
+        return [0; 4];
+    };
     let fb = |x: f32| x.to_bits();
-    let mut out = [0u32, 0, 0, if kind == 2 || kind == 3 { 1 } else { 1f32.to_bits() }];
+    let mut out = [
+        0u32,
+        0,
+        0,
+        if kind == 2 || kind == 3 {
+            1
+        } else {
+            1f32.to_bits()
+        },
+    ];
     match f {
         44 | 50 => {
             let c = [b[2], b[1], b[0], b[3]];
@@ -179,7 +227,11 @@ fn decode(f: u32, b: &[u8]) -> [u32; 4] {
             let v = u32::from_le_bytes(b[..4].try_into().unwrap());
             let c = [v & 1023, (v >> 10) & 1023, (v >> 20) & 1023, v >> 30];
             for k in 0..4 {
-                out[k] = if f == 68 { c[k] } else { fb(c[k] as f32 / if k == 3 { 3.0 } else { 1023.0 }) };
+                out[k] = if f == 68 {
+                    c[k]
+                } else {
+                    fb(c[k] as f32 / if k == 3 { 3.0 } else { 1023.0 })
+                };
             }
         }
         122 => {
@@ -207,6 +259,8 @@ fn decode(f: u32, b: &[u8]) -> [u32; 4] {
                 out[k] = match (kind, w) {
                     (0, 1) => fb(raw as f32 / 255.0),
                     (0, 2) => fb(raw as f32 / 65535.0),
+                    // sRGB formats keep alpha linear
+                    (4, _) if k == 3 => fb(raw as f32 / 255.0),
                     (4, _) => fb(srgb(raw as f32 / 255.0)),
                     (1, 2) => fb(f16::from_bits(raw as u16).to_f32()),
                     (1, _) => raw,
@@ -221,7 +275,9 @@ fn decode(f: u32, b: &[u8]) -> [u32; 4] {
 }
 
 fn encode(f: u32, t: [u32; 4], b: &mut [u8]) {
-    let Some((bytes, kind, ch)) = format_info(f) else { return };
+    let Some((bytes, kind, ch)) = format_info(f) else {
+        return;
+    };
     let fl = |x: u32| f32::from_bits(x);
     let un = |x: u32, max: f32| (fl(x).clamp(0.0, 1.0) * max).round() as u32;
     match f {
@@ -232,7 +288,10 @@ fn encode(f: u32, t: [u32; 4], b: &mut [u8]) {
             }
         }
         64 => {
-            let v = un(t[0], 1023.0) | un(t[1], 1023.0) << 10 | un(t[2], 1023.0) << 20 | un(t[3], 3.0) << 30;
+            let v = un(t[0], 1023.0)
+                | un(t[1], 1023.0) << 10
+                | un(t[2], 1023.0) << 20
+                | un(t[3], 3.0) << 30;
             b[..4].copy_from_slice(&v.to_le_bytes());
         }
         68 => {
@@ -321,7 +380,9 @@ impl Images {
     pub fn changed(&self) -> Vec<(u64, Vec<u8>)> {
         let ids: Vec<u64> = self.touched.lock().unwrap().iter().copied().collect();
         let data = self.data.lock().unwrap();
-        ids.iter().filter_map(|id| Some((*id, data.get(id)?.read().unwrap().clone()))).collect()
+        ids.iter()
+            .filter_map(|id| Some((*id, data.get(id)?.read().unwrap().clone())))
+            .collect()
     }
 
     /// mip 0, layer 0 of an image decoded as `format`: (width, height, texels as f32 RGBA)
@@ -334,7 +395,11 @@ impl Images {
             (0..n)
                 .map(|k| {
                     let i = off + k * bpp;
-                    let t = if i + bpp <= d.len() { decode(format, &d[i..i + bpp]) } else { [0; 4] };
+                    let t = if i + bpp <= d.len() {
+                        decode(format, &d[i..i + bpp])
+                    } else {
+                        [0; 4]
+                    };
                     t.map(f32::from_bits)
                 })
                 .collect()
@@ -366,12 +431,21 @@ impl Images {
 
     /// byte offsets of the texels the journalled writes changed in an image
     pub fn journal_offsets(&self, id: u64) -> BTreeSet<usize> {
-        self.journal.lock().unwrap().iter().flatten().filter(|j| j.0 == id).map(|j| j.1).collect()
+        self.journal
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .filter(|j| j.0 == id)
+            .map(|j| j.1)
+            .collect()
     }
 
     /// where each (layer, mip) of an image starts in its bytes, with the mip's extent
     pub fn layout(&self, id: u64) -> Vec<(u32, u32, usize, [u32; 3])> {
-        let Some(image) = self.store.frame.images.get(&id) else { return Vec::new() };
+        let Some(image) = self.store.frame.images.get(&id) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for layer in 0..image.layers.max(1) {
             for mip in 0..image.mips.max(1) {
@@ -384,12 +458,18 @@ impl Images {
 
     /// image contents from a saved replay state
     pub fn restore(&self, id: u64, bytes: Vec<u8>) {
-        self.data.lock().unwrap().insert(id, Arc::new(RwLock::new(bytes)));
+        self.data
+            .lock()
+            .unwrap()
+            .insert(id, Arc::new(RwLock::new(bytes)));
         self.touched.lock().unwrap().insert(id);
     }
 
     fn view(&self, h: &Handle) -> Option<(u64, &'static View, &'static Image)> {
-        self.used_images.lock().unwrap().insert((h.binding, h.index));
+        self.used_images
+            .lock()
+            .unwrap()
+            .insert((h.binding, h.index));
         let f = self.store.frame;
         let slot = f.slot(self.set(), h.binding, h.index)?;
         let view = f.views.get(&slot.resource)?;
@@ -411,7 +491,9 @@ impl Images {
         let size = |m: u32| {
             let e = ext(m);
             match block_bytes(image.format) {
-                Some(bb) => e[0].div_ceil(4) as usize * e[1].div_ceil(4) as usize * e[2] as usize * bb,
+                Some(bb) => {
+                    e[0].div_ceil(4) as usize * e[1].div_ceil(4) as usize * e[2] as usize * bb
+                }
                 None => ((e[0] * e[1] * e[2]) as usize * bpp).div_ceil(4) * 4,
             }
         };
@@ -435,7 +517,12 @@ impl Images {
             }
             v
         };
-        self.data.lock().unwrap().entry(id).or_insert_with(|| Arc::new(RwLock::new(loaded))).clone()
+        self.data
+            .lock()
+            .unwrap()
+            .entry(id)
+            .or_insert_with(|| Arc::new(RwLock::new(loaded)))
+            .clone()
     }
 
     fn with_data<R>(&self, id: u64, image: &Image, f: impl FnOnce(&[u8]) -> R) -> R {
@@ -446,7 +533,17 @@ impl Images {
         f(&mut self.image_data(id, image).write().unwrap())
     }
 
-    fn texel(&self, id: u64, image: &Image, view: &View, layer: u32, mip: u32, x: i64, y: i64, z: i64) -> [u32; 4] {
+    fn texel(
+        &self,
+        id: u64,
+        image: &Image,
+        view: &View,
+        layer: u32,
+        mip: u32,
+        x: i64,
+        y: i64,
+        z: i64,
+    ) -> [u32; 4] {
         if let Some(va) = FALLBACK.with(|f| *f)
             && Some(id) == self.fallback_image()
         {
@@ -462,26 +559,46 @@ impl Images {
             let (bx, by) = (e[0].div_ceil(4) as usize, e[1].div_ceil(4) as usize);
             let i = off + ((z as usize * by + y as usize / 4) * bx + x as usize / 4) * bb;
             if image.format == 143 || image.format == 144 {
-                self.unsupported.lock().unwrap().insert("BC6H decoded clamped to 8 bits".into());
+                self.unsupported
+                    .lock()
+                    .unwrap()
+                    .insert("BC6H decoded clamped to 8 bits".into());
             }
             return self.with_data(id, image, |d| {
-                if i + bb <= d.len() { decode_block(image.format, &d[i..i + bb], x as usize % 4, y as usize % 4) } else { [0; 4] }
+                if i + bb <= d.len() {
+                    decode_block(image.format, &d[i..i + bb], x as usize % 4, y as usize % 4)
+                } else {
+                    [0; 4]
+                }
             });
         }
         let Some((bpp, ..)) = format_info(image.format) else {
-            self.unsupported.lock().unwrap().insert(format!("image format {}", image.format));
+            self.unsupported
+                .lock()
+                .unwrap()
+                .insert(format!("image format {}", image.format));
             return [0; 4];
         };
         if format_info(view.format).is_none() {
-            self.unsupported.lock().unwrap().insert(format!("view format {}", view.format));
+            self.unsupported
+                .lock()
+                .unwrap()
+                .insert(format!("view format {}", view.format));
             return [0; 4];
         }
         let (off, e) = Self::subresource(image, layer, mip);
         if x < 0 || y < 0 || z < 0 || x >= e[0] as i64 || y >= e[1] as i64 || z >= e[2] as i64 {
             return [0; 4];
         }
-        let i = off + ((z as usize * e[1] as usize + y as usize) * e[0] as usize + x as usize) * bpp;
-        let t = self.with_data(id, image, |d| if i + bpp <= d.len() { decode(view.format, &d[i..i + bpp]) } else { [0; 4] });
+        let i =
+            off + ((z as usize * e[1] as usize + y as usize) * e[0] as usize + x as usize) * bpp;
+        let t = self.with_data(id, image, |d| {
+            if i + bpp <= d.len() {
+                decode(view.format, &d[i..i + bpp])
+            } else {
+                [0; 4]
+            }
+        });
         // RDC_SANITIZE=1: non-finite texels read as 0 (does a stage make garbage from clean input?)
         if SANITIZE.with(|s| *s) && !is_int(view.format) {
             return t.map(|x| if f32::from_bits(x).is_finite() { x } else { 0 });
@@ -534,14 +651,21 @@ impl Images {
 
 impl ImageAccess for Images {
     fn sample(&self, h: &Handle, coord: &[f32], lod: f32) -> [u32; 4] {
-        let Some((id, view, image)) = self.view(h) else { return [0; 4] };
+        let Some((id, view, image)) = self.view(h) else {
+            return [0; 4];
+        };
         if view.view_type == 3 || view.view_type == 6 {
-            self.unsupported.lock().unwrap().insert("cube sampling".into());
+            self.unsupported
+                .lock()
+                .unwrap()
+                .insert("cube sampling".into());
         }
         let s = self.sampler(h);
         let (n, arrayed) = Self::axes(view);
         let layer = if arrayed {
-            view.base_layer + (coord.get(n).copied().unwrap_or(0.0).round().max(0.0) as u32).min(view.layers.max(1) - 1)
+            view.base_layer
+                + (coord.get(n).copied().unwrap_or(0.0).round().max(0.0) as u32)
+                    .min(view.layers.max(1) - 1)
         } else {
             view.base_layer
         };
@@ -549,12 +673,13 @@ impl ImageAccess for Images {
         let mips = view.mips.max(1);
         let lod = if lod.is_finite() { lod.max(0.0) } else { 0.0 };
         let mip_linear = s.is_some_and(|s| s.mip == 1) && !int;
-        let levels: Vec<(u32, f32)> = if mip_linear && lod.fract() > 0.0 && (lod.floor() as u32) + 1 < mips {
-            let m = lod.floor() as u32;
-            vec![(m, 1.0 - lod.fract()), (m + 1, lod.fract())]
-        } else {
-            vec![(((lod + 0.5).floor() as u32).min(mips - 1), 1.0)]
-        };
+        let levels: Vec<(u32, f32)> =
+            if mip_linear && lod.fract() > 0.0 && (lod.floor() as u32) + 1 < mips {
+                let m = lod.floor() as u32;
+                vec![(m, 1.0 - lod.fract()), (m + 1, lod.fract())]
+            } else {
+                vec![(((lod + 0.5).floor() as u32).min(mips - 1), 1.0)]
+            };
         let linear = s.is_some_and(|s| s.mag == 1 || s.min == 1) && !int;
         let address = s.map(|s| s.address).unwrap_or([2; 3]);
         let mut acc = [0f32; 4];
@@ -595,7 +720,11 @@ impl ImageAccess for Images {
                                 None => inside = false,
                             }
                         }
-                        let t = if inside { self.texel(id, image, view, layer, mip, q[0], q[1], q[2]) } else { [0; 4] };
+                        let t = if inside {
+                            self.texel(id, image, view, layer, mip, q[0], q[1], q[2])
+                        } else {
+                            [0; 4]
+                        };
                         if int {
                             first_int.get_or_insert(t);
                         } else {
@@ -607,55 +736,121 @@ impl ImageAccess for Images {
                 }
             }
         }
-        let out = if int { first_int.unwrap_or([0; 4]) } else { acc.map(f32::to_bits) };
+        let out = if int {
+            first_int.unwrap_or([0; 4])
+        } else {
+            acc.map(f32::to_bits)
+        };
         if !int {
-            self.read.lock().unwrap().entry((id, view.format)).or_insert_with(Written::new).add(out.map(f32::from_bits));
+            self.read
+                .lock()
+                .unwrap()
+                .entry((id, view.format))
+                .or_insert_with(Written::new)
+                .add(out.map(f32::from_bits));
         }
         out
     }
 
     fn fetch(&self, h: &Handle, coord: &[i64], lod: u32) -> [u32; 4] {
-        let Some((id, view, image)) = self.view(h) else { return [0; 4] };
+        let Some((id, view, image)) = self.view(h) else {
+            return [0; 4];
+        };
         let (n, arrayed) = Self::axes(view);
-        let layer = if arrayed { view.base_layer + coord.get(n).copied().unwrap_or(0).max(0) as u32 } else { view.base_layer };
-        let c = |k: usize| if k < n { coord.get(k).copied().unwrap_or(0) } else { 0 };
-        let out = self.texel(id, image, view, layer, view.base_mip + lod, c(0), c(1), c(2));
+        let layer = if arrayed {
+            view.base_layer + coord.get(n).copied().unwrap_or(0).max(0) as u32
+        } else {
+            view.base_layer
+        };
+        let c = |k: usize| {
+            if k < n {
+                coord.get(k).copied().unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        let out = self.texel(
+            id,
+            image,
+            view,
+            layer,
+            view.base_mip + lod,
+            c(0),
+            c(1),
+            c(2),
+        );
         if !is_int(view.format) {
-            self.read.lock().unwrap().entry((id, view.format)).or_insert_with(Written::new).add(out.map(f32::from_bits));
+            self.read
+                .lock()
+                .unwrap()
+                .entry((id, view.format))
+                .or_insert_with(Written::new)
+                .add(out.map(f32::from_bits));
         }
         out
     }
 
     fn write(&self, h: &Handle, coord: &[i64], t: [u32; 4]) {
-        let Some((id, view, image)) = self.view(h) else { return };
+        let Some((id, view, image)) = self.view(h) else {
+            return;
+        };
         self.write_view(id, view, image, coord, t);
     }
 
     fn gather(&self, h: &Handle, coord: &[f32], component: u32) -> [u32; 4] {
-        let Some((id, view, image)) = self.view(h) else { return [0; 4] };
+        let Some((id, view, image)) = self.view(h) else {
+            return [0; 4];
+        };
         let (n, arrayed) = Self::axes(view);
         let layer = if arrayed {
-            view.base_layer + (coord.get(n).copied().unwrap_or(0.0).round().max(0.0) as u32).min(view.layers.max(1) - 1)
+            view.base_layer
+                + (coord.get(n).copied().unwrap_or(0.0).round().max(0.0) as u32)
+                    .min(view.layers.max(1) - 1)
         } else {
             view.base_layer
         };
         let address = self.sampler(h).map(|s| s.address).unwrap_or([2; 3]);
         let (_, e) = Self::subresource(image, layer, view.base_mip);
-        let c = |k: usize| coord.get(k).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+        let c = |k: usize| {
+            coord
+                .get(k)
+                .copied()
+                .filter(|x| x.is_finite())
+                .unwrap_or(0.0)
+        };
         let x0 = (c(0) * e[0] as f32 - 0.5).floor() as i64;
         let y0 = (c(1) * e[1] as f32 - 0.5).floor() as i64;
         let at = |x: i64, y: i64| -> u32 {
-            match (wrap(x, e[0] as i64, address[0]), wrap(y, e[1] as i64, address[1])) {
-                (Some(x), Some(y)) => self.texel(id, image, view, layer, view.base_mip, x, y, 0)[component.min(3) as usize],
+            match (
+                wrap(x, e[0] as i64, address[0]),
+                wrap(y, e[1] as i64, address[1]),
+            ) {
+                (Some(x), Some(y)) => self.texel(id, image, view, layer, view.base_mip, x, y, 0)
+                    [component.min(3) as usize],
                 _ => 0,
             }
         };
-        let out = [at(x0, y0 + 1), at(x0 + 1, y0 + 1), at(x0 + 1, y0), at(x0, y0)];
+        let out = [
+            at(x0, y0 + 1),
+            at(x0 + 1, y0 + 1),
+            at(x0 + 1, y0),
+            at(x0, y0),
+        ];
         if !is_int(view.format) {
-            self.read.lock().unwrap().entry((id, 1000 + component)).or_insert_with(Written::new).add(out.map(f32::from_bits));
+            self.read
+                .lock()
+                .unwrap()
+                .entry((id, 1000 + component))
+                .or_insert_with(Written::new)
+                .add(out.map(f32::from_bits));
         } else {
             let v = out.map(|x| x as f32);
-            self.read.lock().unwrap().entry((id, 2000 + component)).or_insert_with(Written::new).add(v);
+            self.read
+                .lock()
+                .unwrap()
+                .entry((id, 2000 + component))
+                .or_insert_with(Written::new)
+                .add(v);
         }
         out
     }
@@ -672,8 +867,12 @@ impl Images {
     // a color attachment write: the view's base mip and layer at (x, y)
     pub fn write_attachment(&self, view_id: u64, x: i64, y: i64, t: [u32; 4]) {
         let f = self.store.frame;
-        let Some(view) = f.views.get(&view_id) else { return };
-        let Some(image) = f.images.get(&view.image) else { return };
+        let Some(view) = f.views.get(&view_id) else {
+            return;
+        };
+        let Some(image) = f.images.get(&view.image) else {
+            return;
+        };
         let mut v = view.clone();
         v.view_type = 1;
         let v: &'static View = Box::leak(Box::new(v));
@@ -682,18 +881,32 @@ impl Images {
 
     fn write_view(&self, id: u64, view: &View, image: &Image, coord: &[i64], t: [u32; 4]) {
         let Some((bpp, ..)) = format_info(image.format) else {
-            self.unsupported.lock().unwrap().insert(format!("image format {} (write)", image.format));
+            self.unsupported
+                .lock()
+                .unwrap()
+                .insert(format!("image format {} (write)", image.format));
             return;
         };
         let (n, arrayed) = Self::axes(view);
-        let layer = if arrayed { view.base_layer + coord.get(n).copied().unwrap_or(0).max(0) as u32 } else { view.base_layer };
-        let c = |k: usize| if k < n { coord.get(k).copied().unwrap_or(0) } else { 0 };
+        let layer = if arrayed {
+            view.base_layer + coord.get(n).copied().unwrap_or(0).max(0) as u32
+        } else {
+            view.base_layer
+        };
+        let c = |k: usize| {
+            if k < n {
+                coord.get(k).copied().unwrap_or(0)
+            } else {
+                0
+            }
+        };
         let (off, e) = Self::subresource(image, layer, view.base_mip);
         let (x, y, z) = (c(0), c(1), c(2));
         if x < 0 || y < 0 || z < 0 || x >= e[0] as i64 || y >= e[1] as i64 || z >= e[2] as i64 {
             return;
         }
-        let i = off + ((z as usize * e[1] as usize + y as usize) * e[0] as usize + x as usize) * bpp;
+        let i =
+            off + ((z as usize * e[1] as usize + y as usize) * e[0] as usize + x as usize) * bpp;
         self.with_data_mut(id, image, |d| {
             if i + bpp <= d.len() {
                 if let Some(j) = self.journal.lock().unwrap().as_mut() {
@@ -714,7 +927,9 @@ impl Images {
     }
 
     fn size_of(&self, h: &Handle, lod: u32) -> [u32; 3] {
-        let Some((_, view, image)) = self.view(h) else { return [0; 3] };
+        let Some((_, view, image)) = self.view(h) else {
+            return [0; 3];
+        };
         let (_, e) = Self::subresource(image, view.base_layer, view.base_mip + lod);
         let (n, arrayed) = Self::axes(view);
         let mut out = e;

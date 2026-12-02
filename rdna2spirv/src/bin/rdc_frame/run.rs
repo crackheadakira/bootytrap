@@ -41,23 +41,43 @@ pub fn push_words(store: &Store, push: &[u8]) -> Vec<u32> {
             bytes[start..end].copy_from_slice(&data[..end - start]);
         }
     }
-    bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
 }
 
 // set 0 for the images, its buffer descriptors at addresses of their own
-pub fn bind_set0(frame: &Frame, store: &Store, images: &Images, set0: u64) -> HashMap<(u32, u32), u64> {
+pub fn bind_set0(
+    frame: &Frame,
+    store: &Store,
+    images: &Images,
+    set0: u64,
+) -> HashMap<(u32, u32), u64> {
     images.set_descriptor_set(set0);
     let mut buffers = HashMap::new();
     store.bound.lock().unwrap().clear();
-    if let Some(layout) = frame.set_layout.get(&set0).and_then(|l| frame.set_layouts.get(l)) {
+    if let Some(layout) = frame
+        .set_layout
+        .get(&set0)
+        .and_then(|l| frame.set_layouts.get(l))
+    {
         for &(binding, kind, _) in layout {
             if (kind == 6 || kind == 7)
                 && let Some(s) = frame.slot(set0, binding, 0)
                 && let Some(b) = frame.buffers.get(&s.resource)
             {
                 let base = BOUND_BASE + ((binding as u64) << 36);
-                let size = if s.range == u64::MAX { b.size.saturating_sub(s.offset) } else { s.range };
-                store.bound.lock().unwrap().push((base, s.resource, s.offset, size));
+                let size = if s.range == u64::MAX {
+                    b.size.saturating_sub(s.offset)
+                } else {
+                    s.range
+                };
+                store
+                    .bound
+                    .lock()
+                    .unwrap()
+                    .push((base, s.resource, s.offset, size));
                 buffers.insert((0u32, binding), base);
             }
         }
@@ -68,17 +88,25 @@ pub fn bind_set0(frame: &Frame, store: &Store, images: &Images, set0: u64) -> Ha
 pub fn module_words(store: &Store, frame: &Frame, module_id: u64) -> Result<Vec<u32>, String> {
     let code = frame.module_code.get(&module_id).copied().unwrap_or(0);
     let bytes = std::fs::read(store.path(code)).map_err(|e| format!("module {module_id}: {e}"))?;
-    let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     // RDC_SPIRV_OVERRIDE=<dir>: an FSPX program's module replaced by <dir>/<name>.spv (a fixed translation); the
     // name comes from the game's translation in RDC_SHADERS (<shaders dir>)
-    if let (Ok(dir), Ok(shaders)) = (std::env::var("RDC_SPIRV_OVERRIDE"), std::env::var("RDC_SHADERS"))
-        && let Some(name) = fspx_name(Path::new(&shaders), &words)
+    if let (Ok(dir), Ok(shaders)) = (
+        std::env::var("RDC_SPIRV_OVERRIDE"),
+        std::env::var("RDC_SHADERS"),
+    ) && let Some(name) = fspx_name(Path::new(&shaders), &words)
         && let Ok(b) = std::fs::read(Path::new(&dir).join(format!("{name}.spv")))
     {
         if b != bytes {
             println!("  module {module_id}: {name} from {dir}");
         }
-        return Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
+        return Ok(b
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect());
     }
     Ok(words)
 }
@@ -184,7 +212,13 @@ fn save_state(path: &Path, last: u64, gpu: &SharedMemory, images: &Images) -> st
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, &out)?;
     std::fs::rename(&tmp, path)?;
-    println!("saved state after chunk {last}: {} dwords, {} images, {} MB to {}", mem.len(), changed.len(), out.len() >> 20, path.display());
+    println!(
+        "saved state after chunk {last}: {} dwords, {} images, {} MB to {}",
+        mem.len(),
+        changed.len(),
+        out.len() >> 20,
+        path.display()
+    );
     Ok(())
 }
 
@@ -199,7 +233,10 @@ fn load_state(path: &Path, images: &Images) -> Result<(u64, HashMap<u64, u32>), 
     let mut i = 24;
     let mut mem = HashMap::with_capacity(n);
     for _ in 0..n {
-        mem.insert(u64_at(i), u32::from_le_bytes(b[i + 8..i + 12].try_into().unwrap()));
+        mem.insert(
+            u64_at(i),
+            u32::from_le_bytes(b[i + 8..i + 12].try_into().unwrap()),
+        );
         i += 12;
     }
     let m = u64_at(i) as usize;
@@ -209,7 +246,11 @@ fn load_state(path: &Path, images: &Images) -> Result<(u64, HashMap<u64, u32>), 
         images.restore(id, b[i + 16..i + 16 + len].to_vec());
         i += 16 + len;
     }
-    println!("loaded state after chunk {last}: {} dwords, {m} images from {}", mem.len(), path.display());
+    println!(
+        "loaded state after chunk {last}: {} dwords, {m} images from {}",
+        mem.len(),
+        path.display()
+    );
     Ok((last, mem))
 }
 
@@ -229,7 +270,11 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
     );
     // the export buffers these dispatches need for code and push constants
     let mut wanted = Vec::new();
-    for d in frame.dispatches.iter().filter(|d| o.dispatches.contains(&d.at)) {
+    for d in frame
+        .dispatches
+        .iter()
+        .filter(|d| o.dispatches.contains(&d.at))
+    {
         if let Some(m) = frame.pipelines.get(&d.pipeline)
             && let Some(&b) = frame.module_code.get(m)
         {
@@ -253,7 +298,13 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
     // everything else small: snapshots, writes (extracted once)
     // RDC_UNZIP_ALL=1: every buffer at once (else each is extracted when first read, store.rs)
     if std::env::var("RDC_UNZIP_ALL").is_ok_and(|v| v == "1") && !bufdir.join(".all").exists() {
-        let st = std::process::Command::new("unzip").arg("-qq").arg("-o").arg(&zip).arg("-d").arg(&bufdir).status();
+        let st = std::process::Command::new("unzip")
+            .arg("-qq")
+            .arg("-o")
+            .arg(&zip)
+            .arg("-d")
+            .arg(&bufdir)
+            .status();
         if st.map(|s| s.success()).unwrap_or(false) {
             let _ = std::fs::write(bufdir.join(".all"), b"");
         }
@@ -281,15 +332,27 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
     if let Ok(ranges) = std::env::var("RDC_ZERO") {
         let hex = |v: &str| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok();
         for r in ranges.split(',') {
-            let Some((lo, hi)) = r.split_once('-').and_then(|(a, b)| Some((hex(a)?, hex(b)?))) else { continue };
+            let Some((lo, hi)) = r
+                .split_once('-')
+                .and_then(|(a, b)| Some((hex(a)?, hex(b)?)))
+            else {
+                continue;
+            };
             let base = store.window_base();
             for a in (lo & !3..hi).step_by(4) {
                 gpu.insert(base + a, 0);
             }
-            println!("zeroed console VA {lo:#x}..{hi:#x} ({} dwords)", (hi - (lo & !3)) / 4);
+            println!(
+                "zeroed console VA {lo:#x}..{hi:#x} ({} dwords)",
+                (hi - (lo & !3)) / 4
+            );
         }
     }
-    println!("{} worker threads, console VA 0 at GPU address {:#x}", threads(), store.window_base());
+    println!(
+        "{} worker threads, console VA 0 at GPU address {:#x}",
+        threads(),
+        store.window_base()
+    );
 
     for &at in &o.dispatches {
         // RDC_RERUN=1: chunks before the loaded state run again on top of it (an experiment, out of frame order)
@@ -306,9 +369,17 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
             // RDC_SAVE_TARGETS=<dir>: each color target the draw wrote, as <dir>/<chunk>_<image>.ppm (RGB, 0..1) and
             // <dir>/<chunk>_<image>_a.pgm (alpha)
             if let Ok(dir) = std::env::var("RDC_SAVE_TARGETS") {
-                let ids: Vec<(u64, u32)> = images.written.lock().unwrap().iter().map(|(k, v)| (*k, v.offsets.first().map(|x| x.1).unwrap_or(0))).collect();
+                let ids: Vec<(u64, u32)> = images
+                    .written
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (*k, v.offsets.first().map(|x| x.1).unwrap_or(0)))
+                    .collect();
                 for (id, fmt) in ids {
-                    let Some((w, h, px)) = images.decode_image(id, fmt) else { continue };
+                    let Some((w, h, px)) = images.decode_image(id, fmt) else {
+                        continue;
+                    };
                     // HDR as v / (1 + v) per channel (Reinhard), integer formats as their raw values' low byte
                     let int = crate::images::is_int(fmt);
                     let q = |v: f32| {
@@ -356,7 +427,11 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
         let total = groups[0] * groups[1] * groups[2];
         let (lo, hi) = o.groups.unwrap_or((0, total));
         // the pipeline's required subgroup size, --wave where the capture has none
-        let wave = frame.pipeline_wave.get(&d.pipeline).copied().unwrap_or(o.wave);
+        let wave = frame
+            .pipeline_wave
+            .get(&d.pipeline)
+            .copied()
+            .unwrap_or(o.wave);
         let threads = size[0] * size[1] * size[2];
         println!(
             "== chunk {at}: pipeline {} module {module_id}, wave {wave}, {}x{}x{} groups of {}x{}x{}, heap base {heap_base:#x}, set 0 = {set0}; running groups {lo}..{}",
@@ -369,21 +444,34 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
             size[2],
             hi.min(total)
         );
-        println!("  user SGPRs s0..s7: {}", words.iter().take(8).map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "));
+        println!(
+            "  user SGPRs s0..s7: {}",
+            words
+                .iter()
+                .take(8)
+                .map(|w| format!("{w:08x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         images.written.lock().unwrap().clear();
         images.read.lock().unwrap().clear();
         if o.gpu {
             images.begin_dispatch();
         }
         // RDC_READS=1: the memory each dispatch read, by source
-        let log_reads = o.gpu || o.oracle.is_some() || std::env::var("RDC_READS").is_ok_and(|v| v == "1");
+        let log_reads =
+            o.gpu || o.oracle.is_some() || std::env::var("RDC_READS").is_ok_and(|v| v == "1");
         let before_map = gpu.to_map();
         let before = before_map.len();
         let t0 = std::time::Instant::now();
         let results = parallel(lo, hi.min(total), |g| {
             let mut cfg = group_config(threads, size, &o, &words, &buffers, &gpu, &store, &images);
             cfg.subgroup = wave;
-            cfg.workgroup_id = [g % groups[0], g / groups[0] % groups[1], g / (groups[0] * groups[1])];
+            cfg.workgroup_id = [
+                g % groups[0],
+                g / groups[0] % groups[1],
+                g / (groups[0] * groups[1]),
+            ];
             cfg.num_workgroups = groups;
             cfg.trace = if g == lo { o.trace.clone() } else { Vec::new() };
             cfg.log_reads = log_reads;
@@ -391,7 +479,13 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
             let res = run.run();
             let reads: Vec<(u64, u8)> = run.reads.borrow().iter().map(|(&a, &f)| (a, f)).collect();
             let writes: Vec<u64> = run.writes.borrow().iter().copied().collect();
-            (run.steps, res.err(), run.traced.borrow().clone(), reads, writes)
+            (
+                run.steps,
+                res.err(),
+                run.traced.borrow().clone(),
+                reads,
+                writes,
+            )
         });
         let mut steps = 0u64;
         let mut errors = Vec::new();
@@ -427,7 +521,10 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
         }
         // the GPU checks only where the interpreter saw all the memory it read: a read of unmapped memory there means
         // the GPU could address memory the job does not bind
-        let unmapped = reads.values().filter(|&&f| f == rdna2spirv::interp::READ_UNMAPPED).count();
+        let unmapped = reads
+            .values()
+            .filter(|&&f| f == rdna2spirv::interp::READ_UNMAPPED)
+            .count();
         let gpu_ok = unmapped == 0 && errors.is_empty();
         let uses_descriptors = !images.read.lock().unwrap().is_empty()
             || !images.written.lock().unwrap().is_empty()
@@ -435,36 +532,83 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
         // the Vulkan runner binds set 0 read-only for buffers: a store to a set 0 buffer stays the interpreter's
         let gpu_ok = gpu_ok && !stores.iter().any(|&a| a < heap_base);
         if (o.gpu || o.oracle.is_some()) && !gpu_ok {
-            println!("  GPU checks skipped: {unmapped} unmapped reads, {} group errors", errors.len());
+            println!(
+                "  GPU checks skipped: {unmapped} unmapped reads, {} group errors",
+                errors.len()
+            );
         }
         #[allow(unused_mut)]
         let mut translated: Option<std::collections::BTreeMap<u64, Vec<u8>>> = None;
         #[cfg(feature = "gpu")]
         if let Some(dev) = device.as_ref().filter(|_| gpu_ok) {
-            let pages: std::collections::BTreeSet<u64> = job_pages(&reads, &stores).into_iter().filter(|&p| p >= heap_base).collect();
-            let set = if uses_descriptors { Some(gpu_set0(frame, &store, &images, set0, false)) } else { None };
+            let pages: std::collections::BTreeSet<u64> = job_pages(&reads, &stores)
+                .into_iter()
+                .filter(|&p| p >= heap_base)
+                .collect();
+            let set = if uses_descriptors {
+                Some(gpu_set0(frame, &store, &images, set0, false))
+            } else {
+                None
+            };
             match set {
                 Some(Err(e)) => println!("  translated shader on the GPU skipped: {e}"),
                 set => {
                     let set = set.map(|s| s.unwrap());
-                    match compare_on_gpu(dev, &store, &gpu, &o, wave, &spirv, &words, heap_base, groups, &before_map, &now, &pages, set.as_ref(), &images) {
+                    match compare_on_gpu(
+                        dev,
+                        &store,
+                        &gpu,
+                        &o,
+                        wave,
+                        &spirv,
+                        &words,
+                        heap_base,
+                        groups,
+                        &before_map,
+                        &now,
+                        &pages,
+                        set.as_ref(),
+                        &images,
+                    ) {
                         Ok(t) => translated = Some(t),
                         Err(e) => println!("  translated shader on the GPU: {e}"),
                     }
                 }
             }
         }
-        if let Some(dir) = o.oracle.as_ref().filter(|_| gpu_ok) {
-            if let Err(e) = compare_with_console(dir, &store, &spirv, &words, heap_base, groups, &before_map, &now, &job_pages(&reads, &stores), &reads, translated.as_ref()) {
+        // the console code runs every group: pages known only from a sample of them leave its other reads unmapped
+        let whole = lo == 0 && hi.min(total) >= total;
+        if o.oracle.is_some() && gpu_ok && !whole {
+            println!("  console code skipped: the interpreter ran groups {lo}..{hi} of {total}");
+        }
+        if let Some(dir) = o.oracle.as_ref().filter(|_| gpu_ok && whole) {
+            if let Err(e) = compare_with_console(
+                dir,
+                &store,
+                &spirv,
+                &words,
+                heap_base,
+                groups,
+                &before_map,
+                &now,
+                &job_pages(&reads, &stores),
+                &reads,
+                translated.as_ref(),
+            ) {
                 println!("  console code: {e}");
             }
         }
         // the dwords this dispatch wrote, read as floats: where an exploded vertex would show
         {
-            let mut new: Vec<(u64, u32)> = now.iter().filter(|(a, _)| !before_map.contains_key(a)).map(|(a, w)| (*a, *w)).collect();
+            let mut new: Vec<(u64, u32)> = now
+                .iter()
+                .filter(|(a, _)| !before_map.contains_key(a))
+                .map(|(a, w)| (*a, *w))
+                .collect();
             new.sort();
             if !new.is_empty() {
-                let (mut nonfinite, mut huge, mut lo, mut hi) = (0u64, 0u64, f32::INFINITY, f32::NEG_INFINITY);
+                let (mut nonfinite, mut huge, mut lo, mut hi) =
+                    (0u64, 0u64, f32::INFINITY, f32::NEG_INFINITY);
                 let mut first_huge = None;
                 for &(a, w) in &new {
                     let f = f32::from_bits(w);
@@ -481,10 +625,16 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
                 }
                 let base = store.window_base();
                 // RDC_DUMP_WRITES=N: the first N written dwords, hex and float (an output stream's layout)
-                if let Some(n) = std::env::var("RDC_DUMP_WRITES").ok().and_then(|v| v.parse::<usize>().ok()) {
+                if let Some(n) = std::env::var("RDC_DUMP_WRITES")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
                     for row in new.iter().take(n).collect::<Vec<_>>().chunks(8) {
                         let a = row[0].0.wrapping_sub(base);
-                        let cells: Vec<String> = row.iter().map(|(_, w)| format!("{w:08x}({:.4})", f32::from_bits(*w))).collect();
+                        let cells: Vec<String> = row
+                            .iter()
+                            .map(|(_, w)| format!("{w:08x}({:.4})", f32::from_bits(*w)))
+                            .collect();
                         println!("    {a:#x}: {}", cells.join(" "));
                     }
                 }
@@ -493,18 +643,46 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
                     new.len(),
                     new[0].0.wrapping_sub(base),
                     new[new.len() - 1].0.wrapping_sub(base),
-                    first_huge.map(|(a, f)| format!(", first large {f} at {:#x}", a.wrapping_sub(base))).unwrap_or_default()
+                    first_huge
+                        .map(|(a, f)| format!(", first large {f} at {:#x}", a.wrapping_sub(base)))
+                        .unwrap_or_default()
                 );
             }
         }
         report(frame, &images);
+        // RDC_DUMP_AT=<console VA hex>,<dwords>: that memory as the replay has it after each dispatch or draw
+        if let Ok(spec) = std::env::var("RDC_DUMP_AT")
+            && let Some((va, n)) = spec.split_once(',')
+            && let (Ok(va), Ok(n)) = (
+                u64::from_str_radix(va.trim_start_matches("0x"), 16),
+                n.parse::<u64>(),
+            )
+        {
+            let now = gpu.to_map();
+            let addr = store.window_base().wrapping_add(va);
+            for row in 0..n.div_ceil(8) {
+                let cells: Vec<String> = (0..8.min(n - 8 * row))
+                    .map(|k| {
+                        let a = addr + 4 * (8 * row + k);
+                        format!(
+                            "{:08x}",
+                            now.get(&a).copied().or_else(|| store.word(a)).unwrap_or(0)
+                        )
+                    })
+                    .collect();
+                println!("  at {:#x}: {}", va + 32 * row, cells.join(" "));
+            }
+        }
     }
     if let Some(p) = &o.save {
         save_state(p, last, &gpu, &images).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     let unsup = images.unsupported.lock().unwrap();
     if !unsup.is_empty() {
-        println!("not modelled: {}", unsup.iter().cloned().collect::<Vec<_>>().join(", "));
+        println!(
+            "not modelled: {}",
+            unsup.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
     }
     let missing = store.missing.lock().unwrap();
     if !missing.is_empty() {
@@ -516,46 +694,91 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
     }
     let unmapped = store.unmapped.lock().unwrap();
     if !unmapped.is_empty() {
-        println!("{} window pages read without a binding (zero)", unmapped.len());
+        println!(
+            "{} window pages read without a binding (zero)",
+            unmapped.len()
+        );
     }
     Ok(())
 }
 
-
 pub fn report(frame: &Frame, images: &Images) {
-        let mut reads: Vec<_> = images.read.lock().unwrap().iter().map(|(k, v)| (*k, v.clone())).collect();
-        reads.sort_by_key(|x| x.0);
-        for ((id, fmt), s) in reads {
-            let i = &frame.images[&id];
-            println!(
-                "  read  image {id} ({}x{}x{} fmt {} layers {}) as fmt {fmt}: {} values, {} non-finite, min {:?} max {:?}",
-                i.extent[0], i.extent[1], i.extent[2], i.format, i.layers, s.texels, s.nonfinite, s.min, s.max
-            );
-        }
-        let mut w: Vec<_> = images.written.lock().unwrap().iter().map(|(k, v)| (*k, v.texels, v.offsets.first().map(|o| o.1))).collect();
-        w.sort_by_key(|x| x.0);
-        for (id, texels, wrote_as) in w {
-            let i = &frame.images[&id];
-            let mut formats: Vec<u32> = frame.views.values().filter(|v| v.image == id).map(|v| v.format).collect();
-            formats.sort();
-            formats.dedup();
-            println!("  wrote image {id} ({}x{}x{} fmt {} layers {}) as fmt {:?}: {texels} texels", i.extent[0], i.extent[1], i.extent[2], i.format, i.layers, wrote_as);
-            for f in formats {
-                if crate::images::is_int(f) {
-                    continue;
-                }
-                if let Some(s) = images.redecode(id, f) {
-                    println!("      as fmt {f}: {} non-finite, min {:?} max {:?}", s.nonfinite, s.min, s.max);
-                }
+    let mut reads: Vec<_> = images
+        .read
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    reads.sort_by_key(|x| x.0);
+    for ((id, fmt), s) in reads {
+        let i = &frame.images[&id];
+        println!(
+            "  read  image {id} ({}x{}x{} fmt {} layers {}) as fmt {fmt}: {} values, {} non-finite, min {:?} max {:?}",
+            i.extent[0],
+            i.extent[1],
+            i.extent[2],
+            i.format,
+            i.layers,
+            s.texels,
+            s.nonfinite,
+            s.min,
+            s.max
+        );
+    }
+    let mut w: Vec<_> = images
+        .written
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (*k, v.texels, v.offsets.first().map(|o| o.1)))
+        .collect();
+    w.sort_by_key(|x| x.0);
+    for (id, texels, wrote_as) in w {
+        let i = &frame.images[&id];
+        let mut formats: Vec<u32> = frame
+            .views
+            .values()
+            .filter(|v| v.image == id)
+            .map(|v| v.format)
+            .collect();
+        formats.sort();
+        formats.dedup();
+        println!(
+            "  wrote image {id} ({}x{}x{} fmt {} layers {}) as fmt {:?}: {texels} texels",
+            i.extent[0], i.extent[1], i.extent[2], i.format, i.layers, wrote_as
+        );
+        for f in formats {
+            if crate::images::is_int(f) {
+                continue;
+            }
+            if let Some(s) = images.redecode(id, f) {
+                println!(
+                    "      as fmt {f}: {} non-finite, min {:?} max {:?}",
+                    s.nonfinite, s.min, s.max
+                );
             }
         }
+    }
 }
 
 // indirect arguments: replayed writes first, then the capture
-pub fn args(frame: &Frame, store: &Store, gpu: &SharedMemory, buffer: u64, offset: u64, n: usize) -> Vec<u32> {
+pub fn args(
+    frame: &Frame,
+    store: &Store,
+    gpu: &SharedMemory,
+    buffer: u64,
+    offset: u64,
+    n: usize,
+) -> Vec<u32> {
     let base = frame.buffers.get(&buffer).and_then(|b| b.address);
     let from_capture = store.dwords(buffer, offset, n);
-    (0..n).map(|k| base.and_then(|a| gpu.get(a + offset + 4 * k as u64)).unwrap_or(from_capture[k])).collect()
+    (0..n)
+        .map(|k| {
+            base.and_then(|a| gpu.get(a + offset + 4 * k as u64))
+                .unwrap_or(from_capture[k])
+        })
+        .collect()
 }
 
 // the transfer commands between two replayed chunks, applied to the replayed writes: a copy carries replayed words
@@ -578,14 +801,28 @@ fn sync_writes(frame: &Frame, gpu: &SharedMemory, from: u64, to: u64) {
     for w in frame.writes.iter().filter(|w| w.at > from && w.at < to) {
         let before = gpu.len();
         match &w.kind {
-            WriteKind::Update { buffer, offset, len, .. } => {
+            WriteKind::Update {
+                buffer,
+                offset,
+                len,
+                ..
+            } => {
                 if let Some(a) = addr(buffer) {
                     forget(gpu, a + offset, *len);
                 }
             }
-            WriteKind::Fill { buffer, offset, size, .. } => {
+            WriteKind::Fill {
+                buffer,
+                offset,
+                size,
+                ..
+            } => {
                 if let (Some(a), Some(b)) = (addr(buffer), frame.buffers.get(buffer)) {
-                    let size = if *size == u64::MAX { b.size.saturating_sub(*offset) } else { *size };
+                    let size = if *size == u64::MAX {
+                        b.size.saturating_sub(*offset)
+                    } else {
+                        *size
+                    };
                     forget(gpu, a + offset, size);
                 }
             }
@@ -613,7 +850,9 @@ fn sync_writes(frame: &Frame, gpu: &SharedMemory, from: u64, to: u64) {
         dropped += before.saturating_sub(gpu.len());
     }
     if carried > 0 || dropped > 0 {
-        println!("  transfers before chunk {to}: {carried} replayed dwords copied, {dropped} replaced by capture data");
+        println!(
+            "  transfers before chunk {to}: {carried} replayed dwords copied, {dropped} replaced by capture data"
+        );
     }
 }
 
@@ -638,9 +877,24 @@ fn compare_on_gpu(
     images: &Images,
 ) -> Result<std::collections::BTreeMap<u64, Vec<u8>>, String> {
     const PAGE: u64 = 65536;
-    let pre = |a: u64| before.get(&a).copied().or_else(|| store.word(a)).unwrap_or(0);
-    let pages: std::collections::BTreeMap<u64, Vec<u8>> =
-        page_set.iter().map(|&p| (p, (0..PAGE / 4).flat_map(|k| pre(p + 4 * k).to_le_bytes()).collect())).collect();
+    let pre = |a: u64| {
+        before
+            .get(&a)
+            .copied()
+            .or_else(|| store.word(a))
+            .unwrap_or(0)
+    };
+    let pages: std::collections::BTreeMap<u64, Vec<u8>> = page_set
+        .iter()
+        .map(|&p| {
+            (
+                p,
+                (0..PAGE / 4)
+                    .flat_map(|k| pre(p + 4 * k).to_le_bytes())
+                    .collect(),
+            )
+        })
+        .collect();
     let t0 = std::time::Instant::now();
     let (out, image_out) = dev.dispatch(spirv, words, wave, groups, heap, &pages, set0)?;
     if let Some(s0) = set0
@@ -649,11 +903,18 @@ fn compare_on_gpu(
         println!("  set 0 layout {:?}", s0.layout);
         for (b, e, bytes) in &s0.buffers {
             let nz = bytes.chunks_exact(4).filter(|c| c != &[0, 0, 0, 0]).count();
-            println!("  buffer binding {b} [{e}]: {} bytes, {nz} non-zero dwords, first {:02x?}", bytes.len(), &bytes[..bytes.len().min(32)]);
+            println!(
+                "  buffer binding {b} [{e}]: {} bytes, {nz} non-zero dwords, first {:02x?}",
+                bytes.len(),
+                &bytes[..bytes.len().min(32)]
+            );
         }
         for v in &s0.views {
             let i = &s0.images[v.2];
-            println!("  view binding {} [{}]: image {} {:?} fmt {} type {}, view type {} fmt {} mips {}+{} layers {}+{}", v.0, v.1, i.id, i.extent, i.format, i.image_type, v.3, v.4, v.5, v.6, v.7, v.8);
+            println!(
+                "  view binding {} [{}]: image {} {:?} fmt {} type {}, view type {} fmt {} mips {}+{} layers {}+{}",
+                v.0, v.1, i.id, i.extent, i.format, i.image_type, v.3, v.4, v.5, v.6, v.7, v.8
+            );
         }
     }
     if let Some(s0) = set0 {
@@ -699,7 +960,12 @@ fn compare_on_gpu(
         diffs.len()
     );
     let base = store.window_base();
-    for (a, b, i, g) in diffs.iter().take(std::env::var("RDC_GPU_DIFFS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)) {
+    for (a, b, i, g) in diffs.iter().take(
+        std::env::var("RDC_GPU_DIFFS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8),
+    ) {
         println!(
             "    VA {:#x}: before {b:08x} interpreter {i:08x} ({}) GPU {g:08x} ({})",
             a.wrapping_sub(base),
@@ -725,11 +991,29 @@ fn compare_on_gpu(
 // set 0 as the GPU runner binds it: the captured layout, the slots the interpreter used, images as the dispatch found
 // them, the set's buffers from the capture
 #[cfg(feature = "gpu")]
-pub fn gpu_set0(frame: &Frame, store: &Store, images: &Images, set0: u64, live: bool) -> Result<crate::gpu::Set0, String> {
+pub fn gpu_set0(
+    frame: &Frame,
+    store: &Store,
+    images: &Images,
+    set0: u64,
+    live: bool,
+) -> Result<crate::gpu::Set0, String> {
     use crate::gpu::{GpuImage, Set0};
-    let layout = frame.set_layout.get(&set0).and_then(|l| frame.set_layouts.get(l)).ok_or("set 0 has no layout")?.clone();
+    let layout = frame
+        .set_layout
+        .get(&set0)
+        .and_then(|l| frame.set_layouts.get(l))
+        .ok_or("set 0 has no layout")?
+        .clone();
     let kind = |b: u32| layout.iter().find(|l| l.0 == b).map(|l| l.1);
-    let mut s = Set0 { layout: layout.clone(), buffers: Vec::new(), live_buffers: Vec::new(), images: Vec::new(), views: Vec::new(), samplers: Vec::new() };
+    let mut s = Set0 {
+        layout: layout.clone(),
+        buffers: Vec::new(),
+        live_buffers: Vec::new(),
+        images: Vec::new(),
+        views: Vec::new(),
+        samplers: Vec::new(),
+    };
     for &(base, buffer, offset, size) in store.bound.lock().unwrap().iter() {
         let binding = ((base - BOUND_BASE) >> 36) as u32;
         if live {
@@ -739,18 +1023,36 @@ pub fn gpu_set0(frame: &Frame, store: &Store, images: &Images, set0: u64, live: 
         if size > 512 << 20 {
             return Err(format!("set 0 binding {binding}: {size} bytes"));
         }
-        let bytes: Vec<u8> = (0..size / 4).flat_map(|k| store.buffer_word(buffer, offset + 4 * k).unwrap_or(0).to_le_bytes()).collect();
+        let bytes: Vec<u8> = (0..size / 4)
+            .flat_map(|k| {
+                store
+                    .buffer_word(buffer, offset + 4 * k)
+                    .unwrap_or(0)
+                    .to_le_bytes()
+            })
+            .collect();
         s.buffers.push((binding, 0, bytes));
     }
-    let written: std::collections::BTreeSet<u64> = images.written.lock().unwrap().keys().copied().collect();
-    let read: std::collections::BTreeSet<u64> = images.read.lock().unwrap().keys().map(|k| k.0).collect();
+    let written: std::collections::BTreeSet<u64> =
+        images.written.lock().unwrap().keys().copied().collect();
+    let read: std::collections::BTreeSet<u64> =
+        images.read.lock().unwrap().keys().map(|k| k.0).collect();
     let used: Vec<(u32, u64)> = images.used_images.lock().unwrap().iter().copied().collect();
     for (b, e) in used {
-        let Some(slot) = frame.slot(set0, b, e) else { continue };
-        let Some(view) = frame.views.get(&slot.resource) else { continue };
-        let Some(image) = frame.images.get(&view.image) else { continue };
+        let Some(slot) = frame.slot(set0, b, e) else {
+            continue;
+        };
+        let Some(view) = frame.views.get(&slot.resource) else {
+            continue;
+        };
+        let Some(image) = frame.images.get(&view.image) else {
+            continue;
+        };
         if !matches!(kind(b), Some(2 | 3)) {
-            return Err(format!("binding {b} is descriptor type {:?}, not a sampled or storage image", kind(b)));
+            return Err(format!(
+                "binding {b} is descriptor type {:?}, not a sampled or storage image",
+                kind(b)
+            ));
         }
         let image_type = match view.view_type {
             0 | 4 => 0,
@@ -760,7 +1062,9 @@ pub fn gpu_set0(frame: &Frame, store: &Store, images: &Images, set0: u64, live: 
         let k = match s.images.iter().position(|i| i.id == view.image) {
             Some(k) => k,
             None => {
-                let (_, before) = images.bytes_now_and_before(view.image).ok_or("image without data")?;
+                let (_, before) = images
+                    .bytes_now_and_before(view.image)
+                    .ok_or("image without data")?;
                 s.images.push(GpuImage {
                     id: view.image,
                     format: image.format,
@@ -786,41 +1090,83 @@ pub fn gpu_set0(frame: &Frame, store: &Store, images: &Images, set0: u64, live: 
             }
         };
         if s.images[k].image_type != image_type {
-            return Err(format!("image {} viewed as different dimensions", view.image));
+            return Err(format!(
+                "image {} viewed as different dimensions",
+                view.image
+            ));
         }
         s.images[k].cube |= matches!(view.view_type, 3 | 6);
-        let mips = if view.mips == u32::MAX || view.mips == 0 { image.mips.max(1) - view.base_mip } else { view.mips };
-        let layers = if view.layers == u32::MAX || view.layers == 0 { image.layers.max(1) - view.base_layer } else { view.layers };
-        s.views.push((b, e as u32, k, view.view_type, view.format, view.base_mip, mips, view.base_layer, layers));
+        let mips = if view.mips == u32::MAX || view.mips == 0 {
+            image.mips.max(1) - view.base_mip
+        } else {
+            view.mips
+        };
+        let layers = if view.layers == u32::MAX || view.layers == 0 {
+            image.layers.max(1) - view.base_layer
+        } else {
+            view.layers
+        };
+        s.views.push((
+            b,
+            e as u32,
+            k,
+            view.view_type,
+            view.format,
+            view.base_mip,
+            mips,
+            view.base_layer,
+            layers,
+        ));
     }
     for &(b, e) in images.used_samplers.lock().unwrap().iter() {
-        let Some(slot) = frame.slot(set0, b, e) else { continue };
-        let Some(sm) = frame.samplers.get(&slot.resource) else { continue };
+        let Some(slot) = frame.slot(set0, b, e) else {
+            continue;
+        };
+        let Some(sm) = frame.samplers.get(&slot.resource) else {
+            continue;
+        };
         if kind(b) != Some(0) {
-            return Err(format!("sampler binding {b} is descriptor type {:?}", kind(b)));
+            return Err(format!(
+                "sampler binding {b} is descriptor type {:?}",
+                kind(b)
+            ));
         }
-        s.samplers.push((b, e as u32, sm.mag, sm.min, sm.mip, sm.address));
+        s.samplers
+            .push((b, e as u32, sm.mag, sm.min, sm.mip, sm.address));
     }
     Ok(s)
 }
 
 // each image the GPU wrote against the interpreter: over the texels the interpreter wrote, and over all
 #[cfg(feature = "gpu")]
-pub fn report_images(images: &Images, set0: Option<&crate::gpu::Set0>, image_out: &[(u64, Vec<u8>)]) -> (u64, u64) {
+pub fn report_images(
+    images: &Images,
+    set0: Option<&crate::gpu::Set0>,
+    image_out: &[(u64, Vec<u8>)],
+) -> (u64, u64) {
     let (mut all_same, mut all_differ) = (0u64, 0u64);
     for (id, g) in image_out {
-        let Some((now, before)) = images.bytes_now_and_before(*id) else { continue };
+        let Some((now, before)) = images.bytes_now_and_before(*id) else {
+            continue;
+        };
         // RDC_GPU_DUMP=<dir>: both results of each written image, raw (<id>.gpu, <id>.interp)
         if let Ok(dir) = std::env::var("RDC_GPU_DUMP") {
             let _ = std::fs::write(Path::new(&dir).join(format!("{id}.gpu")), g);
             let _ = std::fs::write(Path::new(&dir).join(format!("{id}.interp")), &now);
-            let offs: Vec<u8> = images.journal_offsets(*id).iter().flat_map(|o| (*o as u64).to_le_bytes()).collect();
+            let offs: Vec<u8> = images
+                .journal_offsets(*id)
+                .iter()
+                .flat_map(|o| (*o as u64).to_le_bytes())
+                .collect();
             let _ = std::fs::write(Path::new(&dir).join(format!("{id}.wrote")), offs);
             let _ = std::fs::write(Path::new(&dir).join(format!("{id}.before")), &before);
         }
-        let img = set0.and_then(|s| s.images.iter().find(|i| i.id == *id)).unwrap();
+        let img = set0
+            .and_then(|s| s.images.iter().find(|i| i.id == *id))
+            .unwrap();
         let bpp = crate::images::texel_bytes(img.format).unwrap_or(4);
-        let (mut texels, mut differ, mut changed_g, mut changed_i, mut worst) = (0u64, 0u64, 0u64, 0u64, 0.0f32);
+        let (mut texels, mut differ, mut changed_g, mut changed_i, mut worst) =
+            (0u64, 0u64, 0u64, 0u64, 0.0f32);
         let mut first = Vec::new();
         let wrote = images.journal_offsets(*id);
         let (mut w_differ, mut w_same) = (0u64, 0u64);
@@ -836,7 +1182,13 @@ pub fn report_images(images: &Images, set0: Option<&crate::gpu::Set0>, image_out
                         let at = img.regions.iter().rev().find(|r| r.2 <= o).map(|r| {
                             let t = (o - r.2) / bpp;
                             let w = r.3[0] as usize;
-                            format!("layer {} mip {} ({}, {})", r.0, r.1, t % w, t / w % r.3[1] as usize)
+                            format!(
+                                "layer {} mip {} ({}, {})",
+                                r.0,
+                                r.1,
+                                t % w,
+                                t / w % r.3[1] as usize
+                            )
                         });
                         w_first.push(format!(
                             "{}: before {:?} interpreter {:?} GPU {:?}",
@@ -852,8 +1204,17 @@ pub fn report_images(images: &Images, set0: Option<&crate::gpu::Set0>, image_out
         for f in &w_first {
             println!("    written: {f}");
         }
-        let unpoisoned = img.regions.iter().map(|r| r.2..r.2 + (r.3[0] * r.3[1] * r.3[2]) as usize * bpp).flat_map(|r| r.step_by(bpp)).filter(|&o| o + bpp <= g.len() && g[o..o + bpp].iter().any(|&b| b != 0xab)).count();
-        println!("  GPU image {id}: of {} texels the interpreter wrote, {w_same} match, {w_differ} differ; {unpoisoned} texels not 0xab", wrote.len());
+        let unpoisoned = img
+            .regions
+            .iter()
+            .map(|r| r.2..r.2 + (r.3[0] * r.3[1] * r.3[2]) as usize * bpp)
+            .flat_map(|r| r.step_by(bpp))
+            .filter(|&o| o + bpp <= g.len() && g[o..o + bpp].iter().any(|&b| b != 0xab))
+            .count();
+        println!(
+            "  GPU image {id}: of {} texels the interpreter wrote, {w_same} match, {w_differ} differ; {unpoisoned} texels not 0xab",
+            wrote.len()
+        );
         for &(layer, mip, off, e) in &img.regions {
             let n = (e[0] * e[1] * e[2]) as usize;
             for t in 0..n {
@@ -905,21 +1266,31 @@ pub fn report_images(images: &Images, set0: Option<&crate::gpu::Set0>, image_out
 thread_local!(static FSPX_NAMES: std::cell::RefCell<Option<HashMap<String, String>>> = const { std::cell::RefCell::new(None) });
 
 // the FSPX program a translated module came from: its SPIR-V's sha256 among <shaders>/spirv/fspx/*.spv
-fn fspx_name(shaders: &Path, spirv: &[u32]) -> Option<String> {
+pub fn fspx_name(shaders: &Path, spirv: &[u32]) -> Option<String> {
     let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
     let key = crate::xml::sha(&bytes);
     FSPX_NAMES.with(|n| {
         let mut n = n.borrow_mut();
         let map = n.get_or_insert_with(|| {
             let mut m = HashMap::new();
-            let dirs = [Some(shaders.join("spirv/fspx")), std::env::var("RDC_SPIRV_OVERRIDE").ok().map(PathBuf::from)];
-            for rd in dirs.iter().flatten().filter_map(|d| std::fs::read_dir(d).ok()) {
+            let dirs = [
+                Some(shaders.join("spirv/fspx")),
+                std::env::var("RDC_SPIRV_OVERRIDE").ok().map(PathBuf::from),
+            ];
+            for rd in dirs
+                .iter()
+                .flatten()
+                .filter_map(|d| std::fs::read_dir(d).ok())
+            {
                 for e in rd.flatten() {
                     let p = e.path();
                     if p.extension().is_some_and(|x| x == "spv")
                         && let Ok(b) = std::fs::read(&p)
                     {
-                        m.insert(crate::xml::sha(&b), p.file_stem().unwrap().to_string_lossy().into_owned());
+                        m.insert(
+                            crate::xml::sha(&b),
+                            p.file_stem().unwrap().to_string_lossy().into_owned(),
+                        );
                     }
                 }
             }
@@ -948,18 +1319,38 @@ fn compare_with_console(
 ) -> Result<(), String> {
     const PAGE: u64 = 65536;
     let name = fspx_name(shaders, spirv).ok_or("not an FSPX program of the shaders folder")?;
-    let code = std::fs::read(shaders.join(format!("fspx/fspx/{name}.code"))).map_err(|e| format!("{name}.code: {e}"))?;
+    let code = std::fs::read(shaders.join(format!("fspx/fspx/{name}.code")))
+        .map_err(|e| format!("{name}.code: {e}"))?;
     let meta: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(shaders.join(format!("fspx/fspx/{name}.json"))).map_err(|e| format!("{name}.json: {e}"))?,
+        &std::fs::read(shaders.join(format!("fspx/fspx/{name}.json")))
+            .map_err(|e| format!("{name}.json: {e}"))?,
     )
     .map_err(|e| format!("{name}.json: {e}"))?;
     let num = |k: &str| meta[k].as_u64().unwrap_or(0);
-    let threads: Vec<u64> = meta["threads"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
-    let wave = if meta["wave32"].as_bool().unwrap_or(false) { 32 } else { 64 };
-    let written: Vec<u64> = after.iter().filter(|(a, v)| before.get(a) != Some(v)).map(|(a, _)| *a).collect();
-    let pre = |a: u64| before.get(&a).copied().or_else(|| store.word(a)).unwrap_or(0);
+    let threads: Vec<u64> = meta["threads"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+        .unwrap_or_default();
+    let wave = if meta["wave32"].as_bool().unwrap_or(false) {
+        32
+    } else {
+        64
+    };
+    let written: Vec<u64> = after
+        .iter()
+        .filter(|(a, v)| before.get(a) != Some(v))
+        .map(|(a, _)| *a)
+        .collect();
+    let pre = |a: u64| {
+        before
+            .get(&a)
+            .copied()
+            .or_else(|| store.word(a))
+            .unwrap_or(0)
+    };
     // the translation's own descriptor-bound buffers (BOUND_BASE) are not console memory: the console code never sees them
-    let mut want: std::collections::BTreeSet<u64> = page_set.iter().copied().filter(|&p| p >= heap).collect();
+    let mut want: std::collections::BTreeSet<u64> =
+        page_set.iter().copied().filter(|&p| p >= heap).collect();
     // the textures behind every T# the dispatch read: the console code samples them from memory
     let read_words: std::collections::BTreeSet<u64> = reads.keys().copied().collect();
     let mut textures = 0usize;
@@ -968,9 +1359,15 @@ fn compare_with_console(
             continue;
         }
         let w: Vec<u32> = (0..8).map(|k| pre(a + 4 * k)).collect();
-        let Some((va, bytes)) = texture_extent(&w) else { continue };
+        let Some((va, bytes)) = texture_extent(&w) else {
+            continue;
+        };
         if bytes > 512 << 20 {
-            return Err(format!("a T# at {:#x} spans {} MiB: not submitted", a - heap, bytes >> 20));
+            return Err(format!(
+                "a T# at {:#x} spans {} MiB: not submitted",
+                a - heap,
+                bytes >> 20
+            ));
         }
         let lo = (heap + va) & !(PAGE - 1);
         for p in (lo..heap + va + bytes).step_by(PAGE as usize) {
@@ -978,10 +1375,27 @@ fn compare_with_console(
         }
         textures += 1;
     }
+    // the whole range behind every V# the dispatch read: the console code's own control flow may reach further
+    // into a bound buffer than the interpreter did
+    for &a in read_words.iter().filter(|&&a| a % 16 == 0 && a >= heap) {
+        if !(1..4).all(|k| read_words.contains(&(a + 4 * k))) {
+            continue;
+        }
+        let w: Vec<u32> = (0..4).map(|k| pre(a + 4 * k)).collect();
+        let Some((va, bytes)) = buffer_extent(&w) else {
+            continue;
+        };
+        let lo = (heap + va) & !(PAGE - 1);
+        for p in (lo..heap + va + bytes).step_by(PAGE as usize) {
+            want.insert(p);
+        }
+    }
     let mut pages: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
     for &p in &want {
         // replayed writes over the capture's page
-        let mut bytes = store.page_bytes(p).unwrap_or_else(|| vec![0u8; PAGE as usize]);
+        let mut bytes = store
+            .page_bytes(p)
+            .unwrap_or_else(|| vec![0u8; PAGE as usize]);
         for k in 0..(PAGE / 4) as usize {
             if let Some(v) = before.get(&(p + 4 * k as u64)) {
                 bytes[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
@@ -997,15 +1411,28 @@ fn compare_with_console(
             continue;
         }
         let w: Vec<u32> = (0..4).map(|k| pre(a + 4 * k)).collect();
-        let sel_ok = (0..4).all(|i| matches!((w[3] >> (3 * i)) & 7, 0 | 1 | 4 | 5 | 6 | 7)) && w[3] & 0xFFF != 0;
-        let plausible = w[3] >> 30 == 0 && (w[3] >> 12) & 0x7F == 0 && w[3] & 0x0FF8_0000 == 0 && sel_ok && w[2] != 0 && (w[1] & 0xFFFF) < 0x20;
+        let sel_ok = (0..4).all(|i| matches!((w[3] >> (3 * i)) & 7, 0 | 1 | 4 | 5 | 6 | 7))
+            && w[3] & 0xFFF != 0;
+        let plausible = w[3] >> 30 == 0
+            && (w[3] >> 12) & 0x7F == 0
+            && w[3] & 0x0FF8_0000 == 0
+            && sel_ok
+            && w[2] != 0
+            && (w[1] & 0xFFFF) < 0x20;
         if plausible {
             let p = (a + 12) & !(PAGE - 1);
             if let Some(b) = pages.get_mut(&p) {
                 let o = ((a + 12) - p) as usize;
                 b[o..o + 4].copy_from_slice(&(w[3] | 22 << 12).to_le_bytes());
                 patched.insert(a + 12);
-                println!("    V# at VA {:#x}: {:08x} {:08x} {:08x} {:08x} given FORMAT 32_FLOAT", a - heap, w[0], w[1], w[2], w[3]);
+                println!(
+                    "    V# at VA {:#x}: {:08x} {:08x} {:08x} {:08x} given FORMAT 32_FLOAT",
+                    a - heap,
+                    w[0],
+                    w[1],
+                    w[2],
+                    w[3]
+                );
             }
         }
     }
@@ -1049,21 +1476,33 @@ fn compare_with_console(
     std::fs::write(dir.join("code.bin"), &code).map_err(|e| e.to_string())?;
     // RDC_ORACLE_DRY=1: the job is built and described, nothing goes to the GPU
     if std::env::var("RDC_ORACLE_DRY").is_ok_and(|v| v == "1") {
-        let backed = pages.keys().filter(|&&p| store.page_bytes(p).is_some()).count();
+        let backed = pages
+            .keys()
+            .filter(|&&p| store.page_bytes(p).is_some())
+            .count();
         println!(
             "  console code {name} (dry run): {} pages ({backed} with capture data), {textures} textures, {} V#s patched",
             pages.len(),
             patched.len()
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        if !std::env::var("RDC_ORACLE_KEEP").is_ok_and(|v| v == "1") {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         return Ok(());
     }
     let launcher = std::env::var("RDC_ORACLE_BIN").unwrap_or_else(|_| "hw_replay_drm".into());
     let node = std::env::var("RDC_DRM_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
     let t0 = std::time::Instant::now();
-    let run = std::process::Command::new(&launcher).arg(&dir).arg(&node).output().map_err(|e| format!("{launcher}: {e}"))?;
+    let run = std::process::Command::new(&launcher)
+        .arg(&dir)
+        .arg(&node)
+        .output()
+        .map_err(|e| format!("{launcher}: {e}"))?;
     if !run.status.success() {
-        return Err(format!("{launcher} failed: {}", String::from_utf8_lossy(&run.stderr).trim()));
+        return Err(format!(
+            "{launcher} failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        ));
     }
     let out = std::fs::read(dir.join("pages_out.bin")).map_err(|e| e.to_string())?;
     // RDC_ORACLE_KEEP=1: the job folder stays (to run hw_replay_drm on it by hand)
@@ -1099,7 +1538,11 @@ fn compare_with_console(
         .filter(|d| f(d.2).is_finite() && f(d.3).is_finite())
         .map(|d| (f(d.2) - f(d.3)).abs())
         .fold(0.0f32, f32::max);
-    let what = if translated.is_some() { "translated shader on the GPU" } else { "interpreter" };
+    let what = if translated.is_some() {
+        "translated shader on the GPU"
+    } else {
+        "interpreter"
+    };
     println!(
         "  console code {name}: {} pages in {:.2} s, {changed} dwords changed; {} differ from the {what} (largest float difference {worst})",
         pages.len(),
@@ -1107,15 +1550,28 @@ fn compare_with_console(
         diffs.len()
     );
     let base = store.window_base();
-    for (a, b, c, t) in diffs.iter().take(std::env::var("RDC_GPU_DIFFS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)) {
-        println!("    VA {:#x}: before {b:08x} console {c:08x} ({}) translated {t:08x} ({})", a.wrapping_sub(base), f(*c), f(*t));
+    for (a, b, c, t) in diffs.iter().take(
+        std::env::var("RDC_GPU_DIFFS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8),
+    ) {
+        println!(
+            "    VA {:#x}: before {b:08x} console {c:08x} ({}) translated {t:08x} ({})",
+            a.wrapping_sub(base),
+            f(*c),
+            f(*t)
+        );
     }
     Ok(())
 }
 
 // the pages a GPU job maps: every page the dispatch read or stored to in the interpreter, and one guard page on either
 // side (the console code may read a little past what the translation did)
-fn job_pages(reads: &std::collections::BTreeMap<u64, u8>, stores: &std::collections::BTreeSet<u64>) -> std::collections::BTreeSet<u64> {
+fn job_pages(
+    reads: &std::collections::BTreeMap<u64, u8>,
+    stores: &std::collections::BTreeSet<u64>,
+) -> std::collections::BTreeSet<u64> {
     const PAGE: u64 = 65536;
     let mut pages = std::collections::BTreeSet::new();
     for a in reads.keys().chain(stores.iter()) {
@@ -1127,6 +1583,23 @@ fn job_pages(reads: &std::collections::BTreeMap<u64, u8>, stores: &std::collecti
         }
     }
     pages
+}
+
+// a V#'s buffer: (console VA, bytes) from base, stride and num_records, None when the words are not a plausible
+// buffer descriptor or the range passes 64 MiB
+fn buffer_extent(w: &[u32]) -> Option<(u64, u64)> {
+    if w[3] >> 30 != 0 || w[3] & 0xFFF == 0 || w[2] == 0 {
+        return None;
+    }
+    let va = w[0] as u64 | ((w[1] & 0xFFFF) as u64) << 32;
+    let stride = ((w[1] >> 16) & 0x3FFF) as u64;
+    let bytes = if stride == 0 {
+        w[2] as u64
+    } else {
+        w[2] as u64 * stride
+    };
+    // title addresses stay below 1 TiB: a V# past that is stale data, not a buffer the dispatch reaches
+    (va != 0 && bytes <= 64 << 20 && va + bytes <= 1 << 40).then_some((va, bytes))
 }
 
 // a T#'s texture: (console VA, bytes to map) for all its mips and layers, rounded up generously (GFX10 swizzled
@@ -1160,7 +1633,11 @@ fn texture_extent(w: &[u32]) -> Option<(u64, u64)> {
     };
     let mut bytes = 0u64;
     for m in 0..mips {
-        let (x, y, z) = ((width >> m).max(1), (height >> m).max(1), (depth >> m).max(1));
+        let (x, y, z) = (
+            (width >> m).max(1),
+            (height >> m).max(1),
+            (depth >> m).max(1),
+        );
         bytes += x.next_multiple_of(256) * y.next_multiple_of(64) * z * bpp;
     }
     Some((va, bytes * layers + (256 << 10)))

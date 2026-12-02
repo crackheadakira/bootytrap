@@ -103,10 +103,26 @@ pub struct Interface {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ptr {
     // a variable's value tree, `path` into it
-    Var { var: u32, path: Vec<u32>, ty: u32 },
+    Var {
+        var: u32,
+        path: Vec<u32>,
+        ty: u32,
+    },
     // byte-addressed: PhysicalStorageBuffer memory or the push block
-    Psb { addr: u64, ty: u32 },
-    Push { off: u32, ty: u32 },
+    Psb {
+        addr: u64,
+        ty: u32,
+    },
+    Push {
+        off: u32,
+        ty: u32,
+    },
+    // OpImageTexelPointer: one texel of an image, `bits` wide (a 64-bit texel is its first two dwords)
+    Texel {
+        image: Handle,
+        coord: Vec<i64>,
+        bits: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +204,7 @@ mod op {
     pub const FUNCTION_CALL: u16 = 57;
     pub const VARIABLE: u16 = 59;
     pub const LOAD: u16 = 61;
+    pub const IMAGE_TEXEL_POINTER: u16 = 60;
     pub const STORE: u16 = 62;
     pub const ACCESS_CHAIN: u16 = 65;
     pub const IN_BOUNDS_ACCESS_CHAIN: u16 = 66;
@@ -433,7 +450,12 @@ impl Module {
                     let float = matches!(m.types.get(&w[1]), Some(Ty::Float(_)));
                     m.types.insert(
                         w[0],
-                        Ty::Image(ImageType { dim: w[2], arrayed: w[4] != 0, sampled: w[6], float }),
+                        Ty::Image(ImageType {
+                            dim: w[2],
+                            arrayed: w[4] != 0,
+                            sampled: w[6],
+                            float,
+                        }),
                     );
                 }
                 26 => {
@@ -475,7 +497,10 @@ impl Module {
                     m.consts.insert(w[1], Val::S(v));
                 }
                 51 => {
-                    let parts = w[2..].iter().map(|c| m.consts.get(c).cloned().unwrap_or(Val::Undef)).collect();
+                    let parts = w[2..]
+                        .iter()
+                        .map(|c| m.consts.get(c).cloned().unwrap_or(Val::Undef))
+                        .collect();
                     m.consts.insert(w[1], Val::C(parts));
                 }
                 op::DECORATE => match w[1] {
@@ -687,11 +712,15 @@ impl SharedMemory {
     const SHARDS: u64 = 64;
 
     pub fn from_map(map: HashMap<u64, u32>) -> SharedMemory {
-        let mut shards: Vec<IdMap<u64, u32>> = (0..Self::SHARDS).map(|_| IdMap::default()).collect();
+        let mut shards: Vec<IdMap<u64, u32>> =
+            (0..Self::SHARDS).map(|_| IdMap::default()).collect();
         for (a, v) in map {
             shards[Self::shard(a)].insert(a, v);
         }
-        SharedMemory { shards: shards.into_iter().map(std::sync::Mutex::new).collect(), atomic: Default::default() }
+        SharedMemory {
+            shards: shards.into_iter().map(std::sync::Mutex::new).collect(),
+            atomic: Default::default(),
+        }
     }
 
     fn shard(a: u64) -> usize {
@@ -872,7 +901,12 @@ impl<'m> Run<'m> {
             cfg,
             lanes,
             shared,
-            rank: m.func_order.iter().enumerate().map(|(k, &f)| (f, k)).collect(),
+            rank: m
+                .func_order
+                .iter()
+                .enumerate()
+                .map(|(k, &f)| (f, k))
+                .collect(),
             mesh_counts: None,
             steps: 0,
             wave_steps: vec![0; waves],
@@ -892,7 +926,11 @@ impl<'m> Run<'m> {
 
     /// a lane's value of a variable (an Output after the run)
     pub fn lane_var(&self, lane: usize, var: u32) -> Val {
-        self.lanes[lane].vars.get(&var).cloned().unwrap_or(Val::Undef)
+        self.lanes[lane]
+            .vars
+            .get(&var)
+            .cloned()
+            .unwrap_or(Val::Undef)
     }
 
     /// whether the lane was demoted to a helper invocation
@@ -921,7 +959,8 @@ impl<'m> Run<'m> {
 
     pub fn run(&mut self) -> Result<(), String> {
         // lanes by position: each step runs the lanes at the earliest one and puts back only those
-        let mut queue: std::collections::BTreeMap<Vec<(usize, usize, usize)>, Vec<usize>> = Default::default();
+        let mut queue: std::collections::BTreeMap<Vec<(usize, usize, usize)>, Vec<usize>> =
+            Default::default();
         let mut live_n = 0usize;
         for l in 0..self.lanes.len() {
             if !self.lanes[l].done {
@@ -1136,6 +1175,19 @@ impl<'m> Run<'m> {
 
     fn load(&self, l: usize, p: &Ptr) -> Result<Val, String> {
         match p {
+            Ptr::Texel { image, coord, bits } => {
+                let t = self
+                    .cfg
+                    .images
+                    .as_ref()
+                    .ok_or("an image texel without images")?
+                    .fetch(image, coord, 0);
+                Ok(Val::S(if *bits == 64 {
+                    t[0] as u64 | (t[1] as u64) << 32
+                } else {
+                    t[0] as u64
+                }))
+            }
             Ptr::Var { var, path, .. } => {
                 let (_, sc) = self.m.globals.get(var).copied().unwrap_or((0, 0));
                 let mut v = if sc == SC_INPUT {
@@ -1187,9 +1239,9 @@ impl<'m> Run<'m> {
                         }
                         Ok(Val::S(w as u64))
                     }
-                    None if self.cfg.pager.as_ref().and_then(|p| p(a)).is_some() => {
-                        Ok(Val::S(self.cfg.pager.as_ref().and_then(|p| p(a)).unwrap() as u64))
-                    }
+                    None if self.cfg.pager.as_ref().and_then(|p| p(a)).is_some() => Ok(Val::S(
+                        self.cfg.pager.as_ref().and_then(|p| p(a)).unwrap() as u64,
+                    )),
                     None if self.cfg.unmapped_zero => {
                         let f = self.lanes[l].frames.last().unwrap();
                         let label = self.m.funcs[&f.func].blocks[f.block].0;
@@ -1242,6 +1294,18 @@ impl<'m> Run<'m> {
 
     fn store(&mut self, l: usize, p: &Ptr, v: Val) -> Result<(), String> {
         match p {
+            Ptr::Texel { image, coord, bits } => {
+                let Val::S(x) = v else {
+                    return Err("a texel store of a non-scalar".into());
+                };
+                let hi = if *bits == 64 { (x >> 32) as u32 } else { 0 };
+                self.cfg
+                    .images
+                    .as_ref()
+                    .ok_or("an image texel without images")?
+                    .write(image, coord, [x as u32, hi, 0, 0]);
+                Ok(())
+            }
             Ptr::Var { var, path, .. } => {
                 let (_, sc) = self.m.globals.get(var).copied().unwrap_or((0, 0));
                 let mut root = self.read_var(l, *var);
@@ -1302,6 +1366,7 @@ impl<'m> Run<'m> {
             _ => result_ty,
         };
         Ok(match base {
+            Ptr::Texel { .. } => return Err("an access chain into an image texel".into()),
             Ptr::Var { var, mut path, .. } => {
                 for &i in idx {
                     path.push(self.s(l, i)? as u32);
@@ -1379,6 +1444,37 @@ impl<'m> Run<'m> {
                     None
                 };
                 let f = self.lanes[l].frames.pop().unwrap();
+                // RDC_WATCH_FN=<function id>: a return of it whose low 24 bits are 0 (a descriptor lookup that missed)
+                // is printed with the arguments it was called with; "auto": any function of 8 arguments (a descriptor)
+                static WATCH: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+                if let Some(watch) = *WATCH.get_or_init(|| {
+                    std::env::var("RDC_WATCH_FN").ok().and_then(|v| {
+                        if v == "auto" {
+                            Some(u32::MAX)
+                        } else {
+                            v.parse().ok()
+                        }
+                    })
+                }) && (f.func == watch
+                    || (watch == u32::MAX && m.funcs[&f.func].params.len() == 8))
+                    && let Some(Val::S(r)) = &v
+                    && r & 0xff_ffff == 0
+                {
+                    let params = &m.funcs[&f.func].params;
+                    let args: Vec<String> = params
+                        .iter()
+                        .map(|p| match f.vals.get(p) {
+                            Some(Val::S(x)) => format!("{:08x}", *x as u32),
+                            _ => "????????".into(),
+                        })
+                        .collect();
+                    eprintln!(
+                        "watch: %{} returned {:08x} for ({})",
+                        f.func,
+                        *r as u32,
+                        args.join(" ")
+                    );
+                }
                 if self.lanes[l].frames.is_empty() {
                     self.lanes[l].done = true;
                 } else {
@@ -1430,10 +1526,7 @@ impl<'m> Run<'m> {
             _ => {
                 let v = self.value(l, &inst)?;
                 if let Some((id, v)) = v {
-                    if trace_undef()
-                        && has_undef(&v)
-                        && inst.op != op::UNDEF
-                    {
+                    if trace_undef() && has_undef(&v) && inst.op != op::UNDEF {
                         eprintln!(
                             "lane {l}: %{id} undefined from opcode {} {:?}",
                             inst.op, inst.w
@@ -1476,19 +1569,44 @@ impl<'m> Run<'m> {
             }
         };
         // the image operands from `at`: (Lod, Grad (dx, dy), ConstOffset/Offset)
-        let operands = |s: &Self, at: usize| -> Result<(Option<f32>, Option<(Vec<f32>, Vec<f32>)>, Option<Vec<i64>>), String> {
-            let Some(&mask) = w.get(at) else { return Ok((None, None, None)) };
+        let operands = |s: &Self,
+                        at: usize|
+         -> Result<
+            (Option<f32>, Option<(Vec<f32>, Vec<f32>)>, Option<Vec<i64>>),
+            String,
+        > {
+            let Some(&mask) = w.get(at) else {
+                return Ok((None, None, None));
+            };
             let fl = |v: Val| -> Vec<f32> {
                 match v {
                     Val::S(x) => vec![f32::from_bits(x as u32)],
-                    Val::C(p) => p.into_iter().map(|x| if let Val::S(x) = x { f32::from_bits(x as u32) } else { 0.0 }).collect(),
+                    Val::C(p) => p
+                        .into_iter()
+                        .map(|x| {
+                            if let Val::S(x) = x {
+                                f32::from_bits(x as u32)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect(),
                     _ => vec![],
                 }
             };
             let int = |v: Val| -> Vec<i64> {
                 match v {
                     Val::S(x) => vec![x as u32 as i32 as i64],
-                    Val::C(p) => p.into_iter().map(|x| if let Val::S(x) = x { x as u32 as i32 as i64 } else { 0 }).collect(),
+                    Val::C(p) => p
+                        .into_iter()
+                        .map(|x| {
+                            if let Val::S(x) = x {
+                                x as u32 as i32 as i64
+                            } else {
+                                0
+                            }
+                        })
+                        .collect(),
                     _ => vec![],
                 }
             };
@@ -1522,13 +1640,22 @@ impl<'m> Run<'m> {
             // OpImageSampleExplicitLod (Lod or Grad, with an offset)
             88 => {
                 let img = handle(self.get(l, w[2])?)?;
-                let mut c: Vec<f32> = scalars(self.get(l, w[3])?).iter().map(|&x| f32::from_bits(x as u32)).collect();
+                let mut c: Vec<f32> = scalars(self.get(l, w[3])?)
+                    .iter()
+                    .map(|&x| f32::from_bits(x as u32))
+                    .collect();
                 let (lod, grad, off) = operands(self, 4)?;
                 let size = images.size(&img, 0);
                 let lod = match (lod, grad) {
                     (Some(x), _) => x,
                     (None, Some((dx, dy))) => {
-                        let len = |d: &[f32]| d.iter().zip(size.iter()).map(|(v, s)| (v * *s as f32).powi(2)).sum::<f32>().sqrt();
+                        let len = |d: &[f32]| {
+                            d.iter()
+                                .zip(size.iter())
+                                .map(|(v, s)| (v * *s as f32).powi(2))
+                                .sum::<f32>()
+                                .sqrt()
+                        };
                         let rho = len(&dx).max(len(&dy));
                         if rho > 0.0 { rho.log2() } else { 0.0 }
                     }
@@ -1546,7 +1673,10 @@ impl<'m> Run<'m> {
             // OpImageGather
             96 => {
                 let img = handle(self.get(l, w[2])?)?;
-                let mut c: Vec<f32> = scalars(self.get(l, w[3])?).iter().map(|&x| f32::from_bits(x as u32)).collect();
+                let mut c: Vec<f32> = scalars(self.get(l, w[3])?)
+                    .iter()
+                    .map(|&x| f32::from_bits(x as u32))
+                    .collect();
                 let comp = self.s(l, w[4])? as u32;
                 let (_, _, off) = operands(self, 5)?;
                 if let Some(o) = off {
@@ -1560,14 +1690,24 @@ impl<'m> Run<'m> {
             // OpImageFetch, OpImageRead
             95 | 98 => {
                 let img = handle(self.get(l, w[2])?)?;
-                let c: Vec<i64> = scalars(self.get(l, w[3])?).iter().map(|&x| x as u32 as i32 as i64).collect();
-                let lod = if inst.op == 95 { lod_of(self, 4)?.unwrap_or(0) as u32 } else { 0 };
+                let c: Vec<i64> = scalars(self.get(l, w[3])?)
+                    .iter()
+                    .map(|&x| x as u32 as i32 as i64)
+                    .collect();
+                let lod = if inst.op == 95 {
+                    lod_of(self, 4)?.unwrap_or(0) as u32
+                } else {
+                    0
+                };
                 Ok(Some((w[1], texel(images.fetch(&img, &c, lod)))))
             }
             // OpImageWrite: image, coordinate, texel
             99 => {
                 let img = handle(self.get(l, w[0])?)?;
-                let c: Vec<i64> = scalars(self.get(l, w[1])?).iter().map(|&x| x as u32 as i32 as i64).collect();
+                let c: Vec<i64> = scalars(self.get(l, w[1])?)
+                    .iter()
+                    .map(|&x| x as u32 as i32 as i64)
+                    .collect();
                 let v = scalars(self.get(l, w[2])?);
                 let mut t = [0u32; 4];
                 for (k, x) in v.iter().take(4).enumerate() {
@@ -1585,7 +1725,11 @@ impl<'m> Run<'m> {
             // OpImageQuerySizeLod, OpImageQuerySize
             103 | 104 => {
                 let img = handle(self.get(l, w[2])?)?;
-                let lod = if inst.op == 103 { self.s(l, w[3])? as u32 } else { 0 };
+                let lod = if inst.op == 103 {
+                    self.s(l, w[3])? as u32
+                } else {
+                    0
+                };
                 let s = images.size(&img, lod);
                 let n = match self.m.types.get(&w[0]) {
                     Some(Ty::Vector(_, n)) => *n as usize,
@@ -1593,7 +1737,11 @@ impl<'m> Run<'m> {
                 };
                 Ok(Some((
                     w[1],
-                    if n == 1 { Val::S(s[0] as u64) } else { Val::C(s[..n.min(3)].iter().map(|&x| Val::S(x as u64)).collect()) },
+                    if n == 1 {
+                        Val::S(s[0] as u64)
+                    } else {
+                        Val::C(s[..n.min(3)].iter().map(|&x| Val::S(x as u64)).collect())
+                    },
                 )))
             }
             // OpImageQueryLevels
@@ -1634,6 +1782,53 @@ impl<'m> Run<'m> {
         }
         match inst.op {
             op::UNDEF => out(m.undef_of(ty)),
+            op::IMAGE_TEXEL_POINTER => {
+                let Val::P(Ptr::Var { var, path, .. }) = self.get(l, w[2])? else {
+                    return Err("a texel pointer into a non-variable".into());
+                };
+                let binding = *self
+                    .m
+                    .bindings
+                    .get(&var)
+                    .ok_or("a texel pointer into an unbound image")?;
+                // the variable's pointee, through an array of images, is the image type
+                let mut t = self.m.globals.get(&var).map(|g| g.0).unwrap_or(0);
+                let image = loop {
+                    match m.types.get(&t) {
+                        Some(Ty::Pointer(_, p))
+                        | Some(Ty::RuntimeArray(p))
+                        | Some(Ty::Array(p, _)) => t = *p,
+                        Some(Ty::Image(it)) => break *it,
+                        _ => return Err("a texel pointer into a non-image".into()),
+                    }
+                };
+                let coord: Vec<i64> = match self.get(l, w[3])? {
+                    Val::S(x) => vec![x as u32 as i32 as i64],
+                    Val::C(cs) => cs
+                        .iter()
+                        .map(|c| match c {
+                            Val::S(x) => Ok(*x as u32 as i32 as i64),
+                            _ => Err("a texel coordinate that is not a number".to_string()),
+                        })
+                        .collect::<Result<_, _>>()?,
+                    _ => return Err("a texel coordinate that is not a number".into()),
+                };
+                let bits = match m.types.get(&ty) {
+                    Some(Ty::Pointer(_, p)) => m.scalar(*p).0,
+                    _ => 32,
+                };
+                let handle = Handle {
+                    binding,
+                    index: path.first().copied().unwrap_or(0) as u64,
+                    image: Some(image),
+                    sampler: None,
+                };
+                out(Val::P(Ptr::Texel {
+                    image: handle,
+                    coord,
+                    bits,
+                }))
+            }
             op::LOAD => {
                 let Val::P(p) = self.get(l, w[2])? else {
                     return Err("load through a non-pointer".into());
@@ -1646,8 +1841,18 @@ impl<'m> Run<'m> {
                 {
                     let index = path.first().copied().unwrap_or(0) as u64;
                     let h = match m.types.get(&ty) {
-                        Some(Ty::Image(it)) => Some(Handle { binding, index, image: Some(*it), sampler: None }),
-                        Some(Ty::Sampler) => Some(Handle { binding, index, image: None, sampler: Some((binding, index)) }),
+                        Some(Ty::Image(it)) => Some(Handle {
+                            binding,
+                            index,
+                            image: Some(*it),
+                            sampler: None,
+                        }),
+                        Some(Ty::Sampler) => Some(Handle {
+                            binding,
+                            index,
+                            image: None,
+                            sampler: Some((binding, index)),
+                        }),
                         _ => None,
                     };
                     if let Some(h) = h {
@@ -1902,7 +2107,16 @@ impl<'m> Run<'m> {
             let coords = |s: &Self, l: usize| -> Result<Vec<f32>, String> {
                 Ok(match s.get(l, w[3])? {
                     Val::S(x) => vec![f32::from_bits(x as u32)],
-                    Val::C(p) => p.into_iter().map(|x| if let Val::S(x) = x { f32::from_bits(x as u32) } else { 0.0 }).collect(),
+                    Val::C(p) => p
+                        .into_iter()
+                        .map(|x| {
+                            if let Val::S(x) = x {
+                                f32::from_bits(x as u32)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect(),
                     _ => vec![0.0],
                 })
             };
@@ -1911,7 +2125,11 @@ impl<'m> Run<'m> {
                 let me = self.lanes[l].index as usize;
                 let base = me & !3;
                 let (x, y) = (me & 1, (me >> 1) & 1);
-                let lane_at = |k: usize| (0..self.lanes.len()).find(|&o| self.lanes[o].index as usize == base + k && at.contains(&o)).unwrap_or(l);
+                let lane_at = |k: usize| {
+                    (0..self.lanes.len())
+                        .find(|&o| self.lanes[o].index as usize == base + k && at.contains(&o))
+                        .unwrap_or(l)
+                };
                 let c = |k: usize| coords(self, lane_at(k));
                 let (c00, c10) = (c(y * 2)?, c(y * 2 + 1)?);
                 let (c0, c1) = (c(x)?, c(2 + x)?);
@@ -1922,7 +2140,12 @@ impl<'m> Run<'m> {
                 let images = self.cfg.images.as_ref().unwrap();
                 let size = images.size(&img, 0);
                 let len = |a: &[f32], b: &[f32]| {
-                    a.iter().zip(b).zip(size.iter()).map(|((p, q), s)| ((q - p) * *s as f32).powi(2)).sum::<f32>().sqrt()
+                    a.iter()
+                        .zip(b)
+                        .zip(size.iter())
+                        .map(|((p, q), s)| ((q - p) * *s as f32).powi(2))
+                        .sum::<f32>()
+                        .sqrt()
                 };
                 let rho = len(&c00, &c10).max(len(&c0, &c1));
                 let mut lod = if rho > 0.0 { rho.log2() } else { -16.0 };
@@ -1936,7 +2159,16 @@ impl<'m> Run<'m> {
                     if mask & 0x18 != 0 {
                         let off: Vec<i64> = match self.get(l, w[k])? {
                             Val::S(v) => vec![v as u32 as i32 as i64],
-                            Val::C(p) => p.into_iter().map(|v| if let Val::S(v) = v { v as u32 as i32 as i64 } else { 0 }).collect(),
+                            Val::C(p) => p
+                                .into_iter()
+                                .map(|v| {
+                                    if let Val::S(v) = v {
+                                        v as u32 as i32 as i64
+                                    } else {
+                                        0
+                                    }
+                                })
+                                .collect(),
                             _ => vec![],
                         };
                         let mip = lod.max(0.0).round() as u32;
@@ -1962,7 +2194,16 @@ impl<'m> Run<'m> {
             let floats = |v: Val| -> Vec<f32> {
                 match v {
                     Val::S(x) => vec![f32::from_bits(x as u32)],
-                    Val::C(p) => p.into_iter().map(|x| if let Val::S(x) = x { f32::from_bits(x as u32) } else { 0.0 }).collect(),
+                    Val::C(p) => p
+                        .into_iter()
+                        .map(|x| {
+                            if let Val::S(x) = x {
+                                f32::from_bits(x as u32)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect(),
                     _ => vec![0.0],
                 }
             };
@@ -1973,18 +2214,28 @@ impl<'m> Run<'m> {
                 let base = me & !3;
                 let (x, y) = (me & 1, (me >> 1) & 1);
                 let value = |k: usize| -> Result<Vec<f32>, String> {
-                    let lane = (0..self.lanes.len()).find(|&o| self.lanes[o].index as usize == base + k && at.contains(&o));
+                    let lane = (0..self.lanes.len())
+                        .find(|&o| self.lanes[o].index as usize == base + k && at.contains(&o));
                     Ok(floats(self.get(lane.unwrap_or(l), w[2])?))
                 };
                 let coarse = (213..=215).contains(&inst.op) || (207..=209).contains(&inst.op);
                 let (rx, cy) = if coarse { (0, 0) } else { (y, x) };
-                let sub = |a: Vec<f32>, b: Vec<f32>| a.iter().zip(b.iter()).map(|(p, q)| p - q).collect::<Vec<f32>>();
+                let sub = |a: Vec<f32>, b: Vec<f32>| {
+                    a.iter()
+                        .zip(b.iter())
+                        .map(|(p, q)| p - q)
+                        .collect::<Vec<f32>>()
+                };
                 let dx = sub(value(rx * 2 + 1)?, value(rx * 2)?);
                 let dy = sub(value(2 + cy)?, value(cy)?);
                 let r: Vec<f32> = match inst.op {
                     207 | 210 | 213 => dx,
                     208 | 211 | 214 => dy,
-                    _ => dx.iter().zip(dy.iter()).map(|(a, b)| a.abs() + b.abs()).collect(),
+                    _ => dx
+                        .iter()
+                        .zip(dy.iter())
+                        .map(|(a, b)| a.abs() + b.abs())
+                        .collect(),
                 };
                 results.push(if vector {
                     Val::C(r.iter().map(|f| Val::S(f.to_bits() as u64)).collect())
@@ -2004,7 +2255,8 @@ impl<'m> Run<'m> {
             if scope != SCOPE_SUBGROUP && at.len() != live {
                 let wave = |l: usize| self.lanes[l].index / self.cfg.subgroup.max(1);
                 let arrived: std::collections::HashSet<u32> = at.iter().map(|&l| wave(l)).collect();
-                if (0..self.lanes.len()).any(|l| !self.lanes[l].done && !arrived.contains(&wave(l))) {
+                if (0..self.lanes.len()).any(|l| !self.lanes[l].done && !arrived.contains(&wave(l)))
+                {
                     return Err("a workgroup barrier not reached by every wave".into());
                 }
             }
@@ -2205,7 +2457,10 @@ fn has_result_type(o: u16) -> bool {
 }
 
 fn is_sync(o: u16) -> bool {
-    o == op::CONTROL_BARRIER || (op::GROUP_ELECT..=op::GROUP_QUAD_SWAP).contains(&o) || (207..=215).contains(&o) || o == 87
+    o == op::CONTROL_BARRIER
+        || (op::GROUP_ELECT..=op::GROUP_QUAD_SWAP).contains(&o)
+        || (207..=215).contains(&o)
+        || o == 87
 }
 
 fn ballot_bits(v: &Val) -> Result<u128, String> {

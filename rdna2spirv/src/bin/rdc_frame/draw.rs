@@ -13,7 +13,9 @@ use rdna2spirv::interp::{Interface, Module, Run, SharedMemory, Val};
 
 use crate::images::Images;
 use crate::model::{Draw, Frame, MeshTasks};
-use crate::run::{bind_set0, group_config, local_size, module_words, parallel, push_words, Options};
+use crate::run::{
+    Options, bind_set0, group_config, local_size, module_words, parallel, push_words,
+};
 use crate::store::Store;
 
 const BI_POSITION: u32 = 0;
@@ -27,7 +29,10 @@ const BI_BARY: u32 = 5286;
 const BI_BARY_LINEAR: u32 = 5287;
 
 fn env_num(name: &str, default: u64) -> u64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 fn elem(v: &Val, k: usize) -> Val {
@@ -46,7 +51,11 @@ fn bits(v: &Val) -> Vec<u32> {
 }
 
 fn val(words: &[u32]) -> Val {
-    if words.len() == 1 { Val::S(words[0] as u64) } else { Val::C(words.iter().map(|&w| Val::S(w as u64)).collect()) }
+    if words.len() == 1 {
+        Val::S(words[0] as u64)
+    } else {
+        Val::C(words.iter().map(|&w| Val::S(w as u64)).collect())
+    }
 }
 
 struct Vertex {
@@ -83,7 +92,11 @@ pub fn run_draw(
     let buffers = bind_set0(frame, store, images, set0);
     let stages = frame.gfx_modules(d.pipeline);
     // VK_SHADER_STAGE_MESH_BIT_EXT
-    let mesh_id = stages.iter().find(|s| s.0 == 0x80).map(|s| s.1).unwrap_or(0);
+    let mesh_id = stages
+        .iter()
+        .find(|s| s.0 == 0x80)
+        .map(|s| s.1)
+        .unwrap_or(0);
     let vs_id = stages.iter().find(|s| s.0 == 1).map(|s| s.1).unwrap_or(0);
     if vs_id == 0 && mesh_id == 0 {
         return Err("no vertex or mesh shader".into());
@@ -101,11 +114,17 @@ pub fn run_draw(
         d.depth_view,
         d.viewport,
         d.area,
-        if frame.gfx_blend_on(d.pipeline) { " - BLEND ON, not modelled" } else { "" }
+        if frame.gfx_blend_on(d.pipeline) {
+            " - BLEND ON, not modelled"
+        } else {
+            ""
+        }
     );
 
     let geo = if let Some(mesh) = d.mesh {
-        mesh_stage(frame, store, images, gpu, o, mesh, mesh_id, &words, &buffers)?
+        mesh_stage(
+            frame, store, images, gpu, o, mesh, mesh_id, &words, &buffers,
+        )?
     } else {
         vertex_stage(frame, store, images, gpu, d, o, vs_id, &words, &buffers)?
     };
@@ -131,7 +150,9 @@ pub fn run_draw(
     let less = env_num("RDC_DEPTH_LESS", 0) != 0;
     for (ti, tri) in geo.tris.iter().enumerate() {
         let t: Vec<&Vertex> = tri.iter().map(|&k| &verts[k]).collect();
-        if t.iter().any(|v| !(v.clip[3] > 0.0) || v.clip.iter().any(|c| !c.is_finite())) {
+        if t.iter()
+            .any(|v| !(v.clip[3] > 0.0) || v.clip.iter().any(|c| !c.is_finite()))
+        {
             continue;
         }
         let win: Vec<[f32; 4]> = t
@@ -139,22 +160,53 @@ pub fn run_draw(
             .map(|v| {
                 let w = v.clip[3];
                 let (x, y, z) = (v.clip[0] / w, v.clip[1] / w, v.clip[2] / w);
-                [vx + (x * 0.5 + 0.5) * vw, vy + (y * 0.5 + 0.5) * vh, z, 1.0 / w]
+                [
+                    vx + (x * 0.5 + 0.5) * vw,
+                    vy + (y * 0.5 + 0.5) * vh,
+                    z,
+                    1.0 / w,
+                ]
             })
             .collect();
-        let edge = |a: &[f32; 4], b: &[f32; 4], x: f32, y: f32| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+        let edge = |a: &[f32; 4], b: &[f32; 4], x: f32, y: f32| {
+            (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
+        };
         let area = edge(&win[0], &win[1], win[2][0], win[2][1]);
         if area == 0.0 || !area.is_finite() {
             continue;
         }
-        let lo_x = win.iter().map(|w| w[0]).fold(f32::INFINITY, f32::min).floor().max(d.area[0] as f32) as i64;
-        let hi_x = win.iter().map(|w| w[0]).fold(f32::NEG_INFINITY, f32::max).ceil().min((d.area[0] + d.area[2]) as f32) as i64;
-        let lo_y = win.iter().map(|w| w[1]).fold(f32::INFINITY, f32::min).floor().max(d.area[1] as f32) as i64;
-        let hi_y = win.iter().map(|w| w[1]).fold(f32::NEG_INFINITY, f32::max).ceil().min((d.area[1] + d.area[3]) as f32) as i64;
+        let lo_x = win
+            .iter()
+            .map(|w| w[0])
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .max(d.area[0] as f32) as i64;
+        let hi_x = win
+            .iter()
+            .map(|w| w[0])
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil()
+            .min((d.area[0] + d.area[2]) as f32) as i64;
+        let lo_y = win
+            .iter()
+            .map(|w| w[1])
+            .fold(f32::INFINITY, f32::min)
+            .floor()
+            .max(d.area[1] as f32) as i64;
+        let hi_y = win
+            .iter()
+            .map(|w| w[1])
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil()
+            .min((d.area[1] + d.area[3]) as f32) as i64;
         for py in lo_y..hi_y {
             for px in lo_x..hi_x {
                 let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
-                let b = [edge(&win[1], &win[2], x, y) / area, edge(&win[2], &win[0], x, y) / area, edge(&win[0], &win[1], x, y) / area];
+                let b = [
+                    edge(&win[1], &win[2], x, y) / area,
+                    edge(&win[2], &win[0], x, y) / area,
+                    edge(&win[0], &win[1], x, y) / area,
+                ];
                 if b.iter().any(|&k| k < 0.0) {
                     continue;
                 }
@@ -172,7 +224,11 @@ pub fn run_draw(
                         inputs.insert(loc, w.clone());
                         continue;
                     }
-                    let src: Vec<&Vec<u32>> = t.iter().map(|v| v.out.get(&loc)).collect::<Option<_>>().unwrap_or_default();
+                    let src: Vec<&Vec<u32>> = t
+                        .iter()
+                        .map(|v| v.out.get(&loc))
+                        .collect::<Option<_>>()
+                        .unwrap_or_default();
                     if src.len() != 3 {
                         inputs.insert(loc, vec![0; i.components as usize]);
                         continue;
@@ -194,22 +250,44 @@ pub fn run_draw(
                     inputs.insert(loc, words);
                 }
                 let persp = [0, 1, 2].map(|k| b[k] * win[k][3] / inv_w);
-                pixels.insert((px, py), Pixel { frag: [x, y, z, inv_w], bary: persp, bary_linear: b, inputs });
+                pixels.insert(
+                    (px, py),
+                    Pixel {
+                        frag: [x, y, z, inv_w],
+                        bary: persp,
+                        bary_linear: b,
+                        inputs,
+                    },
+                );
             }
         }
     }
     println!("  {} pixels covered", pixels.len());
 
     // pixel shader: 8x8 tiles
-    let (ax, ay, aw, ah) = (d.area[0] as i64, d.area[1] as i64, d.area[2] as i64, d.area[3] as i64);
+    let (ax, ay, aw, ah) = (
+        d.area[0] as i64,
+        d.area[1] as i64,
+        d.area[2] as i64,
+        d.area[3] as i64,
+    );
     let _ = ah;
     let tiles_x = (aw + 7) / 8;
-    let mut covered: Vec<i64> = pixels.keys().map(|&(px, py)| (py - ay) / 8 * tiles_x + (px - ax) / 8).collect();
+    let mut covered: Vec<i64> = pixels
+        .keys()
+        .map(|&(px, py)| (py - ay) / 8 * tiles_x + (px - ax) / 8)
+        .collect();
     covered.sort_unstable();
     covered.dedup();
     let tiles = covered.len() as i64;
-    let (lo, hi) = o.groups.map(|(a, b)| (a as i64, (b as i64).min(tiles))).unwrap_or((0, tiles));
-    let outputs: Vec<&Interface> = fs_io.iter().filter(|i| i.output && i.location.is_some()).collect();
+    let (lo, hi) = o
+        .groups
+        .map(|(a, b)| (a as i64, (b as i64).min(tiles)))
+        .unwrap_or((0, tiles));
+    let outputs: Vec<&Interface> = fs_io
+        .iter()
+        .filter(|i| i.output && i.location.is_some())
+        .collect();
     let t0 = std::time::Instant::now();
     let results = parallel(lo as u32, hi as u32, |k| {
         let k = k as i64;
@@ -221,20 +299,36 @@ pub fn run_draw(
         for lane in 0..64u32 {
             let q = lane / 4;
             let (qx, qy) = (q % 4, q / 4);
-            let (px, py) = (tx0 + (qx * 2 + (lane & 1)) as i64, ty0 + (qy * 2 + ((lane >> 1) & 1)) as i64);
+            let (px, py) = (
+                tx0 + (qx * 2 + (lane & 1)) as i64,
+                ty0 + (qy * 2 + ((lane >> 1) & 1)) as i64,
+            );
             lane_px.push((px, py));
             let p = pixels.get(&(px, py));
             for i in fs_io.iter().filter(|i| !i.output) {
                 let v = match (i.builtin, i.location) {
                     (Some(BI_FRAG_COORD), _) => {
-                        let f = p.map(|p| p.frag).unwrap_or([px as f32 + 0.5, py as f32 + 0.5, 0.0, 1.0]);
+                        let f = p.map(|p| p.frag).unwrap_or([
+                            px as f32 + 0.5,
+                            py as f32 + 0.5,
+                            0.0,
+                            1.0,
+                        ]);
                         val(&f.map(f32::to_bits))
                     }
                     (Some(BI_FRONT_FACING), _) => Val::S(1),
-                    (Some(BI_BARY), _) => val(&p.map(|p| p.bary).unwrap_or([1.0, 0.0, 0.0]).map(f32::to_bits)),
-                    (Some(BI_BARY_LINEAR), _) => val(&p.map(|p| p.bary_linear).unwrap_or([1.0, 0.0, 0.0]).map(f32::to_bits)),
+                    (Some(BI_BARY), _) => val(&p
+                        .map(|p| p.bary)
+                        .unwrap_or([1.0, 0.0, 0.0])
+                        .map(f32::to_bits)),
+                    (Some(BI_BARY_LINEAR), _) => val(&p
+                        .map(|p| p.bary_linear)
+                        .unwrap_or([1.0, 0.0, 0.0])
+                        .map(f32::to_bits)),
                     (Some(BI_HELPER), _) => Val::S(p.is_none() as u64),
-                    (None, Some(loc)) => val(&p.and_then(|p| p.inputs.get(&loc).cloned()).unwrap_or(vec![0; i.components as usize])),
+                    (None, Some(loc)) => val(&p
+                        .and_then(|p| p.inputs.get(&loc).cloned())
+                        .unwrap_or(vec![0; i.components as usize])),
                     _ => continue,
                 };
                 cfg.lane_inputs.insert((lane, i.var), v);
@@ -254,9 +348,16 @@ pub fn run_draw(
             }
             for out in &outputs {
                 let loc = out.location.unwrap() as usize;
-                let Some(&view) = d.color_views.get(loc) else { continue };
+                let Some(&view) = d.color_views.get(loc) else {
+                    continue;
+                };
                 let w = bits(&run.lane_var(lane, out.var));
-                writes.push((view, px, py, [0, 1, 2, 3].map(|k| w.get(k).copied().unwrap_or(0))));
+                writes.push((
+                    view,
+                    px,
+                    py,
+                    [0, 1, 2, 3].map(|k| w.get(k).copied().unwrap_or(0)),
+                ));
             }
         }
         (run.steps, err, helpers, writes, run.traced.borrow().clone())
@@ -306,7 +407,12 @@ fn vertex_stage(
                 [a[0], a[1], a[2], a[3]]
             })
             .collect(),
-        None => vec![[d.vertex_count, d.instance_count, d.first_vertex, d.first_instance]],
+        None => vec![[
+            d.vertex_count,
+            d.instance_count,
+            d.first_vertex,
+            d.first_instance,
+        ]],
     };
     let vs_words = module_words(store, frame, vs_id)?;
     let vs = Module::parse(&vs_words)?;
@@ -323,6 +429,9 @@ fn vertex_stage(
             let n = chunk.len() as u32;
             let mut cfg = group_config(n, [n, 1, 1], o, words, buffers, gpu, store, images);
             cfg.subgroup = frame.module_wave.get(&vs_id).copied().unwrap_or(o.wave);
+            if r == 0 {
+                cfg.trace = o.trace.clone();
+            }
             for (lane, &(inst, vert)) in chunk.iter().enumerate() {
                 let lane = lane as u32;
                 for i in vs_io.iter().filter(|i| !i.output) {
@@ -340,9 +449,15 @@ fn vertex_stage(
             }
             let mut run = Run::new(&vs, cfg);
             let res = run.run();
+            for (id, v) in run.traced.borrow().iter() {
+                println!("  vs trace %{id} = {v}");
+            }
             let out: Vec<Vertex> = (0..n as usize)
                 .map(|lane| {
-                    let mut v = Vertex { clip: [0.0; 4], out: HashMap::new() };
+                    let mut v = Vertex {
+                        clip: [0.0; 4],
+                        out: HashMap::new(),
+                    };
                     for i in vs_io.iter().filter(|i| i.output) {
                         let w = bits(&run.lane_var(lane, i.var));
                         if i.builtin == Some(BI_POSITION) {
@@ -378,7 +493,11 @@ fn vertex_stage(
             }
         }
     }
-    Ok(Geometry { verts, tris, prim_out: Vec::new() })
+    Ok(Geometry {
+        verts,
+        tris,
+        prim_out: Vec::new(),
+    })
 }
 
 // the mesh shader once per workgroup: its vertices and triangles appended, culled primitives left out
@@ -408,18 +527,29 @@ fn mesh_stage(
             })
             .collect(),
     };
-    let mut geo = Geometry { verts: Vec::new(), tris: Vec::new(), prim_out: Vec::new() };
+    let mut geo = Geometry {
+        verts: Vec::new(),
+        tris: Vec::new(),
+        prim_out: Vec::new(),
+    };
     let (mut culled, mut steps, mut errors) = (0usize, 0u64, Vec::new());
     let mut reads: std::collections::BTreeMap<u64, u8> = Default::default();
     let t0 = std::time::Instant::now();
     for (li, groups) in launches.iter().enumerate() {
         let total = groups[0] * groups[1] * groups[2];
         println!("  launch {li}: {groups:?} workgroups of {size:?}");
-        let (lo, hi) = o.groups.map(|(a, b)| (a, b.min(total))).unwrap_or((0, total));
+        let (lo, hi) = o
+            .groups
+            .map(|(a, b)| (a, b.min(total)))
+            .unwrap_or((0, total));
         let results = parallel(lo, hi, |g| {
             let mut cfg = group_config(threads, size, o, words, buffers, gpu, store, images);
             cfg.subgroup = frame.module_wave.get(&mesh_id).copied().unwrap_or(o.wave);
-            cfg.workgroup_id = [g % groups[0], g / groups[0] % groups[1], g / (groups[0] * groups[1])];
+            cfg.workgroup_id = [
+                g % groups[0],
+                g / groups[0] % groups[1],
+                g / (groups[0] * groups[1]),
+            ];
             cfg.num_workgroups = *groups;
             cfg.log_reads = true;
             if g == lo && li == 0 {
@@ -481,7 +611,11 @@ fn geometry_report(geo: &Geometry, d: &Draw) {
     let (mut slo, mut shi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     let win = |v: &Vertex| {
         let w = v.clip[3];
-        [vx + (v.clip[0] / w * 0.5 + 0.5) * vw, vy + (v.clip[1] / w * 0.5 + 0.5) * vh, v.clip[2] / w]
+        [
+            vx + (v.clip[0] / w * 0.5 + 0.5) * vw,
+            vy + (v.clip[1] / w * 0.5 + 0.5) * vh,
+            v.clip[2] / w,
+        ]
     };
     for v in &geo.verts {
         if v.clip.iter().any(|c| !c.is_finite()) {
@@ -509,7 +643,9 @@ fn geometry_report(geo: &Geometry, d: &Draw) {
     let mut sizes: Vec<(f32, usize)> = Vec::new();
     for (ti, t) in geo.tris.iter().enumerate() {
         let v: Vec<&Vertex> = t.iter().map(|&k| &geo.verts[k]).collect();
-        if v.iter().any(|v| !(v.clip[3] > 0.0) || v.clip.iter().any(|c| !c.is_finite())) {
+        if v.iter()
+            .any(|v| !(v.clip[3] > 0.0) || v.clip.iter().any(|c| !c.is_finite()))
+        {
             continue;
         }
         let s: Vec<[f32; 3]> = v.iter().map(|v| win(v)).collect();
@@ -537,13 +673,26 @@ fn geometry_report(geo: &Geometry, d: &Draw) {
             let t = geo.tris[ti];
             println!("  triangle {ti} ({e:.0} px): vertices {t:?}");
             for &k in &t {
-                println!("    {k}: clip {:?} window {:?}", geo.verts[k].clip, win(&geo.verts[k]));
+                println!(
+                    "    {k}: clip {:?} window {:?}",
+                    geo.verts[k].clip,
+                    win(&geo.verts[k])
+                );
             }
         }
     }
-    for (k, v) in geo.verts.iter().enumerate().take(env_num("RDC_DUMP_VERTS", 0) as usize) {
+    for (k, v) in geo
+        .verts
+        .iter()
+        .enumerate()
+        .take(env_num("RDC_DUMP_VERTS", 0) as usize)
+    {
         println!("  vertex {k}: clip {:?} outputs {:?}", v.clip, {
-            let mut o: Vec<_> = v.out.iter().map(|(l, w)| (*l, w.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>())).collect();
+            let mut o: Vec<_> = v
+                .out
+                .iter()
+                .map(|(l, w)| (*l, w.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>()))
+                .collect();
             o.sort_by_key(|x| x.0);
             o
         });
@@ -565,7 +714,10 @@ pub fn read_ranges(reads: &std::collections::BTreeMap<u64, u8>) {
     }
     println!("  read {} dwords in {} ranges:", reads.len(), ranges.len());
     for (lo, hi, f, n) in ranges.iter().take(env_num("RDC_READ_RANGES", 40) as usize) {
-        println!("    {lo:#x}..{hi:#x} ({n} dwords) from {}", names[*f as usize]);
+        println!(
+            "    {lo:#x}..{hi:#x} ({n} dwords) from {}",
+            names[*f as usize]
+        );
     }
 }
 
@@ -577,7 +729,10 @@ fn geometry_picture(geo: &Geometry, d: &Draw, dir: &str) {
     let [vx, vy, vw, vh] = d.viewport;
     let (w, h) = (d.area[2] as usize, d.area[3] as usize);
     // RDC_GEO_ZOOM: scale around the screen center (0.25 shows four screens each way)
-    let zoom: f32 = std::env::var("RDC_GEO_ZOOM").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let zoom: f32 = std::env::var("RDC_GEO_ZOOM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0);
     PICTURE.with(|p| {
         let mut p = p.borrow_mut();
         let (n, depth, color) = &mut *p;
@@ -595,29 +750,61 @@ fn geometry_picture(geo: &Geometry, d: &Draw, dir: &str) {
         .map(|c| c.clamp(0.0, 1.0));
         for t in &geo.tris {
             let v: Vec<&Vertex> = t.iter().map(|&k| &geo.verts[k]).collect();
-            if v.iter().any(|v| !(v.clip[3] > 0.0) || v.clip.iter().any(|c| !c.is_finite())) {
+            if v.iter()
+                .any(|v| !(v.clip[3] > 0.0) || v.clip.iter().any(|c| !c.is_finite()))
+            {
                 continue;
             }
             let s: Vec<[f32; 3]> = v
                 .iter()
                 .map(|v| {
                     let q = v.clip[3];
-                    [vx + (v.clip[0] / q * zoom * 0.5 + 0.5) * vw, vy + (v.clip[1] / q * zoom * 0.5 + 0.5) * vh, v.clip[2] / q]
+                    [
+                        vx + (v.clip[0] / q * zoom * 0.5 + 0.5) * vw,
+                        vy + (v.clip[1] / q * zoom * 0.5 + 0.5) * vh,
+                        v.clip[2] / q,
+                    ]
                 })
                 .collect();
-            let edge = |a: &[f32; 3], b: &[f32; 3], x: f32, y: f32| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+            let edge = |a: &[f32; 3], b: &[f32; 3], x: f32, y: f32| {
+                (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
+            };
             let area = edge(&s[0], &s[1], s[2][0], s[2][1]);
             if area == 0.0 || !area.is_finite() {
                 continue;
             }
-            let x0 = s.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min).floor().max(0.0) as usize;
-            let x1 = s.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max).ceil().min(w as f32) as usize;
-            let y0 = s.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min).floor().max(0.0) as usize;
-            let y1 = s.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max).ceil().min(h as f32) as usize;
+            let x0 = s
+                .iter()
+                .map(|p| p[0])
+                .fold(f32::INFINITY, f32::min)
+                .floor()
+                .max(0.0) as usize;
+            let x1 = s
+                .iter()
+                .map(|p| p[0])
+                .fold(f32::NEG_INFINITY, f32::max)
+                .ceil()
+                .min(w as f32) as usize;
+            let y0 = s
+                .iter()
+                .map(|p| p[1])
+                .fold(f32::INFINITY, f32::min)
+                .floor()
+                .max(0.0) as usize;
+            let y1 = s
+                .iter()
+                .map(|p| p[1])
+                .fold(f32::NEG_INFINITY, f32::max)
+                .ceil()
+                .min(h as f32) as usize;
             for y in y0..y1 {
                 for x in x0..x1 {
                     let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                    let b = [edge(&s[1], &s[2], fx, fy) / area, edge(&s[2], &s[0], fx, fy) / area, edge(&s[0], &s[1], fx, fy) / area];
+                    let b = [
+                        edge(&s[1], &s[2], fx, fy) / area,
+                        edge(&s[2], &s[0], fx, fy) / area,
+                        edge(&s[0], &s[1], fx, fy) / area,
+                    ];
                     if b.iter().any(|&k| k < 0.0) {
                         continue;
                     }
@@ -643,12 +830,22 @@ fn geometry_picture(geo: &Geometry, d: &Draw, dir: &str) {
     });
 }
 
-type MeshOut = (Vec<Vertex>, Vec<[usize; 3]>, Vec<HashMap<u32, Vec<u32>>>, Vec<bool>);
+type MeshOut = (
+    Vec<Vertex>,
+    Vec<[usize; 3]>,
+    Vec<HashMap<u32, Vec<u32>>>,
+    Vec<bool>,
+);
 
 // a mesh workgroup's outputs after its run: vertices, triangles (workgroup-local indices), per-primitive outputs, culls
 fn mesh_outputs(run: &Run, io: &[Interface]) -> MeshOut {
     let (nv, np) = run.mesh_counts.unwrap_or((0, 0));
-    let mut verts: Vec<Vertex> = (0..nv).map(|_| Vertex { clip: [0.0; 4], out: HashMap::new() }).collect();
+    let mut verts: Vec<Vertex> = (0..nv)
+        .map(|_| Vertex {
+            clip: [0.0; 4],
+            out: HashMap::new(),
+        })
+        .collect();
     let mut tris = vec![[0usize; 3]; np as usize];
     let mut prim_out = vec![HashMap::new(); np as usize];
     let mut cull = vec![false; np as usize];

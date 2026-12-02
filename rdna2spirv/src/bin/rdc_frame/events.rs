@@ -33,7 +33,11 @@ fn shader_names(shaders: &Path) -> HashMap<String, String> {
             }
             let stem = p.file_stem().unwrap().to_string_lossy().to_string();
             let name = if fspx {
-                format!("fspx/{} {}", &stem[..8.min(stem.len())], fspx_names.get(&stem).cloned().unwrap_or_default())
+                format!(
+                    "fspx/{} {}",
+                    &stem[..8.min(stem.len())],
+                    fspx_names.get(&stem).cloned().unwrap_or_default()
+                )
             } else {
                 stem
             };
@@ -57,7 +61,10 @@ pub fn main(args: &[String]) {
     let zip = xml.with_extension("");
     let bufdir = PathBuf::from(format!("{}.buffers", zip.display()));
     let names = shader_names(Path::new(&args[2]));
-    eprintln!("rdc_frame events: {} translated modules hashed", names.len());
+    eprintln!(
+        "rdc_frame events: {} translated modules hashed",
+        names.len()
+    );
 
     // pass 1: modules and pipelines
     let mut module_buf: HashMap<String, u64> = HashMap::new();
@@ -71,7 +78,10 @@ pub fn main(args: &[String]) {
         }
         "vkCreateComputePipelines" | "vkCreateGraphicsPipelines" => {
             if let Some(p) = c.get("Pipeline") {
-                pipe_modules.insert(p.to_string(), c.all("/module").map(str::to_string).collect());
+                pipe_modules.insert(
+                    p.to_string(),
+                    c.all("/module").map(str::to_string).collect(),
+                );
                 let libs: Vec<String> = c
                     .fields
                     .iter()
@@ -85,7 +95,12 @@ pub fn main(args: &[String]) {
         }
         _ => {}
     });
-    let mut wanted: Vec<u64> = module_buf.values().copied().collect::<HashSet<_>>().into_iter().collect();
+    let mut wanted: Vec<u64> = module_buf
+        .values()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     wanted.sort();
     extract(&zip, &bufdir, &wanted);
     let mut module_name: HashMap<String, String> = HashMap::new();
@@ -100,9 +115,18 @@ pub fn main(args: &[String]) {
         };
         module_name.insert(id.clone(), name);
     }
-    eprintln!("rdc_frame events: {} modules, {} not matched to a translated shader", module_buf.len(), unmatched);
+    eprintln!(
+        "rdc_frame events: {} modules, {} not matched to a translated shader",
+        module_buf.len(),
+        unmatched
+    );
     // a linked graphics pipeline's shaders are in its libraries
-    fn modules_of(p: &str, own: &HashMap<String, Vec<String>>, libs: &HashMap<String, Vec<String>>, depth: u32) -> Vec<String> {
+    fn modules_of(
+        p: &str,
+        own: &HashMap<String, Vec<String>>,
+        libs: &HashMap<String, Vec<String>>,
+        depth: u32,
+    ) -> Vec<String> {
         let mut ms = own.get(p).cloned().unwrap_or_default();
         if depth < 4 {
             for l in libs.get(p).into_iter().flatten() {
@@ -116,7 +140,15 @@ pub fn main(args: &[String]) {
         if ms.is_empty() {
             return format!("pipeline{p}");
         }
-        ms.iter().map(|m| module_name.get(m).cloned().unwrap_or_else(|| format!("module{m}"))).collect::<Vec<_>>().join(" + ")
+        ms.iter()
+            .map(|m| {
+                module_name
+                    .get(m)
+                    .cloned()
+                    .unwrap_or_else(|| format!("module{m}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" + ")
     };
 
     // pass 2: the frame's commands in recorded order
@@ -138,22 +170,48 @@ pub fn main(args: &[String]) {
                 c.get("y").unwrap_or("?"),
                 c.get("z").unwrap_or("?")
             )),
-            "vkCmdDispatchIndirect" => Some(format!("dispatch_indirect\tbuf {} +{}", c.get("buffer").unwrap_or("?"), c.get("offset").unwrap_or("?"))),
+            "vkCmdDispatchIndirect" => Some(format!(
+                "dispatch_indirect\tbuf {} +{}",
+                c.get("buffer").unwrap_or("?"),
+                c.get("offset").unwrap_or("?")
+            )),
             n if n.starts_with("vkCmdDraw") => Some(format!("{}\t", n.trim_start_matches("vkCmd"))),
-            "vkCmdCopyBuffer" | "vkCmdCopyBufferToImage" | "vkCmdCopyImageToBuffer" | "vkCmdCopyImage" | "vkCmdFillBuffer"
-            | "vkCmdUpdateBuffer" | "vkCmdClearColorImage" | "vkCmdBlitImage" => {
+            "vkCmdCopyBuffer"
+            | "vkCmdCopyBufferToImage"
+            | "vkCmdCopyImageToBuffer"
+            | "vkCmdCopyImage"
+            | "vkCmdFillBuffer"
+            | "vkCmdUpdateBuffer"
+            | "vkCmdClearColorImage"
+            | "vkCmdBlitImage" => {
                 let src = c.get("srcBuffer").or(c.get("srcImage")).unwrap_or("");
-                let dst = c.get("dstBuffer").or(c.get("dstImage")).or(c.get("image")).unwrap_or("");
-                Some(format!("{}\t{} -> {}", c.name.trim_start_matches("vkCmd"), src, dst))
+                let dst = c
+                    .get("dstBuffer")
+                    .or(c.get("dstImage"))
+                    .or(c.get("image"))
+                    .unwrap_or("");
+                Some(format!(
+                    "{}\t{} -> {}",
+                    c.name.trim_start_matches("vkCmd"),
+                    src,
+                    dst
+                ))
             }
-            "vkCmdWriteBufferMarkerAMD" => Some(format!("marker\t{}", c.get("marker").unwrap_or("?"))),
-            "vkQueueSubmit" | "vkQueueSubmit2" | "vkQueueBindSparse" => Some(format!("{}\t", c.name)),
+            "vkCmdWriteBufferMarkerAMD" => {
+                Some(format!("marker\t{}", c.get("marker").unwrap_or("?")))
+            }
+            "vkQueueSubmit" | "vkQueueSubmit2" | "vkQueueBindSparse" => {
+                Some(format!("{}\t", c.name))
+            }
             "vkBeginCommandBuffer" => Some("begin\t".to_string()),
             _ => None,
         };
         if let Some(l) = line {
             let pipe = if l.starts_with("dispatch") || l.starts_with("Draw") {
-                bound.get(&cb).map(|p| format!("{p}\t{}", pipe_name(p))).unwrap_or_else(|| "?\t?".to_string())
+                bound
+                    .get(&cb)
+                    .map(|p| format!("{p}\t{}", pipe_name(p)))
+                    .unwrap_or_else(|| "?\t?".to_string())
             } else {
                 "\t".to_string()
             };

@@ -3,12 +3,11 @@
 // descriptor arrays, sampled, fetched and written by format.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::model::{Frame, WriteKind};
 
@@ -73,29 +72,64 @@ impl Store {
             for &(a, id) in &windows {
                 let b = &frame.buffers[&id];
                 let resident = b.pages.iter().filter(|p| p.is_some()).count() as u64 * b.page_size;
-                println!("window {a:#x}: {} MiB, {} MiB resident", b.size >> 20, resident >> 20);
+                println!(
+                    "window {a:#x}: {} MiB, {} MiB resident",
+                    b.size >> 20,
+                    resident >> 20
+                );
             }
-            let mems: BTreeSet<u64> = windows.iter().flat_map(|w| frame.buffers[&w.1].pages.iter().flatten().map(|p| p.0)).collect();
-            let sizes: Vec<u64> = mems.iter().map(|m| frame.memories.get(m).map(|x| x.size).unwrap_or(0)).collect();
-            println!("{} memories behind the windows, {} MiB, largest {} MiB, {} with snapshots",
-                mems.len(), sizes.iter().sum::<u64>() >> 20, sizes.iter().max().unwrap_or(&0) >> 20,
-                mems.iter().filter(|m| frame.memories.get(m).is_some_and(|x| x.snapshot.is_some())).count());
+            let mems: BTreeSet<u64> = windows
+                .iter()
+                .flat_map(|w| frame.buffers[&w.1].pages.iter().flatten().map(|p| p.0))
+                .collect();
+            let sizes: Vec<u64> = mems
+                .iter()
+                .map(|m| frame.memories.get(m).map(|x| x.size).unwrap_or(0))
+                .collect();
+            println!(
+                "{} memories behind the windows, {} MiB, largest {} MiB, {} with snapshots",
+                mems.len(),
+                sizes.iter().sum::<u64>() >> 20,
+                sizes.iter().max().unwrap_or(&0) >> 20,
+                mems.iter()
+                    .filter(|m| frame.memories.get(m).is_some_and(|x| x.snapshot.is_some()))
+                    .count()
+            );
         }
         let mut mem_writes: HashMap<u64, Vec<(u64, u64, u64, MemData)>> = HashMap::new();
         for w in &frame.writes {
             let mut pieces: Vec<(u64, u64, u64, MemData)> = Vec::new(); // (memory, offset, len, data)
             match &w.kind {
-                WriteKind::Memory { memory, offset, data, len } => {
-                    pieces.push((*memory, *offset, *len, MemData::Buffer(*data, 0)))
-                }
-                WriteKind::Update { buffer, offset, data, len } => {
+                WriteKind::Memory {
+                    memory,
+                    offset,
+                    data,
+                    len,
+                } => pieces.push((*memory, *offset, *len, MemData::Buffer(*data, 0))),
+                WriteKind::Update {
+                    buffer,
+                    offset,
+                    data,
+                    len,
+                } => {
                     for (m, mo, l, o) in buffer_pieces(frame, *buffer, *offset, *len) {
                         pieces.push((m, mo, l, MemData::Buffer(*data, o)));
                     }
                 }
-                WriteKind::Fill { buffer, offset, size, value } => {
-                    let Some(b) = frame.buffers.get(buffer) else { continue };
-                    let size = if *size == u64::MAX { b.size.saturating_sub(*offset) } else { *size };
+                WriteKind::Fill {
+                    buffer,
+                    offset,
+                    size,
+                    value,
+                } => {
+                    let Some(b) = frame.buffers.get(buffer) else {
+                        continue;
+                    };
+                    let size = if *size == u64::MAX {
+                        b.size.saturating_sub(*offset)
+                    } else {
+                        *size
+                    };
                     for (m, mo, l, _) in buffer_pieces(frame, *buffer, *offset, size) {
                         pieces.push((m, mo, l, MemData::Fill(*value)));
                     }
@@ -119,14 +153,18 @@ impl Store {
             frame,
             bufdir,
             time: Time(AtomicU64::new(0)),
-            pages: (0..PAGE_SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            pages: (0..PAGE_SHARDS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
             mem_writes,
             windows,
             bound: Mutex::new(Vec::new()),
             missing: Mutex::new(BTreeSet::new()),
             unmapped: Mutex::new(BTreeMap::new()),
             live: std::sync::RwLock::new(None),
-            live_pages: (0..PAGE_SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            live_pages: (0..PAGE_SHARDS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
         }
     }
 
@@ -139,9 +177,18 @@ impl Store {
             return;
         }
         let dir = self.bufdir.to_string_lossy();
-        let Some(zip) = dir.strip_suffix(".buffers") else { return };
+        let Some(zip) = dir.strip_suffix(".buffers") else {
+            return;
+        };
         let _ = fs::create_dir_all(&self.bufdir);
-        let _ = std::process::Command::new("unzip").arg("-qq").arg("-o").arg(zip).arg(&name).arg("-d").arg(&self.bufdir).status();
+        let _ = std::process::Command::new("unzip")
+            .arg("-qq")
+            .arg("-o")
+            .arg(zip)
+            .arg(&name)
+            .arg("-d")
+            .arg(&self.bufdir)
+            .status();
     }
 
     /// an export buffer as a stream: the extracted file, else straight out of the ZIP (nothing written to disk)
@@ -211,7 +258,9 @@ impl Store {
 
     /// whether `mem` has writes in [from, to)
     pub fn has_writes(&self, mem: u64, from: u64, to: u64) -> bool {
-        self.mem_writes.get(&mem).is_some_and(|l| l.iter().any(|w| w.0 >= from && w.0 < to))
+        self.mem_writes
+            .get(&mem)
+            .is_some_and(|l| l.iter().any(|w| w.0 >= from && w.0 < to))
     }
 
     /// the writes to `mem` made in [from, to) onto its bytes
@@ -226,7 +275,11 @@ impl Store {
             if let Some((m, mo)) = b.bind {
                 return Some((m, mo + off));
             }
-            let (m, mo) = b.pages.get((off / b.page_size) as usize).copied().flatten()?;
+            let (m, mo) = b
+                .pages
+                .get((off / b.page_size) as usize)
+                .copied()
+                .flatten()?;
             Some((m, mo + off % b.page_size))
         };
         let k = self.windows.partition_point(|&(a, _)| a <= addr);
@@ -236,7 +289,13 @@ impl Store {
                 return at(id, addr - a);
             }
         }
-        let hit = self.bound.lock().unwrap().iter().find(|&&(base, _, _, size)| addr >= base && addr - base < size).copied();
+        let hit = self
+            .bound
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|&&(base, _, _, size)| addr >= base && addr - base < size)
+            .copied();
         hit.and_then(|(base, buffer, offset, _)| at(buffer, offset + addr - base))
     }
 
@@ -246,11 +305,16 @@ impl Store {
 
     fn page(&self, mem: u64, page: u64) -> Arc<(Vec<u8>, u64)> {
         if let Some(live) = self.live.read().unwrap().as_ref() {
-            let shard = &self.live_pages[((mem.wrapping_mul(31) ^ page) % PAGE_SHARDS as u64) as usize];
+            let shard =
+                &self.live_pages[((mem.wrapping_mul(31) ^ page) % PAGE_SHARDS as u64) as usize];
             if let Some(p) = shard.lock().unwrap().get(&(mem, page)) {
                 return p.clone();
             }
-            let p = Arc::new((live.page(mem, page).unwrap_or_else(|| vec![0; PAGE as usize]), 0));
+            let p = Arc::new((
+                live.page(mem, page)
+                    .unwrap_or_else(|| vec![0; PAGE as usize]),
+                0,
+            ));
             shard.lock().unwrap().insert((mem, page), p.clone());
             return p;
         }
@@ -269,7 +333,8 @@ impl Store {
                 let mut bytes = vec![0u8; PAGE as usize];
                 if let Some(Some((index, size))) = self.frame.memories.get(&mem).map(|m| m.snapshot)
                     && page * PAGE < size
-                    && let Some(b) = self.buffer_bytes(index, page * PAGE, PAGE.min(size - page * PAGE))
+                    && let Some(b) =
+                        self.buffer_bytes(index, page * PAGE, PAGE.min(size - page * PAGE))
                 {
                     bytes[..b.len()].copy_from_slice(&b);
                 }
@@ -284,7 +349,9 @@ impl Store {
 
     // the writes to `mem` made in [from, to) onto `buf`, which holds the memory's bytes from `lo`
     fn apply(&self, mem: u64, lo: u64, buf: &mut [u8], from: u64, to: u64, depth: u32) {
-        let Some(list) = self.mem_writes.get(&mem) else { return };
+        let Some(list) = self.mem_writes.get(&mem) else {
+            return;
+        };
         let hi = lo + buf.len() as u64;
         for (at, off, len, data) in list {
             if *at < from || *at >= to {
@@ -342,7 +409,11 @@ impl Store {
         let (mem, moff) = if let Some((m, mo)) = b.bind {
             (m, mo + offset)
         } else {
-            let (m, mo) = b.pages.get((offset / b.page_size) as usize).copied().flatten()?;
+            let (m, mo) = b
+                .pages
+                .get((offset / b.page_size) as usize)
+                .copied()
+                .flatten()?;
             (m, mo + offset % b.page_size)
         };
         let p = self.page(mem, moff / PAGE);
@@ -358,12 +429,23 @@ impl Store {
             if addr - a < self.frame.buffers[&id].size {
                 let w = self.buffer_word(id, addr - a);
                 if w.is_none() {
-                    *self.unmapped.lock().unwrap().entry(addr >> 16 << 16).or_default() += 1;
+                    *self
+                        .unmapped
+                        .lock()
+                        .unwrap()
+                        .entry(addr >> 16 << 16)
+                        .or_default() += 1;
                 }
                 return w;
             }
         }
-        let hit = self.bound.lock().unwrap().iter().find(|&&(base, _, _, size)| addr >= base && addr - base < size).copied();
+        let hit = self
+            .bound
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|&&(base, _, _, size)| addr >= base && addr - base < size)
+            .copied();
         hit.and_then(|(base, buffer, offset, _)| self.buffer_word(buffer, offset + addr - base))
     }
 
@@ -394,7 +476,12 @@ impl Store {
         if words.iter().all(|w| w.is_none()) {
             return None;
         }
-        Some(words.iter().flat_map(|w| w.unwrap_or(0).to_le_bytes()).collect())
+        Some(
+            words
+                .iter()
+                .flat_map(|w| w.unwrap_or(0).to_le_bytes())
+                .collect(),
+        )
     }
 
     // the GPU address of console VA 0
@@ -404,13 +491,17 @@ impl Store {
 
     // indirect dispatch arguments
     pub fn dwords(&self, buffer: u64, offset: u64, n: usize) -> Vec<u32> {
-        (0..n).map(|k| self.buffer_word(buffer, offset + 4 * k as u64).unwrap_or(0)).collect()
+        (0..n)
+            .map(|k| self.buffer_word(buffer, offset + 4 * k as u64).unwrap_or(0))
+            .collect()
     }
 }
 
 // a buffer range as (memory, memory offset, length, offset into the range) pieces
 fn buffer_pieces(frame: &Frame, buffer: u64, offset: u64, len: u64) -> Vec<(u64, u64, u64, u64)> {
-    let Some(b) = frame.buffers.get(&buffer) else { return Vec::new() };
+    let Some(b) = frame.buffers.get(&buffer) else {
+        return Vec::new();
+    };
     if let Some((m, mo)) = b.bind {
         return vec![(m, mo + offset, len, 0)];
     }

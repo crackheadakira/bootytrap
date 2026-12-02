@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::xml::{chunks, Chunk};
+use crate::xml::{Chunk, chunks};
 
 #[derive(Clone, Debug, Default)]
 pub struct Image {
@@ -37,8 +37,8 @@ pub struct Sampler {
 #[derive(Clone, Debug, Default)]
 pub struct Buffer {
     pub size: u64,
-    pub address: Option<u64>,          // the opaque capture address the buffer was created at
-    pub bind: Option<(u64, u64)>,      // (memory, offset) of an ordinary buffer
+    pub address: Option<u64>, // the opaque capture address the buffer was created at
+    pub bind: Option<(u64, u64)>, // (memory, offset) of an ordinary buffer
     pub pages: Vec<Option<(u64, u64)>>, // a sparse buffer's pages: (memory, offset)
     pub page_size: u64,
 }
@@ -59,13 +59,32 @@ pub struct Slot {
 #[derive(Clone, Debug)]
 pub enum WriteKind {
     // CPU writes to mapped memory: data in a buffer of the export
-    Memory { memory: u64, offset: u64, data: u64, len: u64 },
+    Memory {
+        memory: u64,
+        offset: u64,
+        data: u64,
+        len: u64,
+    },
     // vkCmdUpdateBuffer
-    Update { buffer: u64, offset: u64, data: u64, len: u64 },
+    Update {
+        buffer: u64,
+        offset: u64,
+        data: u64,
+        len: u64,
+    },
     // vkCmdFillBuffer
-    Fill { buffer: u64, offset: u64, size: u64, value: u32 },
+    Fill {
+        buffer: u64,
+        offset: u64,
+        size: u64,
+        value: u32,
+    },
     // vkCmdCopyBuffer: (src offset, dst offset, size)
-    Copy { src: u64, dst: u64, regions: Vec<(u64, u64, u64)> },
+    Copy {
+        src: u64,
+        dst: u64,
+        regions: Vec<(u64, u64, u64)>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -122,7 +141,7 @@ pub struct Frame {
     pub sets: HashMap<u64, Vec<Slot>>,
     pub pipelines: HashMap<u64, u64>, // compute pipeline -> shader module
     pub pipeline_wave: HashMap<u64, u32>, // compute pipeline -> required subgroup size
-    pub module_wave: HashMap<u64, u32>,   // shader module -> required subgroup size of the stage it was created with
+    pub module_wave: HashMap<u64, u32>, // shader module -> required subgroup size of the stage it was created with
     pub module_code: HashMap<u64, u64>, // shader module -> buffer index of its SPIR-V
     pub writes: Vec<Write>,
     pub dispatches: Vec<Dispatch>,
@@ -206,7 +225,11 @@ impl Frame {
                 }
                 "vkCreateBuffer" => {
                     let id = n(&c, "Buffer");
-                    let address = c.all("opaqueCaptureAddress").next().and_then(|v| v.parse().ok()).filter(|&a: &u64| a != 0);
+                    let address = c
+                        .all("opaqueCaptureAddress")
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&a: &u64| a != 0);
                     let b = f.buffers.entry(id).or_default();
                     b.size = n(&c, "CreateInfo/size");
                     b.address = address;
@@ -216,7 +239,8 @@ impl Frame {
                     b.bind = Some((n(&c, "memory"), n(&c, "memoryOffset")));
                 }
                 "vkAllocateMemory" => {
-                    f.memories.entry(n(&c, "Memory")).or_default().size = n(&c, "AllocateInfo/allocationSize");
+                    f.memories.entry(n(&c, "Memory")).or_default().size =
+                        n(&c, "AllocateInfo/allocationSize");
                 }
                 "vkCreateDescriptorSetLayout" => {
                     let bindings = each(&c, "pBindings/struct/binding");
@@ -230,7 +254,11 @@ impl Frame {
                     f.set_layouts.insert(n(&c, "SetLayout"), layout);
                 }
                 "vkAllocateDescriptorSets" => {
-                    let layout = c.all("pSetLayouts/ResourceId").next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let layout = c
+                        .all("pSetLayouts/ResourceId")
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
                     f.set_layout.insert(n(&c, "DescriptorSet"), layout);
                 }
                 "vkCreateGraphicsPipelines" => {
@@ -248,7 +276,14 @@ impl Frame {
                     }
                     let stages = each(&c, "pStages/struct/stage");
                     let modules = each(&c, "pStages/struct/module");
-                    f.gfx_stages.insert(p, stages.iter().zip(modules.iter()).map(|(&s, &m)| (s as u32, m)).collect());
+                    f.gfx_stages.insert(
+                        p,
+                        stages
+                            .iter()
+                            .zip(modules.iter())
+                            .map(|(&s, &m)| (s as u32, m))
+                            .collect(),
+                    );
                     let libs = each(&c, "pLibraries/ResourceId");
                     if !libs.is_empty() {
                         f.gfx_libs.insert(p, libs);
@@ -258,19 +293,28 @@ impl Frame {
                     }
                 }
                 "vkCreateComputePipelines" => {
-                    f.pipelines.insert(n(&c, "Pipeline"), n(&c, "CreateInfo/stage/module"));
-                    if let Some(w) = c.all("requiredSubgroupSize").next().and_then(|v| v.parse().ok()) {
+                    f.pipelines
+                        .insert(n(&c, "Pipeline"), n(&c, "CreateInfo/stage/module"));
+                    if let Some(w) = c
+                        .all("requiredSubgroupSize")
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                    {
                         f.pipeline_wave.insert(n(&c, "Pipeline"), w);
                         f.module_wave.insert(n(&c, "CreateInfo/stage/module"), w);
                     }
                 }
                 "vkCreateShaderModule" => {
-                    f.module_code.insert(n(&c, "ShaderModule"), n(&c, "CreateInfo/pCode"));
+                    f.module_code
+                        .insert(n(&c, "ShaderModule"), n(&c, "CreateInfo/pCode"));
                 }
                 "Internal::Initial Contents" => {
                     let id = n(&c, "id");
                     let ty = n(&c, "type");
-                    let snap = c.get("Contents").and_then(|b| b.parse().ok()).map(|b| (b, n(&c, "ContentsSize")));
+                    let snap = c
+                        .get("Contents")
+                        .and_then(|b| b.parse().ok())
+                        .map(|b| (b, n(&c, "ContentsSize")));
                     match ty {
                         5 => f.memories.entry(id).or_default().snapshot = snap,
                         8 => {
@@ -281,7 +325,8 @@ impl Frame {
                         6 => {
                             // a sparse buffer's page table
                             let b = f.buffers.entry(id).or_default();
-                            b.page_size = n(&c, "sparseTables/struct/table/m_PageByteSize").max(65536);
+                            b.page_size =
+                                n(&c, "sparseTables/struct/table/m_PageByteSize").max(65536);
                             let mut pages = Vec::new();
                             let mut mem = 0u64;
                             let mut single: Option<(u64, u64)> = None;
@@ -293,9 +338,13 @@ impl Frame {
                                     if mem != 0 {
                                         single = Some((mem, v));
                                     }
-                                } else if p.ends_with("pages/struct/memory") || p.ends_with("pages/Page/memory") {
+                                } else if p.ends_with("pages/struct/memory")
+                                    || p.ends_with("pages/Page/memory")
+                                {
                                     mem = v;
-                                } else if p.ends_with("pages/struct/offset") || p.ends_with("pages/Page/offset") {
+                                } else if p.ends_with("pages/struct/offset")
+                                    || p.ends_with("pages/Page/offset")
+                                {
                                     pages.push(if mem != 0 { Some((mem, v)) } else { None });
                                 }
                             }
@@ -303,7 +352,8 @@ impl Frame {
                                 && let Some((m, o)) = single
                             {
                                 let count = b.size.div_ceil(b.page_size);
-                                pages = (0..count).map(|k| Some((m, o + k * b.page_size))).collect();
+                                pages =
+                                    (0..count).map(|k| Some((m, o + k * b.page_size))).collect();
                             }
                             b.pages = pages;
                         }
@@ -367,7 +417,11 @@ impl Frame {
                         kind: WriteKind::Copy {
                             src: n(&c, "srcBuffer"),
                             dst: n(&c, "destBuffer"),
-                            regions: s.iter().zip(d.iter().zip(z.iter())).map(|(&a, (&b, &k))| (a, b, k)).collect(),
+                            regions: s
+                                .iter()
+                                .zip(d.iter().zip(z.iter()))
+                                .map(|(&a, (&b, &k))| (a, b, k))
+                                .collect(),
                         },
                     })
                 }
@@ -400,10 +454,18 @@ impl Frame {
                     targets.insert(cb, (views, depth, area));
                 }
                 "vkCmdSetViewport" => {
-                    let fl = |k: &str| c.all(k).next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+                    let fl = |k: &str| {
+                        c.all(k)
+                            .next()
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(0.0)
+                    };
                     viewport.insert(cb, [fl("/x"), fl("/y"), fl("/width"), fl("/height")]);
                 }
-                "vkCmdDraw" | "vkCmdDrawIndirect" | "vkCmdDrawMeshTasksEXT" | "vkCmdDrawMeshTasksIndirectEXT" => {
+                "vkCmdDraw"
+                | "vkCmdDrawIndirect"
+                | "vkCmdDrawMeshTasksEXT"
+                | "vkCmdDrawMeshTasksIndirectEXT" => {
                     let (views, depth, area) = targets.get(&cb).cloned().unwrap_or_default();
                     let mesh = match c.name.as_str() {
                         "vkCmdDrawMeshTasksEXT" => Some(MeshTasks::Groups([
@@ -429,33 +491,59 @@ impl Frame {
                         first_vertex: n(&c, "firstVertex") as u32,
                         first_instance: n(&c, "firstInstance") as u32,
                         indirect: (c.name == "vkCmdDrawIndirect").then(|| {
-                            (n(&c, "buffer"), n(&c, "offset"), n(&c, "count") as u32, n(&c, "stride") as u32)
+                            (
+                                n(&c, "buffer"),
+                                n(&c, "offset"),
+                                n(&c, "count") as u32,
+                                n(&c, "stride") as u32,
+                            )
                         }),
                         color_views: views,
                         depth_view: depth,
-                        viewport: viewport.get(&cb).copied().unwrap_or([0.0, 0.0, area[2] as f32, area[3] as f32]),
+                        viewport: viewport.get(&cb).copied().unwrap_or([
+                            0.0,
+                            0.0,
+                            area[2] as f32,
+                            area[3] as f32,
+                        ]),
                         area,
                         mesh,
                     });
-                    draw_push.insert(c.index, push.get(&cb).cloned().unwrap_or_default().into_iter().map(|(s, b)| (s as u32, b)).collect());
+                    draw_push.insert(
+                        c.index,
+                        push.get(&cb)
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(s, b)| (s as u32, b))
+                            .collect(),
+                    );
                 }
                 "vkCmdBindDescriptorSets" => {
+                    let first = n(&c, "firstSet") as usize;
+                    let s = if n(&c, "pipelineBindPoint") == 1 {
+                        sets.entry(cb).or_default()
+                    } else {
+                        gsets.entry(cb).or_default()
+                    };
+                    for (k, id) in each(&c, "pDescriptorSets/ResourceId")
+                        .into_iter()
+                        .enumerate()
                     {
-                        let first = n(&c, "firstSet") as usize;
-                        let s = if n(&c, "pipelineBindPoint") == 1 { sets.entry(cb).or_default() } else { gsets.entry(cb).or_default() };
-                        for (k, id) in each(&c, "pDescriptorSets/ResourceId").into_iter().enumerate() {
-                            if s.len() <= first + k {
-                                s.resize(first + k + 1, 0);
-                            }
-                            s[first + k] = id;
+                        if s.len() <= first + k {
+                            s.resize(first + k + 1, 0);
                         }
+                        s[first + k] = id;
                     }
                 }
                 "vkCmdPushConstants" => {
-                    push.entry(cb).or_default().push((n(&c, "start"), n(&c, "values")));
+                    push.entry(cb)
+                        .or_default()
+                        .push((n(&c, "start"), n(&c, "values")));
                 }
                 "vkCmdDispatch" | "vkCmdDispatchIndirect" => {
-                    let indirect = (c.name == "vkCmdDispatchIndirect").then(|| (n(&c, "buffer"), n(&c, "offset")));
+                    let indirect = (c.name == "vkCmdDispatchIndirect")
+                        .then(|| (n(&c, "buffer"), n(&c, "offset")));
                     f.dispatches.push(Dispatch {
                         at: c.index,
                         pipeline: pipeline.get(&cb).copied().unwrap_or(0),
@@ -464,7 +552,15 @@ impl Frame {
                         groups: [n(&c, "x") as u32, n(&c, "y") as u32, n(&c, "z") as u32],
                         indirect,
                     });
-                    push_bytes.insert(c.index, push.get(&cb).cloned().unwrap_or_default().into_iter().map(|(s, b)| (s as u32, b)).collect());
+                    push_bytes.insert(
+                        c.index,
+                        push.get(&cb)
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(s, b)| (s as u32, b))
+                            .collect(),
+                    );
                 }
                 _ => {}
             }
@@ -512,7 +608,13 @@ impl Frame {
     }
 
     pub fn gfx_blend_on(&self, p: u64) -> bool {
-        self.gfx_blend.contains_key(&p) || self.gfx_libs.get(&p).into_iter().flatten().any(|l| self.gfx_blend_on(*l))
+        self.gfx_blend.contains_key(&p)
+            || self
+                .gfx_libs
+                .get(&p)
+                .into_iter()
+                .flatten()
+                .any(|l| self.gfx_blend_on(*l))
     }
 
     // descriptor slot of (set, binding, element)

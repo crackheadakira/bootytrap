@@ -37,9 +37,19 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("events") => events::main(&args[1..]),
         Some("replay") if args.len() >= 4 => {
-            let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+            let opt = |name: &str| {
+                args.iter()
+                    .position(|a| a == name)
+                    .and_then(|i| args.get(i + 1))
+                    .cloned()
+            };
             let list = |s: Option<String>| -> Vec<u64> {
-                s.map(|v| v.split(',').filter_map(|x| x.trim_start_matches('%').parse().ok()).collect()).unwrap_or_default()
+                s.map(|v| {
+                    v.split(',')
+                        .filter_map(|x| x.trim_start_matches('%').parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
             };
             let groups = opt("--groups").and_then(|g| {
                 let (a, b) = g.split_once('-').unwrap_or((&g, &g));
@@ -50,7 +60,9 @@ fn main() {
                 groups,
                 wave: opt("--wave").and_then(|v| v.parse().ok()).unwrap_or(64),
                 trace: list(opt("--trace")).into_iter().map(|x| x as u32).collect(),
-                max_steps: opt("--max-steps").and_then(|v| v.parse().ok()).unwrap_or(50_000_000),
+                max_steps: opt("--max-steps")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(50_000_000),
                 load: opt("--load").map(PathBuf::from),
                 save: opt("--save").map(PathBuf::from),
                 gpu: args.iter().any(|a| a == "--gpu" || a == "--gpu-carry"),
@@ -75,7 +87,12 @@ fn main() {
         Some("peek") if args.len() >= 5 => {
             let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0);
             let n = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(16);
-            if let Err(e) = peek::peek(PathBuf::from(&args[2]), args[3].parse().unwrap_or(0), hex(&args[4]), n) {
+            if let Err(e) = peek::peek(
+                PathBuf::from(&args[2]),
+                args[3].parse().unwrap_or(0),
+                hex(&args[4]),
+                n,
+            ) {
                 eprintln!("rdc_frame peek: {e}");
                 std::process::exit(1);
             }
@@ -88,25 +105,81 @@ fn main() {
         }
         Some("image") if args.len() >= 6 => {
             let fmt = args.get(6).and_then(|v| v.parse().ok());
-            if let Err(e) = peek::image(PathBuf::from(&args[2]), args[3].parse().unwrap_or(0), args[4].parse().unwrap_or(0), &args[5], fmt) {
+            if let Err(e) = peek::image(
+                PathBuf::from(&args[2]),
+                args[3].parse().unwrap_or(0),
+                args[4].parse().unwrap_or(0),
+                &args[5],
+                fmt,
+            ) {
                 eprintln!("rdc_frame image: {e}");
                 std::process::exit(1);
             }
         }
+        Some("slots") if args.len() >= 5 => {
+            let image = args.get(5).and_then(|v| v.parse().ok());
+            if let Err(e) = peek::slots(
+                PathBuf::from(&args[2]),
+                args[3].parse().unwrap_or(0),
+                args[4].parse().unwrap_or(0),
+                image,
+            ) {
+                eprintln!("rdc_frame slots: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("indirect") if args.len() >= 5 => {
+            if let Err(e) = peek::indirect(
+                PathBuf::from(&args[2]),
+                args[3].parse().unwrap_or(0),
+                args[4].parse().unwrap_or(u64::MAX),
+            ) {
+                eprintln!("rdc_frame indirect: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("view") if args.len() >= 4 => {
+            if let Err(e) = peek::view(PathBuf::from(&args[2]), args[3].parse().unwrap_or(0)) {
+                eprintln!("rdc_frame view: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("modules") if args.len() >= 3 => {
+            if let Err(e) = peek::modules(PathBuf::from(&args[2]), args.get(3).map(PathBuf::from)) {
+                eprintln!("rdc_frame modules: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("writers") if args.len() >= 4 => {
+            if let Err(e) = peek::writers(PathBuf::from(&args[2]), args[3].parse().unwrap_or(0)) {
+                eprintln!("rdc_frame writers: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("images") if args.len() >= 3 => {
-            let _ = peek::list_images(PathBuf::from(&args[2]), args.get(3).and_then(|v| v.parse().ok()).unwrap_or(1600));
+            let _ = peek::list_images(
+                PathBuf::from(&args[2]),
+                args.get(3).and_then(|v| v.parse().ok()).unwrap_or(1600),
+            );
         }
         Some("dump") if args.len() >= 5 => {
             let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0);
             let n = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(64);
-            if let Err(e) = peek::dump(PathBuf::from(&args[2]), args[3].parse().unwrap_or(0), hex(&args[4]), n) {
+            if let Err(e) = peek::dump(
+                PathBuf::from(&args[2]),
+                args[3].parse().unwrap_or(0),
+                hex(&args[4]),
+                n,
+            ) {
                 eprintln!("rdc_frame dump: {e}");
                 std::process::exit(1);
             }
         }
         _ => {
             eprintln!("usage: rdc_frame events <capture.zip.xml> <shaders dir> <out.tsv>");
-            eprintln!("       rdc_frame replay <capture.zip.xml> <chunk>[,<chunk>...] [--groups A-B] [--wave 32|64] [--trace ID,ID]");
+            eprintln!(
+                "       rdc_frame replay <capture.zip.xml> <chunk>[,<chunk>...] [--groups A-B] [--wave 32|64] [--trace ID,ID]"
+            );
             std::process::exit(2);
         }
     }
