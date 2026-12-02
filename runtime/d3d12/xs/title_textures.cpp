@@ -2,6 +2,7 @@
 #include "d3d12/xs/proxy.h"
 #include "memory/readable.h"
 #include "memory/pool_roles.h"
+#include "memory/pool_writes.h"
 #include "diag/copy_ledger.h"
 #include "core/code_hooks.h"
 #include <cstring>
@@ -80,9 +81,11 @@ public:
         index_pages(it);
         sort_in(it);
         max_size_ = std::max(max_size_, t.size);
+        if (!t.in_place) bootytrap::pool_writes::texture_range(t.va, t.size, true);
     }
 
     void erase(iterator it) {
+        if (!it->in_place) bootytrap::pool_writes::texture_range(it->va, it->size, false);
         unindex(by_va_, it->va, it);
         unindex(by_resource_, it->resource, it);
         unindex_pages(it);

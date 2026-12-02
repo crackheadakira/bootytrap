@@ -1737,8 +1737,30 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count, const
 // whether graphics memory has to come from an arena the D3D12 layer can see (#313).
 LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_type, DWORD protect) {
     const CommitStateChange commit_state_change;
+    const DWORD console_type = allocation_type, console_protect = protect;
+    {  // DEBUG: each combination of the console bits the title asks for, once (first 32)
+        static std::mutex mutex;
+        static std::set<std::pair<DWORD, DWORD>> seen;
+        std::lock_guard lock(mutex);
+        if (seen.size() < 32 && seen.insert({console_type, console_protect}).second)
+            BT_INFO("xmem", "VirtualAlloc from the title: type 0x%lx protect 0x%lx, %zu KiB, from %s\n", console_type,
+                    console_protect, size >> 10,
+                    rt::shims::module_offset(reinterpret_cast<std::uint64_t>(_ReturnAddress())).c_str());
+    }
     allocation_type &= ~kConsoleAllocationTags;
     protect = host_protection(protect);
+    // BOOTYTRAP_VIRTUALALLOC_SLABS: memory the title marks for the GPU (MEM_GRAPHICS, or a PAGE_GRAPHICS_*
+    // protection) in a slab, as XMemVirtualAlloc's: the window binds it, no copies (sp517: 1 MiB allocations at
+    // 0x100000000.. copied ~95 MB/s). MEM_GRAPHICS alone is memory the CPU writes for the GPU: GTT
+    static const bool graphics_slabs = bootytrap::sw::get(bootytrap::sw::VIRTUALALLOC_SLABS);
+    if (graphics_slabs && slabs_on() && !address &&
+        (allocation_type & (MEM_RESERVE | MEM_COMMIT)) == (MEM_RESERVE | MEM_COMMIT) &&
+        !(allocation_type & (kXmemLargePages | kXmem4MbPages)) &&
+        ((console_type & 0x10000000) || (console_protect & kGraphicsProtectionMask))) {
+        DWORD gpu = console_protect;
+        if (!(gpu & kGraphicsProtectionMask)) gpu |= 0x2000 | 0x20000;  // PAGE_GRAPHICS_READWRITE | COHERENT
+        if (void* p = physical::slab_virtual_alloc(size, allocation_type, gpu)) return p;
+    }
     if (allocation_type & (kXmemLargePages | kXmem4MbPages)) {
         return console_virtual_alloc(address, size, allocation_type, protect, false, rt::memory::Owner::title_virtual,
                                      _ReturnAddress());
@@ -1976,6 +1998,85 @@ void pool_gpu_unmap(std::uint64_t dir_va) {
     if (!f || !f->gpu_maps) return;
     --f->gpu_maps;
     physical::pool_release(s, *f);
+}
+
+// A GPU-visible XMemVirtualAlloc run (slab_virtual_alloc) in VRAM that the CPU reads back (the layer's shadow of a
+// descriptor heap the title places there): its bytes copied once into a GTT run, the CPU alias and the window's
+// binds moved to it. Before the title uses the memory: a write between the copy and the alias would be lost
+// Physical slab pages aliased at [va, va + size), each at that address only: one GTT run takes their bytes, the CPU
+// alias and the window's binds move to it, the frames point at it. The old VRAM pages stay allocated, unused.
+bool move_slab_frames_to_gtt(physical::State& s, std::uint64_t va, std::uint64_t size) {
+    const uintptr_t first = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1);
+    const uintptr_t last = (uintptr_t(va + size) + physical::kPage - 1) & ~(uintptr_t(physical::kPage) - 1);
+    std::vector<physical::Frame*> frames;
+    for (uintptr_t at = first; at < last; at += physical::kPage) {
+        const auto v = s.views.find(at);
+        physical::Frame* f = v == s.views.end() ? nullptr : physical::frame(s, v->second);
+        if (!f || !f->slab || f->pool || f->mappings != 1) return false;
+        frames.push_back(f);
+    }
+    rt::xmem::SlabRun run;
+    if (frames.empty() || !g_slabs.allocate(rt::xmem::SlabPlacement::gtt, last - first, run)) return false;
+    auto* to = static_cast<std::uint8_t*>(physical::slab_view(s, run.memory));
+    if (!to) {
+        g_slabs.free(run);
+        return false;
+    }
+    const auto start = GetTickCount64();
+    std::memcpy(to + run.offset, reinterpret_cast<const void*>(first), last - first);
+    if (!g_slabs.map(run, reinterpret_cast<void*>(first))) {
+        g_slabs.free(run);
+        return false;
+    }
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        frames[i]->section = reinterpret_cast<HANDLE>(run.memory);
+        frames[i]->offset = run.offset + i * physical::kPage;
+        if (s.gpu_listening)
+            s.gpu_events.push_back({first + i * physical::kPage, frames[i]->section, frames[i]->offset, true});
+    }
+    BT_INFO("xmem", "title pages %p + %llu MiB moved to GTT (the CPU reads them back), %llu ms\n",
+            reinterpret_cast<void*>(first), (unsigned long long)((last - first) >> 20),
+            (unsigned long long)(GetTickCount64() - start));
+    return true;
+}
+
+bool move_slab_run_to_gtt(std::uint64_t va, std::uint64_t size) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    auto r = s.private_runs.upper_bound(uintptr_t(va));
+    if (r == s.private_runs.begin()) return move_slab_frames_to_gtt(s, va, size);
+    --r;
+    if (va < r->first || va + size > r->first + r->second.bytes) return move_slab_frames_to_gtt(s, va, size);
+    const uintptr_t base = r->first;
+    rt::xmem::SlabRun old = r->second;
+    if (va < base || va + size > base + old.bytes) return false;
+    rt::xmem::SlabRun run;
+    if (!g_slabs.allocate(rt::xmem::SlabPlacement::gtt, old.bytes, run)) return false;
+    auto* to = static_cast<std::uint8_t*>(physical::slab_view(s, run.memory));
+    if (!to) {
+        g_slabs.free(run);
+        return false;
+    }
+    const auto start = GetTickCount64();
+    std::memcpy(to + run.offset, reinterpret_cast<const void*>(base), old.bytes);
+    if (!g_slabs.map(run, reinterpret_cast<void*>(base))) {
+        g_slabs.free(run);
+        return false;
+    }
+    r->second = run;
+    if (s.gpu_listening)
+        for (std::uint64_t at = 0; at < run.bytes; at += physical::kPage)
+            s.gpu_events.push_back({base + at, reinterpret_cast<void*>(run.memory), run.offset + at, true});
+    g_slabs.free(old);
+    BT_INFO("xmem", "GPU memory %p + %llu MiB moved to GTT (the CPU reads it back), %llu ms\n",
+            reinterpret_cast<void*>(base), (unsigned long long)(old.bytes >> 20),
+            (unsigned long long)(GetTickCount64() - start));
+    return true;
+}
+
+void* gpu_coherent_alloc(std::size_t bytes) {
+    if (!slabs_on()) return nullptr;
+    return physical::slab_virtual_alloc(bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | 0x2000 | 0x20000);
 }
 
 void pool_backed_pages(std::uint64_t& vram, std::uint64_t& gtt) {

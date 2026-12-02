@@ -86,6 +86,8 @@ void check_table_extent(Probe* self, const Probe::Table& t, unsigned sgpr, std::
 void sync_root_view_now(Probe* self, const char* kind, std::uint64_t va, std::uint64_t cap) {
     static const bool clip = sw::get(sw::ROOT_VIEW_CLIP);
     if (!clip) {
+        d3d12::set_sync_reason(kind, bootytrap::gpu_markers::pipeline_name(
+                                         reinterpret_cast<std::uintptr_t>(self->pipeline)).substr(0, 120).c_str());
         d3d12::sync_title_mirror(va, cap);
         return;
     }
@@ -118,11 +120,22 @@ void sync_pending_views(Probe* self, Probe::Bound& bound, ID3D12RootSignature* r
     if (!bound.views_pending) return;
     static auto& synced = bootytrap::stats::named("root_views.synced");
     static auto& undeclared = bootytrap::stats::named("root_views.undeclared");
+    static auto& unread = bootytrap::stats::named("root_views.unread");
+    // The user SGPRs the bound pipeline reads: a root view in none of them is not read by this draw (sp517: views of
+    // stale root slots copied Wine's own memory at 0x10000-0x120000, ~175 MB/s)
+    const bool compute = &bound == &self->compute_bound;
+    std::uint32_t reads = ~0u;
+    if (self->pipeline && !d3d12::pipeline_user_sgprs_read(self->pipeline, reads)) reads = ~0u;
     for (std::uint64_t m = bound.views_pending; m; m &= m - 1) {
         const unsigned p = unsigned(std::countr_zero(m));
         if (!d3d12::root_view_parameter(root, p)) {
             undeclared.fetch_add(1, std::memory_order_relaxed);
             continue;  // stays pending: a later root signature may declare it
+        }
+        if (const std::uint32_t sgpr = d3d12::root_parameter_user_sgpr(root, p, compute);
+            sgpr < 31 && !(reads & (3u << sgpr))) {
+            unread.fetch_add(1, std::memory_order_relaxed);
+            continue;  // stays pending: a later pipeline may read it
         }
         bound.views_pending &= ~(std::uint64_t(1) << p);
         synced.fetch_add(1, std::memory_order_relaxed);
@@ -1152,6 +1165,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 48:
         for (UINT i = 0; a3 && i < UINT(a2); ++i) {
             const auto& v = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3)[i];
+            d3d12::set_sync_reason("vertex buffer");
             d3d12::sync_title_mirror(v.BufferLocation, v.SizeInBytes);
         }
         if (UINT(a1) == 0 && a2 && a3) self->vb0 = *reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(a3);

@@ -39,6 +39,9 @@ public:
                     std::lock_guard lock(g_placed_heaps_mutex);
                     g_placed_heaps.push_back({title, device.arena.mapped + arena_offset_, std::size_t(bytes),
                                               std::shared_ptr<std::uint8_t[]>(new std::uint8_t[std::size_t(bytes)]())});
+                    // The layer reads the heap back for its shadow (read_placed_title): in VRAM that ran at ~20 MB/s,
+                    // 13% of the submit thread (sp516)
+                    rt::d3d12_xs::title_slab_to_gtt(reinterpret_cast<std::uint64_t>(title), std::size_t(bytes));
                     const bool direct = place_direct(device, arena_offset_, title, std::size_t(bytes));
                     if (direct) {
                         g_placed_heaps.back().direct = true;

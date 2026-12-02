@@ -102,6 +102,13 @@ std::string root_signature_summary(ID3D12RootSignature* signature, bool compute)
     return out;
 }
 
+std::uint32_t root_parameter_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute) {
+    const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
+    if (!layout || parameter >= layout->parameters.size()) return ~0u;
+    const RootArgumentLayout::Parameter& p = layout->parameters[parameter];
+    return compute ? p.compute_offset : p.user_offset;
+}
+
 std::uint32_t root_table_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute) {
     const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
     if (!layout || parameter >= layout->parameters.size()) return ~0u;
@@ -113,12 +120,24 @@ std::uint32_t root_table_user_sgpr(ID3D12RootSignature* signature, unsigned para
 namespace vkd {
 std::mutex g_table_extents_mutex;
 std::unordered_map<std::uintptr_t, std::array<std::int32_t, 32>> g_table_extents;  // by pipeline id
+std::unordered_map<std::uintptr_t, std::uint32_t> g_sgprs_read;  // by pipeline id: what any stage reads
 }  // namespace vkd
 
 // What a pipeline's stages read of each user SGPR's table (ShaderEntry::table_bytes), merged: dynamic in any stage
 // is dynamic, else the furthest. Not recorded when a present stage has no library entry or its index predates the
 // field, so the console list keeps its fallback for that pipeline.
 void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::ShaderEntry*>& entries) {
+    {
+        std::uint32_t read = 0;
+        bool known = !entries.empty();
+        for (const bootytrap::ShaderEntry* e : entries) {
+            if (!e || !e->user_sgprs_read_known) known = false;
+            else read |= e->user_sgprs_read;
+        }
+        std::lock_guard lock(g_table_extents_mutex);
+        if (known) g_sgprs_read[id] = read;
+        else g_sgprs_read.erase(id);
+    }
     std::array<std::int32_t, 32> merged{};
     for (const bootytrap::ShaderEntry* e : entries) {
         if (!e || !e->table_extents_known) return;
@@ -172,7 +191,16 @@ bool pipeline_local_size(const void* pipeline, std::array<std::uint32_t, 3>& out
 void forget_table_extents(std::uintptr_t id) {
     std::lock_guard lock(g_table_extents_mutex);
     g_table_extents.erase(id);
+    g_sgprs_read.erase(id);
     g_local_sizes.erase(id);
+}
+
+bool pipeline_user_sgprs_read(const void* pipeline, std::uint32_t& mask) {
+    std::lock_guard lock(g_table_extents_mutex);
+    const auto it = g_sgprs_read.find(reinterpret_cast<std::uintptr_t>(pipeline));
+    if (it == g_sgprs_read.end()) return false;
+    mask = it->second;
+    return true;
 }
 
 bool pipeline_table_extents(const void* pipeline, std::array<std::int32_t, 32>& out) {

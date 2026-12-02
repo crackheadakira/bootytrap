@@ -330,7 +330,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         ImGui::Text("Time %d:%04.1f since launch   frame %llu", int(seconds / 60), seconds - 60.0 * int(seconds / 60),
                     static_cast<unsigned long long>(stats::present_x.count.load()));
     }
-    ImGui::Text("FPS %.1f   frame %.2f ms (min %.2f, max %.2f over %zu frames)", avg > 0 ? 1000.0f / avg : 0.0f,
+    ImGui::Text("FPS %d   frame %.2f ms (min %.2f, max %.2f over %zu frames)", avg > 0 ? int(1000.0f / avg) : 0,
                 frame_time, lo, hi, filled);
     char overlay_text[32];
     std::snprintf(overlay_text, sizeof(overlay_text), "%.2f ms", frame_time);

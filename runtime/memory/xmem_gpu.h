@@ -59,6 +59,8 @@ struct GpuPages {
     // `slab` when it is a pool page in a slab (BOOTYTRAP_POOL_SLABS), counted as mapped until pool_gpu_unmap
     bool (*pool_gpu_map)(std::uint64_t dir_va, void*& section, std::uint64_t& offset, bool& slab);
     void (*pool_gpu_unmap)(std::uint64_t dir_va);
+    // The VRAM slab run holding [va, va + size) moved to GTT: memory the CPU reads back (move_slab_run_to_gtt)
+    bool (*move_to_gtt)(std::uint64_t va, std::uint64_t size);
 };
 
 void take_gpu_events(std::vector<GpuPageEvent>& out);
@@ -72,6 +74,9 @@ void note_va_written(std::uint64_t va, std::size_t size);
 bool slab_backed(std::uint64_t va, std::uint64_t size);
 bool pool_gpu_map(std::uint64_t dir_va, void*& section, std::uint64_t& offset, bool& slab);
 void pool_gpu_unmap(std::uint64_t dir_va);
+bool move_slab_run_to_gtt(std::uint64_t va, std::uint64_t size);
+// Zeroed GPU-coherent memory in a GTT slab (null when slabs are off or full): the CPU writes it, the window binds it
+void* gpu_coherent_alloc(std::size_t bytes);
 // Pool pages with memory now (BOOTYTRAP_POOL_SLABS), in 64 KiB pages
 void pool_backed_pages(std::uint64_t& vram, std::uint64_t& gtt);
 

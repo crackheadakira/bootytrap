@@ -414,6 +414,9 @@ void note_referenced(std::uint64_t va, std::uint64_t size);
 // The same for a read with no known size, `cap` bytes from `va`: with BOOTYTRAP_ROOT_VIEW_CLIP only the title memory
 // there (cut at the end of its allocation, nothing outside it). `what` and `who` name it in the log of skips.
 void sync_title_capped(std::uint64_t va, std::uint64_t cap, const char* what, const char* who = "");
+// DEBUG: what the next title-memory syncs on this thread are for (a root view and its pipeline, a table buffer, a
+// vertex buffer), named in the "outside the slabs" warning
+void set_sync_reason(const char* what, const char* who = "");
 // DEBUG: logs how much of the window's bound title memory and of the mirrors submissions read (docs/sparse_gpu_va.md 6).
 void residency_report();
 // Binds `map` tiles of a sparse title texture (a reserved 2D resource of this layer) to its own device-local tiles and
@@ -485,6 +488,10 @@ std::string root_signature_summary(ID3D12RootSignature* signature, bool compute)
 // How far a pipeline's shaders read into the table each user SGPR points at, in bytes (-1: an offset known only at
 // run time, 0: none); false when not known (no library entries, or an index without table_extents).
 bool pipeline_table_extents(const void* pipeline, std::array<std::int32_t, 32>& out);
+// The user SGPRs any stage of the pipeline reads, a bit each; false when a stage's index entry does not say
+bool pipeline_user_sgprs_read(const void* pipeline, std::uint32_t& mask);
+// The first user SGPR root parameter `parameter` occupies, of any type; ~0u for none
+std::uint32_t root_parameter_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute);
 // A compute pipeline's thread-group size (the index's local_size), for console dispatches that count threads (list
 // slot 80 with USE_THREAD_DIMENSIONS); false when not known.
 void note_local_size(std::uintptr_t id, const std::array<std::uint32_t, 3>& size, bool thread_limit);

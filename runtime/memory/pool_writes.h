@@ -17,6 +17,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <memory>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -39,9 +40,14 @@ struct Page {
     DWORD old = 0;
 };
 
+// View pages a copied title texture reads (texture_range): only those need their CPU writes seen. A texture sampled in
+// place reads the page itself (sp518: guards and their re-protection ~16% of the submit thread)
+inline constexpr std::size_t kViewPages = std::size_t(1) << 19;  // 32 GiB of view
+
 struct Pool {
     SRWLOCK lock = SRWLOCK_INIT;
     const std::uint8_t* image = nullptr;
+    std::unique_ptr<std::atomic<std::uint16_t>[]> needed{new std::atomic<std::uint16_t>[kViewPages]()};
     std::unordered_map<std::uint32_t, Page> pages;  // by page index in the views
     std::vector<std::uint32_t> written;             // pages written since the last flush
     // How it went, for the log (every 30 s with BOOTYTRAP_REPORTS) and a failing system call's warning
@@ -181,7 +187,8 @@ inline void note(bool cpu_view, std::uintptr_t va, bool mapped) {
             page.guarded = false;
         }
     }
-    if (page.cpu && page.gpu) guard_locked(cpu, index, page);
+    if (page.cpu && page.gpu && index < kViewPages && p.needed[index].load(std::memory_order_relaxed))
+        guard_locked(cpu, index, page);
     else if (!page.cpu && !page.gpu) p.pages.erase(index);
 }
 
@@ -224,7 +231,29 @@ inline void flush() {
     const Locked lock(p);
     for (const std::uint32_t index : written) {
         const auto it = p.pages.find(index);
-        if (it != p.pages.end() && it->second.cpu && it->second.gpu) guard_locked(cpu, index, it->second);
+        if (it != p.pages.end() && it->second.cpu && it->second.gpu && index < kViewPages &&
+            p.needed[index].load(std::memory_order_relaxed))
+            guard_locked(cpu, index, it->second);
+    }
+}
+
+// A copied title texture over [gpu_va, gpu_va + bytes) in the GPU view starts (add) or stops reading its pages: a page
+// a first texture reads is guarded now if it is mapped in both views
+inline void texture_range(std::uint64_t gpu_va, std::uint64_t bytes, bool add) {
+    if (!on() || !bytes) return;
+    Pool& p = pool();
+    std::uintptr_t cpu = 0, gpu = 0, size = 0;
+    if (!views(p, cpu, gpu, size) || gpu_va < gpu || gpu_va >= gpu + size) return;
+    const std::uint64_t first = (gpu_va - gpu) / kPage, last = std::min<std::uint64_t>((gpu_va + bytes - 1 - gpu) / kPage, kViewPages - 1);
+    for (std::uint64_t i = first; i <= last; ++i) {
+        if (!add) {
+            if (p.needed[i].load(std::memory_order_relaxed)) p.needed[i].fetch_sub(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (p.needed[i].fetch_add(1, std::memory_order_relaxed) != 0) continue;
+        const Locked lock(p);
+        const auto it = p.pages.find(std::uint32_t(i));
+        if (it != p.pages.end() && it->second.cpu && it->second.gpu) guard_locked(cpu, std::uint32_t(i), it->second);
     }
 }
 
