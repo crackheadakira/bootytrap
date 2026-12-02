@@ -405,12 +405,15 @@ def radv_ps_index(bins):
 def radv_arch(device):
     """The LLVM target of a RADV device name ('... (RADV RAPHAEL_MENDOCINO)'), Unavailable when it is not GFX10."""
     m = re.search(r"\(RADV ([A-Z0-9_]+)\)", device or "")
-    if not m:
-        raise Unavailable(f"the pipeline came back as several binaries and the device ({device or '?'}) is not RADV")
-    if m.group(1) not in RADV_GFX10:
-        raise Unavailable(f"unsupported architecture: {m.group(1)} ({device}); on RADV this tool runs GFX10 "
+    # Wine's winevulkan reports the name without RADV's suffix: PS_ORACLE_RADV_CHIP names the chip (e.g. NAVI22)
+    chip = m.group(1) if m else os.environ.get("PS_ORACLE_RADV_CHIP")
+    if not chip:
+        raise Unavailable(f"the pipeline came back as several binaries and the device ({device or '?'}) is not RADV "
+                          "(under Wine, name the chip with PS_ORACLE_RADV_CHIP)")
+    if chip not in RADV_GFX10:
+        raise Unavailable(f"unsupported architecture: {chip} ({device}); on RADV this tool runs GFX10 "
                           "(RDNA1/RDNA2) pixel shaders only (GFX11+ interpolates with lds_param_load, not v_interp)")
-    return RADV_GFX10[m.group(1)]
+    return RADV_GFX10[chip]
 
 
 def patch_radv_ps(data, code, lines=()):
@@ -602,7 +605,7 @@ def harness(build):
 # (spi_shader_col_format) for it, as for a game pipeline with that render target.
 FORMATS = {
     "rgba32f": (109, 16, "float"), "rgba32u": (107, 16, "uint"), "rgba32i": (108, 16, "sint"),
-    "rg32f": (103, 8, "float"), "r32f": (100, 4, "float"), "r32u": (98, 4, "uint"),
+    "rg32f": (103, 8, "float"), "rg32u": (101, 8, "uint"), "r32f": (100, 4, "float"), "r32u": (98, 4, "uint"),
     "rgba16f": (97, 8, "float"), "rgba16unorm": (91, 8, "float"), "rgba16snorm": (92, 8, "float"),
     "rgba16u": (95, 8, "uint"), "rgba16i": (96, 8, "sint"), "rg16f": (83, 4, "float"), "rg16unorm": (77, 4, "float"),
     "rgba8unorm": (37, 4, "float"), "rgba8snorm": (38, 4, "float"), "rgba8u": (41, 4, "uint"),
