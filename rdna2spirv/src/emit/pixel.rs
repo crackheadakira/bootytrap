@@ -16,6 +16,10 @@ pub(super) const MSG_ORDERED_PS_DONE: u16 = 7;
 const MRTZ: u8 = 8;
 /// The specialization constant that turns the per-quad sample mask on (the runtime's kQuadMaskSpecId)
 pub const QUAD_MASK_SPEC_ID: u32 = 30;
+/// First of eight specialization constants, one per render target (the runtime's kExport32SpecId): the console
+/// driver patches a v_cvt_pkrtz_f16_f32 + compressed export into a 32-bit export of the two sources when the
+/// pipeline's target format needs more than 16 bits (an integer or 32-bit float format)
+pub const EXPORT32_SPEC_ID: u32 = 32;
 const NULL_TARGET: u8 = 9;
 
 pub struct Frag {
@@ -618,8 +622,17 @@ impl Lower<'_> {
                 Some(o) if compr => {
                     let u = self.word(o, 0)?;
                     let h = self.unpack_half2(u);
-                    self.m
-                        .value(Op::CompositeExtract, self.t.float, &[h, c as u32 & 1])
+                    let x = self
+                        .m
+                        .value(Op::CompositeExtract, self.t.float, &[h, c as u32 & 1]);
+                    match self.pk_sources.get(&u).copied() {
+                        Some((a, b)) => {
+                            let raw = self.tof(if c & 1 == 0 { a } else { b });
+                            let wide = self.m.spec_constant_false(EXPORT32_SPEC_ID + rt);
+                            self.op(Op::Select, self.t.float, &[wide, raw, x])
+                        }
+                        None => x,
+                    }
                 }
                 Some(o) => {
                     let u = self.word(o, 0)?;
