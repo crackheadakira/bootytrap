@@ -4,6 +4,7 @@
 #include "memory/readable.h"
 #include "diag/copy_ledger.h"
 
+
 namespace rt::d3d12 {
 namespace vkd {
 std::FILE* texture_backing_trace() {
@@ -99,6 +100,13 @@ void take_pending_references(std::vector<std::uint64_t>& out) {
 // Title memory the GPU reads outside the slabs (docs/sparse_gpu_va.md, "Title memory slabs"): still reached through
 // copies, the remaining gap. Each committed host allocation is named once (at most 64), from the first page seen in it;
 // pages are looked up once each, as VirtualQuery inside a large reservation is slow in Wine.
+thread_local const char* t_sync_what = "";
+thread_local std::string t_sync_who;
+void set_sync_reason(const char* what, const char* who) {
+    t_sync_what = what ? what : "";
+    t_sync_who = who ? who : "";
+}
+
 void note_outside_slabs(std::uint64_t va, std::uint64_t size) {
     static std::mutex mutex;
     static std::unordered_set<std::uint64_t> pages;
@@ -110,10 +118,11 @@ void note_outside_slabs(std::uint64_t va, std::uint64_t size) {
     if (!allocations.insert(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase)).second) return;
     const rt::memory::OwnerInfo owner = rt::memory::title_owner(va);
     BT_WARN("title memory", "the GPU reads title memory outside the slabs: VA 0x%llx + 0x%llx; allocation %p (protect "
-            "0x%lx), region %p + 0x%llx protect 0x%lx type 0x%lx; %s%s%s\n", (unsigned long long)va,
+            "0x%lx), region %p + 0x%llx protect 0x%lx type 0x%lx; %s%s%s; read as %s %s\n", (unsigned long long)va,
             (unsigned long long)size, mbi.AllocationBase, mbi.AllocationProtect, mbi.BaseAddress,
             (unsigned long long)mbi.RegionSize, mbi.Protect, mbi.Type, rt::memory::owner_name(owner.owner),
-            owner.caller ? " from " : "", owner.caller ? rt::shims::module_offset(owner.caller).c_str() : "");
+            owner.caller ? " from " : "", owner.caller ? rt::shims::module_offset(owner.caller).c_str() : "",
+            *t_sync_what ? t_sync_what : "(unnamed)", t_sync_who.substr(0, 120).c_str());
 }
 
 void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
@@ -152,6 +161,7 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
 // and the tables' minimum of 64 descriptors reads past what a root signature declares; a flat cap copied the host
 // heap, the layer's own objects and Wine's stacks at those numbers, about 85 GB in 2 minutes
 void sync_title_capped(std::uint64_t va, std::uint64_t cap, const char* what, const char* who) {
+    set_sync_reason(what, who);
     static const bool clip = sw::get(sw::ROOT_VIEW_CLIP);
     if (!clip) {
         sync_title_mirror(va, cap);
@@ -371,6 +381,24 @@ bool new_upload_region() {
     g_upload_region = 0;
     DeviceState* state = g_arena_state;
     if (!state || !state->window.size) return false;
+    // GPU-coherent XMem memory: a GTT slab the window binds at its VA, so a submission reads the CPU's writes there
+    // with no copy (sp517: window copies of the ordinary region were ~70 MB/s in game)
+    {
+        constexpr std::size_t want = std::size_t(16) << 20;
+        if (void* p = rt::xmem::gpu_coherent_alloc(want)) {
+            const auto at = reinterpret_cast<std::uint64_t>(p);
+            if (at + want <= state->window.size && rt::d3d12_xs::title_slab_backed(at, want)) {
+                g_upload_base = static_cast<std::uint8_t*>(p);
+                g_upload_region = want;
+                g_upload_total += want;
+                BT_INFO("d3d12", "console list upload memory: %zu MiB at %p in a GTT slab (%zu MiB in all)\n",
+                        want >> 20, p, g_upload_total >> 20);
+                rt::memory::note_title_allocation(g_upload_base, g_upload_region, rt::memory::Owner::layer);
+                return true;
+            }
+            VirtualFree(p, 0, MEM_RELEASE);
+        }
+    }
     // The highest free range in [floor, top), found by walking the address space.
     std::uint64_t largest = 0;
     const auto highest_free = [&](std::uint64_t floor, std::uint64_t top, std::size_t want) -> std::uint64_t {

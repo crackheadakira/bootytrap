@@ -620,6 +620,10 @@ bool title_slab_backed(std::uint64_t va, std::uint64_t size) {
     return (g_gpu_pages.slab_backed && g_gpu_pages.slab_backed(va, size)) || gpu_view_pool_backed(va, size);
 }
 
+bool title_slab_to_gtt(std::uint64_t va, std::uint64_t size) {
+    return g_gpu_pages.move_to_gtt && g_gpu_pages.move_to_gtt(va, size);
+}
+
 bool title_slab_page(std::uint64_t va, std::uint64_t& memory, std::uint64_t& offset) {
     if (!title_slab_backed(va, 0x10000) || !g_gpu_pages.backing) return false;
     void* section = nullptr;

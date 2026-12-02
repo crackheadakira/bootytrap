@@ -817,7 +817,7 @@ int wmain(int argc, wchar_t** argv) {
     rt::dstorage::set_va_written(&rt::xmem::note_va_written);
     rt::d3d12_xs::set_gpu_pages({&rt::xmem::take_gpu_events, &rt::xmem::section_view, &rt::xmem::backing,
                                     &rt::xmem::take_gpu_written, &rt::xmem::slab_backed, &rt::xmem::pool_gpu_map,
-                                    &rt::xmem::pool_gpu_unmap});
+                                    &rt::xmem::pool_gpu_unmap, &rt::xmem::move_slab_run_to_gtt});
     if (sw::is_set(sw::STACKS))
         CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(sw::get(sw::STACKS).c_str()), 0, nullptr));
     bootytrap::run_report::build_id() = BOOTYTRAP_BUILD_ID;

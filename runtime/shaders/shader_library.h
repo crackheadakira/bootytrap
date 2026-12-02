@@ -768,6 +768,9 @@ struct ShaderEntry {
     static constexpr std::int32_t kTableDynamic = -1;
     std::array<std::int32_t, 32> table_bytes{};
     bool table_extents_known = false;
+    // The user SGPRs the shader reads at all (the index's user_sgpr_reads), a bit each; known false for an older index
+    std::uint32_t user_sgprs_read = 0;
+    bool user_sgprs_read_known = false;
 };
 
 class ShaderLibrary {
@@ -1218,6 +1221,12 @@ private:
                                               ? ShaderEntry::kTableDynamic
                                               : std::int32_t(u32(item.find("bytes")));
                 }
+            }
+            if (const Json* r = meta.find("user_sgpr_reads"); r && r->kind == Json::Kind::array) {
+                e.user_sgprs_read_known = true;
+                for (const Json& item : r->array)
+                    if (item.kind == Json::Kind::object)
+                        if (const std::uint32_t sgpr = u32(item.find("sgpr")); sgpr < 32) e.user_sgprs_read |= 1u << sgpr;
             }
             e.max_vertices = u32(meta.find("max_vertices"));
             e.max_primitives = u32(meta.find("max_primitives"));

@@ -33,7 +33,8 @@ PROFILE=1 runs/run-game.sh <name> 300
 `PROFILE=1` makes `runs/run-game.sh`:
 
 - run the game under `samply record` (1000 Hz);
-- turn GPU markers off (they cost frame time) and `BOOTYTRAP_GPU_TIME=1` on;
+- turn GPU markers off (they cost frame time); GPU timing (`BOOTYTRAP_GPU_TIME=1`) only with `GPU_TIME=1`, since its
+  per-command-buffer query reads took 10-20% of the submit thread (sp519);
 - set `BOOTYTRAP_PE_SAMPLE_HZ` to `PE_HZ` (default 100);
 - after the run, write `runs/<name>.profile.json.gz` with `profile_merge.py`.
 
