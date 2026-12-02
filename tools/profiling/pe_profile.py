@@ -9,6 +9,7 @@ import argparse
 import collections
 import importlib.util
 import os
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("profile_merge", os.path.join(HERE, "profile_merge.py"))
@@ -38,7 +39,17 @@ class Profile:
             folder = os.path.join(folder, "profile")
         modules = [{"base": int(r[0], 16), "size": int(r[1], 16), "name": r[2], "path": r[3]}
                    for r in pm.read_tsv(os.path.join(folder, "modules.tsv")) if len(r) >= 4]
-        self.names = pm.Names(modules, argparse.Namespace(runtime=args.runtime, game=args.game, names=args.names,
+        # The runtime the run used: run-game.sh keeps a copy next to a profiled run's capture; the build's current
+        # binary names a later build's code wrongly
+        runtime = args.runtime
+        kept = os.path.join(os.path.dirname(os.path.abspath(folder)), "runtime", "gta6rt.exe")
+        if runtime == pm.symbolize.DEFAULT_RUNTIME:
+            if os.path.isfile(kept):
+                runtime = kept
+            elif os.path.isfile(runtime) and os.path.getmtime(runtime) > os.path.getmtime(os.path.join(folder, "frames.tsv")):
+                print(f"warning: {runtime} is newer than this profile; its symbols may not match the run",
+                      file=sys.stderr)
+        self.names = pm.Names(modules, argparse.Namespace(runtime=runtime, game=args.game, names=args.names,
                                                           prefix=args.prefix))
         presents = [int(r[1]) for r in pm.read_tsv(os.path.join(folder, "frames.tsv"))]
         if len(presents) < 2:
