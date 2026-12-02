@@ -74,6 +74,11 @@ pub struct Lower<'a> {
     pub(super) clocks: BTreeSet<&'static str>,
     /// Whole-subgroup reductions: every invocation holds the total, as every lane does on the console
     pub(super) reduced: HashSet<Id>,
+    /// Values made by a wave section's lane sets, by id: how to fold any console lane's set, for a v_readlane of a
+    /// lane that may not be running here
+    pub(super) lane_set_values: HashMap<Id, super::wave::LaneSets>,
+    /// v_cvt_pkrtz_f16_f32 results by id: the two 32-bit sources, which a pipeline exporting 32 bits writes instead
+    pub(super) pk_sources: HashMap<Id, (Id, Id)>,
 
     /// Per-lane compare or carry bits the current instruction produced, by the value it writes
     pub lane_defs: Vec<(Value, Id)>,
@@ -370,7 +375,10 @@ pub fn compute_module(
             let wave = if src.wave64 { 64 } else { 32 };
             c.lds_bytes == 0
                 && c.size.iter().product::<u32>() > wave
-                && p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+                && p.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .any(|i| i.name() == "s_barrier")
         }),
         coherent: HashSet::new(),
         lane_whole: whole_wave(p, st),
@@ -428,6 +436,8 @@ pub fn compute_module(
         emu: None,
         clocks: BTreeSet::new(),
         reduced: HashSet::new(),
+        lane_set_values: HashMap::new(),
+        pk_sources: HashMap::new(),
     };
     let preds: Vec<usize> = l
         .console_joins
@@ -435,6 +445,13 @@ pub fn compute_module(
         .flat_map(|&b| p.blocks[b].preds.iter().copied().filter(move |&q| q < b))
         .collect();
     l.join_preds.extend(preds);
+    // padding lanes start with EXEC clear: no block runs every lane of the wave just by being reached uniformly
+    if l.pad.is_some() {
+        l.lane_whole.iter_mut().for_each(|w| *w = false);
+        for (b, w) in l.whole_wave.iter_mut().enumerate() {
+            *w = l.console.get(b) == Some(&true);
+        }
+    }
     let main = l.m.id();
     l.m.name(main, "main");
     // The body first, into its own buffer: the entry block declares every variable the body turned out to need
@@ -1300,9 +1317,7 @@ impl Lower<'_> {
                     Some(self.m.value(Op::CompositeExtract, self.t.uint, &[w, comp]))
                 }
                 Reg::S(c) if tg_size && u32::from(c) == user + tgid.len() as u32 => {
-                    let l = *local.get_or_insert_with(|| {
-                        self.console_local()
-                    });
+                    let l = *local.get_or_insert_with(|| self.console_local());
                     Some(self.tg_size(l))
                 }
                 Reg::V(c) if self.frag.is_some() => self.ps_input(c, value),
@@ -1314,9 +1329,7 @@ impl Lower<'_> {
                     }
                 },
                 Reg::V(c) if tid.is_some_and(|t| u32::from(c) <= t) => {
-                    let l = *local.get_or_insert_with(|| {
-                        self.console_local()
-                    });
+                    let l = *local.get_or_insert_with(|| self.console_local());
                     Some(
                         self.m
                             .value(Op::CompositeExtract, self.t.uint, &[l, u32::from(c)]),
@@ -1452,7 +1465,8 @@ impl Lower<'_> {
         let row = self.uop(Op::UDiv, &[i, ksx]);
         let y = self.uop(Op::UMod, &[row, ksy]);
         let z = self.uop(Op::UDiv, &[i, ksxy]);
-        self.m.value(Op::CompositeConstruct, self.t.v3uint, &[x, y, z])
+        self.m
+            .value(Op::CompositeConstruct, self.t.v3uint, &[x, y, z])
     }
 
     // whether this invocation is a padding lane past the group's threads (None when the group is not padded)
@@ -1505,15 +1519,16 @@ impl Lower<'_> {
             if self.frag.is_some() && self.st.discards.contains_key(&(b, i)) {
                 self.discard();
             }
+            let scalar = matches!(
+                inst.fields,
+                victory_shader::gfx10::Fields::Sop { .. }
+                    | victory_shader::gfx10::Fields::Smem { .. }
+            );
             let guard = if self.console[b] && !self.lane_whole[b] {
-                let scalar = matches!(
-                    inst.fields,
-                    victory_shader::gfx10::Fields::Sop { .. }
-                        | victory_shader::gfx10::Fields::Smem { .. }
-                );
                 (!scalar).then_some(Bool::TRUE)
             } else {
-                self.st.guards[b][i]
+                // unguarded means every lane, which a padded group's padding lanes are not until EXEC takes them
+                self.st.guards[b][i].or((self.pad.is_some() && !scalar).then_some(Bool::TRUE))
             };
             self.reads = inst.reads.iter().copied().collect();
             super::insn::lower(self, b, i, inst, guard);

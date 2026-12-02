@@ -1,5 +1,6 @@
 use victory_shader::gfx10::{Encoding, Operand};
 use victory_shader::ir::{Inst, Reg};
+use victory_shader::structure::Bool;
 
 use super::compute::Lower;
 use super::insn::V;
@@ -35,12 +36,20 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             l.write_half(w, h)
         })(),
         "v_cvt_pkrtz_f16_f32" => (|| {
-            let (a, b) = (l.src_f(v, 0)?, l.src_f(v, 1)?);
+            let (ua, ub) = (l.src_bits(v, 0)?, l.src_bits(v, 1)?);
+            let (a, b) = (l.tof(ua), l.tof(ub));
             let (lo, hi) = (l.f16_bits(a, true), l.f16_bits(b, true));
             let k16 = l.u(16);
             let hi = l.uop(Op::ShiftLeftLogical, &[hi, k16]);
             let r = l.uop(Op::BitwiseOr, &[lo, hi]);
-            l.write_v(w, 0, r)
+            l.write_v(w, 0, r)?;
+            if let (None | Some(Bool::TRUE), None, Some(Operand::Vector { reg, .. })) =
+                (w.guard, v.sdwa, v.dst)
+            {
+                let id = l.get(Reg::V(reg));
+                l.pk_sources.insert(id, (ua, ub));
+            }
+            Ok(())
         })(),
         // the low half (op_sel / SDWA pick halves), the other half of the destination kept; int -> f16 rounds as
         // every f16 result after omod and clamp; f16 -> int truncates, saturates to 16 bits (infinities too) and
@@ -802,6 +811,14 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                 return l.write_dst_scalar(v.dst, r);
             }
             let lane = l.src_u(v, 1)?;
+            // a wave section's lane-sets value read at a fixed lane: folded here for that lane's set, so the lane
+            // need not be running (it was on the console, inside s_or_saveexec -1)
+            if let Some(info) = l.lane_set_values.get(&x).cloned()
+                && let Some(k) = l.m.constant_value(lane)
+            {
+                let r = super::wave::lane_set_at(l, &info, k & if l.wave64 { 63 } else { 31 });
+                return l.write_dst_scalar(v.dst, r);
+            }
             let k = l.u(if l.wave64 { 63 } else { 31 });
             let lane = l.uop(Op::BitwiseAnd, &[lane, k]);
             let r = l.broadcast(x, lane);
@@ -898,7 +915,9 @@ impl Lower<'_> {
         // DPP: source 0 is the permuted lane's register (valu_dpp)
         let x = match (k, self.dpp_src0, o) {
             (0, Some(d), _) => d,
-            (_, _, Operand::Const(c @ 240..=248)) if float => self.u(F16_INLINE[usize::from(c - 240)]),
+            (_, _, Operand::Const(c @ 240..=248)) if float => {
+                self.u(F16_INLINE[usize::from(c - 240)])
+            }
             (_, _, o) => self.word(&o, 0)?,
         };
         // SDWA narrows the 32 bits (a float constant's f16 over a zero high half) to the selected byte or word

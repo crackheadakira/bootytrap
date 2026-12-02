@@ -359,7 +359,6 @@ fn lane_sets(
     let id = l.u(ident);
     let masked = l.select_u(on, x, id);
     let (blo, bhi) = l.ballot(on);
-    let union = sets.iter().fold(0u64, |a, &b| a | b);
     // This lane's set: a constant when every lane has the same one, else from a table by lane
     let same = sets.iter().all(|&s| s == sets[0]);
     let (set_lo, set_hi) = if same {
@@ -371,10 +370,49 @@ fn lane_sets(
         let lane = l.lane_index();
         (l.table_word(tlo, lane), l.table_word(thi, lane))
     };
+    let info = LaneSets {
+        op,
+        masked,
+        ident: id,
+        blo,
+        bhi,
+        sets,
+        wave_len: wave_len as u32,
+    };
+    let acc = fold_sets(l, &info, set_lo, set_hi);
+    l.lane_set_values.insert(acc, info);
+    Ok(acc)
+}
+
+/// How a lane-sets value is made: each lane folds `op` over the masked source of the lanes in its set
+#[derive(Clone)]
+pub struct LaneSets {
+    op: wave::Op,
+    masked: Id,
+    ident: Id,
+    blo: Id,
+    bhi: Id,
+    sets: Vec<u64>,
+    wave_len: u32,
+}
+
+/// What console lane `k` holds of a lane-sets value, folded by the lanes running here (every one gets the same)
+pub fn lane_set_at(l: &mut Lower, info: &LaneSets, k: u32) -> Id {
+    let set = info.sets.get(k as usize).copied().unwrap_or(0);
+    let (lo, hi) = (l.u(set as u32), l.u((set >> 32) as u32));
+    fold_sets(l, info, lo, hi)
+}
+
+fn fold_sets(l: &mut Lower, info: &LaneSets, set_lo: Id, set_hi: Id) -> Id {
+    let union = info.sets.iter().fold(0u64, |a, &b| a | b);
     let me = l.lane_index();
-    let mut acc = id;
-    for j in (0..wave_len as u32).filter(|j| union >> j & 1 != 0) {
-        let (word, bit) = if j < 32 { (blo, j) } else { (bhi, j - 32) };
+    let mut acc = info.ident;
+    for j in (0..info.wave_len).filter(|j| union >> j & 1 != 0) {
+        let (word, bit) = if j < 32 {
+            (info.blo, j)
+        } else {
+            (info.bhi, j - 32)
+        };
         let kb = l.u(bit);
         let one = l.u(1);
         let t = l.uop(Op::ShiftRightLogical, &[word, kb]);
@@ -382,16 +420,16 @@ fn lane_sets(
         let on_j = l.ne0(t);
         let kj = l.u(j);
         let safe = l.select_u(on_j, kj, me);
-        let xj = l.shuffle(l.t.uint, masked, safe);
-        let xj = l.select_u(on_j, xj, id);
+        let xj = l.shuffle(l.t.uint, info.masked, safe);
+        let xj = l.select_u(on_j, xj, info.ident);
         let sw = if j < 32 { set_lo } else { set_hi };
         let ts = l.uop(Op::ShiftRightLogical, &[sw, kb]);
         let ts = l.uop(Op::BitwiseAnd, &[ts, one]);
         let inc = l.ne0(ts);
-        let next = combine(l, op, acc, xj);
+        let next = combine(l, info.op, acc, xj);
         acc = l.select_u(inc, next, acc);
     }
-    Ok(acc)
+    acc
 }
 
 fn combine(l: &mut Lower, op: wave::Op, a: Id, b: Id) -> Id {

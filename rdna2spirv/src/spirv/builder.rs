@@ -255,6 +255,14 @@ impl Module {
         })
     }
 
+    // The value of a 32-bit constant made by `constant`, None for any other id
+    pub fn constant_value(&self, id: Id) -> Option<u32> {
+        self.interned.iter().find_map(|(key, &k)| match key {
+            Key::Constant(_, v) if k == id => Some(*v),
+            _ => None,
+        })
+    }
+
     pub fn constant(&mut self, ty: Id, value: u32) -> Id {
         self.intern(Key::Constant(ty, value), Op::Constant, &[ty, value], true)
     }
