@@ -90,7 +90,9 @@ struct TitleMirror {
     std::uint8_t* mirror;
 };
 extern std::shared_mutex g_mirrors_mutex;
-extern std::vector<TitleMirror> g_mirrors;
+extern std::map<std::uint64_t, TitleMirror> g_mirrors;  // by VA: the newest mirror at an address replaces the last
+// The mirror holding `va` (the caller holds g_mirrors_mutex), or null
+const TitleMirror* find_title_mirror(std::uint64_t va);
 }  // namespace vkd
 using namespace vkd;
 extern std::atomic<std::uint64_t> g_texture_bytes[5], g_texture_count[5];
@@ -99,6 +101,8 @@ extern thread_local std::uint64_t t_shared_target_va;
 bool shared_target_zero();
 rt::memory::Rules zero_rules();  // BOOTYTRAP_ZERO_RULES
 void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint8_t* title, std::uint8_t* mirror);
+// A destroyed buffer's mirror leaves the registry, unless a newer one took its address
+void forget_title_mirror(std::uint64_t va, const std::uint8_t* mirror);
 
 bool sync_title_arena(std::uint64_t va, std::uint64_t size);
 bool mirror_in_arena(const std::uint8_t* mirror);
