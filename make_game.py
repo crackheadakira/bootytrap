@@ -2561,7 +2561,8 @@ def main() -> int:
     ap.add_argument("--full-check", action="store_true", help="also compare SHA-256 of every file (slow)")
     ap.add_argument("--wav", action="store_true",
                     help="also decode the Ogg Opus audio to 16-bit PCM WAV (much larger; needs ffmpeg)")
-    ap.add_argument("--jobs", type=positive_int, default=max(1, (os.cpu_count() or 2) // 2))
+    ap.add_argument("--jobs", type=positive_int,
+                    help="parallel jobs (default: every hardware thread for a runtime-only build, else half)")
     ap.add_argument("--find", action="store_true", help="only list the game copies found on this PC")
     ap.add_argument("--runtime-build", metavar="DIR",
                     help="a Windows build of runtime/ (gta6rt.exe and gta6rt_tls_host.dll) for the runtime stage "
@@ -2642,6 +2643,10 @@ def main() -> int:
     emulate, keep_emulated = (wave64_settings(a.wave64_emulate) if "shaders" in stages
                               else (False, a.wave64_emulate == "auto"))
     overlap = True
+    if a.jobs is None:
+        # Half leaves room for the stages that share the machine; a runtime-only build has nothing to share it with
+        cpus = max(1, os.cpu_count() or 2)
+        a.jobs = cpus if set(stages) <= {"check", "runtime"} else max(1, cpus // 2)
     a.jobs = bootytrap_tui.clamp_jobs(a.jobs)
     use_tui = bootytrap_tui.tui_eligible(a.no_tui)
     if use_tui:
