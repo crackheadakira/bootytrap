@@ -1,6 +1,6 @@
 """Report a perf recording of a gta6rt run (run-game.sh PROFILE=1).
 
-    python3 -I tools/perf_report.py <name.perf.data> [--top 40] [--thread TID] [--runtime gta6rt.exe] [--game exe]
+    python3 -I tools/profiling/perf_report.py <name.perf.data> [--top 40] [--thread TID] [--runtime gta6rt.exe] [--game exe]
 
 perf cannot read PE symbols, so the frames of `perf script` are named here: game_scarlett_master.exe addresses
 from the executable's .pdata function table (FUN_<va>, or names from ~/Games/leonida-work/ghidra/names.tsv),
@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location("symbolize", os.path.join(HERE, "symbolize.py"))
+spec = importlib.util.spec_from_file_location("symbolize", os.path.join(HERE, "..", "symbolize.py"))
 symbolize = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(symbolize)
 
