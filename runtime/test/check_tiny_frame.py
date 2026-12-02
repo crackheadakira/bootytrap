@@ -95,7 +95,8 @@ QUEUE_TEST_SETTINGS = {"BOOTYTRAP_VK_MAX_QUEUES_PER_FAMILY": "1", "BOOTYTRAP_VK_
 
 def check_queue_test_settings_ignored(output):
     """Problems if the game's device applied a queue test setting instead of saying it ignores it."""
-    lines = output.replace("\r\n", "\n").split("\n")
+    # runtime log lines start with the seconds since start
+    lines = [re.sub(r"^\s*[0-9.]+ (?=\[rt\] )", "", line) for line in output.replace("\r\n", "\n").split("\n")]
     problems = []
     for name in QUEUE_TEST_SETTINGS:
         if any(line.startswith(f"[rt] d3d12: {name}: ") for line in lines):

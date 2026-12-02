@@ -29,6 +29,7 @@ import json
 import math
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -203,7 +204,7 @@ def _follow(proc, lines, run, known, timeout, cdb, events, out, cmd):
                 run.set(current, status="RUNNING")
             events.put(("check", run.label, current))
             continue
-        if line.startswith("[rt] unimplemented: ") and current:
+        if re.sub(r"^\s*[0-9.]+ (?=\[rt\] )", "", line).startswith("[rt] unimplemented: ") and current:
             if current not in run.checks:
                 run.set(current)
             imp = line.split(": ", 1)[1].strip()

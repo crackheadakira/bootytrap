@@ -1,6 +1,6 @@
 #pragma once
 
-// The runtime's log: one line per call on stderr, "[rt] <tag>: <message>".
+// The runtime's log: one line per call on stderr, "<seconds since start> [rt] <tag>: <message>".
 //
 // BT_ERROR / BT_WARN / BT_INFO / BT_DEBUG (tag, format, ...) log at their level. BOOTYTRAP_LOG_LEVEL (CMake: error,
 // warn, info or debug; default debug) sets the lowest level compiled in: calls below it are discarded by `if constexpr`,
@@ -137,6 +137,12 @@ void write_json(std::FILE* f, Quote&& quote) {
 
 namespace bootytrap::log {
 
+// Seconds since the log's first use (early in boot), for each line: the same clock as the run's profile and trace
+inline double seconds() {
+    static const auto start = std::chrono::steady_clock::now();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
 // One fwrite per line, so lines from several threads do not interleave. Errors and warnings are also counted, by tag
 // and format (bootytrap::errors).
 #if defined(__clang__) || defined(__GNUC__)
@@ -144,7 +150,7 @@ __attribute__((format(printf, 3, 4)))
 #endif
 inline void write_at(Level level, const char* tag, const char* format, ...) {
     char line[2048];
-    int n = std::snprintf(line, sizeof(line), "[rt] %s: ", tag);
+    int n = std::snprintf(line, sizeof(line), "%9.3f [rt] %s: ", seconds(), tag);
     if (n < 0) return;
     va_list args;
     va_start(args, format);
