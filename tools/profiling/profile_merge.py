@@ -1,6 +1,6 @@
 """Merge gta6rt's PE stack samples and frame marks into a samply profile.
 
-    python3 -I tools/profile_merge.py <samply profile.json.gz> <capture dir or its profile dir> -o <merged.json.gz>
+    python3 -I tools/profiling/profile_merge.py <samply profile.json.gz> <capture dir or its profile dir> -o <merged.json.gz>
                                       [--runtime gta6rt.exe] [--game exe] [--names names.tsv] [--prefix wineprefix]
 
 samply (run-game.sh PROFILE=1) records the Linux side of the run; gta6rt's PE sampler (diag/pe_sampler.h,
@@ -27,7 +27,7 @@ import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-spec = importlib.util.spec_from_file_location("symbolize", os.path.join(HERE, "symbolize.py"))
+spec = importlib.util.spec_from_file_location("symbolize", os.path.join(HERE, "..", "symbolize.py"))
 symbolize = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(symbolize)
 
