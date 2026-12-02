@@ -12,6 +12,7 @@
 #include "diag/bvh_probe.h"
 #include "diag/diag_log.h"
 #include "diag/pool_access.h"
+#include "memory/pool_roles.h"
 #include "memory/pool_writes.h"
 #include <windows.h>
 #include <intrin.h>
@@ -778,6 +779,11 @@ struct Frame {
     uint32_t mappings = 0;  // views of this page that are currently mapped
     bool allocated = false;
     bool slab = false;  // a page of a GPU memory slab (title_memory.h), mapped as aliases of it
+    // A streaming pool page (BOOTYTRAP_POOL_SLABS): a slab page with no memory (null section) until the title maps it,
+    // its memory given back when its last CPU and GPU mapping goes
+    bool pool = false;
+    bool vram = false;
+    std::uint32_t gpu_maps = 0;  // slot 31's mappings of it
 };
 
 struct State {
@@ -812,6 +818,10 @@ struct State {
     std::vector<ULONG_PTR> free_slab_pages;
     // GPU-visible XMemVirtualAlloc commits in slabs (slab_virtual_alloc): base -> its run
     std::map<uintptr_t, rt::xmem::SlabRun> private_runs;
+    // The pool's own mapping (Stream_InitPhysicalPool maps every pool page at g_stream_pool_map, which the title never
+    // reads and slot 31 names pool pages by): address -> page, recorded only, nothing mapped there
+    std::unordered_map<uintptr_t, ULONG_PTR> pool_dir;
+    std::uint64_t pool_backed[2] = {0, 0};  // pool pages with memory now: VRAM, GTT
 
     bool gpu_listening = false;
     std::vector<rt::xmem::GpuPageEvent> gpu_events;
@@ -892,6 +902,38 @@ bool zero_frame(State& s, const Frame& f) {
     std::memset(view, 0, kPage);
     UnmapViewOfFile(view);
     return true;
+}
+
+void* slab_view(State& s, std::uint64_t memory);
+
+// A pool page's memory, taken when it is first mapped: false when no slab has room
+bool pool_back(State& s, Frame& f, rt::xmem::SlabPlacement placement) {
+    if (f.section) return true;
+    rt::xmem::SlabRun run;
+    if (!g_slabs.allocate(placement, kPage, run) &&
+        (placement == rt::xmem::SlabPlacement::gtt || !g_slabs.allocate(placement = rt::xmem::SlabPlacement::gtt, kPage, run))) {
+        BT_WARN_FIRST(8, "xmem", "no slab page for a stream pool page\n");
+        return false;
+    }
+    if (!slab_view(s, run.memory)) {
+        g_slabs.free(run);
+        return false;
+    }
+    f.section = reinterpret_cast<HANDLE>(run.memory);
+    f.offset = run.offset;
+    f.vram = placement == rt::xmem::SlabPlacement::vram;
+    ++s.pool_backed[f.vram ? 0 : 1];
+    return true;
+}
+
+// A pool page no view shows any more gives its memory back. The title only unmaps a page it has returned to its free
+// list, and fills it again when it takes it
+void pool_release(State& s, Frame& f) {
+    if (!f.pool || !f.section || f.mappings || f.gpu_maps) return;
+    g_slabs.free({reinterpret_cast<std::uint64_t>(f.section), f.offset, kPage});
+    --s.pool_backed[f.vram ? 0 : 1];
+    f.section = nullptr;
+    f.offset = 0;
 }
 
 // The placeholder region holding [va, va + kPage), converting the ordinary reservation there on first use.
@@ -1073,6 +1115,20 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
     // Pages the GPU reads live in a VRAM slab (docs/sparse_gpu_va.md, "Title memory slabs"), but the 6.2 GB streaming
     // pool (0x380): the GPU reads it through slot 31 alone, as textures
     const bool slab = slabs_on() && attributes != 0x380;
+    if (attributes == 0x380 && slabs_on() && bootytrap::pool_roles::on()) {
+        // The streaming pool: pages without memory until mapped (pool_back)
+        for (ULONG_PTR i = 0; i < wanted; ++i) {
+            physical::Frame f;
+            f.allocated = true;
+            f.slab = true;
+            f.pool = true;
+            s.frames.push_back(f);
+            pages[i] = physical::page_number(s.frames.size() - 1);
+        }
+        BT_INFO("xmem", "stream pool: %llu pages, backed when the title maps them (BOOTYTRAP_POOL_SLABS)\n",
+                static_cast<unsigned long long>(wanted));
+        return TRUE;
+    }
     std::vector<ULONG_PTR>& free_list = slab ? s.free_slab_pages : s.free_pages;
     ULONG_PTR got = 0;
     // Freed pages first, zeroed as fresh ones are.
@@ -1393,22 +1449,29 @@ bool alias_unmap(State& s, uintptr_t begin, uintptr_t end) {
             a += kPage;
             continue;
         }
-        uintptr_t stop = a;
-        while (stop < end && s.views.count(stop)) stop += kPage;
         const Frame* first = view_frame(s, v->second);
+        // A run of one slab's consecutive pages (pool pages come from any slab, in any order)
+        uintptr_t stop = a + kPage;
+        for (;;) {
+            const auto w = stop < end ? s.views.find(stop) : s.views.end();
+            const Frame* f = w == s.views.end() ? nullptr : view_frame(s, w->second);
+            if (!f || !first || f->section != first->section || f->offset != first->offset + (stop - a)) break;
+            stop += kPage;
+        }
         if (!first || !g_slabs.unmap(reinterpret_cast<std::uint64_t>(first->section), reinterpret_cast<void*>(a),
                                      stop - a))
             return false;
         for (; a < stop; a += kPage) {
             const auto w = s.views.find(a);
             const ULONG_PTR index = (w->second >> kFrameShift) - kFirstPageNumber;
+            s.views.erase(w);
+            if (region && region->pages) --region->pages;
             if (index < s.frames.size()) {
                 Frame& f = s.frames[index];
                 if (f.mappings) --f.mappings;
-                page_released(s, f, w->second);
+                page_released(s, f, (kFirstPageNumber + index) << kFrameShift);
+                pool_release(s, f);
             }
-            s.views.erase(w);
-            if (region && region->pages) --region->pages;
         }
     }
     return true;
@@ -1425,14 +1488,21 @@ bool alias_map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         const auto v = s.views.find(va + i * kPage);
         if (v == s.views.end()) continue;
-        const ULONG_PTR index = (v->second >> kFrameShift) - kFirstPageNumber;
+        const ULONG_PTR page = v->second;
+        s.views.erase(v);
+        if (region->pages) --region->pages;
+        const ULONG_PTR index = (page >> kFrameShift) - kFirstPageNumber;
         if (index < s.frames.size()) {
             Frame& f = s.frames[index];
             if (f.mappings) --f.mappings;
-            page_released(s, f, v->second);
+            page_released(s, f, page);
+            // Its memory may serve a page mapped below: the alias there is replaced before anything reads it
+            if (f.pool && f.mappings == 0 && f.gpu_maps == 0) {
+                bool mapped_again = false;
+                for (size_t k = 0; k < n && !mapped_again; ++k) mapped_again = pages[k] == page;
+                if (!mapped_again) pool_release(s, f);
+            }
         }
-        s.views.erase(v);
-        if (region->pages) --region->pages;
     }
     for (size_t done = 0; done < n;) {
         const Frame* first = frame(s, pages[done]);
@@ -1567,6 +1637,14 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
                     if (const Frame* f = view_frame(s, v->second); f && f->slab) was_slab[k - i] = true;
         }
         if (kind == Kind::slab) {
+            for (size_t k = i; k < j; ++k) {
+                Frame* f = frame(s, pages[k]);
+                if (f->pool && !f->section &&
+                    !pool_back(s, *f, bootytrap::pool_roles::placement_for_cpu(vas[k]))) {
+                    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                    return false;
+                }
+            }
             if (!ensure_alias_region(s, begin, end) || !alias_map_run(s, begin, pages + i, j - i)) return false;
         } else if (kind == Kind::unmap && alias_region(s, begin, end)) {
             if (!alias_unmap(s, begin, end)) return false;
@@ -1600,6 +1678,17 @@ PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, const ULONG_PT
     }
     physical::State& s = physical::state();
     const physical::Locked lock(s);
+    if (pages && count) {
+        // The pool's own mapping at g_stream_pool_map: recorded, not mapped (its pages get memory where the title
+        // maps them for use)
+        const physical::Frame* first = physical::frame(s, pages[0]);
+        if (first && first->pool) {
+            for (ULONG_PTR i = 0; i < count; ++i) s.pool_dir[base + i * physical::kPage] = pages[i];
+            BT_INFO("xmem", "stream pool pages recorded at %p (%llu), not mapped there\n", address,
+                    static_cast<unsigned long long>(count));
+            return address;
+        }
+    }
     std::vector<uintptr_t> vas(count);
     for (ULONG_PTR i = 0; i < count; ++i) vas[i] = base + i * physical::kPage;
     if (!physical::map_pages(s, vas.data(), pages, count)) {
@@ -1811,7 +1900,7 @@ void note_va_written(std::uint64_t va, std::size_t size) {
         const auto v = s.views.find(page);
         if (v == s.views.end()) continue;
         const physical::Frame* f = physical::view_frame(s, v->second);
-        if (!f || f->slab || !f->section) continue;
+        if (!f || (f->slab && !f->pool) || !f->section) continue;
         const std::uint64_t lo = std::max<std::uint64_t>(va, page), hi = std::min<std::uint64_t>(va + size, page + physical::kPage);
         s.gpu_written.push_back({0, f->section, f->offset, false, std::uint32_t(lo - page), std::uint32_t(hi - page)});
     }
@@ -1831,6 +1920,13 @@ bool backing(std::uint64_t va, void*& section, std::uint64_t& offset) {
     physical::State& s = physical::state();
     const physical::Locked lock(s);
     const auto v = s.views.find(uintptr_t(va));
+    if (const auto d = v == s.views.end() ? s.pool_dir.find(uintptr_t(va)) : s.pool_dir.end(); d != s.pool_dir.end()) {
+        const physical::Frame* f = physical::view_frame(s, d->second);
+        if (!f || !f->section) return false;
+        section = f->section;
+        offset = f->offset;
+        return true;
+    }
     if (v == s.views.end()) {
         // A GPU-visible commit in a slab (slab_virtual_alloc): the slab memory and the page's offset in it
         auto r = s.private_runs.upper_bound(uintptr_t(va));
@@ -1848,6 +1944,47 @@ bool backing(std::uint64_t va, void*& section, std::uint64_t& offset) {
     return true;
 }
 
+bool pool_gpu_map(std::uint64_t dir_va, void*& section, std::uint64_t& offset, bool& slab) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    slab = false;
+    const auto d = s.pool_dir.find(uintptr_t(dir_va));
+    if (d == s.pool_dir.end()) {
+        const auto v = s.views.find(uintptr_t(dir_va));
+        if (v == s.views.end()) return false;
+        const physical::Frame* f = physical::view_frame(s, v->second);
+        if (!f) return false;
+        section = f->section;
+        offset = f->offset;
+        return section != nullptr;
+    }
+    physical::Frame* f = physical::frame(s, d->second);
+    if (!f || (!f->section && !physical::pool_back(s, *f, bootytrap::pool_roles::placement_for_gpu()))) return false;
+    ++f->gpu_maps;
+    section = f->section;
+    offset = f->offset;
+    slab = true;
+    return true;
+}
+
+void pool_gpu_unmap(std::uint64_t dir_va) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    const auto d = s.pool_dir.find(uintptr_t(dir_va));
+    if (d == s.pool_dir.end()) return;
+    physical::Frame* f = physical::frame(s, d->second);
+    if (!f || !f->gpu_maps) return;
+    --f->gpu_maps;
+    physical::pool_release(s, *f);
+}
+
+void pool_backed_pages(std::uint64_t& vram, std::uint64_t& gtt) {
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    vram = s.pool_backed[0];
+    gtt = s.pool_backed[1];
+}
+
 // Reads or writes title pages through each section's one persistent view (section_view). The pages are looked up
 // under the lock and copied outside it (sp51: eight DirectStorage workers queued on the lock while each mapped and
 // unmapped a view per 64 KiB page inside it, and the frame waited behind them for seconds).
@@ -1863,8 +2000,10 @@ bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_
         const physical::Locked lock(s);
         for (std::size_t i = offset / physical::kPage, at = offset % physical::kPage, done = 0; done < size;
              ++i, at = 0) {
-            const physical::Frame* f = physical::frame(s, pages[i]);
+            physical::Frame* f = physical::frame(s, pages[i]);
             if (!f) return false;
+            // A pool page read or written before the title maps it anywhere
+            if (f->pool && !f->section && !physical::pool_back(s, *f, rt::xmem::SlabPlacement::gtt)) return false;
             const auto it = s.sections.find(static_cast<HANDLE>(f->section));
             if (it == s.sections.end()) return false;
             if (!it->second.view) it->second.view = MapViewOfFile(it->first, FILE_MAP_WRITE, 0, 0, 0);
@@ -1872,7 +2011,7 @@ bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_
             const std::size_t n = std::min<std::size_t>(physical::kPage - at, size - done);
             spans.push_back({static_cast<std::uint8_t*>(it->second.view) + f->offset + at, n});
             if (write) bootytrap::bvh_probe::note_physical(f->section, f->offset + at, n, "dstorage physical pages");
-            if (write && !f->slab)
+            if (write && (!f->slab || f->pool))
                 written.push_back({0, f->section, f->offset, false, std::uint32_t(at), std::uint32_t(at + n)});
             done += n;
         }

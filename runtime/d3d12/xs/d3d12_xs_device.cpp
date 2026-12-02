@@ -616,7 +616,8 @@ void take_gpu_page_events(std::vector<rt::xmem::GpuPageEvent>& out) {
 }
 
 bool title_slab_backed(std::uint64_t va, std::uint64_t size) {
-    return !sw::get(sw::TITLE_COPIES) && g_gpu_pages.slab_backed && g_gpu_pages.slab_backed(va, size);
+    if (sw::get(sw::TITLE_COPIES)) return false;
+    return (g_gpu_pages.slab_backed && g_gpu_pages.slab_backed(va, size)) || gpu_view_pool_backed(va, size);
 }
 
 bool title_slab_page(std::uint64_t va, std::uint64_t& memory, std::uint64_t& offset) {

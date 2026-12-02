@@ -124,6 +124,9 @@ struct DeviceState {
     // WriteToSubresource/ReadFromSubresource without host image copy: one staging copy at a time, submitted to
     // the device's VkQueue and waited for. Created on first use.
     std::mutex staging_mutex;
+    // The memory an in-place image's bind names (Resource::create_in_place_image): an unpatched Wine reads the
+    // handle, and an unpatched RADV refuses the bind as too small for the image
+    VkDeviceMemory in_place_memory = VK_NULL_HANDLE;
     // Device-local 64 KiB tiles for title textures (title_tiles): blocks of kBlock, each one TileHeapAllocation;
     // a freed tile waits kQuarantine title_tiles calls before it is handed out again (a game queue may still read it).
     struct TilePool {
@@ -259,6 +262,13 @@ struct DeviceState {
         };
         std::mutex image_binds_mutex;
         std::vector<ImageBinds> image_binds;
+        // Slab-backed buffers the window cannot hold in one of its buffers (Resource::create_mirror_buffer), under
+        // image_binds_mutex
+        struct BufferBinds {
+            VkBuffer buffer;
+            std::vector<VkSparseMemoryBind> binds;
+        };
+        std::vector<BufferBinds> buffer_binds;
         std::uint64_t pages_bound = 0, pages_unbound = 0, pages_copied = 0, bind_calls = 0, failed = 0;
         std::uint64_t hazard_binds = 0, hazard_waits = 0;  // slot-31 remaps bound after all earlier GPU work
         std::uint64_t cpu_pages_bound = 0;

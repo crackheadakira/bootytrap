@@ -113,8 +113,16 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
         for (const TitleMirror& m : g_mirrors) {
             if (va < m.va || va >= m.va + m.size) continue;
             const std::uint64_t offset = va - m.va;
-            if (slab && (m.mirror == m.title || mirror_in_arena(m.mirror))) return;
             const std::uint64_t src = reinterpret_cast<std::uint64_t>(m.title) + offset, n = std::min(size, m.size - offset);
+            // The range the copy reads, not the request: a view's size is often the 4 MiB cap, past the slab's end
+            const bool mirror_slab = slab || (n < size && rt::d3d12_xs::title_slab_backed(va, n));
+            if (mirror_slab && (m.mirror == m.title || mirror_in_arena(m.mirror))) return;
+            // DEBUG: the mirror copies that remain (sp504: 316 of 4 MiB, ~20 MB/s, read from VRAM)
+            BT_INFO_FIRST(16, "title memory", "mirror copy: 0x%llx + 0x%llx of mirror 0x%llx + 0x%llx (%s, mirror %s), "
+                          "requested 0x%llx\n", (unsigned long long)va, (unsigned long long)n,
+                          (unsigned long long)m.va, (unsigned long long)m.size, mirror_slab ? "slab" : "not slab",
+                          m.mirror == m.title ? "at its VA" : mirror_in_arena(m.mirror) ? "in the arena" : "own buffer",
+                          (unsigned long long)size);
             namespace ledger = bootytrap::copy_ledger;
             ledger::unguard(reinterpret_cast<const void*>(src), n);
             copy_readable(m.mirror + offset, src, n);

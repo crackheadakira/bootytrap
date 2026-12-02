@@ -55,6 +55,10 @@ struct GpuPages {
     void (*take_written)(std::vector<GpuPageEvent>& out);
     // Whether every page of [va, va + size) is title memory in a slab: what the GPU reads there is the title's bytes
     bool (*slab_backed)(std::uint64_t va, std::uint64_t size);
+    // Slot 31 maps the pool page the title maps at `dir_va` (g_stream_pool_map + index * 64 KiB): its memory, and
+    // `slab` when it is a pool page in a slab (BOOTYTRAP_POOL_SLABS), counted as mapped until pool_gpu_unmap
+    bool (*pool_gpu_map)(std::uint64_t dir_va, void*& section, std::uint64_t& offset, bool& slab);
+    void (*pool_gpu_unmap)(std::uint64_t dir_va);
 };
 
 void take_gpu_events(std::vector<GpuPageEvent>& out);
@@ -66,5 +70,9 @@ void take_gpu_written(std::vector<GpuPageEvent>& out);
 // a BVH streamed into a pool page whose window copy still held an older, rehydrated structure)
 void note_va_written(std::uint64_t va, std::size_t size);
 bool slab_backed(std::uint64_t va, std::uint64_t size);
+bool pool_gpu_map(std::uint64_t dir_va, void*& section, std::uint64_t& offset, bool& slab);
+void pool_gpu_unmap(std::uint64_t dir_va);
+// Pool pages with memory now (BOOTYTRAP_POOL_SLABS), in 64 KiB pages
+void pool_backed_pages(std::uint64_t& vram, std::uint64_t& gtt);
 
 }  // namespace rt::xmem

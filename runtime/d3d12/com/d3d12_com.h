@@ -260,6 +260,9 @@ bool device_supports_ray_tracing(ID3D12Device* device);
 // extension, or for a texture.
 HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const D3D12_RESOURCE_DESC& desc,
                                       REFIID riid, void** out);
+// A title texture in the console's layout sampled in place at its console address (Resource::create_in_place_image)
+HRESULT create_in_place_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle,
+                                std::uint64_t va, REFIID riid, void** out);
 // Gives a layer texture its console address (what its GetGPUVirtualAddress returns), for device slot 127.
 void set_resource_title_va(ID3D12Resource* resource, std::uint64_t va);
 // The VkAccelerationStructureKHR registered for `va` on `device`, or VK_NULL_HANDLE. For tests.

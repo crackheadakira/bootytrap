@@ -316,6 +316,28 @@ void pull_written_locked() {
 // slot 31's view, so the window does not bind it (binding imports, and an import commits every page of the slice).
 std::vector<std::pair<std::uint64_t, std::uint64_t>> g_gpu_unbound_ranges;  // begin, end
 
+// Slot 31's pages that are pool pages in slabs (BOOTYTRAP_POOL_SLABS), bound directly: page VA -> the pool page's
+// address at g_stream_pool_map, whose mapping count XMem keeps (its memory goes back when no view shows it)
+std::unordered_map<std::uint64_t, std::uint64_t> g_gpu_view_pool;
+
+// Whether slot 31 shows stream pool slab pages (bound directly) at every page of [va, va + size)
+bool gpu_view_pool_backed(std::uint64_t va, std::uint64_t size) {
+    constexpr std::uint64_t kPage = 0x10000;
+    if (!size) return false;
+    std::lock_guard lock(g_gpu_pages_mutex);
+    if (g_gpu_view_pool.empty()) return false;
+    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage)
+        if (!g_gpu_view_pool.count(page)) return false;
+    return true;
+}
+
+void drop_pool_page(std::uint64_t va) {
+    const auto it = g_gpu_view_pool.find(va);
+    if (it == g_gpu_view_pool.end()) return;
+    if (g_gpu_pages.pool_gpu_unmap) g_gpu_pages.pool_gpu_unmap(it->second);
+    g_gpu_view_pool.erase(it);
+}
+
 // A pool page is the page the title maps at pool_va + index * 64 KiB (it maps the whole pool there at setup), so the
 // GPU-only mapping shows that page's memory.
 void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::uint64_t pool_va,
@@ -345,6 +367,7 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                     g_gpu_view_events.push_back({va, nullptr, 0, g_gpu_view_direct.erase(va) != 0});
                     g_view_changed_for_textures.push_back(va);
                     g_gpu_view_pages.erase(va);
+                    drop_pool_page(va);
                     bootytrap::pool_access::note(false, va, false);  // DEBUG: BOOTYTRAP_POOL_ACCESS
                     bootytrap::pool_writes::note(false, va, false);
                     ++unmapped;
@@ -356,12 +379,20 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                 // every destination page, 2 null pages (above), 3 a range to skip. Type 1 was taken as incrementing
                 // before: a constant range longer than a page mapped the pool pages after its own (other data)
                 const std::uint64_t page = std::uint64_t(range.pool_page) + (range.kind == 0 ? i : 0);
+                const std::uint64_t dir_va = pool_va + page * kPage;
+                bool slab = false;
                 if ((range.kind != 0 && range.kind != 1) || page >= pool_pages ||
-                    !g_gpu_pages.backing(pool_va + page * kPage, section, offset)) {
+                    !(g_gpu_pages.pool_gpu_map ? g_gpu_pages.pool_gpu_map(dir_va, section, offset, slab)
+                                               : g_gpu_pages.backing(dir_va, section, offset))) {
                     ++missing;
                     continue;
                 }
-                if (const auto d = g_gpu_view_imported.find({section, offset}); d != g_gpu_view_imported.end()) {
+                drop_pool_page(va);  // what slot 31 showed there before
+                if (slab) {  // the title's own memory: bound where slot 31 maps it
+                    g_gpu_view_pool[va] = dir_va;
+                    g_gpu_view_events.push_back({va, section, offset, true});
+                    g_gpu_view_direct.insert(va);
+                } else if (const auto d = g_gpu_view_imported.find({section, offset}); d != g_gpu_view_imported.end()) {
                     g_gpu_view_events.push_back({va, d->second.first, d->second.second, true});
                     g_gpu_view_direct.insert(va);
                 } else {

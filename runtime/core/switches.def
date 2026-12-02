@@ -57,6 +57,8 @@ SWITCH(SUBMIT_STALL_MS, u64, "1000", diag, "With SUBMIT_STALL, milliseconds a ru
 SWITCH(POOL_CPU_WRITES, flag, "1", memory, "Watch the title's CPU writes to streaming pool pages the GPU also reads (read-only guards on the CPU view), so the window copies and GPU-view title textures follow them (Bink's movie frames; memory/pool_writes.h)")
 SWITCH(POOL_ACCESS, flag, "0", diag, "Guard the streaming pool pages the title maps for both the CPU and the GPU and log which code touches them (diag/pool_access.h); a diagnostic mode only")
 SWITCH(POOL_ACCESS_ARM_MS, u64, "5000", diag, "With POOL_ACCESS, milliseconds a page is mapped in both views before it is guarded (its loading done)")
+SWITCH(POOL_SLABS, str, "", memory, "Streaming pool pages in GPU memory slabs, backed when the title takes them and bound into the window directly (memory/pool_roles.h): gtt = all in GTT, roles = CPU+GPU pages in VRAM, CPU-only and granule pages in GTT; empty: one RAM section, copied for the GPU")
+SWITCH(TEXTURES_IN_PLACE, flag, "0", memory, "Sample title textures in the console's own tiling where the title put them, with no copy (needs BOOTYTRAP_POOL_SLABS or title memory slabs under them, patches/mesa/0001 and, under Wine, patches/wine/0004); refused shapes and formats are copied as before")
 SWITCH(GPU_TIME, str, "", diag, "GPU timestamps: 1 = per command buffer, draws = also at every command boundary")
 SWITCH(GPU_TIME_LOG_MS, f64, "50", diag, "With GPU_TIME, log command buffers that ran at least this many ms on the GPU")
 SWITCH(HEAP_DIFF, flag, "0", diag, "Debug builds: every 300th submit, log placed-heap slots differing from the arena")

@@ -595,6 +595,55 @@ HRESULT Resource::create_mirror_buffer(void* address) {
         device_.add_window_mirror(start, desc_.Width);
         return S_OK;
     }
+    // Slab memory the window cannot hold in one of its buffers (sp505: an 11 MiB buffer across a window buffer's end,
+    // copied 4 MiB at a time from a VRAM slab at ~20 MB/s): a sparse buffer of its own over the same slab pages
+    if (rt::d3d12_xs::title_slab_backed(start, desc_.Width) && vk.vkQueueBindSparse) {
+        constexpr VkDeviceSize kPage = DeviceState::Window::kPage;
+        const VkDeviceSize first = start & ~(kPage - 1), lead = start - first;
+        const VkDeviceSize pages = (lead + desc_.Width + kPage - 1) / kPage;
+        std::vector<VkSparseMemoryBind> binds;
+        bool all = true;
+        for (VkDeviceSize i = 0; i < pages && all; ++i) {
+            std::uint64_t memory = 0, offset = 0;
+            all = rt::d3d12_xs::title_slab_page(first + i * kPage, memory, offset);
+            const auto m = reinterpret_cast<VkDeviceMemory>(memory);
+            if (!all) break;
+            if (!binds.empty() && binds.back().memory == m && binds.back().memoryOffset + binds.back().size == offset) {
+                binds.back().size += kPage;
+                continue;
+            }
+            binds.push_back({i * kPage, kPage, m, offset, 0});
+        }
+        VkBufferCreateInfo sparse = device_.sparse_buffer_info(pages * kPage);
+        if (all && vk.vkCreateBuffer(device_.info.device, &sparse, nullptr, &buffer_) == VK_SUCCESS) {
+            {
+                std::lock_guard lock(device_.window.image_binds_mutex);
+                device_.window.buffer_binds.push_back({buffer_, std::move(binds)});
+            }
+            mapped_ = address;
+            va_ = start;
+            if (vk.vkGetBufferDeviceAddress) {
+                VkBufferDeviceAddressInfo bda{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+                bda.buffer = buffer_;
+                buffer_va_ = vk.vkGetBufferDeviceAddress(device_.info.device, &bda) + lead;
+                gpu_va_ = buffer_va_;
+            }
+            device_.log_va("title-placed buffer (slab pages, its own sparse buffer)", va_, desc_.Width);
+            bootytrap::ResourceBinding binding{};
+            binding.buffer = buffer_;
+            binding.buffer_offset = lead;
+            binding.size = desc_.Width;
+            binding.host = static_cast<const std::uint8_t*>(address);
+            binding.host_readable = true;
+            binding.va = va_;
+            device_.context->add_resource(id(), binding);
+            BT_INFO_FIRST(16, "d3d12", "title-placed buffer 0x%llx + 0x%llx on slab pages across a window buffer: its "
+                          "own sparse buffer over them, %llu pages\n", (unsigned long long)start,
+                          (unsigned long long)desc_.Width, (unsigned long long)pages);
+            return S_OK;
+        }
+        buffer_ = VK_NULL_HANDLE;
+    }
     const bool need_bda = device_.info.buffer_device_address || device_.arena.buffer != VK_NULL_HANDLE;
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = desc_.Width;
@@ -758,6 +807,100 @@ HRESULT Resource::create_sparse_image(const bootytrap::ResourceTiling& tiling) {
     binding_.simultaneous_access = true;
     binding_.sampled_in_general = true;
     device_.context->add_sparse_resource(id(), binding_, std::move(sparse));
+    return S_OK;
+}
+
+// patches/mesa/0001's structures: the image in a given Gfx9+ swizzle mode, and bound at a buffer's address + offset
+namespace {
+struct InPlaceSwizzle {
+    VkStructureType sType;
+    const void* pNext;
+    std::uint32_t swizzle_mode;
+};
+struct InPlaceBind {
+    VkStructureType sType;
+    const void* pNext;
+    VkBuffer buffer;
+    VkDeviceSize offset;
+};
+constexpr auto kInPlaceSwizzleType = static_cast<VkStructureType>(0x42545402);
+constexpr auto kInPlaceBindType = static_cast<VkStructureType>(0x42545403);
+constexpr VkDeviceSize kInPlaceMemoryBytes = 0x10000;
+}  // namespace
+
+HRESULT Resource::create_in_place_image(std::uint32_t swizzle, std::uint64_t va) {
+    auto& vk = device_.context->vk;
+    const Format format = device_.texture_format(desc_);
+    // Bytes the title wrote that the image reads as they are: no emulated format and no depth
+    if (!format.format || format.aspects != VK_IMAGE_ASPECT_COLOR_BIT || format.rgb96 || format.d24_as_float ||
+        format.r9g9b9e5_as_r32_uint)
+        return E_NOTIMPL;
+    const auto& window = device_.window;
+    const std::uint64_t buffer = va / DeviceState::Window::kBuffer, offset = va % DeviceState::Window::kBuffer;
+    if (buffer >= window.buffers.size()) return E_NOTIMPL;
+    const bool volume = desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    TextureCreateInfo create(desc_, format, false);
+    VkImageCreateInfo& info = create.info;
+    info.usage &= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    InPlaceSwizzle forced{kInPlaceSwizzleType, info.pNext, swizzle};
+    info.pNext = &forced;
+    if (FAILED(device_.check_image_support(info))) return E_NOTIMPL;
+    {
+        std::lock_guard lock(device_.staging_mutex);
+        if (!device_.in_place_memory) {
+            VkMemoryRequirements any{kInPlaceMemoryBytes, 1, ~0u};
+            device_.in_place_memory = device_.allocate(any, 0, 0, nullptr, false, nullptr);
+        }
+    }
+    if (!device_.in_place_memory) return E_NOTIMPL;
+    VkImage image = VK_NULL_HANDLE;
+    if (vk.vkCreateImage(device_.info.device, &info, nullptr, &image) != VK_SUCCESS) return E_NOTIMPL;
+    VkMemoryRequirements requirements{};
+    vk.vkGetImageMemoryRequirements(device_.info.device, image, &requirements);
+    // Past the end of the stand-in memory: a driver that ignores InPlaceBind refuses the bind
+    InPlaceBind at{kInPlaceBindType, nullptr, window.buffers[std::size_t(buffer)], offset};
+    VkBindImageMemoryInfo bind{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, &at};
+    bind.image = image;
+    bind.memory = device_.in_place_memory;
+    bind.memoryOffset = kInPlaceMemoryBytes;
+    if (offset % requirements.alignment || offset + requirements.size > DeviceState::Window::kBuffer ||
+        vk.vkBindImageMemory2(device_.info.device, 1, &bind) != VK_SUCCESS) {
+        static std::atomic<bool> told{false};
+        if (offset % requirements.alignment == 0 && offset + requirements.size <= DeviceState::Window::kBuffer &&
+            !told.exchange(true))
+            BT_WARN("d3d12", "in-place title textures refused by the driver: it needs patches/mesa/0001 and, under "
+                    "Wine, patches/wine/0004 (copies instead)\n");
+        vk.vkDestroyImage(device_.info.device, image, nullptr);
+        return E_NOTIMPL;
+    }
+    image_ = image;
+    format_ = format.format;
+    aspects_ = format.aspects;
+    image_address_ = device_.next_image_address.fetch_add(256);
+    {
+        std::lock_guard ids(g_image_ids_mutex);
+        g_image_ids[image_address_] = this;
+    }
+    bootytrap::ResourceBinding binding{};
+    binding.image = image_;
+    binding.typeless = format.typeless;
+    if (lists_srgb_twin(desc_, format.format)) binding.unorm_twin = srgb_storage_format(format.format);
+    binding.format = format.format;
+    binding.aspects = format.aspects;
+    binding.width = info.extent.width;
+    binding.height = info.extent.height;
+    binding.mip_levels = info.mipLevels;
+    binding.array_layers = info.arrayLayers;
+    binding.depth = volume ? info.extent.depth : 1;
+    binding.volume = volume;
+    binding.samples = 1;
+    binding.sampled = (info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+    // The title's bytes: a first use must not clear them, and the layer never writes them
+    binding.not_zeroed = true;
+    binding.simultaneous_access = true;
+    binding.sampled_in_general = device_.bindless != nullptr;
+    binding_ = binding;
+    device_.context->add_resource(id(), binding, VK_IMAGE_LAYOUT_UNDEFINED);
     return S_OK;
 }
 

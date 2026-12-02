@@ -191,6 +191,11 @@ public:
     // made only when the driver's tiling is the same (its tile shape, and its mip tail = the packed tail).
     HRESULT create_sparse_image(const bootytrap::ResourceTiling& tiling);
 
+    // A title texture sampled where the title put it (BOOTYTRAP_TEXTURES_IN_PLACE): an image in the console's swizzle
+    // mode bound at console VA `va` in the GPU window, no memory of its own (patches/mesa/0001, patches/wine/0004).
+    // E_NOTIMPL when the format, the placement or the driver does not allow it.
+    HRESULT create_in_place_image(std::uint32_t swizzle, std::uint64_t va);
+
     // A placed buffer is a range of the heap's arena memory: it has no VkBuffer of its own and its console VA is
     // where it sits in the arena. The arena is host-visible, so an upload or readback place maps that same range.
     HRESULT create_placed_buffer();

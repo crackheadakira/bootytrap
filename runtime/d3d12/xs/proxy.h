@@ -397,7 +397,11 @@ HRESULT proxy_create_resource(DeviceProxy* self, const D3D12_HEAP_PROPERTIES* he
 std::uint32_t title_swizzle(const D3D12_RESOURCE_DESC& title_desc);
 HRESULT create_sparse_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DESC& title_desc, std::uint64_t va,
                                     REFIID riid, void** out);
-void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc, ID3D12Resource* resource);
+void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc, ID3D12Resource* resource,
+                         bool in_place = false);
+bool gpu_view_pool_backed(std::uint64_t va, std::uint64_t size);
+HRESULT create_in_place_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DESC& title_desc, std::uint64_t va,
+                                      REFIID riid, void** out);
 void register_gpu_texture(std::uint64_t va, ID3D12Resource* resource);
 bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title_desc,
                              const D3D12_SHADER_RESOURCE_VIEW_DESC& srv, std::uint64_t va, std::uint64_t handle);

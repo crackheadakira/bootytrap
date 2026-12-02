@@ -552,13 +552,17 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
 
 void DeviceState::flush_image_binds(VkQueue queue) {
     std::vector<Window::ImageBinds> pending;
+    std::vector<Window::BufferBinds> buffers;
     {
         std::lock_guard lock(window.image_binds_mutex);
         pending.swap(window.image_binds);
+        buffers.swap(window.buffer_binds);
     }
-    if (pending.empty()) return;
+    if (pending.empty() && buffers.empty()) return;
     std::vector<VkSparseImageOpaqueMemoryBindInfo> infos;
     for (const auto& p : pending) infos.push_back({p.image, std::uint32_t(p.binds.size()), p.binds.data()});
+    std::vector<VkSparseBufferMemoryBindInfo> buffer_infos;
+    for (const auto& b : buffers) buffer_infos.push_back({b.buffer, std::uint32_t(b.binds.size()), b.binds.data()});
     const std::uint64_t wait = window.value, signal = window.value + 1;
     VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     timeline.waitSemaphoreValueCount = wait ? 1 : 0;
@@ -570,6 +574,8 @@ void DeviceState::flush_image_binds(VkQueue queue) {
     sparse.pWaitSemaphores = &window.progress;
     sparse.imageOpaqueBindCount = std::uint32_t(infos.size());
     sparse.pImageOpaqueBinds = infos.data();
+    sparse.bufferBindCount = std::uint32_t(buffer_infos.size());
+    sparse.pBufferBinds = buffer_infos.data();
     sparse.signalSemaphoreCount = 1;
     sparse.pSignalSemaphores = &window.progress;
     const VkResult result = context->vk.vkQueueBindSparse(queue, 1, &sparse, VK_NULL_HANDLE);
@@ -579,8 +585,8 @@ void DeviceState::flush_image_binds(VkQueue queue) {
     } else {
         ++window.failed;
         if (result == VK_ERROR_DEVICE_LOST) context->mark_device_lost();
-        BT_WARN("d3d12", "shared render targets: vkQueueBindSparse of %zu images failed (%d)\n", pending.size(),
-                int(result));
+        BT_WARN("d3d12", "shared render targets: vkQueueBindSparse of %zu images, %zu buffers failed (%d)\n",
+                pending.size(), buffers.size(), int(result));
     }
 }
 

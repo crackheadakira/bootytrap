@@ -1,5 +1,5 @@
 // One mip of a console-tiled texture (GFX10 SW_4KB_S or SW_64KB_D, no XOR) into linear rows, element for element as
-// d3d12/xs/gfx10_tiling.h's TiledSurface2D detiles it. One invocation per dword of an output row; rows are padded to
+// d3d12/xs/gfx10_tiling.h's TiledSurface2D detiles it, or of a linear one (rows `tiles_x` bytes apart) repacked. One invocation per dword of an output row; rows are padded to
 // whole dwords. Tail mips read their rectangle at (origin_x, origin_y) of the tail tile.
 #version 460
 #extension GL_EXT_buffer_reference : require
@@ -16,9 +16,9 @@ layout(push_constant) uniform Params {
     uvec2 destination;  // device address of the first row
     uint width, height;  // elements
     uint origin_x, origin_y;
-    uint tiles_x;        // tiles in a row of the tiled surface
+    uint tiles_x;        // tiles in a row of the tiled surface; linear: bytes from row to row
     uint log_bytes;      // log2 of the element size, 0..4
-    uint four_k;         // 1: SW_4KB_S (12 address bits), 0: SW_64KB_D (16)
+    uint four_k;         // 1: SW_4KB_S (12 address bits), 0: SW_64KB_D (16), 2: linear
     uint row_words;      // dwords in an output row
 } p;
 
@@ -41,6 +41,7 @@ int pattern(uint bit) { return p.four_k != 0u ? pattern_4k[p.log_bytes][bit] : p
 
 // Byte offset of element (x, y) of the tiled surface
 uint address(uint x, uint y) {
+    if (p.four_k == 2u) return y * p.tiles_x + (x << p.log_bytes);
     uint x_bits = 0u, y_bits = 0u, inner = 0u;
     const uint bits = tile_bits();
     for (uint bit = 0u; bit < bits; ++bit) {

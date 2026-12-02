@@ -1,6 +1,7 @@
 // Title textures: textures the title lays out in its own memory, their uploads, refresh and sparse backing.
 #include "d3d12/xs/proxy.h"
 #include "memory/readable.h"
+#include "memory/pool_roles.h"
 #include "diag/copy_ledger.h"
 #include "core/code_hooks.h"
 #include <cstring>
@@ -50,6 +51,8 @@ struct TitleTexture {
     ULONGLONG made_ms = 0;      // DEBUG, uncommitted: when
     std::uint32_t block_bytes = 0;  // DEBUG: the viewed object's block size (+8, KiB) when its view was made
     std::uint64_t handle = 0;       // DEBUG: the descriptor slot slot 70 wrote its view into
+    // Sampled where the title put it (BOOTYTRAP_TEXTURES_IN_PLACE): no fills, no refills, nothing to wait for
+    bool in_place = false;
 };
 
 std::uint64_t footprint_of(const TitleTexture& t) { return t.footprint ? t.footprint : t.size; }
@@ -162,6 +165,7 @@ private:
             if (page.first) by_page_.emplace(page, it);
     }
     void sort_in(iterator it) {
+        if (it->in_place) return;
         if (!it->ready) waiting_.emplace(&*it, it);
         else if (it->gpu_pages.empty()) cpu_.emplace(&*it, it);
     }
@@ -571,6 +575,17 @@ TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D1
     return t;
 }
 
+// A texture sampled in place: its entry is for the views and the overlap rules only
+TitleTexture make_in_place_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& desc, ID3D12Resource* resource,
+                                   std::uint32_t swizzle) {
+    TitleTexture t{va, rt::xg::tiled_size(desc, swizzle), desc, resource, nullptr};
+    t.swizzle = swizzle;
+    t.in_place = true;
+    t.ready = true;
+    t.made_ms = GetTickCount64();
+    return t;
+}
+
 unsigned subresource_count(const D3D12_RESOURCE_DESC& d) {
     const unsigned slices = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : std::max<unsigned>(d.DepthOrArraySize, 1);
     return std::max<unsigned>(d.MipLevels, 1) * slices;
@@ -659,12 +674,13 @@ bool gpu_detile_texture(const TitleTexture& t) {
     std::vector<d3d12::TextureDetile> detiles;
     for (unsigned sub = t.mip_offset; sub < subresource_count(t.desc); ++sub) {
         rt::xg::GpuDetile g;
-        if (!rt::xg::gpu_detile(t.desc, t.swizzle, sub, t.size, g)) {
+        if (t.swizzle ? !rt::xg::gpu_detile(t.desc, t.swizzle, sub, t.size, g)
+                      : !rt::xg::gpu_linear(t.desc, sub, t.size, g)) {
             bootytrap::stats::named("gpu_detile.skip_layout").fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         detiles.push_back({sub - t.mip_offset, t.va + g.offset, g.width, g.height, g.origin_x, g.origin_y, g.tiles_x,
-                           g.log_bytes, g.four_k ? 1u : 0u});
+                           g.log_bytes, g.linear ? 2u : g.four_k ? 1u : 0u});
     }
     if (detiles.empty()) return false;
     // A texture in the GPU-only view (slot 31) has its pages bound at its VA in the window, on reference; any other
@@ -691,8 +707,12 @@ void upload_title_texture(const TitleTexture& t) {
         const TitleTexture& t;
         ~Counted() { ledger::note(ledger::kTextureFill, t.size, t.gpu_pages.empty() ? t.va : 0); }
     } counted{t};
+    // On the GPU, from the window: tiled textures, and linear ones in slot 31's view. A slot 31 page is the title's
+    // own memory there only with BOOTYTRAP_POOL_SLABS; without, binding it imports it (sp493-sp497: 8-16k imported
+    // pages, loading at a crawl), and the CPU fills such a texture instead
     static const bool gpu = sw::get(sw::GPU_DETILE);
-    if (gpu && t.swizzle && gpu_detile_texture(t)) return;
+    const bool gpu_view = !t.gpu_pages.empty();
+    if (gpu && (gpu_view ? bootytrap::pool_roles::on() : t.swizzle != 0) && gpu_detile_texture(t)) return;
     if (t.gpu_pages.empty()) ledger::unguard(reinterpret_cast<const void*>(t.va), t.size);
     std::vector<std::uint8_t> gathered;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(t.va);
@@ -1081,6 +1101,37 @@ HRESULT create_sparse_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DES
     return hr;
 }
 
+// BOOTYTRAP_TEXTURES_IN_PLACE: a texture the GPU only reads, in a console swizzle mode RADV lays out the same way
+// (SW_4KB_S, SW_64KB_D; not a mipmapped 64 KiB array, which the console stores mip by mip), whose pages the window
+// shows as the title's own memory (the stream pool's GPU view with BOOTYTRAP_POOL_SLABS, or title memory slabs):
+// an image at its address (Resource::create_in_place_image), sampled there. E_NOTIMPL otherwise: the caller copies.
+HRESULT create_in_place_title_texture(ID3D12Device* real, const D3D12_RESOURCE_DESC& title_desc, std::uint64_t va,
+                                      REFIID riid, void** out) {
+    static const bool enabled = sw::get(sw::TEXTURES_IN_PLACE);
+    if (!enabled || !real || !va) return E_NOTIMPL;
+    constexpr std::uint32_t kGpuWritten = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (static_cast<std::uint32_t>(title_desc.Flags) & kGpuWritten || title_desc.SampleDesc.Count > 1) return E_NOTIMPL;
+    const std::uint32_t swizzle = title_swizzle(title_desc);
+    const bool volume = title_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    if (swizzle != 5 && swizzle != 10) return E_NOTIMPL;
+    if (volume ? swizzle != 5
+               : title_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                     (swizzle == 10 && title_desc.DepthOrArraySize > 1 && title_desc.MipLevels > 1))
+        return E_NOTIMPL;
+    D3D12_RESOURCE_DESC desc = title_desc;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    const std::uint64_t size = rt::xg::tiled_size(desc, swizzle);
+    if (!size || !(bootytrap::pool_roles::in_gpu_view(va, size) || title_slab_backed(va, size))) return E_NOTIMPL;
+    const HRESULT hr = d3d12::create_in_place_texture(real, desc, swizzle, va, riid, out);
+    static std::atomic<std::uint64_t> made{0}, refused{0};
+    const std::uint64_t n = (SUCCEEDED(hr) ? made : refused).fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0)
+        BT_INFO("d3d12_xs", "title textures in place: %llu made, %llu refused by the layer\n",
+                (unsigned long long)made.load(), (unsigned long long)refused.load());
+    return hr;
+}
+
 // Attached to a streamed texture as private data: released when the texture is destroyed, which is when the title
 // has freed it, and its entry goes then (sp40/sp41: an extra reference kept evicted textures alive, 6 GiB).
 // {7c1d2e44-5a9b-4f1e-b3a2-0d6e8c41f5a7}
@@ -1123,14 +1174,16 @@ private:
 };
 
 // A slot-133 texture: tracked (no reference: TitleTextureWatch) and filled like a slot-70 one.
-void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc, ID3D12Resource* resource) {
+void track_title_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& title_desc, ID3D12Resource* resource,
+                         bool in_place) {
     D3D12_RESOURCE_DESC desc = title_desc;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     std::uint64_t offset = 0, size = 0;
     std::uint32_t row = 0, slice = 0;
     if (!rt::xg::linear_subresource(desc, 0, offset, row, slice, size)) return;
     if (const std::uint64_t extent = rt::xg::linear_extent(desc)) size = extent;
-    TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
+    TitleTexture t = in_place ? make_in_place_texture(va, desc, resource, title_swizzle(title_desc))
+                              : make_title_texture(va, size, desc, resource, title_swizzle(title_desc));
     t.origin = 133;
     // No reference of ours: the title frees the texture by releasing it, and the watch drops the entry then.
     if (auto* watch = new (std::nothrow) TitleTextureWatch(resource)) {
@@ -1393,8 +1446,10 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
     if (!resource) {
         D3D12_RESOURCE_DESC sparse_desc = desc;
         sparse_desc.Layout = title_desc.Layout;  // the Xbox layout word: its swizzle mode
-        HRESULT hr = create_sparse_title_texture(self->real, sparse_desc, va, IID_PPV_ARGS(&resource));
-        if (SUCCEEDED(hr)) trim = 0;  // a sparse image has the whole chain
+        HRESULT hr = create_in_place_title_texture(self->real, sparse_desc, va, IID_PPV_ARGS(&resource));
+        const bool in_place = SUCCEEDED(hr);
+        if (!in_place) hr = create_sparse_title_texture(self->real, sparse_desc, va, IID_PPV_ARGS(&resource));
+        if (SUCCEEDED(hr)) trim = 0;  // a sparse or in-place image has the whole chain
         if (FAILED(hr)) {
             resource = nullptr;
             D3D12_HEAP_PROPERTIES heap{};
@@ -1420,7 +1475,8 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                     (unsigned long long)va, (unsigned long long)desc.Width, desc.Height, unsigned(desc.Format),
                     (unsigned long long)d3d12::image_address_of(resource));
         if (FAILED(hr)) return false;
-        TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc), trim);
+        TitleTexture t = in_place ? make_in_place_texture(va, desc, resource, title_swizzle(title_desc))
+                                  : make_title_texture(va, size, desc, resource, title_swizzle(title_desc), trim);
         t.origin = 70;
         t.owned = true;
         t.block_bytes = block_bytes;
