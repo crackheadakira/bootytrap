@@ -1,0 +1,108 @@
+--- a/src/amd/vulkan/radv_image.h
++++ b/src/amd/vulkan/radv_image.h
+@@ -51,6 +51,9 @@
+    bool support_comp_to_single;
+ 
+    struct radv_image_binding bindings[3];
++   /* Bootytrap: surface forced to this swizzle mode (radv_bootytrap.h) */
++   bool bt_force_swizzle;
++   uint8_t bt_swizzle_mode;
+    bool tc_compatible_cmask;
+ 
+    uint64_t clear_value_offset;
+--- a/src/amd/vulkan/radv_image.c
++++ b/src/amd/vulkan/radv_image.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include "radv_image.h"
++#include "radv_bootytrap.h"
+ #include "tools/radv_debug.h"
+ #include "tools/radv_rmv.h"
+ #include "util/u_atomic.h"
+@@ -1231,6 +1232,12 @@
+          image->planes[plane].surface.u.gfx9.swizzle_mode = image->planes[0].surface.u.gfx9.swizzle_mode;
+       }
+ 
++      if (image->bt_force_swizzle) {
++         image->planes[plane].surface.flags |= RADEON_SURF_FORCE_SWIZZLE_MODE | RADEON_SURF_DISABLE_DCC |
++                                                RADEON_SURF_NO_FMASK | RADEON_SURF_NO_HTILE;
++         image->planes[plane].surface.u.gfx9.swizzle_mode = image->bt_swizzle_mode;
++      }
++
+       radv_surface_init(pdev, &info, &image->planes[plane].surface);
+ 
+       if (plane == 0) {
+@@ -1430,6 +1437,12 @@
+    vk_image_init(&device->vk, &image->vk, pCreateInfo);
+ 
+    image->plane_count = vk_format_get_plane_count(format);
++   const struct radv_bootytrap_image_swizzle *bt_swizzle =
++      radv_bootytrap_find(pCreateInfo->pNext, RADV_BOOTYTRAP_STRUCTURE_TYPE_IMAGE_SWIZZLE);
++   if (bt_swizzle) {
++      image->bt_force_swizzle = true;
++      image->bt_swizzle_mode = bt_swizzle->swizzle_mode;
++   }
+    image->disjoint = image->plane_count > 1 && image->vk.create_flags & VK_IMAGE_CREATE_2_DISJOINT_BIT_KHR;
+ 
+    image->exclusive = image->vk.sharing_mode == VK_SHARING_MODE_EXCLUSIVE;
+@@ -1819,6 +1832,22 @@
+    for (uint32_t i = 0; i < bindInfoCount; ++i) {
+       VK_FROM_HANDLE(radv_device_memory, mem, pBindInfos[i].memory);
+       VK_FROM_HANDLE(radv_image, image, pBindInfos[i].image);
++      const struct radv_bootytrap_bind_image_buffer *bt_bind =
++         radv_bootytrap_find(pBindInfos[i].pNext, RADV_BOOTYTRAP_STRUCTURE_TYPE_BIND_IMAGE_BUFFER);
++      if (bt_bind) {
++         VK_FROM_HANDLE(radv_buffer, buffer, bt_bind->buffer);
++         VkMemoryRequirements2 bt_reqs = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
++         radv_GetImageMemoryRequirements2(
++            _device,
++            &(VkImageMemoryRequirementsInfo2){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
++                                              .image = pBindInfos[i].image},
++            &bt_reqs);
++         if (!buffer->bo || bt_bind->offset + bt_reqs.memoryRequirements.size > buffer->vk.size)
++            return vk_errorf(device, VK_ERROR_UNKNOWN, "Image does not fit in the buffer.\n");
++         radv_bind_image_memory(device, image, 0, buffer->bo, buffer->vk.device_address, bt_bind->offset,
++                                bt_reqs.memoryRequirements.size);
++         continue;
++      }
+       uint64_t offset = pBindInfos[i].memoryOffset;
+       VkBindMemoryStatus *status = (void *)vk_find_struct_const(&pBindInfos[i], BIND_MEMORY_STATUS);
+ 
+--- a/src/amd/vulkan/radv_bootytrap.h
++++ b/src/amd/vulkan/radv_bootytrap.h
+@@ -0,0 +1,34 @@
++/* Bootytrap: console-layout images placed in a sparse buffer's address range */
++#ifndef RADV_BOOTYTRAP_H
++#define RADV_BOOTYTRAP_H
++
++#include <stdint.h>
++#include <vulkan/vulkan_core.h>
++
++/* VkImageCreateInfo pNext: the image's surface in this Gfx9+ swizzle mode, no DCC/HTILE/FMASK */
++#define RADV_BOOTYTRAP_STRUCTURE_TYPE_IMAGE_SWIZZLE ((VkStructureType)0x42545402)
++struct radv_bootytrap_image_swizzle {
++   VkStructureType sType;
++   const void *pNext;
++   uint32_t swizzle_mode;
++};
++
++/* VkBindImageMemoryInfo pNext: the image bound at buffer's device address + offset (memory is ignored) */
++#define RADV_BOOTYTRAP_STRUCTURE_TYPE_BIND_IMAGE_BUFFER ((VkStructureType)0x42545403)
++struct radv_bootytrap_bind_image_buffer {
++   VkStructureType sType;
++   const void *pNext;
++   VkBuffer buffer;
++   VkDeviceSize offset;
++};
++
++static inline const void *
++radv_bootytrap_find(const void *chain, VkStructureType type)
++{
++   for (const VkBaseInStructure *s = chain; s; s = s->pNext)
++      if (s->sType == type)
++         return s;
++   return NULL;
++}
++
++#endif

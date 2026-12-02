@@ -80,3 +80,15 @@ unmaps the run to a placeholder and maps it again (whole, or split as `map_run` 
 
 Only `ntdll`'s Unix side changes: apply 0003, `make dlls/ntdll/all`, and replace `files/lib/wine/x86_64-unix/ntdll.so`
 in the Proton copy (`proton-11-alias`; the original is kept beside it as `ntdll.so.orig-0826`).
+
+## 0004: Bootytrap image structures reach the driver
+
+winevulkan rebuilds `pNext` chains from the structures it knows and drops the rest ("Unhandled sType"), and it
+dereferences the memory handle of `VkBindImageMemoryInfo` even when it is null. patches/mesa/0001's two structures
+(0x42545402, 0x42545403; no Wine handles inside) are copied through as they are, a null memory handle stays null, and
+win32u's `vkCreateImage` accepts the swizzle structure without a FIXME. `make_vulkan` changes, so run
+`cd dlls/winevulkan && python3 make_vulkan -x vk.xml -X video.xml` before building and replace
+all six files of 0001's table (the regenerated `include/wine/vulkan.h` is shared with win32u and winex11).
+
+Checked 2026-12-02: the mesa/0001 test program built for Windows reads back the same bytes under Proton as natively.
+The patched Proton copy is `~/Games/leonida-work/proton-11-inplace` (proton-11-alias + 0004).
