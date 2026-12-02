@@ -687,6 +687,57 @@ uint32_t __stdcall XSystemGetDeviceType() {
     return static_cast<uint32_t>(XSystemDeviceType::XboxScarlettAnaconda);
 }
 
+// The console OS's OEM registry key, which the title reads its device type from instead of XSystemGetDeviceType
+// (Sys_ConsoleDeviceType, RVA 0x55deb88: HKLM\...\OEM ConsoleModel, mapped 0x60 -> Lockhart, 0x64 -> Anaconda, 0x68
+// -> devkit). Missing, the title took the device for a PC (1). Served here from XSystemGetDeviceType's answer; every
+// other key goes to the host's registry. The key's handle is odd, which no real registry handle is.
+constexpr wchar_t kOemKey[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM";
+const HKEY kOemHandle = reinterpret_cast<HKEY>(std::uintptr_t(0x0B00710F));
+
+// ConsoleModel for a device type, 0 for none (a PC has no such key)
+DWORD console_model(uint32_t device_type) {
+    switch (static_cast<XSystemDeviceType>(device_type)) {
+    case XSystemDeviceType::XboxOne: return 0x10;
+    case XSystemDeviceType::XboxOneS: return 0x40;
+    case XSystemDeviceType::XboxOneX: return 0x50;
+    case XSystemDeviceType::XboxOneXDevkit: return 0x58;
+    case XSystemDeviceType::XboxScarlettLockhart: return 0x60;
+    case XSystemDeviceType::XboxScarlettAnaconda: return 0x64;
+    case XSystemDeviceType::XboxScarlettDevkit: return 0x68;
+    default: return 0;
+    }
+}
+
+LSTATUS __stdcall GameRegOpenKeyW(HKEY root, LPCWSTR subkey, PHKEY out) {
+    if (root == HKEY_LOCAL_MACHINE && subkey && _wcsicmp(subkey, kOemKey) == 0) {
+        if (!out) return ERROR_INVALID_PARAMETER;
+        if (!console_model(XSystemGetDeviceType())) return ERROR_FILE_NOT_FOUND;
+        *out = kOemHandle;
+        return ERROR_SUCCESS;
+    }
+    return RegOpenKeyW(root, subkey, out);
+}
+
+LSTATUS __stdcall GameRegQueryValueExW(HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE data,
+                                       LPDWORD size) {
+    if (key != kOemHandle) return RegQueryValueExW(key, name, reserved, type, data, size);
+    if (!name || _wcsicmp(name, L"ConsoleModel") != 0) return ERROR_FILE_NOT_FOUND;
+    if (data && !size) return ERROR_INVALID_PARAMETER;
+    if (type) *type = REG_DWORD;
+    const DWORD model = console_model(XSystemGetDeviceType());
+    if (!data) {
+        if (size) *size = sizeof(model);
+        return ERROR_SUCCESS;
+    }
+    const DWORD room = *size;
+    *size = sizeof(model);
+    if (room < sizeof(model)) return ERROR_MORE_DATA;
+    std::memcpy(data, &model, sizeof(model));
+    return ERROR_SUCCESS;
+}
+
+LSTATUS __stdcall GameRegCloseKey(HKEY key) { return key == kOemHandle ? ERROR_SUCCESS : RegCloseKey(key); }
+
 // HRESULT XSystemGetConsoleId(size_t consoleIdSize, char* consoleId, size_t* consoleIdUsed).
 // XSystemConsoleIdBytes is 39 (including the terminator). An offline PC has no console id, so this returns a
 // fixed placeholder of that length.
@@ -1456,6 +1507,9 @@ SHIM_TABLE(xgameruntime,
     XGR(XGameRuntimeInitialize),
     XGR(XGameRuntimeUninitialize),
     XGR(XSystemGetDeviceType),
+    {"advapi32.dll", "RegOpenKeyW", reinterpret_cast<void*>(&GameRegOpenKeyW)},
+    {"advapi32.dll", "RegQueryValueExW", reinterpret_cast<void*>(&GameRegQueryValueExW)},
+    {"advapi32.dll", "RegCloseKey", reinterpret_cast<void*>(&GameRegCloseKey)},
     XGR(XSystemGetConsoleId),
     XGR(XSystemGetAppMemoryUsageLimit),
     XGR(XSystemGetAppMemoryUsage),
