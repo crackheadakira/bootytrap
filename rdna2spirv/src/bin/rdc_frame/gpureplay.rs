@@ -10,17 +10,28 @@ use rdna2spirv::interp::{Module, Run, SharedMemory};
 use crate::gpu::{Gpu, Mirror};
 use crate::images::Images;
 use crate::model::Frame;
-use crate::run::{args, bind_set0, gpu_set0, group_config, local_size, module_words, parallel, push_words, report_images, Options};
+use crate::run::{
+    Options, args, bind_set0, gpu_set0, group_config, local_size, module_words, parallel,
+    push_words, report_images,
+};
 use crate::store::Store;
 
 // chunk -> pass name, from frame_events.tsv beside the export when there is one
 fn names(xml: &std::path::Path) -> HashMap<u64, String> {
-    let Some(dir) = xml.parent() else { return HashMap::new() };
-    let Ok(text) = std::fs::read_to_string(dir.join("frame_events.tsv")) else { return HashMap::new() };
+    let Some(dir) = xml.parent() else {
+        return HashMap::new();
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join("frame_events.tsv")) else {
+        return HashMap::new();
+    };
     text.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
-            let name = f.get(5)?.split(' ').next_back()?.trim_end_matches("_Wrapped");
+            let name = f
+                .get(5)?
+                .split(' ')
+                .next_back()?
+                .trim_end_matches("_Wrapped");
             Some((f.first()?.parse().ok()?, name.to_string()))
         })
         .collect()
@@ -32,7 +43,11 @@ pub fn replay_on_gpu(xml: PathBuf, o: Options, sample: u32) -> Result<(), String
     let frame: &'static Frame = Box::leak(Box::new(Frame::read(&xml)));
     let names = names(&xml);
     let mut wanted = Vec::new();
-    for d in frame.dispatches.iter().filter(|d| o.dispatches.contains(&d.at)) {
+    for d in frame
+        .dispatches
+        .iter()
+        .filter(|d| o.dispatches.contains(&d.at))
+    {
         if let Some(m) = frame.pipelines.get(&d.pipeline)
             && let Some(&b) = frame.module_code.get(m)
         {
@@ -82,10 +97,17 @@ pub fn replay_on_gpu(xml: PathBuf, o: Options, sample: u32) -> Result<(), String
             }
             None => d.groups,
         };
-        let wave = frame.pipeline_wave.get(&d.pipeline).copied().unwrap_or(o.wave);
+        let wave = frame
+            .pipeline_wave
+            .get(&d.pipeline)
+            .copied()
+            .unwrap_or(o.wave);
         let total = groups[0] * groups[1] * groups[2];
         let name = names.get(&at).cloned().unwrap_or_default();
-        println!("== chunk {at} {name}: {}x{}x{} groups of {}x{}x{}, wave {wave}", groups[0], groups[1], groups[2], size[0], size[1], size[2]);
+        println!(
+            "== chunk {at} {name}: {}x{}x{} groups of {}x{}x{}, wave {wave}",
+            groups[0], groups[1], groups[2], size[0], size[1], size[2]
+        );
         if total == 0 {
             summary.push((at, name, "no groups".to_string()));
             continue;
@@ -97,29 +119,65 @@ pub fn replay_on_gpu(xml: PathBuf, o: Options, sample: u32) -> Result<(), String
         let t1 = std::time::Instant::now();
         let results = parallel(0, n, |k| {
             let g = pick(k);
-            let mut cfg = group_config(threads, size, &o, &words, &buffers, &overlay, &store, &images);
+            let mut cfg = group_config(
+                threads, size, &o, &words, &buffers, &overlay, &store, &images,
+            );
             cfg.subgroup = wave;
-            cfg.workgroup_id = [g % groups[0], g / groups[0] % groups[1], g / (groups[0] * groups[1])];
+            // a spot check: about RDC_SAMPLE_STEPS lane steps per group (20M by default), not the replay's full budget
+            let budget: u64 = std::env::var("RDC_SAMPLE_STEPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20_000_000);
+            cfg.max_steps = (budget / threads.max(1) as u64).max(1000);
+            cfg.workgroup_id = [
+                g % groups[0],
+                g / groups[0] % groups[1],
+                g / (groups[0] * groups[1]),
+            ];
             cfg.num_workgroups = groups;
             let mut run = Run::new(&module, cfg);
             run.run().err()
         });
         let errors: Vec<String> = results.into_iter().filter_map(|r| r.1).collect();
         let interp_s = t1.elapsed().as_secs_f64();
+        // a sample that did not finish may be a loop that never ends: on the GPU that is a ring timeout and a full reset
+        // (chunk 138123, 2026-12-01), so such a dispatch stays off the GPU
+        if errors.iter().any(|e| e.contains("step limit")) {
+            println!(
+                "  {n}/{total} groups interpreted in {interp_s:.1} s: the sample hit the step limit, not run on the GPU"
+            );
+            summary.push((at, name, "skipped: interpreter step limit".to_string()));
+            continue;
+        }
         // the whole dispatch on the GPU
-        let set = gpu_set0(frame, &store, &images, set0, true)?;
+        let set = match gpu_set0(frame, &store, &images, set0, true) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("  not run on the GPU: {e}");
+                summary.push((at, name, format!("skipped: {e}")));
+                continue;
+            }
+        };
         // RDC_GPU_SLOTS=1: the slots the sample used
         if std::env::var("RDC_GPU_SLOTS").is_ok_and(|v| v == "1") {
             for v in &set.views {
                 let i = &set.images[v.2];
-                println!("  view {}[{}]: image {} {:?} fmt {} mips {}, view type {} fmt {} mips {}+{} layers {}+{}", v.0, v.1, i.id, i.extent, i.format, i.mips, v.3, v.4, v.5, v.6, v.7, v.8);
+                println!(
+                    "  view {}[{}]: image {} {:?} fmt {} mips {}, view type {} fmt {} mips {}+{} layers {}+{}",
+                    v.0, v.1, i.id, i.extent, i.format, i.mips, v.3, v.4, v.5, v.6, v.7, v.8
+                );
             }
             for s in &set.samplers {
-                println!("  sampler {}[{}]: mag {} min {} mip {} address {:?}", s.0, s.1, s.2, s.3, s.4, s.5);
+                println!(
+                    "  sampler {}[{}]: mag {} min {} mip {} address {:?}",
+                    s.0, s.1, s.2, s.3, s.4, s.5
+                );
             }
         }
         let t2 = std::time::Instant::now();
-        let image_out = dev.dispatch_mirror(&spirv, &words, wave, groups, &set, &mirror).map_err(|e| format!("chunk {at}: {e}"))?;
+        let image_out = dev
+            .dispatch_mirror(&spirv, &words, wave, groups, &set, &mirror)
+            .map_err(|e| format!("chunk {at}: {e}"))?;
         let gpu_s = t2.elapsed().as_secs_f64();
         // the memory the sample wrote, against what the GPU has there now
         let mut wrote: BTreeMap<u64, u32> = overlay.to_map().into_iter().collect();
@@ -136,13 +194,67 @@ pub fn replay_on_gpu(xml: PathBuf, o: Options, sample: u32) -> Result<(), String
             } else {
                 differ += 1;
                 if first.len() < 4 {
-                    first.push(format!("VA {:#x}: interpreter {v:08x} ({}) GPU {g:08x} ({})", a.wrapping_sub(base), f32::from_bits(v), f32::from_bits(g)));
+                    first.push(format!(
+                        "VA {:#x}: interpreter {v:08x} ({}) GPU {g:08x} ({})",
+                        a.wrapping_sub(base),
+                        f32::from_bits(v),
+                        f32::from_bits(g)
+                    ));
                 }
+            }
+        }
+        // RDC_GPU_MEMDUMP=<VA hex>,<dwords>,<dir>: a range as the GPU and the interpreter's sample have it (u32 LE;
+        // the interpreter's file holds 0xdeadbeef where the sample did not write)
+        if let Ok(spec) = std::env::var("RDC_GPU_MEMDUMP") {
+            let f: Vec<&str> = spec.split(',').collect();
+            if let (Some(va), Some(n), Some(dir)) = (f.first(), f.get(1), f.get(2))
+                && let (Ok(va), Ok(n)) = (
+                    u64::from_str_radix(va.trim_start_matches("0x"), 16),
+                    n.parse::<u64>(),
+                )
+            {
+                let (mut g, mut i) = (Vec::new(), Vec::new());
+                for k in 0..n {
+                    let a = base + va + 4 * k;
+                    g.extend(
+                        store
+                            .locate(a)
+                            .and_then(|(m, off)| mirror.word(m, off))
+                            .unwrap_or(0xdead_beef)
+                            .to_le_bytes(),
+                    );
+                    i.extend(wrote.get(&a).copied().unwrap_or(0xdead_beef).to_le_bytes());
+                }
+                let _ = std::fs::write(std::path::Path::new(dir).join(format!("{at}.gpu.mem")), g);
+                let _ = std::fs::write(
+                    std::path::Path::new(dir).join(format!("{at}.interp.mem")),
+                    i,
+                );
             }
         }
         wrote.clear();
         let (img_same, img_differ) = report_images(&images, Some(&set), &image_out);
         for (id, bytes) in image_out {
+            // RDC_GPU_IMAGE_DUMP=<image id>,<dir>: that image's bytes as the GPU left them, after each dispatch
+            if let Ok(spec) = std::env::var("RDC_GPU_IMAGE_DUMP")
+                && let Some((want, dir)) = spec.split_once(',')
+                && want.parse::<u64>().ok() == Some(id)
+            {
+                let _ = std::fs::write(
+                    std::path::Path::new(dir).join(format!("{at}_{id}.gpu.raw")),
+                    &bytes,
+                );
+            }
+            // NaN or infinity in what the GPU left in a float image
+            if let Some(img) = frame.images.get(&id) {
+                let (bad, all) = crate::images::nonfinite_texels(img.format, &bytes);
+                if bad > 0 {
+                    println!(
+                        "  GPU image {id} (format {}): {bad} of {all} texels non-finite",
+                        img.format
+                    );
+                }
+            }
             images.restore(id, bytes);
         }
         let verdict = if !errors.is_empty() {
@@ -150,12 +262,20 @@ pub fn replay_on_gpu(xml: PathBuf, o: Options, sample: u32) -> Result<(), String
         } else if differ + img_differ == 0 {
             "match".to_string()
         } else {
-            format!("DIFFER: memory {differ} of {} dwords, images {img_differ} of {} texels", same + differ, img_same + img_differ)
+            format!(
+                "DIFFER: memory {differ} of {} dwords, images {img_differ} of {} texels",
+                same + differ,
+                img_same + img_differ
+            )
         };
         println!(
             "  {n}/{total} groups interpreted in {interp_s:.1} s, GPU {gpu_s:.2} s, {:.1} s in all; memory {same} match, {differ} differ{}; images {img_same} match, {img_differ} differ",
             t0.elapsed().as_secs_f64(),
-            if unbacked > 0 { format!(", {unbacked} outside the mirror") } else { String::new() }
+            if unbacked > 0 {
+                format!(", {unbacked} outside the mirror")
+            } else {
+                String::new()
+            }
         );
         for f in first {
             println!("    {f}");
