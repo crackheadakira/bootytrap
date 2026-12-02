@@ -12,7 +12,17 @@ std::FILE* texture_backing_trace() {
     return file.get();
 }
 std::shared_mutex g_mirrors_mutex;
-std::vector<TitleMirror> g_mirrors;
+std::map<std::uint64_t, TitleMirror> g_mirrors;
+
+// Mirrors rarely overlap: a few entries below the nearest start are enough
+const TitleMirror* find_title_mirror(std::uint64_t va) {
+    auto it = g_mirrors.upper_bound(va);
+    for (int i = 0; i < 8 && it != g_mirrors.begin(); ++i) {
+        --it;
+        if (va < it->second.va + it->second.size) return &it->second;
+    }
+    return nullptr;
+}
 }  // namespace vkd
 
 thread_local bool t_formats_from_targets = false;
@@ -44,7 +54,12 @@ void texture_accounting(std::uint64_t (&bytes)[5], std::uint64_t (&count)[5], co
 
 void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint8_t* title, std::uint8_t* mirror) {
     std::unique_lock lock(g_mirrors_mutex);
-    g_mirrors.push_back({va, size, title, mirror});
+    g_mirrors[va] = {va, size, title, mirror};
+}
+
+void forget_title_mirror(std::uint64_t va, const std::uint8_t* mirror) {
+    std::unique_lock lock(g_mirrors_mutex);
+    if (const auto it = g_mirrors.find(va); it != g_mirrors.end() && it->second.mirror == mirror) g_mirrors.erase(it);
 }
 
 // DEBUG: the 64 KiB pages submissions read as memory (buffer bindings and descriptors), for the residency report.
@@ -110,8 +125,8 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
     if (!slab) note_outside_slabs(va, size);
     {
         std::shared_lock lock(g_mirrors_mutex);
-        for (const TitleMirror& m : g_mirrors) {
-            if (va < m.va || va >= m.va + m.size) continue;
+        if (const TitleMirror* found = find_title_mirror(va)) {
+            const TitleMirror& m = *found;
             const std::uint64_t offset = va - m.va;
             const std::uint64_t src = reinterpret_cast<std::uint64_t>(m.title) + offset, n = std::min(size, m.size - offset);
             // The range the copy reads, not the request: a view's size is often the 4 MiB cap, past the slab's end
@@ -341,88 +356,112 @@ void set_written_query(WrittenQuery query) { g_written_query.store(query, std::m
 
 namespace vkd {
 std::mutex g_upload_mutex;
-std::uint8_t* g_upload_base = nullptr;
+std::uint8_t* g_upload_base = nullptr;  // the region bump-allocated now
 std::size_t g_upload_next = 0;
-std::multimap<std::size_t, std::uint8_t*> g_upload_free;  // returned blocks by size
-std::size_t g_upload_region = 0;  // what was found: 64 MiB, or less where the address space has no such range
+std::size_t g_upload_region = 0;  // its size: 16 MiB, or less where the address space has no such range
+std::size_t g_upload_total = 0;   // all regions made
+std::map<std::uint8_t*, std::size_t> g_upload_free;  // returned blocks by address, neighbours merged
 }  // namespace vkd
 
-void* title_upload_block(std::size_t bytes) {
-    bytes = (bytes + 0xffff) & ~std::size_t(0xffff);
-    std::lock_guard lock(g_upload_mutex);
-    if (const auto it = g_upload_free.lower_bound(bytes); it != g_upload_free.end()) {
-        std::uint8_t* p = it->second;
-        const std::size_t have = it->first;
-        g_upload_free.erase(it);
-        if (have > bytes) g_upload_free.emplace(have - bytes, p + bytes);
-        return p;
+namespace {
+// A new region in the window's range (the caller holds g_upload_mutex): false when the address space has none
+bool new_upload_region() {
+    g_upload_base = nullptr;
+    g_upload_next = 0;
+    g_upload_region = 0;
+    DeviceState* state = g_arena_state;
+    if (!state || !state->window.size) return false;
+    // The highest free range in [floor, top), found by walking the address space.
+    std::uint64_t largest = 0;
+    const auto highest_free = [&](std::uint64_t floor, std::uint64_t top, std::size_t want) -> std::uint64_t {
+        std::uint64_t best = 0;
+        MEMORY_BASIC_INFORMATION mbi{};
+        for (std::uint64_t at = floor; at < top;) {
+            if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
+            const std::uint64_t base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
+            const std::uint64_t end = std::min<std::uint64_t>(base + mbi.RegionSize, top);
+            if (mbi.State == MEM_FREE) {
+                const std::uint64_t start = (std::max(base, floor) + 0xffff) & ~0xffffull;
+                if (end > start) largest = std::max(largest, end - start);
+                if (end > start && end - start >= want) best = (end - want) & ~0xffffull;
+            }
+            if (end <= at) break;
+            at = end;
+        }
+        return best;
+    };
+    // Above 4 GiB the window binds referenced CPU pages; the title reserves all of it in practice (sp67: no free
+    // 64 MiB between 4 and 76 GiB). Below 4 GiB the arena copies referenced title memory to the same VA
+    // (sync_title_arena), and the layer's own arena ranges are reserved in the address space, so a free range
+    // there collides with nothing.
+    const std::uint64_t high = std::max<std::uint64_t>(state->window.arena_bound, 0x100000000ull);
+    // First where Wine puts it: any committed memory inside the window works, below 4 GiB through the arena's copy
+    // of referenced title memory (sync_title_arena), above it through the window's CPU pages (sp71: a range the
+    // walk below reported free could not be allocated, as Wine keeps reserved areas it shows as free).
+    for (const std::size_t want : {std::size_t(16) << 20, std::size_t(4) << 20, std::size_t(1) << 20}) {
+        void* p = VirtualAlloc(nullptr, want, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) continue;
+        const auto at = reinterpret_cast<std::uint64_t>(p);
+        if (at >= 0x10000 && at + want <= state->window.size) {
+            g_upload_base = static_cast<std::uint8_t*>(p);
+            g_upload_region = want;
+            break;
+        }
+        VirtualFree(p, 0, MEM_RELEASE);
+    }
+    // Smaller regions where the space is fragmented (sp68: no free 64 MiB below 4 GiB either); the BVH
+    // builder asks for count * 40 bytes.
+    for (const std::size_t want : {std::size_t(64) << 20, std::size_t(16) << 20, std::size_t(4) << 20,
+                                   std::size_t(1) << 20}) {
+        if (g_upload_base) break;
+        std::uint64_t at = highest_free(high, state->window.size, want);
+        if (!at) at = highest_free(0x10000ull, std::min<std::uint64_t>(state->arena.size, 0x100000000ull), want);
+        if (!at) continue;
+        g_upload_base = static_cast<std::uint8_t*>(
+            VirtualAlloc(reinterpret_cast<void*>(at), want, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (g_upload_base) {
+            g_upload_region = want;
+            break;
+        }
     }
     if (!g_upload_base) {
-        DeviceState* state = g_arena_state;
-        if (!state || !state->window.size) return nullptr;
-        // The highest free range in [floor, top), found by walking the address space.
-        std::uint64_t largest = 0;
-        const auto highest_free = [&](std::uint64_t floor, std::uint64_t top, std::size_t want) -> std::uint64_t {
-            std::uint64_t best = 0;
-            MEMORY_BASIC_INFORMATION mbi{};
-            for (std::uint64_t at = floor; at < top;) {
-                if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
-                const std::uint64_t base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
-                const std::uint64_t end = std::min<std::uint64_t>(base + mbi.RegionSize, top);
-                if (mbi.State == MEM_FREE) {
-                    const std::uint64_t start = (std::max(base, floor) + 0xffff) & ~0xffffull;
-                    if (end > start) largest = std::max(largest, end - start);
-                    if (end > start && end - start >= want) best = (end - want) & ~0xffffull;
-                }
-                if (end <= at) break;
-                at = end;
-            }
-            return best;
-        };
-        // Above 4 GiB the window binds referenced CPU pages; the title reserves all of it in practice (sp67: no free
-        // 64 MiB between 4 and 76 GiB). Below 4 GiB the arena copies referenced title memory to the same VA
-        // (sync_title_arena), and the layer's own arena ranges are reserved in the address space, so a free range
-        // there collides with nothing.
-        const std::uint64_t high = std::max<std::uint64_t>(state->window.arena_bound, 0x100000000ull);
-        // First where Wine puts it: any committed memory inside the window works, below 4 GiB through the arena's copy
-        // of referenced title memory (sync_title_arena), above it through the window's CPU pages (sp71: a range the
-        // walk below reported free could not be allocated, as Wine keeps reserved areas it shows as free).
-        for (const std::size_t want : {std::size_t(16) << 20, std::size_t(4) << 20, std::size_t(1) << 20}) {
-            void* p = VirtualAlloc(nullptr, want, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            if (!p) continue;
-            const auto at = reinterpret_cast<std::uint64_t>(p);
-            if (at >= 0x10000 && at + want <= state->window.size) {
-                g_upload_base = static_cast<std::uint8_t*>(p);
-                g_upload_region = want;
-                break;
-            }
-            VirtualFree(p, 0, MEM_RELEASE);
-        }
-        // Smaller regions where the space is fragmented (sp68: no free 64 MiB below 4 GiB either); the BVH
-        // builder asks for count * 40 bytes.
-        for (const std::size_t want : {std::size_t(64) << 20, std::size_t(16) << 20, std::size_t(4) << 20,
-                                       std::size_t(1) << 20}) {
-            if (g_upload_base) break;
-            std::uint64_t at = highest_free(high, state->window.size, want);
-            if (!at) at = highest_free(0x10000ull, std::min<std::uint64_t>(state->arena.size, 0x100000000ull), want);
-            if (!at) continue;
-            g_upload_base = static_cast<std::uint8_t*>(
-                VirtualAlloc(reinterpret_cast<void*>(at), want, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-            if (g_upload_base) {
-                g_upload_region = want;
-                break;
-            }
-        }
-        if (!g_upload_base) {
-            BT_WARN("d3d12", "console list upload memory: no free 1 MiB range below the window's end (0x%llx); the "
-                    "largest free range seen is 0x%llx bytes\n", (unsigned long long)state->window.size,
-                    (unsigned long long)largest);
+        BT_WARN("d3d12", "console list upload memory: no free 1 MiB range below the window's end (0x%llx); the "
+                "largest free range seen is 0x%llx bytes\n", (unsigned long long)state->window.size,
+                (unsigned long long)largest);
+        return false;
+    }
+    g_upload_total += g_upload_region;
+    BT_INFO("d3d12", "console list upload memory: %zu MiB at %p (%zu MiB in all)\n", g_upload_region >> 20,
+            g_upload_base, g_upload_total >> 20);
+    rt::memory::note_title_allocation(g_upload_base, g_upload_region, rt::memory::Owner::layer);
+    return true;
+}
+}  // namespace
+
+// Blocks for console list slot 148 (the BVH builder's records), given back at their list's Reset. A region that runs
+// out is followed by another (sp507: 16 MiB ran out at a location change, slot 148 returned null and the BVH builder
+// wrote through it), up to kUploadLimit in all.
+void* title_upload_block(std::size_t bytes) {
+    constexpr std::size_t kUploadLimit = std::size_t(256) << 20;
+    bytes = (bytes + 0xffff) & ~std::size_t(0xffff);
+    std::lock_guard lock(g_upload_mutex);
+    for (auto it = g_upload_free.begin(); it != g_upload_free.end(); ++it) {
+        if (it->second < bytes) continue;
+        std::uint8_t* p = it->first;
+        const std::size_t have = it->second;
+        g_upload_free.erase(it);
+        if (have > bytes) g_upload_free.emplace(p + bytes, have - bytes);
+        return p;
+    }
+    if (!g_upload_base || g_upload_next + bytes > g_upload_region) {
+        if (g_upload_base && g_upload_next < g_upload_region)
+            g_upload_free.emplace(g_upload_base + g_upload_next, g_upload_region - g_upload_next);
+        if (g_upload_total + bytes > kUploadLimit || !new_upload_region() || bytes > g_upload_region) {
+            BT_WARN_FIRST(8, "d3d12", "console list upload memory: no room for %zu KiB (%zu MiB in all)\n",
+                          bytes >> 10, g_upload_total >> 20);
             return nullptr;
         }
-        BT_INFO("d3d12", "console list upload memory: %zu MiB at %p\n", g_upload_region >> 20, g_upload_base);
-        rt::memory::note_title_allocation(g_upload_base, g_upload_region, rt::memory::Owner::layer);
     }
-    if (g_upload_next + bytes > g_upload_region) return nullptr;
     std::uint8_t* p = g_upload_base + g_upload_next;
     g_upload_next += bytes;
     return p;
@@ -495,7 +534,19 @@ void release_title_upload_block(void* block, std::size_t bytes) {
     if (!block) return;
     bytes = (bytes + 0xffff) & ~std::size_t(0xffff);
     std::lock_guard lock(g_upload_mutex);
-    g_upload_free.emplace(bytes, static_cast<std::uint8_t*>(block));
+    auto [it, fresh] = g_upload_free.emplace(static_cast<std::uint8_t*>(block), bytes);
+    if (!fresh) return;
+    if (const auto next = std::next(it); next != g_upload_free.end() && it->first + it->second == next->first) {
+        it->second += next->second;
+        g_upload_free.erase(next);
+    }
+    if (it != g_upload_free.begin()) {
+        const auto prev = std::prev(it);
+        if (prev->first + prev->second == it->first) {
+            prev->second += it->second;
+            g_upload_free.erase(it);
+        }
+    }
 }
 
 namespace vkd {

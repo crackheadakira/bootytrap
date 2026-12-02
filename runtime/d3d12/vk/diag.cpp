@@ -16,14 +16,14 @@ VaInfo classify_va(std::uint64_t va, std::uint64_t) {
     info.va = va;
     {
         std::shared_lock lock(g_mirrors_mutex);
-        for (const TitleMirror& m : g_mirrors)
-            if (va >= m.va && va < m.va + m.size) {
-                info.kind = VaKind::mirror;
-                info.gpu = mirror_in_arena(m.mirror) ? Source::arena : Source::window_slot;
-                info.base = m.va;
-                info.size = m.size;
-                return info;
-            }
+        if (const TitleMirror* found = find_title_mirror(va)) {
+            const TitleMirror& m = *found;
+            info.kind = VaKind::mirror;
+            info.gpu = mirror_in_arena(m.mirror) ? Source::arena : Source::window_slot;
+            info.base = m.va;
+            info.size = m.size;
+            return info;
+        }
     }
     {
         std::lock_guard lock(g_title_arena_mutex);
@@ -120,7 +120,7 @@ void residency_report() {
     std::uint64_t mirror_bytes = 0, mirror_referenced = 0;
     {
         std::shared_lock lock(g_mirrors_mutex);
-        for (const TitleMirror& m : g_mirrors) {
+        for (const auto& [va, m] : g_mirrors) {
             mirror_bytes += m.size;
             for (std::uint64_t page = m.va & ~(kPage - 1); page < m.va + m.size; page += kPage)
                 mirror_referenced += referenced.count(page);

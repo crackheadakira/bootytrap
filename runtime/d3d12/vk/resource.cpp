@@ -327,6 +327,7 @@ Resource::~Resource() {
     if (image_address_) device_.forget_image(image_address_);
     device_.context->remove_resource(id());
     if (window_mirror_) device_.remove_window_mirror(va_);
+    if (title_mirror_) forget_title_mirror(va_, static_cast<const std::uint8_t*>(mapped_));
     if (!title_tiles_.empty()) {  // its pool tiles go back, after the quarantine (title_tiles)
         std::lock_guard lock(device_.staging_mutex);
         for (const auto& [index, slot] : title_tiles_) device_.tile_pool.quarantine.push_back({device_.tile_pool.calls, slot});
@@ -573,6 +574,7 @@ HRESULT Resource::create_mirror_buffer(void* address) {
         binding.host_readable = true;
         device_.log_va("title-placed buffer (mirrored in the arena)", va_, desc_.Width);
         device_.context->add_resource(id(), binding);
+        title_mirror_ = true;
         register_title_mirror(start, desc_.Width, static_cast<const std::uint8_t*>(address),
                               static_cast<std::uint8_t*>(mapped_));
         return S_OK;
@@ -697,6 +699,7 @@ HRESULT Resource::create_mirror_buffer(void* address) {
     binding.host_readable = true;
     binding.va = va_;
     device_.context->add_resource(id(), binding);
+    title_mirror_ = true;
     register_title_mirror(start, desc_.Width, static_cast<const std::uint8_t*>(address),
                           static_cast<std::uint8_t*>(mirror));
     return S_OK;

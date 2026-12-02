@@ -378,6 +378,7 @@ private:
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
     DeviceState::PoolAllocation pooled_;  // a committed texture's range of the image pool (memory_ then null)
     bool window_mirror_ = false;  // a window range whose pages are copied in on reference (create_mirror_buffer)
+    bool title_mirror_ = false;  // registered as a title mirror (register_title_mirror)
     VkMemoryPropertyFlags memory_flags_ = 0;
     VkAccelerationStructureKHR accel_ = VK_NULL_HANDLE;
     void* mapped_ = nullptr;
