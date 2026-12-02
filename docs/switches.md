@@ -49,6 +49,10 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_FREEZE_EXIT` | flag | `1` | End the run after writing a freeze package (0 keeps it running) |
 | `BOOTYTRAP_FREEZE_MS` | u64 | `30000` | Milliseconds without a present before a freeze package is written (0 off) |
 | `BOOTYTRAP_GPU_MARKERS` | flag | `0` | Breadcrumb markers in every replayed list; on device loss, report unfinished lists |
+| `BOOTYTRAP_GPU_MARKERS_ARGS` | flag | `1` | With GPU markers, copy each indirect dispatch's group counts behind a wait for all earlier GPU work (0: no copy, no wait; the markers then leave indirect dispatch ordering as without them) |
+| `BOOTYTRAP_GPU_MARKERS_LISTS` | flag | `0` | GPU markers only at the start and end of each list, none per command: the device-lost report names the lists each queue had started (for faults the per-command writes hide) |
+| `BOOTYTRAP_GPU_MARKERS_TOP` | flag | `0` | GPU markers written when each command is issued (top of pipe), not when it finishes: breadcrumbs without an end-of-pipe event per command; the device-lost report then names issued commands |
+| `BOOTYTRAP_GPU_MARKERS_WRITES` | flag | `1` | With GPU markers, write the breadcrumbs on the GPU (0: all marker bookkeeping and watch threads on the CPU, no GPU writes; the device-lost report then knows nothing) |
 | `BOOTYTRAP_GPU_TIME` | str | unset | GPU timestamps: 1 = per command buffer, draws = also at every command boundary |
 | `BOOTYTRAP_GPU_TIME_LOG_MS` | f64 | `50` | With GPU_TIME, log command buffers that ran at least this many ms on the GPU |
 | `BOOTYTRAP_HEAP_DIFF` | flag | `0` | Debug builds: every 300th submit, log placed-heap slots differing from the arena |
@@ -56,14 +60,21 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_LABEL_TRACE` | str | unset | Label trace: 1 = every list's label writes and held batches, held = held batches only |
 | `BOOTYTRAP_LIST_TRACE` | str | unset | <first>,<count>: log every list call whose global sequence number is in that window |
 | `BOOTYTRAP_LOG` | str | `debug` | Runtime log floor: error, warn, info or debug |
+| `BOOTYTRAP_LOG_NAN_SEEDS` | flag | `0` | Log each 3D float texture at creation: placement, zeroing and NaN values in its starting memory |
 | `BOOTYTRAP_LOG_TITLE_TARGETS` | flag | `0` | Log each GPU-written texture placed at title memory and whether it is shared |
+| `BOOTYTRAP_ORDER_TRACE` | str | unset | Pipeline-name parts (comma list): log the order draws, dispatches, clears and label waits/writes reach the queues |
+| `BOOTYTRAP_ORDER_TRACE_MAX` | u64 | `4000` | Most lines ORDER_TRACE writes |
 | `BOOTYTRAP_PE_SAMPLE_HZ` | u64 | `0` | PE stack sampler rate in samples per second (0 off) |
+| `BOOTYTRAP_POOL_ACCESS` | flag | `0` | Guard the streaming pool pages the title maps for both the CPU and the GPU and log which code touches them (diag/pool_access.h); a diagnostic mode only |
+| `BOOTYTRAP_POOL_ACCESS_ARM_MS` | u64 | `5000` | With POOL_ACCESS, milliseconds a page is mapped in both views before it is guarded (its loading done) |
 | `BOOTYTRAP_REPORTS` | flag | `0` | Periodic diagnostic reports: boot timeline, memory/VRAM sampler, texture and window breakdowns, compile waits, pad output histogram |
 | `BOOTYTRAP_RESIDENCY_REPORT` | flag | `0` | Log the layer's residency report every 10 s |
 | `BOOTYTRAP_SKIP_INT3` | flag | `0` | With --trace: log each guest int3 once per address and step over it |
 | `BOOTYTRAP_STACKS` | str | unset | Seconds after launch (comma list) to print every thread's unwound stack |
 | `BOOTYTRAP_STALL_MS` | u64 | `2000` | Milliseconds the oldest unfinished GPU list may stand still before a stall dump (min 50) |
 | `BOOTYTRAP_STOP_AT` | str | unset | End the run at a package: bvh (before the first bvh/ list) or a package name (label-hold) |
+| `BOOTYTRAP_SUBMIT_STALL` | flag | `0` | A stall watch per submission without GPU markers: a submission with its waits met and still running after SUBMIT_STALL_MS is logged once with the words run-game.sh dumps waves on; also how many submissions are in flight |
+| `BOOTYTRAP_SUBMIT_STALL_MS` | u64 | `1000` | With SUBMIT_STALL, milliseconds a running submission may take before it is reported (min 100) |
 | `BOOTYTRAP_TEXDUMP` | str | `0` | Debug builds: 1 = first 512x512 GPU-view textures detiled, 2 = first 64 fills of any |
 | `BOOTYTRAP_TEXTURE_BACKING` | str | unset | File to trace title-placed buffers whose pages could not be imported |
 | `BOOTYTRAP_XMEM_BUDGET` | flag | `0` | Every 10 s, log committed GPU-visible title memory by protection and attributes |
@@ -117,17 +128,20 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_HOST_IMPORT` | flag | `0` | Import title pages as host-pointer buffers instead of mirroring them |
 | `BOOTYTRAP_NO_WRITE_WATCH` | flag | `0` | Do not add write watches to title allocations (copy paths copy whole ranges) |
 | `BOOTYTRAP_PAGE_HAZARD` | flag | `1` | Slot-31 page maps without NO_HAZARD wait for prior GPU work before binding |
+| `BOOTYTRAP_POOL_CPU_WRITES` | flag | `1` | Watch the title's CPU writes to streaming pool pages the GPU also reads (read-only guards on the CPU view), so the window copies and GPU-view title textures follow them (Bink's movie frames; memory/pool_writes.h) |
 | `BOOTYTRAP_RETIRED_KEYS_ALIAS` | flag | `0` | A title texture replaced at its address keeps its T# keys, pointed at the replacement (the console T# reads what is there now) |
 | `BOOTYTRAP_ROOT_VIEW_CLIP` | flag | `0` | Copy for a root view or a table's buffer descriptor only the title memory at its VA (cut at the allocation's end), not a flat 64 KiB / 4 MiB |
+| `BOOTYTRAP_ROOT_VIEW_DEFER` | flag | `0` | Sync a root CBV/SRV/UAV at the next draw or dispatch, only when the root signature bound then declares it, not when it is set |
 | `BOOTYTRAP_SHARED_TARGETS` | flag | `1` | GPU-written textures on slab pages share them (0: own memory) |
 | `BOOTYTRAP_SLAB_HEAPS` | str | unset | gtt: put every title memory slab in GTT (default: coherent in GTT, rest in VRAM) |
 | `BOOTYTRAP_SPARSE_TEXTURES` | flag | `1` | Make qualifying title textures sparse images bound page by page |
 | `BOOTYTRAP_TABLE_EXTENTS_EXACT` | flag | `0` | Copy a bound descriptor table as far as the shaders that use it read (index table_extents), the 64-descriptor floor only where that is unknown |
 | `BOOTYTRAP_TITLE_COPIES` | flag | `0` | Ignore title memory slabs for copies: keep every copy path as before the slabs |
-| `BOOTYTRAP_TITLE_RESIDENT_OVERLAP` | flag | `0` | Slot 70 title textures overlap others only by their view's resident mips (tail-first chain), not the whole chain |
+| `BOOTYTRAP_TITLE_KEEP_LIVE_ALIASES` | flag | `0` | Keep a slot 70 texture another one is placed into while a live texture object holds its block (aliases: VRAM grows) |
+| `BOOTYTRAP_TITLE_RESIDENT_OVERLAP` | flag | `1` | Slot 70 title textures overlap others only by their view's resident mips (tail-first chain), not the whole chain |
 | `BOOTYTRAP_TITLE_SLABS` | flag | `1` | Put GPU-visible title memory in GPU memory slabs (0: sections and private pages) |
-| `BOOTYTRAP_TITLE_STREAMER_RETIRE` | flag | `0` | Retire slot 70 title textures when the game's texture streamer swaps, releases or destroys their block (hooks on FUN_145454ca0 / FUN_144fb03f0) |
-| `BOOTYTRAP_TITLE_VIEW_MIPS` | flag | `0` | A dense slot 70 title texture viewed from mip m > 0 gets an image of mips m.. only (the console holds only those), the view rebased |
+| `BOOTYTRAP_TITLE_STREAMER_RETIRE` | flag | `1` | Retire slot 70 title textures when the game's texture streamer swaps, releases or destroys their block (hooks on FUN_145454ca0 / FUN_144fb03f0) |
+| `BOOTYTRAP_TITLE_VIEW_MIPS` | flag | `1` | A dense slot 70 title texture viewed from mip m > 0 gets an image of mips m.. only (the console holds only those), the view rebased |
 | `BOOTYTRAP_UPLOAD_SYSMEM` | flag | `0` | Upload heaps in system memory even with Resizable BAR |
 | `BOOTYTRAP_WINDOW` | flag | `0` | Create the sparse GPU window covering the console's GPU address space |
 | `BOOTYTRAP_WINDOW_BIND_ALL` | flag | `0` | GPU window binds every mapped page, not only pages a submission reads |
@@ -169,6 +183,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | Switch | Type | Default | What it does |
 |---|---|---|---|
 | `BOOTYTRAP_BINDLESS_IDLE_WAIT` | flag | `0` | Restore the vkDeviceWaitIdle when the bindless set changes (comparison) |
+| `BOOTYTRAP_GPU_DETILE` | flag | `1` | Detile console-tiled 2D title textures on the GPU (vulkan_title_detile.h) instead of on the CPU; 0: the CPU detile |
 | `BOOTYTRAP_SYNC_TEXTURE_FILL` | flag | `0` | Fill new title textures on the creating thread instead of workers |
 | `BOOTYTRAP_SYNC_UPLOADS` | flag | `0` | Run uploads in line instead of deferring them into the submission |
 | `BOOTYTRAP_VK_GRAPHICS_FAMILY_ONLY` | flag | `0` | Test: every D3D12 queue in the graphics family |

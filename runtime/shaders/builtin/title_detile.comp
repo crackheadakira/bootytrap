@@ -1,0 +1,82 @@
+// One mip of a console-tiled texture (GFX10 SW_4KB_S or SW_64KB_D, no XOR) into linear rows, element for element as
+// d3d12/xs/gfx10_tiling.h's TiledSurface2D detiles it. One invocation per dword of an output row; rows are padded to
+// whole dwords. Tail mips read their rectangle at (origin_x, origin_y) of the tail tile.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Tiled {
+    uint words[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Linear {
+    uint words[];
+};
+layout(push_constant) uniform Params {
+    uvec2 source;       // device address of the mip's first tile
+    uvec2 destination;  // device address of the first row
+    uint width, height;  // elements
+    uint origin_x, origin_y;
+    uint tiles_x;        // tiles in a row of the tiled surface
+    uint log_bytes;      // log2 of the element size, 0..4
+    uint four_k;         // 1: SW_4KB_S (12 address bits), 0: SW_64KB_D (16)
+    uint row_words;      // dwords in an output row
+} p;
+
+const int pattern_4k[5][12] = {
+    {1, 2, 3, 4, -1, -2, -3, -4, -5, 5, -6, 6},
+    {0, 1, 2, 3, -1, -2, -3, 4, -4, 5, -5, 6},
+    {0, 0, 1, 2, -1, -2, -3, 3, -4, 4, -5, 5},
+    {0, 0, 0, 1, -1, -2, 2, 3, -3, 4, -4, 5},
+    {0, 0, 0, 0, -1, -2, 1, 2, -3, 3, -4, 4}};
+const int pattern_64k[5][16] = {
+    {1, 2, 3, -2, -1, -3, 4, -4, -5, 5, -6, 6, -7, 7, -8, 8},
+    {0, 1, 2, 3, -1, -2, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8},
+    {0, 0, 1, 2, -1, -2, 3, -3, -4, 4, -5, 5, -6, 6, -7, 7},
+    {0, 0, 0, 1, -1, 2, 3, -2, -3, 4, -4, 5, -5, 6, -6, 7},
+    {0, 0, 0, 0, 1, -1, 2, -2, -3, 3, -4, 4, -5, 5, -6, 6}};
+
+uint tile_bits() { return p.four_k != 0u ? 12u : 16u; }
+
+int pattern(uint bit) { return p.four_k != 0u ? pattern_4k[p.log_bytes][bit] : pattern_64k[p.log_bytes][bit]; }
+
+// Byte offset of element (x, y) of the tiled surface
+uint address(uint x, uint y) {
+    uint x_bits = 0u, y_bits = 0u, inner = 0u;
+    const uint bits = tile_bits();
+    for (uint bit = 0u; bit < bits; ++bit) {
+        const int s = pattern(bit);
+        if (s > 0) {
+            inner |= ((x >> uint(s - 1)) & 1u) << bit;
+            ++x_bits;
+        } else if (s < 0) {
+            inner |= ((y >> uint(-s - 1)) & 1u) << bit;
+            ++y_bits;
+        }
+    }
+    return (((y >> y_bits) * p.tiles_x + (x >> x_bits)) << bits) | inner;
+}
+
+void main() {
+    const uint word = gl_GlobalInvocationID.x, row = gl_GlobalInvocationID.y;
+    if (word >= p.row_words || row >= p.height) return;
+    Tiled tiled = Tiled(p.source);
+    Linear linear = Linear(p.destination);
+    const uint y = p.origin_y + row;
+    uint value = 0u;
+    if (p.log_bytes >= 2u) {
+        const uint words_per = 1u << (p.log_bytes - 2u);
+        const uint element = word / words_per;
+        if (element < p.width) value = tiled.words[(address(p.origin_x + element, y) >> 2u) + word % words_per];
+    } else {
+        const uint per_word = 4u >> p.log_bytes, element_bits = 8u << p.log_bytes;
+        const uint mask = (1u << element_bits) - 1u;
+        for (uint k = 0u; k < per_word; ++k) {
+            const uint element = word * per_word + k;
+            if (element >= p.width) break;
+            const uint at = address(p.origin_x + element, y);
+            const uint part = (tiled.words[at >> 2u] >> ((at & 3u) * 8u)) & mask;
+            value |= part << (k * element_bits);
+        }
+    }
+    linear.words[row * p.row_words + word] = value;
+}

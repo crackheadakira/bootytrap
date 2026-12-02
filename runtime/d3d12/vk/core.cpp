@@ -807,6 +807,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         }
         bootytrap::gpu_markers::probe_inputs = &probe_dispatch;
         bootytrap::gpu_markers::save_pages = &save_dump_pages;
+        bootytrap::gpu_markers::serve_images = &serve_capture_images;
     } else if (bootytrap::gpu_markers::requested()) {
         BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the GPU has no VK_AMD_buffer_marker\n");
     }

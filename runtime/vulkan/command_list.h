@@ -672,6 +672,20 @@ struct CopyMemory {
     std::uint64_t size = 0;
 };
 
+// One mip of a console-tiled texture at title VA `src_va` (GPU address heap_base + VA), detiled on the GPU into linear
+// rows of `resource`, a buffer, from `dst_offset` (vulkan_title_detile.h). The layer's own upload, not a title command.
+struct DetileToBuffer {
+    std::uint64_t src_va = 0;
+    ResourceId resource = 0;
+    std::uint64_t dst_offset = 0;
+    std::uint32_t width = 0, height = 0;  // elements
+    std::uint32_t origin_x = 0, origin_y = 0;
+    std::uint32_t tiles_x = 0;
+    std::uint32_t log_bytes = 0;
+    std::uint32_t four_k = 0;
+    std::uint32_t row_words = 0;
+};
+
 // EmitRaytracingAccelerationStructurePostbuildInfo, and each postbuild desc of BuildRaytracingAccelerationStructure:
 // one value per source, consecutively from `dest_va`. `type` is D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE;
 // replay supports COMPACTED_SIZE (0) and CURRENT_SIZE (3), 8 bytes each.
@@ -686,7 +700,8 @@ using Command = std::variant<TransitionBarrier, UavBarrier, AliasingBarrier, Glo
                              CopyResource, ResolveSubresource, Predication, ClearUnorderedAccess, DiscardResource,
                              WriteImmediate, AtomicCopyBuffer, BeginQuery, EndQuery, ResolveQueries, DebugMarker,
                              ExecuteIndirect, BuildAccelerationStructure, Dispatch, Draw, CopyAccelerationStructure,
-                             AccelerationStructurePostbuild, CopyMemory, LabelWait, LabelWrite>;
+                             AccelerationStructurePostbuild, CopyMemory, LabelWait, LabelWrite,
+                             DetileToBuffer>;
 
 class CommandList {
 public:
@@ -928,6 +943,12 @@ public:
     bool label_write(const LabelWrite& write) {
         if (!write.address || (write.bytes != 4 && write.bytes != 8)) return false;
         return append(write);
+    }
+    bool detile(const DetileToBuffer& detile) {
+        if (!detile.src_va || !detile.resource || !detile.width || !detile.height || !detile.row_words ||
+            detile.log_bytes > 4)
+            return false;
+        return append(detile);
     }
     bool copy_memory(CopyMemory copy) {
         if (!copy.dst_va || !copy.src_va || !copy.size) return false;

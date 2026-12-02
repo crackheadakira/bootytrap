@@ -5,6 +5,7 @@
 #include "core/code_hooks.h"
 #include <cstring>
 #include <atomic>
+#include <unordered_set>
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -47,6 +48,8 @@ struct TitleTexture {
     std::vector<D3D12_SUBRESOURCE_TILING> tilings;
     std::uint32_t packed_start = 0, packed_tiles = 0;
     ULONGLONG made_ms = 0;      // DEBUG, uncommitted: when
+    std::uint32_t block_bytes = 0;  // DEBUG: the viewed object's block size (+8, KiB) when its view was made
+    std::uint64_t handle = 0;       // DEBUG: the descriptor slot slot 70 wrote its view into
 };
 
 std::uint64_t footprint_of(const TitleTexture& t) { return t.footprint ? t.footprint : t.size; }
@@ -211,13 +214,35 @@ void retire_entry(TitleTextureList::iterator it, const char* why, std::uint64_t 
                                       bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed) + kRetireAfterExecutes,
                                       GetTickCount64() + kRetireAfterMs, t.va});
     static const bool log_retire = sw::get(sw::LOG_TITLE_TARGETS);
-    if (log_retire)
-        BT_INFO("title targets", "retired 0x%llx (%llux%u format %u, image 0x%llx): %s at 0x%llx size 0x%llx\n",
-                (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format),
-                (unsigned long long)(t.resource ? d3d12::image_address_of(t.resource) : 0), why,
-                (unsigned long long)at, (unsigned long long)size);
+    {
+        // DEBUG: the title's descriptor slot still holds this texture's T# (word 0: image address >> 8): retired while
+        // the title can still sample it (the light mixer's profile texture, sp449/sp458)
+        const std::uint64_t image = t.resource ? d3d12::image_address_of(t.resource) : 0;
+        const bool referenced = log_retire && t.handle && image && rt::memory::readable(t.handle, 4) &&
+                                *reinterpret_cast<const std::uint32_t*>(t.handle) == std::uint32_t(image >> 8);
+        if (log_retire)
+            BT_INFO("title targets", "retired 0x%llx (%llux%u format %u, image 0x%llx, block 0x%x, view mip %u, "
+                    "footprint 0x%llx, swizzle %u)%s: %s at 0x%llx size 0x%llx\n",
+                    (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format),
+                    (unsigned long long)image, t.block_bytes, t.view_mip, (unsigned long long)footprint_of(t),
+                    t.swizzle, referenced ? " STILL REFERENCED by its descriptor slot" : "", why,
+                    (unsigned long long)at, (unsigned long long)size);
+    }
     g_title_textures.erase(it);
 }
+
+// The game image, once the streamer hooks are in (install_streamer_hooks)
+std::uint8_t* g_image_base = nullptr;
+// The block of the texture object FUN_14501f530 is making a view of on this thread, for the slot 70 call it leads to
+thread_local std::uint64_t g_view_block = 0;
+// That object's block size: +8 holds it in KiB (FUN_14193de10 sets it from the memory a resource file brings, which
+// carries only the small mips; TexStream_SwapOrReleaseBlock copies it with a new block and clears it on release)
+thread_local std::uint32_t g_view_block_size = 0;
+// DEBUG: the block size of the texture being made, for the overlap log
+thread_local std::uint32_t g_new_block_bytes = 0;
+// Blocks a live texture object holds, as their slot 70 views were made (under g_title_textures_mutex). A block, not
+// the object: RAGE moves texture objects inside resources it defragments with no destructor, their block stays.
+std::unordered_set<std::uint64_t> g_live_blocks;
 
 // With g_title_textures_mutex held: the entries a texture at [va, va + size) replaces.
 void retire_overlapping_textures(std::uint64_t va, std::uint64_t size) {
@@ -228,6 +253,23 @@ void retire_overlapping_textures(std::uint64_t va, std::uint64_t size) {
     for (const TitleTextureList::iterator it : g_title_textures.overlapping(va, size)) {
         const TitleTexture& t = *it;
         if (t.va != va && (footprint_of(t) < kPage || size < kPage)) continue;
+        // a texture packed into another one's unresident mips: the other stays while a live texture object holds its
+        // block (sp438: the light mixer's profile texture went here while the title kept its descriptor); a block
+        // whose object died or let it go is reused memory, and its texture goes
+        static const bool keep_live = sw::get(sw::TITLE_KEEP_LIVE_ALIASES);
+        if (keep_live && t.va != va && t.origin == 70 && g_live_blocks.count(t.va)) {
+            static std::atomic<std::uint64_t> kept{0};
+            static const bool log_kept = sw::get(sw::LOG_TITLE_TARGETS);
+            const std::uint64_t n = kept.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (log_kept && (n <= 200 || (n & (n - 1)) == 0))
+                BT_INFO("title targets", "kept 0x%llx (%llux%u format %u mips %u, block 0x%x of 0x%llx, footprint "
+                        "0x%llx, view mip %u) under a texture at 0x%llx size 0x%llx (block 0x%x); %llu kept so far\n",
+                        (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
+                        unsigned(t.desc.Format), unsigned(t.desc.MipLevels), t.block_bytes,
+                        (unsigned long long)t.size, (unsigned long long)footprint_of(t), t.view_mip,
+                        (unsigned long long)va, (unsigned long long)size, g_new_block_bytes, (unsigned long long)n);
+            continue;
+        }
         retire_entry(it, "replaced by a texture", va, size);
     }
 }
@@ -261,16 +303,23 @@ void retire_textures_at(std::uint64_t va, const char* why) {
 }
 
 // The GPU address a texture object's views are made at: the title's own FUN_144ecc8f0 (RVA 0x4ecc8f0; +0x20's
-// allocation or +0x18, a CPU address, moved into the streaming GPU view), which FUN_14501f530 passes to slot 70. Only
-// for objects of the texture class (first vtable entry FUN_145eb1f70, RVA 0x5eb1f70, the 0x50-byte object both hooked
-// functions free), so no virtual call runs on another class. 0 otherwise.
-std::uint8_t* g_image_base = nullptr;
-std::uint64_t texture_block(std::uint64_t object) {
+// allocation or +0x18, a CPU address, moved into the streaming GPU view), which FUN_14501f530 passes to slot 70. It
+// reads only the fields of the resource base class (vtable 0x1461e0340, destructor FUN_144fafe50), which every hooked
+// function is called with; `family` false asks for the 0x50-byte texture class (FUN_145eb1f70 first in its vtable)
+// first, so no virtual call runs on another class. 0 otherwise.
+std::uint64_t texture_block(std::uint64_t object, bool family) {
     if (!object || !g_image_base) return 0;
     const auto* vtable = *reinterpret_cast<void* const* const*>(object);
-    if (!vtable || vtable[0] != g_image_base + 0x5eb1f70) return 0;
+    if (!vtable || (!family && vtable[0] != g_image_base + 0x5eb1f70)) return 0;
     using GpuAddress = std::uint64_t (*)(std::uint64_t);
     return reinterpret_cast<GpuAddress>(g_image_base + 0x4ecc8f0)(object);
+}
+
+// A block no live texture object holds any more (its object destroyed, or the streamer swapped or released it)
+void forget_block(std::uint64_t block) {
+    if (!block) return;
+    std::lock_guard lock(g_title_textures_mutex);
+    g_live_blocks.erase(block);
 }
 
 // Called at each present and submission: the retired textures old enough are released.
@@ -603,6 +652,32 @@ void sync_sparse_texture(const TitleTexture& t, const std::set<GpuBacking>* writ
     ++t.uploads;
 }
 
+// The GPU detiler (vulkan_title_detile.h): every mip from the title's bytes where the GPU sees them, made GPU-visible
+// like any memory a list reads (slab pages need nothing, the rest a plain copy), detiled into the texture by the GPU. False
+// when a mip has no layout it covers or the device has no detiler: the caller detiles on the CPU.
+bool gpu_detile_texture(const TitleTexture& t) {
+    std::vector<d3d12::TextureDetile> detiles;
+    for (unsigned sub = t.mip_offset; sub < subresource_count(t.desc); ++sub) {
+        rt::xg::GpuDetile g;
+        if (!rt::xg::gpu_detile(t.desc, t.swizzle, sub, t.size, g)) {
+            bootytrap::stats::named("gpu_detile.skip_layout").fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        detiles.push_back({sub - t.mip_offset, t.va + g.offset, g.width, g.height, g.origin_x, g.origin_y, g.tiles_x,
+                           g.log_bytes, g.four_k ? 1u : 0u});
+    }
+    if (detiles.empty()) return false;
+    // A texture in the GPU-only view (slot 31) has its pages bound at its VA in the window, on reference; any other
+    // is the title's memory at its VA
+    if (t.gpu_pages.empty()) {
+        d3d12::sync_title_mirror(t.va, t.size);
+    } else {
+        gpu_view_bind_direct(t.va, t.size);
+        d3d12::note_referenced(t.va, t.size);
+    }
+    return d3d12::detile_texture_regions(t.resource, detiles.data(), detiles.size());
+}
+
 void upload_title_texture(const TitleTexture& t) {
     BT_SECTION("title texture fill (detile, upload)");
     if (t.sparse && !t.gpu_pages.empty()) {
@@ -616,6 +691,8 @@ void upload_title_texture(const TitleTexture& t) {
         const TitleTexture& t;
         ~Counted() { ledger::note(ledger::kTextureFill, t.size, t.gpu_pages.empty() ? t.va : 0); }
     } counted{t};
+    static const bool gpu = sw::get(sw::GPU_DETILE);
+    if (gpu && t.swizzle && gpu_detile_texture(t)) return;
     if (t.gpu_pages.empty()) ledger::unguard(reinterpret_cast<const void*>(t.va), t.size);
     std::vector<std::uint8_t> gathered;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(t.va);
@@ -1210,6 +1287,32 @@ ID3D12Resource* gpu_texture_at(std::uint64_t va, const D3D12_RESOURCE_DESC& desc
                : nullptr;
 }
 
+// The first mip an SRV can read: MostDetailedMip, or the floor of ResourceMinLODClamp when that is further in
+std::uint32_t first_view_mip(const D3D12_SHADER_RESOURCE_VIEW_DESC& srv) {
+    std::uint32_t most = 0;
+    float clamp = 0.0f;
+    switch (srv.ViewDimension) {
+    case D3D12_SRV_DIMENSION_TEXTURE2D: most = srv.Texture2D.MostDetailedMip; clamp = srv.Texture2D.ResourceMinLODClamp; break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+        most = srv.Texture2DArray.MostDetailedMip;
+        clamp = srv.Texture2DArray.ResourceMinLODClamp;
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBE: most = srv.TextureCube.MostDetailedMip; clamp = srv.TextureCube.ResourceMinLODClamp; break;
+    case D3D12_SRV_DIMENSION_TEXTURE3D: most = srv.Texture3D.MostDetailedMip; clamp = srv.Texture3D.ResourceMinLODClamp; break;
+    default: return 0;
+    }
+    const std::uint32_t clamped = clamp > 0.0f && clamp < 32.0f ? std::uint32_t(clamp) : 0;
+    // DEBUG (LOG_TITLE_TARGETS): how often the clamp is what limits the view
+    static std::atomic<std::uint64_t> views{0}, by_clamp{0};
+    const std::uint64_t n = views.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::uint64_t k = by_clamp.fetch_add(clamped > most, std::memory_order_relaxed) + (clamped > most);
+    static const bool log_clamp = sw::get(sw::LOG_TITLE_TARGETS);
+    if (log_clamp && (n & (n - 1)) == 0)
+        BT_INFO("title targets", "slot 70 views limited by their min LOD clamp: %llu of %llu\n", (unsigned long long)k,
+                (unsigned long long)n);
+    return std::max(most, clamped);
+}
+
 bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title_desc,
                              const D3D12_SHADER_RESOURCE_VIEW_DESC& srv, std::uint64_t va, std::uint64_t handle) {
     D3D12_RESOURCE_DESC desc = title_desc;
@@ -1227,16 +1330,21 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
     // The most detailed mip the view reads. TITLE_VIEW_MIPS: a dense single-slice 2D texture viewed from mip m > 0 (a
     // streamed one whose detailed mips are not in yet) gets an image of mips m.. only, as the console holds only those;
     // the full chain was 3.0 of 3.7 GiB of the live slot 70 textures in sp444.
-    std::uint32_t view_mip = 0;
-    switch (srv.ViewDimension) {
-    case D3D12_SRV_DIMENSION_TEXTURE2D: view_mip = srv.Texture2D.MostDetailedMip; break;
-    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: view_mip = srv.Texture2DArray.MostDetailedMip; break;
-    case D3D12_SRV_DIMENSION_TEXTURECUBE: view_mip = srv.TextureCube.MostDetailedMip; break;
-    case D3D12_SRV_DIMENSION_TEXTURE3D: view_mip = srv.Texture3D.MostDetailedMip; break;
-    default: break;
-    }
-    static const bool view_mips = sw::get(sw::TITLE_VIEW_MIPS);
+    // The first mip the view can read: its most detailed one, or the min LOD clamp past it. The title's streamed
+    // textures are viewed from mip 0 with the clamp at the first resident mip (FUN_14501f530 writes it), and their
+    // neighbours are packed into the unresident mips (sp452: 131k such overlaps, all live)
     const std::uint32_t swizzle_word = title_swizzle(title_desc);
+    // A live object's view: its block holds only the mips that fit in the block's size (tail-first layout, the
+    // largest mips missing until they stream in), and the view reads no further
+    const bool live_block = g_view_block && g_view_block == va;
+    const std::uint32_t block_bytes = live_block ? g_view_block_size : 0;
+    g_new_block_bytes = block_bytes;
+    g_view_block = 0;
+    std::uint32_t view_mip = first_view_mip(srv);
+    if (block_bytes && desc.DepthOrArraySize == 1)
+        while (view_mip + 1 < desc.MipLevels && rt::xg::resident_size(desc, swizzle_word, view_mip) > block_bytes)
+            ++view_mip;
+    static const bool view_mips = sw::get(sw::TITLE_VIEW_MIPS);
     const bool dense_layout = swizzle_word != 9 && swizzle_word != 10;
     std::uint32_t trim = view_mips && dense_layout && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                                        desc.DepthOrArraySize == 1 && srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
@@ -1247,7 +1355,11 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
     const auto view_of = [&](std::uint32_t mip_offset) {
         D3D12_SHADER_RESOURCE_VIEW_DESC v = srv;
         if (mip_offset && v.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
-            v.Texture2D.MostDetailedMip -= std::min(mip_offset, v.Texture2D.MostDetailedMip);
+            const UINT most = v.Texture2D.MostDetailedMip;
+            // mips the image lacks below its first one (a view limited by its clamp starts before mip_offset)
+            const UINT missing = mip_offset > most ? mip_offset - most : 0;
+            v.Texture2D.MostDetailedMip -= std::min(mip_offset, most);
+            if (v.Texture2D.MipLevels != UINT(-1)) v.Texture2D.MipLevels -= std::min(missing, v.Texture2D.MipLevels - 1);
             v.Texture2D.ResourceMinLODClamp = std::max(0.0f, v.Texture2D.ResourceMinLODClamp - float(mip_offset));
         }
         return v;
@@ -1311,13 +1423,18 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
         TitleTexture t = make_title_texture(va, size, desc, resource, title_swizzle(title_desc), trim);
         t.origin = 70;
         t.owned = true;
-        switch (srv.ViewDimension) {
-        case D3D12_SRV_DIMENSION_TEXTURE2D: t.view_mip = srv.Texture2D.MostDetailedMip; break;
-        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: t.view_mip = srv.Texture2DArray.MostDetailedMip; break;
-        case D3D12_SRV_DIMENSION_TEXTURECUBE: t.view_mip = srv.TextureCube.MostDetailedMip; break;
-        case D3D12_SRV_DIMENSION_TEXTURE3D: t.view_mip = srv.Texture3D.MostDetailedMip; break;
-        default: break;
+        t.block_bytes = block_bytes;
+        t.handle = handle;
+        {
+            static std::atomic<std::uint64_t> made{0}, linked{0};
+            const std::uint64_t n = made.fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::uint64_t k = linked.fetch_add(live_block, std::memory_order_relaxed) + live_block;
+            static const bool log_linked = sw::get(sw::LOG_TITLE_TARGETS);
+            if (log_linked && (n & (n - 1)) == 0)
+                BT_INFO("title targets", "slot 70 textures from a live object's block: %llu of %llu\n",
+                        (unsigned long long)k, (unsigned long long)n);
         }
+        t.view_mip = view_mip;
         static const bool resident_overlap = sw::get(sw::TITLE_RESIDENT_OVERLAP);
         if (resident_overlap && t.view_mip && t.swizzle)
             if (const std::uint64_t resident = rt::xg::resident_size(desc, t.swizzle, t.view_mip); resident && resident < t.size)
@@ -1332,6 +1449,7 @@ bool texture_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC& title
                          static_cast<unsigned long long>(size));
         }
         std::lock_guard lock(g_title_textures_mutex);
+        if (live_block) g_live_blocks.insert(va);
         if (ID3D12Resource* other = find()) {
             resource->Release();
             resource = other;
@@ -1363,17 +1481,49 @@ void install_streamer_hooks(std::uint8_t* base) {
         bootytrap::hooks::ObserveFn fn;
         const char* name;
     };
+    // the replacement FUN_145454ca0 hands its block to the object and then destroys: its block lives on
+    static thread_local std::uint64_t swap_replacement = 0;
     static const Hook hooks[] = {
         {0x5454ca0, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53},
          [](std::uint64_t object, std::uint64_t replacement) {
-             const std::uint64_t old_block = xsd::texture_block(object);
-             if (old_block != xsd::texture_block(replacement))
+             const std::uint64_t old_block = xsd::texture_block(object, true);
+             if (old_block != xsd::texture_block(replacement, true)) {
                  xsd::retire_textures_at(old_block, replacement ? "block superseded by the streamer" : "block released by the streamer");
+                 xsd::forget_block(old_block);
+             }
+             swap_replacement = replacement;
          },
          "texture block swap/release"},
-        {0x4fb03f0, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x85, 0xC9},
-         [](std::uint64_t object, std::uint64_t) { xsd::retire_textures_at(xsd::texture_block(object), "texture destroyed by the title"); },
-         "texture teardown"},
+        // the resource base destructor, which every subclass's destruction runs (the 0x50-byte texture's virtual
+        // delete FUN_145eb1f70, the 0x70-byte FUN_142481c00, FUN_144fb03f0, the swap's replacement), so a texture
+        // deleted through its vtable is seen as well
+        {0x4fafe50, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x05},
+         [](std::uint64_t object, std::uint64_t) {
+             if (object == swap_replacement) {
+                 swap_replacement = 0;
+                 return;
+             }
+             const std::uint64_t block = xsd::texture_block(object, true);
+             xsd::retire_textures_at(block, "texture destroyed by the title");
+             xsd::forget_block(block);
+         },
+         "resource destructor"},
+        // a subclass destructor that releases +0x20's block (FUN_144fafdb0) before the base one runs
+        {0x4fafd60, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x05},
+         [](std::uint64_t object, std::uint64_t) {
+             const std::uint64_t block = xsd::texture_block(object, true);
+             xsd::retire_textures_at(block, "texture destroyed by the title");
+             xsd::forget_block(block);
+         },
+         "block-owning resource destructor"},
+        // the view builder: the block of its texture object (the title calls Texture_GpuAddress on it right after,
+        // so it lives), for the slot 70 call it makes on this thread
+        {0x501f530, {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81},
+         [](std::uint64_t, std::uint64_t object) {
+             xsd::g_view_block = xsd::texture_block(object, true);
+             xsd::g_view_block_size = object ? *reinterpret_cast<const std::uint32_t*>(object + 8) << 10 : 0;
+         },
+         "texture view builder"},
     };
     for (const Hook& h : hooks) {
         if (!h.fn) continue;

@@ -51,23 +51,34 @@ void register_title_mirror(std::uint64_t va, std::uint64_t size, const std::uint
 std::mutex g_referenced_mutex;
 std::unordered_set<std::uint64_t> g_referenced_pages;
 
-// The pages submissions read as memory since the window's last flush: it backs the mapped ones among them (bind on
-// reference, docs/sparse_gpu_va.md section 6).
-std::unordered_set<std::uint64_t> g_pending_references;  // under g_referenced_mutex
+// The ranges submissions read as memory since the window's last flush: it backs the mapped pages among them (bind on
+// reference, docs/sparse_gpu_va.md section 6). Kept as ranges and cut into pages once per flush: per-page inserts at
+// every sync were 7.7% of the submit thread in game (sp460)
+std::vector<std::pair<std::uint64_t, std::uint64_t>> g_pending_references;  // under g_referenced_mutex
 
 void note_referenced(std::uint64_t va, std::uint64_t size) {
     constexpr std::uint64_t kPage = 0x10000;
+    static const bool report = sw::get(sw::RESIDENCY_REPORT);
     std::lock_guard lock(g_referenced_mutex);
-    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage) {
-        g_referenced_pages.insert(page);
-        g_pending_references.insert(page);
-    }
+    g_pending_references.emplace_back(va, va + size);
+    if (report)
+        for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage) g_referenced_pages.insert(page);
 }
 
-void take_pending_references(std::unordered_set<std::uint64_t>& out) {
-    std::lock_guard lock(g_referenced_mutex);
-    out.swap(g_pending_references);
-    g_pending_references.clear();
+void take_pending_references(std::vector<std::uint64_t>& out) {
+    constexpr std::uint64_t kPage = 0x10000;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    {
+        std::lock_guard lock(g_referenced_mutex);
+        ranges.swap(g_pending_references);
+    }
+    std::sort(ranges.begin(), ranges.end());
+    std::uint64_t done = 0;  // pages below it are in `out`
+    for (const auto& [begin, end] : ranges)
+        for (std::uint64_t page = std::max(begin & ~(kPage - 1), done); page < end; page += kPage) {
+            out.push_back(page);
+            done = page + kPage;
+        }
 }
 
 // Title memory the GPU reads outside the slabs (docs/sparse_gpu_va.md, "Title memory slabs"): still reached through
@@ -174,6 +185,43 @@ static bool guarded_copy(void* destination, const void* source, std::size_t size
     }
 }
 
+// Readable ranges of the title's own allocations, valid for one commit epoch (copy_readable)
+class ReadableRanges {
+public:
+    bool holds(std::uint64_t begin, std::uint64_t end, std::uint64_t epoch) {
+        std::lock_guard lock(mutex_);
+        if (epoch_ != epoch) return false;
+        auto it = ranges_.upper_bound(begin);
+        return it != ranges_.begin() && std::prev(it)->second >= end;
+    }
+    void remember(std::uint64_t begin, std::uint64_t end, std::uint64_t epoch) {
+        std::lock_guard lock(mutex_);
+        if (epoch != rt::memory::g_commit_epoch.load(std::memory_order_acquire)) return;
+        if (epoch_ != epoch) {
+            ranges_.clear();
+            epoch_ = epoch;
+        }
+        auto it = ranges_.upper_bound(begin);
+        if (it != ranges_.begin() && std::prev(it)->second >= begin) {
+            --it;
+            begin = it->first;
+            end = std::max(end, it->second);
+            it = ranges_.erase(it);
+        }
+        while (it != ranges_.end() && it->first <= end) {
+            end = std::max(end, it->second);
+            it = ranges_.erase(it);
+        }
+        ranges_.emplace(begin, end);
+    }
+
+private:
+    std::mutex mutex_;
+    std::uint64_t epoch_ = ~std::uint64_t(0);
+    std::map<std::uint64_t, std::uint64_t> ranges_;  // begin -> end
+};
+ReadableRanges g_readable_ranges;
+
 // Copies the committed, readable parts of title memory [source, source + size) to the same offsets at `destination`,
 // looked up at every copy: a range can be partly committed, and the title frees memory a stale descriptor still names.
 // A fault would not be survivable: the title's vectored handler takes every access violation as its crash before
@@ -197,6 +245,17 @@ void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_
         return;
     }
     const std::uint64_t to = source + size;
+    // Inside an allocation of the title's own VirtualAlloc, commit state changes only through its hooked VirtualAlloc
+    // and VirtualFree (no VirtualProtect import): a range VirtualQuery found readable stays so until the commit epoch
+    // moves. sp462: these VirtualQuery calls were ~40 ms a frame in game. Other memory (the CRT heap, which Wine may
+    // decommit on its own) is asked every time.
+    const bool title_owned = rt::memory::title_allocation_end(source) >= to;
+    const std::uint64_t epoch = rt::memory::g_commit_epoch.load(std::memory_order_acquire);
+    if (title_owned && g_readable_ranges.holds(source, to, epoch)) {
+        guarded_copy(destination, reinterpret_cast<const void*>(source), std::size_t(size));
+        return;
+    }
+    bool all = true;
     for (std::uint64_t at = source; at < to;) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return;
@@ -205,8 +264,11 @@ void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_
         if (end <= at) return;
         if (rt::memory::region_readable(mbi))
             guarded_copy(destination + (at - source), reinterpret_cast<const void*>(at), std::size_t(end - at));
+        else
+            all = false;
         at = end;
     }
+    if (title_owned && all) g_readable_ranges.remember(source, to, epoch);
 }
 
 // Whether copy_readable copies all of [source, source + size)

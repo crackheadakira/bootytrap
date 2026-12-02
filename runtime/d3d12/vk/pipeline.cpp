@@ -448,9 +448,18 @@ public:
         const unsigned asked = unsigned(sw::get(sw::COMPILE_THREADS));
         const unsigned n = asked ? asked : std::max(1u, std::thread::hardware_concurrency() / 4);
         BT_INFO("d3d12", "%u pipeline compile threads, and one more for held batches' compiles\n", n);
-        for (unsigned i = 0; i < n; ++i) threads_.emplace_back([this] { work(false); });
+        for (unsigned i = 0; i < n; ++i) threads_.emplace_back([this, i] { work(false, i == 0); });
         // A batch held for its pipelines (VulkanQueue::execute) gets the width the submission's own compile pass had
-        threads_.emplace_back([this] { work(true); });
+        threads_.emplace_back([this] { work(true, false); });
+    }
+    // Work nothing waits for (a pipeline's shader parts ahead of its first draw): one worker, only when nothing else
+    // is queued (sp461: posted with the rest, they kept three workers busy all game long)
+    void post_idle(std::function<void()> task) {
+        {
+            std::lock_guard lock(mutex_);
+            idle_.push_back(std::move(task));
+        }
+        wake_.notify_all();
     }
     // In the order lists set the pipelines (prefetch); urgent: a held batch waits for it, so ahead of the rest
     void post(std::function<void()> task, bool urgent) {
@@ -464,13 +473,15 @@ public:
     }
 
 private:
-    void work(bool urgent_only) {
+    void work(bool urgent_only, bool takes_idle) {
         for (;;) {
             std::function<void()> task;
             {
                 std::unique_lock lock(mutex_);
-                wake_.wait(lock, [&] { return !urgent_.empty() || (!urgent_only && !tasks_.empty()); });
-                auto& from = !urgent_.empty() ? urgent_ : tasks_;
+                wake_.wait(lock, [&] {
+                    return !urgent_.empty() || (!urgent_only && !tasks_.empty()) || (takes_idle && !idle_.empty());
+                });
+                auto& from = !urgent_.empty() ? urgent_ : !tasks_.empty() && !urgent_only ? tasks_ : idle_;
                 task = std::move(from.front());
                 from.pop_front();
                 counts();
@@ -508,7 +519,7 @@ private:
 
     std::mutex mutex_;
     std::condition_variable wake_;
-    std::deque<std::function<void()>> tasks_, urgent_;
+    std::deque<std::function<void()>> tasks_, urgent_, idle_;
     std::vector<std::thread> threads_;
     std::atomic<std::int64_t> last_report_{0};
 };
@@ -525,6 +536,8 @@ const bool g_compile_front_hook = [] {
     };
     return true;
 }();
+
+void post_idle_compile(std::function<void()> task) { compile_pool().post_idle(std::move(task)); }
 
 bool compute_eager() { return sw::get(sw::COMPUTE_EAGER); }
 
@@ -565,6 +578,7 @@ PipelineState::~PipelineState() {
     const VkDevice dev = device_.info.device;
     if (registered_) device_.context->remove_pipeline(id());
     forget_table_extents(id());
+    bootytrap::gpu_markers::forget_pipeline(id());
     if (pipeline_.deferred) pipeline_.pipeline = pipeline_.deferred->cancel_or_wait();  // a running compile uses the layout
     if (pipeline_.pipeline) vk.vkDestroyPipeline(dev, pipeline_.pipeline, nullptr);
     // pipeline_.layout and graphics_.layout are shared (shared_pipeline_layout): kept with the device.
@@ -753,7 +767,7 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
     note_table_extents(id(), {entry});
     note_local_size(id(), entry->local_size, entry->thread_limit);
     bootytrap::gpu_markers::name_pipeline(id(), entry->label.empty() ? entry->name : entry->name + " " + entry->label,
-                                          offset);  // DEBUG: BOOTYTRAP_GPU_MARKERS
+                                          offset);
     registered_ = true;
     return S_OK;
 }

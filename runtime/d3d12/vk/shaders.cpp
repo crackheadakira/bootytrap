@@ -36,11 +36,34 @@ void report_subgroup_unavailable(const bootytrap::ShaderEntry& entry, const boot
 // The translator's specialization constant that turns a pixel shader's OMSetSampleMaskX mask on (rdna2spirv
 // QUAD_MASK_SPEC_ID), set for the draws that carry a mask (GraphicsPipeline::format_variant)
 constexpr std::uint32_t kQuadMaskSpecId = 30;
-const VkSpecializationInfo* quad_mask_specialization() {
-    static const VkSpecializationMapEntry entry{kQuadMaskSpecId, 0, sizeof(VkBool32)};
-    static const VkBool32 on = VK_TRUE;
-    static const VkSpecializationInfo info{1, &entry, sizeof(VkBool32), &on};
-    return &info;
+// The first of eight, one per render target (rdna2spirv EXPORT32_SPEC_ID): the console driver picks the smallest
+// export type that holds the target's format and patches a pixel shader's half-float pack + compressed export into
+// a 32-bit export of the two sources when the format needs more than 16 bits
+constexpr std::uint32_t kExport32SpecId = 32;
+
+const VkSpecializationInfo* fragment_specialization(FragmentSpecialization& s, bool quad_mask,
+                                                    std::uint32_t wide_targets) {
+    std::uint32_t n = 0;
+    const auto add = [&](std::uint32_t id) {
+        s.entries[n] = {id, n * std::uint32_t(sizeof(VkBool32)), sizeof(VkBool32)};
+        s.values[n++] = VK_TRUE;
+    };
+    if (quad_mask) add(kQuadMaskSpecId);
+    for (std::uint32_t rt = 0; rt < 8; ++rt)
+        if (wide_targets >> rt & 1) add(kExport32SpecId + rt);
+    if (!n) return nullptr;
+    s.info = {n, s.entries, n * sizeof(VkBool32), s.values};
+    return &s.info;
+}
+
+bool wide_export_format(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_R32G32_SFLOAT:
+    case VK_FORMAT_R32G32B32_SFLOAT:
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return true;
+    default: return DeviceState::numeric_class(format) != 0;
+    }
 }
 
 // Whether a module writes memory other invocations can see (pixel_side_effects): OpImageWrite, any atomic, or an

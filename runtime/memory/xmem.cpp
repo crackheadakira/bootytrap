@@ -11,6 +11,8 @@
 // zero is rounded up to one byte so the result is a stable, non-null pointer that XMemFree can release.
 #include "diag/bvh_probe.h"
 #include "diag/diag_log.h"
+#include "diag/pool_access.h"
+#include "memory/pool_writes.h"
 #include <windows.h>
 #include <intrin.h>
 #include <malloc.h>
@@ -529,7 +531,11 @@ struct ReservedRuns {
 
 // Clears the cache once the call that may change commit state has done so
 struct CommitStateChange {
-    ~CommitStateChange() { ReservedRuns::get().changed(); }
+    CommitStateChange() { rt::memory::commit_changed(); }
+    ~CommitStateChange() {
+        ReservedRuns::get().changed();
+        rt::memory::commit_changed();
+    }
 };
 
 void* xmem_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, ULONGLONG attributes, DWORD protect,
@@ -1621,6 +1627,12 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count, const
         SetLastError(error);
         return FALSE;
     }
+    if (bootytrap::pool_access::on())  // DEBUG: BOOTYTRAP_POOL_ACCESS
+        for (ULONG_PTR i = 0; i < count; ++i)
+            bootytrap::pool_access::note(true, reinterpret_cast<std::uintptr_t>(addresses[i]), pages && pages[i] != 0);
+    if (bootytrap::pool_writes::on())
+        for (ULONG_PTR i = 0; i < count; ++i)
+            bootytrap::pool_writes::note(true, reinterpret_cast<std::uintptr_t>(addresses[i]), pages && pages[i] != 0);
     return TRUE;
 }
 
@@ -1646,6 +1658,15 @@ LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_ty
     if (allocation_type & MEM_RESERVE)
         rt::memory::note_title_allocation(p, size, rt::memory::Owner::title_virtual, _ReturnAddress());
     return p;
+}
+
+// kernel32!VirtualFree as a title calls it: the host's, with the commit-state caches told (copy_readable's
+// readable ranges, ReservedRuns) and a released allocation of the title's VirtualAlloc forgotten
+BOOL WINAPI TitleVirtualFree(LPVOID address, SIZE_T size, DWORD free_type) {
+    const CommitStateChange commit_state_change;
+    const BOOL ok = VirtualFree(address, size, free_type);
+    if (ok && (free_type & MEM_RELEASE)) rt::memory::forget_title_allocation(address, rt::memory::Owner::title_virtual);
+    return ok;
 }
 
 }  // namespace
@@ -1871,7 +1892,8 @@ bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_
 
 }  // namespace rt::xmem
 
-#define TITLE_VIRTUAL_ALLOC(dll) {dll, "VirtualAlloc", reinterpret_cast<void*>(&TitleVirtualAlloc)}
+#define TITLE_VIRTUAL_ALLOC(dll) {dll, "VirtualAlloc", reinterpret_cast<void*>(&TitleVirtualAlloc)}, \
+                                 {dll, "VirtualFree", reinterpret_cast<void*>(&TitleVirtualFree)}
 
 // The classic libraries and the memory api sets a title's imports name.
 SHIM_TABLE(title_memory,

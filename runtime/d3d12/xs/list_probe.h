@@ -75,6 +75,12 @@ struct Probe {
         std::uint64_t set = 0;     // DEBUG: bit per root parameter set by any slot (table, constants, root view)
         std::array<std::uint32_t, 64> table{};
         std::array<std::uint32_t, 64> sgpr{};
+        // BOOTYTRAP_ROOT_VIEW_DEFER: root views set and not yet synced (the next draw or dispatch syncs those its
+        // root signature declares), with their VA, the bytes synced from it and the kind for the log
+        std::uint64_t views_pending = 0;
+        std::array<std::uint64_t, 64> view{};
+        std::array<std::uint32_t, 64> view_cap{};
+        std::array<const char*, 64> view_kind{};
     };
     Bound compute_bound, graphics_bound;
     // Slot 148's upload memory: blocks from d3d12::title_upload_block, bump-allocated, given back at Reset (the

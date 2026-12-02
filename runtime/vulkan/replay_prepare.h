@@ -862,6 +862,12 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             p.xdxr_bytes = std::min(room, source);
         } else if (std::holds_alternative<LabelWait>(command) || std::holds_alternative<LabelWrite>(command)) {
             p.skip = true;  // the queue's submissions wait on and signal the label (VulkanQueue); nothing to record
+        } else if (const auto* detile = std::get_if<DetileToBuffer>(&command)) {
+            if (!vk.emit_detile) return unsupported_because("detile: no GPU detiler");
+            if (!bind(detile->resource)) return ReplayResult::unresolved_resource;
+            if (!p.binding.buffer ||
+                !detail::within(detile->dst_offset, std::uint64_t(detile->row_words) * 4 * detile->height, p.binding.size))
+                return ReplayResult::invalid_copy;
         } else if (const auto* memory = std::get_if<CopyMemory>(&command)) {
             if (!vk.copy_buffer || !vk.buffer_at) return BOOTYTRAP_UNSUPPORTED();
             std::uint64_t src_room = memory->size, dst_room = memory->size;

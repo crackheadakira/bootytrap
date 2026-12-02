@@ -44,6 +44,7 @@ void take_view_changes(std::vector<std::uint64_t>& out);
 void take_streamed_writes(std::vector<rt::xmem::GpuPageEvent>& out);
 bool read_gpu_view(std::uint64_t va, std::uint64_t size, const std::vector<GpuBacking>& backings,
                    std::vector<std::uint8_t>& out);
+void gpu_view_bind_direct(std::uint64_t va, std::uint64_t size);
 
 template <ChildKind K, unsigned Slot>
 std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,

@@ -96,6 +96,17 @@ public:
         return insert(key.data(), index);
     }
 
+    // DEBUG (dispatch capture): the first key whose value is `value`, false when none is (a linear scan)
+    bool key_of(std::uint32_t value, std::uint32_t key[8]) const {
+        std::lock_guard lock(mutex_);
+        for (const auto& entry : entries_)
+            if (entry.pad == kSlotOccupiedMarker && entry.index == value) {
+                std::memcpy(key, entry.key, sizeof(entry.key));
+                return true;
+            }
+        return false;
+    }
+
     // Queries the index associated with key. Returns 0 if not found.
     std::uint32_t lookup(const std::uint32_t key[8]) const {
         std::lock_guard lock(mutex_);

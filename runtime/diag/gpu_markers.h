@@ -150,6 +150,12 @@ inline void (*dump_inputs)(const std::array<std::uint32_t, 35>& user_data, std::
 // Set by the first dump_inputs call (stall watch or device loss): a later one, after a reset lost VRAM, would only
 // overwrite it with what the reset left
 inline std::atomic<bool> inputs_dumped{false};
+// A dispatch capture (BOOTYTRAP_CAPTURE_DISPATCH) has stopped the queue to save and serve its inputs: no frames come
+// until the run ends, and the freeze watch leaves it alone
+inline std::atomic<bool> dispatch_capture_open{false};
+// A capture's replay asking for images by descriptor table value (need.txt `image <hex>` lines): each one looked up,
+// read back and appended to dispatch.txt
+inline void (*serve_images)(const std::string& dir, const std::vector<std::uint32_t>& values) = nullptr;
 // The list and command dump_inputs is called for
 inline std::atomic<std::uint64_t> dump_serial{0};
 inline std::atomic<std::uint32_t> dump_command{0};
@@ -173,10 +179,16 @@ inline std::unordered_map<std::uintptr_t, PipelineName> names;
 inline bool on();
 
 // The shader a compute pipeline runs, for the report (kept only while the markers are on).
+// Kept with markers off too: list_probe's LeafRehydration geometry sync and bvh_coherent_bind pick their pipelines by
+// these names (sp463-sp481: with markers off neither ran, and the BVH builder read stale window pages: device loss)
 inline void name_pipeline(std::uintptr_t pipeline, const std::string& shader, std::uint64_t code_base) {
-    if (!on()) return;
     std::lock_guard lock(names_mutex);
     names[pipeline] = {shader, code_base};
+}
+
+inline void forget_pipeline(std::uintptr_t pipeline) {
+    std::lock_guard lock(names_mutex);
+    names.erase(pipeline);
 }
 
 inline PipelineName pipeline_info(std::uintptr_t pipeline) {
@@ -543,7 +555,8 @@ std::uint32_t begin(VkCommandBuffer cb, const Commands& commands, PipelineOf&& p
         slots[slot].started = 0;
         slots[slot].done = 0;
     }
-    write(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, buffer, slot * sizeof(Slot), std::uint32_t(serial));
+    static const bool writes = sw::get(sw::GPU_MARKERS_WRITES);
+    if (writes) write(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, buffer, slot * sizeof(Slot), std::uint32_t(serial));
     return slot;
 }
 
@@ -573,10 +586,22 @@ inline std::string list_summary(const std::vector<std::uint64_t>& serials) {
     return out;
 }
 
-// Commands [0, completed) of the slot's list are done once the GPU passes this point.
+// Commands [0, completed) of the slot's list are done once the GPU passes this point. With GPU_MARKERS_TOP the write
+// happens when the command processor reaches it (issued, not finished): no end-of-pipe event per command, for runs
+// that must keep the GPU's overlap (sp463-sp467: device losses only with markers off)
 inline void reached(VkCommandBuffer cb, std::uint32_t slot, std::uint32_t completed) {
     if (slot >= kSlots) return;
-    write(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buffer, slot * sizeof(Slot) + 4, completed);
+    // GPU_MARKERS_LISTS: only the list's end, so the stall watch still sees lists finish (sp470: with no end write every
+    // list looked stuck at command 0, and the watch's umr wave halt reset the GPU)
+    static const bool lists_only = sw::get(sw::GPU_MARKERS_LISTS);
+    if (lists_only) {
+        std::lock_guard lock(records_mutex);
+        if (completed < records[slot].count) return;
+    }
+    static const bool top = sw::get(sw::GPU_MARKERS_TOP);
+    static const bool writes = sw::get(sw::GPU_MARKERS_WRITES);
+    if (writes) write(cb, top ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, buffer,
+          slot * sizeof(Slot) + 4, completed);
     if (BoundaryTimes* t = boundary_times; t && t->tags.size() < t->capacity) {
         std::uint64_t serial;
         {
@@ -630,7 +655,8 @@ inline std::vector<std::string> slowest_commands(const BoundaryTimes& t, const s
 // Returns the ring entry the copy went to (kArgSlots when none)
 inline std::uint32_t capture_args(VkCommandBuffer cb, VkBuffer source, VkDeviceSize offset, std::uint32_t slot,
                                   std::uint32_t command) {
-    if (slot >= kSlots || !arg_words) return kArgSlots;
+    static const bool on = sw::get(sw::GPU_MARKERS_ARGS);
+    if (slot >= kSlots || !arg_words || !on) return kArgSlots;
     const std::uint32_t at = next_arg.fetch_add(1) % kArgSlots;
     {
         std::lock_guard lock(records_mutex);

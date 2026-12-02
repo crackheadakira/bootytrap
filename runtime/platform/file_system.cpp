@@ -43,6 +43,10 @@
 #include "platform/file_system.h"
 #include "core/shims.h"
 #include "diag/startup_trace.h"
+#include "diag/copy_ledger.h"
+#include "diag/pool_access.h"
+#include "memory/pool_writes.h"
+#include "memory/write_tracker.h"
 
 namespace rt::fs {
 namespace {
@@ -1358,10 +1362,56 @@ using namespace rt::fs;
 // CreateFile, the FindFirstFile family, the attribute queries and DeleteFile arrive through kernel32/kernelbase
 // imports and through the api sets a GDK title is linked against (file-l1-1-0 for the find and attribute calls,
 // file-l1-2-0 and file-l2-1-0 for CreateFile).
+// ReadFile as the title calls it. The kernel writes the buffer, and a page the runtime guards (memory/write_tracker.h,
+// memory/pool_writes.h, the copy ledger's and pool access checks) would refuse it without a fault the runtime sees:
+// sp491's loading stalled on such a read into a stream pool page, with nothing in the log. So the buffer is opened in
+// each first, as DirectStorage's destinations are, and a read that still fails with an access error is reported with
+// whose guard was in the way. The title imports no completion routine (ReadFileEx, GetOverlappedResult, completion
+// ports), so its reads complete within the call.
+BOOL WINAPI read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPOVERLAPPED overlapped) {
+    if (buffer && bytes) {
+        bootytrap::write_tracker::prepare_write(buffer, bytes);
+        bootytrap::copy_ledger::unguard(buffer, bytes);
+        bootytrap::pool_access::unguard(buffer, bytes);
+        bootytrap::pool_writes::open_for_write(buffer, bytes);
+    }
+    const BOOL ok = ::ReadFile(file, buffer, bytes, read, overlapped);
+    if (!ok) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_NOACCESS || error == ERROR_INVALID_USER_BUFFER) {
+            MEMORY_BASIC_INFORMATION m{};
+            VirtualQuery(buffer, &m, sizeof(m));
+            const auto at = reinterpret_cast<std::uintptr_t>(buffer);
+            const char* who = bootytrap::pool_writes::guarded(buffer)         ? "pool writes (memory/pool_writes.h)"
+                              : bootytrap::write_tracker::watched(at)         ? "the write tracker"
+                              : (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))      ? "a no-access guard (copy ledger or pool access)"
+                              : m.Protect == PAGE_READONLY                      ? "a read-only page (no known guard)"
+                                                                                : "none known";
+            static std::mutex mutex;
+            static std::set<void*> told;
+            bool first = false;
+            {
+                std::lock_guard lock(mutex);
+                first = told.size() < 64 && told.insert(_ReturnAddress()).second;
+            }
+            if (first)
+                BT_WARN("file system", "ReadFile of %lu bytes into %p failed with error %lu (protection 0x%lx; guard: %s), "
+                        "called from %s\n", bytes, buffer, error, m.Protect, who,
+                        rt::shims::module_offset(reinterpret_cast<std::uint64_t>(_ReturnAddress())).c_str());
+        } else if (error == ERROR_IO_PENDING) {
+            BT_INFO_FIRST(1, "file system", "the title reads a file asynchronously (ReadFile pending): its buffer is "
+                          "written after the call, which the guards opened only for the call\n");
+        }
+        SetLastError(error);
+    }
+    return ok;
+}
+
 #define FILE_API(dll)                                                                                    \
     {dll, "CreateFileA", reinterpret_cast<void*>(&create_file_a)},                                       \
         {dll, "CreateFileW", reinterpret_cast<void*>(&create_file_w)},                                   \
         {dll, "CreateFile2", reinterpret_cast<void*>(&create_file2)},                                    \
+        {dll, "ReadFile", reinterpret_cast<void*>(&read_file)},                                          \
         {dll, "FindFirstFileA", reinterpret_cast<void*>(&find_first_file_a)},                            \
         {dll, "FindFirstFileW", reinterpret_cast<void*>(&find_first_file_w)},                            \
         {dll, "FindFirstFileExA", reinterpret_cast<void*>(&find_first_file_ex_a)},                       \

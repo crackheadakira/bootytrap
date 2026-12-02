@@ -125,20 +125,30 @@ inline void VulkanQueue::serve_capture() {
         std::FILE* f = std::fopen(need.c_str(), "r");
         if (!f) continue;
         std::vector<std::uint64_t> pages;
-        unsigned long long page = 0;
-        while (std::fscanf(f, "%llx", &page) == 1) pages.push_back(page & ~0xffffull);
+        std::vector<std::uint32_t> images;
+        char word[64];
+        while (std::fscanf(f, "%63s", word) == 1) {
+            if (std::strcmp(word, "image") == 0) {
+                unsigned value = 0;
+                if (std::fscanf(f, "%x", &value) == 1) images.push_back(value);
+            } else {
+                pages.push_back(std::strtoull(word, nullptr, 16) & ~0xffffull);
+            }
+        }
         std::fclose(f);
-        if (pages.empty()) {
+        if (pages.empty() && images.empty()) {
             std::remove(need.c_str());
             return;
         }
-        gpu_markers::save_pages(dir, pages);
-        BT_WARN("capture", "%zu page(s) saved for the replay\n", pages.size());
+        if (!pages.empty()) gpu_markers::save_pages(dir, pages);
+        if (!images.empty() && gpu_markers::serve_images) gpu_markers::serve_images(dir, images);
+        BT_WARN("capture", "%zu page(s) and %zu image(s) saved for the replay\n", pages.size(), images.size());
         std::remove(need.c_str());
     }
 }
 
 [[noreturn]] inline void VulkanQueue::capture_and_stop(const Dispatch& d) {
+    gpu_markers::dispatch_capture_open.store(true);
     const std::string name = gpu_markers::pipeline_name(d.pipeline);
     BT_WARN("capture", "dispatch %s (%u x %u x %u), recorded from the title's call at %p: waiting for the queue\n",
             name.c_str(), d.x, d.y, d.z, d.call_site);

@@ -1,5 +1,7 @@
 // GPU page mapping: the title's GPU virtual address views, BVH watch and coherence, reads through the views.
 #include "d3d12/xs/proxy.h"
+#include "diag/pool_access.h"
+#include "memory/pool_writes.h"
 
 namespace rt::d3d12_xs {
 // DEBUG (BOOTYTRAP_BVH_SNAPSHOT): the geometry record count of each LeafRehydration records block, by its VA
@@ -222,6 +224,8 @@ std::string describe_bvh_page(std::uint64_t gpu_va) {
 // bound to the title's own memory from now on, imported (rt::d3d12::import_title_page), instead of a window copy the
 // CPU never sees: the structure the header at `va` gives, else the 4 MiB a root view is taken to reach.
 // BOOTYTRAP_BVH_COHERENT=0 keeps the copies.
+void bind_view_pages_direct(const std::vector<std::pair<std::uint64_t, std::pair<void*, std::uint64_t>>>& todo);
+
 void bvh_coherent_bind(void* pipeline, std::uint64_t va) {
     if (!sw::get(sw::BVH_COHERENT) || !va || !pipeline) return;
     if (bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(pipeline)).rfind("bvh/", 0) != 0) return;
@@ -243,6 +247,11 @@ void bvh_coherent_bind(void* pipeline, std::uint64_t va) {
             if (!g_gpu_view_direct.count(it->first)) todo.push_back({it->first, it->second});
         }
     }
+    bind_view_pages_direct(todo);
+}
+
+// Slot-31 pages bound to the title's own memory, imported, instead of window copies: (page VA, (section, offset)) each
+void bind_view_pages_direct(const std::vector<std::pair<std::uint64_t, std::pair<void*, std::uint64_t>>>& todo) {
     if (todo.empty()) return;
     // Imported outside the lock: the import takes the section view, which takes g_gpu_pages_mutex
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imported(todo.size());
@@ -266,9 +275,25 @@ void bvh_coherent_bind(void* pipeline, std::uint64_t va) {
     static std::size_t next_report = 64;
     if (g_gpu_view_direct.size() >= next_report) {
         next_report *= 2;
-        BT_INFO("d3d12_xs", "BVH pages bound to the title's own memory: %zu\n", g_gpu_view_direct.size());
+        BT_INFO("d3d12_xs", "slot-31 pages bound to the title's own memory: %zu\n", g_gpu_view_direct.size());
     }
     (void)bound;
+}
+
+// A streamed texture the GPU detiler reads (title_textures.cpp gpu_detile_texture): its slot-31 pages in
+// [va, va + size) bound to the title's own memory, so the window copies none of them into VRAM slots (sp468: those
+// copies kept every streamed texture in VRAM twice, 30k slot pages, and the run hit the VRAM guard)
+void gpu_view_bind_direct(std::uint64_t va, std::uint64_t size) {
+    constexpr std::uint64_t kPage = 0x10000;
+    std::vector<std::pair<std::uint64_t, std::pair<void*, std::uint64_t>>> todo;
+    {
+        std::lock_guard lock(g_gpu_pages_mutex);
+        for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage) {
+            const auto it = g_gpu_view_pages.find(page);
+            if (it != g_gpu_view_pages.end() && !g_gpu_view_direct.count(page)) todo.push_back({page, it->second});
+        }
+    }
+    bind_view_pages_direct(todo);
 }
 
 std::atomic<std::uint64_t> g_gpu_view_epoch{0};
@@ -280,6 +305,7 @@ std::vector<std::uint64_t> g_view_changed_for_textures;
 std::vector<rt::xmem::GpuPageEvent> g_written_for_window, g_written_for_textures;
 void pull_written_locked() {
     if (!g_gpu_pages_listening || !g_gpu_pages.take_written) return;
+    bootytrap::pool_writes::flush();  // the title's CPU writes to pool pages the GPU reads, as written pages
     const std::size_t first = g_written_for_window.size();
     g_gpu_pages.take_written(g_written_for_window);
     bvh_watch_written(g_written_for_window.data() + first, g_written_for_window.size() - first);
@@ -319,6 +345,8 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                     g_gpu_view_events.push_back({va, nullptr, 0, g_gpu_view_direct.erase(va) != 0});
                     g_view_changed_for_textures.push_back(va);
                     g_gpu_view_pages.erase(va);
+                    bootytrap::pool_access::note(false, va, false);  // DEBUG: BOOTYTRAP_POOL_ACCESS
+                    bootytrap::pool_writes::note(false, va, false);
                     ++unmapped;
                     continue;
                 }
@@ -342,6 +370,8 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                 }
                 g_view_changed_for_textures.push_back(va);
                 g_gpu_view_pages[va] = {section, offset};
+                bootytrap::pool_access::note(false, va, true);  // DEBUG: BOOTYTRAP_POOL_ACCESS
+                bootytrap::pool_writes::note(false, va, true);
                 ++mapped;
             }
         }
