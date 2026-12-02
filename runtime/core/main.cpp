@@ -45,6 +45,7 @@
 #include "core/window_close.h"
 #include "diag/copy_ledger.h"
 #include "diag/pool_access.h"
+#include "memory/pool_roles.h"
 #include "memory/pool_writes.h"
 #include "platform/gameinput.h"
 #include "platform/pad_output.h"
@@ -815,7 +816,8 @@ int wmain(int argc, wchar_t** argv) {
     rt::dstorage::set_pages_io(&rt::xmem::pages_io);
     rt::dstorage::set_va_written(&rt::xmem::note_va_written);
     rt::d3d12_xs::set_gpu_pages({&rt::xmem::take_gpu_events, &rt::xmem::section_view, &rt::xmem::backing,
-                                    &rt::xmem::take_gpu_written, &rt::xmem::slab_backed});
+                                    &rt::xmem::take_gpu_written, &rt::xmem::slab_backed, &rt::xmem::pool_gpu_map,
+                                    &rt::xmem::pool_gpu_unmap});
     if (sw::is_set(sw::STACKS))
         CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(sw::get(sw::STACKS).c_str()), 0, nullptr));
     bootytrap::run_report::build_id() = BOOTYTRAP_BUILD_ID;
@@ -964,6 +966,7 @@ int wmain(int argc, wchar_t** argv) {
         bootytrap::copy_ledger::install(main_module.base);
         bootytrap::pool_access::install(main_module.base);
         bootytrap::pool_writes::install(main_module.base);
+        bootytrap::pool_roles::install(main_module.base);
         rt::memory::note_title_allocation(main_module.base, main_module.size, rt::memory::Owner::image);
         if (run) bootytrap::window_close::install();
         bootytrap::game_patches::install(main_module.base);

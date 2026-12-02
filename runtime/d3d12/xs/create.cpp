@@ -417,6 +417,12 @@ HRESULT proxy_create_placed_resource_x(DeviceProxy* self, void* va, const D3D12_
                  va, static_cast<int>(pc_desc.Dimension), static_cast<unsigned long long>(pc_desc.Width),
                  xbox_flags, state);
     if (pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        SUCCEEDED(create_in_place_title_texture(self->real, pc_desc, reinterpret_cast<std::uint64_t>(va), *riid, out)) &&
+        *out) {
+        track_title_texture(reinterpret_cast<std::uint64_t>(va), pc_desc, static_cast<ID3D12Resource*>(*out), true);
+        return S_OK;
+    }
+    if (pc_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
         SUCCEEDED(create_sparse_title_texture(self->real, pc_desc, reinterpret_cast<std::uint64_t>(va), *riid, out)) && *out) {
         track_title_texture(reinterpret_cast<std::uint64_t>(va), pc_desc, static_cast<ID3D12Resource*>(*out));
         return S_OK;

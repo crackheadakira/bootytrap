@@ -54,6 +54,7 @@ struct GpuDetile {
     std::uint64_t offset = 0;
     std::uint32_t width = 0, height = 0, origin_x = 0, origin_y = 0, tiles_x = 0, log_bytes = 0;
     bool four_k = false;
+    bool linear = false;
 };
 // A texel rectangle of one detiled page (detile_page), in elements: `offset` into its storage, `row_pitch` bytes.
 struct PageRect {
@@ -542,6 +543,27 @@ bool linear_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std:
     slice_pitch = static_cast<std::uint32_t>(r.slice2d_size_bytes);
     total = c.layout.size_bytes;
     return true;
+}
+
+bool gpu_linear(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std::uint64_t size, GpuDetile& out) {
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return false;
+    Computer c{};
+    c.desc = desc;
+    build_layout(c);
+    const std::uint32_t mips = c.layout.mip_levels;
+    const std::uint32_t element = c.layout.plane[0].bytes_per_element;
+    if (!mips || sub >= mips * c.array_slices || !element || element > 16 || (element & (element - 1))) return false;
+    const MipRecord& r = c.layout.plane[0].mip[sub % mips];
+    out = {};
+    out.offset = r.offset_bytes + std::uint64_t{sub / mips} * r.slice2d_size_bytes;
+    out.width = r.width_elements;
+    out.height = r.height_elements;
+    out.tiles_x = r.pitch_bytes;
+    out.log_bytes = std::uint32_t(std::countr_zero(element));
+    out.linear = true;
+    // whole words for the shader's reads, and inside the texture's bytes
+    return out.width && out.height && out.offset % 4 == 0 && out.tiles_x % 4 == 0 &&
+           out.offset + std::uint64_t{out.tiles_x} * (out.height - 1) + (std::uint64_t{out.width} << out.log_bytes) <= size;
 }
 
 // The title packs small linear textures closer than the 64 KiB a resource's size is rounded to (sp431: its 1x1

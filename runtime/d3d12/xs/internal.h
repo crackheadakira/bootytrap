@@ -75,9 +75,12 @@ struct GpuDetile {
     std::uint64_t offset = 0;
     std::uint32_t width = 0, height = 0, origin_x = 0, origin_y = 0, tiles_x = 0, log_bytes = 0;
     bool four_k = false;
+    bool linear = false;  // rows `tiles_x` bytes apart (gpu_linear)
 };
 bool gpu_detile(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t sub, std::uint64_t size,
                 GpuDetile& out);
+// A subresource of a linear 2D texture as the GPU detiler's linear mode reads it: false for a layout it cannot
+bool gpu_linear(const D3D12_RESOURCE_DESC& desc, std::uint32_t sub, std::uint64_t size, GpuDetile& out);
 struct PageRect {
     std::uint32_t mip, x, y, width, height;
     std::size_t offset;
