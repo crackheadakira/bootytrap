@@ -392,6 +392,11 @@ static void unique_ranges(vkd::BufferRanges& ranges) {
                  ranges.end());
 }
 
+void table_buffers(std::uint64_t table, unsigned first, unsigned count,
+                   std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) {
+    vkd::collect_table_buffers(table + std::uint64_t(first) * descriptor_size, count, out);
+}
+
 void sync_table_buffers(std::uint64_t table, unsigned count) {
     BT_SECTION("sync_table_buffers");
     vkd::BufferRanges ranges;
