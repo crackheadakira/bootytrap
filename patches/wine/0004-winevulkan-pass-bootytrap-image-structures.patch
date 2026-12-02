@@ -1,0 +1,41 @@
+--- a/dlls/winevulkan/make_vulkan
++++ b/dlls/winevulkan/make_vulkan
+@@ -1027,7 +1027,7 @@
+         if self.name == "VkInstance":
+             return "vulkan_instance_from_handle({0})->host.instance".format(name)
+         if self.name == "VkDeviceMemory":
+-            return "vulkan_device_memory_from_handle({0})->host.device_memory".format(name)
++            return "({0} ? vulkan_device_memory_from_handle({0})->host.device_memory : VK_NULL_HANDLE)".format(name)
+         if self.name == "VkPhysicalDevice":
+             return "vulkan_physical_device_from_handle({0})->host.physical_device".format(name)
+         if self.name == "VkQueue":
+@@ -2273,6 +2273,19 @@
+                 body += "        }\n"
+ 
+             body += "        default:\n"
++            if self.direction == Direction.INPUT and not self.conv:
++                # Bootytrap private structures (0x42545402 image swizzle, 0x42545403 image bound in a buffer):
++                # no Wine handles inside, copied as they are for the patched RADV
++                body += ident + "if (in_header->sType == (VkStructureType)0x42545402 || in_header->sType == (VkStructureType)0x42545403)\n"
++                body += ident + "{\n"
++                body += ident + "    size_t size = in_header->sType == (VkStructureType)0x42545402 ? 24 : 32;\n"
++                body += ident + "    VkBaseOutStructure *out_ext = conversion_context_alloc(ctx, size);\n"
++                body += ident + "    memcpy(out_ext, in_header, size);\n"
++                body += ident + "    out_ext->pNext = NULL;\n"
++                body += ident + "    out_header->pNext = out_ext;\n"
++                body += ident + "    out_header = out_ext;\n"
++                body += ident + "    break;\n"
++                body += ident + "}\n"
+             if self.direction == Direction.INPUT:
+                 body += ident + "FIXME(\"Unhandled sType %u.\\n\", in_header->sType);\n"
+             body += "            break;\n"
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -1619,6 +1619,7 @@
+     {
+         switch ((*next)->sType)
+         {
++        case (VkStructureType)0x42545402: break; /* Bootytrap: image swizzle mode (patched RADV) */
+         case VK_STRUCTURE_TYPE_DEDICATED_ALLOCATION_IMAGE_CREATE_INFO_NV: break;
+         case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO:
+             external_info = (VkExternalMemoryImageCreateInfo *)*next;
