@@ -25,6 +25,7 @@
 #include <vector>
 #include "core/log.h"
 #include "core/switches.h"
+#include "platform/keys.h"
 
 namespace bootytrap {
 
@@ -105,6 +106,15 @@ struct DebugOverlay::State {
 bool DebugOverlay::enabled() {
     static const bool on = sw::get(sw::OVERLAY);
     return on;
+}
+
+bool DebugOverlay::shown() {
+    static bool hidden = false;
+    if (rt::keys::pressed(rt::keys::Hotkey::overlay)) {
+        hidden = !hidden;
+        BT_INFO("overlay", "%s (%s)\n", hidden ? "hidden" : "shown", rt::keys::name(rt::keys::Hotkey::overlay));
+    }
+    return !hidden;
 }
 
 void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, const OverlayFrame& frame) {
@@ -278,7 +288,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
             GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
             io.AddMousePosEvent(float(cursor.x) * float(frame.extent.width) / float(client.right),
                                 float(cursor.y) * float(frame.extent.height) / float(client.bottom));
-            io.AddMouseButtonEvent(0, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+            io.AddMouseButtonEvent(0, rt::keys::down(VK_LBUTTON));
         } else {
             io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
             io.AddMouseButtonEvent(0, false);

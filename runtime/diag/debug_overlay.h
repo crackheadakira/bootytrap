@@ -1,6 +1,6 @@
 // A Dear ImGui window drawn into each presented swapchain image (vulkan_present.h, finish_image): frame timing, GPU
 // work, D3D12 calls by method and the most recent ones, from overlay_stats.h. Display only, no input.
-// BOOTYTRAP_OVERLAY=0 turns it off.
+// BOOTYTRAP_OVERLAY=0 turns it off; F1 (platform/keys.h) hides it and shows it again.
 #pragma once
 
 #ifndef VK_NO_PROTOTYPES
@@ -37,6 +37,8 @@ struct OverlayFrame {
 class DebugOverlay {
 public:
     static bool enabled();
+    // Not hidden with F1; call once a present, as it takes the key's latched presses
+    static bool shown();
     void draw(const OverlayDevice& device, VkCommandBuffer commands, const OverlayFrame& frame);
 
 private:

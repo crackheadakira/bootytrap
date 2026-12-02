@@ -118,8 +118,9 @@ struct OutputState {
 };
 bool output_state(int i, OutputState* out);
 
-// Where the keyboard pad reads keys from. Test seam: key_down(virtual_key) replaces GetAsyncKeyState, has_focus
-// replaces the foreground-window check of KeyboardPadMode::Focused. nullptr restores the default for either.
+// Where the keyboard pad (and every other keyboard reader, platform/keys.h) reads keys from. Test seam:
+// key_down(virtual_key) replaces GetAsyncKeyState, has_focus the foreground-window check of KeyboardPadMode::Focused
+// and of the hotkeys. nullptr restores the default for either.
 using KeyDownFn = bool (*)(int virtual_key);
 using HasFocusFn = bool (*)();
 void set_keyboard_source(KeyDownFn key_down, HasFocusFn has_focus);

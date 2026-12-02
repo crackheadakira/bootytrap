@@ -51,6 +51,7 @@
 
 #include "platform/gameinput.h"
 #include "platform/gameinput_abi.h"
+#include "platform/keys.h"
 #include "core/shims.h"
 #include "core/log.h"
 #include "core/switches.h"
@@ -1798,7 +1799,7 @@ void refresh_battery(Device* d, uint64_t now) {
 // The title reads gamepads, not the keyboard, so keys reach it as one more pad: an SDL virtual gamepad that this
 // code presses buttons on each poll. It then goes through open_pad and read_pad like any controller, so it gets a
 // device object, a player slot, readings, callbacks and UI navigation the same way. It has no motors, so rumble sent
-// to it is dropped. Keys are read with GetAsyncKeyState, which needs no window or message loop and works under Wine.
+// to it is dropped. Keys come from rt::keys (platform/keys.h), as every other reader of the keyboard gets them.
 // WASD is the left stick, the mouse the right stick, and the right/left mouse buttons the left/right triggers.
 
 constexpr rt::gameinput::KeyBinding kKeyBindings[] = {
@@ -1828,8 +1829,6 @@ constexpr int kStickDiagonal = 23170;  // 32767 / sqrt(2)
 // Integer math rounds toward zero, so the stick always reaches center.
 constexpr int kMouseAxisPerPixel = 1024;
 constexpr int kMouseDecayNum = 7, kMouseDecayDen = 8;
-
-bool async_key_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
 // ---- raw mouse input (its own thread) ----
 //
@@ -1908,14 +1907,6 @@ bool system_cursor_pos(int* x, int* y) {
     return true;
 }
 
-bool foreground_is_ours() {
-    const HWND w = GetForegroundWindow();
-    DWORD pid = 0;
-    return w && GetWindowThreadProcessId(w, &pid) && pid == GetCurrentProcessId();
-}
-
-std::atomic<rt::gameinput::KeyDownFn> g_key_down{async_key_down};
-std::atomic<rt::gameinput::HasFocusFn> g_has_focus{foreground_is_ours};
 std::atomic<rt::gameinput::CursorPosFn> g_cursor_pos{system_cursor_pos};
 
 struct KeyboardPad {
@@ -2032,9 +2023,9 @@ void update_keyboard_pad() {
     }
     // Out of focus every button, stick and trigger is released, so a key held while switching windows does not stay
     // pressed, and the cursor is read afresh on return, so moving it in another window does not swing the stick.
-    const bool active = mode == rt::gameinput::KeyboardPadMode::Always || g_has_focus.load()();
+    const bool active = mode == rt::gameinput::KeyboardPadMode::Always || rt::keys::focused();
     if (active) {
-        const rt::gameinput::KeyDownFn key_down = g_key_down.load();
+        const auto key_down = rt::keys::down;
         for (const auto& b : kKeyBindings) down[b.sdl_button] |= key_down(b.virtual_key);
         lx = key_down('D') - key_down('A');  // opposite keys cancel
         ly = key_down('S') - key_down('W');  // SDL's +Y is down
@@ -2057,9 +2048,9 @@ void update_keyboard_pad() {
         g_keyboard.right_x = g_keyboard.right_y = 0;
         g_keyboard.have_cursor = false;
     }
-    if (foreground_is_ours()) show_cursor_over(GetForegroundWindow());
+    if (rt::keys::foreground_is_ours()) show_cursor_over(GetForegroundWindow());
     clip_cursor(clip_wanted() && active && g_raw_ready && g_cursor_pos.load() == system_cursor_pos &&
-                foreground_is_ours());
+                rt::keys::foreground_is_ours());
     for (const auto& b : kKeyBindings) SDL_SetJoystickVirtualButton(g_keyboard.js, b.sdl_button, down[b.sdl_button]);
     const int reach = lx && ly ? kStickDiagonal : kStickFull;
     SDL_SetJoystickVirtualAxis(g_keyboard.js, SDL_GAMEPAD_AXIS_LEFTX, static_cast<Sint16>(lx * reach));
@@ -2860,10 +2851,7 @@ bool output_state(int i, OutputState* out) {
     return true;
 }
 
-void set_keyboard_source(KeyDownFn key_down, HasFocusFn has_focus) {
-    g_key_down = key_down ? key_down : async_key_down;
-    g_has_focus = has_focus ? has_focus : foreground_is_ours;
-}
+void set_keyboard_source(KeyDownFn key_down, HasFocusFn has_focus) { rt::keys::set_source(key_down, has_focus); }
 
 void set_cursor_source(CursorPosFn cursor_pos) { g_cursor_pos = cursor_pos ? cursor_pos : system_cursor_pos; }
 

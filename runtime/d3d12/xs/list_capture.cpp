@@ -2,6 +2,7 @@
 #include "d3d12/xs/proxy.h"
 #include "memory/descriptor_read.h"
 #include "memory/readable.h"
+#include "platform/keys.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -520,32 +521,16 @@ bool g_diag_titles_dumped = false;  // this diagnostic run's or capture's title 
 // BOOTYTRAP_CAPTURE_TEXTURES=<N> (1: 256): a capture also dumps the N largest live title textures
 bool diag_title_textures_wanted() { return sw::get(sw::CAPTURE_TEXTURES) != 0; }
 
-// At each present: the dumps that are due are read back and summarised; F11 starts a capture of the next two frames
-// (bootytrap::diag::begin_capture), whose folder closes once their dumps are written.
+// At each present: the dumps that are due are read back and summarised; F9 (platform/keys.h) starts a capture of the
+// next two frames (bootytrap::diag::begin_capture), whose folder closes once their dumps are written.
 void diag_capture_key() {
     namespace dg = bootytrap::diag;
     static bool down = false;
-    // F11 is watched every 10 ms on its own thread and a press latched until the next present takes it: read only
-    // at presents, a tap at 1-2 fps fell between them and had to be held or spammed (sp323)
-    static std::atomic<bool> latched{false};
-    static const bool watcher = [] {
-        std::thread([] {
-            bool was = false;
-            for (;;) {
-                const bool now = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
-                if (now && !was) {
-                    latched.store(true, std::memory_order_relaxed);
-                    BT_INFO("capture", "F11 down (frame %llu)\n", (unsigned long long)bootytrap::diag::frame());
-                }
-                was = now;
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-        }).detach();
-        return true;
-    }();
-    (void)watcher;
-    bool pressed = latched.exchange(false, std::memory_order_relaxed);
-    // BOOTYTRAP_CAPTURE_AT=<seconds>: one capture that many seconds after the first present, as if F11 were pressed.
+    bool pressed = rt::keys::pressed(rt::keys::Hotkey::capture);
+    if (pressed)
+        BT_INFO("capture", "%s down (frame %llu)\n", rt::keys::name(rt::keys::Hotkey::capture),
+                (unsigned long long)dg::frame());
+    // BOOTYTRAP_CAPTURE_AT=<seconds>: one capture that many seconds after the first present, as if F9 were pressed.
     static const ULONGLONG first_present = GetTickCount64();
     static const double capture_at = sw::is_set(sw::CAPTURE_AT) ? sw::get(sw::CAPTURE_AT) : -1.0;
     static bool timed_done = false;
