@@ -916,7 +916,7 @@ private:
     // the presentation engine.
     void finish_image(VkCommandBuffer commands, std::uint32_t image) {
 #ifdef BOOTYTRAP_DEBUG_OVERLAY
-        if (DebugOverlay::enabled()) {
+        if (DebugOverlay::enabled() && DebugOverlay::shown()) {
             const OverlayDevice device{instance_, physical_, context_.device(), queue_family_, queue_,
                                        get_instance_, vkGetDeviceProcAddr_, &context_.submit_mutex()};
             const OverlayFrame frame{images_[image], format_, extent_, std::uint32_t(images_.size()),
