@@ -18,6 +18,7 @@ import sys
 import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import replay_images  # noqa: E402
 import spirv_workgroup_interp as wave2  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -40,9 +41,13 @@ dump, max_steps = args.dump, args.max_steps
 
 info = {}
 ranges = []
+buffers = []
 for line in open(f"{dump}/dispatch.txt"):
     k, _, rest = line.strip().partition(" ")
-    if k == "range":
+    if k == "buffer":
+        s_, b_, name = rest.split()[:3]
+        buffers.append(((int(s_), int(b_)), name))
+    elif k == "range":
         va, size, name = rest.split()[:3]
         ranges.append((int(va, 16), int(size, 16), name))
     else:
@@ -72,6 +77,34 @@ if args.shader.endswith(".spv"):
 else:
     text = open(args.shader).read()
 mod = wave2._Module(text)
+
+# Descriptor variables: the buffers dispatch.txt names (the hash table at set 0, binding 2), and the bindless image
+# and sampler arrays over the capture's images (tools/replay_images.py)
+images = replay_images.Capture(dump)
+descriptors = {}
+for key, name in buffers:
+    data = open(f"{dump}/{name}", "rb").read()
+    descriptors[key] = [list(struct.unpack(f"<{len(data) // 4}I", data[: len(data) // 4 * 4]))]
+for vid, cls, pointee, _ in mod.globals:
+    key = tuple(mod.bindings.get(vid, ()))
+    if not key or key in descriptors or cls != "UniformConstant":
+        continue
+    k = mod.types.get(pointee, ("",))
+    if k[0] not in ("rarr", "arr"):
+        continue
+    e = mod.types.get(k[1], ("",))
+    if e[0] != "opaque":
+        continue
+    if e[1] == "OpTypeSampler":
+        array = replay_images.Bindless(images, key[1], "sampler")
+    elif e[1] == "OpTypeImage":
+        array = replay_images.Bindless(images, key[1], "image", e[2][1], e[2][3] == "1")
+    else:
+        continue
+    array.type_id = k[1]
+    descriptors[key] = array
+print(f"{len(images.images)} images and {len(images.samplers)} samplers in the capture; "
+      f"{len(descriptors)} descriptor variables bound", flush=True)
 local = [int(x) for x in __import__("re").search(r"LocalSize (\d+) (\d+) (\d+)", text).groups()]
 threads = local[0] * local[1] * local[2]
 WAVE = args.wave
@@ -122,7 +155,7 @@ def run(i):
     w = wave2._Wave(mod, WAVE, push, max_steps, builtins={
         "LocalInvocationId": lambda lane, i=i: (i * WAVE + lane, 0, 0),
         "WorkgroupId": lambda lane: (args.group, 0, 0),
-    }, memory=memory, shared=shared, barrier=barrier)
+    }, memory=memory, shared=shared, barrier=barrier, descriptors=descriptors, images=images)
     w.index = i
     results[i] = w
     try:
@@ -151,6 +184,14 @@ for i, w in enumerate(results):
     top = sorted(w.block_counts.items(), key=lambda kv: -kv[1])[:8]
     print("  hottest blocks:", top)
 print("barriers:", state["barriers"])
+# What the waves wrote to images (OpImageWrite): the first texels of each lane's writes, as values
+writes = [x for w in results if w for x in w.image_writes]
+print(len(writes), "image writes")
+for lane, ref, coord, value in writes[:args.count * 8]:
+    print(f"  lane {lane:2} {ref} at {coord}: {' '.join(f'{v:.6g}' if isinstance(v, float) else f'{v:#x}' for v in value)}")
+if images.missing:
+    print(f"{len(images.missing)} images the shader read that the capture lacks (table values):",
+          " ".join(f"{v:#x}" for v in sorted(images.missing)[:20]))
 
 
 def words(va, n):
@@ -182,15 +223,16 @@ if args.serve:
     import time
     need = f"{dump}/need.txt"
     missing = sorted({page for (_, page) in pages})
+    wanted = sorted(images.missing)
     round_ = int(os.environ.get("GPU_HANG_REPLAY_ROUND", "1"))
-    if not missing or round_ >= 8:
+    if (not missing and not wanted) or round_ >= 8:
         if args.release:
             open(need, "w").close()
         print("nothing missing" if not missing else "8 rounds: stopping", flush=True)
     else:
         with open(need, "w") as f:
-            f.write("".join(f"{page:x}\n" for page in missing))
-        print(f"round {round_}: asked for {len(missing)} page(s)", flush=True)
+            f.write("".join(f"{page:x}\n" for page in missing) + "".join(f"image {v:x}\n" for v in wanted))
+        print(f"round {round_}: asked for {len(missing)} page(s) and {len(wanted)} image(s)", flush=True)
         for _ in range(3000):
             if not os.path.exists(need):
                 break

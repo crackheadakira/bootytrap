@@ -171,6 +171,7 @@ class _Module:
         self.consts = {}
         self.ptr_types = {}
         self.globals = []           # (id, storage class, pointee type, initializer id)
+        self.bindings = {}          # id -> [set, binding] of a descriptor variable
         self.builtins = {}
         self.locations = {}
         self.blocks = {}
@@ -240,6 +241,8 @@ class _Module:
                     self.builtins[a[0]] = a[2]
                 elif len(a) >= 3 and a[1] == "Location":
                     self.locations[a[0]] = int(a[2])
+                elif len(a) >= 3 and a[1] in ("DescriptorSet", "Binding"):
+                    self.bindings.setdefault(a[0], [0, 0])[0 if a[1] == "DescriptorSet" else 1] = int(a[2])
                 continue
             self._header(res, op, a)
         if self.entry is None:
@@ -271,7 +274,7 @@ class _Module:
         elif op == "OpTypePointer":
             self.ptr_types[res] = (a[0], a[1])
         elif op in ("OpTypeImage", "OpTypeSampler", "OpTypeSampledImage"):
-            t[res] = ("opaque", op)  # declared; using one is reported (_NotModelled)
+            t[res] = ("opaque", op, tuple(a))  # declared; bound through `descriptors`, else _NotModelled
         elif op == "OpConstant":
             k = t[a[0]]
             if k[0] == "int":
@@ -350,7 +353,7 @@ def _copy(v):
 
 class _Wave:
     def __init__(self, mod, wave, push_constants, max_steps, builtins=None, inputs=None, memory=None, shared=None,
-                 barrier=None):
+                 barrier=None, descriptors=None, images=None):
         self.m = mod
         self.wave = wave
         self.pcw = list(push_constants or [])
@@ -363,6 +366,11 @@ class _Wave:
         self.shared = shared if shared is not None else {}
         self.barrier = barrier
         self.block_counts = {}
+        # Descriptor variables by (set, binding): the value the variable holds (a buffer's struct, a bindless array).
+        # `images` samples them (tools/replay_images.py); OpImageWrite results go to image_writes.
+        self.descriptors = descriptors or {}
+        self.images = images
+        self.image_writes = []
         for lane in self.lanes:
             for vid, cls, pointee, init in mod.globals:
                 if cls == "PushConstant":
@@ -391,8 +399,10 @@ class _Wave:
                 elif cls == "Workgroup":
                     box = self.shared.setdefault(vid, [mod.zero(pointee)])
                 elif cls in ("UniformConstant", "StorageBuffer", "Uniform"):
-                    # Descriptor bindings (images, samplers, bindless buffers): a replay that reads one says so
-                    box = [_NotModelled(f"{cls} variable {vid}")]
+                    # Descriptor bindings (images, samplers, bindless buffers): bound by `descriptors`, else a
+                    # replay that reads one says so
+                    key = tuple(mod.bindings.get(vid, ()))
+                    box = [self.descriptors[key]] if key in self.descriptors else [_NotModelled(f"{cls} variable {vid}")]
                 else:
                     box = [_copy(mod.consts[init]) if init else mod.zero(pointee)]
                     if cls == "Output":
@@ -766,6 +776,8 @@ class _Wave:
     # -- per-invocation instructions -----------------------------------------------------------------------------
     def eval(self, lane, res, op, a):
         m = self.m
+        if op.startswith("OpImage") or op == "OpSampledImage":
+            return self.image_op(lane, op, a)
         if op == "OpVariable":
             cls, pointee = m.ptr_types[a[0]]
             if cls != "Function":
@@ -817,7 +829,7 @@ class _Wave:
                 idx = self.int_of(lane, x)
                 container = box[i]
                 k = m.types[ty]
-                if k[0] not in ("arr", "vec", "struct"):
+                if k[0] not in ("arr", "rarr", "vec", "struct"):
                     raise UnsupportedConstruct(f"access chain into {k[0]}")
                 if not 0 <= idx < len(container):
                     raise UnsupportedConstruct(f"access chain index {idx} out of range {len(container)}")
@@ -1201,6 +1213,95 @@ class _Wave:
         raise UnsupportedConstruct(f"GLSL.std.450 {name}")
 
 
+def _image_type(mod, ref):
+    """(Dim, arrayed, integer result) of the image type a bindless array holds"""
+    k = mod.types.get(ref.array.type_id, ())
+    args = k[2] if len(k) > 2 else ()
+    sampled = mod.types.get(args[0], ("float",))[0] if args else "float"
+    return (args[1] if len(args) > 1 else "2D"), (len(args) > 3 and args[3] == "1"), sampled == "int"
+
+
+def _image_ops(cls):
+    def image_op(self, lane, op, a):
+        import replay_images as images_mod
+        m = self.m
+        if self.images is None:
+            raise UnsupportedConstruct(f"{op}: no images bound")
+        if op == "OpSampledImage":
+            return ("sampled", self.val(lane, a[1]), self.val(lane, a[2]))
+        if op == "OpImage":
+            v = self.val(lane, a[1])
+            return v[1] if isinstance(v, tuple) and v and v[0] == "sampled" else v
+        rk = m.types.get(a[0], ("",))
+        n = rk[2] if rk[0] == "vec" else 1
+        elem = m.types.get(rk[1], ("",))[0] if rk[0] == "vec" else rk[0]
+
+        def result(rgba):
+            if rgba is None:
+                rgba = (0.0, 0.0, 0.0, 0.0)
+            if elem == "float":
+                vals = tuple(_f32_pack(float(x)) for x in rgba[:n])
+            else:
+                vals = tuple(int(x) & MASK for x in rgba[:n])
+            return vals if rk[0] == "vec" else vals[0]
+
+        def floats(x):
+            v = self.val(lane, x)
+            return [_f32_unpack(c) for c in v] if isinstance(v, tuple) else [_f32_unpack(v)]
+
+        def ints(x):
+            v = self.val(lane, x)
+            return [c & MASK for c in v] if isinstance(v, tuple) else [v & MASK]
+
+        if op in ("OpImageSampleExplicitLod", "OpImageSampleImplicitLod"):
+            sampled = self.val(lane, a[1])
+            if not (isinstance(sampled, tuple) and sampled[0] == "sampled"):
+                raise UnsupportedConstruct(f"{op} on {sampled!r}")
+            ref, smp = sampled[1], sampled[2]
+            dim, arrayed, _ = _image_type(m, ref)
+            img = self.images.image(ref.index, dim, arrayed)
+            words = self.images.samplers.get(smp.index) if hasattr(smp, "index") else None
+            c = floats(a[2])
+            layer = 0
+            if arrayed and dim == "2D":
+                layer = max(0, int(round(c[2]))) if len(c) > 2 else 0
+            if dim == "Cube":
+                raise UnsupportedConstruct("cube sampling is not modelled")
+            return result(images_mod.sample(img, words, c, layer))
+        if op in ("OpImageFetch", "OpImageRead"):
+            ref = self.val(lane, a[1])
+            dim, arrayed, _ = _image_type(m, ref)
+            img = self.images.image(ref.index, dim, arrayed)
+            c = ints(a[2])
+            if img is None:
+                return result(None)
+            layer = c[2] if arrayed and len(c) > 2 else 0
+            z = c[2] if img.type == images_mod.IMG_3D and len(c) > 2 else 0
+            x, y = min(c[0], img.w - 1), min(c[1] if len(c) > 1 else 0, img.h - 1)
+            return result(images_mod.texel(img, layer, x, y, min(z, img.d - 1)))
+        if op == "OpImageWrite":
+            ref = self.val(lane, a[0])
+            v = self.val(lane, a[2])
+            v = v if isinstance(v, tuple) else (v,)
+            shown = tuple(_f32_unpack(x) if isinstance(x, F) else x for x in v)
+            self.image_writes.append((lane.index, ref, tuple(ints(a[1])), shown))
+            return None
+        if op in ("OpImageQuerySizeLod", "OpImageQuerySize"):
+            ref = self.val(lane, a[1])
+            dim, arrayed, _ = _image_type(m, ref)
+            img = self.images.image(ref.index, dim, arrayed)
+            if img is None:
+                return result(None)
+            dims = {"1D": [img.w], "2D": [img.w, img.h], "3D": [img.w, img.h, img.d]}.get(dim, [img.w, img.h])
+            if arrayed:
+                dims.append(len(img.files))
+            return tuple(d & MASK for d in dims[:n]) if rk[0] == "vec" else dims[0] & MASK
+        raise UnsupportedConstruct(op)
+
+    cls.image_op = image_op
+    return cls
+
+
 class _BuiltinNotModelled:
     __slots__ = ("name",)
 
@@ -1221,3 +1322,5 @@ def run_wave(text, wave=32, push_constants=None, max_steps=2_000_000, builtins=N
     w = _Wave(_Module(text), wave, push_constants, max_steps, builtins, inputs=inputs, memory=memory)
     outputs = w.run()
     return {"outputs": outputs, "steps": w.steps, "memory": w.memory}
+
+_image_ops(_Wave)
