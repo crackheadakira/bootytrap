@@ -60,7 +60,98 @@ inline void VulkanQueue::trace_held_labels(const char* what, const std::vector<C
                   static_cast<const void*>(this), what, lists.size(), label_trace_ms(), lists_with, order.c_str());
 }
 
+// DEBUG (BOOTYTRAP_ORDER_TRACE=<pipeline name parts, comma list>): the order the queues are handed work, from the
+// first frame: per submission (a global sequence number, the queue, the presents so far), each draw, dispatch and
+// ExecuteIndirect whose pipeline name holds a part, with its render targets; every clear, in any submission; and the
+// label waits and writes of submissions that hold a matching command. BOOTYTRAP_ORDER_TRACE_MAX lines in all.
+inline void order_trace(const void* queue, std::span<const CommandList* const> lists) {
+    static const std::vector<std::string> parts = [] {
+        std::vector<std::string> out;
+        const std::string& all = sw::get(sw::ORDER_TRACE);
+        for (std::size_t at = 0; at < all.size();) {
+            std::size_t end = all.find(',', at);
+            if (end == std::string::npos) end = all.size();
+            if (end > at) out.push_back(all.substr(at, end - at));
+            at = end + 1;
+        }
+        return out;
+    }();
+    if (parts.empty()) return;
+    static std::atomic<std::int64_t> budget{std::int64_t(sw::get(sw::ORDER_TRACE_MAX))};
+    static std::atomic<std::uint64_t> sequence{0};
+    if (budget.load(std::memory_order_relaxed) <= 0) return;
+    const auto named = [&](std::uintptr_t pipeline, std::string& name) {
+        name = gpu_markers::pipeline_name(pipeline);
+        for (const std::string& p : parts)
+            if (name.find(p) != std::string::npos) return true;
+        return false;
+    };
+    // Clears count from the first matching pipeline on (the boot clears would use up the lines)
+    static std::atomic<bool> started{false};
+    bool matching = false, clears = false;
+    std::string name;
+    for (const CommandList* list : lists)
+        for (const Command& c : list->commands()) {
+            if (const auto* d = std::get_if<Dispatch>(&c); d && named(d->pipeline, name)) matching = true;
+            if (const auto* d = std::get_if<Draw>(&c); d && named(d->pipeline, name)) matching = true;
+            if (const auto* e = std::get_if<ExecuteIndirect>(&c); e && e->pipeline && named(e->pipeline, name))
+                matching = true;
+            if (std::holds_alternative<ClearRenderTarget>(c) || std::holds_alternative<ClearUnorderedAccess>(c) ||
+                std::holds_alternative<ClearDepthStencil>(c))
+                clears = true;
+        }
+    if (matching) started.store(true, std::memory_order_relaxed);
+    if (!matching && !(clears && started.load(std::memory_order_relaxed))) return;
+    const std::uint64_t s = sequence.fetch_add(1, std::memory_order_relaxed);
+    const unsigned long long frame = stats::present_x.count.load(std::memory_order_relaxed);
+    const auto say = [&](const char* format, auto... args) {
+        if (budget.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
+        char line[384];
+        std::snprintf(line, sizeof line, format, args...);
+        BT_INFO("order", "s%llu q%p f%llu %s\n", (unsigned long long)s, queue, frame, line);
+    };
+    for (std::size_t li = 0; li < lists.size(); ++li) {
+        const auto commands = lists[li]->commands();
+        for (std::size_t ci = 0; ci < commands.size(); ++ci) {
+            const Command& c = commands[ci];
+            if (const auto* d = std::get_if<Dispatch>(&c); d && named(d->pipeline, name)) {
+                say("L%zu c%zu dispatch %ux%ux%u %s", li, ci, d->x, d->y, d->z, name.substr(0, 150).c_str());
+            } else if (const auto* d = std::get_if<Draw>(&c); d && named(d->pipeline, name)) {
+                std::string rts;
+                if (d->views)
+                    for (std::uint32_t r = 0; r < d->views->render_target_count && r < 8; ++r)
+                        if (const auto& t = d->views->render_targets[r]; t.resource) {
+                            char one[64];
+                            std::snprintf(one, sizeof one, " rt%u=%llx/m%u/l%u+%u", r, (unsigned long long)t.resource,
+                                          t.mip, t.first_layer, t.layer_count);
+                            rts += one;
+                        }
+                say("L%zu c%zu draw %u x%u %s%s", li, ci, d->count, d->instances, name.substr(0, 150).c_str(),
+                    rts.c_str());
+            } else if (const auto* e = std::get_if<ExecuteIndirect>(&c); e && e->pipeline && named(e->pipeline, name)) {
+                say("L%zu c%zu indirect %s", li, ci, name.substr(0, 150).c_str());
+            } else if (const auto* r = std::get_if<ClearRenderTarget>(&c)) {
+                say("L%zu c%zu clear rt %llx/m%u/l%u+%u to %g %g %g %g", li, ci, (unsigned long long)r->target.resource,
+                    r->target.mip, r->target.first_layer, r->target.layer_count, double(r->color[0]),
+                    double(r->color[1]), double(r->color[2]), double(r->color[3]));
+            } else if (const auto* u = std::get_if<ClearUnorderedAccess>(&c)) {
+                say("L%zu c%zu clear uav %llx%s to %08x %08x %08x %08x", li, ci, (unsigned long long)u->view.resource,
+                    u->view.buffer ? " (buffer)" : "", u->values[0], u->values[1], u->values[2], u->values[3]);
+            } else if (const auto* z = std::get_if<ClearDepthStencil>(&c)) {
+                say("L%zu c%zu clear ds %llx to %g", li, ci, (unsigned long long)z->target.resource, double(z->depth));
+            } else if (const auto* w = std::get_if<LabelWait>(&c)) {
+                say("L%zu c%zu wait label %llx >= %llx", li, ci, (unsigned long long)w->address,
+                    (unsigned long long)w->reference);
+            } else if (const auto* w = std::get_if<LabelWrite>(&c)) {
+                say("L%zu c%zu write label %llx = %llx", li, ci, (unsigned long long)w->address,
+                    (unsigned long long)w->value);
+            }
+        }
+    }
+}
+
 inline ReplayResult VulkanQueue::execute(std::span<const CommandList* const> lists, const PinFn& pin) {
+    order_trace(this, lists);
     if (pending_uploads && !pending_uploads->empty()) {
         std::vector<PendingUpload> uploads;
         uploads.swap(*pending_uploads);
@@ -384,6 +475,12 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
         };
         replay.emit_counted_dispatch = [this](VkCommandBuffer cb, const CountedDispatch& job) {
             context_.counted_dispatch_->emit(cb, job);
+        };
+    }
+    if (kind_ != QueueKind::copy && context_.title_detile_) {
+        replay.emit_detile = [this, base = replay.heap_base](VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset,
+                                                             const DetileToBuffer& d) {
+            context_.title_detile_->emit(cb, base, buffer, offset, d);
         };
     }
     if (context_.depth24_ && !transfer_only) {
@@ -831,6 +928,7 @@ inline ReplayResult VulkanQueue::execute_split(std::span<const CommandList* cons
                 if (!prefix.commands().empty()) now.push_back(&prefix);
                 if (!now.empty()) note(execute_now(now));
                 if (semaphore && !context_.holds().pending(semaphore, wait->reference)) {
+                    note_label_wait_on_high(*wait, context_.holds().signaled_value(semaphore));
                     waits_.push_back(semaphore);
                     wait_values_.push_back(wait->reference);
                     ++label_stats_.gpu_waits;

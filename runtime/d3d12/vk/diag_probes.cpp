@@ -1,10 +1,67 @@
 // DEBUG: hung-dispatch dumps, dispatch probes, FSPX warm-up and spin probes.
 #include "d3d12/vk/device.h"
+#include "memory/descriptor_read.h"
 
 namespace rt::d3d12 {
 // DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
 // address is read as a descriptor table: its first 0x60 bytes, and each buffer descriptor (V#) in it decoded with the
 // first 64 bytes it points at, as the GPU sees them next to the title's own bytes.
+// A captured image: `image <table value> type .. format .. <w>x<h>x<d> layers <first>+<count> mip <first> dxgi <f>
+// [files]`, every layer of the view's first mip read back (Resource::read_raw) into <dir>\img_*.bin
+static std::string capture_image_line(const std::string& dir, const bootytrap::gfx10::ImageWords& tw,
+                                      const bootytrap::gfx10::Image& image, std::uint32_t slot, unsigned serial) {
+    char head[192];
+    std::snprintf(head, sizeof head, "image %u type %u format %u %ux%ux%u layers %u+%u mip %u", slot,
+                  unsigned(image.type), image.format, image.width, image.height, image.depth, image.first_layer,
+                  image.layer_count, image.first_mip);
+    std::string line = head;
+    (void)tw;
+    ID3D12Resource* res = diag_image_resource(image.address);
+    if (!res) return line + " (no resource)";
+    const D3D12_RESOURCE_DESC desc = res->GetDesc();
+    const unsigned mips = std::max<unsigned>(desc.MipLevels, 1);
+    const bool volume = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const unsigned layers = volume ? 1 : std::min(image.layer_count, 64u);
+    line += " dxgi " + std::to_string(unsigned(desc.Format));
+    for (unsigned l = 0; l < layers; ++l) {
+        const unsigned layer = volume ? 0 : image.first_layer + l;
+        char file[96];
+        std::snprintf(file, sizeof file, "img_%u_t%u_%u_L%u.bin", slot, unsigned(image.type), serial, layer);
+        std::vector<std::uint8_t> texels;
+        auto* object = vkd::Resource::from<vkd::Resource>(res);
+        bool ok = object && object->read_raw(image.first_mip + layer * mips, texels);
+        if (ok)
+            if (std::FILE* f = std::fopen((dir + "\\" + file).c_str(), "wb")) {
+                std::fwrite(texels.data(), 1, texels.size(), f);
+                std::fclose(f);
+            } else {
+                ok = false;
+            }
+        line += std::string(" ") + (ok ? file : "-");
+    }
+    res->Release();
+    return line;
+}
+
+void serve_capture_images(const std::string& dir, const std::vector<std::uint32_t>& values) {
+    DeviceState* state = g_arena_state;
+    if (!state || !state->bindless) return;
+    std::FILE* index = std::fopen((dir + "\\dispatch.txt").c_str(), "a");
+    if (!index) return;
+    static unsigned serial = 100000;
+    for (const std::uint32_t value : values) {
+        bootytrap::gfx10::ImageWords tw{};
+        bootytrap::gfx10::Image image{};
+        if (!state->bindless->table().key_of(value, tw.data()) || !bootytrap::gfx10::is_image(tw) ||
+            !bootytrap::gfx10::decode(tw, image)) {
+            std::fprintf(index, "image %u (no key)\n", value);
+            continue;
+        }
+        std::fprintf(index, "%s\n", capture_image_line(dir, tw, image, value, serial++).c_str());
+    }
+    std::fclose(index);
+}
+
 void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) {
     DeviceState* state = g_arena_state;
     if (!state || !state->context) return;
@@ -23,6 +80,10 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     const auto snaps = table_snapshots_of(bootytrap::gpu_markers::dump_serial, bootytrap::gpu_markers::dump_command);
     const auto view = [&](std::uint64_t va, std::uint32_t* gpu, std::uint32_t* cpu, std::size_t n) {
         std::string where = state->diag_view(va, gpu, cpu, n);
+        // A placed heap bound to the title's slab pages: the GPU reads those, not the arena's own memory (sp416: the
+        // dispatch's tables came out all zero)
+        if (rt::memory::read_table(va, gpu, n, rt::memory::TableSide::placed_title).complete)
+            where = "placed heap (title)";
         for (const auto& [t, bytes] : snaps) {
             const std::uint64_t lo = std::max(va, t.va), hi = std::min(va + n, t.va + t.bytes);
             if (lo >= hi) continue;
@@ -284,6 +345,61 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         }
         BT_WARN("gpu markers", "pointer pages: %zu named in the saved ranges, %u saved, %u over the cap\n",
                 distinct, saved, skipped);
+    }
+    // A capture: the images and samplers the dispatch's tables name, for a replay that samples them. Each image as
+    // `image <bindless index> type <T# type> format <T# format> <w>x<h>x<d> layers <first>+<count> mip <first>
+    // dxgi <the resource's DXGI format> [files]`, every layer of the view's first mip in the resource's own linear format (a 3D image's file holds
+    // all its slices); each sampler as `sampler <index> <S# words>`. The index is what the shader's own lookup of
+    // the descriptor hash table finds.
+    if (capture && index && state->bindless) {
+        const bootytrap::DescriptorTable& lookup = state->bindless->table();
+        std::unordered_set<std::string> told;
+        unsigned images = 0, samplers = 0;
+        for (int i = 0; i < 16; ++i) {
+            const std::uint64_t table = user_data[i];
+            if (table < 0x10000 || table % 16) continue;
+            if (extents_known && !extents[i]) continue;
+            const std::uint64_t reach = !extents_known ? 0x100 : extents[i] < 0 ? 0x10000
+                                      : std::max<std::uint64_t>(0x100, std::uint64_t(extents[i]));
+            std::vector<std::uint32_t> g(std::size_t(reach / 4)), c(g.size());
+            view(table, g.data(), c.data(), std::size_t(reach));
+            for (std::size_t q = 0; q + 4 <= g.size(); q += 4) {
+                const std::uint32_t* v = g.data() + q;
+                if (!v[0] && !v[1] && !v[2] && !v[3]) continue;
+                bootytrap::DescriptorKey key{};
+                bootytrap::gfx10::ImageWords tw{};
+                bootytrap::gfx10::Image image{};
+                if (q % 8 == 0 && q + 8 <= g.size()) {
+                    std::copy(v, v + 8, tw.begin());
+                    if (bootytrap::gfx10::is_image(tw) && bootytrap::gfx10::decode(tw, image)) {
+                        std::copy(tw.begin(), tw.end(), key.begin());
+                        const std::uint32_t slot = lookup.lookup(key);
+                        char seen[96];
+                        std::snprintf(seen, sizeof seen, "%u %llx %u %u %u", slot, (unsigned long long)image.address,
+                                      image.format, image.first_layer, image.first_mip);
+                        if (!told.insert(seen).second) {
+                            q += 4;
+                            continue;
+                        }
+                        std::fprintf(index, "%s\n", capture_image_line(dir, tw, image, slot, images).c_str());
+                        ++images;
+                        q += 4;  // the T#'s second half
+                        continue;
+                    }
+                }
+                // A sampler: an S# is a key padded with zeros
+                std::copy(v, v + 4, key.begin());
+                if (const std::uint32_t slot = lookup.lookup(key)) {
+                    char line[160];
+                    std::snprintf(line, sizeof line, "sampler %u %08x %08x %08x %08x", slot, v[0], v[1], v[2], v[3]);
+                    if (told.insert(line).second) {
+                        std::fprintf(index, "%s\n", line);
+                        ++samplers;
+                    }
+                }
+            }
+        }
+        BT_WARN("gpu markers", "capture: %u images and %u samplers named by the tables\n", images, samplers);
     }
     if (index) {
         std::fclose(index);
@@ -563,7 +679,7 @@ ID3D12Resource* diag_image_resource(std::uint64_t image_address) {
     return it->second;
 }
 
-bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary) {
+bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary, unsigned subresource) {
     if (!resource) return false;
     const D3D12_RESOURCE_DESC desc = resource->GetDesc();
     char text[256];
@@ -577,7 +693,7 @@ bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT rows = 0;
     UINT64 row_bytes = 0, total = 0;
-    device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &rows, &row_bytes, &total);
+    device->GetCopyableFootprints(&desc, subresource, 1, 0, &footprint, &rows, &row_bytes, &total);
     device->Release();
     // A 3D texture's subresource holds every depth slice, and ReadFromSubresource without a box copies them all: the
     // buffer is sized for the whole depth (sized for one slice, a 17x17x17 LUT overran the heap by 16 slices and
@@ -585,7 +701,8 @@ bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::
     const std::uint64_t depth = std::max<UINT>(footprint.Footprint.Depth, 1);
     if (!rows || !row_bytes || row_bytes * rows * depth > (256ull << 20)) return false;
     std::vector<std::uint8_t> bytes(std::size_t(row_bytes * rows * depth));
-    const HRESULT hr = resource->ReadFromSubresource(bytes.data(), UINT(row_bytes), UINT(row_bytes * rows), 0, nullptr);
+    const HRESULT hr =
+        resource->ReadFromSubresource(bytes.data(), UINT(row_bytes), UINT(row_bytes * rows), subresource, nullptr);
     if (FAILED(hr)) {
         std::snprintf(text, sizeof(text), "%llux%u format %u: ReadFromSubresource failed 0x%08lx",
                       (unsigned long long)desc.Width, desc.Height, unsigned(desc.Format), (unsigned long)hr);

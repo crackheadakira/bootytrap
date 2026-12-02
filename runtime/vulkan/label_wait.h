@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -172,6 +173,56 @@ inline std::string label_trace_describe(std::uint64_t address) {
                   (unsigned long long)t.recorded_value, t.caller, t.list, t.list_type, t.thread, t.at_ms,
                   label_trace_ms(), t.submitted, t.queue, t.written, (unsigned long long)t.written_value);
     return text;
+}
+
+// A label write lower than one already signalled for its label: its timeline semaphore cannot go down, so the write is
+// dropped and a later wait below the old value passes on the GPU at once (the title's memory word would hold the lower
+// value). Counted, the first ones logged with the label (0 when only the semaphore is known)
+inline void note_label_lowered(std::uint64_t address, std::uint64_t high, std::uint64_t value, const char* where) {
+    static std::atomic<std::uint64_t> count{0};
+    const std::uint64_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 32 || (n & (n - 1)) == 0)
+        BT_WARN("label", "a label write lower than its semaphore (%s): label 0x%llx, 0x%llx after 0x%llx (%llu so far)\n",
+                where, (unsigned long long)address, (unsigned long long)value, (unsigned long long)high,
+                (unsigned long long)n);
+}
+
+// The last value submitted for each label, in submission order (the word the console would end up with), for
+// note_label_wait_on_high
+struct LabelLastSubmitted {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::uint64_t> value;
+};
+inline LabelLastSubmitted& label_last_submitted() {
+    static LabelLastSubmitted* l = new LabelLastSubmitted;
+    return *l;
+}
+inline void note_label_submitted(std::uint64_t address, std::uint64_t value) {
+    LabelLastSubmitted& l = label_last_submitted();
+    std::lock_guard lock(l.mutex);
+    l.value[address] = value;
+}
+
+// A wait put on the GPU because its semaphore was already signalled at or above the reference, while the last value
+// submitted for the label is below it: the semaphore holds an earlier, higher write (labels are not monotonic,
+// note_label_lowered), so the GPU wait passes before the write it is for
+inline void note_label_wait_on_high(const LabelWait& w, std::uint64_t signaled) {
+    std::uint64_t last = 0;
+    {
+        LabelLastSubmitted& l = label_last_submitted();
+        std::lock_guard lock(l.mutex);
+        const auto it = l.value.find(w.address);
+        if (it == l.value.end()) return;
+        last = it->second;
+    }
+    if (label_compares(last & w.mask, w.comparison, w.reference & w.mask)) return;
+    static std::atomic<std::uint64_t> count{0};
+    const std::uint64_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 32 || (n & (n - 1)) == 0)
+        BT_WARN("label", "a GPU wait for label 0x%llx >= 0x%llx passes on a semaphore at 0x%llx, but the last value "
+                "submitted for it is 0x%llx: it runs before the write it waits for (%llu so far)\n",
+                (unsigned long long)w.address, (unsigned long long)w.reference, (unsigned long long)signaled,
+                (unsigned long long)last, (unsigned long long)n);
 }
 
 // Stores a write in title memory, for the title's CPU and for waits that are not on a semaphore

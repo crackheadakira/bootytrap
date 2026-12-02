@@ -45,14 +45,15 @@ bool DeviceState::window_slot(std::uint32_t& slot) {
 }
 
 std::uint64_t DeviceState::page_hash(const std::uint8_t* p) {
-    std::uint64_t h = 0x9E3779B97F4A7C15ull;
-    for (std::size_t i = 0; i < Window::kPage; i += 8) {
-        std::uint64_t w;
-        std::memcpy(&w, p + i, 8);
-        h = (h ^ w) * 0xff51afd7ed558ccdull;
-        h ^= h >> 32;
-    }
-    return h;
+    std::uint64_t h[4] = {0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull};
+    for (std::size_t i = 0; i < Window::kPage; i += 32)
+        for (int k = 0; k < 4; ++k) {
+            std::uint64_t w;
+            std::memcpy(&w, p + i + 8 * k, 8);
+            h[k] = (h[k] ^ w) * 0xff51afd7ed558ccdull;
+            h[k] ^= h[k] >> 32;
+        }
+    return ((h[0] * 31 + h[1]) * 31 + h[2]) * 31 + h[3];
 }
 
 void DeviceState::note_mirror_overwrite(std::uint64_t va, std::uint32_t slot) {
@@ -402,7 +403,7 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
         }
         pages[va] = fallback(va);
     };
-    std::unordered_set<std::uint64_t> referenced;
+    std::vector<std::uint64_t> referenced;  // pages, sorted and unique before use
     for (const auto& e : window.events) {
         if (e.slab && e.va != ~std::uint64_t(0)) {
             if (e.va % Window::kPage || e.va >= window.size) {
@@ -456,7 +457,7 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
         if (e.section) {
             window.mapped[e.va] = {e.section, e.offset};
             ++window.pages_bound;
-            if (window.bind_all) referenced.insert(e.va);
+            if (window.bind_all) referenced.push_back(e.va);
         } else {
             window.mapped.erase(e.va);
             ++window.pages_unbound;
@@ -465,9 +466,9 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
     // The mapped pages submissions read since the last flush get their copy and their bind; mirror pages are
     // copied again at every reference (the title writes them on the CPU).
     {
-        std::unordered_set<std::uint64_t> taken;
-        take_pending_references(taken);
-        referenced.merge(taken);
+        take_pending_references(referenced);
+        std::sort(referenced.begin(), referenced.end());
+        referenced.erase(std::unique(referenced.begin(), referenced.end()), referenced.end());
     }
     std::lock_guard mirrors_lock(window.mirrors_mutex);
     for (const auto& [start, bytes] : window.mirrors_gone)

@@ -25,6 +25,11 @@ inline int query_mapped(std::uint64_t va, std::uint64_t size) {
     return query ? query(va, size) : -1;
 }
 
+// Bumped by every call of the title that may change commit state (its VirtualAlloc and VirtualFree; it imports no
+// VirtualProtect): readability cached at one value holds until the next
+inline std::atomic<std::uint64_t> g_commit_epoch{0};
+inline void commit_changed() { g_commit_epoch.fetch_add(1, std::memory_order_acq_rel); }
+
 // Who made a range of the title's memory
 enum class Owner : std::uint8_t {
     none,           // nothing recorded: not given to the title by any path below

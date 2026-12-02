@@ -46,7 +46,7 @@ void table_fallback(Probe* self, Probe::Table& t, unsigned sgpr, const char* why
 }
 
 // A root view carries no size: `cap` bytes from its VA (d3d12::sync_title_capped)
-void sync_root_view(Probe* self, const char* kind, std::uint64_t va, std::uint64_t cap) {
+void sync_root_view_now(Probe* self, const char* kind, std::uint64_t va, std::uint64_t cap) {
     static const bool clip = sw::get(sw::ROOT_VIEW_CLIP);
     if (!clip) {
         d3d12::sync_title_mirror(va, cap);
@@ -55,6 +55,42 @@ void sync_root_view(Probe* self, const char* kind, std::uint64_t va, std::uint64
     const std::string who =
         bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline)).substr(0, 120);
     d3d12::sync_title_capped(va, cap, kind, who.c_str());
+}
+
+// BOOTYTRAP_ROOT_VIEW_DEFER: a root view is synced at the next draw or dispatch, and only when the root signature
+// bound then declares its parameter a root view; the title leaves stale values in root slots no shader reads
+// (sp399: floats such as 0xbf800000 synced as 4 MiB buffers at every set)
+bool defer_root_views() {
+    static const bool on = sw::get(sw::ROOT_VIEW_DEFER);
+    return on;
+}
+
+void sync_root_view(Probe* self, Probe::Bound& bound, UINT parameter, const char* kind, std::uint64_t va,
+                    std::uint32_t cap) {
+    if (!defer_root_views() || parameter >= 64) {
+        sync_root_view_now(self, kind, va, cap);
+        return;
+    }
+    bound.views_pending |= std::uint64_t(1) << parameter;
+    bound.view[parameter] = va;
+    bound.view_cap[parameter] = cap;
+    bound.view_kind[parameter] = kind;
+}
+
+void sync_pending_views(Probe* self, Probe::Bound& bound, ID3D12RootSignature* root) {
+    if (!bound.views_pending) return;
+    static auto& synced = bootytrap::stats::named("root_views.synced");
+    static auto& undeclared = bootytrap::stats::named("root_views.undeclared");
+    for (std::uint64_t m = bound.views_pending; m; m &= m - 1) {
+        const unsigned p = unsigned(std::countr_zero(m));
+        if (!d3d12::root_view_parameter(root, p)) {
+            undeclared.fetch_add(1, std::memory_order_relaxed);
+            continue;  // stays pending: a later root signature may declare it
+        }
+        bound.views_pending &= ~(std::uint64_t(1) << p);
+        synced.fetch_add(1, std::memory_order_relaxed);
+        sync_root_view_now(self, bound.view_kind[p], bound.view[p], bound.view_cap[p]);
+    }
 }
 
 // DEBUG (BOOTYTRAP_FIND_VA=<hex>): draws and dispatches whose bound tables hold a buffer descriptor covering that
@@ -161,7 +197,8 @@ void find_va_targets(Probe* self, UINT count, const std::uint64_t* handles, BOOL
 // At a draw or dispatch: each bound table is copied at least as far as the bound pipeline's shaders read it at fixed
 // offsets (the index's table_extents), for a shader reading past kMinTableDescriptors. Raised only: draws this list
 // does not see (forwarded slots) may read the same table, so the fallback stays the floor.
-void table_reach(Probe* self, const Probe::Bound& bound) {
+void table_reach(Probe* self, Probe::Bound& bound) {
+    sync_pending_views(self, bound, &bound == &self->compute_bound ? self->compute_root : self->graphics_root);
     if (!self->pipeline) return;
     find_va_tables(self, bound);
     std::array<std::int32_t, 32> extents{};
@@ -673,6 +710,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->tables.clear();
         self->compute_bound.params = self->graphics_bound.params = 0;
         self->compute_bound.set = self->graphics_bound.set = 0;
+        self->compute_bound.views_pending = self->graphics_bound.views_pending = 0;
         for (const auto& b : self->upload_blocks)
             if (!d3d12::retire_upload_blocks(self->allocator, b.base, b.size))
                 d3d12::release_title_upload_block(b.base, b.size);
@@ -791,13 +829,13 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         break;
     case 41:
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
-        sync_root_view(self, "CBV", a2, 64 * 1024);
+        sync_root_view(self, self->compute_bound, UINT(a1), "CBV", a2, 64 * 1024);
         find_va_root_view(self, "CBV", a1, a2);
         l->SetComputeRootConstantBufferView(UINT(a1), a2);
         break;
     case 43:
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
-        sync_root_view(self, "SRV", a2, 4u << 20);
+        sync_root_view(self, self->compute_bound, UINT(a1), "SRV", a2, 4u << 20);
         // The BVH builder's geometry records (slot 148 memory, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC): LeafRehydration
         // reads their index and vertex buffers at raw VAs no root view names, so they are referenced here (crash A,
         // sp141/sp142: unreferenced pages read as stale window bytes, the indices sent the vertex fetch off the heap)
@@ -818,7 +856,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 45:  // referenced like the root CBV and SRV: the window binds title pages on reference (sp102: the BVH
               // builder's root UAVs were never bound, so its passes read zeros)
         self->compute_bound.set |= UINT(a1) < 64 ? std::uint64_t(1) << UINT(a1) : 0;
-        sync_root_view(self, "UAV", a2, 4u << 20);  // a root view has no size: the table buffers' 4 MiB cap
+        sync_root_view(self, self->compute_bound, UINT(a1), "UAV", a2, 4u << 20);  // a root view has no size: the table buffers' 4 MiB cap
         bvh_coherent_bind(self->pipeline, a2);
         bvh_watch_bind(self->id, self->pipeline, UINT(a1), a2);
         if (bootytrap::bvh_probe::on() && a2 && self->pipeline) {
@@ -887,17 +925,17 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     // The graphics root views keep the PC order four slots later, as the compute ones (VA, sized like those)
     case 38: l->SetGraphicsRoot32BitConstant(UINT(a1), UINT(a2), UINT(a3)); break;
     case 42:
-        sync_root_view(self, "gfx CBV", a2, 64 * 1024);
+        sync_root_view(self, self->graphics_bound, UINT(a1), "gfx CBV", a2, 64 * 1024);
         find_va_root_view(self, "gfx CBV", a1, a2);
         l->SetGraphicsRootConstantBufferView(UINT(a1), a2);
         break;
     case 44:
-        sync_root_view(self, "gfx SRV", a2, 4u << 20);
+        sync_root_view(self, self->graphics_bound, UINT(a1), "gfx SRV", a2, 4u << 20);
         find_va_root_view(self, "gfx SRV", a1, a2);
         l->SetGraphicsRootShaderResourceView(UINT(a1), a2);
         break;
     case 46:
-        sync_root_view(self, "gfx UAV", a2, 4u << 20);
+        sync_root_view(self, self->graphics_bound, UINT(a1), "gfx UAV", a2, 4u << 20);
         find_va_root_view(self, "gfx UAV", a1, a2);
         l->SetGraphicsRootUnorderedAccessView(UINT(a1), a2);
         break;

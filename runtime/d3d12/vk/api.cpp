@@ -59,6 +59,13 @@ const RootArgumentLayout* root_signature_layout(ID3D12RootSignature* signature) 
     return s ? &s->layout() : nullptr;
 }
 
+bool root_view_parameter(ID3D12RootSignature* signature, unsigned parameter) {
+    const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
+    if (!layout) return true;
+    return parameter < layout->parameters.size() &&
+           layout->parameters[parameter].type == rt::rootsig::ParamType::Descriptor;
+}
+
 std::uint32_t root_table_descriptors(ID3D12RootSignature* signature, unsigned parameter) {
     const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
     if (!layout || parameter >= layout->parameters.size()) return 0;
@@ -590,5 +597,10 @@ bool sparse_texture(ID3D12Resource* resource) {
 bool write_texture_regions(ID3D12Resource* resource, const TextureWrite* writes, std::size_t count) {
     Resource* r = resource ? Resource::from<Resource>(resource) : nullptr;
     return r && SUCCEEDED(r->write_regions(writes, count));
+}
+
+bool detile_texture_regions(ID3D12Resource* resource, const TextureDetile* detiles, std::size_t count) {
+    Resource* r = resource ? Resource::from<Resource>(resource) : nullptr;
+    return r && SUCCEEDED(r->detile_regions(detiles, count));
 }
 }  // namespace rt::d3d12

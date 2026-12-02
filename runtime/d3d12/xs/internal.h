@@ -68,6 +68,16 @@ std::uint64_t linear_extent(const D3D12_RESOURCE_DESC& desc);
 bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t sub,
                        const std::uint8_t* base, std::uint64_t size, std::vector<std::uint8_t>& linear,
                        std::uint32_t& row_pitch, std::uint32_t& slice_pitch);
+// Where subresource `sub` of a 2D tiled texture lies for the GPU detiler (title_detile.comp): from `offset` bytes past
+// the texture's address, `width` x `height` elements of a surface `tiles_x` tiles wide, at (origin_x, origin_y) in it
+// for a tail mip. False for layouts it does not cover (volumes, no console layout).
+struct GpuDetile {
+    std::uint64_t offset = 0;
+    std::uint32_t width = 0, height = 0, origin_x = 0, origin_y = 0, tiles_x = 0, log_bytes = 0;
+    bool four_k = false;
+};
+bool gpu_detile(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t sub, std::uint64_t size,
+                GpuDetile& out);
 struct PageRect {
     std::uint32_t mip, x, y, width, height;
     std::size_t offset;

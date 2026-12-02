@@ -514,6 +514,7 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
                            stages[2].entry ? stages[2].entry->name.c_str() : "-", i, desc.NumRenderTargets);
             return E_INVALIDARG;
         }
+        if (i < 8 && wide_export_format(graphics_.color_formats[i])) recipe_.wide_targets |= 1u << i;
     }
     if (desc.DSVFormat != DXGI_FORMAT_UNKNOWN) {
         Format f = vulkan_format(desc.DSVFormat, true);
@@ -633,6 +634,15 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
     }
     registered_ = true;
     is_graphics_ = true;
+    // The shader parts of a console pipeline are built when the compile pool is idle, ahead of its first draw on the
+    // thread that submits (sp460: 18% of it in game); a draw that comes first waits on lib_mutex_ or builds them itself
+    if (t_formats_from_targets && device_.info.graphics_pipeline_library) {
+        AddRef();
+        post_idle_compile([this] {
+            link_formats({}, VK_FORMAT_UNDEFINED, 0, false, false, true);
+            Release();
+        });
+    }
     return S_OK;
 }
 
@@ -683,7 +693,8 @@ bool PipelineState::rect_stages(std::vector<VkShaderModule>& modules, std::vecto
 }
 
 VkPipeline PipelineState::link_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
-                                       VkImageAspectFlags depth_aspects, bool quad_mask, bool rect) const {
+                                       VkImageAspectFlags depth_aspects, bool quad_mask, bool rect,
+                                       bool libs_only) const {
     std::lock_guard lock(lib_mutex_);
     if (libs_failed_) return VK_NULL_HANDLE;
     const Recipe& r = recipe_;
@@ -744,6 +755,7 @@ VkPipeline PipelineState::link_formats(const std::vector<VkFormat>& colors, VkFo
         const bootytrap::ShaderLibrary* library = device_.library();
         std::vector<VkShaderModule> modules;
         std::vector<VkPipelineShaderStageCreateInfo> pre_stages, frag_stages;
+        FragmentSpecialization frag_spec;
         bool ok = true;
         for (std::size_t i = 0; i < r.stages.size() && ok; ++i) {
             const Recipe::Code& code = r.codes[i];
@@ -768,6 +780,8 @@ VkPipeline PipelineState::link_formats(const std::vector<VkFormat>& colors, VkFo
             modules.push_back(module);
             VkPipelineShaderStageCreateInfo stage = r.stages[i];
             stage.module = module;
+            if (stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+                stage.pSpecializationInfo = fragment_specialization(frag_spec, false, r.wide_targets);
             (stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT ? frag_stages : pre_stages).push_back(stage);
         }
         const VkPipelineRenderingCreateInfo no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
@@ -828,6 +842,8 @@ VkPipeline PipelineState::link_formats(const std::vector<VkFormat>& colors, VkFo
         }
     }
 
+    if (libs_only) return VK_NULL_HANDLE;
+
     // The pixel shader specialized for an OMSetSampleMaskX mask, its own fragment-shader part, built on first use
     VkPipeline frag = frag_lib_;
     if (quad_mask && !frag_quad_lib_ && !frag_quad_failed_) {
@@ -852,7 +868,8 @@ VkPipeline PipelineState::link_formats(const std::vector<VkFormat>& colors, VkFo
             if (!module) break;
             VkPipelineShaderStageCreateInfo stage = r.stages[i];
             stage.module = module;
-            stage.pSpecializationInfo = quad_mask_specialization();
+            FragmentSpecialization frag_spec;
+            stage.pSpecializationInfo = fragment_specialization(frag_spec, true, r.wide_targets);
             static constexpr VkDynamicState frag_dynamic[] = {VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                                                               VK_DYNAMIC_STATE_DEPTH_BOUNDS};
             VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -1025,6 +1042,7 @@ VkPipeline PipelineState::build_formats(const std::vector<VkFormat>& colors, VkF
     auto& vk = device_.context->vk;
     const VkDevice dev = device_.info.device;
     std::vector<VkPipelineShaderStageCreateInfo> stages = r.stages;
+    FragmentSpecialization frag_spec;
     std::vector<VkShaderModule> modules;
     const auto destroy_modules = [&] {
         for (VkShaderModule module : modules) vk.vkDestroyShaderModule(dev, module, nullptr);
@@ -1046,8 +1064,8 @@ VkPipeline PipelineState::build_formats(const std::vector<VkFormat>& colors, VkF
         if (words->empty() || vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS) break;
         modules.push_back(module);
         stages[i].module = module;
-        if (quad_mask && stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
-            stages[i].pSpecializationInfo = quad_mask_specialization();
+        if (stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+            stages[i].pSpecializationInfo = fragment_specialization(frag_spec, quad_mask, r.wide_targets);
     }
     if (modules.size() != stages.size()) {
         destroy_modules();

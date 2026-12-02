@@ -11,6 +11,7 @@
 #include "core/overlay_stats.h"
 #include "vulkan/command_list.h"
 #include "vulkan/label_wait.h"
+#include "diag/submit_stall.h"
 #include "diag/gpu_markers.h"
 #include "vulkan/depth24.h"
 #include "core/log.h"
@@ -712,6 +713,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                         }
                         vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                           p.pipeline.push_bytes, &data);
+                        submit_stall::dispatched(std::uintptr_t(ind->pipeline), data.s);
                         if (gpu_markers::bvh_snapshot)
                             gpu_markers::bvh_snapshot(command_buffer, std::uintptr_t(ind->pipeline), data.s, marker_slot,
                                                       std::uint32_t(i));
@@ -751,6 +753,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         } else if (const auto* copy = std::get_if<CopyAccelerationStructure>(&command)) {
             vk.xdxr_copy(command_buffer, copy->src_va, copy->dst_va, p.xdxr_bytes);
         } else if (std::holds_alternative<LabelWait>(command) || std::holds_alternative<LabelWrite>(command)) {
+        } else if (const auto* detile = std::get_if<DetileToBuffer>(&command)) {
+            vk.emit_detile(command_buffer, p.binding.buffer, p.binding.buffer_offset + detile->dst_offset, *detile);
         } else if (const auto* memory = std::get_if<CopyMemory>(&command)) {
             // In list order, as the console's copy: every earlier write visible to it, and it to every later access
             detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -835,6 +839,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             }
             vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.pipeline.push_bytes,
                               &data);
+            submit_stall::dispatched(std::uintptr_t(dispatch->pipeline), data.s);
             bootytrap::stats::dispatches.hit();
             if (gpu_markers::bvh_snapshot)
                 gpu_markers::bvh_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,

@@ -257,6 +257,7 @@ Device::Device(const VulkanDeviceInfo& info) {
             VkPhysicalDeviceProperties props{};
             get_props(info.physical, &props);
             state_.context->configure_counted_dispatch(get_device, state_.memory, props.limits);
+            if (sw::get(sw::GPU_DETILE)) state_.context->configure_title_detile(get_device, props.limits);
         }
     }
     // The copies of a D24 texture stored as D32 convert on the GPU (vulkan_depth24.h), and so do the copies of

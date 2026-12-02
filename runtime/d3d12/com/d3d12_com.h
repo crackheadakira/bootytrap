@@ -406,6 +406,8 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
 
 // Copies [va, va + size) of a mirrored title-placed buffer from the title's pages into the memory the GPU reads.
 void sync_title_mirror(std::uint64_t va, std::uint64_t size);
+// The window binds (or copies) the mapped pages of [va, va + size) at its next flush, for the GPU to read them there
+void note_referenced(std::uint64_t va, std::uint64_t size);
 // The same for a read with no known size, `cap` bytes from `va`: with BOOTYTRAP_ROOT_VIEW_CLIP only the title memory
 // there (cut at the end of its allocation, nothing outside it). `what` and `who` name it in the log of skips.
 void sync_title_capped(std::uint64_t va, std::uint64_t cap, const char* what, const char* who = "");
@@ -440,6 +442,17 @@ struct TextureWrite {
 // Writes many regions of one of this layer's textures with one staging buffer and one submission; false when a region
 // is invalid or the copy fails
 bool write_texture_regions(ID3D12Resource* resource, const TextureWrite* writes, std::size_t count);
+// A console-tiled mip for the GPU detiler: subresource `subresource` from the tiled bytes at title VA `va`, laid out as
+// rt::xg::gpu_detile says
+struct TextureDetile {
+    UINT subresource;
+    std::uint64_t va;
+    std::uint32_t width, height, origin_x, origin_y, tiles_x, log_bytes, four_k;
+};
+// Detiles them on the GPU into the texture, in one submission (or the thread's next ExecuteCommandLists, as
+// write_texture_regions). False when the device has no GPU detiler or a mip does not fit its subresource: the caller
+// detiles on the CPU.
+bool detile_texture_regions(ID3D12Resource* resource, const TextureDetile* detiles, std::size_t count);
 // Between these, on one thread, write_texture_regions queues its copies for that thread's next ExecuteCommandLists
 // (first in its batch) instead of waiting for the GPU; the end runs what no batch took, as before
 const void* fence_semaphore_of(ID3D12Fence* fence);
@@ -456,6 +469,8 @@ void sync_table_descriptors(std::uint64_t table, std::uint32_t count);
 void diff_placed_heaps();
 // The descriptors a table parameter of `signature` reaches (RootArgumentLayout), or 0 when not known.
 std::uint32_t root_table_descriptors(ID3D12RootSignature* signature, unsigned parameter);
+// Whether `parameter` of `signature` is a root CBV/SRV/UAV; true when the signature's layout is not known.
+bool root_view_parameter(ID3D12RootSignature* signature, unsigned parameter);
 // The user-data dword (the shaders' user SGPR) a table parameter's pointer is in, at the compute or graphics bind
 // point; ~0u when the parameter is not a table.
 std::uint32_t root_table_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute);
@@ -499,7 +514,8 @@ void release_title_upload_block(void* block, std::size_t bytes);
 // ran). False, keeping nothing, when `allocator` is not one of this layer's.
 bool retire_upload_blocks(ID3D12CommandAllocator* allocator, void* block, std::size_t bytes);
 void forget_table_extents(std::uintptr_t id);
-bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary);
+bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary,
+                        unsigned subresource = 0);
 // The resource a T# names by its image address (Resource::image_address), with a reference; null when none
 ID3D12Resource* diag_image_resource(std::uint64_t image_address);
 // Set while device slot 57 creates a console pipeline: the graphics pipeline made on this thread takes its attachment

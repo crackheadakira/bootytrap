@@ -44,6 +44,8 @@
 #include "diag/file_watch.h"
 #include "core/window_close.h"
 #include "diag/copy_ledger.h"
+#include "diag/pool_access.h"
+#include "memory/pool_writes.h"
 #include "platform/gameinput.h"
 #include "platform/pad_output.h"
 #include "platform/rpf_replace.h"
@@ -371,8 +373,9 @@ static DWORD WINAPI freeze_watch(void*) {
             }
             continue;
         }
-        // An open F11 capture is progress too: its frames record every step's inputs and run for a long time (sp324)
-        if (bootytrap::diag::state().capture_end) {
+        // An open F11 capture is progress too: its frames record every step's inputs and run for a long time (sp324);
+        // so is a dispatch capture saving and serving its inputs (sp417)
+        if (bootytrap::diag::state().capture_end || bootytrap::gpu_markers::dispatch_capture_open.load()) {
             static std::int64_t told_capture = 0;
             if (told_capture != last) {
                 told_capture = last;
@@ -959,6 +962,8 @@ int wmain(int argc, wchar_t** argv) {
         bootytrap::rpf_replace::install(main_module.base);
         bootytrap::pad_output::install(main_module.base);
         bootytrap::copy_ledger::install(main_module.base);
+        bootytrap::pool_access::install(main_module.base);
+        bootytrap::pool_writes::install(main_module.base);
         rt::memory::note_title_allocation(main_module.base, main_module.size, rt::memory::Owner::image);
         if (run) bootytrap::window_close::install();
         bootytrap::game_patches::install(main_module.base);

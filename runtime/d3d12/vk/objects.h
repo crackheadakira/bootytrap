@@ -259,6 +259,14 @@ public:
     // Many WriteToSubresource calls in one: one staging buffer and one submission instead of one each (a streamed
     // title texture writes hundreds of page rectangles per refresh, sp88)
     HRESULT write_regions(const TextureWrite* writes, std::size_t count);
+    // The GPU detiler's version (detile_texture_regions): the title's tiled bytes into linear rows of a staging buffer
+    // on the GPU, then copied into the subresources
+    HRESULT detile_regions(const TextureDetile* detiles, std::size_t count);
+
+    // DEBUG (dispatch capture): one subresource's texels, tightly packed, through a copy of its own (its own buffer,
+    // command buffer and semaphore, the layout the tracker holds restored after): not the staging queue, which a capture
+    // inside a queue's execute cannot enter (sp418)
+    bool read_raw(UINT subresource, std::vector<std::uint8_t>& out);
 
 private:
     // One subresource region in copy units: rows of texels, or of 4x4 blocks for block-compressed formats.
@@ -337,6 +345,9 @@ private:
             if (registered) device->context->remove_resource(id());
         }
     };
+    // An upload's staging buffer (registered with the context) from a pool by size class, created only when the class
+    // has none free; its last owner gives it back through reap_staging once the GPU is done with it
+    static std::shared_ptr<Staging> pooled_staging(DeviceState& device, std::uint64_t size);
 
     bool cpu_visible() const {
         if (heap_.Type == D3D12_HEAP_TYPE_UPLOAD || heap_.Type == D3D12_HEAP_TYPE_READBACK) return true;
@@ -805,6 +816,7 @@ private:
         bool conservative = false;
         VkPipelineMultisampleStateCreateInfo multisample{};
         VkSampleMask sample_mask = ~0u;
+        std::uint32_t wide_targets = 0;  // render targets the pixel stage writes with 32-bit exports (bit per RT)
         VkPipelineDepthStencilStateCreateInfo depth{};
         std::vector<VkPipelineColorBlendAttachmentState> blends;
         VkPipelineColorBlendStateCreateInfo blend{};
@@ -823,8 +835,9 @@ private:
     // in `modules` for the caller to destroy. False, noted in the errors book, when there is none to make.
     bool rect_stages(std::vector<VkShaderModule>& modules, std::vector<VkPipelineShaderStageCreateInfo>& stages) const;
 
+    // libs_only: build the shader parts (vertex input, pre-rasterization, fragment shader) and stop
     VkPipeline link_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
-                            VkImageAspectFlags depth_aspects, bool quad_mask, bool rect) const;
+                            VkImageAspectFlags depth_aspects, bool quad_mask, bool rect, bool libs_only = false) const;
 
     void destroy_libraries() const;
 

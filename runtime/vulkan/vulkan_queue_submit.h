@@ -4,6 +4,7 @@
 #include "vulkan/vulkan_queue.h"
 #include "core/prof.h"
 #include "core/run_report.h"
+#include "diag/submit_stall.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -185,17 +186,23 @@ inline bool VulkanQueue::submit(VkCommandBuffer command_buffer, VkSemaphore fenc
         semaphores = sparse_waits;
         values = sparse_values;
     }
-    std::vector<std::pair<VkSemaphore, std::uint64_t>> label_signals;
+    std::vector<std::tuple<VkSemaphore, std::uint64_t, std::uint64_t>> label_signals;  // semaphore, value, label
     if (command_buffer)
         for (const LabelWrite& write : label_writes_) {
             if (write.timestamp) continue;
+            note_label_submitted(write.address, write.value);
             const VkSemaphore semaphore = context_.label_semaphore(write.address);
             if (!semaphore) continue;
             label_trace_submitted(write.address, this);
             const auto it = std::find_if(label_signals.begin(), label_signals.end(),
-                                         [&](const auto& s) { return s.first == semaphore; });
-            if (it == label_signals.end()) label_signals.push_back({semaphore, write.value});
-            else it->second = std::max(it->second, write.value);
+                                         [&](const auto& s) { return std::get<0>(s) == semaphore; });
+            if (it == label_signals.end()) {
+                label_signals.push_back({semaphore, write.value, write.address});
+            } else {
+                if (write.value < std::get<1>(*it))
+                    note_label_lowered(write.address, std::get<1>(*it), write.value, "in one submission");
+                std::get<1>(*it) = std::max(std::get<1>(*it), write.value);
+            }
         }
     VkResult res = VK_SUCCESS;
     {
@@ -226,10 +233,13 @@ inline bool VulkanQueue::submit(VkCommandBuffer command_buffer, VkSemaphore fenc
         // The label writes in this submission, each label to the highest value written, as the timeline
         // semaphore's rules ask (the title's waited labels only go up; a lower value is a breadcrumb no one waits on)
         const std::size_t first_label = signals.size();
-        for (const auto& [semaphore, written] : label_signals)
+        for (const auto& [semaphore, written, address] : label_signals)
             if (context_.holds().would_signal(semaphore, written)) {
                 signals.push_back(semaphore);
                 signal_values.push_back(written);
+            } else if (const std::uint64_t high = context_.holds().signaled_value(semaphore); high != ~std::uint64_t(0) &&
+                       written < high) {
+                note_label_lowered(address, high, written, "below what was submitted");
             }
         VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
         timeline.waitSemaphoreValueCount = std::uint32_t(values.size());
@@ -247,6 +257,8 @@ inline bool VulkanQueue::submit(VkCommandBuffer command_buffer, VkSemaphore fenc
         res = context_.vk.vkQueueSubmit(queue_, 1, &submit, VK_NULL_HANDLE);
         if (res == VK_SUCCESS) {
             context_.record_submit_locked(progress_, ticket);
+            submit_stall::note(context_.device(), context_.vk.vkGetSemaphoreCounterValue, this, progress_, ticket,
+                               semaphores, values);
             if (signals_fence) context_.holds().signaled(fence, value);
             for (std::size_t i = first_label; i < signals.size(); ++i)
                 context_.holds().signaled(signals[i], signal_values[i]);

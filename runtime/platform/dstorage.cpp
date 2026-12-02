@@ -37,6 +37,8 @@
 #include "diag/bvh_probe.h"
 #include "core/overlay_stats.h"
 #include "diag/diag_log.h"
+#include "diag/pool_access.h"
+#include "memory/pool_writes.h"
 #include "platform/bcpack.h"
 #include "platform/virtual_reads.h"
 #include "diag/copy_ledger.h"
@@ -479,6 +481,8 @@ HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint3
                 touch_pages(out + done, size - done)) {
                 bootytrap::write_tracker::prepare_write(out + done, size - done);
                 bootytrap::copy_ledger::unguard(out + done, size - done);
+                bootytrap::pool_access::unguard(out + done, size - done);
+                bootytrap::pool_writes::open_for_write(out + done, size - done);
                 continue;
             }
             return read_error(error);
@@ -1129,6 +1133,8 @@ private:
             // ReadFile writes the destination from the kernel, which a guarded page would refuse (memory/write_tracker.h).
             bootytrap::write_tracker::prepare_write(r.Destination, r.SourceSize);
             bootytrap::copy_ledger::unguard(r.Destination, r.SourceSize);
+            bootytrap::pool_access::unguard(r.Destination, r.SourceSize);
+            bootytrap::pool_writes::open_for_write(r.Destination, r.SourceSize);
             bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, r.SourceSize);
             hr = read_file_range(e.file->handle(), r.FileOffset, r.Destination, r.SourceSize);
         }

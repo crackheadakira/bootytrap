@@ -2,6 +2,7 @@
 #include "d3d12/vk/device.h"
 #include "diag/copy_ledger.h"
 #include "memory/readable.h"
+#include <map>
 
 namespace rt::d3d12 {
 static_assert(rt::memory::kHeapNotZeroed == D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
@@ -245,6 +246,65 @@ const char* barrier_layout_refusal(const D3D12_RESOURCE_DESC& desc, D3D12_BARRIE
 // Deferred uploads' staging buffers, unregistered and freed by reap_staging (outside the queues' locks)
 std::mutex g_reap_mutex;
 std::vector<std::function<void()>> g_reap;
+
+namespace {
+// Upload staging buffers kept for reuse: a vkAllocateMemory per uploaded or detiled texture cost the submitting thread
+// 750 ms a frame in sp487 (with add_resource/remove_resource's lock, 245 ms more). Classes are powers of two from
+// 64 KiB; past kStagingPoolBytes a returned buffer is freed instead.
+std::mutex g_staging_pool_mutex;
+std::map<std::uint64_t, std::vector<void*>> g_staging_free;
+std::uint64_t g_staging_pooled = 0;
+constexpr std::uint64_t kStagingPoolBytes = 512ull << 20;
+
+std::uint64_t staging_class(std::uint64_t size) {
+    std::uint64_t c = 64ull << 10;
+    while (c < size) c <<= 1;
+    return c;
+}
+}  // namespace
+
+std::shared_ptr<Resource::Staging> Resource::pooled_staging(DeviceState& device, std::uint64_t size) {
+    const std::uint64_t cls = staging_class(size);
+    Staging* st = nullptr;
+    {
+        std::lock_guard lock(g_staging_pool_mutex);
+        auto& free = g_staging_free[cls];
+        if (!free.empty()) {
+            st = static_cast<Staging*>(free.back());
+            free.pop_back();
+            g_staging_pooled -= cls;
+        }
+    }
+    if (!st) {
+        st = new Staging;
+        if (!st->create(device, cls, false)) {
+            delete st;
+            return nullptr;
+        }
+        device.context->add_resource(st->id(), st->binding);
+        st->registered = true;
+    }
+    // Its last owner can be the deletion queue's drain inside a queue's recording, where remove_resource would take
+    // the resource lock again (sp218 hung so): back to the pool through reap_staging, outside those locks
+    return std::shared_ptr<Staging>(st, [cls](Staging* done) {
+        std::lock_guard lock(g_reap_mutex);
+        g_reap.push_back([done, cls] {
+            Resource* target = done->target;
+            done->target = nullptr;
+            bool kept = false;
+            {
+                std::lock_guard pool(g_staging_pool_mutex);
+                if (g_staging_pooled + cls <= kStagingPoolBytes) {
+                    g_staging_free[cls].push_back(done);
+                    g_staging_pooled += cls;
+                    kept = true;
+                }
+            }
+            if (!kept) delete done;
+            if (target) target->Release();
+        });
+    });
+}
 
 Resource::~Resource() {
     if (mapped_) rt::memory::forget_title_allocation(mapped_, rt::memory::Owner::layer_mapped);
@@ -892,6 +952,42 @@ HRESULT Resource::create_texture(const Format& format, const std::vector<VkForma
         g_image_ids[image_address_] = this;
     }
     binding_ = binding;
+    // DEBUG (BOOTYTRAP_LOG_NAN_SEEDS): a 3D float texture's starting memory, for the NaN loop of never-written texels
+    // (sp449: the light probes' 32x16x64 R16_FLOAT volume); title memory starts zeroed on the console
+    if (static const bool log_seeds = sw::get(sw::LOG_NAN_SEEDS);
+        log_seeds && desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D &&
+        (desc_.Format == DXGI_FORMAT_R16_FLOAT || desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+         desc_.Format == DXGI_FORMAT_R32_FLOAT || desc_.Format == DXGI_FORMAT_R16G16_FLOAT)) {
+        const bool halves = desc_.Format != DXGI_FORMAT_R32_FLOAT;
+        const std::uint64_t texels = desc_.Width * desc_.Height * desc_.DepthOrArraySize;
+        const std::uint64_t bytes = std::min<std::uint64_t>(
+            texels * (desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : halves && desc_.Format != DXGI_FORMAT_R16_FLOAT ? 4 : halves ? 2 : 4),
+            16ull << 20);
+        std::uint64_t nonfinite = 0, nonzero = 0, values = 0;
+        const bool readable = shared_target_va_ && rt::memory::readable(shared_target_va_, bytes);
+        if (readable) {
+            const auto* p = reinterpret_cast<const std::uint8_t*>(shared_target_va_);
+            for (std::uint64_t i = 0; i + (halves ? 2 : 4) <= bytes; i += halves ? 2 : 4, ++values) {
+                if (halves) {
+                    const std::uint16_t h = std::uint16_t(p[i] | p[i + 1] << 8);
+                    nonfinite += (h & 0x7c00) == 0x7c00;
+                    nonzero += h != 0;
+                } else {
+                    std::uint32_t f;
+                    std::memcpy(&f, p + i, 4);
+                    nonfinite += (f & 0x7f800000) == 0x7f800000;
+                    nonzero += f != 0;
+                }
+            }
+        }
+        BT_INFO("nan seeds", "3D texture %llux%ux%u format %d flags 0x%x: %s, %s, heap flags 0x%x; starting memory %s"
+                " %llu of %llu values non-finite, %llu non-zero\n",
+                (unsigned long long)desc_.Width, desc_.Height, unsigned(desc_.DepthOrArraySize), int(desc_.Format),
+                unsigned(desc_.Flags), shared_target_va_ ? "shared target in title memory" : "own image memory",
+                binding.not_zeroed ? "not zeroed at first use" : "zeroed at first use", unsigned(heap_flags_),
+                readable ? "read:" : "not readable here;", (unsigned long long)nonfinite, (unsigned long long)values,
+                (unsigned long long)nonzero);
+    }
     if (backing_trace) {
         const auto type = pooled_.block ? pooled_.block->type : dedicated_type;
         const auto heap = type < device_.memory.memoryTypeCount ? device_.memory.memoryTypes[type].heapIndex : UINT32_MAX;
@@ -1099,23 +1195,9 @@ HRESULT Resource::write_regions(const TextureWrite* writes, std::size_t count) {
     }
     if (!size) return S_OK;
     bootytrap::copy_ledger::note(bootytrap::copy_ledger::kUpload, size);
-    // A deferred upload's staging is not freed by its last owner, which can be the deletion queue's drain inside
-    // a queue's recording, where remove_resource would take the resource lock again (sp218 hung so): it goes to
-    // reap_staging, which unregisters and frees it outside those locks
-    std::shared_ptr<Staging> held(new Staging, [](Staging* st) {
-        if (!st->registered) {
-            delete st;
-            return;
-        }
-        std::lock_guard lock(g_reap_mutex);
-        g_reap.push_back([st] {
-            Resource* target = st->target;
-            delete st;
-            if (target) target->Release();
-        });
-    });
+    const std::shared_ptr<Staging> held = pooled_staging(device_, size);
+    if (!held) return E_OUTOFMEMORY;
     Staging& staging = *held;
-    if (!staging.create(device_, size, false)) return E_OUTOFMEMORY;
     bootytrap::CommandList list;
     for (std::size_t i = 0; i < count; ++i) {
         const Region& r = regions[i];
@@ -1137,9 +1219,79 @@ HRESULT Resource::write_regions(const TextureWrite* writes, std::size_t count) {
     }
     if (!list.close()) return E_INVALIDARG;
     if (bootytrap::pending_uploads) {  // inside ExecuteCommandLists: first in its batch, no wait
-        device_.context->add_resource(staging.id(), staging.binding);
-        staging.registered = true;
         AddRef();  // release_retired_textures may drop it before the batch is recorded
+        staging.target = this;
+        bootytrap::pending_uploads->push_back({std::move(list), held});
+        return S_OK;
+    }
+    return staging.execute(device_, list) ? S_OK : E_FAIL;
+}
+
+HRESULT Resource::detile_regions(const TextureDetile* detiles, std::size_t count) {
+    if (!image_ || !device_.context->title_detile_ready()) {
+        bootytrap::stats::named("gpu_detile.skip_no_detiler").fetch_add(1, std::memory_order_relaxed);
+        return E_NOTIMPL;
+    }
+    std::vector<std::uint64_t> offsets(count), pitches(count);
+    std::vector<Region> regions(count);
+    std::uint64_t size = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const TextureDetile& d = detiles[i];
+        Region& r = regions[i];
+        if (!region(d.subresource, nullptr, r) || r.slices != 1 || r.block.bytes != (1u << d.log_bytes) ||
+            r.row_bytes / r.block.bytes > d.width || r.rows > d.height) {
+            bootytrap::stats::named("gpu_detile.skip_region").fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 16)
+                BT_INFO("d3d12", "GPU detile: subresource %u does not match its image (%ux%u elements of %u bytes; the "
+                        "image has %llux%u of %u, %u slices): detiled on the CPU\n", d.subresource, d.width, d.height,
+                        1u << d.log_bytes, (unsigned long long)(r.block.bytes ? r.row_bytes / r.block.bytes : 0),
+                        r.rows, r.block.bytes, r.slices);
+            return E_INVALIDARG;
+        }
+        pitches[i] = (std::uint64_t(d.width) << d.log_bytes) + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1;
+        pitches[i] -= pitches[i] % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+        size = (size + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) / D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT *
+               D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        offsets[i] = size;
+        size += pitches[i] * d.height;
+    }
+    if (!size) return S_OK;
+    bootytrap::copy_ledger::note(bootytrap::copy_ledger::kUpload, size);
+    const std::shared_ptr<Staging> held = pooled_staging(device_, size);
+    if (!held) return E_OUTOFMEMORY;
+    Staging& staging = *held;
+    bootytrap::CommandList list;
+    for (std::size_t i = 0; i < count; ++i) {
+        const TextureDetile& d = detiles[i];
+        const Region& r = regions[i];
+        bootytrap::DetileToBuffer detile;
+        detile.src_va = d.va;
+        detile.resource = staging.id();
+        detile.dst_offset = offsets[i];
+        detile.width = d.width;
+        detile.height = d.height;
+        detile.origin_x = d.origin_x;
+        detile.origin_y = d.origin_y;
+        detile.tiles_x = d.tiles_x;
+        detile.log_bytes = d.log_bytes;
+        detile.four_k = d.four_k;
+        detile.row_words = std::uint32_t(pitches[i] / 4);
+        if (!list.detile(detile)) return E_INVALIDARG;
+        const std::uint32_t k = r.block.block;
+        const bootytrap::CopyLocation texture{id(), false, d.subresource, 0, 0, 0, 0, 0};
+        // The console's mip can be a block wider or taller than the image's (odd sizes): its top-left part, as the
+        // CPU path's WriteToSubresource takes
+        const bootytrap::CopyLocation placed{staging.id(), true, 0, offsets[i],
+                                           std::uint32_t(r.row_bytes / r.block.bytes) * k, r.rows * k, 1,
+                                           std::uint32_t(pitches[i])};
+        if (!list.copy_texture({texture, 0, 0, 0, placed, false, {}})) return E_INVALIDARG;
+    }
+    if (!list.close()) return E_INVALIDARG;
+    static auto& detiled = bootytrap::stats::named("gpu_detile.mips");
+    detiled.fetch_add(std::int64_t(count), std::memory_order_relaxed);
+    if (bootytrap::pending_uploads) {
+        AddRef();
         staging.target = this;
         bootytrap::pending_uploads->push_back({std::move(list), held});
         return S_OK;
@@ -1275,8 +1427,10 @@ bool Resource::Staging::create(DeviceState& state, std::uint64_t size, bool read
     binding.size = size;
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = size;
+    // storage: D24 depth conversion; device address: the GPU detiler writes title textures' rows here
     info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;  // storage: D24 depth conversion
+                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 (state.info.buffer_device_address ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
     state.share(info);
     VkBuffer handle = VK_NULL_HANDLE;
     if (vk.vkCreateBuffer(dev, &info, nullptr, &handle) != VK_SUCCESS) return false;
@@ -1287,13 +1441,14 @@ bool Resource::Staging::create(DeviceState& state, std::uint64_t size, bool read
     const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::staging);
     memory = {dev, vk.vkFreeMemory,
               state.allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                             read_back ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0)};
+                             read_back ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0, nullptr,
+                             state.info.buffer_device_address)};
     return memory && vk.vkBindBufferMemory(dev, binding.buffer, memory.get(), 0) == VK_SUCCESS &&
            vk.vkMapMemory(dev, memory.get(), 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS;
 }
 
 bool Resource::Staging::execute(DeviceState& state, const bootytrap::CommandList& list) {
-    state.context->add_resource(id(), binding);
+    if (!registered) state.context->add_resource(id(), binding);
     bootytrap::ReplayResult result = bootytrap::ReplayResult::unsupported;
     {
         std::lock_guard lock(state.staging_mutex);
@@ -1308,10 +1463,118 @@ bool Resource::Staging::execute(DeviceState& state, const bootytrap::CommandList
                 result = bootytrap::ReplayResult::unsupported;
         }
     }
-    state.context->remove_resource(id());
+    if (!registered) state.context->remove_resource(id());
     if (result != bootytrap::ReplayResult::success)
         log_once("WriteToSubresource/ReadFromSubresource staging copy failed; replay result", int(result));
     return result == bootytrap::ReplayResult::success;
+}
+}  // namespace vkd
+}  // namespace rt::d3d12
+
+namespace rt::d3d12 {
+namespace vkd {
+bool Resource::read_raw(UINT subresource, std::vector<std::uint8_t>& out) {
+    Region r{};
+    if (!image_ || !region(subresource, nullptr, r) || !r.rows || !r.slices) return false;
+    const VkDeviceSize bytes = r.row_bytes * r.rows * r.slices;
+    if (!bytes || bytes > (VkDeviceSize(512) << 20)) return false;
+    auto& vk = device_.context->vk;
+    const VkDevice dev = device_.info.device;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkSemaphore done = VK_NULL_HANDLE;
+    bool ok = false;
+    do {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (vk.vkCreateBuffer(dev, &bi, nullptr, &buffer) != VK_SUCCESS) break;
+        VkMemoryRequirements req{};
+        vk.vkGetBufferMemoryRequirements(dev, buffer, &req);
+        const std::uint32_t type = bootytrap::first_memory_type(
+            device_.memory, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (type == UINT32_MAX) break;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        if (vk.vkAllocateMemory(dev, &ai, nullptr, &memory) != VK_SUCCESS) break;
+        if (vk.vkBindBufferMemory(dev, buffer, memory, 0) != VK_SUCCESS) break;
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = device_.info.queue_family;
+        if (vk.vkCreateCommandPool(dev, &pi, nullptr, &pool) != VK_SUCCESS) break;
+        VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ci.commandPool = pool;
+        ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ci.commandBufferCount = 1;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        if (vk.vkAllocateCommandBuffers(dev, &ci, &cb) != VK_SUCCESS) break;
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk.vkBeginCommandBuffer(cb, &begin);
+        const VkImageLayout layout = device_.context->layout_for_capture(id(), subresource);
+        VkImageMemoryBarrier to{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        to.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+        to.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        to.oldLayout = layout;
+        to.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        to.srcQueueFamilyIndex = to.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to.image = image_;
+        to.subresourceRange = {r.layers.aspectMask, r.layers.mipLevel, 1, r.layers.baseArrayLayer, r.layers.layerCount};
+        vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                0, nullptr, 1, &to);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = r.layers;
+        copy.imageOffset = {std::int32_t(r.box.left), std::int32_t(r.box.top), std::int32_t(r.box.front)};
+        copy.imageExtent = {r.box.right - r.box.left, r.box.bottom - r.box.top, r.box.back - r.box.front};
+        vk.vkCmdCopyImageToBuffer(cb, image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        VkImageMemoryBarrier back = to;
+        back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        back.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+        back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        back.newLayout = layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_GENERAL : layout;
+        vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                                0, nullptr, 1, &back);
+        if (vk.vkEndCommandBuffer(cb) != VK_SUCCESS) break;
+        VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        timeline.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timeline};
+        if (vk.vkCreateSemaphore(dev, &sci, nullptr, &done) != VK_SUCCESS) break;
+        const std::uint64_t one = 1;
+        VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        ts.signalSemaphoreValueCount = 1;
+        ts.pSignalSemaphoreValues = &one;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &done;
+        {
+            // As layout_for_capture: this thread may hold the submit lock already
+            std::unique_lock lock(device_.context->submit_mutex(), std::try_to_lock);
+            for (int i = 0; !lock && i < 200; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                lock.try_lock();
+            }
+            if (vk.vkQueueSubmit(device_.info.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) break;
+        }
+        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount = 1;
+        wi.pSemaphores = &done;
+        wi.pValues = &one;
+        if (vk.vkWaitSemaphores(dev, &wi, 10'000'000'000ull) != VK_SUCCESS) break;
+        void* mapped = nullptr;
+        if (vk.vkMapMemory(dev, memory, 0, bytes, 0, &mapped) != VK_SUCCESS) break;
+        out.assign(static_cast<const std::uint8_t*>(mapped), static_cast<const std::uint8_t*>(mapped) + bytes);
+        vk.vkUnmapMemory(dev, memory);
+        ok = true;
+    } while (false);
+    if (done) vk.vkDestroySemaphore(dev, done, nullptr);
+    if (pool) vk.vkDestroyCommandPool(dev, pool, nullptr);
+    if (buffer) vk.vkDestroyBuffer(dev, buffer, nullptr);
+    if (memory) vk.vkFreeMemory(dev, memory, nullptr);
+    return ok;
 }
 }  // namespace vkd
 }  // namespace rt::d3d12

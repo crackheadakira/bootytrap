@@ -1,6 +1,7 @@
 // Descriptors: placed descriptor heaps, image and sampler descriptors, the bindless registry, view creation.
 #include "d3d12/vk/device.h"
 #include "diag/copy_ledger.h"
+#include "memory/uncached_copy.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -348,15 +349,17 @@ bool DeviceState::bind_sampler(const bootytrap::gfx10::SamplerWords& words) {
     return true;
 }
 
-// The buffer ranges the first `count` buffer descriptors (V#) of a table name, merged into `ranges` (base -> largest
-// size, capped at 4 MiB as a root view is)
-void collect_table_buffers(std::uint64_t table, unsigned count, std::unordered_map<std::uint64_t, std::uint64_t>& ranges) {
+// The buffer ranges the first `count` buffer descriptors (V#) of a table name, appended to `ranges` (base, size capped
+// at 4 MiB as a root view is); unique_ranges keeps each base once, at its largest size
+using BufferRanges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+void collect_table_buffers(std::uint64_t table, unsigned count, BufferRanges& ranges) {
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || !table) return;
     // Read where the title wrote the table, never from the arena: the arena is BAR-mapped device memory, which the CPU
     // reads uncached (sp213: this read was a third of the submit thread in the world). A table in a placed descriptor
     // heap is in the heap's title memory; any other is the title's memory at its VA, which the arena only mirrors
-    std::vector<std::uint8_t> copy(std::size_t(count) * descriptor_size);
+    static thread_local std::vector<std::uint8_t> copy;
+    copy.resize(std::size_t(count) * descriptor_size);
     static auto& scanned = bootytrap::stats::named("table_buffers.scanned_bytes");
     scanned.fetch_add(std::int64_t(copy.size()), std::memory_order_relaxed);
     namespace ledger = bootytrap::copy_ledger;
@@ -375,16 +378,25 @@ void collect_table_buffers(std::uint64_t table, unsigned count, std::unordered_m
         const std::uint64_t stride = (d[1] >> 16) & 0x3fff;
         const bool raw = ((d[3] >> 28) & 3) == 3;  // OOB_SELECT raw: NUM_RECORDS is bytes, whatever the stride
         const std::uint64_t bytes = std::min<std::uint64_t>(stride && !raw ? stride * d[2] : d[2], 4u << 20);
-        auto& most = ranges[base];
-        most = std::max(most, bytes);
+        ranges.emplace_back(base, bytes);
     }
 }
 }  // namespace vkd
 
+// Sorted by base, one entry per base with its largest size (hash maps here were 5% of the submit thread, sp460)
+static void unique_ranges(vkd::BufferRanges& ranges) {
+    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first < b.first : a.second > b.second;
+    });
+    ranges.erase(std::unique(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.first == b.first; }),
+                 ranges.end());
+}
+
 void sync_table_buffers(std::uint64_t table, unsigned count) {
     BT_SECTION("sync_table_buffers");
-    std::unordered_map<std::uint64_t, std::uint64_t> ranges;
+    vkd::BufferRanges ranges;
     collect_table_buffers(table, count, ranges);
+    unique_ranges(ranges);
     for (const auto& [base, bytes] : ranges) sync_title_capped(base, bytes, "table buffer");
 }
 
@@ -392,8 +404,10 @@ void sync_table_buffers(std::uint64_t table, unsigned count) {
 // cost 7.7 s, each buffer's pages noted again per table)
 void sync_tables_buffers(std::span<const std::pair<std::uint64_t, unsigned>> tables) {
     BT_SECTION("sync_table_buffers");
-    std::unordered_map<std::uint64_t, std::uint64_t> ranges;
+    static thread_local vkd::BufferRanges ranges;
+    ranges.clear();
     for (const auto& [table, count] : tables) collect_table_buffers(table, count, ranges);
+    unique_ranges(ranges);
     static auto& unique = bootytrap::stats::named("table_buffers.synced");
     unique.fetch_add(std::int64_t(ranges.size()), std::memory_order_relaxed);
     for (const auto& [base, bytes] : ranges) sync_title_capped(base, bytes, "table buffer");
@@ -455,7 +469,7 @@ rt::memory::Source read_placed_title(std::uint64_t va, std::uint8_t* out, std::s
             wt::sync(
                 *h.written, std::max(from, base), to,
                 [&](std::uintptr_t b, std::uintptr_t e) {
-                    std::memcpy(h.shadow.get() + (b - base), reinterpret_cast<const void*>(b), e - b);
+                    bootytrap::copy_from_uncached(h.shadow.get() + (b - base), reinterpret_cast<const void*>(b), e - b);
                     refreshed.fetch_add(std::int64_t(e - b), std::memory_order_relaxed);
                     bootytrap::copy_ledger::note(bootytrap::copy_ledger::kPlacedShadow, e - b);
                 },

@@ -106,7 +106,7 @@ void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_
 bool title_readable(std::uint64_t source, std::uint64_t size);
 extern std::mutex g_referenced_mutex;
 extern std::unordered_set<std::uint64_t> g_referenced_pages;
-void take_pending_references(std::unordered_set<std::uint64_t>& out);
+void take_pending_references(std::vector<std::uint64_t>& out);
 
 namespace vkd {
 bool title_written(std::uint64_t va, std::uint64_t size);
@@ -153,8 +153,17 @@ void view_census(const char* kind, ID3D12Resource* resource, const Desc* desc) {
 void log_once(const char* what, int value);
 void report_subgroup_unavailable(const bootytrap::ShaderEntry& entry, const bootytrap::SubgroupRequest& request,
                                  const bootytrap::SubgroupSizeCaps& caps);
-const VkSpecializationInfo* quad_mask_specialization();
+struct FragmentSpecialization {
+    VkSpecializationMapEntry entries[9]{};
+    VkBool32 values[9]{};
+    VkSpecializationInfo info{};
+};
+// The pixel stage's specialization: the quad mask and the targets written with 32-bit exports; null for neither
+const VkSpecializationInfo* fragment_specialization(FragmentSpecialization& s, bool quad_mask,
+                                                    std::uint32_t wide_targets);
+bool wide_export_format(VkFormat format);
 bool spirv_side_effects(const std::vector<std::uint32_t>& words);
+void post_idle_compile(std::function<void()> task);
 bool rect_geometry_shader(const std::vector<std::uint32_t>& vs, std::vector<std::uint32_t>& out, std::string& why);
 
 struct Format {

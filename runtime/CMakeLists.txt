@@ -55,6 +55,11 @@ if(MSVC AND BOOTYTRAP_FRAME_POINTERS)
   add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Oy->)
 endif()
 
+# AVX2, as the console's Zen 2 has: streaming loads from write-combined title memory (memory/uncached_copy.h)
+if(MSVC)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/arch:AVX2>)
+endif()
+
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "gta6rt must be built for x64 (run from an x64 Native Tools prompt or vcvars64.bat)")
 endif()

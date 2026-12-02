@@ -49,6 +49,12 @@ struct ConsoleTiles {
 };
 bool console_tiles(const D3D12_RESOURCE_DESC& desc, ConsoleTiles& out);
 std::uint64_t tiled_size(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle);
+// As d3d12/xs/internal.h declares it
+struct GpuDetile {
+    std::uint64_t offset = 0;
+    std::uint32_t width = 0, height = 0, origin_x = 0, origin_y = 0, tiles_x = 0, log_bytes = 0;
+    bool four_k = false;
+};
 // A texel rectangle of one detiled page (detile_page), in elements: `offset` into its storage, `row_pitch` bytes.
 struct PageRect {
     std::uint32_t mip, x, y, width, height;
@@ -932,6 +938,38 @@ bool tiled_subresource(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, s
     for (std::uint32_t y = 0; y < m.blocks_h; ++y)
         std::memcpy(linear.data() + std::size_t(y) * row_pitch,
                     tile.data() + (std::size_t(m.tile_y + y) * layout.block_w + m.tile_x) * eb, row_pitch);
+    return true;
+}
+
+bool gpu_detile(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint32_t sub, std::uint64_t size,
+                GpuDetile& out) {
+    if (VolumeLayout volume; volume_layout(desc, swizzle, volume)) return false;
+    ConsoleLayout layout;
+    if (!console_layout(desc, swizzle, layout) || size < layout.size) return false;
+    const std::size_t mips = layout.mips.size();
+    if (!mips || sub >= mips * desc.DepthOrArraySize) return false;
+    const ConsoleMip& m = layout.mips[sub % mips];
+    out = {};
+    out.offset = (sub / mips) * m.slice_stride + m.offset;
+    out.width = m.blocks_w;
+    out.height = m.blocks_h;
+    out.log_bytes = std::uint32_t(std::countr_zero(layout.element_bytes));
+    out.four_k = layout.mode == bootytrap::gfx10::TileMode::sw_4kb_s;
+    bootytrap::gfx10::TiledSurface2D surface;
+    if (!m.in_tail) {
+        if (!bootytrap::gfx10::TiledSurface2D::make(layout.mode, layout.element_bytes, m.blocks_w, m.blocks_h, surface) ||
+            surface.tile_width() != layout.block_w || surface.tile_height() != layout.block_h ||
+            out.offset + surface.tiled_size() > size)
+            return false;
+        out.tiles_x = (m.blocks_w + layout.block_w - 1) / layout.block_w;
+        return true;
+    }
+    if (m.tile_x + m.blocks_w > layout.block_w || m.tile_y + m.blocks_h > layout.block_h ||
+        out.offset + layout.tile_bytes > size)
+        return false;
+    out.tiles_x = 1;
+    out.origin_x = m.tile_x;
+    out.origin_y = m.tile_y;
     return true;
 }
 

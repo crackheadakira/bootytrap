@@ -14,6 +14,7 @@
 #include "vulkan/retire_tickets.h"
 #include "vulkan/vulkan_depth24.h"
 #include "vulkan/vulkan_indirect_dispatch_count.h"
+#include "vulkan/vulkan_title_detile.h"
 #include "vulkan/vulkan_scratch.h"
 #include "vulkan/vulkan_replay.h"
 #include "vulkan/xdxr_build.h"
@@ -260,6 +261,13 @@ public:
         std::unique_lock lock(resource_mutex_);
         counted_dispatch_ = std::make_unique<IndirectDispatchCounter>(get, device_, memory, limits);
     }
+    // The GPU detiler for title textures (vulkan_title_detile.h); needs bufferDeviceAddress
+    void configure_title_detile(PFN_vkGetDeviceProcAddr get, const VkPhysicalDeviceLimits& limits) {
+        std::unique_lock lock(resource_mutex_);
+        auto detiler = std::make_unique<TitleDetiler>(get, device_, limits.maxComputeWorkGroupCount[1]);
+        if (detiler->ready()) title_detile_ = std::move(detiler);
+    }
+    bool title_detile_ready() const { return title_detile_ != nullptr; }
     VkDevice device() const { return device_; }
 
     // Debug markers become labels from here on; call before any queue or list uses the context. Incomplete sets
@@ -530,6 +538,17 @@ public:
     // For tests and traces.
     VkImageLayout layout(ResourceId id, std::uint32_t subresource) {
         std::lock_guard lock(tracker_mutex_);
+        return tracker_.layout(id, subresource);
+    }
+
+    // DEBUG (dispatch capture): the layout for a caller that may already hold tracker_mutex_ (a capture runs inside a
+    // queue's execute, sp418/sp419): locked when the lock is free, read as is when this thread holds it
+    VkImageLayout layout_for_capture(ResourceId id, std::uint32_t subresource) {
+        std::unique_lock lock(tracker_mutex_, std::try_to_lock);
+        for (int i = 0; !lock && i < 200; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            lock.try_lock();
+        }
         return tracker_.layout(id, subresource);
     }
 
@@ -984,6 +1003,7 @@ private:
     std::unique_ptr<PredicateReducer> predicate_reducer_;
     std::unique_ptr<PredicatedBufferCopier> predicated_copier_;
     std::unique_ptr<IndirectDispatchCounter> counted_dispatch_;
+    std::unique_ptr<TitleDetiler> title_detile_;
     std::uint32_t predicate_family_ = UINT32_MAX;
     std::uint32_t transfer_only_family_ = UINT32_MAX;
     DebugLabelFunctions labels_;
