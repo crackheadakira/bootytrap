@@ -1,6 +1,7 @@
 // The console command list probe: find-VA, modes and records, depth twins, the forwarding switch, slot thunks.
 #include "d3d12/xs/proxy.h"
 #include "memory/descriptor_read.h"
+#include "memory/readable.h"
 
 #include <set>
 
@@ -43,6 +44,42 @@ void table_fallback(Probe* self, Probe::Table& t, unsigned sgpr, const char* why
     BT_INFO("console list", "table through s%u copied at the %u-descriptor floor (%s): %s\n", sgpr,
             kMinTableDescriptors, why,
             bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline)).substr(0, 120).c_str());
+}
+
+// DEBUG (BOOTYTRAP_TABLE_EXTENTS_CHECK=<name parts>): at every draw of a pipeline whose name holds one of the parts,
+// the title buffers between a table's exact size and the 64 floor: what the floor copied that the exact size skips
+void check_table_extent(Probe* self, const Probe::Table& t, unsigned sgpr, std::uint32_t need, std::int32_t bytes) {
+    static const std::vector<std::string> parts = [] {
+        std::vector<std::string> out;
+        const std::string& v = sw::get(sw::TABLE_EXTENTS_CHECK);
+        for (std::size_t at = 0; at < v.size();) {
+            const std::size_t end = std::min(v.find('|', at), v.size());
+            if (end > at) out.push_back(v.substr(at, end - at));
+            at = end + 1;
+        }
+        return out;
+    }();
+    if (parts.empty() || !t.va) return;
+    const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
+    if (std::none_of(parts.begin(), parts.end(), [&](const std::string& p) { return name.find(p) != std::string::npos; }))
+        return;
+    static std::atomic<std::uint64_t> lines{0};
+    if (lines.load(std::memory_order_relaxed) >= 20000) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> extra;
+    d3d12::table_buffers(t.va, need, kMinTableDescriptors - need, extra);
+    std::string found;
+    unsigned real = 0;
+    for (const auto& [base, size] : extra) {
+        if (!rt::memory::title_extent(base, std::max<std::uint64_t>(size, 1))) continue;
+        if (++real <= 8) {
+            char one[64];
+            std::snprintf(one, sizeof one, " 0x%llx+0x%llx", (unsigned long long)base, (unsigned long long)size);
+            found += one;
+        }
+    }
+    lines.fetch_add(1, std::memory_order_relaxed);
+    BT_INFO("table extents", "table 0x%x through s%u read to %d bytes (%u descriptors); %u title buffers before the "
+            "floor:%s; %s\n", t.va, sgpr, bytes, need, real, found.c_str(), name.substr(0, 140).c_str());
 }
 
 // A root view carries no size: `cap` bytes from its VA (d3d12::sync_title_capped)
@@ -246,6 +283,7 @@ void table_reach(Probe* self, Probe::Bound& bound) {
         const std::uint32_t need = (std::uint32_t(extents[sgpr]) + d3d12::descriptor_size - 1) / d3d12::descriptor_size;
         auto& t = self->tables[bound.table[p]];
         t.count = std::max(t.count, need);
+        if (exact_tables() && need < kMinTableDescriptors) check_table_extent(self, t, sgpr, need, extents[sgpr]);
     }
 }
 
