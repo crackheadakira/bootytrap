@@ -132,6 +132,13 @@ pub const BVH_INTERSECT_RAY: u32 = 1;
 pub const IMAGE_DESCRIPTOR: u32 = 2;
 /// Opcode 3: uint SamplerDescriptor(uvec4 S#), the same for a sampler array
 pub const SAMPLER_DESCRIPTOR: u32 = 3;
+/// Opcodes 4-7: BufferLoad, BufferLoadFormat, TypedBufferLoad (a GFX10 buffer format), BufferStore (buffer.rs native_*)
+pub const BUFFER_LOAD: u32 = 4;
+pub const BUFFER_LOAD_FORMAT: u32 = 5;
+pub const TYPED_BUFFER_LOAD: u32 = 6;
+pub const BUFFER_STORE: u32 = 7;
+/// Opcode 8: uintN SBufferLoad(uvec4 V#, uint byte offset), s_buffer_load through the scalar cache
+pub const S_BUFFER_LOAD: u32 = 8;
 
 // The console's own operands, unchanged: the hardware instruction reads the same descriptor and node pointer
 fn native(l: &mut Lower, is64: bool, desc: &[Id], regs: &[u8], d: u8, guard: Option<Bool>) -> R {

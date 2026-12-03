@@ -115,6 +115,19 @@ pub fn bvh_native() -> bool {
     BVH_NATIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static NATIVE_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// --native-buffers: MUBUF/MTBUF loads and stores and s_buffer_load run as the hardware instructions on the console's
+/// V# (its base moved by heap_base), through Bootytrap.AMD opcodes 4-8 of a patched RADV: bounds, stride, swizzle and
+/// format conversion by the hardware instead of emulated (buffer.rs native_*)
+pub fn set_native_buffers(on: bool) {
+    NATIVE_BUFFERS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn native_buffers() -> bool {
+    NATIVE_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static RAW_DESCRIPTORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// --raw-descriptors: image and sampler descriptors are the console's T#/S# words themselves, handed to a patched

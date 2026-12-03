@@ -12,6 +12,11 @@ hardware instruction for its own ray tracing, from the NIR intrinsic `bvh64_inte
 | 1 | `uvec4 BvhIntersectRay(uvec4 descriptor, uvec2 node, float extent, vec3 origin, vec3 dir, vec3 inv_dir)` | `bvh64_intersect_ray_amd`, descriptor through `read_first_invocation` |
 | 2 | `uint ImageDescriptor(uvec4 T# words 0-3, uvec4 words 4-7)` (`bootytrap-raw-descriptors.patch`) | `bootytrap_descriptor_amd`: an index into an image array whose element's descriptor is the T# |
 | 3 | `uint SamplerDescriptor(uvec4 S#)` (`bootytrap-raw-descriptors.patch`) | the same for a sampler array |
+| 4 | `uintN BufferLoad(uvec4 V#, voffset, soffset, vindex, const base, const access)` | `load_buffer_amd` (MUBUF `buffer_load_dword*`; access bit 0 = glc) |
+| 5 | `uintN BufferLoadFormat(...)`, same operands | `load_buffer_amd` with `ACCESS_USES_FORMAT_AMD` (`buffer_load_format_*`) |
+| 6 | `uintN TypedBufferLoad(..., const gfx10 format)` | `load_typed_buffer_amd` (`tbuffer_load_format_*`; 7 GFX10 formats mapped) |
+| 7 | `void BufferStore(data, uvec4 V#, voffset, soffset, vindex, const base, const access)` | `store_buffer_amd` |
+| 8 | `uintN SBufferLoad(uvec4 V#, uint byte offset)` | `load_ubo` on the V#, `s_buffer_load_dword*` when uniform |
 
 `rdna2spirv2 --bvh-native` emits that call with the console's own operands (descriptor, node pointer, ray), so the
 game's BVH data and builder stay as they are and only the node test moves onto the GPU's ray accelerators. spirv-val
@@ -23,7 +28,11 @@ This is for one machine (an RDNA2+ AMD card on Linux); a stock driver refuses th
 --raw-descriptors` hands each image instruction the T#/S# words it read, and `radv_nir_lower_descriptors.c` uses
 them as the descriptor instead of loading one from a set. With `BOOTYTRAP_RAW_DESCRIPTORS=1` the runtime writes RADV's
 own descriptors (`vkGetDescriptorEXT`) into the game's heap slots, so those words are RADV's. Run with
-`RADV_DEBUG=nofmask`: a T# carries no FMASK words.
+`RADV_DEBUG=nofmask`: a T# carries no FMASK words. Opcodes 4-8 are `rdna2spirv2 --native-buffers`: the console's
+MUBUF/MTBUF loads and stores and `s_buffer_load` on its own V# (base moved by `heap_base`), so bounds, stride, swizzle
+and format conversion are the hardware's. A scalar load is reorderable: it does not see a vector store of the same
+dispatch (no title shader expects it to; none has `s_dcache_inv`), which the GPU suite's cs_smem_sconst_off and
+cs_smem_soffset_imm do.
 
 ## Build
 

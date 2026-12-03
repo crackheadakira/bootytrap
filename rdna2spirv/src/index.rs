@@ -263,6 +263,9 @@ pub fn entry(path: &str, src: &Source, e: &Emitted, meta: Map<String, Value>) ->
     if crate::emit::raw_descriptors() {
         put("descriptor_abi", json!("raw"));
     }
+    if crate::emit::native_buffers() {
+        put("buffer_abi", json!("native"));
+    }
     put(
         "shader_profile",
         json!(if info.rdna_profile {
