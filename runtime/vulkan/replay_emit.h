@@ -20,9 +20,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -36,6 +38,36 @@ inline void close_labels(VkCommandBuffer command_buffer, const ReplayFunctions& 
     for (; open_labels && vk.end_label; --open_labels) vk.end_label(command_buffer);
     open_labels = 0;
 }
+
+// The graphics dynamic state a list's draws last set: each setter says whether `value` differs (and records it).
+// Compared bitwise; empty until the list's first draw sets it, so state other code left behind is never trusted.
+class DynamicStateCache {
+public:
+    bool viewport(const VkViewport& v) { return differs(viewport_, v); }
+    bool scissor(const VkRect2D& s) { return differs(scissor_, s); }
+    bool topology(VkPrimitiveTopology t) { return differs(topology_, t); }
+    bool restart(bool r) { return differs(restart_, r); }
+    bool stencil(std::uint32_t front, std::uint32_t back) { return differs(stencil_, std::array{front, back}); }
+    bool depth_bounds(float min, float max) { return differs(depth_bounds_, std::array{min, max}); }
+    bool blend(const float* c) { return differs(blend_, std::array{c[0], c[1], c[2], c[3]}); }
+    void forget_input_assembly() { topology_.reset(), restart_.reset(); }
+    void forget_depth_bounds() { depth_bounds_.reset(); }
+
+private:
+    template <class T>
+    static bool differs(std::optional<T>& last, const T& value) {
+        if (last && std::memcmp(&*last, &value, sizeof(T)) == 0) return false;
+        last = value;
+        return true;
+    }
+    std::optional<VkViewport> viewport_;
+    std::optional<VkRect2D> scissor_;
+    std::optional<VkPrimitiveTopology> topology_;
+    std::optional<bool> restart_;
+    std::optional<std::array<std::uint32_t, 2>> stencil_;
+    std::optional<std::array<float, 2>> depth_bounds_;
+    std::optional<std::array<float, 4>> blend_;
+};
 
 // Writes a prepared list. With a tracker, barriers start from the tracked layouts and update them.
 // `open_labels` counts the debug labels begun and not yet ended in this command buffer: an EndEvent with none open
@@ -115,6 +147,9 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         }
         return out;
     });
+    // RADV writes the viewport registers on every vkCmdSetViewport, equal or not, and each write rolls the context
+    // (RGP sp543: one roll per draw, 97-99% redundant viewport state). Only this list's draws set graphics state.
+    DynamicStateCache dynamic;
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
         const auto& p = prepared.commands[i];
@@ -930,27 +965,37 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             // image upright, and winding as D3D12 sees it.
             const Viewport& v = draw->viewport;
             const VkViewport viewport{v.x, v.y + v.height, v.width, -v.height, v.min_depth, v.max_depth};
-            vk.set_viewport(command_buffer, 0, 1, &viewport);
+            if (dynamic.viewport(viewport)) vk.set_viewport(command_buffer, 0, 1, &viewport);
             const Rect& s = draw->scissor;
             const VkRect2D scissor{{std::max(0, s.left), std::max(0, s.top)},
                                    {std::uint32_t(std::max(0, s.right - std::max(0, s.left))),
                                     std::uint32_t(std::max(0, s.bottom - std::max(0, s.top)))}};
-            vk.set_scissor(command_buffer, 0, 1, &scissor);
+            if (dynamic.scissor(scissor)) vk.set_scissor(command_buffer, 0, 1, &scissor);
             // A mesh pipeline has no input assembly: its topology comes from the shader, and neither the topology
             // nor primitive restart is dynamic state there (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065).
+            // Binding it leaves both undefined for the next draw.
             if (!draw->mesh) {
                 const VkPrimitiveTopology topology = detail::vulkan_topology(draw->topology);
-                vk.set_primitive_topology(command_buffer, topology);
                 const bool restart = draw->indexed && detail::strip_topology(topology) &&
                                      ((graphics.strip_cut == 1 && d.index_type == VK_INDEX_TYPE_UINT16) ||
                                       (graphics.strip_cut == 2 && d.index_type == VK_INDEX_TYPE_UINT32));
-                vk.set_primitive_restart_enable(command_buffer, restart ? VK_TRUE : VK_FALSE);
+                if (dynamic.topology(topology)) vk.set_primitive_topology(command_buffer, topology);
+                if (dynamic.restart(restart)) vk.set_primitive_restart_enable(command_buffer, restart ? VK_TRUE : VK_FALSE);
+            } else {
+                dynamic.forget_input_assembly();
             }
-            vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_FRONT_BIT, draw->stencil_front);
-            vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_BACK_BIT, draw->stencil_back);
-            if (graphics.depth_bounds && vk.set_depth_bounds)
-                vk.set_depth_bounds(command_buffer, draw->depth_bounds[0], draw->depth_bounds[1]);
-            vk.set_blend_constants(command_buffer, draw->blend_factor.data());
+            if (dynamic.stencil(draw->stencil_front, draw->stencil_back)) {
+                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_FRONT_BIT, draw->stencil_front);
+                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_BACK_BIT, draw->stencil_back);
+            }
+            // Depth bounds are dynamic only in pipelines that test them: any other pipeline leaves them undefined
+            if (graphics.depth_bounds && vk.set_depth_bounds) {
+                if (dynamic.depth_bounds(draw->depth_bounds[0], draw->depth_bounds[1]))
+                    vk.set_depth_bounds(command_buffer, draw->depth_bounds[0], draw->depth_bounds[1]);
+            } else {
+                dynamic.forget_depth_bounds();
+            }
+            if (dynamic.blend(draw->blend_factor.data())) vk.set_blend_constants(command_buffer, draw->blend_factor.data());
             for (std::uint32_t slot = 0; slot < d.vertex_buffers.size(); ++slot) {
                 if (!d.vertex_buffers[slot]) continue;
                 vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
