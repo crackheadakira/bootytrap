@@ -1227,46 +1227,65 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
         id
     };
     if sbuf {
+        // In range as 32-bit uniform compares (SALU): the limit nr * stride (nr alone for stride 0) saturated at 2^32 - 1,
+        // the end of each dword with its carry. A 64-bit compare has no scalar form on RDNA2 and became a VALU compare
+        // into an SGPR-pair lane mask per dword (sp533: 604 v_cmp_ge_u64 in one mesh shader). Differs from the 64-bit
+        // rule only for a buffer of 4 GiB or more read past 2^32 - 64
         let nr = l.word(&base, 2)?;
         let (k16, k14) = (l.u(16), l.u(14));
         let stride = l.uop(Op::BitFieldUExtract, &[word1, k16, k14]);
-        let nr64 = l.op(Op::UConvert, wide, &[nr]);
-        let st64 = l.op(Op::UConvert, wide, &[stride]);
-        let prod = l.op(Op::IMul, wide, &[nr64, st64]);
+        let pair = l.m.struct_type_cached2(l.t.uint);
+        let mul = l.op(Op::UMulExtended, pair, &[nr, stride]);
+        let lo = l.m.value(Op::CompositeExtract, l.t.uint, &[mul, 0]);
+        let mhi = l.m.value(Op::CompositeExtract, l.t.uint, &[mul, 1]);
+        let big = l.ne0(mhi);
+        let all = l.u(0xFFFF_FFFF);
+        let prod = l.select_u(big, all, lo);
         let z = l.u(0);
         let raw = l.bop(Op::IEqual, &[stride, z]);
-        let lim = l.op(Op::Select, wide, &[raw, nr64, prod]);
-        let oks: Vec<Id> = (0..u64::from(n))
+        let lim = l.select_u(raw, nr, prod);
+        let off32 = l.op(Op::UConvert, l.t.uint, &[off64]);
+        let off_hi = {
+            let k32 = l.ul(32);
+            let h = l.op(Op::ShiftRightLogical, wide, &[off64, k32]);
+            let h = l.op(Op::UConvert, l.t.uint, &[h]);
+            l.ne0(h)
+        };
+        let oks: Vec<Id> = (0..u32::from(n))
             .map(|i| {
-                let k = l.ul(4 * i + 4);
-                let end = l.op(Op::IAdd, wide, &[off64, k]);
-                l.bop(Op::UGreaterThanEqual, &[lim, end])
+                let k = l.u(4 * i + 4);
+                let end = l.uop(Op::IAdd, &[off32, k]);
+                let carry = l.bop(Op::ULessThan, &[end, off32]);
+                let wrap = l.bop(Op::LogicalOr, &[carry, off_hi]);
+                let fits = l.bop(Op::ULessThanEqual, &[end, lim]);
+                let no_wrap = l.bop(Op::LogicalNot, &[wrap]);
+                l.bop(Op::LogicalAnd, &[fits, no_wrap])
             })
             .collect();
-        // Zeros first, then one selection on dword 0: the ends grow with i, so later dwords read dword 0 again when
-        // out of range
-        let z = l.u(0);
-        for i in 0..n {
-            l.write_s(dcode + i, z)?;
-        }
-        let merge = l.begin_if(oks[0]);
+        // No branch, and one base per descriptor, not per load (sp533: branches and per-load pointers kept the
+        // driver from merging the loads of one constant buffer, and the scalars kept across them spilled thousands
+        // of SGPRs): every dword loads at its dword index from the buffer's base, and an out-of-range one reads 0. A
+        // null descriptor (NUM_RECORDS 0) reads window VA 0 instead; the window is sparse
+        // (residencyNonResidentStrict), so a read past a buffer's end there never faults
+        let k0 = l.u(0);
+        let null = l.bop(Op::IEqual, &[nr, k0]);
+        let at = {
+            let based = l.op(Op::IAdd, wide, &[hb, addr]);
+            l.op(Op::Select, wide, &[null, hb, based])
+        };
+        let ptr = l.op(Op::ConvertUToPtr, ptr_arr, &[at]);
+        let k2 = l.u(2);
+        let first = l.uop(Op::ShiftRightLogical, &[off32, k2]);
         for i in 0..usize::from(n) {
-            let idx = if i == 0 {
-                l.u(0)
-            } else {
-                let (ki, z) = (l.u(i as u32), l.u(0));
-                l.select_u(oks[i], ki, z)
-            };
-            let g = load(l, idx);
-            let v = if i == 0 {
-                g
-            } else {
-                let z = l.u(0);
-                l.select_u(oks[i], g, z)
-            };
+            let ki = l.u(i as u32);
+            let idx = l.uop(Op::IAdd, &[first, ki]);
+            let p = l.op(Op::AccessChain, ptr_uint, &[ptr, idx]);
+            let g = l.m.id();
+            l.m.emit(Op::Load, &[l.t.uint, g, p, l.load_access(), 4]);
+            let z = l.u(0);
+            let v = l.select_u(oks[i], g, z);
             l.write_s(dcode + i as u8, v)?;
         }
-        l.end_if(merge);
         return Ok(());
     }
     let vals: Vec<Id> = (0..n)
