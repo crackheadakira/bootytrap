@@ -91,6 +91,7 @@ fn reusable(op: Op) -> bool {
             | Op::IAdd
             | Op::ISub
             | Op::IMul
+            | Op::UMulExtended
             | Op::IEqual
             | Op::INotEqual
             | Op::ULessThan

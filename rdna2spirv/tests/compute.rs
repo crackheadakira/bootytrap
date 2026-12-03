@@ -86,8 +86,10 @@ fn repeated_mad_reuses_operand_flushes_and_preserves_negative_zero() {
     let flushes = instructions(&m)
         .filter(|op| op[0] & 0xffff == Op::ExtInst.word() && op[4] == Glsl::FAbs.word())
         .count();
-    // Three shared input flushes and two intermediate results per MAD.
-    assert_eq!(flushes, 7);
+    // Under the game MODE (DenormFlushToZero 32) the hardware flushes and none is emitted; with
+    // RDNA2SPIRV_DENORM32=preserve, three shared input flushes and two intermediate results per MAD
+    let preserve = std::env::var("RDNA2SPIRV_DENORM32").is_ok_and(|v| v == "preserve");
+    assert_eq!(flushes, if preserve { 7 } else { 0 });
 }
 
 #[test]
@@ -134,6 +136,113 @@ fn wave64_mask_halves_and_partial_buffer_load() {
 }
 
 #[test]
+fn mubuf_bounds_cover_all_modes_and_offset_overflow() {
+    let module = translate("mubuf_bounds", 1, false, 11);
+    let base = 0x2000;
+    // (mode, swizzle, stride, NUM_RECORDS, index, vector offset, scalar offset, valid dwords)
+    let cases = [
+        (0, false, 12, 4, 1, 0, 0, 2),
+        (0, false, 12, 4, 4, 0, 0, 0),
+        (0, false, 12, 4, 1, 0xffff_fff8, 0, 0),
+        (0, false, 12, 4, 1, 0xffff_fffc, 0, 3),
+        (1, false, 4, 2, 1, 8, 0, 4),
+        (1, false, 4, 2, 2, 0, 0, 0),
+        (2, false, 0, 1, 0, 24, 0, 4),
+        (2, false, 0, 0, 0, 0, 0, 0),
+        (3, false, 8, 19, 9, 0, 4, 2),
+        (3, false, 8, 0xffff_ffff, 0, 0xffff_fff8, 4, 0),
+        (3, false, 8, 32, 1, 4, 0xffff_fffc, 0),
+        (3, true, 12, 13, 9, 0, 0, 2),
+        (3, true, 12, 13, 9, 0, 4, 0),
+        (3, true, 12, 0xffff_ffff, 4, 0, 0xffff_fffc, 0),
+        (3, true, 0, 12, 1, 0, 0, 2),
+    ];
+    for (mode, swizzle, stride, records, index, voffset, soffset, valid) in cases {
+        let mut desc = v_sharp(base, records);
+        desc[1] |= stride << 16 | u32::from(swizzle) << 31;
+        desc[3] = (desc[3] & !(3 << 28)) | (mode << 28);
+        let mut push = out_push();
+        push.extend(desc);
+        push.extend([index, voffset, soffset]);
+        let off = voffset.wrapping_add(4);
+        let offset = if swizzle {
+            // INDEX_STRIDE=0: eight interleaved records, four bytes per element.
+            (index / 8 * stride + off / 4 * 4)
+                .wrapping_mul(8)
+                .wrapping_add(index % 8 * 4 + off % 4)
+        } else {
+            (index * stride).wrapping_add(off)
+        };
+        let addr = base + u64::from(offset.wrapping_add(soffset));
+        let mem = (0..4)
+            .map(|i| (addr + 4 * u64::from(i), 0x1234 + i))
+            .collect();
+        let mem = run(&module, 1, 32, &push, mem);
+        let expected = (0..4)
+            .map(|i| Some(if i < valid { 0x1234 + i } else { 0 }))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            words_at(&mem, OUT, 4),
+            expected,
+            "mode={mode} swizzle={swizzle} {records:#x} index={index} {off:#x} {soffset:#x}"
+        );
+    }
+}
+
+#[test]
+fn smem_bounds_align_offsets_and_preserve_limits_above_four_gib() {
+    let module = translate("smem_word_bounds", 1, false, 9);
+    // Both scalar loads use the same V#. Its extended product is computed just once.
+    assert_eq!(
+        instructions(&module)
+            .filter(|op| op[0] & 0xffff == Op::UMulExtended.word())
+            .count(),
+        1
+    );
+    let base = 0x2000;
+    let cases = [
+        (0, 0, 0),
+        (0, 15, 3),
+        (0, 16, 3),
+        (0, 17, 7),
+        (3, 5, 0),
+        (4, 0x4000_0000, 0xffff_fffc),
+        (4, 0x4000_0002, 0xffff_fffc),
+        (16, 0x4000_0000, 0xffff_fffc),
+        (0x3fff, u32::MAX, 0xffff_fff8),
+    ];
+    for (stride, records, soffset) in cases {
+        let mut desc = v_sharp(base, records);
+        desc[0] |= 3; // The descriptor base is aligned separately from both offsets.
+        desc[1] |= stride << 16;
+        let mut push = out_push();
+        push.extend(desc);
+        push.push(soffset);
+        let offset = u64::from(soffset & !3) + 4;
+        let limit = u64::from(records) * u64::from(stride.max(1));
+        let input = (0..4)
+            .map(|i| (base + offset + u64::from(i) * 4, 0x1234 + i))
+            .collect();
+        let mem = run(&module, 1, 32, &push, input);
+        let mut expected = (0..4)
+            .map(|i| {
+                Some(if offset + u64::from(i + 1) * 4 <= limit {
+                    0x1234 + i
+                } else {
+                    0
+                })
+            })
+            .collect::<Vec<_>>();
+        expected.push(expected[1]);
+        assert_eq!(
+            words_at(&mem, OUT, 5),
+            expected,
+            "stride={stride} {records:#x} {soffset:#x}"
+        );
+    }
+}
+
+#[test]
 fn perm_b32_bytes_signs_and_constants() {
     let m = translate("perm", 4, false, 4);
     let mem = run(&m, 4, 32, &out_push(), HashMap::new());
@@ -165,8 +274,11 @@ fn legacy_mad_and_denormal_flush() {
     let mem = run(&m, 2, 32, &out_push(), HashMap::new());
     for l in lanes(&mem, 2, 5) {
         // legacy 0 * inf = 0; then 1e-45 * 2 + -0 flushes to +0 through v_mad_legacy and v_mad (operands, product
-        // and sum flush), not through v_fma; v_mul_legacy FLT_MIN * 0.5 flushes its subnormal product
-        assert_eq!(l, [Some(0x3fc0_0000), Some(0), Some(0), Some(2), Some(0)]);
+        // and sum flush), and through v_fma too under the game MODE (denorm32 = 0, DenormFlushToZero 32; the
+        // denormal 2 only with RDNA2SPIRV_DENORM32=preserve); v_mul_legacy FLT_MIN * 0.5 flushes its subnormal product
+        let preserve = std::env::var("RDNA2SPIRV_DENORM32").is_ok_and(|v| v == "preserve");
+        let fma = if preserve { 2 } else { 0 };
+        assert_eq!(l, [Some(0x3fc0_0000), Some(0), Some(0), Some(fma), Some(0)]);
     }
 }
 
