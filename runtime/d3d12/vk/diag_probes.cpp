@@ -830,7 +830,8 @@ void warm_fspx_pipelines(DeviceState& device) {
             const Job& job = jobs[i];
             {
                 std::unique_lock lock(mutex);
-                while (running && (in_flight + job.bytes > budget || available() < reserve))
+                // 0 for either: no limit (the cgroup swaps rather than ends the process, run-game.sh)
+                while (running && ((budget && in_flight + job.bytes > budget) || (reserve && available() < reserve)))
                     freed.wait_for(lock, std::chrono::milliseconds(50));
                 in_flight += job.bytes;
                 ++running;

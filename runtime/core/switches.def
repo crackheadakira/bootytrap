@@ -160,9 +160,9 @@ SWITCH(PIPELINE_EVICT_S, u64, "180", pipeline, "Seconds an unused on-demand comp
 SWITCH(PRECOMPILE, flag, "1", pipeline, "Compile a submission's missing compute pipelines before taking the queue lock")
 SWITCH(RT_AS, str, "", pipeline, "khr: KHR acceleration-structure builds instead of XDXR BVH4 records")
 SWITCH(WARM, str, "", pipeline, "fspx: compile every FSPX compute pipeline once before the title gets its device")
-SWITCH(WARM_BUDGET_MB, u64, "16", pipeline, "MiB of SPIR-V in flight during WARM")
+SWITCH(WARM_BUDGET_MB, u64, "16", pipeline, "MiB of SPIR-V in flight during WARM (0: no limit)")
 SWITCH(WARM_EXIT, flag, "0", pipeline, "End the process after WARM (after 15 s for the shader cache)")
-SWITCH(WARM_RESERVE_MB, u64, "3072", pipeline, "MiB of free memory WARM keeps before starting another compile")
+SWITCH(WARM_RESERVE_MB, u64, "3072", pipeline, "MiB of free memory WARM keeps before starting another compile (0: none)")
 SWITCH(WARM_THREADS, u64, "", pipeline, "WARM worker threads (unset: every hardware thread)")
 
 // shaders
