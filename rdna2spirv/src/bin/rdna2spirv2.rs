@@ -474,6 +474,10 @@ fn main() {
             set_native(Native::FloatRound, true);
             set_native(Native::FloatToInt, true);
             set_native(Native::FloatMinmax, true);
+            set_native(Native::FloatClamp, true);
+        }
+        if argv.iter().any(|a| a == "--native-subgroup") {
+            set_native(Native::LaneCount, true);
         }
         if let Some(i) = argv.iter().position(|a| a == "--native-ops") {
             let list = argv.get(i + 1).map(String::as_str).unwrap_or("");
@@ -488,6 +492,9 @@ fn main() {
     }
     if argv.iter().any(|a| a == "--arith-lane-bits") {
         rdna2spirv::emit::set_arith_lane_bits(true);
+    }
+    if argv.iter().any(|a| a == "--ms-workgroup-index") {
+        rdna2spirv::emit::set_ms_workgroup_index(true);
     }
     if argv.iter().any(|a| a == "--bvh-native") {
         rdna2spirv::emit::set_bvh_native(true);
@@ -509,7 +516,7 @@ fn main() {
     if let Some(i) = argv.iter().position(|a| a == "--out") {
         let (Some(dir), Some(out)) = (argv.get(1), argv.get(i + 1)) else {
             eprintln!(
-                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--raw-descriptors] [--native-buffers] [--arith-lane-bits] [--select-guards] [--native-f16] [--native-float] [--native-ops a,b,..] [--shader-profile portable|rdna]"
+                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--ms-workgroup-index] [--raw-descriptors] [--native-buffers] [--arith-lane-bits] [--select-guards] [--native-f16] [--native-float] [--native-subgroup] [--native-ops a,b,..] [--shader-profile portable|rdna]"
             );
             std::process::exit(2);
         };

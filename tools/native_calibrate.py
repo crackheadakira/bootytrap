@@ -46,6 +46,8 @@ def load(name, path):
 
 # Each feature: tests, each a list of instructions over v1..v4 (the lane's inputs) leaving the result in v5 (which
 # starts as v4). Registers v6.. are free. Kinds pick the input set: f32 operands, f16 halves, or both.
+# Scalar temporaries are s10 and up: s[0:5] hold the kernels' buffer and data pointers (writing them faulted the
+# GPU, 12-03).
 FEATURES = {
     "f16_fma": [
         ("v_fma_f16", ["v_fma_f16 v5, v1, v2, v3"], "f16"),
@@ -85,6 +87,22 @@ FEATURES = {
         ("v_max3_f32", ["v_max3_f32 v5, v1, v2, v3"], "f32"),
         ("v_min3_f32", ["v_min3_f32 v5, v1, v2, v3"], "f32"),
         ("max -> min", ["v_max_f32_e32 v6, v1, v2", "v_min_f32_e32 v5, v6, v3"], "f32"),
+    ],
+    "float_clamp": [
+        ("v_add_f32 clamp", ["v_add_f32_e64 v5, v1, v2 clamp"], "f32"),
+        ("v_mul_f32 clamp", ["v_mul_f32_e64 v5, v1, v2 clamp"], "f32"),
+        ("v_fma_f32 clamp", ["v_fma_f32 v5, v1, v2, v3 clamp"], "f32"),
+        ("v_mul_legacy_f32 clamp", ["v_mul_legacy_f32_e64 v5, v1, v2 clamp"], "f32"),
+        ("v_max_f32 clamp", ["v_max_f32_e64 v5, v1, v2 clamp"], "f32"),
+        ("v_mul_f32 omod clamp", ["v_mul_f32_e64 v5, v1, v2 clamp mul:2"], "f32"),
+        ("clamp -> add", ["v_mul_f32_e64 v6, v1, v2 clamp", "v_add_f32_e32 v5, v6, v3"], "f32"),
+    ],
+    "lane_count": [
+        ("v_mbcnt_lo sgpr", ["v_readfirstlane_b32 s10, v1", "v_mbcnt_lo_u32_b32 v5, s10, v2"], "f32"),
+        ("v_mbcnt_hi sgpr", ["v_readfirstlane_b32 s10, v1", "v_mbcnt_hi_u32_b32 v5, s10, v2"], "f32"),
+        ("lo -> hi", ["v_readfirstlane_b32 s10, v1", "v_readfirstlane_b32 s11, v3",
+                      "v_mbcnt_lo_u32_b32 v6, s10, 0", "v_mbcnt_hi_u32_b32 v5, s11, v6"], "f32"),
+        ("v_mbcnt_lo -1", ["v_mbcnt_lo_u32_b32 v5, -1, v2"], "f32"),
     ],
 }
 

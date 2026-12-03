@@ -1103,20 +1103,19 @@ fn bfm(l: &mut Lower, a: Id, b: Id) -> Id {
     l.uop(Op::ShiftLeftLogical, &[mask, b])
 }
 
+// A dword pair as a u64 and back through a uvec2 bitcast: NIR's pack/unpack_64_2x32, which ACO makes a register pair
+// (shifting and or-ing the halves cost s_lshl_b64 + s_or_b64 per address)
 pub(super) fn join64(l: &mut Lower, lo: Id, hi: Id) -> Id {
-    let wide = l.t.ulong;
-    let lo = l.op(Op::UConvert, wide, &[lo]);
-    let hi = l.op(Op::UConvert, wide, &[hi]);
-    let k32 = l.ul(32);
-    let hi = l.op(Op::ShiftLeftLogical, wide, &[hi, k32]);
-    l.op(Op::BitwiseOr, wide, &[hi, lo])
+    let v2 = l.m.vector(l.t.uint, 2);
+    let v = l.m.value(Op::CompositeConstruct, v2, &[lo, hi]);
+    l.op(Op::Bitcast, l.t.ulong, &[v])
 }
 
 pub(super) fn split64(l: &mut Lower, x: Id) -> (Id, Id) {
-    let lo = l.uop(Op::UConvert, &[x]);
-    let k32 = l.ul(32);
-    let hi = l.op(Op::ShiftRightLogical, l.t.ulong, &[x, k32]);
-    let hi = l.uop(Op::UConvert, &[hi]);
+    let v2 = l.m.vector(l.t.uint, 2);
+    let v = l.op(Op::Bitcast, v2, &[x]);
+    let lo = l.m.value(Op::CompositeExtract, l.t.uint, &[v, 0]);
+    let hi = l.m.value(Op::CompositeExtract, l.t.uint, &[v, 1]);
     (lo, hi)
 }
 
@@ -1647,6 +1646,9 @@ impl Lower<'_> {
     // saturate() let NaNs through that the console scrubs (sp291: NaN speckle from the hair blur on)
     pub(super) fn dx10_clamp(&mut self, f: Id) -> Id {
         let (z, o) = (self.fk(0.0), self.fk(1.0));
+        if super::native(super::Native::FloatClamp) {
+            return self.ext(self.t.float, Glsl::NClamp, &[f, z, o]);
+        }
         let nan = self.bop(Op::IsNan, &[f]);
         let s = self.op(Op::Select, self.t.float, &[nan, z, f]);
         self.ext(self.t.float, Glsl::FClamp, &[s, z, o])

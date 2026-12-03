@@ -847,6 +847,21 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
         // The set bits of the mask in lanes below this one (lo: lanes 0-31, hi: 32-63), plus src1
         "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => (|| {
             let (mask, acc) = (l.src_u(v, 0)?, l.src_u(v, 1)?);
+            // A uniform mask: the count of its bits below this lane is the exclusive ballot bit count of the mask
+            // placed in its half of the 64 lanes (lo: lanes 0-31, hi: 32-63; a wave32 lane is below 32, so hi
+            // counts none, as the hardware's)
+            let uniform = matches!(v.src.first(), Some(Operand::Scalar { .. } | Operand::Literal(_)))
+                || matches!(v.src.first(), Some(Operand::Const(c)) if *c < 251);
+            if super::native(super::Native::LaneCount) && uniform && l.emu.is_none() && !l.half_wave {
+                let z = l.u(0);
+                let parts = if name == "v_mbcnt_lo_u32_b32" { [mask, z, z, z] } else { [z, mask, z, z] };
+                let value = l.m.value(Op::CompositeConstruct, l.t.v4uint, &parts);
+                let scope = l.u(crate::spirv::enums::Scope::Subgroup.word());
+                const EXCLUSIVE_SCAN: u32 = 2;
+                let n = l.m.value(Op::GroupNonUniformBallotBitCount, l.t.uint, &[scope, EXCLUSIVE_SCAN, value]);
+                let r = l.uop(Op::IAdd, &[n, acc]);
+                return l.write_v(w, 0, r);
+            }
             let lane = l.lane_index();
             let base = l.u(if name == "v_mbcnt_lo_u32_b32" { 0 } else { 32 });
             let rel = l.uop(Op::ISub, &[lane, base]);

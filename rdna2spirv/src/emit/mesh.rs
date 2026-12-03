@@ -138,6 +138,15 @@ impl Lower<'_> {
         };
         let lidx = self.m.value(Op::Load, self.t.uint, &[li]);
         match reg {
+            Reg::V(5) if super::ms_workgroup_index() => {
+                const WORKGROUP_INDEX: u32 = 9;
+                let set = self.bootytrap_set();
+                let lin = self.m.value(Op::ExtInst, self.t.uint, &[set, WORKGROUP_INDEX]);
+                let threads = self.mesh().facts.threads;
+                let kt = self.u(threads);
+                let base = self.uop(Op::IMul, &[lin, kt]);
+                Some(self.uop(Op::IAdd, &[base, lidx]))
+            }
             Reg::V(5) => {
                 let v3 = self.t.v3uint;
                 let w = self.m.value(Op::Load, v3, &[wg]);

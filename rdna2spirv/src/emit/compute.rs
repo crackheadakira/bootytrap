@@ -1178,6 +1178,18 @@ impl Lower<'_> {
         self.heap_base.expect("set up in the entry block")
     }
 
+    /// heap_base as its dwords (push words 1 and 2), for 32-bit address arithmetic with a carry
+    pub fn heap_base_words(&mut self) -> (Id, Id) {
+        let pc_uint = self.m.pointer(StorageClass::PushConstant, self.t.uint);
+        let mut w = [0; 2];
+        for (k, slot) in w.iter_mut().enumerate() {
+            let idx = self.u(1 + k as u32);
+            let p = self.m.value(Op::AccessChain, pc_uint, &[self.push, idx]);
+            *slot = self.m.value(Op::Load, self.t.uint, &[p]);
+        }
+        (w[0], w[1])
+    }
+
     pub fn boolean(&mut self, b: Bool) -> Id {
         if b == Bool::TRUE || b == Bool::FALSE {
             return self.m.constant_bool(b == Bool::TRUE);
@@ -1330,15 +1342,12 @@ impl Lower<'_> {
             .map(|i| {
                 let idx = k(self, i);
                 let p = self.m.value(Op::AccessChain, pc_uint, &[self.push, idx]);
-                let w = self.m.value(Op::Load, self.t.uint, &[p]);
-                self.m.value(Op::UConvert, self.t.ulong, &[w])
+                self.m.value(Op::Load, self.t.uint, &[p])
             })
             .collect();
-        let k32 = self.ul(32);
-        let hi = self
-            .m
-            .value(Op::ShiftLeftLogical, self.t.ulong, &[words[1], k32]);
-        let base = self.m.value(Op::BitwiseOr, self.t.ulong, &[hi, words[0]]);
+        let v2 = self.m.vector(self.t.uint, 2);
+        let pair = self.m.value(Op::CompositeConstruct, v2, &[words[0], words[1]]);
+        let base = self.m.value(Op::Bitcast, self.t.ulong, &[pair]);
         self.heap_base = Some(base);
         if !self.join_preds.is_empty() {
             let none = self.u(u32::MAX);
