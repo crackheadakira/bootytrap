@@ -347,6 +347,9 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
     if (!g_gpu_pages_listening || !g_gpu_pages.backing || !batches) return;
     std::uint64_t mapped = 0, unmapped = 0, missing = 0;
     const std::size_t first_event = g_gpu_view_events.size();
+    // The events that replace or remove a page that was mapped: only those can pull memory from under GPU work in
+    // flight, so only they take the hazard (a page mapped where none was cannot be in use)
+    std::vector<std::size_t> replacing;
     for (std::uint32_t b = 0; b < batch_count; ++b) {
         std::uint64_t va = batches[b].va;
         for (std::uint32_t r = 0; r < batches[b].range_count; ++r) {
@@ -362,7 +365,9 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                             (unsigned long long)va);
             }
             for (std::uint32_t i = 0; i < range.count; ++i, va += kPage) {
+                const bool was_mapped = g_gpu_view_pages.count(va) || g_gpu_view_direct.count(va);
                 if (range.kind == 2) {
+                    if (was_mapped) replacing.push_back(g_gpu_view_events.size());
                     // a page bound to the title's own memory (bvh_coherent) is unbound as a slab page is
                     g_gpu_view_events.push_back({va, nullptr, 0, g_gpu_view_direct.erase(va) != 0});
                     g_view_changed_for_textures.push_back(va);
@@ -388,6 +393,7 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                     continue;
                 }
                 drop_pool_page(va);  // what slot 31 showed there before
+                if (was_mapped) replacing.push_back(g_gpu_view_events.size());
                 if (slab) {  // the title's own memory: bound where slot 31 maps it
                     g_gpu_view_pool[va] = dir_va;
                     g_gpu_view_events.push_back({va, section, offset, true});
@@ -407,8 +413,18 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
             }
         }
     }
-    if (sw::get(sw::PAGE_HAZARD) && !(flags & 1))  // D3D12XBOX_PAGE_MAPPING_FLAG_NO_HAZARD
-        for (std::size_t i = first_event; i < g_gpu_view_events.size(); ++i) g_gpu_view_events[i].hazard = true;
+    if (sw::get(sw::PAGE_HAZARD) && !(flags & 1)) {  // D3D12XBOX_PAGE_MAPPING_FLAG_NO_HAZARD
+        // A replaced page's events run to the next one recorded (an unbind event can precede its bind)
+        static const bool all = sw::get(sw::PAGE_HAZARD_ALL);
+        if (all)
+            for (std::size_t i = first_event; i < g_gpu_view_events.size(); ++i) g_gpu_view_events[i].hazard = true;
+        else
+            for (std::size_t k = 0; k < replacing.size(); ++k) {
+                const std::size_t end = k + 1 < replacing.size() ? replacing[k + 1] : g_gpu_view_events.size();
+                for (std::size_t i = replacing[k]; i < end && g_gpu_view_events[i].va == g_gpu_view_events[replacing[k]].va; ++i)
+                    g_gpu_view_events[i].hazard = true;
+            }
+    }
     if (mapped || unmapped) g_gpu_view_epoch.fetch_add(1, std::memory_order_release);
     static std::atomic<int> logged{0}, odd{0};
     if (missing ? odd.fetch_add(1, std::memory_order_relaxed) < 20 : logged.fetch_add(1, std::memory_order_relaxed) < 4)
