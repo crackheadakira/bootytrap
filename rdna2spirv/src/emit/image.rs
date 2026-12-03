@@ -900,7 +900,8 @@ impl Lower<'_> {
             return Ok(());
         }
         let (is_u, is_s) = self.format_class(word1);
-        let hit = self.ne0(index);
+        // a raw index is only a marker for the descriptor: the hardware reads a null T# as zero itself
+        let hit = if super::raw_descriptors() { self.bk(true) } else { self.ne0(index) };
         let use_u = self.bop(Op::LogicalAnd, &[is_u, hit]);
         let use_s = self.bop(Op::LogicalAnd, &[is_s, hit]);
         let v4 = self.t.v4uint;
