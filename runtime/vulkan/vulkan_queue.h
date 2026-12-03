@@ -422,6 +422,7 @@ private:
     // for them on the CPU (SetEventOnCompletion, as a released fence completes them) is woken, and the batches
     // that wait for them on other queues stay held (and are reported when those queues are destroyed).
     void report_held_at_teardown();
+    void start_driver_submit_thread();
 
     struct CommandSlot {
         VkCommandBuffer buffer;
