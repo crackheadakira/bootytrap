@@ -175,6 +175,9 @@ pub struct Module {
     entry: u32,
     glsl: u32,
     types_of: IdMap<u32, u32>,
+    // OpExecutionMode DenormFlushToZero 32: f32 arithmetic flushes denormal inputs and results to a zero of their
+    // sign, as RDNA2 does under the game's MODE
+    ftz32: bool,
 }
 
 // opcodes (SPIR-V 1.6 grammar)
@@ -392,6 +395,7 @@ impl Module {
             interp_mode: IdMap::default(),
             per_primitive: Default::default(),
             model: 0,
+            ftz32: false,
             funcs: IdMap::default(),
             func_order: Vec::new(),
             entry: 0,
@@ -417,6 +421,8 @@ impl Module {
                     m.model = w[0];
                     m.entry = w[1];
                 }
+                // OpExecutionMode main DenormFlushToZero 32
+                16 if w.len() >= 3 && w[1] == 4460 && w[2] == 32 => m.ftz32 = true,
                 op::TYPE_VOID => {
                     m.types.insert(w[0], Ty::Void);
                 }
@@ -1986,7 +1992,17 @@ impl<'m> Run<'m> {
                     .map(|&a| self.get(l, a))
                     .collect::<Result<_, _>>()?;
                 let (bits, _, _) = m.scalar(ty);
-                out(lanewise_n(&args, &mut |xs| glsl(w[3], xs, bits))?)
+                let flushes = m.ftz32 && bits == 32 && GLSL_FLUSHED.contains(&w[3]);
+                out(lanewise_n(&args, &mut |xs| {
+                    if !flushes {
+                        return glsl(w[3], xs, bits);
+                    }
+                    let xs: Vec<u64> = xs.iter().map(|&x| ftz(x)).collect();
+                    Ok(match glsl(w[3], &xs, bits)? {
+                        Val::S(r) => Val::S(ftz(r)),
+                        v => v,
+                    })
+                })?)
             }
             op::I_ADD_CARRY | op::I_SUB_BORROW | op::U_MUL_EXTENDED | op::S_MUL_EXTENDED => {
                 let (a, b) = (self.s(l, w[2])?, self.s(l, w[3])?);
@@ -2786,7 +2802,44 @@ pub fn f32_to_f16(f: f32) -> u32 {
 }
 
 // the arithmetic, logical, compare and conversion ops, lanewise
+// The GLSL.std.450 float ops an f32 denormal mode applies to: arithmetic, not abs/sign, the integer min/max/clamp
+// (38, 39, 41, 42, 44, 45) or the packing ops
+const GLSL_FLUSHED: &[u32] = &[1, 2, 3, 8, 9, 10, 13, 14, 26, 27, 28, 29, 30, 31, 32, 37, 40, 43, 46, 50, 79, 80, 81];
+
+// An f32 denormal flushed to a zero of its sign
+fn ftz(x: u64) -> u64 {
+    if x & 0x7f80_0000 == 0 && x & 0x007f_ffff != 0 { x & 0x8000_0000 } else { x }
+}
+
 fn arith(m: &Module, o: u16, ty: u32, opnd_ty: u32, args: &[Val]) -> Result<Val, String> {
+    let (rbits, rsigned, rfloat) = m.scalar(ty);
+    let (obits, _, ofloat) = if opnd_ty != 0 {
+        m.scalar(opnd_ty)
+    } else {
+        (rbits, rsigned, rfloat)
+    };
+    let flushed = m.ftz32
+        && obits == 32
+        && ofloat
+        && matches!(o, op::F_ADD | op::F_SUB | op::F_MUL | op::F_DIV | op::F_REM | op::F_MOD)
+            | (op::F_ORD_EQUAL..=op::F_UNORD_GREATER_THAN_EQUAL).contains(&o);
+    if flushed {
+        let args: Vec<Val> = args.iter().map(|a| map_scalars(a, ftz)).collect();
+        let r = arith_exact(m, o, ty, opnd_ty, &args)?;
+        return Ok(if rfloat && rbits == 32 { map_scalars(&r, ftz) } else { r });
+    }
+    arith_exact(m, o, ty, opnd_ty, args)
+}
+
+fn map_scalars(v: &Val, f: fn(u64) -> u64) -> Val {
+    match v {
+        Val::S(x) => Val::S(f(*x)),
+        Val::C(xs) => Val::C(xs.iter().map(|x| map_scalars(x, f)).collect()),
+        other => other.clone(),
+    }
+}
+
+fn arith_exact(m: &Module, o: u16, ty: u32, opnd_ty: u32, args: &[Val]) -> Result<Val, String> {
     let (rbits, rsigned, rfloat) = m.scalar(ty);
     let (obits, _, ofloat) = if opnd_ty != 0 {
         m.scalar(opnd_ty)
