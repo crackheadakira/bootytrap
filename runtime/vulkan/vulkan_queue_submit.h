@@ -27,8 +27,45 @@ inline VulkanQueue::VulkanQueue(VulkanContext& context, VkQueue queue, std::uint
     type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
     ok_ = ok_ && vk.vkCreateSemaphore(context.device(), &info, nullptr, &progress_) == VK_SUCCESS;
+    if (ok_ && sw::get(sw::DRIVER_SUBMIT_THREAD)) start_driver_submit_thread();
     context_.holds().attach(this);
     report_token_ = run_report::add("queue", [this](std::FILE* f) { report(f); });
+}
+
+// Mesa's vk_queue submits on the caller's thread until one submit waits on a timeline value nothing has signalled
+// yet; from then on the queue has its own submit thread and vkQueueSubmit only hands the work over (vk_queue.c,
+// THREADED_ON_DEMAND). Whether a run got there was down to timing (sp567: ~0.005 ms a submit; sp570/sp571: 0.07 ms,
+// the kernel submission on the title's submit thread). One such wait, met by a host signal, starts it every time.
+inline void VulkanQueue::start_driver_submit_thread() {
+    auto& vk = context_.vk;
+    VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+    VkSemaphore gate = VK_NULL_HANDLE;
+    if (vk.vkCreateSemaphore(context_.device(), &info, nullptr, &gate) != VK_SUCCESS) return;
+    const std::uint64_t one = 1;
+    VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    timeline.waitSemaphoreValueCount = 1;
+    timeline.pWaitSemaphoreValues = &one;
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &timeline};
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = &gate;
+    submit.pWaitDstStageMask = &stage;
+    VkResult res;
+    {
+        std::lock_guard lock(context_.submit_mutex());
+        res = vk.vkQueueSubmit(queue_, 1, &submit, VK_NULL_HANDLE);
+    }
+    VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+    signal.semaphore = gate;
+    signal.value = 1;
+    vk.vkSignalSemaphore(context_.device(), &signal);
+    if (res == VK_SUCCESS) {
+        std::lock_guard lock(context_.submit_mutex());
+        vk.vkQueueWaitIdle(queue_);
+    }
+    vk.vkDestroySemaphore(context_.device(), gate, nullptr);
 }
 
 inline VulkanQueue::~VulkanQueue() {

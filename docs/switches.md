@@ -192,6 +192,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 |---|---|---|---|
 | `BOOTYTRAP_ASYNC_SUBMIT` | flag | `0` | ExecuteCommandLists, Signal and Wait only queue their work and return; one submit thread records and submits it in call order (the title's submit thread no longer waits for our replay) |
 | `BOOTYTRAP_BINDLESS_IDLE_WAIT` | flag | `0` | Restore the vkDeviceWaitIdle when the bindless set changes (comparison) |
+| `BOOTYTRAP_DRIVER_SUBMIT_THREAD` | flag | `1` | Start Mesa's submit thread on every queue at creation (one wait on an unsignalled timeline value, then a host signal): vkQueueSubmit only queues the work, instead of making the kernel submission on the calling thread until some submit happens to wait before its signal |
 | `BOOTYTRAP_GPU_DETILE` | flag | `1` | Detile console-tiled 2D title textures on the GPU (vulkan_title_detile.h) instead of on the CPU; 0: the CPU detile |
 | `BOOTYTRAP_SYNC_TEXTURE_FILL` | flag | `0` | Fill new title textures on the creating thread instead of workers |
 | `BOOTYTRAP_SYNC_UPLOADS` | flag | `0` | Run uploads in line instead of deferring them into the submission |
