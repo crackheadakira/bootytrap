@@ -1127,13 +1127,14 @@ HRESULT create_in_place_title_texture(ID3D12Device* real, const D3D12_RESOURCE_D
     if (static_cast<std::uint32_t>(title_desc.Flags) & kGpuWritten || title_desc.SampleDesc.Count > 1)
         return refuse_linear("GPU-written or multisampled");
     const bool volume = title_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    // Linear (mode 0): one mip of one 2D layer, at the console's row pitch (sp523: linear strips and full-screen
-    // surfaces in the stream pool were refilled from the CPU hundreds of times each)
+    // Linear (mode 0): one mip of one 1D or 2D layer, at the console's row pitch (sp523/sp525: Texture1D strips of
+    // 37-261 texels in the stream pool were refilled from the CPU hundreds of times each)
     const bool linear = swizzle == 0;
     if (linear) {
-        if (title_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || title_desc.MipLevels != 1 ||
-            title_desc.DepthOrArraySize != 1)
-            return refuse_linear("not one mip of one 2D layer");
+        if ((title_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+             title_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D) ||
+            title_desc.MipLevels != 1 || title_desc.DepthOrArraySize != 1)
+            return refuse_linear("not one mip of one 1D or 2D layer");
     } else {
         if (swizzle != 5 && swizzle != 10) return E_NOTIMPL;
         if (volume ? swizzle != 5

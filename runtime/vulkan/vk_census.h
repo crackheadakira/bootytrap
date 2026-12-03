@@ -86,7 +86,8 @@ inline void report_loop() {
         static const char* const kNamed[] = {"window.events_slab", "window.events_remap", "window.events_written",
                                              "window.referenced", "window.mirror_unchanged", "window.pages_copied",
                                              "table_buffers.scanned_bytes", "table_buffers.synced",
-                                             "title_capped.invisible", "title_capped.skipped"};
+                                             "title_capped.invisible", "title_capped.skipped", "gpu.command_buffer_us",
+                                             "gpu.command_buffers"};
         static std::int64_t last[std::size(kNamed)] = {};
         std::string named;
         for (std::size_t i = 0; i < std::size(kNamed); ++i) {
