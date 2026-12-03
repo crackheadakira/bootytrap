@@ -3,6 +3,7 @@
 #pragma once
 
 #include "d3d12/xs/list_probe.h"
+#include "diag/submit_timeline.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -177,7 +178,10 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                 if (on) d3d12::end_deferred_uploads();
             }
         } uploads;
+        // GPU_TIME=timeline: when this ExecuteCommandLists entered and left the layer, and when its lists closed
+        std::int64_t ecl_enter = 0, ecl_first_close = 0, ecl_last_close = 0;
         if constexpr (K == ChildKind::queue && Fwd == 10) {
+            if (bootytrap::submit_timeline::on()) ecl_enter = bootytrap::submit_timeline::now_ns();
             BT_SECTION("probe.execute_lists (title sync, tables)");
             bootytrap::copy_heaps::note_execute();
             if (!sw::get(sw::SYNC_UPLOADS)) {
@@ -235,6 +239,10 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                             again.fetch_add(1, std::memory_order_relaxed);
                         }
                         const_cast<list_probe::Probe*>(probe)->executed = true;
+                        if (probe->closed_ns) {
+                            if (!ecl_first_close || probe->closed_ns < ecl_first_close) ecl_first_close = probe->closed_ns;
+                            ecl_last_close = std::max(ecl_last_close, probe->closed_ns);
+                        }
                         static auto& executed = bootytrap::stats::named("lists.executed");
                         executed.fetch_add(1, std::memory_order_relaxed);
                         for (const auto& t : probe->tables) {
@@ -304,6 +312,10 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                            : fn(self->real, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
             if (!diag_submitted.empty())
                 list_probe::diag_pool_submitted(static_cast<ID3D12CommandQueue*>(self->real), diag_submitted);
+            if (ecl_enter)
+                bootytrap::submit_timeline::line("ecl\t%p\t%lld\t%lld\t%u\t%lld\t%lld\n", static_cast<void*>(self->real),
+                                                 (long long)ecl_enter, (long long)bootytrap::submit_timeline::now_ns(),
+                                                 unsigned(a1), (long long)ecl_first_close, (long long)ecl_last_close);
             return result;
         }
         return fn(self->real, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
