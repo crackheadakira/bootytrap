@@ -1228,7 +1228,10 @@ impl Lower<'_> {
             super::Fma::Glsl => self.ext(self.t.float, Glsl::Fma, &[x, y, z]),
             super::Fma::Khr => {
                 self.need(crate::spirv::enums::Capability::FMAKHR);
-                self.m.value(Op::FmaKHR, self.t.float, &[x, y, z])
+                let r = self.m.value(Op::FmaKHR, self.t.float, &[x, y, z]);
+                // a rounding of its own: ACO would fold an f16 conversion of it into one v_fma_mixlo_f16
+                self.m.decorate(r, crate::spirv::enums::Decoration::NoContraction, &[]);
+                r
             }
             super::Fma::Exact => self.fma_exact(x, y, z),
         }

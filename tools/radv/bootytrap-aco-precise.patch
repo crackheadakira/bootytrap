@@ -1,0 +1,13 @@
+--- a/src/amd/compiler/aco_optimizer.cpp	2026-11-11 17:03:52.000000000 +0100
++++ b/src/amd/compiler/aco_optimizer.cpp	2026-12-03 21:41:40.433140012 +0100
+@@ -3780,6 +3780,10 @@
+    if (instr->valu().omod)
+       return nullptr;
+ 
++   /* Bootytrap: v_fma_mixlo rounds once where the FMA and the conversion each round: not for precise operations */
++   if (instr->definitions[0].isNoReassoc() || parent->definitions[0].isNoReassoc())
++      return nullptr;
++
+    alu_opt_info info;
+    if (!alu_opt_gather_info(ctx, instr.get(), info))
+       return nullptr;

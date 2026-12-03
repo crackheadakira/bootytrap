@@ -320,6 +320,9 @@ static int run(int argc, char** argv) {
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.features.shaderInt64 = int64 ? VK_TRUE : VK_FALSE;
     f2.features.shaderFloat64 = needs_float64 ? VK_TRUE : VK_FALSE;
+    // native f16 arithmetic (rdna2spirv --native-f16): Float16 and Int16, where the device has them
+    f2.features.shaderInt16 = f2q.features.shaderInt16;
+    f12.shaderFloat16 = f12q.shaderFloat16;
     f2.pNext = &f12;
     // OpFmaKHR (rdna2spirv.py --fma khr): VK_KHR_shader_fma, when the device has it.
     bootytrap::vk_test::ShaderFma fma;
