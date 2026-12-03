@@ -68,7 +68,7 @@ export VK_ADD_IMPLICIT_LAYER_PATH=<tree>/layer          # the patched layer mani
 export DISABLE_VULKAN_RENDERDOC_CAPTURE_1_46=1          # the system RenderDoc layer off (its disable_environment)
 export BOOTYTRAP_FREEZE_MS=0                            # a capture stalls presents longer than the freeze watch allows
 export BOOTYTRAP_GUARD_GTT=10000                        # RenderDoc stages initial states in GTT (~8 GB in sp457)
-<tree>/build/bin/renderdoccmd capture -d <repo> --opt-hook-children \
+<tree>/build/bin/renderdoccmd capture -w -d <repo> --opt-hook-children \
     --opt-soft-memory-limit 1000 -c <captures>/<name>/rdc/frame  <the usual game command line>
 ```
 
@@ -82,8 +82,11 @@ Before capturing:
 - **The shader cache is shared with normal runs.** The layer does not change RADV's pipeline cache keys: a
   `RENDERDOC=1 runs/warm-fspx.sh` right after normal runs compiled all 2,713 FSPX pipelines in 10 s with 0 failed, all
   from the cache (sp583w). After a shaders or RADV rebuild, warm as for any run.
-- **The exit code is renderdoccmd's.** `exit=8` and the `Terminated` lines of the log watchers at the end are
-  normal under `RENDERDOC=1`; read the run's own log for how it ended.
+- **`renderdoccmd capture` needs `-w`.** Without `--wait-for-exit` it returns as soon as the game is launched.
+  - The runner then takes the run as over: it stops the GTT guard, the timeout and the log watchers at once (the
+    shell prints `Terminated` for each watcher), while the game keeps running unguarded.
+  - The exit code it prints is the low byte of RenderDoc's target-control port (38920 = 0x9808, so `exit=8`).
+  - `run-game.sh` passes `-w` since 2026-12-04.
 - **Keep the capture short.** One F12 in the scene you want. Each capture writes every touched resource's initial
   contents, which is gigabytes for an in-world frame.
 - **Keep the GTT guard up.** If the guard kills the run during a capture, the capture is lost.
