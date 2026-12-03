@@ -178,7 +178,8 @@ bool Device::existing_allocation_size(const void* address, SIZE_T& size, DWORD& 
 
 HRESULT Device::create_in_place_texture(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint64_t va,
                                         REFIID riid, void** out, std::uint64_t linear_pitch) {
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D &&
+        !(swizzle == 0 && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D))
         return E_NOTIMPL;
     if (desc.SampleDesc.Count > 1 || !desc.MipLevels || !desc.Width || !desc.Height) return E_NOTIMPL;
     D3D12_RESOURCE_DESC backing = desc;
