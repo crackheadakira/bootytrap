@@ -673,7 +673,7 @@ inline void note_command_times(const BoundaryTimes& t, const std::vector<std::ui
                 const std::uint64_t p = stats::present_x.count.load();
                 const double frames = p > presents ? double(p - presents) : 1.0;
                 presents = p;
-                for (const std::string& line : take_pipeline_times(frames, 25)) BT_INFO("gpu pipelines", "%s\n", line.c_str());
+                for (const std::string& line : take_pipeline_times(frames, 60)) BT_INFO("gpu pipelines", "%s\n", line.c_str());
             }
         }).detach();
         return true;
@@ -711,8 +711,16 @@ inline std::vector<std::string> take_pipeline_times(double frames, std::size_t s
     double total = 0;
     for (const auto& [p, t] : all) total += t.ms;
     std::vector<std::string> lines;
-    char line[96];
+    char line[160];
     std::snprintf(line, sizeof(line), "timed commands: %.1f ms/frame over %zu pipelines", total / frames, all.size());
+    lines.emplace_back(line);
+    double shown = 0, rest_commands = 0;
+    for (std::size_t i = 0; i < all.size(); ++i)
+        if (i < show) shown += all[i].second.ms;
+        else rest_commands += double(all[i].second.commands);
+    std::snprintf(line, sizeof(line), "the top %zu: %.1f ms/frame (%.0f%%); the other %zu: %.1f ms/frame in %.0f commands",
+                  std::min(show, all.size()), shown / frames, total > 0 ? 100.0 * shown / total : 0.0,
+                  all.size() > show ? all.size() - show : 0, (total - shown) / frames, rest_commands / frames);
     lines.emplace_back(line);
     for (std::size_t i = 0; i < all.size() && i < show; ++i) {
         std::snprintf(line, sizeof(line), "  %6.2f ms/frame %6.1f%% %7.1f/frame  ", all[i].second.ms / frames,
