@@ -1569,6 +1569,55 @@ impl Lower<'_> {
         x
     }
 
+    /// The end of the run of instructions from `i` that may run under one `if` on the lane's EXEC bit instead of a
+    /// select per write: guarded, writing VGPRs only (no mask, carry, SCC or EXEC result, which every lane must see),
+    /// none of them reading other lanes (DPP, lane reads and writes, LDS, images with derivatives), no discard or
+    /// whole-wave section among them; waits and nops pass. EXEC is not written in the run, so one test holds for all
+    fn guarded_run(&self, b: usize, i: usize, sections: &HashMap<usize, victory_shader::emit::wave::Section>) -> usize {
+        use victory_shader::gfx10::Fields;
+        if super::select_guards()
+            || self.emu.is_some()
+            || self.pad.is_some()
+            || (self.console[b] && !self.lane_whole[b])
+        {
+            return i;
+        }
+        let insts = &self.p.blocks[b].insts;
+        let mut k = i;
+        while k < insts.len() {
+            let inst = &insts[k];
+            if self.st.guards[b][k].is_none()
+                || sections.contains_key(&k)
+                || (self.frag.is_some() && self.st.discards.contains_key(&(b, k)))
+            {
+                break;
+            }
+            let name = inst.name();
+            let ok = match &inst.fields {
+                Fields::Sopp { .. } => name.starts_with("s_waitcnt") || name == "s_nop",
+                Fields::Valu(v) => {
+                    v.dpp.is_none()
+                        && !name.starts_with("v_readlane")
+                        && !name.starts_with("v_writelane")
+                        && !name.starts_with("v_readfirstlane")
+                        && !name.starts_with("v_permlane")
+                        && !name.starts_with("v_cmp")
+                }
+                Fields::Buffer { .. } | Fields::Flat { .. } => true,
+                _ => false,
+            };
+            if !ok || inst.writes.iter().any(|(r, _)| !matches!(r, Reg::V(_))) {
+                break;
+            }
+            k += 1;
+        }
+        // a run of only waits is nothing to group
+        if insts[i..k].iter().all(|x| matches!(x.fields, Fields::Sopp { .. })) {
+            return i;
+        }
+        k
+    }
+
     fn block_body(&mut self, b: usize) {
         self.console_merge(b);
         self.block_entry_atoms(b);
@@ -1592,6 +1641,24 @@ impl Lower<'_> {
                 // unguarded means every lane, which a padded group's padding lanes are not until EXEC takes them
                 self.st.guards[b][i].or((self.pad.is_some() && !scalar).then_some(Bool::TRUE))
             };
+            if guard.is_some() && !sections.contains_key(&i) {
+                let end = self.guarded_run(b, i, &sections);
+                if end > i + 1 {
+                    // One lane test for the run, its instructions unguarded inside
+                    let c = self.exec_on();
+                    let merge = self.begin_if(c);
+                    for k in i..end {
+                        let inst = &insts[k];
+                        self.reads = inst.reads.iter().copied().collect();
+                        super::insn::lower(self, b, k, inst, None);
+                        self.reads.clear();
+                        self.after(inst);
+                    }
+                    self.end_if(merge);
+                    i = end;
+                    continue;
+                }
+            }
             self.reads = inst.reads.iter().copied().collect();
             super::insn::lower(self, b, i, inst, guard);
             self.reads.clear();

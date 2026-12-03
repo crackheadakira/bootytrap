@@ -128,6 +128,19 @@ pub fn native_buffers() -> bool {
     NATIVE_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static SELECT_GUARDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// --select-guards: every guarded vector write as a select on the lane's EXEC bit, as before; by default a run of
+/// guarded plain vector instructions is one structured if on that bit (compute.rs guarded_run), so the host masks the
+/// lanes as the console's EXEC did and only the registers the run leaves changed are merged
+pub fn set_select_guards(on: bool) {
+    SELECT_GUARDS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn select_guards() -> bool {
+    SELECT_GUARDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static ARITH_LANE_BITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// --arith-lane-bits: a lane's bit of an SGPR mask (EXEC, VCC, saved masks) by lane < 32 ? lo : hi, shift and
