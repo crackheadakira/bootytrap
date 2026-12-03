@@ -222,6 +222,7 @@ bool DeviceState::alias_image(std::uint64_t old_address, std::uint64_t new_addre
         }
         return nullptr;
     };
+    if (info.raw_descriptors) raw_rewrite(old_address, target);
     bool any = false;
     std::vector<std::pair<bootytrap::DescriptorKey, bootytrap::ImageDimension>> moved;
     const auto [first, last] = image_keys.equal_range(old_address);
@@ -263,6 +264,7 @@ void DeviceState::forget_image(std::uint64_t address) {
     if (log_forget)
         BT_INFO("title targets", "image 0x%llx forgotten: %zu keys, %zu aliased keys\n", (unsigned long long)address,
                 size_t(image_keys.count(address)), size_t(alias_keys.count(address)));
+    if (info.raw_descriptors) raw_rewrite(address, [](bootytrap::ImageDimension) -> const ImageEntry* { return nullptr; });
     {
         const auto [af, al] = alias_keys.equal_range(address);
         for (auto it = af; it != al; ++it) bindless->erase_key(it->second.first);
@@ -346,7 +348,113 @@ bool DeviceState::bind_sampler(const bootytrap::gfx10::SamplerWords& words) {
     }
     sampler_entries.emplace(key, vk_sampler);
     bindless->insert_key(key, index);
+    if (info.raw_descriptors) {
+        VkDescriptorGetInfoEXT get{VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
+        get.type = VK_DESCRIPTOR_TYPE_SAMPLER;
+        get.data.pSampler = &vk_sampler;
+        g::SamplerWords real{};
+        info.get_descriptor(info.device, &get, sizeof(real), real.data());
+        raw_samplers.emplace(key, real);  // not a hash key: see raw_write_image
+    }
     return true;
+}
+
+bool DeviceState::raw_sampler(const bootytrap::gfx10::SamplerWords& words, bootytrap::gfx10::SamplerWords& out) {
+    std::lock_guard lock(descriptor_mutex);
+    const auto it = raw_samplers.find(bootytrap::make_ssharp_key(words.data()));
+    if (it == raw_samplers.end()) return false;
+    out = it->second;
+    return true;
+}
+
+bool DeviceState::raw_image_words(const ImageEntry& entry, bool storage, bootytrap::gfx10::ImageWords& out) const {
+    const VkImageView view = storage ? entry.storage : entry.sampled;
+    if (!info.get_descriptor || !view) return false;
+    VkDescriptorImageInfo image{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorGetInfoEXT get{VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT};
+    get.type = storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    if (storage)
+        get.data.pStorageImage = &image;
+    else
+        get.data.pSampledImage = &image;
+    std::uint32_t bytes[16]{};
+    info.get_descriptor(info.device, &get, storage ? info.storage_descriptor_bytes : info.sampled_descriptor_bytes,
+                        bytes);
+    std::memcpy(out.data(), bytes, sizeof(out));
+    return true;
+}
+
+bool DeviceState::raw_write_image(std::uintptr_t slot, const bootytrap::gfx10::ImageWords& synthetic, bool storage) {
+    std::lock_guard lock(descriptor_mutex);
+    const auto e = image_entries.find(synthetic);
+    bootytrap::gfx10::ImageWords real{};
+    const bool ok = e != image_entries.end() && raw_image_words(e->second, storage, real);
+    std::memcpy(reinterpret_cast<void*>(slot), real.data(), sizeof(real));  // a null descriptor without a view
+    if (!ok) {
+        raw_slots.erase(slot);
+        return false;
+    }
+    raw_slots[slot] = {synthetic, real, e->second.address, e->second.dimension, storage};
+    raw_slot_images.emplace(e->second.address, slot);
+    // No hash key for these bytes: synthetic T#s RADV encodes alike (an explicit identity swizzle and none, say)
+    // would give one key two indices, and every such write replaced it and rebuilt the bindless set (sp545/sp546:
+    // RAM, VRAM and GTT exhausted before the first menu). Raw-ABI shaders do not look keys up.
+    return true;
+}
+
+void DeviceState::raw_copy(std::uintptr_t to, std::uintptr_t from, std::size_t count) {
+    std::lock_guard lock(descriptor_mutex);
+    if (raw_slots.empty()) return;
+    std::vector<std::pair<bool, RawSlot>> sources(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto it = raw_slots.find(from + i * kDescriptorSize);
+        if (it != raw_slots.end()) sources[i] = {true, it->second};
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uintptr_t slot = to + i * kDescriptorSize;
+        if (!sources[i].first) {
+            raw_slots.erase(slot);
+            continue;
+        }
+        raw_slots[slot] = sources[i].second;
+        raw_slot_images.emplace(sources[i].second.address, slot);
+    }
+}
+
+bool DeviceState::raw_synthetic(std::uintptr_t slot, bootytrap::gfx10::ImageWords& out) {
+    std::lock_guard lock(descriptor_mutex);
+    const auto it = raw_slots.find(slot);
+    if (it == raw_slots.end() ||
+        std::memcmp(reinterpret_cast<const void*>(slot), it->second.real.data(), sizeof(it->second.real)) != 0)
+        return false;
+    out = it->second.synthetic;
+    return true;
+}
+
+void DeviceState::raw_rewrite(std::uint64_t address,
+                              const std::function<const ImageEntry*(bootytrap::ImageDimension)>& to) {
+    const auto [first, last] = raw_slot_images.equal_range(address);
+    std::vector<std::pair<std::uint64_t, std::uintptr_t>> moved;
+    for (auto it = first; it != last; ++it) {
+        const std::uintptr_t slot = it->second;
+        const auto rs = raw_slots.find(slot);
+        if (rs == raw_slots.end() || rs->second.address != address ||
+            std::memcmp(reinterpret_cast<const void*>(slot), rs->second.real.data(), sizeof(rs->second.real)) != 0)
+            continue;  // rewritten since: no longer this texture's
+        const ImageEntry* target = to(rs->second.dimension);
+        bootytrap::gfx10::ImageWords real{};
+        if (target && raw_image_words(*target, rs->second.storage, real)) {
+            rs->second.real = real;
+            rs->second.address = target->address;
+            moved.push_back({target->address, slot});
+        } else {
+            raw_slots.erase(rs);
+        }
+        std::memcpy(reinterpret_cast<void*>(slot), real.data(), sizeof(real));
+        mirror_placed(slot, kDescriptorSize);
+    }
+    raw_slot_images.erase(address);
+    for (const auto& m : moved) raw_slot_images.emplace(m.first, m.second);
 }
 
 // The buffer ranges the first `count` buffer descriptors (V#) of a table name, appended to `ranges` (base, size capped
@@ -1015,9 +1123,10 @@ void STDMETHODCALLTYPE Device::CopyDescriptors(UINT destination_ranges, const D3
             s_at = 0;
         } else {
             const std::uintptr_t to = destinations[d].ptr + std::size_t(d_at++) * kDescriptorSize;
-            std::memmove(reinterpret_cast<std::uint8_t*>(to),
-                         reinterpret_cast<const std::uint8_t*>(sources[s].ptr) + std::size_t(s_at++) * kDescriptorSize,
+            const std::uintptr_t from = sources[s].ptr + std::size_t(s_at++) * kDescriptorSize;
+            std::memmove(reinterpret_cast<std::uint8_t*>(to), reinterpret_cast<const std::uint8_t*>(from),
                          kDescriptorSize);
+            if (state_.info.raw_descriptors) state_.raw_copy(to, from, 1);
             mirror_placed(to, kDescriptorSize);
         }
     }
@@ -1030,18 +1139,15 @@ void STDMETHODCALLTYPE Device::CreateConstantBufferView(const D3D12_CONSTANT_BUF
     if (!destination.ptr) return;
     std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
     if (!desc || !desc->BufferLocation || !desc->SizeInBytes) return;
-    bootytrap::gfx10::Buffer buffer{};
-    buffer.address = desc->BufferLocation;
-    // A constant buffer is an array of float4 rows, and console shaders index it by row: the retail Scaleform
-    // batch shaders (VBatchVertexCxformEAlpha) load rows with buffer_load_dwordx4 idxen, so the V# strides 16
-    // bytes per index. With stride 0 every index read row 0 and the UI collapsed to a point. NUM_RECORDS stays in
-    // bytes with OOB_SELECT raw: the bound is offset + index * stride + read size <= SizeInBytes for indexed,
-    // offset and scalar loads alike.
-    buffer.stride = 16;
-    buffer.num_records = desc->SizeInBytes;
-    buffer.format = bootytrap::gfx10::format_from_vulkan(VK_FORMAT_R32_UINT);
-    buffer.oob_select = bootytrap::gfx10::OobSelect::raw;
-    const bootytrap::gfx10::BufferWords words = bootytrap::gfx10::encode(buffer);
+    // The V# the console's own driver writes (GDK d3d12_xs.h, the inline CreateConstantBufferView:
+    // D3D12XBOX_DESCRIPTOR_CONSTANT_BUFFER_VIEW_NATIVE_STRIDE / _FORMAT): STRIDE 16, NUM_RECORDS in 16-byte rows,
+    // word 3 0x0002403C (FORMAT 0x24, OOB_SELECT 0). The hardware bounds a CBV by these words now (rdna2spirv
+    // --native-buffers): s_buffer_load reads 0 past NUM_RECORDS * STRIDE, an idxen load past the last row. The
+    // retail Scaleform batch shaders (VBatchVertexCxformEAlpha) load rows with buffer_load_dwordx4 idxen.
+    const std::uint64_t address = desc->BufferLocation;
+    const std::array<std::uint32_t, 4> words{std::uint32_t(address), std::uint32_t(address >> 32) | 0x00100000u,
+                                             std::uint32_t((std::uint64_t(desc->SizeInBytes) + 15) >> 4),
+                                             0x0002403Cu};
     std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
 }
 
@@ -1448,6 +1554,13 @@ void STDMETHODCALLTYPE Device::CreateSampler(const D3D12_SAMPLER_DESC* desc,
     const bootytrap::gfx10::SamplerWords words = bootytrap::gfx10::encode(sampler_descriptor(*desc, &state_));
     std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
     state_.bind_sampler(words);
+    write_raw_sampler(words, destination);
+}
+
+void Device::write_raw_sampler(const bootytrap::gfx10::SamplerWords& words, D3D12_CPU_DESCRIPTOR_HANDLE destination) {
+    bootytrap::gfx10::SamplerWords real{};
+    if (state_.info.raw_descriptors && state_.raw_sampler(words, real))
+        std::memcpy(reinterpret_cast<void*>(destination.ptr), real.data(), sizeof(real));
 }
 
 void STDMETHODCALLTYPE Device::CreateSampler2(const D3D12_SAMPLER_DESC2* desc,
@@ -1464,6 +1577,7 @@ void STDMETHODCALLTYPE Device::CreateSampler2(const D3D12_SAMPLER_DESC2* desc,
     std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
     std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
     state_.bind_sampler(words);
+    write_raw_sampler(words, destination);
 }
 
 bootytrap::gfx10::SamplerWords Device::sampler2_words(const D3D12_SAMPLER_DESC2& desc) {
@@ -1564,6 +1678,11 @@ void Device::write_image_descriptor(const Resource& resource, const TextureView&
                                               resource.aspects(), storage, resource.has_view_format_list(),
                                               resource.r9g9b9e5_as_r32_uint(), resource.e5_views());
     if (registered && resource.sparse_image()) state_.context->note_shader_image(resource.id());
+    if (state_.info.raw_descriptors) {
+        // RADV's descriptor of the view (a null one without a view): the hardware reads it as the console's would
+        state_.raw_write_image(destination.ptr, words, storage);
+        return;
+    }
     if (bootytrap::gfx10::multisampled(image.type) && !registered) return;
     std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
 }
@@ -1572,6 +1691,15 @@ void Device::write_image_descriptor(const Resource& resource, const TextureView&
 std::uint64_t image_address_of(ID3D12Resource* resource) {
     const vkd::Resource* r = vkd::Resource::from<vkd::Resource>(resource);
     return r ? r->image_address() : 0;
+}
+
+bool raw_synthetic_words(ID3D12Resource* resource, std::uintptr_t slot, std::array<std::uint32_t, 8>& out) {
+    const vkd::Resource* r = vkd::Resource::from<vkd::Resource>(resource);
+    if (!r || !r->device_state().info.raw_descriptors) return false;
+    bootytrap::gfx10::ImageWords words{};
+    if (!const_cast<vkd::DeviceState&>(r->device_state()).raw_synthetic(slot, words)) return false;
+    std::memcpy(out.data(), words.data(), sizeof(words));
+    return true;
 }
 
 bool alias_retired_texture(ID3D12Resource* old_resource, ID3D12Resource* replacement, std::uint64_t& old_address,

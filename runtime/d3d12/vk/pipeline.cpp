@@ -646,6 +646,11 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
                          bootytrap::sha256_hex(program.bytes).c_str());
         return E_INVALIDARG;
     }
+    if (entry->raw_descriptors && !device_.info.raw_descriptors) {
+        log_once("a shader translated with --raw-descriptors needs BOOTYTRAP_RAW_DESCRIPTORS (and the patched "
+                 "RADV); refused, stage", 0);
+        return E_INVALIDARG;
+    }
     // Set 0 (bindless images, samplers, the descriptor hash table): the device keeps it, and a pipeline whose
     // shader declares bindings has it in its layout and has it bound at every dispatch.
     if (entry->binding_count && !device_.bindless) {

@@ -4,6 +4,9 @@
 #include "d3d12/vk/internal.h"
 #include "memory/write_tracker.h"
 
+#include <functional>
+#include <unordered_map>
+
 namespace rt::d3d12 {
 namespace vkd {
 // What a device's children need from it, kept apart from the COM class so children can hold a plain pointer.
@@ -522,6 +525,33 @@ struct DeviceState {
     std::multimap<std::uint64_t, std::pair<bootytrap::DescriptorKey, bootytrap::ImageDimension>> alias_keys;
     std::vector<ImageEntry> replaced_images;  // kept until their texture goes: work in flight may still use them
     std::map<bootytrap::DescriptorKey, VkSampler> sampler_entries;
+    // BOOTYTRAP_RAW_DESCRIPTORS: the heap slots holding RADV's bytes for an image view, with the synthetic T# that
+    // names it here (CPU decoders and the registry keep working on those), and the views by texture address. A slot
+    // the title overwrote since is noticed by its bytes (raw_slot_holds) and left alone.
+    struct RawSlot {
+        bootytrap::gfx10::ImageWords synthetic;
+        bootytrap::gfx10::ImageWords real;  // what was written: a slot holding something else is the title's now
+        std::uint64_t address;               // the texture's (image_keys)
+        bootytrap::ImageDimension dimension;
+        bool storage;
+    };
+    std::unordered_map<std::uintptr_t, RawSlot> raw_slots;
+    std::unordered_multimap<std::uint64_t, std::uintptr_t> raw_slot_images;
+    std::map<bootytrap::DescriptorKey, bootytrap::gfx10::SamplerWords> raw_samplers;  // synthetic S# -> RADV's
+
+    // RADV's S# for a synthetic one bind_sampler registered
+    bool raw_sampler(const bootytrap::gfx10::SamplerWords& words, bootytrap::gfx10::SamplerWords& out);
+    // RADV's hardware descriptor of an entry's sampled (SRV) or storage (UAV) view; false without one
+    bool raw_image_words(const ImageEntry& entry, bool storage, bootytrap::gfx10::ImageWords& out) const;
+    // Writes RADV's descriptor of the view `synthetic` names into `slot` and records it (descriptor_mutex held);
+    // false (and a null descriptor) when there is no such view
+    bool raw_write_image(std::uintptr_t slot, const bootytrap::gfx10::ImageWords& synthetic, bool storage);
+    // The slots `count` descriptors copied from `from` to `to` follow their sources' records
+    void raw_copy(std::uintptr_t to, std::uintptr_t from, std::size_t count);
+    // The synthetic T# of a slot holding RADV bytes, for CPU decoders (UAV clears)
+    bool raw_synthetic(std::uintptr_t slot, bootytrap::gfx10::ImageWords& out);
+    // Rewrites the slots still holding `address`'s views: with `to`'s view (alias) or a null descriptor (forget)
+    void raw_rewrite(std::uint64_t address, const std::function<const ImageEntry*(bootytrap::ImageDimension)>& to);
     struct CustomBorderColor {
         bool is_int = false;
         VkClearColorValue value{};
