@@ -1399,6 +1399,9 @@ impl Lower<'_> {
     // priority, tools/rdna2spirv.py nminmax_f32)
     pub(super) fn nminmax(&mut self, g: Glsl, x: Id, y: Id) -> Id {
         let r = self.ext(self.t.float, g, &[x, y]);
+        if super::native_float() {
+            return r;
+        }
         let ny = self.bop(Op::IsNan, &[y]);
         self.op(Op::Select, self.t.float, &[ny, x, r])
     }
@@ -1409,6 +1412,7 @@ impl Lower<'_> {
         let lo = self.ext(self.t.float, Glsl::NMin, &[a, b]);
         let hi = self.ext(self.t.float, Glsl::NMax, &[a, b]);
         let m1 = self.ext(self.t.float, Glsl::NMax, &[c, lo]);
+        // (not native: with a NaN operand v_med3_f32 is the NaN-ignoring min3, which no SPIR-V min/max chain gives)
         let m = self.ext(self.t.float, Glsl::NMin, &[m1, hi]);
         let na = self.bop(Op::IsNan, &[a]);
         let nb = self.bop(Op::IsNan, &[b]);
@@ -1425,6 +1429,9 @@ impl Lower<'_> {
     // on gfx1036 (tools/rdna2spirv.py round_f32_flushed): a denormal operand is a zero of its sign, a NaN passes
     // unchanged (signaling ones too), fract(+-inf) is 0xffc00000 and a fract that rounds up to 1.0 is 0x3f7fffff
     pub(super) fn round_f32_flushed(&mut self, g: Glsl, x: Id) -> Id {
+        if super::native_float() {
+            return self.ext(self.t.float, g, &[x]);
+        }
         let bits = self.tou(x);
         let (km, ke, ks) = (
             self.u(0x7FFF_FFFF),
@@ -2164,6 +2171,17 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         "v_cvt_u32_f32" | "v_cvt_i32_f32" => {
             // tools/rdna2spirv.py: the conversion only sees in-range operands; out of range saturates, NaN is 0
             let f = l.src_f(v, 0)?;
+            if super::native_float() {
+                // v_cvt_u32/i32_f32 itself saturates and gives 0 for NaN
+                let r = if name == "v_cvt_u32_f32" {
+                    l.uop(Op::ConvertFToU, &[f])
+                } else {
+                    let sint = l.sint();
+                    let i = l.op(Op::ConvertFToS, sint, &[f]);
+                    l.op(Op::Bitcast, l.t.uint, &[i])
+                };
+                return l.write_v(&w, 0, r);
+            }
             let bits = l.tou(f);
             let zero = l.u(0);
             let past_inf = l.u(0x7F80_0001);
