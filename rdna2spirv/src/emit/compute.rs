@@ -467,7 +467,7 @@ pub fn compute_module(
         .flat_map(|&b| p.blocks[b].preds.iter().copied().filter(move |&q| q < b))
         .collect();
     l.join_preds.extend(preds);
-    if !emulate {
+    if !emulate && !super::raw_descriptors() {
         l.desc_wanted_setup(p);
         l.desc_hoist_setup(p);
     }

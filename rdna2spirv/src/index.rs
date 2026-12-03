@@ -260,6 +260,9 @@ pub fn entry(path: &str, src: &Source, e: &Emitted, meta: Map<String, Value>) ->
         put("inputs", json!(info.inputs));
     }
     put("translator", json!("rust"));
+    if crate::emit::raw_descriptors() {
+        put("descriptor_abi", json!("raw"));
+    }
     put(
         "shader_profile",
         json!(if info.rdna_profile {
