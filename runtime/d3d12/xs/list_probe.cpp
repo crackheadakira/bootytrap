@@ -1,5 +1,6 @@
 // The console command list probe: find-VA, modes and records, depth twins, the forwarding switch, slot thunks.
 #include "d3d12/xs/proxy.h"
+#include "diag/submit_timeline.h"
 #include "memory/descriptor_read.h"
 #include "memory/readable.h"
 
@@ -745,6 +746,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 9: {  // Close
         if (!self->open) return hr_to_u64(S_OK);
         self->open = false;
+        if (bootytrap::submit_timeline::on()) self->closed_ns = bootytrap::submit_timeline::now_ns();
         if (bootytrap::label_trace_lists() && !self->label_writes.empty()) {
             self->closed_ms = bootytrap::label_trace_ms();
             BT_INFO_FIRST(200000, "label trace",

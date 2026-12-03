@@ -61,6 +61,7 @@ struct Probe {
     // closed (ms, 0 while open), for the fork write that never reaches a submission
     std::vector<std::pair<std::uint64_t, std::uint64_t>> label_writes;
     long long closed_ms = 0;
+    std::int64_t closed_ns = 0;  // GPU_TIME=timeline: steady_clock ns of the last Close
     // Descriptor tables bound this time, with the descriptors their root parameter reaches: on submit they are copied
     // from the title-placed heap and the buffers their descriptors name are brought up to date.
     struct Table {

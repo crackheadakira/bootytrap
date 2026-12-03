@@ -2,6 +2,7 @@
 #include "d3d12/vk/device.h"
 #include "memory/readable.h"
 #include "diag/copy_ledger.h"
+#include "diag/submit_timeline.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -339,6 +340,9 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
         sparse.pBufferBinds = infos.data();
         sparse.signalSemaphoreCount = 1;
         sparse.pSignalSemaphores = &window.progress;
+        if (bootytrap::submit_timeline::on())
+            bootytrap::submit_timeline::line("bind\t%lld\t%d\t%zu\t%zu\n", (long long)bootytrap::submit_timeline::now_ns(),
+                                             int(hazard), wait_semaphores.size(), pages.size());
         const VkResult result = vk.vkQueueBindSparse(queue, 1, &sparse, VK_NULL_HANDLE);
         ++window.bind_calls;
         if (result == VK_SUCCESS) {

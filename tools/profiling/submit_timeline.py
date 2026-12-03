@@ -6,11 +6,15 @@ Times are seconds after the first present; the window defaults to all of it.
 
 Per frame (present to present) it measures how long no queue had work on the GPU, and names the cause of each idle
 stretch from the command buffer that ended it:
-  title       the title had not called ExecuteCommandLists for it yet
+  title       the title had not called ExecuteCommandLists for it yet, split (with "ecl" lines) into
+                ours:ecl      the title's submit thread was inside an earlier ExecuteCommandLists of ours
+                title:lists   its lists were still being recorded (closed after the gap began)
+                title:submit  its lists were closed, the title had not submitted them yet
   held:label  called, then held for a label wait until another queue's write was submitted
   held:compile, held:order   held for pipeline compiles / queue order or a fence wait
   recording   called and not held: our replay was recording it
-  queued      submitted before the gap began, still waiting (semaphore, sparse bind, driver queue)
+  queued      submitted before the gap began, still waiting (semaphore, sparse bind, driver queue);
+              queued:hazard when a slot-31 remap bound after all earlier GPU work came just before it
 It also prints per-queue latencies (call to record, record to submit, submit to GPU start, GPU time) and the worst
 frames with their idle breakdown.
 """
@@ -24,19 +28,24 @@ KIND = {0: "direct", 1: "compute", 2: "copy"}
 
 
 def load(path):
-    cbs, presents, cals = [], [], []
+    cbs, presents, cals, ecls, binds = [], [], [], [], []
     for line in open(path, errors="replace"):
         f = line.rstrip("\n").split("\t")
         if f[0] == "cb" and len(f) == 10:
             cbs.append(dict(queue=f[1], kind=int(f[2]), call=int(f[3]), record=int(f[4]), submit=int(f[5]),
                             reason=int(f[6]), lists=int(f[7]), g0=int(f[8]), g1=int(f[9])))
+        elif f[0] == "ecl" and len(f) == 7:
+            ecls.append(dict(queue=f[1], enter=int(f[2]), exit=int(f[3]), lists=int(f[4]), first_close=int(f[5]),
+                             last_close=int(f[6])))
+        elif f[0] == "bind" and len(f) == 5:
+            binds.append((int(f[1]), int(f[2]), int(f[3]), int(f[4])))
         elif f[0] == "present" and len(f) == 2:
             presents.append(int(f[1]))
         elif f[0] == "cal" and len(f) == 6:
             gpu, qpc, freq, steady, period = int(f[1]), int(f[2]), int(f[3]), int(f[4]), float(f[5])
             if freq:
                 cals.append((gpu, qpc * 1e9 / freq, steady, period))
-    return cbs, sorted(presents), cals
+    return cbs, sorted(presents), cals, sorted(ecls, key=lambda e: e["enter"]), sorted(binds)
 
 
 def gpu_mapper(cals):
@@ -62,7 +71,14 @@ def main():
     ap.add_argument("--min-gap", type=float, default=0.05, help="ms; shorter idle stretches are counted as 'short'")
     ap.add_argument("--worst", type=int, default=10)
     a = ap.parse_args()
-    cbs, presents, cals = load(a.timeline)
+    cbs, presents, cals, ecls, binds = load(a.timeline)
+    ecl_enters = [e["enter"] for e in ecls]
+    hazard_binds = [b[0] for b in binds if b[1]]
+
+    def ecl_at(t):
+        """the ExecuteCommandLists of ours running at t, if any (the title calls them from one thread)"""
+        i = bisect.bisect_right(ecl_enters, t) - 1
+        return ecls[i] if i >= 0 and ecls[i]["enter"] <= t < ecls[i]["exit"] else None
     if not presents or not cbs:
         raise SystemExit("no presents or command buffers in the file")
     to_ns = gpu_mapper(cals)
@@ -92,9 +108,17 @@ def main():
             return "end", None
         c = cbs[i]
         if c["submit"] <= gap_start:
-            return "queued", c
+            j = bisect.bisect_left(hazard_binds, c["submit"] - 1e6)
+            return ("queued:hazard" if j < len(hazard_binds) and hazard_binds[j] <= gap_end else "queued"), c
         if c["call"] > gap_start:
-            return "title", c
+            if not ecls:
+                return "title", c
+            if ecl_at(gap_start):
+                return "ours:ecl", c
+            own = ecl_at(c["call"])
+            if own and own["last_close"] > gap_start:
+                return "title:lists", c
+            return "title:submit", c
         if c["reason"] and c["record"] - c["call"] > 0.1e6:
             return REASON.get(c["reason"], "held:?"), c
         return "recording", c
@@ -147,6 +171,17 @@ def main():
         held = collections.Counter(REASON.get(c["reason"], "?") for c in cs if c["reason"])
         if held:
             print("        held: " + ", ".join(f"{k} {v / n:.1f}/frame" for k, v in held.most_common()))
+
+    if ecls:
+        inside = [e for e in ecls if frames[0][0] <= e["enter"] <= frames[-1][1]]
+        busy_ms = sum(e["exit"] - e["enter"] for e in inside) / 1e6 / n
+        waits = sorted((e["enter"] - e["last_close"]) / 1e6 for e in inside if e["last_close"])
+        print(f"\nExecuteCommandLists: {len(inside) / n:.1f}/frame, {busy_ms:.1f} ms/frame inside ours; last list closed "
+              f"to the call: median {waits[len(waits) // 2]:.2f} ms, p95 {waits[int(len(waits) * .95)]:.2f} ms" if waits else "")
+    if binds:
+        inside = [b for b in binds if frames[0][0] <= b[0] <= frames[-1][1]]
+        print(f"sparse binds: {len(inside) / n:.1f}/frame, {sum(b[1] for b in inside) / n:.2f}/frame after all "
+              f"earlier GPU work (hazard)")
 
     print(f"\nthe {a.worst} slowest frames: frame ms, GPU busy ms, idle by cause")
     for frame_ms, gpu_ms, idle in sorted(per_frame, key=lambda f: -f[0])[:a.worst]:
