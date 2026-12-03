@@ -128,29 +128,58 @@ pub fn native_buffers() -> bool {
     NATIVE_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// --native-f16: v_fma_f16/v_fmac_f16 as an f16 Fma on the console's half bits (the host's v_fma_f16, the same
-/// instruction on the same hardware) instead of f32 with round-to-odd and an integer f16 rounding
-pub fn set_native_f16(on: bool) {
-    NATIVE_F16.store(on, std::sync::atomic::Ordering::Relaxed);
+/// Console ops the host's own instruction computes exactly on RDNA2 under the same MODE, emitted as the plain SPIR-V
+/// op instead of the lowering that rebuilds the console's result on any GPU. Chosen per GPU and driver by
+/// tools/native_calibrate.py (bit-for-bit against the exact lowering), or by --native-f16 / --native-float.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Native {
+    /// v_fma_f16 / v_fmac_f16 as an f16 Fma
+    F16Fma = 1,
+    /// f16 <-> f32 (round to nearest even) as FConvert: every f16 and mixed op reads and writes its halves so
+    F16Convert = 2,
+    /// v_fract / v_floor / v_ceil_f32 as the GLSL op
+    FloatRound = 4,
+    /// v_cvt_u32 / i32_f32 as ConvertFToU / ConvertFToS (saturating, NaN 0 in the hardware)
+    FloatToInt = 8,
+    /// v_min / v_max / v_max3 / v_min3_f32 as NMin / NMax without the NaN selects
+    FloatMinmax = 16,
 }
 
+pub const NATIVE_NAMES: [(&str, Native); 5] = [
+    ("f16_fma", Native::F16Fma),
+    ("f16_convert", Native::F16Convert),
+    ("float_round", Native::FloatRound),
+    ("float_to_int", Native::FloatToInt),
+    ("float_minmax", Native::FloatMinmax),
+];
+
+static NATIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_native(f: Native, on: bool) {
+    if on {
+        NATIVE.fetch_or(f as u32, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        NATIVE.fetch_and(!(f as u32), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn native(f: Native) -> bool {
+    NATIVE.load(std::sync::atomic::Ordering::Relaxed) & f as u32 != 0
+}
+
+/// --native-ops a,b,..: exactly these features native (NATIVE_NAMES), the others exact; an unknown name is an error
+pub fn set_native_ops(list: &str) -> Result<(), String> {
+    NATIVE.store(0, std::sync::atomic::Ordering::Relaxed);
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let f = NATIVE_NAMES.iter().find(|(n, _)| *n == name).ok_or(format!("unknown native op {name}"))?;
+        set_native(f.1, true);
+    }
+    Ok(())
+}
+
+/// Whether any f16 lowering is native (the module then declares Float16 and Int16)
 pub fn native_f16() -> bool {
-    NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static NATIVE_FLOAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// --native-float: f32 ops whose exact console result the host's own instruction gives on RDNA2 under the same MODE
-/// (v_fract/floor/ceil, v_cvt_u32/i32_f32, v_min/max/med3_f32) as the plain SPIR-V op, without the wrappers that
-/// rebuild that result on any GPU
-pub fn set_native_float(on: bool) {
-    NATIVE_FLOAT.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn native_float() -> bool {
-    NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed)
+    native(Native::F16Fma) || native(Native::F16Convert)
 }
 
 static SELECT_GUARDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -36,10 +36,15 @@ cs_smem_soffset_imm do.
 
 ## Build
 
+`bootytrap-aco-precise.patch` keeps ACO from folding an f32 FMA and the f16 conversion of its result into one
+`v_fma_mixlo_f16` when either is precise (SPIR-V NoContraction): the console rounds twice there, and the fused form
+rounds once (`tools/native_calibrate.py`, "cvt -> fma -> cvt").
+
 ```sh
 tar xf mesa-26.2.7.tar.xz && cd mesa-26.2.7
 patch -p1 < .../tools/radv/bootytrap-bvh.patch
 patch -p1 < .../tools/radv/bootytrap-raw-descriptors.patch
+patch -p1 < .../tools/radv/bootytrap-aco-precise.patch
 meson setup build --prefix=<work>/radv/install -Dbuildtype=release -Dvulkan-drivers=amd -Dgallium-drivers= \
   -Dplatforms=x11,wayland -Dllvm=disabled -Dvideo-codecs= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
   -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dvulkan-layers= -Dtools=

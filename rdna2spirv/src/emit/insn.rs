@@ -1399,7 +1399,7 @@ impl Lower<'_> {
     // priority, tools/rdna2spirv.py nminmax_f32)
     pub(super) fn nminmax(&mut self, g: Glsl, x: Id, y: Id) -> Id {
         let r = self.ext(self.t.float, g, &[x, y]);
-        if super::native_float() {
+        if super::native(super::Native::FloatMinmax) {
             return r;
         }
         let ny = self.bop(Op::IsNan, &[y]);
@@ -1429,7 +1429,7 @@ impl Lower<'_> {
     // on gfx1036 (tools/rdna2spirv.py round_f32_flushed): a denormal operand is a zero of its sign, a NaN passes
     // unchanged (signaling ones too), fract(+-inf) is 0xffc00000 and a fract that rounds up to 1.0 is 0x3f7fffff
     pub(super) fn round_f32_flushed(&mut self, g: Glsl, x: Id) -> Id {
-        if super::native_float() {
+        if super::native(super::Native::FloatRound) {
             return self.ext(self.t.float, g, &[x]);
         }
         let bits = self.tou(x);
@@ -2171,7 +2171,7 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
         "v_cvt_u32_f32" | "v_cvt_i32_f32" => {
             // tools/rdna2spirv.py: the conversion only sees in-range operands; out of range saturates, NaN is 0
             let f = l.src_f(v, 0)?;
-            if super::native_float() {
+            if super::native(super::Native::FloatToInt) {
                 // v_cvt_u32/i32_f32 itself saturates and gives 0 for NaN
                 let r = if name == "v_cvt_u32_f32" {
                     l.uop(Op::ConvertFToU, &[f])

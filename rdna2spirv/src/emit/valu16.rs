@@ -478,7 +478,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             l.write_half(w, h)
         })(),
         // Rounded once to f16 (tools/rdna2spirv.py fma_f16_odd); fmac accumulates into the destination's low half
-        "v_fma_f16" | "v_fmac_f16" if super::native_f16() && !w.v.clamp && !l.round_mode => (|| {
+        "v_fma_f16" | "v_fmac_f16" if super::native(super::Native::F16Fma) && !w.v.clamp && !l.round_mode => (|| {
             let (a, b) = (l.half_h(w, 0)?, l.half_h(w, 1)?);
             let c = if name == "v_fmac_f16" {
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
@@ -489,8 +489,12 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             } else {
                 l.half_h(w, 2)?
             };
+            // OpFmaKHR: a single rounding the driver may not split (GLSL Fma is a weak ffma, which RADV turns into
+            // f16 multiply + add where it cannot fuse them back, as with negated or absolute operands)
             let h = l.half_ty();
-            let r = l.ext(h, Glsl::Fma, &[a, b, c]);
+            l.need(crate::spirv::enums::Capability::FMAKHR);
+            let r = l.op(Op::FmaKHR, h, &[a, b, c]);
+            l.m.decorate(r, crate::spirv::enums::Decoration::NoContraction, &[]);
             let bits = l.half_to_bits(r);
             l.write_half(w, bits)
         })(),
@@ -1152,9 +1156,12 @@ impl Lower<'_> {
     /// to inf, or toward zero with finite values past the range at 65504; f16 denormals made, f32 denormals 0, NaN
     /// quiet with its top payload bits
     pub(super) fn f16_bits(&mut self, f: Id, rtz: bool) -> Id {
-        if super::native_f16() && !rtz {
+        if super::native(super::Native::F16Convert) && !rtz {
             let h = self.half_ty();
             let x = self.op(Op::FConvert, h, &[f]);
+            // its own rounding: ACO would otherwise fold an f32 FMA feeding it into one v_fma_mixlo_f16 (one rounding
+            // where the console's v_fma_f32 + v_cvt_f16_f32 round twice; native_calibrate.py "cvt -> fma -> cvt")
+            self.m.decorate(x, crate::spirv::enums::Decoration::NoContraction, &[]);
             return self.half_to_bits(x);
         }
         let x = self.tou(f);
@@ -1506,7 +1513,7 @@ impl Lower<'_> {
     }
 
     fn half_to_f32(&mut self, h: Id) -> Id {
-        if super::native_f16() {
+        if super::native(super::Native::F16Convert) {
             let f = self.bits_to_half(h);
             return self.op(Op::FConvert, self.t.float, &[f]);
         }

@@ -464,11 +464,24 @@ fn main() {
     if argv.iter().any(|a| a == "--raw-descriptors") {
         rdna2spirv::emit::set_raw_descriptors(true);
     }
-    if argv.iter().any(|a| a == "--native-float") {
-        rdna2spirv::emit::set_native_float(true);
-    }
-    if argv.iter().any(|a| a == "--native-f16") {
-        rdna2spirv::emit::set_native_f16(true);
+    {
+        use rdna2spirv::emit::{Native, set_native};
+        if argv.iter().any(|a| a == "--native-f16") {
+            set_native(Native::F16Fma, true);
+            set_native(Native::F16Convert, true);
+        }
+        if argv.iter().any(|a| a == "--native-float") {
+            set_native(Native::FloatRound, true);
+            set_native(Native::FloatToInt, true);
+            set_native(Native::FloatMinmax, true);
+        }
+        if let Some(i) = argv.iter().position(|a| a == "--native-ops") {
+            let list = argv.get(i + 1).map(String::as_str).unwrap_or("");
+            if let Err(e) = rdna2spirv::emit::set_native_ops(list) {
+                eprintln!("rdna2spirv2: {e}");
+                std::process::exit(2);
+            }
+        }
     }
     if argv.iter().any(|a| a == "--select-guards") {
         rdna2spirv::emit::set_select_guards(true);
@@ -496,7 +509,7 @@ fn main() {
     if let Some(i) = argv.iter().position(|a| a == "--out") {
         let (Some(dir), Some(out)) = (argv.get(1), argv.get(i + 1)) else {
             eprintln!(
-                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--raw-descriptors] [--native-buffers] [--arith-lane-bits] [--select-guards] [--native-f16] [--native-float] [--shader-profile portable|rdna]"
+                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--raw-descriptors] [--native-buffers] [--arith-lane-bits] [--select-guards] [--native-f16] [--native-float] [--native-ops a,b,..] [--shader-profile portable|rdna]"
             );
             std::process::exit(2);
         };

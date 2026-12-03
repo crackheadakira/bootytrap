@@ -1736,7 +1736,7 @@ def rust_translate(disasm: str, spirv: str, emulate: bool = False, *,
     need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
     extra = ["--wave64-emulate"] if emulate else []
     if shader_profile == "raw":
-        extra.extend(["--raw-descriptors", "--native-buffers", "--native-f16", "--native-float"])
+        extra.extend(["--raw-descriptors", "--native-buffers", "--native-f16", "--native-float", "--fma", "khr"])
     elif shader_profile != "portable":
         extra.extend(["--shader-profile", shader_profile])
     log(f"  rdna2spirv2 {disasm} --out {spirv}" + "".join(" " + x for x in extra))
