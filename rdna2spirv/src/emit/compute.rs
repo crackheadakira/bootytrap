@@ -89,6 +89,8 @@ pub struct Lower<'a> {
     pub(super) images: HashMap<super::image::Binding, Id>,
     pub(super) samplers: Option<Id>,
     pub(super) desc_map: Option<Id>,
+    /// The read-only physical-buffer view s_load reads through: (pointer to the block, pointer to one word)
+    pub(super) smem_view: Option<(Id, Id)>,
     pub(super) desc_fn: Option<Id>,
     pub(super) fmt_size: Option<Id>,
     pub(super) fmt_desc: Option<Id>,
@@ -360,6 +362,7 @@ pub fn compute_module(
         images: HashMap::new(),
         samplers: None,
         desc_map: None,
+        smem_view: None,
         desc_fn: None,
         fmt_size: None,
         fmt_desc: None,
@@ -664,6 +667,22 @@ struct Selection {
 impl Lower<'_> {
     /// A word load's memory operands: Aligned 4, and Volatile for a glc load, which ACO emits glc dlc like the console's
     /// (another workgroup's store, written through to L2, is seen at once)
+    /// The read-only block s_load reads through, NonWritable so the driver may read it with scalar loads
+    pub(super) fn smem_view(&mut self) -> (Id, Id) {
+        if let Some(v) = self.smem_view {
+            return v;
+        }
+        let rt = self.m.runtime_array(self.t.uint, 4);
+        let st = self.m.struct_type(&[rt]);
+        self.m.decorate(st, Decoration::Block, &[]);
+        self.m.member_decorate(st, 0, Decoration::Offset, &[0]);
+        self.m.member_decorate(st, 0, Decoration::NonWritable, &[]);
+        let block = self.m.pointer(StorageClass::PhysicalStorageBuffer, st);
+        let word = self.m.pointer(StorageClass::PhysicalStorageBuffer, self.t.uint);
+        self.smem_view = Some((block, word));
+        (block, word)
+    }
+
     pub(super) fn load_access(&self) -> u32 {
         let v = if self.coherent_load || self.waves_share_memory {
             crate::spirv::enums::MemoryAccess::Volatile.word()
