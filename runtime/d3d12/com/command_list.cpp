@@ -6,8 +6,8 @@ namespace comd {
 
 HRESULT STDMETHODCALLTYPE GraphicsCommandList::Close() {
     constexpr auto method = "ID3D12GraphicsCommandList::Close";
-    check(!list_.queries_open());
-    if (!list_.close()) return d3d12_trace::result(method, E_FAIL);
+    check(!list_->queries_open());
+    if (!list_->close()) return d3d12_trace::result(method, E_FAIL);
     stop_recording();
     if (invalid_) note_invalid_close(invalid_at_);
     return d3d12_trace::result(method, invalid_ ? E_INVALIDARG : S_OK);
@@ -21,7 +21,9 @@ HRESULT STDMETHODCALLTYPE GraphicsCommandList::Reset(ID3D12CommandAllocator* all
     // Another list recording into the allocator: E_INVALIDARG, as on the PC runtime (D3D-51).
     if (command_allocator->recording() && command_allocator->recording() != this)
         return d3d12_trace::result(method, E_INVALIDARG);
-    if (!list_.reset()) return d3d12_trace::result(method, E_FAIL);  // D3D12 resets only closed lists
+    if (!list_->closed()) return d3d12_trace::result(method, E_FAIL);  // D3D12 resets only closed lists
+    if (list_.use_count() > 1) list_ = std::make_shared<bootytrap::CommandList>();  // a held batch still reads it
+    else list_->reset();
     record_into(command_allocator);
     invalid_ = false;
     calls_.clear();
@@ -39,7 +41,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::ExecuteBundle(ID3D12GraphicsCommandL
     if (type_ != D3D12_COMMAND_LIST_TYPE_DIRECT) return check(false);
     GraphicsCommandList* bundle = from(command_list);
     if (!bundle || bundle->type_ != D3D12_COMMAND_LIST_TYPE_BUNDLE || bundle->invalid_ ||
-        !bundle->list_.closed())
+        !bundle->list_->closed())
         return check(false);
     // The bundle's state calls and draws play on this list through the members the application would have
     // called, so a draw sees this list's state plus what the bundle set, and what the bundle set stays here
@@ -47,11 +49,11 @@ void STDMETHODCALLTYPE GraphicsCommandList::ExecuteBundle(ID3D12GraphicsCommandL
     // were recorded in the bundle's own list and are copied between them, in order.
     std::size_t copied = 0;
     for (const BundleCall& call : bundle->calls_) {
-        if (!list_.execute_bundle(bundle->list_, copied, call.commands)) return check(false);
+        if (!list_->execute_bundle(*bundle->list_, copied, call.commands)) return check(false);
         copied = call.commands;
         call.run(*this);
     }
-    check(list_.execute_bundle(bundle->list_, copied));
+    check(list_->execute_bundle(*bundle->list_, copied));
 }
 
 void STDMETHODCALLTYPE GraphicsCommandList::SetDescriptorHeaps(UINT count, ID3D12DescriptorHeap* const* heaps) {
@@ -146,7 +148,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::DispatchMesh(UINT x, UINT y, UINT z)
                        scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_, false, x, y, z, 0, 0};
     stamp_quad_sample_mask(draw);
     draw.mesh = true;
-    check(list_.draw(std::move(draw)));
+    check(list_->draw(std::move(draw)));
 }
 
 void STDMETHODCALLTYPE GraphicsCommandList::ResourceBarrier(UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
@@ -156,17 +158,17 @@ void STDMETHODCALLTYPE GraphicsCommandList::ResourceBarrier(UINT count, const D3
         const auto& b = barriers[i];
         switch (b.Type) {
         case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
-            check(list_.transition({resource_id(b.Transition.pResource), b.Transition.Subresource,
+            check(list_->transition({resource_id(b.Transition.pResource), b.Transition.Subresource,
                                     static_cast<std::uint32_t>(b.Transition.StateBefore),
                                     static_cast<std::uint32_t>(b.Transition.StateAfter)},
                                    static_cast<std::uint32_t>(b.Flags)));
             break;
         case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
-            check(!b.Flags && list_.aliasing_barrier({resource_id(b.Aliasing.pResourceBefore),
+            check(!b.Flags && list_->aliasing_barrier({resource_id(b.Aliasing.pResourceBefore),
                                                       resource_id(b.Aliasing.pResourceAfter)}));
             break;
         case D3D12_RESOURCE_BARRIER_TYPE_UAV:
-            check(!b.Flags && list_.uav_barrier({resource_id(b.UAV.pResource)}));
+            check(!b.Flags && list_->uav_barrier({resource_id(b.UAV.pResource)}));
             break;
         default:
             check(false);
@@ -182,20 +184,20 @@ void STDMETHODCALLTYPE GraphicsCommandList::Barrier(UINT32 groups, const D3D12_B
             switch (group[g].Type) {
             case D3D12_BARRIER_TYPE_GLOBAL: {
                 const auto& b = group[g].pGlobalBarriers[i];
-                check(list_.barrier(bootytrap::GlobalBarrier{u(b.SyncBefore), u(b.SyncAfter), u(b.AccessBefore),
+                check(list_->barrier(bootytrap::GlobalBarrier{u(b.SyncBefore), u(b.SyncAfter), u(b.AccessBefore),
                                                            u(b.AccessAfter)}));
                 break;
             }
             case D3D12_BARRIER_TYPE_BUFFER: {
                 const auto& b = group[g].pBufferBarriers[i];
-                check(list_.barrier(bootytrap::BufferBarrier{u(b.SyncBefore), u(b.SyncAfter), u(b.AccessBefore),
+                check(list_->barrier(bootytrap::BufferBarrier{u(b.SyncBefore), u(b.SyncAfter), u(b.AccessBefore),
                                                            u(b.AccessAfter), resource_id(b.pResource)}));
                 break;
             }
             case D3D12_BARRIER_TYPE_TEXTURE: {
                 const auto& b = group[g].pTextureBarriers[i];
                 const auto& r = b.Subresources;
-                check(list_.barrier(bootytrap::TextureBarrier{
+                check(list_->barrier(bootytrap::TextureBarrier{
                     u(b.SyncBefore), u(b.SyncAfter), u(b.AccessBefore), u(b.AccessAfter), u(b.LayoutBefore),
                     u(b.LayoutAfter), resource_id(b.pResource),
                     {r.IndexOrFirstMipLevel, r.NumMipLevels, r.FirstArraySlice, r.NumArraySlices, r.FirstPlane,
@@ -244,7 +246,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::CopyTiles(ID3D12Resource* tiled, con
                     ? bootytrap::CopyTexture{footprint, 0, 0, 0, image, true, {x, y, 0, x + width, y + height, 1}}
                     : bootytrap::CopyTexture{image, x, y, 0, footprint, true, {0, 0, 0, width, height, 1}};
                 copy.tile_footprint = true;
-                check(list_.copy_texture(copy));
+                check(list_->copy_texture(copy));
                 linear_offset += bootytrap::tile_size_in_bytes;
             }
         }
@@ -253,7 +255,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::CopyTiles(ID3D12Resource* tiled, con
     const auto& region = regions.front();
     const auto tiled_offset = region.first * bootytrap::tile_size_in_bytes;
     const auto bytes = region.count * bootytrap::tile_size_in_bytes;
-    check(list_.copy_buffer(to_linear
+    check(list_->copy_buffer(to_linear
         ? bootytrap::CopyBuffer{linear_id, linear_offset, tiled_id, tiled_offset, bytes, tiled_id}
         : bootytrap::CopyBuffer{tiled_id, tiled_offset, linear_id, linear_offset, bytes, tiled_id}));
 }
@@ -265,7 +267,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTUR
     if (!dst || !src) return check(false);
     bootytrap::CopyTexture copy{location(*dst), x, y, z, location(*src), box != nullptr, {}};
     if (box) copy.box = {box->left, box->top, box->front, box->right, box->bottom, box->back};
-    check(list_.copy_texture(copy));
+    check(list_->copy_texture(copy));
 }
 
 void STDMETHODCALLTYPE GraphicsCommandList::CopyResource(ID3D12Resource* dst, ID3D12Resource* src) {
@@ -279,7 +281,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::CopyResource(ID3D12Resource* dst, ID
         if (FAILED(dst->GetHeapProperties(&properties, nullptr)) ||
             properties.Type != D3D12_HEAP_TYPE_DEFAULT) return check(false);
     }
-    check(list_.copy_resource({resource_id(dst), resource_id(src)}));
+    check(list_->copy_resource({resource_id(dst), resource_id(src)}));
 }
 
 void STDMETHODCALLTYPE GraphicsCommandList::ResolveSubresource(ID3D12Resource* dst, UINT dst_subresource, ID3D12Resource* src,
@@ -296,7 +298,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::ResolveSubresource(ID3D12Resource* d
         note_once("ResolveSubresource refused: integer colour formats cannot be resolved");
         return check(false);
     }
-    check(list_.resolve_subresource({resource_id(dst), dst_subresource, resource_id(src), src_subresource}));
+    check(list_->resolve_subresource({resource_id(dst), dst_subresource, resource_id(src), src_subresource}));
 }
 
 void STDMETHODCALLTYPE GraphicsCommandList::ResolveSubresourceRegion(ID3D12Resource* dst, UINT dst_subresource, UINT x, UINT y,
@@ -317,7 +319,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::ResolveSubresourceRegion(ID3D12Resou
                                                        : bootytrap::d3d12_resolve_mode::average;
     }
     if (rect) region.src_rect = bootytrap::Rect{rect->left, rect->top, rect->right, rect->bottom};
-    check(list_.resolve_subresource({resource_id(dst), dst_subresource, resource_id(src), src_subresource, region}));
+    check(list_->resolve_subresource({resource_id(dst), dst_subresource, resource_id(src), src_subresource, region}));
 }
 
 void STDMETHODCALLTYPE GraphicsCommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE view, const FLOAT color[4], UINT count,
@@ -325,7 +327,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::ClearRenderTargetView(D3D12_CPU_DESC
     d3d12_trace::record("ID3D12GraphicsCommandList::ClearRenderTargetView");
     if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
     if (!view.ptr || !color) return check(false);
-    check(list_.clear_render_target(*reinterpret_cast<const bootytrap::TargetView*>(view.ptr),
+    check(list_->clear_render_target(*reinterpret_cast<const bootytrap::TargetView*>(view.ptr),
                                     {color[0], color[1], color[2], color[3]}, to_rects(count, rects)));
 }
 
@@ -335,15 +337,15 @@ void STDMETHODCALLTYPE GraphicsCommandList::ClearDepthStencilView(D3D12_CPU_DESC
     d3d12_trace::record("ID3D12GraphicsCommandList::ClearDepthStencilView");
     if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
     if (!view.ptr) return check(false);
-    check(list_.clear_depth_stencil(*reinterpret_cast<const bootytrap::TargetView*>(view.ptr), u(flags), depth,
+    check(list_->clear_depth_stencil(*reinterpret_cast<const bootytrap::TargetView*>(view.ptr), u(flags), depth,
                                     stencil, to_rects(count, rects)));
 }
 
 void STDMETHODCALLTYPE GraphicsCommandList::DiscardResource(ID3D12Resource* resource, const D3D12_DISCARD_REGION* region) {
     if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
-    if (!region) return check(list_.discard({resource_id(resource), 0, 0, false, true}));
+    if (!region) return check(list_->discard({resource_id(resource), 0, 0, false, true}));
     if (region->NumRects && !region->pRects) return check(false);
-    check(list_.discard({resource_id(resource), region->FirstSubresource, region->NumSubresources,
+    check(list_->discard({resource_id(resource), region->FirstSubresource, region->NumSubresources,
                          region->NumRects != 0}));
 }
 
@@ -359,7 +361,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::ClearUnorderedAccessViewFloat(D3D12_
 
 void STDMETHODCALLTYPE GraphicsCommandList::OMSetFrontAndBackStencilRef(UINT front, UINT back) {
     d3d12_trace::record("ID3D12GraphicsCommandList8::OMSetFrontAndBackStencilRef");
-    if (list_.closed()) return check(false);
+    if (list_->closed()) return check(false);
     if (defer([=](GraphicsCommandList& l) {
             l.front_stencil_ref_ = front;
             l.back_stencil_ref_ = back;
@@ -428,7 +430,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::ExecuteIndirect(ID3D12CommandSignatu
         draw.mesh = mesh;
         cmd.draw = std::make_shared<const bootytrap::Draw>(std::move(draw));
     }
-    check(list_.execute_indirect(cmd));
+    check(list_->execute_indirect(cmd));
 }
 
 void STDMETHODCALLTYPE GraphicsCommandList::BuildRaytracingAccelerationStructure(
@@ -501,7 +503,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::BuildRaytracingAccelerationStructure
         }
     }
     const std::uint64_t built = cmd.dst_va;
-    const bool recorded = list_.build_acceleration_structure(std::move(cmd));
+    const bool recorded = list_->build_acceleration_structure(std::move(cmd));
     check(recorded);
     if (!recorded) return;
     // The postbuild values of the structure just built, after it (D3D12 orders them after the build).
@@ -510,7 +512,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::BuildRaytracingAccelerationStructure
         info.dest_va = postbuild[i].DestBuffer;
         info.type = static_cast<std::uint32_t>(postbuild[i].InfoType);
         info.sources = {built};
-        const bool ok = list_.acceleration_structure_postbuild(std::move(info));
+        const bool ok = list_->acceleration_structure_postbuild(std::move(info));
         check(ok);
         if (!ok) return;
     }
@@ -525,7 +527,7 @@ void STDMETHODCALLTYPE GraphicsCommandList::EmitRaytracingAccelerationStructureP
     info.dest_va = desc->DestBuffer;
     info.type = static_cast<std::uint32_t>(desc->InfoType);
     info.sources.assign(sources, sources + count);
-    check(list_.acceleration_structure_postbuild(std::move(info)));
+    check(list_->acceleration_structure_postbuild(std::move(info)));
 }
 
 bool GraphicsCommandList::valid_postbuild_info_type(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE type) {
@@ -583,7 +585,7 @@ void GraphicsCommandList::atomic_copy(std::uint32_t bytes, ID3D12Resource* dst, 
     for (UINT i = 0; i < count; ++i)
         copy.dependencies.push_back(
             {resource_id(resources[i]), ranges[i].Subresource, ranges[i].Range.Begin, ranges[i].Range.End});
-    check(list_.atomic_copy(copy));
+    check(list_->atomic_copy(copy));
 }
 
 bool GraphicsCommandList::unordered_access_view(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource* resource,
@@ -748,11 +750,11 @@ void GraphicsCommandList::address(RootState& state, UINT index, std::uint64_t va
 
 bool GraphicsCommandList::defer(std::function<void(GraphicsCommandList&)> run, bool command) {
     if (type_ != D3D12_COMMAND_LIST_TYPE_BUNDLE) return false;
-    if (list_.closed()) {
+    if (list_->closed()) {
         if (command) check(false);
         return true;
     }
-    calls_.push_back({list_.commands().size(), std::move(run)});
+    calls_.push_back({list_->commands().size(), std::move(run)});
     return true;
 }
 
@@ -800,7 +802,7 @@ void GraphicsCommandList::record_dispatch(UINT x, UINT y, UINT z, std::array<std
     argument_array(data);
     bootytrap::Dispatch d{compute_pipeline_, data, x, y, z};
     d.thread_limit = thread_limit;
-    check(list_.dispatch(d));
+    check(list_->dispatch(d));
 }
 
 const std::shared_ptr<const bootytrap::DrawViews>& GraphicsCommandList::draw_views() {
@@ -824,7 +826,7 @@ void GraphicsCommandList::record_draw(bool indexed, UINT count, UINT instances, 
                        scissor_, blend_factor_, front_stencil_ref_, back_stencil_ref_, indexed, count, instances,
                        first, base_vertex, first_instance};
     stamp_quad_sample_mask(draw);
-    check(list_.draw(std::move(draw)));
+    check(list_->draw(std::move(draw)));
 }
 
 }  // namespace comd

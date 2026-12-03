@@ -4,7 +4,9 @@
 #include "d3d12/vk/internal.h"
 #include "memory/write_tracker.h"
 
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <unordered_map>
 
 namespace rt::d3d12 {
@@ -275,6 +277,15 @@ struct DeviceState {
         std::mutex bound_mutex;               // DEBUG: every page bound to title memory, for the residency report
         std::unordered_set<std::uint64_t> bound_pages;
         std::vector<rt::xmem::GpuPageEvent> events;
+        // ASYNC_SUBMIT: page events cut at each held queue operation (stage_window), bound by the flush of the
+        // submission they belong to and no earlier one
+        struct Stage {
+            std::uint64_t id;
+            std::vector<rt::xmem::GpuPageEvent> events;
+        };
+        std::mutex stage_mutex;
+        std::deque<Stage> stages;
+        std::uint64_t stage_id = 0;
         // Opaque binds of shared render targets (Resource::bind_shared_target), made by the next flush
         struct ImageBinds {
             VkImage image;
@@ -378,6 +389,7 @@ struct DeviceState {
     // Binds the page changes since the last call (queue slot 31's and XMem's) into the window on `queue`; the
     // caller holds the submit mutex. Returns the progress value a submit waits for.
     std::uint64_t flush_window(VkQueue queue);
+    std::uint64_t stage_window();
 
     // The shared render targets' binds (window.image_binds) on the window's queue and timeline, so a submission that
     // waits for the window's progress finds them bound

@@ -66,6 +66,31 @@ public:
         }
         poll_cv_.notify_all();
         if (poller_.joinable()) poller_.join();
+        {
+            std::lock_guard lock(submit_mutex_);
+            stop_submit_ = true;
+        }
+        submit_cv_.notify_all();
+        if (submitter_.joinable()) submitter_.join();
+    }
+
+    // ASYNC_SUBMIT: every ExecuteCommandLists is held and only the submit thread releases. Any other thread's pump
+    // (a Signal, a present, the label poller, a finished compile) wakes it instead of recording on the caller.
+    void set_async(bool on) {
+        async_ = on;
+        if (!on) return;
+        std::lock_guard lock(submit_mutex_);
+        if (!submitter_.joinable()) submitter_ = std::thread([this] { submit_loop(); });
+    }
+    bool async() const { return async_; }
+
+    void wake_submitter() {
+        dirty_.store(true, std::memory_order_release);
+        {
+            std::lock_guard lock(submit_mutex_);
+            submit_wake_ = true;
+        }
+        submit_cv_.notify_one();
     }
 
     // Held operations waiting on a label (the console's Wait32/64BitValueX). A label written by a queue has a
@@ -162,6 +187,7 @@ public:
                      poller_started_.load() ? "started" : "never started", (unsigned long long)poller_tid_.load(),
                      polled ? "" : "(never)", polled ? double(now - polled) / 1e6 : 0.0,
                      (unsigned long long)polls_.load());
+        if (async_) std::fprintf(f, "async submit thread %llu\n", (unsigned long long)submitter_tid_.load());
     }
 
     // true when no submitted Signal reaches `value` yet. Unknown semaphores are satisfied.
@@ -231,6 +257,7 @@ public:
     // whose held work is all gone.
     void pump_ready() {
         if (!any_held() && barrier_count_.load(std::memory_order_acquire) == 0) return;
+        if (async_ && !is_submitter()) return wake_submitter();
         dirty_.store(true, std::memory_order_release);
         if (in_pump()) return;  // a release on this thread submitted a Signal: the running pass will go again
         for (;;) {
@@ -300,6 +327,31 @@ private:
         }
     }
 
+    // The submit thread: pumps when woken, and every 2 ms while anything is held (a pump that found the release lock
+    // taken, or a queue's state lock busy, leaves dirty_ set without a wake of its own)
+    void submit_loop() {
+        submitter_tid_.store(thread_id());
+        is_submitter() = true;
+        std::unique_lock lock(submit_mutex_);
+        for (;;) {
+            if (any_held() || barrier_count_.load(std::memory_order_acquire) > 0)
+                submit_cv_.wait_for(lock, std::chrono::milliseconds(2), [this] { return stop_submit_ || submit_wake_; });
+            else
+                submit_cv_.wait(lock, [this] { return stop_submit_ || submit_wake_; });
+            if (stop_submit_) return;
+            submit_wake_ = false;
+            lock.unlock();
+            dirty_.store(true, std::memory_order_release);
+            pump_ready();
+            lock.lock();
+        }
+    }
+
+    static bool& is_submitter() {
+        static thread_local bool submitter = false;
+        return submitter;
+    }
+
     bool stop_requested() {
         std::lock_guard lock(poll_mutex_);
         return stop_poll_;
@@ -363,6 +415,12 @@ private:
     std::atomic<bool> pump_requested_{false};
     bool stop_poll_ = false;
     std::thread poller_;
+    bool async_ = false;  // set once, before any queue exists
+    std::mutex submit_mutex_;
+    std::condition_variable submit_cv_;
+    bool submit_wake_ = false, stop_submit_ = false;
+    std::thread submitter_;
+    std::atomic<std::uint64_t> submitter_tid_{0};
     // For the state report
     std::uint64_t report_token_ = 0;
     std::atomic<bool> poller_started_{false};

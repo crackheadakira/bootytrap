@@ -193,7 +193,9 @@ public:
                  const D3D12_COMMAND_QUEUE_DESC& desc, const QueueClock& clock, std::shared_ptr<void> queue_lease)
         : desc_(desc), context_(context), queue_lease_(std::move(queue_lease)),
           queue_(context, queue, family, queue_kind_for(desc.Type)),
-          vk_queue_(queue), family_(family), clock_(clock) {}
+          vk_queue_(queue), family_(family), clock_(clock) {
+        queue_.set_async(context.holds().async());
+    }
 
     ~CommandQueue() override {
         if (!stamp_.pool) return;
@@ -221,6 +223,7 @@ public:
         std::lock_guard lock(mutex_);
         std::vector<const bootytrap::CommandList*> recorded;
         std::vector<const GraphicsCommandList*> graphics;
+        std::vector<std::shared_ptr<const bootytrap::CommandList>> owners;
         for (UINT i = 0; i < count; ++i) {
             const GraphicsCommandList* list = GraphicsCommandList::from(lists[i]);
             if (!list || list->type() == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
@@ -245,12 +248,13 @@ public:
                 return;
             }
             recorded.push_back(&list->commands());
+            owners.push_back(list->shared_commands());
             graphics.push_back(list);
         }
         for (const GraphicsCommandList* list : graphics)
             for (const std::uint64_t block : list->argument_blocks()) sync_title_mirror(block, CommandAllocator::kArgumentBlock);
         bootytrap::unresolved_what().clear();  // an empty reason: an exit not named yet
-        last_result_ = queue_.execute(recorded, [&graphics] { return pin_lists(graphics); });
+        last_result_ = queue_.execute(recorded, [&graphics] { return pin_lists(graphics); }, owners.data());
         d3d12_trace::record(method, last_result_ == bootytrap::ReplayResult::success ? "ok" : "failed");
         if (last_result_ != bootytrap::ReplayResult::success)
             BT_WARN("d3d12", "ExecuteCommandLists failed: %s%s%s (at command %zu, Command kind %zu); "

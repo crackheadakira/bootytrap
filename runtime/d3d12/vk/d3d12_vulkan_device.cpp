@@ -209,6 +209,10 @@ Device::Device(const VulkanDeviceInfo& info) {
                                                                   info.buffer_device_address);
     bootytrap::memory_report::install(state_.context->vk.vkAllocateMemory, state_.context->vk.vkFreeMemory,
                                       state_.memory);
+    if (sw::get(sw::ASYNC_SUBMIT)) {
+        state_.context->holds().set_async(true);
+        BT_INFO("d3d12", "async submit: ExecuteCommandLists are recorded and submitted on the submit thread\n");
+    }
     if (info.physical && state_.format_properties) {
         state_.context->set_color_attachment_format(
             [physical = info.physical, get_props = state_.format_properties](VkFormat format) {
@@ -560,6 +564,8 @@ bool Device::attach_window() {
     state_.context->set_arena(arena.buffer, arena.size);
     state_.context->set_window_buffers(window.buffers, DeviceState::Window::kBuffer);
     state_.context->set_window_flush([this](VkQueue queue) { return state_.flush_window(queue); }, window.progress);
+    if (state_.context->holds().async())
+        state_.context->set_window_stage([this] { return state_.stage_window(); });
     const bool listening = rt::d3d12_xs::listen_gpu_pages();
     BT_INFO("d3d12", "GPU window: heap_base 0x%llx, arena bound at [0, 0x%llx)%s\n",
                  static_cast<unsigned long long>(window.base), static_cast<unsigned long long>(window.arena_bound),

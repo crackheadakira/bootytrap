@@ -175,6 +175,7 @@ SWITCH(SHADERS, str, "", shaders, "Translated shader folder (default from shader
 SWITCH(BINDLESS_IDLE_WAIT, flag, "0", queue, "Restore the vkDeviceWaitIdle when the bindless set changes (comparison)")
 SWITCH(SYNC_TEXTURE_FILL, flag, "0", queue, "Fill new title textures on the creating thread instead of workers")
 SWITCH(GPU_DETILE, flag, "1", queue, "Detile console-tiled 2D title textures on the GPU (vulkan_title_detile.h) instead of on the CPU; 0: the CPU detile")
+SWITCH(ASYNC_SUBMIT, flag, "0", queue, "ExecuteCommandLists, Signal and Wait only queue their work and return; one submit thread records and submits it in call order (the title's submit thread no longer waits for our replay)")
 SWITCH(SYNC_UPLOADS, flag, "0", queue, "Run uploads in line instead of deferring them into the submission")
 SWITCH(VK_GRAPHICS_FAMILY_ONLY, flag, "0", queue, "Test: every D3D12 queue in the graphics family")
 SWITCH(VK_MAX_QUEUES_PER_FAMILY, u64, "16", queue, "Test: at most N Vulkan queues per family (1..16)")
