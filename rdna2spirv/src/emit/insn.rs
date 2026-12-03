@@ -57,6 +57,10 @@ pub fn lower(l: &mut Lower, _b: usize, _i: usize, inst: &Inst, guard: Option<Boo
     if SKIPPED.contains(&name) {
         return;
     }
+    if !l.desc_wanted.is_empty() {
+        l.cur_reads.clone_from(&inst.reads);
+        l.cur_writes.clone_from(&inst.writes);
+    }
     l.coherent_load = name.contains("load")
         && match &inst.fields {
             Fields::Smem { cache, .. }
@@ -191,6 +195,10 @@ impl Lower<'_> {
     }
 
     fn write_s(&mut self, code: u8, x: Id) -> R {
+        if let Some(words) = &mut self.smem_capture {
+            words.push((code, x));
+            return Ok(());
+        }
         match code {
             NULL => Ok(()),
             0..=127 => {
@@ -1126,7 +1134,7 @@ fn mul_hi(l: &mut Lower, a: Id, b: Id, signed: bool) -> Id {
 
 // tools/rdna2spirv.py scalar_load: dword i at (base & ~3) + (sOFF & ~3) + (IMM & ~3) + 4i, s_buffer_load bounded per
 // dword by NUM_RECORDS (times the stride when it is not 0), out of range 0 and memory not read
-fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
+pub(super) fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     let Fields::Smem {
         data,
         base,
@@ -1193,7 +1201,8 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     let lo4 = l.uop(Op::BitwiseAnd, &[lo, m]);
     let addr = join64(l, lo4, hi);
     if sbuf {
-        return s_buffer_load(l, &base, soffset, offset as u32, addr, word1, dcode, n);
+        s_buffer_load(l, &base, soffset, offset as u32, addr, word1, dcode, n)?;
+        return l.desc_fill(dcode, n);
     }
     let imm = i64::from(offset) & !3;
     let off64 = match soffset {
@@ -1236,6 +1245,7 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     for (i, v) in vals.into_iter().enumerate() {
         l.write_s(dcode + i as u8, v)?;
     }
+    l.desc_fill(dcode, n)?;
     Ok(())
 }
 

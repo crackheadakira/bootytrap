@@ -1,5 +1,7 @@
+use std::collections::{HashMap, HashSet};
+
 use victory_shader::gfx10::{Fields, Operand};
-use victory_shader::ir::{Inst, Reg};
+use victory_shader::ir::{Inst, Reg, Value};
 use victory_shader::structure::Bool;
 
 use super::compute::Lower;
@@ -143,6 +145,26 @@ fn decode(inst: &Inst) -> Result<Img, &'static str> {
     })
 }
 
+/// The register values of a scalar load's base: the 64-bit table pointer of s_load, the first two V# words of
+/// s_buffer_load (its base address)
+fn smem_base(inst: &Inst) -> Option<Vec<Value>> {
+    let Fields::Smem { base: Operand::Scalar { code, .. }, .. } = &inst.fields else {
+        return None;
+    };
+    let name = inst.name();
+    if !(name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword")) {
+        return None;
+    }
+    range_values(&inst.reads, *code, 2)
+}
+
+/// The values s`base`..s`base + n` hold in `regs` (an instruction's reads or writes), when all are there
+fn range_values(regs: &[(Reg, Value)], base: u8, n: u8) -> Option<Vec<Value>> {
+    (base..base + n)
+        .map(|c| regs.iter().find(|&&(r, _)| r == Reg::S(c)).map(|&(_, v)| v))
+        .collect()
+}
+
 impl Lower<'_> {
     pub(super) fn sint(&mut self) -> Id {
         self.m.int(32, true)
@@ -272,8 +294,247 @@ impl Lower<'_> {
         var
     }
 
-    /// The bindless index of a T# (8 words) or S# (4 words, the rest all ones), the same in every lane
-    fn desc_index(&mut self, o: &Operand, n: u8) -> R<Id> {
+    /// The register values of every descriptor an image instruction reads
+    pub(super) fn desc_wanted_setup(&mut self, p: &victory_shader::ir::Program) {
+        for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+            let Fields::Image { rsrc, sampler, .. } = &inst.fields else {
+                continue;
+            };
+            let ranges = [(Some(*rsrc), 8), (*sampler, 4)];
+            for (o, n) in ranges {
+                if let Some(Operand::Scalar { code, .. }) = o
+                    && code < 100
+                    && let Some(values) = range_values(&inst.reads, code, n)
+                {
+                    self.desc_wanted.insert(values);
+                }
+            }
+        }
+    }
+
+    /// After a scalar load into s`first`.. (`n` words): the lookup of each descriptor an image instruction reads
+    /// exactly as loaded here, where the console loads it (mostly ahead of the loops using it), not at every use
+    pub(super) fn desc_fill(&mut self, first: u8, n: u8) -> R {
+        if self.desc_wanted.is_empty() || self.smem_capture.is_some() {
+            return Ok(());
+        }
+        for k in [8u8, 4] {
+            for base in first..=(first + n).saturating_sub(k) {
+                let Some(values) = range_values(&self.cur_writes, base, k) else {
+                    continue;
+                };
+                if !self.desc_wanted.contains(&values) || self.desc_fills.contains_key(&values) {
+                    continue;
+                }
+                let o = Operand::Scalar { code: base, dwords: k };
+                let words = self.desc_words(&o, k)?;
+                let r = self.desc_lookup(words);
+                let var = self.m.id();
+                let ptr = self.m.pointer(StorageClass::Function, self.t.uint);
+                self.fn_vars.push((var, ptr, None));
+                self.m.emit(Op::Store, &[var, r]);
+                self.desc_fills.insert(values, var);
+            }
+        }
+        Ok(())
+    }
+
+    /// The scalar loads to look up once per loop entry instead of every iteration (the D3D12 rule the console
+    /// compiler relies on: descriptors an in-flight dispatch reads do not change). A load qualifies when it writes
+    /// a descriptor an image instruction reads, every register it reads holds a value from outside the loop (so
+    /// the same address each iteration) and its block runs on every iteration once the loop is entered (it
+    /// dominates the loop's latches and exits): the early load reads nothing the console would not.
+    pub(super) fn desc_hoist_setup(&mut self, p: &victory_shader::ir::Program) {
+        use victory_shader::ir::Exit;
+        if self.desc_wanted.is_empty() {
+            return;
+        }
+        let nb = p.blocks.len();
+        let mut succs = vec![Vec::new(); nb];
+        for (b, blk) in p.blocks.iter().enumerate() {
+            match blk.exit {
+                Exit::Jump(t) => succs[b].push(t),
+                Exit::Branch { taken, not_taken } => {
+                    succs[b].push(taken);
+                    if not_taken != taken {
+                        succs[b].push(not_taken);
+                    }
+                }
+                Exit::End | Exit::Indirect => {}
+            }
+        }
+        // Dominators, iteratively in block order (block 0 the entry)
+        let all: Vec<bool> = vec![true; nb];
+        let mut dom: Vec<Vec<bool>> = (0..nb)
+            .map(|b| if b == 0 { (0..nb).map(|x| x == 0).collect() } else { all.clone() })
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in 1..nb {
+                let mut d = all.clone();
+                let mut any = false;
+                for &q in &p.blocks[b].preds {
+                    any = true;
+                    for x in 0..nb {
+                        d[x] &= dom[q][x];
+                    }
+                }
+                if !any {
+                    d = vec![false; nb];
+                }
+                d[b] = true;
+                if d != dom[b] {
+                    dom[b] = d;
+                    changed = true;
+                }
+            }
+        }
+        // Where each value is defined: a phi or an instruction's write; program inputs are outside every loop
+        let mut def: HashMap<Value, usize> = HashMap::new();
+        for (b, blk) in p.blocks.iter().enumerate() {
+            for ph in &blk.phis {
+                def.insert(ph.value, b);
+            }
+            for inst in &blk.insts {
+                for &(_, v) in &inst.writes {
+                    def.insert(v, b);
+                }
+            }
+        }
+        for h in 0..nb {
+            let latches: Vec<usize> = p.blocks[h].preds.iter().copied().filter(|&q| dom[q][h]).collect();
+            if latches.is_empty() {
+                continue;
+            }
+            let mut body = vec![false; nb];
+            body[h] = true;
+            let mut work = latches.clone();
+            while let Some(b) = work.pop() {
+                if !body[b] {
+                    body[b] = true;
+                    work.extend(p.blocks[b].preds.iter().copied());
+                }
+            }
+            let exiting: Vec<usize> = (0..nb)
+                .filter(|&b| body[b] && (succs[b].is_empty() || succs[b].iter().any(|&t| !body[t])))
+                .collect();
+            let mut sites = Vec::new();
+            // Blocks that run whenever the loop is entered: those dominating the header, and those in the loop
+            // dominating its latches and exits. A table pointer one of them loads through is a valid pointer.
+            let every = |b: usize| {
+                dom[h][b] && !body[b] || body[b] && latches.iter().chain(&exiting).all(|&x| dom[x][b])
+            };
+            let mut valid_bases: HashSet<Vec<Value>> = HashSet::new();
+            for b in (0..nb).filter(|&b| every(b) || dom[h][b]) {
+                if !every(b) {
+                    continue;
+                }
+                for inst in &p.blocks[b].insts {
+                    if let Some(v) = smem_base(inst) {
+                        valid_bases.insert(v);
+                    }
+                }
+            }
+            for b in (0..nb).filter(|&b| body[b]) {
+                let always = every(b);
+                for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                    let name = inst.name();
+                    if !(name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword")) {
+                        continue;
+                    }
+                    let outside = inst.reads.iter().all(|(_, v)| def.get(v).is_none_or(|&d| !body[d]));
+                    let feeds = inst.writes.iter().any(|&(r, _)| {
+                        let Reg::S(c) = r else { return false };
+                        [8u8, 4]
+                            .iter()
+                            .any(|&k| range_values(&inst.writes, c, k).is_some_and(|vs| self.desc_wanted.contains(&vs)))
+                    });
+                    let safe = always || smem_base(inst).is_some_and(|v| valid_bases.contains(&v));
+                    if outside && feeds && safe {
+                        sites.push((b, i));
+                    }
+                }
+            }
+            if !sites.is_empty() {
+                self.desc_hoists.insert(h, sites);
+            }
+        }
+    }
+
+    /// At a loop header, once per entry: the hoisted scalar loads, run ahead without writing registers, and their
+    /// lookups; the loads' own places then take the index (desc_fills)
+    pub(super) fn desc_hoist_emit(&mut self, flag: Id, h: usize) {
+        let Some(sites) = self.desc_hoists.get(&h).cloned() else {
+            return;
+        };
+        let p = self.p;
+        let done = self.m.value(Op::Load, self.t.bool, &[flag]);
+        let done = self.first_lane_value(self.t.bool, done);
+        let (run, end) = (self.m.id(), self.m.id());
+        self.m
+            .emit(Op::SelectionMerge, &[end, SelectionControl::None.word()]);
+        self.m.emit(Op::BranchConditional, &[done, end, run]);
+        self.m.emit(Op::Label, &[run]);
+        self.scope_enter();
+        for (b, i) in sites {
+            let inst = &p.blocks[b].insts[i];
+            let wanted: Vec<(u8, u8, Vec<Value>)> = inst
+                .writes
+                .iter()
+                .filter_map(|&(r, _)| if let Reg::S(c) = r { Some(c) } else { None })
+                .flat_map(|c| [(c, 8u8), (c, 4u8)])
+                .filter_map(|(c, k)| range_values(&inst.writes, c, k).map(|vs| (c, k, vs)))
+                .filter(|(_, _, vs)| self.desc_wanted.contains(vs) && !self.desc_fills.contains_key(vs))
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            self.coherent_load = match &inst.fields {
+                Fields::Smem { cache, .. } => cache.glc,
+                _ => false,
+            };
+            self.smem_capture = Some(Vec::new());
+            let ok = super::insn::smem(self, inst, inst.name());
+            let words = self.smem_capture.take().unwrap_or_default();
+            if ok.is_err() {
+                continue;
+            }
+            for (base, k, vs) in wanted {
+                let mut w = [0; 8];
+                let mut whole = true;
+                for (j, slot) in w.iter_mut().enumerate() {
+                    *slot = if (j as u8) < k {
+                        match words.iter().find(|&&(c, _)| c == base + j as u8) {
+                            Some(&(_, x)) => x,
+                            None => {
+                                whole = false;
+                                0
+                            }
+                        }
+                    } else {
+                        self.u(u32::MAX)
+                    };
+                }
+                if !whole {
+                    continue;
+                }
+                let r = self.desc_lookup(w);
+                let var = self.m.id();
+                let ptr = self.m.pointer(StorageClass::Function, self.t.uint);
+                self.fn_vars.push((var, ptr, None));
+                self.m.emit(Op::Store, &[var, r]);
+                self.desc_fills.insert(vs, var);
+            }
+        }
+        let yes = self.bk(true);
+        self.m.emit(Op::Store, &[flag, yes]);
+        self.m.emit(Op::Branch, &[end]);
+        self.m.emit(Op::Label, &[end]);
+        self.scope_exit();
+    }
+
+    fn desc_words(&mut self, o: &Operand, n: u8) -> R<[Id; 8]> {
         let mut words = [0; 8];
         for (k, w) in words.iter_mut().enumerate() {
             *w = if (k as u8) < n {
@@ -282,8 +543,12 @@ impl Lower<'_> {
                 self.u(u32::MAX)
             };
         }
+        Ok(words)
+    }
+
+    fn desc_lookup(&mut self, words: [Id; 8]) -> Id {
         if let Some(&x) = self.desc_cache.get(&words) {
-            return Ok(x);
+            return x;
         }
         let f = match self.desc_fn {
             Some(f) => f,
@@ -297,6 +562,29 @@ impl Lower<'_> {
         ops.extend_from_slice(&words);
         let r = self.op(Op::FunctionCall, self.t.uint, &ops);
         let r = self.broadcast_first(r);
+        self.desc_cache.insert(words, r);
+        r
+    }
+
+    /// The bindless index of a T# (8 words) or S# (4 words, the rest all ones), the same in every lane: the one
+    /// its scalar load looked up when the registers still hold exactly what it loaded (SSA values: nothing wrote
+    /// them since, on any path), else looked up here
+    fn desc_index(&mut self, o: &Operand, n: u8) -> R<Id> {
+        let words = self.desc_words(o, n)?;
+        if let Some(&x) = self.desc_cache.get(&words) {
+            return Ok(x);
+        }
+        let filled = match *o {
+            Operand::Scalar { code, .. } => {
+                range_values(&self.cur_reads, code, n).and_then(|v| self.desc_fills.get(&v).copied())
+            }
+            _ => None,
+        };
+        let Some(var) = filled else {
+            return Ok(self.desc_lookup(words));
+        };
+        let kept = self.m.value(Op::Load, self.t.uint, &[var]);
+        let r = self.first_lane_value(self.t.uint, kept);
         self.desc_cache.insert(words, r);
         Ok(r)
     }

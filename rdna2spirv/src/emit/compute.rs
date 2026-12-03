@@ -91,6 +91,18 @@ pub struct Lower<'a> {
     pub(super) desc_map: Option<Id>,
     /// The read-only physical-buffer view s_load reads through: (pointer to the block, pointer to one word)
     pub(super) smem_view: Option<(Id, Id)>,
+    /// Descriptors image instructions read, as the register values of each (8 for a T#, 4 for an S#): an s_load or
+    /// s_buffer_load writing exactly one looks it up there, as the console loads it (image.rs desc_fill)
+    pub(super) desc_wanted: HashSet<Vec<Value>>,
+    /// Those looked up: the variable holding the index
+    pub(super) desc_fills: HashMap<Vec<Value>, Id>,
+    /// Per loop header block: the scalar loads in its loop to look up once on entry (image.rs desc_hoist_setup)
+    pub(super) desc_hoists: HashMap<usize, Vec<(usize, usize)>>,
+    /// While a hoisted load runs ahead of its place: the words it loads, by register, instead of writing them
+    pub(super) smem_capture: Option<Vec<(u8, Id)>>,
+    /// The instruction being lowered's register reads and writes (only kept while desc_slots is in use)
+    pub(super) cur_reads: Vec<(Reg, Value)>,
+    pub(super) cur_writes: Vec<(Reg, Value)>,
     pub(super) desc_fn: Option<Id>,
     pub(super) fmt_size: Option<Id>,
     pub(super) fmt_desc: Option<Id>,
@@ -363,6 +375,12 @@ pub fn compute_module(
         samplers: None,
         desc_map: None,
         smem_view: None,
+        desc_wanted: HashSet::new(),
+        desc_fills: HashMap::new(),
+        desc_hoists: HashMap::new(),
+        smem_capture: None,
+        cur_reads: Vec::new(),
+        cur_writes: Vec::new(),
         desc_fn: None,
         fmt_size: None,
         fmt_desc: None,
@@ -449,6 +467,10 @@ pub fn compute_module(
         .flat_map(|&b| p.blocks[b].preds.iter().copied().filter(move |&q| q < b))
         .collect();
     l.join_preds.extend(preds);
+    if !emulate {
+        l.desc_wanted_setup(p);
+        l.desc_hoist_setup(p);
+    }
     // padding lanes start with EXEC clear: no block runs every lane of the wave just by being reached uniformly
     if l.pad.is_some() {
         l.lane_whole.iter_mut().for_each(|w| *w = false);
@@ -1862,10 +1884,31 @@ impl Lower<'_> {
             counters.insert(v, var);
             settle.entry(merge).or_default().push((var, regs));
         }
+        // Loops with descriptor lookups to run once per entry: a flag each, cleared again at the loop's merge
+        let mut hoist_flags: HashMap<usize, (Id, usize)> = HashMap::new();
+        let mut hoist_resets: HashMap<usize, Vec<Id>> = HashMap::new();
+        for (v, n) in g.nodes.iter().enumerate() {
+            if let (Merge::Loop { merge, .. }, Origin::Block(h)) = (n.merge, n.origin)
+                && self.desc_hoists.contains_key(&h)
+            {
+                let var = self.m.id();
+                let ptr = self.m.pointer(StorageClass::Function, self.t.bool);
+                let no = self.bk(false);
+                self.fn_vars.push((var, ptr, Some(no)));
+                hoist_flags.insert(v, (var, h));
+                hoist_resets.entry(merge).or_default().push(var);
+            }
+        }
         self.m.emit(Op::Branch, &[labels[g.order[0]]]);
         for &v in &g.order {
             self.m.emit(Op::Label, &[labels[v]]);
             self.new_block();
+            if let Some(flags) = hoist_resets.get(&v) {
+                let no = self.bk(false);
+                for &f in flags {
+                    self.m.emit(Op::Store, &[f, no]);
+                }
+            }
             if let Some(loops) = settle.get(&v) {
                 for (var, regs) in loops.clone() {
                     self.settle_loop(var, &regs);
@@ -1890,6 +1933,9 @@ impl Lower<'_> {
                 self.m.emit(Op::Branch, &[body]);
                 self.m.emit(Op::Label, &[body]);
                 self.new_block();
+                if let Some(&(flag, h)) = hoist_flags.get(&v) {
+                    self.desc_hoist_emit(flag, h);
+                }
             }
             let branch_of = match n.origin {
                 Origin::Block(b) => {
