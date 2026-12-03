@@ -157,6 +157,13 @@ void note_outside_slabs(std::uint64_t va, std::uint64_t size) {
 }
 
 void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
+    // TITLE_SYNC=auto between checks: every GPU-visible range is slab-backed, so there is nothing to copy or note (the
+    // subrender workers reach here for copy sources and root views while recording, sp577: ~2 ms of each)
+    if (!title_sync_now()) return;
+    sync_title_mirror_always(va, size);
+}
+
+void sync_title_mirror_always(std::uint64_t va, std::uint64_t size) {
     if (!va || !size) return;
     note_referenced(va, size);
     // Slab memory: the window shows the title's own bytes at its VAs, so only a mirror with a buffer of its own
