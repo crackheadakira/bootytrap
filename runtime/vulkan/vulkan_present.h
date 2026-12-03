@@ -25,6 +25,7 @@
 // and a present that asks for it is queued in that mode alone. Without the extension, or without either mode, a
 // request is ignored and the frame waits for the vblank.
 
+#include "diag/submit_timeline.h"
 #include "vulkan/vulkan_backend.h"
 #include "vulkan/vulkan_memory.h"
 #include "vulkan/vulkan_present_compose.h"
@@ -230,6 +231,7 @@ public:
     // `tear` (only with vsync): queue the present in tear_mode() instead of FIFO when the swapchain can, so a frame
     // that missed its vblank is shown at once; last_present_tore() says whether it was.
     VkResult present(ResourceId source, bool vsync, const PresentRect* source_rect = nullptr, bool tear = false) {
+        if (submit_timeline::on()) submit_timeline::line("present\t%lld\n", (long long)submit_timeline::now_ns());
         ResourceBinding binding;
         {
             std::shared_lock lock(context_.resource_mutex_);  // the resource table (vulkan_backend.h)

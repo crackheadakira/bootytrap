@@ -121,6 +121,19 @@ inline std::optional<VulkanQueue::Deferred> VulkanQueue::run(Deferred& op) {
         ~StageLimit() { window_stage_limit = before; }
     } stage_limit;
     window_stage_limit = op.window_stage;
+    struct TimelineCall {
+        std::int64_t call = submit_timeline::t_call_ns;
+        std::uint8_t reason = submit_timeline::t_reason;
+        ~TimelineCall() {
+            submit_timeline::t_call_ns = call;
+            submit_timeline::t_reason = reason;
+        }
+    } timeline_call;
+    if (submit_timeline::on()) {
+        submit_timeline::t_call_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         op.held_at.time_since_epoch()).count();
+        submit_timeline::t_reason = op.hold_reason;
+    }
     switch (op.kind) {
     case Deferred::Kind::batch: {
         if (op.label_wait) label_trace_await(op.label_wait->address, false);
@@ -211,6 +224,9 @@ inline bool VulkanQueue::release_ready() {
                 ~Running() { q.context_.holds().held_changed(-1); }
             } running{*this};
             unheld(op);
+            op.hold_reason = op.label_wait ? submit_timeline::label
+                             : !op.compiles.empty() ? submit_timeline::compile
+                                                    : submit_timeline::order;
             if (op.label_wait) {
                 const double ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - op.held_at).count();

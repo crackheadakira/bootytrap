@@ -407,6 +407,9 @@ public:
     // VkPhysicalDeviceLimits::timestampPeriod (nanoseconds per tick), or 0 when the queue writes no timestamps
     // (timestampValidBits 0). Set by the device before any queue uses it.
     double timestamp_period() const { return timestamp_period_; }
+    // vkGetCalibratedTimestamps(KHR|EXT) with the DEVICE and QueryPerformanceCounter domains, when the device has
+    // them (GPU_TIME=timeline maps GPU ticks onto CPU time with it)
+    PFN_vkGetCalibratedTimestampsKHR calibrated_timestamps = nullptr;
     void set_timestamp_period(double period) { timestamp_period_ = period; }
     // True where a timestamp resolve must be ordered explicitly after the timestamps it copies (MoltenVK on Apple
     // GPUs, docs/d3d12_vulkan.md section 4.6). Set by the device before any queue uses it.

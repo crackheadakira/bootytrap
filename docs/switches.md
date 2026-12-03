@@ -53,7 +53,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_GPU_MARKERS_LISTS` | flag | `0` | GPU markers only at the start and end of each list, none per command: the device-lost report names the lists each queue had started (for faults the per-command writes hide) |
 | `BOOTYTRAP_GPU_MARKERS_TOP` | flag | `0` | GPU markers written when each command is issued (top of pipe), not when it finishes: breadcrumbs without an end-of-pipe event per command; the device-lost report then names issued commands |
 | `BOOTYTRAP_GPU_MARKERS_WRITES` | flag | `1` | With GPU markers, write the breadcrumbs on the GPU (0: all marker bookkeeping and watch threads on the CPU, no GPU writes; the device-lost report then knows nothing) |
-| `BOOTYTRAP_GPU_TIME` | str | unset | GPU timestamps: 1 = per command buffer, draws = also at every command boundary |
+| `BOOTYTRAP_GPU_TIME` | str | unset | GPU timestamps: 1 = per command buffer, draws = also at every command boundary, timeline = per command buffer with the title's call, record and submit times, hold reasons and presents in CAPTURE_DIR\timeline.tsv (tools/profiling/submit_timeline.py) |
 | `BOOTYTRAP_GPU_TIME_LOG_MS` | f64 | `50` | With GPU_TIME, log command buffers that ran at least this many ms on the GPU |
 | `BOOTYTRAP_HEAP_DIFF` | flag | `0` | Debug builds: every 300th submit, log placed-heap slots differing from the arena |
 | `BOOTYTRAP_HITCH_MS` | u64 | `0` | Print thread stacks when no frame was presented for this many ms (0 off) |
