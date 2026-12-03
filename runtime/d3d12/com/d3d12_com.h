@@ -415,6 +415,8 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
 
 // Copies [va, va + size) of a mirrored title-placed buffer from the title's pages into the memory the GPU reads.
 void sync_title_mirror(std::uint64_t va, std::uint64_t size);
+// The same whatever TITLE_SYNC says: for a read that may be outside the slabs (a title texture the GPU detiles)
+void sync_title_mirror_always(std::uint64_t va, std::uint64_t size);
 // The window binds (or copies) the mapped pages of [va, va + size) at its next flush, for the GPU to read them there
 void note_referenced(std::uint64_t va, std::uint64_t size);
 // TITLE_SYNC=auto: whether the title memory syncs run now. They find nothing to copy while all GPU-visible title memory

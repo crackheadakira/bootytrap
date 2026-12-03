@@ -340,7 +340,9 @@ void table_reach(Probe* self, Probe::Bound& bound) {
         t.count = std::max(t.count, need);
         if (exact_tables() && need < kMinTableDescriptors) check_table_extent(self, t, sgpr, need, extents[sgpr]);
     }
-    if (exact_buffers()) note_table_buffers(self, bound);
+    // the offsets serve only the submit's buffer scan, which TITLE_SYNC=auto skips between checks (an unreached table
+    // is scanned whole on a check, so leaving them out stays on the safe side)
+    if (exact_buffers() && d3d12::title_sync_now()) note_table_buffers(self, bound);
 }
 
 // DEBUG (BOOTYTRAP_CAPTURE_DISPATCH, see VulkanQueue::capture_and_stop): the first time a dispatch of the captured

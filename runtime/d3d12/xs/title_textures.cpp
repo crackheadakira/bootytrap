@@ -689,7 +689,7 @@ bool gpu_detile_texture(const TitleTexture& t) {
     // A texture in the GPU-only view (slot 31) has its pages bound at its VA in the window, on reference; any other
     // is the title's memory at its VA
     if (t.gpu_pages.empty()) {
-        d3d12::sync_title_mirror(t.va, t.size);
+        d3d12::sync_title_mirror_always(t.va, t.size);
     } else {
         gpu_view_bind_direct(t.va, t.size);
         d3d12::note_referenced(t.va, t.size);
