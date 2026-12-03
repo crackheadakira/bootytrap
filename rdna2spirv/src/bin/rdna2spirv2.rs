@@ -464,6 +464,9 @@ fn main() {
     if argv.iter().any(|a| a == "--raw-descriptors") {
         rdna2spirv::emit::set_raw_descriptors(true);
     }
+    if argv.iter().any(|a| a == "--arith-lane-bits") {
+        rdna2spirv::emit::set_arith_lane_bits(true);
+    }
     if argv.iter().any(|a| a == "--bvh-native") {
         rdna2spirv::emit::set_bvh_native(true);
     }
@@ -484,7 +487,7 @@ fn main() {
     if let Some(i) = argv.iter().position(|a| a == "--out") {
         let (Some(dir), Some(out)) = (argv.get(1), argv.get(i + 1)) else {
             eprintln!(
-                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--raw-descriptors] [--native-buffers] [--shader-profile portable|rdna]"
+                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--raw-descriptors] [--native-buffers] [--arith-lane-bits] [--shader-profile portable|rdna]"
             );
             std::process::exit(2);
         };
