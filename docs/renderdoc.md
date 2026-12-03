@@ -8,7 +8,8 @@ covers building it, capturing, opening and exporting a capture, and the problems
 
 ## Why a patched RenderDoc
 
-The runtime depends on two Vulkan extensions that stock RenderDoc 1.46 hides from the application:
+The runtime depends on two Vulkan extensions and two private structures that stock RenderDoc 1.46 hides from the
+application:
 
 - **`VK_EXT_map_memory_placed`.** The title memory slabs map GPU memory at the title's own CPU addresses
   (`docs/sparse_gpu_va.md`, "Title memory slabs").
@@ -16,6 +17,11 @@ The runtime depends on two Vulkan extensions that stock RenderDoc 1.46 hides fro
   - Capturing then copied the arena (+4.1 GB GTT) and lost the device (sp424).
 - **`VK_EXT_external_memory_host`.** Title pages the GPU writes are host-pointer imports.
   - Without it, the BVH builder read garbage and the GPU reset (sp426).
+- **The patched RADV's console-layout image structures** (`patches/mesa/0001`): `sType` 0x42545402 on
+  `VkImageCreateInfo` (the swizzle mode) and 0x42545403 on `VkBindImageMemoryInfo` (the image bound at a buffer's
+  address). These are how title textures are sampled in place.
+  - Without them, the layer dropped the structures and the driver refused every in-place texture.
+  - Every streamed texture then became a CPU-filled copy, and loading crawled: 0 frames in 10 s at 153 s (sp582).
 
 `tools/renderdoc/bootytrap-renderdoc.patch` (against RenderDoc tag `v1.46`) changes this:
 
@@ -26,6 +32,7 @@ The runtime depends on two Vulkan extensions that stock RenderDoc 1.46 hides fro
 | diffs persistent coherent maps by a hash per 4 KiB page instead of keeping a full reference copy | the runtime flushes buffer-device-address memory at every submit, and a reference copy doubled RAM use |
 | on replay, packs large initial contents LZ4-compressed in system memory instead of upload buffers (`RDOC_INIT_CACHE`, `RDOC_INIT_REPORT`) | a game-sized capture replays within RAM and VRAM |
 | replays imported memory as ordinary memory, and opaque (binding-only) images the same way they were captured | imports cannot be repeated on replay |
+| copies, unwraps (the buffer handle) and serialises the two console-layout image structures | in-place title textures are created, captured and replayed as in a normal run; replay needs the patched RADV |
 | when converting to XML, drops large buffers from the structured export (`RDOC_SD_BUFFER_MAX`, `RDOC_SD_BUFFER_KEEP`) | `rdc_frame` reads small buffers from the XML+ZIP export without a multi-gigabyte file |
 
 ## Building
@@ -153,4 +160,5 @@ More on `replay`:
 | freeze report during the capture | the freeze watch | `BOOTYTRAP_FREEZE_MS=0` (`RENDERDOC=1` sets it) |
 | qrenderdoc cannot open the capture | the stock library | open it through `tools/renderdoc/qrenderdoc.sh` |
 | an XML export of many GB | every buffer exported | `RDOC_SD_BUFFER_MAX` / `RDOC_SD_BUFFER_KEEP` |
+| `in-place title textures refused by the driver` only under RenderDoc, loading crawls | a layer built before the console-layout image structures were added | rebuild the layer from the current patch; `BOOTYTRAP_TEXTURES_IN_PLACE=0` is the fallback (copies) |
 | a problem that does not show under RenderDoc, or only under it | capturing changes the timing of submissions | compare with a normal run of the same build before chasing it |
