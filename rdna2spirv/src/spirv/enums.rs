@@ -265,6 +265,7 @@ spirv_enum! {
         GroupNonUniform = 61,
         GroupNonUniformBallot = 64,
         DenormPreserve = 4464,
+        DenormFlushToZero = 4465,
         SignedZeroInfNanPreserve = 4466,
         PhysicalStorageBufferAddresses = 5347,
         Sampled1D = 43,
@@ -318,6 +319,7 @@ spirv_enum! {
         DepthReplacing = 12,
         LocalSize = 17,
         DenormPreserve = 4459,
+        DenormFlushToZero = 4460,
         SignedZeroInfNanPreserve = 4461,
     }
 }

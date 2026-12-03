@@ -1282,6 +1282,8 @@ int main(int argc, char** argv) {
                 if (!fcProps.shaderSignedZeroInfNanPreserveFloat64) return "no " + fc;
             } else if (fc == "shaderDenormPreserveFloat16") {
                 if (!fcProps.shaderDenormPreserveFloat16) return "no " + fc;
+            } else if (fc == "shaderDenormFlushToZeroFloat32") {
+                if (!fcProps.shaderDenormFlushToZeroFloat32) return "no " + fc;
             } else {
                 return "unknown float control " + fc;
             }

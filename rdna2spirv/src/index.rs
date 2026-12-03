@@ -43,6 +43,7 @@ struct Module {
     bindings: BTreeSet<u32>,
     zero_inf_nan: BTreeSet<u32>,
     denorm16: bool,
+    ftz32: bool,
     sample_offset: bool,
 }
 
@@ -81,6 +82,8 @@ fn scan(words: &[u32]) -> Module {
                 m.zero_inf_nan.insert(w[2]);
             }
             16 if w.get(1) == Some(&4459) && w.get(2) == Some(&16) => m.denorm16 = true,
+            // OpExecutionMode main DenormFlushToZero 32
+            16 if w.get(1) == Some(&4460) && w.get(2) == Some(&32) => m.ftz32 = true,
             // An Offset image operand on a sample (not a gather): VK_KHR_maintenance8
             87..=90 => {
                 let mask_at = if op == 89 || op == 90 { 5 } else { 4 };
@@ -166,6 +169,9 @@ pub fn entry(path: &str, src: &Source, e: &Emitted, meta: Map<String, Value>) ->
             .collect();
         if module.denorm16 {
             fc.push("shaderDenormPreserveFloat16".into());
+        }
+        if module.ftz32 {
+            fc.push("shaderDenormFlushToZeroFloat32".into());
         }
         put("float_controls", json!(fc));
     }
