@@ -3,6 +3,8 @@
 #include "memory/descriptor_read.h"
 #include "memory/readable.h"
 
+#include <algorithm>
+#include <iterator>
 #include <set>
 
 namespace rt::d3d12_xs {
@@ -244,6 +246,44 @@ void find_va_targets(Probe* self, UINT count, const std::uint64_t* handles, BOOL
     }
 }
 
+// BOOTYTRAP_TABLE_BUFFERS_EXACT (with exact tables): the bound tables' buffer descriptors the submit decodes are the
+// V#s the bound pipeline's buffer instructions load (the index's table_buffers), not every slot; the rest are textures,
+// samplers or stale slots, whose bits decoded as buffers at junk addresses
+bool exact_buffers() {
+    static const bool on = exact_tables() && sw::get(sw::TABLE_BUFFERS_EXACT);
+    return on;
+}
+
+void note_table_buffers(Probe* self, Probe::Bound& bound) {
+    using Table = Probe::Table;
+    if (!bound.params) return;
+    std::shared_ptr<const d3d12::PipelineTableBuffers> buffers;
+    bool looked = false;
+    for (std::uint64_t m = bound.params; m; m &= m - 1) {
+        const unsigned p = unsigned(std::countr_zero(m));
+        Table& t = self->tables[bound.table[p]];
+        if (t.scan == Table::kScanAll || t.scan_pipeline == self->pipeline) continue;
+        t.scan_pipeline = self->pipeline;
+        if (!looked) {
+            buffers = d3d12::pipeline_table_buffers(self->pipeline);
+            looked = true;
+        }
+        const std::uint32_t sgpr = bound.sgpr[p];
+        if (!buffers || sgpr >= 32 || (buffers->all >> sgpr) & 1) {
+            t.scan = Table::kScanAll;
+            t.offsets.clear();
+            continue;
+        }
+        t.scan = Table::kScanOffsets;
+        const auto& add = buffers->offsets[sgpr];
+        if (add.empty()) continue;
+        std::vector<std::uint32_t> merged;
+        merged.reserve(t.offsets.size() + add.size());
+        std::set_union(t.offsets.begin(), t.offsets.end(), add.begin(), add.end(), std::back_inserter(merged));
+        t.offsets.swap(merged);
+    }
+}
+
 // At a draw or dispatch: each bound table is copied at least as far as the bound pipeline's shaders read it at fixed
 // offsets (the index's table_extents), for a shader reading past kMinTableDescriptors. Raised only: draws this list
 // does not see (forwarded slots) may read the same table, so the fallback stays the floor.
@@ -298,6 +338,7 @@ void table_reach(Probe* self, Probe::Bound& bound) {
         t.count = std::max(t.count, need);
         if (exact_tables() && need < kMinTableDescriptors) check_table_extent(self, t, sgpr, need, extents[sgpr]);
     }
+    if (exact_buffers()) note_table_buffers(self, bound);
 }
 
 // DEBUG (BOOTYTRAP_CAPTURE_DISPATCH, see VulkanQueue::capture_and_stop): the first time a dispatch of the captured

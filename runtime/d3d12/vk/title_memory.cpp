@@ -160,8 +160,33 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
 // sp399: the title leaves constants such as 0xbf800000 and 0x13f4ccccd in root view slots its shaders do not read,
 // and the tables' minimum of 64 descriptors reads past what a root signature declares; a flat cap copied the host
 // heap, the layer's own objects and Wine's stacks at those numbers, about 85 GB in 2 minutes
+// GPU_VISIBLE_ONLY: the part of [va, va + cap) the console GPU could read, 0 when none (logged once per allocation,
+// counted in the ledger by owner): a guessed read of CPU-only memory is junk, the shader cannot have meant it
+std::uint64_t gpu_visible_part(std::uint64_t va, std::uint64_t cap, const char* what, const char* who) {
+    const std::uint64_t n = rt::memory::gpu_visible_extent(va, cap);
+    if (n) return n;
+    static auto& skipped = bootytrap::stats::named("title_capped.invisible");
+    skipped.fetch_add(1, std::memory_order_relaxed);
+    bootytrap::copy_ledger::note(bootytrap::copy_ledger::kSkippedInvisible, cap, va);
+    const rt::memory::OwnerInfo owner = rt::memory::title_owner(va);
+    if (owner.owner == rt::memory::Owner::none) return 0;  // unrecorded: never the GPU's, not worth a line each
+    static std::mutex mutex;
+    static std::unordered_set<std::uintptr_t> told;
+    {
+        std::lock_guard lock(mutex);
+        if (told.size() >= 64 || !told.insert(owner.base).second) return 0;
+    }
+    BT_INFO("title memory", "%s at 0x%llx: %s memory 0x%llx..0x%llx%s%s is not GPU memory on the console, not "
+            "copied%s%s\n", what, (unsigned long long)va, rt::memory::owner_name(owner.owner),
+            (unsigned long long)owner.base, (unsigned long long)owner.end, owner.caller ? " from " : "",
+            owner.caller ? rt::shims::module_offset(owner.caller).c_str() : "", *who ? ": " : "", who);
+    return 0;
+}
+
 void sync_title_capped(std::uint64_t va, std::uint64_t cap, const char* what, const char* who) {
     set_sync_reason(what, who);
+    static const bool visible_only = sw::get(sw::GPU_VISIBLE_ONLY);
+    if (visible_only && va && cap && !(cap = gpu_visible_part(va, cap, what, who))) return;
     static const bool clip = sw::get(sw::ROOT_VIEW_CLIP);
     if (!clip) {
         sync_title_mirror(va, cap);

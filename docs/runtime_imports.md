@@ -109,6 +109,16 @@ unsupported 2 MiB mode fails explicitly. Mapped `VirtualAlloc` still requires an
 The default reserve and commit applies only to `XMemVirtualAlloc`. Untagged `VirtualAlloc` calls retain Win32's
 interpretation of those bits.
 
+What the attribute words mean comes from the GDK's `xmem.h` and its graphics memory overview. Only memory
+committed with `XMEM_GRAPHICS` (`0x3`) or `XMEM_GRAPHICS_32BIT_ADDRESS` (`0x7`) is mapped into the console GPU's page
+tables; `XMEM_CPU` (`0x1`) and stock `VirtualAlloc` memory never are. `XMemMapPhysicalPages` takes no protection, so a
+mapping is as visible as its reservation. `XALLOC_ATTRIBUTES` (the `XMemAlloc` word) packs ObjectType:14, PageSize:2,
+AllocatorId:8, Alignment:5, MemoryType:4 (bit 29) and Address32BitMapping:1. MemoryType 0 is `HEAP_CACHEABLE`, CPU
+memory; 1-6 and 0xA-0xC are graphics types; 7-9 are physical. In the retail executable, `XMemAllocDefault`'s
+`0x808000` pools are 2 MB pages of allocator 0x80, MemoryType 0 (CPU heap), and the `0x21` reservation
+(`XMEM_CPU | XMEM_MAPPABLE`) is the stream pool's CPU view. `BOOTYTRAP_GPU_VISIBLE_ONLY` uses this to skip a guessed
+GPU read (a decoded table V#, a root view) of memory the console GPU could not have read.
+
 This is host-backed allocation. `MEM_GRAPHICS` does not reserve from a Vulkan or D3D12 allocation arena. The flag
 values and Win32 rejection were [reported in the RT-217 finding](https://github.com/ItsNotRexed/Leonida/issues/3232#issuecomment-7085092261).
 `xmem_test` verifies the shim registrations, committed memory, protection, size and release. `run_tiny_game_alloc`

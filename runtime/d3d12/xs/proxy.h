@@ -199,7 +199,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                 std::uint32_t probes = 0, n = 0;
                 // Every table the lists bind, once: a table bound in many lists or many times is walked once
                 // (its reads go through the BAR-mapped arena, sp89)
-                std::unordered_map<std::uint64_t, std::uint32_t> tables;
+                std::unordered_map<std::uint64_t, d3d12::TableBufferScan> tables;
                 for (std::uint32_t i = 0; i < count; ++i) {
                     if (list_probe::is_probe(lists[i])) {
                         ++probes;
@@ -234,9 +234,25 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         const_cast<list_probe::Probe*>(probe)->executed = true;
                         static auto& executed = bootytrap::stats::named("lists.executed");
                         executed.fetch_add(1, std::memory_order_relaxed);
-                        for (const auto& [table, count] : probe->tables) {
-                            auto& most = tables[table];
-                            most = std::max<std::uint32_t>(most, count);
+                        for (const auto& t : probe->tables) {
+                            auto [it, fresh] = tables.try_emplace(t.va);
+                            d3d12::TableBufferScan& scan = it->second;
+                            if (fresh) {
+                                scan.table = t.va;
+                                scan.all = t.scan != list_probe::Probe::Table::kScanOffsets;
+                                if (!scan.all) scan.offsets = t.offsets;
+                            } else if (!scan.all) {
+                                if (t.scan != list_probe::Probe::Table::kScanOffsets) {
+                                    scan.all = true;
+                                    scan.offsets.clear();
+                                } else if (!t.offsets.empty()) {
+                                    std::vector<std::uint32_t> merged;
+                                    std::set_union(scan.offsets.begin(), scan.offsets.end(), t.offsets.begin(),
+                                                   t.offsets.end(), std::back_inserter(merged));
+                                    scan.offsets.swap(merged);
+                                }
+                            }
+                            scan.count = std::max<unsigned>(scan.count, t.count);
                         }
                         if (probe->diag) {
                             diag_tables(*probe);
@@ -248,13 +264,13 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                         kept[n++] = reinterpret_cast<std::uint64_t>(lists[i]);
                     }
                 }
-                std::vector<std::pair<std::uint64_t, unsigned>> buffer_tables;
+                std::vector<d3d12::TableBufferScan> buffer_tables;
                 buffer_tables.reserve(tables.size());
-                for (const auto& [table, most] : tables) {
-                    d3d12::sync_table_descriptors(table, most);
+                for (auto& [table, scan] : tables) {
+                    d3d12::sync_table_descriptors(table, scan.count);
                     // as far as its descriptors are copied: FSPX 519dbd1b reads its loop count through descriptor 60,
                     // whose buffer kept stale bytes when only the first 16 were synced (h10-h13)
-                    buffer_tables.push_back({table, most});
+                    buffer_tables.push_back(std::move(scan));
                 }
                 d3d12::sync_tables_buffers(buffer_tables);
                 if (probes) d3d12::diff_placed_heaps();

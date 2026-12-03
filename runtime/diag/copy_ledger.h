@@ -58,6 +58,7 @@ enum Path : int {
     kReadback,          // ReadFromSubresource: GPU data back to the title
     kLabel,             // label values written into title memory on fence completion
     kBvhInstances,      // BVH instance records translated at submit
+    kSkippedInvisible,  // guessed GPU reads of memory the console GPU cannot see, not copied (GPU_VISIBLE_ONLY)
     kPaths,
 };
 
@@ -65,7 +66,8 @@ inline const char* name(int p) {
     static const char* const names[kPaths] = {"arena",          "mirror",         "window_checked", "window_copied",
                                               "window_section", "placed_shadow",  "placed_write",   "table_descriptors",
                                               "table_scan",     "texture_fill",   "texture_sparse", "upload",
-                                              "dstorage",       "readback",       "label",          "bvh_instances"};
+                                              "dstorage",       "readback",       "label",          "bvh_instances",
+                                              "skipped_invisible"};
     return p >= 0 && p < kPaths ? names[p] : "?";
 }
 

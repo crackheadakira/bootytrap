@@ -66,6 +66,13 @@ struct Probe {
     struct Table {
         std::uint32_t va;
         std::uint32_t count;
+        // TABLE_BUFFERS_EXACT: which of its descriptors the submit decodes as buffers. kScanAll until a draw of a
+        // pipeline whose V# offsets are known reaches it (draws this list does not see may read it too), then
+        // kScanOffsets with the union of those offsets; kScanAll for good once a draw's are not known
+        enum : std::uint8_t { kScanUnreached, kScanOffsets, kScanAll };
+        std::uint8_t scan = kScanUnreached;
+        const void* scan_pipeline = nullptr;  // the last pipeline merged in, to skip repeats
+        std::vector<std::uint32_t> offsets;
     };
     std::vector<Table> tables;
     // The table each root parameter has bound now, per bind point: its index in `tables` and the user SGPR its

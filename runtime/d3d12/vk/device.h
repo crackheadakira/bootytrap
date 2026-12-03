@@ -393,7 +393,7 @@ public:
     // what OpenExistingHeapFromAddress gives the same pages, since the CPU keeps writing them.
     HRESULT create_at_host_address(void* address, const D3D12_RESOURCE_DESC& desc, REFIID riid, void** out);
     HRESULT create_in_place_texture(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint64_t va,
-                                    REFIID riid, void** out);
+                                    REFIID riid, void** out, std::uint64_t linear_pitch = 0);
 
     HRESULT STDMETHODCALLTYPE OpenExistingHeapFromFileMapping(HANDLE file_mapping, REFIID, void** out) override;
 

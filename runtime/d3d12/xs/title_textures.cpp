@@ -1112,21 +1112,52 @@ HRESULT create_in_place_title_texture(ID3D12Device* real, const D3D12_RESOURCE_D
                                       REFIID riid, void** out) {
     static const bool enabled = sw::get(sw::TEXTURES_IN_PLACE);
     if (!enabled || !real || !va) return E_NOTIMPL;
+    const std::uint32_t swizzle = title_swizzle(title_desc);
+    // DEBUG: why a linear one stays a copy, the first 32 times
+    const auto refuse_linear = [&](const char* why) {
+        if (swizzle == 0)
+            BT_INFO_FIRST(32, "d3d12_xs", "linear title texture 0x%llx %llux%u format %d mips %u array %u dim %d flags "
+                          "0x%x not in place: %s\n", (unsigned long long)va, (unsigned long long)title_desc.Width,
+                          title_desc.Height, int(title_desc.Format), title_desc.MipLevels, title_desc.DepthOrArraySize,
+                          int(title_desc.Dimension), unsigned(title_desc.Flags), why);
+        return E_NOTIMPL;
+    };
     constexpr std::uint32_t kGpuWritten = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (static_cast<std::uint32_t>(title_desc.Flags) & kGpuWritten || title_desc.SampleDesc.Count > 1) return E_NOTIMPL;
-    const std::uint32_t swizzle = title_swizzle(title_desc);
+    if (static_cast<std::uint32_t>(title_desc.Flags) & kGpuWritten || title_desc.SampleDesc.Count > 1)
+        return refuse_linear("GPU-written or multisampled");
     const bool volume = title_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    if (swizzle != 5 && swizzle != 10) return E_NOTIMPL;
-    if (volume ? swizzle != 5
-               : title_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-                     (swizzle == 10 && title_desc.DepthOrArraySize > 1 && title_desc.MipLevels > 1))
-        return E_NOTIMPL;
+    // Linear (mode 0): one mip of one 2D layer, at the console's row pitch (sp523: linear strips and full-screen
+    // surfaces in the stream pool were refilled from the CPU hundreds of times each)
+    const bool linear = swizzle == 0;
+    if (linear) {
+        if (title_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || title_desc.MipLevels != 1 ||
+            title_desc.DepthOrArraySize != 1)
+            return refuse_linear("not one mip of one 2D layer");
+    } else {
+        if (swizzle != 5 && swizzle != 10) return E_NOTIMPL;
+        if (volume ? swizzle != 5
+                   : title_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                         (swizzle == 10 && title_desc.DepthOrArraySize > 1 && title_desc.MipLevels > 1))
+            return E_NOTIMPL;
+    }
     D3D12_RESOURCE_DESC desc = title_desc;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    const std::uint64_t size = rt::xg::tiled_size(desc, swizzle);
-    if (!size || !(bootytrap::pool_roles::in_gpu_view(va, size) || title_slab_backed(va, size))) return E_NOTIMPL;
-    const HRESULT hr = d3d12::create_in_place_texture(real, desc, swizzle, va, riid, out);
+    std::uint64_t size = 0, pitch = 0;
+    if (linear) {
+        std::uint64_t offset = 0;
+        std::uint32_t row = 0, slice = 0;
+        if (!rt::xg::linear_subresource(title_desc, 0, offset, row, slice, size) || offset)
+            return refuse_linear("no console linear layout");
+        pitch = row;
+        if (const std::uint64_t extent = rt::xg::linear_extent(title_desc)) size = extent;
+    } else {
+        size = rt::xg::tiled_size(desc, swizzle);
+    }
+    if (!size || !(bootytrap::pool_roles::in_gpu_view(va, size) || title_slab_backed(va, size)))
+        return refuse_linear("memory not in the GPU view or on a slab");
+    const HRESULT hr = d3d12::create_in_place_texture(real, desc, swizzle, va, riid, out, pitch);
+    if (FAILED(hr)) refuse_linear("refused by the layer");
     static std::atomic<std::uint64_t> made{0}, refused{0};
     const std::uint64_t n = (SUCCEEDED(hr) ? made : refused).fetch_add(1, std::memory_order_relaxed) + 1;
     if ((n & (n - 1)) == 0)

@@ -887,7 +887,7 @@ constexpr auto kInPlaceBindType = static_cast<VkStructureType>(0x42545403);
 constexpr VkDeviceSize kInPlaceMemoryBytes = 0x10000;
 }  // namespace
 
-HRESULT Resource::create_in_place_image(std::uint32_t swizzle, std::uint64_t va) {
+HRESULT Resource::create_in_place_image(std::uint32_t swizzle, std::uint64_t va, std::uint64_t linear_pitch) {
     auto& vk = device_.context->vk;
     const Format format = device_.texture_format(desc_);
     // Bytes the title wrote that the image reads as they are: no emulated format and no depth
@@ -902,7 +902,18 @@ HRESULT Resource::create_in_place_image(std::uint32_t swizzle, std::uint64_t va)
     VkImageCreateInfo& info = create.info;
     info.usage &= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     InPlaceSwizzle forced{kInPlaceSwizzleType, info.pNext, swizzle};
-    info.pNext = &forced;
+    // Swizzle mode 0, linear: a linear-tiling image (one mip, one layer), its row pitch checked against the console's
+    // below; Vulkan has its own linear tiling, so no forced mode
+    const bool linear = swizzle == 0;
+    if (linear) {
+        if (!linear_pitch || volume || info.mipLevels != 1 || info.arrayLayers != 1) return E_NOTIMPL;
+        info.tiling = VK_IMAGE_TILING_LINEAR;
+        info.usage &= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        info.flags &= ~VkImageCreateFlags(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+        info.pNext = nullptr;  // no format list either: linear images take one format
+    } else {
+        info.pNext = &forced;
+    }
     if (FAILED(device_.check_image_support(info))) return E_NOTIMPL;
     {
         std::lock_guard lock(device_.staging_mutex);
@@ -916,6 +927,18 @@ HRESULT Resource::create_in_place_image(std::uint32_t swizzle, std::uint64_t va)
     if (vk.vkCreateImage(device_.info.device, &info, nullptr, &image) != VK_SUCCESS) return E_NOTIMPL;
     VkMemoryRequirements requirements{};
     vk.vkGetImageMemoryRequirements(device_.info.device, image, &requirements);
+    if (linear) {
+        const VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+        VkSubresourceLayout layout{};
+        vk.vkGetImageSubresourceLayout(device_.info.device, image, &sub, &layout);
+        if (layout.offset != 0 || layout.rowPitch != linear_pitch) {
+            BT_INFO_FIRST(16, "d3d12", "linear title texture %llux%u format %d not in place: driver row pitch %llu, "
+                          "console %llu\n", (unsigned long long)desc_.Width, desc_.Height, int(format.format),
+                          (unsigned long long)layout.rowPitch, (unsigned long long)linear_pitch);
+            vk.vkDestroyImage(device_.info.device, image, nullptr);
+            return E_NOTIMPL;
+        }
+    }
     // Past the end of the stand-in memory: a driver that ignores InPlaceBind refuses the bind
     InPlaceBind at{kInPlaceBindType, nullptr, window.buffers[std::size_t(buffer)], offset};
     VkBindImageMemoryInfo bind{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, &at};
