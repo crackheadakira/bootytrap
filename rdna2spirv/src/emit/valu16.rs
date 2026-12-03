@@ -478,6 +478,22 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             l.write_half(w, h)
         })(),
         // Rounded once to f16 (tools/rdna2spirv.py fma_f16_odd); fmac accumulates into the destination's low half
+        "v_fma_f16" | "v_fmac_f16" if super::native_f16() && !w.v.clamp && !l.round_mode => (|| {
+            let (a, b) = (l.half_h(w, 0)?, l.half_h(w, 1)?);
+            let c = if name == "v_fmac_f16" {
+                let Some(Operand::Vector { reg, .. }) = v.dst else {
+                    return Err(());
+                };
+                let d = l.get(Reg::V(reg));
+                l.bits_to_half(d)
+            } else {
+                l.half_h(w, 2)?
+            };
+            let h = l.half_ty();
+            let r = l.ext(h, Glsl::Fma, &[a, b, c]);
+            let bits = l.half_to_bits(r);
+            l.write_half(w, bits)
+        })(),
         "v_fma_f16" | "v_fmac_f16" => (|| {
             let (a, b) = (l.half_f(w, 0)?, l.half_f(w, 1)?);
             let c = if name == "v_fmac_f16" {
@@ -992,6 +1008,41 @@ impl Lower<'_> {
         }
         if w.v.neg >> k & 1 != 0 {
             f = self.fop(Op::FNegate, &[f]);
+        }
+        Ok(f)
+    }
+
+    pub(super) fn half_ty(&mut self) -> Id {
+        self.need(crate::spirv::enums::Capability::Float16);
+        self.need(crate::spirv::enums::Capability::Int16);
+        self.m.float(16)
+    }
+
+    /// The low 16 bits of a word as an f16 (the console's half register, no conversion)
+    pub(super) fn bits_to_half(&mut self, x: Id) -> Id {
+        let h = self.half_ty();
+        let s = self.m.int(16, false);
+        let n = self.m.value(Op::UConvert, s, &[x]);
+        self.m.value(Op::Bitcast, h, &[n])
+    }
+
+    /// An f16's bits in the low half of a word, the high half zero
+    pub(super) fn half_to_bits(&mut self, f: Id) -> Id {
+        let s = self.m.int(16, false);
+        let n = self.m.value(Op::Bitcast, s, &[f]);
+        self.m.value(Op::UConvert, self.t.uint, &[n])
+    }
+
+    /// Source `k` of a 16-bit op as an f16, with its abs and neg modifiers
+    fn half_h(&mut self, w: &V, k: usize) -> R<Id> {
+        let bits = self.half_src(w, k, true)?;
+        let mut f = self.bits_to_half(bits);
+        let h = self.half_ty();
+        if w.v.abs >> k & 1 != 0 {
+            f = self.ext(h, Glsl::FAbs, &[f]);
+        }
+        if w.v.neg >> k & 1 != 0 {
+            f = self.op(Op::FNegate, h, &[f]);
         }
         Ok(f)
     }

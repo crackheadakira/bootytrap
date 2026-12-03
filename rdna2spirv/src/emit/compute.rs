@@ -635,6 +635,10 @@ pub fn compute_module(
     }
     // f16 denormals kept, as RDNA2 keeps them: a driver may otherwise flush one on its way into f32 (SHADER-526)
     l.m.execution_mode(main, ExecutionMode::DenormPreserve, &[16]);
+    // native f16 arithmetic keeps -0, inf and NaN as the console's (the host may otherwise assume none)
+    if l.caps.contains(&Capability::Float16) {
+        l.m.execution_mode(main, ExecutionMode::SignedZeroInfNanPreserve, &[16]);
+    }
     // f32 denormals flushed by the hardware, as the game's MODE has it for every f32 op (denorm32 = 0, measured on
     // gfx1036, docs/design.md): flush_f32 then emits nothing
     if super::insn::ftz32() {
