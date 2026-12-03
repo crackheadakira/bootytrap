@@ -150,6 +150,7 @@ spirv_enum! {
         GroupNonUniformBroadcastFirst = 338,
         GroupNonUniformBallot = 339,
         GroupNonUniformInverseBallot = 340,
+        GroupNonUniformBallotBitCount = 342,
         TypeImage = 25,
         TypeSampler = 26,
         TypeSampledImage = 27,
@@ -235,6 +236,7 @@ spirv_enum! {
         FindUMsb = 75,
         NMin = 79,
         NMax = 80,
+        NClamp = 81,
         UnpackHalf2x16 = 62,
         SClamp = 45,
     }

@@ -115,6 +115,19 @@ pub fn bvh_native() -> bool {
     BVH_NATIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static MS_WORKGROUP_INDEX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// --ms-workgroup-index: the mesh stage's linear group index as Bootytrap.AMD opcode 9 (WorkgroupIndex, a patched
+/// RADV's nir load_workgroup_index), instead of WorkgroupId, which RADV makes from that index with divisions by
+/// NumWorkgroups for the shader to multiply back together (tools/radv/bootytrap-mesh-index.patch)
+pub fn set_ms_workgroup_index(on: bool) {
+    MS_WORKGROUP_INDEX.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn ms_workgroup_index() -> bool {
+    MS_WORKGROUP_INDEX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static NATIVE_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// --native-buffers: MUBUF/MTBUF loads and stores and s_buffer_load run as the hardware instructions on the console's
@@ -143,14 +156,21 @@ pub enum Native {
     FloatToInt = 8,
     /// v_min / v_max / v_max3 / v_min3_f32 as NMin / NMax without the NaN selects
     FloatMinmax = 16,
+    /// the clamp bit as NClamp(x, 0, 1): NIR fsat, which DX10_CLAMP (RADV's default) runs as the VOP3 clamp, NaN to +0
+    FloatClamp = 32,
+    /// v_mbcnt_lo / hi with a scalar mask as an exclusive ballot bit count (RADV's v_mbcnt), not a lane mask built
+    /// from the lane index
+    LaneCount = 64,
 }
 
-pub const NATIVE_NAMES: [(&str, Native); 5] = [
+pub const NATIVE_NAMES: [(&str, Native); 7] = [
     ("f16_fma", Native::F16Fma),
     ("f16_convert", Native::F16Convert),
     ("float_round", Native::FloatRound),
     ("float_to_int", Native::FloatToInt),
     ("float_minmax", Native::FloatMinmax),
+    ("float_clamp", Native::FloatClamp),
+    ("lane_count", Native::LaneCount),
 ];
 
 static NATIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

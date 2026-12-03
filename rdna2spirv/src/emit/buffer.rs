@@ -316,13 +316,17 @@ impl Lower<'_> {
         for (k, slot) in d.iter_mut().enumerate() {
             *slot = self.word(rsrc, k as u8)?;
         }
+        // the 48-bit base + heap_base in dwords: the low one with a carry into the high 16 bits, wrapping there as the
+        // 64-bit sum masked to 48 bits did; the stride and swizzle bits above stay
+        let (hlo, hhi) = self.heap_base_words();
+        let st = self.m.struct_type_cached2(self.t.uint);
+        let s = self.op(Op::IAddCarry, st, &[d[0], hlo]);
+        let lo = self.m.value(Op::CompositeExtract, self.t.uint, &[s, 0]);
+        let carry = self.m.value(Op::CompositeExtract, self.t.uint, &[s, 1]);
         let m16 = self.u(0xFFFF);
-        let hi16 = self.uop(Op::BitwiseAnd, &[d[1], m16]);
-        let base = super::insn::join64(self, d[0], hi16);
-        let hb = self.heap_base();
-        let device = self.op(Op::IAdd, self.t.ulong, &[base, hb]);
-        let (lo, hi) = super::insn::split64(self, device);
-        let hi16 = self.uop(Op::BitwiseAnd, &[hi, m16]);
+        let sum = self.uop(Op::IAdd, &[d[1], hhi]);
+        let sum = self.uop(Op::IAdd, &[sum, carry]);
+        let hi16 = self.uop(Op::BitwiseAnd, &[sum, m16]);
         let mtop = self.u(0xFFFF_0000);
         let top = self.uop(Op::BitwiseAnd, &[d[1], mtop]);
         let w1 = self.uop(Op::BitwiseOr, &[top, hi16]);
