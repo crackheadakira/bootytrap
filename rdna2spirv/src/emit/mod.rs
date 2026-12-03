@@ -128,6 +128,18 @@ pub fn native_buffers() -> bool {
     NATIVE_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static ARITH_LANE_BITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// --arith-lane-bits: a lane's bit of an SGPR mask (EXEC, VCC, saved masks) by lane < 32 ? lo : hi, shift and
+/// compare, as before; by default it is OpGroupNonUniformInverseBallot, which ACO turns into the mask register itself
+pub fn set_arith_lane_bits(on: bool) {
+    ARITH_LANE_BITS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn arith_lane_bits() -> bool {
+    ARITH_LANE_BITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static RAW_DESCRIPTORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// --raw-descriptors: image and sampler descriptors are the console's T#/S# words themselves, handed to a patched

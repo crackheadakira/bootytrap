@@ -149,6 +149,7 @@ spirv_enum! {
         GroupNonUniformBroadcast = 337,
         GroupNonUniformBroadcastFirst = 338,
         GroupNonUniformBallot = 339,
+        GroupNonUniformInverseBallot = 340,
         TypeImage = 25,
         TypeSampler = 26,
         TypeSampledImage = 27,

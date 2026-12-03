@@ -1041,6 +1041,14 @@ impl Lower<'_> {
     }
 
     fn lane_bit_uncached(&mut self, lo: Id, hi: Option<Id>) -> Id {
+        // The mask words are SGPRs, the same in every lane of the subgroup, unless two wave32 pixel waves share one
+        // (half_wave) or the subgroup is emulated: there the bit is computed per lane
+        if self.emu.is_none() && !self.half_wave && !super::arith_lane_bits() {
+            let z = self.u(0);
+            let words = self.m.value(Op::CompositeConstruct, self.t.v4uint, &[lo, hi.unwrap_or(z), z, z]);
+            let scope = self.u(Scope::Subgroup.word());
+            return self.m.value(Op::GroupNonUniformInverseBallot, self.t.bool, &[scope, words]);
+        }
         let lane = self.lane_index();
         let word = match hi {
             Some(hi) => {
@@ -1079,6 +1087,13 @@ impl Lower<'_> {
         } else {
             self.u(0)
         };
+        // A lane's bit of these words, read back in this block, is `b` itself: NIR then folds what it knows of `b`
+        // (the entry EXEC is ballot(true)), where an inverse ballot of the words would stay opaque
+        if !super::arith_lane_bits() {
+            let key = (lo, self.wave64.then_some(hi));
+            self.bit_cache.entry(key).or_insert(b);
+            self.bit_src.entry(b).or_insert(key);
+        }
         (lo, hi)
     }
 
