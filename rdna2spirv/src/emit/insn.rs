@@ -1261,6 +1261,41 @@ fn s_buffer_load(
     dcode: u8,
     n: u8,
 ) -> R {
+    // --native-buffers: the hardware s_buffer_load (bounds by the hardware), 4 dwords per call at most
+    if super::native_buffers() && l.emu.is_none() {
+        let desc = l.native_vsharp(base)?;
+        // soffset and the immediate are each truncated to a dword before they are added, and a sum past 32 bits is
+        // past every bound (cs_smem_bounds, cs_smem_stride_align, cs_smem_sconst_off: measured on gfx1030/gfx1036)
+        let kimm = l.u(offset & !3);
+        let (at, wrapped) = match soffset {
+            Operand::Scalar { code: NULL, .. } => (kimm, None),
+            reg => {
+                let w = l.word(&reg, 0)?;
+                let m4 = l.u(0xFFFF_FFFC);
+                let w = l.uop(Op::BitwiseAnd, &[w, m4]);
+                let sum = l.uop(Op::IAdd, &[w, kimm]);
+                (sum, Some(l.bop(Op::ULessThan, &[sum, w])))
+            }
+        };
+        let set = l.bootytrap_set();
+        for c in (0..n).step_by(4) {
+            let m = (n - c).min(4);
+            let k = l.u(u32::from(c) * 4);
+            let off = l.uop(Op::IAdd, &[at, k]);
+            let ty = if m == 1 { l.t.uint } else { l.m.vector(l.t.uint, u32::from(m)) };
+            let r = l.op(Op::ExtInst, ty, &[set, super::bvh::S_BUFFER_LOAD, desc, off]);
+            for i in 0..m {
+                let mut x = if m == 1 { r } else { l.m.value(Op::CompositeExtract, l.t.uint, &[r, u32::from(i)]) };
+                if let Some(w) = wrapped {
+                    let z = l.u(0);
+                    x = l.select_u(w, z, x);
+                }
+                l.write_s(dcode + c + i, x)?;
+            }
+        }
+        let _ = (addr, word1);
+        return Ok(());
+    }
     let k2 = l.u(2);
     let first = l.u(offset >> 2);
     let first = match soffset {

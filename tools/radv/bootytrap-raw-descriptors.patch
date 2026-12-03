@@ -23,7 +23,31 @@
     case nir_intrinsic_image_deref_load_param_intel:
 --- a/src/compiler/spirv/spirv_to_nir.c
 +++ b/src/compiler/spirv/spirv_to_nir.c
-@@ -987,6 +987,24 @@
+@@ -971,6 +971,23 @@
+ }
+ 
+ 
++/* Bootytrap: a tbuffer instruction's GFX10 buffer format (V_008F0C_GFX10_FORMAT_*) as the pipe format ACO's MTBUF
++ * path takes; the formats the title's shaders use */
++static enum pipe_format
++bootytrap_buffer_format(struct vtn_builder *b, unsigned gfx10_format)
++{
++   switch (gfx10_format) {
++   case 8: return PIPE_FORMAT_R16_SNORM;
++   case 14: return PIPE_FORMAT_R8G8_UNORM;
++   case 24: return PIPE_FORMAT_R16G16_SNORM;
++   case 50: return PIPE_FORMAT_R10G10B10A2_UNORM;
++   case 56: return PIPE_FORMAT_R8G8B8A8_UNORM;
++   case 60: return PIPE_FORMAT_R8G8B8A8_UINT;
++   case 69: return PIPE_FORMAT_R16G16B16A16_UINT;
++   default: vtn_fail("Bootytrap.AMD TypedBufferLoad: unmapped GFX10 format %u", gfx10_format);
++   }
++}
++
+ /* Bootytrap: the console's image_bvh64_intersect_ray, operands as the console gave them (rdna2spirv emit/bvh.rs).
+  * The descriptor is a scalar register on the console, so the first lane's is every lane's. */
+ static bool
+@@ -987,6 +1004,86 @@
        vtn_push_nir_ssa(b, w[2], r);
        return true;
     }
@@ -43,6 +67,68 @@
 +      vtn_fail_if(words->num_components != (w[4] == 2 ? 8 : 4), "Bootytrap.AMD descriptor of the wrong size");
 +      words = nir_read_first_invocation(&b->nb, words);
 +      vtn_push_nir_ssa(b, w[2], nir_bootytrap_descriptor_amd(&b->nb, words));
++      return true;
++   }
++   case 4:
++   case 5:
++   case 6: {
++      /* BufferLoad / BufferLoadFormat / TypedBufferLoad(uvec4 V#, uint voffset, uint soffset, uint vindex,
++       * const base, const access[, const pipe_format]): the console's MUBUF/MTBUF load, the V# as the hardware's
++       * (bounds, stride, swizzle, format conversion by the hardware). access bit 0: glc. A zero voffset or vindex
++       * constant drops offen / idxen. */
++      vtn_fail_if(count != (w[4] == 6 ? 12u : 11u), "Bootytrap.AMD buffer load operand count");
++      const struct glsl_type *type = vtn_get_type(b, w[1])->type;
++      const unsigned n = glsl_get_vector_elements(type), bits = glsl_get_bit_size(type);
++      vtn_fail_if(bits != 32, "Bootytrap.AMD buffer loads return 32-bit words");
++      nir_def *desc = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[5]));
++      nir_def *voff = vtn_get_nir_ssa(b, w[6]);
++      nir_def *soff = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[7]));
++      nir_def *vidx = vtn_get_nir_ssa(b, w[8]);
++      const unsigned base = vtn_constant_uint(b, w[9]);
++      enum gl_access_qualifier access = ACCESS_KEEP_SCALAR;
++      if (vtn_constant_uint(b, w[10]) & 1)
++         access |= ACCESS_COHERENT;
++      nir_def *r;
++      if (w[4] == 6) {
++         r = nir_load_typed_buffer_amd(&b->nb, n, 32, desc, voff, soff, vidx, .base = base,
++                                       .memory_modes = nir_var_mem_ssbo, .access = access,
++                                       .format = bootytrap_buffer_format(b, vtn_constant_uint(b, w[11])),
++                                       .align_mul = 4);
++      } else {
++         if (w[4] == 5)
++            access |= ACCESS_USES_FORMAT_AMD;
++         r = nir_load_buffer_amd(&b->nb, n, 32, desc, voff, soff, vidx, .base = base,
++                                 .memory_modes = nir_var_mem_ssbo, .access = access, .align_mul = 4,
++                                 .dest_type = nir_type_uint32);
++      }
++      vtn_push_nir_ssa(b, w[2], r);
++      return true;
++   }
++   case 7: {
++      /* BufferStore(data, uvec4 V#, uint voffset, uint soffset, uint vindex, const base, const access) */
++      vtn_fail_if(count != 12, "Bootytrap.AMD BufferStore operand count");
++      nir_def *data = vtn_get_nir_ssa(b, w[5]);
++      nir_def *desc = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[6]));
++      nir_def *soff = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[8]));
++      enum gl_access_qualifier access = ACCESS_KEEP_SCALAR;
++      if (vtn_constant_uint(b, w[11]) & 1)
++         access |= ACCESS_COHERENT;
++      nir_store_buffer_amd(&b->nb, data, desc, vtn_get_nir_ssa(b, w[7]), soff, vtn_get_nir_ssa(b, w[9]),
++                           .base = vtn_constant_uint(b, w[10]), .write_mask = BITFIELD_MASK(data->num_components),
++                           .memory_modes = nir_var_mem_ssbo, .access = access, .align_mul = 4);
++      return true;
++   }
++   case 8: {
++      /* SBufferLoad(uvec4 V#, uint byte offset): the console's s_buffer_load, through the scalar cache when uniform
++       * (ac_nir_flag_smem_for_loads); radv_nir_lower_descriptors.c leaves a vec4 resource alone */
++      vtn_fail_if(count != 7, "Bootytrap.AMD SBufferLoad operand count");
++      const struct glsl_type *type = vtn_get_type(b, w[1])->type;
++      nir_def *desc = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[5]));
++      nir_def *off = nir_read_first_invocation(&b->nb, vtn_get_nir_ssa(b, w[6]));
++      nir_def *r = nir_load_ubo(&b->nb, glsl_get_vector_elements(type), 32, desc, off,
++                                .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER, .align_mul = 4,
++                                .align_offset = 0, .range_base = 0, .range = ~0u);
++      vtn_push_nir_ssa(b, w[2], r);
 +      return true;
 +   }
     default:
@@ -72,3 +158,13 @@
     if (deref) {
        nir_variable *var = nir_deref_instr_get_variable(deref);
        assert(var && !index);
+@@ -494,6 +509,9 @@
+    nir_def *rsrc;
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_load_ubo:
++      /* Bootytrap.AMD SBufferLoad: the resource is already the V# (RADV's own resource indices are vec3) */
++      if (intrin->src[0].ssa->num_components == 4)
++         return false;
+       rsrc = load_ubo_descriptor(b, state, intrin->src[0].ssa, nir_intrinsic_access(intrin));
+       nir_src_rewrite(&intrin->src[0], rsrc);
+       break;

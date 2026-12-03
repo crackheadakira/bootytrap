@@ -237,6 +237,13 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
             None => None,
         }
     };
+    if super::native_buffers() && l.emu.is_none() {
+        match native(l, inst, name, guard) {
+            Ok(true) => return Some(Ok(())),
+            Ok(false) => {}
+            Err(()) => return Some(Err(())),
+        }
+    }
     let r = if let Some(rest) = name.strip_prefix("buffer_load_dword") {
         load_dwords(l, inst, n(rest)?, guard)
     } else if let Some(rest) = name.strip_prefix("buffer_store_dword") {
@@ -286,6 +293,129 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
         }
     };
     Some(r)
+}
+
+/// The components of each GFX10 buffer format the native tbuffer path maps (patched RADV bootytrap_buffer_format)
+fn typed_components(format: u8) -> Option<u8> {
+    match format {
+        8 => Some(1),           // 16_SNORM
+        14 | 24 => Some(2),     // 8_8_UNORM, 16_16_SNORM
+        50 | 56 | 60 | 69 => Some(4), // 2_10_10_10_UNORM, 8_8_8_8_UNORM, 8_8_8_8_UINT, 16_16_16_16_UINT
+        _ => None,
+    }
+}
+
+impl Lower<'_> {
+    /// --native-buffers: the V# words with the base moved from the console VA to its device address (heap_base +
+    /// VA, the address the emulation reads), for the hardware instruction
+    pub(super) fn native_vsharp(&mut self, rsrc: &Operand) -> R<Id> {
+        let mut d = [0; 4];
+        for (k, slot) in d.iter_mut().enumerate() {
+            *slot = self.word(rsrc, k as u8)?;
+        }
+        let m16 = self.u(0xFFFF);
+        let hi16 = self.uop(Op::BitwiseAnd, &[d[1], m16]);
+        let base = super::insn::join64(self, d[0], hi16);
+        let hb = self.heap_base();
+        let device = self.op(Op::IAdd, self.t.ulong, &[base, hb]);
+        let (lo, hi) = super::insn::split64(self, device);
+        let hi16 = self.uop(Op::BitwiseAnd, &[hi, m16]);
+        let mtop = self.u(0xFFFF_0000);
+        let top = self.uop(Op::BitwiseAnd, &[d[1], mtop]);
+        let w1 = self.uop(Op::BitwiseOr, &[top, hi16]);
+        Ok(self.op(Op::CompositeConstruct, self.t.v4uint, &[lo, w1, d[2], d[3]]))
+    }
+}
+
+/// --native-buffers: the instruction as the hardware's, its operands as the console gave them (a zero constant voffset
+/// or vindex where offen or idxen is off). Ok(false): a form left to the emulation (d16 formats, format stores,
+/// atomics, sub-dword accesses, lds or tfe, a tbuffer format not mapped).
+fn native(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R<bool> {
+    let Fields::Buffer {
+        addr,
+        rsrc,
+        soffset,
+        offset,
+        offen,
+        idxen,
+        format,
+        lds,
+        tfe,
+        cache,
+        ..
+    } = inst.fields.clone()
+    else {
+        return Ok(false);
+    };
+    if lds || tfe {
+        return Ok(false);
+    }
+    let count = |s: &str| -> Option<u8> {
+        match s.strip_prefix("x") {
+            Some(k) => k.parse().ok(),
+            None if s.is_empty() => Some(1),
+            None => None,
+        }
+    };
+    let comps = |s: &str| s.rsplit('_').next().map_or(0, |c| c.len() as u8);
+    // (opcode, components, store, tbuffer format)
+    let (op, n, store, fmt) = if let Some(rest) = name.strip_prefix("buffer_load_dword") {
+        let Some(n) = count(rest) else { return Ok(false) };
+        (super::bvh::BUFFER_LOAD, n, false, None)
+    } else if let Some(rest) = name.strip_prefix("buffer_store_dword") {
+        let Some(n) = count(rest) else { return Ok(false) };
+        (super::bvh::BUFFER_STORE, n, true, None)
+    } else if name.starts_with("buffer_load_format_") && !name.contains("d16") {
+        (super::bvh::BUFFER_LOAD_FORMAT, comps(name), false, None)
+    } else if name.starts_with("tbuffer_load_format_") && !name.contains("d16") {
+        let n = comps(name);
+        match format {
+            Some(f) if typed_components(f) == Some(n) => (super::bvh::TYPED_BUFFER_LOAD, n, false, Some(u32::from(f))),
+            _ => return Ok(false),
+        }
+    } else {
+        return Ok(false);
+    };
+    if !(1..=4).contains(&n) {
+        return Ok(false);
+    }
+    let reg = data_reg(inst)?;
+    let vreg = |k: u8| -> R<Reg> {
+        match addr {
+            Operand::Vector { reg, .. } => Ok(Reg::V(reg + k)),
+            _ => Err(()),
+        }
+    };
+    let vidx = if idxen { l.get(vreg(0)?) } else { l.u(0) };
+    let voff = if offen { l.get(vreg(u8::from(idxen))?) } else { l.u(0) };
+    let soff = match soffset {
+        Operand::Scalar { code: NULL, .. } => l.u(0),
+        o => l.word(&o, 0)?,
+    };
+    let desc = l.native_vsharp(&rsrc)?;
+    let (kbase, kacc) = (l.u(u32::from(offset)), l.u(u32::from(cache.glc)));
+    let ty = if n == 1 { l.t.uint } else { l.m.vector(l.t.uint, u32::from(n)) };
+    let g = l.guard_id(guard);
+    let merge = l.begin_if(g);
+    let set = l.bootytrap_set();
+    if store {
+        let words: Vec<Id> = (0..n).map(|i| l.get(Reg::V(reg + i))).collect();
+        let data = if n == 1 { words[0] } else { l.op(Op::CompositeConstruct, ty, &words) };
+        let void = l.t.void;
+        l.op(Op::ExtInst, void, &[set, op, data, desc, voff, soff, vidx, kbase, kacc]);
+    } else {
+        let mut args = vec![set, op, desc, voff, soff, vidx, kbase, kacc];
+        if let Some(f) = fmt {
+            args.push(l.u(f));
+        }
+        let r = l.op(Op::ExtInst, ty, &args);
+        for i in 0..n {
+            let x = if n == 1 { r } else { l.m.value(Op::CompositeExtract, l.t.uint, &[r, u32::from(i)]) };
+            l.set(Reg::V(reg + i), x);
+        }
+    }
+    l.end_if(merge);
+    Ok(true)
 }
 
 fn data_reg(inst: &Inst) -> R<u8> {

@@ -1643,6 +1643,8 @@ RDNA_PROFILE_AUTO_ENABLED = False
 
 
 def resolve_shader_profile(mode: str) -> str:
+    if mode == "raw":   # --raw-descriptors: the patched RADV (tools/radv) and BOOTYTRAP_RAW_DESCRIPTORS=1 at run time
+        return "raw"
     if mode == "portable" or (mode == "auto" and not RDNA_PROFILE_AUTO_ENABLED):
         return "portable"
     if runtime_gpu_info().get("rdna_profile_supported") is True:
@@ -1733,7 +1735,9 @@ def rust_translate(disasm: str, spirv: str, emulate: bool = False, *,
     stopped in between translates again."""
     need("spirv-val", "Install the Vulkan SDK and reopen the terminal.")
     extra = ["--wave64-emulate"] if emulate else []
-    if shader_profile != "portable":
+    if shader_profile == "raw":
+        extra.extend(["--raw-descriptors", "--native-buffers"])
+    elif shader_profile != "portable":
         extra.extend(["--shader-profile", shader_profile])
     log(f"  rdna2spirv2 {disasm} --out {spirv}" + "".join(" " + x for x in extra))
     run([rust_translator(), disasm, "--out", spirv, *extra])
@@ -2568,8 +2572,10 @@ def main() -> int:
                     help="a Windows build of runtime/ (gta6rt.exe and gta6rt_tls_host.dll) for the runtime stage "
                          "instead of building it (off Windows: instead of the clang-cl + xwin cross-build); "
                          "on Windows, also use vk_pipeline_check.exe from DIR if present")
-    ap.add_argument("--shader-profile", choices=("auto", "portable", "rdna"), default="auto",
-                    help="select the shader translation profile (RDNA compute is currently opt-in)")
+    ap.add_argument("--shader-profile", choices=("auto", "portable", "rdna", "raw"), default="auto",
+                    help="select the shader translation profile (RDNA compute is currently opt-in; raw: the "
+                         "console's T#/S# words as RADV's descriptors, needs tools/radv's patched RADV and "
+                         "BOOTYTRAP_RAW_DESCRIPTORS=1)")
     ap.add_argument("--wave64-emulate", choices=WAVE64_MODES, default="auto",
                     help="translate wave64 compute and mesh shaders to be exact on any subgroup size (needed on "
                          "32-wide GPUs: NVIDIA, Intel). auto (default) checks GPU subgroup support and prefers "
