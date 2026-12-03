@@ -79,8 +79,11 @@ Then:
 - Use the run's usual switches. Only the RenderDoc settings above change.
 
 Before capturing:
-- **Warm the shader cache first.** After a shaders rebuild or a RADV rebuild, do a normal run first: a cold cache
-  makes the capture run crawl, as on any run.
+- **The shader cache is shared with normal runs.** The layer does not change RADV's pipeline cache keys: a
+  `RENDERDOC=1 runs/warm-fspx.sh` right after normal runs compiled all 2,713 FSPX pipelines in 10 s with 0 failed, all
+  from the cache (sp583w). After a shaders or RADV rebuild, warm as for any run.
+- **The exit code is renderdoccmd's.** `exit=8` and the `Terminated` lines of the log watchers at the end are
+  normal under `RENDERDOC=1`; read the run's own log for how it ended.
 - **Keep the capture short.** One F12 in the scene you want. Each capture writes every touched resource's initial
   contents, which is gigabytes for an in-world frame.
 - **Keep the GTT guard up.** If the guard kills the run during a capture, the capture is lost.
