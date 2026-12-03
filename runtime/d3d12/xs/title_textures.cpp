@@ -715,7 +715,15 @@ void upload_title_texture(const TitleTexture& t) {
     // pages, loading at a crawl), and the CPU fills such a texture instead
     static const bool gpu = sw::get(sw::GPU_DETILE);
     const bool gpu_view = !t.gpu_pages.empty();
-    if (gpu && (gpu_view ? bootytrap::pool_roles::on() : t.swizzle != 0) && gpu_detile_texture(t)) return;
+    // A linear texture in slab memory too: the GPU reads it where the title wrote it, where the CPU fill read the
+    // title's write-combined graphics memory uncached (sp572: 8 ms a fill, ~33 MB/s, about one per frame in the world)
+    const bool slab = !gpu_view && !t.swizzle && title_slab_backed(t.va, t.size);
+    if (t.uploads == 16)
+        BT_INFO_FIRST(32, "d3d12_xs", "title texture 0x%llx refilled 16 times: %llux%u format %u mips %u, swizzle %u, "
+                      "%llu bytes, %s, origin slot %u\n", (unsigned long long)t.va, (unsigned long long)t.desc.Width,
+                      t.desc.Height, unsigned(t.desc.Format), t.desc.MipLevels, t.swizzle,
+                      (unsigned long long)t.size, gpu_view ? "GPU view" : slab ? "slab" : "not slab", unsigned(t.origin));
+    if (gpu && (gpu_view ? bootytrap::pool_roles::on() : (t.swizzle != 0 || slab)) && gpu_detile_texture(t)) return;
     if (t.gpu_pages.empty()) ledger::unguard(reinterpret_cast<const void*>(t.va), t.size);
     std::vector<std::uint8_t> gathered;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(t.va);
