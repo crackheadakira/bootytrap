@@ -4,7 +4,7 @@ use victory_shader::structure::Bool;
 
 use super::compute::Lower;
 use crate::spirv::builder::Id;
-use crate::spirv::enums::{Glsl, Op, StorageClass};
+use crate::spirv::enums::{Glsl, Op};
 
 type R<T = ()> = Result<T, ()>;
 
@@ -1214,14 +1214,17 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     let full = l.op(Op::IAdd, wide, &[addr, off64]);
     let hb = l.heap_base();
     let host = l.op(Op::IAdd, wide, &[hb, full]);
-    let rt = l.m.runtime_array(l.t.uint, 4);
-    let ptr_arr = l.m.pointer(StorageClass::PhysicalStorageBuffer, rt);
-    let ptr_uint = l.m.pointer(StorageClass::PhysicalStorageBuffer, l.t.uint);
-    let ptr = l.op(Op::ConvertUToPtr, ptr_arr, &[host]);
+    // Read-only and, unless glc, not volatile, like the console's scalar cache (not coherent with this dispatch's
+    // stores): a uniform address then compiles to s_load instead of a vector load and v_readfirstlane
+    let (ptr_block, ptr_uint) = l.smem_view();
+    let ptr = l.op(Op::ConvertUToPtr, ptr_block, &[host]);
+    let access = crate::spirv::enums::MemoryAccess::Aligned.word()
+        | if l.coherent_load { crate::spirv::enums::MemoryAccess::Volatile.word() } else { 0 };
     let load = |l: &mut Lower, idx: Id| -> Id {
-        let p = l.op(Op::AccessChain, ptr_uint, &[ptr, idx]);
+        let zero = l.u(0);
+        let p = l.op(Op::AccessChain, ptr_uint, &[ptr, zero, idx]);
         let id = l.m.id();
-        l.m.emit(Op::Load, &[l.t.uint, id, p, l.load_access(), 4]);
+        l.m.emit(Op::Load, &[l.t.uint, id, p, access, 4]);
         id
     };
     let vals: Vec<Id> = (0..n)
