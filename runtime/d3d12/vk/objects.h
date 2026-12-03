@@ -880,6 +880,9 @@ private:
     mutable VkPipeline pre_rect_lib_ = VK_NULL_HANDLE;   // the vertex shader with the RECTLIST geometry shader
     mutable bool pre_rect_failed_ = false;
     mutable bool frag_quad_failed_ = false;
+    // Fragment-shader parts for a wide-export mask other than the recipe's (bit 8: quad-masked): the targets a draw
+    // binds decide which exports are 32-bit, and a PSO's declared formats may not be them (format_variant)
+    mutable std::map<std::uint32_t, VkPipeline> frag_wide_libs_;
     mutable std::map<std::vector<std::uint32_t>, VkPipeline> output_libs_;
     VkDeviceSize code_base_ = 0;
     VkDeviceSize code_bytes_ = 0;
