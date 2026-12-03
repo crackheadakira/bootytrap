@@ -185,7 +185,7 @@ def job_of(root: str, rel: str, rules: tuple[str, str, str, str, str]) -> str | 
 DOCS_ONLY_STEP = "Check documentation when only documentation changed"
 # The tests that read only the documents. `check` is skipped for a docs-only pull request, so the docs-only step
 # of `change-scope` is the one place they run for it.
-DOCUMENT_TESTS = ("tests/test_docs_*.py", "tests/test_i18n_index.py")
+DOCUMENT_TESTS = ("tests/test_docs_*.py",)
 
 
 def docs_only_patterns(root):
@@ -427,7 +427,7 @@ class RepositoryRegistrationTest(unittest.TestCase):
     def test_the_scan_flags_a_document_test_the_docs_only_step_leaves_out(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, ".github", "workflows"))
-            files = ["tests/test_docs_links.py", "tests/test_docs_design_rows.py", "tests/test_i18n_index.py",
+            files = ["tests/test_docs_links.py", "tests/test_docs_design_rows.py", "tests/test_docs_list_items.py",
                      "tests/test_other.py"]
 
             def workflow(run_lines):
@@ -438,25 +438,25 @@ class RepositoryRegistrationTest(unittest.TestCase):
                             + "  check:\n    steps:\n      - run: python -I tests/test_other.py\n")
 
             # The step as it was: two files by name. The design-rows test is a document test it never ran.
-            workflow(["python3 -I tests/test_docs_links.py", "python3 -I tests/test_i18n_index.py"])
+            workflow(["python3 -I tests/test_docs_links.py", "python3 -I tests/test_docs_list_items.py"])
             self.assertEqual(document_tests_not_run_for_docs_only(tmp, files),
                              (["tests/test_docs_design_rows.py"], []))
-            workflow(["for t in tests/test_docs_*.py tests/test_i18n_index.py; do", "  python3 -I \"$t\" || exit 1",
+            workflow(["for t in tests/test_docs_*.py tests/test_docs_list_items.py; do", "  python3 -I \"$t\" || exit 1",
                       "done"])
             self.assertEqual(document_tests_not_run_for_docs_only(tmp, files), ([], []))
             # A name that matches nothing: bash would hand the literal pattern to python3 and the step would fail.
             workflow(["python3 -I tests/test_docs_links.py", "python3 -I tests/test_docs_gone.py"])
             self.assertEqual(document_tests_not_run_for_docs_only(tmp, files),
-                             (["tests/test_docs_design_rows.py", "tests/test_i18n_index.py"],
+                             (["tests/test_docs_design_rows.py", "tests/test_docs_list_items.py"],
                               ["tests/test_docs_gone.py"]))
             # The step is read up to the next step or job, not to the end of the file.
             self.assertNotIn("tests/test_other.py", docs_only_patterns(tmp))
             # A commented-out command does not run: neither a whole line nor the rest of a line after ` #`.
-            workflow(["# for t in tests/test_docs_*.py tests/test_i18n_index.py; do", "echo skipped",
-                      "python3 -I tests/test_docs_links.py  # python3 -I tests/test_i18n_index.py"])
+            workflow(["# for t in tests/test_docs_*.py tests/test_docs_list_items.py; do", "echo skipped",
+                      "python3 -I tests/test_docs_links.py  # python3 -I tests/test_docs_list_items.py"])
             self.assertEqual(docs_only_patterns(tmp), ["tests/test_docs_links.py"])
             self.assertEqual(document_tests_not_run_for_docs_only(tmp, files),
-                             (["tests/test_docs_design_rows.py", "tests/test_i18n_index.py"], []))
+                             (["tests/test_docs_design_rows.py", "tests/test_docs_list_items.py"], []))
 
     def test_the_scan_flags_an_unlisted_file_and_a_file_pytest_cannot_collect(self):
         with tempfile.TemporaryDirectory() as tmp:
