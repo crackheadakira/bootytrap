@@ -148,6 +148,11 @@ struct VulkanDeviceInfo {
     bool swapchain_colorspace = false;
     // VK_EXT_image_view_min_lod and its minLod feature are enabled on the logical device.
     bool image_view_min_lod = false;
+    // BOOTYTRAP_RAW_DESCRIPTORS: VK_EXT_descriptor_buffer is enabled and vkGetDescriptorEXT gives RADV's hardware
+    // descriptor bytes, which go into the game's heap slots (descriptors.cpp raw_write_image)
+    bool raw_descriptors = false;
+    PFN_vkGetDescriptorEXT get_descriptor = nullptr;
+    std::uint32_t sampled_descriptor_bytes = 0, storage_descriptor_bytes = 0, sampler_descriptor_bytes = 0;
     // VK_KHR_vertex_attribute_divisor or VK_EXT_vertex_attribute_divisor with vertexAttributeInstanceRateDivisor.
     bool vertex_attribute_divisor = false;
     // Pixel-shader extensions translated shaders can declare, each enabled with its feature where the GPU has it:
@@ -526,6 +531,9 @@ void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::Sh
 // the V# CreateUnorderedAccessView would write for a buffer there. False, writing nothing, for a view it cannot express.
 bool write_buffer_uav_at(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc, std::uint64_t va, std::uint64_t width,
                          D3D12_CPU_DESCRIPTOR_HANDLE destination);
+// BOOTYTRAP_RAW_DESCRIPTORS: the synthetic T# naming the view whose RADV descriptor is at `slot`, for CPU decoders
+// (UAV clears); false when the slot holds something else
+bool raw_synthetic_words(ID3D12Resource* resource, std::uintptr_t slot, std::array<std::uint32_t, 8>& out);
 // BOOTYTRAP_RETIRED_KEYS_ALIAS: the T#s of a released title texture find its replacement at the same address (their
 // image addresses out). False when either is not a layer texture or the replacement has no matching view yet.
 bool alias_retired_texture(ID3D12Resource* old_resource, ID3D12Resource* replacement, std::uint64_t& old_address,

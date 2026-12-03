@@ -591,6 +591,8 @@ bool GraphicsCommandList::unordered_access_view(D3D12_CPU_DESCRIPTOR_HANDLE hand
     namespace g = bootytrap::gfx10;
     g::ImageWords words{};
     std::memcpy(words.data(), reinterpret_cast<const void*>(handle.ptr), sizeof(words));
+    std::array<std::uint32_t, 8> synthetic{};
+    if (raw_synthetic_words(resource, handle.ptr, synthetic)) std::memcpy(words.data(), synthetic.data(), sizeof(words));
     out.resource = resource_id(resource);
     if (g::is_image(words)) {
         g::Image image{};

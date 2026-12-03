@@ -143,6 +143,11 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
                          desc.NumRenderTargets, unsigned(desc.RTVFormats[0]));
             return E_INVALIDARG;
         }
+        if (stage.entry->raw_descriptors && !device_.info.raw_descriptors) {
+            log_once("a shader translated with --raw-descriptors needs BOOTYTRAP_RAW_DESCRIPTORS (and the patched "
+                     "RADV); refused, stage", 1);
+            return E_INVALIDARG;
+        }
         if (stage.entry->binding_count) {
             if (!device_.bindless) {
                 BT_INFO("d3d12", "%s uses set-0 bindings; the device has no bindless set 0\n",

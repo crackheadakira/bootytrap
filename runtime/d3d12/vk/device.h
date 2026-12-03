@@ -224,6 +224,7 @@ public:
         if (!destination.ptr || !source.ptr) return;
         std::memmove(reinterpret_cast<void*>(destination.ptr), reinterpret_cast<const void*>(source.ptr),
                      std::size_t(count) * kDescriptorSize);
+        if (state_.info.raw_descriptors) state_.raw_copy(destination.ptr, source.ptr, count);
         mirror_placed(destination.ptr, std::size_t(count) * kDescriptorSize);
     }
 
@@ -521,6 +522,8 @@ private:
 
     // Writes the view's T# into the slot and makes sure set 0 and the hash table know it. A view that cannot be
     // shown leaves the slot a null descriptor.
+    // BOOTYTRAP_RAW_DESCRIPTORS: RADV's S# for the sampler `words` names, over the synthetic one just written
+    void write_raw_sampler(const bootytrap::gfx10::SamplerWords& words, D3D12_CPU_DESCRIPTOR_HANDLE destination);
     void write_image_descriptor(const Resource& resource, const TextureView& view,
                                 D3D12_CPU_DESCRIPTOR_HANDLE destination, bool storage);
 

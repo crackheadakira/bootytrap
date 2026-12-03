@@ -496,6 +496,36 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
             *v13.next() = &min_lod;
         }
     }
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptor_buffer{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+    if (sw::get(sw::RAW_DESCRIPTORS) && std::any_of(extensions.begin(), extensions.end(), [](const auto& e) {
+            return std::strcmp(e.extensionName, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) == 0;
+        })) {
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &descriptor_buffer};
+        vkGetPhysicalDeviceFeatures2(info.physical, &query);
+        info.raw_descriptors = descriptor_buffer.descriptorBuffer == VK_TRUE;
+        VkPhysicalDeviceDescriptorBufferPropertiesEXT sizes{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sizes};
+        vkGetPhysicalDeviceProperties2(info.physical, &props);
+        info.sampled_descriptor_bytes = std::uint32_t(sizes.sampledImageDescriptorSize);
+        info.storage_descriptor_bytes = std::uint32_t(sizes.storageImageDescriptorSize);
+        info.sampler_descriptor_bytes = std::uint32_t(sizes.samplerDescriptorSize);
+        // The game's slots are 32 bytes: a T# in the first 32 of a sampled descriptor (the FMASK half is not read
+        // with RADV_DEBUG=nofmask), a 32-byte storage T#, a 16-byte S#
+        if (info.sampled_descriptor_bytes < 32 || info.sampled_descriptor_bytes > 64 ||
+            info.storage_descriptor_bytes != 32 || info.sampler_descriptor_bytes != 16)
+            info.raw_descriptors = false;
+        // Only vkGetDescriptorEXT is used: no descriptor buffers are bound, nothing is captured
+        descriptor_buffer = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+        descriptor_buffer.descriptorBuffer = info.raw_descriptors ? VK_TRUE : VK_FALSE;
+        if (info.raw_descriptors) {
+            descriptor_buffer.pNext = *v13.next();
+            *v13.next() = &descriptor_buffer;
+        }
+    }
+    if (sw::get(sw::RAW_DESCRIPTORS) && !info.raw_descriptors)
+        BT_WARN("d3d12", "BOOTYTRAP_RAW_DESCRIPTORS: the device has no VK_EXT_descriptor_buffer; synthetic descriptors\n");
     const char* divisor_extension = nullptr;
     for (const char* name :
          {VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME}) {
@@ -747,6 +777,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     std::vector<const char*> device_extensions;
     if (info.conservative_rasterization) device_extensions.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
     if (info.image_view_min_lod) device_extensions.push_back(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
+    if (info.raw_descriptors) device_extensions.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
     if (info.vertex_attribute_divisor) device_extensions.push_back(divisor_extension);
     if (info.conditional_rendering) device_extensions.push_back(conditional_extension);
     if (info.host_image_copy) device_extensions.push_back(host_image_copy_name);
@@ -794,6 +825,13 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         return fail("vkCreateDevice failed");
     info.device = owned.device;
     if (executable_stats) bootytrap::pipeline_stats::init(owned.device, vkGetDeviceProcAddr);
+    if (info.raw_descriptors) {
+        info.get_descriptor =
+            reinterpret_cast<PFN_vkGetDescriptorEXT>(vkGetDeviceProcAddr(owned.device, "vkGetDescriptorEXT"));
+        info.raw_descriptors = info.get_descriptor != nullptr;
+        BT_INFO("d3d12", "BOOTYTRAP_RAW_DESCRIPTORS: %s\n",
+                info.raw_descriptors ? "RADV hardware descriptors in the heap" : "no vkGetDescriptorEXT; synthetic");
+    }
     if (info.maintenance5) {
         VkFormatProperties a8{};
         vkGetPhysicalDeviceFormatProperties(info.physical, VK_FORMAT_A8_UNORM_KHR, &a8);

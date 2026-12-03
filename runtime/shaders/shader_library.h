@@ -777,6 +777,10 @@ struct ShaderEntry {
     std::array<std::vector<std::uint32_t>, 32> table_buffer_offsets;
     std::uint32_t table_buffers_dynamic = 0;
     bool table_buffers_known = false;
+    // descriptor_abi "raw" (rdna2spirv --raw-descriptors): image and sampler descriptors are the T#/S# words the
+    // shader reads, which only BOOTYTRAP_RAW_DESCRIPTORS with the patched RADV makes RADV's own; also set for
+    // buffer_abi "native" (--native-buffers), which needs the patched RADV
+    bool raw_descriptors = false;
 };
 
 class ShaderLibrary {
@@ -1179,6 +1183,10 @@ private:
                 for (std::size_t i = 0; i < l->array.size() && i < 3; ++i) e.local_size[i] = u32(&l->array[i]);
             if (const Json* c = meta.find("uses_code_base"); c && c->kind == Json::Kind::boolean) e.uses_code_base = c->boolean;
             if (const Json* w = meta.find("wave64"); w && w->kind == Json::Kind::boolean) e.wave64 = w->boolean;
+            if (const Json* a = meta.find("descriptor_abi"); a && a->kind == Json::Kind::string)
+                e.raw_descriptors = a->string == "raw";
+            if (const Json* a = meta.find("buffer_abi"); a && a->kind == Json::Kind::string)
+                e.raw_descriptors = e.raw_descriptors || a->string == "native";
             if (const Json* g = meta.find("subgroup_size"); g && g->kind == Json::Kind::number)
                 e.subgroup_size = u32(g);
             if (const Json* x = meta.find("wave64_exchange"); x && x->kind == Json::Kind::string)
