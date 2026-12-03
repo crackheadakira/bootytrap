@@ -27,6 +27,7 @@
 
 #include "core/log.h"
 #include "core/switches.h"
+#include "core/overlay_stats.h"
 
 namespace bootytrap::gpu_markers {
 
@@ -647,6 +648,76 @@ inline std::vector<std::string> slowest_commands(const BoundaryTimes& t, const s
         }
         if (known) out += pipeline_name(r.pipelines[items[i].command]).substr(0, 120);
         lines.push_back(std::move(out));
+    }
+    return lines;
+}
+
+// BOOTYTRAP_GPU_TIME=draws: every timed command's GPU time summed by pipeline over the run (sp530: the game's GPU
+// engine was ~90% busy in-game; which work it is). Between two bottom-of-pipe timestamps, so overlapping commands are
+// charged to the one that finished later: a ranking, not exact per-draw costs
+struct PipelineTime {
+    double ms = 0;
+    std::uint64_t commands = 0;
+};
+inline std::mutex pipeline_times_mutex;
+inline std::unordered_map<std::uintptr_t, PipelineTime> pipeline_times;
+
+inline std::vector<std::string> take_pipeline_times(double frames, std::size_t show);
+
+inline void note_command_times(const BoundaryTimes& t, const std::vector<std::uint64_t>& ticks, double ns_per_tick) {
+    static const bool reporter = [] {  // every 10 s: the top pipelines by GPU time since the last report
+        std::thread([] {
+            std::uint64_t presents = stats::present_x.count.load();
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(10));
+                const std::uint64_t p = stats::present_x.count.load();
+                const double frames = p > presents ? double(p - presents) : 1.0;
+                presents = p;
+                for (const std::string& line : take_pipeline_times(frames, 25)) BT_INFO("gpu pipelines", "%s\n", line.c_str());
+            }
+        }).detach();
+        return true;
+    }();
+    (void)reporter;
+    std::vector<std::pair<std::uintptr_t, double>> found;
+    {
+        std::lock_guard lock(records_mutex);
+        for (std::size_t i = 1; i < t.tags.size() && i < ticks.size(); ++i) {
+            const auto& [serial, done] = t.tags[i];
+            if (t.tags[i - 1].first != serial || t.tags[i - 1].second + 1 != done || ticks[i] < ticks[i - 1]) continue;
+            const ListRecord& r = records[serial % kSlots];
+            const std::uint32_t command = done - 1;
+            const std::uintptr_t pipeline = r.serial == serial && command < r.count ? r.pipelines[command] : 0;
+            found.push_back({pipeline, double(ticks[i] - ticks[i - 1]) * ns_per_tick / 1e6});
+        }
+    }
+    std::lock_guard lock(pipeline_times_mutex);
+    for (const auto& [pipeline, ms] : found) {
+        PipelineTime& p = pipeline_times[pipeline];
+        p.ms += ms;
+        ++p.commands;
+    }
+}
+
+// The top `show` pipelines by GPU time since the last call, as ms per frame over `frames`
+inline std::vector<std::string> take_pipeline_times(double frames, std::size_t show) {
+    std::vector<std::pair<std::uintptr_t, PipelineTime>> all;
+    {
+        std::lock_guard lock(pipeline_times_mutex);
+        all.assign(pipeline_times.begin(), pipeline_times.end());
+        pipeline_times.clear();
+    }
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    double total = 0;
+    for (const auto& [p, t] : all) total += t.ms;
+    std::vector<std::string> lines;
+    char line[96];
+    std::snprintf(line, sizeof(line), "timed commands: %.1f ms/frame over %zu pipelines", total / frames, all.size());
+    lines.emplace_back(line);
+    for (std::size_t i = 0; i < all.size() && i < show; ++i) {
+        std::snprintf(line, sizeof(line), "  %6.2f ms/frame %6.1f%% %7.1f/frame  ", all[i].second.ms / frames,
+                      total > 0 ? 100.0 * all[i].second.ms / total : 0.0, double(all[i].second.commands) / frames);
+        lines.push_back(line + (all[i].first ? pipeline_name(all[i].first).substr(0, 140) : std::string("(no pipeline)")));
     }
     return lines;
 }

@@ -39,10 +39,19 @@ enum class Mode { off, gtt, roles };
 inline Mode mode() {
     static const Mode m = [] {
         const std::string& v = sw::get(sw::POOL_SLABS);
-        return v == "roles" ? Mode::roles : v == "gtt" ? Mode::gtt : Mode::off;
+        return v == "roles" || v == "roles-vram" ? Mode::roles : v == "gtt" ? Mode::gtt : Mode::off;
     }();
     return m;
 }
+
+// DEBUG: pages both the CPU and the GPU map go to VRAM, as the GPU samples them (sp527: the GPU's command buffers
+// summed ~the whole frame with them in GTT); slow wherever the CPU reads them back (Bink). On from the start with
+// POOL_SLABS=roles-vram, or switched in the F1 overlay; pages placed before keep their placement
+inline std::atomic<bool>& both_vram_flag() {
+    static std::atomic<bool> on{sw::get(sw::POOL_SLABS) == "roles-vram"};
+    return on;
+}
+inline bool both_in_vram() { return both_vram_flag().load(std::memory_order_relaxed); }
 inline bool on() { return mode() != Mode::off; }
 
 struct State {
@@ -141,6 +150,11 @@ inline rt::xmem::SlabPlacement placement_for_cpu(std::uintptr_t va) {
     if (kind == 2) return gtt(s.cpu_only);
     if (table && (reinterpret_cast<const std::uint64_t*>(table)[page] & kGranulePage) == kGranulePage)
         return gtt(s.granule);
+    if (both_in_vram()) {
+        s.both.fetch_add(1, std::memory_order_relaxed);
+        s.placed[0].fetch_add(1, std::memory_order_relaxed);
+        return rt::xmem::SlabPlacement::vram;
+    }
     return gtt(s.both);
 }
 
