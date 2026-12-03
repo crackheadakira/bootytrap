@@ -10,6 +10,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <iterator>
+#include <string>
 #include <cstdint>
 #include <mutex>
 #include <thread>
@@ -79,6 +82,21 @@ inline void report_loop() {
                 double(l - lists) / frames, double(g - gpu_waits) / frames, double(h - held) / frames,
                 (long long)total, (long long)(total_bytes >> 20), types.c_str());
         presents = p, subs = s, empties = e, lists = l, gpu_waits = g, held = h;
+        // The window flush and table scan figures their code counts (stats::named), per frame
+        static const char* const kNamed[] = {"window.events_slab", "window.events_remap", "window.events_written",
+                                             "window.referenced", "window.mirror_unchanged", "window.pages_copied",
+                                             "table_buffers.scanned_bytes", "table_buffers.synced",
+                                             "title_capped.invisible", "title_capped.skipped"};
+        static std::int64_t last[std::size(kNamed)] = {};
+        std::string named;
+        for (std::size_t i = 0; i < std::size(kNamed); ++i) {
+            const std::int64_t v = stats::named(kNamed[i]).load();
+            char one[96];
+            std::snprintf(one, sizeof(one), " %s %.1f;", kNamed[i], double(v - last[i]) / frames);
+            named += one;
+            last[i] = v;
+        }
+        BT_INFO("census", "per frame:%s\n", named.c_str());
     }
 }
 

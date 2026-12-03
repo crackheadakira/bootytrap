@@ -114,26 +114,36 @@ static bool track_blocks() {
     return on;
 }
 
-static void* heap_alloc(size_t size, const void* caller) {
+// Blocks of a graphics memory type are always noted (the GPU-visible memory, rt::memory::gpu_visible_extent); CPU heap
+// blocks only for those switches. Each memory type once in the log, with its first caller
+static void* heap_alloc(size_t size, uint64_t attributes, const void* caller) {
     void* p = _aligned_malloc(size ? size : 1, kAlign);
-    if (track_blocks()) rt::memory::note_title_allocation(p, size ? size : 1, rt::memory::Owner::xmem_heap, caller);
+    const bool gpu = rt::memory::xalloc_gpu(attributes);
+    if (gpu || track_blocks())
+        rt::memory::note_title_allocation(p, size ? size : 1, rt::memory::Owner::xmem_heap, caller, gpu);
+    static std::atomic<std::uint32_t> told{0};
+    const std::uint32_t type = std::uint32_t(attributes >> 29) & 0xF;
+    if (!(told.fetch_or(1u << type, std::memory_order_relaxed) & (1u << type)))
+        BT_INFO("xmem", "XMemAlloc memory type %u (attributes 0x%llx, %zu bytes) first from %s\n", type,
+                (unsigned long long)attributes, size,
+                rt::shims::module_offset(reinterpret_cast<std::uint64_t>(caller)).c_str());
     return p;
 }
 
-static void heap_free(void* p) {
-    if (track_blocks()) rt::memory::forget_title_allocation(p);
+static void heap_free(void* p, uint64_t attributes) {
+    if (rt::memory::xalloc_gpu(attributes) || track_blocks()) rt::memory::forget_title_allocation(p);
     _aligned_free(p);
 }
 
 void* __stdcall XMemAlloc(size_t size, uint64_t attributes) {
     note_attributes("XMemAlloc", attributes, size, _ReturnAddress());
-    return log_alloc("XMemAlloc", heap_alloc(size, _ReturnAddress()), size, attributes, _ReturnAddress());
+    return log_alloc("XMemAlloc", heap_alloc(size, attributes, _ReturnAddress()), size, attributes, _ReturnAddress());
 }
 
 void __stdcall XMemFree(void* p, uint64_t attributes) {
     note_attributes("XMemFree", attributes, kNoSize, _ReturnAddress());
     log_free("XMemFree", p, _ReturnAddress());
-    heap_free(p);
+    heap_free(p, attributes);
 }
 
 // XMemAllocDefault / XMemFreeDefault: the GDK's own allocator, which a title's allocation hooks (the executable's
@@ -141,13 +151,13 @@ void __stdcall XMemFree(void* p, uint64_t attributes) {
 // tail-calls XMemAllocDefault (RVA 0x4deb540 -> import thunk 0x5f3fd40). Same block as XMemAlloc.
 void* __stdcall XMemAllocDefault(size_t size, uint64_t attributes) {
     note_attributes("XMemAllocDefault", attributes, size, _ReturnAddress());
-    return log_alloc("XMemAllocDefault", heap_alloc(size, _ReturnAddress()), size, attributes, _ReturnAddress());
+    return log_alloc("XMemAllocDefault", heap_alloc(size, attributes, _ReturnAddress()), size, attributes, _ReturnAddress());
 }
 
 void __stdcall XMemFreeDefault(void* p, uint64_t attributes) {
     note_attributes("XMemFreeDefault", attributes, kNoSize, _ReturnAddress());
     log_free("XMemFreeDefault", p, _ReturnAddress());
-    heap_free(p);
+    heap_free(p, attributes);
 }
 
 // Measured call sites pass a zeroed 64-byte structure. Only the MEMORY_BASIC_INFORMATION-compatible prefix is
@@ -366,7 +376,7 @@ void* reserve_aligned(SIZE_T size, SIZE_T alignment, DWORD host_type, DWORD prot
 // bit means reserve and commit (XMemVirtualAlloc); a title's VirtualAlloc requires an operation, as on Win32.
 // `protect` is already in host form (host_protection).
 void* console_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, DWORD protect, bool default_operation,
-                            rt::memory::Owner owner, const void* caller) {
+                            rt::memory::Owner owner, const void* caller, int gpu = -1) {
     if (size == 0) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
@@ -439,11 +449,11 @@ void* console_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, D
     if (address == nullptr && guest_page > system_info.dwAllocationGranularity &&
         (host_type & (MEM_RESERVE | MEM_COMMIT))) {
         void* p = reserve_aligned(size, guest_page, host_type, protect);
-        rt::memory::note_title_allocation(p, size, owner, caller);
+        rt::memory::note_title_allocation(p, size, owner, caller, gpu);
         return p;
     }
     void* p = VirtualAlloc(address, size, host_type, protect);
-    if (host_type & MEM_RESERVE) rt::memory::note_title_allocation(p, size, owner, caller);
+    if (host_type & MEM_RESERVE) rt::memory::note_title_allocation(p, size, owner, caller, gpu);
     return p;
 }
 
@@ -552,8 +562,11 @@ void* xmem_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, ULON
     }
     note_virtual_alloc(attributes, allocation_type, protect, size, caller);
     const DWORD operation = allocation_type & ~(kConsoleAllocationTags | kXmemPageModeMask);
+    const int gpu = rt::memory::xmem_virtual_gpu(attributes);
     if ((operation & MEM_RESERVE_PLACEHOLDER) && (operation & MEM_RESERVE) && !(operation & MEM_COMMIT)) {
-        return physical::reserve_placeholder(address, size, allocation_type);
+        void* p = physical::reserve_placeholder(address, size, allocation_type);
+        rt::memory::note_title_allocation(p, size, rt::memory::Owner::xmem_virtual, caller, gpu);
+        return p;
     }
     if ((operation & MEM_REPLACE_PLACEHOLDER) && (operation & MEM_RESERVE) && !(operation & MEM_COMMIT) && address &&
         physical::inside_placeholder(reinterpret_cast<uintptr_t>(address), size)) {
@@ -571,14 +584,14 @@ void* xmem_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, ULON
                        !(operation & MEM_WRITE_WATCH) && (allocation_type & kXmemPageModeMask) != kXmem64kPages;
     if (watch) {
         if (void* p = console_virtual_alloc(address, size, allocation_type | MEM_WRITE_WATCH, host_protection(protect),
-                                            true, rt::memory::Owner::xmem_virtual, caller)) {
+                                            true, rt::memory::Owner::xmem_virtual, caller, gpu)) {
             std::unique_lock lock(g_watch_mutex);
             g_watched[reinterpret_cast<uintptr_t>(p)] = size;
             return p;
         }
     }
     return console_virtual_alloc(address, size, allocation_type, host_protection(protect), true,
-                                 rt::memory::Owner::xmem_virtual, caller);
+                                 rt::memory::Owner::xmem_virtual, caller, gpu);
 }
 
 // DEBUG: BOOTYTRAP_XMEM_BUDGET=1: every 10 s, the bytes committed in the title's GPU-visible XMemVirtualAlloc

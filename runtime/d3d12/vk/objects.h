@@ -41,11 +41,13 @@ public:
                                               std::shared_ptr<std::uint8_t[]>(new std::uint8_t[std::size_t(bytes)]())});
                     // The layer reads the heap back for its shadow (read_placed_title): in VRAM that ran at ~20 MB/s,
                     // 13% of the submit thread (sp516)
-                    rt::d3d12_xs::title_slab_to_gtt(reinterpret_cast<std::uint64_t>(title), std::size_t(bytes));
+                    const bool cached =
+                        rt::d3d12_xs::title_slab_to_gtt(reinterpret_cast<std::uint64_t>(title), std::size_t(bytes));
                     const bool direct = place_direct(device, arena_offset_, title, std::size_t(bytes));
                     if (direct) {
                         g_placed_heaps.back().direct = true;
-                        if (sw::get(sw::HEAP_SHADOW_TRACK)) {
+                        g_placed_heaps.back().cached = cached;
+                        if (!cached && sw::get(sw::HEAP_SHADOW_TRACK)) {
                             namespace wt = bootytrap::write_tracker;
                             g_placed_heaps.back().written = std::make_shared<wt::Cursor>(
                                 wt::cursor(wt::track(reinterpret_cast<std::uintptr_t>(title), std::size_t(bytes))));
@@ -197,7 +199,7 @@ public:
     // A title texture sampled where the title put it (BOOTYTRAP_TEXTURES_IN_PLACE): an image in the console's swizzle
     // mode bound at console VA `va` in the GPU window, no memory of its own (patches/mesa/0001, patches/wine/0004).
     // E_NOTIMPL when the format, the placement or the driver does not allow it.
-    HRESULT create_in_place_image(std::uint32_t swizzle, std::uint64_t va);
+    HRESULT create_in_place_image(std::uint32_t swizzle, std::uint64_t va, std::uint64_t linear_pitch = 0);
 
     // A placed buffer is a range of the heap's arena memory: it has no VkBuffer of its own and its console VA is
     // where it sits in the arena. The arena is host-visible, so an upload or readback place maps that same range.

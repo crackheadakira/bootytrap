@@ -247,7 +247,24 @@ struct DeviceState {
         std::unordered_map<std::uint64_t, std::uint64_t> cpu_pages;
         std::unordered_set<std::uint64_t> cpu_unreadable;  // referenced pages with nothing readable, retried later
         std::vector<std::pair<std::uint64_t, std::uint64_t>> mirrors_gone;  // ranges to unbind at the next flush
-        std::set<std::uint64_t> title_pages;  // pages below arena_bound bound to title memory, not the arena
+        // Pages below arena_bound bound to title memory, not the arena: a bit per 64 KiB page (a std::set was a third of
+        // flush_window's own time with the stream pool's page churn, sp523)
+        struct PageBits {
+            std::vector<std::uint64_t> words;
+            void insert(std::uint64_t va) {
+                const std::uint64_t i = va / kPage;
+                if (i / 64 >= words.size()) words.resize(i / 64 + 1);
+                words[i / 64] |= std::uint64_t(1) << (i % 64);
+            }
+            void erase(std::uint64_t va) {
+                const std::uint64_t i = va / kPage;
+                if (i / 64 < words.size()) words[i / 64] &= ~(std::uint64_t(1) << (i % 64));
+            }
+            bool count(std::uint64_t va) const {
+                const std::uint64_t i = va / kPage;
+                return i / 64 < words.size() && (words[i / 64] >> (i % 64)) & 1;
+            }
+        } title_pages;
         // Placed descriptor heaps whose title memory is on slabs: their arena pages bound to that slab memory itself
         // (no copies), or back to the arena (null memory) when the heap goes; drained by the next flush
         std::mutex heap_binds_mutex;
@@ -696,6 +713,9 @@ struct PlacedHeap {
     // Direct heaps: the pages of `cpu` the title wrote since the shadow last copied them (write tracker), so the
     // shadow also takes descriptors the title writes itself, not only the layer's (mirror_placed)
     std::shared_ptr<bootytrap::write_tracker::Cursor> written;
+    // Direct heaps whose title memory is on a GTT slab, host-cached: read where the title wrote, no shadow and no
+    // write tracker (sp524: the tracker's re-protection was most of the table scan, and faults on the game's threads)
+    bool cached = false;
 };
 extern std::atomic<DescriptorHeapPlacement> g_heap_placement;
 extern std::mutex g_placed_heaps_mutex;

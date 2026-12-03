@@ -121,6 +121,8 @@ SWITCH(TABLE_EXTENTS_EXACT, flag, "0", memory, "Copy a bound descriptor table as
 SWITCH(TABLE_EXTENTS_CHECK, str, "", diag, "With TABLE_EXTENTS_EXACT: pipeline name parts, |-separated (e.g. Bink|TexTG): at every draw of a matching pipeline, log the title buffers between each table's exact size and the 64-descriptor floor, which the floor copied and the exact size leaves out")
 SWITCH(ROOT_VIEW_DEFER, flag, "0", memory, "Sync a root CBV/SRV/UAV at the next draw or dispatch, only when the root signature bound then declares it, not when it is set")
 SWITCH(ROOT_VIEW_CLIP, flag, "0", memory, "Copy for a root view or a table's buffer descriptor only the title memory at its VA (cut at the allocation's end), not a flat 64 KiB / 4 MiB")
+SWITCH(GPU_VISIBLE_ONLY, flag, "0", memory, "Sync a guessed GPU read (table buffer, root view, referenced CPU page) only from memory the console GPU could see: XMEM_GRAPHICS reservations, graphics XMemAlloc types, the layer's own memory (GDK: VirtualAlloc, CPU heap and the image are not in the GPU page tables)")
+SWITCH(TABLE_BUFFERS_EXACT, flag, "0", memory, "With TABLE_EXTENTS_EXACT: decode a table's buffer descriptors only at the offsets its pipelines load as V#s (index table_buffers); every slot where that is unknown")
 SWITCH(ARENA_MB, u64, "256", memory, "GPU address arena size in MiB (16..4095, capped by device limits)")
 SWITCH(BVH_COHERENT, flag, "1", memory, "bvh/ root UAV pages over slot 31 bound to title memory, not copied (0 keeps copies)")
 SWITCH(HEAP_DIRECT, flag, "1", memory, "Bind placed heaps' arena pages to their title slab pages, nothing copied (0 off)")

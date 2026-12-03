@@ -274,10 +274,17 @@ void DeviceState::release_page(const SectionPage& page) {
     window.backed.erase(it);
 }
 
+// The residency report's list of bound pages (window.bound_pages), kept only while it is on
+static bool residency_report() {
+    static const bool on = sw::get(sw::RESIDENCY_REPORT);
+    return on;
+}
+
 std::uint64_t DeviceState::flush_window(VkQueue queue) {
     auto& vk = context->vk;
     bool hazard = false;  // set below: the page changes include a slot-31 remap the console idles the GPU for
-    const auto bind = [&](const std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>>& pages) {
+    // `pages`: (VA, memory and offset) sorted by VA, one each (a map, or the vector below)
+    const auto bind = [&](const auto& pages) {
         std::vector<std::vector<VkSparseMemoryBind>> per_buffer(window.buffers.size());
         for (const auto& [va, backing] : pages) {
             const std::size_t k = std::size_t(va / Window::kBuffer);
@@ -381,10 +388,24 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
     window.events.clear();
     rt::d3d12_xs::take_gpu_page_events(window.events);
     for (const auto& e : window.events) hazard = hazard || e.hazard;
+    {  // the census line's window figures (vk_census.h)
+        static auto& slab = bootytrap::stats::named("window.events_slab");
+        static auto& written = bootytrap::stats::named("window.events_written");
+        static auto& remap = bootytrap::stats::named("window.events_remap");
+        std::int64_t n_slab = 0, n_written = 0;
+        for (const auto& e : window.events) {
+            if (e.slab && e.va != ~std::uint64_t(0)) ++n_slab;
+            else if (e.va == ~std::uint64_t(0)) ++n_written;
+        }
+        slab.fetch_add(n_slab, std::memory_order_relaxed);
+        written.fetch_add(n_written, std::memory_order_relaxed);
+        remap.fetch_add(std::int64_t(window.events.size()) - n_slab - n_written, std::memory_order_relaxed);
+    }
     if (hazard && (++window.hazard_binds & (window.hazard_binds - 1)) == 0)
         BT_INFO("d3d12", "GPU window: %llu slot-31 remaps bound after all earlier GPU work (%llu queue waits)\n",
                 (unsigned long long)window.hazard_binds, (unsigned long long)window.hazard_waits);
-    std::map<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>> pages;  // the last change of each page
+    // Each page's changes in order; the last one per page is bound (a map here was a share of flush_window's own time)
+    std::vector<std::pair<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>>> pages;
     // Where a VA goes when no title page is bound there: the arena's chunk below its end, else nothing.
     const auto fallback = [&](std::uint64_t va) -> std::pair<VkDeviceMemory, VkDeviceSize> {
         if (va >= window.arena_bound) return {VK_NULL_HANDLE, 0};
@@ -397,11 +418,11 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
         release_page(it->second);
         window.bound.erase(it);
         if (va < window.arena_bound) window.title_pages.erase(va);
-        {
+        if (residency_report()) {
             std::lock_guard lock(window.bound_mutex);
             window.bound_pages.erase(va);
         }
-        pages[va] = fallback(va);
+        pages.push_back({va, fallback(va)});
     };
     std::vector<std::uint64_t> referenced;  // pages, sorted and unique before use
     for (const auto& e : window.events) {
@@ -416,18 +437,20 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
             if (e.section) {
                 const auto memory = reinterpret_cast<VkDeviceMemory>(e.section);
                 window.direct[e.va] = {memory, e.offset};
-                pages[e.va] = {memory, e.offset};
+                pages.push_back({e.va, {memory, e.offset}});
                 if (e.va < window.arena_bound) window.title_pages.insert(e.va);
-                std::lock_guard lock(window.bound_mutex);
-                window.bound_pages.insert(e.va);
+                if (residency_report()) {
+                    std::lock_guard lock(window.bound_mutex);
+                    window.bound_pages.insert(e.va);
+                }
                 ++window.direct_bound;
             } else if (window.direct.erase(e.va)) {
                 if (e.va < window.arena_bound) window.title_pages.erase(e.va);
-                {
+                if (residency_report()) {
                     std::lock_guard lock(window.bound_mutex);
                     window.bound_pages.erase(e.va);
                 }
-                pages[e.va] = fallback(e.va);
+                pages.push_back({e.va, fallback(e.va)});
             }
             continue;
         }
@@ -519,6 +542,14 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
         } else if (in_window_mirror(va)) {
             page = {nullptr, va};
         } else if (va >= window.arena_bound && !window.cpu_unreadable.count(va)) {
+            // GPU_VISIBLE_ONLY: CPU-only memory (VirtualAlloc, CPU heap, the image) is not in the console GPU's
+            // page tables, so a reference to it is a guess that went wrong; kept with the unreadable pages
+            static const bool visible_only = sw::get(sw::GPU_VISIBLE_ONLY);
+            if (visible_only && !rt::memory::gpu_visible_extent(va, Window::kPage)) {
+                window.cpu_unreadable.insert(va);
+                bootytrap::copy_ledger::note(bootytrap::copy_ledger::kSkippedInvisible, Window::kPage, va);
+                continue;
+            }
             if (!title_cpu_page(va)) {
                 window.cpu_unreadable.insert(va);
                 continue;
@@ -539,13 +570,30 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
         }
         window.bound[va] = page;
         if (va < window.arena_bound) window.title_pages.insert(va);
-        {
+        if (residency_report()) {
             std::lock_guard lock(window.bound_mutex);
             window.bound_pages.insert(va);
         }
-        pages[va] = slot_backing(slot);
+        pages.push_back({va, slot_backing(slot)});
     }
-    if (!pages.empty()) bind(pages);
+    {
+        static auto& refs = bootytrap::stats::named("window.referenced");
+        static auto& unchanged = bootytrap::stats::named("window.mirror_unchanged");
+        static auto& copied = bootytrap::stats::named("window.pages_copied");
+        refs.fetch_add(std::int64_t(referenced.size()), std::memory_order_relaxed);
+        unchanged.store(std::int64_t(mirror_unchanged), std::memory_order_relaxed);
+        copied.store(std::int64_t(window.pages_copied), std::memory_order_relaxed);
+    }
+    if (!pages.empty()) {
+        std::stable_sort(pages.begin(), pages.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::size_t kept = 0;  // the last change of each page
+        for (std::size_t i = 0; i < pages.size(); ++i) {
+            if (i + 1 < pages.size() && pages[i + 1].first == pages[i].first) continue;
+            pages[kept++] = pages[i];
+        }
+        pages.resize(kept);
+        bind(pages);
+    }
     flush_image_binds(queue);
     return window.value;
 }

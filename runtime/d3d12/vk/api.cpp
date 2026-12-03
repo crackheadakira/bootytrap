@@ -121,6 +121,7 @@ namespace vkd {
 std::mutex g_table_extents_mutex;
 std::unordered_map<std::uintptr_t, std::array<std::int32_t, 32>> g_table_extents;  // by pipeline id
 std::unordered_map<std::uintptr_t, std::uint32_t> g_sgprs_read;  // by pipeline id: what any stage reads
+std::unordered_map<std::uintptr_t, std::shared_ptr<const PipelineTableBuffers>> g_table_buffers;  // by pipeline id
 }  // namespace vkd
 
 // What a pipeline's stages read of each user SGPR's table (ShaderEntry::table_bytes), merged: dynamic in any stage
@@ -137,6 +138,26 @@ void note_table_extents(std::uintptr_t id, const std::vector<const bootytrap::Sh
         std::lock_guard lock(g_table_extents_mutex);
         if (known) g_sgprs_read[id] = read;
         else g_sgprs_read.erase(id);
+    }
+    {
+        auto buffers = std::make_shared<PipelineTableBuffers>();
+        for (const bootytrap::ShaderEntry* e : entries) {
+            if (!e || !e->table_buffers_known) {
+                buffers->all = ~0u;
+                break;
+            }
+            buffers->all |= e->table_buffers_dynamic;
+            for (std::size_t r = 0; r < buffers->offsets.size(); ++r)
+                buffers->offsets[r].insert(buffers->offsets[r].end(), e->table_buffer_offsets[r].begin(),
+                                           e->table_buffer_offsets[r].end());
+        }
+        if (entries.empty()) buffers->all = ~0u;
+        for (auto& o : buffers->offsets) {
+            std::sort(o.begin(), o.end());
+            o.erase(std::unique(o.begin(), o.end()), o.end());
+        }
+        std::lock_guard lock(g_table_extents_mutex);
+        g_table_buffers[id] = std::move(buffers);
     }
     std::array<std::int32_t, 32> merged{};
     for (const bootytrap::ShaderEntry* e : entries) {
@@ -192,7 +213,14 @@ void forget_table_extents(std::uintptr_t id) {
     std::lock_guard lock(g_table_extents_mutex);
     g_table_extents.erase(id);
     g_sgprs_read.erase(id);
+    g_table_buffers.erase(id);
     g_local_sizes.erase(id);
+}
+
+std::shared_ptr<const PipelineTableBuffers> pipeline_table_buffers(const void* pipeline) {
+    std::lock_guard lock(g_table_extents_mutex);
+    const auto it = g_table_buffers.find(reinterpret_cast<std::uintptr_t>(pipeline));
+    return it == g_table_buffers.end() ? nullptr : it->second;
 }
 
 bool pipeline_user_sgprs_read(const void* pipeline, std::uint32_t& mask) {
@@ -263,13 +291,13 @@ HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const
 }
 
 HRESULT create_in_place_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle,
-                                std::uint64_t va, REFIID riid, void** out) {
+                                std::uint64_t va, REFIID riid, void** out, std::uint64_t linear_pitch) {
     if (out) *out = nullptr;
     if (!device || !out) return E_POINTER;
     ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
     auto* d = Device::from<Device>(real ? real : device);
     if (!d) return E_NOTIMPL;
-    return d->create_in_place_texture(desc, swizzle, va, riid, out);
+    return d->create_in_place_texture(desc, swizzle, va, riid, out, linear_pitch);
 }
 
 // A layer texture's console address (Resource::set_title_va), for device slot 127's committed textures.

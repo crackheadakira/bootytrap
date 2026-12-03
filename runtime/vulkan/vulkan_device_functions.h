@@ -33,7 +33,7 @@ struct VulkanDeviceFunctions {
     X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdBeginRendering) X(vkCmdEndRendering)         \
     X(vkCmdClearAttachments) X(vkDeviceWaitIdle) X(vkCreateImage) X(vkDestroyImage)                         \
     X(vkGetImageMemoryRequirements) X(vkBindImageMemory) X(vkBindImageMemory2) X(vkCreateBuffer)              \
-    X(vkDestroyBuffer)                                                                                         \
+    X(vkDestroyBuffer) X(vkGetImageSubresourceLayout)                                                          \
     X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory)  \
     X(vkGetBufferOpaqueCaptureAddress) X(vkMapMemory2KHR) X(vkUnmapMemory2KHR)                               \
     X(vkUnmapMemory) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage)  \

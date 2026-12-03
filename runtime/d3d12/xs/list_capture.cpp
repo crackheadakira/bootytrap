@@ -425,7 +425,8 @@ void diag_tables(const Probe& probe) {
     static std::vector<std::uint32_t> seen;
     std::lock_guard lock(mutex);
     if (seen_frame != dg::frame()) seen.clear(), seen_frame = dg::frame();
-    for (const auto& [table, count] : probe.tables) {
+    for (const auto& entry : probe.tables) {
+        const std::uint32_t table = entry.va;
         if (std::find(seen.begin(), seen.end(), table) != seen.end()) continue;
         seen.push_back(table);
         {  // DEBUG: both sides of the table's first 16 descriptors

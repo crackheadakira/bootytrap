@@ -260,9 +260,10 @@ bool device_supports_ray_tracing(ID3D12Device* device);
 // extension, or for a texture.
 HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const D3D12_RESOURCE_DESC& desc,
                                       REFIID riid, void** out);
-// A title texture in the console's layout sampled in place at its console address (Resource::create_in_place_image)
+// A title texture in the console's layout sampled in place at its console address (Resource::create_in_place_image).
+// Swizzle mode 0: a linear one, refused unless the driver's row pitch is `linear_pitch`, the console's
 HRESULT create_in_place_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle,
-                                std::uint64_t va, REFIID riid, void** out);
+                                std::uint64_t va, REFIID riid, void** out, std::uint64_t linear_pitch = 0);
 // Gives a layer texture its console address (what its GetGPUVirtualAddress returns), for device slot 127.
 void set_resource_title_va(ID3D12Resource* resource, std::uint64_t va);
 // The VkAccelerationStructureKHR registered for `va` on `device`, or VK_NULL_HANDLE. For tests.
@@ -432,8 +433,16 @@ bool sparse_texture(ID3D12Resource* resource);
 // The buffers the first `count` descriptors of a table at arena offset `table` name, brought up to date from title
 // memory (sync_title_mirror).
 void sync_table_buffers(std::uint64_t table, unsigned count);
+// A submission's table whose buffer descriptors are decoded: its first `count` descriptors, or with `offsets` only the
+// V#s at those byte offsets, the ones its pipelines' buffer instructions load (TABLE_BUFFERS_EXACT)
+struct TableBufferScan {
+    std::uint64_t table = 0;
+    unsigned count = 0;
+    bool all = true;
+    std::vector<std::uint32_t> offsets;  // sorted, unique; used when !all
+};
 // The same for every table of a submission at once: a buffer several tables name is brought up to date once
-void sync_tables_buffers(std::span<const std::pair<std::uint64_t, unsigned>> tables);
+void sync_tables_buffers(std::span<const TableBufferScan> tables);
 // DEBUG: the buffers descriptors [first, first + count) of a table name (base, bytes), as the sync decodes them
 void table_buffers(std::uint64_t table, unsigned first, unsigned count,
                    std::vector<std::pair<std::uint64_t, std::uint64_t>>& out);
@@ -488,6 +497,14 @@ std::string root_signature_summary(ID3D12RootSignature* signature, bool compute)
 // How far a pipeline's shaders read into the table each user SGPR points at, in bytes (-1: an offset known only at
 // run time, 0: none); false when not known (no library entries, or an index without table_extents).
 bool pipeline_table_extents(const void* pipeline, std::array<std::int32_t, 32>& out);
+// Where a pipeline's buffer instructions take their V#s in each user SGPR's table (the index's table_buffers, merged
+// over its stages): byte offsets, sorted; a bit in `all` where every descriptor has to be decoded (an offset known only
+// at run time, a stage without the field, a V# not traced). Null when the pipeline is not known.
+struct PipelineTableBuffers {
+    std::array<std::vector<std::uint32_t>, 32> offsets;
+    std::uint32_t all = 0;
+};
+std::shared_ptr<const PipelineTableBuffers> pipeline_table_buffers(const void* pipeline);
 // The user SGPRs any stage of the pipeline reads, a bit each; false when a stage's index entry does not say
 bool pipeline_user_sgprs_read(const void* pipeline, std::uint32_t& mask);
 // The first user SGPR root parameter `parameter` occupies, of any type; ~0u for none

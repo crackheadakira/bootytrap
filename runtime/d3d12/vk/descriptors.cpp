@@ -352,6 +352,47 @@ bool DeviceState::bind_sampler(const bootytrap::gfx10::SamplerWords& words) {
 // The buffer ranges the first `count` buffer descriptors (V#) of a table name, appended to `ranges` (base, size capped
 // at 4 MiB as a root view is); unique_ranges keeps each base once, at its largest size
 using BufferRanges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+// A V# at d[0..3] as a buffer range, false when the words are none
+static bool vsharp_range(const std::uint32_t* d, std::pair<std::uint64_t, std::uint64_t>& out) {
+    if (!d[0] || (d[3] >> 30) != 0 || !d[2]) return false;  // empty, or not a buffer V#
+    const std::uint64_t base = d[0] | std::uint64_t(d[1] & 0xffff) << 32;
+    const std::uint64_t stride = (d[1] >> 16) & 0x3fff;
+    const bool raw = ((d[3] >> 28) & 3) == 3;  // OOB_SELECT raw: NUM_RECORDS is bytes, whatever the stride
+    out = {base, std::min<std::uint64_t>(stride && !raw ? stride * d[2] : d[2], 4u << 20)};
+    return true;
+}
+
+// TABLE_BUFFERS_EXACT: only the V#s at `offsets` (bytes, sorted) of the table's first `count` descriptors, read in one
+// span from the first to the last
+static void collect_table_vsharps(std::uint64_t table, unsigned count, const std::vector<std::uint32_t>& offsets,
+                                  BufferRanges& ranges) {
+    const std::uint64_t limit = std::uint64_t(count) * descriptor_size;
+    if (offsets.empty() || offsets.front() + 16 > limit) return;
+    std::uint64_t last = offsets.front();
+    for (const std::uint32_t o : offsets)
+        if (o + 16 <= limit) last = o;
+    const std::uint64_t first = offsets.front(), bytes = last + 16 - first;
+    static thread_local std::vector<std::uint8_t> copy;
+    copy.resize(bytes);
+    static auto& scanned = bootytrap::stats::named("table_buffers.scanned_bytes");
+    scanned.fetch_add(std::int64_t(bytes), std::memory_order_relaxed);
+    namespace ledger = bootytrap::copy_ledger;
+    if (read_placed_title(table + first, copy.data(), bytes) == rt::memory::Source::none) {
+        ledger::unguard(reinterpret_cast<const void*>(table + first), bytes);
+        copy_readable(copy.data(), table + first, bytes);
+        ledger::note(ledger::kTableScan, bytes, table + first);
+    } else {
+        ledger::note(ledger::kTableScan, bytes);
+    }
+    for (const std::uint32_t o : offsets) {
+        if (o > last) break;
+        std::uint32_t d[4];
+        std::memcpy(d, copy.data() + (o - first), sizeof(d));
+        std::pair<std::uint64_t, std::uint64_t> range;
+        if (vsharp_range(d, range)) ranges.push_back(range);
+    }
+}
+
 void collect_table_buffers(std::uint64_t table, unsigned count, BufferRanges& ranges) {
     DeviceState* state = g_arena_state;
     if (!state || !state->arena.mapped || !table) return;
@@ -373,12 +414,8 @@ void collect_table_buffers(std::uint64_t table, unsigned count, BufferRanges& ra
     for (unsigned i = 0; i < count; ++i) {
         std::uint32_t d[4];
         std::memcpy(d, copy.data() + std::size_t(i) * descriptor_size, sizeof(d));
-        if (!d[0] || (d[3] >> 30) != 0 || !d[2]) continue;  // empty, or not a buffer V#
-        const std::uint64_t base = d[0] | std::uint64_t(d[1] & 0xffff) << 32;
-        const std::uint64_t stride = (d[1] >> 16) & 0x3fff;
-        const bool raw = ((d[3] >> 28) & 3) == 3;  // OOB_SELECT raw: NUM_RECORDS is bytes, whatever the stride
-        const std::uint64_t bytes = std::min<std::uint64_t>(stride && !raw ? stride * d[2] : d[2], 4u << 20);
-        ranges.emplace_back(base, bytes);
+        std::pair<std::uint64_t, std::uint64_t> range;
+        if (vsharp_range(d, range)) ranges.push_back(range);
     }
 }
 }  // namespace vkd
@@ -407,11 +444,18 @@ void sync_table_buffers(std::uint64_t table, unsigned count) {
 
 // The buffers of every table of a submission, each synced once (sp125: the same buffers sit in many tables; 20k calls
 // cost 7.7 s, each buffer's pages noted again per table)
-void sync_tables_buffers(std::span<const std::pair<std::uint64_t, unsigned>> tables) {
+void sync_tables_buffers(std::span<const TableBufferScan> tables) {
     BT_SECTION("sync_table_buffers");
     static thread_local vkd::BufferRanges ranges;
     ranges.clear();
-    for (const auto& [table, count] : tables) collect_table_buffers(table, count, ranges);
+    DeviceState* state = vkd::g_arena_state;
+    for (const TableBufferScan& t : tables) {
+        if (t.all) {
+            collect_table_buffers(t.table, t.count, ranges);
+        } else if (state && state->arena.mapped && t.table) {
+            vkd::collect_table_vsharps(t.table, t.count, t.offsets, ranges);
+        }
+    }
     unique_ranges(ranges);
     static auto& unique = bootytrap::stats::named("table_buffers.synced");
     unique.fetch_add(std::int64_t(ranges.size()), std::memory_order_relaxed);
@@ -462,6 +506,10 @@ rt::memory::Source read_placed_title(std::uint64_t va, std::uint8_t* out, std::s
     for (const PlacedHeap& h : g_placed_heaps) {
         const std::uint64_t start = std::uint64_t(h.arena - state->arena.mapped);
         if (va < start || va + bytes > start + h.bytes) continue;
+        if (h.direct && h.cached) {
+            std::memcpy(out, h.cpu + (va - start), bytes);
+            return Source::placed_heap_title;
+        }
         if (h.direct && h.written) {
             // Whole tracker pages: a page counts as copied once synced, so a partial copy would leave the rest stale
             namespace wt = bootytrap::write_tracker;
@@ -493,6 +541,7 @@ void mirror_placed(std::uintptr_t cpu, std::size_t bytes) {
     for (const PlacedHeap& h : g_placed_heaps) {
         if (p < h.cpu || p >= h.cpu + h.bytes) continue;
         const std::size_t n = std::min(bytes, std::size_t(h.cpu + h.bytes - p));
+        if (h.direct && h.cached) return;  // read where the title has it (read_placed_title)
         if (!h.direct) std::memcpy(h.arena + (p - h.cpu), p, n);
         std::memcpy(h.shadow.get() + (p - h.cpu), p, n);
         bootytrap::copy_ledger::note(bootytrap::copy_ledger::kPlacedWrite, h.direct ? n : 2 * n);

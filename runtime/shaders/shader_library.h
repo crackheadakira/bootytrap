@@ -771,6 +771,12 @@ struct ShaderEntry {
     // The user SGPRs the shader reads at all (the index's user_sgpr_reads), a bit each; known false for an older index
     std::uint32_t user_sgprs_read = 0;
     bool user_sgprs_read_known = false;
+    // Where in each user SGPR's table the shader's buffer instructions take their V#s (the index's table_buffers):
+    // byte offsets, sorted; a bit in table_buffers_dynamic for a table read at offsets known only at run time.
+    // table_buffers_known: the field is there and every V# the shader uses was traced (table_buffers_complete)
+    std::array<std::vector<std::uint32_t>, 32> table_buffer_offsets;
+    std::uint32_t table_buffers_dynamic = 0;
+    bool table_buffers_known = false;
 };
 
 class ShaderLibrary {
@@ -1220,6 +1226,21 @@ private:
                     e.table_bytes[sgpr] = dynamic && dynamic->kind == Json::Kind::boolean && dynamic->boolean
                                               ? ShaderEntry::kTableDynamic
                                               : std::int32_t(u32(item.find("bytes")));
+                }
+            }
+            if (const Json* t = meta.find("table_buffers"); t && t->kind == Json::Kind::array) {
+                const Json* complete = meta.find("table_buffers_complete");
+                e.table_buffers_known = complete && complete->kind == Json::Kind::boolean && complete->boolean;
+                for (const Json& item : t->array) {
+                    if (item.kind != Json::Kind::object) continue;
+                    const std::uint32_t sgpr = u32(item.find("sgpr"));
+                    if (sgpr >= e.table_buffer_offsets.size()) continue;
+                    const Json* dynamic = item.find("dynamic");
+                    if (dynamic && dynamic->kind == Json::Kind::boolean && dynamic->boolean) {
+                        e.table_buffers_dynamic |= 1u << sgpr;
+                    } else if (const Json* o = item.find("offsets"); o && o->kind == Json::Kind::array) {
+                        for (const Json& off : o->array) e.table_buffer_offsets[sgpr].push_back(u32(&off));
+                    }
                 }
             }
             if (const Json* r = meta.find("user_sgpr_reads"); r && r->kind == Json::Kind::array) {
