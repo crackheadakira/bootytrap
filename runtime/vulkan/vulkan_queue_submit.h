@@ -35,6 +35,10 @@ inline VulkanQueue::~VulkanQueue() {
     auto& vk = context_.vk;
     run_report::remove(report_token_);
     context_.holds().detach(this);  // no thread releases into this queue from here on
+    {
+        std::lock_guard state(state_mutex_);
+        take_inbox();  // reported with the rest of the held work
+    }
     report_held_at_teardown();
     context_.holds().pump_ready();  // presents queued behind what was just dropped can run
     if (queue_) {

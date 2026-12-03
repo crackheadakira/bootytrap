@@ -48,8 +48,8 @@ inline void VulkanQueue::drain_pins(std::vector<std::shared_ptr<void>>& out) {
     }
 }
 
-inline void VulkanQueue::hold(Deferred&& op, bool front) {
-    if (!op.seq || !front) op.seq = context_.holds().next_seq();
+inline void VulkanQueue::hold(Deferred&& op, bool front, bool counted) {
+    if (!counted && (!op.seq || !front)) op.seq = context_.holds().next_seq();
     if (!op.held_at.time_since_epoch().count()) op.held_at = std::chrono::steady_clock::now();
     if (label_trace_on()) {
         static const char* const kinds[] = {"batch", "signal", "marker"};
@@ -95,6 +95,7 @@ inline void VulkanQueue::hold(Deferred&& op, bool front) {
         context_.holds().held_changed(1);
         return;
     }
+    const bool count = !counted;
     if (op.kind != Deferred::Kind::marker) {
         op.waits = std::move(waits_);
         op.wait_values = std::move(wait_values_);
@@ -104,7 +105,7 @@ inline void VulkanQueue::hold(Deferred&& op, bool front) {
         wait_pins_.clear();
     }
     held_.push_back(std::move(op));
-    context_.holds().held_changed(1);
+    if (count) context_.holds().held_changed(1);
 }
 
 inline std::optional<VulkanQueue::Deferred> VulkanQueue::run(Deferred& op) {
@@ -115,6 +116,11 @@ inline std::optional<VulkanQueue::Deferred> VulkanQueue::run(Deferred& op) {
     waits_ = std::move(op.waits);
     wait_values_ = std::move(op.wait_values);
     wait_pins_ = std::move(op.wait_pins);  // the fences stay alive until the submission has consumed their waits
+    struct StageLimit {
+        std::uint64_t before = window_stage_limit;
+        ~StageLimit() { window_stage_limit = before; }
+    } stage_limit;
+    window_stage_limit = op.window_stage;
     switch (op.kind) {
     case Deferred::Kind::batch: {
         if (op.label_wait) label_trace_await(op.label_wait->address, false);
@@ -124,7 +130,7 @@ inline std::optional<VulkanQueue::Deferred> VulkanQueue::run(Deferred& op) {
                     (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - op.held_at).count());
         std::vector<const CommandList*> lists;
-        for (const CommandList& list : op.lists) lists.push_back(&list);
+        for (const auto& list : op.lists) lists.push_back(list.get());
         // The pipeline states and root signatures of the lists are in op.pins (see execute()): they live until
         // the batch has been recorded and then, with the fences, until its submission has completed (below).
         const ReplayResult result = execute_split(lists, rest);
@@ -134,6 +140,7 @@ inline std::optional<VulkanQueue::Deferred> VulkanQueue::run(Deferred& op) {
         }
         if (rest) {
             rest->seq = op.seq;
+            rest->window_stage = op.window_stage;
             rest->pins = op.pins;  // copies: the part run now keeps its own until its submission completes
             rest->waits = std::move(waits_);  // the waits not consumed by a submission go on with the rest
             rest->wait_values = std::move(wait_values_);
@@ -192,9 +199,17 @@ inline bool VulkanQueue::release_ready() {
             context_.holds().request_pump();
             return false;
         }
+        take_inbox();
         while (!held_.empty() && (context_.is_device_lost() || ready(held_.front()))) {
             Deferred op = std::move(held_.front());
             held_.pop_front();
+            // Still counted while it runs: a present asked for meanwhile (async: on the title's thread) must wait
+            // for this batch's submission, not see nothing held
+            context_.holds().held_changed(1);
+            struct Running {
+                VulkanQueue& q;
+                ~Running() { q.context_.holds().held_changed(-1); }
+            } running{*this};
             unheld(op);
             if (op.label_wait) {
                 const double ms =

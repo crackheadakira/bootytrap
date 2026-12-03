@@ -280,6 +280,14 @@ static bool residency_report() {
     return on;
 }
 
+std::uint64_t DeviceState::stage_window() {
+    std::lock_guard lock(window.stage_mutex);
+    Window::Stage stage{++window.stage_id, {}};
+    rt::d3d12_xs::take_gpu_page_events(stage.events);
+    window.stages.push_back(std::move(stage));
+    return window.stage_id;
+}
+
 std::uint64_t DeviceState::flush_window(VkQueue queue) {
     auto& vk = context->vk;
     bool hazard = false;  // set below: the page changes include a slot-31 remap the console idles the GPU for
@@ -386,7 +394,17 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
     }
     ++window.flushes;
     window.events.clear();
-    rt::d3d12_xs::take_gpu_page_events(window.events);
+    {
+        // Async: the stages up to the one this submission was held with. Otherwise everything up to now.
+        const std::uint64_t limit = bootytrap::window_stage_limit;
+        std::lock_guard lock(window.stage_mutex);
+        while (!window.stages.empty() && (!limit || window.stages.front().id <= limit)) {
+            auto& staged = window.stages.front().events;
+            window.events.insert(window.events.end(), staged.begin(), staged.end());
+            window.stages.pop_front();
+        }
+        if (!limit) rt::d3d12_xs::take_gpu_page_events(window.events);
+    }
     for (const auto& e : window.events) hazard = hazard || e.hazard;
     {  // the census line's window figures (vk_census.h)
         static auto& slab = bootytrap::stats::named("window.events_slab");

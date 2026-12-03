@@ -33,11 +33,13 @@
 
 namespace bootytrap {
 
-inline void VulkanQueue::trace_held_labels(const char* what, const std::vector<CommandList>& lists) const {
+inline void VulkanQueue::trace_held_labels(const char* what,
+                                           const std::vector<std::shared_ptr<const CommandList>>& lists) const {
     if (!label_trace_on()) return;
     std::string order;
     unsigned shown = 0, lists_with = 0;
-    for (const CommandList& list : lists) {
+    for (const auto& owned : lists) {
+        const CommandList& list = *owned;
         bool any = false;
         for (const Command& c : list.commands()) {
             char item[64] = {};
@@ -150,27 +152,47 @@ inline void order_trace(const void* queue, std::span<const CommandList* const> l
     }
 }
 
-inline ReplayResult VulkanQueue::execute(std::span<const CommandList* const> lists, const PinFn& pin) {
+inline ReplayResult VulkanQueue::execute(std::span<const CommandList* const> lists, const PinFn& pin,
+                                         const std::shared_ptr<const CommandList>* owners) {
     order_trace(this, lists);
     if (pending_uploads && !pending_uploads->empty()) {
         std::vector<PendingUpload> uploads;
         uploads.swap(*pending_uploads);
         std::vector<const CommandList*> all;
+        std::vector<std::shared_ptr<const CommandList>> all_owners;
         auto keeps = std::make_shared<std::vector<std::shared_ptr<void>>>();
-        for (const PendingUpload& u : uploads) {
-            all.push_back(&u.list);
+        for (PendingUpload& u : uploads) {
+            all_owners.push_back(std::make_shared<const CommandList>(std::move(u.list)));
+            all.push_back(all_owners.back().get());
             keeps->push_back(u.keep);
         }
         all.insert(all.end(), lists.begin(), lists.end());
+        for (std::size_t i = 0; i < lists.size(); ++i)
+            all_owners.push_back(owners ? owners[i] : std::shared_ptr<const CommandList>());
         const PinFn with_uploads = [&pin, keeps]() -> std::shared_ptr<void> {
             return std::make_shared<std::pair<std::shared_ptr<void>, decltype(keeps)>>(pin ? pin() : nullptr, keeps);
         };
-        const ReplayResult result = execute(std::span<const CommandList* const>(all), with_uploads);
+        const ReplayResult result = execute(std::span<const CommandList* const>(all), with_uploads, all_owners.data());
         context_.defer_call([keeps]() {});  // the staging buffers go once the GPU is past this submission
         return result;
     }
     // Outside state_mutex_; started on the compile pool, not compiled here (the batch is held until they are done)
     std::vector<std::shared_ptr<DeferredCompile>> compiles = context_.pending_compiles(lists);
+    if (async_) {
+        if (context_.is_device_lost()) return unsupported_because("the device is lost");
+        Inbound item;
+        Deferred& op = item.op.emplace();
+        op.kind = Deferred::Kind::batch;
+        op.lists.reserve(lists.size());
+        for (std::size_t i = 0; i < lists.size(); ++i)
+            op.lists.push_back(owners && owners[i] ? owners[i] : std::make_shared<const CommandList>(*lists[i]));
+        if (pin) op.pins.push_back(pin());
+        op.compiles = std::move(compiles);
+        op.window_stage = context_.stage_window();
+        trace_held_labels("a whole batch (async)", op.lists);
+        enqueue(std::move(item));
+        return ReplayResult::success;
+    }
     ReplayResult result = ReplayResult::success;
     bool held = false;
     std::vector<std::shared_ptr<void>> retired;  // destroyed after state_mutex_ is released
@@ -192,7 +214,8 @@ inline ReplayResult VulkanQueue::execute(std::span<const CommandList* const> lis
             Deferred op;
             op.kind = Deferred::Kind::batch;
             op.lists.reserve(lists.size());
-            for (const CommandList* list : lists) op.lists.push_back(*list);
+            for (std::size_t i = 0; i < lists.size(); ++i)
+                op.lists.push_back(owners && owners[i] ? owners[i] : std::make_shared<const CommandList>(*lists[i]));
             if (pin) op.pins.push_back(pin());
             trace_held_labels(compiles.empty() ? "a whole batch (queue already holding)"
                                                : "a whole batch (its pipelines compiling)",
@@ -216,6 +239,17 @@ inline ReplayResult VulkanQueue::execute(std::span<const CommandList* const> lis
 }
 
 inline bool VulkanQueue::signal(VkSemaphore fence, std::uint64_t value, const PinFn& pin) {
+    if (async_) {  // behind the batches in the inbox; a failure is reported when it is released
+        Inbound item;
+        Deferred& op = item.op.emplace();
+        op.kind = Deferred::Kind::signal;
+        op.fence = fence;
+        op.value = value;
+        if (pin) op.pins.push_back(pin());
+        op.window_stage = context_.stage_window();
+        enqueue(std::move(item));
+        return true;
+    }
     bool ok = true;
     std::vector<std::shared_ptr<void>> retired;
     {
@@ -238,6 +272,14 @@ inline bool VulkanQueue::signal(VkSemaphore fence, std::uint64_t value, const Pi
 }
 
 inline void VulkanQueue::wait(VkSemaphore fence, std::uint64_t value, const PinFn& pin) {
+    if (async_) {
+        Inbound item;
+        item.wait = fence;
+        item.wait_value = value;
+        if (pin) item.wait_pin = pin();
+        enqueue(std::move(item));
+        return;
+    }
     std::vector<std::shared_ptr<void>> retired;  // fences whose submission has completed: released unlocked
     {
         std::lock_guard state(state_mutex_);
@@ -249,6 +291,15 @@ inline void VulkanQueue::wait(VkSemaphore fence, std::uint64_t value, const PinF
 }
 
 inline void VulkanQueue::marker(DebugMarker::Kind kind, const char* label) {
+    if (async_) {
+        Inbound item;
+        Deferred& op = item.op.emplace();
+        op.kind = Deferred::Kind::marker;
+        op.marker_kind = kind;
+        op.label = label ? label : "";
+        enqueue(std::move(item));
+        return;
+    }
     std::vector<std::shared_ptr<void>> retired;
     std::lock_guard state(state_mutex_);
     drain_pins(retired);  // destroyed after the lock (reverse declaration order)
@@ -950,8 +1001,9 @@ inline ReplayResult VulkanQueue::execute_split(std::span<const CommandList* cons
                 }
                 Deferred op;
                 op.kind = Deferred::Kind::batch;
-                op.lists.push_back(std::move(tail));
-                for (std::size_t lj = li + 1; lj < lists.size(); ++lj) op.lists.push_back(*lists[lj]);
+                op.lists.push_back(std::make_shared<const CommandList>(std::move(tail)));
+                for (std::size_t lj = li + 1; lj < lists.size(); ++lj)
+                    op.lists.push_back(std::make_shared<const CommandList>(*lists[lj]));
                 op.label_wait = *wait;
                 op.label_semaphore = semaphore;
                 op.held_at = std::chrono::steady_clock::now();

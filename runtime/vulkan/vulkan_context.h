@@ -39,6 +39,10 @@
 
 namespace bootytrap {
 
+// The window stage (VulkanContext::stage_window) the operation this thread submits was held with: its flush binds the
+// page changes up to it. 0: all of them (not async, or not inside a held operation).
+inline thread_local std::uint64_t window_stage_limit = 0;
+
 // Per device: what the queues share. Resources are registered by their stable ID (the COM resource pointer).
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -780,6 +784,10 @@ public:
         window_progress_ = progress;
     }
     std::uint64_t flush_window_locked(VkQueue queue) { return window_flush_ ? window_flush_(queue) : 0; }
+    // ASYNC_SUBMIT: the page changes made up to this call, cut off as one stage for the operation held now; its
+    // submit binds the stages up to its own (window_stage_limit) and no later ones. 0: no window.
+    void set_window_stage(std::function<std::uint64_t()> stage) { window_stage_ = std::move(stage); }
+    std::uint64_t stage_window() { return window_stage_ ? window_stage_() : 0; }
     VkSemaphore window_progress() const { return window_progress_; }
 
     void mark_device_lost() noexcept {
@@ -950,6 +958,7 @@ private:
     alignas(64) std::mutex views_mutex_;
     alignas(64) std::mutex submit_mutex_;
     std::function<std::uint64_t(VkQueue)> window_flush_;  // set_window_flush
+    std::function<std::uint64_t()> window_stage_;           // set_window_stage, before the first queue
     std::unordered_map<VkSemaphore, std::uint64_t> last_submitted_;  // record_submit_locked
     VkSemaphore window_progress_ = VK_NULL_HANDLE;
     RetireTickets<VkSemaphore> retire_tickets_;

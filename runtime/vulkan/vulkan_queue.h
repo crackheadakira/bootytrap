@@ -177,9 +177,15 @@ public:
 
     // DEBUG (BOOTYTRAP_LABEL_TRACE=1): a held batch's label waits (R, address >= reference) and writes (W, address = value)
     // in stream order, with the queue, to tell a fork/join inside one submission from a write another queue lost
-    void trace_held_labels(const char* what, const std::vector<CommandList>& lists) const;
+    void trace_held_labels(const char* what, const std::vector<std::shared_ptr<const CommandList>>& lists) const;
 
-    ReplayResult execute(std::span<const CommandList* const> lists, const PinFn& pin = {});
+    // `owners`, when given, holds lists.size() owners of the lists: a held batch keeps those instead of copies.
+    ReplayResult execute(std::span<const CommandList* const> lists, const PinFn& pin = {},
+                         const std::shared_ptr<const CommandList>* owners = nullptr);
+
+    // ASYNC_SUBMIT (the COM queues): every ExecuteCommandLists is held and recorded and submitted by the holds' submit
+    // thread, in call order, so the caller returns once its lists are queued
+    void set_async(bool on) { async_ = on; }
 
     // ID3D12CommandQueue::Signal: the fence reaches `value` after all work submitted so far. Held behind earlier
     // held operations, so the fence does not run ahead of the work it follows. `pin` (called only when the Signal is
@@ -239,7 +245,9 @@ private:
         std::uint64_t seq = 0;  // QueueHolds::next_seq(): the order operations were held in, across queues
         std::vector<VkSemaphore> waits;
         std::vector<std::uint64_t> wait_values;
-        std::vector<CommandList> lists;  // batch: copies, so the application may Reset its lists after the call
+        // batch: the recorded lists, shared with the COM lists (a Reset then records into a new one) or copies
+        std::vector<std::shared_ptr<const CommandList>> lists;
+        std::uint64_t window_stage = 0;  // async: VulkanContext::stage_window when it was held (0: bind all)
         VkSemaphore fence = VK_NULL_HANDLE;  // signal
         std::uint64_t value = 0;
         DebugMarker::Kind marker_kind = DebugMarker::Kind::set;  // marker
@@ -343,7 +351,48 @@ private:
     void drain_pins(std::vector<std::shared_ptr<void>>& out);
 
     // Appends `op`, which takes the pending waits with it (a marker has none). Called with state_mutex_ held.
-    void hold(Deferred&& op, bool front = false);
+    // `counted`: an operation from the async inbox, whose seq and held count enqueue() already took.
+    void hold(Deferred&& op, bool front = false, bool counted = false);
+
+    // ASYNC_SUBMIT: the caller's side. An operation (or a Wait) goes into the inbox under inbox_mutex_ only, never
+    // state_mutex_, which the submit thread holds while it records a batch; its seq is taken here, so a present asked
+    // for after it (QueueHolds::after_held) waits for it. The submit thread moves the inbox into held_ (take_inbox).
+    struct Inbound {
+        std::optional<Deferred> op;
+        VkSemaphore wait = VK_NULL_HANDLE;
+        std::uint64_t wait_value = 0;
+        std::shared_ptr<void> wait_pin;
+    };
+    void enqueue(Inbound&& item) {
+        if (item.op) {
+            item.op->seq = context_.holds().next_seq();
+            item.op->held_at = std::chrono::steady_clock::now();
+            context_.holds().held_changed(1);
+        }
+        {
+            std::lock_guard lock(inbox_mutex_);
+            inbox_.push_back(std::move(item));
+        }
+        context_.holds().wake_submitter();
+    }
+    // Called with state_mutex_ held
+    void take_inbox() {
+        std::deque<Inbound> in;
+        {
+            std::lock_guard lock(inbox_mutex_);
+            in.swap(inbox_);
+        }
+        for (Inbound& item : in) {
+            if (item.op) {
+                if (!item.op->compiles.empty()) ++compile_stats_.held;
+                hold(std::move(*item.op), false, true);
+            } else {
+                waits_.push_back(item.wait);
+                wait_values_.push_back(item.wait_value);
+                if (item.wait_pin) wait_pins_.push_back(std::move(item.wait_pin));
+            }
+        }
+    }
 
     // Runs one held operation as the call would have, with its own waits and none of the ones queued since.
     // A submission that fails leaves its waits for the next one, as when the call is not held (a transient
@@ -361,7 +410,11 @@ private:
     // Holder: the sequence number of the oldest held operation.
     std::uint64_t oldest_held_seq() override {
         std::lock_guard state(state_mutex_);
-        return held_.empty() ? 0 : held_.front().seq;
+        if (!held_.empty()) return held_.front().seq;
+        std::lock_guard lock(inbox_mutex_);
+        for (const Inbound& item : inbox_)
+            if (item.op) return item.op->seq;
+        return 0;
     }
 
     // A queue destroyed with held work. Reported, not waited for: nothing was submitted for it, so the VkQueue is
@@ -475,10 +528,13 @@ private:
     std::vector<PreparedList> prepared_;
     std::uint32_t open_labels_ = 0;  // queue labels begun and not ended
     bool ok_ = false;
+    bool async_ = false;  // set_async, before the first call
     // Wait-before-Signal. state_mutex_ is outermost (before resource_mutex_ -> tracker_mutex_ -> submit_mutex_) and
     // guards the members above that execute, signal, wait and marker touch.
     std::mutex state_mutex_;
     std::deque<Deferred> held_;
+    std::mutex inbox_mutex_;  // leaf
+    std::deque<Inbound> inbox_;
     std::uint64_t report_token_ = 0;
     std::vector<std::shared_ptr<void>> wait_pins_;     // keep the fences of waits_ alive
     std::vector<std::shared_ptr<void>> retired_pins_;  // released by the caller once state_mutex_ is dropped

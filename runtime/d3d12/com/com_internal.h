@@ -244,11 +244,13 @@ public:
         allocator_ = allocator;
     }
 
-    const bootytrap::CommandList& commands() const { return list_; }
-    void label_wait(const bootytrap::LabelWait& wait) { check(list_.label_wait(wait)); }
-    void label_write(const bootytrap::LabelWrite& write) { check(list_.label_write(write)); }
+    const bootytrap::CommandList& commands() const { return *list_; }
+    // The recording, shared with a batch the queue still holds (ASYNC_SUBMIT): Reset then records into a new one
+    std::shared_ptr<const bootytrap::CommandList> shared_commands() const { return list_; }
+    void label_wait(const bootytrap::LabelWait& wait) { check(list_->label_wait(wait)); }
+    void label_write(const bootytrap::LabelWrite& write) { check(list_->label_write(write)); }
     void copy_memory(std::uint64_t dst_va, std::uint64_t src_va, std::uint64_t size) {
-        check(list_.copy_memory({dst_va, src_va, size}));
+        check(list_->copy_memory({dst_va, src_va, size}));
     }
     // Every draw carries the quad mask in user-data slots 30-31, which pixel shaders read where the pipeline was
     // specialized for it (all ones: none, the pipeline's own mask alone)
@@ -415,7 +417,7 @@ public:
                                             UINT64 src_offset, UINT64 bytes) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::CopyBufferRegion");
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
-        check(list_.copy_buffer({resource_id(dst), dst_offset, resource_id(src), src_offset, bytes}));
+        check(list_->copy_buffer({resource_id(dst), dst_offset, resource_id(src), src_offset, bytes}));
     }
 
     void STDMETHODCALLTYPE CopyTiles(ID3D12Resource* tiled, const D3D12_TILED_RESOURCE_COORDINATE* start,
@@ -439,7 +441,7 @@ public:
     void STDMETHODCALLTYPE SetPredication(ID3D12Resource* buffer, UINT64 offset, D3D12_PREDICATION_OP op) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::SetPredication");
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE || type_ == D3D12_COMMAND_LIST_TYPE_COPY) return check(false);
-        check(list_.set_predication({resource_id(buffer), offset, u(op)}));
+        check(list_->set_predication({resource_id(buffer), offset, u(op)}));
     }
 
     void STDMETHODCALLTYPE ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE view, const FLOAT color[4], UINT count,
@@ -458,7 +460,7 @@ public:
                                                 const D3D12_WRITEBUFFERIMMEDIATE_MODE* modes) override {
         if (count && !params) return check(false);
         for (UINT i = 0; i < count; ++i)
-            check(list_.write_immediate({params[i].Dest, params[i].Value, modes ? u(modes[i]) : 0}));
+            check(list_->write_immediate({params[i].Dest, params[i].Value, modes ? u(modes[i]) : 0}));
     }
 
     // GCL1: the bounds a pipeline with the depth-bounds test compares the stored depth against (NaN reads as 0)
@@ -505,18 +507,18 @@ public:
     // at ExecuteCommandLists, when the heap and the buffer are known.
     void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT index) override {
         if (!query_allowed(type)) return check(false);
-        check(list_.begin_query({query_heap_id(heap), u(type), index}));
+        check(list_->begin_query({query_heap_id(heap), u(type), index}));
     }
 
     void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT index) override {
         if (!query_allowed(type)) return check(false);
-        check(list_.end_query({query_heap_id(heap), u(type), index}));
+        check(list_->end_query({query_heap_id(heap), u(type), index}));
     }
 
     void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT first, UINT count,
                                             ID3D12Resource* dst, UINT64 offset) override {
         if (!query_allowed(type)) return check(false);
-        check(list_.resolve_queries({query_heap_id(heap), u(type), first, count, resource_id(dst), offset}));
+        check(list_->resolve_queries({query_heap_id(heap), u(type), first, count, resource_id(dst), offset}));
     }
 
     // GCL8. Each draw applies the two faces with vkCmdSetStencilReference(VK_STENCIL_FACE_FRONT_BIT / BACK_BIT).
@@ -526,15 +528,15 @@ public:
     // names the call only, never the label.
     void STDMETHODCALLTYPE SetMarker(UINT metadata, const void* data, UINT size) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::SetMarker");
-        check(list_.marker(bootytrap::DebugMarker::Kind::set, event_label(metadata, data, size)));
+        check(list_->marker(bootytrap::DebugMarker::Kind::set, event_label(metadata, data, size)));
     }
     void STDMETHODCALLTYPE BeginEvent(UINT metadata, const void* data, UINT size) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::BeginEvent");
-        check(list_.marker(bootytrap::DebugMarker::Kind::begin, event_label(metadata, data, size)));
+        check(list_->marker(bootytrap::DebugMarker::Kind::begin, event_label(metadata, data, size)));
     }
     void STDMETHODCALLTYPE EndEvent() override {
         d3d12_trace::record("ID3D12GraphicsCommandList::EndEvent");
-        check(list_.marker(bootytrap::DebugMarker::Kind::end));
+        check(list_->marker(bootytrap::DebugMarker::Kind::end));
     }
 
     void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature* signature, UINT max_command_count,
@@ -554,7 +556,7 @@ public:
                                                                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode) override {
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
         if (!valid_copy_mode(mode)) return check(false);
-        check(list_.copy_acceleration_structure({dest, source, static_cast<std::uint32_t>(mode)}));
+        check(list_->copy_acceleration_structure({dest, source, static_cast<std::uint32_t>(mode)}));
     }
 
     static GraphicsCommandList* from(IUnknown* object) { return Child::from<GraphicsCommandList>(object); }
@@ -603,7 +605,7 @@ private:
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);  // no clear is allowed in a bundle
         bootytrap::UavView target{};
         if (!view.ptr || !resource || !unordered_access_view(view, resource, target)) return check(false);
-        check(list_.clear_unordered_access(target, is_float, values, to_rects(count, rects)));
+        check(list_->clear_unordered_access(target, is_float, values, to_rects(count, rects)));
     }
 
     // The Vulkan format a descriptor's FORMAT and DST_SEL name: a UAV has no component mapping of its own, so its
@@ -680,7 +682,7 @@ private:
 
     D3D12_COMMAND_LIST_TYPE type_;
     CommandAllocator* allocator_ = nullptr;  // referenced while the list is open
-    bootytrap::CommandList list_;
+    std::shared_ptr<bootytrap::CommandList> list_ = std::make_shared<bootytrap::CommandList>();
     bool invalid_ = false;
     std::source_location invalid_at_{};  // the first rejected call (check)
     std::vector<std::uint64_t> argument_blocks_;
