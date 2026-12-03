@@ -261,6 +261,16 @@ std::uint64_t staging_class(std::uint64_t size) {
     while (c < size) c <<= 1;
     return c;
 }
+
+// The classes up to kBlockClassMax are slots of 16 MiB blocks: one VkDeviceMemory a block, not one a buffer (sp522:
+// ~4,400 staging allocations of 64-128 KiB, every one in every submission's buffer list)
+constexpr std::uint64_t kStagingBlock = 16ull << 20, kBlockClassMax = 1ull << 20;
+struct StagingBlock {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* map = nullptr;
+    std::uint64_t used = 0;  // slots handed out, from the start
+};
+std::map<std::uint64_t, std::vector<StagingBlock>> g_staging_blocks;  // by class, under g_staging_pool_mutex
 }  // namespace
 
 std::shared_ptr<Resource::Staging> Resource::pooled_staging(DeviceState& device, std::uint64_t size) {
@@ -272,7 +282,53 @@ std::shared_ptr<Resource::Staging> Resource::pooled_staging(DeviceState& device,
         if (!free.empty()) {
             st = static_cast<Staging*>(free.back());
             free.pop_back();
-            g_staging_pooled -= cls;
+            if (!st->in_block) g_staging_pooled -= cls;
+        }
+    }
+    if (!st && cls <= kBlockClassMax) {
+        std::lock_guard lock(g_staging_pool_mutex);
+        auto& blocks = g_staging_blocks[cls];
+        if (blocks.empty() || blocks.back().used + cls > kStagingBlock) {
+            // One probe buffer of the class says what memory the block takes
+            auto& vk = device.context->vk;
+            VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            info.size = cls;
+            info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                         (device.info.buffer_device_address ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
+            device.share(info);
+            VkBuffer probe = VK_NULL_HANDLE;
+            StagingBlock block;
+            if (vk.vkCreateBuffer(device.info.device, &info, nullptr, &probe) == VK_SUCCESS) {
+                VkMemoryRequirements requirements{};
+                vk.vkGetBufferMemoryRequirements(device.info.device, probe, &requirements);
+                vk.vkDestroyBuffer(device.info.device, probe, nullptr);
+                requirements.size = kStagingBlock;
+                const bootytrap::memory_report::Scope memory_tag(bootytrap::memory_report::staging);
+                block.memory = device.allocate(requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                               0, nullptr, device.info.buffer_device_address);
+                if (block.memory &&
+                    vk.vkMapMemory(device.info.device, block.memory, 0, VK_WHOLE_SIZE, 0, &block.map) != VK_SUCCESS) {
+                    vk.vkFreeMemory(device.info.device, block.memory, nullptr);
+                    block.memory = VK_NULL_HANDLE;
+                }
+            }
+            if (block.memory) blocks.push_back(block);
+        }
+        if (!blocks.empty() && blocks.back().used + cls <= kStagingBlock) {
+            StagingBlock& b = blocks.back();
+            auto* made = new Staging;
+            if (made->create_in(device, b.memory, b.map, b.used, cls)) {
+                b.used += cls;
+                made->in_block = true;
+                st = made;
+            } else {
+                delete made;
+            }
+        }
+        if (st) {
+            device.context->add_resource(st->id(), st->binding);
+            st->registered = true;
         }
     }
     if (!st) {
@@ -294,9 +350,9 @@ std::shared_ptr<Resource::Staging> Resource::pooled_staging(DeviceState& device,
             bool kept = false;
             {
                 std::lock_guard pool(g_staging_pool_mutex);
-                if (g_staging_pooled + cls <= kStagingPoolBytes) {
+                if (done->in_block || g_staging_pooled + cls <= kStagingPoolBytes) {
                     g_staging_free[cls].push_back(done);
-                    g_staging_pooled += cls;
+                    if (!done->in_block) g_staging_pooled += cls;
                     kept = true;
                 }
             }
@@ -1591,6 +1647,26 @@ bool Resource::Staging::create(DeviceState& state, std::uint64_t size, bool read
                              state.info.buffer_device_address)};
     return memory && vk.vkBindBufferMemory(dev, binding.buffer, memory.get(), 0) == VK_SUCCESS &&
            vk.vkMapMemory(dev, memory.get(), 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS;
+}
+
+bool Resource::Staging::create_in(DeviceState& state, VkDeviceMemory block, void* block_map, VkDeviceSize offset,
+                                  std::uint64_t size) {
+    device = &state;
+    auto& vk = state.context->vk;
+    const VkDevice dev = state.info.device;
+    binding.size = size;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = size;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 (state.info.buffer_device_address ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
+    state.share(info);
+    VkBuffer handle = VK_NULL_HANDLE;
+    if (vk.vkCreateBuffer(dev, &info, nullptr, &handle) != VK_SUCCESS) return false;
+    buffer = {dev, vk.vkDestroyBuffer, handle};
+    binding.buffer = buffer.get();
+    if (vk.vkBindBufferMemory(dev, binding.buffer, block, offset) != VK_SUCCESS) return false;
+    mapped = static_cast<std::uint8_t*>(block_map) + offset;
+    return true;
 }
 
 bool Resource::Staging::execute(DeviceState& state, const bootytrap::CommandList& list) {

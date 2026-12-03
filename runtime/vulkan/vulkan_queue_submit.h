@@ -168,6 +168,8 @@ inline VkEvent VulkanQueue::take_event() {
 
 inline bool VulkanQueue::submit(VkCommandBuffer command_buffer, VkSemaphore fence, std::uint64_t value) {
     BT_SECTION("queue.submit");
+    census::submits.fetch_add(1, std::memory_order_relaxed);
+    if (!command_buffer) census::empty_submits.fetch_add(1, std::memory_order_relaxed);
     if (context_.is_device_lost()) return false;
     const std::uint64_t ticket = submitted_ + 1;
     if (last_sparse_) {
@@ -254,7 +256,9 @@ inline bool VulkanQueue::submit(VkCommandBuffer command_buffer, VkSemaphore fenc
         submit.pCommandBuffers = &command_buffer;
         submit.signalSemaphoreCount = std::uint32_t(signals.size());
         submit.pSignalSemaphores = signals.data();
+        const auto submit_start = std::chrono::steady_clock::now();
         res = context_.vk.vkQueueSubmit(queue_, 1, &submit, VK_NULL_HANDLE);
+        census::note_submit(!command_buffer, std::chrono::steady_clock::now() - submit_start);
         if (res == VK_SUCCESS) {
             context_.record_submit_locked(progress_, ticket);
             submit_stall::note(context_.device(), context_.vk.vkGetSemaphoreCounterValue, this, progress_, ticket,

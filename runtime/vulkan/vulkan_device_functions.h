@@ -7,6 +7,7 @@
 #include <vulkan/vulkan.h>
 
 #include "vulkan/vulkan13_features.h"
+#include "vulkan/vk_census.h"
 
 
 namespace bootytrap {
@@ -69,6 +70,12 @@ struct VulkanDeviceFunctions {
 #define BOOTYTRAP_VK_LOAD(name) name = reinterpret_cast<PFN_##name>(bootytrap::device_proc_or_khr(get, device, #name));
         BOOTYTRAP_VK_DEVICE_FUNCTIONS(BOOTYTRAP_VK_LOAD)
 #undef BOOTYTRAP_VK_LOAD
+        if (vkAllocateMemory && vkFreeMemory && vkAllocateMemory != census::allocate) {  // DEBUG: vk_census.h
+            census::g_allocate = vkAllocateMemory;
+            census::g_free = vkFreeMemory;
+            vkAllocateMemory = census::allocate;
+            vkFreeMemory = census::release;
+        }
         return vkCreateCommandPool && vkDestroyCommandPool && vkAllocateCommandBuffers && vkResetCommandBuffer &&
                vkBeginCommandBuffer && vkEndCommandBuffer && vkQueueSubmit && vkQueueWaitIdle && vkCreateSemaphore &&
                vkDestroySemaphore && vkGetSemaphoreCounterValue && vkWaitSemaphores && vkSignalSemaphore &&
