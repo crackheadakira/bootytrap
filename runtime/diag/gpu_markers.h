@@ -687,7 +687,10 @@ inline void note_command_times(const BoundaryTimes& t, const std::vector<std::ui
             if (t.tags[i - 1].first != serial || t.tags[i - 1].second + 1 != done || ticks[i] < ticks[i - 1]) continue;
             const ListRecord& r = records[serial % kSlots];
             const std::uint32_t command = done - 1;
-            const std::uintptr_t pipeline = r.serial == serial && command < r.count ? r.pipelines[command] : 0;
+            std::uintptr_t pipeline = r.serial == serial && command < r.count ? r.pipelines[command] : 0;
+            // a command without a pipeline is counted by its kind (1 + Command index), named in take_pipeline_times
+            if (!pipeline && r.serial == serial && command < r.count && command < r.kinds.size())
+                pipeline = 1 + std::uintptr_t(r.kinds[command]);
             found.push_back({pipeline, double(ticks[i] - ticks[i - 1]) * ns_per_tick / 1e6});
         }
     }
@@ -725,7 +728,10 @@ inline std::vector<std::string> take_pipeline_times(double frames, std::size_t s
     for (std::size_t i = 0; i < all.size() && i < show; ++i) {
         std::snprintf(line, sizeof(line), "  %6.2f ms/frame %6.1f%% %7.1f/frame  ", all[i].second.ms / frames,
                       total > 0 ? 100.0 * all[i].second.ms / total : 0.0, double(all[i].second.commands) / frames);
-        lines.push_back(line + (all[i].first ? pipeline_name(all[i].first).substr(0, 140) : std::string("(no pipeline)")));
+        const std::uintptr_t key = all[i].first;
+        lines.push_back(line + (key > 256 ? pipeline_name(key).substr(0, 140)
+                                : key ? std::string("(no pipeline) ") + kind_name(std::uint8_t(key - 1))
+                                      : std::string("(no pipeline)")));
     }
     return lines;
 }
