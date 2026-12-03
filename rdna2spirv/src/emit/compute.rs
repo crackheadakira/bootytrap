@@ -203,6 +203,7 @@ pub fn compute_module(
         Capability::PhysicalStorageBufferAddresses,
         Capability::SignedZeroInfNanPreserve,
         Capability::DenormPreserve,
+        Capability::DenormFlushToZero,
     ] {
         m.capability(cap);
     }
@@ -609,6 +610,11 @@ pub fn compute_module(
     }
     // f16 denormals kept, as RDNA2 keeps them: a driver may otherwise flush one on its way into f32 (SHADER-526)
     l.m.execution_mode(main, ExecutionMode::DenormPreserve, &[16]);
+    // f32 denormals flushed by the hardware, as the game's MODE has it for every f32 op (denorm32 = 0, measured on
+    // gfx1036, docs/design.md): flush_f32 then emits nothing
+    if super::insn::ftz32() {
+        l.m.execution_mode(main, ExecutionMode::DenormFlushToZero, &[32]);
+    }
     let mut info = l.info(p, natural.is_some());
     info.thread_limit = thread_limit;
     Ok(super::Emitted {

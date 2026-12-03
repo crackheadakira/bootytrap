@@ -1394,8 +1394,12 @@ impl Lower<'_> {
         self.tof(keep)
     }
 
-    // A subnormal reads as signed zero: v_mad/v_mac and the legacy multiplies flush whatever MODE says
+    // A subnormal reads as signed zero: v_mad/v_mac and the legacy multiplies flush whatever MODE says. Under the
+    // module's DenormFlushToZero 32 (ftz32) the hardware does it for every f32 op, so nothing is emitted
     pub(super) fn flush_f32(&mut self, f: Id) -> Id {
+        if ftz32() {
+            return f;
+        }
         let label = self.m.block_label();
         if self.flushed_f32.0 != label {
             self.flushed_f32.0 = label;
@@ -1423,6 +1427,14 @@ impl Lower<'_> {
         let m = self.fop(Op::FMul, &[a, b]);
         let m = self.flush_f32(m);
         let z = self.fk(0.0);
+        if ftz32() {
+            // min(|a|, |b|) == 0 ? 0 : a * b, the shape Mesa folds into fmulz (nir_opt_algebraic.py), which ACO
+            // emits as v_mul_legacy_f32 itself
+            let (fa, fb) = (self.ext(self.t.float, Glsl::FAbs, &[a]), self.ext(self.t.float, Glsl::FAbs, &[b]));
+            let lo = self.ext(self.t.float, Glsl::FMin, &[fa, fb]);
+            let zero = self.bop(Op::FOrdEqual, &[lo, z]);
+            return self.op(Op::Select, self.t.float, &[zero, z, m]);
+        }
         let za = self.bop(Op::FOrdEqual, &[a, z]);
         let zb = self.bop(Op::FOrdEqual, &[b, z]);
         let either = self.bop(Op::LogicalOr, &[za, zb]);
@@ -2936,4 +2948,11 @@ fn valu_dpp(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool
     l.dpp_src0 = None;
     l.dpp_write = None;
     r
+}
+
+/// f32 denormals flushed in hardware (DenormFlushToZero 32), the game's MODE; RDNA2SPIRV_DENORM32=preserve keeps
+/// them and flushes by hand where the instruction flushes whatever MODE says, as before
+pub(super) fn ftz32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RDNA2SPIRV_DENORM32").map_or(true, |v| v != "preserve"))
 }
