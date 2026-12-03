@@ -17,6 +17,7 @@ hardware instruction for its own ray tracing, from the NIR intrinsic `bvh64_inte
 | 6 | `uintN TypedBufferLoad(..., const gfx10 format)` | `load_typed_buffer_amd` (`tbuffer_load_format_*`; 7 GFX10 formats mapped) |
 | 7 | `void BufferStore(data, uvec4 V#, voffset, soffset, vindex, const base, const access)` | `store_buffer_amd` |
 | 8 | `uintN SBufferLoad(uvec4 V#, uint byte offset)` | `load_ubo` on the V#, `s_buffer_load_dword*` when uniform |
+| 9 | `uint WorkgroupIndex()` (`bootytrap-mesh-index.patch`, `rdna2spirv2 --ms-workgroup-index`) | `load_workgroup_index`: the mesh stage's linear group index, without the divisions RADV uses to make WorkgroupId from it |
 
 `rdna2spirv2 --bvh-native` emits that call with the console's own operands (descriptor, node pointer, ray), so the
 game's BVH data and builder stay as they are and only the node test moves onto the GPU's ray accelerators. spirv-val
@@ -45,6 +46,7 @@ tar xf mesa-26.2.7.tar.xz && cd mesa-26.2.7
 patch -p1 < .../tools/radv/bootytrap-bvh.patch
 patch -p1 < .../tools/radv/bootytrap-raw-descriptors.patch
 patch -p1 < .../tools/radv/bootytrap-aco-precise.patch
+patch -p1 < .../tools/radv/bootytrap-mesh-index.patch
 meson setup build --prefix=<work>/radv/install -Dbuildtype=release -Dvulkan-drivers=amd -Dgallium-drivers= \
   -Dplatforms=x11,wayland -Dllvm=disabled -Dvideo-codecs= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
   -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dvulkan-layers= -Dtools=
