@@ -219,6 +219,12 @@ enum Tag {
     User(i64),
     UserOff(i64),
     Const(u64),
+    // A dword a scalar load read from the table a user SGPR points at, at a constant byte offset
+    Desc(i64, u64),
+    // ... at an offset known only at run time
+    DescDyn(i64),
+    // Loaded from memory no bound table is: a buffer, or through a pointer read from one
+    Mem,
 }
 
 type Strides = BTreeSet<i64>;
@@ -310,9 +316,53 @@ struct Events {
     truncates_high: bool,
     // User SGPR -> bytes read of the table it points at, None when an offset is known only at run time
     table_extent: BTreeMap<i64, Option<u64>>,
+    // User SGPR -> byte offsets in its table of the V#s buffer instructions use, None when one is at an offset known
+    // only at run time
+    table_buffers: BTreeMap<i64, Option<BTreeSet<u64>>>,
+    // A buffer instruction's V# came from neither a user SGPR nor a table load (modified, or through memory)
+    table_buffers_incomplete: bool,
 }
 
 impl Events {
+    // A buffer instruction's V# in the 4 SGPRs from `base`: a user SGPR V# (vsharp), a table's at a known offset, a
+    // table's at a dynamic one, or untraced
+    fn buffer_vsharp(&mut self, sym: &Sym, base: i64) {
+        if let Some(us) = users(sym, base, 4) {
+            self.vsharp.extend(us);
+            return;
+        }
+        let tags: Vec<Option<Tag>> = (base..base + 4).map(|r| sym.get(&r).copied()).collect();
+        if let Some(Tag::Desc(u, o)) = tags[0]
+            && tags
+                .iter()
+                .enumerate()
+                .all(|(i, t)| *t == Some(Tag::Desc(u, o + 4 * i as u64)))
+        {
+            if let Some(Some(set)) = self.table_buffers.get_mut(&u) {
+                set.insert(o);
+            } else if !self.table_buffers.contains_key(&u) {
+                self.table_buffers.insert(u, Some(BTreeSet::from([o])));
+            }
+            return;
+        }
+        let dyn_user = tags.iter().find_map(|t| match t {
+            Some(Tag::DescDyn(u)) => Some(*u),
+            Some(Tag::Desc(u, _)) => Some(*u),
+            _ => None,
+        });
+        match dyn_user {
+            Some(u) => {
+                self.table_buffers.insert(u, None);
+            }
+            // Built from a root pointer (its base dword a user SGPR; the high dword often or'ed with the stride) and
+            // constants: no table's descriptor. Otherwise a dword of unknown origin may be one, read some way not
+            // followed here
+            None if matches!(tags[0], Some(Tag::User(_))) || tags.iter().all(|t| t.is_some()) => {}
+            // The table scan reads bound tables only: a V# read from other memory is out of its reach either way
+            None => self.table_buffers_incomplete = true,
+        }
+    }
+
     // How far a scalar load reads into the table a user SGPR points at: the byte past its last dword when the
     // pointer is the user SGPR itself and the offset a constant, else dynamic
     fn table_extent(&mut self, sym: &Sym, base: i64, op: &str, args: &Args) {
@@ -397,15 +447,40 @@ struct State {
     scale: Scale,
     pstride: Scale,
     vscale: Scale,
+    // SGPRs spilled to VGPR lanes (v_writelane_b32): (VGPR, lane) -> the tag, for v_readlane_b32 to restore
+    spill: BTreeMap<(i64, u64), Tag>,
 }
 
 fn get_set(m: &Scale, r: i64) -> Strides {
     m.get(&r).cloned().unwrap_or_default()
 }
 
+// The table a scalar load reads through a user SGPR and its constant byte offset (None: known only at run time)
+fn table_load(sym: &Sym, args: &Args) -> Option<(i64, Option<u64>)> {
+    let a = &args.a;
+    let base = sgpr_base(*a.get(1)?, 2, true)?;
+    let tag = sym.get(&base).copied();
+    let u = user_of(tag)?;
+    if matches!(tag, Some(Tag::UserOff(_))) {
+        return Some((u, None));
+    }
+    let mut off = if a.len() >= 3 {
+        const_of(sym, a[2])
+    } else {
+        Some(0)
+    };
+    if args.smem_offset < 0 {
+        off = None;
+    } else if args.smem_offset > 0 {
+        off = off.map(|o| o.wrapping_add(args.smem_offset as u64));
+    }
+    Some((u, off.map(|o| o & 0xFFFFF)))
+}
+
 fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool) {
     let (sym, scale, ptr_stride) = (&st.sym, &st.scale, &st.pstride);
     let a = &args.a;
+
     if (op.starts_with("s_load_dword") || op.starts_with("s_store_dword")) && a.len() >= 2 {
         if let Some(base) = sgpr_base(a[1], 2, true) {
             let desc = ["s_load_dwordx4", "s_load_dwordx8", "s_load_dwordx16"].contains(&op);
@@ -424,9 +499,7 @@ fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool) {
         && a.len() >= 2
     {
         if let Some(base) = sgpr_base(a[1], 4, true) {
-            if let Some(us) = users(sym, base, 4) {
-                ev.vsharp.extend(us);
-            }
+            ev.buffer_vsharp(sym, base);
             let wide = [
                 "s_buffer_load_dwordx4",
                 "s_buffer_load_dwordx8",
@@ -451,10 +524,8 @@ fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool) {
         &["buffer_load", "buffer_store", "buffer_atomic", "tbuffer_"],
     ) && a.len() >= 3
     {
-        if let Some(base) = sgpr_base(a[2], 4, true)
-            && let Some(us) = users(sym, base, 4)
-        {
-            ev.vsharp.extend(us);
+        if let Some(base) = sgpr_base(a[2], 4, true) {
+            ev.buffer_vsharp(sym, base);
         }
     } else if op.starts_with("image_") && a.len() >= 3 {
         if let Some(base) = sgpr_base(a[2], 8, false)
@@ -483,6 +554,18 @@ fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool) {
 
 fn step(st: &mut State, op: &str, args: &Args, writes: &[i64], vwrites: &[i64]) {
     let a = &args.a;
+    if op == "v_writelane_b32"
+        && let (Some(&Arg::V(v, 1)), Some(src), Some(lane)) = (a.first(), a.get(1), a.get(2).and_then(|x| x.imm_u32()))
+    {
+        match src.sgpr1().and_then(|r| st.sym.get(&r).copied()) {
+            Some(t) => st.spill.insert((v, lane), t),
+            None => st.spill.remove(&(v, lane)),
+        };
+    } else {
+        for v in vwrites {
+            st.spill.retain(|&(w, _), _| w != *v);
+        }
+    }
     if !vwrites.is_empty() {
         let vscale = &mut st.vscale;
         let mut new_vs = Strides::new();
@@ -540,7 +623,38 @@ fn step(st: &mut State, op: &str, args: &Args, writes: &[i64], vwrites: &[i64]) 
         "s_lshl4_add_u32" => Some(4),
         _ => None,
     };
-    if op == "s_mov_b32" && a.len() >= 2 && dst1.is_some() {
+    if op.starts_with("s_load_dword")
+        && let Some(&Arg::S(d, n)) = a.first()
+        && let Some((u, off)) = table_load(sym, args)
+    {
+        for i in 0..n {
+            let t = match off {
+                Some(o) => Tag::Desc(u, o + 4 * i as u64),
+                None => Tag::DescDyn(u),
+            };
+            new_sym.insert(d + i, t);
+        }
+    } else if op.starts_with("s_load_dword")
+        && let Some(&Arg::S(d, n)) = a.first()
+        && sgpr_base(a.get(1).copied().unwrap_or(Arg::Other), 2, true)
+            .is_some_and(|b| !matches!(sym.get(&b), Some(Tag::User(_) | Tag::UserOff(_)) | None))
+    {
+        for i in 0..n {
+            new_sym.insert(d + i, Tag::Mem);
+        }
+    } else if op.starts_with("s_buffer_load_dword")
+        && let Some(&Arg::S(d, n)) = a.first()
+    {
+        for i in 0..n {
+            new_sym.insert(d + i, Tag::Mem);
+        }
+    } else if op == "v_readlane_b32"
+        && let (Some(d), Some(&Arg::V(v, 1)), Some(lane)) = (dst1, a.get(1), a.get(2).and_then(|x| x.imm_u32()))
+    {
+        if let Some(t) = st.spill.get(&(v, lane)) {
+            new_sym.insert(d, *t);
+        }
+    } else if op == "s_mov_b32" && a.len() >= 2 && dst1.is_some() {
         let d = dst1.unwrap();
         if let Some(c) = const_of(sym, a[1]) {
             new_sym.insert(d, Tag::Const(c));
@@ -709,6 +823,16 @@ fn step(st: &mut State, op: &str, args: &Args, writes: &[i64], vwrites: &[i64]) 
     }
 }
 
+// Two paths' tags for one SGPR: kept when equal; the same table's descriptors at different offsets become that table's
+// at a dynamic one (two slots joined, as a phi), anything else unknown
+fn join_tag(a: Tag, b: Tag) -> Option<Tag> {
+    match (a, b) {
+        _ if a == b => Some(a),
+        (Tag::Desc(u, _) | Tag::DescDyn(u), Tag::Desc(v, _) | Tag::DescDyn(v)) if u == v => Some(Tag::DescDyn(u)),
+        _ => None,
+    }
+}
+
 fn merge_sets(dst: &mut Scale, src: &Scale) {
     for (k, v) in src {
         dst.entry(*k).or_default().extend(v.iter().copied());
@@ -821,12 +945,16 @@ fn analyse(p: &Program, user_limit: i64, system: &[i64], vs: bool) -> InsInfo {
                         sym: e
                             .sym
                             .iter()
-                            .filter(|(k, v)| st.sym.get(k) == Some(v))
-                            .map(|(k, v)| (*k, *v))
+                            .filter_map(|(k, v)| join_tag(*v, st.sym.get(k).copied()?).map(|t| (*k, t)))
                             .collect(),
                         scale: e.scale.clone(),
                         pstride: e.pstride.clone(),
                         vscale: e.vscale.clone(),
+                        spill: e
+                            .spill
+                            .iter()
+                            .filter_map(|(k, v)| join_tag(*v, st.spill.get(k).copied()?).map(|t| (*k, t)))
+                            .collect(),
                     };
                     merge_sets(&mut m.scale, &st.scale);
                     merge_sets(&mut m.pstride, &st.pstride);
@@ -1078,6 +1206,17 @@ pub fn collect(path: &str, src: &Source, p: &Program) -> Map<String, Value> {
         })
         .collect();
     meta.insert("table_extents".into(), Value::Array(extents));
+    // Always written as well: which table descriptors are buffers the shader uses (the runtime's table buffer scan)
+    let buffers: Vec<Value> = ev
+        .table_buffers
+        .iter()
+        .map(|(&r, v)| match v {
+            Some(o) => json!({"sgpr": slot(r), "offsets": o}),
+            None => json!({"sgpr": slot(r), "dynamic": true}),
+        })
+        .collect();
+    meta.insert("table_buffers".into(), Value::Array(buffers));
+    meta.insert("table_buffers_complete".into(), json!(!ev.table_buffers_incomplete));
     if !ev.literal_samplers.is_empty() {
         meta.insert("literal_samplers".into(), json!(ev.literal_samplers));
     }
