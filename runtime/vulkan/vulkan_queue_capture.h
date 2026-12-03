@@ -185,7 +185,7 @@ inline void VulkanQueue::serve_capture() {
 inline bool VulkanQueue::gpu_time_on() {
     static const bool on = [] {
         const std::string& v = sw::get(sw::GPU_TIME);
-        return v.starts_with('1') || v == "draws";
+        return v.starts_with('1') || v == "draws" || v == "timeline";
     }();
     return on;
 }
@@ -198,6 +198,35 @@ inline void VulkanQueue::read_timing(CommandSlot& slot) {
         context_.vk.vkGetQueryPoolResults(context_.device(), slot.timing, 0, 2, sizeof(t), t, sizeof(t[0]),
                                           VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || t[1] < t[0])
         return;
+    if (submit_timeline::on()) {
+        namespace tl = submit_timeline;
+        // GPU ticks onto CPU time: a calibration pair about once a second (vkGetCalibratedTimestamps)
+        static std::atomic<std::int64_t> last_cal{0};
+        const std::int64_t now = tl::now_ns();
+        if (context_.calibrated_timestamps && now - last_cal.load(std::memory_order_relaxed) > 1'000'000'000) {
+            last_cal.store(now, std::memory_order_relaxed);
+            VkCalibratedTimestampInfoKHR domains[2]{{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR},
+                                                    {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR}};
+            domains[0].timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
+            domains[1].timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+            std::uint64_t stamps[2]{}, deviation = 0;
+            if (context_.calibrated_timestamps(context_.device(), 2, domains, stamps, &deviation) == VK_SUCCESS) {
+                const std::int64_t steady = tl::now_ns();
+                std::uint64_t frequency = 0;
+#ifdef _WIN32
+                LARGE_INTEGER f{};
+                QueryPerformanceFrequency(&f);
+                frequency = std::uint64_t(f.QuadPart);
+#endif
+                tl::line("cal\t%llu\t%llu\t%llu\t%lld\t%.6f\n", (unsigned long long)stamps[0],
+                         (unsigned long long)stamps[1], (unsigned long long)frequency, (long long)steady,
+                         context_.timestamp_period());
+            }
+        }
+        tl::line("cb\t%p\t%d\t%lld\t%lld\t%lld\t%u\t%u\t%llu\t%llu\n", static_cast<const void*>(this), int(kind_),
+                 (long long)slot.tl_call, (long long)slot.tl_record, (long long)slot.tl_submit, unsigned(slot.tl_reason),
+                 unsigned(slot.tl_lists), (unsigned long long)t[0], (unsigned long long)t[1]);
+    }
     static auto& busy = stats::named("gpu.command_buffer_us");
     static auto& count = stats::named("gpu.command_buffers");
     const double us = double(t[1] - t[0]) * context_.timestamp_period() / 1000.0;

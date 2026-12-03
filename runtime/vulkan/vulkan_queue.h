@@ -11,6 +11,7 @@
 #include "core/overlay_stats.h"
 #include "core/run_report.h"
 #include "diag/gpu_markers.h"
+#include "diag/submit_timeline.h"
 #include "vulkan/queue_holds.h"
 #include "vulkan/vulkan_depth24.h"
 #include "vulkan/vulkan_indirect_dispatch_count.h"
@@ -261,6 +262,7 @@ private:
         std::optional<LabelWait> label_wait;
         VkSemaphore label_semaphore = VK_NULL_HANDLE;  // null: the wait is not one a semaphore stands for
         std::chrono::steady_clock::time_point held_at{};
+        std::uint8_t hold_reason = 0;  // submit_timeline::Reason, set when it is released
         // A batch whose compute pipelines are still compiling (VulkanContext::pending_compiles): it runs once all are
         // done, on the thread whose compile finished last (DeferredCompile::on_finish pumps the holds)
         std::vector<std::shared_ptr<DeferredCompile>> compiles;
@@ -437,6 +439,10 @@ private:
         VkQueryPool timing = VK_NULL_HANDLE;
         bool timed = false;
         std::vector<std::uint64_t> serials;  // the marked lists in it, named when it runs long
+        // GPU_TIME=timeline: the title's call, our record and submit times (steady ns), the hold reason, lists
+        std::int64_t tl_call = 0, tl_record = 0, tl_submit = 0;
+        std::uint8_t tl_reason = 0;
+        std::uint32_t tl_lists = 0;
         VkQueryPool boundary = VK_NULL_HANDLE;  // BOOTYTRAP_GPU_TIME=draws: a timestamp per command boundary
         gpu_markers::BoundaryTimes boundary_times;
     };

@@ -1369,9 +1369,10 @@ void Device::query_luid_and_clock(PFN_vkGetDeviceProcAddr get_device) {
     const auto has = [&](VkTimeDomainKHR domain) {
         return std::find(domains.begin(), domains.end(), domain) != domains.end();
     };
-    if (has(VK_TIME_DOMAIN_DEVICE_KHR) && has(VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR))
+    if (has(VK_TIME_DOMAIN_DEVICE_KHR) && has(VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR)) {
         state_.clock.calibrated = calibrated;
-    else
+        state_.context->calibrated_timestamps = calibrated;
+    } else
         log_once("calibrated timestamps lack the DEVICE or QueryPerformanceCounter domain; domains:", int(count));
 }
 }  // namespace vkd

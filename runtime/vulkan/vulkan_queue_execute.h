@@ -155,6 +155,10 @@ inline void order_trace(const void* queue, std::span<const CommandList* const> l
 inline ReplayResult VulkanQueue::execute(std::span<const CommandList* const> lists, const PinFn& pin,
                                          const std::shared_ptr<const CommandList>* owners) {
     order_trace(this, lists);
+    if (submit_timeline::on()) {
+        submit_timeline::t_call_ns = submit_timeline::now_ns();
+        submit_timeline::t_reason = submit_timeline::none;
+    }
     if (pending_uploads && !pending_uploads->empty()) {
         std::vector<PendingUpload> uploads;
         uploads.swap(*pending_uploads);
@@ -415,6 +419,7 @@ inline ReplayResult VulkanQueue::stage_khr_instances(const ReplayFunctions& vk, 
 
 inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const> lists) {
     BT_SECTION("queue.execute_now (replay, record, submit)");
+    const std::int64_t record_ns = submit_timeline::on() ? submit_timeline::now_ns() : 0;
     if (context_.is_device_lost()) return unsupported_because("the device is lost");
     if (!wait_for_room()) return BOOTYTRAP_UNSUPPORTED();
     if (kind_ != QueueKind::direct)
@@ -848,6 +853,13 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     for (const CommandList* list : lists)
         for (const Command& command : list->commands())
             if (const auto* write = std::get_if<LabelWrite>(&command)) label_writes_.push_back(*write);
+    if (submit_timeline::on()) {
+        slot->tl_call = submit_timeline::t_call_ns ? submit_timeline::t_call_ns : record_ns;
+        slot->tl_record = record_ns;
+        slot->tl_submit = submit_timeline::now_ns();
+        slot->tl_reason = submit_timeline::t_reason;
+        slot->tl_lists = std::uint32_t(lists.size());
+    }
     const bool submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0);
     label_writes_.clear();
     if (!submitted && (!storage_images.empty() || !zero_buffers.empty())) {
