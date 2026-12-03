@@ -150,9 +150,74 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
     // RADV writes the viewport registers on every vkCmdSetViewport, equal or not, and each write rolls the context
     // (RGP sp543: one roll per draw, 97-99% redundant viewport state). Only this list's draws set graphics state.
     DynamicStateCache dynamic;
+    // One rendering scope for consecutive draws to the same attachments (views, area, layers), as one D3D12 pass:
+    // within a scope Vulkan keeps the draws' attachment writes in order, so the barrier a new scope needs between
+    // them (to_attachment) and the begin/end per draw go away (RGP sp543: ~44k cache flushes a frame, a drain per
+    // draw). Any command that records outside rendering closes it first; diagnostics that copy or query around a
+    // single draw keep one scope per draw.
+    const bool batch_draws = !prepared.statistics_segment_count && !gpu_markers::draw_probe &&
+                             !gpu_markers::draw_arg_words && !gpu_markers::draw_stat_pool;
+    struct OpenScope {
+        bool active = false;
+        std::array<VkImageView, detail::max_render_targets> colors{};
+        std::size_t color_count = 0;
+        VkImageView depth = VK_NULL_HANDLE;
+        bool depth_on = false, stencil_on = false;
+        VkExtent2D area{};
+        std::uint32_t layers = 0;
+    } open;
+    const auto close_scope = [&] {
+        if (!open.active) return;
+        vk.end_rendering(command_buffer);
+        open.active = false;
+    };
+    // Consecutive memory-only barriers (UAV, aliasing, global, buffer, a buffer's transition) as one: the union of
+    // their scopes is never weaker than the run, as nothing runs between them (sp576: ~780 aliasing barriers a frame,
+    // each a drain of its own)
+    struct PendingBarrier {
+        VkPipelineStageFlags2 src = 0, dst = 0;
+        VkAccessFlags2 src_access = 0, dst_access = 0;
+        bool any = false;
+    } pending;
+    const bool coalesce = vk.pipeline_barrier2 != nullptr;
+    const auto flush_barrier = [&] {
+        if (!pending.any) return;
+        VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = pending.src;
+        barrier.dstStageMask = pending.dst;
+        barrier.srcAccessMask = pending.src_access;
+        barrier.dstAccessMask = pending.dst_access;
+        VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.memoryBarrierCount = 1;
+        dependency.pMemoryBarriers = &barrier;
+        vk.pipeline_barrier2(command_buffer, &dependency);
+        pending = {};
+    };
+    // a legacy-flag barrier into the run, or recorded at once without coalescing
+    const auto memory_barrier = [&](VkAccessFlags src_access, VkPipelineStageFlags src_stages, VkAccessFlags dst_access,
+                                    VkPipelineStageFlags dst_stages) {
+        if (!coalesce) return detail::memory_barrier(vk, command_buffer, src_access, src_stages, dst_access, dst_stages);
+        detail::restrict_to_queue(vk, src_stages, src_access);
+        detail::restrict_to_queue(vk, dst_stages, dst_access);
+        pending.src |= src_stages;
+        pending.dst |= dst_stages;
+        pending.src_access |= src_access;
+        pending.dst_access |= dst_access;
+        pending.any = true;
+    };
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
         const auto& p = prepared.commands[i];
+        // Commands that record nothing here (label waits and writes are cuts between submissions) keep the scope
+        if (open.active && !detail::draw_state(command) && !std::holds_alternative<LabelWait>(command) &&
+            !std::holds_alternative<LabelWrite>(command))
+            close_scope();
+        const bool memory_only =
+            std::holds_alternative<UavBarrier>(command) || std::holds_alternative<AliasingBarrier>(command) ||
+            std::holds_alternative<GlobalBarrier>(command) || std::holds_alternative<BufferBarrier>(command) ||
+            std::holds_alternative<LabelWait>(command) || std::holds_alternative<LabelWrite>(command) ||
+            (std::holds_alternative<TransitionBarrier>(command) && !p.binding.image);
+        if (!memory_only) flush_barrier();
         gpu_markers::reached(command_buffer, marker_slot, std::uint32_t(i));
         if (next_query < prepared.queries.size() && prepared.queries[next_query].command == i) {
             emit_query(prepared, prepared.queries[next_query++], command_buffer, vk, predicate);
@@ -206,7 +271,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             const VulkanAccess from = vulkan_access(transition->before, p.binding.presentable, predicates);
             const VulkanAccess to = vulkan_access(transition->after, p.binding.presentable, predicates);
             if (!p.binding.image) {
-                detail::memory_barrier(vk, command_buffer, from.access, from.stages, to.access, to.stages);
+                memory_barrier(from.access, from.stages, to.access, to.stages);
                 continue;
             }
             const auto range = detail::planes_for_layout(p.binding, p.range, separate);
@@ -228,11 +293,10 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                               VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
                 stages |= VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
             }
-            detail::memory_barrier(vk, command_buffer, src_access, stages, dst_access, stages);
+            memory_barrier(src_access, stages, dst_access, stages);
         } else if (std::holds_alternative<AliasingBarrier>(command)) {
-            detail::memory_barrier(vk, command_buffer, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                   VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            memory_barrier(VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         } else if (std::holds_alternative<GlobalBarrier>(command) || std::holds_alternative<BufferBarrier>(command)) {
             const auto [sync_before, sync_after, access_before, access_after] = std::visit(
                 [](const auto& c) -> std::array<std::uint32_t, 4> {
@@ -251,10 +315,11 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             barrier.dstAccessMask = dst.access;
             if (barrier.srcStageMask) detail::restrict_to_queue(vk, barrier.srcStageMask, barrier.srcAccessMask);
             if (barrier.dstStageMask) detail::restrict_to_queue(vk, barrier.dstStageMask, barrier.dstAccessMask);
-            VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            dependency.memoryBarrierCount = 1;
-            dependency.pMemoryBarriers = &barrier;
-            vk.pipeline_barrier2(command_buffer, &dependency);
+            pending.src |= barrier.srcStageMask;
+            pending.dst |= barrier.dstStageMask;
+            pending.src_access |= barrier.srcAccessMask;
+            pending.dst_access |= barrier.dstAccessMask;
+            pending.any = true;
         } else if (const auto* texture = std::get_if<TextureBarrier>(&command)) {
             const auto range = detail::planes_for_layout(p.binding, p.range, separate);
             const bool discard = (texture->flags & texture_barrier_discard) ||
@@ -892,14 +957,31 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
             constexpr VkPipelineStageFlags depth_stages =
                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            const GraphicsPipeline& graphics = *d.graphics;
+            // A console pipeline is built for the target it draws to (format_variant), so the target's aspects count:
+            // its description names a placeholder D32S8, and a D16 shadow map bound as a stencil attachment too was
+            // never written (sp275-sp279: shadow maps and depth passes kept their clear values)
+            const VkImageAspectFlags depth_aspects =
+                graphics.formats_from_targets ? d.depth.binding.aspects : graphics.depth_aspects;
+            const bool depth_on = d.depth.id && (depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT);
+            const bool stencil_on = d.depth.id && (depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
+            bool same_scope = batch_draws && open.active && open.color_count == d.colors.size() &&
+                              open.depth == (d.depth.id ? d.depth.view : VK_NULL_HANDLE) &&
+                              open.depth_on == depth_on && open.stencil_on == stencil_on &&
+                              open.area.width == d.area.width && open.area.height == d.area.height &&
+                              open.layers == d.layers;
+            for (std::size_t slot = 0; same_scope && slot < d.colors.size(); ++slot)
+                same_scope = open.colors[slot] == (d.colors[slot].id ? d.colors[slot].view : VK_NULL_HANDLE);
+            if (!same_scope) close_scope();
             std::array<VkRenderingAttachmentInfo, detail::max_render_targets> colors;
             colors.fill({VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO});
             for (std::size_t slot = 0; slot < d.colors.size(); ++slot) {
                 const auto& a = d.colors[slot];
                 if (!a.id) continue;  // an unbound slot: no image view, writes are dropped
                 const VkImageLayout layout = image_layout(a.binding, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-                detail::to_attachment(vk, command_buffer, a, layout, color_access,
-                                      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, tracker, separate);
+                if (!same_scope)
+                    detail::to_attachment(vk, command_buffer, a, layout, color_access,
+                                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, tracker, separate);
                 colors[slot].imageView = a.view;
                 colors[slot].imageLayout = layout;
                 colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -908,8 +990,9 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             if (d.depth.id) {
                 const VkImageLayout layout = image_layout(d.depth.binding, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-                detail::to_attachment(vk, command_buffer, d.depth, layout, depth_access, depth_stages, tracker,
-                                      separate);
+                if (!same_scope)
+                    detail::to_attachment(vk, command_buffer, d.depth, layout, depth_access, depth_stages, tracker,
+                                          separate);
                 depth.imageView = d.depth.view;
                 depth.imageLayout = layout;
                 depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -920,14 +1003,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             rendering.layerCount = d.layers;  // array views: SV_RenderTargetArrayIndex picks the layer
             rendering.colorAttachmentCount = std::uint32_t(d.colors.size());
             rendering.pColorAttachments = colors.data();
-            const GraphicsPipeline& graphics = *d.graphics;
-            // A console pipeline is built for the target it draws to (format_variant), so the target's aspects count:
-            // its description names a placeholder D32S8, and a D16 shadow map bound as a stencil attachment too was
-            // never written (sp275-sp279: shadow maps and depth passes kept their clear values)
-            const VkImageAspectFlags depth_aspects =
-                graphics.formats_from_targets ? d.depth.binding.aspects : graphics.depth_aspects;
-            if (d.depth.id && (depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) rendering.pDepthAttachment = &depth;
-            if (d.depth.id && (depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) rendering.pStencilAttachment = &depth;
+            if (depth_on) rendering.pDepthAttachment = &depth;
+            if (stencil_on) rendering.pStencilAttachment = &depth;
             const std::uint64_t capture_address =
                 gpu_markers::draw_probe
                     ? gpu_markers::draw_probe(command_buffer, std::uintptr_t(draw->pipeline), draw->user_data.data())
@@ -939,7 +1016,20 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                                     stat_indirect ? stat_indirect->kind == IndirectKind::dispatch_mesh
                                                                   : draw->mesh)
                     : gpu_markers::kDrawStatSlots;
-            vk.begin_rendering(command_buffer, &rendering);
+            if (!same_scope) {
+                vk.begin_rendering(command_buffer, &rendering);
+                if (batch_draws) {
+                    open.active = true;
+                    open.color_count = d.colors.size();
+                    for (std::size_t slot = 0; slot < d.colors.size(); ++slot)
+                        open.colors[slot] = d.colors[slot].id ? d.colors[slot].view : VK_NULL_HANDLE;
+                    open.depth = d.depth.id ? d.depth.view : VK_NULL_HANDLE;
+                    open.depth_on = depth_on;
+                    open.stencil_on = stencil_on;
+                    open.area = d.area;
+                    open.layers = d.layers;
+                }
+            }
             if (stat_slot < gpu_markers::kDrawStatSlots)
                 vk.begin_query(command_buffer, gpu_markers::draw_stat_pool, stat_slot, 0);
 
@@ -1039,7 +1129,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             }
             if (stat_slot < gpu_markers::kDrawStatSlots)
                 vk.end_query(command_buffer, gpu_markers::draw_stat_pool, stat_slot);
-            vk.end_rendering(command_buffer);
+            if (!batch_draws) vk.end_rendering(command_buffer);
             if (const auto* ind = std::get_if<ExecuteIndirect>(&command); ind && gpu_markers::draw_arg_words)
                 gpu_markers::capture_draw_args(command_buffer, p.binding.buffer,
                                                p.binding.buffer_offset + ind->argument_offset,
@@ -1048,6 +1138,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                                std::uintptr_t(draw->pipeline), ind->kind == IndirectKind::dispatch_mesh);
         }
     }
+    flush_barrier();
+    close_scope();
     gpu_markers::reached(command_buffer, marker_slot, std::uint32_t(commands.size()));
     // Predication does not carry over to the next command list.
     if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
