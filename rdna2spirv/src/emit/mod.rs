@@ -115,6 +115,19 @@ pub fn bvh_native() -> bool {
     BVH_NATIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static RAW_DESCRIPTORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// --raw-descriptors: image and sampler descriptors are the console's T#/S# words themselves, handed to a patched
+/// RADV as the descriptor (Bootytrap.AMD ImageDescriptor/SamplerDescriptor); the runtime writes RADV's hardware
+/// descriptors into the game's heap, so no lookup table, no view tags and one view class
+pub fn set_raw_descriptors(on: bool) {
+    RAW_DESCRIPTORS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn raw_descriptors() -> bool {
+    RAW_DESCRIPTORS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static EMULATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// --wave64-emulate: wave64 compute and mesh programs exact on any subgroup size (emulate.rs)

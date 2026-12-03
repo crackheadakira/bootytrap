@@ -128,6 +128,10 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
 pub const BOOTYTRAP_SET: &str = "Bootytrap.AMD";
 /// Opcode 1: uvec4 BvhIntersectRay(uvec4 descriptor, uvec2 node, float extent, vec3 origin, vec3 dir, vec3 inv_dir)
 pub const BVH_INTERSECT_RAY: u32 = 1;
+/// Opcode 2: uint ImageDescriptor(uvec4 T# words 0-3, uvec4 words 4-7), an index whose image array element has this descriptor
+pub const IMAGE_DESCRIPTOR: u32 = 2;
+/// Opcode 3: uint SamplerDescriptor(uvec4 S#), the same for a sampler array
+pub const SAMPLER_DESCRIPTOR: u32 = 3;
 
 // The console's own operands, unchanged: the hardware instruction reads the same descriptor and node pointer
 fn native(l: &mut Lower, is64: bool, desc: &[Id], regs: &[u8], d: u8, guard: Option<Bool>) -> R {

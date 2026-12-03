@@ -574,6 +574,19 @@ impl Lower<'_> {
         if let Some(&x) = self.desc_cache.get(&words) {
             return Ok(x);
         }
+        if super::raw_descriptors() {
+            let v4 = self.t.v4uint;
+            let lo = self.op(Op::CompositeConstruct, v4, &words[..4]);
+            let set = self.bootytrap_set();
+            let r = if n == 8 {
+                let hi = self.op(Op::CompositeConstruct, v4, &words[4..]);
+                self.op(Op::ExtInst, self.t.uint, &[set, super::bvh::IMAGE_DESCRIPTOR, lo, hi])
+            } else {
+                self.op(Op::ExtInst, self.t.uint, &[set, super::bvh::SAMPLER_DESCRIPTOR, lo])
+            };
+            self.desc_cache.insert(words, r);
+            return Ok(r);
+        }
         let filled = match *o {
             Operand::Scalar { code, .. } => {
                 range_values(&self.cur_reads, code, n).and_then(|v| self.desc_fills.get(&v).copied())
@@ -593,6 +606,10 @@ impl Lower<'_> {
     /// through a null descriptor and reads it as zero; the fallback images every miss shares then stay zero instead
     /// of passing one shader's stores to another's reads (sp198, sp201: fspx/2ef0991b sampled its own stores)
     fn bound_only(&mut self, go: Id, index: Id) -> Id {
+        // A real null descriptor drops the write in hardware
+        if super::raw_descriptors() {
+            return go;
+        }
         let named = self.ne0(index);
         self.bop(Op::LogicalAnd, &[go, named])
     }
@@ -602,6 +619,9 @@ impl Lower<'_> {
     /// would read past the end of a shorter array (sp197, sp199: set 0 descriptor reads off the pool faulted)
     fn image_index(&mut self, img: &Img) -> R<Id> {
         let raw = self.desc_index(&img.rsrc, 8)?;
+        if super::raw_descriptors() {
+            return Ok(raw);
+        }
         let (k24, low) = (self.u(24), self.u(0x00ff_ffff));
         let tag = self.uop(Op::ShiftRightLogical, &[raw, k24]);
         let index = self.uop(Op::BitwiseAnd, &[raw, low]);
@@ -870,6 +890,15 @@ impl Lower<'_> {
         view: &dyn Fn(&mut Self, u8) -> Id,
     ) -> R {
         let word1 = self.word(&img.rsrc, 1)?;
+        // A hardware descriptor converts per its own format: one view class reads every format bit-exactly (d16
+        // still packs per class here)
+        if super::raw_descriptors() && !img.d16 {
+            let im = view(self, 0);
+            let r = read(self, im, 0);
+            let u = self.op(Op::Bitcast, self.t.v4uint, &[r]);
+            self.write_components(img, u, guard);
+            return Ok(());
+        }
         let (is_u, is_s) = self.format_class(word1);
         let hit = self.ne0(index);
         let use_u = self.bop(Op::LogicalAnd, &[is_u, hit]);
@@ -1187,6 +1216,11 @@ fn store(l: &mut Lower, inst: &Inst, guard: Option<Bool>) -> R {
         let im = l.load_image(Binding::Storage(view, class), index);
         l.m.emit(Op::ImageWrite, &[im, iv, texel]);
     };
+    if super::raw_descriptors() {
+        write(l, 0, v4f);
+        l.end_if(merge);
+        return Ok(());
+    }
     let (s_lbl, rest, e2, u_lbl, f_lbl, e3) =
         (l.m.id(), l.m.id(), l.m.id(), l.m.id(), l.m.id(), l.m.id());
     l.m.emit(Op::SelectionMerge, &[e2, SelectionControl::None.word()]);

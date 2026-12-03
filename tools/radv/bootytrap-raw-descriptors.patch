@@ -1,0 +1,74 @@
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2120,6 +2120,10 @@
+ # 6. inverse ray direction (componentwise 1.0/ray direction)
+ intrinsic("bvh64_intersect_ray_amd", [4, 2, 1, 3, 3, 3], 4, flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
++# Bootytrap: a console T# (8 dwords) or S# (4 dwords) used as the descriptor of the image/sampler array element it
++# indexes (radv_nir_lower_descriptors.c replaces the element's descriptor load with this source)
++intrinsic("bootytrap_descriptor_amd", src_comp=[0], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ # 1. HW descriptor
+ # 2. BVH base
+ # 3. instance cull mask
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -817,6 +817,7 @@
+    case nir_intrinsic_is_sparse_resident_zink:
+    case nir_intrinsic_sparse_residency_code_and:
+    case nir_intrinsic_bvh64_intersect_ray_amd:
++   case nir_intrinsic_bootytrap_descriptor_amd:
+    case nir_intrinsic_bvh8_intersect_ray_amd:
+    case nir_intrinsic_load_sample_positions_amd:
+    case nir_intrinsic_image_deref_load_param_intel:
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -987,6 +987,24 @@
+       vtn_push_nir_ssa(b, w[2], r);
+       return true;
+    }
++   case 2:
++   case 3: {
++      /* ImageDescriptor(uvec4 T# words 0-3, uvec4 words 4-7) / SamplerDescriptor(uvec4 S#): an index into an image or
++       * sampler array whose element's descriptor is these words (radv_nir_lower_descriptors.c) */
++      vtn_fail_if(count != (w[4] == 2 ? 7u : 6u), "Bootytrap.AMD descriptor instruction operand count");
++      nir_def *words = vtn_get_nir_ssa(b, w[5]);
++      if (w[4] == 2)
++         words = nir_vec8(&b->nb, nir_channel(&b->nb, words, 0), nir_channel(&b->nb, words, 1),
++                          nir_channel(&b->nb, words, 2), nir_channel(&b->nb, words, 3),
++                          nir_channel(&b->nb, vtn_get_nir_ssa(b, w[6]), 0),
++                          nir_channel(&b->nb, vtn_get_nir_ssa(b, w[6]), 1),
++                          nir_channel(&b->nb, vtn_get_nir_ssa(b, w[6]), 2),
++                          nir_channel(&b->nb, vtn_get_nir_ssa(b, w[6]), 3));
++      vtn_fail_if(words->num_components != (w[4] == 2 ? 8 : 4), "Bootytrap.AMD descriptor of the wrong size");
++      words = nir_read_first_invocation(&b->nb, words);
++      vtn_push_nir_ssa(b, w[2], nir_bootytrap_descriptor_amd(&b->nb, words));
++      return true;
++   }
+    default:
+       vtn_fail("Unknown Bootytrap.AMD instruction %u", w[4]);
+    }
+--- a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
+@@ -242,6 +242,21 @@
+    bool indirect = false;
+    uint32_t plane_offset;
+ 
++   /* Bootytrap: an array element indexed by bootytrap_descriptor_amd has those words as its descriptor */
++   if (deref && deref->deref_type == nir_deref_type_array) {
++      nir_instr *src = nir_def_instr(deref->arr.index.ssa);
++      if (src->type == nir_instr_type_intrinsic &&
++          nir_instr_as_intrinsic(src)->intrinsic == nir_intrinsic_bootytrap_descriptor_amd) {
++         nir_def *words = nir_instr_as_intrinsic(src)->src[0].ssa;
++         if (desc_type == AC_DESC_SAMPLER || desc_type == AC_DESC_BUFFER)
++            return nir_trim_vector(b, words, 4);
++         if (desc_type == AC_DESC_FMASK)
++            return nir_imm_zero(b, 8, 32);
++         assert(words->num_components == 8);
++         return words;
++      }
++   }
++
+    if (deref) {
+       nir_variable *var = nir_deref_instr_get_variable(deref);
+       assert(var && !index);
