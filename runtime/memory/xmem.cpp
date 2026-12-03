@@ -1621,6 +1621,9 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
         return f && f->slab ? Kind::slab : Kind::section;
     };
     std::vector<bool> was_slab;
+    // A stream pool page's CPU-view mapping is not bound into the window: the GPU reads pool pages through the GPU
+    // view (slot 31) only, and each bind is a page-table update (sp520: binds 6.7 ms a frame)
+    std::vector<bool> was_pool;
     for (size_t i = 0; i < count;) {
         size_t j = i + 1;
         const Kind kind = kind_of(i);
@@ -1632,9 +1635,13 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
         }
         if (s.gpu_listening) {
             was_slab.assign(j - i, false);
+            was_pool.assign(j - i, false);
             for (size_t k = i; k < j; ++k)
                 if (const auto v = s.views.find(vas[k]); v != s.views.end())
-                    if (const Frame* f = view_frame(s, v->second); f && f->slab) was_slab[k - i] = true;
+                    if (const Frame* f = view_frame(s, v->second); f && f->slab) {
+                        was_slab[k - i] = true;
+                        was_pool[k - i] = f->pool;
+                    }
         }
         if (kind == Kind::slab) {
             for (size_t k = i; k < j; ++k) {
@@ -1657,7 +1664,9 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
         if (s.gpu_listening) {
             for (size_t k = i; k < j; ++k) {
                 const Frame* f = kind == Kind::unmap ? nullptr : frame(s, pages[k]);
+                if (kind == Kind::slab && f->pool) continue;
                 if (kind == Kind::slab) s.gpu_events.push_back({vas[k], f->section, f->offset, true});
+                else if (was_slab[k - i] && was_pool[k - i]) continue;
                 else if (was_slab[k - i]) s.gpu_events.push_back({vas[k], nullptr, 0, true});
                 else s.gpu_events.push_back({vas[k], f ? f->section : nullptr, f ? f->offset : 0});
             }
@@ -1871,6 +1880,7 @@ void take_gpu_events(std::vector<GpuPageEvent>& out) {
                 if (index >= s.frames.size()) continue;
                 f = &s.frames[index];
             }
+            if (f->pool) continue;  // CPU-view pool pages: not bound (map_pages)
             out.push_back({va, f->section, f->offset, f->slab});
         }
         for (const auto& [base, run] : s.private_runs)

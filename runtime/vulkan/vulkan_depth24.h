@@ -11,6 +11,7 @@
 #define VK_NO_PROTOTYPES
 #endif
 #include <vulkan/vulkan.h>
+#include "vulkan/vk_census.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -154,7 +155,9 @@ public:
             }
             for (auto& chunk : retired_[i].chunks) {
                 chunk.used = 0;
-                if (spare_.size() < 4) spare_.push_back(chunk);
+                // Enough spares for a frame's submissions (sp521: ~80 a frame, 4 kept: ~50 chunks of 4 MiB device memory
+                // allocated and freed a second)
+                if (spare_.size() < 64) spare_.push_back(chunk);
                 else destroy(chunk);
             }
             retired_[i].chunks.clear();
@@ -342,6 +345,7 @@ private:
 
     void destroy(Chunk& chunk) {
         if (chunk.buffer) vk_.vkDestroyBuffer(device_, chunk.buffer, nullptr);
+        census::note_free(chunk.memory);  // DEBUG: vk_census.h, this table frees outside the counted one
         if (chunk.memory) vk_.vkFreeMemory(device_, chunk.memory, nullptr);
         chunk = {};
     }

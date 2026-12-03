@@ -340,11 +340,14 @@ private:
         void* mapped = nullptr;
         DeviceState* device = nullptr;
         bool registered = false;  // added to the context for a deferred upload (bootytrap::pending_uploads)
+        bool in_block = false;    // a slot of a shared staging block (pooled_staging): never freed, always pooled
         Resource* target = nullptr;  // a deferred upload's texture, referenced until its batch has run (sp221)
 
         bootytrap::ResourceId id() const { return reinterpret_cast<bootytrap::ResourceId>(&binding); }
 
         bool create(DeviceState& state, std::uint64_t size, bool read_back);
+        // A buffer over [offset, offset + size) of `block`, mapped at `block_map` + offset; the block stays the pool's
+        bool create_in(DeviceState& state, VkDeviceMemory block, void* block_map, VkDeviceSize offset, std::uint64_t size);
 
         bool execute(DeviceState& state, const bootytrap::CommandList& list);
 
