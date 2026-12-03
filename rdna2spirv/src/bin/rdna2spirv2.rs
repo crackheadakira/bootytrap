@@ -268,6 +268,7 @@ fn produce(
     let _ = std::fs::remove_file(&index_path);
     let results = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
     let started = std::time::Instant::now();
     std::thread::scope(|s| {
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
@@ -275,6 +276,35 @@ fn produce(
                 while let Some(p) = listings.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let r = produce_one(p, out, validate, modules);
                     results.lock().unwrap().push(r);
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        // Progress for long runs (make_game's shaders stage shows these lines), every 5 s
+        let total = listings.len();
+        if total >= 200 {
+            let (done, started) = (&done, &started);
+            s.spawn(move || {
+                let tick = std::time::Duration::from_millis(250);
+                let mut last = std::time::Instant::now();
+                loop {
+                    std::thread::sleep(tick);
+                    let n = done.load(Ordering::Relaxed);
+                    if n >= total {
+                        return;
+                    }
+                    if last.elapsed().as_secs() < 5 {
+                        continue;
+                    }
+                    last = std::time::Instant::now();
+                    let secs = started.elapsed().as_secs_f64();
+                    let left = if n > 0 { secs / n as f64 * (total - n) as f64 } else { 0.0 };
+                    println!(
+                        "  translating: {n} of {total} shaders ({:.0}%), {secs:.0} s, about {left:.0} s left",
+                        100.0 * n as f64 / total as f64
+                    );
+                    use std::io::Write;
+                    let _ = std::io::stdout().flush();
                 }
             });
         }
