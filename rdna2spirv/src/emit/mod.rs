@@ -140,6 +140,19 @@ pub fn native_f16() -> bool {
     NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static NATIVE_FLOAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// --native-float: f32 ops whose exact console result the host's own instruction gives on RDNA2 under the same MODE
+/// (v_fract/floor/ceil, v_cvt_u32/i32_f32, v_min/max/med3_f32) as the plain SPIR-V op, without the wrappers that
+/// rebuild that result on any GPU
+pub fn set_native_float(on: bool) {
+    NATIVE_FLOAT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn native_float() -> bool {
+    NATIVE_FLOAT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static SELECT_GUARDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// --select-guards: every guarded vector write as a select on the lane's EXEC bit, as before; by default a run of

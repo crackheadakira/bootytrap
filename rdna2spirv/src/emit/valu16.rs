@@ -1152,6 +1152,11 @@ impl Lower<'_> {
     /// to inf, or toward zero with finite values past the range at 65504; f16 denormals made, f32 denormals 0, NaN
     /// quiet with its top payload bits
     pub(super) fn f16_bits(&mut self, f: Id, rtz: bool) -> Id {
+        if super::native_f16() && !rtz {
+            let h = self.half_ty();
+            let x = self.op(Op::FConvert, h, &[f]);
+            return self.half_to_bits(x);
+        }
         let x = self.tou(f);
         let k16 = self.u(16);
         let sgn = self.uop(Op::ShiftRightLogical, &[x, k16]);
@@ -1501,6 +1506,10 @@ impl Lower<'_> {
     }
 
     fn half_to_f32(&mut self, h: Id) -> Id {
+        if super::native_f16() {
+            let f = self.bits_to_half(h);
+            return self.op(Op::FConvert, self.t.float, &[f]);
+        }
         let (k15, k16, k10, k13, k23) =
             (self.u(15), self.u(16), self.u(10), self.u(13), self.u(23));
         let one = self.u(1);
