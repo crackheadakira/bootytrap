@@ -3,6 +3,9 @@
 #include "core/shims.h"
 #include "memory/readable.h"
 #include "diag/copy_ledger.h"
+#include "memory/pool_roles.h"
+#include "memory/xmem_gpu.h"
+#include <atomic>
 
 
 namespace rt::d3d12 {
@@ -72,7 +75,34 @@ std::unordered_set<std::uint64_t> g_referenced_pages;
 // every sync were 7.7% of the submit thread in game (sp460)
 std::vector<std::pair<std::uint64_t, std::uint64_t>> g_pending_references;  // under g_referenced_mutex
 
+namespace {
+std::atomic<bool> g_title_copies{false};  // a sync found something to copy: they stay on
+std::atomic<bool> g_title_check{true};    // this submit is a check
+}  // namespace
+
+void note_title_copy(const char* why) {
+    if (!g_title_copies.exchange(true, std::memory_order_acq_rel))
+        BT_WARN("title memory", "title memory sync found a copy to make (%s): the syncs run at every submit from now on "
+                "(TITLE_SYNC)\n", why);
+}
+
+bool title_sync_now() {
+    static const bool always = sw::get(sw::TITLE_SYNC) != "auto";
+    if (always || g_title_copies.load(std::memory_order_acquire) || rt::xmem::unslabbed_gpu_memory()) return true;
+    if (!rt::xmem::slabs_active() || !bootytrap::pool_roles::on()) return true;
+    return g_title_check.load(std::memory_order_acquire);
+}
+
+void title_sync_begin_submit() {
+    static std::atomic<std::uint64_t> submits{0};
+    const bool check = submits.fetch_add(1, std::memory_order_relaxed) % 16 == 0;
+    g_title_check.store(check, std::memory_order_release);
+    static auto& skipped = bootytrap::stats::named("title_sync.skipped_submits");
+    if (!check && !title_sync_now()) skipped.fetch_add(1, std::memory_order_relaxed);
+}
+
 void note_referenced(std::uint64_t va, std::uint64_t size) {
+    if (!title_sync_now()) return;
     constexpr std::uint64_t kPage = 0x10000;
     static const bool report = sw::get(sw::RESIDENCY_REPORT);
     std::lock_guard lock(g_referenced_mutex);
@@ -116,6 +146,7 @@ void note_outside_slabs(std::uint64_t va, std::uint64_t size) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
     if (!allocations.insert(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase)).second) return;
+    note_title_copy("committed title memory outside the slabs");
     const rt::memory::OwnerInfo owner = rt::memory::title_owner(va);
     BT_WARN("title memory", "the GPU reads title memory outside the slabs: VA 0x%llx + 0x%llx; allocation %p (protect "
             "0x%lx), region %p + 0x%llx protect 0x%lx type 0x%lx; %s%s%s; read as %s %s\n", (unsigned long long)va,
@@ -149,6 +180,7 @@ void sync_title_mirror(std::uint64_t va, std::uint64_t size) {
                           (unsigned long long)size);
             namespace ledger = bootytrap::copy_ledger;
             ledger::unguard(reinterpret_cast<const void*>(src), n);
+            note_title_copy("a mirror copy");
             copy_readable(m.mirror + offset, src, n);
             ledger::note(ledger::kMirror, n, src);
             return;
@@ -361,6 +393,7 @@ bool sync_title_arena(std::uint64_t va, std::uint64_t size) {
         if (!it->second) continue;
         namespace ledger = bootytrap::copy_ledger;
         const auto arena_copy = [&](std::uint64_t from, std::uint64_t n) {
+            note_title_copy("an arena copy");
             ledger::unguard(reinterpret_cast<const void*>(from), n);
             copy_readable(state->arena.mapped + from, from, n);
             ledger::note(ledger::kArena, n, from);

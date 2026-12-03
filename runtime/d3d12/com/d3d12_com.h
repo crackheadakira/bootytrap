@@ -417,6 +417,12 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
 void sync_title_mirror(std::uint64_t va, std::uint64_t size);
 // The window binds (or copies) the mapped pages of [va, va + size) at its next flush, for the GPU to read them there
 void note_referenced(std::uint64_t va, std::uint64_t size);
+// TITLE_SYNC=auto: whether the title memory syncs run now. They find nothing to copy while all GPU-visible title memory
+// is in the slabs (the window shows the title's bytes at their VAs), so they run on every 16th submit only, as a check;
+// one that finds a copy to make (note_title_copy) keeps them on for the rest of the run
+bool title_sync_now();
+void title_sync_begin_submit();
+void note_title_copy(const char* why);
 // The same for a read with no known size, `cap` bytes from `va`: with BOOTYTRAP_ROOT_VIEW_CLIP only the title memory
 // there (cut at the end of its allocation, nothing outside it). `what` and `who` name it in the log of skips.
 void sync_title_capped(std::uint64_t va, std::uint64_t cap, const char* what, const char* who = "");

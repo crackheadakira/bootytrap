@@ -575,6 +575,7 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
             page = {nullptr, va};
             window.cpu_pages[va] = window.flushes;
             ++window.cpu_pages_bound;
+            note_title_copy("a title CPU page bound as a mirror page");
         } else {
             continue;
         }
@@ -586,6 +587,7 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
             copy_window_page(page, slot);
             recopy_check = false;
         }
+        if (page.section) note_title_copy("a mapped page bound on reference");
         window.bound[va] = page;
         if (va < window.arena_bound) window.title_pages.insert(va);
         if (residency_report()) {

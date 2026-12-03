@@ -148,6 +148,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_TITLE_RESIDENT_OVERLAP` | flag | `1` | Slot 70 title textures overlap others only by their view's resident mips (tail-first chain), not the whole chain |
 | `BOOTYTRAP_TITLE_SLABS` | flag | `1` | Put GPU-visible title memory in GPU memory slabs (0: sections and private pages) |
 | `BOOTYTRAP_TITLE_STREAMER_RETIRE` | flag | `1` | Retire slot 70 title textures when the game's texture streamer swaps, releases or destroys their block (hooks on FUN_145454ca0 / FUN_144fb03f0) |
+| `BOOTYTRAP_TITLE_SYNC` | str | `auto` | auto: while all GPU-visible title memory is in the slabs, the per-submit title memory syncs (table buffer scans, root views, argument blocks, referenced pages) run only every 16th submit, as a check; any copy they find keeps them on. always: at every submit |
 | `BOOTYTRAP_TITLE_VIEW_MIPS` | flag | `1` | A dense slot 70 title texture viewed from mip m > 0 gets an image of mips m.. only (the console holds only those), the view rebased |
 | `BOOTYTRAP_UPLOAD_SYSMEM` | flag | `0` | Upload heaps in system memory even with Resizable BAR |
 | `BOOTYTRAP_VIRTUALALLOC_SLABS` | flag | `0` | Memory the title VirtualAllocs for the GPU (MEM_GRAPHICS or PAGE_GRAPHICS_*) in title memory slabs, bound by the window with no copies; MEM_GRAPHICS alone goes to GTT |

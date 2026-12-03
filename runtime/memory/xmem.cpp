@@ -778,6 +778,8 @@ bool slabs_on() {
     return bootytrap::sw::get(bootytrap::sw::TITLE_SLABS) && g_slabs.allocate;
 }
 
+std::atomic<bool> g_unslabbed_gpu{false};  // rt::xmem::note_unslabbed_gpu_memory
+
 namespace physical {
 
 constexpr SIZE_T kPage = kXmemPageSize64k;
@@ -1188,6 +1190,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
             BT_WARN_FIRST(8, "xmem", "no slab for %llu physical pages (attributes 0x%llx): a section instead\n",
                              static_cast<unsigned long long>(rest), static_cast<unsigned long long>(attributes));
         }
+        if (slabs_on()) rt::xmem::note_unslabbed_gpu_memory("physical pages in a section");
         HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
                                             static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes), nullptr);
         if (!section) {
@@ -1567,12 +1570,14 @@ void* slab_virtual_alloc(SIZE_T size, DWORD allocation_type, DWORD protect) {
     rt::xmem::SlabRun run;
     if (!g_slabs.allocate(placement, bytes, run)) {
         BT_WARN("xmem", "no slab for %zu MiB of GPU memory (protect 0x%lx)\n", bytes >> 20, protect);
+        rt::xmem::note_unslabbed_gpu_memory("a GPU heap without a slab");
         return nullptr;
     }
     void* const p = console_virtual_alloc(nullptr, bytes, allocation_type & ~MEM_COMMIT, PAGE_READWRITE, true,
                                           rt::memory::Owner::slab, nullptr);
     if (!p || !g_slabs.map(run, p)) {
         BT_WARN("xmem", "could not alias %zu MiB of GPU memory (protect 0x%lx) at %p\n", bytes >> 20, protect, p);
+        rt::xmem::note_unslabbed_gpu_memory("a GPU heap not aliased to its slab");
         if (p) VirtualFree(p, 0, MEM_RELEASE);
         g_slabs.free(run);
         return nullptr;
@@ -1904,6 +1909,16 @@ void take_gpu_events(std::vector<GpuPageEvent>& out) {
     out.insert(out.end(), s.gpu_events.begin(), s.gpu_events.end());
     s.gpu_events.clear();
 }
+
+void note_unslabbed_gpu_memory(const char* why) {
+    if (!g_unslabbed_gpu.exchange(true, std::memory_order_acq_rel))
+        BT_WARN("xmem", "GPU-visible title memory outside the slabs (%s): title memory syncs run at every submit "
+                "from now on\n", why);
+}
+
+bool unslabbed_gpu_memory() { return g_unslabbed_gpu.load(std::memory_order_acquire); }
+
+bool slabs_active() { return slabs_on(); }
 
 bool slab_backed(std::uint64_t va, std::uint64_t size) {
     if (!size || !g_slabs.allocate) return false;

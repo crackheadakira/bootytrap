@@ -72,6 +72,11 @@ void take_gpu_written(std::vector<GpuPageEvent>& out);
 // a BVH streamed into a pool page whose window copy still held an older, rehydrated structure)
 void note_va_written(std::uint64_t va, std::size_t size);
 bool slab_backed(std::uint64_t va, std::uint64_t size);
+// GPU-visible title memory was made outside the slabs (a slab was full: a section or a plain allocation instead), so the
+// copy paths have work to do; d3d12::title_sync_now keeps them on from then on
+bool slabs_active();  // title memory slabs registered and on
+void note_unslabbed_gpu_memory(const char* why);
+bool unslabbed_gpu_memory();
 bool pool_gpu_map(std::uint64_t dir_va, void*& section, std::uint64_t& offset, bool& slab);
 void pool_gpu_unmap(std::uint64_t dir_va);
 bool move_slab_run_to_gtt(std::uint64_t va, std::uint64_t size);
