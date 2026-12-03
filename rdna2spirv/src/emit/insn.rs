@@ -1189,12 +1189,13 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     } else {
         word1
     };
-    let imm: i64 = if sbuf {
-        i64::from(offset as u32)
-    } else {
-        i64::from(offset)
-    };
-    let imm = imm & !3;
+    let m = l.u(0xFFFF_FFFC);
+    let lo4 = l.uop(Op::BitwiseAnd, &[lo, m]);
+    let addr = join64(l, lo4, hi);
+    if sbuf {
+        return s_buffer_load(l, &base, soffset, offset as u32, addr, word1, dcode, n);
+    }
+    let imm = i64::from(offset) & !3;
     let off64 = match soffset {
         Operand::Scalar { code: NULL, .. } => l.ul(imm as u64),
         o => {
@@ -1210,9 +1211,6 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
             }
         }
     };
-    let m = l.u(0xFFFF_FFFC);
-    let lo4 = l.uop(Op::BitwiseAnd, &[lo, m]);
-    let addr = join64(l, lo4, hi);
     let full = l.op(Op::IAdd, wide, &[addr, off64]);
     let hb = l.heap_base();
     let host = l.op(Op::IAdd, wide, &[hb, full]);
@@ -1226,68 +1224,6 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
         l.m.emit(Op::Load, &[l.t.uint, id, p, l.load_access(), 4]);
         id
     };
-    if sbuf {
-        // In range as 32-bit uniform compares (SALU): the limit nr * stride (nr alone for stride 0) saturated at 2^32 - 1,
-        // the end of each dword with its carry. A 64-bit compare has no scalar form on RDNA2 and became a VALU compare
-        // into an SGPR-pair lane mask per dword (sp533: 604 v_cmp_ge_u64 in one mesh shader). Differs from the 64-bit
-        // rule only for a buffer of 4 GiB or more read past 2^32 - 64
-        let nr = l.word(&base, 2)?;
-        let (k16, k14) = (l.u(16), l.u(14));
-        let stride = l.uop(Op::BitFieldUExtract, &[word1, k16, k14]);
-        let pair = l.m.struct_type_cached2(l.t.uint);
-        let mul = l.op(Op::UMulExtended, pair, &[nr, stride]);
-        let lo = l.m.value(Op::CompositeExtract, l.t.uint, &[mul, 0]);
-        let mhi = l.m.value(Op::CompositeExtract, l.t.uint, &[mul, 1]);
-        let big = l.ne0(mhi);
-        let all = l.u(0xFFFF_FFFF);
-        let prod = l.select_u(big, all, lo);
-        let z = l.u(0);
-        let raw = l.bop(Op::IEqual, &[stride, z]);
-        let lim = l.select_u(raw, nr, prod);
-        let off32 = l.op(Op::UConvert, l.t.uint, &[off64]);
-        let off_hi = {
-            let k32 = l.ul(32);
-            let h = l.op(Op::ShiftRightLogical, wide, &[off64, k32]);
-            let h = l.op(Op::UConvert, l.t.uint, &[h]);
-            l.ne0(h)
-        };
-        let oks: Vec<Id> = (0..u32::from(n))
-            .map(|i| {
-                let k = l.u(4 * i + 4);
-                let end = l.uop(Op::IAdd, &[off32, k]);
-                let carry = l.bop(Op::ULessThan, &[end, off32]);
-                let wrap = l.bop(Op::LogicalOr, &[carry, off_hi]);
-                let fits = l.bop(Op::ULessThanEqual, &[end, lim]);
-                let no_wrap = l.bop(Op::LogicalNot, &[wrap]);
-                l.bop(Op::LogicalAnd, &[fits, no_wrap])
-            })
-            .collect();
-        // No branch, and one base per descriptor, not per load (sp533: branches and per-load pointers kept the
-        // driver from merging the loads of one constant buffer, and the scalars kept across them spilled thousands
-        // of SGPRs): every dword loads at its dword index from the buffer's base, and an out-of-range one reads 0. A
-        // null descriptor (NUM_RECORDS 0) reads window VA 0 instead; the window is sparse
-        // (residencyNonResidentStrict), so a read past a buffer's end there never faults
-        let k0 = l.u(0);
-        let null = l.bop(Op::IEqual, &[nr, k0]);
-        let at = {
-            let based = l.op(Op::IAdd, wide, &[hb, addr]);
-            l.op(Op::Select, wide, &[null, hb, based])
-        };
-        let ptr = l.op(Op::ConvertUToPtr, ptr_arr, &[at]);
-        let k2 = l.u(2);
-        let first = l.uop(Op::ShiftRightLogical, &[off32, k2]);
-        for i in 0..usize::from(n) {
-            let ki = l.u(i as u32);
-            let idx = l.uop(Op::IAdd, &[first, ki]);
-            let p = l.op(Op::AccessChain, ptr_uint, &[ptr, idx]);
-            let g = l.m.id();
-            l.m.emit(Op::Load, &[l.t.uint, g, p, l.load_access(), 4]);
-            let z = l.u(0);
-            let v = l.select_u(oks[i], g, z);
-            l.write_s(dcode + i as u8, v)?;
-        }
-        return Ok(());
-    }
     let vals: Vec<Id> = (0..n)
         .map(|i| {
             let idx = l.u(u32::from(i));
@@ -1296,6 +1232,65 @@ fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
         .collect();
     for (i, v) in vals.into_iter().enumerate() {
         l.write_s(dcode + i as u8, v)?;
+    }
+    Ok(())
+}
+
+// The operands are aligned separately. In dwords the sum of two u32 byte offsets and up to 16
+// dwords fits in u32, including accesses that cross the 4 GiB byte boundary.
+fn s_buffer_load(
+    l: &mut Lower,
+    base: &Operand,
+    soffset: Operand,
+    offset: u32,
+    addr: Id,
+    word1: Id,
+    dcode: u8,
+    n: u8,
+) -> R {
+    let k2 = l.u(2);
+    let first = l.u(offset >> 2);
+    let first = match soffset {
+        Operand::Scalar { code: NULL, .. } => first,
+        reg => {
+            let bytes = l.word(&reg, 0)?;
+            let dwords = l.uop(Op::ShiftRightLogical, &[bytes, k2]);
+            l.uop(Op::IAdd, &[first, dwords])
+        }
+    };
+    let nr = l.word(base, 2)?;
+    let (k16, k14) = (l.u(16), l.u(14));
+    let stride = l.uop(Op::BitFieldUExtract, &[word1, k16, k14]);
+    let one = l.u(1);
+    let stride = l.ext(l.t.uint, Glsl::UMax, &[stride, one]);
+    let pair = l.m.struct_type_cached2(l.t.uint);
+    let mul = l.op(Op::UMulExtended, pair, &[nr, stride]);
+    let lo = l.m.value(Op::CompositeExtract, l.t.uint, &[mul, 0]);
+    let hi = l.m.value(Op::CompositeExtract, l.t.uint, &[mul, 1]);
+    let lo = l.uop(Op::ShiftRightLogical, &[lo, k2]);
+    // Three 4 GiB chunks already exceed any offset expressible by this instruction.
+    // Clamp the high word before shifting it into the 32-bit dword limit.
+    let three = l.u(3);
+    let hi = l.ext(l.t.uint, Glsl::UMin, &[hi, three]);
+    let k30 = l.u(30);
+    let hi = l.uop(Op::ShiftLeftLogical, &[hi, k30]);
+    let limit = l.uop(Op::BitwiseOr, &[lo, hi]);
+
+    // Keep one base pointer per descriptor so the driver can combine adjacent loads.
+    // Null descriptors read the sparse window at VA 0. Mask each out-of-range result.
+    let zero = l.u(0);
+    let null = l.bop(Op::IEqual, &[nr, zero]);
+    let zero_addr = l.ul(0);
+    let va = l.op(Op::Select, l.t.ulong, &[null, zero_addr, addr]);
+    let ptr = l.psb_words(va);
+    for i in 0..n {
+        let word = l.u(u32::from(i));
+        let index = l.uop(Op::IAdd, &[first, word]);
+        let valid = l.bop(Op::ULessThan, &[index, limit]);
+        let p = l.psb_word(ptr, index);
+        let value = l.load_word(p);
+        let value = l.select_u(valid, value, zero);
+        l.write_s(dcode + i, value)?;
     }
     Ok(())
 }

@@ -20,15 +20,7 @@ pub struct Access {
     /// Bytes from one dword to the next: 4, or 4 * index_stride in the scratch swizzle
     pub step: Id,
     pub words: [Id; 4],
-    nr64: Id,
-    off64: Id,
-    offs64: Id,
-    stride64: Id,
-    p1: Id,
-    p2: Id,
-    p3: Id,
-    sw3: Id,
-    modes: [Id; 3],
+    available: Id,
 
     /// The scratch swizzle (SWIZZLE_ENABLE and ADD_TID_ENABLE without idxen), where typed formats over 4 bytes are
     /// suppressed
@@ -127,23 +119,30 @@ impl Lower<'_> {
         };
         let t64 = self.op(Op::UConvert, wide, &[total]);
         let addr = self.op(Op::IAdd, wide, &[base, t64]);
-        let p1 = self.bop(Op::ULessThan, &[idx, d[2]]);
-        let p2 = self.ne0(d[2]);
-        let off64 = self.op(Op::UConvert, wide, &[off]);
-        let soff64 = self.op(Op::UConvert, wide, &[soff]);
-        let nr64 = self.op(Op::UConvert, wide, &[d[2]]);
-        let idx64 = self.op(Op::UConvert, wide, &[idx]);
-        let idx_s = self.op(Op::IAdd, wide, &[idx64, soff64]);
-        let p3 = self.bop(Op::ULessThan, &[idx_s, nr64]);
-        let offs64 = self.op(Op::IAdd, wide, &[off64, soff64]);
-        let stride64 = self.op(Op::UConvert, wide, &[stride]);
+        // A positive-width access fits when its width does not exceed this budget.
+        // Saturating the subtractions handles sums that would overflow a 32-bit offset.
+        let nr = d[2];
+        let stride_left = self.buffer_bytes_left(stride, off);
+        let records = self.buffer_bytes_left(nr, soff);
+        let raw_left = self.buffer_bytes_left(records, off);
+        let idx_ok = self.bop(Op::ULessThan, &[idx, nr]);
+        let swz_idx_ok = self.bop(Op::ULessThan, &[idx, records]);
+        let zero = self.u(0);
+        let unlimited = self.u(u32::MAX);
+        let structured = self.select_u(idx_ok, stride_left, zero);
+        let indexed = self.select_u(idx_ok, unlimited, zero);
+        let nonempty = self.ne0(nr);
+        let unchecked = self.select_u(nonempty, unlimited, zero);
+        let swizzled = self.select_u(swz_idx_ok, stride_left, zero);
+        let raw = self.select_u(sw3, swizzled, raw_left);
         let k28 = self.u(28);
         let mode = self.uop(Op::BitFieldUExtract, &[d[3], k28, k2]);
-        let mut modes = [0; 3];
-        for (i, slot) in modes.iter_mut().enumerate() {
-            let k = self.u(i as u32 + 1);
-            *slot = self.bop(Op::IEqual, &[mode, k]);
-        }
+        let mode1 = self.bop(Op::IEqual, &[mode, one]);
+        let mode2 = self.bop(Op::IEqual, &[mode, k2]);
+        let mode3 = self.bop(Op::IEqual, &[mode, k3]);
+        let available = self.select_u(mode1, indexed, structured);
+        let available = self.select_u(mode2, unchecked, available);
+        let available = self.select_u(mode3, raw, available);
         let scratch = if idxen {
             self.bk(false)
         } else {
@@ -154,41 +153,23 @@ impl Lower<'_> {
             addr,
             step,
             words: d,
-            nr64,
-            off64,
-            offs64,
-            stride64,
-            p1,
-            p2,
-            p3,
-            sw3,
-            modes,
+            available,
         })
     }
 
-    /// Whether an access part ending `end` bytes after the first byte is in range
-    fn in_range(&mut self, a: &Access, end: u64) -> Id {
-        let k = self.ul(end);
+    fn buffer_bytes_left(&mut self, limit: Id, offset: Id) -> Id {
+        let used = self.ext(self.t.uint, Glsl::UMin, &[limit, offset]);
+        self.uop(Op::ISub, &[limit, used])
+    }
+
+    /// Whether an access part ending a positive number of bytes after the first byte is in range
+    fn in_range(&mut self, a: &Access, end: u32) -> Id {
+        let k = self.u(end);
         self.in_range_to(a, k)
     }
 
-    fn in_range_to(&mut self, a: &Access, k: Id) -> Id {
-        let wide = self.t.ulong;
-        let e0 = self.op(Op::IAdd, wide, &[a.off64, k]);
-        let off_ok = self.bop(Op::ULessThanEqual, &[e0, a.stride64]);
-        let ok0 = self.bop(Op::LogicalAnd, &[a.p1, off_ok]);
-        let e3 = self.op(Op::IAdd, wide, &[a.offs64, k]);
-        let raw = self.bop(Op::ULessThanEqual, &[e3, a.nr64]);
-        let swz = self.bop(Op::LogicalAnd, &[a.p3, off_ok]);
-        let ok3 = self.m.value(Op::Select, self.t.bool, &[a.sw3, swz, raw]);
-        let s1 = self
-            .m
-            .value(Op::Select, self.t.bool, &[a.modes[0], a.p1, ok0]);
-        let s2 = self
-            .m
-            .value(Op::Select, self.t.bool, &[a.modes[1], a.p2, s1]);
-        self.m
-            .value(Op::Select, self.t.bool, &[a.modes[2], ok3, s2])
+    fn in_range_to(&mut self, a: &Access, end: Id) -> Id {
+        self.bop(Op::ULessThanEqual, &[end, a.available])
     }
 
     pub(super) fn psb_words(&mut self, va: Id) -> Id {
@@ -322,7 +303,7 @@ fn data_reg(inst: &Inst) -> R<u8> {
 fn load_dwords(l: &mut Lower, inst: &Inst, n: u8, guard: Option<Bool>) -> R {
     let reg = data_reg(inst)?;
     let a = l.access(inst)?;
-    let oks: Vec<Id> = (0..u64::from(n))
+    let oks: Vec<Id> = (0..u32::from(n))
         .map(|i| l.in_range(&a, 4 * i + 4))
         .collect();
     let z = l.u(0);
@@ -358,7 +339,7 @@ fn load_dwords(l: &mut Lower, inst: &Inst, n: u8, guard: Option<Bool>) -> R {
 fn load_sub(
     l: &mut Lower,
     inst: &Inst,
-    bytes: u64,
+    bytes: u32,
     signed: bool,
     half: Option<u32>,
     guard: Option<Bool>,
@@ -423,7 +404,7 @@ fn load_sub(
 
 // buffer_store_byte / short: the low 8 / 16 bits of vdata (the _d16_hi forms the high half), in range or not at all,
 // each byte merged into its dword with atomic and / or; a short at byte 3 reaches the access's next dword
-fn store_sub(l: &mut Lower, inst: &Inst, bytes: u64, half: u32, guard: Option<Bool>) -> R {
+fn store_sub(l: &mut Lower, inst: &Inst, bytes: u32, half: u32, guard: Option<Bool>) -> R {
     let reg = data_reg(inst)?;
     let a = l.access(inst)?;
     let ok = l.in_range(&a, bytes);
@@ -438,7 +419,7 @@ fn store_sub(l: &mut Lower, inst: &Inst, bytes: u64, half: u32, guard: Option<Bo
     let b64 = l.op(Op::UConvert, wide, &[b3]);
     let aligned = l.op(Op::ISub, wide, &[a.addr, b64]);
     let arr = l.psb_words(aligned);
-    for k in 0..bytes as u32 {
+    for k in 0..bytes {
         let (idx, sh) = if k == 0 {
             (l.u(0), l.uop(Op::ShiftLeftLogical, &[b3, k3]))
         } else {
@@ -468,7 +449,7 @@ fn store_sub(l: &mut Lower, inst: &Inst, bytes: u64, half: u32, guard: Option<Bo
 fn store_dwords(l: &mut Lower, inst: &Inst, n: u8, guard: Option<Bool>) -> R {
     let reg = data_reg(inst)?;
     let a = l.access(inst)?;
-    let oks: Vec<Id> = (0..u64::from(n))
+    let oks: Vec<Id> = (0..u32::from(n))
         .map(|i| l.in_range(&a, 4 * i + 4))
         .collect();
     let data: Vec<Id> = (0..n).map(|i| l.get(Reg::V(reg + i))).collect();
@@ -510,7 +491,7 @@ fn load_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R
                 .get(f as usize)
                 .copied()
                 .unwrap_or(0);
-            let end = l.ul(u64::from(if known == 0 { 4 } else { known }));
+            let end = l.u(if known == 0 { 4 } else { known });
             let ok = l.in_range_to(&a, end);
             // An INVALID V# format is an unbound resource, even with the instruction's own format
             let bound = l.ne0(v_fmt);
@@ -523,8 +504,7 @@ fn load_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R
             let unknown = l.bop(Op::IEqual, &[size, zero]);
             let k4 = l.u(4);
             let elem = l.select_u(unknown, k4, size);
-            let end = l.op(Op::UConvert, wide, &[elem]);
-            (v_fmt, size, l.in_range_to(&a, end))
+            (v_fmt, size, l.in_range_to(&a, elem))
         }
         _ => return Err(()),
     };
@@ -754,7 +734,7 @@ fn store_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> 
             if known == 0 {
                 return Err(());
             }
-            let end = l.ul(u64::from(known));
+            let end = l.u(known);
             let ok = l.in_range_to(&a, end);
             // A V# FORMAT of 0 disables the store, though MTBUF brings its own (measured on gfx1035)
             let bound = l.ne0(v_fmt);
@@ -766,8 +746,7 @@ fn store_format(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> 
             let unknown = l.bop(Op::IEqual, &[size, zero]);
             let k4 = l.u(4);
             let elem = l.select_u(unknown, k4, size);
-            let end = l.op(Op::UConvert, wide, &[elem]);
-            (v_fmt, size, None, l.in_range_to(&a, end))
+            (v_fmt, size, None, l.in_range_to(&a, elem))
         }
         _ => return Err(()),
     };
@@ -993,10 +972,10 @@ fn atomic(l: &mut Lower, inst: &Inst, kind: &str, guard: Option<Bool>) -> R {
         None => (kind, false),
     };
     let a = l.access(inst)?;
-    let width: u64 = if wide { 8 } else { 4 };
+    let width: u32 = if wide { 8 } else { 4 };
     let ok = l.in_range(&a, width);
     let alo = l.uop(Op::UConvert, &[a.addr]);
-    let km = l.u(width as u32 - 1);
+    let km = l.u(width - 1);
     let low = l.uop(Op::BitwiseAnd, &[alo, km]);
     let zero = l.u(0);
     let aligned = l.bop(Op::IEqual, &[low, zero]);
