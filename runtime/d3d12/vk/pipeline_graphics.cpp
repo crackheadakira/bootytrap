@@ -698,6 +698,15 @@ bool PipelineState::rect_stages(std::vector<VkShaderModule>& modules, std::vecto
     return refuse("a pipeline without a vertex shader");
 }
 
+// The render targets a pixel shader exports to with 32-bit exports (EXPORT32 specialization), from the formats a draw
+// binds: what the console driver picks at the PSO it builds for those targets
+static std::uint32_t wide_targets_of(const std::vector<VkFormat>& colors) {
+    std::uint32_t mask = 0;
+    for (std::size_t i = 0; i < colors.size() && i < 8; ++i)
+        if (wide_export_format(colors[i])) mask |= 1u << i;
+    return mask;
+}
+
 VkPipeline PipelineState::link_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
                                        VkImageAspectFlags depth_aspects, bool quad_mask, bool rect,
                                        bool libs_only) const {
@@ -899,6 +908,56 @@ VkPipeline PipelineState::link_formats(const std::vector<VkFormat>& colors, VkFo
         if (frag_quad_failed_) log_once("an OMSetSampleMaskX mask on a pipeline whose pixel shader cannot take it; stages", int(r.stages.size()));
     }
     if (quad_mask && frag_quad_lib_) frag = frag_quad_lib_;
+    // Exports specialized for the targets bound now, when they are wider than the PSO declared (sp584: the hair strand
+    // pass's R32G32_UINT key target, declared otherwise, got the half-float pack the hardware drops: no hair)
+    if (const std::uint32_t wide = wide_targets_of(colors); wide != r.wide_targets) {
+        VkPipeline& variant = frag_wide_libs_[wide | (quad_mask ? 0x100u : 0u)];
+        if (!variant) {
+            const bootytrap::ShaderLibrary* library = device_.library();
+            for (std::size_t i = 0; i < r.stages.size(); ++i) {
+                if (r.stages[i].stage != VK_SHADER_STAGE_FRAGMENT_BIT) continue;
+                const Recipe::Code& code = r.codes[i];
+                std::shared_ptr<const std::vector<std::uint32_t>> loaded;
+                const std::vector<std::uint32_t>* words = code.words.get();
+                if (!words && library && code.entry) {
+                    loaded = library->spirv_shared(*code.entry);
+                    words = loaded.get();
+                }
+                VkShaderModule module = VK_NULL_HANDLE;
+                if (words && !words->empty()) {
+                    VkShaderModuleCreateInfo module_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                    module_info.codeSize = words->size() * 4;
+                    module_info.pCode = words->data();
+                    if (vk.vkCreateShaderModule(dev, &module_info, nullptr, &module) != VK_SUCCESS)
+                        module = VK_NULL_HANDLE;
+                }
+                if (!module) break;
+                VkPipelineShaderStageCreateInfo stage = r.stages[i];
+                stage.module = module;
+                FragmentSpecialization frag_spec;
+                stage.pSpecializationInfo = fragment_specialization(frag_spec, quad_mask, wide);
+                static constexpr VkDynamicState frag_dynamic[] = {VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                                                  VK_DYNAMIC_STATE_DEPTH_BOUNDS};
+                VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dynamic.dynamicStateCount = r.depth.depthBoundsTestEnable ? 2 : 1;
+                dynamic.pDynamicStates = frag_dynamic;
+                const VkPipelineRenderingCreateInfo no_formats{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+                VkPipelineMultisampleStateCreateInfo multisample = r.multisample;
+                multisample.pSampleMask = &r.sample_mask;
+                VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &no_formats};
+                info.stageCount = 1;
+                info.pStages = &stage;
+                info.pDepthStencilState = &r.depth;
+                info.pMultisampleState = &multisample;
+                info.pDynamicState = &dynamic;
+                variant = create(info, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT, "wide-export fragment shader");
+                vk.vkDestroyShaderModule(dev, module, nullptr);
+                break;
+            }
+        }
+        // No pixel shader (a depth-only pass): there is nothing to specialize
+        if (variant) frag = variant;
+    }
 
     // The vertex shader and a geometry shader completing RECTLIST rectangles, built on first use
     VkPipeline pre = pre_lib_;
@@ -978,6 +1037,9 @@ void PipelineState::destroy_libraries() const {
     for (const auto& [key, lib] : output_libs_)
         if (lib) vk.vkDestroyPipeline(dev, lib, nullptr);
     output_libs_.clear();
+    for (const auto& [key, lib] : frag_wide_libs_)
+        if (lib) vk.vkDestroyPipeline(dev, lib, nullptr);
+    frag_wide_libs_.clear();
 }
 
 VkPipeline PipelineState::build_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
@@ -1071,7 +1133,7 @@ VkPipeline PipelineState::build_formats(const std::vector<VkFormat>& colors, VkF
         modules.push_back(module);
         stages[i].module = module;
         if (stages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
-            stages[i].pSpecializationInfo = fragment_specialization(frag_spec, quad_mask, r.wide_targets);
+            stages[i].pSpecializationInfo = fragment_specialization(frag_spec, quad_mask, wide_targets_of(colors));
     }
     if (modules.size() != stages.size()) {
         destroy_modules();
