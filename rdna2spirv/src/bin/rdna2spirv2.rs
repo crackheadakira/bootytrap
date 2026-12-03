@@ -464,6 +464,9 @@ fn main() {
     if argv.iter().any(|a| a == "--raw-descriptors") {
         rdna2spirv::emit::set_raw_descriptors(true);
     }
+    if argv.iter().any(|a| a == "--native-f16") {
+        rdna2spirv::emit::set_native_f16(true);
+    }
     if argv.iter().any(|a| a == "--select-guards") {
         rdna2spirv::emit::set_select_guards(true);
     }
@@ -490,7 +493,7 @@ fn main() {
     if let Some(i) = argv.iter().position(|a| a == "--out") {
         let (Some(dir), Some(out)) = (argv.get(1), argv.get(i + 1)) else {
             eprintln!(
-                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--raw-descriptors] [--native-buffers] [--arith-lane-bits] [--select-guards] [--shader-profile portable|rdna]"
+                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--raw-descriptors] [--native-buffers] [--arith-lane-bits] [--select-guards] [--native-f16] [--shader-profile portable|rdna]"
             );
             std::process::exit(2);
         };

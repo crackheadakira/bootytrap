@@ -1280,6 +1280,8 @@ int main(int argc, char** argv) {
                 if (!fcProps.shaderSignedZeroInfNanPreserveFloat32) return "no " + fc;
             } else if (fc == "shaderSignedZeroInfNanPreserveFloat64") {
                 if (!fcProps.shaderSignedZeroInfNanPreserveFloat64) return "no " + fc;
+            } else if (fc == "shaderSignedZeroInfNanPreserveFloat16") {
+                if (!fcProps.shaderSignedZeroInfNanPreserveFloat16) return "no " + fc;
             } else if (fc == "shaderDenormPreserveFloat16") {
                 if (!fcProps.shaderDenormPreserveFloat16) return "no " + fc;
             } else if (fc == "shaderDenormFlushToZeroFloat32") {
@@ -1304,6 +1306,8 @@ int main(int argc, char** argv) {
             if (feat == "shaderDeviceClock" && !(ext_clock && clock.shaderDeviceClock)) return "no shaderDeviceClock";
             if (feat == "shaderFloat64" && !f2.features.shaderFloat64) return "no shaderFloat64";
             if (feat == "shaderInt64" && !f2.features.shaderInt64) return "no shaderInt64";
+            if (feat == "shaderInt16" && !f2.features.shaderInt16) return "no shaderInt16";
+            if (feat == "shaderFloat16" && !f12.shaderFloat16) return "no shaderFloat16";
             if (feat == "shaderDrawParameters" && !f11.shaderDrawParameters) return "no shaderDrawParameters";
             if (feat == "bufferDeviceAddress" && !f12.bufferDeviceAddress) return "no bufferDeviceAddress";
             if (feat == "runtimeDescriptorArray" && !f12.runtimeDescriptorArray) return "no runtimeDescriptorArray";

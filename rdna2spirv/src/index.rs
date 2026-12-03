@@ -16,6 +16,8 @@ fn feature(cap: &str) -> Option<&'static str> {
         "Geometry" => "geometryShader",
         "Float64" => "shaderFloat64",
         "Int64" => "shaderInt64",
+        "Float16" => "shaderFloat16",
+        "Int16" => "shaderInt16",
         "StorageImageWriteWithoutFormat" => "shaderStorageImageWriteWithoutFormat",
         "StorageImageReadWithoutFormat" => "shaderStorageImageReadWithoutFormat",
         "PhysicalStorageBufferAddresses" => "bufferDeviceAddress",

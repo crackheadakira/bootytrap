@@ -128,6 +128,18 @@ pub fn native_buffers() -> bool {
     NATIVE_BUFFERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static NATIVE_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// --native-f16: v_fma_f16/v_fmac_f16 as an f16 Fma on the console's half bits (the host's v_fma_f16, the same
+/// instruction on the same hardware) instead of f32 with round-to-odd and an integer f16 rounding
+pub fn set_native_f16(on: bool) {
+    NATIVE_F16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn native_f16() -> bool {
+    NATIVE_F16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static SELECT_GUARDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// --select-guards: every guarded vector write as a select on the lane's EXEC bit, as before; by default a run of

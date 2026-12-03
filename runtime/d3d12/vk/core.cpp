@@ -398,6 +398,8 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     enable12.descriptorBindingPartiallyBound = info.bindless_partially_bound;
     enable12.samplerMirrorClampToEdge = info.sampler_mirror_clamp_to_edge;
     enable12.samplerFilterMinmax = info.sampler_filter_minmax;
+    // native f16 arithmetic in translated shaders (rdna2spirv --native-f16)
+    enable12.shaderFloat16 = chosen12.shaderFloat16;
     info.shader_output_layer = chosen12.shaderOutputLayer == VK_TRUE;
     info.shader_output_viewport_index = chosen12.shaderOutputViewportIndex == VK_TRUE;
     enable12.shaderOutputLayer = info.shader_output_layer;
