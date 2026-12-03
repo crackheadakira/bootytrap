@@ -673,6 +673,9 @@ struct Buffer {
     bool operator==(const Buffer&) const = default;
 };
 
+// GFX10_FORMAT_32_FLOAT: the FORMAT a raw or structured view's V# carries (Buffer::format 0)
+inline constexpr std::uint32_t kUntypedBufferFormat = 22;
+
 // As ac_build_buffer_descriptor fills it:
 //   WORD0  BASE_ADDRESS = address
 //   WORD1  BASE_ADDRESS_HI [15:0] = address >> 32, STRIDE [29:16]
@@ -684,8 +687,13 @@ inline BufferWords encode(const Buffer& buffer) {
     words[0] = std::uint32_t(buffer.address);
     words[1] = field(std::uint32_t(buffer.address >> 32), 0, 16) | field(buffer.stride, 16, 14);
     words[2] = buffer.num_records;
+    // The hardware reads these fields even for raw and structured access: FORMAT INVALID (0) makes the resource
+    // unbound (loads 0, stores dropped) and RESOURCE_LEVEL must be 1 on GFX10, as ac_build_buffer_descriptor and the
+    // console's own V#s set them (0x31016fac: 32_FLOAT, RESOURCE_LEVEL, OOB_SELECT 3). The emulated buffer path
+    // ignored them; rdna2spirv --native-buffers runs the hardware instruction on these words (sp547/sp548).
+    const std::uint32_t format = buffer.format ? buffer.format : kUntypedBufferFormat;
     words[3] = field(buffer.swizzle[0], 0, 3) | field(buffer.swizzle[1], 3, 3) | field(buffer.swizzle[2], 6, 3) |
-               field(buffer.swizzle[3], 9, 3) | field(buffer.format, 12, 7) |
+               field(buffer.swizzle[3], 9, 3) | field(format, 12, 7) | field(1, 24, 1) |
                field(std::uint32_t(buffer.oob_select), 28, 2);
     return words;
 }
@@ -702,6 +710,8 @@ inline bool decode(const BufferWords& words, Buffer& out) {
     if (!valid_swizzle(buffer.swizzle)) return false;
     buffer.format = get(words[3], 12, 7);
     buffer.oob_select = OobSelect(get(words[3], 28, 2));
+    // encode's untyped default: a typed view is structured, a raw or structured one is not
+    if (buffer.format == kUntypedBufferFormat && buffer.oob_select != OobSelect::structured) buffer.format = 0;
     out = buffer;
     return true;
 }
