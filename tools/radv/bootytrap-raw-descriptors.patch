@@ -168,3 +168,40 @@
        rsrc = load_ubo_descriptor(b, state, intrin->src[0].ssa, nir_intrinsic_access(intrin));
        nir_src_rewrite(&intrin->src[0], rsrc);
        break;
+@@ -699,6 +717,28 @@
+    return false;
+ }
+ 
++/* Bootytrap: a descriptor marker left after the descriptors are lowered is used as a value (not only as the index of
++ * the image or sampler it names): the descriptor is there, so it counts as bound */
++static bool
++lower_leftover_marker(nir_builder *b, nir_intrinsic_instr *intrin, void *_state)
++{
++   if (intrin->intrinsic != nir_intrinsic_bootytrap_descriptor_amd)
++      return false;
++   static bool told;
++   nir_foreach_use (src, &intrin->def) {
++      nir_instr *user = nir_src_use_instr(src);
++      if (user->type == nir_instr_type_deref || told)
++         continue;
++      told = true;
++      fprintf(stderr, "bootytrap: a descriptor marker is used as a value (instr type %d%s%s); taken as bound\n",
++              user->type, user->type == nir_instr_type_alu ? ", " : "",
++              user->type == nir_instr_type_alu ? nir_op_infos[nir_instr_as_alu(user)->op].name : "");
++   }
++   b->cursor = nir_before_instr(&intrin->instr);
++   nir_def_replace(&intrin->def, nir_imm_int(b, 1));
++   return true;
++}
++
+ bool
+ radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *compiler_info,
+                            const struct radv_shader_stage *stage)
+@@ -727,6 +767,7 @@
+     */
+    progress |= nir_shader_intrinsics_pass(shader, lower_descriptors_early_intrin, nir_metadata_control_flow, &state);
+    progress |= nir_shader_instructions_pass(shader, lower_descriptors_instr, nir_metadata_control_flow, &state);
++   progress |= nir_shader_intrinsics_pass(shader, lower_leftover_marker, nir_metadata_control_flow, NULL);
+ 
+    return progress;
+ }
