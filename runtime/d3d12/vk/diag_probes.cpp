@@ -1,6 +1,7 @@
 // DEBUG: hung-dispatch dumps, dispatch probes, FSPX warm-up and spin probes.
 #include "d3d12/vk/device.h"
 #include "memory/descriptor_read.h"
+#include "diag/pipeline_stats.h"
 
 namespace rt::d3d12 {
 // DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
@@ -860,8 +861,12 @@ void warm_fspx_pipelines(DeviceState& device) {
                                                   info.stage);
                 VkPipeline pipeline = VK_NULL_HANDLE;
                 if (layout) {
+                    const std::string shown =
+                        entry.label.empty() ? entry.name : entry.label.substr(0, entry.label.find('|'));
+                    const bool stats = bootytrap::pipeline_stats::want(entry.name + " " + shown, info.flags);
                     const DeviceState::PipelineCacheRef cache = device.lease_pipeline_cache();
                     ok = vk.vkCreateComputePipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) == VK_SUCCESS;
+                    if (ok && stats) bootytrap::pipeline_stats::report(dev, pipeline, entry.name + " " + shown);
                 }
                 if (pipeline) vk.vkDestroyPipeline(dev, pipeline, nullptr);
                 vk.vkDestroyShaderModule(dev, module, nullptr);
