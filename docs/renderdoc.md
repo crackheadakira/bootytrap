@@ -1,0 +1,156 @@
+# RenderDoc with Bootytrap
+
+Use RenderDoc to capture a frame of the game as our runtime records it in Vulkan, and to look at it afterwards. You
+can open the capture in the RenderDoc viewer, or read it offline with `rdc_frame`, which needs no GPU replay.
+
+Stock RenderDoc 1.46 cannot capture the game. This repository carries a patch for it (`tools/renderdoc/`). This page
+covers building it, capturing, opening and exporting a capture, and the problems we have hit.
+
+## Why a patched RenderDoc
+
+The runtime depends on two Vulkan extensions that stock RenderDoc 1.46 hides from the application:
+
+- **`VK_EXT_map_memory_placed`.** The title memory slabs map GPU memory at the title's own CPU addresses
+  (`docs/sparse_gpu_va.md`, "Title memory slabs").
+  - Without it, the runtime runs without slabs and backs the whole 4 GiB arena instead.
+  - Capturing then copied the arena (+4.1 GB GTT) and lost the device (sp424).
+- **`VK_EXT_external_memory_host`.** Title pages the GPU writes are host-pointer imports.
+  - Without it, the BVH builder read garbage and the GPU reset (sp426).
+
+`tools/renderdoc/bootytrap-renderdoc.patch` (against RenderDoc tag `v1.46`) changes this:
+
+| change | why |
+|---|---|
+| exposes `VK_EXT_map_memory_placed`: features and properties copied and serialised, a replay feature check, `UnmapMemory2` flags cleared on replay | the slabs work under capture |
+| exposes `VK_EXT_external_memory_host`: hooks `GetMemoryHostPointerPropertiesEXT`, tracks host imports as persistent coherent maps; the import struct is capture-only | GPU writes into imported title pages reach the capture |
+| diffs persistent coherent maps by a hash per 4 KiB page instead of keeping a full reference copy | the runtime flushes buffer-device-address memory at every submit, and a reference copy doubled RAM use |
+| on replay, packs large initial contents LZ4-compressed in system memory instead of upload buffers (`RDOC_INIT_CACHE`, `RDOC_INIT_REPORT`) | a game-sized capture replays within RAM and VRAM |
+| replays imported memory as ordinary memory, and opaque (binding-only) images the same way they were captured | imports cannot be repeated on replay |
+| when converting to XML, drops large buffers from the structured export (`RDOC_SD_BUFFER_MAX`, `RDOC_SD_BUFFER_KEEP`) | `rdc_frame` reads small buffers from the XML+ZIP export without a multi-gigabyte file |
+
+## Building
+
+This needs a Linux toolchain, CMake, Ninja and the Vulkan headers. The viewer (`qrenderdoc`) is not built: the
+system's 1.46 viewer runs on the patched library (see Opening a capture).
+
+```sh
+git clone https://github.com/baldurk/renderdoc.git && cd renderdoc
+git checkout v1.46
+git apply <repo>/tools/renderdoc/bootytrap-renderdoc.patch
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_QRENDERDOC=OFF -DENABLE_PYRENDERDOC=OFF
+ninja -C build
+mkdir -p layer && cp <repo>/tools/renderdoc/renderdoc_capture.json layer/
+```
+
+This produces:
+- `build/lib/librenderdoc.so` (the capture layer and the replay library);
+- `build/bin/renderdoccmd`.
+
+The layer manifest names the library as `../build/lib/librenderdoc.so`, relative to the manifest. Keep it in
+`<tree>/layer/` or adjust the path.
+
+The local copy used so far is `~/Games/leonida-work/renderdoc`: the patch applied to `v1.46`, built in `build/`.
+
+## Capturing a frame
+
+The game runs under Wine/Proton, so the capture tool must hook Wine's child processes, and the patched layer must
+replace the system one. What `runs/run-game.sh <name> 120 … ` does with `RENDERDOC=1`:
+
+```sh
+export VK_ADD_IMPLICIT_LAYER_PATH=<tree>/layer          # the patched layer manifest
+export DISABLE_VULKAN_RENDERDOC_CAPTURE_1_46=1          # the system RenderDoc layer off (its disable_environment)
+export BOOTYTRAP_FREEZE_MS=0                            # a capture stalls presents longer than the freeze watch allows
+export BOOTYTRAP_GUARD_GTT=10000                        # RenderDoc stages initial states in GTT (~8 GB in sp457)
+<tree>/build/bin/renderdoccmd capture -d <repo> --opt-hook-children \
+    --opt-soft-memory-limit 1000 -c <captures>/<name>/rdc/frame  <the usual game command line>
+```
+
+Then:
+- Press **F12** in the game for a capture. Each capture is an `.rdc` file in `captures/<name>/rdc/`, named from the
+  `frame` prefix. RenderDoc's own log is in `/tmp/RenderDoc/`.
+- `RDOC_MEM=<MiB>` changes the soft memory limit (default 1000).
+- Use the run's usual switches. Only the RenderDoc settings above change.
+
+Before capturing:
+- **Warm the shader cache first.** After a shaders rebuild or a RADV rebuild, do a normal run first: a cold cache
+  makes the capture run crawl, as on any run.
+- **Keep the capture short.** One F12 in the scene you want. Each capture writes every touched resource's initial
+  contents, which is gigabytes for an in-world frame.
+- **Keep the GTT guard up.** If the guard kills the run during a capture, the capture is lost.
+  `BOOTYTRAP_GUARD_GTT=10000` is the setting that worked.
+
+## Opening a capture
+
+```sh
+tools/renderdoc/qrenderdoc.sh captures/<name>/rdc/<capture>.rdc
+```
+
+This runs the system `qrenderdoc` (1.46, the same ABI) with `LD_LIBRARY_PATH` pointing at the patched library. The
+stock library cannot load our captures: it does not know the placed-map and host-import chunks.
+
+`RENDERDOC_TREE` names the patched tree if it is not `~/Games/leonida-work/renderdoc`.
+
+Replay switches (environment, read by the patched library):
+
+| variable | effect |
+|---|---|
+| `RDOC_INIT_CACHE=<file>` | keep the packed initial contents in that file instead of RAM, read back by range when applied |
+| `RDOC_INIT_REPORT=1` | log which initial contents were packed and their sizes |
+
+## Reading a capture offline: `rdc_frame`
+
+`rdc_frame` (`rdna2spirv/src/bin/rdc_frame`) reads a capture's XML+ZIP export without replaying it on the GPU. It can
+also run single dispatches and draws in the SPIR-V interpreter from the captured state.
+
+**Export first.** Keep only small buffers, or name the large ones you need:
+
+```sh
+RDOC_SD_BUFFER_MAX=1048576 <tree>/build/bin/renderdoccmd convert \
+    -f <capture>.rdc -o frame.zip.xml -c zip.xml
+# RDOC_SD_BUFFER_KEEP=12,345 keeps those buffer indices whatever their size
+```
+
+**Build:**
+
+```sh
+cargo build --release --bin rdc_frame                    # in rdna2spirv/
+cargo build --release --bin rdc_frame --features gpu     # also: --gpu, --gpu-carry, --gpu-replay
+```
+
+**Commands:**
+
+| command | what it does |
+|---|---|
+| `rdc_frame events <frame.zip.xml> <work>/shaders/spirv <out.tsv>` | the frame's commands in recorded order, each pipeline named after the translated shader its module hashes to |
+| `rdc_frame replay <frame.zip.xml> <chunk>[,<chunk>…] [--groups A-B] [--wave 32\|64] [--trace ID,ID] [--max-steps N] [--save STATE] [--load STATE]` | runs the dispatches and draws at those chunk indices in the interpreter, in order, from the frame's state |
+| `rdc_frame peek <frame.zip.xml> <chunk> <console VA hex> [descriptors]` | 32-byte descriptors at a console VA as of a chunk, each looked up in the descriptor hash table |
+| `rdc_frame dump <frame.zip.xml> <chunk> <GPU address hex> [dwords]` | memory at a GPU address as of a chunk (capture contents and CPU writes; no replayed GPU writes) |
+
+More on `replay`:
+- `--save` / `--load` hand the replayed memory to a later run.
+- `--gpu` runs each dispatch on the GPU as well and compares what both wrote; `--gpu-carry` continues from the GPU's
+  result.
+- `--oracle <shaders dir>` runs the console's own program of each FSPX dispatch on the GPU through
+  `tools/hw_oracle/hw_replay_drm` and compares.
+  - `RDC_ORACLE_BIN` and `RDC_DRM_NODE` (default `/dev/dri/renderD128`) choose the binary and device.
+  - The oracle dispatches raw on that GPU. On the display GPU a kernel that faults resets the desktop's graphics
+    ring, so check what the oracle will run first.
+- `RDC_THREADS` sets the interpreter's worker threads (default: every core).
+
+**Workflow.**
+1. Capture.
+2. `events` to find the chunk of the draw or dispatch in question.
+3. `peek` or `dump` its inputs.
+4. `replay` it alone with `--trace` on the lanes of interest.
+
+## Problems we have hit
+
+| symptom | cause | what to do |
+|---|---|---|
+| device lost or +4 GB GTT at F12, `title memory slabs off` in the log | the stock layer was loaded: no `VK_EXT_map_memory_placed`, so no slabs | check `VK_LOADER_DEBUG=layer` for the layer's path; set `DISABLE_VULKAN_RENDERDOC_CAPTURE_1_46=1` |
+| GPU reset in the BVH build, only under RenderDoc | `VK_EXT_external_memory_host` hidden | run `vulkaninfo` through the layer and without it, and compare the extension lists |
+| run killed during the capture | the GTT guard (initial states staged in GTT) | `BOOTYTRAP_GUARD_GTT=10000`, smaller `RDOC_MEM` |
+| freeze report during the capture | the freeze watch | `BOOTYTRAP_FREEZE_MS=0` (`RENDERDOC=1` sets it) |
+| qrenderdoc cannot open the capture | the stock library | open it through `tools/renderdoc/qrenderdoc.sh` |
+| an XML export of many GB | every buffer exported | `RDOC_SD_BUFFER_MAX` / `RDOC_SD_BUFFER_KEEP` |
+| a problem that does not show under RenderDoc, or only under it | capturing changes the timing of submissions | compare with a normal run of the same build before chasing it |

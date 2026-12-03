@@ -1,0 +1,1162 @@
+diff --git a/renderdoc/driver/vulkan/vk_common.h b/renderdoc/driver/vulkan/vk_common.h
+index 42e01e8..f8519e9 100644
+--- a/renderdoc/driver/vulkan/vk_common.h
++++ b/renderdoc/driver/vulkan/vk_common.h
+@@ -1725,6 +1725,9 @@ DECLARE_REFLECTION_STRUCT(VkImageViewUsageCreateInfo);
+ DECLARE_REFLECTION_STRUCT(VkImageViewUsage2CreateInfoKHR);
+ DECLARE_REFLECTION_STRUCT(VkImportFenceFdInfoKHR);
+ DECLARE_REFLECTION_STRUCT(VkImportMemoryFdInfoKHR);
++DECLARE_REFLECTION_STRUCT(VkImportMemoryHostPointerInfoEXT);
++DECLARE_REFLECTION_STRUCT(VkMemoryHostPointerPropertiesEXT);
++DECLARE_REFLECTION_STRUCT(VkPhysicalDeviceExternalMemoryHostPropertiesEXT);
+ DECLARE_REFLECTION_STRUCT(VkImportSemaphoreFdInfoKHR);
+ DECLARE_REFLECTION_STRUCT(VkInstanceCreateInfo);
+ DECLARE_REFLECTION_STRUCT(VkLayerSettingsCreateInfoEXT);
+@@ -1857,6 +1860,8 @@ DECLARE_REFLECTION_STRUCT(VkPhysicalDeviceMaintenance8FeaturesKHR);
+ DECLARE_REFLECTION_STRUCT(VkPhysicalDeviceMaintenance9FeaturesKHR);
+ DECLARE_REFLECTION_STRUCT(VkPhysicalDeviceMaintenance9PropertiesKHR);
+ DECLARE_REFLECTION_STRUCT(VkPhysicalDeviceMemoryBudgetPropertiesEXT);
++DECLARE_REFLECTION_STRUCT(VkPhysicalDeviceMapMemoryPlacedFeaturesEXT);
++DECLARE_REFLECTION_STRUCT(VkPhysicalDeviceMapMemoryPlacedPropertiesEXT);
+ DECLARE_REFLECTION_STRUCT(VkPhysicalDeviceMemoryPriorityFeaturesEXT);
+ DECLARE_REFLECTION_STRUCT(VkPhysicalDeviceMemoryProperties2);
+ DECLARE_REFLECTION_STRUCT(VkPhysicalDeviceMeshShaderFeaturesEXT);
+@@ -2312,6 +2317,9 @@ DECLARE_DESERIALISE_TYPE(VkImageViewUsageCreateInfo);
+ DECLARE_DESERIALISE_TYPE(VkImageViewUsage2CreateInfoKHR);
+ DECLARE_DESERIALISE_TYPE(VkImportFenceFdInfoKHR);
+ DECLARE_DESERIALISE_TYPE(VkImportMemoryFdInfoKHR);
++DECLARE_DESERIALISE_TYPE(VkImportMemoryHostPointerInfoEXT);
++DECLARE_DESERIALISE_TYPE(VkMemoryHostPointerPropertiesEXT);
++DECLARE_DESERIALISE_TYPE(VkPhysicalDeviceExternalMemoryHostPropertiesEXT);
+ DECLARE_DESERIALISE_TYPE(VkImportSemaphoreFdInfoKHR);
+ DECLARE_DESERIALISE_TYPE(VkInstanceCreateInfo);
+ DECLARE_DESERIALISE_TYPE(VkLayerSettingsCreateInfoEXT);
+@@ -2441,6 +2449,8 @@ DECLARE_DESERIALISE_TYPE(VkPhysicalDeviceMaintenance8FeaturesKHR);
+ DECLARE_DESERIALISE_TYPE(VkPhysicalDeviceMaintenance9FeaturesKHR);
+ DECLARE_DESERIALISE_TYPE(VkPhysicalDeviceMaintenance9PropertiesKHR);
+ DECLARE_DESERIALISE_TYPE(VkPhysicalDeviceMemoryBudgetPropertiesEXT);
++DECLARE_DESERIALISE_TYPE(VkPhysicalDeviceMapMemoryPlacedFeaturesEXT);
++DECLARE_DESERIALISE_TYPE(VkPhysicalDeviceMapMemoryPlacedPropertiesEXT);
+ DECLARE_DESERIALISE_TYPE(VkPhysicalDeviceMemoryPriorityFeaturesEXT);
+ DECLARE_DESERIALISE_TYPE(VkPhysicalDeviceMemoryProperties2);
+ DECLARE_DESERIALISE_TYPE(VkPhysicalDeviceMeshShaderFeaturesEXT);
+diff --git a/renderdoc/driver/vulkan/vk_core.cpp b/renderdoc/driver/vulkan/vk_core.cpp
+index 54557ed..cf5564f 100644
+--- a/renderdoc/driver/vulkan/vk_core.cpp
++++ b/renderdoc/driver/vulkan/vk_core.cpp
+@@ -1208,6 +1208,10 @@ static const VkExtensionProperties supportedExtensions[] = {
+         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_SPEC_VERSION,
+     },
++    {
++        VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
++        VK_EXT_EXTERNAL_MEMORY_HOST_SPEC_VERSION,
++    },
+     {
+         VK_EXT_FILTER_CUBIC_EXTENSION_NAME,
+         VK_EXT_FILTER_CUBIC_SPEC_VERSION,
+@@ -1310,6 +1314,10 @@ static const VkExtensionProperties supportedExtensions[] = {
+         VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME,
+         VK_EXT_LOAD_STORE_OP_NONE_SPEC_VERSION,
+     },
++    {
++        VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME,
++        VK_EXT_MAP_MEMORY_PLACED_SPEC_VERSION,
++    },
+     {
+         VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+         VK_EXT_MEMORY_BUDGET_SPEC_VERSION,
+@@ -3013,6 +3021,7 @@ bool WrappedVulkan::EndFrameCapture(DeviceOwnedWindow devWnd)
+       {
+         FreeAlignedBuffer((*it)->memMapState->refData);
+         (*it)->memMapState->refData = NULL;
++        (*it)->memMapState->pageHashes.clear();
+         (*it)->memMapState->needRefData = false;
+       }
+     }
+@@ -3487,6 +3496,7 @@ bool WrappedVulkan::DiscardFrameCapture(DeviceOwnedWindow devWnd)
+       {
+         FreeAlignedBuffer((*it)->memMapState->refData);
+         (*it)->memMapState->refData = NULL;
++        (*it)->memMapState->pageHashes.clear();
+         (*it)->memMapState->needRefData = false;
+       }
+     }
+@@ -4371,6 +4381,8 @@ void WrappedVulkan::ApplyInitialContents()
+   FlushQ();
+   SubmitAndFlushImageStateBarriers(m_cleanupImageBarriers);
+ 
++  FlushPackedTemps(true);
++
+   // reset any queries to a valid copy-able state if they need to be copied.
+   if(!m_ResetQueries.empty())
+   {
+diff --git a/renderdoc/driver/vulkan/vk_core.h b/renderdoc/driver/vulkan/vk_core.h
+index 942551a..e1ce520 100644
+--- a/renderdoc/driver/vulkan/vk_core.h
++++ b/renderdoc/driver/vulkan/vk_core.h
+@@ -1194,6 +1194,14 @@ private:
+ 
+   void ApplyInitialContents();
+ 
++  // packed initial contents (replay): a temporary upload buffer holding [begin, end) of the contents,
++  // freed after the commands reading it have run
++  VkBuffer UnpackInitialContents(const PackedInitialContents &packed, uint64_t begin, uint64_t end,
++                                 uint64_t &base);
++  void FlushPackedTemps(bool force);
++  rdcarray<rdcpair<VkBuffer, VkDeviceMemory>> m_PackedTemps;
++  uint64_t m_PackedTempBytes = 0;
++
+   rdcarray<APIEvent> m_Events;
+   VulkanEventNode m_LoadingEventNode;
+   rdcarray<VulkanEventNode> m_EventNodes;
+@@ -2424,6 +2432,11 @@ public:
+   VkResult vkGetMemoryFdPropertiesKHR(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType,
+                                       int fd, VkMemoryFdPropertiesKHR *pMemoryFdProperties);
+ 
++  // VK_EXT_external_memory_host
++  VkResult vkGetMemoryHostPointerPropertiesEXT(
++      VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, const void *pHostPointer,
++      VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties);
++
+   // VK_KHR_external_semaphore_capabilities
+   void vkGetPhysicalDeviceExternalSemaphoreProperties(
+       VkPhysicalDevice physicalDevice,
+diff --git a/renderdoc/driver/vulkan/vk_hookset_defs.h b/renderdoc/driver/vulkan/vk_hookset_defs.h
+index 2dfed49..900850d 100644
+--- a/renderdoc/driver/vulkan/vk_hookset_defs.h
++++ b/renderdoc/driver/vulkan/vk_hookset_defs.h
+@@ -462,6 +462,7 @@
+   DeclExt(KHR_external_memory);                        \
+   DeclExt(KHR_external_memory_win32);                  \
+   DeclExt(KHR_external_memory_fd);                     \
++  DeclExt(EXT_external_memory_host);                   \
+   DeclExt(KHR_external_semaphore);                     \
+   DeclExt(KHR_external_semaphore_win32);               \
+   DeclExt(KHR_external_semaphore_fd);                  \
+@@ -614,6 +615,7 @@
+   CheckExt(KHR_external_memory, VK11);                        \
+   CheckExt(KHR_external_memory_win32, VKXX);                  \
+   CheckExt(KHR_external_memory_fd, VKXX);                     \
++  CheckExt(EXT_external_memory_host, VKXX);                   \
+   CheckExt(KHR_external_semaphore, VK11);                     \
+   CheckExt(KHR_external_semaphore_win32, VKXX);               \
+   CheckExt(KHR_external_semaphore_fd, VKXX);                  \
+@@ -855,6 +857,7 @@
+   HookInitExtension(EXT_display_control, GetSwapchainCounterEXT);                                    \
+   HookInitExtension(KHR_external_memory_fd, GetMemoryFdKHR);                                         \
+   HookInitExtension(KHR_external_memory_fd, GetMemoryFdPropertiesKHR);                               \
++  HookInitExtension(EXT_external_memory_host, GetMemoryHostPointerPropertiesEXT);                    \
+   HookInitExtension(KHR_external_semaphore_fd, ImportSemaphoreFdKHR);                                \
+   HookInitExtension(KHR_external_semaphore_fd, GetSemaphoreFdKHR);                                   \
+   HookInitExtension(KHR_external_fence_fd, ImportFenceFdKHR);                                        \
+@@ -1522,6 +1525,9 @@
+   HookDefine4(VkResult, vkGetMemoryFdPropertiesKHR, VkDevice, device,                                \
+               VkExternalMemoryHandleTypeFlagBits, handleType, int, fd, VkMemoryFdPropertiesKHR *,    \
+               pMemoryFdProperties);                                                                  \
++  HookDefine4(VkResult, vkGetMemoryHostPointerPropertiesEXT, VkDevice, device,                       \
++              VkExternalMemoryHandleTypeFlagBits, handleType, const void *, pHostPointer,            \
++              VkMemoryHostPointerPropertiesEXT *, pMemoryHostPointerProperties);                     \
+   HookDefine3(void, vkGetPhysicalDeviceExternalSemaphoreProperties, VkPhysicalDevice,                \
+               physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo *, pExternalSemaphoreInfo, \
+               VkExternalSemaphoreProperties *, pExternalSemaphoreProperties);                        \
+diff --git a/renderdoc/driver/vulkan/vk_initstate.cpp b/renderdoc/driver/vulkan/vk_initstate.cpp
+index b6ec3be..37f086c 100644
+--- a/renderdoc/driver/vulkan/vk_initstate.cpp
++++ b/renderdoc/driver/vulkan/vk_initstate.cpp
+@@ -25,6 +25,9 @@
+ #include "core/settings.h"
+ #include "strings/string_utils.h"
+ #include "vk_core.h"
++#include "lz4/lz4.h"
++#include <fcntl.h>
++#include <unistd.h>
+ #include "vk_debug.h"
+ 
+ RDOC_EXTERN_CONFIG(bool, Vulkan_Debug_SingleSubmitFlushing);
+@@ -61,6 +64,118 @@ void WrappedVulkan::End_PrepareInitialBatch()
+   m_PrepareInitStateBatching = false;
+ }
+ 
++// RDOC_INIT_CACHE: a file holding the replay's initial contents, read back by range when applied
++static int InitCacheFd()
++{
++  static int fd = -2;
++  if(fd == -2)
++  {
++    const char *path = getenv("RDOC_INIT_CACHE");
++    fd = path ? open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
++    if(path && fd < 0)
++      RDCERR("Can't open init cache %s", path);
++  }
++  return fd;
++}
++static uint64_t g_InitCacheEnd = 0;
++
++VkBuffer WrappedVulkan::UnpackInitialContents(const PackedInitialContents &packed, uint64_t begin,
++                                              uint64_t end, uint64_t &base)
++{
++  const uint64_t kBlock = PackedInitialContents::kBlock;
++  end = RDCMIN(end, packed.size);
++  base = begin / kBlock * kBlock;
++  const uint64_t size = RDCMAX(end, base + 1) - base;
++
++  VkDevice d = GetDev();
++  VkBufferCreateInfo bufInfo = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size,
++                                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++  VkBuffer buf = VK_NULL_HANDLE;
++  VkResult vkr = vkCreateBuffer(d, &bufInfo, NULL, &buf);
++  CHECK_VKR(this, vkr);
++  if(vkr != VK_SUCCESS)
++    return VK_NULL_HANDLE;
++
++  VkMemoryRequirements mrq = {};
++  ObjDisp(d)->GetBufferMemoryRequirements(Unwrap(d), Unwrap(buf), &mrq);
++  VkMemoryAllocateInfo allocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mrq.size,
++                                    GetUploadMemoryIndex(mrq.memoryTypeBits)};
++  VkDeviceMemory mem = VK_NULL_HANDLE;
++  vkr = ObjDisp(d)->AllocateMemory(Unwrap(d), &allocInfo, NULL, &mem);
++  CHECK_VKR(this, vkr);
++  if(vkr != VK_SUCCESS)
++  {
++    vkDestroyBuffer(d, buf, NULL);
++    return VK_NULL_HANDLE;
++  }
++  ObjDisp(d)->BindBufferMemory(Unwrap(d), Unwrap(buf), mem, 0);
++
++  byte *ptr = NULL;
++  vkr = ObjDisp(d)->MapMemory(Unwrap(d), mem, 0, VK_WHOLE_SIZE, 0, (void **)&ptr);
++  CHECK_VKR(this, vkr);
++  if(ptr && packed.fileOffset >= 0)
++  {
++    uint64_t done = 0;
++    while(done < size)
++    {
++      const ssize_t got = pread(InitCacheFd(), ptr + done, (size_t)(size - done),
++                                (off_t)(packed.fileOffset + base + done));
++      if(got <= 0)
++      {
++        RDCERR("Reading init cache failed at %llu", packed.fileOffset + base + done);
++        break;
++      }
++      done += (uint64_t)got;
++    }
++    VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, mem, 0, VK_WHOLE_SIZE};
++    ObjDisp(d)->FlushMappedMemoryRanges(Unwrap(d), 1, &range);
++    ObjDisp(d)->UnmapMemory(Unwrap(d), mem);
++  }
++  else if(ptr)
++  {
++    for(uint64_t b = base / kBlock; b * kBlock < base + size && b < packed.blocks.size(); b++)
++    {
++      const uint64_t raw = RDCMIN(kBlock, packed.size - b * kBlock);
++      const int got = LZ4_decompress_safe((const char *)packed.blocks[b].data(),
++                                          (char *)ptr + (b * kBlock - base),
++                                          (int)packed.blocks[b].size(), (int)raw);
++      if(got != (int)raw)
++        RDCERR("Unpacking initial contents block %llu failed (%d of %llu bytes)", b, got, raw);
++    }
++    VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, mem, 0, VK_WHOLE_SIZE};
++    ObjDisp(d)->FlushMappedMemoryRanges(Unwrap(d), 1, &range);
++    ObjDisp(d)->UnmapMemory(Unwrap(d), mem);
++  }
++
++  m_PackedTemps.push_back({buf, mem});
++  m_PackedTempBytes += mrq.size;
++  return buf;
++}
++
++void WrappedVulkan::FlushPackedTemps(bool force)
++{
++  if(m_PackedTemps.empty() || (!force && m_PackedTempBytes < 1024ULL * 1024 * 1024))
++    return;
++
++  if(!force)
++  {
++    CloseInitStateCmd();
++    SubmitAndFlushImageStateBarriers(m_setupImageBarriers);
++    SubmitCmds();
++    FlushQ();
++    SubmitAndFlushImageStateBarriers(m_cleanupImageBarriers);
++  }
++
++  VkDevice d = GetDev();
++  for(const rdcpair<VkBuffer, VkDeviceMemory> &t : m_PackedTemps)
++  {
++    vkDestroyBuffer(d, t.first, NULL);
++    ObjDisp(d)->FreeMemory(Unwrap(d), t.second, NULL);
++  }
++  m_PackedTemps.clear();
++  m_PackedTempBytes = 0;
++}
++
+ bool WrappedVulkan::Prepare_InitialState(WrappedVkRes *res)
+ {
+   ResourceId id = GetResourceManager()->GetID(res);
+@@ -807,6 +922,10 @@ SparseBinding::SparseBinding(WrappedVulkan *vk, VkImage unwrappedImage,
+   VkSparseImageMemoryRequirements reqs[8];
+   ObjDisp(device)->GetImageSparseMemoryRequirements(Unwrap(device), unwrappedImage, &numreqs, reqs);
+ 
++  // captured as an opaque (binding-only) image: replay it the same way, whatever the driver reports
++  if(tables.size() == 1 && tables[0].aspectMask == VK_IMAGE_ASPECT_NONE)
++    numreqs = 0;
++
+   if(numreqs == 0)
+   {
+     numreqs = 1;
+@@ -1450,8 +1569,9 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+       // if something went wrong the sparse binding information is not valid, have to abort
+       if(initialContents.sparseBind->invalid)
+       {
++        RDCWARN("Sparse bindings of %s not restored: invalid captured page table", ToStr(id).c_str());
+         delete initialContents.sparseBind;
+-        return false;
++        initialContents.sparseBind = NULL;
+       }
+ 
+       GetResourceManager()->SetInitialContents(id, initialContents);
+@@ -1545,6 +1665,12 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+     MemoryAllocation uploadMemory;
+     VkBuffer uploadBuf = VK_NULL_HANDLE;
+ 
++    // replay: large contents are packed into system memory instead
++    PackedInitialContents *packed = NULL;
++    bytebuf packSource;
++    const bool pack = IsReplayingAndReading() && !ser.IsErrored() && !IsSparse &&
++                      ContentsSize >= 1024 * 1024 && !IsStructuredExporting(m_State);
++
+     // during writing, we already have the memory copied off - we just need to map it.
+     if(ser.IsWriting())
+     {
+@@ -1570,6 +1696,11 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+         CHECK_VKR(this, vkr);
+       }
+     }
++    else if(pack)
++    {
++      packSource.resize((size_t)ContentsSize);
++      Contents = packSource.data();
++    }
+     else if(IsReplayingAndReading() && !ser.IsErrored())
+     {
+       // create a buffer with memory attached, which we will fill with the initial contents
+@@ -1634,6 +1765,55 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+ 
+     SERIALISE_CHECK_READ_ERRORS();
+ 
++    if(pack)
++    {
++      const uint64_t kBlock = PackedInitialContents::kBlock;
++      packed = new PackedInitialContents;
++      packed->size = ContentsSize;
++      if(InitCacheFd() >= 0)
++      {
++        uint64_t done = 0;
++        while(done < ContentsSize)
++        {
++          const ssize_t put = pwrite(InitCacheFd(), packSource.data() + done,
++                                     (size_t)(ContentsSize - done), (off_t)(g_InitCacheEnd + done));
++          if(put <= 0)
++            break;
++          done += (uint64_t)put;
++        }
++        if(done == ContentsSize)
++        {
++          packed->fileOffset = (int64_t)g_InitCacheEnd;
++          g_InitCacheEnd += ContentsSize;
++        }
++        else
++        {
++          RDCERR("Writing init cache failed");
++        }
++      }
++      if(packed->fileOffset < 0)
++        packed->blocks.resize(size_t((ContentsSize + kBlock - 1) / kBlock));
++      for(size_t b = 0; b < packed->blocks.size(); b++)
++      {
++        const int raw = (int)RDCMIN(kBlock, ContentsSize - b * kBlock);
++        bytebuf &out = packed->blocks[b];
++        out.resize((size_t)LZ4_compressBound(raw));
++        const int got = LZ4_compress_default((const char *)packSource.data() + b * kBlock,
++                                             (char *)out.data(), raw, (int)out.size());
++        out.resize((size_t)RDCMAX(got, 0));
++      }
++      packSource = bytebuf();
++      uploadMemory.size = ContentsSize;
++      if(getenv("RDOC_INIT_REPORT"))
++      {
++        uint64_t packedBytes = 0;
++        for(const bytebuf &b : packed->blocks)
++          packedBytes += b.size();
++        RDCLOG("initreport load %s %s size %llu packed %llu", ToStr(id).c_str(),
++               type == eResDeviceMemory ? "memory" : "image", ContentsSize, packedBytes);
++      }
++    }
++
+     // if we're handling a device memory object, we're done - we note the memory object to delete at
+     // the end of the program, and store the buffer to copy off in Apply
+     if(IsReplayingAndReading() && ContentsSize > 0)
+@@ -1642,12 +1822,14 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+       {
+         VkInitialContents initialContents(type, uploadMemory);
+         initialContents.buf = uploadBuf;
++        initialContents.packed = packed;
+ 
+         GetResourceManager()->SetInitialContents(id, initialContents);
+       }
+       else
+       {
+         VkInitialContents initialContents(type, uploadMemory);
++        initialContents.packed = packed;
+ 
+         // if we have sparse page tables, store them here now
+         if(!sparseTables.empty())
+@@ -1659,8 +1841,10 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+           // if something went wrong the sparse binding information is not valid, have to abort
+           if(initialContents.sparseBind->invalid)
+           {
++            RDCWARN("Sparse bindings of %s not restored: invalid captured page table",
++                    ToStr(id).c_str());
+             delete initialContents.sparseBind;
+-            return false;
++            initialContents.sparseBind = NULL;
+           }
+         }
+ 
+@@ -1837,6 +2021,8 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+   if(HasFatalError())
+     return;
+ 
++  FlushPackedTemps(false);
++
+   VkResourceType type = initial.type;
+ 
+   ResourceId id = GetResourceManager()->GetID(res);
+@@ -2211,7 +2397,10 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+       InlineSetupImageBarriers(cmd, setupBarriers);
+       m_setupImageBarriers.Merge(setupBarriers);
+ 
+-      VkBuffer buf = initial.buf;
++      uint64_t packedBase = 0;
++      VkBuffer buf = initial.packed
++                         ? UnpackInitialContents(*initial.packed, 0, initial.packed->size, packedBase)
++                         : initial.buf;
+ 
+       GetDebugManager()->CopyBufferToTex2DMS(cmd, ToUnwrappedHandle<VkImage>(res), Unwrap(buf),
+                                              c.extent, c.arrayLayers, (uint32_t)c.samples, fmt);
+@@ -2227,7 +2416,10 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+       return;
+     }
+ 
+-    VkBuffer buf = initial.buf;
++    uint64_t packedBase = 0;
++    VkBuffer buf = initial.packed
++                       ? UnpackInitialContents(*initial.packed, 0, initial.packed->size, packedBase)
++                       : initial.buf;
+ 
+     VkExtent3D extent = m_CreationInfo.m_Image[id].extent;
+ 
+@@ -2491,7 +2683,7 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+ 
+       // if we would copy, but we don't have a source buffer then there were no saved initial
+       // contents because this buffer was created mid-frame. Clear instead
+-      if(req == eInitReq_Copy && srcBuf == VK_NULL_HANDLE)
++      if(req == eInitReq_Copy && srcBuf == VK_NULL_HANDLE && !initial.packed)
+         req = eInitReq_Clear;
+ 
+       switch(req)
+@@ -2525,12 +2717,37 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+       // be conservative about whether or not the above fills overlap with the below copies
+       DoPipelineBarrier(cmd, 1, &bufBarrier);
+ 
+-      ObjDisp(cmd)->CmdCopyBuffer(Unwrap(cmd), Unwrap(srcBuf), Unwrap(dstBuf),
+-                                  (uint32_t)regions.size(), regions.data());
++      if(initial.packed && getenv("RDOC_INIT_REPORT"))
++      {
++        uint64_t used = 0;
++        for(const VkBufferCopy &r : regions)
++          used += r.size;
++        RDCLOG("initreport apply %s memory size %llu copied %llu in %zu ranges", ToStr(orig).c_str(),
++               initial.packed->size, used, regions.size());
++      }
++      if(initial.packed)
++      {
++        uint64_t lo = ~0ULL, hi = 0;
++        for(const VkBufferCopy &r : regions)
++        {
++          lo = RDCMIN(lo, (uint64_t)r.srcOffset);
++          hi = RDCMAX(hi, (uint64_t)(r.srcOffset + r.size));
++        }
++        uint64_t base = 0;
++        srcBuf = UnpackInitialContents(*initial.packed, lo, hi, base);
++        for(VkBufferCopy &r : regions)
++          r.srcOffset -= base;
++      }
++
++      if(srcBuf != VK_NULL_HANDLE)
++        ObjDisp(cmd)->CmdCopyBuffer(Unwrap(cmd), Unwrap(srcBuf), Unwrap(dstBuf),
++                                    (uint32_t)regions.size(), regions.data());
+     }
+ 
+     VkMarkerRegion::End(cmd);
+ 
++    FlushPackedTemps(false);
++
+     if(Vulkan_Debug_SingleSubmitFlushing())
+     {
+       CloseInitStateCmd();
+diff --git a/renderdoc/driver/vulkan/vk_manager.h b/renderdoc/driver/vulkan/vk_manager.h
+index 6d7f7bf..f59bd67 100644
+--- a/renderdoc/driver/vulkan/vk_manager.h
++++ b/renderdoc/driver/vulkan/vk_manager.h
+@@ -51,6 +51,15 @@ struct SparseBinding : public VkBindSparseInfo
+ // lifetime of the memory allocated is controlled by the resource manager - when preparing or
+ // serialising, we explicitly set the initial contents, then when the whole system is done with them
+ // we free them again.
++// a replayed initial contents kept LZ4-compressed in system memory instead of in an upload buffer
++struct PackedInitialContents
++{
++  static const uint64_t kBlock = 4 * 1024 * 1024;
++  uint64_t size = 0;
++  rdcarray<bytebuf> blocks;    // block i holds bytes [i * kBlock, min(size, (i + 1) * kBlock))
++  int64_t fileOffset = -1;     // >= 0: the raw bytes are in the init cache file at this offset
++};
++
+ struct VkInitialContents
+ {
+   enum Tag
+@@ -114,6 +123,7 @@ struct VkInitialContents
+ 
+     SAFE_DELETE(sparseTables);
+     SAFE_DELETE(sparseBind);
++    SAFE_DELETE(packed);
+ 
+     SAFE_RELEASE(accelerationStructureInfo);
+ 
+@@ -143,6 +153,9 @@ struct VkInitialContents
+   rdcarray<AspectSparseTable> *sparseTables;
+   SparseBinding *sparseBind;
+ 
++  // replay only: the contents when packed (then buf is NULL and mem.size the unpacked size)
++  PackedInitialContents *packed;
++
+   VkAccelerationStructureInfo *accelerationStructureInfo;
+ };
+ 
+diff --git a/renderdoc/driver/vulkan/vk_next_chains.cpp b/renderdoc/driver/vulkan/vk_next_chains.cpp
+index ce306e4..5ab948d 100644
+--- a/renderdoc/driver/vulkan/vk_next_chains.cpp
++++ b/renderdoc/driver/vulkan/vk_next_chains.cpp
+@@ -446,6 +446,10 @@ static void AppendModifiedChainedStruct(byte *&tempMem, VkStruct *outputStruct,
+               VkPhysicalDeviceMemoryBudgetPropertiesEXT);                                             \
+   COPY_STRUCT(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,                                  \
+               VkPhysicalDeviceMemoryProperties2);                                                     \
++  COPY_STRUCT(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT,                       \
++              VkPhysicalDeviceMapMemoryPlacedFeaturesEXT);                                            \
++  COPY_STRUCT(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT,                     \
++              VkPhysicalDeviceMapMemoryPlacedPropertiesEXT);                                          \
+   COPY_STRUCT(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,                         \
+               VkPhysicalDeviceMemoryPriorityFeaturesEXT);                                             \
+   COPY_STRUCT(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,                             \
+@@ -903,6 +907,12 @@ static void AppendModifiedChainedStruct(byte *&tempMem, VkStruct *outputStruct,
+   COPY_STRUCT_CAPTURE_ONLY(VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,          \
+                            VkImageDrmFormatModifierListCreateInfoEXT);                                \
+   COPY_STRUCT_CAPTURE_ONLY(VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, VkImportMemoryFdInfoKHR);     \
++  COPY_STRUCT_CAPTURE_ONLY(VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,                     \
++                           VkImportMemoryHostPointerInfoEXT);                                         \
++  COPY_STRUCT_CAPTURE_ONLY(VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,                      \
++                           VkMemoryHostPointerPropertiesEXT);                                         \
++  COPY_STRUCT(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,                  \
++              VkPhysicalDeviceExternalMemoryHostPropertiesEXT);                                       \
+   COPY_STRUCT_CAPTURE_ONLY(VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR, VkMemoryFdPropertiesKHR);      \
+   COPY_STRUCT_CAPTURE_ONLY(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO,                     \
+                            VkPhysicalDeviceExternalFenceInfo);                                        \
+@@ -1231,7 +1241,6 @@ static void AppendModifiedChainedStruct(byte *&tempMem, VkStruct *outputStruct,
+   case VK_STRUCTURE_TYPE_IMAGE_VIEW_HANDLE_INFO_NVX:                                             \
+   case VK_STRUCTURE_TYPE_IMAGE_VIEW_SAMPLE_WEIGHT_CREATE_INFO_QCOM:                              \
+   case VK_STRUCTURE_TYPE_IMPORT_MEMORY_BUFFER_COLLECTION_FUCHSIA:                                \
+-  case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT:                                    \
+   case VK_STRUCTURE_TYPE_IMPORT_MEMORY_METAL_HANDLE_INFO_EXT:                                    \
+   case VK_STRUCTURE_TYPE_IMPORT_MEMORY_ZIRCON_HANDLE_INFO_FUCHSIA:                               \
+   case VK_STRUCTURE_TYPE_IMPORT_METAL_BUFFER_INFO_EXT:                                           \
+@@ -1261,7 +1270,6 @@ static void AppendModifiedChainedStruct(byte *&tempMem, VkStruct *outputStruct,
+   case VK_STRUCTURE_TYPE_MEMORY_GET_NATIVE_BUFFER_INFO_OHOS:                                     \
+   case VK_STRUCTURE_TYPE_MEMORY_GET_REMOTE_ADDRESS_INFO_NV:                                      \
+   case VK_STRUCTURE_TYPE_MEMORY_GET_ZIRCON_HANDLE_INFO_FUCHSIA:                                  \
+-  case VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT:                                     \
+   case VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT:                                             \
+   case VK_STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD:                                                 \
+   case VK_STRUCTURE_TYPE_MEMORY_METAL_HANDLE_PROPERTIES_EXT:                                     \
+@@ -1350,7 +1358,6 @@ static void AppendModifiedChainedStruct(byte *&tempMem, VkStruct *outputStruct,
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_COMPUTE_QUEUE_PROPERTIES_NV:                   \
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FORMAT_RESOLVE_FEATURES_ANDROID:               \
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FORMAT_RESOLVE_PROPERTIES_ANDROID:             \
+-  case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT:                    \
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_RDMA_FEATURES_NV:                       \
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_SCREEN_BUFFER_FEATURES_QNX:             \
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_TENSOR_INFO_ARM:                               \
+@@ -1383,8 +1390,6 @@ static void AppendModifiedChainedStruct(byte *&tempMem, VkStruct *outputStruct,
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_10_FEATURES_KHR:                            \
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_10_PROPERTIES_KHR:                          \
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_11_FEATURES_KHR:                            \
+-  case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT:                         \
+-  case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT:                       \
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_DECOMPRESSION_FEATURES_EXT:                      \
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_DECOMPRESSION_PROPERTIES_EXT:                    \
+   case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_NV:                                \
+diff --git a/renderdoc/driver/vulkan/vk_resources.cpp b/renderdoc/driver/vulkan/vk_resources.cpp
+index c15bbb3..5662483 100644
+--- a/renderdoc/driver/vulkan/vk_resources.cpp
++++ b/renderdoc/driver/vulkan/vk_resources.cpp
+@@ -4608,6 +4608,28 @@ QueryPoolInfo::~QueryPoolInfo()
+   m_Buffer.Destroy();
+ }
+ 
++uint64_t HashMapPage(const byte *data, size_t size)
++{
++  const uint64_t k = 0x9E3779B97F4A7C15ULL;
++  uint64_t h[4] = {1, 2, 3, 4};
++  size_t i = 0;
++  for(; i + 32 <= size; i += 32)
++  {
++    for(int l = 0; l < 4; l++)
++    {
++      uint64_t w;
++      memcpy(&w, data + i + l * 8, 8);
++      h[l] = (h[l] ^ w) * k;
++      h[l] ^= h[l] >> 29;
++    }
++  }
++  uint64_t r = (h[0] ^ (h[1] << 1) ^ (h[2] << 2) ^ (h[3] << 3)) * k;
++  for(; i < size; i++)
++    r = (r ^ data[i]) * k;
++  r ^= r >> 31;
++  return r ? r : 1;
++}
++
+ VkResourceRecord::~VkResourceRecord()
+ {
+   // bufferviews and imageviews have non-owning pointers to the sparseinfo struct
+@@ -4627,6 +4649,7 @@ VkResourceRecord::~VkResourceRecord()
+   if(resType == eResDeviceMemory && memMapState)
+   {
+     FreeAlignedBuffer(memMapState->refData);
++    memMapState->pageHashes.clear();
+ 
+     SAFE_DELETE(memMapState);
+   }
+diff --git a/renderdoc/driver/vulkan/vk_resources.h b/renderdoc/driver/vulkan/vk_resources.h
+index a6817fc..fb2e489 100644
+--- a/renderdoc/driver/vulkan/vk_resources.h
++++ b/renderdoc/driver/vulkan/vk_resources.h
+@@ -1300,6 +1300,8 @@ struct DescPoolInfo
+   rdcarray<VkResourceRecord *> freelist;
+ };
+ 
++uint64_t HashMapPage(const byte *data, size_t size);
++
+ struct MemMapState
+ {
+   VkBuffer wholeMemBuf = VK_NULL_HANDLE;
+@@ -1312,6 +1314,10 @@ struct MemMapState
+   byte *mappedPtr = NULL;
+   // this is map sized, not memory sized, rebased at the map offset.
+   byte *refData = NULL;
++  // one hash per kMapPageSize page of the map (rebased at the map offset) instead of refData, so a
++  // persistent coherent map costs one copy (the serialised data) rather than two. 0 = page unknown
++  static const size_t kMapPageSize = 4096;
++  rdcarray<uint64_t> pageHashes;
+   // this is normally set to mappedPtr, but when readbackOnGPU is true then during a coherent map
+   // flush this may point to the readback memory so that we read from that fast copy instead of the
+   // slow actual pointer.
+diff --git a/renderdoc/driver/vulkan/vk_serialise.cpp b/renderdoc/driver/vulkan/vk_serialise.cpp
+index 1ae7d57..753f75b 100644
+--- a/renderdoc/driver/vulkan/vk_serialise.cpp
++++ b/renderdoc/driver/vulkan/vk_serialise.cpp
+@@ -2040,9 +2040,12 @@ SERIALISE_VK_HANDLES();
+   PNEXT_UNSUPPORTED(VK_STRUCTURE_TYPE_GENERATED_COMMANDS_SHADER_INFO_EXT)                              \
+                                                                                                        \
+   /* VK_EXT_external_memory_host */                                                                    \
+-  PNEXT_UNSUPPORTED(VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT)                             \
+-  PNEXT_UNSUPPORTED(VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT)                              \
+-  PNEXT_UNSUPPORTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT)             \
++  PNEXT_STRUCT(VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,                                  \
++               VkImportMemoryHostPointerInfoEXT)                                                       \
++  PNEXT_STRUCT(VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,                                   \
++               VkMemoryHostPointerPropertiesEXT)                                                       \
++  PNEXT_STRUCT(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,                  \
++               VkPhysicalDeviceExternalMemoryHostPropertiesEXT)                                        \
+                                                                                                        \
+   /* VK_EXT_external_memory_metal */                                                                   \
+   PNEXT_UNSUPPORTED(VK_STRUCTURE_TYPE_IMPORT_MEMORY_METAL_HANDLE_INFO_EXT)                             \
+@@ -2064,8 +2067,10 @@ SERIALISE_VK_HANDLES();
+   PNEXT_UNSUPPORTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_PROPERTIES_EXT)         \
+                                                                                                        \
+   /* VK_EXT_map_memory_placed */                                                                       \
+-  PNEXT_UNSUPPORTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT)                  \
+-  PNEXT_UNSUPPORTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT)                \
++  PNEXT_STRUCT(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT,                       \
++               VkPhysicalDeviceMapMemoryPlacedFeaturesEXT)                                             \
++  PNEXT_STRUCT(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT,                     \
++               VkPhysicalDeviceMapMemoryPlacedPropertiesEXT)                                           \
+   PNEXT_UNSUPPORTED(VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT)                                      \
+                                                                                                        \
+   /* VK_EXT_memory_decompression */                                                                    \
+@@ -10338,6 +10343,61 @@ void Deserialise(const VkExternalMemoryBufferCreateInfo &el)
+   DeserialiseNext(el.pNext);
+ }
+ 
++template <typename SerialiserType>
++void DoSerialise(SerialiserType &ser, VkImportMemoryHostPointerInfoEXT &el)
++{
++  RDCASSERT(ser.IsReading() || el.sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++  SerialiseNext(ser, el.sType, el.pNext);
++
++  SERIALISE_MEMBER(handleType);
++
++  {
++    uint64_t pointer = (uint64_t)(uintptr_t)el.pHostPointer;
++    ser.Serialise("pHostPointer"_lit, pointer);
++
++    // not valid on replay, where the import is dropped
++    if(ser.IsReading())
++      el.pHostPointer = NULL;
++  }
++}
++
++template <>
++void Deserialise(const VkImportMemoryHostPointerInfoEXT &el)
++{
++  DeserialiseNext(el.pNext);
++}
++
++template <typename SerialiserType>
++void DoSerialise(SerialiserType &ser, VkMemoryHostPointerPropertiesEXT &el)
++{
++  RDCASSERT(ser.IsReading() || el.sType == VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT);
++  SerialiseNext(ser, el.sType, el.pNext);
++
++  SERIALISE_MEMBER(memoryTypeBits);
++}
++
++template <>
++void Deserialise(const VkMemoryHostPointerPropertiesEXT &el)
++{
++  DeserialiseNext(el.pNext);
++}
++
++template <typename SerialiserType>
++void DoSerialise(SerialiserType &ser, VkPhysicalDeviceExternalMemoryHostPropertiesEXT &el)
++{
++  RDCASSERT(ser.IsReading() ||
++            el.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT);
++  SerialiseNext(ser, el.sType, el.pNext);
++
++  SERIALISE_MEMBER(minImportedHostPointerAlignment);
++}
++
++template <>
++void Deserialise(const VkPhysicalDeviceExternalMemoryHostPropertiesEXT &el)
++{
++  DeserialiseNext(el.pNext);
++}
++
+ template <typename SerialiserType>
+ void DoSerialise(SerialiserType &ser, VkImportMemoryFdInfoKHR &el)
+ {
+@@ -12279,6 +12339,40 @@ void Deserialise(const VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesK
+   DeserialiseNext(el.pNext);
+ }
+ 
++template <typename SerialiserType>
++void DoSerialise(SerialiserType &ser, VkPhysicalDeviceMapMemoryPlacedFeaturesEXT &el)
++{
++  RDCASSERT(ser.IsReading() ||
++            el.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT);
++  SerialiseNext(ser, el.sType, el.pNext);
++
++  SERIALISE_MEMBER(memoryMapPlaced);
++  SERIALISE_MEMBER(memoryMapRangePlaced);
++  SERIALISE_MEMBER(memoryUnmapReserve);
++}
++
++template <>
++void Deserialise(const VkPhysicalDeviceMapMemoryPlacedFeaturesEXT &el)
++{
++  DeserialiseNext(el.pNext);
++}
++
++template <typename SerialiserType>
++void DoSerialise(SerialiserType &ser, VkPhysicalDeviceMapMemoryPlacedPropertiesEXT &el)
++{
++  RDCASSERT(ser.IsReading() ||
++            el.sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT);
++  SerialiseNext(ser, el.sType, el.pNext);
++
++  SERIALISE_MEMBER(minPlacedMemoryMapAlignment);
++}
++
++template <>
++void Deserialise(const VkPhysicalDeviceMapMemoryPlacedPropertiesEXT &el)
++{
++  DeserialiseNext(el.pNext);
++}
++
+ template <typename SerialiserType>
+ void DoSerialise(SerialiserType &ser, VkPhysicalDeviceMemoryPriorityFeaturesEXT &el)
+ {
+@@ -16005,6 +16099,9 @@ INSTANTIATE_SERIALISE_TYPE(VkImageViewUsageCreateInfo);
+ INSTANTIATE_SERIALISE_TYPE(VkImageViewUsage2CreateInfoKHR);
+ INSTANTIATE_SERIALISE_TYPE(VkImportFenceFdInfoKHR);
+ INSTANTIATE_SERIALISE_TYPE(VkImportMemoryFdInfoKHR);
++INSTANTIATE_SERIALISE_TYPE(VkImportMemoryHostPointerInfoEXT);
++INSTANTIATE_SERIALISE_TYPE(VkMemoryHostPointerPropertiesEXT);
++INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceExternalMemoryHostPropertiesEXT);
+ INSTANTIATE_SERIALISE_TYPE(VkImportSemaphoreFdInfoKHR);
+ INSTANTIATE_SERIALISE_TYPE(VkInstanceCreateInfo);
+ INSTANTIATE_SERIALISE_TYPE(VkLayerDeviceCreateInfo);
+@@ -16137,6 +16234,8 @@ INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMaintenance8FeaturesKHR);
+ INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMaintenance9FeaturesKHR);
+ INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMaintenance9PropertiesKHR);
+ INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMemoryBudgetPropertiesEXT);
++INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMapMemoryPlacedFeaturesEXT);
++INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMapMemoryPlacedPropertiesEXT);
+ INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMemoryPriorityFeaturesEXT);
+ INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMemoryProperties2);
+ INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMeshShaderFeaturesEXT);
+diff --git a/renderdoc/driver/vulkan/wrappers/vk_device_funcs.cpp b/renderdoc/driver/vulkan/wrappers/vk_device_funcs.cpp
+index c659822..d10a847 100644
+--- a/renderdoc/driver/vulkan/wrappers/vk_device_funcs.cpp
++++ b/renderdoc/driver/vulkan/wrappers/vk_device_funcs.cpp
+@@ -2959,6 +2959,15 @@ bool WrappedVulkan::Serialise_vkCreateDevice(SerialiserType &ser, VkPhysicalDevi
+       }
+       END_PHYS_EXT_CHECK();
+ 
++      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceMapMemoryPlacedFeaturesEXT,
++                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT);
++      {
++        CHECK_PHYS_EXT_FEATURE(memoryMapPlaced);
++        CHECK_PHYS_EXT_FEATURE(memoryMapRangePlaced);
++        CHECK_PHYS_EXT_FEATURE(memoryUnmapReserve);
++      }
++      END_PHYS_EXT_CHECK();
++
+       BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceMemoryPriorityFeaturesEXT,
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT);
+       {
+diff --git a/renderdoc/driver/vulkan/wrappers/vk_get_funcs.cpp b/renderdoc/driver/vulkan/wrappers/vk_get_funcs.cpp
+index 997e9d0..83cb0ae 100644
+--- a/renderdoc/driver/vulkan/wrappers/vk_get_funcs.cpp
++++ b/renderdoc/driver/vulkan/wrappers/vk_get_funcs.cpp
+@@ -769,6 +769,14 @@ VkResult WrappedVulkan::vkGetMemoryFdPropertiesKHR(VkDevice device,
+                                                    pMemoryFdProperties);
+ }
+ 
++VkResult WrappedVulkan::vkGetMemoryHostPointerPropertiesEXT(
++    VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, const void *pHostPointer,
++    VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
++{
++  return ObjDisp(device)->GetMemoryHostPointerPropertiesEXT(Unwrap(device), handleType, pHostPointer,
++                                                            pMemoryHostPointerProperties);
++}
++
+ void WrappedVulkan::vkGetPhysicalDeviceExternalBufferProperties(
+     VkPhysicalDevice physicalDevice, const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo,
+     VkExternalBufferProperties *pExternalBufferProperties)
+diff --git a/renderdoc/driver/vulkan/wrappers/vk_queue_funcs.cpp b/renderdoc/driver/vulkan/wrappers/vk_queue_funcs.cpp
+index ee633c8..8f1008d 100644
+--- a/renderdoc/driver/vulkan/wrappers/vk_queue_funcs.cpp
++++ b/renderdoc/driver/vulkan/wrappers/vk_queue_funcs.cpp
+@@ -1220,13 +1220,36 @@ void WrappedVulkan::CaptureQueueSubmit(VkQueue queue,
+           state.cpuReadPtr = state.mappedPtr;
+         }
+ 
+-        // if we have a previous set of data, compare.
++        // if we have hashes of the previous data, compare page by page.
+         // otherwise just serialise it all
+-        if(state.refData)
+-          found = FindDiffRange(((byte *)state.cpuReadPtr) + state.mapOffset, state.refData,
+-                                (size_t)state.mapSize, diffStart, diffEnd);
++        if(!state.pageHashes.empty())
++        {
++          const size_t page = MemMapState::kMapPageSize;
++          const size_t mapSize = (size_t)state.mapSize;
++          const byte *cur = ((const byte *)state.cpuReadPtr) + state.mapOffset;
++          size_t first = ~size_t(0), last = 0;
++          for(size_t p = 0; p < state.pageHashes.size(); p++)
++          {
++            const size_t pageStart = p * page;
++            const size_t pageSize = RDCMIN(page, mapSize - pageStart);
++            if(state.pageHashes[p] == 0 || HashMapPage(cur + pageStart, pageSize) != state.pageHashes[p])
++            {
++              if(first == ~size_t(0))
++                first = p;
++              last = p;
++            }
++          }
++          found = first != ~size_t(0);
++          if(found)
++          {
++            diffStart = first * page;
++            diffEnd = RDCMIN(mapSize, (last + 1) * page);
++          }
++        }
+         else
++        {
+           diffEnd = (size_t)state.mapSize;
++        }
+ 
+         // sanitise diff start/end. Since the mapped pointer might be written on another thread
+         // (or even the GPU) this could cause a difference to appear and disappear transiently. In
+diff --git a/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp b/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
+index 8560fe2..23f5961 100644
+--- a/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
++++ b/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
+@@ -354,8 +354,43 @@ bool WrappedVulkan::Serialise_vkAllocateMemory(SerialiserType &ser, VkDevice dev
+       patched.allocationSize = AlignUp(patched.allocationSize, VkDeviceSize(64 * 1024));
+     }
+ 
++    // memory imported at capture (fd, host pointer, win32 handle) is ordinary memory here, filled from the
++    // capture; the driver gave the import an address outside its capture/replay range, which replay can't ask for
++    const bool imported =
++        FindNextStruct(&AllocateInfo, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) ||
++        FindNextStruct(&AllocateInfo, VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) ||
++        FindNextStruct(&AllocateInfo, VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
++    bool addressDropped = false;
++    auto dropAddress = [&]() {
++      RemoveNextStruct(&patched, VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO);
++      VkMemoryAllocateFlagsInfo *flags = (VkMemoryAllocateFlagsInfo *)FindNextStruct(
++          &patched, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
++      if(flags)
++        flags->flags &= ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
++      addressDropped = true;
++    };
++    if(imported)
++      dropAddress();
++
++    if(getenv("RDOC_INIT_REPORT"))
++      RDCLOG("initreport alloc %s size %llu type %u flags 0x%x imported %d", ToStr(Memory).c_str(),
++             (unsigned long long)patched.allocationSize, patched.memoryTypeIndex,
++             m_PhysicalDeviceData.memProps.memoryTypes[patched.memoryTypeIndex].propertyFlags,
++             imported ? 1 : 0);
++
+     VkResult ret = ObjDisp(device)->AllocateMemory(Unwrap(device), &patched, NULL, &mem);
+ 
++    if(ret == VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS && !addressDropped)
++    {
++      const VkMemoryOpaqueCaptureAddressAllocateInfo *addr =
++          (const VkMemoryOpaqueCaptureAddressAllocateInfo *)FindNextStruct(
++              &AllocateInfo, VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO);
++      RDCWARN("Memory %s: opaque address 0x%llx unavailable on replay, allocated elsewhere",
++              ToStr(Memory).c_str(), addr ? (unsigned long long)addr->opaqueCaptureAddress : 0ULL);
++      dropAddress();
++      ret = ObjDisp(device)->AllocateMemory(Unwrap(device), &patched, NULL, &mem);
++    }
++
+     if(ret != VK_SUCCESS)
+     {
+       SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIReplayFailed,
+@@ -367,6 +402,8 @@ bool WrappedVulkan::Serialise_vkAllocateMemory(SerialiserType &ser, VkDevice dev
+       ResourceId live = GetResourceManager()->WrapResource(Memory, Unwrap(device), mem);
+ 
+       m_CreationInfo.m_Memory[live].Init(GetResourceManager(), m_CreationInfo, &AllocateInfo);
++      if(addressDropped)
++        m_CreationInfo.m_Memory[live].opaqueAddr = 0;
+ 
+       if(m_CreationInfo.m_Memory[live].opaqueAddr != 0)
+       {
+@@ -913,6 +950,22 @@ VkResult WrappedVulkan::vkAllocateMemory(VkDevice device, const VkMemoryAllocate
+             record->memMapState->readbackOnGPU = false;
+           }
+         }
++
++        const VkImportMemoryHostPointerInfoEXT *hostImport =
++            (const VkImportMemoryHostPointerInfoEXT *)FindNextStruct(
++                pAllocateInfo, VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++        if(hostImport && hostImport->pHostPointer)
++        {
++          MemMapState &state = *record->memMapState;
++          state.readbackOnGPU = false;
++          state.mapCoherent = true;
++          state.cpuReadPtr = state.mappedPtr = (byte *)hostImport->pHostPointer;
++          state.mapOffset = 0;
++          state.mapSize = pAllocateInfo->allocationSize;
++
++          SCOPED_LOCK(m_CoherentMapsLock);
++          m_CoherentMaps.push_back(record);
++        }
+       }
+ 
+       GetResourceManager()->AddDeviceMemory(id);
+@@ -1245,6 +1298,7 @@ void WrappedVulkan::ProcessUnmap(VkDevice device, VkDeviceMemory mem, const VkMe
+ 
+     FreeAlignedBuffer(state.refData);
+     state.refData = NULL;
++    state.pageHashes.clear();
+   }
+ }
+ 
+@@ -1392,6 +1446,7 @@ bool WrappedVulkan::Serialise_vkUnmapMemory2(SerialiserType &ser, VkDevice devic
+   {
+     VkMemoryUnmapInfo unwrapped = UnmapInfo;
+     unwrapped.memory = Unwrap(unwrapped.memory);
++    unwrapped.flags = 0;
+     ObjDisp(device)->UnmapMemory2(Unwrap(device), &unwrapped);
+   }
+ 
+@@ -1570,27 +1625,39 @@ bool WrappedVulkan::Serialise_vkFlushMappedMemoryRanges(SerialiserType &ser, VkD
+   // do so now. See the call to vkFlushMappedMemoryRanges in WrappedVulkan::vkQueueSubmit()
+   if(ser.IsWriting() && state->needRefData)
+   {
+-    if(!state->refData)
++    const size_t page = MemMapState::kMapPageSize;
++    const size_t mapSize = (size_t)state->mapSize;
++
++    if(state->pageHashes.empty())
+     {
+       // if we're in this case, the range should be for the whole memory region.
+       RDCASSERT(MemRange.offset == state->mapOffset && memRangeSize == state->mapSize,
+                 MemRange.offset, memRangeSize, state->mapOffset, state->mapSize);
+ 
+-      // allocate ref data so we can compare next time to minimise serialised data
+-      state->refData = AllocAlignedBuffer((size_t)state->mapSize);
++      state->pageHashes.fill((mapSize + page - 1) / page, 0);
+     }
+ 
+     // the memory range offset should always be at least the map offset
+     RDCASSERT(MemRange.offset >= state->mapOffset, MemRange.offset, state->mapOffset);
+ 
+-    // it's no longer safe to use state->mappedPtr, we need to save *precisely* what
+-    // was serialised. We do this by copying out of the serialiser since we know this
+-    // memory is not changing
++    // hash *precisely* what was serialised, out of the serialiser, since mappedPtr may change
+     size_t offs = size_t(ser.GetWriter()->GetOffset() - memRangeSize);
+ 
+     const byte *serialisedData = ser.GetWriter()->GetData() + offs;
+ 
+-    memcpy(state->refData + MemRange.offset - state->mapOffset, serialisedData, (size_t)memRangeSize);
++    const size_t begin = size_t(MemRange.offset - state->mapOffset);
++    const size_t end = RDCMIN(mapSize, begin + (size_t)memRangeSize);
++
++    // a page only partly covered can't be hashed from this data: leave it unknown so it is resent
++    for(size_t p = begin / page; p * page < end && p < state->pageHashes.size(); p++)
++    {
++      const size_t pageStart = p * page;
++      const size_t pageEnd = RDCMIN(mapSize, pageStart + page);
++      if(pageStart >= begin && pageEnd <= end)
++        state->pageHashes[p] = HashMapPage(serialisedData + (pageStart - begin), pageEnd - pageStart);
++      else
++        state->pageHashes[p] = 0;
++    }
+   }
+ 
+   return true;
+diff --git a/renderdoc/serialise/serialiser.cpp b/renderdoc/serialise/serialiser.cpp
+index 4122dee..4f1c2a3 100644
+--- a/renderdoc/serialise/serialiser.cpp
++++ b/renderdoc/serialise/serialiser.cpp
+@@ -256,8 +256,15 @@ void Serialiser<SerialiserMode::Reading>::SkipCurrentChunk()
+       obj.data.basic.u = m_StructuredFile->buffers.size();
+ 
+       bytebuf *alloc = new bytebuf;
+-      alloc->resize((size_t)chunkBytes);
+-      m_Read->Read(alloc->data(), (size_t)chunkBytes);
++      if(KeepStructuredBuffer(m_StructuredFile->buffers.size(), chunkBytes))
++      {
++        alloc->resize((size_t)chunkBytes);
++        m_Read->Read(alloc->data(), (size_t)chunkBytes);
++      }
++      else
++      {
++        m_Read->SkipBytes(chunkBytes);
++      }
+ 
+       m_StructuredFile->buffers.push_back(alloc);
+     }
+diff --git a/renderdoc/serialise/serialiser.h b/renderdoc/serialise/serialiser.h
+index e779399..97b8507 100644
+--- a/renderdoc/serialise/serialiser.h
++++ b/renderdoc/serialise/serialiser.h
+@@ -82,6 +82,37 @@ enum class SerialiserMode
+ 
+ struct CompressedFileIO;
+ 
++
++#include <stdlib.h>
++#include <string.h>
++
++inline bool KeepStructuredBuffer(size_t index, uint64_t size)
++{
++  static bool init = false;
++  static uint64_t maxSize = ~0ULL;
++  static rdcarray<uint64_t> keep;
++  if(!init)
++  {
++    init = true;
++    if(const char *m = getenv("RDOC_SD_BUFFER_MAX"))
++      maxSize = strtoull(m, NULL, 0);
++    if(const char *k = getenv("RDOC_SD_BUFFER_KEEP"))
++    {
++      const char *p = k;
++      while(*p)
++      {
++        char *end = NULL;
++        uint64_t v = strtoull(p, &end, 0);
++        if(end == p)
++          break;
++        keep.push_back(v);
++        p = *end ? end + 1 : end;
++      }
++    }
++  }
++  return size <= maxSize || keep.contains((uint64_t)index);
++}
++
+ template <SerialiserMode sertype>
+ class Serialiser
+ {
+@@ -369,9 +400,12 @@ public:
+         obj.data.basic.u = m_StructuredFile->buffers.size();
+ 
+         bytebuf *alloc = new bytebuf;
+-        alloc->resize((size_t)byteSize);
+-        if(el)
+-          memcpy(alloc->data(), el, (size_t)byteSize);
++        if(KeepStructuredBuffer(m_StructuredFile->buffers.size(), byteSize))
++        {
++          alloc->resize((size_t)byteSize);
++          if(el)
++            memcpy(alloc->data(), el, (size_t)byteSize);
++        }
+ 
+         m_StructuredFile->buffers.push_back(alloc);
+       }
+@@ -450,7 +484,8 @@ public:
+         obj.data.basic.u = m_StructuredFile->buffers.size();
+ 
+         bytebuf *alloc = new bytebuf;
+-        alloc->assign(el);
++        if(KeepStructuredBuffer(m_StructuredFile->buffers.size(), el.size()))
++          alloc->assign(el);
+ 
+         m_StructuredFile->buffers.push_back(alloc);
+       }
+@@ -1113,11 +1148,15 @@ public:
+       {
+         obj.data.basic.u = m_StructuredFile->buffers.size();
+ 
++        const bool keepBuf = KeepStructuredBuffer(m_StructuredFile->buffers.size(), totalSize);
+         m_StructuredFile->buffers.push_back(new bytebuf);
+-        m_StructuredFile->buffers.back()->resize((size_t)totalSize);
++        if(keepBuf)
++        {
++          m_StructuredFile->buffers.back()->resize((size_t)totalSize);
+ 
+-        // this will be filled as we read below
+-        structBuf = m_StructuredFile->buffers.back()->data();
++          // this will be filled as we read below
++          structBuf = m_StructuredFile->buffers.back()->data();
++        }
+       }
+ 
+       m_StructureStack.pop_back();
