@@ -1261,8 +1261,9 @@ fn s_buffer_load(
     dcode: u8,
     n: u8,
 ) -> R {
-    // --native-buffers: the hardware s_buffer_load (bounds by the hardware), 4 dwords per call at most
-    if super::native_buffers() && l.emu.is_none() {
+    // --native-buffers: the hardware s_buffer_load (bounds by the hardware), 4 dwords per call at most. Not where the
+    // waves share memory: the scalar cache would not see the other waves' stores, the emulation's volatile loads do
+    if super::native_buffers() && l.emu.is_none() && !l.waves_share_memory {
         let desc = l.native_vsharp(base)?;
         // soffset and the immediate are each truncated to a dword before they are added, and a sum past 32 bits is
         // past every bound (cs_smem_bounds, cs_smem_stride_align, cs_smem_sconst_off: measured on gfx1030/gfx1036)
