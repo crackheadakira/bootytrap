@@ -393,7 +393,10 @@ fn native(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R<bool
         o => l.word(&o, 0)?,
     };
     let desc = l.native_vsharp(&rsrc)?;
-    let (kbase, kacc) = (l.u(u32::from(offset)), l.u(u32::from(cache.glc)));
+    // Coherent (glc dlc) as the emulation's loads: glc, or a compute shader whose waves share memory through it
+    // (08b23a1b6: the face network's FormulaOperation, 16 waves over one register file in memory)
+    let coherent = cache.glc || (!store && l.waves_share_memory);
+    let (kbase, kacc) = (l.u(u32::from(offset)), l.u(u32::from(coherent)));
     let ty = if n == 1 { l.t.uint } else { l.m.vector(l.t.uint, u32::from(n)) };
     let g = l.guard_id(guard);
     let merge = l.begin_if(g);
