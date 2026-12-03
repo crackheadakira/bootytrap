@@ -89,6 +89,13 @@ Before capturing:
   - `run-game.sh` passes `-w` since 2026-12-04.
 - **Keep the capture short.** One F12 in the scene you want. Each capture writes every touched resource's initial
   contents, which is gigabytes for an in-world frame.
+- **Use `RDOC_MEM=256`.** RenderDoc stages each batch of initial contents in GTT, next to the ~4 GB the game keeps
+  there.
+  - With the default 1000 MB batches, sp583 ran out of GTT right after the capture: `Not enough memory for command
+    submission!` in the kernel log, then a lost device and an unfinished `.rdc`.
+  - With 256 MB batches, sp584's in-world cutscene capture finished in about 200 s: a 5.5 GB `.rdc` (16.5 GB before
+    compression).
+  - It needs about 20 GB of free disk while writing: the batches go to `rdoc_*.bin` files beside the capture first.
 - **Keep the GTT guard up.** If the guard kills the run during a capture, the capture is lost.
   `BOOTYTRAP_GUARD_GTT=10000` is the setting that worked.
 
@@ -162,7 +169,7 @@ More on `replay`:
 |---|---|---|
 | device lost or +4 GB GTT at F12, `title memory slabs off` in the log | the stock layer was loaded: no `VK_EXT_map_memory_placed`, so no slabs | check `VK_LOADER_DEBUG=layer` for the layer's path; set `DISABLE_VULKAN_RENDERDOC_CAPTURE_1_46=1` |
 | GPU reset in the BVH build, only under RenderDoc | `VK_EXT_external_memory_host` hidden | run `vulkaninfo` through the layer and without it, and compare the extension lists |
-| run killed during the capture | the GTT guard (initial states staged in GTT) | `BOOTYTRAP_GUARD_GTT=10000`, smaller `RDOC_MEM` |
+| run killed during the capture, or `Not enough memory for command submission!` and a lost device right after it | GTT full: initial states staged in GTT beside the game's ~4 GB | `RDOC_MEM=256` (worked in sp584); `BOOTYTRAP_GUARD_GTT=10000` |
 | freeze report during the capture | the freeze watch | `BOOTYTRAP_FREEZE_MS=0` (`RENDERDOC=1` sets it) |
 | qrenderdoc cannot open the capture | the stock library | open it through `tools/renderdoc/qrenderdoc.sh` |
 | an XML export of many GB | every buffer exported | `RDOC_SD_BUFFER_MAX` / `RDOC_SD_BUFFER_KEEP` |
