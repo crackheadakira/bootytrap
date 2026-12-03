@@ -1,5 +1,6 @@
 // Vulkan instance and device creation (build_vulkan_core) and the process-wide core.
 #include "d3d12/vk/device.h"
+#include "diag/pipeline_stats.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -243,7 +244,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     VkPhysicalDeviceMeshShaderFeaturesEXT mesh_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_features{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
-    bool has_gpl = false, has_pipeline_library = false;
+    bool has_gpl = false, has_pipeline_library = false, has_executable_properties = false;
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_int64_features{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
     bool buffer_markers = false;  // DEBUG: BOOTYTRAP_GPU_MARKERS (gpu_markers.h)
@@ -279,6 +280,8 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
                 has_gpl = gpl_features.graphicsPipelineLibrary == VK_TRUE;
             } else if (!std::strcmp(e.extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)) {
                 has_pipeline_library = true;
+            } else if (!std::strcmp(e.extensionName, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+                has_executable_properties = true;
             } else if (!std::strcmp(e.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mesh_features};
                 vkGetPhysicalDeviceFeatures2(info.physical, &features);
@@ -330,6 +333,15 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     enable_image_int64.shaderImageInt64Atomics = VK_TRUE;
 
     void* ext_chain = nullptr;
+    // DEBUG: BOOTYTRAP_PIPELINE_STATS (diag/pipeline_stats.h)
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR enable_executables{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    enable_executables.pipelineExecutableInfo = VK_TRUE;
+    const bool executable_stats = has_executable_properties && bootytrap::pipeline_stats::requested();
+    if (executable_stats) {
+        enable_executables.pNext = ext_chain;
+        ext_chain = &enable_executables;
+    }
     if (info.image_int64_atomics) {
         enable_image_int64.pNext = ext_chain;
         ext_chain = &enable_image_int64;
@@ -759,6 +771,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     if (has_swapchain && instance_has_surface) device_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (swapchain_m1_name) device_extensions.push_back(swapchain_m1_name);
     if (info.mesh_shader) device_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    if (executable_stats) device_extensions.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     if (info.graphics_pipeline_library) {
         device_extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
         device_extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
@@ -780,6 +793,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     if (vkCreateDevice(info.physical, &device_info, nullptr, &owned.device) != VK_SUCCESS)
         return fail("vkCreateDevice failed");
     info.device = owned.device;
+    if (executable_stats) bootytrap::pipeline_stats::init(owned.device, vkGetDeviceProcAddr);
     if (info.maintenance5) {
         VkFormatProperties a8{};
         vkGetPhysicalDeviceFormatProperties(info.physical, VK_FORMAT_A8_UNORM_KHR, &a8);

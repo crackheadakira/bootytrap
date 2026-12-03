@@ -203,18 +203,23 @@ inline void VulkanQueue::read_timing(CommandSlot& slot) {
     const double us = double(t[1] - t[0]) * context_.timestamp_period() / 1000.0;
     busy.fetch_add(std::int64_t(us), std::memory_order_relaxed);
     count.fetch_add(1, std::memory_order_relaxed);
+    // GPU_TIME=draws: every command's time into the per-pipeline totals (vk_census.h reports them)
+    const auto& bt = slot.boundary_times;
+    std::vector<std::uint64_t> ticks;
+    if (slot.boundary && !bt.tags.empty()) {
+        ticks.resize(bt.tags.size());
+        if (context_.vk.vkGetQueryPoolResults(context_.device(), slot.boundary, 0, std::uint32_t(ticks.size()),
+                                              ticks.size() * sizeof(ticks[0]), ticks.data(), sizeof(ticks[0]),
+                                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            gpu_markers::note_command_times(bt, ticks, context_.timestamp_period());
+        else
+            ticks.clear();
+    }
     // BOOTYTRAP_GPU_TIME_LOG_MS (default 50): command buffers that ran at least this long on the GPU, with their lists
     static const double log_ms = sw::get(sw::GPU_TIME_LOG_MS);
     if (us / 1000.0 < log_ms) return;
     std::vector<std::string> slowest;
-    const auto& bt = slot.boundary_times;
-    if (slot.boundary && !bt.tags.empty()) {
-        std::vector<std::uint64_t> ticks(bt.tags.size());
-        if (context_.vk.vkGetQueryPoolResults(context_.device(), slot.boundary, 0, std::uint32_t(ticks.size()),
-                                              ticks.size() * sizeof(ticks[0]), ticks.data(), sizeof(ticks[0]),
-                                              VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
-            slowest = gpu_markers::slowest_commands(bt, ticks, context_.timestamp_period(), 12);
-    }
+    if (!ticks.empty()) slowest = gpu_markers::slowest_commands(bt, ticks, context_.timestamp_period(), 12);
     BT_INFO("gpu time", "queue %p command buffer ran %.1f ms on the GPU: %s\n", static_cast<const void*>(this),
             us / 1000.0, gpu_markers::list_summary(slot.serials).c_str());
     for (const std::string& line : slowest) BT_INFO("gpu time", "%s\n", line.c_str());

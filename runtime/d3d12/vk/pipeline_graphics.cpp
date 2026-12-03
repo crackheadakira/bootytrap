@@ -1,5 +1,6 @@
 // Graphics pipeline creation and its per-format variants.
 #include "d3d12/vk/device.h"
+#include "diag/pipeline_stats.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -1085,7 +1086,8 @@ VkPipeline PipelineState::build_formats(const std::vector<VkFormat>& colors, VkF
         stages.push_back(rect_pair[1]);
     }
     std::size_t spirv_bytes = 0;
-    for (std::size_t i = 0; i < stages.size(); ++i)
+    // Over the recipe's own stages: a rect draw added the geometry shader, which has no code entry
+    for (std::size_t i = 0; i < std::min(stages.size(), r.codes.size()); ++i)
         spirv_bytes += !r.codes[i].words && r.codes[i].entry ? library->spirv_shared(*r.codes[i].entry)->size() * 4
                                                               : r.codes[i].words ? r.codes[i].words->size() * 4 : 0;
 
@@ -1112,8 +1114,10 @@ VkPipeline PipelineState::build_formats(const std::vector<VkFormat>& colors, VkF
             if (code.entry) name += " " + code.entry->name;
         const ULONGLONG start = GetTickCount64();
         const std::uint64_t compile_id = bootytrap::stats::compile_started(name.c_str());
+        const bool stats = bootytrap::pipeline_stats::want(name, info.flags);
         if (vk.vkCreateGraphicsPipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
             pipeline = VK_NULL_HANDLE;
+        if (stats) bootytrap::pipeline_stats::report(dev, pipeline, name);
         bootytrap::stats::compile_finished(compile_id);
         if (const ULONGLONG took = GetTickCount64() - start; took > 2000)
             BT_INFO("d3d12", "%s pipeline compiled in %llu ms\n", name.c_str(), (unsigned long long)took);

@@ -26,6 +26,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "platform/keys.h"
+#include "memory/pool_roles.h"
 
 namespace bootytrap {
 
@@ -341,6 +342,18 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
                 static_cast<unsigned long long>(frame.presented));
     ImGui::Text("Memory: working set %.0f MiB, private %.0f MiB", memory.WorkingSetSize / 1048576.0,
                 memory.PrivateUsage / 1048576.0);
+    if (bootytrap::pool_roles::mode() == bootytrap::pool_roles::Mode::roles) {
+        auto& flag = bootytrap::pool_roles::both_vram_flag();
+        bool vram = flag.load(std::memory_order_relaxed);
+        if (ImGui::Checkbox("Streamed CPU+GPU pool pages in VRAM (pages placed from now on)", &vram)) {
+            flag.store(vram, std::memory_order_relaxed);
+            BT_INFO("pool slabs", "CPU+GPU pool pages now go to %s (overlay)\n", vram ? "VRAM" : "GTT");
+        }
+        std::uint64_t backed_vram = 0, backed_gtt = 0;
+        rt::xmem::pool_backed_pages(backed_vram, backed_gtt);
+        ImGui::Text("Pool backed: %llu MiB VRAM, %llu MiB GTT", (unsigned long long)(backed_vram >> 4),
+                    (unsigned long long)(backed_gtt >> 4));
+    }
 
     if (ImGui::CollapsingHeader("Where the CPU goes (ms per second)", ImGuiTreeNodeFlags_DefaultOpen)) {
         // The layer's coarse sections (prof.h), over the last second: on all threads, so a total can pass 1000
