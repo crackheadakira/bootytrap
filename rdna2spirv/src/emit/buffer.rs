@@ -243,6 +243,9 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
             Ok(false) => {}
             Err(()) => return Some(Err(())),
         }
+        // An emulated load reads, as a global pointer, memory native stores write as buffer memory: the host sees no
+        // alias between them, and would move the load ahead of the store or make a uniform one a scalar load
+        l.coherent_load |= name.contains("load");
     }
     let r = if let Some(rest) = name.strip_prefix("buffer_load_dword") {
         load_dwords(l, inst, n(rest)?, guard)
