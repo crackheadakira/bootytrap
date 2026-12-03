@@ -132,6 +132,7 @@ SWITCH(HEAP_SHADOW_TRACK, flag, "1", memory, "Direct heaps' shadows take the tit
 SWITCH(HOST_IMPORT, flag, "0", memory, "Import title pages as host-pointer buffers instead of mirroring them")
 SWITCH(NO_WRITE_WATCH, flag, "0", memory, "Do not add write watches to title allocations (copy paths copy whole ranges)")
 SWITCH(PAGE_HAZARD, flag, "1", memory, "Slot-31 page maps without NO_HAZARD wait for prior GPU work before binding")
+SWITCH(PAGE_HAZARD_ALL, flag, "0", memory, "With PAGE_HAZARD: every page of such a map waits, not only the pages that replace or remove an existing mapping")
 SWITCH(TITLE_STREAMER_RETIRE, flag, "1", memory, "Retire slot 70 title textures when the game's texture streamer swaps, releases or destroys their block (hooks on FUN_145454ca0 / FUN_144fb03f0)")
 SWITCH(TITLE_VIEW_MIPS, flag, "1", memory, "A dense slot 70 title texture viewed from mip m > 0 gets an image of mips m.. only (the console holds only those), the view rebased")
 SWITCH(TITLE_RESIDENT_OVERLAP, flag, "1", memory, "Slot 70 title textures overlap others only by their view's resident mips (tail-first chain), not the whole chain")
