@@ -131,7 +131,7 @@ More on `replay`:
 - `--gpu` runs each dispatch on the GPU as well and compares what both wrote; `--gpu-carry` continues from the GPU's
   result.
 - `--oracle <shaders dir>` runs the console's own program of each FSPX dispatch on the GPU through
-  `tools/hw_oracle/hw_replay_drm` and compares.
+  `hw_replay_drm` (built from `tools/hw_oracle/hw_replay_drm.c`) and compares.
   - `RDC_ORACLE_BIN` and `RDC_DRM_NODE` (default `/dev/dri/renderD128`) choose the binary and device.
   - The oracle dispatches raw on that GPU. On the display GPU a kernel that faults resets the desktop's graphics
     ring, so check what the oracle will run first.
