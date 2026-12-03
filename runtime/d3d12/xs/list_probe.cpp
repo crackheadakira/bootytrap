@@ -86,6 +86,7 @@ void check_table_extent(Probe* self, const Probe::Table& t, unsigned sgpr, std::
 
 // A root view carries no size: `cap` bytes from its VA (d3d12::sync_title_capped)
 void sync_root_view_now(Probe* self, const char* kind, std::uint64_t va, std::uint64_t cap) {
+    if (!d3d12::title_sync_now()) return;
     static const bool clip = sw::get(sw::ROOT_VIEW_CLIP);
     if (!clip) {
         d3d12::set_sync_reason(kind, bootytrap::gpu_markers::pipeline_name(

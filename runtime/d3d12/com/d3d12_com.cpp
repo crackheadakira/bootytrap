@@ -251,8 +251,10 @@ public:
             owners.push_back(list->shared_commands());
             graphics.push_back(list);
         }
-        for (const GraphicsCommandList* list : graphics)
-            for (const std::uint64_t block : list->argument_blocks()) sync_title_mirror(block, CommandAllocator::kArgumentBlock);
+        if (title_sync_now())
+            for (const GraphicsCommandList* list : graphics)
+                for (const std::uint64_t block : list->argument_blocks())
+                    sync_title_mirror(block, CommandAllocator::kArgumentBlock);
         bootytrap::unresolved_what().clear();  // an empty reason: an exit not named yet
         last_result_ = queue_.execute(recorded, [&graphics] { return pin_lists(graphics); }, owners.data());
         d3d12_trace::record(method, last_result_ == bootytrap::ReplayResult::success ? "ok" : "failed");

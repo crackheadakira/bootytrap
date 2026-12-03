@@ -196,6 +196,9 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                 bootytrap::diag::log("QUEUE %p execute%s", static_cast<void*>(self), order.c_str());
             }
             if (lists && count) {
+                d3d12::title_sync_begin_submit();
+                // the buffer scans run only on a check (TITLE_SYNC); the tables' own descriptors are synced always
+                const bool scan_buffers = d3d12::title_sync_now();
                 std::uint32_t probes = 0, n = 0;
                 // Every table the lists bind, once: a table bound in many lists or many times is walked once
                 // (its reads go through the BAR-mapped arena, sp89)
@@ -240,8 +243,8 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                             if (fresh) {
                                 scan.table = t.va;
                                 scan.all = t.scan != list_probe::Probe::Table::kScanOffsets;
-                                if (!scan.all) scan.offsets = t.offsets;
-                            } else if (!scan.all) {
+                                if (!scan.all && scan_buffers) scan.offsets = t.offsets;
+                            } else if (!scan.all && scan_buffers) {
                                 if (t.scan != list_probe::Probe::Table::kScanOffsets) {
                                     scan.all = true;
                                     scan.offsets.clear();
@@ -272,7 +275,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                     // whose buffer kept stale bytes when only the first 16 were synced (h10-h13)
                     buffer_tables.push_back(std::move(scan));
                 }
-                d3d12::sync_tables_buffers(buffer_tables);
+                if (scan_buffers) d3d12::sync_tables_buffers(buffer_tables);
                 if (probes) d3d12::diff_placed_heaps();
                 if (probes) {
                     static std::atomic<std::uint64_t> executes{0};
