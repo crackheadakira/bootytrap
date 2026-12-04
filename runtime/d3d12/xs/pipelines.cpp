@@ -605,15 +605,19 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
     pc.InputLayout = {elements.data(), UINT(elements.size())};
 
     // The fixed-function registers sit 0x54 bytes later in a mesh pipeline's block (0x1d8/0x1e8 bytes, against 0x17c):
-    // its GS/mesh shader registers before them take 21 more dwords (sp270: CB_TARGET_MASK at 0xcc, PA_SC_AA_MASK at
+    // its GS/mesh shader registers before them take 21 more dwords (sp270: CB_SHADER_MASK at 0xcc, PA_SC_AA_MASK at
     // 0x144). Read at the vertex layout, a mesh pipeline's sample mask was 0x80000 and no sample survived.
     const std::size_t fixed = ms ? 0x54 : 0;
     const auto state = [&](std::size_t offset) { return reg(d, offset + fixed); };
-    // CB_TARGET_MASK: four bits per target; the highest target written sets the count.
-    const std::uint32_t target_mask = state(0x78);
+    // Four bits per target in both: CB_SHADER_MASK (0x78) is what the pixel shader exports, and the highest target
+    // exported sets the count; CB_TARGET_MASK (0xcc) is the pipeline's write mask, 0xffffffff for the D3D12 default
+    // (GDK HIX register dump). Writes need both: the occlusion-query boxes (sga_dr_vs_pos, sp584) export MRT0 and have
+    // a target mask of 0, and drew a black box into scene colour while 0x78 was taken for the write mask.
+    const std::uint32_t shader_mask = state(0x78);
+    const std::uint32_t target_mask = state(0xcc) & shader_mask;
     UINT targets = 0;
     for (UINT i = 0; i < 8; ++i)
-        if (target_mask >> (4 * i) & 0xf) targets = i + 1;
+        if (shader_mask >> (4 * i) & 0xf) targets = i + 1;
     pc.NumRenderTargets = targets;
     for (UINT i = 0; i < targets; ++i) pc.RTVFormats[i] = DXGI_FORMAT_R8G8B8A8_UNORM;  // placeholder, see above
     pc.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;                                   // placeholder too
