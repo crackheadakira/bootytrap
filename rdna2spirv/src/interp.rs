@@ -66,6 +66,11 @@ pub struct ImageType {
     pub float: bool,
 }
 
+/// a V#'s 48-bit base address, sign-extended as the GPU's virtual addresses are
+fn vsharp_base(d: &[u32; 4]) -> u64 {
+    ((((d[0] as u64) | ((d[1] as u64 & 0xffff) << 32)) << 16) as i64 >> 16) as u64
+}
+
 /// Image contents for a run (Config::images): texels as 4 dwords, floats as their bits
 pub trait ImageAccess {
     /// OpImageSampleExplicitLod: `coord` in normalized units (the last one the layer when arrayed)
@@ -81,6 +86,11 @@ pub trait ImageAccess {
     /// OpImageQueryLevels: the view's mip levels
     fn levels(&self, _image: &Handle) -> u32 {
         1
+    }
+    /// Bootytrap.AMD ImageDescriptor / SamplerDescriptor: an array index that names this raw T# (8 words) or S#
+    /// (4 words, `sampler`), or None for one nothing in the run matches (read as unbound)
+    fn raw_descriptor(&self, _words: &[u32], _sampler: bool) -> Option<u32> {
+        None
     }
 }
 
@@ -174,10 +184,61 @@ pub struct Module {
     func_order: Vec<u32>,
     entry: u32,
     glsl: u32,
+    // the Bootytrap.AMD set (emit/bvh.rs, buffer.rs, image.rs): the patched RADV's buffer and descriptor instructions
+    bootytrap: u32,
+    // an OpTypeInt 32 0, for dword loads and stores through memory
+    uint32: u32,
     types_of: IdMap<u32, u32>,
     // OpExecutionMode DenormFlushToZero 32: f32 arithmetic flushes denormal inputs and results to a zero of their
     // sign, as RDNA2 does under the game's MODE
     ftz32: bool,
+}
+
+// A GFX10 buffer format (V_008F0C_GFX10_FORMAT_*): components, bits each, kind (u uint, i sint, f float, n unorm,
+// s snorm); the packed 10/11-bit formats are left out
+fn buffer_format(f: u32) -> Option<(u32, u32, char)> {
+    Some(match f {
+        1 => (1, 8, 'n'),
+        2 => (1, 8, 's'),
+        5 => (1, 8, 'u'),
+        6 => (1, 8, 'i'),
+        7 => (1, 16, 'n'),
+        8 => (1, 16, 's'),
+        11 => (1, 16, 'u'),
+        12 => (1, 16, 'i'),
+        13 => (1, 16, 'f'),
+        14 => (2, 8, 'n'),
+        15 => (2, 8, 's'),
+        18 => (2, 8, 'u'),
+        19 => (2, 8, 'i'),
+        20 => (1, 32, 'u'),
+        21 => (1, 32, 'i'),
+        22 => (1, 32, 'f'),
+        23 => (2, 16, 'n'),
+        24 => (2, 16, 's'),
+        27 => (2, 16, 'u'),
+        28 => (2, 16, 'i'),
+        29 => (2, 16, 'f'),
+        56 => (4, 8, 'n'),
+        57 => (4, 8, 's'),
+        60 => (4, 8, 'u'),
+        61 => (4, 8, 'i'),
+        62 => (2, 32, 'u'),
+        63 => (2, 32, 'i'),
+        64 => (2, 32, 'f'),
+        65 => (4, 16, 'n'),
+        66 => (4, 16, 's'),
+        69 => (4, 16, 'u'),
+        70 => (4, 16, 'i'),
+        71 => (4, 16, 'f'),
+        72 => (3, 32, 'u'),
+        73 => (3, 32, 'i'),
+        74 => (3, 32, 'f'),
+        75 => (4, 32, 'u'),
+        76 => (4, 32, 'i'),
+        77 => (4, 32, 'f'),
+        _ => return None,
+    })
 }
 
 // opcodes (SPIR-V 1.6 grammar)
@@ -400,6 +461,8 @@ impl Module {
             func_order: Vec::new(),
             entry: 0,
             glsl: u32::MAX,
+            bootytrap: u32::MAX,
+            uint32: u32::MAX,
             types_of: IdMap::default(),
         };
         let mut i = 5;
@@ -416,7 +479,14 @@ impl Module {
                 m.types_of.insert(w[1], w[0]);
             }
             match opc {
-                op::EXT_INST_IMPORT => m.glsl = w[0],
+                op::EXT_INST_IMPORT => {
+                    let name: Vec<u8> = w[1..].iter().flat_map(|x| x.to_le_bytes()).take_while(|&b| b != 0).collect();
+                    if name == b"Bootytrap.AMD" {
+                        m.bootytrap = w[0];
+                    } else {
+                        m.glsl = w[0];
+                    }
+                }
                 op::ENTRY_POINT => {
                     m.model = w[0];
                     m.entry = w[1];
@@ -430,6 +500,9 @@ impl Module {
                     m.types.insert(w[0], Ty::Bool);
                 }
                 op::TYPE_INT => {
+                    if w[1] == 32 && w[2] == 0 && m.uint32 == u32::MAX {
+                        m.uint32 = w[0];
+                    }
                     m.types.insert(w[0], Ty::Int(w[1], w[2] != 0));
                 }
                 op::TYPE_FLOAT => {
@@ -1759,6 +1832,165 @@ impl<'m> Run<'m> {
         }
     }
 
+    // A dword of memory at a device address, as an OpLoad through a PhysicalStorageBuffer pointer reads it
+    fn dword(&self, l: usize, addr: u64) -> Result<Val, String> {
+        if self.m.uint32 == u32::MAX {
+            return Err("Bootytrap.AMD memory access in a module without a 32-bit uint type".into());
+        }
+        self.load(l, &Ptr::Psb { addr, ty: self.m.uint32 })
+    }
+
+    /// Bootytrap.AMD (tools/radv/README.md): the console's buffer instructions on its own V#s, and descriptor
+    /// indices for T#/S#s. Buffer accesses follow the V#: 48-bit base (already moved to the device address), stride in
+    /// word 1 [29:16], NUM_RECORDS in word 2 (bytes when the stride is 0, else elements); out of range reads 0 and
+    /// writes nothing. Image and sampler descriptors become indices no set 0 slot has, so they read as unbound images.
+    fn bootytrap_op(&mut self, l: usize, w: &[u32], ty: u32) -> Result<Val, String> {
+        let words = |v: Val| -> Result<[u32; 4], String> {
+            match v {
+                Val::C(p) if p.len() >= 4 => {
+                    let mut out = [0u32; 4];
+                    for (k, x) in p.iter().take(4).enumerate() {
+                        out[k] = match x {
+                            Val::S(s) => *s as u32,
+                            _ => return Err("an undefined descriptor word".into()),
+                        };
+                    }
+                    Ok(out)
+                }
+                _ => Err("a descriptor that is not a uvec4".into()),
+            }
+        };
+        let count = match self.m.types.get(&ty) {
+            Some(Ty::Vector(_, n)) => *n,
+            _ => 1,
+        };
+        let pack = |xs: Vec<Val>| if xs.len() == 1 { xs.into_iter().next().unwrap() } else { Val::C(xs) };
+        match w[3] {
+            2 | 3 => {
+                // the image access names the T#/S# by an index; otherwise one no descriptor set slot has, so the
+                // image or sampler reads as unbound (zero)
+                let mut raw = words(self.get(l, w[4])?)?.to_vec();
+                if w[3] == 2 {
+                    raw.extend(words(self.get(l, w[5])?)?);
+                }
+                let index = self.cfg.images.as_ref().and_then(|i| i.raw_descriptor(&raw, w[3] == 3));
+                Ok(Val::S(index.unwrap_or(u32::MAX) as u64))
+            }
+            8 => {
+                // SBufferLoad(V#, byte offset)
+                let d = words(self.get(l, w[4])?)?;
+                let off = self.s(l, w[5])?;
+                let base = vsharp_base(&d);
+                let mut out = Vec::new();
+                for k in 0..count as u64 {
+                    let o = off.wrapping_add(4 * k) & !3;
+                    out.push(if o + 4 <= d[2] as u64 { self.dword(l, base + o)? } else { Val::S(0) });
+                }
+                Ok(pack(out))
+            }
+            4 | 5 | 6 | 7 => {
+                // BufferLoad / BufferLoadFormat / TypedBufferLoad(V#, voffset, soffset, vindex, base, access[, fmt]),
+                // BufferStore(data, V#, voffset, soffset, vindex, base, access)
+                let store = w[3] == 7;
+                let a = if store { 5 } else { 4 };
+                let d = words(self.get(l, w[a])?)?;
+                let voff = self.s(l, w[a + 1])?;
+                let soff = self.s(l, w[a + 2])?;
+                let vindex = self.s(l, w[a + 3])?;
+                let konst = |x: u32| -> u64 {
+                    match self.m.consts.get(&x) {
+                        Some(Val::S(v)) => *v,
+                        _ => 0,
+                    }
+                };
+                let inst_off = konst(w[a + 4]);
+                let base = vsharp_base(&d);
+                let stride = ((d[1] >> 16) & 0x3fff) as u64;
+                let records = d[2] as u64;
+                let offset = voff.wrapping_add(inst_off);
+                let in_range = |o: u64| -> bool {
+                    if stride == 0 { o.wrapping_add(4) <= records } else { vindex < records }
+                };
+                let at = base.wrapping_add(vindex.wrapping_mul(stride)).wrapping_add(soff);
+                if store {
+                    let data = self.get(l, w[4])?;
+                    let parts = match data {
+                        Val::C(p) => p,
+                        v => vec![v],
+                    };
+                    for (k, part) in parts.into_iter().enumerate() {
+                        let o = offset.wrapping_add(4 * k as u64);
+                        if let Val::S(x) = part
+                            && in_range(o)
+                        {
+                            self.mem_insert(at.wrapping_add(o), x as u32);
+                        }
+                    }
+                    return Ok(Val::Undef);
+                }
+                let format = if w[3] == 6 { konst(w[a + 6]) as u32 } else { (d[3] >> 12) & 0x7f };
+                if w[3] == 4 {
+                    let mut out = Vec::new();
+                    for k in 0..count as u64 {
+                        let o = offset.wrapping_add(4 * k);
+                        out.push(if in_range(o) { self.dword(l, at.wrapping_add(o) & !3)? } else { Val::S(0) });
+                    }
+                    return Ok(pack(out));
+                }
+                // format loads: the element's components, then DST_SEL (word 3 [11:0], BufferLoadFormat only)
+                let (comps, bits, kind) = buffer_format(format)
+                    .ok_or_else(|| format!("Bootytrap.AMD buffer format {format} is not modelled"))?;
+                let bytes = (comps * bits / 8) as u64;
+                let mut raw = Vec::new();
+                for k in 0..bytes.div_ceil(4) {
+                    let o = offset.wrapping_add(4 * k);
+                    raw.push(match if in_range(offset) { self.dword(l, at.wrapping_add(o) & !3)? } else { Val::S(0) } {
+                        Val::S(x) => x as u32,
+                        _ => 0,
+                    });
+                }
+                let field = |c: u32| -> u64 {
+                    let bit = c * bits;
+                    let w0 = raw.get((bit / 32) as usize).copied().unwrap_or(0) as u64;
+                    (w0 >> (bit % 32)) & ((1u64 << bits) - 1)
+                };
+                let one: u64 = if kind == 'u' || kind == 'i' { 1 } else { 1.0f32.to_bits() as u64 };
+                let value = |c: u32| -> u64 {
+                    if c >= comps {
+                        return if c == 3 { one } else { 0 };
+                    }
+                    let x = field(c);
+                    match kind {
+                        'u' => x,
+                        'i' => (((x << (64 - bits)) as i64) >> (64 - bits)) as u64 & 0xffff_ffff,
+                        'f' if bits == 32 => x,
+                        'f' if bits == 16 => half::f16::from_bits(x as u16).to_f32().to_bits() as u64,
+                        'n' => ((x as f32) / (((1u64 << bits) - 1) as f32)).to_bits() as u64,
+                        's' => {
+                            let v = ((x << (64 - bits)) as i64 >> (64 - bits)) as f32;
+                            (v / (((1u64 << (bits - 1)) - 1) as f32)).max(-1.0).to_bits() as u64
+                        }
+                        _ => x,
+                    }
+                };
+                let sel = |k: u32| -> u64 {
+                    if w[3] != 5 {
+                        return value(k);
+                    }
+                    match (d[3] >> (3 * k)) & 7 {
+                        0 => 0,
+                        1 => one,
+                        4..=7 => value(((d[3] >> (3 * k)) & 7) - 4),
+                        _ => 0,
+                    }
+                };
+                Ok(pack((0..count).map(|k| Val::S(sel(k))).collect()))
+            }
+            1 => Err("Bootytrap.AMD BvhIntersectRay is not modelled (translate with the emulated BVH)".into()),
+            k => Err(format!("Bootytrap.AMD instruction {k}")),
+        }
+    }
+
     // an instruction with no control effect: its result, if it has one
     fn value(&mut self, l: usize, inst: &Inst) -> Result<Option<(u32, Val)>, String> {
         let w = &inst.w;
@@ -1982,6 +2214,26 @@ impl<'m> Run<'m> {
                     }
                     _ => return Err("select on an undefined condition".into()),
                 })
+            }
+            // OpFmaKHR: one rounding, as GLSL.std.450 Fma is modelled (the f32 denormal mode applies the same way)
+            4427 => {
+                let args: Vec<Val> = w[2..5].iter().map(|&a| self.get(l, a)).collect::<Result<_, _>>()?;
+                let (bits, _, _) = m.scalar(ty);
+                let flushes = m.ftz32 && bits == 32;
+                out(lanewise_n(&args, &mut |xs| {
+                    if !flushes {
+                        return glsl(50, xs, bits);
+                    }
+                    let xs: Vec<u64> = xs.iter().map(|&x| ftz(x)).collect();
+                    Ok(match glsl(50, &xs, bits)? {
+                        Val::S(r) => Val::S(ftz(r)),
+                        v => v,
+                    })
+                })?)
+            }
+            op::EXT_INST if w[2] == m.bootytrap && m.bootytrap != u32::MAX => {
+                let v = self.bootytrap_op(l, w, ty)?;
+                out(v)
             }
             op::EXT_INST => {
                 if w[2] != m.glsl {
@@ -2424,6 +2676,18 @@ impl<'m> Run<'m> {
                         acc = reduce(inst.op, acc, *x, bits);
                     }
                     Val::S(acc)
+                }
+                // OpGroupNonUniformInverseBallot: this lane's bit of the (uniform) mask
+                340 => {
+                    let mask = match self.get(l, w[3])? {
+                        Val::C(p) => p,
+                        _ => return Err("an inverse ballot of a non-vector".into()),
+                    };
+                    let lane = lane_of(l) as usize;
+                    match mask.get(lane / 32) {
+                        Some(Val::S(x)) => Val::S((x >> (lane % 32)) & 1),
+                        _ => return Err("an inverse ballot of an undefined mask".into()),
+                    }
                 }
                 o => return Err(format!("subgroup opcode {o}")),
             };

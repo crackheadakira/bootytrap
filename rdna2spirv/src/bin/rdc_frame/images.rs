@@ -2,9 +2,9 @@
 // after another, layer by layer and mip by mip, each 4-byte aligned), decoded and encoded by the view's format,
 // sampled with the sampler's filters and address modes. Writes stay in memory for the dispatches after.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use half::f16;
 use rdna2spirv::interp::{Handle, ImageAccess};
@@ -58,6 +58,31 @@ pub struct Images {
     pub used_samplers: Mutex<BTreeSet<(u32, u64)>>,
     // while Some: (image, byte offset, bytes before) of every texel write, to rebuild the state a dispatch started from
     journal: Mutex<Option<Vec<(u64, usize, Vec<u8>)>>>,
+    // raw descriptors (Bootytrap.AMD ImageDescriptor / SamplerDescriptor) seen so far: words -> index, and per index
+    // the image view or sampler it names
+    raw: Mutex<(HashMap<Vec<u32>, u32>, Vec<Raw>)>,
+    // every bound image by the GPU address of its memory
+    by_address: OnceLock<BTreeMap<u64, Vec<u64>>>,
+}
+
+#[derive(Clone, Copy)]
+enum Raw {
+    Image(u64, &'static View, &'static Image),
+    Sampler(&'static Sampler),
+}
+
+// array indices at or above this name raw descriptors
+const RAW: u64 = 0x8000_0000;
+
+// GFX10 S# clamp mode -> VkSamplerAddressMode
+fn clamp_mode(c: u32) -> u32 {
+    match c {
+        0 => 0, // wrap: repeat
+        1 => 1, // mirror: mirrored repeat
+        2 => 2, // clamp last texel: clamp to edge
+        3 => 4, // mirror once last texel: mirror clamp to edge
+        _ => 3, // half border / border: clamp to border
+    }
 }
 
 // (bytes per texel, kind): 0 unorm, 1 float, 2 uint, 3 sint, 4 srgb, 5 packed (by format)
@@ -365,7 +390,84 @@ impl Images {
             used_images: Mutex::new(BTreeSet::new()),
             used_samplers: Mutex::new(BTreeSet::new()),
             journal: Mutex::new(None),
+            raw: Mutex::new((HashMap::new(), Vec::new())),
+            by_address: OnceLock::new(),
         }
+    }
+
+    fn by_address(&self) -> &BTreeMap<u64, Vec<u64>> {
+        self.by_address.get_or_init(|| {
+            let f = self.store.frame;
+            let mut m: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            for (&id, image) in &f.images {
+                if let Some(a) = f.image_address(image) {
+                    m.entry(a).or_default().push(id);
+                }
+            }
+            for ids in m.values_mut() {
+                ids.sort();
+            }
+            m
+        })
+    }
+
+    // the image a T# points at, and a view of it as the T# describes (format: an existing view's, else the image's)
+    fn raw_image(&self, t: &[u32]) -> Option<Raw> {
+        let f = self.store.frame;
+        let base = ((t[0] as u64) | ((t[1] as u64 & 0xff) << 32)) << 8;
+        let (&addr, ids) = self.by_address().range(..=base).next_back()?;
+        // the last image created at that address; a T# may carry tile swizzle bits above the base
+        let id = *ids.last()?;
+        let image = f.images.get(&id)?;
+        if base - addr >= (Self::subresource(image, image.layers, 0).0 as u64).max(1 << 16) * 2 {
+            return None;
+        }
+        let base_mip = (t[3] >> 12) & 0xf;
+        let last_mip = (t[3] >> 16) & 0xf;
+        let view_type = match t[3] >> 28 {
+            8 => 0,
+            9 | 14 => 1,
+            10 => 2,
+            11 => 3,
+            12 => 4,
+            _ => 5,
+        };
+        let format = f
+            .views
+            .values()
+            .filter(|v| v.image == id)
+            .map(|v| v.format)
+            .next()
+            .unwrap_or(image.format);
+        let layers = if view_type == 3 || view_type >= 4 { image.layers.max(1) } else { 1 };
+        let view: &'static View = Box::leak(Box::new(View {
+            image: id,
+            format,
+            view_type,
+            base_mip: base_mip.min(image.mips.saturating_sub(1)),
+            mips: (last_mip.saturating_sub(base_mip) + 1).min(image.mips.max(1)),
+            base_layer: 0,
+            layers,
+        }));
+        Some(Raw::Image(id, view, image))
+    }
+
+    fn raw_sampler(s: &[u32]) -> Raw {
+        let filter = |x: u32| (x & 3).min(1);
+        let mip = (s[2] >> 26) & 3;
+        Raw::Sampler(Box::leak(Box::new(Sampler {
+            mag: filter(s[2] >> 20),
+            min: filter(s[2] >> 22),
+            mip: (mip == 2) as u32,
+            address: [clamp_mode(s[0] & 7), clamp_mode((s[0] >> 3) & 7), clamp_mode((s[0] >> 6) & 7)],
+        })))
+    }
+
+    fn raw_entry(&self, index: u64) -> Option<Raw> {
+        if index < RAW {
+            return None;
+        }
+        self.raw.lock().unwrap().1.get((index - RAW) as usize).copied()
     }
 
     pub fn set_descriptor_set(&self, set: u64) {
@@ -470,6 +572,12 @@ impl Images {
             .lock()
             .unwrap()
             .insert((h.binding, h.index));
+        if h.index >= RAW {
+            return match self.raw_entry(h.index)? {
+                Raw::Image(id, view, image) => Some((id, view, image)),
+                Raw::Sampler(_) => None,
+            };
+        }
         let f = self.store.frame;
         let slot = f.slot(self.set(), h.binding, h.index)?;
         let view = f.views.get(&slot.resource)?;
@@ -480,6 +588,12 @@ impl Images {
     fn sampler(&self, h: &Handle) -> Option<&'static Sampler> {
         let (b, i) = h.sampler?;
         self.used_samplers.lock().unwrap().insert((b, i));
+        if i >= RAW {
+            return match self.raw_entry(i)? {
+                Raw::Sampler(s) => Some(s),
+                Raw::Image(..) => None,
+            };
+        }
         let f = self.store.frame;
         f.samplers.get(&f.slot(self.set(), b, i)?.resource)
     }
@@ -861,6 +975,40 @@ impl ImageAccess for Images {
     fn levels(&self, h: &Handle) -> u32 {
         self.view(h).map_or(0, |(_, view, _)| view.mips)
     }
+    fn raw_descriptor(&self, words: &[u32], sampler: bool) -> Option<u32> {
+        let mut raw = self.raw.lock().unwrap();
+        if let Some(&i) = raw.0.get(words) {
+            return Some(i);
+        }
+        let entry = if sampler {
+            Self::raw_sampler(words)
+        } else {
+            match self.raw_image(words) {
+                Some(e) => e,
+                None => {
+                    if std::env::var("RDC_RAW_DEBUG").is_ok() {
+                        eprintln!("raw {:08x?} -> unresolved", words);
+                    }
+                    self.unsupported.lock().unwrap().insert(format!(
+                        "a T# at {:#x} no captured image is bound at",
+                        ((words[0] as u64) | ((words[1] as u64 & 0xff) << 32)) << 8
+                    ));
+                    return None;
+                }
+            }
+        };
+        let i = (RAW + raw.1.len() as u64) as u32;
+        if std::env::var("RDC_RAW_DEBUG").is_ok() {
+            let what = match entry {
+                Raw::Image(id, v, im) => format!("image {id} {:?} fmt {} view fmt {} mips {}+{}", im.extent, im.format, v.format, v.base_mip, v.mips),
+                Raw::Sampler(s) => format!("sampler {s:?}"),
+            };
+            eprintln!("raw {:08x?} -> {what}", words);
+        }
+        raw.1.push(entry);
+        raw.0.insert(words.to_vec(), i);
+        Some(i)
+    }
 }
 
 impl Images {
@@ -961,6 +1109,9 @@ impl ImageAccess for Shared {
     }
     fn levels(&self, h: &Handle) -> u32 {
         self.0.levels(h)
+    }
+    fn raw_descriptor(&self, words: &[u32], sampler: bool) -> Option<u32> {
+        self.0.raw_descriptor(words, sampler)
     }
 }
 
