@@ -132,6 +132,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_HEAP_DIRECT` | flag | `1` | Bind placed heaps' arena pages to their title slab pages, nothing copied (0 off) |
 | `BOOTYTRAP_HEAP_SHADOW_TRACK` | flag | `1` | Direct heaps' shadows take the title's own descriptor writes (write tracker); 0: layer writes only |
 | `BOOTYTRAP_HOST_IMPORT` | flag | `0` | Import title pages as host-pointer buffers instead of mirroring them |
+| `BOOTYTRAP_MIMALLOC` | flag | `1` | The runtime's operator new/delete on mimalloc, in one region reserved top-down (core/runtime_allocator.cpp; read from the environment at the first allocation): 0 = the CRT heap (sp649: 8.4 ms a frame in malloc on the submit thread, mostly Wine's heap lock) |
 | `BOOTYTRAP_NO_WRITE_WATCH` | flag | `0` | Do not add write watches to title allocations (copy paths copy whole ranges) |
 | `BOOTYTRAP_PAGE_HAZARD` | flag | `1` | Slot-31 page maps without NO_HAZARD wait for prior GPU work before binding |
 | `BOOTYTRAP_PAGE_HAZARD_ALL` | flag | `0` | With PAGE_HAZARD: every page of such a map waits, not only the pages that replace or remove an existing mapping |

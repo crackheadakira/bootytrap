@@ -29,6 +29,7 @@ RAW_READS_ALLOWED = {
     "runtime/core/log.h": {"BOOTYTRAP_LOG", "BOOTYTRAP_CAPTURE_DIR"},
     "runtime/core/base_reservation.h": {"BOOTYTRAP_BASE_RESERVED"},
     "runtime/core/process.cpp": {"BOOTYTRAP_RT_ENV_INIT"},
+    "runtime/core/runtime_allocator.cpp": {"BOOTYTRAP_MIMALLOC"},  # read at the first allocation, before the registry
 }
 # BOOTYTRAP_ names in the code that are neither switches nor macros
 NOT_SWITCHES = {"BOOTYTRAP_AGGREGATE_DEVICE_ID"}  # gameinput's aggregate device id string

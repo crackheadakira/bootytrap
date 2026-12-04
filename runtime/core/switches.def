@@ -146,6 +146,7 @@ SWITCH(RETIRED_KEYS_ALIAS, flag, "0", memory, "A title texture replaced at its a
 SWITCH(SHARED_TARGETS, flag, "1", memory, "GPU-written textures on slab pages share them (0: own memory)")
 SWITCH(SLAB_HEAPS, str, "", memory, "gtt: put every title memory slab in GTT (default: coherent in GTT, rest in VRAM)")
 SWITCH(SLAB_PHYSICAL, str, "regions", memory, "Physical pages outside the streaming pool (0x280): regions = by the region they are first mapped into, CPU-cached GPU-writable regions (no PAGE_WRITECOMBINE, no GPU read-only) in GTT, the rest in VRAM (sp648: late cutscene 170 -> 57 ms); vram = all in VRAM; gtt = all in GTT (sp644: GPU time x4)")
+SWITCH(MIMALLOC, flag, "1", memory, "The runtime's operator new/delete on mimalloc, in one region reserved top-down (core/runtime_allocator.cpp; read from the environment at the first allocation): 0 = the CRT heap (sp649: 8.4 ms a frame in malloc on the submit thread, mostly Wine's heap lock)")
 SWITCH(SPARSE_TEXTURES, flag, "1", memory, "Make qualifying title textures sparse images bound page by page")
 SWITCH(TITLE_COPIES, flag, "0", memory, "Ignore title memory slabs for copies: keep every copy path as before the slabs")
 SWITCH(TITLE_SLABS, flag, "1", memory, "Put GPU-visible title memory in GPU memory slabs (0: sections and private pages)")
