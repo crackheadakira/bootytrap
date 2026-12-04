@@ -971,7 +971,7 @@ index ee633c8..8f1008d 100644
          // sanitise diff start/end. Since the mapped pointer might be written on another thread
          // (or even the GPU) this could cause a difference to appear and disappear transiently. In
 diff --git a/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp b/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
-index 8560fe2..23f5961 100644
+index 8560fe2..27fb29b 100644
 --- a/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
 +++ b/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
 @@ -354,8 +354,43 @@ bool WrappedVulkan::Serialise_vkAllocateMemory(SerialiserType &ser, VkDevice dev
@@ -1113,6 +1113,24 @@ index 8560fe2..23f5961 100644
    }
  
    return true;
+@@ -3678,9 +3745,14 @@ bool WrappedVulkan::Serialise_vkBindImageMemory2(SerialiserType &ser, VkDevice d
+       }
+       else
+       {
+-        bool ok =
+-            CheckMemoryRequirements(GetResourceDesc(resId).name.c_str(), GetResID(bindInfo.memory),
+-                                    bindInfo.memoryOffset, mrq, imgInfo.external, imgInfo.mrq);
++        // Bootytrap: an image bound at a buffer's address (VkBootytrapBindImageBuffer) does not use
++        // memory/memoryOffset, which are placeholders, so its size is not checked against them
++        const bool inPlace =
++            FindNextStruct(&bindInfo, VK_STRUCTURE_TYPE_BOOTYTRAP_BIND_IMAGE_BUFFER) != NULL;
++        bool ok = inPlace ||
++                  CheckMemoryRequirements(GetResourceDesc(resId).name.c_str(),
++                                          GetResID(bindInfo.memory), bindInfo.memoryOffset, mrq,
++                                          imgInfo.external, imgInfo.mrq);
+ 
+         if(!ok)
+           return false;
 diff --git a/renderdoc/serialise/serialiser.cpp b/renderdoc/serialise/serialiser.cpp
 index 4122dee..4f1c2a3 100644
 --- a/renderdoc/serialise/serialiser.cpp
