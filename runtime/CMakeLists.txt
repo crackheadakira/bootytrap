@@ -217,6 +217,21 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   target_compile_definitions(gta6rt_zlib PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
   target_link_libraries(gta6rt PRIVATE gta6rt_zlib)
 
+  # mimalloc: the runtime's operator new/delete (core/runtime_allocator.cpp; BOOTYTRAP_MIMALLOC=0 keeps the CRT's).
+  # static.c is the whole allocator in one translation unit; mimalloc's own CMakeLists stays out of the build.
+  FetchContent_Declare(bootytrap_mimalloc
+    URL https://github.com/microsoft/mimalloc/archive/refs/tags/v2.1.7.tar.gz
+    URL_HASH SHA256=0eed39319f139afde8515010ff59baf24de9e47ea316a315398e8027d198202d
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    SOURCE_SUBDIR no-cmake)
+  FetchContent_MakeAvailable(bootytrap_mimalloc)
+  add_library(gta6rt_mimalloc STATIC ${bootytrap_mimalloc_SOURCE_DIR}/src/static.c)
+  target_include_directories(gta6rt_mimalloc PUBLIC ${bootytrap_mimalloc_SOURCE_DIR}/include)
+  target_compile_definitions(gta6rt_mimalloc PRIVATE MI_DEBUG=0 NDEBUG _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(gta6rt_mimalloc PRIVATE $<$<C_COMPILER_ID:Clang>:-Wno-everything>)
+  target_sources(gta6rt PRIVATE core/runtime_allocator.cpp)
+  target_link_libraries(gta6rt PRIVATE gta6rt_mimalloc)
+
   add_dependencies(gta6rt gta6rt_tls_host)
   # The commit the runtime was built from, for the run summary (core/run_report.h)
   add_custom_target(bootytrap_build_id
