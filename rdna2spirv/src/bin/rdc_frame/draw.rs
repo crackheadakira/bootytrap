@@ -363,6 +363,8 @@ pub fn run_draw(
         (run.steps, err, helpers, writes, run.traced.borrow().clone())
     });
     let (mut steps, mut errors, mut helpers) = (0u64, Vec::new(), 0u64);
+    // per target view: pixels exported, and those with a non-finite channel (the shader's f32 outputs)
+    let mut exported: std::collections::BTreeMap<u64, (u64, u64)> = Default::default();
     for (k, (st, err, h, writes, traced)) in results {
         steps += st;
         helpers += h;
@@ -373,8 +375,16 @@ pub fn run_draw(
             }
         }
         for (view, px, py, t) in writes {
+            let e = exported.entry(view).or_default();
+            e.0 += 1;
+            if t.iter().any(|&w| !f32::from_bits(w).is_finite()) {
+                e.1 += 1;
+            }
             images.write_attachment(view, px, py, t);
         }
+    }
+    for (view, (n, bad)) in &exported {
+        println!("  exported to view {view}: {n} pixels, {bad} with a non-finite channel (as f32)");
     }
     println!(
         "  covered tiles {lo}..{hi} of {tiles}: {steps} steps in {:.1} s, {helpers} helper or uncovered lanes, {} tile errors",
