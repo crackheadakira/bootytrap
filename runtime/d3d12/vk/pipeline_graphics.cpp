@@ -1,4 +1,6 @@
 // Graphics pipeline creation and its per-format variants.
+#include <mutex>
+#include <unordered_set>
 #include "d3d12/vk/device.h"
 #include "diag/pipeline_stats.h"
 
@@ -245,12 +247,17 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
         if (dual_source && stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
             if (stage.words.empty()) stage.words = library->spirv(*stage.entry);
             std::vector<std::uint32_t> patched = bootytrap::dual_source_patch_fragment(stage.words);
-            if (!patched.empty()) {
+            static std::mutex named_mutex;
+            static std::unordered_set<std::string> named;
+            const bool moved = !patched.empty();
+            if (moved) {
                 stage.words = std::move(patched);
                 stage.patched = true;
-                BT_INFO_FIRST(8, "d3d12", "%s: second blend source moved to Location 0, Index 1 (dual-source "
-                              "blending)\n", stage.entry->name.c_str());
             }
+            std::lock_guard lock(named_mutex);
+            if (named.insert(stage.entry->name).second)
+                BT_INFO("d3d12", "%s: dual-source blending, second source %s\n", stage.entry->name.c_str(),
+                        moved ? "moved to Location 0, Index 1" : "left as it is (no Location 1 output)");
         }
         // After the f16 link above, which can also edit the pixel shader's words.
         if (depth24_fragment && stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
