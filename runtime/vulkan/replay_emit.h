@@ -73,17 +73,24 @@ private:
 // `open_labels` counts the debug labels begun and not yet ended in this command buffer: an EndEvent with none open
 // is dropped (Vulkan requires a matching begin), and the caller ends what is still open before it ends the buffer
 // (close_labels). Without it, the list's own events are balanced at its end.
-// DEBUG (BOOTYTRAP_SKIP_DISPATCH=<pipeline name prefix>): dispatches of such pipelines are not recorded (their
-// bindings and markers are): whether a stall needs that dispatch or only the state of the queue around it
+// DEBUG (BOOTYTRAP_SKIP_DISPATCH=<text>[,<text>...]): dispatches of pipelines whose name ("fspx/<hash> <shader>")
+// contains any of the texts are not recorded (their bindings and markers are): whether a stall or a picture fault
+// needs that dispatch
 inline bool skip_dispatch(std::uintptr_t pipeline) {
-    const std::string& prefix = sw::get(sw::SKIP_DISPATCH);
-    if (prefix.empty() || !pipeline) return false;
+    const std::string& list = sw::get(sw::SKIP_DISPATCH);
+    if (list.empty() || !pipeline) return false;
     static std::mutex mutex;
     static std::unordered_map<std::uintptr_t, bool> known;
     std::lock_guard lock(mutex);
     const auto it = known.find(pipeline);
     if (it != known.end()) return it->second;
-    const bool skip = gpu_markers::pipeline_name(pipeline).rfind(prefix, 0) == 0;
+    const std::string name = gpu_markers::pipeline_name(pipeline);
+    bool skip = false;
+    for (std::size_t at = 0; at <= list.size() && !skip;) {
+        const std::size_t end = std::min(list.find(',', at), list.size());
+        if (end > at && name.find(list.substr(at, end - at)) != std::string::npos) skip = true;
+        at = end + 1;
+    }
     if (skip) BT_INFO("replay", "BOOTYTRAP_SKIP_DISPATCH: dispatches of %s are skipped\n",
                       gpu_markers::pipeline_name(pipeline).c_str());
     known.emplace(pipeline, skip);

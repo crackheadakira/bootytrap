@@ -104,7 +104,7 @@ SWITCH(PROBE_FSPX_ALONE, str, "", probe, "<fspx prefix>[@x,y,z]: dispatch that p
 SWITCH(PROBE_SPIN, str, "", probe, "SPIR-V file of a spinning compute shader dispatched to test wave dumps, then exit")
 SWITCH(RECOPY_CHECK, flag, "0", probe, "Hash every window page copy to tell GPU writes a recopy overwrites (slow)")
 SWITCH(SHARED_TARGET_ZERO, flag, "0", probe, "Zero shared render targets' memory at creation (may wipe aliased data)")
-SWITCH(SKIP_DISPATCH, str, "", probe, "Pipeline-name prefix: such dispatches are not recorded")
+SWITCH(SKIP_DISPATCH, str, "", probe, "Comma list of pipeline-name substrings: such dispatches are not recorded")
 SWITCH(SLAB_SELFTEST, flag, "0", probe, "Alias one slab page per placement at two addresses and check reads match writes")
 SWITCH(TABLE_SNAPSHOT, str, "", probe, "Shader prefixes (comma list): copy bound tables before each matching dispatch")
 SWITCH(WATCH_DESCRIPTOR, u64, "0", probe, "Console VA of a descriptor slot (base 0, 0x ok): log every layer write to it")
