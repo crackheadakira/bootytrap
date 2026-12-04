@@ -143,7 +143,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_ROOT_VIEW_DEFER` | flag | `1` | Sync a root CBV/SRV/UAV at the next draw or dispatch, only when the root signature bound then declares it, not when it is set |
 | `BOOTYTRAP_SHARED_TARGETS` | flag | `1` | GPU-written textures on slab pages share them (0: own memory) |
 | `BOOTYTRAP_SLAB_HEAPS` | str | unset | gtt: put every title memory slab in GTT (default: coherent in GTT, rest in VRAM) |
-| `BOOTYTRAP_SLAB_PHYSICAL` | str | unset | Physical pages outside the streaming pool (0x280): default VRAM; regions = by the region they are first mapped into, CPU-cached regions (no PAGE_WRITECOMBINE) in GTT, write-combined in VRAM; gtt = all in GTT (sp644: GPU time x4) |
+| `BOOTYTRAP_SLAB_PHYSICAL` | str | `regions` | Physical pages outside the streaming pool (0x280): regions = by the region they are first mapped into, CPU-cached GPU-writable regions (no PAGE_WRITECOMBINE, no GPU read-only) in GTT, the rest in VRAM (sp648: late cutscene 170 -> 57 ms); vram = all in VRAM; gtt = all in GTT (sp644: GPU time x4) |
 | `BOOTYTRAP_SPARSE_TEXTURES` | flag | `1` | Make qualifying title textures sparse images bound page by page |
 | `BOOTYTRAP_TABLE_BUFFERS_EXACT` | flag | `1` | With TABLE_EXTENTS_EXACT: decode a table's buffer descriptors only at the offsets its pipelines load as V#s (index table_buffers); every slot where that is unknown |
 | `BOOTYTRAP_TABLE_EXTENTS_EXACT` | flag | `1` | Copy a bound descriptor table as far as the shaders that use it read (index table_extents), the 64-descriptor floor only where that is unknown |
