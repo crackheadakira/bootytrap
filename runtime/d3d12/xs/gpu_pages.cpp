@@ -387,7 +387,7 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                 const std::uint64_t dir_va = pool_va + page * kPage;
                 bool slab = false;
                 if ((range.kind != 0 && range.kind != 1) || page >= pool_pages ||
-                    !(g_gpu_pages.pool_gpu_map ? g_gpu_pages.pool_gpu_map(dir_va, section, offset, slab)
+                    !(g_gpu_pages.pool_gpu_map ? g_gpu_pages.pool_gpu_map(dir_va, va, section, offset, slab)
                                                : g_gpu_pages.backing(dir_va, section, offset))) {
                     ++missing;
                     continue;
