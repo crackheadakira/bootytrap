@@ -2004,7 +2004,7 @@ bool backing(std::uint64_t va, void*& section, std::uint64_t& offset) {
     return true;
 }
 
-bool pool_gpu_map(std::uint64_t dir_va, void*& section, std::uint64_t& offset, bool& slab) {
+bool pool_gpu_map(std::uint64_t dir_va, std::uint64_t gpu_va, void*& section, std::uint64_t& offset, bool& slab) {
     physical::State& s = physical::state();
     const physical::Locked lock(s);
     slab = false;
@@ -2019,7 +2019,7 @@ bool pool_gpu_map(std::uint64_t dir_va, void*& section, std::uint64_t& offset, b
         return section != nullptr;
     }
     physical::Frame* f = physical::frame(s, d->second);
-    if (!f || (!f->section && !physical::pool_back(s, *f, bootytrap::pool_roles::placement_for_gpu()))) return false;
+    if (!f || (!f->section && !physical::pool_back(s, *f, bootytrap::pool_roles::placement_for_gpu(gpu_va)))) return false;
     ++f->gpu_maps;
     section = f->section;
     offset = f->offset;

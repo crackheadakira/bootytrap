@@ -60,6 +60,8 @@ struct State {
     std::atomic<std::uint8_t> kind[kViewPages]{};  // per view page: last command kind + 1, 0 none seen
     std::atomic<std::uint64_t> placed[2]{};          // pages given VRAM, GTT
     std::atomic<std::uint64_t> granule{0}, cpu_only{0}, both{0}, unknown{0};
+    // pages slot 31 mapped before the CPU, by their command: GPU only (VRAM), CPU-mapped too (GTT), none seen (VRAM)
+    std::atomic<std::uint64_t> gpu_first_gpu{0}, gpu_first_cpu{0}, gpu_first_unknown{0};
 };
 
 inline State& state() {
@@ -98,6 +100,10 @@ inline void report(std::uint64_t backed_vram, std::uint64_t backed_gtt) {
             (unsigned long long)s.placed[0].load(), (unsigned long long)s.placed[1].load(),
             (unsigned long long)s.granule.load(), (unsigned long long)s.cpu_only.load(),
             (unsigned long long)s.both.load(), (unsigned long long)s.unknown.load());
+    BT_INFO("pool slabs", "slot 31 before the CPU: %llu GPU-only pages in VRAM, %llu also CPU-mapped in GTT, %llu "
+            "without a command in VRAM\n",
+            (unsigned long long)s.gpu_first_gpu.load(), (unsigned long long)s.gpu_first_cpu.load(),
+            (unsigned long long)s.gpu_first_unknown.load());
 }
 
 // Before the title runs
@@ -158,8 +164,11 @@ inline rt::xmem::SlabPlacement placement_for_cpu(std::uintptr_t va) {
     return gtt(s.both);
 }
 
-// A pool page first mapped for the GPU (slot 31) without a CPU mapping before it
-inline rt::xmem::SlabPlacement placement_for_gpu() {
+// A pool page first mapped for the GPU (slot 31, at GPU view address `gpu_va`) without a CPU mapping before it. The
+// flush maps a kind 0 page in the GPU view first and in the CPU view after it, so the page's command decides here as
+// it does for the CPU: a page the CPU maps too goes to GTT (the CPU reading VRAM runs at ~20 MB/s: sp635's draw-list
+// builder spent 70-90 ms a frame reading instance records from such pages), only GPU-only pages to VRAM
+inline rt::xmem::SlabPlacement placement_for_gpu(std::uint64_t gpu_va) {
     State& s = state();
     static std::atomic<std::uint64_t> seen{0};
     const std::uint64_t n = seen.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -170,6 +179,21 @@ inline rt::xmem::SlabPlacement placement_for_gpu() {
         s.placed[1].fetch_add(1, std::memory_order_relaxed);
         return rt::xmem::SlabPlacement::gtt;
     }
+    std::uintptr_t gpu = 0, size = 0;
+    if (s.image) {
+        std::memcpy(&gpu, s.image + kGpuViewRva, 8);
+        std::memcpy(&size, s.image + kViewSizeRva, 8);
+    }
+    const std::uint8_t kind = s.hooked && gpu && gpu_va >= gpu && gpu_va < gpu + size && (gpu_va - gpu) / kPage < kViewPages
+                                  ? s.kind[(gpu_va - gpu) / kPage].load(std::memory_order_relaxed)
+                                  : 0;
+    // kind + 1: 1 both views, 2 the CPU view only, 3 the GPU view only
+    if ((kind == 1 || kind == 2) && !both_in_vram()) {
+        s.gpu_first_cpu.fetch_add(1, std::memory_order_relaxed);
+        s.placed[1].fetch_add(1, std::memory_order_relaxed);
+        return rt::xmem::SlabPlacement::gtt;
+    }
+    (kind == 3 ? s.gpu_first_gpu : s.gpu_first_unknown).fetch_add(1, std::memory_order_relaxed);
     s.placed[0].fetch_add(1, std::memory_order_relaxed);
     return rt::xmem::SlabPlacement::vram;
 }
