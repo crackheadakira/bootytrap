@@ -11,7 +11,9 @@
 // Locks (critical sections, exclusive SRW locks, msvcp140's _Mtx_lock) are tried first; only an acquisition that
 // would block is timed, by its call site, with the call site that took that lock last (the holder it waited for, as
 // far as a racy per-lock slot can tell). The title's scene draw-list builder (scene_BuildViewDrawLists) is timed at
-// its one direct call, with the entity count of the view it builds.
+// its one direct call, with the entity count of the view it builds. Its instanced-object path (the sp606 profile's hot
+// loop, 64-byte instance records) is patched to count the instances it walks and, for every 32nd object, time a read of
+// up to 64 lines of its instance array: whether that memory is slow to read or there are simply many instances.
 //
 // Off, the shims only forward and the builder is not hooked.
 
@@ -25,6 +27,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -100,6 +103,18 @@ struct Builder {
 };
 Builder g_builder;
 
+struct Instanced {
+    std::uint64_t objects = 0;
+    std::uint64_t instances = 0;
+    std::uint64_t max_instances = 0;
+    std::uint64_t probed_lines = 0;
+    std::int64_t probe_ns = 0;
+    std::int64_t worst_line_ns = 0;  // the slowest probe, per line
+    std::unordered_map<std::uint64_t, std::uint64_t> regions;  // instance array address >> 30 -> instances
+};
+Instanced g_instanced;
+thread_local Instanced t_instanced;
+
 std::string where(std::uintptr_t address) {
     return address ? rt::shims::module_offset(address) : std::string("(not the title: runtime, driver or timeout)");
 }
@@ -138,12 +153,15 @@ void report_loop() {
 
         std::vector<std::pair<std::uintptr_t, LockSite>> locks;
         Builder builder;
+        Instanced inst;
         {
             std::lock_guard lock(g_mutex);
             locks.assign(g_lock_sites.begin(), g_lock_sites.end());
             g_lock_sites.clear();
             builder = g_builder;
             g_builder = Builder{};
+            inst = std::move(g_instanced);
+            g_instanced = Instanced{};
         }
         std::sort(locks.begin(), locks.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
         text.clear();
@@ -172,6 +190,24 @@ void report_loop() {
                     double(builder.ns) / 1e7, double(builder.ns) / 1e6 / double(builder.calls),
                     double(builder.max_ns) / 1e6, double(builder.entities) / double(builder.calls),
                     static_cast<unsigned long long>(builder.max_entities));
+        if (builder.calls) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> regions(inst.regions.begin(), inst.regions.end());
+            std::sort(regions.begin(), regions.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            std::string where_text;
+            for (std::size_t i = 0; i < regions.size() && i < 4; ++i) {
+                std::snprintf(line, sizeof(line), " 0x%llx..: %.0f%%;", static_cast<unsigned long long>(regions[i].first << 30),
+                              inst.instances ? 100.0 * double(regions[i].second) / double(inst.instances) : 0.0);
+                where_text += line;
+            }
+            BT_INFO("wait census",
+                    "  instanced objects %.0f per call, instances %.0f per call (most %llu); instance reads %.0f ns "
+                    "per line over %llu lines, worst probe %lld ns per line; arrays at%s\n",
+                    double(inst.objects) / double(builder.calls), double(inst.instances) / double(builder.calls),
+                    static_cast<unsigned long long>(inst.max_instances),
+                    inst.probed_lines ? double(inst.probe_ns) / double(inst.probed_lines) : 0.0,
+                    static_cast<unsigned long long>(inst.probed_lines), static_cast<long long>(inst.worst_line_ns),
+                    where_text.c_str());
+        }
     }
 }
 
@@ -312,10 +348,31 @@ int __cdecl mtx_lock(void* mtx) {
     return r;
 }
 
+void note_instanced(std::uint64_t object) {
+    const std::uint32_t count = *reinterpret_cast<const std::uint32_t*>(object + 0x228);
+    const auto* array = *reinterpret_cast<const std::uint8_t* const*>(object + 0x298);
+    Instanced& t = t_instanced;
+    ++t.objects;
+    t.instances += count;
+    t.max_instances = std::max<std::uint64_t>(t.max_instances, count);
+    if (!array) return;
+    t.regions[reinterpret_cast<std::uint64_t>(array) >> 30] += count;
+    if (t.objects % 32 != 0 || count < 16) return;
+    const std::uint32_t lines = std::min<std::uint32_t>(count, 64);
+    volatile std::uint8_t sink = 0;
+    const std::int64_t t0 = now_ns();
+    for (std::uint32_t i = 0; i < lines; ++i) sink = sink + array[std::size_t(i) * 64];
+    const std::int64_t ns = now_ns() - t0;
+    t.probed_lines += lines;
+    t.probe_ns += ns;
+    t.worst_line_ns = std::max<std::int64_t>(t.worst_line_ns, ns / lines);
+}
+
 using BuildFn = void (*)(std::uint64_t view);
 BuildFn g_build_original = nullptr;
 
 void timed_build(std::uint64_t view) {
+    t_instanced = Instanced{};
     const std::int64_t t0 = now_ns();
     g_build_original(view);
     const std::int64_t ns = now_ns() - t0;
@@ -329,6 +386,43 @@ void timed_build(std::uint64_t view) {
     g_builder.entities += entities;
     g_builder.max_entities = std::max(g_builder.max_entities, entities);
     g_builder.thread = GetCurrentThreadId();
+    Instanced& t = t_instanced;
+    g_instanced.objects += t.objects;
+    g_instanced.instances += t.instances;
+    g_instanced.max_instances = std::max(g_instanced.max_instances, t.instances);
+    g_instanced.probed_lines += t.probed_lines;
+    g_instanced.probe_ns += t.probe_ns;
+    g_instanced.worst_line_ns = std::max(g_instanced.worst_line_ns, t.worst_line_ns);
+    for (const auto& r : t.regions) g_instanced.regions[r.first] += r.second;
+}
+
+// At RVA 0x32644f4, the instanced path's `lea rax,[rdx+0x298]; mov rbp,[rax]` (10 bytes) becomes a call to this
+// thunk and a 5-byte nop: it shows note_instanced the object (rdx) with every volatile register kept, then does the
+// two instructions. The flags it clobbers are not read before the next compare.
+std::uint8_t* make_instanced_thunk(const void* close_to) {
+    std::uint8_t* t = bootytrap::hooks::alloc_near(close_to, 4096);
+    if (!t) return nullptr;
+    std::uint8_t* p = t;
+    auto put = [&](std::initializer_list<std::uint8_t> bytes) { for (std::uint8_t b : bytes) *p++ = b; };
+    put({0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53});  // push rcx, rdx, r8, r9, r10, r11
+    put({0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00});                    // sub rsp, 0x88 (16-aligned after the call)
+    for (std::uint8_t i = 0; i < 6; ++i) put({0xF3, 0x0F, 0x7F, std::uint8_t(0x44 | i << 3), 0x24, std::uint8_t(0x20 + i * 16)});
+    put({0x48, 0x89, 0xD1});                                            // mov rcx, rdx
+    put({0x48, 0xB8});                                                  // mov rax, note_instanced
+    const auto fn = reinterpret_cast<std::uint64_t>(&note_instanced);
+    std::memcpy(p, &fn, 8);
+    p += 8;
+    put({0xFF, 0xD0});                                                  // call rax
+    for (std::uint8_t i = 0; i < 6; ++i) put({0xF3, 0x0F, 0x6F, std::uint8_t(0x44 | i << 3), 0x24, std::uint8_t(0x20 + i * 16)});
+    put({0x48, 0x81, 0xC4, 0x88, 0x00, 0x00, 0x00});                    // add rsp, 0x88
+    put({0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});  // pop r11, r10, r9, r8, rdx, rcx
+    put({0x48, 0x8D, 0x82, 0x98, 0x02, 0x00, 0x00});                    // lea rax, [rdx+0x298]
+    put({0x48, 0x8B, 0x28});                                            // mov rbp, [rax]
+    put({0xC3});                                                        // ret
+    DWORD old = 0;
+    VirtualProtect(t, 4096, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), t, p - t);
+    return t;
 }
 
 }  // namespace
@@ -361,6 +455,26 @@ void install(std::uint8_t* base) {
     });
     BT_INFO("wait census", "scene_BuildViewDrawLists timer: %s, %zu direct call(s)\n", r.ok ? "hooked" : r.error,
             r.redirected);
+
+    constexpr std::uint32_t kInstancedRva = 0x32644f4;
+    static const std::uint8_t instanced[] = {0x48, 0x8D, 0x82, 0x98, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x28};
+    std::uint8_t* at = base + kInstancedRva;
+    std::uint8_t* thunk = std::memcmp(at, instanced, sizeof(instanced)) == 0 ? make_instanced_thunk(at) : nullptr;
+    const std::intptr_t rel = thunk ? thunk - (at + 5) : 0;
+    DWORD old = 0;
+    if (!thunk || rel < INT32_MIN || rel > INT32_MAX || !VirtualProtect(at, 10, PAGE_EXECUTE_READWRITE, &old)) {
+        BT_WARN("wait census", "instanced-path counter not installed\n");
+        return;
+    }
+    const std::int32_t rel32 = static_cast<std::int32_t>(rel);
+    at[0] = 0xE8;
+    std::memcpy(at + 1, &rel32, 4);
+    static const std::uint8_t nop5[] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
+    std::memcpy(at + 5, nop5, 5);
+    DWORD ignored = 0;
+    VirtualProtect(at, 10, old, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), at, 10);
+    BT_INFO("wait census", "instanced-path counter installed at RVA 0x32644F4\n");
 }
 
 }  // namespace bootytrap::wait_census
