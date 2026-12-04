@@ -11,8 +11,8 @@
 // Locks (critical sections, exclusive SRW locks, msvcp140's _Mtx_lock) are tried first; only an acquisition that
 // would block is timed, by its call site, with the call site that took that lock last (the holder it waited for, as
 // far as a racy per-lock slot can tell). The title's scene draw-list builder (scene_BuildViewDrawLists) is timed at
-// its one direct call, with the entity count of the view it builds. Its instanced-object path (the sp606 profile's hot
-// loop, 64-byte instance records) is patched to count the instances it walks and, for every 32nd object, time a read of
+// its one direct call, with the entity count of the view it builds. The entry of its instance loop (the sp606
+// profile's hot loop, 64-byte instance records, both object paths) is patched to count the instances it walks and, for every 32nd object, time a read of
 // up to 64 lines of its instance array: whether that memory is slow to read or there are simply many instances.
 //
 // Off, the shims only forward and the builder is not hooked.
@@ -200,7 +200,7 @@ void report_loop() {
                 where_text += line;
             }
             BT_INFO("wait census",
-                    "  instanced objects %.0f per call, instances %.0f per call (most %llu); instance reads %.0f ns "
+                    "  instance-loop objects %.0f per call, instances %.0f per call (most %llu); instance reads %.0f ns "
                     "per line over %llu lines, worst probe %lld ns per line; arrays at%s\n",
                     double(inst.objects) / double(builder.calls), double(inst.instances) / double(builder.calls),
                     static_cast<unsigned long long>(inst.max_instances),
@@ -348,9 +348,8 @@ int __cdecl mtx_lock(void* mtx) {
     return r;
 }
 
-void note_instanced(std::uint64_t object) {
+void note_instanced(std::uint64_t object, const std::uint8_t* array) {
     const std::uint32_t count = *reinterpret_cast<const std::uint32_t*>(object + 0x228);
-    const auto* array = *reinterpret_cast<const std::uint8_t* const*>(object + 0x298);
     Instanced& t = t_instanced;
     ++t.objects;
     t.instances += count;
@@ -396,9 +395,10 @@ void timed_build(std::uint64_t view) {
     for (const auto& r : t.regions) g_instanced.regions[r.first] += r.second;
 }
 
-// At RVA 0x32644f4, the instanced path's `lea rax,[rdx+0x298]; mov rbp,[rax]` (10 bytes) becomes a call to this
-// thunk and a 5-byte nop: it shows note_instanced the object (rdx) with every volatile register kept, then does the
-// two instructions. The flags it clobbers are not read before the next compare.
+// At RVA 0x32644fb, `mov rbp,[rax]; mov rax,[rdx]` (6 bytes), where both object paths meet (the flagged one from
+// rdx+0x298, the other jumps here with [rdx+0x220]+0x90 in rax), becomes a call to this thunk and a nop: it shows
+// note_instanced the object (rdx) and its instance array ([rax]) with every volatile register kept, then does the two
+// instructions. Nothing branches into those 6 bytes, and the flags it clobbers are not read before the next compare.
 std::uint8_t* make_instanced_thunk(const void* close_to) {
     std::uint8_t* t = bootytrap::hooks::alloc_near(close_to, 4096);
     if (!t) return nullptr;
@@ -408,6 +408,7 @@ std::uint8_t* make_instanced_thunk(const void* close_to) {
     put({0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00});                    // sub rsp, 0x88 (16-aligned after the call)
     for (std::uint8_t i = 0; i < 6; ++i) put({0xF3, 0x0F, 0x7F, std::uint8_t(0x44 | i << 3), 0x24, std::uint8_t(0x20 + i * 16)});
     put({0x48, 0x89, 0xD1});                                            // mov rcx, rdx
+    put({0x48, 0x8B, 0x10});                                            // mov rdx, [rax]
     put({0x48, 0xB8});                                                  // mov rax, note_instanced
     const auto fn = reinterpret_cast<std::uint64_t>(&note_instanced);
     std::memcpy(p, &fn, 8);
@@ -416,8 +417,8 @@ std::uint8_t* make_instanced_thunk(const void* close_to) {
     for (std::uint8_t i = 0; i < 6; ++i) put({0xF3, 0x0F, 0x6F, std::uint8_t(0x44 | i << 3), 0x24, std::uint8_t(0x20 + i * 16)});
     put({0x48, 0x81, 0xC4, 0x88, 0x00, 0x00, 0x00});                    // add rsp, 0x88
     put({0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});  // pop r11, r10, r9, r8, rdx, rcx
-    put({0x48, 0x8D, 0x82, 0x98, 0x02, 0x00, 0x00});                    // lea rax, [rdx+0x298]
     put({0x48, 0x8B, 0x28});                                            // mov rbp, [rax]
+    put({0x48, 0x8B, 0x02});                                            // mov rax, [rdx]
     put({0xC3});                                                        // ret
     DWORD old = 0;
     VirtualProtect(t, 4096, PAGE_EXECUTE_READ, &old);
@@ -456,25 +457,24 @@ void install(std::uint8_t* base) {
     BT_INFO("wait census", "scene_BuildViewDrawLists timer: %s, %zu direct call(s)\n", r.ok ? "hooked" : r.error,
             r.redirected);
 
-    constexpr std::uint32_t kInstancedRva = 0x32644f4;
-    static const std::uint8_t instanced[] = {0x48, 0x8D, 0x82, 0x98, 0x02, 0x00, 0x00, 0x48, 0x8B, 0x28};
+    constexpr std::uint32_t kInstancedRva = 0x32644fb;
+    static const std::uint8_t instanced[] = {0x48, 0x8B, 0x28, 0x48, 0x8B, 0x02};
     std::uint8_t* at = base + kInstancedRva;
     std::uint8_t* thunk = std::memcmp(at, instanced, sizeof(instanced)) == 0 ? make_instanced_thunk(at) : nullptr;
     const std::intptr_t rel = thunk ? thunk - (at + 5) : 0;
     DWORD old = 0;
-    if (!thunk || rel < INT32_MIN || rel > INT32_MAX || !VirtualProtect(at, 10, PAGE_EXECUTE_READWRITE, &old)) {
+    if (!thunk || rel < INT32_MIN || rel > INT32_MAX || !VirtualProtect(at, 6, PAGE_EXECUTE_READWRITE, &old)) {
         BT_WARN("wait census", "instanced-path counter not installed\n");
         return;
     }
     const std::int32_t rel32 = static_cast<std::int32_t>(rel);
     at[0] = 0xE8;
     std::memcpy(at + 1, &rel32, 4);
-    static const std::uint8_t nop5[] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
-    std::memcpy(at + 5, nop5, 5);
+    at[5] = 0x90;
     DWORD ignored = 0;
-    VirtualProtect(at, 10, old, &ignored);
-    FlushInstructionCache(GetCurrentProcess(), at, 10);
-    BT_INFO("wait census", "instanced-path counter installed at RVA 0x32644F4\n");
+    VirtualProtect(at, 6, old, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), at, 6);
+    BT_INFO("wait census", "instance-loop counter installed at RVA 0x32644FB\n");
 }
 
 }  // namespace bootytrap::wait_census
