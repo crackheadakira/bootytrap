@@ -6,6 +6,7 @@
 #include "memory/pool_roles.h"
 #include "memory/xmem_gpu.h"
 #include <atomic>
+#include <chrono>
 
 
 namespace rt::d3d12 {
@@ -686,6 +687,35 @@ void slab_selftest() {
         BT_INFO("title memory", "slab self-test (%s): %s\n", p == Placement::vram ? "VRAM" : "GTT", ok ? "PASS" : "FAIL");
         if (a) g_slabs.unmap(pages->memory, const_cast<std::uint32_t*>(a), kPage);
         if (b) g_slabs.unmap(pages->memory, const_cast<std::uint32_t*>(b), kPage);
+        if (pages) g_slabs.free(*pages);
+    }
+    // CPU read speed of slab memory as the title maps it, against ordinary RAM: one 8-byte load per 64-byte line over
+    // 32 MiB (past the CPU caches), so an uncached or write-combined mapping shows as a far lower rate
+    constexpr std::size_t kBytes = std::size_t(32) << 20;
+    const auto rate = [](const volatile std::uint8_t* p) {
+        std::uint64_t sum = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < kBytes; i += 64) sum += *reinterpret_cast<const volatile std::uint64_t*>(p + i);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        (void)sum;
+        return double(kBytes) / double(1 << 20) / s;
+    };
+    if (auto* ram = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) {
+        std::memset(ram, 1, kBytes);
+        BT_INFO("title memory", "CPU read speed: ordinary RAM %.0f MiB/s\n", rate(ram));
+        VirtualFree(ram, 0, MEM_RELEASE);
+    }
+    for (const Placement p : {Placement::vram, Placement::gtt}) {
+        const auto pages = g_slabs.allocate(p, kBytes);
+        auto* region = pages ? static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kBytes, MEM_RESERVE, PAGE_NOACCESS)) : nullptr;
+        auto* m = region ? static_cast<std::uint8_t*>(g_slabs.map(*pages, 0, kBytes, region)) : nullptr;
+        if (m) {
+            std::memset(m, 1, kBytes);
+            BT_INFO("title memory", "CPU read speed: %s slab %.0f MiB/s\n", p == Placement::vram ? "VRAM" : "GTT", rate(m));
+            g_slabs.unmap(pages->memory, m, kBytes);
+        } else {
+            BT_WARN("title memory", "CPU read speed: could not map a %s slab\n", p == Placement::vram ? "VRAM" : "GTT");
+        }
         if (pages) g_slabs.free(*pages);
     }
 }
