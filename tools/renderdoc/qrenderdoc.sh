@@ -12,4 +12,7 @@ fi
 # size them the same or their binds do not fit ("... the reported size of 0x21010 won't fit the 0x10000 bytes")
 case ",${RADV_DEBUG:-}," in *,nofmask,*) ;; *) export RADV_DEBUG="${RADV_DEBUG:+$RADV_DEBUG,}nofmask" ;; esac
 export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-$HOME/Games/leonida-work/radv/install/share/vulkan/icd.d/radeon_icd.x86_64.json}"
+# RDOC_INIT_CACHE: the replay's packed initial contents in a file beside the capture, read back by range, instead
+# of all in RAM (an in-world capture's ~16 GB of initial contents does not fit in 16 GB of RAM and swaps)
+case "${1:-}" in *.rdc) [ -n "${RDOC_INIT_CACHE:-}" ] || export RDOC_INIT_CACHE="${1%.rdc}.initcache" ;; esac
 LD_LIBRARY_PATH="$tree/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" exec qrenderdoc "$@"
