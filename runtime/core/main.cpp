@@ -175,6 +175,29 @@ void install_title_heap_placement(const rt::Module& module) {
 
 namespace sw = bootytrap::sw;
 
+// Walks `c` into `frames` from `depth` on (at most 32); the frame count. A __try frame, no C++ objects: a thread
+// stopped in a Wine syscall or with a corrupt stack gives a context the unwind faults on (sp593: a null read in
+// RtlVirtualUnwind took the game down during a stall report), and the walk then stops there.
+static int walk_frames(CONTEXT* c, std::uint64_t* frames, int depth) {
+    __try {
+        for (int f = depth; f < 32 && c->Rip; ++f) {
+            frames[depth++] = c->Rip;
+            DWORD64 image = 0;
+            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c->Rip, &image, nullptr);
+            if (!fn) {  // a leaf: the return address is at RSP
+                c->Rip = *reinterpret_cast<const DWORD64*>(c->Rsp);
+                c->Rsp += 8;
+                continue;
+            }
+            void* handler_data = nullptr;
+            DWORD64 establisher = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c->Rip, fn, c, &handler_data, &establisher, nullptr);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return depth;
+}
+
 // Unwinds thread `id` while it is suspended into `frames` (at most 32); the frame count.
 static int unwind_thread(DWORD id, std::uint64_t* frames) {
     int depth = 0;
@@ -183,21 +206,7 @@ static int unwind_thread(DWORD id, std::uint64_t* frames) {
     if (SuspendThread(t) != DWORD(-1)) {
         CONTEXT c{};
         c.ContextFlags = CONTEXT_FULL;
-        if (GetThreadContext(t, &c)) {
-            for (int f = 0; f < 32 && c.Rip; ++f) {
-                frames[depth++] = c.Rip;
-                DWORD64 image = 0;
-                PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &image, nullptr);
-                if (!fn) {  // a leaf: the return address is at RSP
-                    c.Rip = *reinterpret_cast<const DWORD64*>(c.Rsp);
-                    c.Rsp += 8;
-                    continue;
-                }
-                void* handler_data = nullptr;
-                DWORD64 establisher = 0;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, fn, &c, &handler_data, &establisher, nullptr);
-            }
-        }
+        if (GetThreadContext(t, &c)) depth = walk_frames(&c, frames, 0);
         ResumeThread(t);
     }
     CloseHandle(t);
