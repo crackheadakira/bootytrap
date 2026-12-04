@@ -91,6 +91,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_BVH_OVERLAP` | flag | `0` | Hook BVH rehydrate/build calls and log overlapping source/dest ranges |
 | `BOOTYTRAP_BVH_SNAPSHOT` | flag | `0` | Copy LeafRehydration inputs before each dispatch to find who wrote its source |
 | `BOOTYTRAP_BVH_WATCH` | flag | `0` | Watch XboxBvhBuilder's in-place passes as their lists are recorded |
+| `BOOTYTRAP_CLEAR_ALPHA_REFLECTION_RADIANCE` | flag | `0` | Clear the alpha reflection radiance UAV before the sky fallback dispatch |
 | `BOOTYTRAP_DRAW_ARGS` | flag | `0` | Copy each indirect draw's arguments into a ring, tallied per pipeline |
 | `BOOTYTRAP_DRAW_PROBE` | str | unset | Pipeline-name parts (comma list): log user SGPRs and the ranges they point at |
 | `BOOTYTRAP_DRAW_PROBE_BYTES` | u64 | `256` | Bytes each DRAW_PROBE range covers (multiple of 16, 256..65536) |

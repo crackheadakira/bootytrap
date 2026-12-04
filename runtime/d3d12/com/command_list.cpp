@@ -1,5 +1,7 @@
 // GraphicsCommandList's member functions: recording D3D12 command list calls into a bootytrap::CommandList.
 #include "d3d12/com/com_internal.h"
+#include "core/switches.h"
+#include "diag/gpu_markers.h"
 
 namespace rt::d3d12 {
 namespace comd {
@@ -418,6 +420,25 @@ void STDMETHODCALLTYPE GraphicsCommandList::ExecuteIndirect(ID3D12CommandSignatu
         cmd.pipeline = compute_pipeline_;
         cmd.user_data = compute_.data;
         argument_array(cmd.user_data);  // its dispatches read s[0:1] as a Dispatch's do
+        if (bootytrap::sw::get(bootytrap::sw::CLEAR_ALPHA_REFLECTION_RADIANCE) &&
+            bootytrap::gpu_markers::pipeline_name(cmd.pipeline).find("fspx/27cd150e") != std::string::npos) {
+            if (ID3D12Resource* radiance = diag_alpha_reflection_radiance(cmd.user_data[5])) {
+                const bootytrap::UavView view{resource_id(radiance), false, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                                             0, 0, 0, 0, 0, 1};
+                if (list_->clear_unordered_access(view, true, {})) {
+                    hold(radiance);
+                    static std::atomic<unsigned> logged{0};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 3)
+                        BT_INFO("reflection probe", "recorded alpha radiance clear before sky fallback\n");
+                }
+                radiance->Release();
+            } else {
+                static std::atomic<unsigned> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 3)
+                    BT_WARN("reflection probe", "could not resolve sky fallback radiance UAV (s5=%08x)\n",
+                            cmd.user_data[5]);
+            }
+        }
     } else if (max_command_count) {  // the state a draw would record (record_draw, DispatchMesh)
         const bool mesh = kind == bootytrap::IndirectKind::dispatch_mesh;
         if (!graphics_pipeline_ || !graphics_.layout || (!mesh && !topology_)) return check(false);

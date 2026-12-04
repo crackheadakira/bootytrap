@@ -680,6 +680,49 @@ ID3D12Resource* diag_image_resource(std::uint64_t image_address) {
     return it->second;
 }
 
+ID3D12Resource* diag_alpha_reflection_radiance(std::uint32_t table) {
+    DeviceState* state = g_arena_state;
+    if (!state || !table) return nullptr;
+
+    // DeferredFallbacksAlpha_SkyProbe loads its radiance UAV T# at s5+0xc0, before the adjacent ray-weight UAV.
+    const std::uint64_t slot = std::uint64_t(table) + 0xc0;
+    bootytrap::gfx10::ImageWords words{};
+    if (!rt::memory::read_table(slot, words.data(), sizeof(words), rt::memory::TableSide::fast).complete)
+        return nullptr;
+    bootytrap::gfx10::Image image{};
+    if (!bootytrap::gfx10::decode(words, image) || image.type != bootytrap::gfx10::ImageType::image_2d ||
+        image.format != 36 || image.first_mip || image.mip_count != 1 || image.first_layer || image.layer_count != 1)
+        return nullptr;
+
+    std::uint64_t address = image.address;
+    if (state->info.raw_descriptors) {
+        std::lock_guard lock(state->descriptor_mutex);
+        const auto it = state->raw_slots.find(std::uintptr_t(slot));
+        if (it != state->raw_slots.end() && it->second.storage && it->second.real == words) {
+            address = it->second.address;
+        } else {
+            // The title can copy the T# to an upload table outside the descriptor-copy API.
+            address = 0;
+            for (const auto& [_, entry] : state->raw_slots) {
+                if (!entry.storage || entry.real != words) continue;
+                if (address && address != entry.address) return nullptr;
+                address = entry.address;
+            }
+        }
+    }
+
+    ID3D12Resource* resource = address ? diag_image_resource(address) : nullptr;
+    if (!resource) return nullptr;
+    const auto desc = resource->GetDesc();
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Format == DXGI_FORMAT_R11G11B10_FLOAT &&
+        desc.Width == image.width && desc.Height == image.height && desc.DepthOrArraySize == 1 &&
+        desc.MipLevels == 1 && desc.SampleDesc.Count == 1 &&
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        return resource;
+    resource->Release();
+    return nullptr;
+}
+
 bool diag_dump_resource(ID3D12Resource* resource, const std::string& file, std::string& summary, unsigned subresource) {
     if (!resource) return false;
     const D3D12_RESOURCE_DESC desc = resource->GetDesc();
