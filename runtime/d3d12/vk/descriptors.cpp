@@ -1,5 +1,6 @@
 // Descriptors: placed descriptor heaps, image and sampler descriptors, the bindless registry, view creation.
 #include "d3d12/vk/device.h"
+#include "core/overlay_stats.h"
 #include "diag/copy_ledger.h"
 #include "memory/uncached_copy.h"
 
@@ -51,7 +52,11 @@ int DeviceState::numeric_class(VkFormat format) {
 void DeviceState::release(const ImageEntry& entry) {  // descriptor_mutex held
     const std::uint64_t slot_handle =
         (static_cast<std::uint64_t>(entry.dimension) << 32) | static_cast<std::uint64_t>(entry.index);
-    context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::bindless_slot, slot_handle);
+    static auto& indexed = bootytrap::stats::named("bindless.images");
+    static auto& raw_only = bootytrap::stats::named("bindless.raw_only");
+    (entry.index ? indexed : raw_only).fetch_sub(1, std::memory_order_relaxed);
+    if (entry.index)  // 0: a raw-only view kept while set 0 was full (bind_image), it has no index to return
+        context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::bindless_slot, slot_handle);
     context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::image_view, entry.sampled);
     if (entry.storage) context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::image_view, entry.storage);
     if (entry.storage64)
@@ -192,8 +197,14 @@ bool DeviceState::bind_image(const bootytrap::gfx10::ImageWords& words, const bo
     // Every state a shader can read or write the texture in is GENERAL (ResourceBinding::sampled_in_general).
     const auto index = bindless->add_image(dimension, sampled.get(), VK_IMAGE_LAYOUT_GENERAL, views, sampled_class);
     if (!index) {
+        static auto& full = bootytrap::stats::named("bindless.full");
+        full.fetch_add(1, std::memory_order_relaxed);
         log_once("a bindless image array is full; dimension", int(dimension));
-        return false;
+        // Raw-ABI shaders read RADV's bytes of the view from the title's heap, not set 0: the view is kept without a
+        // set 0 index (0, the fallback, for hash-ABI shaders) so raw_write_image still writes it. Returning false
+        // here wrote null descriptors for every view made after the array filled (sp581: from 210 s, 236k views:
+        // missing textures), and made and destroyed the views again at every write.
+        if (!info.raw_descriptors) return false;
     }
     // Published views now follow the bindless entry's deferred retirement.
     ImageEntry entry{dimension, index, sampled.release(), storage_view.release(), image.address,
@@ -207,7 +218,10 @@ bool DeviceState::bind_image(const bootytrap::gfx10::ImageWords& words, const bo
     }
     // The index word carries the view the T# is in (bits 24.., dimension + 1): a shader whose instruction reads
     // another view's array gets the fallback rather than an index past that array's end (rdna2spirv image_index)
-    bindless->insert_key(words, entry.index | (std::uint32_t(dimension) + 1) << 24);
+    if (entry.index) bindless->insert_key(words, entry.index | (std::uint32_t(dimension) + 1) << 24);
+    static auto& indexed = bootytrap::stats::named("bindless.images");  // DEBUG: live entries, for the census
+    static auto& raw_only = bootytrap::stats::named("bindless.raw_only");
+    (entry.index ? indexed : raw_only).fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 

@@ -589,7 +589,42 @@ struct Entry {
     ID3D12Fence* fence = nullptr;  // a reference
     uint64_t value = 0;
     HANDLE event = nullptr;  // a duplicate the entry owns
+    std::int64_t enqueued_ns = 0;  // DEBUG: EnqueueRequest's time, for the census latency
 };
+
+// DEBUG: the census's DirectStorage line (vk_census.h): per request kind the count, decode/read time and bytes, and
+// the latency from EnqueueRequest to the request's completion in its queue
+namespace ds_census {
+inline void note_run(int kind, std::int64_t ns, std::uint64_t bytes) {
+    static std::atomic<std::int64_t>* const n[] = {&bootytrap::stats::named("ds.plain.n"),
+                                                   &bootytrap::stats::named("ds.zlib.n"),
+                                                   &bootytrap::stats::named("ds.bcpack.n"),
+                                                   &bootytrap::stats::named("ds.pages.n")};
+    static std::atomic<std::int64_t>* const t[] = {&bootytrap::stats::named("ds.plain.ns"),
+                                                   &bootytrap::stats::named("ds.zlib.ns"),
+                                                   &bootytrap::stats::named("ds.bcpack.ns"),
+                                                   &bootytrap::stats::named("ds.pages.ns")};
+    static std::atomic<std::int64_t>* const b[] = {&bootytrap::stats::named("ds.plain.bytes"),
+                                                   &bootytrap::stats::named("ds.zlib.bytes"),
+                                                   &bootytrap::stats::named("ds.bcpack.bytes"),
+                                                   &bootytrap::stats::named("ds.pages.bytes")};
+    n[kind]->fetch_add(1, std::memory_order_relaxed);
+    t[kind]->fetch_add(ns, std::memory_order_relaxed);
+    b[kind]->fetch_add(std::int64_t(bytes), std::memory_order_relaxed);
+}
+inline void note_done(std::int64_t latency_ns) {
+    static auto& done = bootytrap::stats::named("ds.done");
+    static auto& total = bootytrap::stats::named("ds.latency_ns");
+    static auto& slow = bootytrap::stats::named("ds.slow");  // over 100 ms
+    static auto& worst = bootytrap::stats::named("ds.latency_max_ns");  // the census resets it
+    done.fetch_add(1, std::memory_order_relaxed);
+    total.fetch_add(latency_ns, std::memory_order_relaxed);
+    if (latency_ns > 100'000'000) slow.fetch_add(1, std::memory_order_relaxed);
+    std::int64_t seen = worst.load(std::memory_order_relaxed);
+    while (latency_ns > seen && !worst.compare_exchange_weak(seen, latency_ns, std::memory_order_relaxed)) {
+    }
+}
+}  // namespace ds_census
 
 class Queue final : public IDStorageQueueX2 {
 public:
@@ -651,6 +686,7 @@ public:
                 if (!e.file) e.enqueue_error = E_DSTORAGE_INVALID_FILE_HANDLE;
             }
             e.counted = true;  // TotalRequestCount is "submitted requests" (DSTORAGE_PRIORITY_STATS): see submit_locked
+            e.enqueued_ns = bootytrap::stats::now_ns();
         }
         enqueue(std::move(e));
     }
@@ -887,7 +923,16 @@ private:
         if (FAILED(e.enqueue_error)) return e.enqueue_error;
         // Pending: processing has started and not completed (DSTORAGE_PRIORITY_STATS).
         set_pending(+1);
+        const std::int64_t started = bootytrap::stats::now_ns();
         const HRESULT hr = execute_request(e);
+        {
+            const uint64_t o = e.request.Options.AsUINT64;
+            const int kind = options::zlib(o) ? 1
+                             : options::bcpack(o) ? 2
+                             : (o & (options::kDestinationPages | options::kSourcePages)) ? 3
+                                                                                           : 0;
+            ds_census::note_run(kind, bootytrap::stats::now_ns() - started, e.request.DestinationSize);
+        }
         set_pending(-1);
         if (hr == E_NOTIMPL) bootytrap::stats::ds_unimplemented.hit();
         else if (FAILED(hr)) bootytrap::stats::ds_failed.hit();
@@ -914,6 +959,7 @@ private:
                                        e.request.DestinationSize,
                                        static_cast<unsigned long long>((e.request.Options.AsUINT64 >> 1) & 0x7f));
                 if (e.file && e.file_counted) e.file->finish_pending();
+                if (e.enqueued_ns) ds_census::note_done(bootytrap::stats::now_ns() - e.enqueued_ns);
                 if (FAILED(hr) && SUCCEEDED(since_notify_)) since_notify_ = hr;
                 break;
             case Entry::Type::Status:

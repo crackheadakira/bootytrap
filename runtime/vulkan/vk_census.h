@@ -98,6 +98,39 @@ inline void report_loop() {
             last[i] = v;
         }
         BT_INFO("census", "per frame:%s\n", named.c_str());
+        // DEBUG: live bindless image entries (with a set 0 index, and raw-only ones kept while it was full) and the
+        // views that found it full; DirectStorage per request kind over the 10 s, and request latency
+        BT_INFO("census", "bindless: %lld images with an index, %lld raw-only, %lld views found the arrays full\n",
+                (long long)stats::named("bindless.images").load(), (long long)stats::named("bindless.raw_only").load(),
+                (long long)stats::named("bindless.full").load());
+        {
+            static const char* const kKinds[] = {"plain", "zlib", "bcpack", "pages"};
+            static std::int64_t last_n[4] = {}, last_ns[4] = {}, last_bytes[4] = {}, last_done = 0, last_lat = 0,
+                                last_slow = 0;
+            std::string kinds;
+            std::int64_t busy = 0;
+            for (int k = 0; k < 4; ++k) {
+                const std::string base = std::string("ds.") + kKinds[k];
+                const std::int64_t n = stats::named((base + ".n").c_str()).load(),
+                                   ns = stats::named((base + ".ns").c_str()).load(),
+                                   bytes = stats::named((base + ".bytes").c_str()).load();
+                const std::int64_t dn = n - last_n[k], dns = ns - last_ns[k], db = bytes - last_bytes[k];
+                busy += dns;
+                char one[160];
+                std::snprintf(one, sizeof(one), " %s %lld (%.1f MB/s, %.2f ms each);", kKinds[k], (long long)dn,
+                              double(db) / 1e6 / 10.0, dn ? double(dns) / 1e6 / double(dn) : 0.0);
+                kinds += one;
+                last_n[k] = n, last_ns[k] = ns, last_bytes[k] = bytes;
+            }
+            const std::int64_t done = stats::named("ds.done").load(), lat = stats::named("ds.latency_ns").load(),
+                               slow = stats::named("ds.slow").load(),
+                               worst = stats::named("ds.latency_max_ns").exchange(0);
+            BT_INFO("census", "dstorage over 10 s:%s worker time %.1f s; latency %.1f ms average, %.0f ms worst, "
+                    "%lld over 100 ms\n", kinds.c_str(), double(busy) / 1e9,
+                    done > last_done ? double(lat - last_lat) / 1e6 / double(done - last_done) : 0.0,
+                    double(worst) / 1e6, (long long)(slow - last_slow));
+            last_done = done, last_lat = lat, last_slow = slow;
+        }
     }
 }
 
