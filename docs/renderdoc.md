@@ -33,6 +33,8 @@ application:
 | on replay, packs large initial contents LZ4-compressed in system memory instead of upload buffers (`RDOC_INIT_CACHE`, `RDOC_INIT_REPORT`) | a game-sized capture replays within RAM and VRAM |
 | replays imported memory as ordinary memory, and opaque (binding-only) images the same way they were captured | imports cannot be repeated on replay |
 | copies, unwraps (the buffer handle) and serialises the two console-layout image structures; on replay, an image bound at a buffer's address skips the size check against its placeholder memory | in-place title textures are created, captured and replayed as in a normal run; replay needs the patched RADV |
+| on replay, an image whose captured descriptor address is taken is created at another address, and a descriptor whose bit pattern changed is a warning (both patterns name the image) | the capture opens; raw descriptors the title wrote for a moved image do not follow it |
+| names the image, its size, flags and capture address when creating it fails | replay failures say which resource |
 | when converting to XML, drops large buffers from the structured export (`RDOC_SD_BUFFER_MAX`, `RDOC_SD_BUFFER_KEEP`) | `rdc_frame` reads small buffers from the XML+ZIP export without a multi-gigabyte file |
 
 ## Building
@@ -183,4 +185,5 @@ More on `replay`:
 | qrenderdoc cannot open the capture | the stock library | open it through `tools/renderdoc/qrenderdoc.sh` |
 | an XML export of many GB | every buffer exported | `RDOC_SD_BUFFER_MAX` / `RDOC_SD_BUFFER_KEEP` |
 | `in-place title textures refused by the driver` only under RenderDoc, loading crawls | a layer built before the console-layout image structures were added | rebuild the layer from the current patch; `BOOTYTRAP_TEXTURES_IN_PLACE=0` is the fallback (copies) |
+| qrenderdoc replay of an in-world capture crawls (sp584: one thread busy for minutes, ~100 MB of 5.5 GB read) | recreating ~35k images and views plus sparse binds | capture a smaller scene, or test in game; `RDOC_INIT_CACHE` keeps RAM down |
 | a problem that does not show under RenderDoc, or only under it | capturing changes the timing of submissions | compare with a normal run of the same build before chasing it |

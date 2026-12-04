@@ -886,6 +886,42 @@ index 1ae7d57..96806a9 100644
  INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMemoryPriorityFeaturesEXT);
  INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMemoryProperties2);
  INSTANTIATE_SERIALISE_TYPE(VkPhysicalDeviceMeshShaderFeaturesEXT);
+diff --git a/renderdoc/driver/vulkan/wrappers/vk_descriptor_funcs.cpp b/renderdoc/driver/vulkan/wrappers/vk_descriptor_funcs.cpp
+index 8f4575b..c6d65c8 100644
+--- a/renderdoc/driver/vulkan/wrappers/vk_descriptor_funcs.cpp
++++ b/renderdoc/driver/vulkan/wrappers/vk_descriptor_funcs.cpp
+@@ -3425,19 +3425,24 @@ bool WrappedVulkan::Serialise_vkGetDescriptorEXT(SerialiserType &ser, VkDevice d
+         bitDifferences += StringFormat::Fmt("%08llx ", replayU32[d]);
+       bitDifferences += "\n";
+ 
+-      SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIHardwareUnsupported,
+-                       "Descriptor of type %s changed bit pattern.\n"
+-                       "\n%s"
+-                       "\n%s",
+-                       ToStr(DescriptorInfo.type).c_str(), bitDifferences.c_str(),
+-                       GetPhysDeviceCompatString(false, false).c_str());
+-      return false;
++      // Bootytrap: an image created away from its taken capture address (vk_resource_funcs.cpp) gets
++      // a different descriptor; both patterns name the same resource, the title's heap keeps the old
++      static uint32_t changed = 0;
++      if((++changed & (changed - 1)) == 0)
++        RDCWARN("Bootytrap: %u descriptors changed bit pattern on replay (latest %s):\n%s", changed,
++                ToStr(DescriptorInfo.type).c_str(), bitDifferences.c_str());
+     }
+ 
+     DescriptorSetSlot descriptorData = {};
+     descriptorData.SetDescriptor(this, DescriptorInfo);
+ 
+     RegisterDescriptor(replayDescriptor, descriptorData);
++    if(memcmp(replayDescriptor.data(), pDescriptor, size_t(dataSize)) != 0)
++    {
++      bytebuf captured;
++      captured.assign((const byte *)pDescriptor, size_t(dataSize));
++      RegisterDescriptor(captured, descriptorData);
++    }
+   }
+ 
+   return true;
 diff --git a/renderdoc/driver/vulkan/wrappers/vk_device_funcs.cpp b/renderdoc/driver/vulkan/wrappers/vk_device_funcs.cpp
 index c659822..d10a847 100644
 --- a/renderdoc/driver/vulkan/wrappers/vk_device_funcs.cpp
@@ -971,7 +1007,7 @@ index ee633c8..8f1008d 100644
          // sanitise diff start/end. Since the mapped pointer might be written on another thread
          // (or even the GPU) this could cause a difference to appear and disappear transiently. In
 diff --git a/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp b/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
-index 8560fe2..27fb29b 100644
+index 8560fe2..2446c30 100644
 --- a/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
 +++ b/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
 @@ -354,8 +354,43 @@ bool WrappedVulkan::Serialise_vkAllocateMemory(SerialiserType &ser, VkDevice dev
@@ -1113,7 +1149,54 @@ index 8560fe2..27fb29b 100644
    }
  
    return true;
-@@ -3678,9 +3745,14 @@ bool WrappedVulkan::Serialise_vkBindImageMemory2(SerialiserType &ser, VkDevice d
+@@ -2765,12 +2832,45 @@ bool WrappedVulkan::Serialise_vkCreateImage(SerialiserType &ser, VkDevice device
+ 
+     VkResult ret = ObjDisp(device)->CreateImage(Unwrap(device), &patched, NULL, &img);
+ 
++    // Bootytrap: when the image's captured descriptor address is already taken on replay, create
++    // it at any address: its own views and binds work, raw descriptors the title wrote with the old
++    // address do not follow it
++    if(ret == VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS)
++    {
++      VkBaseInStructure *prev = (VkBaseInStructure *)&patched;
++      while(prev->pNext)
++      {
++        if(prev->pNext->sType == VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
++          prev->pNext = prev->pNext->pNext;
++        else
++          prev = (VkBaseInStructure *)prev->pNext;
++      }
++      patched.flags &= ~VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
++      ret = ObjDisp(device)->CreateImage(Unwrap(device), &patched, NULL, &img);
++      static uint32_t moved = 0;
++      if(ret == VK_SUCCESS && (++moved & (moved - 1)) == 0)
++        RDCWARN("Bootytrap: %u images created away from their taken capture addresses (latest %s)",
++                moved, ToStr(Image).c_str());
++    }
++
+     SetImageUsageFlags(&CreateInfo, origusage);
+ 
+     if(ret != VK_SUCCESS)
+     {
++      // Bootytrap: name the image and its capture-replay address, which RADV refuses when taken
++      const VkOpaqueCaptureDescriptorDataCreateInfoEXT *opaque =
++          (const VkOpaqueCaptureDescriptorDataCreateInfoEXT *)FindNextStruct(
++              &CreateInfo, VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT);
++      uint64_t opaqueAddress = 0;
++      if(opaque && opaque->opaqueCaptureDescriptorData)
++        memcpy(&opaqueAddress, opaque->opaqueCaptureDescriptorData, sizeof(opaqueAddress));
+       SET_ERROR_RESULT(m_FailedReplayResult, ResultCode::APIReplayFailed,
+-                       "Error creating image, VkResult: %s", ToStr(ret).c_str());
++                       "Error creating image %s (%ux%ux%u, %u mips, %u layers, format %s, flags 0x%x, "
++                       "usage 0x%x, capture address 0x%llx), VkResult: %s",
++                       ToStr(Image).c_str(), CreateInfo.extent.width, CreateInfo.extent.height,
++                       CreateInfo.extent.depth, CreateInfo.mipLevels, CreateInfo.arrayLayers,
++                       ToStr(CreateInfo.format).c_str(), (uint32_t)flags, (uint32_t)patchedUsage,
++                       (unsigned long long)opaqueAddress, ToStr(ret).c_str());
+       return false;
+     }
+     else
+@@ -3678,9 +3778,14 @@ bool WrappedVulkan::Serialise_vkBindImageMemory2(SerialiserType &ser, VkDevice d
        }
        else
        {
