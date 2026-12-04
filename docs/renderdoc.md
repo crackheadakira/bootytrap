@@ -106,7 +106,8 @@ tools/renderdoc/qrenderdoc.sh captures/<name>/rdc/<capture>.rdc
 ```
 
 This runs the system `qrenderdoc` (1.46, the same ABI) with `LD_LIBRARY_PATH` pointing at the patched library, on the
-patched RADV the game runs on (`VK_ICD_FILENAMES`, as `runs/run-game.sh` sets it). The stock library cannot load our
+patched RADV the game runs on, with the same `RADV_DEBUG=nofmask` (`VK_ICD_FILENAMES` and `RADV_DEBUG`, as
+`runs/run-game.sh` sets them; without `nofmask` MSAA images grow by their FMASK and their binds no longer fit). The stock library cannot load our
 captures: it does not know the placed-map and host-import chunks. The system Mesa cannot replay them: it sizes the
 in-place title textures in its own layout ("Trying to bind 2D image … the reported size … won't fit").
 

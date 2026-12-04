@@ -8,5 +8,8 @@ if [ ! -f "$tree/build/lib/librenderdoc.so" ]; then
     echo "no patched librenderdoc.so in $tree/build/lib (see docs/renderdoc.md, Building)" >&2
     exit 1
 fi
+# RADV_DEBUG=nofmask as runs/run-game.sh sets it: MSAA images are sized without FMASK at capture, and replay must
+# size them the same or their binds do not fit ("... the reported size of 0x21010 won't fit the 0x10000 bytes")
+case ",${RADV_DEBUG:-}," in *,nofmask,*) ;; *) export RADV_DEBUG="${RADV_DEBUG:+$RADV_DEBUG,}nofmask" ;; esac
 export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-$HOME/Games/leonida-work/radv/install/share/vulkan/icd.d/radeon_icd.x86_64.json}"
 LD_LIBRARY_PATH="$tree/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" exec qrenderdoc "$@"
