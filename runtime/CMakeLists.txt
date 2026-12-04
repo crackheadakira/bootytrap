@@ -169,6 +169,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   add_executable(gta6rt
     core/main.cpp
     diag/diag_flow.cpp
+    diag/wait_census.cpp
     core/pe_loader.cpp
     platform/registry.cpp
     platform/file_system.cpp

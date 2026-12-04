@@ -524,7 +524,7 @@ HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destinatio
 // the title's boot took ~10x as long as on hardware; VIctory measured ~10 busy readers). run(n, f) calls f(0..n-1) on
 // the pool and the calling thread and returns when all have returned.
 constexpr size_t kParallelBatch = 64;
-// BOOTYTRAP_DSTORAGE_READERS: the pool's threads (default 8). They read and decode; a thread waiting on the disk
+// BOOTYTRAP_DSTORAGE_READERS: the pool's threads (default 24). They read and decode; a thread waiting on the disk
 // decodes nothing, and the disk only sees as many reads in flight as there are threads.
 inline unsigned reader_threads() {
     static const unsigned n = static_cast<unsigned>(
