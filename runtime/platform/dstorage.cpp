@@ -314,6 +314,10 @@ private:
 class File final : public IDStorageFileX {
 public:
     File(HANDLE handle, std::wstring path) : handle_(handle), path_(std::move(path)) {
+        // The size once, not per request (read_file_range checked it with a GetFileSizeEx call each time); the
+        // game's archives do not change while it runs
+        LARGE_INTEGER length{};
+        if (GetFileSizeEx(handle_, &length)) size_ = static_cast<uint64_t>(length.QuadPart);
         {
             std::lock_guard lock(live_mutex());
             live_files().insert(static_cast<IDStorageFileX*>(this));
@@ -388,6 +392,7 @@ public:
     }
     // Valid while the caller holds a pending count: Close does not close the handle before it drops to zero.
     HANDLE handle() const { return handle_; }
+    uint64_t size() const { return size_; }  // UINT64_MAX when unknown: read_file_range asks the system
     const std::wstring& path() const { return path_; }
     std::atomic<ULONG>& refs() { return refs_; }
 
@@ -396,6 +401,7 @@ private:
     std::mutex mutex_;
     std::condition_variable idle_;
     HANDLE handle_;
+    uint64_t size_ = UINT64_MAX;
     const std::wstring path_;
     uint32_t pending_ = 0;
     bool closed_ = false;
@@ -454,28 +460,34 @@ HRESULT read_error(DWORD error) {
 }
 
 // Reads exactly "size" bytes at "offset" of a synchronous handle into "destination".
-HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destination, uint32_t size);
+HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destination, uint32_t size,
+                                uint64_t known_size);
 // DEBUG (census): time in file reads, including Wine's ReadFile and the size check before it
-HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint32_t size) {
+HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint32_t size,
+                        uint64_t known_size = UINT64_MAX) {
     static auto& reads = bootytrap::stats::named("ds.reads");
     static auto& read_ns = bootytrap::stats::named("ds.read_ns");
     const std::int64_t t0 = bootytrap::stats::now_ns();
-    const HRESULT hr = read_file_range_untimed(handle, offset, destination, size);
+    const HRESULT hr = read_file_range_untimed(handle, offset, destination, size, known_size);
     reads.fetch_add(1, std::memory_order_relaxed);
     read_ns.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
     return hr;
 }
 
-HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destination, uint32_t size) {
+HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destination, uint32_t size,
+                                uint64_t known_size) {
     switch (bootytrap::virtual_reads::read(offset, destination, size, guarded_move)) {
         case bootytrap::virtual_reads::Result::NotVirtual: break;
         case bootytrap::virtual_reads::Result::Ok: return S_OK;
         case bootytrap::virtual_reads::Result::Unmapped: return E_DSTORAGE_END_OF_FILE;
         case bootytrap::virtual_reads::Result::Fault: return E_DSTORAGE_ACCESS_VIOLATION;
     }
-    LARGE_INTEGER length{};
-    if (!GetFileSizeEx(handle, &length)) return HRESULT_FROM_WIN32(GetLastError());
-    const uint64_t file_size = static_cast<uint64_t>(length.QuadPart);
+    uint64_t file_size = known_size;
+    if (file_size == UINT64_MAX) {
+        LARGE_INTEGER length{};
+        if (!GetFileSizeEx(handle, &length)) return HRESULT_FROM_WIN32(GetLastError());
+        file_size = static_cast<uint64_t>(length.QuadPart);
+    }
     if (offset > file_size || size > file_size - offset) return E_DSTORAGE_END_OF_FILE;
     auto* out = static_cast<uint8_t*>(destination);
     uint32_t done = 0;
@@ -512,12 +524,18 @@ HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destinatio
 // the title's boot took ~10x as long as on hardware; VIctory measured ~10 busy readers). run(n, f) calls f(0..n-1) on
 // the pool and the calling thread and returns when all have returned.
 constexpr size_t kParallelBatch = 64;
-constexpr unsigned kReaderThreads = 8;
+// BOOTYTRAP_DSTORAGE_READERS: the pool's threads (default 8). They read and decode; a thread waiting on the disk
+// decodes nothing, and the disk only sees as many reads in flight as there are threads.
+inline unsigned reader_threads() {
+    static const unsigned n = static_cast<unsigned>(
+        std::clamp<std::uint64_t>(bootytrap::sw::get(bootytrap::sw::DSTORAGE_READERS), 1, 64));
+    return n;
+}
 
 class ReaderPool {
 public:
     ReaderPool() {
-        for (unsigned i = 0; i < kReaderThreads; ++i) threads_.emplace_back([this] { loop(); });
+        for (unsigned i = 0; i < reader_threads(); ++i) threads_.emplace_back([this] { loop(); });
     }
 
     // Runs `task` on a pool thread and returns at once (a queue's requests: see Queue::run). Tasks of a higher
@@ -1096,7 +1114,7 @@ private:
         }
         if (!r.File) return E_INVALIDARG;
         if (!e.file_counted) return E_DSTORAGE_FILE_NOT_OPEN;
-        return read_file_range(e.file->handle(), r.FileOffset, out.data(), r.SourceSize);
+        return read_file_range(e.file->handle(), r.FileOffset, out.data(), r.SourceSize, e.file->size());
     }
 
     // Stores the result in the request's destination: title memory or physical pages.
@@ -1277,7 +1295,7 @@ private:
             bootytrap::pool_access::unguard(r.Destination, r.SourceSize);
             bootytrap::pool_writes::open_for_write(r.Destination, r.SourceSize);
             bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, r.SourceSize);
-            hr = read_file_range(e.file->handle(), r.FileOffset, r.Destination, r.SourceSize);
+            hr = read_file_range(e.file->handle(), r.FileOffset, r.Destination, r.SourceSize, e.file->size());
         }
         if (SUCCEEDED(hr))
             if (const rt::dstorage::VaWritten written = g_va_written.load(std::memory_order_acquire))
