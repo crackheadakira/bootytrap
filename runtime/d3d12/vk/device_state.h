@@ -583,6 +583,7 @@ struct DeviceState {
     static int numeric_class(VkFormat format);
 
     void release(const ImageEntry& entry);
+    void report_full_bindless();  // DEBUG: what fills set 0 (descriptors.cpp)
 
     // Gives the T# `words` a view in set 0 and an entry in the hash table, unless it has them. `storage`: shaders
     // write through it too (an unordered-access view), so it also goes into the storage arrays, which are

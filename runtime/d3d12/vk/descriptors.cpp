@@ -63,6 +63,56 @@ void DeviceState::release(const ImageEntry& entry) {  // descriptor_mutex held
         context->defer_destroy(bootytrap::DeferredDeletionQueue::Kind::image_view, entry.storage64);
 }
 
+// DEBUG: when set 0 is full (the 1st, 1,000th and 100,000th time; hash ABI only), what fills it: entries per texture
+// address, the textures with the most entries, and whether each is still a live resource and what kind. sp605's census
+// showed the open world's live views simply outnumber it (freed views are reused at once). descriptor_mutex held.
+void DeviceState::report_full_bindless() {
+    static std::uint64_t calls = 0;
+    ++calls;
+    if (calls != 1 && calls != 1000 && calls != 100000) return;
+    std::map<std::uint64_t, std::size_t> per_address;
+    for (const auto& [address, key] : image_keys) ++per_address[address];
+    std::vector<std::pair<std::size_t, std::uint64_t>> top;
+    std::size_t one = 0, few = 0, many = 0;
+    for (const auto& [address, n] : per_address) {
+        top.push_back({n, address});
+        (n == 1 ? one : n <= 4 ? few : many) += 1;
+    }
+    std::sort(top.rbegin(), top.rend());
+    std::size_t live = 0;
+    std::string lines;
+    {
+        std::lock_guard ids(g_image_ids_mutex);
+        live = g_image_ids.size();
+        for (std::size_t i = 0; i < top.size() && i < 16; ++i) {
+            const auto it = g_image_ids.find(top[i].second);
+            char line[256];
+            if (it == g_image_ids.end()) {
+                std::snprintf(line, sizeof(line), "\n    0x%llx: %zu entries, NO live resource",
+                              (unsigned long long)top[i].second, top[i].first);
+            } else {
+                const Resource* r = Resource::from<Resource>(it->second);
+                const D3D12_RESOURCE_DESC d = it->second->GetDesc();
+                std::snprintf(line, sizeof(line), "\n    0x%llx: %zu entries, %llux%u x%u mips %u format %d, %s%s",
+                              (unsigned long long)top[i].second, top[i].first, (unsigned long long)d.Width, d.Height,
+                              unsigned(d.DepthOrArraySize), unsigned(d.MipLevels), int(d.Format),
+                              r && r->sparse_image() ? "sparse" : "dense",
+                              r && const_cast<Resource*>(r)->GetGPUVirtualAddress() ? " (title VA)" : "");
+            }
+            lines += line;
+        }
+    }
+    std::size_t dead = 0;
+    {
+        std::lock_guard ids(g_image_ids_mutex);
+        for (const auto& [address, n] : per_address) dead += g_image_ids.count(address) ? 0 : 1;
+    }
+    BT_INFO("d3d12", "bindless full (%llu): %zu entries over %zu texture addresses (%zu with 1 entry, %zu with 2-4, %zu "
+            "with more), %zu of those addresses have no live resource; %zu live image resources; most entries:%s\n",
+            (unsigned long long)calls, image_entries.size(), per_address.size(), one, few, many, dead, live,
+            lines.c_str());
+}
+
 bool DeviceState::bind_image(const bootytrap::gfx10::ImageWords& words, const bootytrap::gfx10::Image& image, VkImage vk_image,
                              VkFormat image_format, VkImageAspectFlags aspects, bool storage,
                              bool allow_channel_cast, bool r9g9b9e5_as_r32_uint, bool e5_views) {
@@ -195,16 +245,18 @@ bool DeviceState::bind_image(const bootytrap::gfx10::ImageWords& words, const bo
         }
     }
     // Every state a shader can read or write the texture in is GENERAL (ResourceBinding::sampled_in_general).
-    const auto index = bindless->add_image(dimension, sampled.get(), VK_IMAGE_LAYOUT_GENERAL, views, sampled_class);
-    if (!index) {
+    // Raw-ABI shaders (every translated shader with BOOTYTRAP_RAW_DESCRIPTORS: 29,216 of 29,216 on 12-04) read RADV's
+    // bytes of the view from the title's heap and never a set 0 index, so a raw view takes none: the open world keeps
+    // more live views than set 0 holds (sp605: 115k at 470 s against 65,536 2D), and each index cost a table write.
+    const auto index = info.raw_descriptors
+                           ? 0u
+                           : bindless->add_image(dimension, sampled.get(), VK_IMAGE_LAYOUT_GENERAL, views, sampled_class);
+    if (!index && !info.raw_descriptors) {
         static auto& full = bootytrap::stats::named("bindless.full");
         full.fetch_add(1, std::memory_order_relaxed);
         log_once("a bindless image array is full; dimension", int(dimension));
-        // Raw-ABI shaders read RADV's bytes of the view from the title's heap, not set 0: the view is kept without a
-        // set 0 index (0, the fallback, for hash-ABI shaders) so raw_write_image still writes it. Returning false
-        // here wrote null descriptors for every view made after the array filled (sp581: from 210 s, 236k views:
-        // missing textures), and made and destroyed the views again at every write.
-        if (!info.raw_descriptors) return false;
+        report_full_bindless();
+        return false;
     }
     // Published views now follow the bindless entry's deferred retirement.
     ImageEntry entry{dimension, index, sampled.release(), storage_view.release(), image.address,
