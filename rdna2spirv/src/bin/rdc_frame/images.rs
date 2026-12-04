@@ -137,7 +137,7 @@ fn clamp_mode(c: u32) -> u32 {
 }
 
 // (bytes per texel, kind): 0 unorm, 1 float, 2 uint, 3 sint, 4 srgb, 5 packed (by format)
-fn format_info(f: u32) -> Option<(usize, u8, usize)> {
+pub fn format_info(f: u32) -> Option<(usize, u8, usize)> {
     // (bytes, kind, channels)
     Some(match f {
         9 => (1, 0, 1),

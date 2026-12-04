@@ -177,6 +177,87 @@ pub fn image(xml: PathBuf, at: u64, id: u64, out: &str, format: Option<u32>) -> 
 }
 
 // the images of a size, largest first, with their formats: the candidates for a frame's final picture
+// The images holding NaN or Inf as of a chunk (0: the frame's start, the state carried in from earlier frames): every
+// image with captured contents and a float format, its first subresource decoded, sorted by the count
+pub fn nan_scan(xml: PathBuf, at: u64) -> Result<(), String> {
+    let zip = xml.with_extension("");
+    let bufdir = PathBuf::from(format!("{}.buffers", zip.display()));
+    let frame: &'static Frame = Box::leak(Box::new(Frame::read(&xml)));
+    let store = std::sync::Arc::new(Store::new(frame, bufdir));
+    store.time.set(at);
+    let images = Images::new(store.clone(), 0);
+    let mut hits = Vec::new();
+    let (mut scanned, mut undecoded) = (0usize, 0usize);
+    for (id, img) in frame.images.iter() {
+        if img.snapshot.is_none() || crate::images::is_int(img.format) {
+            continue;
+        }
+        let Some((w, h, px)) = images.decode_image(*id, img.format) else {
+            undecoded += 1;
+            continue;
+        };
+        scanned += 1;
+        let bad = px.iter().filter(|t| t.iter().any(|c| !c.is_finite())).count();
+        if bad > 0 {
+            hits.push((bad, *id, w, h, img.format, img.extent, img.mips, img.layers));
+        }
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0));
+    println!("{scanned} float images scanned ({undecoded} in formats not decoded); {} hold NaN or Inf:", hits.len());
+    for (bad, id, w, h, fmt, extent, mips, layers) in hits {
+        println!(
+            "{id}: {bad} of {} texels non-finite, {w}x{h} (extent {}x{}x{}) fmt {fmt} mips {mips} layers {layers}",
+            w * h,
+            extent[0],
+            extent[1],
+            extent[2]
+        );
+    }
+    Ok(())
+}
+
+// For the images listed in `list` (the first number of each line: nan-scan output), the other images whose memory
+// ranges overlap theirs: an image sharing its pages is a transient target (its contents at the frame's start are
+// another resource's bytes), one with pages of its own is persistent state carried from frame to frame
+pub fn aliases(xml: PathBuf, list: PathBuf) -> Result<(), String> {
+    let frame = Frame::read(&xml);
+    let span = |id: &u64, img: &crate::model::Image| -> Option<(u64, u64)> {
+        let a = frame.image_address(img)?;
+        let (bpp, ..) = crate::images::format_info(img.format)?;
+        let mut bytes = 0u64;
+        for m in 0..img.mips.max(1) {
+            let d = |x: u32| ((x >> m).max(1)) as u64;
+            bytes += d(img.extent[0]) * d(img.extent[1]) * d(img.extent[2]) * bpp as u64;
+        }
+        let _ = id;
+        Some((a, a + bytes * img.layers.max(1) as u64))
+    };
+    let mut ranges: Vec<(u64, u64, u64)> = frame
+        .images
+        .iter()
+        .filter_map(|(id, img)| span(id, img).map(|(a, b)| (a, b, *id)))
+        .collect();
+    ranges.sort();
+    let text = std::fs::read_to_string(&list).map_err(|e| e.to_string())?;
+    for line in text.lines() {
+        let Some(id) = line.split(':').next().and_then(|v| v.trim().parse::<u64>().ok()) else { continue };
+        let Some(img) = frame.images.get(&id) else { continue };
+        let Some((a, b)) = span(&id, img) else {
+            println!("{id}: no address (dedicated memory or unknown bind); {}", line.split(':').nth(1).unwrap_or("").trim());
+            continue;
+        };
+        let others: Vec<u64> = ranges.iter().filter(|r| r.2 != id && r.0 < b && a < r.1).map(|r| r.2).collect();
+        println!(
+            "{id}: 0x{a:x}..0x{b:x} {}, shares memory with {} images{}{}",
+            if img.bind.is_none() { "sparse" } else { "bound" },
+            others.len(),
+            if others.is_empty() { " (PERSISTENT candidate)" } else { "" },
+            if others.is_empty() { String::new() } else { format!(" e.g. {:?}", &others[..others.len().min(4)]) }
+        );
+    }
+    Ok(())
+}
+
 pub fn list_images(xml: PathBuf, min_width: u32) -> Result<(), String> {
     let frame = Frame::read(&xml);
     let mut v: Vec<_> = frame
