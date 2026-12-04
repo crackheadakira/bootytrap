@@ -15,6 +15,7 @@
 #include <d3d12.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <climits>
 #include <condition_variable>
@@ -507,11 +508,15 @@ public:
         for (unsigned i = 0; i < kReaderThreads; ++i) threads_.emplace_back([this] { loop(); });
     }
 
-    // Runs `task` on a pool thread, in the order posted, and returns at once (a queue's requests: see Queue::run)
-    void post(std::function<void()> task) {
+    // Runs `task` on a pool thread and returns at once (a queue's requests: see Queue::run). Tasks of a higher
+    // DirectStorage queue priority go first, in the order posted within a priority: as one FIFO, a cutscene's
+    // realtime or high-priority reads waited behind thousands of bulk texture reads (sp618: 27-96 ms average,
+    // ~1 s worst, with readers idle half the time; pop-in and characters left in bind pose).
+    void post(std::function<void()> task, int priority) {
+        const std::size_t level = std::size_t(std::clamp(priority + 1, 0, int(kLevels) - 1));
         {
             std::lock_guard lock(mutex_);
-            tasks_.push_back(std::move(task));
+            tasks_[level].push_back(std::move(task));
         }
         wake_.notify_one();
     }
@@ -559,14 +564,19 @@ private:
             {
                 std::unique_lock lock(mutex_);
                 wake_.wait(lock, [&] {
-                    if (!tasks_.empty()) return true;
+                    for (const auto& level : tasks_)
+                        if (!level.empty()) return true;
                     for (Job* j : jobs_)
                         if (j->next.load() < j->n) return (job = j) != nullptr;
                     return false;
                 });
                 if (!job) {
-                    task = std::move(tasks_.front());
-                    tasks_.pop_front();
+                    for (std::size_t l = kLevels; l-- > 0;)
+                        if (!tasks_[l].empty()) {
+                            task = std::move(tasks_[l].front());
+                            tasks_[l].pop_front();
+                            break;
+                        }
                 } else {
                     ++job->helpers;
                 }
@@ -585,7 +595,8 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_, done_;
     std::vector<Job*> jobs_;
-    std::deque<std::function<void()>> tasks_;
+    static constexpr std::size_t kLevels = 4;  // DSTORAGE_PRIORITY_LOW..REALTIME (-1..2)
+    std::array<std::deque<std::function<void()>>, kLevels> tasks_;
     std::vector<std::thread> threads_;
 };
 
@@ -633,7 +644,15 @@ inline void note_run(int kind, std::int64_t ns, std::uint64_t bytes) {
     t[kind]->fetch_add(ns, std::memory_order_relaxed);
     b[kind]->fetch_add(std::int64_t(bytes), std::memory_order_relaxed);
 }
-inline void note_done(std::int64_t latency_ns) {
+inline void note_done(std::int64_t latency_ns, int priority) {
+    static std::atomic<std::int64_t>* const per[4][2] = {
+        {&bootytrap::stats::named("ds.p0.done"), &bootytrap::stats::named("ds.p0.latency_ns")},
+        {&bootytrap::stats::named("ds.p1.done"), &bootytrap::stats::named("ds.p1.latency_ns")},
+        {&bootytrap::stats::named("ds.p2.done"), &bootytrap::stats::named("ds.p2.latency_ns")},
+        {&bootytrap::stats::named("ds.p3.done"), &bootytrap::stats::named("ds.p3.latency_ns")}};
+    const int level = std::clamp(priority + 1, 0, 3);
+    per[level][0]->fetch_add(1, std::memory_order_relaxed);
+    per[level][1]->fetch_add(latency_ns, std::memory_order_relaxed);
     static auto& done = bootytrap::stats::named("ds.done");
     static auto& total = bootytrap::stats::named("ds.latency_ns");
     static auto& slow = bootytrap::stats::named("ds.slow");  // over 100 ms
@@ -651,6 +670,9 @@ class Queue final : public IDStorageQueueX2 {
 public:
     explicit Queue(const DSTORAGE_QUEUE_DESC1& desc) : desc_(desc) {
         error_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        BT_INFO("dstorage", "queue %p: priority %d, capacity %u, source %d, name %s\n", static_cast<void*>(this),
+                int(desc.Priority), unsigned(desc.Capacity), int(desc.SourceType),
+                desc.Name ? desc.Name : "(none)");
         clear_record_locked();
         std::lock_guard lock(stats().mutex);
         auto& p = priority_stats(stats().s, desc_.Priority);
@@ -911,7 +933,17 @@ private:
                 work_.wait(lock, [&] { return submitted_ > 0 || closed_; });
                 if (submitted_ == 0) return;  // closed and drained
                 const bool request = entries_.front().type == Entry::Type::Request;
-                drained_.wait(lock, [&] { return request ? outstanding_ < kParallelBatch : outstanding_ == 0; });
+                {
+                    // DEBUG (census): how often and how long this worker waits before handing on an entry; a
+                    // notification waits for every request before it, which leaves the readers idle meanwhile
+                    static auto& drains = bootytrap::stats::named("ds.notify_drains");
+                    static auto& drain_ns = bootytrap::stats::named("ds.notify_wait_ns");
+                    static auto& full_ns = bootytrap::stats::named("ds.full_wait_ns");
+                    const std::int64_t t0 = bootytrap::stats::now_ns();
+                    if (!request) drains.fetch_add(1, std::memory_order_relaxed);
+                    drained_.wait(lock, [&] { return request ? outstanding_ < kParallelBatch : outstanding_ == 0; });
+                    (request ? full_ns : drain_ns).fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
+                }
                 *e = std::move(entries_.front());
                 entries_.pop_front();
                 --submitted_;
@@ -926,7 +958,7 @@ private:
                     }
                     release_references(*e);
                     finish_one();  // last: Close (and ~Queue) may go on once it returns
-                });
+                }, desc_.Priority);
             } else {
                 {
                     std::lock_guard lock(process_mutex_);
@@ -991,7 +1023,7 @@ private:
                                        e.request.DestinationSize,
                                        static_cast<unsigned long long>((e.request.Options.AsUINT64 >> 1) & 0x7f));
                 if (e.file && e.file_counted) e.file->finish_pending();
-                if (e.enqueued_ns) ds_census::note_done(bootytrap::stats::now_ns() - e.enqueued_ns);
+                if (e.enqueued_ns) ds_census::note_done(bootytrap::stats::now_ns() - e.enqueued_ns, desc_.Priority);
                 if (FAILED(hr) && SUCCEEDED(since_notify_)) since_notify_ = hr;
                 break;
             case Entry::Type::Status:

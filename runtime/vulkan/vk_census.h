@@ -130,6 +130,29 @@ inline void report_loop() {
                     done > last_done ? double(lat - last_lat) / 1e6 / double(done - last_done) : 0.0,
                     double(worst) / 1e6, (long long)(slow - last_slow));
             last_done = done, last_lat = lat, last_slow = slow;
+            // per queue priority (low, normal, high, realtime), and the queue workers' waits
+            static const char* const kPrio[] = {"low", "normal", "high", "realtime"};
+            static std::int64_t last_pd[4] = {}, last_pl[4] = {}, last_drains = 0, last_dwait = 0, last_fwait = 0;
+            std::string prios;
+            for (int k = 0; k < 4; ++k) {
+                const std::string base = "ds.p" + std::to_string(k);
+                const std::int64_t pd = stats::named((base + ".done").c_str()).load(),
+                                   pl = stats::named((base + ".latency_ns").c_str()).load();
+                if (pd > last_pd[k]) {
+                    char one[96];
+                    std::snprintf(one, sizeof(one), " %s %lld at %.1f ms;", kPrio[k], (long long)(pd - last_pd[k]),
+                                  double(pl - last_pl[k]) / 1e6 / double(pd - last_pd[k]));
+                    prios += one;
+                }
+                last_pd[k] = pd, last_pl[k] = pl;
+            }
+            const std::int64_t drains = stats::named("ds.notify_drains").load(),
+                               dwait = stats::named("ds.notify_wait_ns").load(),
+                               fwait = stats::named("ds.full_wait_ns").load();
+            BT_INFO("census", "dstorage by priority:%s notifications %lld (workers waited %.2f s draining, %.2f s at "
+                    "the in-flight cap)\n", prios.empty() ? " none" : prios.c_str(), (long long)(drains - last_drains),
+                    double(dwait - last_dwait) / 1e9, double(fwait - last_fwait) / 1e9);
+            last_drains = drains, last_dwait = dwait, last_fwait = fwait;
         }
     }
 }
