@@ -1,4 +1,6 @@
 // Console pipelines: graphics pipelines from console descriptions, derived pipelines, native compute code.
+#include <mutex>
+#include <set>
 #include "d3d12/xs/proxy.h"
 
 namespace rt::d3d12_xs {
@@ -558,6 +560,31 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
                 BT_INFO("d3d12_xs", "slot 57 VS-less desc %d +0x%02x = 0x%016llx (next 0x%llx) %s\n",
                         dumped.load(), 8 * i, (unsigned long long)v, (unsigned long long)next, peek);
             }
+        }
+    }
+    // DEBUG (BOOTYTRAP_DUMP_PSO=<text>[,<text>...]): the whole register block of console pipelines whose VS or PS
+    // name contains a text, dword by dword, once per name, to compare the state of pipelines that draw and ones that
+    // must not (sp584: occlusion-query boxes, sga_dr_vs_pos + PS_Rage_Untextured, written into scene colour)
+    if (const std::string& wanted = sw::get(sw::DUMP_PSO); !wanted.empty()) {
+        static std::mutex dumped_mutex;
+        static std::set<std::string> dumped_names;
+        const std::string both = vs_name + " " + ps_name;
+        bool hit = false;
+        for (std::size_t at = 0; at <= wanted.size() && !hit;) {
+            const std::size_t end = std::min(wanted.find(',', at), wanted.size());
+            if (end > at && both.find(wanted.substr(at, end - at)) != std::string::npos) hit = true;
+            at = end + 1;
+        }
+        std::lock_guard lock(dumped_mutex);
+        if (hit && dumped_names.insert(both).second) {
+            std::string line;
+            for (std::size_t o = 0; o + 4 <= d.state_size; o += 4) {
+                char cell[24];
+                std::snprintf(cell, sizeof(cell), "%s%03zx:%08x", o % 32 ? " " : "\n  ", o, reg(d, o));
+                line += cell;
+            }
+            BT_INFO("d3d12_xs", "console pipeline %s (state %llu bytes, mesh %d):%s\n", both.c_str(),
+                    (unsigned long long)d.state_size, d.ms && !d.vs ? 1 : 0, line.c_str());
         }
     }
     std::string ms_name;
