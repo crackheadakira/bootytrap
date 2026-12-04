@@ -1941,8 +1941,22 @@ impl<'m> Run<'m> {
                     return Ok(pack(out));
                 }
                 // format loads: the element's components, then DST_SEL (word 3 [11:0], BufferLoadFormat only)
-                let (comps, bits, kind) = buffer_format(format)
-                    .ok_or_else(|| format!("Bootytrap.AMD buffer format {format} is not modelled"))?;
+                // packed 32-bit formats: (bit offset, width) per component, R first
+                let packed: Option<([(u32, u32); 4], char)> = match format {
+                    // 10_10_10_2: R in the high bits; 2_10_10_10: R in the low bits (Vulkan's A2B10G10R10)
+                    44..=49 => Some(([(22, 10), (12, 10), (2, 10), (0, 2)], b"nsuuui"[(format - 44) as usize] as char)),
+                    50..=55 => Some(([(0, 10), (10, 10), (20, 10), (30, 2)], b"nsuuui"[(format - 50) as usize] as char)),
+                    _ => None,
+                };
+                let (comps, bits, kind) = match packed {
+                    Some((_, kind)) => (4, 8, kind),
+                    None => buffer_format(format)
+                        .ok_or_else(|| format!("Bootytrap.AMD buffer format {format} is not modelled"))?,
+                };
+                let layout: Vec<(u32, u32)> = match packed {
+                    Some((l, _)) => l.to_vec(),
+                    None => (0..comps).map(|c| (c * bits, bits)).collect(),
+                };
                 let bytes = (comps * bits / 8) as u64;
                 let mut raw = Vec::new();
                 for k in 0..bytes.div_ceil(4) {
@@ -1953,9 +1967,9 @@ impl<'m> Run<'m> {
                     });
                 }
                 let field = |c: u32| -> u64 {
-                    let bit = c * bits;
+                    let (bit, width) = layout[c as usize];
                     let w0 = raw.get((bit / 32) as usize).copied().unwrap_or(0) as u64;
-                    (w0 >> (bit % 32)) & ((1u64 << bits) - 1)
+                    (w0 >> (bit % 32)) & ((1u64 << width) - 1)
                 };
                 let one: u64 = if kind == 'u' || kind == 'i' { 1 } else { 1.0f32.to_bits() as u64 };
                 let value = |c: u32| -> u64 {
@@ -1963,6 +1977,7 @@ impl<'m> Run<'m> {
                         return if c == 3 { one } else { 0 };
                     }
                     let x = field(c);
+                    let bits = layout[c as usize].1;
                     match kind {
                         'u' => x,
                         'i' => (((x << (64 - bits)) as i64) >> (64 - bits)) as u64 & 0xffff_ffff,
@@ -1990,6 +2005,11 @@ impl<'m> Run<'m> {
                 Ok(pack((0..count).map(|k| Val::S(sel(k))).collect()))
             }
             1 => Err("Bootytrap.AMD BvhIntersectRay is not modelled (translate with the emulated BVH)".into()),
+            // WorkgroupIndex: the linear index of this workgroup (x fastest)
+            9 => {
+                let (w, n) = (self.cfg.workgroup_id, self.cfg.num_workgroups);
+                Ok(Val::S((w[0] + n[0] * (w[1] + n[1] * w[2])) as u64))
+            }
             k => Err(format!("Bootytrap.AMD instruction {k}")),
         }
     }
