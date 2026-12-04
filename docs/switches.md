@@ -107,6 +107,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_RECOPY_CHECK` | flag | `0` | Hash every window page copy to tell GPU writes a recopy overwrites (slow) |
 | `BOOTYTRAP_SHARED_TARGET_ZERO` | flag | `0` | Zero shared render targets' memory at creation (may wipe aliased data) |
 | `BOOTYTRAP_SKIP_DISPATCH` | str | unset | Comma list of pipeline-name substrings (`fspx/<hash> <shader>`): such dispatches are not recorded |
+| `BOOTYTRAP_DUMP_PSO` | str | unset | Comma list of VS/PS name substrings: log the register block of console pipelines using them, once each |
 | `BOOTYTRAP_SLAB_SELFTEST` | flag | `0` | Alias one slab page per placement at two addresses and check reads match writes |
 | `BOOTYTRAP_TABLE_SNAPSHOT` | str | unset | Shader prefixes (comma list): copy bound tables before each matching dispatch |
 | `BOOTYTRAP_WATCH_DESCRIPTOR` | u64 | `0` | Console VA of a descriptor slot (base 0, 0x ok): log every layer write to it |
