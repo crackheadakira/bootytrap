@@ -119,7 +119,7 @@ Replay switches (environment, read by the patched library):
 
 | variable | effect |
 |---|---|
-| `RDOC_INIT_CACHE=<file>` | keep the packed initial contents in that file instead of RAM, read back by range when applied |
+| `RDOC_INIT_CACHE=<file>` | keep the packed initial contents in that file instead of RAM, read back by range when applied; `qrenderdoc.sh` sets it to `<capture>.initcache` (a few GB of disk) unless it is set already |
 | `RDOC_INIT_REPORT=1` | log which initial contents were packed and their sizes |
 
 ## Reading a capture offline: `rdc_frame`
