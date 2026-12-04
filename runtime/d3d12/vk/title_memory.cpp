@@ -7,6 +7,8 @@
 #include "memory/xmem_gpu.h"
 #include <atomic>
 #include <chrono>
+#include <utility>
+#include <vector>
 
 
 namespace rt::d3d12 {
@@ -700,10 +702,40 @@ void slab_selftest() {
         (void)sum;
         return double(kBytes) / double(1 << 20) / s;
     };
-    if (auto* ram = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) {
+    // Random-order reads: a pointer chase through every 64-byte line of 256 MiB in a shuffled order, so neither the
+    // prefetcher nor the TLB helps; ns per read shows the cost of a miss including the page walk (4 KiB mappings)
+    constexpr std::size_t kChaseBytes = std::size_t(256) << 20, kLines = kChaseBytes / 64;
+    const auto chase = [](std::uint8_t* p) {
+        std::vector<std::uint32_t> order(kLines);
+        for (std::size_t i = 0; i < kLines; ++i) order[i] = std::uint32_t(i);
+        std::uint64_t x = 0x9E3779B97F4A7C15ull;
+        for (std::size_t i = kLines - 1; i > 0; --i) {
+            x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+            std::swap(order[i], order[x % (i + 1)]);
+        }
+        for (std::size_t i = 0; i < kLines; ++i)
+            *reinterpret_cast<std::uint64_t*>(p + std::size_t(order[i]) * 64) = std::size_t(order[(i + 1) % kLines]) * 64;
+        constexpr std::size_t kSteps = std::size_t(1) << 22;
+        std::uint64_t at = std::size_t(order[0]) * 64;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < kSteps; ++i) at = *reinterpret_cast<const volatile std::uint64_t*>(p + at);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return at == ~0ull ? 0.0 : s * 1e9 / double(kSteps);
+    };
+    if (auto* ram = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kChaseBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) {
         std::memset(ram, 1, kBytes);
         BT_INFO("title memory", "CPU read speed: ordinary RAM %.0f MiB/s\n", rate(ram));
+        BT_INFO("title memory", "CPU random read: ordinary RAM %.1f ns per read\n", chase(ram));
         VirtualFree(ram, 0, MEM_RELEASE);
+    }
+    {
+        const auto pages = g_slabs.allocate(Placement::gtt, kChaseBytes);
+        auto* region = pages ? static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kChaseBytes, MEM_RESERVE, PAGE_NOACCESS)) : nullptr;
+        if (auto* m = region ? static_cast<std::uint8_t*>(g_slabs.map(*pages, 0, kChaseBytes, region)) : nullptr) {
+            BT_INFO("title memory", "CPU random read: GTT slab %.1f ns per read\n", chase(m));
+            g_slabs.unmap(pages->memory, m, kChaseBytes);
+        }
+        if (pages) g_slabs.free(*pages);
     }
     for (const Placement p : {Placement::vram, Placement::gtt}) {
         const auto pages = g_slabs.allocate(p, kBytes);
