@@ -231,8 +231,27 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
                      pixel ? "fragmentStoresAndAtomics" : "vertexPipelineStoresAndAtomics");
         return E_NOTIMPL;
     }
+    // Dual-source blending (D3D12 allows it on render target 0 only): the second source the pixel shader exports to
+    // MRT1 must be Vulkan's Location 0, Index 1 (dual_source_fragment.h)
+    const auto blend_src1 = [](D3D12_BLEND f) {
+        return f == D3D12_BLEND_SRC1_COLOR || f == D3D12_BLEND_INV_SRC1_COLOR || f == D3D12_BLEND_SRC1_ALPHA ||
+               f == D3D12_BLEND_INV_SRC1_ALPHA;
+    };
+    const D3D12_RENDER_TARGET_BLEND_DESC& rt0 = desc.BlendState.RenderTarget[0];
+    const bool dual_source = rt0.BlendEnable && (blend_src1(rt0.SrcBlend) || blend_src1(rt0.DestBlend) ||
+                                                 blend_src1(rt0.SrcBlendAlpha) || blend_src1(rt0.DestBlendAlpha));
     for (Stage& stage : stages) {
         if (!stage.entry) continue;
+        if (dual_source && stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
+            if (stage.words.empty()) stage.words = library->spirv(*stage.entry);
+            std::vector<std::uint32_t> patched = bootytrap::dual_source_patch_fragment(stage.words);
+            if (!patched.empty()) {
+                stage.words = std::move(patched);
+                stage.patched = true;
+                BT_INFO_FIRST(8, "d3d12", "%s: second blend source moved to Location 0, Index 1 (dual-source "
+                              "blending)\n", stage.entry->name.c_str());
+            }
+        }
         // After the f16 link above, which can also edit the pixel shader's words.
         if (depth24_fragment && stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
             std::string why;

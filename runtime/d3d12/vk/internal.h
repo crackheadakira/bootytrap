@@ -17,6 +17,7 @@
 #include "memory/write_tracker.h"
 #include "d3d12/com/gfx10_descriptors.h"
 #include "d3d12/vk/depth24_fragment.h"
+#include "d3d12/vk/dual_source_fragment.h"
 #include "vulkan/uav_clear.h"
 #include "vulkan/vulkan_bindless.h"
 #include "vulkan/vulkan_unique_handle.h"
