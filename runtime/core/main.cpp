@@ -42,6 +42,7 @@
 #include "diag/copy_heaps.h"
 #include "diag/bvh_probe.h"
 #include "diag/file_watch.h"
+#include "diag/wait_census.h"
 #include "core/window_close.h"
 #include "diag/copy_ledger.h"
 #include "diag/pool_access.h"
@@ -980,6 +981,7 @@ int wmain(int argc, wchar_t** argv) {
         if (run) bootytrap::window_close::install();
         bootytrap::game_patches::install(main_module.base);
         rt::d3d12_xs::install_streamer_hooks(main_module.base);
+        bootytrap::wait_census::install(main_module.base);
         bootytrap::copy_heaps::set_image_base(main_module.base);
         bootytrap::bvh_probe::image() = main_module.base;
         if (run) rt::process::set_command_line(image.filename().wstring(), game_args);
