@@ -421,6 +421,23 @@ fn vertex_stage(
     let mut tris = Vec::new();
     for (di, &[vc, ic, fv, fi]) in draws.iter().enumerate() {
         println!("  draw {di}: {vc} vertices x {ic} instances from vertex {fv}, instance {fi}");
+        // an indexed draw: each position's vertex from the index buffer (fv = the first index)
+        let index_of: Vec<u32> = match d.indexed {
+            Some((b, off, wide, vo)) => {
+                let bytes = if wide { 4 } else { 2 };
+                let first = off + fv as u64 * bytes;
+                let dw = crate::run::args(frame, store, gpu, b, first & !3, ((vc as u64 * bytes + 7) / 4) as usize);
+                (0..vc as u64)
+                    .map(|k| {
+                        let byte = (first & 3) + k * bytes;
+                        let w = dw.get((byte / 4) as usize).copied().unwrap_or(0);
+                        let i = if wide { w } else { (w >> ((byte & 2) * 8)) & 0xffff };
+                        (i as i64 + vo as i64) as u32
+                    })
+                    .collect()
+            }
+            None => (0..vc).map(|v| fv + v).collect(),
+        };
         // one lane per (instance, vertex), 64 lanes a run
         let pairs: Vec<(u32, u32)> = (0..ic).flat_map(|i| (0..vc).map(move |v| (i, v))).collect();
         let runs = pairs.len().div_ceil(64) as u32;
@@ -436,11 +453,11 @@ fn vertex_stage(
                 let lane = lane as u32;
                 for i in vs_io.iter().filter(|i| !i.output) {
                     let v = match i.builtin {
-                        Some(BI_VERTEX_INDEX) => fv + vert,
+                        Some(BI_VERTEX_INDEX) => index_of[vert as usize],
                         Some(BI_INSTANCE_INDEX) => fi + inst,
                         // InstanceIndex relative (4425 BaseInstance), BaseVertex, DrawIndex
                         Some(4425) => fi,
-                        Some(4424) => fv,
+                        Some(4424) => d.indexed.map_or(fv, |x| x.3 as u32),
                         Some(4426) => di as u32,
                         _ => continue,
                     };
@@ -483,7 +500,7 @@ fn vertex_stage(
         // per instance: a strip for 4 vertices (a quad), else a triangle list
         for i in 0..ic as usize {
             let b = base + i * vc as usize;
-            if vc == 4 {
+            if vc == 4 && d.indexed.is_none() {
                 tris.push([b, b + 1, b + 2]);
                 tris.push([b + 2, b + 1, b + 3]);
             } else {

@@ -1881,10 +1881,13 @@ impl<'m> Run<'m> {
                 let d = words(self.get(l, w[4])?)?;
                 let off = self.s(l, w[5])?;
                 let base = vsharp_base(&d);
+                // the range in bytes: num_records, times the stride when the V# has one
+                let stride = ((d[1] >> 16) & 0x3fff) as u64;
+                let range = d[2] as u64 * stride.max(1);
                 let mut out = Vec::new();
                 for k in 0..count as u64 {
                     let o = off.wrapping_add(4 * k) & !3;
-                    out.push(if o + 4 <= d[2] as u64 { self.dword(l, base + o)? } else { Val::S(0) });
+                    out.push(if o + 4 <= range { self.dword(l, base + o)? } else { Val::S(0) });
                 }
                 Ok(pack(out))
             }
