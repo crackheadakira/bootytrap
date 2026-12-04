@@ -61,7 +61,9 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
     p.colors.assign(pipeline->color_formats.size(), {});
     // A console pipeline takes its formats from the views it draws to: an RTV's own format where it names one
     // (sp25: an A8_UNORM target's A8_UNORM_KHR view on R8_UNORM storage, Scaleform's gradient mask).
-    std::vector<VkFormat> target_formats(p.colors.size(), VK_FORMAT_UNDEFINED);
+    // Per-thread scratch, refilled per draw: a fresh vector here and below was an allocation per draw (sp650)
+    static thread_local std::vector<VkFormat> target_formats, variant_colors;
+    target_formats.assign(p.colors.size(), VK_FORMAT_UNDEFINED);
     const std::uint32_t render_target_count = draw.views ? draw.views->render_target_count : 0;
     for (std::size_t slot = 0; slot < render_target_count && slot < p.colors.size(); ++slot) {
         const TargetView& target = draw.views->render_targets[slot];
@@ -116,7 +118,8 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
     // Slots the pipeline has a format for but the draw leaves unbound take a variant whose format there is
     // VK_FORMAT_UNDEFINED: D3D12 discards those writes, Vulkan wants the formats to match the attachments.
     if (pipeline->formats_from_targets) {
-        std::vector<VkFormat> colors(p.colors.size(), VK_FORMAT_UNDEFINED);
+        std::vector<VkFormat>& colors = variant_colors;
+        colors.assign(p.colors.size(), VK_FORMAT_UNDEFINED);
         for (std::size_t slot = 0; slot < p.colors.size(); ++slot)
             if (p.colors[slot].id) colors[slot] = target_formats[slot];
         const VkFormat depth = p.depth.id ? p.depth.binding.format : VK_FORMAT_UNDEFINED;
@@ -143,7 +146,8 @@ ReplayResult prepare_draw(const Draw& draw, Resolve&& resolve, const ReplayFunct
     if (!pipeline->formats_from_targets && !draw.mesh && draw.topology == kRectListTopology) {
         // A RECTLIST draw on a pipeline with its own formats: its formats, unbound slots undefined, with the rectangle
         // geometry shader (format_variant)
-        std::vector<VkFormat> colors(pipeline->color_formats);
+        std::vector<VkFormat>& colors = variant_colors;
+        colors.assign(pipeline->color_formats.begin(), pipeline->color_formats.end());
         for (std::size_t slot = 0; slot < colors.size() && slot < p.colors.size(); ++slot)
             if (!p.colors[slot].id) colors[slot] = VK_FORMAT_UNDEFINED;
         const bool depth = pipeline->depth_format != VK_FORMAT_UNDEFINED && p.depth.id;

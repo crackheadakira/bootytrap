@@ -106,6 +106,39 @@ struct Prepared {
     VkBuffer memory_src = VK_NULL_HANDLE, memory_dst = VK_NULL_HANDLE;  // CopyMemory: where its VAs land
     VkDeviceSize memory_src_offset = 0, memory_dst_offset = 0;
     VkAccelerationStructureKHR accel_src = VK_NULL_HANDLE;
+
+    // Back to a default entry, keeping the vectors' storage: prepare refills every command's entry on every
+    // ExecuteCommandLists, and destroying and copying them was a share of its time (sp650). A vector member not
+    // listed here is still reset, only without its storage kept.
+    void reset() {
+        auto v0 = std::move(predicated_copy);
+        auto v1 = std::move(rects);
+        auto v2 = std::move(buffer_copies);
+        auto v3 = std::move(buffer_image_copies);
+        auto v4 = std::move(tile_rows);
+        auto v5 = std::move(image_copies);
+        auto v6 = std::move(depth24_parts);
+        auto v7 = std::move(staged_reads);
+        auto v8 = std::move(staged_writes);
+        auto v9 = std::move(discards);
+        auto v10 = std::move(fills);
+        *this = Prepared{};
+        const auto keep = [](auto& member, auto& storage) {
+            storage.clear();
+            member = std::move(storage);
+        };
+        keep(predicated_copy, v0);
+        keep(rects, v1);
+        keep(buffer_copies, v2);
+        keep(buffer_image_copies, v3);
+        keep(tile_rows, v4);
+        keep(image_copies, v5);
+        keep(depth24_parts, v6);
+        keep(staged_reads, v7);
+        keep(staged_writes, v8);
+        keep(discards, v9);
+        keep(fills, v10);
+    }
 };
 
 inline constexpr std::size_t max_render_targets = 8;  // D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT
