@@ -1167,7 +1167,7 @@ HRESULT create_in_place_title_texture(ID3D12Device* real, const D3D12_RESOURCE_D
     }
     if (!size || !(bootytrap::pool_roles::in_gpu_view(va, size) || title_slab_backed(va, size)))
         return refuse_linear("memory not in the GPU view or on a slab");
-    const HRESULT hr = d3d12::create_in_place_texture(real, desc, swizzle, va, riid, out, pitch);
+    const HRESULT hr = d3d12::create_in_place_texture(real, desc, swizzle, va, riid, out, pitch, linear ? 0 : size);
     if (FAILED(hr)) refuse_linear("refused by the layer");
     static std::atomic<std::uint64_t> made{0}, refused{0};
     const std::uint64_t n = (SUCCEEDED(hr) ? made : refused).fetch_add(1, std::memory_order_relaxed) + 1;

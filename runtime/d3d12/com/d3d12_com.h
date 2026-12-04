@@ -266,9 +266,12 @@ bool device_supports_ray_tracing(ID3D12Device* device);
 HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const D3D12_RESOURCE_DESC& desc,
                                       REFIID riid, void** out);
 // A title texture in the console's layout sampled in place at its console address (Resource::create_in_place_image).
-// Swizzle mode 0: a linear one, refused unless the driver's row pitch is `linear_pitch`, the console's
+// Swizzle mode 0: a linear one, refused unless the driver's row pitch is `linear_pitch`, the console's. A tiled one is
+// refused when the driver's size differs from `console_size` (the console's own layout of its mips): its mips would be
+// read from other places.
 HRESULT create_in_place_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle,
-                                std::uint64_t va, REFIID riid, void** out, std::uint64_t linear_pitch = 0);
+                                std::uint64_t va, REFIID riid, void** out, std::uint64_t linear_pitch = 0,
+                                std::uint64_t console_size = 0);
 // Gives a layer texture its console address (what its GetGPUVirtualAddress returns), for device slot 127.
 void set_resource_title_va(ID3D12Resource* resource, std::uint64_t va);
 // The VkAccelerationStructureKHR registered for `va` on `device`, or VK_NULL_HANDLE. For tests.

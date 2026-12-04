@@ -291,13 +291,14 @@ HRESULT create_buffer_at_host_address(ID3D12Device* device, void* address, const
 }
 
 HRESULT create_in_place_texture(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle,
-                                std::uint64_t va, REFIID riid, void** out, std::uint64_t linear_pitch) {
+                                std::uint64_t va, REFIID riid, void** out, std::uint64_t linear_pitch,
+                                std::uint64_t console_size) {
     if (out) *out = nullptr;
     if (!device || !out) return E_POINTER;
     ID3D12Device* real = rt::d3d12_xs::device_proxy_real_device(device);
     auto* d = Device::from<Device>(real ? real : device);
     if (!d) return E_NOTIMPL;
-    return d->create_in_place_texture(desc, swizzle, va, riid, out, linear_pitch);
+    return d->create_in_place_texture(desc, swizzle, va, riid, out, linear_pitch, console_size);
 }
 
 // A layer texture's console address (Resource::set_title_va), for device slot 127's committed textures.

@@ -887,7 +887,8 @@ constexpr auto kInPlaceBindType = static_cast<VkStructureType>(0x42545403);
 constexpr VkDeviceSize kInPlaceMemoryBytes = 0x10000;
 }  // namespace
 
-HRESULT Resource::create_in_place_image(std::uint32_t swizzle, std::uint64_t va, std::uint64_t linear_pitch) {
+HRESULT Resource::create_in_place_image(std::uint32_t swizzle, std::uint64_t va, std::uint64_t linear_pitch,
+                                        std::uint64_t console_size) {
     auto& vk = device_.context->vk;
     const Format format = device_.texture_format(desc_);
     // Bytes the title wrote that the image reads as they are: no emulated format and no depth
@@ -938,6 +939,24 @@ HRESULT Resource::create_in_place_image(std::uint32_t swizzle, std::uint64_t va,
             vk.vkDestroyImage(device_.info.device, image, nullptr);
             return E_NOTIMPL;
         }
+    }
+    // A tiled image whose size differs from the console's lays its mips out differently (sp584: dark 8 px blocks in
+    // the albedo of skin and walls): the copy path detiles it with the console's own layout instead
+    static const bool size_check = sw::get(sw::TEXTURES_IN_PLACE_SIZE_CHECK);
+    const auto aligned = [&](std::uint64_t n) {
+        const std::uint64_t a = requirements.alignment ? requirements.alignment : 1;
+        return (n + a - 1) / a * a;
+    };
+    if (size_check && !linear && console_size && aligned(requirements.size) != aligned(console_size)) {
+        static std::atomic<std::uint32_t> refused{0};
+        const std::uint32_t n = refused.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0)
+            BT_INFO("d3d12", "in-place title texture %llux%ux%u format %d mips %u swizzle %u refused: driver size %llu, "
+                    "console %llu (%u so far)\n", (unsigned long long)desc_.Width, desc_.Height,
+                    unsigned(desc_.DepthOrArraySize), int(format.format), unsigned(desc_.MipLevels), swizzle,
+                    (unsigned long long)requirements.size, (unsigned long long)console_size, n);
+        vk.vkDestroyImage(device_.info.device, image, nullptr);
+        return E_NOTIMPL;
     }
     // Past the end of the stand-in memory: a driver that ignores InPlaceBind refuses the bind
     InPlaceBind at{kInPlaceBindType, nullptr, window.buffers[std::size_t(buffer)], offset};
