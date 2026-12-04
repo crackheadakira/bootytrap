@@ -111,7 +111,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_SKIP_DISPATCH` | str | unset | Comma list of pipeline-name substrings: such dispatches are not recorded |
 | `BOOTYTRAP_SLAB_SELFTEST` | flag | `0` | Alias one slab page per placement at two addresses and check reads match writes |
 | `BOOTYTRAP_TABLE_SNAPSHOT` | str | unset | Shader prefixes (comma list): copy bound tables before each matching dispatch |
-| `BOOTYTRAP_WAIT_CENSUS` | flag | `0` | Time the title's waits by call site and log every 10 s which waited longest and which title code woke them |
+| `BOOTYTRAP_WAIT_CENSUS` | flag | `0` | Time the title's waits by call site and log every 10 s which waited longest and which title code woke them, its contended locks with their last taker, and the scene draw-list builder's time per call |
 | `BOOTYTRAP_WATCH_DESCRIPTOR` | u64 | `0` | Console VA of a descriptor slot (base 0, 0x ok): log every layer write to it |
 | `BOOTYTRAP_WATCH_GEN` | flag | `0` | Log each call of the title's procedural texture generator |
 | `BOOTYTRAP_WATCH_IMAGES` | flag | `0` | Log Releases of the title's CPU image objects that are no longer alive |
