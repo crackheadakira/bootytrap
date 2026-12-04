@@ -1,6 +1,8 @@
 // The device's objects other than Device: descriptor heaps, resources, heaps, root signatures, pipeline states.
 #pragma once
 
+#include <array>
+
 #include "d3d12/vk/device_state.h"
 
 namespace rt::d3d12 {
@@ -873,6 +875,11 @@ private:
     std::mutex variants_mutex_;
     std::map<std::uint32_t, VkPipeline> variants_;
     std::map<std::vector<std::uint32_t>, VkPipeline> format_variants_;
+    // The last format_variant key and its pipeline: most draws of a pipeline repeat its previous draw's formats, and
+    // building the map's vector key for each draw was a share of replay's prepare (sp650)
+    std::array<std::uint32_t, 12> last_format_key_{};
+    std::size_t last_format_key_size_ = 0;
+    VkPipeline last_format_pipeline_ = VK_NULL_HANDLE;
     // Graphics pipeline libraries (link_formats), under lib_mutex_
     mutable std::mutex lib_mutex_;
     mutable bool shader_libs_built_ = false, libs_failed_ = false;

@@ -331,7 +331,10 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     if (list.queries_open()) return ReplayResult::invalid_query;  // a Vulkan query must end in its command buffer
     const auto commands = list.commands();
     out.list = &list;
-    out.commands.assign(commands.size(), {});
+    // Each entry reset in place (Prepared::reset keeps its vectors' storage): assign(n, {}) destroyed and copied them all
+    if (out.commands.size() > commands.size()) out.commands.resize(commands.size());
+    for (auto& entry : out.commands) entry.reset();
+    out.commands.resize(commands.size());
     out.draw_count = 0;
     out.queries.clear();
     out.segment_pool = VK_NULL_HANDLE;

@@ -1,4 +1,6 @@
 // Graphics pipeline creation and its per-format variants.
+#include <algorithm>
+#include <array>
 #include <mutex>
 #include <unordered_set>
 #include "d3d12/vk/device.h"
@@ -1221,18 +1223,37 @@ VkPipeline PipelineState::build_formats(const std::vector<VkFormat>& colors, VkF
 
 VkPipeline PipelineState::format_variant(const std::vector<VkFormat>& colors, VkFormat depth, VkImageAspectFlags aspects,
                                          bool quad_mask, bool rect) {
+    std::array<std::uint32_t, 12> packed{};
+    std::size_t n = 0;
+    if (colors.size() + 4 <= packed.size()) {
+        for (const VkFormat c : colors) packed[n++] = std::uint32_t(c);
+        packed[n++] = std::uint32_t(depth);
+        packed[n++] = std::uint32_t(aspects);
+        packed[n++] = quad_mask;
+        packed[n++] = rect;
+    }
+    std::lock_guard lock(variants_mutex_);
+    if (n && n == last_format_key_size_ && std::equal(packed.begin(), packed.begin() + n, last_format_key_.begin()))
+        return last_format_pipeline_;
     std::vector<std::uint32_t> key(colors.begin(), colors.end());
     key.push_back(std::uint32_t(depth));
     key.push_back(std::uint32_t(aspects));
     key.push_back(quad_mask);
     key.push_back(rect);
-    std::lock_guard lock(variants_mutex_);
-    if (const auto it = format_variants_.find(key); it != format_variants_.end()) return it->second;
+    const auto remember = [&](VkPipeline pipeline) {
+        if (n && pipeline) {
+            last_format_key_ = packed;
+            last_format_key_size_ = n;
+            last_format_pipeline_ = pipeline;
+        }
+        return pipeline;
+    };
+    if (const auto it = format_variants_.find(key); it != format_variants_.end()) return remember(it->second);
     VkPipeline pipeline = build_formats(colors, depth, aspects, quad_mask, rect);
     if (!pipeline && rect) pipeline = build_formats(colors, depth, aspects, quad_mask);  // as triangles, noted
     if (!pipeline) log_once("a console pipeline could not be built for the bound formats; colour 0", int(colors.empty() ? 0 : colors[0]));
     format_variants_.emplace(std::move(key), pipeline);
-    return pipeline;
+    return remember(pipeline);
 }
 
 VkPipeline PipelineState::variant(std::uint32_t unbound) {
