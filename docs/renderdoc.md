@@ -105,8 +105,10 @@ Before capturing:
 tools/renderdoc/qrenderdoc.sh captures/<name>/rdc/<capture>.rdc
 ```
 
-This runs the system `qrenderdoc` (1.46, the same ABI) with `LD_LIBRARY_PATH` pointing at the patched library. The
-stock library cannot load our captures: it does not know the placed-map and host-import chunks.
+This runs the system `qrenderdoc` (1.46, the same ABI) with `LD_LIBRARY_PATH` pointing at the patched library, on the
+patched RADV the game runs on (`VK_ICD_FILENAMES`, as `runs/run-game.sh` sets it). The stock library cannot load our
+captures: it does not know the placed-map and host-import chunks. The system Mesa cannot replay them: it sizes the
+in-place title textures in its own layout ("Trying to bind 2D image … the reported size … won't fit").
 
 `RENDERDOC_TREE` names the patched tree if it is not `~/Games/leonida-work/renderdoc`.
 
