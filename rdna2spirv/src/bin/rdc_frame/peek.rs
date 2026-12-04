@@ -95,6 +95,43 @@ pub fn dump(xml: PathBuf, at: u64, addr: u64, dwords: u64) -> Result<(), String>
     Ok(())
 }
 
+// dump for many places in one load: each line of `list` is "<chunk> <GPU address hex> <dwords>"; prints one line of
+// hex words per entry, "<chunk> <address>: w0 w1 ..." ("--------" where nothing backs a dword)
+pub fn dump_list(xml: PathBuf, list: PathBuf) -> Result<(), String> {
+    let zip = xml.with_extension("");
+    let bufdir = PathBuf::from(format!("{}.buffers", zip.display()));
+    let frame: &'static Frame = Box::leak(Box::new(Frame::read(&xml)));
+    let store = Store::new(frame, bufdir);
+    let text = std::fs::read_to_string(&list).map_err(|e| format!("{}: {e}", list.display()))?;
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let (Some(at), Some(addr), Some(n)) = (
+            f.first().and_then(|v| v.parse::<u64>().ok()),
+            f.get(1).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
+            f.get(2).and_then(|v| v.parse::<u64>().ok()),
+        ) else {
+            continue;
+        };
+        store.time.set(at);
+        let words: Vec<String> = (0..n)
+            .map(|i| store.word(addr + 4 * i).map_or("--------".into(), |w| format!("{w:08x}")))
+            .collect();
+        let backing = store
+            .locate(addr)
+            .map_or("unmapped".to_string(), |(m, o)| format!("memory {m} +{o:#x}"));
+        println!("{at} {addr:#x}: {} [{backing}]", words.join(" "));
+    }
+    let missing = store.missing.lock().unwrap();
+    if !missing.is_empty() {
+        let list: Vec<String> = missing.iter().map(|b| b.to_string()).collect();
+        eprintln!(
+            "snapshots left out of the export (read as zero), keep them with RDOC_SD_BUFFER_KEEP={}",
+            list.join(",")
+        );
+    }
+    Ok(())
+}
+
 // an image as the capture holds it at a chunk (mip 0, layer 0), as a PPM: HDR tone-mapped v / (1 + v), sRGB and
 // UNORM as stored, integer formats as their low byte
 pub fn image(xml: PathBuf, at: u64, id: u64, out: &str, format: Option<u32>) -> Result<(), String> {

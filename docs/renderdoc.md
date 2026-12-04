@@ -145,6 +145,7 @@ cargo build --release --bin rdc_frame --features gpu     # also: --gpu, --gpu-ca
 | `rdc_frame replay <frame.zip.xml> <chunk>[,<chunk>…] [--groups A-B] [--wave 32\|64] [--trace ID,ID] [--max-steps N] [--save STATE] [--load STATE]` | runs the dispatches and draws at those chunk indices in the interpreter, in order, from the frame's state |
 | `rdc_frame peek <frame.zip.xml> <chunk> <console VA hex> [descriptors]` | 32-byte descriptors at a console VA as of a chunk, each looked up in the descriptor hash table |
 | `rdc_frame dump <frame.zip.xml> <chunk> <GPU address hex> [dwords]` | memory at a GPU address as of a chunk (capture contents and CPU writes; no replayed GPU writes) |
+| `rdc_frame dump-list <frame.zip.xml> <list>` | the same for many places in one load: list lines `<chunk> <GPU address hex> <dwords>`; each output line names the backing memory, and snapshots dropped from the export are listed at the end |
 
 More on `replay`:
 - `--save` / `--load` hand the replayed memory to a later run.
