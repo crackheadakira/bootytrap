@@ -96,6 +96,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_DRAW_PROBE_BYTES` | u64 | `256` | Bytes each DRAW_PROBE range covers (multiple of 16, 256..65536) |
 | `BOOTYTRAP_DRAW_PROBE_DUMP` | str | unset | Dump probed draws' ranges and textures under CAPTURE_DIR/drawprobe: 1 = first, all |
 | `BOOTYTRAP_DRAW_STATS` | flag | `0` | Pipeline-statistics query around each draw, tallied per pipeline |
+| `BOOTYTRAP_DUMP_PSO` | str | unset | Comma list of VS/PS name substrings: log the register block of console pipelines using them, once each |
 | `BOOTYTRAP_FIND_VA` | hex | unset | Hex address: log draws/dispatches/targets whose bindings cover it |
 | `BOOTYTRAP_MESH_CAPTURE` | flag | `0` | Give probed mesh draws a capture buffer address in user-data slots 30-31 |
 | `BOOTYTRAP_PIPE_CULL_NONE` | str | unset | Shader-name parts (comma list): matching pipelines cull no faces |
@@ -106,8 +107,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_PROBE_SPIN` | str | unset | SPIR-V file of a spinning compute shader dispatched to test wave dumps, then exit |
 | `BOOTYTRAP_RECOPY_CHECK` | flag | `0` | Hash every window page copy to tell GPU writes a recopy overwrites (slow) |
 | `BOOTYTRAP_SHARED_TARGET_ZERO` | flag | `0` | Zero shared render targets' memory at creation (may wipe aliased data) |
-| `BOOTYTRAP_SKIP_DISPATCH` | str | unset | Comma list of pipeline-name substrings (`fspx/<hash> <shader>`): such dispatches are not recorded |
-| `BOOTYTRAP_DUMP_PSO` | str | unset | Comma list of VS/PS name substrings: log the register block of console pipelines using them, once each |
+| `BOOTYTRAP_SKIP_DISPATCH` | str | unset | Comma list of pipeline-name substrings: such dispatches are not recorded |
 | `BOOTYTRAP_SLAB_SELFTEST` | flag | `0` | Alias one slab page per placement at two addresses and check reads match writes |
 | `BOOTYTRAP_TABLE_SNAPSHOT` | str | unset | Shader prefixes (comma list): copy bound tables before each matching dispatch |
 | `BOOTYTRAP_WATCH_DESCRIPTOR` | u64 | `0` | Console VA of a descriptor slot (base 0, 0x ok): log every layer write to it |
@@ -126,7 +126,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_ARENA_LOG` | flag | `0` | Log one line per arena VA handed out |
 | `BOOTYTRAP_ARENA_MB` | u64 | `256` | GPU address arena size in MiB (16..4095, capped by device limits) |
 | `BOOTYTRAP_BVH_COHERENT` | flag | `1` | bvh/ root UAV pages over slot 31 bound to title memory, not copied (0 keeps copies) |
-| `BOOTYTRAP_GPU_VISIBLE_ONLY` | flag | `0` | Sync a guessed GPU read (table buffer, root view, referenced CPU page) only from memory the console GPU could see: XMEM_GRAPHICS reservations, graphics XMemAlloc types, the layer's own memory (GDK: VirtualAlloc, CPU heap and the image are not in the GPU page tables) |
+| `BOOTYTRAP_GPU_VISIBLE_ONLY` | flag | `1` | Sync a guessed GPU read (table buffer, root view, referenced CPU page) only from memory the console GPU could see: XMEM_GRAPHICS reservations, graphics XMemAlloc types, the layer's own memory (GDK: VirtualAlloc, CPU heap and the image are not in the GPU page tables) |
 | `BOOTYTRAP_HEAP_DIRECT` | flag | `1` | Bind placed heaps' arena pages to their title slab pages, nothing copied (0 off) |
 | `BOOTYTRAP_HEAP_SHADOW_TRACK` | flag | `1` | Direct heaps' shadows take the title's own descriptor writes (write tracker); 0: layer writes only |
 | `BOOTYTRAP_HOST_IMPORT` | flag | `0` | Import title pages as host-pointer buffers instead of mirroring them |
@@ -134,18 +134,18 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_PAGE_HAZARD` | flag | `1` | Slot-31 page maps without NO_HAZARD wait for prior GPU work before binding |
 | `BOOTYTRAP_PAGE_HAZARD_ALL` | flag | `0` | With PAGE_HAZARD: every page of such a map waits, not only the pages that replace or remove an existing mapping |
 | `BOOTYTRAP_POOL_CPU_WRITES` | flag | `1` | Watch the title's CPU writes to streaming pool pages the GPU also reads (read-only guards on the CPU view), so the window copies and GPU-view title textures follow them (Bink's movie frames; memory/pool_writes.h) |
-| `BOOTYTRAP_POOL_SLABS` | str | unset | Streaming pool pages in GPU memory slabs, backed when the title takes them and bound into the window directly (memory/pool_roles.h): gtt = all in GTT, roles = every page the CPU maps in GTT, GPU-only pages in VRAM, roles-vram = roles with CPU+GPU pages in VRAM (DEBUG: Bink reads them back slowly); empty: one RAM section, copied for the GPU |
-| `BOOTYTRAP_RAW_DESCRIPTORS` | flag | `0` | Write RADV's own hardware descriptors (VK_EXT_descriptor_buffer's vkGetDescriptorEXT) into the game's descriptor heap slots for image views and samplers, instead of synthetic T#/S# (old-ABI shaders then miss them in the hash table: use with a --shader-profile raw corpus); shaders translated with --raw-descriptors read them as the console does (needs the patched RADV, Bootytrap.AMD opcodes 2/3, and RADV_DEBUG=nofmask) |
+| `BOOTYTRAP_POOL_SLABS` | str | `roles` | Streaming pool pages in GPU memory slabs, backed when the title takes them and bound into the window directly (memory/pool_roles.h): gtt = all in GTT, roles = every page the CPU maps in GTT, GPU-only pages in VRAM, roles-vram = roles with CPU+GPU pages in VRAM (DEBUG: Bink reads them back slowly); off: one RAM section, copied for the GPU |
+| `BOOTYTRAP_RAW_DESCRIPTORS` | flag | `1` | Write RADV's own hardware descriptors (VK_EXT_descriptor_buffer's vkGetDescriptorEXT) into the game's descriptor heap slots for image views and samplers, instead of synthetic T#/S# (old-ABI shaders then miss them in the hash table: use with a --shader-profile raw corpus); shaders translated with --raw-descriptors read them as the console does (needs the patched RADV, Bootytrap.AMD opcodes 2/3, and RADV_DEBUG=nofmask) |
 | `BOOTYTRAP_RETIRED_KEYS_ALIAS` | flag | `0` | A title texture replaced at its address keeps its T# keys, pointed at the replacement (the console T# reads what is there now) |
 | `BOOTYTRAP_ROOT_VIEW_CLIP` | flag | `0` | Copy for a root view or a table's buffer descriptor only the title memory at its VA (cut at the allocation's end), not a flat 64 KiB / 4 MiB |
-| `BOOTYTRAP_ROOT_VIEW_DEFER` | flag | `0` | Sync a root CBV/SRV/UAV at the next draw or dispatch, only when the root signature bound then declares it, not when it is set |
+| `BOOTYTRAP_ROOT_VIEW_DEFER` | flag | `1` | Sync a root CBV/SRV/UAV at the next draw or dispatch, only when the root signature bound then declares it, not when it is set |
 | `BOOTYTRAP_SHARED_TARGETS` | flag | `1` | GPU-written textures on slab pages share them (0: own memory) |
 | `BOOTYTRAP_SLAB_HEAPS` | str | unset | gtt: put every title memory slab in GTT (default: coherent in GTT, rest in VRAM) |
 | `BOOTYTRAP_SPARSE_TEXTURES` | flag | `1` | Make qualifying title textures sparse images bound page by page |
-| `BOOTYTRAP_TABLE_BUFFERS_EXACT` | flag | `0` | With TABLE_EXTENTS_EXACT: decode a table's buffer descriptors only at the offsets its pipelines load as V#s (index table_buffers); every slot where that is unknown |
-| `BOOTYTRAP_TABLE_EXTENTS_EXACT` | flag | `0` | Copy a bound descriptor table as far as the shaders that use it read (index table_extents), the 64-descriptor floor only where that is unknown |
-| `BOOTYTRAP_TEXTURES_IN_PLACE` | flag | `0` | Sample title textures in the console's own tiling where the title put them, with no copy (needs BOOTYTRAP_POOL_SLABS or title memory slabs under them, patches/mesa/0001 and, under Wine, patches/wine/0004); refused shapes and formats are copied as before |
-| `BOOTYTRAP_TEXTURES_IN_PLACE_MIPS` | flag | `1` | With TEXTURES_IN_PLACE: mipmapped title textures in place too; `0` copies them (tests the console mip-tail layout against RADV's) |
+| `BOOTYTRAP_TABLE_BUFFERS_EXACT` | flag | `1` | With TABLE_EXTENTS_EXACT: decode a table's buffer descriptors only at the offsets its pipelines load as V#s (index table_buffers); every slot where that is unknown |
+| `BOOTYTRAP_TABLE_EXTENTS_EXACT` | flag | `1` | Copy a bound descriptor table as far as the shaders that use it read (index table_extents), the 64-descriptor floor only where that is unknown |
+| `BOOTYTRAP_TEXTURES_IN_PLACE` | flag | `1` | Sample title textures in the console's own tiling where the title put them, with no copy (needs BOOTYTRAP_POOL_SLABS or title memory slabs under them, patches/mesa/0001 and, under Wine, patches/wine/0004); refused shapes and formats are copied as before |
+| `BOOTYTRAP_TEXTURES_IN_PLACE_MIPS` | flag | `1` | With TEXTURES_IN_PLACE: mipmapped title textures in place too; 0 copies them (tests the console mip-tail layout against RADV's) |
 | `BOOTYTRAP_TEXTURES_IN_PLACE_SIZE_CHECK` | flag | `1` | With TEXTURES_IN_PLACE: a tiled title texture whose driver size differs from the console's is copied, not sampled in place (its mips would be read from other places) |
 | `BOOTYTRAP_TITLE_COPIES` | flag | `0` | Ignore title memory slabs for copies: keep every copy path as before the slabs |
 | `BOOTYTRAP_TITLE_KEEP_LIVE_ALIASES` | flag | `0` | Keep a slot 70 texture another one is placed into while a live texture object holds its block (aliases: VRAM grows) |
