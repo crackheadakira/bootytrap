@@ -145,6 +145,7 @@ SWITCH(TITLE_RESIDENT_OVERLAP, flag, "1", memory, "Slot 70 title textures overla
 SWITCH(RETIRED_KEYS_ALIAS, flag, "0", memory, "A title texture replaced at its address keeps its T# keys, pointed at the replacement (the console T# reads what is there now)")
 SWITCH(SHARED_TARGETS, flag, "1", memory, "GPU-written textures on slab pages share them (0: own memory)")
 SWITCH(SLAB_HEAPS, str, "", memory, "gtt: put every title memory slab in GTT (default: coherent in GTT, rest in VRAM)")
+SWITCH(SLAB_PHYSICAL, str, "", memory, "gtt: back physical pages outside the streaming pool (the title's transient memory, 0x280) in GTT, not VRAM: the CPU reads some of them (sp642 IBS: draw-list builder loads there at ~17k cycles)")
 SWITCH(SPARSE_TEXTURES, flag, "1", memory, "Make qualifying title textures sparse images bound page by page")
 SWITCH(TITLE_COPIES, flag, "0", memory, "Ignore title memory slabs for copies: keep every copy path as before the slabs")
 SWITCH(TITLE_SLABS, flag, "1", memory, "Put GPU-visible title memory in GPU memory slabs (0: sections and private pages)")

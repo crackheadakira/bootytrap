@@ -1165,7 +1165,10 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
         }
         const ULONG64 bytes = static_cast<ULONG64>(rest) * physical::kPage;
         rt::xmem::SlabRun run;
-        if (slab && g_slabs.allocate(rt::xmem::SlabPlacement::vram, bytes, run)) {
+        // BOOTYTRAP_SLAB_PHYSICAL=gtt: in GTT, where the CPU reads them at RAM speed (VRAM: ~25 MiB/s over the BAR)
+        static const bool physical_gtt = bootytrap::sw::get(bootytrap::sw::SLAB_PHYSICAL) == "gtt";
+        const auto placement = physical_gtt ? rt::xmem::SlabPlacement::gtt : rt::xmem::SlabPlacement::vram;
+        if (slab && g_slabs.allocate(placement, bytes, run)) {
             if (auto* view = static_cast<std::uint8_t*>(physical::slab_view(s, run.memory))) {
                 std::memset(view + run.offset, 0, bytes);
                 for (ULONG_PTR i = 0; i < rest; ++i) {
