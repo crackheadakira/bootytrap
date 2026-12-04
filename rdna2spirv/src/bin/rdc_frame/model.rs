@@ -14,6 +14,7 @@ pub struct Image {
     pub layers: u32,
     pub snapshot: Option<(u64, u64)>, // (buffer index, bytes)
     pub bind: Option<ImageBind>,
+    pub swizzle: Option<u32>, // the console swizzle mode of an in-place image (VkBootytrapImageSwizzle)
 }
 
 // where an image's memory is: an in-place image at a buffer's offset (VkBootytrapBindImageBuffer), or memory + offset
@@ -201,6 +202,7 @@ impl Frame {
                             layers: n(&c, "CreateInfo/arrayLayers") as u32,
                             snapshot: None,
                             bind: None,
+                            swizzle: c.all("swizzleMode").next().and_then(|v| v.parse().ok()),
                         },
                     );
                 }

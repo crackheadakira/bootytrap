@@ -71,6 +71,57 @@ enum Raw {
     Sampler(&'static Sampler),
 }
 
+// GFX10 swizzle patterns (runtime/d3d12/xs/gfx10_tiling.h): per address bit, x bit n (n > 0), y bit -n (n < 0), or
+// a byte within the element (0); rows by element size 1, 2, 4, 8, 16 bytes
+const PATTERNS_4K: [[i8; 16]; 5] = [
+    [1, 2, 3, 4, -1, -2, -3, -4, -5, 5, -6, 6, 0, 0, 0, 0],
+    [0, 1, 2, 3, -1, -2, -3, 4, -4, 5, -5, 6, 0, 0, 0, 0],
+    [0, 0, 1, 2, -1, -2, -3, 3, -4, 4, -5, 5, 0, 0, 0, 0],
+    [0, 0, 0, 1, -1, -2, 2, 3, -3, 4, -4, 5, 0, 0, 0, 0],
+    [0, 0, 0, 0, -1, -2, 1, 2, -3, 3, -4, 4, 0, 0, 0, 0],
+];
+const PATTERNS_64K: [[i8; 16]; 5] = [
+    [1, 2, 3, -2, -1, -3, 4, -4, -5, 5, -6, 6, -7, 7, -8, 8],
+    [0, 1, 2, 3, -1, -2, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8],
+    [0, 0, 1, 2, -1, -2, 3, -3, -4, 4, -5, 5, -6, 6, -7, 7],
+    [0, 0, 0, 1, -1, 2, 3, -2, -3, 4, -4, 5, -5, 6, -6, 7],
+    [0, 0, 0, 0, 1, -1, 2, -2, -3, 3, -4, 4, -5, 5, -6, 6],
+];
+
+struct Tiling {
+    pattern: [i8; 16],
+    bits: u32,
+    width: usize,
+    height: usize,
+}
+
+impl Tiling {
+    fn new(patterns: &[[i8; 16]; 5], element: usize, bits: u32) -> Option<Tiling> {
+        let row = [1, 2, 4, 8, 16].iter().position(|&e| e == element)?;
+        let pattern = patterns[row];
+        let used = &pattern[..bits as usize];
+        Some(Tiling {
+            pattern,
+            bits,
+            width: 1 << used.iter().filter(|&&p| p > 0).count(),
+            height: 1 << used.iter().filter(|&&p| p < 0).count(),
+        })
+    }
+
+    fn address(&self, x: usize, y: usize, tiles_x: usize) -> usize {
+        let mut o = ((y / self.height) * tiles_x + x / self.width) << self.bits;
+        for bit in 0..self.bits as usize {
+            let p = self.pattern[bit];
+            if p > 0 {
+                o |= ((x >> (p - 1)) & 1) << bit;
+            } else if p < 0 {
+                o |= ((y >> (-p - 1)) & 1) << bit;
+            }
+        }
+        o
+    }
+}
+
 // array indices at or above this name raw descriptors
 const RAW: u64 = 0x8000_0000;
 
@@ -628,6 +679,8 @@ impl Images {
             {
                 let k = b.len().min(v.len());
                 v[..k].copy_from_slice(&b[..k]);
+            } else if image.swizzle.is_some() {
+                self.read_in_place(image, &mut v);
             }
             v
         };
@@ -637,6 +690,45 @@ impl Images {
             .entry(id)
             .or_insert_with(|| Arc::new(RwLock::new(loaded)))
             .clone()
+    }
+
+    // an in-place image without a snapshot: its console-tiled bytes from memory, detiled (one 2D level, one layer)
+    fn read_in_place(&self, image: &Image, out: &mut [u8]) {
+        let f = self.store.frame;
+        let Some(addr) = f.image_address(image) else { return };
+        let addr = ((addr << 16) as i64 >> 16) as u64;
+        let (element, block) = match block_bytes(image.format) {
+            Some(bb) => (bb, 4),
+            None => (format_info(image.format).map(|x| x.0).unwrap_or(0), 1),
+        };
+        let mode = image.swizzle.unwrap_or(0);
+        let tiling = match mode {
+            5 => Tiling::new(&PATTERNS_4K, element, 12),
+            10 => Tiling::new(&PATTERNS_64K, element, 16),
+            _ => None,
+        };
+        let w = image.extent[0].div_ceil(block) as usize;
+        let h = image.extent[1].div_ceil(block) as usize;
+        let Some(t) = tiling.filter(|_| image.mips <= 1 && image.layers <= 1 && image.extent[2] <= 1) else {
+            self.unsupported.lock().unwrap().insert(format!(
+                "in-place image swizzle {mode} {:?} mips {} layers {}",
+                image.extent, image.mips, image.layers
+            ));
+            return;
+        };
+        let tiles_x = w.div_ceil(t.width);
+        let tiled = tiles_x * h.div_ceil(t.height) << t.bits;
+        let words: Vec<u32> = (0..tiled as u64 / 4).map(|i| self.store.word(addr + 4 * i).unwrap_or(0)).collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for y in 0..h {
+            for x in 0..w {
+                let src = t.address(x, y, tiles_x);
+                let dst = (y * w + x) * element;
+                if src + element <= bytes.len() && dst + element <= out.len() {
+                    out[dst..dst + element].copy_from_slice(&bytes[src..src + element]);
+                }
+            }
+        }
     }
 
     fn with_data<R>(&self, id: u64, image: &Image, f: impl FnOnce(&[u8]) -> R) -> R {
