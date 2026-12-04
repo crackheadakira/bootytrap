@@ -130,6 +130,9 @@ pub struct Draw {
     pub viewport: [f32; 4],
     pub area: [u32; 4],
     pub mesh: Option<MeshTasks>,
+    // vkCmdDrawIndexed: the bound index buffer (buffer, offset, 32-bit indices) and the vertex offset; vertex_count and
+    // first_vertex are then the index count and first index
+    pub indexed: Option<(u64, u64, bool, i32)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -177,6 +180,7 @@ impl Frame {
         // per command buffer: bound compute pipeline, compute sets, push constant bytes
         let mut pipeline: HashMap<u64, u64> = HashMap::new();
         let mut sets: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut index_buffer: HashMap<u64, (u64, u64, bool)> = HashMap::new(); // command buffer -> bound indices
         let mut push: HashMap<u64, Vec<(u64, u64)>> = HashMap::new(); // (start, buffer index), applied in order
         let mut push_bytes: HashMap<u64, Vec<(u32, u64)>> = HashMap::new();
         let mut gpipeline: HashMap<u64, u64> = HashMap::new();
@@ -510,11 +514,16 @@ impl Frame {
                     };
                     viewport.insert(cb, [fl("/x"), fl("/y"), fl("/width"), fl("/height")]);
                 }
+                "vkCmdBindIndexBuffer" => {
+                    index_buffer.insert(cb, (n(&c, "buffer"), n(&c, "offset"), n(&c, "indexType") == 1));
+                }
                 "vkCmdDraw"
+                | "vkCmdDrawIndexed"
                 | "vkCmdDrawIndirect"
                 | "vkCmdDrawMeshTasksEXT"
                 | "vkCmdDrawMeshTasksIndirectEXT" => {
                     let (views, depth, area) = targets.get(&cb).cloned().unwrap_or_default();
+                    let indexed = c.name == "vkCmdDrawIndexed";
                     let mesh = match c.name.as_str() {
                         "vkCmdDrawMeshTasksEXT" => Some(MeshTasks::Groups([
                             n(&c, "groupCountX") as u32,
@@ -534,9 +543,9 @@ impl Frame {
                         pipeline: gpipeline.get(&cb).copied().unwrap_or(0),
                         sets: gsets.get(&cb).cloned().unwrap_or_default(),
                         push: Vec::new(),
-                        vertex_count: n(&c, "vertexCount") as u32,
+                        vertex_count: n(&c, if indexed { "indexCount" } else { "vertexCount" }) as u32,
                         instance_count: (n(&c, "instanceCount") as u32).max(1),
-                        first_vertex: n(&c, "firstVertex") as u32,
+                        first_vertex: n(&c, if indexed { "firstIndex" } else { "firstVertex" }) as u32,
                         first_instance: n(&c, "firstInstance") as u32,
                         indirect: (c.name == "vkCmdDrawIndirect").then(|| {
                             (
@@ -556,6 +565,11 @@ impl Frame {
                         ]),
                         area,
                         mesh,
+                        indexed: indexed.then(|| {
+                            let (b, off, wide) = index_buffer.get(&cb).copied().unwrap_or_default();
+                            let vo = c.get("vertexOffset").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                            (b, off, wide, vo)
+                        }),
                     });
                     draw_push.insert(
                         c.index,
