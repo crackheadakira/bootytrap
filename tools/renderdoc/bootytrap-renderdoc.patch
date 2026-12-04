@@ -183,7 +183,7 @@ index 2dfed49..900850d 100644
                physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo *, pExternalSemaphoreInfo, \
                VkExternalSemaphoreProperties *, pExternalSemaphoreProperties);                        \
 diff --git a/renderdoc/driver/vulkan/vk_initstate.cpp b/renderdoc/driver/vulkan/vk_initstate.cpp
-index b6ec3be..37f086c 100644
+index b6ec3be..bb66bcf 100644
 --- a/renderdoc/driver/vulkan/vk_initstate.cpp
 +++ b/renderdoc/driver/vulkan/vk_initstate.cpp
 @@ -25,6 +25,9 @@
@@ -337,20 +337,22 @@ index b6ec3be..37f086c 100644
        }
  
        GetResourceManager()->SetInitialContents(id, initialContents);
-@@ -1545,6 +1665,12 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+@@ -1545,6 +1665,14 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
      MemoryAllocation uploadMemory;
      VkBuffer uploadBuf = VK_NULL_HANDLE;
  
 +    // replay: large contents are packed into system memory instead
 +    PackedInitialContents *packed = NULL;
 +    bytebuf packSource;
-+    const bool pack = IsReplayingAndReading() && !ser.IsErrored() && !IsSparse &&
++    // Bootytrap: sparse images too (their page tables are restored separately, the contents go through the
++    // same buffer-to-image copy): kept as upload buffers, ~1,200 sparse render targets filled GTT on replay
++    const bool pack = IsReplayingAndReading() && !ser.IsErrored() && (!IsSparse || type == eResImage) &&
 +                      ContentsSize >= 1024 * 1024 && !IsStructuredExporting(m_State);
 +
      // during writing, we already have the memory copied off - we just need to map it.
      if(ser.IsWriting())
      {
-@@ -1570,6 +1696,11 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+@@ -1570,6 +1698,11 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
          CHECK_VKR(this, vkr);
        }
      }
@@ -362,7 +364,7 @@ index b6ec3be..37f086c 100644
      else if(IsReplayingAndReading() && !ser.IsErrored())
      {
        // create a buffer with memory attached, which we will fill with the initial contents
-@@ -1634,6 +1765,55 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+@@ -1634,6 +1767,55 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
  
      SERIALISE_CHECK_READ_ERRORS();
  
@@ -418,7 +420,7 @@ index b6ec3be..37f086c 100644
      // if we're handling a device memory object, we're done - we note the memory object to delete at
      // the end of the program, and store the buffer to copy off in Apply
      if(IsReplayingAndReading() && ContentsSize > 0)
-@@ -1642,12 +1822,14 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+@@ -1642,12 +1824,14 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
        {
          VkInitialContents initialContents(type, uploadMemory);
          initialContents.buf = uploadBuf;
@@ -433,7 +435,7 @@ index b6ec3be..37f086c 100644
  
          // if we have sparse page tables, store them here now
          if(!sparseTables.empty())
-@@ -1659,8 +1841,10 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+@@ -1659,8 +1843,10 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
            // if something went wrong the sparse binding information is not valid, have to abort
            if(initialContents.sparseBind->invalid)
            {
@@ -445,7 +447,7 @@ index b6ec3be..37f086c 100644
            }
          }
  
-@@ -1837,6 +2021,8 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+@@ -1837,6 +2023,8 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
    if(HasFatalError())
      return;
  
@@ -454,7 +456,7 @@ index b6ec3be..37f086c 100644
    VkResourceType type = initial.type;
  
    ResourceId id = GetResourceManager()->GetID(res);
-@@ -2211,7 +2397,10 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+@@ -2211,7 +2399,10 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
        InlineSetupImageBarriers(cmd, setupBarriers);
        m_setupImageBarriers.Merge(setupBarriers);
  
@@ -466,7 +468,7 @@ index b6ec3be..37f086c 100644
  
        GetDebugManager()->CopyBufferToTex2DMS(cmd, ToUnwrappedHandle<VkImage>(res), Unwrap(buf),
                                               c.extent, c.arrayLayers, (uint32_t)c.samples, fmt);
-@@ -2227,7 +2416,10 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+@@ -2227,7 +2418,10 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
        return;
      }
  
@@ -478,7 +480,7 @@ index b6ec3be..37f086c 100644
  
      VkExtent3D extent = m_CreationInfo.m_Image[id].extent;
  
-@@ -2491,7 +2683,7 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+@@ -2491,7 +2685,7 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
  
        // if we would copy, but we don't have a source buffer then there were no saved initial
        // contents because this buffer was created mid-frame. Clear instead
@@ -487,7 +489,7 @@ index b6ec3be..37f086c 100644
          req = eInitReq_Clear;
  
        switch(req)
-@@ -2525,12 +2717,37 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+@@ -2525,12 +2719,37 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
        // be conservative about whether or not the above fills overlap with the below copies
        DoPipelineBarrier(cmd, 1, &bufBarrier);
  
