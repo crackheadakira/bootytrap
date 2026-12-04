@@ -1134,6 +1134,8 @@ HRESULT create_in_place_title_texture(ID3D12Device* real, const D3D12_RESOURCE_D
                                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (static_cast<std::uint32_t>(title_desc.Flags) & kGpuWritten || title_desc.SampleDesc.Count > 1)
         return refuse_linear("GPU-written or multisampled");
+    static const bool mips = sw::get(sw::TEXTURES_IN_PLACE_MIPS);
+    if (!mips && title_desc.MipLevels > 1) return refuse_linear("mipmapped (TEXTURES_IN_PLACE_MIPS=0)");
     const bool volume = title_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     // Linear (mode 0): one mip of one 1D or 2D layer, at the console's row pitch (sp523/sp525: Texture1D strips of
     // 37-261 texels in the stream pool were refilled from the CPU hundreds of times each)
