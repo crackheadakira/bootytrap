@@ -1,5 +1,9 @@
 // Views at console addresses, page pools, samplers, command signatures, committed and placed resources.
 #include "d3d12/xs/proxy.h"
+#include <cstdio>
+#include <mutex>
+#include <set>
+#include <string>
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -175,46 +179,59 @@ HRESULT proxy_register_page_pool(DeviceProxy* /*self*/, std::uint64_t va, std::u
     return S_OK;
 }
 
-// Device slot 61: the console's CreateSampler (desc, CPU descriptor handle). The retail title builds an 0x54-byte
-// description (RVA 0x12b96b0, called through 0x12b9800); the fields below are read from that code, not from a header:
-//   +0x04 min, +0x08 mag, +0x0c mip filter (1 = point, 2 = linear), +0x10 a fourth filter word (unused here),
-//   +0x14 reduction (0 standard, 1 comparison, 2 minimum, 3 maximum), +0x18/+0x1c/+0x20 address U/V/W (copied bytes),
-//   +0x24 MinLOD, +0x28 MaxLOD, +0x30 MipLODBias, +0x34 MaxAnisotropy (5 bits), +0x40 ComparisonFunc (1 = NEVER by
-//   default), +0x44 the border colour (float4).
-// ASSUMPTION: the filter, reduction and address values use these encodings; anything out of the PC's range is clamped
-// (address to WRAP, comparison to NEVER) and logged. Unmeasured against the console.
+// Device slot 61: CreateSamplerX (desc, CPU descriptor handle) with a D3D12XBOX_SAMPLER_DESC (GDK d3d12_xs.h). The
+// retail title fills its first 0x54 bytes (RVA 0x12b96b0, called through 0x12b9800), through BorderColor:
+//   +0x00 Flags, +0x04 FilterMag, +0x08 FilterMin (D3D12XBOX_TEXTURE_XY_FILTER: 0 point, 1 bilinear, 2 aniso point,
+//   3 aniso bilinear), +0x0c FilterMip (0 none, 1 point, 2 linear), +0x10 FilterZ, +0x14 FilterMode (0 lerp, 1 min,
+//   2 max), +0x18/+0x1c/+0x20 AddressU/V/W (1..5 as on the PC, 6 HALF_BORDER, 7 MIRROR_ONCE_BORDER,
+//   8 MIRROR_ONCE_HALF_BORDER), +0x24 MinLOD, +0x28 MaxLOD, +0x2c MipLODBias, +0x30 MipLODBiasSecondary,
+//   +0x34 MaxAnisotropy, +0x38 AnisotropyBias, +0x3c AnisotropyThreshold, +0x40 ComparisonFunc, +0x44 BorderColor.
+// Read before 12-04 as 1 = point, 2 = linear and +0x14 as a reduction with 1 = comparison: every bilinear sampler was
+// point-filtered (the blocky skin masks and hair, sp603) and comparison samplers compared with NEVER.
+// A comparison sampler has no flag of its own here: it is one whose ComparisonFunc is not NEVER.
 HRESULT proxy_create_sampler_x(DeviceProxy* self, const std::uint8_t* x, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     note_slot(61);
     if (!x || !handle.ptr) return E_INVALIDARG;
     auto u32 = [&](std::size_t o) { std::uint32_t v; std::memcpy(&v, x + o, 4); return v; };
     auto f32 = [&](std::size_t o) { float v; std::memcpy(&v, x + o, 4); return v; };
-    auto filter_type = [](std::uint32_t v) { return v >= 2 ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT; };
+    const std::uint32_t mag = u32(0x04), min = u32(0x08), mip = u32(0x0c), mode = u32(0x14), cmp = u32(0x40);
+    auto xy = [](std::uint32_t v) { return v & 1 ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT; };
     auto address = [](std::uint32_t v) {
-        return v >= 1 && v <= 5 ? static_cast<D3D12_TEXTURE_ADDRESS_MODE>(v) : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        return v >= 1 && v <= 8 ? static_cast<D3D12_TEXTURE_ADDRESS_MODE>(v) : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
     };
-    const std::uint32_t reduction_word = u32(0x14);
-    const auto reduction = static_cast<D3D12_FILTER_REDUCTION_TYPE>(reduction_word <= 3 ? reduction_word : 0);
     D3D12_SAMPLER_DESC desc{};
+    desc.ComparisonFunc = cmp >= 1 && cmp <= 8 ? static_cast<D3D12_COMPARISON_FUNC>(cmp) : D3D12_COMPARISON_FUNC_NEVER;
+    const D3D12_FILTER_REDUCTION_TYPE reduction =
+        mode == 1   ? D3D12_FILTER_REDUCTION_TYPE_MINIMUM
+        : mode == 2 ? D3D12_FILTER_REDUCTION_TYPE_MAXIMUM
+        : desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER ? D3D12_FILTER_REDUCTION_TYPE_COMPARISON
+                                                             : D3D12_FILTER_REDUCTION_TYPE_STANDARD;
     desc.MaxAnisotropy = std::clamp<UINT>(u32(0x34), 1, 16);
-    desc.Filter = desc.MaxAnisotropy > 1
-                      ? D3D12_ENCODE_ANISOTROPIC_FILTER(reduction)
-                      : D3D12_ENCODE_BASIC_FILTER(filter_type(u32(0x04)), filter_type(u32(0x08)),
-                                                  filter_type(u32(0x0c)), reduction);
+    const bool aniso = (mag >= 2 || min >= 2) && desc.MaxAnisotropy > 1;
+    desc.Filter = aniso ? D3D12_ENCODE_ANISOTROPIC_FILTER(reduction)
+                        : D3D12_ENCODE_BASIC_FILTER(xy(min), xy(mag),
+                                                    mip == 2 ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT,
+                                                    reduction);
     desc.AddressU = address(u32(0x18));
     desc.AddressV = address(u32(0x1c));
     desc.AddressW = address(u32(0x20));
-    desc.MipLODBias = std::isfinite(f32(0x30)) ? std::clamp(f32(0x30), -16.0f, 15.99f) : 0.0f;
-    const std::uint32_t cmp = u32(0x40);
-    desc.ComparisonFunc = cmp >= 1 && cmp <= 8 ? static_cast<D3D12_COMPARISON_FUNC>(cmp) : D3D12_COMPARISON_FUNC_NEVER;
+    desc.MipLODBias = std::isfinite(f32(0x2c)) ? std::clamp(f32(0x2c), -16.0f, 15.99f) : 0.0f;
     for (int i = 0; i < 4; ++i) desc.BorderColor[i] = f32(0x44 + 4 * i);
     desc.MinLOD = std::isfinite(f32(0x24)) ? f32(0x24) : 0.0f;
     desc.MaxLOD = std::isnan(f32(0x28)) ? D3D12_FLOAT32_MAX : f32(0x28);
+    if (mip == 0) desc.MaxLOD = desc.MinLOD;  // FilterMip NONE: the base level only
     if (desc.MaxLOD < desc.MinLOD) desc.MaxLOD = desc.MinLOD;
     self->real->CreateSampler(&desc, handle);
-    BT_INFO_FIRST(12, "d3d12_xs", "slot 61 sampler: filters %u/%u/%u/%u reduction %u address %u/%u/%u lod %g..%g "
-                 "bias %g aniso %u cmp %u -> filter 0x%x\n",
-                 u32(0x04), u32(0x08), u32(0x0c), u32(0x10), reduction_word, u32(0x18), u32(0x1c), u32(0x20),
-                 f32(0x24), f32(0x28), f32(0x30), u32(0x34), cmp, static_cast<unsigned>(desc.Filter));
+    // DEBUG: each distinct description once (up to 64), to check the decode against what the title asks for
+    static std::mutex seen_mutex;
+    static std::set<std::string> seen;
+    char line[320];
+    std::snprintf(line, sizeof(line), "flags 0x%x mag %u min %u mip %u z %u mode %u address %u/%u/%u lod %g..%g bias %g "
+                  "aniso %u cmp %u border %g %g %g %g -> filter 0x%x", u32(0x00), mag, min, mip, u32(0x10), mode,
+                  u32(0x18), u32(0x1c), u32(0x20), f32(0x24), f32(0x28), f32(0x2c), u32(0x34), cmp, f32(0x44),
+                  f32(0x48), f32(0x4c), f32(0x50), static_cast<unsigned>(desc.Filter));
+    std::lock_guard lock(seen_mutex);
+    if (seen.size() < 64 && seen.insert(line).second) BT_INFO("d3d12_xs", "slot 61 sampler: %s\n", line);
     return S_OK;
 }
 

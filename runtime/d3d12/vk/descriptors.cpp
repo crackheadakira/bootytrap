@@ -896,6 +896,13 @@ bootytrap::gfx10::Sampler sampler_descriptor(const D3D12_SAMPLER_DESC& desc, Dev
         case D3D12_TEXTURE_ADDRESS_MODE_CLAMP: return g::AddressMode::clamp_last_texel;
         case D3D12_TEXTURE_ADDRESS_MODE_BORDER: return g::AddressMode::clamp_border;
         case D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE: return g::AddressMode::mirror_once_last_texel;
+        default: break;
+        }
+        // The console's own modes (d3d12_xs.h D3D12XBOX_TEXTURE_ADDRESS_MODE_*), which fell to WRAP before
+        switch (static_cast<int>(mode)) {
+        case 6: return g::AddressMode::clamp_half_border;
+        case 7: return g::AddressMode::mirror_once_border;
+        case 8: return g::AddressMode::mirror_once_half_border;
         default: return g::AddressMode::wrap;
         }
     };
@@ -1660,7 +1667,8 @@ const char* Device::sampler2_refusal(const D3D12_SAMPLER_DESC2& desc) {
         D3D12_DECODE_FILTER_REDUCTION(desc.Filter) == D3D12_FILTER_REDUCTION_TYPE_COMPARISON)
         return "CreateSampler2 refused: non-normalized sampler filter; flags";
     const auto clamps = [](D3D12_TEXTURE_ADDRESS_MODE m) {
-        return m == D3D12_TEXTURE_ADDRESS_MODE_CLAMP || m == D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+        return m == D3D12_TEXTURE_ADDRESS_MODE_CLAMP || m == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+               m == D3D12_TEXTURE_ADDRESS_MODE(6);  // the console's HALF_BORDER
     };
     if (!clamps(desc.AddressU) || !clamps(desc.AddressV))
         return "CreateSampler2 refused: non-normalized sampler address mode; flags";
