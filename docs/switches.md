@@ -144,6 +144,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_TABLE_BUFFERS_EXACT` | flag | `0` | With TABLE_EXTENTS_EXACT: decode a table's buffer descriptors only at the offsets its pipelines load as V#s (index table_buffers); every slot where that is unknown |
 | `BOOTYTRAP_TABLE_EXTENTS_EXACT` | flag | `0` | Copy a bound descriptor table as far as the shaders that use it read (index table_extents), the 64-descriptor floor only where that is unknown |
 | `BOOTYTRAP_TEXTURES_IN_PLACE` | flag | `0` | Sample title textures in the console's own tiling where the title put them, with no copy (needs BOOTYTRAP_POOL_SLABS or title memory slabs under them, patches/mesa/0001 and, under Wine, patches/wine/0004); refused shapes and formats are copied as before |
+| `BOOTYTRAP_TEXTURES_IN_PLACE_MIPS` | flag | `1` | With TEXTURES_IN_PLACE: mipmapped title textures in place too; `0` copies them (tests the console mip-tail layout against RADV's) |
 | `BOOTYTRAP_TITLE_COPIES` | flag | `0` | Ignore title memory slabs for copies: keep every copy path as before the slabs |
 | `BOOTYTRAP_TITLE_KEEP_LIVE_ALIASES` | flag | `0` | Keep a slot 70 texture another one is placed into while a live texture object holds its block (aliases: VRAM grows) |
 | `BOOTYTRAP_TITLE_RESIDENT_OVERLAP` | flag | `1` | Slot 70 title textures overlap others only by their view's resident mips (tail-first chain), not the whole chain |
