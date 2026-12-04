@@ -177,7 +177,8 @@ bool Device::existing_allocation_size(const void* address, SIZE_T& size, DWORD& 
 }
 
 HRESULT Device::create_in_place_texture(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, std::uint64_t va,
-                                        REFIID riid, void** out, std::uint64_t linear_pitch) {
+                                        REFIID riid, void** out, std::uint64_t linear_pitch,
+                                        std::uint64_t console_size) {
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D &&
         !(swizzle == 0 && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D))
         return E_NOTIMPL;
@@ -189,7 +190,7 @@ HRESULT Device::create_in_place_texture(const D3D12_RESOURCE_DESC& desc, std::ui
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     auto* resource = new Resource(state_, backing, heap, D3D12_HEAP_FLAG_NONE);
     resource->attach_device(identity());
-    const HRESULT hr = resource->create_in_place_image(swizzle, va, linear_pitch);
+    const HRESULT hr = resource->create_in_place_image(swizzle, va, linear_pitch, console_size);
     if (FAILED(hr)) {
         resource->Release();
         return hr;
