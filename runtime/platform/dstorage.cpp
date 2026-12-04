@@ -507,6 +507,15 @@ public:
         for (unsigned i = 0; i < kReaderThreads; ++i) threads_.emplace_back([this] { loop(); });
     }
 
+    // Runs `task` on a pool thread, in the order posted, and returns at once (a queue's requests: see Queue::run)
+    void post(std::function<void()> task) {
+        {
+            std::lock_guard lock(mutex_);
+            tasks_.push_back(std::move(task));
+        }
+        wake_.notify_one();
+    }
+
     template <class F> void run(size_t n, F&& f) {
         if (n <= 1) {
             if (n) f(0);
@@ -546,14 +555,25 @@ private:
     void loop() {
         for (;;) {
             Job* job = nullptr;
+            std::function<void()> task;
             {
                 std::unique_lock lock(mutex_);
                 wake_.wait(lock, [&] {
+                    if (!tasks_.empty()) return true;
                     for (Job* j : jobs_)
                         if (j->next.load() < j->n) return (job = j) != nullptr;
                     return false;
                 });
-                ++job->helpers;
+                if (!job) {
+                    task = std::move(tasks_.front());
+                    tasks_.pop_front();
+                } else {
+                    ++job->helpers;
+                }
+            }
+            if (task) {
+                task();
+                continue;
             }
             work(*job);
             std::lock_guard lock(mutex_);
@@ -565,6 +585,7 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_, done_;
     std::vector<Job*> jobs_;
+    std::deque<std::function<void()>> tasks_;
     std::vector<std::thread> threads_;
 };
 
@@ -768,7 +789,7 @@ public:
             closing_ = true;
             submit_locked();
             space_.notify_all();  // an enqueue waiting for space gives up (the queue is closing)
-            idle_.wait(lock, [&] { return entries_.empty() && !in_flight_; });
+            idle_.wait(lock, [&] { return entries_.empty() && outstanding_ == 0; });
             closed_ = true;
             work_.notify_all();
         }
@@ -828,7 +849,7 @@ private:
     size_t usable() const { return desc_.Capacity - 1u; }
     size_t half() const { return desc_.Capacity / 2u; }
     bool auto_submit() const { return !desc_.Options.AutoSubmitDisabled; }
-    size_t used_locked() const { return entries_.size() + (in_flight_ ? 1 : 0); }
+    size_t used_locked() const { return entries_.size() + (outstanding_ ? 1 : 0); }
 
     void enqueue(Entry&& e) {
         {
@@ -875,43 +896,54 @@ private:
         }
     }
 
-    // Takes the submitted entries in order. A run of consecutive requests (up to kParallelBatch) executes in parallel on
-    // the shared reader pool, with this thread helping, and finishes in order; a status, fence or event entry is
-    // processed alone, after everything before it. Requests between two notifications may complete in any order, as
-    // DirectStorage allows; a notification never passes a request submitted before it.
+    // Takes the submitted entries in order. Each request goes to the shared reader pool on its own and completes
+    // there (process under process_mutex_), up to kParallelBatch at once per queue; a status, fence or event entry
+    // waits until every request before it has completed, then runs here. Requests between two notifications may
+    // complete in any order, as DirectStorage allows; a notification never passes a request submitted before it.
+    // Until 12-04 a run of up to 64 requests ran as one batch and the next waited for its slowest (a BCPack texture
+    // held up the small reads behind it): sp605 averaged 54 ms from enqueue to completion with under 2 of 8 readers
+    // busy.
     void run() {
-        std::vector<Entry> batch;
-        std::vector<HRESULT> results;
         for (;;) {
-            batch.clear();
+            auto e = std::make_shared<Entry>();
             {
                 std::unique_lock lock(mutex_);
                 work_.wait(lock, [&] { return submitted_ > 0 || closed_; });
                 if (submitted_ == 0) return;  // closed and drained
-                const bool requests = entries_.front().type == Entry::Type::Request;
-                do {
-                    batch.push_back(std::move(entries_.front()));
-                    entries_.pop_front();
-                    --submitted_;
-                } while (requests && submitted_ > 0 && batch.size() < kParallelBatch &&
-                         entries_.front().type == Entry::Type::Request);
-                in_flight_ = true;
+                const bool request = entries_.front().type == Entry::Type::Request;
+                drained_.wait(lock, [&] { return request ? outstanding_ < kParallelBatch : outstanding_ == 0; });
+                *e = std::move(entries_.front());
+                entries_.pop_front();
+                --submitted_;
+                ++outstanding_;
             }
-            if (batch.front().type == Entry::Type::Request) {
-                results.assign(batch.size(), S_OK);
-                reader_pool().run(batch.size(), [&](size_t i) { results[i] = run_request(batch[i]); });
-                for (size_t i = 0; i < batch.size(); ++i) process(batch[i], &results[i]);
+            if (e->type == Entry::Type::Request) {
+                reader_pool().post([this, e] {
+                    const HRESULT hr = run_request(*e);
+                    {
+                        std::lock_guard lock(process_mutex_);
+                        process(*e, &hr);
+                    }
+                    release_references(*e);
+                    finish_one();  // last: Close (and ~Queue) may go on once it returns
+                });
             } else {
-                process(batch.front());
-            }
-            for (Entry& e : batch) release_references(e);
-            {
-                std::lock_guard lock(mutex_);
-                in_flight_ = false;
-                space_.notify_all();
-                if (entries_.empty()) idle_.notify_all();
+                {
+                    std::lock_guard lock(process_mutex_);
+                    process(*e);
+                }
+                release_references(*e);
+                finish_one();
             }
         }
+    }
+
+    void finish_one() {
+        std::lock_guard lock(mutex_);
+        --outstanding_;
+        drained_.notify_all();
+        space_.notify_all();
+        if (entries_.empty() && outstanding_ == 0) idle_.notify_all();
     }
 
     // Runs on the worker. since_notify_ is the first failure since the last status entry or fence signal: the
@@ -1264,15 +1296,16 @@ private:
     std::atomic<ULONG> refs_{1};
     const DSTORAGE_QUEUE_DESC1 desc_;
     std::mutex close_mutex_;  // one Close at a time
-    std::mutex mutex_;        // entries_, submitted_, in_flight_, closing_, closed_
-    std::condition_variable work_, space_, idle_;
+    std::mutex mutex_;        // entries_, submitted_, outstanding_, closing_, closed_
+    std::condition_variable work_, space_, idle_, drained_;
     std::deque<Entry> entries_;
     size_t submitted_ = 0;  // the first submitted_ entries are submitted
-    bool in_flight_ = false;
+    size_t outstanding_ = 0;  // taken from entries_ and not completed yet
+    std::mutex process_mutex_;  // process(): since_notify_ and the error record, from the pool's threads
     bool closing_ = false;
     bool closed_ = false;
     std::thread worker_;
-    HRESULT since_notify_ = S_OK;  // worker only
+    HRESULT since_notify_ = S_OK;  // under process_mutex_
     std::mutex error_mutex_;
     DSTORAGE_ERROR_RECORD record_{};
     HANDLE error_event_ = nullptr;
