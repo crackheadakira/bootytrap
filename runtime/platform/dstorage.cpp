@@ -454,7 +454,19 @@ HRESULT read_error(DWORD error) {
 }
 
 // Reads exactly "size" bytes at "offset" of a synchronous handle into "destination".
+HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destination, uint32_t size);
+// DEBUG (census): time in file reads, including Wine's ReadFile and the size check before it
 HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint32_t size) {
+    static auto& reads = bootytrap::stats::named("ds.reads");
+    static auto& read_ns = bootytrap::stats::named("ds.read_ns");
+    const std::int64_t t0 = bootytrap::stats::now_ns();
+    const HRESULT hr = read_file_range_untimed(handle, offset, destination, size);
+    reads.fetch_add(1, std::memory_order_relaxed);
+    read_ns.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
+    return hr;
+}
+
+HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destination, uint32_t size) {
     switch (bootytrap::virtual_reads::read(offset, destination, size, guarded_move)) {
         case bootytrap::virtual_reads::Result::NotVirtual: break;
         case bootytrap::virtual_reads::Result::Ok: return S_OK;
@@ -896,8 +908,10 @@ private:
     void submit_locked() {
         uint32_t requests = 0;
         uint64_t source_bytes = 0, destination_bytes = 0;
+        const std::int64_t submitted_at = bootytrap::stats::now_ns();
         for (size_t i = submitted_; i < entries_.size(); ++i) {
             Entry& e = entries_[i];
+            if (e.type == Entry::Type::Status) e.enqueued_ns = submitted_at;  // DEBUG: Submit to status completion
             if (e.file) e.file_counted = e.file->add_pending();
             if (e.counted) {
                 ++requests;
@@ -1033,6 +1047,17 @@ private:
                     e.status->complete(e.index, since_notify_);
                     since_notify_ = S_OK;
                 }
+                if (e.enqueued_ns) {  // DEBUG (census): what the title's submit-and-spin waits for
+                    static auto& batches = bootytrap::stats::named("ds.batches");
+                    static auto& batch_ns = bootytrap::stats::named("ds.batch_ns");
+                    static auto& batch_max = bootytrap::stats::named("ds.batch_max_ns");
+                    const std::int64_t took = bootytrap::stats::now_ns() - e.enqueued_ns;
+                    batches.fetch_add(1, std::memory_order_relaxed);
+                    batch_ns.fetch_add(took, std::memory_order_relaxed);
+                    std::int64_t seen = batch_max.load(std::memory_order_relaxed);
+                    while (took > seen && !batch_max.compare_exchange_weak(seen, took, std::memory_order_relaxed)) {
+                    }
+                }
                 break;
             case Entry::Type::Signal:
                 if (SUCCEEDED(hr)) hr = e.fence->Signal(e.value);
@@ -1143,8 +1168,11 @@ private:
         std::vector<uint8_t> packed;
         if (const HRESULT hr = read_source(e, packed); FAILED(hr)) return hr;
         std::vector<uint8_t> blocks(r.DestinationSize);
+        const std::int64_t decode_t0 = bootytrap::stats::now_ns();
         const bootytrap::bcpack::Result result =
             bootytrap::bcpack::decode(packed.data(), packed.size(), codec, blocks.data(), blocks.size());
+        bootytrap::stats::named("ds.decode_ns").fetch_add(bootytrap::stats::now_ns() - decode_t0,
+                                                          std::memory_order_relaxed);
         dump_bcpack(codec, packed, blocks, result.ok);
         if (!result.ok) {
             log_once("bcpack-error", "a BCPack chunk did not decode (E_FAIL)");
@@ -1172,7 +1200,10 @@ private:
         z.avail_in = static_cast<uInt>(packed.size());
         z.next_out = plain.data();
         z.avail_out = static_cast<uInt>(plain.size());
+        const std::int64_t inflate_t0 = bootytrap::stats::now_ns();
         const int result = inflate(&z, Z_FINISH);
+        static auto& decode_ns = bootytrap::stats::named("ds.decode_ns");
+        decode_ns.fetch_add(bootytrap::stats::now_ns() - inflate_t0, std::memory_order_relaxed);
         const uLong produced = z.total_out;
         inflateEnd(&z);
         if (result != Z_STREAM_END || produced != r.DestinationSize) {

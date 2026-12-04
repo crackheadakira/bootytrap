@@ -153,6 +153,24 @@ inline void report_loop() {
                     "the in-flight cap)\n", prios.empty() ? " none" : prios.c_str(), (long long)(drains - last_drains),
                     double(dwait - last_dwait) / 1e9, double(fwait - last_fwait) / 1e9);
             last_drains = drains, last_dwait = dwait, last_fwait = fwait;
+            // where a request's time goes, and the batches the title submits and spins on until complete
+            static std::int64_t last_reads = 0, last_read_ns = 0, last_decode_ns = 0, last_batches = 0,
+                                last_batch_ns = 0, last_reqs = 0;
+            const std::int64_t reads = stats::named("ds.reads").load(), read_ns = stats::named("ds.read_ns").load(),
+                               decode_ns = stats::named("ds.decode_ns").load(),
+                               batches = stats::named("ds.batches").load(),
+                               batch_ns = stats::named("ds.batch_ns").load(),
+                               batch_max = stats::named("ds.batch_max_ns").exchange(0), reqs = done;
+            const double nb = double(batches - last_batches);
+            BT_INFO("census", "dstorage split: %lld file reads at %.3f ms each, decode %.2f s total; %lld batches "
+                    "(%.1f requests each) completing %.1f ms after Submit on average, %.0f ms worst\n",
+                    (long long)(reads - last_reads),
+                    reads > last_reads ? double(read_ns - last_read_ns) / 1e6 / double(reads - last_reads) : 0.0,
+                    double(decode_ns - last_decode_ns) / 1e9, (long long)(batches - last_batches),
+                    nb > 0 ? double(reqs - last_reqs) / nb : 0.0,
+                    nb > 0 ? double(batch_ns - last_batch_ns) / 1e6 / nb : 0.0, double(batch_max) / 1e6);
+            last_reads = reads, last_read_ns = read_ns, last_decode_ns = decode_ns, last_batches = batches,
+            last_batch_ns = batch_ns, last_reqs = reqs;
         }
     }
 }
