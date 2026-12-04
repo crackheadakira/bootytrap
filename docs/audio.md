@@ -1,5 +1,7 @@
 # Audio
 
+For the in-game ACP, XApu and XDSP compatibility layer, see [Console audio runtime](../runtime/audio/README.md).
+
 `audio.rpf` is one of the few archives that is not mostly zlib. It holds **AWC** banks, and each bank uses the
 little-endian **`ADAT`** container. The build exports the banks whole, then repackages or decodes their streams:
 

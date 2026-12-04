@@ -149,6 +149,23 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
   )
 
+  # The guest audio imports link to the Foxhound-derived Rust runtime.
+  find_program(BOOTYTRAP_CARGO cargo REQUIRED)
+  set(BOOTYTRAP_AUDIO_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/audio")
+  set(BOOTYTRAP_AUDIO_TARGET "${CMAKE_CURRENT_BINARY_DIR}/cargo-audio")
+  set(BOOTYTRAP_AUDIO_LIB "${BOOTYTRAP_AUDIO_TARGET}/x86_64-pc-windows-msvc/release/bootytrap_audio.lib")
+  file(GLOB_RECURSE BOOTYTRAP_AUDIO_SOURCES CONFIGURE_DEPENDS "${BOOTYTRAP_AUDIO_SOURCE}/src/*.rs")
+  add_custom_command(OUTPUT "${BOOTYTRAP_AUDIO_LIB}"
+    COMMAND "${BOOTYTRAP_CARGO}" build --release --locked --target x86_64-pc-windows-msvc
+            --manifest-path "${BOOTYTRAP_AUDIO_SOURCE}/Cargo.toml" --target-dir "${BOOTYTRAP_AUDIO_TARGET}"
+    DEPENDS ${BOOTYTRAP_AUDIO_SOURCES} "${BOOTYTRAP_AUDIO_SOURCE}/Cargo.toml" "${BOOTYTRAP_AUDIO_SOURCE}/Cargo.lock"
+    VERBATIM)
+  add_custom_target(bootytrap_audio_build DEPENDS "${BOOTYTRAP_AUDIO_LIB}")
+  add_library(bootytrap_audio STATIC IMPORTED)
+  set_target_properties(bootytrap_audio PROPERTIES IMPORTED_LOCATION "${BOOTYTRAP_AUDIO_LIB}")
+  add_dependencies(bootytrap_audio bootytrap_audio_build)
+  target_link_libraries(bootytrap_audio INTERFACE kernel32 ntdll userenv ws2_32 dbghelp)
+
   add_executable(gta6rt
     core/main.cpp
     diag/diag_flow.cpp
@@ -221,7 +238,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # scripts/build_runtime.ps1.
   set(GTA6RT_STACK 8388608)
   target_link_options(gta6rt PRIVATE /OPT:NOREF ${GTA6RT_HOST_BASE} /STACK:${GTA6RT_STACK})
-  target_link_libraries(gta6rt PRIVATE gta6rt_d3d12_xs_rootsig gta6rt_xtaskqueue psapi)
+  target_link_libraries(gta6rt PRIVATE gta6rt_d3d12_xs_rootsig gta6rt_xtaskqueue bootytrap_audio psapi)
 
   # Root-signature forwarding test: needs a real PC d3d12.lib to serialize the synthetic descriptors.
   # find_library searches %LIB% (a Developer Prompt), not the Windows SDK the Visual Studio generator links
@@ -527,6 +544,14 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+  if(TARGET bootytrap_audio)
+    add_executable(audio_shims_test test/audio_shims_test.cpp
+      platform/acphal.cpp platform/xapu_chad.cpp platform/registry.cpp)
+    target_compile_definitions(audio_shims_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(audio_shims_test PRIVATE bootytrap_audio)
+    add_test(NAME audio_shims COMMAND audio_shims_test)
+  endif()
+
   add_executable(gfx10_tiling_test test/gfx10_tiling_test.cpp)
   add_test(NAME gfx10_tiling COMMAND gfx10_tiling_test)
 
