@@ -2224,6 +2224,10 @@ impl<'m> Run<'m> {
                 let (bits, _, _) = m.scalar(ty);
                 let flushes = m.ftz32 && bits == 32;
                 out(lanewise_n(&args, &mut |xs| {
+                    if bits == 16 {
+                        let xs: Vec<u64> = xs.iter().map(|&x| h2f(x)).collect();
+                        return Ok(map_scalars(&glsl(50, &xs, 32)?, f2h));
+                    }
                     if !flushes {
                         return glsl(50, xs, bits);
                     }
@@ -2246,9 +2250,13 @@ impl<'m> Run<'m> {
                     .iter()
                     .map(|&a| self.get(l, a))
                     .collect::<Result<_, _>>()?;
-                let (bits, _, _) = m.scalar(ty);
+                let (bits, _, float) = m.scalar(ty);
                 let flushes = m.ftz32 && bits == 32 && GLSL_FLUSHED.contains(&w[3]);
                 out(lanewise_n(&args, &mut |xs| {
+                    if float && bits == 16 {
+                        let xs: Vec<u64> = xs.iter().map(|&x| h2f(x)).collect();
+                        return Ok(map_scalars(&glsl(w[3], &xs, 32)?, f2h));
+                    }
                     if !flushes {
                         return glsl(w[3], xs, bits);
                     }
@@ -3085,6 +3093,16 @@ fn arith(m: &Module, o: u16, ty: u32, opnd_ty: u32, args: &[Val]) -> Result<Val,
     } else {
         (rbits, rsigned, rfloat)
     };
+    // 16-bit floats are kept as their bits: computed in f32, the float result rounded back to f16
+    if o != op::BITCAST && ((ofloat && obits == 16) || (rfloat && rbits == 16)) {
+        let wide: Vec<Val> = if ofloat && obits == 16 {
+            args.iter().map(|a| map_scalars(a, h2f)).collect()
+        } else {
+            args.to_vec()
+        };
+        let r = arith_exact(m, o, ty, opnd_ty, &wide)?;
+        return Ok(if rfloat && rbits == 16 { map_scalars(&r, f2h) } else { r });
+    }
     let flushed = m.ftz32
         && obits == 32
         && ofloat
@@ -3096,6 +3114,15 @@ fn arith(m: &Module, o: u16, ty: u32, opnd_ty: u32, args: &[Val]) -> Result<Val,
         return Ok(if rfloat && rbits == 32 { map_scalars(&r, ftz) } else { r });
     }
     arith_exact(m, o, ty, opnd_ty, args)
+}
+
+// f16 bits to f32 bits and back (round to nearest even)
+fn h2f(x: u64) -> u64 {
+    f16_to_f32(x as u32 & 0xffff).to_bits() as u64
+}
+
+fn f2h(x: u64) -> u64 {
+    f32_to_f16(f32::from_bits(x as u32)) as u64 & 0xffff
 }
 
 fn map_scalars(v: &Val, f: fn(u64) -> u64) -> Val {
