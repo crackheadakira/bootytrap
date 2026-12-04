@@ -169,9 +169,9 @@ HRESULT proxy_create_command_queue(DeviceProxy* self, const D3D12_COMMAND_QUEUE_
     // one to give, although the SDK annotates the parameter as required.
 #pragma warning(suppress : 6387)
     if (!out) return self->real->CreateCommandQueue(desc, *riid, nullptr);
-    // Console queue flags beyond the PC's one (DISABLE_GPU_TIMEOUT, 0x1): the retail executable asks for a compute
-    // queue with flags 0x2 through slot 48 (RVA 0x2478853). ASSUMPTION: a console scheduling hint with no PC
-    // counterpart; the PC runtime refuses unknown flags with E_INVALIDARG, so they are dropped (logged once per value).
+    // Queue flags beyond the PC's one (DISABLE_GPU_TIMEOUT, 0x1) are dropped and logged once per value: the PC
+    // runtime refuses them with E_INVALIDARG. (The "flags 0x2" once seen here was slot 48's pipe index, which is
+    // now decoded as CreateCommandQueueX.)
     D3D12_COMMAND_QUEUE_DESC pc_desc{};
     if (desc) {
         pc_desc = *desc;
@@ -429,25 +429,24 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
         return hr_to_u64(proxy_create_command_queue(self, reinterpret_cast<const D3D12_COMMAND_QUEUE_DESC*>(a1),
                                                     reinterpret_cast<const IID*>(a2), reinterpret_cast<void**>(a3)));
     } else if constexpr (Slot == 48) {
-        // On the PC slot 48 is ID3D12Device3::OpenExistingHeapFromAddress(address, riid, out). The retail executable
-        // calls it right after slot 8 with the same shape as slot 8 (RVA 0x2478813): RDX points at a 16-byte
-        // D3D12_COMMAND_QUEUE_DESC {Type 2 (compute), Priority 0, Flags 1 (DISABLE_GPU_TIMEOUT), NodeMask 0},
-        // R8 at IID_ID3D12CommandQueue and R9 at the output, and breaks unless the result is a success. So on the
-        // console's device this slot creates a command queue too. ASSUMPTION: it is CreateCommandQueue with the same
-        // description (the console vtable differs from the PC one here, as at slots 62 and 76). Any other IID still
-        // goes to the PC method.
+        // Console slot 48 is CreateCommandQueueX(const D3D12XBOX_COMMAND_QUEUE_DESC*, riid, out) (on the PC it is
+        // OpenExistingHeapFromAddress). The desc is {Type, Flags, EngineOrPipeIndex, QueueIndex} (GDK d3d12_x.h):
+        // gfx::Device_Init (RVA 0x2478813..) makes four async compute queues on pipes 1, 2, 3 (queue 0) and 0
+        // (queue 1). Pipes 1 and 3 are the high-priority ones, so they become D3D12 HIGH priority. Until 12-04 the desc
+        // was read as a PC one, the pipe index as Flags ("flags 0x2", and pipe 1 as DISABLE_GPU_TIMEOUT).
         const auto* const riid = reinterpret_cast<const IID*>(a2);
         if (riid && *riid == __uuidof(ID3D12CommandQueue) && a1 != 0) {
-            static std::atomic<bool> logged{false};
-            if (!logged.exchange(true, std::memory_order_relaxed)) {
-                const auto* desc = reinterpret_cast<const D3D12_COMMAND_QUEUE_DESC*>(a1);
-                BT_INFO("d3d12_xs", "device slot 48 with IID_ID3D12CommandQueue: creating a queue "
-                             "(type %d, priority %d, flags 0x%x, node mask 0x%x)\n",
-                             static_cast<int>(desc->Type), desc->Priority, static_cast<unsigned>(desc->Flags),
-                             desc->NodeMask);
-            }
-            return hr_to_u64(proxy_create_command_queue(self, reinterpret_cast<const D3D12_COMMAND_QUEUE_DESC*>(a1),
-                                                        riid, reinterpret_cast<void**>(a3)));
+            const auto* x = reinterpret_cast<const std::uint32_t*>(a1);
+            const std::uint32_t type = x[0], flags = x[1], pipe = x[2], index = x[3];
+            D3D12_COMMAND_QUEUE_DESC desc{};
+            desc.Type = static_cast<D3D12_COMMAND_LIST_TYPE>(type);
+            desc.Flags = static_cast<D3D12_COMMAND_QUEUE_FLAGS>(flags & D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT);
+            desc.Priority = type == D3D12_COMMAND_LIST_TYPE_COMPUTE && (pipe == 1 || pipe == 3)
+                                ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH
+                                : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            BT_INFO("d3d12_xs", "CreateCommandQueueX: type %u flags 0x%x pipe %u queue %u -> priority %d\n", type, flags,
+                    pipe, index, desc.Priority);
+            return hr_to_u64(proxy_create_command_queue(self, &desc, riid, reinterpret_cast<void**>(a3)));
         }
         note_slot(Slot);
         if (Slot >= self->slot_count) return hr_to_u64(refuse_beyond_device(Slot, self->slot_count));

@@ -845,8 +845,11 @@ HRESULT STDMETHODCALLTYPE Device::CreateCommandQueue(const D3D12_COMMAND_QUEUE_D
                                                                  state_.info.queue_family, *desc, riid, out,
                                                                  identity(), state_.clock));
     // A VkQueue of the type's own family first, then the graphics family; shared when every one is in use.
-    const bool compute = desc->Type == D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    const bool copy = desc->Type == D3D12_COMMAND_LIST_TYPE_COPY;
+    // A copy queue on the async-compute family (no transfer-only family) shares the compute pool (core.cpp)
+    const bool copy_on_compute = desc->Type == D3D12_COMMAND_LIST_TYPE_COPY && state_.info.copy_queues.empty() &&
+                                 state_.info.copy_family == state_.info.compute_family;
+    const bool compute = desc->Type == D3D12_COMMAND_LIST_TYPE_COMPUTE || copy_on_compute;
+    const bool copy = desc->Type == D3D12_COMMAND_LIST_TYPE_COPY && !copy_on_compute;
     auto& own_users = compute ? compute_users_ : copy_users_;
     const auto& own_queues = compute ? state_.info.compute_queues : state_.info.copy_queues;
     const std::uint32_t own_family = compute ? state_.info.compute_family : state_.info.copy_family;
@@ -867,6 +870,9 @@ HRESULT STDMETHODCALLTYPE Device::CreateCommandQueue(const D3D12_COMMAND_QUEUE_D
     if (sharing)
         log_once("CreateCommandQueue: every Vulkan queue of the family is in use; this D3D12 queue shares one with "
                  "the others on it (their batches run in submission order), type", desc->Type);
+    BT_INFO("d3d12", "CreateCommandQueue: type %d priority %d -> %s VkQueue %zu%s\n", int(desc->Type),
+            desc->Priority, users == &queue_users_ ? "graphics-family" : compute ? "compute-family" : "copy-family",
+            slot, sharing ? " (shared)" : "");
     // Child holds a device reference until after the lease has been released.
     std::shared_ptr<void> lease(nullptr, [this, users, slot](void*) {
         std::lock_guard lock(queue_mutex_);

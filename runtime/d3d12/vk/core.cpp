@@ -871,15 +871,15 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     for (std::uint32_t i = 0; i < command_queue_count; ++i)
         get_queue(owned.device, info.queue_family, i, &info.command_queues[i]);
     if (compute_count) {
-        // Copies on the async-compute family split its queues with the compute queues: one VkQueue per live queue.
-        const bool split = info.copy_family == info.compute_family && compute_count > 1;
-        const std::uint32_t for_compute = split ? compute_count / 2 : compute_count;
+        // Copies on the async-compute family take from the same pool as compute queues (CreateCommandQueue), first
+        // come first served. Splitting it in halves up front gave GTA VI's four async compute queues (pipes 0-3,
+        // gfx::Device_Init) two VkQueues, and pushed the other two onto the graphics queue, where their work ran in
+        // order with all graphics work, for copy queues the title never creates (sp581 timeline: 1 direct, 4 compute).
         for (std::uint32_t i = 0; i < compute_count; ++i) {
             VkQueue q = VK_NULL_HANDLE;
             get_queue(owned.device, info.compute_family, i, &q);
-            (i < for_compute ? info.compute_queues : info.copy_queues).push_back(q);
+            info.compute_queues.push_back(q);
         }
-        if (info.copy_family == info.compute_family && !split) info.copy_family = UINT32_MAX;
     }
     for (std::uint32_t i = 0; i < copy_count; ++i) {
         VkQueue q = VK_NULL_HANDLE;
