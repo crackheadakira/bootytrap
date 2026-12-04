@@ -185,5 +185,5 @@ More on `replay`:
 | qrenderdoc cannot open the capture | the stock library | open it through `tools/renderdoc/qrenderdoc.sh` |
 | an XML export of many GB | every buffer exported | `RDOC_SD_BUFFER_MAX` / `RDOC_SD_BUFFER_KEEP` |
 | `in-place title textures refused by the driver` only under RenderDoc, loading crawls | a layer built before the console-layout image structures were added | rebuild the layer from the current patch; `BOOTYTRAP_TEXTURES_IN_PLACE=0` is the fallback (copies) |
-| qrenderdoc replay of an in-world capture crawls (sp584: one thread busy for minutes, ~100 MB of 5.5 GB read) | recreating ~35k images and views plus sparse binds | capture a smaller scene, or test in game; `RDOC_INIT_CACHE` keeps RAM down |
+| qrenderdoc replay of an in-world capture crawls (sp584: one thread busy for minutes, ~100 MB of 5.5 GB read) | 97% in `GPUAddressRangeTracker::AddRangeAtIndex`: every in-place image's descriptor-lookup address was its placeholder memory + offset, so ~23k images shared one address and the overlap lists grew quadratically | fixed in the patch (in-place images use their buffer's address + offset); `RDOC_INIT_CACHE` keeps RAM down |
 | a problem that does not show under RenderDoc, or only under it | capturing changes the timing of submissions | compare with a normal run of the same build before chasing it |

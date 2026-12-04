@@ -400,7 +400,17 @@ fn vertex_stage(
     buffers: &HashMap<(u32, u32), u64>,
 ) -> Result<Geometry, String> {
     // the draws: (vertex count, instance count, first vertex, first instance), from the indirect buffer if any
+    // (vertex or index count, instances, first vertex or index, first instance) and an indexed draw's vertex offset
+    let mut offsets: Vec<i32> = Vec::new();
     let draws: Vec<[u32; 4]> = match d.indirect {
+        // VkDrawIndexedIndirectCommand: index count, instances, first index, vertex offset, first instance
+        Some((b, off, count, stride)) if d.indexed.is_some() => (0..count as u64)
+            .map(|k| {
+                let a = crate::run::args(frame, store, gpu, b, off + k * stride.max(20) as u64, 5);
+                offsets.push(a[3] as i32);
+                [a[0], a[1], a[2], a[4]]
+            })
+            .collect(),
         Some((b, off, count, stride)) => (0..count as u64)
             .map(|k| {
                 let a = crate::run::args(frame, store, gpu, b, off + k * stride.max(16) as u64, 4);
@@ -424,6 +434,7 @@ fn vertex_stage(
         // an indexed draw: each position's vertex from the index buffer (fv = the first index)
         let index_of: Vec<u32> = match d.indexed {
             Some((b, off, wide, vo)) => {
+                let vo = offsets.get(di).copied().unwrap_or(vo);
                 let bytes = if wide { 4 } else { 2 };
                 let first = off + fv as u64 * bytes;
                 let dw = crate::run::args(frame, store, gpu, b, first & !3, ((vc as u64 * bytes + 7) / 4) as usize);

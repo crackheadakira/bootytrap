@@ -414,8 +414,17 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
         let buffers = bind_set0(frame, &store, &images, set0);
         // the shader
         let module_id = frame.pipelines.get(&d.pipeline).copied().unwrap_or(0);
-        let spirv = module_words(&store, frame, module_id)?;
-        let module = Module::parse(&spirv)?;
+        // a shader the export left out (code over RDOC_SD_BUFFER_MAX): skipped when replaying a list of chunks
+        let loaded = module_words(&store, frame, module_id)
+            .and_then(|spirv| Module::parse(&spirv).map(|m| (m, spirv)));
+        let (module, spirv) = match loaded {
+            Ok(x) => x,
+            Err(e) if o.dispatches.len() > 1 => {
+                println!("== chunk {at}: skipped, module {module_id}: {e} (RDOC_SD_BUFFER_KEEP its code buffer)");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let size = local_size(&spirv).ok_or("no LocalSize")?;
         let groups = match d.indirect {
             Some((b, off)) => {

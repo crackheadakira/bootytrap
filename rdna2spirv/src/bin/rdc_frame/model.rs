@@ -15,6 +15,8 @@ pub struct Image {
     pub snapshot: Option<(u64, u64)>, // (buffer index, bytes)
     pub bind: Option<ImageBind>,
     pub swizzle: Option<u32>, // the console swizzle mode of an in-place image (VkBootytrapImageSwizzle)
+    // a sparse image's GPU address: its descriptor capture-replay data (VkOpaqueCaptureDescriptorDataCreateInfoEXT)
+    pub capture_va: Option<u64>,
 }
 
 // where an image's memory is: an in-place image at a buffer's offset (VkBootytrapBindImageBuffer), or memory + offset
@@ -207,6 +209,12 @@ impl Frame {
                             snapshot: None,
                             bind: None,
                             swizzle: c.all("swizzleMode").next().and_then(|v| v.parse().ok()),
+                            capture_va: c
+                                .fields
+                                .iter()
+                                .find(|(p, _)| p.contains("opaqueCaptureDescriptorData"))
+                                .and_then(|(_, v)| v.parse().ok())
+                                .filter(|&a: &u64| a != 0),
                         },
                     );
                 }
@@ -519,11 +527,12 @@ impl Frame {
                 }
                 "vkCmdDraw"
                 | "vkCmdDrawIndexed"
+                | "vkCmdDrawIndexedIndirect"
                 | "vkCmdDrawIndirect"
                 | "vkCmdDrawMeshTasksEXT"
                 | "vkCmdDrawMeshTasksIndirectEXT" => {
                     let (views, depth, area) = targets.get(&cb).cloned().unwrap_or_default();
-                    let indexed = c.name == "vkCmdDrawIndexed";
+                    let indexed = c.name == "vkCmdDrawIndexed" || c.name == "vkCmdDrawIndexedIndirect";
                     let mesh = match c.name.as_str() {
                         "vkCmdDrawMeshTasksEXT" => Some(MeshTasks::Groups([
                             n(&c, "groupCountX") as u32,
@@ -547,7 +556,7 @@ impl Frame {
                         instance_count: (n(&c, "instanceCount") as u32).max(1),
                         first_vertex: n(&c, if indexed { "firstIndex" } else { "firstVertex" }) as u32,
                         first_instance: n(&c, "firstInstance") as u32,
-                        indirect: (c.name == "vkCmdDrawIndirect").then(|| {
+                        indirect: (c.name == "vkCmdDrawIndirect" || c.name == "vkCmdDrawIndexedIndirect").then(|| {
                             (
                                 n(&c, "buffer"),
                                 n(&c, "offset"),
@@ -682,6 +691,9 @@ impl Frame {
     // descriptor slot of (set, binding, element)
     /// the GPU address an image's memory starts at (low 48 bits), from its bind
     pub fn image_address(&self, image: &Image) -> Option<u64> {
+        if image.bind.is_none() {
+            return image.capture_va.map(|a| a & ((1 << 48) - 1));
+        }
         let a = match image.bind? {
             ImageBind::Buffer(b, off) => self.buffers.get(&b)?.address? + off,
             ImageBind::Memory(m, off) => self.memories.get(&m)?.address? + off,

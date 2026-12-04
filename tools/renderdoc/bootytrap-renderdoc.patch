@@ -1007,7 +1007,7 @@ index ee633c8..8f1008d 100644
          // sanitise diff start/end. Since the mapped pointer might be written on another thread
          // (or even the GPU) this could cause a difference to appear and disappear transiently. In
 diff --git a/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp b/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
-index 8560fe2..2446c30 100644
+index 8560fe2..c1d7cdc 100644
 --- a/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
 +++ b/renderdoc/driver/vulkan/wrappers/vk_resource_funcs.cpp
 @@ -354,8 +354,43 @@ bool WrappedVulkan::Serialise_vkAllocateMemory(SerialiserType &ser, VkDevice dev
@@ -1214,6 +1214,28 @@ index 8560fe2..2446c30 100644
  
          if(!ok)
            return false;
+@@ -3720,6 +3825,21 @@ bool WrappedVulkan::Serialise_vkBindImageMemory2(SerialiserType &ser, VkDevice d
+         {
+           VkDeviceAddress addr = imgInfo.address;
+ 
++          // Bootytrap: an image bound at a buffer's address (VkBootytrapBindImageBuffer) is there, not
++          // at its placeholder memory + offset (where all in-place images would share one address and
++          // the range tracker's overlap lists grow quadratically: an hour to open a capture)
++          const VkBootytrapBindImageBuffer *inPlace = (const VkBootytrapBindImageBuffer *)FindNextStruct(
++              &bindInfo, VK_STRUCTURE_TYPE_BOOTYTRAP_BIND_IMAGE_BUFFER);
++          if(addr == 0 && inPlace && inPlace->buffer != VK_NULL_HANDLE)
++          {
++            VkBufferDeviceAddressInfo getInfo = {
++                VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
++                NULL,
++                Unwrap(inPlace->buffer),
++            };
++            addr = ObjDisp(device)->GetBufferDeviceAddress(Unwrap(device), &getInfo) + inPlace->offset;
++          }
++
+           if(addr == 0)
+           {
+             const VulkanCreationInfo::Memory &memInfo =
 diff --git a/renderdoc/serialise/serialiser.cpp b/renderdoc/serialise/serialiser.cpp
 index 4122dee..4f1c2a3 100644
 --- a/renderdoc/serialise/serialiser.cpp
