@@ -480,6 +480,25 @@ void note_virtual_alloc(ULONGLONG attributes, DWORD allocation_type, DWORD prote
             rt::startup_trace::quote(rt::startup_trace::where(reinterpret_cast<uint64_t>(caller))));
 }
 
+// The CPU protection of each range the title reserves for physical pages (XMemVirtualAlloc with MEM_PHYSICAL):
+// BOOTYTRAP_SLAB_PHYSICAL=regions places a page by the region it is first mapped into
+std::mutex g_physical_regions_mutex;
+std::map<uintptr_t, std::pair<uintptr_t, DWORD>> g_physical_regions;  // base -> (end, protect)
+
+void note_physical_region(void* p, SIZE_T size, DWORD protect) {
+    const auto base = reinterpret_cast<uintptr_t>(p);
+    std::lock_guard lock(g_physical_regions_mutex);
+    g_physical_regions[base] = {base + size, protect};
+}
+
+DWORD physical_region_protect(uintptr_t va) {
+    std::lock_guard lock(g_physical_regions_mutex);
+    auto it = g_physical_regions.upper_bound(va);
+    if (it == g_physical_regions.begin()) return 0;
+    --it;
+    return va < it->second.first ? it->second.second : 0;
+}
+
 namespace physical {
 void* reserve_placeholder(void* address, SIZE_T size, DWORD allocation_type);
 bool inside_placeholder(uintptr_t va, SIZE_T size);
@@ -672,6 +691,7 @@ void budget_note_region(void* p, SIZE_T size, DWORD protect) {
 void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type, ULONGLONG attributes, DWORD protect) {
     void* p = xmem_virtual_alloc(address, size, allocation_type, attributes, protect, _ReturnAddress());
     if (!address) budget_note_region(p, size, protect);
+    if (p && (allocation_type & kXmemPhysical)) note_physical_region(p, size, protect);
     if (xmem_log_min()) {
         bool watched = false;
         {
@@ -799,6 +819,9 @@ struct Frame {
     bool pool = false;
     bool vram = false;
     std::uint32_t gpu_maps = 0;  // slot 31's mappings of it
+    // A non-pool slab page untouched since it was allocated or zeroed: its memory can be swapped for another zeroed
+    // page with no copy (BOOTYTRAP_SLAB_PHYSICAL=regions, on its first mapping)
+    bool fresh = false;
 };
 
 struct State {
@@ -1154,6 +1177,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
         if (f.allocated || f.mappings) continue;
         if (!physical::zero_frame(s, f)) continue;
         f.allocated = true;
+        f.fresh = f.slab && !f.pool;
         pages[got++] = page;
     }
     const ULONG_PTR rest = wanted - got;
@@ -1177,6 +1201,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
                     f.offset = run.offset + static_cast<ULONG64>(i) * physical::kPage;
                     f.allocated = true;
                     f.slab = true;
+                    f.fresh = true;
                     s.frames.push_back(f);
                     pages[got++] = physical::page_number(s.frames.size() - 1);
                 }
@@ -1498,6 +1523,49 @@ bool alias_unmap(State& s, uintptr_t begin, uintptr_t end) {
 
 // Aliases slab pages[0..n) at va, va + kPage, ... (inside an alias region), one map per run of consecutive offsets of
 // one slab. What was aliased there is replaced.
+// BOOTYTRAP_SLAB_PHYSICAL=regions: physical pages outside the stream pool are allocated in VRAM, and on their first
+// mapping the region's protection decides. The title maps them into regions it reserved with a CPU protection; a
+// cached one (no PAGE_WRITECOMBINE) is memory it reads on the CPU, as the 100 MiB 0x2004 part of its descriptor-heap
+// pool (FUN_141e86440) that the draw-list builder walks every frame: those pages move to GTT, where the CPU reads at
+// RAM speed (VRAM over the BAR: ~25 MiB/s; sp642 IBS ~17.8k cycles a load). Write-combined regions (the 2.2 GB
+// transient memory, the 47 MiB 0x2404 part) stay in VRAM, for the GPU: all of them in GTT quadrupled GPU time (sp644).
+// Only fresh pages move (zero, never mapped or written), so nothing is copied; those mapped in one call share one run.
+bool rehome_fresh_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t n) {
+    static const bool on = bootytrap::sw::get(bootytrap::sw::SLAB_PHYSICAL) == "regions";
+    if (!on) return true;
+    std::vector<Frame*> move;
+    for (size_t k = 0; k < n; ++k) {
+        Frame* f = frame(s, pages[k]);
+        if (!f || !f->slab || f->pool || !f->fresh) continue;
+        f->fresh = false;
+        const DWORD protect = physical_region_protect(vas[k]);
+        if (protect && !(protect & PAGE_WRITECOMBINE) && (protect & 0xFF) != PAGE_NOACCESS) move.push_back(f);
+    }
+    if (move.empty()) return true;
+    rt::xmem::SlabRun run;
+    if (!g_slabs.allocate(rt::xmem::SlabPlacement::gtt, move.size() * kPage, run)) {
+        BT_WARN_FIRST(8, "xmem", "no GTT for %zu physical pages of a cached region: they stay in VRAM\n", move.size());
+        return true;
+    }
+    auto* view = static_cast<std::uint8_t*>(slab_view(s, run.memory));
+    if (!view) {
+        g_slabs.free(run);
+        return true;
+    }
+    std::memset(view + run.offset, 0, move.size() * kPage);
+    for (size_t k = 0; k < move.size(); ++k) {
+        g_slabs.free({reinterpret_cast<std::uint64_t>(move[k]->section), move[k]->offset, kPage});
+        move[k]->section = reinterpret_cast<HANDLE>(run.memory);
+        move[k]->offset = run.offset + k * kPage;
+    }
+    static std::atomic<std::uint64_t> moved{0};
+    const std::uint64_t total = moved.fetch_add(move.size(), std::memory_order_relaxed) + move.size();
+    BT_INFO_FIRST(64, "xmem", "physical pages at 0x%llx (+%zu in this map, protect 0x%lx) in GTT: a CPU-cached "
+                  "region; %llu MiB so far\n", static_cast<unsigned long long>(vas[0]), move.size(),
+                  physical_region_protect(vas[0]), static_cast<unsigned long long>(total >> 4));
+    return true;
+}
+
 bool alias_map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
     State::AliasRegion* region = alias_region(s, va, va + n * kPage);
     if (!region) {
@@ -1665,6 +1733,7 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
                     }
         }
         if (kind == Kind::slab) {
+            rehome_fresh_pages(s, vas + i, pages + i, j - i);
             for (size_t k = i; k < j; ++k) {
                 Frame* f = frame(s, pages[k]);
                 if (f->pool && !f->section &&
@@ -2153,6 +2222,7 @@ bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_
             const std::size_t n = std::min<std::size_t>(physical::kPage - at, size - done);
             spans.push_back({static_cast<std::uint8_t*>(it->second.view) + f->offset + at, n});
             if (write) bootytrap::bvh_probe::note_physical(f->section, f->offset + at, n, "dstorage physical pages");
+            if (write) f->fresh = false;
             if (write && (!f->slab || f->pool))
                 written.push_back({0, f->section, f->offset, false, std::uint32_t(at), std::uint32_t(at + n)});
             done += n;
