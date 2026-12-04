@@ -34,6 +34,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "core/shims.h"
 #include "core/switches.h"
@@ -136,6 +137,46 @@ inline std::string stack_from(const CONTEXT& start_context) {
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, c.Rip, fn, &c, &handler_data, &frame, nullptr);
     }
     return out + "]";
+}
+
+// An exception raised in Unix code (a host library under Wine: the Vulkan driver, a layer; glibc's abort arrives as
+// 0x80000101) has no PE frames to unwind. Logs the words of the stack from rsp that point into executable Unix
+// mappings (Z:\proc\self\maps) as file+offset, for addr2line: sp601 aborted in "realloc(): invalid old size" with
+// the RenderDoc layer loaded and nothing else to go on.
+inline void log_native_stack(uint64_t rsp) {
+    struct Map { uint64_t start, end, offset; std::string path; };
+    std::vector<Map> maps;
+    if (FILE* m = std::fopen("Z:\\proc\\self\\maps", "rb")) {
+        char line[1024];
+        while (std::fgets(line, sizeof(line), m)) {
+            unsigned long long start = 0, end = 0, offset = 0;
+            char perms[8] = {};
+            int path_at = 0;
+            if (std::sscanf(line, "%llx-%llx %7s %llx %*s %*s %n", &start, &end, perms, &offset, &path_at) < 4) continue;
+            if (perms[2] != 'x' || !path_at || line[path_at] != '/') continue;
+            std::string path(line + path_at);
+            while (!path.empty() && (path.back() == '\n' || path.back() == ' ')) path.pop_back();
+            maps.push_back({start, end, offset, path});
+        }
+        std::fclose(m);
+    }
+    std::string frames = "[";
+    int found = 0;
+    for (uint64_t at = rsp & ~7ull; found < 64 && at < (rsp & ~7ull) + 0x10000; at += 0x1000 - (at & 0xfff)) {
+        uint64_t words[512];
+        SIZE_T got = 0;
+        const SIZE_T want = 0x1000 - (at & 0xfff);
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), words, want, &got) || !got) break;
+        for (SIZE_T i = 0; i < got / 8 && found < 64; ++i)
+            for (const Map& m : maps)
+                if (words[i] >= m.start && words[i] < m.end) {
+                    const std::size_t slash = m.path.rfind('/');
+                    frames += std::string(found++ ? "," : "") +
+                              quote(m.path.substr(slash + 1) + "+" + hex(words[i] - m.start + m.offset));
+                    break;
+                }
+    }
+    event("native_stack", "\"maps\":" + std::to_string(maps.size()) + ",\"frames\":" + frames + "]");
 }
 
 inline std::string utf8_from_wide(const wchar_t* w, int len) {
@@ -274,6 +315,8 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
             }
             if (info.ContextRecord) f += ",\"stack\":" + stack_from(*info.ContextRecord);
             event("exception", f);
+            if (info.ContextRecord && where(reinterpret_cast<uint64_t>(r.ExceptionAddress)).rfind("0x", 0) == 0)
+                log_native_stack(info.ContextRecord->Rsp);
             // A write to address 0 is how the title's watchdog stops the process when a thread stops making progress
             // (RVA 0x2215c35). The faulting thread's stack names only the watchdog, so log every other thread's.
             if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2 &&
