@@ -1539,7 +1539,12 @@ bool rehome_fresh_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, 
         if (!f || !f->slab || f->pool || !f->fresh) continue;
         f->fresh = false;
         const DWORD protect = physical_region_protect(vas[k]);
-        if (protect && !(protect & PAGE_WRITECOMBINE) && (protect & 0xFF) != PAGE_NOACCESS) move.push_back(f);
+        // GPU-read-only cached parts (0x1004) are descriptor-heap pages the layer moves to GTT itself, with a copy,
+        // once the title places the heap (move_slab_frames_to_gtt): left to that
+        constexpr DWORD kGraphicsReadOnly = 0x1000;
+        if (protect && !(protect & PAGE_WRITECOMBINE) && !(protect & kGraphicsReadOnly) &&
+            (protect & 0xFF) != PAGE_NOACCESS)
+            move.push_back(f);
     }
     if (move.empty()) return true;
     rt::xmem::SlabRun run;
