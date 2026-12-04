@@ -13,6 +13,14 @@ pub struct Image {
     pub mips: u32,
     pub layers: u32,
     pub snapshot: Option<(u64, u64)>, // (buffer index, bytes)
+    pub bind: Option<ImageBind>,
+}
+
+// where an image's memory is: an in-place image at a buffer's offset (VkBootytrapBindImageBuffer), or memory + offset
+#[derive(Clone, Copy, Debug)]
+pub enum ImageBind {
+    Buffer(u64, u64),
+    Memory(u64, u64),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,6 +54,7 @@ pub struct Buffer {
 #[derive(Clone, Debug, Default)]
 pub struct Memory {
     pub size: u64,
+    pub address: Option<u64>, // the opaque capture address the memory was allocated at
     pub snapshot: Option<(u64, u64)>,
 }
 
@@ -191,8 +200,39 @@ impl Frame {
                             mips: n(&c, "CreateInfo/mipLevels") as u32,
                             layers: n(&c, "CreateInfo/arrayLayers") as u32,
                             snapshot: None,
+                            bind: None,
                         },
                     );
+                }
+                "vkBindImageMemory" => {
+                    let bind = ImageBind::Memory(n(&c, "memory"), n(&c, "memoryOffset"));
+                    if let Some(i) = f.images.get_mut(&n(&c, "image")) {
+                        i.bind = Some(bind);
+                    }
+                }
+                "vkBindImageMemory2" => {
+                    // per bind info, in field order: [pNext buffer, offset,] image, memory, memoryOffset
+                    let (mut buffer, mut offset, mut image, mut memory) = (None, 0, 0, 0);
+                    for (path, v) in &c.fields {
+                        let v: u64 = v.parse().unwrap_or(0);
+                        if path.ends_with("pNext/buffer") {
+                            buffer = Some(v);
+                        } else if path.ends_with("pNext/offset") {
+                            offset = v;
+                        } else if path.ends_with("struct/image") {
+                            image = v;
+                        } else if path.ends_with("struct/memory") {
+                            memory = v;
+                        } else if path.ends_with("struct/memoryOffset") {
+                            let bind = match buffer.take() {
+                                Some(b) => ImageBind::Buffer(b, offset),
+                                None => ImageBind::Memory(memory, v),
+                            };
+                            if let Some(i) = f.images.get_mut(&image) {
+                                i.bind = Some(bind);
+                            }
+                        }
+                    }
                 }
                 "vkCreateImageView" => {
                     f.views.insert(
@@ -239,8 +279,14 @@ impl Frame {
                     b.bind = Some((n(&c, "memory"), n(&c, "memoryOffset")));
                 }
                 "vkAllocateMemory" => {
-                    f.memories.entry(n(&c, "Memory")).or_default().size =
-                        n(&c, "AllocateInfo/allocationSize");
+                    let address = c
+                        .all("opaqueCaptureAddress")
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&a: &u64| a != 0);
+                    let m = f.memories.entry(n(&c, "Memory")).or_default();
+                    m.size = n(&c, "AllocateInfo/allocationSize");
+                    m.address = address;
                 }
                 "vkCreateDescriptorSetLayout" => {
                     let bindings = each(&c, "pBindings/struct/binding");
@@ -618,6 +664,15 @@ impl Frame {
     }
 
     // descriptor slot of (set, binding, element)
+    /// the GPU address an image's memory starts at (low 48 bits), from its bind
+    pub fn image_address(&self, image: &Image) -> Option<u64> {
+        let a = match image.bind? {
+            ImageBind::Buffer(b, off) => self.buffers.get(&b)?.address? + off,
+            ImageBind::Memory(m, off) => self.memories.get(&m)?.address? + off,
+        };
+        Some(a & ((1 << 48) - 1))
+    }
+
     pub fn slot(&self, set: u64, binding: u32, element: u64) -> Option<&Slot> {
         let layout = self.set_layouts.get(self.set_layout.get(&set)?)?;
         let mut base = 0u64;

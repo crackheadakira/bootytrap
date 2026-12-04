@@ -156,6 +156,11 @@ More on `replay`:
   - The oracle dispatches raw on that GPU. On the display GPU a kernel that faults resets the desktop's graphics
     ring, so check what the oracle will run first.
 - `RDC_THREADS` sets the interpreter's worker threads (default: every core).
+- Raw descriptors (`--raw-descriptors` builds): the `Bootytrap.AMD` buffer ops read memory through the V#, and a raw
+  T# resolves to the captured image bound at its base address (`vkBindImageMemory2`, including the in-place buffer
+  binds); a raw S# is decoded into filters and address modes. `RDC_RAW_DEBUG=1` prints each T#/S# and what it
+  resolved to. A T# with no image at its address reads as unbound (zero) and is listed under "not modelled".
+- Image snapshots larger than `RDOC_SD_BUFFER_MAX` read as zero; the replay names the buffer indices to keep.
 
 **Workflow.**
 1. Capture.
