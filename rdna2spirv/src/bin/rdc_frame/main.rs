@@ -3,6 +3,7 @@
 //
 //   rdc_frame events <capture.zip.xml> <shaders dir> <out.tsv>
 //       the frame's commands in recorded order, pipelines named after the translated shaders their modules hash to
+//   rdc_frame dump-list <capture.zip.xml> <list>: lines "<chunk> <GPU address hex> <dwords>", one load for all
 //   rdc_frame replay <capture.zip.xml> <chunk>[,<chunk>...] [--groups A-B] [--wave 32|64] [--trace ID,ID] [--max-steps N]
 //                    [--save STATE] [--load STATE]
 //       the dispatches and draws recorded at those chunk indices run in the SPIR-V interpreter, in order, from the
@@ -161,6 +162,12 @@ fn main() {
                 PathBuf::from(&args[2]),
                 args.get(3).and_then(|v| v.parse().ok()).unwrap_or(1600),
             );
+        }
+        Some("dump-list") if args.len() >= 4 => {
+            if let Err(e) = peek::dump_list(PathBuf::from(&args[2]), PathBuf::from(&args[3])) {
+                eprintln!("rdc_frame dump-list: {e}");
+                std::process::exit(1);
+            }
         }
         Some("dump") if args.len() >= 5 => {
             let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0);
