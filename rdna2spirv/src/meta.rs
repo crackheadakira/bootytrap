@@ -321,12 +321,99 @@ struct Events {
     table_buffers: BTreeMap<i64, Option<BTreeSet<u64>>>,
     // A buffer instruction's V# came from neither a user SGPR nor a table load (modified, or through memory)
     table_buffers_incomplete: bool,
+    // (user SGPR, byte offset) of a table slot read at a constant offset -> what the shader uses it as
+    table_slots: BTreeMap<(i64, u64), Slot>,
+    // User SGPR -> what descriptors read from its table at run-time offsets are used as
+    table_dynamic: BTreeMap<i64, BTreeSet<&'static str>>,
+    // User SGPR -> the byte offset of every dword a scalar load reads from its table at a constant offset
+    table_dwords: BTreeMap<i64, BTreeSet<u64>>,
+}
+
+// A table slot's use, for building inputs without a capture (docs/oracle_diff.md, "Capture-free mode"): a V#
+// (vsharp), a T# (tsharp, 4 or 8 dwords), an S# (ssharp), or a pointer (ptr64, or ptr32 with a zero high dword)
+#[derive(Default)]
+struct Slot {
+    kind: &'static str,
+    dwords: u64,
+    ops: BTreeSet<String>,
+    dims: BTreeSet<u8>,
+    d16: bool,
+    a16: bool,
+    conflict: bool,
+}
+
+// An image instruction's fields that shape the T# it needs
+#[derive(Clone, Copy, Default)]
+struct ImageUse {
+    dim: u8,
+    a16: bool,
+    d16: bool,
+}
+
+// The table run `n` SGPRs from `base` hold: Ok((table, offset)) when they are consecutive dwords of one table at a
+// constant offset, Err(table) when any is a table's dword at a run-time offset, None otherwise
+fn table_run(sym: &Sym, base: i64, n: i64) -> Option<Result<(i64, u64), i64>> {
+    let tags: Vec<Option<Tag>> = (base..base + n).map(|r| sym.get(&r).copied()).collect();
+    if let Some(Tag::Desc(u, o)) = tags[0]
+        && tags.iter().enumerate().all(|(i, t)| *t == Some(Tag::Desc(u, o + 4 * i as u64)))
+    {
+        return Some(Ok((u, o)));
+    }
+    tags.iter().find_map(|t| match t {
+        Some(Tag::DescDyn(u)) | Some(Tag::Desc(u, _)) => Some(Err(*u)),
+        _ => None,
+    })
 }
 
 impl Events {
+    // The SGPRs from `base` used as a `kind` of `dwords` dwords by `op`: recorded on the table slot they came from
+    fn slot(&mut self, sym: &Sym, base: i64, dwords: i64, kind: &'static str, op: &str, image: Option<ImageUse>) {
+        match table_run(sym, base, dwords) {
+            Some(Ok((u, o))) => {
+                let s = self.table_slots.entry((u, o)).or_default();
+                if s.kind.is_empty() {
+                    s.kind = kind;
+                } else if s.kind != kind {
+                    s.conflict = true;
+                }
+                s.dwords = s.dwords.max(dwords as u64);
+                s.ops.insert(op.to_string());
+                if let Some(i) = image {
+                    s.dims.insert(i.dim);
+                    s.d16 |= i.d16;
+                    s.a16 |= i.a16;
+                }
+            }
+            Some(Err(u)) => {
+                self.table_dynamic.entry(u).or_default().insert(kind);
+            }
+            None => {}
+        }
+    }
+
+    // A pointer in the two SGPRs from `lo`, if they came from a table: a 64-bit one, or a 32-bit one with a zero high
+    // dword
+    fn pointer(&mut self, sym: &Sym, lo: i64, op: &str) {
+        if let Some(Tag::Desc(u, o)) = sym.get(&lo).copied()
+            && sym.get(&(lo + 1)).copied() == Some(Tag::Const(0))
+        {
+            let s = self.table_slots.entry((u, o)).or_default();
+            if s.kind.is_empty() {
+                s.kind = "ptr32";
+            } else if s.kind != "ptr32" {
+                s.conflict = true;
+            }
+            s.dwords = s.dwords.max(1);
+            s.ops.insert(op.to_string());
+            return;
+        }
+        self.slot(sym, lo, 2, "ptr64", op, None);
+    }
+
     // A buffer instruction's V# in the 4 SGPRs from `base`: a user SGPR V# (vsharp), a table's at a known offset, a
     // table's at a dynamic one, or untraced
-    fn buffer_vsharp(&mut self, sym: &Sym, base: i64) {
+    fn buffer_vsharp(&mut self, sym: &Sym, base: i64, op: &str) {
+        self.slot(sym, base, 4, "vsharp", op, None);
         if let Some(us) = users(sym, base, 4) {
             self.vsharp.extend(us);
             return;
@@ -477,7 +564,7 @@ fn table_load(sym: &Sym, args: &Args) -> Option<(i64, Option<u64>)> {
     Some((u, off.map(|o| o & 0xFFFFF)))
 }
 
-fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool) {
+fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool, image: Option<ImageUse>) {
     let (sym, scale, ptr_stride) = (&st.sym, &st.scale, &st.pstride);
     let a = &args.a;
 
@@ -485,6 +572,16 @@ fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool) {
         if let Some(base) = sgpr_base(a[1], 2, true) {
             let desc = ["s_load_dwordx4", "s_load_dwordx8", "s_load_dwordx16"].contains(&op);
             ev.ptr_pair(sym, base, desc);
+            ev.pointer(sym, base, op);
+            if op.starts_with("s_load_dword")
+                && let Some((u, Some(o))) = table_load(sym, args)
+                && let Some(&Arg::S(_, n)) = a.first()
+            {
+                let set = ev.table_dwords.entry(u).or_default();
+                for i in 0..n as u64 {
+                    set.insert(o + 4 * i);
+                }
+            }
             if op.starts_with("s_load_dword") {
                 ev.table_extent(sym, base, op, args);
             }
@@ -499,7 +596,7 @@ fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool) {
         && a.len() >= 2
     {
         if let Some(base) = sgpr_base(a[1], 4, true) {
-            ev.buffer_vsharp(sym, base);
+            ev.buffer_vsharp(sym, base, op);
             let wide = [
                 "s_buffer_load_dwordx4",
                 "s_buffer_load_dwordx8",
@@ -513,11 +610,13 @@ fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool) {
     } else if (op.starts_with("global_load") || op.starts_with("global_store")) && a.len() >= 3 {
         if let Some(base) = sgpr_base(a[2], 2, true) {
             ev.ptr_pair(sym, base, false);
+            ev.pointer(sym, base, op);
         }
     } else if op.starts_with("global_atomic_") {
         let idx = if glc { 3 } else { 2 };
         if let Some(base) = a.get(idx).and_then(|&x| sgpr_base(x, 2, true)) {
             ev.ptr_pair(sym, base, false);
+            ev.pointer(sym, base, op);
         }
     } else if starts_any(
         op,
@@ -525,7 +624,7 @@ fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool) {
     ) && a.len() >= 3
     {
         if let Some(base) = sgpr_base(a[2], 4, true) {
-            ev.buffer_vsharp(sym, base);
+            ev.buffer_vsharp(sym, base, op);
         }
     } else if op.starts_with("image_") && a.len() >= 3 {
         if let Some(base) = sgpr_base(a[2], 8, false)
@@ -533,9 +632,15 @@ fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool) {
         {
             ev.tsharp.extend(us);
         }
+        if let Arg::S(base, n) = a[2]
+            && (n == 4 || n == 8)
+        {
+            ev.slot(sym, base, n, "tsharp", op, image);
+        }
         if starts_any(op, SAMPLER_IMAGE_OPS)
             && let Some(base) = a.get(3).and_then(|&x| sgpr_base(x, 4, false))
         {
+            ev.slot(sym, base, 4, "ssharp", op, None);
             let tags: Vec<Option<Tag>> = (base..base + 4).map(|r| sym.get(&r).copied()).collect();
             if let [
                 Some(Tag::Const(a)),
@@ -982,7 +1087,11 @@ fn analyse(p: &Program, user_limit: i64, system: &[i64], vs: bool) -> InsInfo {
                     rbw.insert(*r);
                 }
             }
-            record(&mut ev, &st, inst.name(), &args, glc(inst));
+            let image = match &inst.fields {
+                Fields::Image { dim, a16, d16, .. } => Some(ImageUse { dim: *dim, a16: *a16, d16: *d16 }),
+                _ => None,
+            };
+            record(&mut ev, &st, inst.name(), &args, glc(inst), image);
             step(&mut st, inst.name(), &args, &writes, &vwrites);
             st.written.extend(&writes);
         }
@@ -1217,6 +1326,44 @@ pub fn collect(path: &str, src: &Source, p: &Program) -> Map<String, Value> {
         .collect();
     meta.insert("table_buffers".into(), Value::Array(buffers));
     meta.insert("table_buffers_complete".into(), json!(!ev.table_buffers_incomplete));
+    // Every table slot's use, and the loaded dwords no descriptor or pointer use covers (data), for building a
+    // dispatch's inputs without a capture (docs/oracle_diff.md, "Capture-free mode")
+    let mut slots: Vec<Value> = Vec::new();
+    let mut covered: BTreeMap<i64, BTreeSet<u64>> = BTreeMap::new();
+    for (&(r, o), s) in &ev.table_slots {
+        let mut row = json!({"sgpr": slot(r), "offset": o, "kind": s.kind, "dwords": s.dwords, "ops": s.ops});
+        if !s.dims.is_empty() {
+            row["dims"] = json!(s.dims);
+        }
+        if s.d16 {
+            row["d16"] = json!(true);
+        }
+        if s.a16 {
+            row["a16"] = json!(true);
+        }
+        if s.conflict {
+            row["conflict"] = json!(true);
+        }
+        slots.push(row);
+        let c = covered.entry(r).or_default();
+        for i in 0..s.dwords {
+            c.insert(o + 4 * i);
+        }
+    }
+    for (&r, loaded) in &ev.table_dwords {
+        let data: Vec<u64> = loaded
+            .iter()
+            .copied()
+            .filter(|o| !covered.get(&r).is_some_and(|c| c.contains(o)))
+            .collect();
+        if !data.is_empty() {
+            slots.push(json!({"sgpr": slot(r), "kind": "data", "offsets": data}));
+        }
+    }
+    for (&r, kinds) in &ev.table_dynamic {
+        slots.push(json!({"sgpr": slot(r), "kind": "dynamic", "kinds": kinds}));
+    }
+    meta.insert("table_slots".into(), Value::Array(slots));
     if !ev.literal_samplers.is_empty() {
         meta.insert("literal_samplers".into(), json!(ev.literal_samplers));
     }
