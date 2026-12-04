@@ -163,6 +163,18 @@ fn main() {
                 args.get(3).and_then(|v| v.parse().ok()).unwrap_or(1600),
             );
         }
+        Some("aliases") if args.len() >= 4 => {
+            if let Err(e) = peek::aliases(PathBuf::from(&args[2]), PathBuf::from(&args[3])) {
+                eprintln!("rdc_frame aliases: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("nan-scan") if args.len() >= 3 => {
+            if let Err(e) = peek::nan_scan(PathBuf::from(&args[2]), args.get(3).and_then(|v| v.parse().ok()).unwrap_or(0)) {
+                eprintln!("rdc_frame nan-scan: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("dump-list") if args.len() >= 4 => {
             if let Err(e) = peek::dump_list(PathBuf::from(&args[2]), PathBuf::from(&args[3])) {
                 eprintln!("rdc_frame dump-list: {e}");
