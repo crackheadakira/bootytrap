@@ -32,7 +32,7 @@ application:
 | diffs persistent coherent maps by a hash per 4 KiB page instead of keeping a full reference copy | the runtime flushes buffer-device-address memory at every submit, and a reference copy doubled RAM use |
 | on replay, packs large initial contents LZ4-compressed in system memory instead of upload buffers (`RDOC_INIT_CACHE`, `RDOC_INIT_REPORT`) | a game-sized capture replays within RAM and VRAM |
 | replays imported memory as ordinary memory, and opaque (binding-only) images the same way they were captured | imports cannot be repeated on replay |
-| copies, unwraps (the buffer handle) and serialises the two console-layout image structures | in-place title textures are created, captured and replayed as in a normal run; replay needs the patched RADV |
+| copies, unwraps (the buffer handle) and serialises the two console-layout image structures; on replay, an image bound at a buffer's address skips the size check against its placeholder memory | in-place title textures are created, captured and replayed as in a normal run; replay needs the patched RADV |
 | when converting to XML, drops large buffers from the structured export (`RDOC_SD_BUFFER_MAX`, `RDOC_SD_BUFFER_KEEP`) | `rdc_frame` reads small buffers from the XML+ZIP export without a multi-gigabyte file |
 
 ## Building
