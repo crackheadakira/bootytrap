@@ -54,6 +54,9 @@ class PreparedList {
 public:
     const CommandList* list = nullptr;
     std::vector<detail::Prepared> commands;
+    // Entries a shorter list left over, kept for the next longer one: resizing down and up destroyed and rebuilt them
+    // when lists of different lengths took turns in this slot (sp651)
+    std::vector<detail::Prepared> spare_commands;
     // The draws' own data, by Prepared::draw. Kept from one execution to the next like the PreparedList itself: the
     // first draw_count entries are this list's, and the rest keep their vectors' storage for later draws.
     std::vector<detail::PreparedDraw> draws;
@@ -332,7 +335,15 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     const auto commands = list.commands();
     out.list = &list;
     // Each entry reset in place (Prepared::reset keeps its vectors' storage): assign(n, {}) destroyed and copied them all
-    if (out.commands.size() > commands.size()) out.commands.resize(commands.size());
+    while (out.commands.size() > commands.size()) {
+        out.spare_commands.push_back(std::move(out.commands.back()));
+        out.commands.pop_back();
+    }
+    if (out.commands.capacity() < commands.size()) out.commands.reserve(commands.size());
+    while (out.commands.size() < commands.size() && !out.spare_commands.empty()) {
+        out.commands.push_back(std::move(out.spare_commands.back()));
+        out.spare_commands.pop_back();
+    }
     for (auto& entry : out.commands) entry.reset();
     out.commands.resize(commands.size());
     out.draw_count = 0;
