@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use victory_shader::gfx10::{Fields, Operand};
-use victory_shader::ir::{EXEC, Program, Reg, Value};
+use victory_shader::ir::{Program, Reg, VCC, Value};
 use victory_shader::structure::{Atom, LaneExit, Structured};
 
 // VIctory lower.rs uniform_join: every branch into the block is on SCC values, or on compares of scalars and
@@ -52,11 +52,14 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
             continue;
         }
         for phi in &block.phis {
-            let scalar = matches!(phi.reg, Reg::Scc) || matches!(phi.reg, Reg::S(c) if c < 106);
-            if !scalar || matches!(phi.reg, Reg::S(EXEC) | Reg::S(127)) {
+            let vcc = matches!(phi.reg, Reg::S(c) if c == VCC || (p.wave64 && c == VCC + 1));
+            let scalar = matches!(phi.reg, Reg::Scc) || matches!(phi.reg, Reg::S(c) if c < VCC);
+            if !scalar && !vcc {
                 continue;
             }
-            if is_mask(phi.value) || phi.args.iter().any(|&a| is_mask(a)) {
+            // A compare's VCC ballot is one wave register. A lane bypassing the
+            // compare keeps its old local copy, which cannot own the joined VCC.
+            if !vcc && (is_mask(phi.value) || phi.args.iter().any(|&a| is_mask(a))) {
                 continue;
             }
             let forward: Vec<Value> = block

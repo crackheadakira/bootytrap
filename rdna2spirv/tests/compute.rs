@@ -62,6 +62,17 @@ fn scalar_join_shares_each_predecessor_election() {
 }
 
 #[test]
+fn vcc_join_uses_the_mask_written_by_the_active_lanes() {
+    for profile in [false, true] {
+        let module = rdna2spirv::emit::with_rdna_profile(profile, || translate("vcc_join", 64, true, 4));
+        let mem = run(&module, 64, 64, &out_push(), HashMap::new());
+        for lane in lanes(&mem, 64, 2) {
+            assert_eq!(lane, [Some(0), Some(2)], "RDNA profile: {profile}");
+        }
+    }
+}
+
+#[test]
 fn rdna_scalar_join_uses_one_native_election_and_matches_portable() {
     let portable = translate("scalar_join", 4, false, 4);
     let rdna = rdna2spirv::emit::with_rdna_profile(true, || translate("scalar_join", 4, false, 4));
