@@ -358,6 +358,9 @@ struct DeviceState {
     // DEBUG (BOOTYTRAP_GPU_MARKERS): what the GPU reads at `va` (up to the page end, at most `n` bytes into `gpu`)
     // and what the title holds there (`cpu`); the source as text. The caller holds the submit mutex.
     std::string diag_view(std::uint64_t va, std::uint32_t* gpu, std::uint32_t* cpu, std::size_t n);
+    // DEBUG: [va, va + n) of the window as the GPU reads it, copied on the GPU into host memory and waited for (memory
+    // the CPU cannot read, e.g. GPU-only slab pages in VRAM). For dumps only: one submission and wait a call.
+    bool gpu_read(std::uint64_t va, void* out, std::size_t n);
 
     // The slot of `page`, made (and filled) on first use; one more VA uses it.
     bool acquire_page(const SectionPage& page, std::uint32_t& slot);

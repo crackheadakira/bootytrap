@@ -3,6 +3,8 @@
 #include "memory/readable.h"
 #include "diag/copy_ledger.h"
 #include "diag/submit_timeline.h"
+#include <chrono>
+#include <thread>
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -190,6 +192,14 @@ std::string DeviceState::diag_view(std::uint64_t va, std::uint32_t* gpu, std::ui
         // gpu_section_view has no view of slab memory (it read zeros): the title's own VA, the same memory
         copy_readable(reinterpret_cast<std::uint8_t*>(cpu), va, n);
         std::memcpy(gpu, cpu, n);  // the same bytes: the slab is what the window binds there
+        // A GPU-only slab page (VRAM, not mapped for the CPU) reads as zeros there: copied out on the GPU instead
+        // (cap2: every meshlet header the culler read came out zero)
+        bool zero = true;
+        for (std::size_t k = 0; zero && k < n / 4; ++k) zero = cpu[k] == 0;
+        if (zero && gpu_read(va, gpu, n)) {
+            for (std::size_t k = 0; k < n / 4; ++k)
+                if (gpu[k]) return "slab page (GPU copy)";
+        }
         return "slab page";
     }
     if (const auto it = window.bound.find(page); it != window.bound.end()) {
@@ -230,6 +240,93 @@ std::string DeviceState::diag_view(std::uint64_t va, std::uint32_t* gpu, std::ui
                       (unsigned long long)mbi.RegionSize, mbi.State, mbi.Protect,
                       rt::memory::query_mapped(page, Window::kPage));
     return text;
+}
+
+bool DeviceState::gpu_read(std::uint64_t va, void* out, std::size_t n) {
+    if (!context || window.buffers.empty() || !n || va + n > window.size ||
+        va / Window::kBuffer != (va + n - 1) / Window::kBuffer)
+        return false;
+    auto& vk = context->vk;
+    const VkDevice dev = info.device;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory host = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkSemaphore done = VK_NULL_HANDLE;
+    bool ok = false;
+    do {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = n;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (vk.vkCreateBuffer(dev, &bi, nullptr, &buffer) != VK_SUCCESS) break;
+        VkMemoryRequirements req{};
+        vk.vkGetBufferMemoryRequirements(dev, buffer, &req);
+        const std::uint32_t type = bootytrap::first_memory_type(
+            this->memory, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (type == UINT32_MAX) break;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        if (vk.vkAllocateMemory(dev, &ai, nullptr, &host) != VK_SUCCESS) break;
+        if (vk.vkBindBufferMemory(dev, buffer, host, 0) != VK_SUCCESS) break;
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = info.queue_family;
+        if (vk.vkCreateCommandPool(dev, &pi, nullptr, &pool) != VK_SUCCESS) break;
+        VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ci.commandPool = pool;
+        ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ci.commandBufferCount = 1;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        if (vk.vkAllocateCommandBuffers(dev, &ci, &cb) != VK_SUCCESS) break;
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk.vkBeginCommandBuffer(cb, &begin);
+        VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0,
+                                nullptr, 0, nullptr);
+        VkBufferCopy copy{va % Window::kBuffer, 0, n};
+        vk.vkCmdCopyBuffer(cb, window.buffers[std::size_t(va / Window::kBuffer)], buffer, 1, &copy);
+        if (vk.vkEndCommandBuffer(cb) != VK_SUCCESS) break;
+        VkSemaphoreTypeCreateInfo timeline{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        timeline.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &timeline};
+        if (vk.vkCreateSemaphore(dev, &sci, nullptr, &done) != VK_SUCCESS) break;
+        const std::uint64_t one = 1;
+        VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        ts.signalSemaphoreValueCount = 1;
+        ts.pSignalSemaphoreValues = &one;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &done;
+        {
+            // The dump paths hold the submit lock already (save_dump_pages, dump_hung_dispatch), as read_raw allows
+            std::unique_lock lock(context->submit_mutex(), std::try_to_lock);
+            for (int i = 0; !lock && i < 200; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                lock.try_lock();
+            }
+            if (vk.vkQueueSubmit(info.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) break;
+        }
+        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount = 1;
+        wi.pSemaphores = &done;
+        wi.pValues = &one;
+        if (vk.vkWaitSemaphores(dev, &wi, 10'000'000'000ull) != VK_SUCCESS) break;
+        void* mapped = nullptr;
+        if (vk.vkMapMemory(dev, host, 0, n, 0, &mapped) != VK_SUCCESS) break;
+        std::memcpy(out, mapped, n);
+        vk.vkUnmapMemory(dev, host);
+        ok = true;
+    } while (false);
+    if (done) vk.vkDestroySemaphore(dev, done, nullptr);
+    if (pool) vk.vkDestroyCommandPool(dev, pool, nullptr);
+    if (buffer) vk.vkDestroyBuffer(dev, buffer, nullptr);
+    if (host) vk.vkFreeMemory(dev, host, nullptr);
+    return ok;
 }
 
 bool DeviceState::acquire_page(const SectionPage& page, std::uint32_t& slot) {

@@ -4,7 +4,7 @@
 // with the others (docs/oracle_diff.md, "Captured dispatches").
 //
 //   rdc_frame dispatch-oracle <shaders dir> <capture dir> [--index <index.json>] [--dry] [--cpu-only]
-//                             [--keep-images] [--groups N] [--serve]
+//                             [--keep-images] [--groups N] [--serve [--release]]
 //
 // Memory: only the 64 KiB pages the interpreter touches over every workgroup are mapped on the GPU sides, the rest of
 // [PRT_LO, PRT_HI) is PRT on both (reads 0, writes dropped). Images: a capture holds no image contents, and its tables
@@ -244,6 +244,16 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
         let pass = interpret(&cap, &module, size, wave, groups, &push, &zero)?;
         let absent: Vec<u64> = pass.0.iter().copied().filter(|p| pass.1.get(p).is_some_and(|b| b.is_none())).collect();
         if !flag("--serve") || absent.is_empty() || round >= 16 {
+            // --release: an empty need.txt lets the waiting game go on (to its next capture, or its end)
+            if flag("--serve") && flag("--release") {
+                let need = dir.join("need.txt");
+                std::fs::write(&need, "").map_err(|e| format!("need.txt: {e}"))?;
+                let t0 = std::time::Instant::now();
+                while need.exists() && t0.elapsed().as_secs() < 60 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                println!("released the game");
+            }
             break pass;
         }
         round += 1;
@@ -260,6 +270,11 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
         }
         cap = read_capture(dir)?;
     };
+    // RDC_DISPATCH_DUMP=<file>: every dword the interpreter wrote, "<va hex> <value hex>" a line
+    if let Ok(path) = std::env::var("RDC_DISPATCH_DUMP") {
+        let text: String = interp_written.iter().map(|(a, v)| format!("{a:x} {v:08x}\n")).collect();
+        std::fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?;
+    }
     if cpu_only || std::env::var("RDC_DISPATCH_PAGES").is_ok() {
         for &p in touched.iter() {
             let present = pages.get(&p).is_some_and(|b| b.is_some());
