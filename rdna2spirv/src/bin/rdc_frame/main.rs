@@ -29,6 +29,7 @@ mod model;
 mod peek;
 mod run;
 mod store;
+mod synth;
 mod xml;
 
 use std::path::PathBuf;
@@ -135,6 +136,12 @@ fn main() {
                 n,
             ) {
                 eprintln!("rdc_frame peek: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("synth") if args.len() >= 3 => {
+            if let Err(e) = synth::synth(&args[1..]) {
+                eprintln!("rdc_frame synth: {e}");
                 std::process::exit(1);
             }
         }
