@@ -71,6 +71,12 @@ struct PendingUpload {
     std::shared_ptr<void> keep;
 };
 inline thread_local std::vector<PendingUpload>* pending_uploads = nullptr;
+// Set by the Xbox layer (title_textures.cpp): refills the CPU-written title textures whose pages were written since
+// their last fill, their uploads going to pending_uploads. The queue calls it where a label wait is found met
+// (BOOTYTRAP_CPU_TEXTURE_LABEL_REFRESH), so a texture the CPU finished after ExecuteCommandLists took its fills (the
+// title's occlusion buffer, written while the GPU waits on its label) reaches the commands after that wait, as on the
+// console, where the GPU reads the memory in place.
+inline void (*refresh_cpu_textures_at_label)(std::uint64_t label) = nullptr;
 
 class VulkanQueue : private QueueHolds<VkSemaphore>::Holder {
 public:

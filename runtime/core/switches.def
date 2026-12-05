@@ -183,6 +183,7 @@ SWITCH(SHADERS, str, "", shaders, "Translated shader folder (default from shader
 
 // queue
 SWITCH(BINDLESS_IDLE_WAIT, flag, "0", queue, "Restore the vkDeviceWaitIdle when the bindless set changes (comparison)")
+SWITCH(CPU_TEXTURE_LABEL_REFRESH, flag, "1", queue, "Refill CPU-written title textures written since ExecuteCommandLists where a batch's label wait is met, before the commands after it (0: only at ExecuteCommandLists)")
 SWITCH(SYNC_TEXTURE_FILL, flag, "0", queue, "Fill new title textures on the creating thread instead of workers")
 SWITCH(GPU_DETILE, flag, "1", queue, "Detile console-tiled 2D title textures on the GPU (vulkan_title_detile.h) instead of on the CPU; 0: the CPU detile")
 SWITCH(TITLE_SYNC, str, "auto", memory, "auto: while all GPU-visible title memory is in the slabs, the per-submit title memory syncs (table buffer scans, root views, argument blocks, referenced pages) run only every 16th submit, as a check; any copy they find keeps them on. always: at every submit")
