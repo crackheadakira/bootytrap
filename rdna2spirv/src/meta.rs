@@ -223,8 +223,47 @@ enum Tag {
     Desc(i64, u64),
     // ... at an offset known only at run time
     DescDyn(i64),
+    // ... at one of a few constant offsets, where paths that loaded different slots join (an interned set, OffsetSets)
+    DescSet(i64, u32),
+    // A Desc dword the shader edited in place (s_and/s_or/s_mul ... into the same SGPR): a V# turned from structured
+    // to raw (stride out of word 1, NUM_RECORDS times the stride, OOB_SELECT 3) is still that table slot's. Only
+    // table_slots follows it; the fields the runtime reads see it as dynamic, as they saw the untagged word before
+    DescMod(i64, u64),
     // Loaded from memory no bound table is: a buffer, or through a pointer read from one
     Mem,
+}
+
+// The offset sets DescSet tags name, interned so tags stay Copy: a join of two slots of one table keeps both offsets
+// instead of becoming DescDyn, for table_slots (the fields the runtime reads still see such a tag as dynamic)
+thread_local! {
+    static OFFSET_SETS: std::cell::RefCell<(Vec<BTreeSet<u64>>, HashMap<Vec<u64>, u32>)> =
+        std::cell::RefCell::new((Vec::new(), HashMap::new()));
+}
+
+// Past this many candidate slots a join is a run-time index, not a choice between known slots
+const MAX_OFFSET_SET: usize = 64;
+
+fn offset_set_id(set: &BTreeSet<u64>) -> u32 {
+    OFFSET_SETS.with(|o| {
+        let mut o = o.borrow_mut();
+        let key: Vec<u64> = set.iter().copied().collect();
+        if let Some(&id) = o.1.get(&key) {
+            return id;
+        }
+        let id = o.0.len() as u32;
+        o.0.push(set.clone());
+        o.1.insert(key, id);
+        id
+    })
+}
+
+// The table and the constant offsets a tag may be at: Desc one, DescSet its set
+fn desc_offsets(t: Option<Tag>) -> Option<(i64, BTreeSet<u64>)> {
+    match t {
+        Some(Tag::Desc(u, o) | Tag::DescMod(u, o)) => Some((u, BTreeSet::from([o]))),
+        Some(Tag::DescSet(u, id)) => Some((u, OFFSET_SETS.with(|o| o.borrow().0[id as usize].clone()))),
+        _ => None,
+    }
 }
 
 type Strides = BTreeSet<i64>;
@@ -350,17 +389,30 @@ struct ImageUse {
     d16: bool,
 }
 
-// The table run `n` SGPRs from `base` hold: Ok((table, offset)) when they are consecutive dwords of one table at a
-// constant offset, Err(table) when any is a table's dword at a run-time offset, None otherwise
-fn table_run(sym: &Sym, base: i64, n: i64) -> Option<Result<(i64, u64), i64>> {
+// The table run `n` SGPRs from `base` hold: Ok((table, offsets)) when they are consecutive dwords of one table at
+// constant offsets (one, or each of a joined set), Err(table) when any is a table's dword at a run-time offset, None
+// otherwise
+fn table_run(sym: &Sym, base: i64, n: i64) -> Option<Result<(i64, Vec<u64>), i64>> {
     let tags: Vec<Option<Tag>> = (base..base + n).map(|r| sym.get(&r).copied()).collect();
-    if let Some(Tag::Desc(u, o)) = tags[0]
-        && tags.iter().enumerate().all(|(i, t)| *t == Some(Tag::Desc(u, o + 4 * i as u64)))
-    {
-        return Some(Ok((u, o)));
+    if let Some((u, first)) = desc_offsets(tags[0]) {
+        let rest: Vec<Option<(i64, BTreeSet<u64>)>> = tags.iter().map(|t| desc_offsets(*t)).collect();
+        let bases: Vec<u64> = first
+            .iter()
+            .copied()
+            .filter(|&b| {
+                rest.iter().enumerate().all(|(i, r)| {
+                    r.as_ref().is_some_and(|(v, set)| *v == u && set.contains(&(b + 4 * i as u64)))
+                })
+            })
+            .collect();
+        if !bases.is_empty() {
+            return Some(Ok((u, bases)));
+        }
     }
     tags.iter().find_map(|t| match t {
-        Some(Tag::DescDyn(u)) | Some(Tag::Desc(u, _)) => Some(Err(*u)),
+        Some(Tag::DescDyn(u)) | Some(Tag::Desc(u, _)) | Some(Tag::DescSet(u, _)) | Some(Tag::DescMod(u, _)) => {
+            Some(Err(*u))
+        }
         _ => None,
     })
 }
@@ -369,19 +421,21 @@ impl Events {
     // The SGPRs from `base` used as a `kind` of `dwords` dwords by `op`: recorded on the table slot they came from
     fn slot(&mut self, sym: &Sym, base: i64, dwords: i64, kind: &'static str, op: &str, image: Option<ImageUse>) {
         match table_run(sym, base, dwords) {
-            Some(Ok((u, o))) => {
-                let s = self.table_slots.entry((u, o)).or_default();
-                if s.kind.is_empty() {
-                    s.kind = kind;
-                } else if s.kind != kind {
-                    s.conflict = true;
-                }
-                s.dwords = s.dwords.max(dwords as u64);
-                s.ops.insert(op.to_string());
-                if let Some(i) = image {
-                    s.dims.insert(i.dim);
-                    s.d16 |= i.d16;
-                    s.a16 |= i.a16;
+            Some(Ok((u, offsets))) => {
+                for o in offsets {
+                    let s = self.table_slots.entry((u, o)).or_default();
+                    if s.kind.is_empty() {
+                        s.kind = kind;
+                    } else if s.kind != kind {
+                        s.conflict = true;
+                    }
+                    s.dwords = s.dwords.max(dwords as u64);
+                    s.ops.insert(op.to_string());
+                    if let Some(i) = image {
+                        s.dims.insert(i.dim);
+                        s.d16 |= i.d16;
+                        s.a16 |= i.a16;
+                    }
                 }
             }
             Some(Err(u)) => {
@@ -418,7 +472,10 @@ impl Events {
             self.vsharp.extend(us);
             return;
         }
-        let tags: Vec<Option<Tag>> = (base..base + 4).map(|r| sym.get(&r).copied()).collect();
+        // what the runtime's fields have always seen: an edited descriptor word as untagged
+        let tags: Vec<Option<Tag>> = (base..base + 4)
+            .map(|r| sym.get(&r).copied().filter(|t| !matches!(t, Tag::DescMod(..))))
+            .collect();
         if let Some(Tag::Desc(u, o)) = tags[0]
             && tags
                 .iter()
@@ -433,7 +490,7 @@ impl Events {
             return;
         }
         let dyn_user = tags.iter().find_map(|t| match t {
-            Some(Tag::DescDyn(u)) => Some(*u),
+            Some(Tag::DescDyn(u)) | Some(Tag::DescSet(u, _)) => Some(*u),
             Some(Tag::Desc(u, _)) => Some(*u),
             _ => None,
         });
@@ -873,6 +930,13 @@ fn step(st: &mut State, op: &str, args: &Args, writes: &[i64], vwrites: &[i64]) 
         }
     } else if FOLD_OPS.contains(&op)
         && a.len() >= 3
+        && let Arg::S(d, 1) = a[0]
+        && a[1].sgpr1() == Some(d)
+        && let Some(Tag::Desc(u, o) | Tag::DescMod(u, o)) = sym.get(&d).copied()
+    {
+        new_sym.insert(d, Tag::DescMod(u, o));
+    } else if FOLD_OPS.contains(&op)
+        && a.len() >= 3
         && let Arg::S(d, _) = a[0]
     {
         let (cx, cy) = (const_of(sym, a[1]), const_of(sym, a[2]));
@@ -933,7 +997,22 @@ fn step(st: &mut State, op: &str, args: &Args, writes: &[i64], vwrites: &[i64]) 
 fn join_tag(a: Tag, b: Tag) -> Option<Tag> {
     match (a, b) {
         _ if a == b => Some(a),
-        (Tag::Desc(u, _) | Tag::DescDyn(u), Tag::Desc(v, _) | Tag::DescDyn(v)) if u == v => Some(Tag::DescDyn(u)),
+        (
+            Tag::Desc(u, _) | Tag::DescSet(u, _) | Tag::DescMod(u, _),
+            Tag::Desc(v, _) | Tag::DescSet(v, _) | Tag::DescMod(v, _),
+        ) if u == v => {
+            let (_, mut set) = desc_offsets(Some(a))?;
+            set.extend(desc_offsets(Some(b))?.1);
+            if set.len() > MAX_OFFSET_SET {
+                Some(Tag::DescDyn(u))
+            } else {
+                Some(Tag::DescSet(u, offset_set_id(&set)))
+            }
+        }
+        (
+            Tag::Desc(u, _) | Tag::DescDyn(u) | Tag::DescSet(u, _) | Tag::DescMod(u, _),
+            Tag::Desc(v, _) | Tag::DescDyn(v) | Tag::DescSet(v, _) | Tag::DescMod(v, _),
+        ) if u == v => Some(Tag::DescDyn(u)),
         _ => None,
     }
 }

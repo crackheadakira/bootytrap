@@ -63,6 +63,10 @@ pub struct Gpu {
     pool: vk::CommandPool,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub name: String,
+    /// With raw addresses: [lo, hi) to cover around the pages with unbound sparse buffers, whose pages RADV maps as
+    /// PRT (reads 0, writes dropped), so a stray access cannot fault (rdc_frame synth: on RDNA2 a fault stalls the
+    /// wave, the ring times out, and a failed ring reset ends in a full GPU reset)
+    pub prt: std::cell::Cell<Option<(u64, u64)>>,
 }
 
 fn check<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
@@ -175,6 +179,7 @@ impl Gpu {
             pool,
             memory,
             name,
+            prt: std::cell::Cell::new(None),
         })
     }
 
@@ -258,7 +263,48 @@ impl Gpu {
                 type_bits &= unsafe { d.get_buffer_memory_requirements(b) }.memory_type_bits;
                 buffers.insert(base, b);
             }
+            // the gaps between the chunks in the PRT range: unbound sparse buffers, at most 1 GiB each, chunk-aligned
+            let mut prt_buffers = 0usize;
+            if let (true, Some((lo, hi))) = (raw_addresses, self.prt.get()) {
+                let (lo, hi) = (lo.div_ceil(chunk_size) * chunk_size, hi / chunk_size * chunk_size);
+                let mut at = lo;
+                let taken: Vec<u64> = chunks.keys().copied().collect();
+                let mut next = taken.iter().copied().filter(|&c| c >= lo).peekable();
+                while at < hi {
+                    while next.peek().is_some_and(|&c| c < at) {
+                        next.next();
+                    }
+                    if next.peek() == Some(&at) {
+                        at += chunk_size;
+                        continue;
+                    }
+                    // never across 4 GiB: the VA managers below and above it are separate
+                    let four_gib = 1u64 << 32;
+                    let boundary = if at < four_gib { four_gib } else { u64::MAX };
+                    let stop = next.peek().copied().unwrap_or(hi).min(hi).min(at + (1 << 30)).min(boundary);
+                    let mut replay = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(at);
+                    let info = vk::BufferCreateInfo::default()
+                        .size(stop - at)
+                        .flags(
+                            vk::BufferCreateFlags::SPARSE_BINDING
+                                | vk::BufferCreateFlags::SPARSE_RESIDENCY
+                                | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY,
+                        )
+                        .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+                        .push_next(&mut replay);
+                    let b = check(unsafe { d.create_buffer(&info, None) }, "PRT buffer")
+                        .map_err(|e| format!("PRT buffer at {at:#x}: {e}"))?;
+                    cleanup.push(Box::new(move |d| unsafe { d.destroy_buffer(b, None) }));
+                    let got = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b)) };
+                    if got != at {
+                        return Err(format!("PRT buffer at {at:#x} placed at {got:#x}"));
+                    }
+                    prt_buffers += 1;
+                    at = stop;
+                }
+            }
             if std::env::var("RDC_GPU_ADDRESS_DRY").is_ok_and(|v| v == "1") {
+                println!("  translated GPU address preflight: {prt_buffers} PRT buffers");
                 println!("  translated GPU address preflight: {} sparse chunks accepted; no pages bound and no dispatch submitted", buffers.len());
                 return Err("RDC_GPU_ADDRESS_DRY requested".into());
             }

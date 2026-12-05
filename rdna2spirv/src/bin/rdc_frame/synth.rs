@@ -2,7 +2,8 @@
 // (tools/hw_oracle/hw_replay_drm) against its translation on the GPU (--features gpu), each seed with the same memory
 // (docs/oracle_diff.md, "Capture-free mode").
 //
-//   rdc_frame synth <shaders dir> <name> [--index <spirv/fspx/index.json>] [--seeds N] [--seed S] [--groups G]
+//   rdc_frame synth <shaders dir> <name> [--index <spirv/fspx/index.json>] [--seeds N] [--seed S] [--groups G] [--dry]
+//   (--dry: the interpreter gate only, nothing submitted to the GPU)
 //
 // The environment comes from the translator's metadata (meta.rs: user_sgpr_reads, table_extents, table_slots):
 // tables for the user SGPRs that point at one, hardware descriptors in the slots the shader uses as V#, T# or S#,
@@ -17,6 +18,10 @@ use std::path::Path;
 
 const PAGE: u64 = 65536;
 const BASE: u64 = 0x4000_0000;
+// Every address outside the synthesized pages in [PRT_LO, PRT_HI) is a PRT mapping on both sides (hw_replay_drm's
+// `prt` line, Gpu::prt): a stray access reads 0 or is dropped instead of faulting
+const PRT_LO: u64 = 0x40_0000;
+const PRT_HI: u64 = 0x10_0000_0000;
 
 struct Rng(u64);
 
@@ -42,7 +47,7 @@ impl Rng {
             0..=44 => self.below(16) as u32,
             45..=79 => self.unit().to_bits(),
             80..=94 => ((self.unit() - 0.5) * 16.0).to_bits(),
-            _ => self.pick(&[0u32, 1.0f32.to_bits(), (-1.0f32).to_bits(), 0x3f00_0000, 0xffff_ffff, 2]),
+            _ => self.pick(&[0u32, 1.0f32.to_bits(), (-1.0f32).to_bits(), 0x3f00_0000, 2]),
         }
     }
 }
@@ -80,6 +85,44 @@ struct Env {
     next: u64,
     regions: Vec<(u64, u64, String)>,
     rng: Rng,
+    images: SynthImages,
+}
+
+// The synthesized images for the interpreter gate: each holds one texel everywhere, so any fetch, sample, gather or
+// tiling gives the same value on the GPU and here (by T# base address: extent, and the texel as the shader reads it)
+#[derive(Clone, Default)]
+struct SynthImages {
+    by_base: std::collections::HashMap<u64, usize>,
+    entries: Vec<([u32; 3], [u32; 4])>,
+}
+
+impl SynthImages {
+    fn entry(&self, h: &rdna2spirv::interp::Handle) -> ([u32; 3], [u32; 4]) {
+        self.entries.get(h.index as usize).copied().unwrap_or(([1, 1, 1], [0; 4]))
+    }
+}
+
+impl rdna2spirv::interp::ImageAccess for SynthImages {
+    fn sample(&self, h: &rdna2spirv::interp::Handle, _: &[f32], _: f32) -> [u32; 4] {
+        self.entry(h).1
+    }
+    fn fetch(&self, h: &rdna2spirv::interp::Handle, _: &[i64], _: u32) -> [u32; 4] {
+        self.entry(h).1
+    }
+    fn write(&self, _: &rdna2spirv::interp::Handle, _: &[i64], _: [u32; 4]) {}
+    fn size(&self, h: &rdna2spirv::interp::Handle, _: u32) -> [u32; 3] {
+        self.entry(h).0
+    }
+    fn gather(&self, h: &rdna2spirv::interp::Handle, _: &[f32], component: u32) -> [u32; 4] {
+        [self.entry(h).1[component.min(3) as usize]; 4]
+    }
+    fn raw_descriptor(&self, words: &[u32], sampler: bool) -> Option<u32> {
+        if sampler {
+            return Some(0);
+        }
+        let base = ((words[0] as u64) | ((words[1] as u64 & 0xff) << 32)) << 8;
+        self.by_base.get(&base).map(|&i| i as u32)
+    }
 }
 
 impl Env {
@@ -124,17 +167,29 @@ impl Env {
         [
             va as u32,
             ((va >> 32) as u32 & 0xffff) | (stride << 16),
-            BYTES as u32,
+            // records, not bytes: a shader that turns the V# raw multiplies NUM_RECORDS by the stride, and either way
+            // the limit stays inside the buffer
+            (BYTES / stride as u64) as u32,
             4 | (5 << 3) | (6 << 6) | (7 << 9) | (format << 12) | (1 << 24) | (3 << 28),
         ]
     }
 
     // T#: a small image of the instruction's dimension (MIMG dim: 0 1D, 1 2D, 2 3D, 3 cube, 4 1D array, 5 2D array)
-    // in a 64 KiB swizzle mode, its memory sized generously and filled with valid texels of the format
+    // in a 64 KiB swizzle mode, its memory sized generously and filled with one texel of the format, from values each
+    // format holds exactly (k/16 floats, 0 or 1 UNORM8, small integers), so the interpreter reads what the texture
+    // unit returns
     fn tsharp(&mut self, dim: u8, sampled: bool, label: String) -> [u32; 8] {
-        let choices: Vec<(u32, u64, Fk)> =
-            FORMATS.iter().copied().filter(|f| !sampled || f.2 != Fk::Uint).collect();
-        let (format, bpe, kind) = self.rng.pick(&choices);
+        // (format, bytes per element, channels, kind)
+        let menu: &[(u32, u64, usize, Fk)] = &[
+            (56, 4, 4, Fk::Unorm),
+            (71, 8, 4, Fk::Float),
+            (22, 4, 1, Fk::Float),
+            (77, 16, 4, Fk::Float),
+            (29, 4, 2, Fk::Float),
+            (20, 4, 1, Fk::Uint),
+        ];
+        let choices: Vec<_> = menu.iter().copied().filter(|f| !sampled || f.3 != Fk::Uint).collect();
+        let (format, bpe, channels, kind) = self.rng.pick(&choices);
         let (w, h, d, ty): (u64, u64, u64, u32) = match dim {
             0 => (64, 1, 1, 8),
             2 => (16, 16, 16, 10),
@@ -143,21 +198,49 @@ impl Env {
             5 => (32, 32, 4, 13),
             _ => (64, 64, 1, 9),
         };
+        // the texel: its stored words, and the four components the shader reads (missing ones 0, alpha 1)
+        let mut read = [0u32; 4];
+        read[3] = if kind == Fk::Uint { 1 } else { 1.0f32.to_bits() };
+        let mut stored: Vec<u32> = Vec::new();
+        match kind {
+            Fk::Unorm => {
+                let mut word = 0u32;
+                for c in 0..4 {
+                    let one = self.rng.below(2) == 1;
+                    word |= (if one { 0xff } else { 0 }) << (8 * c);
+                    read[c] = if one { 1.0f32.to_bits() } else { 0 };
+                }
+                stored.push(word);
+            }
+            Fk::Uint => {
+                let v = self.rng.below(16) as u32;
+                read[0] = v;
+                stored.push(v);
+            }
+            _ => {
+                let vals: Vec<f32> = (0..channels).map(|_| self.rng.below(17) as f32 / 16.0).collect();
+                for (c, v) in vals.iter().enumerate() {
+                    read[c] = v.to_bits();
+                }
+                if bpe == 8 || format == 29 {
+                    for pair in vals.chunks(2) {
+                        stored.push(u32::from(half(pair[0])) | (u32::from(half(*pair.get(1).unwrap_or(&0.0))) << 16));
+                    }
+                } else {
+                    stored.extend(vals.iter().map(|v| v.to_bits()));
+                }
+            }
+        }
         let slice = (w * h * bpe).div_ceil(PAGE).max(1) * PAGE;
         let bytes = 2 * d * slice + PAGE;
         let va = self.alloc(bytes, label);
         for k in 0..bytes / 4 {
-            let v = match kind {
-                Fk::Unorm => self.rng.next() as u32,
-                Fk::Uint => self.rng.below(256) as u32,
-                Fk::R11g11b10 => (self.rng.next() as u32) & 0x7bde_f7bd, // no exponent all ones in any channel
-                Fk::Float if bpe == 8 || format == 29 => {
-                    u32::from(half(self.rng.unit())) | (u32::from(half(self.rng.unit())) << 16)
-                }
-                Fk::Float => self.rng.unit().to_bits(),
-            };
+            let v = stored[k as usize % stored.len()];
             self.put(va + 4 * k, v);
         }
+        let extent = [w as u32, h as u32, if ty == 10 { d as u32 } else { d as u32 }];
+        self.images.by_base.insert(va, self.images.entries.len());
+        self.images.entries.push((extent, read));
         let sw_mode = if dim == 0 || dim == 4 { 0 } else { 9 }; // linear 1D, else SW_64KB_S
         let depth = d - 1;
         [
@@ -197,12 +280,52 @@ pub fn synth(args: &[String]) -> Result<(), String> {
     let seeds: u64 = opt("--seeds").and_then(|v| v.parse().ok()).unwrap_or(4);
     let first_seed: u64 = opt("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
     let groups: u32 = opt("--groups").and_then(|v| v.parse().ok()).unwrap_or(2);
+    let dry = args.iter().any(|a| a == "--dry");
     let index_path = opt("--index").map(std::path::PathBuf::from).unwrap_or(tree.join("spirv/fspx/index.json"));
     let index: serde_json::Value = serde_json::from_slice(
         &std::fs::read(&index_path).map_err(|e| format!("{}: {e}", index_path.display()))?,
     )
     .map_err(|e| e.to_string())?;
     let meta = index.get(name.as_str()).ok_or(format!("{name} not in {}", index_path.display()))?;
+    // A V# read out of a buffer (table_buffers_complete false): its words would be random data here, an address
+    // anywhere; both sides then fault alike and the comparison means nothing (sp-synth 12-05, RaytracingResolve)
+    if meta["table_buffers_complete"].as_bool() == Some(false) {
+        println!("{name}: skipped: a descriptor read through memory (not synthesized yet)");
+        return Ok(());
+    }
+    // Random words where the shader may read a descriptor give both GPUs a random address (a fault, and a ring
+    // timeout that can end in a full GPU reset); the interpreter gate does not model garbage descriptors bit for bit.
+    // So: no descriptors in user SGPRs, no unclassified words in a table that holds descriptors, no array mixing
+    // T#s and V#s
+    {
+        let slots = arr(&meta["table_slots"]);
+        let desc_tables: std::collections::BTreeSet<i64> = slots
+            .iter()
+            .filter(|s| matches!(s["kind"].as_str(), Some("vsharp" | "tsharp" | "ssharp" | "dynamic")))
+            .filter_map(|s| s["sgpr"].as_i64())
+            .collect();
+        let why = if arr(&meta["user_sgpr_reads"])
+            .iter()
+            .any(|r| matches!(r["kind"].as_str(), Some("vsharp" | "tsharp" | "ssharp")))
+        {
+            Some("a descriptor in user SGPRs")
+        } else if slots.iter().any(|s| s["kind"] == "dynamic" && arr(&s["kinds"]).len() > 1) {
+            Some("an array of mixed T#s and V#s")
+        } else if slots.iter().any(|s| s["conflict"].as_bool() == Some(true)) {
+            Some("a table slot used as two kinds")
+        } else if slots
+            .iter()
+            .any(|s| s["kind"] == "data" && s["sgpr"].as_i64().is_some_and(|r| desc_tables.contains(&r)))
+        {
+            Some("unclassified words in a descriptor table")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            println!("{name}: skipped: {why} (not synthesized yet)");
+            return Ok(());
+        }
+    }
     if meta.get("table_slots").is_none() {
         return Err("no table_slots in the index: regenerate it with this translator (rdna2spirv2 --index-only)".into());
     }
@@ -214,14 +337,38 @@ pub fn synth(args: &[String]) -> Result<(), String> {
     let spv = std::fs::read(tree.join(format!("spirv/fspx/{name}.spv"))).map_err(|e| format!("{name}.spv: {e}"))?;
     let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let wave = if job["wave32"].as_bool().unwrap_or(false) { 32 } else { 64 };
+    let module = std::sync::Arc::new(rdna2spirv::interp::Module::parse(&words)?);
+    let size = crate::run::local_size(&words).ok_or("no LocalSize")?;
     let user_sgprs = job["user_sgprs"].as_u64().unwrap_or(16) as usize;
     let threads: Vec<u64> = arr(&job["threads"]).iter().map(|v| v.as_u64().unwrap_or(1)).collect();
 
     #[cfg(feature = "gpu")]
     let dev = crate::gpu::Gpu::new()?;
+    #[cfg(feature = "gpu")]
+    dev.prt.set(Some((PRT_LO, PRT_HI)));
     let mut matched = 0;
+    // GPU page faults the kernel logged so far for one process (amdgpu prints "Process <name> pid <pid>" after each
+    // fault): a seed during which its console or translated process faulted compared memory one side could not reach,
+    // and is reported as a fault, not a match or a difference. By pid, so several synth runs can share the GPU
+    let faults = |pid: u32| -> usize {
+        std::process::Command::new("journalctl")
+            .args(["-k", "-b", "-o", "cat", "--no-pager", "--grep", &format!("Process .* pid {pid} thread")])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+            .unwrap_or(0)
+    };
+    let me = std::process::id();
     for seed in first_seed..first_seed + seeds {
-        let mut env = Env { pages: BTreeMap::new(), next: BASE, regions: Vec::new(), rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1) };
+        let t_seed = std::time::Instant::now();
+        let faults_before = if dry { 0 } else { faults(me) };
+        let mut console_pid = 0u32;
+        let mut env = Env {
+            pages: BTreeMap::new(),
+            next: BASE,
+            regions: Vec::new(),
+            rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+            images: SynthImages::default(),
+        };
         let mut sgprs = vec![0u32; user_sgprs];
         for s in sgprs.iter_mut() {
             *s = env.rng.below(8) as u32;
@@ -320,6 +467,43 @@ pub fn synth(args: &[String]) -> Result<(), String> {
             return Err("the synthesized memory does not fit below 4 GiB".into());
         }
         let before = env.pages.clone();
+        let mut push = vec![0u32; 64];
+        push[..sgprs.len().min(32)].copy_from_slice(&sgprs[..sgprs.len().min(32)]);
+
+        // the gate: the translation runs in the interpreter first, on the same memory and images; a seed whose run
+        // reads or writes outside the synthesized pages, or does not finish, never reaches the GPU (a GPU page fault
+        // stalls the wave and the ring timeout that follows can end in a full GPU reset)
+        let built = t_seed.elapsed();
+        let t_gate = std::time::Instant::now();
+        // a wall-clock limit as well as the step limit: an interpreter run that spins without counting steps (one
+        // shader did for minutes in the 12-05 dry sweep) makes the seed unsafe; its thread is left to the process exit
+        let gated = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (m, p, b, im) = (module.clone(), push.clone(), before.clone(), env.images.clone());
+            let m: std::sync::Arc<rdna2spirv::interp::Module> = m;
+            std::thread::spawn(move || {
+                let _ = tx.send(gate(&m, size, wave, groups, &p, &b, &im));
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap_or_else(|_| Err("the interpreter ran past 20 s".into()))
+        };
+        if std::env::var("RDC_SYNTH_TIME").is_ok() {
+            println!(
+                "seed {seed}: timing: build {:.0} ms ({} pages), gate {:.0} ms",
+                built.as_secs_f64() * 1e3,
+                before.len(),
+                t_gate.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if let Err(why) = gated {
+            println!("seed {seed}: unsafe, not submitted: {why}");
+            continue;
+        }
+        if dry {
+            println!("seed {seed}: safe (--dry: not submitted)");
+            matched += 1;
+            continue;
+        }
 
         // the console code
         let console = {
@@ -342,17 +526,22 @@ pub fn synth(args: &[String]) -> Result<(), String> {
                 j += &format!("page {p:x}\n");
                 blob.extend_from_slice(bytes);
             }
+            j += &format!("prt {PRT_LO:x} {PRT_HI:x}\n");
             std::fs::write(dir.join("job.txt"), j).map_err(|e| e.to_string())?;
             std::fs::write(dir.join("pages.bin"), &blob).map_err(|e| e.to_string())?;
             std::fs::write(dir.join("code.bin"), &code).map_err(|e| e.to_string())?;
             let launcher = std::env::var("RDC_ORACLE_BIN").unwrap_or_else(|_| "hw_replay_drm".into());
             let node = std::env::var("RDC_DRM_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
-            let out = std::process::Command::new(&launcher)
+            let child = std::process::Command::new(&launcher)
                 .arg(&dir)
                 .arg(&node)
                 .env("RDC_ORACLE_TIMEOUT_MS", std::env::var("RDC_ORACLE_TIMEOUT_MS").unwrap_or("10000".into()))
-                .output()
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
                 .map_err(|e| format!("{launcher}: {e}"))?;
+            console_pid = child.id();
+            let out = child.wait_with_output().map_err(|e| format!("{launcher}: {e}"))?;
             if !out.status.success() {
                 println!("seed {seed}: console code failed: {}", String::from_utf8_lossy(&out.stderr).trim());
                 continue;
@@ -367,13 +556,12 @@ pub fn synth(args: &[String]) -> Result<(), String> {
         let translated: Option<BTreeMap<u64, Vec<u8>>> = None;
         #[cfg(feature = "gpu")]
         let translated: Option<BTreeMap<u64, Vec<u8>>> = {
-            let mut push = vec![0u32; 64];
-            push[..sgprs.len().min(32)].copy_from_slice(&sgprs[..sgprs.len().min(32)]);
             // raw addresses: pages placed in 4 MiB chunks at their own VAs (heap 0 would round the default chunks to 0)
             match dev.dispatch(&words, &push, wave, [groups, 1, 1], 0, true, &before, None) {
                 Ok((out, _)) => Some(out),
                 Err(e) => {
                     println!("seed {seed}: translated dispatch failed: {e}");
+                    let _ = faults_before;
                     continue;
                 }
             }
@@ -401,6 +589,13 @@ pub fn synth(args: &[String]) -> Result<(), String> {
                 }
             }
         }
+        let (console_faults, translated_faults) = (faults(console_pid), faults(me).saturating_sub(faults_before));
+        if console_faults + translated_faults > 0 {
+            println!(
+                "seed {seed}: fault (console {console_faults}, translated {translated_faults} GPU page faults): not compared"
+            );
+            continue;
+        }
         match first {
             None => {
                 matched += 1;
@@ -413,5 +608,54 @@ pub fn synth(args: &[String]) -> Result<(), String> {
         }
     }
     println!("{name}: {matched} of {seeds} seeds match");
+    Ok(())
+}
+
+// Every workgroup of the translation in the interpreter, memory paged in from the synthesized pages: Ok when it
+// finished and touched only those pages
+fn gate(
+    module: &rdna2spirv::interp::Module,
+    size: [u32; 3],
+    wave: u32,
+    groups: u32,
+    push: &[u32],
+    pages: &BTreeMap<u64, Vec<u8>>,
+    images: &SynthImages,
+) -> Result<(), String> {
+    use rdna2spirv::interp::{Config, Run, SharedMemory};
+    let pages = std::sync::Arc::new(pages.clone());
+    let mem = std::sync::Arc::new(SharedMemory::default());
+    let threads = size[0] * size[1] * size[2];
+    let mapped = |a: u64| pages.contains_key(&(a & !(PAGE - 1)));
+    for g in 0..groups {
+        let mut cfg = Config::new(threads, wave);
+        cfg.group = size;
+        cfg.workgroup_id = [g, 0, 0];
+        cfg.num_workgroups = [groups, 1, 1];
+        cfg.unmapped_zero = true;
+        cfg.push[..40].copy_from_slice(&push[..40]);
+        cfg.shared_memory = Some(mem.clone());
+        cfg.log_reads = true;
+        cfg.max_steps = 300_000; // every passing shader of the 12-05 timing set needed far less; runaway loops stop fast
+        let p = pages.clone();
+        cfg.pager = Some(Box::new(move |a: u64| {
+            p.get(&(a & !(PAGE - 1))).map(|b| {
+                let o = (a & (PAGE - 1)) as usize;
+                u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+            })
+        }));
+        cfg.images = Some(Box::new(images.clone()));
+        let mut run = Run::new(module, cfg);
+        run.run().map_err(|e| format!("group {g}: interpreter: {e}"))?;
+        if let Some((&a, _)) = run.unmapped.borrow().iter().next() {
+            return Err(format!("group {g}: reads unmapped {a:#x}"));
+        }
+        if let Some(&a) = run.reads.borrow().keys().find(|&&a| !mapped(a)) {
+            return Err(format!("group {g}: reads {a:#x} outside the synthesized memory"));
+        }
+        if let Some(&a) = run.writes.borrow().iter().find(|&&a| !mapped(a)) {
+            return Err(format!("group {g}: writes {a:#x} outside the synthesized memory"));
+        }
+    }
     Ok(())
 }
