@@ -447,12 +447,23 @@ fn vertex_stage(
                 let vo = offsets.get(di).copied().unwrap_or(vo);
                 let bytes = if wide { 4 } else { 2 };
                 let first = off + fv as u64 * bytes;
-                let dw = crate::run::args(frame, store, gpu, b, first & !3, ((vc as u64 * bytes + 7) / 4) as usize);
+                let dw = crate::run::args(
+                    frame,
+                    store,
+                    gpu,
+                    b,
+                    first & !3,
+                    ((vc as u64 * bytes + 7) / 4) as usize,
+                );
                 (0..vc as u64)
                     .map(|k| {
                         let byte = (first & 3) + k * bytes;
                         let w = dw.get((byte / 4) as usize).copied().unwrap_or(0);
-                        let i = if wide { w } else { (w >> ((byte & 2) * 8)) & 0xffff };
+                        let i = if wide {
+                            w
+                        } else {
+                            (w >> ((byte & 2) * 8)) & 0xffff
+                        };
                         (i as i64 + vo as i64) as u32
                     })
                     .collect()

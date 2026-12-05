@@ -11,7 +11,7 @@
  *                     | page <console VA hex>   (one per 64 KiB page, in the order of pages.bin)
  *   pages.bin  the pages' contents before the dispatch, 64 KiB each
  * It writes pages_out.bin, the same pages after the dispatch. Exit 0 ok, 2 usage or job error, 3 failure (a dispatch
- * that does not finish within five seconds is one: the kernel driver then resets the GPU), 77 no usable device.
+ * that does not finish before the fence timeout is one; the kernel driver may reset sooner on a fault), 77 no usable device.
  *
  * The command stream is hw_oracle_drm.c's (libdrm's gfx10 compute dispatch test), with the job's registers, user
  * data and group counts. The pages are mapped at their own addresses; the code and the command buffers go to the
@@ -38,6 +38,7 @@
 
 #define PAGE 65536u
 #define MAX_PAGES 65536u
+#define MAX_ALIASES (MAX_PAGES * 2u)
 
 struct buffer {
     amdgpu_bo_handle bo;
@@ -47,6 +48,15 @@ struct buffer {
     uint64_t size;
 };
 
+struct page_alias {
+    unsigned page;
+    uint64_t address;
+};
+
+/* libdrm's device-wide allocator reserves part of the high VA range for PRT. Console VAs can live in that range,
+ * so use a separate allocator for this replay context and reserve collisions across all of our BOs ourselves. */
+static amdgpu_va_manager_handle replay_va;
+
 /* `at` 0: anywhere in the high half; else exactly there */
 static int allocate(amdgpu_device_handle dev, struct buffer *b, uint64_t size, unsigned heap, uint64_t at) {
     struct amdgpu_bo_alloc_request request = {0};
@@ -55,15 +65,33 @@ static int allocate(amdgpu_device_handle dev, struct buffer *b, uint64_t size, u
     request.phys_alignment = 4096;
     request.preferred_heap = heap;
     b->size = size;
+    /* Console descriptors carry 48-bit VAs. libdrm's VA allocator needs the canonical 64-bit form when bit 47 is set. */
+    const uint64_t map_at = (at & (1ull << 47)) ? (at | 0xffff000000000000ull) : at;
     if (amdgpu_bo_alloc(dev, &request, &b->bo)) return -1;
-    if (amdgpu_va_range_alloc(dev, amdgpu_gpu_va_range_general, size, at ? PAGE : 4096, at, &b->address, &b->va,
-                              at ? 0 : AMDGPU_VA_RANGE_HIGH))
+    const uint64_t va_flags = (!at || (map_at >> 48) == 0xffff) ? AMDGPU_VA_RANGE_HIGH : 0;
+    int va_status = amdgpu_va_range_alloc2(replay_va, amdgpu_gpu_va_range_general, size, at ? PAGE : 4096, map_at,
+                                           &b->address, &b->va, va_flags);
+    if (va_status) {
+        if (getenv("RDC_ORACLE_DEBUG"))
+            fprintf(stderr, "VA allocation at %#llx (%#llx bytes) failed: %d\n",
+                    (unsigned long long)map_at, (unsigned long long)size, va_status);
         return -1;
-    if (at && b->address != at) return -1;
-    if (amdgpu_bo_va_op_raw(dev, b->bo, 0, size, b->address,
-                            AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE,
-                            AMDGPU_VA_OP_MAP))
+    }
+    if (at && b->address != map_at) {
+        if (getenv("RDC_ORACLE_DEBUG"))
+            fprintf(stderr, "VA allocation returned %#llx for requested %#llx\n",
+                    (unsigned long long)b->address, (unsigned long long)map_at);
         return -1;
+    }
+    int map_status = amdgpu_bo_va_op_raw(dev, b->bo, 0, size, b->address,
+                                         AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE,
+                                         AMDGPU_VA_OP_MAP);
+    if (map_status) {
+        if (getenv("RDC_ORACLE_DEBUG"))
+            fprintf(stderr, "VA map at %#llx (%#llx bytes) failed: %d\n",
+                    (unsigned long long)b->address, (unsigned long long)size, map_status);
+        return -1;
+    }
     return amdgpu_bo_cpu_map(b->bo, &b->cpu);
 }
 
@@ -88,6 +116,8 @@ int main(int argc, char **argv) {
     uint32_t rsrc1 = 0, rsrc2 = 0, sgprs[32] = {0};
     unsigned threads[3] = {1, 1, 1}, groups[3] = {1, 1, 1}, wave = 64, nsgprs = 0, npages = 0;
     static uint64_t page_va[MAX_PAGES];
+    static struct page_alias aliases[MAX_ALIASES];
+    unsigned naliases = 0;
     snprintf(path, sizeof path, "%s/job.txt", argv[1]);
     FILE *job = fopen(path, "r");
     if (!job) { perror(path); return 2; }
@@ -113,6 +143,13 @@ int main(int argc, char **argv) {
         } else if (!strncmp(line, "page ", 5)) {
             if (npages >= MAX_PAGES) { fprintf(stderr, "too many pages\n"); return 2; }
             page_va[npages++] = strtoull(line + 5, NULL, 16);
+        } else if (!strncmp(line, "alias ", 6)) {
+            if (naliases >= MAX_ALIASES) { fprintf(stderr, "too many page aliases\n"); return 2; }
+            char *end;
+            unsigned long page = strtoul(line + 6, &end, 10);
+            if (end == line + 6 || page >= MAX_PAGES) { fprintf(stderr, "invalid page alias\n"); return 2; }
+            aliases[naliases].page = (unsigned)page;
+            aliases[naliases++].address = strtoull(end, NULL, 16);
         }
     }
     fclose(job);
@@ -133,6 +170,20 @@ int main(int argc, char **argv) {
         return 77;
     }
 
+    struct drm_amdgpu_info_device dev_info = {0};
+    if (amdgpu_query_info(dev, AMDGPU_INFO_DEV_INFO, sizeof dev_info, &dev_info)) {
+        fprintf(stderr, "cannot query GPU VA ranges\n");
+        return 77;
+    }
+    replay_va = amdgpu_va_manager_alloc();
+    if (!replay_va) {
+        fprintf(stderr, "cannot create replay VA manager\n");
+        return 3;
+    }
+    /* No PRT reservation: the capture's exact console addresses are the replay's fixed mappings. */
+    amdgpu_va_manager_init(replay_va, dev_info.virtual_address_offset, dev_info.virtual_address_max,
+                           dev_info.high_va_offset, dev_info.high_va_max, dev_info.virtual_address_alignment);
+
     long code_bytes = 0, page_bytes = 0;
     snprintf(path, sizeof path, "%s/code.bin", argv[1]);
     void *code_data = slurp(path, &code_bytes);
@@ -151,6 +202,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "context, code or command buffer creation failed\n");
         return 3;
     }
+    if (getenv("RDC_ORACLE_DEBUG"))
+        fprintf(stderr, "allocated code VA %#llx (%#llx bytes), command VA %#llx (%#llx bytes)\n",
+                (unsigned long long)code.address, (unsigned long long)code.size,
+                (unsigned long long)cmd.address, (unsigned long long)cmd.size);
     memset(code.cpu, 0, code.size);
     memcpy(code.cpu, code_data, (size_t)code_bytes);
 
@@ -174,6 +229,43 @@ int main(int argc, char **argv) {
         }
         nruns++;
         i = j;
+    }
+    /* Some console descriptors address resources through the bit-46-cleared PRT alias. Map both
+     * raw 48-bit aliases to the same BO page as the heap-relative address, so writes stay coherent. */
+    for (unsigned i = 0; i < naliases; i++) {
+        const unsigned k = aliases[i].page;
+        if (k >= npages || aliases[i].address % PAGE) { fprintf(stderr, "invalid alias page\n"); return 2; }
+        const uint64_t alias = (aliases[i].address & (1ull << 47))
+            ? aliases[i].address | 0xffff000000000000ull : aliases[i].address;
+        uint64_t allocated = 0;
+        amdgpu_va_handle va = NULL;
+        const uint64_t flags = (alias >> 48) == 0xffff ? AMDGPU_VA_RANGE_HIGH : 0;
+        if (amdgpu_va_range_alloc2(replay_va, amdgpu_gpu_va_range_general, PAGE, PAGE, alias,
+                                   &allocated, &va, flags) || allocated != alias) {
+            fprintf(stderr, "cannot reserve page alias %#llx\n", (unsigned long long)alias);
+            return 3;
+        }
+        const int status = amdgpu_bo_va_op_raw(dev, runs[run_of[k]].bo, run_offset[k], PAGE, allocated,
+                    AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE, AMDGPU_VA_OP_MAP);
+        if (status) {
+            fprintf(stderr, "cannot map page alias %#llx: %d\n", (unsigned long long)alias, status);
+            return 3;
+        }
+    }
+    if (getenv("RDC_ORACLE_MAP_DRY")) {
+        printf("mapped %u capture pages and %u coherent descriptor aliases; no dispatch submitted\n",
+               npages, naliases);
+        return 0;
+    }
+    if (getenv("RDC_ORACLE_DEBUG")) {
+        fprintf(stderr, "code VA %#llx (%#llx bytes), command VA %#llx (%#llx bytes), %u mapped runs\n",
+                (unsigned long long)code.address, (unsigned long long)code.size,
+                (unsigned long long)cmd.address, (unsigned long long)cmd.size, nruns);
+        for (unsigned k = 0; k < nruns; k++)
+            fprintf(stderr, "  mapped %#llx..%#llx (%#llx bytes)\n",
+                    (unsigned long long)runs[k].address,
+                    (unsigned long long)(runs[k].address + runs[k].size),
+                    (unsigned long long)runs[k].size);
     }
     amdgpu_bo_handle *resources = calloc(nruns + 2, sizeof *resources);
     for (unsigned r = 0; r < nruns; r++) resources[r] = runs[r].bo;
@@ -252,11 +344,19 @@ int main(int argc, char **argv) {
     fence.context = context;
     fence.ip_type = AMDGPU_HW_IP_COMPUTE;
     fence.fence = request.seq_no;
+    uint64_t timeout_ms = 120000;
+    const char *timeout_env = getenv("RDC_ORACLE_TIMEOUT_MS");
+    if (timeout_env && *timeout_env) {
+        char *end = NULL;
+        const unsigned long long parsed = strtoull(timeout_env, &end, 10);
+        if (end != timeout_env && !*end && parsed > 0 && parsed <= 600000)
+            timeout_ms = parsed;
+    }
     uint32_t expired = 0;
-    const int waited = amdgpu_cs_query_fence_status(&fence, 5000000000ull, 0, &expired);
+    const int waited = amdgpu_cs_query_fence_status(&fence, timeout_ms * 1000000ull, 0, &expired);
     if (waited || !expired) {
-        fprintf(stderr, "the dispatch did not finish within 5 s (wait returned %d): the kernel driver will reset the GPU\n",
-                waited);
+        fprintf(stderr, "the dispatch did not finish within %llu ms (wait returned %d)\n",
+                (unsigned long long)timeout_ms, waited);
         return 3;
     }
 
@@ -268,6 +368,8 @@ int main(int argc, char **argv) {
     printf("ok %u pages in %u runs\n", npages, nruns);
     amdgpu_bo_list_destroy(list);
     amdgpu_cs_ctx_free(context);
+    amdgpu_va_manager_deinit(replay_va);
+    free(replay_va);
     amdgpu_device_deinitialize(dev);
     close(fd);
     return 0;

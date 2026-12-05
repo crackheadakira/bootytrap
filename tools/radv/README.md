@@ -41,12 +41,18 @@ cs_smem_soffset_imm do.
 `v_fma_mixlo_f16` when either is precise (SPIR-V NoContraction): the console rounds twice there, and the fused form
 rounds once (`tools/native_calibrate.py`, "cvt -> fma -> cvt").
 
+`bootytrap-capture-replay-low-va.patch` lets explicitly capture-replay sparse buffers reserve the exact low or high VA
+they request. It uses a separate libdrm VA manager for required addresses and avoids RADV's bit-46 sparse alias for
+these fully bound replay buffers. Normal game buffers do not request capture-replay addresses and keep the regular
+allocator and sparse-residency behavior.
+
 ```sh
 tar xf mesa-26.2.7.tar.xz && cd mesa-26.2.7
 patch -p1 < .../tools/radv/bootytrap-bvh.patch
 patch -p1 < .../tools/radv/bootytrap-raw-descriptors.patch
 patch -p1 < .../tools/radv/bootytrap-aco-precise.patch
 patch -p1 < .../tools/radv/bootytrap-mesh-index.patch
+patch -p1 < .../tools/radv/bootytrap-capture-replay-low-va.patch
 meson setup build --prefix=<work>/radv/install -Dbuildtype=release -Dvulkan-drivers=amd -Dgallium-drivers= \
   -Dplatforms=x11,wayland -Dllvm=disabled -Dvideo-codecs= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
   -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dvulkan-layers= -Dtools=

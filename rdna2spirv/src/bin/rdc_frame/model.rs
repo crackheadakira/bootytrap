@@ -523,7 +523,10 @@ impl Frame {
                     viewport.insert(cb, [fl("/x"), fl("/y"), fl("/width"), fl("/height")]);
                 }
                 "vkCmdBindIndexBuffer" => {
-                    index_buffer.insert(cb, (n(&c, "buffer"), n(&c, "offset"), n(&c, "indexType") == 1));
+                    index_buffer.insert(
+                        cb,
+                        (n(&c, "buffer"), n(&c, "offset"), n(&c, "indexType") == 1),
+                    );
                 }
                 "vkCmdDraw"
                 | "vkCmdDrawIndexed"
@@ -532,7 +535,8 @@ impl Frame {
                 | "vkCmdDrawMeshTasksEXT"
                 | "vkCmdDrawMeshTasksIndirectEXT" => {
                     let (views, depth, area) = targets.get(&cb).cloned().unwrap_or_default();
-                    let indexed = c.name == "vkCmdDrawIndexed" || c.name == "vkCmdDrawIndexedIndirect";
+                    let indexed =
+                        c.name == "vkCmdDrawIndexed" || c.name == "vkCmdDrawIndexedIndirect";
                     let mesh = match c.name.as_str() {
                         "vkCmdDrawMeshTasksEXT" => Some(MeshTasks::Groups([
                             n(&c, "groupCountX") as u32,
@@ -552,18 +556,22 @@ impl Frame {
                         pipeline: gpipeline.get(&cb).copied().unwrap_or(0),
                         sets: gsets.get(&cb).cloned().unwrap_or_default(),
                         push: Vec::new(),
-                        vertex_count: n(&c, if indexed { "indexCount" } else { "vertexCount" }) as u32,
+                        vertex_count: n(&c, if indexed { "indexCount" } else { "vertexCount" })
+                            as u32,
                         instance_count: (n(&c, "instanceCount") as u32).max(1),
-                        first_vertex: n(&c, if indexed { "firstIndex" } else { "firstVertex" }) as u32,
+                        first_vertex: n(&c, if indexed { "firstIndex" } else { "firstVertex" })
+                            as u32,
                         first_instance: n(&c, "firstInstance") as u32,
-                        indirect: (c.name == "vkCmdDrawIndirect" || c.name == "vkCmdDrawIndexedIndirect").then(|| {
-                            (
-                                n(&c, "buffer"),
-                                n(&c, "offset"),
-                                n(&c, "count") as u32,
-                                n(&c, "stride") as u32,
-                            )
-                        }),
+                        indirect: (c.name == "vkCmdDrawIndirect"
+                            || c.name == "vkCmdDrawIndexedIndirect")
+                            .then(|| {
+                                (
+                                    n(&c, "buffer"),
+                                    n(&c, "offset"),
+                                    n(&c, "count") as u32,
+                                    n(&c, "stride") as u32,
+                                )
+                            }),
                         color_views: views,
                         depth_view: depth,
                         viewport: viewport.get(&cb).copied().unwrap_or([
@@ -576,7 +584,10 @@ impl Frame {
                         mesh,
                         indexed: indexed.then(|| {
                             let (b, off, wide) = index_buffer.get(&cb).copied().unwrap_or_default();
-                            let vo = c.get("vertexOffset").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                            let vo = c
+                                .get("vertexOffset")
+                                .and_then(|v| v.parse::<i32>().ok())
+                                .unwrap_or(0);
                             (b, off, wide, vo)
                         }),
                     });

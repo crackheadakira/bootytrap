@@ -490,7 +490,11 @@ impl Images {
             .map(|v| v.format)
             .next()
             .unwrap_or(image.format);
-        let layers = if view_type == 3 || view_type >= 4 { image.layers.max(1) } else { 1 };
+        let layers = if view_type == 3 || view_type >= 4 {
+            image.layers.max(1)
+        } else {
+            1
+        };
         let view: &'static View = Box::leak(Box::new(View {
             image: id,
             format,
@@ -510,7 +514,11 @@ impl Images {
             mag: filter(s[2] >> 20),
             min: filter(s[2] >> 22),
             mip: (mip == 2) as u32,
-            address: [clamp_mode(s[0] & 7), clamp_mode((s[0] >> 3) & 7), clamp_mode((s[0] >> 6) & 7)],
+            address: [
+                clamp_mode(s[0] & 7),
+                clamp_mode((s[0] >> 3) & 7),
+                clamp_mode((s[0] >> 6) & 7),
+            ],
         })))
     }
 
@@ -518,7 +526,12 @@ impl Images {
         if index < RAW {
             return None;
         }
-        self.raw.lock().unwrap().1.get((index - RAW) as usize).copied()
+        self.raw
+            .lock()
+            .unwrap()
+            .1
+            .get((index - RAW) as usize)
+            .copied()
     }
 
     pub fn set_descriptor_set(&self, set: u64) {
@@ -580,6 +593,66 @@ impl Images {
             }
         }
         Some((now, before))
+    }
+
+    /// Interpreter image writes as bytes in the console's tiled address space. This currently handles one-mip,
+    /// one-layer GFX10 images with the two layouts used by the title.
+    pub fn console_tiled_writes(&self) -> BTreeMap<u64, u8> {
+        let frame = self.store.frame;
+        let written = self.written.lock().unwrap().clone();
+        let mut out = BTreeMap::new();
+        for (id, writes) in written {
+            let Some(image) = frame.images.get(&id) else {
+                continue;
+            };
+            if image.mips.max(1) != 1 || image.layers.max(1) != 1 || image.extent[2] > 1 {
+                continue;
+            }
+            let Some(base) = frame.image_address(image) else {
+                continue;
+            };
+            let Some((bpp, ..)) = format_info(image.format) else {
+                continue;
+            };
+            let tiling = match image.swizzle {
+                Some(5) => Tiling::new(&PATTERNS_4K, bpp, 12),
+                Some(10) => Tiling::new(&PATTERNS_64K, bpp, 16),
+                _ => None,
+            };
+            let Some(tiling) = tiling else {
+                continue;
+            };
+            let width = image.extent[0] as usize;
+            let height = image.extent[1] as usize;
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let tiles_x = width.div_ceil(tiling.width);
+            let Some((now, _)) = self.bytes_now_and_before(id) else {
+                continue;
+            };
+            let base = self.store.window_base().wrapping_add(base);
+            let mut offsets = BTreeSet::new();
+            for (offset, _) in writes.offsets {
+                offsets.insert(offset);
+            }
+            for offset in offsets {
+                if offset + bpp > now.len() {
+                    continue;
+                }
+                let texel = offset / bpp;
+                let x = texel % width;
+                let y = texel / width;
+                if y >= height {
+                    continue;
+                }
+                let address = base + tiling.address(x, y, tiles_x) as u64;
+                for byte in 0..bpp {
+                    out.insert(address + byte as u64, now[offset + byte]);
+                }
+            }
+        }
+        out
     }
 
     /// byte offsets of the texels the journalled writes changed in an image
@@ -695,7 +768,9 @@ impl Images {
     // an in-place image without a snapshot: its console-tiled bytes from memory, detiled (one 2D level, one layer)
     fn read_in_place(&self, image: &Image, out: &mut [u8]) {
         let f = self.store.frame;
-        let Some(addr) = f.image_address(image) else { return };
+        let Some(addr) = f.image_address(image) else {
+            return;
+        };
         let addr = ((addr << 16) as i64 >> 16) as u64;
         let (element, block) = match block_bytes(image.format) {
             Some(bb) => (bb, 4),
@@ -709,7 +784,9 @@ impl Images {
         };
         let w = image.extent[0].div_ceil(block) as usize;
         let h = image.extent[1].div_ceil(block) as usize;
-        let Some(t) = tiling.filter(|_| image.mips <= 1 && image.layers <= 1 && image.extent[2] <= 1) else {
+        let Some(t) =
+            tiling.filter(|_| image.mips <= 1 && image.layers <= 1 && image.extent[2] <= 1)
+        else {
             self.unsupported.lock().unwrap().insert(format!(
                 "in-place image swizzle {mode} {:?} mips {} layers {}",
                 image.extent, image.mips, image.layers
@@ -718,7 +795,9 @@ impl Images {
         };
         let tiles_x = w.div_ceil(t.width);
         let tiled = tiles_x * h.div_ceil(t.height) << t.bits;
-        let words: Vec<u32> = (0..tiled as u64 / 4).map(|i| self.store.word(addr + 4 * i).unwrap_or(0)).collect();
+        let words: Vec<u32> = (0..tiled as u64 / 4)
+            .map(|i| self.store.word(addr + 4 * i).unwrap_or(0))
+            .collect();
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         for y in 0..h {
             for x in 0..w {
@@ -1092,7 +1171,10 @@ impl ImageAccess for Images {
         let i = (RAW + raw.1.len() as u64) as u32;
         if std::env::var("RDC_RAW_DEBUG").is_ok() {
             let what = match entry {
-                Raw::Image(id, v, im) => format!("image {id} {:?} fmt {} view fmt {} mips {}+{}", im.extent, im.format, v.format, v.base_mip, v.mips),
+                Raw::Image(id, v, im) => format!(
+                    "image {id} {:?} fmt {} view fmt {} mips {}+{}",
+                    im.extent, im.format, v.format, v.base_mip, v.mips
+                ),
                 Raw::Sampler(s) => format!("sampler {s:?}"),
             };
             eprintln!("raw {:08x?} -> {what}", words);
