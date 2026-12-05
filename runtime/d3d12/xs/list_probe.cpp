@@ -360,32 +360,45 @@ void table_reach(Probe* self, Probe::Bound& bound, bool report = true) {
     if (exact_buffers() && d3d12::title_sync_now()) note_table_buffers(self, bound);
 }
 
-// DEBUG (BOOTYTRAP_CAPTURE_DISPATCH, see VulkanQueue::capture_and_stop): the first time a dispatch of the captured
-// pipeline is recorded, the game code on the recording thread's stack (words in the executable's text range, nearest
-// first). The pass that dispatched it is a caller of the shared Dispatch helper the call site names (FUN_1402951a0).
+// DEBUG (BOOTYTRAP_CAPTURE_DISPATCH, see VulkanQueue::capture_dispatch): the first time a dispatch of each captured
+// pipeline prefix is recorded, the game code on the recording thread's stack (words in the executable's text range,
+// nearest first). The pass that dispatched it is a caller of the shared Dispatch helper the call site names
+// (FUN_1402951a0).
 void trace_captured_dispatch(Probe* self) {
-    static const std::string prefix = [] {
-        const std::string& p = sw::get(sw::CAPTURE_DISPATCH);
-        return p.substr(0, p.find('@'));
+    static const std::vector<std::string> prefixes = [] {
+        std::vector<std::string> out;
+        const std::string& all = sw::get(sw::CAPTURE_DISPATCH);
+        for (std::size_t at = 0; at <= all.size();) {
+            const std::size_t end = std::min(all.find(',', at), all.size());
+            std::string one = all.substr(at, end - at);
+            at = end + 1;
+            one = one.substr(0, one.find('@'));
+            if (!one.empty()) out.push_back(std::move(one));
+        }
+        return out;
     }();
-    static std::atomic<bool> done{false};
-    if (prefix.empty() || !self->pipeline || done.load(std::memory_order_relaxed)) return;
-    if (bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline)).rfind(prefix, 0) != 0)
+    static std::atomic<std::uint32_t> done{0};  // a bit per prefix
+    if (prefixes.empty() || !self->pipeline) return;
+    const std::string name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
+    for (std::size_t k = 0; k < prefixes.size() && k < 32; ++k) {
+        if (done.load(std::memory_order_relaxed) & (1u << k)) continue;
+        if (name.rfind(prefixes[k], 0) != 0) continue;
+        if (done.fetch_or(1u << k) & (1u << k)) return;
+        volatile std::uint64_t marker = 0;
+        const auto* sp = reinterpret_cast<const std::uint64_t*>(const_cast<std::uint64_t*>(&marker));
+        std::string frames;
+        for (int i = 0, found = 0; i < 2048 && found < 16; ++i) {
+            const std::uint64_t w = sp[i];
+            if (w < 0x140001000ull || w >= 0x146000000ull) continue;
+            char one[24];
+            std::snprintf(one, sizeof(one), " 0x%llx", (unsigned long long)w);
+            frames += one;
+            ++found;
+        }
+        BT_WARN("capture", "dispatch of %s recorded on list %u; game code on the stack:%s\n", prefixes[k].c_str(),
+                self->id, frames.c_str());
         return;
-    if (done.exchange(true)) return;
-    volatile std::uint64_t marker = 0;
-    const auto* sp = reinterpret_cast<const std::uint64_t*>(const_cast<std::uint64_t*>(&marker));
-    std::string frames;
-    for (int i = 0, found = 0; i < 2048 && found < 16; ++i) {
-        const std::uint64_t w = sp[i];
-        if (w < 0x140001000ull || w >= 0x146000000ull) continue;
-        char one[24];
-        std::snprintf(one, sizeof(one), " 0x%llx", (unsigned long long)w);
-        frames += one;
-        ++found;
     }
-    BT_WARN("capture", "dispatch of %s recorded on list %u; game code on the stack:%s\n", prefix.c_str(), self->id,
-            frames.c_str());
 }
 
 void bind_table(Probe* self, Probe::Bound& bound, ID3D12RootSignature* root, UINT parameter, std::uint32_t va,
