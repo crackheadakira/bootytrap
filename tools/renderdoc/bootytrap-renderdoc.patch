@@ -114,10 +114,10 @@ index 54557ed..cf5564f 100644
    if(!m_ResetQueries.empty())
    {
 diff --git a/renderdoc/driver/vulkan/vk_core.h b/renderdoc/driver/vulkan/vk_core.h
-index 942551a..e1ce520 100644
+index 942551a..4d7e3b2 100644
 --- a/renderdoc/driver/vulkan/vk_core.h
 +++ b/renderdoc/driver/vulkan/vk_core.h
-@@ -1194,6 +1194,14 @@ private:
+@@ -1194,6 +1194,16 @@ private:
  
    void ApplyInitialContents();
  
@@ -128,11 +128,13 @@ index 942551a..e1ce520 100644
 +  void FlushPackedTemps(bool force);
 +  rdcarray<rdcpair<VkBuffer, VkDeviceMemory>> m_PackedTemps;
 +  uint64_t m_PackedTempBytes = 0;
++  // Bootytrap: capture-side initial contents held in system memory, counted against the soft memory limit
++  uint64_t m_CpuInitBytes = 0;
 +
    rdcarray<APIEvent> m_Events;
    VulkanEventNode m_LoadingEventNode;
    rdcarray<VulkanEventNode> m_EventNodes;
-@@ -2424,6 +2432,11 @@ public:
+@@ -2424,6 +2434,11 @@ public:
    VkResult vkGetMemoryFdPropertiesKHR(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType,
                                        int fd, VkMemoryFdPropertiesKHR *pMemoryFdProperties);
  
@@ -183,7 +185,7 @@ index 2dfed49..900850d 100644
                physicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo *, pExternalSemaphoreInfo, \
                VkExternalSemaphoreProperties *, pExternalSemaphoreProperties);                        \
 diff --git a/renderdoc/driver/vulkan/vk_initstate.cpp b/renderdoc/driver/vulkan/vk_initstate.cpp
-index b6ec3be..bb66bcf 100644
+index b6ec3be..c0697f7 100644
 --- a/renderdoc/driver/vulkan/vk_initstate.cpp
 +++ b/renderdoc/driver/vulkan/vk_initstate.cpp
 @@ -25,6 +25,9 @@
@@ -290,7 +292,7 @@ index b6ec3be..bb66bcf 100644
 +
 +void WrappedVulkan::FlushPackedTemps(bool force)
 +{
-+  if(m_PackedTemps.empty() || (!force && m_PackedTempBytes < 1024ULL * 1024 * 1024))
++  if(m_PackedTemps.empty() || (!force && m_PackedTempBytes < PackedInitialContents::kWindow))
 +    return;
 +
 +  if(!force)
@@ -315,7 +317,58 @@ index b6ec3be..bb66bcf 100644
  bool WrappedVulkan::Prepare_InitialState(WrappedVkRes *res)
  {
    ResourceId id = GetResourceManager()->GetID(res);
-@@ -807,6 +922,10 @@ SparseBinding::SparseBinding(WrappedVulkan *vk, VkImage unwrappedImage,
+@@ -101,7 +216,8 @@ bool WrappedVulkan::Prepare_InitialState(WrappedVkRes *res)
+ 
+   uint32_t softMemoryLimit = RenderDoc::Inst().GetCaptureOptions().softMemoryLimit;
+   if(softMemoryLimit > 0 && !m_PreparedNotSerialisedInitStates.empty() &&
+-     CurMemoryUsage(MemoryScope::InitialContents) + estimatedSize > softMemoryLimit * 1024 * 1024ULL)
++     CurMemoryUsage(MemoryScope::InitialContents) + m_CpuInitBytes + estimatedSize >
++         softMemoryLimit * 1024 * 1024ULL)
+   {
+     CloseInitStateCmd();
+     SubmitAndFlushImageStateBarriers(m_setupImageBarriers);
+@@ -109,8 +225,8 @@ bool WrappedVulkan::Prepare_InitialState(WrappedVkRes *res)
+     FlushQ();
+     SubmitAndFlushImageStateBarriers(m_cleanupImageBarriers);
+ 
+-    RDCLOG("Flushing batch of initial states to disk with %llu bytes allocated",
+-           CurMemoryUsage(MemoryScope::InitialContents));
++    RDCLOG("Flushing batch of initial states to disk with %llu bytes allocated, %llu in system memory",
++           CurMemoryUsage(MemoryScope::InitialContents), m_CpuInitBytes);
+     rdcstr tempFile = StringFormat::Fmt(
+         "%s/rdoc_%llu_%llu.bin", get_dirname(RenderDoc::Inst().GetCaptureFileTemplate()).c_str(),
+         Timing::GetTick(), Threading::GetCurrentID());
+@@ -532,6 +648,29 @@ bool WrappedVulkan::Prepare_InitialState(WrappedVkRes *res)
+ 
+     RDCASSERT(record->Length > 0);
+ 
++    // Bootytrap: a big memory the application keeps mapped whole and coherent is copied on the CPU into
++    // system memory, not through a readback buffer as big as itself. The readback blocks are only reused, never
++    // freed, until the capture ends, so the title's GTT slabs (1.2 GB) sat in GTT twice and the next submission
++    // failed for memory (VK_ERROR_DEVICE_LOST after the capture finished, run rt 12-05).
++    MemMapState *map = record->memMapState;
++    if(datasize >= 16 * 1024 * 1024 && map && map->mappedPtr && map->mapCoherent && map->mapOffset == 0 &&
++       (map->mapSize == VK_WHOLE_SIZE || map->mapSize >= datasize))
++    {
++      // what the queue was given before this point has written the memory, as for the GPU copy
++      FlushQ();
++      bytebuf *copy = new bytebuf;
++      copy->resize((size_t)datasize);
++      memcpy(copy->data(), map->mappedPtr, (size_t)datasize);
++      VkInitialContents initialContents(type, MemoryAllocation());
++      initialContents.mem.size = datasize;
++      initialContents.cpuContents = copy;
++      m_CpuInitBytes += datasize;
++      RDCLOG("Initial contents of %s (%llu bytes) copied on the CPU", ToStr(id).c_str(), datasize);
++      GetResourceManager()->SetInitialContents(id, initialContents);
++      m_PreparedNotSerialisedInitStates.push_back(id);
++      return true;
++    }
++
+     VkBufferCreateInfo bufInfo = {
+         VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         NULL,
+@@ -807,6 +946,10 @@ SparseBinding::SparseBinding(WrappedVulkan *vk, VkImage unwrappedImage,
    VkSparseImageMemoryRequirements reqs[8];
    ObjDisp(device)->GetImageSparseMemoryRequirements(Unwrap(device), unwrappedImage, &numreqs, reqs);
  
@@ -326,7 +379,15 @@ index b6ec3be..bb66bcf 100644
    if(numreqs == 0)
    {
      numreqs = 1;
-@@ -1450,8 +1569,9 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+@@ -1144,6 +1287,7 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+   if(IsCaptureMode(m_State))
+   {
+     ResetMemoryBlocks(MemoryScope::InitialContents);
++    m_CpuInitBytes = 0;
+ 
+     // if got here through 'natural' serialises, this array will not be cleared otherwise so we
+     // clear it here just for sanity. It should not be used otherwise though
+@@ -1450,8 +1594,9 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
        // if something went wrong the sparse binding information is not valid, have to abort
        if(initialContents.sparseBind->invalid)
        {
@@ -337,7 +398,7 @@ index b6ec3be..bb66bcf 100644
        }
  
        GetResourceManager()->SetInitialContents(id, initialContents);
-@@ -1545,6 +1665,14 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+@@ -1545,10 +1690,22 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
      MemoryAllocation uploadMemory;
      VkBuffer uploadBuf = VK_NULL_HANDLE;
  
@@ -352,7 +413,16 @@ index b6ec3be..bb66bcf 100644
      // during writing, we already have the memory copied off - we just need to map it.
      if(ser.IsWriting())
      {
-@@ -1570,6 +1698,11 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+-      if(initial && initial->mem.mem != VK_NULL_HANDLE)
++      if(initial && initial->cpuContents)
++      {
++        Contents = initial->cpuContents->data();
++      }
++      else if(initial && initial->mem.mem != VK_NULL_HANDLE)
+       {
+         VkDeviceSize size = AlignUp(initial->mem.size, nonCoherentAtomSize);
+ 
+@@ -1570,6 +1727,11 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
          CHECK_VKR(this, vkr);
        }
      }
@@ -364,7 +434,7 @@ index b6ec3be..bb66bcf 100644
      else if(IsReplayingAndReading() && !ser.IsErrored())
      {
        // create a buffer with memory attached, which we will fill with the initial contents
-@@ -1634,6 +1767,55 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+@@ -1634,6 +1796,55 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
  
      SERIALISE_CHECK_READ_ERRORS();
  
@@ -420,7 +490,7 @@ index b6ec3be..bb66bcf 100644
      // if we're handling a device memory object, we're done - we note the memory object to delete at
      // the end of the program, and store the buffer to copy off in Apply
      if(IsReplayingAndReading() && ContentsSize > 0)
-@@ -1642,12 +1824,14 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+@@ -1642,12 +1853,14 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
        {
          VkInitialContents initialContents(type, uploadMemory);
          initialContents.buf = uploadBuf;
@@ -435,7 +505,7 @@ index b6ec3be..bb66bcf 100644
  
          // if we have sparse page tables, store them here now
          if(!sparseTables.empty())
-@@ -1659,8 +1843,10 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
+@@ -1659,8 +1872,10 @@ bool WrappedVulkan::Serialise_InitialState(SerialiserType &ser, ResourceId id, V
            // if something went wrong the sparse binding information is not valid, have to abort
            if(initialContents.sparseBind->invalid)
            {
@@ -447,7 +517,7 @@ index b6ec3be..bb66bcf 100644
            }
          }
  
-@@ -1837,6 +2023,8 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+@@ -1837,6 +2052,8 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
    if(HasFatalError())
      return;
  
@@ -456,7 +526,7 @@ index b6ec3be..bb66bcf 100644
    VkResourceType type = initial.type;
  
    ResourceId id = GetResourceManager()->GetID(res);
-@@ -2211,7 +2399,10 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+@@ -2211,7 +2428,10 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
        InlineSetupImageBarriers(cmd, setupBarriers);
        m_setupImageBarriers.Merge(setupBarriers);
  
@@ -468,7 +538,7 @@ index b6ec3be..bb66bcf 100644
  
        GetDebugManager()->CopyBufferToTex2DMS(cmd, ToUnwrappedHandle<VkImage>(res), Unwrap(buf),
                                               c.extent, c.arrayLayers, (uint32_t)c.samples, fmt);
-@@ -2227,7 +2418,10 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+@@ -2227,7 +2447,10 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
        return;
      }
  
@@ -480,7 +550,7 @@ index b6ec3be..bb66bcf 100644
  
      VkExtent3D extent = m_CreationInfo.m_Image[id].extent;
  
-@@ -2491,7 +2685,7 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+@@ -2491,7 +2714,7 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
  
        // if we would copy, but we don't have a source buffer then there were no saved initial
        // contents because this buffer was created mid-frame. Clear instead
@@ -489,7 +559,7 @@ index b6ec3be..bb66bcf 100644
          req = eInitReq_Clear;
  
        switch(req)
-@@ -2525,12 +2719,37 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
+@@ -2525,12 +2748,70 @@ void WrappedVulkan::Apply_InitialState(WrappedVkRes *res, VkInitialContents &ini
        // be conservative about whether or not the above fills overlap with the below copies
        DoPipelineBarrier(cmd, 1, &bufBarrier);
  
@@ -505,16 +575,49 @@ index b6ec3be..bb66bcf 100644
 +      }
 +      if(initial.packed)
 +      {
-+        uint64_t lo = ~0ULL, hi = 0;
++        // Bootytrap: staged in windows of at most kWindow bytes, each freed once kWindow is pending
++        // (FlushPackedTemps): one staging buffer for a whole memory (2.2 GB in sp603) on top of the
++        // capture's own host memory ran GTT out (VK_ERROR_DEVICE_LOST while opening)
++        const uint64_t kWindow = PackedInitialContents::kWindow;
++        rdcarray<VkBufferCopy> pieces;
 +        for(const VkBufferCopy &r : regions)
++          for(VkDeviceSize at = 0; at < r.size; at += kWindow)
++            pieces.push_back({r.srcOffset + at, r.dstOffset + at, RDCMIN(kWindow, r.size - at)});
++        VkMarkerRegion::End(cmd);
++        size_t i = 0;
++        while(i < pieces.size())
 +        {
-+          lo = RDCMIN(lo, (uint64_t)r.srcOffset);
-+          hi = RDCMAX(hi, (uint64_t)(r.srcOffset + r.size));
++          const uint64_t lo = pieces[i].srcOffset;
++          size_t j = i;
++          uint64_t hi = lo;
++          while(j < pieces.size() && pieces[j].srcOffset >= lo &&
++                pieces[j].srcOffset + pieces[j].size - lo <= kWindow)
++          {
++            hi = RDCMAX(hi, (uint64_t)(pieces[j].srcOffset + pieces[j].size));
++            j++;
++          }
++          if(j == i)
++            j = i + 1, hi = lo + pieces[i].size;
++          uint64_t base = 0;
++          VkBuffer staged = UnpackInitialContents(*initial.packed, lo, hi, base);
++          cmd = GetInitStateCmd();
++          if(staged == VK_NULL_HANDLE || cmd == VK_NULL_HANDLE)
++            break;
++          rdcarray<VkBufferCopy> window;
++          for(size_t k = i; k < j; k++)
++            window.push_back({pieces[k].srcOffset - base, pieces[k].dstOffset, pieces[k].size});
++          ObjDisp(cmd)->CmdCopyBuffer(Unwrap(cmd), Unwrap(staged), Unwrap(dstBuf),
++                                      (uint32_t)window.size(), window.data());
++          FlushPackedTemps(false);
++          i = j;
 +        }
-+        uint64_t base = 0;
-+        srcBuf = UnpackInitialContents(*initial.packed, lo, hi, base);
-+        for(VkBufferCopy &r : regions)
-+          r.srcOffset -= base;
++        if(Vulkan_Debug_SingleSubmitFlushing())
++        {
++          CloseInitStateCmd();
++          SubmitCmds();
++          FlushQ();
++        }
++        return;
 +      }
 +
 +      if(srcBuf != VK_NULL_HANDLE)
@@ -530,10 +633,10 @@ index b6ec3be..bb66bcf 100644
      {
        CloseInitStateCmd();
 diff --git a/renderdoc/driver/vulkan/vk_manager.h b/renderdoc/driver/vulkan/vk_manager.h
-index 6d7f7bf..f59bd67 100644
+index 6d7f7bf..e959360 100644
 --- a/renderdoc/driver/vulkan/vk_manager.h
 +++ b/renderdoc/driver/vulkan/vk_manager.h
-@@ -51,6 +51,15 @@ struct SparseBinding : public VkBindSparseInfo
+@@ -51,6 +51,16 @@ struct SparseBinding : public VkBindSparseInfo
  // lifetime of the memory allocated is controlled by the resource manager - when preparing or
  // serialising, we explicitly set the initial contents, then when the whole system is done with them
  // we free them again.
@@ -541,6 +644,7 @@ index 6d7f7bf..f59bd67 100644
 +struct PackedInitialContents
 +{
 +  static const uint64_t kBlock = 4 * 1024 * 1024;
++  static const uint64_t kWindow = 256 * 1024 * 1024;    // Bootytrap: staging per apply step
 +  uint64_t size = 0;
 +  rdcarray<bytebuf> blocks;    // block i holds bytes [i * kBlock, min(size, (i + 1) * kBlock))
 +  int64_t fileOffset = -1;     // >= 0: the raw bytes are in the init cache file at this offset
@@ -549,20 +653,24 @@ index 6d7f7bf..f59bd67 100644
  struct VkInitialContents
  {
    enum Tag
-@@ -114,6 +123,7 @@ struct VkInitialContents
+@@ -114,6 +124,8 @@ struct VkInitialContents
  
      SAFE_DELETE(sparseTables);
      SAFE_DELETE(sparseBind);
 +    SAFE_DELETE(packed);
++    SAFE_DELETE(cpuContents);
  
      SAFE_RELEASE(accelerationStructureInfo);
  
-@@ -143,6 +153,9 @@ struct VkInitialContents
+@@ -143,6 +155,12 @@ struct VkInitialContents
    rdcarray<AspectSparseTable> *sparseTables;
    SparseBinding *sparseBind;
  
 +  // replay only: the contents when packed (then buf is NULL and mem.size the unpacked size)
 +  PackedInitialContents *packed;
++
++  // Bootytrap, capture only: a memory's contents copied on the CPU (mem.size bytes, mem.mem NULL)
++  bytebuf *cpuContents;
 +
    VkAccelerationStructureInfo *accelerationStructureInfo;
  };
