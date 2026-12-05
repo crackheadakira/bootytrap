@@ -83,12 +83,11 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
 /// copy stands for all (cap4 meshlet culler: a wave lost every meshlet when lane 0 was culled)
 pub fn mask_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<(Value, Reg)>> {
     let scalar_cmp = scalar_compares(p);
-    let is_mask = |v: Value| {
-        st.masks.contains_key(&v) || st.highs.contains_key(&v) || st.other.contains_key(&v)
-    };
     let mut out: HashMap<usize, Vec<(Value, Reg)>> = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
-        if uniform_join(p, st, b, &scalar_cmp) {
+        // A ballot sees only the lanes at the join: at a forward join a lane not there is not in EXEC there, but at a
+        // loop header the lanes that already left are elsewhere and would drop out of the loop's carried masks
+        if uniform_join(p, st, b, &scalar_cmp) || block.preds.iter().any(|&q| q >= b) {
             continue;
         }
         let mut bases: Vec<u8> = Vec::new();
@@ -99,7 +98,10 @@ pub fn mask_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<(Value, Re
             if c == VCC || (p.wave64 && c == VCC + 1) || !(c < VCC || c == EXEC || c == EXEC + 1) {
                 continue;
             }
-            if !is_mask(phi.value) && !phi.args.iter().any(|&a| is_mask(a)) {
+            // Only a mask derived from EXEC and compare results is right in a lane for that lane's own bit; a
+            // constant, select or other opaque mask the console wrote for the whole wave is not
+            let low = st.highs.get(&phi.value).copied().unwrap_or(phi.value);
+            if !st.masks.contains_key(&low) {
                 continue;
             }
             let forward: Vec<Value> = block
