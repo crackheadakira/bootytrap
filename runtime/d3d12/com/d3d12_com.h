@@ -508,6 +508,8 @@ bool root_view_parameter(ID3D12RootSignature* signature, unsigned parameter);
 // The user-data dword (the shaders' user SGPR) a table parameter's pointer is in, at the compute or graphics bind
 // point; ~0u when the parameter is not a table.
 std::uint32_t root_table_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute);
+// The user SGPR after the root arguments, where the bound resource heap's VA goes (heap_pointer); ~0u when unknown.
+std::uint32_t root_heap_user_sgpr(ID3D12RootSignature* signature, bool compute);
 // DEBUG: "N params: p0 table@s4 p1 constantsx3@s5 ..." at the compute or graphics bind point.
 std::string root_signature_summary(ID3D12RootSignature* signature, bool compute);
 // How far a pipeline's shaders read into the table each user SGPR points at, in bytes (-1: an offset known only at

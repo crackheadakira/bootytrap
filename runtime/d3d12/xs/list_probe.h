@@ -105,6 +105,7 @@ struct Probe {
     ID3D12RootSignature* compute_root = nullptr;   // the last slot 33
     bool rect = false;                 // topology 0x11 (RECTLIST) is set
     bool force_z_order = false;        // SetPixelShaderDepthForceZOrderX(TRUE) is in effect
+    bool resource_heap = false;        // a CBV/SRV/UAV heap was set since the Reset (its VA is the heap pointer SGPR)
     void* pipeline = nullptr;          // the last SetPipelineState
     D3D12_VERTEX_BUFFER_VIEW vb0{};    // the vertex buffer in slot 0
     bool diag = false;                 // recorded during a frame the diagnostic run logs (diag/diag_log.h)

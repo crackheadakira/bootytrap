@@ -102,6 +102,13 @@ std::string root_signature_summary(ID3D12RootSignature* signature, bool compute)
     return out;
 }
 
+std::uint32_t root_heap_user_sgpr(ID3D12RootSignature* signature, bool compute) {
+    const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
+    if (!layout) return ~0u;
+    const std::uint32_t at = compute ? layout->compute_end : layout->graphics_end;
+    return at == rt::rootsig::kNoSgpr ? ~0u : at;
+}
+
 std::uint32_t root_parameter_user_sgpr(ID3D12RootSignature* signature, unsigned parameter, bool compute) {
     const RootArgumentLayout* layout = signature ? root_signature_layout(signature) : nullptr;
     if (!layout || parameter >= layout->parameters.size()) return ~0u;

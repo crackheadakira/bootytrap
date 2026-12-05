@@ -305,10 +305,15 @@ void table_reach(Probe* self, Probe::Bound& bound) {
     {   // DEBUG: a table the pipeline reads through a user SGPR no bound table fills (sp72: s6 never written, the
         // shader indexed a table at address 0 and the GPU faulted). Once per pipeline.
         const bool compute = &bound == &self->compute_bound;
+        // The SGPR after the root arguments is the heap pointer (heap_pointer): filled once the list set a resource
+        // heap, so only a read of it before any SetDescriptorHeaps is a gap.
         const unsigned base = compute ? 4 : 8;
+        const std::uint32_t heap_sgpr =
+            d3d12::root_heap_user_sgpr(compute ? self->compute_root : self->graphics_root, compute);
         for (unsigned r = base; r < extents.size(); ++r) {
             if (!extents[r]) continue;
-            bool filled = false;
+            const bool heap = r == heap_sgpr;
+            bool filled = heap && self->resource_heap;
             for (std::uint64_t m = bound.params; m && !filled; m &= m - 1)
                 filled = bound.sgpr[std::countr_zero(m)] == r;
             if (filled) continue;
@@ -316,13 +321,21 @@ void table_reach(Probe* self, Probe::Bound& bound) {
             static std::unordered_set<void*> told;
             {
                 std::lock_guard lock(mutex);
-                if (told.size() > 64 || !told.insert(self->pipeline).second) break;
+                if (!told.insert(self->pipeline).second) break;
             }
-            BT_WARN("console list", "%s pipeline %p (%s) reads a table through s%u (%d bytes), which no bound table "
-                    "fills; parameters set 0x%llx; root signature %s\n", compute ? "compute" : "graphics",
-                    self->pipeline, bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline)).c_str(), r, extents[r],
-                    (unsigned long long)bound.set,
-                    d3d12::root_signature_summary(compute ? self->compute_root : self->graphics_root, compute).c_str());
+            const auto name = bootytrap::gpu_markers::pipeline_name(reinterpret_cast<std::uintptr_t>(self->pipeline));
+            const auto root = d3d12::root_signature_summary(
+                compute ? self->compute_root : self->graphics_root, compute);
+            char detail[256];
+            std::snprintf(detail, sizeof(detail),
+                          heap ? ") reads the heap pointer s%u (%d bytes), but list %u set no resource heap since its "
+                                 "Reset; parameters set 0x%llx; "
+                               : ") reads through s%u (%d bytes), which no explicit root table fills (list %u); "
+                                 "parameters set 0x%llx; ",
+                          r, extents[r], self->id, static_cast<unsigned long long>(bound.set));
+            const std::string kind = compute ? "compute" : "graphics";
+            bootytrap::log::once("console list", "table reach " + kind + " " + name + " s" + std::to_string(r),
+                                 kind + " pipeline (" + name + detail + "root signature " + root, true);
             break;
         }
     }
@@ -819,6 +832,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->graphics_root = self->compute_root = nullptr;
         self->rect = false;
         self->force_z_order = false;
+        self->resource_heap = false;
         self->pipeline = nullptr;
         self->vb0 = {};
         self->diag = bootytrap::diag::frame_active();
@@ -993,7 +1007,10 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         ID3D12DescriptorHeap* heaps[2] = {};
         const auto* in = reinterpret_cast<const std::uint64_t*>(a2);
         const UINT n = UINT(a1) > 2 ? 2 : UINT(a1);
-        for (UINT i = 0; i < n; ++i) heaps[i] = reinterpret_cast<ID3D12DescriptorHeap*>(unwrap_object(in[i]));
+        for (UINT i = 0; i < n; ++i) {
+            heaps[i] = reinterpret_cast<ID3D12DescriptorHeap*>(unwrap_object(in[i]));
+            if (heaps[i] && heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) self->resource_heap = true;
+        }
         l->SetDescriptorHeaps(n, heaps);
         break;
     }
