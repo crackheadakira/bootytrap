@@ -128,6 +128,8 @@ pub struct Lower<'a> {
 
     /// Per-lane joins of scalar registers merged as the console's wave sees them, and the blocks before them
     console_joins: HashMap<usize, Vec<Reg>>,
+    /// Lane masks rebuilt at per-lane joins from every lane's own bit (joins.rs mask_joins), by block
+    mask_joins: HashMap<usize, Vec<(Value, Reg)>>,
     divergent_loops: HashMap<usize, Vec<Reg>>,
     join_preds: HashSet<usize>,
 
@@ -411,6 +413,10 @@ pub fn compute_module(
             .collect(),
         divergent_loops: super::joins::divergent_loops(p, st),
         console_joins: super::joins::console_joins(p, st)
+            .into_iter()
+            .filter(|(b, _)| console.get(*b) != Some(&true))
+            .collect(),
+        mask_joins: super::joins::mask_joins(p, st)
             .into_iter()
             .filter(|(b, _)| console.get(*b) != Some(&true))
             .collect(),
@@ -1633,6 +1639,7 @@ impl Lower<'_> {
 
     fn block_body(&mut self, b: usize) {
         self.console_merge(b);
+        self.mask_merge(b);
         self.block_entry_atoms(b);
         let p = self.p;
         let insts = &p.blocks[b].insts;
@@ -1741,6 +1748,22 @@ impl Lower<'_> {
         }
     }
 
+    // Each lane mask joined per lane: the wave's mask from every lane's own bit along the edge it came through
+    fn mask_merge(&mut self, b: usize) {
+        let Some(joined) = self.mask_joins.get(&b).cloned() else {
+            return;
+        };
+        for (value, reg) in joined {
+            let var = self.atom_var(Atom::Phi(value));
+            let bit = self.m.value(Op::Load, self.t.bool, &[var]);
+            let (lo, hi) = self.ballot(bit);
+            self.set(reg, lo);
+            if let Some(n) = pair_next(reg).filter(|_| self.wave64) {
+                self.set(n, hi);
+            }
+        }
+    }
+
     fn portable_join_lane(&mut self, cf: Id, preds: Vec<usize>) -> (Id, Id) {
         let elections: Vec<_> = preds
             .into_iter()
@@ -1845,12 +1868,15 @@ impl Lower<'_> {
             if !block.preds.contains(&b) {
                 continue;
             }
-            let phis: Vec<(Value, Reg)> = block
+            let mut phis: Vec<(Value, Reg)> = block
                 .phis
                 .iter()
                 .filter(|ph| self.atoms.contains(&Atom::Phi(ph.value)))
                 .map(|ph| (ph.value, ph.reg))
                 .collect();
+            if let Some(joined) = self.mask_joins.get(&succ) {
+                phis.extend(joined.iter().filter(|j| !phis.contains(j)).copied().collect::<Vec<_>>());
+            }
             for (value, reg) in phis {
                 let lo = self.get(reg);
                 let hi = match pair_next(reg) {

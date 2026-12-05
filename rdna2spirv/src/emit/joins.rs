@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use victory_shader::gfx10::{Fields, Operand};
-use victory_shader::ir::{Program, Reg, VCC, Value};
+use victory_shader::ir::{EXEC, Program, Reg, VCC, Value};
 use victory_shader::structure::{Atom, LaneExit, Structured};
 
 // VIctory lower.rs uniform_join: every branch into the block is on SCC values, or on compares of scalars and
@@ -71,6 +71,56 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
                 .collect();
             if forward.windows(2).any(|w| w[0] != w[1]) {
                 out.entry(b).or_default().push(phi.reg);
+            }
+        }
+    }
+    out
+}
+
+/// Lane masks (EXEC, saved masks, compare results other than VCC) joined per lane with different values, by block:
+/// the low register of each. A lane's copy is right only for its own bit (VIctory's model: SCC of a mask operation is
+/// the lane's own bit); read as the wave's mask it must be rebuilt from every lane's own bit, or the first lane's
+/// copy stands for all (cap4 meshlet culler: a wave lost every meshlet when lane 0 was culled)
+pub fn mask_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<(Value, Reg)>> {
+    let scalar_cmp = scalar_compares(p);
+    let is_mask = |v: Value| {
+        st.masks.contains_key(&v) || st.highs.contains_key(&v) || st.other.contains_key(&v)
+    };
+    let mut out: HashMap<usize, Vec<(Value, Reg)>> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        if uniform_join(p, st, b, &scalar_cmp) {
+            continue;
+        }
+        let mut bases: Vec<u8> = Vec::new();
+        for phi in &block.phis {
+            let Reg::S(c) = phi.reg else {
+                continue;
+            };
+            if c == VCC || (p.wave64 && c == VCC + 1) || !(c < VCC || c == EXEC || c == EXEC + 1) {
+                continue;
+            }
+            if !is_mask(phi.value) && !phi.args.iter().any(|&a| is_mask(a)) {
+                continue;
+            }
+            let forward: Vec<Value> = block
+                .preds
+                .iter()
+                .zip(&phi.args)
+                .filter(|&(&q, _)| q < b)
+                .map(|(_, &a)| a)
+                .collect();
+            if forward.windows(2).all(|w| w[0] == w[1]) {
+                continue;
+            }
+            let base = if p.wave64 { c & !1 } else { c };
+            if !bases.contains(&base) {
+                bases.push(base);
+            }
+        }
+        for base in bases {
+            // the low word's phi names the lane's bit; a pair whose low word is not joined has none
+            if let Some(phi) = block.phis.iter().find(|ph| ph.reg == Reg::S(base)) {
+                out.entry(b).or_default().push((phi.value, phi.reg));
             }
         }
     }
