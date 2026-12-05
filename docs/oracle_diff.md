@@ -1,6 +1,6 @@
 # Oracle diff: the console's own ISA against our translation, per dispatch, across a frame
 
-Status: in progress (2026-12-04). The first compute-sweep slice is implemented; see "Current implementation" below.
+Status: in progress. Capture sweep: first slice implemented ("Current implementation"). Capture-free mode (`rdc_frame synth`): working for 55% of FSPX shaders, 2026-12-05.
 
 ## Why
 
@@ -123,73 +123,132 @@ For a focused check, add `--through <chunk>` to sweep a capture prefix, or `--di
 selected dispatches. A selected-dispatch run does not replay earlier GPU work, so use it only when the required inputs
 are present in the capture state; use a prefix or the full sweep for state produced by earlier passes.
 
-## Capture-free mode: every shader on synthesized inputs (planned)
+## Capture-free mode: `rdc_frame synth` (working, 2026-12-05)
 
-The capture sweep only tests what one frame happens to run, on whatever bytes the export kept. The goal is wider: run
-**every** translated compute shader (FSPX 2,713, plus the FSSM compute stages) against its console ISA without a
-game session, on synthesized inputs, many seeds each. The console side stays `hw_replay_drm`; the translated side is
-the interpreter or the GPU with raw descriptors; both get the same memory.
-
-### What the translator already records (spirv/index.json, `meta.rs::collect`)
-
-- `user_sgprs`, `user_sgpr_reads`: which user SGPRs a shader reads, and which are table pointers (`ptr32_lo` pairs;
-  `truncates_table_ptr_high`: tables live below 4 GiB);
-- `table_extents`: the bytes of each table it reads; `table_buffers` (+ `table_buffers_complete`): the table offsets
-  that hold buffer descriptors (V#); `descriptor_strides`; `literal_samplers`; `local_size`, `wave64`, `lds_bytes`.
-
-Example: `Autofocus_CS_AutofocusSceneDepthScanFinalReduction` reads s5 as a 32-bit table pointer, 80 bytes of that
-table, with a V# at offset 64.
-
-### What is missing: the type of every table slot
-
-The rest of each table is unknown: image descriptors (T#, 8 or 4 dwords), samplers (S#, 4 dwords), plain constants, or
-pointers. `meta.rs` already tags every scalar load by (table, offset) (`table_load`); the use of the loaded registers
-says what they are:
-
-- the rsrc operand of a buffer instruction or the base of an `s_buffer_load`: a V#;
-- the rsrc operand of an image instruction: a T# (its `dim` and `a16`/`d16` bits give the dimension and data width);
-- the sampler operand of an image sample: an S#;
-- an address operand of a flat/global/scalar load or store: a pointer, with the access size;
-- anything else: data.
-
-Export these as `table_slots: [{sgpr, offset, kind, size, dim?, access?}]`, plus the same for descriptors reached
-through a second level (a V# or pointer loaded from a table, then dereferenced). Dynamic offsets (`"dynamic": true`)
-get a whole descriptor array of the recorded stride.
-
-### Building one dispatch's environment from a seed
-
-1. **Tables** at addresses below 4 GiB, each user-SGPR pointer set to its table.
-2. **Descriptors** in the slots `table_slots` names, all pointing at memory this run maps:
-   - V#: a buffer of random size within a bound, stride from the instruction or the V# kind;
-   - T#: a small image (16–256 per side, a few mips/layers as the dim allows) in a format from a menu matching the
-     instruction's data width (UNORM8, FLOAT16, FLOAT32, UINT32, R11G11B10 ...), console tiling as the game uses;
-   - S#: a valid sampler from a menu (point/linear, clamp/wrap, comparison for Dref samples) or the shader's literal
-     samplers.
-3. **Contents**: seeded, format-aware. Images: valid texels of the format. Buffers and constants: finite floats in
-   a moderate range and small integers, with a few percent edge values (0, 1, -1, very small/large, and a separate
-   seed class with NaN/Inf). Pointers: valid addresses into mapped scratch buffers. Never random bits in a
-   descriptor or a pointer: either side would fault and reset the GPU.
-4. **Dispatch**: 1–4 groups of the shader's `local_size`; user SGPRs that are not pointers get random small values.
-5. **Both runs, then the diff**: every byte either side wrote, with the rules in "Expected differences".
+`rdc_frame synth` runs one FSPX compute shader on **synthesized inputs**, without a capture or a game session: the
+console's own ISA on the GPU (`hw_replay_drm`) against the translated SPIR-V on the GPU, many seeds each, the same
+memory on both sides. Source: `rdna2spirv/src/bin/rdc_frame/synth.rs`; the metadata it reads comes from
+`rdna2spirv/src/meta.rs` (`table_slots`).
 
 ### Running it
 
-- Per shader, N seeds (say 16), seed printed with each result so a mismatch reruns exactly.
-- A timeout (data-dependent loops can spin on random counts) marks the seed as "hung", not as a mismatch, and the
-  sweep goes on; clamp integer data used as loop bounds where the slot analysis can see it.
-- Report: shader, seeds run, seeds matching, first mismatch (seed, address, resource and slot, values), hung seeds.
-  Mismatches sorted by how many shaders share the first differing instruction (from the interpreter's store trace),
-  so one translator bug behind many shaders shows up once.
-- Coverage: the interpreter can count the instructions each seed executed; seeds that leave most of a shader
-  unexecuted get re-drawn with other value classes.
+```sh
+# once: the translator with table_slots, the oracle replay, rdc_frame with the GPU path
+cargo build --release --manifest-path rdna2spirv/Cargo.toml --bin rdna2spirv2 --bin rdc_frame --features gpu
+gcc -O1 tools/hw_oracle/hw_replay_drm.c -o hw_replay_drm $(pkg-config --cflags --libs libdrm_amdgpu)
+# the index with table_slots (metadata only, ~2 min for FSPX; the game's shaders are not touched)
+rdna2spirv/target/release/rdna2spirv2 <work>/shaders/fspx/disasm --out <scratch>/fspx --index-only
 
-### Order
+export VK_ICD_FILENAMES=<work>/radv/install/share/vulkan/icd.d/radeon_icd.x86_64.json RADV_DEBUG=nofmask
+export RDC_ORACLE_BIN=<path>/hw_replay_drm RDC_ORACLE_TIMEOUT_MS=5000
+rdna2spirv/target/release/rdc_frame synth <work>/shaders <fspx hash> --index <scratch>/fspx/index.json --seeds 4
+```
 
-1. Export `table_slots` from `meta.rs` (translator only, no GPU) and check it on the corpus: every table byte
-   `table_extents` covers should be classified; count the unclassified ones.
-2. The environment builder and a `rdc_frame synth <shader> --seeds N` runner on one shader end to end
-   (Autofocus above: one table, one V#).
-3. All FSPX compute shaders, then FSSM compute; graphics stages later (gap 5).
+- The patched RADV is required: the translated side places its buffers at exact low VAs (capture-replay addresses,
+  `tools/radv/bootytrap-capture-replay-low-va.patch`) and reads raw descriptors.
+- Options: `--seeds N` (default 4), `--seed S` (first seed, default 1), `--groups G` (workgroups, default 2),
+  `--dry` (the CPU gate only, nothing submitted to the GPU), `--index` (the index with `table_slots`).
+  `RDC_SYNTH_TIME=1` prints build and gate times per seed.
+- Per seed the result is one of: `match (N dwords written)`; `D of N written dwords differ; first at <VA> (<which
+  allocation>): input, console, translated`; `unsafe, not submitted: <why>`; `fault (console N, translated M ...)`;
+  `skipped: <why>` for a shader synth cannot build inputs for.
+- Sweeps: a shader list through `synth` with `xargs -P 4` works (four at a time took 12 s for 20 shaders); faults are
+  attributed per process (below), so parallel runs do not blame each other.
+
+### How a seed builds its inputs
+
+From the shader's metadata (`user_sgpr_reads`, `table_extents`, `table_slots`), with a seeded xorshift:
+
+- **Addresses.** Everything lives below 4 GiB from `0x40000000` (32-bit table pointers need that), 64 KiB pages,
+  a guard page between allocations. The translated side runs with **heap base 0**, so a console VA, a descriptor's
+  base and the translation's access address are the same number everywhere, and each page is mapped once.
+- **Tables** for every user SGPR the shader reads as a table pointer (`ptr32_lo`, `ptr64_lo`), sized from
+  `table_extents` (64 KiB when dynamic), filled with data, then descriptors written over the slots.
+- **V#** (RDNA2 layout, Mesa `registers/gfx10-rsrc.json`): a 256 KiB buffer of data, stride 16, NUM_RECORDS
+  **in records** (bytes / stride: a shader that turns the V# raw multiplies NUM_RECORDS by the stride, so either use
+  stays inside the buffer), OOB_SELECT 3, a format from a menu for typed loads.
+- **T#**: an image of the instruction's dimension (from the MIMG `dim` in `table_slots`), 64 KiB swizzle (linear for
+  1D), memory sized generously, filled with **one texel** of a format that holds the chosen value exactly (k/16 floats,
+  0 or 1 UNORM8, small integers; integer formats only for loads). One texel everywhere means tiling, filtering and
+  coordinates cannot change what is read, so the CPU gate sees exactly what the texture unit returns. Cost: wrong
+  sampling coordinates in a translation do not show yet; image stores and everything else do.
+- **S#**: wrap or clamp, point or linear, no mips; a depth compare when the instruction is a `_c` sample.
+- **Dynamic descriptor arrays** (`kind: dynamic`): a pool of 8 descriptors of the array's kind repeated over it.
+- **Data**: 45% small integers (0-15), 35% floats in [0, 1), 15% floats in [-8, 8], a few edge values (0, +-1, 0.5,
+  2). No all-ones words.
+
+### What it skips
+
+A shader is skipped when a descriptor could be read from random words, which would hand both GPUs a random address
+(both then fault alike, and the CPU gate does not model garbage descriptors bit for bit):
+
+- `table_buffers_complete: false`: a descriptor read through memory (a V# out of a buffer), 714 FSPX shaders;
+- a descriptor in user SGPRs;
+- a dynamic array mixing T#s and V#s (497);
+- unclassified words in a table that holds descriptors (16), or a slot used as two kinds.
+
+With the 12-05 metadata that leaves **1,486 of 2,713 FSPX shaders (55%)** synthesizable.
+
+### Safety: no stray access may fault
+
+On this RX 6750 XT a GPU page fault stalls the wave, the compute ring times out after ~2 s, and when the ring reset
+fails the kernel does a **full MODE1 reset** (black screen, desktop applications restart). It happened repeatedly
+during the first runs. Three layers prevent it:
+
+1. **The skip rule** above.
+2. **The CPU gate.** Every seed first runs every workgroup of the translated SPIR-V in the interpreter on the same
+   memory and images (the one-texel images make it exact), with every read and write logged. A read or write outside
+   the synthesized pages, a read of unmapped memory, the step limit (300k) or 20 s of wall time: the seed is
+   `unsafe` and never submitted. The gate only sees the translation, not the console ISA, so it cannot be the whole
+   guarantee.
+3. **PRT everywhere else, on both sides.** Every address in [4 MiB, 64 GiB) that is not a synthesized page is a PRT
+   mapping: reads return 0, writes are dropped, nothing faults.
+   - Console: `hw_replay_drm` job line `prt <lo> <hi>`, mapped with `AMDGPU_VM_PAGE_PRT` straight through the kernel
+     (libdrm's VA manager is not involved; ranges never cross 4 GiB, where libdrm splits its managers; a range must
+     not overlap another mapping or the kernel answers EINVAL).
+   - Translated: `Gpu::prt` makes `dispatch` cover the gaps between its 4 MiB page chunks with unbound sparse
+     buffers (RADV maps an unbound sparse range as PRT), 1 GiB pieces that never cross 4 GiB.
+   - Verified 12-05: a hand-written console program wrote to and read from `0x137290000` (a PRT gap): no fault, the
+     read gave 0. The ReduceStd shader whose stray accesses had caused a full reset then ran 2 of 2 seeds to a match
+     with no fault and no ring timeout.
+
+A fault that still happens is reported per seed, never as a result: amdgpu logs `Process <name> pid <pid>` after
+each fault, and synth counts those lines for its own pid (translated) and the `hw_replay_drm` child's pid (console).
+
+### Results so far (12-05)
+
+- 20 random synthesizable shaders, 2 seeds, 4 in parallel: 15 match on every seed, 4 had seeds refused by the gate,
+  1 faulted (ReduceStd; before PRT). No translation mismatch among them.
+- Earlier single runs: `meshlet_tessellation_CS_InitCounts`, `weathering_CS_ESMGaussianBlurVertical9`,
+  `im_CS_Texture2DMipmap1_RGB`, the TAA scene-color resolve, `tiled_lighting_CS_ShadowRevealTilesInitial` match.
+- `prefilter_env_map_CS_PrefilterEnvMap2_Ultra` differed on every seed (cube `sample_l` + stores), from the first
+  version with random image contents: re-check it with one-texel images before calling it a translation bug.
+- Hardware fact found on the way: with OOB_SELECT 3 the RDNA2 buffer unit checks only the offset, not
+  index x stride (all 32 lanes of an indexed `buffer_atomic_add` past NUM_RECORDS landed); the translator's
+  emulated bound (`emit/buffer.rs`, `access`) matches that.
+- The CPU gate over all FSPX shaders (12-05, 2 seeds): 1,070 safe, 411 with a seed refused, 1,227 skipped; the step
+  limit, writes past a buffer through large indices, and unmapped reads are the refusal reasons.
+
+### Metadata it relies on (`meta.rs`, `table_slots`)
+
+Per shader, every table slot's use: `{sgpr, offset, kind: vsharp|tsharp|ssharp|ptr32|ptr64, dwords, ops, dims, d16,
+a16, conflict}`, loaded dwords no descriptor covers (`kind: data`), and the kinds read at run-time offsets
+(`kind: dynamic`). Two analysis details matter:
+
+- **In-place descriptor edits.** Shaders turn a structured V# raw (`s_bfe` the stride out of word 1, `s_and` it away,
+  `s_mul` NUM_RECORDS by it, `s_or` OOB_SELECT 3) before using it. An ALU op into the same SGPR keeps the slot's tag
+  (`DescMod`); without that 622 shaders had "unclassified" descriptor words.
+- **Joins** keep the set of possible slot offsets (`DescSet`, up to 64) instead of collapsing to dynamic.
+- Neither changes the fields the runtime reads (`table_extents`, `table_buffers`, `table_buffers_complete`,
+  `user_sgpr_reads`, `descriptor_strides`, `literal_samplers`): they stayed byte-identical on all 2,713 FSPX shaders.
+
+### Next
+
+1. The full sweep of the 1,486 synthesizable shaders, then each mismatch checked: a harness artifact (an input the
+   console could not see, atomic order) or a translation error, traced to the first diverging instruction.
+2. Coverage: descriptors read through memory (714), mixed arrays (497); real image contents (a linear-layout image
+   model in the interpreter) so sampling coordinates are tested too; data shaping for the gate's refusals.
+3. FSSM compute shaders, then graphics stages.
 
 ## Remaining work
 

@@ -9,6 +9,9 @@
  *   job.txt    lines  rsrc1 <hex> | rsrc2 <hex> | threads <x> <y> <z> | groups <x> <y> <z> | wave <32|64>
  *                     | sgprs <hex> ... (user SGPRs s0.., as many as RSRC2's USER_SGPR field)
  *                     | page <console VA hex>   (one per 64 KiB page, in the order of pages.bin)
+ *                     | prt <lo hex> <hi hex>   (optional: every gap in [lo, hi) between the mapped pages becomes a PRT
+ *                       mapping, reads 0 and writes dropped, so a stray access cannot fault: on RDNA2 a fault stalls
+ *                       the wave, the ring times out, and a failed ring reset ends in a full GPU reset)
  *   pages.bin  the pages' contents before the dispatch, 64 KiB each
  * It writes pages_out.bin, the same pages after the dispatch. Exit 0 ok, 2 usage or job error, 3 failure (a dispatch
  * that does not finish before the fence timeout is one; the kernel driver may reset sooner on a fault), 77 no usable device.
@@ -118,6 +121,7 @@ int main(int argc, char **argv) {
     static uint64_t page_va[MAX_PAGES];
     static struct page_alias aliases[MAX_ALIASES];
     unsigned naliases = 0;
+    uint64_t prt_lo = 0, prt_hi = 0;
     snprintf(path, sizeof path, "%s/job.txt", argv[1]);
     FILE *job = fopen(path, "r");
     if (!job) { perror(path); return 2; }
@@ -143,6 +147,10 @@ int main(int argc, char **argv) {
         } else if (!strncmp(line, "page ", 5)) {
             if (npages >= MAX_PAGES) { fprintf(stderr, "too many pages\n"); return 2; }
             page_va[npages++] = strtoull(line + 5, NULL, 16);
+        } else if (!strncmp(line, "prt ", 4)) {
+            char *end;
+            prt_lo = strtoull(line + 4, &end, 16);
+            prt_hi = strtoull(end, NULL, 16);
         } else if (!strncmp(line, "alias ", 6)) {
             if (naliases >= MAX_ALIASES) { fprintf(stderr, "too many page aliases\n"); return 2; }
             char *end;
@@ -252,9 +260,58 @@ int main(int argc, char **argv) {
             return 3;
         }
     }
+    /* the gaps in [prt_lo, prt_hi): PRT, no memory behind them */
+    unsigned nprt = 0;
+    if (prt_hi > prt_lo) {
+        const uint64_t lo = (prt_lo + PAGE - 1) & ~(uint64_t)(PAGE - 1), hi = prt_hi & ~(uint64_t)(PAGE - 1);
+        uint64_t *taken = calloc((size_t)nruns + naliases, 2 * sizeof *taken);
+        unsigned nt = 0;
+        for (unsigned k = 0; k < nruns; k++) taken[2 * nt] = runs[k].address, taken[2 * nt++ + 1] = runs[k].address + runs[k].size;
+        for (unsigned k = 0; k < naliases; k++) taken[2 * nt] = aliases[k].address, taken[2 * nt++ + 1] = aliases[k].address + PAGE;
+        for (unsigned a = 0; a < nt; a++)  /* sorted by start */
+            for (unsigned b = a + 1; b < nt; b++)
+                if (taken[2 * b] < taken[2 * a]) {
+                    uint64_t t0 = taken[2 * a], t1 = taken[2 * a + 1];
+                    taken[2 * a] = taken[2 * b], taken[2 * a + 1] = taken[2 * b + 1];
+                    taken[2 * b] = t0, taken[2 * b + 1] = t1;
+                }
+        uint64_t at = lo;
+        for (unsigned k = 0; k <= nt && at < hi; k++) {
+            uint64_t end = k < nt ? (taken[2 * k] < hi ? taken[2 * k] : hi) : hi;
+            /* libdrm keeps separate VA managers below and above 4 GiB: no reservation crosses the boundary */
+            const uint64_t four_gib = 1ull << 32;
+            int split = 0;
+            if (at < four_gib && end > four_gib) {
+                end = four_gib;
+                split = 1;
+            }
+            if (end > at) {
+                /* straight to the kernel: libdrm's allocator only tracks VAs for its own allocations, and this process
+                 * makes none in the low range (code and commands go to the high half) */
+                /* in pieces of at most 256 MiB */
+                for (uint64_t p = at; p < end; p += 256ull << 20) {
+                    const uint64_t n = end - p < (256ull << 20) ? end - p : (256ull << 20);
+                    const int m = amdgpu_bo_va_op_raw(dev, NULL, 0, n, p, AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_MAP);
+                    if (m) {
+                        fprintf(stderr, "cannot map PRT %#llx..%#llx: %d\n", (unsigned long long)p,
+                                (unsigned long long)(p + n), m);
+                        return 3;
+                    }
+                }
+                nprt++;
+            }
+            if (split) {  /* the rest of this gap, from 4 GiB, on the next pass */
+                at = end;
+                k--;
+                continue;
+            }
+            if (k < nt && taken[2 * k + 1] > at) at = taken[2 * k + 1];
+        }
+        free(taken);
+    }
     if (getenv("RDC_ORACLE_MAP_DRY")) {
-        printf("mapped %u capture pages and %u coherent descriptor aliases; no dispatch submitted\n",
-               npages, naliases);
+        printf("mapped %u capture pages, %u coherent descriptor aliases and %u PRT gaps; no dispatch submitted\n",
+               npages, naliases, nprt);
         return 0;
     }
     if (getenv("RDC_ORACLE_DEBUG")) {
