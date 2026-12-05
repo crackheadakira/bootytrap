@@ -173,6 +173,11 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         if (!f) return;
         std::vector<std::uint32_t> gpu(DeviceState::Window::kPage / 4), cpu(gpu.size());
         std::string sources;
+        if (capture) state->gpu_prefetch(va, bytes);  // GPU-only slab pages: one copy for the range
+        struct EndPrefetch {
+            DeviceState* s;
+            ~EndPrefetch() { s->gpu_prefetch_end(); }
+        } end_prefetch{state};
         for (std::uint64_t at = va; at < va + bytes;) {
             const std::uint64_t n = std::min<std::uint64_t>(va + bytes - at,
                                                             DeviceState::Window::kPage - (at % DeviceState::Window::kPage));

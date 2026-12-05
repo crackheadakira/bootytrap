@@ -196,7 +196,9 @@ std::string DeviceState::diag_view(std::uint64_t va, std::uint32_t* gpu, std::ui
         // (cap2: every meshlet header the culler read came out zero)
         bool zero = true;
         for (std::size_t k = 0; zero && k < n / 4; ++k) zero = cpu[k] == 0;
-        if (zero && gpu_read(va, gpu, n)) {
+        const bool cached = zero && prefetch_va && va >= prefetch_va && va + n <= prefetch_va + prefetch.size();
+        if (cached) std::memcpy(gpu, prefetch.data() + (va - prefetch_va), n);
+        if (zero && (cached || gpu_read(va, gpu, n))) {
             for (std::size_t k = 0; k < n / 4; ++k)
                 if (gpu[k]) return "slab page (GPU copy)";
         }
