@@ -1002,6 +1002,39 @@ inline ReplayResult VulkanQueue::execute_split(std::span<const CommandList* cons
                     ++label_stats_.met;
                     static auto& met = stats::named("label_waits.met_when_reached");
                     met.fetch_add(1, std::memory_order_relaxed);
+                    // CPU-written title textures written since the batch's fills, refilled here: the batch's own
+                    // uploads run first in it, before this wait, while the GPU commands after it read them
+                    static const bool refresh = sw::get(sw::CPU_TEXTURE_LABEL_REFRESH);
+                    if (refresh && wait->comparison != kLabelAlways && refresh_cpu_textures_at_label) {
+                        std::vector<PendingUpload> ups;
+                        auto* const saved = pending_uploads;
+                        pending_uploads = &ups;
+                        refresh_cpu_textures_at_label(wait->address);
+                        pending_uploads = saved;
+                        if (!ups.empty()) {
+                            CommandList prefix, tail;
+                            const std::size_t at = lists[li]->split(ci, prefix, tail);
+                            std::size_t waits_before = 0;  // already passed: the rescan of the tail skips them
+                            for (std::size_t k = at; k < ci; ++k)
+                                waits_before += std::holds_alternative<LabelWait>(commands[k]);
+                            std::vector<const CommandList*> now(lists.begin(), lists.begin() + std::ptrdiff_t(li));
+                            if (!prefix.commands().empty()) now.push_back(&prefix);
+                            auto keeps = std::make_shared<std::vector<std::shared_ptr<void>>>();
+                            for (PendingUpload& u : ups) {
+                                now.push_back(&u.list);
+                                keeps->push_back(u.keep);
+                            }
+                            note(execute_now(now));
+                            context_.defer_call([keeps]() {});  // the staging goes once the GPU is past it
+                            tails.push_back(std::move(tail));
+                            std::vector<const CommandList*> next{&tails.back()};
+                            next.insert(next.end(), lists.begin() + std::ptrdiff_t(li) + 1, lists.end());
+                            lists = std::move(next);
+                            skip = waits_before;
+                            cut = true;
+                            break;
+                        }
+                    }
                     continue;
                 }
                 const VkSemaphore semaphore =

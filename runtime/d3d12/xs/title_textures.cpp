@@ -5,6 +5,7 @@
 #include "memory/pool_writes.h"
 #include "diag/copy_ledger.h"
 #include "core/code_hooks.h"
+#include "vulkan/vulkan_queue.h"
 #include <cstring>
 #include <atomic>
 #include <unordered_set>
@@ -801,6 +802,31 @@ void upload_title_texture(const TitleTexture& t) {
 
 // Called before every ExecuteCommandLists: textures whose bytes the title wrote are filled again.
 void report_texture_breakdown();  // DEBUG: below, with the sparse refusal counts
+
+// The queue found a label wait met (VulkanQueue::execute_split): the CPU-written title textures written since their
+// last fill are filled again, their uploads going into the batch right after that wait. The batch's own fills ran
+// first in it, before the wait: the title's 128x72 occlusion buffers (0xd940c3000, 0xd940d6000 in cap1) are written
+// by its CPU rasterizer while the GPU waits on a label, and the depth pyramid built from them culled by camera angle.
+// Only textures with a write watch: one without counts as always written. Under the queue's state lock, so the
+// registry is only tried: the submitting thread holds it around its own refresh, which then takes the writes.
+static void refresh_cpu_textures_at_label(std::uint64_t label) {
+    std::unique_lock lock(g_title_textures_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    static auto& refills = bootytrap::stats::named("title_fill.at_label");
+    for (const TitleTextureList::iterator it : g_title_textures.cpu()) {
+        TitleTexture& t = *it;
+        if (!t.written || t.written->region < 0 || t.sparse) continue;
+        if (!title_texture_written(t)) continue;
+        upload_title_texture(t);
+        refills.fetch_add(1, std::memory_order_relaxed);
+        BT_INFO_FIRST(40, "d3d12_xs", "title texture 0x%llx (%llux%u format %u) written after ExecuteCommandLists took "
+                      "its fill: filled again at label wait 0x%llx\n", (unsigned long long)t.va,
+                      (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format),
+                      (unsigned long long)label);
+    }
+}
+[[maybe_unused]] static const bool g_label_refresh_hooked =
+    (bootytrap::refresh_cpu_textures_at_label = &refresh_cpu_textures_at_label, true);
 
 void refresh_title_textures() {
     // Outside the registry lock: a worker's last Release of a texture destroys it, and its watch takes the lock.
