@@ -30,7 +30,7 @@ pub fn local_size(words: &[u32]) -> Option<[u32; 3]> {
     None
 }
 
-fn uses_raw_image_descriptors(words: &[u32]) -> bool {
+pub(crate) fn uses_raw_image_descriptors(words: &[u32]) -> bool {
     let mut raw_sets = std::collections::BTreeSet::new();
     let mut i = 5;
     while i < words.len() {
