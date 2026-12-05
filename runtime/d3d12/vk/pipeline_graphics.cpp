@@ -428,10 +428,12 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
     };
     const bool debug_cull_none = debug_match(sw::get(sw::PIPE_CULL_NONE));
     const bool debug_depth_always = debug_match(sw::get(sw::PIPE_DEPTH_ALWAYS));
+    const bool debug_no_writes = debug_match(sw::get(sw::PIPE_NO_WRITES));
     if (debug_cull_none) raster.cullMode = VK_CULL_MODE_NONE;
-    if (debug_cull_none || debug_depth_always)
-        BT_INFO("d3d12", "debug pipeline state for %s:%s%s\n", stage_names.c_str(),
-                debug_cull_none ? " cull none" : "", debug_depth_always ? " depth/stencil always pass" : "");
+    if (debug_cull_none || debug_depth_always || debug_no_writes)
+        BT_INFO_FIRST(64, "d3d12", "debug pipeline state for %s:%s%s%s\n", stage_names.c_str(),
+                      debug_cull_none ? " cull none" : "", debug_depth_always ? " depth/stencil always pass" : "",
+                      debug_no_writes ? " writes nothing" : "");
     // No depth clipping: fragments outside the viewport's depth range are kept and their depth clamped to it, as
     // D3D12 clamps output depth to MinDepth..MaxDepth anyway (needs depthClamp, checked below).
     raster.depthClampEnable = r.DepthClipEnable ? VK_FALSE : VK_TRUE;
@@ -635,6 +637,21 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
     recipe_.sample_mask = sample_mask;
     recipe_.depth = depth;
     graphics_.depth_bounds = depth.depthBoundsTestEnable;
+    if (t_xbox_derived_pso_state.has_depth_stencil_options) {
+        const XboxDepthStencilOptions& options = t_xbox_derived_pso_state.depth_stencil_options;
+        const bool has_reference = options.stencil_test_ref_value_front || options.stencil_op_ref_value_front ||
+                                   options.stencil_test_ref_value_back || options.stencil_op_ref_value_back;
+        graphics_.xbox_stencil_reference_override = has_reference;
+        graphics_.xbox_stencil_reference_front = options.stencil_test_ref_value_front;
+        graphics_.xbox_stencil_reference_back = options.stencil_test_ref_value_back;
+    }
+    // DEBUG (BOOTYTRAP_PIPE_NO_WRITES): the matching pipelines' draws leave no colour, depth or stencil behind
+    if (debug_no_writes) {
+        for (auto& b : blends) b.colorWriteMask = 0;
+        depth.depthWriteEnable = VK_FALSE;
+        depth.front.writeMask = depth.back.writeMask = 0;
+        recipe_.depth = depth;
+    }
     recipe_.blends = std::move(blends);
     recipe_.blend = blend;
     // A console pipeline (device slot 57/55) is built per draw for the formats it binds (format_variant), so it
