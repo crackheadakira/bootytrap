@@ -157,9 +157,9 @@ inline bool VulkanQueue::probes_pipeline(std::uintptr_t pipeline) {
     return all || seen.fetch_add(1, std::memory_order_relaxed) < 32;
 }
 
-inline void VulkanQueue::serve_capture() {
+inline void VulkanQueue::serve_capture(const std::string& folder) {
     if (!sw::get(sw::CAPTURE_SERVE) || !sw::is_set(sw::CAPTURE_DIR) || !gpu_markers::save_pages) return;
-    const std::string dir = sw::get(sw::CAPTURE_DIR) + "\\dispatch-capture";
+    const std::string dir = sw::get(sw::CAPTURE_DIR) + "\\" + folder;
     const std::string need = dir + "\\need.txt";
     BT_WARN("capture", "serving pages to the replay: %s\n", need.c_str());
     for (;;) {
@@ -219,6 +219,7 @@ inline bool VulkanQueue::capture_dispatch(const Dispatch& d, int k) {
     char reason[320];
     std::snprintf(reason, sizeof(reason), "dispatch %s captured before it ran into %s (queue wait %d); title call site %p",
                   name.c_str(), folder.c_str(), int(waited), d.call_site);
+    serve_capture(folder);  // BOOTYTRAP_CAPTURE_SERVE=1: every entry waits for its replay, the run goes on after
     if (!last) {
         BT_WARN("capture", "%s; the run goes on (BOOTYTRAP_CAPTURE_DISPATCH)\n", reason);
         gpu_markers::dispatch_capture_open.store(false);
@@ -229,7 +230,6 @@ inline bool VulkanQueue::capture_dispatch(const Dispatch& d, int k) {
 
 [[noreturn]] inline void VulkanQueue::end_after_capture(const char* reason) {
     run_report::write_package("dispatch-capture", reason);
-    if (capture_specs().size() == 1) serve_capture();
     BT_ERROR("capture", "%s; ending the run (BOOTYTRAP_CAPTURE_DISPATCH)\n", reason);
     std::fflush(stdout);
     std::fflush(stderr);

@@ -328,7 +328,7 @@ private:
     // answers a replay that found pages missing (tools/gpu_hang_replay.py --serve): it writes the console VA pages,
     // one hex number a line, to <dump>\\need.txt, and the pages are saved and need.txt removed. An empty need.txt
     // ends the run. The replay's addresses change from run to run, so only the same process can answer them.
-    void serve_capture();
+    void serve_capture(const std::string& folder);
 
     // Saves entry `k`'s inputs (the queue waited for first); true when it was the last entry, and the run then ends
     bool capture_dispatch(const Dispatch& d, int k);
