@@ -17,6 +17,7 @@
 //   rdc_frame dump <capture.zip.xml> <chunk> <GPU address hex> [dwords]
 //       memory at a GPU address as of the chunk (capture contents and CPU writes, no replayed GPU writes)
 
+mod dispatch_oracle;
 mod draw;
 mod events;
 #[cfg(feature = "gpu")]
@@ -136,6 +137,12 @@ fn main() {
                 n,
             ) {
                 eprintln!("rdc_frame peek: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("dispatch-oracle") if args.len() >= 3 => {
+            if let Err(e) = dispatch_oracle::dispatch_oracle(&args[1..]) {
+                eprintln!("rdc_frame dispatch-oracle: {e}");
                 std::process::exit(1);
             }
         }
