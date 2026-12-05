@@ -2746,7 +2746,8 @@ fn has_result_type(o: u16) -> bool {
         op::CONSTANT_TRUE..=op::CONSTANT_NULL
         | op::UNDEF
         | op::FUNCTION_PARAMETER
-        | op::VARIABLE => true,
+        | op::VARIABLE
+        | op::EXT_INST => true,
         op::STORE
         | op::BRANCH
         | op::BRANCH_CONDITIONAL
