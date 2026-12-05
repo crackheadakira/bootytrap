@@ -103,6 +103,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_MESH_CAPTURE` | flag | `0` | Give probed mesh draws a capture buffer address in user-data slots 30-31 |
 | `BOOTYTRAP_PIPE_CULL_NONE` | str | unset | Shader-name parts (comma list): matching pipelines cull no faces |
 | `BOOTYTRAP_PIPE_DEPTH_ALWAYS` | str | unset | Shader-name parts (comma list): matching pipelines pass every depth/stencil test |
+| `BOOTYTRAP_PIPE_NO_WRITES` | str | unset | Shader-name parts (comma list): matching pipelines write no colour, depth or stencil (their draws leave nothing) |
 | `BOOTYTRAP_PROBE_ALL` | flag | `0` | PROBE_DISPATCH logs every matching dispatch, not only the first 32 |
 | `BOOTYTRAP_PROBE_DISPATCH` | str | unset | Pipeline-name prefix: log the inputs of the first 32 such dispatches |
 | `BOOTYTRAP_PROBE_FSPX_ALONE` | str | unset | <fspx prefix>[@x,y,z]: dispatch that pipeline alone (default 79,1,1), then exit |
