@@ -120,6 +120,12 @@ bool watch_path(unsigned bit);
 // Every descriptor slot is this many bytes; an RTV or DSV slot holds a bootytrap::TargetView. The console's own
 // increments are open question 4 in docs/d3d12_vulkan.md; the application reads them from the device, as it must.
 constexpr UINT kDescriptorSize = descriptor_size;
+// The console's sampler slots are 16 bytes apart (one S#): the title steps its sampler handles by 16 and the shaders
+// index the sampler heap base at 16-byte offsets (the index's table_slots), whatever GetDescriptorHandleIncrementSize says.
+constexpr UINT kSamplerDescriptorSize = 16;
+inline UINT descriptor_stride(D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    return type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? kSamplerDescriptorSize : kDescriptorSize;
+}
 // The first 64 KiB of the GPU address arena are never handed out: VA 0 stays invalid, and the page is kept zero
 // for unbound vertex and index buffers to read (D3D12 reads zeros there).
 constexpr VkDeviceSize kArenaReserved = 64 * 1024;

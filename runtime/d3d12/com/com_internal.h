@@ -309,8 +309,8 @@ public:
         set_pipeline(state);
     }
 
-    // Tables carry their VAs; the CBV/SRV/UAV heap's VA goes to the user SGPR after the root arguments, where shaders
-    // that index the heap directly read it (heap_pointer).
+    // Tables carry their VAs; the CBV/SRV/UAV heap's VA goes to the user SGPR after the root arguments and the sampler
+    // heap's to the one after that, where shaders that index the heaps directly read them (heap_pointer).
     void STDMETHODCALLTYPE SetDescriptorHeaps(UINT count, ID3D12DescriptorHeap* const* heaps) override;
 
 
@@ -642,11 +642,15 @@ private:
 
     bool is_compute(const RootState& state) const { return &state == &compute_; }
 
-    // The console's heap pointer: the bound resource heap's VA in the user SGPR after the root arguments.
+    // The console's heap pointers: the bound resource heap's VA in the user SGPR after the root arguments, the sampler
+    // heap's in the next (d3d12_vulkan.md section 3.4: s10/s11 in CS, s15/s16 in PS, s23/s24 in MS; the index's
+    // table_slots read S#s through the second at static offsets, 16 bytes apart).
     void heap_pointer(RootState& state) {
-        if (!state.layout || !resource_heap_va_) return;
+        if (!state.layout) return;
         const std::uint32_t at = is_compute(state) ? state.layout->compute_end : state.layout->graphics_end;
-        if (at < rt::rootsig::kMaxUserSgprs && at >= state.constants_end) state.data[at] = resource_heap_va_;
+        if (at >= rt::rootsig::kMaxUserSgprs || at < state.constants_end) return;
+        if (resource_heap_va_) state.data[at] = resource_heap_va_;
+        if (sampler_heap_va_ && at + 1 < rt::rootsig::kMaxUserSgprs) state.data[at + 1] = sampler_heap_va_;
     }
 
     // The parameter's first user-data dword at this bind point (RootArgumentLayout).
@@ -693,6 +697,7 @@ private:
     RootState compute_;
     RootState graphics_;
     std::uint32_t resource_heap_va_ = 0;  // the bound CBV/SRV/UAV heap (SetDescriptorHeaps), for heap_pointer
+    std::uint32_t sampler_heap_va_ = 0;   // the bound sampler heap, likewise
     std::uintptr_t compute_pipeline_ = 0;
     std::uintptr_t graphics_pipeline_ = 0;
     std::uint32_t topology_ = 0;  // D3D_PRIMITIVE_TOPOLOGY_UNDEFINED

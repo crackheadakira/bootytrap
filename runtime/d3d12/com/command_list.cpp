@@ -64,9 +64,14 @@ void STDMETHODCALLTYPE GraphicsCommandList::SetDescriptorHeaps(UINT count, ID3D1
             l.SetDescriptorHeaps(UINT(list.size()), list.data());
         }))
         return;
-    for (UINT i = 0; heaps && i < count; ++i)
-        if (heaps[i] && heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    for (UINT i = 0; heaps && i < count; ++i) {
+        if (!heaps[i]) continue;
+        const D3D12_DESCRIPTOR_HEAP_TYPE type = heaps[i]->GetDesc().Type;
+        if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
             resource_heap_va_ = std::uint32_t(heaps[i]->GetGPUDescriptorHandleForHeapStart().ptr);
+        else if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+            sampler_heap_va_ = std::uint32_t(heaps[i]->GetGPUDescriptorHandleForHeapStart().ptr);
+    }
     heap_pointer(compute_);
     heap_pointer(graphics_);
 }
@@ -794,6 +799,7 @@ void GraphicsCommandList::reset_state(ID3D12PipelineState* state) {
     compute_ = {};
     graphics_ = {};
     resource_heap_va_ = 0;
+    sampler_heap_va_ = 0;
     topology_ = 0;
     vertex_buffers_ = {};
     index_ = {};

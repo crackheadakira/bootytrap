@@ -220,12 +220,13 @@ public:
 
     void STDMETHODCALLTYPE CopyDescriptorsSimple(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE destination,
                                                  D3D12_CPU_DESCRIPTOR_HANDLE source,
-                                                 D3D12_DESCRIPTOR_HEAP_TYPE) override {
+                                                 D3D12_DESCRIPTOR_HEAP_TYPE type) override {
         if (!destination.ptr || !source.ptr) return;
-        std::memmove(reinterpret_cast<void*>(destination.ptr), reinterpret_cast<const void*>(source.ptr),
-                     std::size_t(count) * kDescriptorSize);
-        if (state_.info.raw_descriptors) state_.raw_copy(destination.ptr, source.ptr, count);
-        mirror_placed(destination.ptr, std::size_t(count) * kDescriptorSize);
+        const std::size_t bytes = std::size_t(count) * descriptor_stride(type);
+        std::memmove(reinterpret_cast<void*>(destination.ptr), reinterpret_cast<const void*>(source.ptr), bytes);
+        if (state_.info.raw_descriptors && type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+            state_.raw_copy(destination.ptr, source.ptr, count);
+        mirror_placed(destination.ptr, bytes);
     }
 
     // A constant-buffer view is a 16-byte GFX10 raw buffer V# in the first half of the slot (zeros in the rest).

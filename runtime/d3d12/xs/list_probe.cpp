@@ -289,7 +289,7 @@ void note_table_buffers(Probe* self, Probe::Bound& bound) {
 // At a draw or dispatch: each bound table is copied at least as far as the bound pipeline's shaders read it at fixed
 // offsets (the index's table_extents), for a shader reading past kMinTableDescriptors. Raised only: draws this list
 // does not see (forwarded slots) may read the same table, so the fallback stays the floor.
-void table_reach(Probe* self, Probe::Bound& bound) {
+void table_reach(Probe* self, Probe::Bound& bound, bool report = true) {
     sync_pending_views(self, bound, &bound == &self->compute_bound ? self->compute_root : self->graphics_root);
     if (!self->pipeline) return;
     find_va_tables(self, bound);
@@ -302,18 +302,18 @@ void table_reach(Probe* self, Probe::Bound& bound) {
             }
         return;
     }
-    {   // DEBUG: a table the pipeline reads through a user SGPR no bound table fills (sp72: s6 never written, the
+    if (report) {   // DEBUG: a table the pipeline reads through a user SGPR no bound table fills (sp72: s6 never written, the
         // shader indexed a table at address 0 and the GPU faulted). Once per pipeline.
         const bool compute = &bound == &self->compute_bound;
-        // The SGPR after the root arguments is the heap pointer (heap_pointer): filled once the list set a resource
-        // heap, so only a read of it before any SetDescriptorHeaps is a gap.
+        // The SGPR after the root arguments is the resource heap pointer and the next the sampler heap's (heap_pointer):
+        // filled once the list set that heap, so only a read of one before its SetDescriptorHeaps is a gap.
         const unsigned base = compute ? 4 : 8;
         const std::uint32_t heap_sgpr =
             d3d12::root_heap_user_sgpr(compute ? self->compute_root : self->graphics_root, compute);
         for (unsigned r = base; r < extents.size(); ++r) {
             if (!extents[r]) continue;
-            const bool heap = r == heap_sgpr;
-            bool filled = heap && self->resource_heap;
+            const bool resource = r == heap_sgpr, sampler = heap_sgpr != ~0u && r == heap_sgpr + 1;
+            bool filled = (resource && self->resource_heap) || (sampler && self->sampler_heap);
             for (std::uint64_t m = bound.params; m && !filled; m &= m - 1)
                 filled = bound.sgpr[std::countr_zero(m)] == r;
             if (filled) continue;
@@ -328,8 +328,10 @@ void table_reach(Probe* self, Probe::Bound& bound) {
                 compute ? self->compute_root : self->graphics_root, compute);
             char detail[256];
             std::snprintf(detail, sizeof(detail),
-                          heap ? ") reads the heap pointer s%u (%d bytes), but list %u set no resource heap since its "
-                                 "Reset; parameters set 0x%llx; "
+                          resource ? ") reads the heap pointer s%u (%d bytes), but list %u set no resource heap since "
+                                     "its Reset; parameters set 0x%llx; "
+                          : sampler ? ") reads the sampler heap pointer s%u (%d bytes), but list %u set no sampler heap "
+                                      "since its Reset; parameters set 0x%llx; "
                                : ") reads through s%u (%d bytes), which no explicit root table fills (list %u); "
                                  "parameters set 0x%llx; ",
                           r, extents[r], self->id, static_cast<unsigned long long>(bound.set));
@@ -833,6 +835,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         self->rect = false;
         self->force_z_order = false;
         self->resource_heap = false;
+        self->sampler_heap = false;
         self->pipeline = nullptr;
         self->vb0 = {};
         self->diag = bootytrap::diag::frame_active();
@@ -1009,7 +1012,10 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         const UINT n = UINT(a1) > 2 ? 2 : UINT(a1);
         for (UINT i = 0; i < n; ++i) {
             heaps[i] = reinterpret_cast<ID3D12DescriptorHeap*>(unwrap_object(in[i]));
-            if (heaps[i] && heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) self->resource_heap = true;
+            if (!heaps[i]) continue;
+            const D3D12_DESCRIPTOR_HEAP_TYPE type = heaps[i]->GetDesc().Type;
+            if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) self->resource_heap = true;
+            else if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) self->sampler_heap = true;
         }
         l->SetDescriptorHeaps(n, heaps);
         break;
@@ -1109,8 +1115,13 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     }
     case 55: break;  // DiscardResource: the contents may stay
     case 61: {  // ExecuteIndirect(signature, max count, arguments, offset, count buffer, offset)
-        table_reach(self, self->compute_bound);
-        table_reach(self, self->graphics_bound);
+        auto* signature = reinterpret_cast<ID3D12CommandSignature*>(unwrap_object(a1));
+        bootytrap::IndirectKind kind{};
+        UINT stride = 0;
+        const bool known = d3d12::command_signature_info(signature, kind, stride);
+        // Keep both table sync passes. Only diagnose the bind point the indirect command uses.
+        table_reach(self, self->compute_bound, known && kind == bootytrap::IndirectKind::dispatch);
+        table_reach(self, self->graphics_bound, known && kind != bootytrap::IndirectKind::dispatch);
         ID3D12Resource* arguments = resource(a3);
         ID3D12Resource* count = resource(a5);
         sync_buffer(arguments, a4, 64 * 1024);
