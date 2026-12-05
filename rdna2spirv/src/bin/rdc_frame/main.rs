@@ -58,6 +58,8 @@ fn main() {
             });
             let o = run::Options {
                 dispatches: list(Some(args[3].clone())),
+                sweep: false,
+                sweep_through: None,
                 groups,
                 wave: opt("--wave").and_then(|v| v.parse().ok()).unwrap_or(64),
                 trace: list(opt("--trace")).into_iter().map(|x| x as u32).collect(),
@@ -82,6 +84,44 @@ fn main() {
             }
             if let Err(e) = run::replay(PathBuf::from(&args[2]), o) {
                 eprintln!("rdc_frame replay: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("sweep") if args.len() >= 3 => {
+            let opt = |name: &str| {
+                args.iter()
+                    .position(|a| a == name)
+                    .and_then(|i| args.get(i + 1))
+                    .cloned()
+            };
+            let o = run::Options {
+                dispatches: opt("--dispatches")
+                    .map(|v| {
+                        v.split(',')
+                            .filter_map(|x| x.trim_start_matches('%').parse().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                sweep: true,
+                sweep_through: opt("--through").and_then(|v| v.parse().ok()),
+                groups: None,
+                wave: opt("--wave").and_then(|v| v.parse().ok()).unwrap_or(64),
+                trace: Vec::new(),
+                max_steps: opt("--max-steps")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(50_000_000),
+                load: None,
+                save: None,
+                gpu: args.iter().any(|a| a == "--gpu" || a == "--gpu-carry"),
+                gpu_carry: args.iter().any(|a| a == "--gpu-carry"),
+                oracle: opt("--oracle").map(PathBuf::from),
+            };
+            if o.oracle.is_none() {
+                eprintln!("rdc_frame sweep: --oracle <shaders dir> is required");
+                std::process::exit(2);
+            }
+            if let Err(e) = run::replay(PathBuf::from(&args[2]), o) {
+                eprintln!("rdc_frame sweep: {e}");
                 std::process::exit(1);
             }
         }
@@ -170,7 +210,10 @@ fn main() {
             }
         }
         Some("nan-scan") if args.len() >= 3 => {
-            if let Err(e) = peek::nan_scan(PathBuf::from(&args[2]), args.get(3).and_then(|v| v.parse().ok()).unwrap_or(0)) {
+            if let Err(e) = peek::nan_scan(
+                PathBuf::from(&args[2]),
+                args.get(3).and_then(|v| v.parse().ok()).unwrap_or(0),
+            ) {
                 eprintln!("rdc_frame nan-scan: {e}");
                 std::process::exit(1);
             }

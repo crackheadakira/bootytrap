@@ -159,8 +159,8 @@ More on `replay`:
 - `--oracle <shaders dir>` runs the console's own program of each FSPX dispatch on the GPU through
   `hw_replay_drm` (built from `tools/hw_oracle/hw_replay_drm.c`) and compares.
   - `RDC_ORACLE_BIN` and `RDC_DRM_NODE` (default `/dev/dri/renderD128`) choose the binary and device.
-  - The oracle dispatches raw on that GPU. On the display GPU a kernel that faults resets the desktop's graphics
-    ring, so check what the oracle will run first.
+  - The oracle maps capture pages at heap-relative addresses and at raw descriptor aliases, all backed by the same
+    memory. `RDC_ORACLE_MAP_DRY=1` checks those mappings without submitting a shader.
 - `RDC_THREADS` sets the interpreter's worker threads (default: every core).
 - Raw descriptors (`--raw-descriptors` builds): the `Bootytrap.AMD` buffer ops read memory through the V#, and a raw
   T# resolves to the captured image bound at its base address (`vkBindImageMemory2`, including the in-place buffer

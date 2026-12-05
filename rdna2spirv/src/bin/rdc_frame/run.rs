@@ -30,6 +30,36 @@ pub fn local_size(words: &[u32]) -> Option<[u32; 3]> {
     None
 }
 
+fn uses_raw_image_descriptors(words: &[u32]) -> bool {
+    let mut raw_sets = std::collections::BTreeSet::new();
+    let mut i = 5;
+    while i < words.len() {
+        let count = (words[i] >> 16) as usize;
+        let opcode = words[i] & 0xFFFF;
+        if count == 0 || i + count > words.len() {
+            return false;
+        }
+        if opcode == 11 && count >= 3 {
+            let bytes: Vec<u8> = words[i + 2..i + count]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .take_while(|&b| b != 0)
+                .collect();
+            if bytes == b"Bootytrap.AMD" {
+                raw_sets.insert(words[i + 1]);
+            }
+        } else if opcode == 12
+            && count >= 5
+            && raw_sets.contains(&words[i + 3])
+            && matches!(words[i + 4], 2 | 3)
+        {
+            return true;
+        }
+        i += count;
+    }
+    false
+}
+
 // the push block of a recorded command: (start, export buffer) updates applied in order
 pub fn push_words(store: &Store, push: &[u8]) -> Vec<u32> {
     let mut bytes = vec![0u8; 256];
@@ -86,6 +116,15 @@ pub fn bind_set0(
 }
 
 pub fn module_words(store: &Store, frame: &Frame, module_id: u64) -> Result<Vec<u32>, String> {
+    module_words_hint(store, frame, module_id, None)
+}
+
+fn module_words_hint(
+    store: &Store,
+    frame: &Frame,
+    module_id: u64,
+    name_hint: Option<&str>,
+) -> Result<Vec<u32>, String> {
     let code = frame.module_code.get(&module_id).copied().unwrap_or(0);
     let bytes = std::fs::read(store.path(code)).map_err(|e| format!("module {module_id}: {e}"))?;
     let words: Vec<u32> = bytes
@@ -97,7 +136,9 @@ pub fn module_words(store: &Store, frame: &Frame, module_id: u64) -> Result<Vec<
     if let (Ok(dir), Ok(shaders)) = (
         std::env::var("RDC_SPIRV_OVERRIDE"),
         std::env::var("RDC_SHADERS"),
-    ) && let Some(name) = fspx_name(Path::new(&shaders), &words)
+    ) && let Some(name) = name_hint
+        .map(str::to_owned)
+        .or_else(|| fspx_name(Path::new(&shaders), &words))
         && let Ok(b) = std::fs::read(Path::new(&dir).join(format!("{name}.spv")))
     {
         if b != bytes {
@@ -113,6 +154,9 @@ pub fn module_words(store: &Store, frame: &Frame, module_id: u64) -> Result<Vec<
 
 pub struct Options {
     pub dispatches: Vec<u64>,
+    // Visit every compute dispatch in capture order. Oracle outputs are carried into the next dispatch.
+    pub sweep: bool,
+    pub sweep_through: Option<u64>,
     pub groups: Option<(u32, u32)>,
     pub wave: u32,
     pub trace: Vec<u32>,
@@ -259,6 +303,26 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
     let bufdir = PathBuf::from(format!("{}.buffers", zip.display()));
     let started = std::time::Instant::now();
     let frame: &'static Frame = Box::leak(Box::new(Frame::read(&xml)));
+    let mut o = o;
+    let shader_names = o
+        .oracle
+        .as_deref()
+        .map(|dir| event_shader_names(&xml, dir))
+        .unwrap_or_default();
+    if o.sweep {
+        if o.dispatches.is_empty() {
+            o.dispatches = frame
+                .dispatches
+                .iter()
+                .map(|d| d.at)
+                .chain(frame.draws.iter().map(|d| d.at))
+                .filter(|&at| o.sweep_through.is_none_or(|last| at <= last))
+                .collect();
+            o.dispatches.sort_unstable();
+        } else if let Some(last) = o.sweep_through {
+            o.dispatches.retain(|&at| at <= last);
+        }
+    }
     eprintln!(
         "rdc_frame replay: {} dispatches, {} images, {} buffers, {} memories, {} writes in {:.0} s",
         frame.dispatches.len(),
@@ -415,12 +479,19 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
         // the shader
         let module_id = frame.pipelines.get(&d.pipeline).copied().unwrap_or(0);
         // a shader the export left out (code over RDOC_SD_BUFFER_MAX): skipped when replaying a list of chunks
-        let loaded = module_words(&store, frame, module_id)
-            .and_then(|spirv| Module::parse(&spirv).map(|m| (m, spirv)));
+        let loaded = module_words_hint(
+            &store,
+            frame,
+            module_id,
+            shader_names.get(&at).map(String::as_str),
+        )
+        .and_then(|spirv| Module::parse(&spirv).map(|m| (m, spirv)));
         let (module, spirv) = match loaded {
             Ok(x) => x,
             Err(e) if o.dispatches.len() > 1 => {
-                println!("== chunk {at}: skipped, module {module_id}: {e} (RDOC_SD_BUFFER_KEEP its code buffer)");
+                println!(
+                    "== chunk {at}: skipped, module {module_id}: {e} (RDOC_SD_BUFFER_KEEP its code buffer)"
+                );
                 continue;
             }
             Err(e) => return Err(e),
@@ -553,6 +624,13 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
             let pages: std::collections::BTreeSet<u64> = job_pages(&reads, &stores)
                 .into_iter()
                 .filter(|&p| p >= heap_base)
+                .chain(descriptor_backing_pages(heap_base, &reads, |a| {
+                    before_map
+                        .get(&a)
+                        .copied()
+                        .or_else(|| store.word(a))
+                        .unwrap_or(0)
+                }))
                 .collect();
             let set = if uses_descriptors {
                 Some(gpu_set0(frame, &store, &images, set0, false))
@@ -563,24 +641,34 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
                 Some(Err(e)) => println!("  translated shader on the GPU skipped: {e}"),
                 set => {
                     let set = set.map(|s| s.unwrap());
-                    match compare_on_gpu(
-                        dev,
-                        &store,
-                        &gpu,
-                        &o,
-                        wave,
-                        &spirv,
-                        &words,
-                        heap_base,
-                        groups,
-                        &before_map,
-                        &now,
-                        &pages,
-                        set.as_ref(),
-                        &images,
-                    ) {
-                        Ok(t) => translated = Some(t),
-                        Err(e) => println!("  translated shader on the GPU: {e}"),
+                    if (!images.read.lock().unwrap().is_empty()
+                        || !images.written.lock().unwrap().is_empty())
+                        && set.as_ref().is_none_or(|s| s.images.is_empty())
+                        && !uses_raw_image_descriptors(&spirv)
+                    {
+                        println!(
+                            "  translated shader on the GPU skipped: image accesses were not bound to Vulkan images"
+                        );
+                    } else {
+                        match compare_on_gpu(
+                            dev,
+                            &store,
+                            &gpu,
+                            &o,
+                            wave,
+                            &spirv,
+                            &words,
+                            heap_base,
+                            groups,
+                            &before_map,
+                            &now,
+                            &pages,
+                            set.as_ref(),
+                            &images,
+                        ) {
+                            Ok(t) => translated = Some(t),
+                            Err(e) => println!("  translated shader on the GPU: {e}"),
+                        }
                     }
                 }
             }
@@ -591,7 +679,7 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
             println!("  console code skipped: the interpreter ran groups {lo}..{hi} of {total}");
         }
         if let Some(dir) = o.oracle.as_ref().filter(|_| gpu_ok && whole) {
-            if let Err(e) = compare_with_console(
+            match compare_with_console(
                 dir,
                 &store,
                 &spirv,
@@ -603,8 +691,31 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
                 &job_pages(&reads, &stores),
                 &reads,
                 translated.as_ref(),
+                shader_names.get(&at).map(String::as_str),
+                &images,
             ) {
-                println!("  console code: {e}");
+                Ok(result) => {
+                    if o.sweep {
+                        if result.ran {
+                            println!(
+                                "  SWEEP {} {}: {} differing dwords",
+                                at,
+                                shader_names
+                                    .get(&at)
+                                    .cloned()
+                                    .or_else(|| fspx_name(dir, &spirv))
+                                    .unwrap_or_else(|| format!("module-{module_id}")),
+                                result.diffs
+                            );
+                            for (a, v) in result.outputs {
+                                gpu.insert(a, v);
+                            }
+                        } else {
+                            println!("  SWEEP {at}: dry run only; no comparison performed");
+                        }
+                    }
+                }
+                Err(e) => println!("  console code: {e}"),
             }
         }
         // the dwords this dispatch wrote, read as floats: where an exploded vertex would show
@@ -904,8 +1015,27 @@ fn compare_on_gpu(
             )
         })
         .collect();
+    if std::env::var("RDC_GPU_DRY").is_ok_and(|v| v == "1") {
+        let below_heap: Vec<u64> = pages.keys().copied().filter(|&p| p < heap).take(4).collect();
+        println!(
+            "  translated GPU dry run: no dispatch submitted; {} pages (raw image descriptors: {}, below heap: {:x?})",
+            pages.len(),
+            uses_raw_image_descriptors(spirv),
+            below_heap
+        );
+        return Err("RDC_GPU_DRY requested".into());
+    }
     let t0 = std::time::Instant::now();
-    let (out, image_out) = dev.dispatch(spirv, words, wave, groups, heap, &pages, set0)?;
+    let (out, image_out) = dev.dispatch(
+        spirv,
+        words,
+        wave,
+        groups,
+        heap,
+        uses_raw_image_descriptors(spirv),
+        &pages,
+        set0,
+    )?;
     if let Some(s0) = set0
         && std::env::var("RDC_GPU_SLOTS").is_ok_and(|v| v == "1")
     {
@@ -1309,9 +1439,56 @@ pub fn fspx_name(shaders: &Path, spirv: &[u32]) -> Option<String> {
     })
 }
 
+// RenderDoc's event export retains the FSPX hash prefix when a capture's SPIR-V predates the current export.
+fn event_shader_names(xml: &Path, shaders: &Path) -> HashMap<u64, String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(shaders.join("fspx/fspx")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "code")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                names.push(stem.to_string());
+            }
+        }
+    }
+    let Some(parent) = xml.parent() else {
+        return HashMap::new();
+    };
+    let Ok(events) = std::fs::read_to_string(parent.join("events.tsv")) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for line in events.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let (Some(at), Some(label)) = (fields.first(), fields.last()) else {
+            continue;
+        };
+        let (Ok(at), Some(token)) = (at.parse::<u64>(), label.split_whitespace().next()) else {
+            continue;
+        };
+        let Some(prefix) = token.strip_prefix("fspx/") else {
+            continue;
+        };
+        let mut matches = names.iter().filter(|name| name.starts_with(prefix));
+        if let Some(name) = matches.next()
+            && matches.next().is_none()
+        {
+            out.insert(at, name.clone());
+        }
+    }
+    out
+}
+
 // the dispatch as the console ran it: the game's own program on this RDNA2 GPU with the pages it touches at their
 // console addresses (tools/hw_oracle/hw_replay_drm), compared with the translated shader's result on the GPU (or the
 // interpreter's without --gpu)
+struct ConsoleResult {
+    ran: bool,
+    diffs: usize,
+    outputs: Vec<(u64, u32)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compare_with_console(
     shaders: &Path,
@@ -1325,9 +1502,14 @@ fn compare_with_console(
     page_set: &std::collections::BTreeSet<u64>,
     reads: &std::collections::BTreeMap<u64, u8>,
     translated: Option<&std::collections::BTreeMap<u64, Vec<u8>>>,
-) -> Result<(), String> {
+    name_hint: Option<&str>,
+    images: &Images,
+) -> Result<ConsoleResult, String> {
     const PAGE: u64 = 65536;
-    let name = fspx_name(shaders, spirv).ok_or("not an FSPX program of the shaders folder")?;
+    let name = name_hint
+        .map(str::to_string)
+        .or_else(|| fspx_name(shaders, spirv))
+        .ok_or("not an FSPX program of the shaders folder or capture event list")?;
     let code = std::fs::read(shaders.join(format!("fspx/fspx/{name}.code")))
         .map_err(|e| format!("{name}.code: {e}"))?;
     let meta: serde_json::Value = serde_json::from_slice(
@@ -1372,14 +1554,17 @@ fn compare_with_console(
             continue;
         };
         if bytes > 512 << 20 {
-            return Err(format!(
-                "a T# at {:#x} spans {} MiB: not submitted",
-                a - heap,
+            println!(
+                "    T# at {:#x} spans {} MiB; skipped as implausible",
+                a.wrapping_sub(heap),
                 bytes >> 20
-            ));
+            );
+            continue;
         }
-        let lo = (heap + va) & !(PAGE - 1);
-        for p in (lo..heap + va + bytes).step_by(PAGE as usize) {
+        let start = heap.wrapping_add(va);
+        let lo = start & !(PAGE - 1);
+        let hi = start.saturating_add(bytes);
+        for p in (lo..hi).step_by(PAGE as usize) {
             want.insert(p);
         }
         textures += 1;
@@ -1394,8 +1579,10 @@ fn compare_with_console(
         let Some((va, bytes)) = buffer_extent(&w) else {
             continue;
         };
-        let lo = (heap + va) & !(PAGE - 1);
-        for p in (lo..heap + va + bytes).step_by(PAGE as usize) {
+        let start = heap.wrapping_add(va);
+        let lo = start & !(PAGE - 1);
+        let hi = start.saturating_add(bytes);
+        for p in (lo..hi).step_by(PAGE as usize) {
             want.insert(p);
         }
     }
@@ -1476,8 +1663,28 @@ fn compare_with_console(
     }
     job += "\n";
     let mut blob = Vec::with_capacity(pages.len() * PAGE as usize);
+    let primary_pages: std::collections::BTreeMap<u64, u64> = pages
+        .keys()
+        .enumerate()
+        .map(|(i, p)| (p.wrapping_sub(heap), i as u64))
+        .collect();
+    let mut aliases = std::collections::BTreeMap::<u64, u64>::new();
+    for (i, p) in pages.keys().enumerate() {
+        let low48 = p & 0x0000_ffff_ffff_0000;
+        for alias in [low48, low48 & !(1u64 << 46)] {
+            if alias == 0 || primary_pages.contains_key(&alias) {
+                continue;
+            }
+            if aliases.insert(alias, i as u64).is_some_and(|old| old != i as u64) {
+                return Err(format!("two captured pages collide at descriptor alias {alias:#x}"));
+            }
+        }
+    }
+    for (&alias, &page) in &aliases {
+        job += &format!("alias {page} {alias:x}\n");
+    }
     for (p, bytes) in &pages {
-        job += &format!("page {:x}\n", p - heap);
+        job += &format!("page {:x}\n", p.wrapping_sub(heap));
         blob.extend_from_slice(bytes);
     }
     std::fs::write(dir.join("job.txt"), job).map_err(|e| e.to_string())?;
@@ -1490,14 +1697,19 @@ fn compare_with_console(
             .filter(|&&p| store.page_bytes(p).is_some())
             .count();
         println!(
-            "  console code {name} (dry run): {} pages ({backed} with capture data), {textures} textures, {} V#s patched",
+            "  console code {name} (dry run): {} pages ({backed} with capture data), {} raw VA aliases, {textures} textures, {} V#s patched",
             pages.len(),
+            aliases.len(),
             patched.len()
         );
         if !std::env::var("RDC_ORACLE_KEEP").is_ok_and(|v| v == "1") {
             let _ = std::fs::remove_dir_all(&dir);
         }
-        return Ok(());
+        return Ok(ConsoleResult {
+            ran: false,
+            diffs: 0,
+            outputs: Vec::new(),
+        });
     }
     let launcher = std::env::var("RDC_ORACLE_BIN").unwrap_or_else(|_| "hw_replay_drm".into());
     let node = std::env::var("RDC_DRM_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
@@ -1507,6 +1719,10 @@ fn compare_with_console(
         .arg(&node)
         .output()
         .map_err(|e| format!("{launcher}: {e}"))?;
+    if std::env::var("RDC_ORACLE_DEBUG").is_ok_and(|v| v == "1") {
+        eprint!("{}", String::from_utf8_lossy(&run.stderr));
+        eprint!("{}", String::from_utf8_lossy(&run.stdout));
+    }
     if !run.status.success() {
         return Err(format!(
             "{launcher} failed: {}",
@@ -1521,6 +1737,11 @@ fn compare_with_console(
         let _ = std::fs::remove_dir_all(&dir);
     }
     let f = |w: u32| f32::from_bits(w);
+    let image_writes = if translated.is_none() {
+        images.console_tiled_writes()
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let mut diffs = Vec::new();
     let mut changed = 0u64;
     for (i, (p, bytes)) in pages.iter().enumerate() {
@@ -1529,10 +1750,22 @@ fn compare_with_console(
             let at = i * PAGE as usize + 4 * k;
             let console = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
             let before_v = u32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap());
-            let other = match translated {
-                Some(t) => u32::from_le_bytes(t[p][4 * k..4 * k + 4].try_into().unwrap()),
+            let mut other = match translated {
+                Some(t) => t
+                    .get(p)
+                    .map(|page| u32::from_le_bytes(page[4 * k..4 * k + 4].try_into().unwrap()))
+                    .unwrap_or(before_v),
                 None => after.get(&a).copied().unwrap_or(before_v),
             };
+            if !image_writes.is_empty() {
+                let mut bytes = other.to_le_bytes();
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    if let Some(&v) = image_writes.get(&(a + i as u64)) {
+                        *byte = v;
+                    }
+                }
+                other = u32::from_le_bytes(bytes);
+            }
             if patched.contains(&a) {
                 continue;
             }
@@ -1572,7 +1805,25 @@ fn compare_with_console(
             f(*t)
         );
     }
-    Ok(())
+    // Carry forward all addresses where either replay changed the input. This also repairs a translated
+    // store that wrote the wrong value when the console left that word unchanged.
+    let mut outputs = Vec::new();
+    for (i, (p, bytes)) in pages.iter().enumerate() {
+        for k in 0..(PAGE / 4) as usize {
+            let a = p + 4 * k as u64;
+            let at = i * PAGE as usize + 4 * k;
+            let console = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+            let before_v = u32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap());
+            if console != before_v || after.get(&a).is_some_and(|&v| v != before_v) {
+                outputs.push((a, console));
+            }
+        }
+    }
+    Ok(ConsoleResult {
+        ran: true,
+        diffs: diffs.len(),
+        outputs,
+    })
 }
 
 // the pages a GPU job maps: every page the dispatch read or stored to in the interpreter, and one guard page on either
@@ -1594,6 +1845,44 @@ fn job_pages(
     pages
 }
 
+// Add complete T#/V# backing ranges so native descriptor accesses on RADV see the same pages as the console ISA.
+fn descriptor_backing_pages(
+    heap: u64,
+    reads: &std::collections::BTreeMap<u64, u8>,
+    pre: impl Fn(u64) -> u32,
+) -> std::collections::BTreeSet<u64> {
+    const PAGE: u64 = 65536;
+    let read_words: std::collections::BTreeSet<u64> = reads.keys().copied().collect();
+    let mut pages = std::collections::BTreeSet::new();
+    for &a in read_words.iter().filter(|&&a| a % 32 == 0 && a >= heap) {
+        if !(1..8).all(|k| read_words.contains(&(a + 4 * k))) {
+            continue;
+        }
+        let words: Vec<u32> = (0..8).map(|k| pre(a + 4 * k)).collect();
+        if let Some((va, bytes)) = texture_extent(&words)
+            && bytes <= 512 << 20
+        {
+            let start = heap.wrapping_add(va);
+            let low = start & !(PAGE - 1);
+            let high = start.saturating_add(bytes);
+            pages.extend((low..high).step_by(PAGE as usize));
+        }
+    }
+    for &a in read_words.iter().filter(|&&a| a % 16 == 0 && a >= heap) {
+        if !(1..4).all(|k| read_words.contains(&(a + 4 * k))) {
+            continue;
+        }
+        let words: Vec<u32> = (0..4).map(|k| pre(a + 4 * k)).collect();
+        if let Some((va, bytes)) = buffer_extent(&words) {
+            let start = heap.wrapping_add(va);
+            let low = start & !(PAGE - 1);
+            let high = start.saturating_add(bytes);
+            pages.extend((low..high).step_by(PAGE as usize));
+        }
+    }
+    pages
+}
+
 // a V#'s buffer: (console VA, bytes) from base, stride and num_records, None when the words are not a plausible
 // buffer descriptor or the range passes 64 MiB
 fn buffer_extent(w: &[u32]) -> Option<(u64, u64)> {
@@ -1607,8 +1896,10 @@ fn buffer_extent(w: &[u32]) -> Option<(u64, u64)> {
     } else {
         w[2] as u64 * stride
     };
-    // title addresses stay below 1 TiB: a V# past that is stale data, not a buffer the dispatch reaches
-    (va != 0 && bytes <= 64 << 20 && va + bytes <= 1 << 40).then_some((va, bytes))
+    // Raw descriptors can carry the full 48-bit GPU VA. Validate the range there; the mapped job VA is
+    // reconstructed relative to `heap` with wrapping arithmetic.
+    (va != 0 && bytes <= 64 << 20 && va.checked_add(bytes).is_some_and(|end| end <= 1 << 48))
+        .then_some((va, bytes))
 }
 
 // a T#'s texture: (console VA, bytes to map) for all its mips and layers, rounded up generously (GFX10 swizzled
@@ -1619,7 +1910,7 @@ fn texture_extent(w: &[u32]) -> Option<(u64, u64)> {
         return None;
     }
     let va = ((((w[1] & 0xFF) as u64) << 32) | w[0] as u64) << 8;
-    if va == 0 || va >= 1 << 40 {
+    if va == 0 || va >= 1 << 48 {
         return None;
     }
     let format = (w[1] >> 20) & 0x1FF;

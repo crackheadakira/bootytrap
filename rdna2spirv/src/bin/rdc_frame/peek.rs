@@ -107,18 +107,23 @@ pub fn dump_list(xml: PathBuf, list: PathBuf) -> Result<(), String> {
         let f: Vec<&str> = line.split_whitespace().collect();
         let (Some(at), Some(addr), Some(n)) = (
             f.first().and_then(|v| v.parse::<u64>().ok()),
-            f.get(1).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
+            f.get(1)
+                .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
             f.get(2).and_then(|v| v.parse::<u64>().ok()),
         ) else {
             continue;
         };
         store.time.set(at);
         let words: Vec<String> = (0..n)
-            .map(|i| store.word(addr + 4 * i).map_or("--------".into(), |w| format!("{w:08x}")))
+            .map(|i| {
+                store
+                    .word(addr + 4 * i)
+                    .map_or("--------".into(), |w| format!("{w:08x}"))
+            })
             .collect();
-        let backing = store
-            .locate(addr)
-            .map_or("unmapped".to_string(), |(m, o)| format!("memory {m} +{o:#x}"));
+        let backing = store.locate(addr).map_or("unmapped".to_string(), |(m, o)| {
+            format!("memory {m} +{o:#x}")
+        });
         println!("{at} {addr:#x}: {} [{backing}]", words.join(" "));
     }
     let missing = store.missing.lock().unwrap();
@@ -197,13 +202,19 @@ pub fn nan_scan(xml: PathBuf, at: u64) -> Result<(), String> {
             continue;
         };
         scanned += 1;
-        let bad = px.iter().filter(|t| t.iter().any(|c| !c.is_finite())).count();
+        let bad = px
+            .iter()
+            .filter(|t| t.iter().any(|c| !c.is_finite()))
+            .count();
         if bad > 0 {
             hits.push((bad, *id, w, h, img.format, img.extent, img.mips, img.layers));
         }
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0));
-    println!("{scanned} float images scanned ({undecoded} in formats not decoded); {} hold NaN or Inf:", hits.len());
+    println!(
+        "{scanned} float images scanned ({undecoded} in formats not decoded); {} hold NaN or Inf:",
+        hits.len()
+    );
     for (bad, id, w, h, fmt, extent, mips, layers) in hits {
         println!(
             "{id}: {bad} of {} texels non-finite, {w}x{h} (extent {}x{}x{}) fmt {fmt} mips {mips} layers {layers}",
@@ -240,19 +251,46 @@ pub fn aliases(xml: PathBuf, list: PathBuf) -> Result<(), String> {
     ranges.sort();
     let text = std::fs::read_to_string(&list).map_err(|e| e.to_string())?;
     for line in text.lines() {
-        let Some(id) = line.split(':').next().and_then(|v| v.trim().parse::<u64>().ok()) else { continue };
-        let Some(img) = frame.images.get(&id) else { continue };
-        let Some((a, b)) = span(&id, img) else {
-            println!("{id}: no address (dedicated memory or unknown bind); {}", line.split(':').nth(1).unwrap_or("").trim());
+        let Some(id) = line
+            .split(':')
+            .next()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        else {
             continue;
         };
-        let others: Vec<u64> = ranges.iter().filter(|r| r.2 != id && r.0 < b && a < r.1).map(|r| r.2).collect();
+        let Some(img) = frame.images.get(&id) else {
+            continue;
+        };
+        let Some((a, b)) = span(&id, img) else {
+            println!(
+                "{id}: no address (dedicated memory or unknown bind); {}",
+                line.split(':').nth(1).unwrap_or("").trim()
+            );
+            continue;
+        };
+        let others: Vec<u64> = ranges
+            .iter()
+            .filter(|r| r.2 != id && r.0 < b && a < r.1)
+            .map(|r| r.2)
+            .collect();
         println!(
             "{id}: 0x{a:x}..0x{b:x} {}, shares memory with {} images{}{}",
-            if img.bind.is_none() { "sparse" } else { "bound" },
+            if img.bind.is_none() {
+                "sparse"
+            } else {
+                "bound"
+            },
             others.len(),
-            if others.is_empty() { " (PERSISTENT candidate)" } else { "" },
-            if others.is_empty() { String::new() } else { format!(" e.g. {:?}", &others[..others.len().min(4)]) }
+            if others.is_empty() {
+                " (PERSISTENT candidate)"
+            } else {
+                ""
+            },
+            if others.is_empty() {
+                String::new()
+            } else {
+                format!(" e.g. {:?}", &others[..others.len().min(4)])
+            }
         );
     }
     Ok(())

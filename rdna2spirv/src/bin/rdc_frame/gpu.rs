@@ -196,18 +196,31 @@ impl Gpu {
         wave: u32,
         groups: [u32; 3],
         heap: u64,
+        raw_addresses: bool,
         pages: &BTreeMap<u64, Vec<u8>>,
         set0: Option<&Set0>,
     ) -> Result<(BTreeMap<u64, Vec<u8>>, Vec<(u64, Vec<u8>)>), String> {
         let d = &self.device;
         let _ = (self.pdev, self.family, &self.instance);
-        // the chunks the pages fall in, each a sparse buffer at heap + k * CHUNK
-        let mut chunks: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        // Raw RADV descriptors use the 48-bit VA directly. Smaller chunks avoid aligning valid low VAs
+        // down into RADV's reserved minimum-address window.
+        let chunk_size = if raw_addresses { 4 << 20 } else { CHUNK };
+        let gpu_va = |p: u64| {
+            if raw_addresses {
+                let va = p.wrapping_sub(heap);
+                if va & (1 << 47) != 0 { va | 0xffff_0000_0000_0000 } else { va }
+            } else {
+                p
+            }
+        };
+        let mut chunks: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
         for &p in pages.keys() {
-            if p < heap {
+            if !raw_addresses && p < heap {
                 return Err(format!("page {p:#x} below the heap base {heap:#x}"));
             }
-            chunks.entry((p - heap) / CHUNK).or_default().push(p);
+            let va = gpu_va(p);
+            let base = if raw_addresses { va & !(chunk_size - 1) } else { heap + (p - heap) / chunk_size * chunk_size };
+            chunks.entry(base).or_default().push((p, va));
         }
         let mut cleanup: Vec<Box<dyn FnOnce(&ash::Device)>> = Vec::new();
         let result = (|| -> Result<(BTreeMap<u64, Vec<u8>>, Vec<(u64, Vec<u8>)>), String> {
@@ -216,11 +229,11 @@ impl Gpu {
             let total = pages.len() as u64 * PAGE;
             // device memory for every page, one block
             let mut type_bits = u32::MAX;
-            for (&k, _) in &chunks {
+            for (&base, _) in &chunks {
                 let mut replay = vk::BufferOpaqueCaptureAddressCreateInfo::default()
-                    .opaque_capture_address(heap + k * CHUNK);
+                    .opaque_capture_address(base);
                 let info = vk::BufferCreateInfo::default()
-                    .size(CHUNK)
+                    .size(chunk_size)
                     .flags(
                         vk::BufferCreateFlags::SPARSE_BINDING
                             | vk::BufferCreateFlags::SPARSE_RESIDENCY
@@ -233,19 +246,21 @@ impl Gpu {
                             | vk::BufferUsageFlags::TRANSFER_DST,
                     )
                     .push_next(&mut replay);
-                let b = check(unsafe { d.create_buffer(&info, None) }, "sparse buffer")?;
+                let b = check(unsafe { d.create_buffer(&info, None) }, "sparse buffer")
+                    .map_err(|e| format!("sparse buffer at {base:#x}: {e}"))?;
                 cleanup.push(Box::new(move |d| unsafe { d.destroy_buffer(b, None) }));
                 let at = unsafe {
                     d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b))
                 };
-                if at != heap + k * CHUNK {
-                    return Err(format!(
-                        "chunk {k} placed at {at:#x}, not {:#x}",
-                        heap + k * CHUNK
-                    ));
+                if at != base {
+                    return Err(format!("chunk at {base:#x} placed at {at:#x}"));
                 }
                 type_bits &= unsafe { d.get_buffer_memory_requirements(b) }.memory_type_bits;
-                buffers.insert(k, b);
+                buffers.insert(base, b);
+            }
+            if std::env::var("RDC_GPU_ADDRESS_DRY").is_ok_and(|v| v == "1") {
+                println!("  translated GPU address preflight: {} sparse chunks accepted; no pages bound and no dispatch submitted", buffers.len());
+                return Err("RDC_GPU_ADDRESS_DRY requested".into());
             }
             let mt = self
                 .memory_type(type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
@@ -268,12 +283,12 @@ impl Gpu {
             cleanup.push(Box::new(move |d| unsafe { d.free_memory(mem, None) }));
             let mut slot = 0u64;
             let mut where_: BTreeMap<u64, u64> = BTreeMap::new(); // page -> offset in the staging/page memory
-            for (&k, list) in &chunks {
+            for (&base, list) in &chunks {
                 let mut v = Vec::new();
-                for &p in list {
+                for &(p, va) in list {
                     v.push(
                         vk::SparseMemoryBind::default()
-                            .resource_offset(p - heap - k * CHUNK)
+                            .resource_offset(va - base)
                             .size(PAGE)
                             .memory(mem)
                             .memory_offset(slot * PAGE),
@@ -281,7 +296,7 @@ impl Gpu {
                     where_.insert(p, slot * PAGE);
                     slot += 1;
                 }
-                binds.push((buffers[&k], v));
+                binds.push((buffers[&base], v));
             }
             let infos: Vec<vk::SparseBufferMemoryBindInfo> = binds
                 .iter()
@@ -439,17 +454,17 @@ impl Gpu {
                     d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()),
                     "begin",
                 )?;
-                for (&k, list) in &chunks {
+                for (&base, list) in &chunks {
                     let regions: Vec<vk::BufferCopy> = list
                         .iter()
-                        .map(|&p| {
+                        .map(|&(p, va)| {
                             vk::BufferCopy::default()
                                 .src_offset(where_[&p])
-                                .dst_offset(p - heap - k * CHUNK)
+                                .dst_offset(va - base)
                                 .size(PAGE)
                         })
                         .collect();
-                    d.cmd_copy_buffer(cb, staging, buffers[&k], &regions);
+                    d.cmd_copy_buffer(cb, staging, buffers[&base], &regions);
                 }
                 let barrier = [vk::MemoryBarrier::default()
                     .src_access_mask(
@@ -494,17 +509,17 @@ impl Gpu {
                     &[],
                     &[],
                 );
-                for (&k, list) in &chunks {
+                for (&base, list) in &chunks {
                     let regions: Vec<vk::BufferCopy> = list
                         .iter()
-                        .map(|&p| {
+                        .map(|&(p, va)| {
                             vk::BufferCopy::default()
-                                .src_offset(p - heap - k * CHUNK)
+                                .src_offset(va - base)
                                 .dst_offset(where_[&p])
                                 .size(PAGE)
                         })
                         .collect();
-                    d.cmd_copy_buffer(cb, buffers[&k], staging, &regions);
+                    d.cmd_copy_buffer(cb, buffers[&base], staging, &regions);
                 }
                 if let Some(b) = &bound {
                     for (img, image, staging_rb) in &b.2 {

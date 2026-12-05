@@ -1,5 +1,6 @@
 // Reading a RenderDoc XML export chunk by chunk, and its buffers from the zip next to it
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::BufReader;
 use std::path::Path;
@@ -117,11 +118,24 @@ pub fn sha(bytes: &[u8]) -> String {
 
 pub fn extract(zip: &Path, dir: &Path, indices: &[u64]) {
     fs::create_dir_all(dir).unwrap();
-    let missing: Vec<String> = indices
+    let listing = Command::new("unzip").arg("-Z1").arg(zip).output();
+    let Ok(listing) = listing else {
+        return;
+    };
+    if !listing.status.success() {
+        return;
+    }
+    let available: HashSet<String> = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let mut missing: Vec<String> = indices
         .iter()
         .map(|i| format!("{i:06}"))
-        .filter(|n| !dir.join(n).exists())
+        .filter(|n| available.contains(n) && !dir.join(n).exists())
         .collect();
+    missing.sort_unstable();
+    missing.dedup();
     for batch in missing.chunks(2000) {
         let st = Command::new("unzip")
             .arg("-qq")

@@ -1,0 +1,77 @@
+--- a/src/amd/common/ac_linux_drm.c
++++ b/src/amd/common/ac_linux_drm.c
+@@ -26,6 +26,7 @@
+ #endif
+    };
+    struct util_sync_provider *p;
++   amdgpu_va_manager_handle replay_va_mgr;
+    int fd;
+    bool is_virtio;
+ };
+@@ -62,6 +63,16 @@
+          (*dev)->fd = amdgpu_device_get_fd(adev);
+          (*dev)->p = util_sync_provider_drm((*dev)->fd);
+ 
++         /* Opaque capture-replay addresses must be reserved exactly, including low console VAs. The
++          * device-wide libdrm manager reserves PRT space and can move a required low VA into another range. */
++         struct drm_amdgpu_info_device info = {0};
++         if (amdgpu_query_info(adev, AMDGPU_INFO_DEV_INFO, sizeof(info), &info) == 0) {
++            (*dev)->replay_va_mgr = amdgpu_va_manager_alloc();
++            if ((*dev)->replay_va_mgr)
++               amdgpu_va_manager_init((*dev)->replay_va_mgr, info.virtual_address_offset,
++                                      info.virtual_address_max, info.high_va_offset, info.high_va_max,
++                                      info.virtual_address_alignment);
++         }
+       }
+    }
+ 
+@@ -86,6 +97,11 @@
+ void ac_drm_device_deinitialize(ac_drm_device *dev)
+ {
+    dev->p->finalize(dev->p);
++
++   if (dev->replay_va_mgr) {
++      amdgpu_va_manager_deinit(dev->replay_va_mgr);
++      free(dev->replay_va_mgr);
++   }
+ 
+ #ifdef HAVE_AMDGPU_VIRTIO
+    if (dev->is_virtio)
+@@ -999,6 +1015,9 @@
+                                     va_base_required, va_base_allocated,
+                                     va_range_handle, flags);
+ #endif
++   if (va_base_required && dev->replay_va_mgr)
++      return amdgpu_va_range_alloc2(dev->replay_va_mgr, va_range_type, size, va_base_alignment,
++                                    va_base_required, va_base_allocated, va_range_handle, flags);
+    return amdgpu_va_range_alloc(dev->adev, va_range_type, size, va_base_alignment,
+                                 va_base_required, va_base_allocated,
+                                 va_range_handle, flags);
+--- a/src/amd/vulkan/radv_buffer.c
++++ b/src/amd/vulkan/radv_buffer.c
+@@ -94,6 +94,11 @@
+             replay_address = *((const uint64_t *)opaque_info->opaqueCaptureDescriptorData);
+       }
+ 
++      /* Oracle replay binds every page explicitly. Keep capture-replay VAs exact instead of applying the
++       * SMEM-null-PRT workaround's bit-46 alias, which changes low console addresses. */
++      if (replay_address)
++         flags &= ~RADEON_FLAG_EMULATE_SPARSE_RESIDENCY;
++
+       if (buffer->vk.usage &
+           (VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT))
+          flags |= RADEON_FLAG_32BIT;
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
+@@ -470,7 +470,10 @@
+    if (flags & RADEON_FLAG_EMULATE_SPARSE_RESIDENCY)
+       replay_address &= ~(1ull << ws->info.address_prt_wa_control_bit);
+ 
+-   const uint64_t va_flags = AMDGPU_VA_RANGE_HIGH |
++   /* Replayed addresses must use the VA range they name. In particular, sparse console resources can live below
++    * RADV's high-address window; asking the allocator for HIGH in that case rejects a valid opaque address. */
++   const bool replay_is_high = !replay_address || (replay_address >> 48) == 0xffff;
++   const uint64_t va_flags = (replay_is_high ? AMDGPU_VA_RANGE_HIGH : 0) |
+                              (flags & RADEON_FLAG_32BIT ? AMDGPU_VA_RANGE_32_BIT : 0) |
+                              (flags & RADEON_FLAG_REPLAYABLE ? AMDGPU_VA_RANGE_REPLAYABLE : 0);
+    const uint64_t va_gap_size = ws->debug_vm ? MAX2(4 * virt_alignment, 64 * 1024) : 0;
