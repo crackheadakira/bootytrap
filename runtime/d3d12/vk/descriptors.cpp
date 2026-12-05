@@ -1184,8 +1184,9 @@ void STDMETHODCALLTYPE Device::CreateDepthStencilView(ID3D12Resource* resource, 
 void STDMETHODCALLTYPE Device::CopyDescriptors(UINT destination_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* destinations,
                                                const UINT* destination_sizes, UINT source_ranges,
                                                const D3D12_CPU_DESCRIPTOR_HANDLE* sources, const UINT* source_sizes,
-                                               D3D12_DESCRIPTOR_HEAP_TYPE) {
+                                               D3D12_DESCRIPTOR_HEAP_TYPE type) {
     if (!destinations || !sources) return;
+    const std::size_t stride = descriptor_stride(type);
     UINT d = 0, s = 0, d_at = 0, s_at = 0;  // the range on each side, and the position in it
     while (d < destination_ranges && s < source_ranges) {
         if (d_at >= (destination_sizes ? destination_sizes[d] : 1) || !destinations[d].ptr) {
@@ -1195,12 +1196,11 @@ void STDMETHODCALLTYPE Device::CopyDescriptors(UINT destination_ranges, const D3
             ++s;
             s_at = 0;
         } else {
-            const std::uintptr_t to = destinations[d].ptr + std::size_t(d_at++) * kDescriptorSize;
-            const std::uintptr_t from = sources[s].ptr + std::size_t(s_at++) * kDescriptorSize;
-            std::memmove(reinterpret_cast<std::uint8_t*>(to), reinterpret_cast<const std::uint8_t*>(from),
-                         kDescriptorSize);
-            if (state_.info.raw_descriptors) state_.raw_copy(to, from, 1);
-            mirror_placed(to, kDescriptorSize);
+            const std::uintptr_t to = destinations[d].ptr + std::size_t(d_at++) * stride;
+            const std::uintptr_t from = sources[s].ptr + std::size_t(s_at++) * stride;
+            std::memmove(reinterpret_cast<std::uint8_t*>(to), reinterpret_cast<const std::uint8_t*>(from), stride);
+            if (state_.info.raw_descriptors && type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) state_.raw_copy(to, from, 1);
+            mirror_placed(to, stride);
         }
     }
 }
@@ -1620,9 +1620,9 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource* resourc
 void STDMETHODCALLTYPE Device::CreateSampler(const D3D12_SAMPLER_DESC* desc,
                                              D3D12_CPU_DESCRIPTOR_HANDLE destination) {
     d3d12_trace::record("ID3D12Device::CreateSampler");
-    const PlacedWrite mirror{destination.ptr, kDescriptorSize};
+    const PlacedWrite mirror{destination.ptr, kSamplerDescriptorSize};
     if (!destination.ptr) return;
-    std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
+    std::memset(reinterpret_cast<void*>(destination.ptr), 0, kSamplerDescriptorSize);
     if (!desc) return;
     const bootytrap::gfx10::SamplerWords words = bootytrap::gfx10::encode(sampler_descriptor(*desc, &state_));
     std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
@@ -1639,7 +1639,7 @@ void Device::write_raw_sampler(const bootytrap::gfx10::SamplerWords& words, D3D1
 void STDMETHODCALLTYPE Device::CreateSampler2(const D3D12_SAMPLER_DESC2* desc,
                                               D3D12_CPU_DESCRIPTOR_HANDLE destination) {
     d3d12_trace::record("ID3D12Device11::CreateSampler2");
-    const PlacedWrite mirror{destination.ptr, kDescriptorSize};
+    const PlacedWrite mirror{destination.ptr, kSamplerDescriptorSize};
     if (!destination.ptr || !desc) return;
     const char* refusal = sampler2_refusal(*desc);
     if (refusal) {
@@ -1647,7 +1647,7 @@ void STDMETHODCALLTYPE Device::CreateSampler2(const D3D12_SAMPLER_DESC2* desc,
         return;
     }
     const bootytrap::gfx10::SamplerWords words = sampler2_words(*desc);
-    std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
+    std::memset(reinterpret_cast<void*>(destination.ptr), 0, kSamplerDescriptorSize);
     std::memcpy(reinterpret_cast<void*>(destination.ptr), words.data(), sizeof(words));
     state_.bind_sampler(words);
     write_raw_sampler(words, destination);
