@@ -301,28 +301,32 @@ private:
     // follows one can take the X server, and the process with it, before a hang dump is written (run e3).
     // `<prefix>@<n>` takes the n-th such dispatch the device submits (from 1), not the first: a BVH list builds
     // hundreds of structures with the same pipeline, and one of them faults (f1: LeafRehydration #73)
+    // A comma list takes each once, in any order: every capture but the last saves its inputs to
+    // dispatch-capture-<k> (k from 1, the list's order) and the batch goes on with the dispatch; the last one ends the
+    // run as above. One prefix alone keeps the folder name dispatch-capture. BOOTYTRAP_CAPTURE_DISPATCH_KEY=1: the
+    // list is taken in order, each entry armed by an F8 press, and @n counts from the press.
     struct CaptureSpec {
         std::string prefix;
         std::uint64_t occurrence = 1;
+        mutable std::atomic<std::uint64_t> seen{0};
+        mutable std::atomic<bool> done{false};
     };
-    static const CaptureSpec& capture_spec();
+    static const std::vector<std::unique_ptr<CaptureSpec>>& capture_specs();
+    // The entry `d` completes (its index), or -1
+    static int captures(const Dispatch& d);
     // DEBUG: BOOTYTRAP_PROBE_DISPATCH=<pipeline name prefix>: the first 32 such dispatches are logged by
     // gpu_markers::probe_inputs as they are submitted, and the run goes on
     static bool probes(const Dispatch& d) { return probes_pipeline(d.pipeline); }
     static bool probes_pipeline(std::uintptr_t pipeline);
-    static bool captures(const Dispatch& d) {
-        const CaptureSpec& spec = capture_spec();
-        if (spec.prefix.empty() || gpu_markers::pipeline_name(d.pipeline).rfind(spec.prefix, 0) != 0) return false;
-        static std::atomic<std::uint64_t> seen{0};
-        return seen.fetch_add(1, std::memory_order_relaxed) + 1 == spec.occurrence;
-    }
     // BOOTYTRAP_CAPTURE_SERVE=1: the captured process stays, the GPU's memory as the dispatch would have read it, and
     // answers a replay that found pages missing (tools/gpu_hang_replay.py --serve): it writes the console VA pages,
     // one hex number a line, to <dump>\\need.txt, and the pages are saved and need.txt removed. An empty need.txt
     // ends the run. The replay's addresses change from run to run, so only the same process can answer them.
     void serve_capture();
 
-    [[noreturn]] void capture_and_stop(const Dispatch& d);
+    // Saves entry `k`'s inputs (the queue waited for first); true when it was the last entry, and the run then ends
+    bool capture_dispatch(const Dispatch& d, int k);
+    [[noreturn]] void end_after_capture(const char* reason);
 
     void unheld(const Deferred& op);
 

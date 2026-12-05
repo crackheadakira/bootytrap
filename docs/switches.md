@@ -11,7 +11,8 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_CAPTURE_AT` | f64 | unset | Seconds after the first present to take one capture, as if F11 were pressed |
 | `BOOTYTRAP_CAPTURE_BUFFERS_MB` | u64 | `256` | MiB cap on the buffer bytes a capture's step inputs write to files |
 | `BOOTYTRAP_CAPTURE_DIR` | str | unset | Root folder for captures, run packages, errors.log, views.log and hang/stall dumps |
-| `BOOTYTRAP_CAPTURE_DISPATCH` | str | unset | <pipeline prefix>[@N]: Nth such dispatch not run, its inputs saved, then the run ends |
+| `BOOTYTRAP_CAPTURE_DISPATCH` | str | unset | <pipeline prefix>[@N][,...]: Nth such dispatch not run, its inputs saved, then the run ends; a comma list takes each once (dispatch-capture-<k>) and ends after the last |
+| `BOOTYTRAP_CAPTURE_DISPATCH_KEY` | flag | `0` | CAPTURE_DISPATCH entries taken in list order, each armed by an F8 press (@N counts from the press) |
 | `BOOTYTRAP_CAPTURE_DRAW_MB` | u64 | `768` | MiB of readback memory one capture's per-draw target snapshots may take (0 off) |
 | `BOOTYTRAP_CAPTURE_DRAW_RT` | str | `0` | Render-target indices (0-7, comma list) snapshotted after each captured draw |
 | `BOOTYTRAP_CAPTURE_EXACT_STEPS` | u64 | `8` | Steps after a capture-only match that get exact inputs |

@@ -7,6 +7,9 @@
 #include "core/overlay_stats.h"
 #include "core/run_report.h"
 #include "diag/gpu_markers.h"
+#ifdef _WIN32
+#include "platform/keys.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -15,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -92,20 +96,58 @@ inline void VulkanQueue::report_labels() {
     st.last_report = now;
 }
 
-inline const VulkanQueue::CaptureSpec& VulkanQueue::capture_spec() {
-    static const CaptureSpec spec = [] {
-        CaptureSpec c;
-        c.prefix = sw::get(sw::CAPTURE_DISPATCH);
-        if (const auto at = c.prefix.find('@'); at != std::string::npos) {
-            c.occurrence = std::max<std::uint64_t>(1, std::strtoull(c.prefix.c_str() + at + 1, nullptr, 10));
-            c.prefix.resize(at);
+inline const std::vector<std::unique_ptr<VulkanQueue::CaptureSpec>>& VulkanQueue::capture_specs() {
+    static const std::vector<std::unique_ptr<CaptureSpec>> specs = [] {
+        std::vector<std::unique_ptr<CaptureSpec>> out;
+        const std::string& all = sw::get(sw::CAPTURE_DISPATCH);
+        for (std::size_t at = 0; at <= all.size();) {
+            const std::size_t end = std::min(all.find(',', at), all.size());
+            std::string one = all.substr(at, end - at);
+            at = end + 1;
+            if (one.empty()) continue;
+            auto c = std::make_unique<CaptureSpec>();
+            if (const auto amp = one.find('@'); amp != std::string::npos) {
+                c->occurrence = std::max<std::uint64_t>(1, std::strtoull(one.c_str() + amp + 1, nullptr, 10));
+                one.resize(amp);
+            }
+            c->prefix = std::move(one);
+            out.push_back(std::move(c));
         }
-        return c;
+        return out;
     }();
-    return spec;
+    return specs;
+}
+
+inline int VulkanQueue::captures(const Dispatch& d) {
+    const auto& specs = capture_specs();
+    if (specs.empty()) return -1;
+    static const bool keyed = sw::get(sw::CAPTURE_DISPATCH_KEY);
+    // keyed: entries in list order, entry k armed by the (k+1)-th F8 press
+    static std::atomic<unsigned> armed{0};
+#ifdef _WIN32
+    if (keyed && rt::keys::pressed(rt::keys::Hotkey::dispatch_capture)) {
+        const unsigned n = armed.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= specs.size())
+            BT_WARN("capture", "F8: dispatch capture %u of %zu armed: the next %s\n", n, specs.size(),
+                    specs[n - 1]->prefix.c_str());
+    }
+#endif
+    const std::string name = gpu_markers::pipeline_name(d.pipeline);
+    for (std::size_t k = 0; k < specs.size(); ++k) {
+        const CaptureSpec& c = *specs[k];
+        if (c.done.load(std::memory_order_relaxed)) continue;
+        if (keyed && k >= armed.load(std::memory_order_relaxed)) break;
+        if (name.rfind(c.prefix, 0) != 0) continue;
+        if (c.seen.fetch_add(1, std::memory_order_relaxed) + 1 != c.occurrence) continue;
+        if (c.done.exchange(true)) continue;
+        return int(k);
+    }
+    return -1;
 }
 
 inline bool VulkanQueue::probes_pipeline(std::uintptr_t pipeline) {
+    if (sw::get(sw::TREE_PROBE) && gpu_markers::probe_inputs &&
+        gpu_markers::pipeline_name(pipeline).starts_with("fspx/1967ec445cf")) return true;
     const std::string& prefix = sw::get(sw::PROBE_DISPATCH);
     if (prefix.empty() || !gpu_markers::probe_inputs) return false;
     if (gpu_markers::pipeline_name(pipeline).rfind(prefix, 0) != 0) return false;
@@ -147,7 +189,8 @@ inline void VulkanQueue::serve_capture() {
     }
 }
 
-[[noreturn]] inline void VulkanQueue::capture_and_stop(const Dispatch& d) {
+inline bool VulkanQueue::capture_dispatch(const Dispatch& d, int k) {
+    const auto& specs = capture_specs();
     gpu_markers::dispatch_capture_open.store(true);
     const std::string name = gpu_markers::pipeline_name(d.pipeline);
     BT_WARN("capture", "dispatch %s (%u x %u x %u), recorded from the title's call at %p: waiting for the queue\n",
@@ -163,16 +206,30 @@ inline void VulkanQueue::serve_capture() {
     data[33] = d.y;
     data[34] = d.z;
     if (gpu_markers::probe_inputs) gpu_markers::probe_inputs(data, d.pipeline);
+    // one entry: dispatch-capture, as before; a list: dispatch-capture-<k>, k from 1 in the list's order
+    static std::string folder;
+    folder = specs.size() == 1 ? std::string("dispatch-capture") : "dispatch-capture-" + std::to_string(k + 1);
     // BOOTYTRAP_CAPTURE_LIGHT=1: the probe's log lines only, no page files
     if (gpu_markers::dump_inputs && !sw::get(sw::CAPTURE_LIGHT)) {
-        gpu_markers::dump_folder = "dispatch-capture";
+        gpu_markers::dump_folder = folder.c_str();
         gpu_markers::dump_inputs(data, d.pipeline);
     }
-    char reason[256];
-    std::snprintf(reason, sizeof(reason), "dispatch %s captured before it ran (queue wait %d); title call site %p",
-                  name.c_str(), int(waited), d.call_site);
+    bool last = true;
+    for (const auto& c : specs) last = last && c->done.load(std::memory_order_relaxed);
+    char reason[320];
+    std::snprintf(reason, sizeof(reason), "dispatch %s captured before it ran into %s (queue wait %d); title call site %p",
+                  name.c_str(), folder.c_str(), int(waited), d.call_site);
+    if (!last) {
+        BT_WARN("capture", "%s; the run goes on (BOOTYTRAP_CAPTURE_DISPATCH)\n", reason);
+        gpu_markers::dispatch_capture_open.store(false);
+        return false;
+    }
+    end_after_capture(reason);
+}
+
+[[noreturn]] inline void VulkanQueue::end_after_capture(const char* reason) {
     run_report::write_package("dispatch-capture", reason);
-    serve_capture();
+    if (capture_specs().size() == 1) serve_capture();
     BT_ERROR("capture", "%s; ending the run (BOOTYTRAP_CAPTURE_DISPATCH)\n", reason);
     std::fflush(stdout);
     std::fflush(stderr);

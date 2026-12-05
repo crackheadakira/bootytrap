@@ -963,13 +963,24 @@ inline ReplayResult VulkanQueue::execute_split(std::span<const CommandList* cons
                                   gpu_markers::pipeline_name(d->pipeline).c_str(), d->x, d->y, d->z, d->call_site);
                     gpu_markers::probe_inputs(data, d->pipeline);
                 }
-                if (const auto* d = std::get_if<Dispatch>(&commands[ci]); d && captures(*d)) {
-                    CommandList prefix, tail;
-                    lists[li]->split(ci, prefix, tail);
-                    std::vector<const CommandList*> now(lists.begin(), lists.begin() + std::ptrdiff_t(li));
-                    if (!prefix.commands().empty()) now.push_back(&prefix);
-                    if (!now.empty()) note(execute_now(now));
-                    capture_and_stop(*d);
+                if (const auto* d = std::get_if<Dispatch>(&commands[ci]); d) {
+                    if (const int k = captures(*d); k >= 0) {
+                        CommandList prefix, tail;
+                        lists[li]->split(ci, prefix, tail);
+                        std::vector<const CommandList*> now(lists.begin(), lists.begin() + std::ptrdiff_t(li));
+                        if (!prefix.commands().empty()) now.push_back(&prefix);
+                        if (!now.empty()) note(execute_now(now));
+                        const Dispatch captured = *d;
+                        capture_dispatch(captured, k);  // returns only when other entries are still to come
+                        // the batch goes on from the captured dispatch, which now runs
+                        tails.push_back(std::move(tail));
+                        std::vector<const CommandList*> next{&tails.back()};
+                        next.insert(next.end(), lists.begin() + std::ptrdiff_t(li) + 1, lists.end());
+                        lists = std::move(next);
+                        skip = 0;
+                        cut = true;
+                        break;
+                    }
                 }
                 const auto* wait = std::get_if<LabelWait>(&commands[ci]);
                 if (!wait) continue;

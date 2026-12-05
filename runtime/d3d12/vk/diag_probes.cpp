@@ -150,7 +150,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     // A hang dump races the process's end, so ranges stop at 4 MiB. A capture (BOOTYTRAP_CAPTURE_DISPATCH) has no such
     // race and saves the buffers whole, to 256 MiB: FSPX 519dbd1b reads 92 MiB into a 174 MiB buffer (e7).
     const std::uint64_t range_cap =
-        std::strcmp(bootytrap::gpu_markers::dump_folder, "dispatch-capture") == 0 ? std::uint64_t(256) << 20 : 4u << 20;
+        std::strncmp(bootytrap::gpu_markers::dump_folder, "dispatch-capture", 16) == 0 ? std::uint64_t(256) << 20 : 4u << 20;
     // And no more than 3 GiB in all: e8 wrote 6.9 GB, most of it descriptor-shaped junk naming unbacked arena
     std::uint64_t saved_bytes = 0;
     const std::uint64_t total_cap = std::uint64_t(3) << 30;
