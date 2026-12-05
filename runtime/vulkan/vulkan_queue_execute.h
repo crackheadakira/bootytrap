@@ -963,7 +963,17 @@ inline ReplayResult VulkanQueue::execute_split(std::span<const CommandList* cons
                                   gpu_markers::pipeline_name(d->pipeline).c_str(), d->x, d->y, d->z, d->call_site);
                     gpu_markers::probe_inputs(data, d->pipeline);
                 }
-                if (const auto* d = std::get_if<Dispatch>(&commands[ci]); d) {
+                // a dispatch, or an indirect one as the hang dump takes it: its arguments' address in x, y and z = ~0
+                std::optional<Dispatch> as_dispatch;
+                if (capture_specs().empty()) {
+                } else if (const auto* d = std::get_if<Dispatch>(&commands[ci])) {
+                    as_dispatch = *d;
+                } else if (const auto* e = std::get_if<ExecuteIndirect>(&commands[ci]);
+                           e && e->kind == IndirectKind::dispatch && e->pipeline) {
+                    as_dispatch = Dispatch{e->pipeline, e->user_data, std::uint32_t(e->argument_va),
+                                           std::uint32_t(e->argument_va >> 32), ~0u};
+                }
+                if (const Dispatch* d = as_dispatch ? &*as_dispatch : nullptr) {
                     if (const int k = captures(*d); k >= 0) {
                         CommandList prefix, tail;
                         lists[li]->split(ci, prefix, tail);
