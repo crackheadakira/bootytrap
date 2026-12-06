@@ -148,7 +148,11 @@ fn decode(inst: &Inst) -> Result<Img, &'static str> {
 /// The register values of a scalar load's base: the 64-bit table pointer of s_load, the first two V# words of
 /// s_buffer_load (its base address)
 fn smem_base(inst: &Inst) -> Option<Vec<Value>> {
-    let Fields::Smem { base: Operand::Scalar { code, .. }, .. } = &inst.fields else {
+    let Fields::Smem {
+        base: Operand::Scalar { code, .. },
+        ..
+    } = &inst.fields
+    else {
         return None;
     };
     let name = inst.name();
@@ -326,7 +330,10 @@ impl Lower<'_> {
                 if !self.desc_wanted.contains(&values) || self.desc_fills.contains_key(&values) {
                     continue;
                 }
-                let o = Operand::Scalar { code: base, dwords: k };
+                let o = Operand::Scalar {
+                    code: base,
+                    dwords: k,
+                };
                 let words = self.desc_words(&o, k)?;
                 let r = self.desc_lookup(words);
                 let var = self.m.id();
@@ -366,7 +373,13 @@ impl Lower<'_> {
         // Dominators, iteratively in block order (block 0 the entry)
         let all: Vec<bool> = vec![true; nb];
         let mut dom: Vec<Vec<bool>> = (0..nb)
-            .map(|b| if b == 0 { (0..nb).map(|x| x == 0).collect() } else { all.clone() })
+            .map(|b| {
+                if b == 0 {
+                    (0..nb).map(|x| x == 0).collect()
+                } else {
+                    all.clone()
+                }
+            })
             .collect();
         let mut changed = true;
         while changed {
@@ -403,7 +416,12 @@ impl Lower<'_> {
             }
         }
         for h in 0..nb {
-            let latches: Vec<usize> = p.blocks[h].preds.iter().copied().filter(|&q| dom[q][h]).collect();
+            let latches: Vec<usize> = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| dom[q][h])
+                .collect();
             if latches.is_empty() {
                 continue;
             }
@@ -423,7 +441,8 @@ impl Lower<'_> {
             // Blocks that run whenever the loop is entered: those dominating the header, and those in the loop
             // dominating its latches and exits. A table pointer one of them loads through is a valid pointer.
             let every = |b: usize| {
-                dom[h][b] && !body[b] || body[b] && latches.iter().chain(&exiting).all(|&x| dom[x][b])
+                dom[h][b] && !body[b]
+                    || body[b] && latches.iter().chain(&exiting).all(|&x| dom[x][b])
             };
             let mut valid_bases: HashSet<Vec<Value>> = HashSet::new();
             for b in (0..nb).filter(|&b| every(b) || dom[h][b]) {
@@ -440,15 +459,21 @@ impl Lower<'_> {
                 let always = every(b);
                 for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                     let name = inst.name();
-                    if !(name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword")) {
+                    if !(name.starts_with("s_load_dword")
+                        || name.starts_with("s_buffer_load_dword"))
+                    {
                         continue;
                     }
-                    let outside = inst.reads.iter().all(|(_, v)| def.get(v).is_none_or(|&d| !body[d]));
+                    let outside = inst
+                        .reads
+                        .iter()
+                        .all(|(_, v)| def.get(v).is_none_or(|&d| !body[d]));
                     let feeds = inst.writes.iter().any(|&(r, _)| {
                         let Reg::S(c) = r else { return false };
-                        [8u8, 4]
-                            .iter()
-                            .any(|&k| range_values(&inst.writes, c, k).is_some_and(|vs| self.desc_wanted.contains(&vs)))
+                        [8u8, 4].iter().any(|&k| {
+                            range_values(&inst.writes, c, k)
+                                .is_some_and(|vs| self.desc_wanted.contains(&vs))
+                        })
                     });
                     let safe = always || smem_base(inst).is_some_and(|v| valid_bases.contains(&v));
                     if outside && feeds && safe {
@@ -485,7 +510,9 @@ impl Lower<'_> {
                 .filter_map(|&(r, _)| if let Reg::S(c) = r { Some(c) } else { None })
                 .flat_map(|c| [(c, 8u8), (c, 4u8)])
                 .filter_map(|(c, k)| range_values(&inst.writes, c, k).map(|vs| (c, k, vs)))
-                .filter(|(_, _, vs)| self.desc_wanted.contains(vs) && !self.desc_fills.contains_key(vs))
+                .filter(|(_, _, vs)| {
+                    self.desc_wanted.contains(vs) && !self.desc_fills.contains_key(vs)
+                })
                 .collect();
             if wanted.is_empty() {
                 continue;
@@ -580,17 +607,24 @@ impl Lower<'_> {
             let set = self.bootytrap_set();
             let r = if n == 8 {
                 let hi = self.op(Op::CompositeConstruct, v4, &words[4..]);
-                self.op(Op::ExtInst, self.t.uint, &[set, super::bvh::IMAGE_DESCRIPTOR, lo, hi])
+                self.op(
+                    Op::ExtInst,
+                    self.t.uint,
+                    &[set, super::bvh::IMAGE_DESCRIPTOR, lo, hi],
+                )
             } else {
-                self.op(Op::ExtInst, self.t.uint, &[set, super::bvh::SAMPLER_DESCRIPTOR, lo])
+                self.op(
+                    Op::ExtInst,
+                    self.t.uint,
+                    &[set, super::bvh::SAMPLER_DESCRIPTOR, lo],
+                )
             };
             self.desc_cache.insert(words, r);
             return Ok(r);
         }
         let filled = match *o {
-            Operand::Scalar { code, .. } => {
-                range_values(&self.cur_reads, code, n).and_then(|v| self.desc_fills.get(&v).copied())
-            }
+            Operand::Scalar { code, .. } => range_values(&self.cur_reads, code, n)
+                .and_then(|v| self.desc_fills.get(&v).copied()),
             _ => None,
         };
         let Some(var) = filled else {
@@ -901,7 +935,11 @@ impl Lower<'_> {
         }
         let (is_u, is_s) = self.format_class(word1);
         // a raw index is only a marker for the descriptor: the hardware reads a null T# as zero itself
-        let hit = if super::raw_descriptors() { self.bk(true) } else { self.ne0(index) };
+        let hit = if super::raw_descriptors() {
+            self.bk(true)
+        } else {
+            self.ne0(index)
+        };
         let use_u = self.bop(Op::LogicalAnd, &[is_u, hit]);
         let use_s = self.bop(Op::LogicalAnd, &[is_s, hit]);
         let v4 = self.t.v4uint;

@@ -173,6 +173,7 @@ impl Lower<'_> {
     }
 
     pub(super) fn psb_words(&mut self, va: Id) -> Id {
+        let (va, _) = self.addr_guard(va, 4);
         let wide = self.t.ulong;
         let hb = self.heap_base();
         let host = self.op(Op::IAdd, wide, &[hb, va]);
@@ -301,8 +302,8 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
 /// The components of each GFX10 buffer format the native tbuffer path maps (patched RADV bootytrap_buffer_format)
 fn typed_components(format: u8) -> Option<u8> {
     match format {
-        8 => Some(1),           // 16_SNORM
-        14 | 24 => Some(2),     // 8_8_UNORM, 16_16_SNORM
+        8 => Some(1),                 // 16_SNORM
+        14 | 24 => Some(2),           // 8_8_UNORM, 16_16_SNORM
         50 | 56 | 60 | 69 => Some(4), // 2_10_10_10_UNORM, 8_8_8_8_UNORM, 8_8_8_8_UINT, 16_16_16_16_UINT
         _ => None,
     }
@@ -315,6 +316,20 @@ impl Lower<'_> {
         let mut d = [0; 4];
         for (k, slot) in d.iter_mut().enumerate() {
             *slot = self.word(rsrc, k as u8)?;
+        }
+        // DEBUG address check: a V# whose base is past the window has no records (every access a miss), recorded
+        if std::env::var_os("RDNA2SPIRV_ADDR_CHECK").is_some() {
+            let wide = self.t.ulong;
+            let lo = self.op(Op::UConvert, wide, &[d[0]]);
+            let m16 = self.u(0xFFFF);
+            let h = self.uop(Op::BitwiseAnd, &[d[1], m16]);
+            let h = self.op(Op::UConvert, wide, &[h]);
+            let k32 = self.ul(32);
+            let h = self.op(Op::ShiftLeftLogical, wide, &[h, k32]);
+            let base = self.op(Op::BitwiseOr, wide, &[h, lo]);
+            let (_, bad) = self.addr_guard(base, 5);
+            let z = self.u(0);
+            d[2] = self.select_u(bad, z, d[2]);
         }
         // the 48-bit base + heap_base in dwords: the low one with a carry into the high 16 bits, wrapping there as the
         // 64-bit sum masked to 48 bits did; the stride and swizzle bits above stay
@@ -367,17 +382,23 @@ fn native(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R<bool
     let comps = |s: &str| s.rsplit('_').next().map_or(0, |c| c.len() as u8);
     // (opcode, components, store, tbuffer format)
     let (op, n, store, fmt) = if let Some(rest) = name.strip_prefix("buffer_load_dword") {
-        let Some(n) = count(rest) else { return Ok(false) };
+        let Some(n) = count(rest) else {
+            return Ok(false);
+        };
         (super::bvh::BUFFER_LOAD, n, false, None)
     } else if let Some(rest) = name.strip_prefix("buffer_store_dword") {
-        let Some(n) = count(rest) else { return Ok(false) };
+        let Some(n) = count(rest) else {
+            return Ok(false);
+        };
         (super::bvh::BUFFER_STORE, n, true, None)
     } else if name.starts_with("buffer_load_format_") && !name.contains("d16") {
         (super::bvh::BUFFER_LOAD_FORMAT, comps(name), false, None)
     } else if name.starts_with("tbuffer_load_format_") && !name.contains("d16") {
         let n = comps(name);
         match format {
-            Some(f) if typed_components(f) == Some(n) => (super::bvh::TYPED_BUFFER_LOAD, n, false, Some(u32::from(f))),
+            Some(f) if typed_components(f) == Some(n) => {
+                (super::bvh::TYPED_BUFFER_LOAD, n, false, Some(u32::from(f)))
+            }
             _ => return Ok(false),
         }
     } else {
@@ -394,7 +415,11 @@ fn native(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R<bool
         }
     };
     let vidx = if idxen { l.get(vreg(0)?) } else { l.u(0) };
-    let voff = if offen { l.get(vreg(u8::from(idxen))?) } else { l.u(0) };
+    let voff = if offen {
+        l.get(vreg(u8::from(idxen))?)
+    } else {
+        l.u(0)
+    };
     let soff = match soffset {
         Operand::Scalar { code: NULL, .. } => l.u(0),
         o => l.word(&o, 0)?,
@@ -404,15 +429,27 @@ fn native(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R<bool
     // (08b23a1b6: the face network's FormulaOperation, 16 waves over one register file in memory)
     let coherent = cache.glc || (!store && l.waves_share_memory);
     let (kbase, kacc) = (l.u(u32::from(offset)), l.u(u32::from(coherent)));
-    let ty = if n == 1 { l.t.uint } else { l.m.vector(l.t.uint, u32::from(n)) };
+    let ty = if n == 1 {
+        l.t.uint
+    } else {
+        l.m.vector(l.t.uint, u32::from(n))
+    };
     let g = l.guard_id(guard);
     let merge = l.begin_if(g);
     let set = l.bootytrap_set();
     if store {
         let words: Vec<Id> = (0..n).map(|i| l.get(Reg::V(reg + i))).collect();
-        let data = if n == 1 { words[0] } else { l.op(Op::CompositeConstruct, ty, &words) };
+        let data = if n == 1 {
+            words[0]
+        } else {
+            l.op(Op::CompositeConstruct, ty, &words)
+        };
         let void = l.t.void;
-        l.op(Op::ExtInst, void, &[set, op, data, desc, voff, soff, vidx, kbase, kacc]);
+        l.op(
+            Op::ExtInst,
+            void,
+            &[set, op, data, desc, voff, soff, vidx, kbase, kacc],
+        );
     } else {
         let mut args = vec![set, op, desc, voff, soff, vidx, kbase, kacc];
         if let Some(f) = fmt {
@@ -420,7 +457,11 @@ fn native(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R<bool
         }
         let r = l.op(Op::ExtInst, ty, &args);
         for i in 0..n {
-            let x = if n == 1 { r } else { l.m.value(Op::CompositeExtract, l.t.uint, &[r, u32::from(i)]) };
+            let x = if n == 1 {
+                r
+            } else {
+                l.m.value(Op::CompositeExtract, l.t.uint, &[r, u32::from(i)])
+            };
             l.set(Reg::V(reg + i), x);
         }
     }

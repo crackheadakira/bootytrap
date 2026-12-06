@@ -115,7 +115,8 @@ pub fn bvh_native() -> bool {
     BVH_NATIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static MS_WORKGROUP_INDEX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MS_WORKGROUP_INDEX: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// --ms-workgroup-index: the mesh stage's linear group index as Bootytrap.AMD opcode 9 (WorkgroupIndex, a patched
 /// RADV's nir load_workgroup_index), instead of WorkgroupId, which RADV makes from that index with divisions by
@@ -175,6 +176,10 @@ pub const NATIVE_NAMES: [(&str, Native); 7] = [
 
 static NATIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+pub(crate) fn clear_native_ops() {
+    NATIVE.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn set_native(f: Native, on: bool) {
     if on {
         NATIVE.fetch_or(f as u32, std::sync::atomic::Ordering::Relaxed);
@@ -191,7 +196,10 @@ pub fn native(f: Native) -> bool {
 pub fn set_native_ops(list: &str) -> Result<(), String> {
     NATIVE.store(0, std::sync::atomic::Ordering::Relaxed);
     for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-        let f = NATIVE_NAMES.iter().find(|(n, _)| *n == name).ok_or(format!("unknown native op {name}"))?;
+        let f = NATIVE_NAMES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .ok_or(format!("unknown native op {name}"))?;
         set_native(f.1, true);
     }
     Ok(())

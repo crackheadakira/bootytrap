@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod cfg_structure;
 pub mod dxbc;
 pub mod emit;

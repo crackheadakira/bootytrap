@@ -61,13 +61,13 @@ enum Fk {
     R11g11b10,
 }
 const FORMATS: &[(u32, u64, Fk)] = &[
-    (56, 4, Fk::Unorm),  // 8_8_8_8_UNORM
-    (71, 8, Fk::Float),  // 16_16_16_16_FLOAT
-    (22, 4, Fk::Float),  // 32_FLOAT
-    (77, 16, Fk::Float), // 32_32_32_32_FLOAT
+    (56, 4, Fk::Unorm),     // 8_8_8_8_UNORM
+    (71, 8, Fk::Float),     // 16_16_16_16_FLOAT
+    (22, 4, Fk::Float),     // 32_FLOAT
+    (77, 16, Fk::Float),    // 32_32_32_32_FLOAT
     (36, 4, Fk::R11g11b10), // 10_11_11_FLOAT
-    (29, 4, Fk::Float),  // 16_16_FLOAT
-    (20, 4, Fk::Uint),   // 32_UINT
+    (29, 4, Fk::Float),     // 16_16_FLOAT
+    (20, 4, Fk::Uint),      // 32_UINT
 ];
 
 fn half(f: f32) -> u16 {
@@ -98,13 +98,19 @@ struct SynthImages {
 
 impl SynthImages {
     fn entry(&self, h: &rdna2spirv::interp::Handle) -> ([u32; 3], [u32; 4]) {
-        self.entries.get(h.index as usize).copied().unwrap_or(([1, 1, 1], [0; 4]))
+        self.entries
+            .get(h.index as usize)
+            .copied()
+            .unwrap_or(([1, 1, 1], [0; 4]))
     }
 }
 
 impl rdna2spirv::interp::ImageAccess for SynthImages {
     fn sample(&self, h: &rdna2spirv::interp::Handle, _: &[f32], _: f32) -> [u32; 4] {
         self.entry(h).1
+    }
+    fn sample_dref(&self, _: &rdna2spirv::interp::Handle, _: &[f32], _: f32, _: f32) -> u32 {
+        0.0f32.to_bits()
     }
     fn fetch(&self, h: &rdna2spirv::interp::Handle, _: &[i64], _: u32) -> [u32; 4] {
         self.entry(h).1
@@ -162,7 +168,9 @@ impl Env {
         const BYTES: u64 = 256 << 10;
         let va = self.alloc(BYTES, label);
         self.fill_data(va, BYTES);
-        let (format, _, _) = self.rng.pick(&[FORMATS[0], FORMATS[1], FORMATS[2], FORMATS[3], FORMATS[6]]);
+        let (format, _, _) = self
+            .rng
+            .pick(&[FORMATS[0], FORMATS[1], FORMATS[2], FORMATS[3], FORMATS[6]]);
         let stride = 16u32;
         [
             va as u32,
@@ -188,7 +196,11 @@ impl Env {
             (29, 4, 2, Fk::Float),
             (20, 4, 1, Fk::Uint),
         ];
-        let choices: Vec<_> = menu.iter().copied().filter(|f| !sampled || f.3 != Fk::Uint).collect();
+        let choices: Vec<_> = menu
+            .iter()
+            .copied()
+            .filter(|f| !sampled || f.3 != Fk::Uint)
+            .collect();
         let (format, bpe, channels, kind) = self.rng.pick(&choices);
         let (w, h, d, ty): (u64, u64, u64, u32) = match dim {
             0 => (64, 1, 1, 8),
@@ -200,7 +212,11 @@ impl Env {
         };
         // the texel: its stored words, and the four components the shader reads (missing ones 0, alpha 1)
         let mut read = [0u32; 4];
-        read[3] = if kind == Fk::Uint { 1 } else { 1.0f32.to_bits() };
+        read[3] = if kind == Fk::Uint {
+            1
+        } else {
+            1.0f32.to_bits()
+        };
         let mut stored: Vec<u32> = Vec::new();
         match kind {
             Fk::Unorm => {
@@ -218,13 +234,18 @@ impl Env {
                 stored.push(v);
             }
             _ => {
-                let vals: Vec<f32> = (0..channels).map(|_| self.rng.below(17) as f32 / 16.0).collect();
+                let vals: Vec<f32> = (0..channels)
+                    .map(|_| self.rng.below(17) as f32 / 16.0)
+                    .collect();
                 for (c, v) in vals.iter().enumerate() {
                     read[c] = v.to_bits();
                 }
                 if bpe == 8 || format == 29 {
                     for pair in vals.chunks(2) {
-                        stored.push(u32::from(half(pair[0])) | (u32::from(half(*pair.get(1).unwrap_or(&0.0))) << 16));
+                        stored.push(
+                            u32::from(half(pair[0]))
+                                | (u32::from(half(*pair.get(1).unwrap_or(&0.0))) << 16),
+                        );
                     }
                 } else {
                     stored.extend(vals.iter().map(|v| v.to_bits()));
@@ -238,7 +259,11 @@ impl Env {
             let v = stored[k as usize % stored.len()];
             self.put(va + 4 * k, v);
         }
-        let extent = [w as u32, h as u32, if ty == 10 { d as u32 } else { d as u32 }];
+        let extent = [
+            w as u32,
+            h as u32,
+            if ty == 10 { d as u32 } else { d as u32 },
+        ];
         self.images.by_base.insert(va, self.images.entries.len());
         self.images.entries.push((extent, read));
         let sw_mode = if dim == 0 || dim == 4 { 0 } else { 9 }; // linear 1D, else SW_64KB_S
@@ -258,7 +283,11 @@ impl Env {
     // S#: wrap or clamp, point or linear, no mips; a depth compare when the shader samples with one
     fn ssharp(&mut self, compare: bool) -> [u32; 4] {
         let clamp = |r: &mut Rng| r.pick(&[0u32, 2]);
-        let (cx, cy, cz) = (clamp(&mut self.rng), clamp(&mut self.rng), clamp(&mut self.rng));
+        let (cx, cy, cz) = (
+            clamp(&mut self.rng),
+            clamp(&mut self.rng),
+            clamp(&mut self.rng),
+        );
         let filter = self.rng.pick(&[0u32, 1]);
         [
             cx | (cy << 3) | (cz << 6) | (if compare { 3 << 12 } else { 0 }),
@@ -276,17 +305,26 @@ fn arr(v: &serde_json::Value) -> Vec<serde_json::Value> {
 pub fn synth(args: &[String]) -> Result<(), String> {
     let tree = Path::new(args.get(1).ok_or("no shaders dir")?);
     let name = args.get(2).ok_or("no shader name")?;
-    let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let opt = |k: &str| {
+        args.iter()
+            .position(|a| a == k)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     let seeds: u64 = opt("--seeds").and_then(|v| v.parse().ok()).unwrap_or(4);
     let first_seed: u64 = opt("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
     let groups: u32 = opt("--groups").and_then(|v| v.parse().ok()).unwrap_or(2);
     let dry = args.iter().any(|a| a == "--dry");
-    let index_path = opt("--index").map(std::path::PathBuf::from).unwrap_or(tree.join("spirv/fspx/index.json"));
+    let index_path = opt("--index")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(tree.join("spirv/fspx/index.json"));
     let index: serde_json::Value = serde_json::from_slice(
         &std::fs::read(&index_path).map_err(|e| format!("{}: {e}", index_path.display()))?,
     )
     .map_err(|e| e.to_string())?;
-    let meta = index.get(name.as_str()).ok_or(format!("{name} not in {}", index_path.display()))?;
+    let meta = index
+        .get(name.as_str())
+        .ok_or(format!("{name} not in {}", index_path.display()))?;
     // A V# read out of a buffer (table_buffers_complete false): its words would be random data here, an address
     // anywhere; both sides then fault alike and the comparison means nothing (sp-synth 12-05, RaytracingResolve)
     if meta["table_buffers_complete"].as_bool() == Some(false) {
@@ -301,7 +339,12 @@ pub fn synth(args: &[String]) -> Result<(), String> {
         let slots = arr(&meta["table_slots"]);
         let desc_tables: std::collections::BTreeSet<i64> = slots
             .iter()
-            .filter(|s| matches!(s["kind"].as_str(), Some("vsharp" | "tsharp" | "ssharp" | "dynamic")))
+            .filter(|s| {
+                matches!(
+                    s["kind"].as_str(),
+                    Some("vsharp" | "tsharp" | "ssharp" | "dynamic")
+                )
+            })
             .filter_map(|s| s["sgpr"].as_i64())
             .collect();
         let why = if arr(&meta["user_sgpr_reads"])
@@ -309,14 +352,16 @@ pub fn synth(args: &[String]) -> Result<(), String> {
             .any(|r| matches!(r["kind"].as_str(), Some("vsharp" | "tsharp" | "ssharp")))
         {
             Some("a descriptor in user SGPRs")
-        } else if slots.iter().any(|s| s["kind"] == "dynamic" && arr(&s["kinds"]).len() > 1) {
+        } else if slots
+            .iter()
+            .any(|s| s["kind"] == "dynamic" && arr(&s["kinds"]).len() > 1)
+        {
             Some("an array of mixed T#s and V#s")
         } else if slots.iter().any(|s| s["conflict"].as_bool() == Some(true)) {
             Some("a table slot used as two kinds")
-        } else if slots
-            .iter()
-            .any(|s| s["kind"] == "data" && s["sgpr"].as_i64().is_some_and(|r| desc_tables.contains(&r)))
-        {
+        } else if slots.iter().any(|s| {
+            s["kind"] == "data" && s["sgpr"].as_i64().is_some_and(|r| desc_tables.contains(&r))
+        }) {
             Some("unclassified words in a descriptor table")
         } else {
             None
@@ -330,17 +375,30 @@ pub fn synth(args: &[String]) -> Result<(), String> {
         return Err("no table_slots in the index: regenerate it with this translator (rdna2spirv2 --index-only)".into());
     }
     let job: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(tree.join(format!("fspx/fspx/{name}.json"))).map_err(|e| format!("{name}.json: {e}"))?,
+        &std::fs::read(tree.join(format!("fspx/fspx/{name}.json")))
+            .map_err(|e| format!("{name}.json: {e}"))?,
     )
     .map_err(|e| e.to_string())?;
-    let code = std::fs::read(tree.join(format!("fspx/fspx/{name}.code"))).map_err(|e| format!("{name}.code: {e}"))?;
-    let spv = std::fs::read(tree.join(format!("spirv/fspx/{name}.spv"))).map_err(|e| format!("{name}.spv: {e}"))?;
-    let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    let wave = if job["wave32"].as_bool().unwrap_or(false) { 32 } else { 64 };
+    let code = std::fs::read(tree.join(format!("fspx/fspx/{name}.code")))
+        .map_err(|e| format!("{name}.code: {e}"))?;
+    let spv = std::fs::read(tree.join(format!("spirv/fspx/{name}.spv")))
+        .map_err(|e| format!("{name}.spv: {e}"))?;
+    let words: Vec<u32> = spv
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let wave = if job["wave32"].as_bool().unwrap_or(false) {
+        32
+    } else {
+        64
+    };
     let module = std::sync::Arc::new(rdna2spirv::interp::Module::parse(&words)?);
     let size = crate::run::local_size(&words).ok_or("no LocalSize")?;
     let user_sgprs = job["user_sgprs"].as_u64().unwrap_or(16) as usize;
-    let threads: Vec<u64> = arr(&job["threads"]).iter().map(|v| v.as_u64().unwrap_or(1)).collect();
+    let threads: Vec<u64> = arr(&job["threads"])
+        .iter()
+        .map(|v| v.as_u64().unwrap_or(1))
+        .collect();
 
     #[cfg(feature = "gpu")]
     let dev = crate::gpu::Gpu::new()?;
@@ -352,7 +410,15 @@ pub fn synth(args: &[String]) -> Result<(), String> {
     // and is reported as a fault, not a match or a difference. By pid, so several synth runs can share the GPU
     let faults = |pid: u32| -> usize {
         std::process::Command::new("journalctl")
-            .args(["-k", "-b", "-o", "cat", "--no-pager", "--grep", &format!("Process .* pid {pid} thread")])
+            .args([
+                "-k",
+                "-b",
+                "-o",
+                "cat",
+                "--no-pager",
+                "--grep",
+                &format!("Process .* pid {pid} thread"),
+            ])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
             .unwrap_or(0)
@@ -384,7 +450,9 @@ pub fn synth(args: &[String]) -> Result<(), String> {
         // tables
         let mut tables: BTreeMap<i64, u64> = BTreeMap::new();
         for r in arr(&meta["user_sgpr_reads"]) {
-            let (Some(s), Some(kind)) = (r["sgpr"].as_i64(), r["kind"].as_str()) else { continue };
+            let (Some(s), Some(kind)) = (r["sgpr"].as_i64(), r["kind"].as_str()) else {
+                continue;
+            };
             if (s as usize) >= user_sgprs {
                 continue;
             }
@@ -401,7 +469,9 @@ pub fn synth(args: &[String]) -> Result<(), String> {
                 }
                 "ptr64_hi" => {}
                 "vsharp" | "tsharp" | "ssharp" => {
-                    return Err(format!("descriptor in user SGPR s{s} ({kind}): not built yet"));
+                    return Err(format!(
+                        "descriptor in user SGPR s{s} ({kind}): not built yet"
+                    ));
                 }
                 _ => {}
             }
@@ -413,9 +483,16 @@ pub fn synth(args: &[String]) -> Result<(), String> {
             }
             let r = slot["sgpr"].as_i64().unwrap_or(-1);
             let Some(&t) = tables.get(&r) else { continue };
-            let kinds: Vec<String> = arr(&slot["kinds"]).iter().filter_map(|k| k.as_str().map(String::from)).collect();
+            let kinds: Vec<String> = arr(&slot["kinds"])
+                .iter()
+                .filter_map(|k| k.as_str().map(String::from))
+                .collect();
             let bytes = extent(r);
-            let stride = if kinds.iter().any(|k| k == "tsharp") { 32 } else { 16 };
+            let stride = if kinds.iter().any(|k| k == "tsharp") {
+                32
+            } else {
+                16
+            };
             // a pool of eight descriptors repeated over the array: one image or buffer per entry would not fit
             let pool: Vec<Vec<u32>> = (0..8)
                 .map(|n| {
@@ -429,7 +506,10 @@ pub fn synth(args: &[String]) -> Result<(), String> {
                     }
                 })
                 .collect();
-            for (n, o) in (0..bytes.saturating_sub(stride - 1)).step_by(stride as usize).enumerate() {
+            for (n, o) in (0..bytes.saturating_sub(stride - 1))
+                .step_by(stride as usize)
+                .enumerate()
+            {
                 for (i, v) in pool[n % pool.len()].iter().enumerate() {
                     env.put(t + o + 4 * i as u64, *v);
                 }
@@ -438,14 +518,24 @@ pub fn synth(args: &[String]) -> Result<(), String> {
         for slot in arr(&meta["table_slots"]) {
             let r = slot["sgpr"].as_i64().unwrap_or(-1);
             let Some(&t) = tables.get(&r) else { continue };
-            let Some(o) = slot["offset"].as_u64() else { continue };
-            let ops: Vec<String> = arr(&slot["ops"]).iter().filter_map(|k| k.as_str().map(String::from)).collect();
+            let Some(o) = slot["offset"].as_u64() else {
+                continue;
+            };
+            let ops: Vec<String> = arr(&slot["ops"])
+                .iter()
+                .filter_map(|k| k.as_str().map(String::from))
+                .collect();
             let label = format!("s{r}+{o:#x}");
             let w: Vec<u32> = match slot["kind"].as_str() {
                 Some("vsharp") => env.vsharp(label).to_vec(),
                 Some("tsharp") => {
-                    let dim = arr(&slot["dims"]).first().and_then(|d| d.as_u64()).unwrap_or(1) as u8;
-                    let sampled = ops.iter().any(|o| o.contains("sample") || o.contains("gather"));
+                    let dim = arr(&slot["dims"])
+                        .first()
+                        .and_then(|d| d.as_u64())
+                        .unwrap_or(1) as u8;
+                    let sampled = ops
+                        .iter()
+                        .any(|o| o.contains("sample") || o.contains("gather"));
                     env.tsharp(dim, sampled, label).to_vec()
                 }
                 Some("ssharp") => {
@@ -479,7 +569,12 @@ pub fn synth(args: &[String]) -> Result<(), String> {
         // shader did for minutes in the 12-05 dry sweep) makes the seed unsafe; its thread is left to the process exit
         let gated = {
             let (tx, rx) = std::sync::mpsc::channel();
-            let (m, p, b, im) = (module.clone(), push.clone(), before.clone(), env.images.clone());
+            let (m, p, b, im) = (
+                module.clone(),
+                push.clone(),
+                before.clone(),
+                env.images.clone(),
+            );
             let m: std::sync::Arc<rdna2spirv::interp::Module> = m;
             std::thread::spawn(move || {
                 let _ = tx.send(gate(&m, size, wave, groups, &p, &b, &im));
@@ -530,25 +625,44 @@ pub fn synth(args: &[String]) -> Result<(), String> {
             std::fs::write(dir.join("job.txt"), j).map_err(|e| e.to_string())?;
             std::fs::write(dir.join("pages.bin"), &blob).map_err(|e| e.to_string())?;
             std::fs::write(dir.join("code.bin"), &code).map_err(|e| e.to_string())?;
-            let launcher = std::env::var("RDC_ORACLE_BIN").unwrap_or_else(|_| "hw_replay_drm".into());
-            let node = std::env::var("RDC_DRM_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+            let launcher =
+                std::env::var("RDC_ORACLE_BIN").unwrap_or_else(|_| "hw_replay_drm".into());
+            let node =
+                std::env::var("RDC_DRM_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
             let child = std::process::Command::new(&launcher)
                 .arg(&dir)
                 .arg(&node)
-                .env("RDC_ORACLE_TIMEOUT_MS", std::env::var("RDC_ORACLE_TIMEOUT_MS").unwrap_or("10000".into()))
+                .env(
+                    "RDC_ORACLE_TIMEOUT_MS",
+                    std::env::var("RDC_ORACLE_TIMEOUT_MS").unwrap_or("10000".into()),
+                )
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("{launcher}: {e}"))?;
             console_pid = child.id();
-            let out = child.wait_with_output().map_err(|e| format!("{launcher}: {e}"))?;
+            let out = child
+                .wait_with_output()
+                .map_err(|e| format!("{launcher}: {e}"))?;
             if !out.status.success() {
-                println!("seed {seed}: console code failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                println!(
+                    "seed {seed}: console code failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
                 continue;
             }
             let bytes = std::fs::read(dir.join("pages_out.bin")).map_err(|e| e.to_string())?;
             let _ = std::fs::remove_dir_all(&dir);
-            before.keys().enumerate().map(|(i, &p)| (p, bytes[i * PAGE as usize..(i + 1) * PAGE as usize].to_vec())).collect::<BTreeMap<u64, Vec<u8>>>()
+            before
+                .keys()
+                .enumerate()
+                .map(|(i, &p)| {
+                    (
+                        p,
+                        bytes[i * PAGE as usize..(i + 1) * PAGE as usize].to_vec(),
+                    )
+                })
+                .collect::<BTreeMap<u64, Vec<u8>>>()
         };
 
         // the translation on the GPU, heap base 0
@@ -567,7 +681,9 @@ pub fn synth(args: &[String]) -> Result<(), String> {
             }
         };
         let Some(translated) = translated else {
-            println!("seed {seed}: console ran; build with --features gpu to compare the translation");
+            println!(
+                "seed {seed}: console ran; build with --features gpu to compare the translation"
+            );
             continue;
         };
 
@@ -589,7 +705,10 @@ pub fn synth(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        let (console_faults, translated_faults) = (faults(console_pid), faults(me).saturating_sub(faults_before));
+        let (console_faults, translated_faults) = (
+            faults(console_pid),
+            faults(me).saturating_sub(faults_before),
+        );
         if console_faults + translated_faults > 0 {
             println!(
                 "seed {seed}: fault (console {console_faults}, translated {translated_faults} GPU page faults): not compared"
@@ -646,15 +765,20 @@ fn gate(
         }));
         cfg.images = Some(Box::new(images.clone()));
         let mut run = Run::new(module, cfg);
-        run.run().map_err(|e| format!("group {g}: interpreter: {e}"))?;
+        run.run()
+            .map_err(|e| format!("group {g}: interpreter: {e}"))?;
         if let Some((&a, _)) = run.unmapped.borrow().iter().next() {
             return Err(format!("group {g}: reads unmapped {a:#x}"));
         }
         if let Some(&a) = run.reads.borrow().keys().find(|&&a| !mapped(a)) {
-            return Err(format!("group {g}: reads {a:#x} outside the synthesized memory"));
+            return Err(format!(
+                "group {g}: reads {a:#x} outside the synthesized memory"
+            ));
         }
         if let Some(&a) = run.writes.borrow().iter().find(|&&a| !mapped(a)) {
-            return Err(format!("group {g}: writes {a:#x} outside the synthesized memory"));
+            return Err(format!(
+                "group {g}: writes {a:#x} outside the synthesized memory"
+            ));
         }
     }
     Ok(())

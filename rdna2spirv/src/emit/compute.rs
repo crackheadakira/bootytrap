@@ -12,6 +12,11 @@ use crate::spirv::enums::{
 };
 use crate::structurize::{Graph, Merge, Origin, Term};
 
+/// DEBUG address check (Lower::addr_guard): the GPU window's console VAs end near 76 GiB; the debug page is the top of
+/// the runtime's arena range (runtime BOOTYTRAP_ADDR_CHECK reserves it)
+pub(super) const ADDR_CHECK_LIMIT: u64 = 0x12_f000_0000;
+pub(super) const ADDR_CHECK_PAGE: u64 = 0xffbf_0000;
+
 pub(super) const PC_END: u32 = u32::MAX;
 
 /// MODE.FP_ROUND[3:2] as the program last wrote it: 0 nearest even, 3 toward zero
@@ -178,6 +183,14 @@ pub struct Lower<'a> {
 
     /// Function-scope variables beyond the registers, with their initial value
     pub(super) fn_vars: Vec<(Id, Id, Option<Id>)>,
+    /// A spill slot per (VGPR, constant lane) that a v_writelane names: its value and whether the last write to the
+    /// VGPR was that v_writelane (lane_slots_setup). The console's v_writelane / v_readlane act for the wave whatever
+    /// EXEC holds; a cross-lane read from a lane not running here is undefined in SPIR-V
+    pub(super) lane_slots: HashMap<(u8, u32), (Id, Id)>,
+    pub(super) slot_regs: HashSet<u8>,
+    pub(super) in_writelane: bool,
+    /// The console byte offset of the instruction being lowered (DEBUG address check)
+    pub(super) cur_pc: usize,
     pub(super) uses_code_base: bool,
     pub(super) code_start: u32,
 }
@@ -457,6 +470,10 @@ pub fn compute_module(
         geo: src.gs.clone().map(super::geometry::Geo::new),
         mesh: src.ms.clone().map(|ms| super::mesh::Mesh::new(ms, p)),
         fn_vars: Vec::new(),
+        lane_slots: HashMap::new(),
+        slot_regs: HashSet::new(),
+        in_writelane: false,
+        cur_pc: 0,
         uses_code_base: false,
         code_start: src.code_start,
         bit_src: HashMap::new(),
@@ -473,6 +490,9 @@ pub fn compute_module(
         .flat_map(|&b| p.blocks[b].preds.iter().copied().filter(move |&q| q < b))
         .collect();
     l.join_preds.extend(preds);
+    if std::env::var_os("RDNA2SPIRV_NO_LANE_SLOTS").is_none() {
+        l.lane_slots_setup(p);
+    }
     if !emulate && !super::raw_descriptors() {
         l.desc_wanted_setup(p);
         l.desc_hoist_setup(p);
@@ -710,7 +730,9 @@ impl Lower<'_> {
         self.m.member_decorate(st, 0, Decoration::Offset, &[0]);
         self.m.member_decorate(st, 0, Decoration::NonWritable, &[]);
         let block = self.m.pointer(StorageClass::PhysicalStorageBuffer, st);
-        let word = self.m.pointer(StorageClass::PhysicalStorageBuffer, self.t.uint);
+        let word = self
+            .m
+            .pointer(StorageClass::PhysicalStorageBuffer, self.t.uint);
         self.smem_view = Some((block, word));
         (block, word)
     }
@@ -938,6 +960,17 @@ impl Lower<'_> {
     }
 
     pub fn set(&mut self, r: Reg, x: Id) {
+        // any other write to a spill VGPR: its slots no longer hold what the lane does
+        if let Reg::V(v) = r
+            && !self.in_writelane
+            && self.slot_regs.contains(&v)
+        {
+            let no = self.m.constant_bool(false);
+            let valid: Vec<Id> = self.lane_slots.iter().filter(|((rr, _), _)| *rr == v).map(|(_, &(_, ok))| ok).collect();
+            for ok in valid {
+                self.m.emit(Op::Store, &[ok, no]);
+            }
+        }
         let var = self.reg_var(r);
         self.m.emit(Op::Store, &[var, x]);
         self.cache.insert(r, x);
@@ -1055,9 +1088,17 @@ impl Lower<'_> {
         // (half_wave) or the subgroup is emulated: there the bit is computed per lane
         if self.emu.is_none() && !self.half_wave && !super::arith_lane_bits() {
             let z = self.u(0);
-            let words = self.m.value(Op::CompositeConstruct, self.t.v4uint, &[lo, hi.unwrap_or(z), z, z]);
+            let words = self.m.value(
+                Op::CompositeConstruct,
+                self.t.v4uint,
+                &[lo, hi.unwrap_or(z), z, z],
+            );
             let scope = self.u(Scope::Subgroup.word());
-            return self.m.value(Op::GroupNonUniformInverseBallot, self.t.bool, &[scope, words]);
+            return self.m.value(
+                Op::GroupNonUniformInverseBallot,
+                self.t.bool,
+                &[scope, words],
+            );
         }
         let lane = self.lane_index();
         let word = match hi {
@@ -1352,7 +1393,9 @@ impl Lower<'_> {
             })
             .collect();
         let v2 = self.m.vector(self.t.uint, 2);
-        let pair = self.m.value(Op::CompositeConstruct, v2, &[words[0], words[1]]);
+        let pair = self
+            .m
+            .value(Op::CompositeConstruct, v2, &[words[0], words[1]]);
         let base = self.m.value(Op::Bitcast, self.t.ulong, &[pair]);
         self.heap_base = Some(base);
         if !self.join_preds.is_empty() {
@@ -1592,7 +1635,12 @@ impl Lower<'_> {
     /// select per write: guarded, writing VGPRs only (no mask, carry, SCC or EXEC result, which every lane must see),
     /// none of them reading other lanes (DPP, lane reads and writes, LDS, images with derivatives), no discard or
     /// whole-wave section among them; waits and nops pass. EXEC is not written in the run, so one test holds for all
-    fn guarded_run(&self, b: usize, i: usize, sections: &HashMap<usize, victory_shader::emit::wave::Section>) -> usize {
+    fn guarded_run(
+        &self,
+        b: usize,
+        i: usize,
+        sections: &HashMap<usize, victory_shader::emit::wave::Section>,
+    ) -> usize {
         use victory_shader::gfx10::Fields;
         if super::select_guards()
             || self.emu.is_some()
@@ -1631,7 +1679,10 @@ impl Lower<'_> {
             k += 1;
         }
         // a run of only waits is nothing to group
-        if insts[i..k].iter().all(|x| matches!(x.fields, Fields::Sopp { .. })) {
+        if insts[i..k]
+            .iter()
+            .all(|x| matches!(x.fields, Fields::Sopp { .. }))
+        {
             return i;
         }
         k
@@ -1647,6 +1698,7 @@ impl Lower<'_> {
         let mut i = 0;
         while i < insts.len() {
             let inst = &insts[i];
+            self.cur_pc = inst.machine.offset;
             if self.frag.is_some() && self.st.discards.contains_key(&(b, i)) {
                 self.discard();
             }
@@ -1745,6 +1797,94 @@ impl Lower<'_> {
             };
             let merged = self.m.value(Op::Select, ty, &[any, shared, x]);
             self.set(r, merged);
+        }
+    }
+
+    /// DEBUG (RDNA2SPIRV_ADDR_CHECK=1 at translation, with the runtime's BOOTYTRAP_ADDR_CHECK=1): a console VA past the
+    /// GPU window is not accessed; the instruction's offset, the VA and `kind` go to the debug page at console
+    /// ADDR_CHECK_PAGE (dword 0 a count, then 16-byte records) and the access goes to VA 0 instead. Returns the VA
+    /// to use and whether it was out of the window
+    pub(super) fn addr_guard(&mut self, va: Id, kind: u32) -> (Id, Id) {
+        let no = self.m.constant_bool(false);
+        if std::env::var_os("RDNA2SPIRV_ADDR_CHECK").is_none() {
+            return (va, no);
+        }
+        let wide = self.t.ulong;
+        let limit = self.ul(ADDR_CHECK_LIMIT);
+        let bad = self.bop(Op::UGreaterThanEqual, &[va, limit]);
+        let merge = self.begin_if(bad);
+        let hb = self.heap_base();
+        let page = self.ul(ADDR_CHECK_PAGE);
+        let base = self.op(Op::IAdd, wide, &[hb, page]);
+        let pu = self.m.pointer(StorageClass::PhysicalStorageBuffer, self.t.uint);
+        let counter = self.op(Op::ConvertUToPtr, pu, &[base]);
+        let (dev, sem, one) = (self.u(1), self.u(0), self.u(1));
+        let idx = self.m.value(Op::AtomicIAdd, self.t.uint, &[counter, dev, sem, one]);
+        let cap = self.u(4000);
+        let room = self.bop(Op::ULessThan, &[idx, cap]);
+        let inner = self.begin_if(room);
+        let k16 = self.u(16);
+        let off = self.uop(Op::IMul, &[idx, k16]);
+        let off = self.uop(Op::IAdd, &[off, k16]);
+        let off64 = self.op(Op::UConvert, wide, &[off]);
+        let at = self.op(Op::IAdd, wide, &[base, off64]);
+        let lo = self.uop(Op::UConvert, &[va]);
+        let k32 = self.ul(32);
+        let hi = self.op(Op::ShiftRightLogical, wide, &[va, k32]);
+        let hi = self.uop(Op::UConvert, &[hi]);
+        let pc = self.u(self.cur_pc as u32);
+        let kd = self.u(kind);
+        for (k, w) in [pc, lo, hi, kd].into_iter().enumerate() {
+            let a = if k == 0 {
+                at
+            } else {
+                let kk = self.ul(4 * k as u64);
+                self.op(Op::IAdd, wide, &[at, kk])
+            };
+            let p = self.op(Op::ConvertUToPtr, pu, &[a]);
+            self.m.emit(Op::Store, &[p, w, crate::spirv::enums::MemoryAccess::Aligned.word(), 4]);
+        }
+        self.end_if(inner);
+        self.end_if(merge);
+        let zero = self.ul(0);
+        let safe = self.op(Op::Select, wide, &[bad, zero, va]);
+        (safe, bad)
+    }
+
+    /// The spill slots: every v_writelane with a constant lane
+    pub(super) fn lane_slots_setup(&mut self, p: &ir::Program) {
+        let mut want: Vec<(u8, u32)> = Vec::new();
+        for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+            if inst.name() != "v_writelane_b32" {
+                continue;
+            }
+            let victory_shader::gfx10::Fields::Valu(v) = &inst.fields else {
+                continue;
+            };
+            let (Some(victory_shader::gfx10::Operand::Vector { reg, .. }), Some(lane)) = (v.dst, v.src.get(1).copied())
+            else {
+                continue;
+            };
+            let Ok(id) = self.word(&lane, 0) else {
+                continue;
+            };
+            if let Some(k) = self.m.constant_value(id) {
+                let k = k & if self.wave64 { 63 } else { 31 };
+                if !want.contains(&(reg, k)) {
+                    want.push((reg, k));
+                }
+            }
+        }
+        for (reg, k) in want {
+            let (val, ok) = (self.m.id(), self.m.id());
+            let pu = self.m.pointer(StorageClass::Function, self.t.uint);
+            let pb = self.m.pointer(StorageClass::Function, self.t.bool);
+            let z = self.u(0);
+            let no = self.m.constant_bool(false);
+            self.fn_vars.push((val, pu, Some(z)));
+            self.fn_vars.push((ok, pb, Some(no)));
+            self.lane_slots.insert((reg, k), (val, ok));
+            self.slot_regs.insert(reg);
         }
     }
 
@@ -1875,7 +2015,13 @@ impl Lower<'_> {
                 .map(|ph| (ph.value, ph.reg))
                 .collect();
             if let Some(joined) = self.mask_joins.get(&succ) {
-                phis.extend(joined.iter().filter(|j| !phis.contains(j)).copied().collect::<Vec<_>>());
+                phis.extend(
+                    joined
+                        .iter()
+                        .filter(|j| !phis.contains(j))
+                        .copied()
+                        .collect::<Vec<_>>(),
+                );
             }
             for (value, reg) in phis {
                 let lo = self.get(reg);

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use half::f16;
 use rdna2spirv::interp::{Handle, ImageAccess};
 
-use crate::model::{Image, Sampler, View};
+use crate::model::{ClearColor, Image, Sampler, View};
 use crate::store::Store;
 
 #[derive(Default, Clone, Debug)]
@@ -514,6 +514,7 @@ impl Images {
             mag: filter(s[2] >> 20),
             min: filter(s[2] >> 22),
             mip: (mip == 2) as u32,
+            compare: (s[0] >> 12) & 7,
             address: [
                 clamp_mode(s[0] & 7),
                 clamp_mode((s[0] >> 3) & 7),
@@ -691,6 +692,60 @@ impl Images {
         self.touched.lock().unwrap().insert(id);
     }
 
+    /// Apply a captured vkCmdClearColorImage to the interpreter's linear image copy.
+    pub fn clear_color(&self, clear: &ClearColor) {
+        let Some(image) = self.store.frame.images.get(&clear.image) else {
+            return;
+        };
+        let Some((bpp, kind, _)) = format_info(image.format) else {
+            self.unsupported
+                .lock()
+                .unwrap()
+                .insert(format!("clear image format {}", image.format));
+            return;
+        };
+        if block_bytes(image.format).is_some() {
+            self.unsupported.lock().unwrap().insert(format!(
+                "clear block-compressed image format {}",
+                image.format
+            ));
+            return;
+        }
+        let color = if matches!(kind, 2 | 3) {
+            clear.uint
+        } else {
+            clear.float
+        };
+        let mut texel = vec![0u8; bpp];
+        encode(image.format, color, &mut texel);
+        let data = self.image_data(clear.image, image);
+        let mut data = data.write().unwrap();
+        let levels = clear
+            .level_count
+            .min(image.mips.saturating_sub(clear.base_mip))
+            .max(1);
+        let layers = clear
+            .layer_count
+            .min(image.layers.saturating_sub(clear.base_layer))
+            .max(1);
+        for layer in clear.base_layer..clear.base_layer.saturating_add(layers) {
+            for mip in clear.base_mip..clear.base_mip.saturating_add(levels) {
+                let (off, extent) = Self::subresource(image, layer, mip);
+                let len = (extent[0] as usize)
+                    .saturating_mul(extent[1] as usize)
+                    .saturating_mul(extent[2] as usize)
+                    .saturating_mul(bpp);
+                if off.saturating_add(len) > data.len() {
+                    continue;
+                }
+                for dst in data[off..off + len].chunks_exact_mut(bpp) {
+                    dst.copy_from_slice(&texel);
+                }
+            }
+        }
+        self.touched.lock().unwrap().insert(clear.image);
+    }
+
     fn view(&self, h: &Handle) -> Option<(u64, &'static View, &'static Image)> {
         self.used_images
             .lock()
@@ -765,7 +820,7 @@ impl Images {
             .clone()
     }
 
-    // an in-place image without a snapshot: its console-tiled bytes from memory, detiled (one 2D level, one layer)
+    // an in-place image without a snapshot: console-tiled bytes from memory, detiled per layer
     fn read_in_place(&self, image: &Image, out: &mut [u8]) {
         let f = self.store.frame;
         let Some(addr) = f.image_address(image) else {
@@ -784,9 +839,7 @@ impl Images {
         };
         let w = image.extent[0].div_ceil(block) as usize;
         let h = image.extent[1].div_ceil(block) as usize;
-        let Some(t) =
-            tiling.filter(|_| image.mips <= 1 && image.layers <= 1 && image.extent[2] <= 1)
-        else {
+        let Some(t) = tiling.filter(|_| image.mips <= 1 && image.extent[2] <= 1) else {
             self.unsupported.lock().unwrap().insert(format!(
                 "in-place image swizzle {mode} {:?} mips {} layers {}",
                 image.extent, image.mips, image.layers
@@ -795,16 +848,23 @@ impl Images {
         };
         let tiles_x = w.div_ceil(t.width);
         let tiled = tiles_x * h.div_ceil(t.height) << t.bits;
-        let words: Vec<u32> = (0..tiled as u64 / 4)
-            .map(|i| self.store.word(addr + 4 * i).unwrap_or(0))
-            .collect();
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        for y in 0..h {
-            for x in 0..w {
-                let src = t.address(x, y, tiles_x);
-                let dst = (y * w + x) * element;
-                if src + element <= bytes.len() && dst + element <= out.len() {
-                    out[dst..dst + element].copy_from_slice(&bytes[src..src + element]);
+        for layer in 0..image.layers.max(1) {
+            let (layer_off, _) = Self::subresource(image, layer, 0);
+            let words: Vec<u32> = (0..tiled as u64 / 4)
+                .map(|i| {
+                    self.store
+                        .word(addr + layer_off as u64 + 4 * i)
+                        .unwrap_or(0)
+                })
+                .collect();
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            for y in 0..h {
+                for x in 0..w {
+                    let src = t.address(x, y, tiles_x);
+                    let dst = layer_off + (y * w + x) * element;
+                    if src + element <= bytes.len() && dst + element <= out.len() {
+                        out[dst..dst + element].copy_from_slice(&bytes[src..src + element]);
+                    }
                 }
             }
         }
@@ -1035,6 +1095,104 @@ impl ImageAccess for Images {
                 .add(out.map(f32::from_bits));
         }
         out
+    }
+
+    fn sample_dref(&self, h: &Handle, coord: &[f32], lod: f32, reference: f32) -> u32 {
+        let Some((id, view, image)) = self.view(h) else {
+            return 0.0f32.to_bits();
+        };
+        let sampler = self.sampler(h);
+        let compare = sampler.map_or(0, |s| s.compare);
+        let compare_texel = |depth: f32| -> f32 {
+            let pass = match compare {
+                0 => false,
+                1 => reference < depth,
+                2 => reference == depth,
+                3 => reference <= depth,
+                4 => reference > depth,
+                5 => reference != depth,
+                6 => reference >= depth,
+                7 => true,
+                _ => false,
+            };
+            if pass { 1.0 } else { 0.0 }
+        };
+        let (n, arrayed) = Self::axes(view);
+        let layer = if arrayed {
+            view.base_layer
+                + (coord.get(n).copied().unwrap_or(0.0).round().max(0.0) as u32)
+                    .min(view.layers.max(1) - 1)
+        } else {
+            view.base_layer
+        };
+        let mips = view.mips.max(1);
+        let lod = if lod.is_finite() { lod.max(0.0) } else { 0.0 };
+        let mip_linear = sampler.is_some_and(|s| s.mip == 1);
+        let levels: Vec<(u32, f32)> =
+            if mip_linear && lod.fract() > 0.0 && (lod.floor() as u32) + 1 < mips {
+                let m = lod.floor() as u32;
+                vec![(m, 1.0 - lod.fract()), (m + 1, lod.fract())]
+            } else {
+                vec![(((lod + 0.5).floor() as u32).min(mips - 1), 1.0)]
+            };
+        let linear = sampler.is_some_and(|s| s.mag == 1 || s.min == 1);
+        let address = sampler.map(|s| s.address).unwrap_or([2; 3]);
+        let mut acc = 0.0f32;
+        for (m, wm) in levels {
+            let mip = view.base_mip + m;
+            let (_, extent) = Self::subresource(image, layer, mip);
+            let mut axes: Vec<Vec<(i64, f32)>> = Vec::new();
+            for k in 0..n {
+                let c = coord.get(k).copied().unwrap_or(0.0);
+                let c = if c.is_finite() { c } else { 0.0 };
+                let size = extent[k] as i64;
+                if linear {
+                    let u = c * size as f32 - 0.5;
+                    let i0 = u.floor();
+                    let f = u - i0;
+                    axes.push(vec![(i0 as i64, 1.0 - f), (i0 as i64 + 1, f)]);
+                } else {
+                    axes.push(vec![((c * size as f32).floor() as i64, 1.0)]);
+                }
+            }
+            while axes.len() < 3 {
+                axes.push(vec![(0, 1.0)]);
+            }
+            for &(x, wx) in &axes[0] {
+                for &(y, wy) in &axes[1] {
+                    for &(z, wz) in &axes[2] {
+                        let weight = wx * wy * wz * wm;
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let p = [x, y, z];
+                        let mut q = [0i64; 3];
+                        let mut inside = true;
+                        for k in 0..3 {
+                            match wrap(p[k], extent[k] as i64, address[k]) {
+                                Some(v) => q[k] = v,
+                                None => inside = false,
+                            }
+                        }
+                        let depth = if inside {
+                            f32::from_bits(
+                                self.texel(id, image, view, layer, mip, q[0], q[1], q[2])[0],
+                            )
+                        } else {
+                            0.0
+                        };
+                        acc += weight * compare_texel(depth);
+                    }
+                }
+            }
+        }
+        self.read
+            .lock()
+            .unwrap()
+            .entry((id, view.format))
+            .or_insert_with(Written::new)
+            .add([acc; 4]);
+        acc.to_bits()
     }
 
     fn fetch(&self, h: &Handle, coord: &[i64], lod: u32) -> [u32; 4] {
@@ -1268,6 +1426,9 @@ pub struct Shared(pub Arc<Images>);
 impl ImageAccess for Shared {
     fn sample(&self, h: &Handle, coord: &[f32], lod: f32) -> [u32; 4] {
         self.0.sample(h, coord, lod)
+    }
+    fn sample_dref(&self, h: &Handle, coord: &[f32], lod: f32, reference: f32) -> u32 {
+        self.0.sample_dref(h, coord, lod, reference)
     }
     fn fetch(&self, h: &Handle, coord: &[i64], lod: u32) -> [u32; 4] {
         self.0.fetch(h, coord, lod)

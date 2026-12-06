@@ -1220,6 +1220,7 @@ pub(super) fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
         }
     };
     let full = l.op(Op::IAdd, wide, &[addr, off64]);
+    let (full, _) = l.addr_guard(full, 2);
     let hb = l.heap_base();
     let host = l.op(Op::IAdd, wide, &[hb, full]);
     // Read-only and, unless glc, not volatile, like the console's scalar cache (not coherent with this dispatch's
@@ -1227,7 +1228,11 @@ pub(super) fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     let (ptr_block, ptr_uint) = l.smem_view();
     let ptr = l.op(Op::ConvertUToPtr, ptr_block, &[host]);
     let access = crate::spirv::enums::MemoryAccess::Aligned.word()
-        | if l.coherent_load { crate::spirv::enums::MemoryAccess::Volatile.word() } else { 0 };
+        | if l.coherent_load {
+            crate::spirv::enums::MemoryAccess::Volatile.word()
+        } else {
+            0
+        };
     let load = |l: &mut Lower, idx: Id| -> Id {
         let zero = l.u(0);
         let p = l.op(Op::AccessChain, ptr_uint, &[ptr, zero, idx]);
@@ -1282,10 +1287,22 @@ fn s_buffer_load(
             let m = (n - c).min(4);
             let k = l.u(u32::from(c) * 4);
             let off = l.uop(Op::IAdd, &[at, k]);
-            let ty = if m == 1 { l.t.uint } else { l.m.vector(l.t.uint, u32::from(m)) };
-            let r = l.op(Op::ExtInst, ty, &[set, super::bvh::S_BUFFER_LOAD, desc, off]);
+            let ty = if m == 1 {
+                l.t.uint
+            } else {
+                l.m.vector(l.t.uint, u32::from(m))
+            };
+            let r = l.op(
+                Op::ExtInst,
+                ty,
+                &[set, super::bvh::S_BUFFER_LOAD, desc, off],
+            );
             for i in 0..m {
-                let mut x = if m == 1 { r } else { l.m.value(Op::CompositeExtract, l.t.uint, &[r, u32::from(i)]) };
+                let mut x = if m == 1 {
+                    r
+                } else {
+                    l.m.value(Op::CompositeExtract, l.t.uint, &[r, u32::from(i)])
+                };
                 if let Some(w) = wrapped {
                     let z = l.u(0);
                     x = l.select_u(w, z, x);
@@ -1499,7 +1516,10 @@ impl Lower<'_> {
         if ftz32() {
             // min(|a|, |b|) == 0 ? 0 : a * b, the shape Mesa folds into fmulz (nir_opt_algebraic.py), which ACO
             // emits as v_mul_legacy_f32 itself
-            let (fa, fb) = (self.ext(self.t.float, Glsl::FAbs, &[a]), self.ext(self.t.float, Glsl::FAbs, &[b]));
+            let (fa, fb) = (
+                self.ext(self.t.float, Glsl::FAbs, &[a]),
+                self.ext(self.t.float, Glsl::FAbs, &[b]),
+            );
             let lo = self.ext(self.t.float, Glsl::FMin, &[fa, fb]);
             let zero = self.bop(Op::FOrdEqual, &[lo, z]);
             return self.op(Op::Select, self.t.float, &[zero, z, m]);

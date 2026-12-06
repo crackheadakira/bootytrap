@@ -418,13 +418,29 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
         store.window_base()
     );
 
+    // Applying every prior clear is not equivalent to replaying the intervening frame: a later draw/dispatch may
+    // have overwritten that image before our selected chunk. Opt in only for image IDs whose captured clear is known
+    // to be the correct starting state (comma-separated decimal IDs).
+    let replay_clear_images: std::collections::BTreeSet<u64> = std::env::var("RDC_CLEAR_IMAGES")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
     for &at in &o.dispatches {
         // RDC_RERUN=1: chunks before the loaded state run again on top of it (an experiment, out of frame order)
         if at <= last && o.load.is_some() && !std::env::var("RDC_RERUN").is_ok_and(|v| v == "1") {
             println!("chunk {at} is before the loaded state (after chunk {last}): skipped");
             continue;
         }
-        sync_writes(frame, &gpu, last, at);
+        let prior = last;
+        sync_writes(frame, &gpu, prior, at);
+        for clear in frame
+            .clear_colors
+            .iter()
+            .filter(|c| prior < c.at && c.at < at && replay_clear_images.contains(&c.image))
+        {
+            images.clear_color(clear);
+        }
         last = at;
         if let Some(d) = frame.draws.iter().find(|d| d.at == at) {
             images.written.lock().unwrap().clear();
@@ -673,12 +689,26 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
                 }
             }
         }
-        // the console code runs every group: pages known only from a sample of them leave its other reads unmapped
+        // The console shader needs the original grid so group IDs and NumWorkgroups retain capture semantics. When
+        // replay selected only some groups, compare only their writes even though the console oracle runs the full grid.
         let whole = lo == 0 && hi.min(total) >= total;
-        if o.oracle.is_some() && gpu_ok && !whole {
-            println!("  console code skipped: the interpreter ran groups {lo}..{hi} of {total}");
+        let partial_oracle = !whole && o.groups.is_some() && !stores.is_empty();
+        if o.oracle.is_some() && gpu_ok && !whole && !partial_oracle {
+            println!(
+                "  console code skipped: the interpreter ran groups {lo}..{} of {total}",
+                hi.min(total)
+            );
         }
-        if let Some(dir) = o.oracle.as_ref().filter(|_| gpu_ok && whole) {
+        if o.oracle.is_some() && gpu_ok && partial_oracle {
+            println!(
+                "  console oracle runs the full grid; comparing only addresses written by the selected interpreter groups"
+            );
+        }
+        if let Some(dir) = o
+            .oracle
+            .as_ref()
+            .filter(|_| gpu_ok && (whole || partial_oracle))
+        {
             match compare_with_console(
                 dir,
                 &store,
@@ -693,6 +723,7 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
                 translated.as_ref(),
                 shader_names.get(&at).map(String::as_str),
                 &images,
+                (!whole).then_some(&stores),
             ) {
                 Ok(result) => {
                     if o.sweep {
@@ -1016,7 +1047,12 @@ fn compare_on_gpu(
         })
         .collect();
     if std::env::var("RDC_GPU_DRY").is_ok_and(|v| v == "1") {
-        let below_heap: Vec<u64> = pages.keys().copied().filter(|&p| p < heap).take(4).collect();
+        let below_heap: Vec<u64> = pages
+            .keys()
+            .copied()
+            .filter(|&p| p < heap)
+            .take(4)
+            .collect();
         println!(
             "  translated GPU dry run: no dispatch submitted; {} pages (raw image descriptors: {}, below heap: {:x?})",
             pages.len(),
@@ -1504,6 +1540,7 @@ fn compare_with_console(
     translated: Option<&std::collections::BTreeMap<u64, Vec<u8>>>,
     name_hint: Option<&str>,
     images: &Images,
+    only: Option<&std::collections::BTreeSet<u64>>,
 ) -> Result<ConsoleResult, String> {
     const PAGE: u64 = 65536;
     let name = name_hint
@@ -1675,8 +1712,13 @@ fn compare_with_console(
             if alias == 0 || primary_pages.contains_key(&alias) {
                 continue;
             }
-            if aliases.insert(alias, i as u64).is_some_and(|old| old != i as u64) {
-                return Err(format!("two captured pages collide at descriptor alias {alias:#x}"));
+            if aliases
+                .insert(alias, i as u64)
+                .is_some_and(|old| old != i as u64)
+            {
+                return Err(format!(
+                    "two captured pages collide at descriptor alias {alias:#x}"
+                ));
             }
         }
     }
@@ -1747,6 +1789,11 @@ fn compare_with_console(
     for (i, (p, bytes)) in pages.iter().enumerate() {
         for k in 0..(PAGE / 4) as usize {
             let a = p + 4 * k as u64;
+            if only.is_some_and(|set| {
+                !set.contains(&a) && !(0..4).any(|byte| image_writes.contains_key(&(a + byte)))
+            }) {
+                continue;
+            }
             let at = i * PAGE as usize + 4 * k;
             let console = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
             let before_v = u32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap());
@@ -1811,6 +1858,11 @@ fn compare_with_console(
     for (i, (p, bytes)) in pages.iter().enumerate() {
         for k in 0..(PAGE / 4) as usize {
             let a = p + 4 * k as u64;
+            if only.is_some_and(|set| {
+                !set.contains(&a) && !(0..4).any(|byte| image_writes.contains_key(&(a + byte)))
+            }) {
+                continue;
+            }
             let at = i * PAGE as usize + 4 * k;
             let console = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
             let before_v = u32::from_le_bytes(bytes[4 * k..4 * k + 4].try_into().unwrap());

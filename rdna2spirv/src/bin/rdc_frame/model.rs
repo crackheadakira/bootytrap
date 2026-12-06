@@ -43,6 +43,7 @@ pub struct Sampler {
     pub min: u32,
     pub mip: u32,
     pub address: [u32; 3],
+    pub compare: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,6 +107,18 @@ pub struct Write {
 }
 
 #[derive(Clone, Debug)]
+pub struct ClearColor {
+    pub at: u64,
+    pub image: u64,
+    pub float: [u32; 4],
+    pub uint: [u32; 4],
+    pub base_mip: u32,
+    pub level_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
+}
+
+#[derive(Clone, Debug)]
 pub struct Dispatch {
     pub at: u64,
     pub pipeline: u64,
@@ -159,6 +172,7 @@ pub struct Frame {
     pub module_wave: HashMap<u64, u32>, // shader module -> required subgroup size of the stage it was created with
     pub module_code: HashMap<u64, u64>, // shader module -> buffer index of its SPIR-V
     pub writes: Vec<Write>,
+    pub clear_colors: Vec<ClearColor>,
     pub dispatches: Vec<Dispatch>,
     pub draws: Vec<Draw>,
     // graphics pipelines: (stage, module) of its own, its libraries, whether a blend is on
@@ -274,6 +288,7 @@ impl Frame {
                                 n(&c, "CreateInfo/addressModeV") as u32,
                                 n(&c, "CreateInfo/addressModeW") as u32,
                             ],
+                            compare: n(&c, "CreateInfo/compareOp") as u32,
                         },
                     );
                 }
@@ -643,6 +658,41 @@ impl Frame {
                             .map(|(s, b)| (s as u32, b))
                             .collect(),
                     );
+                }
+                "vkCmdClearColorImage" => {
+                    let values = |suffix: &str| {
+                        let mut out = [0u32; 4];
+                        for (i, v) in c.all(suffix).take(4).enumerate() {
+                            out[i] = v.parse().unwrap_or(0);
+                        }
+                        out
+                    };
+                    f.clear_colors.push(ClearColor {
+                        at: c.index,
+                        image: n(&c, "image"),
+                        float: values("float32"),
+                        uint: values("uint32"),
+                        base_mip: c
+                            .all("baseMipLevel")
+                            .next()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0),
+                        level_count: c
+                            .all("levelCount")
+                            .next()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(1),
+                        base_layer: c
+                            .all("baseArrayLayer")
+                            .next()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0),
+                        layer_count: c
+                            .all("layerCount")
+                            .next()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(1),
+                    });
                 }
                 _ => {}
             }
