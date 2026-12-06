@@ -683,15 +683,20 @@ impl Lower<'_> {
             }
             None => (t, fa),
         };
-        let (mut any_set, mut any_on) = (fa, fa);
+        let has_color_targets = !cols.is_empty();
+        let mut any_on = fa;
         for (mask, set) in cols {
             let s = self.m.value(Op::Load, self.t.bool, &[set]);
             let m = self.m.value(Op::Load, self.t.bool, &[mask]);
             let on = self.bop(Op::LogicalAnd, &[s, m]);
-            any_set = self.bop(Op::LogicalOr, &[any_set, s]);
             any_on = self.bop(Op::LogicalOr, &[any_on, on]);
         }
-        let col_part = self.op(Op::Select, self.t.bool, &[any_set, any_on, vm_set]);
+        // A null `done vm` export supplies no color data. In a shader with
+        // color targets, a lane that skipped every color export must not be
+        // kept alive by that null export: it would write undefined color and
+        // depth. Use the VM mask as the output condition only for shaders that
+        // have no color targets, such as depth-only pixel shaders.
+        let col_part = if has_color_targets { any_on } else { vm_set };
         let keep = self.bop(Op::LogicalAnd, &[vm_part, col_part]);
         let (live, dead) = (self.m.id(), self.m.id());
         self.m.emit(

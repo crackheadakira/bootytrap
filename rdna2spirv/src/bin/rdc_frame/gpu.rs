@@ -213,7 +213,11 @@ impl Gpu {
         let gpu_va = |p: u64| {
             if raw_addresses {
                 let va = p.wrapping_sub(heap);
-                if va & (1 << 47) != 0 { va | 0xffff_0000_0000_0000 } else { va }
+                if va & (1 << 47) != 0 {
+                    va | 0xffff_0000_0000_0000
+                } else {
+                    va
+                }
             } else {
                 p
             }
@@ -224,7 +228,11 @@ impl Gpu {
                 return Err(format!("page {p:#x} below the heap base {heap:#x}"));
             }
             let va = gpu_va(p);
-            let base = if raw_addresses { va & !(chunk_size - 1) } else { heap + (p - heap) / chunk_size * chunk_size };
+            let base = if raw_addresses {
+                va & !(chunk_size - 1)
+            } else {
+                heap + (p - heap) / chunk_size * chunk_size
+            };
             chunks.entry(base).or_default().push((p, va));
         }
         let mut cleanup: Vec<Box<dyn FnOnce(&ash::Device)>> = Vec::new();
@@ -266,7 +274,10 @@ impl Gpu {
             // the gaps between the chunks in the PRT range: unbound sparse buffers, at most 1 GiB each, chunk-aligned
             let mut prt_buffers = 0usize;
             if let (true, Some((lo, hi))) = (raw_addresses, self.prt.get()) {
-                let (lo, hi) = (lo.div_ceil(chunk_size) * chunk_size, hi / chunk_size * chunk_size);
+                let (lo, hi) = (
+                    lo.div_ceil(chunk_size) * chunk_size,
+                    hi / chunk_size * chunk_size,
+                );
                 let mut at = lo;
                 let taken: Vec<u64> = chunks.keys().copied().collect();
                 let mut next = taken.iter().copied().filter(|&c| c >= lo).peekable();
@@ -281,8 +292,15 @@ impl Gpu {
                     // never across 4 GiB: the VA managers below and above it are separate
                     let four_gib = 1u64 << 32;
                     let boundary = if at < four_gib { four_gib } else { u64::MAX };
-                    let stop = next.peek().copied().unwrap_or(hi).min(hi).min(at + (1 << 30)).min(boundary);
-                    let mut replay = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(at);
+                    let stop = next
+                        .peek()
+                        .copied()
+                        .unwrap_or(hi)
+                        .min(hi)
+                        .min(at + (1 << 30))
+                        .min(boundary);
+                    let mut replay = vk::BufferOpaqueCaptureAddressCreateInfo::default()
+                        .opaque_capture_address(at);
                     let info = vk::BufferCreateInfo::default()
                         .size(stop - at)
                         .flags(
@@ -290,12 +308,19 @@ impl Gpu {
                                 | vk::BufferCreateFlags::SPARSE_RESIDENCY
                                 | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY,
                         )
-                        .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+                        .usage(
+                            vk::BufferUsageFlags::STORAGE_BUFFER
+                                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                        )
                         .push_next(&mut replay);
                     let b = check(unsafe { d.create_buffer(&info, None) }, "PRT buffer")
                         .map_err(|e| format!("PRT buffer at {at:#x}: {e}"))?;
                     cleanup.push(Box::new(move |d| unsafe { d.destroy_buffer(b, None) }));
-                    let got = unsafe { d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b)) };
+                    let got = unsafe {
+                        d.get_buffer_device_address(
+                            &vk::BufferDeviceAddressInfo::default().buffer(b),
+                        )
+                    };
                     if got != at {
                         return Err(format!("PRT buffer at {at:#x} placed at {got:#x}"));
                     }
@@ -305,7 +330,10 @@ impl Gpu {
             }
             if std::env::var("RDC_GPU_ADDRESS_DRY").is_ok_and(|v| v == "1") {
                 println!("  translated GPU address preflight: {prt_buffers} PRT buffers");
-                println!("  translated GPU address preflight: {} sparse chunks accepted; no pages bound and no dispatch submitted", buffers.len());
+                println!(
+                    "  translated GPU address preflight: {} sparse chunks accepted; no pages bound and no dispatch submitted",
+                    buffers.len()
+                );
                 return Err("RDC_GPU_ADDRESS_DRY requested".into());
             }
             let mt = self

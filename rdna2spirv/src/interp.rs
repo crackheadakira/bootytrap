@@ -75,6 +75,8 @@ fn vsharp_base(d: &[u32; 4]) -> u64 {
 pub trait ImageAccess {
     /// OpImageSampleExplicitLod: `coord` in normalized units (the last one the layer when arrayed)
     fn sample(&self, image: &Handle, coord: &[f32], lod: f32) -> [u32; 4];
+    /// OpImageSampleDrefExplicitLod: comparison result as an f32 bit pattern (including PCF filtering).
+    fn sample_dref(&self, image: &Handle, coord: &[f32], lod: f32, reference: f32) -> u32;
     /// OpImageFetch / OpImageRead: texel coordinates (the last one the layer when arrayed)
     fn fetch(&self, image: &Handle, coord: &[i64], lod: u32) -> [u32; 4];
     /// OpImageWrite
@@ -480,7 +482,11 @@ impl Module {
             }
             match opc {
                 op::EXT_INST_IMPORT => {
-                    let name: Vec<u8> = w[1..].iter().flat_map(|x| x.to_le_bytes()).take_while(|&b| b != 0).collect();
+                    let name: Vec<u8> = w[1..]
+                        .iter()
+                        .flat_map(|x| x.to_le_bytes())
+                        .take_while(|&b| b != 0)
+                        .collect();
                     if name == b"Bootytrap.AMD" {
                         m.bootytrap = w[0];
                     } else {
@@ -1749,6 +1755,44 @@ impl<'m> Run<'m> {
                 }
                 Ok(Some((w[1], texel(images.sample(&img, &c, lod)))))
             }
+            // OpImageSampleDrefExplicitLod: sampled image, coordinate, reference, image operands.
+            90 => {
+                let img = handle(self.get(l, w[2])?)?;
+                let mut c: Vec<f32> = scalars(self.get(l, w[3])?)
+                    .iter()
+                    .map(|&x| f32::from_bits(x as u32))
+                    .collect();
+                let reference = f32::from_bits(self.s(l, w[4])? as u32);
+                let (lod, grad, off) = operands(self, 5)?;
+                let size = images.size(&img, 0);
+                let lod = match (lod, grad) {
+                    (Some(x), _) => x,
+                    (None, Some((dx, dy))) => {
+                        let len = |d: &[f32]| {
+                            d.iter()
+                                .zip(size.iter())
+                                .map(|(v, s)| (v * *s as f32).powi(2))
+                                .sum::<f32>()
+                                .sqrt()
+                        };
+                        let rho = len(&dx).max(len(&dy));
+                        if rho > 0.0 { rho.log2() } else { 0.0 }
+                    }
+                    _ => 0.0,
+                };
+                if let Some(o) = off {
+                    let m = lod.max(0.0).round() as u32;
+                    for (k, d) in o.iter().enumerate().take(c.len()) {
+                        let n = (size.get(k).copied().unwrap_or(1) >> m).max(1) as f32;
+                        // Dref offsets are integer texel offsets at the selected mip.
+                        c[k] += *d as f32 / n;
+                    }
+                }
+                Ok(Some((
+                    w[1],
+                    Val::S(images.sample_dref(&img, &c, lod, reference) as u64),
+                )))
+            }
             // OpImageGather
             96 => {
                 let img = handle(self.get(l, w[2])?)?;
@@ -1835,9 +1879,17 @@ impl<'m> Run<'m> {
     // A dword of memory at a device address, as an OpLoad through a PhysicalStorageBuffer pointer reads it
     fn dword(&self, l: usize, addr: u64) -> Result<Val, String> {
         if self.m.uint32 == u32::MAX {
-            return Err("Bootytrap.AMD memory access in a module without a 32-bit uint type".into());
+            return Err(
+                "Bootytrap.AMD memory access in a module without a 32-bit uint type".into(),
+            );
         }
-        self.load(l, &Ptr::Psb { addr, ty: self.m.uint32 })
+        self.load(
+            l,
+            &Ptr::Psb {
+                addr,
+                ty: self.m.uint32,
+            },
+        )
     }
 
     /// Bootytrap.AMD (tools/radv/README.md): the console's buffer instructions on its own V#s, and descriptor
@@ -1864,7 +1916,13 @@ impl<'m> Run<'m> {
             Some(Ty::Vector(_, n)) => *n,
             _ => 1,
         };
-        let pack = |xs: Vec<Val>| if xs.len() == 1 { xs.into_iter().next().unwrap() } else { Val::C(xs) };
+        let pack = |xs: Vec<Val>| {
+            if xs.len() == 1 {
+                xs.into_iter().next().unwrap()
+            } else {
+                Val::C(xs)
+            }
+        };
         match w[3] {
             2 | 3 => {
                 // the image access names the T#/S# by an index; otherwise one no descriptor set slot has, so the
@@ -1873,7 +1931,11 @@ impl<'m> Run<'m> {
                 if w[3] == 2 {
                     raw.extend(words(self.get(l, w[5])?)?);
                 }
-                let index = self.cfg.images.as_ref().and_then(|i| i.raw_descriptor(&raw, w[3] == 3));
+                let index = self
+                    .cfg
+                    .images
+                    .as_ref()
+                    .and_then(|i| i.raw_descriptor(&raw, w[3] == 3));
                 Ok(Val::S(index.unwrap_or(u32::MAX) as u64))
             }
             8 => {
@@ -1887,7 +1949,11 @@ impl<'m> Run<'m> {
                 let mut out = Vec::new();
                 for k in 0..count as u64 {
                     let o = off.wrapping_add(4 * k) & !3;
-                    out.push(if o + 4 <= range { self.dword(l, base + o)? } else { Val::S(0) });
+                    out.push(if o + 4 <= range {
+                        self.dword(l, base + o)?
+                    } else {
+                        Val::S(0)
+                    });
                 }
                 Ok(pack(out))
             }
@@ -1912,9 +1978,15 @@ impl<'m> Run<'m> {
                 let records = d[2] as u64;
                 let offset = voff.wrapping_add(inst_off);
                 let in_range = |o: u64| -> bool {
-                    if stride == 0 { o.wrapping_add(4) <= records } else { vindex < records }
+                    if stride == 0 {
+                        o.wrapping_add(4) <= records
+                    } else {
+                        vindex < records
+                    }
                 };
-                let at = base.wrapping_add(vindex.wrapping_mul(stride)).wrapping_add(soff);
+                let at = base
+                    .wrapping_add(vindex.wrapping_mul(stride))
+                    .wrapping_add(soff);
                 if store {
                     let data = self.get(l, w[4])?;
                     let parts = match data {
@@ -1931,12 +2003,20 @@ impl<'m> Run<'m> {
                     }
                     return Ok(Val::Undef);
                 }
-                let format = if w[3] == 6 { konst(w[a + 6]) as u32 } else { (d[3] >> 12) & 0x7f };
+                let format = if w[3] == 6 {
+                    konst(w[a + 6]) as u32
+                } else {
+                    (d[3] >> 12) & 0x7f
+                };
                 if w[3] == 4 {
                     let mut out = Vec::new();
                     for k in 0..count as u64 {
                         let o = offset.wrapping_add(4 * k);
-                        out.push(if in_range(o) { self.dword(l, at.wrapping_add(o) & !3)? } else { Val::S(0) });
+                        out.push(if in_range(o) {
+                            self.dword(l, at.wrapping_add(o) & !3)?
+                        } else {
+                            Val::S(0)
+                        });
                     }
                     return Ok(pack(out));
                 }
@@ -1944,14 +2024,21 @@ impl<'m> Run<'m> {
                 // packed 32-bit formats: (bit offset, width) per component, R first
                 let packed: Option<([(u32, u32); 4], char)> = match format {
                     // 10_10_10_2: R in the high bits; 2_10_10_10: R in the low bits (Vulkan's A2B10G10R10)
-                    44..=49 => Some(([(22, 10), (12, 10), (2, 10), (0, 2)], b"nsuuui"[(format - 44) as usize] as char)),
-                    50..=55 => Some(([(0, 10), (10, 10), (20, 10), (30, 2)], b"nsuuui"[(format - 50) as usize] as char)),
+                    44..=49 => Some((
+                        [(22, 10), (12, 10), (2, 10), (0, 2)],
+                        b"nsuuui"[(format - 44) as usize] as char,
+                    )),
+                    50..=55 => Some((
+                        [(0, 10), (10, 10), (20, 10), (30, 2)],
+                        b"nsuuui"[(format - 50) as usize] as char,
+                    )),
                     _ => None,
                 };
                 let (comps, bits, kind) = match packed {
                     Some((_, kind)) => (4, 8, kind),
-                    None => buffer_format(format)
-                        .ok_or_else(|| format!("Bootytrap.AMD buffer format {format} is not modelled"))?,
+                    None => buffer_format(format).ok_or_else(|| {
+                        format!("Bootytrap.AMD buffer format {format} is not modelled")
+                    })?,
                 };
                 let layout: Vec<(u32, u32)> = match packed {
                     Some((l, _)) => l.to_vec(),
@@ -1961,17 +2048,27 @@ impl<'m> Run<'m> {
                 let mut raw = Vec::new();
                 for k in 0..bytes.div_ceil(4) {
                     let o = offset.wrapping_add(4 * k);
-                    raw.push(match if in_range(offset) { self.dword(l, at.wrapping_add(o) & !3)? } else { Val::S(0) } {
-                        Val::S(x) => x as u32,
-                        _ => 0,
-                    });
+                    raw.push(
+                        match if in_range(offset) {
+                            self.dword(l, at.wrapping_add(o) & !3)?
+                        } else {
+                            Val::S(0)
+                        } {
+                            Val::S(x) => x as u32,
+                            _ => 0,
+                        },
+                    );
                 }
                 let field = |c: u32| -> u64 {
                     let (bit, width) = layout[c as usize];
                     let w0 = raw.get((bit / 32) as usize).copied().unwrap_or(0) as u64;
                     (w0 >> (bit % 32)) & ((1u64 << width) - 1)
                 };
-                let one: u64 = if kind == 'u' || kind == 'i' { 1 } else { 1.0f32.to_bits() as u64 };
+                let one: u64 = if kind == 'u' || kind == 'i' {
+                    1
+                } else {
+                    1.0f32.to_bits() as u64
+                };
                 let value = |c: u32| -> u64 {
                     if c >= comps {
                         return if c == 3 { one } else { 0 };
@@ -1982,11 +2079,15 @@ impl<'m> Run<'m> {
                         'u' => x,
                         'i' => (((x << (64 - bits)) as i64) >> (64 - bits)) as u64 & 0xffff_ffff,
                         'f' if bits == 32 => x,
-                        'f' if bits == 16 => half::f16::from_bits(x as u16).to_f32().to_bits() as u64,
+                        'f' if bits == 16 => {
+                            half::f16::from_bits(x as u16).to_f32().to_bits() as u64
+                        }
                         'n' => ((x as f32) / (((1u64 << bits) - 1) as f32)).to_bits() as u64,
                         's' => {
                             let v = ((x << (64 - bits)) as i64 >> (64 - bits)) as f32;
-                            (v / (((1u64 << (bits - 1)) - 1) as f32)).max(-1.0).to_bits() as u64
+                            (v / (((1u64 << (bits - 1)) - 1) as f32))
+                                .max(-1.0)
+                                .to_bits() as u64
                         }
                         _ => x,
                     }
@@ -2004,7 +2105,87 @@ impl<'m> Run<'m> {
                 };
                 Ok(pack((0..count).map(|k| Val::S(sel(k))).collect()))
             }
-            1 => Err("Bootytrap.AMD BvhIntersectRay is not modelled (translate with the emulated BVH)".into()),
+            // BvhIntersectRay(uvec4 descriptor, uvec2 node, float extent, vec3 origin, dir, inverse dir): the node test as
+            // the hardware does it (tools/xdxr_bvh.py intersect_node, docs/bvh.md): base = descriptor bits [39:0] in
+            // 256-byte units, the node at base + (node & ~7) << 3; a box node returns its children's pointers (misses
+            // 0xffffffff, nearest first with descriptor bit 63), a triangle node t numerator, denominator and the I/J
+            // numerators. DBG_BVH=1 logs every call.
+            1 => {
+                let d = words(self.get(l, w[4])?)?;
+                let nv = scalars_of(self.get(l, w[5])?);
+                let node = nv.first().copied().unwrap_or(0) | (nv.get(1).copied().unwrap_or(0) << 32);
+                let fl = |v: u64| f32::from_bits(v as u32);
+                let extent = fl(self.s(l, w[6])?);
+                let v3 = |s: &Self, id: u32| -> Result<[f32; 3], String> {
+                    let x = scalars_of(s.get(l, id)?);
+                    Ok([fl(x[0]), fl(x[1]), fl(x[2])])
+                };
+                let (org, dir, inv) = (v3(self, w[7])?, v3(self, w[8])?, v3(self, w[9])?);
+                let base = ((((d[1] & 0xff) as u64) << 32) | d[0] as u64) << 8;
+                let addr = base.wrapping_add((node & !7) << 3) & 0xffff_ffff_ffff;
+                let kind = (node & 7) as u32;
+                let rd = |s: &Self, a: u64| -> Result<u32, String> {
+                    match s.dword(l, a)? {
+                        Val::S(x) => Ok(x as u32),
+                        _ => Err(format!("BVH node word at {a:#x} is undefined")),
+                    }
+                };
+                let out: [u32; 4] = if kind <= 3 {
+                    const VERTS: [[u64; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
+                    let mut v = [[0f32; 3]; 3];
+                    for (k, &s) in VERTS[kind as usize].iter().enumerate() {
+                        for c in 0..3 {
+                            v[k][c] = f32::from_bits(rd(self, addr + 12 * s + 4 * c as u64)?);
+                        }
+                    }
+                    let remap = (rd(self, addr + 60)? >> (8 * kind)) & 0xff;
+                    bvh_triangle(&v, org, dir, remap).map(f32::to_bits)
+                } else if kind == 4 || kind == 5 {
+                    let mut kids = [0u32; 4];
+                    let mut dist = [f32::INFINITY; 4];
+                    for i in 0..4 {
+                        kids[i] = rd(self, addr + 4 * i as u64)?;
+                        let (lo, hi) = if kind == 4 {
+                            let b = addr + 16 + 12 * i as u64;
+                            let ws = [rd(self, b)?, rd(self, b + 4)?, rd(self, b + 8)?];
+                            let h = |k: usize| {
+                                let x = (ws[k / 2] >> (16 * (k % 2))) & 0xffff;
+                                f16_to_f32(x).clamp(f32::MIN, f32::MAX)
+                            };
+                            ([h(0), h(1), h(2)], [h(3), h(4), h(5)])
+                        } else {
+                            let b = addr + 16 + 24 * i as u64;
+                            let mut f = [0f32; 6];
+                            for (k, x) in f.iter_mut().enumerate() {
+                                *x = f32::from_bits(rd(self, b + 4 * k as u64)?);
+                            }
+                            ([f[0], f[1], f[2]], [f[3], f[4], f[5]])
+                        };
+                        dist[i] = bvh_box(extent, org, dir, inv, lo, hi);
+                        if !(dist[i] != f32::INFINITY && dist[i] <= extent) {
+                            kids[i] = 0xffff_ffff;
+                        }
+                    }
+                    if d[1] >> 31 != 0 {
+                        for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+                            if dist[a] > dist[b] {
+                                dist.swap(a, b);
+                                kids.swap(a, b);
+                            }
+                        }
+                    }
+                    kids
+                } else {
+                    [f32::INFINITY.to_bits(), 1.0f32.to_bits(), 0, 0]
+                };
+                if std::env::var_os("DBG_BVH").is_some() {
+                    eprintln!(
+                        "DBG_BVH lane {l} node {node:#x} base {base:#x} addr {addr:#x} kind {kind} -> {:08x} {:08x} {:08x} {:08x}",
+                        out[0], out[1], out[2], out[3]
+                    );
+                }
+                Ok(Val::C(out.iter().map(|&x| Val::S(x as u64)).collect()))
+            }
             // WorkgroupIndex: the linear index of this workgroup (x fastest)
             9 => {
                 let (w, n) = (self.cfg.workgroup_id, self.cfg.num_workgroups);
@@ -2023,6 +2204,11 @@ impl<'m> Run<'m> {
         let out = |v: Val| Ok(Some((id, v)));
         if self.cfg.images.is_some() && !self.cfg.stub_images && (86..=107).contains(&inst.op) {
             return self.image_op(l, inst);
+        }
+        // no image access at all: an unbound image, as stub_images (reads zero, writes nothing), rather than reading
+        // the image operands' literals as ids
+        if self.cfg.images.is_none() && (86..=107).contains(&inst.op) {
+            return if inst.op == 99 { Ok(None) } else { out(self.m.zero(ty)) };
         }
         // OpDemoteToHelperInvocation, OpIsHelperInvocationEXT
         if inst.op == 5380 {
@@ -2240,7 +2426,10 @@ impl<'m> Run<'m> {
             }
             // OpFmaKHR: one rounding, as GLSL.std.450 Fma is modelled (the f32 denormal mode applies the same way)
             4427 => {
-                let args: Vec<Val> = w[2..5].iter().map(|&a| self.get(l, a)).collect::<Result<_, _>>()?;
+                let args: Vec<Val> = w[2..5]
+                    .iter()
+                    .map(|&a| self.get(l, a))
+                    .collect::<Result<_, _>>()?;
                 let (bits, _, _) = m.scalar(ty);
                 let flushes = m.ftz32 && bits == 32;
                 out(lanewise_n(&args, &mut |xs| {
@@ -2743,6 +2932,7 @@ fn has_undef(v: &Val) -> bool {
 
 fn has_result_type(o: u16) -> bool {
     match o {
+        // OpExtInst (12): a GLSL.std.450 result's type, or a compare reading it falls back to the bool result's width
         op::CONSTANT_TRUE..=op::CONSTANT_NULL
         | op::UNDEF
         | op::FUNCTION_PARAMETER
@@ -3100,11 +3290,17 @@ pub fn f32_to_f16(f: f32) -> u32 {
 // the arithmetic, logical, compare and conversion ops, lanewise
 // The GLSL.std.450 float ops an f32 denormal mode applies to: arithmetic, not abs/sign, the integer min/max/clamp
 // (38, 39, 41, 42, 44, 45) or the packing ops
-const GLSL_FLUSHED: &[u32] = &[1, 2, 3, 8, 9, 10, 13, 14, 26, 27, 28, 29, 30, 31, 32, 37, 40, 43, 46, 50, 79, 80, 81];
+const GLSL_FLUSHED: &[u32] = &[
+    1, 2, 3, 8, 9, 10, 13, 14, 26, 27, 28, 29, 30, 31, 32, 37, 40, 43, 46, 50, 79, 80, 81,
+];
 
 // An f32 denormal flushed to a zero of its sign
 fn ftz(x: u64) -> u64 {
-    if x & 0x7f80_0000 == 0 && x & 0x007f_ffff != 0 { x & 0x8000_0000 } else { x }
+    if x & 0x7f80_0000 == 0 && x & 0x007f_ffff != 0 {
+        x & 0x8000_0000
+    } else {
+        x
+    }
 }
 
 fn arith(m: &Module, o: u16, ty: u32, opnd_ty: u32, args: &[Val]) -> Result<Val, String> {
@@ -3122,17 +3318,27 @@ fn arith(m: &Module, o: u16, ty: u32, opnd_ty: u32, args: &[Val]) -> Result<Val,
             args.to_vec()
         };
         let r = arith_exact(m, o, ty, opnd_ty, &wide)?;
-        return Ok(if rfloat && rbits == 16 { map_scalars(&r, f2h) } else { r });
+        return Ok(if rfloat && rbits == 16 {
+            map_scalars(&r, f2h)
+        } else {
+            r
+        });
     }
     let flushed = m.ftz32
         && obits == 32
         && ofloat
-        && matches!(o, op::F_ADD | op::F_SUB | op::F_MUL | op::F_DIV | op::F_REM | op::F_MOD)
-            | (op::F_ORD_EQUAL..=op::F_UNORD_GREATER_THAN_EQUAL).contains(&o);
+        && matches!(
+            o,
+            op::F_ADD | op::F_SUB | op::F_MUL | op::F_DIV | op::F_REM | op::F_MOD
+        ) | (op::F_ORD_EQUAL..=op::F_UNORD_GREATER_THAN_EQUAL).contains(&o);
     if flushed {
         let args: Vec<Val> = args.iter().map(|a| map_scalars(a, ftz)).collect();
         let r = arith_exact(m, o, ty, opnd_ty, &args)?;
-        return Ok(if rfloat && rbits == 32 { map_scalars(&r, ftz) } else { r });
+        return Ok(if rfloat && rbits == 32 {
+            map_scalars(&r, ftz)
+        } else {
+            r
+        });
     }
     arith_exact(m, o, ty, opnd_ty, args)
 }
@@ -3381,4 +3587,84 @@ fn bitcast(m: &Module, ty: u32, v: &Val) -> Val {
             _ => Val::S(src[0] & mask(rbits)),
         },
     }
+}
+
+// A scalar or vector value's components as raw bits (undefined parts as 0)
+fn scalars_of(v: Val) -> Vec<u64> {
+    match v {
+        Val::S(x) => vec![x],
+        Val::C(p) => p.into_iter().map(|x| if let Val::S(x) = x { x } else { 0 }).collect(),
+        _ => vec![0],
+    }
+}
+
+// The BVH node test's box entry distance, +inf on a miss (tools/xdxr_bvh.py _box_test)
+fn bvh_box(extent: f32, org: [f32; 3], d: [f32; 3], inv: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> f32 {
+    if (0..3).any(|c| lo[c] > hi[c]) {
+        return f32::INFINITY;
+    }
+    let (mut tnear, mut tfar) = (0f32, extent);
+    for c in 0..3 {
+        if d[c] == 0.0 {
+            if org[c] < lo[c] || org[c] > hi[c] {
+                return f32::INFINITY;
+            }
+        } else {
+            let t1 = (lo[c] - org[c]) * inv[c];
+            let t2 = (hi[c] - org[c]) * inv[c];
+            tnear = tnear.max(t1.min(t2));
+            tfar = tfar.min(t1.max(t2));
+            if tfar < tnear {
+                return f32::INFINITY;
+            }
+        }
+    }
+    tnear
+}
+
+fn bvh_tie_miss(ay: f32, by: f32, cy: f32, winding: bool) -> bool {
+    if by == 0.0 && cy == 0.0 {
+        return ay > 0.0;
+    }
+    let below = by < 0.0 || (by == 0.0 && cy > 0.0);
+    below != winding
+}
+
+// The BVH node test's triangle result: t numerator, denominator, I and J numerators, or (inf, 1, 0, 0) on a miss
+// (tools/xdxr_bvh.py triangle_test, the watertight test)
+fn bvh_triangle(v: &[[f32; 3]; 3], org: [f32; 3], dir: [f32; 3], remap: u32) -> [f32; 4] {
+    let miss = [f32::INFINITY, 1.0, 0.0, 0.0];
+    let mag = dir.map(f32::abs);
+    let m = mag[0].max(mag[1]).max(mag[2]);
+    let perm = if mag[0] == m { [1, 2, 0] } else if mag[1] == m { [2, 0, 1] } else { [0, 1, 2] };
+    let sw = |p: [f32; 3]| [p[perm[0]], p[perm[1]], p[perm[2]]];
+    let dd = sw(dir);
+    let rel: Vec<[f32; 3]> = v.iter().map(|p| sw([p[0] - org[0], p[1] - org[1], p[2] - org[2]])).collect();
+    let s = |p: [f32; 3]| [p[0] * dd[2] - dd[0] * p[2], p[1] * dd[2] - dd[1] * p[2], p[2]];
+    let (a, b, c) = (s(rel[0]), s(rel[1]), s(rel[2]));
+    let u = c[0] * b[1] - c[1] * b[0];
+    let vv = a[0] * c[1] - a[1] * c[0];
+    let w = b[0] * a[1] - b[1] * a[0];
+    let t_num = u * a[2] + vv * b[2] + w * c[2];
+    let t_den = (u + vv + w) * dd[2];
+    let mut missed = (u < 0.0 || vv < 0.0 || w < 0.0) && (u > 0.0 || vv > 0.0 || w > 0.0);
+    missed |= t_den == 0.0;
+    missed |= t_num * 1f32.copysign(t_den) <= 0.0;
+    missed |= t_num.is_nan();
+    let winding = t_den > 0.0;
+    if u == 0.0 {
+        missed |= bvh_tie_miss(a[1], b[1], c[1], winding);
+    }
+    if vv == 0.0 {
+        missed |= bvh_tie_miss(b[1], c[1], a[1], winding);
+    }
+    if w == 0.0 {
+        missed |= bvh_tie_miss(c[1], a[1], b[1], winding);
+    }
+    if missed {
+        return miss;
+    }
+    let e = [u, vv, w];
+    let pick = |k: u32| if k < 3 { e[k as usize] } else { u };
+    [t_num, t_den, pick(remap & 3) * dd[2], pick((remap >> 2) & 3) * dd[2]]
 }

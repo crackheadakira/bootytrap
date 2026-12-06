@@ -53,6 +53,7 @@ impl Lower<'_> {
     }
 
     fn va_words(&mut self, va: Id) -> Id {
+        let (va, _) = self.addr_guard(va, 1);
         let wide = self.t.ulong;
         let hb = self.heap_base();
         let host = self.op(Op::IAdd, wide, &[hb, va]);

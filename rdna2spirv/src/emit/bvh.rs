@@ -146,10 +146,81 @@ fn native(l: &mut Lower, is64: bool, desc: &[Id], regs: &[u8], d: u8, guard: Opt
     let v4u = l.m.vector(uint, 4);
     let v2u = l.m.vector(uint, 2);
     let v3f = l.m.vector(float, 3);
-    let desc4 = l.op(Op::CompositeConstruct, v4u, desc);
+    // The node's console address (descriptor base in 256-byte units + (node & ~7) << 3) moved by the heap base, as
+    // every other memory access is (buffer.rs psb_words), then encoded again as base = address >> 8 and node = the
+    // low byte >> 3 with the node type: the hardware reads the device address, never the console's (rt4: a GPU page
+    // fault at the console VA of the TLAS on the first traversal). Child pointers come back in console terms and are
+    // moved again on the next call.
+    let wide = l.t.ulong;
     let lo = l.get(Reg::V(regs[0]));
     let hi = if is64 { l.get(Reg::V(regs[1])) } else { l.u(0) };
-    let node = l.op(Op::CompositeConstruct, v2u, &[lo, hi]);
+    let to64 = |l: &mut Lower, lo: Id, hi: Id| {
+        let lo = l.op(Op::UConvert, wide, &[lo]);
+        let hi = l.op(Op::UConvert, wide, &[hi]);
+        let k32 = l.ul(32);
+        let hi = l.op(Op::ShiftLeftLogical, wide, &[hi, k32]);
+        l.op(Op::BitwiseOr, wide, &[hi, lo])
+    };
+    let kff = l.u(0xFF);
+    let bhi = l.uop(Op::BitwiseAnd, &[desc[1], kff]);
+    let base = to64(l, desc[0], bhi);
+    let k8l = l.ul(8);
+    let base = l.op(Op::ShiftLeftLogical, wide, &[base, k8l]);
+    let node64 = to64(l, lo, hi);
+    let not7 = l.ul(!7u64);
+    let naddr = l.op(Op::BitwiseAnd, wide, &[node64, not7]);
+    let k3l = l.ul(3);
+    let naddr = l.op(Op::ShiftLeftLogical, wide, &[naddr, k3l]);
+    let console = l.op(Op::IAdd, wide, &[base, naddr]);
+    let (console, _) = l.addr_guard(console, 3);
+    let hb = l.heap_base();
+    let dev = l.op(Op::IAdd, wide, &[console, hb]);
+    let nb = l.op(Op::ShiftRightLogical, wide, &[dev, k8l]);
+    let nb_lo = l.uop(Op::UConvert, &[nb]);
+    let k32l = l.ul(32);
+    let nb_hi = l.op(Op::ShiftRightLogical, wide, &[nb, k32l]);
+    let nb_hi = l.uop(Op::UConvert, &[nb_hi]);
+    let nb_hi = l.uop(Op::BitwiseAnd, &[nb_hi, kff]);
+    let not_ff = l.u(!0xFFu32);
+    let d1 = l.uop(Op::BitwiseAnd, &[desc[1], not_ff]);
+    let d1 = l.uop(Op::BitwiseOr, &[d1, nb_hi]);
+    // Descriptor bit 123 ("big pages": every page under the BVH is 64 KiB or less, GDK rt-hardware-design.md) is set by
+    // the console's driver for every BVH; RADV never sets it, and the window's memory makes no such promise
+    let not_big = l.u(!(1u32 << 27));
+    let d3 = l.uop(Op::BitwiseAnd, &[desc[3], not_big]);
+    let k7 = l.u(7);
+    let ty = l.uop(Op::BitwiseAnd, &[lo, k7]);
+    let (desc4, node) = if is64 {
+        // the 64-bit form as RADV and XDXR's own BvhIntersectRay use it: descriptor base 0, the node the whole device
+        // address in 8-byte units (45 bits: a 48-bit address) with its type
+        let kb = l.u(!0xFFu32);
+        let d1z = l.uop(Op::BitwiseAnd, &[d1, kb]);
+        let z = l.u(0);
+        let desc4 = l.op(Op::CompositeConstruct, v4u, &[z, d1z, desc[2], d3]);
+        let k3l = l.ul(3);
+        let n = l.op(Op::ShiftRightLogical, wide, &[dev, k3l]);
+        let m45 = l.ul((1u64 << 45) - 1);
+        let n = l.op(Op::BitwiseAnd, wide, &[n, m45]);
+        let not7 = l.ul(!7u64);
+        let n = l.op(Op::BitwiseAnd, wide, &[n, not7]);
+        let ty64 = l.op(Op::UConvert, wide, &[ty]);
+        let n = l.op(Op::BitwiseOr, wide, &[n, ty64]);
+        let nlo = l.uop(Op::UConvert, &[n]);
+        let k32 = l.ul(32);
+        let nhi = l.op(Op::ShiftRightLogical, wide, &[n, k32]);
+        let nhi = l.uop(Op::UConvert, &[nhi]);
+        (desc4, l.op(Op::CompositeConstruct, v2u, &[nlo, nhi]))
+    } else {
+        let desc4 = l.op(Op::CompositeConstruct, v4u, &[nb_lo, d1, desc[2], d3]);
+        let dlo = l.uop(Op::UConvert, &[dev]);
+        let kf8 = l.u(0xF8);
+        let low = l.uop(Op::BitwiseAnd, &[dlo, kf8]);
+        let k3 = l.u(3);
+        let low = l.uop(Op::ShiftRightLogical, &[low, k3]);
+        let nlo = l.uop(Op::BitwiseOr, &[low, ty]);
+        let z = l.u(0);
+        (desc4, l.op(Op::CompositeConstruct, v2u, &[nlo, z]))
+    };
     let rest = &regs[if is64 { 2 } else { 1 }..];
     let f = |l: &mut Lower, r: u8| {
         let x = l.get(Reg::V(r));
@@ -164,7 +235,25 @@ fn native(l: &mut Lower, is64: bool, desc: &[Id], regs: &[u8], d: u8, guard: Opt
     let dir = vec3(l, 4);
     let inv = vec3(l, 7);
     let go = l.guard_id(guard);
-    let merge = l.begin_if(go);
+    // Node types 6 and 7 are reserved (GDK rt-hardware-design.md). XDXR's traversal issues the instruction on an
+    // instance node anyway and ignores the result (XDXRStandaloneTraverseShortStack.hlsli BvhIntersectRay, then the
+    // instance record's own load); the console's hardware takes that, RADV never sends one, so those lanes get the
+    // triangle-miss result without the hardware test
+    let k6 = l.u(6);
+    let k4 = l.u(4);
+    let k5 = l.u(5);
+    let is_b16 = l.bop(Op::IEqual, &[ty, k4]);
+    let is_b32 = l.bop(Op::IEqual, &[ty, k5]);
+    let is_box = l.bop(Op::LogicalOr, &[is_b16, is_b32]);
+    // DEBUG (RDNA2SPIRV_BVH_FORCE, translation time): bisect the RT crash by the test's result. miss: no hardware test,
+    // every node a miss; trimiss: box nodes tested, triangles a miss
+    let tested = match std::env::var("RDNA2SPIRV_BVH_FORCE").as_deref() {
+        Ok("miss") => l.m.constant_bool(false),
+        Ok("trimiss") => is_box,
+        _ => l.bop(Op::ULessThan, &[ty, k6]),
+    };
+    let go_hw = l.bop(Op::LogicalAnd, &[go, tested]);
+    let merge = l.begin_if(go_hw);
     let set = l.bootytrap_set();
     let r = l.op(
         Op::ExtInst,
@@ -173,6 +262,17 @@ fn native(l: &mut Lower, is64: bool, desc: &[Id], regs: &[u8], d: u8, guard: Opt
     );
     for k in 0..4u32 {
         let x = l.op(Op::CompositeExtract, uint, &[r, k]);
+        l.set(Reg::V(d + k as u8), x);
+    }
+    l.end_if(merge);
+    let reserved = l.bop(Op::LogicalNot, &[tested]);
+    let go_res = l.bop(Op::LogicalAnd, &[go, reserved]);
+    let merge = l.begin_if(go_res);
+    // a box node that is not tested has no child hit (0xffffffff each), anything else the triangle miss
+    for (k, bits) in [f32::INFINITY.to_bits(), 1f32.to_bits(), 0, 0].into_iter().enumerate() {
+        let tri = l.u(bits);
+        let none = l.u(u32::MAX);
+        let x = l.select_u(is_box, none, tri);
         l.set(Reg::V(d + k as u8), x);
     }
     l.end_if(merge);

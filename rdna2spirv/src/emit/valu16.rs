@@ -478,26 +478,30 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             l.write_half(w, h)
         })(),
         // Rounded once to f16 (tools/rdna2spirv.py fma_f16_odd); fmac accumulates into the destination's low half
-        "v_fma_f16" | "v_fmac_f16" if super::native(super::Native::F16Fma) && !w.v.clamp && !l.round_mode => (|| {
-            let (a, b) = (l.half_h(w, 0)?, l.half_h(w, 1)?);
-            let c = if name == "v_fmac_f16" {
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err(());
+        "v_fma_f16" | "v_fmac_f16"
+            if super::native(super::Native::F16Fma) && !w.v.clamp && !l.round_mode =>
+        {
+            (|| {
+                let (a, b) = (l.half_h(w, 0)?, l.half_h(w, 1)?);
+                let c = if name == "v_fmac_f16" {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err(());
+                    };
+                    let d = l.get(Reg::V(reg));
+                    l.bits_to_half(d)
+                } else {
+                    l.half_h(w, 2)?
                 };
-                let d = l.get(Reg::V(reg));
-                l.bits_to_half(d)
-            } else {
-                l.half_h(w, 2)?
-            };
-            // OpFmaKHR: a single rounding the driver may not split (GLSL Fma is a weak ffma, which RADV turns into
-            // f16 multiply + add where it cannot fuse them back, as with negated or absolute operands)
-            let h = l.half_ty();
-            l.need(crate::spirv::enums::Capability::FMAKHR);
-            let r = l.op(Op::FmaKHR, h, &[a, b, c]);
-            l.m.decorate(r, crate::spirv::enums::Decoration::NoContraction, &[]);
-            let bits = l.half_to_bits(r);
-            l.write_half(w, bits)
-        })(),
+                // OpFmaKHR: a single rounding the driver may not split (GLSL Fma is a weak ffma, which RADV turns into
+                // f16 multiply + add where it cannot fuse them back, as with negated or absolute operands)
+                let h = l.half_ty();
+                l.need(crate::spirv::enums::Capability::FMAKHR);
+                let r = l.op(Op::FmaKHR, h, &[a, b, c]);
+                l.m.decorate(r, crate::spirv::enums::Decoration::NoContraction, &[]);
+                let bits = l.half_to_bits(r);
+                l.write_half(w, bits)
+            })()
+        }
         "v_fma_f16" | "v_fmac_f16" => (|| {
             let (a, b) = (l.half_f(w, 0)?, l.half_f(w, 1)?);
             let c = if name == "v_fmac_f16" {
@@ -840,8 +844,42 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                 return l.write_dst_scalar(v.dst, r);
             }
             let k = l.u(if l.wave64 { 63 } else { 31 });
-            let lane = l.uop(Op::BitwiseAnd, &[lane, k]);
-            let r = l.broadcast(x, lane);
+            let lane_m = l.uop(Op::BitwiseAnd, &[lane, k]);
+            let r = l.broadcast(x, lane_m);
+            // a spill slot a v_writelane filled and nothing wrote over since: the wave's value, no cross-lane read
+            let slot = match (v.src.first(), l.m.constant_value(lane)) {
+                (Some(Operand::Vector { reg, .. }), Some(c)) => {
+                    l.lane_slots.get(&(*reg, c & if l.wave64 { 63 } else { 31 })).copied()
+                }
+                _ => None,
+            };
+            let r = match slot {
+                Some((val, ok)) => {
+                    let sv = l.m.value(Op::Load, l.t.uint, &[val]);
+                    let so = l.m.value(Op::Load, l.t.bool, &[ok]);
+                    l.select_u(so, sv, r)
+                }
+                // a uniform lane index into a VGPR used as a wave array (v_writelane at constant lanes): the slot of
+                // that lane, where one holds the wave's value
+                None => match v.src.first() {
+                    Some(Operand::Vector { reg, .. }) if l.m.constant_value(lane).is_none() => {
+                        let mut slots: Vec<(u32, (Id, Id))> =
+                            l.lane_slots.iter().filter(|((rr, _), _)| rr == reg).map(|(&(_, k), &s)| (k, s)).collect();
+                        slots.sort_by_key(|s| s.0);
+                        let mut r = r;
+                        for (k, (val, ok)) in slots {
+                            let kk = l.u(k);
+                            let at = l.bop(Op::IEqual, &[lane_m, kk]);
+                            let so = l.m.value(Op::Load, l.t.bool, &[ok]);
+                            let use_it = l.bop(Op::LogicalAnd, &[at, so]);
+                            let sv = l.m.value(Op::Load, l.t.uint, &[val]);
+                            r = l.select_u(use_it, sv, r);
+                        }
+                        r
+                    }
+                    _ => r,
+                },
+            };
             l.write_dst_scalar(v.dst, r)
         })(),
         // The set bits of the mask in lanes below this one (lo: lanes 0-31, hi: 32-63), plus src1
@@ -850,15 +888,26 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             // A uniform mask: the count of its bits below this lane is the exclusive ballot bit count of the mask
             // placed in its half of the 64 lanes (lo: lanes 0-31, hi: 32-63; a wave32 lane is below 32, so hi
             // counts none, as the hardware's)
-            let uniform = matches!(v.src.first(), Some(Operand::Scalar { .. } | Operand::Literal(_)))
-                || matches!(v.src.first(), Some(Operand::Const(c)) if *c < 251);
-            if super::native(super::Native::LaneCount) && uniform && l.emu.is_none() && !l.half_wave {
+            let uniform = matches!(
+                v.src.first(),
+                Some(Operand::Scalar { .. } | Operand::Literal(_))
+            ) || matches!(v.src.first(), Some(Operand::Const(c)) if *c < 251);
+            if super::native(super::Native::LaneCount) && uniform && l.emu.is_none() && !l.half_wave
+            {
                 let z = l.u(0);
-                let parts = if name == "v_mbcnt_lo_u32_b32" { [mask, z, z, z] } else { [z, mask, z, z] };
+                let parts = if name == "v_mbcnt_lo_u32_b32" {
+                    [mask, z, z, z]
+                } else {
+                    [z, mask, z, z]
+                };
                 let value = l.m.value(Op::CompositeConstruct, l.t.v4uint, &parts);
                 let scope = l.u(crate::spirv::enums::Scope::Subgroup.word());
                 const EXCLUSIVE_SCAN: u32 = 2;
-                let n = l.m.value(Op::GroupNonUniformBallotBitCount, l.t.uint, &[scope, EXCLUSIVE_SCAN, value]);
+                let n = l.m.value(
+                    Op::GroupNonUniformBallotBitCount,
+                    l.t.uint,
+                    &[scope, EXCLUSIVE_SCAN, value],
+                );
                 let r = l.uop(Op::IAdd, &[n, acc]);
                 return l.write_v(w, 0, r);
             }
@@ -913,7 +962,18 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             };
             let old = l.get(Reg::V(reg));
             let r = l.select_u(here, x, old);
+            l.in_writelane = true;
             l.set(Reg::V(reg), r);
+            l.in_writelane = false;
+            // the wave's value of that lane, for a v_readlane of it (lane_slots)
+            if let Some(k) = v.src.get(1).and_then(|o| l.word(o, 0).ok()).and_then(|id| l.m.constant_value(id)) {
+                let k = k & if l.wave64 { 63 } else { 31 };
+                if let Some(&(val, ok)) = l.lane_slots.get(&(reg, k)) {
+                    let yes = l.m.constant_bool(true);
+                    l.m.emit(Op::Store, &[val, x]);
+                    l.m.emit(Op::Store, &[ok, yes]);
+                }
+            }
             Ok(())
         })(),
         _ if name.starts_with("v_cmp")
@@ -1176,7 +1236,8 @@ impl Lower<'_> {
             let x = self.op(Op::FConvert, h, &[f]);
             // its own rounding: ACO would otherwise fold an f32 FMA feeding it into one v_fma_mixlo_f16 (one rounding
             // where the console's v_fma_f32 + v_cvt_f16_f32 round twice; native_calibrate.py "cvt -> fma -> cvt")
-            self.m.decorate(x, crate::spirv::enums::Decoration::NoContraction, &[]);
+            self.m
+                .decorate(x, crate::spirv::enums::Decoration::NoContraction, &[]);
             return self.half_to_bits(x);
         }
         let x = self.tou(f);

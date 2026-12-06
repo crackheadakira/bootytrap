@@ -261,7 +261,9 @@ fn offset_set_id(set: &BTreeSet<u64>) -> u32 {
 fn desc_offsets(t: Option<Tag>) -> Option<(i64, BTreeSet<u64>)> {
     match t {
         Some(Tag::Desc(u, o) | Tag::DescMod(u, o)) => Some((u, BTreeSet::from([o]))),
-        Some(Tag::DescSet(u, id)) => Some((u, OFFSET_SETS.with(|o| o.borrow().0[id as usize].clone()))),
+        Some(Tag::DescSet(u, id)) => {
+            Some((u, OFFSET_SETS.with(|o| o.borrow().0[id as usize].clone())))
+        }
         _ => None,
     }
 }
@@ -395,13 +397,15 @@ struct ImageUse {
 fn table_run(sym: &Sym, base: i64, n: i64) -> Option<Result<(i64, Vec<u64>), i64>> {
     let tags: Vec<Option<Tag>> = (base..base + n).map(|r| sym.get(&r).copied()).collect();
     if let Some((u, first)) = desc_offsets(tags[0]) {
-        let rest: Vec<Option<(i64, BTreeSet<u64>)>> = tags.iter().map(|t| desc_offsets(*t)).collect();
+        let rest: Vec<Option<(i64, BTreeSet<u64>)>> =
+            tags.iter().map(|t| desc_offsets(*t)).collect();
         let bases: Vec<u64> = first
             .iter()
             .copied()
             .filter(|&b| {
                 rest.iter().enumerate().all(|(i, r)| {
-                    r.as_ref().is_some_and(|(v, set)| *v == u && set.contains(&(b + 4 * i as u64)))
+                    r.as_ref()
+                        .is_some_and(|(v, set)| *v == u && set.contains(&(b + 4 * i as u64)))
                 })
             })
             .collect();
@@ -410,16 +414,25 @@ fn table_run(sym: &Sym, base: i64, n: i64) -> Option<Result<(i64, Vec<u64>), i64
         }
     }
     tags.iter().find_map(|t| match t {
-        Some(Tag::DescDyn(u)) | Some(Tag::Desc(u, _)) | Some(Tag::DescSet(u, _)) | Some(Tag::DescMod(u, _)) => {
-            Some(Err(*u))
-        }
+        Some(Tag::DescDyn(u))
+        | Some(Tag::Desc(u, _))
+        | Some(Tag::DescSet(u, _))
+        | Some(Tag::DescMod(u, _)) => Some(Err(*u)),
         _ => None,
     })
 }
 
 impl Events {
     // The SGPRs from `base` used as a `kind` of `dwords` dwords by `op`: recorded on the table slot they came from
-    fn slot(&mut self, sym: &Sym, base: i64, dwords: i64, kind: &'static str, op: &str, image: Option<ImageUse>) {
+    fn slot(
+        &mut self,
+        sym: &Sym,
+        base: i64,
+        dwords: i64,
+        kind: &'static str,
+        op: &str,
+        image: Option<ImageUse>,
+    ) {
         match table_run(sym, base, dwords) {
             Some(Ok((u, offsets))) => {
                 for o in offsets {
@@ -474,7 +487,11 @@ impl Events {
         }
         // what the runtime's fields have always seen: an edited descriptor word as untagged
         let tags: Vec<Option<Tag>> = (base..base + 4)
-            .map(|r| sym.get(&r).copied().filter(|t| !matches!(t, Tag::DescMod(..))))
+            .map(|r| {
+                sym.get(&r)
+                    .copied()
+                    .filter(|t| !matches!(t, Tag::DescMod(..)))
+            })
             .collect();
         if let Some(Tag::Desc(u, o)) = tags[0]
             && tags
@@ -717,7 +734,8 @@ fn record(ev: &mut Events, st: &State, op: &str, args: &Args, glc: bool, image: 
 fn step(st: &mut State, op: &str, args: &Args, writes: &[i64], vwrites: &[i64]) {
     let a = &args.a;
     if op == "v_writelane_b32"
-        && let (Some(&Arg::V(v, 1)), Some(src), Some(lane)) = (a.first(), a.get(1), a.get(2).and_then(|x| x.imm_u32()))
+        && let (Some(&Arg::V(v, 1)), Some(src), Some(lane)) =
+            (a.first(), a.get(1), a.get(2).and_then(|x| x.imm_u32()))
     {
         match src.sgpr1().and_then(|r| st.sym.get(&r).copied()) {
             Some(t) => st.spill.insert((v, lane), t),
@@ -811,7 +829,8 @@ fn step(st: &mut State, op: &str, args: &Args, writes: &[i64], vwrites: &[i64]) 
             new_sym.insert(d + i, Tag::Mem);
         }
     } else if op == "v_readlane_b32"
-        && let (Some(d), Some(&Arg::V(v, 1)), Some(lane)) = (dst1, a.get(1), a.get(2).and_then(|x| x.imm_u32()))
+        && let (Some(d), Some(&Arg::V(v, 1)), Some(lane)) =
+            (dst1, a.get(1), a.get(2).and_then(|x| x.imm_u32()))
     {
         if let Some(t) = st.spill.get(&(v, lane)) {
             new_sym.insert(d, *t);
@@ -1129,7 +1148,9 @@ fn analyse(p: &Program, user_limit: i64, system: &[i64], vs: bool) -> InsInfo {
                         sym: e
                             .sym
                             .iter()
-                            .filter_map(|(k, v)| join_tag(*v, st.sym.get(k).copied()?).map(|t| (*k, t)))
+                            .filter_map(|(k, v)| {
+                                join_tag(*v, st.sym.get(k).copied()?).map(|t| (*k, t))
+                            })
                             .collect(),
                         scale: e.scale.clone(),
                         pstride: e.pstride.clone(),
@@ -1137,7 +1158,9 @@ fn analyse(p: &Program, user_limit: i64, system: &[i64], vs: bool) -> InsInfo {
                         spill: e
                             .spill
                             .iter()
-                            .filter_map(|(k, v)| join_tag(*v, st.spill.get(k).copied()?).map(|t| (*k, t)))
+                            .filter_map(|(k, v)| {
+                                join_tag(*v, st.spill.get(k).copied()?).map(|t| (*k, t))
+                            })
                             .collect(),
                     };
                     merge_sets(&mut m.scale, &st.scale);
@@ -1167,7 +1190,11 @@ fn analyse(p: &Program, user_limit: i64, system: &[i64], vs: bool) -> InsInfo {
                 }
             }
             let image = match &inst.fields {
-                Fields::Image { dim, a16, d16, .. } => Some(ImageUse { dim: *dim, a16: *a16, d16: *d16 }),
+                Fields::Image { dim, a16, d16, .. } => Some(ImageUse {
+                    dim: *dim,
+                    a16: *a16,
+                    d16: *d16,
+                }),
                 _ => None,
             };
             record(&mut ev, &st, inst.name(), &args, glc(inst), image);
@@ -1404,13 +1431,17 @@ pub fn collect(path: &str, src: &Source, p: &Program) -> Map<String, Value> {
         })
         .collect();
     meta.insert("table_buffers".into(), Value::Array(buffers));
-    meta.insert("table_buffers_complete".into(), json!(!ev.table_buffers_incomplete));
+    meta.insert(
+        "table_buffers_complete".into(),
+        json!(!ev.table_buffers_incomplete),
+    );
     // Every table slot's use, and the loaded dwords no descriptor or pointer use covers (data), for building a
     // dispatch's inputs without a capture (docs/oracle_diff.md, "Capture-free mode")
     let mut slots: Vec<Value> = Vec::new();
     let mut covered: BTreeMap<i64, BTreeSet<u64>> = BTreeMap::new();
     for (&(r, o), s) in &ev.table_slots {
-        let mut row = json!({"sgpr": slot(r), "offset": o, "kind": s.kind, "dwords": s.dwords, "ops": s.ops});
+        let mut row =
+            json!({"sgpr": slot(r), "offset": o, "kind": s.kind, "dwords": s.dwords, "ops": s.ops});
         if !s.dims.is_empty() {
             row["dims"] = json!(s.dims);
         }

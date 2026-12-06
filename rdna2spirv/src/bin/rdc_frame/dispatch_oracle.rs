@@ -35,8 +35,10 @@ struct Capture {
 }
 
 fn read_capture(dir: &Path) -> Result<Capture, String> {
-    let text = std::fs::read_to_string(dir.join("dispatch.txt")).map_err(|e| format!("dispatch.txt: {e}"))?;
-    let (mut hash, mut groups, mut sgprs, mut ranges) = (String::new(), [0u32; 3], Vec::new(), Vec::new());
+    let text = std::fs::read_to_string(dir.join("dispatch.txt"))
+        .map_err(|e| format!("dispatch.txt: {e}"))?;
+    let (mut hash, mut groups, mut sgprs, mut ranges) =
+        (String::new(), [0u32; 3], Vec::new(), Vec::new());
     for line in text.lines() {
         let p: Vec<&str> = line.split_whitespace().collect();
         match p.first().copied() {
@@ -47,7 +49,10 @@ fn read_capture(dir: &Path) -> Result<Capture, String> {
                 }
             }
             Some("user_sgprs") => {
-                sgprs = p[1..].iter().filter_map(|w| u32::from_str_radix(w, 16).ok()).collect();
+                sgprs = p[1..]
+                    .iter()
+                    .filter_map(|w| u32::from_str_radix(w, 16).ok())
+                    .collect();
             }
             Some("range") if p.len() >= 4 => ranges.push(Range {
                 va: u64::from_str_radix(p[1], 16).map_err(|_| format!("range: {line}"))?,
@@ -62,7 +67,12 @@ fn read_capture(dir: &Path) -> Result<Capture, String> {
         return Err("dispatch.txt has no shader, groups or user_sgprs line".into());
     }
     ranges.sort_by_key(|r| r.va);
-    Ok(Capture { hash, groups, sgprs, ranges })
+    Ok(Capture {
+        hash,
+        groups,
+        sgprs,
+        ranges,
+    })
 }
 
 fn region(cap: &Capture, va: u64) -> String {
@@ -74,26 +84,44 @@ fn region(cap: &Capture, va: u64) -> String {
         .unwrap_or_else(|| "no captured range".into())
 }
 
-type Pass = (BTreeSet<u64>, BTreeMap<u64, Option<Vec<u8>>>, BTreeMap<u64, u32>);
+type Pass = (
+    BTreeSet<u64>,
+    BTreeMap<u64, Option<Vec<u8>>>,
+    BTreeMap<u64, u32>,
+);
 
 // The translation in the interpreter over every workgroup: the pages it touches (None: no captured range covers it),
 // and what it writes
 #[allow(clippy::too_many_arguments)]
-fn interpret(cap: &Capture, module: &std::sync::Arc<rdna2spirv::interp::Module>, size: [u32; 3], wave: u32,
-             groups: u32, push: &[u32], zero: &[(u64, u64)]) -> Result<Pass, String> {
+fn interpret(
+    cap: &Capture,
+    module: &std::sync::Arc<rdna2spirv::interp::Module>,
+    size: [u32; 3],
+    wave: u32,
+    groups: u32,
+    push: &[u32],
+    zero: &[(u64, u64)],
+) -> Result<Pass, String> {
     // 1. the translation in the interpreter, every workgroup: the pages it touches, and what it writes
     let touched: std::sync::Arc<std::sync::Mutex<BTreeSet<u64>>> = Default::default();
-    let pages_cell: std::sync::Arc<std::sync::Mutex<BTreeMap<u64, Option<Vec<u8>>>>> = Default::default();
+    let pages_cell: std::sync::Arc<std::sync::Mutex<BTreeMap<u64, Option<Vec<u8>>>>> =
+        Default::default();
     // preload lazily through a shared map: the pager closure must be 'static
-    let cap_ranges: std::sync::Arc<Vec<(u64, u64, PathBuf)>> =
-        std::sync::Arc::new(cap.ranges.iter().map(|r| (r.va, r.bytes, r.file.clone())).collect());
+    let cap_ranges: std::sync::Arc<Vec<(u64, u64, PathBuf)>> = std::sync::Arc::new(
+        cap.ranges
+            .iter()
+            .map(|r| (r.va, r.bytes, r.file.clone()))
+            .collect(),
+    );
     let zero_arc = std::sync::Arc::new(zero.to_vec());
-    let files: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<Vec<u8>>>>> = Default::default();
+    let files: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<Vec<u8>>>>> =
+        Default::default();
     let interp_written: BTreeMap<u64, u32>;
     {
         use rdna2spirv::interp::{Config, Run, SharedMemory};
         let mem = std::sync::Arc::new(SharedMemory::default());
         let mut writes: BTreeSet<u64> = BTreeSet::new();
+        let mut failed = 0u32;
         let t0 = std::time::Instant::now();
         for g in 0..groups {
             let mut cfg = Config::new(size[0] * size[1] * size[2], wave);
@@ -105,8 +133,13 @@ fn interpret(cap: &Capture, module: &std::sync::Arc<rdna2spirv::interp::Module>,
             cfg.shared_memory = Some(mem.clone());
             cfg.log_reads = true;
             cfg.max_steps = 20_000_000;
-            let (cells, ranges, z, seen, files) =
-                (pages_cell.clone(), cap_ranges.clone(), zero_arc.clone(), touched.clone(), files.clone());
+            let (cells, ranges, z, seen, files) = (
+                pages_cell.clone(),
+                cap_ranges.clone(),
+                zero_arc.clone(),
+                touched.clone(),
+                files.clone(),
+            );
             cfg.pager = Some(Box::new(move |a: u64| {
                 let p = a & !(PAGE - 1);
                 seen.lock().unwrap().insert(p);
@@ -125,7 +158,9 @@ fn interpret(cap: &Capture, module: &std::sync::Arc<rdna2spirv::interp::Module>,
                             .lock()
                             .unwrap()
                             .entry(file.clone())
-                            .or_insert_with(|| std::sync::Arc::new(std::fs::read(file).unwrap_or_default()))
+                            .or_insert_with(|| {
+                                std::sync::Arc::new(std::fs::read(file).unwrap_or_default())
+                            })
                             .clone();
                         let lo = (*va).max(p);
                         let hi = (va + bytes).min(p + PAGE).min(va + data.len() as u64);
@@ -150,18 +185,37 @@ fn interpret(cap: &Capture, module: &std::sync::Arc<rdna2spirv::interp::Module>,
                 })
             }));
             let mut run = Run::new(&module, cfg);
-            run.run().map_err(|e| format!("group {g}: interpreter: {e}"))?;
+            // a group the interpreter cannot finish (an undefined value from a page still missing) is reported and
+            // skipped, so the pages the others read are still asked for
+            if let Err(e) = run.run() {
+                failed += 1;
+                if failed <= 3 {
+                    println!("  group {g}: interpreter: {e}");
+                }
+            }
             for &a in run.writes.borrow().iter() {
                 touched.lock().unwrap().insert(a & !(PAGE - 1));
                 writes.insert(a);
             }
         }
         let all = mem.to_map();
-        interp_written = writes.iter().filter_map(|a| all.get(a).map(|v| (*a, *v))).collect();
+        interp_written = writes
+            .iter()
+            .filter_map(|a| all.get(a).map(|v| (*a, *v)))
+            .collect();
         let t = touched.lock().unwrap();
-        let absent = t.iter().filter(|p| pages_cell.lock().unwrap().get(p).is_some_and(|b| b.is_none())).count();
+        let absent = t
+            .iter()
+            .filter(|p| {
+                pages_cell
+                    .lock()
+                    .unwrap()
+                    .get(p)
+                    .is_some_and(|b| b.is_none())
+            })
+            .count();
         println!(
-            "interpreter: {groups} groups in {:.1} s, {} pages touched ({absent} not in the capture, read as 0), {} dwords written",
+            "interpreter: {groups} groups ({failed} not finished) in {:.1} s, {} pages touched ({absent} not in the capture, read as 0), {} dwords written",
             t0.elapsed().as_secs_f64(),
             t.len(),
             interp_written.len()
@@ -175,45 +229,81 @@ fn interpret(cap: &Capture, module: &std::sync::Arc<rdna2spirv::interp::Module>,
 pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
     let tree = Path::new(args.get(1).ok_or("no shaders dir")?);
     let dir = Path::new(args.get(2).ok_or("no capture dir")?);
-    let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let opt = |k: &str| {
+        args.iter()
+            .position(|a| a == k)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
     let flag = |k: &str| args.iter().any(|a| a == k);
     let (dry, cpu_only, keep_images) = (flag("--dry"), flag("--cpu-only"), flag("--keep-images"));
     let cap = read_capture(dir)?;
     let name = cap.hash.clone();
-    let groups = opt("--groups").and_then(|v| v.parse().ok()).unwrap_or(cap.groups[0]).min(cap.groups[0]);
+    let groups = opt("--groups")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(cap.groups[0])
+        .min(cap.groups[0]);
     if cap.groups[1] != 1 || cap.groups[2] != 1 {
-        return Err(format!("groups {:?}: only 1-D dispatches are replayed", cap.groups));
+        return Err(format!(
+            "groups {:?}: only 1-D dispatches are replayed",
+            cap.groups
+        ));
     }
-    let index_path = opt("--index").map(PathBuf::from).unwrap_or(tree.join("spirv/fspx/index.json"));
+    let index_path = opt("--index")
+        .map(PathBuf::from)
+        .unwrap_or(tree.join("spirv/fspx/index.json"));
     let index: serde_json::Value = serde_json::from_slice(
         &std::fs::read(&index_path).map_err(|e| format!("{}: {e}", index_path.display()))?,
     )
     .map_err(|e| e.to_string())?;
-    let meta = index.get(name.as_str()).ok_or(format!("{name} not in {}", index_path.display()))?;
+    let meta = index
+        .get(name.as_str())
+        .ok_or(format!("{name} not in {}", index_path.display()))?;
     let job: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(tree.join(format!("fspx/fspx/{name}.json"))).map_err(|e| format!("{name}.json: {e}"))?,
+        &std::fs::read(tree.join(format!("fspx/fspx/{name}.json")))
+            .map_err(|e| format!("{name}.json: {e}"))?,
     )
     .map_err(|e| e.to_string())?;
-    let code = std::fs::read(tree.join(format!("fspx/fspx/{name}.code"))).map_err(|e| format!("{name}.code: {e}"))?;
-    let spv = std::fs::read(tree.join(format!("spirv/fspx/{name}.spv"))).map_err(|e| format!("{name}.spv: {e}"))?;
-    let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-    let wave = if job["wave32"].as_bool().unwrap_or(false) { 32 } else { 64 };
+    let code = std::fs::read(tree.join(format!("fspx/fspx/{name}.code")))
+        .map_err(|e| format!("{name}.code: {e}"))?;
+    let spv = std::fs::read(tree.join(format!("spirv/fspx/{name}.spv")))
+        .map_err(|e| format!("{name}.spv: {e}"))?;
+    let words: Vec<u32> = spv
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let wave = if job["wave32"].as_bool().unwrap_or(false) {
+        32
+    } else {
+        64
+    };
     let module = std::sync::Arc::new(rdna2spirv::interp::Module::parse(&words)?);
     let size = crate::run::local_size(&words).ok_or("no LocalSize")?;
     let user_sgprs = job["user_sgprs"].as_u64().unwrap_or(16) as usize;
-    let threads: Vec<u64> =
-        job["threads"].as_array().cloned().unwrap_or_default().iter().map(|v| v.as_u64().unwrap_or(1)).collect();
+    let threads: Vec<u64> = job["threads"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|v| v.as_u64().unwrap_or(1))
+        .collect();
     let mut sgprs = cap.sgprs.clone();
     sgprs.resize(user_sgprs, 0);
-    println!("{name}: {groups} of {} groups, wave{wave}, {} user SGPRs, {} captured ranges", cap.groups[0],
-             user_sgprs, cap.ranges.len());
+    println!(
+        "{name}: {groups} of {} groups, wave{wave}, {} user SGPRs, {} captured ranges",
+        cap.groups[0],
+        user_sgprs,
+        cap.ranges.len()
+    );
 
     // the T# slots read at fixed offsets: zeroed (32 bytes) on every side
     let slots = meta["table_slots"].as_array().cloned().unwrap_or_default();
     if !keep_images
         && slots.iter().any(|s| {
             s["kind"] == "dynamic"
-                && s["kinds"].as_array().is_some_and(|k| k.iter().any(|k| k == "tsharp"))
+                && s["kinds"]
+                    .as_array()
+                    .is_some_and(|k| k.iter().any(|k| k == "tsharp"))
         })
     {
         return Err("T#s read out of a dynamic array: their images are not in the capture (--keep-images to run anyway)"
@@ -225,7 +315,9 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
             if s["kind"] != "tsharp" {
                 continue;
             }
-            let (Some(r), Some(o)) = (s["sgpr"].as_u64(), s["offset"].as_u64()) else { continue };
+            let (Some(r), Some(o)) = (s["sgpr"].as_u64(), s["offset"].as_u64()) else {
+                continue;
+            };
             if let Some(&t) = sgprs.get(r as usize) {
                 zero.push((t as u64 + o, 32));
                 println!("  T# s{r}+{o:#x} at {:#x} zeroed", t as u64 + o);
@@ -242,7 +334,12 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
     let mut round = 0;
     let (touched, pages, interp_written) = loop {
         let pass = interpret(&cap, &module, size, wave, groups, &push, &zero)?;
-        let absent: Vec<u64> = pass.0.iter().copied().filter(|p| pass.1.get(p).is_some_and(|b| b.is_none())).collect();
+        let absent: Vec<u64> = pass
+            .0
+            .iter()
+            .copied()
+            .filter(|p| pass.1.get(p).is_some_and(|b| b.is_none()))
+            .collect();
         if !flag("--serve") || absent.is_empty() || round >= 16 {
             // --release: an empty need.txt lets the waiting game go on (to its next capture, or its end)
             if flag("--serve") && flag("--release") {
@@ -260,11 +357,17 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
         let need = dir.join("need.txt");
         let list: String = absent.iter().map(|p| format!("{p:x}\n")).collect();
         std::fs::write(&need, list).map_err(|e| format!("need.txt: {e}"))?;
-        println!("serve round {round}: asked the game for {} pages", absent.len());
+        println!(
+            "serve round {round}: asked the game for {} pages",
+            absent.len()
+        );
         let t0 = std::time::Instant::now();
         while need.exists() {
             if t0.elapsed().as_secs() > 300 {
-                return Err("the game did not answer need.txt within 300 s (BOOTYTRAP_CAPTURE_SERVE=1?)".into());
+                return Err(
+                    "the game did not answer need.txt within 300 s (BOOTYTRAP_CAPTURE_SERVE=1?)"
+                        .into(),
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
@@ -272,13 +375,33 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
     };
     // RDC_DISPATCH_DUMP=<file>: every dword the interpreter wrote, "<va hex> <value hex>" a line
     if let Ok(path) = std::env::var("RDC_DISPATCH_DUMP") {
-        let text: String = interp_written.iter().map(|(a, v)| format!("{a:x} {v:08x}\n")).collect();
+        let text: String = interp_written
+            .iter()
+            .map(|(a, v)| format!("{a:x} {v:08x}\n"))
+            .collect();
         std::fs::write(&path, text).map_err(|e| format!("{path}: {e}"))?;
     }
     if cpu_only || std::env::var("RDC_DISPATCH_PAGES").is_ok() {
         for &p in touched.iter() {
             let present = pages.get(&p).is_some_and(|b| b.is_some());
-            println!("  page {p:#x}: {}", if present { region(&cap, p.max(cap.ranges.iter().map(|r| r.va).filter(|&v| v >= p && v < p + PAGE).min().unwrap_or(p))) } else { "not captured".into() });
+            println!(
+                "  page {p:#x}: {}",
+                if present {
+                    region(
+                        &cap,
+                        p.max(
+                            cap.ranges
+                                .iter()
+                                .map(|r| r.va)
+                                .filter(|&v| v >= p && v < p + PAGE)
+                                .min()
+                                .unwrap_or(p),
+                        ),
+                    )
+                } else {
+                    "not captured".into()
+                }
+            );
         }
     }
     if cpu_only {
@@ -294,10 +417,13 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
         .collect();
     if let Some((&last, _)) = before.iter().next_back() {
         if last + PAGE > PRT_HI || before.keys().next().is_some_and(|&f| f < PRT_LO) {
-            return Err(format!("pages outside [{PRT_LO:#x}, {PRT_HI:#x}): not replayed"));
+            return Err(format!(
+                "pages outside [{PRT_LO:#x}, {PRT_HI:#x}): not replayed"
+            ));
         }
     }
-    let input_bytes = |p: u64, k: usize| u32::from_le_bytes(before[&p][4 * k..4 * k + 4].try_into().unwrap());
+    let input_bytes =
+        |p: u64, k: usize| u32::from_le_bytes(before[&p][4 * k..4 * k + 4].try_into().unwrap());
 
     #[cfg(feature = "gpu")]
     let dev = crate::gpu::Gpu::new()?;
@@ -313,7 +439,11 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
             unsafe { std::env::remove_var("RDC_GPU_ADDRESS_DRY") };
             println!("--dry: {}", r.err().unwrap_or_default());
         }
-        println!("--dry: {} pages ({} MiB) would be mapped; nothing submitted", before.len(), before.len() / 16);
+        println!(
+            "--dry: {} pages ({} MiB) would be mapped; nothing submitted",
+            before.len(),
+            before.len() / 16
+        );
         return Ok(());
     }
 
@@ -347,18 +477,29 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
         let out = std::process::Command::new(&launcher)
             .arg(&dir)
             .arg(&node)
-            .env("RDC_ORACLE_TIMEOUT_MS", std::env::var("RDC_ORACLE_TIMEOUT_MS").unwrap_or("10000".into()))
+            .env(
+                "RDC_ORACLE_TIMEOUT_MS",
+                std::env::var("RDC_ORACLE_TIMEOUT_MS").unwrap_or("10000".into()),
+            )
             .output()
             .map_err(|e| format!("{launcher}: {e}"))?;
         if !out.status.success() {
-            return Err(format!("console code failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(format!(
+                "console code failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
         let bytes = std::fs::read(dir.join("pages_out.bin")).map_err(|e| e.to_string())?;
         let _ = std::fs::remove_dir_all(&dir);
         before
             .keys()
             .enumerate()
-            .map(|(i, &p)| (p, bytes[i * PAGE as usize..(i + 1) * PAGE as usize].to_vec()))
+            .map(|(i, &p)| {
+                (
+                    p,
+                    bytes[i * PAGE as usize..(i + 1) * PAGE as usize].to_vec(),
+                )
+            })
             .collect()
     };
     println!("console code: ran");
@@ -367,11 +508,15 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
     #[cfg(not(feature = "gpu"))]
     let translated: Option<BTreeMap<u64, Vec<u8>>> = None;
     #[cfg(feature = "gpu")]
-    let translated: Option<BTreeMap<u64, Vec<u8>>> =
-        Some(dev.dispatch(&words, &push, wave, [groups, 1, 1], 0, true, &before, None)?.0);
+    let translated: Option<BTreeMap<u64, Vec<u8>>> = Some(
+        dev.dispatch(&words, &push, wave, [groups, 1, 1], 0, true, &before, None)?
+            .0,
+    );
 
     // the diffs: the console against the interpreter, and against the translation on the GPU
-    let rd = |m: &BTreeMap<u64, Vec<u8>>, p: u64, k: usize| u32::from_le_bytes(m[&p][4 * k..4 * k + 4].try_into().unwrap());
+    let rd = |m: &BTreeMap<u64, Vec<u8>>, p: u64, k: usize| {
+        u32::from_le_bytes(m[&p][4 * k..4 * k + 4].try_into().unwrap())
+    };
     let compare = |label: &str, other: &dyn Fn(u64, usize) -> u32| {
         let (mut written, mut differ, mut shown) = (0u64, 0u64, 0);
         let mut pages_differ: BTreeSet<u64> = BTreeSet::new();
@@ -388,7 +533,10 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
                     if shown < 8 {
                         shown += 1;
                         let va = p + 4 * k as u64;
-                        println!("  {label}: {va:#x} ({}): input {i:08x}, console {c:08x}, {label} {o:08x}", region(&cap, va));
+                        println!(
+                            "  {label}: {va:#x} ({}): input {i:08x}, console {c:08x}, {label} {o:08x}",
+                            region(&cap, va)
+                        );
                     }
                 }
             }
@@ -412,7 +560,12 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
             pages_differ.len()
         );
     };
-    compare("interpreter", &|p, k| interp_written.get(&(p + 4 * k as u64)).copied().unwrap_or_else(|| input_bytes(p, k)));
+    compare("interpreter", &|p, k| {
+        interp_written
+            .get(&(p + 4 * k as u64))
+            .copied()
+            .unwrap_or_else(|| input_bytes(p, k))
+    });
     if let Some(t) = &translated {
         compare("translated", &|p, k| rd(t, p, k));
     } else {
