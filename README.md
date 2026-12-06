@@ -25,6 +25,7 @@ python3 -I make_game.py --game <game folder> --work <work folder> --out <output 
 ## Credits
 
 - [VIctory](https://github.com/Marvisak/VIctory) for the base shader work (`rdna2spirv/vendor/victory-shader`).
+- Foxhound for the audio work.
 - Leonida for the documents and tools.
 
 Third-party code keeps its own license: rpf9-explorer (`tools/rpf9dump`), libHttpClient's XTaskQueue
