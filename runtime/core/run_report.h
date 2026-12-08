@@ -12,9 +12,6 @@
 // package, and every 60 s as summary.partial.json, so a run that dies without a package still leaves one.
 // tools/run_summary.py prints one or compares two.
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -31,6 +28,7 @@
 #include "core/switches.h"
 #include "os/thread.h"
 #include "os/file.h"
+#include "os/process.h"
 
 namespace bootytrap::run_report {
 
@@ -92,7 +90,6 @@ inline void write_state(std::FILE* f) {
     }
 }
 
-#ifdef _WIN32
 // <BOOTYTRAP_CAPTURE_DIR>, or empty
 inline std::string capture_dir() { return sw::get(sw::CAPTURE_DIR); }
 
@@ -140,20 +137,13 @@ inline void write_summary(const std::string& path, const char* reason) {
     // The run's switches
     std::fprintf(f, "  \"env\": {");
     bool first = true;
-    if (LPWCH block = GetEnvironmentStringsW()) {
-        for (const wchar_t* w = block; *w; w += std::wcslen(w) + 1) {
-            std::string e;
-            for (const wchar_t* c = w; *c; ++c) e += *c < 128 ? char(*c) : '?';
-            if (e.compare(0, 10, "BOOTYTRAP_")) continue;
-            const std::size_t eq = e.find('=');
-            if (eq == std::string::npos) continue;
-            std::fprintf(f, "%s\n    ", first ? "" : ",");
-            json_string(f, e.substr(0, eq).c_str());
-            std::fprintf(f, ": ");
-            json_string(f, e.c_str() + eq + 1);
-            first = false;
-        }
-        FreeEnvironmentStringsW(block);
+    for (const auto& [name, value] : rt::os::environment_variables()) {
+        if (name.compare(0, 10, "BOOTYTRAP_")) continue;
+        std::fprintf(f, "%s\n    ", first ? "" : ",");
+        json_string(f, name.c_str());
+        std::fprintf(f, ": ");
+        json_string(f, value.c_str());
+        first = false;
     }
     std::fprintf(f, "\n  },\n  \"counters\": {");
     first = true;
@@ -254,7 +244,7 @@ inline void write_stacks_package(const char* sub, const char* reason) {
         std::string sub, reason;
     };
     auto* args = new Args{sub, reason};
-    const auto run = [](void* p) -> DWORD {
+    const auto run = [](void* p) {
         auto* a = static_cast<Args*>(p);
         const std::string base = capture_dir();
         if (!base.empty()) {
@@ -269,10 +259,9 @@ inline void write_stacks_package(const char* sub, const char* reason) {
                      stop.c_str());
             std::fflush(stdout);
             std::fflush(stderr);
-            TerminateProcess(GetCurrentProcess(), 0x53544F50);
+            rt::os::terminate_process(0x53544F50);
         }
         delete a;
-        return 0;
     };
     if (!rt::os::start_thread([run, args] { run(args); })) delete args;
 }
@@ -285,6 +274,6 @@ inline void write_partial_summary() {
     write_summary(base + "\\summary.partial.json", "partial");
 }
 
-#endif  // _WIN32
+
 
 }  // namespace bootytrap::run_report

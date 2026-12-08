@@ -5,8 +5,9 @@
 // Bootytrap's native build, where the D3D12/DXGI interfaces are implemented for a Windows title: the COM and API
 // calling conventions are the Win64 ABI (ms_abi) rather than the host's, WCHAR is 2 bytes (UTF-16, char16_t), and
 // HWND/HDC/HMONITOR/HINSTANCE are handle pointers as on Windows. __cdecl stays the host's: the runtime passes those
-// functions to the host C library. The other files here are DirectX-Headers' stubs unchanged; they are copied, not
-// used from the fetched package, because rpcndr.h includes "basetsd.h" from its own folder.
+// functions to the host C library. The other files here are DirectX-Headers' stubs, copied rather than used from the
+// fetched package because rpcndr.h includes "basetsd.h" from its own folder; rpc.h also includes unknwn.h, so a
+// d3d12.h included first sees IUnknown.
 
 #pragma once
 

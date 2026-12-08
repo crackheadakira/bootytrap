@@ -28,6 +28,7 @@
 #endif
 
 #include "core/log.h"
+#include "os/process.h"
 
 namespace bootytrap::sw {
 
@@ -239,16 +240,8 @@ inline std::optional<std::string> lookup(const char* name) {
 // variable switches.def does not define
 inline void report_environment() {
     load_all();
-#ifdef _WIN32
-    LPWCH block = GetEnvironmentStringsW();
-    if (!block) return;
-    for (const wchar_t* w = block; *w; w += std::wcslen(w) + 1) {
-        std::string e;
-        for (const wchar_t* c = w; *c; ++c) e += *c < 128 ? char(*c) : '?';
-        if (e.compare(0, 10, "BOOTYTRAP_")) continue;
-        const std::size_t eq = e.find('=');
-        if (eq == std::string::npos) continue;
-        const std::string name = e.substr(0, eq), text = e.substr(eq + 1);
+    for (const auto& [name, text] : rt::os::environment_variables()) {
+        if (name.compare(0, 10, "BOOTYTRAP_")) continue;
         const Def* d = find(name);
         if (!d) {
             BT_WARN("switches", "%s=%s is set but not defined in switches.def (a typo?)\n", name.c_str(), text.c_str());
@@ -264,8 +257,6 @@ inline void report_environment() {
             case Type::str: BT_INFO("switches", "%s=%s\n", name.c_str(), text.c_str()); break;
         }
     }
-    FreeEnvironmentStringsW(block);
-#endif
 }
 
 }  // namespace bootytrap::sw
