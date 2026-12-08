@@ -23,7 +23,7 @@ offsets and header facts. Commands are at the end.
 | Data start in the RPF header (word at +4) | 27,328 (0x6AC0) |
 | First stream offset | 28,672 (0x7000) |
 | Zero padding between streams | 1,094,744 bytes (includes 1,344 bytes before the first stream) |
-| Bytes after the last stream | 22,812: 3,884 zero bytes to the next 4 KiB boundary, then the 18,928-byte RPF trailer (the header's `u32 +12`; [rpf.md](rpf.md#the-trailer-at-eof)) |
+| Bytes after the last stream | 22,812: 3,884 zero bytes to the next 4 KiB boundary, then the 18,928-byte RPF trailer (the header's `u32 +12`; rpf.md (archived)) |
 | Other carved file types | none; the whole data area is Bink 2 |
 | Revisions | 505 `KB2n`, 10 `KB2j` |
 | Frame rate | 30/1 in all 515 headers |
@@ -337,7 +337,7 @@ The loader-side runs behind these numbers are recorded in [`runtime/test/bink_de
   Xbox semantics, not necessarily `malloc`.
 - **What the RPF trailer holds.** The 22,812 bytes after the last stream are no longer unexplained (ASSET-318):
   3,884 zeros pad to a 4 KiB boundary, and the remaining 18,928 bytes, to EOF, are exactly the header's `u32 +12`,
-  the RPF9 trailer ([rpf.md](rpf.md#the-trailer-at-eof); confirmed in 14 of the package's 22 archives, 8
+  the RPF9 trailer (rpf.md (archived); confirmed in 14 of the package's 22 archives, 8
   undecided, none against). Its contents are high-entropy (7.99 bits per byte) with no zlib or `KB2` header, like the TOC; this
   project does not decode them.
 - **Whether every frame of all 515 streams decodes correctly.** All 515 open and decode their first two frames

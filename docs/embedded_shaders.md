@@ -88,7 +88,7 @@ All spans fit inside their enclosing parts, and all 104 `STAT` and outer `DXIL` 
 * **XDAT tag `0x07`:** 52/52 contain a `DXIL` program header whose declared bitcode is byte-identical to that of
   the outer `DXIL` part. None contains the `NOBC` marker. The whole `0x07` record is not the same as the whole
   outer part, which also contains `XDAT`. This differs from the `NOBC` form documented for the game's shader
-  corpus in [fssm_crosscheck.md](fssm_crosscheck.md); it does not change that separate measurement.
+  corpus in fssm_crosscheck.md (archived); it does not change that separate measurement.
 
 The bitcode is what a PC D3D12 compiler consumes; the runtime path is the `XBCH` record. The constructor passes
 the **whole container** to the compute-PSO call: at `0x180021330` it loads `DAT_180025700` with size `0x1134`
@@ -144,7 +144,7 @@ component integrated into RAGE, not Rockstar shader code). Grouped by phase:
 ## 4. They are console FSSM, and the existing translator already takes them
 
 The `XBCH` record has the same shape as the game's own shaders: `XBCH` + stored/unpacked sizes + a zlib stream
-that expands to `FSSM` ([fssm_crosscheck.md](fssm_crosscheck.md)). On all 52 containers:
+that expands to `FSSM` (fssm_crosscheck.md (archived)). On all 52 containers:
 
 | step | result |
 |---|---|

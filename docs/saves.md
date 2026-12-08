@@ -43,7 +43,7 @@ blocks, which confirms the framing, padding and offsets. The JSAV carries no che
 
 Block conventions:
 - Each block is `{"$0x<group>":{"$0x<hash>":{...}}}`, with one group hash for code blocks and one for script blocks. The inner hash equals the index entry's hash. **confirmed**
-- Keys are 32-bit hashes written as `"$0x%08x"`: the **case-sensitive** joaat (seed 0, no lower-casing) of the engine or script name, the same rule as the member hashes in [world_names.md](world_names.md). **confirmed**, see [Key names](#key-names).
+- Keys are 32-bit hashes written as `"$0x%08x"`: the **case-sensitive** joaat (seed 0, no lower-casing) of the engine or script name, the same rule as the member hashes in world_names.md (archived). **confirmed**, see [Key names](#key-names).
 - Reserved, unhashed keys **(confirmed)**:
   - `$x $y $z $w` vectors and quaternions
   - `$content` + `$data` typed arrays (`int_array`, `int64_array`, `char_array`, `float_array`, `short_array`)

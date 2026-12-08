@@ -902,7 +902,7 @@ are cited for ABI facts only. No code, headers, generated stubs, comments or tab
 from either project. The PE and disassembly facts in section 3 were produced locally from the
 shipped `XboxBvhBuilder.dll`; the public slot table was parsed from the installed Windows SDK
 10.0.26100.0. No game data was read, decrypted or executed. See
-[`docs/related_projects.md`](related_projects.md) for the project-level rule.
+`docs/related_projects.md` (archived) for the project-level rule.
 
 The XboxBvhBuilder export names quoted in section 3.1 are mangled C++ symbols from the DLL's
 export table, reproduced as ABI facts. The GUID values in section 3.2 are 16-byte constants from
@@ -947,7 +947,7 @@ the SDK; the console GUIDs are attributed to SCARAB in
 - [d3d12_xs_surface.md](d3d12_xs_surface.md) §2, §4, §5, §5.1, §6, §7, §9 — the export/IID
   contract, console GUIDs, extension catalogue, GCL8 correction, DMA list rule and `PresentX`
   status.
-- [related_projects.md](related_projects.md) — the GPL-2.0-only and GPL-3.0-only provenance
+- related_projects.md (archived) — the GPL-2.0-only and GPL-3.0-only provenance
   rules.
 - SCARAB, pinned at `d304fa26c0292e2f3ba76f23b15c9f30734bec02`:
   [`docs/d3d12-xs-wrapper.md:69-97`](https://github.com/p-portela/SCARAB/blob/d304fa2/docs/d3d12-xs-wrapper.md),

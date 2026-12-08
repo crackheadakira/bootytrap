@@ -396,7 +396,7 @@ BLAS is identified by that stream's crc32 (197,324 distinct).
   the first 8 bytes of MD5, SHA-1, SHA-256 and BLAKE2b (both byte orders), compared in full, masked to 55 bits
   and shifted right by 9. 32-bit joaat, FNV-1a and CRC32 of the names match either key half at the chance rate.
   The name set is close to complete: the same Murmur3 h1 reproduces 228,610 of the 228,681 distinct archetype keys
-  (`c8a7b90a`, [world_names.md](world_names.md)).
+  (`c8a7b90a`, world_names.md (archived)).
 * **Not an entity field.** 0 keys equal any entity id (`1b60404d`, 1,664,626 distinct) or archetype key
   (`c8a7b90a`, 228,681 distinct) of the 1,670,435 entities a whole-archive `world_index.py` run reads, also
   byte-swapped, with the halves swapped or masked to 55 bits.

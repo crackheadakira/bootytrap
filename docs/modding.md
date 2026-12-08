@@ -63,7 +63,7 @@ The format is in `runtime/core/mods.h`; `runtime/test/mods_test.cpp` (ctest `mod
 ## The Mandy mod (`mods/mandy_prison_intro`)
 
 Lucia's player model is `player_story000_00` (model id `0xE472B687`); Mandy is `cs_mandy`
-(`0xD7C0CDFF`). Both ids are measured in the packs tables ([character_skeleton.md](character_skeleton.md),
+(`0xD7C0CDFF`). Both ids are measured in the packs tables (character_skeleton.md (archived),
 "The Mandy search") and are the `joaat` of those names. Mandy has no drawable of her own: `cs_mandy`
 uses the same shared female body as Lucia, and her look comes from her own nine-entry variation table.
 Swapping the archetype therefore hands the game Mandy's model info, variation table included, rather

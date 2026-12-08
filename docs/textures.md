@@ -551,7 +551,7 @@ shaders (`d5ed50f4`, `ea8d09d0`, `39ddb9ca`) do not declare a `0xC8E8C282` slot 
 jacket, the crop tee and every other garment on them have no albedo by shader design, not because
 a texture is missing. Not every garment is on them: the bikini top and the undies are on other
 shaders and account for nine of the `0xC8E8C282` references, six and three material rows
-([character_models.md](character_models.md)). Exporters must **not** fall back to the first
+(character_models.md (archived)). Exporters must **not** fall back to the first
 texture when a material has no such slot; a `speculartex`
 sheet painted as a base colour is the usual symptom. The hashes are treated as measured corpus
 semantics, not as a claim that they are globally unique across every shader.

@@ -771,7 +771,7 @@ python -m pytest tests/test_image_fuzz_hw.py
   translator run; a seed names the same textures for both.
 - **The T# per family** (`hw_oracle/tsharp.py`, exact words in `tests/test_image_fuzz_hw.py`). Facts from Mesa's AMD
   register database and `ac_descriptors.c` and LLVM's `SIDefines.h` (MIT / Apache-2.0; own code, see
-  [related_projects.md](related_projects.md)). GFX10 and GFX11 differ here, and GFX12 is a third layout that is not
+  related_projects.md (archived)). GFX10 and GFX11 differ here, and GFX12 is a third layout that is not
   built (`--oracle hw` on gfx12xx exits 77 with that reason):
 
   | | GFX10 (gfx10xx, RDNA1/2) | GFX11 (gfx11xx, RDNA3 and RDNA3.5) |
