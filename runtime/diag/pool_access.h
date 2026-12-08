@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "os/fault.h"
 #include "os/vm.h"
 #include "core/log.h"
 #include "core/shims.h"
@@ -133,18 +134,9 @@ inline Who who(const Pool& p, const CONTEXT& start) {
             w.runtime = true;
             return w;
         }
-        DWORD64 image_base = 0;
-        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &image_base, nullptr);
-        if (!fn) {
-            if (c.Rsp < stack_lo || c.Rsp + 8 > stack_hi) break;
-            c.Rip = *reinterpret_cast<DWORD64*>(c.Rsp);
-            c.Rsp += 8;
-            continue;
-        }
-        void* data = nullptr;
-        DWORD64 frame = 0;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, c.Rip, fn, &c, &data, &frame, nullptr);
-        if (c.Rsp < stack_lo || c.Rsp >= stack_hi) break;
+        bool leaf = false;
+        if (!rt::os::unwind::step(c, stack_lo, stack_hi, &leaf)) break;
+        if (!leaf && (c.Rsp < stack_lo || c.Rsp >= stack_hi)) break;
     }
     return w;
 }
@@ -289,7 +281,7 @@ inline void sweep(Pool& p) {
         if (!page.cpu || !page.gpu || page.state == State::guarded || now - page.since < arm) continue;
         // Added at the first guard, as copy_ledger's: by then the title's own handler (which takes every access
         // violation as its crash) exists, and a handler added later runs ahead of it
-        static const bool handler = AddVectoredExceptionHandler(1, &handle_fault) != nullptr;
+        static const bool handler = rt::os::fault::add_handler(&handle_fault) != nullptr;
         (void)handler;
         if (rt::os::vm::protect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage,
                                 rt::os::vm::kNoAccess, &page.old)) {

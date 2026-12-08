@@ -37,6 +37,7 @@
 #include <system_error>
 #include <vector>
 
+#include "os/fault.h"
 #include "os/vm.h"
 #include "os/clock.h"
 #include "core/base_reservation.h"
@@ -149,7 +150,7 @@ void install_clzero_emulation() {
         __cpuid(regs, static_cast<int>(0x80000008));
         if (regs[1] & 1) return;  // the CPU has CLZERO
     }
-    AddVectoredExceptionHandler(1, &emulate_clzero);
+    rt::os::fault::add_handler(&emulate_clzero);
     BT_INFO("cpu", "this CPU has no CLZERO; the title's CLZERO instructions are emulated");
 }
 
@@ -180,26 +181,18 @@ void install_title_heap_placement(const rt::Module& module) {
 
 namespace sw = bootytrap::sw;
 
-// Walks `c` into `frames` from `depth` on (at most 32); the frame count. A __try frame, no C++ objects: a thread
-// stopped in a Wine syscall or with a corrupt stack gives a context the unwind faults on (sp593: a null read in
-// RtlVirtualUnwind took the game down during a stall report), and the walk then stops there.
+// Walks `c` into `frames` from `depth` on (at most 32); the frame count. Guarded: a thread stopped in a Wine syscall
+// or with a corrupt stack gives a context the unwind faults on (sp593: a null read in RtlVirtualUnwind took the game
+// down during a stall report), and the walk then stops there.
 static int walk_frames(CONTEXT* c, std::uint64_t* frames, int depth) {
-    __try {
-        for (int f = depth; f < 32 && c->Rip; ++f) {
-            frames[depth++] = c->Rip;
-            DWORD64 image = 0;
-            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c->Rip, &image, nullptr);
-            if (!fn) {  // a leaf: the return address is at RSP
-                c->Rip = *reinterpret_cast<const DWORD64*>(c->Rsp);
-                c->Rsp += 8;
-                continue;
+    rt::os::fault::guarded(
+        [&] {
+            for (int f = depth; f < 32 && c->Rip; ++f) {
+                frames[depth++] = c->Rip;
+                rt::os::unwind::step(*c);
             }
-            void* handler_data = nullptr;
-            DWORD64 establisher = 0;
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c->Rip, fn, c, &handler_data, &establisher, nullptr);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+        },
+        rt::os::fault::Catch::any);
     return depth;
 }
 
@@ -466,7 +459,7 @@ void print_frames(const char* tag, const std::uint64_t* frames, int depth) {
 
 void* dtor_hook(void* object, int flags) {
     Death d{};
-    d.depth = RtlCaptureStackBackTrace(1, 24, reinterpret_cast<void**>(d.frames), nullptr);
+    d.depth = rt::os::unwind::capture(1, reinterpret_cast<void**>(d.frames), 24);
     d.thread = GetCurrentThreadId();
     {
         std::lock_guard lock(g_mutex);
@@ -480,7 +473,7 @@ std::uint64_t release_hook(void* object) {
     const std::int32_t refs = object ? *reinterpret_cast<const std::int32_t*>(static_cast<const std::uint8_t*>(object) + 8) : 0;
     if (object && (first != g_vtable || refs <= 0) && g_reports.fetch_add(1) < 16) {
         std::uint64_t frames[24];
-        const int depth = RtlCaptureStackBackTrace(1, 24, reinterpret_cast<void**>(frames), nullptr);
+        const int depth = rt::os::unwind::capture(1, reinterpret_cast<void**>(frames), 24);
         BT_DEBUG("image watch", "Release of %p on thread %lu, which is no longer a live image: first "
                      "qword 0x%llx (image vtable 0x%llx), refcount %d\n", object, GetCurrentThreadId(),
                      (unsigned long long)first, (unsigned long long)g_vtable, refs);
@@ -579,16 +572,7 @@ LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
             int depth = 0;
             frames[depth++] = p.rip;
             for (int f = 1; f < 24 && copy.Rip; ++f) {
-                DWORD64 image = 0;
-                PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(copy.Rip, &image, nullptr);
-                if (!fn) {
-                    copy.Rip = *reinterpret_cast<const DWORD64*>(copy.Rsp);
-                    copy.Rsp += 8;
-                } else {
-                    void* handler_data = nullptr;
-                    DWORD64 establisher = 0;
-                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, copy.Rip, fn, &copy, &handler_data, &establisher, nullptr);
-                }
+                rt::os::unwind::step(copy);
                 if (f > 1 || copy.Rip != p.rip) frames[depth++] = copy.Rip;
             }
             if (g_nan_end) {
@@ -628,7 +612,7 @@ void install() {
         g_nan_begin = std::strtoull(nan, &c, 16);
         g_nan_end = g_nan_begin + ((c && *c == ':') ? std::strtoull(c + 1, nullptr, 16) : 0x10);
     }
-    AddVectoredExceptionHandler(1, &handler);
+    rt::os::fault::add_handler(&handler);
     rt::os::start_thread([] { keeper(nullptr); });
     BT_INFO("write watch", "%p..%p read-only, writes of 0x%llx logged\n",
                  reinterpret_cast<void*>(g_begin), reinterpret_cast<void*>(g_end), (unsigned long long)kPattern);
@@ -786,7 +770,7 @@ static void log_terminate() {
         }
     }
     std::uint64_t frames[32];
-    const int depth = RtlCaptureStackBackTrace(0, 32, reinterpret_cast<void**>(frames), nullptr);
+    const int depth = rt::os::unwind::capture(0, reinterpret_cast<void**>(frames), 32);
     BT_ERROR("std", "terminate on thread %lu (%s)", GetCurrentThreadId(), what);
     print_stack("terminate", GetCurrentThreadId(), frames, depth);
     std::fflush(stderr);

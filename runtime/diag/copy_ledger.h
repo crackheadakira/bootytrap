@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "os/fault.h"
 #include "os/vm.h"
 #include "core/log.h"
 #include "core/shims.h"
@@ -172,18 +173,9 @@ inline Who who(const CONTEXT& start) {
     for (int i = 0; i < 8 && c.Rip; ++i) {
         if (c.Rip >= t.game_lo && c.Rip < t.game_hi) return Who::game;
         if (c.Rip >= t.rt_lo && c.Rip < t.rt_hi) return Who::self;
-        DWORD64 image_base = 0;
-        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &image_base, nullptr);
-        if (!fn) {
-            if (c.Rsp < stack_lo || c.Rsp + 8 > stack_hi) break;
-            c.Rip = *reinterpret_cast<DWORD64*>(c.Rsp);
-            c.Rsp += 8;
-            continue;
-        }
-        void* data = nullptr;
-        DWORD64 frame = 0;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, c.Rip, fn, &c, &data, &frame, nullptr);
-        if (c.Rsp < stack_lo || c.Rsp >= stack_hi) break;
+        bool leaf = false;
+        if (!rt::os::unwind::step(c, stack_lo, stack_hi, &leaf)) break;
+        if (!leaf && (c.Rsp < stack_lo || c.Rsp >= stack_hi)) break;
     }
     return Who::self;
 }
@@ -235,7 +227,7 @@ inline void guard(int path, std::uintptr_t src, std::uint64_t bytes) {
     Touch& t = touch();
     // Registered at the first guard, as the write tracker's: by then the title has added its own handler, which takes
     // every access violation as its crash, and a handler added later runs ahead of it
-    static const bool handler = AddVectoredExceptionHandler(1, &handle_fault) != nullptr;
+    static const bool handler = rt::os::fault::add_handler(&handle_fault) != nullptr;
     (void)handler;
     // New pages are settled in three steps, so that the ownership checks, which take XMem's and the write tracker's
     // locks, run outside this one

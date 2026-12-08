@@ -30,6 +30,7 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+#include "os/fault.h"
 #include "os/vm.h"
 #include "core/log.h"
 #include "core/switches.h"
@@ -96,7 +97,7 @@ inline int track(std::uintptr_t base, std::size_t size) {
     static const bool off = !sw::get(sw::WRITE_TRACK);
     if (off) return -1;
     std::lock_guard lock(s.mutex);
-    if (!s.handler) s.handler = AddVectoredExceptionHandler(1, &handle_fault);
+    if (!s.handler) s.handler = rt::os::fault::add_handler(&handle_fault);
     const int n = s.count.load(std::memory_order_relaxed);
     if (n >= kMaxRegions || !size) return -1;
     Region& g = s.regions[n];

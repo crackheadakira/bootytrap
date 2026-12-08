@@ -85,8 +85,11 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
    use the portable calls; the title's own `VirtualAlloc`/`VirtualFree`/`XMemVirtualQuery`/write-watch calls keep
    their Win32 words through `vm::win32`, which natively becomes larp-win32-linux's functions of the same names.
    Left: `core/base_reservation.h` (step 6) and the PE sampler (step 8).
-5. **`rt::os::fault` (A6):** the vectored-handler abstraction with a CONTEXT view; `__try` sites become explicit
-   probes (`rt::os::readable`-style).
+5. **`rt::os::fault` (A6):** done 2026-12-08 (`runtime/os/fault.h`, Windows backend). Handlers keep the Win64
+   vectored shape, since larp-loader dispatches signals the same way and the title's handlers share the chain; their
+   registration, the `__try` probes (`fault::guarded`, `fault::copy`) and unwinding (`unwind::step`, `capture`,
+   function tables) go through `os/`. Natively `guarded` needs a recovery point the handler resumes at (step 7).
+   Left: the PE sampler (step 8).
 6. **Native target (A7 + B + C):**
    - a CMake Linux target;
    - `ms_abi` annotations and `win32_types.h`;

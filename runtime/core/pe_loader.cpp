@@ -1,3 +1,4 @@
+#include "os/fault.h"
 #include "os/vm.h"
 #include "core/pe_loader.h"
 
@@ -792,35 +793,30 @@ void*** running_thread_tls_vector(HANDLE thread) {
 }
 
 // Another thread's TLS array and one entry of it, read through its TEB. False when the memory is not there any more
-// (the thread was terminated). No C++ objects in these three: they are __try frames.
+// (the thread was terminated): these three are guarded probes.
 bool read_thread_slot(void*** vector, uint32_t index, void**& slots, void*& value) noexcept {
-    __try {
-        slots = *vector;
-        value = slots ? slots[index] : nullptr;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        slots = nullptr;
-        value = nullptr;
-        return false;
-    }
+    const bool ok = rt::os::fault::guarded(
+        [&] {
+            slots = *vector;
+            value = slots ? slots[index] : nullptr;
+        },
+        rt::os::fault::Catch::any);
+    if (!ok) slots = nullptr, value = nullptr;
+    return ok;
 }
 
 bool write_thread_slot(void** slots, uint32_t index, void* value) noexcept {
-    __try {
-        slots[index] = value;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return rt::os::fault::guarded([&] { slots[index] = value; }, rt::os::fault::Catch::any);
 }
 
 // Puts `saved` back where `block` is, if it is still there.
 void restore_thread_slot(void*** vector, uint32_t index, void* block, void* saved) noexcept {
-    __try {
-        void** slots = *vector;
-        if (slots && slots[index] == block) slots[index] = saved;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    rt::os::fault::guarded(
+        [&] {
+            void** slots = *vector;
+            if (slots && slots[index] == block) slots[index] = saved;
+        },
+        rt::os::fault::Catch::any);
 }
 
 // Takes a block out of its slot and frees it. The existing-threads lock is held; b.vector is null when the thread
@@ -1240,7 +1236,7 @@ Loader::~Loader() {
             uninstall_tls_for_thread(*m);
         }
         // Before the image is freed: a stale table would let a later stack walk read unmapped memory.
-        if (m->function_table) RtlDeleteFunctionTable(static_cast<PRUNTIME_FUNCTION>(m->function_table));
+        rt::os::unwind::delete_function_table(m->function_table);
         if (m->tls_block) rt::os::vm::release(m->tls_block);
         if (m->base) rt::os::vm::release(m->base);
         delete m;
@@ -1424,8 +1420,8 @@ void Loader::register_unwind(Module& m) {
         if (info > m.size || m.size - info < 4) reject(i, "has unwind data outside the image");
         previous_end = f.EndAddress;
     }
-    if (!RtlAddFunctionTable(table, count, reinterpret_cast<DWORD64>(m.base)))
-        throw std::runtime_error(m.name + ": RtlAddFunctionTable failed");
+    if (!rt::os::unwind::add_function_table(table, count, reinterpret_cast<std::uint64_t>(m.base)))
+        throw std::runtime_error(m.name + ": its function table could not be registered");
     m.function_table = table;
     m.function_count = count;
 }

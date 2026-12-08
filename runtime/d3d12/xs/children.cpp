@@ -1,4 +1,5 @@
 // Queue, fence and allocator proxies, frame events and the pacer, the fence mirror and the queue's PresentX.
+#include "os/fault.h"
 #include "d3d12/xs/proxy.h"
 #include "os/clock.h"
 #include "os/lock.h"
@@ -320,8 +321,8 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
 // True when the fault logger is installed (once per process; a failure is logged once).
 bool install_table_overrun_handler() {
     static const bool installed = [] {
-        if (AddVectoredExceptionHandler(0, &table_overrun_handler)) return true;
-        BT_WARN("d3d12_xs", "AddVectoredExceptionHandler failed (error %lu); a slot past a queue or "
+        if (rt::os::fault::add_handler(&table_overrun_handler, rt::os::fault::Order::last)) return true;
+        BT_WARN("d3d12_xs", "the fault handler could not be added (error %lu); a slot past a queue or "
                      "fence proxy table faults without being named\n", GetLastError());
         return false;
     }();

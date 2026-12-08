@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "os/fault.h"
 #include "os/vm.h"
 #include "core/shims.h"
 #include "diag/startup_trace.h"
@@ -283,7 +284,7 @@ void* make_common_stub() {
     rf->EndAddress = static_cast<DWORD>(n);
     rf->UnwindData = kUnwindOffset;
     // Without the table the stub still works; only a stack walk through it (a debugger, an exception) stops there.
-    if (!RtlAddFunctionTable(rf, 1, reinterpret_cast<DWORD64>(region)))
+    if (!rt::os::unwind::add_function_table(rf, 1, reinterpret_cast<std::uint64_t>(region)))
         BT_WARN("unimplemented", "RtlAddFunctionTable failed for the unimplemented-import stub (error %lu): "
                 "stack walks cannot pass through it", GetLastError());
     rt::os::vm::flush_code(region, kRegionSize);

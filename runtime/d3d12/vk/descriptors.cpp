@@ -1,4 +1,5 @@
 // Descriptors: placed descriptor heaps, image and sampler descriptors, the bindless registry, view creation.
+#include "os/fault.h"
 #include "d3d12/vk/device.h"
 #include "core/overlay_stats.h"
 #include "diag/copy_ledger.h"
@@ -708,7 +709,7 @@ void watch_descriptor_write(std::uint64_t va, const std::uint8_t* bytes, std::si
     std::uint32_t d[8] = {};
     std::memcpy(d, bytes + (watched - va), std::min<std::size_t>(32, va + size - watched));
     void* frames[24] = {};
-    const USHORT n = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
+    const int n = rt::os::unwind::capture(0, frames, 24);
     std::string chain;
     const auto game = reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr));
     for (USHORT f = 0; f < n; ++f) {

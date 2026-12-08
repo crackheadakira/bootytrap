@@ -1,4 +1,5 @@
 // Title memory: mirrors of title-placed buffers, the title arena sync, upload blocks, slabs and title tiles.
+#include "os/fault.h"
 #include "os/vm.h"
 #include "d3d12/vk/device.h"
 #include "core/shims.h"
@@ -275,14 +276,9 @@ bool watch_path(unsigned bit) { return (sw::get(sw::WRITE_WATCH_PATHS) & bit) !=
 }  // namespace vkd
 
 // memcpy that turns an access violation into false: title memory a stale descriptor names may have been released since
-// it was first seen. No C++ objects here: a function with __try cannot have any that need unwinding.
+// it was first seen.
 static bool guarded_copy(void* destination, const void* source, std::size_t size) {
-    __try {
-        std::memcpy(destination, source, size);
-        return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
+    return rt::os::fault::copy(destination, source, size);
 }
 
 // Readable ranges of the title's own allocations, valid for one commit epoch (copy_readable)

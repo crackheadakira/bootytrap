@@ -36,6 +36,7 @@
 #include <string>
 #include <vector>
 
+#include "os/fault.h"
 #include "os/vm.h"
 #include "core/shims.h"
 #include "core/switches.h"
@@ -128,17 +129,12 @@ inline std::string stack_from(const CONTEXT& start_context) {
     for (int i = 0; i < kMaxFrames && c.Rip; ++i) {
         if (i) out += ',';
         out += quote(where(c.Rip));
-        DWORD64 image_base = 0;
-        PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(c.Rip, &image_base, nullptr);
-        if (!fn) {  // a leaf function: the return address is at [rsp]
-            if (!c.Rsp || IsBadReadPtr(reinterpret_cast<void*>(c.Rsp), 8)) break;
-            c.Rip = *reinterpret_cast<DWORD64*>(c.Rsp);
-            c.Rsp += 8;
-            continue;
-        }
-        void* handler_data = nullptr;
-        DWORD64 frame = 0;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, c.Rip, fn, &c, &handler_data, &frame, nullptr);
+        std::uint64_t image_base = 0;
+        // A leaf function's return address is at [rsp]: read only when it can be
+        if (!rt::os::unwind::function_entry(c.Rip, image_base) &&
+            (!c.Rsp || IsBadReadPtr(reinterpret_cast<void*>(c.Rsp), 8)))
+            break;
+        rt::os::unwind::step(c);
     }
     return out + "]";
 }
@@ -372,10 +368,7 @@ inline LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
 #ifdef _MSC_VER
     // Under /EHsc, catch(...) does not catch SEH faults (e.g. a bad DBG_PRINTEXCEPTION_C pointer or corrupt unwind).
     // Keep the __try frame free of C++ destructors so in_handler is always reset and the exception still propagates.
-    __try {
-        log_exception(*info);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+    rt::os::fault::guarded([&] { log_exception(*info); }, rt::os::fault::Catch::any);
 #else
     struct Reset {
         ~Reset() { in_handler = false; }
@@ -407,7 +400,7 @@ inline bool open(const wchar_t* path, int* error = nullptr) {
         static const int atexit_registered = std::atexit(&close);
         (void)atexit_registered;
     }
-    detail::veh = AddVectoredExceptionHandler(1, &detail::handler);
+    detail::veh = rt::os::fault::add_handler(&detail::handler);
     detail::on.store(true, std::memory_order_release);
     event("trace_open", "\"pid\":" + std::to_string(GetCurrentProcessId()));
     return true;
@@ -416,7 +409,7 @@ inline bool open(const wchar_t* path, int* error = nullptr) {
 // Removes the handler and closes the file (tests and process exit via atexit).
 inline void close() {
     detail::on.store(false, std::memory_order_release);
-    if (detail::veh) RemoveVectoredExceptionHandler(detail::veh);
+    rt::os::fault::remove_handler(detail::veh);
     detail::veh = nullptr;
     const std::lock_guard lock(detail::mutex());
     if (detail::file) std::fclose(detail::file);

@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "os/fault.h"
 #include "os/vm.h"
 #include "core/log.h"
 #include "core/switches.h"
@@ -115,7 +116,7 @@ inline LONG CALLBACK handle_fault(EXCEPTION_POINTERS* info) {
 inline void guard_locked(std::uintptr_t cpu, std::uint32_t index, Page& page) {
     // Added at the first guard: by then the title's own handler (which takes every access violation as its crash)
     // exists, and a handler added later runs ahead of it
-    static const bool handler = AddVectoredExceptionHandler(1, &handle_fault) != nullptr;
+    static const bool handler = rt::os::fault::add_handler(&handle_fault) != nullptr;
     (void)handler;
     if (page.guarded) return;
     if (rt::os::vm::protect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage, rt::os::vm::kRead,

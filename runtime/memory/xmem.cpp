@@ -9,6 +9,7 @@
 // ASSUMPTION: the attribute word is not decoded by the measured call sites (one passes 0x5e50000). Until a call
 // site shows the alignment/type fields, every block is 64-byte aligned (covers cache lines and SIMD) and a size of
 // zero is rounded up to one byte so the result is a stable, non-null pointer that XMemFree can release.
+#include "os/fault.h"
 #include "os/vm.h"
 #include "diag/bvh_probe.h"
 #include "diag/diag_log.h"
@@ -829,7 +830,7 @@ LONG CALLBACK remap_fault(EXCEPTION_POINTERS* info);
 State& state() {
     static State* s = [] {
         auto* created = new State;  // never destroyed: remap_fault may run during process exit
-        AddVectoredExceptionHandler(1, &remap_fault);
+        rt::os::fault::add_handler(&remap_fault);
         return created;
     }();
     return *s;

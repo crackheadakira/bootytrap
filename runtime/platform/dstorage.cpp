@@ -33,6 +33,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "os/fault.h"
 #include "platform/dstorage_memory.h"
 #include "platform/dstorage_xs_abi.h"
 #include <libdeflate.h>
@@ -473,31 +474,20 @@ File* live_file(IDStorageFileX* p) {
 
 // ---- Reads --------------------------------------------------------------------------------------------------------
 
-// memmove that turns an access violation into an error instead of ending the process. No C++ objects here: a
-// function with __try cannot have any that need unwinding.
+// memmove that turns an access violation into an error instead of ending the process.
 bool guarded_move(void* destination, const void* source, size_t size) {
-    __try {
-        std::memmove(destination, source, size);
-        return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
-                                                                  : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
+    return rt::os::fault::copy(destination, source, size);
 }
 
 // Reads one byte of every page of the range. A page that XMem is remapping faults into its remap handler, which waits
 // for the remap and resumes. False when a page is really not mapped.
 bool touch_pages(const void* start, size_t size) {
-    __try {
+    return rt::os::fault::guarded([&] {
         const auto* p = static_cast<const volatile uint8_t*>(start);
         const size_t to_next_page = 0x1000 - (reinterpret_cast<uintptr_t>(start) & 0xfff);
         if (size) (void)p[0];
         for (size_t i = to_next_page; i < size; i += 0x1000) (void)p[i];
-        return true;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER
-                                                                  : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
+    });
 }
 
 HRESULT read_error(DWORD error) {
