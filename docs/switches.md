@@ -249,6 +249,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_UNIMPLEMENTED` | str | `log` | Unimplemented import policy: log, fail or stop |
 | `BOOTYTRAP_VK_DEVICE` | str | unset | Part of the Vulkan device name to use, any case (no match fails) |
 | `BOOTYTRAP_VK_VALIDATION` | flag | `0` | Enable the Vulkan validation layer with sync validation |
+| `BOOTYTRAP_XSTORE_OWNED_DURABLES` | str | `9PN4LLBR8RCH,9PLVSSH8849X` | Offline durable-license product IDs (default: Ultimate Edition Upgrade and Vintage Vice City Pack) |
 | `BOOTYTRAP_XS_FRAME_INTERVAL_SLOT` | u64 | `78` | Xbox device slot for SetFrameIntervalX (3..127) |
 | `BOOTYTRAP_XS_LIST_X_SLOT` | u64 | `73` | Xbox device slot for CreateCommandListX (3..127) |
 | `BOOTYTRAP_XS_QUEUE_X_SLOT` | u64 | `48` | Xbox device slot for CreateCommandQueueX (3..127) |

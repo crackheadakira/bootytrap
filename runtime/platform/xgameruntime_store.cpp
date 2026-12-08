@@ -31,12 +31,14 @@
 #include <ctime>
 #include <iterator>
 #include <mutex>
+#include <string_view>
 #include <unordered_set>
 
 #include <XAsync.h>
 #include <XAsyncProvider.h>
 #include <XTaskQueue.h>
 #include "core/log.h"
+#include "core/switches.h"
 
 namespace {
 
@@ -134,10 +136,11 @@ template <int Slot> HRESULT STDMETHODCALLTYPE unknown_slot(void*) {
 
 const char kProductsIdentity = 0, kLicenseIdentity = 0, kCanAcquireIdentity = 0, kGameLicenseIdentity = 0,
            kAddOnsIdentity = 0, kUpdatesIdentity = 0;
+const char kDurableIdentity = 0, kDurableOwned = 0, kDurableUnowned = 0;
 
 size_t result_size(const void* identity) {
     if (identity == &kProductsIdentity) return sizeof(XStoreProductQueryHandle);
-    if (identity == &kLicenseIdentity) return sizeof(XStoreLicenseHandle);
+    if (identity == &kLicenseIdentity || identity == &kDurableOwned || identity == &kDurableUnowned) return sizeof(XStoreLicenseHandle);
     if (identity == &kCanAcquireIdentity) return sizeof(XStoreCanAcquireLicenseResult);
     if (identity == &kGameLicenseIdentity) return sizeof(XStoreGameLicense);
     return 0;   // add-ons, updates: a count of 0, no buffer
@@ -157,8 +160,10 @@ HRESULT CALLBACK store_provider(XAsyncOp op, const XAsyncProviderData* data) {
         if (!data->buffer || data->bufferSize < result_size(identity)) return E_INVALIDARG;
         if (identity == &kProductsIdentity) {
             *static_cast<XStoreProductQueryHandle*>(data->buffer) = new_handle<XStoreProductQuery>(g_queries);
-        } else if (identity == &kLicenseIdentity) {
+        } else if (identity == &kLicenseIdentity || identity == &kDurableOwned) {
             *static_cast<XStoreLicenseHandle*>(data->buffer) = new_handle<XStoreLicense>(g_licenses);
+        } else if (identity == &kDurableUnowned) {
+            *static_cast<XStoreLicenseHandle*>(data->buffer) = nullptr;
         } else if (identity == &kCanAcquireIdentity) {
             auto* r = static_cast<XStoreCanAcquireLicenseResult*>(data->buffer);
             *r = XStoreCanAcquireLicenseResult{};
@@ -189,7 +194,7 @@ HRESULT begin(XStoreContextHandle context, XAsyncBlock* async, const char* ident
 HRESULT STDMETHODCALLTYPE store_create_context(void*, XUserHandle, XStoreContextHandle* out) {
     if (!out) return E_POINTER;
     *out = new_handle<XStoreContext>(g_contexts);
-    BT_INFO_FIRST(1, "xgameruntime", "XStore offline: the game license is active, no add-ons, no updates\n");
+    BT_INFO_FIRST(1, "xgameruntime", "XStore offline: game license active, durable licenses use XSTORE_OWNED_DURABLES, no updates\n");
     return S_OK;
 }
 
@@ -258,6 +263,35 @@ HRESULT STDMETHODCALLTYPE store_acquire_package_result(void*, XAsyncBlock* async
     if (!out) return E_POINTER;
     *out = nullptr;
     return XAsyncGetResult(async, &kLicenseIdentity, sizeof(*out), out, nullptr);
+}
+
+// 71/72: acquire a license for a durable by store product ID.
+HRESULT STDMETHODCALLTYPE store_acquire_durable_async(void*, XStoreContextHandle c, const char* store_id,
+                                                       XAsyncBlock* async) {
+    if (!store_id || !async) return E_POINTER;
+    if (!live(g_contexts, c) || !*store_id) return E_INVALIDARG;
+    std::string_view remaining = bootytrap::sw::get(bootytrap::sw::XSTORE_OWNED_DURABLES);
+    bool owned = false;
+    while (!remaining.empty()) {
+        const auto comma = remaining.find(',');
+        if (remaining.substr(0, comma) == store_id) {
+            owned = true;
+            break;
+        }
+        if (comma == std::string_view::npos) break;
+        remaining.remove_prefix(comma + 1);
+    }
+    const char* result = owned ? &kDurableOwned : &kDurableUnowned;
+    BT_INFO_FIRST(16, "xgameruntime", "XStore durable %s: %s in offline entitlement list\n",
+                  store_id, owned ? "found" : "absent");
+    return XAsyncBegin(async, const_cast<char*>(result), &kDurableIdentity,
+                       "XStoreAcquireLicenseForDurablesAsync", store_provider);
+}
+
+HRESULT STDMETHODCALLTYPE store_acquire_durable_result(void*, XAsyncBlock* async, XStoreLicenseHandle* out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    return XAsyncGetResult(async, &kDurableIdentity, sizeof(*out), out, nullptr);
 }
 
 // 22: bool XStoreIsLicenseValid(const XStoreLicenseHandle storeLicenseHandle)
@@ -455,8 +489,8 @@ const void* const kStoreVtable[] = {
     FN(store_register),                      // 68 XStoreRegisterPackageLicenseLost
     FN(store_unregister),                    // 69 XStoreUnregisterPackageLicenseLost
     FN(unknown_slot<70>),                    // 70 XStoreIsAvailabilityPurchasable (2; no documented signature)
-    FN(offline_failure<71>),                 // 71 XStoreAcquireLicenseForDurablesAsync (3)
-    FN(offline_failure<72>),                 // 72 XStoreAcquireLicenseForDurablesResult (3)
+    FN(store_acquire_durable_async),                 // 71 XStoreAcquireLicenseForDurablesAsync (3)
+    FN(store_acquire_durable_result),                 // 72 XStoreAcquireLicenseForDurablesResult (3)
     FN(offline_failure<73>),                 // 73 XStoreShowAssociatedProductsUIAsync (4)
     FN(offline_failure<74>),                 // 74 XStoreShowAssociatedProductsUIResult (4)
     FN(offline_failure<75>),                 // 75 XStoreShowProductPageUIAsync (4)

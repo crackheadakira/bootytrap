@@ -239,6 +239,7 @@ SWITCH(DS_TRIGGERS, str, "game", input, "DualSense adaptive triggers: game (its 
 SWITCH(DS_TRIGGER_FREQ, u64, "30", input, "DualSense trigger rumble frequency in Hz (1..255)")
 SWITCH(DS_TRIGGER_GAIN, f64, "1", input, "DualSense trigger effect strength scale (0..4)")
 SWITCH(GAMEINPUT_THREAD, flag, "1", input, "Poll input on a background thread (0: only from poll())")
+SWITCH(XSTORE_OWNED_DURABLES, str, "9PN4LLBR8RCH,9PLVSSH8849X", platform, "Offline durable-license product IDs (default: Ultimate Edition Upgrade and Vintage Vice City Pack)")
 SWITCH(KEYBOARD_PAD, str, "", input, "Keyboard as a pad: 1/on/focus (focused), always, or 0/off")
 SWITCH(MOUSE_SENSITIVITY, f64, "1", input, "Mouse movement scale (0.1..10)")
 SWITCH(PROMPTS, str, "auto", input, "Button prompts: auto, xbox, playstation/ps5, ps4, ps3, nintendo/switch, keyboard")
