@@ -39,12 +39,13 @@ pub fn root_of(path: &str) -> PathBuf {
 /// The shader stage from the carve index next to the input folder (read once per process, from the first path's
 /// index), else from the name's prefix
 pub fn stage_of(name: &str, path: &str) -> String {
-    static STAGES: OnceLock<Mutex<Option<HashMap<String, String>>>> = OnceLock::new();
-    let lock = STAGES.get_or_init(|| Mutex::new(None));
+    // Per index.json: one process (the launcher) translates several corpora, each with its own index
+    static STAGES: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, String>>>> = OnceLock::new();
+    let lock = STAGES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = lock.lock().unwrap();
-    let stages = guard.get_or_insert_with(|| {
+    let idx = root_of(path).join("index.json");
+    let stages = guard.entry(idx.clone()).or_insert_with(|| {
         let mut m = HashMap::new();
-        let idx = root_of(path).join("index.json");
         let entries = std::fs::read_to_string(&idx)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
