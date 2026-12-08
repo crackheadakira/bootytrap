@@ -900,6 +900,49 @@ bool DeviceState::arena_allocate(VkDeviceSize bytes, VkDeviceSize alignment, VkD
     return false;
 }
 
+// DEBUG (BOOTYTRAP_ADDR_CHECK): rdna2spirv emit/compute.rs ADDR_CHECK_PAGE, the top 64 KiB of the runtime's range
+static constexpr VkDeviceSize kAddrCheckPage = 0xffbf0000, kAddrCheckBytes = 0x10000;
+
+void DeviceState::addr_check_setup() {
+    if (!sw::get(sw::ADDR_CHECK)) return;
+    std::lock_guard lock(arena.mutex);
+    for (auto it = arena.free.begin(); it != arena.free.end(); ++it) {
+        const VkDeviceSize block = it->first, end = it->first + it->second;
+        if (block > kAddrCheckPage || kAddrCheckPage + kAddrCheckBytes > end) continue;
+        if (!ensure_backed(kAddrCheckPage, kAddrCheckBytes)) break;
+        arena.free.erase(it);
+        if (kAddrCheckPage > block) arena.free[block] = kAddrCheckPage - block;
+        if (kAddrCheckPage + kAddrCheckBytes < end) arena.free[kAddrCheckPage + kAddrCheckBytes] = end - kAddrCheckPage - kAddrCheckBytes;
+        std::memset(arena.mapped + kAddrCheckPage, 0, kAddrCheckBytes);
+        addr_check_on = true;
+        BT_WARN("addr check", "debug page at console 0x%llx\n", (unsigned long long)kAddrCheckPage);
+        return;
+    }
+    BT_WARN("addr check", "the debug page at console 0x%llx is not free in the runtime's range: off\n",
+            (unsigned long long)kAddrCheckPage);
+}
+
+void DeviceState::addr_check_report(const char* when) {
+    if (!addr_check_on) return;
+    const auto* w = reinterpret_cast<const volatile std::uint32_t*>(arena.mapped + kAddrCheckPage);
+    const std::uint32_t count = w[0];
+    if (count == addr_check_seen) return;
+    const std::uint32_t kept = std::min<std::uint32_t>(count, 4000);
+    // per (instruction, kind): how often and the first VA
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::pair<std::uint32_t, std::uint64_t>> by;
+    for (std::uint32_t i = 0; i < kept; ++i) {
+        const volatile std::uint32_t* r = w + 4 + 4 * i;
+        auto& e = by[{r[0], r[3]}];
+        if (!e.first++) e.second = r[1] | (std::uint64_t(r[2]) << 32);
+    }
+    static const char* const kKinds[] = {"?", "global", "s_load", "bvh node", "buffer emulation", "native V#"};
+    BT_WARN("addr check", "%s: %u out-of-window accesses so far (%u recorded)\n", when, count, kept);
+    for (const auto& [key, e] : by)
+        BT_WARN("addr check", "  instruction +0x%x (%s): %u times, first VA 0x%llx\n", key.first,
+                key.second < 6 ? kKinds[key.second] : "?", e.first, (unsigned long long)e.second);
+    addr_check_seen = count;
+}
+
 void DeviceState::report_arena() {
     std::lock_guard lock(arena.mutex);
     if (!arena.size) return;

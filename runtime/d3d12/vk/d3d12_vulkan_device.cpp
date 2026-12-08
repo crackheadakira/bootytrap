@@ -653,6 +653,7 @@ bool Device::create_arena() {
                 std::memset(arena.mapped, 0, kArenaReserved);  // the zero page unbound vertex and index buffers read
                 arena.address = 0;  // the window's base, set when the window takes the arena's place
                 state_.reserve_runtime_blocks(std::min<VkDeviceSize>(arena.size / 4, VkDeviceSize(512) << 20));
+                state_.addr_check_setup();
                 g_arena_state = &state_;
                 arena.peak_end = kArenaReserved;
                 arena.log = sw::get(sw::ARENA_LOG);
@@ -692,6 +693,7 @@ bool Device::create_arena() {
     arena.address = vk.vkGetBufferDeviceAddress(state_.info.device, &address);
     arena.size = info.size;
     state_.reserve_runtime_blocks(std::min<VkDeviceSize>(arena.size / 4, VkDeviceSize(512) << 20));
+    state_.addr_check_setup();
     g_arena_state = &state_;
     arena.peak_end = kArenaReserved;
     arena.log = sw::get(sw::ARENA_LOG);

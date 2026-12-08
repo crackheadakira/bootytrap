@@ -80,6 +80,7 @@ SWITCH(RESIDENCY_REPORT, flag, "0", diag, "Log the layer's residency report ever
 SWITCH(SKIP_INT3, flag, "0", diag, "With --trace: log each guest int3 once per address and step over it")
 SWITCH(STACKS, str, "", diag, "Seconds after launch (comma list) to print every thread's unwound stack")
 SWITCH(STALL_MS, u64, "2000", diag, "Milliseconds the oldest unfinished GPU list may stand still before a stall dump (min 50)")
+SWITCH(ADDR_CHECK, flag, "0", diag, "Reserve the debug page at console 0xffbf0000 that shaders translated with RDNA2SPIRV_ADDR_CHECK=1 record out-of-window accesses in (instruction offset, VA, kind); reported in the census and the hang dump")
 SWITCH(STOP_AT, str, "", diag, "End the run at a package: bvh (before the first bvh/ list) or a package name (label-hold)")
 SWITCH(TEXDUMP, str, "0", diag, "Debug builds: 1 = first 512x512 GPU-view textures detiled, 2 = first 64 fills of any")
 SWITCH(TEXTURE_BACKING, str, "", diag, "File to trace title-placed buffers whose pages could not be imported")

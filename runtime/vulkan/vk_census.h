@@ -24,6 +24,8 @@
 namespace bootytrap::census {
 
 inline PFN_vkAllocateMemory g_allocate = nullptr;
+// DEBUG (BOOTYTRAP_ADDR_CHECK): the D3D12 layer's report of translated shaders' out-of-window accesses
+inline void (*addr_check_report)(const char* when) = nullptr;
 inline PFN_vkFreeMemory g_free = nullptr;
 
 struct Memory {
@@ -98,6 +100,7 @@ inline void report_loop() {
             last[i] = v;
         }
         BT_INFO("census", "per frame:%s\n", named.c_str());
+        if (addr_check_report) addr_check_report("census");
         // DEBUG: live bindless image entries (with a set 0 index, and raw-only ones kept while it was full) and the
         // views that found it full; DirectStorage per request kind over the 10 s, and request latency
         BT_INFO("census", "bindless: %lld images with an index, %lld raw-only, %lld views found the arrays full\n",

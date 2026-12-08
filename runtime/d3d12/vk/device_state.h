@@ -463,6 +463,11 @@ struct DeviceState {
 
     // Printed once at device release, so a run reports the size the arena needs.
     void report_arena();
+    // DEBUG (BOOTYTRAP_ADDR_CHECK): the debug page of translated shaders' out-of-window accesses
+    void addr_check_setup();
+    void addr_check_report(const char* when);
+    bool addr_check_on = false;
+    std::uint32_t addr_check_seen = 0;
 
     void arena_release(VkDeviceSize offset, VkDeviceSize bytes, ArenaUse use);
 

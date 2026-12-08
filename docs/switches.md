@@ -39,6 +39,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 
 | Switch | Type | Default | What it does |
 |---|---|---|---|
+| `BOOTYTRAP_ADDR_CHECK` | flag | `0` | Reserve the debug page at console 0xffbf0000 that shaders translated with RDNA2SPIRV_ADDR_CHECK=1 record out-of-window accesses in (instruction offset, VA, kind); reported in the census and the hang dump |
 | `BOOTYTRAP_BCPACK_DUMP` | u64 | `0` | Dump the first N BCPack requests per BC format (packed + decoded) under CAPTURE_DIR/bcpack |
 | `BOOTYTRAP_COPY_HEAPS` | flag | `0` | Sort title memory copied per submit by game heap and log totals every 5 s |
 | `BOOTYTRAP_COPY_LEDGER` | str | unset | owners: copied bytes by who allocated their title memory; touch: also guard title pages copied for the GPU until the title touches them (diag/copy_ledger.h; system calls into them fail) |

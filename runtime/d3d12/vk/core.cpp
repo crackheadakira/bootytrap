@@ -848,6 +848,9 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         if (!bootytrap::gpu_markers::init(owned.device, vkGetDeviceProcAddr, memory))
             BT_WARN("gpu markers", "BOOTYTRAP_GPU_MARKERS: the marker ring could not be made\n");
         bootytrap::gpu_markers::dump_inputs = &dump_hung_dispatch;
+        bootytrap::census::addr_check_report = [](const char* when) {
+            if (g_arena_state) g_arena_state->addr_check_report(when);
+        };
         if (!draw_probe_parts().empty()) bootytrap::gpu_markers::draw_probe = &draw_probe_record;
         if (!table_snapshot_prefixes().empty()) {
             bootytrap::gpu_markers::table_snapshot = &table_snapshot_record;
