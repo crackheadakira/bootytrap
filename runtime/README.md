@@ -1,30 +1,30 @@
 # gta6rt
 
-`gta6rt` is the native Windows runtime for the Xbox Series build. It is deliberately small: the game
-executable is still missing from the package used here, so this directory contains the machinery that
-can be built and tested without it — the PE loader, the measured import shims, and the GPU/Vulkan test
-tools.
+`gta6rt` is the runtime: it maps the game's executable and DLLs (the PE loader below), resolves their imports to
+the console system-software shims in this folder, and runs the title's D3D12 for Xbox on Vulkan (`d3d12/`, `vulkan/`).
+It is built as a Windows x64 executable and runs under the patched Proton (`patches/wine`); a native Linux build is
+planned.
 
 ## Build
 
-The normal path is the repository build script:
+From the repository root, with the launcher (`launcher/`):
 
-```powershell
-powershell -File scripts/build_runtime.ps1
+```sh
+./launcher/target/release/launcher runtime --repo . --jobs 12
 ```
 
-It uses CMake + Ninja from Visual Studio when available, otherwise `cl.exe`, and writes
-`runtime\build\gta6rt.exe` plus `gta6rt_tls_host.dll` (the loader's TLS-index helper; it must stay next to
-the executable). The direct CMake path works too:
+It configures `runtime/build/windows` once (CMake + Ninja, clang-cl with the xwin MSVC SDK through
+`runtime/cmake/clang-cl-xwin.cmake`; `XWIN_DIR` or `~/.local/share/xwin-sdk`) and builds `gta6rt.exe` and
+`gta6rt_tls_host.dll` (the loader's TLS-index helper; it must stay next to the executable). By hand:
 
-```powershell
-cmake -S runtime -B runtime/build
-cmake --build runtime/build --config RelWithDebInfo
+```sh
+cmake -S runtime -B runtime/build/windows -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    --toolchain runtime/cmake/clang-cl-xwin.cmake -DXWIN_DIR=$HOME/.local/share/xwin-sdk
+cmake --build runtime/build/windows --target gta6rt gta6rt_tls_host
 ```
 
-Requirements: Windows x64, Visual Studio 2022 with the C++ desktop workload. The GPU tools need the
-Vulkan SDK; the runtime and CPU tests do not. The loader is x64-only and the PE mapper rejects any
-other machine.
+The build runs `tools/gen_d3d12_stubs.py` (Python 3) to generate `d3d12_stubs.h`. The loader is x64-only and the PE
+mapper rejects any other machine.
 
 ## Dry run
 
@@ -221,8 +221,7 @@ Current limits, by design:
   (`platform/gameinput.cpp`), so any controller SDL supports works, with rumble, Xbox trigger rumble, force feedback
   and trigger haptics where SDL opens the pad as a haptic device, and on a DualSense adaptive-trigger effects and the
   lightbar. Optional and CMake-only: built when an installed SDL3 is found,
-  or with `-DBOOTYTRAP_SDL3_FETCH=ON` to download the pinned release; nothing is downloaded otherwise, and the
-  `scripts/build_runtime.ps1` cl.exe fallback never builds it. See [docs/gameinput.md](../docs/gameinput.md) for the mapping, the `BOOTYTRAP_DS_*` settings and what is
+  or with `-DBOOTYTRAP_SDL3_FETCH=ON` to download the pinned release; nothing is downloaded otherwise. See [docs/gameinput.md](../docs/gameinput.md) for the mapping, the `BOOTYTRAP_DS_*` settings and what is
   unverified.
 
 ### What `xgameruntime.dll` reports: environment overrides
@@ -230,8 +229,8 @@ Current limits, by design:
 The `xgameruntime` shim (`platform/xgameruntime.cpp`) answers the title's questions about the console and its package
 with fixed values. Five environment variables change an answer, for trying another of the title's code paths. Each
 is read on every call, and a value that is empty or too long for its buffer is ignored.
-`tests/test_docs_env_vars.py` fails when the runtime or `make_game.py` reads a `BOOTYTRAP_*` variable that no
-document names.
+Every other `BOOTYTRAP_*` switch is defined in `core/switches.def` and listed in
+[docs/switches.md](../docs/switches.md) (`tools/switches.py docs` regenerates it, `check` finds undefined reads).
 
 | variable | default | what it changes |
 |---|---|---|
@@ -247,10 +246,10 @@ imports are unknown until it is available.
 
 ## Tests
 
-For a Visual Studio build, pass CTest the same configuration you built above.
+See [docs/testing.md](../docs/testing.md). In short:
 
-```powershell
-ctest --test-dir runtime/build -C RelWithDebInfo --output-on-failure
+```sh
+ctest --test-dir runtime/build/windows --output-on-failure
 ```
 
 On Windows the build configures the CPU tests that do not need a GPU or game files, including the
@@ -313,7 +312,7 @@ The PE-loader and Bink-decode tests that need the retail package are optional: w
 the files in place and never copy or commit game data.
 
 `shader_library_corpus_test` runs the D3D12 layer's shader lookup (`shaders/shader_library.h`) over a work folder
-that `make_game.py --stages shaders` built from your copy. With `BOOTYTRAP_SHADERS=<work>/shaders/spirv` it takes
+that the launcher's shader stage built from your copy. With `BOOTYTRAP_SHADERS=<work>/shaders/spirv` it takes
 every container in `<work>/shaders/dxbc` (or `BOOTYTRAP_SHADER_DXBC`), inflates its FSSM program and looks it up
 under the stage its DXIL program header names. Each container has to find its own `index.json` entry and a
 readable `.spv`, every entry has to be reached, and in containers with more than one 0x0D payload no earlier
@@ -412,12 +411,12 @@ lines from synthetic fixtures only.
 Get-Content startup.jsonl | ConvertFrom-Json | Group-Object kind | Select-Object Count, Name
 ```
 
-[tools/boot_trace.py](../tools/boot_trace.py) prints the first-boot summary of this file and of the
+`attic/tools/boot_trace.py` (archived) prints the first-boot summary of this file and of the
 `--trace-d3d12` log (modules, unimplemented calls with their callers, DllMain/TLS results, exceptions with their
 stack, the exit, and the D3D12 calls by outcome and first call per method):
 
 ```powershell
-python -I tools\boot_trace.py startup.jsonl --d3d12 d3d12.log
+python -I attic\tools\boot_trace.py startup.jsonl --d3d12 d3d12.log
 ```
 
 [docs/boot.md](../docs/boot.md) is the runbook around it: the commands, the triage order and the open questions'
@@ -559,7 +558,7 @@ one-frame test and the scene with `ctest -R "^(d3d12_translated_draw_guest|d3d12
 For an externally generated M1.5 shader fixture, use the runner directly:
 
 ```sh
-python -I scripts/run_guest_scene.py --loader path/to/gta6rt.exe --guest path/to/tiny_guest_draw.exe \
+python -I attic/scripts/run_guest_scene.py --loader path/to/gta6rt.exe --guest path/to/tiny_guest_draw.exe \
     --shaders path/to/m15_shaders --out new-scene-run --negative-controls
 ```
 
