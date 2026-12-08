@@ -44,7 +44,6 @@
 #include "diag/bvh_probe.h"
 #include "diag/file_watch.h"
 #include "diag/wait_census.h"
-#include "core/window_close.h"
 #include "diag/copy_ledger.h"
 #include "diag/pool_access.h"
 #include "memory/stream_pager.h"
@@ -1035,7 +1034,6 @@ int wmain(int argc, wchar_t** argv) {
         }
         bootytrap::pool_roles::install(main_module.base);
         rt::memory::note_title_allocation(main_module.base, main_module.size, rt::memory::Owner::image);
-        if (run) bootytrap::window_close::install();
         bootytrap::game_patches::install(main_module.base);
         rt::d3d12_xs::install_streamer_hooks(main_module.base);
         bootytrap::wait_census::install(main_module.base);

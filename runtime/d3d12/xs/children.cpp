@@ -3,6 +3,7 @@
 #include "os/clock.h"
 #include "os/lock.h"
 #include "os/thread.h"
+#include "os/window.h"
 #include "os/file.h"
 
 namespace rt::d3d12_xs {
@@ -262,19 +263,7 @@ std::uint64_t* fence_value_address(ChildProxy* self) {
 // Queue slot 32 is PresentX(plane count, planes, parameters) on the console: the retail title calls it once per frame
 // with (1, planes, parameters), as often as allocator slot 9. The presenter is made on the first call that finds the
 // title's window, which the title creates itself before the device.
-HWND find_title_window() {
-    HWND found = nullptr;
-    EnumWindows(
-        [](HWND h, LPARAM out) -> BOOL {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(h, &pid);
-            if (pid != GetCurrentProcessId() || !IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
-            *reinterpret_cast<HWND*>(out) = h;
-            return FALSE;
-        },
-        reinterpret_cast<LPARAM>(&found));
-    return found;
-}
+HWND find_title_window() { return static_cast<HWND>(rt::os::window::title_window()); }
 
 HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t planes, std::uint64_t params) {
     BT_SECTION("present");

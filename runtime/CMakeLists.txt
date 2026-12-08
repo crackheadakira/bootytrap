@@ -529,7 +529,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
         URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz
         URL_HASH SHA256=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-      # Only what gamepads need: the joystick, HIDAPI, haptic, sensor and power code, in a static library.
+      # Gamepads (joystick, HIDAPI, haptic, sensor, power) and video for the game window, in a static library.
       set(SDL_SHARED OFF CACHE BOOL "" FORCE)
       set(SDL_STATIC ON CACHE BOOL "" FORCE)
       set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
@@ -537,14 +537,15 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
       set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
       set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
       set(SDL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
-      foreach(_sdl_off SDL_AUDIO SDL_VIDEO SDL_GPU SDL_RENDER SDL_CAMERA SDL_DIALOG SDL_TRAY)
+      foreach(_sdl_off SDL_AUDIO SDL_GPU SDL_RENDER SDL_CAMERA SDL_DIALOG SDL_TRAY)
         set(${_sdl_off} OFF CACHE BOOL "" FORCE)
       endforeach()
+      set(SDL_VIDEO ON CACHE BOOL "" FORCE)
       FetchContent_MakeAvailable(SDL3)
     endif()
   endif()
   if(BOOTYTRAP_SDL3 AND TARGET SDL3::SDL3-static)
-    target_sources(bootytrap PRIVATE platform/gameinput.cpp)
+    target_sources(bootytrap PRIVATE platform/gameinput.cpp platform/window_shim.cpp os/window.cpp)
     target_link_libraries(bootytrap PRIVATE SDL3::SDL3-static)
 
     # GameInput through the shim registry on SDL virtual joysticks: no controller, no game data.
@@ -559,12 +560,9 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
       target_link_libraries(${_gi} PRIVATE SDL3::SDL3-static)
     endforeach()
   else()
-    if(BOOTYTRAP_SDL3)
-      message(STATUS "GameInput shim not built: no installed SDL3 found. Set SDL3_DIR, or pass -DBOOTYTRAP_SDL3_FETCH=ON "
-                     "to download the pinned SDL3 release (see docs/gameinput.md)")
-    else()
-      message(STATUS "GameInput shim not built (BOOTYTRAP_SDL3=OFF)")
-    endif()
+    # The game window (os/window.cpp) and GameInput are SDL3's.
+    message(FATAL_ERROR "bootytrap needs SDL3: set SDL3_DIR, or pass -DBOOTYTRAP_SDL3_FETCH=ON to download the pinned "
+                        "release (see docs/gameinput.md)")
   endif()
 
 elseif(NOT WIN32)

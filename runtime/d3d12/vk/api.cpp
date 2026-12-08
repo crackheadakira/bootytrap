@@ -1,4 +1,5 @@
 // The rt::d3d12 functions the rest of the runtime reaches the Vulkan device through (d3d12_com.h).
+#include "os/window.h"
 #include "d3d12/vk/device.h"
 
 namespace rt::d3d12 {
@@ -604,7 +605,11 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
                                                                 info.queue_family, surface,  // owns the surface
                                                                 info.swapchain_maintenance1 && tear_allowed,
                                                                 [window]() -> VkExtent2D {
-                                                                    RECT r{};
+                                                                    std::uint32_t w = 0, h = 0;
+                                                                    if (window == rt::os::window::title_window() &&
+                                                                        rt::os::window::client_size(w, h))
+                                                                        return {w, h};
+                                                                    RECT r{};  // a test's own window
                                                                     if (GetClientRect(window, &r)) {
                                                                         return {static_cast<uint32_t>(r.right - r.left),
                                                                                 static_cast<uint32_t>(r.bottom - r.top)};
