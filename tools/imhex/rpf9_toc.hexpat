@@ -16,10 +16,12 @@
 //   cell data   from here to the second block; a cell = data + offset + stride * row
 // Second block, at +0x08: the row index of the last (+0x22) columns, then their cell data (same rules).
 //
-// Attributes whose readers were seen: 0xb7076b6245d35fb5 u32 path hash, joaat-style final mix of the path without
-// its extension (FUN_145305ee0, FUN_14056ec70); 0xba180afb232d1b4b u32 at +0x0C, 0x33f70dfaf2c50989 low 40 bits,
-// 0x4eaa16dd829995bc u32 at +4: an offset in 16-byte units, tried in that order (FUN_1400c6950);
-// 0xcbb68ff7b7078db7 u32 (FUN_144f60ab0).
+// Packfile_FindEntryByPath (0x145305880) consumes the virtual mount prefix. It removes the final suffix only
+// if ExtensionToId (0x14056ee50) recognizes it. The path hash uses ASCII lowercase and maps backslash to slash.
+// 0xb7076b6245d35fb5: JOAAT32 (0x144fc21d0). 0x73bcb72dce74f11f: MurmurHash3 x64_128 first word (0x144f66de0).
+// Entry locators, in order (0x1400c6950): 0xba180afb232d1b4b u32 offset at +0xC, extension ID at +0x10;
+// 0x33f70dfaf2c50989 low 40-bit offset, extension ID at +5; 0x4eaa16dd829995bc u32 offset at +4,
+// extension ID at +0xE. Offsets are in 16-byte units. See tools/rpf9/match_toc_paths.py.
 
 #pragma description RPF9 header plus decrypted TOC: directory, blob, columns, row index, cell data
 #pragma endian little
@@ -56,9 +58,9 @@ struct Header {
     u32 u32_28;
     u8 row_index_width [[comment("1, 2, or 4 bytes per row-index cell")]];
     u8 flags_2d [[comment("bit 0: 16-byte alignment, else 4/8-byte")]];
-    u8 u8_2e;
+    u8 metadata_selector;
     u8 u8_2f;
-    u32 u32_30;
+    u32 secondary_blob_tail_size;
     padding[12];
 } [[static]];
 
@@ -68,9 +70,10 @@ struct DirEntry {
 };
 
 fn format_attribute(u64 a) {
-    if (a == 0xb7076b6245d35fb5) return "path hash";
+    if (a == 0xb7076b6245d35fb5) return "path hash (JOAAT32)";
+    if (a == 0x73bcb72dce74f11f) return "path hash (Murmur64)";
     if (a == 0xba180afb232d1b4b || a == 0x33f70dfaf2c50989 || a == 0x4eaa16dd829995bc)
-        return "offset (16-byte units)";
+        return "file locator (offset and extension ID)";
     if (a == 0xcbb68ff7b7078db7) return "read by FUN_144f60ab0";
     return std::format("0x{:016X}", a);
 };

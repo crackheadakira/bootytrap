@@ -51,8 +51,8 @@ Three findings from the same run:
 - `anim.rpf` is the richest archive for names (64,785 named streams, 367,190 path mentions, almost all `.clip`).
   `movies.rpf` produced no zlib streams, and `script.rpf` and `story000_script.rpf` no names.
 
-The 11.89% is the ceiling of this method, not a progress figure: the rest of the names are in the encrypted TOC,
-which this project does not decode. #1790 also confirms the TOC is not ECB (no duplicate 16-byte blocks in 62,487).
+The 11.89% is the coverage of this payload scan. The decrypted TOC lookup uses hashes, so it can also verify
+candidate names found elsewhere. #1790 reports no duplicate 16-byte blocks in 62,487 in the encrypted TOC.
 The full name index is not published; the issue offers salted hashes of the paths and identifiers so that another
 run can be compared without publishing a name.
 
@@ -184,11 +184,31 @@ editor. It shows the 0x40-byte header (the magic, the data offset at `+4`, the t
 words by offset with the values seen in the 22 archives of the 1.0.2.1 package; `+0x34..+0x3F` is zero) and the
 range from `+0x40` to the data offset as the TOC, one opaque byte array. It decodes nothing in that range. `python -I tests/test_imhex_patterns.py` runs it on a synthetic header when ImHex is installed.
 
+### Looking up paths in a decrypted TOC
+
+[rpf9_toc.hexpat](../tools/imhex/rpf9_toc.hexpat) shows the decrypted column layout.
+[match_toc_paths.py](../tools/rpf9/match_toc_paths.py) takes one or more candidate paths relative to their virtual
+mount. Give it a decrypted `*_toc.bin` or a directory of them. `--paths-file` adds newline-delimited candidates and
+`--exe-strings` adds candidates from local ASCII strings. Results include the zero-based file index, archive offset,
+extension ID and which stored hashes agree.
+
+In the 1.0.2.1 executable, `Packfile_InitMountPrefix` at `0x140a57f70` takes the directory portion of the
+device name. The lookup at `0x145305880` checks the virtual mount prefix separately. It strips a
+recognized final extension from the relative path and compares its numeric extension ID alongside the hash. An
+unrecognized extension stays in the hash input and uses ID `0xff`. Both path hashes fold ASCII case and map
+backslash to slash. The game selects JOAAT32 or the first 64 bits of MurmurHash3 x64_128 by extension type.
+The row index uses separate matrices for the main and second blocks. Within each matrix the entry number selects
+the row and an all-ones cell index denotes an absent value.
+
+The enumeration routine at `0x1428cd5b0` tries a reverse lookup through runtime string registries
+(`0x14553d070` for 64-bit keys and `0x144da8040` for 32-bit keys). The 64-bit registration path at
+`0x144fd8e70` takes both a hash and a string. These registries can supply strings retained by the program
+while loading other data. Enumerating TOC records alone does not populate them.
+
 ## Limits
 
-- The TOC is the hard boundary. File names, original paths and the exact file boundaries come from the TOC,
-  so they are unavailable until the executable (or a documented key/schema) is part of the project. This
-  repository does not search for or distribute keys.
+- The TOC supplies archive offsets and lookup keys. Recovering a filename requires a candidate spelling from
+  another source, and normalization can give multiple spellings the same key.
 - Some archives are not plain zlib (`audio.rpf`, parts of `story000.rpf`/`shared_minigame000.rpf`); the
   recovery tools handle the formats they know and report the rest as unread.
 - Bink 2 video is carved as whole `.bk2` streams. FFmpeg builds generally expose only Bink 1; the package's
