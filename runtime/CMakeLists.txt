@@ -218,6 +218,18 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   target_compile_definitions(gta6rt_zlib PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
   target_link_libraries(gta6rt PRIVATE gta6rt_zlib)
 
+  # Whole-buffer decompression for DirectStorage requests.
+  set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "DirectStorage libdeflate build option" FORCE)
+  set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "DirectStorage libdeflate build option" FORCE)
+  set(LIBDEFLATE_COMPRESSION_SUPPORT OFF CACHE BOOL "DirectStorage libdeflate build option" FORCE)
+  set(LIBDEFLATE_GZIP_SUPPORT OFF CACHE BOOL "DirectStorage libdeflate build option" FORCE)
+  FetchContent_Declare(bootytrap_libdeflate
+    URL https://codeload.github.com/ebiggers/libdeflate/tar.gz/refs/tags/v1.27
+    URL_HASH SHA256=ba2050017be82bac2b18b0bb0e27f1991fc2365cbe5ad5582e05371c617ab1cb
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  FetchContent_MakeAvailable(bootytrap_libdeflate)
+  target_link_libraries(gta6rt PRIVATE libdeflate::libdeflate_static)
+
   # mimalloc: the runtime's operator new/delete (core/runtime_allocator.cpp; BOOTYTRAP_MIMALLOC=0 keeps the CRT's).
   # static.c is the whole allocator in one translation unit; mimalloc's own CMakeLists stays out of the build.
   FetchContent_Declare(bootytrap_mimalloc

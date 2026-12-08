@@ -35,7 +35,7 @@
 
 #include "platform/dstorage_memory.h"
 #include "platform/dstorage_xs_abi.h"
-#include "zlib.h"
+#include <libdeflate.h>
 #include "diag/dstorage_trace.h"
 #include "diag/bvh_probe.h"
 #include "core/overlay_stats.h"
@@ -258,6 +258,7 @@ HRESULT bad_call(const char* method, HRESULT hr, const char* what) {
 struct Stats {
     std::mutex mutex;
     DSTORAGE_STATS s{};
+    std::array<std::atomic<uint32_t>, 4> pending{};
     uint32_t live_queues = 0;  // all priorities; SetStagingBufferSize is refused while queues or files exist
 };
 
@@ -1261,25 +1262,24 @@ private:
         if (r.DestinationSize == 0) return S_OK;
         std::vector<uint8_t> packed;
         if (const HRESULT hr = read_source(e, packed); FAILED(hr)) return hr;
-        std::vector<uint8_t> plain(r.DestinationSize);
-        z_stream z{};
-        if (inflateInit(&z) != Z_OK) return E_OUTOFMEMORY;
-        z.next_in = packed.data();
-        z.avail_in = static_cast<uInt>(packed.size());
-        z.next_out = plain.data();
-        z.avail_out = static_cast<uInt>(plain.size());
+        // A failed decode may write a partial result. Stage it so the title's destination
+        // changes only after the checksum and output size have been validated.
+        const std::unique_ptr<uint8_t[]> plain(new (std::nothrow) uint8_t[r.DestinationSize]);
+        if (!plain) return E_OUTOFMEMORY;
+        using Decoder = std::unique_ptr<libdeflate_decompressor, decltype(&libdeflate_free_decompressor)>;
+        thread_local Decoder decoder(libdeflate_alloc_decompressor(), libdeflate_free_decompressor);
+        if (!decoder) return E_OUTOFMEMORY;
         const std::int64_t inflate_t0 = bootytrap::stats::now_ns();
-        const int result = inflate(&z, Z_FINISH);
+        const auto result = libdeflate_zlib_decompress(decoder.get(), packed.data(), packed.size(),
+                                                       plain.get(), r.DestinationSize, nullptr);
         static auto& decode_ns = bootytrap::stats::named("ds.decode_ns");
         decode_ns.fetch_add(bootytrap::stats::now_ns() - inflate_t0, std::memory_order_relaxed);
-        const uLong produced = z.total_out;
-        inflateEnd(&z);
-        if (result != Z_STREAM_END || produced != r.DestinationSize) {
+        if (result != LIBDEFLATE_SUCCESS) {
             log_once("zlib-error", "a zlib request did not inflate to its destination size (E_FAIL)");
             return E_FAIL;
         }
         log_once("zlib", "zlib requests are inflated on the CPU");
-        return write_destination(e, plain.data(), plain.size());
+        return write_destination(e, plain.get(), r.DestinationSize);
     }
 
     HRESULT execute_request(const Entry& e) {
@@ -1354,8 +1354,8 @@ private:
     }
 
     void set_pending(int delta) {
-        std::lock_guard lock(stats().mutex);
-        priority_stats(stats().s, desc_.Priority).PendingRequestCount += static_cast<uint32_t>(delta);
+        stats().pending[int(desc_.Priority) - int(DSTORAGE_PRIORITY_FIRST)]
+            .fetch_add(static_cast<uint32_t>(delta), std::memory_order_relaxed);
     }
 
     void describe(const Entry& e, DSTORAGE_ERROR_FIRST_FAILURE& f) const {
@@ -1563,6 +1563,9 @@ public:
         }
         std::lock_guard lock(stats().mutex);
         *out = stats().s;
+        for (int p = DSTORAGE_PRIORITY_FIRST; p <= DSTORAGE_PRIORITY_LAST; ++p)
+            priority_stats(*out, static_cast<DSTORAGE_PRIORITY>(p)).PendingRequestCount =
+                stats().pending[p - DSTORAGE_PRIORITY_FIRST].load(std::memory_order_relaxed);
     }
 
 private:
