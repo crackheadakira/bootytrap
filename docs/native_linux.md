@@ -90,11 +90,16 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
    registration, the `__try` probes (`fault::guarded`, `fault::copy`) and unwinding (`unwind::step`, `capture`,
    function tables) go through `os/`. Natively `guarded` needs a recovery point the handler resumes at (step 7).
    Left: the PE sampler (step 8).
-6. **Native target (A7 + B + C):**
-   - a CMake Linux target;
-   - `ms_abi` annotations and `win32_types.h`;
-   - the PE loader binds through our shims, then `larp-win32-linux::resolve`;
-   - our own TEB/TLS and the image-range reservation.
-   - The first goal is "runs until the first missing import", as sketched earlier.
+6. **Native target (A7 + B + C):** in progress. Decided 2026-12-08: larp-loader drives the process natively (maps the
+   images, TEB/TLS, threads, signal dispatch, entry point); wide strings through an `os::wchar` alias (`wchar_t` on
+   Windows, `char16_t` natively); DirectX-Headers plus our own `os/win32_types.h` for the headers.
+   - 6a, done 2026-12-09: `runtime/host` (Rust staticlib on vesuvite `efb6587`, pinned git dependency) and
+     `core/main_native.cpp`; `launcher runtime --native` builds `runtime/build/linux/bootytrap`, run with
+     `runs/run-native.sh`. The game's own `msvcp140`/`vcruntime140` copies are not mapped: larp serves them (its host
+     allow list). Bind report with no Bootytrap shim yet: the executable 477 imports from larp, 72 from the game's
+     DLLs, 38 missing; the DLLs 4 more. All 42 are Bootytrap's console shims: `xmem` 18, `AcpHal` 9, `xapu` 5,
+     `chad` 5, `d3d12_xs` 5, `xg_xs` 2, `XCRDAPI!DStorageGetFactory`, `GameInput!#1`. Executed, the CRT start-up and
+     the game's initialisation run natively up to the first console call, `d3d12_xs!D3D12ConfigureVirtualMemoryX`.
+   - Next: 6b (foundation headers, the shim registry asked first), then the shims in the order they are called.
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

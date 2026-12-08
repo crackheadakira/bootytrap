@@ -38,6 +38,8 @@ pub struct RuntimeBuild {
     pub repo: PathBuf,
     pub build_dir: PathBuf,
     pub jobs: NonZeroUsize,
+    /// The native Linux runtime (an ELF on larp-loader) instead of the Windows build run under Wine.
+    pub native: bool,
 }
 
 #[derive(Debug)]
@@ -127,6 +129,20 @@ impl Config {
                 .clone()
                 .unwrap_or_else(|| self.repo.join("runtime/build/windows")),
             jobs: self.jobs,
+            native: false,
+        }
+    }
+
+    /// The native Linux runtime, in runtime/build/linux unless a build directory is given.
+    pub fn runtime_native(&self) -> RuntimeBuild {
+        RuntimeBuild {
+            repo: self.repo.clone(),
+            build_dir: self
+                .build_dir
+                .clone()
+                .unwrap_or_else(|| self.repo.join("runtime/build/linux")),
+            jobs: self.jobs,
+            native: true,
         }
     }
 
@@ -182,7 +198,9 @@ pub fn build_runtime(build: &RuntimeBuild, mut emit: impl FnMut(Event)) -> io::R
             .arg(&dir)
             .args(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=RelWithDebInfo"]);
 
-        if cfg!(target_os = "linux") {
+        if build.native {
+            configure.args(["-DBOOTYTRAP_NATIVE=ON", "-DBUILD_TESTING=OFF"]);
+        } else if cfg!(target_os = "linux") {
             let sdk = std::env::var_os("XWIN_DIR").map(PathBuf::from).or_else(|| {
                 std::env::var_os("HOME")
                     .map(|home| PathBuf::from(home).join(".local/share/xwin-sdk"))
@@ -207,18 +225,14 @@ pub fn build_runtime(build: &RuntimeBuild, mut emit: impl FnMut(Event)) -> io::R
         run(&mut configure, &mut emit)?;
     }
 
+    let targets: &[&str] = if build.native { &["bootytrap"] } else { &["bootytrap", "bootytrap_tls_host"] };
     run(
         Command::new("cmake")
             .current_dir(repo)
             .arg("--build")
             .arg(dir)
-            .args([
-                "--parallel",
-                &build.jobs.to_string(),
-                "--target",
-                "bootytrap",
-                "bootytrap_tls_host",
-            ]),
+            .args(["--parallel", &build.jobs.to_string(), "--target"])
+            .args(targets),
         &mut emit,
     )
 }

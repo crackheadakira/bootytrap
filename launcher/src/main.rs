@@ -38,6 +38,9 @@ struct Overrides {
     jobs: Option<std::num::NonZeroUsize>,
     #[arg(long, value_enum)]
     shader_profile: Option<ShaderProfile>,
+    /// runtime: build the native Linux runtime (runtime/build/linux) instead of the Windows one.
+    #[arg(long)]
+    native: bool,
 }
 
 fn execute() -> Result<(), Box<dyn std::error::Error>> {
@@ -95,7 +98,10 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
 
     match operation {
         Operation::Configure(_) => {}
-        Operation::Runtime(_) => build_runtime(&config.runtime(), emit)?,
+        Operation::Runtime(args) => {
+            let build = if args.native { config.runtime_native() } else { config.runtime() };
+            build_runtime(&build, emit)?
+        }
         Operation::Shaders(_) => build_shaders(&config.shaders()?, emit)?,
         Operation::Setup(_) => config.setup(emit)?,
     }

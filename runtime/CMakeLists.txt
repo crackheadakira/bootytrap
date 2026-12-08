@@ -566,7 +566,31 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   endif()
 
 elseif(NOT WIN32)
-  message(STATUS "bootytrap requires Windows; only Vulkan tools are available on Linux")
+  # The native Linux runtime (docs/native_linux.md, step 6): larp-loader (host/, Rust) maps and runs the title, and
+  # the runtime's sources join as they are ported. Off by default: the Windows build under Wine is the one to run.
+  option(BOOTYTRAP_NATIVE "Build the native Linux bootytrap (in progress)" OFF)
+  if(BOOTYTRAP_NATIVE)
+    find_program(BOOTYTRAP_CARGO cargo REQUIRED)
+    set(BOOTYTRAP_HOST_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/host")
+    set(BOOTYTRAP_HOST_TARGET "${CMAKE_CURRENT_BINARY_DIR}/cargo-host")
+    set(BOOTYTRAP_HOST_LIB "${BOOTYTRAP_HOST_TARGET}/release/libbootytrap_host.a")
+    file(GLOB_RECURSE BOOTYTRAP_HOST_SOURCES CONFIGURE_DEPENDS "${BOOTYTRAP_HOST_SOURCE}/src/*.rs")
+    add_custom_command(OUTPUT "${BOOTYTRAP_HOST_LIB}"
+      COMMAND "${BOOTYTRAP_CARGO}" build --release --locked
+              --manifest-path "${BOOTYTRAP_HOST_SOURCE}/Cargo.toml" --target-dir "${BOOTYTRAP_HOST_TARGET}"
+      DEPENDS ${BOOTYTRAP_HOST_SOURCES} "${BOOTYTRAP_HOST_SOURCE}/Cargo.toml" "${BOOTYTRAP_HOST_SOURCE}/Cargo.lock"
+      VERBATIM)
+    add_custom_target(bootytrap_host_build DEPENDS "${BOOTYTRAP_HOST_LIB}")
+    add_library(bootytrap_host STATIC IMPORTED)
+    set_target_properties(bootytrap_host PROPERTIES IMPORTED_LOCATION "${BOOTYTRAP_HOST_LIB}")
+    add_dependencies(bootytrap_host bootytrap_host_build)
+    target_link_libraries(bootytrap_host INTERFACE dl pthread m)
+
+    add_executable(bootytrap core/main_native.cpp)
+    target_link_libraries(bootytrap PRIVATE bootytrap_host)
+  else()
+    message(STATUS "bootytrap is built for Windows (run under Wine); -DBOOTYTRAP_NATIVE=ON builds the native one")
+  endif()
 endif()
 
 include(CTest)
@@ -614,7 +638,7 @@ if(BUILD_TESTING)
   add_test(NAME vulkan_device_filter COMMAND vulkan_device_filter_test)
   add_executable(vk_presenter_capture_colour_test test/vk_presenter_capture_colour_test.cpp)
   add_test(NAME vk_presenter_capture_colour COMMAND vk_presenter_capture_colour_test)
-  if(TARGET bootytrap)
+  if(TARGET bootytrap_tls_host)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
       add_executable(cpp_unwind_test test/cpp_unwind_test.cpp)
       add_test(NAME cpp_unwind COMMAND cpp_unwind_test)
@@ -1076,7 +1100,7 @@ if(BUILD_TESTING)
   add_test(NAME shader_library_corpus COMMAND shader_library_corpus_test)
   # Reads all 26,503 containers and modules: about 9 minutes from a hard disk.
   set_tests_properties(shader_library_corpus PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
-  if(TARGET bootytrap)
+  if(TARGET bootytrap_tls_host)
     # Optional: skips unless BOOTYTRAP_GAME_DIR and BOOTYTRAP_MOVIE are set.
     add_executable(bink_decode_test
       test/bink_decode_test.cpp
@@ -1268,12 +1292,12 @@ if(BUILD_TESTING)
   add_test(NAME active_input COMMAND active_input_test)
   if(WIN32 AND TARGET gameinput_test)
     add_test(NAME gameinput COMMAND gameinput_test)
-  elseif(TARGET bootytrap)
+  elseif(TARGET bootytrap_tls_host)
     # Built without SDL3: listed as "Not Run (Disabled)" so it is visible that the shim was not tested.
     add_test(NAME gameinput COMMAND ${CMAKE_COMMAND} -E echo "built without SDL3")
     set_tests_properties(gameinput PROPERTIES DISABLED TRUE)
   endif()
-  if(WIN32 AND TARGET bootytrap AND TARGET tiny_game)
+  if(WIN32 AND TARGET bootytrap_tls_host AND TARGET tiny_game)
     add_test(NAME run_startup_cmdline COMMAND ${CMAKE_COMMAND}
       "-DLOADER=$<TARGET_FILE:bootytrap>" "-DGUEST=$<TARGET_FILE:tiny_startup_cmdline>"
       "-DRUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_startup_cmdline.cmake")
@@ -1642,7 +1666,7 @@ if(TARGET Vulkan::Headers)
   # runtime/cmake/clang-cl-xwin.cmake) has no such prompt, so it is handed the header CMake finds.
   set(_stubs_header)
   set(_stubs_header_ok TRUE)
-  if(TARGET bootytrap AND CMAKE_CROSSCOMPILING)
+  if(TARGET bootytrap_tls_host AND CMAKE_CROSSCOMPILING)
     find_file(BOOTYTRAP_D3D12_HEADER d3d12.h)
     if(BOOTYTRAP_D3D12_HEADER)
       set(_stubs_header --header "${BOOTYTRAP_D3D12_HEADER}")
@@ -1651,7 +1675,7 @@ if(TARGET Vulkan::Headers)
       message(STATUS "d3d12.h not found (set CMAKE_INCLUDE_PATH): the D3D12 COM objects are not built")
     endif()
   endif()
-  if(TARGET bootytrap AND Python3_FOUND AND _stubs_header_ok)
+  if(TARGET bootytrap_tls_host AND Python3_FOUND AND _stubs_header_ok)
     set(BOOTYTRAP_STUBS ${CMAKE_CURRENT_BINARY_DIR}/generated/d3d12_stubs.h)
     add_custom_command(
       OUTPUT ${BOOTYTRAP_STUBS}
@@ -2986,7 +3010,7 @@ if(TARGET Vulkan::Headers)
     set_tests_properties(d3d12_clear_formats PROPERTIES SKIP_RETURN_CODE 77)
 
     # The loader can create this device instead of the host's (D3D12XboxCreateDevice, BOOTYTRAP_D3D12=vulkan).
-    if(TARGET bootytrap)
+    if(TARGET bootytrap_tls_host)
       target_link_libraries(bootytrap PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(bootytrap PRIVATE BOOTYTRAP_VULKAN_DEVICE)
 
@@ -3055,7 +3079,7 @@ if(TARGET Vulkan::Headers)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures/guest_draw/$<CONFIG>"
       )
       if(BOOTYTRAP_GUEST_SCENE)
-        if(NOT TARGET bootytrap OR NOT TARGET SDL3::SDL3-static OR NOT BOOTYTRAP_SDL3)
+        if(NOT TARGET bootytrap_tls_host OR NOT TARGET SDL3::SDL3-static OR NOT BOOTYTRAP_SDL3)
           message(FATAL_ERROR "BOOTYTRAP_GUEST_SCENE requires static SDL3; configure SDL3_DIR or BOOTYTRAP_SDL3_FETCH")
         endif()
         target_compile_definitions(tiny_guest_draw PRIVATE BOOTYTRAP_GUEST_SCENE)
@@ -3063,7 +3087,7 @@ if(TARGET Vulkan::Headers)
       endif()
       # This guest can use a synthetic fixture produced on another machine. Register the automated test
       # if the tools to generate the fixture are available locally.
-      if(CMAKE_HOST_WIN32 AND NOT CMAKE_CROSSCOMPILING AND TARGET d3d12_translated_draw_test AND TARGET bootytrap)
+      if(CMAKE_HOST_WIN32 AND NOT CMAKE_CROSSCOMPILING AND TARGET d3d12_translated_draw_test AND TARGET bootytrap_tls_host)
         add_dependencies(tiny_guest_draw d3d12_translated_draw_test bootytrap)
         add_test(NAME d3d12_translated_draw_guest
                  COMMAND ${CMAKE_COMMAND} -DGTA6RT=$<TARGET_FILE:bootytrap> -DGUEST=$<TARGET_FILE:tiny_guest_draw>
@@ -3090,7 +3114,7 @@ if(TARGET Vulkan::Headers)
       target_link_libraries(fsr_dispatch_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(fsr_dispatch_test PRIVATE BOOTYTRAP_VULKAN_DEVICE)
     endif()
-  elseif(TARGET bootytrap)
+  elseif(TARGET bootytrap_tls_host)
     message(STATUS "Python 3 or d3d12.h missing: the D3D12 COM objects and d3d12_com_test are not built")
   endif()
 

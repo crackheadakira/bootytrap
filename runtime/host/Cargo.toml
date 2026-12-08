@@ -1,0 +1,21 @@
+[package]
+name = "bootytrap-host"
+description = "The native Linux process host: larp-loader maps and runs the title, Bootytrap's shims come first"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+# vesuvite's loader and Win32 layer, pinned to one commit and never vendored (docs/native_linux.md).
+[dependencies]
+larp-loader = { git = "https://github.com/UMCEKO/vesuvite", rev = "efb6587c00a9f2727740abe9390326bea870a4bd" }
+larp-pe = { git = "https://github.com/UMCEKO/vesuvite", rev = "efb6587c00a9f2727740abe9390326bea870a4bd" }
+larp-win32-linux = { git = "https://github.com/UMCEKO/vesuvite", rev = "efb6587c00a9f2727740abe9390326bea870a4bd" }
+anyhow = "1.0"
+
+[profile.release]
+debug = 1
+panic = "abort"
