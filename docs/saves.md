@@ -1,7 +1,7 @@
 # Save files
 
 The game's save containers, measured from one save set (two story saves, a profile record and settings) taken from a
-retail copy, with every file already plain on disk. `tools/saves.py` reads, rebuilds and imports them using only
+retail copy, with every file already plain on disk. `tools/saves.py` (archived) reads, rebuilds and imports them using only
 the standard library. Nothing here decrypts anything. The one high-entropy layer (`SLAYER1`, below) is described
 and left alone.
 
@@ -38,7 +38,7 @@ body  UTF-8 JSON, CRLF between blocks:
       zero padding to a 16-byte boundary
 ```
 
-Both samples have 38 code and 44 script blocks. `tools/saves.py verify` rebuilds them byte for byte from the parsed
+Both samples have 38 code and 44 script blocks. `tools/saves.py verify` (archived) rebuilds them byte for byte from the parsed
 blocks, which confirms the framing, padding and offsets. The JSAV carries no checksum of its own.
 
 Block conventions:
@@ -99,8 +99,8 @@ The profile record (kind 3) has a fixed 1,644-byte payload. Only the first 112 b
 fields, starting with format version 10 and kind 3; the remaining 1,532 bytes (0x5FC) are zero padding reserved for
 future profile expansion and cloud sync.
 
-`tools/saves.py info` reports the profile version, active bytes and verifies the zero-padding boundary;
-`tools/saves.py extract` writes `profile.json`.
+`tools/saves.py info` (archived) reports the profile version, active bytes and verifies the zero-padding boundary;
+`tools/saves.py extract` (archived) writes `profile.json`.
 
 ## SLAYER1: packed copy (not decoded)
 
@@ -114,7 +114,7 @@ future profile expansion and cloud sync.
       and a high-entropy body at +0x180 (~30% of the JSAV's size)
 ```
 
-The body is compressed and/or encrypted. Following AGENTS.md, it's recorded here and not decoded. The plain JSAV next
+The body is compressed and/or encrypted. Following upstream Leonida's rule (no keys, no decryption), it's recorded here and not decoded. The plain JSAV next
 to it holds the same save. The wrapper's header is the only place the autosave's slot name and title appear, so
 `saves.py` reads it for those.
 
@@ -123,7 +123,7 @@ to it holds the same save. The wrapper's header is the only place the autosave's
 The runtime's offline `XGameSaveImpl` (`runtime/platform/xgameruntime_gamesave.cpp`,
 [runtime_imports.md](runtime_imports.md)) keeps `XGameSave` data in
 `BOOTYTRAP_SAVE_DIR\local-user\<container>\<blob>`, defaulting to `%LOCALAPPDATA%\Bootytrap\saves`, with names
-%-encoded. `python -I tools/saves.py import <save folder>... [--out DIR] [--map OLD=CONTAINER/BLOB] [--with-packed]`
+%-encoded. `python -I attic/tools/saves.py import <save folder>... [--out DIR] [--map OLD=CONTAINER/BLOB] [--with-packed]`
 writes payloads in that layout with the same encoding, plus `import-manifest.json` (source, size, SHA-256).
 `--with-packed` also imports `chives.dat`, the packed `SLAYER1` copy of the same save (below), as a blob of its own;
 without it only the plain payload is imported.
@@ -134,47 +134,3 @@ read back byte-identical through its `XGameSaveReadBlobData`.
 **VERIFY:** the title's real container and blob names. The default is container = slot name and blob = payload file
 name, and `--map` overrides it. Confirm or fix them from the executable's `XGameSaveCreateContainer` and
 `XGameSaveSubmitBlobWrite` calls.
-
-## Key names
-
-The hash was found from structure, before trying a dictionary: the code and script group keys are the joaat of names
-derived from the clear-text JSON wrappers around them, with case kept. Measured on the sample set (two story saves
-plus settings, **1,059 distinct keys**), with a dictionary of 1.14 million identifier-like strings harvested by
-`tools/save_keys.py` from the raw bytes and zlib streams of four of the game's own data archives (`common`, `script`,
-`data`, `appdata0`):
-
-| Method | Keys resolved | Expected by chance |
-|---|---|---|
-| joaat, case-sensitive, strings as found | 128 | 0.3 |
-| joaat, lower-cased | 45 (1 not found case-sensitively) | 0.3 |
-| FNV-1, FNV-1a, MurmurHash3-32 | 0 | 0.3 |
-| CRC-32, MurmurHash3-64 low or high half | 1 each | 0.3 |
-| + one- and two-word Pascal/camel/snake names from the 3,000 most frequent words (`--compose 3000`) | +134 | about 7 |
-| + block ids only (82 targets): one or two PascalCase words; script blocks share a fixed name prefix | 33 of 82 (14 code, 19 script) | 0.6 |
-| **Total** | **278 of 1,059 (26%)**, 1 ambiguous | at most about 8 |
-
-Every family except case-sensitive joaat stays at chance level. Code block ids are bare PascalCase nouns, script block
-ids add a common prefix, code fields are PascalCase and many settings fields are camelCase **(likely)**. The other ~780
-names aren't in the data archives: they're code-only or script-local names, so the executable's strings should
-resolve most of them. The resolved names are game data and stay local; only counts belong here.
-
-`save_keys.py resolve` prints these counts for any dictionary. `--out` writes the hash -> name table for local use.
-
-## Tool
-
-`verify` reports on every supplied file. Its exit status is 2 if any file could not be read or parsed,
-otherwise 1 if any rebuild differed, otherwise 0.
-
-```powershell
-python -I tools/saves.py info    <file or folder>...
-python -I tools/saves.py verify  <JSAV>...              # parse every block, rebuild, compare byte for byte
-python -I tools/saves.py extract <JSAV|ASAV> <outdir>   # blocks/*.json, index.json, save.pretty.json
-python -I tools/saves.py pack    <outdir> <JSAV>        # after editing blocks/*.json
-python -I tools/saves.py diff    <JSAV a> <JSAV b>
-python -I tools/saves.py import  <save folder>... [--out DIR] [--map OLD=CONTAINER/BLOB] [--with-packed] [--dry-run] [--force]
-python -I tools/save_keys.py collect <save file or extract folder>...           # distinct $0x… keys
-python -I tools/save_keys.py resolve <saves>... --dict <files>... [--compose N] [--out FILE]
-```
-
-`tests/test_saves.py` and `tests/test_save_keys.py` cover all of it on synthetic containers and names built in the
-tests.

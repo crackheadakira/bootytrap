@@ -6,5 +6,5 @@ tsharp.py    image T# words per family (gfx10, gfx11) and the raw kernel that im
 hw_oracle.c  the launcher: loads a code object through the driver's HIP runtime and dumps each kernel's output words
 
 Everything here is optional. When a tool is missing, runner.Unavailable is raised and callers exit 77.
-See docs/shader_validation.md ("Hardware oracle").
+See docs/oracle_diff.md ("The hardware oracle").
 """

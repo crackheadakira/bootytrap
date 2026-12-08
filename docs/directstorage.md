@@ -120,7 +120,7 @@ The first boot with the executable settles most of this: the dry-run report show
 
 ## Not done yet (later PRs)
 
-- **zlib** (`ZlibDecompress`, RFC 1950), then **BCPack** (`BcpackMode`; `tools/bcpack.py` is the reference
+- **zlib** (`ZlibDecompress`, RFC 1950), then **BCPack** (`BcpackMode`; `tools/bcpack.py` (archived) is the reference
   decoder), then **swizzle** (`SwizzleMode`). The decode order is DEFLATE, BCPack, swizzle; with both zlib and BCPack
   `IntermediateSize` is the size between them, and `FileOffset` must then be 16-byte aligned. Each becomes a stage
   in the worker between the read and the destination write, so the request checks above stay where they are.

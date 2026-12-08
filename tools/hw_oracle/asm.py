@@ -94,7 +94,7 @@ class Kernel:
 
 
 # Float MODE the kernel descriptor starts a wave with, as .amdhsa_* directives. The assembler's defaults (checked on
-# gfx1150 by reading the register back, see docs/shader_validation.md): IEEE 1, DX10_CLAMP 1, f32 denormals
+# gfx1150 by reading the register back, see docs/oracle_diff.md): IEEE 1, DX10_CLAMP 1, f32 denormals
 # flushed (denorm_mode_32 = 0), f16/f64 denormals kept (3), all rounding to nearest even (0).
 MODE_FIELDS = {
     "ieee": ".amdhsa_ieee_mode",

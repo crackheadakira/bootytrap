@@ -25,7 +25,7 @@ SDL3 is available in one of these ways:
   `-DSDL3_DIR=C:/SDL3/cmake`. No flag is needed.
 - **`-DBOOTYTRAP_SDL3_FETCH=ON`**: downloads the pinned release `SDL3-3.4.20.tar.gz` from SDL's GitHub releases once at
   configure time, checks its SHA-256, and builds it static with only the gamepad parts (no audio, video, GPU or
-  render). That takes about a minute on the first build. `scripts/build_runtime.ps1 -FetchSdl3` passes it.
+  render). That takes about a minute on the first build. `attic/scripts/build_runtime.ps1 -FetchSdl3` passes it.
 - **A local copy of that tarball**: extract it and pass `-DFETCHCONTENT_SOURCE_DIR_SDL3=<path to SDL3-3.4.20>`; it is
   built the same way, without a download.
 
@@ -34,9 +34,7 @@ it has no `GameInputCreate`, as before, so the loader binds it to the host's `Ga
 thunk. `gameinput_test` and `gameinput_probe` are not built, and CTest lists `gameinput` as not run (disabled) rather
 than failing.
 
-`scripts/build_runtime.ps1` (what `make_game.py` runs) builds the shim only on its CMake path, when Visual Studio's
-C++ CMake tools are installed. Its direct-`cl.exe` fallback compiles a fixed file list without the shim and warns
-about it.
+The shim is built with the runtime (`launcher runtime`, CMake).
 
 ## Mapping
 

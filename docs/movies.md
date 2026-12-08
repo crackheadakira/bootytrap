@@ -101,7 +101,7 @@ parsing the index.
 
 ## 3. How the streams are found
 
-`tools/rpf9_carve.py` treats the data area as zlib streams or Bink 2 streams laid end to end. It:
+`tools/rpf9_carve.py` (archived) treats the data area as zlib streams or Bink 2 streams laid end to end. It:
 
 1. Starts at the u32 at archive offset +4 (27,328 here; the first stream begins 1,344 bytes later).
 2. Searches for the zlib header bytes or `KB2[a-z]`.
@@ -112,7 +112,7 @@ parsing the index.
    padding; any other gap is counted as unread.
 5. `--index-only` performs steps 1-4 without writing the streams.
 
-`tools/bink_index.py` is the stdlib-only indexer added with this document. It scans an RPF, a single `.bk2`, or a
+`tools/bink_index.py` (archived) is the stdlib-only indexer added with this document. It scans an RPF, a single `.bk2`, or a
 directory, applies the same signature and size checks plus header sanity (duplicate frame count, fps, audio count),
 reads the 44-byte header and audio descriptors, and writes CSV or JSON. It never extracts unless `--probe` is used,
 and then only to a temporary file that is deleted.
@@ -312,7 +312,7 @@ The loader-side runs behind these numbers are recorded in [`runtime/test/bink_de
 
 ## 5. What is still unknown
 
-- **Roles.** The RPF9 table of contents is encrypted, but `tools/bink_names.py` recovers each stream's path from
+- **Roles.** The RPF9 table of contents is encrypted, but `tools/bink_names.py` (archived) recovers each stream's path from
   the mount lists ([section 8](#8-names-from-the-mount-lists)), and the folder names group the streams by use. What
   the game does with each folder at run time is not established.
 - **Audio association.** The header gives a track count, sample rate, flags and track IDs, but not which audio
@@ -355,20 +355,20 @@ The loader-side runs behind these numbers are recorded in [`runtime/test/bink_de
 The repository and every PR contain **no** `.bk2`, no decoded frame, no audio, no extracted movie, and no log or
 report that quotes frame pixels. The index files contain offsets, sizes, revisions, dimensions, frame counts, fps
 and audio header flags only. Keep carved streams and decoded frames in your own temp/work folder. The project's
-[CONTRIBUTING.md](../CONTRIBUTING.md) rule applies unchanged.
+upstream Leonida contributing rule (archived) applies unchanged.
 
 ## 7. Reproduce
 
 ```sh
 # 1. Index-only carve of the archive (no stream written)
-python -I tools/rpf9_carve.py <package>/movies.rpf <temp>/movies-index --index-only
+python -I attic/tools/rpf9_carve.py <package>/movies.rpf <temp>/movies-index --index-only
 
 # 2. Stdlib index: CSV from the archive, or JSON from a carved directory
-python -I tools/bink_index.py <package>/movies.rpf --out <temp>/movies.csv
-python -I tools/bink_index.py <temp>/movies --out <temp>/movies.json --format json
+python -I attic/tools/bink_index.py <package>/movies.rpf --out <temp>/movies.csv
+python -I attic/tools/bink_index.py <temp>/movies --out <temp>/movies.json --format json
 
 # 3. Optional ffprobe columns (forced Bink demuxer; expects "no" for Bink 2 today)
-python -I tools/bink_index.py <temp>/movies --out <temp>/movies-probe.csv --probe
+python -I attic/tools/bink_index.py <temp>/movies --out <temp>/movies-probe.csv --probe
 ```
 
 The measured run produced 515 rows, 8,831,336,892 stream bytes, 1,094,744 zero bytes and 22,812 unread bytes from
@@ -426,7 +426,7 @@ mount list as `<filename>$(common)/movies/<folder>/<name>.bk2</filename>`. For `
 `core_binks` and `core_stinger_binks` lists in `common.rpf`; each other pack carries its own `<pack>_binks` list.
 The archive stores a pack's streams in the order of its list sorted by lowercase path: folder first, then file name
 without the extension, compared as bytes (so `x_final_y` sorts before `x_finale`). A list can name more files than
-the archive holds, because some entries are stored in other packs, so `tools/bink_names.py` aligns the two rather
+the archive holds, because some entries are stored in other packs, so `tools/bink_names.py` (archived) aligns the two rather
 than zipping them. The longest list (`core_binks`, 74,268 bytes) spans two zlib streams with an entry cut at the
 boundary, so `--mount` rebuilds whole XML payloads with `gamedata_index.py` when it is given an archive or an
 `rpf9_carve.py` directory.
@@ -467,9 +467,9 @@ The output names game files. Like the index, it is a local work product: do not 
 
 ```sh
 # Lists read straight from common.rpf (a list split over several zlib streams is rebuilt whole)
-python -I tools/bink_names.py <package>/movies.rpf --mount <package>/common.rpf --out <temp>/movies-names.csv
+python -I attic/tools/bink_names.py <package>/movies.rpf --mount <package>/common.rpf --out <temp>/movies-names.csv
 
 # Reuse an index or an rpf9_carve.py directory, add pins, or name another pack's streams with its own list
-python -I tools/bink_names.py <temp>/movies.csv --mount <temp>/common --pins <temp>/pins.csv --out <temp>/names.json
-python -I tools/bink_names.py <package>/pack/story000/story000.rpf --mount <package>/pack/story000/story000.rpf --out <temp>/story000-names.csv
+python -I attic/tools/bink_names.py <temp>/movies.csv --mount <temp>/common --pins <temp>/pins.csv --out <temp>/names.json
+python -I attic/tools/bink_names.py <package>/pack/story000/story000.rpf --mount <package>/pack/story000/story000.rpf --out <temp>/story000-names.csv
 ```

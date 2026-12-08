@@ -14,7 +14,7 @@ itself, supplied separately.
 Build the runtime, then point it at the package:
 
 ```powershell
-powershell -File scripts/build_runtime.ps1
+./launcher/target/release/launcher runtime --repo .
 
 $game = "D:\path\to\your\package"
 runtime\build\gta6rt.exe --dry-run "$game\XboxBvhBuilder.dll" --game-dir $game
@@ -399,7 +399,7 @@ none after, and the three `IXNetworkingImpl2` additions are `E_NOTIMPL`.
 
 `XUserImpl` (`runtime/platform/xgameruntime_user.cpp`) is served from xgameruntime-docs' layout alone. No package DLL
 calls an `XUser*` slot (`libHttpClient.GDK.dll` only holds the GUID table). The executable links thunks for
-`IXUserImpl` slots 3-5, 7-14, 19-25 and 33-34 and `IXUserGamertagImpl` slot 3 (`tools/gdk_runtime_calls.py`, from the
+`IXUserImpl` slots 3-5, 7-14, 19-25 and 33-34 and `IXUserGamertagImpl` slot 3 (`tools/gdk_runtime_calls.py` (archived), from the
 file alone): none of the slots logged on first use below, and of the offline failures only the token-and-signature
 trio (23-25). What the slots must answer is still **not measured**; that is the executable's first boot.
 - **Interfaces:** the class id doubles as `IXUserImpl`'s; `IXUserImpl2`-`6` answer with the same 50-slot vtable;
@@ -427,7 +427,7 @@ trio (23-25). What the slots must answer is still **not measured**; that is the 
 - **Interfaces:** the class id doubles as `IXGameSaveImpl`'s; `IXGameSaveImpl2` (adds the three `XGameSaveFiles`
   slots, 30-32) and `IXGameSaveImpl3` (no methods of its own) answer with the same 33-slot vtable.
 - **Storage:** `BOOTYTRAP_SAVE_DIR\local-user\<container>\<blob>`, defaulting to `%LOCALAPPDATA%\Bootytrap\saves`,
-  names %-encoded: the layout `tools/saves.py import` writes ([saves.md](saves.md#importing-into-the-runtime)).
+  names %-encoded: the layout `tools/saves.py import` (archived) writes ([saves.md](saves.md#importing-into-the-runtime)).
   `XGameSaveFilesGetFolderWithUi*` gives `<root>\files\<configId>`.
 - **Updates:** writes and deletes are buffered; `XGameSaveSubmitUpdate` writes each new blob beside its final name,
   then renames it over, so a failed write leaves the container as it was. One write or delete per blob per update;
@@ -478,7 +478,7 @@ on the executable, the rest is not:
   0).
 - **Not reached by the executable:** the parameter lists of `XGameUiShowMessageDialogAsync` and
   `XGameStreamingRegisterConnectionStateChanged` are the GDK reference's, and the executable has no caller to check
-  them against. `tools/gdk_runtime_calls.py` finds no thunk for the message dialog and none for any
+  them against. `tools/gdk_runtime_calls.py` (archived) finds no thunk for the message dialog and none for any
   `XGameStreamingImpl` or `XUserDeviceImpl` slot. Of `XGameUiImpl` it links slots 7-8 and 17-19 only: the profile
   card and text entry, which fail before starting.
 
@@ -492,7 +492,7 @@ on the executable, the rest is not:
 - **`XLauncherImpl`** (`IXLauncherImpl`, slots 3-5): `XLaunchUri`, `XDisplayAcquireTimeoutDeferral` (null handle)
   and `XDisplayCloseTimeoutDeferralHandle` fail with `E_FAIL`; nothing is launched.
 - **ASSUMPTION:** the parameter lists of the speech calls and `XHighContrastGetMode` (Off is 0), from the GDK
-  reference; only the argument counts were measured, from `tools/gdk_runtime_calls.py` on the executable.
+  reference; only the argument counts were measured, from `tools/gdk_runtime_calls.py` (archived) on the executable.
 - **HDR:** `XDisplayTryEnableHdrMode` answers Disabled, because the host output is SDR. With `BOOTYTRAP_HDR=1` it
   answers Enabled with the documented default tone-map luminances (0.01, 1000, 1000 nits).
 - **Devices:** every device belongs to the offline user (`XUserFindForDevice` hands out an `XUserHandle` the title
@@ -503,7 +503,7 @@ on the executable, the rest is not:
 `xgameruntime_offline_test` drives the five classes; `xgameruntime_offline_hdr` runs it again with
 `BOOTYTRAP_HDR=1`.
 
-Two more classes are served from `tools/gdk_runtime_calls.py`'s measurement of `libHttpClient.GDK.dll` (it finds the
+Two more classes are served from `tools/gdk_runtime_calls.py` (archived)'s measurement of `libHttpClient.GDK.dll` (it finds the
 thunks in the code without running it and prints, per class, the interface id asked for, the slots called and the
 argument count each passes after `this`). Their thunks are in the DLL but nothing in it calls them; a title linked with
 the same `xgameruntime.lib` gets the same thunks. Every slot is the function at that position of xgameruntime-docs'
@@ -533,14 +533,14 @@ So `XCurl.dll` needs threading, error reporting and networking from the runtime,
 
 ### The retail executable's runtime classes (RT-5)
 
-`python -I tools/gdk_runtime_calls.py game_scarlett_master.exe` (from the file alone, nothing executed; `main`
+`python -I attic/tools/gdk_runtime_calls.py game_scarlett_master.exe` (from the file alone, nothing executed; `main`
 `1cc6e3c1`) finds one `QueryApiImpl` helper at RVA `0x55de048` and **161** `xgameruntime.lib` thunks that reach **17**
 runtime classes. 158 of the thunks are referenced from the image; three are present and unreferenced (one each in
 `XPackageImpl`, `XThreadingImpl` and `XAccessibilityImpl`).
 
 The executable does not import `xgameruntime.dll`. Its import table has no such module, so the thunks are linked into
 the image like `libHttpClient.GDK.dll`'s. The name occurs in the image as a UTF-16 string, which
-`tools/pe_inspect.py` lists among the run-time load candidates (a string is where to look, not proof of a
+`tools/pe_inspect.py` (archived) lists among the run-time load candidates (a string is where to look, not proof of a
 `LoadLibrary`). The registry
 therefore needs no module name beyond the `xgameruntime.dll` it already has, which settles the assumption at the top of
 `runtime/platform/xgameruntime.cpp`.
@@ -574,21 +574,21 @@ executable calls, and the argument counts the tool estimates from the registers,
 
 ### Measuring which runtime classes a binary calls
 
-`tools/gdk_runtime_calls.py` lists, from the file alone, the runtime classes, interface ids and vtable slots an image
+`tools/gdk_runtime_calls.py` (archived) lists, from the file alone, the runtime classes, interface ids and vtable slots an image
 calls through `xgameruntime.lib`'s thunks, so the executable's list is known before it first runs.
-`scripts/first_look.ps1` runs it on the executable.
+`attic/scripts/first_look.ps1` runs it on the executable.
 
 ```powershell
-python -I tools/gdk_runtime_calls.py "$game\XCurl.dll" "$game\libHttpClient.GDK.dll"   # text; --json for JSON
-python -I tools/gdk_runtime_calls.py <exe> --out <dir>    # writes <exe>.gdk_calls.txt and .json, prints a summary
+python -I attic/tools/gdk_runtime_calls.py "$game\XCurl.dll" "$game\libHttpClient.GDK.dll"   # text; --json for JSON
+python -I attic/tools/gdk_runtime_calls.py <exe> --out <dir>    # writes <exe>.gdk_calls.txt and .json, prints a summary
 ```
 
 It finds the helper the thunks share (the call a known id's `lea` feeds, after which a vtable slot past IUnknown is
 called), takes every call to it as a thunk, reads the class and interface ids loaded into `rcx` and `rdx` (an id the
 table doesn't know is listed as unknown) and records each slot called up to `Release`, within the thunk's
-`.pdata` function or a byte window without one. The slots are named from `tools/gdk_runtime_classes.json`: the ids,
+`.pdata` function or a byte window without one. The slots are named from `tools/gdk_runtime_classes.json` (archived): the ids,
 inheritance and method order of xodus-gaming/xgameruntime-docs (GPL-3.0; facts only), made with
-`python -I tools/gen_gdk_runtime_classes.py <docs clone>`. An interface's slot table is its chain's methods, base
+`python -I attic/tools/gen_gdk_runtime_classes.py <docs clone>`. An interface's slot table is its chain's methods, base
 first, from slot 3. For each class the report says whether `runtime/platform/xgameruntime.cpp` has its class id (a
 `constexpr GUID k...Class`), and for each thunk whether anything in the image reaches it: a call, tail jump, address
 load or pointer in data, directly or through an incremental-link `jmp` stub, a call from another thunk counting only

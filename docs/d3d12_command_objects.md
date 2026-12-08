@@ -130,13 +130,13 @@ can take one from `d3d12_xs.dll`: each imports one function there and no GUID da
 queues, allocators, lists or fences; they record into lists the game gives them. The interfaces
 that *are* present are the positive control: they are what each client is known to create
 (compute PSOs through slot 62, root signatures, descriptor heaps, and resources through slots 27
-and 76). The IID column is reproduced by `python -I tools/d3d12_iid_scan.py <package>/*.dll`
-(`tests/test_d3d12_iid_scan.py`); the call-site column comes from `dumpbin /disasm` listings,
+and 76). The IID column is reproduced by `python -I attic/tools/d3d12_iid_scan.py <package>/*.dll`
+(`attic/tests/test_d3d12_iid_scan.py`); the call-site column comes from `dumpbin /disasm` listings,
 following each `0x40`/`0x48`/`0x60`/`0x120` call back to its receiver.
 
 So the four slots' callers are in the game executable, which the package does not contain (the
 same blocker as RT-5). Confidence for slots 8, 9, 12 and 36 stays **Open**: the table in §2.1 is
-still the SDK baseline. Once the executable is available, `tools/d3d12_iid_scan.py` run on it
+still the SDK baseline. Once the executable is available, `tools/d3d12_iid_scan.py` (archived) run on it
 shows whether it carries these IIDs, and its call sites through them give the slots.
 
 ### 2.2 Queue, allocator and fence
@@ -275,7 +275,7 @@ names); `PresentX` does not occur in any of the 16 DLLs.
 
 Section 3.2's byte scan can only recognise *known* IIDs; a console-only GUID (the four list IIDs of
 [`d3d12_xs_surface.md §4`](d3d12_xs_surface.md)) would scan as anonymous data. The call-site scan closes
-that hole: `tools/d3d12_guid_sites.py` enumerates every 16-byte constant a module's code can name —
+that hole: `tools/d3d12_guid_sites.py` (archived) enumerates every 16-byte constant a module's code can name —
 RIP-relative `lea` targets in data sections, absolute pointers stored in data, two adjacent
 `movabs` immediates that inline a GUID without a constant pool, and `mov reg, [rip+...]` loads
 through import slots (a GUID imported as data) — and reports which are GUID-shaped. Over all 16
@@ -300,7 +300,7 @@ descriptions (checked by decompiling the referencing function of the upscaler's 
 value past `VIDEO_DECODE` (4), so the DMA type's numeric value has no static source in the package
 either.
 
-Reproduce: `python -I tools/d3d12_guid_sites.py <package>/*.dll --known
+Reproduce: `python -I attic/tools/d3d12_guid_sites.py <package>/*.dll --known
 IID_ID3D12ConsDmaCommandList=30bc77b9-8379-4b25-95de-b8588c42275d` (prints GUID values and counts
 only). The four list IIDs and the DMA type remain reachable only through the running title, as
 [`d3d12_xs_surface.md §4`](d3d12_xs_surface.md) already requires for the IIDs.
@@ -541,8 +541,8 @@ vtable pointer of a public object.
 - The DLL's 29 shaders are `DXBC` containers with `SFI0`, `ISG1`, `OSG1`, `PSV0`, `RTS0`, `HASH` and `ACCC` parts
   and no `DXIL`. The `ACCC` payload starts with the tag `FSPX` in all 29; the game's own native shaders are `FSSM`
   inside `XBCH` ([design.md](design.md)). `FSPX` is a directory around an uncompressed RDNA2 program and its
-  dispatch state; `tools/fspx_unpack.py` unpacks it for the translator, which takes 17 of the 29 today, and
-  `make_game.py`'s `shaders` stage does both for the package's DLL. What stops the other 12 is listed in
+  dispatch state; `tools/fspx_unpack.py` (archived) unpacks it for the translator, which takes 17 of the 29 today, and
+  the launcher's shader stage does both for the package's DLL. What stops the other 12 is listed in
   [fspx.md](fspx.md), "Translation status".
 
 **Command list.** The console list is **not** the PC order past `ResourceBarrier`. Each row is backed by the
@@ -597,7 +597,7 @@ them, and it is the simplest contract for a layer that does not want to decode t
 executable makes the same check before writing is unknown until it is available; it is compiled against the same
 console headers.
 
-**Every inline write in the package's DLLs checks first.** `tools/inline_scan.py` finds each cursor store-back
+**Every inline write in the package's DLLs checks first.** `tools/inline_scan.py` (archived) finds each cursor store-back
 (`mov [list+18h],reg` after stores through the cursor) and looks for the compare in front of it. On the 1.0.2.1
 DLLs (dumpbin 14.44 listings):
 
@@ -612,7 +612,7 @@ no inline write, except one checked site in `libHttpClient.GDK.dll`, which impor
 result as an upper bound of about one site per image. Removing the compare and branch in front of the builder's
 `0x14972` write turns exactly that site into "not checked", so a missing check is visible.
 
-On the executable, `python -I tools/inline_scan.py <exe> --sites` answers the question in one pass (see the day-one
+On the executable, `python -I attic/tools/inline_scan.py <exe> --sites` answers the question in one pass (see the day-one
 list in `docs/design.md`): no unchecked site means a cursor-at-limit layer sees every command the game records; each
 unchecked site is listed by RVA and is a write that layer never sees. Its fallback-slot line is the set of console
 list methods the game reaches through the vtable. Limit offsets other than `+0x28`/`+0x30` would be command kinds
@@ -937,7 +937,7 @@ the SDK; the console GUIDs are attributed to SCARAB in
 - Public slots: parse the `MIDL_INTERFACE`/`virtual` declarations in `d3d12.h`; the counts in
   section 2 include the seven `IUnknown`+`ID3D12Object` slots. Cross-check selected values with
   `python tools/d3d12_xs_surface.py --check --sdk` (116 slots, 83 standard GUIDs) and
-  `python -I tests/test_d3d12_xs_surface.py`.
+  `python -I attic/tests/test_d3d12_xs_surface.py`.
 
 ### 8.3 References
 
@@ -955,6 +955,6 @@ the SDK; the console GUIDs are attributed to SCARAB in
   [`docs/d3d12-xs-bridge.md:239-245`](https://github.com/p-portela/SCARAB/blob/d304fa2/docs/d3d12-xs-bridge.md).
 - `americas-recomp`, branch `xbox-series`:
   [`docs/xbox/PLATFORM_SURFACE.md`](https://github.com/realdody/americas-recomp/blob/xbox-series/docs/xbox/PLATFORM_SURFACE.md),
-  [`tools/xbox/platform/README.md`](https://github.com/realdody/americas-recomp/blob/xbox-series/tools/xbox/platform/README.md).
+  [`tools/xbox/platform/README.md` (archived)](https://github.com/realdody/americas-recomp/blob/xbox-series/tools/xbox/platform/README.md).
 - Windows SDK 10.0.26100.0:
   `um/d3d12.h:5193,5323,5477,6337,7216,7982,8701,9006,9011,9026,9178,20165,21255,30275,31123,31965,32816`.

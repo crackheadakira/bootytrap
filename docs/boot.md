@@ -25,7 +25,7 @@ Two traces are written independently:
 * **D3D12 trace** (`--trace-d3d12`): one `[d3d12-trace] #<seq> <method> <outcome>` line per call, on stderr. The
   ordinary `[rt]` diagnostics stay separate.
 
-`tools/boot_trace.py` reads both and prints the triage units: modules, unimplemented calls and callers,
+`tools/boot_trace.py` (archived) reads both and prints the triage units: modules, unimplemented calls and callers,
 DllMain/TLS results, exceptions with their stack frames, the exit, and the D3D12 calls by outcome and first call
 per method. The `[rt]` lines in the same stderr log carry the device parameters, feature ids and warnings; the
 summary leaves them as a count, so grep `^\[rt\]` for those.
@@ -57,7 +57,7 @@ export BOOTYTRAP_D3D12=vulkan
 wine runtime/build/windows/gta6rt.exe --run /path/to/game_scarlett_master.exe \
      --game-dir "Z:\\path\\to\\the\\package" \
      --trace "Z:\\tmp\\boot.jsonl" --trace-d3d12 2> /tmp/d3d12.log
-python3 -I tools/boot_trace.py /tmp/boot.jsonl --d3d12 /tmp/d3d12.log
+python3 -I attic/tools/boot_trace.py /tmp/boot.jsonl --d3d12 /tmp/d3d12.log
 ```
 
 `--trace FILE` **refuses an existing file** (exit 2): it is created before the loader reads anything, so use a
@@ -132,7 +132,7 @@ the de-duplicated 1–22. It maps each question to the event to look for; it doe
 | 7 | Standard AS build vs `XboxBvhBuilder` | first `BuildRaytracingAccelerationStructure`/`Copy...` vs slot-62 PSOs; see [embedded_shaders.md](embedded_shaders.md) |
 | 8 | XDXR desc layouts | measured in [xdxr.md](xdxr.md); the live signal is a non-empty stream desc at slot 62 |
 | 9 | Tiled textures / DCC | slot 76, `CopyTextureRegion`, resource descs; a `0x101` layout or tiled address |
-| 10 | Binning, DCC, VRS, wave MMA, stream output | shader-side answered by `tools/feature_scan.py`; the trace adds PSO/stream subobjects |
+| 10 | Binning, DCC, VRS, wave MMA, stream output | shader-side answered by `tools/feature_scan.py` (archived); the trace adds PSO/stream subobjects |
 | 11 | `CheckFeatureSupport` answers | the call's `ok`/`failed` and the `[rt]` feature-id line; the answer itself is not logged yet |
 | 12 | Async compute / copy queues | queue creation and cross-queue fences |
 | 13 | 144-byte push constants | device creation `[rt]` line; `push_constants_need_fallback` when the device reports fewer |

@@ -15,7 +15,7 @@ mesh shaders are reported as not supported (stream PSOs and mesh shaders: D3D-29
 `RaytracingTier` as `NOT_SUPPORTED`, yet `BuildRaytracingAccelerationStructure` builds XDXR BVH4 structures on the
 GPU (section 4.8).** This is the plan for
 replacing the console's `d3d12_xs.dll` with an implementation that records D3D12 commands and replays them on
-Vulkan, while producing exactly the shader-visible contract that `tools/rdna2spirv.py` already emits against (see
+Vulkan, while producing exactly the shader-visible contract that `tools/rdna2spirv.py` (archived) already emits against (see
 [design.md](design.md#translator-status-and-runtime-contract)).
 
 The document is deliberately conservative about what is known. Every claim is marked:
@@ -741,7 +741,7 @@ The compute path, end to end:
   SHA-256 as `fssm_sha256` in `spirv/index.json`. Its own inflate, SHA-256 and JSON reader keep it free of
   dependencies (`shader_library_test`).
   - A container with two different 0x0D payloads (195 of 26,503) is read at the last one, as
-    `tools/fssm_unpack.py` does by default and so as `fssm_sha256` was computed.
+    `tools/fssm_unpack.py` (archived) does by default and so as `fssm_sha256` was computed.
   - Index entries that share a program are all kept (789 groups of 1,182 entries in the corpus). A PSO takes the
     first entry that fits (for a VS: whose input signature the input layout feeds) and declares no set-0
     bindings (the cheaper pipeline: a binding-free entry has no set 0 in its layout).
@@ -993,7 +993,7 @@ the game's present entry point (`PresentX`; the DXGI factory/swapchain and the p
       `v_readfirstlane`, 146 a `v_mbcnt`, 105 an `s_bcnt1`/`s_ff1` of a lane mask, and all 1,127 a branch on EXEC
       or VCC or an SCC vote on a mask, which the translator decides by a subgroup vote (117 have only those). 926
       also have `v_permlanex16` and row DPP and 826 quad ops, which stay inside a 32-lane half as translated
-      (`tools/wave32_pixel_scan.py`; counts of candidates, not verdicts).
+      (`tools/wave32_pixel_scan.py` (archived); counts of candidates, not verdicts).
     - Ryzen 7 9800X3D iGPU (RDNA2, gfx1036), Windows driver 32.0.21045.5002: COMPUTE only, sizes 32..64; RX 9070 XT
       (RDNA4, gfx1201), Windows driver 32.0.31041.1004: FRAGMENT | COMPUTE | TASK | MESH, sizes 32..64
       (@AC-Storm-YT, `vulkaninfoSDK` from Vulkan SDK 1.4.363.1,
@@ -1009,8 +1009,8 @@ the game's present entry point (`PresentX`; the DXGI factory/swapchain and the p
     there. Vertex and geometry stages are in neither list.
   - **A size the device cannot give** is logged once per stage with the first shader's name (and again at 10, 100,
     1000 shaders of that stage): `[rt] d3d12: <name> (<stage>) is a 64-wide shader but this device cannot require that
-    subgroup size ...`. For compute and mesh the fix is the build, `--wave64-emulate` (`make_game.py
-    --wave64-emulate auto` picks it for this GPU); a wave64 vertex, geometry or pixel shader has no emulation yet
+    subgroup size ...`. For compute and mesh the fix is the translator's `--wave64-emulate` (the launcher
+    keeps it in `spirv/wave64_emulate.txt`); a wave64 vertex, geometry or pixel shader has no emulation yet
     (the ~10,000 wave64 pixel shaders are the open case on NVIDIA, SHADER-10).
   - **Test:** `subgroup_size_test` (CPU) checks the decision against AMD-like, NVIDIA-like and old-RADV
     properties and the resulting create-info chain; `d3d12_subgroup_test` (GPU) runs `cs_w64x_readlane` natively
@@ -1050,7 +1050,7 @@ CPU tests:
   heap layout. On Windows it also checks every D3D12 constant the IR copies against the SDK's `d3d12.h`.
 - `gfx10_descriptors_test` covers the T#, S# and V#: every field alone at its bit position, round trips, what
   decoding refuses and ignores, the T#s the image test shaders build, sampler words as radv writes them, and the
-  format table. `tests/test_gfx10_descriptors.py` compares that table with `tools/gfx10_formats.json`.
+  format table. `attic/tests/test_gfx10_descriptors.py` compares that table with `tools/gfx10_formats.json` (archived).
 - `subgroup_size_test` covers the subgroup-size decision of section 3.2 without a GPU: synthetic index entries
   (native and emulated wave64, wave32; compute, pixel, mesh, vertex) against AMD-like (32..64, FRAGMENT | COMPUTE |
   TASK | MESH), NVIDIA-like (32 only, every stage) and old-RADV (COMPUTE only) properties, the limits (feature off,
@@ -1080,7 +1080,7 @@ and any validation error fails them.
   device has no `MIN` depth resolve (llvmpipe), and without `copy_scratch` the list is refused.
 - `d3d12_vulkan_device_test` also runs both atomic copies and the discards through COM, and checks that
   `WriteBufferImmediate` is refused at execution while no buffer has a GPU virtual address on `main`.
-- `vk_bindless_test` (run by `runtime/test/shaders/check.py` and `scripts/run_gpu_tests.py`): the translator's
+- `vk_bindless_test` (run by `runtime/test/shaders/check.py` and `attic/scripts/run_gpu_tests.py`): the translator's
   own lookup against the table and the set. `ps_tex.asm`, a hand-written RDNA2 pixel shader built by `build.py`,
   loads a T# and an S# from a descriptor table and samples. The test draws the gradient with the T# at the fourth
   slot probed, the fallback after the key is erased, the gradient again after the table has grown into a new
@@ -1094,7 +1094,7 @@ and any validation error fails them.
   worked out from the S# and T# bits in Python, independently of the header. On Vulkan, the sampler's minLod and
   mipLodBias apply to an explicit LOD as well. The T#'s MIN_LOD (D3D12's ResourceMinLODClamp) is not covered by
   this test.
-- **Measured on RDNA2** (SHADER-539): `tools/sampler_lod_probe.py --oracle hw` samples a linear 64x64 R32_SFLOAT
+- **Measured on RDNA2** (SHADER-539): `tools/sampler_lod_probe.py --oracle hw` (archived) samples a linear 64x64 R32_SFLOAT
   texture with seven levels at its top-left texel. The texture memory is a dword ramp, so each result names the
   level it was read from, and a calibration row per level finds the level starts. It runs 43 rows of
   `image_sample_l` and `image_sample_lz` on a gfx1036 (Radeon iGPU, Windows 11, AMD 26.10.1, `tools/hw_oracle`
@@ -1128,7 +1128,7 @@ and any validation error fails them.
   - **Layout.** gfx1036 lays a linear mip chain out smallest level first, each row padded to 256 bytes. Levels 6..0
     of the 64-wide R32 chain start at dwords 0, 64, 192, 448, 960, 1984 and 4032.
 
-  `tests/test_sampler_lod_probe.py` checks the descriptor fields against `check.py` and `gfx10_descriptors.h`, and
+  `attic/tests/test_sampler_lod_probe.py` checks the descriptor fields against `check.py` and `gfx10_descriptors.h`, and
   the model against these levels, without a GPU.
 - `d3d12_com_test`: drives the COM objects through their vtables. It also checks that a queue `Wait` on a fence
   the CPU has not signalled holds the GPU back.
@@ -1224,7 +1224,7 @@ and any validation error fails them.
     D24 depth-attachment support, so run those with the AMD driver selected (the Radeon 880M, RADV).
 - `d3d12_translated_draw_test`: milestone M1.5 (D3D-53), the same path with translator output.
   - **Shaders:** `test/shaders/vs_m15.asm` and `ps_m15.asm` are hand-written RDNA2 (gfx1013). The build assembles them
-    with `llvm-mc` and translates them with `tools/rdna2spirv.py` through `test/shaders/build.py`. `build.py` also writes
+    with `llvm-mc` and translates them with `tools/rdna2spirv.py` (archived) through `test/shaders/build.py`. `build.py` also writes
     each one's synthetic FSSM program (`; fssm-at` / `; fssm-data` in the header) to `fssm/` and the translator puts its
     SHA-256 in `spirv/index.json`, so the layer's lookup is the one the game uses; the test loads that index as it is.
     An unknown program is refused.
@@ -1349,7 +1349,7 @@ and any validation error fails them.
   key's index replaced, a relocation) and the failed-submit retry are checked at the Vulkan level by
   `vk_bindless_test` cases 3 to 6 (the set changes; `release_retired` frees only what its ticket allows). That test
   needs the translated `vs_ids`, `ps_tex` and `ps_imgatomic`; it was not in ctest before D3D-314 (only
-  `scripts/run_gpu_tests.py` and `check.py` ran it), and is now, as `vk_bindless_ps_tex` and `vk_bindless_ps_imgatomic`.
+  `attic/scripts/run_gpu_tests.py` and `check.py` ran it), and is now, as `vk_bindless_ps_tex` and `vk_bindless_ps_imgatomic`.
   without the prologue; and the program with four bytes appended. It also covers the dispatch state:
   - one program in containers with three kind-0 entries picks its own entry for each, an unknown kind 0 is refused, and
     the bare program is refused as ambiguous;
@@ -1559,7 +1559,7 @@ The game can use D3D12 descriptors in three ways, and the layer must handle all 
    `SamplerDescriptorHeap` directly. The console driver supplies the bound heap base and stride; the shader loads
    the descriptor at `base + index * stride`. **Measured (D3D-329): each heap base arrives as a 32-bit pointer in
    an input SGPR the shader reads directly, inside the user data for compute; no stride arrives at all.**
-   `tools/heap_index_census.py` over the 1.0.2.1 corpus (26,503 listings; 1,473 with embedded data words skipped)
+   `tools/heap_index_census.py` (archived) over the 1.0.2.1 corpus (26,503 listings; 1,473 with embedded data words skipped)
    follows every descriptor-width `s_load_dwordx4/x8/x16` back to the SGPRs it starts from. Of 770,412 such loads,
    769,366 (99.86%) start from an entry SGPR used as a 32-bit pointer (high word a constant 0), 0 from a pointer
    loaded from memory, and 1,041 could not be followed (0.14%, all but 63 in heap-indexing shaders). That holds for
@@ -1689,13 +1689,13 @@ parameter order:
 Before the draw/dispatch, the layer copies the current root arguments into a 32-dword block in that order and
 uploads it as push constants. Missing parameters are zero.
 
-Measured on the corpus (`python -I tools/user_sgpr_census.py <spirv/index.json> --base ps=8 vs=8 gs=8 cs=4 ms=16`, all 26,503 shaders). These are physical user SGPRs; the tool cannot see logical root-parameter indices.
+Measured on the corpus (`python -I attic/tools/user_sgpr_census.py <spirv/index.json> --base ps=8 vs=8 gs=8 cs=4 ms=16`, all 26,503 shaders). These are physical user SGPRs; the tool cannot see logical root-parameter indices.
 - The lowest user SGPR read as a pointer is s8 in most PS (9,830 of 12,101) and VS (1,660 of 2,236), s4 in CS (2,364 of 2,689) and s16 in mesh shaders (7,977 of 9,282).
 - Pointers are 32-bit (`ptr32_lo`) in every PS/VS/CS/MS shader that reads one; only the 195 GS read a 64-bit pointer (`ptr64_lo` at s8).
 - Consecutive pointer SGPRs in one shader are most often adjacent (distance 1: 22,008 PS, 14,548 MS, 3,059 CS, 1,836 VS), and the SGPR after a 32-bit pointer is never read as a `ptr64_hi`.
 - Below those bases only `const32` reads appear, at odd SGPRs in PS/VS/CS (s1, s3, s5, s7), and s2 in GS: a reserved block whose meaning is not established here.
 
-Taken together this disagrees with the packing above (from s0, two dwords per table) and is consistent with a per-stage base (s8 VS/PS, s4 CS, s16 MS) and one dword per table pointer. It is a census of shader reads, not a confirmed mapping: it does not show which root parameter feeds which SGPR, and the GS behave differently. `--expect ps=8 vs=8 cs=4 ms=16` turns it into a check; `tests/test_user_sgpr_census.py` shows that the two packing models give different results.
+Taken together this disagrees with the packing above (from s0, two dwords per table) and is consistent with a per-stage base (s8 VS/PS, s4 CS, s16 MS) and one dword per table pointer. It is a census of shader reads, not a confirmed mapping: it does not show which root parameter feeds which SGPR, and the GS behave differently. `--expect ps=8 vs=8 cs=4 ms=16` turns it into a check; `attic/tests/test_user_sgpr_census.py` shows that the two packing models give different results.
 
 **Console layout, measured for compute (D3D-448).** `rt::rootsig::pack_stage` lays the parameters out for one stage:
 in root order from the stage base, each while it fits whole, a constant taking one dword per value, a root
@@ -1705,11 +1705,11 @@ below 4 GiB). A parameter that does not fit goes, with every later one, to the s
 - **Compute, base s4: measured three ways.**
   - The console compiler's output (section 7).
   - The package's FidelityFX DLL, whose 29 compute containers carry their `RTS0` next to the console-compiled
-    program (`tools/rootsig_census.py <fspx> --disasm <fspx>/disasm`, Xbox Series 1.0.2.1). Base s4 plus the
+    program (`tools/rootsig_census.py <fspx> --disasm <fspx>/disasm` (archived), Xbox Series 1.0.2.1). Base s4 plus the
     signature's span in this layout equals the program's RSRC2 `USER_SGPR` count in 29 of 29: 27 signatures
     (table, table, four root CBVs) span 10 dwords and launch with 14 user SGPRs, 2 (table, table, one root CBV)
     span 4 and launch with 8. The `pack()` layout spans 12 and 6, two short of both.
-  - The reads: `tools/root_sig_contract.py <fspx index.json> --rootsig <that shape> --model console` finds all 20
+  - The reads: `tools/root_sig_contract.py <fspx index.json> --rootsig <that shape> --model console` (archived) finds all 20
     translated programs compatible (tables read at s4/s5 as 32-bit pointers, each root CBV's VA copied whole as
     two dwords from s6). The `pack()` layout contradicts 7 of them, which read the second table at s5, the first
     table's high half in that layout.
@@ -1717,7 +1717,7 @@ below 4 GiB). A parameter that does not fit goes, with every later one, to the s
   confirms these bases, and visibility is not modelled (every parameter takes its place in every stage).
 
 The runtime uses the console layout for the **compute** bind point only. Graphics keeps `pack()`: every stage of a
-pipeline reads `s0..s31` from one push-constant block at offset 0 (`tools/rdna2spirv.py`, `ShaderUserData` in
+pipeline reads `s0..s31` from one push-constant block at offset 0 (`tools/rdna2spirv.py` (archived), `ShaderUserData` in
 `runtime/vulkan/vulkan_replay.h`), so a mesh shader (base s16) and a pixel shader (base s8) in one pipeline would need
 the same root argument at two offsets. That needs per-stage user-data windows in the translator's push-constant
 contract (D3D-448 follow-up). A root signature carries both layouts; one that only one of them can place is
@@ -1725,11 +1725,11 @@ created, and binding it at the other bind point invalidates the command list (`C
 `s0..s3` of a compute dispatch are the driver's block; the layer leaves them zero (109 CS read `s1` as a constant,
 42 `s3`; their meaning is open).
 
-**Measured: a real signature beside the count it produced.** `tools/fspx_unpack.py` decodes `COMPUTE_PGM_RSRC2` of
+**Measured: a real signature beside the count it produced.** `tools/fspx_unpack.py` (archived) decodes `COMPUTE_PGM_RSRC2` of
 each of the 29 compute programs in `amd_fidelityfx_upscaler_xbox.dll`, and its `USER_SGPR` field is the count the
 console launched the dispatch with. Every one of those 29 containers also carries an `RTS0`, which makes this the
 only place in the package where a serialized root signature sits beside the dword count it produced
-(`tools/rootsig_census.py`). The game's own 26,503 containers carry no `RTS0`, so their read sets cannot be joined
+(`tools/rootsig_census.py` (archived)). The game's own 26,503 containers carry no `RTS0`, so their read sets cannot be joined
 with a signature and cannot settle it either.
 
 All 29 are version 1.1 with `Flags = 0`, 168 parameters in total (58 tables and 110 root CBVs, no 32-bit constants,
@@ -1743,7 +1743,7 @@ in two shapes:
 
 The surplus is 2 dwords under the layer's model and 4 under one-per-table, and it is the same for both shapes: the
 driver put a fixed block below the parameters. Arithmetic alone therefore does not separate the two models. The
-disassembly does (`tools/rootsig_census.py --disasm`, over the same 29 programs):
+disassembly does (`tools/rootsig_census.py --disasm` (archived), over the same 29 programs):
 
 - `s4` is copied into the low half of a pair, the high half zeroed, and passed to `s_load` as the base in 29 of 29;
   `s5` is in 16. The two declared tables therefore sit at s4 and s5, one dword each, in signature order, and the 13
@@ -1767,7 +1767,7 @@ refused loudly (`pack` returns the offending parameter) instead of being truncat
 `__XB_GetRootSignatureSpillPointer`; until that layout is measured, refusing is the only correct behaviour.
 
 Measured (D3D-315): zero below-base spill-pointer candidates in the translated shaders.
-`python -I tools/root_spill_census.py <spirv/index.json> --carve <dxbc/index.json> --expect-no-spill` exits 0 on
+`python -I attic/tools/root_spill_census.py <spirv/index.json> --carve <dxbc/index.json> --expect-no-spill` exits 0 on
 the 26,501 translated shaders (all but the 2 compute shaders refused for workgroup memory under wave64 emulation),
 Xbox Series 1.0.2.1:
 - **No root signatures in the containers.** 0 of the 26,503 carved containers have an `RTS0` part. The game
@@ -1793,7 +1793,7 @@ What this does not settle:
 
 The spill layout stays unimplemented: no shader in the translated set reads a candidate a spill could sit behind.
 
-Reconciliation: `tools/root_sig_contract.py` checks a candidate root signature against every shader's
+Reconciliation: `tools/root_sig_contract.py` (archived) checks a candidate root signature against every shader's
 `user_sgpr_reads` from `spirv/index.json` (const32 vs constant dwords, 64-bit VAs vs view/table pairs) and fails
 the build on the first contradiction. Until the console mapping in §3.5 is confirmed by a PSO, this check — not
 a rendered frame — is the acceptance gate for the mapping above.
@@ -1848,7 +1848,7 @@ Things that can invalidate this simple model, all **Open**:
   stage, a VS and a PS would need different values at the same push-constant offsets, which Vulkan cannot express
   with one block; that would force per-stage blocks or a per-stage indirection. **Measured, VS/PS (D3D-318):**
   consistent with one block in root order. The game's shaders carry no `RTS0` and the executable that pairs them
-  into pipelines is not in the package, so `python -I tools/user_sgpr_census.py <spirv/index.json> --pairs` pairs
+  into pipelines is not in the package, so `python -I attic/tools/user_sgpr_census.py <spirv/index.json> --pairs` pairs
   a VS with a PS by technique name instead (names alike apart from the `VS_`/`PS_` token) and compares the user
   SGPRs both read. Over the 1.0.2.1 corpus: 166 techniques have both stages (225 VS, 203 PS, 358 combinations).
   - The 379 SGPRs both stages read have the same kind (pointer or constant) in every case. Over all 26,196,976
@@ -1858,7 +1858,7 @@ Things that can invalidate this simple model, all **Open**:
     above such an SGPR still agree.
 
   It can't tell a hidden parameter from a visible one a stage doesn't read, and it doesn't see the root signature,
-  so the executable's pipeline table would settle it; `tests/test_user_sgpr_census.py` shows that the two models
+  so the executable's pipeline table would settle it; `attic/tests/test_user_sgpr_census.py` shows that the two models
   give different counts. Mesh shaders (base s16) and the compute signatures are not covered here.
 - **Root signature larger than 32 dwords.** D3D12 allows up to 64 dwords. The console has 32 user SGPRs, so a
   driver must spill the rest to memory, probably behind a pointer in the user data. The current shader contract has
@@ -1887,8 +1887,8 @@ Things that can invalidate this simple model, all **Open**:
 - **Descriptor-table high-dword truncation.** If a shader forces the high dword of a table pointer to zero, the
   table must be below 4 GB; the layer allocates all shader-visible heaps there. If a shader forces a resource VA's
   high dword to zero, the resource must also be low; that would constrain the arena layout. Measured on 2026-11-22
-  over package 1.0.2.1 (`python -I tools/ptr_truncation_census.py <work>/shaders/disasm`, all 26,503 shaders, the
-  `truncates_high` / `ptr32_lo` rule of `tools/shader_meta.py`): 25,865 shaders truncate at least one pointer
+  over package 1.0.2.1 (`python -I attic/tools/ptr_truncation_census.py <work>/shaders/disasm`, all 26,503 shaders, the
+  `truncates_high` / `ptr32_lo` rule of `tools/shader_meta.py` (archived)): 25,865 shaders truncate at least one pointer
   (VS 2,038 of 2,236, PS 11,666 of 12,101, CS 2,684 of 2,689, GS 195 of 195, MS 9,282 of 9,282), 86,036 truncated
   pointers in all, at most 5 per shader. Every one is the base of a 4/8/16-dword descriptor load (`s_load_dwordx4/x8/x16`,
   a table pointer) from a user SGPR, and no 1–2 dword `s_load` base is truncated. No `global_*` in the corpus
@@ -1900,7 +1900,7 @@ Things that can invalidate this simple model, all **Open**:
   inside V#s (48-bit bases) or in VGPRs for `global_*`, and this count sees neither, so it does not show that
   buffers may sit above 4 GB.
 
-**Where the sampled S# comes from** (SHADER-735; counts only). `tools/sampler_source_census.py` follows the four
+**Where the sampled S# comes from** (SHADER-735; counts only). `tools/sampler_source_census.py` (archived) follows the four
 SGPRs of the sampler operand of every `image_sample*`, `image_gather4*` and `image_get_lod` back to where their
 values are made: through constants, scalar loads, SGPRs spilled to a VGPR and read back, and joins, where it keeps
 the sources of every path. Over the 1.0.2.1 corpus (26,503 listings, none skipped; the ones with embedded data
@@ -1926,7 +1926,7 @@ words are re-anchored as the translator does) 14,025 shaders sample, with 366,62
   descriptor table or through the sampler heap base of section 3.4 the shader cannot say; both are a user SGPR.
 - **Literal**: four immediates, 105,235 in shaders with the sampler-heap bit and 69,561 in shaders without it,
   which sample with nothing else. 28,659 of them, in 6,824 shaders, build one dword with `s_brev_b32`.
-  `tools/shader_meta.py` does not fold that instruction, so `literal_samplers` in the index does not list those
+  `tools/shader_meta.py` (archived) does not fold that instruction, so `literal_samplers` in the index does not list those
   S#s yet and the layer cannot register them from it.
 - **Undetermined** (0.66%, in 300 shaders): with every edge followed, some path brings something else into the S#
   registers. 2,355 read the S# back from a VGPR it was spilled to, and one path does not save it there (on the
@@ -1946,7 +1946,7 @@ the graphics stages' user count is the translator's 32, not a measured one (ques
 cannot say which S# is a root signature's static sampler. The literals are the candidates, since a static sampler
 is known when the shader is compiled and half of the sampling instructions build their S# from immediates, but
 that is a hypothesis until the root signatures are matched against them. Reproduce with
-`python -I tools/sampler_source_census.py <work>/shaders/dxbc/disasm --jobs 4 --expect-none other_base`, which
+`python -I attic/tools/sampler_source_census.py <work>/shaders/dxbc/disasm --jobs 4 --expect-none other_base`, which
 exits 1 if an instruction lands in that class.
 
 **What the console's own D3D12 libraries show** (names only, read statically from a user's console system-file
@@ -1982,7 +1982,7 @@ dump; nothing from those files is in this repository):
 The runtime can then reconcile the root signature with the shader's reads and fail loudly on a mismatch instead of
 rendering silently wrong.
 
-`tools/shader_meta.py` (invoked by `tools/rdna2spirv.py` and verified by `tests/test_shader_meta.py`) now emits these
+`tools/shader_meta.py` (archived) (invoked by `tools/rdna2spirv.py` (archived) and verified by `attic/tests/test_shader_meta.py`) now emits these
 fields into `spirv/index.json`: `user_sgpr_reads` (`const32`, `ptr64_lo`/`ptr64_hi`, `ptr32_lo`, `vsharp`, `tsharp`,
 `ssharp`), `descriptor_strides`, `uses_code_base`, `literal_samplers`, `input_signature` (ISG1 semantic name/index,
 register, masks, system value, component type), `fssm_sha256`, and `descriptor_access` (DXBC `SFI0` direct-indexing
@@ -1994,7 +1994,7 @@ without recorded inputs. In that case the runtime accepts any input layout when 
 A D3D12 PSO carries DXBC containers, not SPIR-V. The layer identifies a shader by hashing the **FSSM payload** (the
 native RDNA2 program inside the container) and looking it up in a build-time table keyed by `(stage, hash)`. The
 build emits that hash for every translation; the runtime extracts the FSSM chunk from the DXBC container the same
-way `tools/fssm_unpack.py` does. The current `spirv/index.json` is keyed by carve name, which the runtime may not
+way `tools/fssm_unpack.py` (archived) does. The current `spirv/index.json` is keyed by carve name, which the runtime may not
 have; add the content hash to the index.
 
 Pipeline creation:
@@ -3496,7 +3496,7 @@ to be recovered from call sites (or the NDA GDK headers, if a developer has acce
 | Device slots 48/73/78/79/80 | Public HLE `Freminet`/`ScarlettX` (third-party, not Microsoft documentation) | `d3d12_xs_device.cpp` routes `CreateCommandQueueX` (48), `CreateCommandListX` (73), `SetFrameIntervalX` (78), `ScheduleFrameEventX` (79) and `WaitFrameEventX` (80) before it indexes the PC vtable. Queue and list creation use the existing create paths. The frame-event calls are a per-device token counter: `WaitFrameEventX` returns at once with a fresh non-zero token, because there is no vblank source before a presenter exists. The five indices can be moved with `BOOTYTRAP_XS_QUEUE_X_SLOT`, `BOOTYTRAP_XS_LIST_X_SLOT`, `BOOTYTRAP_XS_FRAME_INTERVAL_SLOT`, `BOOTYTRAP_XS_SCHEDULE_EVENT_SLOT` and `BOOTYTRAP_XS_WAIT_EVENT_SLOT` (3..127; a value that names a slot the proxy already handles keeps that slot's handler); a trace that disagrees wins. |
 | VRS | Public `D3D12_SHADING_RATE` / `D3D12_AXIS_SHADING_RATE` | `VK_KHR_fragment_shading_rate`; `RSSetShadingRate`/image-based rate map to `vkCmdSetFragmentShadingRateKHR`. |
 | Mesh shader tier | Public `D3D12_MESH_SHADER_TIER` | `VK_EXT_mesh_shader`; the 9,282 translated mesh shaders make this a hard requirement for any content that uses them. |
-| Wave MMA | Public `D3D12_WAVE_MMA_TIER` | Not used: no shader sets `WAVE_MMA` in SFI0 and none contains `v_mfma`/`v_wmma` (all 26,503, `tools/feature_scan.py`). Answer the tier query truthfully; no cooperative-matrix mapping is needed. |
+| Wave MMA | Public `D3D12_WAVE_MMA_TIER` | Not used: no shader sets `WAVE_MMA` in SFI0 and none contains `v_mfma`/`v_wmma` (all 26,503, `tools/feature_scan.py` (archived)). Answer the tier query truthfully; no cooperative-matrix mapping is needed. |
 | Enhanced barriers | Public Xbox Series `D3D12_BARRIER_GROUP` | `VK_KHR_synchronization2`; implement directly. |
 | XDXR batched/streaming BVH | `XboxBvhBuilder.dll` exports | See 4.8. |
 
@@ -3569,7 +3569,7 @@ store, load, mesh, geometry and BVH tests; this layer is the other half.
 
 ### 5.1 Descriptor hash table details
 
-The exact layout the shader reads (from `tools/rdna2spirv.py`, `desc_lookup`):
+The exact layout the shader reads (from `tools/rdna2spirv.py` (archived), `desc_lookup`):
 
 ```
 uint32 mask;                 // slot count - 1
@@ -3599,7 +3599,7 @@ struct entry {               // 10 uints = 40 bytes
   per-thread and merge at submit. The shader only reads the table, and D3D12 already forbids modifying a descriptor
   that an in-flight command list is using, so the same rule applies.
 
-**Measured (D3D-56, `runtime/test/vk_descriptor_bench.cpp`).** Measured on an NVIDIA GeForce RTX 5080 (discrete, `0x10de:0x2c02`, subgroup 32, driver `NVIDIA 621.24`, Vulkan 1.4.357), Windows 11 Pro 26H2 (build 26300), revision `ec8ec4c9`, using 64-bit Vulkan GPU timestamps (`1.000 ns` period) against `bootytrap::DescriptorTable` (90% T# / 10% S#) with the exact `tools/rdna2spirv.py` `desc_probe` loop. Unless noted, dispatches run `4096 x 64` invocations x `64` iterations (`16.78M` single / `33.55M` T#+S# pair lookups); wave-uniform sweeps use `group_stride = iters` (`64`), `lane_stride = 0` so all distinct entries are visited (at 100k: `90,000` T#, `10,000` S#, `100,000` T#+S# pairs, `131,072` miss keys; `uniform_hot_tsharp` repeats `1` key and measures `2.6–4.4 us/1M` in `device_local`). This run includes `bc8e604`'s bounded slot relocation, so its 100k row is at the same `524,288`-slot geometry as the AMD RDNA3/RDNA4 tables below and directly comparable to them, and it refreshes an earlier pre-relocation RTX 5080 table. `device_local` and `host_device_local` are the median of 4 processes, `host_visible` one; every row is `timing_status=ok` with no dispatch auto-scaling:
+**Measured (D3D-56, `runtime/test/vk_descriptor_bench.cpp`).** Measured on an NVIDIA GeForce RTX 5080 (discrete, `0x10de:0x2c02`, subgroup 32, driver `NVIDIA 621.24`, Vulkan 1.4.357), Windows 11 Pro 26H2 (build 26300), revision `ec8ec4c9`, using 64-bit Vulkan GPU timestamps (`1.000 ns` period) against `bootytrap::DescriptorTable` (90% T# / 10% S#) with the exact `tools/rdna2spirv.py` (archived) `desc_probe` loop. Unless noted, dispatches run `4096 x 64` invocations x `64` iterations (`16.78M` single / `33.55M` T#+S# pair lookups); wave-uniform sweeps use `group_stride = iters` (`64`), `lane_stride = 0` so all distinct entries are visited (at 100k: `90,000` T#, `10,000` S#, `100,000` T#+S# pairs, `131,072` miss keys; `uniform_hot_tsharp` repeats `1` key and measures `2.6–4.4 us/1M` in `device_local`). This run includes `bc8e604`'s bounded slot relocation, so its 100k row is at the same `524,288`-slot geometry as the AMD RDNA3/RDNA4 tables below and directly comparable to them, and it refreshes an earlier pre-relocation RTX 5080 table. `device_local` and `host_device_local` are the median of 4 processes, `host_visible` one; every row is `timing_status=ok` with no dispatch auto-scaling:
 
 | Entries (cap / load / bytes / mean probes) | Placement | `uniform_tsharp_hit` (us/1M, Glk/s) | `uniform_pair_ts` (us/1M, Glk/s) | `divergent_tsharp_hit` (us/1M, Glk/s) | `divergent_pair_ts` (us/1M, Glk/s) | `divergent_miss` (us/1M, Glk/s) |
 |---|---|---|---|---|---|---|
@@ -3683,7 +3683,7 @@ contract, not a runtime bug:
   adds a descriptor binding and a load per `s_getpc`, but avoids growing push constants. Decide after measuring
   how many real PSOs have two code-base stages.
 
-Measured per stage (all 26,503, `tools/feature_scan.py`): `s_getpc_b64` is kept to read code-embedded data in 54
+Measured per stage (all 26,503, `tools/feature_scan.py` (archived)): `s_getpc_b64` is kept to read code-embedded data in 54
 VS, 93 PS, 266 MS and 263 CS (0 GS); the 147 VS/PS match the translator's own note. Both stages of a VS+PS or
 MS+PS pipeline can therefore need a code base.
 
@@ -3701,7 +3701,7 @@ with the limit in the log, until the uniform-buffer tail exists.
 The runtime needs a C++ decoder for the structures the shaders read. The fields it needs:
 
 - **T# (image SRV):** base console VA, format (GFX10 format code), width/height/depth, mip levels, array layers,
-  sample count, destination swizzle, dimension. The format table is `tools/gfx10_formats.json` (Mesa's
+  sample count, destination swizzle, dimension. The format table is `tools/gfx10_formats.json` (archived) (Mesa's
   `gfx10-rsrc.json`), the same one the translator uses.
 - **S# (sampler):** filter modes, address modes (U/V/W), border color, min/max LOD, LOD bias, compare function,
   anisotropy, coordinate normalization.
@@ -3864,11 +3864,11 @@ The builder's 52 compute shaders are a second *corpus*, not a second shader fron
 LLVM bitcode blob and an `XDAT`/`XBCH` record; the bitcode is what the PC D3D12 compiler experiment consumed
 (44 of 53 rejected, 22 lowered), while the console runtime executes the `XBCH` record. That record decompresses
 to `FSSM`, the same container the game's own compute shaders use: 52/52 unpack, 51 translate and all 51 pass
-`spirv-val` with `tools/rdna2spirv.py`. The one left, `Box16Rehydration`, stops at `buffer_store_short`;
+`spirv-val` with `tools/rdna2spirv.py` (archived). The one left, `Box16Rehydration`, stops at `buffer_store_short`;
 [embedded_shaders.md](embedded_shaders.md) lists the rules that closed the other nine. The raw 64-bit addresses are the translator's existing raw-address path, so no address-to-resource
 table is needed on top. A port that runs `XboxBvhBuilder` therefore needs the FSSM translator plus one rule,
 not a DXIL front end (a substitute builder remains the alternative).
-`spirv-val` with `tools/rdna2spirv.py`. The single program left (`Box16Rehydration`) stops at `buffer_store_short`
+`spirv-val` with `tools/rdna2spirv.py` (archived). The single program left (`Box16Rehydration`) stops at `buffer_store_short`
 (#1864); [embedded_shaders.md](embedded_shaders.md) lists it. The raw 64-bit addresses are the translator's
 existing raw-address path, so no address-to-resource table is needed on top. A port that runs `XboxBvhBuilder`
 therefore needs the FSSM translator plus that rule, not a DXIL front end (a substitute builder remains the
@@ -3913,15 +3913,15 @@ nothing is copied from their trees.
 | 7 | Does the game build acceleration structures through the standard D3D12 calls or through `XboxBvhBuilder`'s own compute path? | Log `BuildRaytracingAccelerationStructure`, `CopyRaytracingAccelerationStructure`, `Emit...PostbuildInfo`, and the builder's command-list method calls on the first RT frame. The builder's container carries a DXIL bitcode blob and a console `XBCH` record; the record is `FSSM` and 51 of 52 programs pass `spirv-val` ([embedded_shaders.md](embedded_shaders.md)). If the builder path is used, translate the `XBCH` record rather than the bitcode. |
 | 8 | What are the layouts of `D3D12XBOX_XDXR_STREAM_DESC`, the batched build desc, and the offline statistics desc? | **Measured** from `XboxBvhBuilder.dll`'s reads ([xdxr.md](xdxr.md)): `BATCHED_DESC2` (`0x50`) and `XDXR_STREAM_DESC` (`0x10`) with every field's offset, and the stream records' offsets, types and defaults. Still open: the record names, and the offline statistics layout, which the DLL never writes (it rejects that postbuild type). |
 | 9 | Xbox texture creation is device slot 76 with layout `0x101` (tiled) or `0x1` (row-major). What is the tiled data layout, and does the game upload console-tiled or DCC data? | Trace slot 76, `CopyTextureRegion` and the resource descs. If the game uploads console-tiled data, add a detile step or a matching layout. |
-| 10 | Does the game use binning, DCC, VRS, wave MMA, stream output, tessellation, or amplification shaders? | **Shaders: answered** by `tools/feature_scan.py` over all 26,503 (1.0.2.1): no hull, domain or amplification shader (DXIL program kinds: 2,236 VS, 12,101 PS, 195 GS, 2,689 CS, 9,282 MS); no `WAVE_MMA` or `SHADING_RATE` in any SFI0, and no `v_mfma`/`v_wmma`/`v_smfmac` in the disassembly; no output-signature element on a stream other than 0 (all 195 GS write stream 0 only) and no GDS / `ds_ordered_count` / GWS instruction, so no stream-output path. Also from SFI0: 10 PS need ROVs (pixel interlock), 30 shaders `TILED_RESOURCES` (see #18), 685 `ATOMIC_INT64_ON_TYPED_RESOURCE`. Binning and DCC are not shader-visible; they stay open for the PSO/stream subobjects. |
+| 10 | Does the game use binning, DCC, VRS, wave MMA, stream output, tessellation, or amplification shaders? | **Shaders: answered** by `tools/feature_scan.py` (archived) over all 26,503 (1.0.2.1): no hull, domain or amplification shader (DXIL program kinds: 2,236 VS, 12,101 PS, 195 GS, 2,689 CS, 9,282 MS); no `WAVE_MMA` or `SHADING_RATE` in any SFI0, and no `v_mfma`/`v_wmma`/`v_smfmac` in the disassembly; no output-signature element on a stream other than 0 (all 195 GS write stream 0 only) and no GDS / `ds_ordered_count` / GWS instruction, so no stream-output path. Also from SFI0: 10 PS need ROVs (pixel interlock), 30 shaders `TILED_RESOURCES` (see #18), 685 `ATOMIC_INT64_ON_TYPED_RESOURCE`. Binning and DCC are not shader-visible; they stay open for the PSO/stream subobjects. |
 | 11 | What should `CheckFeatureSupport` answer for UMA, resource binding tier, mesh tier, RT tier? | **Implemented** (D3D-11). Reports truthful host architecture (discrete desktop GPU: non-UMA), ResourceBindingTier 3 (descriptor indexing / bindless support), 48-bit GPU virtual address support matching the arena, and maps `D3D12_FEATURE_FORMAT_SUPPORT` to Vulkan format properties plus multisample render-target/resolve support and one quality level per supported sample count. |
 | 12 | Does the game rely on async compute or copy queues for correctness? | Trace queue creation and cross-queue fences. If only performance, serialize on one queue for boot. |
 | 13 | Is 144 bytes of push constants available on all target GPUs? | **Resolved / Measured** (D3D-14). Checked at device creation in `runtime/d3d12/vk/d3d12_vulkan_device.cpp`. Measured across the test fleet (#166): NVIDIA (256 B), desktop AMD (256 B), and Apple M1/MoltenVK (4096 B) satisfy 144 B natively. A Radeon 680M on the Windows driver 22.40.84.06 and the earlier Intel Arc entries expose only the core minimum 128 B (`maxPushConstantsSize == 128`), but an Arc B580 on Windows 11 (driver 32.0.101.9175) reports 256 B (#166), so the 128 B figure for Arc depends on the OS or driver; an Arc result on Linux (Mesa ANV) would settle which side it is. `d3d12_vulkan_device_test` accepts either answer and checks that the fallback flag matches it. Below 144 B, the device logs a warning and marks `push_constants_need_fallback`, routing the 16-byte tail (dwords 32..35: heap base and code base) to a uniform-buffer fallback. |
-| 14 | Are there PSOs with two code-base stages? | Count from the PSO/shader hash table and the index metadata. If yes, implement per-stage code-base slots (section 5.2). **Per stage, measured** (`tools/feature_scan.py`, `s_getpc_b64` kept for data rather than a far branch): 54 VS, 93 PS, 266 MS, 263 CS, 0 GS; the translator's `uses_code_base` gives the same counts (with LLVM 23 that needs #223, without which these 1,471 shaders are rejected). So VS+PS and MS+PS pipelines with two code-base stages are possible; whether any exists depends on which shaders a PSO pairs, which is in the executable, not in `shaders.rpf`. |
+| 14 | Are there PSOs with two code-base stages? | Count from the PSO/shader hash table and the index metadata. If yes, implement per-stage code-base slots (section 5.2). **Per stage, measured** (`tools/feature_scan.py` (archived), `s_getpc_b64` kept for data rather than a far branch): 54 VS, 93 PS, 266 MS, 263 CS, 0 GS; the translator's `uses_code_base` gives the same counts (with LLVM 23 that needs #223, without which these 1,471 shaders are rejected). So VS+PS and MS+PS pipelines with two code-base stages are possible; whether any exists depends on which shaders a PSO pairs, which is in the executable, not in `shaders.rpf`. |
 | 15 | Is `ExecuteIndirect` used with signatures Vulkan cannot express directly? | Trace `CreateCommandSignature` and `ExecuteIndirect`; implement simple signatures first, expand the complex ones with compute. The simple signatures are D3D-17 (#313). |
-| 16 | Does the game use append/consume UAV counters or typed buffer formats the translator does not model? | **Shaders: answered** by `tools/feature_scan.py` over all 26,503 (1.0.2.1, disassembled with LLVM 21.1.8 for gfx1013; SHADER-65). **No append/consume counters:** none of the 445,394 PSV0 binding records is a structured UAV with a counter, and there is no `ds_append`/`ds_consume`/GDS instruction. Typed buffers are declared in 5,359 shaders as SRVs (17,328 records) and in 2,177 as UAVs (4,005). **MTBUF** (format in the instruction): 52,890 loads in 10,278 shaders, all in five formats the translator decodes (`16_16_SNORM` 24,881, `8_8_8_8_UNORM` 19,835, `8_8_8_8_UINT` 5,099, `2_10_10_10_UNORM` 2,648, `16_16_16_16_UINT` 427), and no MTBUF store. **MUBUF** `buffer_*_format_*` (format from V# word 3): 90,316 accesses (84,908 loads, 5,408 stores) in 11,591 shaders; word 3 comes from a scalar load in 88,924 of them, is computed in 1,390, and is a literal in 2 (FORMAT 0, INVALID, which reads 0 on the hardware and in the translator). So the shaders fix no MUBUF format: the descriptors the executable writes decide it. Still open: which formats those descriptors carry; the runtime can log a V# format outside `Gen.FORMATS` (those read 0 today) when the descriptor is created or copied. Trace UAV descs and shader `buffer_*` ops; extend the translator/runtime together. **Runtime side done, console side open:** the layer writes typed buffer V#s and a counter V# (a hypothesis for where the shader finds it, section 3.4 "Buffer UAVs"); whether the game uses either is for the trace. |
+| 16 | Does the game use append/consume UAV counters or typed buffer formats the translator does not model? | **Shaders: answered** by `tools/feature_scan.py` (archived) over all 26,503 (1.0.2.1, disassembled with LLVM 21.1.8 for gfx1013; SHADER-65). **No append/consume counters:** none of the 445,394 PSV0 binding records is a structured UAV with a counter, and there is no `ds_append`/`ds_consume`/GDS instruction. Typed buffers are declared in 5,359 shaders as SRVs (17,328 records) and in 2,177 as UAVs (4,005). **MTBUF** (format in the instruction): 52,890 loads in 10,278 shaders, all in five formats the translator decodes (`16_16_SNORM` 24,881, `8_8_8_8_UNORM` 19,835, `8_8_8_8_UINT` 5,099, `2_10_10_10_UNORM` 2,648, `16_16_16_16_UINT` 427), and no MTBUF store. **MUBUF** `buffer_*_format_*` (format from V# word 3): 90,316 accesses (84,908 loads, 5,408 stores) in 11,591 shaders; word 3 comes from a scalar load in 88,924 of them, is computed in 1,390, and is a literal in 2 (FORMAT 0, INVALID, which reads 0 on the hardware and in the translator). So the shaders fix no MUBUF format: the descriptors the executable writes decide it. Still open: which formats those descriptors carry; the runtime can log a V# format outside `Gen.FORMATS` (those read 0 today) when the descriptor is created or copied. Trace UAV descs and shader `buffer_*` ops; extend the translator/runtime together. **Runtime side done, console side open:** the layer writes typed buffer V#s and a counter V# (a hypothesis for where the shader finds it, section 3.4 "Buffer UAVs"); whether the game uses either is for the trace. |
 | 17 | Do upload/readback resources ever reach shaders (as vertex/index buffers or descriptors), and does the `-heap_base` bias work for them? | Trace `CreateCommittedResource` heap types and every VB/IB/descriptor that points at an upload resource; test the bias with a synthetic draw. |
-| 18 | Does the game alias buffers/images in a heap, or use reserved/tiled resources? | Trace `CreatePlacedResource` ranges, aliasing barriers, `CreateReservedResource` and tile mappings. If yes, implement shared memory per heap range or fall back to linear allocations with a clear log. Shaders: 30 declare `TILED_RESOURCES` in SFI0 (`tools/feature_scan.py`), so reserved/tiled resources are likely used. Placed resources are D3D-16 and reserved resources D3D-20 (#313). |
+| 18 | Does the game alias buffers/images in a heap, or use reserved/tiled resources? | Trace `CreatePlacedResource` ranges, aliasing barriers, `CreateReservedResource` and tile mappings. If yes, implement shared memory per heap range or fall back to linear allocations with a clear log. Shaders: 30 declare `TILED_RESOURCES` in SFI0 (`tools/feature_scan.py` (archived)), so reserved/tiled resources are likely used. Placed resources are D3D-16 and reserved resources D3D-20 (#313). |
 | 19 | What do the `0x03000000` root-signature flag bits mean? | Masking them on a copy works around the PC serializer; the semantics remain unknown. **Origin measured** (section "Root-signature flag quirk"): in the package only `XboxBvhBuilder.dll` sets them, in its 52 compiled `RTS0` parts and unconditionally at `0xc30e` before serialising; the FSR DLL's 29 `RTS0` parts carry 0. Compare against the public flag enum and observe the game's behaviour with and without the mask; check whether the executable's root signatures carry them. |
 | 20 | Which of the BVH builder's 52 `FSSM` programs does the game actually use, and do the translated programs match a reference? | Dump the slot-62 compute PSOs on the first RT frame and map each to its container by the `ILDN` name; 51/52 pass `spirv-val` today and the one missing rule is named in [embedded_shaders.md](embedded_shaders.md); compare against the builder's CPU validation (`CpuValidateResultX`) or a captured reference. 42/52 pass `spirv-val` today and the four missing rules are named in [embedded_shaders.md](embedded_shaders.md); compare against the builder's CPU validation (`CpuValidateResultX`) or a captured reference. |
 | 21 | Which `Metadata` values and blob format does the console's PIX use for `SetMarker`/`BeginEvent`? The layer reads 0 and 1 as strings and labels 2 (the PC PIX3 blob) `PIX event` (section 4.10). | Log the `Metadata` values the game passes; if it is 2, decode the console blob from the executable's PIX calls rather than assuming the PC WinPixEventRuntime layout. |
@@ -3966,7 +3966,7 @@ nothing is copied from their trees.
 - Copying code, headers or generated stubs from the GPL-2.0-only prior art; its ABI/format facts are cited with
   links only.
 - Replacing the translator's shader contract. The layer adapts to it; changes to it (per-stage code base, extra
-  metadata) are coordinated with `tools/rdna2spirv.py`.
+  metadata) are coordinated with `tools/rdna2spirv.py` (archived).
 
 ## 10. References
 
@@ -4172,7 +4172,7 @@ on a PC device behind the Xbox-ABI proxy). Measured:
     payload with an RDNA2 program ([fspx.md](fspx.md)). The Vulkan device takes both forms at
     `CreateComputePipelineState`: the `ACCC` container slot 62 gets, and the `FSPX` payload the proxy builds from the
     slot-67 description's four pairs. It finds the translated module by `fspx_code_sha256` and `fspx_state_sha256` in
-    `<shaders>/fspx/index.json`, which `make_game.py` writes ([fspx.md](fspx.md), "Build and run-time lookup";
+    `<shaders>/fspx/index.json`, which the launcher's shader stage writes ([fspx.md](fspx.md), "Build and run-time lookup";
     `d3d12_fspx_compute_test`). The pipeline answers the console slot 11 the DLL calls afterwards with 0, so no
     compute scratch buffer is made ([d3d12_command_objects.md](d3d12_command_objects.md) §3.5a). Not run here: the
     DLL's own dispatch on this device (`fsr_dispatch_test` needs MSVC structured exception handling).

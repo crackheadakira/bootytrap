@@ -33,11 +33,8 @@ that differs, so we fix causes in capture order instead of hunting symptoms.
   other reads unmapped.
 - **`rdc_frame micro`** (`micro.rs`): a hand-written program checked three ways on zeroed memory: console code on
   the GPU, translation in the interpreter, translation on the GPU.
-- **CPU and GPU fuzzers** for instruction families (`docs/shader_validation.md`: `shader_diff.py`, `wave_diff.py`,
-  `wint_diff.py`, `mem_diff.py`, `vint_diff.py`, LDS and image fuzzers with `--oracle hw`). They check instructions
-  in isolation, not the game's programs.
-- **`tools/ps_oracle.py`**: hand-written pixel-shader ISA on the GPU through a patched Vulkan pipeline binary
-  (VK_KHR_pipeline_binary). Not wired to captures.
+- **Instruction-family fuzzers and the pixel-shader oracle** of the Python translator era (`shader_diff.py`,
+  `wave_diff.py`, `ps_oracle.py` ...) are archived (`attic/tools`, `attic/docs/shader_validation.md`).
 
 ## What is missing
 
@@ -297,3 +294,32 @@ The diff needs rules for these, or every pass will report noise:
 2. Map the open picture issues (`~/Games/leonida-work/open-rendering-issues-2026-12-02.md`, groups "shader
    translation" and "lighting chain") to the passes the sweep flags.
 3. Add a capture of a dark playable interior (issue 23, intermittent) and diff its RT passes.
+
+## The hardware oracle (`tools/hw_oracle`) and native calibration
+
+The reference side of every comparison above: console RDNA2 code run on the GPU itself, with nothing between the
+instructions and the hardware.
+
+- **`hw_oracle_drm.c`** submits a hand-written kernel as a raw compute dispatch through the kernel driver
+  (`libdrm_amdgpu`), no ROCm. **`hw_replay_drm.c`** replays one recorded compute dispatch of the game's own code
+  (rdc_frame's `RDC_ORACLE_BIN`). `asm.py` assembles kernel text for GFX10/11; `runner.py` builds the launcher and
+  runs kernels; `tsharp.py` writes image T# words.
+- **GPU:** GFX10 only (RDNA1/RDNA2). Name the render node: `BOOTYTRAP_HW_DRM_NODE=/dev/dri/renderD129`
+  (`ls -l /dev/dri/by-path` maps nodes to PCI devices); there is no default, so a raw command stream never reaches a
+  GPU by accident. A node with a display attached is refused unless `BOOTYTRAP_HW_DRM_ALLOW_DISPLAY=1`: a hanging
+  kernel resets that GPU (and the desktop on it).
+- **Tools:** `clang` with the amdgcn target (`BOOTYTRAP_AMD_CLANG` overrides), `gcc` and the libdrm headers. The
+  launchers are built once into the temp folder; by hand:
+  `gcc -O1 tools/hw_oracle/hw_replay_drm.c -o hw_replay_drm $(pkg-config --cflags --libs libdrm_amdgpu)`.
+- **Access:** your user must open the render node (`render` or `video` group). A missing piece makes the oracle exit
+  77 (unavailable) instead of failing.
+- **Command stream:** libdrm's own GFX10 compute dispatch (`amdgpu_test_dispatch_memset`) with the kernel's entry
+  point, group size and descriptor put in; `COMPUTE_PGM_RSRC1/2` and the wave size come from the assembled object's
+  `.amdhsa_*` directives.
+
+`tools/native_calibrate.py --out native_ops.json` uses it to decide which console ops the host GPU computes exactly
+with its own instruction (the translator's `--native-ops`): each feature is a wave64 micro-shader translated twice
+(exact and native), run by `vk_compute_test` on the same edge-case and random inputs, and compared bit for bit with
+the console instruction run by the oracle under the game's MODE (IEEE off, f32 denormals flushed, f16 kept). A feature
+is native only when every lane of every test matches. Needs `rdna2spirv2`, `vk_compute_test` (runtime build), `llvm-mc`
+and the oracle's setup above.

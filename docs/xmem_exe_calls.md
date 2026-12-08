@@ -2,13 +2,13 @@
 
 `game_scarlett_master.exe` imports 12 functions from `xmem.dll` (`docs/runtime_imports.md`, "The retail executable").
 Seven have no shim yet. This page records, from the file alone, how the executable calls them: how many call sites each
-has and the constant arguments those sites pass. Nothing was run: `tools/import_call_sites.py` finds the call sites, and
+has and the constant arguments those sites pass. Nothing was run: `tools/import_call_sites.py` (archived) finds the call sites, and
 the instructions that load the argument registers before each call were read by hand. No code or data of the executable
 is quoted, only the constants a call passes and the counts. Measured at `main` `1cc6e3c1`, SHA-256
 `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993`.
 
 ```powershell
-python -I tools/import_call_sites.py game_scarlett_master.exe --dll xmem.dll --dll d3d12_xs.dll --dll xg_xs.dll
+python -I attic/tools/import_call_sites.py game_scarlett_master.exe --dll xmem.dll --dll d3d12_xs.dll --dll xg_xs.dll
 ```
 
 The tool finds each import's thunk (`jmp [rip+disp32]` through its address-table slot) and the `call`/`jmp rel32`

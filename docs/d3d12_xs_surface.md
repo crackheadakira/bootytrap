@@ -204,9 +204,9 @@ have no ordinal here and are absent from this export dump.
 This matters if the table is used to build a replacement DLL. SCARAB deliberately de-brands the
 vendor token:
 
-- `tools/gen_def.py` derives the console-only token from the export table, then emits
+- `tools/gen_def.py` (archived) derives the console-only token from the export table, then emits
   `EXPORTS <real-name>=<internal-name>` using `OUR_TOKEN = "Cons"`
-  ([`tools/gen_def.py:2-24,38,149-183`](https://github.com/p-portela/SCARAB/blob/d304fa2/tools/gen_def.py)).
+  ([`tools/gen_def.py:2-24,38,149-183` (archived)](https://github.com/p-portela/SCARAB/blob/d304fa2/tools/gen_def.py)).
   The generated `.def` is **not committed**; it is built from the user-supplied vendor DLL.
 - The bridge source defines `D3D12ConsCreateDevice` and `D3D12Cons*` symbols
   ([`d3d12_xs_bridge.cpp:451-475`](https://github.com/p-portela/SCARAB/blob/d304fa2/components/runtime-bridge/src/d3d12_xs_bridge.cpp)).
@@ -279,12 +279,12 @@ Reproduce the first link:
 ```
 python tools/d3d12_xs_surface.py --check --sdk
 python tools/d3d12_xs_surface.py --check --sdk --scarab <SCARAB clone>
-python -I tests/test_d3d12_xs_surface.py
+python -I attic/tests/test_d3d12_xs_surface.py
 ```
 
 The first command checks the 116-slot table and the 83 standard GUIDs against the installed SDK.
 The second also compares all 93 values and the 59 documented ordinals against a SCARAB checkout.
-The third is the standalone test; `pytest tests/test_d3d12_xs_surface.py` works where pytest is
+The third is the standalone test; `pytest attic/tests/test_d3d12_xs_surface.py` works where pytest is
 installed.
 
 Consequences for Bootytrap:
@@ -562,7 +562,7 @@ None of these has a numeric value in SCARAB, and none has a layout. The tiling/D
 therefore **described, not answered**: the names tell Bootytrap what to look for in the game's
 resource descriptions, and the copy/state names tell it which compression transitions the game
 may perform, but the actual swizzle and DCC metadata format still has to come from Bootytrap's own
-`tools/amd_swizzle.py` / `tools/tile_probe.py` work or from the console `xg_xs.dll` functions
+`tools/amd_swizzle.py` (archived) / `tools/tile_probe.py` (archived) work or from the console `xg_xs.dll` functions
 `XGComputeOptimalSwizzleMode`, `XGEncodeDCC`, `XGDecodeDCC` (SCARAB names them; it does not call
 them).
 
@@ -665,7 +665,7 @@ console GUIDs are reported from the vendor runtime and are attributed to SCARAB.
 
 If any code is later adapted from SCARAB, it must carry the SCARAB copyright and
 `GPL-3.0-only` notice, and the file must say exactly which SCARAB file it came from. The checker
-in `tools/d3d12_xs_surface.py` is original code written for this repository; it reads only the
+in `tools/d3d12_xs_surface.py` (archived) is original code written for this repository; it reads only the
 tables above and, optionally, a local SDK or a SCARAB checkout.
 
 ## 12. References
@@ -685,7 +685,7 @@ SCARAB, pinned at `d304fa2`:
 - `components/runtime-bridge/src/d3d12_xs_bridge.cpp:336-576` — the function stubs.
 - `components/extension-wrapper/console_extensions.h:45-191` — type/method declarations.
 - `components/extension-wrapper/src/wrap.cpp:279-326` — `CreateCommandList` interception.
-- `tools/gen_def.py:2-24,38,149-183` — the token alias rule.
+- `tools/gen_def.py:2-24,38,149-183` (archived) — the token alias rule.
 - `components/present-adapter/include/present_adapter.h`, `components/memory-adapter/include/memory_adapter.h`
   — the two seams.
 

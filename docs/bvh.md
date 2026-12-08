@@ -3,48 +3,11 @@
 **Status: measured.** This is a read-only inventory of the `*_bvh4.rpf` packs that ship with the Xbox Series
 package. No archive, payload, carved file or key is in the repository; the tables below are aggregate counts,
 offsets and the few header bytes needed to describe the format. The packs were indexed with the fixed
-`tools/rpf9_carve.py` from PR #90 (`--index-only`), whose decompressor advances by the bytes consumed instead of
+`tools/rpf9_carve.py` (archived) from PR #90 (`--index-only`), whose decompressor advances by the bytes consumed instead of
 the 1 MiB read size.
 
 The groups measured were `core_bvh4.rpf` (8,297,921,520 bytes), `shared_minigame000_bvh4.rpf` (61,987,040 bytes)
 and `story000_bvh4.rpf` (5,632 bytes).
-
-## 1. Index result
-
-`core_bvh4.rpf` was indexed in full, not bounded; the run took 843 s on the development machine.
-
-| archive | file bytes | data-start (`u32@4`) | zlib streams | stored | inflated | zero padding | unread | readable | elapsed |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `core_bvh4.rpf` | 8,297,921,520 | 65,024 | 565,596 | 7,685,366,227 | 129,929,580,001 | 577,512,352 | 34,977,917 | 92.6% | 843 s |
-| `shared_minigame000_bvh4.rpf` | 61,987,040 | 1,264 | 2,560 | 59,142,787 | 970,044,012 | 2,672,073 | 170,916 | 95.4% | 3.3 s |
-| `story000_bvh4.rpf` | 5,632 | 832 | 4 | 1,795 | 16,677 | 2,849 | 156 | 37.4% | 0.13 s |
-
-"Readable" is stored bytes divided by the span from the data-start word to EOF. "Unread" is the non-zero gaps: the
-encrypted table of contents and a small number of alignment bytes. The TOC is not decrypted here and no names were
-recovered; the index is positional.
-
-`core_bvh4.rpf` inflates to about 121 GiB, so the payload census below uses two levels of evidence:
-
-* every one of the 565,596 chunks was classified from its first 0x140 inflated bytes. The carver had already
-  proved that each stream inflates cleanly to its end, so the header read is sufficient;
-* 270 BVH streams (522,595,968 bytes of 64-byte node area) were fully inflated for the fill census. All 2,560
-  streams of `shared_minigame000_bvh4.rpf` (970 MB) were fully inflated.
-
-## 2. Container layer (RPF9)
-
-Verified:
-
-* The file starts with the four bytes `39 46 50 52` (`9FPR`, the little-endian rendering of the RPF9 tag).
-* `u32@4` is the offset the carver starts from; for `story000_bvh4.rpf` the first zlib stream starts exactly there.
-  In the two larger packs a high-entropy table follows it before the first stream (`core_bvh4.rpf`: first stream
-  at 69,648; `shared_minigame000_bvh4.rpf`: 16,400). The table is encrypted and stays opaque. No key or decryption
-  work was done.
-* The data area is zlib streams (`78 01/5e/9c/da`) separated by zero padding. There is no Bink 2 data in these
-  three packs (`KB2*` count: 0).
-* Large payloads are split into 8 MiB chunks. Ten files in `core_bvh4.rpf` start with a valid BVH header whose
-  declared node range is larger than the 8 MiB chunk; the continuation chunk follows as the next stream and has no
-  header of its own. A decoder must concatenate the chunks before parsing nodes. The index counts chunks, not
-  files.
 
 ## 3. Payload families
 
@@ -97,7 +60,7 @@ at commit `9639942de5a8e5b01d91977f60ed82cda22d5f41`: `XboxBvh4Header` at L2531 
 **Probe provenance.** The sample column is the 64-byte header at payload offset `0x100` of the complete `bvh4`
 stream at archive offset `0x4050` (16,464) in `shared_minigame000_bvh4.rpf`, inflated size 655,360 bytes. The
 pack is read-only and is not in the repository; only these header fields and the four root-record words quoted
-below are reproduced. `tools/bvh_index.py` reports the same stream as `node_count=9943` and
+below are reproduced. `tools/bvh_index.py` (archived) reports the same stream as `node_count=9943` and
 `tail_offset=636416`.
 
 The offsets are relative to the header at `0x100`, not to the start of the payload. In the sample,
@@ -108,7 +71,7 @@ indexer keeps its raw value; it is a signed offset from the start of the structu
 have it negative), and only the entries from the header end to `offsetToElements` are stored.
 
 **Measured over every stream (ASSET-329):** 272,864 complete `bvh4` streams, 271,627 in `core_bvh4.rpf` and 1,237 in
-`shared_minigame000_bvh4.rpf` (`story000_bvh4.rpf` has none), indexed with `tools/bvh_index.py`. Counts only.
+`shared_minigame000_bvh4.rpf` (`story000_bvh4.rpf` has none), indexed with `tools/bvh_index.py` (archived). Counts only.
 
 | word | holds on |
 |---|---|
@@ -214,235 +177,12 @@ The `0x5000xxxx` words are constant across records and point at offsets inside t
 stream, and §3.2a measures what the template does. They are not per-object pointers: the same constants occur in
 every record.
 
-### 3.2a Descriptor templates and grouping (ASSET-321)
-
-**Status: measured** on all 24,832 "other descriptor" streams of `core_bvh4.rpf` and all 85 of
-`shared_minigame000_bvh4.rpf`, with `tools/bvh_groups.py` (below). Counts, offsets and widths only.
-
-All of them start with a zero `u64` and a `0x5000xxxx` word at `0x08`, as the 208-byte record does. That word
-points at a 32-byte block inside the stream whose `u32` at `+8` (the "page word") is `0x101` or `0x1`; the other
-28 bytes are zero. The streams fall into exactly two templates, and the page word separates them:
-
-| template | page word | streams (core) | sizes (bytes) | count field | followed by |
-|---|---|---:|---|---|---|
-| instance, N = 1 (`instance208`) | `0x101` | 269,106 | 208 | N = 1 | `bvh4` 269,096, `bvh4-chunk` 10 |
-| instance, N > 1 | `0x101` | 2,531 | 256 to 6,544 (9 sizes) | N = 2 to 89 | `bvh4` 2,531 |
-| table | `0x1` | 22,301 | 160 to 10,096 | K = 1 to 227 | descriptor 22,183, `instance208` 118 |
-
-2,531 + 22,301 = 24,832. N is 2 in 1,972 streams, 3 in 263, 6 in 249, 4 in 32, 5 in 8, 89 in 3, 13 in 2, and 7
-and 25 in one each. Every stream with page word `0x101` is followed by a BVH stream (271,637/271,637) and no stream
-with `0x1` is (0/22,301). Read with the hypothesis above, `0x101` is one virtual and one physical page and `0x1`
-one virtual page only: the BVH buffer is the physical segment, and a table stream has none.
-
-**Instance template.** The 208-byte record is its N = 1 case. The N > 1 streams are the census's "4x4 matrix"
-streams: they hold N 3x4 matrices back to back. Pointers, not fixed offsets, place the regions after `0x50`; each
-region is padded to 16 bytes, and matrices, entries, the two arrays and the map block tile the stream with no gap
-or overlap in 2,531/2,531 N > 1 streams and 269,106/269,106 records. The order is matrices, map, entries, arrays in
-269,106 + 1,972 streams and matrices, entries, arrays, map in 559.
-
-| offset | width | contents | value range (core) |
-|---|---|---|---|
-| `0x00` | `u64` | zero | constant |
-| `0x08` | `u64` | `0x5000xxxx` pointer to the 32-byte map block | page word `0x101` at `+8` |
-| `0x10` | `u64` | N, the number of BLAS slots | 1 to 89 |
-| `0x18` | `u64` | pointer to N `u64` entries | |
-| `0x20` | `u64` | `0x60000000` | constant |
-| `0x28`, `0x30` | `u64` each | pointers to two N x `u64` arrays | every element zero in all 271,637 streams |
-| `0x38` | `u64` | pointer to the N matrices | `0x50000050` in all 271,637 |
-| `0x40` | `u64` | key | 2,469 distinct in the 2,531 N > 1 streams |
-| `0x48` | `u64` | zero | constant |
-| `0x50` | N x 48 | N 3x4 `f32` matrices | |
-| entry | `u64` | low `u32`: BLAS size in bytes, 0 for an empty slot; high `u32`: undecoded | low `u16` of the high word a multiple of 64, 256 to 38,976, in all 275,807 non-zero entries |
-
-**Grouping rule (decoded).** The stream after an instance descriptor holds the BLAS of its non-zero entries back
-to back. The first starts at offset 0, each next one where the previous non-zero entry's low `u32` ends, and each
-non-zero low `u32` equals that BLAS's declared end (`u32@0x20` of its own wrapper, §3.1) rounded up to 256 bytes.
-Each BLAS found there has the full §3.1 signature at its own offset (`0x81020006` at `+0x100`,
-`0x140 + 64*n == u32@+0x20`, `u32@+0x28 == u32@+0x20 - 0x100`), and the bytes after the last one are zero.
-
-* N > 1: 2,531/2,531 descriptors pass, which ties **6,701 BLAS** in 2,531 buffers to their descriptor. 13 of the
-  descriptors have empty slots (19 entries whose low `u32` is 0; in 11 of the 13 an empty entry keeps a non-zero
-  high word). With the empty entries skipped they pass like the rest. All 2,531 following streams were inflated whole for this check.
-* N = 1: the low `u32` of the entry at `0xA0` equals the declared end of the following BLAS rounded up to 256 in
-  269,106/269,106 records (the "declared node end plus 0, 64, 128 or 192" of the table in §3.2).
-
-Before this the 2,531 were tied to their buffers only as "followed by". The census counted 2,528 plus 3 preceded
-by other streams; this walk, with `bvh_index.classify`, finds all 2,531 followed by a `bvh4`, and all 271,637 BVH
-streams preceded by an instance descriptor (269,106 + 2,531). The 3 are not reproduced. What is new is what such a
-buffer holds: N BLAS, not one. 4,170 of the 6,701 BLAS sit past the first header of their stream, where an index
-that reads only the first `0x140` bytes of each stream does not see them. The descriptor stores one matrix per
-slot. ASSET-520 tests whether each matrix is the geometry transform of the BLAS at that position, as section 4a
-measured for N = 1.
-
-**Multi-slot geometry comparison.** Generate a local stream index with
-`python -I tools/rpf9_carve.py <core_bvh4.rpf> <index-dir> --index-only`. Supply that index and the manifests
-from one or more primary-LOD `rpf9dump models` exports, with each manifest beside its OBJs.
-
-```text
-python -I tools/bvh_slot_check.py <core_bvh4.rpf> <index-dir>/index.json <models>/manifest.json [...]
-```
-
-For incremental scans, pass `--save-evidence <private-file>` when checking a window. Add another
-manifest with `--prior <private-file>`, or combine independent saved scans by repeating `--prior`
-without any manifests. Either form can save the combined evidence. Keep these files local.
-Each run still checks the core archive and carve index. Evidence is tied to the index bytes, the
-multi-slot descriptor and BLAS contents, and the evidence-format version. A SHA-256 digest over the
-ordered, length-prefixed candidate buffers identifies repeats across scans. Two distinct candidates
-leave the slot ambiguous even if their matrix verdicts agree. `manifest_items` counts entries read
-across the input histories, including overlaps. The CLI prints an aggregate report to stdout.
-
-The tool splits each descriptor's following buffer by the low entry sizes, preserving empty slot indices.
-For descriptors with distinct matrices it searches the supplied drawables for an ordered sequence of geometries
-within one model. Triangle counts must agree per geometry, and the BLAS must have at least 30 paired leaves.
-In every pair, the two indexed triangles must share exactly two indices and the corner selected by the stored
-vertex-order byte must be the unshared vertex of the second triangle. A source is eligible only if this leaves
-one distinct sequence of float32 vertex and uint32 index buffers across the supplied exports. Additional exports
-can reveal a second source with the same topology. No transform, bounds or internal area enters this choice.
-
-For an eligible source the tool calls `bvh_geometry_check.check` with each distinct matrix in the descriptor,
-keeping the vertex and index buffers fixed. An `own_only` result requires the slot matrix to pass, every
-different matrix to fail and the passing matrix to occur in just one slot. Identical matrices or several passing
-slot choices that include the proposed one are non-discriminating. The output counts competing-only passes and
-cases where no matrix passes separately. A missing or ambiguous source leaves the slot unknown.
-
-On Xbox 1.0.2.1 the full core scan covered 2,531 descriptors, 6,701 occupied slots and 19 empty slots.
-Four primary-LOD export windows supplied 7,513 drawable manifest entries. Ten occupied slots across five
-descriptors passed with their own matrix and failed with the other distinct matrix. Zero passed only with an
-alternative. This supports positional pairing for those ten slots. In 2,679 slots all descriptor matrices were
-identical, 308 slots lacked sufficient topology, 3,694 had no topology match in these exports, and 10 had
-multiple distinct source buffers. Pairing remains unknown for those 6,691 slots.
-
-Two additional 1 GiB primary-LOD windows brought the total to 15,064 manifest entries. In the
-six-window scan, 43 slots in 25 descriptors passed only their own matrix, each rejecting one
-distinct alternative. Zero passed only an alternative. Of the remaining 6,658 occupied slots,
-2,679 had identical matrices, 308 lacked sufficient topology, 3,659 had no source match, 11 had
-multiple source buffers and one passed multiple matrix choices. Source uniqueness is relative
-to these exports.
-
-**Table template** (22,301 streams in core, 81 in the shared pack). Two arrays, each a pointer followed by a
-`u16 count, u16 capacity` pair:
-
-| offset | width | contents | value range (core) |
-|---|---|---|---|
-| `0x00` | `u64` | zero | constant |
-| `0x08` | `u64` | pointer to the 32-byte map block | page word `0x1` at `+8` |
-| `0x10` | `u64` | zero | constant |
-| `0x18` | `u64` | 1 | constant |
-| `0x20` | `u64` | pointer to K `u32` values | |
-| `0x28` | `u16`, `u16` | K, capacity | count = capacity, 1 to 227 |
-| `0x30` | `u64` | pointer to K item pointers | |
-| `0x38` | `u16`, `u16` | K, capacity | equal to `0x28` in 22,301/22,301 |
-| item | 32 bytes | a `u64` at `+0x10`; the other 24 bytes zero | both halves of the `u64` non-zero |
-
-In all 22,301 streams the K values are strictly ascending, the K pointers address items exactly 32 bytes apart in
-pointer order, and the items, the map block, the pointer array and the value array (each padded to 16 bytes) tile
-`0x40` to the end of the stream. A larger stream is a larger K: the census's "8-byte keys followed by a table of
-self-pointers" are the items and the pointer array. There are 130,179 items; K is 4 in 11,953 streams, 1 in 3,888,
-2 in 1,953 and 16 in 846. The 22,301 streams are all distinct, the 130,179 item `u64`s are distinct across the
-pack, and each of their 64 bits is set in 50% of them.
-
-**What does not tie a table stream to anything (tested over the whole pack).** For random 32-bit values the
-expected number of matches between two sets is `|A| * |B| / 2^32`; a relation only counts if it beats that.
-
-| candidate | observed | expected by chance |
-|---|---:|---:|
-| a table value (104,795 distinct) equals a BLAS `crc32` (199,615 distinct) | 7 | 4.9 |
-| a table value equals a half of an instance key (475,168 distinct halves) | 6 | 11.6 |
-| an item `u64` equals an instance key at `0x40` (238,000 distinct) | 0 | 0 |
-| a half of an item `u64` (260,357 distinct) equals a BLAS `crc32` | 17 | 12.1 |
-| a half of an item `u64` equals a half of an instance key | 30 | 28.8 |
-| K equals the number of instance descriptors after or before the run | 0 of 119 runs | |
-
-A BVH stream carries no key to match: in all 271,637 the first `0x100` bytes are zero except the wrapper words at
-`0x20` and `0x28`. In archive order the table streams sit in 119 runs (15 of them 277 streams long, the longest
-2,152); every run follows a `bvh4` stream and is followed by an `instance208` (118) or an N > 1 descriptor (1).
-That is position, not a link.
-
-**Open:** what the table streams map (a sorted `u32` lookup to a 64-bit value; both look like hashes, and names are
-only in the encrypted TOC, so that is not tested here); the high `u32` of an instance entry; what the two zero
-arrays of the instance template hold when they are not zero; whether the N matrices are the per-slot geometry
-transforms. None of the 22,301 table streams can be tied to a BVH buffer with what the pack shows, and by the page
-word they own none.
-
-```powershell
-python -I tools/bvh_groups.py <core_bvh4.rpf> --json <temp>/groups.json   # the template, page word and buffer counts
-python -I tests/test_bvh_groups.py
-```
-
-The tool walks the archive with `bvh_index`'s own decompressor and classifier, parses each descriptor, inflates the
-stream after each instance descriptor and checks it against the entries. Its rows and summary hold offsets, sizes,
-counts and check results, never a key, value or payload byte. The chance table, the duplicate counts, the region
-orders, the run lengths and the preamble count came from scratch scripts over the same parse and are not in the
-tool.
-
-#### The `0x40` key (ASSET-350, measured; what it hashes is **Open**)
-
-Measured over all 269,106 descriptors of `core_bvh4.rpf`, each paired with the `bvh4` stream that follows it; a
-BLAS is identified by that stream's crc32 (197,324 distinct).
-
-* **Two populations.** 144,471 keys are below 2^55 (the top 9 bits zero; about 244 would be by chance) and
-  124,635 use all 64 bits, with the top 9 bits spread evenly over the other 511 values. Inside each population
-  every bit is set about half the time, and splitting the key at any of 12 points (8 to 48 bits) gives as many
-  distinct high and low parts as uniform values would: no packed field, both read as hash output.
-* **The population follows the BLAS.** Only 28 of the 197,324 BLAS occur with keys of both kinds. The 55-bit keys
-  sit on smaller BLAS (median 191 elements against 2,802) and the two kinds come in runs in file order (44,156
-  runs; about 133,800 for a random interleave).
-* **Key to geometry.** A key always comes with one (BLAS, transform) pair, with the one exception already noted
-  in the ASSET-350 finding. The reverse does not hold: 11,209 of the 211,407 (crc32, transform) pairs carry more
-  than one key, up to 743.
-* **Not a name hash.** 0 of the 235,533 keys equal a hash of any of the 318,149 distinct drawable names of the 343,327
-  models `rpf9dump models` reads from `levels.rpf`, as is, lower-cased, with `.ydr` or with the `.#dr` suffix,
-  under Murmur3 x64-128 (either half), xxh64, FNV-1/FNV-1a 64, joaat64, CRC-64 (ECMA and ISO), djb2/sdbm 64 and
-  the first 8 bytes of MD5, SHA-1, SHA-256 and BLAKE2b (both byte orders), compared in full, masked to 55 bits
-  and shifted right by 9. 32-bit joaat, FNV-1a and CRC32 of the names match either key half at the chance rate.
-  The name set is close to complete: the same Murmur3 h1 reproduces 228,610 of the 228,681 distinct archetype keys
-  (`c8a7b90a`, world_names.md (archived)).
-* **Not an entity field.** 0 keys equal any entity id (`1b60404d`, 1,664,626 distinct) or archetype key
-  (`c8a7b90a`, 228,681 distinct) of the 1,670,435 entities a whole-archive `world_index.py` run reads, also
-  byte-swapped, with the halves swapped or masked to 55 bits.
-* **Not shared with the other descriptors.** 2 of the keys occur in the 24,832 other descriptor streams (both
-  256-byte records, at `+0x40`); those streams hold no entity id or archetype key at any 8-byte-aligned offset.
-
-Since the packs are baked offline, the key may be assigned at build time rather than derived from a name the
-package stores.
-
-### 3.3 Fill and node occupancy
-
-The declared node area in `core_bvh4.rpf` is 1,896,784,254 nodes (121,394,192,256 bytes), 93.4% of all inflated
-bytes. A 270-stream sample covering 8,165,562 whole 64-byte nodes found:
-
-| byte value | share of node area | whole-node count |
-|---|---:|---:|
-| `0x00` | 90.15% | 6,887,776 |
-| `0x81` | 0.70% | 53,799 |
-| `0x94` | 0.20% | 3,355 |
-| `0x29` | 0.08% | 31 |
-| other | 9.85% | — |
-
-So about 90% of the declared node area is zero, and a further ~1% is one of three repeated fill values; the
-populated content is roughly 12 GB. The same pattern holds in the shared pack (90.4% zero of 944,604,352 node
-bytes). The fill bytes are not a container magic; they look like unpopulated/reserved node slots.
-
 ### 3.4 What is absent
 
 Scans of the inflated payloads found no `RSC7`, `RSC8`, `BVH4`, `BVH`, `0DRP`, `PSIN`, `RBF0`, `DXBC`, `DXIL`,
 `PK\x03\x04` or PNG signature. The only ASCII format markers in the data area are `<?xml` (11 chunks in core, 5 in
 shared, 4 in story) and the strings inside those manifests, including the substring `bvh` in the per-tile
 `*_bvh.rpf` entries. No DXBC/DXIL shader container starts any chunk in the header census.
-
-### 3.5 The nested packs of core_bvh4.rpf
-
-`core_bvh4.rpf` is a container of nested files, not one pack. Its last streams hold a changeset (section 5) that
-registers 1,276 names. A nested file starts with a 16-byte entry header whose first four bytes are `9FPR`, then a
-TOC of `u32@+4` bytes, then its streams. The container's own header is at 0, outside the data area; the first nested
-entry is at `0x10000`, 0x200 bytes after the data-start and on a 64 KiB boundary. Entries are page aligned: of the
-1,282 `9FPR` tags in the data area, 1,281 are 16-byte aligned and 1,260 start a 4 KiB page. A filter on a plausible
-TOC size (`u32@+4` below `0x10000` with the entry template at `+0x18`) accepts 1,191 tags. That filter is narrower
-than a tag search, so 1,191 counts template matches, not packs.
-
-The counts do not reconcile: 1,276 names against 1,282 tags, 85 names without an entry and 6 tags without a name.
-The names stay encrypted and the TOCs are not decrypted, so a file is attached by position, not by name; the first
-changeset name is `int_abd_interiors` at the first entry.
 
 ## 4. Format family
 
@@ -497,7 +237,7 @@ structure, 2 to 21,814 leaves). The other two were identified later (below) and 
   about each axis (index 0, the identity, on every sample).
 
 **The packing holds on every stream (structure only).** The byte-exact match above covers 8 samples.
-`tools/bvh_packing_check.py` reads every stream with the same packing, without geometry (§7). It checks that the
+`tools/bvh_packing_check.py` (archived) reads every stream with the same packing, without geometry (§7). It checks that the
 bytes form exactly one tree:
 
 * the level table is in order and ends before itself;
@@ -588,7 +328,7 @@ that is a hypothesis for this one).
   The note below says those 3 left-out geometries have the same bucket as the kept ones; that was not re-measured
   here, and if it holds they belong with the exceptions above.
 
-`tools/bvh_match.py` applies the rule by default whenever every geometry of a model has a bucket in the manifest
+`tools/bvh_match.py` (archived) applies the rule by default whenever every geometry of a model has a bucket in the manifest
 (`--no-bucket-rule` turns it off; `--skip-shaders` still adds hashes on top).
 
 **How a match is verified.** A byte-identical library result checks the packing, not the geometry: the model and
@@ -739,21 +479,6 @@ rehydrates these packs at all (above).
 * **Per tile:** the nested files are per tile; the final changeset lists the `*_bvh.rpf` packs per tile and
   `story000_bvh4.rpf` registers them without data (section 5).
 
-## 5. Cross-check of the small packs
-
-Both small packs are ordinary RPF9 files with the same header, zlib streams and zero padding.
-
-* `story000_bvh4.rpf` is **metadata-only**: 4 XML chunks (a `SSetupData`-shaped setup file, a content file and two
-  changesets). It has no descriptors and no BVH streams. It registers per-tile `*_bvh.rpf` archives but contains
-  none of their data.
-* `shared_minigame000_bvh4.rpf` is **not empty**: 1,237 BVH streams, 1,233 instance records, 85 other descriptors
-  and 5 XML chunks. Its data is the same two-family layout as core. It is sparse in the same way: 90.4% of the
-  declared node area is zero.
-* Both use the same `0x81020006` tag, the same `0x140` node start and the same `0x5000xxxx` descriptor template.
-
-`core_bvh4.rpf` ends with 11 XML chunks: one setup file, one content file and three copies of a changeset split
-into three 64 KiB/26 KiB chunks. These list the per-tile BVH packs; they are the only readable text in the pack.
-
 ## 6. What a decoder or builder path needs
 
 1. **Names are not available.** The RPF9 TOC is encrypted. Index by offset, or build a name map from the XML
@@ -777,159 +502,6 @@ into three 64 KiB/26 KiB chunks. These list the per-tile BVH packs; they are the
    transform and the packing.
 7. **Result format.** Any decoder should emit world-space bounds plus primitive references, and validate the
    wrapper (`0x140 + 64*n == end`, `u32@0x28 == end - 0x100`) and ordered AABB before use.
-
-## 7. Tooling
-
-`tools/bvh_index.py` (standard library only) scans an RPF9 archive or a directory of `.rpf`/`.bin` payloads and
-writes JSON and/or CSV with offset, stored size, inflated size, kind, signature, node count, tail offset, the
-`XboxBvh4Header` fields, root pointer/index/type/invalid flag, declared bytes, bounds, descriptor key/transform
-and fill counts. It reads only headers and emits no payload bytes. The row's `version` is the low 16 bits of
-`flags` as an integer; `flags` keeps the full 32-bit word.
-
-```powershell
-python -I tools/bvh_index.py <archive.rpf> --out <temp>/index.json --csv <temp>/index.csv
-python -I tools/bvh_index.py <carve-dir> --out <temp>/index.json
-python -I tests/test_bvh_index.py
-```
-
-`--start` must be 0 or more, and `--limit` and `--max-inflate` at least 1. A value outside that, or a `--start` past
-the end of the archive, stops the tool with a one-line error and exit code 2. An empty archive, or one shorter
-than its 8-byte header, has no streams. In directory mode an archive that cannot be read, or a sub-folder that cannot be listed, is reported on stderr as
-`skipped` and the other archives are still indexed; the run then ends with an "incomplete" line and exit code 1.
-
-The `bvh4` signature is reported only when `flags == 0x81020006`, the `0x140 + 64*n == end` formula and the
-`u32@0x28 == end - 0x100` wrapper relation all hold; a larger payload whose declared end is past the chunk but
-which is a 64 KiB multiple is reported as `bvh4-chunk`. The synthetic tests cover the tag, the formula rejection,
-the exact header fields and root pointer/type, the chunk case, the 208-byte template, the other descriptor
-template, XML and XML fragments, the two-stream advance bug and CSV/JSON output.
-
-Measured with the tool on `shared_minigame000_bvh4.rpf`: 2,560 streams, 59,142,787 stored, 970,044,012 inflated,
-1,237 complete `bvh4`, 1,233 `instance208`, 85 descriptors, 5 XML. That matches the carver summary exactly.
-
-`tools/bvh_groups.py` (standard library only) parses the descriptor streams into the two templates of §3.2a and
-checks every instance descriptor against the BVH stream after it: N BLAS at the offsets its entries give. On the
-shared pack it reports 1,233 + 4 instance descriptors (1,233 + 8 BLAS tied) and 81 table streams with 317 items.
-
-`tools/bvh_rehydrate.py` (standard library only) turns a dehydrated BLAS back into the runtime layout on the CPU,
-from float3 vertices, `uint16`/`uint32` or no indices and an optional 3x4 geometry transform, following the packing
-in §4a. On the 8 samples whose geometry was identified first, its output is byte-identical to what
-`XboxBvhBuilder.dll`'s `RehydrateRaytracingAccelerationStructureX` writes (384 to 2,512,512 bytes per structure). It
-is the reference for checking the builder's `Box16Rehydration`, `Box32Rehydration` and `LeafRehydration` programs on
-a GPU ([embedded_shaders.md](embedded_shaders.md)). Its tests are synthetic.
-
-The output keeps the console's size convention: `64 * (totalSizeIn64BNodes + 1)` bytes from the header, which is the
-`0x140 + 64 * n` end of §3.1 with the header at `0x100`. `tools/xdxr_bvh.py validate` and the GPU builder use
-`64 * totalSizeIn64BNodes` for the whole structure instead, so `validate` reports a rehydrated console structure as
-not covering its buffer.
-
-```powershell
-python -I tools/bvh_rehydrate.py <dehydrated.bin> --geom <vertices.f32>[,<indices.u32>] --out <rehydrated.bin>
-python -I tools/bvh_rehydrate.py <bvh4 stream> --header-offset 256 --geom ... --transform m00,...,m23 --out ...
-python -I tests/test_bvh_rehydrate.py
-```
-
-`tools/bvh_geometry_check.py` says whether the geometry given to a rehydration is the geometry the BLAS was built
-from, using what the dehydrated stream stores (§4a): leaves inside and equal to `sceneBounds`, stored box overrides
-consistent with the rehydrated slots, and paired leaves sharing an edge in the index buffer, which needs no positions.
-On the 10 samples the right geometry passes every check and a wrong decode fails (175 of 181 leaves outside, or 11 of
-23 overrides inconsistent).
-
-```powershell
-python -I tools/bvh_geometry_check.py <dehydrated.bin> --geom <vertices.f32>[,<indices.u32>] [--json report.json]
-python -I tests/test_bvh_geometry_check.py
-```
-
-`tools/bvh_packing_check.py` checks the §4a packing on every stream of a pack, without geometry. The checks are
-listed in §4a and in the tool's docstring. It scans an `.rpf` the way `tools/bvh_index.py` does, in parallel windows
-(a stream belongs to the window it starts in). A `bvh4-chunk` is joined with the streams after it up to its
-declared end. The joined streams are counted as `continuation`, once each, even when one starts in the next window.
-The tool also takes carved stream files (`--header-offset 256` for a whole payload).
-
-The JSON report holds offsets and counts only: stream kinds, streams checked and passed, and failures per reason
-with up to 20 example offsets. It also holds summed statistics: nodes, leaves, child pointers by type, child counts,
-levels, overrides, and where the root sits.
-
-Measured on Windows with 14 workers:
-
-| pack | time | streams passed |
-|---|---:|---:|
-| `core_bvh4.rpf` | 235 s | 271,637 / 271,637 |
-| `shared_minigame000_bvh4.rpf` | 3 s | 1,237 / 1,237 |
-
-The exit status is 1 when a stream fails.
-
-```powershell
-python -I tools/bvh_packing_check.py <core_bvh4.rpf> --json <temp>/packing.json
-python -I tools/bvh_packing_check.py <stream.bin> --header-offset 256
-python -I tests/test_bvh_packing_check.py
-```
-
-`tools/bvh_match.py` finds the drawable geometry a dehydrated BLAS was built from, on top of `rpf9dump`'s model
-export rather than a second decoder. It reads the leaf signature (triangles per geometry index, a leaf that holds two
-primitives counting as two), keeps every (drawable, model) of a `rpf9dump models` manifest whose per-geometry triangle
-counts contain that signature as an ordered subsequence, and checks the survivors with
-`tools/bvh_geometry_check.py` from the model's exported OBJ and the 3x4 at `+0x50` of the instance descriptor. The
-geometries the BVH leaves out are filtered by render bucket (§4a, ASSET-349: kept when the low 7 bits are 0 or 3);
-`--no-bucket-rule` turns that off and `--skip-shaders` adds shader name hashes on top (game data, local use only). A
-model with a geometry whose bucket the manifest cannot resolve keeps every geometry and the checks decide. Measured on the ten BLAS of the sample pack, against the first 1 GiB window of
-`levels.rpf` cut at 3 GB (exported as a whole slice): 1,228 models, 1 to 374 candidates from the signature per BLAS,
-and exactly one consistent candidate each. A window holds one region's drawables, so a BLAS whose drawable is
-elsewhere in the archive finds no candidate in it at all, and the tool says so instead of reporting a rejection. The
-same holds for a BLAS built from another LOD: `rpf9dump models` decodes only the first LOD of a drawable (`+0x50`),
-and 101 of the 124 archetypes of the §4a interior that have a BLAS are built from the second (`+0x58`), so an export
-of the whole archive finds no candidate for them either.
-
-`rpf9dump models` and `rpf9dump textures` take `--start`/`--length` to export a window of a file. A window need not be a
-valid archive - a slice of `levels.rpf` cut at an offset has no `9FPR` header - because both modes read every resource
-from its own compression blocks; a sub-range is never written to the index cache, which describes a whole file.
-
-```powershell
-dotnet build tools/rpf9dump/rpf9dump.csproj -c Release
-dotnet tools/rpf9dump/bin/Release/net8.0/rpf9dump.dll models <levels.rpf> <out> --start 3221225472 --length 1073741824
-python -I tools/bvh_match.py <dehydrated.bin> <out>/levels/models/manifest.json --descriptor <instance208.bin> [--no-bucket-rule] [--skip-shaders H,H,...]
-python -I tests/test_bvh_match.py
-```
-
-The sample set §4a was measured on can be rebuilt from any copy of the package, and nothing of it enters this
-repository:
-
-1. `tools/bvh_index.py` on `core_bvh4.rpf` lists each `bvh4` stream and its descriptor row; the 3x4 at `+0x50` is
-   the transform the matching needs, and a carved stream is passed to the next tools with `--header-offset 256`
-   (or `0` when the structure was carved from its own header);
-2. export a window of `levels.rpf` that holds that region's drawables (`rpf9dump models`, `--start`/`--length`);
-3. `tools/bvh_match.py` identifies the drawable's geometries against it, and `--write <dir>` stores exactly those
-   geometries as the float3 and uint32 buffers the next step takes, with the transform recorded in `export.json`;
-4. `tools/bvh_rehydrate.py` on the same stream with those buffers and `--transform` gives the runtime layout,
-   byte-identical to what `XboxBvhBuilder.dll` writes on these samples (§4a).
-
-With the excluded shader hashes the run answers with one consistent candidate per sample; without them every
-candidate is checked and the checks decide. Measured on the window above: 1,228 models in the export, 1 to 374
-candidates from the signature per sample, and a rehydrated structure of `64 * (totalSizeIn64BNodes + 1)` bytes from
-the header. Its root parent-table entry is `0xFFFFFFFF` in all eight samples identified first (the entry at
-`offsetToParents` read signed, plus `4 * ((root - offsetToElements) / 64)`), which is what the GPU builder writes
-for a root and what `tools/xdxr_bvh.py validate` requires since #2625.
-
-`tools/image_bvh_census.py` (standard library only) counts how the game's shaders call `image_bvh*_intersect_ray`:
-sites per form, the descriptor fields at each site, and how the four result words are read, as ratio (divided by word
-1), high_half (`sext(w1[31:16])` into `v_mul_i32_i24`), raw integer, raw float, raw other or select. It walks forward
-from each call with an EXEC lane rule (its docstring has the rule and the categories), and it prints counts,
-mnemonics and field values only. On the 1.0.2.1 disassembly: 716 sites in 64 CS (638 `image_bvh_intersect_ray`, 78
-`image_bvh64_intersect_ray`). The descriptor has box_grow 0, box_sort_en 1, size all ones, triangle_return_mode 1,
-llc_noalloc 0, big_page 1 and type 8 at all 716 sites. On every path from the call, 397 sites take `v_rcp_f32` of
-word 1 and multiply word 0 by it (`v_mul_f32` 244, `v_mul_legacy_f32` 153), 335 of them words 2 and 3 as well, and
-they read the high half of word 1. That high half's product is compared with `v_cmp_lt_i32` against -1 at 319 sites
-and `v_cmp_gt_i32` against 0 at 78. All 716 read the words as integers: 397 sites through `v_lshlrev_b32`,
-`v_and_or_b32`, `v_lshl_or_b32` and `v_or3_b32`, and 319 through `v_cmp_eq_u32` only. No site reads a word as an
-undivided float, a memory operand or a select on every path. These are static candidates, not traces. 633 sites also
-have reads on some paths only, where the register can also hold another value, and the census leaves them
-unclassified. Of the 548 sites with such a raw-float read, 506 have every one after a later call in program order and
-42 have one before the next call. The census does not follow the next pass of a loop around the call, or a value that
-goes through memory.
-
-```powershell
-python -I tools/image_bvh_census.py <work>/shaders/dxbc/disasm --out <temp>/image_bvh_census.json
-python -I tests/test_image_bvh_census.py
-```
 
 ## 7a. Building runtime BVHs: `tools/xdxr_bvh.py`
 
@@ -960,13 +532,13 @@ its entry distance is at most the ray extent, and the children are sorted with t
 (1,2). A triangle returns `(t_num, t_denom, i_num, j_num)`, or `(inf, 1, 0, 0)` on a miss. A box miss stays a miss
 for an unbounded ray: the public code's `<=` against an infinite extent would keep it.
 
-**Translator.** `image_bvh_intersect_ray` in `tools/rdna2spirv.py` used to follow RADV's software path on triangle
+**Translator.** `image_bvh_intersect_ray` in `tools/rdna2spirv.py` (archived) used to follow RADV's software path on triangle
 nodes: slots (0, 1, 2) for every type and (V, W) as the barycentrics, because RADV builds only one triangle per
 node. It now reads the slots of the node type and applies the remap byte. AMD GPURT
 (`CalcTriangleCompressionVertexIndices`, `SwizzleBarycentrics`) and the XDXR path agree on both. TRI1 nodes
-therefore traverse to the right triangle (docs/design.md, Ray tracing row; `tests/semantic/test_image_bvh_tri.py`).
+therefore traverse to the right triangle (docs/design.md, Ray tracing row; `attic/tests/semantic/test_image_bvh_tri.py`).
 Its four triangle words are the ones native RDNA2 returns (docs/design.md, Ray tracing row; measured on an RX 6800
-with the kernels `tools/bvh_tri_probe.py` builds, `tests/semantic/test_image_bvh_tri_hw.py`): k·(T, det, b_i, b_j)
+with the kernels `tools/bvh_tri_probe.py` (archived) builds, `attic/tests/semantic/test_image_bvh_tri_hw.py`): k·(T, det, b_i, b_j)
 with k = |d[kz]|³ on a hit, and on a miss copysign(inf, k·det) in word 0 with the other three kept, where the step
 above returns (inf, 1, 0, 0). A ray exactly on an edge or a vertex follows RDNA2's tie rule (docs/design.md, Ray
 tracing row): the zero edge from P to Q passes when ty = 0 ? sign(det)·tx > 0 : sign(d[kz])·sign(det)·ty > 0, with
@@ -1127,7 +699,7 @@ collapse of the radix tree, or treelet restructuring, would trim a few more step
 ```powershell
 python -I tools/xdxr_bvh.py selftest --seed 1 --rays 400   # build BLASes, compare closest hits with brute force
 python -I tools/xdxr_bvh.py validate <dumped BVH buffer>    # structural check of a runtime buffer
-python -I tests/test_xdxr_bvh.py
+python -I attic/tests/test_xdxr_bvh.py
 ```
 
 ## 7b. The first real pack BLAS on a GPU
@@ -1155,10 +727,3 @@ Measured on the 1.0.2.1 package with the tools above; counts and offsets only.
   (base `P >> 8`, node `0|5`) reads the decoy. Both instruction widths agree. Not exercised: descriptor bits 39:32
   (the buffer fits in 32 bits), nodes other than box32, and a `0x1030`-style dword0, which the hardware would read as
   base 0x103000.
-
-## 8. No-sharing rule
-
-Nothing from the packs may be committed: no `.rpf`, carved stream, decompressed buffer, XML text, tile list,
-name hash, key or TOC dump. This document and the tool carry only aggregate counts, offsets, field layouts and a
-handful of header bytes. The tests build their inputs by hand. Any future decoder must keep its fixtures synthetic
-and write real output only to the user's private work folder.

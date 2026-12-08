@@ -5,109 +5,6 @@ RDS5 texture pools: 46 under `data/ttdb/**` and 11 under `pack/<name>/data/ttdb/
 of files. Nothing below reproduces game data; every number is an aggregate or a descriptor
 field.
 
-## Outcome
-
-| | Initial baseline | After layout/format fixes (zlib/raw) | Projected with BCPack (BC1–BC7)* |
-|---|---:|---:|---:|
-| catalog entries | 357,115 | 357,115 | 357,115 |
-| exported with the complete source mip chain | 98,603 | 305,959 | 357,115 |
-| exported with fewer mips | 210,292 | 16,423 | 0 |
-| exported at least one mip | 308,895 | 322,382 | 357,115 |
-| skipped | 48,220 | 34,733 | 0 |
-
-\* *Codec-availability projection from `tools/ttpf_mips.py scan` across all 57 pools, not a full
-DDS export run. In full-corpus chunk checks with locally calibrated history tables
-(`--allow-provisional --history <path>`), BC6H decodes 268 / 268 chunks (0 strict, 100%
-provisional) and BC7 decodes 5,150 / 5,167 chunks (583 strict, 99.67% provisional), while
-**17 / 5,167 BC7 chunks (0.33%)** still cleanly refuse in provisional mode when unknown built-in
-history references exceed the consistency budget (see §5 below).*
-
-A skipped row has `File: null` and a `Limitation`. Either the catalog marks the texture as
-unextractable, or its content does not decode (`NotSupportedException`, `InvalidDataException`).
-Both are properties of the pool, so `rpf9dump` still exits 0 and publishes the manifest. A failure
-to read the pool or write a DDS is different. It exits 1 and withholds `manifest.json`, and a rerun
-resumes from the DDS files already written.
-
-**Bottom line:** the compact mip chain is decoded and validated below, and a clean-room
-stdlib-only BCPack decoder (`tools/bcpack.py`, `tools/bcpack_tables.py`,
-`tools/bcpack_tables_bptc.py`) now decodes the rANS entropy layer and rebuilds BC blocks
-for all six active modes (BC1, BC3, BC4, BC5, BC6H and BC7 — 100% of BCPack codecs in the
-corpus). To inspect or decode one raw BCPack stream from the command line, `tools/bcpack_tool.py`
-wraps the same decoder: `inspect <in.bin> --codec <1..7> --size <uncompressed_bytes> [--json]` prints
-the stream's header, entropy statistics and validation results; `decode <in.bin> <out.bin> --codec <1..7>
---size <uncompressed_bytes> [--provisional]` writes the rebuilt BC blocks; `profile <in.bin> --codec <1..7>
---size <uncompressed_bytes>` reports per-symbol frequency statistics. Strict confirmed-history mode is
-the default; `--allow-provisional` enables the
-provisional and last-resort history entries, and `--history <path>` supplies locally
-calibrated BC6H/BC7 initial history JSON tables at run time (no fitted BC6H/BC7 history
-data is embedded in the repository). `rpf9dump`'s C# `TtpfReader` (submodule pin `e293917`,
-`breadbbbb/rpf9-explorer#7`) now decodes compact 2D mip tails, multi-slice layouts, DXGI 11,
-and BCPack BC1, BC3, BC4 and BC5 chunks in strict mode; BC6H, BC7 and provisional-history
-chunks remain skipped by `rpf9dump` and can be completed by `tools/ttpf_assets.py`.
-
-The compact layout rule moves 206,661 2D textures into complete exports and 1,218 more into
-partial exports (`305,264` complete, `16,419` partial, `35,432` skipped under zlib/raw).
-Resolving the 697 multi-slice descriptors (127 2D arrays — including the 19 two-slice arrays
-formerly misread as DXGI 156/199/211/226 — 567 cubemaps, and 3 3D volumes; see
-`docs/textures_arrays.md`) adds 690 more complete exports and 4 partials under zlib/raw, and
-adding DXGI 11 (`R16G16B16A16_UNORM`, 8 BPP) resolves the last 5 format skips, bringing the
-zlib/raw totals to **305,959 complete**, **16,423 partial** and **34,733 skipped** (33,507 2D
-reader BCPack, 1,223 compact all-BCPack and 3 array all-BCPack; **0** remaining layout or
-format skips).
-
-Adding all six BCPack codecs (BC1, BC3, BC4, BC5, BC6H and BC7) in `tools/ttpf_mips.py`
-unlocks **51,156** more complete chains across the 57 pools (51,149 2D + 7 multi-slice 2D
-arrays), bringing the codec-availability projection to **357,115 complete** (100% of catalog
-entries), **0 partial** and **0 skipped** (**0** remaining BCPack codec skips, **0**
-layout/format skips and **0** skipped multi-slice descriptors). On actual chunk decode over all
-57 pools, BC6H requires `--allow-provisional --history <path>` (268 / 268 chunks) and
-**17 / 5,167 BC7 chunks (0.33%)** still cleanly refuse in provisional mode (see §5 below).
-
-This is the same 308,895 / 48,220 baseline already recorded in `docs/design.md`. The recount
-splits the 48,220 by cause: the old "(BCPack or unmapped)" label hides 14,713 skips whose
-recorded limitation is a layout/format check, not the codec, and overstates unmapped, which
-is zero. Together, the compact 2D, multi-slice and DXGI 11 rules resolve all 697 multi-slice
-descriptors, 14,011 2D compact descriptors and 5 DXGI 11 descriptors, leaving only BCPack
-under zlib/raw.
-
-## Skip breakdown
-
-| Cause | Before | After (zlib/raw) |
-|---|---:|---:|
-| BCPack blocks every usable mip (`TtpfReader`: "All source mips require…") | 33,507 | 33,507 |
-| compact mip mapping not in the validated profile table | 14,030 | 0 |
-| compact layout resolved, but every mip is BCPack | — | 1,223 |
-| former "compact element size unknown" (19 two-slice 2D arrays; see `docs/textures_arrays.md`) | — | 0 |
-| 2D array / cubemap / volume descriptor (`dimension != 1` or `depth > 1`; see `docs/textures_arrays.md`) | 678 | 0 |
-| array layout resolved, but every mip is BCPack | — | 3 |
-| element format not in the parser table (DXGI 11, `R16G16B16A16_UNORM`) | 5 | 0 |
-| no mapped allocation ("unmapped shard") | 0 | 0 |
-| **total** | **48,220** | **34,733** |
-
-The "before" compact row becomes the measured rows below it after the layout rules: records
-the rule sizes but cannot decode under zlib/raw because every mip is BCPack. The 1,218 mixed
-compact records and 4 mixed array records that become partial exports are not skips; they are
-counted in the partial totals below.
-
-The compact row is not one thing:
-
-- 13,979 of the 14,030 carry the descriptor's auxiliary-mapping bits. 13,954 of those are
-  mode 4 or 6; the other 25 are modes 5, 7, 36 and 38. The other 51 compact records are modes
-  1, 32 or 34 without the aux flag.
-- 11,570 of the 14,030 have no BCPack chunk anywhere. They fail because
-  `ValidatedCompactProfile` has no entry for their
-  `(mode, width, height, mips, nonTail, bytes)` tuple, not because of a codec.
-- 19 mode-1 records (64 KiB) originally appeared as unknown DXGI formats 156 (7), 199 (6),
-  211 (5) and 226 (1) at 256×256 with 7 mips (2) or 512×512 with 8 mips (17). With the
-  corrected 7-bit format / 11-bit depth bitfield (`docs/textures_arrays.md`), all 19 are
-  two-slice 2D arrays (`depth = 2`) with standard DXGI formats 28/71/83/98 (18 complete
-  zlib/raw, 1 partial).
-
-The five format-11 records are 4×4, 8×4 or 128×4 `R16G16B16A16_UNORM`; the parser's
-element-size table has no 8-byte entry for format 11. The 678 records formerly skipped as
-array/volume descriptors (plus the 19 two-slice arrays above, 697 total) now have validated
-layouts in `tools/tex_headers.py` and `tools/ttpf_mips.py` (`docs/textures_arrays.md`).
-
 ## The BCPack footprint
 
 The skip count is only the fully blocked textures. Counting mip 0 and the lower mips
@@ -161,8 +58,8 @@ tail" is standalone mips the reader drops.
 ## The compact mip chain
 
 The 196,257 partial exports and the 14,030 compact-profile skips are the same layout
-problem, not a codec problem. `tools/tex_headers.py` now carries the layout rule as pure
-functions, `tools/ttpf_mips.py` measures and decodes with it, and `tests/test_tex_headers.py`
+problem, not a codec problem. `tools/tex_headers.py` (archived) now carries the layout rule as pure
+functions, `tools/ttpf_mips.py` (archived) measures and decodes with it, and `attic/tests/test_tex_headers.py`
 covers the rule on synthetic chains. The counts below come from `scan` and `check` over the
 same 57 pools.
 
@@ -203,7 +100,7 @@ and every non-compact mode — the computed size equals `next_allocation - base`
 volumes) are validated with 0 mismatches in `docs/textures_arrays.md`, leaving only the 5 DXGI
 11 (`R16G16B16A16_UNORM`) records without a format entry.
 
-`tools/tex_headers.py` exposes the rule without any container dependency:
+`tools/tex_headers.py` (archived) exposes the rule without any container dependency:
 
 - `gfx10_tile_mode(mode)` / `gfx10_tile_bytes(mode)` split the descriptor field into the
   flag bit and tile mode and pick 64 KiB only for tile mode 0.
@@ -217,7 +114,7 @@ volumes) are validated with 0 mismatches in `docs/textures_arrays.md`, leaving o
   returns the exact `(mode, width, height, mips, non_tail, bytes)` tuple; and
   `compact_span_matches` accepts an allocation span only when it is byte-exact.
 
-`tools/ttpf_mips.py` uses those functions for `scan`, `layout`, `check` and `export`, so the
+`tools/ttpf_mips.py` (archived) uses those functions for `scan`, `layout`, `check` and `export`, so the
 measurement and the proposed reader rule cannot drift apart.
 
 The rule is only claimed for 2D descriptors with a 1/2/4/8/16-byte element. The 12-byte DXGI
@@ -228,7 +125,7 @@ RDNA2/RbPlus `SW_64KB_D`, confirmed against Mesa `src/amd/addrlib/src/gfx10/gfx1
 `GFX10_SW_4K_S_RBPLUS_PATINFO` and `GFX10_SW_64K_D_RBPLUS_PATINFO`): for 64 KiB 4 BPP
 (`DXGI 28/29/87/91`), RDNA2/RbPlus `SW_64KB_D` swaps intra-tile address bits 6 and 7 relative
 to Navi 1x (`(3, -3)` = `X2, Y2` instead of `(-3, 3)` = `Y2, X2`), while 1/2/8/16 BPP are
-unchanged between Navi 1x and RDNA2. `tools/ttpf_mips.py` decodes and exports the validated
+unchanged between Navi 1x and RDNA2. `tools/ttpf_mips.py` (archived) decodes and exports the validated
 uncompressed formats (`10/11/28/29/49/54/56/61/65/87/91`) as DX10 DDS with `DDSD_PITCH`.
 
 ### `non_tail` is not the layout boundary
@@ -246,166 +143,6 @@ the remaining mips "packed tail". The bytes do not follow that split:
 
 `UsableMipLimit = NonTailMipCount` therefore drops decodable standalone mips, not only the
 tile. The allocation spans and the decoded content both put the tail at the computed index.
-
-### The 14,030 profile-table records
-
-| | Textures |
-|---|---:|
-| same layout, new tuple (4 KiB) | 13,956 |
-| same layout, modes 5/7/34/38 | 40 |
-| same layout, 64 KiB (modes 1/32) | 15 |
-| **2D compact layout resolved** | **14,011** |
-| two-slice 2D arrays (formerly misread as DXGI 156/199/211/226; see `docs/textures_arrays.md`) | 19 |
-| **total** | **14,030** |
-
-The rejected 2D records contain 84 distinct six-tuples with a known element size; the 19
-remaining records are two-slice 2D arrays handled by `array_surface_layout`. The ten largest
-known-size 2D tuples are:
-
-| `mode` | Width×height | Mips | `non_tail` | Element bytes | Records |
-|---:|---|---:|---:|---:|---:|
-| 4 | 512×512 | 3 | 3 | 16 | 8,823 |
-| 4 | 256×256 | 2 | 1 | 16 | 1,831 |
-| 4 | 256×256 | 3 | 1 | 8 | 1,744 |
-| 4 | 512×256 | 3 | 1 | 8 | 344 |
-| 4 | 256×128 | 3 | 1 | 8 | 319 |
-| 4 | 1024×512 | 3 | 3 | 8 | 191 |
-| 4 | 512×256 | 9 | 1 | 8 | 68 |
-| 4 | 256×256 | 2 | 1 | 8 | 66 |
-| 4 | 512×32 | 4 | 1 | 8 | 62 |
-| 4 | 512×512 | 10 | 3 | 16 | 58 |
-
-None of these needs a new table row: every one has zero allocation-span mismatches under the
-computed rule. `scan --tuples` emits the complete list without texture bytes.
-
-What the layout change does to the 14,030:
-
-| | Textures |
-|---|---:|
-| complete zlib/raw chain (2D compact) | 11,570 |
-| partial export: some readable contiguous mip range (2D compact) | 1,218 |
-| still skipped: every mip is BCPack (2D compact) | 1,223 |
-| two-slice 2D arrays (resolved in `docs/textures_arrays.md`: 18 full, 1 partial) | 19 |
-| **total** | **14,030** |
-
-- The 11,570 complete records hold all 35,727 mips (2.91 GiB decompressed).
-- 469 of the 1,218 partial records have a readable tail tile while at least one larger mip is
-  BCPack; the other 749 export some contiguous mip range.
-- The 1,223 BCPack skips are compact records whose every mip is BCPack; they were counted in
-  the 14,030 before and are not part of the 33,507.
-
-The five DXGI 11 (`R16G16B16A16_UNORM`, 8 BPP, all 1-mip `SW_4KB_S`) records (`maps_2_7`
-#11324, `maps_5_7` #2425 and #13651, `maps_7_7` #7490 and #13893) are now mapped in
-`ELEMENT_BYTES` (`11: 8`). All five match `surface_layout` byte-exact, place 100% of their
-active 8-byte elements strictly at the `detile()` addresses (`0` non-zero bytes in padding
-slots across the 4 KiB tiles), and export cleanly as DX10 DDS.
-
-### Sample validation
-
-`tools/ttpf_mips.py check` detiles one chain, decodes BC1/BC3/BC4/BC5/BC6H/BC7 and validated
-2D uncompressed formats (`10/11/28/29/49/54/56/61/65/87/91`; pure stdlib; HDR float16 formats
-`10/54/95/96` are compared after a signed Reinhard tone-map `255 * v / (1 + |v|)`) and compares
-each mip with a 2x2 box downsample of its parent (at 4x4 block resolution for BC, or pixel
-resolution for uncompressed). A correct chain is 0–4 levels, as in the SixNG notes; the
-control is the first tail mip detiled at origin (0,0).
-
-| Pool # | Descriptor | Mips | non_tail / first_tail | Max error | Tail control |
-|---|---|---:|---:|---:|---:|
-| `interiors_0_3` #19 | 512×256 BC1 | 7 | 1 / 3 | 0.38 | 126.06 |
-| `interiors_0_3` #10 | 512×512 BC1 | 8 | 3 / 3 | 0.46 | 57.94 |
-| `graphics` #43 | 64×512 BC1 | 10 | 1 / 3 | 1.08 | 132.31 |
-| `interiors_2_3` #468 | 512×512 BC1 | 8 | 3 / 3 | 0.60 | 113.83 |
-| `maps_0_7` #3217 | 128×128 BC1 | 6 | 0 / 1 | 0.79 | 114.71 |
-| `peds_1_3` #527 | 512×512 BC1 | 8 | 3 / 3 | 3.87 | 83.83 |
-| `maps_1_7` #1500 | 128×256 BC4 | 6 | 1 / 2 | 0.34 | 72.08 |
-| `decorations_0_3` #818 | 128×128 BC5 | 6 | 1 / 2 | 0.02 | 85.48 |
-| `interiors_1_3` #507 | 256×256 BC3 | 7 | 1 / 2 | 1.21 | 51.84 |
-| `terrain_4_7` #23 | 512×512 BC7 (`98`) | 3 | 3 / 3 | 0.49 | — |
-| `maps_4_7` #6034 | 1024×1024 BC7 (`98`, 64 KiB) | 9 | 3 / 3 | 0.33 | 94.76 |
-| `interiors_0_3` #3 | 512×512 BC7 sRGB (`99`) | 8 | 3 / 4 | 1.15 | 68.09 |
-| `interiors_2_3` #3268 | 1024×1024 BC6H UF16 (`95`, 64 KiB) | 9 | 3 / 3 | 0.35 | 110.21 |
-| `lighting` #346 | 512×512 BC6H SF16 (`96`) | 10 | 3 / 4 | 0.68 | 15.41 |
-| `terrain_0_7` #5207 | 512×512 `R8G8B8A8_UNORM` (`28`, 64 KiB) | 8 | 3 / 3 | 0.29 | 160.44 |
-| `peds_3_3` #4922 | 256×256 `R8G8B8A8_UNORM` (`28`, 4 KiB) | 7 | 3 / 3 | 0.28 | 13.23 |
-| `vfx` #654 | 1024×1024 `R8_UNORM` (`61`, 64 KiB) | 3 | 3 / 3 | 0.01 | — |
-| `vfx` #869 | 1024×512 `R8_UNORM` (`61`, 4 KiB) | 3 | 3 / 3 | 0.11 | — |
-| `peds_0_3` #2958 | 512×512 `A8_UNORM` (`65`, 4 KiB) | 8 | 3 / 3 | 0.00 | 255.00 |
-| `interiors_3_3` #1033 | 1024×1024 `A8_UNORM` (`65`, 64 KiB) | 9 | 3 / 3 | 0.50 | 58.31 |
-| `graphics` #647 | 128×128 `B8G8R8A8_UNORM` (`87`, 4 KiB) | 8 | 1 / 2 | 0.00 | 61.09 |
-
-`interiors_0_3` #19 is a partial export: the reader emits one mip, while all seven decode and
-match. `graphics` #43 and `interiors_2_3` #468 are tuples outside the table; `maps_0_7` #3217
-is mode 34 with `non_tail = 0`, which would leave zero standalone mips even if the mode gate
-passed.
-
-The same BC6H/BC7 decoders also cover multi-slice chains and BCPack chains in `check`:
-`graphics` #236 (256×256×48 BC7 2D array, 9 mips, 64 KiB) passes all 48 slices (`max_error =
-0.37` vs slice-major control `40.74`), `lighting` #474 (256×256×6 BC6H UF16 cubemap, 7 mips)
-passes all 6 faces (`max_error = 0.25` vs tail control `95.82`), and `graphics` #86 (64×64×6
-BC7 cubemap, 7 mips) passes all 6 faces (`max_error = 3.46` vs tail control `40.1`).
-Note that prefiltered lighting profiles whose lower mips intentionally fade toward `1.0` or
-convolve with a specular lobe will naturally exceed the box-downsample threshold even when
-detiled accurately.
-
-Across all 57 pools, the 2,911 non-volume uncompressed records break down as `fmt 10` (1),
-`fmt 11` (5), `fmt 28` (1,766 2D + 8 2D arrays), `fmt 29` (1 2D + 1 2D array), `fmt 54`
-(946 2D), `fmt 61` (8 2D), `fmt 65` (121 2D), `fmt 87` (49 2D + 1 cubemap) and `fmt 91` (4 2D);
-`fmt 49` and `fmt 56` have `0` entries in the TTPF pools (both are still decoded in `check`
-and covered by synthetic unit tests). Full-corpus uncompressed validation:
-
-- **64 KiB 4 BPP (`SW_64KB_D @ RbPlus`):** with the Navi 1x bit order `(-3, 3)` at bits 6..7,
-  only 11 of 167 multi-mip 64 KiB `DXGI 28` textures passed (median `12.16` on 2D, `16.40` on
-  2D arrays, max `36.64`). Switching `PATTERNS_64K[2]` to RDNA2/RbPlus `(3, -3)` (Mesa
-  `GFX10_SW_64K_D_RBPLUS_PATINFO`) brings **167 / 167** to pass: 155/155 mode-0 2D (`0.17–0.35`,
-  median `0.26`), 4/4 mode-1 2D (`0.02–0.15`), and 8/8 2D arrays (`0.25–0.30`; e.g. `peds_1_3`
-  #2581 `max_error = 0.30` vs slice-major control `45.28`).
-- **4 KiB 4 BPP (`SW_4KB_S`):** 3/3 multi-mip `DXGI 28` (`0.13–0.28`), 6/6 multi-mip `DXGI 87`
-  (`0.00–5.52`), plus 1-mip `DXGI 87` cubemap `graphics` #597 (3.2× smoother neighbor gradient
-  after detiling).
-- **1 BPP (`DXGI 61/65`, 4 KiB & 64 KiB):** 7/7 multi-mip `DXGI 61` (`0.01–0.12`), 15/15
-  64 KiB `DXGI 65` (`0.00–0.50`), and 82/83 4 KiB `DXGI 65` (`0.00–0.28`; the single outlier
-  `props_1_3` #8392 is an alpha mask whose mip 5 intentionally fades to all zeros, with mip 2
-  tail error `8.65` vs tail-origin control `33.25`).
-- **2 BPP (`DXGI 54`, all 1-mip) and 8 BPP (`DXGI 10/11`, all 1-mip):** `DXGI 54` shows
-  4.7×–13.8× lower neighbor gradient after detiling on both 4 KiB and 64 KiB (with `PATTERNS_64K[1]`
-  matching Mesa `GFX10_SW_64K_D_RBPLUS_PATINFO` and beating alternative bit permutations across
-  8 sampled 64 KiB maps); all 5 `DXGI 11` records and `DXGI 10` (`graphics` #832) have `0`
-  non-zero bytes outside their detiled active-element slots.
-
-For `interiors_0_3` #19 the tool reports the byte layout: mip 0 (512×256, 128×64 blocks) at
-24,576, mip 1 (256×128, 64×32) at 8,192, mip 2 (128×64, 32×16) at 4,096, then the 4 KiB tile
-at 0 with mip 3 (64×32 px, 16×8 blocks) at origin (16,0), mip 4 (32×16 px, 8×4) at (8,8),
-mip 5 (16×8 px, 4×2) at (0,12) and mip 6 (8×4 px, 2×1) at (0,8). The mip byte sizes 65,536 /
-16,384 / 4,096 / 1,024 / 256 / 64 / 16 are exactly the BC1 block counts, and the exported DDS
-is 87,524 bytes (148 + 87,376).
-
-### What this unlocks
-
-"Decompressed" is the block-linear BC payload size (`blocks × block bytes`), not the inflated
-chunk size, which includes tile padding.
-
-| | Textures | New mips | Decompressed |
-|---|---:|---:|---:|
-| partial exports that become complete | 195,091 | 1,065,138 | 1.69 GiB |
-| compact skips that become complete | 11,570 | 35,727 | 2.91 GiB |
-| **newly complete** | **206,661** | **1,100,865** | **4.59 GiB** |
-
-The total export split before and after the 2D compact, multi-slice and DXGI 11 rules (zlib/raw
-only; see `docs/textures_arrays.md` for the +690 complete / +4 partial multi-slice breakdown,
-plus +5 DXGI 11 complete):
-
-| | Before | After 2D compact | After + multi-slice + DXGI 11 | Change |
-|---|---:|---:|---:|---:|
-| complete chain | 98,603 | 305,264 | 305,959 | +207,356 |
-| partial | 210,292 | 16,419 | 16,423 | −193,869 |
-| skipped | 48,220 | 35,432 | 34,733 | −13,487 |
-| **total** | **357,115** | **357,115** | **357,115** | |
-
-The 34,733 remaining zlib/raw skips are strictly BCPack: 33,507 2D reader BCPack + 1,223 compact
-all-BCPack + 3 array all-BCPack (**0** layout or format skips). The 16,423 partials are
-1,166 compact records that still miss BCPack mips, 14,035 other partials, 1,218 compact
-records converted from a skip to a partial export, and 4 partial 2D arrays. Nothing in this
-section decodes BCPack.
 
 ## What BCPack is
 
@@ -473,7 +210,7 @@ chunk, so a texture can mix zlib and BCPack mips; 15,201 partial exports do.
 
 ### From a chunk entry to `bcpack.decode`
 
-`tools/bcpack.py` takes the codec as the BCPack mode (1–7), not the on-disk tag. Per codec:
+`tools/bcpack.py` (archived) takes the codec as the BCPack mode (1–7), not the on-disk tag. Per codec:
 
 | Blocks | Tag in the chunk entry | `decode` codec | Lane widths in stream order (bits) | Symbols per lane per block |
 |---|---:|---:|---|---:|
@@ -484,12 +221,12 @@ chunk, so a texture can mix zlib and BCPack mips; 15,201 partial exports do.
 | BC6H | `0x18` | 6 | 4,4,8,8,8,5,5,5,6,6,6,8,8,8,8,5 | 2 |
 | BC7 | `0x1c` | 7 | 4,4,8,8,8,8,8,7,7,5,6,8,8,8,8,5 | 2 |
 
-The widths are `LANE_WIDTHS` in `tools/bcpack.py`. The tag is `(v >> 24) & 0x3c`, the codec field
+The widths are `LANE_WIDTHS` in `tools/bcpack.py` (archived). The tag is `(v >> 24) & 0x3c`, the codec field
 above shifted left by 2; tags `0x00` (raw) and `0x20` (zlib) are not BCPack and are handled
 before it. Each lane emits `decoded_bytes / 8` symbols (`ELEMENT_BYTES = 8`), so the decoded
 byte count of the chunk must be passed as `out_size` and must be a whole number of blocks.
 
-For entry `v` and the next entry `nxt` (this is what `TtpfReader` in `tools/ttpf_mips.py` does):
+For entry `v` and the next entry `nxt` (this is what `TtpfReader` in `tools/ttpf_mips.py` (archived) does):
 
 - input: the bytes from `(v & 0x3FFFFFF) * 256` up to `(nxt & 0x3FFFFFF) * 256 − (v >> 52)`;
 - `out_size`: `((nxt >> 30) & 0x3FFFFF) * 4096 − ((v >> 30) & 0x3FFFFF) * 4096`.
@@ -497,8 +234,8 @@ For entry `v` and the next entry `nxt` (this is what `TtpfReader` in `tools/ttpf
 The decoded blocks are still in the surface's tiled storage order; `ttpf_mips.py` detiles them
 before writing a linear DDS.
 
-A synthetic one-block BC7 chunk (no game data; the encoder is in `tests/test_bcpack.py`) with a
-byte-exact result in strict mode, which `tests/test_bcpack.py` runs as
+A synthetic one-block BC7 chunk (no game data; the encoder is in `attic/tests/test_bcpack.py`) with a
+byte-exact result in strict mode, which `attic/tests/test_bcpack.py` runs as
 `test_bc7_fixed_stream_strict`:
 
 ```python
@@ -530,79 +267,6 @@ blocks (`SW_64KB_D`), every other observed mode uses 4 KiB blocks (`SW_4KB_S`). 
 independent of the chunk codec. Formats 71/72 use 8-byte BC1 blocks, 74/75/77/78/83/84/95/96/
 98/99 use 16-byte blocks, and 80/81 use 8-byte BC4 blocks. No BC2 (codec 2) texture exists in
 this install.
-
-### Character material texture parameters
-
-Character drawables store material texture references as a 32-bit parameter hash immediately before
-the 64-bit asset key. In the measured character corpus the texture content separates by parameter
-rather than by array order:
-
-| Parameter | Common formats | Measured role |
-|---|---|---|
-| `0xC8E8C282` | BC1/BC3/BC7 sRGB, some BC1/BC7 UNORM | **sRGB albedo** when present |
-| `0xC6F46E79` | BC7 UNORM, BC1 UNORM | `speculartex`: specular/gloss (packed), not a normal map |
-| `0x1E77BF4C` | BC5 UNORM, some BC1/BC7 | `bumptex`: tangent-space normal/detail normal |
-| `0x739E3D0D` | BC7 UNORM, some BC1 | `speculartex2`: ORM/mask (packed) |
-| `0x8ADB8480` | BC4 UNORM | `materialid`: ID/palette map |
-
-The counts in the 246-record character corpus are 215 references each for `0xC6F46E79`,
-`0x1E77BF4C` and `0x739E3D0D`, 164 for `0x8ADB8480`, and 64 for `0xC8E8C282`. The garment
-shaders (`d5ed50f4`, `ea8d09d0`, `39ddb9ca`) do not declare a `0xC8E8C282` slot at all, so the
-jacket, the crop tee and every other garment on them have no albedo by shader design, not because
-a texture is missing. Not every garment is on them: the bikini top and the undies are on other
-shaders and account for nine of the `0xC8E8C282` references, six and three material rows
-(character_models.md (archived)). Exporters must **not** fall back to the first
-texture when a material has no such slot; a `speculartex`
-sheet painted as a base colour is the usual symptom. The hashes are treated as measured corpus
-semantics, not as a claim that they are globally unique across every shader.
-
-`tools/character_textures.py` classifies a decoded `model.json`: it prints each material's slot
-hash, role and texture name, resolves only the five measured character slots, and reports any
-other hash as `unknown 0x...`. A garment-shader material (`d5ed50f4`, `ea8d09d0`, `39ddb9ca`)
-with no `0xC8E8C282` binding is flagged `garment-no-albedo`, so a renderer keeps that part clay
-instead of painting `speculartex` as colour. The `texture` column retains the display value,
-including the eight-digit `Name` hash from `rpf9dump models`. The appended `asset_key` column
-holds the 16-digit `Id64` for matching against a texture pool's `AssetKey`. An absent or malformed
-ID appears as `-` in the terminal, an empty CSV cell and JSON `null`. Report paths must be
-distinct from the inputs:
-
-    python -I tools/character_textures.py <model.json|dir> [--json FILE] [--csv FILE]
-
-### Map material texture parameters
-
-The character table above covers 246 records. Map drawables (buildings, roads, terrain, props) use more
-parameters. Five more names come from the case-sensitive joaat of the parameter name, the same check that
-names `0xC8E8C282` (`diffusetex`) in rpf9-explorer's `ModelTextureBindings`:
-
-| Parameter | Name (joaat) |
-|---|---|
-| `0x1E77BF4C` | `bumptex` |
-| `0xC6F46E79` | `speculartex` |
-| `0x739E3D0D` | `speculartex2` |
-| `0x3FB7964F` | `tinttexture` |
-| `0xC075F9B6` | `lookuptexture` (terrain materials) |
-
-Content check on map drawables: a random sample of 1,500 `.ydr`/`.yft` models (seed 7), each referenced
-texture counted once per parameter. A texture is "normal-map-like" when its mean colour (BC1 colour-0
-endpoints, BC7 mode-6 endpoints) has blue > 190 and red and green within 45 of 128; BC5 is two-channel.
-
-| Parameter | Normal-map-like | Not normal-like | BC5 | Formats (DXGI: count) |
-|---|---:|---:|---:|---|
-| `0x1E77BF4C` `bumptex` | 1,394 | 74 | 131 | 71: 1,659, 83: 131, 98: 106 |
-| `0xC6F46E79` `speculartex` | 69 | 1,469 | 0 | 71: 1,650, 98: 372, 28: 4 |
-| `0x739E3D0D` `speculartex2` | 5 | 851 | 0 | 98: 738, 71: 225, 72: 1 |
-| `0xC8E8C282` `diffusetex` | 28 | 1,887 | 0 | 72: 1,322, 99: 709, 78: 145 |
-| `0x3FB7964F` `tinttexture` | 0 | 61 | 0 | 72: 61, 99: 2, 78: 1 |
-
-So on map materials `bumptex` is the tangent-space normal map and `speculartex` is not a normal map.
-The character corpus re-check resolves the same way: `0xC6F46E79` is `speculartex` on characters too,
-and `0x1E77BF4C` (`bumptex`) is the normal map. The earlier character row that said otherwise has been
-corrected.
-
-Three more parameters hold sRGB colour-like textures on map materials and are not in `ModelTextureBindings`
-(names not found): `0x17D3B5C2` (72: 47), `0x6994EF3F` (99: 25) and `0x7485DAFB` (99: 162, 78: 15, 72: 12;
-a tiling detail layer next to the two-layer `lyr0diffusetex`/`lyr1diffusetex` blend). `tinttexture` holds an
-ID/palette map on most materials and is not a base colour outside terrain.
 
 ## BCPack block structure and limits
 
@@ -760,14 +424,14 @@ decoder still needed:
 
 Items 1–4 are now resolved by the clean-room decoder documented in
 [Clean-room BCPack bitstream specification and decoder](#clean-room-bcpack-bitstream-specification-and-decoder)
-below (`tools/bcpack.py`, `tools/bcpack_tables.py`, `tools/bcpack_tables_bptc.py` and
-`tools/bcpack_history_calib.py`); item 5 remains external because no plaintext reference
+below (`tools/bcpack.py` (archived), `tools/bcpack_tables.py` (archived), `tools/bcpack_tables_bptc.py` (archived) and
+`tools/bcpack_history_calib.py` (archived)); item 5 remains external because no plaintext reference
 encoder ships with the package.
 
 ### The shipped binaries
 
 The install folder contains 16 PE DLLs and `gameos.xvd`; the game executable is not present.
-`tools/pe_inspect.py` and a plain ASCII/UTF-16 strings search find no BCPack/BCn/DStorage
+`tools/pe_inspect.py` (archived) and a plain ASCII/UTF-16 strings search find no BCPack/BCn/DStorage
 import, export or exact string in any of the 16 DLLs. The only decompression strings are
 Bink2's video path; `XboxBvhBuilder` contains `RANS` only inside `TRANSFORM` and a PDB path.
 `gameos.xvd` has no printable `BCPack`, `DStorage` or `DirectStorage`; its `MDU`/`BCn` byte
@@ -795,8 +459,8 @@ variant.
 
 ## Clean-room BCPack bitstream specification and decoder
 
-The unknowns noted in the earlier measurements are resolved in `tools/bcpack.py`,
-`tools/bcpack_tables.py` and `tools/bcpack_tables_bptc.py` (pure Python standard library,
+The unknowns noted in the earlier measurements are resolved in `tools/bcpack.py` (archived),
+`tools/bcpack_tables.py` (archived) and `tools/bcpack_tables_bptc.py` (archived) (pure Python standard library,
 no GDK/NDA code, no keys, no game assets). The console-side hardware decompressor and GDK
 implementation are not linked, copied or referenced; only plain retail chunk bytes were
 analysed against public BCn and rANS specifications.
@@ -819,7 +483,7 @@ hdr1, hdr2                         n = hdr1 + 256*hdr2 + 257   (h3 = 1)
 - `q` (`0..15`) selects the banded exponential probability model for width `w`: band `0`
   covers symbol `0` and band `p >= 1` covers `[2^(p-1), 2^p)`, with total weight `65536`.
   `q = 0` is uniform; `q = 15` concentrates mass on symbol `0`. All 160 tables live in
-  `tools/bcpack_tables.py`.
+  `tools/bcpack_tables.py` (archived).
 - rANS state: 32-bit unsigned integer with lower bound `L = 1 << 24`. Slot `0` is reserved
   as the end marker (symbol `0` owns cumulative range `[1, f0)`). While `state < L`, one
   byte is merged (`state = (state << 8) | byte`); while `state > L`, one symbol is decoded
@@ -851,12 +515,12 @@ Byte-to-lane interleaving is fixed by a deterministic per-cycle scheduler:
 
 | Codec | Format | Lanes | Default lane widths | Elements / block | Block rebuilder |
 |---:|---|---:|---|---:|---|
-| 1 | BC1 | 12 | `8 8 5 6 5 5 6 5 8 8 8 8` | 1 (8 B) | Implemented (`tools/bcpack.py`) |
-| 3 | BC3 | 12 | `4 4 8 6 6 6 6 5 6 5 8 8` | 2 (16 B) | Implemented (`tools/bcpack.py`) |
-| 4 | BC4 | 12 | `8 8 8 8 6 6 6 6 6 6 6 6` | 1 (8 B) | Implemented (`tools/bcpack.py`) |
-| 5 | BC5 | 12 | `4 4 8 8 6 6 6 6 6 6 6 6` | 2 (16 B) | Implemented (`tools/bcpack.py`) |
-| 6 | BC6H | 16 | `4 4 8 8 8 5 5 5 6 6 6 8 8 8 8 5` | 2 (16 B) | Implemented (`tools/bcpack.py`) |
-| 7 | BC7 | 16 | `4 4 8 8 8 8 8 7 7 5 6 8 8 8 8 5` | 2 (16 B) | Implemented (`tools/bcpack.py`) |
+| 1 | BC1 | 12 | `8 8 5 6 5 5 6 5 8 8 8 8` | 1 (8 B) | Implemented (`tools/bcpack.py` (archived)) |
+| 3 | BC3 | 12 | `4 4 8 6 6 6 6 5 6 5 8 8` | 2 (16 B) | Implemented (`tools/bcpack.py` (archived)) |
+| 4 | BC4 | 12 | `8 8 8 8 6 6 6 6 6 6 6 6` | 1 (8 B) | Implemented (`tools/bcpack.py` (archived)) |
+| 5 | BC5 | 12 | `4 4 8 8 6 6 6 6 6 6 6 6` | 2 (16 B) | Implemented (`tools/bcpack.py` (archived)) |
+| 6 | BC6H | 16 | `4 4 8 8 8 5 5 5 6 6 6 8 8 8 8 5` | 2 (16 B) | Implemented (`tools/bcpack.py` (archived)) |
+| 7 | BC7 | 16 | `4 4 8 8 8 8 8 7 7 5 6 8 8 8 8 5` | 2 (16 B) | Implemented (`tools/bcpack.py` (archived)) |
 
 For BC1, BC3, BC4 and BC5:
 
@@ -895,12 +559,12 @@ For BC6H and BC7 (16 lanes, 2 elements per 16-byte block):
   Anchor index top bits and mode-1 shared p-bits provide an exact per-block consistency
   check.
 - For all six codecs, blocks are decoded in the surface's native tiled memory order, so
-  standard AMD Gfx10 detiling (`tools/ttpf_mips.py`) applies unchanged after BCPack
+  standard AMD Gfx10 detiling (`tools/ttpf_mips.py` (archived)) applies unchanged after BCPack
   decompression.
 
 ### 4. Codec tables and history loading (strict vs. provisional)
 
-`tools/bcpack_tables_bptc.py` embeds **only** public D3D11 / Khronos BPTC specification
+`tools/bcpack_tables_bptc.py` (archived) embeds **only** public D3D11 / Khronos BPTC specification
 data (2- and 3-subset partition masks and anchor pixel indices) and the 286-entry BC7
 lane-15 signature permutation (`BC7_CONFIG`, built programmatically from closed-form
 descending ranges for modes 1 and 3–7 plus the mode-0/mode-2 partition order, with 10
@@ -908,16 +572,16 @@ inferred-only mode-2 ranks flagged in `BC7_CONFIG_INFERRED`).
 
 BCPack's 256-entry initial endpoint/index history buffers for BC6H and BC7 are unpublished
 codec constants that cannot be derived from public specifications alone; they are **not**
-embedded in `tools/bcpack_tables_bptc.py`. Self-contained BC6H/BC7 chunks (delta chains
+embedded in `tools/bcpack_tables_bptc.py` (archived). Self-contained BC6H/BC7 chunks (delta chains
 staying within the chunk) decode strictly with `history=None`. Chunks that reference
 built-in initial history cleanly refuse with a `--history <path>` hint until a locally
 generated JSON file or directory (`bc6h.json` / `bc7.json`, e.g. from
-`tools/bcpack_history_calib.py`) is supplied at run time:
+`tools/bcpack_history_calib.py` (archived)) is supplied at run time:
 
 - **BC1–BC5 JSON schema (optional `bc1.json`..`bc5.json` or `"bc1"`..`"bc5"` keys):**
   `codec`, `confirmed` and `provisional` maps from entry index (`"0"`..`"255"`) to endpoint
   tuples (`6` ints for BC1, `8` for BC3, `2` for BC4, `4` for BC5), plus optional
-  `"replace": true` (default `false`, merging onto `tools/bcpack_tables.py`).
+  `"replace": true` (default `false`, merging onto `tools/bcpack_tables.py` (archived)).
 - **BC6H JSON schema (`bc6h.json` or `"bc6h"` key):** `endpointHistory` (256-list or
   index-keyed dict of `3×4` ints), `indexHistory` (16 ints), `endpointClass` and
   `indexClass` (`0` = unknown, `1` = fitted/provisional, `2` = last-resort, `3` =
@@ -935,171 +599,20 @@ generated JSON file or directory (`bc6h.json` / `bc7.json`, e.g. from
   `historyIndices`, `historyIndexBits`, `historyIndexConfirmedBits` (32 ints or `[2][16]`),
   and `historyEndpointLastResort` (`[k, sub, e, c]` or `[k, slot]` pairs).
 
-For BC1–BC5, `tools/bcpack_tables.py` (added earlier) holds the rANS probability tables and
+For BC1–BC5, `tools/bcpack_tables.py` (archived) (added earlier) holds the rANS probability tables and
 default BC1/BC3/BC4/BC5 rank/history tables (extendable or replaceable via `--history`):
 
 | Format | History source | Strict vs. provisional status | Notes |
 |---|---|---|---|
-| BC1 | `tools/bcpack_tables.py` (+ optional `--history`) | 248 confirmed / 7 provisional | Entry 0 unreferenced; provisional entries (6, 9, 67, 68, 71, 74, 122) uncertain by ≤1 green step |
-| BC3 | `tools/bcpack_tables.py` (+ optional `--history`) | 0 confirmed / 35 provisional | All 256 colour-quadrant and 64 alpha-pair rank entries populated |
-| BC4 | `tools/bcpack_tables.py` (+ optional `--history`) | 0 confirmed / 55 provisional | 64 pair entries populated; UI pool chunks reference additional unfitted entries unless supplied via `--history` |
-| BC5 | `tools/bcpack_tables.py` (+ optional `--history`) | 3 confirmed / 211 provisional | 64 pair entries populated |
+| BC1 | `tools/bcpack_tables.py` (archived) (+ optional `--history`) | 248 confirmed / 7 provisional | Entry 0 unreferenced; provisional entries (6, 9, 67, 68, 71, 74, 122) uncertain by ≤1 green step |
+| BC3 | `tools/bcpack_tables.py` (archived) (+ optional `--history`) | 0 confirmed / 35 provisional | All 256 colour-quadrant and 64 alpha-pair rank entries populated |
+| BC4 | `tools/bcpack_tables.py` (archived) (+ optional `--history`) | 0 confirmed / 55 provisional | 64 pair entries populated; UI pool chunks reference additional unfitted entries unless supplied via `--history` |
+| BC5 | `tools/bcpack_tables.py` (archived) (+ optional `--history`) | 3 confirmed / 211 provisional | 64 pair entries populated |
 | BC6H | external `--history <path>` | Empty by default (`history=None`) | Self-contained chunks decode strictly; external JSON supplies class 1/2/3 entries |
 | BC7 | external `--history <path>` | Empty by default (`history=None`) | Self-contained chunks decode strictly; 286 signature ranks (10 inferred-only refused in strict mode); partial-depth endpoints (`>= 4` bits) mid-range filled in provisional mode |
 
-`tools/bcpack.py` and `tools/ttpf_mips.py` run in **strict mode by default**: any chunk
+`tools/bcpack.py` (archived) and `tools/ttpf_mips.py` (archived) run in **strict mode by default**: any chunk
 referencing an unconfirmed/unknown built-in history entry or inferred BC7 signature raises
 `BcpackProvisionalError`. Pass `--history <path>` for locally calibrated history tables
-(`tools/bcpack_history_calib.py`) and `--allow-provisional` to opt in to
+(`tools/bcpack_history_calib.py` (archived)) and `--allow-provisional` to opt in to
 provisional/last-resort entries (inspectable via `bcpack.decode_with_info`).
-
-### 5. Validation on the 57-pool corpus
-
-- **Full-corpus projection (`tools/ttpf_mips.py scan` across all 57 pools, including multi-slice layouts in `docs/textures_arrays.md` and DXGI 11):**
-  - Baseline (2D compact + multi-slice + DXGI 11, zlib/raw only): **305,959** complete, **16,423** partial, **34,733** skipped (33,507 2D BCPack + 1,223 compact BCPack + 3 array BCPack; 0 format skips and 0 layout skips).
-  - With all six BCPack codecs (BC1/BC3/BC4/BC5/BC6H/BC7): **357,115** complete (**+51,156**, **100%** of catalog entries), **0** partial, **0** skipped (0 BCPack skips, 0 format skips, 0 layout skips and 0 multi-slice skips).
-- **Previously skipped examples above (`tools/ttpf_mips.py`):**
-  - `graphics/ttdb_graphics.ttpf` #309 (128×128 BC1, 8 mips): `check` **pass** in strict mode (`max_error = 0.67`, `tail_origin_control = 102.3`).
-  - `ui/ttdb_ui.ttpf` #0 (512×512 BC1, 1 mip): `check` **pass** in strict mode.
-  - `terrain/ttdb_terrain_0_7.ttpf` #1537 (512×1024 BC7, 8 mips): `export` without `--history` cleanly refuses unknown built-in history with a `--history <path>` hint; `export --history <local_dir> --allow-provisional` writes the full 8-mip DX10 DDS (699,188 bytes) and `check --history <local_dir> --allow-provisional` passes (`max_error = 0.95`, `tail_origin_control = 129.91`).
-- **Cross-codec verification:** 20/20 BC1 strict (`median_err = 0.68`), 7/7 BC3 provisional (`median_err = 1.44`, `max_err = 4.18`), 2/2 fitted BC4 provisional (`max_err = 0.43`; unfitted UI entries cleanly refused), 10/10 BC5 provisional (`median_err = 0.17`, `max_err = 0.85`).
-- **Full-corpus BC6H/BC7 chunk verification (all 57 pools, pure-Python `tools/bcpack.py`, using locally calibrated `bc6h.json` / `bc7.json` passed via `--history`):**
-  - **BC6H (`codec 6`):** **268 / 268** chunks (100%) decode in provisional mode (`0` strict because every chunk references built-in history, `0` refused).
-  - **BC7 (`codec 7`):** **583 / 5,167** chunks (11.3%) decode in strict mode; **5,150 / 5,167** (99.67%) decode in provisional mode; **17 / 5,167** (0.33%) cleanly refuse when unknown built-in history references exceed the consistency budget.
-
-## What `textures.rpf` holds
-
-The 192.6 MB archive has no composition table elsewhere in the docs (only census rows). `tools/rpf9_carve.py`
-reads 97.8% of its data span as 2,749 checksum-validated zlib streams (188.3 MB stored, 487.9 MB inflated;
-1.8% zero padding, 0.5% unread). By inflated size the streams fall into two groups:
-
-| Group | Streams | Inflated | Content |
-|---|---:|---:|---|
-| 400-byte + 32,768-byte pairs | 1,313 + 1,313 (+2 lone 400-byte) | 43.6 MB | a small texture-dictionary resource: system page, then graphics page |
-| everything else | 121 | 444.4 MB (91%) | 11 streams of 16 MB or more (largest 32 MB), 16 of exactly 64 KiB, 62 under 64 KiB |
-
-**The pairs are one template, filled 1,313 times.** Every 400-byte stream is immediately followed by a 32,768-byte
-one, and the 8 bytes stored just before 1,312 of the large streams are identical. The 400-byte system pages
-have only 4 distinct contents, and 1,312 of the 1,315 are byte-identical: a dictionary of two textures, each
-described as 128 x 128 with format code `0x5f` (95, `DXGI_FORMAT_BC6H_UF16` if the codes are DXGI numbers, as
-for the BC1/BC7 codes elsewhere in this document), one name per texture. Two 128 x 128 BC6H textures are
-2 x 16,384 = 32,768 bytes, exactly the graphics-page size. The graphics pages differ: 1,117 distinct contents
-among the 1,313 (the most repeated one 60 times). So the archive stores 1,313 instances of one HDR texture pair
-with per-instance data, the shape of a per-tile or per-cell map. One of the other three header variants describes
-172 x 172 textures with code `0x62` (98, BC7).
-
-**The 121 other streams** start with no known magic (`RDS5`, `0DRP`, `TTPF`, `RSC8`, `PSIN`, `RBF0`, DDS) in
-their first 4 KiB, and the large ones are high-entropy (7.3 to 7.7 bits per byte over the first 64 KiB, except
-one at 4.1). They are left as opaque raw data here.
-
-**They are not copies of the texture pools.** Each of the 121 streams was compared with every chunk of all 57
-`.ttpf` pools in the package (1,026,833 chunks: 918,223 zlib, 102,725 BCPack BC1, 5,167 BC7, 718 other BCPack
-codecs, 5 raw), as stored and, for zlib chunks, inflated: the SHA-1 of the whole stream against the SHA-1 of each
-chunk, and the stream's first 64 bytes against each chunk's first 64 bytes (85 of the 121 streams start with more
-than four distinct byte values; the other 36 start with near-constant bytes and only take the whole-content test).
-
-| Result | Streams |
-|---|---:|
-| Identical to a pool chunk (stored zlib bytes and inflated content) | 1 (4 KiB, a shared `data/ttdb` pool) |
-| Same first 212,464 to 582,338 bytes as a 4 MiB `data/ttdb` chunk, then different | 3 (6, 12 and 32 MiB) |
-| Same first 1,010 to 2,800 bytes as hundreds of chunks (a common leading pattern, not a copy) | 3 |
-| No match | 114 |
-
-Sizes of the 121: 62 below 64 KiB, 16 of exactly 64 KiB, 32 from 64 KiB to 16 MiB, 11 of 16 MiB or more. So,
-apart from one 4 KiB stream, the opaque data of `textures.rpf` is not pool texture data, and three of the large
-streams share a long identical start with a pool chunk and then diverge.
-
-Following them past the divergence with an in-order alignment (extend identical runs; on a mismatch, resync on a
-64-byte piece of the chunk taken up to 64 KiB ahead, found within the next 256 KiB of the stream): in the 6 MiB and
-32 MiB streams, five different 4 MiB `data/ttdb` chunks each reappear in order for 65.8% to 97.5% of their bytes,
-in short runs broken by 164 to 1,007 gaps, while the stream advances about 1.4 to 1.5 times the chunk's length; in
-the 12 MiB stream only 8.6%. That five different chunks align this well with the same two streams says the chunks
-are alike among themselves, so repetitive content may account for part of it: this measures shared runs, not a
-copy, and what the streams are remains open. Method: the carve's
-inflated streams and `tools/ttpf_mips.py`'s `Pool` chunk table; counts only.
-
-**Measured keying and format codes (ASSET-274):**
-All 1,315 system streams are RAGE `pgDictionary<grcTexture>` pages containing descriptor pointers and a 32-bit
-`joaat32` hash table:
-- **Format codes are 1:1 DXGI format enums:**
-  - `0x5f` (95) = `DXGI_FORMAT_BC6H_UF16` (1,313 pairs, 128 x 128).
-  - `0x62` (98) = `DXGI_FORMAT_BC7_UNORM` (1 pair, 172 x 172: UI switch portraits `switch_jason` and `switch_lucia`).
-  - `0x4d` (77) = `DXGI_FORMAT_BC3_UNORM` (1 pair, 512 x 512: UI indicators `qrcode_logo` and `busy_spinner`).
-- **Keying:** Each dictionary indexes textures by the lower-case ASCII asset name hash (`joaat32`).
-  - The 1,313 pairs are each keyed by `waterfog2` (`0x9b9b31df`) and `waterfog` (`0xf1389e16`).
-  - The count of 1,313 matches the water-bearing cells of the 36 x 41 (1,476 total) world streaming grid
-    (`StreamingDesc/NumberOfTilesX, Y` in `docs/world.md:361`); whether the remaining 163 cells are inland/dry
-    cells with no waterfog dictionary is a hypothesis.
-
-## Next step
-
-1. **Port BC6H/BC7 BCPack decoders to `TtpfReader` (`rpf9-explorer` / `tools/rpf9dump`).**
-   Compact 2D mip tails, multi-slice layouts, DXGI 11, and strict BCPack BC1/BC3/BC4/BC5
-   decoding are now live in `rpf9-explorer` (carried by the `e293917` submodule pin,
-   `breadbbbb/rpf9-explorer#7`; `ASSET-44`). Remaining C# follow-ups are BC6H/BC7 block
-   rebuilders (plus optional external history tables), preserving lower-mip zlib/raw
-   fallback when a higher mip is refused in strict mode, and fixing `Core/TtpfReader.cs:70`
-   (`Patterns[2]`), which currently uses Navi 1x's `(-3, 3)` at bits 6..7 instead of
-   RDNA2/RbPlus `(3, -3)` (`GFX10_SW_64K_D_RBPLUS_PATINFO`).
-2. **Wire optional external `--history` tables into C# `TtpfReader`.** `tools/bcpack_history_calib.py`
-   now derives local `bc1.json`..`bc7.json` history files into `<work>` for the pure-Python
-   decoder (`tools/bcpack.py` / `tools/ttpf_mips.py --history <path>`), either by exact
-   algebraic inversion from reference block/DDS pairs (`--ref-dds`, `--ref-pairs`, yielding
-   confirmed strict-mode entries) or by read-only pool self-calibration across mixed
-   BCPack + raw/zlib mip chains (yielding provisional entries). Once BC6H/BC7 land in
-   `TtpfReader`, it can consume the same local directory.
-
-## Reproduce
-
-The normal `make_game.py` assets stage now fills missing and partial BCPack DDS entries in the same pool manifests used for model texture lookup. It uses strict decoding by default and discovers an optional local reconstruction profile at `<work>/bcpack-calibration.json`. The single-entry exporter accepts the same profile through `--calibration`. Build instructions, the JSON schema and the game-independent test are in the [calibrated export guide](../tools/bcpack_calibration/README.md).
-
-`tools/ttpf_mips.py` is the read-only measurement and decode tool (with `tools/bcpack.py`
-enabled in strict confirmed-history mode by default), and `tools/bcpack_history_calib.py`
-derives local `--history <path>` JSON tables using only the Python standard library:
-
-```
-python -I tools/bcpack_history_calib.py <game root>/data/ttdb --out <work>/bcpack_history [--limit N] [--check]
-python -I tools/bcpack_history_calib.py --verify <work>/bcpack_history [<game root>/data/ttdb]
-python -I tools/ttpf_mips.py scan <game root> --json scan.json [--tuples]
-python -I tools/ttpf_mips.py layout <pool.ttpf> <index>
-python -I tools/ttpf_mips.py check <pool.ttpf> <index> [--allow-provisional] [--history <path>]
-python -I tools/ttpf_mips.py export <pool.ttpf> <index> <out.dds> [--allow-provisional] [--history <path>]
-python -I tests/test_bcpack.py
-python -I tests/test_bcpack_history_calib.py
-python -I tests/test_tex_headers.py
-python -I tests/test_ttpf_mips.py
-```
-
-`scan` reproduces the 357,115 / 98,608 / 210,292 / 48,215 baseline split (the pre-DXGI-11
-98,603 / 210,292 / 48,220 split with the 5 DXGI 11 records moved into `reader_full`), reports
-both the zlib/raw layout projection (`after_full` / `after_partial` / `after_skip`) and the
-full 6-codec BCPack projection (`after_bcpack_full` / `after_bcpack_partial` /
-`after_bcpack_skip`), and adds the layout and recovery counters; `--tuples` adds the 84
-known-size rejected tuples. `check` reports the per-mip downsample error. `export` writes a
-full BC or validated 2D uncompressed chain when every source mip uses a supported codec. None
-of the tests need game files: `tests/test_bcpack.py` builds synthetic rANS BCPack streams from
-scratch for all six codecs (including synthetic external history JSONs for BC6H/BC7),
-`tests/test_bcpack_history_calib.py` tests exact reference inversion (`--ref-pairs`,
-`--ref-dds`), prefix rANS lane decoding, and mixed-mip pool self-calibration on synthetic
-inputs across all six codecs, `tests/test_tex_headers.py` tests the layout rule on synthetic
-headers, and `tests/test_ttpf_mips.py` builds synthetic zlib, uncompressed 2D, and BCPack (BC1
-and BC7) RDS5 pools.
-
-The earlier BCPack header counts and 200-chunk entropy check came from a read-only
-aggregation over the same `Pool` parser using the public MDU tables from `silicon-rans`;
-those probes are not committed because `tools/bcpack.py` supersedes them.
-
-`rpf9dump ttpf` writes one `manifest.json` per pool with a `Limitation` field for every
-catalog record, and its summary line has the same `ok` / `skip` totals. The first split above
-came from a read-only mirror of `TtpfReader`'s catalog checks: it mmapped each pool and read
-only the 24-byte RDS5 header, the chunk table, the ETPF records and the chunk ranges, and it
-wrote no texture data. `tools/ttpf_mips.py scan` is that mirror, now committed with the
-compact-layout and BCPack work; it reproduces the baseline split and adds the recovery
-columns.
-
-A pool's `manifest.json` is published only when the DDS of every `CanExtract` record was
-written or already present. If any write fails, `rpf9dump ttpf` keeps the DDS it did write,
-removes an older `manifest.json` for that pool and exits 1. Records with `File: null` are
-deliberate skips and do not fail the pool. The assets stage exports a pool again when its
-manifest is missing, unreadable or lists a `File` that is not on disk, so a manifest from an
-older build that names an absent DDS is repaired on the next run.
