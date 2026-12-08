@@ -33,6 +33,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "platform/gameinput.h"
+#include "os/clock.h"
 
 namespace bootytrap::pad_output {
 
@@ -145,7 +146,7 @@ inline void note(int type, int target, const uint8_t* payload) {
 
 inline void report() {
     if (!sw::get(sw::REPORTS)) return;
-    const uint64_t now = GetTickCount64();
+    const uint64_t now = rt::os::tick_ms();
     uint64_t last = g_reported_at.load(std::memory_order_relaxed);
     if (now - last < kReportMs || !g_reported_at.compare_exchange_strong(last, now)) return;
     std::string line;

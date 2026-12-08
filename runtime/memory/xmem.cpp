@@ -45,6 +45,7 @@
 #include "core/log.h"
 #include "core/prof.h"
 #include "core/switches.h"
+#include "os/clock.h"
 
 namespace {
 
@@ -89,7 +90,7 @@ void* log_alloc(const char* api, void* p, size_t size, uint64_t attributes, cons
         xmem_logged[p] = size;
     }
     BT_INFO("xmem", "%s %p + 0x%zx attributes 0x%llx caller %p t %llu\n", api, p, size, (unsigned long long)attributes,
-            caller, (unsigned long long)GetTickCount64());
+            caller, (unsigned long long)rt::os::tick_ms());
     return p;
 }
 
@@ -103,7 +104,7 @@ void log_free(const char* api, void* p, const void* caller) {
         size = it->second;
         xmem_logged.erase(it);
     }
-    BT_INFO("xmem", "%s %p + 0x%zx caller %p t %llu\n", api, p, size, caller, (unsigned long long)GetTickCount64());
+    BT_INFO("xmem", "%s %p + 0x%zx caller %p t %llu\n", api, p, size, caller, (unsigned long long)rt::os::tick_ms());
 }
 
 // XMemAlloc blocks noted as the title's memory (rt::memory::note_title_allocation), for the switches that ask what is
@@ -681,7 +682,7 @@ void budget_note_region(void* p, SIZE_T size, DWORD protect) {
     std::call_once(started, [] {
         std::thread([] {
             for (;;) {
-                Sleep(10000);
+                rt::os::sleep_ms(10000);
                 budget_report();
             }
         }).detach();
@@ -700,7 +701,7 @@ void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type,
         }
         BT_INFO("xmem", "XMemVirtualAlloc %p + 0x%zx type 0x%lx attributes 0x%llx protect 0x%lx -> %p%s caller %p t %llu\n",
                 address, size, allocation_type, (unsigned long long)attributes, protect, p,
-                watched ? " (write watch)" : "", _ReturnAddress(), (unsigned long long)GetTickCount64());
+                watched ? " (write watch)" : "", _ReturnAddress(), (unsigned long long)rt::os::tick_ms());
     }
     return p;
 }
@@ -1275,11 +1276,11 @@ inline thread_local std::uint64_t t_views_made = 0;
 struct MapTimer {
     const char* what;
     ULONG_PTR count;
-    ULONGLONG start = GetTickCount64();
+    ULONGLONG start = rt::os::tick_ms();
     std::uint64_t views_before = t_views_made;
     ~MapTimer() {
         if (!bootytrap::sw::get(bootytrap::sw::REPORTS)) return;
-        const ULONGLONG ms = GetTickCount64() - start;
+        const ULONGLONG ms = rt::os::tick_ms() - start;
         static std::atomic<ULONGLONG> total_ms{0}, calls{0};
         total_ms += ms;
         const ULONGLONG n = ++calls;
@@ -1683,7 +1684,7 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
             const ULONG_PTR want = pages ? pages[i] : 0;
             if (want ? (v != s.views.end() && v->second == want) : v == s.views.end()) ++m.unchanged;
         }
-        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = rt::os::tick_ms();
         if (now - m.last_report >= 2000) {
             m.last_report = now;
             BT_DEBUG("xmem map stats", "%llu calls, %llu pages, %llu unchanged (%.0f%%), %.0f ms in all; "
@@ -1693,21 +1694,15 @@ bool map_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, size_t co
                          s.runs.size());
         }
     }
-    LARGE_INTEGER t0, t1, freq;
-    if (reports) QueryPerformanceCounter(&t0);
+    const std::int64_t t0 = reports ? rt::os::qpc() : 0;
     struct Done {
-        LARGE_INTEGER& t0;
+        std::int64_t t0;
         bool on;
         ~Done() {
             if (!on) return;
-            LARGE_INTEGER t1, f;
-            QueryPerformanceCounter(&t1);
-            QueryPerformanceFrequency(&f);
-            g_map_stats.ns += uint64_t(double(t1.QuadPart - t0.QuadPart) * 1e9 / double(f.QuadPart));
+            g_map_stats.ns += uint64_t(rt::os::qpc_seconds(rt::os::qpc() - t0) * 1e9);
         }
     } done_timer{t0, reports};
-    (void)t1;
-    (void)freq;
     enum class Kind { unmap, section, slab };
     const auto kind_of = [&](size_t k) {
         if (!pages || pages[k] == 0) return Kind::unmap;
@@ -2144,7 +2139,7 @@ bool move_slab_frames_to_gtt(physical::State& s, std::uint64_t va, std::uint64_t
         g_slabs.free(run);
         return false;
     }
-    const auto start = GetTickCount64();
+    const auto start = rt::os::tick_ms();
     std::memcpy(to + run.offset, reinterpret_cast<const void*>(first), last - first);
     if (!g_slabs.map(run, reinterpret_cast<void*>(first))) {
         g_slabs.free(run);
@@ -2158,7 +2153,7 @@ bool move_slab_frames_to_gtt(physical::State& s, std::uint64_t va, std::uint64_t
     }
     BT_INFO("xmem", "title pages %p + %llu MiB moved to GTT (the CPU reads them back), %llu ms\n",
             reinterpret_cast<void*>(first), (unsigned long long)((last - first) >> 20),
-            (unsigned long long)(GetTickCount64() - start));
+            (unsigned long long)(rt::os::tick_ms() - start));
     return true;
 }
 
@@ -2179,7 +2174,7 @@ bool move_slab_run_to_gtt(std::uint64_t va, std::uint64_t size) {
         g_slabs.free(run);
         return false;
     }
-    const auto start = GetTickCount64();
+    const auto start = rt::os::tick_ms();
     std::memcpy(to + run.offset, reinterpret_cast<const void*>(base), old.bytes);
     if (!g_slabs.map(run, reinterpret_cast<void*>(base))) {
         g_slabs.free(run);
@@ -2192,7 +2187,7 @@ bool move_slab_run_to_gtt(std::uint64_t va, std::uint64_t size) {
     g_slabs.free(old);
     BT_INFO("xmem", "GPU memory %p + %llu MiB moved to GTT (the CPU reads it back), %llu ms\n",
             reinterpret_cast<void*>(base), (unsigned long long)(old.bytes >> 20),
-            (unsigned long long)(GetTickCount64() - start));
+            (unsigned long long)(rt::os::tick_ms() - start));
     return true;
 }
 

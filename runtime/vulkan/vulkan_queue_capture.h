@@ -23,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "os/clock.h"
 
 namespace bootytrap {
 
@@ -269,12 +270,7 @@ inline void VulkanQueue::read_timing(CommandSlot& slot) {
             std::uint64_t stamps[2]{}, deviation = 0;
             if (context_.calibrated_timestamps(context_.device(), 2, domains, stamps, &deviation) == VK_SUCCESS) {
                 const std::int64_t steady = tl::now_ns();
-                std::uint64_t frequency = 0;
-#ifdef _WIN32
-                LARGE_INTEGER f{};
-                QueryPerformanceFrequency(&f);
-                frequency = std::uint64_t(f.QuadPart);
-#endif
+                const std::uint64_t frequency = std::uint64_t(rt::os::qpc_frequency());
                 tl::line("cal\t%llu\t%llu\t%llu\t%lld\t%.6f\n", (unsigned long long)stamps[0],
                          (unsigned long long)stamps[1], (unsigned long long)frequency, (long long)steady,
                          context_.timestamp_period());

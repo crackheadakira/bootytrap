@@ -38,6 +38,7 @@
 #include "core/switches.h"
 #include "memory/readable.h"
 #include "memory/write_tracker.h"
+#include "os/lock.h"
 
 namespace bootytrap::copy_ledger {
 
@@ -118,7 +119,7 @@ struct Allocation {
 };
 
 struct Touch {
-    SRWLOCK lock = SRWLOCK_INIT;
+    rt::os::SharedLock lock;
     std::unordered_map<std::uintptr_t, Page> pages;
     std::unordered_map<std::uintptr_t, Allocation> foreign;  // allocation base -> what VirtualQuery said
     std::uintptr_t game_lo = 0, game_hi = 0, rt_lo = 0, rt_hi = 0;
@@ -137,12 +138,12 @@ inline thread_local bool t_holding = false;
 struct Locked {
     Touch& t;
     explicit Locked(Touch& touch) : t(touch) {
-        AcquireSRWLockExclusive(&t.lock);
+        t.lock.lock();
         t_holding = true;
     }
     ~Locked() {
         t_holding = false;
-        ReleaseSRWLockExclusive(&t.lock);
+        t.lock.unlock();
     }
     Locked(const Locked&) = delete;
     Locked& operator=(const Locked&) = delete;
@@ -305,7 +306,7 @@ inline bool owners_on() {
 
 struct Owners {
     std::atomic<std::uint64_t> bytes[kPaths][rt::memory::kOwners] = {};
-    SRWLOCK lock = SRWLOCK_INIT;
+    rt::os::SharedLock lock;
     std::unordered_map<std::uintptr_t, std::uint64_t> by_caller[kPaths];  // recorded memory: allocating call -> bytes
     std::unordered_map<std::uintptr_t, std::uint64_t> by_base[kPaths];    // unrecorded: host allocation -> bytes
     std::unordered_map<std::uintptr_t, std::uintptr_t> base_of;           // 64 KiB page -> host allocation base
@@ -325,11 +326,11 @@ inline void note_owner(int path, std::uint64_t bytes, std::uintptr_t src) {
     std::uintptr_t base = 0;
     if (info.owner == rt::memory::Owner::none) {
         const std::uintptr_t page = src & ~std::uintptr_t(0xFFFF);
-        AcquireSRWLockShared(&o.lock);
+        o.lock.lock_shared();
         const auto it = o.base_of.find(page);
         const bool known = it != o.base_of.end();
         if (known) base = it->second;
-        ReleaseSRWLockShared(&o.lock);
+        o.lock.unlock_shared();
         bool reserved = false;
         if (!known) {
             MEMORY_BASIC_INFORMATION m{};
@@ -338,16 +339,16 @@ inline void note_owner(int path, std::uint64_t bytes, std::uintptr_t src) {
                        : 0;
             reserved = rt::memory::query_mapped(src, 1) == 0;
         }
-        AcquireSRWLockExclusive(&o.lock);
+        o.lock.lock();
         if (!known) o.base_of[page] = base;
         if (reserved) o.xmem_reserved.insert(base);
         o.by_base[path][base] += bytes;
-        ReleaseSRWLockExclusive(&o.lock);
+        o.lock.unlock();
         return;
     }
-    AcquireSRWLockExclusive(&o.lock);
+    o.lock.lock();
     o.by_caller[path][info.caller ? info.caller : std::uintptr_t(info.owner)] += bytes;  // no call: by owner
-    ReleaseSRWLockExclusive(&o.lock);
+    o.lock.unlock();
 }
 
 template <class Map>
@@ -364,13 +365,13 @@ inline void report_owners() {
     Owners& o = owners();
     std::vector<std::pair<std::uint64_t, std::uintptr_t>> callers[kPaths], bases[kPaths];
     std::unordered_set<std::uintptr_t> reserved;
-    AcquireSRWLockShared(&o.lock);
+    o.lock.lock_shared();
     for (int p = 0; p < kPaths; ++p) {
         callers[p] = top(o.by_caller[p], 6);
         bases[p] = top(o.by_base[p], 6);
     }
     reserved = o.xmem_reserved;
-    ReleaseSRWLockShared(&o.lock);
+    o.lock.unlock_shared();
     for (int p = 0; p < kPaths; ++p) {
         std::string text;
         char line[192];

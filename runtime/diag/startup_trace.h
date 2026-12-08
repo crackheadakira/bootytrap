@@ -38,6 +38,8 @@
 
 #include "core/shims.h"
 #include "core/switches.h"
+#include "os/clock.h"
+#include "os/text.h"
 
 namespace rt::startup_trace {
 
@@ -180,20 +182,13 @@ inline void log_native_stack(uint64_t rsp) {
 }
 
 inline std::string utf8_from_wide(const wchar_t* w, int len) {
-    const int bytes = len > 0 ? WideCharToMultiByte(CP_UTF8, 0, w, len, nullptr, 0, nullptr, nullptr) : 0;
-    std::string s(bytes > 0 ? bytes : 0, '\0');
-    if (bytes > 0) WideCharToMultiByte(CP_UTF8, 0, w, len, s.data(), bytes, nullptr, nullptr);
-    return s;
+    return len > 0 ? rt::os::utf8(std::wstring_view(w, std::size_t(len))) : std::string();
 }
 
 // OutputDebugStringA text is in the ANSI code page, not UTF-8: convert it, or a byte such as 0xE9 would land in the
 // file as is and break the JSON lines for a strict UTF-8 reader.
 inline std::string utf8_from_ansi(const char* a, int len) {
-    const int chars = len > 0 ? MultiByteToWideChar(CP_ACP, 0, a, len, nullptr, 0) : 0;
-    if (chars <= 0) return {};
-    std::wstring w(static_cast<size_t>(chars), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, a, len, w.data(), chars);
-    return utf8_from_wide(w.data(), chars);
+    return len > 0 ? rt::os::utf8(rt::os::wide_from_ansi(std::string_view(a, std::size_t(len)))) : std::string();
 }
 
 inline std::string debug_text(const EXCEPTION_RECORD& r) {
@@ -327,9 +322,7 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
                 const auto at = reinterpret_cast<std::uint64_t>(r.ExceptionAddress);
                 if (where(at).find("+0x2215c35") != std::string::npos) {
                     const auto* table = reinterpret_cast<const std::uint8_t*>(at - 0x2215c35 + 0x6844a20);
-                    LARGE_INTEGER now{}, freq{};
-                    QueryPerformanceCounter(&now);
-                    QueryPerformanceFrequency(&freq);
+                    const std::int64_t now = rt::os::qpc(), freq = rt::os::qpc_frequency();
                     for (int i = 0; i < 64; ++i) {
                         std::uint8_t rec[0x48];
                         SIZE_T got = 0;
@@ -345,7 +338,7 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
                             std::int64_t ts = 0;
                             std::memcpy(&ts, rec + 8 + k * 8, 8);
                             if (!ages.empty()) ages += ",";
-                            ages += ts ? std::to_string((now.QuadPart - ts) * 1000 / freq.QuadPart) : "0";
+                            ages += ts ? std::to_string((now - std::int64_t(ts)) * 1000 / freq) : "0";
                         }
                         event("watchdog", "\"record\":" + std::to_string(i) + ",\"word\":" + quote(hex(word)) +
                                               ",\"count\":" + std::to_string(count) + ",\"age_ms\":[" + ages + "]");

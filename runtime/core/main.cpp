@@ -37,6 +37,7 @@
 #include <system_error>
 #include <vector>
 
+#include "os/clock.h"
 #include "core/base_reservation.h"
 #include "core/code_hooks.h"
 #include "diag/copy_heaps.h"
@@ -64,6 +65,7 @@
 #ifdef BOOTYTRAP_VULKAN_DEVICE
 #include "d3d12/com/d3d12_com.h"
 #include "d3d12/xs/d3d12_xs_device.h"
+#include "os/thread.h"
 #endif
 
 namespace {
@@ -255,16 +257,16 @@ static DWORD WINAPI debug_stacks(void* list) {
     static std::uint64_t frames[1024][32];
     static int depth[1024];
     std::string spec = static_cast<const char*>(list);
-    const ULONGLONG start = GetTickCount64();
+    const ULONGLONG start = rt::os::tick_ms();
     for (std::size_t at = 0; at < spec.size();) {
         const std::size_t comma = spec.find(',', at);
         const ULONGLONG when = std::strtoull(spec.substr(at, comma - at).c_str(), nullptr, 10) * 1000;
         at = comma == std::string::npos ? spec.size() : comma + 1;
-        const ULONGLONG now = GetTickCount64() - start;
-        if (when > now) Sleep(DWORD(when - now));
+        const ULONGLONG now = rt::os::tick_ms() - start;
+        if (when > now) rt::os::sleep_ms(DWORD(when - now));
         const int n = process_threads(ids, 1024);
         for (int i = 0; i < n; ++i) depth[i] = unwind_thread(ids[i], frames[i]);
-        BT_DEBUG("STACKS", "at %llus: %d threads", (unsigned long long)((GetTickCount64() - start) / 1000), n);
+        BT_DEBUG("STACKS", "at %llus: %d threads", (unsigned long long)((rt::os::tick_ms() - start) / 1000), n);
         for (int i = 0; i < n; ++i) print_stack("STACK", ids[i], frames[i], depth[i]);
     }
     return 0;
@@ -280,7 +282,7 @@ static DWORD WINAPI hitch_watch(void* threshold) {
     std::int64_t hitch_last = 0;  // present_x.last_ns of the frame a hitch started after
     int samples = 0, reports = 0;
     for (;;) {
-        Sleep(5);
+        rt::os::sleep_ms(5);
         std::int64_t last = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
         // Before the first present the boot is one long wait: sampled every 5 s, at most 12 times (sp50: the first UI
         // came 20-30 s after the last DirectStorage request).
@@ -366,7 +368,7 @@ static DWORD WINAPI freeze_watch(void*) {
     const bool exit_on_freeze = sw::get(sw::FREEZE_EXIT);
     std::int64_t partial = bootytrap::stats::now_ns(), frozen_after = 0;
     for (;;) {
-        Sleep(100);
+        rt::os::sleep_ms(100);
         const std::int64_t now = bootytrap::stats::now_ns();
         if (now - partial >= 60'000'000'000ll) {
             partial = now;
@@ -410,11 +412,8 @@ static DWORD WINAPI freeze_watch(void*) {
         std::snprintf(reason, sizeof(reason), "freeze: no present for %.1f s after frame %llu", double(now - last) / 1e9,
                       (unsigned long long)bootytrap::stats::present_x.count.load());
         // The reporters run on their own thread: one blocked on a stuck lock must not keep the run from ending
-        if (HANDLE t = CreateThread(nullptr, 0, write_freeze_state, reason, 0, nullptr)) {
-            if (WaitForSingleObject(t, 5000) == WAIT_TIMEOUT)
-                BT_ERROR("freeze", "the state reporters did not finish in 5 s; state.txt is incomplete\n");
-            CloseHandle(t);
-        }
+        if (rt::os::run_with_timeout([] { write_freeze_state(reason); }, 5000) == rt::os::Waited::timed_out)
+            BT_ERROR("freeze", "the state reporters did not finish in 5 s; state.txt is incomplete\n");
         BT_ERROR("freeze", "%s; package in %s%s\n", reason, dir.c_str(), exit_on_freeze ? "; ending the run" : "");
         if (exit_on_freeze) {
             std::fflush(stdout);
@@ -619,7 +618,7 @@ LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
 DWORD WINAPI keeper(void*) {
     for (;;) {
         protect_all();
-        Sleep(50);
+        rt::os::sleep_ms(50);
     }
 }
 
@@ -636,7 +635,7 @@ void install() {
         g_nan_end = g_nan_begin + ((c && *c == ':') ? std::strtoull(c + 1, nullptr, 16) : 0x10);
     }
     AddVectoredExceptionHandler(1, &handler);
-    CloseHandle(CreateThread(nullptr, 0, keeper, nullptr, 0, nullptr));
+    rt::os::start_thread([] { keeper(nullptr); });
     BT_INFO("write watch", "%p..%p read-only, writes of 0x%llx logged\n",
                  reinterpret_cast<void*>(g_begin), reinterpret_cast<void*>(g_end), (unsigned long long)kPattern);
 }
@@ -881,12 +880,12 @@ int wmain(int argc, wchar_t** argv) {
                                     &rt::xmem::take_gpu_written, &rt::xmem::slab_backed, &rt::xmem::pool_gpu_map,
                                     &rt::xmem::pool_gpu_unmap, &rt::xmem::move_slab_run_to_gtt});
     if (sw::is_set(sw::STACKS))
-        CloseHandle(CreateThread(nullptr, 0, debug_stacks, const_cast<char*>(sw::get(sw::STACKS).c_str()), 0, nullptr));
+        rt::os::start_thread([] { debug_stacks(const_cast<char*>(sw::get(sw::STACKS).c_str())); });
     bootytrap::run_report::build_id() = BOOTYTRAP_BUILD_ID;
-    CloseHandle(CreateThread(nullptr, 0, freeze_watch, nullptr, 0, nullptr));
+    rt::os::start_thread([] { freeze_watch(nullptr); });
     bootytrap::pe_sampler::start();
     if (const std::uint64_t hitch = std::min<std::uint64_t>(sw::get(sw::HITCH_MS), INT_MAX); hitch > 0)
-        CloseHandle(CreateThread(nullptr, 0, hitch_watch, reinterpret_cast<void*>(std::uintptr_t(hitch)), 0, nullptr));
+        rt::os::start_thread([hitch] { hitch_watch(reinterpret_cast<void*>(std::uintptr_t(hitch))); });
     std::filesystem::path image, game_dir, overlay_dir, mods_dir;
     uint32_t archetype_lookup_rva = 0;  // --archetype-lookup RVA[,ARG]: the game's archetype lookup by hash
     int archetype_lookup_arg = 0;

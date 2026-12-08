@@ -11,6 +11,7 @@
 
 #include "core/log.h"
 #include "core/switches.h"
+#include "os/clock.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -229,13 +230,7 @@ inline void note_label_wait_on_high(const LabelWait& w, std::uint64_t signaled) 
 inline void label_write_memory(const LabelWrite& w) {
     std::uint64_t value = w.value;
     if (w.timestamp) {
-#ifdef _WIN32
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        value = static_cast<std::uint64_t>(now.QuadPart);
-#else
-        value = std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
-#endif
+        value = static_cast<std::uint64_t>(rt::os::qpc());
     }
     if (w.bytes == 4) *reinterpret_cast<volatile std::uint32_t*>(w.address) = static_cast<std::uint32_t>(value);
     else *reinterpret_cast<volatile std::uint64_t*>(w.address) = value;

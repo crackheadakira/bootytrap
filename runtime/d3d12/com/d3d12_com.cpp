@@ -1,4 +1,5 @@
 #include "d3d12/com/com_internal.h"
+#include "os/clock.h"
 
 namespace rt::d3d12 {
 
@@ -368,13 +369,12 @@ public:
             domains[0].timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
             domains[1].timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
             std::uint64_t stamps[2]{}, deviation = 0;
-            LARGE_INTEGER before{}, after{};
-            QueryPerformanceCounter(&before);
+            const std::int64_t before = rt::os::qpc();
             if (clock_.calibrated(context_.device(), 2, domains, stamps, &deviation) == VK_SUCCESS) {
-                QueryPerformanceCounter(&after);
+                const std::int64_t after = rt::os::qpc();
                 // Wine can expose a host monotonic clock that differs from its Win32 QPC clock.
                 // Keep the GPU and CPU samples paired by taking a fresh GPU sample on fallback.
-                if (stamps[1] >= UINT64(before.QuadPart) && stamps[1] <= UINT64(after.QuadPart)) {
+                if (stamps[1] >= UINT64(before) && stamps[1] <= UINT64(after)) {
                     *gpu = stamps[0];
                     *cpu = stamps[1];
                     return S_OK;
@@ -406,15 +406,15 @@ private:
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &stamp_.commands;
-        LARGE_INTEGER before{}, after{};
+        std::int64_t before = 0, after = 0;
         {
             std::lock_guard submit_lock(context_.submit_mutex());
             if (vk.vkQueueWaitIdle(vk_queue_) != VK_SUCCESS) return E_FAIL;
-            QueryPerformanceCounter(&before);
+            before = rt::os::qpc();
             if (vk.vkQueueSubmit(vk_queue_, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS ||
                 vk.vkQueueWaitIdle(vk_queue_) != VK_SUCCESS)
                 return E_FAIL;
-            QueryPerformanceCounter(&after);
+            after = rt::os::qpc();
         }
         std::uint64_t stamp = 0;
         if (stamp_.get_query_pool_results(context_.device(), stamp_.queries, 0, 1, sizeof(stamp), &stamp,
@@ -422,7 +422,7 @@ private:
             return E_FAIL;
         if (clock_.timestamp_valid_bits < 64) stamp &= (std::uint64_t(1) << clock_.timestamp_valid_bits) - 1;
         gpu = stamp;
-        cpu = UINT64(before.QuadPart) + UINT64(after.QuadPart - before.QuadPart) / 2;
+        cpu = UINT64(before) + UINT64(after - before) / 2;
         return S_OK;
     }
 

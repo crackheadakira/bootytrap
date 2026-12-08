@@ -3,6 +3,7 @@
 #include "memory/descriptor_read.h"
 #include "memory/readable.h"
 #include "platform/keys.h"
+#include "os/clock.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -532,10 +533,10 @@ void diag_capture_key() {
         BT_INFO("capture", "%s down (frame %llu)\n", rt::keys::name(rt::keys::Hotkey::capture),
                 (unsigned long long)dg::frame());
     // BOOTYTRAP_CAPTURE_AT=<seconds>: one capture that many seconds after the first present, as if F9 were pressed.
-    static const ULONGLONG first_present = GetTickCount64();
+    static const ULONGLONG first_present = rt::os::tick_ms();
     static const double capture_at = sw::is_set(sw::CAPTURE_AT) ? sw::get(sw::CAPTURE_AT) : -1.0;
     static bool timed_done = false;
-    if (!timed_done && capture_at >= 0 && double(GetTickCount64() - first_present) / 1000.0 >= capture_at) {
+    if (!timed_done && capture_at >= 0 && double(rt::os::tick_ms() - first_present) / 1000.0 >= capture_at) {
         timed_done = true;
         pressed = true;
         down = false;

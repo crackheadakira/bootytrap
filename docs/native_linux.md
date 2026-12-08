@@ -68,7 +68,8 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
 
 ## Porting order (each step builds and runs under Wine, one run to check)
 
-1. **Portable primitives (A1–A3):**
+1. **Portable primitives (A1–A3)**, done 2026-12-08 in `runtime/os/` (`clock.h`, `text.h`, `lock.h`,
+   `thread.h`); the PE sampler, the title-import hooks and the handles the title sees stay on Win32:
    - time → chrono; string helpers; locks, threads and `call_once` → std.
    - `rt::os::Event` with a Win32 backend.
    - Mechanical, wide, no behaviour change.

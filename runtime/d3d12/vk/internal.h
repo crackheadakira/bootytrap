@@ -74,6 +74,7 @@
 #include <thread>
 #include <vector>
 #include "core/log.h"
+#include "os/clock.h"
 
 namespace sw = bootytrap::sw;
 
@@ -235,18 +236,15 @@ std::shared_ptr<const std::vector<std::uint8_t>> shader_fssm(const ShaderInfo& i
 struct PsoTimer {
     const int kind;  // 0 graphics, 1 compute
     const bool on = sw::get(sw::REPORTS);
-    const ULONGLONG start = GetTickCount64();
-    LARGE_INTEGER t0{};
+    const ULONGLONG start = rt::os::tick_ms();
+    std::int64_t t0 = 0;
     explicit PsoTimer(int k) : kind(k) {
-        if (on) QueryPerformanceCounter(&t0);
+        if (on) t0 = rt::os::qpc();
     }
     ~PsoTimer() {
         if (!on) return;
         static std::atomic<std::uint64_t> count[2]{}, ns[2]{};
-        LARGE_INTEGER t1{}, f{};
-        QueryPerformanceCounter(&t1);
-        QueryPerformanceFrequency(&f);
-        ns[kind] += std::uint64_t(double(t1.QuadPart - t0.QuadPart) * 1e9 / double(f.QuadPart));
+        ns[kind] += std::uint64_t(rt::os::qpc_seconds(rt::os::qpc() - t0) * 1e9);
         const std::uint64_t n = ++count[kind];
         if ((count[0] + count[1]) % 5000 == 0)
             BT_INFO("d3d12", "pipelines created: %llu graphics (mean %.0f us), %llu compute (mean %.0f us); shader "

@@ -41,6 +41,7 @@
 #include <XTaskQueue.h>
 #include "core/log.h"
 #include "core/switches.h"
+#include "os/text.h"
 
 namespace {
 
@@ -149,18 +150,10 @@ bool valid_container_name(const char* name) {
 bool valid_blob_name(const char* name) { return name && name[0] && std::strlen(name) <= kMaxBlobName; }
 
 std::wstring widen(const std::string& s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n > 0 ? n : 0), L'\0');
-    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return rt::os::wide(s);
 }
 std::string narrow(const std::wstring& w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n : 0), '\0');
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return rt::os::utf8(w);
 }
 
 fs::path save_root() {

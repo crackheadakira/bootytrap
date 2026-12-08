@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include "os/lock.h"
 
 namespace rt::memory {
 
@@ -71,7 +72,7 @@ struct TitleAllocations {
         bool gpu;               // in the console GPU's page tables (owner_gpu_default, or the XMem attributes)
         std::uintptr_t caller;  // the return address of the allocating call
     };
-    SRWLOCK lock = SRWLOCK_INIT;
+    rt::os::SharedLock lock;
     std::map<std::uintptr_t, Range> ranges;  // begin -> range
 };
 
@@ -87,7 +88,7 @@ inline void note_title_allocation(const void* base, std::uint64_t size, Owner ow
     TitleAllocations& a = title_allocations();
     const auto begin = reinterpret_cast<std::uintptr_t>(base);
     const bool visible = gpu < 0 ? owner_gpu_default(owner) : gpu != 0;
-    AcquireSRWLockExclusive(&a.lock);
+    a.lock.lock();
     auto [it, fresh] = a.ranges.try_emplace(begin, TitleAllocations::Range{begin + size, owner, visible,
                                                                           reinterpret_cast<std::uintptr_t>(caller)});
     if (!fresh) {
@@ -96,23 +97,23 @@ inline void note_title_allocation(const void* base, std::uint64_t size, Owner ow
         it->second.gpu = visible;
         if (caller) it->second.caller = reinterpret_cast<std::uintptr_t>(caller);
     }
-    ReleaseSRWLockExclusive(&a.lock);
+    a.lock.unlock();
 }
 
 // Drops the range recorded at `base`, only one of `owner` when given
 inline void forget_title_allocation(const void* base, Owner owner = Owner::none) {
     if (!base) return;
     TitleAllocations& a = title_allocations();
-    AcquireSRWLockExclusive(&a.lock);
+    a.lock.lock();
     const auto it = a.ranges.find(reinterpret_cast<std::uintptr_t>(base));
     if (it != a.ranges.end() && (owner == Owner::none || it->second.owner == owner)) a.ranges.erase(it);
-    ReleaseSRWLockExclusive(&a.lock);
+    a.lock.unlock();
 }
 
 // Vulkan device addresses the title was given (GetGPUVirtualAddress of an acceleration structure): a separate address
 // space, which a host lookup of the same number must not answer
 struct DeviceAddresses {
-    SRWLOCK lock = SRWLOCK_INIT;
+    rt::os::SharedLock lock;
     std::map<std::uint64_t, std::uint64_t> ranges;  // begin -> end
 };
 
@@ -124,24 +125,24 @@ inline DeviceAddresses& device_addresses() {
 inline void note_device_address(std::uint64_t va, std::uint64_t size) {
     if (!va || !size) return;
     DeviceAddresses& d = device_addresses();
-    AcquireSRWLockExclusive(&d.lock);
+    d.lock.lock();
     d.ranges[va] = va + size;
-    ReleaseSRWLockExclusive(&d.lock);
+    d.lock.unlock();
 }
 
 inline void forget_device_address(std::uint64_t va) {
     DeviceAddresses& d = device_addresses();
-    AcquireSRWLockExclusive(&d.lock);
+    d.lock.lock();
     d.ranges.erase(va);
-    ReleaseSRWLockExclusive(&d.lock);
+    d.lock.unlock();
 }
 
 inline bool device_address(std::uint64_t va) {
     DeviceAddresses& d = device_addresses();
-    AcquireSRWLockShared(&d.lock);
+    d.lock.lock_shared();
     auto it = d.ranges.upper_bound(va);
     const bool inside = it != d.ranges.begin() && std::prev(it)->second > va;
-    ReleaseSRWLockShared(&d.lock);
+    d.lock.unlock_shared();
     return inside;
 }
 
@@ -159,13 +160,13 @@ inline OwnerInfo title_owner(std::uint64_t va) {
         return info;
     }
     TitleAllocations& a = title_allocations();
-    AcquireSRWLockShared(&a.lock);
+    a.lock.lock_shared();
     auto it = a.ranges.upper_bound(std::uintptr_t(va));
     if (it != a.ranges.begin() && std::prev(it)->second.end > va) {
         const auto& [begin, r] = *std::prev(it);
         info = {r.owner, begin, r.end, r.caller, r.gpu};
     }
-    ReleaseSRWLockShared(&a.lock);
+    a.lock.unlock_shared();
     if (info.owner == Owner::none && query_mapped(va, 1) == 1) {
         info.owner = Owner::physical;
         info.gpu = true;  // XMem's mapped pages outside any recorded reservation: kept, nothing tells otherwise
@@ -179,7 +180,7 @@ inline std::uint64_t gpu_visible_extent(std::uint64_t va, std::uint64_t cap) {
     if (!va || !cap) return 0;
     if (device_address(va)) return cap;
     TitleAllocations& a = title_allocations();
-    AcquireSRWLockShared(&a.lock);
+    a.lock.lock_shared();
     auto it = a.ranges.upper_bound(std::uintptr_t(va));
     std::uint64_t extent = 0;
     bool recorded = false;
@@ -188,7 +189,7 @@ inline std::uint64_t gpu_visible_extent(std::uint64_t va, std::uint64_t cap) {
         const auto& r = std::prev(it)->second;
         if (r.gpu) extent = std::min<std::uint64_t>(cap, r.end - va);
     }
-    ReleaseSRWLockShared(&a.lock);
+    a.lock.unlock_shared();
     if (recorded) return extent;
     return query_mapped(va, 1) == 1 ? cap : 0;
 }
@@ -196,10 +197,10 @@ inline std::uint64_t gpu_visible_extent(std::uint64_t va, std::uint64_t cap) {
 // The end of the recorded allocation holding `va`, 0 if none does
 inline std::uint64_t title_allocation_end(std::uint64_t va) {
     TitleAllocations& a = title_allocations();
-    AcquireSRWLockShared(&a.lock);
+    a.lock.lock_shared();
     auto it = a.ranges.upper_bound(std::uintptr_t(va));
     const std::uint64_t end = it != a.ranges.begin() && std::prev(it)->second.end > va ? std::prev(it)->second.end : 0;
-    ReleaseSRWLockShared(&a.lock);
+    a.lock.unlock_shared();
     return end;
 }
 
@@ -207,10 +208,10 @@ inline std::uint64_t title_allocation_end(std::uint64_t va) {
 inline bool title_allocated(std::uint64_t va, std::uint64_t n) {
     if (query_mapped(va, n) == 1) return true;
     TitleAllocations& a = title_allocations();
-    AcquireSRWLockShared(&a.lock);
+    a.lock.lock_shared();
     auto it = a.ranges.upper_bound(std::uintptr_t(va));
     const bool inside = it != a.ranges.begin() && std::prev(it)->second.end >= va + n;
-    ReleaseSRWLockShared(&a.lock);
+    a.lock.unlock_shared();
     return inside;
 }
 

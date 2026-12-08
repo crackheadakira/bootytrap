@@ -23,6 +23,8 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include "os/clock.h"
+#include "os/text.h"
 
 namespace bootytrap::diag {
 namespace {
@@ -164,7 +166,7 @@ std::unordered_map<std::uint64_t, BvhPrebuild> g_prebuild_by_descs;  // keyed by
 std::deque<BvhWrite> g_bvh_writes;
 std::uint64_t g_bvh_rehydrates = 0, g_bvh_overlaps = 0, g_bvh_unsized = 0;
 
-std::uint64_t now_ms() { return GetTickCount64(); }
+std::uint64_t now_ms() { return rt::os::tick_ms(); }
 
 void bvh_log(const char* format, ...) {
     char text[512];
@@ -301,8 +303,7 @@ void note_file(const char* api, const wchar_t* path, unsigned long error, const 
     static std::atomic<int> left{6000};
     if (left.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
     char utf8[512];
-    WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, sizeof(utf8), nullptr, nullptr);
-    utf8[sizeof(utf8) - 1] = 0;
+    rt::os::utf8_into(path, utf8, sizeof(utf8));
     if (error) log("FILE %s %s -> error %lu (caller %p)", api, utf8, error, caller);
     else log("FILE %s %s (caller %p)", api, utf8, caller);
 }
@@ -312,8 +313,7 @@ void note_open(const wchar_t* path, const void* caller) {
     static std::atomic<int> left{4000};
     if (left.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
     char utf8[512];
-    WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, sizeof(utf8), nullptr, nullptr);
-    utf8[sizeof(utf8) - 1] = 0;
+    rt::os::utf8_into(path, utf8, sizeof(utf8));
     log("OPEN %s (caller %p)", utf8, caller);
 }
 

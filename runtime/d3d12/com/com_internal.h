@@ -29,6 +29,7 @@
 #include <map>
 #include <source_location>
 #include "core/log.h"
+#include "os/text.h"
 
 namespace rt::d3d12 {
 
@@ -96,18 +97,12 @@ inline std::string event_label(UINT metadata, const void* data, UINT size) {
         std::size_t n = 0;
         while (n < size && text[n]) ++n;
         if (!n) return {};
-        const int count = MultiByteToWideChar(CP_ACP, 0, text, int(n), nullptr, 0);
-        wide.resize(std::size_t(std::max(count, 0)));
-        if (count > 0) MultiByteToWideChar(CP_ACP, 0, text, int(n), wide.data(), count);
+        wide = rt::os::wide_from_ansi(std::string_view(text, n));
     } else {
         if (metadata != 2) stub("SetMarker/BeginEvent with unknown metadata");
         return "PIX event";
     }
-    if (wide.empty()) return {};
-    const int count = WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(std::size_t(std::max(count, 0)), '\0');
-    if (count > 0) WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), out.data(), count, nullptr, nullptr);
-    return out;
+    return rt::os::utf8(wide);
 }
 
 // Argument arrays share the console lists' upload memory with the title (list slot 148), so they take it in chunks

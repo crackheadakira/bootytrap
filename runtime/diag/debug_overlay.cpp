@@ -27,6 +27,7 @@
 #include "core/switches.h"
 #include "platform/keys.h"
 #include "memory/pool_roles.h"
+#include "os/clock.h"
 
 namespace bootytrap {
 
@@ -520,7 +521,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         // amdgpu's own counts once a second (sysfs through Z:), the layer's by tag every frame (memory_report.h).
         static ULONGLONG read_at = 0;
         static long long vram = -1, vram_total = -1, gtt = -1;
-        const ULONGLONG tick = GetTickCount64();
+        const ULONGLONG tick = rt::os::tick_ms();
         if (tick - read_at >= 1000) {
             read_at = tick;
             vram = memory_report::sysfs_mib("mem_info_vram_used");

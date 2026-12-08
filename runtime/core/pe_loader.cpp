@@ -20,6 +20,8 @@
 #include "diag/startup_trace.h"
 #include "core/base_reservation.h"
 #include "core/log.h"
+#include "os/text.h"
+#include "os/lock.h"
 
 namespace rt {
 
@@ -415,16 +417,16 @@ thread_local std::array<ThreadTlsSlot, kTlsSlotCount> g_thread_tls_slots{};
 // Orders the TLS owners' publication, their `initialised` flags and their retirement against the thread events. Shared
 // in on_host_thread_event, exclusive only for those short writes (no allocation and no call that takes the Windows
 // loader lock, which the events run under).
-SRWLOCK g_tls_lock = SRWLOCK_INIT;
+constinit rt::os::SharedLock g_tls_lock;
 struct SharedTlsLock {
-    SharedTlsLock() { AcquireSRWLockShared(&g_tls_lock); }
-    ~SharedTlsLock() { ReleaseSRWLockShared(&g_tls_lock); }
+    SharedTlsLock() { g_tls_lock.lock_shared(); }
+    ~SharedTlsLock() { g_tls_lock.unlock_shared(); }
     SharedTlsLock(const SharedTlsLock&) = delete;
     SharedTlsLock& operator=(const SharedTlsLock&) = delete;
 };
 struct ExclusiveTlsLock {
-    ExclusiveTlsLock() { AcquireSRWLockExclusive(&g_tls_lock); }
-    ~ExclusiveTlsLock() { ReleaseSRWLockExclusive(&g_tls_lock); }
+    ExclusiveTlsLock() { g_tls_lock.lock(); }
+    ~ExclusiveTlsLock() { g_tls_lock.unlock(); }
     ExclusiveTlsLock(const ExclusiveTlsLock&) = delete;
     ExclusiveTlsLock& operator=(const ExclusiveTlsLock&) = delete;
 };
@@ -523,11 +525,8 @@ std::string module_file_name(HMODULE module) {
     const wchar_t* name = path;
     for (const wchar_t* p = path; *p; ++p)
         if (*p == L'\\' || *p == L'/') name = p + 1;
-    const int bytes = WideCharToMultiByte(CP_UTF8, 0, name, -1, nullptr, 0, nullptr, nullptr);
-    if (bytes <= 1) return "?";
-    std::string out(static_cast<size_t>(bytes - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, name, -1, out.data(), bytes, nullptr, nullptr);
-    return out;
+    std::string out = rt::os::utf8(name);
+    return out.empty() ? "?" : out;
 }
 
 // The move on the calling thread, kept apart so that no frame of reserve_index0 holds a slot address across it. After
@@ -636,7 +635,7 @@ struct ExistingThreadBlock {
 // Immortal, like the thread events that use them. `ended` holds the ids of threads whose DLL_THREAD_DETACH has run:
 // Windows frees such a thread's TLS array next, so nothing may be put into it any more.
 struct ExistingThreads {
-    SRWLOCK lock = SRWLOCK_INIT;  // a leaf: nothing is called while it is held but VirtualFree and thread queries
+    rt::os::SharedLock lock;  // a leaf: nothing is called while it is held but VirtualFree and thread queries
     std::vector<ExistingThreadBlock> blocks;
     std::vector<DWORD> ended;
 };
@@ -645,8 +644,8 @@ ExistingThreads& existing_threads() {
     return *state;
 }
 struct ExistingThreadsLock {
-    ExistingThreadsLock() { AcquireSRWLockExclusive(&existing_threads().lock); }
-    ~ExistingThreadsLock() { ReleaseSRWLockExclusive(&existing_threads().lock); }
+    ExistingThreadsLock() { existing_threads().lock.lock(); }
+    ~ExistingThreadsLock() { existing_threads().lock.unlock(); }
     ExistingThreadsLock(const ExistingThreadsLock&) = delete;
     ExistingThreadsLock& operator=(const ExistingThreadsLock&) = delete;
 };

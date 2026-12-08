@@ -1,5 +1,6 @@
 // The Vulkan pipeline cache: seeding, leases, saving, and eviction of idle compute pipelines.
 #include "d3d12/vk/device.h"
+#include "os/clock.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -104,7 +105,7 @@ void DeviceState::track_compute_pipeline(const std::shared_ptr<bootytrap::Deferr
     if (!compute_sweeper.joinable())
         compute_sweeper = std::thread([this] {
             while (!compute_sweeper_stop.load()) {
-                for (int i = 0; i < 300 && !compute_sweeper_stop.load(); ++i) Sleep(100);
+                for (int i = 0; i < 300 && !compute_sweeper_stop.load(); ++i) rt::os::sleep_ms(100);
                 sweep_compute_pipelines();
             }
         });

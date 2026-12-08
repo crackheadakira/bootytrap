@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <new>
 
 #include <mimalloc.h>
@@ -31,29 +32,25 @@ enum class Mode : int { unknown, mimalloc, crt };
 std::atomic<Mode> g_mode{Mode::unknown};
 
 Mode setup() {
-    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    static std::once_flag once;
     static Mode chosen = Mode::crt;
-    InitOnceExecuteOnce(
-        &once,
-        [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
-            char value[8] = {};
-            const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_MIMALLOC", value, sizeof(value));
-            if (n && value[0] == '0') return TRUE;
-            void* region = VirtualAlloc(nullptr, kReserve + kAlign, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE);
-            if (!region) return TRUE;
-            const auto start = (reinterpret_cast<std::uintptr_t>(region) + kAlign - 1) & ~(kAlign - 1);
-            mi_option_set(mi_option_arena_reserve, 0);
-            mi_option_disable(mi_option_allow_large_os_pages);
-            if (!mi_manage_os_memory_ex(reinterpret_cast<void*>(start), kReserve, false, false, true, -1, false,
-                                        nullptr)) {
-                VirtualFree(region, 0, MEM_RELEASE);
-                return TRUE;
-            }
-            mi_option_enable(mi_option_disallow_os_alloc);
-            chosen = Mode::mimalloc;
-            return TRUE;
-        },
-        nullptr, nullptr);
+    std::call_once(once, [] {
+        char value[8] = {};
+        const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_MIMALLOC", value, sizeof(value));
+        if (n && value[0] == '0') return;
+        void* region = VirtualAlloc(nullptr, kReserve + kAlign, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE);
+        if (!region) return;
+        const auto start = (reinterpret_cast<std::uintptr_t>(region) + kAlign - 1) & ~(kAlign - 1);
+        mi_option_set(mi_option_arena_reserve, 0);
+        mi_option_disable(mi_option_allow_large_os_pages);
+        if (!mi_manage_os_memory_ex(reinterpret_cast<void*>(start), kReserve, false, false, true, -1, false,
+                                    nullptr)) {
+            VirtualFree(region, 0, MEM_RELEASE);
+            return;
+        }
+        mi_option_enable(mi_option_disallow_os_alloc);
+        chosen = Mode::mimalloc;
+    });
     g_mode.store(chosen, std::memory_order_release);
     return chosen;
 }

@@ -40,6 +40,7 @@
 #include "core/shims.h"
 #include "core/log.h"
 #include "core/switches.h"
+#include "os/text.h"
 
 namespace sw = bootytrap::sw;
 
@@ -485,12 +486,7 @@ std::filesystem::path persistent_storage_dir() {
 }
 
 std::string utf8_of(const std::filesystem::path& path) {
-    const std::wstring& wide = path.native();
-    const int n = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string utf8(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), utf8.data(), n, nullptr, nullptr);
-    return utf8;
+    return rt::os::utf8(path.native());
 }
 
 uint64_t folder_bytes(const std::filesystem::path& dir) {
@@ -1097,7 +1093,7 @@ HRESULT STDMETHODCALLTYPE pkg_user_locale(void*, size_t size, char* locale) {
     wchar_t wide[LOCALE_NAME_MAX_LENGTH] = {};
     char user[LOCALE_NAME_MAX_LENGTH * 4] = "";
     if (GetUserDefaultLocaleName(wide, LOCALE_NAME_MAX_LENGTH) > 0)
-        WideCharToMultiByte(CP_UTF8, 0, wide, -1, user, static_cast<int>(sizeof(user)), nullptr, nullptr);
+        rt::os::utf8_into(wide, user, sizeof(user));
     const auto language = [](const std::string& name) { return name.substr(0, name.find('-')); };
     const auto same = [](const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) == 0; };
     const std::string* pick = &declared.front();

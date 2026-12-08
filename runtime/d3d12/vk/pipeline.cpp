@@ -1,6 +1,7 @@
 // Pipeline state: D3D12 -> Vulkan state, cached PSO keys, stream parsing, the compile pool, compute pipelines.
 #include "d3d12/vk/device.h"
 #include "diag/pipeline_stats.h"
+#include "os/clock.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -679,11 +680,11 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
     }
     if (sw::get(sw::REPORTS)) {  // DEBUG: compute pipeline creation progress during boot.
         static std::atomic<std::uint64_t> created{0};
-        static const ULONGLONG first = GetTickCount64();
+        static const ULONGLONG first = rt::os::tick_ms();
         const std::uint64_t n = created.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n % 250 == 0)
             BT_DEBUG("d3d12", "%llu compute pipelines created in %.1f s\n",
-                         static_cast<unsigned long long>(n), double(GetTickCount64() - first) / 1000.0);
+                         static_cast<unsigned long long>(n), double(rt::os::tick_ms() - first) / 1000.0);
     }
     if (!library->module_present(*entry)) {  // its first bytes, once per module
         BT_DEBUG("d3d12", "%s.spv is missing or not SPIR-V\n", entry->name.c_str());
@@ -728,7 +729,7 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
             VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size = required_size;
             size.pNext = nullptr;
             if (info.stage.pNext == size_here) info.stage.pNext = &size;
-            const ULONGLONG start = GetTickCount64();
+            const ULONGLONG start = rt::os::tick_ms();
             const std::uint64_t compile_id = bootytrap::stats::compile_started(shown.c_str());
             VkPipeline built = VK_NULL_HANDLE;
             const auto words = library->spirv_shared(*entry);
@@ -744,7 +745,7 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
                 if (stats) bootytrap::pipeline_stats::report(dev, built, shown);
                 destroy_module(dev, info.stage.module, nullptr);
             }
-            const ULONGLONG took = GetTickCount64() - start;
+            const ULONGLONG took = rt::os::tick_ms() - start;
             bootytrap::stats::compile_finished(compile_id);
             if (took > 2000 || !built)
                 BT_INFO("d3d12", "compute pipeline %s compiled in %llu ms%s\n", name.c_str(),

@@ -28,6 +28,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "memory/xmem_gpu.h"
+#include "os/lock.h"
 
 namespace bootytrap::pool_writes {
 
@@ -45,7 +46,7 @@ struct Page {
 inline constexpr std::size_t kViewPages = std::size_t(1) << 19;  // 32 GiB of view
 
 struct Pool {
-    SRWLOCK lock = SRWLOCK_INIT;
+    rt::os::SharedLock lock;
     const std::uint8_t* image = nullptr;
     std::unique_ptr<std::atomic<std::uint16_t>[]> needed{new std::atomic<std::uint16_t>[kViewPages]()};
     std::unordered_map<std::uint32_t, Page> pages;  // by page index in the views
@@ -61,8 +62,8 @@ inline Pool& pool() {
 
 struct Locked {
     Pool& p;
-    explicit Locked(Pool& pool) : p(pool) { AcquireSRWLockExclusive(&p.lock); }
-    ~Locked() { ReleaseSRWLockExclusive(&p.lock); }
+    explicit Locked(Pool& pool) : p(pool) { p.lock.lock(); }
+    ~Locked() { p.lock.unlock(); }
     Locked(const Locked&) = delete;
     Locked& operator=(const Locked&) = delete;
 };

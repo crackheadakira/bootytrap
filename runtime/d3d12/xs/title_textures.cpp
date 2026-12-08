@@ -9,6 +9,7 @@
 #include <cstring>
 #include <atomic>
 #include <unordered_set>
+#include "os/clock.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -220,7 +221,7 @@ void retire_entry(TitleTextureList::iterator it, const char* why, std::uint64_t 
         g_retired_textures.push_back({t.resource,
                                       bootytrap::stats::present_x.count.load(std::memory_order_relaxed) + kRetireAfterPresents,
                                       bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed) + kRetireAfterExecutes,
-                                      GetTickCount64() + kRetireAfterMs, t.va});
+                                      rt::os::tick_ms() + kRetireAfterMs, t.va});
     static const bool log_retire = sw::get(sw::LOG_TITLE_TARGETS);
     {
         // DEBUG: the title's descriptor slot still holds this texture's T# (word 0: image address >> 8): retired while
@@ -334,7 +335,7 @@ void forget_block(std::uint64_t block) {
 void release_retired_textures() {
     const std::uint64_t now = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
     const std::uint64_t executes = bootytrap::stats::execute_lists.count.load(std::memory_order_relaxed);
-    const std::uint64_t ms = GetTickCount64();
+    const std::uint64_t ms = rt::os::tick_ms();
     std::vector<ID3D12Resource*> release;
     std::vector<std::tuple<ID3D12Resource*, ID3D12Resource*, std::uint64_t>> aliases;  // (old, replacement, va)
     static const bool alias_keys = sw::get(sw::RETIRED_KEYS_ALIAS);
@@ -533,9 +534,9 @@ bool make_title_texture_ready(TitleTexture& t, Holes* holes = nullptr, bool asyn
         upload_title_texture(t);
     }
     // DEBUG: a texture that had to wait
-    if (t.made_ms && GetTickCount64() - t.made_ms > 1000 && sw::get(sw::REPORTS)) {
+    if (t.made_ms && rt::os::tick_ms() - t.made_ms > 1000 && sw::get(sw::REPORTS)) {
         BT_DEBUG_FIRST(40, "d3d12_xs", "title texture ready after %.1f s: slot %u at 0x%llx %llux%u format %u mips %u",
-                     double(GetTickCount64() - t.made_ms) / 1000.0, t.origin, (unsigned long long)t.va,
+                     double(rt::os::tick_ms() - t.made_ms) / 1000.0, t.origin, (unsigned long long)t.va,
                      (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.Format), t.desc.MipLevels);
     }
     return true;
@@ -574,7 +575,7 @@ TitleTexture make_title_texture(std::uint64_t va, std::uint64_t size, const D3D1
             t.sparse = total != 0;
         }
     }
-    t.made_ms = GetTickCount64();
+    t.made_ms = rt::os::tick_ms();
     make_title_texture_ready(t, nullptr, true);
     return t;
 }
@@ -586,7 +587,7 @@ TitleTexture make_in_place_texture(std::uint64_t va, const D3D12_RESOURCE_DESC& 
     t.swizzle = swizzle;
     t.in_place = true;
     t.ready = true;
-    t.made_ms = GetTickCount64();
+    t.made_ms = rt::os::tick_ms();
     return t;
 }
 
@@ -835,7 +836,7 @@ void refresh_title_textures() {
     std::lock_guard lock(g_title_textures_mutex);
     // Textures still waiting for their pages are looked at every 250 ms, not at every submit.
     static ULONGLONG polled = 0;
-    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG now = rt::os::tick_ms();
     const bool poll = now - polled >= 250;
     if (poll) polled = now;
     Holes holes;

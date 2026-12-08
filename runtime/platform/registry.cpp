@@ -16,6 +16,7 @@
 #include "diag/startup_trace.h"
 #include "core/log.h"
 #include "core/switches.h"
+#include "os/text.h"
 
 namespace rt::shims {
 namespace {
@@ -359,9 +360,7 @@ std::string module_offset(uint64_t address) {
         const wchar_t* slash = std::wcsrchr(path, L'\\');
         const wchar_t* file = slash ? slash + 1 : path;
         const int wlen = len ? static_cast<int>(path + len - file) : 0;
-        const int bytes = wlen > 0 ? WideCharToMultiByte(CP_UTF8, 0, file, wlen, nullptr, 0, nullptr, nullptr) : 0;
-        std::string name(bytes > 0 ? bytes : 0, '\0');
-        if (bytes > 0) WideCharToMultiByte(CP_UTF8, 0, file, wlen, name.data(), bytes, nullptr, nullptr);
+        const std::string name = rt::os::utf8(std::wstring_view(file, std::size_t(wlen)));
         std::snprintf(b, sizeof b, "+0x%llx", static_cast<unsigned long long>(address - reinterpret_cast<uint64_t>(host)));
         return "host:" + name + b;
     }

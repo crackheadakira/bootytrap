@@ -15,6 +15,7 @@
 
 #include "core/log.h"
 #include "core/switches.h"
+#include "os/clock.h"
 
 namespace bootytrap::copy_heaps {
 
@@ -100,7 +101,7 @@ inline void report_locked(State& s, const Region (&r)[kRegions], std::uint64_t n
 }
 
 inline void maybe_report_locked(State& s, const Region (&r)[kRegions]) {
-    const std::uint64_t now = GetTickCount64();
+    const std::uint64_t now = rt::os::tick_ms();
     if (!s.last_report) s.last_report = now;
     if (now - s.last_report >= 5000) report_locked(s, r, now);
 }

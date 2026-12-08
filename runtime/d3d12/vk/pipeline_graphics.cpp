@@ -5,6 +5,7 @@
 #include <unordered_set>
 #include "d3d12/vk/device.h"
 #include "diag/pipeline_stats.h"
+#include "os/clock.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -936,12 +937,12 @@ VkPipeline PipelineState::link_formats(const std::vector<VkFormat>& colors, VkFo
         info.layout = graphics_.layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
         const DeviceState::PipelineCacheRef cache = device_.lease_pipeline_cache();
-        const ULONGLONG start = GetTickCount64();
+        const ULONGLONG start = rt::os::tick_ms();
         const std::uint64_t compile_id = bootytrap::stats::compile_started(name.c_str());
         if (vk.vkCreateGraphicsPipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
             pipeline = VK_NULL_HANDLE;
         bootytrap::stats::compile_finished(compile_id);
-        if (const ULONGLONG took = GetTickCount64() - start; took > 2000)
+        if (const ULONGLONG took = rt::os::tick_ms() - start; took > 2000)
             BT_INFO("d3d12", "%s %s library compiled in %llu ms\n", name.c_str(), what, (unsigned long long)took);
         return pipeline;
     };
@@ -1388,14 +1389,14 @@ VkPipeline PipelineState::build_formats(const std::vector<VkFormat>& colors, VkF
         std::string name = "graphics";
         for (const Recipe::Code& code : r.codes)
             if (code.entry) name += " " + code.entry->name;
-        const ULONGLONG start = GetTickCount64();
+        const ULONGLONG start = rt::os::tick_ms();
         const std::uint64_t compile_id = bootytrap::stats::compile_started(name.c_str());
         const bool stats = bootytrap::pipeline_stats::want(name, info.flags);
         if (vk.vkCreateGraphicsPipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
             pipeline = VK_NULL_HANDLE;
         if (stats) bootytrap::pipeline_stats::report(dev, pipeline, name);
         bootytrap::stats::compile_finished(compile_id);
-        if (const ULONGLONG took = GetTickCount64() - start; took > 2000)
+        if (const ULONGLONG took = rt::os::tick_ms() - start; took > 2000)
             BT_INFO("d3d12", "%s pipeline compiled in %llu ms\n", name.c_str(), (unsigned long long)took);
     }
     destroy_modules();

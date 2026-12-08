@@ -1,5 +1,8 @@
 // Queue, fence and allocator proxies, frame events and the pacer, the fence mirror and the queue's PresentX.
 #include "d3d12/xs/proxy.h"
+#include "os/clock.h"
+#include "os/lock.h"
+#include "os/thread.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -24,15 +27,15 @@ bool supports_iid(IUnknown* real, REFIID iid) {
 // logged once per interface (the first 32 of them), so a title that stops after such a refusal shows what it asked
 // for. Also reached from wrap_child, for the interface a title creates a queue or fence as.
 void log_refused_iid(const char* kind, const IID& iid) {
-    static SRWLOCK lock = SRWLOCK_INIT;
+    static rt::os::SharedLock lock;
     static IID seen[32];
     static unsigned count = 0;
-    AcquireSRWLockExclusive(&lock);
+    lock.lock();
     bool known = false;
     for (unsigned i = 0; i < count && !known; ++i) known = IsEqualIID(seen[i], iid) != 0;
     const bool log = !known && count < std::size(seen);
     if (log) seen[count++] = iid;
-    ReleaseSRWLockExclusive(&lock);
+    lock.unlock();
     if (!log) return;
     BT_INFO("d3d12_xs", "%s proxy refuses {%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}, which the real "
                  "object implements; E_NOINTERFACE\n",
@@ -148,13 +151,11 @@ HRESULT xs_get_frame_statistics(std::uint64_t token, std::uint32_t types, UINT* 
         *count = n;
         return n ? S_OK : S_FALSE;
     }
-    LARGE_INTEGER qpc, frequency;
-    QueryPerformanceCounter(&qpc);
-    QueryPerformanceFrequency(&frequency);
+    const std::int64_t qpc = rt::os::qpc(), frequency = rt::os::qpc_frequency();
     const std::uint64_t now_us = device_pacer().now_us();
     const auto to_qpc = [&](std::uint64_t us) {
-        const double back = double(now_us > us ? now_us - us : 0) * double(frequency.QuadPart) / 1e6;
-        return std::uint64_t(double(qpc.QuadPart) - back);
+        const double back = double(now_us > us ? now_us - us : 0) * double(frequency) / 1e6;
+        return std::uint64_t(double(qpc) - back);
     };
     const UINT written = std::min<UINT>(n, *count);
     for (UINT i = 0; i < written; ++i) {
@@ -235,7 +236,7 @@ DWORD WINAPI fence_mirror_thread(void* param) {
         m->value.store(v, std::memory_order_release);
         if (v == UINT64_MAX) return 0;
         if (SUCCEEDED(m->fence->SetEventOnCompletion(v + 1, m->event))) WaitForSingleObject(m->event, 100);
-        else Sleep(1);
+        else rt::os::sleep_ms(1);
     }
 }
 
@@ -251,7 +252,7 @@ std::uint64_t* fence_value_address(ChildProxy* self) {
     m->fence = fence;
     m->value.store(fence->GetCompletedValue(), std::memory_order_relaxed);
     m->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (HANDLE t = CreateThread(nullptr, 0, fence_mirror_thread, m, 0, nullptr)) CloseHandle(t);
+    rt::os::start_thread([m] { fence_mirror_thread(m); });
     mirrors.emplace(self, m);
     BT_INFO("d3d12_xs", "fence slot 12: value address %p for fence %p (mirror #%zu)\n",
                  static_cast<void*>(&m->value), static_cast<void*>(self), mirrors.size());

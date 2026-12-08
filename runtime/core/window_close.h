@@ -11,6 +11,7 @@
 
 #include "core/log.h"
 #include "core/process_shim.h"
+#include "os/clock.h"
 
 namespace bootytrap::window_close {
 
@@ -51,7 +52,7 @@ inline void install() {
     std::thread([] {
         for (;;) {
             EnumWindows(&visit, 0);
-            Sleep(500);
+            rt::os::sleep_ms(500);
         }
     }).detach();
 }

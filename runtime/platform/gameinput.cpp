@@ -55,6 +55,7 @@
 #include "core/shims.h"
 #include "core/log.h"
 #include "core/switches.h"
+#include "os/clock.h"
 
 using namespace gi;
 
@@ -86,10 +87,8 @@ constexpr float kMotionSensorRate = 250.0f;      // requested sample rate; the d
 constexpr uint64_t kMotionReadingUs = 8'000;     // a motion pad streams readings at ~125 Hz so the history stays sane
 
 uint64_t now_us() {
-    static const LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<uint64_t>(c.QuadPart / freq.QuadPart * 1'000'000 + c.QuadPart % freq.QuadPart * 1'000'000 / freq.QuadPart);
+    const int64_t c = rt::os::qpc(), f = rt::os::qpc_frequency();
+    return static_cast<uint64_t>(c / f * 1'000'000 + c % f * 1'000'000 / f);
 }
 
 // Release for objects the shim keeps for the process: the count never drops below one, so they are never freed.
@@ -1061,8 +1060,8 @@ std::uint32_t scripted_buttons() {
         return out;
     }();
     if (presses.empty()) return 0;
-    static const ULONGLONG start = GetTickCount64();
-    const ULONGLONG now = GetTickCount64() - start;
+    static const ULONGLONG start = rt::os::tick_ms();
+    const ULONGLONG now = rt::os::tick_ms() - start;
     std::uint32_t mask = 0;
     for (const Press& p : presses) {
         if (now < p.at_ms || now >= p.at_ms + 200) continue;
@@ -2177,7 +2176,7 @@ void poll_thread() {
     for (;;) {
         poll_and_deliver();
         if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
-        else Sleep(1);
+        else rt::os::sleep_ms(1);
     }
 }
 

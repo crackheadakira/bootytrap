@@ -27,6 +27,7 @@
 #include "core/log.h"
 #include "core/shims.h"
 #include "core/switches.h"
+#include "os/lock.h"
 
 namespace bootytrap::pool_access {
 
@@ -54,7 +55,7 @@ struct Site {
 };
 
 struct Pool {
-    SRWLOCK lock = SRWLOCK_INIT;
+    rt::os::SharedLock lock;
     std::uint64_t touched_granule = 0, touched_whole = 0;  // game touches of guarded pages, by the page's kind
     std::uintptr_t game_lo = 0, game_hi = 0, rt_lo = 0, rt_hi = 0;
     std::unordered_map<std::uint32_t, Page> pages;  // by page index in the views
@@ -73,12 +74,12 @@ inline thread_local bool t_holding = false;
 struct Locked {
     Pool& p;
     explicit Locked(Pool& pool) : p(pool) {
-        AcquireSRWLockExclusive(&p.lock);
+        p.lock.lock();
         t_holding = true;
     }
     ~Locked() {
         t_holding = false;
-        ReleaseSRWLockExclusive(&p.lock);
+        p.lock.unlock();
     }
     Locked(const Locked&) = delete;
     Locked& operator=(const Locked&) = delete;
@@ -167,10 +168,10 @@ inline LONG CALLBACK handle_fault(EXCEPTION_POINTERS* info) {
     const std::uint32_t index = std::uint32_t((at - cpu) / kPage);
     {
         // Seen without the lock first: attributing a fault takes the loader's lookups, which must not run under it
-        AcquireSRWLockShared(&p.lock);
+        p.lock.lock_shared();
         const auto it = p.pages.find(index);
         const bool ours = it != p.pages.end() && it->second.state == State::guarded;
-        ReleaseSRWLockShared(&p.lock);
+        p.lock.unlock_shared();
         if (!ours) return EXCEPTION_CONTINUE_SEARCH;
     }
     const Who w = who(p, *info->ContextRecord);

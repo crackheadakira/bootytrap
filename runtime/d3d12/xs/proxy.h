@@ -4,6 +4,7 @@
 
 #include "d3d12/xs/list_probe.h"
 #include "diag/submit_timeline.h"
+#include "os/clock.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -73,7 +74,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         if (sw::get(sw::REPORTS)) {  // DEBUG: presents every 2 s, next to the compile-wait line
             static std::atomic<ULONGLONG> last{0};
             static std::atomic<std::uint64_t> at_last{0};
-            const ULONGLONG now = GetTickCount64();
+            const ULONGLONG now = rt::os::tick_ms();
             ULONGLONG before = last.load();
             const std::uint64_t count = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
             if (now - before >= 2000 && last.compare_exchange_strong(before, now)) {
@@ -84,13 +85,13 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         }
         if (sw::get(sw::REPORTS)) {  // DEBUG: the layer's device memory every 5 s (memory/memory_report.h)
             static std::atomic<ULONGLONG> last{0};
-            const ULONGLONG now = GetTickCount64();
+            const ULONGLONG now = rt::os::tick_ms();
             ULONGLONG before = last.load();
             if (now - before >= 5000 && last.compare_exchange_strong(before, now)) bootytrap::memory_report::report();
         }
         if (sw::get(sw::RESIDENCY_REPORT)) {  // DEBUG: BOOTYTRAP_RESIDENCY_REPORT=1, every 10 s (sparse_gpu_va.md 6)
             static std::atomic<ULONGLONG> last{0};
-            const ULONGLONG now = GetTickCount64();
+            const ULONGLONG now = rt::os::tick_ms();
             ULONGLONG before = last.load();
             if (now - before >= 10000 && last.compare_exchange_strong(before, now)) d3d12::residency_report();
         }

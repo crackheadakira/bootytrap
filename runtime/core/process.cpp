@@ -35,6 +35,8 @@
 #include "core/process_shim.h"
 #include "core/shims.h"
 #include "core/log.h"
+#include "os/clock.h"
+#include "os/text.h"
 
 namespace rt::process {
 namespace {
@@ -74,10 +76,7 @@ std::wstring quote(const std::wstring& a) {
 // UTF-8 anyway. A character the code page has no mapping for becomes the code page's default character (or a
 // best-fit one), as in the CRT, instead of failing: std::filesystem::path::string() throws there (RT-84).
 std::string narrow(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_ACP, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(n > 0 ? n - 1 : 0, '\0');
-    if (n > 1) WideCharToMultiByte(CP_ACP, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    return s;
+    return rt::os::ansi(std::wstring_view(w.c_str()));
 }
 
 [[noreturn]] void end_run(int code) {
@@ -90,7 +89,7 @@ std::string narrow(const std::wstring& w) {
         if (g_done) SetEvent(g_done);
     }
     // Park until the host's ExitProcess, not ExitThread: Wine < 11.2 can exit 0 if the two race (4a9bc42a).
-    if (running) for (;;) Sleep(INFINITE);
+    if (running) rt::os::sleep_forever();
     // The run is already over: this is game code running during host shutdown (an atexit handler the game
     // registered with the shared CRT calling exit again). Finish the process with the game's exit code; ending
     // just this thread here would make the host's last thread, and so the process, exit with `code` instead.
@@ -148,7 +147,7 @@ bool take_exit_lock() {
     DWORD owner = 0;
     if (g_exiting_thread.compare_exchange_strong(owner, self)) return true;
     if (owner != self) {
-        for (;;) Sleep(INFINITE);
+        rt::os::sleep_forever();
     }
     return false;
 }

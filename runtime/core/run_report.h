@@ -29,6 +29,7 @@
 #include "core/overlay_stats.h"
 #include "core/prof.h"
 #include "core/switches.h"
+#include "os/thread.h"
 
 namespace bootytrap::run_report {
 
@@ -272,8 +273,7 @@ inline void write_stacks_package(const char* sub, const char* reason) {
         delete a;
         return 0;
     };
-    if (HANDLE t = CreateThread(nullptr, 0, run, args, 0, nullptr)) CloseHandle(t);
-    else delete args;
+    if (!rt::os::start_thread([run, args] { run(args); })) delete args;
 }
 
 // summary.partial.json in the capture dir, for a run that ends without a package

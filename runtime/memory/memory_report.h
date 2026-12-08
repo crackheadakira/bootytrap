@@ -17,6 +17,7 @@
 
 #include "core/log.h"
 #include "core/switches.h"
+#include "os/clock.h"
 
 namespace bootytrap::memory_report {
 
@@ -132,7 +133,7 @@ inline void start_gtt_watch() {
         for (int t = 0; t < kTags; ++t)
             for (int l = 0; l < 2; ++l) last[t][l] = bytes[t][l].load();
         for (;;) {
-            Sleep(250);
+            rt::os::sleep_ms(250);
             const long long gtt = sysfs_mib("mem_info_gtt_used"), vram = sysfs_mib("mem_info_vram_used");
             std::uint64_t now[kTags][2];
             for (int t = 0; t < kTags; ++t)

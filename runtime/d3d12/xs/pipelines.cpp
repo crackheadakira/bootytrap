@@ -2,6 +2,7 @@
 #include <mutex>
 #include <set>
 #include "d3d12/xs/proxy.h"
+#include "os/text.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -159,8 +160,8 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
                     const auto code = reinterpret_cast<std::uintptr_t>(xbox_desc->kind6);
                     bootytrap::dstorage_trace::Record hit, from;
                     const auto narrow = [](const std::wstring& w) {
-                        char text[520] = {};
-                        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, text, sizeof(text) - 1, nullptr, nullptr);
+                        char text[520];
+                        rt::os::utf8_into(w.c_str(), text, sizeof(text));
                         return std::string(text);
                     };
                     if (bootytrap::dstorage_trace::find(code, hit)) {

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <mutex>
 #include <unordered_map>
+#include "os/clock.h"
 
 namespace rt::d3d12 {
 // DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
@@ -1092,7 +1093,7 @@ void warm_fspx_pipelines(DeviceState& device) {
     std::uint64_t in_flight = 0;
     unsigned running = 0;
     std::atomic<std::size_t> next{0}, done{0}, failed{0};
-    const ULONGLONG start = GetTickCount64();
+    const ULONGLONG start = rt::os::tick_ms();
     // The process's cgroup (run-game.sh's scope, MemoryMax=10G) ends it well before the machine runs out, so free
     // memory is the smaller of the two; the cgroup files through Wine's Z: drive
     std::string cgroup_dir;
@@ -1183,20 +1184,20 @@ void warm_fspx_pipelines(DeviceState& device) {
     std::vector<std::thread> pool;
     for (unsigned t = 0; t < threads; ++t) pool.emplace_back(work);
     while (done.load() < jobs.size()) {
-        Sleep(10000);
-        const double s = double(GetTickCount64() - start) / 1000.0;
+        rt::os::sleep_ms(10000);
+        const double s = double(rt::os::tick_ms() - start) / 1000.0;
         const std::size_t d = done.load();
         BT_INFO("warm", "%zu of %zu FSPX pipelines in %.0f s, %zu failed; %llu MiB free\n", d, jobs.size(), s,
                 failed.load(), (unsigned long long)(available() >> 20));
     }
     for (auto& t : pool) t.join();
     BT_INFO("warm", "%zu FSPX pipelines compiled in %.0f s, %zu failed\n", jobs.size() - failed.load(),
-            double(GetTickCount64() - start) / 1000.0, failed.load());
+            double(rt::os::tick_ms() - start) / 1000.0, failed.load());
     if (sw::get(sw::WARM_EXIT)) {
         BT_INFO("warm", "ending the process (BOOTYTRAP_WARM_EXIT=1) after giving the shader cache 15 s\n");
         std::fflush(stdout);
         std::fflush(stderr);
-        Sleep(15000);
+        rt::os::sleep_ms(15000);
         ExitProcess(0);
     }
 }
@@ -1339,7 +1340,7 @@ void probe_fspx_dispatch(DeviceState& device) {
     submit.pSignalSemaphores = &done;
     BT_INFO("probe", "%s: dispatching %ux%ux%u groups (heap 0x%llx, %s)\n", entry->name.c_str(), groups[0], groups[1],
             groups[2], (unsigned long long)data.heap_base, uses_set ? "bindless set bound" : "no set");
-    const ULONGLONG start = GetTickCount64();
+    const ULONGLONG start = rt::os::tick_ms();
     VkResult r = vk.vkQueueSubmit(device.info.queue, 1, &submit, VK_NULL_HANDLE);
     if (r == VK_SUCCESS) {
         VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
@@ -1348,7 +1349,7 @@ void probe_fspx_dispatch(DeviceState& device) {
         wait.pValues = &one;
         r = vk.vkWaitSemaphores(dev, &wait, 10ull * 1000 * 1000 * 1000);
     }
-    const ULONGLONG took = GetTickCount64() - start;
+    const ULONGLONG took = rt::os::tick_ms() - start;
     if (r == VK_SUCCESS)
         BT_INFO("probe", "%s: finished in %llu ms\n", entry->name.c_str(), (unsigned long long)took);
     else
@@ -1459,15 +1460,15 @@ void probe_spin_dispatch(DeviceState& device) {
     wait.semaphoreCount = 1;
     wait.pSemaphores = &done;
     wait.pValues = &one;
-    Sleep(1500);
+    rt::os::sleep_ms(1500);
     const bool early = vk.vkWaitSemaphores(dev, &wait, 0) == VK_SUCCESS;
     BT_WARN("probe", "spin: list 0 has not finished, at command 0 (spinning on purpose%s, the flag is set at 5 s)\n",
             early ? "; but it already finished" : "");
-    Sleep(3500);
+    rt::os::sleep_ms(3500);
     flag[0] = 1;
     const VkResult r = vk.vkWaitSemaphores(dev, &wait, 3ull * 1000 * 1000 * 1000);
     BT_INFO("probe", "spin: %s after the flag was set\n", r == VK_SUCCESS ? "finished" : "NOT finished");
-    Sleep(1000);
+    rt::os::sleep_ms(1000);
     finish(r == VK_SUCCESS ? 0 : 2);
 }
 }  // namespace vkd

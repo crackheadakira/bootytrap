@@ -17,6 +17,8 @@
 #include <tuple>
 #include <vector>
 #include "core/log.h"
+#include "os/clock.h"
+#include "os/text.h"
 
 namespace rt::dxgi {
 namespace {
@@ -308,8 +310,7 @@ public:
         const std::uint32_t cur = swapchain_.current_back_buffer_index();
         if (!swapchain_.present(cur)) return E_FAIL;
         ++present_count_;
-        LARGE_INTEGER qpc{};
-        if (QueryPerformanceCounter(&qpc)) last_present_qpc_.store(qpc.QuadPart, std::memory_order_relaxed);
+        last_present_qpc_.store(rt::os::qpc(), std::memory_order_relaxed);
         std::uint32_t next = 0;
         if (!swapchain_.acquire_next_image(next)) return E_FAIL;
         if (waitable_) ReleaseSemaphore(waitable_, 1, nullptr);
@@ -873,7 +874,7 @@ void wait_for_vblank() {
         return mod ? reinterpret_cast<DwmFlushFn>(GetProcAddress(mod, "DwmFlush")) : nullptr;
     }();
     if (dwm_flush && SUCCEEDED(dwm_flush())) return;
-    Sleep(16);
+    rt::os::sleep_ms(16);
 }
 
 // Win32/DXGI-backed IDXGIOutput6 reporting desktop monitor descriptors and display modes.
@@ -951,8 +952,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* stats) override {
         if (!stats) return DXGI_ERROR_INVALID_CALL;
         std::memset(stats, 0, sizeof(*stats));
-        LARGE_INTEGER qpc{};
-        if (QueryPerformanceCounter(&qpc)) stats->SyncQPCTime = qpc;
+        stats->SyncQPCTime.QuadPart = rt::os::qpc();
         return S_OK;
     }
 
@@ -1280,9 +1280,10 @@ private:
             got_props = true;
         }
         if (got_props) {
-            MultiByteToWideChar(CP_UTF8, 0, props.deviceName, -1, desc_.Description,
-                                static_cast<int>(std::size(desc_.Description) - 1));
-            desc_.Description[std::size(desc_.Description) - 1] = L'\0';
+            const std::wstring name = rt::os::wide(props.deviceName);
+            const std::size_t chars = std::min(name.size(), std::size(desc_.Description) - 1);
+            std::copy_n(name.data(), chars, desc_.Description);
+            desc_.Description[chars] = L'\0';
             desc_.VendorId = props.vendorID;
             desc_.DeviceId = props.deviceID;
             desc_.Revision = props.driverVersion;

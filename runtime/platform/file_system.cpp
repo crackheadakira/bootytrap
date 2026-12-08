@@ -47,6 +47,7 @@
 #include "diag/pool_access.h"
 #include "memory/pool_writes.h"
 #include "memory/write_tracker.h"
+#include "os/text.h"
 
 namespace rt::fs {
 namespace {
@@ -91,21 +92,17 @@ bool same_name(const wchar_t* a, const wchar_t* b) { return _wcsicmp(a, b) == 0;
 // handled as wide strings everywhere else.
 std::wstring widen_ansi(const char* s) {
     if (!s) return {};
-    const int n = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
-    if (n <= 1) return {};
-    std::wstring w(static_cast<size_t>(n - 1), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, s, -1, w.data(), n);
-    return w;
+    return rt::os::wide_from_ansi(s);
 }
 
 void narrow_ansi(const std::wstring& wide, char* out, size_t capacity) {
     if (capacity == 0) return;
-    const int n = WideCharToMultiByte(CP_ACP, 0, wide.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1 || static_cast<size_t>(n) > capacity) {
+    const std::string s = rt::os::ansi(std::wstring_view(wide.c_str()));
+    if (s.empty() || s.size() + 1 > capacity) {
         out[0] = '\0';
         return;
     }
-    WideCharToMultiByte(CP_ACP, 0, wide.c_str(), -1, out, static_cast<int>(capacity), nullptr, nullptr);
+    std::memcpy(out, s.c_str(), s.size() + 1);
 }
 
 enum class Parsed { Host, Console, Refused };
@@ -648,11 +645,7 @@ void note_open_failure(const char* api, LPCWSTR name, DWORD error, const void* c
     if (!rt::startup_trace::enabled()) return;
     static std::atomic<int> left{256};
     if (left.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
-    std::string utf8;
-    if (const int n = WideCharToMultiByte(CP_UTF8, 0, name, -1, nullptr, 0, nullptr, nullptr); n > 1) {
-        utf8.resize(static_cast<size_t>(n) - 1);
-        WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8.data(), n, nullptr, nullptr);
-    }
+    const std::string utf8 = rt::os::utf8(name);
     rt::startup_trace::event(
         "file_open_failed",
         std::string("\"api\":\"") + api + "\",\"path\":" + rt::startup_trace::quote(utf8) +
