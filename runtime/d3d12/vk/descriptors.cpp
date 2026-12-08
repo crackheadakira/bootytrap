@@ -1233,6 +1233,17 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource* resource
     using bootytrap::gfx10::ImageType;
     if (!destination.ptr) return;
     std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);
+    // An acceleration structure's view names no resource, only the structure's GPU VA. The console's descriptor is
+    // that VA in its first quadword: the RT shaders take the BVH base from bits 8..39 and the root node as VA >> 8
+    // (rt3: left zero, every ray skipped traversal and read as a miss, so interiors lit as open sky)
+    if (!resource && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        const UINT64 va = desc->RaytracingAccelerationStructure.Location;
+        std::memcpy(reinterpret_cast<void*>(destination.ptr), &va, sizeof(va));
+        note_acceleration_structure_view(va);
+        BT_INFO_FIRST(4, "d3d12", "acceleration-structure view: VA 0x%llx\n", static_cast<unsigned long long>(va));
+        if (va & 0xff) log_once("acceleration-structure view VA not 256-byte aligned; low bits", int(va & 0xff));
+        return;
+    }
     const Resource* r = Resource::from<Resource>(resource);
     if (!r) {
         if (resource) stub("ID3D12Device::CreateShaderResourceView(resource from another device)");

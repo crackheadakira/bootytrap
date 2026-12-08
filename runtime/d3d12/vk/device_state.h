@@ -738,6 +738,8 @@ void copy_snapshot_record(std::uint64_t src, std::uint64_t dst, std::uint64_t si
 void bvh_snapshot_check(bool stalled);
 }  // namespace vkd
 void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline);
+// DEBUG: the GPU VAs acceleration-structure views name (CreateShaderResourceView), saved whole by a hang dump
+void note_acceleration_structure_view(std::uint64_t va);
 void serve_capture_images(const std::string& dir, const std::vector<std::uint32_t>& values);
 
 bool diag_read_placed_title(std::uint64_t va, void* out, std::size_t bytes, std::uint64_t* heap_va, std::uint64_t* heap_bytes,

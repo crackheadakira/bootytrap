@@ -2,6 +2,9 @@
 #include "d3d12/vk/device.h"
 #include "memory/descriptor_read.h"
 #include "diag/pipeline_stats.h"
+#include <algorithm>
+#include <mutex>
+#include <unordered_map>
 
 namespace rt::d3d12 {
 // DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
@@ -63,10 +66,21 @@ void serve_capture_images(const std::string& dir, const std::vector<std::uint32_
     std::fclose(index);
 }
 
+namespace {
+std::mutex g_as_views_mutex;
+std::vector<std::uint64_t> g_as_views;
+}  // namespace
+
+void note_acceleration_structure_view(std::uint64_t va) {
+    if (!va) return;
+    std::lock_guard lock(g_as_views_mutex);
+    if (std::find(g_as_views.begin(), g_as_views.end(), va) == g_as_views.end() && g_as_views.size() < 64)
+        g_as_views.push_back(va);
+}
+
 void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) {
     DeviceState* state = g_arena_state;
     if (!state || !state->context) return;
-    std::lock_guard lock(state->context->submit_mutex());
     // Files for an offline replay of the dispatch: dispatch.txt, and the GPU's view of every table and buffer read.
     std::string dir;
     if (const std::string& c = sw::get(sw::CAPTURE_DIR); !c.empty()) {
@@ -93,47 +107,50 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         }
         return where;
     };
-    for (const auto& [t, bytes] : snaps) {
-        std::vector<std::uint8_t> now(bytes.size()), title(bytes.size());
-        state->diag_view(t.va, reinterpret_cast<std::uint32_t*>(now.data()), reinterpret_cast<std::uint32_t*>(title.data()),
-                         now.size());
-        std::uint64_t differ = 0, first = ~0ull;
-        for (std::size_t w = 0; w + 4 <= bytes.size(); w += 4)
-            if (std::memcmp(bytes.data() + w, now.data() + w, 4)) {
-                if (first == ~0ull) first = w;
-                ++differ;
-            }
-        char at[32] = "";
-        if (first != ~0ull) std::snprintf(at, sizeof at, ", first at +0x%llx", (unsigned long long)first);
-        BT_WARN("gpu markers", "table 0x%llx + 0x%llx snapshot before the dispatch: %llu dwords differ from now%s\n",
-                (unsigned long long)t.va, (unsigned long long)t.bytes, (unsigned long long)differ, at);
+    if (index) {
+        std::fprintf(index, "shader %s\nheap_base 0x%llx\ncode_base 0x%llx\nuser_sgprs", info.shader.c_str(),
+                     (unsigned long long)state->arena.address, (unsigned long long)info.code_base);
+        for (int i = 0; i < 32; ++i) std::fprintf(index, " %08x", user_data[i]);
+        std::fprintf(index, "\n");
+        std::fflush(index);
     }
-    // An indirect dispatch (ExecuteIndirect; z = ~0) names its arguments' address: the first record's group counts,
-    // as the GPU sees them
+    std::uint64_t saved_bytes = 0;
+    std::unordered_map<std::uint64_t, std::uint64_t> priority_ranges;
+    // A device loss can end the process before the descriptor scan finishes. Write the retained GPU
+    // snapshots directly, before any live readback of tables, BVHs, or the bindless hash table.
+    if (index) {
+        for (const auto& [t, bytes] : snaps) {
+            char name[64];
+            std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)t.va);
+            if (std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb")) {
+                const bool complete = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+                if (std::fclose(f) == 0 && complete) {
+                    priority_ranges[t.va] = bytes.size();
+                    saved_bytes += bytes.size();
+                    std::fprintf(index, "range %011llx %llx %s pre-dispatch table snapshot\n",
+                                 (unsigned long long)t.va, (unsigned long long)bytes.size(), name);
+                    std::fflush(index);
+                }
+            }
+        }
+    }
+
+    std::lock_guard lock(state->context->submit_mutex());
+    state->addr_check_report("hang");
+    // ExecuteIndirect stores the argument address in place of its group counts.
     const bool indirect = user_data[34] == ~0u;
     const std::uint64_t argument_va = indirect ? user_data[32] | (std::uint64_t(user_data[33]) << 32) : 0;
     std::uint32_t groups[3] = {user_data[32], user_data[33], user_data[34]};
-    if (indirect) {
-        std::uint32_t gpu[4] = {}, cpu[4] = {};
-        view(argument_va, gpu, cpu, 12);
-        std::copy(gpu, gpu + 3, groups);
-    }
     if (index) {
-        std::fprintf(index, "shader %s\ngroups %u %u %u\nheap_base 0x%llx\ncode_base 0x%llx\nuser_sgprs", info.shader.c_str(),
-                     groups[0], groups[1], groups[2],
-                     (unsigned long long)state->context->heap_base(), (unsigned long long)info.code_base);
-        for (int i = 0; i < 32; ++i) std::fprintf(index, " %08x", user_data[i]);
-        std::fprintf(index, "\n");
-    }
-    // The bindless set's descriptor hash table (set 0, binding 2), which a shader that samples or loads images reads to
-    // turn a T# into an index: gpu_hang_replay binds it there
-    if (index && state->bindless) {
-        const std::vector<std::uint8_t> table = state->bindless->table_bytes();
-        if (std::FILE* f = std::fopen((dir + "\\set0_binding2.bin").c_str(), "wb")) {
-            std::fwrite(table.data(), 1, table.size(), f);
-            std::fclose(f);
-            std::fprintf(index, "buffer 0 2 set0_binding2.bin\n");
+        if (indirect) {
+            std::fprintf(index, "indirect %011llx\n", (unsigned long long)argument_va);
+            std::fflush(index);
+            std::uint32_t gpu[4] = {}, cpu[4] = {};
+            view(argument_va, gpu, cpu, 12);
+            std::copy(gpu, gpu + 3, groups);
         }
+        std::fprintf(index, "groups %u %u %u\n", groups[0], groups[1], groups[2]);
+        std::fflush(index);
     }
     // 64 KiB pages that 64-bit title addresses in the saved ranges point at, with the address's offset in its range:
     // saved after the ranges, nearest the start of a range first (sp114: an argument array's pointers at +0x18 lost
@@ -152,7 +169,6 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     const std::uint64_t range_cap =
         std::strncmp(bootytrap::gpu_markers::dump_folder, "dispatch-capture", 16) == 0 ? std::uint64_t(256) << 20 : 4u << 20;
     // And no more than 3 GiB in all: e8 wrote 6.9 GB, most of it descriptor-shaped junk naming unbacked arena
-    std::uint64_t saved_bytes = 0;
     const std::uint64_t total_cap = std::uint64_t(3) << 30;
     // How many nested buffers and pointed pages: a capture takes them all (a BVH build reads its geometry through
     // pointers, g1: 2,953 pages named, 256 saved), a hang dump the closest
@@ -161,6 +177,8 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     const auto save_now = [&](std::uint64_t va, std::uint64_t bytes, bool follow) {
         if (!index || !bytes) return;
         bytes = std::min<std::uint64_t>(bytes, range_cap);
+        if (const auto saved = priority_ranges.find(va); saved != priority_ranges.end() && saved->second >= bytes)
+            return;
         if (saved_bytes + bytes > total_cap) {
             std::fprintf(index, "skipped %011llx %llx (the dump's 3 GiB cap)\n", (unsigned long long)va,
                          (unsigned long long)bytes);
@@ -209,9 +227,83 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
                      sources.c_str());
         std::fflush(index);
     };
-    if (indirect) {
-        if (index) std::fprintf(index, "indirect %011llx\n", (unsigned long long)argument_va);
-        save_now(argument_va, 0x1000, false);
+    if (index) {
+        if (info.shader.find("_CS_RaytracingResolve_") != std::string::npos) {
+            // The common material resolve path reads a 116-byte record through s4+0x480, then
+            // indexes a V# in the table rooted at s10. Preserve them ahead of unrelated buffers.
+            constexpr std::uint64_t indexed_bytes = 0x10000;
+            const std::uint64_t indexed_table = user_data[10];
+            if (indexed_table >= 0x10000 && indexed_table % 16 == 0)
+                save_now(indexed_table, indexed_bytes, true);
+            const std::uint64_t shared_table = user_data[4];
+            if (shared_table >= 0x10000 && shared_table % 16 == 0) {
+                std::uint32_t desc[4]{}, title[4]{};
+                view(shared_table + 0x480, desc, title, sizeof(desc));
+                const std::uint64_t base = desc[0] | (std::uint64_t(desc[1] & 0xffff) << 32);
+                if (base && ((desc[1] >> 16) & 0x3fff) == 116 && (desc[3] & 0xfff) == 0xfac)
+                    save_now(base, 116ull * std::min(desc[2], 16384u), true);
+            }
+        }
+    }
+    if (indirect) save_now(argument_va, 0x1000, false);
+    // DEBUG: every top-level BVH an acceleration-structure view names, whole as the header sizes it (64 bytes per
+    // unit past the header, at most 4 MiB): the RT passes read their headers, roots and parent tables from these
+    {
+        std::vector<std::uint64_t> views;
+        {
+            std::lock_guard lock(g_as_views_mutex);
+            views = g_as_views;
+        }
+        for (const std::uint64_t va : views) {
+            std::uint32_t gpu[16] = {}, cpu[16] = {};
+            const std::string where = state->diag_view(va, gpu, cpu, sizeof(gpu));
+            const std::uint64_t bytes = (std::uint64_t(gpu[1]) + 1) * 64;
+            BT_WARN("gpu markers", "acceleration structure 0x%llx (%s): header %08x %08x %08x %08x, root %08x, "
+                    "words 52/56 %08x %08x, %llu bytes\n", (unsigned long long)va, where.c_str(), gpu[0], gpu[1],
+                    gpu[2], gpu[3], gpu[12], gpu[13], gpu[14], (unsigned long long)bytes);
+            if (index) {
+                const std::uint64_t n = std::min<std::uint64_t>(bytes, 4u << 20);
+                char name[64];
+                std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)va);
+                if (std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb")) {
+                    std::vector<std::uint32_t> g(DeviceState::Window::kPage / 4), c(g.size());
+                    for (std::uint64_t at = 0; at < n; at += DeviceState::Window::kPage) {
+                        const std::size_t len = std::size_t(std::min<std::uint64_t>(DeviceState::Window::kPage, n - at));
+                        state->diag_view(va + at, g.data(), c.data(), len);
+                        std::fwrite(g.data(), 1, len, f);
+                    }
+                    std::fclose(f);
+                    std::fprintf(index, "range %011llx %llx %s acceleration structure\n", (unsigned long long)va,
+                                 (unsigned long long)n, name);
+                    std::fflush(index);
+                }
+            }
+        }
+    }
+    // The bindless set's descriptor hash table (set 0, binding 2), which a shader that samples or loads images reads to
+    // turn a T# into an index: gpu_hang_replay binds it there
+    if (index && state->bindless) {
+        const std::vector<std::uint8_t> table = state->bindless->table_bytes();
+        if (std::FILE* f = std::fopen((dir + "\\set0_binding2.bin").c_str(), "wb")) {
+            std::fwrite(table.data(), 1, table.size(), f);
+            std::fclose(f);
+            std::fprintf(index, "buffer 0 2 set0_binding2.bin\n");
+        }
+    }
+    for (const auto& [t, bytes] : snaps) {
+        std::vector<std::uint8_t> now(bytes.size()), title(bytes.size());
+        state->diag_view(t.va, reinterpret_cast<std::uint32_t*>(now.data()), reinterpret_cast<std::uint32_t*>(title.data()),
+                         now.size());
+        std::uint64_t differ = 0, first = ~0ull;
+        for (std::size_t w = 0; w + 4 <= bytes.size(); w += 4)
+            if (std::memcmp(bytes.data() + w, now.data() + w, 4)) {
+                if (first == ~0ull) first = w;
+                ++differ;
+            }
+        char at[32] = "";
+        if (first != ~0ull) std::snprintf(at, sizeof at, ", first at +0x%llx", (unsigned long long)first);
+        BT_WARN("gpu markers", "table 0x%llx + 0x%llx snapshot before the dispatch: %llu dwords differ from now%s\n",
+                (unsigned long long)t.va, (unsigned long long)t.bytes, (unsigned long long)differ, at);
     }
     // Saved after the log lines, smallest first: the process ends soon after the device is lost (sp63 ended while
     // a 16 MiB range of a table the shader does not read was being copied out of VRAM).

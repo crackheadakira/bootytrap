@@ -94,6 +94,15 @@ void proxy_buffer_view_at_address(DeviceProxy* self, const D3D12_RESOURCE_DESC* 
     std::memcpy(&va, view + 0x28, sizeof(va));
     static std::atomic<unsigned> logged{0};
     const bool log = logged.fetch_add(1, std::memory_order_relaxed) < 12;
+    // An acceleration structure is a GPU VA with no resource: its view is written from the address (the null view
+    // below would clear Location, which shares the union with Buffer.FirstElement)
+    if (srv.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+        if (va) srv.RaytracingAccelerationStructure.Location = va;
+        BT_INFO_FIRST(4, "d3d12_xs", "slot 70 acceleration-structure view at 0x%llx\n",
+                      static_cast<unsigned long long>(srv.RaytracingAccelerationStructure.Location));
+        self->real->CreateShaderResourceView(nullptr, &srv, D3D12_CPU_DESCRIPTOR_HANDLE{SIZE_T(handle)});
+        return;
+    }
     if (srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER && resource_desc && va &&
         texture_view_at_address(self, *resource_desc, srv, va, handle))
         return;
