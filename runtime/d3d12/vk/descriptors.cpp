@@ -458,7 +458,61 @@ bool DeviceState::raw_write_image(std::uintptr_t slot, const bootytrap::gfx10::I
     std::memcpy(reinterpret_cast<void*>(slot), real.data(), sizeof(real));  // a null descriptor without a view
     if (!ok) {
         raw_slots.erase(slot);
+        if (std::any_of(synthetic.begin(), synthetic.end(), [](std::uint32_t word) { return word != 0; })) {
+            BT_WARN_FIRST(32, "raw image", "no RADV descriptor for T# %08x %08x %08x %08x %08x %08x %08x %08x "
+                                            "at heap slot %p; null descriptor written\n",
+                          synthetic[0], synthetic[1], synthetic[2], synthetic[3], synthetic[4], synthetic[5],
+                          synthetic[6], synthetic[7], reinterpret_cast<void*>(slot));
+        }
         return false;
+    }
+    bootytrap::gfx10::Image source_image{}, radv_image{};
+    const bool source_decoded = bootytrap::gfx10::decode(synthetic, source_image);
+    const bool radv_decoded = bootytrap::gfx10::decode(real, radv_image);
+    if (source_decoded && radv_decoded &&
+        (source_image.format != radv_image.format || source_image.type != radv_image.type ||
+         source_image.width != radv_image.width ||
+         source_image.height != radv_image.height || source_image.first_mip != radv_image.first_mip ||
+         source_image.mip_count != radv_image.mip_count || source_image.resource_mips != radv_image.resource_mips ||
+         source_image.first_layer != radv_image.first_layer || source_image.layer_count != radv_image.layer_count ||
+         source_image.swizzle != radv_image.swizzle)) {
+        BT_WARN_FIRST(32, "raw image",
+                      "T# metadata differs from RADV: format %u/%u type %u/%u size %ux%u/%ux%u mip %u+%u/%u+%u "
+                      "layers %u+%u/%u+%u "
+                      "swizzle %u/%u/%u/%u -> %u/%u/%u/%u\n",
+                      source_image.format, radv_image.format, unsigned(source_image.type), unsigned(radv_image.type),
+                      source_image.width, source_image.height,
+                      radv_image.width, radv_image.height, source_image.first_mip, source_image.mip_count,
+                      radv_image.first_mip, radv_image.mip_count, source_image.first_layer, source_image.layer_count,
+                      radv_image.first_layer, radv_image.layer_count, source_image.swizzle[0], source_image.swizzle[1],
+                      source_image.swizzle[2], source_image.swizzle[3], radv_image.swizzle[0], radv_image.swizzle[1],
+                      radv_image.swizzle[2], radv_image.swizzle[3]);
+    }
+    const std::uint64_t trace = sw::get(sw::RAW_IMAGE_TRACE);
+    if (trace) {
+        static std::atomic<std::uint64_t> traced{0};
+        if (traced.fetch_add(1, std::memory_order_relaxed) < trace) {
+            if (source_decoded && radv_decoded) {
+                BT_INFO("raw image",
+                        "T# 0x%llx format %u type %u %ux%u mip %u+%u/%u layers %u+%u swizzle %u/%u/%u/%u -> "
+                        "RADV 0x%llx format %u type %u %ux%u mip %u+%u/%u layers %u+%u swizzle %u/%u/%u/%u at %p\n",
+                        (unsigned long long)source_image.address, source_image.format, unsigned(source_image.type),
+                        source_image.width, source_image.height, source_image.first_mip, source_image.mip_count,
+                        source_image.resource_mips, source_image.first_layer, source_image.layer_count,
+                        source_image.swizzle[0], source_image.swizzle[1], source_image.swizzle[2],
+                        source_image.swizzle[3], (unsigned long long)radv_image.address, radv_image.format,
+                        unsigned(radv_image.type), radv_image.width, radv_image.height, radv_image.first_mip,
+                        radv_image.mip_count, radv_image.resource_mips, radv_image.first_layer, radv_image.layer_count,
+                        radv_image.swizzle[0], radv_image.swizzle[1], radv_image.swizzle[2], radv_image.swizzle[3],
+                        reinterpret_cast<void*>(slot));
+            } else {
+                BT_INFO("raw image", "T# %08x %08x %08x %08x %08x %08x %08x %08x -> RADV %08x %08x %08x %08x "
+                                     "%08x %08x %08x %08x at %p (decode %u/%u)\n",
+                        synthetic[0], synthetic[1], synthetic[2], synthetic[3], synthetic[4], synthetic[5],
+                        synthetic[6], synthetic[7], real[0], real[1], real[2], real[3], real[4], real[5], real[6],
+                        real[7], reinterpret_cast<void*>(slot), unsigned(source_decoded), unsigned(radv_decoded));
+            }
+        }
     }
     raw_slots[slot] = {synthetic, real, e->second.address, e->second.dimension, storage};
     raw_slot_images.emplace(e->second.address, slot);
@@ -1642,9 +1696,47 @@ void STDMETHODCALLTYPE Device::CreateSampler(const D3D12_SAMPLER_DESC* desc,
 }
 
 void Device::write_raw_sampler(const bootytrap::gfx10::SamplerWords& words, D3D12_CPU_DESCRIPTOR_HANDLE destination) {
+    if (!state_.info.raw_descriptors) return;
     bootytrap::gfx10::SamplerWords real{};
-    if (state_.info.raw_descriptors && state_.raw_sampler(words, real))
-        std::memcpy(reinterpret_cast<void*>(destination.ptr), real.data(), sizeof(real));
+    if (!state_.raw_sampler(words, real)) {
+        // CreateSampler writes the synthetic S# first. A raw-ABI shader treats those bytes as RADV's sampler
+        // descriptor, so silently leaving them in the heap turns a registration failure into incorrect sampling.
+        BT_WARN_FIRST(32, "raw sampler",
+                      "no RADV descriptor for S# %08x %08x %08x %08x at heap slot %p; synthetic bytes remain\n",
+                      words[0], words[1], words[2], words[3], reinterpret_cast<void*>(destination.ptr));
+        return;
+    }
+    const auto source = bootytrap::gfx10::decode(words);
+    const auto radv = bootytrap::gfx10::decode(real);
+    const auto is_wrap = [](bootytrap::gfx10::AddressMode mode) {
+        return mode == bootytrap::gfx10::AddressMode::wrap;
+    };
+    if (is_wrap(source.address_u) != is_wrap(radv.address_u) ||
+        is_wrap(source.address_v) != is_wrap(radv.address_v) ||
+        is_wrap(source.address_w) != is_wrap(radv.address_w)) {
+        BT_WARN_FIRST(32, "raw sampler",
+                      "S# address modes changed wrap behavior U/V/W %u/%u/%u -> RADV %u/%u/%u; descriptor %08x %08x %08x %08x\n",
+                      unsigned(source.address_u), unsigned(source.address_v), unsigned(source.address_w),
+                      unsigned(radv.address_u), unsigned(radv.address_v), unsigned(radv.address_w),
+                      real[0], real[1], real[2], real[3]);
+    }
+    const std::uint64_t trace = sw::get(sw::RAW_SAMPLER_TRACE);
+    if (trace) {
+        static std::atomic<std::uint64_t> traced{0};
+        if (traced.fetch_add(1, std::memory_order_relaxed) < trace) {
+            BT_INFO("raw sampler",
+                    "S# %08x %08x %08x %08x addr %u/%u/%u filter %u/%u/%u -> RADV %08x %08x %08x %08x "
+                    "addr %u/%u/%u filter %u/%u/%u at heap slot %p\n",
+                    words[0], words[1], words[2], words[3],
+                    unsigned(source.address_u), unsigned(source.address_v), unsigned(source.address_w),
+                    unsigned(source.mag_filter), unsigned(source.min_filter), unsigned(source.mip_filter),
+                    real[0], real[1], real[2], real[3],
+                    unsigned(radv.address_u), unsigned(radv.address_v), unsigned(radv.address_w),
+                    unsigned(radv.mag_filter), unsigned(radv.min_filter), unsigned(radv.mip_filter),
+                    reinterpret_cast<void*>(destination.ptr));
+        }
+    }
+    std::memcpy(reinterpret_cast<void*>(destination.ptr), real.data(), sizeof(real));
 }
 
 void STDMETHODCALLTYPE Device::CreateSampler2(const D3D12_SAMPLER_DESC2* desc,

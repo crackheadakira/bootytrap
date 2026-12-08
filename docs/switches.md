@@ -70,6 +70,8 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_PIPELINE_STATS` | str | unset | Pipeline name parts, \|-separated: those pipelines are created with statistics capture and the driver's per-executable statistics (registers, spills, instructions, waves) logged once each (diag/pipeline_stats.h) |
 | `BOOTYTRAP_POOL_ACCESS` | flag | `0` | Guard the streaming pool pages the title maps for both the CPU and the GPU and log which code touches them (diag/pool_access.h); a diagnostic mode only |
 | `BOOTYTRAP_POOL_ACCESS_ARM_MS` | u64 | `5000` | With POOL_ACCESS, milliseconds a page is mapped in both views before it is guarded (its loading done) |
+| `BOOTYTRAP_RAW_IMAGE_TRACE` | u64 | `0` | Log the first N raw T# to RADV image descriptor writes; missing views and metadata mismatches are warned |
+| `BOOTYTRAP_RAW_SAMPLER_TRACE` | u64 | `0` | Log the first N raw S# to RADV sampler descriptor writes; a missing mapping is always warned |
 | `BOOTYTRAP_REPORTS` | flag | `0` | Periodic diagnostic reports: boot timeline, memory/VRAM sampler, texture and window breakdowns, compile waits, pad output histogram |
 | `BOOTYTRAP_RESIDENCY_REPORT` | flag | `0` | Log the layer's residency report every 10 s |
 | `BOOTYTRAP_SKIP_INT3` | flag | `0` | With --trace: log each guest int3 once per address and step over it |

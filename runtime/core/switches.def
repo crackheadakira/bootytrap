@@ -75,6 +75,8 @@ SWITCH(LOG_TITLE_TARGETS, flag, "0", diag, "Log each GPU-written texture placed 
 SWITCH(TITLE_KEEP_LIVE_ALIASES, flag, "0", memory, "Keep a slot 70 texture another one is placed into while a live texture object holds its block (aliases: VRAM grows)")
 SWITCH(LOG_NAN_SEEDS, flag, "0", diag, "Log each 3D float texture at creation: placement, zeroing and NaN values in its starting memory")
 SWITCH(PE_SAMPLE_HZ, u64, "0", diag, "PE stack sampler rate in samples per second (0 off)")
+SWITCH(RAW_IMAGE_TRACE, u64, "0", diag, "Log the first N raw T# to RADV image descriptor writes; missing views and metadata mismatches are warned")
+SWITCH(RAW_SAMPLER_TRACE, u64, "0", diag, "Log the first N raw S# to RADV sampler descriptor writes; a missing mapping is always warned")
 SWITCH(REPORTS, flag, "0", diag, "Periodic diagnostic reports: boot timeline, memory/VRAM sampler, texture and window breakdowns, compile waits, pad output histogram")
 SWITCH(RESIDENCY_REPORT, flag, "0", diag, "Log the layer's residency report every 10 s")
 SWITCH(SKIP_INT3, flag, "0", diag, "With --trace: log each guest int3 once per address and step over it")
