@@ -73,7 +73,9 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
    - time → chrono; string helpers; locks, threads and `call_once` → std.
    - `rt::os::Event` with a Win32 backend.
    - Mechanical, wide, no behaviour change.
-2. **Runtime-own files (A5, not file_system.cpp)** → `std::filesystem`: caches, logs, capture and diag dirs.
+2. **Runtime-own files (A5, not file_system.cpp)** → `std::filesystem`: caches, logs, capture and diag dirs. Done
+   2026-12-08 (`runtime/os/file.h`); the TLS-helper clones, the PE sampler, xmem sections, DirectStorage's title
+   handles and the Wine sleep-inhibitor token wait for their own steps.
 3. **Window, display, input (A8)** → SDL3: the raw-input window, display enumeration, cursor clip, window close.
 4. **`rt::os::vm` (A4):**
    - callers move onto it with the Win32 backend first;

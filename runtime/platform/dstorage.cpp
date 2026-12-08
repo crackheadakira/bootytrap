@@ -49,6 +49,7 @@
 #include "core/shims.h"
 #include "core/log.h"
 #include "core/switches.h"
+#include "os/file.h"
 
 using namespace dsx;
 
@@ -1210,7 +1211,7 @@ private:
         if (n >= wanted) return;
         if (!bootytrap::sw::is_set(bootytrap::sw::CAPTURE_DIR)) return;
         const std::string dir = bootytrap::sw::get(bootytrap::sw::CAPTURE_DIR) + "\\bcpack";
-        CreateDirectoryA(dir.c_str(), nullptr);
+        rt::os::make_dir(dir);
         const std::string base = dir + "\\bc" + std::to_string(codec) + "_" + std::to_string(n);
         for (const auto& [ext, bytes] : {std::pair<const char*, const std::vector<uint8_t>*>{".packed", &packed},
                                          {ok ? ".blocks" : ".failed", &blocks}})

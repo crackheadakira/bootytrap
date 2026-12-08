@@ -30,6 +30,7 @@
 #include "core/prof.h"
 #include "core/switches.h"
 #include "os/thread.h"
+#include "os/file.h"
 
 namespace bootytrap::run_report {
 
@@ -223,9 +224,9 @@ inline void write_summary(const std::string& path, const char* reason) {
 inline std::string write_package(const char* sub, const char* reason) {
     const std::string base = capture_dir();
     if (base.empty()) return {};
-    CreateDirectoryA(base.c_str(), nullptr);
+    rt::os::make_dir(base);
     const std::string dir = base + "\\" + sub;
-    CreateDirectoryA(dir.c_str(), nullptr);
+    rt::os::make_dir(dir);
     if (std::FILE* f = std::fopen((dir + "\\state.txt").c_str(), "w")) {
         std::fprintf(f, "%s\n\n", reason);
         write_state(f);
@@ -257,9 +258,9 @@ inline void write_stacks_package(const char* sub, const char* reason) {
         auto* a = static_cast<Args*>(p);
         const std::string base = capture_dir();
         if (!base.empty()) {
-            CreateDirectoryA(base.c_str(), nullptr);
+            rt::os::make_dir(base);
             const std::string dir = base + "\\" + a->sub;
-            CreateDirectoryA(dir.c_str(), nullptr);
+            rt::os::make_dir(dir);
             if (stacks_writer) stacks_writer(dir + "\\stacks.txt");
             write_package(a->sub.c_str(), a->reason.c_str());
         }
@@ -280,7 +281,7 @@ inline void write_stacks_package(const char* sub, const char* reason) {
 inline void write_partial_summary() {
     const std::string base = capture_dir();
     if (base.empty()) return;
-    CreateDirectoryA(base.c_str(), nullptr);
+    rt::os::make_dir(base);
     write_summary(base + "\\summary.partial.json", "partial");
 }
 

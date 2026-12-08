@@ -3,6 +3,7 @@
 #include "os/clock.h"
 #include "os/lock.h"
 #include "os/thread.h"
+#include "os/file.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -88,8 +89,7 @@ void report_table_overrun(std::uintptr_t address) {
     put(" slot ");
     while (d > 0 && n < static_cast<int>(sizeof(line)) - 1) line[n++] = digits[--d];
     put(" is past the proxy table; the vtable read faults\n");
-    DWORD written = 0;
-    WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, static_cast<DWORD>(n), &written, nullptr);
+    rt::os::write_stderr(line, std::size_t(n));
 }
 
 LONG CALLBACK table_overrun_handler(EXCEPTION_POINTERS* info) {

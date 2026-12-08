@@ -2,6 +2,7 @@
 #include "d3d12/vk/device.h"
 #include "memory/readable.h"
 #include "memory/descriptor_read.h"
+#include "os/file.h"
 
 namespace rt::d3d12 {
 // ---- the diagnostic run (diag/diag_log.h) ----
@@ -587,8 +588,8 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
         const std::string& c = sw::get(sw::CAPTURE_DIR);
         if ((on[0] != '1' && on != "all") || c.empty()) return std::string();
         const std::string d = c + "\\drawprobe";
-        CreateDirectoryA(c.c_str(), nullptr);
-        CreateDirectoryA(d.c_str(), nullptr);
+        rt::os::make_dir(c);
+        rt::os::make_dir(d);
         return d;
     }();
     // =1: the first probed draw; =all: every probed draw, each into drawprobe\p<n>
@@ -597,7 +598,7 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
     const std::string dump_to = [&] {
         if (!dumping || !dump_all) return dump_dir;
         const std::string d = dump_dir + "\\p" + std::to_string(probes);
-        CreateDirectoryA(d.c_str(), nullptr);
+        rt::os::make_dir(d);
         return d;
     }();
     const auto file_name = [](std::string label) {

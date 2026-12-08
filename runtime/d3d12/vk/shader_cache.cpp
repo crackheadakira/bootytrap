@@ -1,5 +1,6 @@
 // Pipeline libraries and shader cache sessions.
 #include "d3d12/vk/device.h"
+#include "os/file.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -210,7 +211,7 @@ struct ShaderCacheStore {
             }
             if (!out.good()) return false;
         }
-        if (!MoveFileExW(tmp.c_str(), disk_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (!rt::os::replace_file(tmp, disk_path)) {
             std::filesystem::remove(tmp, ec);
             return false;
         }

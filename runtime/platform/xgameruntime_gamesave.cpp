@@ -42,6 +42,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "os/text.h"
+#include "os/file.h"
 
 namespace {
 
@@ -267,28 +268,15 @@ std::string read_text(const fs::path& p) {
 }
 
 // Written and flushed to disk before it returns
-bool write_file(const fs::path& p, const void* data, size_t size) {
-    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    const auto* at = static_cast<const uint8_t*>(data);
-    bool ok = true;
-    while (ok && size) {
-        DWORD wrote = 0;
-        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(size, 1u << 30));
-        ok = WriteFile(h, at, chunk, &wrote, nullptr) && wrote == chunk;
-        at += wrote;
-        size -= wrote;
-    }
-    ok = ok && FlushFileBuffers(h);
-    CloseHandle(h);
-    return ok;
-}
+bool write_file(const fs::path& p, const void* data, size_t size) { return rt::os::write_file_durable(p, data, size); }
 
 time_t modified_time(const fs::path& p) {
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &data)) return 0;
-    const uint64_t t = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
-    return t < 116444736000000000ull ? 0 : static_cast<time_t>((t - 116444736000000000ull) / 10000000ull);
+    std::error_code ec;
+    const auto written = fs::last_write_time(p, ec);
+    if (ec) return 0;
+    const auto t = std::chrono::clock_cast<std::chrono::system_clock>(written);
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
+    return seconds < 0 ? 0 : static_cast<time_t>(seconds);
 }
 
 std::string manifest(const std::string& name, const std::string& display, const std::vector<std::string>& blobs) {
@@ -410,13 +398,14 @@ bool commit_version(const fs::path& dir, uint64_t number, const std::string& nam
             continue;
         }
         // Files are never changed in place, so sharing one is safe
-        if (CreateHardLinkW(path.c_str(), blobs[i].kept.c_str(), nullptr)) continue;
+        fs::create_hard_link(blobs[i].kept, path, ec);
+        if (!ec) continue;
         const std::string bytes = read_text(blobs[i].kept);
         if (!write_file(path, bytes.data(), bytes.size())) return false;
     }
     const std::string m = manifest(name, display, names);
     if (!write_file(staged / L"manifest", m.data(), m.size())) return false;
-    return MoveFileExW(staged.c_str(), (dir / (L"v" + std::to_wstring(number))).c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+    return rt::os::rename_durable(staged, dir / (L"v" + std::to_wstring(number)));
 }
 
 struct ContainerRecord {

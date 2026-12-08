@@ -33,6 +33,7 @@
 
 #include "core/log.h"
 #include "core/prof.h"
+#include "os/file.h"
 
 namespace bootytrap {
 
@@ -1088,11 +1089,7 @@ private:
                 // A damaged tail is cut off, so new records do not land after it.
                 if (at != data.size()) std::filesystem::resize_file(path, at, ec);
             }
-#ifdef _WIN32
-            store.out = _wfopen(path.c_str(), L"ab");
-#else
-            store.out = std::fopen(path.c_str(), "ab");
-#endif
+            store.out = rt::os::open_file(path, "ab");
             BT_INFO("shaders", "module facts: %zu modules listed, %zu with stored facts\n", store.modules.size(), good);
         });
         return *facts_;
@@ -1100,11 +1097,7 @@ private:
 
 
     static std::FILE* open_binary(const std::filesystem::path& path) {
-#ifdef _WIN32
-        return _wfopen(path.c_str(), L"rb");
-#else
-        return std::fopen(path.c_str(), "rb");
-#endif
+        return rt::os::open_file(path, "rb");
     }
     static constexpr std::size_t kCacheLimit = 512u << 20;
     mutable std::mutex cache_mutex_;

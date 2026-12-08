@@ -40,6 +40,7 @@
 #include "core/switches.h"
 #include "os/clock.h"
 #include "os/text.h"
+#include "os/file.h"
 
 namespace rt::startup_trace {
 
@@ -402,10 +403,10 @@ inline bool open(const wchar_t* path, int* error = nullptr) {
     {
         const std::lock_guard lock(detail::mutex());
         if (detail::file) return true;
-        const errno_t e = _wfopen_s(&detail::file, path, L"wxb");
-        if (e != 0 || !detail::file) {
-            detail::file = nullptr;
-            if (error) *error = e ? e : EINVAL;
+        errno = 0;
+        detail::file = rt::os::open_file(path, "wxb");
+        if (!detail::file) {
+            if (error) *error = errno ? errno : EINVAL;
             return false;
         }
         detail::start = std::chrono::steady_clock::now();

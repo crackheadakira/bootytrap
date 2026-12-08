@@ -1,6 +1,7 @@
 // The Vulkan pipeline cache: seeding, leases, saving, and eviction of idle compute pipelines.
 #include "d3d12/vk/device.h"
 #include "os/clock.h"
+#include "os/file.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -17,47 +18,27 @@ std::filesystem::path pipeline_cache_path() {
 // and deny writers while the view is in use.
 class PipelineCacheSeed {
 public:
-    explicit PipelineCacheSeed(const std::filesystem::path& path) {
-        if (path.empty()) return;
-        file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file_ == INVALID_HANDLE_VALUE) return;
-        LARGE_INTEGER length{};
-        constexpr auto header_size = static_cast<LONGLONG>(sizeof(VkPipelineCacheHeaderVersionOne));
-        if (!GetFileSizeEx(file_, &length) || length.QuadPart < header_size)
-            return;
-        const HANDLE mapping = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!mapping) return;
-        data_ = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-        CloseHandle(mapping);
-        if (data_) size_ = static_cast<std::size_t>(length.QuadPart);
-    }
-
-    ~PipelineCacheSeed() {
-        if (data_) UnmapViewOfFile(data_);
-        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-    }
+    explicit PipelineCacheSeed(const std::filesystem::path& path) : map_(path) {}
 
     PipelineCacheSeed(const PipelineCacheSeed&) = delete;
     PipelineCacheSeed& operator=(const PipelineCacheSeed&) = delete;
 
-    const void* data() const { return data_; }
-    std::size_t size() const { return size_; }
+    const void* data() const { return whole() ? map_.data() : nullptr; }
+    std::size_t size() const { return whole() ? map_.size() : 0; }
 
     bool compatible(const bootytrap::cached_pso::Identity& identity) const {
         static_assert(sizeof(VkPipelineCacheHeaderVersionOne) == 32);
         VkPipelineCacheHeaderVersionOne header{};
         // The header is little-endian, like the host. The driver interprets the opaque payload.
-        std::memcpy(&header, data_, sizeof(header));
+        std::memcpy(&header, data(), sizeof(header));
         return header.headerSize == sizeof(header) && header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
                header.vendorID == identity.vendor && header.deviceID == identity.device &&
                std::memcmp(header.pipelineCacheUUID, identity.cache_uuid, VK_UUID_SIZE) == 0;
     }
 
 private:
-    HANDLE file_ = INVALID_HANDLE_VALUE;
-    const void* data_ = nullptr;
-    std::size_t size_ = 0;
+    bool whole() const { return map_.data() && map_.size() >= sizeof(VkPipelineCacheHeaderVersionOne); }
+    rt::os::MappedFile map_;
 };
 
 VkPipelineCache create_seeded_pipeline_cache(PFN_vkCreatePipelineCache create_cache, VkDevice device,
@@ -192,14 +173,15 @@ std::size_t DeviceState::save_pipeline_cache(std::size_t saved) {
     const std::filesystem::path path = pipeline_cache_path();
     std::filesystem::path temp = path;
     temp += L".tmp";
-    if (std::FILE* f = _wfopen(temp.c_str(), L"wb")) {
+    if (std::FILE* f = rt::os::open_file(temp, "wb")) {
         const bool written = std::fwrite(data.data(), 1, data.size(), f) == data.size();
         const bool closed = std::fclose(f) == 0;
-        if (written && closed && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        if (written && closed && rt::os::replace_file(temp, path)) {
             BT_DEBUG("d3d12", "pipeline cache saved (%zu MiB)\n", data.size() >> 20);
             return data.size();
         }
-        DeleteFileW(temp.c_str());
+        std::error_code ec;
+        std::filesystem::remove(temp, ec);
     }
     return saved;
 }

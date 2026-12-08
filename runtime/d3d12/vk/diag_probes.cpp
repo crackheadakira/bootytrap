@@ -6,6 +6,7 @@
 #include <mutex>
 #include <unordered_map>
 #include "os/clock.h"
+#include "os/file.h"
 
 namespace rt::d3d12 {
 // DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
@@ -86,8 +87,8 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     std::string dir;
     if (const std::string& c = sw::get(sw::CAPTURE_DIR); !c.empty()) {
         dir = c + "\\" + bootytrap::gpu_markers::dump_folder;
-        CreateDirectoryA(c.c_str(), nullptr);
-        CreateDirectoryA(dir.c_str(), nullptr);
+        rt::os::make_dir(c);
+        rt::os::make_dir(dir);
     }
     const bootytrap::gpu_markers::PipelineName info = bootytrap::gpu_markers::pipeline_info(pipeline);
     std::FILE* index = dir.empty() ? nullptr : std::fopen((dir + "\\dispatch.txt").c_str(), "w");

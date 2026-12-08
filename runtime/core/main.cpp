@@ -66,6 +66,7 @@
 #include "d3d12/com/d3d12_com.h"
 #include "d3d12/xs/d3d12_xs_device.h"
 #include "os/thread.h"
+#include "os/file.h"
 #endif
 
 namespace {
@@ -404,9 +405,9 @@ static DWORD WINAPI freeze_watch(void*) {
                      double(now - last) / 1e9);
             continue;
         }
-        CreateDirectoryA(base.c_str(), nullptr);
+        rt::os::make_dir(base);
         const std::string dir = base + "\\freeze";
-        CreateDirectoryA(dir.c_str(), nullptr);
+        rt::os::make_dir(dir);
         write_stacks(dir + "\\stacks.txt");
         static char reason[160];
         std::snprintf(reason, sizeof(reason), "freeze: no present for %.1f s after frame %llu", double(now - last) / 1e9,
