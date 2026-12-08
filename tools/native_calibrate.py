@@ -20,7 +20,7 @@ rewrites between ops (fusion, folding) are exercised as in real shaders. The des
 lane's fourth input word, so a 16-bit result that must keep the other half of its register is checked too.
 
 Needs: rdna2spirv2 (cargo build --release), vk_compute_test (runtime build), llvm-mc, the hardware oracle's
-clang/lld and render node (BOOTYTRAP_HW_DRM_NODE, docs/shader_validation.md), and the Vulkan driver the game uses (VK_ICD_FILENAMES; the patched RADV, tools/radv, for --native-buffers). Exit 0 with the JSON written, 1 when a
+clang/lld and render node (BOOTYTRAP_HW_DRM_NODE, docs/shader_validation.md), and the Vulkan driver the game uses (VK_ICD_FILENAMES; the patched RADV, patches/mesa, for --native-buffers). Exit 0 with the JSON written, 1 when a
 test could not be built or run (that feature then counts as not native).
 """
 import argparse

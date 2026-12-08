@@ -837,7 +837,7 @@ def run_suite(a, work: str) -> int:
             cmd += ["--fma", os.environ["BOOTYTRAP_FMA"]]
         if w64_emulated():   # wave64 compute/mesh exact on any subgroup size
             cmd.append("--wave64-emulate")
-        # Extra translator flags, e.g. "--native-buffers" (with the patched RADV in VK_ICD_FILENAMES, tools/radv)
+        # Extra translator flags, e.g. "--native-buffers" (with the patched RADV in VK_ICD_FILENAMES, patches/mesa)
         cmd += os.environ.get("RDNA2SPIRV_EXTRA", "").split()
         rc, out = run_cmd(cmd, gpu=False)
     print("=== translator ===")

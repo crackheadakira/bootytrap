@@ -1892,7 +1892,7 @@ impl<'m> Run<'m> {
         )
     }
 
-    /// Bootytrap.AMD (tools/radv/README.md): the console's buffer instructions on its own V#s, and descriptor
+    /// Bootytrap.AMD (patches/mesa/README.md): the console's buffer instructions on its own V#s, and descriptor
     /// indices for T#/S#s. Buffer accesses follow the V#: 48-bit base (already moved to the device address), stride in
     /// word 1 [29:16], NUM_RECORDS in word 2 (bytes when the stride is 0, else elements); out of range reads 0 and
     /// writes nothing. Image and sampler descriptors become indices no set 0 slot has, so they read as unbound images.

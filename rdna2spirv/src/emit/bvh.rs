@@ -124,7 +124,7 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
     Ok(())
 }
 
-/// The extended instruction set a patched RADV maps onto nir_bvh64_intersect_ray_amd (tools/radv/README.md)
+/// The extended instruction set a patched RADV maps onto nir_bvh64_intersect_ray_amd (patches/mesa/README.md)
 pub const BOOTYTRAP_SET: &str = "Bootytrap.AMD";
 /// Opcode 1: uvec4 BvhIntersectRay(uvec4 descriptor, uvec2 node, float extent, vec3 origin, vec3 dir, vec3 inv_dir)
 pub const BVH_INTERSECT_RAY: u32 = 1;

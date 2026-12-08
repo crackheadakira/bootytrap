@@ -14,7 +14,7 @@ stays on your machine.
 ## Building and running
 
 You need an AMD CPU and an RDNA2 GPU on Linux, Mesa 26.2.7 with the Bootytrap patches built from
-[tools/radv](tools/radv/README.md), and your copy of the game on disk. Then:
+[patches/mesa](patches/mesa/README.md), and your copy of the game on disk. Then:
 
 ```sh
 python3 -I make_game.py --game <game folder> --work <work folder> --out <output folder> --shader-profile raw

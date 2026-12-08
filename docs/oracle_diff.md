@@ -92,7 +92,7 @@ is preliminary because only 49 of 507 mapped pages had captured bytes, and the r
 
 The first translated GPU attempt was stopped before submission by RADV rejecting a low-address capture-replay buffer.
 RADV was patched to reserve exact low/high replay VAs and disable its bit-46 sparse alias for explicitly replayable
-buffers; that fix is in `tools/radv/bootytrap-capture-replay-low-va.patch`. The later page fault at
+buffers; that fix is in `patches/mesa/bootytrap-capture-replay-low-va.patch`. The later page fault at
 `0xbfec9d25a000` came from the **native console ISA oracle**, which had mapped captured pages only at heap-relative
 addresses while a raw descriptor read them through the bit-46-cleared VA alias. The oracle now maps both raw 48-bit
 aliases to the same BO page, keeping reads and writes coherent. A map-only preflight accepted all 507 pages and 978
@@ -145,7 +145,7 @@ rdna2spirv/target/release/rdc_frame synth <work>/shaders <fspx hash> --index <sc
 ```
 
 - The patched RADV is required: the translated side places its buffers at exact low VAs (capture-replay addresses,
-  `tools/radv/bootytrap-capture-replay-low-va.patch`) and reads raw descriptors.
+  `patches/mesa/bootytrap-capture-replay-low-va.patch`) and reads raw descriptors.
 - Options: `--seeds N` (default 4), `--seed S` (first seed, default 1), `--groups G` (workgroups, default 2),
   `--dry` (the CPU gate only, nothing submitted to the GPU), `--index` (the index with `table_slots`).
   `RDC_SYNTH_TIME=1` prints build and gate times per seed.

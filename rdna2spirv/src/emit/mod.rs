@@ -120,7 +120,7 @@ static MS_WORKGROUP_INDEX: std::sync::atomic::AtomicBool =
 
 /// --ms-workgroup-index: the mesh stage's linear group index as Bootytrap.AMD opcode 9 (WorkgroupIndex, a patched
 /// RADV's nir load_workgroup_index), instead of WorkgroupId, which RADV makes from that index with divisions by
-/// NumWorkgroups for the shader to multiply back together (tools/radv/bootytrap-mesh-index.patch)
+/// NumWorkgroups for the shader to multiply back together (patches/mesa/bootytrap-mesh-index.patch)
 pub fn set_ms_workgroup_index(on: bool) {
     MS_WORKGROUP_INDEX.store(on, std::sync::atomic::Ordering::Relaxed);
 }
