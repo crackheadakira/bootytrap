@@ -123,14 +123,16 @@ def main():
             return REASON.get(c["reason"], "held:?"), c
         return "recording", c
 
+    busy_ends = [e for _, e in busy]
     per_frame = []
     for p, q in frames:
         idle = collections.Counter()
         gpu = 0.0
         prev_end = p
-        for s, e in busy:
-            if e <= p or s >= q:
-                continue
+        for i in range(bisect.bisect_right(busy_ends, p), len(busy)):
+            s, e = busy[i]
+            if s >= q:
+                break
             s, e = max(s, p), min(e, q)
             gpu += e - s
             if s > prev_end:
