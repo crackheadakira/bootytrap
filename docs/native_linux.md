@@ -105,6 +105,15 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
      `widl` from Wine's `dxgi*.idl`; both over `os/native/include`, DirectX-Headers' Linux stubs with `basetsd.h`
      changed so COM/`WINAPI`/`__stdcall` are ms_abi and `WCHAR` is 2 bytes. `os/win32_types.h` and `os/wide.h`
      (`rt::os::wchar`, `RT_W`); `os/text.h` converts over the alias.
-   - Next: 6c, the shims in the order they are called, starting with `d3d12_xs` (`D3D12ConfigureVirtualMemoryX`).
+   - 6c (the D3D12 layer, `d3d12_xs` first: `D3D12ConfigureVirtualMemoryX` is the first console call). Measured
+     2026-12-09 by compiling its 35 sources natively: 457 unique error sites, grouped into Windows-only diagnostics
+     (187), Win32 names left in the layer (92), the os/ native backends (76), DXGI PC emulation (46), the hooks and
+     trackers (27) and small one-offs (29).
+     - 6c-1, done: Win64 exception and PE types in `os/win32_types.h` (CONTEXT pinned to larp's Win64Context), the
+       `rpc.h` stub pulling in IUnknown, portable run report and environment walk (`os/process.h`). 457 → 307.
+     - 6c-2, done: the os/ backends natively on larp-win32-linux (`os/native/larp.h`, looked up by name through the
+       host); `fault::guarded` as a recovery point (`os/native/fault.cpp`); `unwind::capture` through `backtrace()`;
+       write watch reads as unwatched until larp has one. `bootytrap --self-test-os` checks them without the game
+       (19 checks). Native build on clang. 307 → 220.
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

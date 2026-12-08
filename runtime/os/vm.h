@@ -1,8 +1,9 @@
 #pragma once
 // Virtual memory for the runtime: its own allocations, patching the title's code, questions about the title's memory,
-// sections and placeholders for the physical-page mapper, and write watch. The Windows backend below makes exactly the
-// Win32 calls the runtime made before; natively these go to larp-win32-linux's kernel_mem, which also serves the
-// title's own VirtualAlloc, so the runtime and the title see one set of regions.
+// sections and placeholders for the physical-page mapper, and write watch. The backend below is written against the
+// Win32 calls the runtime made before: under Wine they are Windows', natively larp-win32-linux's kernel_mem
+// (os/native/larp.h), which also serves the title's own VirtualAlloc, so the runtime and the title see one set of
+// regions. larp has no write watch yet: natively a range reads as unwatched, so callers copy it every time.
 
 #include <cstddef>
 #include <cstdint>
@@ -13,9 +14,15 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include "os/native/larp.h"
 #endif
 
 namespace rt::os::vm {
+
+#if !defined(_WIN32)
+using namespace ::rt::os::larp;
+#endif
 
 enum class Access : std::uint8_t {
     none,
@@ -103,8 +110,6 @@ struct Flags {
     bool write_watch = false;  // written_pages works on it
 };
 
-#if defined(_WIN32)
-
 namespace detail {
 
 inline DWORD to_win32(Protect p) {
@@ -148,8 +153,12 @@ inline DWORD alloc_flags(const Flags& f) {
 }
 
 inline FARPROC kernelbase(const char* name) {
+#if defined(_WIN32)
     HMODULE m = GetModuleHandleW(L"kernelbase.dll");
     return m ? GetProcAddress(m, name) : nullptr;
+#else
+    return reinterpret_cast<FARPROC>(bt_host_win32("kernel32.dll", name));
+#endif
 }
 
 using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
@@ -420,7 +429,5 @@ inline std::uint32_t get_write_watch(std::uint32_t flags, void* base, std::size_
 inline std::uint32_t reset_write_watch(void* base, std::size_t size) { return ResetWriteWatch(base, size); }
 
 }  // namespace win32
-
-#endif  // _WIN32
 
 }  // namespace rt::os::vm

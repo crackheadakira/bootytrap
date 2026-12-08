@@ -199,7 +199,13 @@ pub fn build_runtime(build: &RuntimeBuild, mut emit: impl FnMut(Event)) -> io::R
             .args(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=RelWithDebInfo"]);
 
         if build.native {
-            configure.args(["-DBOOTYTRAP_NATIVE=ON", "-DBUILD_TESTING=OFF"]);
+            // clang, like the Windows build's clang-cl: one compiler family for both runtimes
+            configure.args([
+                "-DBOOTYTRAP_NATIVE=ON",
+                "-DBUILD_TESTING=OFF",
+                "-DCMAKE_C_COMPILER=clang",
+                "-DCMAKE_CXX_COMPILER=clang++",
+            ]);
         } else if cfg!(target_os = "linux") {
             let sdk = std::env::var_os("XWIN_DIR").map(PathBuf::from).or_else(|| {
                 std::env::var_os("HOME")

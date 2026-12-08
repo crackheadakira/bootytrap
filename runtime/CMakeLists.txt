@@ -616,7 +616,7 @@ elseif(NOT WIN32)
       "${BOOTYTRAP_DXGI_GENERATED}")
     add_dependencies(bootytrap_win32 bootytrap_dxgi_headers)
 
-    add_executable(bootytrap core/main_native.cpp core/shims.cpp os/native/headers.cpp)
+    add_executable(bootytrap core/main_native.cpp core/shims.cpp os/native/headers.cpp os/native/fault.cpp)
     target_include_directories(bootytrap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(bootytrap PRIVATE bootytrap_host bootytrap_win32)
   else()

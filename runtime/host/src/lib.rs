@@ -116,6 +116,27 @@ fn load(exe: &Path, game_dir: &Path, cache_dir: &Path) -> anyhow::Result<u64> {
     Ok(base)
 }
 
+/// larp-win32-linux's implementation of `dll!name` (the address its exports table gives), or null: what the native
+/// os/ backends call (runtime/os/native/larp.h), the same functions the title's own imports of them bind to.
+#[unsafe(no_mangle)]
+pub extern "C" fn bt_host_win32(dll: *const c_char, name: *const c_char) -> *const c_void {
+    if dll.is_null() || name.is_null() {
+        return std::ptr::null();
+    }
+    let dll = unsafe { CStr::from_ptr(dll) }.to_string_lossy();
+    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+    match larp_win32_linux::resolve(&dll, &ImportSymbol::Name { hint: 0, name }) {
+        Some(address) => address as *const c_void,
+        None => std::ptr::null(),
+    }
+}
+
+/// larp-loader's signal-to-exception dispatch, for this thread and the process (spawning the title does it too).
+#[unsafe(no_mangle)]
+pub extern "C" fn bt_host_install_signals() {
+    larp_loader::linux::signal::install_signal_handlers();
+}
+
 /// Registers the C++ shim registry, asked first for every import.
 #[unsafe(no_mangle)]
 pub extern "C" fn bt_host_set_shims(find: Option<ShimFind>) {

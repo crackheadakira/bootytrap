@@ -1,12 +1,14 @@
 // bootytrap, native Linux: larp-loader (runtime/host, Rust) maps and runs the title; this side drives it.
 //
 //   bootytrap --run <exe> [--game-dir DIR] [--cache DIR] [--execute] [--return-zero]
+//   bootytrap --self-test-os
 //
 // Without --execute it maps the executable and the DLLs it ships, binds every import (Bootytrap's shims first, then
 // larp-win32-linux, then the title's DLLs) and prints what is missing: the list the native port works through.
 // --execute then runs the entry point; a call to a missing import stops the run with its name, or returns 0 with
 // --return-zero. The shims join the native build as they are ported (docs/native_linux.md, step 6); the registry
-// (core/shims.cpp) is asked first for every import.
+// (core/shims.cpp) is asked first for every import. --self-test-os checks the native os/ backends (larp's memory
+// calls, fault::guarded's recovery, the unwinder) without the game.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14,10 +16,13 @@
 #include <string>
 
 #include "core/shims.h"
+#include "os/fault.h"
+#include "os/vm.h"
 
 extern "C" {
 using ShimFind = const void* (*)(const char* dll, const char* name);
 void bt_host_set_shims(ShimFind find);
+void bt_host_install_signals();
 std::uint64_t bt_host_load(const char* exe, const char* game_dir, const char* cache_dir);
 std::int64_t bt_host_bind(std::int32_t trap);
 std::int64_t bt_host_run();
@@ -27,6 +32,63 @@ namespace {
 
 // The host's callback: the registry's address for `dll!name` (`dll` comes lower-case), or null.
 const void* find_shim(const char* dll, const char* name) { return rt::shims::find(dll, name); }
+
+int self_test_os() {
+    namespace vm = rt::os::vm;
+    namespace fault = rt::os::fault;
+    bt_host_install_signals();
+    int failed = 0;
+    const auto check = [&](const char* what, bool ok) {
+        std::printf("[self-test] %-60s %s\n", what, ok ? "ok" : "FAILED");
+        failed += !ok;
+    };
+    check("page size 4 KiB, granularity 64 KiB", vm::page_size() == 4096 && vm::granularity() == 65536);
+    auto* p = static_cast<volatile std::uint8_t*>(vm::allocate(nullptr, 1 << 16, vm::kReadWrite));
+    check("allocate 64 KiB read-write", p != nullptr);
+    if (!p) return 1;
+    p[0] = 1;
+    vm::Protect old;
+    check("protect read-only, old protection read-write",
+          vm::protect(const_cast<std::uint8_t*>(p), 4096, vm::kRead, &old) && old == vm::kReadWrite);
+    const auto region = vm::query(const_cast<std::uint8_t*>(p));
+    check("query: committed, read-only, its own allocation",
+          region && region->state == vm::State::committed && region->protect == vm::kRead &&
+              region->allocation_base == reinterpret_cast<std::uintptr_t>(p));
+    check("guarded write to the read-only page returns false", !fault::guarded([&] { p[0] = 2; }));
+    check("the page still holds the old byte", p[0] == 1);
+    check("guarded null read returns false",
+          !fault::guarded([] { (void)*static_cast<volatile int*>(nullptr); }, fault::Catch::any));
+    int value = 0;
+    check("guarded code without a fault returns true and runs", fault::guarded([&] { value = 7; }) && value == 7);
+    check("nested guards: the inner one catches", fault::guarded([&] {
+        value = fault::guarded([] { (void)*static_cast<volatile int*>(nullptr); }) ? 1 : 2;
+    }) && value == 2);
+    char buffer[8];
+    check("fault::copy from unmapped memory returns false",
+          !fault::copy(buffer, reinterpret_cast<const void*>(0x10), sizeof(buffer)));
+    check("release", vm::release(const_cast<std::uint8_t*>(p)));
+    check("memory status reports physical memory", vm::memory_status().total_physical > 0);
+    check("placeholders available", vm::has_placeholders());
+    const vm::Section section = vm::create_section(1 << 16);
+    void* ph = vm::reserve_placeholder(nullptr, 2 << 16);
+    check("placeholder of 128 KiB and a 64 KiB section", section && ph);
+    if (section && ph) {
+        check("split the placeholder", vm::split_placeholder(ph, 1 << 16));
+        auto* view = static_cast<std::uint8_t*>(vm::map_into_placeholder(section, 0, ph, 1 << 16));
+        check("map the section into it", view == ph);
+        if (view == ph) {
+            view[100] = 42;
+            auto* other = static_cast<std::uint8_t*>(vm::map_view(section, 0, 0));
+            check("a second view sees the same byte", other && other[100] == 42);
+            if (other) vm::unmap_view(other);
+            check("unmap back to a placeholder", vm::unmap_to_placeholder(ph));
+        }
+    }
+    void* frames[8];
+    check("stack capture", rt::os::unwind::capture(0, frames, 8) > 0);
+    std::printf("[self-test] %s\n", failed ? "FAILED" : "all ok");
+    return failed ? 1 : 0;
+}
 
 int usage() {
     std::fprintf(stderr, "usage: bootytrap --run <exe> [--game-dir DIR] [--cache DIR] [--execute] [--return-zero]\n");
@@ -38,6 +100,7 @@ int usage() {
 int main(int argc, char** argv) {
     std::filesystem::path exe, game_dir, cache_dir;
     bool execute = false, trap = true;
+    if (argc == 2 && std::string(argv[1]) == "--self-test-os") return self_test_os();
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--run" && i + 1 < argc) exe = argv[++i];
