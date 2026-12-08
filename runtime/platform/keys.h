@@ -1,8 +1,8 @@
 #pragma once
 
 // The keyboard, for everything in the port that reads it: the keyboard pad (gameinput.cpp), the overlay's mouse
-// button and the port's own hotkeys. Keys are read with GetAsyncKeyState, which needs no window or message loop and
-// works under Wine. Test seam: set_source replaces the key reader and the focus check.
+// button and the port's own hotkeys. Keys are the game window's, from the SDL window actor (os/window.h), by Windows
+// virtual-key code. Test seam: set_source replaces the key reader and the focus check.
 //
 // Hotkeys are watched every 10 ms on a thread of their own, started by the first pressed() call, and a press is
 // latched until its reader takes it: readers run at presents, and a tap at 1-2 fps fell between two of them (sp323).
@@ -20,31 +20,29 @@
 #include <cstddef>
 #include <thread>
 
+#include "os/window.h"
+
 namespace rt::keys {
 
 using KeyDownFn = bool (*)(int virtual_key);
 using HasFocusFn = bool (*)();
 
-inline bool async_key_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+inline bool window_key_down(int vk) { return rt::os::window::key_down(vk); }
 
-// Whether the foreground window is one of this process's: the check behind focused(), and what a caller that must
-// mean a real window (not a test's fake focus) asks directly.
-inline bool foreground_is_ours() {
-    const HWND w = GetForegroundWindow();
-    DWORD pid = 0;
-    return w && GetWindowThreadProcessId(w, &pid) && pid == GetCurrentProcessId();
-}
+// Whether the game window has focus: the check behind focused(), and what a caller that must mean the real window
+// (not a test's fake focus) asks directly.
+inline bool window_has_focus() { return rt::os::window::has_focus(); }
 
-inline std::atomic<KeyDownFn> g_key_down{async_key_down};
-inline std::atomic<HasFocusFn> g_has_focus{foreground_is_ours};
+inline std::atomic<KeyDownFn> g_key_down{window_key_down};
+inline std::atomic<HasFocusFn> g_has_focus{window_has_focus};
 
 inline bool down(int vk) { return g_key_down.load()(vk); }
 inline bool focused() { return g_has_focus.load()(); }
 
 // nullptr restores the default for either
 inline void set_source(KeyDownFn key_down, HasFocusFn has_focus) {
-    g_key_down = key_down ? key_down : async_key_down;
-    g_has_focus = has_focus ? has_focus : foreground_is_ours;
+    g_key_down = key_down ? key_down : window_key_down;
+    g_has_focus = has_focus ? has_focus : window_has_focus;
 }
 
 enum class Hotkey { overlay, capture, dispatch_capture };

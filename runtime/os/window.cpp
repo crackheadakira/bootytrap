@@ -89,6 +89,30 @@ std::uint32_t virtual_key(SDL_Scancode s) {
     }
 }
 
+// The left/right virtual keys of a modifier scancode (VK_LSHIFT..VK_RMENU), 0 for other keys.
+std::uint32_t sided_key(SDL_Scancode s) {
+    switch (s) {
+    case SDL_SCANCODE_LSHIFT: return 0xA0;
+    case SDL_SCANCODE_RSHIFT: return 0xA1;
+    case SDL_SCANCODE_LCTRL: return 0xA2;
+    case SDL_SCANCODE_RCTRL: return 0xA3;
+    case SDL_SCANCODE_LALT: return 0xA4;
+    case SDL_SCANCODE_RALT: return 0xA5;
+    default: return 0;
+    }
+}
+
+std::uint32_t button_key(std::uint8_t button) {
+    switch (button) {
+    case SDL_BUTTON_LEFT: return 0x01;
+    case SDL_BUTTON_RIGHT: return 0x02;
+    case SDL_BUTTON_MIDDLE: return 0x04;
+    case SDL_BUTTON_X1: return 0x05;
+    case SDL_BUTTON_X2: return 0x06;
+    default: return 0;
+    }
+}
+
 struct Window {
     SDL_WindowID id = 0;
     SDL_Window* sdl = nullptr;
@@ -109,12 +133,21 @@ struct State {
     std::atomic<SDL_WindowID> title_id{0};
     std::atomic<std::uint32_t> width{0}, height{0};
     std::atomic<bool> focus{false};
+    std::atomic<std::uint8_t> held[256] = {};  // presses per virtual-key code: two keys can share one (VK_SHIFT)
+    std::atomic<long long> motion_x{0}, motion_y{0};
+    float motion_rest_x = 0, motion_rest_y = 0;  // actor only: the fractions not yet in the totals
+    std::atomic<int> pointer_x{0}, pointer_y{0};
+    std::atomic<bool> pointer_in{false};
+    std::atomic<bool> pad_relative{false}, ui_pointer{false};
+    std::atomic<bool> relative{false};  // what SDL was last told (set by the actor)
 };
 
 State& state() {
     static State* s = new State;  // never destroyed: the actor runs until the process ends
     return *s;
 }
+
+void press(std::uint32_t vk, bool down);
 
 void post(void* handle, std::uint32_t message, std::uint64_t wparam, std::int64_t lparam) {
     State& s = state();
@@ -171,7 +204,11 @@ void handle(const SDL_Event& e) {
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         if (const Window* w = find(e.window.windowID)) {
             const bool gained = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
-            if (w->id == s.title_id.load()) s.focus.store(gained);
+            if (w->id == s.title_id.load()) {
+                s.focus.store(gained);
+                if (!gained)
+                    for (auto& h : s.held) h.store(0);  // a key released in another window never reports here
+            }
             post(w->handle, gained ? kSetFocus : kKillFocus, 0, 0);
         }
         break;
@@ -187,6 +224,10 @@ void handle(const SDL_Event& e) {
             const std::uint32_t vk = virtual_key(e.key.scancode);
             if (!vk) break;
             const bool down = e.type == SDL_EVENT_KEY_DOWN;
+            if (!e.key.repeat) {
+                press(vk, down);
+                if (const std::uint32_t sided = sided_key(e.key.scancode)) press(sided, down);
+            }
             const bool alt = (e.key.mod & SDL_KMOD_ALT) != 0;
             // lParam: repeat count 1, the scan code, the previous state (bit 30) and the transition (bit 31).
             std::int64_t lp = 1 | (std::int64_t(e.key.raw & 0xFF) << 16);
@@ -199,6 +240,17 @@ void handle(const SDL_Event& e) {
     case SDL_EVENT_MOUSE_MOTION:
         if (const Window* w = find(e.motion.windowID)) {
             const float d = SDL_GetWindowPixelDensity(w->sdl);
+            s.motion_rest_x += e.motion.xrel;
+            s.motion_rest_y += e.motion.yrel;
+            const long long mx = (long long)s.motion_rest_x, my = (long long)s.motion_rest_y;
+            s.motion_rest_x -= float(mx);
+            s.motion_rest_y -= float(my);
+            s.motion_x.fetch_add(mx);
+            s.motion_y.fetch_add(my);
+            if (w->id == s.title_id.load()) {
+                s.pointer_x.store(int(e.motion.x * d));
+                s.pointer_y.store(int(e.motion.y * d));
+            }
             post(w->handle, kMouseMove, button_state(), point(int(e.motion.x * d), int(e.motion.y * d)));
         }
         break;
@@ -206,6 +258,7 @@ void handle(const SDL_Event& e) {
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (const Window* w = find(e.button.windowID)) {
             const bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+            if (const std::uint32_t vk = button_key(e.button.button)) press(vk, down);
             const float d = SDL_GetWindowPixelDensity(w->sdl);
             const std::int64_t at = point(int(e.button.x * d), int(e.button.y * d));
             switch (e.button.button) {
@@ -222,6 +275,10 @@ void handle(const SDL_Event& e) {
             }
         }
         break;
+    case SDL_EVENT_WINDOW_MOUSE_ENTER:
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        if (e.window.windowID == s.title_id.load()) s.pointer_in.store(e.type == SDL_EVENT_WINDOW_MOUSE_ENTER);
+        break;
     case SDL_EVENT_MOUSE_WHEEL:
         if (const Window* w = find(e.wheel.windowID)) {
             const auto delta = std::int16_t(e.wheel.y * 120.0f);  // WHEEL_DELTA per notch
@@ -232,6 +289,32 @@ void handle(const SDL_Event& e) {
         break;
     default:
         break;
+    }
+}
+
+void press(std::uint32_t vk, bool down) {
+    std::atomic<std::uint8_t>& h = state().held[vk & 0xFF];
+    if (down) {
+        if (h.load() < 255) h.fetch_add(1);
+    } else if (h.load() > 0) {
+        h.fetch_sub(1);
+    }
+}
+
+// Relative mode on the title window while it is wanted (os/window.h want_relative_mouse) and the window has focus.
+void apply_relative() {
+    State& s = state();
+    const bool want = s.pad_relative.load() && !s.ui_pointer.load() && s.focus.load();
+    if (want == s.relative) return;
+    for (const Window& w : s.windows) {
+        if (w.id != s.title_id.load()) continue;
+        if (!SDL_SetWindowRelativeMouseMode(w.sdl, want)) {
+            BT_LOG_FIRST_AT(::bootytrap::log::Level::warn, 4, "window", "relative mouse %s failed: %s\n",
+                            want ? "on" : "off", SDL_GetError());
+            return;
+        }
+        s.relative = want;
+        BT_LOG_FIRST_AT(::bootytrap::log::Level::info, 16, "window", "relative mouse %s\n", want ? "on" : "off");
     }
 }
 
@@ -263,6 +346,7 @@ void actor_loop() {
         if (!s.video) continue;
         SDL_Event e;
         while (SDL_PollEvent(&e)) handle(e);
+        apply_relative();
     }
 }
 
@@ -363,8 +447,28 @@ bool size_now(std::uint32_t& width, std::uint32_t& height) {
 
 bool focus_now() { return state().focus.load(); }
 
-constexpr Queries kQueries{&title_now, &size_now, &focus_now};
-[[maybe_unused]] const bool g_registered = (g_queries = &kQueries, true);
+bool key_now(int vk) { return vk > 0 && vk < 256 && state().focus.load() && state().held[vk].load() > 0; }
+
+void motion_now(long long& x, long long& y) {
+    x = state().motion_x.load();
+    y = state().motion_y.load();
+}
+
+bool pointer_now(int& x, int& y) {
+    State& s = state();
+    if (!s.pointer_in.load() || s.relative) return false;
+    x = s.pointer_x.load();
+    y = s.pointer_y.load();
+    return true;
+}
+
+void want_relative_now(int who, bool on) {
+    State& s = state();
+    (who == kPad ? s.pad_relative : s.ui_pointer).store(on);
+}
+
+constexpr Api kApi{&title_now, &size_now, &focus_now, &key_now, &motion_now, &pointer_now, &want_relative_now};
+[[maybe_unused]] const bool g_registered = (g_api = &kApi, true);
 }  // namespace
 
 }  // namespace rt::os::window

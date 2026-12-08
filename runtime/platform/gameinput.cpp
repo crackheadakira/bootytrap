@@ -56,6 +56,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "os/clock.h"
+#include "os/window.h"
 
 using namespace gi;
 
@@ -1829,80 +1830,17 @@ constexpr int kStickDiagonal = 23170;  // 32767 / sqrt(2)
 constexpr int kMouseAxisPerPixel = 1024;
 constexpr int kMouseDecayNum = 7, kMouseDecayDen = 8;
 
-// ---- raw mouse input (its own thread) ----
-//
-// The cursor stops at the edge of the screen, so cursor deltas stop too. Raw input reports what the mouse itself
-// moved, with no edge and no pointer acceleration. A message-only window (never shown) on its own thread receives
-// WM_INPUT and adds each movement to a running total; system_cursor_pos then returns that total as an edgeless
-// "cursor", and update_keyboard_pad takes the difference between polls exactly as it did with the real cursor.
-std::atomic<long long> g_raw_x{0}, g_raw_y{0};  // total raw movement since the thread started, mouse counts
-std::atomic<bool> g_raw_ready{false};           // registration worked; system_cursor_pos uses the totals
-std::atomic<bool> g_raw_started{false};         // the thread is started once per process
-
-LRESULT CALLBACK raw_mouse_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_INPUT) {
-        RAWINPUT raw{};
-        UINT size = sizeof(raw);
-        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) !=
-                static_cast<UINT>(-1) &&
-            raw.header.dwType == RIM_TYPEMOUSE && !(raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
-            // Relative movement only: absolute reports (remote desktop, some VMs, tablets) are positions, not
-            // movement, and would make the stick jump.
-            g_raw_x += raw.data.mouse.lLastX;
-            g_raw_y += raw.data.mouse.lLastY;  // +Y is down, as for the cursor
-        }
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);  // also for WM_INPUT, which lets Windows clean up the input
-}
-
-void raw_mouse_thread() {
-    const HINSTANCE inst = GetModuleHandleW(nullptr);
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = raw_mouse_proc;
-    wc.hInstance = inst;
-    wc.lpszClassName = L"BootytrapRawMouse";
-    RegisterClassExW(&wc);
-    // HWND_MESSAGE: a window that is never shown and only receives messages. It must be created on the thread that
-    // runs the message loop below, because a window's messages go to the thread that created it.
-    HWND hwnd = CreateWindowExW(0, L"BootytrapRawMouse", L"", 0, 0, 0, 0, 0,
-                                HWND_MESSAGE, nullptr, inst, nullptr);
-    if (!hwnd) {
-        BT_WARN("gameinput", "no raw mouse input (window: error %lu); using the cursor position\n",
-                     GetLastError());
-        return;
-    }
-    RAWINPUTDEVICE dev{};
-    dev.usUsagePage = 0x01;  // HID generic desktop
-    dev.usUsage = 0x02;      // mouse
-    dev.dwFlags = RIDEV_INPUTSINK;  // also while this (invisible) window has no focus; focus is checked per poll
-    dev.hwndTarget = hwnd;
-    if (!RegisterRawInputDevices(&dev, 1, sizeof(dev))) {
-        BT_WARN("gameinput", "no raw mouse input (register: error %lu); using the cursor position\n",
-                     GetLastError());
-        DestroyWindow(hwnd);
-        return;
-    }
-    g_raw_ready = true;
-    BT_INFO("gameinput", "raw mouse input on (the right stick does not stop at the screen edge)\n");
-    MSG m;
-    while (GetMessageW(&m, nullptr, 0, 0) > 0) DispatchMessageW(&m);
-}
-
-void start_raw_mouse() {
-    if (!g_raw_started.exchange(true)) std::thread(raw_mouse_thread).detach();
-}
-
+// ---- the mouse ----
+// The right stick follows the mouse's movement, not the cursor: the window actor sums SDL's relative motion
+// (os/window.h), which in relative mode (pointer hidden and locked while the keyboard pad is active and the window has
+// focus) has no screen edge and no pointer acceleration. system_cursor_pos returns that total as an edgeless
+// "cursor", and update_keyboard_pad takes the difference between polls.
 bool system_cursor_pos(int* x, int* y) {
-    if (g_raw_ready) {  // the edgeless total; it wraps only after ±2^31 counts, and the poll uses differences
-        *x = static_cast<int>(g_raw_x.load());
-        *y = static_cast<int>(g_raw_y.load());
-        return true;
-    }
-    POINT p;
-    if (!GetCursorPos(&p)) return false;
-    *x = p.x;
-    *y = p.y;
+    if (!rt::os::window::title_window()) return false;
+    long long mx = 0, my = 0;
+    rt::os::window::mouse_motion(mx, my);
+    *x = static_cast<int>(mx);  // wraps only after ±2^31 counts, and the poll uses differences
+    *y = static_cast<int>(my);
     return true;
 }
 
@@ -1927,49 +1865,6 @@ void detach_keyboard_pad() {
     g_keyboard = {};
 }
 
-// BOOTYTRAP_CLIP_CURSOR=1: keeps the cursor inside the game window while it has focus, so a click cannot land on
-// another window, and releases it on focus loss. Off by default: a clipped cursor could only leave by switching
-// windows. Only with raw input (a clipped plain cursor would stop the stick at the window edge) and only for
-// a real foreground window of this process: not KeyboardPadMode::Always over a terminal, nor a test's fake focus.
-// Re-applied every 100 ms, because Windows drops the clip on some focus and resize changes.
-bool g_clipped = false;
-uint64_t g_clip_at = 0;
-
-bool clip_wanted() {
-    return bootytrap::sw::get(bootytrap::sw::CLIP_CURSOR);
-}
-
-// The title's window class has no cursor (a console title has no use for one), so the pointer vanished over it. The
-// arrow goes on the class of each foreground window of this process that lacks one.
-void show_cursor_over(HWND w) {
-    static HWND done = nullptr;
-    if (!w || w == done) return;
-    done = w;
-    if (GetClassLongPtrW(w, GCLP_HCURSOR)) return;
-    SetClassLongPtrW(w, GCLP_HCURSOR, reinterpret_cast<LONG_PTR>(LoadCursorW(nullptr, IDC_ARROW)));
-    BT_INFO("gameinput", "the game window's class had no cursor: the arrow is shown over it\n");
-}
-
-void clip_cursor(bool want) {
-    if (!want) {
-        if (g_clipped) ClipCursor(nullptr);
-        g_clipped = false;
-        return;
-    }
-    const uint64_t now = now_us();
-    if (g_clipped && now - g_clip_at < 100'000) return;
-    const HWND w = GetForegroundWindow();
-    RECT r;
-    if (!w || !GetClientRect(w, &r)) return;
-    POINT top_left{r.left, r.top}, bottom_right{r.right, r.bottom};
-    if (!ClientToScreen(w, &top_left) || !ClientToScreen(w, &bottom_right)) return;
-    const RECT screen{top_left.x, top_left.y, bottom_right.x, bottom_right.y};
-    if (screen.right > screen.left && screen.bottom > screen.top && ClipCursor(&screen)) {
-        g_clipped = true;
-        g_clip_at = now;
-    }
-}
-
 bool attach_keyboard_pad() {
     SDL_VirtualJoystickDesc d;
     SDL_INIT_INTERFACE(&d);
@@ -1990,7 +1885,6 @@ bool attach_keyboard_pad() {
     BT_INFO("gameinput", "keyboard pad attached (arrows d-pad, Enter A, Backspace B, X X, Y Y, "
                          "Q/E shoulders, Esc Menu, Tab View, WASD left stick, mouse right stick, right/left "
                          "button LT/RT)\n");
-    start_raw_mouse();
     return true;
 }
 
@@ -2004,7 +1898,7 @@ void update_keyboard_pad() {
         sens = g().config.mouse_sensitivity;
     }
     if (mode == rt::gameinput::KeyboardPadMode::Off) {
-        clip_cursor(false);
+        rt::os::window::want_relative_mouse(rt::os::window::kPad, false);
         if (g_keyboard.id) detach_keyboard_pad();
         g_keyboard.failed = false;
         return;
@@ -2047,9 +1941,11 @@ void update_keyboard_pad() {
         g_keyboard.right_x = g_keyboard.right_y = 0;
         g_keyboard.have_cursor = false;
     }
-    if (rt::keys::foreground_is_ours()) show_cursor_over(GetForegroundWindow());
-    clip_cursor(clip_wanted() && active && g_raw_ready && g_cursor_pos.load() == system_cursor_pos &&
-                rt::keys::foreground_is_ours());
+    // Relative mode only for the real window and mouse: not KeyboardPadMode::Always over another window, nor a
+    // test's cursor source.
+    rt::os::window::want_relative_mouse(rt::os::window::kPad,
+                                        active && g_cursor_pos.load() == system_cursor_pos &&
+                                            rt::keys::window_has_focus());
     for (const auto& b : kKeyBindings) SDL_SetJoystickVirtualButton(g_keyboard.js, b.sdl_button, down[b.sdl_button]);
     const int reach = lx && ly ? kStickDiagonal : kStickFull;
     SDL_SetJoystickVirtualAxis(g_keyboard.js, SDL_GAMEPAD_AXIS_LEFTX, static_cast<Sint16>(lx * reach));

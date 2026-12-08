@@ -1,4 +1,5 @@
 #include "diag/debug_overlay.h"
+#include "os/window.h"
 
 #include "core/overlay_stats.h"
 #include "memory/memory_report.h"
@@ -116,6 +117,7 @@ bool DebugOverlay::shown() {
         hidden = !hidden;
         BT_INFO("overlay", "%s (%s)\n", hidden ? "hidden" : "shown", rt::keys::name(rt::keys::Hotkey::overlay));
     }
+    rt::os::window::want_relative_mouse(rt::os::window::kPointerUi, !hidden);  // the overlay's mouse needs the pointer
     return !hidden;
 }
 
@@ -279,17 +281,14 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     // Text at a size proportional to the window: the 1440p size there, half of it at 720p
     io.FontGlobalScale = std::clamp(float(frame.extent.height) / 1440.0f, 0.45f, 2.0f);
     io.DeltaTime = std::max(frame_time / 1000.0f, 1e-4f);
-    {  // The mouse, while the title's window (this process's foreground window) has focus. The OS cursor is shown
-       // over the window (gameinput's show_cursor_over), so ImGui draws none of its own.
-        HWND window = GetForegroundWindow();
-        DWORD process = 0;
-        if (window) GetWindowThreadProcessId(window, &process);
-        POINT cursor{};
-        RECT client{};
-        if (window && process == GetCurrentProcessId() && GetCursorPos(&cursor) && ScreenToClient(window, &cursor) &&
-            GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
-            io.AddMousePosEvent(float(cursor.x) * float(frame.extent.width) / float(client.right),
-                                float(cursor.y) * float(frame.extent.height) / float(client.bottom));
+    {  // The mouse, while the game window has focus and the pointer is over it. The overlay keeps the pointer free
+       // while it is shown (shown()), and the system cursor is drawn over the window, so ImGui draws none of its own.
+        int x = 0, y = 0;
+        std::uint32_t width = 0, height = 0;
+        if (rt::os::window::has_focus() && rt::os::window::pointer(x, y) && rt::os::window::client_size(width, height) &&
+            width > 0 && height > 0) {
+            io.AddMousePosEvent(float(x) * float(frame.extent.width) / float(width),
+                                float(y) * float(frame.extent.height) / float(height));
             io.AddMouseButtonEvent(0, rt::keys::down(VK_LBUTTON));
         } else {
             io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);

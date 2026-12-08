@@ -261,7 +261,6 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | Switch | Type | Default | What it does |
 |---|---|---|---|
 | `BOOTYTRAP_AUTO_PRESS` | str | unset | Scripted presses BUTTON@seconds (comma list; A B X Y START BACK), 200 ms each |
-| `BOOTYTRAP_CLIP_CURSOR` | flag | `0` | Keep the cursor inside the focused game window (raw input only) |
 | `BOOTYTRAP_DS_LIGHTBAR` | str | unset | DualSense light bar: RRGGBB or off (unset keeps SDL's player colour) |
 | `BOOTYTRAP_DS_TRIGGERS` | str | `game` | DualSense adaptive triggers: game (its own effects, else rumble), rumble, resistance or off (0) |
 | `BOOTYTRAP_DS_TRIGGER_FREQ` | u64 | `30` | DualSense trigger rumble frequency in Hz (1..255) |

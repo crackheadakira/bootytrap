@@ -233,7 +233,6 @@ SWITCH(XS_WAIT_EVENT_SLOT, u64, "80", platform, "Xbox device slot for WaitFrameE
 
 // input
 SWITCH(AUTO_PRESS, str, "", input, "Scripted presses BUTTON@seconds (comma list; A B X Y START BACK), 200 ms each")
-SWITCH(CLIP_CURSOR, flag, "0", input, "Keep the cursor inside the focused game window (raw input only)")
 SWITCH(DS_LIGHTBAR, str, "", input, "DualSense light bar: RRGGBB or off (unset keeps SDL's player colour)")
 SWITCH(DS_TRIGGERS, str, "game", input, "DualSense adaptive triggers: game (its own effects, else rumble), rumble, resistance or off (0)")
 SWITCH(DS_TRIGGER_FREQ, u64, "30", input, "DualSense trigger rumble frequency in Hz (1..255)")

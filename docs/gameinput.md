@@ -89,8 +89,7 @@ default.
 | left mouse button | right trigger (fire) |
 
 Letters are Windows virtual-key codes, so `Y` is the key labelled Y on the active layout (it sits where Z does on a
-QWERTY keyboard with a German layout). Mouse buttons are the physical ones: `GetAsyncKeyState` ignores the
-swapped-buttons setting.
+QWERTY keyboard with a German layout). Mouse buttons are SDL's: left and right as the system reports them.
 
 WASD pushes the left stick to full deflection. Opposite keys cancel (W+S is centered on Y), and a diagonal sits on
 the round gate as a real stick reports it: about 0.707 on each axis, not 1.
@@ -100,25 +99,19 @@ the stick keeps 7/8 of its value and adds 1024 axis units (of 32767, times `BOOT
 clamped to full. Steady movement of 4 counts a poll (2000 a second) is full deflection; when the mouse stops, the
 stick falls back from full to exactly 0 in 67 polls (134 ms). Moving the mouse down pushes the stick down.
 
-The movement comes from raw input (`WM_INPUT`): what the mouse itself reports, so it does not stop at the edge of the
-screen and Windows' pointer acceleration does not change it. When the keyboard pad attaches, the shim starts one
-thread with a message-only window (never shown) registered for raw mouse input (`RIDEV_INPUTSINK`), which adds each
-relative movement to a running total; the poll takes the difference of that total between polls. Absolute reports
-(remote desktop, some virtual machines, pen tablets) are ignored. If the window or the registration fails, the shim
-logs it and falls back to `GetCursorPos` deltas, which stop at the screen edge. A count is one step of the mouse's
-sensor, about a pixel at Windows' default pointer speed without acceleration, so the feel depends on the mouse's DPI.
+The movement comes from the game window's SDL mouse events (the window actor, `runtime/os/window.h`), summed into a
+running total; the poll takes the difference of that total between polls. While the keyboard pad is active and the
+window has focus, the window is in SDL's relative mouse mode: the pointer is hidden and locked to the window, and the
+motion is what the mouse reports, so it does not stop at the edge of the screen and pointer acceleration does not
+change it. Relative mode is released when focus moves away, when the keyboard pad is turned off, and while the debug
+overlay is shown (its mouse needs the pointer; F1 hides it). A count is one step of the mouse's sensor, so the feel
+depends on the mouse's DPI.
 
-With raw input on and a window of this process in the foreground, the cursor is kept inside that window's client
-area (`ClipCursor`, re-applied every 100 ms) so that a click cannot land on another window; it is released when focus
-moves away or the keyboard pad is turned off. The cursor stays visible: hiding it has to happen on the thread that
-owns the game's window, which is the title's, not the shim's.
-
-Keys are read with `GetAsyncKeyState`, which needs no window or message loop (SDL's keyboard is part of its video
-subsystem, which this build leaves out) and works under Wine. With `BOOTYTRAP_KEYBOARD_PAD=1` keys count only while a
-window of this process is in the foreground, so typing in another application presses nothing, and every button,
-stick and trigger is released when focus moves away (the cursor is read afresh when focus returns, so the right
-stick does not jump). `BOOTYTRAP_KEYBOARD_PAD=always` reads them whatever has focus; a console tool such as
-  `gameinput_probe` needs it, because its console window belongs to the terminal, not to the tool.
+Keys come from the same window: the actor keeps which Windows virtual-key codes are held. With
+`BOOTYTRAP_KEYBOARD_PAD=1` keys count only while the game window has focus, so typing in another application presses
+nothing, and every button, stick and trigger is released when focus moves away. `BOOTYTRAP_KEYBOARD_PAD=always`
+applies the bindings whatever has focus, but the keys themselves are still the game window's; `gameinput_probe` and
+the tests drive the pad through `set_keyboard_source` and `set_cursor_source` instead.
 - Force feedback and haptics run through a fake haptic backend (`rt::gameinput::set_haptic_source`), because SDL's
   virtual joysticks report no haptics: the motor count, axes and effect flags a wheel reports, and a pad without SDL
   haptics reporting no motor at all; `CreateForceFeedbackEffect` and its `E_INVALIDARG` cases; a constant effect
@@ -517,9 +510,6 @@ These need the game executable or a test on hardware:
 - **Identical pads at start**: twins are numbered in the order the shim opens them. For pads already connected when
   it starts, that is SDL's enumeration order, not measured on Windows for identical pads; if it varies between runs,
   so does which pad gets which id.
-- **Raw mouse registration**: Windows keeps one raw-input target window per device type and process, so if the title
-  registers raw mouse input itself (a console title is not expected to), it replaces the shim's registration and the
-  right stick falls back to nothing. The shim does not detect that yet.
 - **Keyboard pad as a second pad**: it is one more connected gamepad, so with a controller plugged in the title sees
   two. A title that follows only the first pad it saw, or asks the player to press a button to pick the active pad,
   may ignore one of them; whether the game does either is unknown.
