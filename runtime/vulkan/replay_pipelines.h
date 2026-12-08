@@ -252,6 +252,10 @@ struct GraphicsPipeline {
     // it binds, through format_variant (colours by slot, VK_FORMAT_UNDEFINED where unbound; depth and its aspects).
     bool formats_from_targets = false;
     bool depth_bounds = false;  // tests the depth bounds, dynamic state set from each draw's Draw::depth_bounds
+    // Xbox derived depth/stencil options can replace the dynamic stencil reference independently per face.
+    bool xbox_stencil_reference_override = false;
+    std::uint32_t xbox_stencil_reference_front = 0;
+    std::uint32_t xbox_stencil_reference_back = 0;
     // quad_mask: the draw has an OMSetSampleMaskX mask, so its pixel shader is specialized to apply it
     // rect: a RECTLIST draw, whose vertex shader is followed by a geometry shader that completes each rectangle
     std::function<VkPipeline(const std::vector<VkFormat>& colors, VkFormat depth, VkImageAspectFlags aspects,

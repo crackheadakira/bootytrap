@@ -34,6 +34,7 @@ const TitleMirror* find_title_mirror(std::uint64_t va) {
 
 thread_local bool t_formats_from_targets = false;
 thread_local bool t_depth_bounds = false;
+thread_local XboxDerivedPsoState t_xbox_derived_pso_state{};
 
 // DEBUG: live texture memory by how the texture was made (placed at a title VA by device slot 133, or otherwise) and
 // whether the GPU writes it (render target, depth, UAV), for the texture breakdown report: where the texture VRAM is

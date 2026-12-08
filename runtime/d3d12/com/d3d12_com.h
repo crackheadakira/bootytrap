@@ -12,6 +12,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -577,6 +578,51 @@ extern thread_local bool t_formats_from_targets;
 // Set while a pipeline with the depth-bounds test is made (a console pipeline's DB_DEPTH_CONTROL bit 3, a stream's
 // DepthBoundsTestEnable): the pipeline takes the list's bounds per draw (GraphicsPipeline::depth_bounds)
 extern thread_local bool t_depth_bounds;
+
+// Xbox's CreateDerivedGraphicsPipelineStateX extensions. The console device proxy holds these while it builds the
+// corresponding Vulkan pipeline; the base D3D12 description cannot represent per-face stencil masks or the Xbox-only
+// pixel/depth options.
+struct XboxPixelShaderOptions {
+    std::uint32_t per_sample_iteration = 0;
+    std::uint32_t z_order = 0;
+    std::uint32_t texkill = 0;
+    std::uint32_t exec_on_hier_fail = 0;
+    std::uint32_t exec_on_noop = 0;
+    std::uint32_t depth_before_shader = 0;
+    std::uint32_t conservative_z_export = 0;
+    std::uint32_t out_of_order_rasterization = 0;
+};
+struct XboxDepthStencilOptions {
+    std::uint32_t back_face_disable = 0;
+    std::uint32_t depth_bounds_disable = 0;
+    std::uint32_t color_writes_on_depth_fail_enable = 0;
+    std::uint32_t color_writes_on_depth_pass_disable = 0;
+    std::uint8_t stencil_read_mask_back = 0;
+    std::uint8_t stencil_write_mask_back = 0;
+    std::uint8_t stencil_test_ref_value_front = 0;
+    std::uint8_t stencil_test_ref_value_back = 0;
+    std::uint8_t stencil_op_ref_value_front = 0;
+    std::uint8_t stencil_op_ref_value_back = 0;
+};
+struct XboxGraphicsShaderLimits {
+    std::uint32_t values[15]{};
+};
+struct XboxTessellationParameters {
+    std::uint32_t patches_per_threadgroup = 0;
+    float tessellation_factor_threshold = 0;
+    std::uint32_t ds_wave_threshold = 0;
+};
+struct XboxDerivedPsoState {
+    bool has_pixel_shader_options = false;
+    XboxPixelShaderOptions pixel_shader_options{};
+    bool has_depth_stencil_options = false;
+    XboxDepthStencilOptions depth_stencil_options{};
+    bool has_graphics_shader_limits = false;
+    XboxGraphicsShaderLimits graphics_shader_limits{};
+    bool has_tessellation_parameters = false;
+    XboxTessellationParameters tessellation_parameters{};
+};
+extern thread_local XboxDerivedPsoState t_xbox_derived_pso_state;
 
 // Where each root parameter's arguments go in the 32 user-data dwords the translated shaders read (docs section
 // 3.5). Built when a Vulkan device creates the root signature. A signature can be bound at either bind point, so it

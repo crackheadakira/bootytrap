@@ -8,6 +8,116 @@
 
 namespace rt::d3d12 {
 namespace vkd {
+namespace {
+
+// Apply the Xbox pixel-shader controls that have a SPIR-V/Vulkan representation. The remainder of the options
+// either select Xbox scheduling heuristics or are refused by the caller when they change observable behavior.
+bool patch_xbox_pixel_options(std::vector<std::uint32_t>& words, const XboxPixelShaderOptions& options,
+                              bool& changed, std::string& why) {
+    constexpr std::uint32_t kMagic = 0x07230203;
+    constexpr std::uint16_t kOpEntryPoint = 15, kOpExecutionMode = 16, kOpExecutionModeId = 331, kOpDecorate = 71;
+    constexpr std::uint16_t kOpCapability = 17;
+    constexpr std::uint32_t kSampleRateShading = 35;
+    constexpr std::uint16_t kOpNop = 0, kOpKill = 252, kOpDemote = 5380;
+    constexpr std::uint32_t kFragment = 4, kEarlyFragmentTests = 9, kDepthGreater = 14, kDepthLess = 15,
+                            kDepthUnchanged = 16, kBuiltIn = 11, kFragDepth = 22;
+    if (words.size() < 5 || words[0] != kMagic) {
+        why = "invalid SPIR-V module";
+        return false;
+    }
+
+    std::uint32_t fragment_entry = 0;
+    std::size_t mode_end = 0;
+    bool writes_depth = false;
+    bool uses_sample_rate = false;
+    bool has_early = false;
+    bool has_kill = false;
+    for (std::size_t at = 5; at < words.size();) {
+        const std::uint32_t header = words[at];
+        const std::uint32_t count = header >> 16;
+        const std::uint16_t opcode = std::uint16_t(header);
+        if (!count || count > words.size() - at) {
+            why = "malformed SPIR-V instruction stream";
+            return false;
+        }
+        if (opcode == kOpEntryPoint || opcode == kOpExecutionMode || opcode == kOpExecutionModeId)
+            mode_end = at + count;
+        if (opcode == kOpEntryPoint && count >= 4 && words[at + 1] == kFragment)
+            fragment_entry = words[at + 2];
+        if (opcode == kOpDecorate && count >= 4 && words[at + 2] == kBuiltIn && words[at + 3] == kFragDepth)
+            writes_depth = true;
+        if (opcode == kOpKill) has_kill = true;
+        if (opcode == kOpCapability && count == 2 && words[at + 1] == kSampleRateShading)
+            uses_sample_rate = true;
+        if (opcode == kOpExecutionMode && count >= 3 && words[at + 1] == fragment_entry) {
+            has_early |= words[at + 2] == kEarlyFragmentTests;
+        }
+        at += count;
+    }
+    if (!fragment_entry) {
+        why = "fragment entry point not found";
+        return false;
+    }
+    if (options.texkill == 2 && has_kill) {
+        why = "TexKill disable cannot rewrite an OpKill terminator safely";
+        return false;
+    }
+    if (options.per_sample_iteration == 2 && uses_sample_rate) {
+        why = "the fragment shader uses sample-rate inputs";
+        return false;
+    }
+
+    const bool set_early = options.depth_before_shader == 1;
+    const bool clear_early = options.depth_before_shader == 2;
+    std::vector<std::uint32_t> additions;
+    const auto add_mode = [&](std::uint32_t mode) {
+        additions.push_back((3u << 16) | kOpExecutionMode);
+        additions.push_back(fragment_entry);
+        additions.push_back(mode);
+    };
+    if (set_early && !has_early) add_mode(kEarlyFragmentTests);
+    const bool replace_depth_mode = writes_depth &&
+                                    (options.conservative_z_export == 1 || options.conservative_z_export == 2 ||
+                                     options.conservative_z_export == 3);
+    if (replace_depth_mode) {
+        if (options.conservative_z_export == 2) add_mode(kDepthLess);
+        if (options.conservative_z_export == 3) add_mode(kDepthGreater);
+    }
+
+    std::vector<std::uint32_t> patched;
+    patched.reserve(words.size() + additions.size());
+    patched.insert(patched.end(), words.begin(), words.begin() + 5);
+    for (std::size_t at = 5; at < words.size();) {
+        const std::uint32_t header = words[at];
+        const std::uint32_t count = header >> 16;
+        const std::uint16_t opcode = std::uint16_t(header);
+        if (at == mode_end) patched.insert(patched.end(), additions.begin(), additions.end());
+        bool omit = false;
+        if (opcode == kOpExecutionMode && count >= 3 && words[at + 1] == fragment_entry) {
+            const std::uint32_t mode = words[at + 2];
+            omit = (clear_early && mode == kEarlyFragmentTests) ||
+                   (replace_depth_mode && (mode == kDepthGreater || mode == kDepthLess || mode == kDepthUnchanged));
+        }
+        if (!omit) {
+            const std::size_t begin = patched.size();
+            patched.insert(patched.end(), words.begin() + at, words.begin() + at + count);
+            if (opcode == kOpDemote && options.texkill == 2) {
+                if (count != 1) {
+                    why = "unexpected OpDemoteToHelperInvocation encoding";
+                    return false;
+                }
+                patched[begin] = (count << 16) | kOpNop;
+            }
+        }
+        at += count;
+    }
+    changed = patched != words;
+    if (changed) words = std::move(patched);
+    return true;
+}
+
+}  // namespace
+
 HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const D3D12_SHADER_BYTECODE* ms,
                                        const D3D12_SHADER_BYTECODE* as) {
     auto& vk = device_.context->vk;
@@ -73,6 +183,29 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
     if (!samples || samples > D3D12_MAX_MULTISAMPLE_SAMPLE_COUNT || (samples & (samples - 1))) {
         log_once("invalid graphics pipeline sample count:", int(samples));
         return E_INVALIDARG;
+    }
+    const XboxDerivedPsoState& xbox = t_xbox_derived_pso_state;
+    const XboxPixelShaderOptions& pixel_options = xbox.pixel_shader_options;
+    if (xbox.has_pixel_shader_options &&
+        (pixel_options.per_sample_iteration > 2 || pixel_options.z_order > 4 || pixel_options.texkill > 2 ||
+         pixel_options.exec_on_hier_fail > 2 || pixel_options.exec_on_noop > 2 || pixel_options.depth_before_shader > 2 ||
+         pixel_options.conservative_z_export > 3 || pixel_options.out_of_order_rasterization > 8)) {
+        log_once("invalid Xbox pixel-shader option value in a derived PSO:", 0);
+        return E_INVALIDARG;
+    }
+    if (xbox.has_pixel_shader_options && pixel_options.depth_before_shader == 1 &&
+        pixel_options.exec_on_hier_fail == 1) {
+        log_once("Xbox pixel options request both depth-before-shader and execution on hierarchical depth failure", 0);
+        return E_INVALIDARG;
+    }
+    if (xbox.has_pixel_shader_options &&
+        (pixel_options.exec_on_hier_fail || pixel_options.exec_on_noop ||
+         pixel_options.z_order || pixel_options.out_of_order_rasterization)) {
+        BT_WARN_FIRST(32, "d3d12", "derived pixel options require Xbox raster controls "
+                      "(hier fail %u, noop %u, Z order %u, raster order %u)\n",
+                      pixel_options.exec_on_hier_fail, pixel_options.exec_on_noop,
+                      pixel_options.z_order, pixel_options.out_of_order_rasterization);
+        return E_NOTIMPL;
     }
     // D3D12 takes quality 0 and the two pattern values (measured natively on an RX 7800 XT, a Radeon iGPU and
     // WARP: 0, D3D12_STANDARD_MULTISAMPLE_PATTERN and D3D12_CENTER_MULTISAMPLE_PATTERN succeed, 1 is
@@ -261,6 +394,19 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
                 BT_INFO("d3d12", "%s: dual-source blending, second source %s\n", stage.entry->name.c_str(),
                         moved ? "moved to Location 0, Index 1" : "left as it is (no Location 1 output)");
         }
+        if (stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT && xbox.has_pixel_shader_options &&
+            (pixel_options.texkill == 2 || pixel_options.depth_before_shader || pixel_options.conservative_z_export ||
+             (samples > 1 && pixel_options.per_sample_iteration == 2))) {
+            if (stage.words.empty()) stage.words = library->spirv(*stage.entry);
+            std::string why;
+            bool changed = false;
+            if (!patch_xbox_pixel_options(stage.words, pixel_options, changed, why)) {
+                BT_WARN_FIRST(32, "d3d12", "%s: cannot apply derived pixel options: %s\n",
+                              stage.entry->name.c_str(), why.c_str());
+                return E_NOTIMPL;
+            }
+            stage.patched |= changed;
+        }
         // After the f16 link above, which can also edit the pixel shader's words.
         if (depth24_fragment && stage.bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
             std::string why;
@@ -443,6 +589,14 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
     const VkSampleMask sample_mask = desc.SampleMask;
     multisample.pSampleMask = &sample_mask;
     multisample.alphaToCoverageEnable = desc.BlendState.AlphaToCoverageEnable;
+    if (xbox.has_pixel_shader_options && pixel_options.per_sample_iteration != 0 && samples > 1) {
+        multisample.sampleShadingEnable = pixel_options.per_sample_iteration == 1;
+        multisample.minSampleShading = multisample.sampleShadingEnable ? 1.0f : 0.0f;
+        if (multisample.sampleShadingEnable && !device_.info.features.sampleRateShading) {
+            log_once("Xbox PerSampleIteration=ENABLE needs the Vulkan sampleRateShading feature", 0);
+            return E_NOTIMPL;
+        }
+    }
 
     const D3D12_DEPTH_STENCIL_DESC& ds = desc.DepthStencilState;
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -452,6 +606,13 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
     depth.stencilTestEnable = ds.StencilEnable;
     depth.front = stencil_face(ds.FrontFace, ds.StencilReadMask, ds.StencilWriteMask);
     depth.back = stencil_face(ds.BackFace, ds.StencilReadMask, ds.StencilWriteMask);
+    if (t_xbox_derived_pso_state.has_depth_stencil_options) {
+        const XboxDepthStencilOptions& options = t_xbox_derived_pso_state.depth_stencil_options;
+        // D3D12_DEPTH_STENCIL_DESC has one mask pair for both faces. Xbox's derived state overrides the back face
+        // independently; Vulkan keeps those masks in each VkStencilOpState.
+        depth.back.compareMask = options.stencil_read_mask_back;
+        depth.back.writeMask = options.stencil_write_mask_back;
+    }
     if (t_depth_bounds) {  // the bounds are dynamic state, set per draw from the list's OMSetDepthBounds
         if (device_.info.features.depthBounds) {
             depth.depthBoundsTestEnable = VK_TRUE;
@@ -477,7 +638,10 @@ HRESULT PipelineState::create_graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC&
         blends[i].srcAlphaBlendFactor = blend_factor(b.SrcBlendAlpha);
         blends[i].dstAlphaBlendFactor = blend_factor(b.DestBlendAlpha);
         blends[i].alphaBlendOp = blend_op(b.BlendOpAlpha);
-        blends[i].colorWriteMask = b.RenderTargetWriteMask & 0xf;  // R, G, B, A in both APIs
+        blends[i].colorWriteMask = xbox.has_depth_stencil_options &&
+                                           xbox.depth_stencil_options.color_writes_on_depth_pass_disable
+                                       ? 0
+                                       : b.RenderTargetWriteMask & 0xf;  // R, G, B, A in both APIs
         // B8G8R8X8 has no alpha, so blending reads destination alpha as 1 there (WARP and AMD's D3D12 driver),
         // where its BGRA8 Vulkan image would read the X byte. For colour SRC_ALPHA_SAT is min(As, 1 - Ad), so 0;
         // for alpha it is 1 in both APIs already.

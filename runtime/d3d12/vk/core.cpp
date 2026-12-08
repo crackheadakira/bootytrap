@@ -676,6 +676,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
     enable.logicOp = chosen_features.logicOp;
     enable.depthClamp = chosen_features.depthClamp;
     enable.geometryShader = chosen_features.geometryShader;  // translated geometry shaders (195 in the corpus)
+    enable.sampleRateShading = chosen_features.sampleRateShading;
     enable.depthBounds = chosen_features.depthBounds;  // console pipelines' depth-bounds test (OMSetDepthBoundsX)
     // What translated shaders declare (the index's `features`): 64-bit integers in most of the corpus (25,803 of
     // 26,503 entries), doubles, 16-bit integers, clip and cull distances in a few vertex shaders, image stores

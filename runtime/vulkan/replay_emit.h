@@ -1081,9 +1081,15 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             } else {
                 dynamic.forget_input_assembly();
             }
-            if (dynamic.stencil(draw->stencil_front, draw->stencil_back)) {
-                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_FRONT_BIT, draw->stencil_front);
-                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_BACK_BIT, draw->stencil_back);
+            const std::uint32_t stencil_front = graphics.xbox_stencil_reference_override
+                                                     ? graphics.xbox_stencil_reference_front
+                                                     : draw->stencil_front;
+            const std::uint32_t stencil_back = graphics.xbox_stencil_reference_override
+                                                    ? graphics.xbox_stencil_reference_back
+                                                    : draw->stencil_back;
+            if (dynamic.stencil(stencil_front, stencil_back)) {
+                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_FRONT_BIT, stencil_front);
+                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_BACK_BIT, stencil_back);
             }
             // Depth bounds are dynamic only in pipelines that test them: any other pipeline leaves them undefined
             if (graphics.depth_bounds && vk.set_depth_bounds) {

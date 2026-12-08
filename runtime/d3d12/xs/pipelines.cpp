@@ -403,6 +403,7 @@ struct SavedPipeline {
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::vector<std::string> names;
     bool depth_bounds = false;  // DB_DEPTH_CONTROL.DEPTH_BOUNDS_ENABLE: the draws test OMSetDepthBoundsX's bounds
+    rt::d3d12::XboxDerivedPsoState xbox{};
 
     void fix() {  // the pointers into this object's own storage
         for (std::size_t i = 0; i < elements.size(); ++i) elements[i].SemanticName = names[i].c_str();
@@ -414,7 +415,8 @@ std::unordered_map<void*, std::shared_ptr<SavedPipeline>> g_saved_pipelines;
 
 void save_pipeline(void* pipeline, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                    const std::vector<D3D12_INPUT_ELEMENT_DESC>& elements, const std::vector<std::string>& names,
-                   std::string origin, D3D12_SHADER_BYTECODE ms, bool depth_bounds) {
+                   std::string origin, D3D12_SHADER_BYTECODE ms, bool depth_bounds,
+                   rt::d3d12::XboxDerivedPsoState xbox) {
     auto saved = std::make_shared<SavedPipeline>();
     saved->origin = std::move(origin);
     saved->depth_bounds = depth_bounds;
@@ -422,6 +424,7 @@ void save_pipeline(void* pipeline, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& des
     saved->ms = ms;
     saved->elements = elements;
     saved->names = names;
+    saved->xbox = xbox;
     saved->fix();
     std::lock_guard lock(g_saved_pipelines_mutex);
     g_saved_pipelines[pipeline] = std::move(saved);
@@ -514,6 +517,12 @@ bool console_pipeline_layout(void* pipeline, std::vector<D3D12_INPUT_ELEMENT_DES
     if (it == g_saved_pipelines.end()) return false;
     out = it->second->elements;
     return true;
+}
+
+void save_pipeline(void* pipeline, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                   const std::vector<D3D12_INPUT_ELEMENT_DESC>& elements, const std::vector<std::string>& names,
+                   std::string origin, D3D12_SHADER_BYTECODE ms, bool depth_bounds) {
+    save_pipeline(pipeline, desc, elements, names, std::move(origin), ms, depth_bounds, {});
 }
 
 HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* raw, const IID* riid, void** out) {
@@ -710,8 +719,7 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
 // (the retail title's FUN_142479f40, call at RVA 0x247a5c8). Each record is 0x14c bytes, a u32 kind and a D3D12
 // structure from the title's state tables, read from their logged fields: kind 0 a D3D12_DEPTH_STENCIL_DESC (depth
 // off, ALWAYS, masks 0xff/0x00, KEEP/KEEP/KEEP/ALWAYS), kind 1 a D3D12_RASTERIZER_DESC (SOLID, BACK, CCW, depth clip),
-// kind 2 a D3D12_BLEND_DESC (enable, SRC_ALPHA, INV_SRC_ALPHA, ADD, ...). Kind 5 is not decoded yet: it is logged and
-// the base's state kept.
+// kind 2 a D3D12_BLEND_DESC (enable, SRC_ALPHA, INV_SRC_ALPHA, ADD, ...). Kinds 3 through 7 carry the sample mask and Xbox extensions.
 HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32_t count, const std::uint8_t* records,
                                       const IID* riid, void** out) {
     note_slot(55);
@@ -736,6 +744,55 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
         const std::uint8_t* r = records + i * kRecord;
         std::uint32_t kind;
         std::memcpy(&kind, r, 4);
+        if (kind == 3) {
+            std::memcpy(&derived.desc.SampleMask, r + 4, sizeof(derived.desc.SampleMask));
+            std::snprintf(note, sizeof(note), " [sample mask 0x%08x]", derived.desc.SampleMask);
+            kinds += note;
+            continue;
+        }
+        if (kind == 4) {
+            static_assert(sizeof(rt::d3d12::XboxPixelShaderOptions) == 8 * sizeof(std::uint32_t));
+            std::memcpy(&derived.xbox.pixel_shader_options, r + 4, sizeof(derived.xbox.pixel_shader_options));
+            derived.xbox.has_pixel_shader_options = true;
+            const auto& o = derived.xbox.pixel_shader_options;
+            std::snprintf(note, sizeof(note), " [pixel options sample/z/kill/hier/noop/depth/conservative/ooo %u/%u/%u/%u/%u/%u/%u/%u]",
+                          o.per_sample_iteration, o.z_order, o.texkill, o.exec_on_hier_fail, o.exec_on_noop,
+                          o.depth_before_shader, o.conservative_z_export, o.out_of_order_rasterization);
+            kinds += note;
+            continue;
+        }
+        if (kind == 5) {
+            static_assert(sizeof(rt::d3d12::XboxDepthStencilOptions) == 24);
+            std::memcpy(&derived.xbox.depth_stencil_options, r + 4, sizeof(derived.xbox.depth_stencil_options));
+            derived.xbox.has_depth_stencil_options = true;
+            const auto& o = derived.xbox.depth_stencil_options;
+            if (o.depth_bounds_disable) derived.depth_bounds = false;
+            std::snprintf(note, sizeof(note),
+                          " [depth options back disable %u bounds disable %u color depth-fail/pass %u/%u masks %02x/%02x refs test %02x/%02x op %02x/%02x]",
+                          o.back_face_disable, o.depth_bounds_disable, o.color_writes_on_depth_fail_enable,
+                          o.color_writes_on_depth_pass_disable, unsigned(o.stencil_read_mask_back),
+                          unsigned(o.stencil_write_mask_back), unsigned(o.stencil_test_ref_value_front),
+                          unsigned(o.stencil_test_ref_value_back), unsigned(o.stencil_op_ref_value_front),
+                          unsigned(o.stencil_op_ref_value_back));
+            kinds += note;
+            continue;
+        }
+        if (kind == 6) {
+            static_assert(sizeof(rt::d3d12::XboxGraphicsShaderLimits) == 15 * sizeof(std::uint32_t));
+            std::memcpy(&derived.xbox.graphics_shader_limits, r + 4, sizeof(derived.xbox.graphics_shader_limits));
+            derived.xbox.has_graphics_shader_limits = true;
+            kinds += " [graphics shader limits]";
+            BT_WARN_FIRST(4, "d3d12_xs", "slot 55 Xbox graphics shader limits have no Vulkan wave/CU scheduling equivalent\n");
+            continue;
+        }
+        if (kind == 7) {
+            static_assert(sizeof(rt::d3d12::XboxTessellationParameters) == 12);
+            std::memcpy(&derived.xbox.tessellation_parameters, r + 4, sizeof(derived.xbox.tessellation_parameters));
+            derived.xbox.has_tessellation_parameters = true;
+            kinds += " [tessellation parameters]";
+            BT_WARN_FIRST(4, "d3d12_xs", "slot 55 Xbox tessellation scheduling parameters have no Vulkan equivalent\n");
+            continue;
+        }
         if (kind == 0) {
             std::memcpy(&derived.desc.DepthStencilState, r + 4, sizeof(D3D12_DEPTH_STENCIL_DESC));
             const auto& d = derived.desc.DepthStencilState;
@@ -767,31 +824,41 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
             kinds += note;
             continue;
         }
-        std::snprintf(note, sizeof(note), " [kind %u kept]", kind);
-        kinds += note;
-        static std::atomic<int> logged[8]{};
-        if (kind < 8 && logged[kind].fetch_add(1, std::memory_order_relaxed) < 3) {
-            std::string words;
-            char word[12];
-            for (int w = 1; w < 24; ++w) {
-                std::uint32_t v;
-                std::memcpy(&v, r + 4 * w, 4);
-                std::snprintf(word, sizeof(word), " %08x", v);
-                words += word;
-            }
-            BT_INFO("d3d12_xs", "slot 55 record kind %u kept as the base's:%s", kind, words.c_str());
+        BT_INFO_FIRST(8, "d3d12_xs", "slot 55 has unknown derived state kind %u; refusing it\n", kind);
+        return E_INVALIDARG;
+    }
+    // The title's derived depth/stencil records carry a back-face stencil mask. Vulkan has separate front/back
+    // masks, but a few Xbox extensions have no fixed-function Vulkan equivalent. Refuse those rather than silently
+    // make the front-face state apply to both sides.
+    if (derived.xbox.has_depth_stencil_options) {
+        const auto& o = derived.xbox.depth_stencil_options;
+        const bool refs_match = o.stencil_test_ref_value_front == o.stencil_op_ref_value_front &&
+                                o.stencil_test_ref_value_back == o.stencil_op_ref_value_back;
+        if (o.back_face_disable || o.color_writes_on_depth_fail_enable ||
+            !refs_match) {
+            BT_WARN_FIRST(8, "d3d12_xs", "slot 55 depth/stencil options need Xbox-only behavior (back disable %u, "
+                          "color fail/pass %u/%u, test/op refs %u/%u and %u/%u); refusing this derived PSO\n",
+                          o.back_face_disable, o.color_writes_on_depth_fail_enable, o.color_writes_on_depth_pass_disable,
+                          unsigned(o.stencil_test_ref_value_front), unsigned(o.stencil_op_ref_value_front),
+                          unsigned(o.stencil_test_ref_value_back), unsigned(o.stencil_op_ref_value_back));
+            return E_NOTIMPL;
         }
     }
+    const bool formats_before = rt::d3d12::t_formats_from_targets;
+    const bool bounds_before = rt::d3d12::t_depth_bounds;
+    const auto xbox_before = rt::d3d12::t_xbox_derived_pso_state;
     rt::d3d12::t_formats_from_targets = true;
     rt::d3d12::t_depth_bounds = derived.depth_bounds;  // records replace a desc without bounds: the base's stays
+    rt::d3d12::t_xbox_derived_pso_state = derived.xbox;
     const HRESULT hr = create_pipeline(self->real, derived.desc, derived.ms, *riid, out);
-    rt::d3d12::t_formats_from_targets = false;
-    rt::d3d12::t_depth_bounds = false;
+    rt::d3d12::t_formats_from_targets = formats_before;
+    rt::d3d12::t_depth_bounds = bounds_before;
+    rt::d3d12::t_xbox_derived_pso_state = xbox_before;
     if (SUCCEEDED(hr) && *out) {
         char from[64];
         std::snprintf(from, sizeof(from), "slot55 from %p (%u records", base, count);
         save_pipeline(*out, derived.desc, derived.elements, derived.names, from + kinds + "): " + saved->origin,
-                      derived.ms, derived.depth_bounds);
+                      derived.ms, derived.depth_bounds, derived.xbox);
     }
     if (FAILED(hr))
         BT_WARN_FIRST(32, "d3d12_xs", "slot 55 pipeline failed with 0x%08lx: topology type %d, strip cut %d, "
