@@ -519,43 +519,11 @@ bool WindowPresenter::hdr_active() const { return presenter_->hdr_active(); }
 void WindowPresenter::force_hdr_encoding(bool on) { presenter_->force_hdr_encoding(on); }
 std::uint64_t WindowPresenter::composed_presents() const { return presenter_->composed_presents(); }
 
-// DISPLAYCONFIG_SDR_WHITE_LEVEL.SDRWhiteLevel is the white level in units of 80/1000 nits: 1000 is 80 nits (the scRGB 1.0),
-// 2500 is 200 nits (MS Learn, DISPLAYCONFIG_SDR_WHITE_LEVEL). Zero is not a level.
-float sdr_white_nits_from_level(unsigned long level) { return float(level) / 1000.0f * 80.0f; }
-
+// The SDR white level of the display the window is on, from the window actor (os/window.h); 0 for a window the
+// actor did not make (a test's own) or when the display does not say.
 float WindowPresenter::display_sdr_white_nits() const {
-    if (!window_) return 0.0f;
-    // The GDI name of the monitor the window is on, matched to a display path's source, whose target has the setting.
-    MONITORINFOEXW monitor{};
-    monitor.cbSize = sizeof(monitor);
-    if (!GetMonitorInfoW(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST), &monitor)) return 0.0f;
-    // The active configuration can change between the size query and the read (a hot-plug): ERROR_INSUFFICIENT_BUFFER asks
-    // for the sizes again (the pattern Microsoft documents for QueryDisplayConfig).
-    UINT32 path_count = 0, mode_count = 0;
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-    LONG status = ERROR_INSUFFICIENT_BUFFER;
-    for (int attempt = 0; attempt < 8 && status == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
-        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS) return 0.0f;
-        paths.assign(path_count, {});
-        modes.assign(mode_count, {});
-        status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr);
-    }
-    if (status != ERROR_SUCCESS) return 0.0f;  // the caller keeps the last good value
-    for (UINT32 i = 0; i < path_count; ++i) {
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-        source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source), paths[i].sourceInfo.adapterId,
-                        paths[i].sourceInfo.id};
-        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
-            std::wcscmp(source.viewGdiDeviceName, monitor.szDevice) != 0)
-            continue;
-        DISPLAYCONFIG_SDR_WHITE_LEVEL level{};
-        level.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(level), paths[i].targetInfo.adapterId,
-                        paths[i].targetInfo.id};
-        if (DisplayConfigGetDeviceInfo(&level.header) != ERROR_SUCCESS || level.SDRWhiteLevel == 0) return 0.0f;
-        return sdr_white_nits_from_level(level.SDRWhiteLevel);
-    }
-    return 0.0f;
+    if (!window_ || window_ != rt::os::window::title_window()) return 0.0f;
+    return rt::os::window::sdr_white_nits();
 }
 
 bool WindowPresenter::enable_capture() { return presenter_->enable_capture(); }

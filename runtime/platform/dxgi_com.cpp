@@ -1,4 +1,5 @@
 #include "platform/dxgi_com.h"
+#include "os/window.h"
 #include "d3d12_stubs.h"
 
 #include <winternl.h>  // NTSTATUS, which d3dkmthk.h needs and WIN32_LEAN_AND_MEAN leaves out
@@ -390,6 +391,9 @@ public:
         // Windowed: the target output's client area takes the mode's size, and the back buffers keep theirs until
         // ResizeBuffers (where 0 means the client area). The window's own style gives the frame around it. A zero
         // size is accepted, as on the host, and the window's minimum tracking size decides what is left of it.
+        if (hwnd_ == rt::os::window::title_window())
+            return rt::os::window::resize(mode->Width, mode->Height) ? S_OK : DXGI_ERROR_INVALID_CALL;
+        // A caller's own window (a test's): only on Windows, where it exists.
         RECT frame{0, 0, static_cast<LONG>(mode->Width), static_cast<LONG>(mode->Height)};
         const auto style = static_cast<DWORD>(GetWindowLongW(hwnd_, GWL_STYLE));
         const auto ex_style = static_cast<DWORD>(GetWindowLongW(hwnd_, GWL_EXSTYLE));
@@ -406,7 +410,10 @@ public:
         IDXGIAdapter* adapter = nullptr;
         if (FAILED(parent_->EnumAdapters(0, &adapter)) || !adapter) return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
 
-        const HMONITOR target = hwnd_ ? MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST) : nullptr;
+        // The title window's display; a caller's own window (a test's) gets the primary output.
+        const HMONITOR target = hwnd_ && hwnd_ == rt::os::window::title_window()
+                                    ? reinterpret_cast<HMONITOR>(std::uintptr_t(rt::os::window::title_display()))
+                                    : nullptr;
         IDXGIOutput* fallback = nullptr;
         for (UINT i = 0;; ++i) {
             IDXGIOutput* candidate = nullptr;
@@ -575,7 +582,9 @@ private:
     // DXGI: a zero width or height takes the whole size from the window's client area (host-measured).
     VkExtent2D size_or_client(UINT width, UINT height, VkExtent2D fallback) const {
         if (width && height) return {width, height};
-        RECT rc{};
+        std::uint32_t cw = 0, ch = 0;
+        if (hwnd_ == rt::os::window::title_window() && rt::os::window::client_size(cw, ch) && cw && ch) return {cw, ch};
+        RECT rc{};  // a caller's own window (a test's)
         if (GetClientRect(hwnd_, &rc) && rc.right > 0 && rc.bottom > 0)
             return {static_cast<std::uint32_t>(rc.right), static_cast<std::uint32_t>(rc.bottom)};
         return fallback;
@@ -668,8 +677,9 @@ std::uint32_t primary_device_local_heap(const VkPhysicalDeviceMemoryProperties& 
     return best;
 }
 
-// Snapshot of a Win32 monitor (or synthetic headless fallback) exposed through IDXGIOutput*.
-// Defaults target a 1920x1080@60 Hz primary output; Win32 enumeration must also fill desktop_coords explicitly.
+// Snapshot of a display (or the synthetic headless fallback) exposed through IDXGIOutput*. The displays come from SDL
+// through the window actor (os/window.h); `monitor` is SDL's display id, which this layer hands out as the HMONITOR.
+// Defaults target a 1920x1080@60 Hz primary output.
 struct DisplayInfo {
     HMONITOR monitor = nullptr;
     WCHAR device_name[CCHDEVICENAME] = L"\\\\.\\DISPLAY1";  // matches DXGI_OUTPUT_DESC::DeviceName (32 WCHARs, NUL-terminated)
@@ -679,72 +689,44 @@ struct DisplayInfo {
     UINT current_height = 1080;
     UINT current_refresh_hz = 60;
     bool primary = true;
+    std::vector<rt::os::window::Mode> modes;  // the display's fullscreen modes; empty for the fallback
 };
 
 static_assert(sizeof(DisplayInfo{}.device_name) == sizeof(DXGI_OUTPUT_DESC{}.DeviceName));
 
-// Maps Win32 DEVMODEW::dmDisplayOrientation (valid only when DM_DISPLAYORIENTATION is set in dmFields)
-// to DXGI_MODE_ROTATION.
-constexpr DXGI_MODE_ROTATION rotation_from_dm(const DEVMODEW& dm) noexcept {
-    if ((dm.dmFields & DM_DISPLAYORIENTATION) == 0)  // dmDisplayOrientation is in a union and undefined without this flag
-        return DXGI_MODE_ROTATION_IDENTITY;
-    switch (dm.dmDisplayOrientation) {
-    case DMDO_90: return DXGI_MODE_ROTATION_ROTATE90;
-    case DMDO_180: return DXGI_MODE_ROTATION_ROTATE180;
-    case DMDO_270: return DXGI_MODE_ROTATION_ROTATE270;
-    default: return DXGI_MODE_ROTATION_IDENTITY;  // covers DMDO_DEFAULT and unexpected values
+HMONITOR monitor_of(std::uint32_t display) { return reinterpret_cast<HMONITOR>(static_cast<std::uintptr_t>(display)); }
+
+constexpr DXGI_MODE_ROTATION rotation_from_degrees(int degrees) noexcept {
+    switch (degrees) {
+    case 90: return DXGI_MODE_ROTATION_ROTATE90;
+    case 180: return DXGI_MODE_ROTATION_ROTATE180;
+    case 270: return DXGI_MODE_ROTATION_ROTATE270;
+    default: return DXGI_MODE_ROTATION_IDENTITY;
     }
 }
 
-BOOL CALLBACK collect_monitor_cb(HMONITOR hmon, HDC, LPRECT, LPARAM lparam) {
-    auto* displays = reinterpret_cast<std::vector<DisplayInfo>*>(lparam);
-    MONITORINFOEXW mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(hmon, &mi)) return TRUE;
-
-    DisplayInfo info{};
-    info.monitor = hmon;
-    info.desktop_coords = mi.rcMonitor;
-    info.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
-    // szDevice is CCHDEVICENAME (32) WCHARs; _TRUNCATE guarantees a trailing NUL even on unexpected input.
-    wcsncpy_s(info.device_name, mi.szDevice, _TRUNCATE);
-
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
-        if ((dm.dmFields & (DM_PELSWIDTH | DM_PELSHEIGHT)) == (DM_PELSWIDTH | DM_PELSHEIGHT) &&
-            dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
-            info.current_width = dm.dmPelsWidth;
-            info.current_height = dm.dmPelsHeight;
-        }
-        // Win32 drivers may report 0 or 1 as "hardware default" rather than an actual Hz rate.
-        if ((dm.dmFields & DM_DISPLAYFREQUENCY) != 0 && dm.dmDisplayFrequency > 1)
-            info.current_refresh_hz = dm.dmDisplayFrequency;
-        info.rotation = rotation_from_dm(dm);
-    }
-
-    displays->push_back(info);
-    return TRUE;
-}
-
-// Enumerates attached Win32 displays with the primary monitor at index 0 (matching DXGI's EnumOutputs contract),
-// falling back to a single 1920x1080@60 output in headless environments with no desktop monitors.
+// The connected displays with the primary at index 0 (DXGI's EnumOutputs contract), named \\.\DISPLAY1.. in that
+// order; one 1920x1080@60 output when there is no display (headless, or no SDL video in a test).
 std::vector<DisplayInfo> enumerate_displays() {
+    std::vector<rt::os::window::Display> found;
     std::vector<DisplayInfo> displays;
-    EnumDisplayMonitors(nullptr, nullptr, &collect_monitor_cb, reinterpret_cast<LPARAM>(&displays));
-    if (displays.empty()) {
-        displays.push_back(DisplayInfo{});
-        return displays;
-    }
-    // Keep enumeration order among secondary monitors while ensuring primary is output 0.
-    for (std::size_t i = 1; i < displays.size(); ++i) {
-        if (displays[i].primary) {
-            DisplayInfo primary_info = displays[i];
-            for (std::size_t j = i; j > 0; --j) displays[j] = displays[j - 1];
-            displays[0] = primary_info;
-            break;
+    rt::os::window::displays(found);
+    for (const rt::os::window::Display& d : found) {
+        DisplayInfo info{};
+        info.monitor = monitor_of(d.id);
+        swprintf(info.device_name, CCHDEVICENAME, L"\\\\.\\DISPLAY%u", unsigned(displays.size() + 1));
+        if (d.width && d.height) {
+            info.current_width = d.width;
+            info.current_height = d.height;
         }
+        info.desktop_coords = {d.x, d.y, d.x + LONG(info.current_width), d.y + LONG(info.current_height)};
+        if (d.refresh_hz > 1) info.current_refresh_hz = d.refresh_hz;
+        info.rotation = rotation_from_degrees(d.rotation);
+        info.primary = d.primary;
+        info.modes = d.modes;
+        displays.push_back(std::move(info));
     }
+    if (displays.empty()) displays.push_back(DisplayInfo{});
     return displays;
 }
 
@@ -780,21 +762,8 @@ std::vector<DXGI_MODE_DESC> collect_modes(const DisplayInfo& info, DXGI_FORMAT f
         modes.push_back(m);
     };
 
-    if (info.monitor) {
-        // Bound the driver enumeration loop defensively in case a faulty driver never stops returning modes.
-        for (DWORD i = 0; i < 4096; ++i) {
-            DEVMODEW dm{};
-            dm.dmSize = sizeof(dm);
-            if (!EnumDisplaySettingsW(info.device_name, i, &dm)) break;
-            if ((dm.dmFields & (DM_PELSWIDTH | DM_PELSHEIGHT)) != (DM_PELSWIDTH | DM_PELSHEIGHT) ||
-                dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0)
-                continue;
-            const UINT hz =
-                ((dm.dmFields & DM_DISPLAYFREQUENCY) != 0 && dm.dmDisplayFrequency > 1) ? dm.dmDisplayFrequency
-                                                                                        : info.current_refresh_hz;
-            push_mode(dm.dmPelsWidth, dm.dmPelsHeight, hz);
-        }
-    }
+    for (const rt::os::window::Mode& m : info.modes)
+        push_mode(m.width, m.height, m.refresh_hz > 1 ? m.refresh_hz : info.current_refresh_hz);
     push_mode(info.current_width, info.current_height, info.current_refresh_hz);
 
     std::sort(modes.begin(), modes.end(), [](const DXGI_MODE_DESC& a, const DXGI_MODE_DESC& b) {

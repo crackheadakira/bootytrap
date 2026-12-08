@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace rt::os::window {
 
@@ -36,6 +37,19 @@ bool next_message(Message& out, bool remove);
 // What the rest of the runtime reads and asks for. Code that tests also compile (the D3D12 layers, gameinput, the
 // keys) calls these, so they go through a table window.cpp fills at start-up: in a test without the window actor
 // they answer "no window", "no focus" and "nothing pressed".
+struct Mode {
+    std::uint32_t width = 0, height = 0, refresh_hz = 0;  // pixels
+};
+
+struct Display {
+    std::uint32_t id = 0;  // SDL's display id, stable while it stays connected
+    int x = 0, y = 0;      // desktop position
+    std::uint32_t width = 0, height = 0, refresh_hz = 0;  // the current mode, pixels
+    int rotation = 0;      // degrees clockwise: 0, 90, 180 or 270
+    bool primary = false;
+    std::vector<Mode> modes;  // the fullscreen modes, as SDL lists them
+};
+
 struct Api {
     void* (*title_window)();
     bool (*client_size)(std::uint32_t& width, std::uint32_t& height);
@@ -44,6 +58,10 @@ struct Api {
     void (*mouse_motion)(long long& x, long long& y);
     bool (*pointer)(int& x, int& y);
     void (*want_relative_mouse)(int who, bool on);
+    bool (*displays)(std::vector<Display>& out);
+    std::uint32_t (*title_display)();
+    float (*sdr_white_nits)();
+    bool (*resize)(std::uint32_t width, std::uint32_t height);
 };
 inline const Api* g_api = nullptr;
 
@@ -78,5 +96,21 @@ enum Who { kPad = 0, kPointerUi = 1 };
 inline void want_relative_mouse(Who who, bool on) {
     if (g_api) g_api->want_relative_mouse(who, on);
 }
+
+// The connected displays, the primary first; false without SDL video (then `out` is empty).
+inline bool displays(std::vector<Display>& out) {
+    out.clear();
+    return g_api && g_api->displays(out);
+}
+
+// The display the title window is mostly on; 0 before it exists.
+inline std::uint32_t title_display() { return g_api ? g_api->title_display() : 0; }
+
+// The SDR white level of the title window's display in nits (HDR on Windows: the "SDR content brightness" setting);
+// 0 when unknown.
+inline float sdr_white_nits() { return g_api ? g_api->sdr_white_nits() : 0.0f; }
+
+// Resizes the title window's client area, in pixels; false before it exists.
+inline bool resize(std::uint32_t width, std::uint32_t height) { return g_api && g_api->resize(width, height); }
 
 }  // namespace rt::os::window

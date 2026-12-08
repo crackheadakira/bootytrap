@@ -467,7 +467,85 @@ void want_relative_now(int who, bool on) {
     (who == kPad ? s.pad_relative : s.ui_pointer).store(on);
 }
 
-constexpr Api kApi{&title_now, &size_now, &focus_now, &key_now, &motion_now, &pointer_now, &want_relative_now};
+bool displays_now(std::vector<Display>& out) {
+    return on_actor([&] {
+        if (!start_video()) return false;
+        int count = 0;
+        SDL_DisplayID* ids = SDL_GetDisplays(&count);
+        if (!ids) return false;
+        const SDL_DisplayID primary = SDL_GetPrimaryDisplay();
+        for (int i = 0; i < count; ++i) {
+            Display d;
+            d.id = ids[i];
+            d.primary = ids[i] == primary;
+            SDL_Rect bounds{};
+            SDL_GetDisplayBounds(ids[i], &bounds);
+            d.x = bounds.x;
+            d.y = bounds.y;
+            if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(ids[i])) {
+                d.width = std::uint32_t(float(m->w) * m->pixel_density + 0.5f);
+                d.height = std::uint32_t(float(m->h) * m->pixel_density + 0.5f);
+                d.refresh_hz = std::uint32_t(m->refresh_rate + 0.5f);
+            }
+            switch (SDL_GetCurrentDisplayOrientation(ids[i])) {
+            case SDL_ORIENTATION_PORTRAIT: d.rotation = 90; break;
+            case SDL_ORIENTATION_LANDSCAPE_FLIPPED: d.rotation = 180; break;
+            case SDL_ORIENTATION_PORTRAIT_FLIPPED: d.rotation = 270; break;
+            default: d.rotation = 0; break;
+            }
+            int n = 0;
+            if (SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(ids[i], &n)) {
+                for (int k = 0; k < n; ++k)
+                    d.modes.push_back({std::uint32_t(float(modes[k]->w) * modes[k]->pixel_density + 0.5f),
+                                       std::uint32_t(float(modes[k]->h) * modes[k]->pixel_density + 0.5f),
+                                       std::uint32_t(modes[k]->refresh_rate + 0.5f)});
+                SDL_free(modes);
+            }
+            if (d.primary) out.insert(out.begin(), std::move(d));
+            else out.push_back(std::move(d));
+        }
+        SDL_free(ids);
+        return !out.empty();
+    });
+}
+
+SDL_Window* title_sdl() {  // actor only
+    State& s = state();
+    for (const Window& w : s.windows)
+        if (w.id == s.title_id.load()) return w.sdl;
+    return nullptr;
+}
+
+std::uint32_t title_display_now() {
+    if (!state().title.load()) return 0;
+    return on_actor([] { return std::uint32_t(title_sdl() ? SDL_GetDisplayForWindow(title_sdl()) : 0); });
+}
+
+// SDL's SDR white is in scRGB units, where 1.0 is 80 nits (DISPLAYCONFIG_SDR_WHITE_LEVEL's unit as well).
+float sdr_white_now() {
+    if (!state().title.load()) return 0.0f;
+    return on_actor([] {
+        SDL_Window* w = title_sdl();
+        if (!w) return 0.0f;
+        const float level = SDL_GetFloatProperty(SDL_GetWindowProperties(w), SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 0.0f);
+        return level > 0.0f ? level * 80.0f : 0.0f;
+    });
+}
+
+bool resize_now(std::uint32_t width, std::uint32_t height) {
+    if (!state().title.load()) return false;
+    return on_actor([&] {
+        SDL_Window* w = title_sdl();
+        if (!w) return false;
+        const float density = SDL_GetWindowPixelDensity(w);
+        const float scale = density > 0.0f ? density : 1.0f;
+        if (SDL_GetWindowFlags(w) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(w);
+        return SDL_SetWindowSize(w, int(float(width) / scale + 0.5f), int(float(height) / scale + 0.5f));
+    });
+}
+
+constexpr Api kApi{&title_now,   &size_now,         &focus_now,      &key_now,       &motion_now,  &pointer_now,
+                   &want_relative_now, &displays_now, &title_display_now, &sdr_white_now, &resize_now};
 [[maybe_unused]] const bool g_registered = (g_api = &kApi, true);
 }  // namespace
 

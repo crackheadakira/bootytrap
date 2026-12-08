@@ -76,7 +76,10 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
 2. **Runtime-own files (A5, not file_system.cpp)** → `std::filesystem`: caches, logs, capture and diag dirs. Done
    2026-12-08 (`runtime/os/file.h`); the TLS-helper clones, the PE sampler, xmem sections, DirectStorage's title
    handles and the Wine sleep-inhibitor token wait for their own steps.
-3. **Window, display, input (A8)** → SDL3: the raw-input window, display enumeration, cursor clip, window close.
+3. **Window, display, input (A8)** → SDL3: the raw-input window, display enumeration, cursor clip, window close. Done
+   2026-12-08: an SDL window actor (`runtime/os/window.{h,cpp}`) owns the game window and serves the title's seven
+   window imports (`platform/window_shim.cpp`), keys, relative mouse, displays and the HDR white level (built, not
+   yet run in HDR). user32 is left only for windows the runtime did not make (a test's HWND, DXGI's probe window).
 4. **`rt::os::vm` (A4):**
    - callers move onto it with the Win32 backend first;
    - the POSIX backend comes later, with the native build.
