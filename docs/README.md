@@ -59,4 +59,5 @@ Design notes and measured behaviour of Bootytrap. The overview, build and run co
 
 | Document | What it covers |
 |---|---|
+| [native_linux.md](native_linux.md) | The Win32 calls the runtime and the title make, grouped, and the order for porting them to native Linux. |
 | [larp_memory.md](larp_memory.md) | larp's memory management, and what Bootytrap could take from it. |

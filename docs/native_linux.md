@@ -1,0 +1,89 @@
+# Native Linux: Win32 inventory and porting order
+
+## Why
+
+Bootytrap is a Windows PE (`bootytrap.exe`, clang-cl + xwin) run under patched Proton. The goal is a native Linux
+build, taken the "slower" way:
+- port our runtime's own Win32 use to std/POSIX step by step, with every step still building and running under Wine;
+- then link vesuvite's `larp-win32-linux` for what the title itself imports.
+
+This note is the inventory that order is built from (measured 2026-12-08).
+
+**Sources:**
+- `llvm-readobj --coff-imports` on `runtime/build/windows/bootytrap.exe`, with each import grepped back to the runtime
+  sources that call it (tests and `xma_decoder` excluded);
+- the game modules' import tables;
+- a read of `vesuvite/crates/larp-win32-linux`.
+
+## A. What our runtime calls directly (≈180 distinct functions)
+
+`kernel32` 130, `user32` 35, `advapi32` 7, `ntdll` 5. The other imports (105 kernel32, 23 user32, plus gdi32, ole32,
+ws2_32, setupapi, winmm and the rest) come only from statically linked SDL3, mimalloc, the STL and the Rust audio
+crate, and go away with their Linux builds.
+
+| # | Group | Main calls (sites) | Where | Native replacement |
+|---|---|---|---|---|
+| 1 | Time | GetTickCount64 45, QueryPerformanceCounter/Frequency 29, Sleep 22 | 14+ files, everywhere | `std::chrono::steady_clock`, `std::this_thread::sleep_for` (mechanical) |
+| 2 | Strings | WideCharToMultiByte 25, MultiByteToWideChar 9; `wchar_t`/`L""` in 39 files | file_system, pe_sampler, xgameruntime, com_internal | utf8⇄utf16 helpers; strings the title sees become `char16_t` (`wchar_t` is 4 bytes on Linux) |
+| 3 | Threads and synchronisation | SRW locks ~60, CreateThread 9, events (Create/Set/Reset) 16, semaphores 4, WaitFor* 12, critical sections, InitOnce, waitable timers (gameinput) | readable.h, copy_ledger.h, crt_timed_wait, process.cpp, dstorage, gameinput, dxgi_com, wait_census | `std::shared_mutex`/`std::thread`/`std::call_once`, plus a small `rt::os::Event`; title-visible handles keep a handle table |
+| 4 | Virtual memory | VirtualProtect 52, VirtualQuery 35, VirtualAlloc 28, VirtualFree 27, MapViewOfFile/CreateFileMapping 8, Get/ResetWriteWatch 3, FlushInstructionCache 15, GetSystemInfo, GlobalMemoryStatusEx | xmem.cpp, title_memory.cpp, pe_loader.cpp, code_hooks.h, write_tracker.h, stream_pager.cpp | `rt::os::vm` (reserve/commit/protect/query/map-shared) over mmap/mprotect/memfd; our own region table instead of VirtualQuery; write watch via mprotect + fault or userfaultfd-wp |
+| 5 | Files | CreateFileW/ReadFile/WriteFile, FindFirst/Next 12, MoveFileEx 10, CopyFile 8, DeleteFile 14, directories, attributes | **platform/file_system.cpp** (serves the title's file API), dstorage, gamesave, pipeline/shader cache, diag dirs | runtime's own files → `std::filesystem`/fd; file_system.cpp keeps its Win32 semantics, implemented on POSIX |
+| 6 | Exceptions and unwind | AddVectoredExceptionHandler 9, RtlVirtualUnwind/LookupFunctionEntry 11, RtlAdd/DeleteFunctionTable 3, RtlCaptureStackBackTrace 4; SEH `__try` 19 sites in 7 files; CONTEXT in 9 files | main.cpp, pe_loader, copy_ledger, pool_access, startup_trace | `rt::os::fault` (vectored handler ⇄ `sigaction` + ucontext→CONTEXT); a PE unwinder for the title's `.pdata` (the title uses SEH itself) |
+| 7 | Loader, process and TLS | LoadLibrary*/GetProcAddress/GetModuleHandle*/FreeLibrary ~60; `bootytrap_tls_host.dll` clones; base_reservation relaunch (CreateProcessW to keep 0x140000000 free); toolhelp/Suspend/Resume/GetThreadContext; TEB/`gs` in 10 files; `.CRT$XCT` + `#pragma comment` | pe_loader.cpp, library_loader.cpp, tls_host.cpp, base_reservation.h, main.cpp | native only: our PE loader maps everything; TLS through our own TEB on `gs`; reserve the image range with `MAP_FIXED_NOREPLACE` at start (no relaunch); static-init order through a normal constructor |
+| 8 | Window, display, input | 35 user32: raw-input window, message loop, cursor clip (gameinput.cpp); window and display enumeration (dxgi_com.cpp); QueryDisplayConfig (vk/api.cpp); window_close.h; debug_overlay; keys.h | listed | SDL3 throughout (already linked; it serves pads today) |
+| 9 | Misc | registry (locale) 3, token privileges (lock-pages check) 4, environment 10, console 3, SetThreadExecutionState | xgameruntime.cpp, vk/core.cpp, switches.h, run_report.h, main.cpp | getenv / SDL locale / drop |
+| 10 | Diagnostics | ReadProcessMemory, toolhelp, thread suspend + context, IsBadReadPtr | pe_sampler.h, startup_trace.h, wait_census, copy_ledger, pool_access | last; the PE sampler becomes a signal-based sampler or samply/perf |
+
+**Spread:**
+- Win32 types (`HANDLE`, `DWORD`, `BOOL`, `HRESULT`…) appear in 86 of 207 source files.
+- COM vtables in 35 files: fine natively, provided title-called methods are `ms_abi`.
+
+## B. What the title imports from the host (served by Wine's DLLs today)
+
+**Count:** the executable binds 417 host imports; the four package DLLs add libHttpClient 170, Bink 55, BVH builder 51
+and the FidelityFX loader 16.
+
+**By DLL:**
+- CRT: `msvcp140` 113, `api-ms-win-crt-*` ≈150, `vcruntime140` 23;
+- `api-ms-win-core-*`: file 22, synch 17, processthreads 12, libraryloader 8, com 7…;
+- `ws2_32` 25, and `xaudio2_9` (Bink);
+- libHttpClient's `kernel32` 56, `advapi32` 8 and `crypt32` 4.
+
+**What's already ours:** our shims sit in front and win for xmem, d3d12_xs, DirectStorage, GameInput, XGameRuntime,
+the library loader, the process calls, `winhttp` (offline) and the guest file system.
+
+**vesuvite's `larp-win32-linux` covers the rest natively:**
+- 30.9k lines of Rust, about 1,093 named exports (CRT math/string/stdio/runtime, msvcp, vcruntime, kernel
+  fs/mem/sync/thread/misc, network stubs, audio);
+- one entry point: `resolve(dll, &larp_pe::ImportSymbol) -> Option<usize>`;
+- depends on `larp-core`, `larp-pe` and `larp-loader`, so those come along as a Rust staticlib.
+
+## C. Build and ABI
+
+- The runtime is a PE today. A native ELF build needs `__attribute__((ms_abi))` on every function the title calls.
+  That's the shim exports, the COM vtables and the callbacks.
+- It also needs a small `win32_types.h` for the types and constants we keep, and `char16_t` wherever the title sees a
+  wide string.
+- Under Wine nothing changes: `ms_abi` is the default there.
+
+## Porting order (each step builds and runs under Wine, one run to check)
+
+1. **Portable primitives (A1–A3):**
+   - time → chrono; string helpers; locks, threads and `call_once` → std.
+   - `rt::os::Event` with a Win32 backend.
+   - Mechanical, wide, no behaviour change.
+2. **Runtime-own files (A5, not file_system.cpp)** → `std::filesystem`: caches, logs, capture and diag dirs.
+3. **Window, display, input (A8)** → SDL3: the raw-input window, display enumeration, cursor clip, window close.
+4. **`rt::os::vm` (A4):**
+   - callers move onto it with the Win32 backend first;
+   - the POSIX backend comes later, with the native build.
+5. **`rt::os::fault` (A6):** the vectored-handler abstraction with a CONTEXT view; `__try` sites become explicit
+   probes (`rt::os::readable`-style).
+6. **Native target (A7 + B + C):**
+   - a CMake Linux target;
+   - `ms_abi` annotations and `win32_types.h`;
+   - the PE loader binds through our shims, then `larp-win32-linux::resolve`;
+   - our own TEB/TLS and the image-range reservation.
+   - The first goal is "runs until the first missing import", as sketched earlier.
+7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
+8. **Diagnostics (A10)** last.
