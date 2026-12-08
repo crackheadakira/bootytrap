@@ -131,8 +131,8 @@ pub fn carve(input: &Path, out: &Path, raw: bool) -> io::Result<usize> {
                 .take(size as u64 + 1)
                 .read_to_end(&mut inflated)
                 .is_err()
+                // The stream ends before `stored` (12 bytes early in shaders.rpf): only its end and size are checked.
                 || inflated.len() != size
-                || decoder.total_in() != stored as u64
             {
                 continue;
             }
