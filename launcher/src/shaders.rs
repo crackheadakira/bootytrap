@@ -1,12 +1,11 @@
-use crate::{run, Event, ShaderBuild, ShaderProfile};
+use crate::{Event, ShaderBuild, ShaderProfile};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File},
     io,
-    path::{Path, PathBuf},
-    process::Command,
+    path::Path,
 };
 
 type Log<'a> = &'a mut dyn FnMut(Event);
@@ -44,7 +43,6 @@ fn index(dir: &Path) -> io::Result<serde_json::Map<String, Value>> {
 }
 
 fn fingerprint(
-    build: &ShaderBuild,
     repo: &Path,
     game: &Path,
     profile: &str,
@@ -53,14 +51,7 @@ fn fingerprint(
     let mut hash = Sha256::new();
     hash.update(format!("launcher-shaders-v1 {profile} {wave64}"));
     let mut paths = vec![std::env::current_exe()?];
-
     paths.extend(["shaders.rpf", EXE, BVH, FSPX].map(|name| game.join(name)));
-    paths.extend(
-        fs::read_dir(repo.join("tools"))?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "py")),
-    );
 
     paths.sort();
     for path in paths {
@@ -71,69 +62,48 @@ fn fingerprint(
         }
     }
 
-    // Query the same command selection used by the disassembly tools.
-    let output = Command::new("python3").arg("-I").arg("-c")
-        .arg("import sys, subprocess; sys.path.insert(0,sys.argv[1]); from shader_disasm import MC; subprocess.run([*MC,'--version'],check=True)")
-        .arg(repo.join("tools")).output()?;
-
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "llvm-mc probe: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-
-    hash.update(output.stdout);
-    hash.update(build.repo.as_os_str().as_encoded_bytes());
+    // The disassembler's version: another llvm-mc can give other listings.
+    hash.update(launcher_shader_tools::mc_version()?);
+    hash.update(repo.as_os_str().as_encoded_bytes());
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// Passes the shader tools' progress lines to the frontend as output events.
+struct Lines<'a, 'b>(&'a mut Log<'b>);
+
+impl io::Write for Lines<'_, '_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        (self.0)(Event::Output {
+            stderr: false,
+            bytes: bytes.to_vec(),
+        });
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Pipeline<'a> {
-    repo: &'a Path,
-    jobs: String,
+    jobs: usize,
     profile: &'a str,
     wave64: bool,
     emit: Log<'a>,
 }
 
 impl Pipeline<'_> {
-    fn python(&mut self, tool: &str, args: &[&Path]) -> io::Result<()> {
-        run(
-            Command::new("python3")
-                .current_dir(self.repo)
-                .args(["-I", "-u"])
-                .arg(self.repo.join("tools").join(tool))
-                .args(args),
-            self.emit,
-        )
-    }
-
     fn unpack(&mut self, source: &Path, keys: bool) -> io::Result<()> {
         let native = source.join("fssm");
-
-        self.python(
-            "fssm_unpack.py",
-            &[
-                source,
-                Path::new("--carve-index"),
-                &source.join("index.json"),
-            ],
-        )?;
-
-        let jobs = PathBuf::from(&self.jobs);
-        self.python(
-            "shader_disasm.py",
-            &[
-                &native,
-                Path::new("--unpack-index"),
-                &source.join("fssm_index.json"),
-                Path::new("--out"),
-                &source.join("disasm"),
-                Path::new("--mcpu"),
-                Path::new("gfx1013"),
-                Path::new("--jobs"),
-                &jobs,
-            ],
+        let mut log = Lines(&mut self.emit);
+        launcher_shader_tools::unpack_dir(source, &source.join("index.json"), &mut log)?;
+        launcher_shader_tools::disasm_dir(
+            &native,
+            &source.join("fssm_index.json"),
+            &source.join("disasm"),
+            "gfx1013",
+            self.jobs,
+            &mut log,
         )?;
 
         if keys {
@@ -160,7 +130,7 @@ impl Pipeline<'_> {
             "--out".into(),
             utf8(out)?,
             "--jobs".into(),
-            self.jobs.clone(),
+            self.jobs.to_string(),
         ];
 
         if self.wave64 {
@@ -197,7 +167,6 @@ impl Pipeline<'_> {
             )));
         }
 
-        self.python("spirv_stubs.py", &[out])?;
         fs::write(
             out.join("shader_profile.txt"),
             format!("{}\n", self.profile),
@@ -272,7 +241,7 @@ pub(crate) fn build(build: &ShaderBuild, emit: Log<'_>) -> io::Result<()> {
     let wave64 =
         fs::read_to_string(root.join("spirv/wave64_emulate.txt")).is_ok_and(|s| s.trim() == "on");
 
-    let key = fingerprint(build, &repo, &game, profile, wave64)?;
+    let key = fingerprint(&repo, &game, profile, wave64)?;
 
     if previous.as_deref() == Some(&key)
         && index(&root.join("spirv")).is_ok()
@@ -294,8 +263,7 @@ pub(crate) fn build(build: &ShaderBuild, emit: Log<'_>) -> io::Result<()> {
 
     let tmp = stage.path();
     let mut pipeline = Pipeline {
-        repo: &repo,
-        jobs: build.jobs.to_string(),
+        jobs: build.jobs.get(),
         profile,
         wave64,
         emit,
@@ -321,10 +289,7 @@ pub(crate) fn build(build: &ShaderBuild, emit: Log<'_>) -> io::Result<()> {
     if game.join(BVH).is_file() {
         let bvh = tmp.join("bvh");
 
-        pipeline.python(
-            "pe_shader_containers.py",
-            &[&game.join(BVH), Path::new("--extract"), &bvh],
-        )?;
+        launcher_shader_tools::extract_pe_containers(&game.join(BVH), &bvh)?;
 
         pipeline.unpack(&bvh, false)?;
         pipeline.translate(&bvh, &spirv.join("bvh"))?;
@@ -334,24 +299,12 @@ pub(crate) fn build(build: &ShaderBuild, emit: Log<'_>) -> io::Result<()> {
         let unpacked = tmp.join("fspx");
         let store = tmp.join("fspx-rpf");
 
-        pipeline.python(
-            "fspx_rpf_extract.py",
-            &[&archive, Path::new("--out"), &store],
-        )?;
-
-        let jobs = PathBuf::from(&pipeline.jobs);
-
-        pipeline.python(
-            "fspx_unpack.py",
-            &[
-                &game.join(FSPX),
-                &store,
-                Path::new("--out"),
-                &unpacked,
-                Path::new("--disasm"),
-                Path::new("--jobs"),
-                &jobs,
-            ],
+        launcher_shader_tools::extract_fspx_store(&archive, &store)?;
+        launcher_shader_tools::unpack_fspx(
+            &[&game.join(FSPX), &store],
+            &unpacked,
+            pipeline.jobs,
+            &mut Lines(&mut pipeline.emit),
         )?;
 
         let output = spirv.join("fspx");
