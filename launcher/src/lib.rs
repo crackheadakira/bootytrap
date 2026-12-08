@@ -216,8 +216,8 @@ pub fn build_runtime(build: &RuntimeBuild, mut emit: impl FnMut(Event)) -> io::R
                 "--parallel",
                 &build.jobs.to_string(),
                 "--target",
-                "gta6rt",
-                "gta6rt_tls_host",
+                "bootytrap",
+                "bootytrap_tls_host",
             ]),
         &mut emit,
     )

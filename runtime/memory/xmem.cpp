@@ -51,7 +51,7 @@ namespace {
 constexpr size_t kAlign = 64;
 constexpr size_t kNoSize = static_cast<size_t>(-1);  // XMemFree has no size field
 
-// gta6rt --trace FILE: the first XMemAlloc, XMemFree and XMemVirtualAlloc call for each distinct raw attribute word go to the
+// bootytrap --trace FILE: the first XMemAlloc, XMemFree and XMemVirtualAlloc call for each distinct raw attribute word go to the
 // startup trace as an "xmem_attributes" event (api, the word, the size for an allocation, the caller as module+RVA). The
 // bits of the attribute word are not known yet; this records them from a real run without logging every allocation,
 // which would fill the file. Off: one relaxed load per call.
@@ -457,7 +457,7 @@ void* console_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, D
     return p;
 }
 
-// gta6rt --trace FILE / stderr: the first XMemVirtualAlloc for each distinct (attributes, type, protect) word, so a
+// bootytrap --trace FILE / stderr: the first XMemVirtualAlloc for each distinct (attributes, type, protect) word, so a
 // run records what the shim was asked for without logging every call.
 void note_virtual_alloc(ULONGLONG attributes, DWORD allocation_type, DWORD protect, SIZE_T size, const void* caller) {
     static std::mutex mutex;
@@ -730,7 +730,7 @@ UINT WINAPI XMemResetWriteWatch(void* base_address, SIZE_T region_size) {
 // that is not a multiple of 2 MiB. Refusing would stop a title at startup (both samples return -1), while succeeding
 // changes nothing here. TRUE is 1 in EAX, so it also reads as true if the real return type is a one-byte bool.
 //
-// gta6rt --trace FILE: the first call for each distinct (type, size) pair goes to the startup trace as an
+// bootytrap --trace FILE: the first call for each distinct (type, size) pair goes to the startup trace as an
 // "xmem_transfer" event with the caller as module+RVA, so a run with the executable records the values it passes.
 BOOL WINAPI XMemTransferMemory(uint32_t type, SIZE_T size) {
     BT_INFO_FIRST(1, "xmem", "XMemTransferMemory(type %u, %zu bytes): a PC has no title/system memory partition; "

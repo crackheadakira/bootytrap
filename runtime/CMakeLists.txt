@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(gta6rt LANGUAGES CXX)
+project(bootytrap LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -61,7 +61,7 @@ if(MSVC)
 endif()
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-  message(FATAL_ERROR "gta6rt must be built for x64 (run from an x64 Native Tools prompt or vcvars64.bat)")
+  message(FATAL_ERROR "bootytrap must be built for x64 (run from an x64 Native Tools prompt or vcvars64.bat)")
 endif()
 
 option(BOOTYTRAP_BUILD_WINDOWS_RUNTIME "Build the Windows runtime, its shims and their tests" ${WIN32})
@@ -82,41 +82,41 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   ]=] GTA6RT_SDK_HAS_ROOT_SIGNATURE_1_2)
   if(NOT GTA6RT_SDK_HAS_ROOT_SIGNATURE_1_2)
     if(CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION)
-      set(_gta6rt_sdk "${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
+      set(_bootytrap_sdk "${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
     elseif(DEFINED ENV{WindowsSDKVersion})
-      string(REGEX REPLACE "[\\/]+$" "" _gta6rt_sdk "$ENV{WindowsSDKVersion}")
+      string(REGEX REPLACE "[\\/]+$" "" _bootytrap_sdk "$ENV{WindowsSDKVersion}")
     else()
-      set(_gta6rt_sdk "an older one")
+      set(_bootytrap_sdk "an older one")
     endif()
     message(FATAL_ERROR
-      "gta6rt needs the Windows SDK 10.0.26100 or newer (version 1.2 root signatures); "
-      "this build uses ${_gta6rt_sdk}. Install it with "
+      "bootytrap needs the Windows SDK 10.0.26100 or newer (version 1.2 root signatures); "
+      "this build uses ${_bootytrap_sdk}. Install it with "
       "`winget install Microsoft.WindowsSDK.10.0.26100` or the Visual Studio Installer, then delete the build "
       "folder and configure again.")
   endif()
 
   # Root-signature flag fix, shared by the d3d12_xs shim and its tests.
-  add_library(gta6rt_d3d12_xs_rootsig STATIC
+  add_library(bootytrap_d3d12_xs_rootsig STATIC
     d3d12/xs/d3d12_xs_rootsig.cpp
   )
-  target_include_directories(gta6rt_d3d12_xs_rootsig PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-  target_compile_definitions(gta6rt_d3d12_xs_rootsig PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-  target_compile_options(gta6rt_d3d12_xs_rootsig PRIVATE /W4 /permissive- /utf-8)
+  target_include_directories(bootytrap_d3d12_xs_rootsig PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_definitions(bootytrap_d3d12_xs_rootsig PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(bootytrap_d3d12_xs_rootsig PRIVATE /W4 /permissive- /utf-8)
 
   # Portable root-signature model + packer to user SGPRs (no d3d12.h, no windows.h).
-  add_library(gta6rt_root_signature STATIC
+  add_library(bootytrap_root_signature STATIC
     d3d12/com/root_signature.cpp
   )
-  target_include_directories(gta6rt_root_signature PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-  target_compile_definitions(gta6rt_root_signature PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-  target_compile_options(gta6rt_root_signature PRIVATE /W4 /permissive- /utf-8)
+  target_include_directories(bootytrap_root_signature PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+  target_compile_definitions(bootytrap_root_signature PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(bootytrap_root_signature PRIVATE /W4 /permissive- /utf-8)
 
   # Portable contract test: model, packer, canonical codec and RTS0 hypothesis.
   # Needs neither d3d12.lib nor the game; runs on Windows CI like the rest here.
   add_executable(root_signature_test
     test/root_signature_test.cpp
   )
-  target_link_libraries(root_signature_test PRIVATE gta6rt_root_signature)
+  target_link_libraries(root_signature_test PRIVATE bootytrap_root_signature)
   target_compile_definitions(root_signature_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(root_signature_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(root_signature_test PRIVATE /OPT:NOREF)
@@ -124,27 +124,27 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # XTaskQueue/XAsync from microsoft/libHttpClient (MIT), vendored in third_party/xtaskqueue; shims/xtaskqueue/pch.h
   # stands in for libHttpClient's pch.h so only the task queue builds. Used by the xgameruntime shim.
   set(XTASKQUEUE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xtaskqueue)
-  add_library(gta6rt_xtaskqueue STATIC
+  add_library(bootytrap_xtaskqueue STATIC
     ${XTASKQUEUE_DIR}/Source/Task/TaskQueue.cpp
     ${XTASKQUEUE_DIR}/Source/Task/AsyncLib.cpp
     ${XTASKQUEUE_DIR}/Source/Task/ThreadPool_win32.cpp
     ${XTASKQUEUE_DIR}/Source/Task/WaitTimer_win32.cpp
   )
-  target_include_directories(gta6rt_xtaskqueue
+  target_include_directories(bootytrap_xtaskqueue
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/platform/xtaskqueue ${XTASKQUEUE_DIR}/Source/Task ${XTASKQUEUE_DIR}/Source/Common
     PUBLIC ${XTASKQUEUE_DIR}/Include)
-  target_compile_definitions(gta6rt_xtaskqueue PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-  target_compile_options(gta6rt_xtaskqueue PRIVATE /utf-8)  # third-party code: its own warning level
-  target_link_libraries(gta6rt_xtaskqueue PUBLIC ole32)
+  target_compile_definitions(bootytrap_xtaskqueue PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(bootytrap_xtaskqueue PRIVATE /utf-8)  # third-party code: its own warning level
+  target_link_libraries(bootytrap_xtaskqueue PUBLIC ole32)
 
   # Reserves one loader-assigned module TLS index for mapped images. Loaded from the executable's directory by
   # Loader::initialize_tls; its trivial DllMain only keeps the TLS anchor in the image. Built in the same directory as
   # the executables that map images, because the loader looks for it next to the running EXE.
-  add_library(gta6rt_tls_host SHARED core/tls_host.cpp)
-  target_compile_options(gta6rt_tls_host PRIVATE /W4 /permissive- /utf-8 /GS-)
-  target_compile_definitions(gta6rt_tls_host PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-  set_target_properties(gta6rt_tls_host PROPERTIES
-    OUTPUT_NAME gta6rt_tls_host
+  add_library(bootytrap_tls_host SHARED core/tls_host.cpp)
+  target_compile_options(bootytrap_tls_host PRIVATE /W4 /permissive- /utf-8 /GS-)
+  target_compile_definitions(bootytrap_tls_host PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  set_target_properties(bootytrap_tls_host PROPERTIES
+    OUTPUT_NAME bootytrap_tls_host
     PREFIX ""
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
   )
@@ -166,7 +166,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   add_dependencies(bootytrap_audio bootytrap_audio_build)
   target_link_libraries(bootytrap_audio INTERFACE kernel32 ntdll userenv ws2_32 dbghelp)
 
-  add_executable(gta6rt
+  add_executable(bootytrap
     core/main.cpp
     diag/diag_flow.cpp
     diag/wait_census.cpp
@@ -192,7 +192,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   )
   # dstorage.cpp's guarded_move turns an access violation in a title's buffer into E_DSTORAGE_ACCESS_VIOLATION with
   # __try. MSVC always catches it; clang-cl only with asynchronous exceptions (as for tiny_dll below). A source file
-  # property, so gta6rt and dstorage_test both get it.
+  # property, so bootytrap and dstorage_test both get it.
   set_source_files_properties(platform/dstorage.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:Clang>:/EHa>")
   # zlib: inflate for DirectStorage requests with ZlibDecompress (RFC 1950), deflate for replaced RPF9 entries
   # (platform/rpf_replace.h). SOURCE_SUBDIR keeps zlib's own CMakeLists out of the build.
@@ -204,7 +204,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SOURCE_SUBDIR no-cmake)
   FetchContent_MakeAvailable(bootytrap_zlib)
-  add_library(gta6rt_zlib STATIC
+  add_library(bootytrap_zlib STATIC
     ${bootytrap_zlib_SOURCE_DIR}/adler32.c
     ${bootytrap_zlib_SOURCE_DIR}/compress.c
     ${bootytrap_zlib_SOURCE_DIR}/crc32.c
@@ -214,9 +214,9 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     ${bootytrap_zlib_SOURCE_DIR}/inftrees.c
     ${bootytrap_zlib_SOURCE_DIR}/trees.c
     ${bootytrap_zlib_SOURCE_DIR}/zutil.c)
-  target_include_directories(gta6rt_zlib PUBLIC ${bootytrap_zlib_SOURCE_DIR})
-  target_compile_definitions(gta6rt_zlib PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
-  target_link_libraries(gta6rt PRIVATE gta6rt_zlib)
+  target_include_directories(bootytrap_zlib PUBLIC ${bootytrap_zlib_SOURCE_DIR})
+  target_compile_definitions(bootytrap_zlib PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
+  target_link_libraries(bootytrap PRIVATE bootytrap_zlib)
 
   # Whole-buffer decompression for DirectStorage requests.
   set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "DirectStorage libdeflate build option" FORCE)
@@ -228,7 +228,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     URL_HASH SHA256=ba2050017be82bac2b18b0bb0e27f1991fc2365cbe5ad5582e05371c617ab1cb
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
   FetchContent_MakeAvailable(bootytrap_libdeflate)
-  target_link_libraries(gta6rt PRIVATE libdeflate::libdeflate_static)
+  target_link_libraries(bootytrap PRIVATE libdeflate::libdeflate_static)
 
   # mimalloc: the runtime's operator new/delete (core/runtime_allocator.cpp; BOOTYTRAP_MIMALLOC=0 keeps the CRT's).
   # static.c is the whole allocator in one translation unit; mimalloc's own CMakeLists stays out of the build.
@@ -238,23 +238,23 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     SOURCE_SUBDIR no-cmake)
   FetchContent_MakeAvailable(bootytrap_mimalloc)
-  add_library(gta6rt_mimalloc STATIC ${bootytrap_mimalloc_SOURCE_DIR}/src/static.c)
-  target_include_directories(gta6rt_mimalloc PUBLIC ${bootytrap_mimalloc_SOURCE_DIR}/include)
-  target_compile_definitions(gta6rt_mimalloc PRIVATE MI_DEBUG=0 NDEBUG _CRT_SECURE_NO_WARNINGS)
-  target_compile_options(gta6rt_mimalloc PRIVATE $<$<C_COMPILER_ID:Clang>:-Wno-everything>)
-  target_sources(gta6rt PRIVATE core/runtime_allocator.cpp)
-  target_link_libraries(gta6rt PRIVATE gta6rt_mimalloc)
+  add_library(bootytrap_mimalloc STATIC ${bootytrap_mimalloc_SOURCE_DIR}/src/static.c)
+  target_include_directories(bootytrap_mimalloc PUBLIC ${bootytrap_mimalloc_SOURCE_DIR}/include)
+  target_compile_definitions(bootytrap_mimalloc PRIVATE MI_DEBUG=0 NDEBUG _CRT_SECURE_NO_WARNINGS)
+  target_compile_options(bootytrap_mimalloc PRIVATE $<$<C_COMPILER_ID:Clang>:-Wno-everything>)
+  target_sources(bootytrap PRIVATE core/runtime_allocator.cpp)
+  target_link_libraries(bootytrap PRIVATE bootytrap_mimalloc)
 
-  add_dependencies(gta6rt gta6rt_tls_host)
+  add_dependencies(bootytrap bootytrap_tls_host)
   # The commit the runtime was built from, for the run summary (core/run_report.h)
   add_custom_target(bootytrap_build_id
     COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR}/generated/build_id.h
             -P ${CMAKE_SOURCE_DIR}/cmake/build_id.cmake
     BYPRODUCTS ${CMAKE_BINARY_DIR}/generated/build_id.h)
-  add_dependencies(gta6rt bootytrap_build_id)
-  target_include_directories(gta6rt PRIVATE ${CMAKE_BINARY_DIR}/generated)
-  target_compile_definitions(gta6rt PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-  target_compile_options(gta6rt PRIVATE /W4 /permissive- /utf-8)
+  add_dependencies(bootytrap bootytrap_build_id)
+  target_include_directories(bootytrap PRIVATE ${CMAKE_BINARY_DIR}/generated)
+  target_compile_definitions(bootytrap PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+  target_compile_options(bootytrap PRIVATE /W4 /permissive- /utf-8)
   # Static shim tables register themselves at startup; keep the linker from dropping their objects.
   # GTA6RT_HOST_BASE keeps the loader's own image off the default x64 EXE base (0x140000000), where a mapped EXE
   # without relocations wants to go. Windows moves the EXE with ASLR anyway; Wine loads it at its preferred base.
@@ -266,8 +266,8 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # the entry thread 8 MB (core/process_shim.h); this is the same number for the others. Keep it in step with
   # scripts/build_runtime.ps1.
   set(GTA6RT_STACK 8388608)
-  target_link_options(gta6rt PRIVATE /OPT:NOREF ${GTA6RT_HOST_BASE} /STACK:${GTA6RT_STACK})
-  target_link_libraries(gta6rt PRIVATE gta6rt_d3d12_xs_rootsig gta6rt_xtaskqueue bootytrap_audio psapi)
+  target_link_options(bootytrap PRIVATE /OPT:NOREF ${GTA6RT_HOST_BASE} /STACK:${GTA6RT_STACK})
+  target_link_libraries(bootytrap PRIVATE bootytrap_d3d12_xs_rootsig bootytrap_xtaskqueue bootytrap_audio psapi)
 
   # Root-signature forwarding test: needs a real PC d3d12.lib to serialize the synthetic descriptors.
   # find_library searches %LIB% (a Developer Prompt), not the Windows SDK the Visual Studio generator links
@@ -290,7 +290,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
       d3d12/xs/d3d12_xs.cpp
       ${BT_XS_DEVICE_SOURCES}
     )
-    target_link_libraries(root_sig_test PRIVATE gta6rt_d3d12_xs_rootsig ${D3D12_LIBRARY})
+    target_link_libraries(root_sig_test PRIVATE bootytrap_d3d12_xs_rootsig ${D3D12_LIBRARY})
     target_compile_definitions(root_sig_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(root_sig_test PRIVATE /W4 /permissive- /utf-8)
     target_link_options(root_sig_test PRIVATE /OPT:NOREF)
@@ -301,7 +301,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     add_executable(root_signature_oracle_test
       test/root_signature_oracle_test.cpp
     )
-    target_link_libraries(root_signature_oracle_test PRIVATE gta6rt_root_signature ${D3D12_LIBRARY})
+    target_link_libraries(root_signature_oracle_test PRIVATE bootytrap_root_signature ${D3D12_LIBRARY})
     target_compile_definitions(root_signature_oracle_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(root_signature_oracle_test PRIVATE /W4 /permissive- /utf-8)
     target_link_options(root_signature_oracle_test PRIVATE /OPT:NOREF)
@@ -314,7 +314,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
         d3d12/xs/d3d12_xs.cpp
         ${BT_XS_DEVICE_SOURCES}
       )
-      target_link_libraries(device_proxy_test PRIVATE gta6rt_d3d12_xs_rootsig ${D3D12_LIBRARY} ${DXGI_LIBRARY})
+      target_link_libraries(device_proxy_test PRIVATE bootytrap_d3d12_xs_rootsig ${D3D12_LIBRARY} ${DXGI_LIBRARY})
       target_compile_definitions(device_proxy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
       target_compile_options(device_proxy_test PRIVATE /W4 /permissive- /utf-8)
       target_link_options(device_proxy_test PRIVATE /OPT:NOREF)
@@ -334,7 +334,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   endif()
 
   # xmem shim ABI test: resolves the registered xmem.dll exports itself, so xmem.cpp and registry.cpp are compiled
-  # into this executable instead of reusing gta6rt's objects (which would duplicate their symbols).
+  # into this executable instead of reusing bootytrap's objects (which would duplicate their symbols).
   add_executable(xmem_test
     test/xmem_test.cpp
     memory/xmem.cpp
@@ -379,7 +379,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/registry.cpp
   )
   target_include_directories(dstorage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-  target_link_libraries(dstorage_test PRIVATE gta6rt_zlib)
+  target_link_libraries(dstorage_test PRIVATE bootytrap_zlib)
   target_compile_definitions(dstorage_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(dstorage_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(dstorage_test PRIVATE /OPT:NOREF)
@@ -420,7 +420,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   target_compile_options(api_global_refs_test PRIVATE
     /W4 /permissive- /utf-8)
   target_link_libraries(api_global_refs_test PRIVATE
-    gta6rt_xtaskqueue)
+    bootytrap_xtaskqueue)
   # Offline GDK runtime shim (XGameRuntime, XSystem, XTaskQueue, XAsync), driven through the shim registry the way
   # a title calls it at boot. Like xmem_test it compiles its own registry.cpp.
   add_executable(xgameruntime_test
@@ -438,7 +438,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   target_compile_definitions(xgameruntime_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xgameruntime_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xgameruntime_test PRIVATE /OPT:NOREF)
-  target_link_libraries(xgameruntime_test PRIVATE gta6rt_xtaskqueue)
+  target_link_libraries(xgameruntime_test PRIVATE bootytrap_xtaskqueue)
 
   # XUserImpl (offline local user) through QueryApiImpl, slot by slot as xgameruntime.lib's thunks call it.
   add_executable(xgameruntime_user_test
@@ -456,7 +456,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   target_compile_definitions(xgameruntime_user_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xgameruntime_user_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xgameruntime_user_test PRIVATE /OPT:NOREF)
-  target_link_libraries(xgameruntime_user_test PRIVATE gta6rt_xtaskqueue)
+  target_link_libraries(xgameruntime_user_test PRIVATE bootytrap_xtaskqueue)
 
   # XGameSaveImpl (offline saves in BOOTYTRAP_SAVE_DIR) through QueryApiImpl, slot by slot.
   add_executable(xgameruntime_gamesave_test
@@ -474,7 +474,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   target_compile_definitions(xgameruntime_gamesave_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xgameruntime_gamesave_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xgameruntime_gamesave_test PRIVATE /OPT:NOREF)
-  target_link_libraries(xgameruntime_gamesave_test PRIVATE gta6rt_xtaskqueue)
+  target_link_libraries(xgameruntime_gamesave_test PRIVATE bootytrap_xtaskqueue)
 
   # XStoreImpl (offline: the game is owned, no add-ons, no updates) through QueryApiImpl, slot by slot.
   add_executable(xgameruntime_store_test
@@ -492,7 +492,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   target_compile_definitions(xgameruntime_store_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xgameruntime_store_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xgameruntime_store_test PRIVATE /OPT:NOREF)
-  target_link_libraries(xgameruntime_store_test PRIVATE gta6rt_xtaskqueue)
+  target_link_libraries(xgameruntime_store_test PRIVATE bootytrap_xtaskqueue)
 
   # XGameEventImpl, XGameUiImpl, XGameStreamingImpl (offline) through QueryApiImpl.
   add_executable(xgameruntime_offline_test
@@ -510,14 +510,14 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   target_compile_definitions(xgameruntime_offline_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(xgameruntime_offline_test PRIVATE /W4 /permissive- /utf-8)
   target_link_options(xgameruntime_offline_test PRIVATE /OPT:NOREF)
-  target_link_libraries(xgameruntime_offline_test PRIVATE gta6rt_xtaskqueue)
+  target_link_libraries(xgameruntime_offline_test PRIVATE bootytrap_xtaskqueue)
 
   # GameInput shim on SDL3 (zlib licence): any controller SDL supports, DualSense trigger effects and lightbar.
   # Nothing is downloaded unless asked. The shim is built when SDL3 is available:
   #   - an installed SDL3 3.2+ that find_package finds (SDL3_DIR / CMAKE_PREFIX_PATH), or
   #   - -DBOOTYTRAP_SDL3_FETCH=ON: download the pinned release below once at configure time (hash-checked) and build it
   #     static, or -DFETCHCONTENT_SOURCE_DIR_SDL3=<extracted SDL3-3.4.20> to build that copy without downloading.
-  # Otherwise, or with -DBOOTYTRAP_SDL3=OFF, gta6rt is built without the shim and the loader binds GameInputCreate to the
+  # Otherwise, or with -DBOOTYTRAP_SDL3=OFF, bootytrap is built without the shim and the loader binds GameInputCreate to the
   # host's GameInput.dll or the unimplemented thunk as before. docs/gameinput.md has the details.
   option(BOOTYTRAP_SDL3 "Build the GameInput shim when SDL3 is available" ON)
   option(BOOTYTRAP_SDL3_FETCH "Download the pinned SDL3 release if no installed SDL3 is found" OFF)
@@ -544,8 +544,8 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     endif()
   endif()
   if(BOOTYTRAP_SDL3 AND TARGET SDL3::SDL3-static)
-    target_sources(gta6rt PRIVATE platform/gameinput.cpp)
-    target_link_libraries(gta6rt PRIVATE SDL3::SDL3-static)
+    target_sources(bootytrap PRIVATE platform/gameinput.cpp)
+    target_link_libraries(bootytrap PRIVATE SDL3::SDL3-static)
 
     # GameInput through the shim registry on SDL virtual joysticks: no controller, no game data.
     add_executable(gameinput_test test/gameinput_test.cpp platform/gameinput.cpp platform/registry.cpp)
@@ -568,7 +568,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   endif()
 
 elseif(NOT WIN32)
-  message(STATUS "gta6rt requires Windows; only Vulkan tools are available on Linux")
+  message(STATUS "bootytrap requires Windows; only Vulkan tools are available on Linux")
 endif()
 
 include(CTest)
@@ -616,7 +616,7 @@ if(BUILD_TESTING)
   add_test(NAME vulkan_device_filter COMMAND vulkan_device_filter_test)
   add_executable(vk_presenter_capture_colour_test test/vk_presenter_capture_colour_test.cpp)
   add_test(NAME vk_presenter_capture_colour COMMAND vk_presenter_capture_colour_test)
-  if(TARGET gta6rt)
+  if(TARGET bootytrap)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
       add_executable(cpp_unwind_test test/cpp_unwind_test.cpp)
       add_test(NAME cpp_unwind COMMAND cpp_unwind_test)
@@ -638,7 +638,7 @@ if(BUILD_TESTING)
     target_compile_definitions(loader_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_compile_options(loader_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     target_link_options(loader_test PRIVATE /OPT:NOREF ${GTA6RT_HOST_BASE})
-    add_dependencies(loader_test gta6rt_tls_host)
+    add_dependencies(loader_test bootytrap_tls_host)
     add_test(NAME loader COMMAND loader_test)
     # PE loader tests use two locally built fixtures: a DLL with exports, imports and relocations, and an EXE that
     # imports it so Loader::load exercises recursive module loading. They contain no game data.
@@ -673,7 +673,7 @@ if(BUILD_TESTING)
     target_compile_definitions(module_names_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(module_names_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     target_link_options(module_names_test PRIVATE /OPT:NOREF)
-    add_dependencies(module_names_test gta6rt_tls_host tiny_dll)
+    add_dependencies(module_names_test bootytrap_tls_host tiny_dll)
     add_test(NAME module_names COMMAND module_names_test "$<TARGET_FILE:tiny_dll>")
 
     add_executable(tiny_module_names test/fixtures/tiny_module_names.cpp)
@@ -687,7 +687,7 @@ if(BUILD_TESTING)
       if(Python3_FOUND)
         add_test(NAME run_module_names COMMAND "${Python3_EXECUTABLE}" -I
           "${CMAKE_CURRENT_SOURCE_DIR}/test/check_module_names.py"
-          "--loader=$<TARGET_FILE:gta6rt>" "--guest=$<TARGET_FILE:tiny_module_names>"
+          "--loader=$<TARGET_FILE:bootytrap>" "--guest=$<TARGET_FILE:tiny_module_names>"
           "--importer=$<TARGET_FILE:tiny_exe>" "--dependency=$<TARGET_FILE:tiny_dll>"
           "--work-dir=${CMAKE_CURRENT_BINARY_DIR}"
           "--report=${CMAKE_CURRENT_BINARY_DIR}/module-names-results.json")
@@ -697,7 +697,7 @@ if(BUILD_TESTING)
 
     # pe_loader.cpp needs the shim registry for shims::find/make_unimplemented_thunk. The xmem and d3d12_xs tables
     # are linked too so the optional BOOTYTRAP_GAME_DIR run classifies the shipped modules' imports exactly like
-    # gta6rt does (no d3d12.lib is needed: d3d12_xs resolves its host entry points at run time).
+    # bootytrap does (no d3d12.lib is needed: d3d12_xs resolves its host entry points at run time).
     add_executable(pe_loader_test
       test/pe_loader_test.cpp
       core/pe_loader.cpp
@@ -713,10 +713,10 @@ if(BUILD_TESTING)
     target_compile_definitions(pe_loader_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(pe_loader_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     target_link_options(pe_loader_test PRIVATE /OPT:NOREF)
-    target_link_libraries(pe_loader_test PRIVATE gta6rt_d3d12_xs_rootsig psapi)
-    add_dependencies(pe_loader_test tiny_dll tiny_exe gta6rt_tls_host)
+    target_link_libraries(pe_loader_test PRIVATE bootytrap_d3d12_xs_rootsig psapi)
+    add_dependencies(pe_loader_test tiny_dll tiny_exe bootytrap_tls_host)
 
-    # `gta6rt --run` rehearsal: a stand-in game EXE (CRT startup, statics, heap, files, threads) that imports
+    # `bootytrap --run` rehearsal: a stand-in game EXE (CRT startup, statics, heap, files, threads) that imports
     # xgameruntime.dll from a link-time stub; under --run the shim registry answers those imports instead.
     add_library(xgameruntime_stub SHARED test/fixtures/xgameruntime_stub.cpp test/fixtures/xgameruntime_stub.def)
     target_include_directories(xgameruntime_stub PUBLIC ${XTASKQUEUE_DIR}/Include)
@@ -804,12 +804,12 @@ if(BUILD_TESTING)
     add_executable(tiny_game_exit_code_test test/tiny_game_exit_code_test.cpp)
     target_compile_definitions(tiny_game_exit_code_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(tiny_game_exit_code_test PRIVATE /W4 /permissive- /utf-8)
-    add_dependencies(tiny_game_exit_code_test gta6rt tiny_game tiny_game_fixed)
+    add_dependencies(tiny_game_exit_code_test bootytrap tiny_game tiny_game_fixed)
     # abort() must reach the guest's SIGABRT handler before the run ends with the CRT's abort code (3).
     add_executable(tiny_game_abort_test test/tiny_game_abort_test.cpp)
     target_compile_definitions(tiny_game_abort_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(tiny_game_abort_test PRIVATE /W4 /permissive- /utf-8)
-    add_dependencies(tiny_game_abort_test gta6rt tiny_game)
+    add_dependencies(tiny_game_abort_test bootytrap tiny_game)
     add_test(NAME pe_loader COMMAND pe_loader_test "$<TARGET_FILE:tiny_dll>" "$<TARGET_FILE:tiny_exe>")
 
     # Synthetic, hand-built images through Loader::load: range checks, wrapping RVAs, import-table termination and
@@ -829,12 +829,12 @@ if(BUILD_TESTING)
     target_compile_definitions(test_pe_loader_bounds PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(test_pe_loader_bounds PRIVATE /W4 /permissive- /utf-8 /EHsc)
     target_link_options(test_pe_loader_bounds PRIVATE /OPT:NOREF ${GTA6RT_HOST_BASE})
-    target_link_libraries(test_pe_loader_bounds PRIVATE gta6rt_d3d12_xs_rootsig psapi)
-    add_dependencies(test_pe_loader_bounds gta6rt_tls_host)
+    target_link_libraries(test_pe_loader_bounds PRIVATE bootytrap_d3d12_xs_rootsig psapi)
+    add_dependencies(test_pe_loader_bounds bootytrap_tls_host)
     add_test(NAME pe_loader_bounds COMMAND test_pe_loader_bounds)
 
     # Static TLS fixture: a DLL with __declspec(thread) and a TLS callback. It is ordinary test code; no game data
-    # is involved. loader_tls_test needs gta6rt_tls_host.dll next to its own EXE, because that is where
+    # is involved. loader_tls_test needs bootytrap_tls_host.dll next to its own EXE, because that is where
     # Loader::initialize_tls looks for the reserved module TLS index.
     add_library(tiny_tls SHARED test/fixtures/tiny_tls.cpp)
     target_compile_definitions(tiny_tls PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -870,14 +870,14 @@ if(BUILD_TESTING)
     )
     target_compile_definitions(loader_tls_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(loader_tls_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
-    add_dependencies(loader_tls_test tiny_tls tiny_tls_cb_only gta6rt_tls_host)
+    add_dependencies(loader_tls_test tiny_tls tiny_tls_cb_only bootytrap_tls_host)
     add_test(NAME loader_tls
       COMMAND loader_tls_test "$<TARGET_FILE:tiny_tls>"
     )
 
     # Module TLS index 0 fixture: an EXE built /GA, so its thread_local reads go straight to
     # ThreadLocalStoragePointer[0] as a game executable's can. The loader must give a mapped executable index 0;
-    # loader_tls_index0_test maps it next to tiny_tls.dll and run_tiny_tls_ga runs it under gta6rt. Ordinary test
+    # loader_tls_index0_test maps it next to tiny_tls.dll and run_tiny_tls_ga runs it under bootytrap. Ordinary test
     # code, no game data. The test checks the /GA code shape only where the compiler is MSVC, which implements /GA.
     add_executable(tiny_tls_ga test/fixtures/tiny_tls_ga.cpp)
     target_compile_options(tiny_tls_ga PRIVATE /W4 /permissive- /utf-8 /EHsc /GA)
@@ -906,8 +906,8 @@ if(BUILD_TESTING)
       RUNTIME_OUTPUT_DIRECTORY "${TINY_FIXTURE_DIR}"
       ARCHIVE_OUTPUT_DIRECTORY "${TINY_FIXTURE_DIR}"
     )
-    add_dependencies(loader_tls_index0_test tiny_tls_ga tiny_tls tiny_thread_hook gta6rt_tls_host)
-    # Imports tiny_tls.dll and tiny_tls_cb_only.dll, so gta6rt needs a helper clone for one of them
+    add_dependencies(loader_tls_index0_test tiny_tls_ga tiny_tls tiny_thread_hook bootytrap_tls_host)
+    # Imports tiny_tls.dll and tiny_tls_cb_only.dll, so bootytrap needs a helper clone for one of them
     # (check_tls_clone_cleanup.cmake).
     add_executable(tiny_tls_clones test/fixtures/tiny_tls_clones.cpp)
     target_link_libraries(tiny_tls_clones PRIVATE tiny_tls tiny_tls_cb_only)
@@ -1001,8 +1001,8 @@ if(BUILD_TESTING)
     # cannot do inline: test/fixtures/abi_probe.asm (MASM). Without ml64 the rest of the test still runs.
     # Visual Studio locates cl.exe without adding its directory to PATH.
     # Keep looking for ml64 specifically so Ninja cannot select the 32-bit assembler.
-    get_filename_component(_gta6rt_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
-    find_program(BOOTYTRAP_ML64 NAMES ml64 HINTS "${_gta6rt_compiler_bin}")
+    get_filename_component(_bootytrap_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    find_program(BOOTYTRAP_ML64 NAMES ml64 HINTS "${_bootytrap_compiler_bin}")
     if(BOOTYTRAP_ML64)
       set(CMAKE_ASM_MASM_COMPILER "${BOOTYTRAP_ML64}")
       enable_language(ASM_MASM)
@@ -1015,10 +1015,10 @@ if(BUILD_TESTING)
     target_compile_definitions(unimplemented_policy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(unimplemented_policy_test PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /utf-8 /EHsc>)
     target_link_options(unimplemented_policy_test PRIVATE /OPT:NOREF)
-    add_dependencies(unimplemented_policy_test gta6rt_tls_host)
+    add_dependencies(unimplemented_policy_test bootytrap_tls_host)
     add_test(NAME unimplemented_policy COMMAND unimplemented_policy_test)
 
-    # gta6rt --trace FILE (diag/startup_trace.h): a synthetic image with an unimplemented import, an
+    # bootytrap --trace FILE (diag/startup_trace.h): a synthetic image with an unimplemented import, an
     # OutputDebugStringA call and a read of address 0; checks the JSON lines. No game files, no GPU.
     add_executable(startup_trace_test
       test/startup_trace_test.cpp
@@ -1029,7 +1029,7 @@ if(BUILD_TESTING)
     target_compile_definitions(startup_trace_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(startup_trace_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     target_link_options(startup_trace_test PRIVATE /OPT:NOREF)
-    add_dependencies(startup_trace_test gta6rt_tls_host)
+    add_dependencies(startup_trace_test bootytrap_tls_host)
     add_test(NAME startup_trace COMMAND startup_trace_test)
   endif()
 
@@ -1078,7 +1078,7 @@ if(BUILD_TESTING)
   add_test(NAME shader_library_corpus COMMAND shader_library_corpus_test)
   # Reads all 26,503 containers and modules: about 9 minutes from a hard disk.
   set_tests_properties(shader_library_corpus PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
-  if(TARGET gta6rt)
+  if(TARGET bootytrap)
     # Optional: skips unless BOOTYTRAP_GAME_DIR and BOOTYTRAP_MOVIE are set.
     add_executable(bink_decode_test
       test/bink_decode_test.cpp
@@ -1091,7 +1091,7 @@ if(BUILD_TESTING)
     target_compile_options(bink_decode_test PRIVATE /W4 /permissive- /EHsc /utf-8)
     target_link_options(bink_decode_test PRIVATE /OPT:NOREF)
     target_link_libraries(bink_decode_test PRIVATE psapi)
-    add_dependencies(bink_decode_test gta6rt_tls_host)
+    add_dependencies(bink_decode_test bootytrap_tls_host)
     add_test(NAME bink_decode COMMAND bink_decode_test)
     set_tests_properties(bink_decode PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -1108,7 +1108,7 @@ if(BUILD_TESTING)
     target_compile_options(bink_abi_test PRIVATE /W4 /permissive- /EHsc /utf-8)
     target_link_options(bink_abi_test PRIVATE /OPT:NOREF)
     target_link_libraries(bink_abi_test PRIVATE psapi)
-    add_dependencies(bink_abi_test gta6rt_tls_host)
+    add_dependencies(bink_abi_test bootytrap_tls_host)
     add_test(NAME bink_abi COMMAND bink_abi_test)
     set_tests_properties(bink_abi PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
 
@@ -1125,7 +1125,7 @@ if(BUILD_TESTING)
     target_compile_options(bink_play PRIVATE /W4 /permissive- /EHsc /utf-8)
     target_link_options(bink_play PRIVATE /OPT:NOREF)
     target_link_libraries(bink_play PRIVATE psapi user32 gdi32)
-    add_dependencies(bink_play gta6rt_tls_host)
+    add_dependencies(bink_play bootytrap_tls_host)
     add_test(NAME bink_play_headless COMMAND bink_play --headless --frames 30)
     set_tests_properties(bink_play_headless PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -1142,8 +1142,8 @@ if(BUILD_TESTING)
       target_compile_definitions(fsr_dispatch_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
       target_compile_options(fsr_dispatch_test PRIVATE /W4 /permissive- /EHsc /utf-8)
       target_link_options(fsr_dispatch_test PRIVATE /OPT:NOREF)
-      target_link_libraries(fsr_dispatch_test PRIVATE gta6rt_d3d12_xs_rootsig ${D3D12_LIBRARY} ${DXGI_LIBRARY} psapi)
-      add_dependencies(fsr_dispatch_test gta6rt_tls_host)
+      target_link_libraries(fsr_dispatch_test PRIVATE bootytrap_d3d12_xs_rootsig ${D3D12_LIBRARY} ${DXGI_LIBRARY} psapi)
+      add_dependencies(fsr_dispatch_test bootytrap_tls_host)
       add_test(NAME fsr_dispatch COMMAND fsr_dispatch_test)
       set_tests_properties(fsr_dispatch PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -1159,8 +1159,8 @@ if(BUILD_TESTING)
       target_compile_definitions(bvh_builder_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
       target_compile_options(bvh_builder_test PRIVATE /W4 /permissive- /EHsc /utf-8)
       target_link_options(bvh_builder_test PRIVATE /OPT:NOREF)
-      target_link_libraries(bvh_builder_test PRIVATE gta6rt_d3d12_xs_rootsig ${D3D12_LIBRARY} ${DXGI_LIBRARY} psapi)
-      add_dependencies(bvh_builder_test gta6rt_tls_host)
+      target_link_libraries(bvh_builder_test PRIVATE bootytrap_d3d12_xs_rootsig ${D3D12_LIBRARY} ${DXGI_LIBRARY} psapi)
+      add_dependencies(bvh_builder_test bootytrap_tls_host)
       add_test(NAME bvh_builder COMMAND bvh_builder_test)
       set_tests_properties(bvh_builder PROPERTIES SKIP_RETURN_CODE 77)
     endif()
@@ -1177,7 +1177,7 @@ if(BUILD_TESTING)
     target_compile_options(bink_audio_test PRIVATE /W4 /permissive- /EHsc /utf-8)
     target_link_options(bink_audio_test PRIVATE /OPT:NOREF)
     target_link_libraries(bink_audio_test PRIVATE psapi)
-    add_dependencies(bink_audio_test gta6rt_tls_host)
+    add_dependencies(bink_audio_test bootytrap_tls_host)
     add_test(NAME bink_audio COMMAND bink_audio_test)
     set_tests_properties(bink_audio PROPERTIES SKIP_RETURN_CODE 77)
   endif()
@@ -1208,7 +1208,7 @@ if(BUILD_TESTING)
     set_tests_properties(api_global_refs PROPERTIES TIMEOUT 10)
   endif()
   # Internal XTaskQueue context pinning and rundown regression tests.
-  if(WIN32 AND TARGET gta6rt_xtaskqueue)
+  if(WIN32 AND TARGET bootytrap_xtaskqueue)
     foreach(_context_test context_pinning context_rundown context_reentrant context_concurrent_detach context_attach_detach_stress)
       add_executable(${_context_test}_test
         test/${_context_test}_test.cpp
@@ -1225,7 +1225,7 @@ if(BUILD_TESTING)
         /W4 /permissive- /utf-8 /EHsc
       )
       target_link_libraries(${_context_test}_test PRIVATE
-        gta6rt_xtaskqueue
+        bootytrap_xtaskqueue
       )
       add_test(NAME ${_context_test}
         COMMAND ${_context_test}_test
@@ -1236,7 +1236,7 @@ if(BUILD_TESTING)
     add_executable(wait_registration_test test/wait_registration_test.cpp)
     target_include_directories(wait_registration_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/platform/xtaskqueue ${XTASKQUEUE_DIR}/Source/Task ${XTASKQUEUE_DIR}/Source/Common)
-    target_link_libraries(wait_registration_test PRIVATE gta6rt_xtaskqueue)
+    target_link_libraries(wait_registration_test PRIVATE bootytrap_xtaskqueue)
     foreach(_case unregister undispatched terminate parked self presignaled monitor close composite snapshot
                   cross concurrent held_snapshot admission cancel_unregister reentrant_admission
                   reentrant_vs_external_unregister multi_dispatcher_terminate multi_dispatcher_unregister_replace)
@@ -1270,73 +1270,73 @@ if(BUILD_TESTING)
   add_test(NAME active_input COMMAND active_input_test)
   if(WIN32 AND TARGET gameinput_test)
     add_test(NAME gameinput COMMAND gameinput_test)
-  elseif(TARGET gta6rt)
+  elseif(TARGET bootytrap)
     # Built without SDL3: listed as "Not Run (Disabled)" so it is visible that the shim was not tested.
     add_test(NAME gameinput COMMAND ${CMAKE_COMMAND} -E echo "built without SDL3")
     set_tests_properties(gameinput PROPERTIES DISABLED TRUE)
   endif()
-  if(WIN32 AND TARGET gta6rt AND TARGET tiny_game)
+  if(WIN32 AND TARGET bootytrap AND TARGET tiny_game)
     add_test(NAME run_startup_cmdline COMMAND ${CMAKE_COMMAND}
-      "-DLOADER=$<TARGET_FILE:gta6rt>" "-DGUEST=$<TARGET_FILE:tiny_startup_cmdline>"
+      "-DLOADER=$<TARGET_FILE:bootytrap>" "-DGUEST=$<TARGET_FILE:tiny_startup_cmdline>"
       "-DRUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_startup_cmdline.cmake")
     add_test(NAME run_tiny_async COMMAND ${CMAKE_COMMAND}
-      "-DLOADER=$<TARGET_FILE:gta6rt>" "-DGUEST=$<TARGET_FILE:tiny_async>"
+      "-DLOADER=$<TARGET_FILE:bootytrap>" "-DGUEST=$<TARGET_FILE:tiny_async>"
       "-DRUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_loaded_async.cmake")
     add_test(NAME run_tiny_gdk_load COMMAND ${CMAKE_COMMAND}
-      "-DLOADER=$<TARGET_FILE:gta6rt>" "-DGUEST=$<TARGET_FILE:tiny_gdk_load>"
+      "-DLOADER=$<TARGET_FILE:bootytrap>" "-DGUEST=$<TARGET_FILE:tiny_gdk_load>"
       "-DRUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_loaded_gdk.cmake")
     add_test(NAME run_tiny_bundled_load COMMAND ${CMAKE_COMMAND}
-      "-DLOADER=$<TARGET_FILE:gta6rt>" "-DGUEST=$<TARGET_FILE:tiny_bundled_load>"
+      "-DLOADER=$<TARGET_FILE:bootytrap>" "-DGUEST=$<TARGET_FILE:tiny_bundled_load>"
       "-DRUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_loaded_bundled.cmake")
     # atexit handlers, static destructors and the ways out, compared with the same program run natively.
     add_test(NAME run_tiny_atexit COMMAND ${CMAKE_COMMAND}
-      "-DLOADER=$<TARGET_FILE:gta6rt>" "-DGUEST=$<TARGET_FILE:tiny_atexit>"
+      "-DLOADER=$<TARGET_FILE:bootytrap>" "-DGUEST=$<TARGET_FILE:tiny_atexit>"
       "-DRUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_atexit.cmake")
-    add_test(NAME run_tiny_game COMMAND gta6rt --run $<TARGET_FILE:tiny_game> -- hello 42)
-    add_test(NAME run_tiny_game_alloc COMMAND gta6rt --run $<TARGET_FILE:tiny_game> -- hello 42 alloc)
+    add_test(NAME run_tiny_game COMMAND bootytrap --run $<TARGET_FILE:tiny_game> -- hello 42)
+    add_test(NAME run_tiny_game_alloc COMMAND bootytrap --run $<TARGET_FILE:tiny_game> -- hello 42 alloc)
     add_test(NAME run_tiny_game_console_paths COMMAND ${CMAKE_COMMAND}
-      "-DLOADER=$<TARGET_FILE:gta6rt>" "-DGUEST=$<TARGET_FILE:tiny_game>"
+      "-DLOADER=$<TARGET_FILE:bootytrap>" "-DGUEST=$<TARGET_FILE:tiny_game>"
       "-DRUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_console_paths.cmake")
     add_test(NAME run_tiny_game_exit_code COMMAND tiny_game_exit_code_test
-             "$<TARGET_FILE:gta6rt>" "$<TARGET_FILE:tiny_game>")
+             "$<TARGET_FILE:bootytrap>" "$<TARGET_FILE:tiny_game>")
     add_test(NAME run_tiny_game_abort_exit_codes COMMAND tiny_game_abort_test
-             "$<TARGET_FILE:gta6rt>" "$<TARGET_FILE:tiny_game>")
+             "$<TARGET_FILE:bootytrap>" "$<TARGET_FILE:tiny_game>")
     # Without relocations it can only run at 0x140000000 (base_reservation.h), so passing means it got there; the
     # game's exact exit code comes back through the relaunch.
-    add_test(NAME run_tiny_game_fixed COMMAND gta6rt --run $<TARGET_FILE:tiny_game_fixed> -- hello 42)
+    add_test(NAME run_tiny_game_fixed COMMAND bootytrap --run $<TARGET_FILE:tiny_game_fixed> -- hello 42)
     add_test(NAME run_tiny_game_fixed_exit_code COMMAND tiny_game_exit_code_test
-             "$<TARGET_FILE:gta6rt>" "$<TARGET_FILE:tiny_game_fixed>")
+             "$<TARGET_FILE:bootytrap>" "$<TARGET_FILE:tiny_game_fixed>")
     # Two modes at once are refused before anything is mapped (#886). The stand-in game's own arguments are passed,
-    # so a gta6rt that ignored the conflict would run it, print "running" and exit 0.
+    # so a bootytrap that ignored the conflict would run it, print "running" and exit 0.
     foreach(modes "dry-run;run" "dry-run;init" "init;run")
       string(REPLACE ";" "_" name "${modes}")
       list(TRANSFORM modes PREPEND "--")
-      add_test(NAME gta6rt_rejects_${name} COMMAND gta6rt ${modes} $<TARGET_FILE:tiny_game> -- hello 42)
-      set_tests_properties(gta6rt_rejects_${name} PROPERTIES
-        PASS_REGULAR_EXPRESSION "usage: gta6rt"
+      add_test(NAME bootytrap_rejects_${name} COMMAND bootytrap ${modes} $<TARGET_FILE:tiny_game> -- hello 42)
+      set_tests_properties(bootytrap_rejects_${name} PROPERTIES
+        PASS_REGULAR_EXPRESSION "usage: bootytrap"
         FAIL_REGULAR_EXPRESSION "running |module\\(s\\) mapped")
     endforeach()
     # The opt-in checks, one test each: thread_local on the game's threads, a C++ exception caught inside the image.
-    add_test(NAME run_tiny_game_tls COMMAND gta6rt --run $<TARGET_FILE:tiny_game> -- hello 42 tls)
-    add_test(NAME run_tiny_game_eh COMMAND gta6rt --run $<TARGET_FILE:tiny_game> -- hello 42 eh)
-    # BUILD-1457: the stack a game thread gets. gta6rt_stack reads SizeOfStackReserve from the built loader (nothing
+    add_test(NAME run_tiny_game_tls COMMAND bootytrap --run $<TARGET_FILE:tiny_game> -- hello 42 tls)
+    add_test(NAME run_tiny_game_eh COMMAND bootytrap --run $<TARGET_FILE:tiny_game> -- hello 42 eh)
+    # BUILD-1457: the stack a game thread gets. bootytrap_stack reads SizeOfStackReserve from the built loader (nothing
     # is run); run_tiny_game_stack asks Windows, on the entry thread and on a thread created with dwStackSize 0.
-    add_test(NAME gta6rt_stack COMMAND "${CMAKE_COMMAND}"
-             "-DTOOL=$<TARGET_FILE:gta6rt>" "-DWANT=${GTA6RT_STACK}"
+    add_test(NAME bootytrap_stack COMMAND "${CMAKE_COMMAND}"
+             "-DTOOL=$<TARGET_FILE:bootytrap>" "-DWANT=${GTA6RT_STACK}"
              -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_stack_reserve.cmake")
-    add_test(NAME run_tiny_game_stack COMMAND gta6rt --run $<TARGET_FILE:tiny_game> -- hello 42 stack)
-    # A /GA executable under --run and --init reads its TLS from slot 0, and the trace names gta6rt.exe as the image
+    add_test(NAME run_tiny_game_stack COMMAND bootytrap --run $<TARGET_FILE:tiny_game> -- hello 42 stack)
+    # A /GA executable under --run and --init reads its TLS from slot 0, and the trace names bootytrap.exe as the image
     # whose index 0 moved.
     add_test(NAME run_tiny_tls_ga COMMAND ${CMAKE_COMMAND}
-      "-DLOADER=$<TARGET_FILE:gta6rt>" "-DGUEST=$<TARGET_FILE:tiny_tls_ga>" "-DTRACE_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+      "-DLOADER=$<TARGET_FILE:bootytrap>" "-DGUEST=$<TARGET_FILE:tiny_tls_ga>" "-DTRACE_DIR=${CMAKE_CURRENT_BINARY_DIR}"
       "-DRUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_tls_index0.cmake")
-    # Clone files are deleted when gta6rt exits normally; only the home clone outlives the run, until the next one.
+    # Clone files are deleted when bootytrap exits normally; only the home clone outlives the run, until the next one.
     add_test(NAME run_tiny_tls_clone_cleanup COMMAND ${CMAKE_COMMAND}
-      "-DLOADER=$<TARGET_FILE:gta6rt>" "-DGUEST=$<TARGET_FILE:tiny_tls_clones>" "-DTRACE_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+      "-DLOADER=$<TARGET_FILE:bootytrap>" "-DGUEST=$<TARGET_FILE:tiny_tls_clones>" "-DTRACE_DIR=${CMAKE_CURRENT_BINARY_DIR}"
       "-DRUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_tls_clone_cleanup.cmake")
-    # GAME: is the game folder, absolute, when gta6rt is given a bare image name or `--game-dir .`.
+    # GAME: is the game folder, absolute, when bootytrap is given a bare image name or `--game-dir .`.
     add_test(NAME run_tiny_game_dir COMMAND ${CMAKE_COMMAND}
-      "-DLOADER=$<TARGET_FILE:gta6rt>" "-DGUEST=$<TARGET_FILE:tiny_game>"
+      "-DLOADER=$<TARGET_FILE:bootytrap>" "-DGUEST=$<TARGET_FILE:tiny_game>"
       "-DRUNNER=${CMAKE_CROSSCOMPILING_EMULATOR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/check_game_dir.cmake")
   endif()
   if(WIN32 AND TARGET root_signature_test)
@@ -1347,7 +1347,7 @@ if(BUILD_TESTING)
   endif()
 endif()
 
-if(TARGET gta6rt_d3d12_xs_rootsig)
+if(TARGET bootytrap_d3d12_xs_rootsig)
 option(BOOTYTRAP_D3D12_SHIM_TESTS "Build the standalone D3D12 root-signature shim test" OFF)
 if(BOOTYTRAP_D3D12_SHIM_TESTS)
   enable_testing()
@@ -1361,7 +1361,7 @@ if(BOOTYTRAP_D3D12_SHIM_TESTS)
   target_compile_definitions(d3d12_xs_root_signature_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
   target_compile_options(d3d12_xs_root_signature_test PRIVATE /W4 /permissive- /EHsc /utf-8)
   target_link_options(d3d12_xs_root_signature_test PRIVATE /OPT:NOREF)
-  target_link_libraries(d3d12_xs_root_signature_test PRIVATE gta6rt_d3d12_xs_rootsig d3d12 dxgi)
+  target_link_libraries(d3d12_xs_root_signature_test PRIVATE bootytrap_d3d12_xs_rootsig d3d12 dxgi)
   add_test(NAME d3d12_xs_root_signature COMMAND d3d12_xs_root_signature_test)
   set_tests_properties(d3d12_xs_root_signature PROPERTIES SKIP_RETURN_CODE 77)  # no WARP adapter (Wine)
 endif()
@@ -1644,7 +1644,7 @@ if(TARGET Vulkan::Headers)
   # runtime/cmake/clang-cl-xwin.cmake) has no such prompt, so it is handed the header CMake finds.
   set(_stubs_header)
   set(_stubs_header_ok TRUE)
-  if(TARGET gta6rt AND CMAKE_CROSSCOMPILING)
+  if(TARGET bootytrap AND CMAKE_CROSSCOMPILING)
     find_file(BOOTYTRAP_D3D12_HEADER d3d12.h)
     if(BOOTYTRAP_D3D12_HEADER)
       set(_stubs_header --header "${BOOTYTRAP_D3D12_HEADER}")
@@ -1653,7 +1653,7 @@ if(TARGET Vulkan::Headers)
       message(STATUS "d3d12.h not found (set CMAKE_INCLUDE_PATH): the D3D12 COM objects are not built")
     endif()
   endif()
-  if(TARGET gta6rt AND Python3_FOUND AND _stubs_header_ok)
+  if(TARGET bootytrap AND Python3_FOUND AND _stubs_header_ok)
     set(BOOTYTRAP_STUBS ${CMAKE_CURRENT_BINARY_DIR}/generated/d3d12_stubs.h)
     add_custom_command(
       OUTPUT ${BOOTYTRAP_STUBS}
@@ -1674,16 +1674,16 @@ if(TARGET Vulkan::Headers)
       DOWNLOAD_EXTRACT_TIMESTAMP TRUE
       SOURCE_SUBDIR no-cmake)
     FetchContent_MakeAvailable(bootytrap_imgui)
-    add_library(gta6rt_imgui STATIC
+    add_library(bootytrap_imgui STATIC
       ${bootytrap_imgui_SOURCE_DIR}/imgui.cpp
       ${bootytrap_imgui_SOURCE_DIR}/imgui_draw.cpp
       ${bootytrap_imgui_SOURCE_DIR}/imgui_tables.cpp
       ${bootytrap_imgui_SOURCE_DIR}/imgui_widgets.cpp
       ${bootytrap_imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
-    target_include_directories(gta6rt_imgui PUBLIC ${bootytrap_imgui_SOURCE_DIR} ${bootytrap_imgui_SOURCE_DIR}/backends)
-    target_compile_definitions(gta6rt_imgui PUBLIC VK_NO_PROTOTYPES IMGUI_IMPL_VULKAN_NO_PROTOTYPES
+    target_include_directories(bootytrap_imgui PUBLIC ${bootytrap_imgui_SOURCE_DIR} ${bootytrap_imgui_SOURCE_DIR}/backends)
+    target_compile_definitions(bootytrap_imgui PUBLIC VK_NO_PROTOTYPES IMGUI_IMPL_VULKAN_NO_PROTOTYPES
                                IMGUI_DISABLE_WIN32_FUNCTIONS)
-    target_link_libraries(gta6rt_imgui PUBLIC Vulkan::Headers)
+    target_link_libraries(bootytrap_imgui PUBLIC Vulkan::Headers)
     # The overlay's font: JetBrains Mono Regular (SIL Open Font License 1.1, OFL.txt in the archive), embedded as a byte
     # array so the overlay needs no file next to the executable.
     FetchContent_Declare(bootytrap_jetbrains_mono
@@ -1704,17 +1704,17 @@ if(TARGET Vulkan::Headers)
         "extern const unsigned int kOverlayFontSize = ${bootytrap_font_size};\n")
     endif()
 
-    add_library(gta6rt_d3d12_com STATIC d3d12/com/d3d12_com.cpp d3d12/com/command_list.cpp ${BT_VK_DEVICE_SOURCES} ${BT_XS_DEVICE_SOURCES} d3d12/xs/xbox_present.cpp
+    add_library(bootytrap_d3d12_com STATIC d3d12/com/d3d12_com.cpp d3d12/com/command_list.cpp ${BT_VK_DEVICE_SOURCES} ${BT_XS_DEVICE_SOURCES} d3d12/xs/xbox_present.cpp
                 platform/dxgi_com.cpp diag/debug_overlay.cpp ${BOOTYTRAP_OVERLAY_FONT_CPP} ${BOOTYTRAP_STUBS})   # d3d12_vulkan_device.cpp reads the PC device behind the proxy (#224)
-    target_include_directories(gta6rt_d3d12_com PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    target_link_libraries(gta6rt_d3d12_com PUBLIC Vulkan::Headers gta6rt_root_signature PRIVATE gta6rt_imgui)
-    target_compile_definitions(gta6rt_d3d12_com PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX BOOTYTRAP_DEBUG_OVERLAY)
+    target_include_directories(bootytrap_d3d12_com PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    target_link_libraries(bootytrap_d3d12_com PUBLIC Vulkan::Headers bootytrap_root_signature PRIVATE bootytrap_imgui)
+    target_compile_definitions(bootytrap_d3d12_com PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX BOOTYTRAP_DEBUG_OVERLAY)
     # /bigobj: a Debug build of d3d12_vulkan_device.cpp has more sections than a COFF object holds by default
     # (fatal error C1128), because without optimisation every inline function keeps its own COMDAT.
-    target_compile_options(gta6rt_d3d12_com PRIVATE /W4 /permissive- /utf-8 /bigobj)
+    target_compile_options(bootytrap_d3d12_com PRIVATE /W4 /permissive- /utf-8 /bigobj)
 
     add_executable(d3d12_com_test test/d3d12_com_test.cpp)
-    target_link_libraries(d3d12_com_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_com_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_com_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_com_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_com COMMAND d3d12_com_test)
@@ -1722,7 +1722,7 @@ if(TARGET Vulkan::Headers)
 
     # Multi-threaded concurrent submissions across two D3D12 queues + resource creation/destruction churn.
     add_executable(d3d12_multithread_test test/d3d12_multithread_test.cpp)
-    target_link_libraries(d3d12_multithread_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_multithread_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_multithread_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_multithread_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_multithread COMMAND d3d12_multithread_test)
@@ -1731,19 +1731,19 @@ if(TARGET Vulkan::Headers)
     set_tests_properties(d3d12_multithread PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     # Several threads make the first CheckFeatureSupport(D3D12_OPTIONS1) call of a new device at the same time.
     add_executable(d3d12_options1_first_use_test test/d3d12_options1_first_use_test.cpp)
-    target_link_libraries(d3d12_options1_first_use_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_options1_first_use_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_options1_first_use_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_options1_first_use_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_options1_first_use COMMAND d3d12_options1_first_use_test)
     set_tests_properties(d3d12_options1_first_use PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     # A queued Wait must not block a Signal submitted by another D3D12 queue.
     add_executable(d3d12_queue_wait_test test/d3d12_queue_wait_test.cpp)
-    target_link_libraries(d3d12_queue_wait_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_queue_wait_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_queue_wait_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_queue_wait_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_queue_wait COMMAND d3d12_queue_wait_test)
     add_executable(d3d12_noop_copy_test test/d3d12_noop_copy_test.cpp)
-    target_link_libraries(d3d12_noop_copy_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_noop_copy_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_noop_copy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_noop_copy_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_noop_copy COMMAND d3d12_noop_copy_test)
@@ -1753,7 +1753,7 @@ if(TARGET Vulkan::Headers)
     set_tests_properties(d3d12_queue_wait_timeout PROPERTIES SKIP_RETURN_CODE 77 WILL_FAIL TRUE TIMEOUT 10)
     # ExecuteCommandLists refuses a list whose type isn't the queue's (debug-layer message 836).
     add_executable(d3d12_queue_list_type_test test/d3d12_queue_list_type_test.cpp)
-    target_link_libraries(d3d12_queue_list_type_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_queue_list_type_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_queue_list_type_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_queue_list_type_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_queue_list_type COMMAND d3d12_queue_list_type_test)
@@ -1761,7 +1761,7 @@ if(TARGET Vulkan::Headers)
     # Wait-before-Signal with a texture and a buffer handed over between the COPY, COMPUTE and DIRECT queues, in every
     # submission order, on the layer and on the host runtime (docs/d3d12_vulkan.md section 4.4).
     add_executable(d3d12_queue_handover_test test/d3d12_queue_handover_test.cpp)
-    target_link_libraries(d3d12_queue_handover_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_queue_handover_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_queue_handover_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_queue_handover_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_queue_handover COMMAND d3d12_queue_handover_test)
@@ -1776,7 +1776,7 @@ if(TARGET Vulkan::Headers)
     # More D3D12 queues than Vulkan queues: they share VkQueues, keeping fences and Wait-before-Signal (section 4.4).
     # The _one_queue runs make every GPU look like the Intel UHD 770 (one family, one VkQueue): every queue shares it.
     add_executable(d3d12_queue_share_test test/d3d12_queue_share_test.cpp)
-    target_link_libraries(d3d12_queue_share_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_queue_share_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_queue_share_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_queue_share_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_queue_share COMMAND d3d12_queue_share_test)
@@ -1802,7 +1802,7 @@ if(TARGET Vulkan::Headers)
     # XDXR acceleration structures through BuildRaytracingAccelerationStructure (docs/d3d12_vulkan.md 4.8): the
     # device builds them, tools/xdxr_bvh.py checks them.
     add_executable(d3d12_xdxr_rt_test test/d3d12_xdxr_rt_test.cpp)
-    target_link_libraries(d3d12_xdxr_rt_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_xdxr_rt_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_xdxr_rt_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_xdxr_rt_test PRIVATE /W4 /permissive- /utf-8)
     set(BOOTYTRAP_D3D12_XDXR_OUT "${CMAKE_CURRENT_BINARY_DIR}/d3d12_xdxr_cases")
@@ -1818,7 +1818,7 @@ if(TARGET Vulkan::Headers)
 
     # GCL8's QueryInterface and its one method need an allocator and a list, not a Vulkan device.
     add_executable(d3d12_gcl8_test test/d3d12_gcl8_test.cpp)
-    target_link_libraries(d3d12_gcl8_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_gcl8_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_gcl8_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_gcl8_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_gcl8 COMMAND d3d12_gcl8_test)
@@ -1833,20 +1833,20 @@ if(TARGET Vulkan::Headers)
 
     # The Vulkan device behind the Xbox-ABI proxy, end to end.
     add_executable(d3d12_vulkan_device_test test/d3d12_vulkan_device_test.cpp)
-    target_link_libraries(d3d12_vulkan_device_test PRIVATE gta6rt_d3d12_com dxguid)  # IID_ID3D12MetaCommand (#1440)
+    target_link_libraries(d3d12_vulkan_device_test PRIVATE bootytrap_d3d12_com dxguid)  # IID_ID3D12MetaCommand (#1440)
     target_compile_definitions(d3d12_vulkan_device_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_vulkan_device_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_vulkan_device COMMAND d3d12_vulkan_device_test)
 
     add_executable(d3d12_buffer_tiles_test test/d3d12_buffer_tiles_test.cpp)
-    target_link_libraries(d3d12_buffer_tiles_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_buffer_tiles_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_buffer_tiles_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_buffer_tiles_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_buffer_tiles COMMAND d3d12_buffer_tiles_test)
     set_tests_properties(d3d12_buffer_tiles PROPERTIES SKIP_RETURN_CODE 77
                          FAIL_REGULAR_EXPRESSION "Validation Error;VUID-")
     add_executable(d3d12_texture_tiles_test test/d3d12_texture_tiles_test.cpp)
-    target_link_libraries(d3d12_texture_tiles_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_texture_tiles_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_texture_tiles_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_texture_tiles_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_texture_tiles COMMAND d3d12_texture_tiles_test)
@@ -1855,7 +1855,7 @@ if(TARGET Vulkan::Headers)
 
     # DXR acceleration-structure prebuild and command-list recording validation parity test.
     add_executable(d3d12_dxr_validation_test test/d3d12_dxr_validation_test.cpp)
-    target_link_libraries(d3d12_dxr_validation_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_dxr_validation_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_dxr_validation_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_dxr_validation_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_dxr_validation COMMAND d3d12_dxr_validation_test)
@@ -1868,7 +1868,7 @@ if(TARGET Vulkan::Headers)
     # accessible across their selected Vulkan families. The optional API-dump check catches an
     # EXCLUSIVE VkBuffer even on drivers that happen to return correct bytes without ownership barriers.
     add_executable(d3d12_sparse_queue_family_test test/d3d12_sparse_queue_family_test.cpp)
-    target_link_libraries(d3d12_sparse_queue_family_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_sparse_queue_family_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_sparse_queue_family_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_sparse_queue_family_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_sparse_queue_family COMMAND d3d12_sparse_queue_family_test)
@@ -1883,7 +1883,7 @@ if(TARGET Vulkan::Headers)
     set_tests_properties(d3d12_vulkan_device PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(d3d12_texture1d_test test/d3d12_texture1d_test.cpp)
-    target_link_libraries(d3d12_texture1d_test PRIVATE gta6rt_d3d12_com dxguid)
+    target_link_libraries(d3d12_texture1d_test PRIVATE bootytrap_d3d12_com dxguid)
     target_compile_definitions(d3d12_texture1d_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_texture1d_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_texture1d COMMAND d3d12_texture1d_test)
@@ -1891,7 +1891,7 @@ if(TARGET Vulkan::Headers)
 
     # Placed 1D and 3D textures against the host runtime and WARP, and a copy round trip through them.
     add_executable(d3d12_placed_dimensions_test test/d3d12_placed_dimensions_test.cpp)
-    target_link_libraries(d3d12_placed_dimensions_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_placed_dimensions_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_placed_dimensions_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_placed_dimensions_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_placed_dimensions COMMAND d3d12_placed_dimensions_test)
@@ -1900,14 +1900,14 @@ if(TARGET Vulkan::Headers)
 
     # ClearUnorderedAccessViewUint/Float on buffers and textures, read back through D3D12.
     add_executable(d3d12_uav_clear_test test/d3d12_uav_clear_test.cpp)
-    target_link_libraries(d3d12_uav_clear_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_uav_clear_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_uav_clear_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_uav_clear_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_uav_clear COMMAND d3d12_uav_clear_test)
     set_tests_properties(d3d12_uav_clear PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(d3d12_short_uav_clear_test test/d3d12_short_uav_clear_test.cpp)
-    target_link_libraries(d3d12_short_uav_clear_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_short_uav_clear_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_short_uav_clear_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_short_uav_clear_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_short_uav_clear COMMAND d3d12_short_uav_clear_test)
@@ -1918,13 +1918,13 @@ if(TARGET Vulkan::Headers)
     # format support, 1D/2D/3D/reserved creation, SRV/UAV T#s, WARP differential UAV clears, cross-backing copies,
     # and set-0 storage write -> E5B9G9R9 sampled HDR round-trip.
     add_executable(d3d12_d24_support_test test/d3d12_d24_support_test.cpp)
-    target_link_libraries(d3d12_d24_support_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_d24_support_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_d24_support_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_d24_support_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_d24_support COMMAND d3d12_d24_support_test)
     set_tests_properties(d3d12_d24_support PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(d3d12_r9g9b9e5_uav_test test/d3d12_r9g9b9e5_uav_test.cpp)
-    target_link_libraries(d3d12_r9g9b9e5_uav_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_r9g9b9e5_uav_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_r9g9b9e5_uav_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_r9g9b9e5_uav_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_r9g9b9e5_uav COMMAND d3d12_r9g9b9e5_uav_test)
@@ -1945,7 +1945,7 @@ if(TARGET Vulkan::Headers)
 
     # Debug markers as VK_EXT_debug_utils labels, and private data on every object (D3D-24).
     add_executable(d3d12_debug_markers_test test/d3d12_debug_markers_test.cpp)
-    target_link_libraries(d3d12_debug_markers_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_debug_markers_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_debug_markers_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_debug_markers_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_debug_markers COMMAND d3d12_debug_markers_test)
@@ -1954,7 +1954,7 @@ if(TARGET Vulkan::Headers)
     # Existing-memory heaps and lifetime trackers: the arguments the host refuses (OpenExistingHeapFromAddress,
     # OpenExistingHeapFromFileMapping, CreateLifetimeTracker).
     add_executable(d3d12_existing_heap_test test/d3d12_existing_heap_test.cpp)
-    target_link_libraries(d3d12_existing_heap_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_existing_heap_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_existing_heap_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_existing_heap_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_existing_heap COMMAND d3d12_existing_heap_test)
@@ -1962,20 +1962,20 @@ if(TARGET Vulkan::Headers)
 
     # Fences and timing (D3D-30): multiple-fence waits, clock calibration, adapter LUID, custom heap properties.
     add_executable(d3d12_fence_timing_test test/d3d12_fence_timing_test.cpp)
-    target_link_libraries(d3d12_fence_timing_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_fence_timing_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_fence_timing_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_fence_timing_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_fence_timing COMMAND d3d12_fence_timing_test)
     set_tests_properties(d3d12_fence_timing PROPERTIES SKIP_RETURN_CODE 77)
     # Fence events the host runtime sets or refuses (released fences, no fences), compared with the host devices.
     add_executable(d3d12_fence_events_test test/d3d12_fence_events_test.cpp)
-    target_link_libraries(d3d12_fence_events_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_fence_events_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_fence_events_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_fence_events_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_fence_events COMMAND d3d12_fence_events_test)
     set_tests_properties(d3d12_fence_events PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(d3d12_fence_device_lost_counter_test test/d3d12_fence_device_lost_counter_test.cpp)
-    target_link_libraries(d3d12_fence_device_lost_counter_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_fence_device_lost_counter_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_fence_device_lost_counter_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_fence_device_lost_counter_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_fence_device_lost_counter COMMAND d3d12_fence_device_lost_counter_test)
@@ -1983,7 +1983,7 @@ if(TARGET Vulkan::Headers)
     # Xbox-ABI queue and fence proxies behind the device proxy, on the host runtime (WARP, a hardware adapter) and
     # on the Vulkan device: forwarding, refusal past the public chain, fence unwrapping. 77: no device at all.
     add_executable(queue_proxy_test test/queue_proxy_test.cpp)
-    target_link_libraries(queue_proxy_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(queue_proxy_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(queue_proxy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(queue_proxy_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     add_test(NAME queue_proxy COMMAND queue_proxy_test)
@@ -1991,7 +1991,7 @@ if(TARGET Vulkan::Headers)
     # Xbox-ABI command allocator proxies (device slot 9) on the Vulkan device, and the unwrapped PC allocator on the
     # host runtime: forwarding, refused tail, guard region, lists and GPU copies on the proxy. 77: no device at all.
     add_executable(allocator_proxy_test test/allocator_proxy_test.cpp)
-    target_link_libraries(allocator_proxy_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(allocator_proxy_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(allocator_proxy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(allocator_proxy_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME allocator_proxy COMMAND allocator_proxy_test)
@@ -1999,7 +1999,7 @@ if(TARGET Vulkan::Headers)
     # IDXGIDevice1 on the device proxy (the GDKX boot step: QueryInterface, GetAdapter, EnumOutputs), on the host
     # runtime and on the Vulkan device: COM identity with the device, the adapter's LUID. 77: no device at all.
     add_executable(dxgi_device_test test/dxgi_device_test.cpp)
-    target_link_libraries(dxgi_device_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(dxgi_device_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(dxgi_device_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(dxgi_device_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME dxgi_device COMMAND dxgi_device_test)
@@ -2011,13 +2011,13 @@ if(TARGET Vulkan::Headers)
     add_test(NAME d3d12_fence_waiter COMMAND d3d12_fence_waiter_test)
     # The 1/2/3 method variants (D3D-28) against the methods they wrap, on the Vulkan device directly.
     add_executable(d3d12_method_variants_test test/d3d12_method_variants_test.cpp)
-    target_link_libraries(d3d12_method_variants_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_method_variants_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_method_variants_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_method_variants_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_method_variants COMMAND d3d12_method_variants_test)
     # ID3D12Device9::CreateShaderCacheSession, ID3D12ShaderCacheSession and ShaderCacheControl (D3D-34).
     add_executable(d3d12_shader_cache_test test/d3d12_shader_cache_test.cpp)
-    target_link_libraries(d3d12_shader_cache_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_shader_cache_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_shader_cache_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_shader_cache_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_shader_cache COMMAND d3d12_shader_cache_test)
@@ -2026,7 +2026,7 @@ if(TARGET Vulkan::Headers)
     # ID3D12Object private data (GetPrivateData, SetPrivateData, SetPrivateDataInterface, SetName) compared with
     # the host runtime's answers on the device and four child objects.
     add_executable(d3d12_private_data_test test/d3d12_private_data_test.cpp)
-    target_link_libraries(d3d12_private_data_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_private_data_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_private_data_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_private_data_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_private_data COMMAND d3d12_private_data_test)
@@ -2034,7 +2034,7 @@ if(TARGET Vulkan::Headers)
 
     # CreateSampler2 (D3D-28) against CreateSampler, and its refusals against the host's PC runtime.
     add_executable(d3d12_sampler2_test test/d3d12_sampler2_test.cpp)
-    target_link_libraries(d3d12_sampler2_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_sampler2_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_sampler2_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_sampler2_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_sampler2 COMMAND d3d12_sampler2_test)
@@ -2044,7 +2044,7 @@ if(TARGET Vulkan::Headers)
     # and (where glslangValidator is found) a compute shader the test runs on the device's bindless set, which
     # finds a T# and an S# through the hash table and samples. The shader is GLSL, compiled here.
     add_executable(d3d12_descriptor_test test/d3d12_descriptor_test.cpp)
-    target_link_libraries(d3d12_descriptor_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_descriptor_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_descriptor_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_descriptor_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_descriptor COMMAND d3d12_descriptor_test)
@@ -2071,7 +2071,7 @@ if(TARGET Vulkan::Headers)
     endif()
 
     add_executable(d3d12_predicated_copy_test test/d3d12_predicated_copy_test.cpp)
-    target_link_libraries(d3d12_predicated_copy_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_predicated_copy_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_predicated_copy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_predicated_copy_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_predicated_copy COMMAND d3d12_predicated_copy_test)
@@ -2087,7 +2087,7 @@ if(TARGET Vulkan::Headers)
         COMMENT "Compiling the counted indirect dispatch test shader" VERBATIM)
       add_executable(d3d12_indirect_dispatch_count_test test/d3d12_indirect_dispatch_count_test.cpp
         ${_indirect_count_spv})
-      target_link_libraries(d3d12_indirect_dispatch_count_test PRIVATE gta6rt_d3d12_com d3d12 dxgi version)
+      target_link_libraries(d3d12_indirect_dispatch_count_test PRIVATE bootytrap_d3d12_com d3d12 dxgi version)
       target_compile_definitions(d3d12_indirect_dispatch_count_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
         BOOTYTRAP_TEST_INDIRECT_COUNT_SPV="${_indirect_count_spv}")
       target_compile_options(d3d12_indirect_dispatch_count_test PRIVATE /W4 /permissive- /utf-8)
@@ -2097,7 +2097,7 @@ if(TARGET Vulkan::Headers)
 
     # What Close returns after one recorded call, against WARP; today's differences are listed in the test.
     add_executable(d3d12_close_parity_test test/d3d12_close_parity_test.cpp)
-    target_link_libraries(d3d12_close_parity_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_close_parity_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_close_parity_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_close_parity_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_close_parity COMMAND d3d12_close_parity_test)
@@ -2105,7 +2105,7 @@ if(TARGET Vulkan::Headers)
 
     # ExecuteIndirect recording-time Close() parity against live WARP and hardware D3D12, plus GPU dispatch sanity.
     add_executable(d3d12_execute_indirect_validation_test test/d3d12_execute_indirect_validation_test.cpp)
-    target_link_libraries(d3d12_execute_indirect_validation_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_execute_indirect_validation_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_execute_indirect_validation_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_execute_indirect_validation_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_execute_indirect_validation COMMAND d3d12_execute_indirect_validation_test)
@@ -2115,7 +2115,7 @@ if(TARGET Vulkan::Headers)
 
     # Differential regression: run explicitly (requires Vulkan hardware and Windows WARP).
     add_executable(d3d12_clear_test test/d3d12_clear_test.cpp)
-    target_link_libraries(d3d12_clear_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_clear_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_clear_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_clear_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_rgb9e5_rtv COMMAND d3d12_clear_test --rgb9e5)
@@ -2125,13 +2125,13 @@ if(TARGET Vulkan::Headers)
 
     # Synthetic typed-view readbacks against Windows WARP; run explicitly on a Vulkan GPU.
     add_executable(d3d12_typeless_rtv_test test/d3d12_typeless_rtv_test.cpp)
-    target_link_libraries(d3d12_typeless_rtv_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_typeless_rtv_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_typeless_rtv_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_typeless_rtv_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_typeless_rtv COMMAND d3d12_typeless_rtv_test)
     # 1D render targets and depth buffers: creation against the host and WARP, clears read back against WARP.
     add_executable(d3d12_texture1d_target_test test/d3d12_texture1d_target_test.cpp)
-    target_link_libraries(d3d12_texture1d_target_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_texture1d_target_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_texture1d_target_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_texture1d_target_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_texture1d_target COMMAND d3d12_texture1d_target_test)
@@ -2140,7 +2140,7 @@ if(TARGET Vulkan::Headers)
     # ArraySize -1 in array RTVs and DSVs (every slice from the first on), against the host on the same adapter
     # and WARP.
     add_executable(d3d12_view_slices_test test/d3d12_view_slices_test.cpp)
-    target_link_libraries(d3d12_view_slices_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_view_slices_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_view_slices_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_view_slices_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_view_slices COMMAND d3d12_view_slices_test)
@@ -2149,7 +2149,7 @@ if(TARGET Vulkan::Headers)
     # Typed RTV clears and draws of every TYPELESS color family against the host on the same adapter and WARP
     # (D3D-275). The draws need glslangValidator for their GLSL stand-ins of translated shaders.
     add_executable(d3d12_typeless_families_test test/d3d12_typeless_families_test.cpp)
-    target_link_libraries(d3d12_typeless_families_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_typeless_families_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_typeless_families_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_typeless_families_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_typeless_families COMMAND d3d12_typeless_families_test)
@@ -2178,7 +2178,7 @@ if(TARGET Vulkan::Headers)
     # glslangValidator for the GLSL stand-ins of translated shaders.
     if(Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
       add_executable(d3d12_state_sweep_test test/d3d12_state_sweep_test.cpp)
-      target_link_libraries(d3d12_state_sweep_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+      target_link_libraries(d3d12_state_sweep_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
       target_compile_definitions(d3d12_state_sweep_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
       target_compile_options(d3d12_state_sweep_test PRIVATE /W4 /permissive- /utf-8)
       foreach(pair "vs_fullscreen.vert;BOOTYTRAP_SWEEP_VS_SPV;sweep_vs.spv"
@@ -2201,7 +2201,7 @@ if(TARGET Vulkan::Headers)
 
     # 96-bit R32G32B32 textures (D3D-62): footprints and every copy path against Windows WARP.
     add_executable(d3d12_rgb96_test test/d3d12_rgb96_test.cpp)
-    target_link_libraries(d3d12_rgb96_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_rgb96_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_rgb96_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_rgb96_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_rgb96 COMMAND d3d12_rgb96_test)
@@ -2210,7 +2210,7 @@ if(TARGET Vulkan::Headers)
 
     # Depth/stencil ResolveSubresourceRegion against the host runtime and WARP; run explicitly on a Vulkan GPU.
     add_executable(d3d12_depth_resolve_test test/d3d12_depth_resolve_test.cpp)
-    target_link_libraries(d3d12_depth_resolve_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_depth_resolve_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_depth_resolve_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_depth_resolve_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_depth_resolve COMMAND d3d12_depth_resolve_test)
@@ -2230,7 +2230,7 @@ if(TARGET Vulkan::Headers)
 
     # ID3D12Resource::GetDesc against the host runtime and WARP; run explicitly on a Vulkan GPU.
     add_executable(d3d12_resource_desc_test test/d3d12_resource_desc_test.cpp)
-    target_link_libraries(d3d12_resource_desc_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_resource_desc_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_resource_desc_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_resource_desc_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_resource_desc COMMAND d3d12_resource_desc_test)
@@ -2238,7 +2238,7 @@ if(TARGET Vulkan::Headers)
 
     # Typeless depth-stencil textures without ALLOW_DEPTH_STENCIL, copied from a depth buffer, against WARP.
     add_executable(d3d12_typeless_depth_test test/d3d12_typeless_depth_test.cpp)
-    target_link_libraries(d3d12_typeless_depth_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_typeless_depth_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_typeless_depth_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_typeless_depth_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_typeless_depth COMMAND d3d12_typeless_depth_test)
@@ -2246,7 +2246,7 @@ if(TARGET Vulkan::Headers)
 
     # WriteToSubresource/ReadFromSubresource arguments and bytes, compared with the host runtime.
     add_executable(d3d12_subresource_copy_test test/d3d12_subresource_copy_test.cpp)
-    target_link_libraries(d3d12_subresource_copy_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_subresource_copy_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_subresource_copy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_subresource_copy_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_subresource_copy COMMAND d3d12_subresource_copy_test)
@@ -2254,7 +2254,7 @@ if(TARGET Vulkan::Headers)
 
     # MakeResident, Evict, SetResidencyPriority and EnqueueMakeResident, compared with the host runtime.
     add_executable(d3d12_residency_test test/d3d12_residency_test.cpp)
-    target_link_libraries(d3d12_residency_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_residency_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_residency_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_residency_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_residency COMMAND d3d12_residency_test)
@@ -2262,7 +2262,7 @@ if(TARGET Vulkan::Headers)
 
     # ID3D12Resource::GetHeapProperties for committed, placed and reserved resources, compared with the host runtime.
     add_executable(d3d12_heap_properties_test test/d3d12_heap_properties_test.cpp)
-    target_link_libraries(d3d12_heap_properties_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_heap_properties_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_heap_properties_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_heap_properties_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_heap_properties COMMAND d3d12_heap_properties_test)
@@ -2270,7 +2270,7 @@ if(TARGET Vulkan::Headers)
 
     # CreatePipelineLibrary and ID3D12PipelineLibrary1 arguments, compared with the host runtime.
     add_executable(d3d12_pipeline_library_host_test test/d3d12_pipeline_library_host_test.cpp)
-    target_link_libraries(d3d12_pipeline_library_host_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_pipeline_library_host_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_pipeline_library_host_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_pipeline_library_host_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_pipeline_library_host COMMAND d3d12_pipeline_library_host_test)
@@ -2278,7 +2278,7 @@ if(TARGET Vulkan::Headers)
 
     # Milestone M0: a window, 60 cleared frames presented through the proxy on Vulkan.
     add_executable(d3d12_present_test test/d3d12_present_test.cpp)
-    target_link_libraries(d3d12_present_test PRIVATE gta6rt_d3d12_com user32 gdi32 dxgi)
+    target_link_libraries(d3d12_present_test PRIVATE bootytrap_d3d12_com user32 gdi32 dxgi)
     target_compile_definitions(d3d12_present_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_present_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_present COMMAND d3d12_present_test)
@@ -2286,7 +2286,7 @@ if(TARGET Vulkan::Headers)
 
     # Per-pipeline --f16-interp-fallback linking (SHADER-378): 16-param VS + colliding PS rendered on Vulkan.
     add_executable(d3d12_f16_halves_test test/d3d12_f16_halves_test.cpp ${BT_XS_DEVICE_SOURCES})
-    target_link_libraries(d3d12_f16_halves_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_f16_halves_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_f16_halves_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_f16_halves_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_f16_halves COMMAND d3d12_f16_halves_test)
@@ -2294,7 +2294,7 @@ if(TARGET Vulkan::Headers)
 
     # PresentX and the frame events on the Vulkan device (d3d12/xs/xbox_present.h), checked on swapchain pixels.
     add_executable(xbox_present_test test/xbox_present_test.cpp)
-    target_link_libraries(xbox_present_test PRIVATE gta6rt_d3d12_com user32)
+    target_link_libraries(xbox_present_test PRIVATE bootytrap_d3d12_com user32)
     target_compile_definitions(xbox_present_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(xbox_present_test PRIVATE /W4 /permissive- /utf-8)
     # Needs a Vulkan GPU and a window; exits 77 (skipped) without a Vulkan device.
@@ -2310,19 +2310,19 @@ if(TARGET Vulkan::Headers)
       platform/registry.cpp
       memory/xmem.cpp
     )
-    target_link_libraries(d3d12_boot_movie_test PRIVATE gta6rt_d3d12_com user32 psapi)
+    target_link_libraries(d3d12_boot_movie_test PRIVATE bootytrap_d3d12_com user32 psapi)
     target_compile_definitions(d3d12_boot_movie_test PRIVATE
       WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_compile_options(d3d12_boot_movie_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
     target_link_options(d3d12_boot_movie_test PRIVATE /OPT:NOREF)
-    add_dependencies(d3d12_boot_movie_test gta6rt_tls_host)
+    add_dependencies(d3d12_boot_movie_test bootytrap_tls_host)
     add_test(NAME d3d12_boot_movie COMMAND d3d12_boot_movie_test)
     set_tests_properties(d3d12_boot_movie PROPERTIES SKIP_RETURN_CODE 77)
 
     # First light through D3D12 (docs/first_light.md): the real model and translated VS/PS that tools/first_light.py
     # wrote to BOOTYTRAP_FIRST_LIGHT_DIR, drawn through the device proxy. Skips (77) unless that variable is set.
     add_executable(d3d12_first_light_test test/d3d12_first_light_test.cpp ${BT_XS_DEVICE_SOURCES})
-    target_link_libraries(d3d12_first_light_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_first_light_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_first_light_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
     target_compile_options(d3d12_first_light_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_first_light COMMAND d3d12_first_light_test)
@@ -2363,7 +2363,7 @@ if(TARGET Vulkan::Headers)
         VERBATIM)
       add_executable(d3d12_translated_draw_test test/d3d12_translated_draw_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_M15_FILES})
-      target_link_libraries(d3d12_translated_draw_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_translated_draw_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_translated_draw_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_M15_DIR="${BOOTYTRAP_M15_DIR}")
       target_compile_options(d3d12_translated_draw_test PRIVATE /W4 /permissive- /utf-8)
@@ -2420,7 +2420,7 @@ if(TARGET Vulkan::Headers)
         VERBATIM)
       add_executable(d3d12_m2_textured_test test/d3d12_m2_textured_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_M2_FILES})
-      target_link_libraries(d3d12_m2_textured_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_m2_textured_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_m2_textured_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_M2_DIR="${BOOTYTRAP_M2_DIR}")
       target_compile_options(d3d12_m2_textured_test PRIVATE /W4 /permissive- /utf-8)
@@ -2448,7 +2448,7 @@ if(TARGET Vulkan::Headers)
         VERBATIM)
       add_executable(d3d12_m2_formats_test test/d3d12_m2_formats_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_M2F_FILES})
-      target_link_libraries(d3d12_m2_formats_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_m2_formats_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_m2_formats_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_M2F_DIR="${BOOTYTRAP_M2F_DIR}")
       target_compile_options(d3d12_m2_formats_test PRIVATE /W4 /permissive- /utf-8)
@@ -2479,7 +2479,7 @@ if(TARGET Vulkan::Headers)
         COMMENT "Translating M3 frame and single-output occlusion-probe shaders"
         VERBATIM)
       add_executable(d3d12_m3_frame_test test/d3d12_m3_frame_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_M3_FILES})
-      target_link_libraries(d3d12_m3_frame_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_m3_frame_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_m3_frame_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_M3_DIR="${BOOTYTRAP_M3_DIR}")
       target_compile_options(d3d12_m3_frame_test PRIVATE /W4 /permissive- /utf-8)
@@ -2512,7 +2512,7 @@ if(TARGET Vulkan::Headers)
         COMMENT "Translating cs_m4_fill and cs_m4_indirect for the compute test"
         VERBATIM)
       add_executable(d3d12_m4_compute_test test/d3d12_m4_compute_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_M4_FILES})
-      target_link_libraries(d3d12_m4_compute_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_m4_compute_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_m4_compute_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_M4_DIR="${BOOTYTRAP_M4_DIR}")
       target_compile_options(d3d12_m4_compute_test PRIVATE /W4 /permissive- /utf-8)
@@ -2542,7 +2542,7 @@ if(TARGET Vulkan::Headers)
         COMMENT "Translating cs_buf_typed and cs_buf_counter for the buffer UAV test"
         VERBATIM)
       add_executable(d3d12_buffer_uav_test test/d3d12_buffer_uav_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_BUFFER_UAV_FILES})
-      target_link_libraries(d3d12_buffer_uav_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_buffer_uav_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_buffer_uav_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_BUFFER_UAV_DIR="${BOOTYTRAP_BUFFER_UAV_DIR}")
       target_compile_options(d3d12_buffer_uav_test PRIVATE /W4 /permissive- /utf-8)
@@ -2554,12 +2554,12 @@ if(TARGET Vulkan::Headers)
     # ID3D12Resource::GetHeapProperties and ID3D12DescriptorHeap::GetDesc (node masks, resolved heap flags) against the
     # host runtime and WARP; run explicitly on a Vulkan GPU.
     add_executable(d3d12_node_mask_test test/d3d12_node_mask_test.cpp)
-    target_link_libraries(d3d12_node_mask_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_node_mask_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_node_mask_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_node_mask_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_node_mask COMMAND d3d12_node_mask_test)
     add_executable(d3d12_indirect_zero_test test/d3d12_indirect_zero_test.cpp)
-    target_link_libraries(d3d12_indirect_zero_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_indirect_zero_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_indirect_zero_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_indirect_zero_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_indirect_zero COMMAND d3d12_indirect_zero_test)
@@ -2570,14 +2570,14 @@ if(TARGET Vulkan::Headers)
     # CopyResource / CopyTextureRegion between BC and its uncompressed equivalent (and depth <-> colour) against the
     # host runtime and WARP; run explicitly on a Vulkan GPU.
     add_executable(d3d12_copy_xfmt_test test/d3d12_copy_xfmt_test.cpp)
-    target_link_libraries(d3d12_copy_xfmt_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_copy_xfmt_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_copy_xfmt_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_copy_xfmt_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_copy_xfmt COMMAND d3d12_copy_xfmt_test)
     set_tests_properties(d3d12_copy_xfmt PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(d3d12_stencil_copy_test test/d3d12_stencil_copy_test.cpp)
-    target_link_libraries(d3d12_stencil_copy_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_stencil_copy_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_stencil_copy_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_stencil_copy_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_stencil_copy COMMAND d3d12_stencil_copy_test)
@@ -2587,7 +2587,7 @@ if(TARGET Vulkan::Headers)
     # Query heaps and query calls by list type (Close results, CreateQueryHeap node masks, timestamp heap kinds)
     # against the host runtime and WARP; run explicitly on a Vulkan GPU.
     add_executable(d3d12_query_rules_test test/d3d12_query_rules_test.cpp)
-    target_link_libraries(d3d12_query_rules_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_query_rules_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_query_rules_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_query_rules_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_query_rules COMMAND d3d12_query_rules_test)
@@ -2595,7 +2595,7 @@ if(TARGET Vulkan::Headers)
 
     # Vulkan-backed IDXGIFactory4 / IDXGISwapChain3 presentation over a Win32 HWND.
     add_executable(dxgi_swapchain_test test/dxgi_swapchain_test.cpp)
-    target_link_libraries(dxgi_swapchain_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(dxgi_swapchain_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(dxgi_swapchain_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(dxgi_swapchain_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME dxgi_swapchain COMMAND dxgi_swapchain_test)
@@ -2611,7 +2611,7 @@ if(TARGET Vulkan::Headers)
 
     # ExecuteIndirect with CountBuffer (vkCmdDrawIndirectCount) + optional BLAS/TLAS/RayQueryKHR GPU test.
     add_executable(d3d12_indirect_rt_test test/d3d12_indirect_rt_test.cpp)
-    target_link_libraries(d3d12_indirect_rt_test PRIVATE gta6rt_d3d12_com)
+    target_link_libraries(d3d12_indirect_rt_test PRIVATE bootytrap_d3d12_com)
     target_compile_definitions(d3d12_indirect_rt_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_indirect_rt_test PRIVATE /W4 /permissive- /utf-8)
     if(Vulkan_GLSLANG_VALIDATOR_EXECUTABLE)
@@ -2664,7 +2664,7 @@ if(TARGET Vulkan::Headers)
         COMMENT "Compiling the compute test shader"
         VERBATIM)
       add_executable(d3d12_compute_test test/d3d12_compute_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_TEST_CS})
-      target_link_libraries(d3d12_compute_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_compute_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_compute_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_CS_SPV="${BOOTYTRAP_TEST_CS}")
       target_compile_options(d3d12_compute_test PRIVATE /W4 /permissive- /utf-8)
@@ -2672,7 +2672,7 @@ if(TARGET Vulkan::Headers)
       set_tests_properties(d3d12_compute PROPERTIES SKIP_RETURN_CODE 77)
       # Compute PSOs from FSPX programs (docs/fspx.md): an ACCC container at slot 62 and a bare kind-6 program.
       add_executable(d3d12_fspx_compute_test test/d3d12_fspx_compute_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_TEST_CS})
-      target_link_libraries(d3d12_fspx_compute_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_fspx_compute_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_fspx_compute_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_CS_SPV="${BOOTYTRAP_TEST_CS}")
       target_compile_options(d3d12_fspx_compute_test PRIVATE /W4 /permissive- /utf-8)
@@ -2700,7 +2700,7 @@ if(TARGET Vulkan::Headers)
       endforeach()
       add_executable(d3d12_draw_test test/d3d12_draw_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_TEST_VS}
                      ${BOOTYTRAP_TEST_PS} ${BOOTYTRAP_TEST_PS_UINT} ${BOOTYTRAP_TEST_VS_FULLSCREEN} ${BOOTYTRAP_TEST_VS_INT})
-      target_link_libraries(d3d12_draw_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_draw_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_draw_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_VS_SPV="${BOOTYTRAP_TEST_VS}" BOOTYTRAP_TEST_PS_SPV="${BOOTYTRAP_TEST_PS}"
                                  BOOTYTRAP_TEST_PS_UINT_SPV="${BOOTYTRAP_TEST_PS_UINT}"
@@ -2722,7 +2722,7 @@ if(TARGET Vulkan::Headers)
       endforeach()
       add_executable(d3d12_conservative_raster_test test/d3d12_conservative_raster_test.cpp
         ${BOOTYTRAP_CONSERVATIVE_VS} ${BOOTYTRAP_CONSERVATIVE_PS})
-      target_link_libraries(d3d12_conservative_raster_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+      target_link_libraries(d3d12_conservative_raster_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
       target_compile_definitions(d3d12_conservative_raster_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
         BOOTYTRAP_CONSERVATIVE_VS="${BOOTYTRAP_CONSERVATIVE_VS}" BOOTYTRAP_CONSERVATIVE_PS="${BOOTYTRAP_CONSERVATIVE_PS}")
       target_compile_options(d3d12_conservative_raster_test PRIVATE /W4 /permissive- /utf-8)
@@ -2741,7 +2741,7 @@ if(TARGET Vulkan::Headers)
       endforeach()
       add_executable(d3d12_conservative_tier2_test test/d3d12_conservative_tier2_test.cpp
         ${BOOTYTRAP_CONSERVATIVE_TIER2_VS} ${BOOTYTRAP_CONSERVATIVE_TIER2_PS})
-      target_link_libraries(d3d12_conservative_tier2_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+      target_link_libraries(d3d12_conservative_tier2_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
       target_compile_definitions(d3d12_conservative_tier2_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
         BOOTYTRAP_CONSERVATIVE_TIER2_VS="${BOOTYTRAP_CONSERVATIVE_TIER2_VS}" BOOTYTRAP_CONSERVATIVE_TIER2_PS="${BOOTYTRAP_CONSERVATIVE_TIER2_PS}")
       target_compile_options(d3d12_conservative_tier2_test PRIVATE /W4 /permissive- /utf-8)
@@ -2754,7 +2754,7 @@ if(TARGET Vulkan::Headers)
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/glsl/ps_conservative_tier3.frag VERBATIM)
       add_executable(d3d12_conservative_tier3_test test/d3d12_conservative_tier3_test.cpp
         ${BOOTYTRAP_CONSERVATIVE_VS} ${BOOTYTRAP_CONSERVATIVE_TIER3_PS})
-      target_link_libraries(d3d12_conservative_tier3_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+      target_link_libraries(d3d12_conservative_tier3_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
       target_compile_definitions(d3d12_conservative_tier3_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
         BOOTYTRAP_CONSERVATIVE_VS="${BOOTYTRAP_CONSERVATIVE_VS}"
         BOOTYTRAP_CONSERVATIVE_TIER3_PS="${BOOTYTRAP_CONSERVATIVE_TIER3_PS}")
@@ -2767,7 +2767,7 @@ if(TARGET Vulkan::Headers)
         PROPERTIES SKIP_RETURN_CODE 77)
       add_executable(d3d12_msaa_draw_test test/d3d12_msaa_draw_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_TEST_VS} ${BOOTYTRAP_TEST_PS})
-      target_link_libraries(d3d12_msaa_draw_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_msaa_draw_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_msaa_draw_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_VS_SPV="${BOOTYTRAP_TEST_VS}" BOOTYTRAP_TEST_PS_SPV="${BOOTYTRAP_TEST_PS}")
       target_compile_options(d3d12_msaa_draw_test PRIVATE /W4 /permissive- /utf-8)
@@ -2776,7 +2776,7 @@ if(TARGET Vulkan::Headers)
       # Geometry shaders: a VS+GS+PS pipeline whose GS emits each triangle twice.
       add_executable(d3d12_geometry_test test/d3d12_geometry_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_TEST_VS} ${BOOTYTRAP_TEST_GS_DOUBLE} ${BOOTYTRAP_TEST_PS})
-      target_link_libraries(d3d12_geometry_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_geometry_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_geometry_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_VS_SPV="${BOOTYTRAP_TEST_VS}" BOOTYTRAP_TEST_GS_SPV="${BOOTYTRAP_TEST_GS_DOUBLE}"
                                  BOOTYTRAP_TEST_PS_SPV="${BOOTYTRAP_TEST_PS}")
@@ -2804,7 +2804,7 @@ if(TARGET Vulkan::Headers)
       add_executable(d3d12_depth24_draw_test test/d3d12_depth24_draw_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_TEST_VS_DEPTH} ${BOOTYTRAP_TEST_PS_DEPTH_EMPTY} ${BOOTYTRAP_TEST_PS_DEPTH_WRITE}
                      ${BOOTYTRAP_TEST_GS_DEPTH})
-      target_link_libraries(d3d12_depth24_draw_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_depth24_draw_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_depth24_draw_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_VS_DEPTH_SPV="${BOOTYTRAP_TEST_VS_DEPTH}"
                                  BOOTYTRAP_TEST_PS_DEPTH_EMPTY_SPV="${BOOTYTRAP_TEST_PS_DEPTH_EMPTY}"
@@ -2825,7 +2825,7 @@ if(TARGET Vulkan::Headers)
         VERBATIM)
       add_executable(d3d12_set0_compute_test test/d3d12_set0_compute_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_TEST_CS_SET0_SAMPLE})
-      target_link_libraries(d3d12_set0_compute_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_set0_compute_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_set0_compute_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_CS_SET0_SAMPLE_SPV="${BOOTYTRAP_TEST_CS_SET0_SAMPLE}")
       target_compile_options(d3d12_set0_compute_test PRIVATE /W4 /permissive- /utf-8)
@@ -2835,7 +2835,7 @@ if(TARGET Vulkan::Headers)
       # device-idle wait (D3D-314); the same shader, run twice (deferred retirement, and the old wait for timing).
       add_executable(d3d12_bindless_churn_test test/d3d12_bindless_churn_test.cpp ${BT_XS_DEVICE_SOURCES}
                      ${BOOTYTRAP_TEST_CS_SET0_SAMPLE})
-      target_link_libraries(d3d12_bindless_churn_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_bindless_churn_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_bindless_churn_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_CS_SET0_SAMPLE_SPV="${BOOTYTRAP_TEST_CS_SET0_SAMPLE}")
       target_compile_options(d3d12_bindless_churn_test PRIVATE /W4 /permissive- /utf-8)
@@ -2845,7 +2845,7 @@ if(TARGET Vulkan::Headers)
       set_tests_properties(d3d12_bindless_churn_validated PROPERTIES SKIP_RETURN_CODE 77)
       add_executable(d3d12_pipeline_library_test test/d3d12_pipeline_library_test.cpp
                      ${BOOTYTRAP_TEST_CS} ${BOOTYTRAP_TEST_VS} ${BOOTYTRAP_TEST_PS})
-      target_link_libraries(d3d12_pipeline_library_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_pipeline_library_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_pipeline_library_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_CS_SPV="${BOOTYTRAP_TEST_CS}"
                                  BOOTYTRAP_TEST_VS_SPV="${BOOTYTRAP_TEST_VS}"
@@ -2855,7 +2855,7 @@ if(TARGET Vulkan::Headers)
       set_tests_properties(d3d12_pipeline_library PROPERTIES SKIP_RETURN_CODE 77)
       # ExecuteBundle: what a bundle's draws inherit and hand back, against the host runtime and WARP.
       add_executable(d3d12_bundle_test test/d3d12_bundle_test.cpp ${BOOTYTRAP_TEST_VS} ${BOOTYTRAP_TEST_PS})
-      target_link_libraries(d3d12_bundle_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+      target_link_libraries(d3d12_bundle_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
       target_compile_definitions(d3d12_bundle_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
                                  BOOTYTRAP_TEST_VS_SPV="${BOOTYTRAP_TEST_VS}" BOOTYTRAP_TEST_PS_SPV="${BOOTYTRAP_TEST_PS}")
       target_compile_options(d3d12_bundle_test PRIVATE /W4 /permissive- /utf-8)
@@ -2863,7 +2863,7 @@ if(TARGET Vulkan::Headers)
       set_tests_properties(d3d12_bundle PROPERTIES SKIP_RETURN_CODE 77)
       # Calls a bundle may not make, Close of the bundle and of its parent, against the host runtime and WARP.
       add_executable(d3d12_bundle_forbidden_test test/d3d12_bundle_forbidden_test.cpp)
-      target_link_libraries(d3d12_bundle_forbidden_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+      target_link_libraries(d3d12_bundle_forbidden_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
       target_compile_definitions(d3d12_bundle_forbidden_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
       target_compile_options(d3d12_bundle_forbidden_test PRIVATE /W4 /permissive- /utf-8)
       add_test(NAME d3d12_bundle_forbidden COMMAND d3d12_bundle_forbidden_test)
@@ -2880,7 +2880,7 @@ if(TARGET Vulkan::Headers)
         VERBATIM)
       add_executable(d3d12_stores_atomics_test test/d3d12_stores_atomics_test.cpp ${BOOTYTRAP_TEST_VS_FULLSCREEN}
                      ${BOOTYTRAP_TEST_PS} ${BOOTYTRAP_TEST_PS_ATOMIC})
-      target_link_libraries(d3d12_stores_atomics_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_stores_atomics_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_stores_atomics_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_VS_FULLSCREEN_SPV="${BOOTYTRAP_TEST_VS_FULLSCREEN}"
                                  BOOTYTRAP_TEST_PS_SPV="${BOOTYTRAP_TEST_PS}"
@@ -2901,7 +2901,7 @@ if(TARGET Vulkan::Headers)
         VERBATIM)
       add_executable(d3d12_mesh_test test/d3d12_mesh_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_TEST_MS}
                      ${BOOTYTRAP_TEST_PS} ${BOOTYTRAP_TEST_VS_FULLSCREEN})
-      target_link_libraries(d3d12_mesh_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_mesh_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_mesh_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_MS_SPV="${BOOTYTRAP_TEST_MS}" BOOTYTRAP_TEST_PS_SPV="${BOOTYTRAP_TEST_PS}"
                                  BOOTYTRAP_TEST_VS_FULLSCREEN_SPV="${BOOTYTRAP_TEST_VS_FULLSCREEN}")
@@ -2914,7 +2914,7 @@ if(TARGET Vulkan::Headers)
 
     # Native D3D12 SV_InnerCoverage reference; its HLSL is compiled at runtime, so glslang is not needed.
     add_executable(d3d12_conservative_tier3_reference_test test/d3d12_conservative_tier3_reference_test.cpp)
-    target_link_libraries(d3d12_conservative_tier3_reference_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_conservative_tier3_reference_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_conservative_tier3_reference_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_conservative_tier3_reference_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_conservative_tier3_reference COMMAND d3d12_conservative_tier3_reference_test)
@@ -2969,7 +2969,7 @@ if(TARGET Vulkan::Headers)
         list(APPEND BOOTYTRAP_SG_INDEXES ${output})
       endforeach()
       add_executable(d3d12_subgroup_test test/d3d12_subgroup_test.cpp ${BT_XS_DEVICE_SOURCES} ${BOOTYTRAP_SG_INDEXES})
-      target_link_libraries(d3d12_subgroup_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(d3d12_subgroup_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(d3d12_subgroup_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
                                  BOOTYTRAP_TEST_SUBGROUP_SHADERS="${BOOTYTRAP_SG_DIR}")
       target_compile_options(d3d12_subgroup_test PRIVATE /W4 /permissive- /utf-8)
@@ -2981,19 +2981,19 @@ if(TARGET Vulkan::Headers)
 
     # Clears on every format class against WARP (needs a Vulkan GPU; exit 77 without one).
     add_executable(d3d12_clear_formats_test test/d3d12_clear_formats_test.cpp)
-    target_link_libraries(d3d12_clear_formats_test PRIVATE gta6rt_d3d12_com d3d12 dxgi)
+    target_link_libraries(d3d12_clear_formats_test PRIVATE bootytrap_d3d12_com d3d12 dxgi)
     target_compile_definitions(d3d12_clear_formats_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(d3d12_clear_formats_test PRIVATE /W4 /permissive- /utf-8)
     add_test(NAME d3d12_clear_formats COMMAND d3d12_clear_formats_test)
     set_tests_properties(d3d12_clear_formats PROPERTIES SKIP_RETURN_CODE 77)
 
     # The loader can create this device instead of the host's (D3D12XboxCreateDevice, BOOTYTRAP_D3D12=vulkan).
-    if(TARGET gta6rt)
-      target_link_libraries(gta6rt PRIVATE gta6rt_d3d12_com)
-      target_compile_definitions(gta6rt PRIVATE BOOTYTRAP_VULKAN_DEVICE)
+    if(TARGET bootytrap)
+      target_link_libraries(bootytrap PRIVATE bootytrap_d3d12_com)
+      target_compile_definitions(bootytrap PRIVATE BOOTYTRAP_VULKAN_DEVICE)
 
       # A stand-in title that imports d3d12_xs.dll!D3D12XboxCreateDevice and runs a clear and a readback on the
-      # device it gets, mapped and run by `gta6rt --run` with BOOTYTRAP_D3D12=vulkan: the loader, the game thread, the
+      # device it gets, mapped and run by `bootytrap --run` with BOOTYTRAP_D3D12=vulkan: the loader, the game thread, the
       # proxies and the Vulkan device in one process. check_tiny_frame.py reads the verdict, the binding and the
       # call order from outside; d3d12_com_test is its probe for "no usable Vulkan device" (exit code 77).
       add_library(d3d12_xs_stub SHARED test/fixtures/d3d12_xs_stub.cpp test/fixtures/d3d12_xs_stub.def)
@@ -3014,26 +3014,26 @@ if(TARGET Vulkan::Headers)
       )
       if(Python3_FOUND)
         add_test(NAME run_tiny_frame COMMAND "${Python3_EXECUTABLE}" -I
-                 "${CMAKE_CURRENT_SOURCE_DIR}/test/check_tiny_frame.py" "$<TARGET_FILE:gta6rt>"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/test/check_tiny_frame.py" "$<TARGET_FILE:bootytrap>"
                  "$<TARGET_FILE:tiny_frame>" "--probe=$<TARGET_FILE:d3d12_com_test>" ${_trace_runner})
         set_tests_properties(run_tiny_frame PROPERTIES SKIP_RETURN_CODE 77)
         # The queue test settings are for the tests only: left set, they must not shrink the game's device.
         add_test(NAME run_tiny_frame_queue_test_settings COMMAND "${Python3_EXECUTABLE}" -I
-                 "${CMAKE_CURRENT_SOURCE_DIR}/test/check_tiny_frame.py" "$<TARGET_FILE:gta6rt>"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/test/check_tiny_frame.py" "$<TARGET_FILE:bootytrap>"
                  "$<TARGET_FILE:tiny_frame>" "--probe=$<TARGET_FILE:d3d12_com_test>" --queue-test-settings
                  ${_trace_runner})
         set_tests_properties(run_tiny_frame_queue_test_settings PROPERTIES SKIP_RETURN_CODE 77)
       endif()
     endif()
 
-    # M1.5 as a `gta6rt --run` guest: test/d3d12_translated_draw_test.cpp built again with BOOTYTRAP_M15_GUEST as
+    # M1.5 as a `bootytrap --run` guest: test/d3d12_translated_draw_test.cpp built again with BOOTYTRAP_M15_GUEST as
     # tiny_guest_draw.exe, whose only device is the D3D12XboxCreateDevice it imports from d3d12_xs.dll. The import
-    # library comes from a failing stub built into fixtures/stubs, away from the guest, so only gta6rt's shim registry
+    # library comes from a failing stub built into fixtures/stubs, away from the guest, so only bootytrap's shim registry
     # can answer it. The guest links nothing from src/ or shims/ and can be
     # copied with its ordinary CRT dependencies, given the m15 folder as its argument. test/run_guest_draw.cmake checks the exit code and the marker line.
     # Opt-in: it needs a Vulkan GPU and the guest cannot tell a missing one from a bug, so default runs are unchanged.
     option(BOOTYTRAP_TEST_GUEST_DRAW
-           "Build tiny_guest_draw.exe and run the M1.5 draw through gta6rt --run (needs a Vulkan GPU)" OFF)
+           "Build tiny_guest_draw.exe and run the M1.5 draw through bootytrap --run (needs a Vulkan GPU)" OFF)
     option(BOOTYTRAP_GUEST_SCENE "Build the headless 600-frame synthetic guest test (requires static SDL3)" OFF)
     if(BOOTYTRAP_TEST_GUEST_DRAW OR BOOTYTRAP_GUEST_SCENE)
       # Share the import stub with the tiny_frame clear/readback guest from PR #3488.
@@ -3057,24 +3057,24 @@ if(TARGET Vulkan::Headers)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures/guest_draw/$<CONFIG>"
       )
       if(BOOTYTRAP_GUEST_SCENE)
-        if(NOT TARGET gta6rt OR NOT TARGET SDL3::SDL3-static OR NOT BOOTYTRAP_SDL3)
+        if(NOT TARGET bootytrap OR NOT TARGET SDL3::SDL3-static OR NOT BOOTYTRAP_SDL3)
           message(FATAL_ERROR "BOOTYTRAP_GUEST_SCENE requires static SDL3; configure SDL3_DIR or BOOTYTRAP_SDL3_FETCH")
         endif()
         target_compile_definitions(tiny_guest_draw PRIVATE BOOTYTRAP_GUEST_SCENE)
-        target_sources(gta6rt PRIVATE test/scene_input_driver.cpp)
+        target_sources(bootytrap PRIVATE test/scene_input_driver.cpp)
       endif()
       # This guest can use a synthetic fixture produced on another machine. Register the automated test
       # if the tools to generate the fixture are available locally.
-      if(CMAKE_HOST_WIN32 AND NOT CMAKE_CROSSCOMPILING AND TARGET d3d12_translated_draw_test AND TARGET gta6rt)
-        add_dependencies(tiny_guest_draw d3d12_translated_draw_test gta6rt)
+      if(CMAKE_HOST_WIN32 AND NOT CMAKE_CROSSCOMPILING AND TARGET d3d12_translated_draw_test AND TARGET bootytrap)
+        add_dependencies(tiny_guest_draw d3d12_translated_draw_test bootytrap)
         add_test(NAME d3d12_translated_draw_guest
-                 COMMAND ${CMAKE_COMMAND} -DGTA6RT=$<TARGET_FILE:gta6rt> -DGUEST=$<TARGET_FILE:tiny_guest_draw>
+                 COMMAND ${CMAKE_COMMAND} -DGTA6RT=$<TARGET_FILE:bootytrap> -DGUEST=$<TARGET_FILE:tiny_guest_draw>
                          -DFIXTURE=${BOOTYTRAP_M15_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/test/run_guest_draw.cmake)
         set_tests_properties(d3d12_translated_draw_guest PROPERTIES TIMEOUT 180)
         if(BOOTYTRAP_GUEST_SCENE AND Python3_Interpreter_FOUND)
           add_test(NAME d3d12_guest_scene
                    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/run_guest_scene.py"
-                           --loader $<TARGET_FILE:gta6rt> --guest $<TARGET_FILE:tiny_guest_draw>
+                           --loader $<TARGET_FILE:bootytrap> --guest $<TARGET_FILE:tiny_guest_draw>
                            --shaders "${BOOTYTRAP_M15_DIR}" --negative-controls)
           set_tests_properties(d3d12_guest_scene PROPERTIES TIMEOUT 900)
         endif()
@@ -3084,15 +3084,15 @@ if(TARGET Vulkan::Headers)
     endif()
     # bvh_builder_test can put the package's XboxBvhBuilder on this device too (BOOTYTRAP_BVH_DEVICE=vulkan).
     if(TARGET bvh_builder_test)
-      target_link_libraries(bvh_builder_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(bvh_builder_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(bvh_builder_test PRIVATE BOOTYTRAP_VULKAN_DEVICE)
     endif()
     # fsr_dispatch_test can put the package's FidelityFX DLL on this device too (BOOTYTRAP_FSR_DEVICE=vulkan).
     if(TARGET fsr_dispatch_test)
-      target_link_libraries(fsr_dispatch_test PRIVATE gta6rt_d3d12_com)
+      target_link_libraries(fsr_dispatch_test PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(fsr_dispatch_test PRIVATE BOOTYTRAP_VULKAN_DEVICE)
     endif()
-  elseif(TARGET gta6rt)
+  elseif(TARGET bootytrap)
     message(STATUS "Python 3 or d3d12.h missing: the D3D12 COM objects and d3d12_com_test are not built")
   endif()
 
@@ -3233,16 +3233,16 @@ endif()
 # statically (MSVC_RUNTIME_LIBRARY MultiThreaded, MultiThreadedDebug) already agrees with itself and is left alone,
 # as are the fixtures linked with /NODEFAULTLIB, which have no CRT.
 if(WIN32 AND MSVC)
-  add_library(gta6rt_crt_timed_wait OBJECT core/crt_timed_wait.cpp)
-  target_compile_definitions(gta6rt_crt_timed_wait PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-  target_compile_options(gta6rt_crt_timed_wait PRIVATE /W4 /permissive- /utf-8)
+  add_library(bootytrap_crt_timed_wait OBJECT core/crt_timed_wait.cpp)
+  target_compile_definitions(bootytrap_crt_timed_wait PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_compile_options(bootytrap_crt_timed_wait PRIVATE /W4 /permissive- /utf-8)
   # A timed wait is woken by a thread that takes its mutex; shared_mutex and sleep_for still work.
   add_executable(crt_timed_wait_test test/crt_timed_wait_test.cpp)
   target_compile_options(crt_timed_wait_test PRIVATE /W4 /permissive- /EHsc /utf-8)
   add_test(NAME crt_timed_wait COMMAND crt_timed_wait_test)
   set_tests_properties(crt_timed_wait PROPERTIES TIMEOUT 60)
-  get_property(_gta6rt_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-  foreach(_target IN LISTS _gta6rt_targets)
+  get_property(_bootytrap_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(_target IN LISTS _bootytrap_targets)
     get_target_property(_type ${_target} TYPE)
     if(NOT _type MATCHES "^(EXECUTABLE|SHARED_LIBRARY|MODULE_LIBRARY)$")
       continue()
@@ -3252,6 +3252,6 @@ if(WIN32 AND MSVC)
     if((_crt AND NOT _crt MATCHES "DLL") OR "/NODEFAULTLIB" IN_LIST _link_options)
       continue()  # static CRT, or no CRT at all (the CRT-free fixtures)
     endif()
-    target_sources(${_target} PRIVATE $<TARGET_OBJECTS:gta6rt_crt_timed_wait>)
+    target_sources(${_target} PRIVATE $<TARGET_OBJECTS:bootytrap_crt_timed_wait>)
   endforeach()
 endif()

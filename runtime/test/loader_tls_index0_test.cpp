@@ -17,7 +17,7 @@
 //   loader_tls_index0_test noreserve <same>
 //       Without the reservation the executable maps with a helper index and this EXE keeps index 0.
 //
-// gta6rt_tls_host.dll must sit next to this EXE, as for loader_tls_test. No game files are needed. Every function
+// bootytrap_tls_host.dll must sit next to this EXE, as for loader_tls_test. No game files are needed. Every function
 // that runs before the reservation, or calls it, touches no thread_local data: MSVC may keep a TLS slot address in a
 // frame across calls, and the reservation has to come before any such frame exists (pe_loader.h).
 #include <windows.h>

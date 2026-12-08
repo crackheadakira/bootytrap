@@ -1721,7 +1721,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && (std::strcmp(argv[1], "--child-flood") == 0 || std::strcmp(argv[1], "--child-hang") == 0 ||
                       std::strcmp(argv[1], "--child-crash") == 0))
         return run_runner_child(argv[1], std::strtoul(argv[2], nullptr, 10));
-    // --trace-d3d12, as gta6rt takes it: every proxy call is recorded on the trace channel as well.
+    // --trace-d3d12, as bootytrap takes it: every proxy call is recorded on the trace channel as well.
     if (argc == 2 && std::strcmp(argv[1], "--trace-d3d12") == 0) rt::d3d12_trace::set_enabled(true);
     else if (argc != 1) return 2;
     // The differential check depends on the child runner, which needs no device: checked first, on every machine.

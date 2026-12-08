@@ -1,13 +1,13 @@
-"""Name the return addresses in a gta6rt stack dump or log.
+"""Name the return addresses in a bootytrap stack dump or log.
 
-    python3 -I tools/symbolize.py <file> [--runtime build/windows/gta6rt.exe] [--game <game_scarlett_master.exe>]
+    python3 -I tools/symbolize.py <file> [--runtime build/windows/bootytrap.exe] [--game <game_scarlett_master.exe>]
                                          [--names <names.tsv>] [-o out]
 
-Rewrites `rt+X` (gta6rt.exe RVA, as main.cpp's freeze watch and hitch watch print them) and `game+X`
-(game_scarlett_master.exe RVA), and the `host:gta6rt.exe+0x..` / `game_scarlett_master.exe+0x..` frames of the
+Rewrites `rt+X` (bootytrap.exe RVA, as main.cpp's freeze watch and hitch watch print them) and `game+X`
+(game_scarlett_master.exe RVA), and the `host:bootytrap.exe+0x..` / `game_scarlett_master.exe+0x..` frames of the
 trace's exception events, appending the function each falls in:
 
-- runtime: llvm-symbolizer over gta6rt.exe and its PDB, at the image base + RVA, the innermost inlined function
+- runtime: llvm-symbolizer over bootytrap.exe and its PDB, at the image base + RVA, the innermost inlined function
   first, `<-` the functions it was inlined into;
 - game: the function from the executable's own .pdata table (every x64 function with unwind data), named
   `FUN_<va>` as Ghidra does, or by `--names`: a TSV of `<va or rva> <tab> <name>` lines (e.g. exported from the
@@ -29,9 +29,9 @@ GAME_BASE = 0x140000000
 DEFAULT_GAME = os.path.expanduser("~/Games/leonida-work/exe/game_scarlett_master.exe")
 DEFAULT_NAMES = os.path.expanduser("~/Games/leonida-work/ghidra/names.tsv")
 DEFAULT_RUNTIME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime", "build", "windows",
-                               "gta6rt.exe")
+                               "bootytrap.exe")
 
-TOKEN = re.compile(r"\b(rt|game)\+([0-9a-fA-F]+)\b|host:gta6rt\.exe\+0x([0-9a-fA-F]+)|"
+TOKEN = re.compile(r"\b(rt|game)\+([0-9a-fA-F]+)\b|host:bootytrap\.exe\+0x([0-9a-fA-F]+)|"
                    r"game_scarlett_master\.exe\+0x([0-9a-fA-F]+)")
 
 

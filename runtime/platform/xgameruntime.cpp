@@ -455,7 +455,7 @@ static_assert(std::size(kNetworkingVtable) == 21, "IUnknown + IXNetworkingImpl's
 // can ask where it may keep its cache. Slots 3-7 follow Microsoft's XPersistentLocalStorage reference and the ids and
 // layout in the public xgameruntime-docs and Wine IDL (facts only): GetPathSize, GetPath, GetSpaceInfo,
 // PromptUserForSpaceAsync and PromptUserForSpaceResult; IXPersistentLocalStorageImpl3 adds MountForPackage at slot 8.
-// The storage is <overlay>\.gta6rt-persistent, so the package stays read-only, --overlay moves it with everything
+// The storage is <overlay>\.bootytrap-persistent, so the package stays read-only, --overlay moves it with everything
 // else a title writes, and GAME: does not see it. Offline there is nobody to ask for more room: a prompt for space the
 // quota can hold succeeds, one it cannot fails with ERROR_DISK_FULL.
 

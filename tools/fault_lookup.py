@@ -1,4 +1,4 @@
-"""Place an amdgpu page fault in a gta6rt GPU-hang dump.
+"""Place an amdgpu page fault in a bootytrap GPU-hang dump.
 
     python3 -I tools/fault_lookup.py <amdgpu coredump> <capture dir or its gpu-hang dir>
 

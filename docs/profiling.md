@@ -1,6 +1,6 @@
 # Profiling a run
 
-How to record where a gta6rt run spends its frame time, and how to read the result. Everything here runs on the Linux
+How to record where a bootytrap run spends its frame time, and how to read the result. Everything here runs on the Linux
 host the game runs on (Proton, RADV).
 
 ## What records what
@@ -9,8 +9,8 @@ A run is profiled from two sides at once:
 
 - **samply** records the Linux side: Wine's Unix code, winevulkan, RADV, the kernel. It cannot unwind from Wine's Unix
   stack back into the PE code that called it, and it does not see the game image (our loader maps it).
-- **The PE sampler** (`runtime/diag/pe_sampler.h`, `BOOTYTRAP_PE_SAMPLE_HZ`) runs inside gta6rt and records the PE
-  stacks: the game, gta6rt and Wine's PE DLLs, unwound over each module's `.pdata`. It writes
+- **The PE sampler** (`runtime/diag/pe_sampler.h`, `BOOTYTRAP_PE_SAMPLE_HZ`) runs inside bootytrap and records the PE
+  stacks: the game, bootytrap and Wine's PE DLLs, unwound over each module's `.pdata`. It writes
   `captures/<run>/profile/`:
   - `pe-samples.bin`: per sample the thread, the QPC time, a weight and the return addresses, leaf first. The weight
     is the sampler ticks the sample stands for: a waiting thread is sampled only every few ticks with that weight, and a
@@ -42,7 +42,7 @@ PROFILE=1 runs/run-game.sh <name> 300
 
 The run must end with the game exiting or being killed, not samply: samply writes its file only when its child is gone.
 `runs/vram-guard.sh` and the no-window check in `run-game.sh` kill only the game's processes for this reason (sp485: a
-`pkill` of everything naming `gta6rt.exe` killed samply too, and the run left no profile).
+`pkill` of everything naming `bootytrap.exe` killed samply too, and the run left no profile).
 
 Warm the shader cache first (`runs/warm-fspx.sh`): pipeline compiles in the first minutes otherwise dominate what is
 recorded.
@@ -101,7 +101,7 @@ time against; percentages are of the thread.
 
 ### Names
 
-The reports name frames as `profile_merge.py` does: gta6rt through llvm-symbolizer and its PDB, the game from its
+The reports name frames as `profile_merge.py` does: bootytrap through llvm-symbolizer and its PDB, the game from its
 `.pdata` (`FUN_<va>`, or the names in `~/Games/leonida-work/ghidra/names.tsv`), Wine's PE DLLs by the nearest export.
 A Wine export name is only the nearest one, not the function: `winevulkan.dll!vkGetPrivateData+0xbe` is the return
 from winevulkan's Unix call, where the Vulkan calls' driver time lands (`vkQueueSubmit` above all); in the same way

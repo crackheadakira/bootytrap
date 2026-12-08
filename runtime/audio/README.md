@@ -1,6 +1,6 @@
 # Console audio runtime
 
-The Windows runtime links this crate into `gta6rt`. The C++ shim registry routes
+The Windows runtime links this crate into `bootytrap`. The C++ shim registry routes
 the existing `AcpHal.dll`, `xapu.dll`, and `chad.dll` imports to its C ABI.
 
 | Import | Emulation |

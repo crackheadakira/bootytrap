@@ -795,7 +795,7 @@ int main() {
             const HRESULT vhr = rt::d3d12::create_vulkan_device_standalone(__uuidof(ID3D12Device), reinterpret_cast<void**>(&pc));
             check(SUCCEEDED(vhr) && pc, "Vulkan-backed D3D12 device created (" + hex(static_cast<uint32_t>(vhr)) + ")");
 #else
-            check(false, "BOOTYTRAP_BVH_DEVICE=vulkan needs a build with the Vulkan SDK (gta6rt_d3d12_com)");
+            check(false, "BOOTYTRAP_BVH_DEVICE=vulkan needs a build with the Vulkan SDK (bootytrap_d3d12_com)");
 #endif
         } else {
             const bool debug_layer = enable_debug_layer();

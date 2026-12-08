@@ -1,4 +1,4 @@
-// Replays one workgroup of a translated compute shader from a GPU hang dump (gta6rt with BOOTYTRAP_GPU_MARKERS=1
+// Replays one workgroup of a translated compute shader from a GPU hang dump (bootytrap with BOOTYTRAP_GPU_MARKERS=1
 // writes captures/<run>/gpu-hang: dispatch.txt and one .bin per memory range the hung dispatch reads).
 //
 //     gpu_hang_replay <shader.spv> <dump dir> [--group N] [--wave 32|64] [--max-steps N] [--find HEX,HEX]

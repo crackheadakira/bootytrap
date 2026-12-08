@@ -16,7 +16,7 @@ stays on your machine.
 
 | Folder | What it is |
 |---|---|
-| [`runtime/`](runtime/README.md) | `gta6rt`: the PE loader, the system-software shims and the D3D12-on-Vulkan layer (C++) |
+| [`runtime/`](runtime/README.md) | `bootytrap`: the PE loader, the system-software shims and the D3D12-on-Vulkan layer (C++) |
 | `rdna2spirv/` | the RDNA2 to SPIR-V translator, plus `rdc_frame` (capture replay and oracle comparison) (Rust) |
 | `launcher/` | builds the runtime and prepares the shaders from your copy of the game (Rust) |
 | [`patches/`](patches) | Mesa (RADV), Wine/Proton, libdrm and RenderDoc patches the current build uses |
@@ -30,7 +30,7 @@ An AMD RDNA2 GPU on Linux, and:
 - Mesa 26.2.7 with the patches in [patches/mesa](patches/mesa/README.md) (console-tiled textures in place, the
   `Bootytrap.AMD` SPIR-V instructions: hardware BVH test, raw descriptors);
 - Proton 11 with the patches in [patches/wine](patches/wine/README.md), and libdrm with
-  [patches/libdrm](patches/libdrm/README.md): `gta6rt` is still a Windows executable run under Wine;
+  [patches/libdrm](patches/libdrm/README.md): `bootytrap` is still a Windows executable run under Wine;
 - `llvm-mc` with the AMDGPU target (the shader disassembly), a Rust toolchain, CMake + Ninja, and the xwin MSVC SDK
   for the Windows cross build (`XWIN_DIR` or `~/.local/share/xwin-sdk`).
 
@@ -40,7 +40,7 @@ Planned: a native Linux build (no Wine), and stock-driver fallbacks for every Me
 
 ```sh
 cargo build --release --manifest-path launcher/Cargo.toml
-# the runtime: runtime/build/windows/gta6rt.exe and gta6rt_tls_host.dll
+# the runtime: runtime/build/windows/bootytrap.exe and bootytrap_tls_host.dll
 ./launcher/target/release/launcher runtime --repo . --jobs 12
 # the shaders from your copy: <work>/shaders (about 11 minutes on 12 threads)
 ./launcher/target/release/launcher shaders --repo . --game <game folder> --work <work folder> \
@@ -55,7 +55,7 @@ Under the patched Proton, with the shaders the launcher wrote:
 
 ```sh
 BOOTYTRAP_SHADERS='Z:<work>\shaders\spirv' BOOTYTRAP_D3D12=vulkan \
-    wine runtime/build/windows/gta6rt.exe --run 'Z:<game>\game_scarlett_master.exe' --game-dir 'Z:<game>'
+    wine runtime/build/windows/bootytrap.exe --run 'Z:<game>\game_scarlett_master.exe' --game-dir 'Z:<game>'
 ```
 
 Every `BOOTYTRAP_*` switch is listed in [docs/switches.md](docs/switches.md).

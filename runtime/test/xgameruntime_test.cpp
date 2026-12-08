@@ -550,11 +550,11 @@ void check_run_time_load() {
     }
 
     // XPersistentLocalStorageImpl (RT-219): the class id with IXPersistentLocalStorageImpl3's interface id, over a
-    // temporary overlay. The storage folder is <overlay>\.gta6rt-persistent.
+    // temporary overlay. The storage folder is <overlay>\.bootytrap-persistent.
     const GUID pls_class = {0xf4faf4d4, 0x2d04, 0x4fce, {0xb3, 0xe0, 0x47, 0x4a, 0x71, 0x3a, 0x3e, 0x84}};
     const GUID pls3 = {0x41a4e10c, 0x5a7e, 0x41d9, {0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6}};
     const std::filesystem::path scratch =
-        std::filesystem::temp_directory_path() / (L"gta6rt_pls_test_" + std::to_wstring(GetCurrentProcessId()));
+        std::filesystem::temp_directory_path() / (L"bootytrap_pls_test_" + std::to_wstring(GetCurrentProcessId()));
     std::error_code scratch_ec;
     std::filesystem::remove_all(scratch, scratch_ec);
     rt::fs::configure(scratch / L"game", scratch / L"overlay");
@@ -577,8 +577,8 @@ void check_run_time_load() {
                   path[size - 1] == '\0',
               "slot 4 (GetPath) fills the buffer and reports the bytes used");
         const std::filesystem::path folder = std::filesystem::path(path.c_str());
-        check(folder == scratch / L"overlay" / L".gta6rt-persistent" && std::filesystem::is_directory(folder),
-              "the path is <overlay>\\.gta6rt-persistent and the folder exists");
+        check(folder == scratch / L"overlay" / L".bootytrap-persistent" && std::filesystem::is_directory(folder),
+              "the path is <overlay>\\.bootytrap-persistent and the folder exists");
         char tiny[2] = {'x', 'x'};
         used = 99;
         check(reinterpret_cast<GetPath>(slot(pls, 4))(pls, 2, tiny, &used) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) &&
@@ -631,7 +631,7 @@ void check_run_time_load() {
             std::ofstream(scratch / L"game" / L"persistent" / L"cache.bin", std::ios::binary) << "package";
             std::ofstream(folder / L"index.bin", std::ios::binary) << "storage";
 
-            check(!lists(L"GAME:\\*", L".gta6rt-persistent") && !lists(L"GAME:\\persistent\\*", L"index.bin"),
+            check(!lists(L"GAME:\\*", L".bootytrap-persistent") && !lists(L"GAME:\\persistent\\*", L"index.bin"),
                   "GAME: listings show neither the storage folder nor its files");
             char bytes[16] = {};
             DWORD got = 0;

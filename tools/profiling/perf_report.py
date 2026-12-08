@@ -1,10 +1,10 @@
-"""Report a perf recording of a gta6rt run (run-game.sh PROFILE=1).
+"""Report a perf recording of a bootytrap run (run-game.sh PROFILE=1).
 
-    python3 -I tools/profiling/perf_report.py <name.perf.data> [--top 40] [--thread TID] [--runtime gta6rt.exe] [--game exe]
+    python3 -I tools/profiling/perf_report.py <name.perf.data> [--top 40] [--thread TID] [--runtime bootytrap.exe] [--game exe]
 
 perf cannot read PE symbols, so the frames of `perf script` are named here: game_scarlett_master.exe addresses
 from the executable's .pdata function table (FUN_<va>, or names from ~/Games/leonida-work/ghidra/names.tsv),
-gta6rt.exe addresses through llvm-symbolizer and its PDB, everything else (Wine, drivers, the kernel) as perf names
+bootytrap.exe addresses through llvm-symbolizer and its PDB, everything else (Wine, drivers, the kernel) as perf names
 it. Prints the hottest functions by self time and by inclusive time, the modules, and the threads. Stacks come from
 frame pointers: the runtime keeps them (BOOTYTRAP_FRAME_POINTERS); the game's code and Wine's may break a chain early,
 which shortens inclusive times but never self times.
@@ -75,7 +75,7 @@ def main():
             n = rt_names.get(address - RT_LO + 1)
             if n:
                 n = n.split(" (")[0].split(" <- ")[-1]  # the outermost function: inlined code counts towards it
-            return "gta6rt", n or "rt+%x" % (address - RT_LO)
+            return "bootytrap", n or "rt+%x" % (address - RT_LO)
         if sym in ("[unknown]", ""):
             return dso, "%s+?" % dso
         return dso, re.sub(r"\+0x[0-9a-f]+$", "", sym)

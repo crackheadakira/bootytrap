@@ -1,6 +1,6 @@
-# gta6rt
+# bootytrap
 
-`gta6rt` is the runtime: it maps the game's executable and DLLs (the PE loader below), resolves their imports to
+`bootytrap` is the runtime: it maps the game's executable and DLLs (the PE loader below), resolves their imports to
 the console system-software shims in this folder, and runs the title's D3D12 for Xbox on Vulkan (`d3d12/`, `vulkan/`).
 It is built as a Windows x64 executable and runs under the patched Proton (`patches/wine`); a native Linux build is
 planned.
@@ -14,13 +14,13 @@ From the repository root, with the launcher (`launcher/`):
 ```
 
 It configures `runtime/build/windows` once (CMake + Ninja, clang-cl with the xwin MSVC SDK through
-`runtime/cmake/clang-cl-xwin.cmake`; `XWIN_DIR` or `~/.local/share/xwin-sdk`) and builds `gta6rt.exe` and
-`gta6rt_tls_host.dll` (the loader's TLS-index helper; it must stay next to the executable). By hand:
+`runtime/cmake/clang-cl-xwin.cmake`; `XWIN_DIR` or `~/.local/share/xwin-sdk`) and builds `bootytrap.exe` and
+`bootytrap_tls_host.dll` (the loader's TLS-index helper; it must stay next to the executable). By hand:
 
 ```sh
 cmake -S runtime -B runtime/build/windows -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     --toolchain runtime/cmake/clang-cl-xwin.cmake -DXWIN_DIR=$HOME/.local/share/xwin-sdk
-cmake --build runtime/build/windows --target gta6rt gta6rt_tls_host
+cmake --build runtime/build/windows --target bootytrap bootytrap_tls_host
 ```
 
 The build runs `tools/gen_d3d12_stubs.py` (Python 3) to generate `d3d12_stubs.h`. The loader is x64-only and the PE
@@ -29,7 +29,7 @@ mapper rejects any other machine.
 ## Dry run
 
 ```powershell
-gta6rt --dry-run <image.exe|image.dll> [--game-dir <package>] [--overlay <dir>]
+bootytrap --dry-run <image.exe|image.dll> [--game-dir <package>] [--overlay <dir>]
 ```
 
 `--overlay` is where a mapped title's writes go (default `<game-dir>\overlay`); `GAME:` paths read from
@@ -40,9 +40,9 @@ import through the shim registry, a host DLL, or another bundled module, parses 
 TLS for the calling thread, applies section protections, and
 prints a per-module report. It does **not** call `DllMain`, TLS callbacks, or the entry point, so no
 code from the mapped images runs. TLS reserves its module index through the runtime's own
-`gta6rt_tls_host.dll`, and host imports load system DLLs, as they did before.
+`bootytrap_tls_host.dll`, and host imports load system DLLs, as they did before.
 
-`gta6rt --init <image>` runs the same mapping and then `Loader::initialise()`: each module's TLS
+`bootytrap --init <image>` runs the same mapping and then `Loader::initialise()`: each module's TLS
 callbacks and each DLL's `DllMain(DLL_PROCESS_ATTACH)`, dependencies first. An EXE's entry point is not
 run. When the loader is destroyed, initialised modules receive TLS callbacks and DLL entry-point calls with
 `DLL_PROCESS_DETACH`, in reverse initialisation order. All mapped images, unwind tables and static TLS stay
@@ -127,7 +127,7 @@ process lifetime and answers as Windows does when no `Loader` is alive.
 
 `load()` also installs static TLS for the calling thread. `__declspec(thread)` reads `TEB->ThreadLocalStoragePointer[_tls_index]`, which is a
 different index space from the `TlsAlloc` slots, and only the OS loader can allocate a module index.
-The runtime therefore ships a minimal `gta6rt_tls_host.dll`; the loader reuses the index the OS assigns
+The runtime therefore ships a minimal `bootytrap_tls_host.dll`; the loader reuses the index the OS assigns
 it, writes that index into the image's `AddressOfIndex`, and copies the image's TLS template into the
 slot. This reserves one index; every additional simultaneous TLS module gets its own by mapping a fresh
 clone of the helper from `%TEMP%\bootytrap_tls_host_<pid>_<slot>.dll`, so up to 16 modules can be live at
@@ -137,31 +137,31 @@ directory (or with an all-zero one) load normally.
 An executable (an image without `IMAGE_FILE_DLL`, the game's EXE under `--run`, `--init` and `--dry-run`) gets
 module TLS index 0 instead, as Windows gives the process EXE. MSVC code built with `/GA` relies on that: it reads
 `ThreadLocalStoragePointer[0]` directly and never loads `_tls_index`. A `thread_local int v = 42;` EXE built
-`/O2 /GA /MD` printed `tls_index=0 value=42` natively but `tls_index=6 value=0` under `gta6rt --run` when it got a
-helper's index. Index 0 belongs to `gta6rt.exe` itself (measured: Windows gives it to the process EXE, the trace event
-below names it, and `gta6rt.exe` has a 1398-byte TLS template when measured and no TLS callbacks), and all of its own
-TLS reads go through `_tls_index`. So `gta6rt.exe` moves off index 0 once, at start (`rt::reserve_tls_index0()`,
-called from a CRT initializer that runs before any of gta6rt's own static initializers): it writes one more clone of the
-helper, `bootytrap_tls_host_<pid>_home.dll`, whose TLS directory covers a copy of `gta6rt.exe`'s template (the
+`/O2 /GA /MD` printed `tls_index=0 value=42` natively but `tls_index=6 value=0` under `bootytrap --run` when it got a
+helper's index. Index 0 belongs to `bootytrap.exe` itself (measured: Windows gives it to the process EXE, the trace event
+below names it, and `bootytrap.exe` has a 1398-byte TLS template when measured and no TLS callbacks), and all of its own
+TLS reads go through `_tls_index`. So `bootytrap.exe` moves off index 0 once, at start (`rt::reserve_tls_index0()`,
+called from a CRT initializer that runs before any of bootytrap's own static initializers): it writes one more clone of the
+helper, `bootytrap_tls_host_<pid>_home.dll`, whose TLS directory covers a copy of `bootytrap.exe`'s template (the
 helper carries a 16 KiB array for it), swaps slots 0 and that clone's index on the calling thread and writes the
-clone's index into `gta6rt.exe`'s `_tls_index`. Every thread the OS starts from then on has a fresh copy of
-`gta6rt.exe`'s TLS at that index from its first instruction, so nothing has to run on a new thread first, including
+clone's index into `bootytrap.exe`'s `_tls_index`. Every thread the OS starts from then on has a fresh copy of
+`bootytrap.exe`'s TLS at that index from its first instruction, so nothing has to run on a new thread first, including
 code that runs in an earlier DLL's `DLL_THREAD_ATTACH`. Slot 0 then holds a block nothing reads, which the executable's
 template copy replaces on the loading thread, on threads started later, and through `install_tls_for_thread()` on
 older ones, exactly as a DLL's copy replaces a helper's; the OS frees both slots at thread exit. The move cannot be made
 later: MSVC keeps the address of a TLS slot in a frame across calls (`zlib_inflate` in `shader_library.h` does), so
-a thread that already runs gta6rt's code cannot be moved wherever it is stopped. The startup trace records the move at
+a thread that already runs bootytrap's code cannot be moved wherever it is stopped. The startup trace records the move at
 the first executable (`tls_index0`). DLLs keep the helper indices and work next to the executable as before.
 
 Current limits, by design:
 
 - `load()` runs no image code. Static TLS is data, not code. The TLS index helper is the runtime's own
-  `gta6rt_tls_host.dll`; host imports still load system DLLs as before.
+  `bootytrap_tls_host.dll`; host imports still load system DLLs as before.
 - `--dry-run` never runs image code. `initialise()` runs TLS callbacks and a DLL's `DllMain`;
   `run_tls_callbacks()` is the seam for callers that do not use `initialise()`. An EXE's entry point is
   the caller's to run.
 - Every thread started after `load()` gets its own copy of the TLS template, from
-  `gta6rt_tls_host.dll`'s `DLL_THREAD_ATTACH`, and gives it back at `DLL_THREAD_DETACH`, also when the
+  `bootytrap_tls_host.dll`'s `DLL_THREAD_ATTACH`, and gives it back at `DLL_THREAD_DETACH`, also when the
   thread outlives its `Loader`. From `initialise()` until `~Loader` starts the process detach, those
   events also run the module's TLS callbacks, with the thread's copy already in place. A thread that
   was already running when `load()` ran, such as a worker of the process thread pool that the task queue later runs a
@@ -174,13 +174,13 @@ Current limits, by design:
 - One executable holds index 0 at a time, and only after `reserve_tls_index0()` has run at process start. An
   executable mapped without it (the reservation failed, the `Loader` is used without it, or another executable
   holds index 0) gets a helper index and a `[rt] loader: ... does not get module TLS index 0` line on stderr: its
-  `/GA` code would read and write the TLS in slot 0, which is `gta6rt.exe`'s own or the other executable's, so
+  `/GA` code would read and write the TLS in slot 0, which is `bootytrap.exe`'s own or the other executable's, so
   `--run` and `--init` refuse it with an error and exit code 1, and a `Loader` user must not run its code.
-- Threads that ran gta6rt's code before the reservation keep nothing of their TLS: they find a fresh copy at the new
-  index. In gta6rt only the main thread has run its code by then, and its TLS moves with it.
-- The home clone stays loaded until the process ends (freeing it would free `gta6rt.exe`'s TLS blocks), and a mapped
+- Threads that ran bootytrap's code before the reservation keep nothing of their TLS: they find a fresh copy at the new
+  index. In bootytrap only the main thread has run its code by then, and its TLS moves with it.
+- The home clone stays loaded until the process ends (freeing it would free `bootytrap.exe`'s TLS blocks), and a mapped
   image's file cannot be deleted, so its file stays in `%TEMP%` until the next run's clean-up of dead processes'
-  clones deletes it. The clones for mapped DLLs are deleted at exit as before. A `gta6rt.exe` whose TLS
+  clones deletes it. The clones for mapped DLLs are deleted at exit as before. A `bootytrap.exe` whose TLS
   outgrows the helper's 16 KiB array is refused the move.
 - The TOC of the game's RPF archives is encrypted and is not read here. The loader works on the PE
   files and on any images the caller passes it.
@@ -321,10 +321,10 @@ It prints counts only; on the 1.0.2.1 corpus all 26,503 containers resolve.
 
 ## Current limits
 
-`gta6rt --run <exe> [-- args]` runs an executable's entry point inside the runtime (`core/process.cpp` gives it its
+`bootytrap --run <exe> [-- args]` runs an executable's entry point inside the runtime (`core/process.cpp` gives it its
 own command line and turns its `exit` into the end of the run); CTest's `run_tiny_game` does that with a stand-in game.
 The game's `atexit` handlers and static destructors go to a table of the run's own (the CRT's process-wide one is
-shared with gta6rt): `exit` and a return from `main` run them newest first before the run ends, `_cexit` runs them and
+shared with bootytrap): `exit` and a return from `main` run them newest first before the run ends, `_cexit` runs them and
 returns, and `_exit`, `quick_exit`, `ExitProcess` and `abort` skip them, as natively. `run_tiny_atexit` runs a stand-in
 program natively and through `--run` for each of those paths (and for `_exit` from a second thread during `exit`) and
 holds both to the Windows sequence (under Wine, whose CRT differs, a native difference is only reported). Not covered
@@ -367,7 +367,7 @@ by Bootytrap. Put `--trace-d3d12` before the separator for game arguments.
 
 ```powershell
 $env:BOOTYTRAP_D3D12 = 'vulkan'
-.\runtime\build\gta6rt.exe --run $gameExe --trace-d3d12 2>&1 |
+.\runtime\build\bootytrap.exe --run $gameExe --trace-d3d12 2>&1 |
     Select-String '^\[d3d12-trace\]'
 ```
 
@@ -379,14 +379,14 @@ Share only the lines prefixed with `[d3d12-trace]`. Other runtime diagnostics ar
 
 `--trace FILE` (with `--dry-run`, `--init` or `--run`, before the `--` separator) writes one JSON object per line
 to FILE, flushed per event so the file survives a crash ([diag/startup_trace.h](diag/startup_trace.h)). FILE must
-not exist yet: the trace is created before the loader reads anything, so gta6rt refuses an existing path (exit code 2)
+not exist yet: the trace is created before the loader reads anything, so bootytrap refuses an existing path (exit code 2)
 rather than risk truncating an input such as the image. The file is UTF-8; `OutputDebugStringA` text is converted
 from the ANSI code page.
 
 | `kind` | When | Fields |
 |---|---|---|
 | `trace_open` | first line | `pid` |
-| `tls_index0` | the first executable is mapped with module TLS index 0, which gta6rt freed at start (once per process) | `owner` (the image that held index 0, `gta6rt.exe`), `moved_to` (the index its block moved to) |
+| `tls_index0` | the first executable is mapped with module TLS index 0, which bootytrap freed at start (once per process) | `owner` (the image that held index 0, `bootytrap.exe`), `moved_to` (the index its block moved to) |
 | `map` | a module is mapped, bound and protected | `module`, `base`, `size`, `relocated` |
 | `tls_callback` | before each TLS callback the Loader runs (process attach and detach; thread events run under the Windows loader lock and are not traced) | `module`, `at` (module+RVA), `reason` |
 | `dllmain` | after `DllMain(DLL_PROCESS_ATTACH)` returns | `module`, `result` |
@@ -407,7 +407,7 @@ The file can quote what the game prints, so it stays on your machine. In issues 
 lines from synthetic fixtures only.
 
 ```powershell
-.\runtime\build\gta6rt.exe --run $gameExe --trace startup.jsonl
+.\runtime\build\bootytrap.exe --run $gameExe --trace startup.jsonl
 Get-Content startup.jsonl | ConvertFrom-Json | Group-Object kind | Select-Object Count, Name
 ```
 
@@ -527,7 +527,7 @@ $env:BOOTYTRAP_VK_VALIDATION = '1'
 ### A synthetic guest draws its first offscreen frame
 
 On a Windows Vulkan build, configure CMake with `-DBOOTYTRAP_TEST_GUEST_DRAW=ON` and build the
-`tiny_guest_draw` and `gta6rt` targets. With llvm-mc, spirv-as and spirv-val available at configure
+`tiny_guest_draw` and `bootytrap` targets. With llvm-mc, spirv-as and spirv-val available at configure
 time, run `ctest --test-dir runtime/build -C Release -R "^d3d12_translated_draw_guest$" -V`.
 The loader maps the test executable. It imports the Xbox device factory, submits three draws using two
 handwritten shaders, reads back a 64×64 offscreen texture and checks every pixel.
@@ -543,7 +543,7 @@ fixture beside the loader:
 fixture=$(winepath -w "$PWD/m15_shaders")
 shaders=$(winepath -w "$PWD/m15_shaders/spirv")
 guest=$(winepath -w "$PWD/tiny_guest_draw.exe")
-BOOTYTRAP_D3D12=vulkan BOOTYTRAP_SHADERS="$shaders" wine ./gta6rt.exe --run "$guest" -- "$fixture"
+BOOTYTRAP_D3D12=vulkan BOOTYTRAP_SHADERS="$shaders" wine ./bootytrap.exe --run "$guest" -- "$fixture"
 ```
 
 A passing run exits zero and prints `M1.5 guest: PASS, 4064 of 4096 pixels exact, 32 edge pixels the clear colour`.
@@ -552,13 +552,13 @@ The 32 diagonal pixels must all match the clear colour exactly. The fixture does
 ### A 600-frame headless guest scene
 
 Configure a Windows Vulkan build with `-DBOOTYTRAP_GUEST_SCENE=ON` and static SDL3
-(`SDL3_DIR` or `-DBOOTYTRAP_SDL3_FETCH=ON`). Build `gta6rt` and `tiny_guest_draw`.
+(`SDL3_DIR` or `-DBOOTYTRAP_SDL3_FETCH=ON`). Build `bootytrap` and `tiny_guest_draw`.
 With the shader tools and Python available at configure time, CTest runs the existing
 one-frame test and the scene with `ctest -R "^(d3d12_translated_draw_guest|d3d12_guest_scene)$" -V`.
 For an externally generated M1.5 shader fixture, use the runner directly:
 
 ```sh
-python -I attic/scripts/run_guest_scene.py --loader path/to/gta6rt.exe --guest path/to/tiny_guest_draw.exe \
+python -I attic/scripts/run_guest_scene.py --loader path/to/bootytrap.exe --guest path/to/tiny_guest_draw.exe \
     --shaders path/to/m15_shaders --out new-scene-run --negative-controls
 ```
 

@@ -25,7 +25,7 @@ HRESULT WINAPI bt_audio_XDspSubmitCommand(void*, const void*, uint32_t*);
 
 namespace {
 
-// gta6rt --trace FILE: the first call of each function and the first XApuEnqueueCommand of each command type, with
+// bootytrap --trace FILE: the first call of each function and the first XApuEnqueueCommand of each command type, with
 // the caller, so the first boot shows what the title sends without a line per call.
 void note(const char* api, uint64_t value, const void* caller) {
     if (!rt::startup_trace::enabled()) return;

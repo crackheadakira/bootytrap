@@ -17,7 +17,7 @@ defaults to `$XDG_CONFIG_HOME/bootytrap-launcher/config.json` (or
 `BOOTYTRAP_LAUNCHER_CONFIG` to use a different file.
 
 The runtime stage configures a fresh Ninja build using CMake, then builds
-`gta6rt` and `gta6rt_tls_host`. It reuses existing configured directories.
+`bootytrap` and `bootytrap_tls_host`. It reuses existing configured directories.
 On Linux it uses the repository's Windows cross toolchain and looks for
 the xwin SDK in `XWIN_DIR` or `~/.local/share/xwin-sdk`.
 

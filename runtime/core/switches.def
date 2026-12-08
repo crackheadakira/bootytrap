@@ -247,5 +247,5 @@ SWITCH(PROMPTS_SWITCH_MS, u64, "300", input, "Shortest ms between two prompt-fam
 SWITCH(RUMBLE, flag, "1", input, "Controller rumble (0 turns all rumble off)")
 
 // internal
-SWITCH(BASE_RESERVED, str, "", internal, "Set by gta6rt for its relaunched child: <hex base>:<hex size> of the reserved image range")
+SWITCH(BASE_RESERVED, str, "", internal, "Set by bootytrap for its relaunched child: <hex base>:<hex size> of the reserved image range")
 SWITCH(RT_ENV_INIT, str, "", internal, "Never set: looked up only to make the CRT build its environment tables")

@@ -1,4 +1,4 @@
-# The retail boot chain: what stops `gta6rt --run`, in order
+# The retail boot chain: what stops `bootytrap --run`, in order
 
 **Status: measured on one machine, 2026-11-23. A measurement for RT-5, not a claim; RT-5 stays with its owners
 on the coordination issue.** Each row is the first failure with every fix above it in place. Nothing here quotes

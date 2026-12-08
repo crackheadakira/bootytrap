@@ -107,14 +107,14 @@ IMAGE_TLS_DIRECTORY64* tls_directory(Module& m) {
 // loader can allocate a module index, so the runtime ships a minimal DLL whose only content is a TLS anchor
 // (core/tls_host.cpp). Loading it makes the OS reserve an index and give every thread a block for it; the native loader
 // reuses that index for the mapped image. When more than one manually mapped module uses static TLS at once, the loader
-// clones gta6rt_tls_host.dll to a per-process temporary path on demand and loads it, so the OS assigns an independent
+// clones bootytrap_tls_host.dll to a per-process temporary path on demand and loads it, so the OS assigns an independent
 // module TLS index for each simultaneous module (up to kMaxMappedTlsModules).
 //
 // A mapped executable is different: MSVC code built with /GA (an EXE-only optimisation) skips _tls_index and reads
 // TEB->ThreadLocalStoragePointer[0] directly (mov rax, gs:[58h]; mov rax, [rax]), because Windows always gives the
 // process executable module TLS index 0. Measured with a `thread_local int v = 42;` EXE built /O2 /GA /MD: natively
 // tls_index=0 value=42; mapped with a helper index (6) the code still read slot 0 and printed value=0. Index 0
-// belongs to the runtime's own EXE (gta6rt.exe: a 1398-byte template when measured, no TLS callbacks; so does each
+// belongs to the runtime's own EXE (bootytrap.exe: a 1398-byte template when measured, no TLS callbacks; so does each
 // test EXE that links this file), and every TLS read in its disassembly goes through _tls_index (the only direct
 // gs:[58h] read is module_tls_slots below, which wants the array itself). reserve_tls_index0 therefore moves the owner
 // off index 0, once, at process start: it loads the home clone (make_home_clone_image), whose TLS template is a copy of
@@ -155,7 +155,7 @@ std::filesystem::path tls_host_base_path() {
         }
         size *= 2;
     }
-    return std::filesystem::path(exe_path).parent_path() / L"gta6rt_tls_host.dll";
+    return std::filesystem::path(exe_path).parent_path() / L"bootytrap_tls_host.dll";
 }
 
 std::filesystem::path tls_host_clone_dir() {
@@ -182,7 +182,7 @@ std::vector<TlsCloneRecord>* g_tls_clones = nullptr;
 
 // The move of module TLS index 0 (see kMainImageSlot): done at most once, by reserve_tls_index0 under
 // g_tls_alloc_mutex. `why` is the reason it was not done, for the executable that then maps with a helper index.
-// Constant-initialized only (no std::string): gta6rt reserves from a CRT initializer that runs before the dynamic
+// Constant-initialized only (no std::string): bootytrap reserves from a CRT initializer that runs before the dynamic
 // initializers of this file, which would otherwise reset what it wrote.
 struct Index0Move {
     bool moved = false;
@@ -290,7 +290,7 @@ TlsHostModule load_tls_host_image(const std::filesystem::path& path, bool hook_t
     if (hook_thread_events) {
         // Only the primary helper reports thread attach/detach events; on_host_thread_event iterates all active slots.
         using SetThreadEvent = void(__cdecl*)(void(__cdecl*)(DWORD));
-        auto set = reinterpret_cast<SetThreadEvent>(GetProcAddress(host.module, "gta6rt_tls_host_set_thread_event"));
+        auto set = reinterpret_cast<SetThreadEvent>(GetProcAddress(host.module, "bootytrap_tls_host_set_thread_event"));
         if (set) {
             set(&on_host_thread_event);
             host.hooked = true;
@@ -316,7 +316,7 @@ bool ensure_primary_tls_host() {
     return host.index != TLS_OUT_OF_INDEXES;
 }
 
-// Copies gta6rt_tls_host.dll (or writes `image`, a changed copy of it) to "bootytrap_tls_host_<pid>_<tag>.dll" in the
+// Copies bootytrap_tls_host.dll (or writes `image`, a changed copy of it) to "bootytrap_tls_host_<pid>_<tag>.dll" in the
 // clone directory and loads it, so the OS gives the copy an index of its own. On failure the file is gone again and
 // the result has no index. The caller records the clone (g_tls_clones) if it is to be freed at exit. Same locking rule
 // as ensure_primary_tls_host.
@@ -324,7 +324,7 @@ TlsHostModule load_tls_host_clone(const std::wstring& tag, std::filesystem::path
                                   const std::vector<uint8_t>* image = nullptr) {
     const std::filesystem::path primary = tls_host_base_path();
     if (primary.empty()) return {};
-    // Clone gta6rt_tls_host.dll to a distinct path using CopyFileW (Wine 9 lacks CopyFile2 used by std::filesystem).
+    // Clone bootytrap_tls_host.dll to a distinct path using CopyFileW (Wine 9 lacks CopyFile2 used by std::filesystem).
     const std::filesystem::path dir = tls_host_clone_dir();
     static bool swept = false;
     if (!swept) {
@@ -429,10 +429,10 @@ struct ExclusiveTlsLock {
     ExclusiveTlsLock& operator=(const ExclusiveTlsLock&) = delete;
 };
 
-// gta6rt_tls_host.dll's exports that the home clone's TLS directory is pointed at (tls_host.cpp): a zero array in its
+// bootytrap_tls_host.dll's exports that the home clone's TLS directory is pointed at (tls_host.cpp): a zero array in its
 // .rdata and that array's size.
-constexpr char kHomeTemplateExport[] = "gta6rt_tls_home_template";
-constexpr char kHomeTemplateSizeExport[] = "gta6rt_tls_home_template_size";
+constexpr char kHomeTemplateExport[] = "bootytrap_tls_home_template";
+constexpr char kHomeTemplateSizeExport[] = "bootytrap_tls_home_template_size";
 
 // File offset of `len` bytes at `rva` in an image file held in memory, or SIZE_MAX when they are not all inside one
 // section's raw data.
@@ -473,38 +473,38 @@ uint32_t file_export(const std::vector<uint8_t>& file, const IMAGE_NT_HEADERS64*
     return 0;
 }
 
-// Turns gta6rt_tls_host.dll's bytes into the home clone: its TLS directory now covers gta6rt_tls_home_template, which
+// Turns bootytrap_tls_host.dll's bytes into the home clone: its TLS directory now covers bootytrap_tls_home_template, which
 // starts with a copy of the owner's template (taken from the mapped owner, so its pointers are already relocated; the
 // array itself has no relocations), and takes the owner's alignment. The OS then gives every thread, at the home
 // index, a block that is a fresh copy of the owner's TLS. The zero fill goes into the covered range too:
 // LdrpAllocateTls allocates and copies End - Start only (Windows 11 26300) and ignores SizeOfZeroFill. The directory's
 // Start and End have base relocations, so they follow the clone wherever it loads. Empty on success, else why not.
 std::string make_home_clone_image(std::vector<uint8_t>& file, const IMAGE_TLS_DIRECTORY64& owner) {
-    if (file.size() < sizeof(IMAGE_DOS_HEADER)) return "gta6rt_tls_host.dll is truncated";
+    if (file.size() < sizeof(IMAGE_DOS_HEADER)) return "bootytrap_tls_host.dll is truncated";
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(file.data());
     if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 ||
         static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > file.size())
-        return "gta6rt_tls_host.dll has no PE header";
+        return "bootytrap_tls_host.dll has no PE header";
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(file.data() + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-        return "gta6rt_tls_host.dll is not a 64-bit image";
+        return "bootytrap_tls_host.dll is not a 64-bit image";
     const uint32_t array_rva = file_export(file, nt, kHomeTemplateExport);
     const uint32_t size_rva = file_export(file, nt, kHomeTemplateSizeExport);
     const size_t size_off = file_offset(file, nt, size_rva, sizeof(uint32_t));
     if (!array_rva || !size_rva || size_off == SIZE_MAX)
-        return "gta6rt_tls_host.dll has no gta6rt_tls_home_template";
+        return "bootytrap_tls_host.dll has no bootytrap_tls_home_template";
     uint32_t capacity;
     std::memcpy(&capacity, file.data() + size_off, sizeof(capacity));
     const uint64_t raw = owner.EndAddressOfRawData - owner.StartAddressOfRawData;
     const uint64_t total = raw + owner.SizeOfZeroFill;
     if (owner.EndAddressOfRawData < owner.StartAddressOfRawData || total > capacity)
-        return "the owner's TLS (" + std::to_string(total) + " bytes) does not fit gta6rt_tls_home_template (" +
+        return "the owner's TLS (" + std::to_string(total) + " bytes) does not fit bootytrap_tls_home_template (" +
                std::to_string(capacity) + " bytes)";
     const size_t array_off = file_offset(file, nt, array_rva, capacity);
     const auto tls_dir = directory(nt, IMAGE_DIRECTORY_ENTRY_TLS);
     const size_t tls_off = file_offset(file, nt, tls_dir.VirtualAddress, sizeof(IMAGE_TLS_DIRECTORY64));
     if (array_off == SIZE_MAX || !tls_dir.Size || tls_off == SIZE_MAX)
-        return "gta6rt_tls_host.dll's TLS directory or home template lies outside its file";
+        return "bootytrap_tls_host.dll's TLS directory or home template lies outside its file";
     std::memcpy(file.data() + array_off, reinterpret_cast<const void*>(owner.StartAddressOfRawData), raw);
     std::memset(file.data() + array_off + raw, 0, capacity - raw);
     auto* tls = reinterpret_cast<IMAGE_TLS_DIRECTORY64*>(file.data() + tls_off);
@@ -554,7 +554,7 @@ std::string reserve_index0() {
     if (*owner_index != 0) return "the process executable's _tls_index is " + std::to_string(*owner_index) + ", not 0";
     if (!module_tls_slots()) return "this thread has no TLS array";
     if (!ensure_primary_tls_host())
-        return "gta6rt_tls_host.dll is missing, has no module TLS index or lacks gta6rt_tls_host_set_thread_event";
+        return "bootytrap_tls_host.dll is missing, has no module TLS index or lacks bootytrap_tls_host_set_thread_event";
 
     std::vector<uint8_t> image;
     try {
@@ -565,7 +565,7 @@ std::string reserve_index0() {
     if (std::string why = make_home_clone_image(image, owner); !why.empty()) return why;
     std::filesystem::path path;
     const TlsHostModule home = load_tls_host_clone(L"home", path, &image);
-    if (home.index == TLS_OUT_OF_INDEXES) return "the home clone of gta6rt_tls_host.dll cannot be loaded";
+    if (home.index == TLS_OUT_OF_INDEXES) return "the home clone of bootytrap_tls_host.dll cannot be loaded";
     auto drop = [&](std::string why) {
         FreeLibrary(home.module);  // safe until the move below: nothing lives at its index yet
         DeleteFileW(path.c_str());
@@ -994,7 +994,7 @@ void release_existing_blocks_of_this_thread() {
     state.ended.push_back(self);
 }
 
-// Runs in gta6rt_tls_host.dll's DllMain for each thread the process starts or ends once the helper is loaded, under
+// Runs in bootytrap_tls_host.dll's DllMain for each thread the process starts or ends once the helper is loaded, under
 // the Windows loader lock, on that thread. A new thread gets its own copy of each active TLS owner's template; an
 // ending one gives each helper's block back before the Windows loader frees it. TLS callbacks get the thread events
 // only after the module's DLL_PROCESS_ATTACH (initialise()), as the Windows loader orders them. Windows allocates
@@ -1154,7 +1154,7 @@ bool reserve_tls_index0(std::string* why) {
     if (!attempted) {
         attempted = true;
         // A throw (std::filesystem::temp_directory_path when GetTempPathW fails, an allocation) is a failed
-        // reservation like any other: gta6rt calls this before main, where an exception would end it with no message.
+        // reservation like any other: bootytrap calls this before main, where an exception would end it with no message.
         try {
             const std::string reason = reserve_index0();
             std::snprintf(g_index0.why, sizeof(g_index0.why), "%s", reason.c_str());
@@ -1502,7 +1502,7 @@ Module& Loader::map_image(const std::filesystem::path& path, const std::string& 
     by_name_[module_key(path)] = m;
     order_.push_back(m);
 
-    // Inside the range gta6rt reserved for this image before the process started (base_reservation.h), else as usual.
+    // Inside the range bootytrap reserved for this image before the process started (base_reservation.h), else as usual.
     m->base = static_cast<uint8_t*>(base_reservation::commit_reserved(oh.ImageBase, oh.SizeOfImage));
     if (!m->base)
         m->base = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(oh.ImageBase), oh.SizeOfImage,
@@ -1587,7 +1587,7 @@ Module& Loader::map_image(const std::filesystem::path& path, const std::string& 
 // zero-fill size; it has no field naming the TLS block. The Windows loader allocates a block per module per thread and
 // puts it in TEB->ThreadLocalStoragePointer[module index], which is what __declspec(thread) code reads via _tls_index.
 // Only the OS loader can allocate that module index, so the loader reuses the index the OS assigned to
-// gta6rt_tls_host.dll and maps a fresh clone of the helper for every additional simultaneous TLS module, each clone
+// bootytrap_tls_host.dll and maps a fresh clone of the helper for every additional simultaneous TLS module, each clone
 // getting its own index. All kMaxMappedTlsModules slots can be live at once; a further module is rejected rather than
 // silently sharing (and corrupting) a slot. An executable takes index 0 instead (kMainImageSlot), as on Windows.
 void Loader::initialize_tls(Module& m) {
@@ -1631,7 +1631,7 @@ void Loader::initialize_tls(Module& m) {
                 }
             } else {
                 // Mapped on as a DLL is: its code that reads _tls_index works, but its /GA code would read and write
-                // the block in slot 0, which is the runtime's own TLS or the other executable's. gta6rt refuses to
+                // the block in slot 0, which is the runtime's own TLS or the other executable's. bootytrap refuses to
                 // run such an image (main.cpp); a Loader user must not run its code either.
                 BT_INFO("loader", "%s does not get module TLS index 0 (%s); its code built with /GA would use "
                              "another module's TLS\n",
@@ -1649,11 +1649,11 @@ void Loader::initialize_tls(Module& m) {
                 throw std::runtime_error(m.name + ": all " + std::to_string(kMaxMappedTlsModules) +
                                          " manually mapped static TLS slots are in use");
 
-            // Load/clone gta6rt_tls_host.dll OUTSIDE ExclusiveTlsLock so LoadLibraryExW cannot deadlock with
+            // Load/clone bootytrap_tls_host.dll OUTSIDE ExclusiveTlsLock so LoadLibraryExW cannot deadlock with
             // on_host_thread_event (which runs under the Windows loader lock and takes SharedTlsLock).
             index = ensure_tls_host(slot).index;
             if (index == TLS_OUT_OF_INDEXES)
-                throw std::runtime_error(m.name + ": gta6rt_tls_host.dll is missing or has no module TLS index");
+                throw std::runtime_error(m.name + ": bootytrap_tls_host.dll is missing or has no module TLS index");
             if (index >= kMaxModuleTlsSlots)
                 throw std::runtime_error(m.name + ": reserved TLS index is out of range");
         }

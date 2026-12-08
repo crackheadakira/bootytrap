@@ -1,13 +1,13 @@
-"""Merge gta6rt's PE stack samples and frame marks into a samply profile.
+"""Merge bootytrap's PE stack samples and frame marks into a samply profile.
 
     python3 -I tools/profiling/profile_merge.py <samply profile.json.gz> <capture dir or its profile dir> -o <merged.json.gz>
-                                      [--runtime gta6rt.exe] [--game exe] [--names names.tsv] [--prefix wineprefix]
+                                      [--runtime bootytrap.exe] [--game exe] [--names names.tsv] [--prefix wineprefix]
 
-samply (run-game.sh PROFILE=1) records the Linux side of the run; gta6rt's PE sampler (diag/pe_sampler.h,
+samply (run-game.sh PROFILE=1) records the Linux side of the run; bootytrap's PE sampler (diag/pe_sampler.h,
 BOOTYTRAP_PE_SAMPLE_HZ) records PE stacks that samply cannot unwind into. This adds:
 
 - one thread per sampled Windows thread, "<name> (PE tid N)", its frames already named: the game from its .pdata
-  table (FUN_<va>, or ~/Games/leonida-work/ghidra/names.tsv), gta6rt through llvm-symbolizer and its PDB, Wine's PE
+  table (FUN_<va>, or ~/Games/leonida-work/ghidra/names.tsv), bootytrap through llvm-symbolizer and its PDB, Wine's PE
   DLLs by their nearest export;
 - a "Frames" thread whose markers are the presented frames (frame number, duration), and "Slow frames" for those over
   50 ms: selecting one in the Firefox Profiler selects that time in every thread;
@@ -137,11 +137,11 @@ class Names:
         return None
 
     def prepare(self, pcs):
-        """Batch the gta6rt lookups (one llvm-symbolizer run)."""
+        """Batch the bootytrap lookups (one llvm-symbolizer run)."""
         rt = set()
         for pc in pcs:
             m = self.module(pc)
-            if m and m["name"].lower() == "gta6rt.exe":
+            if m and m["name"].lower() == "bootytrap.exe":
                 rt.add(pc - m["base"])      # a leaf, looked up as is
                 rt.add(pc - 1 - m["base"])  # a return address, looked up one byte back
         self.rt_names = self.runtime.names(sorted(r + 1 for r in rt))  # names() looks up key - 1
@@ -160,9 +160,9 @@ class Names:
             if lname == "game_scarlett_master.exe":
                 n = self.game.name(rva)
                 result = ((n.split("+")[0] if n else "game+%x" % rva), "game")
-            elif lname == "gta6rt.exe":
+            elif lname == "bootytrap.exe":
                 n = self.rt_names.get(rva + 1)
-                result = ((n.split(" (")[0].split(" <- ")[-1] if n else "rt+%x" % rva), "gta6rt")
+                result = ((n.split(" (")[0].split(" <- ")[-1] if n else "rt+%x" % rva), "bootytrap")
             else:
                 if m["name"] not in self.exports:
                     path = linux_path(m["path"], self.prefix)
@@ -365,7 +365,7 @@ def main():
     if samples and not clock.ok():
         sys.exit("no clock syncs matched: the PE samples cannot be placed on samply's timeline")
     if samples:
-        main_thread = next((t for t in profile["threads"] if t.get("processName", "").lower().startswith("gta6rt")),
+        main_thread = next((t for t in profile["threads"] if t.get("processName", "").lower().startswith("bootytrap")),
                            profile["threads"][0])
         categories = [c["name"] for c in profile["meta"]["categories"]]
         category = categories.index("User") if "User" in categories else 0

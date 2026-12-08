@@ -4,7 +4,7 @@
 //
 // An EXE without a .reloc directory can only run at its ImageBase (0x140000000 by default). Windows and x86-64 Wine
 // leave that range alone, but arm64 Wine on macOS (CrossOver's arm64 bottles, whose x86-64 code runs under FEX) puts
-// its own start-up allocations at 0x100000000 and up, over that range, before gta6rt's first line runs. So gta6rt
+// its own start-up allocations at 0x100000000 and up, over that range, before bootytrap's first line runs. So bootytrap
 // starts itself again, suspended, reserves [ImageBase, ImageBase + SizeOfImage) in that child before any of its code
 // runs, and resumes it; the child's loader then commits the image inside the reservation (commit_reserved), so
 // nothing else can take the range in between. The child is told by BOOTYTRAP_BASE_RESERVED=<base>:<size> (hex), which
@@ -117,7 +117,7 @@ inline int relaunch(const Range& r) {
     std::fflush(stderr);
     if (!CreateProcessW(self, command_line.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, nullptr,
                         &startup, &process)) {
-        std::fprintf(stderr, "error: starting gta6rt again to reserve the image range failed (%lu)\n", GetLastError());
+        std::fprintf(stderr, "error: starting bootytrap again to reserve the image range failed (%lu)\n", GetLastError());
         return 1;
     }
     const auto abandon = [&process] {  // the child never ran: end it and release its handles
@@ -138,7 +138,7 @@ inline int relaunch(const Range& r) {
     if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {  // still suspended: the wait would never end
         const DWORD error = GetLastError();
         abandon();
-        std::fprintf(stderr, "error: resuming the relaunched gta6rt failed (%lu)\n", error);
+        std::fprintf(stderr, "error: resuming the relaunched bootytrap failed (%lu)\n", error);
         return 1;
     }
     WaitForSingleObject(process.hProcess, INFINITE);

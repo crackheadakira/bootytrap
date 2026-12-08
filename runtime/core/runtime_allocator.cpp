@@ -1,4 +1,4 @@
-// The runtime's operator new/delete, on mimalloc (BOOTYTRAP_MIMALLOC, default on). gta6rt.exe only: the title keeps
+// The runtime's operator new/delete, on mimalloc (BOOTYTRAP_MIMALLOC, default on). bootytrap.exe only: the title keeps
 // its own heap, and nothing else frees what this new returns (the Rust parts use the system allocator).
 //
 // sp649: the submit thread spent 8.4 ms a frame in operator new -> ucrtbase malloc, most of it waiting: Wine's process

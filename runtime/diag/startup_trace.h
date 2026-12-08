@@ -1,9 +1,9 @@
-// Opt-in startup trace: gta6rt --trace FILE.
+// Opt-in startup trace: bootytrap --trace FILE.
 //
 // One JSON object per line, flushed per event so the file survives a crash. Off by default; every entry point is a
 // single relaxed load when it is off. Events:
 //   {"seq":1,"t":0.000,"kind":"trace_open"}
-//   {"seq":2,"t":0.001,"kind":"tls_index0","owner":"gta6rt.exe","moved_to":4}   (first executable mapped, once)
+//   {"seq":2,"t":0.001,"kind":"tls_index0","owner":"bootytrap.exe","moved_to":4}   (first executable mapped, once)
 //   {"seq":3,"t":0.001,"kind":"map","module":"a.dll","base":"0x...","size":"0x2000","relocated":false}
 //   {"seq":4,"t":0.002,"kind":"tls_callback","module":"a.dll","at":"a.dll+0x1200","reason":1}
 //   {"seq":5,"t":0.002,"kind":"dllmain","module":"a.dll","result":1}

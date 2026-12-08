@@ -29,7 +29,7 @@ SDL3 is available in one of these ways:
 - **A local copy of that tarball**: extract it and pass `-DFETCHCONTENT_SOURCE_DIR_SDL3=<path to SDL3-3.4.20>`; it is
   built the same way, without a download.
 
-Without any of these, or with `-DBOOTYTRAP_SDL3=OFF`, configure prints a message and `gta6rt` is built without the shim:
+Without any of these, or with `-DBOOTYTRAP_SDL3=OFF`, configure prints a message and `bootytrap` is built without the shim:
 it has no `GameInputCreate`, as before, so the loader binds it to the host's `GameInput.dll` or the unimplemented
 thunk. `gameinput_test` and `gameinput_probe` are not built, and CTest lists `gameinput` as not run (disabled) rather
 than failing.

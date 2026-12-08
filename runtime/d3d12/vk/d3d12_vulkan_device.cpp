@@ -106,7 +106,7 @@ private:
 
 Device::Device(const VulkanDeviceInfo& info) {
     // Every Vulkan device serves Xbox device slot 133, whichever entry made it: create_vulkan_device and the
-    // standalone device gta6rt --run uses both come through here (found in review: registering only in
+    // standalone device bootytrap --run uses both come through here (found in review: registering only in
     // create_vulkan_device left the retail path without it).
     rt::d3d12_xs::set_placed_at_va_handler(&create_buffer_at_host_address);
     rt::d3d12_xs::set_title_va_handler(&set_resource_title_va);

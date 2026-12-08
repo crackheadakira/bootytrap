@@ -1,4 +1,4 @@
-// The game's command line and exit, for `gta6rt --run` (core/process.cpp).
+// The game's command line and exit, for `bootytrap --run` (core/process.cpp).
 #pragma once
 #include <cstddef>
 #include <string>

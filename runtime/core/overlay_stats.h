@@ -1,4 +1,4 @@
-// Live counters for the debug overlay (debug_overlay.h). Header-only: the shims in gta6rt and the D3D12 layer's library
+// Live counters for the debug overlay (debug_overlay.h). Header-only: the shims in bootytrap and the D3D12 layer's library
 // update the same inline objects, and the overlay reads them once per present.
 #pragma once
 

@@ -6,7 +6,7 @@
 // template (and the thread events once the module is initialised), and that a thread which outlives its Loader
 // gives its copy back when it ends.
 //
-// The loader reserves its module TLS index with gta6rt_tls_host.dll, so that DLL must sit next to this EXE; CTest
+// The loader reserves its module TLS index with bootytrap_tls_host.dll, so that DLL must sit next to this EXE; CTest
 // builds and places both in the build directory. No game files are needed and no real package DLL is mapped.
 #include <windows.h>
 #include <intrin.h>

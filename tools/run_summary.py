@@ -1,4 +1,4 @@
-"""Print a gta6rt run summary, or compare two.
+"""Print a bootytrap run summary, or compare two.
 
     python3 -I tools/run_summary.py <run> [<run to compare with>]
 

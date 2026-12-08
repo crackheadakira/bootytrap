@@ -1,4 +1,4 @@
-"""Load a gta6rt PE-sampler profile (BOOTYTRAP_PE_SAMPLE_HZ) for the pe_*.py reports.
+"""Load a bootytrap PE-sampler profile (BOOTYTRAP_PE_SAMPLE_HZ) for the pe_*.py reports.
 
 A profile is <capture dir>/profile: frames.tsv (presents, QPC), pe-samples.bin (tid, QPC, weight = the samples a
 record stands for, return addresses), threads.tsv, modules.tsv. The window
@@ -42,7 +42,7 @@ class Profile:
         # The runtime the run used: run-game.sh keeps a copy next to a profiled run's capture; the build's current
         # binary names a later build's code wrongly
         runtime = args.runtime
-        kept = os.path.join(os.path.dirname(os.path.abspath(folder)), "runtime", "gta6rt.exe")
+        kept = os.path.join(os.path.dirname(os.path.abspath(folder)), "runtime", "bootytrap.exe")
         if runtime == pm.symbolize.DEFAULT_RUNTIME:
             if os.path.isfile(kept):
                 runtime = kept

@@ -1,6 +1,6 @@
 # The audio coprocessor, texture layout and DirectStorage imports: how the retail executable calls them (RT-5)
 
-`gta6rt --dry-run` leaves 30 of `game_scarlett_master.exe`'s imports unimplemented
+`bootytrap --dry-run` leaves 30 of `game_scarlett_master.exe`'s imports unimplemented
 (the section on the retail executable in `docs/runtime_imports.md`, #6715). Eight are `xmem.dll` and `d3d12_xs.dll` and are
 in [`xmem_exe_calls.md`](xmem_exe_calls.md). The other 22 are the audio coprocessor (`AcpHal.dll`, `xapu.dll`,
 `chad.dll`: 19), the texture layout library (`xg_xs.dll`: 2) and DirectStorage (`XCRDAPI.dll`: 1). No public

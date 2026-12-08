@@ -10,7 +10,7 @@ network off. Nothing here quotes game data; a real trace stays on the player's m
 
 ## 1. What the first boot produces
 
-`gta6rt` has three passes over the executable (`runtime/README.md`, "Dry run" and "Current limits"):
+`bootytrap` has three passes over the executable (`runtime/README.md`, "Dry run" and "Current limits"):
 
 | Pass | What it does | What a clean result shows |
 |---|---|---|
@@ -40,7 +40,7 @@ $exe = "C:\path\to\game_scarlett_master.exe"
 $pkg = "C:\path\to\the\package"
 $trace = Join-Path $env:TEMP boot.jsonl
 $log = Join-Path $env:TEMP d3d12.log
-.\runtime\build\gta6rt.exe --run $exe --game-dir $pkg --trace $trace --trace-d3d12 2>&1 |
+.\runtime\build\bootytrap.exe --run $exe --game-dir $pkg --trace $trace --trace-d3d12 2>&1 |
     ForEach-Object { $_.ToString() } |
     Out-File -LiteralPath $log -Width 4096 -Encoding utf8
 python -I tools\boot_trace.py $trace --d3d12 $log
@@ -54,7 +54,7 @@ Linux under Wine (a cross build made with xwin, or the `runtime-windows` artifac
 
 ```sh
 export BOOTYTRAP_D3D12=vulkan
-wine runtime/build/windows/gta6rt.exe --run /path/to/game_scarlett_master.exe \
+wine runtime/build/windows/bootytrap.exe --run /path/to/game_scarlett_master.exe \
      --game-dir "Z:\\path\\to\\the\\package" \
      --trace "Z:\\tmp\\boot.jsonl" --trace-d3d12 2> /tmp/d3d12.log
 python3 -I attic/tools/boot_trace.py /tmp/boot.jsonl --d3d12 /tmp/d3d12.log

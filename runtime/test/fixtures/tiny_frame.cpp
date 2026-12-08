@@ -1,4 +1,4 @@
-// A stand-in title for `gta6rt --run` that reaches the D3D12 layer the way a title does: it imports
+// A stand-in title for `bootytrap --run` that reaches the D3D12 layer the way a title does: it imports
 // d3d12_xs.dll!D3D12XboxCreateDevice (from a link-time stub; the shim registry answers it) and then does the least
 // a title does before its first frame, on the device that call returns: a direct queue, an allocator, a command
 // list, a fence, an RTV heap whose start handle is read in the console shape (the 8-byte handle in RAX, heap slot 9),

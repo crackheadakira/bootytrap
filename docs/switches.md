@@ -277,5 +277,5 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 
 | Switch | Type | Default | What it does |
 |---|---|---|---|
-| `BOOTYTRAP_BASE_RESERVED` | str | unset | Set by gta6rt for its relaunched child: <hex base>:<hex size> of the reserved image range |
+| `BOOTYTRAP_BASE_RESERVED` | str | unset | Set by bootytrap for its relaunched child: <hex base>:<hex size> of the reserved image range |
 | `BOOTYTRAP_RT_ENV_INIT` | str | unset | Never set: looked up only to make the CRT build its environment tables |

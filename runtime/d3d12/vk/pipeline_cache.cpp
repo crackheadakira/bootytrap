@@ -3,7 +3,7 @@
 
 namespace rt::d3d12 {
 namespace vkd {
-// The pipelines build stage writes its cache beside gta6rt.exe, independently of the working directory.
+// The pipelines build stage writes its cache beside bootytrap.exe, independently of the working directory.
 std::filesystem::path pipeline_cache_path() {
     std::wstring path(32768, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));

@@ -16,8 +16,8 @@ Design notes and measured behaviour of Bootytrap. The overview, build and run co
 
 | Document | What it covers |
 |---|---|
-| [boot.md](boot.md) | The `gta6rt --trace` / `--trace-d3d12` runbook and the triage order for a boot. |
-| [retail_boot_chain.md](retail_boot_chain.md) | How far `gta6rt --run` gets with the retail executable, the stops in order and what cleared each. |
+| [boot.md](boot.md) | The `bootytrap --trace` / `--trace-d3d12` runbook and the triage order for a boot. |
+| [retail_boot_chain.md](retail_boot_chain.md) | How far `bootytrap --run` gets with the retail executable, the stops in order and what cleared each. |
 | [runtime_imports.md](runtime_imports.md) | The shipped modules' measured imports and which are shimmed, host or unimplemented. |
 | [xmem_exe_calls.md](xmem_exe_calls.md) | How the executable calls `xmem.dll`: call sites and constant arguments per import. |
 | [audio_hal_exe_calls.md](audio_hal_exe_calls.md) | How the executable calls the audio coprocessor, texture layout and DirectStorage imports. |

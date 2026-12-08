@@ -658,7 +658,7 @@ void test_optional_package() {
     }
 }
 
-// The child gta6rt relaunches reads its reserved range back from BOOTYTRAP_BASE_RESERVED (base_reservation.h). Only
+// The child bootytrap relaunches reads its reserved range back from BOOTYTRAP_BASE_RESERVED (base_reservation.h). Only
 // arm64 Wine relaunches, so this is the one place a Windows run parses it.
 void test_inherited_reservation() {
     namespace br = rt::base_reservation;

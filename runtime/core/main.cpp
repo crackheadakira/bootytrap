@@ -1,18 +1,18 @@
-// gta6rt: native runtime for the Xbox Series build.
+// bootytrap: native runtime for the Xbox Series build.
 //
-//   gta6rt --dry-run <image> [--game-dir DIR] [--overlay DIR]
+//   bootytrap --dry-run <image> [--game-dir DIR] [--overlay DIR]
 //       Maps the image and its bundled modules, applies relocations, binds every import, installs static TLS for
 //       this thread and prints a report. No code from the mapped images
-//       runs. TLS needs the runtime's own gta6rt_tls_host.dll, which reserves the module TLS index; system DLLs are
+//       runs. TLS needs the runtime's own bootytrap_tls_host.dll, which reserves the module TLS index; system DLLs are
 //       loaded to resolve host imports, as before.
 //
-//   gta6rt --init <image> [--game-dir DIR] [--overlay DIR]
+//   bootytrap --init <image> [--game-dir DIR] [--overlay DIR]
 //       The same mapping, then each loaded DLL's TLS callbacks and DllMain(DLL_PROCESS_ATTACH) are run.
 //
-//   gta6rt --run <exe> [--game-dir DIR] [--overlay DIR] [--trace-d3d12] [--trace FILE] [-- game arguments...]
+//   bootytrap --run <exe> [--game-dir DIR] [--overlay DIR] [--trace-d3d12] [--trace FILE] [-- game arguments...]
 //       The same, then the EXE's own TLS callbacks and its entry point, on a game thread. The game's argv and
 //       command line are <exe name> plus the arguments after "--"; exit/ExitProcess from the game end the run
-//       (core/process.cpp). gta6rt prints the binding report first and returns the game's exit code.
+//       (core/process.cpp). bootytrap prints the binding report first and returns the game's exit code.
 //
 // --game-dir is also where a title's GAME: paths read from; anything it writes or deletes goes to the overlay
 // (--overlay, default <game-dir>/overlay) so the package is never modified (platform/file_system.cpp).
@@ -78,20 +78,20 @@ const char* binding_name(rt::Binding b) {
 }
 
 // Module TLS index 0 for the game's executable (rt::reserve_tls_index0), from the CRT's initializer table: .CRT$XCT
-// runs after the C runtime is set up and before every C++ dynamic initializer of gta6rt (.CRT$XCU), so before any of
-// gta6rt's code can have started a thread. The frames above it (wmainCRTStartup, __scrt_common_main_seh, _initterm)
+// runs after the C runtime is set up and before every C++ dynamic initializer of bootytrap (.CRT$XCU), so before any of
+// bootytrap's code can have started a thread. The frames above it (wmainCRTStartup, __scrt_common_main_seh, _initterm)
 // hold no TLS slot address. The result is read again where an image is run.
 void __cdecl reserve_tls_index0_at_start() { rt::reserve_tls_index0(); }
 #pragma section(".CRT$XCT", read)
-extern "C" __declspec(allocate(".CRT$XCT")) void(__cdecl* const gta6rt_reserve_tls_index0)() =
+extern "C" __declspec(allocate(".CRT$XCT")) void(__cdecl* const bootytrap_reserve_tls_index0)() =
     reserve_tls_index0_at_start;
-#pragma comment(linker, "/INCLUDE:gta6rt_reserve_tls_index0")
+#pragma comment(linker, "/INCLUDE:bootytrap_reserve_tls_index0")
 
 int usage() {
     std::fprintf(stderr,
-                 "usage: gta6rt --dry-run <image> [--game-dir DIR] [--overlay DIR] [--mods DIR] [--archetype-lookup RVA[,ARG]] [--view-mode-getter RVA] [--trace FILE]\n"
-                 "       gta6rt --init <image> [--game-dir DIR] [--overlay DIR] [--mods DIR] [--archetype-lookup RVA[,ARG]] [--view-mode-getter RVA] [--trace-d3d12] [--trace FILE]\n"
-                 "       gta6rt --run <exe> [--game-dir DIR] [--overlay DIR] [--mods DIR] [--archetype-lookup RVA[,ARG]] [--view-mode-getter RVA] [--trace-d3d12] [--trace FILE] [-- game arguments...]\n");
+                 "usage: bootytrap --dry-run <image> [--game-dir DIR] [--overlay DIR] [--mods DIR] [--archetype-lookup RVA[,ARG]] [--view-mode-getter RVA] [--trace FILE]\n"
+                 "       bootytrap --init <image> [--game-dir DIR] [--overlay DIR] [--mods DIR] [--archetype-lookup RVA[,ARG]] [--view-mode-getter RVA] [--trace-d3d12] [--trace FILE]\n"
+                 "       bootytrap --run <exe> [--game-dir DIR] [--overlay DIR] [--mods DIR] [--archetype-lookup RVA[,ARG]] [--view-mode-getter RVA] [--trace-d3d12] [--trace FILE] [-- game arguments...]\n");
     return 2;
 }
 
@@ -347,7 +347,7 @@ static void write_stacks(const std::string& path) {
     for (int i = 0; i < n; ++i) depth[i] = unwind_thread(ids[i], frames[i]);  // all suspended and resumed first
     std::FILE* f = std::fopen(path.c_str(), "w");
     if (!f) return;
-    std::fprintf(f, "%d threads; game = game_scarlett_master.exe RVA, rt = gta6rt.exe RVA (tools/symbolize.py)\n", n);
+    std::fprintf(f, "%d threads; game = game_scarlett_master.exe RVA, rt = bootytrap.exe RVA (tools/symbolize.py)\n", n);
     for (int i = 0; i < n; ++i)
         std::fprintf(f, "tid %lu%s:%s\n", ids[i], ids[i] == presenter ? " (presenter)" : "",
                      frame_list(frames[i], depth[i]).c_str());
@@ -930,7 +930,7 @@ int wmain(int argc, wchar_t** argv) {
     // Exactly one mode: --dry-run --run would otherwise initialise the modules and call the entry point.
     if (dry_run + init + run != 1) return usage();
     const GameSleepInhibitor sleep_inhibitor(run);
-    // The console folders are fixed once, as absolute paths. A bare image name (`gta6rt --run game.exe` from the
+    // The console folders are fixed once, as absolute paths. A bare image name (`bootytrap --run game.exe` from the
     // game folder) has an empty parent path, which left GAME: with no root; and a relative --game-dir or --overlay
     // would follow the title's later SetCurrentDirectory. If absolute() fails the path stays as given.
     const auto absolute_or_same = [](const std::filesystem::path& p) {
@@ -947,7 +947,7 @@ int wmain(int argc, wchar_t** argv) {
     // GAME: paths read under --game-dir; whatever a title writes lands in the overlay, never in the package.
     if (overlay_dir.empty()) overlay_dir = game_dir / "overlay";
     rt::fs::configure(game_dir, overlay_dir);
-    // Mods (docs/modding.md): <folder of gta6rt.exe>\mods unless --mods names another. Loaded and reported here;
+    // Mods (docs/modding.md): <folder of bootytrap.exe>\mods unless --mods names another. Loaded and reported here;
     // the archetype swaps take effect once the game's archetype lookup is hooked for this executable version.
     if (mods_dir.empty()) {
         std::wstring self(32768, L'\0');
@@ -987,7 +987,7 @@ int wmain(int argc, wchar_t** argv) {
         install_title_heap_placement(main_module);
         install_clzero_emulation();
         // An executable with TLS that did not get index 0: its /GA code would read and write the TLS in slot 0, which
-        // is gta6rt's own (or another executable's), so no code of it may run.
+        // is bootytrap's own (or another executable's), so no code of it may run.
         const auto* main_nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
             main_module.base + reinterpret_cast<const IMAGE_DOS_HEADER*>(main_module.base)->e_lfanew);
         const bool main_is_exe = (main_nt->FileHeader.Characteristics & IMAGE_FILE_DLL) == 0;
@@ -1128,7 +1128,7 @@ int wmain(int argc, wchar_t** argv) {
         rt::startup_trace::event("exit", "\"code\":" + std::to_string(code));
         std::fflush(stdout);
         std::fflush(stderr);
-        // Not `return`: a normal host exit runs the CRT's atexit table, which the game shares with gta6rt (its
+        // Not `return`: a normal host exit runs the CRT's atexit table, which the game shares with bootytrap (its
         // handlers would run against a game that has stopped) and whose last word decides the exit status.
         // ExitProcess also skips atexit, so the TLS clone cleanup registered there is run here instead.
         rt::cleanup_tls_clones();

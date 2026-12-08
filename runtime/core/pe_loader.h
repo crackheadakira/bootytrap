@@ -3,7 +3,7 @@
 // installs static TLS for the calling thread.
 // Mapping never runs code from the image. Loader::initialise() delivers process attach to TLS callbacks and DllMain;
 // ~Loader() delivers process detach before unmapping initialised modules. The TLS slot and template are set up by load().
-// gta6rt_tls_host.dll must sit next to the executable; the loader reuses the module TLS index the OS assigns it.
+// bootytrap_tls_host.dll must sit next to the executable; the loader reuses the module TLS index the OS assigns it.
 #pragma once
 #include <cstdint>
 #include <filesystem>
@@ -68,11 +68,11 @@ struct Module {
     // Static TLS (IMAGE_DIRECTORY_ENTRY_TLS). load() installs tls_block in the calling thread and writes tls_index to
     // the image's _tls_index. tls_index names TEB->ThreadLocalStoragePointer[tls_index], the array
     // __declspec(thread) reads; it is not a TlsAlloc slot. The loader reserves distinct indices by loading
-    // gta6rt_tls_host.dll (and cloning it on demand for additional simultaneous TLS modules, up to 16 at a time).
+    // bootytrap_tls_host.dll (and cloning it on demand for additional simultaneous TLS modules, up to 16 at a time).
     // An executable gets index 0, as Windows gives the process EXE, because code built with /GA reads slot 0 without
     // _tls_index. That needs reserve_tls_index0() at process start; without it, and for a second executable mapped
     // while one holds index 0, the executable gets a helper index and a note on stderr, and its /GA code would use
-    // another module's TLS, so its code must not run (gta6rt refuses).
+    // another module's TLS, so its code must not run (bootytrap refuses).
     // Every thread started after load() gets its own copy through the helper's DLL_THREAD_ATTACH, and gives it back
     // at DLL_THREAD_DETACH. A thread that was already running gets its copy from load() itself, as it would from
     // Windows for a DLL Windows loads: a block, no DLL_THREAD_ATTACH, and DLL_THREAD_DETACH when it ends.
@@ -181,7 +181,7 @@ void cleanup_tls_clones();
 
 // Moves the runtime's own EXE off module TLS index 0, which Windows gave it, so that a mapped executable can have it
 // (Module::tls_index): its TLS moves to the index of one more helper clone, whose template is a copy of the EXE's.
-// Call it once at process start, before any other thread has run this EXE's code (gta6rt does it from a CRT
+// Call it once at process start, before any other thread has run this EXE's code (bootytrap does it from a CRT
 // initializer): MSVC code keeps the address of its TLS slot across calls, so a thread that is already running cannot
 // be moved, and its TLS would stay at index 0. Returns false, with the reason in *why, when it cannot; later calls
 // return the first result.

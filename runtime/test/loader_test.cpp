@@ -616,7 +616,7 @@ void test_initialise() {
             pass("initialise calls DllMain for a DLL");
         // __declspec(thread) reads TEB->ThreadLocalStoragePointer[_tls_index] at gs:[58h], which is a different index
         // space from the TlsAlloc slots. The loader writes the OS-assigned module index (reserved through
-        // gta6rt_tls_host.dll) into AddressOfIndex and puts the template copy in that TEB slot, so this reads exactly
+        // bootytrap_tls_host.dll) into AddressOfIndex and puts the template copy in that TEB slot, so this reads exactly
         // what mapped __declspec(thread) code would.
         const uint32_t index = *reinterpret_cast<const uint32_t*>(m.base + 0x10A0);
         auto** module_slots = reinterpret_cast<void**>(__readgsqword(0x58));

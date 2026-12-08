@@ -3,7 +3,7 @@
     python3 -I tools/gpu_hang_replay.py <shader.spv | shader.spvasm> <dump dir> [--group N] [--wave 32|64]
                                         [--max-steps N]
 
-The dump is what gta6rt writes with BOOTYTRAP_GPU_MARKERS=1 when the device is lost (captures/<run>/gpu-hang:
+The dump is what bootytrap writes with BOOTYTRAP_GPU_MARKERS=1 when the device is lost (captures/<run>/gpu-hang:
 dispatch.txt and one .bin per memory range the hung dispatch reads). Memory comes from those ranges; the user SGPRs,
 heap base and code base become the push constants the translated shader reads. Every wave of the workgroup runs
 through tools/spirv_workgroup_interp.py, taking turns at barriers. The report: steps and hottest blocks per wave (a

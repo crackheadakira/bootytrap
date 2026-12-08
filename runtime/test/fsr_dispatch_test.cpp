@@ -737,7 +737,7 @@ int main() {
                                                                            reinterpret_cast<void**>(&pc));
             note("BOOTYTRAP_FSR_DEVICE=vulkan -> " + hex(static_cast<uint32_t>(vhr)));
 #else
-            check(false, "BOOTYTRAP_FSR_DEVICE=vulkan needs a build with the Vulkan SDK (gta6rt_d3d12_com)");
+            check(false, "BOOTYTRAP_FSR_DEVICE=vulkan needs a build with the Vulkan SDK (bootytrap_d3d12_com)");
 #endif
         } else {
             pc = create_pc_device(env("BOOTYTRAP_FSR_WARP") == "1");

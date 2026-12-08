@@ -9,7 +9,7 @@ The Xbox Series CPU is x86-64, like a PC, so the game's own code runs as it is; 
 
 | Layer | Approach | Where |
 |---|---|---|
-| CPU code | The PE loader maps the executable and its DLLs and runs them natively. Each image's `.pdata` is registered so SEH and C++ exceptions unwind through it; static TLS is set up per thread (`gta6rt_tls_host.dll` under Wine). Only what cannot run on a PC is patched. | `runtime/core` |
+| CPU code | The PE loader maps the executable and its DLLs and runs them natively. Each image's `.pdata` is registered so SEH and C++ exceptions unwind through it; static TLS is set up per thread (`bootytrap_tls_host.dll` under Wine). Only what cannot run on a PC is patched. | `runtime/core` |
 | Imports (GDK, Xbox system DLLs) | Every imported `dll!function` resolves to a shim; an unimplemented one logs once and fails, so the missing surface shows at run time (`BOOTYTRAP_UNIMPLEMENTED`). | `runtime/platform`, `runtime/memory`, `runtime/audio` |
 | Graphics | D3D12 for Xbox (`d3d12_xs`) on Vulkan: command lists recorded and replayed, title memory mapped into one GPU window ([sparse_gpu_va.md](sparse_gpu_va.md)), title textures sampled in place. | `runtime/d3d12`, `runtime/vulkan` |
 | Shaders | The game ships compiled RDNA2 programs. The launcher carves, unpacks and disassembles them from your copy, and `rdna2spirv` translates every one to SPIR-V ahead of time (26,503 game shaders, 15 from the executable, 52 BVH-builder and 2,713 FSPX programs). | `launcher/`, `rdna2spirv/` |

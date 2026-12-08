@@ -29,8 +29,8 @@
 // top-left rule leaves them uncovered (a right edge), so they must be the clear colour; they are counted apart. Every
 // other pixel (4064 of 4096) is compared exactly. Set BOOTYTRAP_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation.
 // Built a second time with BOOTYTRAP_M15_GUEST, this file is tiny_guest_draw.exe, which runs the same draws and the same
-// pixel checks as a `gta6rt --run` guest (test/run_guest_draw.cmake). Its device comes from an imported
-// d3d12_xs.dll!D3D12XboxCreateDevice, which gta6rt's shim registry answers (BOOTYTRAP_D3D12=vulkan, BOOTYTRAP_SHADERS=
+// pixel checks as a `bootytrap --run` guest (test/run_guest_draw.cmake). Its device comes from an imported
+// d3d12_xs.dll!D3D12XboxCreateDevice, which bootytrap's shim registry answers (BOOTYTRAP_D3D12=vulkan, BOOTYTRAP_SHADERS=
 // <folder>/spirv); the folder build.py wrote is argv[1]. It links nothing from src/ or shims/, so the checks that need
 // the runtime's internals (the shader library, the replay result, the proxy's ref count, validation) stay in the host
 // build. On success it prints one marker line, after every check.
@@ -59,7 +59,7 @@
 #include <iterator>
 
 #ifdef BOOTYTRAP_M15_GUEST
-// Resolved at link time against test/fixtures/d3d12_xs_stub.cpp (which fails), at run time by gta6rt's shim registry.
+// Resolved at link time against test/fixtures/d3d12_xs_stub.cpp (which fails), at run time by bootytrap's shim registry.
 extern "C" __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(IUnknown* adapter, const void* params,
                                                                       const IID* riid, void** out);
 #elif !defined(BOOTYTRAP_TEST_M15_DIR)

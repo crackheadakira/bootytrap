@@ -1,5 +1,5 @@
 // bootytrap_scene_input.dll: the test-only shim module that the scene guest (guest_scene_state.h) loads to feed its
-// input trace. CMake links it to gta6rt only for the opt-in BOOTYTRAP_GUEST_SCENE build.
+// input trace. CMake links it to bootytrap only for the opt-in BOOTYTRAP_GUEST_SCENE build.
 //
 // SetTraceKeys(frame) does three things on the caller's thread: it points the keyboard pad at trace_keys(frame)
 // (guestscene::kNoFrame means every key is up), it pins the cursor so the right stick stays at rest, and it runs one

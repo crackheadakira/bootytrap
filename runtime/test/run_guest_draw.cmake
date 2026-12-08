@@ -1,8 +1,8 @@
-# Runs tiny_guest_draw.exe under `gta6rt --run` (test d3d12_translated_draw_guest in CMakeLists.txt). It passes only if
-# gta6rt exits 0 AND the guest printed its marker line, which it does after every pixel check: a loader that returns 0
+# Runs tiny_guest_draw.exe under `bootytrap --run` (test d3d12_translated_draw_guest in CMakeLists.txt). It passes only if
+# bootytrap exits 0 AND the guest printed its marker line, which it does after every pixel check: a loader that returns 0
 # without running the guest to the end, or a guest that prints and then fails, both fail here. CTest's
 # PASS_REGULAR_EXPRESSION would ignore the exit code, which is why the checks are not test properties.
-#   cmake -DGTA6RT=<gta6rt.exe> -DGUEST=<tiny_guest_draw.exe> -DFIXTURE=<build.py's m15 folder> [-DTIMEOUT=<s>]
+#   cmake -DGTA6RT=<bootytrap.exe> -DGUEST=<tiny_guest_draw.exe> -DFIXTURE=<build.py's m15 folder> [-DTIMEOUT=<s>]
 #         -P run_guest_draw.cmake
 cmake_minimum_required(VERSION 3.24)
 
@@ -28,7 +28,7 @@ file(TO_NATIVE_PATH "${GUEST}" guest)
 file(TO_NATIVE_PATH "${FIXTURE}" fixture)
 file(TO_NATIVE_PATH "${FIXTURE}/spirv" shaders)
 get_filename_component(guest_dir "${GUEST}" DIRECTORY)
-# Set here rather than as the test's ENVIRONMENT, before starting gta6rt on native Windows.
+# Set here rather than as the test's ENVIRONMENT, before starting bootytrap on native Windows.
 set(ENV{BOOTYTRAP_D3D12} vulkan)
 set(ENV{BOOTYTRAP_SHADERS} "${shaders}")
 
@@ -39,7 +39,7 @@ execute_process(
   RESULT_VARIABLE result
   OUTPUT_VARIABLE out
   ERROR_VARIABLE err)
-message("--- gta6rt stdout ---\n${out}\n--- gta6rt stderr ---\n${err}\n--- exit: ${result}")
+message("--- bootytrap stdout ---\n${out}\n--- bootytrap stderr ---\n${err}\n--- exit: ${result}")
 
 string(REPLACE "\r\n" "\n" out "\n${out}\n")
 string(REPLACE "\r\n" "\n" err "${err}")
@@ -63,6 +63,6 @@ endif()
 list(LENGTH failures failure_count)
 if(failure_count GREATER 0)
   list(JOIN failures "; " failures)
-  message(FATAL_ERROR "tiny_guest_draw under gta6rt --run failed: ${failures}")
+  message(FATAL_ERROR "tiny_guest_draw under bootytrap --run failed: ${failures}")
 endif()
-message("tiny_guest_draw under gta6rt --run: exit 0 and '${marker}'")
+message("tiny_guest_draw under bootytrap --run: exit 0 and '${marker}'")

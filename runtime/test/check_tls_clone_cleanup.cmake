@@ -1,7 +1,7 @@
-# gta6rt --dry-run, --init and --dry-run again with tiny_tls_clones.exe, which maps three TLS modules and so makes a
+# bootytrap --dry-run, --init and --dry-run again with tiny_tls_clones.exe, which maps three TLS modules and so makes a
 # helper clone for one of its DLLs. After each run no clone file of that run's process may remain in the temporary
 # folder but its home clone (bootytrap_tls_host_<pid>_home.dll), which is mapped until the process ends and cannot be
-# deleted before; the next run's sweep must delete that one. The process ID comes from the trace's first line. A gta6rt
+# deleted before; the next run's sweep must delete that one. The process ID comes from the trace's first line. A bootytrap
 # running beside this test may sweep the home clone first, so its absence is fine.
 if(DEFINED ENV{TMP})
   set(temp "$ENV{TMP}")

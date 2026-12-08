@@ -100,7 +100,7 @@ LONG CALLBACK table_overrun_handler(EXCEPTION_POINTERS* info) {
     return EXCEPTION_CONTINUE_SEARCH;  // diagnostics only: the fault goes on to the title's handlers or the crash
 }
 
-// The title's XMemAlloc (its __XMemAllocationHooks__ entry), set by gta6rt (set_title_xmem_alloc). Null otherwise.
+// The title's XMemAlloc (its __XMemAllocationHooks__ entry), set by bootytrap (set_title_xmem_alloc). Null otherwise.
 std::atomic<void* (*)(std::size_t, std::uint64_t)> g_title_xmem_alloc{nullptr};
 
 // ---- Frame events on the device (measured slots) ---------------------------------------------------------------

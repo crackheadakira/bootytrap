@@ -202,7 +202,7 @@ void reset_device_proxy_stats();
 
 
 // The title's XMemAlloc hook (its __XMemAllocationHooks__ export), which committed resources made through the
-// proxy report their console size to (gta6rt sets it). Null by default.
+// proxy report their console size to (bootytrap sets it). Null by default.
 void set_title_xmem_alloc(void* (*alloc)(std::size_t, std::uint64_t));
 // TITLE_STREAMER_RETIRE: hooks on the texture streamer's block swap/release and texture teardown retire slot 70's views
 void install_streamer_hooks(std::uint8_t* base);
