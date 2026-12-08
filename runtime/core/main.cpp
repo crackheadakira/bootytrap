@@ -37,6 +37,7 @@
 #include <system_error>
 #include <vector>
 
+#include "os/vm.h"
 #include "os/clock.h"
 #include "core/base_reservation.h"
 #include "core/code_hooks.h"
@@ -435,11 +436,7 @@ static void patch_code(std::uint8_t* base, std::uint32_t rva, std::initializer_l
         BT_WARN("hang watchdog", "unexpected bytes at RVA 0x%x, %s left as is\n", rva, what);
         return;
     }
-    DWORD old = 0;
-    if (!VirtualProtect(at, with.size(), PAGE_EXECUTE_READWRITE, &old)) return;
-    std::copy(with.begin(), with.end(), at);
-    VirtualProtect(at, with.size(), old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, with.size());
+    if (!rt::os::vm::patch_code(at, with.begin(), with.size())) return;
     BT_INFO("hang watchdog", "%s disabled (BOOTYTRAP_HANG_WATCHDOG=1 keeps it)\n", what);
 }
 
@@ -508,11 +505,11 @@ void install(std::uint8_t* base) {
     g_vtable = reinterpret_cast<std::uintptr_t>(vtable);
     g_dtor = reinterpret_cast<DtorFn>(vtable[0]);
     g_release = reinterpret_cast<ReleaseFn>(vtable[2]);
-    DWORD old = 0;
-    if (!VirtualProtect(vtable, 3 * sizeof(std::uint64_t), PAGE_READWRITE, &old)) return;
+    rt::os::vm::Protect old;
+    if (!rt::os::vm::protect(vtable, 3 * sizeof(std::uint64_t), rt::os::vm::kReadWrite, &old)) return;
     vtable[0] = reinterpret_cast<std::uintptr_t>(&dtor_hook);
     vtable[2] = reinterpret_cast<std::uintptr_t>(&release_hook);
-    VirtualProtect(vtable, 3 * sizeof(std::uint64_t), old, &old);
+    rt::os::vm::protect(vtable, 3 * sizeof(std::uint64_t), old);
     BT_INFO("image watch", "installed on the image vtable at %p\n", static_cast<void*>(vtable));
 }
 }  // namespace image_watch
@@ -536,11 +533,10 @@ std::atomic<std::uint64_t> g_writes{0};
 
 void protect_all() {
     for (std::uintptr_t p = g_begin; p < g_end; p += 4096) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) continue;
-        if (mbi.Protect != PAGE_READWRITE) continue;
-        DWORD old = 0;
-        VirtualProtect(reinterpret_cast<void*>(p), 4096, PAGE_READONLY, &old);
+        const auto region = rt::os::vm::query(reinterpret_cast<void*>(p));
+        if (!region || region->state != rt::os::vm::State::committed || region->protect != rt::os::vm::kReadWrite)
+            continue;
+        rt::os::vm::protect(reinterpret_cast<void*>(p), 4096, rt::os::vm::kRead);
     }
 }
 
@@ -556,8 +552,7 @@ LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
         p.rip = c->Rip;
         p.depth = 0;
         p.before = *reinterpret_cast<const std::uint64_t*>(address & ~std::uintptr_t(7));
-        DWORD old = 0;
-        VirtualProtect(reinterpret_cast<void*>(p.page), 4096, PAGE_READWRITE, &old);
+        rt::os::vm::protect(reinterpret_cast<void*>(p.page), 4096, rt::os::vm::kReadWrite);
         c->EFlags |= 0x100;  // trap after the write
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -607,8 +602,7 @@ LONG CALLBACK handler(EXCEPTION_POINTERS* info) {
                         GetCurrentThreadId(), frame_list(frames, depth).c_str());
             }
         }
-        DWORD old = 0;
-        VirtualProtect(reinterpret_cast<void*>(p.page), 4096, PAGE_READONLY, &old);
+        rt::os::vm::protect(reinterpret_cast<void*>(p.page), 4096, rt::os::vm::kRead);
         p.page = 0;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -693,10 +687,8 @@ void install(std::uint8_t* base) {
         return;
     }
     g_gen = reinterpret_cast<GenFn>(*slot);
-    DWORD old = 0;
-    if (!VirtualProtect(slot, 8, PAGE_READWRITE, &old)) return;
-    *slot = reinterpret_cast<std::uintptr_t>(&gen_hook);
-    VirtualProtect(slot, 8, old, &old);
+    const std::uint64_t hook = reinterpret_cast<std::uintptr_t>(&gen_hook);
+    if (!rt::os::vm::patch_code(slot, &hook, sizeof(hook))) return;
     BT_DEBUG("gen watch", "installed\n");
 }
 }  // namespace gen_watch
@@ -765,13 +757,9 @@ void install(std::uint8_t* base) {
     std::memcpy(thunk + 2, &target, 8);
     thunk[10] = 0xff;
     thunk[11] = 0xe0;  // jmp rax
-    FlushInstructionCache(GetCurrentProcess(), thunk, 12);
+    rt::os::vm::flush_code(thunk, 12);
     const std::int32_t to_thunk = std::int32_t(thunk - (call + 5));
-    DWORD old = 0;
-    if (!VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old)) return;
-    std::memcpy(call + 1, &to_thunk, 4);
-    VirtualProtect(call, 5, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), call, 5);
+    if (!rt::os::vm::patch_code(call + 1, &to_thunk, 4)) return;
     BT_INFO("loader watch", "installed\n");
 }
 }  // namespace loader_watch

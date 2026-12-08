@@ -21,6 +21,7 @@
 #include <mutex>
 #include <new>
 
+#include "os/vm.h"
 #include <mimalloc.h>
 
 namespace {
@@ -38,14 +39,14 @@ Mode setup() {
         char value[8] = {};
         const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_MIMALLOC", value, sizeof(value));
         if (n && value[0] == '0') return;
-        void* region = VirtualAlloc(nullptr, kReserve + kAlign, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE);
+        void* region = rt::os::vm::reserve(nullptr, kReserve + kAlign, {.top_down = true});
         if (!region) return;
         const auto start = (reinterpret_cast<std::uintptr_t>(region) + kAlign - 1) & ~(kAlign - 1);
         mi_option_set(mi_option_arena_reserve, 0);
         mi_option_disable(mi_option_allow_large_os_pages);
         if (!mi_manage_os_memory_ex(reinterpret_cast<void*>(start), kReserve, false, false, true, -1, false,
                                     nullptr)) {
-            VirtualFree(region, 0, MEM_RELEASE);
+            rt::os::vm::release(region);
             return;
         }
         mi_option_enable(mi_option_disallow_os_alloc);

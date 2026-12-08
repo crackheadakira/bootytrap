@@ -31,6 +31,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "os/vm.h"
 #include "diag/wait_census.h"
 
 #include "core/code_hooks.h"
@@ -354,9 +355,8 @@ void install(std::uint8_t* base) {
         std::memcpy(t + 2, &to, 8);
         t[10] = 0xFF;
         t[11] = 0xE0;  // jmp rax
-        DWORD old = 0;
-        VirtualProtect(t, 4096, PAGE_EXECUTE_READ, &old);
-        FlushInstructionCache(GetCurrentProcess(), t, 12);
+        rt::os::vm::protect(t, 4096, rt::os::vm::kReadExecute);
+        rt::os::vm::flush_code(t, 12);
         return t;
     });
     BT_INFO("wait census", "scene_BuildViewDrawLists timer: %s, %zu direct call(s)\n", r.ok ? "hooked" : r.error,

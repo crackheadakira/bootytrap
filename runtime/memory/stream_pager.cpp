@@ -1,3 +1,4 @@
+#include "os/vm.h"
 #include "memory/stream_pager.h"
 
 #include "core/code_hooks.h"
@@ -273,13 +274,12 @@ bool install(std::uint8_t* image, std::size_t image_bytes) {
             BT_ERROR("stream pager", "unsupported title entry at RVA 0x%zx\n", hook.rva);
             return false;
         }
-    std::array<DWORD, hooks.size()> protection{};
+    std::array<rt::os::vm::Protect, hooks.size()> protection{};
     std::array<std::uint8_t*, hooks.size()> thunks{};
     std::array<std::uint8_t*, hooks.size()> originals{};
     const auto restore = [&](std::size_t n) {
         for (std::size_t i = 0; i < n; ++i) {
-            DWORD ignored = 0;
-            VirtualProtect(image + hooks[i].rva, hooks[i].len, protection[i], &ignored);
+            rt::os::vm::protect(image + hooks[i].rva, hooks[i].len, protection[i]);
         }
     };
     for (std::size_t i = 0; i < hooks.size(); ++i) {
@@ -290,8 +290,8 @@ bool install(std::uint8_t* image, std::size_t image_bytes) {
         if (hook.original) {
             // The verified entry bytes are pushes and a stack adjustment. They can run
             // from a trampoline without relocating any instructions.
-            auto* original = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT,
-                                                                     PAGE_EXECUTE_READWRITE));
+            auto* original =
+                static_cast<std::uint8_t*>(rt::os::vm::allocate(nullptr, 4096, rt::os::vm::kReadWriteExecute));
             originals[i] = original;
             original_ready = original != nullptr;
             if (original) {
@@ -300,16 +300,15 @@ bool install(std::uint8_t* image, std::size_t image_bytes) {
                 std::memcpy(original + hook.len, jump, sizeof(jump));
                 const void* resume = entry + hook.len;
                 std::memcpy(original + hook.len + sizeof(jump), &resume, sizeof(resume));
-                DWORD old = 0;
-                original_ready = VirtualProtect(original, 4096, PAGE_EXECUTE_READ, &old) != FALSE;
-                FlushInstructionCache(GetCurrentProcess(), original, hook.len + sizeof(jump) + sizeof(resume));
+                original_ready = rt::os::vm::protect(original, 4096, rt::os::vm::kReadExecute);
+                rt::os::vm::flush_code(original, hook.len + sizeof(jump) + sizeof(resume));
             }
         }
         if (!thunks[i] || !original_ready ||
-            !VirtualProtect(entry, hook.len, PAGE_EXECUTE_READWRITE, &protection[i])) {
+            !rt::os::vm::protect(entry, hook.len, rt::os::vm::kReadWriteExecute, &protection[i])) {
             restore(i);
-            for (auto* thunk : thunks) if (thunk) VirtualFree(thunk, 0, MEM_RELEASE);
-            for (auto* original : originals) if (original) VirtualFree(original, 0, MEM_RELEASE);
+            for (auto* thunk : thunks) if (thunk) rt::os::vm::release(thunk);
+            for (auto* original : originals) if (original) rt::os::vm::release(original);
             return false;
         }
     }
@@ -321,7 +320,7 @@ bool install(std::uint8_t* image, std::size_t image_bytes) {
         at[0] = 0xe9;
         std::memcpy(at + 1, &delta, sizeof(delta));
         std::memset(at + 5, 0x90, hooks[i].len - 5);
-        FlushInstructionCache(GetCurrentProcess(), at, hooks[i].len);
+        rt::os::vm::flush_code(at, hooks[i].len);
     }
     restore(hooks.size());
     return true;

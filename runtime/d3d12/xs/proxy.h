@@ -2,6 +2,7 @@
 // creation calls the device slots route to.
 #pragma once
 
+#include "os/vm.h"
 #include "d3d12/xs/list_probe.h"
 #include "diag/submit_timeline.h"
 #include "os/clock.h"
@@ -335,16 +336,13 @@ void** get_child_vtable() {
     static void** vtable = [] {
         using S = ChildStats<K>;
         constexpr std::size_t bytes = S::kSlots * sizeof(void*);
-        SYSTEM_INFO system{};
-        GetSystemInfo(&system);
-        const SIZE_T page = system.dwPageSize;
-        if (void* base = page >= bytes ? VirtualAlloc(nullptr, kTableRegion, MEM_RESERVE, PAGE_NOACCESS) : nullptr) {
-            if (VirtualAlloc(base, page, MEM_COMMIT, PAGE_READWRITE)) {
+        const std::size_t page = rt::os::vm::page_size();
+        if (void* base = page >= bytes ? rt::os::vm::reserve(nullptr, kTableRegion) : nullptr) {
+            if (rt::os::vm::commit(base, page, rt::os::vm::kReadWrite)) {
                 auto* table = reinterpret_cast<void**>(static_cast<char*>(base) + page - bytes);
                 fill_child_vtable<K>(table);
-                DWORD old = 0;
-                if (!VirtualProtect(base, page, PAGE_READONLY, &old))  // the table works, but stays writable
-                    BT_WARN("d3d12_xs", "%s proxy table stays writable (VirtualProtect error %lu)\n",
+                if (!rt::os::vm::protect(base, page, rt::os::vm::kRead))  // the table works, but stays writable
+                    BT_WARN("d3d12_xs", "%s proxy table stays writable (error %lu)\n",
                                  child_kind_name<K>(), GetLastError());
                 S::table_begin.store(reinterpret_cast<std::uintptr_t>(table), std::memory_order_release);
                 S::region_end.store(reinterpret_cast<std::uintptr_t>(base) + kTableRegion, std::memory_order_release);
@@ -354,7 +352,7 @@ void** get_child_vtable() {
                     S::table_end.store(reinterpret_cast<std::uintptr_t>(base) + page, std::memory_order_release);
                 return table;
             }
-            VirtualFree(base, 0, MEM_RELEASE);
+            rt::os::vm::release(base);
         }
         // No reservation: the table still works, but a slot past it is not caught.
         BT_INFO("d3d12_xs", "%s proxy table without a guard region\n", child_kind_name<K>());

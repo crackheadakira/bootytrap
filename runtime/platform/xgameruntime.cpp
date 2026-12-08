@@ -11,6 +11,7 @@
 // import xgameruntime.dll. Its 161 runtime thunks are linked into the image and reach the classes through
 // QueryApiImpl, as libHttpClient.GDK.dll's do, so "xgameruntime.dll" below is the only module name needed. The name
 // occurs in the image as a UTF-16 string, which would be a run-time load.
+#include "os/vm.h"
 #include "diag/diag_log.h"
 #include <windows.h>
 
@@ -751,8 +752,7 @@ HRESULT __stdcall XSystemGetConsoleId(size_t size, char* out, size_t* used) {
 
 // uint64_t XSystemGetAppMemoryUsageLimit(). Reports total physical RAM, or 12 GB fallback for Series X.
 uint64_t __stdcall XSystemGetAppMemoryUsageLimit() {
-    MEMORYSTATUSEX ms{sizeof(ms)};
-    if (GlobalMemoryStatusEx(&ms)) return ms.ullTotalPhys;
+    if (const std::uint64_t total = rt::os::vm::memory_status().total_physical) return total;
     return 12ULL * 1024 * 1024 * 1024;
 }
 

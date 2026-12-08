@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "os/vm.h"
 #include "core/shims.h"
 #include "diag/startup_trace.h"
 #include "core/log.h"
@@ -244,7 +245,7 @@ void* g_stub = nullptr;  // under g_pool_mutex
 void* make_common_stub() {
     constexpr size_t kUnwindOffset = 0x80, kFunctionOffset = 0x90, kRegionSize = 0x1000;
     auto* region =
-        static_cast<uint8_t*>(VirtualAlloc(nullptr, kRegionSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+        static_cast<uint8_t*>(rt::os::vm::allocate(nullptr, kRegionSize, rt::os::vm::kReadWriteExecute));
     if (!region) return nullptr;
     static const uint8_t head[] = {
         0x48, 0x83, 0xEC, 0x48,        // sub rsp, 0x48
@@ -285,7 +286,7 @@ void* make_common_stub() {
     if (!RtlAddFunctionTable(rf, 1, reinterpret_cast<DWORD64>(region)))
         BT_WARN("unimplemented", "RtlAddFunctionTable failed for the unimplemented-import stub (error %lu): "
                 "stack walks cannot pass through it", GetLastError());
-    FlushInstructionCache(GetCurrentProcess(), region, kRegionSize);
+    rt::os::vm::flush_code(region, kRegionSize);
     return region;
 }
 
@@ -487,7 +488,7 @@ void* make_unimplemented_thunk(const std::string& dll, const std::string& name) 
     if (!g_stub) return nullptr;
     if (!g_pool || g_pool_used + kThunkSize > g_pool_size) {
         g_pool_size = 1 << 20;
-        g_pool = static_cast<uint8_t*>(VirtualAlloc(nullptr, g_pool_size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+        g_pool = static_cast<uint8_t*>(rt::os::vm::allocate(nullptr, g_pool_size, rt::os::vm::kReadWriteExecute));
         g_pool_used = 0;
         if (!g_pool) return nullptr;
     }
@@ -504,7 +505,7 @@ void* make_unimplemented_thunk(const std::string& dll, const std::string& name) 
     code[21] = 0xE0;
     std::memset(code + 22, 0xCC, kThunkSize - 22);
     std::memcpy(t, code, kThunkSize);
-    FlushInstructionCache(GetCurrentProcess(), t, kThunkSize);
+    rt::os::vm::flush_code(t, kThunkSize);
     s_thunks.emplace(key, t);
     return t;
 }

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include "os/vm.h"
 
 namespace bootytrap::hooks {
 
@@ -23,17 +24,14 @@ using RemapFn = uint32_t (*)(uint32_t);
 
 // Executable memory within +-2 GiB of `close_to`, so a rel32 branch from the image reaches it. nullptr if none is free.
 inline uint8_t* alloc_near(const void* close_to, std::size_t size) {
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    const uintptr_t gran = si.dwAllocationGranularity;
+    const uintptr_t gran = rt::os::vm::granularity();
     const uintptr_t center = reinterpret_cast<uintptr_t>(close_to) & ~(gran - 1);
     const uintptr_t span = 0x70000000;  // stay well inside the rel32 range from anywhere in a large image
     for (uintptr_t delta = gran; delta < span; delta += gran) {
         for (int side = 0; side < 2; ++side) {
             const uintptr_t at = side ? center + delta : center - delta;
             if (side == 0 && center < delta) continue;
-            if (void* p = VirtualAlloc(reinterpret_cast<void*>(at), size, MEM_RESERVE | MEM_COMMIT,
-                                       PAGE_EXECUTE_READWRITE))
+            if (void* p = rt::os::vm::allocate(reinterpret_cast<void*>(at), size, rt::os::vm::kReadWriteExecute))
                 return static_cast<uint8_t*>(p);
         }
     }
@@ -68,9 +66,8 @@ inline uint8_t* make_remap_thunk(const void* close_to, int arg, RemapFn fn, cons
     put({0x89, static_cast<uint8_t>(arg == 0 ? 0xC1 : 0xC2)});         // mov ecx|edx, eax (the remapped value)
     put({0x48, 0xB8}); put64(reinterpret_cast<uint64_t>(original));   // mov rax, original
     put({0xFF, 0xE0});                                 // jmp rax
-    DWORD old = 0;
-    VirtualProtect(t, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), t, p - t);
+    rt::os::vm::protect(t, 4096, rt::os::vm::kReadExecute);
+    rt::os::vm::flush_code(t, std::size_t(p - t));
     return t;
 }
 
@@ -100,9 +97,8 @@ inline uint8_t* make_observe_thunk(const void* close_to, ObserveFn fn, const voi
     put({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});        // pop r9, r8, rdx, rcx
     put({0x48, 0xB8}); put64(reinterpret_cast<uint64_t>(original));   // mov rax, original
     put({0xFF, 0xE0});                                 // jmp rax
-    DWORD old = 0;
-    VirtualProtect(t, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), t, p - t);
+    rt::os::vm::protect(t, 4096, rt::os::vm::kReadExecute);
+    rt::os::vm::flush_code(t, std::size_t(p - t));
     return t;
 }
 
@@ -128,9 +124,8 @@ inline uint8_t* make_result_thunk(const void* close_to, ResultFn fn, const void*
     put({0xFF, 0xD0});                                 // call rax
     put({0x48, 0x83, 0xC4, 0x20});                     // add rsp, 0x20
     put({0x59, 0xC3});                                 // pop rcx ; ret
-    DWORD old = 0;
-    VirtualProtect(t, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), t, p - t);
+    rt::os::vm::protect(t, 4096, rt::os::vm::kReadExecute);
+    rt::os::vm::flush_code(t, std::size_t(p - t));
     return t;
 }
 
@@ -144,9 +139,8 @@ inline uint8_t* make_jump_thunk(const void* close_to, const void* to) {
     std::memcpy(t + 2, &v, 8);
     t[10] = 0xFF;
     t[11] = 0xE0;  // jmp rax
-    DWORD old = 0;
-    VirtualProtect(t, 4096, PAGE_EXECUTE_READ, &old);
-    FlushInstructionCache(GetCurrentProcess(), t, 12);
+    rt::os::vm::protect(t, 4096, rt::os::vm::kReadExecute);
+    rt::os::vm::flush_code(t, 12);
     return t;
 }
 
@@ -154,11 +148,10 @@ inline uint8_t* make_jump_thunk(const void* close_to, const void* to) {
 inline bool patch_slot(uint8_t* base, uint32_t slot_rva, const void* expect, const void* with) {
     auto* slot = reinterpret_cast<const void**>(base + slot_rva);
     if (*slot != expect) return false;
-    DWORD old = 0;
-    if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old)) return false;
+    rt::os::vm::Protect old;
+    if (!rt::os::vm::protect(slot, sizeof(*slot), rt::os::vm::kReadWrite, &old)) return false;
     *slot = with;
-    DWORD ignored = 0;
-    VirtualProtect(slot, sizeof(*slot), old, &ignored);
+    rt::os::vm::protect(slot, sizeof(*slot), old);
     return true;
 }
 
@@ -215,12 +208,12 @@ inline HookResult redirect_image_calls(uint8_t* base, uint32_t target_rva, MakeT
         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
         uint8_t* begin = base + sec[i].VirtualAddress;
         const std::size_t size = sec[i].Misc.VirtualSize;
-        DWORD old = 0;
-        if (!VirtualProtect(begin, size, PAGE_EXECUTE_READWRITE, &old)) return r.error = "VirtualProtect failed", r;
+        rt::os::vm::Protect old;
+        if (!rt::os::vm::protect(begin, size, rt::os::vm::kReadWriteExecute, &old))
+            return r.error = "the section could not be made writable", r;
         r.redirected += redirect_direct_branches(begin, size, target, thunk);
-        DWORD ignored = 0;
-        VirtualProtect(begin, size, old, &ignored);
-        FlushInstructionCache(GetCurrentProcess(), begin, size);
+        rt::os::vm::protect(begin, size, old);
+        rt::os::vm::flush_code(begin, size);
     }
     r.ok = true;
     return r;

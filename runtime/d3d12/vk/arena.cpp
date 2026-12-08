@@ -1,4 +1,5 @@
 // DeviceState's window over the GPU address arena, the arena allocator and the image memory pool.
+#include "os/vm.h"
 #include "d3d12/vk/device.h"
 #include "memory/readable.h"
 #include "diag/copy_ledger.h"
@@ -853,7 +854,7 @@ void DeviceState::reserve_runtime_blocks(VkDeviceSize want) {
     for (auto it = free_regions.rbegin(); it != free_regions.rend() && got < want; ++it) {
         const VkDeviceSize size = std::min(it->second, want - got);
         const VkDeviceSize offset = it->first + it->second - size;  // the top of the region
-        if (!VirtualAlloc(reinterpret_cast<void*>(offset), size, MEM_RESERVE, PAGE_NOACCESS)) continue;
+        if (!rt::os::vm::reserve(reinterpret_cast<void*>(offset), size)) continue;
         arena.runtime.push_back({offset, size});
         BT_INFO("d3d12", "GPU address arena: layer range [0x%llx, 0x%llx)\n", (unsigned long long)offset,
                      (unsigned long long)(offset + size));

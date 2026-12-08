@@ -1,4 +1,5 @@
 // DEBUG: hung-dispatch dumps, dispatch probes, FSPX warm-up and spin probes.
+#include "os/vm.h"
 #include "d3d12/vk/device.h"
 #include "memory/descriptor_read.h"
 #include "diag/pipeline_stats.h"
@@ -1110,8 +1111,8 @@ void warm_fspx_pipelines(DeviceState& device) {
         return std::strtoull(v.c_str(), nullptr, 10);
     };
     const auto available = [&] {
-        MEMORYSTATUSEX ms{sizeof(ms)};
-        std::uint64_t free = GlobalMemoryStatusEx(&ms) ? std::uint64_t(ms.ullAvailPhys) : UINT64_MAX;
+        const rt::os::vm::MemoryStatus ms = rt::os::vm::memory_status();
+        std::uint64_t free = ms.total_physical ? ms.available_physical : UINT64_MAX;
         if (!cgroup_dir.empty())
             if (const auto max = read_u64(cgroup_dir + "/memory.max"))
                 if (const auto current = read_u64(cgroup_dir + "/memory.current"))

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "os/vm.h"
 #include "core/log.h"
 
 namespace bootytrap::game_patches {
@@ -21,12 +22,8 @@ inline void relax_back_buffer_budget(uint8_t* base) {
         BT_WARN("patch", "back-buffer budget check not patched: the bytes differ from 1.0.2.1\n");
         return;
     }
-    DWORD old = 0;
-    if (!VirtualProtect(at, 1, PAGE_EXECUTE_READWRITE, &old)) return;
-    at[0] = 0xEB;
-    DWORD ignored = 0;
-    VirtualProtect(at, 1, old, &ignored);
-    FlushInstructionCache(GetCurrentProcess(), at, 1);
+    const std::uint8_t jmp = 0xEB;
+    if (!rt::os::vm::patch_code(at, &jmp, 1)) return;
     BT_INFO("patch", "back-buffer budget check relaxed: output resolutions below 3840x2160 no longer trap\n");
 }
 

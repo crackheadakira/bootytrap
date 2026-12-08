@@ -1,3 +1,4 @@
+#include "os/vm.h"
 #include "core/pe_loader.h"
 
 #include <windows.h>
@@ -587,11 +588,11 @@ std::string reserve_index0() {
     // Everything that can throw comes first: past the move this records the result and nothing more.
     const std::string name = module_file_name(exe);
     // _tls_index sits in .data; made writable first in case a linker merged it into a read-only section.
-    DWORD old_protect = 0;
-    if (!VirtualProtect(owner_index, sizeof(DWORD), PAGE_READWRITE, &old_protect))
+    rt::os::vm::Protect old_protect;
+    if (!rt::os::vm::protect(owner_index, sizeof(DWORD), rt::os::vm::kReadWrite, &old_protect))
         return drop("the owner's _tls_index cannot be written");
     move_index0_on_this_thread(owner_index, home.index);
-    VirtualProtect(owner_index, sizeof(DWORD), old_protect, &old_protect);
+    rt::os::vm::protect(owner_index, sizeof(DWORD), old_protect);
 
     // Kept loaded for the process lifetime: FreeLibrary would make the OS free every thread's block at its index, the
     // owner's from now on. Not in g_tls_clones for that reason. Its file cannot be deleted while it is mapped
@@ -613,7 +614,7 @@ void release_thread_slot(size_t slot) {
         void** slots = module_tls_slots();
         if (slots && entry.index < kMaxModuleTlsSlots && slots[entry.index] == entry.block)
             slots[entry.index] = entry.saved;
-        VirtualFree(entry.block, 0, MEM_RELEASE);
+        rt::os::vm::release(entry.block);
     }
     entry = ThreadTlsSlot{};
 }
@@ -684,7 +685,7 @@ void install_thread_block(Module& m) {
     if (!slots || m.tls_index >= kMaxModuleTlsSlots)
         throw std::runtime_error(m.name + ": cannot install TLS in this thread");
 
-    void* block = VirtualAlloc(nullptr, static_cast<SIZE_T>(total), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* block = rt::os::vm::allocate(nullptr, static_cast<SIZE_T>(total), rt::os::vm::kReadWrite);
     if (!block) throw std::runtime_error(m.name + ": TLS block allocation failed");
     if (m.tls_raw_size) std::memcpy(block, m.tls_template, m.tls_raw_size);
     if (m.tls_zero_fill)
@@ -826,7 +827,7 @@ void restore_thread_slot(void*** vector, uint32_t index, void* block, void* save
 // is gone.
 void remove_existing_block(const ExistingThreadBlock& b) {
     if (b.vector && b.index < kMaxModuleTlsSlots) restore_thread_slot(b.vector, b.index, b.block, b.saved);
-    VirtualFree(b.block, 0, MEM_RELEASE);
+    rt::os::vm::release(b.block);
 }
 
 constexpr int kSwapAttempts = 4;
@@ -895,7 +896,7 @@ void install_on_existing_threads(Module& m) {
                 }
             }
             if (present) continue;
-            void* block = VirtualAlloc(nullptr, static_cast<SIZE_T>(total), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            void* block = rt::os::vm::allocate(nullptr, static_cast<SIZE_T>(total), rt::os::vm::kReadWrite);
             if (!block) continue;
             if (m.tls_raw_size) std::memcpy(block, m.tls_template, m.tls_raw_size);
 
@@ -912,7 +913,7 @@ void install_on_existing_threads(Module& m) {
             }
             if (!installed) {
                 restore_thread_slot(vector, m.tls_index, block, saved);
-                VirtualFree(block, 0, MEM_RELEASE);
+                rt::os::vm::release(block);
                 BT_INFO_FIRST(1, "loader", "%s: a running thread did not take its TLS block (it ended, or its TLS "
                               "array kept changing); mapped thread-local data is not valid on it\n", m.name.c_str());
                 continue;
@@ -952,7 +953,7 @@ void forget_ended_thread_id() {
             ++it;
             continue;
         }
-        VirtualFree(it->block, 0, MEM_RELEASE);
+        rt::os::vm::release(it->block);
         it = state.blocks.erase(it);
     }
 }
@@ -1124,10 +1125,10 @@ void redirect_pc_to_file_header(HMODULE host) {
             if (*slot == reinterpret_cast<void*>(&pc_to_file_header)) continue;
             PcToFileHeaderFn expected = nullptr;  // the first bound address is the Windows function
             g_host_pc_to_file_header.compare_exchange_strong(expected, reinterpret_cast<PcToFileHeaderFn>(*slot));
-            DWORD old = 0;
-            if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) continue;
+            rt::os::vm::Protect old;
+            if (!rt::os::vm::protect(slot, sizeof(void*), rt::os::vm::kReadWrite, &old)) continue;
             *slot = reinterpret_cast<void*>(&pc_to_file_header);
-            VirtualProtect(slot, sizeof(void*), old, &old);
+            rt::os::vm::protect(slot, sizeof(void*), old);
         }
     }
 }
@@ -1240,8 +1241,8 @@ Loader::~Loader() {
         }
         // Before the image is freed: a stale table would let a later stack walk read unmapped memory.
         if (m->function_table) RtlDeleteFunctionTable(static_cast<PRUNTIME_FUNCTION>(m->function_table));
-        if (m->tls_block) VirtualFree(m->tls_block, 0, MEM_RELEASE);
-        if (m->base) VirtualFree(m->base, 0, MEM_RELEASE);
+        if (m->tls_block) rt::os::vm::release(m->tls_block);
+        if (m->base) rt::os::vm::release(m->base);
         delete m;
     }
 }
@@ -1504,14 +1505,14 @@ Module& Loader::map_image(const std::filesystem::path& path, const std::string& 
     // Inside the range bootytrap reserved for this image before the process started (base_reservation.h), else as usual.
     m->base = static_cast<uint8_t*>(base_reservation::commit_reserved(oh.ImageBase, oh.SizeOfImage));
     if (!m->base)
-        m->base = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(oh.ImageBase), oh.SizeOfImage,
-                                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        m->base = static_cast<uint8_t*>(
+            rt::os::vm::allocate(reinterpret_cast<void*>(oh.ImageBase), oh.SizeOfImage, rt::os::vm::kReadWrite));
     if (!m->base) {
         const auto relocs = directory(nt, IMAGE_DIRECTORY_ENTRY_BASERELOC);
         if (!relocs.Size)
             throw std::runtime_error(m->name + ": preferred base is taken and the image has no relocations");
-        m->base = static_cast<uint8_t*>(VirtualAlloc(nullptr, oh.SizeOfImage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-        if (!m->base) throw std::runtime_error(m->name + ": VirtualAlloc failed");
+        m->base = static_cast<uint8_t*>(rt::os::vm::allocate(nullptr, oh.SizeOfImage, rt::os::vm::kReadWrite));
+        if (!m->base) throw std::runtime_error(m->name + ": no memory for the image");
     }
     {
         // From here an address inside the image names it. The memory stays until ~Loader, which unregisters the
@@ -1893,18 +1894,18 @@ void Loader::bind_imports(Module& m) {
 
 void Loader::protect_sections(Module& m) {
     auto* nt = at<IMAGE_NT_HEADERS64>(m.base, reinterpret_cast<IMAGE_DOS_HEADER*>(m.base)->e_lfanew);
-    DWORD old;
-    VirtualProtect(m.base, nt->OptionalHeader.SizeOfHeaders, PAGE_READONLY, &old);
+    rt::os::vm::protect(m.base, nt->OptionalHeader.SizeOfHeaders, rt::os::vm::kRead);
     auto* sec = IMAGE_FIRST_SECTION(nt);
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
         bool x = sec->Characteristics & IMAGE_SCN_MEM_EXECUTE, w = sec->Characteristics & IMAGE_SCN_MEM_WRITE;
-        DWORD prot = x ? (w ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ) : (w ? PAGE_READWRITE : PAGE_READONLY);
+        const rt::os::vm::Protect prot = x ? (w ? rt::os::vm::kReadWriteExecute : rt::os::vm::kReadExecute)
+                                           : (w ? rt::os::vm::kReadWrite : rt::os::vm::kRead);
         uint64_t size = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
         if (sec->VirtualAddress >= m.size) continue;
         size = std::min<uint64_t>(size, m.size - sec->VirtualAddress);
-        if (size) VirtualProtect(m.base + sec->VirtualAddress, static_cast<SIZE_T>(size), prot, &old);
+        if (size) rt::os::vm::protect(m.base + sec->VirtualAddress, static_cast<std::size_t>(size), prot);
     }
-    FlushInstructionCache(GetCurrentProcess(), m.base, m.size);
+    rt::os::vm::flush_code(m.base, m.size);
 }
 
 }  // namespace rt

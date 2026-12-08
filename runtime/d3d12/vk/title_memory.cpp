@@ -1,4 +1,5 @@
 // Title memory: mirrors of title-placed buffers, the title arena sync, upload blocks, slabs and title tiles.
+#include "os/vm.h"
 #include "d3d12/vk/device.h"
 #include "core/shims.h"
 #include "memory/readable.h"
@@ -465,7 +466,7 @@ bool new_upload_region() {
                 rt::memory::note_title_allocation(g_upload_base, g_upload_region, rt::memory::Owner::layer);
                 return true;
             }
-            VirtualFree(p, 0, MEM_RELEASE);
+            rt::os::vm::release(p);
         }
     }
     // The highest free range in [floor, top), found by walking the address space.
@@ -496,7 +497,7 @@ bool new_upload_region() {
     // of referenced title memory (sync_title_arena), above it through the window's CPU pages (sp71: a range the
     // walk below reported free could not be allocated, as Wine keeps reserved areas it shows as free).
     for (const std::size_t want : {std::size_t(16) << 20, std::size_t(4) << 20, std::size_t(1) << 20}) {
-        void* p = VirtualAlloc(nullptr, want, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        void* p = rt::os::vm::allocate(nullptr, want, rt::os::vm::kReadWrite);
         if (!p) continue;
         const auto at = reinterpret_cast<std::uint64_t>(p);
         if (at >= 0x10000 && at + want <= state->window.size) {
@@ -504,7 +505,7 @@ bool new_upload_region() {
             g_upload_region = want;
             break;
         }
-        VirtualFree(p, 0, MEM_RELEASE);
+        rt::os::vm::release(p);
     }
     // Smaller regions where the space is fragmented (sp68: no free 64 MiB below 4 GiB either); the BVH
     // builder asks for count * 40 bytes.
@@ -515,7 +516,7 @@ bool new_upload_region() {
         if (!at) at = highest_free(0x10000ull, std::min<std::uint64_t>(state->arena.size, 0x100000000ull), want);
         if (!at) continue;
         g_upload_base = static_cast<std::uint8_t*>(
-            VirtualAlloc(reinterpret_cast<void*>(at), want, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            rt::os::vm::allocate(reinterpret_cast<void*>(at), want, rt::os::vm::kReadWrite));
         if (g_upload_base) {
             g_upload_region = want;
             break;
@@ -678,7 +679,7 @@ void slab_selftest() {
     using namespace bootytrap::title_memory;
     for (const Placement p : {Placement::vram, Placement::gtt}) {
         const auto pages = g_slabs.allocate(p, kPage);
-        auto* region = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4 * kPage, MEM_RESERVE, PAGE_NOACCESS));
+        auto* region = static_cast<std::uint8_t*>(rt::os::vm::reserve(nullptr, 4 * kPage));
         auto* a = pages && region ? static_cast<volatile std::uint32_t*>(g_slabs.map(*pages, 0, kPage, region)) : nullptr;
         auto* b = a ? static_cast<volatile std::uint32_t*>(g_slabs.map(*pages, 0, kPage, region + 2 * kPage)) : nullptr;
         bool ok = a && b;
@@ -723,15 +724,15 @@ void slab_selftest() {
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         return at == ~0ull ? 0.0 : s * 1e9 / double(kSteps);
     };
-    if (auto* ram = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kChaseBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))) {
+    if (auto* ram = static_cast<std::uint8_t*>(rt::os::vm::allocate(nullptr, kChaseBytes, rt::os::vm::kReadWrite))) {
         std::memset(ram, 1, kBytes);
         BT_INFO("title memory", "CPU read speed: ordinary RAM %.0f MiB/s\n", rate(ram));
         BT_INFO("title memory", "CPU random read: ordinary RAM %.1f ns per read\n", chase(ram));
-        VirtualFree(ram, 0, MEM_RELEASE);
+        rt::os::vm::release(ram);
     }
     {
         const auto pages = g_slabs.allocate(Placement::gtt, kChaseBytes);
-        auto* region = pages ? static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kChaseBytes, MEM_RESERVE, PAGE_NOACCESS)) : nullptr;
+        auto* region = pages ? static_cast<std::uint8_t*>(rt::os::vm::reserve(nullptr, kChaseBytes)) : nullptr;
         if (auto* m = region ? static_cast<std::uint8_t*>(g_slabs.map(*pages, 0, kChaseBytes, region)) : nullptr) {
             BT_INFO("title memory", "CPU random read: GTT slab %.1f ns per read\n", chase(m));
             g_slabs.unmap(pages->memory, m, kChaseBytes);
@@ -740,7 +741,7 @@ void slab_selftest() {
     }
     for (const Placement p : {Placement::vram, Placement::gtt}) {
         const auto pages = g_slabs.allocate(p, kBytes);
-        auto* region = pages ? static_cast<std::uint8_t*>(VirtualAlloc(nullptr, kBytes, MEM_RESERVE, PAGE_NOACCESS)) : nullptr;
+        auto* region = pages ? static_cast<std::uint8_t*>(rt::os::vm::reserve(nullptr, kBytes)) : nullptr;
         auto* m = region ? static_cast<std::uint8_t*>(g_slabs.map(*pages, 0, kBytes, region)) : nullptr;
         if (m) {
             std::memset(m, 1, kBytes);

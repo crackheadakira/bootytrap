@@ -4,6 +4,7 @@
 // info, CPU texture copies (WriteToSubresource/ReadFromSubresource), query heaps, a few feature queries. Everything else is a
 // generated stub that reports itself once. See docs/d3d12_vulkan.md section 4.1/4.2 for what each answer means and
 // what is still open.
+#include "os/vm.h"
 #include "d3d12/vk/device.h"
 
 namespace rt::d3d12 {
@@ -637,7 +638,7 @@ bool Device::create_arena() {
         const std::uint32_t type =
             bootytrap::first_memory_type(state_.memory, usable, host, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         void* reserved = type == UINT32_MAX ? nullptr
-                                            : VirtualAlloc(nullptr, SIZE_T(info.size), MEM_RESERVE, PAGE_NOACCESS);
+                                            : rt::os::vm::reserve(nullptr, SIZE_T(info.size));
         if (reserved) {
             arena.lazy = true;
             arena.memory_type = type;
@@ -664,7 +665,7 @@ bool Device::create_arena() {
                         static_cast<unsigned long long>(arena.size >> 20));
                 return true;
             }
-            VirtualFree(reserved, 0, MEM_RELEASE);
+            rt::os::vm::release(reserved);
             arena.lazy = false;
             arena.mapped = nullptr;
             arena.chunks.clear();

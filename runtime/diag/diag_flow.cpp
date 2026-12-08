@@ -7,6 +7,7 @@
 // its seventh and later ones from the caller's stack, which the thunk's frame hides: none of the imported Bink
 // functions or the runtime methods seen so far takes that many.
 
+#include "os/vm.h"
 #include "diag/diag_log.h"
 #include "core/switches.h"
 
@@ -120,10 +121,8 @@ void install_bink_hooks(std::uint8_t* base) {
             const auto* by_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
             g_bink[hooked].name = reinterpret_cast<const char*>(by_name->Name);
             g_bink[hooked].real = reinterpret_cast<Fn6>(iat->u1.Function);
-            DWORD old = 0;
-            VirtualProtect(&iat->u1.Function, 8, PAGE_READWRITE, &old);
-            iat->u1.Function = reinterpret_cast<ULONGLONG>(kBinkThunks[hooked]);
-            VirtualProtect(&iat->u1.Function, 8, old, &old);
+            const auto thunk = reinterpret_cast<ULONGLONG>(kBinkThunks[hooked]);
+            rt::os::vm::patch_code(&iat->u1.Function, &thunk, sizeof(thunk));
             ++hooked;
         }
     }
@@ -275,10 +274,8 @@ void install_bvh_overlap_hooks(std::uint8_t* base) {
                 wrapper = reinterpret_cast<void*>(&bvh_rehydrate);
             }
             if (!wrapper) continue;
-            DWORD old = 0;
-            VirtualProtect(&iat->u1.Function, 8, PAGE_READWRITE, &old);
-            iat->u1.Function = reinterpret_cast<ULONGLONG>(wrapper);
-            VirtualProtect(&iat->u1.Function, 8, old, &old);
+            const auto to = reinterpret_cast<ULONGLONG>(wrapper);
+            rt::os::vm::patch_code(&iat->u1.Function, &to, sizeof(to));
             ++hooked;
         }
     }
