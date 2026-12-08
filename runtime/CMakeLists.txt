@@ -171,7 +171,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     diag/diag_flow.cpp
     diag/wait_census.cpp
     core/pe_loader.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
     platform/file_system.cpp
     platform/winhttp_offline.cpp
     memory/xmem.cpp
@@ -286,7 +286,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   if(D3D12_LIBRARY)
     add_executable(root_sig_test
       test/root_sig_test.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
       d3d12/xs/d3d12_xs.cpp
       ${BT_XS_DEVICE_SOURCES}
     )
@@ -310,7 +310,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     if(DXGI_LIBRARY)
       add_executable(device_proxy_test
         test/device_proxy_test.cpp
-        platform/registry.cpp
+        platform/registry.cpp core/shims.cpp
         d3d12/xs/d3d12_xs.cpp
         ${BT_XS_DEVICE_SOURCES}
       )
@@ -338,7 +338,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   add_executable(xmem_test
     test/xmem_test.cpp
     memory/xmem.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
   )
   target_include_directories(xmem_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xmem_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -350,7 +350,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   add_executable(process_cmdline_test
     test/process_cmdline_test.cpp
     core/process.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
   )
   target_include_directories(process_cmdline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(process_cmdline_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -362,7 +362,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   add_executable(file_system_test
     test/file_system_test.cpp
     platform/file_system.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
   )
   target_include_directories(file_system_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(file_system_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -376,7 +376,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     test/dstorage_test.cpp
     platform/dstorage.cpp
     platform/file_system.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
   )
   target_include_directories(dstorage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(dstorage_test PRIVATE bootytrap_zlib)
@@ -387,7 +387,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # BOOTYTRAP_SKIP_INT3 (diag/startup_trace.h): its own executable, the variable is read once per process.
   add_executable(int3_skip_test
     test/int3_skip_test.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
   )
   target_include_directories(int3_skip_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(int3_skip_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -398,7 +398,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   add_executable(winhttp_offline_test
     test/winhttp_offline_test.cpp
     platform/winhttp_offline.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
   )
   target_include_directories(winhttp_offline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(winhttp_offline_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -431,7 +431,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/xgameruntime_store.cpp
     platform/xgameruntime_offline.cpp
     core/library_loader.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
     platform/file_system.cpp
   )
   target_include_directories(xgameruntime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -449,7 +449,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/xgameruntime_store.cpp
     platform/xgameruntime_offline.cpp
     core/library_loader.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
     platform/file_system.cpp
   )
   target_include_directories(xgameruntime_user_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -467,7 +467,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/xgameruntime_store.cpp
     platform/xgameruntime_offline.cpp
     core/library_loader.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
     platform/file_system.cpp
   )
   target_include_directories(xgameruntime_gamesave_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -485,7 +485,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/xgameruntime_store.cpp
     platform/xgameruntime_offline.cpp
     core/library_loader.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
     platform/file_system.cpp
   )
   target_include_directories(xgameruntime_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -503,7 +503,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/xgameruntime_store.cpp
     platform/xgameruntime_offline.cpp
     core/library_loader.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
     platform/file_system.cpp
   )
   target_include_directories(xgameruntime_offline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -549,9 +549,9 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     target_link_libraries(bootytrap PRIVATE SDL3::SDL3-static)
 
     # GameInput through the shim registry on SDL virtual joysticks: no controller, no game data.
-    add_executable(gameinput_test test/gameinput_test.cpp platform/gameinput.cpp platform/registry.cpp)
+    add_executable(gameinput_test test/gameinput_test.cpp platform/gameinput.cpp platform/registry.cpp core/shims.cpp)
     # gameinput_probe: the same shim on a real controller, run by hand (not a CTest).
-    add_executable(gameinput_probe test/gameinput_probe.cpp platform/gameinput.cpp platform/registry.cpp)
+    add_executable(gameinput_probe test/gameinput_probe.cpp platform/gameinput.cpp platform/registry.cpp core/shims.cpp)
     foreach(_gi gameinput_test gameinput_probe)
       target_include_directories(${_gi} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
       target_compile_definitions(${_gi} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -586,8 +586,39 @@ elseif(NOT WIN32)
     add_dependencies(bootytrap_host bootytrap_host_build)
     target_link_libraries(bootytrap_host INTERFACE dl pthread m)
 
-    add_executable(bootytrap core/main_native.cpp)
-    target_link_libraries(bootytrap PRIVATE bootytrap_host)
+    # The Windows types and the D3D12/DXGI declarations (os/win32_types.h): DirectX-Headers for D3D12, Wine's DXGI IDL
+    # turned into headers with widl, both over os/native/include's Win64-ABI stubs.
+    include(FetchContent)
+    FetchContent_Declare(directx_headers
+      URL https://github.com/microsoft/DirectX-Headers/archive/refs/tags/v1.721.2.tar.gz
+      URL_HASH SHA256=b736c311057f2b426eb465d4e7867da4eb4e76d69be27f45bfa359189f97c0b0
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      SOURCE_SUBDIR headers-only)  # the headers alone: its own CMakeLists stays out of the build
+    FetchContent_MakeAvailable(directx_headers)
+    find_program(BOOTYTRAP_WIDL widl REQUIRED)
+    find_path(BOOTYTRAP_WINE_IDL dxgi1_6.idl PATHS /usr/include/wine/windows REQUIRED)
+    set(BOOTYTRAP_DXGI_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/dxgi-headers")
+    file(MAKE_DIRECTORY "${BOOTYTRAP_DXGI_GENERATED}")
+    set(_dxgi_headers)
+    foreach(_idl dxgitype dxgi dxgi1_2 dxgi1_3 dxgi1_4 dxgi1_5 dxgi1_6)
+      add_custom_command(OUTPUT "${BOOTYTRAP_DXGI_GENERATED}/${_idl}.h"
+        COMMAND "${BOOTYTRAP_WIDL}" -h -o "${BOOTYTRAP_DXGI_GENERATED}/${_idl}.h" -I "${BOOTYTRAP_WINE_IDL}"
+                "${BOOTYTRAP_WINE_IDL}/${_idl}.idl"
+        DEPENDS "${BOOTYTRAP_WINE_IDL}/${_idl}.idl" VERBATIM)
+      list(APPEND _dxgi_headers "${BOOTYTRAP_DXGI_GENERATED}/${_idl}.h")
+    endforeach()
+    add_custom_target(bootytrap_dxgi_headers DEPENDS ${_dxgi_headers})
+    add_library(bootytrap_win32 INTERFACE)
+    target_include_directories(bootytrap_win32 INTERFACE
+      "${CMAKE_CURRENT_SOURCE_DIR}/os/native/include"
+      "${directx_headers_SOURCE_DIR}/include/directx"
+      "${directx_headers_SOURCE_DIR}/include/dxguids"
+      "${BOOTYTRAP_DXGI_GENERATED}")
+    add_dependencies(bootytrap_win32 bootytrap_dxgi_headers)
+
+    add_executable(bootytrap core/main_native.cpp core/shims.cpp os/native/headers.cpp)
+    target_include_directories(bootytrap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(bootytrap PRIVATE bootytrap_host bootytrap_win32)
   else()
     message(STATUS "bootytrap is built for Windows (run under Wine); -DBOOTYTRAP_NATIVE=ON builds the native one")
   endif()
@@ -597,7 +628,7 @@ include(CTest)
 if(BUILD_TESTING)
   if(TARGET bootytrap_audio)
     add_executable(audio_shims_test test/audio_shims_test.cpp
-      platform/acphal.cpp platform/xapu_chad.cpp platform/registry.cpp)
+      platform/acphal.cpp platform/xapu_chad.cpp platform/registry.cpp core/shims.cpp)
     target_compile_definitions(audio_shims_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(audio_shims_test PRIVATE bootytrap_audio)
     add_test(NAME audio_shims COMMAND audio_shims_test)
@@ -655,7 +686,7 @@ if(BUILD_TESTING)
     add_executable(loader_test
       test/loader_test.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
     )
     target_compile_definitions(loader_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     target_compile_options(loader_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
@@ -690,7 +721,7 @@ if(BUILD_TESTING)
       MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     )
 
-    add_executable(module_names_test test/module_names_test.cpp core/pe_loader.cpp platform/registry.cpp)
+    add_executable(module_names_test test/module_names_test.cpp core/pe_loader.cpp platform/registry.cpp core/shims.cpp)
     target_include_directories(module_names_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(module_names_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_compile_options(module_names_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
@@ -723,7 +754,7 @@ if(BUILD_TESTING)
     add_executable(pe_loader_test
       test/pe_loader_test.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
       memory/xmem.cpp
       d3d12/xs/d3d12_xs.cpp
       ${BT_XS_DEVICE_SOURCES}
@@ -839,7 +870,7 @@ if(BUILD_TESTING)
     add_executable(test_pe_loader_bounds
       test/test_pe_loader_bounds.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
       memory/xmem.cpp
       d3d12/xs/d3d12_xs.cpp
       ${BT_XS_DEVICE_SOURCES}
@@ -885,7 +916,7 @@ if(BUILD_TESTING)
     add_executable(loader_tls_test
       test/loader_tls_test.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
     )
     target_include_directories(loader_tls_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}
@@ -910,7 +941,7 @@ if(BUILD_TESTING)
     add_executable(loader_tls_index0_test
       test/loader_tls_index0_test.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
     )
     target_include_directories(loader_tls_index0_test PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}
@@ -968,7 +999,7 @@ if(BUILD_TESTING)
       test/dll_thread_calls_test.cpp
       core/pe_loader.cpp
       core/library_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
       memory/xmem.cpp
     )
     target_include_directories(dll_thread_calls_test PRIVATE
@@ -1002,7 +1033,7 @@ if(BUILD_TESTING)
       add_executable(gameinput_host_test
         test/gameinput_host_test.cpp
         core/pe_loader.cpp
-        platform/registry.cpp
+        platform/registry.cpp core/shims.cpp
       )
       target_include_directories(gameinput_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
       target_compile_definitions(gameinput_host_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -1017,7 +1048,7 @@ if(BUILD_TESTING)
     add_executable(unimplemented_policy_test
       test/unimplemented_policy_test.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
     )
     # The register-preservation check needs a caller that sets rbx/rbp/rdi/rsi/r12-r15 and xmm6-15, which MSVC x64
     # cannot do inline: test/fixtures/abi_probe.asm (MASM). Without ml64 the rest of the test still runs.
@@ -1045,7 +1076,7 @@ if(BUILD_TESTING)
     add_executable(startup_trace_test
       test/startup_trace_test.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
     )
     target_include_directories(startup_trace_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(startup_trace_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
@@ -1105,7 +1136,7 @@ if(BUILD_TESTING)
     add_executable(bink_decode_test
       test/bink_decode_test.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
       memory/xmem.cpp
     )
     target_compile_definitions(bink_decode_test PRIVATE
@@ -1122,7 +1153,7 @@ if(BUILD_TESTING)
     add_executable(bink_abi_test
       test/bink_abi_test.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
       memory/xmem.cpp
     )
     target_compile_definitions(bink_abi_test PRIVATE
@@ -1139,7 +1170,7 @@ if(BUILD_TESTING)
     add_executable(bink_play
       test/bink_play.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
       memory/xmem.cpp
     )
     target_compile_definitions(bink_play PRIVATE
@@ -1156,7 +1187,7 @@ if(BUILD_TESTING)
       add_executable(fsr_dispatch_test
         test/fsr_dispatch_test.cpp
         core/pe_loader.cpp
-        platform/registry.cpp
+        platform/registry.cpp core/shims.cpp
         memory/xmem.cpp
         d3d12/xs/d3d12_xs.cpp
         ${BT_XS_DEVICE_SOURCES}
@@ -1173,7 +1204,7 @@ if(BUILD_TESTING)
       add_executable(bvh_builder_test
         test/bvh_builder_test.cpp
         core/pe_loader.cpp
-        platform/registry.cpp
+        platform/registry.cpp core/shims.cpp
         memory/xmem.cpp
         d3d12/xs/d3d12_xs.cpp
         ${BT_XS_DEVICE_SOURCES}
@@ -1191,7 +1222,7 @@ if(BUILD_TESTING)
     add_executable(bink_audio_test
       test/bink_audio_test.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
       memory/xmem.cpp
     )
     target_compile_definitions(bink_audio_test PRIVATE
@@ -1376,7 +1407,7 @@ if(BOOTYTRAP_D3D12_SHIM_TESTS)
   add_executable(d3d12_xs_root_signature_test
     test/d3d12_xs_root_signature_test.cpp
     d3d12/xs/d3d12_xs.cpp
-    platform/registry.cpp
+    platform/registry.cpp core/shims.cpp
     ${BT_XS_DEVICE_SOURCES}
   )
   target_include_directories(d3d12_xs_root_signature_test PRIVATE shims)
@@ -2329,7 +2360,7 @@ if(TARGET Vulkan::Headers)
     add_executable(d3d12_boot_movie_test
       test/d3d12_boot_movie_test.cpp
       core/pe_loader.cpp
-      platform/registry.cpp
+      platform/registry.cpp core/shims.cpp
       memory/xmem.cpp
     )
     target_link_libraries(d3d12_boot_movie_test PRIVATE bootytrap_d3d12_com user32 psapi)

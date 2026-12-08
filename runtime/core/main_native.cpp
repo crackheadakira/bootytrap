@@ -5,12 +5,15 @@
 // Without --execute it maps the executable and the DLLs it ships, binds every import (Bootytrap's shims first, then
 // larp-win32-linux, then the title's DLLs) and prints what is missing: the list the native port works through.
 // --execute then runs the entry point; a call to a missing import stops the run with its name, or returns 0 with
-// --return-zero. No shim is compiled into the native build yet (docs/native_linux.md, step 6).
+// --return-zero. The shims join the native build as they are ported (docs/native_linux.md, step 6); the registry
+// (core/shims.cpp) is asked first for every import.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
+
+#include "core/shims.h"
 
 extern "C" {
 using ShimFind = const void* (*)(const char* dll, const char* name);
@@ -21,6 +24,9 @@ std::int64_t bt_host_run();
 }
 
 namespace {
+
+// The host's callback: the registry's address for `dll!name` (`dll` comes lower-case), or null.
+const void* find_shim(const char* dll, const char* name) { return rt::shims::find(dll, name); }
 
 int usage() {
     std::fprintf(stderr, "usage: bootytrap --run <exe> [--game-dir DIR] [--cache DIR] [--execute] [--return-zero]\n");
@@ -45,7 +51,7 @@ int main(int argc, char** argv) {
     if (game_dir.empty()) game_dir = exe.parent_path();
     if (cache_dir.empty()) cache_dir = std::filesystem::temp_directory_path() / "bootytrap-native";
 
-    bt_host_set_shims(nullptr);
+    bt_host_set_shims(&find_shim);
     if (!bt_host_load(exe.c_str(), game_dir.c_str(), cache_dir.c_str())) return 1;
     const std::int64_t missing = bt_host_bind(trap ? 1 : 0);
     if (missing < 0) return 1;

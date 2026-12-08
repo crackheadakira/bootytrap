@@ -1,12 +1,14 @@
 #pragma once
-// UTF-8 and wide-string conversion without the Win32 code-page calls. Wide strings are UTF-16 where wchar_t is 2 bytes
-// (Windows) and UTF-32 where it is 4. Invalid input becomes U+FFFD, as MultiByteToWideChar and WideCharToMultiByte
+// UTF-8 and wide-string conversion without the Win32 code-page calls. Wide strings are the title's (os/wide.h: UTF-16,
+// wchar_t on Windows, char16_t natively). Invalid input becomes U+FFFD, as MultiByteToWideChar and WideCharToMultiByte
 // (CP_UTF8, no flags) answer.
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+
+#include "os/wide.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -19,9 +21,9 @@ namespace text_detail {
 constexpr char32_t kReplacement = 0xFFFD;
 
 // Next code point of a wide string; advances i.
-inline char32_t next(std::wstring_view w, std::size_t& i) {
+inline char32_t next(wstring_view w, std::size_t& i) {
     const char32_t c = char32_t(w[i++]);
-    if constexpr (sizeof(wchar_t) == 2) {
+    if constexpr (sizeof(wchar) == 2) {
         if (c >= 0xD800 && c <= 0xDBFF) {
             if (i < w.size() && char32_t(w[i]) >= 0xDC00 && char32_t(w[i]) <= 0xDFFF)
                 return 0x10000 + ((c - 0xD800) << 10) + (char32_t(w[i++]) - 0xDC00);
@@ -76,21 +78,21 @@ inline char32_t next(std::string_view s, std::size_t& i) {
     return v;
 }
 
-inline void put_wide(char32_t c, std::wstring& out) {
-    if constexpr (sizeof(wchar_t) == 2) {
+inline void put_wide(char32_t c, wstring& out) {
+    if constexpr (sizeof(wchar) == 2) {
         if (c >= 0x10000) {
             c -= 0x10000;
-            out.push_back(wchar_t(0xD800 + (c >> 10)));
-            out.push_back(wchar_t(0xDC00 + (c & 0x3FF)));
+            out.push_back(wchar(0xD800 + (c >> 10)));
+            out.push_back(wchar(0xDC00 + (c & 0x3FF)));
             return;
         }
     }
-    out.push_back(wchar_t(c));
+    out.push_back(wchar(c));
 }
 
 }  // namespace text_detail
 
-inline std::string utf8(std::wstring_view w) {
+inline std::string utf8(wstring_view w) {
     std::string out;
     out.reserve(w.size());
     for (std::size_t i = 0; i < w.size();) {
@@ -102,10 +104,10 @@ inline std::string utf8(std::wstring_view w) {
     return out;
 }
 
-inline std::string utf8(const wchar_t* w) { return w ? utf8(std::wstring_view(w)) : std::string(); }
+inline std::string utf8(const wchar* w) { return w ? utf8(wstring_view(w)) : std::string(); }
 
-inline std::wstring wide(std::string_view s) {
-    std::wstring out;
+inline wstring wide(std::string_view s) {
+    wstring out;
     out.reserve(s.size());
     for (std::size_t i = 0; i < s.size();) text_detail::put_wide(text_detail::next(s, i), out);
     return out;
@@ -113,11 +115,11 @@ inline std::wstring wide(std::string_view s) {
 
 // Writes the UTF-8 of a null-terminated wide string into out[cap], always null-terminated (cap > 0); a code point
 // that does not fit whole is left out with everything after it. Returns the bytes written, without the null.
-inline std::size_t utf8_into(const wchar_t* w, char* out, std::size_t cap) {
+inline std::size_t utf8_into(const wchar* w, char* out, std::size_t cap) {
     if (!out || cap == 0) return 0;
     std::size_t n = 0;
     if (w) {
-        const std::wstring_view v(w);
+        const wstring_view v(w);
         for (std::size_t i = 0; i < v.size();) {
             const char32_t c = text_detail::next(v, i);
             const std::size_t len = std::size_t(text_detail::utf8_length(c));
@@ -131,7 +133,7 @@ inline std::size_t utf8_into(const wchar_t* w, char* out, std::size_t cap) {
 }
 
 // The title's ANSI code page (the "A" functions' strings): the Windows code page under Wine, UTF-8 natively.
-inline std::string ansi(std::wstring_view w) {
+inline std::string ansi(wstring_view w) {
 #if defined(_WIN32)
     if (w.empty()) return {};
     const int n = WideCharToMultiByte(CP_ACP, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
@@ -143,11 +145,11 @@ inline std::string ansi(std::wstring_view w) {
 #endif
 }
 
-inline std::wstring wide_from_ansi(std::string_view s) {
+inline wstring wide_from_ansi(std::string_view s) {
 #if defined(_WIN32)
     if (s.empty()) return {};
     const int n = MultiByteToWideChar(CP_ACP, 0, s.data(), int(s.size()), nullptr, 0);
-    std::wstring out(std::size_t(n > 0 ? n : 0), L'\0');
+    wstring out(std::size_t(n > 0 ? n : 0), L'\0');
     if (n > 0) MultiByteToWideChar(CP_ACP, 0, s.data(), int(s.size()), out.data(), n);
     return out;
 #else

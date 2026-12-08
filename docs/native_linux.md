@@ -100,6 +100,11 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
      DLLs, 38 missing; the DLLs 4 more. All 42 are Bootytrap's console shims: `xmem` 18, `AcpHal` 9, `xapu` 5,
      `chad` 5, `d3d12_xs` 5, `xg_xs` 2, `XCRDAPI!DStorageGetFactory`, `GameInput!#1`. Executed, the CRT start-up and
      the game's initialisation run natively up to the first console call, `d3d12_xs!D3D12ConfigureVirtualMemoryX`.
-   - Next: 6b (foundation headers, the shim registry asked first), then the shims in the order they are called.
+   - 6b, done 2026-12-09: the shim registry's table is portable (`core/shims.cpp`) and the native host asks it first.
+     Native headers: DirectX-Headers v1.721.2 for D3D12 (fetched, pinned by hash); DXGI generated at build time with
+     `widl` from Wine's `dxgi*.idl`; both over `os/native/include`, DirectX-Headers' Linux stubs with `basetsd.h`
+     changed so COM/`WINAPI`/`__stdcall` are ms_abi and `WCHAR` is 2 bytes. `os/win32_types.h` and `os/wide.h`
+     (`rt::os::wchar`, `RT_W`); `os/text.h` converts over the alias.
+   - Next: 6c, the shims in the order they are called, starting with `d3d12_xs` (`D3D12ConfigureVirtualMemoryX`).
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.
