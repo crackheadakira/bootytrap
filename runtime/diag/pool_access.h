@@ -24,6 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "os/vm.h"
 #include "core/log.h"
 #include "core/shims.h"
 #include "core/switches.h"
@@ -45,7 +46,7 @@ enum class State : std::uint8_t { open, guarded };
 struct Page {
     bool cpu = false, gpu = false;
     State state = State::open;
-    DWORD old = 0;
+    rt::os::vm::Protect old;
     std::chrono::steady_clock::time_point since{};  // when it last became mapped in both views
 };
 
@@ -186,14 +187,11 @@ inline LONG CALLBACK handle_fault(EXCEPTION_POINTERS* info) {
     const auto it = p.pages.find(index);
     if (it == p.pages.end() || it->second.state != State::guarded) {
         // Opened by another thread meanwhile: retried, unless its protection still refuses this access
-        MEMORY_BASIC_INFORMATION m{};
-        if (it == p.pages.end() || !VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof(m)) ||
-            (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-            return EXCEPTION_CONTINUE_SEARCH;
+        const auto m = it == p.pages.end() ? std::nullopt : rt::os::vm::query(reinterpret_cast<void*>(at));
+        if (!m || m->protect.access == rt::os::vm::Access::none || m->protect.guard) return EXCEPTION_CONTINUE_SEARCH;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    DWORD was = 0;
-    VirtualProtect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage, it->second.old, &was);
+    rt::os::vm::protect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage, it->second.old);
     it->second.state = State::open;
     Site* site = nullptr;
     if (w.rva) {
@@ -293,8 +291,8 @@ inline void sweep(Pool& p) {
         // violation as its crash) exists, and a handler added later runs ahead of it
         static const bool handler = AddVectoredExceptionHandler(1, &handle_fault) != nullptr;
         (void)handler;
-        if (VirtualProtect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage, PAGE_NOACCESS,
-                           &page.old)) {
+        if (rt::os::vm::protect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage,
+                                rt::os::vm::kNoAccess, &page.old)) {
             page.state = State::guarded;
             ++p.guards;
         }
@@ -352,8 +350,7 @@ inline void unguard(const void* address, std::size_t size) {
     for (std::uintptr_t va = std::max(begin, cpu) & ~(kPage - 1); va < std::min(begin + size, cpu + view); va += kPage) {
         const auto it = p.pages.find(std::uint32_t((va - cpu) / kPage));
         if (it == p.pages.end() || it->second.state != State::guarded) continue;
-        DWORD was = 0;
-        VirtualProtect(reinterpret_cast<void*>(va), kPage, it->second.old, &was);
+        rt::os::vm::protect(reinterpret_cast<void*>(va), kPage, it->second.old);
         it->second.state = State::open;
         p.self_writes += 1;
     }

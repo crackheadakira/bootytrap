@@ -80,9 +80,11 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
    2026-12-08: an SDL window actor (`runtime/os/window.{h,cpp}`) owns the game window and serves the title's seven
    window imports (`platform/window_shim.cpp`), keys, relative mouse, displays and the HDR white level (built, not
    yet run in HDR). user32 is left only for windows the runtime did not make (a test's HWND, DXGI's probe window).
-4. **`rt::os::vm` (A4):**
-   - callers move onto it with the Win32 backend first;
-   - the POSIX backend comes later, with the native build.
+4. **`rt::os::vm` (A4):** done 2026-12-08 (`runtime/os/vm.h`, Windows backend). The runtime's own memory, code
+   patching (`patch_code`), queries (`query` → `Region`), xmem's placeholders and sections, and the four fault trackers
+   use the portable calls; the title's own `VirtualAlloc`/`VirtualFree`/`XMemVirtualQuery`/write-watch calls keep
+   their Win32 words through `vm::win32`, which natively becomes larp-win32-linux's functions of the same names.
+   Left: `core/base_reservation.h` (step 6) and the PE sampler (step 8).
 5. **`rt::os::fault` (A6):** the vectored-handler abstraction with a CONTEXT view; `__try` sites become explicit
    probes (`rt::os::readable`-style).
 6. **Native target (A7 + B + C):**

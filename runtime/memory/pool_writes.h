@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "os/vm.h"
 #include "core/log.h"
 #include "core/switches.h"
 #include "memory/xmem_gpu.h"
@@ -38,7 +39,7 @@ inline constexpr std::uintptr_t kCpuViewRva = 0x9e1dac0, kViewSizeRva = 0x9e1dac
 
 struct Page {
     bool cpu = false, gpu = false, guarded = false;
-    DWORD old = 0;
+    rt::os::vm::Protect old;
 };
 
 // View pages a copied title texture reads (texture_range): only those need their CPU writes seen. A texture sampled in
@@ -96,14 +97,12 @@ inline LONG CALLBACK handle_fault(EXCEPTION_POINTERS* info) {
     if (it == p.pages.end()) return EXCEPTION_CONTINUE_SEARCH;
     if (!it->second.guarded) {
         // Opened by another thread meanwhile: retried, unless its protection still refuses the write
-        MEMORY_BASIC_INFORMATION m{};
-        if (!VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof(m)) || m.Protect == PAGE_READONLY ||
-            (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        const auto m = rt::os::vm::query(reinterpret_cast<void*>(at));
+        if (!m || m->protect == rt::os::vm::kRead || m->protect.access == rt::os::vm::Access::none || m->protect.guard)
             return EXCEPTION_CONTINUE_SEARCH;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    DWORD was = 0;
-    VirtualProtect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage, it->second.old, &was);
+    rt::os::vm::protect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage, it->second.old);
     it->second.guarded = false;
     p.written.push_back(index);
     if (p.write_faults.fetch_add(1, std::memory_order_relaxed) == 0)
@@ -119,7 +118,8 @@ inline void guard_locked(std::uintptr_t cpu, std::uint32_t index, Page& page) {
     static const bool handler = AddVectoredExceptionHandler(1, &handle_fault) != nullptr;
     (void)handler;
     if (page.guarded) return;
-    if (VirtualProtect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage, PAGE_READONLY, &page.old)) {
+    if (rt::os::vm::protect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage, rt::os::vm::kRead,
+                            &page.old)) {
         page.guarded = true;
         pool().guards.fetch_add(1, std::memory_order_relaxed);
     }
@@ -183,8 +183,7 @@ inline void note(bool cpu_view, std::uintptr_t va, bool mapped) {
     } else {
         page.gpu = mapped;
         if (!mapped && page.cpu && page.guarded) {  // the GPU no longer reads it: the CPU writes it freely
-            DWORD was = 0;
-            VirtualProtect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage, page.old, &was);
+            rt::os::vm::protect(reinterpret_cast<void*>(cpu + std::uintptr_t(index) * kPage), kPage, page.old);
             page.guarded = false;
         }
     }
@@ -206,8 +205,7 @@ inline void open_for_write(const void* address, std::size_t bytes) {
          va += kPage) {
         const auto it = p.pages.find(std::uint32_t((va - cpu) / kPage));
         if (it == p.pages.end() || !it->second.guarded) continue;
-        DWORD was = 0;
-        VirtualProtect(reinterpret_cast<void*>(va), kPage, it->second.old, &was);
+        rt::os::vm::protect(reinterpret_cast<void*>(va), kPage, it->second.old);
         it->second.guarded = false;
         p.written.push_back(it->first);
         p.opened.fetch_add(1, std::memory_order_relaxed);

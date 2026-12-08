@@ -30,6 +30,7 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+#include "os/vm.h"
 #include "core/log.h"
 #include "core/switches.h"
 
@@ -82,8 +83,8 @@ inline LONG CALLBACK handle_fault(EXCEPTION_POINTERS* info) {
     }
     if (!ours) return EXCEPTION_CONTINUE_SEARCH;
     if (guarded) {
-        DWORD old = 0;
-        VirtualProtect(reinterpret_cast<void*>(address & ~(std::uintptr_t(kPage) - 1)), kPage, PAGE_READWRITE, &old);
+        rt::os::vm::protect(reinterpret_cast<void*>(address & ~(std::uintptr_t(kPage) - 1)), kPage,
+                            rt::os::vm::kReadWrite);
     }
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -169,22 +170,19 @@ bool sync(Cursor& c, std::uintptr_t from, std::uintptr_t to, Copy&& copy, std::u
             g.guarded[q].store(1, std::memory_order_release);
             ++q;
         }
-        DWORD old = 0;
-        if (!VirtualProtect(reinterpret_cast<void*>(g.base + p * kPage), (q - p) * kPage, PAGE_READONLY, &old)) {
+        if (!rt::os::vm::protect(reinterpret_cast<void*>(g.base + p * kPage), (q - p) * kPage, rt::os::vm::kRead)) {
             // Memory whose protection cannot change (the title's own GPU allocations, say) never faults on a write,
             // so a copy here would be the last one: such pages are copied every time instead, as excluded ones.
             const DWORD error = GetLastError();
-            MEMORY_BASIC_INFORMATION mbi{};
-            VirtualQuery(reinterpret_cast<void*>(g.base + p * kPage), &mbi, sizeof(mbi));
-            BT_WARN_FIRST(4, "write tracker", "pages at %p (+%zu) cannot be made read-only (error %lu, "
-                                  "protect 0x%lx, type 0x%lx); they are copied at every sync\n",
-                                  reinterpret_cast<void*>(g.base + p * kPage), (q - p) * kPage, error, mbi.Protect,
-                                  mbi.Type);
+            const auto region = rt::os::vm::query(reinterpret_cast<void*>(g.base + p * kPage));
+            BT_WARN_FIRST(4, "write tracker", "pages at %p (+%zu) cannot be made read-only (error %lu, %s); they "
+                                  "are copied at every sync\n", reinterpret_cast<void*>(g.base + p * kPage),
+                                  (q - p) * kPage, error, region ? rt::os::vm::describe(*region).c_str() : "no region");
             for (std::size_t i = p; i < q; ++i) {
                 g.guarded[i].store(0, std::memory_order_release);
                 g.excluded[i].store(1, std::memory_order_release);
                 // The failed call may have changed part of the range (it spans several XMem views): undo page by page.
-                VirtualProtect(reinterpret_cast<void*>(g.base + i * kPage), kPage, PAGE_READWRITE, &old);
+                rt::os::vm::protect(reinterpret_cast<void*>(g.base + i * kPage), kPage, rt::os::vm::kReadWrite);
             }
         }
         copy(std::max(from, g.base + p * kPage), std::min(to, g.base + q * kPage));
@@ -213,8 +211,7 @@ inline void exclude(const void* address, std::size_t size) {
             g.excluded[p].store(1, std::memory_order_release);
             if (!g.guarded[p].exchange(0, std::memory_order_acq_rel)) continue;
             g.version[p].fetch_add(1, std::memory_order_acq_rel);
-            DWORD old = 0;
-            VirtualProtect(reinterpret_cast<void*>(g.base + p * kPage), kPage, PAGE_READWRITE, &old);
+            rt::os::vm::protect(reinterpret_cast<void*>(g.base + p * kPage), kPage, rt::os::vm::kReadWrite);
         }
     }
 }
@@ -254,8 +251,7 @@ inline void prepare_write(const void* address, std::size_t size) {
         for (std::size_t p = first; p < last; ++p) {
             if (!g.guarded[p].exchange(0, std::memory_order_acq_rel)) continue;
             g.version[p].fetch_add(1, std::memory_order_acq_rel);
-            DWORD old = 0;
-            VirtualProtect(reinterpret_cast<void*>(g.base + p * kPage), kPage, PAGE_READWRITE, &old);
+            rt::os::vm::protect(reinterpret_cast<void*>(g.base + p * kPage), kPage, rt::os::vm::kReadWrite);
         }
     }
 }

@@ -10,7 +10,6 @@
 #include <cstring>
 #include <optional>
 #include <string>
-#include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -217,6 +216,22 @@ inline void* allocate(void* at, std::size_t size, Protect protect, Flags flags =
     return VirtualAlloc(at, size, MEM_RESERVE | MEM_COMMIT | detail::alloc_flags(flags), detail::to_win32(protect));
 }
 
+// Reserved inside [lowest, highest_end] at a multiple of `alignment` (0: the granularity); null when it does not fit or
+// the system cannot place a reservation (no VirtualAlloc2).
+inline void* reserve_in(std::size_t size, std::uintptr_t lowest, std::uintptr_t highest_end,
+                        std::size_t alignment = 0) {
+    const auto alloc2 = detail::virtual_alloc2();
+    if (!alloc2) return nullptr;
+    MEM_ADDRESS_REQUIREMENTS bounds{};
+    bounds.LowestStartingAddress = reinterpret_cast<void*>(lowest);
+    bounds.HighestEndingAddress = reinterpret_cast<void*>(highest_end);
+    bounds.Alignment = alignment;
+    MEM_EXTENDED_PARAMETER parameter{};
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &bounds;
+    return alloc2(GetCurrentProcess(), nullptr, size, MEM_RESERVE, PAGE_READWRITE, &parameter, 1);
+}
+
 // Reserved at a multiple of `alignment` (a power of two of at least the granularity); null when the system cannot
 // align a reservation (no VirtualAlloc2), so the caller can over-reserve instead.
 inline void* reserve_aligned(std::size_t size, std::size_t alignment, Protect protect, Flags flags = {}) {
@@ -275,7 +290,7 @@ inline bool patch_code(void* at, const void* bytes, std::size_t size) {
 
 // Sections: memory that can be mapped at several addresses at once (the console's physical pages).
 struct Section {
-    HANDLE handle = nullptr;
+    void* handle = nullptr;  // a section (file mapping) handle
     explicit operator bool() const { return handle != nullptr; }
 };
 
@@ -289,7 +304,7 @@ inline void close_section(Section s) {
     if (s.handle) CloseHandle(s.handle);
 }
 
-// A view of `size` bytes from `offset`; `at` null lets the system choose.
+// A view of `size` bytes from `offset` (0: to the section's end); `at` null lets the system choose.
 inline void* map_view(Section s, std::uint64_t offset, std::size_t size, void* at = nullptr,
                       Access access = Access::read_write) {
     const DWORD desired = access == Access::read ? FILE_MAP_READ : FILE_MAP_WRITE;
@@ -340,17 +355,14 @@ inline void* commit_into_placeholder(void* at, std::size_t size, Protect protect
 }
 
 // The pages of a Flags::write_watch allocation written since it was made or last reset (`reset` resets them now).
-// `out` gets their addresses, `page` the unit; false when the range is not watched.
-inline bool written_pages(void* base, std::size_t size, bool reset, std::vector<void*>& out, std::size_t& page) {
-    ULONG_PTR count = ULONG_PTR(out.capacity() ? out.capacity() : size / vm::page_size() + 1);
-    out.resize(count);
+// `pages` gets up to `count` addresses and `count` how many there were; false when the range is not watched.
+inline bool written_pages(void* base, std::size_t size, bool reset, void** pages, std::size_t& count,
+                          std::size_t* page = nullptr) {
+    ULONG_PTR n = count;
     ULONG granule = 0;
-    if (GetWriteWatch(reset ? WRITE_WATCH_FLAG_RESET : 0, base, size, out.data(), &count, &granule) != 0) {
-        out.clear();
-        return false;
-    }
-    out.resize(count);
-    page = granule;
+    if (GetWriteWatch(reset ? WRITE_WATCH_FLAG_RESET : 0, base, size, pages, &n, &granule) != 0) return false;
+    count = n;
+    if (page) *page = granule;
     return true;
 }
 
@@ -366,6 +378,48 @@ inline MemoryStatus memory_status() {
     if (!GlobalMemoryStatusEx(&m)) return {};
     return {m.ullTotalPhys, m.ullAvailPhys};
 }
+
+// The title's own memory calls, with its Win32 words, for the shims that serve them (memory/xmem.cpp): a title asks
+// with VirtualAlloc's flags and expects VirtualAlloc's answers and last errors, so these stay Win32-shaped. Natively
+// they are larp-win32-linux's functions of the same names, which also serve the title's direct imports.
+namespace win32 {
+
+inline void* virtual_alloc(void* at, std::size_t size, std::uint32_t type, std::uint32_t protect) {
+    return VirtualAlloc(at, size, type, protect);
+}
+
+inline bool has_virtual_alloc2() { return detail::virtual_alloc2() != nullptr; }
+
+// VirtualAlloc2 with an alignment requirement; null with the last error set when it fails.
+inline void* virtual_alloc_aligned(std::size_t size, std::size_t alignment, std::uint32_t type, std::uint32_t protect) {
+    const auto alloc2 = detail::virtual_alloc2();
+    if (!alloc2) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return nullptr;
+    }
+    MEM_ADDRESS_REQUIREMENTS requirements{};
+    requirements.Alignment = alignment;
+    MEM_EXTENDED_PARAMETER parameter{};
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &requirements;
+    return alloc2(GetCurrentProcess(), nullptr, size, type, protect, &parameter, 1);
+}
+
+inline bool virtual_free(void* at, std::size_t size, std::uint32_t type) { return VirtualFree(at, size, type) != 0; }
+
+// VirtualQueryEx into a MEMORY_BASIC_INFORMATION; bytes written, 0 on failure.
+inline std::size_t virtual_query(void* process, const void* at, MEMORY_BASIC_INFORMATION& out) {
+    return VirtualQueryEx(process ? process : GetCurrentProcess(), at, &out, sizeof(out));
+}
+
+inline std::uint32_t get_write_watch(std::uint32_t flags, void* base, std::size_t size, void** addresses,
+                                     ULONG_PTR* count, ULONG* granularity) {
+    return GetWriteWatch(flags, base, size, addresses, count, granularity);
+}
+
+inline std::uint32_t reset_write_watch(void* base, std::size_t size) { return ResetWriteWatch(base, size); }
+
+}  // namespace win32
 
 #endif  // _WIN32
 

@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "os/vm.h"
 #include "core/log.h"
 #include "core/shims.h"
 #include "core/overlay_stats.h"
@@ -109,13 +110,14 @@ inline const char* skip_name(int r) {
 struct Page {
     PageState state = kNew;
     std::uint8_t path = 0;  // the path that copied it first
-    DWORD old = 0;          // its protection before the first guard
+    rt::os::vm::Protect old;  // its protection before the first guard
     std::uint64_t copied = 0;
     std::uintptr_t allocation = 0;  // for kSkipForeign: the host allocation it lies in
 };
 
 struct Allocation {
-    DWORD type = 0, protect = 0;
+    rt::os::vm::Type type = rt::os::vm::Type::none;
+    rt::os::vm::Protect protect;
 };
 
 struct Touch {
@@ -187,12 +189,16 @@ inline Who who(const CONTEXT& start) {
 }
 
 // Whether `protect` allows an access of kind `access` (an access violation's first parameter: 0 read, 1 write, 8 run)
-inline bool allows(DWORD protect, ULONG_PTR access) {
-    if (!protect || (protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
-    constexpr DWORD kWrite = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    constexpr DWORD kRun = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if (access == 1) return protect & kWrite;
-    if (access == 8) return protect & kRun;
+inline bool allows(rt::os::vm::Protect protect, ULONG_PTR access) {
+    using rt::os::vm::Access;
+    if (protect.access == Access::none || protect.guard) return false;
+    const Access a = protect.access;
+    if (access == 1)
+        return a == Access::read_write || a == Access::write_copy || a == Access::read_write_execute ||
+               a == Access::execute_write_copy;
+    if (access == 8)
+        return a == Access::execute || a == Access::read_execute || a == Access::read_write_execute ||
+               a == Access::execute_write_copy;
     return true;
 }
 
@@ -209,13 +215,11 @@ inline LONG CALLBACK handle_fault(EXCEPTION_POINTERS* info) {
         // Another thread's fault (or unguard) opened the page between this access and the lock: retried, unless
         // its protection still refuses the access (then it is not this check's fault)
         if (it->second.state != kTouched && it->second.state != kOpenSelf) return EXCEPTION_CONTINUE_SEARCH;
-        MEMORY_BASIC_INFORMATION m{};
-        if (!VirtualQuery(reinterpret_cast<void*>(page), &m, sizeof(m)) || !allows(m.Protect, r->ExceptionInformation[0]))
-            return EXCEPTION_CONTINUE_SEARCH;
+        const auto m = rt::os::vm::query(reinterpret_cast<void*>(page));
+        if (!m || !allows(m->protect, r->ExceptionInformation[0])) return EXCEPTION_CONTINUE_SEARCH;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    DWORD was = 0;
-    VirtualProtect(reinterpret_cast<void*>(page), kPage, it->second.old, &was);
+    rt::os::vm::protect(reinterpret_cast<void*>(page), kPage, it->second.old);
     if (who(*info->ContextRecord) == Who::game) {
         it->second.state = kTouched;
         t.game_faults.fetch_add(1, std::memory_order_relaxed);
@@ -248,8 +252,8 @@ inline void guard(int path, std::uintptr_t src, std::uint64_t bytes) {
                 g.state = kNew;
                 fresh_pages.push_back(page);
             } else if (g.state == kOpenSelf) {
-                DWORD was = 0;
-                if (VirtualProtect(reinterpret_cast<void*>(page), kPage, PAGE_NOACCESS, &was)) g.state = kGuarded;
+                if (rt::os::vm::protect(reinterpret_cast<void*>(page), kPage, rt::os::vm::kNoAccess))
+                    g.state = kGuarded;
             }
         }
     }
@@ -264,10 +268,10 @@ inline void guard(int path, std::uintptr_t src, std::uint64_t bytes) {
                      : write_tracker::watched(page)              ? kSkipWatched
                      : write_tracker::excluded(page)             ? kSkipImported
                                                                  : kGuarded;
-        MEMORY_BASIC_INFORMATION m{};
-        if (verdict[i] == kSkipForeign && VirtualQuery(reinterpret_cast<void*>(page), &m, sizeof(m))) {
-            allocation[i] = reinterpret_cast<std::uintptr_t>(m.AllocationBase);
-            allocation_info[i] = {m.Type, m.AllocationProtect};
+        if (verdict[i] != kSkipForeign) continue;
+        if (const auto m = rt::os::vm::query(reinterpret_cast<void*>(page))) {
+            allocation[i] = m->allocation_base;
+            allocation_info[i] = {m->type, m->allocation_protect};
         }
     }
     const Locked lock(t);
@@ -277,7 +281,8 @@ inline void guard(int path, std::uintptr_t src, std::uint64_t bytes) {
         g.state = verdict[i];
         g.allocation = allocation[i];
         if (allocation[i]) t.foreign.try_emplace(allocation[i], allocation_info[i]);
-        if (g.state == kGuarded && !VirtualProtect(reinterpret_cast<void*>(fresh_pages[i]), kPage, PAGE_NOACCESS, &g.old))
+        if (g.state == kGuarded &&
+            !rt::os::vm::protect(reinterpret_cast<void*>(fresh_pages[i]), kPage, rt::os::vm::kNoAccess, &g.old))
             g.state = kSkipProtect;
     }
 }
@@ -291,8 +296,7 @@ inline void unguard(const void* address, std::size_t size) {
     for (std::uintptr_t page = begin & ~(kPage - 1); page < begin + size; page += kPage) {
         const auto it = t.pages.find(page);
         if (it == t.pages.end() || it->second.state != kGuarded) continue;
-        DWORD was = 0;
-        VirtualProtect(reinterpret_cast<void*>(page), kPage, it->second.old, &was);
+        rt::os::vm::protect(reinterpret_cast<void*>(page), kPage, it->second.old);
         it->second.state = kOpenSelf;
     }
 }
@@ -333,10 +337,8 @@ inline void note_owner(int path, std::uint64_t bytes, std::uintptr_t src) {
         o.lock.unlock_shared();
         bool reserved = false;
         if (!known) {
-            MEMORY_BASIC_INFORMATION m{};
-            base = VirtualQuery(reinterpret_cast<void*>(src), &m, sizeof(m))
-                       ? reinterpret_cast<std::uintptr_t>(m.AllocationBase)
-                       : 0;
+            const auto m = rt::os::vm::query(reinterpret_cast<void*>(src));
+            base = m ? m->allocation_base : 0;
             reserved = rt::memory::query_mapped(src, 1) == 0;
         }
         o.lock.lock();
@@ -486,8 +488,9 @@ inline void report() {
             text += " (not the title's, by allocation:";
             for (std::size_t i = 0; i < top.size() && i < 8; ++i) {
                 const Allocation& a = foreign[top[i].second];
-                std::snprintf(line, sizeof(line), " 0x%llx type 0x%lx protect 0x%lx %.1f MB over %llu pages,",
-                              static_cast<unsigned long long>(top[i].second), a.type, a.protect,
+                std::snprintf(line, sizeof(line), " 0x%llx %s %s %.1f MB over %llu pages,",
+                              static_cast<unsigned long long>(top[i].second), rt::os::vm::name(a.type),
+                              rt::os::vm::name(a.protect).c_str(),
                               top[i].first / 1048576.0,
                               static_cast<unsigned long long>(foreign_pages[p][top[i].second]));
                 text += line;

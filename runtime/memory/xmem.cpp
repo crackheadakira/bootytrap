@@ -9,6 +9,7 @@
 // ASSUMPTION: the attribute word is not decoded by the measured call sites (one passes 0x5e50000). Until a call
 // site shows the alignment/type fields, every block is 64-byte aligned (covers cache lines and SIMD) and a size of
 // zero is rounded up to one byte so the result is a stable, non-null pointer that XMemFree can release.
+#include "os/vm.h"
 #include "diag/bvh_probe.h"
 #include "diag/diag_log.h"
 #include "diag/pool_access.h"
@@ -177,10 +178,9 @@ SIZE_T __stdcall XMemVirtualQuery(HANDLE process, const void* address, void* out
     BT_INFO_FIRST(1, "xmem", "XMemVirtualQuery: fields after MEMORY_BASIC_INFORMATION are unknown; "
                           "the 64-byte output is zero-filled there\n");
 
-    // A null handle means the current process; GetCurrentProcess() is the (HANDLE)-1 pseudo handle.
-    HANDLE target = process ? process : GetCurrentProcess();
+    // A null handle means the current process.
     MEMORY_BASIC_INFORMATION info{};
-    SIZE_T written = VirtualQueryEx(target, address, &info, sizeof(info));
+    const SIZE_T written = rt::os::vm::win32::virtual_query(process, address, info);
     if (!written) return 0;
 
     std::memcpy(out, &info, written < kVirtualQueryOutSize ? written : kVirtualQueryOutSize);
@@ -205,11 +205,8 @@ BOOL __stdcall XMemGetWorkingSetStatistics(uint32_t /*kind*/, void* stats) {
     PROCESS_MEMORY_COUNTERS pmc{};
     if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return FALSE;
 
-    MEMORYSTATUSEX ms{sizeof(ms)};
     uint64_t total_memory = 12ULL * 1024 * 1024 * 1024;
-    if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys != 0) {
-        total_memory = ms.ullTotalPhys;
-    }
+    if (const uint64_t total = rt::os::vm::memory_status().total_physical) total_memory = total;
 
     uint8_t* bytes = static_cast<uint8_t*>(stats);
     std::memset(bytes, 0, 16);
@@ -290,46 +287,13 @@ DWORD host_protection(DWORD protect) {
     return host;
 }
 
-// VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2 (Windows 10 1803 and later; Wine has them too) are looked up
-// rather than imported so the runtime still loads where they are missing. BOOTYTRAP_XMEM_NO_VIRTUALALLOC2 (any value)
-// makes the shim behave as if VirtualAlloc2 were missing, so the test suite runs the fallback below as well
-// (xmem_probe).
-using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
-using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG,
-                                        MEM_EXTENDED_PARAMETER*, ULONG);
-using UnmapViewOfFile2Fn = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
-
-FARPROC kernelbase_proc(const char* name) {
-    HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
-    return kernelbase ? GetProcAddress(kernelbase, name) : nullptr;
-}
-
-VirtualAlloc2Fn virtual_alloc2() {
-    static const VirtualAlloc2Fn fn = []() -> VirtualAlloc2Fn {
-        if (bootytrap::sw::get(bootytrap::sw::XMEM_NO_VIRTUALALLOC2)) return nullptr;
-        return reinterpret_cast<VirtualAlloc2Fn>(reinterpret_cast<void*>(kernelbase_proc("VirtualAlloc2")));
-    }();
-    return fn;
-}
-
-// The physical-page mapper needs VirtualAlloc2 even when BOOTYTRAP_XMEM_NO_VIRTUALALLOC2 hides it from the aligned
-// reservation path: placeholders have no fallback.
-VirtualAlloc2Fn placeholder_alloc2() {
-    static const VirtualAlloc2Fn fn =
-        reinterpret_cast<VirtualAlloc2Fn>(reinterpret_cast<void*>(kernelbase_proc("VirtualAlloc2")));
-    return fn;
-}
-
-MapViewOfFile3Fn map_view_of_file3() {
-    static const MapViewOfFile3Fn fn =
-        reinterpret_cast<MapViewOfFile3Fn>(reinterpret_cast<void*>(kernelbase_proc("MapViewOfFile3")));
-    return fn;
-}
-
-UnmapViewOfFile2Fn unmap_view_of_file2() {
-    static const UnmapViewOfFile2Fn fn =
-        reinterpret_cast<UnmapViewOfFile2Fn>(reinterpret_cast<void*>(kernelbase_proc("UnmapViewOfFile2")));
-    return fn;
+// BOOTYTRAP_XMEM_NO_VIRTUALALLOC2 (any value) makes the aligned reservation behave as if VirtualAlloc2 were missing,
+// so the test suite runs the fallback below as well (xmem_probe). The physical-page mapper's placeholders have no
+// fallback and use it regardless.
+bool aligned_reservations() {
+    static const bool on =
+        !bootytrap::sw::get(bootytrap::sw::XMEM_NO_VIRTUALALLOC2) && rt::os::vm::win32::has_virtual_alloc2();
+    return on;
 }
 
 // A new region of `size` bytes (a multiple of `alignment`) whose base is a multiple of `alignment`, which is larger than
@@ -339,15 +303,9 @@ UnmapViewOfFile2Fn unmap_view_of_file2() {
 // crates/compat/xmem/src/sys.rs). Each region is a single host allocation, so VirtualFree(base, 0, MEM_RELEASE) and
 // VirtualQuery see exactly what was returned.
 void* reserve_aligned(SIZE_T size, SIZE_T alignment, DWORD host_type, DWORD protect) {
-    if (const VirtualAlloc2Fn alloc2 = virtual_alloc2()) {
-        MEM_ADDRESS_REQUIREMENTS requirements{};
-        requirements.Alignment = alignment;
-        MEM_EXTENDED_PARAMETER parameter{};
-        parameter.Type = MemExtendedParameterAddressRequirements;
-        parameter.Pointer = &requirements;
-        if (void* p = alloc2(GetCurrentProcess(), nullptr, size, host_type | MEM_RESERVE, protect, &parameter, 1)) {
+    if (aligned_reservations()) {
+        if (void* p = rt::os::vm::win32::virtual_alloc_aligned(size, alignment, host_type | MEM_RESERVE, protect))
             return p;
-        }
         // Only a refused parameter can mean an older host without alignment support; anything else is final.
         if (GetLastError() != ERROR_INVALID_PARAMETER) return nullptr;
     }
@@ -358,14 +316,16 @@ void* reserve_aligned(SIZE_T size, SIZE_T alignment, DWORD host_type, DWORD prot
     }
     const SIZE_T probe_size = size + alignment;
     for (int attempt = 0; attempt < 64; ++attempt) {
-        void* const probe = VirtualAlloc(nullptr, probe_size, MEM_RESERVE | (host_type & MEM_TOP_DOWN), PAGE_NOACCESS);
+        void* const probe = rt::os::vm::reserve(nullptr, probe_size, {.top_down = (host_type & MEM_TOP_DOWN) != 0});
         if (!probe) return nullptr;
         const uintptr_t start = reinterpret_cast<uintptr_t>(probe);
         uintptr_t aligned = (start + alignment - 1) & ~(static_cast<uintptr_t>(alignment) - 1);
         // Top-down: take the highest aligned base inside the probe, as the host would have.
         if (host_type & MEM_TOP_DOWN) aligned = (start + alignment) & ~(static_cast<uintptr_t>(alignment) - 1);
-        VirtualFree(probe, 0, MEM_RELEASE);
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(aligned), size, host_type | MEM_RESERVE, protect)) return p;
+        rt::os::vm::release(probe);
+        if (void* p = rt::os::vm::win32::virtual_alloc(reinterpret_cast<void*>(aligned), size, host_type | MEM_RESERVE,
+                                                       protect))
+            return p;
         const DWORD error = GetLastError();
         if (error != ERROR_INVALID_ADDRESS) return nullptr;  // anything but losing the race is final
     }
@@ -408,12 +368,10 @@ void* console_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, D
         host_type |= MEM_RESERVE | MEM_COMMIT;
     }
 
-    SYSTEM_INFO system_info{};
-    GetSystemInfo(&system_info);
-    const SIZE_T page_granularity = guest_page ? guest_page : system_info.dwPageSize;
+    const SIZE_T host_page = rt::os::vm::page_size(), host_granularity = rt::os::vm::granularity();
+    const SIZE_T page_granularity = guest_page ? guest_page : host_page;
     const SIZE_T base_granularity =
-        guest_page ? guest_page
-                   : ((host_type & MEM_RESERVE) ? system_info.dwAllocationGranularity : system_info.dwPageSize);
+        guest_page ? guest_page : ((host_type & MEM_RESERVE) ? host_granularity : host_page);
     if (page_granularity == 0 || (page_granularity & (page_granularity - 1)) != 0 || base_granularity == 0 ||
         (base_granularity & (base_granularity - 1)) != 0) {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -447,13 +405,13 @@ void* console_virtual_alloc(void* address, SIZE_T size, DWORD allocation_type, D
     // A new region with pages coarser than the host's 64 KiB allocation granularity needs an aligned reservation.
     // (MEM_COMMIT without MEM_RESERVE and no address also makes a new region on Win32.) MEM_RESET with no address is
     // left to the host to refuse.
-    if (address == nullptr && guest_page > system_info.dwAllocationGranularity &&
+    if (address == nullptr && guest_page > host_granularity &&
         (host_type & (MEM_RESERVE | MEM_COMMIT))) {
         void* p = reserve_aligned(size, guest_page, host_type, protect);
         rt::memory::note_title_allocation(p, size, owner, caller, gpu);
         return p;
     }
-    void* p = VirtualAlloc(address, size, host_type, protect);
+    void* p = rt::os::vm::win32::virtual_alloc(address, size, host_type, protect);
     if (host_type & MEM_RESERVE) rt::memory::note_title_allocation(p, size, owner, caller, gpu);
     return p;
 }
@@ -642,14 +600,13 @@ void budget_report() {
     std::map<DWORD, std::pair<ULONG64, ULONG64>> by_protect;  // protect -> (private, mapped) committed bytes
     for (const BudgetRegion& r : regions) {
         for (uintptr_t at = r.base; at < r.base + r.size;) {
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
-            const uintptr_t end = std::min<uintptr_t>(reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize,
-                                                      r.base + r.size);
+            const auto region = rt::os::vm::query(reinterpret_cast<void*>(at));
+            if (!region) break;
+            const uintptr_t end = std::min<uintptr_t>(region->base + region->size, r.base + r.size);
             if (end <= at) break;
-            if (mbi.State == MEM_COMMIT) {
+            if (region->state == rt::os::vm::State::committed) {
                 auto& slot = by_protect[r.protect];
-                (mbi.Type == MEM_MAPPED ? slot.second : slot.first) += end - at;
+                (region->type == rt::os::vm::Type::mapped ? slot.second : slot.first) += end - at;
             }
             at = end;
         }
@@ -708,11 +665,11 @@ void* WINAPI XMemVirtualAlloc(void* address, SIZE_T size, DWORD allocation_type,
 
 UINT WINAPI XMemGetWriteWatch(DWORD flags, void* base_address, SIZE_T region_size, void** addresses, ULONG_PTR* count,
                               ULONG* granularity) {
-    return GetWriteWatch(flags, base_address, region_size, addresses, count, granularity);
+    return rt::os::vm::win32::get_write_watch(flags, base_address, region_size, addresses, count, granularity);
 }
 
 UINT WINAPI XMemResetWriteWatch(void* base_address, SIZE_T region_size) {
-    return ResetWriteWatch(base_address, region_size);
+    return rt::os::vm::win32::reset_write_watch(base_address, region_size);
 }
 
 // BOOL XMemTransferMemory(XMEM_TRANSFER_TYPE type, SIZE_T size). Its reference page and the XMEM_TRANSFER_TYPE enum
@@ -935,11 +892,10 @@ bool zero_frame(State& s, const Frame& f) {
         std::memset(static_cast<std::uint8_t*>(it->second.view) + f.offset, 0, kPage);
         return true;
     }
-    void* view = MapViewOfFile(f.section, FILE_MAP_WRITE, static_cast<DWORD>(f.offset >> 32),
-                               static_cast<DWORD>(f.offset), kPage);
+    void* view = rt::os::vm::map_view({f.section}, f.offset, kPage);
     if (!view) return false;
     std::memset(view, 0, kPage);
-    UnmapViewOfFile(view);
+    rt::os::vm::unmap_view(view);
     return true;
 }
 
@@ -992,39 +948,35 @@ bool ensure_placeholder(State& s, uintptr_t va) {
         }
         s.alias_regions.erase(a);
     }
-    const VirtualAlloc2Fn alloc2 = placeholder_alloc2();
-    if (!alloc2 || !map_view_of_file3() || !unmap_view_of_file2()) {
+    if (!rt::os::vm::has_placeholders()) {
         SetLastError(ERROR_NOT_SUPPORTED);
         return false;
     }
-    MEMORY_BASIC_INFORMATION info{};
-    if (!VirtualQuery(reinterpret_cast<void*>(va), &info, sizeof(info)) || info.State != MEM_RESERVE) {
+    const auto info = rt::os::vm::query(reinterpret_cast<void*>(va));
+    if (!info || info->state != rt::os::vm::State::reserved) {
         // Free address space, or committed pages that a release would destroy.
         SetLastError(ERROR_INVALID_ADDRESS);
         return false;
     }
     // Walk the whole host allocation: every part must be reserve-only.
-    const uintptr_t base = reinterpret_cast<uintptr_t>(info.AllocationBase);
+    const uintptr_t base = info->allocation_base;
     uintptr_t end = base;
     for (;;) {
-        MEMORY_BASIC_INFORMATION part{};
-        if (!VirtualQuery(reinterpret_cast<void*>(end), &part, sizeof(part)) || part.AllocationBase != info.AllocationBase) {
-            break;
-        }
-        if (part.State != MEM_RESERVE) {
+        const auto part = rt::os::vm::query(reinterpret_cast<void*>(end));
+        if (!part || part->allocation_base != base) break;
+        if (part->state != rt::os::vm::State::reserved) {
             SetLastError(ERROR_INVALID_ADDRESS);
             return false;
         }
-        end = reinterpret_cast<uintptr_t>(part.BaseAddress) + part.RegionSize;
+        end = part->base + part->size;
     }
-    if (!VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE)) return false;
-    void* const p = alloc2(GetCurrentProcess(), reinterpret_cast<void*>(base), end - base,
-                           MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0);
+    if (!rt::os::vm::release(reinterpret_cast<void*>(base))) return false;
+    void* const p = rt::os::vm::reserve_placeholder(reinterpret_cast<void*>(base), end - base);
     if (p != reinterpret_cast<void*>(base)) {
         // Another thread took the range in the gap; nothing can be done about it here.
         BT_WARN("xmem", "could not re-reserve 0x%llx..0x%llx as a placeholder (error %lu)\n",
                      static_cast<unsigned long long>(base), static_cast<unsigned long long>(end), GetLastError());
-        if (p) VirtualFree(p, 0, MEM_RELEASE);
+        if (p) rt::os::vm::release(p);
         SetLastError(ERROR_INVALID_ADDRESS);
         return false;
     }
@@ -1036,9 +988,7 @@ bool ensure_placeholder(State& s, uintptr_t va) {
 bool unmap_page(State& s, uintptr_t va) {
     auto it = s.views.find(va);
     if (it == s.views.end()) return true;
-    if (!unmap_view_of_file2()(GetCurrentProcess(), reinterpret_cast<void*>(va), MEM_PRESERVE_PLACEHOLDER)) {
-        return false;
-    }
+    if (!rt::os::vm::unmap_to_placeholder(reinterpret_cast<void*>(va))) return false;
     const ULONG_PTR index = (it->second >> kFrameShift) - kFirstPageNumber;
     if (index < s.frames.size()) {
         Frame& f = s.frames[index];
@@ -1069,11 +1019,10 @@ bool map_page(State& s, uintptr_t va, ULONG_PTR page) {
     if (!f) return true;
 
     // Split this page off its placeholder. It fails when the placeholder is exactly this page, which is fine.
-    VirtualFree(reinterpret_cast<void*>(va), kPage, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-    void* const view = map_view_of_file3()(f->section, GetCurrentProcess(), reinterpret_cast<void*>(va), f->offset,
-                                           kPage, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+    rt::os::vm::split_placeholder(reinterpret_cast<void*>(va), kPage);
+    void* const view = rt::os::vm::map_into_placeholder({f->section}, f->offset, reinterpret_cast<void*>(va), kPage);
     if (view != reinterpret_cast<void*>(va)) {
-        if (view) UnmapViewOfFile(view);
+        if (view) rt::os::vm::unmap_view(view);
         return false;
     }
     ++f->mappings;
@@ -1102,8 +1051,7 @@ void note_physical(const char* api, ULONG64 attributes, ULONG_PTR count, const v
 // XMemVirtualAlloc(MEM_RESERVE | MEM_RESERVE_PLACEHOLDER): a real placeholder, aligned to 64 KiB (the host's
 // allocation granularity), recorded as a region so mapping into it needs no conversion.
 void* reserve_placeholder(void* address, SIZE_T size, DWORD allocation_type) {
-    const VirtualAlloc2Fn alloc2 = placeholder_alloc2();
-    if (!alloc2 || !map_view_of_file3() || !unmap_view_of_file2()) {
+    if (!rt::os::vm::has_placeholders()) {
         SetLastError(ERROR_NOT_SUPPORTED);
         return nullptr;
     }
@@ -1112,9 +1060,7 @@ void* reserve_placeholder(void* address, SIZE_T size, DWORD allocation_type) {
         return nullptr;
     }
     const SIZE_T rounded = (size + kPage - 1) & ~(kPage - 1);
-    const ULONG top_down = (allocation_type & MEM_TOP_DOWN) ? MEM_TOP_DOWN : 0;
-    void* const p = alloc2(GetCurrentProcess(), address, rounded, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | top_down,
-                           PAGE_NOACCESS, nullptr, 0);
+    void* const p = rt::os::vm::reserve_placeholder(address, rounded, (allocation_type & MEM_TOP_DOWN) != 0);
     if (!p) return nullptr;
     State& s = state();
     const Locked lock(s);
@@ -1220,8 +1166,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(ULONG64 attributes, ULONG_PTR* count, ULON
                              static_cast<unsigned long long>(rest), static_cast<unsigned long long>(attributes));
         }
         if (slabs_on()) rt::xmem::note_unslabbed_gpu_memory("physical pages in a section");
-        HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
-                                            static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes), nullptr);
+        HANDLE section = static_cast<HANDLE>(rt::os::vm::create_section(bytes).handle);
         if (!section) {
             BT_WARN("xmem", "XMemAllocatePhysicalPages: no section for %llu pages (error %lu)\n",
                          static_cast<unsigned long long>(rest), GetLastError());
@@ -1312,8 +1257,7 @@ bool unmap_range(State& s, uintptr_t begin, uintptr_t end) {
             if (a < begin) keep_before.push_back(page);
             else if (a >= end) keep_after.push_back(page);
         }
-        if (!unmap_view_of_file2()(GetCurrentProcess(), reinterpret_cast<void*>(run_begin), MEM_PRESERVE_PLACEHOLDER))
-            return false;
+        if (!rt::os::vm::unmap_to_placeholder(reinterpret_cast<void*>(run_begin))) return false;
         for (uintptr_t a = run_begin; a < run_end; a += kPage) {
             const auto v = s.views.find(a);
             const ULONG_PTR index = (v->second >> kFrameShift) - kFirstPageNumber;
@@ -1359,12 +1303,11 @@ bool map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
         const uintptr_t run_end = at + m * kPage;
         ++t_views_made;
         if (at != piece_begin || run_end != piece_end)
-            VirtualFree(reinterpret_cast<void*>(at), run_end - at, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-        void* const view = map_view_of_file3()(first->section, GetCurrentProcess(), reinterpret_cast<void*>(at),
-                                               first->offset, run_end - at, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
-                                               nullptr, 0);
+            rt::os::vm::split_placeholder(reinterpret_cast<void*>(at), run_end - at);
+        void* const view = rt::os::vm::map_into_placeholder({first->section}, first->offset,
+                                                            reinterpret_cast<void*>(at), run_end - at);
         if (view != reinterpret_cast<void*>(at)) {
-            if (view) UnmapViewOfFile(view);
+            if (view) rt::os::vm::unmap_view(view);
             return false;
         }
         s.pieces.erase(piece);
@@ -1401,10 +1344,10 @@ void* slab_view(State& s, std::uint64_t memory) {
     State::Section& section = s.sections[reinterpret_cast<HANDLE>(memory)];
     if (section.view) return section.view;
     const std::uint64_t size = g_slabs.size(memory);
-    void* const at = size ? VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS) : nullptr;
+    void* const at = size ? rt::os::vm::reserve(nullptr, size, {.top_down = true}) : nullptr;
     if (!at || !g_slabs.map({memory, 0, size}, at)) {
         BT_WARN("xmem", "no CPU view of a slab of %llu MiB\n", static_cast<unsigned long long>(size >> 20));
-        if (at) VirtualFree(at, 0, MEM_RELEASE);
+        if (at) rt::os::vm::release(at);
         s.sections.erase(reinterpret_cast<HANDLE>(memory));
         return nullptr;
     }
@@ -1439,20 +1382,20 @@ bool ensure_alias_region(State& s, uintptr_t begin, uintptr_t end) {
             return false;
         }
         for (uintptr_t at = base; at < limit;) {
-            MEMORY_BASIC_INFORMATION m{};
-            if (!VirtualQuery(reinterpret_cast<void*>(at), &m, sizeof(m))) return false;
-            if (m.State == MEM_FREE) {
-                at = reinterpret_cast<uintptr_t>(m.BaseAddress) + m.RegionSize;
+            const auto m = rt::os::vm::query(reinterpret_cast<void*>(at));
+            if (!m) return false;
+            if (m->state == rt::os::vm::State::free) {
+                at = m->base + m->size;
                 continue;
             }
-            if (m.State != MEM_RESERVE || !VirtualFree(m.AllocationBase, 0, MEM_RELEASE)) {
-                BT_WARN("xmem", "could not release the placeholder at 0x%llx for slab pages (state 0x%lx, error %lu)\n",
-                        static_cast<unsigned long long>(at), m.State, GetLastError());
+            if (m->state != rt::os::vm::State::reserved ||
+                !rt::os::vm::release(reinterpret_cast<void*>(m->allocation_base))) {
+                BT_WARN("xmem", "could not release the placeholder at 0x%llx for slab pages (%s, error %lu)\n",
+                        static_cast<unsigned long long>(at), rt::os::vm::name(m->state), GetLastError());
                 return false;
             }
         }
-        if (VirtualAlloc(reinterpret_cast<void*>(base), limit - base, MEM_RESERVE, PAGE_NOACCESS) !=
-            reinterpret_cast<void*>(base)) {
+        if (rt::os::vm::reserve(reinterpret_cast<void*>(base), limit - base) != reinterpret_cast<void*>(base)) {
             BT_WARN("xmem", "could not reserve 0x%llx..0x%llx again for slab pages (error %lu)\n",
                     static_cast<unsigned long long>(base), static_cast<unsigned long long>(limit), GetLastError());
             SetLastError(ERROR_INVALID_ADDRESS);
@@ -1464,18 +1407,17 @@ bool ensure_alias_region(State& s, uintptr_t begin, uintptr_t end) {
         s.alias_regions[base] = {limit, 0};
         return true;
     }
-    MEMORY_BASIC_INFORMATION info{};
-    if (!VirtualQuery(reinterpret_cast<void*>(begin), &info, sizeof(info)) || info.State == MEM_FREE) {
+    const auto info = rt::os::vm::query(reinterpret_cast<void*>(begin));
+    if (!info || info->state == rt::os::vm::State::free) {
         SetLastError(ERROR_INVALID_ADDRESS);
         return false;
     }
-    const uintptr_t base = reinterpret_cast<uintptr_t>(info.AllocationBase);
+    const uintptr_t base = info->allocation_base;
     uintptr_t limit = base;
     for (;;) {
-        MEMORY_BASIC_INFORMATION part{};
-        if (!VirtualQuery(reinterpret_cast<void*>(limit), &part, sizeof(part)) || part.AllocationBase != info.AllocationBase)
-            break;
-        limit = reinterpret_cast<uintptr_t>(part.BaseAddress) + part.RegionSize;
+        const auto part = rt::os::vm::query(reinterpret_cast<void*>(limit));
+        if (!part || part->allocation_base != base) break;
+        limit = part->base + part->size;
     }
     if (end > limit) {
         SetLastError(ERROR_INVALID_ADDRESS);
@@ -1655,7 +1597,7 @@ void* slab_virtual_alloc(SIZE_T size, DWORD allocation_type, DWORD protect) {
     if (!p || !g_slabs.map(run, p)) {
         BT_WARN("xmem", "could not alias %zu MiB of GPU memory (protect 0x%lx) at %p\n", bytes >> 20, protect, p);
         rt::xmem::note_unslabbed_gpu_memory("a GPU heap not aliased to its slab");
-        if (p) VirtualFree(p, 0, MEM_RELEASE);
+        if (p) rt::os::vm::release(p);
         g_slabs.free(run);
         return nullptr;
     }
@@ -1864,7 +1806,7 @@ LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_ty
         return console_virtual_alloc(address, size, allocation_type, protect, false, rt::memory::Owner::title_virtual,
                                      _ReturnAddress());
     }
-    void* p = VirtualAlloc(address, size, allocation_type, protect);
+    void* p = rt::os::vm::win32::virtual_alloc(address, size, allocation_type, protect);
     if (allocation_type & MEM_RESERVE)
         rt::memory::note_title_allocation(p, size, rt::memory::Owner::title_virtual, _ReturnAddress());
     return p;
@@ -1874,7 +1816,7 @@ LPVOID WINAPI TitleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allocation_ty
 // readable ranges, ReservedRuns) and a released allocation of the title's VirtualAlloc forgotten
 BOOL WINAPI TitleVirtualFree(LPVOID address, SIZE_T size, DWORD free_type) {
     const CommitStateChange commit_state_change;
-    const BOOL ok = VirtualFree(address, size, free_type);
+    const BOOL ok = rt::os::vm::win32::virtual_free(address, size, free_type);
     if (ok && (free_type & MEM_RELEASE)) rt::memory::forget_title_allocation(address, rt::memory::Owner::title_virtual);
     return ok;
 }
@@ -1895,10 +1837,8 @@ bool title_written(std::uint64_t va, std::uint64_t size) {
         if (va + size > it->first + it->second) return true;
     }
     void* pages[256];
-    ULONG_PTR count = std::size(pages);
-    ULONG granularity = 0;
-    if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<void*>(va), static_cast<SIZE_T>(size), pages, &count,
-                      &granularity) != 0)
+    std::size_t count = std::size(pages);
+    if (!rt::os::vm::written_pages(reinterpret_cast<void*>(va), static_cast<std::size_t>(size), true, pages, count))
         return true;
     return count != 0;
 }
@@ -1943,13 +1883,13 @@ int range_mapped(std::uint64_t va, std::uint64_t size) {
         return run.reserved && va + size <= run.end ? 0 : -1;
     }
     const std::uint64_t epoch = reserved.epoch.load(std::memory_order_acquire);
-    MEMORY_BASIC_INFORMATION mbi{};
     queries.fetch_add(1, std::memory_order_relaxed);
-    if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi))) return -1;
-    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-    const uintptr_t next = base + mbi.RegionSize;
+    const auto region = rt::os::vm::query(reinterpret_cast<void*>(va));
+    if (!region) return -1;
+    const uintptr_t base = region->base;
+    const uintptr_t next = base + region->size;
     if (next <= base) return -1;
-    const bool is_reserved = mbi.State == MEM_RESERVE;
+    const bool is_reserved = region->state == rt::os::vm::State::reserved;
     reserved.add(base, next, is_reserved, epoch);
     return is_reserved && va + size <= next ? 0 : -1;
 }
@@ -2050,7 +1990,7 @@ void* section_view(void* section, std::uint64_t& size) {
     const physical::Locked lock(s);
     const auto it = s.sections.find(static_cast<HANDLE>(section));
     if (it == s.sections.end()) return nullptr;
-    if (!it->second.view) it->second.view = MapViewOfFile(it->first, FILE_MAP_WRITE, 0, 0, 0);
+    if (!it->second.view) it->second.view = rt::os::vm::map_view({it->first}, 0, 0);
     size = it->second.size;
     return it->second.view;
 }
@@ -2198,18 +2138,10 @@ void* gpu_coherent_alloc(std::size_t bytes) {
 
 void* reserve_stream_arena(std::size_t bytes, std::uint64_t window_size) {
     constexpr std::uint64_t first = 1ull << 32;
-    const auto alloc = virtual_alloc2();
-    if (!alloc || !bytes || window_size <= first || bytes > window_size - first ||
+    if (!aligned_reservations() || !bytes || window_size <= first || bytes > window_size - first ||
         bytes % physical::kPage)
         return nullptr;
-    MEM_ADDRESS_REQUIREMENTS bounds{};
-    bounds.LowestStartingAddress = reinterpret_cast<void*>(first);
-    bounds.HighestEndingAddress = reinterpret_cast<void*>(window_size - 1);
-    bounds.Alignment = physical::kPage;
-    MEM_EXTENDED_PARAMETER parameter{};
-    parameter.Type = MemExtendedParameterAddressRequirements;
-    parameter.Pointer = &bounds;
-    void* arena = alloc(GetCurrentProcess(), nullptr, bytes, MEM_RESERVE, PAGE_READWRITE, &parameter, 1);
+    void* arena = rt::os::vm::reserve_in(bytes, first, window_size - 1, physical::kPage);
     rt::memory::note_title_allocation(arena, bytes, rt::memory::Owner::slab, nullptr, 1);
     return arena;
 }
@@ -2277,7 +2209,7 @@ bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_
             if (f->pool && !f->section && !physical::pool_back(s, *f, rt::xmem::SlabPlacement::gtt)) return false;
             const auto it = s.sections.find(static_cast<HANDLE>(f->section));
             if (it == s.sections.end()) return false;
-            if (!it->second.view) it->second.view = MapViewOfFile(it->first, FILE_MAP_WRITE, 0, 0, 0);
+            if (!it->second.view) it->second.view = rt::os::vm::map_view({it->first}, 0, 0);
             if (!it->second.view) return false;
             const std::size_t n = std::min<std::size_t>(physical::kPage - at, size - done);
             spans.push_back({static_cast<std::uint8_t*>(it->second.view) + f->offset + at, n});
