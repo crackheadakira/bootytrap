@@ -94,11 +94,12 @@ std::uint64_t WINAPI init(std::uint64_t requested, std::uint64_t pool_size) {
                             : std::uint64_t(bootytrap::sw::get(bootytrap::sw::WINDOW_GB)) << 30;
     void* arena = nullptr;
     if (cpu_bytes && size > cpu_bytes && size % page == 0) {
-        MEMORY_BASIC_INFORMATION region{};
         auto* reserved = reinterpret_cast<void*>(pre);
-        if (pre >= (1ull << 32) && pre % page == 0 && pre < window_bytes && size <= window_bytes - pre &&
-            VirtualQuery(reserved, &region, sizeof(region)) && region.BaseAddress == reserved &&
-            region.AllocationBase == reserved && region.State == MEM_RESERVE && region.RegionSize >= size)
+        const auto region = pre >= (1ull << 32) && pre % page == 0 && pre < window_bytes && size <= window_bytes - pre
+                                ? rt::os::vm::query(reserved)
+                                : std::nullopt;
+        if (region && region->base == pre && region->allocation_base == pre &&
+            region->state == rt::os::vm::State::reserved && region->size >= size)
             arena = reserved;
         else
             arena = rt::xmem::reserve_stream_arena(size, window_bytes);

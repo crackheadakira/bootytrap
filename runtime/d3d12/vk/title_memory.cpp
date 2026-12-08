@@ -148,15 +148,14 @@ void note_outside_slabs(std::uint64_t va, std::uint64_t size) {
     static std::set<std::uintptr_t> allocations;
     std::lock_guard lock(mutex);
     if (allocations.size() >= 64 || !pages.insert(va & ~std::uint64_t(0xFFFF)).second) return;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return;
-    if (!allocations.insert(reinterpret_cast<std::uintptr_t>(mbi.AllocationBase)).second) return;
+    const auto region = rt::os::vm::query(reinterpret_cast<void*>(va));
+    if (!region || region->state != rt::os::vm::State::committed) return;
+    if (!allocations.insert(region->allocation_base).second) return;
     note_title_copy("committed title memory outside the slabs");
     const rt::memory::OwnerInfo owner = rt::memory::title_owner(va);
-    BT_WARN("title memory", "the GPU reads title memory outside the slabs: VA 0x%llx + 0x%llx; allocation %p (protect "
-            "0x%lx), region %p + 0x%llx protect 0x%lx type 0x%lx; %s%s%s; read as %s %s\n", (unsigned long long)va,
-            (unsigned long long)size, mbi.AllocationBase, mbi.AllocationProtect, mbi.BaseAddress,
-            (unsigned long long)mbi.RegionSize, mbi.Protect, mbi.Type, rt::memory::owner_name(owner.owner),
+    BT_WARN("title memory", "the GPU reads title memory outside the slabs: VA 0x%llx + 0x%llx; %s; %s%s%s; read as "
+            "%s %s\n", (unsigned long long)va, (unsigned long long)size, rt::os::vm::describe(*region).c_str(),
+            rt::memory::owner_name(owner.owner),
             owner.caller ? " from " : "", owner.caller ? rt::shims::module_offset(owner.caller).c_str() : "",
             *t_sync_what ? t_sync_what : "(unnamed)", t_sync_who.substr(0, 120).c_str());
 }
@@ -247,16 +246,15 @@ void sync_title_capped(std::uint64_t va, std::uint64_t cap, const char* what, co
     }
     skipped.fetch_add(1, std::memory_order_relaxed);
     // Once per host allocation (and once for addresses in none), up to 64
-    MEMORY_BASIC_INFORMATION m{};
-    VirtualQuery(reinterpret_cast<void*>(va), &m, sizeof(m));
+    const rt::os::vm::Region m = rt::os::vm::query(reinterpret_cast<void*>(va)).value_or(rt::os::vm::Region{});
     static std::mutex mutex;
     static std::unordered_set<std::uintptr_t> told;
     {
         std::lock_guard lock(mutex);
-        if (told.size() >= 64 || !told.insert(reinterpret_cast<std::uintptr_t>(m.AllocationBase)).second) return;
+        if (told.size() >= 64 || !told.insert(m.allocation_base).second) return;
     }
-    BT_INFO("title memory", "%s at 0x%llx is in no title memory, not copied (allocation %p type 0x%lx protect 0x%lx)%s%s\n",
-            what, static_cast<unsigned long long>(va), m.AllocationBase, m.Type, m.Protect, *who ? ": " : "", who);
+    BT_INFO("title memory", "%s at 0x%llx is in no title memory, not copied (%s)%s%s\n", what,
+            static_cast<unsigned long long>(va), rt::os::vm::describe(m).c_str(), *who ? ": " : "", who);
 }
 
 namespace vkd {
@@ -359,12 +357,11 @@ void copy_readable(std::uint8_t* destination, std::uint64_t source, std::uint64_
     }
     bool all = true;
     for (std::uint64_t at = source; at < to;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return;
-        const std::uint64_t end =
-            std::min<std::uint64_t>(to, reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
+        const auto region = rt::os::vm::query(reinterpret_cast<void*>(at));
+        if (!region) return;
+        const std::uint64_t end = std::min<std::uint64_t>(to, region->base + region->size);
         if (end <= at) return;
-        if (rt::memory::region_readable(mbi))
+        if (region->readable())
             guarded_copy(destination + (at - source), reinterpret_cast<const void*>(at), std::size_t(end - at));
         else
             all = false;
@@ -473,12 +470,12 @@ bool new_upload_region() {
     std::uint64_t largest = 0;
     const auto highest_free = [&](std::uint64_t floor, std::uint64_t top, std::size_t want) -> std::uint64_t {
         std::uint64_t best = 0;
-        MEMORY_BASIC_INFORMATION mbi{};
         for (std::uint64_t at = floor; at < top;) {
-            if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
-            const std::uint64_t base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
-            const std::uint64_t end = std::min<std::uint64_t>(base + mbi.RegionSize, top);
-            if (mbi.State == MEM_FREE) {
+            const auto region = rt::os::vm::query(reinterpret_cast<void*>(at));
+            if (!region) break;
+            const std::uint64_t base = region->base;
+            const std::uint64_t end = std::min<std::uint64_t>(base + region->size, top);
+            if (region->state == rt::os::vm::State::free) {
                 const std::uint64_t start = (std::max(base, floor) + 0xffff) & ~0xffffull;
                 if (end > start) largest = std::max(largest, end - start);
                 if (end > start && end - start >= want) best = (end - want) & ~0xffffull;

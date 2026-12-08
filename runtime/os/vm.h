@@ -6,8 +6,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <optional>
+#include <string>
 #include <vector>
 
 #if defined(_WIN32)
@@ -57,6 +59,45 @@ struct Region {
         return state == State::committed && protect.access != Access::none && !protect.guard;
     }
 };
+
+inline const char* name(Access a) {
+    switch (a) {
+    case Access::none: return "none";
+    case Access::read: return "r";
+    case Access::read_write: return "rw";
+    case Access::write_copy: return "wc";
+    case Access::execute: return "x";
+    case Access::read_execute: return "rx";
+    case Access::read_write_execute: return "rwx";
+    case Access::execute_write_copy: return "xwc";
+    }
+    return "?";
+}
+
+inline std::string name(const Protect& p) {
+    std::string s = name(p.access);
+    if (p.guard) s += "+guard";
+    if (p.no_cache) s += "+nocache";
+    if (p.write_combine) s += "+writecombine";
+    return s;
+}
+
+inline const char* name(State s) {
+    return s == State::committed ? "committed" : s == State::reserved ? "reserved" : "free";
+}
+
+inline const char* name(Type t) {
+    return t == Type::image ? "image" : t == Type::mapped ? "mapped" : t == Type::private_memory ? "private" : "none";
+}
+
+// "allocation 0x.., region 0x.. + 0x.., committed rw (allocated rw), private": for logs.
+inline std::string describe(const Region& r) {
+    char text[200];
+    std::snprintf(text, sizeof(text), "allocation 0x%llx, region 0x%llx + 0x%llx, %s %s (allocated %s), %s",
+                  (unsigned long long)r.allocation_base, (unsigned long long)r.base, (unsigned long long)r.size,
+                  name(r.state), name(r.protect).c_str(), name(r.allocation_protect).c_str(), name(r.type));
+    return text;
+}
 
 struct Flags {
     bool top_down = false;     // from the top of the address space

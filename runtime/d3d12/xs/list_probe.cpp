@@ -1,4 +1,5 @@
 // The console command list probe: find-VA, modes and records, depth twins, the forwarding switch, slot thunks.
+#include "os/vm.h"
 #include "d3d12/xs/proxy.h"
 #include "diag/submit_timeline.h"
 #include "memory/descriptor_read.h"
@@ -436,11 +437,11 @@ bool is_probe(const void* object) {
 
 // "base+0xRVA" for an address inside a mapped image (the loader maps each image as one allocation), else the address.
 void format_caller(const void* address, char* out, std::size_t size) {
-    MEMORY_BASIC_INFORMATION info{};
-    if (address && VirtualQuery(address, &info, sizeof(info)) == sizeof(info) && info.AllocationBase) {
-        std::snprintf(out, size, "%p+0x%llx", info.AllocationBase,
+    const auto region = address ? rt::os::vm::query(address) : std::nullopt;
+    if (region && region->allocation_base) {
+        std::snprintf(out, size, "0x%llx+0x%llx", static_cast<unsigned long long>(region->allocation_base),
                       static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(address) -
-                                                      reinterpret_cast<std::uintptr_t>(info.AllocationBase)));
+                                                      region->allocation_base));
     } else {
         std::snprintf(out, size, "%p", address);
     }

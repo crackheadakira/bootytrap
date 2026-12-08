@@ -865,12 +865,9 @@ void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr
             const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
             const bool raw = ((v[3] >> 28) & 3) == 3;
             const std::uint64_t bytes = stride && !raw ? std::uint64_t(stride) * v[2] : v[2];
-            MEMORY_BASIC_INFORMATION mbi{};
-            char host[200] = "VirtualQuery failed";
-            if (VirtualQuery(reinterpret_cast<void*>(base), &mbi, sizeof(mbi)))
-                std::snprintf(host, sizeof host, "allocation %p, region %p + 0x%llx, state 0x%lx protect 0x%lx type 0x%lx",
-                              mbi.AllocationBase, mbi.BaseAddress, (unsigned long long)mbi.RegionSize, mbi.State,
-                              mbi.Protect, mbi.Type);
+            const auto region = rt::os::vm::query(reinterpret_cast<void*>(base));
+            const std::string host_text = region ? rt::os::vm::describe(*region) : "no host region";
+            const char* host = host_text.c_str();
             // 64 KiB at most: the compare reads window pages back through the BAR under the submit lock, and 4 MiB a
             // dispatch froze the queues (h19, and sp315/sp316 when a T# was read as a V#)
             const std::uint64_t span = std::min<std::uint64_t>(bytes, 64u << 10);

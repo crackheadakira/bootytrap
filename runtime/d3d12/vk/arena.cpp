@@ -235,13 +235,10 @@ std::string DeviceState::diag_view(std::uint64_t va, std::uint32_t* gpu, std::ui
         }
         return "ARENA NOT BACKED (GPU reads 0)";
     }
-    MEMORY_BASIC_INFORMATION mbi{};
-    char text[160] = "UNMAPPED (GPU reads 0), VirtualQuery failed";
-    if (VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)))
-        std::snprintf(text, sizeof(text), "UNMAPPED (GPU reads 0); host: allocation %p, region %p + 0x%llx, state 0x%lx "
-                      "protect 0x%lx, XMem %d", mbi.AllocationBase, mbi.BaseAddress,
-                      (unsigned long long)mbi.RegionSize, mbi.State, mbi.Protect,
-                      rt::memory::query_mapped(page, Window::kPage));
+    char text[300] = "UNMAPPED (GPU reads 0), no host region";
+    if (const auto region = rt::os::vm::query(reinterpret_cast<void*>(va)))
+        std::snprintf(text, sizeof(text), "UNMAPPED (GPU reads 0); host: %s, XMem %d",
+                      rt::os::vm::describe(*region).c_str(), rt::memory::query_mapped(page, Window::kPage));
     return text;
 }
 
@@ -839,11 +836,11 @@ void DeviceState::reserve_runtime_blocks(VkDeviceSize want) {
     VkDeviceSize got = 0;
     std::vector<std::pair<VkDeviceSize, VkDeviceSize>> free_regions;
     for (VkDeviceSize at = kArenaReserved; at < arena.size;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) break;
-        const VkDeviceSize base = reinterpret_cast<VkDeviceSize>(mbi.BaseAddress);
-        const VkDeviceSize end = std::min<VkDeviceSize>(base + mbi.RegionSize, arena.size);
-        if (mbi.State == MEM_FREE) {
+        const auto region = rt::os::vm::query(reinterpret_cast<void*>(at));
+        if (!region) break;
+        const VkDeviceSize base = region->base;
+        const VkDeviceSize end = std::min<VkDeviceSize>(base + region->size, arena.size);
+        if (region->state == rt::os::vm::State::free) {
             const VkDeviceSize b = (std::max(base, at) + kGranule - 1) / kGranule * kGranule;
             const VkDeviceSize e = end / kGranule * kGranule;
             if (e > b && e - b >= (1u << 20)) free_regions.push_back({b, e - b});

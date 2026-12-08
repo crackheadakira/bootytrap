@@ -22,6 +22,7 @@
 //     title cannot reach outside the package and the overlay.
 // Only images mapped by the loader see these: they are bound through the registry, the runtime's own code calls the
 // host directly.
+#include "os/vm.h"
 #include "diag/diag_log.h"
 #include "core/overlay_stats.h"
 #include <windows.h>
@@ -1372,13 +1373,15 @@ BOOL WINAPI read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPO
     if (!ok) {
         const DWORD error = GetLastError();
         if (error == ERROR_NOACCESS || error == ERROR_INVALID_USER_BUFFER) {
-            MEMORY_BASIC_INFORMATION m{};
-            VirtualQuery(buffer, &m, sizeof(m));
+            const auto region = rt::os::vm::query(buffer);
+            const bool committed = region && region->state == rt::os::vm::State::committed;
+            const rt::os::vm::Protect m = committed ? region->protect : rt::os::vm::Protect{};
             const auto at = reinterpret_cast<std::uintptr_t>(buffer);
             const char* who = bootytrap::pool_writes::guarded(buffer)         ? "pool writes (memory/pool_writes.h)"
                               : bootytrap::write_tracker::watched(at)         ? "the write tracker"
-                              : (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))      ? "a no-access guard (copy ledger or pool access)"
-                              : m.Protect == PAGE_READONLY                      ? "a read-only page (no known guard)"
+                              : committed && (m.access == rt::os::vm::Access::none || m.guard)
+                                  ? "a no-access guard (copy ledger or pool access)"
+                              : committed && m == rt::os::vm::kRead ? "a read-only page (no known guard)"
                                                                                 : "none known";
             static std::mutex mutex;
             static std::set<void*> told;
@@ -1388,8 +1391,8 @@ BOOL WINAPI read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPO
                 first = told.size() < 64 && told.insert(_ReturnAddress()).second;
             }
             if (first)
-                BT_WARN("file system", "ReadFile of %lu bytes into %p failed with error %lu (protection 0x%lx; guard: %s), "
-                        "called from %s\n", bytes, buffer, error, m.Protect, who,
+                BT_WARN("file system", "ReadFile of %lu bytes into %p failed with error %lu (protection %s; guard: %s), "
+                        "called from %s\n", bytes, buffer, error, rt::os::vm::name(m).c_str(), who,
                         rt::shims::module_offset(reinterpret_cast<std::uint64_t>(_ReturnAddress())).c_str());
         } else if (error == ERROR_IO_PENDING) {
             BT_INFO_FIRST(1, "file system", "the title reads a file asynchronously (ReadFile pending): its buffer is "

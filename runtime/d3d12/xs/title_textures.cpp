@@ -1,4 +1,5 @@
 // Title textures: textures the title lays out in its own memory, their uploads, refresh and sparse backing.
+#include "os/vm.h"
 #include "d3d12/xs/proxy.h"
 #include "memory/readable.h"
 #include "memory/pool_roles.h"
@@ -400,12 +401,12 @@ bool title_range_mapped(std::uint64_t va, std::uint64_t size, Holes* holes = nul
         if (holes)
             for (const auto& [begin, end] : *holes)
                 if (at >= begin && at < end) return false;
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return false;
-        const auto base = reinterpret_cast<std::uint64_t>(mbi.BaseAddress);
-        const std::uint64_t next = base + mbi.RegionSize;
+        const auto region = rt::os::vm::query(reinterpret_cast<void*>(at));
+        if (!region) return false;
+        const std::uint64_t base = region->base;
+        const std::uint64_t next = base + region->size;
         if (next <= at) return false;
-        if (!rt::memory::region_readable(mbi)) {
+        if (!region->readable()) {
             if (holes) holes->emplace_back(base, next);
             return false;
         }
@@ -989,8 +990,8 @@ void refresh_title_textures() {
             std::sort(top.rbegin(), top.rend());
             for (std::size_t i = 0; i < top.size() && i < 8; ++i) {
                 const std::uint64_t va = groups[top[i].second].second;
-                MEMORY_BASIC_INFORMATION mbi{};
-                VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi));
+                const rt::os::vm::Region mbi =
+                    rt::os::vm::query(reinterpret_cast<void*>(va)).value_or(rt::os::vm::Region{});
                 std::uint64_t size = 0, have = 0, total = 0, missing = 0;
                 g_title_textures.at(va, [&](TitleTextureList::iterator it) { size = it->size; });
                 {
@@ -1000,10 +1001,11 @@ void refresh_title_textures() {
                         else if (!missing) missing = pg;
                     }
                 }
-                BT_DEBUG("waiting title textures", "%d x %s, e.g. 0x%llx size 0x%llx (state 0x%lx, "
-                             "allocation %p), %llu of %llu pages in slot 31's view, first missing 0x%llx, %zu mapped there\n",
+                BT_DEBUG("waiting title textures", "%d x %s, e.g. 0x%llx size 0x%llx (%s, allocation 0x%llx), %llu "
+                             "of %llu pages in slot 31's view, first missing 0x%llx, %zu mapped there\n",
                              top[i].first, top[i].second.c_str(), (unsigned long long)va, (unsigned long long)size,
-                             mbi.State, mbi.AllocationBase, (unsigned long long)have, (unsigned long long)total,
+                             rt::os::vm::name(mbi.state), (unsigned long long)mbi.allocation_base,
+                             (unsigned long long)have, (unsigned long long)total,
                              (unsigned long long)missing, g_gpu_view_pages.size());
             }
         }

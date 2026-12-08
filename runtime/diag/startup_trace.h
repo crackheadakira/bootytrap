@@ -36,6 +36,7 @@
 #include <string>
 #include <vector>
 
+#include "os/vm.h"
 #include "core/shims.h"
 #include "core/switches.h"
 #include "os/clock.h"
@@ -249,13 +250,8 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
                      ",\"address\":" + quote(hex(r.ExceptionInformation[1]));
                 // What the faulting address is: committed or not, its protection now and at allocation, the kind of
                 // memory (image, mapped view, private) and the allocation it belongs to.
-                MEMORY_BASIC_INFORMATION m{};
-                if (VirtualQuery(reinterpret_cast<const void*>(r.ExceptionInformation[1]), &m, sizeof(m)))
-                    f += ",\"memory\":" + quote("state=" + hex(m.State) + " protect=" + hex(m.Protect) + " type=" +
-                                                 hex(m.Type) + " base=" + hex(reinterpret_cast<uint64_t>(m.BaseAddress)) +
-                                                 " size=" + hex(m.RegionSize) + " allocation=" +
-                                                 hex(reinterpret_cast<uint64_t>(m.AllocationBase)) +
-                                                 " allocation_protect=" + hex(m.AllocationProtect));
+                if (const auto m = rt::os::vm::query(reinterpret_cast<const void*>(r.ExceptionInformation[1])))
+                    f += ",\"memory\":" + quote(rt::os::vm::describe(*m));
                 // A call through a null or bad pointer leaves no frame to unwind from; the return address is the
                 // word at RSP, which names the call site.
                 if (op == 8 && info.ContextRecord) {
@@ -285,10 +281,9 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
                         {"rdi", c.Rdi}, {"rbp", c.Rbp}, {"r8", c.R8},   {"r9", c.R9},   {"r10", c.R10},
                         {"r11", c.R11}, {"r12", c.R12}, {"r13", c.R13}, {"r14", c.R14}, {"r15", c.R15}};
                     for (const auto& [name, value] : regs) {
-                        MEMORY_BASIC_INFORMATION m{};
-                        if (value < 0x10000 || !VirtualQuery(reinterpret_cast<const void*>(value), &m, sizeof(m)) ||
-                            m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !m.Protect)
-                            continue;
+                        const auto m = value < 0x10000 ? std::nullopt
+                                                       : rt::os::vm::query(reinterpret_cast<const void*>(value));
+                        if (!m || !m->readable()) continue;
                         std::uint8_t bytes[256];
                         SIZE_T got = 0;
                         if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(value), bytes,
@@ -302,9 +297,7 @@ inline void log_exception(const EXCEPTION_POINTERS& info) {
                             words += hex(w);
                         }
                         event("pointee", "\"reg\":" + quote(name) + ",\"value\":" + quote(hex(value)) +
-                                             ",\"memory\":" + quote("type=" + hex(m.Type) + " protect=" +
-                                                                    hex(m.Protect) + " base=" +
-                                                                    hex(reinterpret_cast<uint64_t>(m.AllocationBase))) +
+                                             ",\"memory\":" + quote(rt::os::vm::describe(*m)) +
                                              ",\"words\":" + quote(words));
                     }
                 }

@@ -1,4 +1,5 @@
 // Device resource creation: committed, placed and reserved resources, heaps, footprints, allocation info.
+#include "os/vm.h"
 #include "d3d12/vk/device.h"
 
 namespace rt::d3d12 {
@@ -95,8 +96,8 @@ HRESULT STDMETHODCALLTYPE Device::OpenExistingHeapFromAddress(const void* addres
     constexpr auto method = "ID3D12Device3::OpenExistingHeapFromAddress";
     if (out) *out = nullptr;
     if (!address || !out) return d3d12_trace::result(method, E_INVALIDARG);
-    SIZE_T size = 0;
-    DWORD protect = 0;
+    std::size_t size = 0;
+    rt::os::vm::Protect protect;
     if (!existing_allocation_size(address, size, protect)) return d3d12_trace::result(method, E_INVALIDARG);
     if (!state_.get_host_pointer_properties) {
         log_once("OpenExistingHeapFromAddress (no VK_EXT_external_memory_host; existing heaps are not supported)", 0);
@@ -151,8 +152,8 @@ HRESULT STDMETHODCALLTYPE Device::OpenExistingHeapFromAddress(const void* addres
     D3D12_HEAP_DESC desc{};
     desc.SizeInBytes = size;
     desc.Properties.Type = D3D12_HEAP_TYPE_CUSTOM;
-    desc.Properties.CPUPageProperty = (protect & PAGE_WRITECOMBINE) ? D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE
-                                                                    : D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    desc.Properties.CPUPageProperty =
+        protect.write_combine ? D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE : D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
     desc.Properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
     desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     desc.Flags = D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER |
@@ -162,16 +163,18 @@ HRESULT STDMETHODCALLTYPE Device::OpenExistingHeapFromAddress(const void* addres
     return d3d12_trace::result(method, hand_out(heap, riid, out));
 }
 
-bool Device::existing_allocation_size(const void* address, SIZE_T& size, DWORD& protect) {
-    MEMORY_BASIC_INFORMATION region{};
-    if (!VirtualQuery(address, &region, sizeof(region)) || region.AllocationBase != address) return false;
-    protect = region.Protect;
-    if (protect != PAGE_READWRITE && protect != (PAGE_READWRITE | PAGE_WRITECOMBINE)) return false;
+bool Device::existing_allocation_size(const void* address, std::size_t& size, rt::os::vm::Protect& protect) {
+    namespace vm = rt::os::vm;
+    const auto first = vm::query(address);
+    const auto base = reinterpret_cast<std::uintptr_t>(address);
+    if (!first || first->allocation_base != base) return false;
+    protect = first->protect;
+    if (protect.access != vm::Access::read_write || protect.guard || protect.no_cache) return false;
     size = 0;
     const char* at = static_cast<const char*>(address);
-    while (VirtualQuery(at + size, &region, sizeof(region)) && region.AllocationBase == address) {
-        if (region.State != MEM_COMMIT || region.Protect != protect) return false;
-        size += region.RegionSize;
+    for (auto region = vm::query(at); region && region->allocation_base == base; region = vm::query(at + size)) {
+        if (region->state != vm::State::committed || region->protect != protect) return false;
+        size += region->size;
     }
     return size != 0;
 }

@@ -1,6 +1,7 @@
 // The Vulkan-backed ID3D12Device class.
 #pragma once
 
+#include "os/vm.h"
 #include "d3d12/vk/objects.h"
 
 namespace rt::d3d12 {
@@ -389,7 +390,7 @@ public:
     // PAGE_READWRITE, or PAGE_READWRITE | PAGE_WRITECOMBINE: what the host runtime accepts (a write-combined range
     // opens as a WRITE_COMBINE heap). False for an address inside an allocation, a reserved or free page, another
     // protection (read-only, PAGE_NOCACHE), or two protections in one allocation.
-    static bool existing_allocation_size(const void* address, SIZE_T& size, DWORD& protect);
+    static bool existing_allocation_size(const void* address, std::size_t& size, rt::os::vm::Protect& protect);
 
     // create_buffer_at_host_address (Xbox device slot 133). The heap the resource reports is CUSTOM / WRITE_BACK / L0,
     // what OpenExistingHeapFromAddress gives the same pages, since the CPU keeps writing them.

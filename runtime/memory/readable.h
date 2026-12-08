@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include "os/vm.h"
 #include "os/lock.h"
 
 namespace rt::memory {
@@ -231,10 +232,6 @@ inline std::uint64_t title_extent(std::uint64_t va, std::uint64_t cap) {
     return at - va;
 }
 
-inline bool region_readable(const MEMORY_BASIC_INFORMATION& m) {
-    return m.State == MEM_COMMIT && m.Protect && !(m.Protect & (PAGE_NOACCESS | PAGE_GUARD));
-}
-
 enum class Need : std::uint8_t { all, any };
 
 // Whether all (or any) of [va, va + n) is readable title memory
@@ -255,11 +252,11 @@ inline bool readable(std::uint64_t va, std::uint64_t n, Need need = Need::all) {
         return need == Need::all;
     }
     for (std::uint64_t at = va; at < to;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi))) return false;
-        const std::uint64_t end = reinterpret_cast<std::uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const auto region = rt::os::vm::query(reinterpret_cast<void*>(at));
+        if (!region) return false;
+        const std::uint64_t end = region->base + region->size;
         if (end <= at) return false;
-        const bool ok = region_readable(mbi);
+        const bool ok = region->readable();
         if (ok && need == Need::any) return true;
         if (!ok && need == Need::all) return false;
         at = end;

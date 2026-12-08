@@ -3,6 +3,7 @@
 
 #include <array>
 
+#include "os/vm.h"
 #include "d3d12/vk/device_state.h"
 
 namespace rt::d3d12 {
@@ -55,15 +56,14 @@ public:
                                 wt::cursor(wt::track(reinterpret_cast<std::uintptr_t>(title), std::size_t(bytes))));
                         }
                     }
-                    MEMORY_BASIC_INFORMATION mbi{};
-                    VirtualQuery(title, &mbi, sizeof(mbi));
-                    BT_INFO("d3d12", "placed descriptor heap %p + %llu bytes: %s, host protect 0x%lx type 0x%lx\n",
+                    const auto region = rt::os::vm::query(title);
+                    BT_INFO("d3d12", "placed descriptor heap %p + %llu bytes: %s, host %s\n",
                             static_cast<void*>(title), (unsigned long long)bytes,
                             direct ? "on title slabs, bound at its GPU address (no copies)"
                             : rt::d3d12_xs::title_slab_backed(reinterpret_cast<std::uint64_t>(title), std::size_t(bytes))
                                 ? "on a title slab, copied (not page-aligned)"
                                 : "not on a slab, copied",
-                            (unsigned long)mbi.Protect, (unsigned long)mbi.Type);
+                            region ? rt::os::vm::describe(*region).c_str() : "unknown");
                 }
             }
         } else {

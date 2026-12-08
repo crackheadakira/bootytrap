@@ -1,6 +1,7 @@
 // Console pipelines: graphics pipelines from console descriptions, derived pipelines, native compute code.
 #include <mutex>
 #include <set>
+#include "os/vm.h"
 #include "d3d12/xs/proxy.h"
 #include "os/text.h"
 #include "os/file.h"
@@ -563,9 +564,12 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
                 char peek[3 * 32 + 1] = "";
                 const std::uint64_t v = q[i];
                 const std::uint64_t next = i + 1 < 16 ? q[i + 1] : 0;
-                MEMORY_BASIC_INFORMATION mbi{};
-                if (v >= 0x10000 && VirtualQuery(reinterpret_cast<void*>(v), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
-                    (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)))
+                const auto region = v >= 0x10000 ? rt::os::vm::query(reinterpret_cast<void*>(v)) : std::nullopt;
+                using rt::os::vm::Access;
+                if (region && region->state == rt::os::vm::State::committed &&
+                    (region->protect.access == Access::read || region->protect.access == Access::read_write ||
+                     region->protect.access == Access::read_execute ||
+                     region->protect.access == Access::read_write_execute))
                     for (int b = 0; b < 32; ++b)
                         std::snprintf(peek + 3 * b, 4, "%02x ", reinterpret_cast<const std::uint8_t*>(v)[b]);
                 BT_INFO("d3d12_xs", "slot 57 VS-less desc %d +0x%02x = 0x%016llx (next 0x%llx) %s\n",
