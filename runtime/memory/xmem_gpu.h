@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -82,6 +83,10 @@ void pool_gpu_unmap(std::uint64_t dir_va);
 bool move_slab_run_to_gtt(std::uint64_t va, std::uint64_t size);
 // Zeroed GPU-coherent memory in a GTT slab (null when slabs are off or full): the CPU writes it, the window binds it
 void* gpu_coherent_alloc(std::size_t bytes);
+// Reserve an arena inside the GPU window and give its 64 KiB-aligned subranges
+// persistent CPU/GPU slab backing. Callers keep CPU and GPU allocation regions separate.
+void* reserve_stream_arena(std::size_t bytes, std::uint64_t window_size);
+bool back_stream_arena(std::uint64_t va, std::size_t bytes, SlabPlacement placement);
 // Pool pages with memory now (BOOTYTRAP_POOL_SLABS), in 64 KiB pages
 void pool_backed_pages(std::uint64_t& vram, std::uint64_t& gtt);
 

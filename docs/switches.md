@@ -152,6 +152,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_SLAB_HEAPS` | str | unset | gtt: put every title memory slab in GTT (default: coherent in GTT, rest in VRAM) |
 | `BOOTYTRAP_SLAB_PHYSICAL` | str | `regions` | Physical pages outside the streaming pool (0x280): regions = by the region they are first mapped into, CPU-cached GPU-writable regions (no PAGE_WRITECOMBINE, no GPU read-only) in GTT, the rest in VRAM (sp648: late cutscene 170 -> 57 ms); vram = all in VRAM; gtt = all in GTT (sp644: GPU time x4) |
 | `BOOTYTRAP_SPARSE_TEXTURES` | flag | `1` | Make qualifying title textures sparse images bound page by page |
+| `BOOTYTRAP_STREAM_PAGER` | flag | `0` | Experimental fixed-address streaming allocator for the supported title build |
 | `BOOTYTRAP_TABLE_BUFFERS_EXACT` | flag | `1` | With TABLE_EXTENTS_EXACT: decode a table's buffer descriptors only at the offsets its pipelines load as V#s (index table_buffers); every slot where that is unknown |
 | `BOOTYTRAP_TABLE_EXTENTS_EXACT` | flag | `1` | Copy a bound descriptor table as far as the shaders that use it read (index table_extents), the 64-descriptor floor only where that is unknown |
 | `BOOTYTRAP_TEXTURES_IN_PLACE` | flag | `1` | Sample title textures in the console's own tiling where the title put them, with no copy (needs BOOTYTRAP_POOL_SLABS or title memory slabs under them, patches/mesa/0001 and, under Wine, patches/wine/0004); refused shapes and formats are copied as before |

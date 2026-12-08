@@ -46,6 +46,7 @@
 #include "core/window_close.h"
 #include "diag/copy_ledger.h"
 #include "diag/pool_access.h"
+#include "memory/stream_pager.h"
 #include "memory/pool_roles.h"
 #include "memory/pool_writes.h"
 #include "platform/gameinput.h"
@@ -976,6 +977,10 @@ int wmain(int argc, wchar_t** argv) {
         bootytrap::copy_ledger::install(main_module.base);
         bootytrap::pool_access::install(main_module.base);
         bootytrap::pool_writes::install(main_module.base);
+        if (!rt::memory::stream_pager::install(main_module.base, main_module.size)) {
+            BT_ERROR("stream pager", "the experimental title hooks could not be installed\n");
+            return 1;
+        }
         bootytrap::pool_roles::install(main_module.base);
         rt::memory::note_title_allocation(main_module.base, main_module.size, rt::memory::Owner::image);
         if (run) bootytrap::window_close::install();

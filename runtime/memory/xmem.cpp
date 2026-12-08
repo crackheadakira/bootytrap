@@ -2001,15 +2001,22 @@ bool slab_backed(std::uint64_t va, std::uint64_t size) {
     if (!size || !g_slabs.allocate) return false;
     physical::State& s = physical::state();
     const physical::Locked lock(s);
-    if (auto r = s.private_runs.upper_bound(uintptr_t(va)); r != s.private_runs.begin()) {
-        --r;
-        if (va >= r->first && va + size <= r->first + r->second.bytes) return true;
-    }
-    for (uintptr_t page = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1); page < va + size; page += physical::kPage) {
+    if (size > UINT64_MAX - va) return false;
+    const auto end = va + size;
+    for (uintptr_t page = uintptr_t(va) & ~(uintptr_t(physical::kPage) - 1); page < end;) {
+        if (auto r = s.private_runs.upper_bound(page); r != s.private_runs.begin()) {
+            --r;
+            const auto next = r->first + r->second.bytes;
+            if (page < next) {
+                page = next;
+                continue;
+            }
+        }
         const auto v = s.views.find(page);
         if (v == s.views.end()) return false;
         const physical::Frame* f = physical::view_frame(s, v->second);
         if (!f || !f->slab) return false;
+        page += physical::kPage;
     }
     return true;
 }
@@ -2192,6 +2199,59 @@ bool move_slab_run_to_gtt(std::uint64_t va, std::uint64_t size) {
 void* gpu_coherent_alloc(std::size_t bytes) {
     if (!slabs_on()) return nullptr;
     return physical::slab_virtual_alloc(bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | 0x2000 | 0x20000);
+}
+
+void* reserve_stream_arena(std::size_t bytes, std::uint64_t window_size) {
+    constexpr std::uint64_t first = 1ull << 32;
+    const auto alloc = virtual_alloc2();
+    if (!alloc || !bytes || window_size <= first || bytes > window_size - first ||
+        bytes % physical::kPage)
+        return nullptr;
+    MEM_ADDRESS_REQUIREMENTS bounds{};
+    bounds.LowestStartingAddress = reinterpret_cast<void*>(first);
+    bounds.HighestEndingAddress = reinterpret_cast<void*>(window_size - 1);
+    bounds.Alignment = physical::kPage;
+    MEM_EXTENDED_PARAMETER parameter{};
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &bounds;
+    void* arena = alloc(GetCurrentProcess(), nullptr, bytes, MEM_RESERVE, PAGE_READWRITE, &parameter, 1);
+    rt::memory::note_title_allocation(arena, bytes, rt::memory::Owner::slab, nullptr, 1);
+    return arena;
+}
+
+bool back_stream_arena(std::uint64_t va, std::size_t bytes, SlabPlacement placement) {
+    if (!slabs_on() || !bytes || va % physical::kPage || bytes % physical::kPage || bytes > UINT64_MAX - va)
+        return false;
+    const CommitStateChange commit_state_change;
+    physical::State& s = physical::state();
+    const physical::Locked lock(s);
+    const auto end = va + bytes;
+    for (auto at = va; at < end;) {
+        const auto next = s.private_runs.upper_bound(at);
+        if (next != s.private_runs.begin()) {
+            const auto prev = std::prev(next);
+            const auto backed_end = prev->first + prev->second.bytes;
+            if (at < backed_end) {
+                at = backed_end;
+                continue;
+            }
+        }
+        const auto gap_end = next == s.private_runs.end() ? end : std::min<std::uint64_t>(end, next->first);
+        SlabRun run;
+        if (!g_slabs.allocate(placement, gap_end - at, run)) return false;
+        void* const address = reinterpret_cast<void*>(at);
+        if (!g_slabs.map(run, address)) {
+            g_slabs.free(run);
+            return false;
+        }
+        std::memset(address, 0, gap_end - at);
+        s.private_runs.emplace(at, run);
+        if (s.gpu_listening)
+            for (std::uint64_t off = 0; off < run.bytes; off += physical::kPage)
+                s.gpu_events.push_back({at + off, reinterpret_cast<void*>(run.memory), run.offset + off, true});
+        at = gap_end;
+    }
+    return true;
 }
 
 void pool_backed_pages(std::uint64_t& vram, std::uint64_t& gtt) {

@@ -29,9 +29,11 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "platform/dstorage_memory.h"
 #include "platform/dstorage_xs_abi.h"
 #include "zlib.h"
 #include "diag/dstorage_trace.h"
@@ -64,6 +66,52 @@ std::atomic<rt::dstorage::PagesIo> g_pages_io{nullptr};
 // Told about every memory-destination write (rt::xmem::note_va_written, set by main): the D3D12 layer's copies of the
 // pages written must follow
 std::atomic<rt::dstorage::VaWritten> g_va_written{nullptr};
+
+// A request owns its title-memory ranges from EnqueueRequest until the worker has
+// finished accessing them. The pager consults this without taking a queue lock.
+struct MemoryRange {
+    std::uint64_t va = 0;
+    std::size_t bytes = 0;
+
+    bool overlaps(MemoryRange other) const {
+        if (!bytes || !other.bytes) return false;
+        return va <= other.va ? other.va - va < bytes : va - other.va < other.bytes;
+    }
+};
+
+struct MemoryRequests {
+    std::mutex mutex;
+    MemoryRange tracked;
+    std::uint64_t next = 0;
+    std::unordered_map<std::uint64_t, std::array<MemoryRange, 2>> pending;
+};
+
+std::atomic<MemoryRequests*> g_memory_requests{nullptr};
+
+std::uint64_t track_request(const DSTORAGE_REQUEST& request) {
+    auto* state = g_memory_requests.load(std::memory_order_acquire);
+    if (!state) return 0;
+    const auto flags = request.Options.AsUINT64;
+    std::array<MemoryRange, 2> ranges{};
+    if (!(flags & options::kDestinationPages) && request.Destination)
+        ranges[0] = {reinterpret_cast<std::uint64_t>(request.Destination), request.DestinationSize};
+    if (options::source_type(flags) == DSTORAGE_REQUEST_SOURCE_MEMORY && !(flags & options::kSourcePages) &&
+        request.Source)
+        ranges[1] = {reinterpret_cast<std::uint64_t>(request.Source), request.SourceSize};
+
+    if (!state->tracked.overlaps(ranges[0]) && !state->tracked.overlaps(ranges[1])) return 0;
+    std::lock_guard lock(state->mutex);
+    const auto id = ++state->next;
+    state->pending.emplace(id, ranges);
+    return id;
+}
+
+void untrack_request(std::uint64_t id) {
+    if (!id) return;
+    auto* state = g_memory_requests.load(std::memory_order_acquire);
+    std::lock_guard lock(state->mutex);
+    state->pending.erase(id);
+}
 
 // ---- Logging ------------------------------------------------------------------------------------------------------
 
@@ -651,6 +699,7 @@ struct Entry {
     ID3D12Fence* fence = nullptr;  // a reference
     uint64_t value = 0;
     HANDLE event = nullptr;  // a duplicate the entry owns
+    std::uint64_t memory_request = 0;
     std::int64_t enqueued_ns = 0;  // DEBUG: EnqueueRequest's time, for the census latency
 };
 
@@ -760,6 +809,7 @@ public:
             }
             e.counted = true;  // TotalRequestCount is "submitted requests" (DSTORAGE_PRIORITY_STATS): see submit_locked
             e.enqueued_ns = bootytrap::stats::now_ns();
+            if (SUCCEEDED(e.enqueue_error)) e.memory_request = track_request(e.request);
         }
         enqueue(std::move(e));
     }
@@ -1364,6 +1414,8 @@ private:
     }
 
     static void release_references(Entry& e) {
+        untrack_request(e.memory_request);
+        e.memory_request = 0;
         if (e.file) e.file->Release();
         if (e.status) e.status->Release();
         if (e.fence) e.fence->Release();
@@ -1551,6 +1603,25 @@ HRESULT WINAPI dstorage_get_factory(REFIID riid, void** ppv) {
 }  // namespace
 
 void rt::dstorage::set_pages_io(PagesIo io) { g_pages_io.store(io, std::memory_order_release); }
+void rt::dstorage::track_memory_range(std::uint64_t va, std::size_t bytes) {
+    auto state = std::make_unique<MemoryRequests>();
+    state->tracked = {va, bytes};
+    MemoryRequests* expected = nullptr;
+    if (g_memory_requests.compare_exchange_strong(expected, state.get(), std::memory_order_release,
+                                                  std::memory_order_relaxed))
+        state.release();
+}
+
+bool rt::dstorage::memory_in_use(std::uint64_t va, std::size_t bytes) {
+    auto* state = g_memory_requests.load(std::memory_order_acquire);
+    if (!state) return false;
+    const MemoryRange range{va, bytes};
+    std::lock_guard lock(state->mutex);
+    for (const auto& entry : state->pending)
+        if (range.overlaps(entry.second[0]) || range.overlaps(entry.second[1])) return true;
+    return false;
+}
+
 void rt::dstorage::set_va_written(VaWritten written) { g_va_written.store(written, std::memory_order_release); }
 
 // The console module names; docs/directstorage.md has the evidence and the confidence for each.

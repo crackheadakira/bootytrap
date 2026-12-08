@@ -175,6 +175,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/file_system.cpp
     platform/winhttp_offline.cpp
     memory/xmem.cpp
+    memory/stream_pager.cpp
     platform/acphal.cpp
     platform/xapu_chad.cpp
     d3d12/xs/d3d12_xs.cpp
