@@ -3,7 +3,7 @@
 Use RenderDoc to capture a frame of the game as our runtime records it in Vulkan, and to look at it afterwards. You
 can open the capture in the RenderDoc viewer, or read it offline with `rdc_frame`, which needs no GPU replay.
 
-Stock RenderDoc 1.46 cannot capture the game. This repository carries a patch for it (`tools/renderdoc/`). This page
+Stock RenderDoc 1.46 cannot capture the game. This repository carries a patch for it (`patches/renderdoc/`). This page
 covers building it, capturing, opening and exporting a capture, and the problems we have hit.
 
 ## Why a patched RenderDoc
@@ -23,7 +23,7 @@ application:
   - Without them, the layer dropped the structures and the driver refused every in-place texture.
   - Every streamed texture then became a CPU-filled copy, and loading crawled: 0 frames in 10 s at 153 s (sp582).
 
-`tools/renderdoc/bootytrap-renderdoc.patch` (against RenderDoc tag `v1.46`) changes this:
+`patches/renderdoc/bootytrap-renderdoc.patch` (against RenderDoc tag `v1.46`) changes this:
 
 | change | why |
 |---|---|
@@ -46,10 +46,10 @@ system's 1.46 viewer runs on the patched library (see Opening a capture).
 ```sh
 git clone https://github.com/baldurk/renderdoc.git && cd renderdoc
 git checkout v1.46
-git apply <repo>/tools/renderdoc/bootytrap-renderdoc.patch
+git apply <repo>/patches/renderdoc/bootytrap-renderdoc.patch
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_QRENDERDOC=OFF -DENABLE_PYRENDERDOC=OFF
 ninja -C build
-mkdir -p layer && cp <repo>/tools/renderdoc/renderdoc_capture.json layer/
+mkdir -p layer && cp <repo>/patches/renderdoc/renderdoc_capture.json layer/
 ```
 
 This produces:
@@ -105,7 +105,7 @@ Before capturing:
 ## Opening a capture
 
 ```sh
-tools/renderdoc/qrenderdoc.sh captures/<name>/rdc/<capture>.rdc
+patches/renderdoc/qrenderdoc.sh captures/<name>/rdc/<capture>.rdc
 ```
 
 This runs the system `qrenderdoc` (1.46, the same ABI) with `LD_LIBRARY_PATH` pointing at the patched library, on the
@@ -183,7 +183,7 @@ More on `replay`:
 | GPU reset in the BVH build, only under RenderDoc | `VK_EXT_external_memory_host` hidden | run `vulkaninfo` through the layer and without it, and compare the extension lists |
 | run killed during the capture, or `Not enough memory for command submission!` and a lost device right after it | GTT full: initial states staged in GTT beside the game's ~4 GB | `RDOC_MEM=256` (worked in sp584); `BOOTYTRAP_GUARD_GTT=10000` |
 | freeze report during the capture | the freeze watch | `BOOTYTRAP_FREEZE_MS=0` (`RENDERDOC=1` sets it) |
-| qrenderdoc cannot open the capture | the stock library | open it through `tools/renderdoc/qrenderdoc.sh` |
+| qrenderdoc cannot open the capture | the stock library | open it through `patches/renderdoc/qrenderdoc.sh` |
 | an XML export of many GB | every buffer exported | `RDOC_SD_BUFFER_MAX` / `RDOC_SD_BUFFER_KEEP` |
 | `in-place title textures refused by the driver` only under RenderDoc, loading crawls | a layer built before the console-layout image structures were added | rebuild the layer from the current patch; `BOOTYTRAP_TEXTURES_IN_PLACE=0` is the fallback (copies) |
 | qrenderdoc replay of an in-world capture crawls (sp584: one thread busy for minutes, ~100 MB of 5.5 GB read) | 97% in `GPUAddressRangeTracker::AddRangeAtIndex`: every in-place image's descriptor-lookup address was its placeholder memory + offset, so ~23k images shared one address and the overlap lists grew quadratically | fixed in the patch (in-place images use their buffer's address + offset); `RDOC_INIT_CACHE` keeps RAM down |

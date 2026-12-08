@@ -44,3 +44,6 @@ __pycache__/
 .vscode
 .cache
 compile_commands.json
+
+# ---- moved out of the repo (still on disk): upstream Leonida leftovers and format-RE tools ----
+attic/

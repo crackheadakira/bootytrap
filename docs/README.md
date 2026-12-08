@@ -62,7 +62,7 @@ method, scope and caveats. No game data is included.
 | Document | Measured content |
 |---|---|
 | [d3d12_vulkan.md](d3d12_vulkan.md) | Xbox D3D12 to Vulkan plan and status; device proxy, queues, command lists, barriers, copies. |
-| [renderdoc.md](renderdoc.md) | Capturing the game with the patched RenderDoc 1.46 (`tools/renderdoc/`): why stock 1.46 fails (placed maps, host imports), building, the capture settings, opening captures, the XML+ZIP export and `rdc_frame`, and the problems hit so far. |
+| [renderdoc.md](renderdoc.md) | Capturing the game with the patched RenderDoc 1.46 (`patches/renderdoc/`): why stock 1.46 fails (placed maps, host imports), building, the capture settings, opening captures, the XML+ZIP export and `rdc_frame`, and the problems hit so far. |
 | [boot.md](boot.md) | The first real boot: the `gta6rt --trace`/`--trace-d3d12` runbook, the startup + D3D12 trace summary (`tools/boot_trace.py`), the triage order and the Q1–Q22 checklist. |
 | [retail_boot_chain.md](retail_boot_chain.md) | How far `gta6rt --run` gets with the retail executable: the stops in order and what clears each, the physical-page export shapes, and device slots 26, 48 and 73. |
 | [descriptor_lookup_apple.md](descriptor_lookup_apple.md) | M3 Max GPU timings for texture and sampler descriptor lookups at 1k, 10k and 100k live entries. |
