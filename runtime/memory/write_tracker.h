@@ -34,6 +34,7 @@
 #include "os/vm.h"
 #include "core/log.h"
 #include "core/switches.h"
+#include "os/process.h"
 
 namespace bootytrap::write_tracker {
 
@@ -174,7 +175,7 @@ bool sync(Cursor& c, std::uintptr_t from, std::uintptr_t to, Copy&& copy, std::u
         if (!rt::os::vm::protect(reinterpret_cast<void*>(g.base + p * kPage), (q - p) * kPage, rt::os::vm::kRead)) {
             // Memory whose protection cannot change (the title's own GPU allocations, say) never faults on a write,
             // so a copy here would be the last one: such pages are copied every time instead, as excluded ones.
-            const DWORD error = GetLastError();
+            const std::uint32_t error = rt::os::last_error();
             const auto region = rt::os::vm::query(reinterpret_cast<void*>(g.base + p * kPage));
             BT_WARN_FIRST(4, "write tracker", "pages at %p (+%zu) cannot be made read-only (error %lu, %s); they "
                                   "are copied at every sync\n", reinterpret_cast<void*>(g.base + p * kPage),

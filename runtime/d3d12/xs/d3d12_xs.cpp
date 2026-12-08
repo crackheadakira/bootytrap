@@ -27,9 +27,15 @@
 
 namespace {
 
+// The host's own d3d12.dll (BOOTYTRAP_D3D12=host, under Wine). Natively there is none: the Vulkan layer is the only
+// backend, so every host export reads as missing.
 FARPROC host(const char* name) {
+#if defined(_WIN32)
     static HMODULE d3d12 = LoadLibraryExA("d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     FARPROC p = d3d12 ? GetProcAddress(d3d12, name) : nullptr;
+#else
+    FARPROC p = nullptr;
+#endif
     if (!p) BT_INFO("d3d12_xs", "host d3d12.dll has no %s\n", name);
     return p;
 }

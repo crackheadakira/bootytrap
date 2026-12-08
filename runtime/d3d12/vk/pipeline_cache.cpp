@@ -2,16 +2,14 @@
 #include "d3d12/vk/device.h"
 #include "os/clock.h"
 #include "os/file.h"
+#include "os/process.h"
 
 namespace rt::d3d12 {
 namespace vkd {
 // The pipelines build stage writes its cache beside bootytrap.exe, independently of the working directory.
 std::filesystem::path pipeline_cache_path() {
-    std::wstring path(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!length || length >= path.size()) return {};
-    path.resize(length);
-    return std::filesystem::path(path).parent_path() / L"pipeline_cache.bin";
+    const std::filesystem::path exe = rt::os::executable_path();
+    return exe.empty() ? exe : exe.parent_path() / "pipeline_cache.bin";
 }
 
 // A corpus cache may be several GiB. Keep the read-only view alive through vkCreatePipelineCache

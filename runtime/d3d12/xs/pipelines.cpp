@@ -161,7 +161,7 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
                 if (sources) {
                     const auto code = reinterpret_cast<std::uintptr_t>(xbox_desc->kind6);
                     bootytrap::dstorage_trace::Record hit, from;
-                    const auto narrow = [](const std::wstring& w) {
+                    const auto narrow = [](const rt::os::wstring& w) {
                         char text[520];
                         rt::os::utf8_into(w.c_str(), text, sizeof(text));
                         return std::string(text);

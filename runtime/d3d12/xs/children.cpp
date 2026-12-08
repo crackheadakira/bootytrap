@@ -1,4 +1,6 @@
 // Queue, fence and allocator proxies, frame events and the pacer, the fence mirror and the queue's PresentX.
+#include "os/process.h"
+#include "os/handle.h"
 #include "os/fault.h"
 #include "d3d12/xs/proxy.h"
 #include "os/clock.h"
@@ -237,7 +239,7 @@ DWORD WINAPI fence_mirror_thread(void* param) {
         }
         m->value.store(v, std::memory_order_release);
         if (v == UINT64_MAX) return 0;
-        if (SUCCEEDED(m->fence->SetEventOnCompletion(v + 1, m->event))) WaitForSingleObject(m->event, 100);
+        if (SUCCEEDED(m->fence->SetEventOnCompletion(v + 1, m->event))) rt::os::handle::wait(m->event, 100);
         else rt::os::sleep_ms(1);
     }
 }
@@ -253,7 +255,7 @@ std::uint64_t* fence_value_address(ChildProxy* self) {
     auto* m = new FenceMirror;
     m->fence = fence;
     m->value.store(fence->GetCompletedValue(), std::memory_order_relaxed);
-    m->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    m->event = rt::os::handle::create_event(false, false);
     rt::os::start_thread([m] { fence_mirror_thread(m); });
     mirrors.emplace(self, m);
     BT_INFO("d3d12_xs", "fence slot 12: value address %p for fence %p (mirror #%zu)\n",
@@ -294,7 +296,7 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
         bootytrap::stats::frame_histogram().add(before ? at - before : 0, at);
         bootytrap::pe_sampler::note_frame(bootytrap::stats::present_x.count.load(std::memory_order_relaxed));
     }
-    bootytrap::stats::present_x_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    bootytrap::stats::present_x_thread.store(rt::os::thread_id(), std::memory_order_relaxed);
     // DEBUG: the boot timeline at the first presents (and every 1000th), seconds since the process started
     if (sw::get(sw::REPORTS)) {
         namespace st = bootytrap::stats;
@@ -323,7 +325,7 @@ bool install_table_overrun_handler() {
     static const bool installed = [] {
         if (rt::os::fault::add_handler(&table_overrun_handler, rt::os::fault::Order::last)) return true;
         BT_WARN("d3d12_xs", "the fault handler could not be added (error %lu); a slot past a queue or "
-                     "fence proxy table faults without being named\n", GetLastError());
+                     "fence proxy table faults without being named\n", rt::os::last_error());
         return false;
     }();
     return installed;

@@ -181,6 +181,34 @@ inline void* NtCurrentTeb() {
 
 #define _ReturnAddress() __builtin_return_address(0)
 
+// ---- Virtual-key codes (winuser.h), as the keyboard pad and hotkeys name keys ----
+#define VK_LBUTTON 0x01
+#define VK_RBUTTON 0x02
+#define VK_MBUTTON 0x04
+#define VK_XBUTTON1 0x05
+#define VK_XBUTTON2 0x06
+#define VK_BACK 0x08
+#define VK_TAB 0x09
+#define VK_RETURN 0x0D
+#define VK_SHIFT 0x10
+#define VK_CONTROL 0x11
+#define VK_MENU 0x12
+#define VK_ESCAPE 0x1B
+#define VK_SPACE 0x20
+#define VK_LEFT 0x25
+#define VK_UP 0x26
+#define VK_RIGHT 0x27
+#define VK_DOWN 0x28
+#define VK_F1 0x70
+#define VK_F8 0x77
+#define VK_F9 0x78
+#define VK_LSHIFT 0xA0
+#define VK_RSHIFT 0xA1
+#define VK_LCONTROL 0xA2
+#define VK_RCONTROL 0xA3
+#define VK_LMENU 0xA4
+#define VK_RMENU 0xA5
+
 // ---- Virtual memory (winnt.h, memoryapi.h) ----
 #define PAGE_NOACCESS 0x01u
 #define PAGE_READONLY 0x02u

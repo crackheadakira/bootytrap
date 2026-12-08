@@ -6,6 +6,7 @@
 #include "d3d12/xs/list_probe.h"
 #include "diag/submit_timeline.h"
 #include "os/clock.h"
+#include "os/process.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -220,7 +221,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                                     "%s\n", dir.c_str());
                             std::fflush(stdout);
                             std::fflush(stderr);
-                            TerminateProcess(GetCurrentProcess(), 0x53544F50);  // "STOP"
+                            rt::os::terminate_process(0x53544F50);  // "STOP"
                         }
                         if (bootytrap::label_trace_lists() && !probe->label_writes.empty()) {
                             BT_INFO_FIRST(200000, "label trace", "L%u executed on queue %p (real %p) (closed at %lld "
@@ -229,7 +230,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
                                     static_cast<void*>(self), static_cast<void*>(self->real), probe->closed_ms,
                                     bootytrap::label_trace_ms(), probe->label_writes.size(),
                                     (unsigned long long)probe->label_writes[0].first,
-                                    (unsigned long long)probe->label_writes[0].second, GetCurrentThreadId());
+                                    (unsigned long long)probe->label_writes[0].second, rt::os::thread_id());
                         }
                         if (probe->open) {
                             static auto& open_exec = bootytrap::stats::named("lists.executed_while_open");
@@ -343,7 +344,7 @@ void** get_child_vtable() {
                 fill_child_vtable<K>(table);
                 if (!rt::os::vm::protect(base, page, rt::os::vm::kRead))  // the table works, but stays writable
                     BT_WARN("d3d12_xs", "%s proxy table stays writable (error %lu)\n",
-                                 child_kind_name<K>(), GetLastError());
+                                 child_kind_name<K>(), rt::os::last_error());
                 S::table_begin.store(reinterpret_cast<std::uintptr_t>(table), std::memory_order_release);
                 S::region_end.store(reinterpret_cast<std::uintptr_t>(base) + kTableRegion, std::memory_order_release);
                 // table_end is what "guarded" means (command_object_tables_guarded, the fault logger): set only when

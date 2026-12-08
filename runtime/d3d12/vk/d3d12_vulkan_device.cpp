@@ -4,6 +4,7 @@
 // info, CPU texture copies (WriteToSubresource/ReadFromSubresource), query heaps, a few feature queries. Everything else is a
 // generated stub that reports itself once. See docs/d3d12_vulkan.md section 4.1/4.2 for what each answer means and
 // what is still open.
+#include "os/handle.h"
 #include "os/vm.h"
 #include "d3d12/vk/device.h"
 
@@ -809,7 +810,7 @@ HRESULT STDMETHODCALLTYPE Device::SetBackgroundProcessingMode(D3D12_BACKGROUND_P
         unsigned(action) > unsigned(D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS))
         return E_INVALIDARG;
     if (further_measurements) *further_measurements = FALSE;
-    if (event) SetEvent(event);
+    if (event) rt::os::handle::set_event(event);
     return S_OK;
 }
 

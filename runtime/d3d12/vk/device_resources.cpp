@@ -1,6 +1,7 @@
 // Device resource creation: committed, placed and reserved resources, heaps, footprints, allocation info.
 #include "os/vm.h"
 #include "d3d12/vk/device.h"
+#include "os/handle.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -297,8 +298,7 @@ HRESULT Device::create_at_host_address(void* address, const D3D12_RESOURCE_DESC&
 HRESULT STDMETHODCALLTYPE Device::OpenExistingHeapFromFileMapping(HANDLE file_mapping, REFIID, void** out) {
     constexpr auto method = "ID3D12Device3::OpenExistingHeapFromFileMapping";
     if (out) *out = nullptr;
-    DWORD flags = 0;
-    if (!file_mapping || !out || !GetHandleInformation(file_mapping, &flags))
+    if (!out || !rt::os::handle::valid(file_mapping))
         return d3d12_trace::result(method, E_INVALIDARG);
     log_once("OpenExistingHeapFromFileMapping (existing heaps are not supported)", 0);
     return d3d12_trace::result(method, E_NOTIMPL);

@@ -85,10 +85,10 @@ inline void note_once(const char* what) {
 // label, so the event still nests.
 inline std::string event_label(UINT metadata, const void* data, UINT size) {
     if (!data || !size) return {};
-    std::wstring wide;
+    rt::os::wstring wide;
     if (metadata == 0) {
-        const auto* text = static_cast<const wchar_t*>(data);
-        const std::size_t limit = size / sizeof(wchar_t);
+        const auto* text = static_cast<const rt::os::wchar*>(data);
+        const std::size_t limit = size / sizeof(rt::os::wchar);
         std::size_t n = 0;
         while (n < limit && text[n]) ++n;
         wide.assign(text, n);

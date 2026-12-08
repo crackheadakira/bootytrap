@@ -132,6 +132,18 @@ inline std::size_t utf8_into(const wchar* w, char* out, std::size_t cap) {
     return n;
 }
 
+// ASCII case-insensitive equality (the title's names: DLLs, exports, format names).
+inline bool iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = char(x + 32);
+        if (y >= 'A' && y <= 'Z') y = char(y + 32);
+        if (x != y) return false;
+    }
+    return true;
+}
+
 // The title's ANSI code page (the "A" functions' strings): the Windows code page under Wine, UTF-8 natively.
 inline std::string ansi(wstring_view w) {
 #if defined(_WIN32)

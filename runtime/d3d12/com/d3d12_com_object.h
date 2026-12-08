@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 #include "core/log.h"
+#include "os/wide.h"
 
 namespace rt::d3d12 {
 
@@ -118,7 +119,8 @@ public:
     // WKPDID_D3DDebugObjectName is not touched. A null name, which the host runtime faults on, changes nothing.
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override {
         if (!name) return E_INVALIDARG;
-        return SetPrivateData(kDebugObjectNameW, UINT((std::wcslen(name) + 1) * sizeof(wchar_t)), name);
+        const std::size_t chars = std::char_traits<rt::os::wchar>::length(reinterpret_cast<const rt::os::wchar*>(name));
+        return SetPrivateData(kDebugObjectNameW, UINT((chars + 1) * sizeof(rt::os::wchar)), name);
     }
 
     // WKPDID_D3DDebugObjectNameW (d3dcommon.h), spelled out so nothing needs dxguid.lib.

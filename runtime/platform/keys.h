@@ -12,14 +12,13 @@
 //   F9  a capture of the next two frames (d3d12/xs/list_capture.cpp)
 // F10 opens the window menu on Windows, F11 is for fullscreen and F12 is RenderDoc's capture key.
 
-#include <windows.h>
-
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <thread>
 
+#include "os/win32_types.h"
 #include "os/window.h"
 
 namespace rt::keys {

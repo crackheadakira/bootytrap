@@ -557,48 +557,46 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
         BT_INFO("d3d12", "the Vulkan device was created without presentation support\n");
         return nullptr;
     }
+    // The window's Vulkan surface, made again when one is lost (a display gone): VulkanSwapchain never keeps the
+    // window, this does. Natively the surface comes from the SDL window (os/window.h), not yet wired: no presenter.
+#if defined(_WIN32)
     const auto create_surface = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(
         info.get_instance_proc(info.instance, "vkCreateWin32SurfaceKHR"));
     if (!create_surface) return nullptr;
-    VkWin32SurfaceCreateInfoKHR surface_info{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
-    surface_info.hinstance = GetModuleHandleW(nullptr);
-    surface_info.hwnd = window;
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
-    if (create_surface(info.instance, &surface_info, nullptr, &surface) != VK_SUCCESS) return nullptr;
+    const auto make_surface = [create_surface, hinstance = GetModuleHandleW(nullptr), hwnd = window,
+                               instance = info.instance]() -> VkSurfaceKHR {
+        VkWin32SurfaceCreateInfoKHR surface_info{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+        surface_info.hinstance = hinstance;
+        surface_info.hwnd = hwnd;
+        VkSurfaceKHR made = VK_NULL_HANDLE;
+        return create_surface(instance, &surface_info, nullptr, &made) == VK_SUCCESS ? made : VK_NULL_HANDLE;
+    };
+#else
+    const auto make_surface = []() -> VkSurfaceKHR {
+        BT_WARN_FIRST(1, "d3d12", "no native window surface yet: nothing is presented\n");
+        return VK_NULL_HANDLE;
+    };
+#endif
+    const VkSurfaceKHR surface = make_surface();
+    if (surface == VK_NULL_HANDLE) return nullptr;
     // BOOTYTRAP_PRESENT_NO_TEAR=1 keeps the swapchain FIFO-only (ImmediateThresholdPercent then does nothing).
     // Read per presenter: xbox_present_test sets it between them.
     const bool tear_allowed = !sw::read(sw::PRESENT_NO_TEAR);
-    auto presenter = std::make_unique<bootytrap::VulkanPresenter>(*d->state().context, info.get_instance_proc,
-                                                                info.instance, info.physical, info.queue,
-                                                                info.queue_family, surface,  // owns the surface
-                                                                info.swapchain_maintenance1 && tear_allowed,
-                                                                [window]() -> VkExtent2D {
-                                                                    std::uint32_t w = 0, h = 0;
-                                                                    if (window == rt::os::window::title_window() &&
-                                                                        rt::os::window::client_size(w, h))
-                                                                        return {w, h};
-                                                                    RECT r{};  // a test's own window
-                                                                    if (GetClientRect(window, &r)) {
-                                                                        return {static_cast<uint32_t>(r.right - r.left),
-                                                                                static_cast<uint32_t>(r.bottom - r.top)};
-                                                                    }
-                                                                    return {0, 0};
-                                                                },
-                                                                [create_surface, hinstance = GetModuleHandleW(nullptr),
-                                                                 hwnd = window, instance = info.instance]() -> VkSurfaceKHR {
-                                                                    // A lost surface (display gone) is remade for the
-                                                                    // same window; VulkanSwapchain never retained the
-                                                                    // hwnd, this callback does.
-                                                                    VkWin32SurfaceCreateInfoKHR surface_info{
-                                                                        VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
-                                                                    surface_info.hinstance = hinstance;
-                                                                    surface_info.hwnd = hwnd;
-                                                                    VkSurfaceKHR made = VK_NULL_HANDLE;
-                                                                    if (create_surface(instance, &surface_info, nullptr,
-                                                                                       &made) != VK_SUCCESS)
-                                                                        return VK_NULL_HANDLE;
-                                                                    return made;
-                                                                });
+    auto presenter = std::make_unique<bootytrap::VulkanPresenter>(
+        *d->state().context, info.get_instance_proc, info.instance, info.physical, info.queue, info.queue_family,
+        surface,  // owns the surface
+        info.swapchain_maintenance1 && tear_allowed,
+        [window]() -> VkExtent2D {
+            std::uint32_t w = 0, h = 0;
+            if (window == rt::os::window::title_window() && rt::os::window::client_size(w, h)) return {w, h};
+#if defined(_WIN32)
+            RECT r{};  // a test's own window
+            if (GetClientRect(window, &r))
+                return {static_cast<uint32_t>(r.right - r.left), static_cast<uint32_t>(r.bottom - r.top)};
+#endif
+            return {0, 0};
+        },
+        make_surface);
     if (!presenter->ok()) {
         BT_WARN("d3d12", "cannot present to this window from the device's queue family\n");
         return nullptr;

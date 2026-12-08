@@ -56,9 +56,8 @@ bool first_call(std::atomic<bool>& seen) {
 
 bool trace_enabled() {
     static const bool enabled = [] {
-        char value[8] = {};
-        const DWORD length = GetEnvironmentVariableA("XS_TRACE", value, sizeof(value));
-        return length > 0 && value[0] != '\0' && value[0] != '0';
+        const auto value = bootytrap::sw::environment("XS_TRACE");
+        return value && (*value)[0] != '0';
     }();
     return enabled;
 }
@@ -261,7 +260,13 @@ DeviceProxy* dxgi_owner(void* self) {
     return reinterpret_cast<DeviceProxy*>(static_cast<char*>(self) - offsetof(DeviceProxy, dxgi_vtable));
 }
 
+// The host DXGI's adapter with the device's LUID (the host backend, under Wine). Natively there is no host DXGI: the
+// Vulkan layer sets its own provider (set_device_adapter_provider), so this is never asked.
 HRESULT host_adapter(ID3D12Device* real, REFIID riid, void** out) {
+#if !defined(_WIN32)
+    (void)real, (void)riid, (void)out;
+    return DXGI_ERROR_NOT_FOUND;
+#else
     using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
     static const CreateFactoryFn create_factory = [] {
         const HMODULE dxgi = LoadLibraryExA("dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -276,6 +281,7 @@ HRESULT host_adapter(ID3D12Device* real, REFIID riid, void** out) {
     hr = factory->EnumAdapterByLuid(real->GetAdapterLuid(), riid, out);
     factory->Release();
     return hr;
+#endif
 }
 
 HRESULT dxgi_adapter(DeviceProxy* self, REFIID riid, void** out) {

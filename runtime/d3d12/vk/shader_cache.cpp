@@ -1,6 +1,8 @@
 // Pipeline libraries and shader cache sessions.
 #include "d3d12/vk/device.h"
 #include "os/file.h"
+#include "os/process.h"
+#include "os/wide.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -99,7 +101,7 @@ private:
     }
 
     std::mutex mutex_;
-    std::unordered_map<std::wstring, ID3D12PipelineState*> entries_;
+    std::unordered_map<rt::os::wstring, ID3D12PipelineState*> entries_;
 };
 
 // Process-wide backing for ID3D12Device9::CreateShaderCacheSession and ID3D12ShaderCacheSession (D3D-34).
@@ -190,10 +192,9 @@ struct ShaderCacheStore {
         std::filesystem::create_directories(disk_path.parent_path(), ec);
         static std::atomic<std::uint64_t> write_seq{0};
         const std::uint64_t seq = write_seq.fetch_add(1, std::memory_order_relaxed);
-        wchar_t suffix[64]{};
-        std::swprintf(suffix, std::size(suffix), L".%lu.%lu.%llu.tmp",
-                      static_cast<unsigned long>(GetCurrentProcessId()),
-                      static_cast<unsigned long>(GetCurrentThreadId()), static_cast<unsigned long long>(seq));
+        char suffix[64]{};
+        std::snprintf(suffix, std::size(suffix), ".%lu.%lu.%llu.tmp", static_cast<unsigned long>(rt::os::process_id()),
+                      static_cast<unsigned long>(rt::os::thread_id()), static_cast<unsigned long long>(seq));
         std::filesystem::path tmp = disk_path;
         tmp += suffix;
         {

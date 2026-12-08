@@ -4,20 +4,19 @@
 // is recorded (file, offset, sizes, options, destination range, or the source address of a memory request), so the
 // slot-67 dump can name the file and offset each native program was loaded from.
 
-#include <windows.h>
-
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "core/switches.h"
+#include "os/wide.h"
 
 namespace bootytrap::dstorage_trace {
 
 struct Record {
     std::uintptr_t dest = 0, dest_end = 0;
-    std::wstring file;            // empty for a memory request
+    rt::os::wstring file;         // the title's path; empty for a memory request
     std::uint64_t offset = 0;     // file offset
     std::uint32_t source_size = 0;
     std::uint64_t options = 0;

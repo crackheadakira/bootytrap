@@ -1,5 +1,6 @@
 // The device slot table: forwarding, the Xbox device methods, child and heap creation, the slot thunks.
 #include "d3d12/xs/proxy.h"
+#include "os/fault.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -481,10 +482,11 @@ std::uint64_t WINAPI proxy_slot(DeviceProxy* self, std::uint64_t a1, std::uint64
                          static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
                          static_cast<unsigned long long>(a3), static_cast<unsigned long long>(a4),
                          static_cast<unsigned long long>(a5), static_cast<unsigned long long>(a6));
-            if (riid && !IsBadReadPtr(riid, sizeof(IID))) {
+            IID iid{};  // read through a probe: a4 may not be an IID at all
+            if (riid && rt::os::fault::copy(&iid, riid, sizeof(IID))) {
                 BT_INFO("list-probe", "  a4 as IID {%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\n",
-                             riid->Data1, riid->Data2, riid->Data3, riid->Data4[0], riid->Data4[1], riid->Data4[2],
-                             riid->Data4[3], riid->Data4[4], riid->Data4[5], riid->Data4[6], riid->Data4[7]);
+                             (unsigned long)iid.Data1, iid.Data2, iid.Data3, iid.Data4[0], iid.Data4[1], iid.Data4[2],
+                             iid.Data4[3], iid.Data4[4], iid.Data4[5], iid.Data4[6], iid.Data4[7]);
             }
         }
         note_slot(Slot);

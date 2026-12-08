@@ -3,6 +3,7 @@
 #include "memory/readable.h"
 #include "memory/descriptor_read.h"
 #include "os/file.h"
+#include "os/fault.h"
 
 namespace rt::d3d12 {
 // ---- the diagnostic run (diag/diag_log.h) ----
@@ -75,9 +76,7 @@ ReadResult read_title_va(std::uint64_t va, void* out, std::size_t n) {
     std::uint64_t heap_va = 0, heap_bytes = 0;
     const void* title = nullptr;
     if (diag_read_placed_title(va, out, n, &heap_va, &heap_bytes, &title)) return {Source::placed_heap_title, n, true};
-    SIZE_T got = 0;
-    if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(va), out, n, &got) && got == n)
-        return {Source::title_cpu, n, true};
+    if (rt::os::fault::copy(out, reinterpret_cast<const void*>(va), n)) return {Source::title_cpu, n, true};
     return {};
 }
 

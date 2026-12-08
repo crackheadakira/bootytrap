@@ -711,7 +711,11 @@ void watch_descriptor_write(std::uint64_t va, const std::uint8_t* bytes, std::si
     void* frames[24] = {};
     const int n = rt::os::unwind::capture(0, frames, 24);
     std::string chain;
+#if defined(_WIN32)
     const auto game = reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr));
+#else
+    const std::uintptr_t game = 0;  // natively the frames are printed as they are
+#endif
     for (USHORT f = 0; f < n; ++f) {
         const auto a = reinterpret_cast<std::uintptr_t>(frames[f]);
         char text[32];
@@ -1972,9 +1976,8 @@ rt::memory::ReadResult read_table_view(std::uint64_t table_va, void* out, std::s
     // A descriptor at a time: a read that runs into an unreadable page fails whole
     std::size_t done = 0;
     for (; done < n; done += descriptor_size) {
-        SIZE_T got = 0;
-        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(std::uintptr_t(table_va) + done),
-                               bytes + done, std::min<std::size_t>(descriptor_size, n - done), &got))
+        if (!rt::os::fault::copy(bytes + done, reinterpret_cast<const void*>(std::uintptr_t(table_va) + done),
+                                 std::min<std::size_t>(descriptor_size, n - done)))
             break;
     }
     done = std::min(done, n);

@@ -1,6 +1,7 @@
 // Vulkan instance and device creation (build_vulkan_core) and the process-wide core.
 #include "d3d12/vk/device.h"
 #include "diag/pipeline_stats.h"
+#include "os/library.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -48,12 +49,16 @@ std::uint32_t max_queues_per_family(rt::d3d12::QueueTestSettings settings) {
 
 // The Vulkan instance, device and queues the standalone device runs on, without the D3D12 device object.
 HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInfo& core_info, OwnedRuntime& core_owned) {
-    static const HMODULE library = LoadLibraryA("vulkan-1.dll");
-    const auto get = library ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(
-                                   reinterpret_cast<void*>(GetProcAddress(library, "vkGetInstanceProcAddr")))
-                             : nullptr;
+#if defined(_WIN32)
+    constexpr const char* kLoader = "vulkan-1.dll";
+#else
+    constexpr const char* kLoader = "libvulkan.so.1";
+#endif
+    static void* const library = rt::os::open_library(kLoader);
+    const auto get =
+        reinterpret_cast<PFN_vkGetInstanceProcAddr>(rt::os::library_symbol(library, "vkGetInstanceProcAddr"));
     if (!get) {
-        BT_INFO("d3d12", "vulkan-1.dll not found\n");
+        BT_INFO("d3d12", "%s not found\n", kLoader);
         return E_FAIL;
     }
     const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(get(nullptr, "vkCreateInstance"));
@@ -971,6 +976,9 @@ HRESULT create_vulkan_device_standalone(REFIID riid, void** out, QueueTestSettin
 bool has_global_realtime_privilege() {
     const int override_state = g_global_realtime_privilege_override.load(std::memory_order_relaxed);
     if (override_state >= 0) return override_state != 0;
+#if !defined(_WIN32)
+    return false;  // natively no privilege model like Windows'; realtime priority is the host's to grant
+#else
     HANDLE token = nullptr;
     if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
         // Fall back to the process token only when the thread is not impersonating (ERROR_NO_TOKEN); fail closed on
@@ -991,6 +999,7 @@ bool has_global_realtime_privilege() {
     }
     CloseHandle(token);
     return enabled != FALSE;
+#endif
 }
 
 void set_global_realtime_privilege_override_for_test(int state) {

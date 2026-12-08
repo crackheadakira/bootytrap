@@ -115,5 +115,10 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
        host); `fault::guarded` as a recovery point (`os/native/fault.cpp`); `unwind::capture` through `backtrace()`;
        write watch reads as unwatched until larp has one. `bootytrap --self-test-os` checks them without the game
        (19 checks). Native build on clang. 307 → 220.
+     - 6c-3, done: the Win32 names left in the layer. `os/handle.h` (the title-visible events, on larp's handle table
+       natively), `os/library.h` (the Vulkan loader: `libvulkan.so.1` natively), `os/process.h` ids, last error,
+       exit and executable path; host-D3D12/DXGI loading, the realtime-privilege check and the Win32 surface compiled
+       out natively (no native presenter until 6c-5); self-reads through `fault::copy`; wide-string sites on the
+       alias. 220 → 143, all in the Windows-only diagnostics and `dxgi_com` (6c-4).
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

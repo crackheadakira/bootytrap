@@ -1,3 +1,4 @@
+#include "os/handle.h"
 #include "d3d12/com/com_internal.h"
 #include "os/clock.h"
 
@@ -113,7 +114,7 @@ public:
     // A null event blocks until the value is reached, as D3D12 does.
     HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 value, HANDLE event) override {
         if (context_.is_device_lost() || fence_.completed() >= value) {
-            if (event) SetEvent(event);
+            if (event) rt::os::handle::set_event(event);
             return S_OK;
         }
         if (!event) return fence_.wait(value, UINT64_MAX) ? S_OK : E_FAIL;
@@ -610,7 +611,7 @@ HRESULT create_fence(bootytrap::VulkanContext& context, UINT64 initial_value, D3
                      void** out, IUnknown* device) {
     if (!out) return E_POINTER;
     *out = nullptr;
-    context.set_signal_event_fn([](void* h) { SetEvent(static_cast<HANDLE>(h)); });
+    context.set_signal_event_fn([](void* h) { rt::os::handle::set_event(static_cast<HANDLE>(h)); });
     auto* object = new Fence(context, initial_value, flags);
     if (!object->ok()) {
         object->Release();

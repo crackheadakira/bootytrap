@@ -46,6 +46,13 @@ RT_LARP_FN("kernel32.dll", UINT, ResetWriteWatch, 1u, (LPVOID a, SIZE_T n), (a, 
 RT_LARP_FN("kernel32.dll", void, GetSystemInfo, , (LPSYSTEM_INFO i), (i))
 RT_LARP_FN("kernel32.dll", BOOL, GlobalMemoryStatusEx, 0, (LPMEMORYSTATUSEX m), (m))
 RT_LARP_FN("kernel32.dll", void, SetLastError, , (DWORD e), (e))
+RT_LARP_FN("kernel32.dll", DWORD, GetCurrentThreadId, 0, (), ())
+RT_LARP_FN("kernel32.dll", DWORD, GetCurrentProcessId, 0, (), ())
+RT_LARP_FN("kernel32.dll", HANDLE, CreateEventW, nullptr,
+           (SECURITY_ATTRIBUTES* a, BOOL manual, BOOL initial, LPCWSTR n), (a, manual, initial, n))
+RT_LARP_FN("kernel32.dll", BOOL, SetEvent, 0, (HANDLE h), (h))
+RT_LARP_FN("kernel32.dll", BOOL, ResetEvent, 0, (HANDLE h), (h))
+RT_LARP_FN("kernel32.dll", DWORD, WaitForSingleObject, WAIT_FAILED, (HANDLE h, DWORD ms), (h, ms))
 RT_LARP_FN("kernel32.dll", DWORD, GetLastError, 0, (), ())
 RT_LARP_FN("kernel32.dll", PVOID, AddVectoredExceptionHandler, nullptr,
            (ULONG first, LONG(__attribute__((ms_abi)) * h)(EXCEPTION_POINTERS*)), (first, h))

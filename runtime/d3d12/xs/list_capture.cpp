@@ -4,6 +4,7 @@
 #include "memory/readable.h"
 #include "platform/keys.h"
 #include "os/clock.h"
+#include "os/process.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -601,7 +602,7 @@ void diag_after_present() {
         if (sw::get(sw::CAPTURE_EXIT)) {
             BT_INFO("capture", "exiting (BOOTYTRAP_CAPTURE_EXIT=1)\n");
             std::fflush(stderr);
-            TerminateProcess(GetCurrentProcess(), 0);
+            rt::os::terminate_process(0);
         }
     }
     namespace dg = bootytrap::diag;

@@ -6,6 +6,8 @@
 
 #include <atomic>
 
+#include "os/handle.h"
+
 namespace rt::d3d12 {
 
 // An event waiting for `remaining` fence values: 1 for SetEventOnCompletion and for the ANY flag of
@@ -18,7 +20,7 @@ struct FenceWaiter {
         UINT left = remaining.load();
         while (left && !remaining.compare_exchange_weak(left, left - 1)) {
         }
-        if (left == 1) SetEvent(event);
+        if (left == 1) rt::os::handle::set_event(event);
     }
     bool done() const { return remaining.load() == 0; }
     HANDLE event;

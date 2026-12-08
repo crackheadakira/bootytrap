@@ -247,6 +247,9 @@ private:
 
     // One held operation, with the waits that were pending when it was asked for.
     struct Deferred {
+        // Declared, so std::optional<Deferred> (used inside this class, before these members' initialisers are
+        // parsed) sees a default constructor: otherwise clang with libstdc++ caches "not default-constructible".
+        Deferred() noexcept {}
         enum class Kind : std::uint8_t { batch, signal, marker };
         Kind kind = Kind::batch;
         std::uint64_t seq = 0;  // QueueHolds::next_seq(): the order operations were held in, across queues

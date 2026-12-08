@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include "os/clock.h"
 #include "os/file.h"
+#include "os/process.h"
 
 namespace rt::d3d12 {
 // DEBUG (BOOTYTRAP_GPU_MARKERS): the inputs of the dispatch the GPU hung in. Each user SGPR that could be a 32-bit
@@ -1197,7 +1198,7 @@ void warm_fspx_pipelines(DeviceState& device) {
         std::fflush(stdout);
         std::fflush(stderr);
         rt::os::sleep_ms(15000);
-        ExitProcess(0);
+        rt::os::exit_process(0);
     }
 }
 
@@ -1218,7 +1219,7 @@ void probe_fspx_dispatch(DeviceState& device) {
     const auto finish = [](int code) {
         std::fflush(stdout);
         std::fflush(stderr);
-        ExitProcess(code);
+        rt::os::exit_process(code);
     };
     const bootytrap::ShaderLibrary* library = device.library();
     const bootytrap::ShaderEntry* entry = nullptr;
@@ -1365,7 +1366,7 @@ void probe_spin_dispatch(DeviceState& device) {
     const auto finish = [](int code) {
         std::fflush(stdout);
         std::fflush(stderr);
-        ExitProcess(code);
+        rt::os::exit_process(code);
     };
     std::ifstream f(path, std::ios::binary);
     std::vector<char> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());

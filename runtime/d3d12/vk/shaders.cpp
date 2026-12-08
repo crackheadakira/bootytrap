@@ -1,5 +1,6 @@
 // Shader helpers: per-bytecode records, module facts, SPIR-V checks, the rect geometry shader, the shader library.
 #include "d3d12/vk/device.h"
+#include "os/process.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -468,20 +469,21 @@ ModuleFacts module_facts(const bootytrap::ShaderLibrary& library, const bootytra
     return facts;
 }
 
+// BOOTYTRAP_SHADERS, else the folder shader_path.txt beside the executable names (the launcher writes an absolute Unix
+// path there; under Wine it is turned into the prefix's DOS path).
 std::filesystem::path configured_shader_directory() {
+#if defined(_WIN32)
     if (const auto dir = sw::wide(sw::SHADERS)) return std::filesystem::path(*dir);
-
-    std::wstring exe(32768, L'\0');
-    const DWORD length = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-    if (!length || length >= exe.size()) return {};
-    exe.resize(length);
-    const auto config = std::filesystem::path(exe).parent_path() / L"shader_path.txt";
-    std::ifstream file(config, std::ios::binary);
+#else
+    if (sw::is_set(sw::SHADERS)) return std::filesystem::path(sw::get(sw::SHADERS));
+#endif
+    const std::filesystem::path exe = rt::os::executable_path();
+    if (exe.empty()) return {};
+    std::ifstream file(exe.parent_path() / "shader_path.txt", std::ios::binary);
     if (!file) return {};
     const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     if (text.empty() || text.find('\0') != std::string::npos) return {};
-
-    // make_game records an absolute Unix path on Linux. Resolve it inside the running Wine prefix.
+#if defined(_WIN32)
     if (text.front() == '/') {
         using WineDosPath = wchar_t* (CDECL*)(const char*);
         const auto to_dos = std::bit_cast<WineDosPath>(
@@ -492,6 +494,7 @@ std::filesystem::path configured_shader_directory() {
         if (path) return std::filesystem::path(path.get());
         return {};
     }
+#endif
     return std::filesystem::path(std::u8string(text.begin(), text.end()));
 }
 
