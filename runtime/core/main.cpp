@@ -819,6 +819,57 @@ using VaWritten = void (*)(std::uint64_t va, std::size_t size);
 void set_va_written(VaWritten written);
 }
 
+namespace {
+class GameSleepInhibitor {
+public:
+    explicit GameSleepInhibitor(bool running) {
+        if (!running) return;
+        if (!GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) {
+            previous_ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            if (!previous_) BT_WARN("power", "Could not inhibit system sleep\n");
+            return;
+        }
+        // Wine's SetThreadExecutionState does not talk to the Linux power manager.
+        // Wine launches the native helper detached. A file deleted on handle close
+        // gives it a lifetime signal even when the game process is terminated.
+        wchar_t token[MAX_PATH]{};
+        if (!GetTempFileNameW(LR"(\\?\unix\tmp)", L"bti", 0, token)) {
+            BT_WARN("power", "Could not create the sleep inhibitor token (%lu)\n", GetLastError());
+            return;
+        }
+        token_ = CreateFileW(token, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (token_ == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+            DeleteFileW(token);
+            BT_WARN("power", "Could not open the sleep inhibitor token (%lu)\n", error);
+            return;
+        }
+        const std::wstring name = std::filesystem::path(token).filename().wstring();
+        std::wstring command =
+            LR"(systemd-inhibit --what=idle:sleep --mode=block --who=Bootytrap "--why=Game is running" /bin/sh -c "while [ -e \"$1\" ]; do /bin/sleep 1; done" sh /tmp/)" + name;
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(LR"(\\?\unix\usr\bin\systemd-inhibit)", command.data(), nullptr, nullptr,
+                            FALSE, 0, nullptr, nullptr, &startup, &process)) {
+            BT_WARN("power", "Could not launch systemd-inhibit (%lu)\n", GetLastError());
+        }
+        if (process.hThread) CloseHandle(process.hThread);
+        if (process.hProcess) CloseHandle(process.hProcess);
+    }
+
+    ~GameSleepInhibitor() {
+        if (token_ != INVALID_HANDLE_VALUE) CloseHandle(token_);
+        if (previous_) SetThreadExecutionState(previous_ | ES_CONTINUOUS);
+    }
+
+private:
+    HANDLE token_ = INVALID_HANDLE_VALUE;
+    EXECUTION_STATE previous_ = 0;
+};
+}  // namespace
+
 int wmain(int argc, wchar_t** argv) {
     std::set_terminate(&log_terminate);
     sw::report_environment();
@@ -878,6 +929,7 @@ int wmain(int argc, wchar_t** argv) {
     if (image.empty()) return usage();
     // Exactly one mode: --dry-run --run would otherwise initialise the modules and call the entry point.
     if (dry_run + init + run != 1) return usage();
+    const GameSleepInhibitor sleep_inhibitor(run);
     // The console folders are fixed once, as absolute paths. A bare image name (`gta6rt --run game.exe` from the
     // game folder) has an empty parent path, which left GAME: with no root; and a relative --game-dir or --overlay
     // would follow the title's later SetCurrentDirectory. If absolute() fails the path stays as given.
