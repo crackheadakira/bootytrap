@@ -954,8 +954,11 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             if (gpu_markers::table_snapshot)
                 gpu_markers::table_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,
                                             std::uint32_t(i));
-            if (!skip_dispatch(std::uintptr_t(dispatch->pipeline)))
+            if (!skip_dispatch(std::uintptr_t(dispatch->pipeline))) {
                 vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
+                if (gpu_markers::tree_readback)
+                    gpu_markers::tree_readback(command_buffer, dispatch->pipeline, data.s);
+            }
         } else if (const Draw* draw = detail::draw_state(command)) {
             const detail::PreparedDraw& d = prepared.draws[p.draw];
             constexpr VkAccessFlags color_access =

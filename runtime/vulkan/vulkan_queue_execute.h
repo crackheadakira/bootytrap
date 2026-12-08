@@ -798,6 +798,8 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
             gpu_markers::boundary_times = &bt;
         }
     }
+    std::vector<std::function<void()>> tree_completed;
+    gpu_markers::tree_completed = &tree_completed;
     for (std::size_t i = 0; i < lists.size(); ++i) {
         const auto& list = prepared[i];
         gpu_markers::recording_queue = this;
@@ -806,6 +808,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
         wrote_readback |= list.wrote_readback;
         readback_stages |= list.readback_src_stages;
     }
+    gpu_markers::tree_completed = nullptr;
     gpu_markers::emitted = nullptr;
     gpu_markers::boundary_times = nullptr;
     close_labels(command_buffer, replay, open_labels);
@@ -862,6 +865,8 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     }
     const bool submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0);
     label_writes_.clear();
+    if (submitted)
+        for (auto& completed : tree_completed) context_.defer_call(std::move(completed));
     if (!submitted && (!storage_images.empty() || !zero_buffers.empty())) {
         // not initialized after all: try again with the next submission
         std::lock_guard lock(context_.storage_mutex_);

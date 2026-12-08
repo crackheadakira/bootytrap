@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 
 // DEBUG: BOOTYTRAP_GPU_MARKERS=1 leaves breadcrumbs in every replayed list (sp56: the gfx ring timed out entering
 // gameplay, and amdgpu's core dump held no command buffers). Each list gets a slot in a host-visible ring: a marker at
@@ -126,6 +127,8 @@ inline void (*bvh_snapshot_check)(bool stalled) = nullptr;
 // point to, as the CPU and the GPU see it
 // Returns a device address for the draw's user-data slots 30-31 (BOOTYTRAP_MESH_CAPTURE), or 0.
 inline std::uint64_t (*draw_probe)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs) = nullptr;
+inline void (*tree_readback)(VkCommandBuffer, std::uintptr_t, const std::uint32_t*) = nullptr;
+inline thread_local std::vector<std::function<void()>>* tree_completed = nullptr;
 inline void (*table_snapshot)(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs,
                               std::uint32_t slot, std::uint32_t command) = nullptr;
 inline void (*copy_snapshot)(std::uint64_t src_va, std::uint64_t dst_va, std::uint64_t size, std::uint32_t slot,

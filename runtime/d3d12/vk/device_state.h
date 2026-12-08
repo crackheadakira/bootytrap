@@ -728,6 +728,7 @@ struct TableSnapshot {
     std::uint64_t va = 0, bytes = 0, offset = 0;
 };
 const std::vector<std::string>& table_snapshot_prefixes();
+void tree_readback_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs);
 void table_snapshot_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs, std::uint32_t slot,
                            std::uint32_t command);
 std::vector<std::pair<TableSnapshot, std::vector<std::uint8_t>>> table_snapshots_of(std::uint64_t serial,

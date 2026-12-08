@@ -118,7 +118,7 @@ SWITCH(DSTORAGE_READERS, u64, "24", queue, "DirectStorage reader threads (1-64):
 SWITCH(WAIT_CENSUS, flag, "0", probe, "Time the title's waits by call site and log every 10 s which waited longest and which title code woke them, its contended locks with their last taker, and the scene draw-list builder's time per call")
 SWITCH(DUMP_PSO, str, "", probe, "Comma list of VS/PS name substrings: log the register block of console pipelines using them, once each")
 SWITCH(SLAB_SELFTEST, flag, "0", probe, "Alias one slab page per placement at two addresses and check reads match writes")
-SWITCH(TABLE_SNAPSHOT, str, "", probe, "Shader prefixes (comma list): copy bound tables before each matching dispatch")
+SWITCH(TABLE_SNAPSHOT, str, "", probe, "Shader prefixes or ~substrings (comma list): copy bound tables before each matching dispatch")
 SWITCH(WATCH_DESCRIPTOR, u64, "0", probe, "Console VA of a descriptor slot (base 0, 0x ok): log every layer write to it")
 SWITCH(WATCH_GEN, flag, "0", probe, "Log each call of the title's procedural texture generator")
 SWITCH(WATCH_IMAGES, flag, "0", probe, "Log Releases of the title's CPU image objects that are no longer alive")

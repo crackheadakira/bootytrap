@@ -520,10 +520,166 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
 // lines: each descriptor the GPU reads next to the title's placed-heap copy of it, and each buffer's GPU bytes next to
 // the title's memory over its whole range (to 4 MiB), with the host region it lies in. FSPX 519dbd1b (h10-h13) read
 // its loop count from a buffer whose GPU bytes are FSPX program code.
+// These offsets belong to InstanceCulling_CS_Tree_BatchCull 1967ec445cf.
+static void probe_tree(DeviceState& state, const std::array<std::uint32_t, 35>& data) {
+    const auto frame = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
+    static std::uint64_t last_frame = UINT64_MAX;
+    static unsigned frames = 0;
+    static const double start_seconds = [] {
+        const char* value = std::getenv("BOOTYTRAP_TREE_PROBE_AFTER");
+        return value ? std::strtod(value, nullptr) : 0.0;
+    }();
+    if (bootytrap::log::seconds() < start_seconds || frame == last_frame || frames >= 1200) return;
+    last_frame = frame;
+    ++frames;
+    std::array<std::uint32_t, 4> output{}, title{};
+    using rt::memory::TableSide;
+    const auto descriptor_va = std::uint64_t(data[4]) + 0x1720;
+    const bool placed = rt::memory::read_table(descriptor_va, output.data(), sizeof(output),
+                                                TableSide::placed_title).complete;
+    const std::string descriptor_source = placed ? "placed heap (title)" :
+        state.diag_view(descriptor_va, output.data(), title.data(), sizeof(output));
+    const auto base = std::uint64_t(output[0]) | (std::uint64_t(output[1] & 0xffff) << 32);
+    std::array<std::uint32_t, 16> words{}, cpu{};
+    std::string source = "no output";
+    if (base && (output[3] & 0xfff) == 0xfac)
+        source = state.diag_view(base, words.data(), cpu.data(), sizeof(words));
+    std::string values;
+    for (const auto word : words) {
+        char hex[12];
+        std::snprintf(hex, sizeof(hex), " %08x", word);
+        values += hex;
+    }
+    const auto read = [&](std::uint64_t va, auto& dst) {
+        auto comparison = dst;
+        state.diag_view(va, dst.data(), comparison.data(), sizeof(dst));
+    };
+    const auto read_descriptor = [&](std::uint64_t va, auto& dst) {
+        if (!rt::memory::read_table(va, dst.data(), sizeof(dst), TableSide::placed_title).complete)
+            read(va, dst);
+    };
+    const auto buffer_base = [](const auto& descriptor) {
+        return std::uint64_t(descriptor[0]) | (std::uint64_t(descriptor[1] & 0xffff) << 32);
+    };
+    std::array<std::uint32_t, 4> groups{}, records{};
+    if (data[4] && data[5]) {
+        read_descriptor(data[5], groups);
+        read_descriptor(std::uint64_t(data[4]) + 0xac0, records);
+    }
+    if (buffer_base(groups) && buffer_base(records) && data[7]) {
+        std::array<std::uint32_t, 1> offset{};
+        std::array<std::uint32_t, 8> record{}, slot{};
+        read(buffer_base(groups), offset);
+        read(buffer_base(records) + (offset[0] & ~3u) + 36, record);
+        std::array<std::uint32_t, 1> view_offset{};
+        std::array<std::uint32_t, 8> occlusion{};
+        read(buffer_base(records) + (offset[0] & ~3u), view_offset);
+        read(buffer_base(records) + (view_offset[0] & ~3u) + 0x39c, occlusion);
+        std::array<std::uint32_t, 8> depth{};
+        if (occlusion[1]) read_descriptor(std::uint64_t(data[7]) + std::uint64_t(occlusion[0]) * 32, depth);
+        BT_INFO("tree probe", "present %llu group0 occlusion slot %u enabled %u image %08x %08x %08x %08x\n",
+                static_cast<unsigned long long>(frame), occlusion[0], occlusion[1],
+                depth[0], depth[1], depth[2], depth[3]);
+        const auto address = std::uint64_t(data[7]) + std::uint64_t(record[1]) * 32;
+        read_descriptor(address, slot);
+        BT_INFO("tree probe", "present %llu group0 offset %08x slot %u at %llx descriptor %08x %08x %08x %08x\n",
+                static_cast<unsigned long long>(frame), offset[0], record[1],
+                static_cast<unsigned long long>(address), slot[0], slot[1], slot[2], slot[3]);
+    }
+    BT_INFO("tree probe", "present %llu groups %u tables %08x %08x heap %08x output %llx (%s / %s) prior:%s\n",
+            static_cast<unsigned long long>(frame), data[32], data[4], data[5], data[7],
+            static_cast<unsigned long long>(base), descriptor_source.c_str(), source.c_str(), values.c_str());
+}
+
+void vkd::tree_readback_record(VkCommandBuffer cb, std::uintptr_t pipeline, const std::uint32_t* sgprs) {
+    using namespace bootytrap::gpu_markers;
+    DeviceState* state = g_arena_state;
+    if (!state || !tree_completed || !copy_buffer || !pipeline_barrier ||
+        !pipeline_name(pipeline).starts_with("fspx/1967ec445cf")) return;
+    static const double start_seconds = [] {
+        const char* value = std::getenv("BOOTYTRAP_TREE_PROBE_AFTER");
+        return value ? std::strtod(value, nullptr) : 0.0;
+    }();
+    if (bootytrap::log::seconds() < start_seconds) return;
+    const auto frame = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
+    constexpr unsigned max_samples = 1200;
+    constexpr VkDeviceSize bytes = 60;  // three 20-byte indexed draw records
+    static std::mutex mutex;
+    static std::uint64_t last_frame = UINT64_MAX;
+    static unsigned samples = 0;
+    static VkBuffer buffer = VK_NULL_HANDLE;
+    static VkDeviceMemory memory = VK_NULL_HANDLE;
+    static void* mapped = nullptr;
+    std::lock_guard lock(mutex);
+    if (frame == last_frame || samples == max_samples || !sgprs[4] || !sgprs[5]) return;
+
+    const auto descriptor_base = [](const auto& descriptor) {
+        return std::uint64_t(descriptor[0]) | (std::uint64_t(descriptor[1] & 0xffff) << 32);
+    };
+    const auto descriptor = [&](std::uint64_t va, std::array<std::uint32_t, 4>& words) {
+        return rt::memory::read_table(va, words.data(), sizeof(words),
+                                     rt::memory::TableSide::placed_title).complete &&
+               (words[3] & 0xfff) == 0xfac && descriptor_base(words);
+    };
+    std::array<std::uint32_t, 4> output{}, groups{}, records{};
+    if (!descriptor(sgprs[5], groups) ||
+        !descriptor(std::uint64_t(sgprs[4]) + 0xac0, records) ||
+        !descriptor(std::uint64_t(sgprs[4]) + 0x1720, output)) return;
+    const auto read_word = [&](std::uint64_t va, std::uint32_t& word) {
+        std::uint32_t cpu = 0;
+        const auto source = state->diag_view(va, &word, &cpu, sizeof(word));
+        return source == "slab page" || source == "arena" ||
+               source == "bound title page" || source == "bound mirror page";
+    };
+    std::uint32_t group_offset = 0, output_offset = 0;
+    if (!read_word(descriptor_base(groups), group_offset) ||
+        !read_word(descriptor_base(records) + (group_offset & ~3u) + 36, output_offset)) return;
+    const std::uint64_t va = descriptor_base(output) + (output_offset & ~3u);
+    const auto index = std::size_t(va / DeviceState::Window::kBuffer);
+    const auto within = va % DeviceState::Window::kBuffer;
+    if (index >= state->window.buffers.size() || within + bytes > DeviceState::Window::kBuffer ||
+        (va & 0xffff) + bytes > 0x10000) return;
+    std::uint32_t first = 0;
+    if (!read_word(va, first)) return;
+    if (!mapped && !make_host_buffer(bytes * max_samples, buffer, memory, mapped)) return;
+
+    last_frame = frame;
+    const VkDeviceSize dst = VkDeviceSize(samples++) * bytes;
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    pipeline_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                     0, 1, &before, 0, nullptr, 0, nullptr);
+    const VkBufferCopy region{within, dst, bytes};
+    copy_buffer(cb, state->window.buffers[index], buffer, 1, &region);
+    VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                     0, 1, &host, 0, nullptr, 0, nullptr);
+    VkMemoryBarrier resume{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    resume.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    resume.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    pipeline_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                     0, 1, &resume, 0, nullptr, 0, nullptr);
+    const auto* words = reinterpret_cast<const std::uint32_t*>(static_cast<const std::uint8_t*>(mapped) + dst);
+    const auto stamp = bootytrap::log::seconds();
+    tree_completed->emplace_back([frame, stamp, va, words] {
+        BT_INFO("tree probe", "post-dispatch present %llu at %.3f s output %llx instance counts %u %u %u\n",
+                static_cast<unsigned long long>(frame), stamp, static_cast<unsigned long long>(va),
+                words[1], words[6], words[11]);
+    });
+}
+
 void probe_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) {
     DeviceState* state = g_arena_state;
     if (!state || !state->context) return;
     std::lock_guard lock(state->context->submit_mutex());
+    if (bootytrap::sw::get(bootytrap::sw::TREE_PROBE) &&
+        bootytrap::gpu_markers::pipeline_name(pipeline).starts_with("fspx/1967ec445cf")) {
+        probe_tree(*state, user_data);
+        return;
+    }
     // Root views behind a 64-bit argument-array pointer in the user SGPRs (XboxBvhBuilder's passes read their root
     // UAVs and SRV through s[0:1], after the root constants: LeafRehydration's u0/u1/t0 at +0x4c/+0x54/+0x5c). The
     // first 8 argument arrays are printed whole. Each 64-bit title address in them is compared once (a BVH is

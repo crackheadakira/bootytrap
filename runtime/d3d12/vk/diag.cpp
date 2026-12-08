@@ -359,7 +359,11 @@ void table_snapshot_record(VkCommandBuffer cb, std::uintptr_t pipeline, const st
     if (!state || slot >= bootytrap::gpu_markers::kSlots) return;
     const std::string name = bootytrap::gpu_markers::pipeline_name(pipeline);
     const auto& prefixes = table_snapshot_prefixes();
-    if (std::none_of(prefixes.begin(), prefixes.end(), [&](const std::string& p) { return name.rfind(p, 0) == 0; }))
+    if (std::none_of(prefixes.begin(), prefixes.end(), [&](const std::string& filter) {
+            if (filter.front() == '~')
+                return filter.size() > 1 && name.find(std::string_view(filter).substr(1)) != std::string::npos;
+            return name.starts_with(filter);
+        }))
         return;
     std::array<std::int32_t, 32> extents{};
     const bool extents_known = pipeline_table_extents(reinterpret_cast<const void*>(pipeline), extents);
@@ -376,11 +380,22 @@ void table_snapshot_record(VkCommandBuffer cb, std::uintptr_t pipeline, const st
     }
     std::vector<VkBufferCopy> regions;
     std::vector<std::size_t> buffers;
+    const bool resolve = name.find("_CS_RaytracingResolve_") != std::string::npos;
+    const bool skin_resolve = name.find("ped_standard_skin_CS_RaytracingResolve_") != std::string::npos;
+    // rt2 selectors reached 129358 at a 32-byte stride. Capture the full 17-bit index span for
+    // this variant. Other resolves keep the small snapshot so they do not evict the large copy.
+    constexpr std::uint64_t skin_indexed_bytes = (1ull << 17) * 32;
     for (int i = 0; i < 16; ++i) {
         const std::uint64_t table = sgprs[i];
-        if (table < 0x10000 || table % 16 || (extents_known && !extents[i])) continue;
-        const std::uint64_t bytes = !extents_known ? 0x100 : extents[i] < 0 ? 0x10000
-                                  : std::max<std::uint64_t>(0x100, std::uint64_t(extents[i]));
+        if (table < 0x10000 || table % 16) continue;
+        // The indexed descriptor table base can be carried through scalar arithmetic before use.
+        std::uint64_t minimum = 0;
+        if (resolve && i == 4) minimum = 0x490;
+        if (resolve && i == 10) minimum = skin_resolve ? skin_indexed_bytes : 0x10000;
+        if (extents_known && !extents[i] && !minimum) continue;
+        const std::uint64_t reach = !extents_known ? 0x100 : extents[i] < 0 ? 0x10000
+                                   : std::max<std::uint64_t>(0x100, std::uint64_t(extents[i]));
+        const std::uint64_t bytes = std::max(reach, minimum);
         const std::size_t index = std::size_t(table / DeviceState::Window::kBuffer);
         const VkDeviceSize in = table % DeviceState::Window::kBuffer;
         if (index >= state->window.buffers.size() || in + bytes > DeviceState::Window::kBuffer) continue;

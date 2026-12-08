@@ -854,7 +854,7 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         if (!draw_probe_parts().empty()) bootytrap::gpu_markers::draw_probe = &draw_probe_record;
         if (!table_snapshot_prefixes().empty()) {
             bootytrap::gpu_markers::table_snapshot = &table_snapshot_record;
-            BT_INFO("gpu markers", "BOOTYTRAP_TABLE_SNAPSHOT: tables of %zu shader prefixes copied before each dispatch\n",
+            BT_INFO("gpu markers", "BOOTYTRAP_TABLE_SNAPSHOT: tables matching %zu shader filters copied before each dispatch\n",
                     table_snapshot_prefixes().size());
         }
         if (bvh_snapshot_on()) {
@@ -863,6 +863,8 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
             bootytrap::gpu_markers::copy_snapshot = &copy_snapshot_record;
             BT_INFO("gpu markers", "BOOTYTRAP_BVH_SNAPSHOT: LeafRehydration leaf indices copied before each dispatch\n");
         }
+        if (bootytrap::sw::get(bootytrap::sw::TREE_PROBE))
+            bootytrap::gpu_markers::tree_readback = &tree_readback_record;
         bootytrap::gpu_markers::probe_inputs = &probe_dispatch;
         bootytrap::gpu_markers::save_pages = &save_dump_pages;
         bootytrap::gpu_markers::serve_images = &serve_capture_images;
