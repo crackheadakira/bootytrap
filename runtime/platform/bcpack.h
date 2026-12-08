@@ -17,6 +17,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <new>
 #include <vector>
 
 namespace bootytrap::bcpack {
@@ -64,8 +67,9 @@ struct Tables {
     std::uint32_t freq[kModels][kBuckets]{};
     // Each bucket's first slot; 65536 past the model's last, and one more at the end
     std::uint32_t start[kModels][kBuckets + 1]{};
-    // Per model, the bucket of the first slot of each 256-slot window
-    std::uint8_t bucket[kModels][256]{};
+    // Each 256-slot page is either a single bucket or indexes a split page.
+    std::uint16_t bucket_page[kModels][256]{};
+    std::array<std::array<std::uint8_t, 256>, kModels * (kBuckets - 1)> split_pages{};
     // ceil(2^32 / freq): exact division for the offsets inside a bucket
     std::uint64_t recip[kModels][kBuckets]{};
     std::uint8_t rank1[256]{}, rank3a[64]{}, rank3c[256]{}, rank4[64]{}, rank5[64]{};
@@ -86,6 +90,7 @@ inline const Tables& tables() {
             p += 2;
             return v;
         };
+        std::size_t split_count = 0;
         for (std::size_t m = 0; m < kModels; ++m) {
             for (auto& f : t->freq[m]) f = u16();
             // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols
@@ -99,10 +104,20 @@ inline const Tables& tables() {
             }
             if (at != (1u << 16)) return t;
             for (std::size_t b = used; b <= kBuckets; ++b) t->start[m][b] = 1u << 16;
-            for (std::uint32_t window = 0; window < 256; ++window) {
-                std::uint8_t n = 0;
-                for (std::size_t b = 1; b <= kBuckets; ++b) n += t->start[m][b] <= (window << 8);
-                t->bucket[m][window] = n;
+            std::size_t bucket = 0;
+            for (std::uint32_t page = 0; page < 256; ++page) {
+                const std::uint32_t base = page << 8;
+                while (t->start[m][bucket + 1] <= base) ++bucket;
+                if (t->start[m][bucket + 1] > base + 255) {
+                    t->bucket_page[m][page] = std::uint16_t(bucket);
+                    continue;
+                }
+                t->bucket_page[m][page] = std::uint16_t(kBuckets + split_count);
+                auto& split = t->split_pages[split_count++];
+                for (std::uint32_t i = 0; i < 256; ++i) {
+                    while (t->start[m][bucket + 1] <= base + i) ++bucket;
+                    split[i] = std::uint8_t(bucket);
+                }
             }
         }
         std::memcpy(t->rank1, p, 256), p += 256;
@@ -199,8 +214,8 @@ struct Lane {
         if (s > kLow) {
             const std::uint32_t slot = s & 0xffff;
             const std::uint32_t* start = t.start[model];
-            std::size_t b = t.bucket[model][slot >> 8];
-            while (start[b + 1] <= slot) ++b;
+            const std::size_t page = t.bucket_page[model][slot >> 8];
+            const std::size_t b = page < kBuckets ? page : t.split_pages[page - kBuckets][slot & 255];
             std::uint32_t sym, f, rem;
             if (b == 0) {
                 // Symbol 0 owns slots 1 .. f[0] - 1 (slot 0 is never used)
@@ -225,9 +240,10 @@ struct Lane {
 
 // `per` symbols per block on every lane into `records` (one record of `nl * per` symbols per block), the input taken
 // in the schedule's order: each round the lanes step in order and take at most 8 bytes between them
-inline bool lanes(const Tables& t, const std::uint8_t* widths, int nl, std::size_t per, std::size_t blocks,
+template <int nl, std::size_t per>
+inline bool lanes(const Tables& t, const std::uint8_t* widths, std::size_t blocks,
                   const std::uint8_t* src, std::size_t size, std::uint8_t* records) {
-    Lane lane[16];
+    Lane lane[nl];
     for (int j = 0; j < nl; ++j) lane[j].width = widths[j], lane[j].need = true;
     const std::size_t stride = std::size_t(nl) * per;
     const std::uint32_t full = (1u << nl) - 1;
@@ -240,15 +256,26 @@ inline bool lanes(const Tables& t, const std::uint8_t* widths, int nl, std::size
         for (int j = 0; j < nl; ++j) {
             Lane& l = lane[j];
             const std::uint32_t bit = 1u << j;
-            const unsigned before = taken;
+            // A stalled lane with an undelivered symbol can only resume after
+            // the other lanes finish this column.
+            if (l.stalled && l.out >= 0 && (done & bit)) continue;
             if (!l.stalled) l.step(t);
-            const bool waiting = l.out >= 0 && (done & bit) != 0;
-            if (l.need && !waiting && taken < kRoundBytes && read < size) {
-                l.latch = src[read++];  // past the end nothing arrives
-                ++taken;
+            if (l.out >= 0 && (done & bit)) {
+                l.stalled = true;
+                continue;
             }
-            l.stalled = (l.need && before >= kRoundBytes) || waiting;
-            if (!l.stalled && l.out >= 0) {
+            if (l.need) {
+                if (taken == kRoundBytes) {
+                    l.stalled = true;
+                    continue;
+                }
+                if (read < size) {
+                    l.latch = src[read++];
+                    ++taken;
+                }
+            }
+            l.stalled = false;
+            if (l.out >= 0) {
                 records[at + std::size_t(j) * per] = std::uint8_t(l.out);
                 l.out = -1;
                 done |= bit;
@@ -808,11 +835,17 @@ inline Result decode(const std::uint8_t* raw, std::size_t raw_size, int codec, s
     const int nl = codec >= 6 ? 16 : 12;
     const std::size_t per = codec == 1 || codec == 4 ? 1 : 2;
     const std::size_t stride = std::size_t(nl) * per;
-    std::vector<std::uint8_t> records(blocks * stride);
-    if (!lanes(t, widths, nl, per, blocks, raw, raw_size, records.data())) return result;
-    if (codec == 7) result.ok = bc7(t, records.data(), stride, blocks, out);
-    else if (codec == 6) result.ok = bc6(t, records.data(), stride, blocks, out);
-    else result.ok = plain(t, codec, records.data(), stride, blocks, out, block);
+    if (blocks > std::numeric_limits<std::size_t>::max() / stride) return result;
+    // The lane scheduler writes every symbol before block reconstruction reads it.
+    const std::unique_ptr<std::uint8_t[]> records(new (std::nothrow) std::uint8_t[blocks * stride]);
+    if (!records) return result;
+    const bool unpacked = nl == 16 ? lanes<16, 2>(t, widths, blocks, raw, raw_size, records.get())
+                        : per == 2 ? lanes<12, 2>(t, widths, blocks, raw, raw_size, records.get())
+                                   : lanes<12, 1>(t, widths, blocks, raw, raw_size, records.get());
+    if (!unpacked) return result;
+    if (codec == 7) result.ok = bc7(t, records.get(), stride, blocks, out);
+    else if (codec == 6) result.ok = bc6(t, records.get(), stride, blocks, out);
+    else result.ok = plain(t, codec, records.get(), stride, blocks, out, block);
     return result;
 }
 
