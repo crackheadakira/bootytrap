@@ -57,11 +57,6 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
             if !scalar && !vcc {
                 continue;
             }
-            // A compare's VCC ballot is one wave register. A lane bypassing the
-            // compare keeps its old local copy, which cannot own the joined VCC.
-            if !vcc && (is_mask(phi.value) || phi.args.iter().any(|&a| is_mask(a))) {
-                continue;
-            }
             let forward: Vec<Value> = block
                 .preds
                 .iter()
@@ -69,12 +64,26 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
                 .filter(|&(&q, _)| q < b)
                 .map(|(_, &a)| a)
                 .collect();
+            // A compare's VCC ballot is one wave register. A lane bypassing the
+            // compare keeps its old local copy, which cannot own the joined VCC.
+            // Lane masks on every path are mask_joins'; a register that holds a mask on one path and data on another
+            // (test16: s10, the heap pointer, swapped through a mask register) is joined as data, the console's
+            // latest write in code order
+            if !vcc && forward.iter().all(|&a| is_mask(a)) {
+                continue;
+            }
             if forward.windows(2).any(|w| w[0] != w[1]) {
                 out.entry(b).or_default().push(phi.reg);
             }
         }
     }
     out
+}
+
+/// A lane mask derived from EXEC and compares (its low word's value)
+fn is_mask(st: &Structured, v: Value) -> bool {
+    let low = st.highs.get(&v).copied().unwrap_or(v);
+    st.masks.contains_key(&low)
 }
 
 /// Lane masks (EXEC, saved masks, compare results other than VCC) joined per lane with different values, by block:
@@ -100,8 +109,7 @@ pub fn mask_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<(Value, Re
             }
             // Only a mask derived from EXEC and compare results is right in a lane for that lane's own bit; a
             // constant, select or other opaque mask the console wrote for the whole wave is not
-            let low = st.highs.get(&phi.value).copied().unwrap_or(phi.value);
-            if !st.masks.contains_key(&low) {
+            if !is_mask(st, phi.value) {
                 continue;
             }
             let forward: Vec<Value> = block
@@ -112,6 +120,11 @@ pub fn mask_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<(Value, Re
                 .map(|(_, &a)| a)
                 .collect();
             if forward.windows(2).all(|w| w[0] == w[1]) {
+                continue;
+            }
+            // Every value joined a mask: one from a path where the register held data (a pointer swapped through
+            // it, test16's s10 = heap 0xdfc00000) rebuilt as a mask is that data ANDed with EXEC (0x03c00000)
+            if !forward.iter().all(|&a| is_mask(st, a)) {
                 continue;
             }
             let base = if p.wave64 { c & !1 } else { c };
