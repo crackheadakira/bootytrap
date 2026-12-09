@@ -1001,6 +1001,100 @@ impl Lower<'_> {
 }
 
 pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Option<R> {
+    if l.emu.is_none() && lane_ranges(inst).is_some_and(|r| !r.is_empty()) && is_image_op(name) {
+        return Some(non_uniform(l, inst, name, guard));
+    }
+    lower_uniform(l, inst, name, guard)
+}
+
+/// The instructions lower_uniform handles
+fn is_image_op(name: &str) -> bool {
+    matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_get_resinfo" | "image_get_lod")
+        || name.starts_with("image_atomic_")
+        || name.starts_with("image_gather4")
+        || name.starts_with("image_sample")
+}
+
+/// The T# and S# ranges of an image instruction held in per-lane scalars (ir::waterfalls)
+fn lane_ranges(inst: &Inst) -> Option<Vec<(u8, u8)>> {
+    let Fields::Image { rsrc, sampler, .. } = &inst.fields else { return None };
+    let mut out = Vec::new();
+    for op in [Some(rsrc), sampler.as_ref()].into_iter().flatten() {
+        if let Operand::Scalar { code, dwords } = *op
+            && super::insn::lane_scalar(code)
+        {
+            out.push((code, dwords));
+        }
+    }
+    Some(out)
+}
+
+/// An image instruction through a per-lane T# or S# (a waterfall loop made one pass, ir::waterfalls): the lanes in
+/// EXEC loop, each round taking the first running lane's descriptor words (OpGroupNonUniformBroadcastFirst, which
+/// picks among the invocations running together), and the lanes whose words are the same run the instruction with
+/// them, uniform, and leave. The image operations take one descriptor per wave, as the console's waterfall did.
+fn non_uniform(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
+    let ranges = lane_ranges(inst).ok_or(())?;
+    let outer = match guard {
+        Some(g) => {
+            let on = l.guard_on(g);
+            let (enter, skip) = (l.m.id(), l.m.id());
+            l.m.emit(Op::SelectionMerge, &[skip, SelectionControl::None.word()]);
+            l.m.emit(Op::BranchConditional, &[on, enter, skip]);
+            l.m.emit(Op::Label, &[enter]);
+            l.scope_enter();
+            Some(skip)
+        }
+        None => None,
+    };
+    let (head, body, run, next, cont, merge) = (l.m.id(), l.m.id(), l.m.id(), l.m.id(), l.m.id(), l.m.id());
+    l.m.emit(Op::Branch, &[head]);
+    l.m.emit(Op::Label, &[head]);
+    l.m.emit(Op::LoopMerge, &[merge, cont, LoopControl::None.word()]);
+    l.m.emit(Op::Branch, &[body]);
+    l.m.emit(Op::Label, &[body]);
+    l.scope_enter();
+    let mut same = l.m.constant_bool(true);
+    let mut firsts = Vec::new();
+    for &(code, n) in &ranges {
+        for k in 0..n {
+            let reg = Reg::S(code + k);
+            l.forget(reg);
+            let w = l.get(reg);
+            let f = l.broadcast_first(w);
+            let eq = l.bop(Op::IEqual, &[w, f]);
+            same = l.bop(Op::LogicalAnd, &[same, eq]);
+            firsts.push((reg, f));
+        }
+    }
+    l.m.emit(Op::SelectionMerge, &[next, SelectionControl::None.word()]);
+    l.m.emit(Op::BranchConditional, &[same, run, next]);
+    l.m.emit(Op::Label, &[run]);
+    l.scope_enter();
+    // the same words as this lane's, now known to be one value for the wave
+    for (reg, f) in firsts {
+        l.set(reg, f);
+    }
+    let r = lower_uniform(l, inst, name, None).ok_or(())?;
+    l.scope_exit();
+    r?;
+    l.m.emit(Op::Branch, &[merge]);
+    l.m.emit(Op::Label, &[next]);
+    l.m.emit(Op::Branch, &[cont]);
+    l.m.emit(Op::Label, &[cont]);
+    l.m.emit(Op::Branch, &[head]);
+    l.m.emit(Op::Label, &[merge]);
+    l.scope_exit();
+    if let Some(skip) = outer {
+        l.m.emit(Op::Branch, &[skip]);
+        l.m.emit(Op::Label, &[skip]);
+        l.scope_exit();
+    }
+    l.new_block();
+    Ok(())
+}
+
+fn lower_uniform(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Option<R> {
     let r = match name {
         "image_load" | "image_load_mip" => load(l, inst, name == "image_load_mip", guard),
         "image_store" => store(l, inst, guard),

@@ -1501,6 +1501,9 @@ fn waterfalls(
             }
             if let Some(p) = pairs.iter().find(|p| p.0 == i) {
                 if next >= LANE_SCALARS_END {
+                    if debug {
+                        eprintln!("waterfall at {:#x}: out of per-lane codes", list[h].offset);
+                    }
                     continue 'loops;
                 }
                 let to = *lane.entry(p.2).or_insert_with(|| {
@@ -1572,6 +1575,9 @@ fn waterfalls(
                     Some(f) if kept.iter().enumerate().all(|(k, m)| *m == Some(f + k as u8)) => f,
                     _ => {
                         if next + dwords > LANE_SCALARS_END {
+                            if debug {
+                                eprintln!("waterfall at {:#x}: out of per-lane codes", list[h].offset);
+                            }
                             continue 'loops;
                         }
                         next += dwords;
@@ -1586,9 +1592,9 @@ fn waterfalls(
             scc = writes.iter().any(|(r, _)| *r == Reg::Scc);
             renames.push((i, map));
         }
-        // Images through a per-lane T# need the non-uniform form (not yet): such loops stay as they are
-        if renames.iter().any(|r| names[r.0].starts_with("image_") || names[r.0].starts_with("global_")
-            || names[r.0].starts_with("flat_") || names[r.0].starts_with("scratch_"))
+        // Flat, global and scratch accesses through a per-lane address: not met yet, left as they are
+        if renames.iter().any(|r| names[r.0].starts_with("global_") || names[r.0].starts_with("flat_")
+            || names[r.0].starts_with("scratch_"))
         {
             continue;
         }
