@@ -673,6 +673,27 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         }
     }
 #endif
+    // VK_KHR_shader_maximal_reconvergence (it requires VK_KHR_shader_subgroup_uniform_control_flow): translated
+    // shaders declare MaximallyReconvergesKHR (rdna2spirv compute.rs), the emulation's EXEC ballots and lane
+    // broadcasts relying on every lane still running taking part
+    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR uniform_flow{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR};
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR reconvergence{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR};
+    if (has_device_extension(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME) &&
+        has_device_extension(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME)) {
+        reconvergence.pNext = &uniform_flow;
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &reconvergence};
+        vkGetPhysicalDeviceFeatures2(info.physical, &query);
+        info.maximal_reconvergence = reconvergence.shaderMaximalReconvergence == VK_TRUE &&
+                                     uniform_flow.shaderSubgroupUniformControlFlow == VK_TRUE;
+        if (info.maximal_reconvergence) {
+            uniform_flow.pNext = *v13.next();
+            *v13.next() = &reconvergence;
+        } else {
+            log_once("the device lacks maximal reconvergence: translated shaders' lane broadcasts may misread", 0);
+        }
+    }
     VkPhysicalDeviceShaderClockFeaturesKHR shader_clock{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR};
     if (has_device_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &shader_clock};
@@ -814,6 +835,10 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
 #endif
 #ifdef VK_KHR_SHADER_FMA_EXTENSION_NAME
     if (info.shader_fma) device_extensions.push_back(VK_KHR_SHADER_FMA_EXTENSION_NAME);
+    if (info.maximal_reconvergence) {
+        device_extensions.push_back(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME);
+        device_extensions.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+    }
 #endif
     if (info.shader_subgroup_clock || info.shader_device_clock)
         device_extensions.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);

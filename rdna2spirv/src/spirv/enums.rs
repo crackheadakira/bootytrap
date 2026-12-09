@@ -324,6 +324,7 @@ spirv_enum! {
         DenormPreserve = 4459,
         DenormFlushToZero = 4460,
         SignedZeroInfNanPreserve = 4461,
+        MaximallyReconvergesKHR = 6023,
     }
 }
 

@@ -132,6 +132,9 @@ struct VulkanDeviceInfo {
     bool shader_fma = false;
     bool shader_subgroup_clock = false;
     bool shader_device_clock = false;
+    // VK_KHR_shader_maximal_reconvergence (with VK_KHR_shader_subgroup_uniform_control_flow) is enabled: translated
+    // shaders declare MaximallyReconvergesKHR, so their ballots and broadcasts see every lane still running
+    bool maximal_reconvergence = false;
     // The caller enabled textureCompressionBC on this logical device.
     bool texture_compression_bc = false;
     // Optional device features the caller enabled. Without occlusionQueryPrecise, D3D12_QUERY_TYPE_OCCLUSION counts
