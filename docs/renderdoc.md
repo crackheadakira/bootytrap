@@ -64,7 +64,7 @@ The local copy used so far is `~/Games/leonida-work/renderdoc`: the patch applie
 ## Capturing a frame
 
 The game runs under Wine/Proton, so the capture tool must hook Wine's child processes, and the patched layer must
-replace the system one. What `runs/run-game.sh <name> 120 … ` does with `RENDERDOC=1`:
+replace the system one. What `runs/run-wine.sh <name> … ` (the Wine build) does with `RENDERDOC=1`:
 
 ```sh
 export VK_ADD_IMPLICIT_LAYER_PATH=<tree>/layer          # the patched layer manifest
@@ -89,7 +89,7 @@ Before capturing:
   - The runner then takes the run as over: it stops the GTT guard, the timeout and the log watchers at once (the
     shell prints `Terminated` for each watcher), while the game keeps running unguarded.
   - The exit code it prints is the low byte of RenderDoc's target-control port (38920 = 0x9808, so `exit=8`).
-  - `run-game.sh` passes `-w` since 2026-12-04.
+  - `run-wine.sh` passes `-w` since 2026-12-04.
 - **Keep the capture short.** One F12 in the scene you want. Each capture writes every touched resource's initial
   contents, which is gigabytes for an in-world frame.
 - **Use `RDOC_MEM=256`.** RenderDoc stages each batch of initial contents in GTT, next to the ~4 GB the game keeps
@@ -110,7 +110,7 @@ patches/renderdoc/qrenderdoc.sh captures/<name>/rdc/<capture>.rdc
 
 This runs the system `qrenderdoc` (1.46, the same ABI) with `LD_LIBRARY_PATH` pointing at the patched library, on the
 patched RADV the game runs on, with the same `RADV_DEBUG=nofmask` (`VK_ICD_FILENAMES` and `RADV_DEBUG`, as
-`runs/run-game.sh` sets them; without `nofmask` MSAA images grow by their FMASK and their binds no longer fit). The stock library cannot load our
+`runs/run-wine.sh` sets them; without `nofmask` MSAA images grow by their FMASK and their binds no longer fit). The stock library cannot load our
 captures: it does not know the placed-map and host-import chunks. The system Mesa cannot replay them: it sizes the
 in-place title textures in its own layout ("Trying to bind 2D image … the reported size … won't fit").
 

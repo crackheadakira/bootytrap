@@ -16,10 +16,10 @@ stays on your machine.
 
 | Folder | What it is |
 |---|---|
-| [`runtime/`](runtime/README.md) | `bootytrap`: the PE loader, the system-software shims and the D3D12-on-Vulkan layer (C++) |
+| [`runtime/`](runtime/README.md) | `bootytrap`: the larp-loader host, the system-software shims and the D3D12-on-Vulkan layer (C++, Rust) |
 | `rdna2spirv/` | the RDNA2 to SPIR-V translator, plus `rdc_frame` (capture replay and oracle comparison) (Rust) |
 | `launcher/` | builds the runtime and prepares the shaders from your copy of the game (Rust) |
-| [`patches/`](patches) | Mesa (RADV), Wine/Proton, libdrm and RenderDoc patches the current build uses |
+| [`patches/`](patches) | Mesa (RADV), libdrm and RenderDoc patches; Wine/Proton patches for the legacy Wine build |
 | [`docs/`](docs/README.md) | design notes and measured behaviour |
 | `tools/` | the few scripts of the build and the run/debug workflow (D3D12 stub generator, switch docs, profiling, BVH and hang-dump tools, hardware oracle) |
 
@@ -28,19 +28,25 @@ stays on your machine.
 An AMD RDNA2 GPU on Linux, and:
 
 - Mesa 26.2.7 with the patches in [patches/mesa](patches/mesa/README.md) (console-tiled textures in place, the
-  `Bootytrap.AMD` SPIR-V instructions: hardware BVH test, raw descriptors);
-- Proton 11 with the patches in [patches/wine](patches/wine/README.md), and libdrm with
-  [patches/libdrm](patches/libdrm/README.md): `bootytrap` is still a Windows executable run under Wine;
-- `llvm-mc` with the AMDGPU target (the shader disassembly), a Rust toolchain, CMake + Ninja, and the xwin MSVC SDK
-  for the Windows cross build (`XWIN_DIR` or `~/.local/share/xwin-sdk`).
+  `Bootytrap.AMD` SPIR-V instructions: hardware BVH test, raw descriptors), and libdrm with
+  [patches/libdrm](patches/libdrm/README.md);
+- `llvm-mc` with the AMDGPU target (the shader disassembly), a Rust toolchain, CMake + Ninja, clang, Python 3;
+- for the native runtime: SDL3, liburing, zlib, and Wine's `widl` with its IDL files at build time only (the DXGI
+  headers are generated from them; nothing of Wine runs).
 
-Planned: a native Linux build (no Wine), and stock-driver fallbacks for every Mesa patch.
+`bootytrap` is a native Linux program: [larp-loader](https://github.com/UMCEKO/vesuvite) maps and runs the game's
+executable, larp-win32-linux serves the Win32 calls Bootytrap does not, and the rest is Bootytrap's
+([docs/native_linux.md](docs/native_linux.md)). No Wine or Proton and no prefix. The Windows build run under patched
+Proton (`--wine` below, [patches/wine](patches/wine/README.md), the xwin MSVC SDK) is the legacy path, kept buildable
+for now.
+
+Planned: stock-driver fallbacks for every Mesa patch.
 
 ## Building
 
 ```sh
 cargo build --release --manifest-path launcher/Cargo.toml
-# the runtime: runtime/build/windows/bootytrap.exe and bootytrap_tls_host.dll
+# the runtime: runtime/build/linux/bootytrap (--wine: runtime/build/windows/bootytrap.exe, the legacy Wine build)
 ./launcher/target/release/launcher runtime --repo . --jobs 12
 # the shaders from your copy: <work>/shaders (about 11 minutes on 12 threads)
 ./launcher/target/release/launcher shaders --repo . --game <game folder> --work <work folder> \
@@ -51,14 +57,17 @@ cargo build --release --manifest-path launcher/Cargo.toml
 
 ## Running
 
-Under the patched Proton, with the shaders the launcher wrote:
+With the shaders the launcher wrote:
 
 ```sh
-BOOTYTRAP_SHADERS='Z:<work>\shaders\spirv' BOOTYTRAP_D3D12=vulkan \
-    wine runtime/build/windows/bootytrap.exe --run 'Z:<game>\game_scarlett_master.exe' --game-dir 'Z:<game>'
+BOOTYTRAP_SHADERS=<work>/shaders/spirv BOOTYTRAP_WINDOW=1 \
+    runtime/build/linux/bootytrap --run <game>/game_scarlett_master.exe --game-dir <game> \
+    --overlay <writable folder> --cache <cache folder> --execute
 ```
 
-Every `BOOTYTRAP_*` switch is listed in [docs/switches.md](docs/switches.md).
+`--overlay` takes what the game writes (its game folder stays read-only); without `--execute` it maps the game, binds
+every import and lists any that nothing serves. Every `BOOTYTRAP_*` switch is listed in
+[docs/switches.md](docs/switches.md).
 
 ## Credits
 

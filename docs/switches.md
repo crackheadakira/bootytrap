@@ -78,7 +78,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_STACKS` | str | unset | Seconds after launch (comma list) to print every thread's unwound stack |
 | `BOOTYTRAP_STALL_MS` | u64 | `2000` | Milliseconds the oldest unfinished GPU list may stand still before a stall dump (min 50) |
 | `BOOTYTRAP_STOP_AT` | str | unset | End the run at a package: bvh (before the first bvh/ list) or a package name (label-hold) |
-| `BOOTYTRAP_SUBMIT_STALL` | flag | `0` | A stall watch per submission without GPU markers: a submission with its waits met and still running after SUBMIT_STALL_MS is logged once with the words run-game.sh dumps waves on; also how many submissions are in flight |
+| `BOOTYTRAP_SUBMIT_STALL` | flag | `0` | A stall watch per submission without GPU markers: a submission with its waits met and still running after SUBMIT_STALL_MS is logged once with the words run-wine.sh dumps waves on; also how many submissions are in flight |
 | `BOOTYTRAP_SUBMIT_STALL_MS` | u64 | `1000` | With SUBMIT_STALL, milliseconds a running submission may take before it is reported (min 100) |
 | `BOOTYTRAP_TABLE_EXTENTS_CHECK` | str | unset | With TABLE_EXTENTS_EXACT: pipeline name parts, \|-separated (e.g. Bink\|TexTG): at every draw of a matching pipeline, log the title buffers between each table's exact size and the 64-descriptor floor, which the floor copied and the exact size leaves out |
 | `BOOTYTRAP_TEXDUMP` | str | `0` | Debug builds: 1 = first 512x512 GPU-view textures detiled, 2 = first 64 fills of any |
@@ -210,6 +210,9 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_BINDLESS_IDLE_WAIT` | flag | `0` | Restore the vkDeviceWaitIdle when the bindless set changes (comparison) |
 | `BOOTYTRAP_CPU_TEXTURE_LABEL_REFRESH` | flag | `1` | Refill CPU-written title textures written since ExecuteCommandLists where a batch's label wait is met, before the commands after it (0: only at ExecuteCommandLists) |
 | `BOOTYTRAP_DRIVER_SUBMIT_THREAD` | flag | `1` | Start Mesa's submit thread on every queue at creation (one wait on an unsignalled timeline value, then a host signal): vkQueueSubmit only queues the work, instead of making the kernel submission on the calling thread until some submit happens to wait before its signal |
+| `BOOTYTRAP_DSTORAGE_IO` | str | `pread` | Native only: how DirectStorage reads files: pread (on the reader threads) or uring (io_uring, reads in flight without a thread each; the threads only decode) |
+| `BOOTYTRAP_DSTORAGE_IO_DEPTH` | u64 | `256` | Native, DSTORAGE_IO=uring: reads in flight at most (16-4096) |
+| `BOOTYTRAP_DSTORAGE_RANDOM_READS` | flag | `0` | Native only: the title's archives are opened for scattered reads (posix_fadvise RANDOM: no readahead) |
 | `BOOTYTRAP_DSTORAGE_READERS` | u64 | `24` | DirectStorage reader threads (1-64): they read and decode the title's requests (24: sp632 halved the title's batch waits against 8) |
 | `BOOTYTRAP_GPU_DETILE` | flag | `1` | Detile console-tiled 2D title textures on the GPU (vulkan_title_detile.h) instead of on the CPU; 0: the CPU detile |
 | `BOOTYTRAP_SYNC_TEXTURE_FILL` | flag | `0` | Fill new title textures on the creating thread instead of workers |
@@ -244,6 +247,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_PACKAGED` | flag | `1` | XPackageIsPackagedProcess answer (0 = false) |
 | `BOOTYTRAP_PACKAGE_ID` | str | unset | Package identifier of the running game (default the built-in one) |
 | `BOOTYTRAP_PAD_TEST` | str | unset | <type>,<target>,<byte>,...[;...]: pad output commands forwarded every frame (pad_output.h) |
+| `BOOTYTRAP_ROOTSIG_CHECK` | flag | `0` | Under Wine: serialize each root signature with Bootytrap's own writer as well and log where it differs from the host d3d12.dll's (the title still gets the host's) |
 | `BOOTYTRAP_RPF_REPLACE` | str | unset | <path hash>=<host file>[;...]: the host file replaces that RPF9 entry, any size |
 | `BOOTYTRAP_SAVE_DIR` | str | unset | Save folder (default %LOCALAPPDATA%/Bootytrap/saves) |
 | `BOOTYTRAP_UNIMPLEMENTED` | str | `log` | Unimplemented import policy: log, fail or stop |

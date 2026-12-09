@@ -27,10 +27,11 @@ The runtime must be the frame pointer build (`BOOTYTRAP_FRAME_POINTERS`, on by d
 Then:
 
 ```sh
-PROFILE=1 runs/run-game.sh <name> 300
+PROFILE=1 runs/run-wine.sh <name>
 ```
 
-`PROFILE=1` makes `runs/run-game.sh`:
+`PROFILE=1` makes `runs/run-wine.sh` (the Wine build; natively `runs/run-game.sh` with `PROFILE=1` is plain samply,
+which sees the title's frames directly):
 
 - run the game under `samply record` (1000 Hz);
 - turn GPU markers off (they cost frame time); GPU timing (`BOOTYTRAP_GPU_TIME=1`) only with `GPU_TIME=1`, since its
@@ -41,7 +42,7 @@ PROFILE=1 runs/run-game.sh <name> 300
 `PROFILE=perf` records with `perf record` instead; `tools/profiling/perf_report.py` reads that.
 
 The run must end with the game exiting or being killed, not samply: samply writes its file only when its child is gone.
-`runs/vram-guard.sh` and the no-window check in `run-game.sh` kill only the game's processes for this reason (sp485: a
+`runs/vram-guard.sh` and the no-window check in `run-wine.sh` kill only the game's processes for this reason (sp485: a
 `pkill` of everything naming `bootytrap.exe` killed samply too, and the run left no profile).
 
 Warm the shader cache first (`runs/warm-fspx.sh`): pipeline compiles in the first minutes otherwise dominate what is

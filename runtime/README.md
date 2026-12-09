@@ -1,19 +1,26 @@
 # bootytrap
 
-`bootytrap` is the runtime: it maps the game's executable and DLLs (the PE loader below), resolves their imports to
-the console system-software shims in this folder, and runs the title's D3D12 for Xbox on Vulkan (`d3d12/`, `vulkan/`).
-It is built as a Windows x64 executable and runs under the patched Proton (`patches/wine`); a native Linux build is
-planned.
+`bootytrap` is the runtime: it maps the game's executable and DLLs, resolves their imports to the console
+system-software shims in this folder, and runs the title's D3D12 for Xbox on Vulkan (`d3d12/`, `vulkan/`).
+
+It is a native Linux program (`core/main_native.cpp`): the Rust host in `host/` drives vesuvite's larp-loader, which
+maps and runs the title, and larp-win32-linux serves the Win32 calls no shim here answers
+([docs/native_linux.md](../docs/native_linux.md)). The Windows x64 build run under the patched Proton (`patches/wine`,
+`core/main.cpp` and the PE loader below) is the legacy path, kept buildable for now.
 
 ## Build
 
 From the repository root, with the launcher (`launcher/`):
 
 ```sh
-./launcher/target/release/launcher runtime --repo . --jobs 12
+./launcher/target/release/launcher runtime --repo . --jobs 12          # native: runtime/build/linux/bootytrap
+./launcher/target/release/launcher runtime --repo . --jobs 12 --wine   # legacy: runtime/build/windows
 ```
 
-It configures `runtime/build/windows` once (CMake + Ninja, clang-cl with the xwin MSVC SDK through
+`bootytrap --self-test-os` checks the native OS backends without the game, and `--self-test-slabs` the title
+memory slabs on the GPU (no work submitted).
+
+The Wine build configures `runtime/build/windows` once (CMake + Ninja, clang-cl with the xwin MSVC SDK through
 `runtime/cmake/clang-cl-xwin.cmake`; `XWIN_DIR` or `~/.local/share/xwin-sdk`) and builds `bootytrap.exe` and
 `bootytrap_tls_host.dll` (the loader's TLS-index helper; it must stay next to the executable). By hand:
 

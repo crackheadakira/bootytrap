@@ -121,7 +121,8 @@ impl Config {
         Ok(())
     }
 
-    pub fn runtime(&self) -> RuntimeBuild {
+    /// The Windows runtime run under Wine (the legacy path), in runtime/build/windows unless a build directory is given.
+    pub fn runtime_wine(&self) -> RuntimeBuild {
         RuntimeBuild {
             repo: self.repo.clone(),
             build_dir: self
@@ -133,8 +134,8 @@ impl Config {
         }
     }
 
-    /// The native Linux runtime, in runtime/build/linux unless a build directory is given.
-    pub fn runtime_native(&self) -> RuntimeBuild {
+    /// The native Linux runtime (the default), in runtime/build/linux unless a build directory is given.
+    pub fn runtime(&self) -> RuntimeBuild {
         RuntimeBuild {
             repo: self.repo.clone(),
             build_dir: self

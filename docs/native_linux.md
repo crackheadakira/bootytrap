@@ -1,5 +1,11 @@
 # Native Linux: Win32 inventory and porting order
 
+**Status 2026-12-09: the native build is the default** (`launcher runtime` builds `runtime/build/linux/bootytrap`,
+`--wine` the legacy Windows build). It runs GTA VI in-game: every import served, the title hooks on, title memory on
+dma-buf slabs, loading and frame rates as under Wine or better. Not ported, by choice: the Wine-era diagnostics (freeze
+watchdog and packages, hitch stacks, the PE sampler), as gdb, samply and perf work on the native process directly;
+and write watch, which only gates copy fallbacks the slabs leave unused. The notes below are the porting record.
+
 ## Why
 
 Bootytrap is a Windows PE (`bootytrap.exe`, clang-cl + xwin) run under patched Proton. The goal is a native Linux
