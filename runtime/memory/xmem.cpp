@@ -669,6 +669,11 @@ UINT WINAPI XMemGetWriteWatch(DWORD flags, void* base_address, SIZE_T region_siz
     return rt::os::vm::win32::get_write_watch(flags, base_address, region_size, addresses, count, granularity);
 }
 
+// BOOL XMemIsToolsMemAvailable(): whether the devkit's tools memory pool exists (XMEM_HEAP_TOOL). A retail console
+// has none, so the title's tooling allocations take the title heap, as the GDK's example falls back to
+// XMEM_HEAP_DEFAULT (features/console/memory/system-memory-tooling.md).
+BOOL WINAPI XMemIsToolsMemAvailable() { return FALSE; }
+
 UINT WINAPI XMemResetWriteWatch(void* base_address, SIZE_T region_size) {
     return rt::os::vm::win32::reset_write_watch(base_address, region_size);
 }
@@ -2271,6 +2276,7 @@ SHIM_TABLE(xmem,
     {"xmem.dll", "XMemVirtualAlloc", reinterpret_cast<void*>(&XMemVirtualAlloc)},
     {"xmem.dll", "XMemGetWriteWatch", reinterpret_cast<void*>(&XMemGetWriteWatch)},
     {"xmem.dll", "XMemResetWriteWatch", reinterpret_cast<void*>(&XMemResetWriteWatch)},
+    {"xmem.dll", "XMemIsToolsMemAvailable", reinterpret_cast<void*>(&XMemIsToolsMemAvailable)},
     {"xmem.dll", "XMemTransferMemory", reinterpret_cast<void*>(&XMemTransferMemory)},
     {"xmem.dll", "XMemAllocatePhysicalPages", reinterpret_cast<void*>(&XMemAllocatePhysicalPages)},
     {"xmem.dll", "XMemFreePhysicalPages", reinterpret_cast<void*>(&XMemFreePhysicalPages)},
