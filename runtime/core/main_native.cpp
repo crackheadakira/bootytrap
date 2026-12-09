@@ -16,6 +16,7 @@
 #include <string>
 
 #include "core/shims.h"
+#include "core/title_device.h"
 #include "os/fault.h"
 #include "os/vm.h"
 
@@ -26,6 +27,7 @@ void bt_host_install_signals();
 std::uint64_t bt_host_load(const char* exe, const char* game_dir, const char* cache_dir);
 std::int64_t bt_host_bind(std::int32_t trap);
 std::int64_t bt_host_run();
+const void* bt_host_export(const char* name);
 }
 
 namespace {
@@ -123,6 +125,11 @@ int main(int argc, char** argv) {
         std::printf("[native] not executing (pass --execute to start the title)\n");
         return 0;
     }
+    // Natively the Vulkan-backed device is the only D3D12 there is: made before the entry point, as under Wine with
+    // BOOTYTRAP_D3D12=vulkan, and the title's descriptor heaps placed through its XMemAlloc hook.
+    rt::title_device::place_heaps_through(static_cast<void* const*>(bt_host_export("__XMemAllocationHooks__")),
+                                          exe.filename().c_str());
+    rt::title_device::make_before_entry();
     std::fflush(stdout);
     const std::int64_t code = bt_host_run();
     std::printf("[native] the title returned %lld\n", static_cast<long long>(code));

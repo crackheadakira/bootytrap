@@ -17,7 +17,7 @@
 
 #include "d3d12/xs/gfx10_tiling.h"
 
-#include <windows.h>
+#include "os/win32_types.h"
 #include <d3d12.h>
 
 #include <algorithm>

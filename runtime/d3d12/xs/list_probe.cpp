@@ -785,7 +785,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
             BT_INFO_FIRST(200000, "label trace",
                     "L%u closed with %zu label write(s), first 0x%llx = 0x%llx, on thread %lu at %lld ms\n", self->id,
                     self->label_writes.size(), (unsigned long long)self->label_writes[0].first,
-                    (unsigned long long)self->label_writes[0].second, rt::os::thread_id(), self->closed_ms);
+                    (unsigned long long)self->label_writes[0].second, static_cast<unsigned long>(rt::os::thread_id()),
+                    self->closed_ms);
         }
         if (self->diag) diag_snapshot_targets(self, l);
         return hr_to_u64(l->Close());
@@ -1153,7 +1154,8 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
             BT_INFO("d3d12_xs",
                     "slot 61 ExecuteIndirect: signature %p max %llu arguments va %011llx width %llx offset %llx count "
                     "va %011llx (%u) first %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                    unwrap_object(a1), (unsigned long long)a2, (unsigned long long)va, (unsigned long long)width,
+                    reinterpret_cast<void*>(unwrap_object(a1)), (unsigned long long)a2, (unsigned long long)va,
+                    (unsigned long long)width,
                     (unsigned long long)a4, (unsigned long long)count_va, n, w[0], w[1], w[2], w[3], w[4], w[5], w[6],
                     w[7]);
         }

@@ -1,5 +1,4 @@
-#include <windows.h>
-#include <intrin.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 #include <cstdint>
@@ -19,6 +18,8 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "os/text.h"
+#include "os/library.h"
+#include "os/process.h"
 
 namespace rt::shims {
 namespace {
@@ -144,15 +145,9 @@ std::string describe_address(uint64_t addr) {
                 return std::string(head) + " = " + module + tail;
             }
     }
-    HMODULE host = nullptr;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCSTR>(addr), &host) && host) {
-        char path[MAX_PATH] = {};
-        GetModuleFileNameA(host, path, MAX_PATH);
-        const char* slash = std::strrchr(path, '\\');
-        std::snprintf(tail, sizeof tail, "+0x%llx",
-                      static_cast<unsigned long long>(addr - reinterpret_cast<uint64_t>(host)));
-        return std::string(head) + " = host module " + (slash ? slash + 1 : path) + tail;
+    if (const auto host = rt::os::host_module_at(addr)) {
+        std::snprintf(tail, sizeof tail, "+0x%llx", static_cast<unsigned long long>(addr - host->base));
+        return std::string(head) + " = host module " + host->name + tail;
     }
     return std::string(head) + " = not inside any module";
 }
@@ -196,16 +191,15 @@ extern "C" uint64_t rt_unimplemented(const char* what, const CallInfo* info) {
                      static_cast<unsigned long long>(info->rdx), static_cast<unsigned long long>(info->r8),
                      static_cast<unsigned long long>(info->r9), cls == ReturnClass::HResult ? "hresult" : "other",
                      cls == ReturnClass::HResult ? "E_NOTIMPL" : "0");
-        if (IsDebuggerPresent()) {
+        if (rt::os::debugger_present()) {
             BT_INFO("  debugger attached", "breaking; continuing returns the `fail` value\n");
             std::fflush(stderr);
-            __debugbreak();
+            rt::os::debug_break();
             return fail_value;
         }
         BT_INFO("  no debugger attached", "terminating the process (exit code %d)\n", kStopExitCode);
         std::fflush(stderr);
-        TerminateProcess(GetCurrentProcess(), kStopExitCode);
-        return 0;  // not reached
+        rt::os::terminate_process(kStopExitCode);
     }
     if (first)
         BT_INFO("unimplemented", "%s%s\n", what,
@@ -281,7 +275,7 @@ void* make_common_stub() {
     // Without the table the stub still works; only a stack walk through it (a debugger, an exception) stops there.
     if (!rt::os::unwind::add_function_table(rf, 1, reinterpret_cast<std::uint64_t>(region)))
         BT_WARN("unimplemented", "RtlAddFunctionTable failed for the unimplemented-import stub (error %lu): "
-                "stack walks cannot pass through it", GetLastError());
+                "stack walks cannot pass through it", static_cast<unsigned long>(rt::os::last_error()));
     rt::os::vm::flush_code(region, kRegionSize);
     return region;
 }
@@ -348,18 +342,9 @@ std::string module_offset(uint64_t address) {
                 return module + b;
             }
     }
-    HMODULE host = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(address), &host) && host) {
-        // Wide, then UTF-8: the ANSI form would put code-page bytes into the trace's JSON lines.
-        wchar_t path[MAX_PATH] = {};
-        const DWORD len = GetModuleFileNameW(host, path, MAX_PATH);
-        const wchar_t* slash = std::wcsrchr(path, L'\\');
-        const wchar_t* file = slash ? slash + 1 : path;
-        const int wlen = len ? static_cast<int>(path + len - file) : 0;
-        const std::string name = rt::os::utf8(std::wstring_view(file, std::size_t(wlen)));
-        std::snprintf(b, sizeof b, "+0x%llx", static_cast<unsigned long long>(address - reinterpret_cast<uint64_t>(host)));
-        return "host:" + name + b;
+    if (const auto host = rt::os::host_module_at(address)) {
+        std::snprintf(b, sizeof b, "+0x%llx", static_cast<unsigned long long>(address - host->base));
+        return "host:" + host->name + b;
     }
     std::snprintf(b, sizeof b, "0x%llx", static_cast<unsigned long long>(address));
     return b;
@@ -468,7 +453,8 @@ void* make_unimplemented_thunk(const std::string& dll, const std::string& name) 
         g_pool_used = 0;
         if (!g_pool) return nullptr;
     }
-    const char* what = _strdup(key.c_str());  // lives for the process
+    char* const what = new char[key.size() + 1];  // lives for the process
+    std::memcpy(what, key.c_str(), key.size() + 1);
     uint8_t* t = g_pool + g_pool_used;
     g_pool_used += kThunkSize;
     const uint64_t a = reinterpret_cast<uint64_t>(what), f = reinterpret_cast<uint64_t>(g_stub);

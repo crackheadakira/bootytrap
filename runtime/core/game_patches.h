@@ -1,7 +1,7 @@
 // Small fixed patches to game_scarlett_master.exe 1.0.2.1, each applied only when its bytes match
 #pragma once
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <cstdint>
 #include <cstring>

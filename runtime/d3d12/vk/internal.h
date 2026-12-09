@@ -1,8 +1,9 @@
 // Shared internals of the Vulkan-backed device and its sibling files: includes, small types, and the helpers and
 // globals more than one file uses.
 #pragma once
-#ifndef VK_USE_PLATFORM_WIN32_KHR
-#define VK_USE_PLATFORM_WIN32_KHR
+#include "os/win32_types.h"
+#if defined(_WIN32) && !defined(VK_USE_PLATFORM_WIN32_KHR)
+#define VK_USE_PLATFORM_WIN32_KHR  // natively vulkan.h would include <windows.h> for it: vulkan_win32.h is named below
 #endif
 #include "d3d12/com/d3d12_com.h"
 #include "d3d12/vk/d3d12_feature_compat.h"

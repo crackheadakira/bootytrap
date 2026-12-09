@@ -2,7 +2,7 @@
 // (d3d12_com.cpp, d3d12_vulkan_device.cpp). Private to the runtime; include after the generated d3d12_stubs.h.
 #pragma once
 
-#include <windows.h>
+#include "os/win32_types.h"
 #include <d3d12.h>
 
 #include <atomic>

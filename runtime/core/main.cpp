@@ -64,6 +64,7 @@
 #include "core/shims.h"
 #include "diag/startup_trace.h"
 #ifdef BOOTYTRAP_VULKAN_DEVICE
+#include "core/title_device.h"
 #include "d3d12/com/d3d12_com.h"
 #include "d3d12/xs/d3d12_xs_device.h"
 #include "os/thread.h"
@@ -101,32 +102,6 @@ int usage() {
 
 }  // namespace
 
-
-// Xbox titles may hook XMemAlloc through an exported table, __XMemAllocationHooks__ ({alloc, free, ...}; the retail
-// executable exports it at RVA 0x6844380). The console's D3D12 takes a shader-visible descriptor heap's memory from
-// XMemAlloc, and the title uses its hook to place the heap at an address of its own (registered per thread right
-// before CreateDescriptorHeap, matched by allocator id 0x80 in attribute bits 16..23, object type 4 in bits 0..13 and
-// the size), then checks that GetCPUDescriptorHandleForHeapStart returns that address. ASSUMPTION: the remaining
-// attribute bits the console's D3D12 sets are unknown and passed as 0; the hook reads only these.
-#ifdef BOOTYTRAP_VULKAN_DEVICE
-namespace {
-using TitleXMemAlloc = void*(__stdcall*)(SIZE_T, unsigned long long);
-TitleXMemAlloc g_title_xmem_alloc = nullptr;
-
-void* place_descriptor_heap(std::size_t bytes) {
-    constexpr unsigned long long kD3dHeapAttributes = (0x80ull << 16) | 4;
-    void* const p = g_title_xmem_alloc(bytes, kD3dHeapAttributes);
-    static int logged = 0;
-    if (logged < 8) {
-        ++logged;
-        BT_INFO("d3d12", "shader-visible descriptor heap of %zu bytes placed by the title's XMemAlloc "
-                     "hook at %p\n", bytes, p);
-    }
-    return p;
-}
-}  // namespace
-#endif
-
 // CLZERO (0F 01 FC) is an AMD instruction (the console's Zen 2 has it); the retail executable zeroes memory with it in
 // eleven places (1.0.2.1: RVA 0x4c81c97 and ten in the memset at 0x4e8aa70..0x4e8abb4). On a CPU without it (CPUID
 // 0x80000008 EBX bit 0) each one raises STATUS_ILLEGAL_INSTRUCTION; this handler does what the instruction does --
@@ -157,16 +132,8 @@ void install_clzero_emulation() {
 void install_title_heap_placement(const rt::Module& module) {
 #ifdef BOOTYTRAP_VULKAN_DEVICE
     const auto it = module.exports.find("__XMemAllocationHooks__");
-    if (it == module.exports.end() || !it->second) return;
-    auto* const table = static_cast<void* const*>(it->second);
-    if (!table[0]) return;
-    g_title_xmem_alloc = reinterpret_cast<TitleXMemAlloc>(table[0]);
-    rt::d3d12::set_descriptor_heap_placement(&place_descriptor_heap);
-    rt::d3d12_xs::set_title_xmem_alloc([](std::size_t size, std::uint64_t attributes) -> void* {
-        return g_title_xmem_alloc(size, attributes);
-    });
-    BT_INFO("d3d12", "%s exports __XMemAllocationHooks__; shader-visible descriptor heaps take their "
-                 "memory from its XMemAlloc hook\n", module.name.c_str());
+    if (it != module.exports.end()) rt::title_device::place_heaps_through(static_cast<void* const*>(it->second),
+                                                                           module.name.c_str());
 #else
     (void)module;
 #endif
@@ -1082,14 +1049,7 @@ int wmain(int argc, wchar_t** argv) {
         gen_watch::install(main_module.base);
         loader_watch::install(main_module.base);
 #ifdef BOOTYTRAP_VULKAN_DEVICE
-        // The title commits GPU-visible memory before it creates its device: the Vulkan device it will get is made
-        // now, so title memory can live in GPU memory slabs from the first allocation (docs/sparse_gpu_va.md)
-        if (sw::get(sw::D3D12) == "vulkan") {
-            if (FAILED(rt::d3d12::create_vulkan_core(rt::d3d12::QueueTestSettings::apply)))
-                std::fprintf(stderr, "warning: the Vulkan device could not be made at startup\n");
-            else if (const rt::xmem::TitleSlabs slabs = rt::d3d12::title_slab_api(); slabs.allocate)
-                rt::xmem::set_title_slabs(slabs);
-        }
+        if (sw::get(sw::D3D12) == "vulkan") rt::title_device::make_before_entry();
 #endif
         const int code = rt::process::run_entry(main_module.base + main_module.entry_rva);
         std::fflush(stdout);

@@ -44,7 +44,8 @@ void log_refused_iid(const char* kind, const IID& iid) {
     if (!log) return;
     BT_INFO("d3d12_xs", "%s proxy refuses {%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}, which the real "
                  "object implements; E_NOINTERFACE\n",
-                 kind, iid.Data1, iid.Data2, iid.Data3, iid.Data4[0], iid.Data4[1], iid.Data4[2], iid.Data4[3],
+                 kind, static_cast<unsigned long>(iid.Data1), iid.Data2, iid.Data3, iid.Data4[0], iid.Data4[1],
+                 iid.Data4[2], iid.Data4[3],
                  iid.Data4[4], iid.Data4[5], iid.Data4[6], iid.Data4[7]);
 }
 
@@ -325,7 +326,8 @@ bool install_table_overrun_handler() {
     static const bool installed = [] {
         if (rt::os::fault::add_handler(&table_overrun_handler, rt::os::fault::Order::last)) return true;
         BT_WARN("d3d12_xs", "the fault handler could not be added (error %lu); a slot past a queue or "
-                     "fence proxy table faults without being named\n", rt::os::last_error());
+                     "fence proxy table faults without being named\n",
+                     static_cast<unsigned long>(rt::os::last_error()));
         return false;
     }();
     return installed;

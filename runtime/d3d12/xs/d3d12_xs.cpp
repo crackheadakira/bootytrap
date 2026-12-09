@@ -5,7 +5,7 @@
 // d3d12.dll), version 1.2 descriptions are rewritten as 1.1 when no static sampler uses 1.2's flags.
 // D3D12XboxCreateDevice returns an Xbox-ABI proxy (d3d12_xs_device.h) over the PC device; only the measured slots
 // are overridden, the rest follow the PC vtable.
-#include <windows.h>
+#include "os/win32_types.h"
 #include <d3d12.h>
 
 #include <atomic>
@@ -157,9 +157,14 @@ HRESULT WINAPI D3D12XboxCreateDevice(IUnknown* adapter, const void* params, cons
                           "(slot 62 -> CreateComputePipelineState, slot 76 -> CreateCommittedResource).\n");
 
 #ifdef BOOTYTRAP_VULKAN_DEVICE
-    // Opt-in until the Vulkan device covers the first frame: BOOTYTRAP_D3D12=vulkan puts the Vulkan-backed device
-    // behind the same proxy instead of the host's D3D12 device.
-    if (bootytrap::sw::get(bootytrap::sw::D3D12) == "vulkan") {
+    // Under Wine, BOOTYTRAP_D3D12=vulkan puts the Vulkan-backed device behind the same proxy instead of the host's
+    // D3D12 device. Natively it is the only device there is.
+#if defined(_WIN32)
+    const bool vulkan_device = bootytrap::sw::get(bootytrap::sw::D3D12) == "vulkan";
+#else
+    const bool vulkan_device = true;
+#endif
+    if (vulkan_device) {
         ID3D12Device* vulkan = nullptr;
         HRESULT vhr = rt::d3d12::create_vulkan_device_standalone(
             __uuidof(ID3D12Device), reinterpret_cast<void**>(&vulkan), rt::d3d12::QueueTestSettings::apply);

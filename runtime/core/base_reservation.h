@@ -14,7 +14,7 @@
 //
 // Nothing changes where the range is free at start-up (Windows, x86-64 Wine) or where the image has relocations.
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <cstdint>
 #include <cstdio>

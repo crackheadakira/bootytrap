@@ -1819,7 +1819,7 @@ bool Resource::read_raw(UINT subresource, std::vector<std::uint8_t>& out) {
             std::unique_lock lock(device_.context->submit_mutex(), std::try_to_lock);
             for (int i = 0; !lock && i < 200; ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                lock.try_lock();
+                (void)lock.try_lock();  // `!lock` above checks it
             }
             if (vk.vkQueueSubmit(device_.info.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) break;
         }

@@ -6,7 +6,7 @@
 // For game_scarlett_master.exe 1.0.2.1 (the RVAs below are checked before anything is patched)
 #pragma once
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 #include <cstdint>

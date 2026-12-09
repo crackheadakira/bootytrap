@@ -18,7 +18,7 @@
 // made it reject the submission (RADV: "The CS has been rejected", the device then lost). exclude() names them; they
 // are copied at every sync instead.
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <algorithm>
 #include <atomic>
@@ -179,7 +179,8 @@ bool sync(Cursor& c, std::uintptr_t from, std::uintptr_t to, Copy&& copy, std::u
             const auto region = rt::os::vm::query(reinterpret_cast<void*>(g.base + p * kPage));
             BT_WARN_FIRST(4, "write tracker", "pages at %p (+%zu) cannot be made read-only (error %lu, %s); they "
                                   "are copied at every sync\n", reinterpret_cast<void*>(g.base + p * kPage),
-                                  (q - p) * kPage, error, region ? rt::os::vm::describe(*region).c_str() : "no region");
+                                  (q - p) * kPage, static_cast<unsigned long>(error),
+                                  region ? rt::os::vm::describe(*region).c_str() : "no region");
             for (std::size_t i = p; i < q; ++i) {
                 g.guarded[i].store(0, std::memory_order_release);
                 g.excluded[i].store(1, std::memory_order_release);

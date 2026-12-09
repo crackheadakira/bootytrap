@@ -2,7 +2,7 @@
 // can check the countdown without a GPU (test/d3d12_fence_waiter_test.cpp).
 #pragma once
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 

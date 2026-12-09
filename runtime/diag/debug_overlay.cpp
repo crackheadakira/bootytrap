@@ -5,13 +5,9 @@
 #include "memory/memory_report.h"
 #include "core/prof.h"
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <cfloat>
-#define PSAPI_VERSION 2
-#include <psapi.h>
 
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"

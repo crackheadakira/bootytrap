@@ -21,8 +21,10 @@
 // The file can quote whatever the game prints: it stays on the player's machine (AGENTS.md, "No game data").
 #pragma once
 
-#include <windows.h>
+#include "os/win32_types.h"
+#if defined(_WIN32)
 #include <tlhelp32.h>
+#endif
 #include <set>
 
 #include <atomic>
@@ -117,6 +119,9 @@ inline void event(const char* kind, const std::string& fields = {}) {
     std::fflush(detail::file);
 }
 
+// The trace's own exception handler, thread dump and file: Windows (under Wine) only, step 8 of docs/native_linux.md.
+// Natively the trace is never opened, so enabled() stays false and event() writes nothing.
+#if defined(_WIN32)
 namespace detail {
 constexpr DWORD kDbgPrint = 0x40010006;      // DBG_PRINTEXCEPTION_C
 constexpr DWORD kDbgPrintWide = 0x4001000A;  // DBG_PRINTEXCEPTION_WIDE_C
@@ -415,5 +420,6 @@ inline void close() {
     if (detail::file) std::fclose(detail::file);
     detail::file = nullptr;
 }
+#endif  // _WIN32
 
 }  // namespace rt::startup_trace

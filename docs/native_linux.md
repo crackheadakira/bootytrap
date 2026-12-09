@@ -125,5 +125,15 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
        `memory_use`, `seconds_since_start` and `own_code` for the overlay and the ledgers; `dxgi_com` keeps the
        adapter/output/factory on both sides, while the HWND swap chain, tearing probe, D3DKMT version and DwmFlush
        are Windows-only.
+     - 6c-5, done: the layer, XMem, `xg_xs` and the shim registry's runtime half (`registry.cpp`) link into the native
+       `bootytrap`; the Vulkan device is the only one natively. Headers include `os/win32_types.h` instead of
+       `<windows.h>`; `os/native/include/d3d12.h` adds DirectX-Headers' `dxguids.h` (the IIDs). `core/title_device`
+       (heap placement through `__XMemAllocationHooks__`, the device before the entry point) is shared by both mains;
+       `bt_host_export` reads the title's export. XMem's last error goes through larp, which the title reads. 42 → 22
+       missing. The native run makes the device and serves the first XMem calls, then the title's GDK start-up
+       fail-fasts (int3 at 0x145a91c21): its `LoadLibraryExW` of the game runtime finds nothing, which under Wine
+       `library_loader` answers. Next: XGameRuntime and `library_loader`. Open: title memory slabs natively
+       (`VK_KHR_external_memory_win32` there, `external_memory_fd` + mmap here), the window shim and the SDL surface
+       (with GameInput).
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

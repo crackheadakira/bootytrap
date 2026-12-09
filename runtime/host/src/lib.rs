@@ -209,6 +209,21 @@ pub extern "C" fn bt_host_bind(trap: i32) -> i64 {
     missing
 }
 
+/// The executable's export `name` (its address), or null: what the runtime hooks before the entry point runs (the
+/// title's `__XMemAllocationHooks__`, core/title_device.h).
+#[unsafe(no_mangle)]
+pub extern "C" fn bt_host_export(name: *const c_char) -> *const c_void {
+    if name.is_null() {
+        return std::ptr::null();
+    }
+    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let guard = HOST.lock().unwrap();
+    guard
+        .as_ref()
+        .and_then(|host| host.image.export(&name))
+        .map_or(std::ptr::null(), |address| address as *const c_void)
+}
+
 fn nothing() {}
 
 /// Attaches the title's DLLs and runs the entry point on a thread with the stack the image asks for; its exit code,

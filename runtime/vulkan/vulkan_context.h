@@ -554,7 +554,7 @@ public:
         std::unique_lock lock(tracker_mutex_, std::try_to_lock);
         for (int i = 0; !lock && i < 200; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            lock.try_lock();
+            (void)lock.try_lock();  // `!lock` above checks it
         }
         return tracker_.layout(id, subresource);
     }

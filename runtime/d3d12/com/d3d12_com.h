@@ -10,7 +10,7 @@
 // - the CPU handle of an RTV or DSV points at a bootytrap::TargetView in the device's descriptor heap.
 #pragma once
 
-#include <windows.h>
+#include "os/win32_types.h"
 #include <d3d12.h>
 #include <cstdint>
 #include <memory>

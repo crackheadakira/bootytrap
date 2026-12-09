@@ -10,7 +10,7 @@
 // exactly the hooked function, so a false match must also point there. x64 Windows only.
 #pragma once
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <cstddef>
 #include <cstdint>

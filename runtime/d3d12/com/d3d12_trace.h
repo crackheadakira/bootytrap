@@ -1,6 +1,6 @@
 #pragma once
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 #include <cstdio>

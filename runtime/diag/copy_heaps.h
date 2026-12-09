@@ -5,7 +5,7 @@
 // game_scarlett_master.exe 1.0.2.1: FUN_141e1cf60 stores nine heaps as {base, size} at DAT_1471c13a8 and two
 // reservations at DAT_1471bf970 / DAT_1471bf978 of DAT_1471bf980 bytes each.
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <cstdint>
 #include <cstdio>

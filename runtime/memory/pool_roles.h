@@ -9,7 +9,7 @@
 // kind 0 maps a view page for both, kind 1 for the CPU only, kind 2 for the GPU only. They are read here before they
 // run; the CPU-view mapping that follows in the same flush (XMemMapPhysicalPagesScatter) looks its pages up.
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 #include <chrono>

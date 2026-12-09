@@ -12,7 +12,7 @@
 // A system call cannot take the fault: DirectStorage opens its destinations first (unguard). Any other system call
 // into a guarded page fails (a ReadFile of the title's own into one), so this is a diagnostic mode only.
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <algorithm>
 #include <chrono>

@@ -14,7 +14,7 @@
 // destinations first (open_for_write); any other system call writing into a guarded page fails, and the ReadFile shim
 // warns when one still does (sp491: the title's own ReadFile into a pool page failed silently and loading stalled).
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 #include <memory>

@@ -8,6 +8,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <intrin.h>  // _ReturnAddress, as natively below
 #else
 #include <unknwn.h>
 
@@ -186,6 +187,9 @@ inline void* NtCurrentTeb() {
 }
 
 #define _ReturnAddress() __builtin_return_address(0)
+// Where the caller's return address is stored: above the saved frame pointer (the runtime keeps frame pointers)
+#define _AddressOfReturnAddress() \
+    static_cast<void*>(static_cast<char*>(__builtin_frame_address(0)) + sizeof(void*))
 
 // ---- Virtual-key codes (winuser.h), as the keyboard pad and hotkeys name keys ----
 #define VK_LBUTTON 0x01
@@ -241,9 +245,19 @@ inline void* NtCurrentTeb() {
 #define MEM_WRITE_WATCH 0x00200000u
 #define MEM_PHYSICAL 0x00400000u
 #define MEM_IMAGE 0x01000000u
+#define MEM_RESET_UNDO 0x01000000u  // the SDK's value (Wine's winnt.h has 0x10000000, the console's MEM_GRAPHICS)
 #define MEM_LARGE_PAGES 0x20000000u
 #define MEM_COALESCE_PLACEHOLDERS 0x1u
 #define MEM_PRESERVE_PLACEHOLDER 0x2u
+// The console's GPU half of a protection word (winnt.h's PAGE_GRAPHICS_*)
+#define PAGE_GRAPHICS_NOACCESS 0x00000800u
+#define PAGE_GRAPHICS_READONLY 0x00001000u
+#define PAGE_GRAPHICS_READWRITE 0x00002000u
+#define PAGE_GRAPHICS_EXECUTE 0x00004000u
+#define PAGE_GRAPHICS_EXECUTE_READ 0x00008000u
+#define PAGE_GRAPHICS_EXECUTE_READWRITE 0x00010000u
+#define PAGE_GRAPHICS_COHERENT 0x00020000u
+#define PAGE_GRAPHICS_NOCACHE 0x00040000u
 #define SEC_COMMIT 0x08000000u
 #define FILE_MAP_WRITE 0x2u
 #define FILE_MAP_READ 0x4u

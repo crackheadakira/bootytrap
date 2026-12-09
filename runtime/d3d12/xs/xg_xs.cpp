@@ -21,7 +21,7 @@
 // Methods the title is not seen calling log their slot and return E_NOTIMPL. GetResourceTiling, the sizes and
 // GetTexelElementOffsetBytes of a texture whose layout word names a console tile mode answer in the console's tiled
 // layout instead: the title streams those textures' bytes in it and reads their texels on the CPU from it.
-#include <windows.h>
+#include "os/win32_types.h"
 #include <d3d12.h>
 
 #include <algorithm>

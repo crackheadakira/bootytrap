@@ -8,8 +8,9 @@
 // memory (GTT).
 #pragma once
 
-#ifndef VK_USE_PLATFORM_WIN32_KHR
-#define VK_USE_PLATFORM_WIN32_KHR
+#include "os/win32_types.h"  // what vulkan_win32.h names (HANDLE, SECURITY_ATTRIBUTES), natively too
+#if defined(_WIN32) && !defined(VK_USE_PLATFORM_WIN32_KHR)
+#define VK_USE_PLATFORM_WIN32_KHR  // natively vulkan.h would include <windows.h> for it: vulkan_win32.h is named below
 #endif
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_win32.h>

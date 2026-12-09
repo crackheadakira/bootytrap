@@ -5,7 +5,7 @@
 // reservations its records answer: VirtualQuery there walks the whole reservation in Wine (run prof3, 13% of the menu's
 // CPU time). Elsewhere VirtualQuery, region by region.
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <algorithm>
 #include <atomic>

@@ -60,6 +60,51 @@ inline std::uint32_t thread_id() {
 }
 
 // The calling thread's last Win32 error, for messages after a failed os/ call (larp's natively).
+// Whether a debugger is attached (natively: a tracer, /proc/self/status TracerPid), and a breakpoint for it.
+inline bool debugger_present() {
+#if defined(_WIN32)
+    return IsDebuggerPresent() != FALSE;
+#else
+    std::ifstream status("/proc/self/status");
+    for (std::string line; std::getline(status, line);)
+        if (line.rfind("TracerPid:", 0) == 0) return std::strtol(line.c_str() + 10, nullptr, 10) != 0;
+    return false;
+#endif
+}
+inline void debug_break() {
+#if defined(_WIN32)
+    __debugbreak();
+#else
+    __builtin_debugtrap();
+#endif
+}
+
+// The calling thread's last error as the title sees it (natively larp's, which the title's GetLastError reads).
+inline void set_last_error(std::uint32_t code) {
+#if defined(_WIN32)
+    SetLastError(code);
+#else
+    rt::os::larp::SetLastError(code);
+#endif
+}
+
+// Heap blocks at an alignment (a power of two), freed with aligned_free.
+inline void* aligned_alloc(std::size_t size, std::size_t alignment) {
+#if defined(_WIN32)
+    return _aligned_malloc(size, alignment);
+#else
+    void* p = nullptr;
+    return posix_memalign(&p, alignment, size) == 0 ? p : nullptr;
+#endif
+}
+inline void aligned_free(void* p) {
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
 inline std::uint32_t last_error() {
 #if defined(_WIN32)
     return GetLastError();

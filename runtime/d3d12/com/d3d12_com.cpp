@@ -25,6 +25,7 @@ const char* name(bootytrap::ReplayResult result) {
     case bootytrap::ReplayResult::invalid_copy: return "invalid copy or resolve";
     case bootytrap::ReplayResult::invalid_query: return "invalid query";
     case bootytrap::ReplayResult::invalid_indirect_arguments: return "invalid indirect argument or count buffer range";
+    case bootytrap::ReplayResult::invalid_predication: return "invalid predication buffer range";
     case bootytrap::ReplayResult::invalid_draw: return "draw kind does not match the pipeline (mesh or vertex)";
     case bootytrap::ReplayResult::unsupported: return "unsupported";
     }

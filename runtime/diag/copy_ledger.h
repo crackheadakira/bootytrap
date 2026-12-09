@@ -18,7 +18,7 @@
 // =touch is a diagnostic mode only. An XMem remap that replaces a guarded page's view loses its guard, and the page
 // then counts as untouched.
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <algorithm>
 #include <atomic>

@@ -4,7 +4,7 @@
 // desktop stalled with it). The context's vkAllocateMemory/vkFreeMemory are wrapped; each allocation is counted under
 // the tag of the scope that made it, as device-local or not, and a periodic line sums them next to amdgpu's own count.
 
-#include <windows.h>
+#include "os/win32_types.h"
 #include <vulkan/vulkan.h>
 
 #include <atomic>

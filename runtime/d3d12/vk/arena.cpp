@@ -307,7 +307,7 @@ bool DeviceState::gpu_read(std::uint64_t va, void* out, std::size_t n) {
             std::unique_lock lock(context->submit_mutex(), std::try_to_lock);
             for (int i = 0; !lock && i < 200; ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                lock.try_lock();
+                (void)lock.try_lock();  // `!lock` above checks it
             }
             if (vk.vkQueueSubmit(info.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) break;
         }

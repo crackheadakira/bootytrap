@@ -38,13 +38,14 @@ static std::string capture_image_line(const std::string& dir, const bootytrap::g
         std::vector<std::uint8_t> texels;
         auto* object = vkd::Resource::from<vkd::Resource>(res);
         bool ok = object && object->read_raw(image.first_mip + layer * mips, texels);
-        if (ok)
+        if (ok) {
             if (std::FILE* f = std::fopen((dir + "\\" + file).c_str(), "wb")) {
                 std::fwrite(texels.data(), 1, texels.size(), f);
                 std::fclose(f);
             } else {
                 ok = false;
             }
+        }
         line += std::string(" ") + (ok ? file : "-");
     }
     res->Release();

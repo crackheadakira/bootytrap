@@ -13,7 +13,7 @@
 #include "diag/dstorage_trace.h"
 #include "core/overlay_stats.h"
 
-#include <windows.h>
+#include "os/win32_types.h"
 #include <dxgi1_4.h>
 
 #include "d3d12/xs/frame_pacer.h"
@@ -36,7 +36,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <intrin.h>
 #include <iterator>
 #include <list>
 #include <new>

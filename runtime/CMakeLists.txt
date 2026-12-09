@@ -616,9 +616,18 @@ elseif(NOT WIN32)
       "${BOOTYTRAP_DXGI_GENERATED}")
     add_dependencies(bootytrap_win32 bootytrap_dxgi_headers)
 
-    add_executable(bootytrap core/main_native.cpp core/shims.cpp os/native/headers.cpp os/native/fault.cpp)
+    # AVX2, as the console's Zen 2 has (/arch:AVX2 on Windows), and frame pointers for perf.
+    add_compile_options(-march=x86-64-v3 $<$<BOOL:${BOOTYTRAP_FRAME_POINTERS}>:-fno-omit-frame-pointer>)
+    add_executable(bootytrap core/main_native.cpp core/shims.cpp platform/registry.cpp os/native/headers.cpp
+                   os/native/fault.cpp memory/xmem.cpp d3d12/xs/d3d12_xs.cpp d3d12/xs/xg_xs.cpp)
     target_include_directories(bootytrap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(bootytrap PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(bootytrap PRIVATE bootytrap_host bootytrap_win32)
+    # The D3D12 layer (bootytrap_d3d12_com, below the Vulkan headers) links in there; these two it needs are portable.
+    add_library(bootytrap_root_signature STATIC d3d12/com/root_signature.cpp)
+    add_library(bootytrap_d3d12_xs_rootsig STATIC d3d12/xs/d3d12_xs_rootsig.cpp)
+    target_link_libraries(bootytrap_d3d12_xs_rootsig PRIVATE bootytrap_win32)
+    target_link_libraries(bootytrap PRIVATE bootytrap_d3d12_xs_rootsig)
   else()
     message(STATUS "bootytrap is built for Windows (run under Wine); -DBOOTYTRAP_NATIVE=ON builds the native one")
   endif()
@@ -1697,7 +1706,11 @@ if(TARGET Vulkan::Headers)
   # runtime/cmake/clang-cl-xwin.cmake) has no such prompt, so it is handed the header CMake finds.
   set(_stubs_header)
   set(_stubs_header_ok TRUE)
-  if(TARGET bootytrap_tls_host AND CMAKE_CROSSCOMPILING)
+  if(BOOTYTRAP_NATIVE)
+    # Natively the stubs come from DirectX-Headers' d3d12.h, the header the layer compiles against (same output).
+    set(BOOTYTRAP_D3D12_HEADER "${directx_headers_SOURCE_DIR}/include/directx/d3d12.h")
+    set(_stubs_header --header "${BOOTYTRAP_D3D12_HEADER}")
+  elseif(TARGET bootytrap_tls_host AND CMAKE_CROSSCOMPILING)
     find_file(BOOTYTRAP_D3D12_HEADER d3d12.h)
     if(BOOTYTRAP_D3D12_HEADER)
       set(_stubs_header --header "${BOOTYTRAP_D3D12_HEADER}")
@@ -1706,7 +1719,7 @@ if(TARGET Vulkan::Headers)
       message(STATUS "d3d12.h not found (set CMAKE_INCLUDE_PATH): the D3D12 COM objects are not built")
     endif()
   endif()
-  if(TARGET bootytrap_tls_host AND Python3_FOUND AND _stubs_header_ok)
+  if((TARGET bootytrap_tls_host OR BOOTYTRAP_NATIVE) AND Python3_FOUND AND _stubs_header_ok)
     set(BOOTYTRAP_STUBS ${CMAKE_CURRENT_BINARY_DIR}/generated/d3d12_stubs.h)
     add_custom_command(
       OUTPUT ${BOOTYTRAP_STUBS}
@@ -1762,9 +1775,19 @@ if(TARGET Vulkan::Headers)
     target_include_directories(bootytrap_d3d12_com PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(bootytrap_d3d12_com PUBLIC Vulkan::Headers bootytrap_root_signature PRIVATE bootytrap_imgui)
     target_compile_definitions(bootytrap_d3d12_com PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX BOOTYTRAP_DEBUG_OVERLAY)
-    # /bigobj: a Debug build of d3d12_vulkan_device.cpp has more sections than a COFF object holds by default
-    # (fatal error C1128), because without optimisation every inline function keeps its own COMDAT.
-    target_compile_options(bootytrap_d3d12_com PRIVATE /W4 /permissive- /utf-8 /bigobj)
+    if(MSVC)
+      # /bigobj: a Debug build of d3d12_vulkan_device.cpp has more sections than a COFF object holds by default
+      # (fatal error C1128), because without optimisation every inline function keeps its own COMDAT.
+      target_compile_options(bootytrap_d3d12_com PRIVATE /W4 /permissive- /utf-8 /bigobj)
+    else()
+      target_link_libraries(bootytrap_d3d12_com PUBLIC bootytrap_win32)
+      target_link_libraries(bootytrap PRIVATE bootytrap_d3d12_com)
+      target_compile_definitions(bootytrap PRIVATE BOOTYTRAP_VULKAN_DEVICE)
+      target_sources(bootytrap PRIVATE core/title_device.cpp)
+    endif()
+  endif()
+  # The layer's tests and tools: Windows (under Wine) only.
+  if(TARGET bootytrap_tls_host AND TARGET bootytrap_d3d12_com)
 
     add_executable(d3d12_com_test test/d3d12_com_test.cpp)
     target_link_libraries(d3d12_com_test PRIVATE bootytrap_d3d12_com)
@@ -3044,6 +3067,7 @@ if(TARGET Vulkan::Headers)
     if(TARGET bootytrap_tls_host)
       target_link_libraries(bootytrap PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(bootytrap PRIVATE BOOTYTRAP_VULKAN_DEVICE)
+      target_sources(bootytrap PRIVATE core/title_device.cpp)
 
       # A stand-in title that imports d3d12_xs.dll!D3D12XboxCreateDevice and runs a clear and a readback on the
       # device it gets, mapped and run by `bootytrap --run` with BOOTYTRAP_D3D12=vulkan: the loader, the game thread, the
