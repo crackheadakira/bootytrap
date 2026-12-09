@@ -659,8 +659,11 @@ pub fn compute_module(
     // Lanes that leave a loop or branch come back together where the console's wave would, and every lane still
     // running takes part in a subgroup operation: the emulation's ballots and broadcasts of EXEC and lane values
     // assume it (a broadcast from a lane the compiler ran apart reads anything)
-    l.m.extension("SPV_KHR_maximal_reconvergence");
-    l.m.execution_mode(main, ExecutionMode::MaximallyReconvergesKHR, &[]);
+    // (RDNA2SPIRV_NO_RECONVERGENCE=1: without, for comparison)
+    if std::env::var_os("RDNA2SPIRV_NO_RECONVERGENCE").is_none() {
+        l.m.extension("SPV_KHR_maximal_reconvergence");
+        l.m.execution_mode(main, ExecutionMode::MaximallyReconvergesKHR, &[]);
+    }
     // The same for doubles, which Vulkan otherwise lets the driver treat as never NaN, inf or -0 (SHADER-597)
     if l.caps.contains(&Capability::Float64) {
         l.m.execution_mode(main, ExecutionMode::SignedZeroInfNanPreserve, &[64]);
