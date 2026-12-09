@@ -101,11 +101,16 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     // those bytes over the current state
     const auto snaps = table_snapshots_of(bootytrap::gpu_markers::dump_serial, bootytrap::gpu_markers::dump_command);
     const auto view = [&](std::uint64_t va, std::uint32_t* gpu, std::uint32_t* cpu, std::size_t n) {
-        std::string where = state->diag_view(va, gpu, cpu, n);
         // A placed heap bound to the title's slab pages: the GPU reads those, not the arena's own memory (sp416: the
-        // dispatch's tables came out all zero)
-        if (rt::memory::read_table(va, gpu, n, rt::memory::TableSide::placed_title).complete)
+        // dispatch's tables came out all zero). Read first, and without diag_view: its arena read is a BAR read of
+        // the lost device's VRAM, which test7's dump never came back from
+        std::string where;
+        if (rt::memory::read_table(va, gpu, n, rt::memory::TableSide::placed_title).complete) {
+            std::memcpy(cpu, gpu, n);
             where = "placed heap (title)";
+        } else {
+            where = state->diag_view(va, gpu, cpu, n);
+        }
         for (const auto& [t, bytes] : snaps) {
             const std::uint64_t lo = std::max(va, t.va), hi = std::min(va + n, t.va + t.bytes);
             if (lo >= hi) continue;

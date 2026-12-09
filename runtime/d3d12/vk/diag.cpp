@@ -153,12 +153,14 @@ void save_dump_pages(const std::string& dir, const std::vector<std::uint64_t>& p
         std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)page);
         std::FILE* f = std::fopen((dir + bootytrap::log::kSeparator + name).c_str(), "wb");
         if (!f) continue;
-        std::string where = state->diag_view(page, gpu.data(), cpu.data(), DeviceState::Window::kPage);
         // A placed heap bound to the title's slab pages: the GPU reads those, not the arena's copy (cap2: the served
-        // heap pages were all zero), as dump_hung_dispatch reads its tables
+        // heap pages were all zero), as dump_hung_dispatch reads its tables; read first, without diag_view's BAR read
+        std::string where;
         if (rt::memory::read_table(page, gpu.data(), DeviceState::Window::kPage, rt::memory::TableSide::placed_title)
                 .complete)
             where = "placed heap (title)";
+        else
+            where = state->diag_view(page, gpu.data(), cpu.data(), DeviceState::Window::kPage);
         std::fwrite(gpu.data(), 1, DeviceState::Window::kPage, f);
         std::fclose(f);
         std::fprintf(index, "range %011llx %llx %s %s (asked for by the replay)\n", (unsigned long long)page,
