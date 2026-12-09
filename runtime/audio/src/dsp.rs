@@ -115,7 +115,7 @@ pub struct Command {
 }
 
 #[unsafe(export_name = "bt_audio_XDspConnectWithMaximumStreamLimit")]
-pub extern "system" fn XDspConnectWithMaximumStreamLimit(
+pub extern "win64" fn XDspConnectWithMaximumStreamLimit(
     base: *mut c_void,
     base_length: u32,
     ir_seconds: u32,
@@ -154,7 +154,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
 }
 
 #[unsafe(export_name = "bt_audio_XDspDisconnect")]
-pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HResult {
+pub extern "win64" fn XDspDisconnect(dsp: *mut Dsp) -> HResult {
     if dsp.is_null() {
         return E_INVALIDARG;
     }
@@ -185,7 +185,7 @@ fn valid(desc: &StreamDesc) -> bool {
 }
 
 #[unsafe(export_name = "bt_audio_XDspActivate")]
-pub extern "system" fn XDspActivate(
+pub extern "win64" fn XDspActivate(
     dsp: *mut Dsp,
     desc: *const StreamDesc,
     status: *mut *const Status,
@@ -255,7 +255,7 @@ pub extern "system" fn XDspActivate(
 }
 
 #[unsafe(export_name = "bt_audio_XDspDeactivate")]
-pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HResult {
+pub extern "win64" fn XDspDeactivate(stream: *mut Stream) -> HResult {
     if stream.is_null() {
         return E_INVALIDARG;
     }
@@ -272,7 +272,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HResult {
 /// Completes the command at once: its output block is the convolution where
 /// it is computed, silence otherwise.
 #[unsafe(export_name = "bt_audio_XDspSubmitCommand")]
-pub extern "system" fn XDspSubmitCommand(
+pub extern "win64" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
     ticket: *mut u32,

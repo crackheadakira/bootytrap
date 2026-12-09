@@ -1,6 +1,5 @@
 // Keep the first-call trace at the guest import boundary, including the guest return address.
-#include <windows.h>
-#include <intrin.h>
+#include "os/win32_types.h"
 
 #include <cstring>
 #include <mutex>

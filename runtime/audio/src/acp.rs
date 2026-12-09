@@ -136,7 +136,7 @@ fn heap_free(ptr: *mut u8) {
 // shortcut: the cached and non-cached sizes are not enforced as limits;
 // enforce them if a title relies on running out.
 #[unsafe(export_name = "bt_audio_ApuCreateHeap")]
-pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HResult {
+pub extern "win64" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HResult {
     const ALREADY_ALLOCATED: HResult = 0x8ACA_0001_u32 as i32;
     if cached == 0 && non_cached == 0 {
         return E_INVALIDARG;
@@ -152,7 +152,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HResult {
 
 /// The host address of a device address, null outside the heap.
 #[unsafe(export_name = "bt_audio_ApuMapApuAddress")]
-pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
+pub extern "win64" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
     heap_unmap(apu).map_or(std::ptr::null_mut(), |p| p.cast())
 }
 
@@ -181,7 +181,7 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 }
 
 #[unsafe(export_name = "bt_audio_ApuAlloc")]
-pub extern "system" fn ApuAlloc(
+pub extern "win64" fn ApuAlloc(
     out: *mut *mut c_void,
     apu: *mut u32,
     size: u32,
@@ -215,17 +215,17 @@ pub extern "system" fn ApuAlloc(
 }
 
 #[unsafe(export_name = "bt_audio_ApuFree")]
-pub extern "system" fn ApuFree(ptr: *mut c_void) {
+pub extern "win64" fn ApuFree(ptr: *mut c_void) {
     heap_free(ptr.cast());
 }
 
 #[unsafe(export_name = "bt_audio_ApuMapVirtualAddress")]
-pub extern "system" fn ApuMapVirtualAddress(ptr: *const c_void) -> u32 {
+pub extern "win64" fn ApuMapVirtualAddress(ptr: *const c_void) -> u32 {
     heap_map(ptr as usize)
 }
 
 #[unsafe(export_name = "bt_audio_ApuIsVirtualAddressValid")]
-pub extern "system" fn ApuIsVirtualAddressValid(ptr: *const c_void, align: u32) -> bool {
+pub extern "win64" fn ApuIsVirtualAddressValid(ptr: *const c_void, align: u32) -> bool {
     let apu = heap_map(ptr as usize);
     apu != 0 && (align == 0 || apu.is_multiple_of(align))
 }
@@ -247,7 +247,7 @@ const CONTEXT_BYTES: [usize; 6] = [32, 160, 32, 16, 64, 32];
 static CONTEXTS: Mutex<Option<[usize; 6]>> = Mutex::new(None);
 
 #[unsafe(export_name = "bt_audio_AcpHalAllocateShapeContexts")]
-pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts) -> HResult {
+pub extern "win64" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts) -> HResult {
     if contexts.is_null() {
         return E_INVALIDARG;
     }
@@ -288,7 +288,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
 }
 
 #[unsafe(export_name = "bt_audio_AcpHalReleaseShapeContexts")]
-pub extern "system" fn AcpHalReleaseShapeContexts() -> HResult {
+pub extern "win64" fn AcpHalReleaseShapeContexts() -> HResult {
     let mut contexts = lock(&CONTEXTS);
     match contexts.take() {
         Some(arrays) => {
@@ -819,12 +819,12 @@ pub struct Acp {
 
 #[repr(C)]
 struct AcpMethods {
-    connect: extern "system" fn(*mut Acp, u32, u32) -> HResult,
-    disconnect: extern "system" fn(*mut Acp) -> HResult,
-    submit: extern "system" fn(*mut Acp, u32, u64, u32, *const c_void, u32) -> HResult,
-    pop_message: extern "system" fn(*mut Acp, *mut Message) -> bool,
-    message_count: extern "system" fn(*mut Acp) -> u32,
-    release: extern "system" fn(*mut Acp),
+    connect: extern "win64" fn(*mut Acp, u32, u32) -> HResult,
+    disconnect: extern "win64" fn(*mut Acp) -> HResult,
+    submit: extern "win64" fn(*mut Acp, u32, u64, u32, *const c_void, u32) -> HResult,
+    pop_message: extern "win64" fn(*mut Acp, *mut Message) -> bool,
+    message_count: extern "win64" fn(*mut Acp) -> u32,
+    release: extern "win64" fn(*mut Acp),
 }
 
 static ACP_METHODS: AcpMethods = AcpMethods {
@@ -842,7 +842,7 @@ fn state(this: *mut Acp) -> MutexGuard<'static, State> {
     lock(unsafe { &(*this).state })
 }
 
-extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HResult {
+extern "win64" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HResult {
     if commands == 0 {
         return E_INVALIDARG;
     }
@@ -852,7 +852,7 @@ extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRes
     S_OK
 }
 
-extern "system" fn disconnect(this: *mut Acp) -> HResult {
+extern "win64" fn disconnect(this: *mut Acp) -> HResult {
     let mut state = state(this);
     if !state.connected {
         return E_FAIL;
@@ -865,7 +865,7 @@ extern "system" fn disconnect(this: *mut Acp) -> HResult {
 /// Done at once: message registrations take effect, a flowgraph completes
 /// unprocessed, a command with an id is acknowledged, and its notification
 /// word is set.
-extern "system" fn submit(
+extern "win64" fn submit(
     this: *mut Acp,
     command: u32,
     id: u64,
@@ -913,7 +913,7 @@ extern "system" fn submit(
     S_OK
 }
 
-extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
+extern "win64" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
     if out.is_null() {
         return false;
     }
@@ -927,17 +927,17 @@ extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
     true
 }
 
-extern "system" fn message_count(this: *mut Acp) -> u32 {
+extern "win64" fn message_count(this: *mut Acp) -> u32 {
     state(this).messages.len() as u32
 }
 
-extern "system" fn release(this: *mut Acp) {
+extern "win64" fn release(this: *mut Acp) {
     // SAFETY: made by `AcpHalCreate` with `Box::into_raw`; released once.
     drop(unsafe { Box::from_raw(this) });
 }
 
 #[unsafe(export_name = "bt_audio_AcpHalCreate")]
-pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HResult {
+pub extern "win64" fn AcpHalCreate(out: *mut *mut Acp) -> HResult {
     if out.is_null() {
         return E_INVALIDARG;
     }

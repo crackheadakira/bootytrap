@@ -40,6 +40,8 @@ void bt_host_install_signals();
 std::uint64_t bt_host_load(const char* exe, const char* game_dir, const char* cache_dir);
 std::int64_t bt_host_bind(std::int32_t trap);
 std::int64_t bt_host_run();
+void* bt_host_win32(const char* dll, const char* name);  // runtime/host (also os/native/larp.h)
+void bt_audio_set_win32(void* (*lookup)(const char*, const char*));  // runtime/audio
 const void* bt_host_export(const char* name);
 }
 
@@ -266,6 +268,7 @@ int main(int argc, char** argv) {
     if (cache_dir.empty()) cache_dir = std::filesystem::temp_directory_path() / "bootytrap-native";
 
     bt_host_set_shims(&find_shim);
+    bt_audio_set_win32(&bt_host_win32);  // XApu's result events are larp's, which the title waits on
     if (!bt_host_load(exe.c_str(), game_dir.c_str(), cache_dir.c_str())) return 1;
     const std::int64_t missing = bt_host_bind(trap ? 1 : 0);
     if (missing < 0) return 1;

@@ -1,6 +1,7 @@
 mod acp;
 mod apu;
 mod dsp;
+mod host;
 mod xma;
 
 type HResult = i32;

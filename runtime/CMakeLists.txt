@@ -670,6 +670,22 @@ elseif(NOT WIN32)
     target_compile_options(bootytrap_mimalloc PRIVATE -w)
     target_sources(bootytrap PRIVATE core/runtime_allocator.cpp)
     target_link_libraries(bootytrap PRIVATE bootytrap_mimalloc)
+    # The console audio runtime (runtime/audio, Rust) for the AcpHal/xapu/chad shims, built for the host
+    set(BOOTYTRAP_AUDIO_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/audio")
+    set(BOOTYTRAP_AUDIO_TARGET "${CMAKE_CURRENT_BINARY_DIR}/cargo-audio")
+    set(BOOTYTRAP_AUDIO_LIB "${BOOTYTRAP_AUDIO_TARGET}/release/libbootytrap_audio.a")
+    file(GLOB_RECURSE BOOTYTRAP_AUDIO_SOURCES CONFIGURE_DEPENDS "${BOOTYTRAP_AUDIO_SOURCE}/src/*.rs")
+    add_custom_command(OUTPUT "${BOOTYTRAP_AUDIO_LIB}"
+      COMMAND "${BOOTYTRAP_CARGO}" build --release --locked
+              --manifest-path "${BOOTYTRAP_AUDIO_SOURCE}/Cargo.toml" --target-dir "${BOOTYTRAP_AUDIO_TARGET}"
+      DEPENDS ${BOOTYTRAP_AUDIO_SOURCES} "${BOOTYTRAP_AUDIO_SOURCE}/Cargo.toml" "${BOOTYTRAP_AUDIO_SOURCE}/Cargo.lock"
+      VERBATIM)
+    add_custom_target(bootytrap_audio_build DEPENDS "${BOOTYTRAP_AUDIO_LIB}")
+    add_library(bootytrap_audio STATIC IMPORTED)
+    set_target_properties(bootytrap_audio PROPERTIES IMPORTED_LOCATION "${BOOTYTRAP_AUDIO_LIB}")
+    add_dependencies(bootytrap_audio bootytrap_audio_build)
+    target_sources(bootytrap PRIVATE platform/acphal.cpp platform/xapu_chad.cpp)
+    target_link_libraries(bootytrap PRIVATE bootytrap_audio)
     find_library(BOOTYTRAP_LIBURING uring REQUIRED)
     find_path(BOOTYTRAP_LIBURING_INCLUDE liburing.h REQUIRED)
     target_include_directories(bootytrap PRIVATE ${BOOTYTRAP_LIBURING_INCLUDE})

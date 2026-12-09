@@ -191,5 +191,13 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
        - step6c9n8: two swapchains on the Wayland window, three frames presented, the first submits, then
          `AcpHal.dll!ApuCreateHeap` (audio) stops the run. It also faulted the GPU once (SQC data, a gfx ring reset):
          natively title memory reaches the GPU by copies, without slabs; to look at once audio is in.
+   - 6c-10 audio: the AcpHal/xapu/chad shims and the Rust audio crate natively. The crate's exports are
+     `extern "win64"` on both builds (they were `"system"`, which is System V on Linux); XApu's result event comes from
+     `src/host.rs`: windows-sys under Wine, natively larp's kernel32 through the lookup `main_native.cpp` hands over
+     (`bt_audio_set_win32`), so the title's own waits see it. CMake builds the crate for the host target natively.
+     step6c10n: past audio to 5.5 s, then a GPU fault (SQC data at 0x7f496308f000, a ring reset): natively XMem's
+     reservations land at 0x7f... (larp's top-down mmap), outside the 76 GiB GPU window, there are no slabs (they
+     need Wine's alias patch) and the native main never registers XMem's GPU page source, so the GPU reads title
+     addresses nothing maps. Next step: title memory natively.
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

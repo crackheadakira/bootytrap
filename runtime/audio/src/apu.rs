@@ -14,10 +14,6 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 use opus_pure::OpusDecoder;
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::CloseHandle;
-#[cfg(windows)]
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 use crate::{E_INVALIDARG, HResult, S_OK};
 
@@ -41,7 +37,6 @@ const NOTIFY: u32 = 4;
 const RESET: u32 = 5;
 
 /// Command option: signal the connection's event when the result is ready.
-#[cfg(windows)]
 const SIGNAL: u32 = 1;
 /// Connect options.
 const DEINTERLEAVED_OUTPUT: u32 = 4;
@@ -125,7 +120,6 @@ unsafe impl Send for ApuResult {}
 pub struct Connection {
     memory: *mut u8,
     layout: Layout,
-    #[cfg(windows)]
     event: *mut c_void,
     options: u32,
     per_stream: u32,
@@ -156,7 +150,7 @@ fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
 }
 
 #[unsafe(export_name = "bt_audio_XApuConnect")]
-pub extern "system" fn XApuConnect(
+pub extern "win64" fn XApuConnect(
     input: *const ConnectInput,
     output: *mut ConnectOutput,
     handle: *mut *mut Connection,
@@ -191,10 +185,6 @@ pub extern "system" fn XApuConnect(
     if input.frames_per_output != 0 {
         return E_INVALIDARG;
     }
-    #[cfg(not(windows))]
-    if input.options & RESULT_EVENT != 0 {
-        return E_NOTIMPL;
-    }
     let mut results = VecDeque::new();
     if results
         .try_reserve_exact((input.streams * input.commands_per_stream) as usize)
@@ -210,12 +200,8 @@ pub extern "system" fn XApuConnect(
     if memory.is_null() {
         return E_OUTOFMEMORY;
     }
-    #[cfg(not(windows))]
-    let event = std::ptr::null_mut();
-    #[cfg(windows)]
     let event = if input.options & RESULT_EVENT != 0 {
-        // SAFETY: plain auto-reset event, no name.
-        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        let event = crate::host::create_event();
         if event.is_null() {
             // SAFETY: allocated above with `layout`.
             unsafe { std::alloc::dealloc(memory, layout) };
@@ -235,7 +221,6 @@ pub extern "system" fn XApuConnect(
     let connection = Box::new(Connection {
         memory,
         layout,
-        #[cfg(windows)]
         event,
         options: input.options,
         per_stream: input.commands_per_stream,
@@ -259,16 +244,14 @@ pub extern "system" fn XApuConnect(
 }
 
 #[unsafe(export_name = "bt_audio_XApuDisconnect")]
-pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HResult {
+pub extern "win64" fn XApuDisconnect(handle: *mut Connection) -> HResult {
     if handle.is_null() {
         return E_INVALIDARG;
     }
     // SAFETY: made by `XApuConnect`; disconnected once.
     let connection = unsafe { Box::from_raw(handle) };
-    #[cfg(windows)]
     if !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { CloseHandle(connection.event) };
+        crate::host::close(connection.event);
     }
     // SAFETY: allocated in `XApuConnect` with this layout.
     unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
@@ -276,7 +259,7 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HResult {
 }
 
 #[unsafe(export_name = "bt_audio_XApuEnqueueCommand")]
-pub extern "system" fn XApuEnqueueCommand(
+pub extern "win64" fn XApuEnqueueCommand(
     handle: *mut Connection,
     command: *const CommandId,
     total: *mut u32,
@@ -362,10 +345,8 @@ pub extern "system" fn XApuEnqueueCommand(
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
-    #[cfg(windows)]
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { SetEvent(connection.event) };
+        crate::host::set_event(connection.event);
     }
     S_OK
 }
@@ -422,7 +403,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
 }
 
 #[unsafe(export_name = "bt_audio_XApuDequeueResult")]
-pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> HResult {
+pub extern "win64" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> HResult {
     if handle.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -440,7 +421,7 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
 }
 
 #[unsafe(export_name = "bt_audio_XApuGetResultCount")]
-pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u32) -> u32 {
+pub extern "win64" fn XApuGetResultCount(handle: *mut Connection, total: *mut u32) -> u32 {
     if handle.is_null() {
         return 0;
     }

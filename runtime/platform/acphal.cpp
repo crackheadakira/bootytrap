@@ -1,5 +1,5 @@
 // C ABI implemented by the Foxhound-derived audio runtime.
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include "core/shims.h"
 

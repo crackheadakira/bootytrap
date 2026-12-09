@@ -1,7 +1,10 @@
 # Console audio runtime
 
-The Windows runtime links this crate into `bootytrap`. The C++ shim registry routes
-the existing `AcpHal.dll`, `xapu.dll`, and `chad.dll` imports to its C ABI.
+Both runtimes link this crate into `bootytrap`: the Windows one (run under Wine) and the
+native Linux one. The C++ shim registry routes the existing `AcpHal.dll`, `xapu.dll`, and
+`chad.dll` imports to its exports, which use the Win64 calling convention on both
+(`extern "win64"`), as the title calls them. XApu's result event is a host event handle:
+Windows' through `windows-sys`, natively larp-win32-linux's (`src/host.rs`).
 
 | Import | Emulation |
 | --- | --- |
