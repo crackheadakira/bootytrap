@@ -527,30 +527,33 @@ fn selections(g: &mut Graph) -> Result<(), String> {
         .filter(|(_, n)| matches!(n.merge, Merge::Loop { .. }))
         .map(|(i, _)| i)
         .collect();
-    let mut done: HashSet<usize> = HashSet::default();
-    // Recomputed after a forwarding block, which moves post-dominators; a dead merge is an unreachable leaf and
-    // changes neither tree
-    let mut trees: Option<(Tree, Vec<Option<usize>>, usize)> = None;
+    // The loops, fixed from here on: rejoin looks for the innermost one around a selection
+    let loops: Vec<(usize, usize, usize)> = g
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(h, n)| match n.merge {
+            Merge::Loop { merge, cont } => Some((h, merge, cont)),
+            _ => None,
+        })
+        .collect();
+    collapse(g);
+    // Both trees once, then kept up to date through each forwarding block (Trees::forward). The selections are taken
+    // in the reverse postorder of the graph as it is now: a forwarding block changes neither the order of the blocks
+    // already there nor which of them branch, so one pass over that order sees them as a rebuilt order would.
+    let mut trees = Trees::new(g);
+    let check = std::env::var("RDNA2SPIRV_CHECK_TREES").is_ok_and(|v| v == "1");
+    let mut next = 0;
     loop {
-        let (tree, ipdom, exit) = trees.get_or_insert_with(|| {
-            collapse(g);
-            let succ = g.succ();
-            let tree = Tree::new(&succ);
-            let (ipdom, exit) = post_dominators(&succ, &g.nodes);
-            (tree, ipdom, exit)
-        });
-        let Some(b) = tree.rpo.iter().copied().find(|&b| {
-            !done.contains(&b)
-                && matches!(
-                    g.nodes[b].term,
-                    Term::Branch(..) | Term::Switch(_) | Term::Route { .. }
-                )
-        }) else {
-            return Ok(());
+        let b = loop {
+            let Some(&v) = trees.rpo.get(next) else { return Ok(()) };
+            next += 1;
+            if matches!(g.nodes[v].term, Term::Branch(..) | Term::Switch(_) | Term::Route { .. }) {
+                break v;
+            }
         };
-        done.insert(b);
-        let (pdom, rejoined) = match ipdom[b] {
-            Some(p) if p == *exit => (rejoin(g, tree, b, &outer_merges(&claimer, tree, b)), true),
+        let (pdom, rejoined) = match trees.ipdom[b] {
+            Some(p) if p == EXIT => (rejoin(g, &trees, &loops, b, &outer_merges(&claimer, &trees, b)), true),
             Some(p) if p != b => (Some(p), false),
             _ => (None, false),
         };
@@ -559,29 +562,23 @@ fn selections(g: &mut Graph) -> Result<(), String> {
         if let Some(p) = pdom
             && let Some(&c) = claimer.get(&p)
             && c != b
-            && tree.dom(b, c)
+            && trees.dom(b, c)
         {
-            let outer = outer_merges(&claimer, tree, c);
-            let idom = tree.idom.clone();
-            let f = forward(g, &idom, c, p, &outer);
+            let outer = outer_merges(&claimer, &trees, c);
+            let f = trees.forward(g, c, p, &outer);
+            if check {
+                trees.check(g);
+            }
             g.nodes[c].merge = Merge::Selection(f);
             claimed.insert(f);
             claimer.insert(f, c);
             claimed.remove(&p);
             claimer.remove(&p);
-            trees = None;
         }
-        let (tree, _, _) = trees.get_or_insert_with(|| {
-            collapse(g);
-            let succ = g.succ();
-            let tree = Tree::new(&succ);
-            let (ipdom, exit) = post_dominators(&succ, &g.nodes);
-            (tree, ipdom, exit)
-        });
         let merge = match pdom {
             Some(p)
                 if !rejoined
-                    && tree.dom(b, p)
+                    && trees.dom(b, p)
                     && !loop_parts.contains(&p)
                     && !claimed.contains(&p)
                     && !headers.contains(&p) =>
@@ -589,13 +586,18 @@ fn selections(g: &mut Graph) -> Result<(), String> {
                 p
             }
             Some(p) if !loop_parts.contains(&p) => {
-                let outer = outer_merges(&claimer, tree, b);
-                let idom = tree.idom.clone();
-                let f = forward(g, &idom, b, p, &outer);
-                trees = None;
+                let outer = outer_merges(&claimer, &trees, b);
+                let f = trees.forward(g, b, p, &outer);
+                if check {
+                    trees.check(g);
+                }
                 f
             }
-            _ => g.add(Origin::DeadMerge, Term::Unreachable),
+            _ => {
+                let d = g.add(Origin::DeadMerge, Term::Unreachable);
+                trees.add_dead_merge(d);
+                d
+            }
         };
         claimed.insert(merge);
         claimer.insert(merge, b);
@@ -604,7 +606,7 @@ fn selections(g: &mut Graph) -> Result<(), String> {
 }
 
 // The merges of the selections around `b` already given one
-fn outer_merges(claimer: &HashMap<usize, usize>, tree: &Tree, b: usize) -> Vec<usize> {
+fn outer_merges(claimer: &HashMap<usize, usize>, tree: &Trees, b: usize) -> Vec<usize> {
     claimer
         .iter()
         .filter(|&(&m, &h)| h != b && tree.inside(b, h, m))
@@ -618,20 +620,14 @@ fn outer_merges(claimer: &HashMap<usize, usize>, tree: &Tree, b: usize) -> Vec<u
 // made all of it part of the selection, and its branch to the enclosing merge an edge leaving it. An enclosing
 // selection's merge `b` dominates is where its edges leave too, not a block of its own: looking past it merged `b`
 // at what follows that merge and left the edge into it breaking out of two selections
-fn rejoin(g: &Graph, tree: &Tree, b: usize, outer: &[usize]) -> Option<usize> {
-    let innermost = g
-        .nodes
+fn rejoin(g: &Graph, tree: &Trees, loops: &[(usize, usize, usize)], b: usize, outer: &[usize]) -> Option<usize> {
+    let innermost = loops
         .iter()
-        .enumerate()
-        .filter_map(|(h, n)| match n.merge {
-            Merge::Loop { merge, cont } if h != b && tree.inside(b, h, merge) => {
-                Some((h, merge, cont))
-            }
-            _ => None,
-        })
+        .copied()
+        .filter(|&(h, merge, _)| h != b && tree.inside(b, h, merge))
         .max_by_key(|&(h, _, _)| tree.pre[h]);
     let mut out = None;
-    for &v in tree.subtree(b) {
+    for v in tree.subtree(b) {
         if innermost.is_some_and(|(_, lm, lc)| tree.dom(lc, v) || tree.dom(lm, v))
             || outer.iter().any(|&m| tree.dom(m, v))
         {
@@ -671,55 +667,35 @@ fn post_dominators(succ: &[Vec<usize>], nodes: &[Node]) -> (Vec<Option<usize>>, 
     (ipdom, exit)
 }
 
-// A block that takes over the edges into `p` from inside the construct `b` heads, so `b` merges there and `p` stays the
-// merge of the construct that claimed it. What follows the merge of a construct around `b` is not in b's (an outer
-// selection whose other arm returns has its merge dominated by `b`)
-fn forward(g: &mut Graph, idom: &[Option<usize>], b: usize, p: usize, outer: &[usize]) -> usize {
-    let f = g.add(Origin::Forward, Term::Jump(p));
-    for v in 0..g.nodes.len() - 1 {
-        if idom.get(v).copied().flatten().is_none()
-            || !dominates(idom, b, v)
-            || v == p
-            || outer
-                .iter()
-                .any(|&m| idom.get(m).copied().flatten().is_some() && dominates(idom, m, v))
-        {
-            continue;
-        }
-        for (slot, t) in g.nodes[v].term.succ().into_iter().enumerate() {
-            if t == p {
-                g.nodes[v].term.retarget(slot, f);
-            }
-        }
-    }
-    f
-}
-
 // A branch whose arms now meet at one block is a jump there, unless they pick different arms of an exit dispatch or
 // leave different routes; a route node's cases to its default go, and with them all of it but the jump
 fn collapse(g: &mut Graph) {
     for v in 0..g.nodes.len() {
-        if let Term::Branch(a, b) = g.nodes[v].term
-            && a == b
-            && g.exit_arm.get(&(v, 0)) == g.exit_arm.get(&(v, 1))
-            && g.route_set.get(&(v, 0)) == g.route_set.get(&(v, 1))
-        {
-            g.nodes[v].term = Term::Jump(a);
-            if let Some(arm) = g.exit_arm.remove(&(v, 0)) {
-                g.exit_arm.remove(&(v, 1));
-                g.exit_arm.insert((v, 0), arm);
-            }
-            if let Some(r) = g.route_set.remove(&(v, 0)) {
-                g.route_set.remove(&(v, 1));
-                g.route_set.insert((v, 0), r);
-            }
+        collapse_one(g, v);
+    }
+}
+
+fn collapse_one(g: &mut Graph, v: usize) {
+    if let Term::Branch(a, b) = g.nodes[v].term
+        && a == b
+        && g.exit_arm.get(&(v, 0)) == g.exit_arm.get(&(v, 1))
+        && g.route_set.get(&(v, 0)) == g.route_set.get(&(v, 1))
+    {
+        g.nodes[v].term = Term::Jump(a);
+        if let Some(arm) = g.exit_arm.remove(&(v, 0)) {
+            g.exit_arm.remove(&(v, 1));
+            g.exit_arm.insert((v, 0), arm);
         }
-        if let Term::Route { default, cases } = &mut g.nodes[v].term {
-            let d = *default;
-            cases.retain(|&(_, t)| t != d);
-            if cases.is_empty() {
-                g.nodes[v].term = Term::Jump(d);
-            }
+        if let Some(r) = g.route_set.remove(&(v, 0)) {
+            g.route_set.remove(&(v, 1));
+            g.route_set.insert((v, 0), r);
+        }
+    }
+    if let Term::Route { default, cases } = &mut g.nodes[v].term {
+        let d = *default;
+        cases.retain(|&(_, t)| t != d);
+        if cases.is_empty() {
+            g.nodes[v].term = Term::Jump(d);
         }
     }
 }
@@ -822,6 +798,303 @@ impl Tree {
 
     fn inside(&self, v: usize, h: usize, m: usize) -> bool {
         self.dom(h, v) && !self.dom(m, v)
+    }
+}
+
+/// The post-dominator tree's root, the virtual exit every return and continue block leads to
+const EXIT: usize = usize::MAX - 1;
+
+// Both trees of `selections`, kept up to date through each forwarding block instead of rebuilt (a large shader adds
+// thousands of them, and rebuilding both trees after each was most of its translation time). Built once by `new`;
+// `forward` makes the edit and updates the trees for exactly what it changed, `check` compares them with a rebuild.
+//
+// Dominators: the blocks of the last full build keep their preorder ranges, which stay right for them, as a
+// forwarding block only puts a node on the edges into `p`. A forwarding block's strict dominators are its idom chain,
+// and it dominates the blocks of the last full build only when it took over every edge into `p` (`wraps`).
+struct Trees {
+    /// Blocks at the last full build: they have preorder ranges and an order
+    n0: usize,
+    idom: Vec<Option<usize>>,
+    pre: Vec<usize>,
+    end: Vec<usize>,
+    by_pre: Vec<usize>,
+    rpo: Vec<usize>,
+    /// For a block added since (index - n0): the block it became the immediate dominator of
+    wraps: Vec<Option<usize>>,
+    /// Immediate post-dominators with back edges cut, EXIT for the virtual exit; and their children
+    ipdom: Vec<Option<usize>>,
+    pkids: Vec<Vec<usize>>,
+    /// Predecessors, one entry per edge
+    preds: Vec<Vec<usize>>,
+    /// Scratch marks for forward's search, by epoch
+    seen: Vec<u32>,
+    good: Vec<u32>,
+    epoch: u32,
+}
+
+impl Trees {
+    fn new(g: &Graph) -> Trees {
+        let succ = g.succ();
+        let n = succ.len();
+        let t = Tree::new(&succ);
+        let (raw, exit) = post_dominators(&succ, &g.nodes);
+        let ipdom: Vec<Option<usize>> = raw[..n].iter().map(|d| d.map(|x| if x == exit { EXIT } else { x })).collect();
+        let mut pkids = vec![Vec::new(); n];
+        for (v, d) in ipdom.iter().enumerate() {
+            if let Some(x) = *d
+                && x != EXIT
+                && x != v
+            {
+                pkids[x].push(v);
+            }
+        }
+        let mut preds = vec![Vec::new(); n];
+        for (v, s) in succ.iter().enumerate() {
+            for &w in s {
+                preds[w].push(v);
+            }
+        }
+        Trees {
+            n0: n,
+            idom: t.idom,
+            pre: t.pre,
+            end: t.end,
+            by_pre: t.by_pre,
+            rpo: t.rpo,
+            wraps: Vec::new(),
+            ipdom,
+            pkids,
+            preds,
+            seen: vec![0; n],
+            good: vec![0; n],
+            epoch: 0,
+        }
+    }
+
+    fn reached(&self, v: usize) -> bool {
+        self.idom.get(v).is_some_and(|d| d.is_some())
+    }
+
+    fn dom(&self, a: usize, v: usize) -> bool {
+        if !self.reached(a) || !self.reached(v) {
+            return false;
+        }
+        // A block added since is dominated through its idom chain
+        let mut v = v;
+        while v >= self.n0 {
+            if a == v {
+                return true;
+            }
+            v = self.idom[v].unwrap();
+        }
+        if a == v {
+            return true;
+        }
+        // One added since dominates a block of the full build only through the block it took every edge into
+        let mut a = a;
+        while a >= self.n0 {
+            match self.wraps[a - self.n0] {
+                Some(q) => a = q,
+                None => return false,
+            }
+            if a == v {
+                return true;
+            }
+        }
+        self.pre[a] <= self.pre[v] && self.pre[v] < self.end[a]
+    }
+
+    fn inside(&self, v: usize, h: usize, m: usize) -> bool {
+        self.dom(h, v) && !self.dom(m, v)
+    }
+
+    /// The blocks `a` dominates
+    fn subtree(&self, a: usize) -> Vec<usize> {
+        if !self.reached(a) {
+            return Vec::new();
+        }
+        let mut root = a;
+        let mut out = Vec::new();
+        if root >= self.n0 {
+            out.push(root);
+            while root >= self.n0 {
+                match self.wraps[root - self.n0] {
+                    Some(q) => {
+                        root = q;
+                        if root >= self.n0 {
+                            out.push(root);
+                        }
+                    }
+                    None => {
+                        root = usize::MAX;
+                        break;
+                    }
+                }
+            }
+        }
+        if root != usize::MAX {
+            out.extend_from_slice(&self.by_pre[self.pre[root]..self.end[root]]);
+        }
+        for v in self.n0..self.idom.len() {
+            if !out.contains(&v) && self.dom(a, v) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    fn nca(&self, x: usize, y: usize) -> usize {
+        let mut a = x;
+        while !self.dom(a, y) {
+            a = self.idom[a].unwrap();
+        }
+        a
+    }
+
+    fn push(&mut self) {
+        self.idom.push(None);
+        self.ipdom.push(None);
+        self.pkids.push(Vec::new());
+        self.preds.push(Vec::new());
+        self.wraps.push(None);
+        self.seen.push(0);
+        self.good.push(0);
+    }
+
+    fn reedge(&mut self, v: usize, old: &[usize], new: &[usize]) {
+        for &t in old {
+            if let Some(k) = self.preds[t].iter().position(|&q| q == v) {
+                self.preds[t].swap_remove(k);
+            }
+        }
+        for &t in new {
+            self.preds[t].push(v);
+        }
+    }
+
+    /// A dead merge: an unreachable block with no successors, whose post-dominator is the exit
+    fn add_dead_merge(&mut self, d: usize) {
+        self.push();
+        debug_assert_eq!(d, self.idom.len() - 1);
+        self.ipdom[d] = Some(EXIT);
+    }
+
+    // A block that takes over the edges into `p` from inside the construct `b` heads, so `b` merges there and `p` stays
+    // the merge of the construct that claimed it. What follows the merge of a construct around `b` is not in b's (an
+    // outer selection whose other arm returns has its merge dominated by `b`).
+    fn forward(&mut self, g: &mut Graph, b: usize, p: usize, outer: &[usize]) -> usize {
+        let f = g.add(Origin::Forward, Term::Jump(p));
+        self.push();
+        debug_assert_eq!(f, self.idom.len() - 1);
+        let mut moved: Vec<usize> = self.preds[p].clone();
+        moved.sort_unstable();
+        moved.dedup();
+        moved.retain(|&v| {
+            v != f
+                && v != p
+                && self.reached(v)
+                && self.dom(b, v)
+                && !outer.iter().any(|&m| self.reached(m) && self.dom(m, v))
+        });
+        for &v in &moved {
+            let old = g.nodes[v].term.succ();
+            for (slot, &t) in old.iter().enumerate() {
+                if t == p {
+                    g.nodes[v].term.retarget(slot, f);
+                }
+            }
+            collapse_one(g, v);
+            let new = g.nodes[v].term.succ();
+            self.reedge(v, &old, &new);
+        }
+        self.reedge(f, &[], &[p]);
+
+        // Dominators: f under the nearest common dominator of the blocks it took edges from; p under f when f took
+        // every edge into it. No other block's dominators change: each path through f was a path through p.
+        if let Some((&first, rest)) = moved.split_first() {
+            let d = rest.iter().fold(first, |d, &v| self.nca(d, v));
+            self.idom[f] = Some(d);
+            if self.reached(p) && !self.preds[p].iter().any(|&q| q != f && self.reached(q)) {
+                self.idom[p] = Some(f);
+                self.wraps[f - self.n0] = Some(p);
+            }
+        }
+
+        // Post-dominators: f's is p. A block whose was p gets f when it can no longer reach p but through f; no other
+        // block's changes (one with another post-dominator reaches it, and from it p, as before)
+        if self.ipdom[p].is_none() {
+            return f;
+        }
+        self.ipdom[f] = Some(p);
+        let kids = std::mem::take(&mut self.pkids[p]);
+        let reach = self.reach_avoiding(g, &kids, p, f);
+        let (stay, go): (Vec<usize>, Vec<usize>) = kids.into_iter().partition(|&u| reach(u));
+        drop(reach);
+        for &u in &go {
+            self.ipdom[u] = Some(f);
+        }
+        self.pkids[p] = stay;
+        self.pkids[p].push(f);
+        self.pkids[f] = go;
+        f
+    }
+
+    /// Which of `from` reach `p` in the post-dominator graph (back edges cut) without passing `f`: every block met
+    /// on the way is one `p` post-dominates
+    fn reach_avoiding(&mut self, g: &Graph, from: &[usize], p: usize, f: usize) -> impl Fn(usize) -> bool + '_ {
+        self.epoch += 1;
+        let epoch = self.epoch;
+        let cut = |v: usize| -> Vec<usize> {
+            if matches!(g.nodes[v].origin, Origin::Continue) {
+                Vec::new()
+            } else {
+                g.nodes[v].term.succ()
+            }
+        };
+        let mut region = Vec::new();
+        let mut stack: Vec<usize> = from.to_vec();
+        while let Some(w) = stack.pop() {
+            if w == p || w == f || self.seen[w] == epoch {
+                continue;
+            }
+            self.seen[w] = epoch;
+            region.push(w);
+            stack.extend(cut(w));
+        }
+        let mut queue: Vec<usize> = region.iter().copied().filter(|&w| cut(w).contains(&p)).collect();
+        while let Some(w) = queue.pop() {
+            if self.good[w] == epoch {
+                continue;
+            }
+            self.good[w] = epoch;
+            for &q in &self.preds[w] {
+                if self.seen[q] == epoch && self.good[q] != epoch && !matches!(g.nodes[q].origin, Origin::Continue) {
+                    queue.push(q);
+                }
+            }
+        }
+        move |u: usize| self.good[u] == epoch
+    }
+
+    /// RDNA2SPIRV_CHECK_TREES=1: both trees and the order against a full rebuild, panicking at the first difference
+    fn check(&self, g: &Graph) {
+        let mut h = g.clone();
+        collapse(&mut h);
+        for (v, (a, b)) in g.nodes.iter().zip(&h.nodes).enumerate() {
+            assert!(a.term == b.term, "collapse left block {v} for a rebuild to change");
+        }
+        let fresh = Trees::new(g);
+        for v in 0..g.nodes.len() {
+            assert_eq!(self.idom[v], fresh.idom[v], "idom of {v}");
+            assert_eq!(self.ipdom[v], fresh.ipdom[v], "ipdom of {v}");
+            if let Some(d) = fresh.idom[v]
+                && d != v
+            {
+                assert!(self.dom(d, v) && !self.dom(v, d), "dominance between {d} and {v}");
+            }
+        }
+        let old: Vec<usize> = fresh.rpo.iter().copied().filter(|&v| v < self.n0).collect();
+        assert_eq!(old, self.rpo, "order of the blocks of the full build");
     }
 }
 
