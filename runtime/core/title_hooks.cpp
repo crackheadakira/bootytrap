@@ -1,6 +1,10 @@
 #include "core/title_hooks.h"
 
+#include <algorithm>
+#include <initializer_list>
+
 #include "core/game_patches.h"
+#include "core/switches.h"
 #include "core/log.h"
 #include "d3d12/xs/d3d12_xs_device.h"
 #include "diag/bvh_probe.h"
@@ -13,10 +17,34 @@
 #include "memory/pool_writes.h"
 #include "memory/readable.h"
 #include "memory/stream_pager.h"
+#include "os/vm.h"
 #include "platform/pad_output.h"
 #include "platform/rpf_replace.h"
 
 namespace rt::title_hooks {
+namespace {
+
+void patch_code(std::uint8_t* base, std::uint32_t rva, std::initializer_list<std::uint8_t> expect,
+                std::initializer_list<std::uint8_t> with, const char* what) {
+    std::uint8_t* at = base + rva;
+    if (!std::equal(expect.begin(), expect.end(), at)) {
+        BT_WARN("hang watchdog", "unexpected bytes at RVA 0x%x, %s left as is\n", rva, what);
+        return;
+    }
+    if (!rt::os::vm::patch_code(at, with.begin(), with.size())) return;
+    BT_INFO("hang watchdog", "%s disabled (BOOTYTRAP_HANG_WATCHDOG=1 keeps it)\n", what);
+}
+
+// The title's hang watchdog crashes the game on purpose (a write to address 0 at game+0x2215c35) when a thread runs
+// past its time limit or the main loop misses its heartbeat: a long pipeline-compile stall did that to native runs
+// opt1 and spw10, where this patch was not yet applied (it lived in main.cpp only)
+void disable_hang_watchdog(std::uint8_t* base) {
+    if (bootytrap::sw::get(bootytrap::sw::HANG_WATCHDOG)) return;
+    patch_code(base, 0x2215bd6, {0x74, 0x06}, {0xEB}, "thread time limit");
+    patch_code(base, 0x2215c70, {0x74, 0x04}, {0x66, 0x90}, "main-loop heartbeat");
+}
+
+}  // namespace
 
 bool install(std::uint8_t* base, std::size_t size) {
     bootytrap::file_watch::install(base);
@@ -34,6 +62,7 @@ bool install(std::uint8_t* base, std::size_t size) {
     bootytrap::game_patches::install(base);
     rt::d3d12_xs::install_streamer_hooks(base);
     bootytrap::wait_census::install(base);
+    disable_hang_watchdog(base);
     bootytrap::copy_heaps::set_image_base(base);
     bootytrap::bvh_probe::image() = base;
     return true;

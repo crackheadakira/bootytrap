@@ -390,17 +390,6 @@ static DWORD WINAPI freeze_watch(void*) {
 // check at RVA 0x2215bd6 becomes a `jmp`), and a main-loop heartbeat unchanged for 30 one-second rounds (the `je` at
 // RVA 0x2215c70 taken when the count runs out becomes two NOPs). Each only when its bytes are as expected; set
 // BOOTYTRAP_HANG_WATCHDOG=1 to keep both.
-static void patch_code(std::uint8_t* base, std::uint32_t rva, std::initializer_list<std::uint8_t> expect,
-                       std::initializer_list<std::uint8_t> with, const char* what) {
-    std::uint8_t* at = base + rva;
-    if (!std::equal(expect.begin(), expect.end(), at)) {
-        BT_WARN("hang watchdog", "unexpected bytes at RVA 0x%x, %s left as is\n", rva, what);
-        return;
-    }
-    if (!rt::os::vm::patch_code(at, with.begin(), with.size())) return;
-    BT_INFO("hang watchdog", "%s disabled (BOOTYTRAP_HANG_WATCHDOG=1 keeps it)\n", what);
-}
-
 // DEBUG, uncommitted: BOOTYTRAP_WATCH_IMAGES=1 watches the title's CPU image objects (vtable at RVA 0x6631b10, made by
 // FUN_1445594f0 for the texture loader FUN_141335a20): a Release on an object that is no longer one (its first qword
 // is not the image vtable: destroyed, or on the allocator's free list) is logged with its stack and the stack of the
@@ -716,12 +705,6 @@ void install(std::uint8_t* base) {
 }
 }  // namespace loader_watch
 
-static void disable_hang_watchdog(std::uint8_t* base) {
-    if (!base || sw::get(sw::HANG_WATCHDOG)) return;
-    patch_code(base, 0x2215bd6, {0x74, 0x06}, {0xEB}, "thread time limit");
-    patch_code(base, 0x2215c70, {0x74, 0x04}, {0x66, 0x90}, "main-loop heartbeat");
-}
-
 // A C++ exception that escapes one of the runtime's own threads ends the run through std::terminate, which exits with
 // code 3 and no message (run menu1): say what it was and where.
 static void log_terminate() {
@@ -1009,7 +992,6 @@ int wmain(int argc, wchar_t** argv) {
         std::fflush(stdout);
         bootytrap::diag::install_bink_hooks(main_module.base);
         bootytrap::diag::install_bvh_overlap_hooks(main_module.base);
-        disable_hang_watchdog(main_module.base);
         image_watch::install(main_module.base);
         write_watch::install();
         gen_watch::install(main_module.base);
