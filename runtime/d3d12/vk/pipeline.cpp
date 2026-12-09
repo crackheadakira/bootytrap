@@ -588,6 +588,7 @@ PipelineState::~PipelineState() {
     for (const auto& [unbound, built] : variants_) vk.vkDestroyPipeline(dev, built, nullptr);
     for (const auto& [formats, built] : format_variants_)
         if (built) vk.vkDestroyPipeline(dev, built, nullptr);
+    for (const VkPipeline fast : superseded_) vk.vkDestroyPipeline(dev, fast, nullptr);
     destroy_libraries();
 
     if (code_bytes_) device_.arena_release(code_base_, code_bytes_, DeviceState::arena_shader);

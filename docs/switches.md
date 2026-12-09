@@ -183,6 +183,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_COMPILE_THREADS` | u64 | `0` | Pipeline compile threads (0: a quarter of the hardware threads, at least 1) |
 | `BOOTYTRAP_COMPUTE_EAGER` | flag | `0` | Compile each compute pipeline in the background at creation, not on first use |
 | `BOOTYTRAP_GPL` | flag | `1` | Use graphics pipeline libraries when the device has them (0: whole pipelines) |
+| `BOOTYTRAP_GPL_OPTIMIZE` | u64 | `200` | With GPL: once a console pipeline has been drawn this many times, each of its format variants is built again as a whole, optimised pipeline on an idle compile thread and replaces its fast link (0: fast links only) |
 | `BOOTYTRAP_PIPELINE_CACHE` | str | unset | file: one pipeline cache seeded from and saved to pipeline_cache.bin |
 | `BOOTYTRAP_PIPELINE_CACHE_SAVE` | flag | `1` | Save the pipeline cache to pipeline_cache.bin once a minute while it grows |
 | `BOOTYTRAP_PIPELINE_EVICT_S` | u64 | `180` | Seconds an unused on-demand compute pipeline lives before eviction (0 off) |

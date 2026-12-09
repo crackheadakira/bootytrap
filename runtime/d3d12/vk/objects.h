@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <set>
 
 #include "os/vm.h"
 #include "d3d12/vk/device_state.h"
@@ -834,8 +835,14 @@ private:
 
     void destroy_libraries() const;
 
+    // full: a whole pipeline even with GPL (an optimised replacement for a fast link, optimise_variant)
     VkPipeline build_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
-                             VkImageAspectFlags depth_aspects, bool quad_mask = false, bool rect = false) const;
+                             VkImageAspectFlags depth_aspects, bool quad_mask = false, bool rect = false,
+                             bool full = false) const;
+
+    // BOOTYTRAP_GPL_OPTIMIZE: the format variant `key` (format_variant's key) built again as a whole pipeline on an
+    // idle compile thread, replacing its fast link for later draws. Called under variants_mutex_.
+    void optimise_variant(const std::vector<std::uint32_t>& key);
 
     // A console pipeline's pipeline for the formats a draw binds (bootytrap::GraphicsPipeline::format_variant).
     VkPipeline format_variant(const std::vector<VkFormat>& colors, VkFormat depth, VkImageAspectFlags aspects,
@@ -856,6 +863,12 @@ private:
     std::array<std::uint32_t, 12> last_format_key_{};
     std::size_t last_format_key_size_ = 0;
     VkPipeline last_format_pipeline_ = VK_NULL_HANDLE;
+    // BOOTYTRAP_GPL_OPTIMIZE, under variants_mutex_: draws so far, whether the last key's optimisation was asked for,
+    // the keys asked for, and the fast links replaced (kept until the PSO goes: recorded lists may still use them)
+    std::uint64_t draws_ = 0;
+    bool last_format_optimised_ = false;
+    std::set<std::vector<std::uint32_t>> optimised_keys_;
+    std::vector<VkPipeline> superseded_;
     // Graphics pipeline libraries (link_formats), under lib_mutex_
     mutable std::mutex lib_mutex_;
     mutable bool shader_libs_built_ = false, libs_failed_ = false;

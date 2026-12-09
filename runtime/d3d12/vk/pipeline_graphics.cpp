@@ -1253,8 +1253,8 @@ void PipelineState::destroy_libraries() const {
 }
 
 VkPipeline PipelineState::build_formats(const std::vector<VkFormat>& colors, VkFormat depth_format,
-                                        VkImageAspectFlags depth_aspects, bool quad_mask, bool rect) const {
-    if (device_.info.graphics_pipeline_library)
+                                        VkImageAspectFlags depth_aspects, bool quad_mask, bool rect, bool full) const {
+    if (device_.info.graphics_pipeline_library && !full)
         if (const VkPipeline linked = link_formats(colors, depth_format, depth_aspects, quad_mask, rect))
             return linked;
     // The stride state is last: a pipeline without vertex bindings (a full-screen pass that builds its vertices
@@ -1414,9 +1414,17 @@ VkPipeline PipelineState::format_variant(const std::vector<VkFormat>& colors, Vk
         packed[n++] = quad_mask;
         packed[n++] = rect;
     }
+    static const std::uint64_t optimise_after = sw::get(sw::GPL_OPTIMIZE);
     std::lock_guard lock(variants_mutex_);
-    if (n && n == last_format_key_size_ && std::equal(packed.begin(), packed.begin() + n, last_format_key_.begin()))
+    ++draws_;
+    if (n && n == last_format_key_size_ && std::equal(packed.begin(), packed.begin() + n, last_format_key_.begin())) {
+        if (optimise_after && !last_format_optimised_ && draws_ >= optimise_after &&
+            device_.info.graphics_pipeline_library) {
+            last_format_optimised_ = true;
+            optimise_variant(std::vector<std::uint32_t>(packed.begin(), packed.begin() + n));
+        }
         return last_format_pipeline_;
+    }
     std::vector<std::uint32_t> key(colors.begin(), colors.end());
     key.push_back(std::uint32_t(depth));
     key.push_back(std::uint32_t(aspects));
@@ -1427,6 +1435,7 @@ VkPipeline PipelineState::format_variant(const std::vector<VkFormat>& colors, Vk
             last_format_key_ = packed;
             last_format_key_size_ = n;
             last_format_pipeline_ = pipeline;
+            last_format_optimised_ = optimised_keys_.count(key) != 0;
         }
         return pipeline;
     };
@@ -1436,6 +1445,38 @@ VkPipeline PipelineState::format_variant(const std::vector<VkFormat>& colors, Vk
     if (!pipeline) log_once("a console pipeline could not be built for the bound formats; colour 0", int(colors.empty() ? 0 : colors[0]));
     format_variants_.emplace(std::move(key), pipeline);
     return remember(pipeline);
+}
+
+void PipelineState::optimise_variant(const std::vector<std::uint32_t>& key) {
+    if (key.size() < 4 || !optimised_keys_.insert(key).second) return;
+    AddRef();  // the PSO lives until the build is in
+    post_idle_compile([this, key] {
+        std::vector<VkFormat> colors;
+        for (auto it = key.begin(); it != key.end() - 4; ++it) colors.push_back(VkFormat(*it));
+        const auto depth = VkFormat(key[key.size() - 4]);
+        const auto aspects = VkImageAspectFlags(key[key.size() - 3]);
+        const bool quad_mask = key[key.size() - 2] != 0, rect = key[key.size() - 1] != 0;
+        const ULONGLONG start = rt::os::tick_ms();
+        const VkPipeline full = build_formats(colors, depth, aspects, quad_mask, rect, true);
+        bool used = false;
+        {
+            std::lock_guard lock(variants_mutex_);
+            const auto it = format_variants_.find(key);
+            if (full && it != format_variants_.end() && it->second) {
+                if (last_format_pipeline_ == it->second) last_format_pipeline_ = full;
+                superseded_.push_back(it->second);
+                it->second = full;
+                used = true;
+            }
+        }
+        if (full && !used) device_.context->vk.vkDestroyPipeline(device_.info.device, full, nullptr);
+        if (used) {
+            const auto n = bootytrap::stats::named("gpl.optimised").fetch_add(1, std::memory_order_relaxed) + 1;
+            BT_INFO_FIRST(8, "d3d12", "optimised pipeline %llu in place of its fast link (%llu ms)\n",
+                          (unsigned long long)n, (unsigned long long)(rt::os::tick_ms() - start));
+        }
+        Release();
+    });
 }
 
 VkPipeline PipelineState::variant(std::uint32_t unbound) {
