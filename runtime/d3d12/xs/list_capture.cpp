@@ -1,4 +1,5 @@
 // DEBUG: the list probe's diagnostic capture: dumps, the readback arena and pool, calls, tables, images, movies.
+#include "core/log.h"
 #include "d3d12/xs/proxy.h"
 #include "memory/descriptor_read.h"
 #include "memory/readable.h"
@@ -171,7 +172,7 @@ void diag_pool_writer() {
         const std::string dir = bootytrap::diag::state().dir;
         for (const DiagDump& d : ready) {
             std::string summary;
-            diag_write_snapshot(d, dir + "\\" + d.name + ".raw", summary);
+            diag_write_snapshot(d, dir + bootytrap::log::kSeparator + d.name + ".raw", summary);
             bootytrap::diag::log("DUMP %s: %s", d.name.c_str(), summary.c_str());
             diag_snapshot_done(d);
         }
@@ -512,7 +513,7 @@ void diag_write_unlaid_titles(const std::string& dir) {
             bootytrap::diag::log("RAW %s: not filled yet", name);
             continue;
         }
-        if (FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb")) {
+        if (FILE* f = std::fopen((dir + bootytrap::log::kSeparator + name).c_str(), "wb")) {
             std::fwrite(t.bytes->data(), 1, t.bytes->size(), f);
             std::fclose(f);
         }
@@ -589,7 +590,7 @@ void diag_after_present() {
             const std::string dir = dg::state().dir;
             for (const DiagDump& d : ready) {
                 std::string summary;
-                diag_write_snapshot(d, dir + "\\" + d.name + ".raw", summary);
+                diag_write_snapshot(d, dir + bootytrap::log::kSeparator + d.name + ".raw", summary);
                 dg::log("DUMP %s: %s", d.name.c_str(), summary.c_str());
                 diag_snapshot_done(d);
             }
@@ -641,9 +642,9 @@ void diag_after_present() {
         for (const DiagDump& d : due) {
             std::string summary;
             if (d.readback)
-                diag_write_snapshot(d, dir + "\\" + d.name + ".raw", summary);
+                diag_write_snapshot(d, dir + bootytrap::log::kSeparator + d.name + ".raw", summary);
             else
-                rt::d3d12::diag_dump_resource(d.resource, dir + "\\" + d.name + ".raw", summary);
+                rt::d3d12::diag_dump_resource(d.resource, dir + bootytrap::log::kSeparator + d.name + ".raw", summary);
             dg::log("DUMP %s: %s", d.name.c_str(), summary.c_str());
             diag_snapshot_done(d);
             --g_diag_dumps_pending;

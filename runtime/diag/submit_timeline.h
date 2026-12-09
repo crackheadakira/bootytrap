@@ -1,5 +1,5 @@
 // BOOTYTRAP_GPU_TIME=timeline: one line per command buffer, present and clock calibration in
-// <CAPTURE_DIR>\timeline.tsv, for tools/profiling/submit_timeline.py. CPU times are steady_clock ns; GPU times are
+// <CAPTURE_DIR>/timeline.tsv, for tools/profiling/submit_timeline.py. CPU times are steady_clock ns; GPU times are
 // device ticks, mapped onto steady_clock by the "cal" lines (calibrated timestamps, DEVICE + QueryPerformanceCounter).
 //
 //   cb   <queue> <kind> <call_ns> <record_ns> <submit_ns> <reason> <lists> <gpu_begin> <gpu_end>
@@ -10,6 +10,7 @@
 // recording the command buffer; submit: just before vkQueueSubmit. reason: why the work waited between call and
 // record: 0 none, 1 a label wait, 2 pipeline compiles, 3 queue order or an unsubmitted fence wait.
 #pragma once
+#include "core/log.h"
 #include "core/switches.h"
 #include <chrono>
 #include <cstdarg>
@@ -39,7 +40,7 @@ inline thread_local std::uint8_t t_reason = none;
 inline std::FILE* file() {
     static std::FILE* f = [] {
         const std::string dir = sw::is_set(sw::CAPTURE_DIR) ? sw::get(sw::CAPTURE_DIR) : std::string(".");
-        std::FILE* out = std::fopen((dir + "\\timeline.tsv").c_str(), "w");
+        std::FILE* out = std::fopen((dir + bootytrap::log::kSeparator + "timeline.tsv").c_str(), "w");
         if (!out) out = std::fopen("timeline.tsv", "w");
         return out;
     }();

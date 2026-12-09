@@ -1,4 +1,5 @@
 // DEBUG: hung-dispatch dumps, dispatch probes, FSPX warm-up and spin probes.
+#include "core/log.h"
 #include "os/vm.h"
 #include "d3d12/vk/device.h"
 #include "memory/descriptor_read.h"
@@ -39,7 +40,7 @@ static std::string capture_image_line(const std::string& dir, const bootytrap::g
         auto* object = vkd::Resource::from<vkd::Resource>(res);
         bool ok = object && object->read_raw(image.first_mip + layer * mips, texels);
         if (ok) {
-            if (std::FILE* f = std::fopen((dir + "\\" + file).c_str(), "wb")) {
+            if (std::FILE* f = std::fopen((dir + bootytrap::log::kSeparator + file).c_str(), "wb")) {
                 std::fwrite(texels.data(), 1, texels.size(), f);
                 std::fclose(f);
             } else {
@@ -55,7 +56,7 @@ static std::string capture_image_line(const std::string& dir, const bootytrap::g
 void serve_capture_images(const std::string& dir, const std::vector<std::uint32_t>& values) {
     DeviceState* state = g_arena_state;
     if (!state || !state->bindless) return;
-    std::FILE* index = std::fopen((dir + "\\dispatch.txt").c_str(), "a");
+    std::FILE* index = std::fopen((dir + bootytrap::log::kSeparator + "dispatch.txt").c_str(), "a");
     if (!index) return;
     static unsigned serial = 100000;
     for (const std::uint32_t value : values) {
@@ -89,12 +90,12 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     // Files for an offline replay of the dispatch: dispatch.txt, and the GPU's view of every table and buffer read.
     std::string dir;
     if (const std::string& c = sw::get(sw::CAPTURE_DIR); !c.empty()) {
-        dir = c + "\\" + bootytrap::gpu_markers::dump_folder;
+        dir = c + bootytrap::log::kSeparator + bootytrap::gpu_markers::dump_folder;
         rt::os::make_dir(c);
         rt::os::make_dir(dir);
     }
     const bootytrap::gpu_markers::PipelineName info = bootytrap::gpu_markers::pipeline_info(pipeline);
-    std::FILE* index = dir.empty() ? nullptr : std::fopen((dir + "\\dispatch.txt").c_str(), "w");
+    std::FILE* index = dir.empty() ? nullptr : std::fopen((dir + bootytrap::log::kSeparator + "dispatch.txt").c_str(), "w");
     // The dispatch's tables as the GPU held them before it ran (BOOTYTRAP_TABLE_SNAPSHOT): every read below sees
     // those bytes over the current state
     const auto snaps = table_snapshots_of(bootytrap::gpu_markers::dump_serial, bootytrap::gpu_markers::dump_command);
@@ -127,7 +128,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         for (const auto& [t, bytes] : snaps) {
             char name[64];
             std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)t.va);
-            if (std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb")) {
+            if (std::FILE* f = std::fopen((dir + bootytrap::log::kSeparator + name).c_str(), "wb")) {
                 const bool complete = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
                 if (std::fclose(f) == 0 && complete) {
                     priority_ranges[t.va] = bytes.size();
@@ -192,7 +193,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         saved_bytes += bytes;
         char name[64];
         std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)va);
-        std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb");
+        std::FILE* f = std::fopen((dir + bootytrap::log::kSeparator + name).c_str(), "wb");
         if (!f) return;
         std::vector<std::uint32_t> gpu(DeviceState::Window::kPage / 4), cpu(gpu.size());
         std::string sources;
@@ -270,7 +271,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
                 const std::uint64_t n = std::min<std::uint64_t>(bytes, 4u << 20);
                 char name[64];
                 std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)va);
-                if (std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb")) {
+                if (std::FILE* f = std::fopen((dir + bootytrap::log::kSeparator + name).c_str(), "wb")) {
                     std::vector<std::uint32_t> g(DeviceState::Window::kPage / 4), c(g.size());
                     for (std::uint64_t at = 0; at < n; at += DeviceState::Window::kPage) {
                         const std::size_t len = std::size_t(std::min<std::uint64_t>(DeviceState::Window::kPage, n - at));
@@ -289,7 +290,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     // turn a T# into an index: gpu_hang_replay binds it there
     if (index && state->bindless) {
         const std::vector<std::uint8_t> table = state->bindless->table_bytes();
-        if (std::FILE* f = std::fopen((dir + "\\set0_binding2.bin").c_str(), "wb")) {
+        if (std::FILE* f = std::fopen((dir + bootytrap::log::kSeparator + "set0_binding2.bin").c_str(), "wb")) {
             std::fwrite(table.data(), 1, table.size(), f);
             std::fclose(f);
             std::fprintf(index, "buffer 0 2 set0_binding2.bin\n");

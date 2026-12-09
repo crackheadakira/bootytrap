@@ -141,7 +141,7 @@ constexpr D3D_SHADER_MODEL kHighestShaderModel = D3D_SHADER_MODEL_6_0;
 constexpr D3D_ROOT_SIGNATURE_VERSION kHighestRootSignatureVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
 
 // DEBUG: every distinct kind of view the title makes (view kind, dimension and format; resource dimension, format,
-// flags and samples; no description), once, in <BOOTYTRAP_CAPTURE_DIR>\\views.log; errors.log says which were refused
+// flags and samples; no description), once, in <BOOTYTRAP_CAPTURE_DIR>/views.log; errors.log says which were refused
 template <typename Desc>
 void view_census(const char* kind, ID3D12Resource* resource, const Desc* desc) {
     if (!resource) return;
@@ -157,7 +157,7 @@ void view_census(const char* kind, ID3D12Resource* resource, const Desc* desc) {
     static std::mutex mutex;
     static std::set<std::string> seen;
     static std::FILE* file =
-        sw::is_set(sw::CAPTURE_DIR) ? std::fopen((sw::get(sw::CAPTURE_DIR) + "\\views.log").c_str(), "a") : nullptr;
+        sw::is_set(sw::CAPTURE_DIR) ? std::fopen((sw::get(sw::CAPTURE_DIR) + bootytrap::log::kSeparator + "views.log").c_str(), "a") : nullptr;
     std::lock_guard lock(mutex);
     if (!file || !seen.insert(key).second) return;
     std::fprintf(file, "%s\n", key);

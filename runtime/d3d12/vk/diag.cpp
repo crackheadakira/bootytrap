@@ -1,4 +1,5 @@
 // DEBUG: residency and VA reports, BVH, table, draw-probe and copy snapshots.
+#include "core/log.h"
 #include "d3d12/vk/device.h"
 #include "memory/readable.h"
 #include "memory/descriptor_read.h"
@@ -144,13 +145,13 @@ void save_dump_pages(const std::string& dir, const std::vector<std::uint64_t>& p
     DeviceState* state = g_arena_state;
     if (!state || !state->context) return;
     std::lock_guard lock(state->context->submit_mutex());
-    std::FILE* index = std::fopen((dir + "\\dispatch.txt").c_str(), "a");
+    std::FILE* index = std::fopen((dir + bootytrap::log::kSeparator + "dispatch.txt").c_str(), "a");
     if (!index) return;
     std::vector<std::uint32_t> gpu(DeviceState::Window::kPage / 4), cpu(gpu.size());
     for (const std::uint64_t page : pages) {
         char name[64];
         std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)page);
-        std::FILE* f = std::fopen((dir + "\\" + name).c_str(), "wb");
+        std::FILE* f = std::fopen((dir + bootytrap::log::kSeparator + name).c_str(), "wb");
         if (!f) continue;
         std::string where = state->diag_view(page, gpu.data(), cpu.data(), DeviceState::Window::kPage);
         // A placed heap bound to the title's slab pages: the GPU reads those, not the arena's copy (cap2: the served
@@ -586,7 +587,7 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
         const std::string& on = sw::get(sw::DRAW_PROBE_DUMP);
         const std::string& c = sw::get(sw::CAPTURE_DIR);
         if ((on[0] != '1' && on != "all") || c.empty()) return std::string();
-        const std::string d = c + "\\drawprobe";
+        const std::string d = c + bootytrap::log::kSeparator + "drawprobe";
         rt::os::make_dir(c);
         rt::os::make_dir(d);
         return d;
@@ -596,7 +597,7 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
     const bool dumping = new_draw && (probes == 1 || dump_all) && !dump_dir.empty();
     const std::string dump_to = [&] {
         if (!dumping || !dump_all) return dump_dir;
-        const std::string d = dump_dir + "\\p" + std::to_string(probes);
+        const std::string d = dump_dir + bootytrap::log::kSeparator + "p" + std::to_string(probes);
         rt::os::make_dir(d);
         return d;
     }();
@@ -628,7 +629,7 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
         if (dumping && cpu_ok) {
             char nm[64];
             std::snprintf(nm, sizeof nm, "_%llx.bin", (unsigned long long)va);
-            if (std::FILE* f = std::fopen((dump_to + "\\" + file_name(label) + nm).c_str(), "wb")) {
+            if (std::FILE* f = std::fopen((dump_to + bootytrap::log::kSeparator + file_name(label) + nm).c_str(), "wb")) {
                 std::fwrite(r.cpu.data(), 1, r.cpu.size(), f);
                 std::fclose(f);
             }
@@ -672,7 +673,7 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
                 if (res) res->AddRef();
             }
             char nm[160];
-            std::snprintf(nm, sizeof nm, "%s\\tex_%s_0x%zx_%llx_fmt%u_%ux%u.raw", dump_to.c_str(), file_name(label).c_str(),
+            std::snprintf(nm, sizeof nm, "%s%ctex_%s_0x%zx_%llx_fmt%u_%ux%u.raw", dump_to.c_str(), bootytrap::log::kSeparator, file_name(label).c_str(),
                           at, (unsigned long long)image.address, image.format, image.width, image.height);
             if (!res) {
                 BT_INFO("draw probe", "  %s +0x%zx T# image 0x%llx: no resource with that ID\n", label.c_str(), at,

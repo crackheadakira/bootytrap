@@ -76,7 +76,7 @@ inline void write_report(const Entry& stuck) {
         BT_WARN("submit stall", "  %u x %p %s\n", count, reinterpret_cast<void*>(pipeline),
                 gpu_markers::pipeline_name(pipeline).c_str());
     if (!sw::is_set(sw::CAPTURE_DIR)) return;
-    const std::string path = sw::get(sw::CAPTURE_DIR) + "\\submit-stall.txt";
+    const std::string path = sw::get(sw::CAPTURE_DIR) + bootytrap::log::kSeparator + "submit-stall.txt";
     std::FILE* f = std::fopen(path.c_str(), "w");
     if (!f) return;
     for (const Entry& e : pending) {

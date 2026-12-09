@@ -160,8 +160,8 @@ inline bool VulkanQueue::probes_pipeline(std::uintptr_t pipeline) {
 
 inline void VulkanQueue::serve_capture(const std::string& folder) {
     if (!sw::get(sw::CAPTURE_SERVE) || !sw::is_set(sw::CAPTURE_DIR) || !gpu_markers::save_pages) return;
-    const std::string dir = sw::get(sw::CAPTURE_DIR) + "\\" + folder;
-    const std::string need = dir + "\\need.txt";
+    const std::string dir = sw::get(sw::CAPTURE_DIR) + bootytrap::log::kSeparator + folder;
+    const std::string need = dir + bootytrap::log::kSeparator + "need.txt";
     BT_WARN("capture", "serving pages to the replay: %s\n", need.c_str());
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));

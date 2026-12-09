@@ -143,7 +143,7 @@ inline std::atomic<bool> reported{false};
 // Prints a hung dispatch's inputs (set by the Vulkan device); run on a thread of its own, as the report can come from
 // a thread that holds the submit mutex.
 // A list the GPU started and has not moved on in for 2 s: most likely a hung dispatch. The first such stall writes
-// the list as <capture dir>\\stall\\list_<serial>.txt and logs the pipeline it stopped at: a GPU reset can end the
+// the list as <capture dir>/stall/list_<serial>.txt and logs the pipeline it stopped at: a GPU reset can end the
 // process before a device loss is ever reported, and RADV's own hang report (RADV_DEBUG=hang) names no pipeline.
 inline void start_stall_watch();
 inline void start_fault_watch();
@@ -374,7 +374,7 @@ inline void report_fault_at(const std::string& dir, std::int64_t at_us, unsigned
             }
         }
         char sub[32];
-        std::snprintf(sub, sizeof(sub), "\\ge1-%u-near", n);
+        std::snprintf(sub, sizeof(sub), "%cge1-%u-near", bootytrap::log::kSeparator, n);
         std::lock_guard lock(records_mutex);
         for (const auto& [serial, a] : around) {
             const ListRecord& r = records[serial % kSlots];
@@ -391,7 +391,7 @@ inline void report_fault_at(const std::string& dir, std::int64_t at_us, unsigned
             "%lld us before the newest, now %lld), %zu within 50 ms of it\n", n, held, (long long)oldest,
             (long long)newest, (long long)(at_us - oldest), (long long)(newest - at_us), (long long)wall_us(), nearby);
     char sub[32];
-    std::snprintf(sub, sizeof(sub), "\\ge1-%u", n);
+    std::snprintf(sub, sizeof(sub), "%cge1-%u", bootytrap::log::kSeparator, n);
     const std::string out = dir + sub;
     std::size_t shown = 0;
     std::lock_guard lock(records_mutex);
@@ -435,7 +435,7 @@ inline void start_fault_watch() {
         }
     }).detach();
     std::thread([dir] {
-        const std::string trigger = dir + "\\ge1-trigger";
+        const std::string trigger = dir + bootytrap::log::kSeparator + "ge1-trigger";
         unsigned n = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -457,7 +457,7 @@ inline void start_stall_watch() {
     // BOOTYTRAP_STALL_MS: how long the oldest unfinished list may stand still (default 2000). Below the kernel's
     // compute lockup timeout, or the reset ends the process first (h16: the ring was reset about 1 s in)
     const long stall_ms = long(std::max<std::uint64_t>(50, std::min<std::uint64_t>(sw::get(sw::STALL_MS), LONG_MAX)));
-    std::thread([dir = sw::get(sw::CAPTURE_DIR) + "\\stall", stall_ms] {
+    std::thread([dir = sw::get(sw::CAPTURE_DIR) + bootytrap::log::kSeparator + "stall", stall_ms] {
         std::uint64_t serial = 0;
         std::uint32_t done = 0;
         bool reported = false;  // for this (serial, done); a stall that moves on again was only a long command
@@ -911,13 +911,13 @@ inline bool captured_args(std::uint64_t serial, std::uint32_t command, std::uint
     return false;
 }
 
-// One unfinished list as <dir>\\list_<serial>.txt, one line per command (dispatches: user SGPRs, then the group
+// One unfinished list as <dir>/list_<serial>.txt, one line per command (dispatches: user SGPRs, then the group
 // counts), `done` marked as where it stopped. records_mutex held.
 inline void write_list_file(const std::string& dir, const ListRecord& r, std::uint32_t done) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     char name[96];
-    std::snprintf(name, sizeof(name), "\\list_%llu.txt", (unsigned long long)r.serial);
+    std::snprintf(name, sizeof(name), "%clist_%llu.txt", bootytrap::log::kSeparator, (unsigned long long)r.serial);
     std::FILE* f = std::fopen((dir + name).c_str(), "w");
     if (!f) {
         BT_WARN("gpu markers", "cannot write %s%s\n", dir.c_str(), name);
@@ -1019,7 +1019,7 @@ inline void report() {
     // Every command of each unfinished list, for the order of the passes before the hang:
     // <capture dir>\gpu-hang\list_<serial>.txt, one line per command (dispatches: user SGPRs, then the group counts)
     if (sw::is_set(sw::CAPTURE_DIR)) {
-        const std::string dir = sw::get(sw::CAPTURE_DIR) + "\\gpu-hang";
+        const std::string dir = sw::get(sw::CAPTURE_DIR) + bootytrap::log::kSeparator + "gpu-hang";
         for (std::size_t k = 0; k < open.size() && k < 8; ++k) write_list_file(dir, records[open[k].slot], open[k].done);
     }
     if (!open.empty()) {  // how often the commands it stopped at ran to the end before, in the lists still recorded

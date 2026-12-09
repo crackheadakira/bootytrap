@@ -6,6 +6,7 @@
 // A capture (begin_capture, the F11 key in the Xbox present path) does the same for the next two frames at any time:
 // into <BOOTYTRAP_CAPTURE_DIR>\cap-<frame>, with its own diag.log, closed again once their dumps are written.
 
+#include "core/log.h"
 #include "core/overlay_stats.h"
 #include "core/switches.h"
 #include "os/wide.h"
@@ -39,7 +40,7 @@ inline State& state() {
         st->capture_root = sw::get(sw::CAPTURE_DIR);
         if (sw::is_set(sw::DIAG_DIR)) {
             st->dir = sw::get(sw::DIAG_DIR);
-            st->file = std::fopen((st->dir + "\\diag.log").c_str(), "w");
+            st->file = std::fopen((st->dir + bootytrap::log::kSeparator + "diag.log").c_str(), "w");
             st->on = st->file != nullptr;
             const std::string& list = sw::get(sw::DIAG_FRAMES);
             for (std::size_t at = 0; at < list.size();) {
@@ -81,7 +82,7 @@ inline void log(const char* format, ...) {
     std::fflush(s.file);
 }
 
-inline std::string path(const std::string& name) { return state().dir + "\\" + name; }
+inline std::string path(const std::string& name) { return state().dir + bootytrap::log::kSeparator + name; }
 
 // Captures frames `first` and `first + 1`: in a diagnostic run they join its selected frames, otherwise a new capture
 // folder is opened. False when neither can be done (no BOOTYTRAP_CAPTURE_DIR, or a capture still open).
@@ -94,10 +95,10 @@ inline bool begin_capture(std::uint64_t first) {
         return true;
     }
     if (s.on || s.capture_root.empty()) return false;
-    s.dir = s.capture_root + "\\cap-" + std::to_string(first);
+    s.dir = s.capture_root + bootytrap::log::kSeparator + "cap-" + std::to_string(first);
     std::error_code error;
     std::filesystem::create_directories(s.dir, error);
-    s.file = std::fopen((s.dir + "\\diag.log").c_str(), "w");
+    s.file = std::fopen((s.dir + bootytrap::log::kSeparator + "diag.log").c_str(), "w");
     if (!s.file) return false;
     // BOOTYTRAP_CAPTURE_FRAMES=1: one frame (a capture with step inputs needs the memory, sp326)
     static const bool one = sw::get(sw::CAPTURE_FRAMES);

@@ -753,9 +753,10 @@ void upload_title_texture(const TitleTexture& t) {
                     unsigned(t.desc.Format), t.desc.MipLevels, t.swizzle, (unsigned long long)t.size,
                     !t.swizzle ? "linear" : detiled ? "detiled" : "NOT detiled (no console layout)");
             // The console bytes as the title wrote them, for finding the 3D swizzle offline (tools/amd_swizzle.py).
-            char path[200];
-            std::snprintf(path, sizeof(path),
-                          "Z:\\home\\akira\\Games\\leonida-work\\runs\\texdump\\tiled_%llx_%llux%ux%u_d%u_f%u_s%u_u%u.bin",
+            char path[400];
+            const std::string texdump = bootytrap::sw::get(bootytrap::sw::CAPTURE_DIR) + bootytrap::log::kSeparator +
+                                        "texdump" + bootytrap::log::kSeparator;
+            std::snprintf(path, sizeof(path), "%stiled_%llx_%llux%ux%u_d%u_f%u_s%u_u%u.bin", texdump.c_str(),
                           (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
                           unsigned(t.desc.DepthOrArraySize), unsigned(t.desc.Dimension), unsigned(t.desc.Format),
                           t.swizzle, t.uploads);
@@ -781,8 +782,10 @@ void upload_title_texture(const TitleTexture& t) {
                 static std::atomic<int> dumped{0};
                 const int n = dumped.fetch_add(1, std::memory_order_relaxed);
                 if (n < (mode == '2' ? 64 : 24)) {
-                    char path[200];
-                    std::snprintf(path, sizeof(path), "Z:\\home\\akira\\Games\\leonida-work\\runs\\texdump\\%02d_%llx_%llux%u_f%u_s%u_u%u_r%u.bin",
+                    char path[400];
+                    const std::string texdump = bootytrap::sw::get(bootytrap::sw::CAPTURE_DIR) +
+                                                bootytrap::log::kSeparator + "texdump" + bootytrap::log::kSeparator;
+                    std::snprintf(path, sizeof(path), "%s%02d_%llx_%llux%u_f%u_s%u_u%u_r%u.bin", texdump.c_str(),
                                   n, (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
                                   unsigned(t.desc.Format), t.swizzle, t.uploads, row);
                     if (FILE* f = std::fopen(path, "wb")) {

@@ -1,6 +1,7 @@
 // Console pipelines: graphics pipelines from console descriptions, derived pipelines, native compute code.
 #include <mutex>
 #include <set>
+#include "core/log.h"
 #include "os/vm.h"
 #include "d3d12/xs/proxy.h"
 #include "os/text.h"
@@ -48,8 +49,8 @@ void dump_native_store(const std::wstring& dir) {
     BT_DEBUG("native store", "at %p: %llu programs", static_cast<const void*>(store),
                  static_cast<unsigned long long>(count));
     if (!head || count > 1000000) return;
-    rt::os::make_dir(dir + L"\\store");
-    std::FILE* tsv = rt::os::open_file(dir + L"\\store.tsv", "w");
+    rt::os::make_dir(dir + wchar_t(bootytrap::log::kSeparator) + L"store");
+    std::FILE* tsv = rt::os::open_file(dir + wchar_t(bootytrap::log::kSeparator) + L"store.tsv", "w");
     std::uint64_t written = 0, refused = 0;
     const std::uint8_t* node = *reinterpret_cast<const std::uint8_t* const*>(head);
     for (std::uint64_t i = 0; node && node != head && i < count + 1; ++i) {
@@ -63,7 +64,8 @@ void dump_native_store(const std::wstring& dir) {
             ++refused;
         } else {
             const std::string name = bootytrap::sha256_hex(payload);
-            const std::wstring path = dir + L"\\store\\" + std::wstring(name.begin(), name.end()) + L".fspx";
+            const wchar_t sep = wchar_t(bootytrap::log::kSeparator);
+            const std::wstring path = dir + sep + L"store" + sep + std::wstring(name.begin(), name.end()) + L".fspx";
             if (std::FILE* f = rt::os::open_file(path, "wb")) {
                 std::fwrite(payload.data(), 1, payload.size(), f);
                 std::fclose(f);
@@ -146,7 +148,8 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
                 fresh = dumped.insert(name).second;
             }
             if (fresh) {
-                const std::wstring path = dump_dir + L"\\" + std::wstring(name.begin(), name.end()) + L".fspx";
+                const std::wstring path =
+                    dump_dir + wchar_t(bootytrap::log::kSeparator) + std::wstring(name.begin(), name.end()) + L".fspx";
                 if (std::FILE* f = rt::os::open_file(path, "wb")) {
                     std::fwrite(payload.data(), 1, payload.size(), f);
                     std::fclose(f);
@@ -157,7 +160,7 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
                 // that copied from memory, the one that filled that memory.
                 static std::mutex sources_mutex;
                 std::lock_guard lock(sources_mutex);
-                static std::FILE* sources = rt::os::open_file(dump_dir + L"\\sources.tsv", "w");
+                static std::FILE* sources = rt::os::open_file(dump_dir + wchar_t(bootytrap::log::kSeparator) + L"sources.tsv", "w");
                 if (sources) {
                     const auto code = reinterpret_cast<std::uintptr_t>(xbox_desc->kind6);
                     bootytrap::dstorage_trace::Record hit, from;

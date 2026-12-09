@@ -96,7 +96,7 @@ public:
             return;
         }
         CreateDirectoryA(dir.c_str(), nullptr);
-        out_dir_ = dir + "\\profile";
+        out_dir_ = dir + bootytrap::log::kSeparator + "profile";
         CreateDirectoryA(out_dir_.c_str(), nullptr);
         samples_ = open("pe-samples.bin", "wb");
         threads_ = open("threads.tsv", "w");
@@ -203,7 +203,7 @@ private:
         return false;
     }
 
-    std::FILE* open(const char* name, const char* mode) { return std::fopen((out_dir_ + "\\" + name).c_str(), mode); }
+    std::FILE* open(const char* name, const char* mode) { return std::fopen((out_dir_ + bootytrap::log::kSeparator + name).c_str(), mode); }
 
     // A file mapping samply records with its clock, named after ours (see the top of this file)
     void write_clock() {

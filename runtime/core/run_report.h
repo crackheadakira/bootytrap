@@ -215,14 +215,14 @@ inline std::string write_package(const char* sub, const char* reason) {
     const std::string base = capture_dir();
     if (base.empty()) return {};
     rt::os::make_dir(base);
-    const std::string dir = base + "\\" + sub;
+    const std::string dir = base + bootytrap::log::kSeparator + sub;
     rt::os::make_dir(dir);
-    if (std::FILE* f = std::fopen((dir + "\\state.txt").c_str(), "w")) {
+    if (std::FILE* f = std::fopen((dir + bootytrap::log::kSeparator + "state.txt").c_str(), "w")) {
         std::fprintf(f, "%s\n\n", reason);
         write_state(f);
         std::fclose(f);
     }
-    write_summary(dir + "\\summary.json", reason);
+    write_summary(dir + bootytrap::log::kSeparator + "summary.json", reason);
     return dir;
 }
 
@@ -249,9 +249,9 @@ inline void write_stacks_package(const char* sub, const char* reason) {
         const std::string base = capture_dir();
         if (!base.empty()) {
             rt::os::make_dir(base);
-            const std::string dir = base + "\\" + a->sub;
+            const std::string dir = base + bootytrap::log::kSeparator + a->sub;
             rt::os::make_dir(dir);
-            if (stacks_writer) stacks_writer(dir + "\\stacks.txt");
+            if (stacks_writer) stacks_writer(dir + bootytrap::log::kSeparator + "stacks.txt");
             write_package(a->sub.c_str(), a->reason.c_str());
         }
         if (const std::string& stop = sw::get(sw::STOP_AT); sw::is_set(sw::STOP_AT) && a->sub == stop) {
@@ -271,7 +271,7 @@ inline void write_partial_summary() {
     const std::string base = capture_dir();
     if (base.empty()) return;
     rt::os::make_dir(base);
-    write_summary(base + "\\summary.partial.json", "partial");
+    write_summary(base + bootytrap::log::kSeparator + "summary.partial.json", "partial");
 }
 
 

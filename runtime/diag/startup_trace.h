@@ -151,7 +151,12 @@ inline std::string stack_from(const CONTEXT& start_context) {
 inline void log_native_stack(uint64_t rsp) {
     struct Map { uint64_t start, end, offset; std::string path; };
     std::vector<Map> maps;
-    if (FILE* m = std::fopen("Z:\\proc\\self\\maps", "rb")) {
+    #if defined(_WIN32)
+    const char* const maps_path = "Z:\\proc\\self\\maps";  // Wine's view of the Unix process
+#else
+    const char* const maps_path = "/proc/self/maps";
+#endif
+    if (FILE* m = std::fopen(maps_path, "rb")) {
         char line[1024];
         while (std::fgets(line, sizeof(line), m)) {
             unsigned long long start = 0, end = 0, offset = 0;

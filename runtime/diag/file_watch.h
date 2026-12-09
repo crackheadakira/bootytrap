@@ -137,7 +137,7 @@ inline void dump_file(const char* path) {
     for (char& c : name)
         if (c == ':' || c == '/' || c == '\\') c = '_';
     const std::string& dir = sw::get(sw::FILE_DUMP_DIR);
-    const std::string out = !dir.empty() ? dir + "\\" + name : name;
+    const std::string out = !dir.empty() ? dir + bootytrap::log::kSeparator + name : name;
     FILE* f = std::fopen(out.c_str(), "wb");
     if (!f) {
         BT_WARN("file-dump", "'%s': cannot create %s\n", path, out.c_str());
