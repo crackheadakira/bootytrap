@@ -57,7 +57,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_GPU_MARKERS_WRITES` | flag | `1` | With GPU markers, write the breadcrumbs on the GPU (0: all marker bookkeeping and watch threads on the CPU, no GPU writes; the device-lost report then knows nothing) |
 | `BOOTYTRAP_GPU_TIME` | str | unset | GPU timestamps: 1 = per command buffer, draws = also at every command boundary (needs GPU_MARKERS=1; for timing set GPU_MARKERS_WRITES=0 GPU_MARKERS_ARGS=0 so no breadcrumb writes or indirect-argument waits skew it), timeline = per command buffer with the title's call, record and submit times, hold reasons and presents in CAPTURE_DIR\timeline.tsv (tools/profiling/submit_timeline.py) |
 | `BOOTYTRAP_GPU_TIME_LOG_MS` | f64 | `50` | With GPU_TIME, log command buffers that ran at least this many ms on the GPU |
-| `BOOTYTRAP_HEAP_DIFF` | flag | `0` | Debug builds: every 300th submit, log placed-heap slots differing from the arena |
+| `BOOTYTRAP_HEAP_DIFF` | flag | `0` | Every 300th submit, log the placed-heap descriptor slots whose title bytes differ from the arena mirror (free-list links counted apart) |
 | `BOOTYTRAP_HITCH_MS` | u64 | `0` | Print thread stacks when no frame was presented for this many ms (0 off) |
 | `BOOTYTRAP_LABEL_TRACE` | str | unset | Label trace: 1 = every list's label writes and held batches, held = held batches only |
 | `BOOTYTRAP_LIST_TRACE` | str | unset | <first>,<count>: log every list call whose global sequence number is in that window |

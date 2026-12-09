@@ -2029,7 +2029,6 @@ void sync_table_descriptors(std::uint64_t table, std::uint32_t count) {
 }
 
 void diff_placed_heaps() {
-    if constexpr (!BT_DEBUG_ON) return;
     static const bool on = sw::get(sw::HEAP_DIFF);
     static std::atomic<std::uint32_t> submits{0};
     if (!on || submits.fetch_add(1, std::memory_order_relaxed) % 300) return;
@@ -2052,7 +2051,7 @@ void diff_placed_heaps() {
                 std::uint32_t t[8], a[8];
                 std::memcpy(t, h.cpu + at, sizeof t);
                 std::memcpy(a, h.arena + at, sizeof a);
-                BT_DEBUG("d3d12", "heap diff: heap %p slot %zu title %08x %08x %08x %08x %08x %08x %08x %08x arena "
+                BT_INFO("d3d12", "heap diff: heap %p slot %zu title %08x %08x %08x %08x %08x %08x %08x %08x arena "
                          "%08x %08x %08x %08x %08x %08x %08x %08x\n", static_cast<const void*>(h.cpu),
                          at / kDescriptorSize, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], a[0], a[1], a[2], a[3],
                          a[4], a[5], a[6], a[7]);
@@ -2060,7 +2059,7 @@ void diff_placed_heaps() {
         }
         std::string buckets;
         for (const auto& [mib, n] : per_mib) buckets += " " + std::to_string(mib) + "M:" + std::to_string(n);
-        BT_DEBUG("d3d12", "heap diff: heap %p (%zu MiB) submit %u: %zu slots differ, %zu free-list links;%s\n",
+        BT_INFO("d3d12", "heap diff: heap %p (%zu MiB) submit %u: %zu slots differ, %zu free-list links;%s\n",
                  static_cast<const void*>(h.cpu), h.bytes >> 20, submits.load(), other, links, buckets.c_str());
     }
 }

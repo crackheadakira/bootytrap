@@ -508,7 +508,7 @@ int diag_tsharp_status(const std::uint32_t words[8]);
 // A descriptor table about to be submitted (console list slots 35/36): its `count` descriptors at arena VA `table`
 // are copied from the title-placed heap holding them, whose CPU half the title writes. Nothing for a heap in the arena.
 void sync_table_descriptors(std::uint64_t table, std::uint32_t count);
-// BOOTYTRAP_HEAP_DIFF=1 (debug builds): every 300th submit, the placed heaps' slots whose title bytes differ from
+// BOOTYTRAP_HEAP_DIFF=1: every 300th submit, the placed heaps' slots whose title bytes differ from
 // the arena's, by MiB of the heap; descriptors the title writes without the layer show up there.
 void diff_placed_heaps();
 // The descriptors a table parameter of `signature` reaches (RootArgumentLayout), or 0 when not known.

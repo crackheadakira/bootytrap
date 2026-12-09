@@ -67,7 +67,7 @@ SWITCH(TEXTURES_IN_PLACE_SIZE_CHECK, flag, "1", memory, "With TEXTURES_IN_PLACE:
 SWITCH(GPU_TIME, str, "", diag, "GPU timestamps: 1 = per command buffer, draws = also at every command boundary (needs GPU_MARKERS=1; for timing set GPU_MARKERS_WRITES=0 GPU_MARKERS_ARGS=0 so no breadcrumb writes or indirect-argument waits skew it), timeline = per command buffer with the title's call, record and submit times, hold reasons and presents in CAPTURE_DIR\\timeline.tsv (tools/profiling/submit_timeline.py)")
 SWITCH(GPU_TIME_LOG_MS, f64, "50", diag, "With GPU_TIME, log command buffers that ran at least this many ms on the GPU")
 SWITCH(PIPELINE_STATS, str, "", diag, "Pipeline name parts, |-separated: those pipelines are created with statistics capture and the driver's per-executable statistics (registers, spills, instructions, waves) logged once each (diag/pipeline_stats.h)")
-SWITCH(HEAP_DIFF, flag, "0", diag, "Debug builds: every 300th submit, log placed-heap slots differing from the arena")
+SWITCH(HEAP_DIFF, flag, "0", diag, "Every 300th submit, log the placed-heap descriptor slots whose title bytes differ from the arena mirror (free-list links counted apart)")
 SWITCH(HITCH_MS, u64, "0", diag, "Print thread stacks when no frame was presented for this many ms (0 off)")
 SWITCH(LABEL_TRACE, str, "", diag, "Label trace: 1 = every list's label writes and held batches, held = held batches only")
 SWITCH(LIST_TRACE, str, "", diag, "<first>,<count>: log every list call whose global sequence number is in that window")
