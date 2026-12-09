@@ -656,11 +656,11 @@ pub fn compute_module(
         }
     }
     l.m.execution_mode(main, ExecutionMode::SignedZeroInfNanPreserve, &[32]);
-    // Lanes that leave a loop or branch come back together where the console's wave would, and every lane still
-    // running takes part in a subgroup operation: the emulation's ballots and broadcasts of EXEC and lane values
-    // assume it (a broadcast from a lane the compiler ran apart reads anything)
-    // (RDNA2SPIRV_NO_RECONVERGENCE=1: without, for comparison)
-    if std::env::var_os("RDNA2SPIRV_NO_RECONVERGENCE").is_none() {
+    // RDNA2SPIRV_RECONVERGENCE=1: lanes that leave a loop or branch come back together where the console's wave
+    // would, and every lane still running takes part in a subgroup operation. Off by default: ACO then keeps far less
+    // in scalar registers (12-09, bvh_skinning CrossCardTree: 28% more code, 34 v_readfirstlane instead of 6), and
+    // the loop that needed it, the descriptor waterfall, is one pass now (ir::waterfalls)
+    if std::env::var_os("RDNA2SPIRV_RECONVERGENCE").is_some() {
         l.m.extension("SPV_KHR_maximal_reconvergence");
         l.m.execution_mode(main, ExecutionMode::MaximallyReconvergesKHR, &[]);
     }

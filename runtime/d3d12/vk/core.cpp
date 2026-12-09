@@ -673,9 +673,8 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         }
     }
 #endif
-    // VK_KHR_shader_maximal_reconvergence (it requires VK_KHR_shader_subgroup_uniform_control_flow): translated
-    // shaders declare MaximallyReconvergesKHR (rdna2spirv compute.rs), the emulation's EXEC ballots and lane
-    // broadcasts relying on every lane still running taking part
+    // VK_KHR_shader_maximal_reconvergence (it requires VK_KHR_shader_subgroup_uniform_control_flow): for shaders
+    // translated with RDNA2SPIRV_RECONVERGENCE=1, which declare MaximallyReconvergesKHR (rdna2spirv compute.rs)
     VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR uniform_flow{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR};
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR reconvergence{
