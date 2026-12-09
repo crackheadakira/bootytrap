@@ -178,6 +178,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 
 | Switch | Type | Default | What it does |
 |---|---|---|---|
+| `BOOTYTRAP_BARRIERS_PRECISE` | flag | `0` | Each title barrier (Barrier, ResourceBarrier, SyncTopOfPipeX/SyncBottomOfPipeX) as one global barrier with the title's own stages and accesses (0: each a full barrier, every write before every later access). Measured 12-09 (bar1/bar0): no frame-time difference |
 | `BOOTYTRAP_COMPILE_BUDGET_MB` | u64 | `6` | MiB of SPIR-V compiled at once (0 no limit) |
 | `BOOTYTRAP_COMPILE_HOLD` | flag | `1` | Hold a batch on the compile pool until its pipelines compile (0: compile inline) |
 | `BOOTYTRAP_COMPILE_THREADS` | u64 | `0` | Pipeline compile threads (0: a quarter of the hardware threads, at least 1) |

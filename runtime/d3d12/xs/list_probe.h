@@ -51,6 +51,7 @@ struct Probe {
     ID3D12GraphicsCommandList* real = nullptr;  // what the console methods are forwarded to (forward() below)
     bool open = false;                          // recording, so a Reset must close it first
     ID3D12GraphicsCommandList6* real6 = nullptr;  // `real` as GCL6, not counted (list6)
+    ID3D12GraphicsCommandList7* real7 = nullptr;  // `real` as GCL7, not counted (list7)
     // List lifecycle for the run summary: commands recorded since the last Reset, and whether an ExecuteCommandLists
     // took the list since (a list reset with commands it never executed dropped them)
     std::uint32_t recorded = 0;

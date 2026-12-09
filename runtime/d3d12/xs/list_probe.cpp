@@ -566,6 +566,222 @@ void full_barrier(ID3D12GraphicsCommandList* l) {
     l->ResourceBarrier(1, &full);
 }
 
+// ---- Precise barriers ----
+// A title barrier becomes one global barrier with the title's own scopes: every write the "before" side names is
+// made visible to the accesses the "after" side names, and only those stages wait. Memory only, as the full barrier
+// was (images keep the layouts they have). What cannot be narrowed safely stays a full barrier: split barriers,
+// unknown kinds or states, and console syncs that wait on nothing (cache maintenance ordered by an earlier wait).
+// The ray-tracing sync bits pass through, and the replay widens them to every stage (our BVH builds are compute
+// dispatches, not the AS-build stage). Only with BOOTYTRAP_BARRIERS_PRECISE=1: it measured no faster (bar1/bar0).
+struct Scope {
+    std::uint32_t sync = 0;
+    std::uint32_t access = 0;
+    bool common = false;  // D3D12_BARRIER_ACCESS_COMMON (0): any access
+    void add(std::uint32_t s, std::uint32_t a) {
+        if (s == D3D12_BARRIER_SYNC_NONE) return;
+        sync |= s;
+        if (a == D3D12_BARRIER_ACCESS_COMMON) common = true;
+        else if (!(a & D3D12_BARRIER_ACCESS_NO_ACCESS)) access |= a;
+    }
+    std::uint32_t final_access() const {
+        if (common) return D3D12_BARRIER_ACCESS_COMMON;
+        return access ? access : std::uint32_t(D3D12_BARRIER_ACCESS_NO_ACCESS);
+    }
+};
+
+bool barriers_full() {
+    static const bool on = !sw::get(sw::BARRIERS_PRECISE);
+    return on;
+}
+
+ID3D12GraphicsCommandList7* list7(Probe* self) {
+    if (!self->real7 && self->real &&
+        SUCCEEDED(self->real->QueryInterface(__uuidof(ID3D12GraphicsCommandList7),
+                                             reinterpret_cast<void**>(&self->real7))))
+        self->real7->Release();  // lives as long as `real`
+    return self->real7;
+}
+
+// The first distinct (kind, input, result) combinations, to check what the title's barriers became
+void note_barrier(const char* kind, std::uint64_t in, const Scope* before, const Scope* after) {
+    static std::mutex mutex;
+    static std::vector<std::pair<std::string, std::uint64_t>> seen;
+    std::lock_guard lock(mutex);
+    if (seen.size() >= 64) return;
+    const auto key = std::make_pair(std::string(kind), in);
+    if (std::find(seen.begin(), seen.end(), key) != seen.end()) return;
+    seen.push_back(key);
+    if (before && after)
+        BT_INFO("d3d12_xs", "barrier %s 0x%llx: sync 0x%x -> 0x%x, access 0x%x -> 0x%x\n", kind,
+                (unsigned long long)in, before->sync, after->sync, before->final_access(), after->final_access());
+    else
+        BT_INFO("d3d12_xs", "barrier %s 0x%llx: full\n", kind, (unsigned long long)in);
+}
+
+void emit_scoped(Probe* self, ID3D12GraphicsCommandList* l, const Scope& before, const Scope& after) {
+    ID3D12GraphicsCommandList7* l7 = list7(self);
+    if (!l7) return full_barrier(l);
+    if (!before.sync && !after.sync) return;  // nothing waits and nothing is waited for
+    D3D12_GLOBAL_BARRIER g{};
+    g.SyncBefore = D3D12_BARRIER_SYNC(before.sync);
+    g.SyncAfter = D3D12_BARRIER_SYNC(after.sync);
+    g.AccessBefore = D3D12_BARRIER_ACCESS(before.sync ? before.final_access() : D3D12_BARRIER_ACCESS_NO_ACCESS);
+    g.AccessAfter = D3D12_BARRIER_ACCESS(after.sync ? after.final_access() : D3D12_BARRIER_ACCESS_NO_ACCESS);
+    D3D12_BARRIER_GROUP group{};
+    group.Type = D3D12_BARRIER_TYPE_GLOBAL;
+    group.NumBarriers = 1;
+    group.pGlobalBarriers = &g;
+    l7->Barrier(1, &group);
+}
+
+// The enhanced Barrier(groups, D3D12_BARRIER_GROUP*)
+void title_barrier(Probe* self, ID3D12GraphicsCommandList* l, std::uint64_t count, std::uint64_t groups) {
+    const auto* g = reinterpret_cast<const D3D12_BARRIER_GROUP*>(groups);
+    Scope before, after;
+    bool full = barriers_full() || !g;
+    for (std::uint64_t i = 0; !full && i < count; ++i) {
+        for (UINT32 b = 0; !full && b < g[i].NumBarriers; ++b) {
+            std::uint32_t sb, sa, ab, aa;
+            switch (g[i].Type) {
+            case D3D12_BARRIER_TYPE_GLOBAL: {
+                const auto& x = g[i].pGlobalBarriers[b];
+                sb = x.SyncBefore, sa = x.SyncAfter, ab = x.AccessBefore, aa = x.AccessAfter;
+                break;
+            }
+            case D3D12_BARRIER_TYPE_BUFFER: {
+                const auto& x = g[i].pBufferBarriers[b];
+                sb = x.SyncBefore, sa = x.SyncAfter, ab = x.AccessBefore, aa = x.AccessAfter;
+                break;
+            }
+            case D3D12_BARRIER_TYPE_TEXTURE: {
+                const auto& x = g[i].pTextureBarriers[b];
+                sb = x.SyncBefore, sa = x.SyncAfter, ab = x.AccessBefore, aa = x.AccessAfter;
+                break;
+            }
+            default: full = true; continue;
+            }
+            if ((sb | sa) & D3D12_BARRIER_SYNC_SPLIT) {
+                full = true;
+                continue;
+            }
+            before.add(sb, ab);
+            after.add(sa, aa);
+        }
+    }
+    if (full) {
+        if (!barriers_full()) note_barrier("enhanced", count, nullptr, nullptr);
+        return full_barrier(l);
+    }
+    note_barrier("enhanced", (std::uint64_t(before.sync) << 32) | after.sync, &before, &after);
+    emit_scoped(self, l, before, after);
+}
+
+// A legacy D3D12_RESOURCE_STATES value as the stages and accesses it stands for; false for a state with no
+// narrower meaning (common, present, ray tracing, unknown bits)
+bool legacy_state_scope(std::uint32_t state, std::uint32_t& sync, std::uint32_t& access) {
+    struct Bit {
+        std::uint32_t state, sync, access;
+    };
+    static constexpr Bit bits[] = {
+        {D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+         D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
+         D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER},
+        {D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_BARRIER_SYNC_INDEX_INPUT, D3D12_BARRIER_ACCESS_INDEX_BUFFER},
+        {D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET},
+        {D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+         D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+         D3D12_BARRIER_ACCESS_UNORDERED_ACCESS},
+        {D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE},
+        {D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ},
+        {D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+         D3D12_BARRIER_ACCESS_SHADER_RESOURCE},
+        {D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+         D3D12_BARRIER_ACCESS_SHADER_RESOURCE},
+        {D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+         D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT},
+        {D3D12_RESOURCE_STATE_COPY_DEST, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST},
+        {D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE},
+        {D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_BARRIER_SYNC_RESOLVE, D3D12_BARRIER_ACCESS_RESOLVE_DEST},
+        {D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_BARRIER_SYNC_RESOLVE, D3D12_BARRIER_ACCESS_RESOLVE_SOURCE},
+        {D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE, D3D12_BARRIER_SYNC_PIXEL_SHADING,
+         D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE},
+    };
+    if (!state) return false;
+    std::uint32_t known = 0;
+    sync = access = 0;
+    for (const Bit& bit : bits) {
+        if (!(state & bit.state)) continue;
+        known |= bit.state;
+        sync |= bit.sync;
+        access |= bit.access;
+    }
+    return known == state;
+}
+
+// The legacy ResourceBarrier(count, D3D12_RESOURCE_BARRIER*)
+void title_resource_barrier(Probe* self, ID3D12GraphicsCommandList* l, std::uint64_t count, std::uint64_t barriers) {
+    const auto* b = reinterpret_cast<const D3D12_RESOURCE_BARRIER*>(barriers);
+    Scope before, after;
+    bool full = barriers_full() || !b;
+    std::uint64_t kinds = 0;
+    for (std::uint64_t i = 0; !full && i < count; ++i) {
+        kinds |= std::uint64_t(1) << (b[i].Type & 7);
+        if (b[i].Flags) {
+            full = true;  // split begin/end
+        } else if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+            const std::uint32_t s = D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW;
+            before.add(s, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+            after.add(s, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        } else if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+            const auto& t = b[i].Transition;
+            std::uint32_t sb, ab, sa, aa;
+            if (!legacy_state_scope(std::uint32_t(t.StateBefore), sb, ab) ||
+                !legacy_state_scope(std::uint32_t(t.StateAfter), sa, aa)) {
+                kinds |= std::uint64_t(t.StateBefore) << 8 | std::uint64_t(t.StateAfter) << 36;
+                full = true;
+                continue;
+            }
+            before.add(sb, ab);
+            after.add(sa, aa);
+        } else {
+            full = true;  // aliasing
+        }
+    }
+    if (full) {
+        if (!barriers_full()) note_barrier("legacy", kinds, nullptr, nullptr);
+        return full_barrier(l);
+    }
+    note_barrier("legacy", kinds, &before, &after);
+    emit_scoped(self, l, before, after);
+}
+
+// SyncTopOfPipeX / SyncBottomOfPipeX(D3D12XBOX_SYNC_FLAGS, control flags, VA, size): the console's own waits between
+// passes. The partial flushes wait for that kind of shader work, the colour and depth block flushes for render-target
+// and depth writes, IDLE for everything; the cache flags only make memory visible. Without any wait flag the call is
+// cache maintenance that relies on an earlier wait: a full barrier, as the replay has no separate cache operations.
+void title_sync(Probe* self, ID3D12GraphicsCommandList* l, std::uint64_t flags) {
+    constexpr std::uint32_t cs = 0x00100000, vs = 0x00200000, ps = 0x00400000, streamout = 0x00800000;
+    constexpr std::uint32_t color = 0x00040000 | 0x08000000, depth = 0x00080000 | 0x10000000;
+    constexpr std::uint32_t cpdma = 0x00020000, idle = 0x80000000u;
+    const std::uint32_t f = std::uint32_t(flags);
+    Scope before, after;
+    if (!barriers_full() && !(f & (idle | streamout)) && (f & (cs | vs | ps | color | depth | cpdma))) {
+        std::uint32_t s = 0;
+        if (f & cs) s |= D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        if (f & vs) s |= D3D12_BARRIER_SYNC_VERTEX_SHADING;
+        if (f & ps) s |= D3D12_BARRIER_SYNC_PIXEL_SHADING;
+        if (f & color) s |= D3D12_BARRIER_SYNC_RENDER_TARGET;
+        if (f & depth) s |= D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+        if (f & cpdma) s |= D3D12_BARRIER_SYNC_COPY;
+        before.add(s, D3D12_BARRIER_ACCESS_COMMON);
+        after.add(D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
+        note_barrier("sync", f, &before, &after);
+        return emit_scoped(self, l, before, after);
+    }
+    if (!barriers_full()) note_barrier("sync", f, nullptr, nullptr);
+    full_barrier(l);
+}
+
 // ---- Depth twins ----
 // A depth texture's UAVs write colour twins of its planes (d3d12::depth_twin). The title's barriers move the plane
 // in and out of UAV use: entering it copies the plane into its twin, leaving it copies the twin back. The copies sit
@@ -655,6 +871,7 @@ void sync_depth_twins(ID3D12GraphicsCommandList* l, std::uint64_t count, std::ui
             ID3D12Resource* depth = resource(reinterpret_cast<std::uint64_t>(t.pResource));
             if (!has_depth_twin(depth)) continue;
             const bool before = uav_use(t.LayoutBefore, t.AccessBefore), after = uav_use(t.LayoutAfter, t.AccessAfter);
+            if (before != after && !copies) full_barrier(l);  // the title's barrier does not cover our copies
             const unsigned n = before != after ? copy_depth_twins(l, depth, t.Subresources, after) : 0;
             note_twin_barrier("enhanced", t.LayoutBefore, t.LayoutAfter, t.AccessBefore, t.AccessAfter, n);
             copies += n;
@@ -677,6 +894,7 @@ void sync_depth_twins_legacy(ID3D12GraphicsCommandList* l, std::uint64_t count, 
         const bool after = t.StateAfter & D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         D3D12_BARRIER_SUBRESOURCE_RANGE range{};
         range.IndexOrFirstMipLevel = t.Subresource;
+        if (before != after && !copies) full_barrier(l);  // the title's barrier does not cover our copies
         const unsigned n = before != after ? copy_depth_twins(l, depth, range, after) : 0;
         note_twin_barrier("legacy", t.StateBefore, t.StateAfter, 0, 0, n);
         copies += n;
@@ -1048,15 +1266,15 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         l->SetGraphicsRootDescriptorTable(UINT(a1), D3D12_GPU_DESCRIPTOR_HANDLE{a2});
         break;
     case 40: l->SetGraphicsRoot32BitConstants(UINT(a1), UINT(a2), reinterpret_cast<const void*>(a3), UINT(a4)); break;
-    // The enhanced Barrier (146: group count, D3D12_BARRIER_GROUP*) and ResourceBarrier (26: count, barriers) are each
-    // one full barrier, every write before every later access. Without them nothing ordered dependent passes (sp110:
+    // The enhanced Barrier (146: group count, D3D12_BARRIER_GROUP*) and ResourceBarrier (26: count, barriers), each one
+    // global barrier with the title's scopes (title_barrier). Without them nothing ordered dependent passes (sp110:
     // XboxBvhBuilder's rehydration read initial boxes where an earlier pass writes node headers)
     case 146:
-        full_barrier(l);
+        title_barrier(self, l, a1, a2);
         sync_depth_twins(l, a1, a2);
         break;
     case 26:
-        full_barrier(l);
+        title_resource_barrier(self, l, a1, a2);
         sync_depth_twins_legacy(l, a1, a2);
         break;
     // The graphics root views keep the PC order four slots later, as the compute ones (VA, sized like those)
@@ -1243,9 +1461,9 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
         break;
     }
     // SyncTopOfPipeX / SyncBottomOfPipeX(sync flags, control flags, VA, size): partial flushes and cache writebacks or
-    // invalidations, the console's own barriers between passes. A full barrier orders at least as much.
+    // invalidations, the console's own barriers between passes (title_sync)
     case 131:
-    case 132: full_barrier(l); break;
+    case 132: title_sync(self, l, a1); break;
     case 142:  // OMSetSampleMaskX(16-bit mask per pixel of a 2x2 quad): overrides the pipeline's until the next one
         if (!d3d12::set_quad_sample_mask(l, a1)) note_unforwarded(slot, "a list of another module", a1);
         break;
