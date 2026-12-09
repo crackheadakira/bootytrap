@@ -2036,6 +2036,28 @@ void diff_placed_heaps() {
     if (!state || !state->arena.mapped) return;
     std::lock_guard lock(g_placed_heaps_mutex);
     for (const PlacedHeap& h : g_placed_heaps) {
+        if (h.direct) {
+            // The GPU reads the title's slab pages here, not the arena copy: check each page is still bound to the
+            // slab page that backs its title address now
+            std::size_t stale = 0, shown = 0;
+            for (std::size_t page = 0; page < h.bound.size(); ++page) {
+                std::uint64_t memory = 0, offset = 0;
+                const std::uint64_t va = reinterpret_cast<std::uint64_t>(h.cpu) + page * DeviceState::Window::kPage;
+                const bool slab = rt::d3d12_xs::title_slab_page(va, memory, offset);
+                if (slab && memory == h.bound[page].first && offset == h.bound[page].second) continue;
+                ++stale;
+                if (shown++ < 8)
+                    BT_INFO("d3d12", "heap diff: direct heap %p page %zu (VA 0x%llx): bound to memory 0x%llx + 0x%llx, "
+                            "title now %s 0x%llx + 0x%llx\n", static_cast<const void*>(h.cpu), page,
+                            (unsigned long long)va, (unsigned long long)h.bound[page].first,
+                            (unsigned long long)h.bound[page].second, slab ? "on" : "NOT on a slab,",
+                            (unsigned long long)memory, (unsigned long long)offset);
+            }
+            BT_INFO("d3d12", "heap diff: direct heap %p (%zu MiB) submit %u: %zu of %zu pages bound elsewhere than "
+                    "their title memory now\n", static_cast<const void*>(h.cpu), h.bytes >> 20, submits.load(), stale,
+                    h.bound.size());
+            continue;
+        }
         std::size_t links = 0, other = 0, shown = 0;
         std::map<std::size_t, std::size_t> per_mib;
         for (std::size_t at = 0; at + kDescriptorSize <= h.bytes; at += kDescriptorSize) {

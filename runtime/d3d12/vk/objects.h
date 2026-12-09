@@ -51,6 +51,13 @@ public:
                     const bool direct = place_direct(device, arena_offset_, title, std::size_t(bytes));
                     if (direct) {
                         g_placed_heaps.back().direct = true;
+                        if (sw::get(sw::HEAP_DIFF))
+                            for (std::size_t at = 0; at < std::size_t(bytes); at += DeviceState::Window::kPage) {
+                                std::uint64_t memory = 0, offset = 0;
+                                rt::d3d12_xs::title_slab_page(reinterpret_cast<std::uint64_t>(title) + at, memory,
+                                                              offset);
+                                g_placed_heaps.back().bound.emplace_back(memory, offset);
+                            }
                         g_placed_heaps.back().cached = cached;
                         if (!cached && sw::get(sw::HEAP_SHADOW_TRACK)) {
                             namespace wt = bootytrap::write_tracker;

@@ -784,6 +784,8 @@ struct PlacedHeap {
     // Direct heaps whose title memory is on a GTT slab, host-cached: read where the title wrote, no shadow and no
     // write tracker (sp524: the tracker's re-protection was most of the table scan, and faults on the game's threads)
     bool cached = false;
+    // Direct heaps, for BOOTYTRAP_HEAP_DIFF: the slab page (memory, offset) each 64 KiB heap page was bound to
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> bound;
 };
 extern std::atomic<DescriptorHeapPlacement> g_heap_placement;
 extern std::mutex g_placed_heaps_mutex;
