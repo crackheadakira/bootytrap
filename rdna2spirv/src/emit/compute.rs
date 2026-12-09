@@ -1646,6 +1646,63 @@ impl Lower<'_> {
     /// select per write: guarded, writing VGPRs only (no mask, carry, SCC or EXEC result, which every lane must see),
     /// none of them reading other lanes (DPP, lane reads and writes, LDS, images with derivatives), no discard or
     /// whole-wave section among them; waits and nops pass. EXEC is not written in the run, so one test holds for all
+    /// A console block's run from `i` (a vector instruction): the scalar instructions in it, which move ahead (every
+    /// invocation runs them, the wave's SGPRs), and the vector ones, which then run under one EXEC test instead of a
+    /// select per write. A scalar instruction moves only past vector ones that don't read what it writes; the run
+    /// ends at an EXEC write, at any instruction that is neither kind (compares, lane reads, DPP, LDS, branches) and
+    /// at a wave section. RDNA code interleaves SALU and VALU, so without the move the runs are one instruction long.
+    fn console_run(
+        &self,
+        b: usize,
+        i: usize,
+        sections: &HashMap<usize, victory_shader::emit::wave::Section>,
+    ) -> (Vec<usize>, Vec<usize>, usize) {
+        use victory_shader::gfx10::Fields;
+        let insts = &self.p.blocks[b].insts;
+        let (mut scalars, mut vectors) = (Vec::new(), Vec::new());
+        // SGPRs the vector instructions so far read: a scalar write to one must not move ahead of them
+        let mut read: HashSet<Reg> = HashSet::default();
+        let mut k = i;
+        while k < insts.len() {
+            let inst = &insts[k];
+            if sections.contains_key(&k) || (self.frag.is_some() && self.st.discards.contains_key(&(b, k))) {
+                break;
+            }
+            let name = inst.name();
+            let exec = |r: &Reg| matches!(r, Reg::S(c) if *c == ir::EXEC || *c == ir::EXEC + 1);
+            match &inst.fields {
+                Fields::Sop { .. } | Fields::Smem { .. } => {
+                    if inst.writes.iter().any(|(r, _)| exec(r) || read.contains(r)) {
+                        break;
+                    }
+                    scalars.push(k);
+                }
+                Fields::Sopp { .. } if name.starts_with("s_waitcnt") || name == "s_nop" => scalars.push(k),
+                Fields::Valu(v)
+                    if v.dpp.is_none()
+                        && !name.starts_with("v_readlane")
+                        && !name.starts_with("v_writelane")
+                        && !name.starts_with("v_readfirstlane")
+                        && !name.starts_with("v_permlane")
+                        && !name.starts_with("v_cmp")
+                        && inst.writes.iter().all(|(r, _)| matches!(r, Reg::V(_))) =>
+                {
+                    read.extend(inst.reads.iter().map(|r| r.0).filter(|r| matches!(r, Reg::S(_) | Reg::Scc)));
+                    vectors.push(k);
+                }
+                Fields::Buffer { .. } | Fields::Flat { .. }
+                    if inst.writes.iter().all(|(r, _)| matches!(r, Reg::V(_))) =>
+                {
+                    read.extend(inst.reads.iter().map(|r| r.0).filter(|r| matches!(r, Reg::S(_) | Reg::Scc)));
+                    vectors.push(k);
+                }
+                _ => break,
+            }
+            k += 1;
+        }
+        (scalars, vectors, k)
+    }
+
     fn guarded_run(
         &self,
         b: usize,
@@ -1724,6 +1781,31 @@ impl Lower<'_> {
                 // unguarded means every lane, which a padded group's padding lanes are not until EXEC takes them
                 self.st.guards[b][i].or((self.pad.is_some() && !scalar).then_some(Bool::TRUE))
             };
+            // A console block: the scalar instructions of the run first, then its vector ones under one EXEC test
+            if guard.is_some() && self.console[b] && !self.lane_whole[b] && !sections.contains_key(&i) {
+                let (scalars, vectors, end) = self.console_run(b, i, &sections);
+                if vectors.len() > 1 {
+                    for k in scalars {
+                        let inst = &insts[k];
+                        self.reads = inst.reads.iter().copied().collect();
+                        super::insn::lower(self, b, k, inst, None);
+                        self.reads.clear();
+                        self.after(inst);
+                    }
+                    let c = self.exec_on();
+                    let merge = self.begin_if(c);
+                    for k in vectors {
+                        let inst = &insts[k];
+                        self.reads = inst.reads.iter().copied().collect();
+                        super::insn::lower(self, b, k, inst, None);
+                        self.reads.clear();
+                        self.after(inst);
+                    }
+                    self.end_if(merge);
+                    i = end;
+                    continue;
+                }
+            }
             if guard.is_some() && !sections.contains_key(&i) {
                 let end = self.guarded_run(b, i, &sections);
                 if end > i + 1 {
