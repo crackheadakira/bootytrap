@@ -41,6 +41,10 @@ pub const PARKED: u8 = 128;
 /// The end of the parked codes (exclusive): the emitter keeps its own values (scratch words, CAS, routing, rounding
 /// mode, PC) under scalar codes from 200 up, which are not registers of the program and may differ per lane.
 pub const PARKED_END: u8 = 200;
+/// Scalars that hold a different value in each lane (`waterfalls`): codes the emitter keeps per lane, as its own
+/// values from 200 up, between its POPS word (239) and its selector (250).
+pub const LANE_SCALARS: u8 = 240;
+pub const LANE_SCALARS_END: u8 = 250;
 
 /// An SSA value: the content of one register dword (SCC: one bit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -145,9 +149,10 @@ pub fn build_bounded(
     vgprs: u16,
     m0_max: &HashMap<usize, u8>,
 ) -> Result<Program, ShaderError> {
-    let list = gfx10::decode(code)?;
+    let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
+    let lane_renames = waterfalls(&mut list, code.len(), wave64, lanes, vgprs, m0_max);
 
     let mut flows = Vec::with_capacity(list.len());
     let mut leaders = vec![0];
@@ -206,6 +211,10 @@ pub fn build_bounded(
             && let Some(Operand::Scalar { code: from, .. }) = src.first_mut()
         {
             (*to, *from) = (parked[k].1, parked[k].2);
+        }
+        // A scalar of a waterfall loop made per lane (`waterfalls`): its per-lane code
+        if let Ok(k) = lane_renames.binary_search_by_key(&n, |r| r.0) {
+            rename_scalars(&mut fields, &lane_renames[k].1);
         }
         let fallthrough = || block_at(next.ok_or(isa(machine.offset, "falls off the code"))?);
         // A conditional SOPP branch to fallthrough has no register effects
@@ -1324,6 +1333,274 @@ fn unspill(
     }
     moves.sort_unstable();
     moves
+}
+
+/// The scalar operands of decoded fields (destinations and sources), for renaming.
+fn scalar_operands(fields: &mut Fields) -> Vec<&mut Operand> {
+    let mut out: Vec<&mut Operand> = Vec::new();
+    match fields {
+        Fields::Sop { dst, src, .. } => {
+            out.extend(dst.iter_mut());
+            out.extend(src.iter_mut());
+        }
+        Fields::Smem { data, base, soffset, .. } => {
+            out.extend(data.iter_mut());
+            out.push(base);
+            out.push(soffset);
+        }
+        Fields::Valu(v) => {
+            out.extend(v.dst.iter_mut());
+            out.extend(v.carry.iter_mut());
+            out.extend(v.src.iter_mut());
+        }
+        Fields::Buffer { rsrc, soffset, .. } => {
+            out.push(rsrc);
+            out.push(soffset);
+        }
+        Fields::Image { rsrc, sampler, .. } => {
+            out.push(rsrc);
+            out.extend(sampler.iter_mut());
+        }
+        Fields::Flat { saddr, .. } => out.extend(saddr.iter_mut()),
+        _ => {}
+    }
+    out.retain(|op| matches!(op, Operand::Scalar { .. }));
+    out
+}
+
+/// Renames the scalar operands of `fields` by `map` (machine code, per-lane code), dword by dword: a range keeps its
+/// first code's new code and its length (`waterfalls` gives a range consecutive codes).
+fn rename_scalars(fields: &mut Fields, map: &[(u8, u8)]) {
+    for op in scalar_operands(fields) {
+        if let Operand::Scalar { code, .. } = op
+            && let Some(&(_, to)) = map.iter().find(|m| m.0 == *code)
+        {
+            *code = to;
+        }
+    }
+}
+
+/// Waterfall loops made one pass with each lane's own value. The console compiler reads a value that differs between
+/// lanes (a descriptor index) into a scalar with `v_readfirstlane_b32`, narrows EXEC to the lanes that hold the same
+/// value (`v_cmpx_eq`), runs the access, removes those lanes (`s_andn2_wrexec`) and loops while any remain
+/// (`s_cbranch_scc1`). Translated literally the loop needs every lane to take part in each round's ballot and
+/// broadcast, which SPIR-V does not promise once lanes leave it (and EXEC is per lane here); larp-shader makes the same
+/// loops one pass (resource.rs `Waterfall`). Here: the compare, the loop's branch become `s_nop`, the remaining-lanes
+/// update `s_and rR, rR, 0` (the value and SCC of the console's last round), and the `v_readfirstlane_b32` result and
+/// every scalar computed from it in the loop take per-lane codes ([`LANE_SCALARS`]): each lane reads its own index and
+/// loads its own descriptor. Returns, per instruction index, the (machine code, per-lane code) renames of its scalar
+/// operands. A loop with anything else in it (other control flow, other EXEC writes, lane spills, a scalar computed
+/// from both kinds) is left alone.
+fn waterfalls(
+    list: &mut [gfx10::Instruction],
+    len: usize,
+    wave64: bool,
+    lanes: u8,
+    vgprs: u16,
+    m0_max: &HashMap<usize, u8>,
+) -> Vec<(usize, Vec<(u8, u8)>)> {
+    const NOP: u32 = 0xBF80_0000;
+    let names: Vec<&str> = list.iter().map(|i| i.name().unwrap_or("")).collect();
+    let wrexec = if wave64 { "s_andn2_wrexec_b64" } else { "s_andn2_wrexec_b32" };
+    let debug = std::env::var_os("RDNA2SPIRV_WATERFALL_DEBUG").is_some();
+    let mut out: Vec<(usize, Vec<(u8, u8)>)> = Vec::new();
+    let mut nops: Vec<usize> = Vec::new();
+    let mut ands: Vec<(usize, u8)> = Vec::new();
+    'loops: for b in 1..list.len() {
+        if names[b] != "s_cbranch_scc1" || names[b - 1] != wrexec {
+            continue;
+        }
+        let w = b - 1;
+        let Ok(Flow::Branch(target)) = gfx10::control(&list[b], len, |_| None) else { continue };
+        let Ok(h) = list.binary_search_by_key(&target, |i| i.offset) else { continue };
+        if h >= w {
+            continue;
+        }
+        let Fields::Sop { dst: Some(Operand::Scalar { code: rem, .. }), src, .. } = list[w].fields(wave64) else {
+            continue;
+        };
+        if !matches!(src.first(), Some(Operand::Scalar { code, .. }) if *code == rem) {
+            continue;
+        }
+        // The body: straight-line, no lane spills, EXEC written only by the compares of v_readfirstlane results
+        let mut effects_of = Vec::new();
+        for i in h..w {
+            let f = list[i].fields(wave64);
+            let Ok(flow) = gfx10::control(&list[i], len, |_| None) else { continue 'loops };
+            if flow != Flow::Next || matches!(names[i], "v_writelane_b32" | "v_readlane_b32") {
+                continue 'loops;
+            }
+            let Ok(Some(e)) = effects(&list[i], &f, names[i], lanes, vgprs, m0_max.get(&list[i].offset).copied())
+            else {
+                effects_of.push((f, Vec::new(), Vec::new()));
+                continue;
+            };
+            effects_of.push((f, e.0, e.1));
+        }
+        let fx = |i: usize| &effects_of[i - h];
+        // v_readfirstlane_b32 sX, vI and the compare of the two that follows: (read, compare, X, I)
+        let mut pairs: Vec<(usize, usize, u8, u8)> = Vec::new();
+        for i in h..w {
+            if names[i] != "v_readfirstlane_b32" {
+                continue;
+            }
+            let Fields::Valu(v) = &fx(i).0 else { continue 'loops };
+            let (Some(Operand::Scalar { code: x, .. }), Some(Operand::Vector { reg: vi, .. })) = (v.dst, v.src.first())
+            else {
+                continue 'loops;
+            };
+            let vi = *vi;
+            let Some(c) = (i + 1..w).find(|&j| names[j].starts_with("v_cmpx_")) else { continue 'loops };
+            let Fields::Valu(cv) = &fx(c).0 else { continue 'loops };
+            let ops: Vec<&Operand> = cv.src.iter().collect();
+            let compares = matches!(names[c], "v_cmpx_eq_u32" | "v_cmpx_eq_i32")
+                && ops.len() == 2
+                && ops.iter().any(|o| matches!(o, Operand::Scalar { code, dwords: 1 } if *code == x))
+                && ops.iter().any(|o| matches!(o, Operand::Vector { reg, dwords: 1 } if *reg == vi));
+            // nothing between changes either
+            let touched = (i + 1..c).any(|j| fx(j).2.iter().any(|(r, _)| *r == Reg::S(x) || *r == Reg::V(vi)));
+            if !compares || touched || cv.abs != 0 || cv.neg != 0 || cv.sdwa.is_some() || cv.dpp.is_some() {
+                continue 'loops;
+            }
+            pairs.push((i, c, x, vi));
+        }
+        if pairs.is_empty() {
+            continue;
+        }
+        let exec = |r: &Reg| matches!(r, Reg::S(c) if *c == EXEC || *c == EXEC + 1);
+        for i in h..w {
+            if fx(i).2.iter().any(|(r, _)| exec(r)) && !pairs.iter().any(|p| p.1 == i) {
+                continue 'loops;
+            }
+        }
+        // The per-lane scalars: machine code -> per-lane code, through the body in order
+        let mut lane: HashMap<u8, u8> = HashMap::default();
+        let mut scc = false;
+        let mut next = LANE_SCALARS;
+        let mut renames: Vec<(usize, Vec<(u8, u8)>)> = Vec::new();
+        for i in h..w {
+            if pairs.iter().any(|p| p.1 == i) {
+                continue;
+            }
+            if let Some(p) = pairs.iter().find(|p| p.0 == i) {
+                if next >= LANE_SCALARS_END {
+                    continue 'loops;
+                }
+                let to = *lane.entry(p.2).or_insert_with(|| {
+                    next += 1;
+                    next - 1
+                });
+                renames.push((i, vec![(p.2, to)]));
+                continue;
+            }
+            let (fields, reads, writes) = fx(i);
+            let tainted_read = reads.iter().any(|(r, _)| match r {
+                Reg::S(c) => lane.contains_key(c),
+                Reg::Scc => scc,
+                _ => false,
+            });
+            if !tainted_read {
+                for (r, _) in writes {
+                    match r {
+                        Reg::S(c) => {
+                            lane.remove(c);
+                        }
+                        Reg::Scc => scc = false,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            // Scalars of both kinds under one code, or a per-lane value into EXEC, VCC or M0: leave the loop
+            let mut map: Vec<(u8, u8)> = Vec::new();
+            let mut fields = fields.clone();
+            let ops = scalar_operands(&mut fields);
+            let mut dst_codes: Vec<u8> = Vec::new();
+            for (r, _) in writes {
+                match r {
+                    Reg::S(c) if *c >= VCC => continue 'loops,
+                    Reg::S(c) => dst_codes.push(*c),
+                    _ => {}
+                }
+            }
+            for (r, _) in reads {
+                if let Reg::S(c) = r
+                    && !lane.contains_key(c)
+                    && dst_codes.contains(c)
+                {
+                    continue 'loops;
+                }
+            }
+            // sources: every dword of a range per lane, in consecutive codes, or none
+            for op in &ops {
+                let Operand::Scalar { code, dwords } = **op else { continue };
+                if dst_codes.contains(&code) {
+                    continue;
+                }
+                let mapped: Vec<Option<u8>> = (code..code + dwords).map(|c| lane.get(&c).copied()).collect();
+                if mapped.iter().all(Option::is_none) {
+                    continue;
+                }
+                let Some(first) = mapped[0] else { continue 'loops };
+                if mapped.iter().enumerate().any(|(k, m)| *m != Some(first + k as u8)) {
+                    continue 'loops;
+                }
+                map.push((code, first));
+            }
+            // destinations: kept codes when the range already has them, consecutive new ones otherwise
+            for op in &ops {
+                let Operand::Scalar { code, dwords } = **op else { continue };
+                if !dst_codes.contains(&code) || map.iter().any(|m| m.0 == code) {
+                    continue;
+                }
+                let kept: Vec<Option<u8>> = (code..code + dwords).map(|c| lane.get(&c).copied()).collect();
+                let first = match kept[0] {
+                    Some(f) if kept.iter().enumerate().all(|(k, m)| *m == Some(f + k as u8)) => f,
+                    _ => {
+                        if next + dwords > LANE_SCALARS_END {
+                            continue 'loops;
+                        }
+                        next += dwords;
+                        next - dwords
+                    }
+                };
+                for k in 0..dwords {
+                    lane.insert(code + k, first + k);
+                }
+                map.push((code, first));
+            }
+            scc = writes.iter().any(|(r, _)| *r == Reg::Scc);
+            renames.push((i, map));
+        }
+        // Images through a per-lane T# need the non-uniform form (not yet): such loops stay as they are
+        if renames.iter().any(|r| names[r.0].starts_with("image_") || names[r.0].starts_with("global_")
+            || names[r.0].starts_with("flat_") || names[r.0].starts_with("scratch_"))
+        {
+            continue;
+        }
+        if debug {
+            let users: Vec<&str> = renames.iter().map(|r| names[r.0]).collect();
+            eprintln!("waterfall at {:#x}..{:#x}: {} compare(s), per-lane: {users:?}", list[h].offset,
+                      list[b].offset, pairs.len());
+        }
+        for p in &pairs {
+            nops.push(p.1);
+        }
+        nops.push(b);
+        ands.push((w, rem));
+        out.extend(renames);
+    }
+    for i in nops {
+        list[i] = gfx10::Instruction::rewritten(list[i].offset, gfx10::Encoding::Sopp, 0, vec![NOP]);
+    }
+    for (i, rem) in ands {
+        // s_and_b32/b64 rem, rem, 0 (SOP2 0x0e/0x0f): rem and SCC as the console's last round leaves them
+        let op = 0x0e + u32::from(wave64);
+        let word = 0x8000_0000 | op << 23 | u32::from(rem) << 16 | 0x80 << 8 | u32::from(rem);
+        list[i] = gfx10::Instruction::rewritten(list[i].offset, gfx10::Encoding::Sop2, op as u16, vec![word]);
+    }
+    out.sort_unstable_by_key(|r| r.0);
+    out
 }
 
 fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<(Reg, Value)>) -> Result<(), ()> {

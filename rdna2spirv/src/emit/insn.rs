@@ -12,6 +12,17 @@ fn parked(code: u8) -> bool {
     (victory_shader::ir::PARKED..victory_shader::ir::PARKED_END).contains(&code)
 }
 
+/// A scalar a waterfall loop holds per lane (ir::waterfalls): each lane's own value, never made uniform
+pub(super) fn lane_scalar(code: u8) -> bool {
+    (victory_shader::ir::LANE_SCALARS..victory_shader::ir::LANE_SCALARS_END).contains(&code)
+}
+
+/// A descriptor operand in per-lane scalars: accessed by the emulation, which reads it lane by lane (the native
+/// operations take one descriptor for the wave)
+pub(super) fn lane_descriptor(op: &Operand) -> bool {
+    matches!(*op, Operand::Scalar { code, .. } if lane_scalar(code))
+}
+
 /// A register of the program: a machine scalar or a parked one, not one of the emitter's own values
 pub(super) fn program_scalar(code: u8) -> bool {
     code < 128 || parked(code)
@@ -23,11 +34,17 @@ pub(super) fn known_scalar(code: u8) -> bool {
     code < 106 || (108..=123).contains(&code) || parked(code)
 }
 
-/// The register code of dword `d` of a scalar operand at `code`: a machine code (0-127) or a parked scalar. A range
-/// never runs from one into the other: past 127 a machine operand is not a register.
+/// The register code of dword `d` of a scalar operand at `code`: a machine code (0-127), a parked scalar or a
+/// per-lane one. A range never runs from one kind into another: past 127 a machine operand is not a register.
 pub(super) fn scalar_dword(code: u8, d: u8) -> Option<u8> {
     let c = code.checked_add(d)?;
-    if code < victory_shader::ir::PARKED { (c <= 127).then_some(c) } else { (parked(code) && parked(c)).then_some(c) }
+    if code < victory_shader::ir::PARKED {
+        (c <= 127).then_some(c)
+    } else if lane_scalar(code) {
+        lane_scalar(c).then_some(c)
+    } else {
+        (parked(code) && parked(c)).then_some(c)
+    }
 }
 
 type R<T = ()> = Result<T, ()>;
@@ -1291,7 +1308,7 @@ fn s_buffer_load(
 ) -> R {
     // --native-buffers: the hardware s_buffer_load (bounds by the hardware), 4 dwords per call at most. Not where the
     // waves share memory: the scalar cache would not see the other waves' stores, the emulation's volatile loads do
-    if super::native_buffers() && l.emu.is_none() && !l.waves_share_memory {
+    if super::native_buffers() && l.emu.is_none() && !l.waves_share_memory && !lane_descriptor(base) {
         let desc = l.native_vsharp(base)?;
         // soffset and the immediate are each truncated to a dword before they are added, and a sum past 32 bits is
         // past every bound (cs_smem_bounds, cs_smem_stride_align, cs_smem_sconst_off: measured on gfx1030/gfx1036)
@@ -2760,8 +2777,12 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             l.write_v(&w, 0, r)
         }
         "v_readfirstlane_b32" => {
-            // The first lane in EXEC: the first where the guard holds
             let x = l.src_u(v, 0)?;
+            // A waterfall loop's read (ir::waterfalls): each lane takes its own value
+            if matches!(v.dst, Some(Operand::Scalar { code, .. }) if lane_scalar(code)) {
+                return l.write_dst(v.dst, 0, x);
+            }
+            // The first lane in EXEC: the first where the guard holds
             let r = match guard {
                 None => l.broadcast_first(x),
                 Some(g) => {

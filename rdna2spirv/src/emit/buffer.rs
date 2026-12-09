@@ -238,7 +238,8 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> Opt
             None => None,
         }
     };
-    if super::native_buffers() && l.emu.is_none() {
+    let lane_rsrc = matches!(&inst.fields, Fields::Buffer { rsrc, .. } if super::insn::lane_descriptor(rsrc));
+    if super::native_buffers() && l.emu.is_none() && !lane_rsrc {
         match native(l, inst, name, guard) {
             Ok(true) => return Some(Ok(())),
             Ok(false) => {}
