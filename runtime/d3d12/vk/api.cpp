@@ -1,6 +1,7 @@
 // The rt::d3d12 functions the rest of the runtime reaches the Vulkan device through (d3d12_com.h).
 #include "os/window.h"
 #include "d3d12/vk/device.h"
+#include "diag/gpu_markers.h"
 
 namespace rt::d3d12 {
 HRESULT create_vulkan_device(const VulkanDeviceInfo& info, REFIID riid, void** out) {
@@ -487,7 +488,12 @@ namespace vkd {
 HRESULT present_result(VkResult result) {
     if (result == VK_SUCCESS) return S_OK;
     BT_WARN("d3d12", "present failed (VkResult %d)\n", int(result));
-    if (result == VK_ERROR_DEVICE_LOST) return DXGI_ERROR_DEVICE_REMOVED;
+    if (result == VK_ERROR_DEVICE_LOST) {
+        // The device-loss report now: the title answers DEVICE_REMOVED with a debug break (game+0x2474607), which ends
+        // the process before a fence or submit of ours sees the loss
+        bootytrap::gpu_markers::report();
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     if (result == VK_ERROR_FORMAT_NOT_SUPPORTED) return DXGI_ERROR_UNSUPPORTED;
     return E_FAIL;
 }
