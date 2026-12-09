@@ -199,5 +199,24 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
      reservations land at 0x7f... (larp's top-down mmap), outside the 76 GiB GPU window, there are no slabs (they
      need Wine's alias patch) and the native main never registers XMem's GPU page source, so the GPU reads title
      addresses nothing maps. Next step: title memory natively.
+   - 6c-11 title memory natively:
+     - XMem's readers (mapped/written queries, DirectStorage page I/O, the GPU page source) are connected by
+       `title_device::connect_title_memory`, which both mains call; natively nobody did, so the window had no XMem
+       page source.
+     - Address-less reservations without `MEM_TOP_DOWN` go lowest first, as Wine places them
+       (`os/native/vm_low.cpp`, behind larp.h's `VirtualAlloc` and the `VirtualAlloc2` os/vm.h uses): larp's
+       `VirtualAlloc2` bounds, tried gap by gap between the mappings larp's table does not know (the title's images,
+       found in /proc/self/maps after `bt_host_load`). Title memory lands in the GPU window as under Wine.
+     - Slabs export a dma-buf (`VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf`), one fd per slab kept
+       for the process; a CPU alias is the range committed through larp (so its VirtualQuery agrees) and the dma-buf
+       mapped shared over it (`os::vm::map_file_over`), unmapped by private pages back and a decommit: what Wine's
+       patch 0002 does, without Wine. `bootytrap --self-test-slabs` checks it on the device (GTT and VRAM, two
+       aliases of one run) without submitting work.
+     - step6c11n: no GPU fault, but the title's lowest-first allocations filled the arena's first 4 GiB before the
+       device reserved its layer range (1 MiB left), the 38 MiB shader-visible descriptor heap was refused and the
+       title crashed on its uninitialised allocator (game+0x156c251). The layer range ([0xdfc00000, 0xffc00000), where
+       Wine runs had it by chance) is now reserved before the entry point on both builds and adopted by the arena.
+     - step6c11n2: no GPU fault; the 38 MiB descriptor heap on title slabs at its GPU address; save, store licence,
+       intro and into the loading screen (title textures in place) when the 60 s limit ended it.
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

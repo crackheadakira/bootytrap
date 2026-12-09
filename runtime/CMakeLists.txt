@@ -635,7 +635,7 @@ elseif(NOT WIN32)
                    platform/xgameruntime_gamesave.cpp platform/xgameruntime_store.cpp platform/xgameruntime_offline.cpp
                    platform/game_paths.cpp diag/diag_flow.cpp platform/gameinput.cpp platform/window_shim.cpp
                    os/window.cpp core/process.cpp platform/file_system.cpp platform/dstorage.cpp
-                   os/native/io_ring.cpp)
+                   os/native/io_ring.cpp os/native/vm_low.cpp)
     target_include_directories(bootytrap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(bootytrap PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(bootytrap PRIVATE bootytrap_host bootytrap_win32)

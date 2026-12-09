@@ -15,6 +15,8 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <sys/mman.h>
+
 #include "os/native/larp.h"
 #endif
 
@@ -169,6 +171,9 @@ using UnmapViewOfFile2Fn = BOOL(WINAPI*)(HANDLE, PVOID, ULONG);
 // VirtualAlloc2, MapViewOfFile3 and UnmapViewOfFile2 are Windows 10 1803 and later (Wine has them): looked up, so the
 // runtime still starts where they are missing and the callers fall back.
 inline VirtualAlloc2Fn virtual_alloc2() {
+#if !defined(_WIN32)
+    return &::rt::os::larp::VirtualAlloc2Low;  // lowest first when no address or bounds are given, as Wine places
+#endif
     static const auto fn = reinterpret_cast<VirtualAlloc2Fn>(reinterpret_cast<void*>(kernelbase("VirtualAlloc2")));
     return fn;
 }
@@ -256,6 +261,25 @@ inline void* reserve_aligned(std::size_t size, std::size_t alignment, Protect pr
 }
 
 inline bool decommit(void* at, std::size_t size) { return VirtualFree(at, size, MEM_DECOMMIT) != 0; }
+
+#if !defined(_WIN32)
+// Natively: [offset, offset + size) of a file (a title memory slab's dma-buf) mapped shared at `at`, inside one of our
+// reservations, any number of times: committed through larp first so its region table (VirtualQuery) agrees, then the
+// file over it, as patches/wine/0002 does inside Wine. Null when it fails.
+inline void* map_file_over(int fd, std::uint64_t offset, void* at, std::size_t size) {
+    if (!at || !size || VirtualAlloc(at, size, MEM_COMMIT, PAGE_READWRITE) != at) return nullptr;
+    void* const mapped = ::mmap(at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, off_t(offset));
+    if (mapped == at) return at;
+    VirtualFree(at, size, MEM_DECOMMIT);
+    return nullptr;
+}
+
+// Ends such a map: private zero pages back, then decommitted, so the range stays reserved
+inline bool unmap_file_over(void* at, std::size_t size) {
+    if (::mmap(at, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != at) return false;
+    return VirtualFree(at, size, MEM_DECOMMIT) != 0;
+}
+#endif
 
 // The whole reservation that starts at `base`.
 inline bool release(void* base) { return VirtualFree(base, 0, MEM_RELEASE) != 0; }

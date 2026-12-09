@@ -26,7 +26,12 @@ Fn function(const char* dll, const char* name) {
         return larp_fn_ Args;                                                                                          \
     }
 
-RT_LARP_FN("kernel32.dll", LPVOID, VirtualAlloc, nullptr, (LPVOID a, SIZE_T s, DWORD t, DWORD p), (a, s, t, p))
+// larp's own VirtualAlloc; the os/ backends call VirtualAlloc below, which places lowest first
+inline LPVOID HostVirtualAlloc(LPVOID a, SIZE_T s, DWORD t, DWORD p) {
+    using Fn = LPVOID(__attribute__((ms_abi)) *)(LPVOID, SIZE_T, DWORD, DWORD);
+    static const Fn fn = function<Fn>("kernel32.dll", "VirtualAlloc");
+    return fn ? fn(a, s, t, p) : nullptr;
+}
 RT_LARP_FN("kernel32.dll", BOOL, VirtualFree, 0, (LPVOID a, SIZE_T s, DWORD t), (a, s, t))
 RT_LARP_FN("kernel32.dll", BOOL, VirtualProtect, 0, (LPVOID a, SIZE_T s, DWORD p, PDWORD old), (a, s, p, old))
 RT_LARP_FN("kernel32.dll", SIZE_T, VirtualQuery, 0, (LPCVOID a, PMEMORY_BASIC_INFORMATION m, SIZE_T n), (a, m, n))
@@ -139,5 +144,22 @@ RT_LARP_FN("kernel32.dll", BOOL, MoveFileExW, 0, (LPCWSTR from, LPCWSTR to, DWOR
 RT_LARP_FN("kernel32.dll", BOOL, SetFileAttributesW, 0, (LPCWSTR n, DWORD a), (n, a))
 
 #undef RT_LARP_FN
+
+// Wine's placement natively (os/native/vm_low.cpp). Windows and Wine give an address-less reservation without
+// MEM_TOP_DOWN the lowest free range; larp gives Linux's mmap choice, at the top (0x7f...). Title memory the GPU reads
+// must lie in the GPU window (console VA 0 up, d3d12/vk/device_state.h Window), so these place lowest first, as Wine
+// does, through larp's VirtualAlloc2 bounds, gap by gap between the mappings larp does not know (the title's images).
+// Everything else (a given address, MEM_TOP_DOWN, explicit bounds) is larp's as asked.
+using VirtualAlloc2Fn = PVOID(__attribute__((ms_abi)) *)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*,
+                                                         ULONG);
+PVOID __attribute__((ms_abi)) VirtualAlloc2Low(HANDLE process, PVOID at, SIZE_T size, ULONG type, ULONG protect,
+                                               MEM_EXTENDED_PARAMETER* parameters, ULONG count);
+// The title's images are mapped (larp-loader, outside larp's region table): the gaps are found again on the next call
+void note_images_mapped();
+inline LPVOID VirtualAlloc(LPVOID at, SIZE_T size, DWORD type, DWORD protect) {
+    if (!at && (type & MEM_RESERVE) && !(type & MEM_TOP_DOWN))
+        return VirtualAlloc2Low(nullptr, nullptr, size, type, protect, nullptr, 0);
+    return HostVirtualAlloc(at, size, type, protect);
+}
 
 }  // namespace rt::os::larp

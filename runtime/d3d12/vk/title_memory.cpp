@@ -748,11 +748,18 @@ void slab_selftest() {
 }
 
 void init_slabs(const VulkanDeviceInfo& info) {
+#if defined(_WIN32)
     if (!info.external_memory_win32 || !info.map_memory_placed) {
         BT_INFO("title memory", "no slabs: VK_KHR_external_memory_win32 %s, map_memory_placed %s\n",
                 info.external_memory_win32 ? "yes" : "no", info.map_memory_placed ? "yes" : "no");
         return;
     }
+#else
+    if (!info.external_memory_dma_buf) {
+        BT_INFO("title memory", "no slabs: no VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf\n");
+        return;
+    }
+#endif
     const auto get = reinterpret_cast<PFN_vkGetDeviceProcAddr>(info.get_instance_proc(info.instance, "vkGetDeviceProcAddr"));
     const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
         info.get_instance_proc(info.instance, "vkGetPhysicalDeviceMemoryProperties"));

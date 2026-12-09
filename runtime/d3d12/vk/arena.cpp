@@ -4,6 +4,7 @@
 #include "memory/readable.h"
 #include "diag/copy_ledger.h"
 #include "diag/submit_timeline.h"
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -831,9 +832,27 @@ bool DeviceState::arena_reserve(VkDeviceSize start, VkDeviceSize bytes) {
     return true;
 }
 
+namespace {
+constexpr VkDeviceSize kEarlyLayerBytes = VkDeviceSize(512) << 20;
+constexpr VkDeviceSize kEarlyLayerAt = DeviceState::Window::kBuffer - kEarlyLayerBytes;  // [0xdfc00000, 0xffc00000)
+std::atomic<bool> g_early_layer{false};
+}  // namespace
+
 void DeviceState::reserve_runtime_blocks(VkDeviceSize want) {
     constexpr VkDeviceSize kGranule = 64 * 1024;
     VkDeviceSize got = 0;
+    // The block reserved before the title ran (reserve_layer_range_before_title), when it is inside this arena
+    if (g_early_layer.exchange(false)) {
+        if (kEarlyLayerAt + kEarlyLayerBytes <= arena.size && want >= kEarlyLayerBytes) {
+            arena.runtime.push_back({kEarlyLayerAt, kEarlyLayerBytes});
+            arena.free[kEarlyLayerAt] = kEarlyLayerBytes;
+            got = kEarlyLayerBytes;
+            BT_INFO("d3d12", "GPU address arena: layer range [0x%llx, 0x%llx), reserved before the title ran\n",
+                    (unsigned long long)kEarlyLayerAt, (unsigned long long)(kEarlyLayerAt + kEarlyLayerBytes));
+        } else {
+            rt::os::vm::release(reinterpret_cast<void*>(kEarlyLayerAt));
+        }
+    }
     std::vector<std::pair<VkDeviceSize, VkDeviceSize>> free_regions;
     for (VkDeviceSize at = kArenaReserved; at < arena.size;) {
         const auto region = rt::os::vm::query(reinterpret_cast<void*>(at));
@@ -1109,4 +1128,17 @@ void DeviceState::pool_release(const PoolAllocation& a) const {
         }
 }
 }  // namespace vkd
+
+void reserve_layer_range_before_title() {
+    using vkd::kEarlyLayerAt;
+    using vkd::kEarlyLayerBytes;
+    if (rt::os::vm::reserve(reinterpret_cast<void*>(kEarlyLayerAt), kEarlyLayerBytes) ==
+        reinterpret_cast<void*>(kEarlyLayerAt)) {
+        vkd::g_early_layer.store(true);
+    } else {
+        BT_WARN("d3d12", "GPU address arena: [0x%llx, 0x%llx) is taken before the title ran; the layer range is found "
+                "when the device is made\n", (unsigned long long)kEarlyLayerAt,
+                (unsigned long long)(kEarlyLayerAt + kEarlyLayerBytes));
+    }
+}
 }  // namespace rt::d3d12

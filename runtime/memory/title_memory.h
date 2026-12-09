@@ -22,14 +22,16 @@
 #include <vector>
 
 #include "core/overlay_stats.h"
+#include "os/vm.h"
 
 namespace bootytrap::title_memory {
 
 constexpr VkDeviceSize kPage = 0x10000;
 constexpr VkDeviceSize kSlabBytes = VkDeviceSize(256) << 20;
 
-// patches/wine/0002: chained to VkMemoryMapInfoKHR / VkMemoryUnmapInfoKHR, maps [offset, offset + size) of exportable
-// memory at `address` (any number of times) or unmaps the alias there
+// Under Wine, patches/wine/0002: chained to VkMemoryMapInfoKHR / VkMemoryUnmapInfoKHR, maps [offset, offset + size)
+// of exportable memory at `address` (any number of times) or unmaps the alias there. Natively the slab's dma-buf is
+// mapped directly (os::vm::map_file_over).
 constexpr VkStructureType kAliasInfoType = static_cast<VkStructureType>(0x42545401);
 struct AliasInfo {
     VkStructureType sType = kAliasInfoType;
@@ -58,10 +60,16 @@ public:
 #define BOOTYTRAP_SLAB_FN(name) name##_ = reinterpret_cast<PFN_##name>(get(device, #name))
         BOOTYTRAP_SLAB_FN(vkAllocateMemory);
         BOOTYTRAP_SLAB_FN(vkFreeMemory);
+#if defined(_WIN32)
         BOOTYTRAP_SLAB_FN(vkMapMemory2KHR);
         BOOTYTRAP_SLAB_FN(vkUnmapMemory2KHR);
+        if (!vkMapMemory2KHR_ || !vkUnmapMemory2KHR_) return false;
+#else
+        BOOTYTRAP_SLAB_FN(vkGetMemoryFdKHR);
+        if (!vkGetMemoryFdKHR_) return false;
+#endif
 #undef BOOTYTRAP_SLAB_FN
-        if (!vkAllocateMemory_ || !vkFreeMemory_ || !vkMapMemory2KHR_ || !vkUnmapMemory2KHR_) return false;
+        if (!vkAllocateMemory_ || !vkFreeMemory_) return false;
         const auto find = [&](VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid) {
             for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
                 const VkMemoryPropertyFlags f = memory.memoryTypes[i].propertyFlags;
@@ -104,13 +112,27 @@ public:
         }
         const VkDeviceSize size = bytes > kSlabBytes ? bytes : kSlabBytes;
         VkExportMemoryAllocateInfo exportable{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+#if defined(_WIN32)
         exportable.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
+#else
+        exportable.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+#endif
         VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &exportable};
         info.allocationSize = size;
         info.memoryTypeIndex = type_[int(placement)];
         VkDeviceMemory memory = VK_NULL_HANDLE;
         if (vkAllocateMemory_(device_, &info, nullptr, &memory) != VK_SUCCESS) return std::nullopt;
         Slab s{memory, size, placement, {}};
+#if !defined(_WIN32)
+        // Natively the slab's dma-buf, kept for the process: every CPU alias is a shared map of it (map below)
+        VkMemoryGetFdInfoKHR get{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+        get.memory = memory;
+        get.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        if (vkGetMemoryFdKHR_(device_, &get, &s.fd) != VK_SUCCESS) {
+            vkFreeMemory_(device_, memory, nullptr);
+            return std::nullopt;
+        }
+#endif
         if (size > bytes) s.free[bytes] = size - bytes;
         slabs_.push_back(std::move(s));
         allocated_[int(placement)] += size;
@@ -138,6 +160,10 @@ public:
 
     // CPU alias of [offset, offset + bytes) of the run at `address` (64 KiB aligned): null when it fails
     void* map(const Pages& pages, VkDeviceSize offset, VkDeviceSize bytes, void* address) const {
+#if !defined(_WIN32)
+        const int fd = fd_of(pages.memory);
+        return fd < 0 ? nullptr : rt::os::vm::map_file_over(fd, pages.offset + offset, address, bytes);
+#endif
         AliasInfo alias;
         alias.address = address;
         alias.offset = pages.offset + offset;
@@ -151,6 +177,10 @@ public:
 
     // Ends the alias at `address`; the range stays reserved
     bool unmap(VkDeviceMemory memory, void* address, VkDeviceSize bytes) const {
+#if !defined(_WIN32)
+        (void)memory;
+        return rt::os::vm::unmap_file_over(address, bytes);
+#endif
         AliasInfo alias;
         alias.address = address;
         alias.size = bytes;
@@ -177,12 +207,23 @@ private:
         VkDeviceSize size;
         Placement placement;
         std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> bytes
+        int fd = -1;                                // natively: the slab's dma-buf
     };
+
+    int fd_of(VkDeviceMemory memory) const {
+        std::lock_guard lock(mutex_);
+        for (const Slab& s : slabs_)
+            if (s.memory == memory) return s.fd;
+        return -1;
+    }
     VkDevice device_ = VK_NULL_HANDLE;
     PFN_vkAllocateMemory vkAllocateMemory_ = nullptr;
     PFN_vkFreeMemory vkFreeMemory_ = nullptr;
     PFN_vkMapMemory2KHR vkMapMemory2KHR_ = nullptr;
     PFN_vkUnmapMemory2KHR vkUnmapMemory2KHR_ = nullptr;
+#if !defined(_WIN32)
+    PFN_vkGetMemoryFdKHR vkGetMemoryFdKHR_ = nullptr;
+#endif
     std::uint32_t type_[2] = {~0u, ~0u};
     mutable std::mutex mutex_;
     std::vector<Slab> slabs_;

@@ -13,6 +13,10 @@ namespace rt::title_device {
 // `hooks` is the export's address (null: the title has none), `module` its executable's name for the log.
 void place_heaps_through(void* const* hooks, const char* module);
 
+// XMem (memory/xmem.cpp) to its readers: the mapped-range and written queries, DirectStorage's page I/O and written
+// ranges, and the D3D12 layer's GPU page source (the window binds title pages as XMem maps them). First thing in main.
+void connect_title_memory();
+
 // The title commits GPU-visible memory before it creates its device: the Vulkan device it will get is made now, so
 // title memory can live in GPU memory slabs from the first allocation (docs/sparse_gpu_va.md).
 void make_before_entry();

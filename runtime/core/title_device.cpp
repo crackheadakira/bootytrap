@@ -7,7 +7,21 @@
 #include "core/log.h"
 #include "d3d12/com/d3d12_com.h"
 #include "d3d12/xs/d3d12_xs_device.h"
+#include "memory/readable.h"
 #include "memory/xmem_gpu.h"
+
+namespace rt::xmem {
+int range_mapped(std::uint64_t va, std::uint64_t size);
+bool title_written(std::uint64_t va, std::uint64_t size);
+bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write);
+void note_va_written(std::uint64_t va, std::size_t size);
+}  // namespace rt::xmem
+namespace rt::dstorage {
+using PagesIo = bool (*)(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write);
+void set_pages_io(PagesIo io);
+using VaWritten = void (*)(std::uint64_t va, std::size_t size);
+void set_va_written(VaWritten written);
+}  // namespace rt::dstorage
 
 namespace rt::title_device {
 namespace {
@@ -40,7 +54,18 @@ void place_heaps_through(void* const* hooks, const char* module) {
                  "memory from its XMemAlloc hook\n", module);
 }
 
+void connect_title_memory() {
+    rt::memory::set_mapped_query(&rt::xmem::range_mapped);
+    rt::d3d12::set_written_query(&rt::xmem::title_written);
+    rt::dstorage::set_pages_io(&rt::xmem::pages_io);
+    rt::dstorage::set_va_written(&rt::xmem::note_va_written);
+    rt::d3d12_xs::set_gpu_pages({&rt::xmem::take_gpu_events, &rt::xmem::section_view, &rt::xmem::backing,
+                                 &rt::xmem::take_gpu_written, &rt::xmem::slab_backed, &rt::xmem::pool_gpu_map,
+                                 &rt::xmem::pool_gpu_unmap, &rt::xmem::move_slab_run_to_gtt});
+}
+
 void make_before_entry() {
+    rt::d3d12::reserve_layer_range_before_title();
     if (FAILED(rt::d3d12::create_vulkan_core(rt::d3d12::QueueTestSettings::apply)))
         std::fprintf(stderr, "warning: the Vulkan device could not be made at startup\n");
     else if (const rt::xmem::TitleSlabs slabs = rt::d3d12::title_slab_api(); slabs.allocate)

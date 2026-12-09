@@ -2,6 +2,7 @@
 //
 //   bootytrap --run <exe> [--game-dir DIR] [--cache DIR] [--execute] [--return-zero]
 //   bootytrap --self-test-os
+//   bootytrap --self-test-slabs
 //
 // Without --execute it maps the executable and the DLLs it ships, binds every import (Bootytrap's shims first, then
 // larp-win32-linux, then the title's DLLs) and prints what is missing: the list the native port works through.
@@ -24,6 +25,9 @@
 #include "d3d12/xs/d3d12_xs_rootsig.h"
 #include "core/process_shim.h"
 #include "core/title_device.h"
+#include "d3d12/com/d3d12_com.h"
+#include "memory/xmem_gpu.h"
+#include "os/native/larp.h"
 #include "os/text.h"
 #include "platform/file_system.h"
 #include "os/file.h"
@@ -231,6 +235,68 @@ int self_test_os() {
     rt::d3d12_xs::dxbc_checksum(blob.data(), blob.size(), hash);
     check("  the container's checksum is its contents'",
           blob.size() > 20 && std::memcmp(blob.data() + 4, hash, 16) == 0);
+    {
+        // Address-less reservations lowest first, as Wine places them (os/native/vm_low.cpp): title memory must land in
+        // the GPU window (console VA 0 to 76 GiB); top-down ones stay where Linux puts them
+        void* const low = vm::reserve(nullptr, 1 << 20);
+        void* const high = vm::reserve(nullptr, 1 << 20, {.top_down = true});
+        check("address-less reservations lowest first (in the GPU window)",
+              low && reinterpret_cast<std::uintptr_t>(low) < (std::uintptr_t(76) << 30));
+        check("  top-down ones high", high && reinterpret_cast<std::uintptr_t>(high) > (std::uintptr_t(1) << 40));
+        if (low) vm::release(low);
+        if (high) vm::release(high);
+    }
+    std::printf("[self-test] %s\n", failed ? "FAILED" : "all ok");
+    return failed ? 1 : 0;
+}
+
+// --self-test-slabs: the title memory slabs natively, on the GPU device but without submitting work. One run of slab
+// pages mapped at two reserved addresses (the title's CPU aliases of one physical page), written through one and read
+// through the other; larp's VirtualQuery sees each alias committed, and reserved again after its unmap.
+int self_test_slabs() {
+    namespace vm = rt::os::vm;
+    int failed = 0;
+    const auto check = [&](const char* what, bool ok) {
+        std::printf("[self-test] %-60s %s\n", what, ok ? "ok" : "FAILED");
+        failed += !ok;
+    };
+    rt::title_device::make_before_entry();
+    const rt::xmem::TitleSlabs slabs = rt::d3d12::title_slab_api();
+    check("slabs ready on the device (dma-buf export)", slabs.allocate != nullptr);
+    const auto layer = vm::query(reinterpret_cast<void*>(0xdfc00000));
+    check("the arena's layer range held before the title runs",
+          layer && layer->state == vm::State::reserved && layer->allocation_base == 0xdfc00000);
+    if (!slabs.allocate) return 1;
+    for (const auto placement : {rt::xmem::SlabPlacement::gtt, rt::xmem::SlabPlacement::vram}) {
+        const bool gtt = placement == rt::xmem::SlabPlacement::gtt;
+        constexpr std::size_t kBytes = 4 << 20;
+        rt::xmem::SlabRun run;
+        const bool got = slabs.allocate(placement, kBytes, run);
+        check(gtt ? "GTT: a run of 4 MiB" : "VRAM: a run of 4 MiB", got);
+        if (!got) continue;
+        auto* a = static_cast<std::uint8_t*>(vm::reserve(nullptr, kBytes));
+        auto* b = static_cast<std::uint8_t*>(vm::reserve(nullptr, kBytes));
+        const bool mapped = a && b && slabs.map(run, a) && slabs.map(run, b);
+        check("  mapped at two reserved addresses", mapped);
+        if (mapped) {
+            const auto committed = [](void* at) {
+                const auto r = vm::query(at);
+                return r && r->state == vm::State::committed;
+            };
+            check("  both committed for larp's VirtualQuery", committed(a) && committed(b + kBytes - 1));
+            for (std::size_t i = 0; i < kBytes; i += 4096) a[i] = std::uint8_t(i >> 12);
+            bool same = true;
+            for (std::size_t i = 0; i < kBytes; i += 4096) same &= b[i] == std::uint8_t(i >> 12);
+            b[kBytes - 1] = 0x5a;
+            check("  written through one, read through the other", same && a[kBytes - 1] == 0x5a);
+            const bool unmapped = slabs.unmap(run.memory, a, kBytes) && slabs.unmap(run.memory, b, kBytes);
+            const auto r = vm::query(a);
+            check("  unmapped: reserved again", unmapped && r && r->state == vm::State::reserved);
+        }
+        if (a) vm::release(a);
+        if (b) vm::release(b);
+        slabs.free(run);
+    }
     std::printf("[self-test] %s\n", failed ? "FAILED" : "all ok");
     return failed ? 1 : 0;
 }
@@ -247,6 +313,7 @@ int main(int argc, char** argv) {
     std::filesystem::path exe, game_dir, overlay_dir, cache_dir;
     bool execute = false, trap = true;
     if (argc == 2 && std::string(argv[1]) == "--self-test-os") return self_test_os();
+    if (argc == 2 && std::string(argv[1]) == "--self-test-slabs") return self_test_slabs();
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--run" && i + 1 < argc) exe = argv[++i];
@@ -267,9 +334,12 @@ int main(int argc, char** argv) {
     rt::process::set_command_line(rt::os::wide(exe.filename().string()), {});
     if (cache_dir.empty()) cache_dir = std::filesystem::temp_directory_path() / "bootytrap-native";
 
+    rt::title_device::connect_title_memory();
     bt_host_set_shims(&find_shim);
     bt_audio_set_win32(&bt_host_win32);  // XApu's result events are larp's, which the title waits on
     if (!bt_host_load(exe.c_str(), game_dir.c_str(), cache_dir.c_str())) return 1;
+    rt::os::larp::note_images_mapped();
+    rt::os::larp::note_images_mapped();
     const std::int64_t missing = bt_host_bind(trap ? 1 : 0);
     if (missing < 0) return 1;
     std::printf("[native] %lld imports served by nobody\n", static_cast<long long>(missing));

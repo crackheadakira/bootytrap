@@ -179,6 +179,9 @@ struct VulkanDeviceInfo {
     // VK_KHR_external_memory_win32: exportable memory, which patches/wine/0002 maps at several CPU addresses (the
     // title memory slabs, title_memory.h)
     bool external_memory_win32 = false;
+    // Natively, VK_KHR_external_memory_fd + VK_EXT_external_memory_dma_buf: the slabs' dma-bufs, mapped at the title's
+    // CPU addresses directly (os::vm::map_file_over), as patches/wine/0002 does inside Wine
+    bool external_memory_dma_buf = false;
     // Optional VK_KHR_acceleration_structure + VK_KHR_deferred_host_operations + VK_KHR_ray_query are enabled:
     // GetRaytracingAccelerationStructurePrebuildInfo and BuildRaytracingAccelerationStructure (BLAS + TLAS) work.
     bool ray_tracing = false;
@@ -233,6 +236,12 @@ enum class QueueTestSettings { apply, ignore };
 // runtime does it at startup so the title's GPU memory slabs (title_memory.h) have a device before D3D12XboxCreateDevice.
 // The first standalone device adopts it. vulkan_core_info: null until made.
 HRESULT create_vulkan_core(QueueTestSettings queue_test_settings);
+
+// The GPU address arena's layer range (DeviceState::reserve_runtime_blocks), reserved before the title runs: the top
+// 512 MiB of the arena's 4 GiB, which the device adopts when it makes its arena. Made later, the range would be
+// whatever the title's own allocations left below 4 GiB: under Wine they happened to leave this block, natively (its
+// placement lowest first, os/native/vm_low.cpp) they fill all of it (step6c11n: 1 MiB, the descriptor heap refused).
+void reserve_layer_range_before_title();
 const VulkanDeviceInfo* vulkan_core_info();
 // The title memory slabs on the startup core's device (title_memory.h); null without one, or without
 // VK_KHR_external_memory_win32 and VK_EXT_map_memory_placed.
