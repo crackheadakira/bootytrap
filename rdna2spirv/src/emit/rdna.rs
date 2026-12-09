@@ -1,5 +1,6 @@
 // Native compute scalar state after SPIR-V control flow has been emitted.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use victory_shader::hash::{HashMap, HashSet};
 
 use crate::spirv::{builder::Id, enums::Op};
 
@@ -91,7 +92,7 @@ impl ScalarProof {
 
     fn simplify_once(&self, code: &mut Vec<u32>, uniform: &State, registers: &HashSet<Id>) -> bool {
         let mut blocks: Vec<Block> = Vec::new();
-        let mut labels = HashMap::new();
+        let mut labels = HashMap::default();
         for (offset, inst) in instructions(code, 0, code.len()) {
             if is(inst, Op::Label) {
                 if let Some(previous) = blocks.last_mut() {
@@ -116,7 +117,7 @@ impl ScalarProof {
             }
         }
         let mut incoming = vec![None; blocks.len()];
-        incoming[0] = Some(State::new());
+        incoming[0] = Some(State::default());
         let mut queue = VecDeque::from([0]);
         while let Some(index) = queue.pop_front() {
             let block = &blocks[index];
@@ -139,8 +140,8 @@ impl ScalarProof {
             }
         }
 
-        let mut replace = HashMap::new();
-        let mut drop_loads = HashSet::new();
+        let mut replace = HashMap::default();
+        let mut drop_loads = HashSet::default();
         for (block, state) in blocks.iter().zip(incoming) {
             let Some(mut state) = state else { continue };
             for (offset, inst) in instructions(code, block.start, block.end) {

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use victory_shader::hash::{HashMap, HashSet};
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{EXEC, Program, Reg, VCC, Value};
@@ -23,7 +23,7 @@ fn uniform_join(p: &Program, st: &Structured, b: usize, scalar_cmp: &HashSet<Val
 
 // Compare results whose operands are all scalars or constants
 fn scalar_compares(p: &Program) -> HashSet<Value> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
         let Fields::Valu(v) = &inst.fields else {
             continue;
@@ -46,7 +46,7 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
     let is_mask = |v: Value| {
         st.masks.contains_key(&v) || st.highs.contains_key(&v) || st.other.contains_key(&v)
     };
-    let mut out: HashMap<usize, Vec<Reg>> = HashMap::new();
+    let mut out: HashMap<usize, Vec<Reg>> = HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         if uniform_join(p, st, b, &scalar_cmp) {
             continue;
@@ -83,7 +83,7 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
 /// copy stands for all (cap4 meshlet culler: a wave lost every meshlet when lane 0 was culled)
 pub fn mask_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<(Value, Reg)>> {
     let scalar_cmp = scalar_compares(p);
-    let mut out: HashMap<usize, Vec<(Value, Reg)>> = HashMap::new();
+    let mut out: HashMap<usize, Vec<(Value, Reg)>> = HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
         // A ballot sees only the lanes at the join: at a forward join a lane not there is not in EXEC there, but at a
         // loop header the lanes that already left are elsewhere and would drop out of the loop's carried masks
@@ -134,7 +134,7 @@ pub fn mask_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<(Value, Re
 /// values of the last iteration any lane ran
 pub fn divergent_loops(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
     let scalar_cmp = scalar_compares(p);
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for h in 0..p.blocks.len() {
         let Some(latch) = p.blocks[h].preds.iter().copied().filter(|&q| q >= h).max() else {
             continue;

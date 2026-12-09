@@ -92,7 +92,7 @@ struct Env {
 // tiling gives the same value on the GPU and here (by T# base address: extent, and the texel as the shader reads it)
 #[derive(Clone, Default)]
 struct SynthImages {
-    by_base: std::collections::HashMap<u64, usize>,
+    by_base: victory_shader::hash::HashMap<u64, usize>,
     entries: Vec<([u32; 3], [u32; 4])>,
 }
 

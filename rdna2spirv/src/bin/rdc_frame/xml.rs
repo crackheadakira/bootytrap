@@ -1,6 +1,6 @@
 // Reading a RenderDoc XML export chunk by chunk, and its buffers from the zip next to it
 
-use std::collections::HashSet;
+use victory_shader::hash::HashSet;
 use std::fs;
 use std::io::BufReader;
 use std::path::Path;

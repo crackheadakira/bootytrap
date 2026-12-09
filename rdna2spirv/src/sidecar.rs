@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use victory_shader::hash::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -41,11 +41,11 @@ pub fn root_of(path: &str) -> PathBuf {
 pub fn stage_of(name: &str, path: &str) -> String {
     // Per index.json: one process (the launcher) translates several corpora, each with its own index
     static STAGES: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, String>>>> = OnceLock::new();
-    let lock = STAGES.get_or_init(|| Mutex::new(HashMap::new()));
+    let lock = STAGES.get_or_init(|| Mutex::new(HashMap::default()));
     let mut guard = lock.lock().unwrap();
     let idx = root_of(path).join("index.json");
     let stages = guard.entry(idx.clone()).or_insert_with(|| {
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         let entries = std::fs::read_to_string(&idx)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use victory_shader::hash::HashMap;
 use std::path::Path;
 use std::process::Command;
 

@@ -2,7 +2,7 @@
 // recorded for it (push constants, set 0, memory and images as the frame had them by then, plus what the dispatches
 // run before it wrote). Writes of dispatches not run are missing: the report says what each run wrote.
 
-use std::collections::HashMap;
+use victory_shader::hash::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -85,7 +85,7 @@ pub fn bind_set0(
     set0: u64,
 ) -> HashMap<(u32, u32), u64> {
     images.set_descriptor_set(set0);
-    let mut buffers = HashMap::new();
+    let mut buffers = HashMap::default();
     store.bound.lock().unwrap().clear();
     if let Some(layout) = frame
         .set_layout
@@ -275,7 +275,7 @@ fn load_state(path: &Path, images: &Images) -> Result<(u64, HashMap<u64, u32>), 
     let last = u64_at(8);
     let n = u64_at(16) as usize;
     let mut i = 24;
-    let mut mem = HashMap::with_capacity(n);
+    let mut mem = HashMap::with_capacity_and_hasher(n, Default::default());
     for _ in 0..n {
         mem.insert(
             u64_at(i),
@@ -377,7 +377,7 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
     let images = Arc::new(Images::new(store.clone(), 0));
     let (mut last, memory) = match &o.load {
         Some(p) => load_state(p, &images)?,
-        None => (0, HashMap::new()),
+        None => (0, HashMap::default()),
     };
     let gpu = Arc::new(SharedMemory::from_map(memory));
     #[cfg(feature = "gpu")]
@@ -1447,7 +1447,7 @@ pub fn fspx_name(shaders: &Path, spirv: &[u32]) -> Option<String> {
     FSPX_NAMES.with(|n| {
         let mut n = n.borrow_mut();
         let map = n.get_or_insert_with(|| {
-            let mut m = HashMap::new();
+            let mut m = HashMap::default();
             let dirs = [
                 Some(shaders.join("spirv/fspx")),
                 std::env::var("RDC_SPIRV_OVERRIDE").ok().map(PathBuf::from),
@@ -1489,12 +1489,12 @@ fn event_shader_names(xml: &Path, shaders: &Path) -> HashMap<u64, String> {
         }
     }
     let Some(parent) = xml.parent() else {
-        return HashMap::new();
+        return HashMap::default();
     };
     let Ok(events) = std::fs::read_to_string(parent.join("events.tsv")) else {
-        return HashMap::new();
+        return HashMap::default();
     };
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for line in events.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
         let (Some(at), Some(label)) = (fields.first(), fields.last()) else {

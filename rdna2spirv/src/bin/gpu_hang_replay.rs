@@ -7,7 +7,8 @@
 // and the whole workgroup runs in the SPIR-V interpreter. The report: steps per wave, the hottest blocks (a loop
 // that never ends tops them), and every read outside the dumped ranges by console VA page.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use victory_shader::hash::HashMap;
 use std::process::ExitCode;
 
 use rdna2spirv::interp::{Config, Module, Run};
@@ -29,7 +30,7 @@ fn hex(s: &str) -> Result<u64, String> {
 fn read_dump(dir: &str) -> Result<Dump, String> {
     let text = std::fs::read_to_string(format!("{dir}/dispatch.txt"))
         .map_err(|e| format!("dispatch.txt: {e}"))?;
-    let mut info: HashMap<&str, &str> = HashMap::new();
+    let mut info: HashMap<&str, &str> = HashMap::default();
     let mut ranges = Vec::new();
     let mut buffers = Vec::new();
     for line in text.lines() {
@@ -166,7 +167,7 @@ fn replay(
     let size = local_size(&words).ok_or("no LocalSize")?;
     let threads = size[0] * size[1] * size[2];
 
-    let mut memory = HashMap::new();
+    let mut memory = HashMap::default();
     for (va, _, name) in &dump.ranges {
         if va % 4 != 0 {
             continue;

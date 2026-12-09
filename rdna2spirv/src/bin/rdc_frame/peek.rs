@@ -321,7 +321,7 @@ pub fn list_images(xml: PathBuf, min_width: u32) -> Result<(), String> {
 // the draws rendering into an image (colour or depth attachment), by chunk, with their pipeline's modules
 pub fn writers(xml: PathBuf, id: u64) -> Result<(), String> {
     let frame = Frame::read(&xml);
-    let names: std::collections::HashMap<u64, String> = std::fs::read_to_string(
+    let names: victory_shader::hash::HashMap<u64, String> = std::fs::read_to_string(
         xml.parent()
             .unwrap_or(std::path::Path::new("."))
             .join("frame_events.tsv"),

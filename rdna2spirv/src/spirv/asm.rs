@@ -2,7 +2,7 @@
 //! errors included). The literal rules follow SPIRV-Tools; the parsing of numbers follows Python's `int(tok, 0)` and
 //! `float(tok)`, which the Python assembler used.
 
-use std::collections::{HashMap, HashSet};
+use victory_shader::hash::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use super::pynum::{self, PyInt};
@@ -91,7 +91,7 @@ fn grammar() -> &'static Grammar {
     static GRAMMAR: OnceLock<Grammar> = OnceLock::new();
     GRAMMAR.get_or_init(|| {
         let insns: HashMap<_, _> = INSTRUCTIONS.iter().map(|i| (i.name, i)).collect();
-        let mut pure = HashMap::new();
+        let mut pure = HashMap::default();
         for i in INSTRUCTIONS.iter() {
             if i.name == "OpSwitch" || i.name == "OpExtInst" {
                 continue;
@@ -641,13 +641,13 @@ pub fn assemble(text: &str, target_env: &str) -> Result<Vec<u8>> {
     let g = grammar();
     let mut a = Assembler {
         g,
-        sym_to_id: HashMap::new(),
+        sym_to_id: HashMap::default(),
         next_id: 1,
-        type_info: HashMap::new(),
-        ext_imports: HashMap::new(),
+        type_info: HashMap::default(),
+        ext_imports: HashMap::default(),
     };
-    let mut defined_types: HashSet<&str> = HashSet::new();
-    let mut id_to_type: HashMap<u32, u32> = HashMap::new();
+    let mut defined_types: HashSet<&str> = HashSet::default();
+    let mut id_to_type: HashMap<u32, u32> = HashMap::default();
     let track_switch_types = text.contains("OpSwitch");
     let mut words: Vec<u32> = vec![SPIRV_MAGIC, version, 0, 0, 0];
 

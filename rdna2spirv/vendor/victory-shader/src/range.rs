@@ -16,7 +16,7 @@
 //! signed compares, what a relative move writes) is unbounded, and a move
 //! with an unbounded index keeps today's range.
 
-use std::collections::{HashMap, HashSet};
+use crate::hash::{HashMap, HashSet};
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
@@ -93,9 +93,9 @@ fn relative_bounds(p: &Program, st: &Structured) -> HashMap<usize, u32> {
     let mut r = Ranges {
         p,
         st,
-        defs: HashMap::new(),
-        memo: HashMap::new(),
-        busy: HashSet::new(),
+        defs: HashMap::default(),
+        memo: HashMap::default(),
+        busy: HashSet::default(),
     };
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, phi) in block.phis.iter().enumerate() {
@@ -108,7 +108,7 @@ fn relative_bounds(p: &Program, st: &Structured) -> HashMap<usize, u32> {
         }
     }
     // Copies of a block (irreducible loops) share offsets: the largest wins.
-    let mut out: HashMap<usize, u32> = HashMap::new();
+    let mut out: HashMap<usize, u32> = HashMap::default();
     for inst in p
         .blocks
         .iter()

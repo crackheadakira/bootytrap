@@ -5,7 +5,7 @@
 // rdc_frame events <capture.zip.xml> <shaders dir> <out.tsv>
 // Buffers come from the .zip next to the XML, extracted on demand into <capture>.buffers/.
 
-use std::collections::{HashMap, HashSet};
+use victory_shader::hash::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use crate::xml::{chunks, extract, sha};
 // sha256 of every translated module -> its shader name
 fn shader_names(shaders: &Path) -> HashMap<String, String> {
     let spirv = shaders.join("spirv");
-    let mut fspx_names = HashMap::new();
+    let mut fspx_names = HashMap::default();
     if let Ok(f) = fs::File::open(spirv.join("fspx/names.tsv")) {
         for line in BufReader::new(f).lines().map_while(Result::ok) {
             if let Some((payload, names)) = line.split_once('\t') {
@@ -23,7 +23,7 @@ fn shader_names(shaders: &Path) -> HashMap<String, String> {
             }
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let mut add = |dir: &Path, fspx: bool| {
         let Ok(rd) = fs::read_dir(dir) else { return };
         for e in rd.flatten() {
@@ -67,9 +67,9 @@ pub fn main(args: &[String]) {
     );
 
     // pass 1: modules and pipelines
-    let mut module_buf: HashMap<String, u64> = HashMap::new();
-    let mut pipe_modules: HashMap<String, Vec<String>> = HashMap::new();
-    let mut pipe_libs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut module_buf: HashMap<String, u64> = HashMap::default();
+    let mut pipe_modules: HashMap<String, Vec<String>> = HashMap::default();
+    let mut pipe_libs: HashMap<String, Vec<String>> = HashMap::default();
     chunks(&xml, |c| match c.name.as_str() {
         "vkCreateShaderModule" => {
             if let (Some(id), Some(b)) = (c.get("ShaderModule"), c.get("CreateInfo/pCode")) {
@@ -103,7 +103,7 @@ pub fn main(args: &[String]) {
         .collect();
     wanted.sort();
     extract(&zip, &bufdir, &wanted);
-    let mut module_name: HashMap<String, String> = HashMap::new();
+    let mut module_name: HashMap<String, String> = HashMap::default();
     let mut unmatched = 0;
     for (id, b) in &module_buf {
         let name = match fs::read(bufdir.join(format!("{b:06}"))) {
@@ -153,7 +153,7 @@ pub fn main(args: &[String]) {
 
     // pass 2: the frame's commands in recorded order
     let mut out = std::io::BufWriter::new(fs::File::create(&args[3]).expect("out"));
-    let mut bound: HashMap<String, String> = HashMap::new(); // command buffer -> pipeline
+    let mut bound: HashMap<String, String> = HashMap::default(); // command buffer -> pipeline
     let mut events = 0u64;
     chunks(&xml, |c| {
         let cb = c.get("commandBuffer").unwrap_or("").to_string();

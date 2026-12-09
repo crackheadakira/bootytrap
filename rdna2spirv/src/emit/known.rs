@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use victory_shader::hash::HashMap;
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Exit, Program, Reg, Value};
@@ -36,7 +37,7 @@ impl Expr {
 /// SGPR values that are one constant on every path, followed through copies, spill restores (v_readlane of a
 /// v_writelane slot), xor swaps and phis whose other inputs agree; SCC on the edges of an scc branch
 pub fn constants(p: &Program, restored: &HashMap<Value, Value>) -> HashMap<Value, u32> {
-    let mut e: HashMap<Value, Expr> = HashMap::new();
+    let mut e: HashMap<Value, Expr> = HashMap::default();
     let get =
         |e: &HashMap<Value, Expr>, v: Value| e.get(&v).cloned().unwrap_or_else(|| Expr::atom(v));
     let word = |e: &HashMap<Value, Expr>,

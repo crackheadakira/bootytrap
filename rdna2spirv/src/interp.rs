@@ -3,7 +3,7 @@
 // loop as a wave does), subgroup operations over the lanes that reach them together, PhysicalStorageBuffer memory as
 // a word map, the push block from its Offset layout, builtins from their decorations
 
-use std::collections::HashMap;
+use victory_shader::hash::HashMap;
 
 // RDNA2SPIRV_TRACE: report undefined results (read once: the check runs per instruction)
 fn trace_undef() -> bool {
@@ -35,7 +35,7 @@ impl std::hash::Hasher for IdHasher {
     }
 }
 
-pub type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
+pub type IdMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<IdHasher>>;
 
 const SCOPE_SUBGROUP: u64 = 3;
 
@@ -180,7 +180,7 @@ pub struct Module {
     locations: IdMap<u32, u32>,
     interp_mode: IdMap<u32, u32>,
     // variables and struct types decorated PerPrimitiveEXT
-    per_primitive: std::collections::HashSet<u32>,
+    per_primitive: victory_shader::hash::HashSet<u32>,
     model: u32,
     funcs: IdMap<u32, Function>,
     func_order: Vec<u32>,
@@ -789,7 +789,7 @@ pub struct SharedMemory {
 
 impl Default for SharedMemory {
     fn default() -> Self {
-        SharedMemory::from_map(HashMap::new())
+        SharedMemory::from_map(HashMap::default())
     }
 }
 
@@ -840,7 +840,7 @@ impl SharedMemory {
     }
 
     pub fn to_map(&self) -> HashMap<u64, u32> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         for s in &self.shards {
             out.extend(s.lock().unwrap().iter().map(|(&a, &v)| (a, v)));
         }
@@ -890,18 +890,18 @@ impl Config {
             subgroup,
             running: threads,
             push: vec![0; 40],
-            memory: HashMap::new(),
+            memory: HashMap::default(),
             shared_memory: None,
             max_steps: 5_000_000,
             unmapped_zero: false,
             find: Vec::new(),
-            buffers: HashMap::new(),
+            buffers: HashMap::default(),
             stub_images: false,
             trace: Vec::new(),
             pager: None,
             log_reads: false,
             images: None,
-            lane_inputs: HashMap::new(),
+            lane_inputs: HashMap::default(),
         }
     }
 }
@@ -995,7 +995,7 @@ impl<'m> Run<'m> {
             mesh_counts: None,
             steps: 0,
             wave_steps: vec![0; waves],
-            block_steps: HashMap::new(),
+            block_steps: HashMap::default(),
             unmapped: Default::default(),
             found: Default::default(),
             reads: Default::default(),
@@ -1112,7 +1112,7 @@ impl<'m> Run<'m> {
             return Ok(false);
         }
         let wave = |l: usize| self.lanes[l].index / self.cfg.subgroup.max(1);
-        let arrived: std::collections::HashSet<u32> = at.iter().map(|&l| wave(l)).collect();
+        let arrived: victory_shader::hash::HashSet<u32> = at.iter().map(|&l| wave(l)).collect();
         Ok(live.iter().any(|&l| !arrived.contains(&wave(l))))
     }
 
@@ -2742,7 +2742,7 @@ impl<'m> Run<'m> {
             // a barrier waits for waves: lanes masked off in a wave that reached it do not hold it
             if scope != SCOPE_SUBGROUP && at.len() != live {
                 let wave = |l: usize| self.lanes[l].index / self.cfg.subgroup.max(1);
-                let arrived: std::collections::HashSet<u32> = at.iter().map(|&l| wave(l)).collect();
+                let arrived: victory_shader::hash::HashSet<u32> = at.iter().map(|&l| wave(l)).collect();
                 if (0..self.lanes.len()).any(|l| !self.lanes[l].done && !arrived.contains(&wave(l)))
                 {
                     return Err("a workgroup barrier not reached by every wave".into());

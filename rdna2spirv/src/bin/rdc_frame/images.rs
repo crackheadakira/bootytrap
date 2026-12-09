@@ -2,7 +2,8 @@
 // after another, layer by layer and mip by mip, each 4-byte aligned), decoded and encoded by the view's format,
 // sampled with the sampler's filters and address modes. Writes stay in memory for the dispatches after.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use victory_shader::hash::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -433,15 +434,15 @@ impl Images {
         Images {
             store,
             set: AtomicU64::new(set),
-            data: Mutex::new(HashMap::new()),
-            written: Mutex::new(HashMap::new()),
-            read: Mutex::new(HashMap::new()),
+            data: Mutex::new(HashMap::default()),
+            written: Mutex::new(HashMap::default()),
+            read: Mutex::new(HashMap::default()),
             unsupported: Mutex::new(BTreeSet::new()),
             touched: Mutex::new(BTreeSet::new()),
             used_images: Mutex::new(BTreeSet::new()),
             used_samplers: Mutex::new(BTreeSet::new()),
             journal: Mutex::new(None),
-            raw: Mutex::new((HashMap::new(), Vec::new())),
+            raw: Mutex::new((HashMap::default(), Vec::new())),
             by_address: OnceLock::new(),
         }
     }

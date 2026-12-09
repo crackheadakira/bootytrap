@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use victory_shader::hash::{HashMap, HashSet};
 
 use victory_shader::emit::wave::{self, Section, Shape, Sym};
 use victory_shader::gfx10::Fields;
@@ -18,10 +18,10 @@ const EXCLUSIVE_SCAN: u32 = 2;
 /// Values a whole-wave section writes that something outside it reads, a phi included (VIctory lower.rs
 /// find_sections)
 pub fn section_out(p: &Program, st: &Structured) -> HashSet<Value> {
-    let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+    let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::default();
     // Instructions inside a section, simulated rather than run: their reads count through the shapes
-    let mut simulated: HashSet<(usize, usize)> = HashSet::new();
-    let mut referenced: HashSet<Value> = HashSet::new();
+    let mut simulated: HashSet<(usize, usize)> = HashSet::default();
+    let mut referenced: HashSet<Value> = HashSet::default();
     for b in 0..p.blocks.len() {
         for (&start, sec) in &wave::sections(p, b) {
             for i in start + 1..sec.end {
@@ -46,7 +46,7 @@ pub fn section_out(p: &Program, st: &Structured) -> HashSet<Value> {
             }
         }
     }
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     if inside.is_empty() {
         return out;
     }
@@ -145,7 +145,7 @@ pub fn section(l: &mut Lower, insts: &[Inst], sec: &Section) {
         .iter()
         .flat_map(|i| i.writes.iter().map(|w| w.1))
         .collect();
-    let mut before: HashMap<Value, Id> = HashMap::new();
+    let mut before: HashMap<Value, Id> = HashMap::default();
     for inst in insts {
         for &(reg, v) in &inst.reads {
             if !written.contains(&v) && !before.contains_key(&v) {
@@ -155,7 +155,7 @@ pub fn section(l: &mut Lower, insts: &[Inst], sec: &Section) {
         }
     }
     // Scalar instructions don't depend on EXEC: lowered as anywhere, when what they read is known
-    let mut computed: HashSet<Value> = HashSet::new();
+    let mut computed: HashSet<Value> = HashSet::default();
     let p = l.p;
     for inst in insts {
         let scalar = matches!(inst.fields, Fields::Sop { .. } | Fields::Smem { .. });

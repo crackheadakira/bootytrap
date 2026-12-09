@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use victory_shader::hash::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
@@ -237,7 +238,7 @@ enum Tag {
 // instead of becoming DescDyn, for table_slots (the fields the runtime reads still see such a tag as dynamic)
 thread_local! {
     static OFFSET_SETS: std::cell::RefCell<(Vec<BTreeSet<u64>>, HashMap<Vec<u64>, u32>)> =
-        std::cell::RefCell::new((Vec::new(), HashMap::new()));
+        std::cell::RefCell::new((Vec::new(), HashMap::default()));
 }
 
 // Past this many candidate slots a join is a run-time index, not a choice between known slots
@@ -790,9 +791,9 @@ fn step(st: &mut State, op: &str, args: &Args, writes: &[i64], vwrites: &[i64]) 
         return;
     }
     let (sym, scale, ptr_stride) = (&st.sym, &st.scale, &st.pstride);
-    let mut new_sym: HashMap<i64, Tag> = HashMap::new();
-    let mut new_scale: Scale = HashMap::new();
-    let mut new_ps: Scale = HashMap::new();
+    let mut new_sym: HashMap<i64, Tag> = HashMap::default();
+    let mut new_scale: Scale = HashMap::default();
+    let mut new_ps: Scale = HashMap::default();
     let m = 0xFFFF_FFFFu64;
     let dst1 = a[0].sgpr1();
     let src_tag = |x: Arg| x.sgpr1().and_then(|r| sym.get(&r).copied());
@@ -1203,7 +1204,7 @@ fn analyse(p: &Program, user_limit: i64, system: &[i64], vs: bool) -> InsInfo {
         }
     }
     let mut kinds: HashMap<i64, &str> = rbw.iter().map(|&r| (r, "const32")).collect();
-    let mut pairs: HashMap<i64, (i64, i64)> = HashMap::new();
+    let mut pairs: HashMap<i64, (i64, i64)> = HashMap::default();
     let promote = |kinds: &mut HashMap<i64, &str>, r: i64, k: &'static str| {
         if let Some(old) = kinds.get(&r)
             && kind_priority(k) > kind_priority(old)
@@ -1267,7 +1268,7 @@ fn read_dxbc(data: &[u8]) -> (Option<Value>, Option<(bool, bool)>) {
     if 32 + 4 * cnt > data.len() {
         return (None, None);
     }
-    let mut parts: HashMap<[u8; 4], &[u8]> = HashMap::new();
+    let mut parts: HashMap<[u8; 4], &[u8]> = HashMap::default();
     for k in 0..cnt {
         let off = u32_at(data, 32 + 4 * k).unwrap() as usize;
         if off + 8 > data.len() {

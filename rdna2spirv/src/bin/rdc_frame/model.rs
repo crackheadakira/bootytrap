@@ -1,7 +1,7 @@
 // What a frame of the capture holds, read from the XML once: resources with their snapshots, the descriptor sets, the
 // pipelines, the writes made during the frame and every dispatch with the state it was recorded with.
 
-use std::collections::HashMap;
+use victory_shader::hash::HashMap;
 use std::path::Path;
 
 use crate::xml::{Chunk, chunks};
@@ -194,16 +194,16 @@ impl Frame {
     pub fn read(xml: &Path) -> Frame {
         let mut f = Frame::default();
         // per command buffer: bound compute pipeline, compute sets, push constant bytes
-        let mut pipeline: HashMap<u64, u64> = HashMap::new();
-        let mut sets: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut index_buffer: HashMap<u64, (u64, u64, bool)> = HashMap::new(); // command buffer -> bound indices
-        let mut push: HashMap<u64, Vec<(u64, u64)>> = HashMap::new(); // (start, buffer index), applied in order
-        let mut push_bytes: HashMap<u64, Vec<(u32, u64)>> = HashMap::new();
-        let mut gpipeline: HashMap<u64, u64> = HashMap::new();
-        let mut gsets: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut targets: HashMap<u64, (Vec<u64>, u64, [u32; 4])> = HashMap::new();
-        let mut viewport: HashMap<u64, [f32; 4]> = HashMap::new();
-        let mut draw_push: HashMap<u64, Vec<(u32, u64)>> = HashMap::new();
+        let mut pipeline: HashMap<u64, u64> = HashMap::default();
+        let mut sets: HashMap<u64, Vec<u64>> = HashMap::default();
+        let mut index_buffer: HashMap<u64, (u64, u64, bool)> = HashMap::default(); // command buffer -> bound indices
+        let mut push: HashMap<u64, Vec<(u64, u64)>> = HashMap::default(); // (start, buffer index), applied in order
+        let mut push_bytes: HashMap<u64, Vec<(u32, u64)>> = HashMap::default();
+        let mut gpipeline: HashMap<u64, u64> = HashMap::default();
+        let mut gsets: HashMap<u64, Vec<u64>> = HashMap::default();
+        let mut targets: HashMap<u64, (Vec<u64>, u64, [u32; 4])> = HashMap::default();
+        let mut viewport: HashMap<u64, [f32; 4]> = HashMap::default();
+        let mut draw_push: HashMap<u64, Vec<(u32, u64)>> = HashMap::default();
         chunks(xml, |c| {
             let cb = n(&c, "commandBuffer");
             match c.name.as_str() {

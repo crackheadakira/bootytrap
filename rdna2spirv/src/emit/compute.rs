@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use victory_shader::hash::{HashMap, HashSet};
 
 use victory_shader::ir::{self, Reg, Value};
 use victory_shader::structure::{Atom, Bool, LaneExit, Structured};
@@ -291,7 +292,7 @@ pub fn compute_module(
         m.name(wg_id, "wg_id");
         m.name(local_id, "local_id");
     }
-    let mut atoms = HashSet::new();
+    let mut atoms = HashSet::default();
     let mut note = |b: Bool| {
         for a in st.bools.support(b) {
             if !matches!(a, Atom::Quad(_) | Atom::Constant(_)) {
@@ -372,27 +373,27 @@ pub fn compute_module(
         glsl: None,
         bootytrap: None,
         heap_base: None,
-        regs: HashMap::new(),
+        regs: HashMap::default(),
         rdna: (cs.is_some() && !emulate && super::rdna_profile()).then(Default::default),
         atoms,
-        atom_vars: HashMap::new(),
+        atom_vars: HashMap::default(),
         kept: st.restored.values().copied().collect(),
-        kept_vars: HashMap::new(),
-        cache: HashMap::new(),
-        atom_cache: HashMap::new(),
-        bool_cache: HashMap::new(),
-        bit_cache: HashMap::new(),
+        kept_vars: HashMap::default(),
+        cache: HashMap::default(),
+        atom_cache: HashMap::default(),
+        bool_cache: HashMap::default(),
+        bit_cache: HashMap::default(),
         lane: None,
         lane_defs: Vec::new(),
         interface: Vec::new(),
-        caps: HashSet::new(),
-        images: HashMap::new(),
+        caps: HashSet::default(),
+        images: HashMap::default(),
         samplers: None,
         desc_map: None,
         smem_view: None,
-        desc_wanted: HashSet::new(),
-        desc_fills: HashMap::new(),
-        desc_hoists: HashMap::new(),
+        desc_wanted: HashSet::default(),
+        desc_fills: HashMap::default(),
+        desc_hoists: HashMap::default(),
         smem_capture: None,
         cur_reads: Vec::new(),
         cur_writes: Vec::new(),
@@ -404,7 +405,7 @@ pub fn compute_module(
         section_out: super::wave::section_out(p, st),
         reg_value: p.inputs.iter().copied().collect(),
         known: super::known::constants(p, &st.restored),
-        reads: HashMap::new(),
+        reads: HashMap::default(),
         lds_var: None,
         dpp_src0: None,
         coherent_load: false,
@@ -417,7 +418,7 @@ pub fn compute_module(
                     .flat_map(|b| &b.insts)
                     .any(|i| i.name() == "s_barrier")
         }),
-        coherent: HashSet::new(),
+        coherent: HashSet::default(),
         lane_whole: whole_wave(p, st),
         whole_wave: whole_wave(p, st)
             .into_iter()
@@ -436,7 +437,7 @@ pub fn compute_module(
         console: (0..p.blocks.len())
             .map(|b| console.get(b) == Some(&true))
             .collect(),
-        join_preds: HashSet::new(),
+        join_preds: HashSet::default(),
         dpp_write: None,
         round_mode: p
             .blocks
@@ -456,12 +457,12 @@ pub fn compute_module(
                 .or_else(|| lds_checked.map(|n| n + 1)),
         },
         lds_checked,
-        lds_ok: HashMap::new(),
+        lds_ok: HashMap::default(),
         lds_declared: cs
             .filter(|c| src.ms.is_none() && c.lds_bytes != 0)
             .map(|c| c.lds_bytes.div_ceil(4)),
-        desc_cache: HashMap::new(),
-        fmt_cache: HashMap::new(),
+        desc_cache: HashMap::default(),
+        fmt_cache: HashMap::default(),
         scopes: Vec::new(),
         unsupported: BTreeSet::new(),
         half_wave: graphics && !src.wave64,
@@ -470,19 +471,19 @@ pub fn compute_module(
         geo: src.gs.clone().map(super::geometry::Geo::new),
         mesh: src.ms.clone().map(|ms| super::mesh::Mesh::new(ms, p)),
         fn_vars: Vec::new(),
-        lane_slots: HashMap::new(),
-        slot_regs: HashSet::new(),
+        lane_slots: HashMap::default(),
+        slot_regs: HashSet::default(),
         in_writelane: false,
         cur_pc: 0,
         uses_code_base: false,
         code_start: src.code_start,
-        bit_src: HashMap::new(),
+        bit_src: HashMap::default(),
         flushed_f32: Default::default(),
         emu: None,
         clocks: BTreeSet::new(),
-        reduced: HashSet::new(),
-        lane_set_values: HashMap::new(),
-        pk_sources: HashMap::new(),
+        reduced: HashSet::default(),
+        lane_set_values: HashMap::default(),
+        pk_sources: HashMap::default(),
     };
     let preds: Vec<usize> = l
         .console_joins
@@ -784,7 +785,7 @@ impl Lower<'_> {
         let before = self.known();
         self.scopes.push(Selection {
             before,
-            regs: HashSet::new(),
+            regs: HashSet::default(),
             atoms: false,
         });
     }
@@ -2135,8 +2136,8 @@ impl Lower<'_> {
     fn natural(&mut self, g: &Graph) -> Result<(), String> {
         let labels: Vec<Id> = g.nodes.iter().map(|_| self.m.id()).collect();
         // Per divergent loop: its iteration counter, by header node, and the registers to settle, by merge node
-        let mut counters: HashMap<usize, Id> = HashMap::new();
-        let mut settle: HashMap<usize, Vec<(Id, Vec<Reg>)>> = HashMap::new();
+        let mut counters: HashMap<usize, Id> = HashMap::default();
+        let mut settle: HashMap<usize, Vec<(Id, Vec<Reg>)>> = HashMap::default();
         for (v, n) in g.nodes.iter().enumerate() {
             let (Merge::Loop { merge, .. }, Origin::Block(h) | Origin::Branch(h)) =
                 (n.merge, n.origin)
@@ -2154,8 +2155,8 @@ impl Lower<'_> {
             settle.entry(merge).or_default().push((var, regs));
         }
         // Loops with descriptor lookups to run once per entry: a flag each, cleared again at the loop's merge
-        let mut hoist_flags: HashMap<usize, (Id, usize)> = HashMap::new();
-        let mut hoist_resets: HashMap<usize, Vec<Id>> = HashMap::new();
+        let mut hoist_flags: HashMap<usize, (Id, usize)> = HashMap::default();
+        let mut hoist_resets: HashMap<usize, Vec<Id>> = HashMap::default();
         for (v, n) in g.nodes.iter().enumerate() {
             if let (Merge::Loop { merge, .. }, Origin::Block(h)) = (n.merge, n.origin)
                 && self.desc_hoists.contains_key(&h)

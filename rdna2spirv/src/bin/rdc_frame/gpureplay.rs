@@ -1,7 +1,8 @@
 // rdc_frame replay --gpu-replay: the frame's dispatches run on the GPU in order over a mirror of the frame's memory
 // (gpu.rs Mirror), each checked by the interpreter on a sample of its workgroups that reads the same memory
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use victory_shader::hash::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,10 +20,10 @@ use crate::store::Store;
 // chunk -> pass name, from frame_events.tsv beside the export when there is one
 fn names(xml: &std::path::Path) -> HashMap<u64, String> {
     let Some(dir) = xml.parent() else {
-        return HashMap::new();
+        return HashMap::default();
     };
     let Ok(text) = std::fs::read_to_string(dir.join("frame_events.tsv")) else {
-        return HashMap::new();
+        return HashMap::default();
     };
     text.lines()
         .filter_map(|l| {

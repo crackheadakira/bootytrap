@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use victory_shader::hash::{HashMap, HashSet};
 
 use victory_shader::structure::{LaneExit, Structured};
 
@@ -177,7 +178,7 @@ fn structure_terms(terms: Vec<Term>, sizes: &[usize]) -> Result<Graph, String> {
             break;
         }
         first = first.min(v.len());
-        let mut copies: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut copies: HashMap<(usize, usize), usize> = HashMap::default();
         let mut changed = false;
         for (h, from, to) in v {
             let (fb, tb) = (g.nodes[from].base, g.nodes[to].base);
@@ -264,54 +265,95 @@ pub fn lane_terms(blocks: usize, st: &Structured) -> Result<Vec<Term>, String> {
     Ok(out)
 }
 
-// Cooper, Harvey and Kennedy over the given successor lists from `entry`; None where unreachable
+// Immediate dominators over the given successor lists from `entry` (entry's own is itself); None where unreachable.
+// Semi-NCA (Georgiadis): a DFS preorder, semidominators by path-compressed evaluation, then each idom as the nearest
+// ancestor of the DFS parent numbered at most the semidominator. The tree is unique, so it is the one Cooper, Harvey
+// and Kennedy's iteration gave, without that iteration's walks up the idom chain for every predecessor in every pass.
 pub(crate) fn dominators(succ: &[Vec<usize>], entry: usize) -> (Vec<Option<usize>>, Vec<usize>) {
+    const NONE: usize = usize::MAX;
     let n = succ.len();
     let rpo = rpo(succ, entry);
-    let mut index = vec![usize::MAX; n];
-    for (i, &v) in rpo.iter().enumerate() {
-        index[v] = i;
+    // Preorder numbers; vertices and DFS parents by number
+    let mut num = vec![NONE; n];
+    let mut vert = Vec::with_capacity(rpo.len());
+    let mut parent = Vec::with_capacity(rpo.len());
+    num[entry] = 0;
+    vert.push(entry);
+    parent.push(0);
+    let mut stack = vec![(entry, 0usize)];
+    while let Some(&mut (v, ref mut i)) = stack.last_mut() {
+        if let Some(&w) = succ[v].get(*i) {
+            *i += 1;
+            if num[w] == NONE {
+                num[w] = vert.len();
+                parent.push(num[v]);
+                vert.push(w);
+                stack.push((w, 0));
+            }
+        } else {
+            stack.pop();
+        }
     }
-    let mut preds = vec![Vec::new(); n];
-    for (v, s) in succ.iter().enumerate() {
-        if index[v] == usize::MAX {
-            continue;
+    let m = vert.len();
+    // Predecessors by number, in one flat array
+    let mut start = vec![0usize; m + 1];
+    for &v in &vert {
+        for &w in &succ[v] {
+            start[num[w] + 1] += 1;
         }
-        for &w in s {
-            preds[w].push(v);
+    }
+    for k in 0..m {
+        start[k + 1] += start[k];
+    }
+    let mut fill = start.clone();
+    let mut preds = vec![0usize; start[m]];
+    for &v in &vert {
+        for &w in &succ[v] {
+            preds[fill[num[w]]] = num[v];
+            fill[num[w]] += 1;
         }
+    }
+    let mut semi: Vec<usize> = (0..m).collect();
+    let mut label: Vec<usize> = (0..m).collect();
+    let mut ancestor = vec![NONE; m];
+    let mut path = Vec::new();
+    for w in (1..m).rev() {
+        for &v in &preds[start[w]..start[w + 1]] {
+            // eval(v): the vertex of least semidominator on v's path in the linked forest, compressing the path
+            let u = if ancestor[v] == NONE {
+                v
+            } else {
+                let mut x = v;
+                while ancestor[ancestor[x]] != NONE {
+                    path.push(x);
+                    x = ancestor[x];
+                }
+                while let Some(y) = path.pop() {
+                    let a = ancestor[y];
+                    if semi[label[a]] < semi[label[y]] {
+                        label[y] = label[a];
+                    }
+                    ancestor[y] = ancestor[a];
+                }
+                label[v]
+            };
+            if semi[u] < semi[w] {
+                semi[w] = semi[u];
+            }
+        }
+        ancestor[w] = parent[w];
+    }
+    let mut idom_num = vec![0usize; m];
+    for w in 1..m {
+        let mut x = parent[w];
+        while x > semi[w] {
+            x = idom_num[x];
+        }
+        idom_num[w] = x;
     }
     let mut idom: Vec<Option<usize>> = vec![None; n];
-    idom[entry] = Some(entry);
-    let intersect = |idom: &[Option<usize>], mut a: usize, mut b: usize| {
-        while a != b {
-            while index[a] > index[b] {
-                a = idom[a].unwrap();
-            }
-            while index[b] > index[a] {
-                b = idom[b].unwrap();
-            }
-        }
-        a
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &v in rpo.iter().skip(1) {
-            let mut new = None;
-            for &p in &preds[v] {
-                if idom[p].is_some() {
-                    new = Some(match new {
-                        None => p,
-                        Some(q) => intersect(&idom, p, q),
-                    });
-                }
-            }
-            if new.is_some() && idom[v] != new {
-                idom[v] = new;
-                changed = true;
-            }
-        }
+    for w in 0..m {
+        idom[vert[w]] = Some(vert[idom_num[w]]);
     }
     (idom, rpo)
 }
@@ -468,9 +510,9 @@ fn normalize_loop(g: &mut Graph, h: usize) -> Result<(), String> {
 }
 
 fn selections(g: &mut Graph) -> Result<(), String> {
-    let mut claimed: HashSet<usize> = HashSet::new();
-    let mut claimer: HashMap<usize, usize> = HashMap::new();
-    let mut loop_parts: HashSet<usize> = HashSet::new();
+    let mut claimed: HashSet<usize> = HashSet::default();
+    let mut claimer: HashMap<usize, usize> = HashMap::default();
+    let mut loop_parts: HashSet<usize> = HashSet::default();
     for n in &g.nodes {
         if let Merge::Loop { merge, cont } = n.merge {
             claimed.insert(merge);
@@ -485,7 +527,7 @@ fn selections(g: &mut Graph) -> Result<(), String> {
         .filter(|(_, n)| matches!(n.merge, Merge::Loop { .. }))
         .map(|(i, _)| i)
         .collect();
-    let mut done: HashSet<usize> = HashSet::new();
+    let mut done: HashSet<usize> = HashSet::default();
     // Recomputed after a forwarding block, which moves post-dominators; a dead merge is an unreachable leaf and
     // changes neither tree
     let mut trees: Option<(Tree, Vec<Option<usize>>, usize)> = None;
@@ -797,7 +839,7 @@ impl Shape {
     fn new(g: &Graph) -> Shape {
         let succ = g.succ();
         let t = Tree::new(&succ);
-        let mut loop_parts = HashSet::new();
+        let mut loop_parts = HashSet::default();
         let loops: Vec<(usize, usize, usize, usize)> = g
             .nodes
             .iter()
@@ -812,7 +854,7 @@ impl Shape {
             })
             .collect();
         let mut sels = Vec::new();
-        let mut sel_of = HashMap::new();
+        let mut sel_of = HashMap::default();
         for (b, n) in g.nodes.iter().enumerate() {
             let Merge::Selection(m) = n.merge else {
                 continue;
@@ -1005,8 +1047,8 @@ fn route_exits(g: &mut Graph) -> bool {
         }
     }
     // Selection -> the targets that move behind its route node
-    let mut wraps: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut lifts: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut wraps: HashMap<usize, Vec<usize>> = HashMap::default();
+    let mut lifts: HashMap<usize, Option<usize>> = HashMap::default();
     for &(h, v, t) in &viol {
         if shape.enters(h, v, t) {
             let movable = t != 0

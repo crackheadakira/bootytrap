@@ -24,8 +24,8 @@
 //! their side effects are dropped too, and what they compute is only read
 //! through derivatives.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use crate::hash::{HashMap, HashSet};
+use std::hash::Hasher;
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, NULL, Operand};
@@ -77,9 +77,9 @@ pub struct Bools {
     overflow: bool,
 }
 
-/// The tables below have small integer keys; SipHash dominated run time.
-type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
-type Set<K> = HashSet<K, BuildHasherDefault<Fx>>;
+/// The tables below have small integer keys; SipHash dominated run time (crate::hash's fixed-seed Fx maps).
+type Map<K, V> = HashMap<K, V>;
+type Set<K> = HashSet<K>;
 
 /// A set of what a walk has met: a list scan while it is small (most lane
 /// masks are a handful of nodes), a hash set once it grows.
@@ -307,7 +307,7 @@ impl Bools {
     /// too large to finish.
     pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
         let mut budget = MAX_MEET;
-        self.meet_in(all.to_vec(), &mut budget, &mut HashSet::new())
+        self.meet_in(all.to_vec(), &mut budget, &mut HashSet::default())
     }
 
     /// `refuted`: conditions no lane meets, so a split reaching them again
@@ -652,7 +652,7 @@ impl<'a> Lanes<'a> {
             incoming,
             defs,
             phis,
-            unresolved: HashSet::new(),
+            unresolved: HashSet::default(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -660,9 +660,9 @@ impl<'a> Lanes<'a> {
             joins: Vec::new(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
-            active: HashSet::new(),
+            active: HashSet::default(),
             restored: Map::default(),
-            kills: HashSet::new(),
+            kills: HashSet::default(),
         };
         for block in blocks {
             if let Exit::Branch { taken, not_taken } = block.exit

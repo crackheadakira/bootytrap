@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use victory_shader::hash::HashMap;
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{self, Inst, Reg, Value};
@@ -71,7 +72,7 @@ fn interp_operands(inst: &Inst) -> Option<(u8, u8, bool, Operand)> {
 
 impl Frag {
     pub fn new(facts: Ps, p: &ir::Program) -> Frag {
-        let mut roots = HashMap::new();
+        let mut roots = HashMap::default();
         for b in &p.blocks {
             for inst in &b.insts {
                 if inst.name() != "v_mov_b32" {

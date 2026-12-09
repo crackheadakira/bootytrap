@@ -1,7 +1,8 @@
 //! A control-flow graph as nested loops and guards driven by a block-number variable (`tools/cfg_structure.py`;
 //! the scheme is described in that module's docstring), and node splitting for irreducible graphs.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
+use victory_shader::hash::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -21,7 +22,7 @@ struct Order {
 
 /// `_order`: reverse postorder from block 0, the retreating edges of that walk, the predecessors of each block.
 fn order(succ: &[Vec<usize>]) -> Order {
-    let mut state: HashMap<usize, u8> = HashMap::from([(0, 1)]);
+    let mut state: HashMap<usize, u8> = HashMap::from_iter([(0, 1)]);
     let mut post = Vec::new();
     let mut back = Vec::new();
     let mut stack: Vec<(usize, usize)> = vec![(0, 0)]; // (node, next successor index)
@@ -50,7 +51,7 @@ fn order(succ: &[Vec<usize>]) -> Order {
         }
     }
     let rpo: Vec<usize> = post.into_iter().rev().collect();
-    let mut preds: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut preds: HashMap<usize, Vec<usize>> = HashMap::default();
     for &v in &rpo {
         for &w in &succ[v] {
             preds.entry(w).or_default().push(v);
@@ -76,7 +77,7 @@ impl Dom {
 /// `_dominators`: Cooper, Harvey and Kennedy.
 fn dominators(rpo: &[usize], preds: &HashMap<usize, Vec<usize>>) -> Dom {
     let pos: HashMap<usize, usize> = rpo.iter().enumerate().map(|(i, v)| (*v, i)).collect();
-    let mut idom: HashMap<usize, usize> = HashMap::from([(rpo[0], rpo[0])]);
+    let mut idom: HashMap<usize, usize> = HashMap::from_iter([(rpo[0], rpo[0])]);
     let mut changed = true;
     let empty = Vec::new();
     while changed {
@@ -146,7 +147,7 @@ pub fn structure(succ: &[Vec<usize>]) -> Option<Vec<Item>> {
         let idx = match bodies.iter().position(|(k, _)| *k == h) {
             Some(i) => i,
             None => {
-                bodies.push((h, HashSet::from([h])));
+                bodies.push((h, HashSet::from_iter([h])));
                 bodies.len() - 1
             }
         };
@@ -160,7 +161,7 @@ pub fn structure(succ: &[Vec<usize>]) -> Option<Vec<Item>> {
     }
     let body_of =
         |h: usize| -> &HashSet<usize> { &bodies.iter().find(|(k, _)| *k == h).unwrap().1 };
-    let mut inner: HashMap<usize, usize> = HashMap::new();
+    let mut inner: HashMap<usize, usize> = HashMap::default();
     let mut by_size: Vec<usize> = bodies.iter().map(|(h, _)| *h).collect();
     by_size.sort_by_key(|h| body_of(*h).len()); // stable: ties keep insertion order
     for h in &by_size {
@@ -168,7 +169,7 @@ pub fn structure(succ: &[Vec<usize>]) -> Option<Vec<Item>> {
             inner.entry(*x).or_insert(*h);
         }
     }
-    let mut outer: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut outer: HashMap<usize, Option<usize>> = HashMap::default();
     for (h, _) in &bodies {
         let around = bodies.iter().filter(|(g, b)| g != h && b.contains(h));
         // min() keeps the first of equal keys, in bodies' order
@@ -190,7 +191,7 @@ pub fn structure(succ: &[Vec<usize>]) -> Option<Vec<Item>> {
         }
         Member::L(lp.unwrap())
     };
-    let mut children: HashMap<Member, Vec<Member>> = HashMap::new();
+    let mut children: HashMap<Member, Vec<Member>> = HashMap::default();
     for &x in &o.rpo[1..] {
         let region = inner.get(&x).copied();
         if region == Some(x) {
@@ -341,9 +342,9 @@ pub fn depth(tree: &[Item]) -> usize {
 
 /// `_sccs`: iterative Tarjan over `nodes`; the SCCs with at least two nodes.
 fn sccs(nodes: &[usize], adj: &HashMap<usize, Vec<usize>>) -> Vec<BTreeSet<usize>> {
-    let mut index: HashMap<usize, usize> = HashMap::new();
-    let mut low: HashMap<usize, usize> = HashMap::new();
-    let mut on_stack: HashSet<usize> = HashSet::new();
+    let mut index: HashMap<usize, usize> = HashMap::default();
+    let mut low: HashMap<usize, usize> = HashMap::default();
+    let mut on_stack: HashSet<usize> = HashSet::default();
     let mut stack: Vec<usize> = Vec::new();
     let mut out = Vec::new();
     let mut nxt = 0;
@@ -498,7 +499,7 @@ pub fn split_irreducible(succ: &[Vec<usize>]) -> Option<(Vec<Vec<usize>>, Vec<us
         }
         let mut reg_ordered: Vec<usize> = region.iter().copied().collect();
         reg_ordered.sort_by_key(|x| d.pos[x]);
-        let mut clone_of: HashMap<usize, usize> = HashMap::new();
+        let mut clone_of: HashMap<usize, usize> = HashMap::default();
         for &u in &reg_ordered {
             clone_of.insert(u, gm.len());
             orig.push(orig[u]);

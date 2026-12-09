@@ -3,7 +3,8 @@
 // base), filled with what the replay had before the dispatch, the translated shader runs with the recorded push
 // constants, and the pages come back for the comparison.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use victory_shader::hash::HashMap;
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex};
 
@@ -1185,10 +1186,10 @@ impl Drop for Gpu {
 
 // the image variables of set 0 a module declares: (binding, Dim, arrayed, multisampled)
 fn declared_images(spirv: &[u32]) -> Vec<(u32, u32, bool, bool)> {
-    let mut binding = HashMap::new();
-    let mut images = HashMap::new();
-    let mut arrays = HashMap::new();
-    let mut pointers = HashMap::new();
+    let mut binding = HashMap::default();
+    let mut images = HashMap::default();
+    let mut arrays = HashMap::default();
+    let mut pointers = HashMap::default();
     let mut vars = Vec::new();
     let mut i = 5;
     while i < spirv.len() {
@@ -1251,7 +1252,7 @@ impl Gpu {
         used.extend(s0.live_buffers.iter().map(|v| (v.0, v.1)));
         let kind = |b: u32| s0.layout.iter().find(|l| l.0 == b).map(|l| (l.1, l.2));
         // dummy images per (dim, arrayed, multisampled), cleared and in GENERAL
-        let mut dummies: HashMap<(u32, bool, bool), (vk::Image, bool)> = HashMap::new();
+        let mut dummies: HashMap<(u32, bool, bool), (vk::Image, bool)> = HashMap::default();
         let declared = declared_images(spirv);
         for &(b, dim, arrayed, ms) in &declared {
             if !matches!(kind(b), Some((2 | 3, _))) || dummies.contains_key(&(dim, arrayed, ms)) {
@@ -1667,10 +1668,10 @@ impl Mirror {
         let frame = store.frame;
         let mut m = Mirror {
             device: d.clone(),
-            mems: HashMap::new(),
-            windows: HashMap::new(),
+            mems: HashMap::default(),
+            windows: HashMap::default(),
             gaps: Vec::new(),
-            extra: Mutex::new(HashMap::new()),
+            extra: Mutex::new(HashMap::default()),
         };
         let make = |size: u64, at: Option<u64>| -> Result<vk::Buffer, String> {
             let (info, at) = sparse_info(size, at);

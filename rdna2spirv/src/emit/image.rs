@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use victory_shader::hash::{HashMap, HashSet};
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Reg, Value};
@@ -404,7 +404,7 @@ impl Lower<'_> {
             }
         }
         // Where each value is defined: a phi or an instruction's write; program inputs are outside every loop
-        let mut def: HashMap<Value, usize> = HashMap::new();
+        let mut def: HashMap<Value, usize> = HashMap::default();
         for (b, blk) in p.blocks.iter().enumerate() {
             for ph in &blk.phis {
                 def.insert(ph.value, b);
@@ -444,7 +444,7 @@ impl Lower<'_> {
                 dom[h][b] && !body[b]
                     || body[b] && latches.iter().chain(&exiting).all(|&x| dom[x][b])
             };
-            let mut valid_bases: HashSet<Vec<Value>> = HashSet::new();
+            let mut valid_bases: HashSet<Vec<Value>> = HashSet::default();
             for b in (0..nb).filter(|&b| every(b) || dom[h][b]) {
                 if !every(b) {
                     continue;

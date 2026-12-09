@@ -2,7 +2,8 @@
 // paged in by GPU address (the sparse window and descriptor-bound buffers), and the images behind the bindless
 // descriptor arrays, sampled, fetched and written by format.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use victory_shader::hash::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -96,7 +97,7 @@ impl Store {
                     .count()
             );
         }
-        let mut mem_writes: HashMap<u64, Vec<(u64, u64, u64, MemData)>> = HashMap::new();
+        let mut mem_writes: HashMap<u64, Vec<(u64, u64, u64, MemData)>> = HashMap::default();
         for w in &frame.writes {
             let mut pieces: Vec<(u64, u64, u64, MemData)> = Vec::new(); // (memory, offset, len, data)
             match &w.kind {
@@ -154,7 +155,7 @@ impl Store {
             bufdir,
             time: Time(AtomicU64::new(0)),
             pages: (0..PAGE_SHARDS)
-                .map(|_| Mutex::new(HashMap::new()))
+                .map(|_| Mutex::new(HashMap::default()))
                 .collect(),
             mem_writes,
             windows,
@@ -163,7 +164,7 @@ impl Store {
             unmapped: Mutex::new(BTreeMap::new()),
             live: std::sync::RwLock::new(None),
             live_pages: (0..PAGE_SHARDS)
-                .map(|_| Mutex::new(HashMap::new()))
+                .map(|_| Mutex::new(HashMap::default()))
                 .collect(),
         }
     }

@@ -336,13 +336,13 @@ struct Tracer<'a> {
     rpo: Vec<usize>,
     /// Values loaded from the root signature's memory ([`USER_DATA`]): the
     /// root parameter and dword each one is.
-    spilled: std::collections::HashMap<Value, (usize, u32)>,
+    spilled: crate::hash::HashMap<Value, (usize, u32)>,
     /// The first such value of each parameter dword, which the others are
     /// copies of.
-    first_spilled: std::collections::HashMap<(usize, u32), Value>,
+    first_spilled: crate::hash::HashMap<(usize, u32), Value>,
     /// The loads from that memory by code offset, with their user-data byte
     /// offset.
-    spill_at: std::collections::HashMap<usize, Result<u32, &'static str>>,
+    spill_at: crate::hash::HashMap<usize, Result<u32, &'static str>>,
     /// Address sums already traced, indexed by SSA value.
     sums: std::cell::RefCell<Vec<Option<Sum>>>,
 }
@@ -879,7 +879,7 @@ impl<'a> Tracer<'a> {
             "v_readfirstlane_b32",
         ];
         let Term::Value(v) = t else { return false };
-        let (mut stack, mut seen) = (vec![v], std::collections::HashSet::new());
+        let (mut stack, mut seen) = (vec![v], crate::hash::HashSet::default());
         while let Some(v) = stack.pop() {
             if !seen.insert(v) || seen.len() > 256 {
                 continue;

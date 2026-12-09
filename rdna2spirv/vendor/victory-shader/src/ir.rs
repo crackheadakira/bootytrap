@@ -17,7 +17,7 @@
 //! program's VGPR count, or the largest M0 proven there ([`build_bounded`]),
 //! all read (and all written, for a destination).
 
-use std::collections::HashMap;
+use crate::hash::HashMap;
 
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
@@ -134,7 +134,7 @@ impl Inst {
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
-    build_bounded(code, wave64, vgprs, &HashMap::new())
+    build_bounded(code, wave64, vgprs, &HashMap::default())
 }
 
 /// [`build`], with the largest M0 (at most 255) each relative move can see,

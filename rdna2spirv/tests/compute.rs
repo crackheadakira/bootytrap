@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use victory_shader::hash::HashMap;
 
 use common::{run, translate, translate_with, v_sharp, words_at};
 use rdna2spirv::spirv::enums::{Glsl, Op};
@@ -24,7 +24,7 @@ fn lanes(mem: &HashMap<u64, u32>, threads: usize, per_lane: usize) -> Vec<Vec<Op
 #[test]
 fn cndmask_modifiers_preserve_nan_bits_without_bitcasts() {
     let m = translate("cndmask_bits", 2, false, 4);
-    let mem = run(&m, 2, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 2, 32, &out_push(), HashMap::default());
     assert_eq!(
         words_at(&mem, OUT, 2),
         [Some(0xff80_0002), Some(0x7f80_0001)]
@@ -57,7 +57,7 @@ fn instructions(words: &[u32]) -> impl Iterator<Item = &[u32]> {
 #[test]
 fn scalar_join_shares_each_predecessor_election() {
     let m = translate("scalar_join", 4, false, 4);
-    let mem = run(&m, 4, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 4, 32, &out_push(), HashMap::default());
     for lane in lanes(&mem, 4, 2) {
         assert_eq!(lane, [Some(30), Some(40)]);
     }
@@ -77,7 +77,7 @@ fn vcc_join_uses_the_mask_written_by_the_active_lanes() {
     for profile in [false, true] {
         let module =
             rdna2spirv::emit::with_rdna_profile(profile, || translate("vcc_join", 64, true, 4));
-        let mem = run(&module, 64, 64, &out_push(), HashMap::new());
+        let mem = run(&module, 64, 64, &out_push(), HashMap::default());
         for lane in lanes(&mem, 64, 2) {
             assert_eq!(lane, [Some(0), Some(2)], "RDNA profile: {profile}");
         }
@@ -88,7 +88,7 @@ fn vcc_join_uses_the_mask_written_by_the_active_lanes() {
 fn rdna_scalar_join_uses_one_native_election_and_matches_portable() {
     let portable = translate("scalar_join", 4, false, 4);
     let rdna = rdna2spirv::emit::with_rdna_profile(true, || translate("scalar_join", 4, false, 4));
-    let results = |module| run(module, 4, 32, &out_push(), HashMap::new());
+    let results = |module| run(module, 4, 32, &out_push(), HashMap::default());
     assert_eq!(results(&portable), results(&rdna));
     assert_eq!(
         instructions(&rdna)
@@ -102,7 +102,7 @@ fn rdna_scalar_join_uses_one_native_election_and_matches_portable() {
 #[test]
 fn repeated_mad_reuses_operand_flushes_and_preserves_negative_zero() {
     let m = translate("flush_reuse", 4, false, 4);
-    let mem = run(&m, 4, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 4, 32, &out_push(), HashMap::default());
     for lane in lanes(&mem, 4, 2) {
         assert_eq!(lane, [Some(0x8000_0000); 2]);
     }
@@ -118,7 +118,7 @@ fn repeated_mad_reuses_operand_flushes_and_preserves_negative_zero() {
 #[test]
 fn median_shares_minimum_and_nan_tests() {
     let m = translate("med3_reuse", 4, false, 4);
-    let mem = run(&m, 4, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 4, 32, &out_push(), HashMap::default());
     for lane in lanes(&mem, 4, 4) {
         assert_eq!(
             lane,
@@ -150,7 +150,7 @@ fn wave64_mask_halves_and_partial_buffer_load() {
         64,
         64,
         &push,
-        HashMap::from([(data, 0x1234), (data + 4, 0x5678)]),
+        HashMap::from_iter([(data, 0x1234), (data + 4, 0x5678)]),
     );
     for (lane, words) in lanes(&mem, 64, 4).iter().enumerate() {
         let selected = if matches!(lane, 31 | 32) { 22 } else { 11 };
@@ -268,7 +268,7 @@ fn smem_bounds_align_offsets_and_preserve_limits_above_four_gib() {
 #[test]
 fn perm_b32_bytes_signs_and_constants() {
     let m = translate("perm", 4, false, 4);
-    let mem = run(&m, 4, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 4, 32, &out_push(), HashMap::default());
     // {src0, src1} = 0xf766d544_33229100. 0x0c0d0703: byte 3 of src1, byte 7 (src0's top), 0xff, 0x00.
     // 0x0b0a0908: the sign bits 15, 31, 47, 63 = 1, 0, 1, 1
     for l in lanes(&mem, 4, 2) {
@@ -279,7 +279,7 @@ fn perm_b32_bytes_signs_and_constants() {
 #[test]
 fn ds_swizzle_swap_quad_perm_broadcast() {
     let m = translate("swizzle", 32, false, 4);
-    let mem = run(&m, 32, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 32, 32, &out_push(), HashMap::default());
     for (i, l) in lanes(&mem, 32, 3).iter().enumerate() {
         let i = i as u32;
         let want = [
@@ -294,7 +294,7 @@ fn ds_swizzle_swap_quad_perm_broadcast() {
 #[test]
 fn legacy_mad_and_denormal_flush() {
     let m = translate("mad_legacy", 2, false, 4);
-    let mem = run(&m, 2, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 2, 32, &out_push(), HashMap::default());
     for l in lanes(&mem, 2, 5) {
         // legacy 0 * inf = 0; then 1e-45 * 2 + -0 flushes to +0 through v_mad_legacy and v_mad (operands, product
         // and sum flush), and through v_fma too under the game MODE (denorm32 = 0, DenormFlushToZero 32; the
@@ -308,7 +308,7 @@ fn legacy_mad_and_denormal_flush() {
 #[test]
 fn int16_halves_clamp_and_packed_shift() {
     let m = translate("int16", 2, false, 4);
-    let mem = run(&m, 2, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 2, 32, &out_push(), HashMap::default());
     for l in lanes(&mem, 2, 5) {
         // VOP3 16-bit results keep the high half; 0x1234 + 0xffff wraps to 0x1233 or clamps to 0xffff;
         // packed: 0x4001 << 1, 0x8001 << 2 (wrapped)
@@ -328,7 +328,7 @@ fn int16_halves_clamp_and_packed_shift() {
 #[test]
 fn sin_cos_in_turns_exact_points() {
     let m = translate("sincos", 1, false, 4);
-    let mem = run(&m, 1, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 1, 32, &out_push(), HashMap::default());
     // sin 0.25 = 1, sin 0.5 = +0 and cos 0.25 = +0 exactly, 1000.25 turns reduced to 0.25 first
     assert_eq!(
         lanes(&mem, 1, 4)[0],
@@ -345,7 +345,7 @@ fn d16_typed_loads_narrow_and_saturate() {
     let uint = [0x3000, 0, 0x100, fmt(27)];
     push.extend(unorm);
     push.extend(uint);
-    let mut mem = HashMap::new();
+    let mut mem = HashMap::default();
     mem.insert(0x2000, 0x8000_ffaf);
     mem.insert(0x3000, 0x0005_ffff);
     let mem = run(&m, 2, 32, &push, mem);
@@ -359,7 +359,7 @@ fn d16_typed_loads_narrow_and_saturate() {
 #[test]
 fn movrels_movreld_through_m0() {
     let m = translate("movrel", 2, false, 4);
-    let mem = run(&m, 2, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 2, 32, &out_push(), HashMap::default());
     // M0 = 2 (lane 0 is the first lane): v5 = v[1 + 2] = 12, then v[1 + 2] = 99
     for l in lanes(&mem, 2, 2) {
         assert_eq!(l, [Some(12), Some(99)]);
@@ -369,7 +369,7 @@ fn movrels_movreld_through_m0() {
 #[test]
 fn f64_convert_add_sqrt() {
     let m = translate("f64", 2, false, 4);
-    let mem = run(&m, 2, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 2, 32, &out_push(), HashMap::default());
     // 1.5 -> f32 (and negated); 1.5 + the f64 inline 1.0 = 2.5; sqrt of the f64 inline 4.0 = 2.0
     for l in lanes(&mem, 2, 8).iter() {
         assert_eq!(
@@ -389,7 +389,7 @@ fn f64_convert_add_sqrt() {
 #[test]
 fn f16_unary_hardware_edges() {
     let m = translate("f16_unary", 2, false, 4);
-    let mem = run(&m, 2, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 2, 32, &out_push(), HashMap::default());
     // rcp(+0) = +inf, rcp(-0) = -inf, sqrt(-1) = the negative quiet NaN 0xfe00; floor 1.5 = 1, trunc -1.5 = -1,
     // rndne 1.5 = 2; fract(+inf) = 0xfe00; fract of the smallest negative denormal rounds to 1 and becomes 0x3bff
     for l in lanes(&mem, 2, 8) {
@@ -413,7 +413,7 @@ fn waterfall_drops_lanes_after_their_round() {
         ("waterfall64", true, 64, 64),
     ] {
         let m = translate(name, threads, wave64, 4);
-        let mem = run(&m, threads, subgroup, &out_push(), HashMap::new());
+        let mem = run(&m, threads, subgroup, &out_push(), HashMap::default());
         for (i, l) in lanes(&mem, threads as usize, 1).iter().enumerate() {
             assert_eq!(
                 *l,
@@ -433,7 +433,7 @@ fn thread_limit_runs_a_partial_group() {
         let mut push = out_push();
         push.resize(40, 0);
         push[36] = 20;
-        let mem = run(&m, 32, subgroup, &push, HashMap::new());
+        let mem = run(&m, 32, subgroup, &push, HashMap::default());
         for (i, l) in lanes(&mem, 32, 1).iter().enumerate() {
             let want = (i < 20).then_some(100 + (i as u32 >> 3));
             assert_eq!(*l, [want], "{name} lane {i}");
@@ -444,7 +444,7 @@ fn thread_limit_runs_a_partial_group() {
 #[test]
 fn scalar_constants_survive_swaps_spills_and_joins() {
     let m = translate("known_scalar", 4, false, 4);
-    let mem = run(&m, 4, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 4, 32, &out_push(), HashMap::default());
     for lane in lanes(&mem, 4, 2) {
         assert_eq!(lane, [Some(1), Some(7)]);
     }
@@ -459,7 +459,7 @@ fn scalar_constants_survive_swaps_spills_and_joins() {
 #[test]
 fn tg_size_wave_index_in_both_fields() {
     let m = translate_with("tg_size_wave32", 64, false, 4, true);
-    let mem = run(&m, 64, 32, &out_push(), HashMap::new());
+    let mem = run(&m, 64, 32, &out_push(), HashMap::default());
     for (i, lane) in lanes(&mem, 64, 4).iter().enumerate() {
         let wave = (i / 32) as u32;
         assert_eq!(

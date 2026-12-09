@@ -13,7 +13,8 @@
 // of a dynamic array is refused. Append buffers (an atomic counter, records at the slot it hands out) come out in
 // wave order, which differs between GPUs: per written 64 KiB page the 16-byte records are compared as a multiset too.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use victory_shader::hash::HashMap;
 use std::path::{Path, PathBuf};
 
 const PAGE: u64 = 65536;

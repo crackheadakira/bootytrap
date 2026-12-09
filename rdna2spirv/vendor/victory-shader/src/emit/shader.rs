@@ -131,11 +131,11 @@ pub(crate) struct Shader {
     pub view_writes: Option<V>,
     /// The heap index of each handle of an unordered buffer view (writes
     /// through it are marked by the index's view-mark entry).
-    pub view_index: std::collections::HashMap<V, V>,
+    pub view_index: crate::hash::HashMap<V, V>,
     /// The heap index of each handle of a texture shader view (its reads
     /// are marked, `emit` "Read marks"), and those the instruction being
     /// lowered uses.
-    pub texture_index: std::collections::HashMap<V, V>,
+    pub texture_index: crate::hash::HashMap<V, V>,
     pub texture_reads: Vec<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
@@ -200,8 +200,8 @@ impl Shader {
             view_addresses: None,
             view_marks: None,
             view_writes: None,
-            view_index: std::collections::HashMap::new(),
-            texture_index: std::collections::HashMap::new(),
+            view_index: crate::hash::HashMap::default(),
+            texture_index: crate::hash::HashMap::default(),
             texture_reads: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,

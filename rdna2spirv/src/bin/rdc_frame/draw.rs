@@ -6,7 +6,7 @@
 // written to the color attachments. No blending or stencil test. RDC_PS=0 stops after the geometry report,
 // RDC_DUMP_VERTS=N prints the first N vertices.
 
-use std::collections::HashMap;
+use victory_shader::hash::HashMap;
 use std::sync::Arc;
 
 use rdna2spirv::interp::{Interface, Module, Run, SharedMemory, Val};
@@ -146,7 +146,7 @@ pub fn run_draw(
     let fs = Module::parse(&fs_words)?;
     let fs_io: Vec<Interface> = fs.interface();
     let [vx, vy, vw, vh] = d.viewport;
-    let mut pixels: HashMap<(i64, i64), Pixel> = HashMap::new();
+    let mut pixels: HashMap<(i64, i64), Pixel> = HashMap::default();
     let less = env_num("RDC_DEPTH_LESS", 0) != 0;
     for (ti, tri) in geo.tris.iter().enumerate() {
         let t: Vec<&Vertex> = tri.iter().map(|&k| &verts[k]).collect();
@@ -217,7 +217,7 @@ pub fn run_draw(
                 {
                     continue;
                 }
-                let mut inputs = HashMap::new();
+                let mut inputs = HashMap::default();
                 for i in fs_io.iter().filter(|i| !i.output && i.location.is_some()) {
                     let loc = i.location.unwrap();
                     if let Some(w) = geo.prim_out.get(ti).and_then(|p| p.get(&loc)) {
@@ -505,7 +505,7 @@ fn vertex_stage(
                 .map(|lane| {
                     let mut v = Vertex {
                         clip: [0.0; 4],
-                        out: HashMap::new(),
+                        out: HashMap::default(),
                     };
                     for i in vs_io.iter().filter(|i| i.output) {
                         let w = bits(&run.lane_var(lane, i.var));
@@ -892,11 +892,11 @@ fn mesh_outputs(run: &Run, io: &[Interface]) -> MeshOut {
     let mut verts: Vec<Vertex> = (0..nv)
         .map(|_| Vertex {
             clip: [0.0; 4],
-            out: HashMap::new(),
+            out: HashMap::default(),
         })
         .collect();
     let mut tris = vec![[0usize; 3]; np as usize];
-    let mut prim_out = vec![HashMap::new(); np as usize];
+    let mut prim_out = vec![HashMap::default(); np as usize];
     let mut cull = vec![false; np as usize];
     for i in io.iter().filter(|i| i.output) {
         let all = run.shared_var(i.var);

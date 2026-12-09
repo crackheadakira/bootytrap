@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use victory_shader::hash::{HashMap, HashSet};
 
 use super::enums::{
     AddressingModel, Capability, Decoration, Dim, ExecutionMode, ExecutionModel, ImageFormat,
@@ -493,8 +493,8 @@ impl Module {
     /// The supplied variables must be private to the invocation and accessed only by direct loads and stores.
     pub fn remove_overwritten_stores(&mut self, variables: impl IntoIterator<Item = Id>) {
         let variables: HashSet<_> = variables.into_iter().collect();
-        let mut pending = HashMap::new();
-        let mut overwritten = HashSet::new();
+        let mut pending = HashMap::default();
+        let mut overwritten = HashSet::default();
         let mut offset = 0;
         while offset < self.code.len() {
             let header = self.code[offset];
