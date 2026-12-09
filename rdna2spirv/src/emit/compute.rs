@@ -926,7 +926,7 @@ impl Lower<'_> {
     }
 
     pub fn get(&mut self, r: Reg) -> Id {
-        if matches!(r, Reg::S(c) if c < 106)
+        if matches!(r, Reg::S(c) if super::insn::known_scalar(c))
             && let Some(k) = self.reads.get(&r).and_then(|v| self.known.get(v))
         {
             return self.u(*k);
@@ -943,7 +943,8 @@ impl Lower<'_> {
         let mut x = self.m.value(Op::Load, ty, &[var]);
         // A scalar register the same in every lane that reads it (VIctory's join rules): the compiler is told so,
         // or a per-lane join makes it treat everything computed from it as vector work
-        if self.emu.is_none() && (matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c < 128)) {
+        // (parked scalars, from ir::PARKED up, are scalars too)
+        if self.emu.is_none() && matches!(r, Reg::Scc | Reg::S(_)) {
             let load = x;
             x = self.first_lane_value(ty, load);
             if let Some(proof) = &mut self.rdna {

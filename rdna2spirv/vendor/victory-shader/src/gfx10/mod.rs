@@ -67,6 +67,11 @@ impl Instruction {
     pub fn name(&self) -> Option<&'static str> {
         self.name
     }
+
+    /// An instruction put in place of a decoded one (`ir::unspill`'s scalar moves).
+    pub(crate) fn rewritten(offset: usize, encoding: Encoding, opcode: u16, words: Vec<u32>) -> Self {
+        Self { offset, encoding, opcode, words, name: name(encoding, opcode) }
+    }
 }
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.

@@ -4,6 +4,20 @@ use victory_shader::structure::Bool;
 
 use super::compute::Lower;
 use crate::spirv::builder::Id;
+
+/// The register code of dword `d` of a scalar operand at `code`: a machine code (0-127) or a scalar parked in a VGPR
+/// lane (ir::unspill, from ir::PARKED up). A range never runs from one into the other: past 127 a machine operand is
+/// not a register.
+/// Scalar codes whose constants known.rs follows: the SGPRs, the trap temporaries and the parked scalars (ir::unspill
+/// parks scalars under the latter two). Not VCC, M0 or EXEC.
+pub(super) fn known_scalar(code: u8) -> bool {
+    code < 106 || (108..=123).contains(&code) || code >= victory_shader::ir::PARKED
+}
+
+pub(super) fn scalar_dword(code: u8, d: u8) -> Option<u8> {
+    let c = code.checked_add(d)?;
+    if code < victory_shader::ir::PARKED { (c <= 127).then_some(c) } else { (c < 255).then_some(c) }
+}
 use crate::spirv::enums::{Glsl, Op};
 
 type R<T = ()> = Result<T, ()>;
@@ -162,7 +176,7 @@ impl Lower<'_> {
     pub(super) fn word(&mut self, o: &Operand, d: u8) -> R<Id> {
         Ok(match *o {
             Operand::Scalar { code: NULL, .. } => self.u(0),
-            Operand::Scalar { code, .. } if code + d <= 127 => self.get(Reg::S(code + d)),
+            Operand::Scalar { code, .. } if let Some(c) = scalar_dword(code, d) => self.get(Reg::S(c)),
             Operand::Scalar { .. } => return Err(()),
             Operand::Vector { reg, .. } => self.get(Reg::V(reg.checked_add(d).ok_or(())?)),
             Operand::Const(251) if d == 0 => {
@@ -201,7 +215,7 @@ impl Lower<'_> {
         }
         match code {
             NULL => Ok(()),
-            0..=127 => {
+            _ if scalar_dword(code, 0).is_some() => {
                 self.set(Reg::S(code), x);
                 Ok(())
             }
@@ -213,7 +227,7 @@ impl Lower<'_> {
         match dst {
             // a null destination's later dwords are not s126 (EXEC) and on: nothing is written
             Some(Operand::Scalar { code: NULL, .. }) => Ok(()),
-            Some(Operand::Scalar { code, .. }) => self.write_s(code + d, x),
+            Some(Operand::Scalar { code, .. }) => self.write_s(scalar_dword(code, d).ok_or(())?, x),
             _ => Err(()),
         }
     }
@@ -612,7 +626,7 @@ fn sop32(
     // SOPK reads its destination as the first source
     let dst_word = |l: &mut Lower| -> R<Id> {
         match dst {
-            Some(Operand::Scalar { code, .. }) if code <= 127 => Ok(l.get(Reg::S(code))),
+            Some(Operand::Scalar { code, .. }) if scalar_dword(code, 0).is_some() => Ok(l.get(Reg::S(code))),
             _ => Err(()),
         }
     };

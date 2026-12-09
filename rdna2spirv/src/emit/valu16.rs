@@ -1418,11 +1418,11 @@ impl Lower<'_> {
 
     fn write_dst_scalar(&mut self, dst: Option<Operand>, x: Id) -> R {
         match dst {
-            Some(Operand::Scalar { code, .. }) if code <= 127 => {
+            Some(Operand::Scalar { code: 125, .. }) => Ok(()),
+            Some(Operand::Scalar { code, .. }) if super::insn::scalar_dword(code, 0).is_some() => {
                 self.set(Reg::S(code), x);
                 Ok(())
             }
-            Some(Operand::Scalar { code: 125, .. }) => Ok(()),
             _ => Err(()),
         }
     }

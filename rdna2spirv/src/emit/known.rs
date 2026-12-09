@@ -45,8 +45,11 @@ pub fn constants(p: &Program, restored: &HashMap<Value, Value>) -> HashMap<Value
                 d: u8|
      -> Option<Expr> {
         match *o {
-            Operand::Scalar { code, .. } if code + d < 106 => {
-                inst.read(Reg::S(code + d)).map(|v| get(e, v))
+            Operand::Scalar { code, .. }
+                if let Some(c) = super::insn::scalar_dword(code, d)
+                    && super::insn::known_scalar(c) =>
+            {
+                inst.read(Reg::S(c)).map(|v| get(e, v))
             }
             Operand::Const(c) if d == 0 => super::insn::inline(c).map(Expr::constant),
             Operand::Literal(k) if d == 0 => Some(Expr::constant(k)),
@@ -82,7 +85,7 @@ pub fn constants(p: &Program, restored: &HashMap<Value, Value>) -> HashMap<Value
         };
         for (b, block) in p.blocks.iter().enumerate() {
             for ph in &block.phis {
-                if !matches!(ph.reg, Reg::S(c) if c < 106) {
+                if !matches!(ph.reg, Reg::S(c) if super::insn::known_scalar(c)) {
                     continue;
                 }
                 let own = get(&e, ph.value);
@@ -111,10 +114,10 @@ pub fn constants(p: &Program, restored: &HashMap<Value, Value>) -> HashMap<Value
                 let name = inst.name();
                 let dwords = if name.ends_with("_b64") { 2 } else { 1 };
                 for d in 0..dwords {
-                    if code + d >= 106 {
+                    let Some(c) = super::insn::scalar_dword(code, d).filter(|&c| super::insn::known_scalar(c)) else {
                         continue;
-                    }
-                    let Some(w) = inst.write(Reg::S(code + d)) else {
+                    };
+                    let Some(w) = inst.write(Reg::S(c)) else {
                         continue;
                     };
                     let x = match name {

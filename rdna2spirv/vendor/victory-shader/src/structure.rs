@@ -1614,9 +1614,16 @@ mod tests {
         );
         let s = structure(&p).unwrap();
         let insts = &p.blocks[0].insts;
-        let saved = insts[1].write(Reg::S(0)).unwrap();
-        let restored = insts[3].write(Reg::S(5)).unwrap();
-        assert_eq!(s.restored.get(&restored), Some(&saved));
+        // With ir::unspill (the default) the save and the restore are scalar moves through a parked code, so the
+        // mask comes back by copy; with the lane slots kept (RDNA2SPIRV_LANE_SLOTS=1) by the structurer's restore map.
+        if insts[3].machine.name() == Some("v_readlane_b32") {
+            let saved = insts[1].write(Reg::S(0)).unwrap();
+            let restored = insts[3].write(Reg::S(5)).unwrap();
+            assert_eq!(s.restored.get(&restored), Some(&saved));
+        } else {
+            assert_eq!(insts[2].machine.name(), Some("s_mov_b32"));
+            assert_eq!(insts[3].machine.name(), Some("s_mov_b32"));
+        }
         // Skipped exactly where the compare fails, as without the spill.
         let LaneExit::Branch { when, .. } = s.exits[0] else {
             panic!("{:?}", s.exits)

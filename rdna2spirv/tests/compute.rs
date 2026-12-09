@@ -30,7 +30,18 @@ fn cndmask_modifiers_preserve_nan_bits_without_bitcasts() {
         [Some(0xff80_0002), Some(0x7f80_0001)]
     );
 
-    assert!(instructions(&m).all(|op| op[0] & 0xffff != Op::Bitcast.word()));
+    // The modifiers are bit operations on the dword, with no float reinterpretation (one that canonicalised the NaNs
+    // would change these bits): the only bitcasts are to a 64-bit integer (the buffer address from its two dwords).
+    let u64_types: Vec<u32> = instructions(&m)
+        .filter(|op| op[0] & 0xffff == Op::TypeInt.word() && op[2] == 64)
+        .map(|op| op[1])
+        .collect();
+    assert!(
+        instructions(&m)
+            .filter(|op| op[0] & 0xffff == Op::Bitcast.word())
+            .all(|op| u64_types.contains(&op[1])),
+        "a bitcast other than an address's"
+    );
 }
 
 fn instructions(words: &[u32]) -> impl Iterator<Item = &[u32]> {
