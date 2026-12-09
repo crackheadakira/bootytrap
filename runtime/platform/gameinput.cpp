@@ -32,7 +32,7 @@
 // The retail executable imports GameInputCreate from GameInput.dll by ordinal 1, with no name. Its caller then calls
 // RegisterDeviceCallback(gamepad, connected, blocking) on the result. The name and the xgameruntime.dll entry stay
 // for the PC API and for titles that link it through xgameruntime.
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <SDL3/SDL.h>
 
@@ -57,6 +57,9 @@
 #include "core/switches.h"
 #include "os/clock.h"
 #include "os/window.h"
+#include "os/handle.h"
+#include "os/process.h"
+#include "os/thread.h"
 
 using namespace gi;
 
@@ -914,7 +917,7 @@ bool deliver() {
         std::lock_guard lock(s.mu);
         events.swap(s.queue);
     }
-    s.delivering_thread = GetCurrentThreadId();
+    s.delivering_thread = rt::os::thread_id();
     for (const Event& e : events) deliver_event(e);
     s.delivering_thread = 0;
     std::lock_guard lock(s.mu);
@@ -935,7 +938,7 @@ bool deliver_within(uint64_t quota_us) {
         std::lock_guard lock(s.mu);
         batch.swap(s.queue);
     }
-    s.delivering_thread = GetCurrentThreadId();
+    s.delivering_thread = rt::os::thread_id();
     size_t next = 0;
     while (next < batch.size()) {
         if (next > 0) {
@@ -948,7 +951,7 @@ bool deliver_within(uint64_t quota_us) {
     std::lock_guard lock(s.mu);
     if (next < batch.size()) s.queue.insert(s.queue.begin(), batch.begin() + static_cast<std::ptrdiff_t>(next), batch.end());
     const bool remaining = !s.queue.empty();
-    if (remaining && s.wait_event) SetEvent(s.wait_event);
+    if (remaining && s.wait_event) rt::os::handle::set_event(s.wait_event);
     return remaining;
 }
 
@@ -2060,19 +2063,14 @@ void poll_and_deliver() {
         pending = !s.queue.empty();
     }
     if (!pending) return;
-    if (dispatch) SetEvent(s.wait_event);
+    if (dispatch) rt::os::handle::set_event(s.wait_event);
     else deliver();
 }
 
 void poll_thread() {
-    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-    LARGE_INTEGER due;
-    due.QuadPart = -20'000;  // 2 ms, relative
     for (;;) {
         poll_and_deliver();
-        if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
-        else rt::os::sleep_ms(1);
+        rt::os::sleep_us(2000);
     }
 }
 
@@ -2082,11 +2080,11 @@ void ensure_started() {
     if (!s.config_read) {
         s.config = read_config();
         s.config_read = true;
-        s.wait_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        s.wait_event = rt::os::handle::create_event(false, false);
     }
     if (s.config.background_thread && !s.thread_started) {
         s.thread_started = true;
-        std::thread(poll_thread).detach();
+        rt::os::start_title_thread(poll_thread);  // delivers the title's callbacks
     }
 }
 
@@ -2347,8 +2345,8 @@ public:
     HRESULT STDMETHODCALLTYPE OpenWaitHandle(HANDLE* handle) override {
         if (!handle) return E_POINTER;
         *handle = nullptr;
-        if (!DuplicateHandle(GetCurrentProcess(), g().wait_event, GetCurrentProcess(), handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
-            return HRESULT_FROM_WIN32(GetLastError());
+        *handle = rt::os::handle::duplicate(g().wait_event);
+        if (!*handle) return HRESULT_FROM_WIN32(rt::os::last_error());
         return S_OK;
     }
 
@@ -2553,7 +2551,7 @@ public:
                 found = true;
             }
         }
-        if (found && s.delivering_thread != GetCurrentThreadId()) std::lock_guard wait(s.deliver_mu);
+        if (found && s.delivering_thread != rt::os::thread_id()) std::lock_guard wait(s.deliver_mu);
         return found;
     }
 

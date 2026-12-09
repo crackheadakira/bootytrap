@@ -1,6 +1,8 @@
 #include "os/window.h"
 
 #include <SDL3/SDL.h>
+#include <vulkan/vulkan.h>
+#include <SDL3/SDL_vulkan.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -383,6 +385,9 @@ void* create(const CreateParams& params) {
         if (fill) width = usable.w, height = usable.h;
         SDL_WindowFlags flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
         flags |= params.borderless ? SDL_WINDOW_BORDERLESS : SDL_WINDOW_RESIZABLE;
+#if !defined(_WIN32)
+        flags |= SDL_WINDOW_VULKAN;  // natively the presenter's surface comes from SDL (vulkan_surface)
+#endif
         SDL_Window* sdl = SDL_CreateWindow(params.title.c_str(), width, height, flags);
         if (!sdl) {
             BT_ERROR("window", "the window could not be made: %s\n", SDL_GetError());
@@ -544,8 +549,46 @@ bool resize_now(std::uint32_t width, std::uint32_t height) {
     });
 }
 
+bool vulkan_extensions_now(std::vector<const char*>& out) {
+#if defined(_WIN32)
+    out = {"VK_KHR_surface", "VK_KHR_win32_surface"};
+    return true;
+#else
+    return on_actor([&] {
+        if (!start_video()) return false;
+        if (!SDL_Vulkan_LoadLibrary(nullptr)) {
+            BT_WARN("window", "SDL cannot load Vulkan: %s\n", SDL_GetError());
+            return false;
+        }
+        Uint32 count = 0;
+        const char* const* names = SDL_Vulkan_GetInstanceExtensions(&count);
+        if (!names) {
+            BT_WARN("window", "SDL names no Vulkan instance extensions: %s\n", SDL_GetError());
+            return false;
+        }
+        out.assign(names, names + count);
+        return true;
+    });
+#endif
+}
+
+std::uint64_t vulkan_surface_now(void* window, void* instance) {
+    return on_actor([&]() -> std::uint64_t {
+        for (const Window& w : state().windows) {
+            if (w.handle != window) continue;
+            VkSurfaceKHR surface = VK_NULL_HANDLE;
+            if (SDL_Vulkan_CreateSurface(w.sdl, static_cast<VkInstance>(instance), nullptr, &surface))
+                return std::uint64_t(surface);
+            BT_WARN("window", "SDL could not make a Vulkan surface: %s\n", SDL_GetError());
+            return 0;
+        }
+        return 0;
+    });
+}
+
 constexpr Api kApi{&title_now,   &size_now,         &focus_now,      &key_now,       &motion_now,  &pointer_now,
-                   &want_relative_now, &displays_now, &title_display_now, &sdr_white_now, &resize_now};
+                   &want_relative_now, &displays_now, &title_display_now, &sdr_white_now, &resize_now,
+                   &vulkan_extensions_now, &vulkan_surface_now};
 [[maybe_unused]] const bool g_registered = (g_api = &kApi, true);
 }  // namespace
 

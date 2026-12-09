@@ -3,7 +3,7 @@
 // DispatchMessageA loop with DefWindowProcA for what its window procedure leaves. Its procedure gets the messages
 // os/window.cpp makes from SDL events (size, focus, close, keys, mouse). A console title ignores WM_CLOSE, so
 // DefWindowProcA ends the run on it, the way the title's own ExitProcess would.
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <algorithm>
 #include <cctype>
@@ -15,6 +15,7 @@
 #include "core/process_shim.h"
 #include "core/shims.h"
 #include "os/clock.h"
+#include "os/process.h"
 #include "os/window.h"
 
 namespace {
@@ -56,14 +57,14 @@ WNDPROC proc_of(HWND window) {
 
 ATOM WINAPI register_class_ex_a(const WNDCLASSEXA* wc) {
     if (!wc || wc->cbSize != sizeof(WNDCLASSEXA) || !wc->lpszClassName) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     Classes& c = classes();
     std::lock_guard lock(c.mutex);
     const std::string name = lower(wc->lpszClassName);
     if (c.by_name.count(name)) {
-        SetLastError(ERROR_CLASS_ALREADY_EXISTS);
+        rt::os::set_last_error(ERROR_CLASS_ALREADY_EXISTS);
         return 0;
     }
     c.by_name[name] = wc->lpfnWndProc;
@@ -83,7 +84,7 @@ HWND WINAPI create_window_ex_a(DWORD ex_style, LPCSTR class_name_or_atom, LPCSTR
         if (it != classes().by_name.end()) proc = it->second;
     }
     if (!proc) {
-        SetLastError(ERROR_CANNOT_FIND_WND_CLASS);
+        rt::os::set_last_error(ERROR_CANNOT_FIND_WND_CLASS);
         return nullptr;
     }
     rt::os::window::CreateParams params;
@@ -95,7 +96,7 @@ HWND WINAPI create_window_ex_a(DWORD ex_style, LPCSTR class_name_or_atom, LPCSTR
             static_cast<unsigned long>(style), static_cast<unsigned long>(ex_style), x, y, width, height);
     const auto window = static_cast<HWND>(rt::os::window::create(params));
     if (!window) {
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        rt::os::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
     std::lock_guard lock(classes().mutex);

@@ -2,6 +2,7 @@
 #include "d3d12/vk/device.h"
 #include "diag/pipeline_stats.h"
 #include "os/library.h"
+#include "os/window.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -72,17 +73,24 @@ HRESULT build_vulkan_core(QueueTestSettings queue_test_settings, VulkanDeviceInf
         enum_inst_exts(nullptr, &ext_cnt, nullptr);
         std::vector<VkExtensionProperties> available(ext_cnt);
         enum_inst_exts(nullptr, &ext_cnt, available.data());
-        bool has_surface = false, has_win32 = false, has_caps2 = false;
+        // The surface extensions the window system needs (os/window.h: win32 on Windows, SDL's Wayland or X11 natively)
+        std::vector<const char*> surface_exts;
+        if (!rt::os::window::vulkan_instance_extensions(surface_exts))
+            surface_exts = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME};
+        const auto offered = [&](const char* name) {
+            for (const auto& e : available)
+                if (!std::strcmp(e.extensionName, name)) return true;
+            return false;
+        };
+        bool has_surface = !surface_exts.empty(), has_caps2 = false;
+        for (const char* name : surface_exts) has_surface = has_surface && offered(name);
         for (const auto& e : available) {
-            if (!std::strcmp(e.extensionName, VK_KHR_SURFACE_EXTENSION_NAME)) has_surface = true;
-            if (!std::strcmp(e.extensionName, VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) has_win32 = true;
             if (!std::strcmp(e.extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) has_caps2 = true;
             if (!std::strcmp(e.extensionName, "VK_KHR_surface_maintenance1")) surface_maintenance1_khr = true;
             if (!std::strcmp(e.extensionName, "VK_EXT_surface_maintenance1")) surface_maintenance1_ext = true;
         }
-        if (has_surface && has_win32) {
-            inst_exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-            inst_exts.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+        if (has_surface) {
+            inst_exts.insert(inst_exts.end(), surface_exts.begin(), surface_exts.end());
             // Lists the HDR10 (ST.2084) surface formats, which a PresentX plane in HDR10 can use (xbox_present.h); without it
             // the surface only offers sRGB-nonlinear ones.
             for (const auto& e : available)

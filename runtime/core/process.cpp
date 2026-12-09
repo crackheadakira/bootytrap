@@ -19,7 +19,7 @@
 // title can import them by: kernel32.dll (the classic import libraries), kernelbase.dll, and the API sets that the
 // umbrella libraries a GDK title links (OneCore_apiset.lib, mincore.lib) bind them to. The retail package's own DLLs
 // import ExitProcess from api-ms-win-core-processthreads-l1-1-0.dll.
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 #include <csignal>
@@ -36,47 +36,49 @@
 #include "core/shims.h"
 #include "core/log.h"
 #include "os/clock.h"
+#include "os/handle.h"
+#include "os/process.h"
 #include "os/text.h"
 
 namespace rt::process {
 namespace {
 
 std::vector<std::string> g_args;
-std::vector<std::wstring> g_wargs;
+std::vector<rt::os::wstring> g_wargs;  // the title's wide strings: UTF-16 on both platforms (os/wide.h)
 std::vector<char*> g_argv;
-std::vector<wchar_t*> g_wargv;
+std::vector<rt::os::wchar*> g_wargv;
 std::string g_cmdline;
-std::wstring g_wcmdline;
+rt::os::wstring g_wcmdline;
 int g_argc = 0;
 char** g_argv_ptr = nullptr;
-wchar_t** g_wargv_ptr = nullptr;
+rt::os::wchar** g_wargv_ptr = nullptr;
 
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_exited{false};
 std::atomic<int> g_exit_code{0};
 HANDLE g_done = nullptr;
 
-std::wstring quote(const std::wstring& a) {
-    if (!a.empty() && a.find_first_of(L" \t\"") == std::wstring::npos) return a;
-    std::wstring out = L"\"";
+rt::os::wstring quote(const rt::os::wstring& a) {
+    if (!a.empty() && a.find_first_of(RT_W(" \t\"")) == rt::os::wstring::npos) return a;
+    rt::os::wstring out = RT_W("\"");
     size_t slashes = 0;  // CommandLineToArgvW: backslashes are literal unless they precede a quote
-    for (wchar_t c : a) {
-        if (c == L'\\') {
+    for (rt::os::wchar c : a) {
+        if (c == RT_W('\\')) {
             ++slashes;
         } else {
-            if (c == L'"') out.append(slashes + 1, L'\\');
+            if (c == RT_W('"')) out.append(slashes + 1, RT_W('\\'));
             slashes = 0;
         }
         out += c;
     }
-    return out.append(slashes, L'\\') + L"\"";  // a trailing run is doubled before the closing quote
+    return out.append(slashes, RT_W('\\')) + RT_W("\"");  // a trailing run is doubled before the closing quote
 }
 
 // The narrow arguments are ANSI code page text, like the CRT's narrow argv; under a UTF-8 activeCodePage CP_ACP is
 // UTF-8 anyway. A character the code page has no mapping for becomes the code page's default character (or a
 // best-fit one), as in the CRT, instead of failing: std::filesystem::path::string() throws there (RT-84).
-std::string narrow(const std::wstring& w) {
-    return rt::os::ansi(std::wstring_view(w.c_str()));
+std::string narrow(const rt::os::wstring& w) {
+    return rt::os::ansi(rt::os::wstring_view(w.c_str()));
 }
 
 [[noreturn]] void end_run(int code) {
@@ -86,19 +88,22 @@ std::string narrow(const std::wstring& w) {
     bool expected = false;
     if (g_exited.compare_exchange_strong(expected, true)) {
         g_exit_code = code;
-        if (g_done) SetEvent(g_done);
+        if (g_done) rt::os::handle::set_event(g_done);
     }
     // Park until the host's ExitProcess, not ExitThread: Wine < 11.2 can exit 0 if the two race (4a9bc42a).
     if (running) rt::os::sleep_forever();
     // The run is already over: this is game code running during host shutdown (an atexit handler the game
     // registered with the shared CRT calling exit again). Finish the process with the game's exit code; ending
     // just this thread here would make the host's last thread, and so the process, exit with `code` instead.
-    ExitProcess(static_cast<UINT>(g_exit_code.load()));
+    // Natively nothing runs the entry point for us (larp does), so this is every exit: the same way out.
+    std::fflush(nullptr);
+    rt::os::exit_process(static_cast<unsigned>(g_exit_code.load()));
 }
 
 // ---- the game's atexit table
-using AtexitFn = void(__cdecl*)();
-using OnexitFn = int(__cdecl*)();
+// The title's functions, so the title's calling convention (RT_CALLBACK: Win64; natively ms_abi)
+using AtexitFn = void(RT_CALLBACK*)();
+using OnexitFn = int(RT_CALLBACK*)();
 std::mutex g_atexit_lock;
 std::vector<AtexitFn> g_atexit;
 std::atomic<DWORD> g_exiting_thread{0};
@@ -128,12 +133,12 @@ void run_atexit_handlers() {
 }
 
 // UCRT: int _crt_atexit(_PVFV), 0 on success. MSVC's atexit() and the static destructors of an EXE reach it.
-int __cdecl game_crt_atexit(AtexitFn fn) {
+int RT_CALLBACK game_crt_atexit(AtexitFn fn) {
     return fn && register_atexit(fn) ? 0 : -1;
 }
 // msvcrt.dll (MinGW): int atexit(void (*)(void)) and _onexit_t _onexit(_onexit_t).
-int __cdecl game_msvcrt_atexit(AtexitFn fn) { return game_crt_atexit(fn); }
-OnexitFn __cdecl game_onexit(OnexitFn fn) {
+int RT_CALLBACK game_msvcrt_atexit(AtexitFn fn) { return game_crt_atexit(fn); }
+OnexitFn RT_CALLBACK game_onexit(OnexitFn fn) {
     // its int result is ignored, as the CRT ignores it
     return fn && register_atexit(reinterpret_cast<AtexitFn>(fn)) ? fn : nullptr;
 }
@@ -143,7 +148,7 @@ OnexitFn __cdecl game_onexit(OnexitFn fn) {
 // and ends the run; any other thread that tries to leave waits forever. The owner may leave again from a handler
 // (undefined in C): that ends the run with the new code and skips the remaining handlers.
 bool take_exit_lock() {
-    const DWORD self = GetCurrentThreadId();
+    const DWORD self = rt::os::thread_id();
     DWORD owner = 0;
     if (g_exiting_thread.compare_exchange_strong(owner, self)) return true;
     if (owner != self) {
@@ -152,50 +157,52 @@ bool take_exit_lock() {
     return false;
 }
 // exit(): the game's handlers and static destructors, then the end of the run.
-void __cdecl game_exit(int code) {
+void RT_CALLBACK game_exit(int code) {
     if (take_exit_lock()) run_atexit_handlers();
     end_run(code);
 }
 // _exit(), _Exit(), quick_exit(): the end of the run without the atexit handlers.
-void __cdecl game_quick_exit(int code) {
+void RT_CALLBACK game_quick_exit(int code) {
     take_exit_lock();
     end_run(code);
 }
 // _cexit() runs the handlers and flushes the streams, then returns; _c_exit() only returns.
-void __cdecl game_cexit() {
+void RT_CALLBACK game_cexit() {
     run_atexit_handlers();
     std::fflush(nullptr);
 }
-void __cdecl game_c_exit() {}
+void RT_CALLBACK game_c_exit() {}
 void __stdcall game_exit_process(UINT code) { end_run(static_cast<int>(code)); }
-void __cdecl game_abort() {
+void RT_CALLBACK game_abort() {
     BT_INFO("process", "the game called abort()\n");
     // The game's signal() import is not shimmed: its handler goes into the host CRT's process-wide table, which
     // std::signal here reads too. UCRT's abort() raises SIGABRT before it terminates; do the same only when a
     // handler is installed, because raising it with the default action would terminate the host process. A handler
     // that exits ends the run itself; one that returns falls through to the CRT's abort code below.
+#if defined(_WIN32)  // natively the title's signal() is larp's CRT's, a table std::signal here does not read
     const auto previous = std::signal(SIGABRT, SIG_DFL);
     if (previous != SIG_ERR) {
         std::signal(SIGABRT, previous);
         if (previous != SIG_DFL && previous != SIG_IGN) std::raise(SIGABRT);
     }
+#endif
     end_run(3);  // the CRT's abort exit code
 }
 
 // ---- arguments
-int* __cdecl game_p_argc() { return &g_argc; }
-char*** __cdecl game_p_argv() { return &g_argv_ptr; }
-wchar_t*** __cdecl game_p_wargv() { return &g_wargv_ptr; }
-int __cdecl game_configure_argv(int) { return 0; }  // already parsed: run_entry set them
+int* RT_CALLBACK game_p_argc() { return &g_argc; }
+char*** RT_CALLBACK game_p_argv() { return &g_argv_ptr; }
+rt::os::wchar*** RT_CALLBACK game_p_wargv() { return &g_wargv_ptr; }
+int RT_CALLBACK game_configure_argv(int) { return 0; }  // already parsed: run_entry set them
 LPSTR __stdcall game_get_command_line_a() { return g_cmdline.data(); }
 LPWSTR __stdcall game_get_command_line_w() { return g_wcmdline.data(); }
-char** __cdecl game_p_acmdln_storage() {
+char** RT_CALLBACK game_p_acmdln_storage() {
     static char* p = nullptr;
     p = g_cmdline.data();
     return &p;
 }
-wchar_t** __cdecl game_p_wcmdln_storage() {
-    static wchar_t* p = nullptr;
+rt::os::wchar** RT_CALLBACK game_p_wcmdln_storage() {
+    static rt::os::wchar* p = nullptr;
     p = g_wcmdline.data();
     return &p;
 }
@@ -215,8 +222,8 @@ C* after_program_name(C* p) {
     while (*p && U(*p) <= U(' ')) ++p;
     return p;
 }
-char* __cdecl game_get_narrow_winmain_command_line() { return after_program_name(g_cmdline.data()); }
-wchar_t* __cdecl game_get_wide_winmain_command_line() { return after_program_name(g_wcmdline.data()); }
+char* RT_CALLBACK game_get_narrow_winmain_command_line() { return after_program_name(g_cmdline.data()); }
+rt::os::wchar* RT_CALLBACK game_get_wide_winmain_command_line() { return after_program_name(g_wcmdline.data()); }
 
 // The host CRT's environment tables, read when the game asks (RT-136). _environ and _wenviron are not stable: the host
 // CRT builds the wide table only when a wide environment function first runs (a host started through main() has
@@ -226,6 +233,7 @@ wchar_t* __cdecl game_get_wide_winmain_command_line() { return after_program_nam
 // Like the msvcrt.dll original, the returned table is the CRT's own and is only valid until the next _putenv: a CRT
 // startup reads it once, before the game has other threads, and a host that edits its environment concurrently with
 // a game's startup is not covered.
+#if defined(_WIN32)
 char** current_environment() {
     if (!_environ) {
         size_t size = 0;
@@ -240,21 +248,41 @@ wchar_t** current_wide_environment() {
     }
     return _wenviron;
 }
+#else
+// Natively the title's CRT is larp's, which reads the process environment: the same table, and a wide copy of it made
+// once (UTF-16, as the title reads it).
+char** current_environment() { return environ; }
+rt::os::wchar** current_wide_environment() {
+    static const std::vector<rt::os::wstring> strings = [] {
+        std::vector<rt::os::wstring> out;
+        for (char** e = environ; e && *e; ++e) out.push_back(rt::os::wide(*e));
+        return out;
+    }();
+    static std::vector<rt::os::wchar*> table = [] {
+        std::vector<rt::os::wchar*> out;
+        for (const rt::os::wstring& entry : strings) out.push_back(const_cast<rt::os::wchar*>(entry.c_str()));
+        out.push_back(nullptr);
+        return out;
+    }();
+    return table.data();
+}
+#endif
 
 // msvcrt.dll: int __getmainargs(int* argc, char*** argv, char*** env, int expand, void* startinfo)
-int __cdecl game_getmainargs(int* argc, char*** argv, char*** env, int, void*) {
+int RT_CALLBACK game_getmainargs(int* argc, char*** argv, char*** env, int, void*) {
     *argc = g_argc;
     *argv = g_argv_ptr;
     if (env) *env = current_environment();
     return 0;
 }
-int __cdecl game_wgetmainargs(int* argc, wchar_t*** argv, wchar_t*** env, int, void*) {
+int RT_CALLBACK game_wgetmainargs(int* argc, rt::os::wchar*** argv, rt::os::wchar*** env, int, void*) {
     *argc = g_argc;
     *argv = g_wargv_ptr;
     if (env) *env = current_wide_environment();
     return 0;
 }
 
+#if defined(_WIN32)  // under Wine the runtime runs the entry point; natively larp-loader does (runtime/host)
 struct EntryCall {
     void* entry;
 };
@@ -266,10 +294,11 @@ DWORD WINAPI game_thread(void* p) {
     const DWORD code = entry(nullptr);
     end_run(static_cast<int>(code));  // returning from the entry point is an exit too
 }
+#endif
 
 }  // namespace
 
-void set_command_line(const std::wstring& program, const std::vector<std::wstring>& args) {
+void set_command_line(const rt::os::wstring& program, const std::vector<rt::os::wstring>& args) {
     g_wargs.clear();
     g_wargs.push_back(program);
     g_wargs.insert(g_wargs.end(), args.begin(), args.end());
@@ -277,7 +306,7 @@ void set_command_line(const std::wstring& program, const std::vector<std::wstrin
     g_wcmdline.clear();
     for (auto& a : g_wargs) {
         g_args.push_back(narrow(a));
-        if (!g_wcmdline.empty()) g_wcmdline += L' ';
+        if (!g_wcmdline.empty()) g_wcmdline += RT_W(' ');
         g_wcmdline += quote(a);
     }
     g_cmdline = narrow(g_wcmdline);
@@ -292,6 +321,7 @@ void set_command_line(const std::wstring& program, const std::vector<std::wstrin
     g_wargv_ptr = g_wargv.data();
 }
 
+#if defined(_WIN32)
 int run_entry(void* entry, size_t stack_bytes) {
     {
         std::lock_guard<std::mutex> lock(g_atexit_lock);
@@ -331,6 +361,7 @@ int run_entry(void* entry, size_t stack_bytes) {
     g_running = false;
     return g_exit_code.load();
 }
+#endif
 
 void exit_run(int code) { end_run(code); }
 

@@ -1,6 +1,6 @@
 #pragma once
-// The runtime's own helper threads (watchers, reporters, samplers). Threads that run title code are made by the
-// loader and process code, not here.
+// The runtime's own helper threads (watchers, reporters, samplers), and start_title_thread for the few runtime threads
+// that call into the title (callbacks it registered). The title's own threads are made by the loader and process code.
 
 #include <chrono>
 #include <cstdint>
@@ -9,6 +9,10 @@
 #include <memory>
 #include <thread>
 #include <utility>
+
+#if !defined(_WIN32)
+extern "C" void bt_host_thread_teb();  // runtime/host: larp's TEB for the calling thread (gs, static TLS)
+#endif
 
 namespace rt::os {
 
@@ -20,6 +24,19 @@ inline bool start_thread(std::function<void()> fn) {
     } catch (...) {
         return false;
     }
+}
+
+// Runs fn on a detached thread that may call title code: natively it first gets larp's TEB, which title code reads
+// through gs (on Windows every thread already has one). False when no thread could be made.
+inline bool start_title_thread(std::function<void()> fn) {
+#if defined(_WIN32)
+    return start_thread(std::move(fn));
+#else
+    return start_thread([fn = std::move(fn)] {
+        bt_host_thread_teb();
+        fn();
+    });
+#endif
 }
 
 enum class Waited { done, timed_out, not_started };

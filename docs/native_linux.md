@@ -142,5 +142,13 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
        the title or XAsync calls (ms_abi natively). The game/overlay folders live in `platform/game_paths.cpp`. The
        native run loads the runtime through the shims (`InitializeApiImplEx2`), then stops at the first call to
        `GameInput.dll!#1` (GameInputCreate). Next: GameInput, the window shim and the SDL surface.
+     - 6c-7, done: GameInput, the window shim, `os/window.cpp` and the CRT start-up/exit shims (`process.cpp`) natively.
+       Native windows are `SDL_WINDOW_VULKAN`; `os::window` names the surface's instance extensions (SDL's Wayland/X11
+       list natively, win32 under Wine) and makes the surface (`SDL_Vulkan_CreateSurface`). GameInput's poll thread
+       delivers title callbacks, so it starts through `os::start_title_thread` (larp's TEB first, `bt_host_thread_teb`).
+       The CRT shims were `__cdecl` (System V natively): now `RT_CALLBACK`, with UTF-16 argv/environment; Wine's
+       `run_entry` is Windows-only, natively the title's exit ends the process. 22 → 21 missing; the native run starts
+       SDL video (Wayland), loads the runtime, then stops at `XCRDAPI.dll!DStorageGetFactory`. Next: DirectStorage and
+       the file system shim.
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

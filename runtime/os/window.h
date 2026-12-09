@@ -62,6 +62,8 @@ struct Api {
     std::uint32_t (*title_display)();
     float (*sdr_white_nits)();
     bool (*resize)(std::uint32_t width, std::uint32_t height);
+    bool (*vulkan_extensions)(std::vector<const char*>& out);
+    std::uint64_t (*vulkan_surface)(void* window, void* instance);
 };
 inline const Api* g_api = nullptr;
 
@@ -112,5 +114,19 @@ inline float sdr_white_nits() { return g_api ? g_api->sdr_white_nits() : 0.0f; }
 
 // Resizes the title window's client area, in pixels; false before it exists.
 inline bool resize(std::uint32_t width, std::uint32_t height) { return g_api && g_api->resize(width, height); }
+
+// The Vulkan instance extensions a surface on these windows needs (VK_KHR_surface and the platform's: win32 on
+// Windows; natively what SDL's video driver asks for, Wayland or X11). The names live for the process. False without
+// a window system (a test without the actor: `out` stays empty).
+inline bool vulkan_instance_extensions(std::vector<const char*>& out) {
+    out.clear();
+    return g_api && g_api->vulkan_extensions(out);
+}
+
+// A VkSurfaceKHR (as an integer) for a window create() made, on a VkInstance that has vulkan_instance_extensions; 0
+// when it cannot be made. Natively the only way to one; on Windows the D3D12 layer makes Win32 surfaces itself.
+inline std::uint64_t vulkan_surface(void* window, void* instance) {
+    return g_api ? g_api->vulkan_surface(window, instance) : 0;
+}
 
 }  // namespace rt::os::window

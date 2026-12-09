@@ -30,6 +30,14 @@ inline bool reset_event(HANDLE event) { return ResetEvent(event) != 0; }
 // WAIT_OBJECT_0 when signalled, WAIT_TIMEOUT, or WAIT_FAILED.
 inline std::uint32_t wait(HANDLE handle, std::uint32_t milliseconds) { return WaitForSingleObject(handle, milliseconds); }
 
+// A second handle to the same object (DuplicateHandle in this process, same access); null on failure.
+inline HANDLE duplicate(HANDLE handle) {
+    HANDLE out = nullptr;
+    return DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &out, 0, FALSE, DUPLICATE_SAME_ACCESS)
+               ? out
+               : nullptr;
+}
+
 inline bool close(HANDLE handle) { return handle && CloseHandle(handle) != 0; }
 
 // Whether `handle` names an open handle. Natively larp has no GetHandleInformation: only null and

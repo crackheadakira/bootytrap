@@ -6,8 +6,9 @@
 // winnt.h and winerror.h, with the SDK's names and Win64 layouts: larp-loader hands fault handlers exactly this
 // CONTEXT and EXCEPTION_RECORD (crates/larp-loader/src/linux/seh.rs), and the PE structs describe the title's images.
 
-// RT_CALLBACK marks a lambda that the title, larp or XAsync calls through a CALLBACK/WINAPI pointer: `[](...)
-// RT_CALLBACK { ... }`. Windows has one x64 calling convention, so it is empty there; natively it is ms_abi.
+// RT_CALLBACK marks code the title, larp or XAsync calls where nothing else names a calling convention: lambdas
+// (`[](...) RT_CALLBACK { ... }`) and shims of __cdecl CRT functions. Windows has one x64 calling convention, so it is
+// empty there; natively it is ms_abi (natively __cdecl stays the host's System V).
 #if defined(_WIN32)
 #include <windows.h>
 #include <intrin.h>  // _ReturnAddress, as natively below
@@ -502,5 +503,49 @@ typedef DWORD TP_WAIT_RESULT;
 typedef void(CALLBACK* PTP_WORK_CALLBACK)(PTP_CALLBACK_INSTANCE, PVOID, PTP_WORK);
 typedef void(CALLBACK* PTP_TIMER_CALLBACK)(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER);
 typedef void(CALLBACK* PTP_WAIT_CALLBACK)(PTP_CALLBACK_INSTANCE, PVOID, PTP_WAIT, TP_WAIT_RESULT);
+
+// ---- winuser.h: what the window shim (platform/window_shim.cpp) serves the title, in Win64 layouts ----
+typedef UINT_PTR WPARAM;
+typedef LONG_PTR LPARAM;
+typedef LONG_PTR LRESULT;
+typedef WORD ATOM;
+typedef void* HMENU;
+typedef void* HICON;
+typedef void* HCURSOR;
+typedef void* HBRUSH;
+typedef LRESULT(CALLBACK* WNDPROC)(HWND, UINT, WPARAM, LPARAM);
+typedef struct tagWNDCLASSEXA {
+    UINT cbSize;
+    UINT style;
+    WNDPROC lpfnWndProc;
+    int cbClsExtra;
+    int cbWndExtra;
+    HINSTANCE hInstance;
+    HICON hIcon;
+    HCURSOR hCursor;
+    HBRUSH hbrBackground;
+    LPCSTR lpszMenuName;
+    LPCSTR lpszClassName;
+    HICON hIconSm;
+} WNDCLASSEXA;
+typedef struct tagMSG {
+    HWND hwnd;
+    UINT message;
+    WPARAM wParam;
+    LPARAM lParam;
+    DWORD time;
+    POINT pt;
+} MSG;
+static_assert(sizeof(WNDCLASSEXA) == 80 && sizeof(MSG) == 48, "the SDK's Win64 sizes");
+#define CW_USEDEFAULT ((int)0x80000000)
+#define WS_POPUP 0x80000000u
+#define WS_CAPTION 0x00C00000u
+#define SW_HIDE 0
+#define SW_SHOWMAXIMIZED 3
+#define SW_MAXIMIZE 3
+#define PM_REMOVE 0x0001u
+#define WM_CLOSE 0x0010u
+#define ERROR_CANNOT_FIND_WND_CLASS 1407L
+#define ERROR_CLASS_ALREADY_EXISTS 1410L
 
 #endif  // !_WIN32

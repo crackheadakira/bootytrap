@@ -622,10 +622,15 @@ elseif(NOT WIN32)
                    os/native/fault.cpp memory/xmem.cpp d3d12/xs/d3d12_xs.cpp d3d12/xs/xg_xs.cpp
                    core/library_loader.cpp platform/xgameruntime.cpp platform/xgameruntime_user.cpp
                    platform/xgameruntime_gamesave.cpp platform/xgameruntime_store.cpp platform/xgameruntime_offline.cpp
-                   platform/game_paths.cpp diag/diag_flow.cpp)
+                   platform/game_paths.cpp diag/diag_flow.cpp platform/gameinput.cpp platform/window_shim.cpp
+                   os/window.cpp core/process.cpp)
     target_include_directories(bootytrap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(bootytrap PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(bootytrap PRIVATE bootytrap_host bootytrap_win32)
+    # The window, input and the presenter's surface (os/window.cpp, platform/gameinput.cpp): the system's SDL3, the
+    # same 3.4 release the Windows build pins
+    find_package(SDL3 3.2 CONFIG REQUIRED COMPONENTS SDL3-shared)
+    target_link_libraries(bootytrap PRIVATE SDL3::SDL3-shared)
     # The D3D12 layer (bootytrap_d3d12_com, below the Vulkan headers) links in there; these two it needs are portable.
     add_library(bootytrap_root_signature STATIC d3d12/com/root_signature.cpp)
     add_library(bootytrap_d3d12_xs_rootsig STATIC d3d12/xs/d3d12_xs_rootsig.cpp)

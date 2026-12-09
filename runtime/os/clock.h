@@ -8,6 +8,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <cerrno>
 #include <sched.h>
 #include <time.h>
 #endif
@@ -61,6 +62,24 @@ inline void sleep_ms(std::uint64_t ms) {
         return;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+// A short sleep that keeps its length (a poll interval of a few ms): on Windows a high-resolution waitable timer per
+// thread, since Sleep rounds to the timer tick; natively clock_nanosleep, which already does.
+inline void sleep_us(std::uint64_t us) {
+#if defined(_WIN32)
+    thread_local HANDLE timer = [] {
+        HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        return t ? t : CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }();
+    LARGE_INTEGER due;
+    due.QuadPart = -static_cast<LONGLONG>(us * 10);  // 100 ns units, relative
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+    else Sleep(DWORD(us / 1000 ? us / 1000 : 1));
+#else
+    timespec t{time_t(us / 1'000'000), long(us % 1'000'000) * 1000};
+    while (clock_nanosleep(CLOCK_MONOTONIC, 0, &t, &t) == EINTR) {}
+#endif
 }
 
 [[noreturn]] inline void sleep_forever() {

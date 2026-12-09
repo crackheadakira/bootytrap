@@ -15,6 +15,10 @@ static_assert(sizeof(DXGI_ADAPTER_DESC1) == 312, "DXGI struct layout as the Wind
 #include "os/vm.h"
 
 // Not called: makes the compiler check the os/ backends against their native provider (os/native/larp.h).
+// The storage of the one interface ID that is a variable (unknwnbase.h's DEFINE_GUID, which a Windows build gets
+// from uuid.lib); the D3D12/DXGI IIDs are __uuidof constants (os/native/include/d3d12.h).
+extern "C" const IID IID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
 extern "C" bool bt_native_os_check() {
     namespace vm = rt::os::vm;
     void* p = vm::allocate(nullptr, vm::page_size(), vm::kReadWrite);

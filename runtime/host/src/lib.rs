@@ -224,6 +224,13 @@ pub extern "C" fn bt_host_export(name: *const c_char) -> *const c_void {
         .map_or(std::ptr::null(), |address| address as *const c_void)
 }
 
+/// Gives the calling thread larp's TEB (gs base, static TLS slots) now: for a runtime thread that will call title code
+/// before it calls anything of larp's (os/thread.h, start_title_thread).
+#[unsafe(no_mangle)]
+pub extern "C" fn bt_host_thread_teb() {
+    larp_loader::linux::teb::ensure_current_thread_teb();
+}
+
 fn nothing() {}
 
 /// Attaches the title's DLLs and runs the entry point on a thread with the stack the image asks for; its exit code,

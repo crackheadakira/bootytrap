@@ -16,7 +16,9 @@
 #include <string>
 
 #include "core/shims.h"
+#include "core/process_shim.h"
 #include "core/title_device.h"
+#include "os/text.h"
 #include "platform/file_system.h"
 #include "os/fault.h"
 #include "os/vm.h"
@@ -121,6 +123,8 @@ int main(int argc, char** argv) {
     // GAME: reads come from the game folder, writes go to the overlay (platform/file_system.h), as under Wine
     overlay_dir = overlay_dir.empty() ? game_dir / "overlay" : std::filesystem::absolute(overlay_dir);
     rt::fs::configure(game_dir, overlay_dir);
+    // The title's argv and GetCommandLine (core/process.cpp): its own name, no arguments yet
+    rt::process::set_command_line(rt::os::wide(exe.filename().string()), {});
     if (cache_dir.empty()) cache_dir = std::filesystem::temp_directory_path() / "bootytrap-native";
 
     bt_host_set_shims(&find_shim);

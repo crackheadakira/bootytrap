@@ -558,7 +558,7 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
         return nullptr;
     }
     // The window's Vulkan surface, made again when one is lost (a display gone): VulkanSwapchain never keeps the
-    // window, this does. Natively the surface comes from the SDL window (os/window.h), not yet wired: no presenter.
+    // window, this does. Natively the surface comes from the SDL window (os/window.h).
 #if defined(_WIN32)
     const auto create_surface = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(
         info.get_instance_proc(info.instance, "vkCreateWin32SurfaceKHR"));
@@ -572,9 +572,8 @@ std::unique_ptr<WindowPresenter> create_window_presenter(ID3D12Device* device, H
         return create_surface(instance, &surface_info, nullptr, &made) == VK_SUCCESS ? made : VK_NULL_HANDLE;
     };
 #else
-    const auto make_surface = []() -> VkSurfaceKHR {
-        BT_WARN_FIRST(1, "d3d12", "no native window surface yet: nothing is presented\n");
-        return VK_NULL_HANDLE;
+    const auto make_surface = [hwnd = window, instance = info.instance]() -> VkSurfaceKHR {
+        return reinterpret_cast<VkSurfaceKHR>(rt::os::window::vulkan_surface(hwnd, instance));
     };
 #endif
     const VkSurfaceKHR surface = make_surface();
