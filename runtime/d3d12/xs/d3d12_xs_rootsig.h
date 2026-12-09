@@ -43,4 +43,13 @@ bool copy_rts0_blob_clear_xbox_flags(const void* data, size_t size, std::vector<
 // The DXBC container hash of `blob` (bytes 20..size), as stored at bytes 4..19. `size` must be at least 20.
 void dxbc_checksum(const uint8_t* blob, size_t size, uint32_t out[4]);
 
+// D3D12SerializeVersionedRootSignature's blob, written here rather than by the host's d3d12.dll (natively there is
+// none): a DXBC container with one RTS0 chunk, laid out as the PC serializer lays it out. The payload is the header
+// (version 1/2/3 for 1.0/1.1/1.2, parameter count and offset, sampler count and offset, flags), the parameter table
+// ({type, visibility, offset} each), every parameter's payload in order (a table's {count, offset} with its ranges
+// right after it), then the static samplers (13 dwords, 14 in 1.2); the container carries dxbc_checksum. `desc` is
+// written as given, Xbox flags included (callers clear them first). False, with `out` empty, for an unknown version
+// or a null array with a non-zero count, which the PC serializer refuses with E_INVALIDARG too.
+bool serialize_root_signature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc, std::vector<uint8_t>& out);
+
 }  // namespace rt::d3d12_xs

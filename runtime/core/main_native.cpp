@@ -19,6 +19,8 @@
 #include <string>
 
 #include "core/shims.h"
+#include "d3d12/com/root_signature.h"
+#include "d3d12/xs/d3d12_xs_rootsig.h"
 #include "core/process_shim.h"
 #include "core/title_device.h"
 #include "os/text.h"
@@ -144,6 +146,46 @@ int self_test_os() {
           rt::os::existing_case(dir, "DATA/new/File.txt", false) == dir / "Data" / "new" / "File.txt");
     reader.close();
     std::filesystem::remove_all(dir, ec);
+
+    // The root-signature serializer (natively the only one) against the RTS0 parser the Vulkan device reads with
+    D3D12_DESCRIPTOR_RANGE1 ranges[2] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 3, 1, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC, 0},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+         D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}};
+    D3D12_ROOT_PARAMETER1 params[3] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = {2, 0, 5};
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = {2, ranges};
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[2].Descriptor = {7, 2, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+    D3D12_STATIC_SAMPLER_DESC1 sampler{};
+    sampler.Filter = D3D12_FILTER_ANISOTROPIC;
+    sampler.MaxAnisotropy = 16;
+    sampler.MaxLOD = 1000.0f;
+    sampler.ShaderRegister = 4;
+    sampler.Flags = D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
+    desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_2;
+    desc.Desc_1_2 = {3, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    std::vector<std::uint8_t> blob;
+    const bool serialized = rt::d3d12_xs::serialize_root_signature(desc, blob);
+    const rt::rootsig::DecodeResult parsed = rt::rootsig::parse_rts0(blob.data(), blob.size());
+    const auto& sig = parsed.sig;
+    check("root signature 1.2: serialized and parsed back", serialized && parsed.ok);
+    check("  parameters, ranges and the sampler come back as written",
+          parsed.ok && sig.params.size() == 3 && sig.params[0].num_values == 5 && sig.params[1].ranges.size() == 2 &&
+              sig.params[1].ranges[0].num_descriptors == 8 && sig.params[1].ranges[0].register_space == 1 &&
+              sig.params[1].ranges[1].offset_in_table == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND &&
+              sig.params[2].descriptor_register == 7 && sig.params[2].descriptor_space == 2 &&
+              sig.static_samplers.size() == 1 && sig.static_samplers[0].max_anisotropy == 16 &&
+              sig.static_samplers[0].flags == D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES &&
+              sig.flags == D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+    std::uint32_t hash[4];
+    rt::d3d12_xs::dxbc_checksum(blob.data(), blob.size(), hash);
+    check("  the container's checksum is its contents'",
+          blob.size() > 20 && std::memcmp(blob.data() + 4, hash, 16) == 0);
     std::printf("[self-test] %s\n", failed ? "FAILED" : "all ok");
     return failed ? 1 : 0;
 }

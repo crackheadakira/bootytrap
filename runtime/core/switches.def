@@ -213,6 +213,7 @@ SWITCH(SDR_EOTF, str, "srgb", present, "SDR decode: srgb (piecewise) or gamma22 
 SWITCH(ANALYTICS_FORM, str, "", platform, "Form factor string XSystemGetAnalyticsInfo reports (default Xbox Series X)")
 SWITCH(CONTENT_PACKAGES, str, "", platform, "Installed content packages: id1=path1;id2=path2")
 SWITCH(D3D12, str, "", platform, "vulkan: the Vulkan-backed device instead of the host's D3D12")
+SWITCH(ROOTSIG_CHECK, flag, "0", platform, "Under Wine: serialize each root signature with Bootytrap's own writer as well and log where it differs from the host d3d12.dll's (the title still gets the host's)")
 SWITCH(DEVICE_TYPE, u64, "7", platform, "XSystemGetDeviceType value 0..8 (default 7, Series X)")
 SWITCH(FILE_REPLACE, str, "", platform, "<game path>=<host file>[;...]: the game reads the host file instead")
 SWITCH(GAMERTAG, str, "Player", platform, "Offline user's gamertag (printable ASCII, at most 15 characters)")

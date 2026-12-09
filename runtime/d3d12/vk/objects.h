@@ -5,6 +5,7 @@
 
 #include "os/vm.h"
 #include "d3d12/vk/device_state.h"
+#include "d3d12/com/blob.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -591,33 +592,8 @@ private:
     std::string content_;
 };
 
-// The ID3DBlob GetCachedBlob returns.
-class CachedBlob final : public ID3DBlob {
-public:
-    explicit CachedBlob(std::vector<std::uint8_t> bytes) : bytes_(std::move(bytes)) {}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
-        if (!out) return E_POINTER;
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D10Blob)) {
-            AddRef();
-            *out = static_cast<ID3DBlob*>(this);
-            return S_OK;
-        }
-        *out = nullptr;
-        return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const ULONG left = --refs_;
-        if (!left) delete this;
-        return left;
-    }
-    LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return bytes_.data(); }
-    SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return bytes_.size(); }
-
-private:
-    std::vector<std::uint8_t> bytes_;
-    std::atomic<ULONG> refs_{1};
-};
+// The ID3DBlob GetCachedBlob returns (d3d12/com/blob.h)
+using CachedBlob = rt::d3d12::Blob;
 
 // A shader as the key sees it, without reading the whole program on every PSO: a DXBC container already carries a
 // checksum of its contents (bytes 4..19), so that and the size stand for it. A container without one (all zero, as

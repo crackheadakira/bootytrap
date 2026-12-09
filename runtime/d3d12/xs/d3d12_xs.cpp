@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
+#include <new>
+#include <vector>
 
 #ifdef BOOTYTRAP_VULKAN_DEVICE
 #include "d3d12/com/d3d12_com.h"
@@ -24,6 +26,7 @@
 #include "core/shims.h"
 #include "core/log.h"
 #include "core/switches.h"
+#include "d3d12/com/blob.h"
 
 namespace {
 
@@ -61,19 +64,67 @@ bool host_serializes_1_2(SerializeFn fn) {
     return supported;
 }
 
+// Bootytrap's own serializer (d3d12_xs_rootsig.h): what the title gets where there is no host d3d12.dll (natively),
+// and what BOOTYTRAP_ROOTSIG_CHECK compares with the host's under Wine.
+HRESULT serialize_ours(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc, ID3DBlob** blob, ID3DBlob** error) {
+    if (error) *error = nullptr;
+    if (!blob) return E_INVALIDARG;
+    *blob = nullptr;
+    std::vector<uint8_t> bytes;
+    if (!rt::d3d12_xs::serialize_root_signature(desc, bytes)) return E_INVALIDARG;
+    *blob = new (std::nothrow) rt::d3d12::Blob(std::move(bytes));
+    return *blob ? S_OK : E_OUTOFMEMORY;
+}
+
+// BOOTYTRAP_ROOTSIG_CHECK: the host serialized `desc` into `host_blob` (with `hr`); ours must give the same bytes.
+void check_against_host(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc, HRESULT hr, ID3DBlob* const* host_blob) {
+    static const bool on = bootytrap::sw::get(bootytrap::sw::ROOTSIG_CHECK);
+    if (!on) return;
+    static std::atomic<unsigned> same{0}, differ{0};
+    std::vector<uint8_t> ours;
+    const bool ours_ok = rt::d3d12_xs::serialize_root_signature(desc, ours);
+    const auto* host_bytes = SUCCEEDED(hr) && host_blob && *host_blob
+                                 ? static_cast<const uint8_t*>((*host_blob)->GetBufferPointer())
+                                 : nullptr;
+    const size_t host_size = host_bytes ? (*host_blob)->GetBufferSize() : 0;
+    if (ours_ok == (host_bytes != nullptr) &&
+        (!ours_ok || (ours.size() == host_size && std::memcmp(ours.data(), host_bytes, host_size) == 0))) {
+        const unsigned n = ++same;
+        if (n == 1 || (n & (n - 1)) == 0)
+            BT_INFO("rootsig check", "%u root signature(s) serialized identically to the host's (%u differed)\n", n,
+                    differ.load());
+        return;
+    }
+    if (++differ > 16) return;
+    size_t at = 0;
+    while (at < ours.size() && at < host_size && ours[at] == host_bytes[at]) ++at;
+    const auto dword = [](const uint8_t* p, size_t size, size_t off) -> unsigned {
+        if (!p || off + 4 > size) return 0xFFFFFFFFu;
+        uint32_t v;
+        std::memcpy(&v, p + off, 4);
+        return v;
+    };
+    const size_t d = at & ~size_t(3);
+    BT_WARN("rootsig check", "version %d, %u parameters: ours %s %zu bytes, the host's (hr 0x%08lx) %zu bytes; first "
+            "difference at byte %zu (dword ours 0x%08x, host 0x%08x)\n",
+            static_cast<int>(desc.Version), unsigned(desc.Desc_1_1.NumParameters), ours_ok ? "ok," : "refused,",
+            ours.size(), static_cast<unsigned long>(hr), host_size, at, dword(ours.data(), ours.size(), d),
+            dword(host_bytes, host_size, d));
+}
+
 HRESULT WINAPI serialize_root_signature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc,
                                         ID3DBlob** blob, ID3DBlob** error) {
     static auto fn = reinterpret_cast<SerializeFn>(host("D3D12SerializeVersionedRootSignature"));
-    if (!fn) return E_NOTIMPL;
-    if (!desc) return fn(desc, blob, error);
+    if (!desc) return fn ? fn(desc, blob, error) : E_INVALIDARG;
 
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC cleared{};
     if (!rt::d3d12_xs::copy_versioned_root_signature_desc_clear_xbox_flags(*desc, cleared)) {
         BT_INFO("d3d12_xs", "D3D12SerializeVersionedRootSignature: unknown descriptor version %d; "
                      "forwarding unchanged (Xbox flags not cleared)\n",
                      static_cast<int>(desc->Version));
-        return fn(desc, blob, error);
+        return fn ? fn(desc, blob, error) : E_INVALIDARG;
     }
+    if (!fn) return serialize_ours(cleared, blob, error);
     if (cleared.Version == D3D_ROOT_SIGNATURE_VERSION_1_2 && !host_serializes_1_2(fn)) {
         // Windows 10's d3d12.dll stops at 1.1 (d3d12_xs_rootsig.h). Rewrite as 1.1 when nothing is lost.
         std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
@@ -87,9 +138,13 @@ HRESULT WINAPI serialize_root_signature(const D3D12_VERSIONED_ROOT_SIGNATURE_DES
         }
         BT_INFO_FIRST(1, "d3d12_xs", "the host d3d12.dll serializes root signatures only up to 1.1; version 1.2 "
                               "descriptions without static sampler flags are serialized as 1.1\n");
-        return fn(&v11, blob, error);
+        const HRESULT hr = fn(&v11, blob, error);
+        check_against_host(v11, hr, blob);
+        return hr;
     }
-    return fn(&cleared, blob, error);
+    const HRESULT hr = fn(&cleared, blob, error);
+    check_against_host(cleared, hr, blob);
+    return hr;
 }
 
 // The package DLLs import the versioned serializer; the legacy entry point is kept because it is trivial to forward
@@ -98,16 +153,24 @@ HRESULT WINAPI serialize_root_signature_legacy(const D3D12_ROOT_SIGNATURE_DESC* 
                                                D3D_ROOT_SIGNATURE_VERSION version, ID3DBlob** blob,
                                                ID3DBlob** error) {
     static auto fn = reinterpret_cast<LegacySerializeFn>(host("D3D12SerializeRootSignature"));
-    if (!fn) return E_NOTIMPL;
-    if (!desc) return fn(desc, version, blob, error);
+    if (!desc) return fn ? fn(desc, version, blob, error) : E_INVALIDARG;
 
     D3D12_ROOT_SIGNATURE_DESC cleared{};
     rt::d3d12_xs::copy_root_signature_desc_clear_xbox_flags(*desc, cleared);
+    if (!fn) {
+        if (version != D3D_ROOT_SIGNATURE_VERSION_1_0) return E_INVALIDARG;  // the legacy entry point is 1.0 only
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned{};
+        versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+        versioned.Desc_1_0 = cleared;
+        return serialize_ours(versioned, blob, error);
+    }
     return fn(&cleared, version, blob, error);
 }
 
 HRESULT WINAPI create_root_signature_deserializer(const void* data, SIZE_T size, REFIID iid, void** out) {
     static auto fn = reinterpret_cast<DeserializerFn>(host("D3D12CreateRootSignatureDeserializer"));
+    BT_INFO_FIRST(1, "d3d12_xs", "the title creates a root signature deserializer%s\n",
+                  fn ? "" : " (not served without a host d3d12.dll yet: E_NOTIMPL)");
     if (!fn) return E_NOTIMPL;
 
     // The host deserializer rejects a blob whose RTS0 flags carry the Xbox high

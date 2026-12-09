@@ -1,5 +1,6 @@
 #include "d3d12/xs/d3d12_xs_rootsig.h"
 
+#include <cstddef>
 #include <cstring>
 
 namespace rt::d3d12_xs {
@@ -160,6 +161,112 @@ bool copy_rts0_blob_clear_xbox_flags(const void* data, size_t size, std::vector<
         return true;
     }
     return false;
+}
+
+namespace {
+
+// Little-endian dwords, patched in place for the offsets written before what they point at.
+struct Rts0Writer {
+    std::vector<uint8_t> bytes;
+    size_t at() const { return bytes.size(); }
+    void u32(uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    }
+    void f32(float f) {
+        uint32_t v;
+        std::memcpy(&v, &f, sizeof(v));
+        u32(v);
+    }
+    void patch(size_t where, uint32_t v) { std::memcpy(bytes.data() + where, &v, sizeof(v)); }
+};
+
+// D3D12_DESCRIPTOR_RANGE has no Flags (1.0); D3D12_DESCRIPTOR_RANGE1 has them before the table offset.
+void write_range(Rts0Writer& w, const D3D12_DESCRIPTOR_RANGE& r) {
+    w.u32(r.RangeType), w.u32(r.NumDescriptors), w.u32(r.BaseShaderRegister), w.u32(r.RegisterSpace);
+    w.u32(r.OffsetInDescriptorsFromTableStart);
+}
+void write_range(Rts0Writer& w, const D3D12_DESCRIPTOR_RANGE1& r) {
+    w.u32(r.RangeType), w.u32(r.NumDescriptors), w.u32(r.BaseShaderRegister), w.u32(r.RegisterSpace);
+    w.u32(r.Flags), w.u32(r.OffsetInDescriptorsFromTableStart);
+}
+void write_descriptor(Rts0Writer& w, const D3D12_ROOT_DESCRIPTOR& d) {
+    w.u32(d.ShaderRegister), w.u32(d.RegisterSpace);
+}
+void write_descriptor(Rts0Writer& w, const D3D12_ROOT_DESCRIPTOR1& d) {
+    w.u32(d.ShaderRegister), w.u32(d.RegisterSpace), w.u32(d.Flags);
+}
+void write_sampler_common(Rts0Writer& w, const D3D12_STATIC_SAMPLER_DESC& s) {
+    w.u32(s.Filter), w.u32(s.AddressU), w.u32(s.AddressV), w.u32(s.AddressW), w.f32(s.MipLODBias);
+    w.u32(s.MaxAnisotropy), w.u32(s.ComparisonFunc), w.u32(s.BorderColor), w.f32(s.MinLOD), w.f32(s.MaxLOD);
+    w.u32(s.ShaderRegister), w.u32(s.RegisterSpace), w.u32(s.ShaderVisibility);
+}
+void write_sampler(Rts0Writer& w, const D3D12_STATIC_SAMPLER_DESC& s) { write_sampler_common(w, s); }
+void write_sampler(Rts0Writer& w, const D3D12_STATIC_SAMPLER_DESC1& s) {
+    write_sampler_common(w, reinterpret_cast<const D3D12_STATIC_SAMPLER_DESC&>(s));  // the 1.2 struct extends it
+    w.u32(s.Flags);
+}
+static_assert(offsetof(D3D12_STATIC_SAMPLER_DESC1, Flags) == sizeof(D3D12_STATIC_SAMPLER_DESC));
+
+template <class Desc>
+bool write_rts0(uint32_t version, const Desc& d, std::vector<uint8_t>& payload) {
+    if ((d.NumParameters && !d.pParameters) || (d.NumStaticSamplers && !d.pStaticSamplers)) return false;
+    Rts0Writer w;
+    w.u32(version), w.u32(d.NumParameters), w.u32(24), w.u32(d.NumStaticSamplers), w.u32(0), w.u32(d.Flags);
+    const size_t table = w.at();
+    for (UINT i = 0; i < d.NumParameters; ++i)
+        w.u32(d.pParameters[i].ParameterType), w.u32(d.pParameters[i].ShaderVisibility), w.u32(0);
+    for (UINT i = 0; i < d.NumParameters; ++i) {
+        const auto& p = d.pParameters[i];
+        w.patch(table + 12 * i + 8, static_cast<uint32_t>(w.at()));
+        switch (p.ParameterType) {
+            case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+                const auto& t = p.DescriptorTable;
+                if (t.NumDescriptorRanges && !t.pDescriptorRanges) return false;
+                w.u32(t.NumDescriptorRanges), w.u32(static_cast<uint32_t>(w.at() + 4));
+                for (UINT r = 0; r < t.NumDescriptorRanges; ++r) write_range(w, t.pDescriptorRanges[r]);
+                break;
+            }
+            case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+                w.u32(p.Constants.ShaderRegister), w.u32(p.Constants.RegisterSpace), w.u32(p.Constants.Num32BitValues);
+                break;
+            case D3D12_ROOT_PARAMETER_TYPE_CBV:
+            case D3D12_ROOT_PARAMETER_TYPE_SRV:
+            case D3D12_ROOT_PARAMETER_TYPE_UAV: write_descriptor(w, p.Descriptor); break;
+            default: return false;
+        }
+    }
+    w.patch(16, static_cast<uint32_t>(w.at()));
+    for (UINT i = 0; i < d.NumStaticSamplers; ++i) write_sampler(w, d.pStaticSamplers[i]);
+    payload = std::move(w.bytes);
+    return true;
+}
+
+}  // namespace
+
+bool serialize_root_signature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc, std::vector<uint8_t>& out) {
+    out.clear();
+    std::vector<uint8_t> payload;
+    bool ok = false;
+    switch (desc.Version) {
+        case D3D_ROOT_SIGNATURE_VERSION_1_0: ok = write_rts0(1, desc.Desc_1_0, payload); break;
+        case D3D_ROOT_SIGNATURE_VERSION_1_1: ok = write_rts0(2, desc.Desc_1_1, payload); break;
+        case D3D_ROOT_SIGNATURE_VERSION_1_2: ok = write_rts0(3, desc.Desc_1_2, payload); break;
+        default: break;
+    }
+    if (!ok) return false;
+    // DXBC: magic, checksum, version 1, total size, one chunk at 36; the chunk is "RTS0", its size, the payload
+    Rts0Writer c;
+    c.bytes = {'D', 'X', 'B', 'C'};
+    c.bytes.resize(20, 0);
+    c.u32(1), c.u32(static_cast<uint32_t>(44 + payload.size())), c.u32(1), c.u32(36);
+    c.bytes.insert(c.bytes.end(), {'R', 'T', 'S', '0'});
+    c.u32(static_cast<uint32_t>(payload.size()));
+    c.bytes.insert(c.bytes.end(), payload.begin(), payload.end());
+    uint32_t hash[4];
+    dxbc_checksum(c.bytes.data(), c.bytes.size(), hash);
+    std::memcpy(c.bytes.data() + 4, hash, sizeof(hash));
+    out = std::move(c.bytes);
+    return true;
 }
 
 }  // namespace rt::d3d12_xs

@@ -164,5 +164,12 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
        - Native run: 21 → 20 missing; the title makes its DirectStorage factory and files, its D3D12 device, heaps and
          first resources, then stops: `D3D12SerializeVersionedRootSignature` went to the host's d3d12.dll under Wine
          (vkd3d-proton), and natively there is none. Next: our own RTS0 serializer.
+     - 6c-9, done: our own root-signature serializer (`rt::d3d12_xs::serialize_root_signature`): a DXBC container with
+       one RTS0 chunk in the PC serializer's layout and checksum, versions 1.0/1.1/1.2. Without a host d3d12.dll
+       (natively) the title gets ours; `BOOTYTRAP_ROOTSIG_CHECK=1` under Wine serializes with both and logs any
+       difference: step6c9 compared 64+ signatures, all byte-identical. The title never asked for a deserializer.
+       `--self-test-os` round-trips a 1.2 signature through our writer and the parser the Vulkan device reads with.
+       The native run then creates ~580 command lists and sets its frame interval, then goes quiet at 0.2 s
+       (`runs/run-native.sh` now ends a hung run with SIGABRT, so it leaves a core with every thread's stack).
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.
