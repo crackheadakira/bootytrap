@@ -29,6 +29,7 @@
 #include "platform/keys.h"
 #include "memory/pool_roles.h"
 #include "os/clock.h"
+#include "os/process.h"
 
 namespace bootytrap {
 
@@ -271,9 +272,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     }
     const float avg = recent ? recent_ms / float(recent) : 0;
 
-    PROCESS_MEMORY_COUNTERS_EX memory{};
-    memory.cb = sizeof(memory);
-    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
+    const rt::os::MemoryUse memory = rt::os::memory_use();
 
     // ---- Window ------------------------------------------------------------------------------------------------
     ImGuiIO& io = ImGui::GetIO();
@@ -323,11 +322,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     };
 
     {  // time since the process started, which is when the title's own boot clock starts too
-        FILETIME created{}, exited{}, kernel{}, user{}, now_time{};
-        GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
-        GetSystemTimeAsFileTime(&now_time);
-        const auto ticks = [](const FILETIME& t) { return (std::uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
-        const double seconds = double(ticks(now_time) - ticks(created)) / 1e7;
+        const double seconds = rt::os::seconds_since_start();
         ImGui::Text("Time %d:%04.1f since launch   frame %llu", int(seconds / 60), seconds - 60.0 * int(seconds / 60),
                     static_cast<unsigned long long>(stats::present_x.count.load()));
     }
@@ -340,8 +335,8 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     ImGui::Text("Swapchain %ux%u  format %d%s  images %u  presented %llu", frame.extent.width, frame.extent.height,
                 int(frame.format), frame.hdr ? " (HDR10)" : "", frame.image_count,
                 static_cast<unsigned long long>(frame.presented));
-    ImGui::Text("Memory: working set %.0f MiB, private %.0f MiB", memory.WorkingSetSize / 1048576.0,
-                memory.PrivateUsage / 1048576.0);
+    ImGui::Text("Memory: working set %.0f MiB, private %.0f MiB", double(memory.resident) / 1048576.0,
+                double(memory.private_bytes) / 1048576.0);
     if (bootytrap::pool_roles::mode() == bootytrap::pool_roles::Mode::roles) {
         auto& flag = bootytrap::pool_roles::both_vram_flag();
         bool vram = flag.load(std::memory_order_relaxed);

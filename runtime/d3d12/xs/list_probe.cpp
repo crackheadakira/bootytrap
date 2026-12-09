@@ -4,6 +4,8 @@
 #include "diag/submit_timeline.h"
 #include "memory/descriptor_read.h"
 #include "memory/readable.h"
+#include "os/process.h"
+#include "os/text.h"
 
 #include <algorithm>
 #include <iterator>
@@ -417,8 +419,8 @@ static_assert(offsetof(Probe, title_fields) == 0x10 && sizeof(Probe) >= 0x1000, 
 Mode mode() {
     static const Mode m = [] {
         const char* value = sw::get(sw::LIST_PROBE).c_str();
-        if (_stricmp(value, "stop") == 0) return Mode::stop;
-        if (_stricmp(value, "off") == 0) return Mode::off;
+        if (rt::os::iequals(value, "stop")) return Mode::stop;
+        if (rt::os::iequals(value, "off")) return Mode::off;
         return Mode::log;
     }();
     return m;
@@ -508,7 +510,7 @@ void record(unsigned slot, const Probe* self, const std::uint64_t (&a)[8], const
     if (total % 4096 == 0) print_summary("periodic");
     if (n == 1 && slot > 2 && mode() == Mode::stop) {
         print_summary("stop at a new slot");
-        TerminateProcess(GetCurrentProcess(), kStopExitCode);
+        rt::os::terminate_process(kStopExitCode);
     }
 }
 
@@ -783,7 +785,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
             BT_INFO_FIRST(200000, "label trace",
                     "L%u closed with %zu label write(s), first 0x%llx = 0x%llx, on thread %lu at %lld ms\n", self->id,
                     self->label_writes.size(), (unsigned long long)self->label_writes[0].first,
-                    (unsigned long long)self->label_writes[0].second, GetCurrentThreadId(), self->closed_ms);
+                    (unsigned long long)self->label_writes[0].second, rt::os::thread_id(), self->closed_ms);
         }
         if (self->diag) diag_snapshot_targets(self, l);
         return hr_to_u64(l->Close());
@@ -1279,7 +1281,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     }
     case 71:  // (address, value): a 32-bit label
         d3d12::label_write(l, {a1, a2 & 0xffffffffull, 4, false});
-        bootytrap::label_trace_recorded(a1, a2, t_caller, self->id, self->desc[0], GetCurrentThreadId());
+        bootytrap::label_trace_recorded(a1, a2, t_caller, self->id, self->desc[0], rt::os::thread_id());
         if (bootytrap::label_trace_on()) self->label_writes.push_back({a1, a2 & 0xffffffffull});
         break;
     // Write64BitValueX(address, value, flush, flags): flags 1 is a timestamp (the query path, RVA 0x2482ae0); else
@@ -1287,7 +1289,7 @@ std::uint64_t forward(unsigned slot, Probe* self, std::uint64_t a1, std::uint64_
     case 72:
         d3d12::label_write(l, {a1, a2, 8, (a4 & 1) != 0});
         if (!(a4 & 1)) {
-            bootytrap::label_trace_recorded(a1, a2, t_caller, self->id, self->desc[0], GetCurrentThreadId());
+            bootytrap::label_trace_recorded(a1, a2, t_caller, self->id, self->desc[0], rt::os::thread_id());
             if (bootytrap::label_trace_on()) self->label_writes.push_back({a1, a2});
         }
         break;

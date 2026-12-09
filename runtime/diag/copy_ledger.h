@@ -41,6 +41,7 @@
 #include "memory/readable.h"
 #include "memory/write_tracker.h"
 #include "os/lock.h"
+#include "os/process.h"
 
 namespace bootytrap::copy_ledger {
 
@@ -504,8 +505,8 @@ inline void install(const std::uint8_t* game_base) {
         Touch& t = touch();
         t.game_lo = reinterpret_cast<std::uintptr_t>(game_base);
         t.game_hi = image_end(t.game_lo);
-        t.rt_lo = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-        t.rt_hi = image_end(t.rt_lo);
+        t.rt_lo = rt::os::own_code().begin;
+        t.rt_hi = rt::os::own_code().end;
         BT_INFO("copy ledger", "touch check on: copied title pages are guarded until the title touches them\n");
     }
     if (reports || owners_on())

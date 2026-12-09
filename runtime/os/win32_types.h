@@ -37,6 +37,12 @@ typedef void* HKEY;
 #define IsEqualIID(a, b) IsEqualGUID(a, b)
 
 // ---- HRESULTs the SDK has in winerror.h (DirectX-Headers' stubs carry only a few) ----
+#ifndef DXGI_STATUS_OCCLUDED
+#define DXGI_STATUS_OCCLUDED ((HRESULT)0x087A0001L)
+#endif
+#ifndef CCHDEVICENAME
+#define CCHDEVICENAME 32  // a display's device name, DXGI_OUTPUT_DESC::DeviceName
+#endif
 #ifndef DXGI_ERROR_WAS_STILL_DRAWING
 #define DXGI_ERROR_WAS_STILL_DRAWING ((HRESULT)0x887A000AL)
 #endif

@@ -39,7 +39,7 @@ constexpr GUID kConsoleListIid = {0xc3827890, 0x4024, 0x474c, {0x98, 0xcf, 0x64,
 
 struct Probe {
     void** vtable;
-    std::atomic<unsigned long> refs;
+    std::atomic<std::uint32_t> refs;  // COM reference count: ULONG, 32 bits on both ABIs
     unsigned id;
     // The title's inline command-buffer state lives in the list object: the write pointer at +0x18, the ends it is
     // compared with at +0x28 (draws) and +0x30 (state), flags at +0x140..+0x143, a register table at +0x144 and cached

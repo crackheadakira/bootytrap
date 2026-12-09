@@ -120,5 +120,10 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
        exit and executable path; host-D3D12/DXGI loading, the realtime-privilege check and the Win32 surface compiled
        out natively (no native presenter until 6c-5); self-reads through `fault::copy`; wide-string sites on the
        alias. 220 → 143, all in the Windows-only diagnostics and `dxgi_com` (6c-4).
+     - 6c-4, done: the layer compiles natively, 143 → 0. Title-visible COM reference counts are 32-bit on both ABIs
+       (`long` had moved `Probe::title_fields`); the PE sampler is a no-op natively (step 8); `os/process.h` has
+       `memory_use`, `seconds_since_start` and `own_code` for the overlay and the ledgers; `dxgi_com` keeps the
+       adapter/output/factory on both sides, while the HWND swap chain, tearing probe, D3DKMT version and DwmFlush
+       are Windows-only.
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

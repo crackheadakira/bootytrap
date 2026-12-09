@@ -30,6 +30,7 @@
 #include "core/shims.h"
 #include "core/switches.h"
 #include "os/lock.h"
+#include "os/process.h"
 
 namespace bootytrap::pool_access {
 
@@ -298,8 +299,8 @@ inline void install(const std::uint8_t* game_base) {
     Pool& p = pool();
     p.game_lo = reinterpret_cast<std::uintptr_t>(game_base);
     p.game_hi = image_end(p.game_lo);
-    p.rt_lo = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    p.rt_hi = image_end(p.rt_lo);
+    p.rt_lo = rt::os::own_code().begin;
+    p.rt_hi = rt::os::own_code().end;
     std::thread([] {
         for (unsigned tick = 1;; ++tick) {
             std::this_thread::sleep_for(std::chrono::seconds(1));

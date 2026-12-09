@@ -1,6 +1,7 @@
 // DEBUG: the list probe's per-draw snapshots: resources, buffers, targets, draws and step inputs.
 #include "d3d12/xs/proxy.h"
 #include "memory/descriptor_read.h"
+#include "os/fault.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -492,9 +493,7 @@ void diag_step_inputs(Probe* self, ID3D12GraphicsCommandList* l, unsigned slot) 
                     continue;
                 }
                 std::vector<std::uint8_t> data(bytes);
-                SIZE_T got = 0;
-                if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(base), data.data(), bytes, &got) &&
-                    got == bytes) {
+                if (rt::os::fault::copy(data.data(), reinterpret_cast<const void*>(base), bytes)) {
                     std::uint64_t h = 1469598103934665603ull;
                     for (std::uint8_t b : data) h = (h ^ b) * 1099511628211ull;
                     std::lock_guard lock(buffers_mutex);

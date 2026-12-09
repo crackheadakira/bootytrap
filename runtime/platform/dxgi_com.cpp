@@ -2,8 +2,10 @@
 #include "os/window.h"
 #include "d3d12_stubs.h"
 
+#if defined(_WIN32)
 #include <winternl.h>  // NTSTATUS, which d3dkmthk.h needs and WIN32_LEAN_AND_MEAN leaves out
 #include <d3dkmthk.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -154,6 +156,7 @@ DXGI_FORMAT vk_to_dxgi_format(VkFormat fmt) {
 
 // Real ID3D12Resource COM object representing a swapchain backbuffer. Its pointer value is the
 // bootytrap::ResourceId registered in VulkanContext, matching d3d12_com.h's resource_id(ID3D12Resource*) contract.
+#if defined(_WIN32)  // the swap chain: an HWND and VulkanSwapchain, Windows only
 class BackBufferResource final : public ID3D12ResourceStubs {
 public:
     explicit BackBufferResource(const D3D12_RESOURCE_DESC& desc) : desc_(desc) {}
@@ -640,6 +643,8 @@ private:
     VkExtent2D source_size_{0, 0};
 };
 
+#endif  // _WIN32
+
 struct ReservationState {
     std::atomic<UINT64> local{0};
     std::atomic<UINT64> non_local{0};
@@ -677,12 +682,22 @@ std::uint32_t primary_device_local_heap(const VkPhysicalDeviceMemoryProperties& 
     return best;
 }
 
+// \\.\DISPLAYn, in DXGI_OUTPUT_DESC::DeviceName's WCHARs
+void set_display_name(WCHAR (&out)[CCHDEVICENAME], unsigned n) {
+    char text[CCHDEVICENAME];
+    std::snprintf(text, sizeof(text), "\\\\.\\DISPLAY%u", n);
+    std::size_t i = 0;
+    for (; text[i]; ++i) out[i] = WCHAR(text[i]);
+    out[i] = 0;
+}
+
 // Snapshot of a display (or the synthetic headless fallback) exposed through IDXGIOutput*. The displays come from SDL
 // through the window actor (os/window.h); `monitor` is SDL's display id, which this layer hands out as the HMONITOR.
 // Defaults target a 1920x1080@60 Hz primary output.
 struct DisplayInfo {
+    DisplayInfo() { set_display_name(device_name, 1); }
     HMONITOR monitor = nullptr;
-    WCHAR device_name[CCHDEVICENAME] = L"\\\\.\\DISPLAY1";  // matches DXGI_OUTPUT_DESC::DeviceName (32 WCHARs, NUL-terminated)
+    WCHAR device_name[CCHDEVICENAME];  // matches DXGI_OUTPUT_DESC::DeviceName (32 WCHARs, NUL-terminated)
     RECT desktop_coords{0, 0, 1920, 1080};  // Default desktop coordinates
     DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY;
     UINT current_width = 1920;
@@ -714,7 +729,7 @@ std::vector<DisplayInfo> enumerate_displays() {
     for (const rt::os::window::Display& d : found) {
         DisplayInfo info{};
         info.monitor = monitor_of(d.id);
-        swprintf(info.device_name, CCHDEVICENAME, L"\\\\.\\DISPLAY%u", unsigned(displays.size() + 1));
+        set_display_name(info.device_name, unsigned(displays.size() + 1));
         if (d.width && d.height) {
             info.current_width = d.width;
             info.current_height = d.height;
@@ -836,6 +851,7 @@ HRESULT find_closest_mode(const DisplayInfo& info, const DXGI_MODE_DESC& req, IU
 }
 
 void wait_for_vblank() {
+#if defined(_WIN32)
     using DwmFlushFn = HRESULT(WINAPI*)();
     static const DwmFlushFn dwm_flush = []() -> DwmFlushFn {
         // Resolve dynamically so dxgi_com.cpp needs no extra dwmapi.lib link entry in CMakeLists.txt.
@@ -843,6 +859,7 @@ void wait_for_vblank() {
         return mod ? reinterpret_cast<DwmFlushFn>(GetProcAddress(mod, "DwmFlush")) : nullptr;
     }();
     if (dwm_flush && SUCCEEDED(dwm_flush())) return;
+#endif
     rt::os::sleep_ms(16);
 }
 
@@ -1026,6 +1043,10 @@ private:
 // an RTX 5060 Ti, 0x0020000000100842 for driver 621.14, and on WARP). gdi32's entry points are looked up at run
 // time and the host dxgi.dll isn't used; 0 when they are missing (Wine) or the query fails.
 LARGE_INTEGER umd_driver_version(LUID luid) {
+#if !defined(_WIN32)
+    (void)luid;
+    return {};  // natively no D3DKMT: the user-mode driver version reads 0
+#else
     LARGE_INTEGER version{};
     if (!luid.LowPart && !luid.HighPart) return version;
     HMODULE gdi32 = GetModuleHandleW(L"gdi32.dll");
@@ -1050,6 +1071,7 @@ LARGE_INTEGER umd_driver_version(LUID luid) {
     D3DKMT_CLOSEADAPTER closing{adapter.hAdapter};
     close(&closing);
     return version;
+#endif
 }
 
 class Adapter final : public IDXGIAdapter3 {
@@ -1249,7 +1271,7 @@ private:
             got_props = true;
         }
         if (got_props) {
-            const std::wstring name = rt::os::wide(props.deviceName);
+            const rt::os::wstring name = rt::os::wide(props.deviceName);
             const std::size_t chars = std::min(name.size(), std::size(desc_.Description) - 1);
             std::copy_n(name.data(), chars, desc_.Description);
             desc_.Description[chars] = L'\0';
@@ -1463,6 +1485,10 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!hwnd || !desc) return E_INVALIDARG;
+#if !defined(_WIN32)
+        (void)device, (void)restrict_to_output;
+        return DXGI_ERROR_UNSUPPORTED;  // natively nothing presents through DXGI (the title presents with PresentX)
+#else
         if (desc->SampleDesc.Count != 1 || desc->SampleDesc.Quality != 0) return DXGI_ERROR_INVALID_CALL;
         if (!valid_flip_buffer_count(desc->BufferCount)) return DXGI_ERROR_INVALID_CALL;
         const VkFormat vk_fmt = dxgi_to_vk_format(desc->Format);
@@ -1475,6 +1501,7 @@ public:
         }
         *out = static_cast<IDXGISwapChain1*>(sc);
         return S_OK;
+#endif
     }
     HRESULT STDMETHODCALLTYPE CreateSwapChainForCoreWindow(IUnknown* device, IUnknown* window,
                                                            const DXGI_SWAP_CHAIN_DESC1* desc,
@@ -1599,6 +1626,9 @@ public:
 
 private:
     bool probe_immediate_present_mode() const {
+#if !defined(_WIN32)
+        return false;  // the probe needs a window of its own; natively there is no DXGI swap chain to tear
+#else
         if (!gipa_ || !instance_ || !physical_) return false;
         const auto create_surface =
             reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(gipa_(instance_, "vkCreateWin32SurfaceKHR"));
@@ -1632,6 +1662,7 @@ private:
         }
         DestroyWindow(probe_hwnd);
         return has_immediate;
+#endif
     }
 
     std::atomic<ULONG> refs_{1};

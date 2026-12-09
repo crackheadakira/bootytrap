@@ -12,11 +12,17 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <unistd.h>
 
+#include <fstream>
+#include <sstream>
+
 #include "os/native/larp.h"
 extern char** environ;
+extern "C" char __executable_start;  // the linker's bounds of the runtime's own code
+extern "C" char etext;
 #endif
 
 namespace rt::os {
@@ -59,6 +65,71 @@ inline std::uint32_t last_error() {
     return GetLastError();
 #else
     return rt::os::larp::GetLastError();
+#endif
+}
+
+// Where the runtime's own code is: fault handlers tell its frames from the title's by this range.
+struct CodeRange {
+    std::uintptr_t begin = 0, end = 0;
+};
+inline CodeRange own_code() {
+#if defined(_WIN32)
+    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    return {base, base + nt->OptionalHeader.SizeOfImage};
+#else
+    return {reinterpret_cast<std::uintptr_t>(&__executable_start), reinterpret_cast<std::uintptr_t>(&etext)};
+#endif
+}
+
+// The process's memory: resident (Windows' working set) and private bytes (committed memory no one shares).
+struct MemoryUse {
+    std::uint64_t resident = 0, private_bytes = 0;
+};
+inline MemoryUse memory_use() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX m{};
+    m.cb = sizeof(m);
+    const auto counters = reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), counters, sizeof(m))) return {};
+    return {m.WorkingSetSize, m.PrivateUsage};
+#else
+    std::ifstream status("/proc/self/status");
+    MemoryUse use;
+    for (std::string line; std::getline(status, line);) {
+        std::istringstream fields(line);
+        std::string key;
+        std::uint64_t kib = 0;
+        fields >> key >> kib;
+        if (key == "VmRSS:") use.resident = kib << 10;
+        else if (key == "RssAnon:") use.private_bytes = kib << 10;
+    }
+    return use;
+#endif
+}
+
+// Seconds since the process started (the title's boot clock starts then too).
+inline double seconds_since_start() {
+#if defined(_WIN32)
+    FILETIME created{}, exited{}, kernel{}, user{}, now{};
+    GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+    GetSystemTimeAsFileTime(&now);
+    const auto ticks = [](const FILETIME& t) { return (std::uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+    return double(ticks(now) - ticks(created)) / 1e7;
+#else
+    // /proc/self/stat field 22 is the start time in clock ticks since boot; /proc/uptime the seconds since boot
+    std::ifstream stat("/proc/self/stat"), uptime("/proc/uptime");
+    std::string text((std::istreambuf_iterator<char>(stat)), std::istreambuf_iterator<char>());
+    const std::size_t close = text.rfind(')');  // the command name may hold spaces
+    if (close == std::string::npos) return 0;
+    std::istringstream fields(text.substr(close + 2));
+    std::string field;
+    for (int i = 3; i < 22 && fields >> field; ++i) {}
+    unsigned long long start_ticks = 0;
+    double up = 0;
+    if (!(fields >> start_ticks) || !(uptime >> up)) return 0;
+    return up - double(start_ticks) / double(sysconf(_SC_CLK_TCK));
 #endif
 }
 

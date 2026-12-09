@@ -19,6 +19,16 @@
 // up to a second a day). Every 5 s the sampler maps a small executable file named bootytrap-sync-<QPC before>-<QPC
 // after>.bin from /tmp: samply records the mapping with its own time, and the merge pairs the two.
 
+#if !defined(_WIN32)
+// Natively there is no sampler yet (step 8 of docs/native_linux.md: signals or perf instead of suspending threads):
+// the two calls the runtime makes are no-ops.
+#include <cstdint>
+
+namespace bootytrap::pe_sampler {
+inline void note_frame(std::uint64_t) {}
+inline void start() {}
+}  // namespace bootytrap::pe_sampler
+#else
 #include <windows.h>
 #include <tlhelp32.h>
 
@@ -466,3 +476,4 @@ inline void start() {
 }
 
 }  // namespace bootytrap::pe_sampler
+#endif  // _WIN32

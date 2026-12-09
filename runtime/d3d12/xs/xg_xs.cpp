@@ -151,7 +151,7 @@ using Slot = std::uintptr_t (*)(Computer*, std::uintptr_t, std::uintptr_t, std::
 
 struct Computer {
     void* const* vtable;
-    std::atomic<long> refs{1};
+    std::atomic<std::int32_t> refs{1};
     D3D12_RESOURCE_DESC desc{};
     ResourceLayout layout{};
     std::uint32_t array_slices = 1;  // slices that are subresources (1 for 3D)

@@ -48,7 +48,7 @@ struct Handle {
     Kind kind = Kind::Session;
     Handle* parent = nullptr;  // holds one reference on the parent
     bool async = false;
-    std::atomic<long> refs{1};  // the handle's own reference, dropped by WinHttpCloseHandle
+    std::atomic<std::int32_t> refs{1};  // the handle's own reference, dropped by WinHttpCloseHandle
     std::atomic<bool> closed{false};
 
     std::mutex mutex;  // guards the three below

@@ -152,7 +152,7 @@ struct RuntimeObject {
     const GUID* class_id;               // the coclass id
     const GUID* const* interface_ids;   // every interface the vtable serves, base first, null-terminated: a derived
                                         // interface answers for each one it inherits (IXSystemImpl5 : ... : IXSystemImpl)
-    std::atomic<long> refs{1};
+    std::atomic<std::int32_t> refs{1};
 };
 
 HRESULT STDMETHODCALLTYPE object_query_interface(void* self, REFIID iid, void** out) {
@@ -170,7 +170,7 @@ HRESULT STDMETHODCALLTYPE object_query_interface(void* self, REFIID iid, void** 
 }
 ULONG STDMETHODCALLTYPE object_add_ref(void* self) { return static_cast<ULONG>(static_cast<RuntimeObject*>(self)->refs.fetch_add(1) + 1); }
 ULONG STDMETHODCALLTYPE object_release(void* self) {
-    long prev = static_cast<RuntimeObject*>(self)->refs.load();
+    std::int32_t prev = static_cast<RuntimeObject*>(self)->refs.load();
     while (prev > 1 && !static_cast<RuntimeObject*>(self)->refs.compare_exchange_weak(prev, prev - 1)) {}
     return static_cast<ULONG>(prev > 1 ? prev - 1 : 1);  // the singleton's own reference stays
 }

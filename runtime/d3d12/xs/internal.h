@@ -115,7 +115,7 @@ struct DeviceProxy {
     ID3D12Device* real;     // offset 8: the PC device every thunk forwards to
     void** real_vtable;
     unsigned slot_count;    // number of valid entries in real_vtable
-    std::atomic<unsigned long> refs;
+    std::atomic<std::uint32_t> refs;  // COM reference count: ULONG, 32 bits on both ABIs
     // The device's IDXGIDevice1 (see "IDXGIDevice1 on the device" below): a title's IDXGIDevice1* points here.
     void** dxgi_vtable;
     DxgiAdapterProvider adapter_provider;
@@ -135,7 +135,7 @@ struct HeapProxy {
     ID3D12DescriptorHeap* real;
     DeviceProxy* device;    // keeps the Xbox-ABI device alive; GetDevice returns it
     void** real_vtable;
-    std::atomic<unsigned long> refs;
+    std::atomic<std::uint32_t> refs;  // COM reference count: ULONG, 32 bits on both ABIs
 };
 extern std::atomic<std::uint64_t> g_hits[kMaxSlots];
 extern std::atomic<bool> g_beyond_warned[kMaxSlots];
@@ -277,7 +277,7 @@ struct ChildProxy {
     DeviceProxy* device;    // keeps the Xbox-ABI device alive; GetDevice returns it
     void** real_vtable;
     unsigned slot_count;    // public slots the real object implements; the rest of the table is refused
-    std::atomic<unsigned long> refs;
+    std::atomic<std::uint32_t> refs;  // COM reference count: ULONG, 32 bits on both ABIs
 };
 
 template <ChildKind K>
