@@ -8,6 +8,7 @@
 #include "vk_test_device.h"
 #include "host_wine.h"
 #include "d3d12/com/d3d12_com.h"
+#include "vulkan/host_time_domain.h"
 #include "d3d12/xs/d3d12_xs_device.h"
 
 #include <dxgi1_4.h>
@@ -397,7 +398,7 @@ int main() {
             EXPECT(domains_of(d.physical, &count, domains.data()) == VK_SUCCESS);
             domains.resize(count);
             device_clock = std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_DEVICE_KHR) != domains.end();
-            qpc_clock = std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) !=
+            qpc_clock = std::find(domains.begin(), domains.end(), rt::vulkan::kHostTimeDomain) !=
                         domains.end();
         }
         const bool calibrated = rt::d3d12::queue_uses_calibrated_timestamps(queue.p);

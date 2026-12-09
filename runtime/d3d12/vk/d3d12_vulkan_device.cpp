@@ -6,6 +6,7 @@
 // what is still open.
 #include "os/handle.h"
 #include "os/vm.h"
+#include "vulkan/host_time_domain.h"
 #include "d3d12/vk/device.h"
 
 namespace rt::d3d12 {
@@ -1379,11 +1380,11 @@ void Device::query_luid_and_clock(PFN_vkGetDeviceProcAddr get_device) {
     const auto has = [&](VkTimeDomainKHR domain) {
         return std::find(domains.begin(), domains.end(), domain) != domains.end();
     };
-    if (has(VK_TIME_DOMAIN_DEVICE_KHR) && has(VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR)) {
+    if (has(VK_TIME_DOMAIN_DEVICE_KHR) && has(rt::vulkan::kHostTimeDomain)) {
         state_.clock.calibrated = calibrated;
         state_.context->calibrated_timestamps = calibrated;
     } else
-        log_once("calibrated timestamps lack the DEVICE or QueryPerformanceCounter domain; domains:", int(count));
+        log_once("calibrated timestamps lack the DEVICE or the host clock domain; domains:", int(count));
 }
 }  // namespace vkd
 }  // namespace rt::d3d12

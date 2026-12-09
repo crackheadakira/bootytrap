@@ -1,6 +1,6 @@
 // BOOTYTRAP_GPU_TIME=timeline: one line per command buffer, present and clock calibration in
 // <CAPTURE_DIR>/timeline.tsv, for tools/profiling/submit_timeline.py. CPU times are steady_clock ns; GPU times are
-// device ticks, mapped onto steady_clock by the "cal" lines (calibrated timestamps, DEVICE + QueryPerformanceCounter).
+// device ticks, mapped onto steady_clock by the "cal" lines (calibrated timestamps, DEVICE + the host clock).
 //
 //   cb   <queue> <kind> <call_ns> <record_ns> <submit_ns> <reason> <lists> <gpu_begin> <gpu_end>
 //   present <present_ns>

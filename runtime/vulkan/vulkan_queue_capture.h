@@ -2,6 +2,7 @@
 #pragma once
 
 #include "vulkan/vulkan_queue.h"
+#include "vulkan/host_time_domain.h"
 #include "core/log.h"
 #include "core/switches.h"
 #include "core/overlay_stats.h"
@@ -266,9 +267,10 @@ inline void VulkanQueue::read_timing(CommandSlot& slot) {
             VkCalibratedTimestampInfoKHR domains[2]{{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR},
                                                     {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR}};
             domains[0].timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
-            domains[1].timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+            domains[1].timeDomain = rt::vulkan::kHostTimeDomain;
             std::uint64_t stamps[2]{}, deviation = 0;
             if (context_.calibrated_timestamps(context_.device(), 2, domains, stamps, &deviation) == VK_SUCCESS) {
+                stamps[1] = rt::vulkan::qpc_from_host_domain(stamps[1]);
                 const std::int64_t steady = tl::now_ns();
                 const std::uint64_t frequency = std::uint64_t(rt::os::qpc_frequency());
                 tl::line("cal\t%llu\t%llu\t%llu\t%lld\t%.6f\n", (unsigned long long)stamps[0],

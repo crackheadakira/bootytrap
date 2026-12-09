@@ -1,6 +1,7 @@
 #include "os/handle.h"
 #include "d3d12/com/com_internal.h"
 #include "os/clock.h"
+#include "vulkan/host_time_domain.h"
 
 namespace rt::d3d12 {
 
@@ -362,17 +363,18 @@ public:
     }
 
     // The GPU timestamp is in device ticks (what GetTimestampFrequency counts: 1e9 / timestampPeriod per second)
-    // and the CPU one is QueryPerformanceCounter's, both read at about the same moment.
+    // and the CPU one is QueryPerformanceCounter's (vulkan/host_time_domain.h), both read at about the same moment.
     HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64* gpu, UINT64* cpu) override {
         if (!gpu || !cpu) return E_INVALIDARG;
         if (clock_.calibrated) {
             VkCalibratedTimestampInfoKHR domains[2]{{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR},
                                                     {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR}};
             domains[0].timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
-            domains[1].timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+            domains[1].timeDomain = rt::vulkan::kHostTimeDomain;
             std::uint64_t stamps[2]{}, deviation = 0;
             const std::int64_t before = rt::os::qpc();
             if (clock_.calibrated(context_.device(), 2, domains, stamps, &deviation) == VK_SUCCESS) {
+                stamps[1] = rt::vulkan::qpc_from_host_domain(stamps[1]);
                 const std::int64_t after = rt::os::qpc();
                 // Wine can expose a host monotonic clock that differs from its Win32 QPC clock.
                 // Keep the GPU and CPU samples paired by taking a fresh GPU sample on fallback.
