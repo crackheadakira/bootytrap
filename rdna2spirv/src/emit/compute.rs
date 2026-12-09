@@ -943,8 +943,9 @@ impl Lower<'_> {
         let mut x = self.m.value(Op::Load, ty, &[var]);
         // A scalar register the same in every lane that reads it (VIctory's join rules): the compiler is told so,
         // or a per-lane join makes it treat everything computed from it as vector work
-        // (parked scalars, from ir::PARKED up, are scalars too)
-        if self.emu.is_none() && matches!(r, Reg::Scc | Reg::S(_)) {
+        // (machine and parked scalars; not the emitter's own values from code 200 up: a CAS loop's per-lane value read
+        // as lane 0's never let the other lanes through, hang1's CalculateMortonCodes)
+        if self.emu.is_none() && (matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if super::insn::program_scalar(c))) {
             let load = x;
             x = self.first_lane_value(ty, load);
             if let Some(proof) = &mut self.rdna {

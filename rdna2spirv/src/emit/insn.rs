@@ -4,21 +4,31 @@ use victory_shader::structure::Bool;
 
 use super::compute::Lower;
 use crate::spirv::builder::Id;
+use crate::spirv::enums::{Glsl, Op};
 
-/// The register code of dword `d` of a scalar operand at `code`: a machine code (0-127) or a scalar parked in a VGPR
-/// lane (ir::unspill, from ir::PARKED up). A range never runs from one into the other: past 127 a machine operand is
-/// not a register.
+/// A scalar parked in a VGPR lane (ir::unspill): its code is in the band past the machine's, below the emitter's own
+/// values (code 200 up)
+fn parked(code: u8) -> bool {
+    (victory_shader::ir::PARKED..victory_shader::ir::PARKED_END).contains(&code)
+}
+
+/// A register of the program: a machine scalar or a parked one, not one of the emitter's own values
+pub(super) fn program_scalar(code: u8) -> bool {
+    code < 128 || parked(code)
+}
+
 /// Scalar codes whose constants known.rs follows: the SGPRs, the trap temporaries and the parked scalars (ir::unspill
 /// parks scalars under the latter two). Not VCC, M0 or EXEC.
 pub(super) fn known_scalar(code: u8) -> bool {
-    code < 106 || (108..=123).contains(&code) || code >= victory_shader::ir::PARKED
+    code < 106 || (108..=123).contains(&code) || parked(code)
 }
 
+/// The register code of dword `d` of a scalar operand at `code`: a machine code (0-127) or a parked scalar. A range
+/// never runs from one into the other: past 127 a machine operand is not a register.
 pub(super) fn scalar_dword(code: u8, d: u8) -> Option<u8> {
     let c = code.checked_add(d)?;
-    if code < victory_shader::ir::PARKED { (c <= 127).then_some(c) } else { (c < 255).then_some(c) }
+    if code < victory_shader::ir::PARKED { (c <= 127).then_some(c) } else { (parked(code) && parked(c)).then_some(c) }
 }
-use crate::spirv::enums::{Glsl, Op};
 
 type R<T = ()> = Result<T, ()>;
 

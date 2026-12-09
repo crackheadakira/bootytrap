@@ -36,8 +36,11 @@ pub enum Reg {
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
-/// The first scalar code past the machine's (0-127): see [`Reg`].
+/// The first scalar code past the machine's (0-127): see [`Reg`]. Parked scalars take codes up to [`PARKED_END`].
 pub const PARKED: u8 = 128;
+/// The end of the parked codes (exclusive): the emitter keeps its own values (scratch words, CAS, routing, rounding
+/// mode, PC) under scalar codes from 200 up, which are not registers of the program and may differ per lane.
+pub const PARKED_END: u8 = 200;
 
 /// An SSA value: the content of one register dword (SCC: one bit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1255,17 +1258,18 @@ fn unspill(
         }
     }
     // Codes for the parked scalars: the trap temporaries (108..=123), then user SGPRs the program never names, from
-    // the top, then the codes past the machine's (PARKED..=253; 254 stays unused so that the code after a parked one
-    // always exists). A material resolve program parks up to 63 scalars and leaves about 20 machine codes unused.
+    // the top, then the codes past the machine's (PARKED..PARKED_END, which the emitter's own values stay clear of). A
+    // material resolve program parks up to 63 scalars and leaves about 20 machine codes unused.
     let past = usize::from(PARKED);
+    let end = usize::from(PARKED_END);
     let mut free = [false; 256];
     for c in (0..105).chain(108..=123) {
         free[c] = !used[c];
     }
-    free[past..SCC_INDEX - 1].fill(true);
+    free[past..end].fill(true);
     let mut codes: Vec<((u8, u32), u8)> = Vec::new();
     for &(reg, lane) in &pairs {
-        let at = (108..123).chain((0..104).rev()).chain(past..SCC_INDEX - 2).find(|&c| free[c] && free[c + 1]);
+        let at = (108..123).chain((0..104).rev()).chain(past..end - 1).find(|&c| free[c] && free[c + 1]);
         // Not enough spare codes: leave the program as it is.
         let Some(c) = at else { return Vec::new() };
         (free[c], free[c + 1]) = (false, false);
@@ -1276,7 +1280,7 @@ fn unspill(
         if codes.iter().any(|c| c.0 == slot) {
             continue;
         }
-        let Some(c) = (108..=123).chain((0..105).rev()).chain(past..SCC_INDEX - 1).find(|&c| free[c]) else {
+        let Some(c) = (108..=123).chain((0..105).rev()).chain(past..end).find(|&c| free[c]) else {
             return Vec::new();
         };
         free[c] = false;
