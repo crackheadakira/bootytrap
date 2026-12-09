@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cwctype>
 #include <string>
 #include <string_view>
 
@@ -168,6 +169,19 @@ inline std::string user_locale() {
     for (char& c : locale)
         if (c == '_') c = '-';
     return locale;
+#endif
+}
+
+// _wcsicmp over the title's wide strings: Windows' own (the CRT's locale); natively towlower on each UTF-16 unit, which
+// folds what the BMP folds and leaves a surrogate pair's units as they are.
+inline int wcsicmp(const wchar* a, const wchar* b) {
+#if defined(_WIN32)
+    return _wcsicmp(a, b);
+#else
+    for (;; ++a, ++b) {
+        const auto x = std::towlower(wint_t(*a)), y = std::towlower(wint_t(*b));
+        if (x != y || !*a) return int(x) - int(y);
+    }
 #endif
 }
 

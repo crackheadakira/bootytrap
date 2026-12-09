@@ -117,6 +117,27 @@ RT_LARP_FN("advapi32.dll", LSTATUS, RegQueryValueExW, ERROR_FILE_NOT_FOUND,
            (key, name, reserved, type, data, size))
 RT_LARP_FN("advapi32.dll", LSTATUS, RegCloseKey, ERROR_INVALID_PARAMETER, (HKEY key), (key))
 
+// The title's file API, which platform/file_system.cpp passes on after mapping its paths (os/win32_host.h)
+RT_LARP_FN("kernel32.dll", HANDLE, CreateFileW, INVALID_HANDLE_VALUE,
+           (LPCWSTR n, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES sa, DWORD d, DWORD f, HANDLE t), (n, a, s, sa, d, f, t))
+RT_LARP_FN("kernel32.dll", HANDLE, CreateFile2, INVALID_HANDLE_VALUE,
+           (LPCWSTR n, DWORD a, DWORD s, DWORD d, LPCREATEFILE2_EXTENDED_PARAMETERS p), (n, a, s, d, p))
+RT_LARP_FN("kernel32.dll", BOOL, ReadFile, 0, (HANDLE h, LPVOID b, DWORD n, LPDWORD got, LPOVERLAPPED o),
+           (h, b, n, got, o))
+RT_LARP_FN("kernel32.dll", BOOL, FlushFileBuffers, 0, (HANDLE h), (h))
+RT_LARP_FN("kernel32.dll", DWORD, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, (LPCWSTR n), (n))
+RT_LARP_FN("kernel32.dll", BOOL, GetFileAttributesExW, 0, (LPCWSTR n, GET_FILEEX_INFO_LEVELS l, LPVOID i), (n, l, i))
+RT_LARP_FN("kernel32.dll", HANDLE, FindFirstFileW, INVALID_HANDLE_VALUE, (LPCWSTR p, LPWIN32_FIND_DATAW d), (p, d))
+RT_LARP_FN("kernel32.dll", HANDLE, FindFirstFileExW, INVALID_HANDLE_VALUE,
+           (LPCWSTR p, FINDEX_INFO_LEVELS l, LPVOID d, FINDEX_SEARCH_OPS o, LPVOID f, DWORD x), (p, l, d, o, f, x))
+RT_LARP_FN("kernel32.dll", BOOL, FindNextFileW, 0, (HANDLE h, LPWIN32_FIND_DATAW d), (h, d))
+RT_LARP_FN("kernel32.dll", BOOL, FindClose, 0, (HANDLE h), (h))
+RT_LARP_FN("kernel32.dll", BOOL, DeleteFileW, 0, (LPCWSTR n), (n))
+RT_LARP_FN("kernel32.dll", BOOL, CreateDirectoryW, 0, (LPCWSTR n, LPSECURITY_ATTRIBUTES s), (n, s))
+RT_LARP_FN("kernel32.dll", BOOL, RemoveDirectoryW, 0, (LPCWSTR n), (n))
+RT_LARP_FN("kernel32.dll", BOOL, MoveFileExW, 0, (LPCWSTR from, LPCWSTR to, DWORD f), (from, to, f))
+RT_LARP_FN("kernel32.dll", BOOL, SetFileAttributesW, 0, (LPCWSTR n, DWORD a), (n, a))
+
 #undef RT_LARP_FN
 
 }  // namespace rt::os::larp

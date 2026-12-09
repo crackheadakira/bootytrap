@@ -150,5 +150,19 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
        `run_entry` is Windows-only, natively the title's exit ends the process. 22 → 21 missing; the native run starts
        SDL video (Wayland), loads the runtime, then stops at `XCRDAPI.dll!DStorageGetFactory`. Next: DirectStorage and
        the file system shim.
+     - 6c-8, done: the file system shim and DirectStorage natively, with a native read path.
+       - File system: host calls through `os::host` (larp's natively; copies and `CreateDirectoryExW`, which larp
+         lacks, on std::filesystem); `join` spells each existing component as on disk (`os::existing_case`, the
+         package's listings read once), so larp gets exact paths and never runs its per-component directory search.
+       - DirectStorage opens its archives as `os::Reader`s on `rt::fs::resolve_read`'s path: natively an fd read with
+         pread, no larp handle (larp's ReadFile takes a lock per handle, which would serialise the 24 readers).
+         Compressed sources and decoded results come from a buffer pool instead of a fresh allocation per request.
+       - `BOOTYTRAP_DSTORAGE_IO=uring`: reads through io_uring (`os/io_ring.h`, liburing; up to
+         `BOOTYTRAP_DSTORAGE_IO_DEPTH` in flight), the pool threads only decode; anything unusual or a failed/short
+         read takes the synchronous path. `BOOTYTRAP_DSTORAGE_RANDOM_READS=1`: `posix_fadvise(RANDOM)` on the archives.
+       - `--self-test-os` checks the Reader, 200 concurrent io_uring reads, an EFAULT read, and the case lookup.
+       - Native run: 21 → 20 missing; the title makes its DirectStorage factory and files, its D3D12 device, heaps and
+         first resources, then stops: `D3D12SerializeVersionedRootSignature` went to the host's d3d12.dll under Wine
+         (vkd3d-proton), and natively there is none. Next: our own RTS0 serializer.
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

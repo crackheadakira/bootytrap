@@ -16,11 +16,14 @@
 // CopyFile*/CopyFileEx*/CopyFile2 and SetFileAttributes* (the rules for each are in docs/runtime_imports.md).
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
+
+#include "os/wide.h"
 
 namespace rt::fs {
 
-inline constexpr wchar_t kPersistentStorageDir[] = L".bootytrap-persistent";
+inline constexpr rt::os::wchar kPersistentStorageDir[] = RT_W(".bootytrap-persistent");
 
 // Sets the roots. main.cpp calls this once, before anything is mapped; the test calls it per case. The overlay is
 // created on the first write, not here.
@@ -28,6 +31,10 @@ void configure(const std::filesystem::path& game_dir, const std::filesystem::pat
 
 std::filesystem::path game_dir();
 std::filesystem::path overlay_dir();
+
+// The host file a read-only open of the title's `path` reaches, by the rules above (the overlay copy, else the package
+// unless deleted; a host path as it is): what DirectStorage opens its own reader on. False with the Win32 error.
+bool resolve_read(const rt::os::wchar* path, std::filesystem::path& host, std::uint32_t& error);
 
 // For tests: true makes the CopyFile2 shim use its CopyFileExW fallback even where the host has CopyFile2, so the
 // path Wine 9 takes can be checked on Windows. Off by default; main.cpp never sets it.

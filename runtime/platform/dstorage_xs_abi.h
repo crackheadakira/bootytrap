@@ -13,7 +13,7 @@
 //     log the others. The other PC ids are declared only so they can be refused.
 //   - The capacity bounds, DSTORAGE_REQUEST_MAX_NAME and the E_DSTORAGE_* values are the PC header's.
 #pragma once
-#include <windows.h>
+#include "os/win32_types.h"
 #include <unknwn.h>
 
 #include <cstddef>

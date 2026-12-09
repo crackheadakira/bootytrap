@@ -25,8 +25,7 @@
 #include "os/vm.h"
 #include "diag/diag_log.h"
 #include "core/overlay_stats.h"
-#include <windows.h>
-#include <intrin.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 #include <cstring>
@@ -48,25 +47,34 @@
 #include "diag/pool_access.h"
 #include "memory/pool_writes.h"
 #include "memory/write_tracker.h"
+#include "os/file.h"
+#include "os/process.h"
 #include "os/text.h"
+#include "os/win32_host.h"
 
 namespace rt::fs {
 namespace {
 
-constexpr wchar_t kGamePrefix[] = L"game:";
+using wstr = rt::os::wstring;  // the title's wide strings (UTF-16 on both platforms)
+
+// A host path as the host's Win32 file API takes it (os/win32_host.h)
+rt::os::wstring host_name(const std::filesystem::path& path) { return rt::os::wide_path(path); }
+
+constexpr rt::os::wchar kGamePrefix[] = RT_W("game:");
 constexpr size_t kGamePrefixLength = 5;
-constexpr wchar_t kDeletedDir[] = L".bootytrap-deleted";
-constexpr wchar_t kScratchDir[] = L".bootytrap-temp";  // what "T:\" names, inside the overlay
+constexpr rt::os::wchar kDeletedDir[] = RT_W(".bootytrap-deleted");
+constexpr rt::os::wchar kScratchDir[] = RT_W(".bootytrap-temp");  // what "T:\" names, inside the overlay
 // A removed package folder is marked by this file inside its marker folder: the marker folder itself can already
 // exist because files below it were deleted, and that alone does not hide the folder.
-constexpr wchar_t kRemovedDirMarker[] = L".bootytrap-dir";
+constexpr rt::os::wchar kRemovedDirMarker[] = RT_W(".bootytrap-dir");
 // Copy-up writes here first and then renames into place, so a half-copied file never sits under the title's name.
-constexpr wchar_t kCopyDir[] = L".bootytrap-copy";
+constexpr rt::os::wchar kCopyDir[] = RT_W(".bootytrap-copy");
 
 // The overlay root's own folders, which a title never sees in a listing.
-bool internal_dir(const wchar_t* name) {
-    return _wcsicmp(name, kDeletedDir) == 0 || _wcsicmp(name, kCopyDir) == 0 || _wcsicmp(name, kScratchDir) == 0 ||
-           _wcsicmp(name, kPersistentStorageDir) == 0;
+bool internal_dir(const rt::os::wchar* name) {
+    for (const rt::os::wchar* own : {kDeletedDir, kCopyDir, kScratchDir, kPersistentStorageDir})
+        if (rt::os::wcsicmp(name, own) == 0) return true;
+    return false;
 }
 
 struct Roots {
@@ -75,23 +83,23 @@ struct Roots {
 
 Roots roots() { return {game_dir(), overlay_dir()}; }
 
-std::wstring lower(std::wstring s) {
-    for (auto& c : s) c = static_cast<wchar_t>(std::towlower(c));
+wstr lower(wstr s) {
+    for (auto& c : s) c = static_cast<rt::os::wchar>(std::towlower(c));
     return s;
 }
 
-bool same_name(const wchar_t* a, const wchar_t* b) { return _wcsicmp(a, b) == 0; }
+bool same_name(const rt::os::wchar* a, const rt::os::wchar* b) { return rt::os::wcsicmp(a, b) == 0; }
 
 // The narrow API (CreateFileA and friends) takes ANSI code page text, as the CRT does; the loader's own paths are
 // handled as wide strings everywhere else.
-std::wstring widen_ansi(const char* s) {
+wstr widen_ansi(const char* s) {
     if (!s) return {};
     return rt::os::wide_from_ansi(s);
 }
 
-void narrow_ansi(const std::wstring& wide, char* out, size_t capacity) {
+void narrow_ansi(const wstr& wide, char* out, size_t capacity) {
     if (capacity == 0) return;
-    const std::string s = rt::os::ansi(std::wstring_view(wide.c_str()));
+    const std::string s = rt::os::ansi(rt::os::wstring_view(wide.c_str()));
     if (s.empty() || s.size() + 1 > capacity) {
         out[0] = '\0';
         return;
@@ -103,17 +111,21 @@ enum class Parsed { Host, Console, Refused };
 
 // Splits a console path into the components below the root. A component that names a drive or a stream ("C:", "x:y")
 // and a ".." that would leave the root are refused: the package and the overlay are the only folders a title may name.
-bool is_separator(wchar_t c) { return c == L'\\' || c == L'/'; }
+bool is_separator(rt::os::wchar c) { return c == RT_W('\\') || c == RT_W('/'); }
 
 // True when `path` is `root` or lies below it, compared by name (case-insensitive, either separator).
-bool lies_under(const std::wstring& path, const std::filesystem::path& root) {
-    std::wstring base = lower(root.native());
-    for (auto& c : base) if (c == L'/') c = L'\\';
-    while (!base.empty() && base.back() == L'\\') base.pop_back();
+// A root without a drive letter (a native Unix path) matches the path past its own drive letter, if it has one: the
+// host's file API hands back "C:\\home\\..." for /home/... (larp-win32-linux drops the letter again).
+bool lies_under(const wstr& given, const std::filesystem::path& root) {
+    wstr base = lower(rt::os::wide_path(root));
+    wstr path = given;
+    if (base.size() >= 2 && base[1] != RT_W(':') && path.size() >= 2 && path[1] == RT_W(':')) path.erase(0, 2);
+    for (auto& c : base) if (c == RT_W('/')) c = RT_W('\\');
+    while (!base.empty() && base.back() == RT_W('\\')) base.pop_back();
     if (base.empty()) return false;
-    std::wstring p = lower(path);
-    for (auto& c : p) if (c == L'/') c = L'\\';
-    return p.compare(0, base.size(), base) == 0 && (p.size() == base.size() || p[base.size()] == L'\\');
+    wstr p = lower(path);
+    for (auto& c : p) if (c == RT_W('/')) c = RT_W('\\');
+    return p.compare(0, base.size(), base) == 0 && (p.size() == base.size() || p[base.size()] == RT_W('\\'));
 }
 
 // "G:\x" is the installed package, like "GAME:\x", and "T:\x" a scratch folder the title may write to, the way the
@@ -123,22 +135,22 @@ bool lies_under(const std::wstring& path, const std::filesystem::path& root) {
 // configured. The scratch folder lives in the overlay, as `.bootytrap-temp`.
 enum class Drive { None, Game, Scratch };
 
-Drive console_drive(const std::wstring& path, size_t& prefix_length) {
+Drive console_drive(const wstr& path, size_t& prefix_length) {
     if (path.size() >= kGamePrefixLength && lower(path.substr(0, kGamePrefixLength)) == kGamePrefix) {
         prefix_length = kGamePrefixLength;
         return Drive::Game;
     }
-    if (path.size() < 2 || path[1] != L':' || (path.size() > 2 && !is_separator(path[2]))) return Drive::None;
-    const wchar_t letter = static_cast<wchar_t>(std::towlower(path[0]));
-    if (letter != L'g' && letter != L't') return Drive::None;
+    if (path.size() < 2 || path[1] != RT_W(':') || (path.size() > 2 && !is_separator(path[2]))) return Drive::None;
+    const rt::os::wchar letter = static_cast<rt::os::wchar>(std::towlower(path[0]));
+    if (letter != RT_W('g') && letter != RT_W('t')) return Drive::None;
     const Roots r = roots();
     if (r.game.empty() && r.overlay.empty()) return Drive::None;
     if (lies_under(path, r.game) || lies_under(path, r.overlay)) return Drive::None;
     prefix_length = 2;
-    return letter == L'g' ? Drive::Game : Drive::Scratch;
+    return letter == RT_W('g') ? Drive::Game : Drive::Scratch;
 }
 
-Parsed parse_console(const std::wstring& path, std::vector<std::wstring>& parts) {
+Parsed parse_console(const wstr& path, std::vector<wstr>& parts) {
     size_t prefix_length = 0;
     const Drive drive = console_drive(path, prefix_length);
     if (drive == Drive::None) return Parsed::Host;
@@ -146,22 +158,22 @@ Parsed parse_console(const std::wstring& path, std::vector<std::wstring>& parts)
     if (drive == Drive::Scratch) {
         parts.push_back(kScratchDir);
         const std::filesystem::path overlay = roots().overlay;
-        const DWORD last_error = ::GetLastError();
+        const DWORD last_error = rt::os::last_error();
         std::error_code ec;
         if (!overlay.empty()) std::filesystem::create_directories(overlay / kScratchDir, ec);
-        ::SetLastError(last_error);
+        rt::os::set_last_error(last_error);
     }
     const size_t floor = parts.size();  // ".." may not climb out of the drive's own root
-    std::wstring part;
+    wstr part;
     auto flush = [&]() -> bool {
-        if (part.empty() || part == L".") {
+        if (part.empty() || part == RT_W(".")) {
             part.clear();
             return true;
         }
-        if (part == L"..") {
+        if (part == RT_W("..")) {
             if (parts.size() <= floor) return false;
             parts.pop_back();
-        } else if (part.find(L':') != std::wstring::npos) {
+        } else if (part.find(RT_W(':')) != wstr::npos) {
             return false;
         } else {
             parts.push_back(part);
@@ -170,7 +182,7 @@ Parsed parse_console(const std::wstring& path, std::vector<std::wstring>& parts)
         return true;
     };
     for (size_t i = prefix_length; i < path.size(); ++i) {
-        const wchar_t c = path[i];
+        const rt::os::wchar c = path[i];
         if (is_separator(c)) {
             if (!flush()) return Parsed::Refused;
         } else {
@@ -185,13 +197,17 @@ Parsed parse_console(const std::wstring& path, std::vector<std::wstring>& parts)
     return Parsed::Console;
 }
 
-std::filesystem::path join(const std::filesystem::path& root, const std::vector<std::wstring>& parts) {
-    std::filesystem::path p = root;
-    for (const auto& part : parts) p /= part;
-    return p;
+// `parts` below `root`, spelled as on disk where a component exists in another case (rt::os::existing_case: a
+// Windows title names its files without regard to case; natively the file system minds it). The package never changes
+// while the title runs, so its folders' listings are read once.
+std::filesystem::path join(const std::filesystem::path& root, const std::vector<wstr>& parts) {
+    std::filesystem::path below;
+    for (const auto& part : parts) below /= rt::os::path_of(part);
+    const std::filesystem::path game = game_dir();
+    return rt::os::existing_case(root, below, !game.empty() && root == game);
 }
 
-bool drive_root(const std::wstring& path, const std::vector<std::wstring>& parts) {
+bool drive_root(const wstr& path, const std::vector<wstr>& parts) {
     size_t prefix_length = 0;
     return parts.empty() || (parts.size() == 1 && console_drive(path, prefix_length) == Drive::Scratch);
 }
@@ -209,13 +225,13 @@ Target fail(DWORD error) {
 
 // The overlay keeps one empty marker per deleted package path, outside the mirrored tree so it cannot collide with a
 // file the title creates.
-std::filesystem::path marker(const std::filesystem::path& overlay, const std::vector<std::wstring>& parts) {
+std::filesystem::path marker(const std::filesystem::path& overlay, const std::vector<wstr>& parts) {
     return join(overlay / kDeletedDir, parts);
 }
 
 // A deleted file leaves an empty file at its marker path and a removed folder leaves kRemovedDirMarker inside its
 // marker folder.
-bool deleted(const std::filesystem::path& overlay, const std::vector<std::wstring>& parts) {
+bool deleted(const std::filesystem::path& overlay, const std::vector<wstr>& parts) {
     if (overlay.empty() || parts.empty()) return false;
     std::error_code ec;
     // Only regular files are deletion markers; parent directories inside .bootytrap-deleted/ exist only to hold markers
@@ -229,30 +245,32 @@ bool write_marker(const std::filesystem::path& mark, DWORD& error) {
     std::error_code ec;
     std::filesystem::create_directories(mark.parent_path(), ec);
     if (ec) {
-        error = static_cast<DWORD>(ec.value());
+        error = rt::os::win32_error(ec);
         return false;
     }
-    const HANDLE h = ::CreateFileW(mark.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    const HANDLE h = rt::os::host::CreateFileW(host_name(mark).c_str(), GENERIC_WRITE, FILE_SHARE_READ |
+                                               FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        error = ::GetLastError();
+        error = rt::os::last_error();
         return false;
     }
-    ::CloseHandle(h);
+    rt::os::host::CloseHandle(h);
     return true;
 }
 
 // Flushes a file the shim wrote on the title's behalf, for MOVEFILE_WRITE_THROUGH. On failure `error` holds the reason.
 bool flush_file(const std::filesystem::path& path, DWORD& error) {
-    const HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    const HANDLE h = rt::os::host::CreateFileW(host_name(path).c_str(), GENERIC_WRITE, FILE_SHARE_READ |
+                                               FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        error = ::GetLastError();
+        error = rt::os::last_error();
         return false;
     }
-    const BOOL ok = ::FlushFileBuffers(h);
-    if (!ok) error = ::GetLastError();
-    ::CloseHandle(h);
+    const BOOL ok = rt::os::host::FlushFileBuffers(h);
+    if (!ok) error = rt::os::last_error();
+    rt::os::host::CloseHandle(h);
     return ok != FALSE;
 }
 
@@ -264,7 +282,7 @@ struct View {
     bool in_package = false;  // the package holds the name and it is not deleted
 };
 
-View view(const Roots& r, const std::vector<std::wstring>& parts) {
+View view(const Roots& r, const std::vector<wstr>& parts) {
     View v;
     std::error_code ec;
     if (parts.empty()) {  // "GAME:" itself
@@ -289,28 +307,28 @@ View view(const Roots& r, const std::vector<std::wstring>& parts) {
     return v;
 }
 
-bool is_folder(const Roots& r, const std::vector<std::wstring>& parts) { return view(r, parts).kind == Kind::Directory; }
+bool is_folder(const Roots& r, const std::vector<wstr>& parts) { return view(r, parts).kind == Kind::Directory; }
 
 // Whether two console paths name the same entry: names compare without case, as the lookups do.
-bool same_entry(const std::vector<std::wstring>& a, const std::vector<std::wstring>& b) {
+bool same_entry(const std::vector<wstr>& a, const std::vector<wstr>& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i)
         if (!same_name(a[i].c_str(), b[i].c_str())) return false;
     return true;
 }
 
-std::vector<std::wstring> parent_of(const std::vector<std::wstring>& parts) {
-    return parts.empty() ? parts : std::vector<std::wstring>(parts.begin(), parts.end() - 1);
+std::vector<wstr> parent_of(const std::vector<wstr>& parts) {
+    return parts.empty() ? parts : std::vector<wstr>(parts.begin(), parts.end() - 1);
 }
 
 // Whether a folder has nothing in the title's view: no overlay entry and no package entry that is not deleted.
-bool empty_in_view(const Roots& r, const std::vector<std::wstring>& parts) {
+bool empty_in_view(const Roots& r, const std::vector<wstr>& parts) {
     std::error_code ec;
     if (!r.overlay.empty()) {
         const std::filesystem::path p = join(r.overlay, parts);
         for (auto it = std::filesystem::directory_iterator(p, ec); !ec && it != std::filesystem::directory_iterator();
              it.increment(ec)) {
-            if (parts.empty() && internal_dir(it->path().filename().c_str())) continue;
+            if (parts.empty() && internal_dir(rt::os::wide_path(it->path().filename()).c_str())) continue;
             return false;
         }
     }
@@ -319,8 +337,8 @@ bool empty_in_view(const Roots& r, const std::vector<std::wstring>& parts) {
         const std::filesystem::path p = join(r.game, parts);
         for (auto it = std::filesystem::directory_iterator(p, ec); !ec && it != std::filesystem::directory_iterator();
              it.increment(ec)) {
-            std::vector<std::wstring> child = parts;
-            child.push_back(it->path().filename().wstring());
+            std::vector<wstr> child = parts;
+            child.push_back(rt::os::wide_path(it->path().filename()));
             if (!deleted(r.overlay, child)) return false;
         }
     }
@@ -328,16 +346,16 @@ bool empty_in_view(const Roots& r, const std::vector<std::wstring>& parts) {
 }
 
 BOOL fail_bool(DWORD error) {
-    SetLastError(error);
+    rt::os::set_last_error(error);
     return FALSE;
 }
 
-Target read_target(const std::wstring& path) {
-    std::vector<std::wstring> parts;
+Target read_target(const wstr& path) {
+    std::vector<wstr> parts;
     const Parsed parsed = parse_console(path, parts);
     if (parsed == Parsed::Host) {
         Target t;
-        t.path = std::filesystem::path(path);
+        t.path = rt::os::path_of(path);
         return t;
     }
     if (parsed == Parsed::Refused) return fail(ERROR_INVALID_NAME);
@@ -362,12 +380,12 @@ Target read_target(const std::wstring& path) {
     return t;
 }
 
-Target write_target(const std::wstring& path, bool copy_up) {
-    std::vector<std::wstring> parts;
+Target write_target(const wstr& path, bool copy_up) {
+    std::vector<wstr> parts;
     const Parsed parsed = parse_console(path, parts);
     if (parsed == Parsed::Host) {
         Target t;
-        t.path = std::filesystem::path(path);
+        t.path = rt::os::path_of(path);
         return t;
     }
     if (parsed == Parsed::Refused) return fail(ERROR_INVALID_NAME);
@@ -390,7 +408,7 @@ Target write_target(const std::wstring& path, bool copy_up) {
     std::error_code ec;
     std::filesystem::create_directories(t.path.parent_path(), ec);
     if (ec) {
-        t.error = static_cast<DWORD>(ec.value());
+        t.error = rt::os::win32_error(ec);
         return t;
     }
 
@@ -411,21 +429,21 @@ Target write_target(const std::wstring& path, bool copy_up) {
         const std::filesystem::path staging = r.overlay / kCopyDir;
         std::filesystem::create_directories(staging, ec);
         const std::filesystem::path tmp =
-            staging / (std::to_wstring(::GetCurrentProcessId()) + L"-" + std::to_wstring(++s_copies));
+            staging / (std::to_string(rt::os::process_id()) + "-" + std::to_string(++s_copies));
         // Use CopyFileW for staging because MSVC's std::filesystem::copy_file calls CopyFile2, which Wine 9 lacks.
         if (ec) {
-            t.error = static_cast<DWORD>(ec.value());
-        } else if (!::CopyFileW(package_path.c_str(), tmp.c_str(), FALSE)) {
-            t.error = ::GetLastError();
+            t.error = rt::os::win32_error(ec);
+        } else if (!rt::os::host::CopyFileW(host_name(package_path).c_str(), host_name(tmp).c_str(), FALSE)) {
+            t.error = rt::os::last_error();
         }
         if (t.error) {
             std::filesystem::remove(tmp, ec);
             return t;
         }
-        if (!::MoveFileExW(tmp.c_str(), t.path.c_str(), 0)) {
+        if (!rt::os::host::MoveFileExW(host_name(tmp).c_str(), host_name(t.path).c_str(), 0)) {
             // The name taken means the title created the file itself meanwhile (CREATE_NEW and CREATE_ALWAYS don't
             // copy up, so they don't take the lock); that file is what it wrote, so keep it.
-            const DWORD error = ::GetLastError();
+            const DWORD error = rt::os::last_error();
             std::filesystem::remove(tmp, ec);
             if (!std::filesystem::exists(t.path, ec)) t.error = error;
         }
@@ -443,7 +461,7 @@ bool writes(DWORD access, DWORD disposition) {
            disposition == TRUNCATE_EXISTING;
 }
 
-Target open_target(const std::wstring& path, DWORD access, DWORD disposition) {
+Target open_target(const wstr& path, DWORD access, DWORD disposition) {
     if (!writes(access, disposition)) return read_target(path);
     // OPEN_ALWAYS and TRUNCATE_EXISTING read what is already there, and a write-open must not lose a package file's
     // bytes; CREATE_ALWAYS and CREATE_NEW replace it.
@@ -477,15 +495,15 @@ bool unregister_enumeration(HANDLE h) {
     return g_enumerations.erase(h) != 0;
 }
 
-bool collect(const std::wstring& pattern, const std::vector<std::wstring>& parts, std::vector<WIN32_FIND_DATAW>& out,
+bool collect(const wstr& pattern, const std::vector<wstr>& parts, std::vector<WIN32_FIND_DATAW>& out,
              DWORD& error) {
     // "GAME:" and "GAME:\\dir\\" name the folder itself: list everything in it.
-    std::vector<std::wstring> dirs;
-    std::wstring leaf;
-    const bool trailing_separator = !pattern.empty() && (pattern.back() == L'\\' || pattern.back() == L'/');
+    std::vector<wstr> dirs;
+    wstr leaf;
+    const bool trailing_separator = !pattern.empty() && (pattern.back() == RT_W('\\') || pattern.back() == RT_W('/'));
     if (parts.empty() || trailing_separator) {
         dirs = parts;
-        leaf = L"*";
+        leaf = RT_W("*");
     } else {
         dirs.assign(parts.begin(), parts.end() - 1);
         leaf = parts.back();
@@ -510,28 +528,28 @@ bool collect(const std::wstring& pattern, const std::vector<std::wstring>& parts
     // folder holding kRemovedDirMarker: the rule deleted() applies. The lookup folds ASCII letters only, which matches
     // the file system's case-insensitive compare exactly when both names are ASCII. Any other name, a non-ASCII entry
     // or a marker that is not plain ASCII or is a reparse point, goes through deleted() and the file system's rule.
-    auto ascii = [](const wchar_t* s) {
+    auto ascii = [](const rt::os::wchar* s) {
         for (; *s; ++s)
             if (*s > 0x7f) return false;
         return true;
     };
-    auto ascii_key = [](const wchar_t* s) {
-        std::wstring k = s;
+    auto ascii_key = [](const rt::os::wchar* s) {
+        wstr k = s;
         for (auto& c : k)
-            if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+            if (c >= RT_W('A') && c <= RT_W('Z')) c = static_cast<rt::os::wchar>(c - RT_W('A') + RT_W('a'));
         return k;
     };
     bool has_markers = false;
     bool markers_exact = true;
-    std::unordered_set<std::wstring> deleted_here;
+    std::unordered_set<wstr> deleted_here;
     if (!r.overlay.empty()) {
         const std::filesystem::path marks = marker(r.overlay, dirs);
         WIN32_FIND_DATAW m{};
-        const HANDLE mh = ::FindFirstFileW((marks / L"*").c_str(), &m);
+        const HANDLE mh = rt::os::host::FindFirstFileW(host_name(marks / RT_W("*")).c_str(), &m);
         if (mh != INVALID_HANDLE_VALUE) {
             has_markers = true;
             do {
-                if (same_name(m.cFileName, L".") || same_name(m.cFileName, L"..")) continue;
+                if (same_name(m.cFileName, RT_W(".")) || same_name(m.cFileName, RT_W(".."))) continue;
                 if (!ascii(m.cFileName) || (m.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
                     markers_exact = false;
                     continue;
@@ -547,32 +565,32 @@ bool collect(const std::wstring& pattern, const std::vector<std::wstring>& parts
                 const auto st = std::filesystem::status(marks / m.cFileName / kRemovedDirMarker, ec);
                 if (st.type() == std::filesystem::file_type::regular) deleted_here.insert(ascii_key(m.cFileName));
                 else if (st.type() != std::filesystem::file_type::not_found && ec) markers_exact = false;
-            } while (::FindNextFileW(mh, &m));
-            if (::GetLastError() != ERROR_NO_MORE_FILES) markers_exact = false;  // an incomplete scan
-            ::FindClose(mh);
+            } while (rt::os::host::FindNextFileW(mh, &m));
+            if (rt::os::last_error() != ERROR_NO_MORE_FILES) markers_exact = false;  // an incomplete scan
+            rt::os::host::FindClose(mh);
         } else {
             // Only a missing marker folder means "nothing deleted here". Any other failure (a folder that cannot be
             // listed although its markers can be queried by path, for one) leaves the decision to deleted().
-            const DWORD e = ::GetLastError();
+            const DWORD e = rt::os::last_error();
             if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND) {
                 has_markers = true;
                 markers_exact = false;
             }
         }
     }
-    auto entry_deleted = [&](const wchar_t* name) {
+    auto entry_deleted = [&](const rt::os::wchar* name) {
         if (!has_markers) return false;
         if (markers_exact && ascii(name)) return deleted_here.count(ascii_key(name)) != 0;
-        std::vector<std::wstring> entry_parts = dirs;
+        std::vector<wstr> entry_parts = dirs;
         entry_parts.push_back(name);
         return deleted(r.overlay, entry_parts);
     };
     // Names already listed, ordered by _wcsicmp itself, so two names are one entry exactly when same_name says so, in
     // whatever locale the title set (a lower-cased key is not: under .UTF-8 _wcslwr_s folds É and é, _wcsicmp not).
     struct NoCase {
-        bool operator()(const std::wstring& a, const std::wstring& b) const { return _wcsicmp(a.c_str(), b.c_str()) < 0; }
+        bool operator()(const wstr& a, const wstr& b) const { return rt::os::wcsicmp(a.c_str(), b.c_str()) < 0; }
     };
-    std::set<std::wstring, NoCase> seen;
+    std::set<wstr, NoCase> seen;
     for (const auto& e : out) seen.insert(e.cFileName);
 
     auto add_root = [&](const std::filesystem::path& root, bool overlay_root) {
@@ -580,15 +598,15 @@ bool collect(const std::wstring& pattern, const std::vector<std::wstring>& parts
         std::filesystem::path search = join(root, dirs);
         search /= leaf;
         WIN32_FIND_DATAW found{};
-        const HANDLE h = ::FindFirstFileW(search.c_str(), &found);
+        const HANDLE h = rt::os::host::FindFirstFileW(host_name(search).c_str(), &found);
         if (h == INVALID_HANDLE_VALUE) return;
         do {
             if (overlay_root && internal_dir(found.cFileName)) continue;
-            const bool dot = same_name(found.cFileName, L".") || same_name(found.cFileName, L"..");
+            const bool dot = same_name(found.cFileName, RT_W(".")) || same_name(found.cFileName, RT_W(".."));
             if (!overlay_root && !dot && entry_deleted(found.cFileName)) continue;
             if (seen.insert(found.cFileName).second) out.push_back(found);
-        } while (::FindNextFileW(h, &found));
-        ::FindClose(h);
+        } while (rt::os::host::FindNextFileW(h, &found));
+        rt::os::host::FindClose(h);
     };
     add_root(r.overlay, true);
     add_root(r.game, false);
@@ -616,6 +634,18 @@ void to_ansi(const WIN32_FIND_DATAW& wide, WIN32_FIND_DATAA* ansi) {
 
 }  // namespace
 
+bool resolve_read(const rt::os::wchar* path, std::filesystem::path& host, std::uint32_t& error) {
+    if (!path) {
+        error = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    const Target t = read_target(path);
+    error = t.error;
+    if (t.error) return false;
+    host = t.path;
+    return true;
+}
+
 // bootytrap --trace FILE: a failed open of a guest path goes to the startup trace as a "file_open_failed" event (the
 // path the title passed, the Win32 error, the caller as module+RVA), so a boot that stops on a missing or refused
 // file names it. Failures only, and at most 256 of them, so a title probing many optional files can't fill the file.
@@ -634,7 +664,7 @@ void note_open_failure(const char* api, LPCWSTR name, DWORD error, const void* c
 HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES attributes,
                             DWORD disposition, DWORD flags, HANDLE template_file) {
     if (!name) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
     const Target t = open_target(name, access, disposition);
@@ -642,16 +672,17 @@ HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_
         note_open_failure("CreateFileW", name, t.error, _ReturnAddress());
         bootytrap::diag::note_file("CreateFileW", name, t.error, _ReturnAddress());
         bootytrap::stats::note_file_open(name, t.error);
-        SetLastError(t.error);
+        rt::os::set_last_error(t.error);
         return INVALID_HANDLE_VALUE;
     }
-    const HANDLE h = ::CreateFileW(t.path.c_str(), access, share, attributes, disposition, flags, template_file);
+    const HANDLE h = rt::os::host::CreateFileW(host_name(t.path).c_str(), access, share, attributes, disposition,
+                                               flags, template_file);
     if (h == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
+        const DWORD error = rt::os::last_error();
         note_open_failure("CreateFileW", name, error, _ReturnAddress());
         bootytrap::diag::note_file("CreateFileW", name, error, _ReturnAddress());
         bootytrap::stats::note_file_open(name, error);
-        SetLastError(error);
+        rt::os::set_last_error(error);
     } else {
         bootytrap::diag::note_file("CreateFileW", name, 0, _ReturnAddress());
         bootytrap::stats::note_file_open(name, 0);
@@ -662,100 +693,101 @@ HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_
 HANDLE WINAPI create_file_a(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES attributes,
                             DWORD disposition, DWORD flags, HANDLE template_file) {
     if (!name) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    const std::wstring wide = widen_ansi(name);
+    const wstr wide = widen_ansi(name);
     return create_file_w(wide.c_str(), access, share, attributes, disposition, flags, template_file);
 }
 
 HANDLE WINAPI create_file2(LPCWSTR name, DWORD access, DWORD share, DWORD disposition,
                            LPCREATEFILE2_EXTENDED_PARAMETERS params) {
     if (!name) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
     const Target t = open_target(name, access, disposition);
     if (t.error) {
         note_open_failure("CreateFile2", name, t.error, _ReturnAddress());
-        SetLastError(t.error);
+        rt::os::set_last_error(t.error);
         return INVALID_HANDLE_VALUE;
     }
-    const HANDLE h = ::CreateFile2(t.path.c_str(), access, share, disposition, params);
+    const HANDLE h = rt::os::host::CreateFile2(host_name(t.path).c_str(), access, share, disposition, params);
     if (h != INVALID_HANDLE_VALUE) bootytrap::diag::note_open(name, _ReturnAddress());
     if (h == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
+        const DWORD error = rt::os::last_error();
         note_open_failure("CreateFile2", name, error, _ReturnAddress());
-        SetLastError(error);
+        rt::os::set_last_error(error);
     }
     return h;
 }
 
 DWORD WINAPI get_file_attributes_w(LPCWSTR name) {
     if (!name) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_FILE_ATTRIBUTES;
     }
     const Target t = read_target(name);
     if (t.error) {
         bootytrap::diag::note_file("GetFileAttributesW", name, t.error, _ReturnAddress());
-        SetLastError(t.error);
+        rt::os::set_last_error(t.error);
         return INVALID_FILE_ATTRIBUTES;
     }
-    const DWORD attributes = ::GetFileAttributesW(t.path.c_str());
-    bootytrap::diag::note_file("GetFileAttributesW", name, attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0,
+    const DWORD attributes = rt::os::host::GetFileAttributesW(host_name(t.path).c_str());
+    bootytrap::diag::note_file("GetFileAttributesW", name,
+                               attributes == INVALID_FILE_ATTRIBUTES ? rt::os::last_error() : 0,
                              _ReturnAddress());
     return attributes;
 }
 
 DWORD WINAPI get_file_attributes_a(LPCSTR name) {
     if (!name) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_FILE_ATTRIBUTES;
     }
-    const std::wstring wide = widen_ansi(name);
+    const wstr wide = widen_ansi(name);
     return get_file_attributes_w(wide.c_str());
 }
 
 BOOL WINAPI get_file_attributes_ex_w(LPCWSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
     if (!name || !info) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     const Target t = read_target(name);
     if (t.error) {
-        SetLastError(t.error);
+        rt::os::set_last_error(t.error);
         return FALSE;
     }
-    return ::GetFileAttributesExW(t.path.c_str(), level, info);
+    return rt::os::host::GetFileAttributesExW(host_name(t.path).c_str(), level, info);
 }
 
 BOOL WINAPI get_file_attributes_ex_a(LPCSTR name, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
     if (!name || !info) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    const std::wstring wide = widen_ansi(name);
+    const wstr wide = widen_ansi(name);
     return get_file_attributes_ex_w(wide.c_str(), level, info);
 }
 
 HANDLE WINAPI find_first_file_w(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
     if (!pattern || !data) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    std::vector<std::wstring> parts;
+    std::vector<wstr> parts;
     const Parsed parsed = parse_console(pattern, parts);
-    if (parsed == Parsed::Host) return ::FindFirstFileW(pattern, data);
+    if (parsed == Parsed::Host) return rt::os::host::FindFirstFileW(pattern, data);
     if (parsed == Parsed::Refused) {
-        SetLastError(ERROR_INVALID_NAME);
+        rt::os::set_last_error(ERROR_INVALID_NAME);
         return INVALID_HANDLE_VALUE;
     }
 
     std::vector<WIN32_FIND_DATAW> entries;
     DWORD error = 0;
     if (!collect(pattern, parts, entries, error)) {
-        SetLastError(error);
+        rt::os::set_last_error(error);
         return INVALID_HANDLE_VALUE;
     }
     auto e = std::make_unique<Enumeration>();
@@ -768,30 +800,30 @@ HANDLE WINAPI find_first_file_w(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
 HANDLE WINAPI find_first_file_ex_w(LPCWSTR pattern, FINDEX_INFO_LEVELS info_level, LPVOID data,
                                    FINDEX_SEARCH_OPS search_op, LPVOID search_filter, DWORD additional_flags) {
     if (!pattern || !data) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    std::vector<std::wstring> parts;
+    std::vector<wstr> parts;
     const Parsed parsed = parse_console(pattern, parts);
     if (parsed == Parsed::Host)
-        return ::FindFirstFileExW(pattern, info_level, data, search_op, search_filter, additional_flags);
+        return rt::os::host::FindFirstFileExW(pattern, info_level, data, search_op, search_filter, additional_flags);
     if (parsed == Parsed::Refused) {
-        SetLastError(ERROR_INVALID_NAME);
+        rt::os::set_last_error(ERROR_INVALID_NAME);
         return INVALID_HANDLE_VALUE;
     }
     if (info_level != FindExInfoStandard && info_level != FindExInfoBasic) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
     if (search_op != FindExSearchNameMatch && search_op != FindExSearchLimitToDirectories) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
 
     std::vector<WIN32_FIND_DATAW> entries;
     DWORD error = 0;
     if (!collect(pattern, parts, entries, error)) {
-        SetLastError(error);
+        rt::os::set_last_error(error);
         return INVALID_HANDLE_VALUE;
     }
     if (search_op == FindExSearchLimitToDirectories) {
@@ -800,12 +832,12 @@ HANDLE WINAPI find_first_file_ex_w(LPCWSTR pattern, FINDEX_INFO_LEVELS info_leve
             if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) dirs_only.push_back(entry);
         entries = std::move(dirs_only);
         if (entries.empty()) {
-            SetLastError(ERROR_FILE_NOT_FOUND);
+            rt::os::set_last_error(ERROR_FILE_NOT_FOUND);
             return INVALID_HANDLE_VALUE;
         }
     }
     if (info_level == FindExInfoBasic) {
-        for (auto& entry : entries) entry.cAlternateFileName[0] = L'\0';
+        for (auto& entry : entries) entry.cAlternateFileName[0] = RT_W('\0');
     }
     auto e = std::make_unique<Enumeration>();
     e->entries = std::move(entries);
@@ -817,15 +849,19 @@ HANDLE WINAPI find_first_file_ex_w(LPCWSTR pattern, FINDEX_INFO_LEVELS info_leve
 HANDLE WINAPI find_first_file_ex_a(LPCSTR pattern, FINDEX_INFO_LEVELS info_level, LPVOID data,
                                    FINDEX_SEARCH_OPS search_op, LPVOID search_filter, DWORD additional_flags) {
     if (!pattern || !data) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    const std::wstring wide = widen_ansi(pattern);
-    std::vector<std::wstring> parts;
+    const wstr wide = widen_ansi(pattern);
+    std::vector<wstr> parts;
     const Parsed parsed = parse_console(wide, parts);
-    if (parsed == Parsed::Host)
-        return ::FindFirstFileExA(pattern, info_level, data, search_op, search_filter, additional_flags);
     WIN32_FIND_DATAW wide_data{};
+    if (parsed == Parsed::Host) {  // the host's wide call and the same ANSI conversion (larp has no FindFirstFileExA)
+        const HANDLE h = rt::os::host::FindFirstFileExW(wide.c_str(), info_level, &wide_data, search_op, search_filter,
+                                                        additional_flags);
+        if (h != INVALID_HANDLE_VALUE) to_ansi(wide_data, static_cast<LPWIN32_FIND_DATAA>(data));
+        return h;
+    }
     const HANDLE h = find_first_file_ex_w(wide.c_str(), info_level, &wide_data, search_op, search_filter, additional_flags);
     if (h != INVALID_HANDLE_VALUE) to_ansi(wide_data, static_cast<LPWIN32_FIND_DATAA>(data));
     return h;
@@ -833,10 +869,10 @@ HANDLE WINAPI find_first_file_ex_a(LPCSTR pattern, FINDEX_INFO_LEVELS info_level
 
 HANDLE WINAPI find_first_file_a(LPCSTR pattern, LPWIN32_FIND_DATAA data) {
     if (!pattern || !data) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    const std::wstring wide = widen_ansi(pattern);
+    const wstr wide = widen_ansi(pattern);
     WIN32_FIND_DATAW found{};
     const HANDLE h = find_first_file_w(wide.c_str(), &found);
     if (h != INVALID_HANDLE_VALUE) to_ansi(found, data);
@@ -845,7 +881,7 @@ HANDLE WINAPI find_first_file_a(LPCSTR pattern, LPWIN32_FIND_DATAA data) {
 
 BOOL WINAPI find_next_file_w(HANDLE find, LPWIN32_FIND_DATAW data) {
     if (!find || !data) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     {
@@ -854,20 +890,20 @@ BOOL WINAPI find_next_file_w(HANDLE find, LPWIN32_FIND_DATAW data) {
         if (it != g_enumerations.end()) {
             Enumeration& e = *it->second;
             if (e.next >= e.entries.size()) {
-                SetLastError(ERROR_NO_MORE_FILES);
+                rt::os::set_last_error(ERROR_NO_MORE_FILES);
                 return FALSE;
             }
             *data = e.entries[e.next++];
-            SetLastError(ERROR_SUCCESS);
+            rt::os::set_last_error(ERROR_SUCCESS);
             return TRUE;
         }
     }
-    return ::FindNextFileW(find, data);  // a host listing
+    return rt::os::host::FindNextFileW(find, data);  // a host listing
 }
 
 BOOL WINAPI find_next_file_a(HANDLE find, LPWIN32_FIND_DATAA data) {
     if (!find || !data) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     WIN32_FIND_DATAW found{};
@@ -878,29 +914,29 @@ BOOL WINAPI find_next_file_a(HANDLE find, LPWIN32_FIND_DATAA data) {
 
 BOOL WINAPI find_close(HANDLE find) {
     if (!find) {
-        SetLastError(ERROR_INVALID_HANDLE);
+        rt::os::set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
     if (unregister_enumeration(find)) return TRUE;
-    return ::FindClose(find);
+    return rt::os::host::FindClose(find);
 }
 
 BOOL WINAPI delete_file_w(LPCWSTR name) {
     if (!name) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::vector<std::wstring> parts;
+    std::vector<wstr> parts;
     const Parsed parsed = parse_console(name, parts);
-    if (parsed == Parsed::Host) return ::DeleteFileW(name);
+    if (parsed == Parsed::Host) return rt::os::host::DeleteFileW(name);
     if (parsed == Parsed::Refused) {
-        SetLastError(ERROR_INVALID_NAME);
+        rt::os::set_last_error(ERROR_INVALID_NAME);
         return FALSE;
     }
 
     const Roots r = roots();
     if (r.overlay.empty() || parts.empty()) {
-        SetLastError(ERROR_INVALID_NAME);
+        rt::os::set_last_error(ERROR_INVALID_NAME);
         return FALSE;
     }
 
@@ -908,20 +944,20 @@ BOOL WINAPI delete_file_w(LPCWSTR name) {
     std::error_code ec;
     const std::filesystem::path overlay_path = join(r.overlay, parts);
     if (std::filesystem::exists(overlay_path, ec)) {
-        if (!::DeleteFileW(overlay_path.c_str())) return FALSE;
+        if (!rt::os::host::DeleteFileW(host_name(overlay_path).c_str())) return FALSE;
         removed = true;
     }
     if (!r.game.empty() && !deleted(r.overlay, parts)) {
         const std::filesystem::path package_path = join(r.game, parts);
         if (std::filesystem::exists(package_path, ec)) {
             if (std::filesystem::is_directory(package_path, ec)) {
-                SetLastError(ERROR_ACCESS_DENIED);
+                rt::os::set_last_error(ERROR_ACCESS_DENIED);
                 return FALSE;
             }
             // The overlay delete already checked its own attributes. Without an overlay, the package file's
             // read-only bit still applies even though deletion only writes a marker instead of deleting that file.
             if (!removed) {
-                const DWORD attributes = ::GetFileAttributesW(package_path.c_str());
+                const DWORD attributes = rt::os::host::GetFileAttributesW(host_name(package_path).c_str());
                 if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0)
                     return fail_bool(ERROR_ACCESS_DENIED);
             }
@@ -932,7 +968,7 @@ BOOL WINAPI delete_file_w(LPCWSTR name) {
         }
     }
     if (!removed) {
-        SetLastError(ERROR_FILE_NOT_FOUND);
+        rt::os::set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
     return TRUE;
@@ -940,10 +976,10 @@ BOOL WINAPI delete_file_w(LPCWSTR name) {
 
 BOOL WINAPI delete_file_a(LPCSTR name) {
     if (!name) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+        rt::os::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    const std::wstring wide = widen_ansi(name);
+    const wstr wide = widen_ansi(name);
     return delete_file_w(wide.c_str());
 }
 
@@ -953,17 +989,17 @@ namespace {
 
 BOOL create_directory(LPCWSTR template_name, LPCWSTR name, LPSECURITY_ATTRIBUTES security) {
     if (!name) return fail_bool(ERROR_INVALID_PARAMETER);
-    std::wstring template_path;
+    wstr template_path;
     if (template_name) {
         const Target t = read_target(template_name);
         if (t.error) return fail_bool(t.error);
-        template_path = t.path.wstring();
+        template_path = host_name(t.path);
     }
-    std::vector<std::wstring> parts;
+    std::vector<wstr> parts;
     const Parsed parsed = parse_console(name, parts);
     if (parsed == Parsed::Host)
-        return template_name ? ::CreateDirectoryExW(template_path.c_str(), name, security)
-                             : ::CreateDirectoryW(name, security);
+        return template_name ? rt::os::host::CreateDirectoryExW(template_path.c_str(), name, security)
+                             : rt::os::host::CreateDirectoryW(name, security);
     if (parsed == Parsed::Refused) return fail_bool(ERROR_INVALID_NAME);
 
     const Roots r = roots();
@@ -974,9 +1010,9 @@ BOOL create_directory(LPCWSTR template_name, LPCWSTR name, LPSECURITY_ATTRIBUTES
     const std::filesystem::path target = join(r.overlay, parts);
     std::error_code ec;
     std::filesystem::create_directories(target.parent_path(), ec);
-    if (ec) return fail_bool(static_cast<DWORD>(ec.value()));
-    return template_name ? ::CreateDirectoryExW(template_path.c_str(), target.c_str(), security)
-                         : ::CreateDirectoryW(target.c_str(), security);
+    if (ec) return fail_bool(rt::os::win32_error(ec));
+    return template_name ? rt::os::host::CreateDirectoryExW(template_path.c_str(), host_name(target).c_str(), security)
+                         : rt::os::host::CreateDirectoryW(host_name(target).c_str(), security);
 }
 
 }  // namespace
@@ -987,7 +1023,7 @@ BOOL WINAPI create_directory_w(LPCWSTR name, LPSECURITY_ATTRIBUTES security) {
 
 BOOL WINAPI create_directory_a(LPCSTR name, LPSECURITY_ATTRIBUTES security) {
     if (!name) return fail_bool(ERROR_INVALID_PARAMETER);
-    const std::wstring wide = widen_ansi(name);
+    const wstr wide = widen_ansi(name);
     return create_directory(nullptr, wide.c_str(), security);
 }
 
@@ -998,15 +1034,15 @@ BOOL WINAPI create_directory_ex_w(LPCWSTR template_name, LPCWSTR name, LPSECURIT
 
 BOOL WINAPI create_directory_ex_a(LPCSTR template_name, LPCSTR name, LPSECURITY_ATTRIBUTES security) {
     if (!template_name || !name) return fail_bool(ERROR_INVALID_PARAMETER);
-    const std::wstring wide_template = widen_ansi(template_name), wide = widen_ansi(name);
+    const wstr wide_template = widen_ansi(template_name), wide = widen_ansi(name);
     return create_directory(wide_template.c_str(), wide.c_str(), security);
 }
 
 BOOL WINAPI remove_directory_w(LPCWSTR name) {
     if (!name) return fail_bool(ERROR_INVALID_PARAMETER);
-    std::vector<std::wstring> parts;
+    std::vector<wstr> parts;
     const Parsed parsed = parse_console(name, parts);
-    if (parsed == Parsed::Host) return ::RemoveDirectoryW(name);
+    if (parsed == Parsed::Host) return rt::os::host::RemoveDirectoryW(name);
     if (parsed == Parsed::Refused) return fail_bool(ERROR_INVALID_NAME);
 
     const Roots r = roots();
@@ -1017,7 +1053,8 @@ BOOL WINAPI remove_directory_w(LPCWSTR name) {
     if (v.kind == Kind::File) return fail_bool(ERROR_DIRECTORY);
     if (!empty_in_view(r, parts)) return fail_bool(ERROR_DIR_NOT_EMPTY);
 
-    if (v.in_overlay && !::RemoveDirectoryW(join(r.overlay, parts).c_str())) return FALSE;  // its error
+    if (v.in_overlay && !rt::os::host::RemoveDirectoryW(host_name(join(r.overlay,
+                                                                       parts)).c_str())) return FALSE;  // its error
     if (v.in_package) {
         // The package folder stays where it is; the marker hides it, and its files are already hidden one by one.
         DWORD error = 0;
@@ -1028,7 +1065,7 @@ BOOL WINAPI remove_directory_w(LPCWSTR name) {
 
 BOOL WINAPI remove_directory_a(LPCSTR name) {
     if (!name) return fail_bool(ERROR_INVALID_PARAMETER);
-    const std::wstring wide = widen_ansi(name);
+    const wstr wide = widen_ansi(name);
     return remove_directory_w(wide.c_str());
 }
 
@@ -1036,10 +1073,10 @@ BOOL WINAPI remove_directory_a(LPCSTR name) {
 
 BOOL WINAPI move_file_ex_w(LPCWSTR from, LPCWSTR to, DWORD flags) {
     if (!from) return fail_bool(ERROR_INVALID_PARAMETER);
-    std::vector<std::wstring> src, dst;
+    std::vector<wstr> src, dst;
     const Parsed from_kind = parse_console(from, src);
     const Parsed to_kind = to ? parse_console(to, dst) : Parsed::Host;
-    if (from_kind == Parsed::Host && to_kind == Parsed::Host) return ::MoveFileExW(from, to, flags);
+    if (from_kind == Parsed::Host && to_kind == Parsed::Host) return rt::os::host::MoveFileExW(from, to, flags);
     if (from_kind == Parsed::Refused || to_kind == Parsed::Refused) return fail_bool(ERROR_INVALID_NAME);
     // A boot-time move or delete is a host feature a title cannot use on the console's drives.
     if (!to || (flags & MOVEFILE_DELAY_UNTIL_REBOOT) != 0) return fail_bool(ERROR_INVALID_PARAMETER);
@@ -1061,11 +1098,13 @@ BOOL WINAPI move_file_ex_w(LPCWSTR from, LPCWSTR to, DWORD flags) {
         if (src == dst) return TRUE;
         if (from_view.kind == Kind::Directory && from_view.in_package) return fail_bool(ERROR_ACCESS_DENIED);
         if (from_view.in_overlay)
-            return ::MoveFileExW(overlay_from.c_str(), overlay_to.c_str(), flags & MOVEFILE_WRITE_THROUGH);
+            return rt::os::host::MoveFileExW(host_name(overlay_from).c_str(), host_name(overlay_to).c_str(),
+                                             flags & MOVEFILE_WRITE_THROUGH);
         std::error_code same_ec;
         std::filesystem::create_directories(overlay_to.parent_path(), same_ec);
-        if (same_ec) return fail_bool(static_cast<DWORD>(same_ec.value()));
-        if (!::CopyFileW(join(r.game, src).c_str(), overlay_to.c_str(), TRUE)) return FALSE;
+        if (same_ec) return fail_bool(rt::os::win32_error(same_ec));
+        if (!rt::os::host::CopyFileW(host_name(join(r.game, src)).c_str(), host_name(overlay_to).c_str(),
+                                     TRUE)) return FALSE;
         DWORD flush_error = 0;
         if ((flags & MOVEFILE_WRITE_THROUGH) != 0 && !flush_file(overlay_to, flush_error)) return fail_bool(flush_error);
         return TRUE;
@@ -1078,25 +1117,28 @@ BOOL WINAPI move_file_ex_w(LPCWSTR from, LPCWSTR to, DWORD flags) {
 
     std::error_code ec;
     std::filesystem::create_directories(overlay_to.parent_path(), ec);
-    if (ec) return fail_bool(static_cast<DWORD>(ec.value()));
+    if (ec) return fail_bool(rt::os::win32_error(ec));
 
     if (from_view.kind == Kind::Directory) {
         // A package folder is left where it is (as DeleteFile does); an overlay-only folder is renamed in place.
         if (from_view.in_package) return fail_bool(ERROR_ACCESS_DENIED);
         if (to_view.kind != Kind::None) return fail_bool(ERROR_ACCESS_DENIED);
-        return ::MoveFileExW(overlay_from.c_str(), overlay_to.c_str(), flags & MOVEFILE_WRITE_THROUGH);
+        return rt::os::host::MoveFileExW(host_name(overlay_from).c_str(), host_name(overlay_to).c_str(),
+                                         flags & MOVEFILE_WRITE_THROUGH);
     }
 
     const bool write_through = (flags & MOVEFILE_WRITE_THROUGH) != 0;
     const DWORD keep = flags & (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     DWORD error = 0;
     if (from_view.in_overlay) {
-        if (!::MoveFileExW(overlay_from.c_str(), overlay_to.c_str(), keep | MOVEFILE_COPY_ALLOWED)) return FALSE;
+        if (!rt::os::host::MoveFileExW(host_name(overlay_from).c_str(), host_name(overlay_to).c_str(), keep |
+                                       MOVEFILE_COPY_ALLOWED)) return FALSE;
     } else {
         // The host never sees a move here, only a copy and a marker, so MOVEFILE_WRITE_THROUGH is honoured by
         // flushing both before returning, as MoveFileEx does for its own copy and delete.
         const BOOL fail_if_exists = (flags & MOVEFILE_REPLACE_EXISTING) == 0;
-        if (!::CopyFileW(join(r.game, src).c_str(), overlay_to.c_str(), fail_if_exists)) return FALSE;
+        if (!rt::os::host::CopyFileW(host_name(join(r.game, src)).c_str(), host_name(overlay_to).c_str(),
+                                     fail_if_exists)) return FALSE;
         if (write_through && !flush_file(overlay_to, error)) return fail_bool(error);
     }
     if (from_view.in_package) {
@@ -1114,7 +1156,7 @@ BOOL WINAPI move_file_w(LPCWSTR from, LPCWSTR to) {
 
 BOOL WINAPI move_file_ex_a(LPCSTR from, LPCSTR to, DWORD flags) {
     if (!from) return fail_bool(ERROR_INVALID_PARAMETER);
-    const std::wstring wide_from = widen_ansi(from), wide_to = to ? widen_ansi(to) : std::wstring();
+    const wstr wide_from = widen_ansi(from), wide_to = to ? widen_ansi(to) : wstr();
     return move_file_ex_w(wide_from.c_str(), to ? wide_to.c_str() : nullptr, flags);
 }
 
@@ -1128,10 +1170,10 @@ namespace {
 // Where a copy writes: a host path as given; a GAME: path is checked against the title's view (an existing name
 // counts even when only the package has it) and then means its overlay copy.
 bool copy_destination(LPCWSTR to, bool fail_if_exists, std::filesystem::path& out, DWORD& error) {
-    std::vector<std::wstring> parts;
+    std::vector<wstr> parts;
     const Parsed parsed = parse_console(to, parts);
     if (parsed == Parsed::Host) {
-        out = std::filesystem::path(to);
+        out = rt::os::path_of(to);
         return true;
     }
     error = ERROR_INVALID_NAME;
@@ -1150,7 +1192,7 @@ bool copy_destination(LPCWSTR to, bool fail_if_exists, std::filesystem::path& ou
     std::error_code ec;
     std::filesystem::create_directories(out.parent_path(), ec);
     if (ec) {
-        error = static_cast<DWORD>(ec.value());
+        error = rt::os::win32_error(ec);
         return false;
     }
     error = 0;
@@ -1179,12 +1221,12 @@ BOOL WINAPI copy_file_w(LPCWSTR from, LPCWSTR to, BOOL fail_if_exists) {
     std::filesystem::path source, destination;
     DWORD error = 0;
     if (!copy_paths(from, to, fail_if_exists != FALSE, source, destination, error)) return fail_bool(error);
-    return ::CopyFileW(source.c_str(), destination.c_str(), fail_if_exists);
+    return rt::os::host::CopyFileW(host_name(source).c_str(), host_name(destination).c_str(), fail_if_exists);
 }
 
 BOOL WINAPI copy_file_a(LPCSTR from, LPCSTR to, BOOL fail_if_exists) {
     if (!from || !to) return fail_bool(ERROR_INVALID_PARAMETER);
-    const std::wstring wide_from = widen_ansi(from), wide_to = widen_ansi(to);
+    const wstr wide_from = widen_ansi(from), wide_to = widen_ansi(to);
     return copy_file_w(wide_from.c_str(), wide_to.c_str(), fail_if_exists);
 }
 
@@ -1194,13 +1236,14 @@ BOOL WINAPI copy_file_ex_w(LPCWSTR from, LPCWSTR to, LPPROGRESS_ROUTINE progress
     DWORD error = 0;
     if (!copy_paths(from, to, (flags & COPY_FILE_FAIL_IF_EXISTS) != 0, source, destination, error))
         return fail_bool(error);
-    return ::CopyFileExW(source.c_str(), destination.c_str(), progress, data, cancel, flags);
+    return rt::os::host::CopyFileExW(host_name(source).c_str(), host_name(destination).c_str(), progress, data,
+                                     cancel, flags);
 }
 
 BOOL WINAPI copy_file_ex_a(LPCSTR from, LPCSTR to, LPPROGRESS_ROUTINE progress, LPVOID data, LPBOOL cancel,
                            DWORD flags) {
     if (!from || !to) return fail_bool(ERROR_INVALID_PARAMETER);
-    const std::wstring wide_from = widen_ansi(from), wide_to = widen_ansi(to);
+    const wstr wide_from = widen_ansi(from), wide_to = widen_ansi(to);
     return copy_file_ex_w(wide_from.c_str(), wide_to.c_str(), progress, data, cancel, flags);
 }
 
@@ -1216,9 +1259,11 @@ std::atomic<bool> g_force_copy_file2_fallback{false};
 
 CopyFile2Fn host_copy_file2() {
     static const CopyFile2Fn fn = [] {
-        for (const wchar_t* dll : {L"kernelbase.dll", L"kernel32.dll"}) {
-            if (const HMODULE module = GetModuleHandleW(dll))
-                if (const FARPROC p = GetProcAddress(module, "CopyFile2")) return reinterpret_cast<CopyFile2Fn>(p);
+        for (const rt::os::wchar* dll : {RT_W("kernelbase.dll"), RT_W("kernel32.dll")}) {
+            const rt::os::wstring name = rt::os::wide(rt::os::utf8(rt::os::wstring_view(dll)));
+            if (const HMODULE module = rt::os::host::GetModuleHandleW(name.c_str()))
+                if (const FARPROC p = rt::os::host::GetProcAddress(module, "CopyFile2"))
+                    return reinterpret_cast<CopyFile2Fn>(p);
         }
         return CopyFile2Fn{};
     }();
@@ -1257,12 +1302,12 @@ bool fallback_supports(const COPYFILE2_EXTENDED_PARAMETERS* parameters) {
 // CopyFile2 through CopyFileExW, for hosts without it (only for calls fallback_supports). The cancel flag has the
 // same type in both (one already set is answered by copy_file2 before this runs). A COPYFILE2 progress routine has
 // another signature and message set, so it isn't called here.
-HRESULT copy_file2_fallback(const wchar_t* source, const wchar_t* destination,
+HRESULT copy_file2_fallback(const rt::os::wchar* source, const rt::os::wchar* destination,
                             const COPYFILE2_EXTENDED_PARAMETERS* parameters) {
     const DWORD flags = parameters ? parameters->dwCopyFlags & kFallbackPassedFlags : 0;
     BOOL* const cancel = parameters ? parameters->pfCancel : nullptr;
-    if (::CopyFileExW(source, destination, nullptr, nullptr, cancel, flags)) return S_OK;
-    const DWORD error = GetLastError();
+    if (rt::os::host::CopyFileExW(source, destination, nullptr, nullptr, cancel, flags)) return S_OK;
+    const DWORD error = rt::os::last_error();
     return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
 }
 
@@ -1286,15 +1331,15 @@ HRESULT WINAPI copy_file2(PCWSTR from, PCWSTR to, COPYFILE2_EXTENDED_PARAMETERS*
     // ERROR_REQUEST_ABORTED and writes nothing, while Wine reads the flag in neither call (Wine 11.20's CopyFile2 logs
     // "pfCancel is not supported" and copies, dlls/kernelbase/file.c copy_file; Wine 9 has only CopyFileExW).
     if (parameters && parameters->pfCancel && *parameters->pfCancel) return HRESULT_FROM_WIN32(ERROR_REQUEST_ABORTED);
-    if (host) return host(source.c_str(), destination.c_str(), parameters);
-    return copy_file2_fallback(source.c_str(), destination.c_str(), parameters);
+    if (host) return host(host_name(source).c_str(), host_name(destination).c_str(), parameters);
+    return copy_file2_fallback(host_name(source).c_str(), host_name(destination).c_str(), parameters);
 }
 
 BOOL WINAPI set_file_attributes_w(LPCWSTR name, DWORD attributes) {
     if (!name) return fail_bool(ERROR_INVALID_PARAMETER);
-    std::vector<std::wstring> parts;
+    std::vector<wstr> parts;
     const Parsed parsed = parse_console(name, parts);
-    if (parsed == Parsed::Host) return ::SetFileAttributesW(name, attributes);
+    if (parsed == Parsed::Host) return rt::os::host::SetFileAttributesW(name, attributes);
     if (parsed == Parsed::Refused) return fail_bool(ERROR_INVALID_NAME);
 
     const Roots r = roots();
@@ -1310,18 +1355,18 @@ BOOL WINAPI set_file_attributes_w(LPCWSTR name, DWORD attributes) {
         std::error_code ec;
         if (v.kind == Kind::Directory) {
             std::filesystem::create_directories(target, ec);
-            if (ec) return fail_bool(static_cast<DWORD>(ec.value()));
+            if (ec) return fail_bool(rt::os::win32_error(ec));
         } else {
             const Target t = write_target(name, true);
             if (t.error) return fail_bool(t.error);
         }
     }
-    return ::SetFileAttributesW(target.c_str(), attributes);
+    return rt::os::host::SetFileAttributesW(host_name(target).c_str(), attributes);
 }
 
 BOOL WINAPI set_file_attributes_a(LPCSTR name, DWORD attributes) {
     if (!name) return fail_bool(ERROR_INVALID_PARAMETER);
-    const std::wstring wide = widen_ansi(name);
+    const wstr wide = widen_ansi(name);
     return set_file_attributes_w(wide.c_str(), attributes);
 }
 
@@ -1346,9 +1391,9 @@ BOOL WINAPI read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPO
         bootytrap::pool_access::unguard(buffer, bytes);
         bootytrap::pool_writes::open_for_write(buffer, bytes);
     }
-    const BOOL ok = ::ReadFile(file, buffer, bytes, read, overlapped);
+    const BOOL ok = rt::os::host::ReadFile(file, buffer, bytes, read, overlapped);
     if (!ok) {
-        const DWORD error = GetLastError();
+        const DWORD error = rt::os::last_error();
         if (error == ERROR_NOACCESS || error == ERROR_INVALID_USER_BUFFER) {
             const auto region = rt::os::vm::query(buffer);
             const bool committed = region && region->state == rt::os::vm::State::committed;
@@ -1369,13 +1414,15 @@ BOOL WINAPI read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD read, LPO
             }
             if (first)
                 BT_WARN("file system", "ReadFile of %lu bytes into %p failed with error %lu (protection %s; guard: %s), "
-                        "called from %s\n", bytes, buffer, error, rt::os::vm::name(m).c_str(), who,
+                        "called from %s\n", static_cast<unsigned long>(bytes), buffer,
+                            static_cast<unsigned long>(error),
+                        rt::os::vm::name(m).c_str(), who,
                         rt::shims::module_offset(reinterpret_cast<std::uint64_t>(_ReturnAddress())).c_str());
         } else if (error == ERROR_IO_PENDING) {
             BT_INFO_FIRST(1, "file system", "the title reads a file asynchronously (ReadFile pending): its buffer is "
                           "written after the call, which the guards opened only for the call\n");
         }
-        SetLastError(error);
+        rt::os::set_last_error(error);
     }
     return ok;
 }

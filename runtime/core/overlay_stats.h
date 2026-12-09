@@ -14,6 +14,8 @@
 #include <string>
 #include <unordered_map>
 
+#include "os/wide.h"
+
 namespace bootytrap::stats {
 
 inline std::int64_t now_ns() {
@@ -183,15 +185,15 @@ inline Files& files() {
     return f;
 }
 
-inline void copy_path(char (&to)[160], const wchar_t* path) {
+inline void copy_path(char (&to)[160], const rt::os::wchar* path) {
     std::size_t i = 0;
-    const std::size_t len = std::wcslen(path);
-    const wchar_t* from = len > 150 ? path + (len - 150) : path;  // keep the end: the file name matters most
+    const std::size_t len = std::char_traits<rt::os::wchar>::length(path);
+    const rt::os::wchar* from = len > 150 ? path + (len - 150) : path;  // keep the end: the file name matters most
     for (; from[i] && i + 1 < sizeof(to); ++i) to[i] = from[i] < 128 ? char(from[i]) : '?';
     to[i] = 0;
 }
 
-inline void note_file_open(const wchar_t* path, unsigned long error) {
+inline void note_file_open(const rt::os::wchar* path, unsigned long error) {
     if (!path) return;
     Files& f = files();
     std::lock_guard lock(f.mutex);
@@ -204,7 +206,7 @@ inline void note_file_open(const wchar_t* path, unsigned long error) {
     ++f.total;
 }
 
-inline void note_file_read(const wchar_t* path) {
+inline void note_file_read(const rt::os::wchar* path) {
     if (!path) return;
     Files& f = files();
     std::lock_guard lock(f.mutex);

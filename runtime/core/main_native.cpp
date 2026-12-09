@@ -9,6 +9,9 @@
 // --return-zero. The shims join the native build as they are ported (docs/native_linux.md, step 6); the registry
 // (core/shims.cpp) is asked first for every import. --self-test-os checks the native os/ backends (larp's memory
 // calls, fault::guarded's recovery, the unwinder) without the game.
+#include <algorithm>
+#include <atomic>
+#include <vector>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +23,9 @@
 #include "core/title_device.h"
 #include "os/text.h"
 #include "platform/file_system.h"
+#include "os/file.h"
+#include "os/io_ring.h"
+#include "os/clock.h"
 #include "os/fault.h"
 #include "os/vm.h"
 
@@ -91,6 +97,53 @@ int self_test_os() {
     }
     void* frames[8];
     check("stack capture", rt::os::unwind::capture(0, frames, 8) > 0);
+
+    // DirectStorage's reads: a Reader at offsets, io_uring, and the case lookup GAME: paths go through
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "bootytrap-self-test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir / "Data" / "Sub", ec);
+    std::vector<std::uint8_t> bytes(1 << 20);
+    for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = std::uint8_t(i * 7 + (i >> 9));
+    check("write a 1 MiB file", rt::os::write_file_durable(dir / "Data" / "Sub" / "Archive.RPF", bytes.data(),
+                                                           bytes.size()));
+    rt::os::Reader reader;
+    check("Reader opens it and knows its size",
+          reader.open(dir / "Data" / "Sub" / "Archive.RPF", true) && reader.size() == bytes.size());
+    std::vector<std::uint8_t> got(4096);
+    const auto r = reader.read_at(12345, got.data(), std::uint32_t(got.size()));
+    check("Reader reads at an offset",
+          r.status == rt::os::Reader::Status::ok && r.bytes == got.size() &&
+              std::equal(got.begin(), got.end(), bytes.begin() + 12345));
+    check("Reader at the end reads nothing",
+          reader.read_at(bytes.size(), got.data(), 16).status == rt::os::Reader::Status::end_of_file);
+    if (rt::os::io_ring::start(64)) {
+        constexpr int kReads = 200;
+        std::vector<std::vector<std::uint8_t>> out(kReads, std::vector<std::uint8_t>(5000));
+        std::atomic<int> left{kReads}, right{0};
+        for (int i = 0; i < kReads; ++i) {
+            const std::uint64_t at = std::uint64_t(i) * 5003 % (bytes.size() - 5000);
+            rt::os::io_ring::read(reader, at, out[i].data(), 5000, i % 4 - 1, [&, i, at](std::int64_t n) {
+                if (n == 5000 && std::equal(out[i].begin(), out[i].end(), bytes.begin() + std::ptrdiff_t(at))) ++right;
+                --left;
+            });
+        }
+        for (int spins = 0; left.load() && spins < 5000; ++spins) rt::os::sleep_ms(1);
+        check("io_uring: 200 reads at once, all whole and right", right.load() == kReads);
+        std::atomic<std::int64_t> fault_result{1};
+        rt::os::io_ring::read(reader, 0, reinterpret_cast<void*>(0x10), 4096, 0,
+                              [&](std::int64_t n) { fault_result = n; });
+        for (int spins = 0; fault_result.load() == 1 && spins < 5000; ++spins) rt::os::sleep_ms(1);
+        check("io_uring: a read into an unmapped page fails (EFAULT), not the process", fault_result.load() < 0);
+    } else {
+        std::printf("[self-test] io_uring unavailable on this kernel: skipped\n");
+    }
+    check("case lookup finds data/sub/archive.rpf as Data/Sub/Archive.RPF",
+          rt::os::existing_case(dir, "data/sub/archive.rpf", true) == dir / "Data" / "Sub" / "Archive.RPF");
+    check("case lookup keeps a missing tail as given",
+          rt::os::existing_case(dir, "DATA/new/File.txt", false) == dir / "Data" / "new" / "File.txt");
+    reader.close();
+    std::filesystem::remove_all(dir, ec);
     std::printf("[self-test] %s\n", failed ? "FAILED" : "all ok");
     return failed ? 1 : 0;
 }

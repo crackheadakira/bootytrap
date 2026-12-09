@@ -623,7 +623,8 @@ elseif(NOT WIN32)
                    core/library_loader.cpp platform/xgameruntime.cpp platform/xgameruntime_user.cpp
                    platform/xgameruntime_gamesave.cpp platform/xgameruntime_store.cpp platform/xgameruntime_offline.cpp
                    platform/game_paths.cpp diag/diag_flow.cpp platform/gameinput.cpp platform/window_shim.cpp
-                   os/window.cpp core/process.cpp)
+                   os/window.cpp core/process.cpp platform/file_system.cpp platform/dstorage.cpp
+                   os/native/io_ring.cpp)
     target_include_directories(bootytrap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(bootytrap PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(bootytrap PRIVATE bootytrap_host bootytrap_win32)
@@ -631,6 +632,22 @@ elseif(NOT WIN32)
     # same 3.4 release the Windows build pins
     find_package(SDL3 3.2 CONFIG REQUIRED COMPONENTS SDL3-shared)
     target_link_libraries(bootytrap PRIVATE SDL3::SDL3-shared)
+    # DirectStorage: libdeflate for zlib requests (the release the Windows build pins), liburing for its reads
+    # (os/native/io_ring.cpp, BOOTYTRAP_DSTORAGE_IO=uring)
+    set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "DirectStorage libdeflate build option" FORCE)
+    set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "DirectStorage libdeflate build option" FORCE)
+    set(LIBDEFLATE_COMPRESSION_SUPPORT OFF CACHE BOOL "DirectStorage libdeflate build option" FORCE)
+    set(LIBDEFLATE_GZIP_SUPPORT OFF CACHE BOOL "DirectStorage libdeflate build option" FORCE)
+    FetchContent_Declare(bootytrap_libdeflate
+      URL https://codeload.github.com/ebiggers/libdeflate/tar.gz/refs/tags/v1.27
+      URL_HASH SHA256=ba2050017be82bac2b18b0bb0e27f1991fc2365cbe5ad5582e05371c617ab1cb
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_MakeAvailable(bootytrap_libdeflate)
+    target_link_libraries(bootytrap PRIVATE libdeflate::libdeflate_static)
+    find_library(BOOTYTRAP_LIBURING uring REQUIRED)
+    find_path(BOOTYTRAP_LIBURING_INCLUDE liburing.h REQUIRED)
+    target_include_directories(bootytrap PRIVATE ${BOOTYTRAP_LIBURING_INCLUDE})
+    target_link_libraries(bootytrap PRIVATE ${BOOTYTRAP_LIBURING})
     # The D3D12 layer (bootytrap_d3d12_com, below the Vulkan headers) links in there; these two it needs are portable.
     add_library(bootytrap_root_signature STATIC d3d12/com/root_signature.cpp)
     add_library(bootytrap_d3d12_xs_rootsig STATIC d3d12/xs/d3d12_xs_rootsig.cpp)

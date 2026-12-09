@@ -3,15 +3,18 @@
 //
 // Served as dstorage_xs.dll, xcrdapi.dll and dstorage.dll!DStorageGetFactory; docs/directstorage.md has the evidence
 // for those names, the console ABI and what each method does here. In short:
-//   - OpenFile resolves kernel32.dll!CreateFileW through the shim registry, so a GAME: path goes through the
-//     runtime's console path mapping and write overlay (file_system.cpp) exactly as the title's own CreateFileW.
+//   - OpenFile maps a GAME: path as the title's own reads are mapped (rt::fs::resolve_read, file_system.cpp: the
+//     overlay first, then the package) and opens it with an os::Reader: reads at offsets from any thread, no shared
+//     position and no lock (natively no larp handle either, whose reads take a lock per handle).
+//   - Reads run on a pool of reader threads (pread), or natively through io_uring (BOOTYTRAP_DSTORAGE_IO=uring,
+//     os/io_ring.h), when the pool threads only decode.
 //   - Each queue has one worker thread that runs its submitted entries in order: a request reads a file range or
 //     copies a memory range into the destination, a status entry, fence signal or event runs when every entry before
 //     it has. Completion is therefore in queue order, as the API guarantees.
 //   - zlib, BCPack, swizzle and physical-page requests fail with E_NOTIMPL for now (later PRs: they become stages
 //     between execute_request's read and its destination write).
 // Nothing here goes online or touches the GPU.
-#include <windows.h>
+#include "os/win32_types.h"
 #include <d3d12.h>
 
 #include <algorithm>
@@ -31,6 +34,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "os/fault.h"
@@ -51,6 +55,10 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "os/file.h"
+#include "os/handle.h"
+#include "os/io_ring.h"
+#include "os/process.h"
+#include "platform/file_system.h"
 
 using namespace dsx;
 
@@ -128,7 +136,8 @@ void log_once(const std::string& key, const std::string& line) { bootytrap::log:
 
 std::string guid_text(const GUID& g) {
     char b[48];
-    std::snprintf(b, sizeof b, "{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", g.Data1, g.Data2, g.Data3,
+    std::snprintf(b, sizeof b, "{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+                  static_cast<unsigned long>(g.Data1), g.Data2, g.Data3,
                   g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
     return b;
 }
@@ -362,13 +371,13 @@ private:
 
 // ---- Files --------------------------------------------------------------------------------------------------------
 
+HANDLE open_for_title(const WCHAR* path);  // the title's own CreateFileW (the factory, below)
+
 class File final : public IDStorageFileX {
 public:
-    File(HANDLE handle, std::wstring path) : handle_(handle), path_(std::move(path)) {
-        // The size once, not per request (read_file_range checked it with a GetFileSizeEx call each time); the
-        // game's archives do not change while it runs
-        LARGE_INTEGER length{};
-        if (GetFileSizeEx(handle_, &length)) size_ = static_cast<uint64_t>(length.QuadPart);
+    // `path` is the title's; the reader is open on the host file it names. The size is read once at open, not per
+    // request: the game's archives do not change while it runs.
+    File(rt::os::wstring path) : path_(std::move(path)) {
         {
             std::lock_guard lock(live_mutex());
             live_files().insert(static_cast<IDStorageFileX*>(this));
@@ -412,22 +421,27 @@ public:
         std::unique_lock lock(mutex_);
         closed_ = true;
         idle_.wait(lock, [&] { return pending_ == 0; });
-        if (handle_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(handle_);
-            handle_ = INVALID_HANDLE_VALUE;
-        }
+        reader_.close();
     }
 
-    // A new handle the caller closes (GENERIC_READ, FILE_SHARE_READ, as the reference describes it). ReOpenFile,
-    // not DuplicateHandle: a duplicate shares the file position with the shim's own reads, so the title's ReadFile
-    // through it would start wherever the worker's last read ended.
+    // A new handle the caller closes (GENERIC_READ, FILE_SHARE_READ, as the reference describes it): the title's own
+    // CreateFileW on its path, a handle of its own with its own position (the reader has none to share).
     HANDLE STDMETHODCALLTYPE GetHandle() override {
-        std::lock_guard lock(mutex_);
-        if (closed_ || handle_ == INVALID_HANDLE_VALUE) {
-            SetLastError(ERROR_INVALID_HANDLE);
-            return INVALID_HANDLE_VALUE;
+        {
+            std::lock_guard lock(mutex_);
+            if (closed_ || !reader_.is_open()) {
+                rt::os::set_last_error(ERROR_INVALID_HANDLE);
+                return INVALID_HANDLE_VALUE;
+            }
         }
-        return ReOpenFile(handle_, GENERIC_READ, FILE_SHARE_READ, 0);
+        return open_for_title(path_.c_str());
+    }
+
+    // Opens the reader on the host file; false with the Win32 error in `error`.
+    bool open(const std::filesystem::path& host, std::uint32_t& error) {
+        if (reader_.open(host, bootytrap::sw::get(bootytrap::sw::DSTORAGE_RANDOM_READS))) return true;
+        error = reader_.error();
+        return false;
     }
 
     // Called when a request naming this file is submitted. False once the file is closed.
@@ -441,19 +455,18 @@ public:
         std::lock_guard lock(mutex_);
         if (--pending_ == 0) idle_.notify_all();
     }
-    // Valid while the caller holds a pending count: Close does not close the handle before it drops to zero.
-    HANDLE handle() const { return handle_; }
-    uint64_t size() const { return size_; }  // UINT64_MAX when unknown: read_file_range asks the system
-    const std::wstring& path() const { return path_; }
+    // Valid while the caller holds a pending count: Close does not close the reader before it drops to zero.
+    const rt::os::Reader& reader() const { return reader_; }
+    uint64_t size() const { return reader_.size(); }  // UINT64_MAX when unknown
+    const rt::os::wstring& path() const { return path_; }
     std::atomic<ULONG>& refs() { return refs_; }
 
 private:
     std::atomic<ULONG> refs_{1};
     std::mutex mutex_;
     std::condition_variable idle_;
-    HANDLE handle_;
-    uint64_t size_ = UINT64_MAX;
-    const std::wstring path_;
+    rt::os::Reader reader_;
+    const rt::os::wstring path_;
     uint32_t pending_ = 0;
     bool closed_ = false;
 };
@@ -490,73 +503,137 @@ bool touch_pages(const void* start, size_t size) {
     });
 }
 
-HRESULT read_error(DWORD error) {
-    switch (error) {
-        case ERROR_NOACCESS:
-        case ERROR_INVALID_USER_BUFFER: return E_DSTORAGE_ACCESS_VIOLATION;
-        case ERROR_HANDLE_EOF: return E_DSTORAGE_END_OF_FILE;
-        default: return HRESULT_FROM_WIN32(error);
-    }
-}
-
-// Reads exactly "size" bytes at "offset" of a synchronous handle into "destination".
-HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destination, uint32_t size,
-                                uint64_t known_size);
-// DEBUG (census): time in file reads, including Wine's ReadFile and the size check before it
-HRESULT read_file_range(HANDLE handle, uint64_t offset, void* destination, uint32_t size,
-                        uint64_t known_size = UINT64_MAX) {
+// Reads exactly "size" bytes at "offset" of a file into "destination".
+HRESULT read_file_range_untimed(const rt::os::Reader& file, uint64_t offset, void* destination, uint32_t size);
+// DEBUG (census): time in file reads, including the size check before them
+void note_read(std::int64_t ns) {
     static auto& reads = bootytrap::stats::named("ds.reads");
     static auto& read_ns = bootytrap::stats::named("ds.read_ns");
-    const std::int64_t t0 = bootytrap::stats::now_ns();
-    const HRESULT hr = read_file_range_untimed(handle, offset, destination, size, known_size);
     reads.fetch_add(1, std::memory_order_relaxed);
-    read_ns.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
+    read_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+HRESULT read_file_range(const rt::os::Reader& file, uint64_t offset, void* destination, uint32_t size) {
+    const std::int64_t t0 = bootytrap::stats::now_ns();
+    const HRESULT hr = read_file_range_untimed(file, offset, destination, size);
+    note_read(bootytrap::stats::now_ns() - t0);
     return hr;
 }
 
-HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destination, uint32_t size,
-                                uint64_t known_size) {
+// Opens the guards on a range a read writes from the kernel, which a guarded page would refuse with no fault the
+// runtime sees (memory/write_tracker.h).
+void open_for_kernel_write(void* destination, size_t size) {
+    bootytrap::write_tracker::prepare_write(destination, size);
+    bootytrap::copy_ledger::unguard(destination, size);
+    bootytrap::pool_access::unguard(destination, size);
+    bootytrap::pool_writes::open_for_write(destination, size);
+}
+
+HRESULT read_file_range_untimed(const rt::os::Reader& file, uint64_t offset, void* destination, uint32_t size) {
     switch (bootytrap::virtual_reads::read(offset, destination, size, guarded_move)) {
         case bootytrap::virtual_reads::Result::NotVirtual: break;
         case bootytrap::virtual_reads::Result::Ok: return S_OK;
         case bootytrap::virtual_reads::Result::Unmapped: return E_DSTORAGE_END_OF_FILE;
         case bootytrap::virtual_reads::Result::Fault: return E_DSTORAGE_ACCESS_VIOLATION;
     }
-    uint64_t file_size = known_size;
-    if (file_size == UINT64_MAX) {
-        LARGE_INTEGER length{};
-        if (!GetFileSizeEx(handle, &length)) return HRESULT_FROM_WIN32(GetLastError());
-        file_size = static_cast<uint64_t>(length.QuadPart);
-    }
-    if (offset > file_size || size > file_size - offset) return E_DSTORAGE_END_OF_FILE;
+    const uint64_t file_size = file.size();
+    if (file_size != UINT64_MAX && (offset > file_size || size > file_size - offset)) return E_DSTORAGE_END_OF_FILE;
     auto* out = static_cast<uint8_t*>(destination);
     uint32_t done = 0;
     int retries = 0;
     while (done < size) {
-        OVERLAPPED at{};
-        const uint64_t position = offset + done;
-        at.Offset = static_cast<DWORD>(position);
-        at.OffsetHigh = static_cast<DWORD>(position >> 32);
-        DWORD got = 0;
-        if (!ReadFile(handle, out + done, size - done, &got, &at)) {
-            // A destination page XMem is remapping fails the kernel's write with no fault for remap_fault to catch
-            // (run pad6: the title asserted at +0x9dfc18 on the access violation). Wait the remap out and read again.
-            const DWORD error = GetLastError();
-            if ((error == ERROR_NOACCESS || error == ERROR_INVALID_USER_BUFFER) && retries++ < 8 &&
-                touch_pages(out + done, size - done)) {
-                bootytrap::write_tracker::prepare_write(out + done, size - done);
-                bootytrap::copy_ledger::unguard(out + done, size - done);
-                bootytrap::pool_access::unguard(out + done, size - done);
-                bootytrap::pool_writes::open_for_write(out + done, size - done);
-                continue;
-            }
-            return read_error(error);
+        const rt::os::Reader::Result r = file.read_at(offset + done, out + done, size - done);
+        switch (r.status) {
+            case rt::os::Reader::Status::ok: done += r.bytes; break;
+            case rt::os::Reader::Status::end_of_file: return E_DSTORAGE_END_OF_FILE;  // shrank since the size check
+            case rt::os::Reader::Status::access:
+                // A destination page XMem is remapping fails the kernel's write with no fault for remap_fault to
+                // catch (run pad6: the title asserted at +0x9dfc18 on the access violation). Wait the remap out and
+                // read again.
+                if (retries++ < 8 && touch_pages(out + done, size - done)) {
+                    open_for_kernel_write(out + done, size - done);
+                    break;
+                }
+                return E_DSTORAGE_ACCESS_VIOLATION;
+            case rt::os::Reader::Status::failed: return HRESULT_FROM_WIN32(r.error);
         }
-        if (got == 0) return E_DSTORAGE_END_OF_FILE;  // the file shrank since the size check
-        done += got;
     }
     return S_OK;
 }
+
+// ---- Buffers ------------------------------------------------------------------------------------------------------
+//
+// A compressed source or a decoded result lives in one of these between the read and the destination write. They are
+// handed between requests instead of allocated per request: a fresh multi-MiB block every request was paid again as
+// page faults on its first touch. Up to kKept stay around; a buffer over kKeptBytes is freed after use.
+class BufferPool {
+public:
+    struct Buffer {
+        std::unique_ptr<uint8_t[]> bytes;
+        size_t capacity = 0;
+    };
+    Buffer take(size_t size) {
+        {
+            std::lock_guard lock(mutex_);
+            for (auto it = free_.begin(); it != free_.end(); ++it)
+                if (it->capacity >= size) {
+                    Buffer b = std::move(*it);
+                    free_.erase(it);
+                    return b;
+                }
+        }
+        Buffer b;
+        b.bytes.reset(new (std::nothrow) uint8_t[std::max<size_t>(size, 1)]);
+        b.capacity = b.bytes ? std::max<size_t>(size, 1) : 0;
+        return b;
+    }
+    void give(Buffer&& b) {
+        if (!b.bytes || b.capacity > kKeptBytes) return;
+        std::lock_guard lock(mutex_);
+        if (free_.size() >= kKept) return;
+        free_.push_back(std::move(b));
+    }
+
+private:
+    static constexpr size_t kKept = 64;
+    static constexpr size_t kKeptBytes = 64u << 20;
+    std::mutex mutex_;
+    std::vector<Buffer> free_;
+};
+
+BufferPool& buffers() {
+    static auto* pool = new BufferPool;  // never destroyed: reader threads may still run at exit
+    return *pool;
+}
+
+// A pooled buffer for one request's bytes, given back when it goes out of scope.
+class Bytes {
+public:
+    Bytes() = default;
+    explicit Bytes(size_t size) : buffer_(buffers().take(size)), size_(buffer_.bytes ? size : 0) {}
+    Bytes(Bytes&& o) noexcept : buffer_(std::move(o.buffer_)), size_(std::exchange(o.size_, 0)) {}
+    Bytes& operator=(Bytes&& o) noexcept {
+        if (this != &o) {
+            buffers().give(std::move(buffer_));
+            buffer_ = std::move(o.buffer_);
+            size_ = std::exchange(o.size_, 0);
+        }
+        return *this;
+    }
+    ~Bytes() { buffers().give(std::move(buffer_)); }
+    uint8_t* data() const { return buffer_.bytes.get(); }
+    size_t size() const { return size_; }
+    explicit operator bool() const { return buffer_.bytes != nullptr; }
+
+private:
+    BufferPool::Buffer buffer_;
+    size_t size_ = 0;
+};
+
+// A request's file range already read (by io_uring), handed to the part that decodes and writes: `bytes` for a source
+// read into a buffer, nothing for a plain request read straight into its destination.
+struct Preread {
+    Bytes bytes;
+};
 
 // ---- The reader pool ------------------------------------------------------------------------------------------------
 //
@@ -564,6 +641,8 @@ HRESULT read_file_range_untimed(HANDLE handle, uint64_t offset, void* destinatio
 // the title's boot took ~10x as long as on hardware; VIctory measured ~10 busy readers). run(n, f) calls f(0..n-1) on
 // the pool and the calling thread and returns when all have returned.
 constexpr size_t kParallelBatch = 64;
+// With io_uring a queue's requests in flight are mostly reads waiting on the disk, not threads: the ring's depth.
+constexpr size_t kParallelReads = 256;
 // BOOTYTRAP_DSTORAGE_READERS: the pool's threads (default 24). They read and decode; a thread waiting on the disk
 // decodes nothing, and the disk only sees as many reads in flight as there are threads.
 inline unsigned reader_threads() {
@@ -670,6 +749,23 @@ private:
     std::vector<std::thread> threads_;
 };
 
+// BOOTYTRAP_DSTORAGE_IO=uring (native): file reads go through io_uring (os/io_ring.h) and the pool only decodes.
+// Started on the first queue; false (with a warning) where the kernel refuses, and then the pool reads as before.
+bool uring_reads() {
+    static const bool on = [] {
+        const std::string& io = bootytrap::sw::get(bootytrap::sw::DSTORAGE_IO);
+        if (io != "uring") {
+            if (io != "pread") BT_WARN("dstorage", "BOOTYTRAP_DSTORAGE_IO=%s is not pread or uring: pread\n",
+                                       io.c_str());
+            return false;
+        }
+        const auto depth = unsigned(std::clamp<std::uint64_t>(bootytrap::sw::get(bootytrap::sw::DSTORAGE_IO_DEPTH),
+                                                              16, 4096));
+        return rt::os::io_ring::start(depth);
+    }();
+    return on;
+}
+
 ReaderPool& reader_pool() {
     static ReaderPool* pool = new ReaderPool;  // never destroyed: its threads live as long as the process
     return *pool;
@@ -740,7 +836,7 @@ inline void note_done(std::int64_t latency_ns, int priority) {
 class Queue final : public IDStorageQueueX2 {
 public:
     explicit Queue(const DSTORAGE_QUEUE_DESC1& desc) : desc_(desc) {
-        error_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        error_event_ = rt::os::handle::create_event(true, false);
         BT_INFO("dstorage", "queue %p: priority %d, capacity %u, source %d, name %s\n", static_cast<void*>(this),
                 int(desc.Priority), unsigned(desc.Capacity), int(desc.SourceType),
                 desc.Name ? desc.Name : "(none)");
@@ -764,7 +860,7 @@ public:
     }
     ~Queue() {
         Close();
-        if (error_event_) CloseHandle(error_event_);
+        if (error_event_) rt::os::handle::close(error_event_);
         std::lock_guard lock(stats().mutex);
         --priority_stats(stats().s, desc_.Priority).CurrentQueueCount;
         --stats().live_queues;
@@ -851,10 +947,8 @@ public:
         if (!handle) {
             e.enqueue_error = bad_call("IDStorageQueueX1::EnqueueSetEvent", HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE),
                                        "null event handle");
-        } else if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &e.event, 0, FALSE,
-                                    DUPLICATE_SAME_ACCESS)) {
-            e.event = nullptr;
-            e.enqueue_error = HRESULT_FROM_WIN32(GetLastError());
+        } else if (!(e.event = rt::os::handle::duplicate(handle))) {
+            e.enqueue_error = HRESULT_FROM_WIN32(rt::os::last_error());
         }
         enqueue(std::move(e));
     }
@@ -891,11 +985,7 @@ public:
     }
 
     HANDLE STDMETHODCALLTYPE GetErrorEvent() override {
-        HANDLE dup = nullptr;
-        if (!error_event_ || !DuplicateHandle(GetCurrentProcess(), error_event_, GetCurrentProcess(), &dup, 0, FALSE,
-                                              DUPLICATE_SAME_ACCESS))
-            return nullptr;
-        return dup;  // the reference says the title closes it
+        return error_event_ ? rt::os::handle::duplicate(error_event_) : nullptr;  // the reference: the title closes it
     }
 
     void STDMETHODCALLTYPE RetrieveErrorRecord(DSTORAGE_ERROR_RECORD* record) override {
@@ -906,7 +996,7 @@ public:
         std::lock_guard lock(error_mutex_);
         *record = record_;
         clear_record_locked();
-        if (error_event_) ResetEvent(error_event_);
+        if (error_event_) rt::os::handle::reset_event(error_event_);
     }
 
     void STDMETHODCALLTYPE Query(DSTORAGE_QUEUE_INFO* info) override {
@@ -1015,7 +1105,8 @@ private:
                     static auto& full_ns = bootytrap::stats::named("ds.full_wait_ns");
                     const std::int64_t t0 = bootytrap::stats::now_ns();
                     if (!request) drains.fetch_add(1, std::memory_order_relaxed);
-                    drained_.wait(lock, [&] { return request ? outstanding_ < kParallelBatch : outstanding_ == 0; });
+                    const size_t cap = uring_reads() ? kParallelReads : kParallelBatch;
+                    drained_.wait(lock, [&] { return request ? outstanding_ < cap : outstanding_ == 0; });
                     (request ? full_ns : drain_ns).fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
                 }
                 *e = std::move(entries_.front());
@@ -1024,6 +1115,7 @@ private:
                 ++outstanding_;
             }
             if (e->type == Entry::Type::Request) {
+                if (uring_reads() && queue_read(e)) continue;
                 reader_pool().post([this, e] {
                     const HRESULT hr = run_request(*e);
                     {
@@ -1052,17 +1144,69 @@ private:
         if (entries_.empty() && outstanding_ == 0) idle_.notify_all();
     }
 
+    // io_uring (uring_reads): the request's file range is read without holding a pool thread, then decoded and written
+    // on the pool. Only the common kinds go this way (a plain read into title memory, a zlib or BCPack source, a copy
+    // to physical pages); any other request, and one whose read fails or comes back short, takes the synchronous
+    // path, which has every check and the retries a guarded or remapped destination needs.
+    bool queue_read(const std::shared_ptr<Entry>& e) {
+        const DSTORAGE_REQUEST& r = e->request;
+        const uint64_t o = r.Options.AsUINT64;
+        if (e->cancelled || FAILED(e->enqueue_error) || !e->file || !e->file_counted) return false;
+        if (desc_.SourceType != DSTORAGE_REQUEST_SOURCE_FILE || options::source_type(o) != DSTORAGE_REQUEST_SOURCE_FILE)
+            return false;
+        if ((o & options::kReservedMask) || options::swizzle(o) != 0 || (o & options::kSourcePages)) return false;
+        if (r.SourceSize == 0 || r.FileOffset >= bootytrap::virtual_reads::kBase) return false;
+        const uint64_t file_size = e->file->size();
+        if (file_size == UINT64_MAX || r.FileOffset > file_size || r.SourceSize > file_size - r.FileOffset)
+            return false;
+        const bool zlib = options::zlib(o), bc = options::bcpack(o) != 0;
+        if (zlib && bc) return false;
+        auto pre = std::make_shared<Preread>();
+        void* out = nullptr;
+        if (!zlib && !bc && !(o & options::kDestinationPages)) {  // plain: straight into the title's memory
+            if (r.IntermediateSize || r.DestinationSize != r.SourceSize ||
+                r.DestinationSize > kMax4kPageDestinationSize || !r.Destination)
+                return false;
+            open_for_kernel_write(r.Destination, r.SourceSize);
+            bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, r.SourceSize);
+            out = r.Destination;
+        } else {
+            if (r.SourceSize > kMaxRequestBytes) return false;
+            pre->bytes = Bytes(r.SourceSize);
+            if (!pre->bytes) return false;
+            out = pre->bytes.data();
+        }
+        const std::int64_t t0 = bootytrap::stats::now_ns();
+        const int priority = int(desc_.Priority);
+        rt::os::io_ring::read(e->file->reader(), r.FileOffset, out, r.SourceSize, priority,
+                              [this, e, pre, t0, priority](std::int64_t got) {
+                                  note_read(bootytrap::stats::now_ns() - t0);
+                                  const bool whole = got == std::int64_t(e->request.SourceSize);
+                                  reader_pool().post([this, e, pre, whole] {
+                                      const HRESULT hr = run_request(*e, whole ? pre.get() : nullptr);
+                                      {
+                                          std::lock_guard lock(process_mutex_);
+                                          process(*e, &hr);
+                                      }
+                                      release_references(*e);
+                                      finish_one();
+                                  }, priority);
+                              });
+        return true;
+    }
+
     // Runs on the worker. since_notify_ is the first failure since the last status entry or fence signal: the
     // HRESULT a status entry reports.
     // The part of a request that may run on any thread (run() executes a run of requests in parallel): its result.
-    HRESULT run_request(Entry& e) {
+    // `pre`: its file range was already read (queue_read).
+    HRESULT run_request(Entry& e, Preread* pre = nullptr) {
         // A cancelled request is a success whatever else is wrong with it (the GDK: not counted as a failure).
         if (e.cancelled) return S_OK;
         if (FAILED(e.enqueue_error)) return e.enqueue_error;
         // Pending: processing has started and not completed (DSTORAGE_PRIORITY_STATS).
         set_pending(+1);
         const std::int64_t started = bootytrap::stats::now_ns();
-        const HRESULT hr = execute_request(e);
+        const HRESULT hr = execute_request(e, pre);
         {
             const uint64_t o = e.request.Options.AsUINT64;
             const int kind = options::zlib(o) ? 1
@@ -1126,7 +1270,7 @@ private:
                 since_notify_ = S_OK;
                 break;
             case Entry::Type::Event:
-                if (SUCCEEDED(hr) && !SetEvent(e.event)) hr = HRESULT_FROM_WIN32(GetLastError());
+                if (SUCCEEDED(hr) && !rt::os::handle::set_event(e.event)) hr = HRESULT_FROM_WIN32(rt::os::last_error());
                 break;
         }
         if (FAILED(hr)) {
@@ -1137,12 +1281,17 @@ private:
         }
     }
 
-    // A request with ZlibDecompress alone: SourceSize compressed bytes (RFC 1950) inflate to exactly DestinationSize.
-    // The request's source bytes: a file range, title memory or physical pages.
-    HRESULT read_source(const Entry& e, std::vector<uint8_t>& out) {
+    // The request's source bytes, SourceSize of them: a file range, title memory or physical pages. `pre`: the file
+    // range was read already (io_uring), and its buffer is taken over.
+    HRESULT read_source(const Entry& e, Bytes& out, Preread* pre) {
         const DSTORAGE_REQUEST& r = e.request;
         const uint64_t o = r.Options.AsUINT64;
-        out.resize(r.SourceSize);
+        if (pre && pre->bytes) {
+            out = std::move(pre->bytes);
+            return S_OK;
+        }
+        out = Bytes(r.SourceSize);
+        if (!out) return E_OUTOFMEMORY;
         if (desc_.SourceType == DSTORAGE_REQUEST_SOURCE_MEMORY) {
             if (o & options::kSourcePages) {
                 const rt::dstorage::PagesIo io = g_pages_io.load(std::memory_order_acquire);
@@ -1156,7 +1305,7 @@ private:
         }
         if (!r.File) return E_INVALIDARG;
         if (!e.file_counted) return E_DSTORAGE_FILE_NOT_OPEN;
-        return read_file_range(e.file->handle(), r.FileOffset, out.data(), r.SourceSize, e.file->size());
+        return read_file_range(e.file->reader(), r.FileOffset, out.data(), r.SourceSize);
     }
 
     // Stores the result in the request's destination: title memory or physical pages.
@@ -1180,20 +1329,21 @@ private:
     }
 
     // An uncompressed request with a physical-page source or destination, through a buffer.
-    HRESULT execute_page_copy(const Entry& e) {
+    HRESULT execute_page_copy(const Entry& e, Preread* pre) {
         const DSTORAGE_REQUEST& r = e.request;
         if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
         if (r.DestinationSize != r.SourceSize) return E_DSTORAGE_INVALID_DESTINATION_SIZE;
         if (uint64_t(r.SourceSize) * 2 > kMaxRequestBytes) return E_DSTORAGE_REQUEST_TOO_LARGE;
         if (r.SourceSize == 0) return S_OK;
-        std::vector<uint8_t> bytes;
-        if (const HRESULT hr = read_source(e, bytes); FAILED(hr)) return hr;
-        return write_destination(e, bytes.data(), bytes.size());
+        Bytes bytes;
+        if (const HRESULT hr = read_source(e, bytes, pre); FAILED(hr)) return hr;
+        return write_destination(e, bytes.data(), r.SourceSize);
     }
 
     // BOOTYTRAP_BCPACK_DUMP=N: the first N requests of each BC format, packed input and decoded blocks, into
     // <BOOTYTRAP_CAPTURE_DIR>\\bcpack\\bc<format>_<n>.{packed,blocks}, to check the decoder against others offline
-    static void dump_bcpack(int codec, const std::vector<uint8_t>& packed, const std::vector<uint8_t>& blocks, bool ok) {
+    static void dump_bcpack(int codec, const Bytes& packed, size_t packed_size, const Bytes& blocks, size_t blocks_size,
+                            bool ok) {
         static const int wanted = int(std::min<std::uint64_t>(bootytrap::sw::get(bootytrap::sw::BCPACK_DUMP), INT_MAX));
         if (wanted <= 0) return;
         static std::atomic<int> counts[8];
@@ -1203,17 +1353,18 @@ private:
         const std::string dir = bootytrap::sw::get(bootytrap::sw::CAPTURE_DIR) + "\\bcpack";
         rt::os::make_dir(dir);
         const std::string base = dir + "\\bc" + std::to_string(codec) + "_" + std::to_string(n);
-        for (const auto& [ext, bytes] : {std::pair<const char*, const std::vector<uint8_t>*>{".packed", &packed},
-                                         {ok ? ".blocks" : ".failed", &blocks}})
-            if (std::FILE* f = std::fopen((base + ext).c_str(), "wb")) {
-                std::fwrite(bytes->data(), 1, bytes->size(), f);
+        const std::pair<const Bytes*, size_t> parts[] = {{&packed, packed_size}, {&blocks, blocks_size}};
+        const char* const ext[] = {".packed", ok ? ".blocks" : ".failed"};
+        for (int i = 0; i < 2; ++i)
+            if (std::FILE* f = std::fopen((base + ext[i]).c_str(), "wb")) {
+                std::fwrite(parts[i].first->data(), 1, parts[i].second, f);
                 std::fclose(f);
             }
     }
 
     // A BCPack request (BC1, BC3, BC4, BC5, BC6H, BC7): the chunk is rebuilt into standard BCn blocks on the CPU
     // (platform/bcpack.h).
-    HRESULT execute_bcpack_request(const Entry& e) {
+    HRESULT execute_bcpack_request(const Entry& e, Preread* pre) {
         const DSTORAGE_REQUEST& r = e.request;
         const int codec = int(options::bcpack(r.Options.AsUINT64));
         if (codec != 1 && codec != 3 && codec != 4 && codec != 5 && codec != 6 && codec != 7) {
@@ -1225,24 +1376,25 @@ private:
         if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
         if (r.SourceSize > kMaxRequestBytes) return E_DSTORAGE_REQUEST_TOO_LARGE;
         if (r.DestinationSize == 0) return S_OK;
-        std::vector<uint8_t> packed;
-        if (const HRESULT hr = read_source(e, packed); FAILED(hr)) return hr;
-        std::vector<uint8_t> blocks(r.DestinationSize);
+        Bytes packed;
+        if (const HRESULT hr = read_source(e, packed, pre); FAILED(hr)) return hr;
+        Bytes blocks(r.DestinationSize);
+        if (!blocks) return E_OUTOFMEMORY;
         const std::int64_t decode_t0 = bootytrap::stats::now_ns();
         const bootytrap::bcpack::Result result =
-            bootytrap::bcpack::decode(packed.data(), packed.size(), codec, blocks.data(), blocks.size());
+            bootytrap::bcpack::decode(packed.data(), r.SourceSize, codec, blocks.data(), r.DestinationSize);
         bootytrap::stats::named("ds.decode_ns").fetch_add(bootytrap::stats::now_ns() - decode_t0,
                                                           std::memory_order_relaxed);
-        dump_bcpack(codec, packed, blocks, result.ok);
+        dump_bcpack(codec, packed, r.SourceSize, blocks, r.DestinationSize, result.ok);
         if (!result.ok) {
             log_once("bcpack-error", "a BCPack chunk did not decode (E_FAIL)");
             return E_FAIL;
         }
         log_once("bcpack", "BCPack BC1/BC3/BC4/BC5/BC6H/BC7 requests are decoded on the CPU");
-        return write_destination(e, blocks.data(), blocks.size());
+        return write_destination(e, blocks.data(), r.DestinationSize);
     }
 
-    HRESULT execute_zlib_request(const Entry& e) {
+    HRESULT execute_zlib_request(const Entry& e, Preread* pre) {
         const DSTORAGE_REQUEST& r = e.request;
         const bool pages = (r.Options.AsUINT64 & options::kDestinationPages) != 0;
         if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
@@ -1251,18 +1403,18 @@ private:
             return E_DSTORAGE_REQUEST_TOO_LARGE;
         if (pages ? !r.DestinationPageArray : !r.Destination) return E_INVALIDARG;
         if (r.DestinationSize == 0) return S_OK;
-        std::vector<uint8_t> packed;
-        if (const HRESULT hr = read_source(e, packed); FAILED(hr)) return hr;
+        Bytes packed;
+        if (const HRESULT hr = read_source(e, packed, pre); FAILED(hr)) return hr;
         // A failed decode may write a partial result. Stage it so the title's destination
         // changes only after the checksum and output size have been validated.
-        const std::unique_ptr<uint8_t[]> plain(new (std::nothrow) uint8_t[r.DestinationSize]);
+        Bytes plain(r.DestinationSize);
         if (!plain) return E_OUTOFMEMORY;
         using Decoder = std::unique_ptr<libdeflate_decompressor, decltype(&libdeflate_free_decompressor)>;
         thread_local Decoder decoder(libdeflate_alloc_decompressor(), libdeflate_free_decompressor);
         if (!decoder) return E_OUTOFMEMORY;
         const std::int64_t inflate_t0 = bootytrap::stats::now_ns();
-        const auto result = libdeflate_zlib_decompress(decoder.get(), packed.data(), packed.size(),
-                                                       plain.get(), r.DestinationSize, nullptr);
+        const auto result = libdeflate_zlib_decompress(decoder.get(), packed.data(), r.SourceSize,
+                                                       plain.data(), r.DestinationSize, nullptr);
         static auto& decode_ns = bootytrap::stats::named("ds.decode_ns");
         decode_ns.fetch_add(bootytrap::stats::now_ns() - inflate_t0, std::memory_order_relaxed);
         if (result != LIBDEFLATE_SUCCESS) {
@@ -1270,10 +1422,11 @@ private:
             return E_FAIL;
         }
         log_once("zlib", "zlib requests are inflated on the CPU");
-        return write_destination(e, plain.get(), r.DestinationSize);
+        return write_destination(e, plain.data(), r.DestinationSize);
     }
 
-    HRESULT execute_request(const Entry& e) {
+    // `pre`: the file range was already read (io_uring), into the destination itself for a plain request.
+    HRESULT execute_request(const Entry& e, Preread* pre = nullptr) {
         const DSTORAGE_REQUEST& r = e.request;
         const uint64_t o = r.Options.AsUINT64;
         bootytrap::stats::dstorage_requests.hit();
@@ -1301,11 +1454,13 @@ private:
         if (options::zlib(o)) bootytrap::stats::ds_zlib.hit();
         else if (options::bcpack(o)) bootytrap::stats::ds_bcpack.hit();
         else bootytrap::stats::ds_plain.hit();
-        if (options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0) return execute_zlib_request(e);
-        if (!options::zlib(o) && options::bcpack(o) != 0 && options::swizzle(o) == 0) return execute_bcpack_request(e);
+        if (options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0) return execute_zlib_request(e,
+                                                                                                                 pre);
+        if (!options::zlib(o) && options::bcpack(o) != 0 && options::swizzle(o) == 0)
+            return execute_bcpack_request(e, pre);
         if (!options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0 &&
             (o & (options::kDestinationPages | options::kSourcePages)))
-            return execute_page_copy(e);
+            return execute_page_copy(e, pre);
         if (options::zlib(o) || options::bcpack(o) != 0 || options::swizzle(o) != 0) {
             log_once("decompress", "zlib, BCPack and swizzle requests are not implemented yet (E_NOTIMPL)");
             return E_NOTIMPL;
@@ -1329,14 +1484,12 @@ private:
         HRESULT hr = S_OK;
         if (memory) {
             hr = guarded_move(r.Destination, r.Source, r.SourceSize) ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
-        } else {
-            // ReadFile writes the destination from the kernel, which a guarded page would refuse (memory/write_tracker.h).
-            bootytrap::write_tracker::prepare_write(r.Destination, r.SourceSize);
-            bootytrap::copy_ledger::unguard(r.Destination, r.SourceSize);
-            bootytrap::pool_access::unguard(r.Destination, r.SourceSize);
-            bootytrap::pool_writes::open_for_write(r.Destination, r.SourceSize);
+        } else if (!pre) {
+            // The read writes the destination from the kernel (open_for_kernel_write); an io_uring read did both
+            // before it was queued (queue_read)
+            open_for_kernel_write(r.Destination, r.SourceSize);
             bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, r.SourceSize);
-            hr = read_file_range(e.file->handle(), r.FileOffset, r.Destination, r.SourceSize, e.file->size());
+            hr = read_file_range(e.file->reader(), r.FileOffset, r.Destination, r.SourceSize);
         }
         if (SUCCEEDED(hr))
             if (const rt::dstorage::VaWritten written = g_va_written.load(std::memory_order_acquire))
@@ -1364,7 +1517,12 @@ private:
                     q.Source = r.Source;
                 } else {
                     q.FileOffset = r.FileOffset;
-                    if (e.file) wcsncpy_s(q.Filename, e.file->path().c_str(), _TRUNCATE);
+                    if (e.file) {
+                        const rt::os::wstring& name = e.file->path();
+                        const size_t n = std::min(name.size(), std::size(q.Filename) - 1);
+                        std::copy_n(name.data(), n, q.Filename);
+                        q.Filename[n] = 0;
+                    }
                 }
                 // The reference says the name stays readable until the request completes.
                 if (r.Name)
@@ -1392,7 +1550,7 @@ private:
         {
             std::lock_guard lock(error_mutex_);
             if (record_.FailureCount++ == 0) record_.FirstFailure = f;
-            if (error_event_) SetEvent(error_event_);
+            if (error_event_) rt::os::handle::set_event(error_event_);
         }
         log_once("fail" + hr_text(f.HResult) + std::to_string(f.CommandType),
                  "an entry failed with " + hr_text(f.HResult) + " (command type " + std::to_string(f.CommandType) +
@@ -1410,7 +1568,7 @@ private:
         if (e.file) e.file->Release();
         if (e.status) e.status->Release();
         if (e.fence) e.fence->Release();
-        if (e.event) CloseHandle(e.event);
+        if (e.event) rt::os::handle::close(e.event);
         e.event = nullptr;
         e.file = nullptr;
         e.status = nullptr;
@@ -1451,10 +1609,15 @@ HRESULT validate_queue_desc(const DSTORAGE_QUEUE_DESC1& d) {
 
 using CreateFileWFn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
 
-// The title's own CreateFileW: the GAME: mapping and overlay when file_system.cpp is linked, else the host's.
-CreateFileWFn create_file_w() {
-    if (void* fn = rt::shims::find("kernel32.dll", "CreateFileW")) return reinterpret_cast<CreateFileWFn>(fn);
-    return &::CreateFileW;
+// IDStorageFileX::GetHandle's handle: the title's own CreateFileW (the GAME: mapping and overlay, file_system.cpp).
+HANDLE open_for_title(const WCHAR* path) {
+    void* fn = rt::shims::find("kernel32.dll", "CreateFileW");
+    if (!fn) {
+        rt::os::set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    return reinterpret_cast<CreateFileWFn>(fn)(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                               FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
 class Factory final : public IDStorageFactoryX2 {
@@ -1499,17 +1662,24 @@ public:
         *ppv = nullptr;
         if (!path || !*path) return bad_call("IDStorageFactoryX::OpenFile", E_INVALIDARG, "null or empty path");
         if (!iid_policy().accept_creating(riid, Kind::File, "IDStorageFactoryX::OpenFile")) return E_NOINTERFACE;
-        const HANDLE h = create_file_w()(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                         FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            const DWORD error = GetLastError();
+        // The title's read of `path`, mapped as its own CreateFileW would (the overlay copy, else the package)
+        std::uint32_t error = 0;
+        std::filesystem::path host;
+        if (!rt::fs::resolve_read(path, host, error)) {
+            bootytrap::diag::note_file("DStorage OpenFile", path, error, _ReturnAddress());
+            bootytrap::stats::note_file_open(path, error);
             return HRESULT_FROM_WIN32(error ? error : ERROR_FILE_NOT_FOUND);
         }
-        File* f = new (std::nothrow) File(h, path);
-        if (!f) {
-            CloseHandle(h);
-            return E_OUTOFMEMORY;
+        File* f = new (std::nothrow) File(rt::os::wstring(path));
+        if (!f) return E_OUTOFMEMORY;
+        if (!f->open(host, error)) {
+            f->Release();
+            bootytrap::diag::note_file("DStorage OpenFile", path, error, _ReturnAddress());
+            bootytrap::stats::note_file_open(path, error);
+            return HRESULT_FROM_WIN32(error ? error : ERROR_FILE_NOT_FOUND);
         }
+        bootytrap::diag::note_file("DStorage OpenFile", path, 0, _ReturnAddress());
+        bootytrap::stats::note_file_open(path, 0);
         *ppv = static_cast<IDStorageFileX*>(f);
         return S_OK;
     }
