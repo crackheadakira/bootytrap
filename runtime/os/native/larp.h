@@ -33,7 +33,6 @@ inline LPVOID HostVirtualAlloc(LPVOID a, SIZE_T s, DWORD t, DWORD p) {
     return fn ? fn(a, s, t, p) : nullptr;
 }
 RT_LARP_FN("kernel32.dll", BOOL, VirtualFree, 0, (LPVOID a, SIZE_T s, DWORD t), (a, s, t))
-RT_LARP_FN("kernel32.dll", BOOL, VirtualProtect, 0, (LPVOID a, SIZE_T s, DWORD p, PDWORD old), (a, s, p, old))
 RT_LARP_FN("kernel32.dll", SIZE_T, VirtualQuery, 0, (LPCVOID a, PMEMORY_BASIC_INFORMATION m, SIZE_T n), (a, m, n))
 RT_LARP_FN("kernel32.dll", SIZE_T, VirtualQueryEx, 0, (HANDLE h, LPCVOID a, PMEMORY_BASIC_INFORMATION m, SIZE_T n),
            (h, a, m, n))
@@ -59,6 +58,13 @@ RT_LARP_FN("kernel32.dll", HANDLE, CreateEventW, nullptr,
 RT_LARP_FN("kernel32.dll", BOOL, SetEvent, 0, (HANDLE h), (h))
 RT_LARP_FN("kernel32.dll", BOOL, ResetEvent, 0, (HANDLE h), (h))
 RT_LARP_FN("kernel32.dll", DWORD, WaitForSingleObject, WAIT_FAILED, (HANDLE h, DWORD ms), (h, ms))
+RT_LARP_FN("kernel32.dll", DWORD, WaitForSingleObjectEx, WAIT_FAILED, (HANDLE h, DWORD ms, BOOL a), (h, ms, a))
+RT_LARP_FN("kernel32.dll", void, Sleep, , (DWORD ms), (ms))
+RT_LARP_FN("kernel32.dll", BOOL, ReleaseSemaphore, 0, (HANDLE h, LONG n, LPLONG previous), (h, n, previous))
+RT_LARP_FN("kernel32.dll", void, EnterCriticalSection, , (LPCRITICAL_SECTION cs), (cs))
+RT_LARP_FN("kernel32.dll", BOOL, TryEnterCriticalSection, 0, (LPCRITICAL_SECTION cs), (cs))
+RT_LARP_FN("kernel32.dll", void, AcquireSRWLockExclusive, , (PSRWLOCK l), (l))
+RT_LARP_FN("kernel32.dll", BOOLEAN, TryAcquireSRWLockExclusive, 0, (PSRWLOCK l), (l))
 RT_LARP_FN("kernel32.dll", DWORD, GetLastError, 0, (), ())
 RT_LARP_FN("kernel32.dll", PVOID, AddVectoredExceptionHandler, nullptr,
            (ULONG first, LONG(__attribute__((ms_abi)) * h)(EXCEPTION_POINTERS*)), (first, h))
@@ -156,6 +162,11 @@ PVOID __attribute__((ms_abi)) VirtualAlloc2Low(HANDLE process, PVOID at, SIZE_T 
                                                MEM_EXTENDED_PARAMETER* parameters, ULONG count);
 // The title's images are mapped (larp-loader, outside larp's region table): the gaps are found again on the next call
 void note_images_mapped();
+// VirtualProtect with the real previous protection: larp's reports PAGE_READWRITE for memory outside its region table
+// (the title's images, which larp-loader maps), so restoring "the old protection" after patching code took execute
+// from the title's code pages (step6c12n2). There the old one is read from /proc/self/maps (os/native/vm_low.cpp).
+BOOL VirtualProtect(LPVOID at, SIZE_T size, DWORD protect, PDWORD old);
+
 inline LPVOID VirtualAlloc(LPVOID at, SIZE_T size, DWORD type, DWORD protect) {
     if (!at && (type & MEM_RESERVE) && !(type & MEM_TOP_DOWN))
         return VirtualAlloc2Low(nullptr, nullptr, size, type, protect, nullptr, 0);

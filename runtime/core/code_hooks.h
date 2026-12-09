@@ -20,7 +20,7 @@
 
 namespace bootytrap::hooks {
 
-using RemapFn = uint32_t (*)(uint32_t);
+using RemapFn = uint32_t(RT_CALLBACK*)(uint32_t);  // called from the thunks, Win64 like the title
 
 // Executable memory within +-2 GiB of `close_to`, so a rel32 branch from the image reaches it. nullptr if none is free.
 inline uint8_t* alloc_near(const void* close_to, std::size_t size) {
@@ -71,7 +71,7 @@ inline uint8_t* make_remap_thunk(const void* close_to, int arg, RemapFn fn, cons
     return t;
 }
 
-using ObserveFn = void (*)(uint64_t arg0, uint64_t arg1);
+using ObserveFn = void(RT_CALLBACK*)(uint64_t arg0, uint64_t arg1);
 
 // A thunk that shows `fn` the first two arguments whole (rcx, rdx), then runs the original with every argument register
 // and xmm0-3 as the caller left them: for an event the layer only watches. Stack as make_remap_thunk's.
@@ -102,7 +102,7 @@ inline uint8_t* make_observe_thunk(const void* close_to, ObserveFn fn, const voi
     return t;
 }
 
-using ResultFn = uint32_t (*)(uint32_t result, uint32_t arg0);
+using ResultFn = uint32_t(RT_CALLBACK*)(uint32_t result, uint32_t arg0);
 
 // A thunk that runs the original and then passes (its 32-bit result, its first argument) through `fn`, returning
 // what `fn` returns: for a getter such as "the view mode of context N". Only for functions with at most four

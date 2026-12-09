@@ -35,15 +35,15 @@ constexpr uint8_t kStreamOpenPrologue[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0
 constexpr uint8_t kStreamReadPrologue[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x44, 0x8B, 0x49, 0x20};
 constexpr uint8_t kStreamClosePrologue[] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x83, 0x79, 0x24, 0x00, 0x48, 0x89, 0xCE};
 
-using FindFn = uint32_t (*)(void* packfile, const char* path);
-using OpenFn = uint64_t (*)(void* packfile, const char* path, uint64_t* out_offset);
-using OffsetFn = uint64_t (*)(void* packfile, uint32_t handle);
+using FindFn = uint32_t(RT_CALLBACK*)(void* packfile, const char* path);  // the title's functions: Win64
+using OpenFn = uint64_t(RT_CALLBACK*)(void* packfile, const char* path, uint64_t* out_offset);
+using OffsetFn = uint64_t(RT_CALLBACK*)(void* packfile, uint32_t handle);
 
 inline FindFn g_find = nullptr;
 inline OpenFn g_open = nullptr;
-using StreamOpenFn = void* (*)(const char* path, int read_only);
-using StreamReadFn = int (*)(void* stream, void* buffer, int size);
-using StreamCloseFn = void (*)(void* stream);
+using StreamOpenFn = void*(RT_CALLBACK*)(const char* path, int read_only);
+using StreamReadFn = int(RT_CALLBACK*)(void* stream, void* buffer, int size);
+using StreamCloseFn = void(RT_CALLBACK*)(void* stream);
 
 inline OffsetFn g_entry_offset = nullptr;
 inline StreamOpenFn g_stream_open = nullptr;
@@ -87,19 +87,21 @@ inline void log_device(const void* packfile) {
     char name[32];
     HANDLE handle = *reinterpret_cast<HANDLE const*>(device + 0x18);
     char path[MAX_PATH] = "?";
+#if defined(_WIN32)  // natively the handle is larp's, which has no path query: the log shows "?"
     if (!GetFinalPathNameByHandleA(handle, path, sizeof(path), FILE_NAME_NORMALIZED)) path[0] = '?', path[1] = 0;
+#endif
     BT_INFO("file-watch", "  device %p name '%s' handle %p (%s) base 0x%llx size 0x%llx\n",
             static_cast<const void*>(device), rage_string(device + 0x38, name, sizeof(name)), handle, path,
             *reinterpret_cast<const unsigned long long*>(device + 0x20),
             *reinterpret_cast<const unsigned long long*>(device + 0x28));
 }
 
-inline uint32_t find_entry(void* packfile, const char* path) {
+inline uint32_t RT_CALLBACK find_entry(void* packfile, const char* path) {  // the title calls these
     const uint32_t r = g_find(packfile, path);
     if (matches(path)) {
         if ((r & 0xffff) == 0xffff) return r;
         // Packfile_OpenEntryByPath's handle: entry index | (vtable +0x3d0)() << 16
-        using IdFn = int (*)(void*);
+        using IdFn = int(RT_CALLBACK*)(void*);
         const auto id = (*reinterpret_cast<IdFn const*>(*static_cast<uint8_t**>(packfile) + 0x3d0))(packfile);
         const uint32_t handle = (r & 0xffff) | (static_cast<uint32_t>(id) << 16);
         const uint64_t offset = g_entry_offset(packfile, handle);
@@ -110,7 +112,7 @@ inline uint32_t find_entry(void* packfile, const char* path) {
     return r;
 }
 
-inline uint64_t open_entry(void* packfile, const char* path, uint64_t* out_offset) {
+inline uint64_t RT_CALLBACK open_entry(void* packfile, const char* path, uint64_t* out_offset) {
     const uint64_t r = g_open(packfile, path, out_offset);
     if (matches(path)) {
         BT_INFO("file-watch", "open '%s' packfile %p -> 0x%llx offset 0x%llx\n", path, packfile,
@@ -146,10 +148,18 @@ inline void dump_file(const char* path) {
     BT_INFO("file-dump", "'%s': %zu bytes -> %s\n", path, data.size(), out.c_str());
 }
 
-inline void* stream_open(const char* path, int read_only) {
+// The title's paths compare without case, as Windows' _stricmp does
+inline bool same_path(const char* a, const std::string& b) {
+    const std::size_t n = std::strlen(a);
+    return n == b.size() && std::equal(a, a + n, b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+           });
+}
+
+inline void* RT_CALLBACK stream_open(const char* path, int read_only) {
     if (path)
         for (const Replacement& r : replacements())
-            if (!_stricmp(path, r.game_path.c_str())) {
+            if (same_path(path, r.game_path)) {
                 void* stream = g_stream_open(r.memory_path.c_str(), read_only);
                 BT_INFO("file-replace", "'%s' -> %s (%zu bytes)%s\n", path, r.host_path.c_str(), r.data.size(),
                         stream ? "" : ": the memory open failed");

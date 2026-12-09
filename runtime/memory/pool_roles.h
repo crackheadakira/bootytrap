@@ -69,7 +69,7 @@ inline State& state() {
     return *s;
 }
 
-inline void observe_flush(std::uint64_t queue, std::uint64_t) {
+inline void RT_CALLBACK observe_flush(std::uint64_t queue, std::uint64_t) {  // from the thunk, Win64
     const auto* q = reinterpret_cast<const std::uint32_t* const*>(queue);
     State& s = state();
     for (const std::uint32_t* p = q[0]; p != q[1]; ++p) {

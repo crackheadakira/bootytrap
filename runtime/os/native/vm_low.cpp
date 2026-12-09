@@ -68,6 +68,40 @@ VirtualAlloc2Fn host_virtual_alloc2() {
 
 }  // namespace
 
+namespace {
+// The protection /proc/self/maps gives the page at `at`, as a PAGE_* value; 0 when no mapping holds it
+DWORD mapped_protection(std::uintptr_t at) {
+    std::FILE* f = std::fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    DWORD result = 0;
+    char line[512];
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long long begin = 0, end = 0;
+        char perms[5] = {};
+        if (std::sscanf(line, "%llx-%llx %4s", &begin, &end, perms) != 3 || at < begin || at >= end) continue;
+        const bool r = perms[0] == 'r', w = perms[1] == 'w', x = perms[2] == 'x';
+        result = x ? (w ? PAGE_EXECUTE_READWRITE : r ? PAGE_EXECUTE_READ : PAGE_EXECUTE)
+                   : (w ? PAGE_READWRITE : r ? PAGE_READONLY : PAGE_NOACCESS);
+        break;
+    }
+    std::fclose(f);
+    return result;
+}
+}  // namespace
+
+BOOL VirtualProtect(LPVOID at, SIZE_T size, DWORD protect, PDWORD old) {
+    using Fn = BOOL(__attribute__((ms_abi)) *)(LPVOID, SIZE_T, DWORD, PDWORD);
+    static const Fn host = function<Fn>("kernel32.dll", "VirtualProtect");
+    if (!host) return FALSE;
+    MEMORY_BASIC_INFORMATION m{};
+    const bool foreign = VirtualQuery(at, &m, sizeof m) && m.State == MEM_FREE;
+    const DWORD before = foreign ? mapped_protection(reinterpret_cast<std::uintptr_t>(at)) : 0;
+    DWORD reported = 0;
+    if (!host(at, size, protect, &reported)) return FALSE;
+    if (old) *old = foreign && before ? before : reported;
+    return TRUE;
+}
+
 void note_images_mapped() {
     std::lock_guard lock(g_mutex);
     g_fresh = false;

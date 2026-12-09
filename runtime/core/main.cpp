@@ -55,6 +55,7 @@
 #include "platform/pad_output.h"
 #include "platform/rpf_replace.h"
 #include "core/game_patches.h"
+#include "core/title_hooks.h"
 #include "core/mods.h"
 #include "core/pe_loader.h"
 #include "d3d12/com/d3d12_trace.h"
@@ -942,23 +943,7 @@ int wmain(int argc, wchar_t** argv) {
                 BT_INFO("mods", "archetype lookup at RVA 0x%X not hooked: %s\n", archetype_lookup_rva,
                              r.error);
         }
-        bootytrap::file_watch::install(main_module.base);
-        bootytrap::rpf_replace::install(main_module.base);
-        bootytrap::pad_output::install(main_module.base);
-        bootytrap::copy_ledger::install(main_module.base);
-        bootytrap::pool_access::install(main_module.base);
-        bootytrap::pool_writes::install(main_module.base);
-        if (!rt::memory::stream_pager::install(main_module.base, main_module.size)) {
-            BT_ERROR("stream pager", "the experimental title hooks could not be installed\n");
-            return 1;
-        }
-        bootytrap::pool_roles::install(main_module.base);
-        rt::memory::note_title_allocation(main_module.base, main_module.size, rt::memory::Owner::image);
-        bootytrap::game_patches::install(main_module.base);
-        rt::d3d12_xs::install_streamer_hooks(main_module.base);
-        bootytrap::wait_census::install(main_module.base);
-        bootytrap::copy_heaps::set_image_base(main_module.base);
-        bootytrap::bvh_probe::image() = main_module.base;
+        if (!rt::title_hooks::install(main_module.base, main_module.size)) return 1;
         if (run) rt::process::set_command_line(image.filename().wstring(), game_args);
         std::exception_ptr init_failure;
         if (init || run) {
@@ -1044,7 +1029,7 @@ int wmain(int argc, wchar_t** argv) {
         // ExitProcess also skips atexit, so the TLS clone cleanup registered there is run here instead.
         rt::cleanup_tls_clones();
         rt::gameinput::quiet_outputs();
-        bootytrap::copy_ledger::report();
+        rt::title_hooks::report();
         ExitProcess(static_cast<UINT>(code));
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

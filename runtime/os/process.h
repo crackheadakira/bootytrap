@@ -3,6 +3,7 @@
 // atexit handlers, no static destructors, no other thread joined.
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cwchar>
 #include <filesystem>
@@ -36,11 +37,15 @@ namespace rt::os {
 }
 
 // Ends the process the ordinary way: atexit handlers and static destructors run.
+// Ends the process now, as ExitProcess does: no static destructors or atexit handlers, which would run while the
+// title's and the runtime's threads still use those objects (step6c12n3: the label poller in a destroyed deque, a
+// segfault and a 939 MB core on closing the window). Output is flushed first.
 [[noreturn]] inline void exit_process(unsigned code) {
 #if defined(_WIN32)
     ExitProcess(code);
 #endif
-    std::exit(int(code));
+    std::fflush(nullptr);
+    std::_Exit(int(code));
 }
 
 // Ids as the title sees them: Windows' under Wine, larp's natively (its thread ids are the title threads' too).

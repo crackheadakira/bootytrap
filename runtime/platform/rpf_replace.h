@@ -12,7 +12,7 @@
 // For game_scarlett_master.exe 1.0.2.1 (the RVAs below are checked before anything is patched)
 #pragma once
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <array>
 #include <atomic>
@@ -49,8 +49,8 @@ constexpr uint8_t kZlibType = 0x30;
 constexpr uint64_t kMask40 = (1ull << 40) - 1;
 constexpr uint64_t kMask44 = (1ull << 44) - 1;
 
-using GetFn = const uint8_t* (*)(void* packfile, uint64_t attribute, uint32_t handle);
-using HasFn = bool (*)(void* packfile, uint64_t attribute, uint32_t handle);
+using GetFn = const uint8_t*(RT_CALLBACK*)(void* packfile, uint64_t attribute, uint32_t handle);  // title, Win64
+using HasFn = bool(RT_CALLBACK*)(void* packfile, uint64_t attribute, uint32_t handle);
 
 inline GetFn g_get = nullptr;
 inline HasFn g_has = nullptr;
@@ -173,14 +173,14 @@ inline bool prepare(Entry& e, void* packfile, uint32_t handle) {
     return true;
 }
 
-inline const uint8_t* get_attribute(void* packfile, uint64_t attribute, uint32_t handle) {
+inline const uint8_t* RT_CALLBACK get_attribute(void* packfile, uint64_t attribute, uint32_t handle) {
     if (attribute != kLocator && attribute != kChunks) return g_get(packfile, attribute, handle);
     Entry* e = match(packfile, handle);
     if (!e || !prepare(*e, packfile, handle)) return g_get(packfile, attribute, handle);
     return attribute == kLocator ? e->locator.data() : e->chunk_cell.data();
 }
 
-inline bool has_attribute(void* packfile, uint64_t attribute, uint32_t handle) {
+inline bool RT_CALLBACK has_attribute(void* packfile, uint64_t attribute, uint32_t handle) {
     if (attribute == kChunks)
         if (Entry* e = match(packfile, handle); e && prepare(*e, packfile, handle)) return true;
     return g_has(packfile, attribute, handle);

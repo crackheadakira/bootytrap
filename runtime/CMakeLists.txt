@@ -170,6 +170,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     core/main.cpp
     diag/diag_flow.cpp
     diag/wait_census.cpp
+    core/title_hooks.cpp
     core/pe_loader.cpp
     platform/registry.cpp core/shims.cpp
     platform/file_system.cpp platform/game_paths.cpp
@@ -635,7 +636,8 @@ elseif(NOT WIN32)
                    platform/xgameruntime_gamesave.cpp platform/xgameruntime_store.cpp platform/xgameruntime_offline.cpp
                    platform/game_paths.cpp diag/diag_flow.cpp platform/gameinput.cpp platform/window_shim.cpp
                    os/window.cpp core/process.cpp platform/file_system.cpp platform/dstorage.cpp
-                   os/native/io_ring.cpp os/native/vm_low.cpp)
+                   os/native/io_ring.cpp os/native/vm_low.cpp
+                   core/title_hooks.cpp diag/wait_census.cpp memory/stream_pager.cpp)
     target_include_directories(bootytrap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(bootytrap PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(bootytrap PRIVATE bootytrap_host bootytrap_win32)
@@ -686,6 +688,9 @@ elseif(NOT WIN32)
     add_dependencies(bootytrap_audio bootytrap_audio_build)
     target_sources(bootytrap PRIVATE platform/acphal.cpp platform/xapu_chad.cpp)
     target_link_libraries(bootytrap PRIVATE bootytrap_audio)
+    # deflate for replaced RPF9 entries (platform/rpf_replace.h): the system's zlib
+    find_package(ZLIB REQUIRED)
+    target_link_libraries(bootytrap PRIVATE ZLIB::ZLIB)
     find_library(BOOTYTRAP_LIBURING uring REQUIRED)
     find_path(BOOTYTRAP_LIBURING_INCLUDE liburing.h REQUIRED)
     target_include_directories(bootytrap PRIVATE ${BOOTYTRAP_LIBURING_INCLUDE})
@@ -1867,6 +1872,8 @@ if(TARGET Vulkan::Headers)
       target_link_libraries(bootytrap PRIVATE bootytrap_d3d12_com)
       target_compile_definitions(bootytrap PRIVATE BOOTYTRAP_VULKAN_DEVICE)
       target_sources(bootytrap PRIVATE core/title_device.cpp)
+      # The title hooks reach the layer's internals (diag/bvh_probe.h), which name the generated COM stubs
+      target_include_directories(bootytrap PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     endif()
   endif()
   # The layer's tests and tools: Windows (under Wine) only.

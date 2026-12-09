@@ -448,6 +448,12 @@ private:
             want_hdr = (planes->plane[0].hdr10) || (planes->count > 1 && planes->plane[1].hdr10);
         else if (binding)
             want_hdr = false;
+        // Where the surface leaves the size to us (Wayland), a resize never makes the swapchain out of date: compare
+        // the window's size in pixels with it, or a window moved to another monitor and maximised is stretched
+        if (extent_from_window_ && extent_fn_ && swapchain_) {
+            const VkExtent2D now = extent_fn_();
+            if (now.width && now.height && (now.width != extent_.width || now.height != extent_.height)) stale_ = true;
+        }
         if (vsync != vsync_ || stale_ || srgb != swapchain_srgb_ || want_hdr != swapchain_hdr_req_) {
             // The swapchain's colour encoding is only recorded once the new swapchain exists, so a failed
             // recreate is tried again at the next present.
@@ -1022,6 +1028,7 @@ private:
         VkSurfaceCapabilitiesKHR caps{};
         if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR_(physical_, surface_, &caps) != VK_SUCCESS) return false;
         VkExtent2D extent = caps.currentExtent;
+        extent_from_window_ = extent.width == 0xFFFFFFFF || extent.height == 0xFFFFFFFF;
         // When the platform leaves the swapchain extent to the application (0xFFFFFFFF, as on Intel UHD / Win32 WSI),
         // query the window client area or fall back to the last known extent, and clamp to the surface bounds (D3D-165).
         if (extent.width == 0xFFFFFFFF || extent.height == 0xFFFFFFFF) {
@@ -1303,6 +1310,7 @@ private:
     std::uint64_t swapchains_made_ = 0;  // the overlay drops its views of the old swapchain's images
     bool vsync_ = true;
     bool stale_ = false;
+    bool extent_from_window_ = false;  // the surface's currentExtent was 0xFFFFFFFF: the window's size is the size
     bool ok_ = false;
     bool swapchain_srgb_ = false;  // the swapchain format follows the source being presented (set once it exists)
     bool swapchain_hdr_req_ = false;  // the swapchain was built for an HDR10 request (it has the format only if hdr_active_)

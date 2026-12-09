@@ -25,6 +25,9 @@
 #include "d3d12/xs/d3d12_xs_rootsig.h"
 #include "core/process_shim.h"
 #include "core/title_device.h"
+#include "core/title_hooks.h"
+#include "os/process.h"
+#include "os/win32_host.h"
 #include "d3d12/com/d3d12_com.h"
 #include "memory/xmem_gpu.h"
 #include "os/native/larp.h"
@@ -236,6 +239,41 @@ int self_test_os() {
     check("  the container's checksum is its contents'",
           blob.size() > 20 && std::memcmp(blob.data() + 4, hash, 16) == 0);
     {
+        // Patching code outside larp's region table (the title's images): the page keeps its execute right
+        void* const page = ::mmap(nullptr, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        const std::uint8_t ret = 0xc3;
+        vm::Protect old;
+        check("a foreign read-execute page reports read-execute as its old protection",
+              page != MAP_FAILED && vm::protect(page, 4096, vm::kReadWrite, &old) && old == vm::kReadExecute &&
+                  vm::protect(page, 4096, old));
+        bool executable = false;
+        if (page != MAP_FAILED && vm::patch_code(page, &ret, 1))
+            if (std::FILE* f = std::fopen("/proc/self/maps", "r")) {
+                char line[512];
+                const auto at = reinterpret_cast<unsigned long long>(page);
+                while (std::fgets(line, sizeof line, f)) {
+                    unsigned long long b = 0, e = 0;
+                    char perms[5] = {};
+                    if (std::sscanf(line, "%llx-%llx %4s", &b, &e, perms) == 3 && at >= b && at < e)
+                        executable = perms[2] == 'x';
+                }
+                std::fclose(f);
+            }
+        check("  patch_code leaves it executable", executable);
+        if (page != MAP_FAILED) ::munmap(page, 4096);
+    }
+    {
+        // What diag/wait_census.cpp's shims of the title's sync imports pass the calls on to: larp's own, every run
+        bool all = true;
+        for (const char* name : {"WaitForSingleObject", "WaitForSingleObjectEx", "WaitForMultipleObjects", "Sleep",
+                                 "SetEvent", "ReleaseSemaphore", "EnterCriticalSection", "TryEnterCriticalSection",
+                                 "AcquireSRWLockExclusive", "TryAcquireSRWLockExclusive"})
+            all &= rt::os::host::proc("kernel32.dll", name) != nullptr;
+        check("the title's sync imports resolve for the census shims", all);
+        check("  msvcp140's _Mtx_lock and _Mtx_trylock", rt::os::host::proc("msvcp140.dll", "_Mtx_lock") &&
+                                                         rt::os::host::proc("msvcp140.dll", "_Mtx_trylock"));
+    }
+    {
         // Address-less reservations lowest first, as Wine places them (os/native/vm_low.cpp): title memory must land in
         // the GPU window (console VA 0 to 76 GiB); top-down ones stay where Linux puts them
         void* const low = vm::reserve(nullptr, 1 << 20);
@@ -337,7 +375,8 @@ int main(int argc, char** argv) {
     rt::title_device::connect_title_memory();
     bt_host_set_shims(&find_shim);
     bt_audio_set_win32(&bt_host_win32);  // XApu's result events are larp's, which the title waits on
-    if (!bt_host_load(exe.c_str(), game_dir.c_str(), cache_dir.c_str())) return 1;
+    const std::uint64_t image_base = bt_host_load(exe.c_str(), game_dir.c_str(), cache_dir.c_str());
+    if (!image_base) return 1;
     rt::os::larp::note_images_mapped();
     rt::os::larp::note_images_mapped();
     const std::int64_t missing = bt_host_bind(trap ? 1 : 0);
@@ -349,11 +388,20 @@ int main(int argc, char** argv) {
     }
     // Natively the Vulkan-backed device is the only D3D12 there is: made before the entry point, as under Wine with
     // BOOTYTRAP_D3D12=vulkan, and the title's descriptor heaps placed through its XMemAlloc hook.
+    // The runtime's hooks in the title's code, before any of it runs (core/title_hooks.h), as main.cpp installs them
+    {
+        auto* const base = reinterpret_cast<std::uint8_t*>(image_base);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        if (!rt::title_hooks::install(base, nt->OptionalHeader.SizeOfImage)) return 1;
+    }
     rt::title_device::place_heaps_through(static_cast<void* const*>(bt_host_export("__XMemAllocationHooks__")),
                                           exe.filename().c_str());
     rt::title_device::make_before_entry();
     std::fflush(stdout);
     const std::int64_t code = bt_host_run();
     std::printf("[native] the title returned %lld\n", static_cast<long long>(code));
-    return code < 0 ? 1 : static_cast<int>(code);
+    rt::title_hooks::report();
+    // Not `return`: static destructors would run while title and runtime threads still use those objects
+    rt::os::exit_process(code < 0 ? 1u : static_cast<unsigned>(code));
 }

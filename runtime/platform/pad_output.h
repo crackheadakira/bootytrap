@@ -17,7 +17,7 @@
 // For game_scarlett_master.exe 1.0.2.1
 #pragma once
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <algorithm>
 #include <atomic>
@@ -50,8 +50,8 @@ struct CommandList {
     uint32_t count;
 };
 
-using ApplyFn = void (*)(void* pad, CommandList* list);
-using TypeFn = int (*)(void* command);
+using ApplyFn = void(RT_CALLBACK*)(void* pad, CommandList* list);  // the title's, Win64
+using TypeFn = int(RT_CALLBACK*)(void* command);
 
 inline ApplyFn g_apply = nullptr;
 inline std::atomic<uint32_t> g_counts[kTypes][kTargets];
@@ -213,7 +213,7 @@ inline void forward_test(const TestCommand& c) {
     else forward(c.type, c.target, c.payload);
 }
 
-inline void apply(void* pad, CommandList* list) {
+inline void RT_CALLBACK apply(void* pad, CommandList* list) {  // the title calls it
     g_apply(pad, list);
     if (list)
         for (uint32_t i = 0; i < list->count; ++i) {

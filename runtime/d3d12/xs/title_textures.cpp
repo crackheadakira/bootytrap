@@ -321,7 +321,7 @@ std::uint64_t texture_block(std::uint64_t object, bool family) {
     if (!object || !g_image_base) return 0;
     const auto* vtable = *reinterpret_cast<void* const* const*>(object);
     if (!vtable || (!family && vtable[0] != g_image_base + 0x5eb1f70)) return 0;
-    using GpuAddress = std::uint64_t (*)(std::uint64_t);
+    using GpuAddress = std::uint64_t(RT_CALLBACK*)(std::uint64_t);  // the title's, Win64
     return reinterpret_cast<GpuAddress>(g_image_base + 0x4ecc8f0)(object);
 }
 
@@ -1615,7 +1615,7 @@ void install_streamer_hooks(std::uint8_t* base) {
     static thread_local std::uint64_t swap_replacement = 0;
     static const Hook hooks[] = {
         {0x5454ca0, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53},
-         [](std::uint64_t object, std::uint64_t replacement) {
+         [](std::uint64_t object, std::uint64_t replacement) RT_CALLBACK {
              const std::uint64_t old_block = xsd::texture_block(object, true);
              if (old_block != xsd::texture_block(replacement, true)) {
                  xsd::retire_textures_at(old_block, replacement ? "block superseded by the streamer" : "block released by the streamer");
@@ -1628,7 +1628,7 @@ void install_streamer_hooks(std::uint8_t* base) {
         // delete FUN_145eb1f70, the 0x70-byte FUN_142481c00, FUN_144fb03f0, the swap's replacement), so a texture
         // deleted through its vtable is seen as well
         {0x4fafe50, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x05},
-         [](std::uint64_t object, std::uint64_t) {
+         [](std::uint64_t object, std::uint64_t) RT_CALLBACK {
              if (object == swap_replacement) {
                  swap_replacement = 0;
                  return;
@@ -1640,7 +1640,7 @@ void install_streamer_hooks(std::uint8_t* base) {
          "resource destructor"},
         // a subclass destructor that releases +0x20's block (FUN_144fafdb0) before the base one runs
         {0x4fafd60, {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x05},
-         [](std::uint64_t object, std::uint64_t) {
+         [](std::uint64_t object, std::uint64_t) RT_CALLBACK {
              const std::uint64_t block = xsd::texture_block(object, true);
              xsd::retire_textures_at(block, "texture destroyed by the title");
              xsd::forget_block(block);
@@ -1649,7 +1649,7 @@ void install_streamer_hooks(std::uint8_t* base) {
         // the view builder: the block of its texture object (the title calls Texture_GpuAddress on it right after,
         // so it lives), for the slot 70 call it makes on this thread
         {0x501f530, {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81},
-         [](std::uint64_t, std::uint64_t object) {
+         [](std::uint64_t, std::uint64_t object) RT_CALLBACK {
              xsd::g_view_block = xsd::texture_block(object, true);
              xsd::g_view_block_size = object ? *reinterpret_cast<const std::uint32_t*>(object + 8) << 10 : 0;
          },

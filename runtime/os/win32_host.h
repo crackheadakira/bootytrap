@@ -45,6 +45,23 @@ using ::LoadLibraryW;
 using ::RegCloseKey;
 using ::RegOpenKeyW;
 using ::RegQueryValueExW;
+using ::AcquireSRWLockExclusive;
+using ::EnterCriticalSection;
+using ::GetCurrentThreadId;
+using ::ReleaseSemaphore;
+using ::SetEvent;
+using ::Sleep;
+using ::TryAcquireSRWLockExclusive;
+using ::TryEnterCriticalSection;
+using ::WaitForMultipleObjects;
+using ::WaitForSingleObject;
+using ::WaitForSingleObjectEx;
+
+// `name` from the host's `dll` (a title import the runtime wraps and passes on, such as msvcp140's _Mtx_lock)
+inline void* proc(const char* dll, const char* name) {
+    HMODULE m = LoadLibraryA(dll);
+    return m ? reinterpret_cast<void*>(GetProcAddress(m, name)) : nullptr;
+}
 #else
 using namespace rt::os::larp;
 
@@ -66,6 +83,8 @@ inline BOOL CopyFileExW(LPCWSTR from, LPCWSTR to, LPPROGRESS_ROUTINE, LPVOID, LP
 inline BOOL CreateDirectoryExW(LPCWSTR, LPCWSTR name, LPSECURITY_ATTRIBUTES security) {
     return CreateDirectoryW(name, security);
 }
+// `name` from larp-win32-linux's `dll`, what the title's own import of it binds to
+inline void* proc(const char* dll, const char* name) { return bt_host_win32(dll, name); }
 #endif
 
 }  // namespace rt::os::host

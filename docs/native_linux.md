@@ -218,5 +218,28 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
        Wine runs had it by chance) is now reserved before the entry point on both builds and adopted by the arena.
      - step6c11n2: no GPU fault; the 38 MiB descriptor heap on title slabs at its GPU address; save, store licence,
        intro and into the loading screen (title textures in place) when the 60 s limit ended it.
+   - 6c-12 title hooks natively and two fixes from step6c12n:
+     - The hooks main.cpp installed before the entry point are `rt::title_hooks::install` (core/title_hooks.cpp),
+       which both mains call: file and RPF replacement, pad output, the copy ledger, the pool access/writes/roles hooks,
+       the stream pager, game patches, the streamer and wait census hooks. step6c12n showed what their absence cost:
+       without pool roles, stream pool pages the CPU detiles from were not placed in cached memory, and loading took
+       ~4x Wine's time (32768 title textures at 169 s against 44 s), one thread copying flat out.
+     - Win64 convention where the title calls in or is called: the hooks' title-function types and replacements
+       (file watch, RPF replace, pad output, wait census, the streamer's texture address), and code_hooks' thunk
+       callbacks (RemapFn/ObserveFn/ResultFn are RT_CALLBACK: the thunks pass rcx/rdx and keep only Win64's volatile
+       registers, so an untyped observer no longer compiles natively).
+     - The wait census's shims of the title's sync imports forward through `os::host` (larp's natively); the system's
+       zlib for RPF entry compression; the overlay's VRAM numbers from /sys natively.
+     - The presenter remakes its swapchain when the window's pixel size changes where the surface leaves the size to
+       the application (Wayland never reports a resize): a window moved to another monitor was stretched.
+     - step6c12n2 crashed in the title's first TLS callback: patching code restores the protection VirtualProtect
+       reported, and larp reports PAGE_READWRITE for memory outside its region table (the title's images), so patched
+       code pages lost execute. Natively `VirtualProtect` (os/native/vm_low.cpp) reports the real previous protection
+       from /proc/self/maps there.
+     - step6c12n3: in-game natively. Presets and PS5 icons replaced, pool roles on, 32768 title textures at 36 s (Wine
+       44 s, step6c12n 169 s), 524-599 frames per 10 s like Wine, the swapchain remade at 2560x1404 when the window
+       moved monitors. Closing the window crashed on the way out: `exit_process` was `std::exit`, whose static
+       destructors ran under live threads (the label poller in a destroyed deque). Natively it is now `_Exit` after a
+       flush, as ExitProcess skips the executable's destructors, and native main ends through it too.
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

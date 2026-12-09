@@ -15,9 +15,8 @@
 //
 // Off, the shims only forward and the builder is not hooked.
 
-#include <windows.h>
+#include "os/win32_types.h"
 
-#include <intrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +31,7 @@
 #include <vector>
 
 #include "os/vm.h"
+#include "os/win32_host.h"
 #include "diag/wait_census.h"
 
 #include "core/code_hooks.h"
@@ -192,7 +192,7 @@ void note_wait(std::uintptr_t site, const HANDLE* handles, DWORD count, DWORD re
     Site& s = g_sites[site];
     s.ns += ns;
     ++s.calls;
-    s.thread = GetCurrentThreadId();
+    s.thread = rt::os::host::GetCurrentThreadId();
     if (result == WAIT_TIMEOUT || !count) {
         ++s.timeouts;
         return;
@@ -211,48 +211,48 @@ void note_signal(HANDLE handle, std::uintptr_t site) {
 }
 
 DWORD WINAPI wait_single(HANDLE handle, DWORD ms) {
-    if (!census_on()) return WaitForSingleObject(handle, ms);
+    if (!census_on()) return rt::os::host::WaitForSingleObject(handle, ms);
     const auto site = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     const std::int64_t t0 = now_ns();
-    const DWORD r = WaitForSingleObject(handle, ms);
+    const DWORD r = rt::os::host::WaitForSingleObject(handle, ms);
     note_wait(site, &handle, 1, r, now_ns() - t0);
     return r;
 }
 
 DWORD WINAPI wait_single_ex(HANDLE handle, DWORD ms, BOOL alertable) {
-    if (!census_on()) return WaitForSingleObjectEx(handle, ms, alertable);
+    if (!census_on()) return rt::os::host::WaitForSingleObjectEx(handle, ms, alertable);
     const auto site = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     const std::int64_t t0 = now_ns();
-    const DWORD r = WaitForSingleObjectEx(handle, ms, alertable);
+    const DWORD r = rt::os::host::WaitForSingleObjectEx(handle, ms, alertable);
     note_wait(site, &handle, 1, r, now_ns() - t0);
     return r;
 }
 
 DWORD WINAPI wait_multiple(DWORD count, const HANDLE* handles, BOOL all, DWORD ms) {
-    if (!census_on()) return WaitForMultipleObjects(count, handles, all, ms);
+    if (!census_on()) return rt::os::host::WaitForMultipleObjects(count, handles, all, ms);
     const auto site = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     const std::int64_t t0 = now_ns();
-    const DWORD r = WaitForMultipleObjects(count, handles, all, ms);
+    const DWORD r = rt::os::host::WaitForMultipleObjects(count, handles, all, ms);
     note_wait(site, handles, count, r, now_ns() - t0);
     return r;
 }
 
-VOID WINAPI sleep(DWORD ms) {
-    if (!census_on()) return Sleep(ms);
+VOID WINAPI sleep_shim(DWORD ms) {
+    if (!census_on()) return rt::os::host::Sleep(ms);
     const auto site = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
     const std::int64_t t0 = now_ns();
-    Sleep(ms);
+    rt::os::host::Sleep(ms);
     note_wait(site, nullptr, 0, WAIT_TIMEOUT, now_ns() - t0);
 }
 
 BOOL WINAPI set_event(HANDLE handle) {
     if (census_on()) note_signal(handle, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
-    return SetEvent(handle);
+    return rt::os::host::SetEvent(handle);
 }
 
 BOOL WINAPI release_semaphore(HANDLE handle, LONG count, LPLONG previous) {
     if (census_on()) note_signal(handle, reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
-    return ReleaseSemaphore(handle, count, previous);
+    return rt::os::host::ReleaseSemaphore(handle, count, previous);
 }
 
 void note_lock(std::uintptr_t site, std::uintptr_t holder, std::int64_t ns) {
@@ -262,42 +262,39 @@ void note_lock(std::uintptr_t site, std::uintptr_t holder, std::int64_t ns) {
     s.ns += ns;
     s.max_ns = std::max(s.max_ns, ns);
     ++s.calls;
-    s.thread = GetCurrentThreadId();
+    s.thread = rt::os::host::GetCurrentThreadId();
     ++s.holders[holder];
 }
 
 VOID WINAPI enter_critical_section(LPCRITICAL_SECTION cs) {
-    if (!census_on()) return EnterCriticalSection(cs);
+    if (!census_on()) return rt::os::host::EnterCriticalSection(cs);
     const auto site = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
-    if (!TryEnterCriticalSection(cs)) {
+    if (!rt::os::host::TryEnterCriticalSection(cs)) {
         const std::uintptr_t holder = last_taker(cs);
         const std::int64_t t0 = now_ns();
-        EnterCriticalSection(cs);
+        rt::os::host::EnterCriticalSection(cs);
         note_lock(site, holder, now_ns() - t0);
     }
     note_taken(cs, site);
 }
 
 VOID WINAPI acquire_srw_exclusive(PSRWLOCK srw) {
-    if (!census_on()) return AcquireSRWLockExclusive(srw);
+    if (!census_on()) return rt::os::host::AcquireSRWLockExclusive(srw);
     const auto site = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
-    if (!TryAcquireSRWLockExclusive(srw)) {
+    if (!rt::os::host::TryAcquireSRWLockExclusive(srw)) {
         const std::uintptr_t holder = last_taker(srw);
         const std::int64_t t0 = now_ns();
-        AcquireSRWLockExclusive(srw);
+        rt::os::host::AcquireSRWLockExclusive(srw);
         note_lock(site, holder, now_ns() - t0);
     }
     note_taken(srw, site);
 }
 
 // msvcp140's own: the host copy the loader binds the title to (pe_loader.cpp, prefer_host_copy)
-using MtxFn = int(__cdecl*)(void*);
-MtxFn msvcp(const char* name) {
-    HMODULE m = LoadLibraryA("msvcp140.dll");
-    return m ? reinterpret_cast<MtxFn>(GetProcAddress(m, name)) : nullptr;
-}
+using MtxFn = int(RT_CALLBACK*)(void*);
+MtxFn msvcp(const char* name) { return reinterpret_cast<MtxFn>(rt::os::host::proc("msvcp140.dll", name)); }
 
-int __cdecl mtx_lock(void* mtx) {
+int RT_CALLBACK mtx_lock(void* mtx) {
     static const MtxFn lock = msvcp("_Mtx_lock");
     static const MtxFn trylock = msvcp("_Mtx_trylock");
     if (!census_on() || !trylock) return lock(mtx);
@@ -313,10 +310,10 @@ int __cdecl mtx_lock(void* mtx) {
     return r;
 }
 
-using BuildFn = void (*)(std::uint64_t view);
+using BuildFn = void(RT_CALLBACK*)(std::uint64_t view);
 BuildFn g_build_original = nullptr;
 
-void timed_build(std::uint64_t view) {
+void RT_CALLBACK timed_build(std::uint64_t view) {
     const std::int64_t t0 = now_ns();
     g_build_original(view);
     const std::int64_t ns = now_ns() - t0;
@@ -329,7 +326,7 @@ void timed_build(std::uint64_t view) {
     ++g_builder.calls;
     g_builder.entities += entities;
     g_builder.max_entities = std::max(g_builder.max_entities, entities);
-    g_builder.thread = GetCurrentThreadId();
+    g_builder.thread = rt::os::host::GetCurrentThreadId();
 }
 
 }  // namespace
@@ -371,7 +368,7 @@ SHIM_TABLE(wait_census,
     {"api-ms-win-core-synch-l1-1-0.dll", "SetEvent", reinterpret_cast<void*>(&set_event)},
     {"api-ms-win-core-synch-l1-1-0.dll", "ReleaseSemaphore", reinterpret_cast<void*>(&release_semaphore)},
     {"api-ms-win-core-synch-l1-2-1.dll", "WaitForMultipleObjects", reinterpret_cast<void*>(&wait_multiple)},
-    {"api-ms-win-core-synch-l1-2-0.dll", "Sleep", reinterpret_cast<void*>(&sleep)},
+    {"api-ms-win-core-synch-l1-2-0.dll", "Sleep", reinterpret_cast<void*>(&sleep_shim)},
     {"api-ms-win-core-synch-l1-1-0.dll", "EnterCriticalSection", reinterpret_cast<void*>(&enter_critical_section)},
     {"api-ms-win-core-synch-l1-1-0.dll", "AcquireSRWLockExclusive", reinterpret_cast<void*>(&acquire_srw_exclusive)},
     {"msvcp140.dll", "_Mtx_lock", reinterpret_cast<void*>(&mtx_lock)},

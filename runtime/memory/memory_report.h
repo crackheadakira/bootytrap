@@ -108,7 +108,11 @@ inline void install(PFN_vkAllocateMemory& allocate_fn, PFN_vkFreeMemory& free_fn
 inline long long sysfs_mib(const char* file) {
     for (int card = 0; card < 4; ++card) {
         char path[96];
+#if defined(_WIN32)  // under Wine, sysfs through its Z: drive
         std::snprintf(path, sizeof(path), "Z:\\sys\\class\\drm\\card%d\\device\\%s", card, file);
+#else
+        std::snprintf(path, sizeof(path), "/sys/class/drm/card%d/device/%s", card, file);
+#endif
         if (FILE* f = std::fopen(path, "r")) {
             unsigned long long v = 0;
             const bool ok = std::fscanf(f, "%llu", &v) == 1;

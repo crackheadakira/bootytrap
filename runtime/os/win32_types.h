@@ -316,6 +316,11 @@ typedef struct _MEMORYSTATUSEX {
 } MEMORYSTATUSEX, *LPMEMORYSTATUSEX;
 static_assert(sizeof(MEMORYSTATUSEX) == 64);
 
+// Synchronisation objects the runtime only passes on (diag/wait_census.cpp): their layout is the host's
+typedef LONG* LPLONG;
+typedef struct _RTL_CRITICAL_SECTION CRITICAL_SECTION, *LPCRITICAL_SECTION;
+typedef struct _RTL_SRWLOCK SRWLOCK, *PSRWLOCK;
+
 typedef struct _MEM_ADDRESS_REQUIREMENTS {
     PVOID LowestStartingAddress;
     PVOID HighestEndingAddress;
