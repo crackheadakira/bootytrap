@@ -71,6 +71,9 @@ every import and lists any that nothing serves. Every `BOOTYTRAP_*` switch is li
 
 ## Credits
 
+- [vesuvite](https://github.com/UMCEKO/vesuvite) for larp-loader, which maps and runs the game natively, and
+  larp-win32-linux, the Win32 layer that serves the calls Bootytrap does not (pinned cargo dependencies of
+  `runtime/host`).
 - [VIctory](https://github.com/Marvisak/VIctory) for the shader IR the translator is built on
   (`rdna2spirv/vendor/victory-shader`).
 - Foxhound for the audio work.
