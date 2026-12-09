@@ -998,9 +998,24 @@ inline void free_host_buffer(VkBuffer buffer, VkDeviceMemory memory) {
     if (memory) g_free(g_device, memory, nullptr);
 }
 
-// Once, at the first sign of a lost device: the lists the GPU started and did not finish, oldest first.
+inline void report_once();
+inline std::atomic<bool> report_finished{false};
+
+// Once, at the first sign of a lost device: the lists the GPU started and did not finish, oldest first. A caller that
+// comes second waits for the first one's report (up to 30 s): whoever hands the loss on to the title must not return
+// before it is written, as the title ends the process on DEVICE_REMOVED (a debug break at game+0x2474606).
 inline void report() {
-    if (!on() || reported.exchange(true)) return;
+    if (!on()) return;
+    if (reported.exchange(true)) {
+        for (int i = 0; i < 3000 && !report_finished.load(std::memory_order_acquire); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return;
+    }
+    report_once();
+    report_finished.store(true, std::memory_order_release);
+}
+
+inline void report_once() {
     struct Open {
         std::uint64_t serial;
         std::uint32_t slot, done;
