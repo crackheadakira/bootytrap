@@ -1352,7 +1352,8 @@ private:
         if (!bootytrap::sw::is_set(bootytrap::sw::CAPTURE_DIR)) return;
         const std::string dir = bootytrap::sw::get(bootytrap::sw::CAPTURE_DIR) + bootytrap::log::kSeparator + "bcpack";
         rt::os::make_dir(dir);
-        const std::string base = dir + bootytrap::log::kSeparator + "bc" + std::to_string(codec) + "_" + std::to_string(n);
+        const std::string base =
+            dir + bootytrap::log::kSeparator + "bc" + std::to_string(codec) + "_" + std::to_string(n);
         const std::pair<const Bytes*, size_t> parts[] = {{&packed, packed_size}, {&blocks, blocks_size}};
         const char* const ext[] = {".packed", ok ? ".blocks" : ".failed"};
         for (int i = 0; i < 2; ++i)

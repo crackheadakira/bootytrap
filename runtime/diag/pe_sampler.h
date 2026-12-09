@@ -203,7 +203,9 @@ private:
         return false;
     }
 
-    std::FILE* open(const char* name, const char* mode) { return std::fopen((out_dir_ + bootytrap::log::kSeparator + name).c_str(), mode); }
+    std::FILE* open(const char* name, const char* mode) {
+        return std::fopen((out_dir_ + bootytrap::log::kSeparator + name).c_str(), mode);
+    }
 
     // A file mapping samply records with its clock, named after ours (see the top of this file)
     void write_clock() {

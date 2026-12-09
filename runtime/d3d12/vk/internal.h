@@ -157,7 +157,9 @@ void view_census(const char* kind, ID3D12Resource* resource, const Desc* desc) {
     static std::mutex mutex;
     static std::set<std::string> seen;
     static std::FILE* file =
-        sw::is_set(sw::CAPTURE_DIR) ? std::fopen((sw::get(sw::CAPTURE_DIR) + bootytrap::log::kSeparator + "views.log").c_str(), "a") : nullptr;
+        sw::is_set(sw::CAPTURE_DIR)
+            ? std::fopen((sw::get(sw::CAPTURE_DIR) + bootytrap::log::kSeparator + "views.log").c_str(), "a")
+            : nullptr;
     std::lock_guard lock(mutex);
     if (!file || !seen.insert(key).second) return;
     std::fprintf(file, "%s\n", key);

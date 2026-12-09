@@ -629,7 +629,8 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
         if (dumping && cpu_ok) {
             char nm[64];
             std::snprintf(nm, sizeof nm, "_%llx.bin", (unsigned long long)va);
-            if (std::FILE* f = std::fopen((dump_to + bootytrap::log::kSeparator + file_name(label) + nm).c_str(), "wb")) {
+            const std::string file = dump_to + bootytrap::log::kSeparator + file_name(label) + nm;
+            if (std::FILE* f = std::fopen(file.c_str(), "wb")) {
                 std::fwrite(r.cpu.data(), 1, r.cpu.size(), f);
                 std::fclose(f);
             }
@@ -673,7 +674,8 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
                 if (res) res->AddRef();
             }
             char nm[160];
-            std::snprintf(nm, sizeof nm, "%s%ctex_%s_0x%zx_%llx_fmt%u_%ux%u.raw", dump_to.c_str(), bootytrap::log::kSeparator, file_name(label).c_str(),
+            std::snprintf(nm, sizeof nm, "%s%ctex_%s_0x%zx_%llx_fmt%u_%ux%u.raw", dump_to.c_str(),
+                          bootytrap::log::kSeparator, file_name(label).c_str(),
                           at, (unsigned long long)image.address, image.format, image.width, image.height);
             if (!res) {
                 BT_INFO("draw probe", "  %s +0x%zx T# image 0x%llx: no resource with that ID\n", label.c_str(), at,

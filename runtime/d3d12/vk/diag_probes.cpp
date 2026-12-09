@@ -95,7 +95,8 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
         rt::os::make_dir(dir);
     }
     const bootytrap::gpu_markers::PipelineName info = bootytrap::gpu_markers::pipeline_info(pipeline);
-    std::FILE* index = dir.empty() ? nullptr : std::fopen((dir + bootytrap::log::kSeparator + "dispatch.txt").c_str(), "w");
+    std::FILE* index =
+        dir.empty() ? nullptr : std::fopen((dir + bootytrap::log::kSeparator + "dispatch.txt").c_str(), "w");
     // The dispatch's tables as the GPU held them before it ran (BOOTYTRAP_TABLE_SNAPSHOT): every read below sees
     // those bytes over the current state
     const auto snaps = table_snapshots_of(bootytrap::gpu_markers::dump_serial, bootytrap::gpu_markers::dump_command);

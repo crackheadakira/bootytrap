@@ -160,7 +160,8 @@ HRESULT proxy_create_compute_pipeline_from_native_code(DeviceProxy* self, const 
                 // that copied from memory, the one that filled that memory.
                 static std::mutex sources_mutex;
                 std::lock_guard lock(sources_mutex);
-                static std::FILE* sources = rt::os::open_file(dump_dir + wchar_t(bootytrap::log::kSeparator) + L"sources.tsv", "w");
+                static std::FILE* sources =
+                    rt::os::open_file(dump_dir + wchar_t(bootytrap::log::kSeparator) + L"sources.tsv", "w");
                 if (sources) {
                     const auto code = reinterpret_cast<std::uintptr_t>(xbox_desc->kind6);
                     bootytrap::dstorage_trace::Record hit, from;
