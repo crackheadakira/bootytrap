@@ -52,14 +52,15 @@ public:
 
     // The Vulkan physical device's LUID, which is the DXGI adapter's on Windows. Zero (logged) when the driver has
     // none to report (deviceLUIDValid false).
-    LUID STDMETHODCALLTYPE GetAdapterLuid() override { return state_.luid; }
+    RT_STRUCT_METHOD(LUID, GetAdapterLuid, (), ()) { return state_.luid; }
 
     // The CUSTOM equivalent of a standard heap type, from the D3D12 documentation's table for a NUMA adapter
     // (D3D12_FEATURE_ARCHITECTURE answers UMA = FALSE): DEFAULT is GPU-only memory in L1, UPLOAD write-combined
     // and READBACK write-back system memory in L0, GPU_UPLOAD write-combined L1. CUSTOM and unknown types have
     // no equivalent and get an all-zero answer (D3D12 reports them through the debug layer), with node 0 in both node
     // masks as the host runtime gives it (d3d12_fence_timing_test compares CUSTOM, an unknown type and node mask 2).
-    D3D12_HEAP_PROPERTIES STDMETHODCALLTYPE GetCustomHeapProperties(UINT node_mask, D3D12_HEAP_TYPE type) override;
+    RT_STRUCT_METHOD(D3D12_HEAP_PROPERTIES, GetCustomHeapProperties, (UINT node_mask, D3D12_HEAP_TYPE type),
+                     (node_mask, type));
 
     HRESULT STDMETHODCALLTYPE SetEventOnMultipleFenceCompletion(ID3D12Fence* const* fences, const UINT64* values,
                                                                 UINT count, D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags,
@@ -452,20 +453,22 @@ public:
     // description gives SizeInBytes = UINT64_MAX, as on D3D12. d3d12_vulkan_device_test compares with the PC runtime.
     // A visible mask above 1 names a node the single-node adapter lacks: the same invalid answer, also for no
     // resources at all, and the per-resource array is left untouched (host runtime and WARP, measured).
-    D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo(
-        UINT visible_mask, UINT count, const D3D12_RESOURCE_DESC* descs) override {
+    RT_STRUCT_METHOD(D3D12_RESOURCE_ALLOCATION_INFO, GetResourceAllocationInfo,
+                     (UINT visible_mask, UINT count, const D3D12_RESOURCE_DESC* descs), (visible_mask, count, descs)) {
         if (visible_mask > 1) return kInvalidAllocation;
         return place(count, descs, [&](UINT i) { return descs[i]; }, nullptr);
     }
-    D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo1(
-        UINT visible_mask, UINT count, const D3D12_RESOURCE_DESC* descs,
-        D3D12_RESOURCE_ALLOCATION_INFO1* each) override {
+    RT_STRUCT_METHOD(D3D12_RESOURCE_ALLOCATION_INFO, GetResourceAllocationInfo1,
+                     (UINT visible_mask, UINT count, const D3D12_RESOURCE_DESC* descs,
+                      D3D12_RESOURCE_ALLOCATION_INFO1* each),
+                     (visible_mask, count, descs, each)) {
         if (visible_mask > 1) return kInvalidAllocation;
         return place(count, descs, [&](UINT i) { return descs[i]; }, each);
     }
-    D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo2(
-        UINT visible_mask, UINT count, const D3D12_RESOURCE_DESC1* descs,
-        D3D12_RESOURCE_ALLOCATION_INFO1* each) override;
+    RT_STRUCT_METHOD(D3D12_RESOURCE_ALLOCATION_INFO, GetResourceAllocationInfo2,
+                     (UINT visible_mask, UINT count, const D3D12_RESOURCE_DESC1* descs,
+                      D3D12_RESOURCE_ALLOCATION_INFO1* each),
+                     (visible_mask, count, descs, each));
 
     template <typename FeatureData>
     static HRESULT write_supported_feature(const char* method, void* data, UINT size, BOOL supported) {

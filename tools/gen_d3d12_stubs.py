@@ -50,6 +50,8 @@ def parse_interfaces(text):
             if stripped.startswith("#") and not pending:
                 items.append(("#", stripped))
                 continue
+            if not pending and "RetVal_;" in stripped:
+                continue  # a by-value wrapper tools/patch_d3d12_struct_returns.py added: not virtual, nothing to stub
             pending.append(stripped)
             if re.search(r"=\s*0\s*;\s*$", stripped):
                 declaration = " ".join(pending)
@@ -93,6 +95,9 @@ def emit_class(interfaces, leaf):
                 result = ""
             elif ret == "HRESULT":
                 result = " return E_NOTIMPL;"
+            elif ret.endswith("*") and re.search(r"\bRetVal\b", params):
+                # the explicit struct-return form (T* Name(T* RetVal, ...)): the zeroed struct, at the caller's pointer
+                result = " if (RetVal) *RetVal = {}; return RetVal;"
             else:
                 result = " return {};"
             signature = f"{ret} STDMETHODCALLTYPE {method}({params}){' const' if const else ''}"

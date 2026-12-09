@@ -23,6 +23,28 @@ void stub(const char* method);
 // IUnknown and ID3D12Object for one implementation class. QueryInterface answers the listed public interfaces
 // and the class's private Derived::kTag (which returns the implementation itself); anything else is logged with
 // its IID and refused, as docs/d3d12_vulkan.md section 3.1 asks.
+// A COM method that returns a struct, as the title calls it: MSVC passes `this` first and then a hidden return pointer
+// (for every struct, 8-byte ones included). Under Wine the compiler does that for a by-value method. Natively clang
+// would put the return pointer first, so d3d12.h is patched to declare the explicit form T* Name(T* RetVal, ...)
+// (RT_EXPLICIT_STRUCT_RETURNS, tools/patch_d3d12_struct_returns.py), which this overrides. Use as
+//     RT_STRUCT_METHOD(D3D12_RESOURCE_DESC, GetDesc, (), ()) { ...return the desc... }
+//     RT_STRUCT_METHOD(D3D12_HEAP_PROPERTIES, GetCustomHeapProperties, (UINT mask, D3D12_HEAP_TYPE t), (mask, t));
+// The body is Name##_value's; natively a by-value Name(...) is declared beside it for the runtime's own calls.
+#define RT_STRUCT_TAIL(...) __VA_OPT__(, __VA_ARGS__)
+#if defined(RT_EXPLICIT_STRUCT_RETURNS)
+#define RT_STRUCT_METHOD(Type, Name, Params, Args)                                                                     \
+    Type* STDMETHODCALLTYPE Name(Type* RetVal RT_STRUCT_TAIL Params) override {                                        \
+        *RetVal = Name##_value Args;                                                                                   \
+        return RetVal;                                                                                                 \
+    }                                                                                                                  \
+    Type STDMETHODCALLTYPE Name Params { return Name##_value Args; }                                                   \
+    Type Name##_value Params
+#else
+#define RT_STRUCT_METHOD(Type, Name, Params, Args)                                                                     \
+    Type STDMETHODCALLTYPE Name Params override { return Name##_value Args; }                                          \
+    Type Name##_value Params
+#endif
+
 template<class Derived, class Stubs, class... Interfaces>
 class Object : public Stubs {
 public:

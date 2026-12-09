@@ -578,7 +578,7 @@ void STDMETHODCALLTYPE Device::GetCopyableFootprints(const D3D12_RESOURCE_DESC* 
     if (total) *total = end - base;
 }
 
-D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE Device::GetResourceAllocationInfo2(
+D3D12_RESOURCE_ALLOCATION_INFO Device::GetResourceAllocationInfo2_value(
             UINT visible_mask, UINT count, const D3D12_RESOURCE_DESC1* descs,
             D3D12_RESOURCE_ALLOCATION_INFO1* each) {
     if (visible_mask > 1) return kInvalidAllocation;

@@ -31,6 +31,13 @@
 
 namespace bootytrap::log {
 
+// The capture folder's separator: a Windows path under Wine, a Unix one natively.
+#if defined(_WIN32)
+inline constexpr char kSeparator = '\\';
+#else
+inline constexpr char kSeparator = '/';
+#endif
+
 enum class Level : int { error = 0, warn = 1, info = 2, debug = 3 };
 
 constexpr bool compiled(Level level) { return static_cast<int>(level) <= BOOTYTRAP_LOG_MIN; }
@@ -92,7 +99,7 @@ inline bool note(const char* tag, const std::string& key, const char* line) {
     if (!b.opened) {
         b.opened = true;
         if (const char* dir = std::getenv("BOOTYTRAP_CAPTURE_DIR"); dir && *dir)
-            b.file = std::fopen((std::string(dir) + "\\errors.log").c_str(), "a");
+            b.file = std::fopen((std::string(dir) + log::kSeparator + "errors.log").c_str(), "a");
     }
     if (b.file) {
         std::fprintf(b.file, "%9.3f s  %s\n", k.first_s, k.first.c_str());

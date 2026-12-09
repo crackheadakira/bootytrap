@@ -214,7 +214,7 @@ public:
         return last_result_;
     }
 
-    D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override {
+    RT_STRUCT_METHOD(D3D12_COMMAND_QUEUE_DESC, GetDesc, (), ()) {
         d3d12_trace::record("ID3D12CommandQueue::GetDesc");
         D3D12_COMMAND_QUEUE_DESC desc = desc_;
         if (!desc.NodeMask) desc.NodeMask = 1;  // node mask 0 reads back as the one node, as on the host

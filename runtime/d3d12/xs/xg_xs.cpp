@@ -208,13 +208,13 @@ void build_layout(Computer& c) {
     L.size_bytes = P.size_bytes;
 }
 
-std::uintptr_t xg_addref(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
-                         std::uintptr_t) {
+std::uintptr_t RT_CALLBACK xg_addref(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
+                                     std::uintptr_t, std::uintptr_t) {
     return static_cast<std::uintptr_t>(++c->refs);
 }
 
-std::uintptr_t xg_release(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
-                          std::uintptr_t) {
+std::uintptr_t RT_CALLBACK xg_release(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
+                                      std::uintptr_t, std::uintptr_t) {
     const long left = --c->refs;
     if (!left) delete c;
     return static_cast<std::uintptr_t>(left);
@@ -223,8 +223,8 @@ std::uintptr_t xg_release(Computer* c, std::uintptr_t, std::uintptr_t, std::uint
 std::uintptr_t hr(HRESULT h) { return static_cast<std::uintptr_t>(static_cast<std::uint32_t>(h)); }
 
 // +0x10: GetResourceLayout(layout*).
-std::uintptr_t xg_get_resource_layout(Computer* c, std::uintptr_t out, std::uintptr_t, std::uintptr_t, std::uintptr_t,
-                                      std::uintptr_t, std::uintptr_t) {
+std::uintptr_t RT_CALLBACK xg_get_resource_layout(Computer* c, std::uintptr_t out, std::uintptr_t, std::uintptr_t,
+                                                  std::uintptr_t, std::uintptr_t, std::uintptr_t) {
     if (!out) return hr(E_POINTER);
     std::memcpy(reinterpret_cast<void*>(out), &c->layout, sizeof(c->layout));
     return hr(S_OK);
@@ -257,7 +257,7 @@ HRESULT copy_subresource(Computer* c, std::uint8_t* tiled, std::uint32_t plane, 
 }
 
 // +0x40: CopyIntoSubresource(tiled base, plane, subresource, linear data, row pitch, slice pitch).
-std::uintptr_t xg_copy_into(Computer* c, std::uintptr_t base, std::uintptr_t plane, std::uintptr_t sub,
+std::uintptr_t RT_CALLBACK xg_copy_into(Computer* c, std::uintptr_t base, std::uintptr_t plane, std::uintptr_t sub,
                             std::uintptr_t linear, std::uintptr_t row_pitch, std::uintptr_t slice_pitch) {
     return hr(copy_subresource(c, reinterpret_cast<std::uint8_t*>(base), static_cast<std::uint32_t>(plane),
                                static_cast<std::uint32_t>(sub), reinterpret_cast<std::uint8_t*>(linear),
@@ -266,7 +266,7 @@ std::uintptr_t xg_copy_into(Computer* c, std::uintptr_t base, std::uintptr_t pla
 
 // +0x48: CopyFromSubresource(linear data, plane, subresource, tiled base, row pitch, slice pitch). ASSUMPTION: the
 // mirror of +0x40 (not seen called).
-std::uintptr_t xg_copy_from(Computer* c, std::uintptr_t linear, std::uintptr_t plane, std::uintptr_t sub,
+std::uintptr_t RT_CALLBACK xg_copy_from(Computer* c, std::uintptr_t linear, std::uintptr_t plane, std::uintptr_t sub,
                             std::uintptr_t base, std::uintptr_t row_pitch, std::uintptr_t slice_pitch) {
     BT_INFO("xg_xs", "texture computer slot 9 (CopyFromSubresource?) called\n");
     return hr(copy_subresource(c, reinterpret_cast<std::uint8_t*>(base), static_cast<std::uint32_t>(plane),
@@ -317,8 +317,9 @@ Tiling console_tiling(const Computer& c) {
 // +0x50: the arguments of ID3D12Device::GetResourceTiling: (UINT* tiles, D3D12_PACKED_MIP_INFO*, D3D12_TILE_SHAPE*,
 // UINT* subresource count (in/out), UINT first, D3D12_SUBRESOURCE_TILING*), from console_tiling. A texture without a
 // standard tile shape (3D, multisampled, 12-byte formats) is reported packed whole into its 64 KiB tiles.
-std::uintptr_t xg_get_resource_tiling(Computer* c, std::uintptr_t tiles, std::uintptr_t packed, std::uintptr_t shape,
-                                      std::uintptr_t count, std::uintptr_t first, std::uintptr_t out) {
+std::uintptr_t RT_CALLBACK xg_get_resource_tiling(Computer* c, std::uintptr_t tiles, std::uintptr_t packed,
+                                                  std::uintptr_t shape,
+                                                  std::uintptr_t count, std::uintptr_t first, std::uintptr_t out) {
     const Tiling t = console_tiling(*c);
     const std::uint32_t mips = c->layout.mip_levels, slices = c->array_slices;
     const auto whole = static_cast<UINT>(c->layout.size_bytes / kResourceAlign);
@@ -381,15 +382,15 @@ std::uint64_t console_size(const Computer& c, std::uint64_t& alignment) {
     return size;
 }
 
-std::uintptr_t xg_size(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
-                       std::uintptr_t) {
+std::uintptr_t RT_CALLBACK xg_size(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
+                                   std::uintptr_t, std::uintptr_t) {
     std::uint64_t alignment = 0;
     if (const std::uint64_t size = console_size(*c, alignment)) return static_cast<std::uintptr_t>(size);
     return static_cast<std::uintptr_t>(c->layout.size_bytes);
 }
 
 // +0x20: GetResourceBaseAlignmentBytes().
-std::uintptr_t xg_alignment(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
+std::uintptr_t RT_CALLBACK xg_alignment(Computer* c, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
                             std::uintptr_t, std::uintptr_t) {
     std::uint64_t alignment = 0;
     if (console_size(*c, alignment)) return static_cast<std::uintptr_t>(alignment);
@@ -399,8 +400,8 @@ std::uintptr_t xg_alignment(Computer* c, std::uintptr_t, std::uintptr_t, std::ui
 constexpr std::uintptr_t kNoOffset = ~std::uintptr_t{0};
 
 // +0x28: GetMipLevelOffsetBytes(plane, mip).
-std::uintptr_t xg_mip_offset(Computer* c, std::uintptr_t plane, std::uintptr_t mip, std::uintptr_t, std::uintptr_t,
-                             std::uintptr_t, std::uintptr_t) {
+std::uintptr_t RT_CALLBACK xg_mip_offset(Computer* c, std::uintptr_t plane, std::uintptr_t mip, std::uintptr_t,
+                                         std::uintptr_t, std::uintptr_t, std::uintptr_t) {
     if (plane != 0 || mip >= c->layout.mip_levels) return kNoOffset;
     return static_cast<std::uintptr_t>(c->layout.plane[0].mip[mip].offset_bytes);
 }
@@ -416,7 +417,7 @@ std::uintptr_t xg_mip_offset(Computer* c, std::uintptr_t plane, std::uintptr_t m
 // CopyIntoSubresource writes.
 // The title uses the offset unchecked (sp69: ~0 for an argument outside the layout became base - 1, an access
 // violation on an unaligned, unmapped address): such an argument is logged and clamped to the nearest element.
-std::uintptr_t xg_texel_offset(Computer* c, std::uintptr_t plane, std::uintptr_t mip, std::uintptr_t x,
+std::uintptr_t RT_CALLBACK xg_texel_offset(Computer* c, std::uintptr_t plane, std::uintptr_t mip, std::uintptr_t x,
                                std::uintptr_t y, std::uintptr_t z, std::uintptr_t sample) {
     void* const from = __builtin_return_address(0);
     BT_INFO_FIRST(8, "xg_xs", "GetTexelElementOffsetBytes(plane %llu, mip %llu, x %llu, y %llu, z %llu, sample %llu) "
@@ -471,30 +472,24 @@ std::uintptr_t xg_texel_offset(Computer* c, std::uintptr_t plane, std::uintptr_t
 }
 
 template <int N>
-std::uintptr_t xg_unknown(Computer*, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
-                          std::uintptr_t) {
+std::uintptr_t RT_CALLBACK xg_unknown(Computer*, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
+                                      std::uintptr_t, std::uintptr_t) {
     BT_INFO_FIRST(1, "xg_xs", "texture computer slot %d (+0x%x) is not implemented; E_NOTIMPL\n", N, N * 8);
     return hr(E_NOTIMPL);
 }
 
-void* const kComputerVtable[] = {
-    reinterpret_cast<void*>(&xg_addref),
-    reinterpret_cast<void*>(&xg_release),
-    reinterpret_cast<void*>(&xg_get_resource_layout),
-    reinterpret_cast<void*>(&xg_size),
-    reinterpret_cast<void*>(&xg_alignment),
-    reinterpret_cast<void*>(&xg_mip_offset),
-    reinterpret_cast<void*>(&xg_texel_offset),
-    reinterpret_cast<void*>(&xg_unknown<7>),
-    reinterpret_cast<void*>(&xg_copy_into),
-    reinterpret_cast<void*>(&xg_copy_from),
-    reinterpret_cast<void*>(&xg_get_resource_tiling),
-    reinterpret_cast<void*>(&xg_unknown<11>),
-    reinterpret_cast<void*>(&xg_unknown<12>),
-    reinterpret_cast<void*>(&xg_unknown<13>),
-    reinterpret_cast<void*>(&xg_unknown<14>),
-    reinterpret_cast<void*>(&xg_unknown<15>),
+// The title calls these through the vtable with the Win64 convention: the table's type says so, so natively a method
+// without RT_CALLBACK does not compile (it did, as void*, and step6c9n4's Release read its object from the wrong
+// register).
+using ComputerMethod = std::uintptr_t(RT_CALLBACK*)(Computer*, std::uintptr_t, std::uintptr_t, std::uintptr_t,
+                                                    std::uintptr_t, std::uintptr_t, std::uintptr_t);
+const ComputerMethod kComputerMethods[] = {
+    &xg_addref,         &xg_release,     &xg_get_resource_layout, &xg_size,         &xg_alignment,
+    &xg_mip_offset,     &xg_texel_offset, &xg_unknown<7>,         &xg_copy_into,    &xg_copy_from,
+    &xg_get_resource_tiling, &xg_unknown<11>, &xg_unknown<12>, &xg_unknown<13>, &xg_unknown<14>,
+    &xg_unknown<15>,
 };
+void* const* const kComputerVtable = reinterpret_cast<void* const*>(kComputerMethods);
 
 HRESULT __stdcall XGCreateTextureComputer(const D3D12_RESOURCE_DESC* desc, void** out) {
     if (!out) return E_POINTER;

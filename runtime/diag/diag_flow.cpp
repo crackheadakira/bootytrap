@@ -31,7 +31,9 @@
 namespace bootytrap::diag {
 namespace {
 
-using Fn6 = std::uint64_t (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+// The title's functions and these wrappers in their place: the Win64 convention (RT_CALLBACK; natively ms_abi)
+using Fn6 = std::uint64_t(RT_CALLBACK*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                       std::uint64_t);
 
 // The rate limit: the first 24 calls of a function, then every 1000th.
 bool worth_logging(std::atomic<std::uint64_t>& count) {
@@ -50,8 +52,8 @@ struct BinkImport {
 BinkImport g_bink[kBinkMax];
 
 template <int I>
-std::uint64_t bink_thunk(std::uint64_t a1, std::uint64_t a2, std::uint64_t a3, std::uint64_t a4, std::uint64_t a5,
-                         std::uint64_t a6) {
+std::uint64_t RT_CALLBACK bink_thunk(std::uint64_t a1, std::uint64_t a2, std::uint64_t a3, std::uint64_t a4,
+                                     std::uint64_t a5, std::uint64_t a6) {
     BinkImport& b = g_bink[I];
     const std::uint64_t r = b.real(a1, a2, a3, a4, a5, a6);
     if (worth_logging(b.calls)) {
@@ -83,10 +85,11 @@ struct ApiProxy {
 };
 
 template <int S>
-std::uint64_t api_thunk(ApiProxy* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3, std::uint64_t a4,
-                        std::uint64_t a5, std::uint64_t a6, std::uint64_t a7, std::uint64_t a8) {
-    using Fn = std::uint64_t (*)(void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
-                                 std::uint64_t, std::uint64_t, std::uint64_t);
+std::uint64_t RT_CALLBACK api_thunk(ApiProxy* self, std::uint64_t a1, std::uint64_t a2, std::uint64_t a3,
+                                    std::uint64_t a4,
+                                    std::uint64_t a5, std::uint64_t a6, std::uint64_t a7, std::uint64_t a8) {
+    using Fn = std::uint64_t(RT_CALLBACK*)(void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                           std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
     const auto real = reinterpret_cast<Fn>((*static_cast<void* const* const*>(self->inner))[S]);
     const std::uint64_t r = real(self->inner, a1, a2, a3, a4, a5, a6, a7, a8);
     if (S > 2 && worth_logging(self->calls[S]))
@@ -147,9 +150,9 @@ struct BvhBuildDesc {
     BvhInputs inputs;
     std::uint64_t source, scratch;
 };
-using PrebuildFn = void (*)(void* self, const BvhInputs*, const void* stream, BvhPrebuild* out);
-using BuildFn = void (*)(void* self, void* list, std::uint32_t n, const std::uint8_t* descs);
-using RehydrateFn = long (*)(void* self, void* list, std::uint32_t n, const BvhBuildDesc* descs,
+using PrebuildFn = void(RT_CALLBACK*)(void* self, const BvhInputs*, const void* stream, BvhPrebuild* out);
+using BuildFn = void(RT_CALLBACK*)(void* self, void* list, std::uint32_t n, const std::uint8_t* descs);
+using RehydrateFn = long(RT_CALLBACK*)(void* self, void* list, std::uint32_t n, const BvhBuildDesc* descs,
                              const std::uint64_t* headers);
 PrebuildFn g_real_prebuild = nullptr;
 BuildFn g_real_build = nullptr;
@@ -178,7 +181,7 @@ void bvh_log(const char* format, ...) {
     std::fprintf(stderr, "[rt] bvh overlap: %s\n", text);
 }
 
-void bvh_prebuild(void* self, const BvhInputs* in, const void* stream, BvhPrebuild* out) {
+void RT_CALLBACK bvh_prebuild(void* self, const BvhInputs* in, const void* stream, BvhPrebuild* out) {
     g_real_prebuild(self, in, stream, out);
     if (!in || !out) return;
     std::lock_guard lock(g_bvh_mutex);
@@ -186,7 +189,7 @@ void bvh_prebuild(void* self, const BvhInputs* in, const void* stream, BvhPrebui
     g_prebuild_by_descs[in->descs] = *out;
 }
 
-void bvh_build(void* self, void* list, std::uint32_t n, const std::uint8_t* descs) {
+void RT_CALLBACK bvh_build(void* self, void* list, std::uint32_t n, const std::uint8_t* descs) {
     {
         std::lock_guard lock(g_bvh_mutex);
         const std::uint64_t t = now_ms();
@@ -207,7 +210,8 @@ void bvh_build(void* self, void* list, std::uint32_t n, const std::uint8_t* desc
     g_real_build(self, list, n, descs);
 }
 
-long bvh_rehydrate(void* self, void* list, std::uint32_t n, const BvhBuildDesc* descs, const std::uint64_t* headers) {
+long RT_CALLBACK bvh_rehydrate(void* self, void* list, std::uint32_t n, const BvhBuildDesc* descs,
+                               const std::uint64_t* headers) {
     {
         std::lock_guard lock(g_bvh_mutex);
         const std::uint64_t t = now_ms();

@@ -91,15 +91,15 @@ public:
     bool ok() const { return cpu_ != nullptr; }
 
     // A node mask of 0 reads back as the one node of a single adapter, as on the PC runtime (d3d12_node_mask_test).
-    D3D12_DESCRIPTOR_HEAP_DESC STDMETHODCALLTYPE GetDesc() override {
+    RT_STRUCT_METHOD(D3D12_DESCRIPTOR_HEAP_DESC, GetDesc, (), ()) {
         D3D12_DESCRIPTOR_HEAP_DESC desc = desc_;
         if (!desc.NodeMask) desc.NodeMask = 1;
         return desc;
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE GetCPUDescriptorHandleForHeapStart() override {
+    RT_STRUCT_METHOD(D3D12_CPU_DESCRIPTOR_HANDLE, GetCPUDescriptorHandleForHeapStart, (), ()) {
         return {reinterpret_cast<SIZE_T>(cpu_)};
     }
-    D3D12_GPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE GetGPUDescriptorHandleForHeapStart() override {
+    RT_STRUCT_METHOD(D3D12_GPU_DESCRIPTOR_HANDLE, GetGPUDescriptorHandleForHeapStart, (), ()) {
         if (!(desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) return {0};
         if (!in_arena_) log_once("shader-visible heap without a GPU address arena; flags", int(desc_.Flags));
         return {in_arena_ ? UINT64(arena_offset_) : 0};
@@ -213,7 +213,7 @@ public:
 
     // D3D12 reports the placement alignment of a description that left it 0: 64 KiB, or 4 MiB for a multisampled
     // texture. One the description asked for is kept. Measured on the PC runtime and WARP (d3d12_resource_desc_test).
-    D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override;
+    RT_STRUCT_METHOD(D3D12_RESOURCE_DESC, GetDesc, (), ());
 
     // Both sparse resources and the committed fallback report the reserved layout and have no heap of their own.
     void make_reserved(D3D12_TEXTURE_LAYOUT layout) {
@@ -483,7 +483,7 @@ public:
     // As the host reports it (measured against the PC runtime, d3d12_vulkan_device_test compare_heap_descs): the
     // alignment the heap was placed with (64 KiB for an Alignment of 0) and the one node for a node mask of 0, as the
     // layer's resources, descriptor heaps and queues already answer.
-    D3D12_HEAP_DESC STDMETHODCALLTYPE GetDesc() override {
+    RT_STRUCT_METHOD(D3D12_HEAP_DESC, GetDesc, (), ()) {
         D3D12_HEAP_DESC desc = desc_;
         desc.Alignment = alignment();
         desc.Properties.CreationNodeMask = 1;

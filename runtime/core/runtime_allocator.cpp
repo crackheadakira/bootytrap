@@ -1,5 +1,10 @@
-// The runtime's operator new/delete, on mimalloc (BOOTYTRAP_MIMALLOC, default on). bootytrap.exe only: the title keeps
-// its own heap, and nothing else frees what this new returns (the Rust parts use the system allocator).
+// The runtime's operator new/delete, on mimalloc (BOOTYTRAP_MIMALLOC, default on), on both platforms: the title keeps
+// its own heap (XMemAlloc: the CRT's under Wine, glibc's natively), and nothing else frees what this new returns (the
+// Rust parts use the system allocator).
+//
+// Natively this also keeps the title's heap blocks away from the runtime's objects: with both on glibc's heap, a title
+// write past one of its blocks landed in a vkd::Resource next to it (step6c9n5/n6: its vtable overwritten with the
+// title's own record, a crash at the next GetDesc). Under Wine the CRT heap and mimalloc were apart all along.
 //
 // sp649: the submit thread spent 8.4 ms a frame in operator new -> ucrtbase malloc, most of it waiting: Wine's process
 // heap has one lock, and the submit thread and the five recording workers allocate small objects all the time
@@ -12,7 +17,7 @@
 //
 // The choice is made once, at the first allocation, from the environment (no switch lookup: that allocates), and holds
 // for the life of the process, so every delete matches its new.
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 #include <cstddef>
@@ -21,6 +26,7 @@
 #include <mutex>
 #include <new>
 
+#include "os/process.h"
 #include "os/vm.h"
 #include <mimalloc.h>
 
@@ -36,9 +42,8 @@ Mode setup() {
     static std::once_flag once;
     static Mode chosen = Mode::crt;
     std::call_once(once, [] {
-        char value[8] = {};
-        const DWORD n = GetEnvironmentVariableA("BOOTYTRAP_MIMALLOC", value, sizeof(value));
-        if (n && value[0] == '0') return;
+        const char* value = std::getenv("BOOTYTRAP_MIMALLOC");  // the C runtime's, never this operator new
+        if (value && value[0] == '0') return;
         void* region = rt::os::vm::reserve(nullptr, kReserve + kAlign, {.top_down = true});
         if (!region) return;
         const auto start = (reinterpret_cast<std::uintptr_t>(region) + kAlign - 1) & ~(kAlign - 1);
@@ -66,7 +71,7 @@ inline void* allocate(std::size_t n) {
 }
 
 inline void* allocate_aligned(std::size_t n, std::size_t align) {
-    return mode() == Mode::mimalloc ? mi_malloc_aligned(n ? n : 1, align) : _aligned_malloc(n ? n : 1, align);
+    return mode() == Mode::mimalloc ? mi_malloc_aligned(n ? n : 1, align) : rt::os::aligned_alloc(n ? n : 1, align);
 }
 
 inline void release(void* p) noexcept {
@@ -78,7 +83,7 @@ inline void release(void* p) noexcept {
 inline void release_aligned(void* p) noexcept {
     if (!p) return;
     if (mode() == Mode::mimalloc) mi_free(p);
-    else _aligned_free(p);
+    else rt::os::aligned_free(p);
 }
 
 }  // namespace

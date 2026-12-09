@@ -595,6 +595,7 @@ elseif(NOT WIN32)
       DOWNLOAD_EXTRACT_TIMESTAMP TRUE
       SOURCE_SUBDIR headers-only)  # the headers alone: its own CMakeLists stays out of the build
     FetchContent_MakeAvailable(directx_headers)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)  # the patched d3d12.h and the generated COM stubs
     find_program(BOOTYTRAP_WIDL widl REQUIRED)
     find_path(BOOTYTRAP_WINE_IDL dxgi1_6.idl PATHS /usr/include/wine/windows REQUIRED)
     set(BOOTYTRAP_DXGI_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/dxgi-headers")
@@ -607,10 +608,20 @@ elseif(NOT WIN32)
         DEPENDS "${BOOTYTRAP_WINE_IDL}/${_idl}.idl" VERBATIM)
       list(APPEND _dxgi_headers "${BOOTYTRAP_DXGI_GENERATED}/${_idl}.h")
     endforeach()
-    add_custom_target(bootytrap_dxgi_headers DEPENDS ${_dxgi_headers})
+    # d3d12.h with its struct-returning methods in MSVC's convention (tools/patch_d3d12_struct_returns.py): the title
+    # calls GetDesc and the like that way, and clang outside Windows would take the return pointer first
+    set(BOOTYTRAP_D3D12_PATCHED "${CMAKE_CURRENT_BINARY_DIR}/directx-patched/d3d12.h")
+    add_custom_command(OUTPUT "${BOOTYTRAP_D3D12_PATCHED}"
+      COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/../tools/patch_d3d12_struct_returns.py"
+              "${directx_headers_SOURCE_DIR}/include/directx/d3d12.h" "${BOOTYTRAP_D3D12_PATCHED}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/patch_d3d12_struct_returns.py"
+              "${directx_headers_SOURCE_DIR}/include/directx/d3d12.h"
+      VERBATIM)
+    add_custom_target(bootytrap_dxgi_headers DEPENDS ${_dxgi_headers} "${BOOTYTRAP_D3D12_PATCHED}")
     add_library(bootytrap_win32 INTERFACE)
     target_include_directories(bootytrap_win32 INTERFACE
       "${CMAKE_CURRENT_SOURCE_DIR}/os/native/include"
+      "${CMAKE_CURRENT_BINARY_DIR}/directx-patched"
       "${directx_headers_SOURCE_DIR}/include/directx"
       "${directx_headers_SOURCE_DIR}/include/dxguids"
       "${BOOTYTRAP_DXGI_GENERATED}")
@@ -644,6 +655,21 @@ elseif(NOT WIN32)
       DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
     FetchContent_MakeAvailable(bootytrap_libdeflate)
     target_link_libraries(bootytrap PRIVATE libdeflate::libdeflate_static)
+    # mimalloc for the runtime's operator new (core/runtime_allocator.cpp), the release the Windows build pins: the
+    # title's XMemAlloc blocks stay on glibc's heap, apart from the runtime's objects, as under Wine
+    enable_language(C)
+    FetchContent_Declare(bootytrap_mimalloc
+      URL https://github.com/microsoft/mimalloc/archive/refs/tags/v2.1.7.tar.gz
+      URL_HASH SHA256=0eed39319f139afde8515010ff59baf24de9e47ea316a315398e8027d198202d
+      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      SOURCE_SUBDIR no-cmake)
+    FetchContent_MakeAvailable(bootytrap_mimalloc)
+    add_library(bootytrap_mimalloc STATIC ${bootytrap_mimalloc_SOURCE_DIR}/src/static.c)
+    target_include_directories(bootytrap_mimalloc PUBLIC ${bootytrap_mimalloc_SOURCE_DIR}/include)
+    target_compile_definitions(bootytrap_mimalloc PRIVATE MI_DEBUG=0 NDEBUG)
+    target_compile_options(bootytrap_mimalloc PRIVATE -w)
+    target_sources(bootytrap PRIVATE core/runtime_allocator.cpp)
+    target_link_libraries(bootytrap PRIVATE bootytrap_mimalloc)
     find_library(BOOTYTRAP_LIBURING uring REQUIRED)
     find_path(BOOTYTRAP_LIBURING_INCLUDE liburing.h REQUIRED)
     target_include_directories(bootytrap PRIVATE ${BOOTYTRAP_LIBURING_INCLUDE})
@@ -1747,8 +1773,9 @@ if(TARGET Vulkan::Headers)
   set(_stubs_header)
   set(_stubs_header_ok TRUE)
   if(BOOTYTRAP_NATIVE)
-    # Natively the stubs come from DirectX-Headers' d3d12.h, the header the layer compiles against (same output).
-    set(BOOTYTRAP_D3D12_HEADER "${directx_headers_SOURCE_DIR}/include/directx/d3d12.h")
+    # Natively the stubs come from the patched d3d12.h the layer compiles against (its struct-return blocks select the
+    # explicit form there).
+    set(BOOTYTRAP_D3D12_HEADER "${BOOTYTRAP_D3D12_PATCHED}")
     set(_stubs_header --header "${BOOTYTRAP_D3D12_HEADER}")
   elseif(TARGET bootytrap_tls_host AND CMAKE_CROSSCOMPILING)
     find_file(BOOTYTRAP_D3D12_HEADER d3d12.h)

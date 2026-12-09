@@ -171,5 +171,25 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
        `--self-test-os` round-trips a 1.2 signature through our writer and the parser the Vulkan device reads with.
        The native run then creates ~580 command lists and sets its frame interval, then goes quiet at 0.2 s
        (`runs/run-native.sh` now ends a hung run with SIGABRT, so it leaves a core with every thread's stack).
+     - Native fixes after 6c-9, found run by run (step6c9n2..n8, step6c9g2):
+       - `run-native.sh` gives native runs what `run-game.sh` gives Wine runs: the patched RADV and libdrm,
+         `RADV_DEBUG=nofmask`, the game's Mesa cache, the switches (shaders, capture folder, ...), the shared overlay,
+         the memory cap and the VRAM guard (its match pattern is now `GUARD_MATCH`).
+       - Hand-built vtables the title calls (the XG texture computer, `diag_flow`'s wrappers) had no Win64 convention:
+         `RT_CALLBACK`, and the XG vtable is a typed array so natively a method without it does not compile. Eight
+         more such functions are in the title hooks (pad output, RPF replace, file watch, wait census): fixed with them.
+       - Struct-returning COM methods: the MSVC-compiled title passes `this` then a hidden return pointer (every
+         struct, 8-byte ones too); clang outside Windows takes the pointer first, so `Resource::GetDesc` wrote its
+         description over the resource (caught with a hardware watchpoint, `runs/gdb-native.sh`). d3d12.h is copied
+         at build time with its explicit `T* Name(T* RetVal, ...)` form selected (`tools/patch_d3d12_struct_returns.py`,
+         `RT_EXPLICIT_STRUCT_RETURNS`) plus by-value wrappers; our implementations use `RT_STRUCT_METHOD`.
+       - The runtime's `operator new` is on mimalloc natively too, as under Wine: the title's XMemAlloc blocks and
+         the runtime's objects no longer share glibc's heap.
+       - `XPersistentLocalStorageGetPath` ends with a separator (the title appends its folder names straight after
+         it; also wrong under Wine); the exit shims log who ended the run; `errors.log` joins with the platform's
+         separator.
+       - step6c9n8: two swapchains on the Wayland window, three frames presented, the first submits, then
+         `AcpHal.dll!ApuCreateHeap` (audio) stops the run. It also faulted the GPU once (SQC data, a gfx ring reset):
+         natively title memory reaches the GPU by copies, without slabs; to look at once audio is in.
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

@@ -760,7 +760,7 @@ Device::~Device() {
     if (owned_.instance) owned_.destroy_instance(owned_.instance, nullptr);
 }
 
-D3D12_HEAP_PROPERTIES STDMETHODCALLTYPE Device::GetCustomHeapProperties(UINT node_mask, D3D12_HEAP_TYPE type) {
+D3D12_HEAP_PROPERTIES Device::GetCustomHeapProperties_value(UINT node_mask, D3D12_HEAP_TYPE type) {
     D3D12_HEAP_PROPERTIES properties{};
     properties.CreationNodeMask = properties.VisibleNodeMask = 1;
     if (node_mask > 1) {

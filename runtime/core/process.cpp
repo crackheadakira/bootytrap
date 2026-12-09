@@ -81,7 +81,10 @@ std::string narrow(const rt::os::wstring& w) {
     return rt::os::ansi(rt::os::wstring_view(w.c_str()));
 }
 
-[[noreturn]] void end_run(int code) {
+// `how` and `caller` name the way out in the log (the title's exit(), ExitProcess, ...; its return address).
+[[noreturn]] void end_run(int code, const char* how = "the run ended", const void* caller = nullptr) {
+    BT_INFO_FIRST(1, "process", "%s with code %d%s%s\n", how, code, caller ? ", called from " : "",
+                  caller ? rt::shims::module_offset(reinterpret_cast<std::uint64_t>(caller)).c_str() : "");
     // Read before signalling: once g_done is set, run_entry can return and clear g_running while the host is still
     // finishing the run (main.cpp's "game exited" line and cleanup), which this thread must not cut short.
     const bool running = g_running;
@@ -159,12 +162,12 @@ bool take_exit_lock() {
 // exit(): the game's handlers and static destructors, then the end of the run.
 void RT_CALLBACK game_exit(int code) {
     if (take_exit_lock()) run_atexit_handlers();
-    end_run(code);
+    end_run(code, "the title called exit()", _ReturnAddress());
 }
 // _exit(), _Exit(), quick_exit(): the end of the run without the atexit handlers.
 void RT_CALLBACK game_quick_exit(int code) {
     take_exit_lock();
-    end_run(code);
+    end_run(code, "the title called _exit()/quick_exit()", _ReturnAddress());
 }
 // _cexit() runs the handlers and flushes the streams, then returns; _c_exit() only returns.
 void RT_CALLBACK game_cexit() {
@@ -172,7 +175,9 @@ void RT_CALLBACK game_cexit() {
     std::fflush(nullptr);
 }
 void RT_CALLBACK game_c_exit() {}
-void __stdcall game_exit_process(UINT code) { end_run(static_cast<int>(code)); }
+void __stdcall game_exit_process(UINT code) {
+    end_run(static_cast<int>(code), "the title called ExitProcess", _ReturnAddress());
+}
 void RT_CALLBACK game_abort() {
     BT_INFO("process", "the game called abort()\n");
     // The game's signal() import is not shimmed: its handler goes into the host CRT's process-wide table, which
@@ -186,7 +191,7 @@ void RT_CALLBACK game_abort() {
         if (previous != SIG_DFL && previous != SIG_IGN) std::raise(SIGABRT);
     }
 #endif
-    end_run(3);  // the CRT's abort exit code
+    end_run(3, "the title called abort()", _ReturnAddress());  // the CRT's abort exit code
 }
 
 // ---- arguments
@@ -363,7 +368,7 @@ int run_entry(void* entry, size_t stack_bytes) {
 }
 #endif
 
-void exit_run(int code) { end_run(code); }
+void exit_run(int code) { end_run(code, "the runtime ended the run", _ReturnAddress()); }
 
 }  // namespace rt::process
 

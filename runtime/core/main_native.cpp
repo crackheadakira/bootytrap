@@ -19,6 +19,7 @@
 #include <string>
 
 #include "core/shims.h"
+#include "d3d12/com/d3d12_com_object.h"
 #include "d3d12/com/root_signature.h"
 #include "d3d12/xs/d3d12_xs_rootsig.h"
 #include "core/process_shim.h"
@@ -29,6 +30,7 @@
 #include "os/io_ring.h"
 #include "os/clock.h"
 #include "os/fault.h"
+#include <mimalloc.h>
 #include "os/vm.h"
 
 extern "C" {
@@ -45,6 +47,25 @@ namespace {
 
 // The host's callback: the registry's address for `dll!name` (`dll` comes lower-case), or null.
 const void* find_shim(const char* dll, const char* name) { return rt::shims::find(dll, name); }
+
+// A descriptor heap with only what the struct-return check below needs: GetDesc and the two handles, the D3D12
+// methods the title calls with MSVC's struct-return convention (RT_STRUCT_METHOD, d3d12_com_object.h).
+class TestHeap final : public ID3D12DescriptorHeap {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** out) override { return *out = nullptr, E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_NOTIMPL; }
+    RT_STRUCT_METHOD(D3D12_DESCRIPTOR_HEAP_DESC, GetDesc, (), ()) {
+        return {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 1};
+    }
+    RT_STRUCT_METHOD(D3D12_CPU_DESCRIPTOR_HANDLE, GetCPUDescriptorHandleForHeapStart, (), ()) { return {0x1234}; }
+    RT_STRUCT_METHOD(D3D12_GPU_DESCRIPTOR_HANDLE, GetGPUDescriptorHandleForHeapStart, (), ()) { return {0x5678}; }
+};
 
 int self_test_os() {
     namespace vm = rt::os::vm;
@@ -99,6 +120,28 @@ int self_test_os() {
     }
     void* frames[8];
     check("stack capture", rt::os::unwind::capture(0, frames, 8) > 0);
+    {
+        // A struct-returning method called as the MSVC-compiled title calls it: through its vtable slot, `this` in
+        // RCX and the return pointer in RDX (8 bytes included). Natively, by value, clang swapped the two (step6c9g2)
+        TestHeap heap;
+        void** const vtable = *reinterpret_cast<void***>(&heap);
+        using DescFn = D3D12_DESCRIPTOR_HEAP_DESC*(__attribute__((ms_abi))*)(void*, D3D12_DESCRIPTOR_HEAP_DESC*);
+        using CpuFn = D3D12_CPU_DESCRIPTOR_HANDLE*(__attribute__((ms_abi))*)(void*, D3D12_CPU_DESCRIPTOR_HANDLE*);
+        D3D12_DESCRIPTOR_HEAP_DESC desc{};
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+        const auto* got = reinterpret_cast<DescFn>(vtable[8])(&heap, &desc);  // slot 8 GetDesc, 9 the CPU handle
+        reinterpret_cast<CpuFn>(vtable[9])(&heap, &cpu);
+        check("struct returns in MSVC's order: GetDesc fills the caller's buffer",
+              got == &desc && desc.NumDescriptors == 2048 && *reinterpret_cast<void***>(&heap) == vtable);
+        check("  an 8-byte one too (GetCPUDescriptorHandleForHeapStart)", cpu.ptr == 0x1234);
+        check("  and the by-value form the runtime calls", heap.GetDesc().NumDescriptors == 2048);
+    }
+    {
+        // The runtime's objects on mimalloc, apart from the title's XMemAlloc blocks on glibc's heap
+        auto* object = new int(7);
+        check("operator new is mimalloc's (core/runtime_allocator.cpp)", mi_is_in_heap_region(object));
+        delete object;
+    }
 
     // DirectStorage's reads: a Reader at offsets, io_uring, and the case lookup GAME: paths go through
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "bootytrap-self-test";

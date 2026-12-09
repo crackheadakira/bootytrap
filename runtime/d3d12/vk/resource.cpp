@@ -1261,7 +1261,7 @@ HRESULT Resource::create_texture(const Format& format, const std::vector<VkForma
     return S_OK;
 }
 
-D3D12_RESOURCE_DESC STDMETHODCALLTYPE Resource::GetDesc() {
+D3D12_RESOURCE_DESC Resource::GetDesc_value() {
     D3D12_RESOURCE_DESC desc = desc_;
     if (!desc.Alignment) {
         desc.Alignment = (desc.SampleDesc.Count > 1 && !is_tiled_layout(desc.Layout))

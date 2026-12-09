@@ -412,14 +412,7 @@ public:
         if (registry_) registry_->mark_delete_on_destroy(store_);
     }
 
-#if defined(_MSC_VER) || !defined(_WIN32)
-    D3D12_SHADER_CACHE_SESSION_DESC STDMETHODCALLTYPE GetDesc() override { return desc_; }
-#else
-    D3D12_SHADER_CACHE_SESSION_DESC* STDMETHODCALLTYPE GetDesc(D3D12_SHADER_CACHE_SESSION_DESC* out) override {
-        *out = desc_;
-        return out;
-    }
-#endif
+    RT_STRUCT_METHOD(D3D12_SHADER_CACHE_SESSION_DESC, GetDesc, (), ()) { return desc_; }
 
 private:
     D3D12_SHADER_CACHE_SESSION_DESC desc_{};
