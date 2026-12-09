@@ -69,7 +69,11 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override {
         if (removed_.load(std::memory_order_acquire)) return DXGI_ERROR_DEVICE_REMOVED;
-        return (state_.context && state_.context->is_device_lost()) ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
+        if (!state_.context || !state_.context->is_device_lost()) return S_OK;
+        // The title answers a removed device with a debug break (FUN_144e9b660 -> game+0x2474606): the device-loss
+        // report (running or not yet started) finishes first, or its hang dump is cut off (test8)
+        bootytrap::gpu_markers::report();
+        return DXGI_ERROR_DEVICE_REMOVED;
     }
 
     // Residency and power (D3D-33, docs/d3d12_vulkan.md section 4.1). Vulkan has no residency API: memory from
