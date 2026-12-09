@@ -1335,47 +1335,60 @@ fn unspill(
     moves
 }
 
-/// The scalar operands of decoded fields (destinations and sources), for renaming.
-fn scalar_operands(fields: &mut Fields) -> Vec<&mut Operand> {
-    let mut out: Vec<&mut Operand> = Vec::new();
+/// The scalar operands of decoded fields, (destinations, sources), for renaming. An SMEM load's data is its
+/// destination (the scalar stores have no other scalar operand to confuse it with).
+fn scalar_operands(fields: &mut Fields) -> (Vec<&mut Operand>, Vec<&mut Operand>) {
+    let (mut dst, mut src): (Vec<&mut Operand>, Vec<&mut Operand>) = (Vec::new(), Vec::new());
     match fields {
-        Fields::Sop { dst, src, .. } => {
-            out.extend(dst.iter_mut());
-            out.extend(src.iter_mut());
+        Fields::Sop { dst: d, src: s, .. } => {
+            dst.extend(d.iter_mut());
+            src.extend(s.iter_mut());
         }
         Fields::Smem { data, base, soffset, .. } => {
-            out.extend(data.iter_mut());
-            out.push(base);
-            out.push(soffset);
+            dst.extend(data.iter_mut());
+            src.push(base);
+            src.push(soffset);
         }
         Fields::Valu(v) => {
-            out.extend(v.dst.iter_mut());
-            out.extend(v.carry.iter_mut());
-            out.extend(v.src.iter_mut());
+            dst.extend(v.dst.iter_mut());
+            dst.extend(v.carry.iter_mut());
+            src.extend(v.src.iter_mut());
         }
         Fields::Buffer { rsrc, soffset, .. } => {
-            out.push(rsrc);
-            out.push(soffset);
+            src.push(rsrc);
+            src.push(soffset);
         }
         Fields::Image { rsrc, sampler, .. } => {
-            out.push(rsrc);
-            out.extend(sampler.iter_mut());
+            src.push(rsrc);
+            src.extend(sampler.iter_mut());
         }
-        Fields::Flat { saddr, .. } => out.extend(saddr.iter_mut()),
+        Fields::Flat { saddr, .. } => src.extend(saddr.iter_mut()),
         _ => {}
     }
-    out.retain(|op| matches!(op, Operand::Scalar { .. }));
-    out
+    dst.retain(|op| matches!(op, Operand::Scalar { .. }));
+    src.retain(|op| matches!(op, Operand::Scalar { .. }));
+    (dst, src)
 }
 
-/// Renames the scalar operands of `fields` by `map` (machine code, per-lane code), dword by dword: a range keeps its
-/// first code's new code and its length (`waterfalls` gives a range consecutive codes).
-fn rename_scalars(fields: &mut Fields, map: &[(u8, u8)]) {
-    for op in scalar_operands(fields) {
-        if let Operand::Scalar { code, .. } = op
-            && let Some(&(_, to)) = map.iter().find(|m| m.0 == *code)
-        {
-            *code = to;
+/// A waterfall instruction's renames, (machine code, per-lane code) per range: its sources' and its destinations'
+/// apart, as one range may be read and written with different per-lane codes (`s_load_dwordx4 s[16:19], s[16:17]`).
+#[derive(Debug, Clone, Default)]
+struct LaneRenames {
+    src: Vec<(u8, u8)>,
+    dst: Vec<(u8, u8)>,
+}
+
+/// Renames the scalar operands of `fields` (each range by its first code; `waterfalls` gives ranges consecutive
+/// per-lane codes).
+fn rename_scalars(fields: &mut Fields, map: &LaneRenames) {
+    let (dst, src) = scalar_operands(fields);
+    for (ops, m) in [(dst, &map.dst), (src, &map.src)] {
+        for op in ops {
+            if let Operand::Scalar { code, .. } = op
+                && let Some(&(_, to)) = m.iter().find(|r| r.0 == *code)
+            {
+                *code = to;
+            }
         }
     }
 }
@@ -1398,12 +1411,16 @@ fn waterfalls(
     lanes: u8,
     vgprs: u16,
     m0_max: &HashMap<usize, u8>,
-) -> Vec<(usize, Vec<(u8, u8)>)> {
+) -> Vec<(usize, LaneRenames)> {
     const NOP: u32 = 0xBF80_0000;
+    // RDNA2SPIRV_NO_WATERFALLS=1: the loops as they are, for comparison
+    if std::env::var_os("RDNA2SPIRV_NO_WATERFALLS").is_some() {
+        return Vec::new();
+    }
     let names: Vec<&str> = list.iter().map(|i| i.name().unwrap_or("")).collect();
     let wrexec = if wave64 { "s_andn2_wrexec_b64" } else { "s_andn2_wrexec_b32" };
     let debug = std::env::var_os("RDNA2SPIRV_WATERFALL_DEBUG").is_some();
-    let mut out: Vec<(usize, Vec<(u8, u8)>)> = Vec::new();
+    let mut out: Vec<(usize, LaneRenames)> = Vec::new();
     let mut nops: Vec<usize> = Vec::new();
     let mut ands: Vec<(usize, u8)> = Vec::new();
     'loops: for b in 1..list.len() {
@@ -1477,7 +1494,7 @@ fn waterfalls(
         let mut lane: HashMap<u8, u8> = HashMap::default();
         let mut scc = false;
         let mut next = LANE_SCALARS;
-        let mut renames: Vec<(usize, Vec<(u8, u8)>)> = Vec::new();
+        let mut renames: Vec<(usize, LaneRenames)> = Vec::new();
         for i in h..w {
             if pairs.iter().any(|p| p.1 == i) {
                 continue;
@@ -1490,7 +1507,7 @@ fn waterfalls(
                     next += 1;
                     next - 1
                 });
-                renames.push((i, vec![(p.2, to)]));
+                renames.push((i, LaneRenames { src: Vec::new(), dst: vec![(p.2, to)] }));
                 continue;
             }
             let (fields, reads, writes) = fx(i);
@@ -1512,9 +1529,9 @@ fn waterfalls(
                 continue;
             }
             // Scalars of both kinds under one code, or a per-lane value into EXEC, VCC or M0: leave the loop
-            let mut map: Vec<(u8, u8)> = Vec::new();
+            let mut map = LaneRenames::default();
             let mut fields = fields.clone();
-            let ops = scalar_operands(&mut fields);
+            let (dst_ops, src_ops) = scalar_operands(&mut fields);
             let mut dst_codes: Vec<u8> = Vec::new();
             for (r, _) in writes {
                 match r {
@@ -1532,11 +1549,8 @@ fn waterfalls(
                 }
             }
             // sources: every dword of a range per lane, in consecutive codes, or none
-            for op in &ops {
+            for op in &src_ops {
                 let Operand::Scalar { code, dwords } = **op else { continue };
-                if dst_codes.contains(&code) {
-                    continue;
-                }
                 let mapped: Vec<Option<u8>> = (code..code + dwords).map(|c| lane.get(&c).copied()).collect();
                 if mapped.iter().all(Option::is_none) {
                     continue;
@@ -1545,13 +1559,13 @@ fn waterfalls(
                 if mapped.iter().enumerate().any(|(k, m)| *m != Some(first + k as u8)) {
                     continue 'loops;
                 }
-                map.push((code, first));
+                map.src.push((code, first));
             }
             // destinations: kept codes when the range already has them, consecutive new ones otherwise
-            for op in &ops {
+            for op in &dst_ops {
                 let Operand::Scalar { code, dwords } = **op else { continue };
-                if !dst_codes.contains(&code) || map.iter().any(|m| m.0 == code) {
-                    continue;
+                if code >= VCC {
+                    continue 'loops;
                 }
                 let kept: Vec<Option<u8>> = (code..code + dwords).map(|c| lane.get(&c).copied()).collect();
                 let first = match kept[0] {
@@ -1567,7 +1581,7 @@ fn waterfalls(
                 for k in 0..dwords {
                     lane.insert(code + k, first + k);
                 }
-                map.push((code, first));
+                map.dst.push((code, first));
             }
             scc = writes.iter().any(|(r, _)| *r == Reg::Scc);
             renames.push((i, map));
