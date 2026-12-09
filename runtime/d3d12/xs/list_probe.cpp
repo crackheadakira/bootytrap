@@ -507,7 +507,16 @@ void record(unsigned slot, const Probe* self, const std::uint64_t (&a)[8], const
                      static_cast<unsigned long long>(a[4]), static_cast<unsigned long long>(a[5]),
                      static_cast<unsigned long long>(a[6]), static_cast<unsigned long long>(a[7]));
     }
-    if (total % 4096 == 0) print_summary("periodic");
+    // Every 10 s (it was every 4096 calls: about every 2 ms in game, each flushing stderr from a recording thread)
+    if (total % 4096 == 0) {
+        static std::atomic<std::int64_t> last{0};
+        const std::int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
+        std::int64_t seen = last.load(std::memory_order_relaxed);
+        if (now - seen >= 10'000 && last.compare_exchange_strong(seen, now, std::memory_order_relaxed))
+            print_summary("periodic");
+    }
     if (n == 1 && slot > 2 && mode() == Mode::stop) {
         print_summary("stop at a new slot");
         rt::os::terminate_process(kStopExitCode);
