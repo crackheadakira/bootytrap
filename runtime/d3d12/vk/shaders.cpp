@@ -472,11 +472,7 @@ ModuleFacts module_facts(const bootytrap::ShaderLibrary& library, const bootytra
 // BOOTYTRAP_SHADERS, else the folder shader_path.txt beside the executable names (the launcher writes an absolute Unix
 // path there; under Wine it is turned into the prefix's DOS path).
 std::filesystem::path configured_shader_directory() {
-#if defined(_WIN32)
-    if (const auto dir = sw::wide(sw::SHADERS)) return std::filesystem::path(*dir);
-#else
-    if (sw::is_set(sw::SHADERS)) return std::filesystem::path(sw::get(sw::SHADERS));
-#endif
+    if (const auto dir = sw::path(sw::SHADERS)) return *dir;
     const std::filesystem::path exe = rt::os::executable_path();
     if (exe.empty()) return {};
     std::ifstream file(exe.parent_path() / "shader_path.txt", std::ios::binary);

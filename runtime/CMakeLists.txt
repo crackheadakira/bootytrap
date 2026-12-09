@@ -172,7 +172,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     diag/wait_census.cpp
     core/pe_loader.cpp
     platform/registry.cpp core/shims.cpp
-    platform/file_system.cpp
+    platform/file_system.cpp platform/game_paths.cpp
     platform/winhttp_offline.cpp
     memory/xmem.cpp
     memory/stream_pager.cpp
@@ -361,7 +361,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   # Console paths (GAME:) and the write overlay: the file shims resolved through the registry, over temporary folders.
   add_executable(file_system_test
     test/file_system_test.cpp
-    platform/file_system.cpp
+    platform/file_system.cpp platform/game_paths.cpp
     platform/registry.cpp core/shims.cpp
   )
   target_include_directories(file_system_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -375,7 +375,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
   add_executable(dstorage_test
     test/dstorage_test.cpp
     platform/dstorage.cpp
-    platform/file_system.cpp
+    platform/file_system.cpp platform/game_paths.cpp
     platform/registry.cpp core/shims.cpp
   )
   target_include_directories(dstorage_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -432,7 +432,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/xgameruntime_offline.cpp
     core/library_loader.cpp
     platform/registry.cpp core/shims.cpp
-    platform/file_system.cpp
+    platform/file_system.cpp platform/game_paths.cpp
   )
   target_include_directories(xgameruntime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xgameruntime_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -450,7 +450,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/xgameruntime_offline.cpp
     core/library_loader.cpp
     platform/registry.cpp core/shims.cpp
-    platform/file_system.cpp
+    platform/file_system.cpp platform/game_paths.cpp
   )
   target_include_directories(xgameruntime_user_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xgameruntime_user_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -468,7 +468,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/xgameruntime_offline.cpp
     core/library_loader.cpp
     platform/registry.cpp core/shims.cpp
-    platform/file_system.cpp
+    platform/file_system.cpp platform/game_paths.cpp
   )
   target_include_directories(xgameruntime_gamesave_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xgameruntime_gamesave_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -486,7 +486,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/xgameruntime_offline.cpp
     core/library_loader.cpp
     platform/registry.cpp core/shims.cpp
-    platform/file_system.cpp
+    platform/file_system.cpp platform/game_paths.cpp
   )
   target_include_directories(xgameruntime_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xgameruntime_store_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -504,7 +504,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     platform/xgameruntime_offline.cpp
     core/library_loader.cpp
     platform/registry.cpp core/shims.cpp
-    platform/file_system.cpp
+    platform/file_system.cpp platform/game_paths.cpp
   )
   target_include_directories(xgameruntime_offline_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(xgameruntime_offline_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -619,7 +619,10 @@ elseif(NOT WIN32)
     # AVX2, as the console's Zen 2 has (/arch:AVX2 on Windows), and frame pointers for perf.
     add_compile_options(-march=x86-64-v3 $<$<BOOL:${BOOTYTRAP_FRAME_POINTERS}>:-fno-omit-frame-pointer>)
     add_executable(bootytrap core/main_native.cpp core/shims.cpp platform/registry.cpp os/native/headers.cpp
-                   os/native/fault.cpp memory/xmem.cpp d3d12/xs/d3d12_xs.cpp d3d12/xs/xg_xs.cpp)
+                   os/native/fault.cpp memory/xmem.cpp d3d12/xs/d3d12_xs.cpp d3d12/xs/xg_xs.cpp
+                   core/library_loader.cpp platform/xgameruntime.cpp platform/xgameruntime_user.cpp
+                   platform/xgameruntime_gamesave.cpp platform/xgameruntime_store.cpp platform/xgameruntime_offline.cpp
+                   platform/game_paths.cpp diag/diag_flow.cpp)
     target_include_directories(bootytrap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(bootytrap PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(bootytrap PRIVATE bootytrap_host bootytrap_win32)
@@ -628,6 +631,21 @@ elseif(NOT WIN32)
     add_library(bootytrap_d3d12_xs_rootsig STATIC d3d12/xs/d3d12_xs_rootsig.cpp)
     target_link_libraries(bootytrap_d3d12_xs_rootsig PRIVATE bootytrap_win32)
     target_link_libraries(bootytrap PRIVATE bootytrap_d3d12_xs_rootsig)
+    # The task queue's Win32 sources, on larp-win32-linux's kernel32 (platform/xtaskqueue/pch.h)
+    set(XTASKQUEUE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/xtaskqueue)
+    add_library(bootytrap_xtaskqueue STATIC
+      ${XTASKQUEUE_DIR}/Source/Task/TaskQueue.cpp
+      ${XTASKQUEUE_DIR}/Source/Task/AsyncLib.cpp
+      ${XTASKQUEUE_DIR}/Source/Task/ThreadPool_win32.cpp
+      ${XTASKQUEUE_DIR}/Source/Task/WaitTimer_win32.cpp)
+    target_include_directories(bootytrap_xtaskqueue
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/platform/xtaskqueue ${XTASKQUEUE_DIR}/Source/Task
+              ${XTASKQUEUE_DIR}/Source/Common
+      PUBLIC ${XTASKQUEUE_DIR}/Include)
+    target_compile_definitions(bootytrap_xtaskqueue PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(bootytrap_xtaskqueue PRIVATE -w)  # third-party code: its own warning level
+    target_link_libraries(bootytrap_xtaskqueue PUBLIC bootytrap_win32)
+    target_link_libraries(bootytrap PRIVATE bootytrap_xtaskqueue)
   else()
     message(STATUS "bootytrap is built for Windows (run under Wine); -DBOOTYTRAP_NATIVE=ON builds the native one")
   endif()

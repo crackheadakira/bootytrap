@@ -2,7 +2,8 @@
 // Natively, the Win32 functions the os/ backends are written against (os/vm.h, os/fault.h), served by
 // larp-win32-linux: the same implementation the title's own imports of them bind to, so the runtime and the title see
 // one set of regions, one handler chain and one unwinder. The host crate looks them up by name (bt_host_win32,
-// runtime/host). Only the os/ backends pull this namespace in; the rest of the runtime calls os/, never these.
+// runtime/host). Only the os/ backends and the vendored task queue (platform/xtaskqueue/pch.h, whose pool threads
+// must be larp threads to run title callbacks) pull this namespace in; the rest of the runtime calls os/.
 
 #include "os/win32_types.h"
 
@@ -67,6 +68,54 @@ RT_LARP_FN("kernel32.dll", BOOL, RtlAddFunctionTable, 0, (PRUNTIME_FUNCTION t, D
 RT_LARP_FN("kernel32.dll", BOOL, RtlDeleteFunctionTable, 0, (PRUNTIME_FUNCTION t), (t))
 RT_LARP_FN("kernel32.dll", WORD, RtlCaptureStackBackTrace, 0, (DWORD skip, DWORD n, PVOID* out, PDWORD hash),
            (skip, n, out, hash))
+
+// The task queue (third_party/xtaskqueue): thread pool, handles and waits
+RT_LARP_FN("kernel32.dll", BOOL, DuplicateHandle, 0,
+           (HANDLE sp, HANDLE h, HANDLE tp, HANDLE* out, DWORD access, BOOL inherit, DWORD options),
+           (sp, h, tp, out, access, inherit, options))
+RT_LARP_FN("kernel32.dll", void, GetCurrentThreadStackLimits, , (PULONG_PTR low, PULONG_PTR high), (low, high))
+RT_LARP_FN("kernel32.dll", ULONGLONG, GetTickCount64, 0, (), ())
+RT_LARP_FN("kernel32.dll", DWORD, WaitForMultipleObjects, WAIT_FAILED,
+           (DWORD n, const HANDLE* handles, BOOL all, DWORD ms), (n, handles, all, ms))
+RT_LARP_FN("kernel32.dll", PTP_WORK, CreateThreadpoolWork, nullptr,
+           (PTP_WORK_CALLBACK fn, PVOID context, PTP_CALLBACK_ENVIRON env), (fn, context, env))
+RT_LARP_FN("kernel32.dll", void, SubmitThreadpoolWork, , (PTP_WORK w), (w))
+RT_LARP_FN("kernel32.dll", void, WaitForThreadpoolWorkCallbacks, , (PTP_WORK w, BOOL cancel), (w, cancel))
+RT_LARP_FN("kernel32.dll", void, CloseThreadpoolWork, , (PTP_WORK w), (w))
+RT_LARP_FN("kernel32.dll", PTP_TIMER, CreateThreadpoolTimer, nullptr,
+           (PTP_TIMER_CALLBACK fn, PVOID context, PTP_CALLBACK_ENVIRON env), (fn, context, env))
+RT_LARP_FN("kernel32.dll", void, SetThreadpoolTimer, , (PTP_TIMER t, PFILETIME due, DWORD period, DWORD window),
+           (t, due, period, window))
+RT_LARP_FN("kernel32.dll", void, WaitForThreadpoolTimerCallbacks, , (PTP_TIMER t, BOOL cancel), (t, cancel))
+RT_LARP_FN("kernel32.dll", void, CloseThreadpoolTimer, , (PTP_TIMER t), (t))
+RT_LARP_FN("kernel32.dll", PTP_WAIT, CreateThreadpoolWait, nullptr,
+           (PTP_WAIT_CALLBACK fn, PVOID context, PTP_CALLBACK_ENVIRON env), (fn, context, env))
+RT_LARP_FN("kernel32.dll", void, SetThreadpoolWait, , (PTP_WAIT w, HANDLE h, PFILETIME timeout), (w, h, timeout))
+RT_LARP_FN("kernel32.dll", void, WaitForThreadpoolWaitCallbacks, , (PTP_WAIT w, BOOL cancel), (w, cancel))
+RT_LARP_FN("kernel32.dll", void, CloseThreadpoolWait, , (PTP_WAIT w), (w))
+RT_LARP_FN("kernel32.dll", void, DisassociateCurrentThreadFromCallback, , (PTP_CALLBACK_INSTANCE i), (i))
+RT_LARP_FN("kernel32.dll", BOOL, CallbackMayRunLong, 0, (PTP_CALLBACK_INSTANCE i), (i))
+
+// The run-time loader and the registry the shims forward to (os/win32_host.h)
+RT_LARP_FN("kernel32.dll", HMODULE, LoadLibraryA, nullptr, (LPCSTR name), (name))
+RT_LARP_FN("kernel32.dll", HMODULE, LoadLibraryW, nullptr, (LPCWSTR name), (name))
+RT_LARP_FN("kernel32.dll", HMODULE, LoadLibraryExA, nullptr, (LPCSTR name, HANDLE file, DWORD flags),
+           (name, file, flags))
+RT_LARP_FN("kernel32.dll", HMODULE, LoadLibraryExW, nullptr, (LPCWSTR name, HANDLE file, DWORD flags),
+           (name, file, flags))
+RT_LARP_FN("kernel32.dll", HMODULE, GetModuleHandleA, nullptr, (LPCSTR name), (name))
+RT_LARP_FN("kernel32.dll", HMODULE, GetModuleHandleW, nullptr, (LPCWSTR name), (name))
+RT_LARP_FN("kernel32.dll", FARPROC, GetProcAddress, nullptr, (HMODULE module, LPCSTR name), (module, name))
+RT_LARP_FN("kernel32.dll", BOOL, FreeLibrary, 0, (HMODULE module), (module))
+RT_LARP_FN("kernel32.dll", BOOL, DisableThreadLibraryCalls, 0, (HMODULE module), (module))
+RT_LARP_FN("kernel32.dll", DWORD, GetModuleFileNameW, 0, (HMODULE module, LPWSTR path, DWORD size),
+           (module, path, size))
+RT_LARP_FN("advapi32.dll", LSTATUS, RegOpenKeyW, ERROR_FILE_NOT_FOUND, (HKEY root, LPCWSTR subkey, PHKEY out),
+           (root, subkey, out))
+RT_LARP_FN("advapi32.dll", LSTATUS, RegQueryValueExW, ERROR_FILE_NOT_FOUND,
+           (HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE data, LPDWORD size),
+           (key, name, reserved, type, data, size))
+RT_LARP_FN("advapi32.dll", LSTATUS, RegCloseKey, ERROR_INVALID_PARAMETER, (HKEY key), (key))
 
 #undef RT_LARP_FN
 

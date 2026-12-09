@@ -365,7 +365,7 @@ TaskQueuePortImpl::~TaskQueuePortImpl()
     EraseQueue(m_queueList.get());
     EraseQueue(m_pendingList.get());
 
-#ifdef _WIN32
+#if XTQ_WIN32
     // The last port release precludes new pins. Finish any native
     // callbacks that entered before TryAddRef began refusing them.
     while (!m_waits.empty())
@@ -376,7 +376,7 @@ TaskQueuePortImpl::~TaskQueuePortImpl()
 
     m_threadPool.Terminate();
 
-#ifdef _WIN32
+#if XTQ_WIN32
     if (m_queueEvent) CloseHandle(m_queueEvent);
 #endif
 
@@ -429,7 +429,7 @@ HRESULT TaskQueuePortImpl::Initialize(
         pthis->Release(); // May destroy the port and its timer.
     }));
 
-#ifdef _WIN32
+#if XTQ_WIN32
     HANDLE evt = CreateEvent(nullptr, FALSE, FALSE, nullptr);
     RETURN_LAST_ERROR_IF_NULL(evt);
     m_queueEvent = evt;
@@ -543,7 +543,7 @@ HRESULT TaskQueuePortImpl::RegisterWaitWithToken(ITaskQueuePortContext* portCont
     RETURN_HR_IF(E_POINTER, token == nullptr);
     RETURN_IF_FAILED(VerifyNotTerminated(portContext));
 
-#ifdef _WIN32
+#if XTQ_WIN32
     referenced_ptr<WaitRegistration> reg(new (std::nothrow) WaitRegistration);
     RETURN_IF_NULL_ALLOC(reg.get());
 
@@ -602,7 +602,7 @@ HRESULT TaskQueuePortImpl::RegisterWaitWithToken(ITaskQueuePortContext* portCont
 void __stdcall TaskQueuePortImpl::UnregisterWaitHandle(
     _In_ XTaskQueueRegistrationToken token)
 {
-#ifdef _WIN32
+#if XTQ_WIN32
     referenced_ptr<WaitRegistration> reg;
     referenced_ptr<ITaskQueuePortContext> suppressedContext;
     const bool reentrant = WaitCallbackFrame::ConfirmEntry();
@@ -840,7 +840,7 @@ bool TaskQueuePortImpl::DrainOneItem(
     {
         referenced_ptr<ITaskQueuePortContext> context;
 
-#ifdef _WIN32
+#if XTQ_WIN32
         if (entry.waitRegistration)
         {
             if (!DispatchWaitEntry(entry, status, context)) continue;
@@ -848,7 +848,7 @@ bool TaskQueuePortImpl::DrainOneItem(
         else
 #endif
         {
-#ifdef _WIN32
+#if XTQ_WIN32
             --m_readyEntries;
 #endif
             *context.address_of() = entry.portContext; // Adopt the queue entry's reference.
@@ -886,7 +886,7 @@ bool TaskQueuePortImpl::Wait(
     _In_ ITaskQueuePortContext* portContext,
     _In_ uint32_t timeout)
 {
-#ifdef _WIN32
+#if XTQ_WIN32
     const ULONGLONG start = GetTickCount64();
     bool attempted = false;
     for (;;)
@@ -948,7 +948,7 @@ bool TaskQueuePortImpl::Wait(
 
 bool TaskQueuePortImpl::ReadyQueueEmpty()
 {
-#ifdef _WIN32
+#if XTQ_WIN32
     return m_readyEntries.load() == 0;
 #else
     return m_queueList->empty();
@@ -1039,11 +1039,11 @@ void __stdcall TaskQueuePortImpl::ResumeTermination(
 
 void __stdcall TaskQueuePortImpl::SuspendPort()
 {
-#ifdef _WIN32
+#if XTQ_WIN32
     std::lock_guard<std::mutex> lock(m_lock);
 #endif
     m_suspended = true;
-#ifdef _WIN32
+#if XTQ_WIN32
     InvalidateWaitEpochLocked();
 #endif
 }
@@ -1058,7 +1058,7 @@ void __stdcall TaskQueuePortImpl::ResumePort()
 
     uint64_t address;
     size_t notifyCount = 0;
-#ifndef _WIN32
+#if !XTQ_WIN32
     QueueEntry queueEntry;
     LocklessQueue<QueueEntry> retainEntries(*(m_pendingList.get()));
 
@@ -1091,7 +1091,7 @@ void __stdcall TaskQueuePortImpl::ResumePort()
         }
     }
 
-#ifdef _WIN32
+#if XTQ_WIN32
     {
         std::lock_guard<std::mutex> lock(m_lock);
         m_suspended = false;
@@ -1131,7 +1131,7 @@ bool TaskQueuePortImpl::AppendEntry(
     _In_ const QueueEntry& entry,
     _In_opt_ uint64_t node)
 {
-#ifdef _WIN32
+#if XTQ_WIN32
     if (node == 0 && !m_queueList->reserve_node(node)) return false;
     ++m_readyEntries;
     m_queueList->push_back(entry, node);
@@ -1220,7 +1220,7 @@ void TaskQueuePortImpl::CancelPendingEntries(
     // re-point the timer at the earliest surviving pending entry directly.
     RearmTimerForEarliestPending();
     
-#ifdef _WIN32
+#if XTQ_WIN32
     
     StaticArray<referenced_ptr<WaitRegistration>, PORT_WAIT_MAX> retired;
     referenced_ptr<ITaskQueuePortContext> discarded[PORT_WAIT_MAX];
@@ -1366,7 +1366,7 @@ void TaskQueuePortImpl::EraseQueue(
         
         while(queue->pop_front(entry))
         {
-#ifdef _WIN32
+#if XTQ_WIN32
             if (entry.waitRegistration)
             {
                 entry.waitRegistration->Release();
@@ -1814,7 +1814,7 @@ void TaskQueuePortImpl::SignalQueue()
 {
     if (!m_suspended)
     {
-#ifdef _WIN32
+#if XTQ_WIN32
         SetEvent(m_queueEvent);
 #else
         std::unique_lock<std::mutex> lock(m_lock);
@@ -1890,7 +1890,7 @@ void TaskQueuePortImpl::SignalTerminations()
         });
     }
 
-#ifdef _WIN32
+#if XTQ_WIN32
     if (!entries_to_process.empty())
     {
         std::lock_guard<std::mutex> lock(m_lock);
@@ -1951,7 +1951,7 @@ bool TaskQueuePortImpl::TerminationListEmpty()
     return m_terminationList->empty();
 }
 
-#ifdef _WIN32
+#if XTQ_WIN32
 void TaskQueuePortImpl::InvalidateWaitEpochLocked()
 {
     // Never reset or reuse a signaled event. A late waiter on the previous

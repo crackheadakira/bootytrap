@@ -11,7 +11,7 @@
 #include "diag/diag_log.h"
 #include "core/switches.h"
 
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <array>
 #include <atomic>
@@ -26,6 +26,7 @@
 #include <utility>
 #include "os/clock.h"
 #include "os/text.h"
+#include "os/process.h"
 
 namespace bootytrap::diag {
 namespace {
@@ -59,7 +60,8 @@ std::uint64_t bink_thunk(std::uint64_t a1, std::uint64_t a2, std::uint64_t a3, s
         if (std::strcmp(b.name, "BinkOpenWithOptions") == 0 && a1) extra = std::string(" name=\"") +
                                                                              reinterpret_cast<const char*>(a1) + "\"";
         log("BINK %s(0x%llx, 0x%llx, 0x%llx, 0x%llx) -> 0x%llx [call %llu, thread %lu]%s", b.name, a1, a2, a3, a4, r,
-            static_cast<unsigned long long>(b.calls.load()), GetCurrentThreadId(), extra.c_str());
+            static_cast<unsigned long long>(b.calls.load()), static_cast<unsigned long>(rt::os::thread_id()),
+            extra.c_str());
     }
     return r;
 }
@@ -112,7 +114,7 @@ void install_bink_hooks(std::uint8_t* base) {
     if (!dir.VirtualAddress) return;
     int hooked = 0;
     for (auto* d = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); d->Name; ++d) {
-        if (_stricmp(reinterpret_cast<const char*>(base + d->Name), "Bink2Scarlett.dll") != 0) continue;
+        if (!rt::os::iequals(reinterpret_cast<const char*>(base + d->Name), "Bink2Scarlett.dll")) continue;
         const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk
                                                                                                        : d->FirstThunk));
         auto* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->FirstThunk);
@@ -254,7 +256,7 @@ void install_bvh_overlap_hooks(std::uint8_t* base) {
     if (!dir.VirtualAddress) return;
     int hooked = 0;
     for (auto* d = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); d->Name; ++d) {
-        if (_stricmp(reinterpret_cast<const char*>(base + d->Name), "XboxBvhBuilder.dll") != 0) continue;
+        if (!rt::os::iequals(reinterpret_cast<const char*>(base + d->Name), "XboxBvhBuilder.dll")) continue;
         const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + (d->OriginalFirstThunk ? d->OriginalFirstThunk
                                                                                                        : d->FirstThunk));
         auto* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->FirstThunk);
@@ -288,14 +290,15 @@ void* wrap_api(const GUID& class_id, void* inner) {
     if (const auto it = g_proxies.find(inner); it != g_proxies.end()) return it->second;
     auto* p = new ApiProxy{kApiThunks.data(), inner, {}};
     char name[48];
-    std::snprintf(name, sizeof(name), "{%08lx-%04x-%04x}", class_id.Data1, class_id.Data2, class_id.Data3);
+    std::snprintf(name, sizeof(name), "{%08lx-%04x-%04x}", static_cast<unsigned long>(class_id.Data1),
+                  class_id.Data2, class_id.Data3);
     p->name = name;
     g_proxies.emplace(inner, p);
     log("API object %s at %p", name, inner);
     return p;
 }
 
-void note_file(const char* api, const wchar_t* path, unsigned long error, const void* caller) {
+void note_file(const char* api, const rt::os::wchar* path, unsigned long error, const void* caller) {
     if (!on() || !path) return;
     static std::atomic<int> left{6000};
     if (left.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
@@ -305,7 +308,7 @@ void note_file(const char* api, const wchar_t* path, unsigned long error, const 
     else log("FILE %s %s (caller %p)", api, utf8, caller);
 }
 
-void note_open(const wchar_t* path, const void* caller) {
+void note_open(const rt::os::wchar* path, const void* caller) {
     if (!on() || !path) return;
     static std::atomic<int> left{4000};
     if (left.fetch_sub(1, std::memory_order_relaxed) <= 0) return;

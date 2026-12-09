@@ -4,8 +4,19 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
+#if defined(_WIN32)
+#include "os/win32_types.h"  // <windows.h>, and RT_CALLBACK
 #include <objbase.h>
+#else
+// Natively the task queue's Win32 sources call larp-win32-linux's kernel32 (thread pool, events, handles): its pool
+// threads are larp threads, which can run the title's callbacks.
+#include "os/win32_types.h"
+#include "os/native/larp.h"
+using namespace rt::os::larp;
+#endif
+// The task queue's Win32 paths (event handles, thread-pool waits for XTaskQueueRegisterWaiter) on both platforms:
+// third_party/xtaskqueue tests XTQ_WIN32 where upstream tests _WIN32.
+#define XTQ_WIN32 1
 
 #include <atomic>
 #include <cassert>

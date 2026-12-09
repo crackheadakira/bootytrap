@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 
@@ -132,7 +133,44 @@ inline std::size_t utf8_into(const wchar* w, char* out, std::size_t cap) {
     return n;
 }
 
-// ASCII case-insensitive equality (the title's names: DLLs, exports, format names).
+// ASCII case-insensitive equality (the title's names: DLLs, exports, format names), narrow or wide.
+template <class Char>
+inline bool iequals(std::basic_string_view<Char> a, std::basic_string_view<Char> b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        Char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = Char(x + 32);
+        if (y >= 'A' && y <= 'Z') y = Char(y + 32);
+        if (x != y) return false;
+    }
+    return true;
+}
+inline bool iequals(rt::os::wstring_view a, rt::os::wstring_view b) { return iequals<rt::os::wchar>(a, b); }
+
+// The user's locale as a BCP 47 name ("en-US"): Windows' user default locale, natively LC_ALL/LC_MESSAGES/LANG
+// ("en_US.UTF-8" -> "en-US"). Empty when there is none ("C"/"POSIX").
+inline std::string user_locale() {
+#if defined(_WIN32)
+    wchar_t wide[LOCALE_NAME_MAX_LENGTH] = {};
+    if (GetUserDefaultLocaleName(wide, LOCALE_NAME_MAX_LENGTH) <= 0) return {};
+    return utf8(std::wstring_view(wide));
+#else
+    const char* value = nullptr;
+    for (const char* name : {"LC_ALL", "LC_MESSAGES", "LANG"})
+        if (const char* v = std::getenv(name); v && *v) {
+            value = v;
+            break;
+        }
+    if (!value) return {};
+    std::string locale(value);
+    locale = locale.substr(0, locale.find_first_of(".@"));
+    if (locale.empty() || locale == "C" || locale == "POSIX") return {};
+    for (char& c : locale)
+        if (c == '_') c = '-';
+    return locale;
+#endif
+}
+
 inline bool iequals(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
     for (std::size_t i = 0; i < a.size(); ++i) {

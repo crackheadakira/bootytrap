@@ -6,10 +6,14 @@
 // winnt.h and winerror.h, with the SDK's names and Win64 layouts: larp-loader hands fault handlers exactly this
 // CONTEXT and EXCEPTION_RECORD (crates/larp-loader/src/linux/seh.rs), and the PE structs describe the title's images.
 
+// RT_CALLBACK marks a lambda that the title, larp or XAsync calls through a CALLBACK/WINAPI pointer: `[](...)
+// RT_CALLBACK { ... }`. Windows has one x64 calling convention, so it is empty there; natively it is ms_abi.
 #if defined(_WIN32)
 #include <windows.h>
 #include <intrin.h>  // _ReturnAddress, as natively below
+#define RT_CALLBACK
 #else
+#define RT_CALLBACK __attribute__((ms_abi))
 #include <unknwn.h>
 
 #include <cstddef>
@@ -451,5 +455,52 @@ typedef struct _IMAGE_IMPORT_BY_NAME {
     WORD Hint;
     char Name[1];
 } IMAGE_IMPORT_BY_NAME;
+
+// ---- What the GDK shims and the task queue use of sal.h, winerror.h, minwinbase.h and threadpoolapiset.h ----
+#define STDAPI_(type) EXTERN_C type STDAPICALLTYPE
+#define _Out_writes_bytes_to_opt_(size, count)
+#define ARRAYSIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define _HRESULT_TYPEDEF_(x) ((HRESULT)(x))
+#define FACILITY_WIN32 7
+#define HRESULT_FROM_WIN32(x)                                                                                          \
+    ((HRESULT)(x) <= 0 ? (HRESULT)(x) : (HRESULT)(((x) & 0x0000FFFF) | (FACILITY_WIN32 << 16) | 0x80000000))
+#define E_PENDING ((HRESULT)0x8000000AL)
+#define ERROR_FILE_NOT_FOUND 2L
+#define ERROR_PATH_NOT_FOUND 3L
+#define ERROR_DISK_FULL 112L
+#define ERROR_PROC_NOT_FOUND 127L
+#define ERROR_MORE_DATA 234L
+#define ERROR_NO_TASK_QUEUE 427L
+#define ERROR_NOT_FOUND 1168L
+#define ERROR_NETWORK_UNREACHABLE 1231L
+#define E_NOT_SUFFICIENT_BUFFER HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
+#define IS_INTRESOURCE(p) ((((ULONG_PTR)(p)) >> 16) == 0)
+#define LOCALE_NAME_MAX_LENGTH 85
+#define DUPLICATE_SAME_ACCESS 0x2u
+#define CreateEvent CreateEventW
+#define MAXIMUM_WAIT_OBJECTS 64
+#define LOAD_LIBRARY_AS_DATAFILE 0x00000002u
+#define LOAD_LIBRARY_AS_IMAGE_RESOURCE 0x00000020u
+#define LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE 0x00000040u
+#define HKEY_LOCAL_MACHINE ((HKEY)(ULONG_PTR)((LONG)0x80000002))
+#define REG_DWORD 4u
+typedef LONG LSTATUS;
+typedef HKEY* PHKEY;
+typedef BYTE* LPBYTE;
+
+typedef struct _FILETIME {
+    DWORD dwLowDateTime;
+    DWORD dwHighDateTime;
+} FILETIME, *PFILETIME, *LPFILETIME;
+
+typedef struct _TP_CALLBACK_INSTANCE TP_CALLBACK_INSTANCE, *PTP_CALLBACK_INSTANCE;
+typedef struct _TP_WORK TP_WORK, *PTP_WORK;
+typedef struct _TP_TIMER TP_TIMER, *PTP_TIMER;
+typedef struct _TP_WAIT TP_WAIT, *PTP_WAIT;
+typedef struct _TP_CALLBACK_ENVIRON_V3 TP_CALLBACK_ENVIRON, *PTP_CALLBACK_ENVIRON;
+typedef DWORD TP_WAIT_RESULT;
+typedef void(CALLBACK* PTP_WORK_CALLBACK)(PTP_CALLBACK_INSTANCE, PVOID, PTP_WORK);
+typedef void(CALLBACK* PTP_TIMER_CALLBACK)(PTP_CALLBACK_INSTANCE, PVOID, PTP_TIMER);
+typedef void(CALLBACK* PTP_WAIT_CALLBACK)(PTP_CALLBACK_INSTANCE, PVOID, PTP_WAIT, TP_WAIT_RESULT);
 
 #endif  // !_WIN32

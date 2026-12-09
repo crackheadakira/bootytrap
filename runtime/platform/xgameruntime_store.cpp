@@ -21,7 +21,7 @@
 // can-acquire slot (IXStoreImpl slots 24-27), so XStoreCanAcquireLicenseResult is unmeasured. It bounds the trial id
 // to at most 68 bytes (the expiration time is at +0x60) but reads it as a C string, so it does not name the bound;
 // 64 is the public source's value.
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 #include <cstddef>

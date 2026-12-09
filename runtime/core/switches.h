@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -201,9 +202,10 @@ bool read_is_set(Key<T> k) {
     return environment(def(k.id).name).has_value();
 }
 
+// A path switch, read now; nothing when unset or empty. On Windows read as UTF-16, so a folder named outside the ANSI
+// code page arrives intact; natively the environment's bytes are the path.
+inline std::optional<std::filesystem::path> path(Key<Type::str> k) {
 #ifdef _WIN32
-// A path switch as UTF-16, read now: a folder named outside the ANSI code page arrives intact
-inline std::optional<std::wstring> wide(Key<Type::str> k) {
     std::wstring name;
     for (const char* c = def(k.id).name; *c; ++c) name += wchar_t(*c);
     ::DWORD n = GetEnvironmentVariableW(name.c_str(), nullptr, 0);
@@ -212,9 +214,13 @@ inline std::optional<std::wstring> wide(Key<Type::str> k) {
     n = GetEnvironmentVariableW(name.c_str(), text.data(), n);
     text.resize(n);
     if (text.empty()) return std::nullopt;
-    return text;
-}
+    return std::filesystem::path(text);
+#else
+    const auto text = environment(def(k.id).name);
+    if (!text || text->empty()) return std::nullopt;
+    return std::filesystem::path(*text);
 #endif
+}
 
 // Parses every switch now, so no later first use allocates (an exception handler reads some)
 inline void load_all() {

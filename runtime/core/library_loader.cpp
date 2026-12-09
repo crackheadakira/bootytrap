@@ -12,7 +12,8 @@
 // registry doesn't serve returns NULL with ERROR_PROC_NOT_FOUND, as a real module would, and is logged once. Every
 // other module uses the same named shims as static imports, falling back to the host. Only images mapped by the
 // loader see these: they are bound through the registry, the runtime's own code calls the host directly.
-#include <windows.h>
+#include "os/win32_host.h"
+#include "os/wide.h"
 
 #include <cstdio>
 #include <deque>
@@ -24,6 +25,7 @@
 
 #include "core/shims.h"
 #include "core/log.h"
+#include "os/process.h"
 
 namespace rt::shims::library_loader {
 
@@ -54,7 +56,7 @@ std::string lower_ascii(std::string s) {
     return s;
 }
 
-std::string narrow(const wchar_t* w) {
+std::string narrow(const rt::os::wchar* w) {
     std::string s;
     for (; w && *w; ++w) s += (*w < 0x80) ? static_cast<char>(*w) : '?';
     return s;
@@ -76,9 +78,9 @@ std::string host_module_name(HMODULE module) {
     static auto* names = new std::map<HMODULE, std::string>;
     if (auto it = names->find(module); it != names->end()) return it->second;
 
-    std::vector<wchar_t> path(MAX_PATH);
+    std::vector<rt::os::wchar> path(MAX_PATH);
     for (;;) {
-        const DWORD length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+        const DWORD length = rt::os::host::GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
         if (!length) return {};
         if (length < path.size()) {
             const std::string name = module_name(narrow(path.data()));
@@ -138,7 +140,7 @@ HMODULE WINAPI load_library_a(LPCSTR name) {
         HMODULE h = load_shim_or_bundled(name, 0, handled);
         if (handled) return h;
     }
-    return LoadLibraryA(name);
+    return rt::os::host::LoadLibraryA(name);
 }
 
 HMODULE WINAPI load_library_w(LPCWSTR name) {
@@ -147,7 +149,7 @@ HMODULE WINAPI load_library_w(LPCWSTR name) {
         HMODULE h = load_shim_or_bundled(narrow(name), 0, handled);
         if (handled) return h;
     }
-    return LoadLibraryW(name);
+    return rt::os::host::LoadLibraryW(name);
 }
 
 HMODULE WINAPI load_library_ex_a(LPCSTR name, HANDLE file, DWORD flags) {
@@ -156,7 +158,7 @@ HMODULE WINAPI load_library_ex_a(LPCSTR name, HANDLE file, DWORD flags) {
         HMODULE h = load_shim_or_bundled(name, flags, handled);
         if (handled) return h;
     }
-    return LoadLibraryExA(name, file, flags);
+    return rt::os::host::LoadLibraryExA(name, file, flags);
 }
 
 HMODULE WINAPI load_library_ex_w(LPCWSTR name, HANDLE file, DWORD flags) {
@@ -165,7 +167,7 @@ HMODULE WINAPI load_library_ex_w(LPCWSTR name, HANDLE file, DWORD flags) {
         HMODULE h = load_shim_or_bundled(narrow(name), flags, handled);
         if (handled) return h;
     }
-    return LoadLibraryExW(name, file, flags);
+    return rt::os::host::LoadLibraryExW(name, file, flags);
 }
 
 // GetModuleHandle answers for an owned module as if it were loaded (the GDK may probe before it loads), and for any
@@ -177,7 +179,7 @@ HMODULE WINAPI get_module_handle_a(LPCSTR name) {
         if (!dll.empty())
             if (void* h = find_loaded_bundled_module(dll)) return reinterpret_cast<HMODULE>(h);
     }
-    return GetModuleHandleA(name);
+    return rt::os::host::GetModuleHandleA(name);
 }
 
 HMODULE WINAPI get_module_handle_w(LPCWSTR name) {
@@ -188,13 +190,13 @@ HMODULE WINAPI get_module_handle_w(LPCWSTR name) {
         if (!dll.empty())
             if (void* h = find_loaded_bundled_module(dll)) return reinterpret_cast<HMODULE>(h);
     }
-    return GetModuleHandleW(name);
+    return rt::os::host::GetModuleHandleW(name);
 }
 
 FARPROC WINAPI get_proc_address(HMODULE module, LPCSTR name) {
     if (const Pseudo* p = pseudo(module)) {
         if (!name) {
-            SetLastError(ERROR_PROC_NOT_FOUND);
+            rt::os::set_last_error(ERROR_PROC_NOT_FOUND);
             return nullptr;
         }
         // A value below 0x10000 is an ordinal (IS_INTRESOURCE), as in the real GetProcAddress.
@@ -208,16 +210,16 @@ FARPROC WINAPI get_proc_address(HMODULE module, LPCSTR name) {
             if (seen->insert(p->dll + "!" + what).second)
                 BT_INFO("loader", "GetProcAddress(%s, %s): not served\n", p->dll.c_str(), what.c_str());
         }
-        SetLastError(ERROR_PROC_NOT_FOUND);
+        rt::os::set_last_error(ERROR_PROC_NOT_FOUND);
         return nullptr;
     }
 
     if (!name) {
         if (owns_bundled_module_handle(module)) {
-            SetLastError(ERROR_PROC_NOT_FOUND);
+            rt::os::set_last_error(ERROR_PROC_NOT_FOUND);
             return nullptr;
         }
-        return GetProcAddress(module, name);
+        return rt::os::host::GetProcAddress(module, name);
     }
 
     const std::string what = IS_INTRESOURCE(name) ? "#" + std::to_string(reinterpret_cast<uintptr_t>(name)) : name;
@@ -225,23 +227,23 @@ FARPROC WINAPI get_proc_address(HMODULE module, LPCSTR name) {
     void* fn = get_bundled_proc_address(module, what, owns_handle);
     if (owns_handle) {
         if (fn) return reinterpret_cast<FARPROC>(fn);
-        SetLastError(ERROR_PROC_NOT_FOUND);
+        rt::os::set_last_error(ERROR_PROC_NOT_FOUND);
         return nullptr;
     }
     if (module && !IS_INTRESOURCE(name)) {
-        const DWORD error = GetLastError();
+        const DWORD error = rt::os::last_error();
         const std::string dll = host_module_name(module);
         void* shim = dll.empty() ? nullptr : find(dll, what);
-        SetLastError(error);
+        rt::os::set_last_error(error);
         if (shim) return reinterpret_cast<FARPROC>(shim);
     }
-    return GetProcAddress(module, name);
+    return rt::os::host::GetProcAddress(module, name);
 }
 
 BOOL WINAPI free_library(HMODULE module) {
     if (pseudo(module)) return TRUE;   // owned modules are never unloaded
     if (owns_bundled_module_handle(module)) return TRUE;  // mapped modules stay live until ~Loader detaches them
-    return FreeLibrary(module);
+    return rt::os::host::FreeLibrary(module);
 }
 
 // DisableThreadLibraryCalls(hinstance) from a mapped image's DllMain. The real function only accepts a module the
@@ -252,7 +254,7 @@ BOOL WINAPI free_library(HMODULE module) {
 BOOL WINAPI disable_thread_calls(HMODULE module) {
     if (pseudo(module)) return TRUE;
     if (owns_bundled_module_handle(module)) return TRUE;
-    return DisableThreadLibraryCalls(module);
+    return rt::os::host::DisableThreadLibraryCalls(module);
 }
 
 #define LOADER(dll)                                                                         \

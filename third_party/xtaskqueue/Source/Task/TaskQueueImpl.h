@@ -295,7 +295,7 @@ private:
         std::uint64_t node;
     };
 
-#ifdef _WIN32
+#if XTQ_WIN32
     struct WaitHandleOwner
     {
         HANDLE handle = nullptr;
@@ -435,7 +435,7 @@ private:
     std::atomic<uint64_t> m_nextId = { 0 };
     std::atomic<bool> m_suspended = { false };
 
-#ifdef _WIN32
+#if XTQ_WIN32
     std::map<uint64_t, referenced_ptr<WaitRegistration>> m_waits;
     DefaultUnnamedConditionVariable m_waitFinished;
     HANDLE m_queueEvent = nullptr;
@@ -501,7 +501,7 @@ private:
 
     void ProcessThreadPoolCallback(_In_ OS::ThreadPoolActionStatus& status);
 
-#ifdef _WIN32
+#if XTQ_WIN32
     bool PublishWaitEntryLocked(WaitRegistration* reg, uint64_t node);
     void RetireWaitLocked(WaitRegistration* reg, WaitRegistration::State state);
     bool DispatchWaitEntry(const QueueEntry& entry, OS::ThreadPoolActionStatus& status,

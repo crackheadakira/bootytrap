@@ -69,18 +69,11 @@ bool internal_dir(const wchar_t* name) {
            _wcsicmp(name, kPersistentStorageDir) == 0;
 }
 
-std::mutex g_mutex;
-std::filesystem::path g_game_dir;
-std::filesystem::path g_overlay_dir;
-
 struct Roots {
     std::filesystem::path game, overlay;
 };
 
-Roots roots() {
-    std::lock_guard lock(g_mutex);
-    return {g_game_dir, g_overlay_dir};
-}
+Roots roots() { return {game_dir(), overlay_dir()}; }
 
 std::wstring lower(std::wstring s) {
     for (auto& c : s) c = static_cast<wchar_t>(std::towlower(c));
@@ -622,22 +615,6 @@ void to_ansi(const WIN32_FIND_DATAW& wide, WIN32_FIND_DATAA* ansi) {
 }
 
 }  // namespace
-
-void configure(const std::filesystem::path& game_dir, const std::filesystem::path& overlay_dir) {
-    std::lock_guard lock(g_mutex);
-    g_game_dir = game_dir;
-    g_overlay_dir = overlay_dir;
-}
-
-std::filesystem::path game_dir() {
-    std::lock_guard lock(g_mutex);
-    return g_game_dir;
-}
-
-std::filesystem::path overlay_dir() {
-    std::lock_guard lock(g_mutex);
-    return g_overlay_dir;
-}
 
 // bootytrap --trace FILE: a failed open of a guest path goes to the startup trace as a "file_open_failed" event (the
 // path the title passed, the Win32 error, the caller as module+RVA), so a boot that stops on a missing or refused

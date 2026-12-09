@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cwchar>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
@@ -175,6 +176,21 @@ inline double seconds_since_start() {
     double up = 0;
     if (!(fields >> start_ticks) || !(uptime >> up)) return 0;
     return up - double(start_ticks) / double(sysconf(_SC_CLK_TCK));
+#endif
+}
+
+// The user's per-application data folder: %LOCALAPPDATA% on Windows (under Wine, the prefix's), natively
+// $XDG_DATA_HOME or ~/.local/share. Empty when it cannot be found.
+inline std::filesystem::path user_data_dir() {
+#if defined(_WIN32)
+    wchar_t buffer[MAX_PATH * 2];
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
+    if (n > 0 && n < std::size(buffer)) return std::filesystem::path(buffer);
+    return {};
+#else
+    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg == '/') return xdg;
+    if (const char* home = std::getenv("HOME"); home && *home) return std::filesystem::path(home) / ".local" / "share";
+    return {};
 #endif
 }
 

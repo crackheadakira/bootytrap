@@ -17,6 +17,7 @@
 
 #include "core/shims.h"
 #include "core/title_device.h"
+#include "platform/file_system.h"
 #include "os/fault.h"
 #include "os/vm.h"
 
@@ -93,20 +94,22 @@ int self_test_os() {
 }
 
 int usage() {
-    std::fprintf(stderr, "usage: bootytrap --run <exe> [--game-dir DIR] [--cache DIR] [--execute] [--return-zero]\n");
+    std::fprintf(stderr, "usage: bootytrap --run <exe> [--game-dir DIR] [--overlay DIR] [--cache DIR] [--execute] "
+                         "[--return-zero]\n");
     return 2;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::filesystem::path exe, game_dir, cache_dir;
+    std::filesystem::path exe, game_dir, overlay_dir, cache_dir;
     bool execute = false, trap = true;
     if (argc == 2 && std::string(argv[1]) == "--self-test-os") return self_test_os();
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--run" && i + 1 < argc) exe = argv[++i];
         else if (a == "--game-dir" && i + 1 < argc) game_dir = argv[++i];
+        else if (a == "--overlay" && i + 1 < argc) overlay_dir = argv[++i];
         else if (a == "--cache" && i + 1 < argc) cache_dir = argv[++i];
         else if (a == "--execute") execute = true;
         else if (a == "--return-zero") trap = false;
@@ -114,6 +117,10 @@ int main(int argc, char** argv) {
     }
     if (exe.empty()) return usage();
     if (game_dir.empty()) game_dir = exe.parent_path();
+    game_dir = std::filesystem::absolute(game_dir);
+    // GAME: reads come from the game folder, writes go to the overlay (platform/file_system.h), as under Wine
+    overlay_dir = overlay_dir.empty() ? game_dir / "overlay" : std::filesystem::absolute(overlay_dir);
+    rt::fs::configure(game_dir, overlay_dir);
     if (cache_dir.empty()) cache_dir = std::filesystem::temp_directory_path() / "bootytrap-native";
 
     bt_host_set_shims(&find_shim);

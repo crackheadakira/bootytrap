@@ -16,7 +16,7 @@
 // a blob name is at most 256 bytes (GS_MAX_BLOB_NAME_SIZE is not on the public pages); GetContainerInfo of a
 // container that does not exist returns S_OK without calling the callback; ReadBlobData with blobNames = nullptr
 // reads every blob of the container. syncOnDemand is accepted and ignored: nothing syncs offline.
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <algorithm>
 #include <atomic>
@@ -43,6 +43,7 @@
 #include "core/switches.h"
 #include "os/text.h"
 #include "os/file.h"
+#include "os/process.h"
 
 namespace {
 
@@ -150,19 +151,19 @@ bool valid_container_name(const char* name) {
 
 bool valid_blob_name(const char* name) { return name && name[0] && std::strlen(name) <= kMaxBlobName; }
 
+// Host paths, not the title's strings: std::filesystem converts UTF-8 to and from the platform's wchar_t.
 std::wstring widen(const std::string& s) {
-    return rt::os::wide(s);
+    return fs::path(std::u8string(s.begin(), s.end())).wstring();
 }
 std::string narrow(const std::wstring& w) {
-    return rt::os::utf8(w);
+    const std::u8string text = fs::path(w).u8string();
+    return std::string(text.begin(), text.end());
 }
 
 fs::path save_root() {
-    if (const auto dir = bootytrap::sw::wide(bootytrap::sw::SAVE_DIR)) return fs::path(*dir);
-    wchar_t buffer[MAX_PATH * 2];
-    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
-    if (n > 0 && n < std::size(buffer)) return fs::path(buffer) / L"Bootytrap" / L"saves";
-    return {};
+    if (const auto dir = bootytrap::sw::path(bootytrap::sw::SAVE_DIR)) return *dir;
+    const fs::path data = rt::os::user_data_dir();
+    return data.empty() ? fs::path{} : data / "Bootytrap" / "saves";
 }
 
 // ---- Handles ----
@@ -499,8 +500,8 @@ void migrate_old_layout(const fs::path& save_root_dir, const fs::path& root) {
     fs::path done = save_root_dir / L"local-user.migrated";
     for (int i = 2; fs::exists(done, ec); ++i) done = save_root_dir / (L"local-user.migrated" + std::to_wstring(i));
     fs::rename(old, done, ec);
-    BT_INFO("xgamesave", "%zu container(s) moved from %ls to the versioned layout in %ls; the old folder is now %ls\n",
-            moved, old.c_str(), root.c_str(), done.c_str());
+    BT_INFO("xgamesave", "%zu container(s) moved from %s to the versioned layout in %s; the old folder is now %s\n",
+            moved, narrow(old.wstring()).c_str(), narrow(root.wstring()).c_str(), narrow(done.wstring()).c_str());
 }
 
 // ---- Reading blobs into the title's buffer ----
@@ -624,7 +625,7 @@ HRESULT open_provider(XUserHandle user, const char* config_id, XGameSaveProvider
     p->serial = g_next_serial++;
     g_providers.insert(p);
     *out = p;
-    BT_INFO_FIRST(1, "xgamesave", "offline provider for \"%s\" at %ls\n", config_id, root.c_str());
+    BT_INFO_FIRST(1, "xgamesave", "offline provider for \"%s\" at %s\n", config_id, narrow(root.wstring()).c_str());
     return S_OK;
 }
 

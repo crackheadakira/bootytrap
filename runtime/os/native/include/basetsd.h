@@ -307,6 +307,10 @@ typedef struct _RECT
 typedef union _LARGE_INTEGER {
   struct {
     uint32_t LowPart;
+    int32_t HighPart;
+  };  // the SDK's anonymous half as well (bootytrap)
+  struct {
+    uint32_t LowPart;
     uint32_t HighPart;
   } u;
   int64_t QuadPart;
@@ -314,6 +318,10 @@ typedef union _LARGE_INTEGER {
 typedef LARGE_INTEGER *PLARGE_INTEGER;
 
 typedef union _ULARGE_INTEGER {
+  struct {
+    uint32_t LowPart;
+    uint32_t HighPart;
+  };
   struct {
     uint32_t LowPart;
     uint32_t HighPart;

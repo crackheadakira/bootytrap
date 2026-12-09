@@ -135,5 +135,12 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
        `library_loader` answers. Next: XGameRuntime and `library_loader`. Open: title memory slabs natively
        (`VK_KHR_external_memory_win32` there, `external_memory_fd` + mmap here), the window shim and the SDL surface
        (with GameInput).
+     - 6c-6, done: XGameRuntime, `library_loader`, `diag_flow` and XTaskQueue natively. The task queue keeps its Win32
+       paths (`XTQ_WIN32`), on larp's kernel32 thread pool: its workers are larp threads, which can run title
+       callbacks, and `XTaskQueueRegisterWaiter` works on the title's event handles. `os/win32_host.h` is the host's
+       kernel32/advapi32 for shims that pass calls on (Windows' there, larp's natively); `RT_CALLBACK` marks lambdas
+       the title or XAsync calls (ms_abi natively). The game/overlay folders live in `platform/game_paths.cpp`. The
+       native run loads the runtime through the shims (`InitializeApiImplEx2`), then stops at the first call to
+       `GameInput.dll!#1` (GameInputCreate). Next: GameInput, the window shim and the SDL surface.
 7. **The POSIX backends** for steps 4–5; file_system.cpp on POSIX (A5).
 8. **Diagnostics (A10)** last.

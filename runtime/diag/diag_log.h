@@ -8,6 +8,7 @@
 
 #include "core/overlay_stats.h"
 #include "core/switches.h"
+#include "os/wide.h"
 
 #include <cstdarg>
 #include <cstdint>
@@ -127,7 +128,7 @@ void install_bink_hooks(std::uint8_t* image_base);
 // rehydrate Source checked against what builds recorded on the same list just before wrote (Dest, scratch)
 void install_bvh_overlap_hooks(std::uint8_t* image_base);
 void* wrap_api(const ::_GUID& class_id, void* inner);
-void note_open(const wchar_t* path, const void* caller);
-void note_file(const char* api, const wchar_t* path, unsigned long error, const void* caller);
+void note_open(const rt::os::wchar* path, const void* caller);
+void note_file(const char* api, const rt::os::wchar* path, unsigned long error, const void* caller);
 
 }  // namespace bootytrap::diag

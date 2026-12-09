@@ -13,7 +13,7 @@
 // occurs in the image as a UTF-16 string, which would be a run-time load.
 #include "os/vm.h"
 #include "diag/diag_log.h"
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <algorithm>
 #include <atomic>
@@ -42,6 +42,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "os/text.h"
+#include "os/win32_host.h"
 
 namespace sw = bootytrap::sw;
 
@@ -86,7 +87,7 @@ std::atomic<int> g_api_refs{0};
 HRESULT api_initialize(const char* which, ULONG gdk_ver, ULONG gs_ver, int mode, const ApiImplOptions* options) {
     if (g_api_refs.fetch_add(1) == 0)
         BT_INFO("xgameruntime", "%s(gdk=%lu, gs=%lu, mode=%#x, options=%s) (offline)\n", which,
-                     gdk_ver, gs_ver, mode & 0xFF,
+                     static_cast<unsigned long>(gdk_ver), static_cast<unsigned long>(gs_ver), mode & 0xFF,
                      options ? (options->is_inline ? "inline game config" : "default game config") : "none");
     return S_OK;
 }
@@ -114,7 +115,8 @@ void print_guid(char (&out)[40], const GUID* g) {
         std::snprintf(out, sizeof out, "(null)");
         return;
     }
-    std::snprintf(out, sizeof out, "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", g->Data1, g->Data2,
+    std::snprintf(out, sizeof out, "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                  static_cast<unsigned long>(g->Data1), g->Data2,
                   g->Data3, g->Data4[0], g->Data4[1], g->Data4[2], g->Data4[3], g->Data4[4], g->Data4[5],
                   g->Data4[6], g->Data4[7]);
 }
@@ -134,13 +136,14 @@ void print_guid(char (&out)[40], const GUID* g) {
 constexpr GUID kThreadingClass = {0x073b7dcb, 0x1fcf, 0x4030, {0x94, 0xbe, 0xe3, 0xc9, 0xeb, 0x62, 0x34, 0x28}};
 constexpr GUID kErrorClass = {0x8ca467f7, 0x22e8, 0x4096, {0x84, 0x56, 0xbb, 0x8a, 0xa1, 0x3f, 0x79, 0xd8}};
 
-// A function's arguments after `this`, forwarded unchanged (x64 has one calling convention).
-// Specialised on the function's exact type, so a noexcept function matches only one form.
+// A function's arguments after `this`, forwarded unchanged. Specialised on the function's exact type, so a noexcept
+// function matches only one form; the XAsync/XTaskQueue functions are STDAPI (natively ms_abi, the default on x64
+// Windows).
 template <auto F, class T = decltype(F)> struct Method;
-template <auto F, class R, class... A> struct Method<F, R (*)(A...)> {
+template <auto F, class R, class... A> struct Method<F, R (STDAPICALLTYPE*)(A...)> {
     static R STDMETHODCALLTYPE call(void*, A... a) { return F(a...); }
 };
-template <auto F, class R, class... A> struct Method<F, R (*)(A...) noexcept> {
+template <auto F, class R, class... A> struct Method<F, R (STDAPICALLTYPE*)(A...) noexcept> {
     static R STDMETHODCALLTYPE call(void*, A... a) noexcept { return F(a...); }
 };
 
@@ -302,7 +305,7 @@ HRESULT STDMETHODCALLTYPE net_query_port(void*, uint16_t* port) {
 // Completes `async` with kNoNetwork on its queue, as the GDK does for a query that fails.
 HRESULT start_failed_async(XAsyncBlock* async) {
     if (!async) return E_POINTER;
-    return XAsyncRun(async, [](XAsyncBlock*) -> HRESULT { return kNoNetwork; });
+    return XAsyncRun(async, [](XAsyncBlock*) RT_CALLBACK -> HRESULT { return kNoNetwork; });
 }
 HRESULT STDMETHODCALLTYPE net_query_port_async(void*, XAsyncBlock* async) { return start_failed_async(async); }
 HRESULT STDMETHODCALLTYPE net_query_port_result(void*, XAsyncBlock* async, uint16_t* port) {
@@ -487,7 +490,8 @@ std::filesystem::path persistent_storage_dir() {
 }
 
 std::string utf8_of(const std::filesystem::path& path) {
-    return rt::os::utf8(path.native());
+    const std::u8string text = path.u8string();
+    return std::string(text.begin(), text.end());
 }
 
 uint64_t folder_bytes(const std::filesystem::path& dir) {
@@ -543,8 +547,8 @@ HRESULT STDMETHODCALLTYPE pls_prompt_async(void*, uint64_t requested_bytes, XAsy
     if (!async) return E_POINTER;
     const std::filesystem::path dir = persistent_storage_dir();
     const bool fits = !dir.empty() && requested_bytes <= kPersistentQuotaBytes - (std::min)(folder_bytes(dir), kPersistentQuotaBytes);
-    if (fits) return XAsyncRun(async, [](XAsyncBlock*) -> HRESULT { return S_OK; });
-    return XAsyncRun(async, [](XAsyncBlock*) -> HRESULT { return HRESULT_FROM_WIN32(ERROR_DISK_FULL); });
+    if (fits) return XAsyncRun(async, [](XAsyncBlock*) RT_CALLBACK -> HRESULT { return S_OK; });
+    return XAsyncRun(async, [](XAsyncBlock*) RT_CALLBACK -> HRESULT { return HRESULT_FROM_WIN32(ERROR_DISK_FULL); });
 }
 
 HRESULT STDMETHODCALLTYPE pls_prompt_result(void*, XAsyncBlock* async) {
@@ -688,7 +692,7 @@ uint32_t __stdcall XSystemGetDeviceType() {
 // (Sys_ConsoleDeviceType, RVA 0x55deb88: HKLM\...\OEM ConsoleModel, mapped 0x60 -> Lockhart, 0x64 -> Anaconda, 0x68
 // -> devkit). Missing, the title took the device for a PC (1). Served here from XSystemGetDeviceType's answer; every
 // other key goes to the host's registry. The key's handle is odd, which no real registry handle is.
-constexpr wchar_t kOemKey[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM";
+constexpr rt::os::wchar kOemKey[] = RT_W("Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM");
 const HKEY kOemHandle = reinterpret_cast<HKEY>(std::uintptr_t(0x0B00710F));
 
 // ConsoleModel for a device type, 0 for none (a PC has no such key)
@@ -706,19 +710,19 @@ DWORD console_model(uint32_t device_type) {
 }
 
 LSTATUS __stdcall GameRegOpenKeyW(HKEY root, LPCWSTR subkey, PHKEY out) {
-    if (root == HKEY_LOCAL_MACHINE && subkey && _wcsicmp(subkey, kOemKey) == 0) {
+    if (root == HKEY_LOCAL_MACHINE && subkey && rt::os::iequals(rt::os::wstring_view(subkey), kOemKey)) {
         if (!out) return ERROR_INVALID_PARAMETER;
         if (!console_model(XSystemGetDeviceType())) return ERROR_FILE_NOT_FOUND;
         *out = kOemHandle;
         return ERROR_SUCCESS;
     }
-    return RegOpenKeyW(root, subkey, out);
+    return rt::os::host::RegOpenKeyW(root, subkey, out);
 }
 
 LSTATUS __stdcall GameRegQueryValueExW(HKEY key, LPCWSTR name, LPDWORD reserved, LPDWORD type, LPBYTE data,
                                        LPDWORD size) {
-    if (key != kOemHandle) return RegQueryValueExW(key, name, reserved, type, data, size);
-    if (!name || _wcsicmp(name, L"ConsoleModel") != 0) return ERROR_FILE_NOT_FOUND;
+    if (key != kOemHandle) return rt::os::host::RegQueryValueExW(key, name, reserved, type, data, size);
+    if (!name || !rt::os::iequals(rt::os::wstring_view(name), RT_W("ConsoleModel"))) return ERROR_FILE_NOT_FOUND;
     if (data && !size) return ERROR_INVALID_PARAMETER;
     if (type) *type = REG_DWORD;
     const DWORD model = console_model(XSystemGetDeviceType());
@@ -733,7 +737,9 @@ LSTATUS __stdcall GameRegQueryValueExW(HKEY key, LPCWSTR name, LPDWORD reserved,
     return ERROR_SUCCESS;
 }
 
-LSTATUS __stdcall GameRegCloseKey(HKEY key) { return key == kOemHandle ? ERROR_SUCCESS : RegCloseKey(key); }
+LSTATUS __stdcall GameRegCloseKey(HKEY key) {
+    return key == kOemHandle ? ERROR_SUCCESS : rt::os::host::RegCloseKey(key);
+}
 
 // HRESULT XSystemGetConsoleId(size_t consoleIdSize, char* consoleId, size_t* consoleIdUsed).
 // XSystemConsoleIdBytes is 39 (including the terminator). An offline PC has no console id, so this returns a
@@ -1057,8 +1063,8 @@ bool STDMETHODCALLTYPE pkg_is_packaged(void*) { return XPackageIsPackagedProcess
 // there is no folder or no config. Wide on purpose: a game folder named outside the ANSI code page must reach the file
 // intact.
 std::string package_config() {
-    const auto env = sw::wide(sw::GAME_DIR);
-    const std::filesystem::path dir = env ? std::filesystem::path(*env) : rt::fs::game_dir();
+    const auto env = sw::path(sw::GAME_DIR);
+    const std::filesystem::path dir = env ? *env : rt::fs::game_dir();
     if (dir.empty()) return {};
     std::ifstream f(dir / L"MicrosoftGame.Config", std::ios::binary);
     if (!f) return {};
@@ -1090,12 +1096,9 @@ HRESULT STDMETHODCALLTYPE pkg_user_locale(void*, size_t size, char* locale) {
     if (!locale || !size) return E_INVALIDARG;
     const std::vector<std::string> declared = package_locales();
     if (declared.empty()) return S_OK;
-    wchar_t wide[LOCALE_NAME_MAX_LENGTH] = {};
-    char user[LOCALE_NAME_MAX_LENGTH * 4] = "";
-    if (GetUserDefaultLocaleName(wide, LOCALE_NAME_MAX_LENGTH) > 0)
-        rt::os::utf8_into(wide, user, sizeof(user));
+    const std::string user = rt::os::user_locale();
     const auto language = [](const std::string& name) { return name.substr(0, name.find('-')); };
-    const auto same = [](const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) == 0; };
+    const auto same = [](const std::string& a, const std::string& b) { return rt::os::iequals(a, b); };
     const std::string* pick = &declared.front();
     bool exact = false;
     for (const std::string& d : declared)

@@ -15,7 +15,7 @@
 // The executable links thunks for IXUserImpl slots 3-5, 7-14, 19-25 and 33-34 and IXUserGamertagImpl slot 3
 // (tools/gdk_runtime_calls.py, from the file alone; docs/runtime_imports.md). None of them is a private or PC-only
 // slot; those still log once when called.
-#include <windows.h>
+#include "os/win32_types.h"
 
 #include <atomic>
 #include <cstdint>
