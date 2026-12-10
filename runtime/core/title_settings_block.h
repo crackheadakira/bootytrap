@@ -1180,6 +1180,7 @@ struct EnumValue {
     std::int32_t value;
 };
 
+inline constexpr EnumValue kEnum_146c36128[] = {{"Mode1o1", 0}, {"Mode1o2", 1}, {"Mode2o3", 2}, {"Mode3o4", 3}, {"Mode4o5", 4}, {"Mode5o6", 5}, {"Mode7o8", 6}, {"Mode9o10", 7}, {"Mode11o12", 8}, {"Mode14o15", 9}, {"Mode29o30", 10}, {"Mode5o4", 11}, {"Mode3o2", 12}, {"Mode7o4", 13}, {"Mode2o1", 14}, {"Mode5o2", 15}};
 inline constexpr EnumValue kEnum_146c36168[] = {{"Default", 0}, {"On", 1}, {"Off", 2}};
 inline constexpr EnumValue kEnum_146c361a8[] = {{"Default", 0}};
 inline constexpr EnumValue kEnum_146c36208[] = {{"None", 3}};
@@ -1192,6 +1193,7 @@ inline constexpr EnumValue kEnum_146c36308[] = {{"On", 0}, {"Off", 2}};
 inline constexpr EnumValue kEnum_146c36328[] = {{"On", 0}, {"Off", 2}};
 inline constexpr EnumValue kEnum_146c36348[] = {{"Off", 0}, {"On", 2}};
 inline constexpr EnumValue kEnum_146c36388[] = {{"On", 0}, {"Off", 1}};
+inline constexpr EnumValue kEnum_146c363a8[] = {{"Light", 0}, {"Dark", 1}};
 inline constexpr EnumValue kEnum_146c363e8[] = {{"Off", 0}};
 inline constexpr EnumValue kEnum_146c36408[] = {{"Off", 0}};
 inline constexpr EnumValue kEnum_146c392c8[] = {{"Default", 2}};
@@ -1257,7 +1259,7 @@ inline constexpr Field kFields[] = {
     {"system.advancedGraphics.rtLocalShadows", 0x58c, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.rtLODLightShadows", 0x590, Kind::boolean},
     {"system.advancedGraphics.rtDynamicShadows", 0x591, Kind::boolean},
-    {"system.advancedGraphics.scalingMode", 0x594, Kind::enumeration},
+    {"system.advancedGraphics.scalingMode", 0x594, Kind::enumeration, kEnum_146c36128, sizeof(kEnum_146c36128) / sizeof(EnumValue)},
     {"system.advancedGraphics.scatteringVolumeQuality", 0x598, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.shadowAlphaShadowQuality", 0x59c, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.shadowAlphaTintedShadows", 0x5a0, Kind::boolean},
