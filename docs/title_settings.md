@@ -125,7 +125,8 @@ as for a width change. The height row is not shown.
 
 The start screen's Triangle ("Account Picker", text 0x52F60F96) opens the Settings app instead: its handler in the start
 node's update (0x1427ED654: message 0x069B5B5B -> FUN_14220F510 -> account service 0x143DCC850, result kept as the
-node's busy flag) is answered, for that call only (return address 0x1427ED6F6), by launching app 0x72417E17 entry
-0xD174B801 through the title's launcher (0x1423098A0, as the boot flow launches its apps) and returning "not busy". The
+node's busy flag) is answered, for that call only (return address 0x1427ED6F6), by launching app 0x72417E17
+(settings_menu) through the title's launcher (0x1423098A0) as the pause menu does, with the start screen's app
+(boot_flow 0xBAAB6434) as the opener in place of pause_menu (0x01C46AD2) and 0xD174B801 at params +0x18 and returning "not busy". The
 prompt reads "Settings" while the Settings screen is not open. larp saw only the prompt bar of a Settings app opened
 during the boot's load hold (the loading art over the rest); the start screen comes before that hold.

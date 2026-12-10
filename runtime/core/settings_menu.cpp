@@ -80,14 +80,17 @@ constexpr std::uint8_t kValueChangedEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x5
 constexpr std::ptrdiff_t kBlockInPage = 0x10;  // the page's edited block
 // The start screen's Triangle ("Account Picker") opens the Settings app instead: its handler (node update, the call
 // returning to 0x1427ED6F6) asks the active player's account service, 0x143DCC850(user) -> busy; the Settings app is
-// launched as the boot flow launches its apps, launch_app(app manager, app, entry, &params, 0)
+// launched as the pause menu launches it (test38: app 0x72417E17, "entry" 0x01C46AD2 = the opening app pause_menu,
+// params +0x18 = 0xD174B801), with the app open at the start screen, boot_flow, as the opener
 constexpr std::uint32_t kAccountServiceRva = 0x3DCC850;
 constexpr std::uint8_t kAccountServiceEntry[] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xCE};
 constexpr std::uint32_t kStartScreenTriangleReturnRva = 0x27ED6F6;
 constexpr std::uint32_t kAppManagerRva = 0x999ABD8;   // the app manager (global)
 constexpr std::uint32_t kLaunchAppRva = 0x23098A0;    // launch_app(manager, app hash, entry hash, &params, byte)
 constexpr std::uint32_t kLaunchParamsRva = 0x2309DB0;  // params(&params, context): 0x18 zero bytes, context at +0x18
-constexpr std::uint32_t kSettingsApp = 0x72417E17, kSettingsEntry = 0xD174B801;
+constexpr std::uint32_t kSettingsApp = 0x72417E17;  // settings_menu
+constexpr std::uint32_t kSettingsLaunchParam = 0xD174B801;
+constexpr std::uint32_t kBootFlowApp = 0xBAAB6434;  // boot_flow: the start screen's app
 constexpr std::uint32_t kAccountPickerText = 0x52F60F96;  // the start screen's "Account Picker" prompt
 // Every app launch goes through this: launch(manager, app, entry, &params, byte, byte); each is logged (which app,
 // entry and context the title uses where, e.g. for Settings from the pause menu)
@@ -555,8 +558,8 @@ std::uint8_t RT_CALLBACK account_service_hook(std::uint32_t user) {
         return 0;
     }
     alignas(16) std::uint8_t params[0x40] = {};
-    reinterpret_cast<LaunchParams>(g_base + kLaunchParamsRva)(params, 0);
-    reinterpret_cast<LaunchApp>(g_base + kLaunchAppRva)(manager, kSettingsApp, kSettingsEntry, params, 0);
+    reinterpret_cast<LaunchParams>(g_base + kLaunchParamsRva)(params, kSettingsLaunchParam);
+    reinterpret_cast<LaunchApp>(g_base + kLaunchAppRva)(manager, kSettingsApp, kBootFlowApp, params, 0);
     BT_INFO("settings menu", "start screen: Triangle opened Settings\n");
     return 0;
 }
