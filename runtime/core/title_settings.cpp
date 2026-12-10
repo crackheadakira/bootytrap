@@ -66,6 +66,24 @@ std::size_t width(Kind k) { return k == Kind::boolean ? 1 : k == Kind::u16 ? 2 :
 // resolution (the UI's own sizing follows from it)
 bool managed(std::string_view path) { return path.substr(0, 25) == "system.video.uiResolution"; }
 
+// Members no title code reads (docs/title_settings.md, "Which settings do something"): never written back
+bool unread(std::string_view path) {
+    static constexpr std::string_view kUnread[] = {
+        "system.graphics.graphicsQualityPreset", "system.graphics.textureQuality", "system.graphics.volumetricsQuality",
+        "system.graphics.waterQuality", "system.graphics.hdr", "system.advancedGraphics.asyncComputeEnabled",
+        "system.advancedGraphics.grassLod", "system.advancedGraphics.hairGpuMemoryBudget",
+        "system.advancedGraphics.pedMaxTextureQuality", "system.advancedGraphics.POMQuality",
+        "system.advancedGraphics.rtLODLightShadows", "system.advancedGraphics.scatteringVolumeQuality",
+        "system.advancedGraphics.shadowLongShadows", "system.advancedGraphics.sharpenIntensity",
+        "system.advancedGraphics.ssroSampleCount", "system.advancedGraphics.terrainShadowQuality",
+        "system.advancedGraphics.transferQueuesEnabled", "system.advancedGraphics.waterReflectionSSR",
+        "system.advancedGraphics.waterSurfaceWaveSimQuality", "system.advancedGraphics.mapMSAA", "system.ai.",
+        "system.audio.", "system.population."};
+    for (std::string_view u : kUnread)
+        if (path.substr(0, u.size()) == u) return true;
+    return false;
+}
+
 void follow_resolution(Block& b, bool log) {
     Video& v = b.system.video;
     if (v.uiResolution.width == v.resolutionFullscreen.width && v.uiResolution.height == v.resolutionFullscreen.height)
@@ -212,7 +230,7 @@ void RT_CALLBACK set_hook(void* manager, void* block) {
     std::vector<std::pair<std::string, std::string>> changed;
     for (const Field& f : kFields) {
         const std::size_t n = width(f.kind);
-        if (managed(f.path) || std::memcmp(now + f.offset, next + f.offset, n) == 0) continue;
+        if (managed(f.path) || unread(f.path) || std::memcmp(now + f.offset, next + f.offset, n) == 0) continue;
         std::string_view path = f.path;
         const bool system = path.substr(0, 7) == "system.";
         if (!system && !bootytrap::settings_file::value(game_key(path))) continue;

@@ -5,6 +5,7 @@
 
 #include "core/game_patches.h"
 #include "core/switches.h"
+#include "core/settings_menu.h"
 #include "core/title_settings.h"
 #include "core/log.h"
 #include "d3d12/xs/d3d12_xs_device.h"
@@ -62,6 +63,7 @@ bool install(std::uint8_t* base, std::size_t size) {
     rt::memory::note_title_allocation(base, size, rt::memory::Owner::image);
     bootytrap::game_patches::install(base);
     rt::title_settings::install(base);
+    rt::settings_menu::install(base);
     rt::d3d12_xs::install_streamer_hooks(base);
     bootytrap::wait_census::install(base);
     disable_hang_watchdog(base);

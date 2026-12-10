@@ -63,3 +63,39 @@ resolution), so `[game]` refuses it and it is never written back.
 
 This replaces serving a hand-edited presets.zmt (`presets-custom.xml` through `BOOTYTRAP_FILE_REPLACE`): the game reads
 its own presets, and `[game]` holds only what differs.
+
+## Which settings do something
+
+The title reads its live settings through `settings_current_system` (RVA 0x504C1B0, the current block's system part,
+80 callers) and the graphics apply. A dataflow scan of those (the pointer and its copies, into callees two deep; the
+scan and its result are kept with the parser tree as `system_reads.{py,tsv}`) finds 78 system fields read. Nothing
+reads these: `graphics.graphicsQualityPreset`, `textureQuality`, `volumetricsQuality`, `waterQuality`, the two unnamed
+graphics members at +0x48/+0x4C, and in `advancedGraphics` `grassLod`, `hairGpuMemoryBudget`,
+`pedMaxTextureQuality`, `POMQuality`, `rtLODLightShadows`, `scatteringVolumeQuality`, `shadowLongShadows`,
+`sharpenIntensity`, `ssroSampleCount`, `terrainShadowQuality`, `waterReflectionSSR`, `waterSurfaceWaveSimQuality`,
+`mapMSAA`, `asyncComputeEnabled`, `transferQueuesEnabled`; `hdr`, `ai.*`, `audio.*` and `population.*` only go into a
+whole-part copy registered through a data table (0x143356B80), no gameplay code. A static scan can miss a read that
+bypasses the getter: a run that changes one of them is the last word. These are not written back to `settings.toml`
+and not offered in the Settings screen.
+
+## Settings screen
+
+The title's Settings app builds its tabs in `settings_page_build_tabs` (0x1423A5590) through `settings_page_add_tab`
+(0x1423A5790: id, name hash, page id, layout; the tab bar shows the text of the page id). When a tab opens, its rows
+come from a walk over the block's parser members: a member is taken when its attribute object (member +8 -> description,
+whose first qword is the object; vtable has/get/third) answers the tab attribute with the tab's id, goes into the section
+its section attribute names, and gets the row kind its type gives (bool switch, enum choice, number slider with the
+integer range attributes). The Graphics tab (id `joaat("Graphics")`, page 0x9A46CDB1) exists in the title's data, 19
+members name it, but the console build never adds it.
+
+`runtime/core/settings_menu.cpp` adds Video (ours, `joaat("Video")`) and Graphics before Controls, through the title's
+adder, and hooks the walk's per-member callback (0x14239DEB0): for each member it places, decided by the value's offset
+in the page's edited block (so `resolutionFullscreen` and `uiResolution`, which share their member descriptions, are
+told apart), the description points at an attribute object of ours while the title decides and makes the row, then back
+at its own. Ours answers the tab and the section (and an integer range where a member has none) and passes every other
+attribute to the member's own object. Video: resolution, frame rate limit, vSync, triple buffering, FSR quality, scaling
+mode. Graphics: the title's members less those nothing reads, plus the read `advancedGraphics` members and
+`physics.quality` in an "Advanced" section. A change is committed when the Settings screen closes (`settings_page_close`
+-> `settings_mgr_set`); `settings_needs_restart` (0x1422448C0) sends resolution, refresh, vSync, triple buffering, TAA, FSR,
+most graphics qualities, HDR and about 17 advanced members through the title's in-process reset (applied by
+`settings_mgr_apply_restart_pending`, manager vtable +0xA8), the rest apply at the next update.
