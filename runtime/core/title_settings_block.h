@@ -158,7 +158,7 @@ static_assert(offsetof(S_bc7c8732, m_acb7d548) == 0x14);
 static_assert(offsetof(S_bc7c8732, m_ef1089a0) == 0x18);
 
 // parser structure 0x28e09c94
-struct S_28e09c94 {
+struct Accessibility {
     std::uint8_t pad_0[0x8];
     std::uint16_t m_1141d443;
     std::uint16_t m_112b5803;
@@ -172,19 +172,19 @@ struct S_28e09c94 {
     std::uint32_t m_40db3318;
     std::int32_t m_10d6ddf3;  // enumeration
 };
-static_assert(sizeof(S_28e09c94) == 0x28);
-static_assert(offsetof(S_28e09c94, m_1141d443) == 0x8);
-static_assert(offsetof(S_28e09c94, m_112b5803) == 0xa);
-static_assert(offsetof(S_28e09c94, m_e093af66) == 0x10);
-static_assert(offsetof(S_28e09c94, m_3c30a629) == 0x11);
-static_assert(offsetof(S_28e09c94, m_cb0db478) == 0x14);
-static_assert(offsetof(S_28e09c94, m_e638e9dd) == 0x18);
-static_assert(offsetof(S_28e09c94, m_2e4a3f2c) == 0x1c);
-static_assert(offsetof(S_28e09c94, m_40db3318) == 0x20);
-static_assert(offsetof(S_28e09c94, m_10d6ddf3) == 0x24);
+static_assert(sizeof(Accessibility) == 0x28);
+static_assert(offsetof(Accessibility, m_1141d443) == 0x8);
+static_assert(offsetof(Accessibility, m_112b5803) == 0xa);
+static_assert(offsetof(Accessibility, m_e093af66) == 0x10);
+static_assert(offsetof(Accessibility, m_3c30a629) == 0x11);
+static_assert(offsetof(Accessibility, m_cb0db478) == 0x14);
+static_assert(offsetof(Accessibility, m_e638e9dd) == 0x18);
+static_assert(offsetof(Accessibility, m_2e4a3f2c) == 0x1c);
+static_assert(offsetof(Accessibility, m_40db3318) == 0x20);
+static_assert(offsetof(Accessibility, m_10d6ddf3) == 0x24);
 
 // parser structure 0x8b7ecfea
-struct S_8b7ecfea {
+struct Camera {
     std::uint8_t pad_0[0x8];
     std::uint16_t m_1141d443;
     std::uint16_t m_112b5803;
@@ -192,15 +192,15 @@ struct S_8b7ecfea {
     S_60a15ef0 m_8f12d59c;
     S_deed6d83 m_e76cda01;
     S_bc7c8732 m_9c002b5e;
-    S_28e09c94 m_cb20b040;
+    Accessibility accessibility;
 };
-static_assert(sizeof(S_8b7ecfea) == 0xe0);
-static_assert(offsetof(S_8b7ecfea, m_1141d443) == 0x8);
-static_assert(offsetof(S_8b7ecfea, m_112b5803) == 0xa);
-static_assert(offsetof(S_8b7ecfea, m_8f12d59c) == 0x10);
-static_assert(offsetof(S_8b7ecfea, m_e76cda01) == 0x70);
-static_assert(offsetof(S_8b7ecfea, m_9c002b5e) == 0x98);
-static_assert(offsetof(S_8b7ecfea, m_cb20b040) == 0xb8);
+static_assert(sizeof(Camera) == 0xe0);
+static_assert(offsetof(Camera, m_1141d443) == 0x8);
+static_assert(offsetof(Camera, m_112b5803) == 0xa);
+static_assert(offsetof(Camera, m_8f12d59c) == 0x10);
+static_assert(offsetof(Camera, m_e76cda01) == 0x70);
+static_assert(offsetof(Camera, m_9c002b5e) == 0x98);
+static_assert(offsetof(Camera, accessibility) == 0xb8);
 
 // parser structure 0xbe7642fb
 struct S_be7642fb {
@@ -314,13 +314,13 @@ struct S_627aa927 {
     std::uint16_t m_1141d443;
     std::uint16_t m_112b5803;
     std::uint8_t pad_c[0x4];
-    std::uint32_t m_3301e662;
+    std::uint32_t vibration;
     std::uint8_t pad_14[0x4];
 };
 static_assert(sizeof(S_627aa927) == 0x18);
 static_assert(offsetof(S_627aa927, m_1141d443) == 0x8);
 static_assert(offsetof(S_627aa927, m_112b5803) == 0xa);
-static_assert(offsetof(S_627aa927, m_3301e662) == 0x10);
+static_assert(offsetof(S_627aa927, vibration) == 0x10);
 
 // parser structure 0x8715cde9
 struct S_8715cde9 {
@@ -347,7 +347,7 @@ static_assert(offsetof(S_8715cde9, m_703f8c47) == 0x1d);
 static_assert(offsetof(S_8715cde9, m_449bfb43) == 0x1e);
 
 // parser structure 0xb397959f
-struct S_b397959f {
+struct Accessibility_b397959f {
     std::uint8_t pad_0[0x8];
     std::uint16_t m_1141d443;
     std::uint16_t m_112b5803;
@@ -381,37 +381,37 @@ struct S_b397959f {
     bool m_336b85d4;
     std::uint8_t pad_5f[0x1];
 };
-static_assert(sizeof(S_b397959f) == 0x60);
-static_assert(offsetof(S_b397959f, m_1141d443) == 0x8);
-static_assert(offsetof(S_b397959f, m_112b5803) == 0xa);
-static_assert(offsetof(S_b397959f, m_f8c6acf3) == 0x10);
-static_assert(offsetof(S_b397959f, m_e72b7dcd) == 0x14);
-static_assert(offsetof(S_b397959f, m_44c0d1e9) == 0x18);
-static_assert(offsetof(S_b397959f, m_0a984ad6) == 0x1c);
-static_assert(offsetof(S_b397959f, m_41c31003) == 0x20);
-static_assert(offsetof(S_b397959f, m_e625f727) == 0x24);
-static_assert(offsetof(S_b397959f, m_ff80866c) == 0x28);
-static_assert(offsetof(S_b397959f, m_8e4ca054) == 0x2c);
-static_assert(offsetof(S_b397959f, m_6e681155) == 0x30);
-static_assert(offsetof(S_b397959f, m_8bbdfc6f) == 0x34);
-static_assert(offsetof(S_b397959f, m_4b940df7) == 0x38);
-static_assert(offsetof(S_b397959f, m_bf1a0b77) == 0x3c);
-static_assert(offsetof(S_b397959f, m_1d9f72ca) == 0x40);
-static_assert(offsetof(S_b397959f, m_66d342f5) == 0x44);
-static_assert(offsetof(S_b397959f, m_925f27ee) == 0x48);
-static_assert(offsetof(S_b397959f, m_278dff92) == 0x49);
-static_assert(offsetof(S_b397959f, m_21a6e810) == 0x4a);
-static_assert(offsetof(S_b397959f, m_5fdbb4a0) == 0x4b);
-static_assert(offsetof(S_b397959f, m_06af81a1) == 0x4c);
-static_assert(offsetof(S_b397959f, m_dd537686) == 0x50);
-static_assert(offsetof(S_b397959f, m_0a5a01db) == 0x54);
-static_assert(offsetof(S_b397959f, m_8c3f693c) == 0x58);
-static_assert(offsetof(S_b397959f, m_26dc53f7) == 0x5c);
-static_assert(offsetof(S_b397959f, m_3e52435a) == 0x5d);
-static_assert(offsetof(S_b397959f, m_336b85d4) == 0x5e);
+static_assert(sizeof(Accessibility_b397959f) == 0x60);
+static_assert(offsetof(Accessibility_b397959f, m_1141d443) == 0x8);
+static_assert(offsetof(Accessibility_b397959f, m_112b5803) == 0xa);
+static_assert(offsetof(Accessibility_b397959f, m_f8c6acf3) == 0x10);
+static_assert(offsetof(Accessibility_b397959f, m_e72b7dcd) == 0x14);
+static_assert(offsetof(Accessibility_b397959f, m_44c0d1e9) == 0x18);
+static_assert(offsetof(Accessibility_b397959f, m_0a984ad6) == 0x1c);
+static_assert(offsetof(Accessibility_b397959f, m_41c31003) == 0x20);
+static_assert(offsetof(Accessibility_b397959f, m_e625f727) == 0x24);
+static_assert(offsetof(Accessibility_b397959f, m_ff80866c) == 0x28);
+static_assert(offsetof(Accessibility_b397959f, m_8e4ca054) == 0x2c);
+static_assert(offsetof(Accessibility_b397959f, m_6e681155) == 0x30);
+static_assert(offsetof(Accessibility_b397959f, m_8bbdfc6f) == 0x34);
+static_assert(offsetof(Accessibility_b397959f, m_4b940df7) == 0x38);
+static_assert(offsetof(Accessibility_b397959f, m_bf1a0b77) == 0x3c);
+static_assert(offsetof(Accessibility_b397959f, m_1d9f72ca) == 0x40);
+static_assert(offsetof(Accessibility_b397959f, m_66d342f5) == 0x44);
+static_assert(offsetof(Accessibility_b397959f, m_925f27ee) == 0x48);
+static_assert(offsetof(Accessibility_b397959f, m_278dff92) == 0x49);
+static_assert(offsetof(Accessibility_b397959f, m_21a6e810) == 0x4a);
+static_assert(offsetof(Accessibility_b397959f, m_5fdbb4a0) == 0x4b);
+static_assert(offsetof(Accessibility_b397959f, m_06af81a1) == 0x4c);
+static_assert(offsetof(Accessibility_b397959f, m_dd537686) == 0x50);
+static_assert(offsetof(Accessibility_b397959f, m_0a5a01db) == 0x54);
+static_assert(offsetof(Accessibility_b397959f, m_8c3f693c) == 0x58);
+static_assert(offsetof(Accessibility_b397959f, m_26dc53f7) == 0x5c);
+static_assert(offsetof(Accessibility_b397959f, m_3e52435a) == 0x5d);
+static_assert(offsetof(Accessibility_b397959f, m_336b85d4) == 0x5e);
 
 // parser structure 0xd9a56b96
-struct S_d9a56b96 {
+struct Controls {
     std::uint8_t pad_0[0x8];
     std::uint16_t m_1141d443;
     std::uint16_t m_112b5803;
@@ -422,18 +422,18 @@ struct S_d9a56b96 {
     S_7bab4fdf m_e8c91000;
     S_627aa927 m_65b0928e;
     S_8715cde9 m_a5341017;
-    S_b397959f m_cb20b040;
+    Accessibility_b397959f accessibility;
 };
-static_assert(sizeof(S_d9a56b96) == 0x168);
-static_assert(offsetof(S_d9a56b96, m_1141d443) == 0x8);
-static_assert(offsetof(S_d9a56b96, m_112b5803) == 0xa);
-static_assert(offsetof(S_d9a56b96, m_fb387d8b) == 0x10);
-static_assert(offsetof(S_d9a56b96, m_8f12d59c) == 0x28);
-static_assert(offsetof(S_d9a56b96, m_e76cda01) == 0x68);
-static_assert(offsetof(S_d9a56b96, m_e8c91000) == 0xa8);
-static_assert(offsetof(S_d9a56b96, m_65b0928e) == 0xd0);
-static_assert(offsetof(S_d9a56b96, m_a5341017) == 0xe8);
-static_assert(offsetof(S_d9a56b96, m_cb20b040) == 0x108);
+static_assert(sizeof(Controls) == 0x168);
+static_assert(offsetof(Controls, m_1141d443) == 0x8);
+static_assert(offsetof(Controls, m_112b5803) == 0xa);
+static_assert(offsetof(Controls, m_fb387d8b) == 0x10);
+static_assert(offsetof(Controls, m_8f12d59c) == 0x28);
+static_assert(offsetof(Controls, m_e76cda01) == 0x68);
+static_assert(offsetof(Controls, m_e8c91000) == 0xa8);
+static_assert(offsetof(Controls, m_65b0928e) == 0xd0);
+static_assert(offsetof(Controls, m_a5341017) == 0xe8);
+static_assert(offsetof(Controls, accessibility) == 0x108);
 
 // parser structure 0x66bd68d2
 struct S_66bd68d2 {
@@ -486,12 +486,12 @@ static_assert(offsetof(S_9c3a61be, m_7db4a7fa) == 0x24);
 static_assert(offsetof(S_9c3a61be, m_6eed84ff) == 0x28);
 
 // parser structure 0x9575a8c8
-struct S_9575a8c8 {
+struct Hud {
     std::uint8_t pad_0[0x8];
     std::uint16_t m_1141d443;
     std::uint16_t m_112b5803;
     std::uint8_t pad_c[0x4];
-    std::int32_t m_c89952df;  // enumeration
+    std::int32_t subtitles;  // enumeration
     std::int32_t m_33bc3e71;  // enumeration
     std::int32_t m_00ba555f;  // enumeration
     bool m_d934e616;
@@ -532,46 +532,46 @@ struct S_9575a8c8 {
     std::uint32_t m_b735e4cc;
     std::uint8_t pad_54[0x4];
 };
-static_assert(sizeof(S_9575a8c8) == 0x58);
-static_assert(offsetof(S_9575a8c8, m_1141d443) == 0x8);
-static_assert(offsetof(S_9575a8c8, m_112b5803) == 0xa);
-static_assert(offsetof(S_9575a8c8, m_c89952df) == 0x10);
-static_assert(offsetof(S_9575a8c8, m_33bc3e71) == 0x14);
-static_assert(offsetof(S_9575a8c8, m_00ba555f) == 0x18);
-static_assert(offsetof(S_9575a8c8, m_d934e616) == 0x1c);
-static_assert(offsetof(S_9575a8c8, m_125b4637) == 0x1d);
-static_assert(offsetof(S_9575a8c8, m_78c8f20f) == 0x1e);
-static_assert(offsetof(S_9575a8c8, m_9c0c6288) == 0x1f);
-static_assert(offsetof(S_9575a8c8, m_f8175bd0) == 0x20);
-static_assert(offsetof(S_9575a8c8, m_35a18d59) == 0x21);
-static_assert(offsetof(S_9575a8c8, m_f11ead17) == 0x22);
-static_assert(offsetof(S_9575a8c8, m_9f76778b) == 0x23);
-static_assert(offsetof(S_9575a8c8, m_541e3249) == 0x24);
-static_assert(offsetof(S_9575a8c8, m_e415fdb4) == 0x25);
-static_assert(offsetof(S_9575a8c8, m_ab1347a3) == 0x26);
-static_assert(offsetof(S_9575a8c8, m_74aecfec) == 0x27);
-static_assert(offsetof(S_9575a8c8, m_0459f938) == 0x28);
-static_assert(offsetof(S_9575a8c8, m_1abb5826) == 0x29);
-static_assert(offsetof(S_9575a8c8, m_15d7cdac) == 0x2a);
-static_assert(offsetof(S_9575a8c8, m_340e1bac) == 0x2b);
-static_assert(offsetof(S_9575a8c8, m_0827a5ad) == 0x2c);
-static_assert(offsetof(S_9575a8c8, m_36d2b958) == 0x2d);
-static_assert(offsetof(S_9575a8c8, m_e02c21c0) == 0x2e);
-static_assert(offsetof(S_9575a8c8, m_09afba4c) == 0x2f);
-static_assert(offsetof(S_9575a8c8, m_6a61a56c) == 0x30);
-static_assert(offsetof(S_9575a8c8, m_913fd5e4) == 0x31);
-static_assert(offsetof(S_9575a8c8, m_a36014b0) == 0x32);
-static_assert(offsetof(S_9575a8c8, m_fa56b0d2) == 0x33);
-static_assert(offsetof(S_9575a8c8, m_0b994ec8) == 0x34);
-static_assert(offsetof(S_9575a8c8, m_d0698164) == 0x35);
-static_assert(offsetof(S_9575a8c8, m_3c65ddf2) == 0x38);
-static_assert(offsetof(S_9575a8c8, m_95e5c725) == 0x3c);
-static_assert(offsetof(S_9575a8c8, m_b0b89380) == 0x40);
-static_assert(offsetof(S_9575a8c8, m_d10b92fb) == 0x44);
-static_assert(offsetof(S_9575a8c8, m_9d7981dd) == 0x48);
-static_assert(offsetof(S_9575a8c8, m_36d60978) == 0x49);
-static_assert(offsetof(S_9575a8c8, m_64239635) == 0x4c);
-static_assert(offsetof(S_9575a8c8, m_b735e4cc) == 0x50);
+static_assert(sizeof(Hud) == 0x58);
+static_assert(offsetof(Hud, m_1141d443) == 0x8);
+static_assert(offsetof(Hud, m_112b5803) == 0xa);
+static_assert(offsetof(Hud, subtitles) == 0x10);
+static_assert(offsetof(Hud, m_33bc3e71) == 0x14);
+static_assert(offsetof(Hud, m_00ba555f) == 0x18);
+static_assert(offsetof(Hud, m_d934e616) == 0x1c);
+static_assert(offsetof(Hud, m_125b4637) == 0x1d);
+static_assert(offsetof(Hud, m_78c8f20f) == 0x1e);
+static_assert(offsetof(Hud, m_9c0c6288) == 0x1f);
+static_assert(offsetof(Hud, m_f8175bd0) == 0x20);
+static_assert(offsetof(Hud, m_35a18d59) == 0x21);
+static_assert(offsetof(Hud, m_f11ead17) == 0x22);
+static_assert(offsetof(Hud, m_9f76778b) == 0x23);
+static_assert(offsetof(Hud, m_541e3249) == 0x24);
+static_assert(offsetof(Hud, m_e415fdb4) == 0x25);
+static_assert(offsetof(Hud, m_ab1347a3) == 0x26);
+static_assert(offsetof(Hud, m_74aecfec) == 0x27);
+static_assert(offsetof(Hud, m_0459f938) == 0x28);
+static_assert(offsetof(Hud, m_1abb5826) == 0x29);
+static_assert(offsetof(Hud, m_15d7cdac) == 0x2a);
+static_assert(offsetof(Hud, m_340e1bac) == 0x2b);
+static_assert(offsetof(Hud, m_0827a5ad) == 0x2c);
+static_assert(offsetof(Hud, m_36d2b958) == 0x2d);
+static_assert(offsetof(Hud, m_e02c21c0) == 0x2e);
+static_assert(offsetof(Hud, m_09afba4c) == 0x2f);
+static_assert(offsetof(Hud, m_6a61a56c) == 0x30);
+static_assert(offsetof(Hud, m_913fd5e4) == 0x31);
+static_assert(offsetof(Hud, m_a36014b0) == 0x32);
+static_assert(offsetof(Hud, m_fa56b0d2) == 0x33);
+static_assert(offsetof(Hud, m_0b994ec8) == 0x34);
+static_assert(offsetof(Hud, m_d0698164) == 0x35);
+static_assert(offsetof(Hud, m_3c65ddf2) == 0x38);
+static_assert(offsetof(Hud, m_95e5c725) == 0x3c);
+static_assert(offsetof(Hud, m_b0b89380) == 0x40);
+static_assert(offsetof(Hud, m_d10b92fb) == 0x44);
+static_assert(offsetof(Hud, m_9d7981dd) == 0x48);
+static_assert(offsetof(Hud, m_36d60978) == 0x49);
+static_assert(offsetof(Hud, m_64239635) == 0x4c);
+static_assert(offsetof(Hud, m_b735e4cc) == 0x50);
 
 // parser structure 0x7995f786
 struct S_7995f786 {
@@ -631,7 +631,7 @@ static_assert(offsetof(Prompts, m_b791a304) == 0x1c);
 static_assert(offsetof(Prompts, m_7fe79cee) == 0x1d);
 
 // parser structure 0x10451a40
-struct S_10451a40 {
+struct Display {
     std::uint8_t pad_0[0x8];
     std::uint16_t m_1141d443;
     std::uint16_t m_112b5803;
@@ -660,41 +660,41 @@ struct S_10451a40 {
     std::int32_t m_53bb964a;  // enumeration
     S_66bd68d2 m_3588d43d;
     S_9c3a61be m_b8462278;
-    S_9575a8c8 m_944fa9d9;
+    Hud hud;
     S_7995f786 m_68e02bfa;
     S_0dd1e76f m_1bf8d88a;
     S_d21b1559 m_7a51a424;
     Prompts prompts;
 };
-static_assert(sizeof(S_10451a40) == 0x148);
-static_assert(offsetof(S_10451a40, m_1141d443) == 0x8);
-static_assert(offsetof(S_10451a40, m_112b5803) == 0xa);
-static_assert(offsetof(S_10451a40, sharpenIntensity) == 0x10);
-static_assert(offsetof(S_10451a40, m_f11f9fe5) == 0x14);
-static_assert(offsetof(S_10451a40, m_3e8db8da) == 0x1c);
-static_assert(offsetof(S_10451a40, m_2af4b66c) == 0x20);
-static_assert(offsetof(S_10451a40, m_d1b9c932) == 0x24);
-static_assert(offsetof(S_10451a40, m_814396ba) == 0x28);
-static_assert(offsetof(S_10451a40, m_afa35783) == 0x2c);
-static_assert(offsetof(S_10451a40, m_c46921d4) == 0x30);
-static_assert(offsetof(S_10451a40, m_14054e56) == 0x34);
-static_assert(offsetof(S_10451a40, m_a9d2a76e) == 0x35);
-static_assert(offsetof(S_10451a40, m_671dfd91) == 0x38);
-static_assert(offsetof(S_10451a40, m_90ca2d9c) == 0x3c);
-static_assert(offsetof(S_10451a40, m_21a48e16) == 0x3d);
-static_assert(offsetof(S_10451a40, m_fae710c8) == 0x3e);
-static_assert(offsetof(S_10451a40, m_91a715de) == 0x3f);
-static_assert(offsetof(S_10451a40, m_907ca2e1) == 0x40);
-static_assert(offsetof(S_10451a40, m_92d08faf) == 0x44);
-static_assert(offsetof(S_10451a40, m_f6c5b953) == 0x48);
-static_assert(offsetof(S_10451a40, m_53bb964a) == 0x4c);
-static_assert(offsetof(S_10451a40, m_3588d43d) == 0x50);
-static_assert(offsetof(S_10451a40, m_b8462278) == 0x68);
-static_assert(offsetof(S_10451a40, m_944fa9d9) == 0x98);
-static_assert(offsetof(S_10451a40, m_68e02bfa) == 0xf0);
-static_assert(offsetof(S_10451a40, m_1bf8d88a) == 0x100);
-static_assert(offsetof(S_10451a40, m_7a51a424) == 0x110);
-static_assert(offsetof(S_10451a40, prompts) == 0x128);
+static_assert(sizeof(Display) == 0x148);
+static_assert(offsetof(Display, m_1141d443) == 0x8);
+static_assert(offsetof(Display, m_112b5803) == 0xa);
+static_assert(offsetof(Display, sharpenIntensity) == 0x10);
+static_assert(offsetof(Display, m_f11f9fe5) == 0x14);
+static_assert(offsetof(Display, m_3e8db8da) == 0x1c);
+static_assert(offsetof(Display, m_2af4b66c) == 0x20);
+static_assert(offsetof(Display, m_d1b9c932) == 0x24);
+static_assert(offsetof(Display, m_814396ba) == 0x28);
+static_assert(offsetof(Display, m_afa35783) == 0x2c);
+static_assert(offsetof(Display, m_c46921d4) == 0x30);
+static_assert(offsetof(Display, m_14054e56) == 0x34);
+static_assert(offsetof(Display, m_a9d2a76e) == 0x35);
+static_assert(offsetof(Display, m_671dfd91) == 0x38);
+static_assert(offsetof(Display, m_90ca2d9c) == 0x3c);
+static_assert(offsetof(Display, m_21a48e16) == 0x3d);
+static_assert(offsetof(Display, m_fae710c8) == 0x3e);
+static_assert(offsetof(Display, m_91a715de) == 0x3f);
+static_assert(offsetof(Display, m_907ca2e1) == 0x40);
+static_assert(offsetof(Display, m_92d08faf) == 0x44);
+static_assert(offsetof(Display, m_f6c5b953) == 0x48);
+static_assert(offsetof(Display, m_53bb964a) == 0x4c);
+static_assert(offsetof(Display, m_3588d43d) == 0x50);
+static_assert(offsetof(Display, m_b8462278) == 0x68);
+static_assert(offsetof(Display, hud) == 0x98);
+static_assert(offsetof(Display, m_68e02bfa) == 0xf0);
+static_assert(offsetof(Display, m_1bf8d88a) == 0x100);
+static_assert(offsetof(Display, m_7a51a424) == 0x110);
+static_assert(offsetof(Display, prompts) == 0x128);
 
 // parser structure 0xfe4f2965
 struct S_fe4f2965 {
@@ -713,7 +713,7 @@ static_assert(offsetof(S_fe4f2965, m_074c2278) == 0x10);
 static_assert(offsetof(S_fe4f2965, m_3854ffe5) == 0x11);
 
 // parser structure 0x8aed294f
-struct S_8aed294f {
+struct General {
     std::uint8_t pad_0[0x8];
     std::uint16_t m_1141d443;
     std::uint16_t m_112b5803;
@@ -725,7 +725,7 @@ struct S_8aed294f {
     std::int32_t m_9c0e774c;  // enumeration
     std::int32_t m_d649ef0f;  // enumeration
     std::int32_t m_e608de7b;  // enumeration
-    std::uint8_t m_4b62d3b2[0x4];  // parser type 11
+    std::uint8_t language[0x4];  // parser type 11
     bool m_f2d39db9;
     std::uint8_t pad_29[0x3];
     std::uint32_t m_0d17e393;
@@ -733,37 +733,37 @@ struct S_8aed294f {
     std::int32_t m_87ab08cb;  // enumeration
     S_fe4f2965 m_1b683f81;
 };
-static_assert(sizeof(S_8aed294f) == 0x50);
-static_assert(offsetof(S_8aed294f, m_1141d443) == 0x8);
-static_assert(offsetof(S_8aed294f, m_112b5803) == 0xa);
-static_assert(offsetof(S_8aed294f, m_6293d9ce) == 0x10);
-static_assert(offsetof(S_8aed294f, m_e0da9a22) == 0x11);
-static_assert(offsetof(S_8aed294f, m_b7ab4813) == 0x14);
-static_assert(offsetof(S_8aed294f, m_9c0e774c) == 0x18);
-static_assert(offsetof(S_8aed294f, m_d649ef0f) == 0x1c);
-static_assert(offsetof(S_8aed294f, m_e608de7b) == 0x20);
-static_assert(offsetof(S_8aed294f, m_4b62d3b2) == 0x24);
-static_assert(offsetof(S_8aed294f, m_f2d39db9) == 0x28);
-static_assert(offsetof(S_8aed294f, m_0d17e393) == 0x2c);
-static_assert(offsetof(S_8aed294f, m_b83743f0) == 0x30);
-static_assert(offsetof(S_8aed294f, m_87ab08cb) == 0x34);
-static_assert(offsetof(S_8aed294f, m_1b683f81) == 0x38);
+static_assert(sizeof(General) == 0x50);
+static_assert(offsetof(General, m_1141d443) == 0x8);
+static_assert(offsetof(General, m_112b5803) == 0xa);
+static_assert(offsetof(General, m_6293d9ce) == 0x10);
+static_assert(offsetof(General, m_e0da9a22) == 0x11);
+static_assert(offsetof(General, m_b7ab4813) == 0x14);
+static_assert(offsetof(General, m_9c0e774c) == 0x18);
+static_assert(offsetof(General, m_d649ef0f) == 0x1c);
+static_assert(offsetof(General, m_e608de7b) == 0x20);
+static_assert(offsetof(General, language) == 0x24);
+static_assert(offsetof(General, m_f2d39db9) == 0x28);
+static_assert(offsetof(General, m_0d17e393) == 0x2c);
+static_assert(offsetof(General, m_b83743f0) == 0x30);
+static_assert(offsetof(General, m_87ab08cb) == 0x34);
+static_assert(offsetof(General, m_1b683f81) == 0x38);
 
 // parser structure 0x8c1c3948
 struct Profile {
     std::uint8_t pad_0[0x10];
     Audio audio;
-    S_8b7ecfea m_25584db6;
-    S_d9a56b96 m_23683a0d;
-    S_10451a40 m_17d82a47;
-    S_8aed294f m_6b34fe60;
+    Camera camera;
+    Controls controls;
+    Display display;
+    General general;
 };
 static_assert(sizeof(Profile) == 0x440);
 static_assert(offsetof(Profile, audio) == 0x10);
-static_assert(offsetof(Profile, m_25584db6) == 0x60);
-static_assert(offsetof(Profile, m_23683a0d) == 0x140);
-static_assert(offsetof(Profile, m_17d82a47) == 0x2a8);
-static_assert(offsetof(Profile, m_6b34fe60) == 0x3f0);
+static_assert(offsetof(Profile, camera) == 0x60);
+static_assert(offsetof(Profile, controls) == 0x140);
+static_assert(offsetof(Profile, display) == 0x2a8);
+static_assert(offsetof(Profile, general) == 0x3f0);
 
 // parser structure 0x299f3ebe
 struct Graphics {
@@ -1208,6 +1208,8 @@ struct Field {
 };
 
 inline constexpr Field kFields[] = {
+    {"profile.display.sharpenIntensity", 0x2c8, Kind::f32},
+    {"profile.display.hud.subtitles", 0x360, Kind::enumeration},
     {"system.graphics.hdr", 0x470, Kind::boolean},
     {"system.graphics.gamma", 0x490, Kind::u32},
     {"system.graphics.ambientLightingQuality", 0x494, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
