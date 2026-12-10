@@ -1051,8 +1051,15 @@ TextFind g_text_find = nullptr;
 const TextEntry kSettingsPrompt{&kTextVtable, "Settings"};
 
 void* RT_CALLBACK text_find_hook(std::uint64_t* table, std::uint32_t hash, std::uint8_t exact, void* handle) {
-    // the start screen's Triangle prompt names what it opens now (inside Settings, its Account tab keeps the title's)
-    if (hash == kAccountPickerText && !*reinterpret_cast<void**>(g_base + kSettingsOpenRva)) {
+    // the start screen's Triangle prompt names what it opens now, also while Settings closes (the start screen asks
+    // again then); whether Settings itself shows this text is logged
+    if (hash == kAccountPickerText) {
+        if (*reinterpret_cast<void**>(g_base + kSettingsOpenRva)) {
+            static std::atomic<unsigned> logged{0};
+            if (logged.fetch_add(1) < 8)
+                BT_INFO("settings menu", "text 0x%08x (Account Picker) asked while Settings is open, from title+0x%llx\n",
+                        hash, static_cast<unsigned long long>(image_rva(__builtin_return_address(0))));
+        }
         void* entry = g_text_find(table, hash, exact, handle);
         if (handle)
             reinterpret_cast<HandleSet>(g_base + kHandleSetRva)(handle,

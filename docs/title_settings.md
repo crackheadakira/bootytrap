@@ -128,7 +128,7 @@ node's update (0x1427ED654: message 0x069B5B5B -> FUN_14220F510 -> account servi
 node's busy flag) is answered, for that call only (return address 0x1427ED6F6), by launching app 0x72417E17
 (settings_menu) through the title's launcher (0x1423098A0) as the pause menu does, with the start screen's app
 (boot_flow 0xBAAB6434) as the opener in place of pause_menu (0x01C46AD2) and 0xD174B801 at params +0x18 and returning "not busy". The
-prompt reads "Settings" while the Settings screen is not open. The Settings screen waits on its background picture (asset
+prompt reads "Settings" (text 0x52F60F96 answered always: the start screen asks again while Settings closes). The Settings screen waits on its background picture (asset
 0x0FEC7BA40B8B26DA), which streams through an asset store the title starts only at the session init (0x141DB2820 mode
 8 -> 0x14586E500 -> store start 0x14586E550): before that the store's pump (0x1401B2B30, run by the streaming thread)
 skips it and the request stays queued (test57: record state 0 for good; in game state 2 within 0.4 s). So the Triangle
