@@ -1,11 +1,16 @@
 #include "core/settings_menu.h"
 
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 #include <atomic>
 #include <cstddef>
 #include <iterator>
 #include <mutex>
 #include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -63,6 +68,15 @@ constexpr std::uint8_t kWalkEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41,
 // Attribute ids are numbers the title hands out at start-up, kept in these globals
 constexpr std::uint32_t kAttrTabRva = 0x98D5380, kAttrSectionRva = 0x98D5374;
 constexpr std::uint32_t kAttrMinRva = 0x98D4AC0, kAttrMaxRva = 0x98D4AC4, kAttrStepRva = 0x98D4AD0;
+constexpr std::uint32_t kAttrLabelRva = 0x98D5348;  // a row's label text id
+// The title's one text find, text_find(&table, hash, exact, handle) -> entry: TheText's lookup and the text handles
+// UI elements keep both end in it
+constexpr std::uint32_t kTextFindRva = 0x37580D0;
+constexpr std::uint8_t kTextFindEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                           0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78};
+constexpr std::uint32_t kAnyTableRva = 0xAB444D8;   // the "any table" id, loaded while the title's tables are
+constexpr std::uint32_t kHandleSetRva = 0x9B30D0;   // (handle's table ref, table id, 0): a handle's table
+constexpr std::uint32_t kSettingsOpenRva = 0x78AEF40;  // the Settings page's view model while it is open
 // The walked block is the Settings page's edited copy: page +0x10, the walk's rows object at page +0x1008
 constexpr std::ptrdiff_t kBlockFromRows = 0x10 - 0x1008;
 
@@ -77,6 +91,7 @@ struct Place {
     std::uint32_t tab;     // kHidden takes a member off its tab
     std::uint32_t section;
     Range range;
+    const char* label = nullptr;  // nullptr: made from the member's name
 };
 
 #define SYS(part, member) \
@@ -88,13 +103,29 @@ struct Place {
 // Only members the title's code reads (docs/title_settings.md, "Which settings do something")
 const Place kPlaces[] = {
     // Video
-    {SYS2(video, resolutionFullscreen, width), "video.resolutionFullscreen.width", kVideoTab, kVideoPage, {}},
-    {SYS2(video, resolutionFullscreen, height), "video.resolutionFullscreen.height", kVideoTab, kVideoPage, {}},
-    {SYS(video, frameRateLimit), "video.frameRateLimit", kVideoTab, kVideoPage, {}},
-    {SYS(video, vSync), "video.vSync", kVideoTab, kVideoPage, {true, 0, 2, 1}},
-    {SYS(video, tripleBuffered), "video.tripleBuffered", kVideoTab, kVideoPage, {}},
-    {SYS(graphics, fsrQuality), "graphics.fsrQuality", kVideoTab, kVideoPage, {}},
-    {SYS(advancedGraphics, scalingMode), "advancedGraphics.scalingMode", kVideoTab, kVideoPage, {}},
+    {SYS2(video, resolutionFullscreen, width), "video.resolutionFullscreen.width", kVideoTab, kVideoPage, {}, "Resolution Width"},
+    {SYS2(video, resolutionFullscreen, height), "video.resolutionFullscreen.height", kVideoTab, kVideoPage, {}, "Resolution Height"},
+    {SYS(video, frameRateLimit), "video.frameRateLimit", kVideoTab, kVideoPage, {}, "Frame Rate Limit"},
+    {SYS(video, vSync), "video.vSync", kVideoTab, kVideoPage, {true, 0, 2, 1}, "VSync"},
+    {SYS(video, tripleBuffered), "video.tripleBuffered", kVideoTab, kVideoPage, {}, "Triple Buffering"},
+    {SYS(graphics, fsrQuality), "graphics.fsrQuality", kVideoTab, kVideoPage, {}, "FSR Quality"},
+    {SYS(advancedGraphics, scalingMode), "advancedGraphics.scalingMode", kVideoTab, kVideoPage, {}, "Upscaling Mode"},
+    // Graphics: the title's own members (placed only for their labels, which the console text tables lack)
+#define GFX(member, label) {SYS(graphics, member), "graphics." #member, kGraphicsTab, kGraphicsPage, {}, label}
+    GFX(gamma, "Gamma"),
+    GFX(ambientLightingQuality, "Ambient Lighting"),
+    GFX(directionalShadowQuality, "Sun Shadows"),
+    GFX(globalIlluminationQuality, "Global Illumination"),
+    GFX(hairQuality, "Hair"),
+    GFX(lightingQuality, "Lighting"),
+    GFX(localShadowQuality, "Local Light Shadows"),
+    GFX(mirrorQuality, "Mirrors"),
+    GFX(particleQuality, "Particles"),
+    GFX(reflectionQuality, "Reflections"),
+    GFX(subsurfaceScatterQuality, "Subsurface Scattering"),
+    GFX(taa, "Anti-Aliasing (TAA)"),
+    GFX(tessellation, "Tessellation"),
+#undef GFX
     // Graphics: the title's members nothing reads come off it
     {SYS(graphics, graphicsQualityPreset), "graphics.graphicsQualityPreset", kHidden, 0, {}},
     {SYS(graphics, textureQuality), "graphics.textureQuality", kHidden, 0, {}},
@@ -184,9 +215,14 @@ struct AttrObject {
     std::uint32_t section;
 };
 
+std::vector<std::uint32_t> g_label_ids;  // per kPlaces entry
+std::unordered_map<std::uint32_t, std::string> g_texts;  // our text ids -> UTF-8
+
 void* ours(AttrObject* o, std::uint32_t id) {
     if (id == attr(kAttrTabRva)) return o->tab;
     if (id == attr(kAttrSectionRva)) return o->place->tab == kHidden ? nullptr : &o->section;
+    if (id == attr(kAttrLabelRva) && o->place->tab != kHidden && !g_label_ids.empty())
+        return &g_label_ids[static_cast<std::size_t>(o->place - kPlaces)];
     const Range& r = o->place->range;
     if (r.set) {
         if (id == attr(kAttrMinRva)) return const_cast<std::int32_t*>(&r.min);
@@ -283,6 +319,91 @@ void RT_CALLBACK add_tab_hook(void* vm, const std::uint32_t* id, std::uint32_t n
     g_add_tab(vm, id, name, page, layout);
 }
 
+// A text entry of ours, as the title's: vtable +8 (entry, index, record) writes the string at record +0x18
+struct TextEntry;
+using TextGet = bool(RT_CALLBACK*)(const TextEntry*, std::uint32_t, std::uint8_t*);
+using TextOther = std::uint64_t(RT_CALLBACK*)(const TextEntry*);
+struct TextVtable {
+    TextOther slot0;
+    TextGet get;
+    TextOther rest[6];
+};
+struct TextEntry {
+    const TextVtable* vtable;
+    const char* text;
+};
+std::uint64_t RT_CALLBACK text_nothing(const TextEntry*) { return 0; }
+bool RT_CALLBACK text_get(const TextEntry* e, std::uint32_t, std::uint8_t* record) {
+    *reinterpret_cast<const char**>(record + 0x18) = e->text;
+    return true;
+}
+const TextVtable kTextVtable{&text_nothing, &text_get, {&text_nothing, &text_nothing, &text_nothing, &text_nothing,
+                                                        &text_nothing, &text_nothing}};
+std::unordered_map<std::uint32_t, TextEntry> g_entries;  // built at install, read only afterwards
+
+using TextFind = void*(RT_CALLBACK*)(std::uint64_t* table, std::uint32_t hash, std::uint8_t exact, void* handle);
+using HandleSet = void(RT_CALLBACK*)(void* handle, std::uint64_t table, std::uint32_t);
+TextFind g_text_find = nullptr;
+
+// Our texts for our ids; while the Settings screen is open, every id nothing answers is logged once (what is left to
+// name: choice values, tab names)
+void* RT_CALLBACK text_find_hook(std::uint64_t* table, std::uint32_t hash, std::uint8_t exact, void* handle) {
+    void* entry = g_text_find(table, hash, exact, handle);
+    if (entry) return entry;
+    if (const auto it = g_entries.find(hash); it != g_entries.end()) {
+        if (handle)
+            reinterpret_cast<HandleSet>(g_base + kHandleSetRva)(handle,
+                                                                *reinterpret_cast<std::uint64_t*>(g_base + kAnyTableRva), 0);
+        return const_cast<TextEntry*>(&it->second);
+    }
+    if (*reinterpret_cast<void**>(g_base + kSettingsOpenRva)) {
+        static std::mutex m;
+        static std::set<std::uint32_t> seen;
+        std::lock_guard lock(m);
+        if (seen.size() < 400 && seen.insert(hash).second)
+            BT_INFO("settings menu", "text 0x%08x: no text (asked while Settings is open)\n", hash);
+    }
+    return nullptr;
+}
+
+// "advancedGraphics.rtDirectionalShadows" -> "RT Directional Shadows"
+std::string label_from(const char* name) {
+    std::string_view n = name;
+    if (const std::size_t dot = n.rfind('.'); dot != std::string_view::npos) n.remove_prefix(dot + 1);
+    std::vector<std::string> words;
+    for (std::size_t i = 0; i < n.size(); ++i) {
+        const bool upper = n[i] >= 'A' && n[i] <= 'Z';
+        if (words.empty() || (upper && !(i > 0 && n[i - 1] >= 'A' && n[i - 1] <= 'Z'))) words.emplace_back();
+        words.back() += n[i];
+    }
+    static const std::unordered_map<std::string, std::string> kUpper = {
+        {"rt", "RT"}, {"bvh", "BVH"}, {"lod", "LOD"}, {"vrs", "VRS"}, {"hd", "HD"}, {"pom", "POM"}, {"ssro", "SSRO"},
+        {"fsr", "FSR"}, {"taa", "TAA"}, {"res", "Resolution"}, {"tex", "Texture"}, {"div", "Divisor"}};
+    std::string out;
+    for (std::string w : words) {
+        std::string low = w;
+        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (const auto it = kUpper.find(low); it != kUpper.end()) w = it->second;
+        else w[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(w[0])));
+        if (!out.empty()) out += ' ';
+        out += w;
+    }
+    return out;
+}
+
+void build_texts() {
+    for (const Place& p : kPlaces) {
+        const std::string key = std::string("bootytrap.label.") + p.name;
+        const std::uint32_t id = joaat(key.c_str());
+        g_label_ids.push_back(id);
+        g_texts[id] = p.label ? p.label : label_from(p.name);
+    }
+    g_texts[kVideoPage] = "Video";  // the Video tab's page id and its section
+    g_texts[kGraphicsPage] = "Graphics";
+    g_texts[kAdvancedSection] = "Advanced";
+    for (const auto& [id, text] : g_texts) g_entries[id] = TextEntry{&kTextVtable, text.c_str()};
+}
+
 std::uintptr_t hook(std::uint32_t rva, const std::uint8_t* entry, std::size_t len, std::uintptr_t with, const char* what) {
     std::uintptr_t original = 0;
     if (bt_host_detour(reinterpret_cast<std::uintptr_t>(g_base) + rva, entry, len, with, &original) != 0 || !original) {
@@ -296,12 +417,17 @@ std::uintptr_t hook(std::uint32_t rva, const std::uint8_t* entry, std::size_t le
 
 void install(std::uint8_t* base) {
     g_base = base;
+    build_texts();
+    g_text_find = reinterpret_cast<TextFind>(hook(kTextFindRva, kTextFindEntry, sizeof(kTextFindEntry),
+                                                  reinterpret_cast<std::uintptr_t>(&text_find_hook), "the text find"));
     g_walk = reinterpret_cast<Walk>(
         hook(kWalkRva, kWalkEntry, sizeof(kWalkEntry), reinterpret_cast<std::uintptr_t>(&walk_hook), "the row walk"));
     if (!g_walk) return;  // tabs without their rows would only show the title's untouched Graphics members
     g_add_tab = reinterpret_cast<AddTab>(hook(kAddTabRva, kAddTabEntry, sizeof(kAddTabEntry),
                                               reinterpret_cast<std::uintptr_t>(&add_tab_hook), "settings_page_add_tab"));
-    if (g_add_tab) BT_INFO("settings menu", "Video and Graphics tabs, %zu member(s) placed\n", std::size(kPlaces));
+    if (g_add_tab)
+        BT_INFO("settings menu", "Video and Graphics tabs, %zu member(s) placed, %zu text(s)%s\n", std::size(kPlaces),
+                g_texts.size(), g_text_find ? "" : " (not served: the text find is not hooked)");
 }
 #else
 void install(std::uint8_t*) {}

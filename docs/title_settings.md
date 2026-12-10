@@ -100,3 +100,12 @@ mode. Graphics: the title's members less those nothing reads, plus the read `adv
 -> `settings_mgr_set`); `settings_needs_restart` (0x1422448C0) sends resolution, refresh, vSync, triple buffering, TAA, FSR,
 most graphics qualities, HDR and about 17 advanced members through the title's in-process reset (applied by
 `settings_mgr_apply_restart_pending`, manager vtable +0xA8), the rest apply at the next update.
+
+The console build's text tables have no strings for these rows (test30: every Graphics row blank). settings_menu also
+answers each placed member's label attribute with an id of its own (`joaat("bootytrap.label.<member>")`) and hooks
+the title's one text find (`0x1437580D0(&table, hash, exact, handle)`, which TheText's lookup and the UI's text handles
+both end in): for one of its ids it returns an entry whose vtable +8 writes the string at record +0x18, and points a
+handle at the "any table" id (global 0x14AB444D8) so the handle does not read back empty. Labels are the member names
+in words, a few set by hand; section and page ids get "Video", "Graphics", "Advanced" (the tab bar may not take its
+names through the find). While the Settings screen is open, every text id nothing answers is logged once
+(`settings menu: text 0x... : no text`): the choice values and anything else still unnamed.
