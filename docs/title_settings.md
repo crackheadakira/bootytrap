@@ -138,7 +138,9 @@ its own row comes off the tab. What the choices mean, from the game's code:
   update (0x1428F1E70) fixes that scale at 2/3 on Series X (0x141FB4300; 1 on Series S), so `scalingMode` never reached
   the render size: 1440 lines rendered at 960 and were upscaled. `core/title_settings.cpp` hooks the update and sets the
   scale to the mode's fraction (0x143E3FBF0: `Mode1o2` 50% ... `Mode1o1` 100%); a change goes through the title's reset
-  (`settings_needs_restart` compares `scalingMode`). The menu lists 50% to 100%: the modes above 1 do not render larger.
+  (`settings_needs_restart` compares `scalingMode`). The menu's row is a stepped slider over the modes from 50% to 100% (the modes above 1 do
+  not render larger): its value is the percentage, a step goes to the next mode in its direction, and the value-changed
+  hook writes the mode.
 - Decoration Resolution Shift: a right shift of 2048 (and 300, 50, 25) for some render targets (0x141DBDD70), range
   0..3; a negative shift is masked to 31 and makes the targets 0 wide.
 

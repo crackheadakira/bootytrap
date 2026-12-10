@@ -153,6 +153,7 @@ struct Range {
 struct Choice {
     std::int32_t value;
     const char* text;
+    std::int32_t position = 0;  // a stepped slider's value for it
 };
 struct Choices {
     const Choice* items;
@@ -160,6 +161,11 @@ struct Choices {
     const char* suffix = "";  // after the number of a value the list does not name (the block's current one)
     bool any_nonzero = false;  // the member is read as zero or not: "On" keeps a non-zero value, else writes `on`
     std::int32_t on = 0;
+    // A stepped slider instead: the row is a slider whose value is the choices' positions; a step right goes to the next
+    // choice up, a step left to the next one down (a drag snaps in its direction). A member value no choice names
+    // shows as `fallback`
+    bool slider = false;
+    std::int32_t fallback = 0;
 };
 
 // The game's target frame rate (0x142241FD0): the limit when it is not 0, else the display's refresh rate divided by
@@ -173,12 +179,13 @@ constexpr Choice kVSyncItems[] = {{0, "Off"}, {1, "On"}, {2, "Half Refresh Rate"
 constexpr Choice kFsrItems[] = {{0, "Off"}, {1, "On"}};
 // scalingMode: the upscaler renders at the output size times the mode's fraction, per axis, up to 1
 // (core/title_settings.cpp, upscaler_update_hook); the modes above 1 (5/4 .. 5/2) do not render larger
-constexpr Choice kRenderScaleItems[] = {{1, "50%"}, {2, "67%"}, {3, "75%"}, {4, "80%"},  {5, "83%"},  {6, "88%"},
-                                        {7, "90%"}, {8, "92%"}, {9, "93%"}, {10, "97%"}, {0, "100%"}};
+constexpr Choice kRenderScaleItems[] = {{1, "50%", 50}, {2, "67%", 67}, {3, "75%", 75}, {4, "80%", 80},
+                                        {5, "83%", 83}, {6, "88%", 88}, {7, "90%", 90}, {8, "92%", 92},
+                                        {9, "93%", 93}, {10, "97%", 97}, {0, "100%", 100}};
 constexpr Choices kFrameRateChoices{kFrameRateItems, std::size(kFrameRateItems), " FPS"};
 constexpr Choices kVSyncChoices{kVSyncItems, std::size(kVSyncItems)};
 constexpr Choices kFsrChoices{kFsrItems, std::size(kFsrItems), "", true, 2};
-constexpr Choices kRenderScaleChoices{kRenderScaleItems, std::size(kRenderScaleItems)};
+constexpr Choices kRenderScaleChoices{kRenderScaleItems, std::size(kRenderScaleItems), "", false, 0, true, 0};
 
 struct Place {
     std::uint16_t offset;  // in the block
@@ -208,7 +215,8 @@ const Place kPlaces[] = {
     // the height's row (the picker sets the height) hosts the render scale
     {SYS2(video, resolutionFullscreen, height), "video.resolutionFullscreen.height", kVideoTab, kVideoPage, {},
      "Render Scale", false, &kRenderScaleChoices, SYS(advancedGraphics, scalingMode),
-     "The 3D resolution as a share of the output resolution, per axis; below 100% the game upscales it."},
+     "The 3D resolution in percent of the output resolution, per axis; below 100% the game upscales it. Steps through "
+     "the game's render scales.", 1},
     {SYS(video, frameRateLimit), "video.frameRateLimit", kVideoTab, kVideoPage, {}, "Frame Rate Limit", false,
      &kFrameRateChoices, 0,
      "The frame rate the game paces itself to. Auto follows the display: its refresh rate divided by the VSync "
@@ -497,8 +505,17 @@ struct ChoiceRow {
     std::vector<std::string> texts;
     std::vector<TextEntry> entries;
     std::atomic<std::size_t> count{0};
-    std::uint32_t value = 0;  // the row's value: kChoiceBase + place * 0x100 + choice
+    std::uint32_t value = 0;  // the row's value: kChoiceBase + place * 0x100 + choice, or a stepped slider's position
+    std::uint32_t last = 0;   // a stepped slider's position before the change
 };
+
+std::size_t slider_choice(const Choices& c, std::int32_t current) {
+    for (std::size_t i = 0; i < c.count; ++i)
+        if (c.items[i].value == current) return i;
+    for (std::size_t i = 0; i < c.count; ++i)
+        if (c.items[i].value == c.fallback) return i;
+    return 0;
+}
 ChoiceRow g_choice_rows[std::size(kPlaces)];
 
 std::int32_t& member_at(std::uint8_t* block, std::uint16_t offset) {
@@ -595,6 +612,14 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
         keep_range(description, static_cast<std::int32_t>(kResolutionBase),
                    static_cast<std::int32_t>(kResolutionBase + g_modes.size() - 1), 1);
         walked[2] = &g_resolution_value;
+    } else if (place->choices && place->choices->slider) {
+        const Choices& c = *place->choices;
+        const std::uint16_t target = place->target ? place->target : place->offset;
+        ChoiceRow& row = g_choice_rows[static_cast<std::size_t>(place - kPlaces)];
+        row.value = row.last = static_cast<std::uint32_t>(
+            c.items[slider_choice(c, member_at(const_cast<std::uint8_t*>(block), target))].position);
+        keep_range(description, c.items[0].position, c.items[c.count - 1].position, 1);
+        walked[2] = &row.value;
     } else if (place->choices) {
         // the row steps through the choices in a value of ours; settings_page_value_changed writes the chosen one
         const auto i = static_cast<std::size_t>(place - kPlaces);
@@ -640,6 +665,30 @@ void RT_CALLBACK value_changed_hook(std::uint8_t* page, void* value) {
         ChoiceRow& row = g_choice_rows[i];
         if (value != &row.value) continue;
         const Place& place = kPlaces[i];
+        if (place.choices->slider) {
+            const Choices& c = *place.choices;
+            const auto to = static_cast<std::int32_t>(row.value), from = static_cast<std::int32_t>(row.last);
+            std::size_t at = slider_choice(c, c.items[0].value);
+            for (std::size_t k = 0; k < c.count; ++k) {
+                if (c.items[k].position == from) at = k;
+            }
+            if (to > from) {
+                for (std::size_t k = 0; k < c.count; ++k)
+                    if (c.items[k].position >= to) { at = k; break; }
+                if (c.items[c.count - 1].position < to) at = c.count - 1;
+            } else if (to < from) {
+                for (std::size_t k = c.count; k-- > 0;)
+                    if (c.items[k].position <= to) { at = k; break; }
+                if (c.items[0].position > to) at = 0;
+            }
+            std::int32_t& member = member_at(page + kBlockInPage, place.target ? place.target : place.offset);
+            BT_INFO("settings menu", "%s: %d -> %d (%s)\n", place.target ? "render scale" : place.name, member,
+                    c.items[at].value, c.items[at].text);
+            member = c.items[at].value;
+            row.value = row.last = static_cast<std::uint32_t>(c.items[at].position);
+            value = &member;
+            break;
+        }
         const std::size_t at = row.value - kChoiceBase - static_cast<std::uint32_t>(i << 8);
         if (at >= row.count.load(std::memory_order_relaxed)) break;
         std::uint8_t* block = page + kBlockInPage;
