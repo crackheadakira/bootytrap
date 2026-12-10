@@ -78,6 +78,18 @@ constexpr std::uint32_t kAttrIMinRva = 0x98D4AB8, kAttrIMaxRva = 0x98D4ABC, kAtt
 constexpr std::uint32_t kValueChangedRva = 0x23A7A20;
 constexpr std::uint8_t kValueChangedEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
 constexpr std::ptrdiff_t kBlockInPage = 0x10;  // the page's edited block
+// The start screen's Triangle ("Account Picker") opens the Settings app instead: its handler (node update, the call
+// returning to 0x1427ED6F6) asks the active player's account service, 0x143DCC850(user) -> busy; the Settings app is
+// launched as the boot flow launches its apps, launch_app(app manager, app, entry, &params, 0)
+constexpr std::uint32_t kAccountServiceRva = 0x3DCC850;
+constexpr std::uint8_t kAccountServiceEntry[] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xCE};
+constexpr std::uint32_t kStartScreenTriangleReturnRva = 0x27ED6F6;
+constexpr std::uint32_t kAppManagerRva = 0x999ABD8;   // the app manager (global)
+constexpr std::uint32_t kLaunchAppRva = 0x23098A0;    // launch_app(manager, app hash, entry hash, &params, byte)
+constexpr std::uint32_t kLaunchParamsRva = 0x2309DB0;  // params(&params, context): 0x18 zero bytes, context at +0x18
+constexpr std::uint32_t kSettingsApp = 0x72417E17, kSettingsEntry = 0xD174B801;
+constexpr std::uint32_t kAccountPickerText = 0x52F60F96;  // the start screen's "Account Picker" prompt
+
 // The resolution picker's values: one per mode, each also the text id of its name ("2560 x 1440")
 constexpr std::uint32_t kResolutionBase = 0x42540000;
 constexpr std::uint32_t kAttrLabelRva = 0x98D5348;  // a row's label text id
@@ -507,6 +519,27 @@ void RT_CALLBACK value_changed_hook(std::uint8_t* page, void* value) {
     g_value_changed(page, value);
 }
 
+using AccountService = std::uint8_t(RT_CALLBACK*)(std::uint32_t user);
+using LaunchApp = void(RT_CALLBACK*)(void* manager, std::uint32_t app, std::uint32_t entry, void* params, std::uint8_t);
+using LaunchParams = void(RT_CALLBACK*)(void* params, std::uint32_t context);
+AccountService g_account_service = nullptr;
+
+// From the start screen's Triangle: the Settings app, and "not busy" so the start screen goes on as before
+std::uint8_t RT_CALLBACK account_service_hook(std::uint32_t user) {
+    if (__builtin_return_address(0) != g_base + kStartScreenTriangleReturnRva) return g_account_service(user);
+    if (*reinterpret_cast<void**>(g_base + kSettingsOpenRva)) return 0;  // already open
+    void* manager = *reinterpret_cast<void**>(g_base + kAppManagerRva);
+    if (!manager) {
+        BT_WARN("settings menu", "start screen: no app manager yet, Settings not opened\n");
+        return 0;
+    }
+    alignas(16) std::uint8_t params[0x40] = {};
+    reinterpret_cast<LaunchParams>(g_base + kLaunchParamsRva)(params, 0);
+    reinterpret_cast<LaunchApp>(g_base + kLaunchAppRva)(manager, kSettingsApp, kSettingsEntry, params, 0);
+    BT_INFO("settings menu", "start screen: Triangle opened Settings\n");
+    return 0;
+}
+
 // Video and Graphics go before the title's first tab, through the title's own adder
 void RT_CALLBACK add_tab_hook(void* vm, const std::uint32_t* id, std::uint32_t name, std::uint32_t page,
                               std::uint32_t layout) {
@@ -526,7 +559,18 @@ TextFind g_text_find = nullptr;
 
 // Our texts for our ids; while the Settings screen is open, every id nothing answers is logged once (what is left to
 // name: choice values, tab names)
+const TextEntry kSettingsPrompt{&kTextVtable, "Settings"};
+
 void* RT_CALLBACK text_find_hook(std::uint64_t* table, std::uint32_t hash, std::uint8_t exact, void* handle) {
+    // the start screen's Triangle prompt names what it opens now (inside Settings, its Account tab keeps the title's)
+    if (hash == kAccountPickerText && !*reinterpret_cast<void**>(g_base + kSettingsOpenRva)) {
+        void* entry = g_text_find(table, hash, exact, handle);
+        if (handle)
+            reinterpret_cast<HandleSet>(g_base + kHandleSetRva)(handle,
+                                                                *reinterpret_cast<std::uint64_t*>(g_base + kAnyTableRva), 0);
+        (void)entry;
+        return const_cast<TextEntry*>(&kSettingsPrompt);
+    }
     void* entry = g_text_find(table, hash, exact, handle);
     if (entry) return entry;
     const TextEntry* ours_entry = nullptr;
@@ -640,6 +684,9 @@ void install(std::uint8_t* base) {
                                                           reinterpret_cast<std::uintptr_t>(&value_changed_hook),
                                                           "settings_page_value_changed"));
     if (!g_value_changed) return;  // the resolution picker could not write its choice
+    g_account_service = reinterpret_cast<AccountService>(
+        hook(kAccountServiceRva, kAccountServiceEntry, sizeof(kAccountServiceEntry),
+             reinterpret_cast<std::uintptr_t>(&account_service_hook), "the account service (start screen Settings)"));
     g_add_tab = reinterpret_cast<AddTab>(hook(kAddTabRva, kAddTabEntry, sizeof(kAddTabEntry),
                                               reinterpret_cast<std::uintptr_t>(&add_tab_hook), "settings_page_add_tab"));
     if (g_add_tab)
