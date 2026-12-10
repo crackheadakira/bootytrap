@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -77,6 +78,14 @@ constexpr std::uint8_t kTextFindEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0
 constexpr std::uint32_t kAnyTableRva = 0xAB444D8;   // the "any table" id, loaded while the title's tables are
 constexpr std::uint32_t kHandleSetRva = 0x9B30D0;   // (handle's table ref, table id, 0): a handle's table
 constexpr std::uint32_t kSettingsOpenRva = 0x78AEF40;  // the Settings page's view model while it is open
+// The Settings rows' pool (0x90 bytes a row) is made by this function with the size the title's pool table gives
+// name hash 0xB74AE5DD; a row past it is an int3 (test32: the Graphics tab's 62 rows). The table: global ->
+// {+8 buckets, +0x10 bucket count}, nodes {u32 hash, u32 size, next at +8}
+constexpr std::uint32_t kRowPoolInitRva = 0x5B03840;
+constexpr std::uint8_t kRowPoolInitEntry[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28};
+constexpr std::uint32_t kPoolTableRva = 0xABBEEF0;
+constexpr std::uint32_t kRowPoolHash = 0xB74AE5DD;
+constexpr std::uint32_t kRowPoolSize = 512;
 // The walked block is the Settings page's edited copy: page +0x10, the walk's rows object at page +0x1008
 constexpr std::ptrdiff_t kBlockFromRows = 0x10 - 0x1008;
 
@@ -215,10 +224,28 @@ struct AttrObject {
     std::uint32_t section;
 };
 
+// Structure members holding members placed here: the walk does not go into a structure whose own tab attribute names
+// another tab (system.video, system.advancedGraphics do), so ours answers "no tab" for them
+struct Holder {
+    std::uint16_t offset;
+    std::uint16_t size;
+};
+const Holder kHolders[] = {
+    {static_cast<std::uint16_t>(offsetof(Block, system)), sizeof(System)},
+    {static_cast<std::uint16_t>(offsetof(Block, system) + offsetof(System, graphics)), sizeof(Graphics)},
+    {static_cast<std::uint16_t>(offsetof(Block, system) + offsetof(System, advancedGraphics)), sizeof(AdvancedGraphics)},
+    {static_cast<std::uint16_t>(offsetof(Block, system) + offsetof(System, video)), sizeof(Video)},
+    {static_cast<std::uint16_t>(offsetof(Block, system) + offsetof(System, video) + offsetof(Video, resolutionFullscreen)),
+     sizeof(UiResolution)},
+    {static_cast<std::uint16_t>(offsetof(Block, system) + offsetof(System, physics)), sizeof(Physics)},
+};
+const Place kHolderPlace{0, "structure", kHidden, 0, {}};  // its object answers no tab at all
+
 std::vector<std::uint32_t> g_label_ids;  // per kPlaces entry
 std::unordered_map<std::uint32_t, std::string> g_texts;  // our text ids -> UTF-8
 
 void* ours(AttrObject* o, std::uint32_t id) {
+    if (o->place == &kHolderPlace) return nullptr;  // see attr_get
     if (id == attr(kAttrTabRva)) return o->tab;
     if (id == attr(kAttrSectionRva)) return o->place->tab == kHidden ? nullptr : &o->section;
     if (id == attr(kAttrLabelRva) && o->place->tab != kHidden && !g_label_ids.empty())
@@ -232,10 +259,12 @@ void* ours(AttrObject* o, std::uint32_t id) {
     return nullptr;
 }
 bool RT_CALLBACK attr_has(AttrObject* o, std::uint32_t id) {
+    if (o->place == &kHolderPlace && id == attr(kAttrTabRva)) return false;
     if (ours(o, id)) return true;
     return o->original && o->original->vtable->has(o->original, id);
 }
 void* RT_CALLBACK attr_get(AttrObject* o, std::uint32_t id) {
+    if (o->place == &kHolderPlace && id == attr(kAttrTabRva)) return nullptr;
     if (void* v = ours(o, id)) return v;
     return o->original ? o->original->vtable->get(o->original, id) : nullptr;
 }
@@ -285,9 +314,31 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
         BT_INFO("settings menu", "first walked member: value at block +0x%tx (the block is 0x%zx bytes)\n", offset,
                 sizeof(Block));
     if (offset < 0 || offset >= static_cast<std::ptrdiff_t>(sizeof(Block))) return g_walk(context, reference);
-    const Place* place = find(offset);
-    if (!place) return g_walk(context, reference);
     auto** description = *reinterpret_cast<AttrObject***>(member + 8);
+    // the member's type: a structure starts where its first member does
+    const bool structure = description && reinterpret_cast<const std::uint8_t*>(description)[0x1C] == 12;
+    const Place* place = nullptr;
+    if (structure) {
+        for (const Holder& h : kHolders)
+            if (h.offset == offset) place = &kHolderPlace;
+    } else {
+        place = find(offset);
+    }
+    const auto walked_tab = *reinterpret_cast<const std::uint32_t*>(&ctx[2]);
+    if (structure && offset >= static_cast<std::ptrdiff_t>(offsetof(Block, system))) {
+        // which structures of the system part carry a tab of their own (once per tab and structure)
+        static std::mutex m;
+        static std::set<std::pair<std::uint32_t, std::ptrdiff_t>> seen;
+        std::lock_guard lock(m);
+        if (seen.insert({walked_tab, offset}).second) {
+            AttrObject* own = description ? *description : nullptr;
+            const auto* tab = own ? static_cast<const std::int32_t*>(own->vtable->get(own, attr(kAttrTabRva))) : nullptr;
+            BT_INFO("settings menu", "walk of tab 0x%08x: structure at block +0x%tx, own tab %s0x%08x%s\n", walked_tab,
+                    offset, tab ? "" : "(none) ", tab ? static_cast<std::uint32_t>(tab[0]) : 0u,
+                    place ? ", opened up" : "");
+        }
+    }
+    if (!place) return g_walk(context, reference);
     if (!description || !writable(description)) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true))
@@ -302,9 +353,10 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
     const std::uint64_t r = g_walk(context, reference);
     *description = object.original;
     static std::atomic<unsigned> logged{0};
-    if (logged.fetch_add(1) < 4)
-        BT_INFO("settings menu", "%s at block +0x%tx: %s\n", place->name, offset,
-                place->tab == kVideoTab ? "Video" : place->tab == kGraphicsTab ? "Graphics" : "hidden");
+    if (place != &kHolderPlace && logged.fetch_add(1) < 160)
+        BT_INFO("settings menu", "walk of tab 0x%08x: %s at block +0x%tx: %s, walk returned %llu\n", walked_tab,
+                place->name, offset, place->tab == kVideoTab ? "Video" : place->tab == kGraphicsTab ? "Graphics" : "hidden",
+                static_cast<unsigned long long>(r));
     return r;
 }
 
@@ -404,6 +456,32 @@ void build_texts() {
     for (const auto& [id, text] : g_texts) g_entries[id] = TextEntry{&kTextVtable, text.c_str()};
 }
 
+using PoolInit = void(RT_CALLBACK*)();
+PoolInit g_pool_init = nullptr;
+
+// The row pool gets at least kRowPoolSize rows: its entry in the title's pool table is raised before the title makes it
+void RT_CALLBACK row_pool_init_hook() {
+    const auto* table = *reinterpret_cast<std::uint8_t* const*>(g_base + kPoolTableRva);
+    if (table) {
+        auto* const* buckets = *reinterpret_cast<std::uint8_t* const* const*>(table + 8);
+        const std::uint32_t count = *reinterpret_cast<const std::uint32_t*>(table + 0x10);
+        bool found = false;
+        if (buckets && count)
+            for (std::uint8_t* node = buckets[kRowPoolHash % count]; node;
+                 node = *reinterpret_cast<std::uint8_t**>(node + 8)) {
+                if (*reinterpret_cast<std::uint32_t*>(node) != kRowPoolHash) continue;
+                auto& size = *reinterpret_cast<std::uint32_t*>(node + 4);
+                BT_INFO("settings menu", "Settings row pool: %u row(s) in the title's pool table%s\n", size,
+                        size < kRowPoolSize ? ", raised" : "");
+                if (size < kRowPoolSize) size = kRowPoolSize;
+                found = true;
+                break;
+            }
+        if (!found) BT_WARN("settings menu", "Settings row pool: no entry in the title's pool table, left as is\n");
+    }
+    g_pool_init();
+}
+
 std::uintptr_t hook(std::uint32_t rva, const std::uint8_t* entry, std::size_t len, std::uintptr_t with, const char* what) {
     std::uintptr_t original = 0;
     if (bt_host_detour(reinterpret_cast<std::uintptr_t>(g_base) + rva, entry, len, with, &original) != 0 || !original) {
@@ -423,6 +501,9 @@ void install(std::uint8_t* base) {
     g_walk = reinterpret_cast<Walk>(
         hook(kWalkRva, kWalkEntry, sizeof(kWalkEntry), reinterpret_cast<std::uintptr_t>(&walk_hook), "the row walk"));
     if (!g_walk) return;  // tabs without their rows would only show the title's untouched Graphics members
+    g_pool_init = reinterpret_cast<PoolInit>(hook(kRowPoolInitRva, kRowPoolInitEntry, sizeof(kRowPoolInitEntry),
+                                                  reinterpret_cast<std::uintptr_t>(&row_pool_init_hook), "the row pool"));
+    if (!g_pool_init) return;  // the Graphics tab's rows would not fit
     g_add_tab = reinterpret_cast<AddTab>(hook(kAddTabRva, kAddTabEntry, sizeof(kAddTabEntry),
                                               reinterpret_cast<std::uintptr_t>(&add_tab_hook), "settings_page_add_tab"));
     if (g_add_tab)
