@@ -4,6 +4,10 @@ Generated from `runtime/core/switches.def` by `python -I tools/switches.py docs`
 
 Flags are on when set to anything but empty, `0`, `false` or `off`; an empty value counts as unset. Numbers are decimal unless the type is `hex`.
 
+## Settings file
+
+Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFIG_HOME` when set; `BOOTYTRAP_SETTINGS` names another file, `none` for no file), by its name without `BOOTYTRAP_` in lower case: `gameinput_merge = true`, `ds_triggers = "game"`. An environment variable wins over the file. The file is a TOML subset: comments, `[table]` headers, booleans, integers (decimal or `0x` hex), floats and "double-quoted strings"; a line outside it is reported and skipped. The `[game]` table holds the title's own settings. The log's own switches (`LOG`, `LOG_FILE`, `CAPTURE_DIR`), `SETTINGS` and the allocator's are read from the environment only.
+
 ## capture
 
 | Switch | Type | Default | What it does |
@@ -75,6 +79,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_RAW_SAMPLER_TRACE` | u64 | `0` | Log the first N raw S# to RADV sampler descriptor writes; a missing mapping is always warned |
 | `BOOTYTRAP_REPORTS` | flag | `0` | Periodic diagnostic reports: boot timeline, memory/VRAM sampler, texture and window breakdowns, compile waits, pad output histogram |
 | `BOOTYTRAP_RESIDENCY_REPORT` | flag | `0` | Log the layer's residency report every 10 s |
+| `BOOTYTRAP_SETTINGS` | str | unset | The settings file (default ~/.config/bootytrap/settings.toml; none: no file); read from the environment only |
 | `BOOTYTRAP_SKIP_INT3` | flag | `0` | With --trace: log each guest int3 once per address and step over it |
 | `BOOTYTRAP_STACKS` | str | unset | Seconds after launch (comma list) to print every thread's unwound stack |
 | `BOOTYTRAP_STALL_MS` | u64 | `2000` | Milliseconds the oldest unfinished GPU list may stand still before a stall dump (min 50) |
@@ -272,6 +277,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_DS_TRIGGERS` | str | `game` | DualSense adaptive triggers: game (its own effects, else rumble), rumble, resistance or off (0) |
 | `BOOTYTRAP_DS_TRIGGER_FREQ` | u64 | `30` | DualSense trigger rumble frequency in Hz (1..255) |
 | `BOOTYTRAP_DS_TRIGGER_GAIN` | f64 | `1` | DualSense trigger effect strength scale (0..4) |
+| `BOOTYTRAP_GAMEINPUT_MERGE` | flag | `1` | Every controller and the keyboard pad as one gamepad for the game, so a pad connected later drives it too (0: each its own device) |
 | `BOOTYTRAP_GAMEINPUT_THREAD` | flag | `1` | Poll input on a background thread (0: only from poll()) |
 | `BOOTYTRAP_KEYBOARD_PAD` | str | unset | Keyboard as a pad: 1/on/focus (focused), always, or 0/off |
 | `BOOTYTRAP_MOUSE_SENSITIVITY` | f64 | `1` | Mouse movement scale (0.1..10) |

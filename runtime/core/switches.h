@@ -29,6 +29,7 @@
 #endif
 
 #include "core/log.h"
+#include "core/settings_file.h"
 #include "os/process.h"
 
 namespace bootytrap::sw {
@@ -75,8 +76,8 @@ inline const Def* find(std::string_view name) {
     return nullptr;
 }
 
-// The variable's text now, or nothing when it is unset or empty
-inline std::optional<std::string> environment(const char* name) {
+// The variable's text now, or nothing when it is unset or empty: the process environment only
+inline std::optional<std::string> process_environment(const char* name) {
 #ifdef _WIN32
     char buffer[256];
     ::DWORD n = GetEnvironmentVariableA(name, buffer, sizeof(buffer));
@@ -92,6 +93,25 @@ inline std::optional<std::string> environment(const char* name) {
     if (!v || !*v) return std::nullopt;
     return std::string(v);
 #endif
+}
+
+// A switch's settings-file key: its name without BOOTYTRAP_, lower case ("" for another name)
+inline std::string file_key(std::string_view name) {
+    if (name.substr(0, 10) != "BOOTYTRAP_") return {};
+    std::string key(name.substr(10));
+    for (char& c : key) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    return key;
+}
+
+// The switch's text: the environment variable when set, else the settings file's key (core/settings_file.h), else
+// nothing
+inline std::optional<std::string> environment(const char* name) {
+    if (std::optional<std::string> v = process_environment(name)) return v;
+    const std::string key = file_key(name);
+    if (key.empty()) return std::nullopt;
+    std::optional<std::string> v = settings_file::value(key);
+    if (v && v->empty()) return std::nullopt;  // an empty string is unset, as in the environment
+    return v;
 }
 
 namespace detail {
@@ -246,6 +266,26 @@ inline std::optional<std::string> lookup(const char* name) {
 // variable switches.def does not define
 inline void report_environment() {
     load_all();
+    // The settings file: where it is, what it sets, and keys that name no switch (a typo in the file)
+    const settings_file::Contents& file = settings_file::contents();
+    if (file.found) {
+        BT_INFO("switches", "settings file %s: %zu key(s)\n", file.path.string().c_str(), file.values.size());
+        for (const auto& [key, text] : file.values) {
+            if (key.find('.') != std::string::npos) continue;  // a table's key: not a switch
+            std::string name = "BOOTYTRAP_" + key;
+            for (char& c : name) c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+            if (!find(name)) {
+                BT_WARN("switches", "settings file: %s is not a switch (a typo?)\n", key.c_str());
+                continue;
+            }
+            if (process_environment(name.c_str()))
+                BT_INFO("switches", "settings file: %s = %s, overridden by %s\n", key.c_str(), text.c_str(), name.c_str());
+            else
+                BT_INFO("switches", "settings file: %s = %s\n", key.c_str(), text.c_str());
+        }
+    } else if (const auto where = settings_file::location()) {
+        BT_INFO("switches", "no settings file at %s: defaults and the environment\n", where->string().c_str());
+    }
     for (const auto& [name, text] : rt::os::environment_variables()) {
         if (name.compare(0, 10, "BOOTYTRAP_")) continue;
         const Def* d = find(name);

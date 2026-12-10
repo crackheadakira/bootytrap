@@ -27,6 +27,7 @@ TYPES = ("flag", "u64", "f64", "hex", "str")
 RAW_READS_ALLOWED = {
     "runtime/core/switches.h": None,
     "runtime/core/log.h": {"BOOTYTRAP_LOG", "BOOTYTRAP_LOG_FILE", "BOOTYTRAP_CAPTURE_DIR"},
+    "runtime/core/settings_file.h": {"BOOTYTRAP_SETTINGS"},  # the file cannot name itself
     "runtime/core/base_reservation.h": {"BOOTYTRAP_BASE_RESERVED"},
     "runtime/core/process.cpp": {"BOOTYTRAP_RT_ENV_INIT"},
     "runtime/core/runtime_allocator.cpp": {"BOOTYTRAP_MIMALLOC"},  # read at the first allocation, before the registry
@@ -56,7 +57,15 @@ def render(defs):
              "Generated from `runtime/core/switches.def` by `python -I tools/switches.py docs`; edit the definitions, "
              "not this page.", "",
              "Flags are on when set to anything but empty, `0`, `false` or `off`; an empty value counts as unset. "
-             "Numbers are decimal unless the type is `hex`.", ""]
+             "Numbers are decimal unless the type is `hex`.", "",
+             "## Settings file", "",
+             "Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFIG_HOME` when set; "
+             "`BOOTYTRAP_SETTINGS` names another file, `none` for no file), by its name without `BOOTYTRAP_` in lower "
+             "case: `gameinput_merge = true`, `ds_triggers = \"game\"`. An environment variable wins over the file. The "
+             "file is a TOML subset: comments, `[table]` headers, booleans, integers (decimal or `0x` hex), floats and "
+             "\"double-quoted strings\"; a line outside it is reported and skipped. The `[game]` table holds the "
+             "title's own settings. The log's own switches (`LOG`, `LOG_FILE`, `CAPTURE_DIR`), `SETTINGS` and the "
+             "allocator's are read from the environment only.", ""]
     for category in CATEGORIES:
         rows = [d for d in defs if d[3] == category]
         if not rows:
