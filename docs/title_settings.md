@@ -92,7 +92,8 @@ members name it, but the console build never adds it.
 adder, and hooks the walk's per-member callback (0x14239DEB0): for each member it places, decided by the value's offset
 in the page's edited block (so `resolutionFullscreen` and `uiResolution`, which share their member descriptions, are
 told apart), the description points at an attribute object of ours while the title decides and makes the row, then back
-at its own. Ours answers the tab and the section (and an integer range where a member has none) and passes every other
+at its own (the descriptions are packed records in the image's read-only data: a page holding one is made writable the
+first time). Ours answers the tab and the section (and an integer range where a member has none) and passes every other
 attribute to the member's own object. Video: resolution, frame rate limit, vSync, triple buffering, FSR quality, scaling
 mode. Graphics: the title's members less those nothing reads, plus the read `advancedGraphics` members and
 `physics.quality` in an "Advanced" section. A change is committed when the Settings screen closes (`settings_page_close`

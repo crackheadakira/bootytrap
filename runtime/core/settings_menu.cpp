@@ -209,19 +209,28 @@ const Place* find(std::ptrdiff_t offset) {
     return nullptr;
 }
 
-// Whether the title's member description (where the walk finds the attribute object) can be written
+// The title's member descriptions are packed records in the image's read-only data: the page (or two: they are not
+// aligned) holding the attribute-object pointer of a placed member is made writable the first time, and stays so
 bool writable(void* at) {
     static std::mutex m;
     static std::set<std::uintptr_t> pages_ok;
-    const std::uintptr_t page = reinterpret_cast<std::uintptr_t>(at) & ~std::uintptr_t{0xFFF};
+    const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(at) & ~std::uintptr_t{0xFFF};
+    const std::uintptr_t last = (reinterpret_cast<std::uintptr_t>(at) + 7) & ~std::uintptr_t{0xFFF};
     std::lock_guard lock(m);
-    if (pages_ok.count(page)) return true;
-    const auto r = rt::os::vm::query(at);
-    const bool ok = r && r->state == rt::os::vm::State::committed &&
-                    (r->protect.access == rt::os::vm::Access::read_write ||
-                     r->protect.access == rt::os::vm::Access::read_write_execute);
-    if (ok) pages_ok.insert(page);
-    return ok;
+    for (std::uintptr_t page = first; page <= last; page += 0x1000) {
+        if (pages_ok.count(page)) continue;
+        const auto r = rt::os::vm::query(reinterpret_cast<void*>(page));
+        if (!r || r->state != rt::os::vm::State::committed) return false;
+        const auto a = r->protect.access;
+        if (a != rt::os::vm::Access::read_write && a != rt::os::vm::Access::read_write_execute) {
+            if (a != rt::os::vm::Access::read ||
+                !rt::os::vm::protect(reinterpret_cast<void*>(page), 0x1000, rt::os::vm::kReadWrite))
+                return false;
+            BT_INFO("settings menu", "member descriptions page %p made writable\n", reinterpret_cast<void*>(page));
+        }
+        pages_ok.insert(page);
+    }
+    return true;
 }
 
 // The walk's callback for one member reference {member, structure, value}: for a member placed here, its description
@@ -243,7 +252,7 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
     if (!description || !writable(description)) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true))
-            BT_WARN("settings menu", "%s: the member description at %p cannot be written, left to the title\n",
+            BT_WARN("settings menu", "%s: the member description at %p cannot be made writable, left to the title\n",
                     place->name, static_cast<void*>(description));
         return g_walk(context, reference);
     }
