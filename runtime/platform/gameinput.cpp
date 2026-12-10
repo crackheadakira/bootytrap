@@ -172,6 +172,7 @@ rt::gameinput::Config read_config() {
     }
     if (!bootytrap::sw::read(bootytrap::sw::RUMBLE)) c.rumble = false;
     if (!bootytrap::sw::read(bootytrap::sw::GAMEINPUT_THREAD)) c.background_thread = false;
+    if (!bootytrap::sw::read(bootytrap::sw::GAMEINPUT_MERGE)) c.merge_pads = false;
     const std::string k = env("BOOTYTRAP_KEYBOARD_PAD");
     // BOOTYTRAP_AUTO_PRESS falls back to the keyboard pad when no controller is connected, with or without focus.
     if (!env("BOOTYTRAP_AUTO_PRESS").empty() && k.empty()) c.keyboard_pad = rt::gameinput::KeyboardPadMode::Always;
@@ -821,7 +822,11 @@ struct State {
     std::mutex poll_mu;            // one poller at a time
     std::recursive_mutex deliver_mu;  // held while callbacks run; UnregisterCallback waits on it
     std::vector<Device*> devices;  // every device seen, for the process lifetime
-    std::vector<Device*> connected;  // open now, in connection order
+    std::vector<Device*> connected;  // open now, in connection order: what the title sees
+    // Merged pads (config.merge_pads): the open controllers and the keyboard pad are sources the title never sees, and
+    // `proxy`, the one gamepad in `connected`, carries what they hold together (merge_sources)
+    std::vector<Device*> sources;
+    Device* proxy = nullptr;
     std::vector<Callback> callbacks;
     std::vector<Event> queue;
     GameInputCallbackToken next_token = 1;
@@ -847,6 +852,9 @@ State& g() {
     static State* s = new State;
     return *s;
 }
+
+// The open pads the poll thread reads: the sources of the merged pad, or the devices the title sees
+std::vector<Device*>& pads(State& s) { return s.config.merge_pads ? s.sources : s.connected; }
 
 void queue_event(const Event& e) {
     if (e.device) e.device->AddRef();
@@ -1195,6 +1203,32 @@ void id_bytes(const std::string& identity, const SDL_GUID& guid, uint32_t twin, 
     id_bytes(twin ? "t:" + std::to_string(twin) + ":" + identity : identity, guid, out);
 }
 
+// The controller layout every pad presents: six axes and the gamepad buttons, the gamepad and UI navigation infos
+void fill_controls(Device* d) {
+    d->info.controllerAxisCount = kAxisCount;
+    d->info.controllerButtonCount = kButtonCount;
+    for (uint32_t a = 0; a < kAxisCount; ++a) {
+        d->axis_info[a] = {};
+        d->axis_info[a].mappedInputKinds = GameInputKindGamepad;
+        d->axis_info[a].isContinuous = true;
+        d->axis_info[a].hasRestValue = true;
+        d->axis_info[a].restValue = a < 4 ? 0.5f : 0.0f;
+        d->axis_info[a].resolution = 65536;
+        d->axis_info[a].legacyHidIndex = static_cast<uint16_t>(a);
+        d->axis_info[a].legacyDInputIndex = static_cast<uint16_t>(a);
+    }
+    for (uint32_t b = 0; b < kButtonCount; ++b) {
+        d->button_info[b] = {};
+        d->button_info[b].mappedInputKinds = GameInputKindGamepad;
+        d->button_info[b].legacyHidIndex = static_cast<uint16_t>(b);
+        d->button_info[b].legacyDInputIndex = static_cast<uint16_t>(b);
+    }
+    d->info.controllerAxisInfo = d->axis_info;
+    d->info.controllerButtonInfo = d->button_info;
+    d->info.gamepadInfo = &d->gamepad_info;
+    d->info.uiNavigationInfo = &d->ui_info;
+}
+
 void fill_info(Device* d, SDL_Gamepad* p, const AppLocalDeviceId& id) {
     GameInputDeviceInfo& i = d->info;
     i = {};
@@ -1234,28 +1268,7 @@ void fill_info(Device* d, SDL_Gamepad* p, const AppLocalDeviceId& id) {
         i.hapticFeedbackMotorCount = d->haptic_motors;
         i.hapticFeedbackMotorInfo = d->haptic_motor_info;
     }
-    i.controllerAxisCount = kAxisCount;
-    i.controllerButtonCount = kButtonCount;
-    for (uint32_t a = 0; a < kAxisCount; ++a) {
-        d->axis_info[a] = {};
-        d->axis_info[a].mappedInputKinds = GameInputKindGamepad;
-        d->axis_info[a].isContinuous = true;
-        d->axis_info[a].hasRestValue = true;
-        d->axis_info[a].restValue = a < 4 ? 0.5f : 0.0f;
-        d->axis_info[a].resolution = 65536;
-        d->axis_info[a].legacyHidIndex = static_cast<uint16_t>(a);
-        d->axis_info[a].legacyDInputIndex = static_cast<uint16_t>(a);
-    }
-    for (uint32_t b = 0; b < kButtonCount; ++b) {
-        d->button_info[b] = {};
-        d->button_info[b].mappedInputKinds = GameInputKindGamepad;
-        d->button_info[b].legacyHidIndex = static_cast<uint16_t>(b);
-        d->button_info[b].legacyDInputIndex = static_cast<uint16_t>(b);
-    }
-    i.controllerAxisInfo = d->axis_info;
-    i.controllerButtonInfo = d->button_info;
-    i.gamepadInfo = &d->gamepad_info;
-    i.uiNavigationInfo = &d->ui_info;
+    fill_controls(d);
     const char* n = SDL_GetGamepadName(p);
     d->name = n ? n : "Gamepad";
     uint32_t points = 0;
@@ -1372,6 +1385,102 @@ void read_raw(Device* d, Snapshot* snap) {
         snap->raw_id = id;
         snap->raw.assign(p, p + std::min(len, static_cast<size_t>(info->size)));
         snap->raw.resize(info->size, 0);
+    }
+}
+
+// The merged pad (config.merge_pads): one Xbox gamepad for the title, connected for the whole run, declaring the
+// rumble motors, trigger haptic motors and sensors a source may back. Under g().mu.
+Device* create_proxy(uint64_t ts) {
+    State& s = g();
+    Device* d = new Device;
+    GameInputDeviceInfo& i = d->info;
+    i.infoSize = sizeof(GameInputDeviceInfo);
+    i.vendorId = 0x045e;  // an Xbox Series controller
+    i.productId = 0x0b12;
+    i.usage = {0x01, 0x05};
+    std::memcpy(i.deviceId.value, "bootytrap merged gamepad\0\0\0\0\0\0\0", 32);
+    i.deviceRootId = i.deviceId;
+    d->base_id = i.deviceId;
+    i.deviceFamily = GameInputFamilyXboxOne;
+    i.supportedInput = kBaseKinds | GameInputKindMotion;
+    i.supportedRumbleMotors = GameInputRumbleLowFrequency | GameInputRumbleHighFrequency | GameInputRumbleLeftTrigger |
+                              GameInputRumbleRightTrigger;
+    d->motion_info = {kMaxAcceleration, kMaxAngularVelocity, 0.0f};
+    i.motionInfo = &d->motion_info;
+    for (uint32_t m = 0; m < kHapticMotors; ++m) {
+        d->haptic_waveform_info[m] = {{0x0F, 0x58}, true, true, true, false, 0};
+        d->haptic_motor_info[m] = {};
+        d->haptic_motor_info[m].mappedRumbleMotors = m ? GameInputRumbleRightTrigger : GameInputRumbleLeftTrigger;
+        d->haptic_motor_info[m].location = GameInputLocationChassis;
+        d->haptic_motor_info[m].locationId = m;
+        d->haptic_motor_info[m].waveformCount = 1;
+        d->haptic_motor_info[m].waveformInfo = &d->haptic_waveform_info[m];
+    }
+    d->haptic_motors = kHapticMotors;
+    i.hapticFeedbackMotorCount = kHapticMotors;
+    i.hapticFeedbackMotorInfo = d->haptic_motor_info;
+    fill_controls(d);
+    d->name = "Gamepad (Bootytrap)";
+    d->display_name = {static_cast<uint32_t>(d->name.size()), static_cast<uint32_t>(d->name.size()), d->name.c_str()};
+    i.displayName = &d->display_name;
+    d->player = 0;
+    d->status = kConnectedStatus;
+    for (uint32_t a = 0; a < 4; ++a) d->last_snap.axes[a] = 0.5f;  // sticks at rest
+    s.devices.push_back(d);
+    s.connected.push_back(d);
+    push_reading(d, d->last_snap, ts);
+    queue_event({CbType::Device, d, nullptr, ts, kConnectedStatus, GameInputDeviceNoStatus, false, 0});
+    BT_INFO("gameinput", "merged pad: every controller and the keyboard pad drive one gamepad\n");
+    return d;
+}
+
+// What the sources hold together: buttons of any, each stick and trigger from the source that pushes it furthest,
+// motion from the first source with sensors. No raw report: the merged pad has no HID device of its own.
+Snapshot merge_sources(const std::vector<Device*>& sources) {
+    Snapshot m{};
+    GameInputGamepadState& p = m.gamepad;
+    float left = 0.0f, right = 0.0f;
+    for (const Device* d : sources) {
+        const Snapshot& s = d->last_snap;
+        const GameInputGamepadState& q = s.gamepad;
+        p.buttons = static_cast<decltype(p.buttons)>(p.buttons | q.buttons);
+        p.leftTrigger = std::max(p.leftTrigger, q.leftTrigger);
+        p.rightTrigger = std::max(p.rightTrigger, q.rightTrigger);
+        if (const float l = std::hypot(q.leftThumbstickX, q.leftThumbstickY); l > left) {
+            left = l;
+            p.leftThumbstickX = q.leftThumbstickX;
+            p.leftThumbstickY = q.leftThumbstickY;
+        }
+        if (const float r = std::hypot(q.rightThumbstickX, q.rightThumbstickY); r > right) {
+            right = r;
+            p.rightThumbstickX = q.rightThumbstickX;
+            p.rightThumbstickY = q.rightThumbstickY;
+        }
+        m.ui |= s.ui;
+        for (uint32_t b = 0; b < kButtonCount; ++b) m.buttons[b] = m.buttons[b] || s.buttons[b];
+        m.guide = m.guide || s.guide;
+        if (!m.has_motion && s.has_motion) {
+            m.has_motion = true;
+            m.motion = s.motion;
+        }
+    }
+    m.axes[0] = (p.leftThumbstickX + 1) * 0.5f;
+    m.axes[1] = (p.leftThumbstickY + 1) * 0.5f;
+    m.axes[2] = (p.rightThumbstickX + 1) * 0.5f;
+    m.axes[3] = (p.rightThumbstickY + 1) * 0.5f;
+    m.axes[4] = p.leftTrigger;
+    m.axes[5] = p.rightTrigger;
+    return m;
+}
+
+// The merged pad's output requests (rumble, motor gain, trigger haptics) onto a source, which apply_output then sends
+// as its own. Under g().mu.
+void share_output(const Device* from, Device* to) {
+    to->wanted = from->wanted;
+    to->motor_gain = from->motor_gain;
+    for (uint32_t m = 0; m < kHapticMotors && m < to->haptic_motors; ++m) {
+        to->haptic_intensity[m] = from->haptic_intensity[m];
+        to->haptic_until[m] = from->haptic_until[m];
     }
 }
 
@@ -1492,7 +1601,7 @@ void open_pad(SDL_JoystickID jid, uint64_t ts) {
     int player = 0;
     for (bool used = true; used; ++player) {
         used = false;
-        for (Device* c : s.connected) used |= c->player == player;
+        for (Device* c : pads(s)) used |= c->player == player;
         if (!used) break;
     }
     d->player = player;
@@ -1504,12 +1613,15 @@ void open_pad(SDL_JoystickID jid, uint64_t ts) {
     if (d->info.capabilities & GameInputDeviceCapabilityWireless) status |= GameInputDeviceWireless;
     if (d->hid) status |= GameInputDeviceRawIoEnabled;
     d->status = status;
-    s.connected.push_back(d);
+    pads(s).push_back(d);
 
     const Snapshot snap = read_pad(d);
     d->last_snap = snap;
-    push_reading(d, snap, ts);
-    queue_event({CbType::Device, d, nullptr, ts, status, GameInputDeviceNoStatus, false, 0});
+    // A source of the merged pad is not the title's: no reading of its own and no device event
+    if (!s.config.merge_pads) {
+        push_reading(d, snap, ts);
+        queue_event({CbType::Device, d, nullptr, ts, status, GameInputDeviceNoStatus, false, 0});
+    }
     BT_INFO("gameinput", "connected %s (%04x:%04x, player %d%s%s%s%s)\n", d->name.c_str(),
                  d->info.vendorId, d->info.productId, player + 1, d->is_dualsense ? ", DualSense trigger effects" : "",
                  d->has_trigger_rumble ? ", trigger rumble" : "", d->has_motion ? ", gyro" : "",
@@ -1541,8 +1653,9 @@ void close_pad(Device* d, uint64_t ts) {
     if (!d->history.empty()) d->evicted_order = d->history.back()->order();  // the history ends with the session
     for (Reading* r : d->history) r->Release();
     d->history.clear();
-    s.connected.erase(std::remove(s.connected.begin(), s.connected.end(), d), s.connected.end());
-    queue_event({CbType::Device, d, nullptr, ts, GameInputDeviceNoStatus, old, false, 0});
+    std::vector<Device*>& open = pads(s);
+    open.erase(std::remove(open.begin(), open.end(), d), open.end());
+    if (!s.config.merge_pads) queue_event({CbType::Device, d, nullptr, ts, GameInputDeviceNoStatus, old, false, 0});
     BT_INFO("gameinput", "disconnected %s\n", d->name.c_str());
 }
 
@@ -1971,6 +2084,13 @@ bool init_sdl() {
 #ifdef SDL_HINT_JOYSTICK_GAMEINPUT
     SDL_SetHint(SDL_HINT_JOYSTICK_GAMEINPUT, "0");
 #endif
+#ifndef _WIN32
+    // Controllers found by watching /dev (inotify), not by udev's netlink events: a run in its own network namespace
+    // (runs/run-game.sh, unshare -n to keep the game offline) never receives those, so a pad connected after start
+    // (a Bluetooth DualSense) was never seen. Both SDL's joystick driver and its HIDAPI drivers.
+    SDL_SetHint("SDL_JOYSTICK_DISABLE_UDEV", "1");
+    SDL_SetHint(SDL_HINT_HIDAPI_UDEV, "0");
+#endif
     SDL_SetGamepadEventsEnabled(false);  // the shim reads state directly; nothing drains an event queue
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
         BT_WARN("gameinput", "SDL gamepad init failed: %s; no controllers\n", SDL_GetError());
@@ -1989,6 +2109,10 @@ void poll_once() {
     State& s = g();
     std::lock_guard pl(s.poll_mu);
     if (!init_sdl()) return;
+    if (s.config.merge_pads && !s.proxy) {
+        std::lock_guard lock(s.mu);
+        s.proxy = create_proxy(now_us());
+    }
     apply_prompt_config();
     update_keyboard_pad();
     SDL_UpdateGamepads();
@@ -2002,7 +2126,7 @@ void poll_once() {
     std::vector<Device*> connected;
     {
         std::lock_guard lock(s.mu);
-        connected = s.connected;
+        connected = pads(s);
     }
     for (Device* d : connected)
         if (std::find(present.begin(), present.end(), d->id) == present.end() || !SDL_GamepadConnected(d->pad))
@@ -2011,15 +2135,16 @@ void poll_once() {
         bool known = false;
         {
             std::lock_guard lock(s.mu);
-            for (Device* d : s.connected) known |= d->id == jid;
+            for (Device* d : pads(s)) known |= d->id == jid;
         }
         if (!known) open_pad(jid, now);
     }
 
     {
         std::lock_guard lock(s.mu);
-        connected = s.connected;
+        connected = pads(s);
     }
+    const bool merged = s.config.merge_pads && s.proxy;
     for (Device* d : connected) {
         Snapshot snap = read_pad(d);
         read_raw(d, &snap);
@@ -2039,16 +2164,42 @@ void poll_once() {
         // between its frames is never stuck at the last button event; pads without sensors only read on change, as
         // before. push_reading stamps last_reading_us, so the cadence follows the actual history.
         const bool motion_tick = snap.has_motion && now - d->last_reading_us >= kMotionReadingUs;
-        if (changed || motion_tick) {
-            std::lock_guard lock(s.mu);
-            queue_event({CbType::Reading, d, push_reading(d, snap, now), now, 0, 0, false, 0});
-        }
-        if (guide_changed) {
-            std::lock_guard lock(s.mu);
-            queue_event({CbType::Guide, d, nullptr, now, 0, 0, snap.guide, 0});
+        if (merged) {
+            // A source only keeps its newest sample; the merged pad below makes the title's readings
+            if (changed || motion_tick) d->last_reading_us = now;
+        } else {
+            if (changed || motion_tick) {
+                std::lock_guard lock(s.mu);
+                queue_event({CbType::Reading, d, push_reading(d, snap, now), now, 0, 0, false, 0});
+            }
+            if (guide_changed) {
+                std::lock_guard lock(s.mu);
+                queue_event({CbType::Guide, d, nullptr, now, 0, 0, snap.guide, 0});
+            }
         }
         refresh_battery(d, now);
+        if (merged) {
+            std::lock_guard lock(s.mu);
+            share_output(s.proxy, d);
+        }
         apply_output(d, now);
+    }
+    if (merged) {
+        Device* proxy = s.proxy;
+        const Snapshot snap = merge_sources(connected);
+        const bool guide_changed = proxy->last_snap.guide != snap.guide;
+        const bool changed = !(proxy->last_snap == snap);
+        const bool motion_tick = snap.has_motion && now - proxy->last_reading_us >= kMotionReadingUs;
+        std::lock_guard lock(s.mu);
+        proxy->last_snap = snap;
+        if (changed || motion_tick) queue_event({CbType::Reading, proxy, push_reading(proxy, snap, now), now, 0, 0, false, 0});
+        if (guide_changed) queue_event({CbType::Guide, proxy, nullptr, now, 0, 0, snap.guide, 0});
+        // The battery of the first real controller: the keyboard pad has none
+        for (const Device* d : connected)
+            if (!is_keyboard_pad(d->id)) {
+                proxy->battery = d->battery;
+                break;
+            }
     }
 }
 

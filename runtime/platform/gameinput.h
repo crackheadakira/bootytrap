@@ -40,6 +40,7 @@ struct Config {
     bool lightbar_set = false;                          // BOOTYTRAP_DS_LIGHTBAR=RRGGBB|off; unset keeps SDL's
     uint8_t lightbar[3] = {0, 0, 0};                    //   player colour
     bool rumble = true;                                 // BOOTYTRAP_RUMBLE=0 turns all rumble off
+    bool merge_pads = true;                             // BOOTYTRAP_GAMEINPUT_MERGE=0: each pad its own device
     bool background_thread = true;                      // BOOTYTRAP_GAMEINPUT_THREAD=0: poll only from poll()
     KeyboardPadMode keyboard_pad = KeyboardPadMode::Off;  // BOOTYTRAP_KEYBOARD_PAD=1|focus|always|off
 };
