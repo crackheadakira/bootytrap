@@ -5,7 +5,8 @@
 // BT_ERROR / BT_WARN / BT_INFO / BT_DEBUG (tag, format, ...) log at their level. BOOTYTRAP_LOG_LEVEL (CMake: error,
 // warn, info or debug; default debug) sets the lowest level compiled in: calls below it are discarded by `if constexpr`,
 // so their arguments are never evaluated but still compile. BT_DEBUG_ON gates whole diagnostic blocks the same way.
-// BOOTYTRAP_LOG=<level> (environment) quiets a build further at run time.
+// BOOTYTRAP_LOG=<level> (environment) quiets a build further at run time. BOOTYTRAP_LOG_FILE=<path> (environment)
+// also writes every line to that file, flushed per line so a crash loses none: the terminal keeps the live log.
 // The *_FIRST(n, ...) forms log only the first n times their call site is reached.
 //
 // Errors: every BT_ERROR / BT_WARN line, and every bootytrap::errors::note (the layers' refusals), is counted per
@@ -150,6 +151,16 @@ inline double seconds() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
+// BOOTYTRAP_LOG_FILE's file, opened (truncated) at the first line; null without one. Read from the environment, not
+// the switch table, so lines logged before the switches load reach it too
+inline std::FILE* file() {
+    static std::FILE* const f = [] {
+        const char* path = std::getenv("BOOTYTRAP_LOG_FILE");
+        return path && *path ? std::fopen(path, "w") : nullptr;
+    }();
+    return f;
+}
+
 // One fwrite per line, so lines from several threads do not interleave. Errors and warnings are also counted, by tag
 // and format (bootytrap::errors).
 #if defined(__clang__) || defined(__GNUC__)
@@ -168,6 +179,10 @@ inline void write_at(Level level, const char* tag, const char* format, ...) {
     if (length == sizeof(line) - 1) length = sizeof(line) - 2;  // truncated: keep room for the newline
     if (!length || line[length - 1] != '\n') line[length++] = '\n';
     std::fwrite(line, 1, length, stderr);
+    if (std::FILE* f = file()) {
+        std::fwrite(line, 1, length, f);
+        std::fflush(f);
+    }
     if (level <= Level::warn) {
         line[length - 1] = 0;
         errors::note(tag, format, line);

@@ -72,6 +72,7 @@ SWITCH(HITCH_MS, u64, "0", diag, "Print thread stacks when no frame was presente
 SWITCH(LABEL_TRACE, str, "", diag, "Label trace: 1 = every list's label writes and held batches, held = held batches only")
 SWITCH(LIST_TRACE, str, "", diag, "<first>,<count>: log every list call whose global sequence number is in that window")
 SWITCH(LOG, str, "debug", diag, "Runtime log floor: error, warn, info or debug")
+SWITCH(LOG_FILE, str, "", diag, "Also write every runtime log line to this file, flushed per line (the terminal keeps the live log)")
 SWITCH(LOG_TITLE_TARGETS, flag, "0", diag, "Log each GPU-written texture placed at title memory and whether it is shared")
 SWITCH(TITLE_KEEP_LIVE_ALIASES, flag, "0", memory, "Keep a slot 70 texture another one is placed into while a live texture object holds its block (aliases: VRAM grows)")
 SWITCH(LOG_NAN_SEEDS, flag, "0", diag, "Log each 3D float texture at creation: placement, zeroing and NaN values in its starting memory")

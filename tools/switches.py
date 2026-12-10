@@ -26,7 +26,7 @@ TYPES = ("flag", "u64", "f64", "hex", "str")
 # runtime before or around its own environment setup.
 RAW_READS_ALLOWED = {
     "runtime/core/switches.h": None,
-    "runtime/core/log.h": {"BOOTYTRAP_LOG", "BOOTYTRAP_CAPTURE_DIR"},
+    "runtime/core/log.h": {"BOOTYTRAP_LOG", "BOOTYTRAP_LOG_FILE", "BOOTYTRAP_CAPTURE_DIR"},
     "runtime/core/base_reservation.h": {"BOOTYTRAP_BASE_RESERVED"},
     "runtime/core/process.cpp": {"BOOTYTRAP_RT_ENV_INIT"},
     "runtime/core/runtime_allocator.cpp": {"BOOTYTRAP_MIMALLOC"},  # read at the first allocation, before the registry

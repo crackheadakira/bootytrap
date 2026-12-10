@@ -62,6 +62,7 @@ Flags are on when set to anything but empty, `0`, `false` or `off`; an empty val
 | `BOOTYTRAP_LABEL_TRACE` | str | unset | Label trace: 1 = every list's label writes and held batches, held = held batches only |
 | `BOOTYTRAP_LIST_TRACE` | str | unset | <first>,<count>: log every list call whose global sequence number is in that window |
 | `BOOTYTRAP_LOG` | str | `debug` | Runtime log floor: error, warn, info or debug |
+| `BOOTYTRAP_LOG_FILE` | str | unset | Also write every runtime log line to this file, flushed per line (the terminal keeps the live log) |
 | `BOOTYTRAP_LOG_NAN_SEEDS` | flag | `0` | Log each 3D float texture at creation: placement, zeroing and NaN values in its starting memory |
 | `BOOTYTRAP_LOG_TITLE_TARGETS` | flag | `0` | Log each GPU-written texture placed at title memory and whether it is shared |
 | `BOOTYTRAP_ORDER_TRACE` | str | unset | Pipeline-name parts (comma list): log the order draws, dispatches, clears and label waits/writes reach the queues |
