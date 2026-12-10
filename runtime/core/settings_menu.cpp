@@ -131,6 +131,13 @@ constexpr std::uint32_t kTransitionUpdateRva = 0x402E340;
 constexpr std::uint8_t kTransitionUpdateEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
                                                    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x68};
 constexpr std::uint32_t kScreenDurationRva = 0x57D9DD0;
+// screen_ready(controller): a screen builds its layout once ready; it waits while the element its key-5 entry names
+// (controller +0x148 count / +0x150 table: {element id, object}) is in that object's element map (+0x778/+0x780) and
+// not idle (element +0x200 state 0 and +0x244 set). map_find(count, table, key) -> slot (group << 4 | index), -1
+constexpr std::uint32_t kScreenReadyRva = 0x57E5680;
+constexpr std::uint8_t kScreenReadyEntry[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38};
+constexpr std::uint32_t kScreenBlockedRva = 0x57E57C0;  // (count, table, 5) -> blocked
+constexpr std::uint32_t kMapFindRva = 0x57E5870;
 constexpr std::uint32_t kTransitionImmediateRva = 0x599B890;
 constexpr std::uint32_t kContextTableRva = 0x11407A0;
 constexpr std::uint32_t kContextWalkRva = 0x2A812B0;
@@ -692,6 +699,52 @@ void RT_CALLBACK flow_update_hook(std::uint8_t* flow, float dt) {
     g_flow_update(flow, dt);
 }
 
+using ScreenReady = std::uint64_t(RT_CALLBACK*)(std::uint8_t* controller);
+ScreenReady g_screen_ready = nullptr;
+
+// A slot of the title's 0x190-byte-group maps: its 0x18-byte entry (key at +0x10, value from +0x18)
+std::uint8_t* map_entry(std::uint8_t* table, std::uint32_t slot) {
+    return table + static_cast<std::size_t>(slot >> 4) * 0x190 + 0x10 + static_cast<std::size_t>(slot & 0xF) * 0x18;
+}
+std::uint8_t* map_find(std::uint32_t count, std::uint8_t* table, std::uint32_t key) {
+    if (!count || !table) return nullptr;
+    const std::uint32_t slot =
+        reinterpret_cast<std::uint32_t(RT_CALLBACK*)(std::uint32_t, void*, std::uint32_t)>(g_base + kMapFindRva)(count, table, key);
+    return slot == 0xFFFFFFFFu ? nullptr : map_entry(table, slot);
+}
+
+std::uint64_t RT_CALLBACK screen_ready_hook(std::uint8_t* controller) {
+    const std::uint32_t count = *reinterpret_cast<const std::uint32_t*>(controller + 0x148);
+    auto* table = *reinterpret_cast<std::uint8_t**>(controller + 0x150);
+    const bool blocked =
+        reinterpret_cast<bool(RT_CALLBACK*)(std::uint32_t, void*, std::uint32_t)>(g_base + kScreenBlockedRva)(count, table, 5);
+    if (blocked) {
+        static std::mutex m;
+        static std::set<std::uint8_t*> seen;
+        static unsigned calls = 0;
+        std::lock_guard lock(m);
+        if (seen.insert(controller).second || ++calls % 600 == 0) {
+            std::uint8_t* pair = map_find(count, table, 5);
+            const std::uint32_t id = pair ? *reinterpret_cast<const std::uint32_t*>(pair + 8) : 0;
+            auto* object = pair ? *reinterpret_cast<std::uint8_t**>(pair + 0x10) : nullptr;
+            std::uint8_t* found = object ? map_find(*reinterpret_cast<const std::uint32_t*>(object + 0x778),
+                                                    *reinterpret_cast<std::uint8_t**>(object + 0x780), id)
+                                         : nullptr;
+            auto* element = found ? *reinterpret_cast<std::uint8_t**>(found + 8) : nullptr;
+            BT_INFO("apps", "screen ready blocked: controller %p vt title+0x%llx waits on element 0x%08x of %p (vt title+0x%llx, "
+                            "type 0x%08x): element %p state %d ready %u id 0x%08x +0x148 0x%08x\n",
+                    static_cast<void*>(controller), static_cast<unsigned long long>(image_rva(*reinterpret_cast<void**>(controller))),
+                    id, static_cast<void*>(object),
+                    static_cast<unsigned long long>(object ? image_rva(*reinterpret_cast<void**>(object)) : 0),
+                    object ? *reinterpret_cast<const std::uint32_t*>(object + 0x14C) : 0u, static_cast<void*>(element),
+                    element ? *reinterpret_cast<const int*>(element + 0x200) : -1, element ? element[0x244] : 0u,
+                    element ? *reinterpret_cast<const std::uint32_t*>(element + 0x134) : 0u,
+                    element ? *reinterpret_cast<const std::uint32_t*>(element + 0x148) : 0u);
+        }
+    }
+    return g_screen_ready(controller);
+}
+
 using TransitionUpdate = std::uint64_t(RT_CALLBACK*)(std::uint8_t* transition, float dt, void* out, void* owner);
 TransitionUpdate g_transition_update = nullptr;
 
@@ -977,6 +1030,8 @@ void install(std::uint8_t* base) {
                                                             sizeof(kContextCreateEntry),
                                                             reinterpret_cast<std::uintptr_t>(&context_create_hook),
                                                             "UI context create"));
+    g_screen_ready = reinterpret_cast<ScreenReady>(hook(kScreenReadyRva, kScreenReadyEntry, sizeof(kScreenReadyEntry),
+                                                        reinterpret_cast<std::uintptr_t>(&screen_ready_hook), "screen ready"));
     g_transition_update = reinterpret_cast<TransitionUpdate>(
         hook(kTransitionUpdateRva, kTransitionUpdateEntry, sizeof(kTransitionUpdateEntry),
              reinterpret_cast<std::uintptr_t>(&transition_update_hook), "the flow transition update"));
