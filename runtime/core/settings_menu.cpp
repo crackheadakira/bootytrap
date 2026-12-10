@@ -598,9 +598,38 @@ bool writable(void* at) {
     return true;
 }
 
+// Diagnostics: every row the walk makes on the Video and Graphics tabs, as the title made it. The row maker
+// (0x1423A1050(reference) -> row) is hooked to catch the row; its fields are read once the walk has finished it (row
+// base 0x1423A4E10: label +0x1C, help +0x20, template +0x34, kind word +0x58; number rows: value, min, max, step from
+// +0x68)
+constexpr std::uint32_t kRowMakerRva = 0x23A1050;
+constexpr std::uint8_t kRowMakerEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20};
+using RowMaker = void*(RT_CALLBACK*)(void** reference);
+RowMaker g_row_maker = nullptr;
+thread_local void* g_made_row = nullptr;
+
+void* RT_CALLBACK row_maker_hook(void** reference) {
+    void* row = g_row_maker(reference);
+    g_made_row = row;
+    return row;
+}
+
+std::uint64_t image_rva(const void* p);
+
+void log_row(std::uint32_t tab, std::ptrdiff_t offset, const char* place, const std::uint8_t* row) {
+    static std::atomic<unsigned> logged{0};
+    if (!row || (tab != kVideoTab && tab != kGraphicsTab) || logged.fetch_add(1) >= 600) return;
+    const auto u = [row](std::size_t at) { return *reinterpret_cast<const std::uint32_t*>(row + at); };
+    BT_INFO("settings menu", "row on tab 0x%08x: block +0x%tx (%s): class title+0x%llx label 0x%08x help 0x%08x "
+                             "template 0x%08x word 0x%08x numbers %d %d %d %d %d %d\n",
+            tab, offset, place, static_cast<unsigned long long>(image_rva(*reinterpret_cast<void* const*>(row))),
+            u(0x1C), u(0x20), u(0x34), u(0x58), static_cast<int>(u(0x68)), static_cast<int>(u(0x6C)),
+            static_cast<int>(u(0x70)), static_cast<int>(u(0x74)), static_cast<int>(u(0x78)), static_cast<int>(u(0x7C)));
+}
+
 // The walk's callback for one member reference {member, structure, value}: for a member placed here, its description
 // points at our attribute object while the title decides about it and makes its row, then back at its own
-std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
+std::uint64_t walk_inner(void* context, void** reference, const Place** placed) {
     auto** ctx = static_cast<std::uint8_t**>(context);
     auto* member = static_cast<std::uint8_t*>(reference[0]);
     if (!member) return g_walk(context, reference);
@@ -636,6 +665,7 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
         }
     }
     if (!place) return g_walk(context, reference);
+    *placed = place;
     if (!description || !writable(description)) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true))
@@ -681,6 +711,20 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
         BT_INFO("settings menu", "walk of tab 0x%08x: %s at block +0x%tx: %s, walk returned %llu\n", walked_tab,
                 place->name, offset, place->tab == kVideoTab ? "Video" : place->tab == kGraphicsTab ? "Graphics" : "hidden",
                 static_cast<unsigned long long>(r));
+    return r;
+}
+
+std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
+    g_made_row = nullptr;
+    const Place* placed = nullptr;
+    const std::uint64_t r = walk_inner(context, reference, &placed);
+    if (g_made_row) {
+        auto** ctx = static_cast<std::uint8_t**>(context);
+        const std::uint8_t* block = ctx[3] + kBlockFromRows;
+        log_row(*reinterpret_cast<const std::uint32_t*>(&ctx[2]),
+                static_cast<std::uint8_t*>(reference[2]) - block, placed ? placed->name : "not placed",
+                static_cast<const std::uint8_t*>(g_made_row));
+    }
     return r;
 }
 
@@ -1361,6 +1405,8 @@ void install(std::uint8_t* base) {
     g_walk = reinterpret_cast<Walk>(
         hook(kWalkRva, kWalkEntry, sizeof(kWalkEntry), reinterpret_cast<std::uintptr_t>(&walk_hook), "the row walk"));
     if (!g_walk) return;  // tabs without their rows would only show the title's untouched Graphics members
+    g_row_maker = reinterpret_cast<RowMaker>(hook(kRowMakerRva, kRowMakerEntry, sizeof(kRowMakerEntry),
+                                                  reinterpret_cast<std::uintptr_t>(&row_maker_hook), "the row maker"));
     g_pool_init = reinterpret_cast<PoolInit>(hook(kRowPoolInitRva, kRowPoolInitEntry, sizeof(kRowPoolInitEntry),
                                                   reinterpret_cast<std::uintptr_t>(&row_pool_init_hook), "the row pool"));
     if (!g_pool_init) return;  // the Graphics tab's rows would not fit
