@@ -755,6 +755,13 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
     g_made_row = nullptr;
     const Place* placed = nullptr;
     const std::uint64_t r = walk_inner(context, reference, &placed);
+    if (g_made_row && placed) {
+        // the row maker writes the quality list (0xFF1C2A78) at +0x58 after the row base read the kind attribute, so
+        // the test list goes into the made row
+        if (const auto it = g_test_words.find(placed); it != g_test_words.end() && it->second &&
+            *reinterpret_cast<const std::uint32_t*>(static_cast<std::uint8_t*>(g_made_row) + 0x58) == 0xFF1C2A78)
+            *reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(g_made_row) + 0x58) = it->second;
+    }
     if (g_made_row) {
         auto** ctx = static_cast<std::uint8_t**>(context);
         const std::uint8_t* block = ctx[3] + kBlockFromRows;
