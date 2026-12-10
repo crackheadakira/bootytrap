@@ -361,8 +361,7 @@ struct DeviceState {
     // DEBUG: [va, va + n) of the window as the GPU reads it, copied on the GPU into host memory and waited for (memory
     // the CPU cannot read, e.g. GPU-only slab pages in VRAM). For dumps only: one submission and wait a call.
     bool gpu_read(std::uint64_t va, void* out, std::size_t n);
-    // DEBUG: a whole dump range copied on the GPU once (one submission), which diag_view's GPU fallback reads from;
-    // per-page copies took ~0.2 s each (cap3: 320 KiB/s)
+    // DEBUG: a whole dump range copied on the GPU once (one submission), which diag_view's GPU fallback reads from
     std::uint64_t prefetch_va = 0;
     std::vector<std::uint8_t> prefetch;
     void gpu_prefetch(std::uint64_t va, std::uint64_t bytes) {

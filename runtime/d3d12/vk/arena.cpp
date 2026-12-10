@@ -303,15 +303,9 @@ bool DeviceState::gpu_read(std::uint64_t va, void* out, std::size_t n) {
         si.pCommandBuffers = &cb;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &done;
-        {
-            // The dump paths hold the submit lock already (save_dump_pages, dump_hung_dispatch), as read_raw allows
-            std::unique_lock lock(context->submit_mutex(), std::try_to_lock);
-            for (int i = 0; !lock && i < 200; ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                (void)lock.try_lock();  // `!lock` above checks it
-            }
-            if (vk.vkQueueSubmit(info.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) break;
-        }
+        // The caller holds the submit lock (diag_view's contract: save_dump_pages, dump_hung_dispatch). Waiting for it
+        // here only ever timed out, 200 ms a read (test74: a capture of 308 ranges took ~2 minutes)
+        if (vk.vkQueueSubmit(info.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) break;
         VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
         wi.semaphoreCount = 1;
         wi.pSemaphores = &done;
