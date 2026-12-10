@@ -110,7 +110,7 @@ answers each placed member's label attribute with an id of its own (`joaat("boot
 the title's one text find (`0x1437580D0(&table, hash, exact, handle)`, which TheText's lookup and the UI's text handles
 both end in): for one of its ids it returns an entry whose vtable +8 writes the string at record +0x18, and points a
 handle at the "any table" id (global 0x14AB444D8) so the handle does not read back empty. Labels are the member names
-in words, a few set by hand; section and page ids get "Video", "Graphics", "Advanced" (the tab bar may not take its
+in words, a few set by hand; section and page ids get "Video", "Graphics", "Advanced" (Video and Advanced answered with the title's own texts 0x25DAFF82 and 0x87104D67, found in the pt-BR text dump, so they follow the game's language; ours if the title's are missing; Graphics and the row labels have no title text and stay English) (the tab bar may not take its
 names through the find). While the Settings screen is open, every text id nothing answers is logged once
 (`settings menu: text 0x... : no text`): the choice values and anything else still unnamed.
 
@@ -128,7 +128,7 @@ node's update (0x1427ED654: message 0x069B5B5B -> FUN_14220F510 -> account servi
 node's busy flag) is answered, for that call only (return address 0x1427ED6F6), by launching app 0x72417E17
 (settings_menu) through the title's launcher (0x1423098A0) as the pause menu does, with the start screen's app
 (boot_flow 0xBAAB6434) as the opener in place of pause_menu (0x01C46AD2) and 0xD174B801 at params +0x18 and returning "not busy". The
-prompt reads "Settings" (text 0x52F60F96 answered always: the start screen asks again while Settings closes). The Settings screen waits on its background picture (asset
+prompt reads "Settings" (text 0x52F60F96 answered always, with the title's own `IB_SETTINGS` 0xDA7BC039, the prompt bar's "Settings" in the game's language: the start screen asks again while Settings closes). The Settings screen waits on its background picture (asset
 0x0FEC7BA40B8B26DA), which streams through an asset store the title starts only at the session init (0x141DB2820 mode
 8 -> 0x14586E500 -> store start 0x14586E550): before that the store's pump (0x1401B2B30, run by the streaming thread)
 skips it and the request stays queued (test57: record state 0 for good; in game state 2 within 0.4 s). So the Triangle

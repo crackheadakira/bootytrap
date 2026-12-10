@@ -94,6 +94,17 @@ constexpr std::uint32_t kSettingsApp = 0x72417E17;  // settings_menu
 constexpr std::uint32_t kSettingsLaunchParam = 0xD174B801;
 constexpr std::uint32_t kBootFlowApp = 0xBAAB6434;  // boot_flow: the start screen's app
 constexpr std::uint32_t kAccountPickerText = 0x52F60F96;  // the start screen's "Account Picker" prompt
+
+// Ids of ours answered with the title's own text where it has one, so they follow the game's language (ids from the
+// pt-BR text dump; names where joaat found them); ours stays the fallback should the title's come back empty
+struct TextRedirect {
+    std::uint32_t ours, title;
+};
+constexpr TextRedirect kTextRedirects[] = {
+    {kAccountPickerText, 0xDA7BC039},  // IB_SETTINGS, the prompt bar's "Settings"
+    {joaat("video"), 0x25DAFF82},      // "Video" (the Video tab's page id and its section)
+    {joaat("advanced"), 0x87104D67},   // "Advanced"
+};
 // Every app launch goes through this: launch(manager, app, entry, &params, byte, byte); each is logged (which app,
 // entry and context the title uses where, e.g. for Settings from the pause menu)
 constexpr std::uint32_t kLaunchCoreRva = 0x23098C0;
@@ -1051,15 +1062,27 @@ TextFind g_text_find = nullptr;
 const TextEntry kSettingsPrompt{&kTextVtable, "Settings"};
 
 void* RT_CALLBACK text_find_hook(std::uint64_t* table, std::uint32_t hash, std::uint8_t exact, void* handle) {
-    // the start screen's Triangle prompt names what it opens now, also while Settings closes (the start screen asks
-    // again then); whether Settings itself shows this text is logged
-    if (hash == kAccountPickerText) {
-        if (*reinterpret_cast<void**>(g_base + kSettingsOpenRva)) {
-            static std::atomic<unsigned> logged{0};
-            if (logged.fetch_add(1) < 8)
-                BT_INFO("settings menu", "text 0x%08x (Account Picker) asked while Settings is open, from title+0x%llx\n",
-                        hash, static_cast<unsigned long long>(image_rva(__builtin_return_address(0))));
+    // the start screen's Triangle prompt names what it opens now (the title's "Settings"), also while Settings closes
+    // (the start screen asks again then); whether Settings itself shows that text is logged
+    if (hash == kAccountPickerText && *reinterpret_cast<void**>(g_base + kSettingsOpenRva)) {
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1) < 8)
+            BT_INFO("settings menu", "text 0x%08x (Account Picker) asked while Settings is open, from title+0x%llx\n",
+                    hash, static_cast<unsigned long long>(image_rva(__builtin_return_address(0))));
+    }
+    for (std::size_t i = 0; i < std::size(kTextRedirects); ++i) {
+        const TextRedirect& r = kTextRedirects[i];
+        if (hash != r.ours) continue;
+        static std::atomic<unsigned> logged{0};
+        const bool first = !(logged.fetch_or(1u << i) >> i & 1);
+        if (void* title = g_text_find(table, r.title, exact, handle)) {
+            if (first) BT_INFO("settings menu", "text 0x%08x answered with the title's 0x%08x\n", hash, r.title);
+            return title;
         }
+        if (first) BT_WARN("settings menu", "text 0x%08x: the title has no 0x%08x, ours used\n", hash, r.title);
+        break;
+    }
+    if (hash == kAccountPickerText) {
         void* entry = g_text_find(table, hash, exact, handle);
         if (handle)
             reinterpret_cast<HandleSet>(g_base + kHandleSetRva)(handle,
