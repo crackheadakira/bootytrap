@@ -242,25 +242,31 @@ fn one(
     }
 }
 
-// The production run (tools/rdna2spirv.py's driver): each listing translated and validated into <out>/<name>.spv,
-// a refused one's earlier module removed, and index.json (the entries the runtime creates pipelines from) merged
-// with the one there and renamed into place last, so its presence means the run finished
-fn produce(
-    dir: &str,
+// The production run behind api::translate_dir: each listing translated and validated into <out>/<name>.spv, a
+// refused one's earlier module removed, and index.json (the entries the runtime creates pipelines from) merged with
+// the one there and renamed into place last, so its presence means the run finished. The emitter is already set up
+// for `options` (api::configured)
+pub(crate) fn produce(
+    src: &std::path::Path,
     out: &std::path::Path,
-    validate: bool,
-    limit: Option<usize>,
-    modules: bool,
-    jobs: usize,
-) -> i32 {
-    if let Err(e) = std::fs::create_dir_all(out) {
-        eprintln!("cannot create {}: {e}", out.display());
-        return 2;
-    }
-    let mut listings = front::listings(&PathBuf::from(dir));
-    if let Some(n) = limit {
+    options: &crate::api::Options,
+    progress: &mut dyn FnMut(crate::api::Progress),
+) -> Result<crate::api::Report, crate::api::Error> {
+    use crate::api::{Error, Progress, Report};
+    let io = |path: &std::path::Path| {
+        let path = path.to_path_buf();
+        move |source| Error::Io { path, source }
+    };
+    std::fs::create_dir_all(out).map_err(io(out))?;
+    let mut listings = front::listings(&src.to_path_buf());
+    if let Some(n) = options.limit {
         listings.truncate(n);
     }
+    let (validate, modules) = (options.validate, options.modules);
+    let jobs = options.jobs.map_or_else(
+        || std::thread::available_parallelism().map_or(4, |n| n.get()),
+        |n| n.get(),
+    );
     let index_path = out.join("index.json");
     let mut index: serde_json::Map<String, serde_json::Value> = std::fs::read(&index_path)
         .ok()
@@ -271,6 +277,7 @@ fn produce(
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let started = std::time::Instant::now();
+    let total = listings.len();
     std::thread::scope(|s| {
         for _ in 0..jobs {
             s.spawn(|| {
@@ -281,44 +288,32 @@ fn produce(
                 }
             });
         }
-        // Progress for long runs (make_game's shaders stage shows these lines), every 5 s
-        let total = listings.len();
-        if total >= 200 {
-            let (done, started) = (&done, &started);
-            s.spawn(move || {
-                let tick = std::time::Duration::from_millis(250);
-                let mut last = std::time::Instant::now();
-                loop {
-                    std::thread::sleep(tick);
-                    let n = done.load(Ordering::Relaxed);
-                    if n >= total {
-                        return;
-                    }
-                    if last.elapsed().as_secs() < 5 {
-                        continue;
-                    }
-                    last = std::time::Instant::now();
-                    let secs = started.elapsed().as_secs_f64();
-                    let left = if n > 0 { secs / n as f64 * (total - n) as f64 } else { 0.0 };
-                    println!(
-                        "  translating: {n} of {total} shaders ({:.0}%), {secs:.0} s, about {left:.0} s left",
-                        100.0 * n as f64 / total as f64
-                    );
-                    use std::io::Write;
-                    let _ = std::io::stdout().flush();
-                }
+        // Progress on the caller's thread while the workers run
+        let tick = std::time::Duration::from_millis(250);
+        loop {
+            let n = done.load(Ordering::Relaxed);
+            progress(Progress {
+                done: n,
+                total,
+                seconds: started.elapsed().as_secs_f64(),
             });
+            if n >= total {
+                break;
+            }
+            std::thread::sleep(tick);
         }
     });
     let mut why: BTreeMap<String, usize> = BTreeMap::new();
-    let (mut ok, mut total) = (0, 0);
-    let mut notes = Vec::new();
+    let mut report = Report {
+        validated: validate,
+        ..Report::default()
+    };
     for (name, r, n) in results.into_inner().unwrap() {
-        total += 1;
-        notes.extend(n.into_iter().map(|n| (name.clone(), n)));
+        report.total += 1;
+        report.notes.extend(n.into_iter().map(|n| (name.clone(), n)));
         match r {
             Ok(entry) => {
-                ok += 1;
+                report.translated += 1;
                 index.insert(name, entry);
             }
             Err(e) => {
@@ -329,31 +324,58 @@ fn produce(
     }
     let tmp = out.join("index.json.tmp");
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(index)).unwrap_or_default();
-    if std::fs::write(&tmp, text + "\n").is_err() || std::fs::rename(&tmp, &index_path).is_err() {
-        eprintln!("cannot write {}", index_path.display());
-        return 2;
-    }
-    println!(
-        "{total} shaders: {ok} translated{}, {:.1} s",
-        if validate { " and pass spirv-val" } else { "" },
-        started.elapsed().as_secs_f64()
-    );
-    let mut why: Vec<_> = why.into_iter().collect();
-    why.sort_by(|a, b| b.1.cmp(&a.1));
-    for (w, n) in why.iter().take(25) {
-        println!("  {n:6}  {w}");
-    }
-    if !notes.is_empty() {
-        notes.sort();
-        println!(
-            "notes: {} (translated, but reading what the translation does not provide)",
-            notes.len()
-        );
-        for (name, note) in &notes {
-            println!("  {name}: {note}");
-        }
-    }
-    0
+    std::fs::write(&tmp, text + "\n").map_err(io(&tmp))?;
+    std::fs::rename(&tmp, &index_path).map_err(io(&index_path))?;
+    report.refused = why.into_iter().collect();
+    report.refused.sort_by(|a, b| b.1.cmp(&a.1));
+    report.notes.sort();
+    report.seconds = started.elapsed().as_secs_f64();
+    Ok(report)
+}
+
+// The command line's options (the usage line's flags) as api::Options
+fn options(argv: &[String]) -> Result<crate::api::Options, String> {
+    use crate::api::{Fma, Options, Profile};
+    let has = |k: &str| argv.iter().any(|a| a == k);
+    let value = |k: &str| {
+        argv.iter()
+            .position(|a| a == k)
+            .and_then(|i| argv.get(i + 1))
+            .map(String::as_str)
+    };
+    let profile = match (has("--shader-profile"), value("--shader-profile")) {
+        (false, _) | (true, Some("portable")) => Profile::Portable,
+        (true, Some("rdna")) => Profile::Rdna,
+        _ => return Err("--shader-profile expects portable or rdna".into()),
+    };
+    let fma = match value("--fma") {
+        None | Some("glsl") => Fma::Glsl,
+        Some("khr") => Fma::Khr,
+        Some("exact") => Fma::Exact,
+        Some(m) => return Err(format!("--fma {m}: glsl, khr or exact")),
+    };
+    Ok(Options {
+        profile,
+        wave64_emulate: has("--wave64-emulate"),
+        raw_descriptors: has("--raw-descriptors"),
+        native_buffers: has("--native-buffers"),
+        native_f16: has("--native-f16"),
+        native_float: has("--native-float"),
+        native_subgroup: has("--native-subgroup"),
+        native_ops: value("--native-ops")
+            .map(|l| l.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
+            .unwrap_or_default(),
+        select_guards: has("--select-guards"),
+        arith_lane_bits: has("--arith-lane-bits"),
+        ms_workgroup_index: has("--ms-workgroup-index"),
+        bvh_native: has("--bvh-native"),
+        fma,
+        validate: !has("--no-validate"),
+        // --index-only: the entries without the modules, to compare an index without the disk for a full set
+        modules: !has("--index-only"),
+        limit: value("--limit").and_then(|n| n.parse().ok()),
+        jobs: value("--jobs").and_then(|n| n.parse().ok()),
+    })
 }
 
 fn produce_one(
@@ -442,125 +464,72 @@ fn produce_one(
     (name, r, notes.into_inner())
 }
 
-/// Run the shared translator driver. The first argument is the program name.
+/// The command-line driver (rdna2spirv2): its argument list, the program name first; returns the exit code.
+/// A library caller uses [`crate::translate_dir`] with [`crate::Options`] instead
 pub fn run(argv: Vec<String>) -> i32 {
-    static RUN: Mutex<()> = Mutex::new(());
-    let _guard = RUN.lock().unwrap_or_else(|error| error.into_inner());
-    // Emit options are global today, so serialize batch jobs and reset the
-    // profile before each job. The launcher can run this on a worker thread.
-    emit::set_default_rdna_profile(false);
-    emit::set_emulate_wave64(false);
-    emit::set_native_buffers(false);
-    emit::set_raw_descriptors(false);
-    emit::set_select_guards(false);
-    emit::set_arith_lane_bits(false);
-    emit::set_ms_workgroup_index(false);
-    emit::set_bvh_native(false);
-    emit::set_fma(emit::Fma::Glsl);
-    emit::clear_native_ops();
-    for (i, arg) in argv.iter().enumerate() {
-        if arg == "--shader-profile" {
-            match argv.get(i + 1).map(String::as_str) {
-                Some("rdna") => emit::set_default_rdna_profile(true),
-                Some("portable") => emit::set_default_rdna_profile(false),
-                _ => {
-                    eprintln!("--shader-profile expects portable or rdna");
-                    return 2;
-                }
-            }
-        }
-    }
-    if argv.iter().any(|a| a == "--wave64-emulate") {
-        crate::emit::set_emulate_wave64(true);
-    }
-    if argv.iter().any(|a| a == "--native-buffers") {
-        crate::emit::set_native_buffers(true);
-    }
-    if argv.iter().any(|a| a == "--raw-descriptors") {
-        crate::emit::set_raw_descriptors(true);
-    }
-    {
-        use crate::emit::{Native, set_native};
-        if argv.iter().any(|a| a == "--native-f16") {
-            set_native(Native::F16Fma, true);
-            set_native(Native::F16Convert, true);
-        }
-        if argv.iter().any(|a| a == "--native-float") {
-            set_native(Native::FloatRound, true);
-            set_native(Native::FloatToInt, true);
-            set_native(Native::FloatMinmax, true);
-            set_native(Native::FloatClamp, true);
-        }
-        if argv.iter().any(|a| a == "--native-subgroup") {
-            set_native(Native::LaneCount, true);
-        }
-        if let Some(i) = argv.iter().position(|a| a == "--native-ops") {
-            let list = argv.get(i + 1).map(String::as_str).unwrap_or("");
-            if let Err(e) = crate::emit::set_native_ops(list) {
-                eprintln!("rdna2spirv2: {e}");
-                return 2;
-            }
-        }
-    }
-    if argv.iter().any(|a| a == "--select-guards") {
-        crate::emit::set_select_guards(true);
-    }
-    if argv.iter().any(|a| a == "--arith-lane-bits") {
-        crate::emit::set_arith_lane_bits(true);
-    }
-    if argv.iter().any(|a| a == "--ms-workgroup-index") {
-        crate::emit::set_ms_workgroup_index(true);
-    }
-    if argv.iter().any(|a| a == "--bvh-native") {
-        crate::emit::set_bvh_native(true);
-    }
-    match argv
-        .iter()
-        .position(|a| a == "--fma")
-        .and_then(|i| argv.get(i + 1))
-        .map(String::as_str)
-    {
-        None | Some("glsl") => {}
-        Some("khr") => crate::emit::set_fma(crate::emit::Fma::Khr),
-        Some("exact") => crate::emit::set_fma(crate::emit::Fma::Exact),
-        Some(m) => {
-            eprintln!("--fma {m}: glsl, khr or exact");
+    let opts = match options(&argv) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("rdna2spirv2: {e}");
             return 2;
         }
-    }
+    };
     if let Some(i) = argv.iter().position(|a| a == "--out") {
         let (Some(dir), Some(out)) = (argv.get(1), argv.get(i + 1)) else {
             eprintln!(
-                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--ms-workgroup-index] [--raw-descriptors] [--native-buffers] [--arith-lane-bits] [--select-guards] [--native-f16] [--native-float] [--native-subgroup] [--native-ops a,b,..] [--shader-profile portable|rdna]"
+                "usage: rdna2spirv2 <folder of .s listings> --out <dir> [--no-validate] [--index-only] [--limit N] [--jobs N] [--fma glsl|khr|exact] [--wave64-emulate] [--bvh-native] [--ms-workgroup-index] [--raw-descriptors] [--native-buffers] [--arith-lane-bits] [--select-guards] [--native-f16] [--native-float] [--native-subgroup] [--native-ops a,b,..] [--shader-profile portable|rdna]"
             );
             return 2;
         };
-        let limit = argv
-            .iter()
-            .position(|a| a == "--limit")
-            .and_then(|i| argv.get(i + 1))
-            .and_then(|n| n.parse().ok());
-        let validate = !argv.iter().any(|a| a == "--no-validate");
-        // --index-only: the entries without the modules, to compare an index without the disk for a full set
-        let modules = !argv.iter().any(|a| a == "--index-only");
-        let jobs = argv
-            .iter()
-            .position(|a| a == "--jobs")
-            .and_then(|i| argv.get(i + 1))
-            .and_then(|n| n.parse::<std::num::NonZeroUsize>().ok())
-            .map_or_else(
-                || std::thread::available_parallelism().map_or(4, |n| n.get()),
-                |n| n.get(),
+        // Progress for long runs (the launcher's shaders stage shows these lines), every 5 s
+        let mut last = std::time::Instant::now();
+        let mut show = |p: crate::api::Progress| {
+            if p.total < 200 || p.done >= p.total || last.elapsed().as_secs() < 5 {
+                return;
+            }
+            last = std::time::Instant::now();
+            let left = if p.done > 0 {
+                p.seconds / p.done as f64 * (p.total - p.done) as f64
+            } else {
+                0.0
+            };
+            println!(
+                "  translating: {} of {} shaders ({:.0}%), {:.0} s, about {left:.0} s left",
+                p.done,
+                p.total,
+                100.0 * p.done as f64 / p.total as f64,
+                p.seconds
             );
-        return produce(
-            dir,
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        };
+        return match crate::api::translate_dir_with(
+            std::path::Path::new(dir),
             std::path::Path::new(out),
-            validate,
-            limit,
-            modules,
-            jobs,
-        );
+            &opts,
+            &mut show,
+        ) {
+            Ok(r) => {
+                print!("{r}");
+                0
+            }
+            Err(e) => {
+                eprintln!("rdna2spirv2: {e}");
+                2
+            }
+        };
     }
+    match crate::api::configured(&opts, || analyse(argv)) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("rdna2spirv2: {e}");
+            2
+        }
+    }
+}
+
+// The analysis modes (no --out): structure statistics, control-flow modules (--cf), emitted modules (--emit)
+fn analyse(argv: Vec<String>) -> i32 {
     let mut args = argv.into_iter().skip(1);
     let Some(dir) = args.next() else {
         eprintln!(

@@ -118,54 +118,49 @@ impl Pipeline<'_> {
         source: &Path,
         out: &Path,
     ) -> io::Result<serde_json::Map<String, Value>> {
-        let utf8 = |path: &Path| {
-            path.to_str()
-                .map(str::to_owned)
-                .ok_or_else(|| io::Error::other("shader translator paths must be UTF-8"))
+        let mut options = match self.profile {
+            "raw" => rdna2spirv::Options::raw(),
+            "rdna" => rdna2spirv::Options::rdna(),
+            _ => rdna2spirv::Options::default(),
         };
-
-        let mut args = vec![
-            "rdna2spirv2".into(),
-            utf8(&source.join("disasm"))?,
-            "--out".into(),
-            utf8(out)?,
-            "--jobs".into(),
-            self.jobs.to_string(),
-        ];
-
-        if self.wave64 {
-            args.push("--wave64-emulate".into());
-        }
-
-        match self.profile {
-            "raw" => args.extend(
-                [
-                    "--raw-descriptors",
-                    "--native-buffers",
-                    "--native-f16",
-                    "--native-float",
-                    "--fma",
-                    "khr",
-                    "--bvh-native",
-                    "--native-subgroup",
-                    "--ms-workgroup-index",
-                ]
-                .map(str::to_owned),
-            ),
-            "rdna" => args.extend(["--shader-profile".into(), "rdna".into()]),
-            _ => {}
-        }
+        options.wave64_emulate = self.wave64;
+        options.jobs = std::num::NonZeroUsize::new(self.jobs);
+        let src = source.join("disasm");
         (self.emit)(Event::Started {
-            program: "rdna2spirv library".into(),
-            args: args[1..].iter().map(Into::into).collect(),
+            program: "rdna2spirv".into(),
+            args: vec![
+                src.clone().into(),
+                out.into(),
+                format!("profile {}{}", self.profile, if self.wave64 { ", wave64 emulated" } else { "" }).into(),
+            ],
         });
 
-        let result = rdna2spirv::batch::run(args);
-        if result != 0 {
-            return Err(io::Error::other(format!(
-                "shader translation exited with {result}"
-            )));
-        }
+        // Progress every 5 s for a long run, then the summary, as output lines of the stage
+        let emit = &mut self.emit;
+        let mut last = std::time::Instant::now();
+        let mut progress = |p: rdna2spirv::Progress| {
+            if p.total < 200 || p.done >= p.total || last.elapsed().as_secs() < 5 {
+                return;
+            }
+            last = std::time::Instant::now();
+            let left = if p.done > 0 { p.seconds / p.done as f64 * (p.total - p.done) as f64 } else { 0.0 };
+            emit(Event::Output {
+                stderr: false,
+                bytes: format!(
+                    "  translating: {} of {} shaders ({:.0}%), {:.0} s, about {left:.0} s left\n",
+                    p.done,
+                    p.total,
+                    100.0 * p.done as f64 / p.total as f64,
+                    p.seconds
+                )
+                .into_bytes(),
+            });
+        };
+        let report = rdna2spirv::translate_dir_with(&src, out, &options, &mut progress).map_err(io::Error::other)?;
+        (self.emit)(Event::Output {
+            stderr: false,
+            bytes: report.to_string().into_bytes(),
+        });
 
         fs::write(
             out.join("shader_profile.txt"),
