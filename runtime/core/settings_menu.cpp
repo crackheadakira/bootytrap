@@ -995,6 +995,23 @@ void* RT_CALLBACK context_create_hook(void* system, void* out, const std::uint32
     return r;
 }
 
+// The asset store Settings' background streams through is started by the session init (0x141DB2820 mode 8 ->
+// 0x14586E500 -> store_start 0x14586E550), after the start screen: until then its pump (0x1401B2B30, on the streaming
+// thread) skips it and the request stays queued. store_start is the title's own: under the store's lock, once per
+// process (started flag never cleared), and only when the store's archive is mounted; the session init's call is
+// then a no-op.
+constexpr std::uint32_t kStoreStartRva = 0x586E550, kStoreHandleRva = 0x98CC2A0, kStoreStartedRva = 0x98CC2A4,
+                        kStoreMountedRva = 0x98CC2A5;
+
+void start_asset_store() {
+    const auto handle = [] { return *reinterpret_cast<const volatile std::uint32_t*>(g_base + kStoreHandleRva); };
+    const auto flag = [](std::uint32_t rva) { return *reinterpret_cast<const volatile std::uint8_t*>(g_base + rva); };
+    const std::uint8_t started = flag(kStoreStartedRva), mounted = flag(kStoreMountedRva);
+    if (!started) reinterpret_cast<void(RT_CALLBACK*)()>(g_base + kStoreStartRva)();
+    BT_INFO("settings menu", "start screen: asset store %s (mounted %u, handle 0x%08x)\n",
+            started ? "already started" : flag(kStoreStartedRva) ? "started" : "not started", mounted, handle());
+}
+
 // From the start screen's Triangle: the Settings app, and "not busy" so the start screen goes on as before
 std::uint8_t RT_CALLBACK account_service_hook(std::uint32_t user) {
     if (__builtin_return_address(0) != g_base + kStartScreenTriangleReturnRva) return g_account_service(user);
@@ -1004,6 +1021,7 @@ std::uint8_t RT_CALLBACK account_service_hook(std::uint32_t user) {
         BT_WARN("settings menu", "start screen: no app manager yet, Settings not opened\n");
         return 0;
     }
+    start_asset_store();
     alignas(16) std::uint8_t params[0x40] = {};
     reinterpret_cast<LaunchParams>(g_base + kLaunchParamsRva)(params, kSettingsLaunchParam);
     reinterpret_cast<LaunchApp>(g_base + kLaunchAppRva)(manager, kSettingsApp, kBootFlowApp, params, 0);
