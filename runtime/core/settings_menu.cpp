@@ -137,6 +137,10 @@ constexpr std::uint32_t kScreenDurationRva = 0x57D9DD0;
 constexpr std::uint32_t kScreenReadyRva = 0x57E5680;
 constexpr std::uint8_t kScreenReadyEntry[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38};
 constexpr std::uint32_t kScreenBlockedRva = 0x57E57C0;  // (count, table, 5) -> blocked
+// screen_ready_any(controller): the non-virtual dispatcher every screen start uses (mov rax,[rcx]; mov rax,[rax+48h];
+// jmp rax), so controllers of any class that answer "not ready" are seen
+constexpr std::uint32_t kScreenReadyAnyRva = 0x57E55E0;
+constexpr std::uint8_t kScreenReadyAnyEntry[] = {0x48, 0x8B, 0x01, 0x48, 0x8B, 0x40, 0x48};
 constexpr std::uint32_t kMapFindRva = 0x57E5870;
 constexpr std::uint32_t kTransitionImmediateRva = 0x599B890;
 constexpr std::uint32_t kContextTableRva = 0x11407A0;
@@ -745,6 +749,24 @@ std::uint64_t RT_CALLBACK screen_ready_hook(std::uint8_t* controller) {
     return g_screen_ready(controller);
 }
 
+ScreenReady g_screen_ready_any = nullptr;
+
+std::uint64_t RT_CALLBACK screen_ready_any_hook(std::uint8_t* controller) {
+    const std::uint64_t r = g_screen_ready_any(controller);
+    if (!(r & 0xFF) && controller) {
+        static std::mutex m;
+        static std::set<std::uint8_t*> seen;
+        std::lock_guard lock(m);
+        if (seen.size() < 64 && seen.insert(controller).second) {
+            void** vt = *reinterpret_cast<void***>(controller);
+            BT_INFO("apps", "screen not ready: controller %p vt title+0x%llx (ready = title+0x%llx)\n",
+                    static_cast<void*>(controller), static_cast<unsigned long long>(image_rva(vt)),
+                    static_cast<unsigned long long>(image_rva(vt[9])));
+        }
+    }
+    return r;
+}
+
 using TransitionUpdate = std::uint64_t(RT_CALLBACK*)(std::uint8_t* transition, float dt, void* out, void* owner);
 TransitionUpdate g_transition_update = nullptr;
 
@@ -1032,6 +1054,10 @@ void install(std::uint8_t* base) {
                                                             "UI context create"));
     g_screen_ready = reinterpret_cast<ScreenReady>(hook(kScreenReadyRva, kScreenReadyEntry, sizeof(kScreenReadyEntry),
                                                         reinterpret_cast<std::uintptr_t>(&screen_ready_hook), "screen ready"));
+    g_screen_ready_any = reinterpret_cast<ScreenReady>(hook(kScreenReadyAnyRva, kScreenReadyAnyEntry,
+                                                            sizeof(kScreenReadyAnyEntry),
+                                                            reinterpret_cast<std::uintptr_t>(&screen_ready_any_hook),
+                                                            "screen ready dispatch"));
     g_transition_update = reinterpret_cast<TransitionUpdate>(
         hook(kTransitionUpdateRva, kTransitionUpdateEntry, sizeof(kTransitionUpdateEntry),
              reinterpret_cast<std::uintptr_t>(&transition_update_hook), "the flow transition update"));
