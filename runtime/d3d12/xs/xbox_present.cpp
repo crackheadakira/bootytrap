@@ -1,6 +1,7 @@
 #include "d3d12/xs/xbox_present.h"
 
 #include "vulkan/vulkan_present.h"
+#include "core/title_settings.h"
 
 #include <cerrno>
 #include <chrono>
@@ -187,10 +188,12 @@ HRESULT XboxPresentation::PresentX(UINT plane_count, const XboxPresentPlaneParam
         if (planes[i].ExtendedDescCount)
             log_once(logged_extras_, "a present plane has extended descriptors: ignored");
     const bool hdr0 = is_hdr10(planes[0]);
-    // Plane 1 is composed over plane 0 only when flagged an overlay (hypothesis). Otherwise it is not shown, as before: in
-    // the public HDR sample it is the GameDVR copy of the frame, and blending a plane we cannot tell apart from it risks
-    // drawing the frame twice with an alpha that was never meant to be blended.
-    const bool overlay = plane_count == 2 && (planes[1].Flags & xbox_plane_flag_overlay) != 0;
+    // Plane 1 is composed over plane 0 when flagged an overlay, or when the title's settings have its UI plane on
+    // (core/title_settings.h: then plane 1 is the interface). Otherwise it is not shown: in the public HDR sample it is the
+    // GameDVR copy of the frame, and blending a plane we cannot tell apart from it risks drawing the frame twice with an
+    // alpha that was never meant to be blended.
+    const bool overlay =
+        plane_count == 2 && ((planes[1].Flags & xbox_plane_flag_overlay) != 0 || rt::title_settings::ui_plane());
     if (plane_count == 2 && !overlay)
         log_once(logged_planes_, "PresentX with 2 planes and no overlay flag on plane 1: only plane 0 is shown (plane 1 is taken "
                                  "as the GameDVR copy of the frame)");

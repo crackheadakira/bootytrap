@@ -62,9 +62,10 @@ std::string game_key(std::string_view path) {
 
 std::size_t width(Kind k) { return k == Kind::boolean ? 1 : k == Kind::u16 ? 2 : 4; }
 
-// Members the runtime sets itself, neither from settings.toml nor written back: the UI resolution is the game
-// resolution (the UI's own sizing follows from it)
-bool managed(std::string_view path) { return path.substr(0, 25) == "system.video.uiResolution"; }
+// Members the runtime sets itself, neither from settings.toml nor written back: the title's UI plane
+bool managed(std::string_view path) {
+    return path.substr(0, 25) == "system.video.uiResolution" || path == "system.video.uiOverlay";
+}
 
 // Members no title code reads (docs/title_settings.md, "Which settings do something"): never written back
 bool unread(std::string_view path) {
@@ -84,14 +85,35 @@ bool unread(std::string_view path) {
     return false;
 }
 
-void follow_resolution(Block& b, bool log) {
+// The UI plane: below 2160 lines the title draws its interface into a plane of its own at the 2160-line size of the
+// output's aspect (2560x1440 -> 3840x2160), which the presenter stretches over the picture, so the interface has the
+// console's proportions at any output size; at 2160 lines and up there is no plane and it draws into the picture. The
+// size is the first apply's: the title makes the plane's back buffers once.
+std::atomic<bool> g_ui_plane{false};
+std::uint32_t g_ui_width = 0, g_ui_height = 0;  // 0: not decided yet
+
+void ui_plane_policy(Block& b) {
     Video& v = b.system.video;
-    if (v.uiResolution.width == v.resolutionFullscreen.width && v.uiResolution.height == v.resolutionFullscreen.height)
-        return;
-    if (log)
-        BT_INFO("title settings", "video.uiResolution %ux%u -> %ux%u (the game resolution)\n", v.uiResolution.width,
-                v.uiResolution.height, v.resolutionFullscreen.width, v.resolutionFullscreen.height);
-    v.uiResolution = v.resolutionFullscreen;
+    const bool first = g_ui_height == 0;
+    if (first) {
+        const std::uint32_t w = v.resolutionFullscreen.width, h = v.resolutionFullscreen.height;
+        if (h && h < 2160) {
+            g_ui_height = 2160;
+            g_ui_width = static_cast<std::uint32_t>((std::uint64_t{w} * 2160 + h / 2) / h) & ~1u;
+        } else {
+            g_ui_width = w;
+            g_ui_height = h ? h : 1;
+        }
+    }
+    const bool plane = g_ui_height == 2160 && v.resolutionFullscreen.height < 2160;
+    if (first)
+        BT_INFO("title settings", "UI %s at %ux%u for the %ux%u output\n", plane ? "plane" : "drawn into the picture",
+                plane ? g_ui_width : v.resolutionFullscreen.width, plane ? g_ui_height : v.resolutionFullscreen.height,
+                v.resolutionFullscreen.width, v.resolutionFullscreen.height);
+    v.uiOverlay = plane;
+    v.uiResolution.width = plane ? g_ui_width : v.resolutionFullscreen.width;
+    v.uiResolution.height = plane ? g_ui_height : v.resolutionFullscreen.height;
+    g_ui_plane.store(plane, std::memory_order_relaxed);
 }
 
 // The text as the field's bits; false for a value the field cannot hold
@@ -205,8 +227,7 @@ void RT_CALLBACK apply_hook(void* manager, void* block, std::uint32_t flag) {
             BT_INFO("title settings", "%zu setting(s) from settings.toml [game] in the boot's settings apply\n",
                     g_overrides.size());
     }
-    static std::atomic<bool> logged{false};
-    follow_resolution(*static_cast<Block*>(block), !logged.exchange(true));
+    ui_plane_policy(*static_cast<Block*>(block));
     g_apply(manager, block, flag);
 }
 
@@ -247,6 +268,8 @@ void RT_CALLBACK set_hook(void* manager, void* block) {
 }
 
 }  // namespace
+
+bool ui_plane() { return g_ui_plane.load(std::memory_order_relaxed); }
 
 void install(std::uint8_t* base) {
     load();

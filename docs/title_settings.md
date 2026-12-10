@@ -58,8 +58,12 @@ obfuscated strings); they are matched by case-sensitive joaat against every valu
 (`enums.tsv`, the generator's third input). The quality enumeration, used by 62 members, is complete: Low, Medium,
 High, Ultra, Custom, Special. Values no preset uses keep their number only.
 
-`video.uiResolution` is not a setting: every apply sets it to `video.resolutionFullscreen` (the UI follows the game
-resolution), so `[game]` refuses it and it is never written back.
+`video.uiOverlay` and `video.uiResolution` are not settings: every apply sets the title's UI plane. Below 2160 lines
+the title draws its interface into a plane of its own at the 2160-line size of the output's aspect (2560x1440 ->
+3840x2160; the size is the first apply's, the plane's back buffers are made once), and the presenter
+(`d3d12/xs/xbox_present.cpp`) stretches the present's second plane over the picture, blended premultiplied; at 2160
+lines and up the plane is off and the interface is drawn into the picture. So the interface keeps the console's
+proportions at any output size. `[game]` refuses both keys and they are never written back.
 
 This replaces serving a hand-edited presets.zmt (`presets-custom.xml` through `BOOTYTRAP_FILE_REPLACE`): the game reads
 its own presets, and `[game]` holds only what differs.
