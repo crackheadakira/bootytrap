@@ -171,10 +171,10 @@ constexpr Choice kFrameRateItems[] = {{0, "Auto"},     {30, "30 FPS"},  {40, "40
 constexpr Choice kVSyncItems[] = {{0, "Off"}, {1, "On"}, {2, "Half Refresh Rate"}};
 // fsrQuality is only read as zero or not (its stock value is 2)
 constexpr Choice kFsrItems[] = {{0, "Off"}, {1, "On"}};
-// scalingMode: the render size is the output size times the mode's fraction, per axis (0x1407B4E10 -> 0x143E3FBF0)
-constexpr Choice kRenderScaleItems[] = {{1, "50%"},  {2, "67%"},  {3, "75%"},   {4, "80%"},   {5, "83%"},   {6, "88%"},
-                                        {7, "90%"},  {8, "92%"},  {9, "93%"},   {10, "97%"},  {0, "100%"},  {11, "125%"},
-                                        {12, "150%"}, {13, "175%"}, {14, "200%"}, {15, "250%"}};
+// scalingMode: the upscaler renders at the output size times the mode's fraction, per axis, up to 1
+// (core/title_settings.cpp, upscaler_update_hook); the modes above 1 (5/4 .. 5/2) do not render larger
+constexpr Choice kRenderScaleItems[] = {{1, "50%"}, {2, "67%"}, {3, "75%"}, {4, "80%"},  {5, "83%"},  {6, "88%"},
+                                        {7, "90%"}, {8, "92%"}, {9, "93%"}, {10, "97%"}, {0, "100%"}};
 constexpr Choices kFrameRateChoices{kFrameRateItems, std::size(kFrameRateItems), " FPS"};
 constexpr Choices kVSyncChoices{kVSyncItems, std::size(kVSyncItems)};
 constexpr Choices kFsrChoices{kFsrItems, std::size(kFsrItems), "", true, 2};
@@ -208,7 +208,7 @@ const Place kPlaces[] = {
     // the height's row (the picker sets the height) hosts the render scale
     {SYS2(video, resolutionFullscreen, height), "video.resolutionFullscreen.height", kVideoTab, kVideoPage, {},
      "Render Scale", false, &kRenderScaleChoices, SYS(advancedGraphics, scalingMode),
-     "The 3D resolution as a share of the output resolution, per axis. Above 100% renders larger and scales down."},
+     "The 3D resolution as a share of the output resolution, per axis; below 100% the game upscales it."},
     {SYS(video, frameRateLimit), "video.frameRateLimit", kVideoTab, kVideoPage, {}, "Frame Rate Limit", false,
      &kFrameRateChoices, 0,
      "The frame rate the game paces itself to. Auto follows the display: its refresh rate divided by the VSync "

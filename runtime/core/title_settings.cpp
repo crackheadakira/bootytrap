@@ -1,5 +1,6 @@
 #include "core/title_settings.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -34,6 +35,36 @@ constexpr std::uint32_t kSetRva = 0x2244BF0;
 constexpr std::uint8_t kSetEntry[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48,
                                       0x89, 0xCE, 0x48, 0x81, 0xC1, 0x48, 0x08, 0x00, 0x00};
 constexpr std::size_t kCurrentBlock = 0x848;  // the manager's current block
+
+// The render size: every request goes through the upscaler the platform picks (0x1407E92F0: Series X kind 6, the
+// object at 0x147B99040), whose render size is the output size times its scale +0x90 clamped to 0.2..1.0
+// (0x1407E9440). Its update (0x1428F1E70) sets that scale to a fixed 2/3 on Series X (0x141FB4300 gives 1 on Series
+// S), so advancedGraphics.scalingMode never reached the render size: 1440 lines rendered at 960 and were upscaled.
+// After the title's update the scale is the render scale's fraction (0x143E3FBF0(mode, &num, &den)), up to 1.
+constexpr std::uint32_t kUpscalerUpdateRva = 0x28F1E70;
+constexpr std::uint8_t kUpscalerUpdateEntry[] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE};
+constexpr std::uint32_t kCurrentSystemRva = 0x504C1B0;  // settings_current_system() -> the current block's system part
+constexpr std::uint32_t kScaleFractionRva = 0x3E3FBF0;
+using UpscalerUpdate = void(RT_CALLBACK*)(std::uint8_t* upscaler);
+UpscalerUpdate g_upscaler_update = nullptr;
+std::uint8_t* g_image = nullptr;
+
+void RT_CALLBACK upscaler_update_hook(std::uint8_t* upscaler) {
+    g_upscaler_update(upscaler);
+    const auto* system = reinterpret_cast<const System*>(
+        reinterpret_cast<const void*(RT_CALLBACK*)()>(g_image + kCurrentSystemRva)());
+    if (!system) return;
+    std::int32_t num = 1, den = 1;
+    reinterpret_cast<void(RT_CALLBACK*)(std::int32_t, std::int32_t*, std::int32_t*)>(g_image + kScaleFractionRva)(
+        system->advancedGraphics.scalingMode, &num, &den);
+    const float scale = den > 0 ? std::min(1.0f, static_cast<float>(num) / static_cast<float>(den)) : 1.0f;
+    *reinterpret_cast<float*>(upscaler + 0x90) = scale;
+    *reinterpret_cast<float*>(upscaler + 0x94) = scale;
+    static std::atomic<std::int32_t> logged{-1};
+    if (logged.exchange(system->advancedGraphics.scalingMode) != system->advancedGraphics.scalingMode)
+        BT_INFO("title settings", "render scale %d/%d: the upscaler renders at %.0f%% of the output\n", num, den,
+                scale * 100.0f);
+}
 
 struct Override {
     const Field* field;
@@ -293,6 +324,11 @@ void install(std::uint8_t* base) {
     if (bootytrap::settings_file::location())
         g_set = reinterpret_cast<Set>(hook(kSetRva, kSetEntry, sizeof(kSetEntry),
                                            reinterpret_cast<std::uintptr_t>(&set_hook), "settings_mgr_set"));
+    g_image = base;
+    g_upscaler_update = reinterpret_cast<UpscalerUpdate>(hook(kUpscalerUpdateRva, kUpscalerUpdateEntry,
+                                                              sizeof(kUpscalerUpdateEntry),
+                                                              reinterpret_cast<std::uintptr_t>(&upscaler_update_hook),
+                                                              "the upscaler update"));
 #endif
 }
 
