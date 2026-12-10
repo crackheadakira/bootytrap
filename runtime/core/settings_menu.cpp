@@ -104,6 +104,12 @@ constexpr std::uint8_t kScreenOpenEntry[] = {0x41, 0x56, 0x56, 0x57, 0x55, 0x53,
 constexpr std::uint32_t kContextCreateRva = 0x4043570;
 // The UI context table (getter) and its walker, walk(table, visitor): under the table's lock, visitor +0x50
 // (aligned storage, context) per context, stopping at true. A context: type +0x14C, flags +0x12F8 (bit 4 gone)
+// queue_element(context, element): an element waiting to join a context's list (context +0x1300). Logged with the
+// title return addresses on the stack for the Settings context: the path from "Settings opened" to its layout
+constexpr std::uint32_t kQueueElementRva = 0x5359DA0;
+constexpr std::uint8_t kQueueElementEntry[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83,
+                                               0xBA, 0x80, 0x00, 0x00, 0x00, 0x00};
+constexpr std::uint32_t kSettingsContextType = 0x2E95BA1E;
 constexpr std::uint32_t kContextTableRva = 0x11407A0;
 constexpr std::uint32_t kContextWalkRva = 0x2A812B0;
 constexpr std::uint8_t kContextCreateEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
@@ -597,6 +603,35 @@ bool RT_CALLBACK log_context(void* storage, std::uint8_t* c) {
             w[1], w[2], w[3], w[4], w[5], w[6], w[7], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
     return false;
 }
+using QueueElement = void(RT_CALLBACK*)(std::uint8_t* context, void* element);
+QueueElement g_queue_element = nullptr;
+
+void RT_CALLBACK queue_element_hook(std::uint8_t* context, void* element) {
+    if (context && *reinterpret_cast<const std::uint32_t*>(context + 0x14C) == kSettingsContextType) {
+        static std::atomic<unsigned> logged{0};
+        if (logged.fetch_add(1) < 6) {
+            // the title's code has no frame pointers: its return addresses as they lie on the stack above this call
+            char chain[512];
+            std::size_t at = 0;
+            const auto* sp = static_cast<const std::uintptr_t*>(__builtin_frame_address(0));
+            const auto image = reinterpret_cast<std::uintptr_t>(g_base);
+            int found = 0;
+            for (int i = 0; i < 160 && found < 14 && at + 24 < sizeof(chain); ++i) {
+                const std::uintptr_t v = sp[i];
+                if (v > image + 0x1000 && v < image + 0x6000000)
+                    at += static_cast<std::size_t>(std::snprintf(chain + at, sizeof(chain) - at, " 0x%llx",
+                                                                 static_cast<unsigned long long>(v - image + 0x140000000ull))),
+                        ++found;
+            }
+            chain[at] = 0;
+            BT_INFO("apps", "Settings context %p: element %p queued from title+0x%llx; stack:%s\n",
+                    static_cast<void*>(context), element,
+                    static_cast<unsigned long long>(image_rva(__builtin_return_address(0))), chain);
+        }
+    }
+    g_queue_element(context, element);
+}
+
 void log_contexts(const char* when) {
     void* table = reinterpret_cast<void*(RT_CALLBACK*)()>(g_base + kContextTableRva)();
     if (!table) return;
@@ -805,6 +840,9 @@ void install(std::uint8_t* base) {
                                                             sizeof(kContextCreateEntry),
                                                             reinterpret_cast<std::uintptr_t>(&context_create_hook),
                                                             "UI context create"));
+    g_queue_element = reinterpret_cast<QueueElement>(hook(kQueueElementRva, kQueueElementEntry, sizeof(kQueueElementEntry),
+                                                          reinterpret_cast<std::uintptr_t>(&queue_element_hook),
+                                                          "the context element queue"));
     g_account_service = reinterpret_cast<AccountService>(
         hook(kAccountServiceRva, kAccountServiceEntry, sizeof(kAccountServiceEntry),
              reinterpret_cast<std::uintptr_t>(&account_service_hook), "the account service (start screen Settings)"));
