@@ -354,7 +354,9 @@ const Place kPlaces[] = {
 #undef ADV
 #undef ADV_SLIDER
 #undef ADV_STEPPER
-    {SYS(physics, quality), "physics.quality", kGraphicsTab, kAdvancedSection, {}},
+    // experiment (test66): in the Graphics section, so the Advanced section's last row is another member's; test65's
+    // last row (this one) stayed invisible when a wrap selected it, until selected again
+    {SYS(physics, quality), "physics.quality", kGraphicsTab, kGraphicsPage, {}},
 };
 #undef SYS
 #undef SYS2
