@@ -17,6 +17,7 @@
 
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <cerrno>
 #include <cstring>
@@ -115,6 +116,13 @@ constexpr std::uint32_t kSettingsContextType = 0x2E95BA1E;
 constexpr std::uint32_t kFlowUpdateRva = 0x45E570;
 constexpr std::uint8_t kFlowUpdateEntry[] = {0x56, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20};
 constexpr std::uint32_t kFlowGateRva = 0x45E5D0;
+// busy_push() / busy_pop(): a scoped "busy" section (per-thread stack, thread block +0x408) counted in a global; while
+// it is not 0, UI screen transitions do not advance their time (flow transition update 0x14402E340)
+constexpr std::uint32_t kBusyPushRva = 0xB5B6B0;
+constexpr std::uint8_t kBusyPushEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30};
+constexpr std::uint32_t kBusyPopRva = 0xB5B6F0;
+constexpr std::uint8_t kBusyPopEntry[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28};
+constexpr std::uint32_t kBusyCountRva = 0x71B6334;
 constexpr std::uint32_t kContextTableRva = 0x11407A0;
 constexpr std::uint32_t kContextWalkRva = 0x2A812B0;
 constexpr std::uint8_t kContextCreateEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
@@ -608,6 +616,55 @@ bool RT_CALLBACK log_context(void* storage, std::uint8_t* c) {
             w[1], w[2], w[3], w[4], w[5], w[6], w[7], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
     return false;
 }
+// Each thread's busy sections as pushed (the push's caller), mirrored for the log
+struct BusyStack {
+    std::uint64_t callers[64];
+    std::atomic<int> depth{0};
+    unsigned long thread;
+};
+std::mutex g_busy_threads_mutex;
+std::vector<BusyStack*> g_busy_threads;
+thread_local BusyStack* t_busy = nullptr;
+using BusyFn = void(RT_CALLBACK*)();
+BusyFn g_busy_push = nullptr, g_busy_pop = nullptr;
+
+BusyStack* busy_stack() {
+    if (!t_busy) {
+        t_busy = new BusyStack{};
+        t_busy->thread = static_cast<unsigned long>(::gettid());
+        std::lock_guard lock(g_busy_threads_mutex);
+        g_busy_threads.push_back(t_busy);
+    }
+    return t_busy;
+}
+void RT_CALLBACK busy_push_hook() {
+    BusyStack* b = busy_stack();
+    const int d = b->depth.load(std::memory_order_relaxed);
+    if (d < 64) b->callers[d] = image_rva(__builtin_return_address(0)) + 0x140000000ull;
+    b->depth.store(d + 1, std::memory_order_release);
+    g_busy_push();
+}
+void RT_CALLBACK busy_pop_hook() {
+    BusyStack* b = busy_stack();
+    if (const int d = b->depth.load(std::memory_order_relaxed); d > 0) b->depth.store(d - 1, std::memory_order_release);
+    g_busy_pop();
+}
+void log_busy() {
+    BT_INFO("apps", "busy sections: global count %d\n", *reinterpret_cast<const int*>(g_base + kBusyCountRva));
+    std::lock_guard lock(g_busy_threads_mutex);
+    for (const BusyStack* b : g_busy_threads) {
+        const int d = std::min(b->depth.load(std::memory_order_acquire), 64);
+        if (d <= 0) continue;
+        char text[256];
+        std::size_t at = 0;
+        for (int i = 0; i < d && at + 24 < sizeof(text); ++i)
+            at += static_cast<std::size_t>(
+                std::snprintf(text + at, sizeof(text) - at, " 0x%llx", static_cast<unsigned long long>(b->callers[i])));
+        text[at] = 0;
+        BT_INFO("apps", "busy sections: thread %lu holds %d, pushed from%s\n", b->thread, d, text);
+    }
+}
+
 std::atomic<std::uint8_t*> g_settings_flow{nullptr};
 std::atomic<unsigned> g_settings_flow_updates{0};
 using FlowUpdate = void(RT_CALLBACK*)(std::uint8_t* flow, float dt);
@@ -618,8 +675,9 @@ void RT_CALLBACK flow_update_hook(std::uint8_t* flow, float dt) {
         const unsigned n = g_settings_flow_updates.fetch_add(1);
         if (n < 3 || n % 120 == 0) {
             const bool gate = reinterpret_cast<bool(RT_CALLBACK*)(std::uint8_t*)>(g_base + kFlowGateRva)(flow);
-            BT_INFO("apps", "Settings flow %p update #%u: +0x118 %u, +0x11a %u, gate %u, dt %.3f\n",
-                    static_cast<void*>(flow), n, flow[0x118], flow[0x11A], gate, dt);
+            BT_INFO("apps", "Settings flow %p update #%u: +0x118 %u, +0x11a %u, gate %u, dt %.3f, busy count %d\n",
+                    static_cast<void*>(flow), n, flow[0x118], flow[0x11A], gate, dt,
+                    *reinterpret_cast<const int*>(g_base + kBusyCountRva));
         }
     }
     g_flow_update(flow, dt);
@@ -842,6 +900,7 @@ void poll() {
         log_contexts("Settings open 1 s");
         BT_INFO("apps", "Settings flow %p: %u update(s) in the first second\n",
                 static_cast<void*>(g_settings_flow.load()), g_settings_flow_updates.load());
+        log_busy();
     }
 }
 
@@ -868,6 +927,10 @@ void install(std::uint8_t* base) {
                                                             sizeof(kContextCreateEntry),
                                                             reinterpret_cast<std::uintptr_t>(&context_create_hook),
                                                             "UI context create"));
+    g_busy_push = reinterpret_cast<BusyFn>(hook(kBusyPushRva, kBusyPushEntry, sizeof(kBusyPushEntry),
+                                                reinterpret_cast<std::uintptr_t>(&busy_push_hook), "busy push"));
+    g_busy_pop = reinterpret_cast<BusyFn>(hook(kBusyPopRva, kBusyPopEntry, sizeof(kBusyPopEntry),
+                                               reinterpret_cast<std::uintptr_t>(&busy_pop_hook), "busy pop"));
     g_flow_update = reinterpret_cast<FlowUpdate>(hook(kFlowUpdateRva, kFlowUpdateEntry, sizeof(kFlowUpdateEntry),
                                                       reinterpret_cast<std::uintptr_t>(&flow_update_hook), "the flow update"));
     g_queue_element = reinterpret_cast<QueueElement>(hook(kQueueElementRva, kQueueElementEntry, sizeof(kQueueElementEntry),
