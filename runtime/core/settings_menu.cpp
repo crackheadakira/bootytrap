@@ -123,6 +123,15 @@ constexpr std::uint8_t kBusyPushEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0
 constexpr std::uint32_t kBusyPopRva = 0xB5B6F0;
 constexpr std::uint8_t kBusyPopEntry[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28};
 constexpr std::uint32_t kBusyCountRva = 0x71B6334;
+// transition_update(transition, dt, &out, owner): a flow's screen transition (flow +0xE8). Its handle (+0x14 index,
+// +0x18 table of 0xC0-byte slots: +8 outgoing screen, +0x10 incoming; a screen's state +0x58, 0 not started) and
+// elapsed time (+8); the incoming screen starts once the outgoing one is out of the way or the elapsed time reaches
+// both screens' durations (screen_duration(screen +0x40)), or at once when transition_immediate(index, table)
+constexpr std::uint32_t kTransitionUpdateRva = 0x402E340;
+constexpr std::uint8_t kTransitionUpdateEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                                   0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x68};
+constexpr std::uint32_t kScreenDurationRva = 0x57D9DD0;
+constexpr std::uint32_t kTransitionImmediateRva = 0x599B890;
 constexpr std::uint32_t kContextTableRva = 0x11407A0;
 constexpr std::uint32_t kContextWalkRva = 0x2A812B0;
 constexpr std::uint8_t kContextCreateEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
@@ -683,6 +692,47 @@ void RT_CALLBACK flow_update_hook(std::uint8_t* flow, float dt) {
     g_flow_update(flow, dt);
 }
 
+using TransitionUpdate = std::uint64_t(RT_CALLBACK*)(std::uint8_t* transition, float dt, void* out, void* owner);
+TransitionUpdate g_transition_update = nullptr;
+
+void describe_screen(char* text, std::size_t size, const char* name, std::uint8_t* screen) {
+    if (!screen) {
+        std::snprintf(text, size, "%s none", name);
+        return;
+    }
+    const int duration = reinterpret_cast<int(RT_CALLBACK*)(void*)>(g_base + kScreenDurationRva)(
+        *reinterpret_cast<void**>(screen + 0x40));
+    std::snprintf(text, size, "%s %p state %d duration %d", name, static_cast<void*>(screen),
+                  *reinterpret_cast<const int*>(screen + 0x58), duration);
+}
+
+std::uint64_t RT_CALLBACK transition_update_hook(std::uint8_t* transition, float dt, void* out, void* owner) {
+    std::uint8_t* flow = g_settings_flow.load(std::memory_order_relaxed);
+    if (flow && transition == flow + 0xE8) {
+        static std::atomic<unsigned> n{0};
+        const unsigned i = n.fetch_add(1);
+        if (i < 4 || i % 120 == 0) {
+            const std::uint32_t index = *reinterpret_cast<const std::uint32_t*>(transition + 0x14);
+            auto* table = *reinterpret_cast<std::uint8_t**>(transition + 0x18);
+            std::uint8_t* outgoing = nullptr;
+            std::uint8_t* incoming = nullptr;
+            if (index && table) {
+                outgoing = *reinterpret_cast<std::uint8_t**>(table + (index - 1) * 0xC0 + 8);
+                incoming = *reinterpret_cast<std::uint8_t**>(table + (index - 1) * 0xC0 + 0x10);
+            }
+            const bool immediate =
+                index && table &&
+                reinterpret_cast<bool(RT_CALLBACK*)(std::uint32_t, void*)>(g_base + kTransitionImmediateRva)(index, table);
+            char a[96], b[96];
+            describe_screen(a, sizeof a, "outgoing", outgoing);
+            describe_screen(b, sizeof b, "incoming", incoming);
+            BT_INFO("apps", "Settings transition #%u: elapsed %.1f dt %.1f handle %u, %s, %s, immediate %u\n", i,
+                    *reinterpret_cast<const float*>(transition + 8), dt, index, a, b, immediate);
+        }
+    }
+    return g_transition_update(transition, dt, out, owner);
+}
+
 using QueueElement = void(RT_CALLBACK*)(std::uint8_t* context, void* element);
 QueueElement g_queue_element = nullptr;
 
@@ -927,6 +977,9 @@ void install(std::uint8_t* base) {
                                                             sizeof(kContextCreateEntry),
                                                             reinterpret_cast<std::uintptr_t>(&context_create_hook),
                                                             "UI context create"));
+    g_transition_update = reinterpret_cast<TransitionUpdate>(
+        hook(kTransitionUpdateRva, kTransitionUpdateEntry, sizeof(kTransitionUpdateEntry),
+             reinterpret_cast<std::uintptr_t>(&transition_update_hook), "the flow transition update"));
     g_busy_push = reinterpret_cast<BusyFn>(hook(kBusyPushRva, kBusyPushEntry, sizeof(kBusyPushEntry),
                                                 reinterpret_cast<std::uintptr_t>(&busy_push_hook), "busy push"));
     g_busy_pop = reinterpret_cast<BusyFn>(hook(kBusyPopRva, kBusyPopEntry, sizeof(kBusyPopEntry),
