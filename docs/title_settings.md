@@ -44,9 +44,13 @@ The manager's vtable is at `0x146194CC0`.
     video.frameRateLimit = 60
 
 `runtime/core/title_settings.cpp` hooks `frame_settings_mgr_apply` (natively, through the host's verified detour) and
-writes every set member into each block the title makes current; the first apply logs each change (`title settings:
-video.frameRateLimit: 30 -> 60`). A value the member cannot hold, or a key that is no member, is reported and left to
-the game. While a member is set here, a change the title makes to it is overwritten at its next apply.
+writes every set member into the boot's apply, its first, logging each change (`title settings: video.frameRateLimit:
+30 -> 60`). A value the member cannot hold, or a key that is no member, is reported and left to the game. After that
+the game owns the values: `settings_mgr_set` (RVA 0x2244BF0), which every later change goes through (the Settings
+screen commits when it closes), is hooked too, and each field that differs from the current block is written back into
+`[game]`: every `system.*` field, a profile field only when the file already sets it (the game's profile save keeps the
+others). The write keeps the rest of the file, comments included, replaces a key where it stands (also under a
+`[game.graphics]` style table), appends new keys to `[game]`, and goes through a temporary file and a rename.
 
 Enumerations take a value's name, as the game's XML writes it, or its number. The names come from the game's enum
 descriptions (each enumeration member of the parser tree points at one: values, name hashes, and the names as

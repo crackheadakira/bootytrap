@@ -25,6 +25,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "core/log.h"
 
@@ -192,6 +194,111 @@ inline std::optional<std::string> value(std::string_view key) {
     const auto it = c.values.find(key);
     if (it == c.values.end()) return std::nullopt;
     return it->second;
+}
+
+namespace detail {
+
+inline std::string lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+}  // namespace detail
+
+// Sets keys of one table in the file's text, keeping everything else (comments, order, other tables): a key found in
+// the table, or in one of its [table.sub] tables as the rest of its path, gets the new value on its line; any other is
+// appended to the table, which is added at the end when the file has none. `values` holds keys relative to the table
+// as they should be written (graphics.taa) and values as TOML text (60, true, "High").
+inline std::string with_values(std::string_view text, std::string_view table,
+                               const std::vector<std::pair<std::string, std::string>>& values) {
+    std::vector<std::string> lines;
+    for (std::size_t at = 0; at <= text.size();) {
+        const std::size_t nl = text.find('\n', at);
+        if (nl == std::string_view::npos) {
+            if (at < text.size()) lines.emplace_back(text.substr(at));
+            break;
+        }
+        lines.emplace_back(text.substr(at, nl - at));
+        at = nl + 1;
+    }
+    const std::string t = detail::lower(table);
+    std::vector<bool> done(values.size(), false);
+    std::string current;
+    std::ptrdiff_t table_end = -1;  // the line after the last one of [table]
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::string_view line = detail::trim(lines[i]);
+        if (line.empty() || line.front() == '#') continue;
+        if (line.front() == '[') {
+            const std::size_t close = line.find(']');
+            current = close == std::string_view::npos ? "" : detail::lower(detail::trim(line.substr(1, close - 1)));
+            if (current == t) table_end = static_cast<std::ptrdiff_t>(i) + 1;
+            continue;
+        }
+        if (current == t) table_end = static_cast<std::ptrdiff_t>(i) + 1;
+        const std::size_t eq = line.find('=');
+        if (eq == std::string_view::npos) continue;
+        const std::string full = (current.empty() ? "" : current + ".") + detail::lower(detail::trim(line.substr(0, eq)));
+        for (std::size_t v = 0; v < values.size(); ++v) {
+            if (done[v] || full != t + "." + detail::lower(values[v].first)) continue;
+            const std::string_view raw = lines[i];
+            const std::size_t at = raw.find('=');
+            // a comment after the old value stays (a '#' inside a quoted value is not one)
+            std::string_view rest = raw.substr(at + 1);
+            std::size_t from = 0;
+            if (const std::size_t q = rest.find_first_not_of(" \t"); q != std::string_view::npos && rest[q] == '"') {
+                from = q + 1;
+                while (from < rest.size() && rest[from] != '"') from += rest[from] == '\\' ? 2 : 1;
+                ++from;
+            }
+            const std::size_t hash = from < rest.size() ? rest.find('#', from) : std::string_view::npos;
+            const std::string comment = hash == std::string_view::npos ? "" : "   " + std::string(rest.substr(hash));
+            lines[i] = std::string(raw.substr(0, at)) + "= " + values[v].second + comment;
+            done[v] = true;
+        }
+    }
+    std::vector<std::string> added;
+    for (std::size_t v = 0; v < values.size(); ++v)
+        if (!done[v]) added.push_back(values[v].first + " = " + values[v].second);
+    if (!added.empty()) {
+        if (table_end < 0) {
+            if (!lines.empty() && !detail::trim(lines.back()).empty()) lines.emplace_back();
+            lines.push_back("[" + std::string(table) + "]");
+            table_end = static_cast<std::ptrdiff_t>(lines.size());
+        }
+        lines.insert(lines.begin() + table_end, added.begin(), added.end());
+    }
+    std::string out;
+    for (const std::string& l : lines) out += l + "\n";
+    return out;
+}
+
+// with_values on the process's file, written through a temporary file and a rename; false (and a warning) when there
+// is no file location or the write fails
+inline bool write_values(std::string_view table, const std::vector<std::pair<std::string, std::string>>& values) {
+    const std::optional<std::filesystem::path> p = location();
+    if (!p) return false;
+    std::string text;
+    if (std::ifstream in(*p, std::ios::binary); in)
+        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    const std::string out = with_values(text, table, values);
+    std::error_code ec;
+    std::filesystem::create_directories(p->parent_path(), ec);
+    std::filesystem::path tmp = *p;
+    tmp += ".tmp";
+    {
+        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        if (!o || !o.write(out.data(), static_cast<std::streamsize>(out.size()))) {
+            BT_WARN("settings", "%s: cannot write\n", tmp.string().c_str());
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, *p, ec);
+    if (ec) {
+        BT_WARN("settings", "%s: cannot replace (%s)\n", p->string().c_str(), ec.message().c_str());
+        return false;
+    }
+    return true;
 }
 
 }  // namespace bootytrap::settings_file
