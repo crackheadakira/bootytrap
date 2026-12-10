@@ -756,7 +756,7 @@ ScreenReady g_screen_ready_any = nullptr;
 void log_requests(std::uint8_t* controller) {
     auto** requests = *reinterpret_cast<std::uint8_t***>(controller + 0x20);
     const std::uint16_t n = *reinterpret_cast<const std::uint16_t*>(controller + 0x28);
-    char text[640];
+    char text[1024];
     std::size_t at = 0;
     for (std::uint16_t i = 0; i < n && requests && at + 72 < sizeof(text); ++i) {
         std::uint8_t* q = requests[i];
@@ -765,10 +765,13 @@ void log_requests(std::uint8_t* controller) {
             continue;
         }
         void** vt = *reinterpret_cast<void***>(q);
+        // an asset request (vt 0x1461AE070) holds its 64-bit asset key at +0x18
+        const bool asset = image_rva(vt) == 0x61AE070;
         at += static_cast<std::size_t>(std::snprintf(
-            text + at, sizeof(text) - at, " [vt title+0x%llx poll title+0x%llx state %d/%d]",
+            text + at, sizeof(text) - at, " [vt title+0x%llx poll title+0x%llx state %d/%d%s%016llx]",
             static_cast<unsigned long long>(image_rva(vt)), static_cast<unsigned long long>(image_rva(vt[4])),
-            *reinterpret_cast<const int*>(q + 0x10), *reinterpret_cast<const int*>(q + 0x14)));
+            *reinterpret_cast<const int*>(q + 0x10), *reinterpret_cast<const int*>(q + 0x14), asset ? " key " : "",
+            asset ? static_cast<unsigned long long>(*reinterpret_cast<const std::uint64_t*>(q + 0x18)) : 0ull));
     }
     text[at] = 0;
     BT_INFO("apps", "waiting controller %p: %u request(s):%s\n", static_cast<void*>(controller), n, text);
