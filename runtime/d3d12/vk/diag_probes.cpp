@@ -5,6 +5,8 @@
 #include "memory/descriptor_read.h"
 #include "diag/pipeline_stats.h"
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include "os/clock.h"
@@ -87,12 +89,28 @@ void note_acceleration_structure_view(std::uint64_t va) {
 void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uintptr_t pipeline) {
     DeviceState* state = g_arena_state;
     if (!state || !state->context) return;
+    // One dump at a time: a stall the watch then saw move on (a long command) is dumped, then the real hang over it
+    static std::mutex one_dump;
+    std::lock_guard dumping(one_dump);
     // Files for an offline replay of the dispatch: dispatch.txt, and the GPU's view of every table and buffer read.
     std::string dir;
     if (const std::string& c = sw::get(sw::CAPTURE_DIR); !c.empty()) {
         dir = c + bootytrap::log::kSeparator + bootytrap::gpu_markers::dump_folder;
         rt::os::make_dir(c);
         rt::os::make_dir(dir);
+        // An earlier dump in this folder (a stall that moved on) is replaced: the files its dispatch.txt names go first
+        const std::string listing = dir + bootytrap::log::kSeparator + "dispatch.txt";
+        if (std::FILE* old = std::fopen(listing.c_str(), "r")) {
+            char line[512], name[128];
+            unsigned long long va = 0, bytes = 0;
+            while (std::fgets(line, sizeof line, old))
+                if (std::sscanf(line, "range %llx %llx %127s", &va, &bytes, name) == 3 &&
+                    std::strchr(name, '/') == nullptr && std::strstr(name, ".bin") != nullptr)
+                    std::remove((dir + bootytrap::log::kSeparator + name).c_str());
+            std::fclose(old);
+            std::remove((dir + bootytrap::log::kSeparator + "set0_binding2.bin").c_str());
+            std::remove(listing.c_str());
+        }
     }
     const bootytrap::gpu_markers::PipelineName info = bootytrap::gpu_markers::pipeline_info(pipeline);
     std::FILE* index =

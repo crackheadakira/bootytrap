@@ -481,10 +481,14 @@ inline void start_stall_watch() {
             }
             const auto now = std::chrono::steady_clock::now();
             if (!oldest || oldest != serial || at != done) {
-                if (reported)
+                if (reported) {
                     BT_WARN("gpu markers", "list %llu moved on after %lld ms: the stall above was a long command\n",
                             (unsigned long long)serial,
                             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count());
+                    // Its input dump was not the hang's: the next stall (or the device loss) dumps again, over it
+                    // (test73: a 727 ms IrradianceCache pass took the dump, the resolve that faulted next had none)
+                    inputs_dumped = false;
+                }
                 reported = false;
                 serial = oldest;
                 done = at;
