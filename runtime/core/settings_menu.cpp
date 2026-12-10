@@ -5,6 +5,7 @@
 #include <string_view>
 #include <atomic>
 #include <cstddef>
+#include <functional>
 #include <iterator>
 #include <mutex>
 #include <set>
@@ -21,6 +22,7 @@
 
 #include "core/log.h"
 #include "core/title_settings_block.h"
+#include "os/window.h"
 #include "os/win32_types.h"
 
 #ifndef _WIN32
@@ -68,7 +70,16 @@ constexpr std::uint8_t kWalkEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41,
                                        0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38};
 // Attribute ids are numbers the title hands out at start-up, kept in these globals
 constexpr std::uint32_t kAttrTabRva = 0x98D5380, kAttrSectionRva = 0x98D5374;
+// A number row's range: u32 rows read min/max/step from these, i32 and enum rows from the next three (their range
+// readers, row vtable slot 7: 0x1423A4410, 0x1423A4B80, 0x1423A3550); rows read them again whenever they update
 constexpr std::uint32_t kAttrMinRva = 0x98D4AC0, kAttrMaxRva = 0x98D4AC4, kAttrStepRva = 0x98D4AD0;
+constexpr std::uint32_t kAttrIMinRva = 0x98D4AB8, kAttrIMaxRva = 0x98D4ABC, kAttrIStepRva = 0x98D4AD4;
+// settings_page_value_changed(page, value address): a row's value changed in the page's edited block
+constexpr std::uint32_t kValueChangedRva = 0x23A7A20;
+constexpr std::uint8_t kValueChangedEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
+constexpr std::ptrdiff_t kBlockInPage = 0x10;  // the page's edited block
+// The resolution picker's values: one per mode, each also the text id of its name ("2560 x 1440")
+constexpr std::uint32_t kResolutionBase = 0x42540000;
 constexpr std::uint32_t kAttrLabelRva = 0x98D5348;  // a row's label text id
 // The title's one text find, text_find(&table, hash, exact, handle) -> entry: TheText's lookup and the text handles
 // UI elements keep both end in it
@@ -101,6 +112,7 @@ struct Place {
     std::uint32_t section;
     Range range;
     const char* label = nullptr;  // nullptr: made from the member's name
+    bool picker = false;          // the resolution picker (its row steps through the display's modes)
 };
 
 #define SYS(part, member) \
@@ -112,8 +124,8 @@ struct Place {
 // Only members the title's code reads (docs/title_settings.md, "Which settings do something")
 const Place kPlaces[] = {
     // Video
-    {SYS2(video, resolutionFullscreen, width), "video.resolutionFullscreen.width", kVideoTab, kVideoPage, {}, "Resolution Width"},
-    {SYS2(video, resolutionFullscreen, height), "video.resolutionFullscreen.height", kVideoTab, kVideoPage, {}, "Resolution Height"},
+    {SYS2(video, resolutionFullscreen, width), "video.resolutionFullscreen.width", kVideoTab, kVideoPage, {}, "Resolution", true},
+    {SYS2(video, resolutionFullscreen, height), "video.resolutionFullscreen.height", kHidden, 0, {}},
     {SYS(video, frameRateLimit), "video.frameRateLimit", kVideoTab, kVideoPage, {}, "Frame Rate Limit"},
     {SYS(video, vSync), "video.vSync", kVideoTab, kVideoPage, {true, 0, 2, 1}, "VSync"},
     {SYS(video, tripleBuffered), "video.tripleBuffered", kVideoTab, kVideoPage, {}, "Triple Buffering"},
@@ -250,12 +262,6 @@ void* ours(AttrObject* o, std::uint32_t id) {
     if (id == attr(kAttrSectionRva)) return o->place->tab == kHidden ? nullptr : &o->section;
     if (id == attr(kAttrLabelRva) && o->place->tab != kHidden && !g_label_ids.empty())
         return &g_label_ids[static_cast<std::size_t>(o->place - kPlaces)];
-    const Range& r = o->place->range;
-    if (r.set) {
-        if (id == attr(kAttrMinRva)) return const_cast<std::int32_t*>(&r.min);
-        if (id == attr(kAttrMaxRva)) return const_cast<std::int32_t*>(&r.max);
-        if (id == attr(kAttrStepRva)) return const_cast<std::int32_t*>(&r.step);
-    }
     return nullptr;
 }
 bool RT_CALLBACK attr_has(AttrObject* o, std::uint32_t id) {
@@ -272,6 +278,112 @@ std::uint64_t RT_CALLBACK attr_third(AttrObject* o) {
     return o->original ? o->original->vtable->third(o->original) : 0;
 }
 const AttrVtable kAttrVtable{&attr_has, &attr_get, &attr_third};
+
+// A text entry of ours, as the title's: vtable +8 (entry, index, record) writes the string at record +0x18
+struct TextEntry;
+using TextGet = bool(RT_CALLBACK*)(const TextEntry*, std::uint32_t, std::uint8_t*);
+using TextOther = std::uint64_t(RT_CALLBACK*)(const TextEntry*);
+struct TextVtable {
+    TextOther slot0;
+    TextGet get;
+    TextOther rest[6];
+};
+struct TextEntry {
+    const TextVtable* vtable;
+    const char* text;
+};
+std::uint64_t RT_CALLBACK text_nothing(const TextEntry*) { return 0; }
+bool RT_CALLBACK text_get(const TextEntry* e, std::uint32_t, std::uint8_t* record) {
+    *reinterpret_cast<const char**>(record + 0x18) = e->text;
+    return true;
+}
+const TextVtable kTextVtable{&text_nothing, &text_get, {&text_nothing, &text_nothing, &text_nothing, &text_nothing,
+                                                        &text_nothing, &text_nothing}};
+// A member's range, kept on its description for good (rows read it whenever they update): an object of ours in front
+// of the member's own, answering the range attributes of the member's row kind and passing every other on
+struct RangeObject {
+    const AttrVtable* vtable;
+    AttrObject* original;
+    bool u32;  // u32 rows' attributes, else i32 and enum rows'
+    std::int32_t min, max, step;
+};
+void* range_of(RangeObject* o, std::uint32_t id) {
+    if (id == attr(o->u32 ? kAttrMinRva : kAttrIMinRva)) return &o->min;
+    if (id == attr(o->u32 ? kAttrMaxRva : kAttrIMaxRva)) return &o->max;
+    if (id == attr(o->u32 ? kAttrStepRva : kAttrIStepRva)) return &o->step;
+    return nullptr;
+}
+bool RT_CALLBACK range_has(AttrObject* a, std::uint32_t id) {
+    auto* o = reinterpret_cast<RangeObject*>(a);
+    return range_of(o, id) || (o->original && o->original->vtable->has(o->original, id));
+}
+void* RT_CALLBACK range_get(AttrObject* a, std::uint32_t id) {
+    auto* o = reinterpret_cast<RangeObject*>(a);
+    if (void* v = range_of(o, id)) return v;
+    return o->original ? o->original->vtable->get(o->original, id) : nullptr;
+}
+std::uint64_t RT_CALLBACK range_third(AttrObject* a) {
+    auto* o = reinterpret_cast<RangeObject*>(a);
+    return o->original ? o->original->vtable->third(o->original) : 0;
+}
+const AttrVtable kRangeVtable{&range_has, &range_get, &range_third};
+
+// Puts (or updates) a range object on a description; the member type picks the attributes. UI thread only.
+void keep_range(AttrObject** description, std::int32_t min, std::int32_t max, std::int32_t step) {
+    static std::unordered_map<AttrObject**, RangeObject*> objects;
+    const std::uint8_t type = reinterpret_cast<const std::uint8_t*>(description)[0x1C];
+    if (type != 5 && type != 6 && type != 14) return;
+    RangeObject*& o = objects[description];
+    if (!o) {
+        o = new RangeObject{&kRangeVtable, *description, type == 6, 0, 0, 1};
+        *description = reinterpret_cast<AttrObject*>(o);
+    }
+    o->min = min;
+    o->max = max;
+    o->step = step;
+}
+
+// The resolution picker: the display's fullscreen sizes, largest first, built at the first walk
+struct Resolution {
+    std::uint32_t width, height;
+};
+std::vector<Resolution> g_modes;
+std::vector<std::string> g_mode_texts;
+std::vector<TextEntry> g_mode_entries;
+std::atomic<std::size_t> g_mode_count{0};  // entries the text find may answer
+std::uint32_t g_resolution_value = 0;      // the picker row's value: kResolutionBase + its mode
+
+void build_modes(std::uint32_t current_width, std::uint32_t current_height) {
+    if (!g_modes.empty()) return;
+    std::vector<rt::os::window::Display> displays;
+    rt::os::window::displays(displays);
+    const std::uint32_t on = rt::os::window::title_display();
+    const rt::os::window::Display* display = nullptr;
+    for (const auto& d : displays)
+        if (d.id == on || (!display && d.primary)) display = &d;
+    if (!display && !displays.empty()) display = &displays.front();
+    std::set<std::pair<std::uint32_t, std::uint32_t>, std::greater<>> sizes;
+    if (display) {
+        for (const auto& m : display->modes) sizes.insert({m.width, m.height});
+        if (display->width) sizes.insert({display->width, display->height});
+    }
+    const std::size_t reported = sizes.size();
+    if (reported < 3) {  // Wayland reports the native mode only: the common 16:9 sizes up to it
+        const std::uint32_t top = display && display->height ? display->height : 2160;
+        for (const auto& [w, h] : {std::pair{1280u, 720u}, {1600u, 900u}, {1920u, 1080u}, {2560u, 1440u}, {3200u, 1800u},
+                                   {3840u, 2160u}})
+            if (h <= top) sizes.insert({w, h});
+    }
+    if (current_width && current_height) sizes.insert({current_width, current_height});
+    for (const auto& [w, h] : sizes) {
+        g_modes.push_back({w, h});
+        g_mode_texts.push_back(std::to_string(w) + " x " + std::to_string(h));
+    }
+    for (const std::string& t : g_mode_texts) g_mode_entries.push_back(TextEntry{&kTextVtable, t.c_str()});
+    g_mode_count.store(g_mode_entries.size(), std::memory_order_release);
+    BT_INFO("settings menu", "resolution picker: %zu size(s) (%zu reported by the display%s)\n", g_modes.size(), reported,
+            reported < 3 ? ", common 16:9 sizes added" : "");
+}
 
 const Place* find(std::ptrdiff_t offset) {
     for (const Place& p : kPlaces)
@@ -346,11 +458,26 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
                     place->name, static_cast<void*>(description));
         return g_walk(context, reference);
     }
+    void* walked[3] = {reference[0], reference[1], reference[2]};
+    if (place->picker) {
+        // the row steps through the modes in a value of ours; settings_page_value_changed writes the chosen mode
+        const auto& v = reinterpret_cast<const Block*>(block)->system.video.resolutionFullscreen;
+        build_modes(v.width, v.height);
+        std::size_t at = 0;
+        for (std::size_t i = 0; i < g_modes.size(); ++i)
+            if (g_modes[i].width == v.width && g_modes[i].height == v.height) at = i;
+        g_resolution_value = kResolutionBase + static_cast<std::uint32_t>(at);
+        keep_range(description, static_cast<std::int32_t>(kResolutionBase),
+                   static_cast<std::int32_t>(kResolutionBase + g_modes.size() - 1), 1);
+        walked[2] = &g_resolution_value;
+    } else if (place->range.set) {
+        keep_range(description, place->range.min, place->range.max, place->range.step);
+    }
     AttrObject object{&kAttrVtable, place, *description, {static_cast<std::int32_t>(place->tab),
                                                           static_cast<std::int32_t>(place->tab)},
                       place->section};
     *description = &object;
-    const std::uint64_t r = g_walk(context, reference);
+    const std::uint64_t r = g_walk(context, walked);
     *description = object.original;
     static std::atomic<unsigned> logged{0};
     if (place != &kHolderPlace && logged.fetch_add(1) < 160)
@@ -358,6 +485,26 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
                 place->name, offset, place->tab == kVideoTab ? "Video" : place->tab == kGraphicsTab ? "Graphics" : "hidden",
                 static_cast<unsigned long long>(r));
     return r;
+}
+
+using ValueChanged = void(RT_CALLBACK*)(std::uint8_t* page, void* value);
+ValueChanged g_value_changed = nullptr;
+
+// The picker's value changed: its mode goes into the edited block's resolution, and the page goes on as for a change
+// of the width (committed when the Settings screen closes, through the title's reset)
+void RT_CALLBACK value_changed_hook(std::uint8_t* page, void* value) {
+    if (value == &g_resolution_value) {
+        auto& res = reinterpret_cast<Block*>(page + kBlockInPage)->system.video.resolutionFullscreen;
+        const std::uint32_t at = g_resolution_value - kResolutionBase;
+        if (at < g_modes.size()) {
+            BT_INFO("settings menu", "resolution %ux%u -> %ux%u\n", res.width, res.height, g_modes[at].width,
+                    g_modes[at].height);
+            res.width = g_modes[at].width;
+            res.height = g_modes[at].height;
+        }
+        value = &res.width;
+    }
+    g_value_changed(page, value);
 }
 
 // Video and Graphics go before the title's first tab, through the title's own adder
@@ -371,26 +518,6 @@ void RT_CALLBACK add_tab_hook(void* vm, const std::uint32_t* id, std::uint32_t n
     g_add_tab(vm, id, name, page, layout);
 }
 
-// A text entry of ours, as the title's: vtable +8 (entry, index, record) writes the string at record +0x18
-struct TextEntry;
-using TextGet = bool(RT_CALLBACK*)(const TextEntry*, std::uint32_t, std::uint8_t*);
-using TextOther = std::uint64_t(RT_CALLBACK*)(const TextEntry*);
-struct TextVtable {
-    TextOther slot0;
-    TextGet get;
-    TextOther rest[6];
-};
-struct TextEntry {
-    const TextVtable* vtable;
-    const char* text;
-};
-std::uint64_t RT_CALLBACK text_nothing(const TextEntry*) { return 0; }
-bool RT_CALLBACK text_get(const TextEntry* e, std::uint32_t, std::uint8_t* record) {
-    *reinterpret_cast<const char**>(record + 0x18) = e->text;
-    return true;
-}
-const TextVtable kTextVtable{&text_nothing, &text_get, {&text_nothing, &text_nothing, &text_nothing, &text_nothing,
-                                                        &text_nothing, &text_nothing}};
 std::unordered_map<std::uint32_t, TextEntry> g_entries;  // built at install, read only afterwards
 
 using TextFind = void*(RT_CALLBACK*)(std::uint64_t* table, std::uint32_t hash, std::uint8_t exact, void* handle);
@@ -402,11 +529,16 @@ TextFind g_text_find = nullptr;
 void* RT_CALLBACK text_find_hook(std::uint64_t* table, std::uint32_t hash, std::uint8_t exact, void* handle) {
     void* entry = g_text_find(table, hash, exact, handle);
     if (entry) return entry;
-    if (const auto it = g_entries.find(hash); it != g_entries.end()) {
+    const TextEntry* ours_entry = nullptr;
+    if (hash - kResolutionBase < g_mode_count.load(std::memory_order_acquire))
+        ours_entry = &g_mode_entries[hash - kResolutionBase];
+    else if (const auto it = g_entries.find(hash); it != g_entries.end())
+        ours_entry = &it->second;
+    if (ours_entry) {
         if (handle)
             reinterpret_cast<HandleSet>(g_base + kHandleSetRva)(handle,
                                                                 *reinterpret_cast<std::uint64_t*>(g_base + kAnyTableRva), 0);
-        return const_cast<TextEntry*>(&it->second);
+        return const_cast<TextEntry*>(ours_entry);
     }
     if (*reinterpret_cast<void**>(g_base + kSettingsOpenRva)) {
         static std::mutex m;
@@ -504,6 +636,10 @@ void install(std::uint8_t* base) {
     g_pool_init = reinterpret_cast<PoolInit>(hook(kRowPoolInitRva, kRowPoolInitEntry, sizeof(kRowPoolInitEntry),
                                                   reinterpret_cast<std::uintptr_t>(&row_pool_init_hook), "the row pool"));
     if (!g_pool_init) return;  // the Graphics tab's rows would not fit
+    g_value_changed = reinterpret_cast<ValueChanged>(hook(kValueChangedRva, kValueChangedEntry, sizeof(kValueChangedEntry),
+                                                          reinterpret_cast<std::uintptr_t>(&value_changed_hook),
+                                                          "settings_page_value_changed"));
+    if (!g_value_changed) return;  // the resolution picker could not write its choice
     g_add_tab = reinterpret_cast<AddTab>(hook(kAddTabRva, kAddTabEntry, sizeof(kAddTabEntry),
                                               reinterpret_cast<std::uintptr_t>(&add_tab_hook), "settings_page_add_tab"));
     if (g_add_tab)

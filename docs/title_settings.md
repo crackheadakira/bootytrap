@@ -113,3 +113,12 @@ handle at the "any table" id (global 0x14AB444D8) so the handle does not read ba
 in words, a few set by hand; section and page ids get "Video", "Graphics", "Advanced" (the tab bar may not take its
 names through the find). While the Settings screen is open, every text id nothing answers is logged once
 (`settings menu: text 0x... : no text`): the choice values and anything else still unnamed.
+
+Number rows read their range whenever they update, from the attributes of their kind (u32: 0x1498D4AC0/AC4/AD0 min,
+max, step; i32 and enum: 0x1498D4AB8/ABC/AD4; float: 0x1498D4AC8/ACC), so a range of ours stays on the member's
+description for good, in an object in front of the member's own. A number row also looks up a text for its value, with
+the value as the text id: the resolution picker uses that. Its row is the width member's, pointed at a value of ours
+that steps through the display's fullscreen sizes (SDL, largest first; the common 16:9 sizes up to native when the
+display reports fewer than three, as Wayland does), each value `0x42540000 + mode` and each served as "2560 x 1440";
+`settings_page_value_changed` (0x1423A7A20) writes the chosen width and height into the page's edited block and goes on
+as for a width change. The height row is not shown.
