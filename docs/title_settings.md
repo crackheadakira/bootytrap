@@ -111,8 +111,7 @@ the title's one text find (`0x1437580D0(&table, hash, exact, handle)`, which The
 both end in): for one of its ids it returns an entry whose vtable +8 writes the string at record +0x18, and points a
 handle at the "any table" id (global 0x14AB444D8) so the handle does not read back empty. Labels are the member names
 in words, a few set by hand; section and page ids get "Video", "Graphics", "Advanced" (Video and Advanced answered with the title's own texts 0x25DAFF82 and 0x87104D67, found in the pt-BR text dump, so they follow the game's language; ours if the title's are missing; Graphics and the row labels have no title text and stay English) (the tab bar may not take its
-names through the find). While the Settings screen is open, every text id nothing answers is logged once
-(`settings menu: text 0x... : no text`): the choice values and anything else still unnamed.
+names through the find).
 
 Number rows read their range whenever they update, from the attributes of their kind (u32: 0x1498D4AC0/AC4/AD0 min,
 max, step; i32 and enum: 0x1498D4AB8/ABC/AD4; float: 0x1498D4AC8/ACC), so a range of ours stays on the member's
@@ -144,7 +143,7 @@ or its member's type without one: floats get the slider (0x80F3187A), integers t
 (test62: water reflection resolution 385 / 1921). The game's own integer sliders (camera sensitivities) answer kind 1,
 word 0, and so do ours for the Advanced integer settings (texture upgrades per frame, vehicle HD count, water
 reflection resolution, lens flare divisor, decoration resolution shift). The title's data gives two quality enums the slider,
-`bvhQuality` and `waterSimulationQuality`, which then show no value (test64's row log): ours answer kind 2 with the word
+`bvhQuality` and `waterSimulationQuality`, which then show no value (test64): ours answer kind 2 with the word
 the row maker gives quality rows (0xFF1C2A78), the stepper every other quality row has. `graphics.waterQuality`, which
 nothing reads, is tagged for the Graphics tab too and comes off it (it showed unnamed, its value Custom past its range).
 
