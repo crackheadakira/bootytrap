@@ -1040,9 +1040,19 @@ std::uint8_t RT_CALLBACK account_service_hook(std::uint32_t user) {
     return 0;
 }
 
+// The title's last tab (0x5926D505, credits and info) builds a row (0x14239F700) whose state asks a service through
+// the object at 0x1499AA6B8 (0x142F203D0 -> 0x14292E770 reads it unchecked), made only once the game is in session: a
+// Settings screen opened from the start screen leaves the tab out while that object does not exist
+constexpr std::uint32_t kInfoTab = 0x5926D505;
+constexpr std::uint32_t kSessionServiceRva = 0x99AA6B8;
+
 // Video and Graphics go before the title's first tab, through the title's own adder
 void RT_CALLBACK add_tab_hook(void* vm, const std::uint32_t* id, std::uint32_t name, std::uint32_t page,
                               std::uint32_t layout) {
+    if (*id == kInfoTab && !*reinterpret_cast<void* const volatile*>(g_base + kSessionServiceRva)) {
+        BT_INFO("settings menu", "tab 0x%08x left out: its rows need the game's session service, not made yet\n", *id);
+        return;
+    }
     if (*id == kControlsTab) {
         const std::uint32_t video = kVideoTab, graphics = kGraphicsTab;
         g_add_tab(vm, &video, kVideoName, kVideoPage, kDefaultLayout);

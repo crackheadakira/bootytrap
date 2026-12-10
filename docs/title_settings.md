@@ -133,5 +133,7 @@ prompt reads "Settings" (text 0x52F60F96 answered always, with the title's own `
 8 -> 0x14586E500 -> store start 0x14586E550): before that the store's pump (0x1401B2B30, run by the streaming thread)
 skips it and the request stays queued (test57: record state 0 for good; in game state 2 within 0.4 s). So the Triangle
 calls the title's store start first; it takes the store's lock, starts once per process, needs the store's archive
-mounted (0x1498CC2A5), and makes the session init's own call a no-op. larp saw only the prompt bar of a Settings app opened
+mounted (0x1498CC2A5), and makes the session init's own call a no-op. The title's last tab (0x5926D505, credits and info) is left
+out while the object at 0x1499AA6B8 does not exist (before the game is in session): one of its rows (0x14239F700) asks
+a service that reads that object unchecked (0x142F203D0 -> 0x14292E770; test60 crashed there on reaching the tab). larp saw only the prompt bar of a Settings app opened
 during the boot's load hold (the loading art over the rest); the start screen comes before that hold.
