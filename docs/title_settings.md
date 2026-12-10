@@ -58,5 +58,8 @@ obfuscated strings); they are matched by case-sensitive joaat against every valu
 (`enums.tsv`, the generator's third input). The quality enumeration, used by 62 members, is complete: Low, Medium,
 High, Ultra, Custom, Special. Values no preset uses keep their number only.
 
+`video.uiResolution` is not a setting: every apply sets it to `video.resolutionFullscreen` (the UI follows the game
+resolution), so `[game]` refuses it and it is never written back.
+
 This replaces serving a hand-edited presets.zmt (`presets-custom.xml` through `BOOTYTRAP_FILE_REPLACE`): the game reads
 its own presets, and `[game]` holds only what differs.

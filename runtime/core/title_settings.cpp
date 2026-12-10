@@ -62,6 +62,20 @@ std::string game_key(std::string_view path) {
 
 std::size_t width(Kind k) { return k == Kind::boolean ? 1 : k == Kind::u16 ? 2 : 4; }
 
+// Members the runtime sets itself, neither from settings.toml nor written back: the UI resolution is the game
+// resolution (the UI's own sizing follows from it)
+bool managed(std::string_view path) { return path.substr(0, 25) == "system.video.uiResolution"; }
+
+void follow_resolution(Block& b, bool log) {
+    Video& v = b.system.video;
+    if (v.uiResolution.width == v.resolutionFullscreen.width && v.uiResolution.height == v.resolutionFullscreen.height)
+        return;
+    if (log)
+        BT_INFO("title settings", "video.uiResolution %ux%u -> %ux%u (the game resolution)\n", v.uiResolution.width,
+                v.uiResolution.height, v.resolutionFullscreen.width, v.resolutionFullscreen.height);
+    v.uiResolution = v.resolutionFullscreen;
+}
+
 // The text as the field's bits; false for a value the field cannot hold
 bool parse(const Field& f, const std::string& text, std::uint32_t& bits) {
     const char* s = text.c_str();
@@ -133,6 +147,11 @@ void load() {
         known.insert(key);
         const std::optional<std::string> text = bootytrap::settings_file::value(key);
         if (!text) continue;
+        if (managed(f.path)) {
+            BT_WARN("title settings", "settings.toml %s: not a setting, it follows video.resolutionFullscreen\n",
+                    key.c_str());
+            continue;
+        }
         std::uint32_t bits = 0;
         if (!parse(f, *text, bits)) {
             std::string choices;
@@ -168,6 +187,8 @@ void RT_CALLBACK apply_hook(void* manager, void* block, std::uint32_t flag) {
             BT_INFO("title settings", "%zu setting(s) from settings.toml [game] in the boot's settings apply\n",
                     g_overrides.size());
     }
+    static std::atomic<bool> logged{false};
+    follow_resolution(*static_cast<Block*>(block), !logged.exchange(true));
     g_apply(manager, block, flag);
 }
 
@@ -191,7 +212,7 @@ void RT_CALLBACK set_hook(void* manager, void* block) {
     std::vector<std::pair<std::string, std::string>> changed;
     for (const Field& f : kFields) {
         const std::size_t n = width(f.kind);
-        if (std::memcmp(now + f.offset, next + f.offset, n) == 0) continue;
+        if (managed(f.path) || std::memcmp(now + f.offset, next + f.offset, n) == 0) continue;
         std::string_view path = f.path;
         const bool system = path.substr(0, 7) == "system.";
         if (!system && !bootytrap::settings_file::value(game_key(path))) continue;
@@ -224,11 +245,10 @@ void install(std::uint8_t* base) {
         }
         return original;
     };
-    if (!g_overrides.empty()) {
-        g_apply = reinterpret_cast<Apply>(hook(kApplyRva, kApplyEntry, sizeof(kApplyEntry),
-                                               reinterpret_cast<std::uintptr_t>(&apply_hook), "frame_settings_mgr_apply"));
-        if (g_apply) BT_INFO("title settings", "%zu [game] setting(s) for the boot's settings apply\n", g_overrides.size());
-    }
+    g_apply = reinterpret_cast<Apply>(hook(kApplyRva, kApplyEntry, sizeof(kApplyEntry),
+                                           reinterpret_cast<std::uintptr_t>(&apply_hook), "frame_settings_mgr_apply"));
+    if (g_apply && !g_overrides.empty())
+        BT_INFO("title settings", "%zu [game] setting(s) for the boot's settings apply\n", g_overrides.size());
     if (bootytrap::settings_file::location())
         g_set = reinterpret_cast<Set>(hook(kSetRva, kSetEntry, sizeof(kSetEntry),
                                            reinterpret_cast<std::uintptr_t>(&set_hook), "settings_mgr_set"));
