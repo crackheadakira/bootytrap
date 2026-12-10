@@ -7,9 +7,14 @@
 #include <mutex>
 #include <set>
 
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+#include <cerrno>
+#include <cstring>
+
 #include "core/log.h"
 #include "core/title_settings_block.h"
-#include "os/vm.h"
 #include "os/win32_types.h"
 
 #ifndef _WIN32
@@ -219,15 +224,13 @@ bool writable(void* at) {
     std::lock_guard lock(m);
     for (std::uintptr_t page = first; page <= last; page += 0x1000) {
         if (pages_ok.count(page)) continue;
-        const auto r = rt::os::vm::query(reinterpret_cast<void*>(page));
-        if (!r || r->state != rt::os::vm::State::committed) return false;
-        const auto a = r->protect.access;
-        if (a != rt::os::vm::Access::read_write && a != rt::os::vm::Access::read_write_execute) {
-            if (a != rt::os::vm::Access::read ||
-                !rt::os::vm::protect(reinterpret_cast<void*>(page), 0x1000, rt::os::vm::kReadWrite))
-                return false;
-            BT_INFO("settings menu", "member descriptions page %p made writable\n", reinterpret_cast<void*>(page));
+        // the image is the host's private mapping: made writable directly (copy on write), readable as before
+        if (::mprotect(reinterpret_cast<void*>(page), 0x1000, PROT_READ | PROT_WRITE) != 0) {
+            BT_WARN("settings menu", "member descriptions page %p: mprotect failed (%s)\n", reinterpret_cast<void*>(page),
+                    std::strerror(errno));
+            return false;
         }
+        BT_INFO("settings menu", "member descriptions page %p made writable\n", reinterpret_cast<void*>(page));
         pages_ok.insert(page);
     }
     return true;
