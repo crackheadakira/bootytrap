@@ -420,6 +420,9 @@ const DEC_LOCATION: u32 = 30;
 const DEC_PER_PRIMITIVE: u32 = 5271;
 const MODEL_MESH: u32 = 5365;
 const OP_SET_MESH_OUTPUTS: u16 = 5295;
+const OP_KILL: u16 = 252;
+const OP_TERMINATE_INVOCATION: u16 = 4416;
+const OP_DEMOTE: u16 = 5380;
 const SC_STORAGE_BUFFER: u32 = 12;
 const SC_INPUT: u32 = 1;
 const SC_OUTPUT: u32 = 3;
@@ -863,6 +866,9 @@ pub struct Config {
     pub max_steps: u64,
     /// memory nothing was loaded into reads as 0 and is recorded (Run::unmapped), as a GPU hang dump's unmapped pages
     pub unmapped_zero: bool,
+    /// Function variables without an initializer start at zero instead of undefined: the translation's registers,
+    /// which hold whatever the hardware left in them, the same for two translations compared on one input
+    pub zero_variables: bool,
     /// dword values whose loads from memory are recorded (Run::found): where a bad value came from
     pub find: Vec<u32>,
     /// storage buffers bound by (descriptor set, binding): their contents are in `memory` at this address
@@ -902,6 +908,7 @@ impl Config {
             log_reads: false,
             images: None,
             lane_inputs: HashMap::default(),
+            zero_variables: false,
         }
     }
 }
@@ -1522,6 +1529,12 @@ impl<'m> Run<'m> {
                 }
                 self.branch(l, t)?;
             }
+            // the lane ends where it is, its outputs discarded (helper, as a demoted lane's)
+            OP_KILL | OP_TERMINATE_INVOCATION => {
+                self.lanes[l].helper = true;
+                self.lanes[l].frames.clear();
+                self.lanes[l].done = true;
+            }
             op::RETURN | op::RETURN_VALUE => {
                 let v = if inst.op == op::RETURN_VALUE {
                     Some(self.get(l, w[0])?)
@@ -1590,6 +1603,10 @@ impl<'m> Run<'m> {
                 // a Function variable: one per frame, kept with the lane's variables under its id
                 let init = match w.get(3) {
                     Some(&i) => self.get(l, i)?,
+                    None if self.cfg.zero_variables => match m.types.get(&w[0]) {
+                        Some(Ty::Pointer(_, t)) => m.zero(*t),
+                        _ => Val::Undef,
+                    },
                     None => Val::Undef,
                 };
                 self.lanes[l].vars.insert(w[1], init);
@@ -2211,7 +2228,7 @@ impl<'m> Run<'m> {
             return if inst.op == 99 { Ok(None) } else { out(self.m.zero(ty)) };
         }
         // OpDemoteToHelperInvocation, OpIsHelperInvocationEXT
-        if inst.op == 5380 {
+        if inst.op == OP_DEMOTE {
             self.lanes[l].helper = true;
             return Ok(None);
         }
@@ -2953,6 +2970,9 @@ fn has_result_type(o: u16) -> bool {
         | op::LABEL
         | op::FUNCTION
         | op::FUNCTION_END
+        | OP_KILL
+        | OP_TERMINATE_INVOCATION
+        | OP_DEMOTE
         | OP_SET_MESH_OUTPUTS => false,
         o => o >= op::LOAD,
     }
