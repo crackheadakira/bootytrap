@@ -110,6 +110,11 @@ constexpr std::uint32_t kQueueElementRva = 0x5359DA0;
 constexpr std::uint8_t kQueueElementEntry[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83,
                                                0xBA, 0x80, 0x00, 0x00, 0x00, 0x00};
 constexpr std::uint32_t kSettingsContextType = 0x2E95BA1E;
+// flow_update(flow, dt): one app flow's frame (screen transitions; skipped unless +0x118 holds, flow_gate(flow) is
+// true and +0x11A is clear). Counted for the Settings app's flow (app +0x50)
+constexpr std::uint32_t kFlowUpdateRva = 0x45E570;
+constexpr std::uint8_t kFlowUpdateEntry[] = {0x56, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20};
+constexpr std::uint32_t kFlowGateRva = 0x45E5D0;
 constexpr std::uint32_t kContextTableRva = 0x11407A0;
 constexpr std::uint32_t kContextWalkRva = 0x2A812B0;
 constexpr std::uint8_t kContextCreateEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
@@ -603,6 +608,23 @@ bool RT_CALLBACK log_context(void* storage, std::uint8_t* c) {
             w[1], w[2], w[3], w[4], w[5], w[6], w[7], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
     return false;
 }
+std::atomic<std::uint8_t*> g_settings_flow{nullptr};
+std::atomic<unsigned> g_settings_flow_updates{0};
+using FlowUpdate = void(RT_CALLBACK*)(std::uint8_t* flow, float dt);
+FlowUpdate g_flow_update = nullptr;
+
+void RT_CALLBACK flow_update_hook(std::uint8_t* flow, float dt) {
+    if (flow && flow == g_settings_flow.load(std::memory_order_relaxed)) {
+        const unsigned n = g_settings_flow_updates.fetch_add(1);
+        if (n < 3 || n % 120 == 0) {
+            const bool gate = reinterpret_cast<bool(RT_CALLBACK*)(std::uint8_t*)>(g_base + kFlowGateRva)(flow);
+            BT_INFO("apps", "Settings flow %p update #%u: +0x118 %u, +0x11a %u, gate %u, dt %.3f\n",
+                    static_cast<void*>(flow), n, flow[0x118], flow[0x11A], gate, dt);
+        }
+    }
+    g_flow_update(flow, dt);
+}
+
 using QueueElement = void(RT_CALLBACK*)(std::uint8_t* context, void* element);
 QueueElement g_queue_element = nullptr;
 
@@ -644,6 +666,8 @@ void log_contexts(const char* when) {
 std::uint64_t RT_CALLBACK screen_open_hook(void** app, std::uint32_t layout, std::uint8_t flag) {
     const std::uint64_t r = g_screen_open(app, layout, flag);
     if (layout == kSettingsLaunchParam) {
+        g_settings_flow.store(app ? static_cast<std::uint8_t*>(app[10]) : nullptr, std::memory_order_relaxed);
+        g_settings_flow_updates.store(0);
         // both snapshots are taken by poll(), on the presenting thread: at the next present and a second later
         g_first_snapshot.store(true, std::memory_order_release);
         g_second_snapshot.store(std::chrono::steady_clock::now().time_since_epoch().count() +
@@ -814,7 +838,11 @@ void poll() {
     long long due = g_second_snapshot.load(std::memory_order_acquire);
     if (due && std::chrono::steady_clock::now().time_since_epoch().count() >= due &&
         g_second_snapshot.compare_exchange_strong(due, 0))
+    {
         log_contexts("Settings open 1 s");
+        BT_INFO("apps", "Settings flow %p: %u update(s) in the first second\n",
+                static_cast<void*>(g_settings_flow.load()), g_settings_flow_updates.load());
+    }
 }
 
 void install(std::uint8_t* base) {
@@ -840,6 +868,8 @@ void install(std::uint8_t* base) {
                                                             sizeof(kContextCreateEntry),
                                                             reinterpret_cast<std::uintptr_t>(&context_create_hook),
                                                             "UI context create"));
+    g_flow_update = reinterpret_cast<FlowUpdate>(hook(kFlowUpdateRva, kFlowUpdateEntry, sizeof(kFlowUpdateEntry),
+                                                      reinterpret_cast<std::uintptr_t>(&flow_update_hook), "the flow update"));
     g_queue_element = reinterpret_cast<QueueElement>(hook(kQueueElementRva, kQueueElementEntry, sizeof(kQueueElementEntry),
                                                           reinterpret_cast<std::uintptr_t>(&queue_element_hook),
                                                           "the context element queue"));
