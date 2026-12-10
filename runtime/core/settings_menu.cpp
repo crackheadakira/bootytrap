@@ -609,6 +609,27 @@ bool writable(void* at) {
     return true;
 }
 
+// The tab builder (0x14239D470) ends with list_set_last(page, rows + 2 per section - 1) (call returning to
+// 0x14239DC54), which publishes the value at page +0x128 to the layout as its entry count (0x145A0EC50,
+// 0x145BA9920 window). Experiment (test67): our tabs, long enough to scroll, publish rows + 2 per section; test66's last
+// row stayed invisible when a wrap selected it, whichever member it was
+constexpr std::uint32_t kListSetRva = 0x230F020;
+constexpr std::uint8_t kListSetEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30};
+constexpr std::uint32_t kTabBuilderListSetReturnRva = 0x239DC54;
+using ListSet = void(RT_CALLBACK*)(std::uint8_t* page, std::uint32_t value);
+ListSet g_list_set = nullptr;
+
+void RT_CALLBACK list_set_hook(std::uint8_t* page, std::uint32_t value) {
+    if (__builtin_return_address(0) == g_base + kTabBuilderListSetReturnRva) {
+        const std::uint32_t tab = *reinterpret_cast<const std::uint32_t*>(page + 0x22C);
+        if (tab == kVideoTab || tab == kGraphicsTab) {
+            BT_INFO("settings menu", "tab 0x%08x: list count %u -> %u\n", tab, value, value + 1);
+            ++value;
+        }
+    }
+    g_list_set(page, value);
+}
+
 // Diagnostics: every row the walk makes on the Video and Graphics tabs, as the title made it. The row maker
 // (0x1423A1050(reference) -> row) is hooked to catch the row; its fields are read once the walk has finished it (row
 // base 0x1423A4E10: label +0x1C, help +0x20, template +0x34, kind word +0x58; number rows: value, min, max, step from
@@ -1288,7 +1309,18 @@ void* RT_CALLBACK text_find_hook(std::uint64_t* table, std::uint32_t hash, std::
         return const_cast<TextEntry*>(&kSettingsPrompt);
     }
     void* entry = g_text_find(table, hash, exact, handle);
-    if (entry) return entry;
+    if (entry) {
+        // which texts the Settings screen finds (how the quality rows name Low, Medium, High)
+        if (*reinterpret_cast<void**>(g_base + kSettingsOpenRva)) {
+            static std::mutex m;
+            static std::set<std::uint32_t> seen;
+            std::lock_guard lock(m);
+            if (seen.size() < 600 && seen.insert(hash).second)
+                BT_INFO("settings menu", "text 0x%08x found (asked while Settings is open, from title+0x%llx)\n", hash,
+                        static_cast<unsigned long long>(image_rva(__builtin_return_address(0))));
+        }
+        return entry;
+    }
     const TextEntry* ours_entry = nullptr;
     if (hash - kResolutionBase < g_mode_count.load(std::memory_order_acquire)) {
         ours_entry = &g_mode_entries[hash - kResolutionBase];
@@ -1416,6 +1448,8 @@ void install(std::uint8_t* base) {
     g_walk = reinterpret_cast<Walk>(
         hook(kWalkRva, kWalkEntry, sizeof(kWalkEntry), reinterpret_cast<std::uintptr_t>(&walk_hook), "the row walk"));
     if (!g_walk) return;  // tabs without their rows would only show the title's untouched Graphics members
+    g_list_set = reinterpret_cast<ListSet>(hook(kListSetRva, kListSetEntry, sizeof(kListSetEntry),
+                                                reinterpret_cast<std::uintptr_t>(&list_set_hook), "the list count"));
     g_row_maker = reinterpret_cast<RowMaker>(hook(kRowMakerRva, kRowMakerEntry, sizeof(kRowMakerEntry),
                                                   reinterpret_cast<std::uintptr_t>(&row_maker_hook), "the row maker"));
     g_pool_init = reinterpret_cast<PoolInit>(hook(kRowPoolInitRva, kRowPoolInitEntry, sizeof(kRowPoolInitEntry),
