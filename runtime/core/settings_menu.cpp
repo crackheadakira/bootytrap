@@ -4,6 +4,7 @@
 #include <cctype>
 #include <string_view>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <iterator>
@@ -101,6 +102,10 @@ constexpr std::uint32_t kLaunchCoreRva = 0x23098C0;
 constexpr std::uint32_t kScreenOpenRva = 0x1DBC0F0;
 constexpr std::uint8_t kScreenOpenEntry[] = {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40};
 constexpr std::uint32_t kContextCreateRva = 0x4043570;
+// The UI context table (getter) and its walker, walk(table, visitor): under the table's lock, visitor +0x50
+// (aligned storage, context) per context, stopping at true. A context: type +0x14C, flags +0x12F8 (bit 4 gone)
+constexpr std::uint32_t kContextTableRva = 0x11407A0;
+constexpr std::uint32_t kContextWalkRva = 0x2A812B0;
 constexpr std::uint8_t kContextCreateEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
                                                 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38};
 constexpr std::uint8_t kLaunchCoreEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70};
@@ -566,8 +571,50 @@ std::uint64_t image_rva(const void* p) {
     return at >= image && at < image + 0x10000000 ? at - image : at;
 }
 
+std::atomic<bool> g_first_snapshot{false};
+std::atomic<long long> g_second_snapshot{0};  // steady clock ticks, 0: none due
+void log_contexts(const char* when);
+
+// Every UI context: its type, flags, element count and two runs of raw fields, to compare the Settings screen opened
+// from the start screen with the one opened from the pause menu
+struct alignas(16) ContextVisitor {
+    std::uint8_t storage[0x50];
+    bool(RT_CALLBACK* fn)(void* storage, std::uint8_t* context);
+    void* invoke = nullptr;
+    void* destroy = nullptr;
+};
+bool RT_CALLBACK log_context(void* storage, std::uint8_t* c) {
+    const char* when = *static_cast<const char* const*>(storage);
+    const auto* w = reinterpret_cast<const std::uint32_t*>(c + 0x140);
+    const auto* f = reinterpret_cast<const std::uint32_t*>(c + 0x12E0);
+    const auto* h = reinterpret_cast<const std::uint32_t*>(c + 0x10);
+    BT_INFO("apps", "context (%s) %p vt title+0x%llx type 0x%08x flags 0x%08x elements %u | +0x10: %08x %08x %08x %08x "
+                    "%08x %08x %08x %08x | +0x140: %08x %08x %08x %08x %08x %08x %08x %08x | +0x12e0: %08x %08x %08x %08x "
+                    "%08x %08x %08x %08x\n",
+            when, static_cast<void*>(c), static_cast<unsigned long long>(image_rva(*reinterpret_cast<void**>(c))),
+            *reinterpret_cast<const std::uint32_t*>(c + 0x14C), *reinterpret_cast<const std::uint32_t*>(c + 0x12F8),
+            *reinterpret_cast<const std::uint32_t*>(c + 0x12E4), h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], w[0],
+            w[1], w[2], w[3], w[4], w[5], w[6], w[7], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+    return false;
+}
+void log_contexts(const char* when) {
+    void* table = reinterpret_cast<void*(RT_CALLBACK*)()>(g_base + kContextTableRva)();
+    if (!table) return;
+    ContextVisitor v{};
+    *reinterpret_cast<const char**>(v.storage) = when;
+    v.fn = &log_context;
+    reinterpret_cast<void(RT_CALLBACK*)(void*, ContextVisitor*)>(g_base + kContextWalkRva)(table, &v);
+}
+
 std::uint64_t RT_CALLBACK screen_open_hook(void** app, std::uint32_t layout, std::uint8_t flag) {
     const std::uint64_t r = g_screen_open(app, layout, flag);
+    if (layout == kSettingsLaunchParam) {
+        // both snapshots are taken by poll(), on the presenting thread: at the next present and a second later
+        g_first_snapshot.store(true, std::memory_order_release);
+        g_second_snapshot.store(std::chrono::steady_clock::now().time_since_epoch().count() +
+                                    std::chrono::steady_clock::duration(std::chrono::seconds(1)).count(),
+                                std::memory_order_release);
+    }
     BT_INFO("apps", "screen open: app vtable title+0x%llx layout 0x%08x flag %u -> %llu (flow %p, screen %p)\n",
             static_cast<unsigned long long>(image_rva(app ? app[0] : nullptr)), layout, flag,
             static_cast<unsigned long long>(r), app ? app[10] : nullptr, app ? app[11] : nullptr);
@@ -727,6 +774,14 @@ std::uintptr_t hook(std::uint32_t rva, const std::uint8_t* entry, std::size_t le
 
 }  // namespace
 
+void poll() {
+    if (g_first_snapshot.exchange(false, std::memory_order_acq_rel)) log_contexts("Settings opened");
+    long long due = g_second_snapshot.load(std::memory_order_acquire);
+    if (due && std::chrono::steady_clock::now().time_since_epoch().count() >= due &&
+        g_second_snapshot.compare_exchange_strong(due, 0))
+        log_contexts("Settings open 1 s");
+}
+
 void install(std::uint8_t* base) {
     g_base = base;
     build_texts();
@@ -761,6 +816,7 @@ void install(std::uint8_t* base) {
 }
 #else
 void install(std::uint8_t*) {}
+void poll() {}
 #endif
 
 }  // namespace rt::settings_menu

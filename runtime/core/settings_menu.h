@@ -14,4 +14,7 @@ namespace rt::settings_menu {
 // Hooks the Settings screen's tab adder and its row walk, before any title code runs.
 void install(std::uint8_t* base);
 
+// Called on the presenting thread once per present (a title thread holding no UI lock): diagnostics due later
+void poll();
+
 }  // namespace rt::settings_menu

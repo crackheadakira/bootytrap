@@ -1,6 +1,7 @@
 #include "d3d12/xs/xbox_present.h"
 
 #include "vulkan/vulkan_present.h"
+#include "core/settings_menu.h"
 #include "core/title_settings.h"
 
 #include <cerrno>
@@ -187,6 +188,7 @@ HRESULT XboxPresentation::PresentX(UINT plane_count, const XboxPresentPlaneParam
     for (UINT i = 0; i < plane_count; ++i)
         if (planes[i].ExtendedDescCount)
             log_once(logged_extras_, "a present plane has extended descriptors: ignored");
+    rt::settings_menu::poll();
     const bool hdr0 = is_hdr10(planes[0]);
     // Plane 1 is composed over plane 0 when flagged an overlay, or when the title's settings have its UI plane on
     // (core/title_settings.h: then plane 1 is the interface). Otherwise it is not shown: in the public HDR sample it is the
