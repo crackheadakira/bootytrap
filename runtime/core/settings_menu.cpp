@@ -95,6 +95,14 @@ constexpr std::uint32_t kAccountPickerText = 0x52F60F96;  // the start screen's 
 // Every app launch goes through this: launch(manager, app, entry, &params, byte, byte); each is logged (which app,
 // entry and context the title uses where, e.g. for Settings from the pause menu)
 constexpr std::uint32_t kLaunchCoreRva = 0x23098C0;
+// Diagnostics for the start screen's Settings (drawn from the pause menu, not from the start screen): an app's screen
+// open, app_screen_open(app, layout, flag) -> ok (app +0x50 its flow, +0x58 its screen), and the UI context it makes,
+// context_create(ui system, &out, &type, flow)
+constexpr std::uint32_t kScreenOpenRva = 0x1DBC0F0;
+constexpr std::uint8_t kScreenOpenEntry[] = {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x40};
+constexpr std::uint32_t kContextCreateRva = 0x4043570;
+constexpr std::uint8_t kContextCreateEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                                                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38};
 constexpr std::uint8_t kLaunchCoreEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70};
 
 // The resolution picker's values: one per mode, each also the text id of its name ("2560 x 1440")
@@ -548,6 +556,32 @@ std::uint64_t RT_CALLBACK launch_core_hook(void* manager, std::uint32_t app, std
     return g_launch_core(manager, app, entry, params, a, b);
 }
 
+using ScreenOpen = std::uint64_t(RT_CALLBACK*)(void** app, std::uint32_t layout, std::uint8_t flag);
+using ContextCreate = void*(RT_CALLBACK*)(void* system, void* out, const std::uint32_t* type, void* flow);
+ScreenOpen g_screen_open = nullptr;
+ContextCreate g_context_create = nullptr;
+
+std::uint64_t image_rva(const void* p) {
+    const auto at = reinterpret_cast<std::uintptr_t>(p), image = reinterpret_cast<std::uintptr_t>(g_base);
+    return at >= image && at < image + 0x10000000 ? at - image : at;
+}
+
+std::uint64_t RT_CALLBACK screen_open_hook(void** app, std::uint32_t layout, std::uint8_t flag) {
+    const std::uint64_t r = g_screen_open(app, layout, flag);
+    BT_INFO("apps", "screen open: app vtable title+0x%llx layout 0x%08x flag %u -> %llu (flow %p, screen %p)\n",
+            static_cast<unsigned long long>(image_rva(app ? app[0] : nullptr)), layout, flag,
+            static_cast<unsigned long long>(r), app ? app[10] : nullptr, app ? app[11] : nullptr);
+    return r;
+}
+
+void* RT_CALLBACK context_create_hook(void* system, void* out, const std::uint32_t* type, void* flow) {
+    void* r = g_context_create(system, out, type, flow);
+    static std::atomic<unsigned> logged{0};
+    if (logged.fetch_add(1) < 400)
+        BT_INFO("apps", "UI context create: type 0x%08x flow %p -> %p\n", type ? *type : 0u, flow, r);
+    return r;
+}
+
 // From the start screen's Triangle: the Settings app, and "not busy" so the start screen goes on as before
 std::uint8_t RT_CALLBACK account_service_hook(std::uint32_t user) {
     if (__builtin_return_address(0) != g_base + kStartScreenTriangleReturnRva) return g_account_service(user);
@@ -710,6 +744,12 @@ void install(std::uint8_t* base) {
     if (!g_value_changed) return;  // the resolution picker could not write its choice
     g_launch_core = reinterpret_cast<LaunchCore>(hook(kLaunchCoreRva, kLaunchCoreEntry, sizeof(kLaunchCoreEntry),
                                                       reinterpret_cast<std::uintptr_t>(&launch_core_hook), "the app launcher"));
+    g_screen_open = reinterpret_cast<ScreenOpen>(hook(kScreenOpenRva, kScreenOpenEntry, sizeof(kScreenOpenEntry),
+                                                      reinterpret_cast<std::uintptr_t>(&screen_open_hook), "app screen open"));
+    g_context_create = reinterpret_cast<ContextCreate>(hook(kContextCreateRva, kContextCreateEntry,
+                                                            sizeof(kContextCreateEntry),
+                                                            reinterpret_cast<std::uintptr_t>(&context_create_hook),
+                                                            "UI context create"));
     g_account_service = reinterpret_cast<AccountService>(
         hook(kAccountServiceRva, kAccountServiceEntry, sizeof(kAccountServiceEntry),
              reinterpret_cast<std::uintptr_t>(&account_service_hook), "the account service (start screen Settings)"));
