@@ -739,6 +739,12 @@ inline std::vector<std::string> take_pipeline_times(double frames, std::size_t s
     return lines;
 }
 
+// Whether indirect group counts are copied (capture_args): draws then need a render pass each, the copy goes outside
+inline bool args_capture_on() {
+    static const bool on = sw::get(sw::GPU_MARKERS_ARGS);
+    return on && arg_words;
+}
+
 // Copies an indirect dispatch's group counts as the GPU sees them, after the writes before it
 // Returns the ring entry the copy went to (kArgSlots when none)
 inline std::uint32_t capture_args(VkCommandBuffer cb, VkBuffer source, VkDeviceSize offset, std::uint32_t slot,

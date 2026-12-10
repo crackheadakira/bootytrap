@@ -163,7 +163,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
     // draw). Any command that records outside rendering closes it first; diagnostics that copy or query around a
     // single draw keep one scope per draw.
     const bool batch_draws = !prepared.statistics_segment_count && !gpu_markers::draw_probe &&
-                             !gpu_markers::draw_arg_words && !gpu_markers::draw_stat_pool;
+                             !gpu_markers::draw_arg_words && !gpu_markers::draw_stat_pool &&
+                             !gpu_markers::args_capture_on();
     struct OpenScope {
         bool active = false;
         std::array<VkImageView, detail::max_render_targets> colors{};
@@ -1026,6 +1027,14 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                                     stat_indirect ? stat_indirect->kind == IndirectKind::dispatch_mesh
                                                                   : draw->mesh)
                     : gpu_markers::kDrawStatSlots;
+            // An indirect mesh draw's group counts (its draw count when counted) for the hang report, copied before
+            // the render pass opens (no copies inside one)
+            if (!same_scope && stat_indirect && stat_indirect->kind == IndirectKind::dispatch_mesh)
+                gpu_markers::capture_args(
+                    command_buffer, stat_indirect->count_buffer ? p.source.buffer : p.binding.buffer,
+                    stat_indirect->count_buffer ? p.source.buffer_offset + stat_indirect->count_offset
+                                                : p.binding.buffer_offset + stat_indirect->argument_offset,
+                    marker_slot, std::uint32_t(i));
             if (!same_scope) {
                 vk.begin_rendering(command_buffer, &rendering);
                 if (batch_draws) {
