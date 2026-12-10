@@ -751,6 +751,94 @@ std::uint64_t RT_CALLBACK screen_ready_hook(std::uint8_t* controller) {
 
 ScreenReady g_screen_ready_any = nullptr;
 
+// An asset's residency (larp's "asset table" notes): asset_handle(key, &handle) gives its streaming handle (a reference,
+// released by handle_release); the handle's record (+8: the root of 48-byte nodes) and the dependency tree the title's
+// resident check (0x144E3EE40) walks, a key word per node slot resident when node_resident(&word); the first that is
+// not, with the entry it names (+4 handle into the pages, whose +6 word is a picture slot)
+constexpr std::uint64_t kSettingsBackgroundKey = 0x0FEC7BA40B8B26DAull;  // test56: the Settings screen's stuck asset
+constexpr std::uint32_t kAssetHandleRva = 0x31FA70, kHandleReleaseRva = 0x4E3AF50, kNodeResidentRva = 0x4DAB980;
+constexpr std::uint32_t kAssetEntryRva = 0x4F66960;
+constexpr std::uint32_t kRecordsRva = 0x98CC2C8, kNodesRva = 0x98CC2D8, kEntriesRva = 0x98CC2D0;
+constexpr std::uint32_t kPagesRva = 0x98D4B40, kSlotsRva = 0x9C3E108;
+
+std::string hex_bytes(const std::uint8_t* p, std::size_t n) {
+    if (!p) return "null";
+    std::string out;
+    char b[4];
+    for (std::size_t i = 0; i < n; ++i) {
+        std::snprintf(b, sizeof b, "%02x", p[i]);
+        out += b;
+    }
+    return out;
+}
+
+void describe_asset(std::uint64_t key, const char* when) {
+    const auto entry = reinterpret_cast<std::uint8_t*(RT_CALLBACK*)(std::uint64_t)>(g_base + kAssetEntryRva)(key);
+    std::uint32_t handle = 0x80000000u;
+    const bool has = reinterpret_cast<bool(RT_CALLBACK*)(std::uint64_t, std::uint32_t*)>(g_base + kAssetHandleRva)(key, &handle);
+    const auto* records = *reinterpret_cast<std::uint8_t* const*>(g_base + kRecordsRva);
+    const auto* nodes = *reinterpret_cast<std::uint8_t* const*>(g_base + kNodesRva);
+    const std::uint8_t* record = has && records && (handle & 0x1FFFFFFF)
+                                     ? records + static_cast<std::size_t>(handle & 0x1FFFFFFF) * 16 - 16
+                                     : nullptr;
+    BT_INFO("apps", "asset %016llx (%s): entry %p [%s], handle %s 0x%08x, record [%s]\n",
+            static_cast<unsigned long long>(key), when, static_cast<void*>(entry), hex_bytes(entry, 16).c_str(),
+            has ? "found" : "none", handle, hex_bytes(record, 16).c_str());
+    if (record && nodes && !(record[0xD] & 1)) {
+        const auto node = [&](std::uint32_t i) { return nodes + static_cast<std::size_t>(i - 1) * 0x30; };
+        const auto first_child = [&](std::uint32_t i) {
+            const std::uint8_t* n = node(i);
+            return (static_cast<std::uint32_t>(n[0x24] & 3) << 16) | *reinterpret_cast<const std::uint16_t*>(n + 0x20);
+        };
+        std::uint32_t stack[16];
+        unsigned depth = 0, index = 0, visited = 0;
+        std::uint32_t at = *reinterpret_cast<const std::uint32_t*>(record + 8) & 0x3FFFF;
+        const auto descend = [&](std::uint32_t from) {
+            std::uint32_t p = from;
+            for (std::uint32_t c = first_child(p); c && depth < 16; c = first_child(p)) {
+                stack[depth++] = p;
+                p = c;
+            }
+            return p;
+        };
+        if (at) at = descend(at);
+        bool missing = false;
+        while (at && visited < 4096) {
+            ++visited;
+            const std::uint8_t* n = node(at);
+            const auto* word = reinterpret_cast<const std::uint16_t*>(n + 0x26 + index * 2);
+            if (!reinterpret_cast<bool(RT_CALLBACK*)(const void*)>(g_base + kNodeResidentRva)(word)) {
+                const auto* entries = *reinterpret_cast<std::uint8_t* const*>(g_base + kEntriesRva);
+                const std::uint8_t* e = entries && *word ? entries + static_cast<std::size_t>(*word - 1) * 16 : nullptr;
+                const std::uint32_t h = e ? *reinterpret_cast<const std::uint32_t*>(e + 4) : 0;
+                const auto* page_base = *reinterpret_cast<std::uint8_t* const*>(g_base + kPagesRva + ((h >> 15) & 0xFF) * 8);
+                const std::uint8_t* page = e && page_base ? page_base + static_cast<std::size_t>(h & 0x7FFF) * 8 : nullptr;
+                const std::uint16_t slot = page ? *reinterpret_cast<const std::uint16_t*>(page + 6) : 0;
+                const auto* slots = *reinterpret_cast<std::uint8_t* const*>(g_base + kSlotsRva);
+                BT_INFO("apps", "asset %016llx (%s): node %u key %u word %u not resident: node [%s], entry [%s], page [%s], "
+                                "slot %u [%s]\n",
+                        static_cast<unsigned long long>(key), when, at, index, *word, hex_bytes(n, 0x30).c_str(),
+                        hex_bytes(e, 16).c_str(), hex_bytes(page, 8).c_str(), slot,
+                        hex_bytes(slots && page ? slots + static_cast<std::size_t>(slot) * 16 : nullptr, 16).c_str());
+                missing = true;
+                break;
+            }
+            if (index == n[0x25]) {
+                const std::uint32_t next = (static_cast<std::uint32_t>(n[0x24] & 0xC) << 14) |
+                                           *reinterpret_cast<const std::uint16_t*>(n + 0x22);
+                index = 0;
+                if (next) at = descend(next);
+                else at = depth ? stack[--depth] : 0;
+            } else {
+                ++index;
+            }
+        }
+        if (!missing) BT_INFO("apps", "asset %016llx (%s): %u key(s) walked, all resident\n",
+                              static_cast<unsigned long long>(key), when, visited);
+    }
+    if (has) reinterpret_cast<void(RT_CALLBACK*)(std::uint32_t*)>(g_base + kHandleReleaseRva)(&handle);
+}
+
 // A waiting controller (ready = 0x1457E5610: all of its requests at +0x20 {array, u16 count} done): each request's
 // class and state (+0x10: 0 not started, 1 running, 2 done, 3 failed)
 void log_requests(std::uint8_t* controller) {
@@ -775,6 +863,10 @@ void log_requests(std::uint8_t* controller) {
     }
     text[at] = 0;
     BT_INFO("apps", "waiting controller %p: %u request(s):%s\n", static_cast<void*>(controller), n, text);
+    for (std::uint16_t i = 0; i < n && requests; ++i)
+        if (std::uint8_t* q = requests[i]; q && image_rva(*reinterpret_cast<void**>(q)) == 0x61AE070 &&
+                                           *reinterpret_cast<const int*>(q + 0x10) == 1)
+            describe_asset(*reinterpret_cast<const std::uint64_t*>(q + 0x18), "waited on");
 }
 
 std::uint64_t RT_CALLBACK screen_ready_any_hook(std::uint8_t* controller) {
@@ -1058,6 +1150,7 @@ void poll() {
         BT_INFO("apps", "Settings flow %p: %u update(s) in the first second\n",
                 static_cast<void*>(g_settings_flow.load()), g_settings_flow_updates.load());
         log_busy();
+        describe_asset(kSettingsBackgroundKey, "Settings open 1 s");
     }
 }
 
