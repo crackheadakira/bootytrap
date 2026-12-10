@@ -143,7 +143,10 @@ A row's template follows its kind attribute (0x1498D5378: a kind byte and a word
 or its member's type without one: floats get the slider (0x80F3187A), integers the stepper that shows "n / count"
 (test62: water reflection resolution 385 / 1921). The game's own integer sliders (camera sensitivities) answer kind 1,
 word 0, and so do ours for the Advanced integer settings (texture upgrades per frame, vehicle HD count, water
-reflection resolution, lens flare divisor, decoration resolution shift).
+reflection resolution, lens flare divisor, decoration resolution shift). The title's data gives two quality enums the slider,
+`bvhQuality` and `waterSimulationQuality`, which then show no value (test64's row log): ours answer kind 2 with the word
+the row maker gives quality rows (0xFF1C2A78), the stepper every other quality row has. `graphics.waterQuality`, which
+nothing reads, is tagged for the Graphics tab too and comes off it (it showed unnamed, its value Custom past its range).
 
 Rows of ours also answer the help attribute (0x1498D534C, read by the row base 0x1423A4E10 into row +0x20) with a
 text of ours where the setting's effect is known from the code.

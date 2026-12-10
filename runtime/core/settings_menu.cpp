@@ -168,6 +168,9 @@ constexpr std::uint32_t kAttrLabelRva = 0x98D5348;  // a row's label text id
 // The game's own integer sliders (camera sensitivities) answer kind 1, word 0
 constexpr std::uint32_t kAttrKindRva = 0x98D5378;
 constexpr std::uint32_t kSliderKind[2] = {1, 0};
+// Kind 2: the stepper, as the quality enum rows get by default (template 0xE87016BD, word 0xFF1C2A78 that the row maker
+// gives them); the title's data gives two quality members the slider, which shows them without their value (test64)
+constexpr std::uint32_t kStepperKind[2] = {2, 0xFF1C2A78};
 constexpr std::uint32_t kAttrHelpRva = 0x98D534C;   // a row's help text id (row base 0x1423A4E10: label +0x1C, help +0x20)
 // Choice rows: a number row stepping through values of ours, each also the text id of its name; place i's choice j is
 // kChoiceBase + i * 0x100 + j
@@ -239,7 +242,7 @@ struct Place {
     std::uint16_t target = 0;  // the member a choice row writes (0: its own); another's row hosts an enum's choices,
                                // as an enum row shows only "n / count" and a row's kind follows its member's type
     const char* help = nullptr;
-    bool slider = false;  // an integer member shown as a slider
+    std::uint8_t kind = 0;  // answers the kind attribute: 1 slider (integer members), 2 stepper
 };
 
 #define SYS(part, member) \
@@ -287,20 +290,24 @@ const Place kPlaces[] = {
     {SYS(graphics, graphicsQualityPreset), "graphics.graphicsQualityPreset", kHidden, 0, {}},
     {SYS(graphics, textureQuality), "graphics.textureQuality", kHidden, 0, {}},
     {SYS(graphics, volumetricsQuality), "graphics.volumetricsQuality", kHidden, 0, {}},
+    {SYS(graphics, waterQuality), "graphics.waterQuality", kHidden, 0, {}},  // tagged Graphics too (test64)
     {SYS(graphics, m_c46ab757), "graphics.0xc46ab757", kHidden, 0, {}},
     {SYS(graphics, m_64c0d88e), "graphics.0x64c0d88e", kHidden, 0, {}},
     // Graphics, Advanced section
 #define ADV(member, ...) {SYS(advancedGraphics, member), "advancedGraphics." #member, kGraphicsTab, kAdvancedSection, {__VA_ARGS__}}
+#define ADV_STEPPER(member)                                                                                           \
+    {SYS(advancedGraphics, member), "advancedGraphics." #member, kGraphicsTab, kAdvancedSection, {}, nullptr, false,   \
+     nullptr, 0, nullptr, 2}
 #define ADV_SLIDER(member, ...)                                                                                       \
     {SYS(advancedGraphics, member), "advancedGraphics." #member, kGraphicsTab, kAdvancedSection, {__VA_ARGS__},      \
-     nullptr, false, nullptr, 0, nullptr, true}
+     nullptr, false, nullptr, 0, nullptr, 1}
     ADV(alphaTransmission),
-    ADV(bvhQuality),
+    ADV_STEPPER(bvhQuality),
     ADV(damageModelsEnabled),
     ADV(decalQuality),
     {SYS(advancedGraphics, decorationResolutionShift), "advancedGraphics.decorationResolutionShift", kGraphicsTab,
      kAdvancedSection, {true, 0, 3, 1}, "Decoration Resolution Shift", false, nullptr, 0,
-     "Halves the decoration render targets per step: 0 = 2048, 1 = 1024, 2 = 512, 3 = 256 pixels.", true},
+     "Halves the decoration render targets per step: 0 = 2048, 1 = 1024, 2 = 512, 3 = 256 pixels.", 1},
     ADV(deepsurfaceQuality),
     ADV(directionalScreenSpaceShadowQuality),
     ADV(furDisplayQuality),
@@ -337,7 +344,7 @@ const Place kPlaces[] = {
     ADV(waterLightingQuality),
     ADV_SLIDER(waterReflectionResX, true, 128, 2048, 128),
     ADV_SLIDER(waterReflectionResY, true, 128, 2048, 128),
-    ADV(waterSimulationQuality),
+    ADV_STEPPER(waterSimulationQuality),
     ADV(waterTessellationQuality),
     ADV(weaponMaxTextureQuality),
     ADV(worldHeightShadowQuality),
@@ -346,6 +353,7 @@ const Place kPlaces[] = {
     ADV(manualMipBias),
 #undef ADV
 #undef ADV_SLIDER
+#undef ADV_STEPPER
     {SYS(physics, quality), "physics.quality", kGraphicsTab, kAdvancedSection, {}},
 };
 #undef SYS
@@ -405,7 +413,8 @@ void* ours(AttrObject* o, std::uint32_t id) {
     if (id == attr(kAttrSectionRva)) return o->place->tab == kHidden ? nullptr : &o->section;
     if (id == attr(kAttrLabelRva) && o->place->tab != kHidden && !g_label_ids.empty())
         return &g_label_ids[static_cast<std::size_t>(o->place - kPlaces)];
-    if (id == attr(kAttrKindRva) && o->place->tab != kHidden && o->place->slider) return const_cast<std::uint32_t*>(kSliderKind);
+    if (id == attr(kAttrKindRva) && o->place->tab != kHidden && o->place->kind)
+        return const_cast<std::uint32_t*>(o->place->kind == 1 ? kSliderKind : kStepperKind);
     if (id == attr(kAttrHelpRva) && o->place->tab != kHidden && o->place->help && !g_help_ids.empty())
         return &g_help_ids[static_cast<std::size_t>(o->place - kPlaces) * 2];
     return nullptr;
