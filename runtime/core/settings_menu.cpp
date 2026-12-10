@@ -226,7 +226,8 @@ const Place kPlaces[] = {
      "paces to half the refresh rate)."},
     {SYS(video, tripleBuffered), "video.tripleBuffered", kVideoTab, kVideoPage, {}, "Triple Buffering"},
     {SYS(graphics, fsrQuality), "graphics.fsrQuality", kVideoTab, kVideoPage, {}, "FSR", false, &kFsrChoices, 0,
-     "AMD FidelityFX Super Resolution. The game reads this setting as on or off only."},
+     "AMD FidelityFX Super Resolution, the game's temporal upscaler. It only does something with Render Scale below "
+     "100%, and needs Anti-Aliasing (TAA) at Medium or High: at Low the temporal pass is off and FSR is locked."},
     {SYS(advancedGraphics, scalingMode), "advancedGraphics.scalingMode", kHidden, 0, {}},  // shown as Render Scale
     // Graphics: the title's own members (placed only for their labels, which the console text tables lack)
 #define GFX(member, label) {SYS(graphics, member), "graphics." #member, kGraphicsTab, kGraphicsPage, {}, label}
@@ -241,7 +242,9 @@ const Place kPlaces[] = {
     GFX(particleQuality, "Particles"),
     GFX(reflectionQuality, "Reflections"),
     GFX(subsurfaceScatterQuality, "Subsurface Scattering"),
-    GFX(taa, "Anti-Aliasing (TAA)"),
+    {SYS(graphics, taa), "graphics.taa", kGraphicsTab, kGraphicsPage, {}, "Anti-Aliasing (TAA)", false, nullptr, 0,
+     "Temporal anti-aliasing. Low turns the temporal pass off (sharper but jagged edges) and with it FSR, which builds "
+     "on it; below 100% Render Scale the image is then enlarged without it."},
     GFX(tessellation, "Tessellation"),
 #undef GFX
     // Graphics: the title's members nothing reads come off it
