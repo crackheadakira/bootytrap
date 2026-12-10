@@ -121,7 +121,26 @@ the value as the text id: the resolution picker uses that. Its row is the width 
 that steps through the display's fullscreen sizes (SDL, largest first; the common 16:9 sizes up to native when the
 display reports fewer than three, as Wayland does), each value `0x42540000 + mode` and each served as "2560 x 1440";
 `settings_page_value_changed` (0x1423A7A20) writes the chosen width and height into the page's edited block and goes on
-as for a width change. The height row is not shown.
+as for a width change.
+
+Choice rows name their values the same way: the row's value is one of ours (place i's choice j is `0x42600000 + i *
+0x100 + j`, also its text id) and the value-changed hook writes the chosen value into the member (a value the list does
+not name, the block's current one, is added as a number). An enum row cannot do this: it shows only "n / count"
+(0x1423A3770 publishes value, index and count) and re-reads its member's type on every update (0x140592930), so the
+render scale (`advancedGraphics.scalingMode`) is offered on the height's row, a u32 row the picker leaves unused, and
+its own row comes off the tab. What the choices mean, from the game's code:
+
+- Frame Rate Limit: the game paces to the limit when it is not 0 (0x142241FD0); at 0 ("Auto") to the display's refresh
+  rate divided by `vSync`, and to 30 FPS when `vSync` is 0 or the refresh rate is unknown. There is no unlimited.
+- VSync: a swap interval: Off, On (every refresh), Half Refresh Rate (2).
+- FSR: read as zero or not; On keeps a non-zero value, or writes the stock 2.
+- Render Scale: the render size is the output size times the mode's fraction per axis (0x1407B4E10 -> 0x143E3FBF0:
+  `Mode1o2` 50% ... `Mode1o1` 100% ... `Mode5o2` 250%), listed by percentage.
+- Decoration Resolution Shift: a right shift of 2048 (and 300, 50, 25) for some render targets (0x141DBDD70), range
+  0..3; a negative shift is masked to 31 and makes the targets 0 wide.
+
+Rows of ours also answer the help attribute (0x1498D534C, read by the row base 0x1423A4E10 into row +0x20) with a
+text of ours where the setting's effect is known from the code.
 
 The start screen's Triangle ("Account Picker", text 0x52F60F96) opens the Settings app instead: its handler in the start
 node's update (0x1427ED654: message 0x069B5B5B -> FUN_14220F510 -> account service 0x143DCC850, result kept as the

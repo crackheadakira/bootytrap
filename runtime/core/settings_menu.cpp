@@ -163,6 +163,10 @@ constexpr std::uint8_t kLaunchCoreEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
 // The resolution picker's values: one per mode, each also the text id of its name ("2560 x 1440")
 constexpr std::uint32_t kResolutionBase = 0x42540000;
 constexpr std::uint32_t kAttrLabelRva = 0x98D5348;  // a row's label text id
+constexpr std::uint32_t kAttrHelpRva = 0x98D534C;   // a row's help text id (row base 0x1423A4E10: label +0x1C, help +0x20)
+// Choice rows: a number row stepping through values of ours, each also the text id of its name; place i's choice j is
+// kChoiceBase + i * 0x100 + j
+constexpr std::uint32_t kChoiceBase = 0x42600000;
 // The title's one text find, text_find(&table, hash, exact, handle) -> entry: TheText's lookup and the text handles
 // UI elements keep both end in it
 constexpr std::uint32_t kTextFindRva = 0x37580D0;
@@ -187,6 +191,37 @@ struct Range {
     std::int32_t min = 0, max = 0, step = 0;  // the title's integer slider attributes
 };
 
+// A choice row's values: what goes into the member, and its name
+struct Choice {
+    std::int32_t value;
+    const char* text;
+};
+struct Choices {
+    const Choice* items;
+    std::size_t count;
+    const char* suffix = "";  // after the number of a value the list does not name (the block's current one)
+    bool any_nonzero = false;  // the member is read as zero or not: "On" keeps a non-zero value, else writes `on`
+    std::int32_t on = 0;
+};
+
+// The game's target frame rate (0x142241FD0): the limit when it is not 0, else the display's refresh rate divided by
+// vSync (a swap interval), and 30 with vSync 0 or no refresh rate. There is no "unlimited".
+constexpr Choice kFrameRateItems[] = {{0, "Auto"},     {30, "30 FPS"},  {40, "40 FPS"},  {45, "45 FPS"},
+                                      {50, "50 FPS"},  {60, "60 FPS"},  {75, "75 FPS"},  {90, "90 FPS"},
+                                      {100, "100 FPS"}, {120, "120 FPS"}, {144, "144 FPS"}, {165, "165 FPS"},
+                                      {240, "240 FPS"}};
+constexpr Choice kVSyncItems[] = {{0, "Off"}, {1, "On"}, {2, "Half Refresh Rate"}};
+// fsrQuality is only read as zero or not (its stock value is 2)
+constexpr Choice kFsrItems[] = {{0, "Off"}, {1, "On"}};
+// scalingMode: the render size is the output size times the mode's fraction, per axis (0x1407B4E10 -> 0x143E3FBF0)
+constexpr Choice kRenderScaleItems[] = {{1, "50%"},  {2, "67%"},  {3, "75%"},   {4, "80%"},   {5, "83%"},   {6, "88%"},
+                                        {7, "90%"},  {8, "92%"},  {9, "93%"},   {10, "97%"},  {0, "100%"},  {11, "125%"},
+                                        {12, "150%"}, {13, "175%"}, {14, "200%"}, {15, "250%"}};
+constexpr Choices kFrameRateChoices{kFrameRateItems, std::size(kFrameRateItems), " FPS"};
+constexpr Choices kVSyncChoices{kVSyncItems, std::size(kVSyncItems)};
+constexpr Choices kFsrChoices{kFsrItems, std::size(kFsrItems), "", true, 2};
+constexpr Choices kRenderScaleChoices{kRenderScaleItems, std::size(kRenderScaleItems)};
+
 struct Place {
     std::uint16_t offset;  // in the block
     const char* name;      // for the log
@@ -195,6 +230,10 @@ struct Place {
     Range range;
     const char* label = nullptr;  // nullptr: made from the member's name
     bool picker = false;          // the resolution picker (its row steps through the display's modes)
+    const Choices* choices = nullptr;  // a choice row
+    std::uint16_t target = 0;  // the member a choice row writes (0: its own); another's row hosts an enum's choices,
+                               // as an enum row shows only "n / count" and a row's kind follows its member's type
+    const char* help = nullptr;
 };
 
 #define SYS(part, member) \
@@ -207,12 +246,21 @@ struct Place {
 const Place kPlaces[] = {
     // Video
     {SYS2(video, resolutionFullscreen, width), "video.resolutionFullscreen.width", kVideoTab, kVideoPage, {}, "Resolution", true},
-    {SYS2(video, resolutionFullscreen, height), "video.resolutionFullscreen.height", kHidden, 0, {}},
-    {SYS(video, frameRateLimit), "video.frameRateLimit", kVideoTab, kVideoPage, {}, "Frame Rate Limit"},
-    {SYS(video, vSync), "video.vSync", kVideoTab, kVideoPage, {true, 0, 2, 1}, "VSync"},
+    // the height's row (the picker sets the height) hosts the render scale
+    {SYS2(video, resolutionFullscreen, height), "video.resolutionFullscreen.height", kVideoTab, kVideoPage, {},
+     "Render Scale", false, &kRenderScaleChoices, SYS(advancedGraphics, scalingMode),
+     "The 3D resolution as a share of the output resolution, per axis. Above 100% renders larger and scales down."},
+    {SYS(video, frameRateLimit), "video.frameRateLimit", kVideoTab, kVideoPage, {}, "Frame Rate Limit", false,
+     &kFrameRateChoices, 0,
+     "The frame rate the game paces itself to. Auto follows the display: its refresh rate divided by the VSync "
+     "setting, and 30 FPS with VSync off."},
+    {SYS(video, vSync), "video.vSync", kVideoTab, kVideoPage, {}, "VSync", false, &kVSyncChoices, 0,
+     "On: each frame waits for the display's refresh. Half Refresh Rate: every other refresh (Auto frame rate then "
+     "paces to half the refresh rate)."},
     {SYS(video, tripleBuffered), "video.tripleBuffered", kVideoTab, kVideoPage, {}, "Triple Buffering"},
-    {SYS(graphics, fsrQuality), "graphics.fsrQuality", kVideoTab, kVideoPage, {}, "FSR Quality"},
-    {SYS(advancedGraphics, scalingMode), "advancedGraphics.scalingMode", kVideoTab, kVideoPage, {}, "Upscaling Mode"},
+    {SYS(graphics, fsrQuality), "graphics.fsrQuality", kVideoTab, kVideoPage, {}, "FSR", false, &kFsrChoices, 0,
+     "AMD FidelityFX Super Resolution. The game reads this setting as on or off only."},
+    {SYS(advancedGraphics, scalingMode), "advancedGraphics.scalingMode", kHidden, 0, {}},  // shown as Render Scale
     // Graphics: the title's own members (placed only for their labels, which the console text tables lack)
 #define GFX(member, label) {SYS(graphics, member), "graphics." #member, kGraphicsTab, kGraphicsPage, {}, label}
     GFX(gamma, "Gamma"),
@@ -241,7 +289,9 @@ const Place kPlaces[] = {
     ADV(bvhQuality),
     ADV(damageModelsEnabled),
     ADV(decalQuality),
-    ADV(decorationResolutionShift),
+    {SYS(advancedGraphics, decorationResolutionShift), "advancedGraphics.decorationResolutionShift", kGraphicsTab,
+     kAdvancedSection, {true, 0, 3, 1}, "Decoration Resolution Shift", false, nullptr, 0,
+     "Halves the decoration render targets per step: 0 = 2048, 1 = 1024, 2 = 512, 3 = 256 pixels."},
     ADV(deepsurfaceQuality),
     ADV(directionalScreenSpaceShadowQuality),
     ADV(furDisplayQuality),
@@ -336,6 +386,7 @@ const Holder kHolders[] = {
 const Place kHolderPlace{0, "structure", kHidden, 0, {}};  // its object answers no tab at all
 
 std::vector<std::uint32_t> g_label_ids;  // per kPlaces entry
+std::vector<std::uint32_t> g_help_ids;   // per kPlaces entry, two words each ({id, 0}); id 0: no help
 std::unordered_map<std::uint32_t, std::string> g_texts;  // our text ids -> UTF-8
 
 void* ours(AttrObject* o, std::uint32_t id) {
@@ -344,6 +395,8 @@ void* ours(AttrObject* o, std::uint32_t id) {
     if (id == attr(kAttrSectionRva)) return o->place->tab == kHidden ? nullptr : &o->section;
     if (id == attr(kAttrLabelRva) && o->place->tab != kHidden && !g_label_ids.empty())
         return &g_label_ids[static_cast<std::size_t>(o->place - kPlaces)];
+    if (id == attr(kAttrHelpRva) && o->place->tab != kHidden && o->place->help && !g_help_ids.empty())
+        return &g_help_ids[static_cast<std::size_t>(o->place - kPlaces) * 2];
     return nullptr;
 }
 bool RT_CALLBACK attr_has(AttrObject* o, std::uint32_t id) {
@@ -467,6 +520,45 @@ void build_modes(std::uint32_t current_width, std::uint32_t current_height) {
             reported < 3 ? ", common 16:9 sizes added" : "");
 }
 
+// A choice row's values and names, built at its first walk (with the block's current value if no choice names it)
+// and fixed afterwards; `count` publishes them to the text find
+struct ChoiceRow {
+    std::vector<std::int32_t> values;
+    std::vector<std::string> texts;
+    std::vector<TextEntry> entries;
+    std::atomic<std::size_t> count{0};
+    std::uint32_t value = 0;  // the row's value: kChoiceBase + place * 0x100 + choice
+};
+ChoiceRow g_choice_rows[std::size(kPlaces)];
+
+std::int32_t& member_at(std::uint8_t* block, std::uint16_t offset) {
+    return *reinterpret_cast<std::int32_t*>(block + offset);
+}
+
+std::size_t choice_of(const Choices& c, const ChoiceRow& row, std::int32_t current) {
+    for (std::size_t i = 0; i < row.values.size(); ++i)
+        if (c.any_nonzero ? (row.values[i] != 0) == (current != 0) : row.values[i] == current) return i;
+    return 0;
+}
+
+void build_choices(std::size_t place, std::int32_t current) {
+    ChoiceRow& row = g_choice_rows[place];
+    if (row.count.load(std::memory_order_relaxed)) return;
+    const Choices& c = *kPlaces[place].choices;
+    bool named = c.any_nonzero;
+    for (std::size_t i = 0; i < c.count; ++i) {
+        row.values.push_back(c.items[i].value);
+        row.texts.emplace_back(c.items[i].text);
+        named |= c.items[i].value == current;
+    }
+    if (!named) {
+        row.values.push_back(current);
+        row.texts.push_back(std::to_string(current) + c.suffix);
+    }
+    for (const std::string& t : row.texts) row.entries.push_back(TextEntry{&kTextVtable, t.c_str()});
+    row.count.store(row.entries.size(), std::memory_order_release);
+}
+
 const Place* find(std::ptrdiff_t offset) {
     for (const Place& p : kPlaces)
         if (p.offset == offset) return &p;
@@ -552,6 +644,18 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
         keep_range(description, static_cast<std::int32_t>(kResolutionBase),
                    static_cast<std::int32_t>(kResolutionBase + g_modes.size() - 1), 1);
         walked[2] = &g_resolution_value;
+    } else if (place->choices) {
+        // the row steps through the choices in a value of ours; settings_page_value_changed writes the chosen one
+        const auto i = static_cast<std::size_t>(place - kPlaces);
+        const std::uint16_t target = place->target ? place->target : place->offset;
+        const std::int32_t current = member_at(const_cast<std::uint8_t*>(block), target);
+        build_choices(i, current);
+        ChoiceRow& row = g_choice_rows[i];
+        const auto base = kChoiceBase + static_cast<std::uint32_t>(i << 8);
+        row.value = base + static_cast<std::uint32_t>(choice_of(*place->choices, row, current));
+        keep_range(description, static_cast<std::int32_t>(base),
+                   static_cast<std::int32_t>(base + row.count.load(std::memory_order_relaxed) - 1), 1);
+        walked[2] = &row.value;
     } else if (place->range.set) {
         keep_range(description, place->range.min, place->range.max, place->range.step);
     }
@@ -585,6 +689,23 @@ void RT_CALLBACK value_changed_hook(std::uint8_t* page, void* value) {
             res.height = g_modes[at].height;
         }
         value = &res.width;
+    }
+    for (std::size_t i = 0; i < std::size(kPlaces); ++i) {
+        ChoiceRow& row = g_choice_rows[i];
+        if (value != &row.value) continue;
+        const Place& place = kPlaces[i];
+        const std::size_t at = row.value - kChoiceBase - static_cast<std::uint32_t>(i << 8);
+        if (at >= row.count.load(std::memory_order_relaxed)) break;
+        std::uint8_t* block = page + kBlockInPage;
+        const std::uint16_t target = place.target ? place.target : place.offset;
+        std::int32_t& member = member_at(block, target);
+        std::int32_t next = row.values[at];
+        if (place.choices->any_nonzero && next != 0) next = member != 0 ? member : place.choices->on;
+        BT_INFO("settings menu", "%s: %d -> %d (%s)\n", place.target ? "render scale" : place.name, member, next,
+                row.texts[at].c_str());
+        member = next;
+        value = &member;
+        break;
     }
     g_value_changed(page, value);
 }
@@ -1103,10 +1224,15 @@ void* RT_CALLBACK text_find_hook(std::uint64_t* table, std::uint32_t hash, std::
     void* entry = g_text_find(table, hash, exact, handle);
     if (entry) return entry;
     const TextEntry* ours_entry = nullptr;
-    if (hash - kResolutionBase < g_mode_count.load(std::memory_order_acquire))
+    if (hash - kResolutionBase < g_mode_count.load(std::memory_order_acquire)) {
         ours_entry = &g_mode_entries[hash - kResolutionBase];
-    else if (const auto it = g_entries.find(hash); it != g_entries.end())
+    } else if (hash - kChoiceBase < (std::size(kPlaces) << 8)) {
+        const ChoiceRow& row = g_choice_rows[(hash - kChoiceBase) >> 8];
+        if (const std::size_t j = (hash - kChoiceBase) & 0xFF; j < row.count.load(std::memory_order_acquire))
+            ours_entry = &row.entries[j];
+    } else if (const auto it = g_entries.find(hash); it != g_entries.end()) {
         ours_entry = &it->second;
+    }
     if (ours_entry) {
         if (handle)
             reinterpret_cast<HandleSet>(g_base + kHandleSetRva)(handle,
@@ -1154,6 +1280,10 @@ void build_texts() {
         const std::uint32_t id = joaat(key.c_str());
         g_label_ids.push_back(id);
         g_texts[id] = p.label ? p.label : label_from(p.name);
+        const std::uint32_t help = p.help ? joaat((std::string("bootytrap.help.") + p.name).c_str()) : 0;
+        g_help_ids.push_back(help);
+        g_help_ids.push_back(0);
+        if (help) g_texts[help] = p.help;
     }
     g_texts[kVideoPage] = "Video";  // the Video tab's page id and its section
     g_texts[kGraphicsPage] = "Graphics";
