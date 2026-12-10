@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include "os/clock.h"
 #include "os/file.h"
@@ -278,6 +279,7 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
     if (indirect) save_now(argument_va, 0x1000, false);
     // DEBUG: every top-level BVH an acceleration-structure view names, whole as the header sizes it (64 bytes per
     // unit past the header, at most 4 MiB): the RT passes read their headers, roots and parent tables from these
+    std::set<std::uint64_t> blas;  // the BLASes their instances name, saved after the bindless table
     {
         std::vector<std::uint64_t> views;
         {
@@ -297,12 +299,24 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
                 std::snprintf(name, sizeof(name), "%011llx.bin", (unsigned long long)va);
                 if (std::FILE* f = std::fopen((dir + bootytrap::log::kSeparator + name).c_str(), "wb")) {
                     std::vector<std::uint32_t> g(DeviceState::Window::kPage / 4), c(g.size());
+                    std::vector<std::uint8_t> whole(static_cast<std::size_t>(n));
                     for (std::uint64_t at = 0; at < n; at += DeviceState::Window::kPage) {
                         const std::size_t len = std::size_t(std::min<std::uint64_t>(DeviceState::Window::kPage, n - at));
                         state->diag_view(va + at, g.data(), c.data(), len);
                         std::fwrite(g.data(), 1, len, f);
+                        std::memcpy(whole.data() + at, g.data(), len);
                     }
                     std::fclose(f);
+                    // A top level (flags bit 31 clear): its INSTANCE records (128 bytes each from offsetToElements)
+                    // hold their BLAS address >> 8 at +0x3c (docs/bvh.md 7a, tools/xdxr_bvh.py build_tlas)
+                    if (!(gpu[0] & 0x80000000u) && (gpu[0] & 0xffff) == 6)
+                        for (std::uint64_t i = 0; i < gpu[3] && blas.size() < 8192; ++i) {
+                            const std::uint64_t rec = std::uint64_t(gpu[13]) + i * 128;
+                            if (rec + 128 > n) break;
+                            std::uint32_t shifted = 0;
+                            std::memcpy(&shifted, whole.data() + rec + 0x3c, 4);
+                            if (shifted) blas.insert(std::uint64_t(shifted) << 8);
+                        }
                     std::fprintf(index, "range %011llx %llx %s acceleration structure\n", (unsigned long long)va,
                                  (unsigned long long)n, name);
                     std::fflush(index);
@@ -319,6 +333,27 @@ void dump_hung_dispatch(const std::array<std::uint32_t, 35>& user_data, std::uin
             std::fclose(f);
             std::fprintf(index, "buffer 0 2 set0_binding2.bin\n");
         }
+    }
+    // Every BLAS the saved top levels' instances name, whole: a ray traversal reads its nodes, leaves (vertices inline)
+    // and parent table, which no table or pointer leads the dump to (test75: 573 of the 849 pages a GatherVBuffer
+    // replay touched were missing). The parent table may lie before the header (offsetToParents negative, rehydrated
+    // BLASes): one dword per 64-byte unit from offsetToElements on
+    {
+        unsigned saved_blas = 0;
+        for (const std::uint64_t va : blas) {
+            std::uint32_t h[16] = {}, c[16] = {};
+            state->diag_view(va, h, c, sizeof(h));
+            if (!(h[0] & 0x80000000u) || (h[0] & 0xffff) != 6) continue;  // not a version-6 bottom level
+            const std::uint64_t size = (std::uint64_t(h[1]) + 1) * 64;
+            const std::int64_t parents = std::int32_t(h[14]);
+            const std::uint64_t units = size > h[13] ? (size - h[13]) / 64 : 0;
+            const std::uint64_t parents_lo = std::uint64_t(std::int64_t(va) + parents);
+            const std::uint64_t lo = std::min(va, parents_lo), hi = std::max(va + size, parents_lo + 4 * units);
+            save_now(lo, hi - lo, false);
+            ++saved_blas;
+        }
+        if (!blas.empty())
+            BT_WARN("gpu markers", "hang dump: %u of %zu BLAS the top levels name saved\n", saved_blas, blas.size());
     }
     for (const auto& [t, bytes] : snaps) {
         std::vector<std::uint8_t> now(bytes.size()), title(bytes.size());
