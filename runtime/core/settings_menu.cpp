@@ -104,6 +104,11 @@ constexpr TextRedirect kTextRedirects[] = {
     {kAccountPickerText, 0xDA7BC039},  // IB_SETTINGS, the prompt bar's "Settings"
     {joaat("video"), 0x25DAFF82},      // "Video" (the Video tab's page id and its section)
     {joaat("advanced"), 0x87104D67},   // "Advanced"
+    // The quality rows' value names (list 0xFF1C2A78 in data/ui/loose/valueConversions.zmt: Low 0xD4F738DF, Medium
+    // 0x5C989DF7, High 0x9C1CC48D, Ultra 0x50A5E9C8, Custom 0xC7506FEE, Special 0x1A2C3409): the console's text tables
+    // lack the last three; Ultra and Custom take the title's own texts of those words
+    {0x50A5E9C8, 0xA6D3122A},  // "Ultra"
+    {0xC7506FEE, 0x4B6C82F5},  // "Custom"
 };
 // Every app launch goes through this: launch(manager, app, entry, &params, byte, byte); each is logged (which app,
 // entry and context the title uses where, e.g. for Settings from the pause menu)
@@ -1363,6 +1368,9 @@ void build_texts() {
     g_texts[kVideoPage] = "Video";  // the Video tab's page id and its section
     g_texts[kGraphicsPage] = "Graphics";
     g_texts[kAdvancedSection] = "Advanced";
+    g_texts[0x50A5E9C8] = "Ultra";  // quality value names the console's tables lack (see kTextRedirects)
+    g_texts[0xC7506FEE] = "Custom";
+    g_texts[0x1A2C3409] = "Special";
     for (const auto& [id, text] : g_texts) g_entries[id] = TextEntry{&kTextVtable, text.c_str()};
 }
 
