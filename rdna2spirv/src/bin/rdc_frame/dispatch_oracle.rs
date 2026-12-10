@@ -127,8 +127,9 @@ fn interpret(
         for g in 0..groups {
             let mut cfg = Config::new(size[0] * size[1] * size[2], wave);
             cfg.group = size;
-            cfg.workgroup_id = [g, 0, 0];
-            cfg.num_workgroups = [cap.groups[0], 1, 1];
+            let (gx, gy) = (cap.groups[0].max(1), cap.groups[1].max(1));
+            cfg.workgroup_id = [g % gx, g / gx % gy, g / (gx * gy)];
+            cfg.num_workgroups = [gx, gy, cap.groups[2].max(1)];
             cfg.unmapped_zero = true;
             cfg.push[..40].copy_from_slice(&push[..40]);
             cfg.shared_memory = Some(mem.clone());
@@ -240,11 +241,13 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
     let (dry, cpu_only, keep_images) = (flag("--dry"), flag("--cpu-only"), flag("--keep-images"));
     let cap = read_capture(dir)?;
     let name = cap.hash.clone();
+    // every workgroup of the grid, in x-fastest order: the interpreter takes 3-D ids, the GPU sides 1-D dispatches only
+    let total = cap.groups[0] * cap.groups[1].max(1) * cap.groups[2].max(1);
     let groups = opt("--groups")
         .and_then(|v| v.parse().ok())
-        .unwrap_or(cap.groups[0])
-        .min(cap.groups[0]);
-    if cap.groups[1] != 1 || cap.groups[2] != 1 {
+        .unwrap_or(total)
+        .min(total);
+    if (cap.groups[1] != 1 || cap.groups[2] != 1) && !cpu_only {
         return Err(format!(
             "groups {:?}: only 1-D dispatches are replayed",
             cap.groups

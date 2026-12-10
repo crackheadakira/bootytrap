@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const PAGE: u64 = 65536;
+pub(crate) const PAGE: u64 = 65536;
 const BASE: u64 = 0x4000_0000;
 // Every address outside the synthesized pages in [PRT_LO, PRT_HI) is a PRT mapping on both sides (hw_replay_drm's
 // `prt` line, Gpu::prt): a stray access reads 0 or is dropped instead of faulting
@@ -80,18 +80,18 @@ fn half(f: f32) -> u16 {
     ((exp as u16) << 10) | ((b >> 13) & 0x3ff) as u16
 }
 
-struct Env {
-    pages: BTreeMap<u64, Vec<u8>>,
+pub(crate) struct Env {
+    pub(crate) pages: BTreeMap<u64, Vec<u8>>,
     next: u64,
     regions: Vec<(u64, u64, String)>,
     rng: Rng,
-    images: SynthImages,
+    pub(crate) images: SynthImages,
 }
 
 // The synthesized images for the interpreter gate: each holds one texel everywhere, so any fetch, sample, gather or
 // tiling gives the same value on the GPU and here (by T# base address: extent, and the texel as the shader reads it)
 #[derive(Clone, Default)]
-struct SynthImages {
+pub(crate) struct SynthImages {
     by_base: victory_shader::hash::HashMap<u64, usize>,
     entries: Vec<([u32; 3], [u32; 4])>,
 }
@@ -155,7 +155,7 @@ impl Env {
             self.put(va + 4 * k, v);
         }
     }
-    fn region(&self, va: u64) -> String {
+    pub(crate) fn region(&self, va: u64) -> String {
         self.regions
             .iter()
             .find(|(b, s, _)| va >= *b && va < b + s)
@@ -302,6 +302,192 @@ fn arr(v: &serde_json::Value) -> Vec<serde_json::Value> {
     v.as_array().cloned().unwrap_or_default()
 }
 
+// Why a shader's environment cannot be synthesized yet, or None
+pub(crate) fn unsupported(meta: &serde_json::Value) -> Option<&'static str> {
+// A V# read out of a buffer (table_buffers_complete false): its words would be random data here, an address
+// anywhere; both sides then fault alike and the comparison means nothing (sp-synth 12-05, RaytracingResolve)
+if meta["table_buffers_complete"].as_bool() == Some(false) {
+    return Some("a descriptor read through memory");
+}
+// Random words where the shader may read a descriptor give both GPUs a random address (a fault, and a ring
+// timeout that can end in a full GPU reset); the interpreter gate does not model garbage descriptors bit for bit.
+// So: no descriptors in user SGPRs, no unclassified words in a table that holds descriptors, no array mixing
+// T#s and V#s
+{
+    let slots = arr(&meta["table_slots"]);
+    let desc_tables: std::collections::BTreeSet<i64> = slots
+        .iter()
+        .filter(|s| {
+            matches!(
+                s["kind"].as_str(),
+                Some("vsharp" | "tsharp" | "ssharp" | "dynamic")
+            )
+        })
+        .filter_map(|s| s["sgpr"].as_i64())
+        .collect();
+    let why = if arr(&meta["user_sgpr_reads"])
+        .iter()
+        .any(|r| matches!(r["kind"].as_str(), Some("vsharp" | "tsharp" | "ssharp")))
+    {
+        Some("a descriptor in user SGPRs")
+    } else if slots
+        .iter()
+        .any(|s| s["kind"] == "dynamic" && arr(&s["kinds"]).len() > 1)
+    {
+        Some("an array of mixed T#s and V#s")
+    } else if slots.iter().any(|s| s["conflict"].as_bool() == Some(true)) {
+        Some("a table slot used as two kinds")
+    } else if slots.iter().any(|s| {
+        s["kind"] == "data" && s["sgpr"].as_i64().is_some_and(|r| desc_tables.contains(&r))
+    }) {
+        Some("unclassified words in a descriptor table")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        return Some(why);
+    }
+}
+    None
+}
+
+// The synthesized environment of one seed (module comment): its memory, images and user SGPRs
+pub(crate) fn environment(
+    meta: &serde_json::Value,
+    user_sgprs: usize,
+    seed: u64,
+) -> Result<(Env, Vec<u32>), String> {
+    let mut env = Env {
+        pages: BTreeMap::new(),
+        next: BASE,
+        regions: Vec::new(),
+        rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+        images: SynthImages::default(),
+    };
+    let mut sgprs = vec![0u32; user_sgprs];
+    for s in sgprs.iter_mut() {
+        *s = env.rng.below(8) as u32;
+    }
+    let extent = |r: i64| {
+        arr(&meta["table_extents"])
+            .iter()
+            .find(|e| e["sgpr"].as_i64() == Some(r))
+            .map(|e| e["bytes"].as_u64().unwrap_or(PAGE))
+            .unwrap_or(PAGE)
+            .max(64)
+    };
+    // tables
+    let mut tables: BTreeMap<i64, u64> = BTreeMap::new();
+    for r in arr(&meta["user_sgpr_reads"]) {
+        let (Some(s), Some(kind)) = (r["sgpr"].as_i64(), r["kind"].as_str()) else {
+            continue;
+        };
+        if (s as usize) >= user_sgprs {
+            continue;
+        }
+        match kind {
+            "ptr32_lo" | "ptr64_lo" => {
+                let bytes = extent(s);
+                let va = env.alloc(bytes, format!("table s{s}"));
+                env.fill_data(va, bytes);
+                tables.insert(s, va);
+                sgprs[s as usize] = va as u32;
+                if kind == "ptr64_lo" && (s as usize + 1) < user_sgprs {
+                    sgprs[s as usize + 1] = (va >> 32) as u32;
+                }
+            }
+            "ptr64_hi" => {}
+            "vsharp" | "tsharp" | "ssharp" => {
+                return Err(format!(
+                    "descriptor in user SGPR s{s} ({kind}): not built yet"
+                ));
+            }
+            _ => {}
+        }
+    }
+    // dynamic arrays first, the static slots over them
+    for slot in arr(&meta["table_slots"]) {
+        if slot["kind"].as_str() != Some("dynamic") {
+            continue;
+        }
+        let r = slot["sgpr"].as_i64().unwrap_or(-1);
+        let Some(&t) = tables.get(&r) else { continue };
+        let kinds: Vec<String> = arr(&slot["kinds"])
+            .iter()
+            .filter_map(|k| k.as_str().map(String::from))
+            .collect();
+        let bytes = extent(r);
+        let stride = if kinds.iter().any(|k| k == "tsharp") {
+            32
+        } else {
+            16
+        };
+        // a pool of eight descriptors repeated over the array: one image or buffer per entry would not fit
+        let pool: Vec<Vec<u32>> = (0..8)
+            .map(|n| {
+                let label = format!("s{r}[*] #{n}");
+                if kinds.iter().any(|k| k == "tsharp") {
+                    env.tsharp(1, true, label).to_vec()
+                } else if kinds.iter().any(|k| k == "vsharp") {
+                    env.vsharp(label).to_vec()
+                } else {
+                    env.ssharp(false).to_vec()
+                }
+            })
+            .collect();
+        for (n, o) in (0..bytes.saturating_sub(stride - 1))
+            .step_by(stride as usize)
+            .enumerate()
+        {
+            for (i, v) in pool[n % pool.len()].iter().enumerate() {
+                env.put(t + o + 4 * i as u64, *v);
+            }
+        }
+    }
+    for slot in arr(&meta["table_slots"]) {
+        let r = slot["sgpr"].as_i64().unwrap_or(-1);
+        let Some(&t) = tables.get(&r) else { continue };
+        let Some(o) = slot["offset"].as_u64() else {
+            continue;
+        };
+        let ops: Vec<String> = arr(&slot["ops"])
+            .iter()
+            .filter_map(|k| k.as_str().map(String::from))
+            .collect();
+        let label = format!("s{r}+{o:#x}");
+        let w: Vec<u32> = match slot["kind"].as_str() {
+            Some("vsharp") => env.vsharp(label).to_vec(),
+            Some("tsharp") => {
+                let dim = arr(&slot["dims"])
+                    .first()
+                    .and_then(|d| d.as_u64())
+                    .unwrap_or(1) as u8;
+                let sampled = ops
+                    .iter()
+                    .any(|o| o.contains("sample") || o.contains("gather"));
+                env.tsharp(dim, sampled, label).to_vec()
+            }
+            Some("ssharp") => {
+                let compare = ops.iter().any(|o| o.contains("_c_") || o.ends_with("_c"));
+                env.ssharp(compare).to_vec()
+            }
+            Some("ptr32") | Some("ptr64") => {
+                let va = env.alloc(PAGE, label);
+                env.fill_data(va, PAGE);
+                vec![va as u32, (va >> 32) as u32]
+            }
+            _ => continue,
+        };
+        for (i, v) in w.iter().enumerate() {
+            env.put(t + o + 4 * i as u64, *v);
+        }
+    }
+    if env.next >= 0xFFFF_0000 {
+        return Err("the synthesized memory does not fit below 4 GiB".into());
+    }
+    Ok((env, sgprs))
+}
+
 pub fn synth(args: &[String]) -> Result<(), String> {
     let tree = Path::new(args.get(1).ok_or("no shaders dir")?);
     let name = args.get(2).ok_or("no shader name")?;
@@ -325,51 +511,9 @@ pub fn synth(args: &[String]) -> Result<(), String> {
     let meta = index
         .get(name.as_str())
         .ok_or(format!("{name} not in {}", index_path.display()))?;
-    // A V# read out of a buffer (table_buffers_complete false): its words would be random data here, an address
-    // anywhere; both sides then fault alike and the comparison means nothing (sp-synth 12-05, RaytracingResolve)
-    if meta["table_buffers_complete"].as_bool() == Some(false) {
-        println!("{name}: skipped: a descriptor read through memory (not synthesized yet)");
+    if let Some(why) = unsupported(meta) {
+        println!("{name}: skipped: {why} (not synthesized yet)");
         return Ok(());
-    }
-    // Random words where the shader may read a descriptor give both GPUs a random address (a fault, and a ring
-    // timeout that can end in a full GPU reset); the interpreter gate does not model garbage descriptors bit for bit.
-    // So: no descriptors in user SGPRs, no unclassified words in a table that holds descriptors, no array mixing
-    // T#s and V#s
-    {
-        let slots = arr(&meta["table_slots"]);
-        let desc_tables: std::collections::BTreeSet<i64> = slots
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s["kind"].as_str(),
-                    Some("vsharp" | "tsharp" | "ssharp" | "dynamic")
-                )
-            })
-            .filter_map(|s| s["sgpr"].as_i64())
-            .collect();
-        let why = if arr(&meta["user_sgpr_reads"])
-            .iter()
-            .any(|r| matches!(r["kind"].as_str(), Some("vsharp" | "tsharp" | "ssharp")))
-        {
-            Some("a descriptor in user SGPRs")
-        } else if slots
-            .iter()
-            .any(|s| s["kind"] == "dynamic" && arr(&s["kinds"]).len() > 1)
-        {
-            Some("an array of mixed T#s and V#s")
-        } else if slots.iter().any(|s| s["conflict"].as_bool() == Some(true)) {
-            Some("a table slot used as two kinds")
-        } else if slots.iter().any(|s| {
-            s["kind"] == "data" && s["sgpr"].as_i64().is_some_and(|r| desc_tables.contains(&r))
-        }) {
-            Some("unclassified words in a descriptor table")
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            println!("{name}: skipped: {why} (not synthesized yet)");
-            return Ok(());
-        }
     }
     if meta.get("table_slots").is_none() {
         return Err("no table_slots in the index: regenerate it with this translator (rdna2spirv2 --index-only)".into());
@@ -428,134 +572,7 @@ pub fn synth(args: &[String]) -> Result<(), String> {
         let t_seed = std::time::Instant::now();
         let faults_before = if dry { 0 } else { faults(me) };
         let mut console_pid = 0u32;
-        let mut env = Env {
-            pages: BTreeMap::new(),
-            next: BASE,
-            regions: Vec::new(),
-            rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
-            images: SynthImages::default(),
-        };
-        let mut sgprs = vec![0u32; user_sgprs];
-        for s in sgprs.iter_mut() {
-            *s = env.rng.below(8) as u32;
-        }
-        let extent = |r: i64| {
-            arr(&meta["table_extents"])
-                .iter()
-                .find(|e| e["sgpr"].as_i64() == Some(r))
-                .map(|e| e["bytes"].as_u64().unwrap_or(PAGE))
-                .unwrap_or(PAGE)
-                .max(64)
-        };
-        // tables
-        let mut tables: BTreeMap<i64, u64> = BTreeMap::new();
-        for r in arr(&meta["user_sgpr_reads"]) {
-            let (Some(s), Some(kind)) = (r["sgpr"].as_i64(), r["kind"].as_str()) else {
-                continue;
-            };
-            if (s as usize) >= user_sgprs {
-                continue;
-            }
-            match kind {
-                "ptr32_lo" | "ptr64_lo" => {
-                    let bytes = extent(s);
-                    let va = env.alloc(bytes, format!("table s{s}"));
-                    env.fill_data(va, bytes);
-                    tables.insert(s, va);
-                    sgprs[s as usize] = va as u32;
-                    if kind == "ptr64_lo" && (s as usize + 1) < user_sgprs {
-                        sgprs[s as usize + 1] = (va >> 32) as u32;
-                    }
-                }
-                "ptr64_hi" => {}
-                "vsharp" | "tsharp" | "ssharp" => {
-                    return Err(format!(
-                        "descriptor in user SGPR s{s} ({kind}): not built yet"
-                    ));
-                }
-                _ => {}
-            }
-        }
-        // dynamic arrays first, the static slots over them
-        for slot in arr(&meta["table_slots"]) {
-            if slot["kind"].as_str() != Some("dynamic") {
-                continue;
-            }
-            let r = slot["sgpr"].as_i64().unwrap_or(-1);
-            let Some(&t) = tables.get(&r) else { continue };
-            let kinds: Vec<String> = arr(&slot["kinds"])
-                .iter()
-                .filter_map(|k| k.as_str().map(String::from))
-                .collect();
-            let bytes = extent(r);
-            let stride = if kinds.iter().any(|k| k == "tsharp") {
-                32
-            } else {
-                16
-            };
-            // a pool of eight descriptors repeated over the array: one image or buffer per entry would not fit
-            let pool: Vec<Vec<u32>> = (0..8)
-                .map(|n| {
-                    let label = format!("s{r}[*] #{n}");
-                    if kinds.iter().any(|k| k == "tsharp") {
-                        env.tsharp(1, true, label).to_vec()
-                    } else if kinds.iter().any(|k| k == "vsharp") {
-                        env.vsharp(label).to_vec()
-                    } else {
-                        env.ssharp(false).to_vec()
-                    }
-                })
-                .collect();
-            for (n, o) in (0..bytes.saturating_sub(stride - 1))
-                .step_by(stride as usize)
-                .enumerate()
-            {
-                for (i, v) in pool[n % pool.len()].iter().enumerate() {
-                    env.put(t + o + 4 * i as u64, *v);
-                }
-            }
-        }
-        for slot in arr(&meta["table_slots"]) {
-            let r = slot["sgpr"].as_i64().unwrap_or(-1);
-            let Some(&t) = tables.get(&r) else { continue };
-            let Some(o) = slot["offset"].as_u64() else {
-                continue;
-            };
-            let ops: Vec<String> = arr(&slot["ops"])
-                .iter()
-                .filter_map(|k| k.as_str().map(String::from))
-                .collect();
-            let label = format!("s{r}+{o:#x}");
-            let w: Vec<u32> = match slot["kind"].as_str() {
-                Some("vsharp") => env.vsharp(label).to_vec(),
-                Some("tsharp") => {
-                    let dim = arr(&slot["dims"])
-                        .first()
-                        .and_then(|d| d.as_u64())
-                        .unwrap_or(1) as u8;
-                    let sampled = ops
-                        .iter()
-                        .any(|o| o.contains("sample") || o.contains("gather"));
-                    env.tsharp(dim, sampled, label).to_vec()
-                }
-                Some("ssharp") => {
-                    let compare = ops.iter().any(|o| o.contains("_c_") || o.ends_with("_c"));
-                    env.ssharp(compare).to_vec()
-                }
-                Some("ptr32") | Some("ptr64") => {
-                    let va = env.alloc(PAGE, label);
-                    env.fill_data(va, PAGE);
-                    vec![va as u32, (va >> 32) as u32]
-                }
-                _ => continue,
-            };
-            for (i, v) in w.iter().enumerate() {
-                env.put(t + o + 4 * i as u64, *v);
-            }
-        }
-        if env.next >= 0xFFFF_0000 {
-            return Err("the synthesized memory does not fit below 4 GiB".into());
-        }
+        let (env, sgprs) = environment(meta, user_sgprs, seed)?;
         let before = env.pages.clone();
         let mut push = vec![0u32; 64];
         push[..sgprs.len().min(32)].copy_from_slice(&sgprs[..sgprs.len().min(32)]);

@@ -25,6 +25,7 @@ mod gpu;
 #[cfg(feature = "gpu")]
 mod gpureplay;
 mod images;
+mod lanediff;
 mod micro;
 mod model;
 mod peek;
@@ -149,6 +150,12 @@ fn main() {
         Some("synth") if args.len() >= 3 => {
             if let Err(e) = synth::synth(&args[1..]) {
                 eprintln!("rdc_frame synth: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("lanediff") if args.len() >= 5 => {
+            if let Err(e) = lanediff::lanediff(&args[1..]) {
+                eprintln!("rdc_frame lanediff: {e}");
                 std::process::exit(1);
             }
         }
