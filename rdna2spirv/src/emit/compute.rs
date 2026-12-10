@@ -134,8 +134,15 @@ pub struct Lower<'a> {
 
     /// Per-lane joins of scalar registers merged as the console's wave sees them, and the blocks before them
     console_joins: HashMap<usize, Vec<Reg>>,
-    /// Lane masks rebuilt at per-lane joins from every lane's own bit (joins.rs mask_joins), by block
+    /// EXEC rebuilt at per-lane joins from every lane's own bit (joins.rs exec_joins), by block
     mask_joins: HashMap<usize, Vec<(Value, Reg)>>,
+    /// Blocks leaving on a per-lane branch (joins.rs wave_tests): the lanes not on the side the wave took leave its
+    /// path (wave_path)
+    wave_tests: HashSet<usize>,
+    /// Where lanes from different paths meet again (joins.rs path_joins): the flag is settled there
+    path_joins: HashSet<usize>,
+    /// Per lane, whether it followed the console wave's path since the last join: its scalar copies are the wave's
+    on_path: Option<Id>,
     divergent_loops: HashMap<usize, Vec<Reg>>,
     join_preds: HashSet<usize>,
 
@@ -430,10 +437,19 @@ pub fn compute_module(
             .into_iter()
             .filter(|(b, _)| console.get(*b) != Some(&true))
             .collect(),
-        mask_joins: super::joins::mask_joins(p, st)
+        mask_joins: super::joins::exec_joins(p, st)
             .into_iter()
             .filter(|(b, _)| console.get(*b) != Some(&true))
             .collect(),
+        wave_tests: super::joins::wave_tests(p, st)
+            .into_iter()
+            .filter(|b| console.get(*b) != Some(&true))
+            .collect(),
+        path_joins: super::joins::path_joins(p, st)
+            .into_iter()
+            .filter(|b| console.get(*b) != Some(&true))
+            .collect(),
+        on_path: None,
         console: (0..p.blocks.len())
             .map(|b| console.get(b) == Some(&true))
             .collect(),
@@ -1843,6 +1859,7 @@ impl Lower<'_> {
             }
             i += 1;
         }
+        self.wave_path(b);
         self.mask_phi_edges(b);
         if self.join_preds.contains(&b) {
             let k = self.u(b as u32);
@@ -1850,31 +1867,86 @@ impl Lower<'_> {
         }
     }
 
-    // Each scalar register joined with different values: the value along the latest predecessor in code order any
-    // lane came through, in every lane (the block the wave ran last); lanes back from a loop's later iteration keep
-    // theirs, all at the same count
-    fn console_merge(&mut self, b: usize) {
-        let Some(regs) = self.console_joins.get(&b).cloned() else {
-            return;
-        };
-        let mut preds: Vec<usize> = self.p.blocks[b]
-            .preds
-            .iter()
-            .copied()
-            .filter(|&q| q < b)
-            .collect();
-        preds.sort_unstable();
-        preds.dedup();
-        if preds.is_empty() {
+    // The per-lane flag "on the wave's path", true until a lane leaves it
+    fn on_path_var(&mut self) -> Id {
+        if let Some(v) = self.on_path {
+            return v;
+        }
+        let v = self.m.id();
+        let ptr = self.m.pointer(StorageClass::Function, self.t.bool);
+        let yes = self.m.constant_bool(true);
+        self.fn_vars.push((v, ptr, Some(yes)));
+        self.on_path = Some(v);
+        v
+    }
+
+    // At a per-lane branch: the console wave took the side where any lane on its path has its bit set (the target of
+    // execnz, vccnz, scc1; past an execz, vccz, scc0), and a lane going the other way leaves the wave's path
+    fn wave_path(&mut self, b: usize) {
+        if !self.wave_tests.contains(&b) {
             return;
         }
-        let cf = self.get_raw(CAME_FROM);
-        let (any, first) = if self.rdna.is_some() && preds.len() < (1 << 26) {
-            self.rdna_join_lane(cf, &preds)
-        } else {
-            self.portable_join_lane(cf, preds)
+        let name = self.p.blocks[b].insts.last().map_or("", |i| i.name());
+        let taken = self.branch_condition(b);
+        let bit = match name {
+            "s_cbranch_execz" | "s_cbranch_vccz" | "s_cbranch_scc0" => self.bop(Op::LogicalNot, &[taken]),
+            _ => taken,
         };
-        for r in regs {
+        let var = self.on_path_var();
+        let on = self.m.value(Op::Load, self.t.bool, &[var]);
+        let want = self.bop(Op::LogicalAnd, &[on, bit]);
+        let (lo, hi) = self.ballot(want);
+        let any = {
+            let w = self.uop(Op::BitwiseOr, &[lo, hi]);
+            self.ne0(w)
+        };
+        let same = self.bop(Op::LogicalEqual, &[bit, any]);
+        let still = self.bop(Op::LogicalAnd, &[on, same]);
+        self.m.emit(Op::Store, &[var, still]);
+    }
+
+    // A join of lanes from different paths. At a loop header every scalar register joined with different values
+    // takes the value along the latest predecessor in code order any lane came through (lanes back from a later
+    // iteration keep theirs). At any other reconvergence point (joins.rs path_joins) they take the value of a lane
+    // that followed the console wave's path (wave_path), if one is here: the join of a region the wave did not run
+    // keeps every lane's copy. Every lane then holds the wave's values and is back on its path
+    fn console_merge(&mut self, b: usize) {
+        let regs = self.console_joins.get(&b).cloned().unwrap_or_default();
+        let header = self.p.blocks[b].preds.iter().any(|&q| q >= b);
+        let (any, first) = if header {
+            let mut preds: Vec<usize> = self.p.blocks[b]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| q < b)
+                .collect();
+            preds.sort_unstable();
+            preds.dedup();
+            if regs.is_empty() || preds.is_empty() {
+                return;
+            }
+            let cf = self.get_raw(CAME_FROM);
+            if self.rdna.is_some() && preds.len() < (1 << 26) {
+                self.rdna_join_lane(cf, &preds)
+            } else {
+                self.portable_join_lane(cf, preds)
+            }
+        } else {
+            // no per-lane branch: every lane is on the wave's path, nothing to settle
+            if !self.path_joins.contains(&b) || self.wave_tests.is_empty() {
+                return;
+            }
+            let var = self.on_path_var();
+            let on = self.m.value(Op::Load, self.t.bool, &[var]);
+            let (lo, hi) = self.ballot(on);
+            let w = self.uop(Op::BitwiseOr, &[lo, hi]);
+            let any = self.ne0(w);
+            let first = self.lowest_lane(lo, hi);
+            let back = self.bop(Op::LogicalOr, &[on, any]);
+            self.m.emit(Op::Store, &[var, back]);
+            (any, first)
+        };
+        for &r in &regs {
             let x = self.get_raw(r);
             let ty = if r == Reg::Scc {
                 self.t.bool
@@ -1890,6 +1962,21 @@ impl Lower<'_> {
             };
             let merged = self.m.value(Op::Select, ty, &[any, shared, x]);
             self.set(r, merged);
+        }
+        // A lane mask joined here: each lane's bit from the merged value, the console's mask, not from the copy the
+        // lane brought along its own path
+        let phis = self.p.blocks[b].phis.clone();
+        for ph in &phis {
+            if !regs.contains(&ph.reg) || !self.atoms.contains(&Atom::Phi(ph.value)) {
+                continue;
+            }
+            let lo = self.get(ph.reg);
+            let hi = match pair_next(ph.reg) {
+                Some(n) if self.wave64 => Some(self.get(n)),
+                _ => None,
+            };
+            let bit = self.lane_bit(lo, hi);
+            self.def_atom(Atom::Phi(ph.value), bit);
         }
     }
 

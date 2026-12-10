@@ -38,9 +38,12 @@ fn scalar_compares(p: &Program) -> HashSet<Value> {
     out
 }
 
-/// Per-lane joins of scalar registers whose forward edges carry different values, by block: on the console the
-/// wave ran every block a lane passed through, scalar writes included, so every lane sees the value of the latest
-/// one in code order
+/// Per-lane joins of scalar registers whose forward edges carry different values, by block. The console wave is one
+/// thread of control: it took one side of every branch, and its scalar registers at the join hold what that path
+/// wrote. Lanes that rode along on the other side (outside EXEC) carry copies the wave never had, so every lane
+/// takes the value of a lane that followed the wave's path (wave_tests, compute.rs wave_path and console_merge).
+/// Lane masks too: a compare stores the exact ballot of the lanes that ran it, the console's value, and each lane's
+/// bit is read from the merged value. At a loop header only data: a lane mask carried around a loop is the loop's
 pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
     let scalar_cmp = scalar_compares(p);
     let is_mask = |v: Value| {
@@ -51,6 +54,7 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
         if uniform_join(p, st, b, &scalar_cmp) {
             continue;
         }
+        let header = block.preds.iter().any(|&q| q >= b);
         for phi in &block.phis {
             let vcc = matches!(phi.reg, Reg::S(c) if c == VCC || (p.wave64 && c == VCC + 1));
             let scalar = matches!(phi.reg, Reg::Scc) || matches!(phi.reg, Reg::S(c) if c < VCC);
@@ -64,12 +68,7 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
                 .filter(|&(&q, _)| q < b)
                 .map(|(_, &a)| a)
                 .collect();
-            // A compare's VCC ballot is one wave register. A lane bypassing the
-            // compare keeps its old local copy, which cannot own the joined VCC.
-            // Lane masks on every path are mask_joins'; a register that holds a mask on one path and data on another
-            // (test16: s10, the heap pointer, swapped through a mask register) is joined as data, the console's
-            // latest write in code order
-            if !vcc && forward.iter().all(|&a| is_mask(a)) {
+            if header && !vcc && forward.iter().all(|&a| is_mask(a)) {
                 continue;
             }
             if forward.windows(2).any(|w| w[0] != w[1]) {
@@ -81,62 +80,95 @@ pub fn console_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>> {
 }
 
 /// A lane mask derived from EXEC and compares (its low word's value)
-fn is_mask(st: &Structured, v: Value) -> bool {
+fn is_lane_mask(st: &Structured, v: Value) -> bool {
     let low = st.highs.get(&v).copied().unwrap_or(v);
     st.masks.contains_key(&low)
 }
 
-/// Lane masks (EXEC, saved masks, compare results other than VCC) joined per lane with different values, by block:
-/// the low register of each. A lane's copy is right only for its own bit (VIctory's model: SCC of a mask operation is
-/// the lane's own bit); read as the wave's mask it must be rebuilt from every lane's own bit, or the first lane's
-/// copy stands for all (cap4 meshlet culler: a wave lost every meshlet when lane 0 was culled)
-pub fn mask_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<(Value, Reg)>> {
+/// EXEC joined per lane with different values, by block: the low register. A lane's bit of EXEC is whether it runs,
+/// so the wave's EXEC at the join is the ballot of every lane's own bit (compute.rs mask_merge). Forward joins only:
+/// at a loop header the lanes that already left are elsewhere and would drop out
+pub fn exec_joins(p: &Program, st: &Structured) -> HashMap<usize, Vec<(Value, Reg)>> {
     let scalar_cmp = scalar_compares(p);
     let mut out: HashMap<usize, Vec<(Value, Reg)>> = HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
-        // A ballot sees only the lanes at the join: at a forward join a lane not there is not in EXEC there, but at a
-        // loop header the lanes that already left are elsewhere and would drop out of the loop's carried masks
         if uniform_join(p, st, b, &scalar_cmp) || block.preds.iter().any(|&q| q >= b) {
             continue;
         }
-        let mut bases: Vec<u8> = Vec::new();
-        for phi in &block.phis {
-            let Reg::S(c) = phi.reg else {
-                continue;
-            };
-            if c == VCC || (p.wave64 && c == VCC + 1) || !(c < VCC || c == EXEC || c == EXEC + 1) {
-                continue;
-            }
-            // Only a mask derived from EXEC and compare results is right in a lane for that lane's own bit; a
-            // constant, select or other opaque mask the console wrote for the whole wave is not
-            if !is_mask(st, phi.value) {
-                continue;
-            }
-            let forward: Vec<Value> = block
+        let Some(phi) = block.phis.iter().find(|ph| ph.reg == Reg::S(EXEC)) else {
+            continue;
+        };
+        let forward: Vec<Value> = block
+            .preds
+            .iter()
+            .zip(&phi.args)
+            .filter(|&(&q, _)| q < b)
+            .map(|(_, &a)| a)
+            .collect();
+        if forward.windows(2).all(|w| w[0] == w[1]) || !forward.iter().all(|&a| is_lane_mask(st, a)) {
+            continue;
+        }
+        out.entry(b).or_default().push((phi.value, phi.reg));
+    }
+    out
+}
+
+/// Whether block `b` leaves on a branch each lane decides for itself: a wave-wide test of a lane mask (execz, vccz,
+/// SCC of a mask operation) that the structure turned into the lane's own bit
+fn per_lane_branch(st: &Structured, b: usize, scalar_cmp: &HashSet<Value>) -> bool {
+    match st.exits[b] {
+        LaneExit::Branch {
+            when,
+            taken,
+            not_taken,
+        } if taken != not_taken => st.bools.support(when).iter().any(|a| match a {
+            Atom::Uniform(_) => false,
+            Atom::Lane(v) => !scalar_cmp.contains(v),
+            _ => true,
+        }),
+        _ => false,
+    }
+}
+
+/// The blocks that leave on a per-lane branch: there the wave took the side any lane's bit chose, and the lanes on
+/// the other side leave its path (compute.rs wave_path)
+pub fn wave_tests(p: &Program, st: &Structured) -> HashSet<usize> {
+    let scalar_cmp = scalar_compares(p);
+    (0..p.blocks.len())
+        .filter(|&b| per_lane_branch(st, b, &scalar_cmp))
+        .collect()
+}
+
+/// Where lanes that went different ways meet again, by block: a block (not a loop header) with forward edges from
+/// two predecessors, or a loop's exit target, where lanes that left in different iterations wait for the wave. The
+/// on-path flag is settled there (compute.rs console_merge)
+pub fn path_joins(p: &Program, st: &Structured) -> HashSet<usize> {
+    let scalar_cmp = scalar_compares(p);
+    // (header, latch) of each loop, by the back edge to its header
+    let loops: Vec<(usize, usize)> = (0..p.blocks.len())
+        .filter_map(|h| {
+            p.blocks[h]
                 .preds
                 .iter()
-                .zip(&phi.args)
-                .filter(|&(&q, _)| q < b)
-                .map(|(_, &a)| a)
-                .collect();
-            if forward.windows(2).all(|w| w[0] == w[1]) {
-                continue;
-            }
-            // Every value joined a mask: one from a path where the register held data (a pointer swapped through
-            // it, test16's s10 = heap 0xdfc00000) rebuilt as a mask is that data ANDed with EXEC (0x03c00000)
-            if !forward.iter().all(|&a| is_mask(st, a)) {
-                continue;
-            }
-            let base = if p.wave64 { c & !1 } else { c };
-            if !bases.contains(&base) {
-                bases.push(base);
-            }
+                .copied()
+                .filter(|&q| q >= h)
+                .max()
+                .map(|latch| (h, latch))
+        })
+        .collect();
+    let mut out = HashSet::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        if block.preds.iter().any(|&q| q >= b) || uniform_join(p, st, b, &scalar_cmp) {
+            continue;
         }
-        for base in bases {
-            // the low word's phi names the lane's bit; a pair whose low word is not joined has none
-            if let Some(phi) = block.phis.iter().find(|ph| ph.reg == Reg::S(base)) {
-                out.entry(b).or_default().push((phi.value, phi.reg));
-            }
+        let mut forward: Vec<usize> = block.preds.iter().copied().filter(|&q| q < b).collect();
+        forward.sort_unstable();
+        forward.dedup();
+        let loop_exit = forward
+            .iter()
+            .any(|&q| loops.iter().any(|&(h, l)| (h..=l).contains(&q) && !(h..=l).contains(&b)));
+        if forward.len() >= 2 || loop_exit {
+            out.insert(b);
         }
     }
     out
@@ -152,18 +184,7 @@ pub fn divergent_loops(p: &Program, st: &Structured) -> HashMap<usize, Vec<Reg>>
         let Some(latch) = p.blocks[h].preds.iter().copied().filter(|&q| q >= h).max() else {
             continue;
         };
-        let per_lane = (h..=latch).any(|b| match st.exits[b] {
-            LaneExit::Branch {
-                when,
-                taken,
-                not_taken,
-            } if taken != not_taken => st.bools.support(when).iter().any(|a| match a {
-                Atom::Uniform(_) => false,
-                Atom::Lane(v) => !scalar_cmp.contains(v),
-                _ => true,
-            }),
-            _ => false,
-        });
+        let per_lane = (h..=latch).any(|b| per_lane_branch(st, b, &scalar_cmp));
         if !per_lane {
             continue;
         }

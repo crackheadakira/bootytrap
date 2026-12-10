@@ -85,16 +85,17 @@ fn vcc_join_uses_the_mask_written_by_the_active_lanes() {
 }
 
 #[test]
-fn rdna_scalar_join_uses_one_native_election_and_matches_portable() {
+fn rdna_scalar_join_elects_a_lane_on_the_wave_path_and_matches_portable() {
     let portable = translate("scalar_join", 4, false, 4);
     let rdna = rdna2spirv::emit::with_rdna_profile(true, || translate("scalar_join", 4, false, 4));
     let results = |module| run(module, 4, 32, &out_push(), HashMap::default());
     assert_eq!(results(&portable), results(&rdna));
+    // A forward join takes a lane that followed the wave's path, by ballot, in both profiles: no came-from election
     assert_eq!(
         instructions(&rdna)
             .filter(|op| op[0] & 0xffff == Op::GroupNonUniformUMax.word())
             .count(),
-        1
+        0
     );
     assert!(instructions(&rdna).any(|op| op[0] & 0xffff == Op::CopyObject.word()));
 }
