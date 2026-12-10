@@ -89,6 +89,10 @@ constexpr std::uint32_t kLaunchAppRva = 0x23098A0;    // launch_app(manager, app
 constexpr std::uint32_t kLaunchParamsRva = 0x2309DB0;  // params(&params, context): 0x18 zero bytes, context at +0x18
 constexpr std::uint32_t kSettingsApp = 0x72417E17, kSettingsEntry = 0xD174B801;
 constexpr std::uint32_t kAccountPickerText = 0x52F60F96;  // the start screen's "Account Picker" prompt
+// Every app launch goes through this: launch(manager, app, entry, &params, byte, byte); each is logged (which app,
+// entry and context the title uses where, e.g. for Settings from the pause menu)
+constexpr std::uint32_t kLaunchCoreRva = 0x23098C0;
+constexpr std::uint8_t kLaunchCoreEntry[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x70};
 
 // The resolution picker's values: one per mode, each also the text id of its name ("2560 x 1440")
 constexpr std::uint32_t kResolutionBase = 0x42540000;
@@ -524,6 +528,23 @@ using LaunchApp = void(RT_CALLBACK*)(void* manager, std::uint32_t app, std::uint
 using LaunchParams = void(RT_CALLBACK*)(void* params, std::uint32_t context);
 AccountService g_account_service = nullptr;
 
+using LaunchCore = std::uint64_t(RT_CALLBACK*)(void* manager, std::uint32_t app, std::uint32_t entry, void* params,
+                                               std::uint8_t a, std::uint8_t b);
+LaunchCore g_launch_core = nullptr;
+
+std::uint64_t RT_CALLBACK launch_core_hook(void* manager, std::uint32_t app, std::uint32_t entry, void* params,
+                                           std::uint8_t a, std::uint8_t b) {
+    const auto from = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
+    const auto image = reinterpret_cast<std::uintptr_t>(g_base);
+    std::uint32_t words[8] = {};
+    if (params) std::memcpy(words, params, sizeof(words));
+    BT_INFO("apps", "launch app 0x%08x entry 0x%08x params %08x %08x %08x %08x %08x %08x %08x %08x flags %u %u from %s0x%llx\n",
+            app, entry, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], a, b,
+            from >= image && from < image + 0x10000000 ? "title+" : "", static_cast<unsigned long long>(
+                from >= image && from < image + 0x10000000 ? from - image : from));
+    return g_launch_core(manager, app, entry, params, a, b);
+}
+
 // From the start screen's Triangle: the Settings app, and "not busy" so the start screen goes on as before
 std::uint8_t RT_CALLBACK account_service_hook(std::uint32_t user) {
     if (__builtin_return_address(0) != g_base + kStartScreenTriangleReturnRva) return g_account_service(user);
@@ -684,6 +705,8 @@ void install(std::uint8_t* base) {
                                                           reinterpret_cast<std::uintptr_t>(&value_changed_hook),
                                                           "settings_page_value_changed"));
     if (!g_value_changed) return;  // the resolution picker could not write its choice
+    g_launch_core = reinterpret_cast<LaunchCore>(hook(kLaunchCoreRva, kLaunchCoreEntry, sizeof(kLaunchCoreEntry),
+                                                      reinterpret_cast<std::uintptr_t>(&launch_core_hook), "the app launcher"));
     g_account_service = reinterpret_cast<AccountService>(
         hook(kAccountServiceRva, kAccountServiceEntry, sizeof(kAccountServiceEntry),
              reinterpret_cast<std::uintptr_t>(&account_service_hook), "the account service (start screen Settings)"));
