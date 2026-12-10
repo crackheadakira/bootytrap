@@ -33,3 +33,26 @@ apply (`FUN_1422434a0`, given the system part) reads the resolution at +0x204/+0
 | `set(mgr, block)`, vtable +0x40 | `0x142244bf0` | differs from current: pending block +0xF40 and flag +0x2488, or, for a change that needs a restart, block +0x1638, flag +0x248B and a frame-reset request |
 
 The manager's vtable is at `0x146194CC0`.
+
+## Setting it from settings.toml
+
+`settings.toml`'s `[game]` table sets members by their path in the game's settings XML, without `system.`
+(`graphics.taa`, `video.frameRateLimit`, `video.resolutionFullscreen.width`; `profile.*` for the profile part):
+
+    [game]
+    graphics.taa = "High"
+    video.frameRateLimit = 60
+
+`runtime/core/title_settings.cpp` hooks `frame_settings_mgr_apply` (natively, through the host's verified detour) and
+writes every set member into each block the title makes current; the first apply logs each change (`title settings:
+video.frameRateLimit: 30 -> 60`). A value the member cannot hold, or a key that is no member, is reported and left to
+the game. While a member is set here, a change the title makes to it is overwritten at its next apply.
+
+Enumerations take a value's name, as the game's XML writes it, or its number. The names come from the game's enum
+descriptions (each enumeration member of the parser tree points at one: values, name hashes, and the names as
+obfuscated strings); they are matched by case-sensitive joaat against every value the game's preset XML uses
+(`enums.tsv`, the generator's third input). The quality enumeration, used by 62 members, is complete: Low, Medium,
+High, Ultra, Custom, Special. Values no preset uses keep their number only.
+
+This replaces serving a hand-edited presets.zmt (`presets-custom.xml` through `BOOTYTRAP_FILE_REPLACE`): the game reads
+its own presets, and `[game]` holds only what differs.
