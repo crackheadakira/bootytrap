@@ -139,6 +139,12 @@ its own row comes off the tab. What the choices mean, from the game's code:
 - Decoration Resolution Shift: a right shift of 2048 (and 300, 50, 25) for some render targets (0x141DBDD70), range
   0..3; a negative shift is masked to 31 and makes the targets 0 wide.
 
+A row's template follows its kind attribute (0x1498D5378: a kind byte and a word, read by the row base 0x1423A4E10),
+or its member's type without one: floats get the slider (0x80F3187A), integers the stepper that shows "n / count"
+(test62: water reflection resolution 385 / 1921). The game's own integer sliders (camera sensitivities) answer kind 1,
+word 0, and so do ours for the Advanced integer settings (texture upgrades per frame, vehicle HD count, water
+reflection resolution, lens flare divisor, decoration resolution shift).
+
 Rows of ours also answer the help attribute (0x1498D534C, read by the row base 0x1423A4E10 into row +0x20) with a
 text of ours where the setting's effect is known from the code.
 
