@@ -751,8 +751,37 @@ std::uint64_t RT_CALLBACK screen_ready_hook(std::uint8_t* controller) {
 
 ScreenReady g_screen_ready_any = nullptr;
 
+// A waiting controller (ready = 0x1457E5610: all of its requests at +0x20 {array, u16 count} done): each request's
+// class and state (+0x10: 0 not started, 1 running, 2 done, 3 failed)
+void log_requests(std::uint8_t* controller) {
+    auto** requests = *reinterpret_cast<std::uint8_t***>(controller + 0x20);
+    const std::uint16_t n = *reinterpret_cast<const std::uint16_t*>(controller + 0x28);
+    char text[640];
+    std::size_t at = 0;
+    for (std::uint16_t i = 0; i < n && requests && at + 72 < sizeof(text); ++i) {
+        std::uint8_t* q = requests[i];
+        if (!q) {
+            at += static_cast<std::size_t>(std::snprintf(text + at, sizeof(text) - at, " [null]"));
+            continue;
+        }
+        void** vt = *reinterpret_cast<void***>(q);
+        at += static_cast<std::size_t>(std::snprintf(
+            text + at, sizeof(text) - at, " [vt title+0x%llx poll title+0x%llx state %d/%d]",
+            static_cast<unsigned long long>(image_rva(vt)), static_cast<unsigned long long>(image_rva(vt[4])),
+            *reinterpret_cast<const int*>(q + 0x10), *reinterpret_cast<const int*>(q + 0x14)));
+    }
+    text[at] = 0;
+    BT_INFO("apps", "waiting controller %p: %u request(s):%s\n", static_cast<void*>(controller), n, text);
+}
+
 std::uint64_t RT_CALLBACK screen_ready_any_hook(std::uint8_t* controller) {
     const std::uint64_t r = g_screen_ready_any(controller);
+    if (!(r & 0xFF) && controller && image_rva((*reinterpret_cast<void***>(controller))[9]) == 0x57E5610) {
+        static std::mutex m;
+        static std::unordered_map<std::uint8_t*, unsigned> polls;
+        std::lock_guard lock(m);
+        if (polls.size() < 64 && polls[controller]++ % 180 == 0) log_requests(controller);
+    }
     if (!(r & 0xFF) && controller) {
         static std::mutex m;
         static std::set<std::uint8_t*> seen;
