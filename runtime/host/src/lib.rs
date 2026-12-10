@@ -235,6 +235,40 @@ fn nothing() {}
 
 /// Attaches the title's DLLs and runs the entry point on a thread with the stack the image asks for; its exit code,
 /// or -1 when it could not start.
+/// A hook on a function of the title's code (larp-loader's verified detour): `target` is its address, whose first
+/// `len` bytes must be `displaced` (whole instructions, no RIP-relative operand), `hook` takes its place with the same
+/// (Win64) signature, and `*original` receives what to call for the function as it was. 0 on success; on an error the
+/// code is as it was and the reason is logged. Before any title code runs.
+///
+/// # Safety
+/// As `larp_loader::detour`: `target` is mapped title code no thread runs yet, `displaced` points at `len` bytes,
+/// `hook` lives as long as the process, `original` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bt_host_detour(
+    target: usize,
+    displaced: *const u8,
+    len: usize,
+    hook: usize,
+    original: *mut usize,
+) -> i32 {
+    if displaced.is_null() || original.is_null() || hook == 0 {
+        return -1;
+    }
+    let cell: &'static std::sync::atomic::AtomicUsize = Box::leak(Box::new(std::sync::atomic::AtomicUsize::new(0)));
+    // SAFETY: the caller's contract.
+    let bytes = unsafe { std::slice::from_raw_parts(displaced, len) };
+    match unsafe { larp_loader::detour(target, bytes, &[], hook, cell) } {
+        Ok(()) => {
+            unsafe { *original = cell.load(std::sync::atomic::Ordering::Acquire) };
+            0
+        }
+        Err(error) => {
+            eprintln!("[host] detour at {target:#x} refused: {error}");
+            -2
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn bt_host_run() -> i64 {
     let Some(host) = HOST.lock().unwrap().take() else {

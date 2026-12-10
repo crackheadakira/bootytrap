@@ -1,12 +1,15 @@
 """The title's settings block as C++ (runtime/core/title_settings_block.h), from the game's own parser metadata.
 
-    python -I tools/gen_title_settings.py <tree_raw.txt> <names.txt> > runtime/core/title_settings_block.h
+    python -I tools/gen_title_settings.py <tree_raw.txt> <names.txt> <enums.tsv> > runtime/core/title_settings_block.h
 
 tree_raw.txt is the parser tree of the settings structure (hash 0x35087c61, 0x6f8 bytes) as decoded from the executable:
 one line per structure ("struct 0x<hash> size=0x<n> ...") and per member ("+0x<offset> 0x<name hash> type=<n> ...",
 offsets relative to the member's structure), nested by indentation, a structure's base class under "base:".
 names.txt lists candidate member names, one per line; a member whose case-sensitive joaat hash matches one gets that
-name, any other keeps its hash. Neither input is in the repository: both are read from the game (docs/title_settings.md).
+name, any other keeps its hash. enums.tsv describes the enumerations the members use, one per line: the enumeration's
+address, its name hash, how many members use it, its values ("0=Low;1=Medium;..." or a hash for a value whose name is
+not known) and the hashes of the members that use it. None of the inputs is in the repository: all are read from the
+game (docs/title_settings.md).
 
 Every structure becomes a struct with its members at their offsets (a base class's members folded in at theirs), gaps
 as explicit padding, and a static_assert on every offset and size; plus kFields, every named leaf member with its dotted
@@ -81,6 +84,32 @@ def flatten(node):
     return {"hash": node["hash"], "size": node["size"], "base": None, "members": members}
 
 
+def share_definitions(root):
+    """The tree prints a structure's members once: every occurrence takes the fullest description of its hash"""
+    best = {}
+
+    def collect(node):
+        if node is None:
+            return
+        if len(node["members"]) > len(best.get(node["hash"], {"members": []})["members"]):
+            best[node["hash"]] = node
+        collect(node["base"])
+        for m in node["members"]:
+            collect(m["child"])
+
+    def fill(node):
+        if node is None:
+            return None
+        full = best.get(node["hash"], node)
+        node = dict(full)
+        node["base"] = fill(full["base"])
+        node["members"] = [dict(m, child=fill(m["child"])) for m in full["members"]]
+        return node
+
+    collect(root)
+    return fill(root)
+
+
 def flatten_all(node):
     node = flatten(node)
     for m in node["members"]:
@@ -90,11 +119,25 @@ def flatten_all(node):
 
 
 def main(argv):
-    if len(argv) != 3:
+    if len(argv) != 4:
         sys.exit(__doc__)
     lines = [l.rstrip("\n") for l in open(argv[1], encoding="utf-8") if l.strip()]
     names = {joaat(n.strip()): n.strip() for n in open(argv[2], encoding="utf-8") if n.strip()}
-    root = flatten_all(parse(lines))
+    root = flatten_all(share_definitions(parse(lines)))
+    # member hash -> (table name, [(value, name)]) for the enumerations whose values have names
+    enum_of = {}
+    tables = []
+    for row in open(argv[3], encoding="utf-8"):
+        if not row.strip():
+            continue
+        address, _, _, values, members = row.rstrip("\n").split("\t")
+        named = [(int(v), n) for v, n in (item.split("=", 1) for item in values.split(";")) if not n.startswith("0x")]
+        if not named:
+            continue
+        table = f"kEnum_{int(address, 16):x}"
+        tables.append((table, named))
+        for h in members.split(","):
+            enum_of.setdefault(int(h, 16), table)
 
     def name_of(h):
         return names.get(h)
@@ -169,15 +212,23 @@ def main(argv):
             if m["child"]:
                 walk(m["child"], p, base + m["offset"])
             elif n and m["type"] in TYPE_NAMES and "0x" not in p:
-                leaves.append((p, base + m["offset"], m["type"]))
+                leaves.append((p, base + m["offset"], m["type"], enum_of.get(m["hash"]) if m["type"] == 14 else None))
 
     walk(root, "", 0)
     out += ["enum class Kind : std::uint8_t { boolean, u16, i32, u32, f32, enumeration };", "",
-            "struct Field {", "    const char* path;  // dotted, as in the game's settings XML",
-            "    std::uint16_t offset;  // in the block", "    Kind kind;", "};", "",
-            "inline constexpr Field kFields[] = {"]
-    for p, off, t in leaves:
-        out.append(f'    {{"{p}", 0x{off:x}, Kind::{TYPE_NAMES[t]}}},')
+            "// An enumeration's value by its name in the game's settings XML (values without a known name are left out:",
+            "// they are still set by number)",
+            "struct EnumValue {", "    const char* name;", "    std::int32_t value;", "};", ""]
+    for table, named in tables:
+        items = ", ".join(f'{{"{n}", {v}}}' for v, n in named)
+        out.append(f"inline constexpr EnumValue {table}[] = {{{items}}};")
+    out += ["", "struct Field {", "    const char* path;  // dotted, as in the game's settings XML",
+            "    std::uint16_t offset;  // in the block", "    Kind kind;",
+            "    const EnumValue* values = nullptr;  // an enumeration's named values", "    std::uint8_t value_count = 0;",
+            "};", "", "inline constexpr Field kFields[] = {"]
+    for p, off, t, table in leaves:
+        tail = f", {table}, sizeof({table}) / sizeof(EnumValue)" if table else ""
+        out.append(f'    {{"{p}", 0x{off:x}, Kind::{TYPE_NAMES[t]}{tail}}},')
     out += ["};", "", "}  // namespace rt::title_settings", ""]
     sys.stdout.write("\n".join(out))
     return 0

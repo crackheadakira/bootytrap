@@ -10,7 +10,7 @@
 //   [game]            # the title's own settings (core/title_settings.h)
 //   motion_blur = "off"
 //
-// A TOML subset: comments, [table] headers, and key = value where the value is true/false, an integer (decimal or
+// A TOML subset: comments, [table] headers and dotted keys ([game.graphics], graphics.taa = ...), and key = value where the value is true/false, an integer (decimal or
 // 0x hex), a float, or a "double-quoted string" with \" \\ \n \t escapes. A line outside it is reported with its
 // number and skipped, so one typo never costs the rest of the file. An environment variable always wins over the file
 // (core/switches.h environment()).
@@ -62,10 +62,11 @@ inline std::string_view trim(std::string_view s) {
     return s;
 }
 
+// A key or table name: bare parts ([A-Za-z0-9_-]+) joined by dots (TOML dotted keys)
 inline bool bare_key(std::string_view k) {
-    if (k.empty()) return false;
+    if (k.empty() || k.front() == '.' || k.back() == '.' || k.find("..") != std::string_view::npos) return false;
     for (char c : k)
-        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-') return false;
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-' && c != '.') return false;
     return true;
 }
 

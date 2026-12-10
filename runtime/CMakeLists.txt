@@ -171,6 +171,7 @@ if(WIN32 AND BOOTYTRAP_BUILD_WINDOWS_RUNTIME)
     diag/diag_flow.cpp
     diag/wait_census.cpp
     core/title_hooks.cpp
+    core/title_settings.cpp
     core/pe_loader.cpp
     platform/registry.cpp core/shims.cpp
     platform/file_system.cpp platform/game_paths.cpp
@@ -637,7 +638,7 @@ elseif(NOT WIN32)
                    platform/game_paths.cpp diag/diag_flow.cpp platform/gameinput.cpp platform/window_shim.cpp
                    os/window.cpp core/process.cpp platform/file_system.cpp platform/dstorage.cpp
                    os/native/io_ring.cpp os/native/vm_low.cpp
-                   core/title_hooks.cpp diag/wait_census.cpp memory/stream_pager.cpp)
+                   core/title_hooks.cpp core/title_settings.cpp diag/wait_census.cpp memory/stream_pager.cpp)
     target_include_directories(bootytrap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_definitions(bootytrap PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(bootytrap PRIVATE bootytrap_host bootytrap_win32)

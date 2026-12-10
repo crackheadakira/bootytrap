@@ -58,7 +58,10 @@ static_assert(offsetof(Audio, m_d7019faa) == 0x40);
 
 // parser structure 0x60a15ef0
 struct S_60a15ef0 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::int32_t m_ace30d6c;  // enumeration
     std::int32_t m_9c7b93d4;  // enumeration
     bool m_e2e6345e;
@@ -83,6 +86,8 @@ struct S_60a15ef0 {
     std::uint8_t pad_5c[0x4];
 };
 static_assert(sizeof(S_60a15ef0) == 0x60);
+static_assert(offsetof(S_60a15ef0, m_1141d443) == 0x8);
+static_assert(offsetof(S_60a15ef0, m_112b5803) == 0xa);
 static_assert(offsetof(S_60a15ef0, m_ace30d6c) == 0x10);
 static_assert(offsetof(S_60a15ef0, m_9c7b93d4) == 0x14);
 static_assert(offsetof(S_60a15ef0, m_e2e6345e) == 0x18);
@@ -105,7 +110,10 @@ static_assert(offsetof(S_60a15ef0, m_490691e6) == 0x58);
 
 // parser structure 0xdeed6d83
 struct S_deed6d83 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::uint32_t m_6a510681;
     std::uint32_t m_9c7d4584;
     bool m_2202fbe1;
@@ -119,6 +127,8 @@ struct S_deed6d83 {
     std::uint8_t pad_25[0x3];
 };
 static_assert(sizeof(S_deed6d83) == 0x28);
+static_assert(offsetof(S_deed6d83, m_1141d443) == 0x8);
+static_assert(offsetof(S_deed6d83, m_112b5803) == 0xa);
 static_assert(offsetof(S_deed6d83, m_6a510681) == 0x10);
 static_assert(offsetof(S_deed6d83, m_9c7d4584) == 0x14);
 static_assert(offsetof(S_deed6d83, m_2202fbe1) == 0x18);
@@ -131,20 +141,28 @@ static_assert(offsetof(S_deed6d83, m_f9ae08c1) == 0x24);
 
 // parser structure 0xbc7c8732
 struct S_bc7c8732 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::uint32_t m_b5374df3;
     std::uint32_t m_acb7d548;
     bool m_ef1089a0;
     std::uint8_t pad_19[0x7];
 };
 static_assert(sizeof(S_bc7c8732) == 0x20);
+static_assert(offsetof(S_bc7c8732, m_1141d443) == 0x8);
+static_assert(offsetof(S_bc7c8732, m_112b5803) == 0xa);
 static_assert(offsetof(S_bc7c8732, m_b5374df3) == 0x10);
 static_assert(offsetof(S_bc7c8732, m_acb7d548) == 0x14);
 static_assert(offsetof(S_bc7c8732, m_ef1089a0) == 0x18);
 
 // parser structure 0x28e09c94
 struct S_28e09c94 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     bool m_e093af66;
     bool m_3c30a629;
     std::uint8_t pad_12[0x2];
@@ -155,6 +173,8 @@ struct S_28e09c94 {
     std::int32_t m_10d6ddf3;  // enumeration
 };
 static_assert(sizeof(S_28e09c94) == 0x28);
+static_assert(offsetof(S_28e09c94, m_1141d443) == 0x8);
+static_assert(offsetof(S_28e09c94, m_112b5803) == 0xa);
 static_assert(offsetof(S_28e09c94, m_e093af66) == 0x10);
 static_assert(offsetof(S_28e09c94, m_3c30a629) == 0x11);
 static_assert(offsetof(S_28e09c94, m_cb0db478) == 0x14);
@@ -165,13 +185,18 @@ static_assert(offsetof(S_28e09c94, m_10d6ddf3) == 0x24);
 
 // parser structure 0x8b7ecfea
 struct S_8b7ecfea {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     S_60a15ef0 m_8f12d59c;
     S_deed6d83 m_e76cda01;
     S_bc7c8732 m_9c002b5e;
     S_28e09c94 m_cb20b040;
 };
 static_assert(sizeof(S_8b7ecfea) == 0xe0);
+static_assert(offsetof(S_8b7ecfea, m_1141d443) == 0x8);
+static_assert(offsetof(S_8b7ecfea, m_112b5803) == 0xa);
 static_assert(offsetof(S_8b7ecfea, m_8f12d59c) == 0x10);
 static_assert(offsetof(S_8b7ecfea, m_e76cda01) == 0x70);
 static_assert(offsetof(S_8b7ecfea, m_9c002b5e) == 0x98);
@@ -179,17 +204,25 @@ static_assert(offsetof(S_8b7ecfea, m_cb20b040) == 0xb8);
 
 // parser structure 0xbe7642fb
 struct S_be7642fb {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::uint32_t m_a28adf98;
     std::uint32_t m_df2fa169;
 };
 static_assert(sizeof(S_be7642fb) == 0x18);
+static_assert(offsetof(S_be7642fb, m_1141d443) == 0x8);
+static_assert(offsetof(S_be7642fb, m_112b5803) == 0xa);
 static_assert(offsetof(S_be7642fb, m_a28adf98) == 0x10);
 static_assert(offsetof(S_be7642fb, m_df2fa169) == 0x14);
 
 // parser structure 0x9179352e
 struct S_9179352e {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::uint32_t m_dd86be4c;
     std::uint32_t m_0db758b2;
     std::uint32_t m_47b6d29d;
@@ -204,6 +237,8 @@ struct S_9179352e {
     std::uint8_t pad_3c[0x4];
 };
 static_assert(sizeof(S_9179352e) == 0x40);
+static_assert(offsetof(S_9179352e, m_1141d443) == 0x8);
+static_assert(offsetof(S_9179352e, m_112b5803) == 0xa);
 static_assert(offsetof(S_9179352e, m_dd86be4c) == 0x10);
 static_assert(offsetof(S_9179352e, m_0db758b2) == 0x14);
 static_assert(offsetof(S_9179352e, m_47b6d29d) == 0x18);
@@ -218,7 +253,10 @@ static_assert(offsetof(S_9179352e, m_e08766ba) == 0x38);
 
 // parser structure 0x4c66f07b
 struct S_4c66f07b {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::uint32_t m_dd86be4c;
     std::uint32_t m_0db758b2;
     std::uint32_t m_47b6d29d;
@@ -233,6 +271,8 @@ struct S_4c66f07b {
     std::uint8_t pad_3c[0x4];
 };
 static_assert(sizeof(S_4c66f07b) == 0x40);
+static_assert(offsetof(S_4c66f07b, m_1141d443) == 0x8);
+static_assert(offsetof(S_4c66f07b, m_112b5803) == 0xa);
 static_assert(offsetof(S_4c66f07b, m_dd86be4c) == 0x10);
 static_assert(offsetof(S_4c66f07b, m_0db758b2) == 0x14);
 static_assert(offsetof(S_4c66f07b, m_47b6d29d) == 0x18);
@@ -247,7 +287,10 @@ static_assert(offsetof(S_4c66f07b, m_e08766ba) == 0x38);
 
 // parser structure 0x7bab4fdf
 struct S_7bab4fdf {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::int32_t m_557759b4;  // enumeration
     std::int32_t m_1423d321;  // enumeration
     std::int32_t m_f6642366;  // enumeration
@@ -256,6 +299,8 @@ struct S_7bab4fdf {
     std::uint32_t m_6e7eff8c;
 };
 static_assert(sizeof(S_7bab4fdf) == 0x28);
+static_assert(offsetof(S_7bab4fdf, m_1141d443) == 0x8);
+static_assert(offsetof(S_7bab4fdf, m_112b5803) == 0xa);
 static_assert(offsetof(S_7bab4fdf, m_557759b4) == 0x10);
 static_assert(offsetof(S_7bab4fdf, m_1423d321) == 0x14);
 static_assert(offsetof(S_7bab4fdf, m_f6642366) == 0x18);
@@ -265,16 +310,24 @@ static_assert(offsetof(S_7bab4fdf, m_6e7eff8c) == 0x24);
 
 // parser structure 0x627aa927
 struct S_627aa927 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::uint32_t m_3301e662;
     std::uint8_t pad_14[0x4];
 };
 static_assert(sizeof(S_627aa927) == 0x18);
+static_assert(offsetof(S_627aa927, m_1141d443) == 0x8);
+static_assert(offsetof(S_627aa927, m_112b5803) == 0xa);
 static_assert(offsetof(S_627aa927, m_3301e662) == 0x10);
 
 // parser structure 0x8715cde9
 struct S_8715cde9 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::int32_t m_18a3fb95;  // enumeration
     std::uint32_t m_f1e7bcb2;
     std::uint32_t m_075cd1c2;
@@ -284,6 +337,8 @@ struct S_8715cde9 {
     std::uint8_t pad_1f[0x1];
 };
 static_assert(sizeof(S_8715cde9) == 0x20);
+static_assert(offsetof(S_8715cde9, m_1141d443) == 0x8);
+static_assert(offsetof(S_8715cde9, m_112b5803) == 0xa);
 static_assert(offsetof(S_8715cde9, m_18a3fb95) == 0x10);
 static_assert(offsetof(S_8715cde9, m_f1e7bcb2) == 0x14);
 static_assert(offsetof(S_8715cde9, m_075cd1c2) == 0x18);
@@ -293,7 +348,10 @@ static_assert(offsetof(S_8715cde9, m_449bfb43) == 0x1e);
 
 // parser structure 0xb397959f
 struct S_b397959f {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::uint32_t m_f8c6acf3;
     std::uint32_t m_e72b7dcd;
     std::uint32_t m_44c0d1e9;
@@ -324,6 +382,8 @@ struct S_b397959f {
     std::uint8_t pad_5f[0x1];
 };
 static_assert(sizeof(S_b397959f) == 0x60);
+static_assert(offsetof(S_b397959f, m_1141d443) == 0x8);
+static_assert(offsetof(S_b397959f, m_112b5803) == 0xa);
 static_assert(offsetof(S_b397959f, m_f8c6acf3) == 0x10);
 static_assert(offsetof(S_b397959f, m_e72b7dcd) == 0x14);
 static_assert(offsetof(S_b397959f, m_44c0d1e9) == 0x18);
@@ -352,7 +412,10 @@ static_assert(offsetof(S_b397959f, m_336b85d4) == 0x5e);
 
 // parser structure 0xd9a56b96
 struct S_d9a56b96 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     S_be7642fb m_fb387d8b;
     S_9179352e m_8f12d59c;
     S_4c66f07b m_e76cda01;
@@ -362,6 +425,8 @@ struct S_d9a56b96 {
     S_b397959f m_cb20b040;
 };
 static_assert(sizeof(S_d9a56b96) == 0x168);
+static_assert(offsetof(S_d9a56b96, m_1141d443) == 0x8);
+static_assert(offsetof(S_d9a56b96, m_112b5803) == 0xa);
 static_assert(offsetof(S_d9a56b96, m_fb387d8b) == 0x10);
 static_assert(offsetof(S_d9a56b96, m_8f12d59c) == 0x28);
 static_assert(offsetof(S_d9a56b96, m_e76cda01) == 0x68);
@@ -372,7 +437,10 @@ static_assert(offsetof(S_d9a56b96, m_cb20b040) == 0x108);
 
 // parser structure 0x66bd68d2
 struct S_66bd68d2 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     bool m_9ac36035;
     bool m_4b6fbf61;
     bool m_218f6616;
@@ -381,6 +449,8 @@ struct S_66bd68d2 {
     std::uint8_t pad_15[0x3];
 };
 static_assert(sizeof(S_66bd68d2) == 0x18);
+static_assert(offsetof(S_66bd68d2, m_1141d443) == 0x8);
+static_assert(offsetof(S_66bd68d2, m_112b5803) == 0xa);
 static_assert(offsetof(S_66bd68d2, m_9ac36035) == 0x10);
 static_assert(offsetof(S_66bd68d2, m_4b6fbf61) == 0x11);
 static_assert(offsetof(S_66bd68d2, m_218f6616) == 0x12);
@@ -389,7 +459,10 @@ static_assert(offsetof(S_66bd68d2, m_9d7325a4) == 0x14);
 
 // parser structure 0x9c3a61be
 struct S_9c3a61be {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::int32_t m_75953d64;  // enumeration
     std::int32_t m_c7fbada1;  // enumeration
     bool m_f1a2e99b;
@@ -402,6 +475,8 @@ struct S_9c3a61be {
     std::uint8_t pad_2c[0x4];
 };
 static_assert(sizeof(S_9c3a61be) == 0x30);
+static_assert(offsetof(S_9c3a61be, m_1141d443) == 0x8);
+static_assert(offsetof(S_9c3a61be, m_112b5803) == 0xa);
 static_assert(offsetof(S_9c3a61be, m_75953d64) == 0x10);
 static_assert(offsetof(S_9c3a61be, m_c7fbada1) == 0x14);
 static_assert(offsetof(S_9c3a61be, m_f1a2e99b) == 0x18);
@@ -412,7 +487,10 @@ static_assert(offsetof(S_9c3a61be, m_6eed84ff) == 0x28);
 
 // parser structure 0x9575a8c8
 struct S_9575a8c8 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::int32_t m_c89952df;  // enumeration
     std::int32_t m_33bc3e71;  // enumeration
     std::int32_t m_00ba555f;  // enumeration
@@ -455,6 +533,8 @@ struct S_9575a8c8 {
     std::uint8_t pad_54[0x4];
 };
 static_assert(sizeof(S_9575a8c8) == 0x58);
+static_assert(offsetof(S_9575a8c8, m_1141d443) == 0x8);
+static_assert(offsetof(S_9575a8c8, m_112b5803) == 0xa);
 static_assert(offsetof(S_9575a8c8, m_c89952df) == 0x10);
 static_assert(offsetof(S_9575a8c8, m_33bc3e71) == 0x14);
 static_assert(offsetof(S_9575a8c8, m_00ba555f) == 0x18);
@@ -507,20 +587,28 @@ static_assert(sizeof(S_0dd1e76f) == 0x10);
 
 // parser structure 0xd21b1559
 struct S_d21b1559 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     bool m_607f9b68;
     bool m_5af09c6e;
     bool m_db7b5ba5;
     std::uint8_t pad_13[0x5];
 };
 static_assert(sizeof(S_d21b1559) == 0x18);
+static_assert(offsetof(S_d21b1559, m_1141d443) == 0x8);
+static_assert(offsetof(S_d21b1559, m_112b5803) == 0xa);
 static_assert(offsetof(S_d21b1559, m_607f9b68) == 0x10);
 static_assert(offsetof(S_d21b1559, m_5af09c6e) == 0x11);
 static_assert(offsetof(S_d21b1559, m_db7b5ba5) == 0x12);
 
 // parser structure 0xa1a150db
 struct Prompts {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     bool m_84e172e6;
     bool m_b16403b2;
     bool m_b1d70014;
@@ -532,6 +620,8 @@ struct Prompts {
     std::uint8_t pad_1e[0x2];
 };
 static_assert(sizeof(Prompts) == 0x20);
+static_assert(offsetof(Prompts, m_1141d443) == 0x8);
+static_assert(offsetof(Prompts, m_112b5803) == 0xa);
 static_assert(offsetof(Prompts, m_84e172e6) == 0x10);
 static_assert(offsetof(Prompts, m_b16403b2) == 0x11);
 static_assert(offsetof(Prompts, m_b1d70014) == 0x12);
@@ -542,7 +632,10 @@ static_assert(offsetof(Prompts, m_7fe79cee) == 0x1d);
 
 // parser structure 0x10451a40
 struct S_10451a40 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     float sharpenIntensity;
     std::uint8_t m_f11f9fe5[0x8];  // parser type 35
     bool m_3e8db8da;
@@ -574,6 +667,8 @@ struct S_10451a40 {
     Prompts prompts;
 };
 static_assert(sizeof(S_10451a40) == 0x148);
+static_assert(offsetof(S_10451a40, m_1141d443) == 0x8);
+static_assert(offsetof(S_10451a40, m_112b5803) == 0xa);
 static_assert(offsetof(S_10451a40, sharpenIntensity) == 0x10);
 static_assert(offsetof(S_10451a40, m_f11f9fe5) == 0x14);
 static_assert(offsetof(S_10451a40, m_3e8db8da) == 0x1c);
@@ -603,18 +698,26 @@ static_assert(offsetof(S_10451a40, prompts) == 0x128);
 
 // parser structure 0xfe4f2965
 struct S_fe4f2965 {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     bool m_074c2278;
     bool m_3854ffe5;
     std::uint8_t pad_12[0x6];
 };
 static_assert(sizeof(S_fe4f2965) == 0x18);
+static_assert(offsetof(S_fe4f2965, m_1141d443) == 0x8);
+static_assert(offsetof(S_fe4f2965, m_112b5803) == 0xa);
 static_assert(offsetof(S_fe4f2965, m_074c2278) == 0x10);
 static_assert(offsetof(S_fe4f2965, m_3854ffe5) == 0x11);
 
 // parser structure 0x8aed294f
 struct S_8aed294f {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     bool m_6293d9ce;
     bool m_e0da9a22;
     std::uint8_t pad_12[0x2];
@@ -631,6 +734,8 @@ struct S_8aed294f {
     S_fe4f2965 m_1b683f81;
 };
 static_assert(sizeof(S_8aed294f) == 0x50);
+static_assert(offsetof(S_8aed294f, m_1141d443) == 0x8);
+static_assert(offsetof(S_8aed294f, m_112b5803) == 0xa);
 static_assert(offsetof(S_8aed294f, m_6293d9ce) == 0x10);
 static_assert(offsetof(S_8aed294f, m_e0da9a22) == 0x11);
 static_assert(offsetof(S_8aed294f, m_b7ab4813) == 0x14);
@@ -662,7 +767,10 @@ static_assert(offsetof(Profile, m_6b34fe60) == 0x3f0);
 
 // parser structure 0x299f3ebe
 struct Graphics {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     bool hdr;
     std::uint8_t pad_11[0x3];
     std::uint32_t m_374da11d;
@@ -696,6 +804,8 @@ struct Graphics {
     std::int32_t waterQuality;  // enumeration
 };
 static_assert(sizeof(Graphics) == 0x80);
+static_assert(offsetof(Graphics, m_1141d443) == 0x8);
+static_assert(offsetof(Graphics, m_112b5803) == 0xa);
 static_assert(offsetof(Graphics, hdr) == 0x10);
 static_assert(offsetof(Graphics, m_374da11d) == 0x14);
 static_assert(offsetof(Graphics, m_a71e6c3f) == 0x18);
@@ -727,7 +837,10 @@ static_assert(offsetof(Graphics, waterQuality) == 0x7c);
 
 // parser structure 0x66dc3753
 struct AdvancedGraphics {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     bool asyncComputeEnabled;
     std::uint8_t pad_11[0x3];
     std::int32_t alphaTransmission;  // enumeration
@@ -823,6 +936,8 @@ struct AdvancedGraphics {
     std::uint8_t pad_144[0x4];
 };
 static_assert(sizeof(AdvancedGraphics) == 0x148);
+static_assert(offsetof(AdvancedGraphics, m_1141d443) == 0x8);
+static_assert(offsetof(AdvancedGraphics, m_112b5803) == 0xa);
 static_assert(offsetof(AdvancedGraphics, asyncComputeEnabled) == 0x10);
 static_assert(offsetof(AdvancedGraphics, alphaTransmission) == 0x14);
 static_assert(offsetof(AdvancedGraphics, bvhQuality) == 0x18);
@@ -924,7 +1039,10 @@ static_assert(offsetof(S_8e5e1907, denominator) == 0x4);
 
 // parser structure 0xea88dc46
 struct Video {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     bool uiOverlay;
     std::uint8_t pad_11[0x3];
     UiResolution uiResolution;
@@ -938,6 +1056,8 @@ struct Video {
     std::uint32_t vSync;
 };
 static_assert(sizeof(Video) == 0x40);
+static_assert(offsetof(Video, m_1141d443) == 0x8);
+static_assert(offsetof(Video, m_112b5803) == 0xa);
 static_assert(offsetof(Video, uiOverlay) == 0x10);
 static_assert(offsetof(Video, uiResolution) == 0x14);
 static_assert(offsetof(Video, m_7c9e4cac) == 0x1c);
@@ -950,13 +1070,18 @@ static_assert(offsetof(Video, vSync) == 0x3c);
 
 // parser structure 0x45fe06e3
 struct Ai {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::int32_t behavior;  // enumeration
     std::int32_t components;  // enumeration
     std::int32_t motion;  // enumeration
     std::int32_t timeslicing;  // enumeration
 };
 static_assert(sizeof(Ai) == 0x20);
+static_assert(offsetof(Ai, m_1141d443) == 0x8);
+static_assert(offsetof(Ai, m_112b5803) == 0xa);
 static_assert(offsetof(Ai, behavior) == 0x10);
 static_assert(offsetof(Ai, components) == 0x14);
 static_assert(offsetof(Ai, motion) == 0x18);
@@ -964,7 +1089,10 @@ static_assert(offsetof(Ai, timeslicing) == 0x1c);
 
 // parser structure 0x2ed2889c
 struct Audio_2ed2889c {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::int32_t voiceBudget;  // enumeration
     std::int32_t ambisonicBudget;  // enumeration
     std::int32_t environmentGroups;  // enumeration
@@ -973,6 +1101,8 @@ struct Audio_2ed2889c {
     std::uint8_t pad_21[0x7];
 };
 static_assert(sizeof(Audio_2ed2889c) == 0x28);
+static_assert(offsetof(Audio_2ed2889c, m_1141d443) == 0x8);
+static_assert(offsetof(Audio_2ed2889c, m_112b5803) == 0xa);
 static_assert(offsetof(Audio_2ed2889c, voiceBudget) == 0x10);
 static_assert(offsetof(Audio_2ed2889c, ambisonicBudget) == 0x14);
 static_assert(offsetof(Audio_2ed2889c, environmentGroups) == 0x18);
@@ -981,21 +1111,31 @@ static_assert(offsetof(Audio_2ed2889c, lowFrequencySoundUpdate) == 0x20);
 
 // parser structure 0x43f0fd02
 struct Population {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::int32_t pedDensity;  // enumeration
     std::int32_t vehicleDensity;  // enumeration
 };
 static_assert(sizeof(Population) == 0x18);
+static_assert(offsetof(Population, m_1141d443) == 0x8);
+static_assert(offsetof(Population, m_112b5803) == 0xa);
 static_assert(offsetof(Population, pedDensity) == 0x10);
 static_assert(offsetof(Population, vehicleDensity) == 0x14);
 
 // parser structure 0xd85bc3ee
 struct Physics {
-    std::uint8_t pad_0[0x10];
+    std::uint8_t pad_0[0x8];
+    std::uint16_t m_1141d443;
+    std::uint16_t m_112b5803;
+    std::uint8_t pad_c[0x4];
     std::int32_t quality;  // enumeration
     std::uint8_t pad_14[0x4];
 };
 static_assert(sizeof(Physics) == 0x18);
+static_assert(offsetof(Physics, m_1141d443) == 0x8);
+static_assert(offsetof(Physics, m_112b5803) == 0xa);
 static_assert(offsetof(Physics, quality) == 0x10);
 
 // parser structure 0xbbade83d
@@ -1033,114 +1173,144 @@ static_assert(offsetof(Block, system) == 0x450);
 
 enum class Kind : std::uint8_t { boolean, u16, i32, u32, f32, enumeration };
 
+// An enumeration's value by its name in the game's settings XML (values without a known name are left out:
+// they are still set by number)
+struct EnumValue {
+    const char* name;
+    std::int32_t value;
+};
+
+inline constexpr EnumValue kEnum_146c36168[] = {{"Default", 0}, {"On", 1}, {"Off", 2}};
+inline constexpr EnumValue kEnum_146c361a8[] = {{"Default", 0}};
+inline constexpr EnumValue kEnum_146c36208[] = {{"None", 3}};
+inline constexpr EnumValue kEnum_146c36248[] = {{"On", 0}, {"Off", 2}};
+inline constexpr EnumValue kEnum_146c36268[] = {{"On", 0}, {"Off", 3}};
+inline constexpr EnumValue kEnum_146c36288[] = {{"On", 0}, {"Off", 2}};
+inline constexpr EnumValue kEnum_146c362c8[] = {{"Small", 0}, {"Default", 1}};
+inline constexpr EnumValue kEnum_146c362e8[] = {{"Normal", 0}, {"Large", 1}};
+inline constexpr EnumValue kEnum_146c36308[] = {{"On", 0}, {"Off", 2}};
+inline constexpr EnumValue kEnum_146c36328[] = {{"On", 0}, {"Off", 2}};
+inline constexpr EnumValue kEnum_146c36348[] = {{"Off", 0}, {"On", 2}};
+inline constexpr EnumValue kEnum_146c36388[] = {{"On", 0}, {"Off", 1}};
+inline constexpr EnumValue kEnum_146c363e8[] = {{"Off", 0}};
+inline constexpr EnumValue kEnum_146c36408[] = {{"Off", 0}};
+inline constexpr EnumValue kEnum_146c392c8[] = {{"Default", 2}};
+inline constexpr EnumValue kEnum_146c57598[] = {{"None", 0}};
+inline constexpr EnumValue kEnum_146c575b8[] = {{"None", 0}};
+inline constexpr EnumValue kEnum_146d70d18[] = {{"Low", 0}, {"Medium", 1}, {"High", 2}, {"Ultra", 3}, {"Custom", 4}, {"Special", 5}};
+
 struct Field {
     const char* path;  // dotted, as in the game's settings XML
     std::uint16_t offset;  // in the block
     Kind kind;
+    const EnumValue* values = nullptr;  // an enumeration's named values
+    std::uint8_t value_count = 0;
 };
 
 inline constexpr Field kFields[] = {
     {"system.graphics.hdr", 0x470, Kind::boolean},
     {"system.graphics.gamma", 0x490, Kind::u32},
-    {"system.graphics.ambientLightingQuality", 0x494, Kind::enumeration},
-    {"system.graphics.directionalShadowQuality", 0x4a0, Kind::enumeration},
+    {"system.graphics.ambientLightingQuality", 0x494, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.directionalShadowQuality", 0x4a0, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.graphics.fsrQuality", 0x4a4, Kind::u32},
-    {"system.graphics.globalIlluminationQuality", 0x4a8, Kind::enumeration},
+    {"system.graphics.globalIlluminationQuality", 0x4a8, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.graphics.graphicsQualityPreset", 0x4ac, Kind::f32},
-    {"system.graphics.hairQuality", 0x4b0, Kind::enumeration},
-    {"system.graphics.lightingQuality", 0x4b4, Kind::enumeration},
-    {"system.graphics.localShadowQuality", 0x4b8, Kind::enumeration},
-    {"system.graphics.mirrorQuality", 0x4bc, Kind::enumeration},
-    {"system.graphics.particleQuality", 0x4c0, Kind::enumeration},
-    {"system.graphics.reflectionQuality", 0x4c4, Kind::enumeration},
-    {"system.graphics.subsurfaceScatterQuality", 0x4c8, Kind::enumeration},
-    {"system.graphics.taa", 0x4cc, Kind::enumeration},
-    {"system.graphics.tessellation", 0x4d0, Kind::enumeration},
-    {"system.graphics.textureQuality", 0x4d4, Kind::enumeration},
-    {"system.graphics.volumetricsQuality", 0x4d8, Kind::enumeration},
-    {"system.graphics.waterQuality", 0x4dc, Kind::enumeration},
+    {"system.graphics.hairQuality", 0x4b0, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.lightingQuality", 0x4b4, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.localShadowQuality", 0x4b8, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.mirrorQuality", 0x4bc, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.particleQuality", 0x4c0, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.reflectionQuality", 0x4c4, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.subsurfaceScatterQuality", 0x4c8, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.taa", 0x4cc, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.tessellation", 0x4d0, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.textureQuality", 0x4d4, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.volumetricsQuality", 0x4d8, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.graphics.waterQuality", 0x4dc, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.asyncComputeEnabled", 0x4f0, Kind::boolean},
-    {"system.advancedGraphics.alphaTransmission", 0x4f4, Kind::enumeration},
-    {"system.advancedGraphics.bvhQuality", 0x4f8, Kind::enumeration},
+    {"system.advancedGraphics.alphaTransmission", 0x4f4, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.bvhQuality", 0x4f8, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.damageModelsEnabled", 0x4fc, Kind::boolean},
-    {"system.advancedGraphics.decalQuality", 0x500, Kind::enumeration},
+    {"system.advancedGraphics.decalQuality", 0x500, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.decorationResolutionShift", 0x504, Kind::i32},
-    {"system.advancedGraphics.deepsurfaceQuality", 0x508, Kind::enumeration},
+    {"system.advancedGraphics.deepsurfaceQuality", 0x508, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.directionalScreenSpaceShadowQuality", 0x50c, Kind::f32},
-    {"system.advancedGraphics.furDisplayQuality", 0x514, Kind::enumeration},
+    {"system.advancedGraphics.furDisplayQuality", 0x514, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.grassLod", 0x518, Kind::f32},
-    {"system.advancedGraphics.hairGpuMemoryBudget", 0x51c, Kind::enumeration},
-    {"system.advancedGraphics.hairSimulationQuality", 0x520, Kind::enumeration},
+    {"system.advancedGraphics.hairGpuMemoryBudget", 0x51c, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.hairSimulationQuality", 0x520, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.lodScale", 0x524, Kind::f32},
     {"system.advancedGraphics.smallCullThreshold", 0x55c, Kind::f32},
     {"system.advancedGraphics.maxTexUpgradesPerFrame", 0x560, Kind::i32},
-    {"system.advancedGraphics.textureStreamingQuality", 0x564, Kind::enumeration},
+    {"system.advancedGraphics.textureStreamingQuality", 0x564, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.lensFlaresScreenResDivExponent", 0x568, Kind::i32},
     {"system.advancedGraphics.motionBlur", 0x56c, Kind::boolean},
     {"system.advancedGraphics.motionBlurLimit", 0x570, Kind::f32},
     {"system.advancedGraphics.motionBlurScale", 0x574, Kind::f32},
-    {"system.advancedGraphics.particleLightingQuality", 0x578, Kind::enumeration},
-    {"system.advancedGraphics.pedMaxTextureQuality", 0x57c, Kind::enumeration},
-    {"system.advancedGraphics.pedPropMaxTextureQuality", 0x580, Kind::enumeration},
-    {"system.advancedGraphics.POMQuality", 0x584, Kind::enumeration},
-    {"system.advancedGraphics.rtDirectionalShadows", 0x588, Kind::enumeration},
-    {"system.advancedGraphics.rtLocalShadows", 0x58c, Kind::enumeration},
+    {"system.advancedGraphics.particleLightingQuality", 0x578, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.pedMaxTextureQuality", 0x57c, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.pedPropMaxTextureQuality", 0x580, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.POMQuality", 0x584, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.rtDirectionalShadows", 0x588, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.rtLocalShadows", 0x58c, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.rtLODLightShadows", 0x590, Kind::boolean},
     {"system.advancedGraphics.rtDynamicShadows", 0x591, Kind::boolean},
     {"system.advancedGraphics.scalingMode", 0x594, Kind::enumeration},
-    {"system.advancedGraphics.scatteringVolumeQuality", 0x598, Kind::enumeration},
-    {"system.advancedGraphics.shadowAlphaShadowQuality", 0x59c, Kind::enumeration},
+    {"system.advancedGraphics.scatteringVolumeQuality", 0x598, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.shadowAlphaShadowQuality", 0x59c, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.shadowAlphaTintedShadows", 0x5a0, Kind::boolean},
-    {"system.advancedGraphics.shadowGrassShadows", 0x5a4, Kind::enumeration},
+    {"system.advancedGraphics.shadowGrassShadows", 0x5a4, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.shadowLongShadows", 0x5a8, Kind::boolean},
     {"system.advancedGraphics.shadowParticleShadows", 0x5a9, Kind::boolean},
-    {"system.advancedGraphics.shadowSoftShadows", 0x5ac, Kind::enumeration},
+    {"system.advancedGraphics.shadowSoftShadows", 0x5ac, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.sharpenEnabled", 0x5b0, Kind::boolean},
     {"system.advancedGraphics.sharpenIntensity", 0x5b4, Kind::f32},
     {"system.advancedGraphics.ssroSampleCount", 0x5b8, Kind::i32},
-    {"system.advancedGraphics.terrainQuality", 0x5bc, Kind::enumeration},
-    {"system.advancedGraphics.terrainShadowQuality", 0x5c0, Kind::enumeration},
+    {"system.advancedGraphics.terrainQuality", 0x5bc, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.terrainShadowQuality", 0x5c0, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.transferQueuesEnabled", 0x5c4, Kind::boolean},
-    {"system.advancedGraphics.treeQuality", 0x5c8, Kind::enumeration},
+    {"system.advancedGraphics.treeQuality", 0x5c8, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.treeTessellationEnabled", 0x5cc, Kind::boolean},
-    {"system.advancedGraphics.imposterQuality", 0x5d0, Kind::enumeration},
+    {"system.advancedGraphics.imposterQuality", 0x5d0, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.vehicleLodBias", 0x5d4, Kind::f32},
-    {"system.advancedGraphics.vehicleMaxTextureQuality", 0x5d8, Kind::enumeration},
+    {"system.advancedGraphics.vehicleMaxTextureQuality", 0x5d8, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.vehicleHDCount", 0x5dc, Kind::i32},
-    {"system.advancedGraphics.volumetricsLightingQuality", 0x5e0, Kind::enumeration},
-    {"system.advancedGraphics.volumetricsRaymarchQuality", 0x5e4, Kind::enumeration},
+    {"system.advancedGraphics.volumetricsLightingQuality", 0x5e0, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.volumetricsRaymarchQuality", 0x5e4, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.volumetricsRaymarchResolutionUnclamped", 0x5e8, Kind::boolean},
-    {"system.advancedGraphics.waterLightingQuality", 0x5ec, Kind::enumeration},
+    {"system.advancedGraphics.waterLightingQuality", 0x5ec, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.waterReflectionResX", 0x5f0, Kind::i32},
     {"system.advancedGraphics.waterReflectionResY", 0x5f4, Kind::i32},
     {"system.advancedGraphics.waterReflectionSSR", 0x5f8, Kind::boolean},
-    {"system.advancedGraphics.waterSimulationQuality", 0x604, Kind::enumeration},
-    {"system.advancedGraphics.waterSurfaceWaveSimQuality", 0x608, Kind::enumeration},
-    {"system.advancedGraphics.waterTessellationQuality", 0x60c, Kind::enumeration},
-    {"system.advancedGraphics.weaponMaxTextureQuality", 0x610, Kind::enumeration},
+    {"system.advancedGraphics.waterSimulationQuality", 0x604, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.waterSurfaceWaveSimQuality", 0x608, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.waterTessellationQuality", 0x60c, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.advancedGraphics.weaponMaxTextureQuality", 0x610, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.worldHeightShadowQuality", 0x614, Kind::f32},
     {"system.advancedGraphics.mapMSAA", 0x618, Kind::boolean},
     {"system.advancedGraphics.vrsEnabled", 0x619, Kind::boolean},
-    {"system.advancedGraphics.timecycleQuality", 0x61c, Kind::enumeration},
+    {"system.advancedGraphics.timecycleQuality", 0x61c, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.advancedGraphics.manualMipBias", 0x620, Kind::f32},
     {"system.video.uiOverlay", 0x638, Kind::boolean},
     {"system.video.uiResolution.width", 0x63c, Kind::u32},
     {"system.video.uiResolution.height", 0x640, Kind::u32},
+    {"system.video.resolutionFullscreen.width", 0x654, Kind::u32},
+    {"system.video.resolutionFullscreen.height", 0x658, Kind::u32},
     {"system.video.tripleBuffered", 0x65c, Kind::boolean},
     {"system.video.frameRateLimit", 0x660, Kind::u32},
     {"system.video.vSync", 0x664, Kind::u32},
-    {"system.ai.behavior", 0x688, Kind::enumeration},
-    {"system.ai.components", 0x68c, Kind::enumeration},
-    {"system.ai.motion", 0x690, Kind::enumeration},
-    {"system.ai.timeslicing", 0x694, Kind::enumeration},
-    {"system.audio.voiceBudget", 0x6a8, Kind::enumeration},
-    {"system.audio.ambisonicBudget", 0x6ac, Kind::enumeration},
-    {"system.audio.environmentGroups", 0x6b0, Kind::enumeration},
-    {"system.audio.environmentMetrics", 0x6b4, Kind::enumeration},
+    {"system.ai.behavior", 0x688, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.ai.components", 0x68c, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.ai.motion", 0x690, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.ai.timeslicing", 0x694, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.audio.voiceBudget", 0x6a8, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.audio.ambisonicBudget", 0x6ac, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.audio.environmentGroups", 0x6b0, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.audio.environmentMetrics", 0x6b4, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
     {"system.audio.lowFrequencySoundUpdate", 0x6b8, Kind::boolean},
-    {"system.population.pedDensity", 0x6d0, Kind::enumeration},
-    {"system.population.vehicleDensity", 0x6d4, Kind::enumeration},
-    {"system.physics.quality", 0x6e8, Kind::enumeration},
+    {"system.population.pedDensity", 0x6d0, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.population.vehicleDensity", 0x6d4, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
+    {"system.physics.quality", 0x6e8, Kind::enumeration, kEnum_146d70d18, sizeof(kEnum_146d70d18) / sizeof(EnumValue)},
 };
 
 }  // namespace rt::title_settings

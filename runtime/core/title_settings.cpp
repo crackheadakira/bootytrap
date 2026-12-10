@@ -1,0 +1,184 @@
+#include "core/title_settings.h"
+
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/log.h"
+#include "core/settings_file.h"
+#include "core/title_settings_block.h"
+#include "os/win32_types.h"
+
+#ifndef _WIN32
+// runtime/host: larp-loader's detour, the displaced bytes checked first
+extern "C" int bt_host_detour(std::uintptr_t target, const std::uint8_t* displaced, std::size_t len, std::uintptr_t hook,
+                              std::uintptr_t* original);
+#endif
+
+namespace rt::title_settings {
+namespace {
+
+// frame_settings_mgr_apply(manager, block, flag): the only writer of the current block (docs/title_settings.md)
+constexpr std::uint32_t kApplyRva = 0x1D70C40;
+constexpr std::uint8_t kApplyEntry[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53};
+
+struct Override {
+    const Field* field;
+    std::uint32_t bits;  // the value as the field stores it (low bytes for a bool or a u16)
+    std::string text;    // as settings.toml wrote it
+};
+
+std::vector<Override> g_overrides;
+using Apply = void(RT_CALLBACK*)(void* manager, void* block, std::uint32_t flag);
+Apply g_apply = nullptr;
+std::atomic<unsigned> g_applies{0};
+
+std::string lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+// A field's settings.toml key: [game] and its path without "system." (the profile part keeps "profile.")
+std::string game_key(std::string_view path) {
+    if (path.substr(0, 7) == "system.") path.remove_prefix(7);
+    return "game." + lower(path);
+}
+
+std::size_t width(Kind k) { return k == Kind::boolean ? 1 : k == Kind::u16 ? 2 : 4; }
+
+// The text as the field's bits; false for a value the field cannot hold
+bool parse(const Field& f, const std::string& text, std::uint32_t& bits) {
+    const char* s = text.c_str();
+    char* end = nullptr;
+    errno = 0;
+    switch (f.kind) {
+        case Kind::boolean: {
+            const std::string t = lower(text);
+            if (t == "1" || t == "on" || t == "true") return bits = 1, true;
+            if (t == "0" || t == "off" || t == "false") return bits = 0, true;
+            return false;
+        }
+        case Kind::u16:
+        case Kind::u32: {
+            const unsigned long long v = std::strtoull(s, &end, 0);
+            const unsigned long long max = f.kind == Kind::u16 ? 0xFFFFull : 0xFFFFFFFFull;
+            if (!*s || *end || errno || v > max || text.front() == '-') return false;
+            return bits = static_cast<std::uint32_t>(v), true;
+        }
+        case Kind::i32: {
+            const long long v = std::strtoll(s, &end, 0);
+            if (!*s || *end || errno || v < INT32_MIN || v > INT32_MAX) return false;
+            return bits = static_cast<std::uint32_t>(static_cast<std::int32_t>(v)), true;
+        }
+        case Kind::f32: {
+            const float v = std::strtof(s, &end);
+            if (!*s || *end || errno) return false;
+            std::memcpy(&bits, &v, 4);
+            return true;
+        }
+        case Kind::enumeration: {
+            const std::string t = lower(text);
+            for (std::uint8_t i = 0; i < f.value_count; ++i)
+                if (lower(f.values[i].name) == t) return bits = static_cast<std::uint32_t>(f.values[i].value), true;
+            const long long v = std::strtoll(s, &end, 0);  // a value without a known name, by number
+            if (!*s || *end || errno || v < INT32_MIN || v > INT32_MAX) return false;
+            return bits = static_cast<std::uint32_t>(static_cast<std::int32_t>(v)), true;
+        }
+    }
+    return false;
+}
+
+std::string describe(const Field& f, std::uint32_t bits) {
+    char buf[64];
+    switch (f.kind) {
+        case Kind::boolean: return (bits & 0xFF) ? "on" : "off";
+        case Kind::u16: std::snprintf(buf, sizeof buf, "%u", bits & 0xFFFF); return buf;
+        case Kind::u32: std::snprintf(buf, sizeof buf, "%u", bits); return buf;
+        case Kind::i32: std::snprintf(buf, sizeof buf, "%d", static_cast<std::int32_t>(bits)); return buf;
+        case Kind::f32: {
+            float v;
+            std::memcpy(&v, &bits, 4);
+            std::snprintf(buf, sizeof buf, "%g", v);
+            return buf;
+        }
+        case Kind::enumeration:
+            for (std::uint8_t i = 0; i < f.value_count; ++i)
+                if (f.values[i].value == static_cast<std::int32_t>(bits)) return f.values[i].name;
+            std::snprintf(buf, sizeof buf, "%d", static_cast<std::int32_t>(bits));
+            return buf;
+    }
+    return "?";
+}
+
+void load() {
+    std::set<std::string> known;
+    for (const Field& f : kFields) {
+        const std::string key = game_key(f.path);
+        known.insert(key);
+        const std::optional<std::string> text = bootytrap::settings_file::value(key);
+        if (!text) continue;
+        std::uint32_t bits = 0;
+        if (!parse(f, *text, bits)) {
+            std::string choices;
+            for (std::uint8_t i = 0; i < f.value_count; ++i) choices += (i ? ", " : " (") + std::string(f.values[i].name);
+            if (!choices.empty()) choices += ")";
+            BT_WARN("title settings", "settings.toml %s = %s: not a value of this field%s, left to the game\n",
+                    key.c_str(), text->c_str(), choices.c_str());
+            continue;
+        }
+        g_overrides.push_back({&f, bits, *text});
+    }
+    // [game] keys that are no field of the block (a typo, or a member the game does not have)
+    for (const auto& [key, text] : bootytrap::settings_file::contents().values)
+        if (key.substr(0, 5) == "game." && !known.count(key))
+            BT_WARN("title settings", "settings.toml %s: no such setting in the title's settings block\n", key.c_str());
+}
+
+void RT_CALLBACK apply_hook(void* manager, void* block, std::uint32_t flag) {
+    auto* b = static_cast<std::uint8_t*>(block);
+    const bool first = g_applies.fetch_add(1, std::memory_order_relaxed) == 0;
+    for (const Override& o : g_overrides) {
+        std::uint8_t* at = b + o.field->offset;
+        if (first) {
+            std::uint32_t was = 0;
+            std::memcpy(&was, at, width(o.field->kind));
+            if (was != o.bits)
+                BT_INFO("title settings", "%s: %s -> %s\n", o.field->path, describe(*o.field, was).c_str(),
+                        describe(*o.field, o.bits).c_str());
+        }
+        std::memcpy(at, &o.bits, width(o.field->kind));
+    }
+    if (first) BT_INFO("title settings", "%zu setting(s) from settings.toml [game] in the title's first settings apply\n",
+                       g_overrides.size());
+    g_apply(manager, block, flag);
+}
+
+}  // namespace
+
+void install(std::uint8_t* base) {
+    load();
+    if (g_overrides.empty()) return;
+#ifdef _WIN32
+    BT_WARN("title settings", "%zu [game] setting(s) not applied: the native runtime only\n", g_overrides.size());
+#else
+    std::uintptr_t original = 0;
+    if (bt_host_detour(reinterpret_cast<std::uintptr_t>(base) + kApplyRva, kApplyEntry, sizeof(kApplyEntry),
+                       reinterpret_cast<std::uintptr_t>(&apply_hook), &original) != 0 ||
+        !original) {
+        BT_ERROR("title settings", "frame_settings_mgr_apply at RVA 0x%x not hooked: %zu [game] setting(s) not applied\n",
+                 kApplyRva, g_overrides.size());
+        return;
+    }
+    g_apply = reinterpret_cast<Apply>(original);
+    BT_INFO("title settings", "%zu [game] setting(s) to apply, hooked frame_settings_mgr_apply\n", g_overrides.size());
+#endif
+}
+
+}  // namespace rt::title_settings
