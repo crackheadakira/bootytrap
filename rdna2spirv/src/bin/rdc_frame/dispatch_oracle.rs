@@ -121,10 +121,36 @@ fn interpret(
     {
         use rdna2spirv::interp::{Config, Run, SharedMemory};
         let mem = std::sync::Arc::new(SharedMemory::default());
-        let mut writes: BTreeSet<u64> = BTreeSet::new();
-        let mut failed = 0u32;
+        // Groups run on every core, each worker taking the next group: they share only thread-safe state (the
+        // sharded memory, the page cells, the touched set), and on the GPU they run concurrently too
+        let writes_all: std::sync::Mutex<BTreeSet<u64>> = Default::default();
+        let failed = std::sync::atomic::AtomicU32::new(0);
+        let next = std::sync::atomic::AtomicU32::new(0);
+        let finished = std::sync::atomic::AtomicU32::new(0);
         let t0 = std::time::Instant::now();
-        for g in 0..groups {
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(groups.max(1) as usize);
+        std::thread::scope(|scope| {
+        // progress: groups done of all, elapsed, and the time left at the rate so far
+        scope.spawn(|| {
+            let mut last = std::time::Instant::now();
+            while finished.load(std::sync::atomic::Ordering::Relaxed) < groups {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if last.elapsed().as_secs() < 5 {
+                    continue;
+                }
+                last = std::time::Instant::now();
+                let done = finished.load(std::sync::atomic::Ordering::Relaxed);
+                let secs = t0.elapsed().as_secs_f64();
+                let left = if done > 0 { secs / done as f64 * (groups - done) as f64 } else { 0.0 };
+                eprintln!("  interpreter: {done} of {groups} groups, {secs:.0} s, about {left:.0} s left");
+            }
+        });
+        for _ in 0..workers {
+        scope.spawn(|| loop {
+            let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if g >= groups {
+                break;
+            }
             let mut cfg = Config::new(size[0] * size[1] * size[2], wave);
             cfg.group = size;
             let (gx, gy) = (cap.groups[0].max(1), cap.groups[1].max(1));
@@ -190,16 +216,24 @@ fn interpret(
             // a group the interpreter cannot finish (an undefined value from a page still missing) is reported and
             // skipped, so the pages the others read are still asked for
             if let Err(e) = run.run() {
-                failed += 1;
-                if failed <= 3 {
+                if failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
                     println!("  group {g}: interpreter: {e}");
                 }
             }
-            for &a in run.writes.borrow().iter() {
-                touched.lock().unwrap().insert(a & !(PAGE - 1));
-                writes.insert(a);
+            {
+                let mut t = touched.lock().unwrap();
+                let mut w = writes_all.lock().unwrap();
+                for &a in run.writes.borrow().iter() {
+                    t.insert(a & !(PAGE - 1));
+                    w.insert(a);
+                }
             }
+            finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
         }
+        });
+        let writes = writes_all.into_inner().unwrap();
+        let failed = failed.into_inner();
         let all = mem.to_map();
         interp_written = writes
             .iter()
