@@ -148,6 +148,12 @@ reflection resolution, lens flare divisor, decoration resolution shift). The tit
 the row maker gives quality rows (0xFF1C2A78), the stepper every other quality row has. `graphics.waterQuality`, which
 nothing reads, is tagged for the Graphics tab too and comes off it (it showed unnamed, its value Custom past its range).
 
+Value names of the quality rows: the row maker writes a value-name list id at row +0x58 (0xFF1C2A78 for the quality
+enum), after the row base has read the kind attribute, so no attribute changes it; the UI layout resolves the id to its
+names (test67: Low 0xD4F738DF, Medium 0x5C989DF7, High 0x9C1CC48D through the text find, nothing for a fourth), and a
+row with another id written there shows that list's names (test70). None of the title's 38 lists of its own enum and
+number rows names Ultra (text 0xA6D3122A never asked), so Ultra stays selectable and shows "n / count".
+
 Rows of ours also answer the help attribute (0x1498D534C, read by the row base 0x1423A4E10 into row +0x20) with a
 text of ours where the setting's effect is known from the code.
 

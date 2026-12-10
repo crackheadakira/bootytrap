@@ -384,7 +384,6 @@ struct AttrObject {
     AttrObject* original;  // the member's own, or null
     std::int32_t tab[2];   // the walk compares both
     std::uint32_t section;
-    std::uint32_t test_kind[2] = {0, 0};  // experiment: a value-name list of the title's for an enum row
 };
 
 // Structure members holding members placed here: the walk does not go into a structure whose own tab attribute names
@@ -414,7 +413,6 @@ void* ours(AttrObject* o, std::uint32_t id) {
     if (id == attr(kAttrSectionRva)) return o->place->tab == kHidden ? nullptr : &o->section;
     if (id == attr(kAttrLabelRva) && o->place->tab != kHidden && !g_label_ids.empty())
         return &g_label_ids[static_cast<std::size_t>(o->place - kPlaces)];
-    if (id == attr(kAttrKindRva) && o->test_kind[0]) return o->test_kind;
     if (id == attr(kAttrKindRva) && o->place->tab != kHidden && o->place->kind)
         return const_cast<std::uint32_t*>(o->place->kind == 1 ? kSliderKind : kStepperKind);
     if (id == attr(kAttrHelpRva) && o->place->tab != kHidden && o->place->help && !g_help_ids.empty())
@@ -609,22 +607,6 @@ bool writable(void* at) {
     return true;
 }
 
-// Experiment (test68): which of the title's value-name lists (kind 2 words of its own rows; enum rows' first) names
-// Ultra. Each enum row of ours gets its own list; every text lookup for a few seconds after the Graphics tab's walk is
-// logged in order. The quality rows' own list (0xFF1C2A78) names Low, Medium, High only (test67)
-constexpr std::uint32_t kTestWords[] = {0x01F18F0F, 0x2231D56F, 0x22B4796A, 0x377A0956, 0x387FF592, 0x56B259DD, 0x5921450D, 0x67DD521E, 0x74E0EBE7, 0x79022C54, 0x98D9A5D9, 0x9CCA8E4E, 0xA24F3F28, 0xC1277862, 0xCCFF35EE, 0xDC45AAB6, 0xE03A1339, 0xEA2FC3CD, 0xEC119C02, 0xF44FCCF6, 0xFE143EC0, 0xFE894D58, 0x022DBDED, 0x0FD5BEC6, 0x1296BFE5, 0x564FFABF, 0x67C0FFBB, 0x7355673D, 0x92C7E766, 0xA3D5AC32, 0xA8A46EE8, 0xADEA1E1F, 0xECADC2AA, 0xF68382E6, 0xAC589E61, 0x2A7224DB, 0x2D89E78A, 0x552216A9, 0x722F4266, 0x7DA3AB3B, 0x87AFA8A7, 0x9151659D, 0xA3310B3A, 0xAD763201, 0xD614855D};
-std::unordered_map<const Place*, std::uint32_t> g_test_words;  // UI thread
-std::atomic<long long> g_text_window_until{0};
-
-std::uint32_t test_word(const Place* place) {
-    if (const auto it = g_test_words.find(place); it != g_test_words.end()) return it->second;
-    const std::size_t n = g_test_words.size();
-    const std::uint32_t w = n < std::size(kTestWords) ? kTestWords[n] : 0;
-    g_test_words[place] = w;
-    BT_INFO("settings menu", "list test: %s gets list 0x%08x\n", place->name, w);
-    return w;
-}
-
 // Diagnostics: every row the walk makes on the Video and Graphics tabs, as the title made it. The row maker
 // (0x1423A1050(reference) -> row) is hooked to catch the row; its fields are read once the walk has finished it (row
 // base 0x1423A4E10: label +0x1C, help +0x20, template +0x34, kind word +0x58; number rows: value, min, max, step from
@@ -730,16 +712,6 @@ std::uint64_t walk_inner(void* context, void** reference, const Place** placed) 
     AttrObject object{&kAttrVtable, place, *description, {static_cast<std::int32_t>(place->tab),
                                                           static_cast<std::int32_t>(place->tab)},
                       place->section};
-    if (place->tab == kGraphicsTab && reinterpret_cast<const std::uint8_t*>(description)[0x1C] == 14) {
-        if (const std::uint32_t w = test_word(place)) {
-            object.test_kind[0] = 2;
-            object.test_kind[1] = w;
-        }
-        g_text_window_until.store(std::chrono::steady_clock::now().time_since_epoch().count() +
-                                      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                          std::chrono::seconds(4)).count(),
-                                  std::memory_order_relaxed);
-    }
     *description = &object;
     const std::uint64_t r = g_walk(context, walked);
     *description = object.original;
@@ -755,13 +727,6 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
     g_made_row = nullptr;
     const Place* placed = nullptr;
     const std::uint64_t r = walk_inner(context, reference, &placed);
-    if (g_made_row && placed) {
-        // the row maker writes the quality list (0xFF1C2A78) at +0x58 after the row base read the kind attribute, so
-        // the test list goes into the made row
-        if (const auto it = g_test_words.find(placed); it != g_test_words.end() && it->second &&
-            *reinterpret_cast<const std::uint32_t*>(static_cast<std::uint8_t*>(g_made_row) + 0x58) == 0xFF1C2A78)
-            *reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(g_made_row) + 0x58) = it->second;
-    }
     if (g_made_row) {
         auto** ctx = static_cast<std::uint8_t**>(context);
         const std::uint8_t* block = ctx[3] + kBlockFromRows;
@@ -1321,11 +1286,6 @@ void* RT_CALLBACK text_find_hook(std::uint64_t* table, std::uint32_t hash, std::
         return const_cast<TextEntry*>(&kSettingsPrompt);
     }
     void* entry = g_text_find(table, hash, exact, handle);
-    if (std::chrono::steady_clock::now().time_since_epoch().count() < g_text_window_until.load(std::memory_order_relaxed)) {
-        static std::atomic<unsigned> logged{0};
-        if (logged.fetch_add(1) < 3000)
-            BT_INFO("settings menu", "list test: text 0x%08x %s\n", hash, entry ? "found" : "missing");
-    }
     if (entry) {
         // which texts the Settings screen finds (how the quality rows name Low, Medium, High)
         if (*reinterpret_cast<void**>(g_base + kSettingsOpenRva)) {
