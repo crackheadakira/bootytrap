@@ -148,15 +148,19 @@ const COPY_ROUNDS: usize = 32;
 /// Each round copies, per selection and target block, the target for the edges from inside that selection, and
 /// structures again; a copy keeps the original's successors, which a later round copies in turn where needed.
 /// `sizes`: each block's instruction count. The last graph is returned, violations and all, when the budget ends.
+/// `joins`: blocks never copied, where lanes from different paths meet and settle the console wave's registers
+/// (emit/joins.rs path_joins): a copy would split them, each copy's merge seeing only its own lanes; route_exits
+/// moves such a block behind a route node instead, where they arrive together
 pub fn structurize_with_copies(
     blocks: usize,
     st: &Structured,
     sizes: &[usize],
+    joins: &HashSet<usize>,
 ) -> Result<Graph, String> {
-    structure_terms(lane_terms(blocks, st)?, sizes)
+    structure_terms(lane_terms(blocks, st)?, sizes, joins)
 }
 
-fn structure_terms(terms: Vec<Term>, sizes: &[usize]) -> Result<Graph, String> {
+fn structure_terms(terms: Vec<Term>, sizes: &[usize], joins: &HashSet<usize>) -> Result<Graph, String> {
     let mut base: Vec<(Origin, Term)> = terms
         .into_iter()
         .enumerate()
@@ -191,6 +195,9 @@ fn structure_terms(terms: Vec<Term>, sizes: &[usize]) -> Result<Graph, String> {
             let Origin::Block(block) = base[tb].0 else {
                 continue;
             };
+            if joins.contains(&block) {
+                continue;
+            }
             if !base[fb].1.succ().contains(&tb) {
                 continue;
             }
@@ -1715,7 +1722,7 @@ mod tests {
             let n = 4 + r.below(40);
             let terms = random_terms(&mut r, n);
             let sizes = vec![1000; n];
-            let Ok(g) = structure_terms(terms.clone(), &sizes) else {
+            let Ok(g) = structure_terms(terms.clone(), &sizes, &HashSet::default()) else {
                 continue;
             };
             total += 1;
@@ -1759,7 +1766,7 @@ mod tests {
             Term::Jump(4),
             Term::Return,
         ];
-        let g = structure_terms(terms.clone(), &[1000; 5]).unwrap();
+        let g = structure_terms(terms.clone(), &[1000; 5], &HashSet::default()).unwrap();
         assert!(violations(&g).is_empty());
         for seed in 0..8 {
             assert_eq!(walk_graph(&g, 5, seed), walk_terms(&terms, seed));
