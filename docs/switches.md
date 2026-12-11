@@ -36,6 +36,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_CAPTURE_STEPS` | str | unset | Pipeline-name parts (comma list): snapshot every step from such a pipeline on |
 | `BOOTYTRAP_CAPTURE_STEPS_PER_LIST` | u64 | `24` | Most step snapshots per list with CAPTURE_STEPS |
 | `BOOTYTRAP_CAPTURE_TEXTURES` | u64 | `0` | A capture also dumps the N largest live title textures (1: 256; 0 off) |
+| `BOOTYTRAP_PSO_RECORD` | flag | `0` | Record every console pipeline description (slots 57/55) and each graphics format variant built, under CAPTURE_DIR/pso (diag/pso_record.h) |
 | `BOOTYTRAP_SNAPSHOT_FIRST` | str | unset | Pipeline-name parts (comma list): target snapshots in the first lists using one |
 | `BOOTYTRAP_SNAPSHOT_LISTS` | u64 | `3` | How many lists SNAPSHOT_FIRST snapshots |
 

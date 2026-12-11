@@ -2,6 +2,7 @@
 #include <mutex>
 #include <set>
 #include "core/log.h"
+#include "diag/pso_record.h"
 #include "os/vm.h"
 #include "d3d12/xs/proxy.h"
 #include "os/text.h"
@@ -716,6 +717,21 @@ HRESULT proxy_create_console_graphics_pipeline(DeviceProxy* self, const void* ra
     const HRESULT hr = create_pipeline(self->real, pc, ms_code, *riid, out);
     rt::d3d12::t_formats_from_targets = false;
     rt::d3d12::t_depth_bounds = false;
+    if (SUCCEEDED(hr) && *out && bootytrap::pso_record::on()) {
+        using bootytrap::pso_record::hex;
+        const auto key = [](const std::uint8_t* code, std::uint64_t size) {
+            return code && size >= 24 ? hex(code, 24) : std::string("-");
+        };
+        const auto name = [](const std::string& n) { return n.empty() ? std::string("-") : n; };
+        char id[32];
+        std::snprintf(id, sizeof(id), "%p", *out);
+        bootytrap::pso_record::write(
+            bootytrap::pso_record::File::console,
+            std::string(id) + "\t" + hex(d.state, d.state_size) + "\t" + hex(d.layout, d.layout_size) + "\t" +
+                key(d.vs, d.vs_size) + "\t" + name(vs_name) + "\t" + hex(d.vs_records, d.vs_records_size) + "\t" +
+                key(d.ps, d.ps_size) + "\t" + name(ps_name) + "\t" + hex(d.ps_records, d.ps_records_size) + "\t" +
+                key(d.ms, d.ms_size) + "\t" + name(ms_name) + "\t" + hex(d.ms_records, d.ms_records_size));
+    }
     if (SUCCEEDED(hr) && *out)
         save_pipeline(*out, pc, elements, names,
                       (ms ? "slot57 ms=" + ms_name : "slot57 vs=" + vs_name) + " ps=" + (ps ? ps_name : std::string("-")),
@@ -864,6 +880,12 @@ HRESULT proxy_create_derived_pipeline(DeviceProxy* self, void* base, std::uint32
     rt::d3d12::t_formats_from_targets = formats_before;
     rt::d3d12::t_depth_bounds = bounds_before;
     rt::d3d12::t_xbox_derived_pso_state = xbox_before;
+    if (SUCCEEDED(hr) && *out && bootytrap::pso_record::on()) {
+        char ids[64];
+        std::snprintf(ids, sizeof(ids), "%p\t%p\t%u", base, *out, count);
+        bootytrap::pso_record::write(bootytrap::pso_record::File::derived,
+                                     std::string(ids) + "\t" + bootytrap::pso_record::hex(records, count * kRecord));
+    }
     if (SUCCEEDED(hr) && *out) {
         char from[64];
         std::snprintf(from, sizeof(from), "slot55 from %p (%u records", base, count);

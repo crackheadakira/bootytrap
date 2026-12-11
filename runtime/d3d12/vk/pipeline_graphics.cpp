@@ -5,6 +5,7 @@
 #include <unordered_set>
 #include "d3d12/vk/device.h"
 #include "diag/pipeline_stats.h"
+#include "diag/pso_record.h"
 #include "os/clock.h"
 
 namespace rt::d3d12 {
@@ -1440,6 +1441,15 @@ VkPipeline PipelineState::format_variant(const std::vector<VkFormat>& colors, Vk
         return pipeline;
     };
     if (const auto it = format_variants_.find(key); it != format_variants_.end()) return remember(it->second);
+    if (bootytrap::pso_record::on()) {
+        std::string colours;
+        for (const VkFormat c : colors) colours += (colours.empty() ? "" : ",") + std::to_string(int(c));
+        char line[192];
+        std::snprintf(line, sizeof(line), "%p\t%s\t%d\t%u\t%d\t%d",
+                      static_cast<void*>(static_cast<ID3D12PipelineState*>(this)),
+                      colours.empty() ? "-" : colours.c_str(), int(depth), unsigned(aspects), int(quad_mask), int(rect));
+        bootytrap::pso_record::write(bootytrap::pso_record::File::variants, line);
+    }
     VkPipeline pipeline = build_formats(colors, depth, aspects, quad_mask, rect);
     if (!pipeline && rect) pipeline = build_formats(colors, depth, aspects, quad_mask);  // as triangles, noted
     if (!pipeline) log_once("a console pipeline could not be built for the bound formats; colour 0", int(colors.empty() ? 0 : colors[0]));

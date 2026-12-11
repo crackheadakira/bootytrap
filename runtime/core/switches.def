@@ -28,6 +28,7 @@ SWITCH(CAPTURE_SERVE, flag, "0", capture, "After a dispatch capture, stay and se
 SWITCH(CAPTURE_STEPS, str, "", capture, "Pipeline-name parts (comma list): snapshot every step from such a pipeline on")
 SWITCH(CAPTURE_STEPS_PER_LIST, u64, "24", capture, "Most step snapshots per list with CAPTURE_STEPS")
 SWITCH(CAPTURE_TEXTURES, u64, "0", capture, "A capture also dumps the N largest live title textures (1: 256; 0 off)")
+SWITCH(PSO_RECORD, flag, "0", capture, "Record every console pipeline description (slots 57/55) and each graphics format variant built, under CAPTURE_DIR/pso (diag/pso_record.h)")
 SWITCH(SNAPSHOT_FIRST, str, "", capture, "Pipeline-name parts (comma list): target snapshots in the first lists using one")
 SWITCH(SNAPSHOT_LISTS, u64, "3", capture, "How many lists SNAPSHOT_FIRST snapshots")
 
