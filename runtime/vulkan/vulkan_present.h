@@ -262,6 +262,7 @@ public:
     // colour textures; others are refused (VK_ERROR_FORMAT_NOT_SUPPORTED). Rectangles outside their range give
     // VK_ERROR_UNKNOWN. vsync and `tear` as for present().
     VkResult present_planes(const PresentPlanes& planes, bool vsync, bool tear = false) {
+        if (submit_timeline::on()) submit_timeline::line("present\t%lld\n", (long long)submit_timeline::now_ns());
         if (planes.count < 1 || planes.count > 2) return VK_ERROR_UNKNOWN;
         if (!(planes.sdr_white_nits > 0.0f) || !std::isfinite(planes.sdr_white_nits)) return VK_ERROR_UNKNOWN;
         if (!(planes.hdr_peak_nits > 0.0f) || !std::isfinite(planes.hdr_peak_nits)) return VK_ERROR_UNKNOWN;
@@ -304,6 +305,7 @@ public:
 
     // Presents a black frame: the swapchain image cleared, nothing read. PresentX with no planes.
     VkResult present_blank(bool vsync, bool tear = false) {
+        if (submit_timeline::on()) submit_timeline::line("present\t%lld\n", (long long)submit_timeline::now_ns());
         return submit(nullptr, ResourceId{}, vsync, nullptr, swapchain_srgb_, tear);
     }
 
