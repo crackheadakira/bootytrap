@@ -63,8 +63,8 @@ constexpr std::uint32_t kGameCpu = 0x7cc4ff, kSubmit = 0xffcf70, kJobs = 0x9bd8f
 
 // Sizes at 1440p and 100% (the design's px); everything scales by the window height and PERF_OVERLAY_SCALE
 constexpr float kWidth = 300, kPad = 12, kBody = 11.5f, kSmall = 10.0f, kBig = 38.0f, kGraph = 84;
-// Fonts are rasterized this much larger than drawn, so they stay crisp scaled up
-constexpr float kOversample = 2.0f;
+// 100% is the design's px times this at 1440p (the design's 300 px read small in the game, test85)
+constexpr float kBase = 1.45f;
 ImFont* g_body = nullptr;
 ImFont* g_bold = nullptr;
 
@@ -297,8 +297,9 @@ float frame_cap_ms() {
 
 ImU32 severity(float ms, float cap) { return rgb(ms <= cap ? kOk : ms <= 2 * cap ? kWarn : kBad); }
 
+// Whole pixels: text at a fractional position is resampled and reads soft
 void text(ImDrawList* d, ImFont* font, float size, ImVec2 at, ImU32 colour, const char* s) {
-    d->AddText(font, size, at, colour, s);
+    d->AddText(font, size, ImVec2(std::round(at.x), std::round(at.y)), colour, s);
 }
 float text_width(ImFont* font, float size, const char* s) {
     return font->CalcTextSizeA(size, FLT_MAX, 0.0f, s).x;
@@ -325,14 +326,16 @@ bool shown() {
 }
 
 void add_fonts(ImFontAtlas& atlas) {
+    // Rasterized at their size at 1440p and 100%, oversampled sideways: drawn near that size they stay sharp
     ImFontConfig config;
     config.FontDataOwnedByAtlas = false;
-    config.OversampleH = config.OversampleV = 1;
-    config.PixelSnapH = false;
+    config.OversampleH = 3;
+    config.OversampleV = 1;
     g_body = atlas.AddFontFromMemoryTTF(const_cast<unsigned char*>(kOverlayFont), int(kOverlayFontSize),
-                                        kBody * kOversample, &config);
+                                        std::round(kBody * kBase), &config);
+    config.OversampleH = 2;
     g_bold = atlas.AddFontFromMemoryTTF(const_cast<unsigned char*>(kOverlayFontBold), int(kOverlayFontBoldSize),
-                                        kBig * kOversample, &config);
+                                        std::round(kBig * kBase), &config);
 #if !defined(_WIN32)
     static std::once_flag started;
     std::call_once(started, [] {
@@ -387,7 +390,7 @@ void draw(const OverlayFrame& frame) {
         const std::int64_t submit = stats::submit_ns.load(std::memory_order_relaxed);
         const std::uint64_t draws = stats::draws.count.load() + stats::mesh_draws.count.load() + stats::indirect_draws.count.load();
         const std::uint64_t lists = stats::execute_lists.count.load();
-        const std::int64_t remaps = stats::named("window.events_remap").load(std::memory_order_relaxed);
+        const std::int64_t remaps = std::int64_t(stats::remaps.count.load());
         if (frames && seconds > 0) {
             g.submit_ms = double(submit - g.submit_at) / 1e6 / double(frames);
             g.draws = double(draws - g.draws_at) / double(frames);
@@ -403,7 +406,8 @@ void draw(const OverlayFrame& frame) {
 
     // ---- placement: a 3x3 grid of corners and edges, scaled with the window height
     const ImGuiIO& io = ImGui::GetIO();
-    const float scale = float(frame.extent.height) / 1440.0f * float(std::clamp<std::uint64_t>(sw::get(sw::PERF_OVERLAY_SCALE), 25, 400)) / 100.0f;
+    const float scale = kBase * float(frame.extent.height) / 1440.0f *
+                        float(std::clamp<std::uint64_t>(sw::get(sw::PERF_OVERLAY_SCALE), 25, 400)) / 100.0f;
     const float opacity = float(std::min<std::uint64_t>(sw::get(sw::PERF_OVERLAY_OPACITY), 100)) / 100.0f;
     const unsigned position = unsigned(std::min<std::uint64_t>(sw::get(sw::PERF_OVERLAY_POSITION), 8));
     const float S = scale, W = kWidth * S, pad = kPad * S, body = kBody * S, small = kSmall * S, big = kBig * S;

@@ -108,6 +108,8 @@ inline FrameHistogram& frame_histogram() {
 
 inline Counter draws, mesh_draws, indirect_draws, dispatches, indirect_dispatches;
 inline Counter execute_lists, present_x, fence_signals, dstorage_requests, dstorage_bytes;
+// The title's page remaps (queue slot 31) that changed a mapping (d3d12/xs/gpu_pages.cpp)
+inline Counter remaps;
 inline std::atomic<std::uint32_t> present_x_thread{0};  // the thread that presented last (main.cpp's hitch watch)
 // Time inside the layer's ExecuteCommandLists (recording and submitting the title's lists), and the thread that
 // called it last, for the performance overlay's "our submission" row (diag/perf_overlay.cpp)

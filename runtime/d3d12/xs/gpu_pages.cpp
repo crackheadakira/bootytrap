@@ -425,7 +425,10 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                     g_gpu_view_events[i].hazard = true;
             }
     }
-    if (mapped || unmapped) g_gpu_view_epoch.fetch_add(1, std::memory_order_release);
+    if (mapped || unmapped) {
+        g_gpu_view_epoch.fetch_add(1, std::memory_order_release);
+        bootytrap::stats::remaps.hit();
+    }
     static std::atomic<int> logged{0}, odd{0};
     if (missing ? odd.fetch_add(1, std::memory_order_relaxed) < 20 : logged.fetch_add(1, std::memory_order_relaxed) < 4)
         BT_INFO("d3d12_xs", "queue slot 31: %llu pages mapped, %llu unmapped, %llu not understood\n",
