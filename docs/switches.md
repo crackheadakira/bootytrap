@@ -237,6 +237,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_NO_FRAME_STATS` | flag | `0` | GetFrameStatisticsX answers none (S_FALSE) |
 | `BOOTYTRAP_OVERLAY` | flag | `1` | Debug overlay drawn into each presented image (0 off); hidden at boot, F1 shows it |
 | `BOOTYTRAP_PERF_OVERLAY` | flag | `1` | Performance overlay drawn into each presented image (0 off); F2 hides and shows it |
+| `BOOTYTRAP_PERF_OVERLAY_MODE` | str | `full` | Performance overlay at start: full, or compact (one row: frame rate, 1% low, CPU and GPU busy); F2 steps full, compact, hidden |
 | `BOOTYTRAP_PERF_OVERLAY_OPACITY` | u64 | `92` | Performance overlay background opacity in percent |
 | `BOOTYTRAP_PERF_OVERLAY_POSITION` | u64 | `2` | Performance overlay corner or edge, 0-8 row by row: 0 top left, 2 top right, 6 bottom left, 8 bottom right |
 | `BOOTYTRAP_PERF_OVERLAY_SCALE` | u64 | `100` | Performance overlay size in percent of its 1440p size (it follows the window height) |

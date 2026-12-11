@@ -315,14 +315,23 @@ bool enabled() {
     return on;
 }
 
+// Full, compact (the frame rate, 1% low and CPU and GPU busy) or hidden; F2 steps through them in that order
+enum class Mode { full, compact, hidden };
+Mode g_mode = Mode::full;
+
 bool shown() {
-    static bool hidden = false;
+    static const bool initial = [] {
+        g_mode = sw::get(sw::PERF_OVERLAY_MODE) == "compact" ? Mode::compact : Mode::full;
+        return true;
+    }();
+    (void)initial;
     if (rt::keys::pressed(rt::keys::Hotkey::perf_overlay)) {
-        hidden = !hidden;
-        BT_INFO("overlay", "performance overlay %s (%s)\n", hidden ? "hidden" : "shown",
+        g_mode = g_mode == Mode::full ? Mode::compact : g_mode == Mode::compact ? Mode::hidden : Mode::full;
+        BT_INFO("overlay", "performance overlay %s (%s)\n",
+                g_mode == Mode::full ? "full" : g_mode == Mode::compact ? "compact" : "hidden",
                 rt::keys::name(rt::keys::Hotkey::perf_overlay));
     }
-    return !hidden;
+    return g_mode != Mode::hidden;
 }
 
 void add_fonts(ImFontAtlas& atlas) {
@@ -414,6 +423,62 @@ void draw(const OverlayFrame& frame) {
     const float row = body * 1.35f, rule = 7 * S;
     const float cap = frame_cap_ms();
     const Sample& s = g.sample;
+    const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+    const float margin = 16 * S;
+    const auto place = [&](float w, float h) {
+        return ImVec2(position % 3 == 0 ? margin : position % 3 == 1 ? (io.DisplaySize.x - w) / 2 : io.DisplaySize.x - w - margin,
+                      position / 3 == 0 ? margin : position / 3 == 1 ? (io.DisplaySize.y - h) / 2 : io.DisplaySize.y - h - margin);
+    };
+    const auto panel = [&](ImDrawList* dl, ImVec2 at, float w, float h) {
+        dl->AddRectFilled(at, ImVec2(at.x + w, at.y + h), rgb(0x0d0f13, opacity), 6 * S);
+        dl->AddRect(at, ImVec2(at.x + w, at.y + h), IM_COL32(255, 255, 255, 20), 6 * S, 0, std::max(1.0f, S));
+    };
+    const int fps = g.avg_ms > 0 ? int(1000.0f / g.avg_ms + 0.5f) : 0;
+
+    // ---- compact: one row, wide and short: the frame rate, 1% low, CPU busy and GPU busy, on one baseline
+    if (g_mode == Mode::compact) {
+        const float num = big * 0.62f;  // the frame rate, bold, at a size the row can hold
+        char f[16], low[16], cpu[16], gpu[16];
+        std::snprintf(f, sizeof(f), "%d", fps);
+        std::snprintf(low, sizeof(low), "%.1f", g.low_ms);
+        std::snprintf(cpu, sizeof(cpu), "%.0f%%", s.cpu_cores / threads * 100.0);
+        if (s.gpu_busy >= 0) std::snprintf(gpu, sizeof(gpu), "%.0f%%", s.gpu_busy);
+        else std::snprintf(gpu, sizeof(gpu), "-");
+        struct Item {
+            ImFont* font;
+            float size;
+            ImU32 colour;
+            const char* text;
+            float after;  // space after it
+        };
+        const float sp = 5 * S, sep = 22 * S;  // a word space; the space around a divider
+        const Item items[] = {
+            {g_bold, num, severity(g.avg_ms, cap), f, sp}, {g_body, body, rgb(kDim), "fps", sep},
+            {g_body, body, rgb(kDim), "1% low", sp},      {g_body, body, rgb(kText), low, sep},
+            {g_body, body, rgb(kDim), "CPU", sp},         {g_body, body, rgb(kText), cpu, sep},
+            {g_body, body, rgb(kDim), "GPU", sp},         {g_body, body, rgb(kText), gpu, 0},
+        };
+        float content = 0;
+        for (const Item& it : items) content += text_width(it.font, it.size, it.text) + it.after;
+        const float H = pad * 1.2f + num * 0.95f, W = content + pad * 2;
+        const ImVec2 at = place(W, H);
+        ImDrawList* d = ImGui::GetForegroundDrawList();
+        panel(d, at, W, H);
+        // a shared baseline: each font's ascent above it
+        const float baseline = at.y + H / 2 + num * 0.36f;
+        float x = at.x + pad;
+        for (const Item& it : items) {
+            const float ascent = it.font->Ascent * it.size / it.font->FontSize;
+            text(d, it.font, it.size, ImVec2(x, baseline - ascent), it.colour, it.text);
+            x += text_width(it.font, it.size, it.text) + it.after;
+            // a thin divider in the middle of each wide gap
+            if (it.after == sep)
+                d->AddLine(ImVec2(std::round(x - sep / 2) + 0.5f, at.y + H * 0.28f),
+                           ImVec2(std::round(x - sep / 2) + 0.5f, at.y + H * 0.72f), IM_COL32(255, 255, 255, 34),
+                           std::max(1.0f, S));
+        }
+        return;
+    }
 
     // the panel's height, from the rows it holds
     const float top_h = 30 * S, graph_h = kGraph * S;
@@ -423,19 +488,16 @@ void draw(const OverlayFrame& frame) {
     const float foot_h = 2 * small * 1.35f;
     const float H = pad + top_h + 8 * S + graph_h + 8 * S + gpu_h + rule * 2 + cpu_h + rule * 2 + stats_h + rule * 2 + foot_h + pad;
 
-    const float margin = 16 * S;
-    const float x0 = position % 3 == 0 ? margin : position % 3 == 1 ? (io.DisplaySize.x - W) / 2 : io.DisplaySize.x - W - margin;
-    const float y0 = position / 3 == 0 ? margin : position / 3 == 1 ? (io.DisplaySize.y - H) / 2 : io.DisplaySize.y - H - margin;
+    const ImVec2 origin = place(W, H);
+    const float x0 = origin.x, y0 = origin.y;
     ImDrawList* d = ImGui::GetForegroundDrawList();
-    d->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + W, y0 + H), rgb(0x0d0f13, opacity), 6 * S);
-    d->AddRect(ImVec2(x0, y0), ImVec2(x0 + W, y0 + H), IM_COL32(255, 255, 255, 20), 6 * S, 0, std::max(1.0f, S));
+    panel(d, origin, W, H);
     const float L = x0 + pad, R = x0 + W - pad;
     float y = y0 + pad;
     char buf[160];
 
     // ---- header: the frame rate left; frame time and 1% low right, both exactly the number's height
     {
-        const int fps = g.avg_ms > 0 ? int(1000.0f / g.avg_ms + 0.5f) : 0;
         std::snprintf(buf, sizeof(buf), "%d", fps);
         const float bigw = text_width(g_bold, big, buf);
         // the digits' cap height is ~0.73 of the font size; place them so their top is the row's top
@@ -529,7 +591,6 @@ void draw(const OverlayFrame& frame) {
     // ---- CPU: busy and cores, then three threads in ms per frame and % of the frame
     {
         text(d, g_body, small, ImVec2(L, y), rgb(kFaint), "CPU");
-        const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
         std::snprintf(buf, sizeof(buf), "%.0f%% busy \xC2\xB7 %.1f cores", s.cpu_cores / threads * 100.0, s.cpu_cores);
         right(d, g_body, small, R, y, rgb(kDim), buf);
         y += small * 1.6f;
