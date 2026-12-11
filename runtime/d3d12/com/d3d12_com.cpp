@@ -393,7 +393,6 @@ public:
     }
 
     bool uses_calibrated_timestamps() const { return clock_.calibrated != nullptr; }
-    VkSemaphore progress() const { return queue_.progress(); }
 
     static CommandQueue* from(IUnknown* object) { return Child::from<CommandQueue>(object); }
 
@@ -658,13 +657,6 @@ HRESULT set_event_on_multiple_fence_completion(bootytrap::VulkanContext& context
     const auto waiter = std::make_shared<FenceWaiter>(event, any ? 1u : count);
     for (UINT i = 0; i < count && !waiter->done(); ++i) objects[i]->notify(values[i], waiter);
     return S_OK;
-}
-
-VkSemaphore queue_progress(const void* queue) {
-    auto* q = static_cast<ID3D12CommandQueue*>(const_cast<void*>(queue));
-    if (ID3D12CommandQueue* real = d3d12_xs::queue_proxy_real_queue(q)) q = real;  // the Xbox-ABI proxy
-    const CommandQueue* cq = CommandQueue::from(q);
-    return cq ? cq->progress() : VK_NULL_HANDLE;
 }
 
 bool queue_uses_calibrated_timestamps(ID3D12CommandQueue* queue) {

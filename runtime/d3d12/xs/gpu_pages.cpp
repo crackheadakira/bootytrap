@@ -341,7 +341,7 @@ void drop_pool_page(std::uint64_t va) {
 // A pool page is the page the title maps at pool_va + index * 64 KiB (it maps the whole pool there at setup), so the
 // GPU-only mapping shows that page's memory.
 void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::uint64_t pool_va,
-                   std::uint32_t pool_pages, std::uint32_t flags, const void* queue) {
+                   std::uint32_t pool_pages, std::uint32_t flags) {
     constexpr std::uint64_t kPage = 0x10000;
     std::lock_guard lock(g_gpu_pages_mutex);
     if (!g_gpu_pages_listening || !g_gpu_pages.backing || !batches) return;
@@ -417,17 +417,12 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
         // A replaced page's events run to the next one recorded (an unbind event can precede its bind)
         static const bool all = sw::get(sw::PAGE_HAZARD_ALL);
         if (all)
-            for (std::size_t i = first_event; i < g_gpu_view_events.size(); ++i) {
-                g_gpu_view_events[i].hazard = true;
-                g_gpu_view_events[i].hazard_queue = queue;
-            }
+            for (std::size_t i = first_event; i < g_gpu_view_events.size(); ++i) g_gpu_view_events[i].hazard = true;
         else
             for (std::size_t k = 0; k < replacing.size(); ++k) {
                 const std::size_t end = k + 1 < replacing.size() ? replacing[k + 1] : g_gpu_view_events.size();
-                for (std::size_t i = replacing[k]; i < end && g_gpu_view_events[i].va == g_gpu_view_events[replacing[k]].va; ++i) {
+                for (std::size_t i = replacing[k]; i < end && g_gpu_view_events[i].va == g_gpu_view_events[replacing[k]].va; ++i)
                     g_gpu_view_events[i].hazard = true;
-                    g_gpu_view_events[i].hazard_queue = queue;
-                }
             }
     }
     if (mapped || unmapped) g_gpu_view_epoch.fetch_add(1, std::memory_order_release);
