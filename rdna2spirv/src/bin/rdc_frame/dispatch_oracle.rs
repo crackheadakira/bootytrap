@@ -4,6 +4,7 @@
 // with the others (docs/oracle_diff.md, "Captured dispatches").
 //
 //   rdc_frame dispatch-oracle <shaders dir> <capture dir> [--index <index.json>] [--dry] [--cpu-only]
+//                             [--list-pages <file>] [--diff-out <file>]
 //                             [--keep-images] [--groups N] [--serve [--release]]
 //
 // Memory: only the 64 KiB pages the interpreter touches over every workgroup are mapped on the GPU sides, the rest of
@@ -20,6 +21,12 @@ use std::path::{Path, PathBuf};
 const PAGE: u64 = 65536;
 const PRT_LO: u64 = 0x40_0000;
 const PRT_HI: u64 = 0x80_0000_0000;
+// The translation on the GPU runs with this heap base (push dwords 32..33; its pages at console VA + GPU_HEAP), and the
+// PRT window reaches GPU_BELOW under console 0: an address the translation computes below the console's memory (test73
+// /75/76: a GatherVBuffer read 176 MiB below the game's heap base faulted) reads 0 there instead of faulting the GPU.
+// Above 4 GiB: RADV refuses replay addresses in the low 4 GiB it keeps for its own 32-bit allocations (test76 dry run)
+const GPU_HEAP: u64 = 64 << 30;
+const GPU_BELOW: u64 = 1 << 30;
 
 struct Range {
     va: u64,
@@ -336,18 +343,36 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
 
     // the T# slots read at fixed offsets: zeroed (32 bytes) on every side
     let slots = meta["table_slots"].as_array().cloned().unwrap_or_default();
-    if !keep_images
-        && slots.iter().any(|s| {
-            s["kind"] == "dynamic"
-                && s["kinds"]
-                    .as_array()
-                    .is_some_and(|k| k.iter().any(|k| k == "tsharp"))
-        })
-    {
-        return Err("T#s read out of a dynamic array: their images are not in the capture (--keep-images to run anyway)"
-            .into());
-    }
     let mut zero: Vec<(u64, u64)> = Vec::new();
+    // A dynamic array that holds T#s (a descriptor heap): every image-typed 32-byte entry of its captured range is
+    // zeroed too, so neither side touches an image. The runtime's heaps hold RADV image descriptors whose addresses
+    // are its own device's (test76: 1,509 of the heap's T#s at 0x8001..0x8003_xxxx_xxxx), where the console code's
+    // image_stores faulted outside the replay's PRT window. Buffer descriptors stay.
+    if !keep_images {
+        for s in &slots {
+            let holds_images = s["kind"] == "dynamic"
+                && s["kinds"].as_array().is_some_and(|k| k.iter().any(|k| k == "tsharp"));
+            let Some(r) = s["sgpr"].as_u64() else { continue };
+            let Some(&base) = sgprs.get(r as usize) else { continue };
+            if !holds_images {
+                continue;
+            }
+            let base = base as u64;
+            let mut zeroed = 0u64;
+            for range in cap.ranges.iter().filter(|x| x.va <= base && base < x.va + x.bytes) {
+                let data = std::fs::read(&range.file).unwrap_or_default();
+                let start = (base - range.va) as usize;
+                for o in (start..data.len().saturating_sub(31)).step_by(32) {
+                    let dword3 = u32::from_le_bytes(data[o + 12..o + 16].try_into().unwrap());
+                    if dword3 >> 28 >= 8 {
+                        zero.push((range.va + o as u64, 32));
+                        zeroed += 1;
+                    }
+                }
+            }
+            println!("  dynamic T# array s{r} at {base:#x}: {zeroed} image descriptors zeroed");
+        }
+    }
     if !keep_images {
         for s in &slots {
             if s["kind"] != "tsharp" {
@@ -411,6 +436,21 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
         }
         cap = read_capture(dir)?;
     };
+    // --list-pages <file>: every page the translation touched, with where its bytes came from (a captured range, or
+    // none: read as 0), to tell memory the dump did not save from addresses that should not be read at all
+    if let Some(out) = opt("--list-pages") {
+        let mut text = String::new();
+        for p in &touched {
+            let src = match pages.get(p) {
+                Some(Some(_)) => region(&cap, *p),
+                Some(None) => "MISSING (read as 0)".to_string(),
+                None => "written only".to_string(),
+            };
+            text += &format!("{p:016x} {src}\n");
+        }
+        std::fs::write(&out, text).map_err(|e| format!("{out}: {e}"))?;
+        println!("pages listed in {out}");
+    }
     // RDC_DISPATCH_DUMP=<file>: every dword the interpreter wrote, "<va hex> <value hex>" a line
     if let Ok(path) = std::env::var("RDC_DISPATCH_DUMP") {
         let text: String = interp_written
@@ -466,14 +506,21 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "gpu")]
     let dev = crate::gpu::Gpu::new()?;
     #[cfg(feature = "gpu")]
-    dev.prt.set(Some((PRT_LO, PRT_HI)));
+    dev.prt.set(Some((GPU_HEAP - GPU_BELOW, PRT_HI + GPU_HEAP)));
+    #[cfg(feature = "gpu")]
+    let gpu_push = {
+        let mut p = push.clone();
+        p[32] = GPU_HEAP as u32;
+        p[33] = (GPU_HEAP >> 32) as u32;
+        p
+    };
     if dry {
         // the translated side's address placement only: nothing bound, nothing submitted
         #[cfg(feature = "gpu")]
         {
             // single-threaded here: the interpreter threads are done
             unsafe { std::env::set_var("RDC_GPU_ADDRESS_DRY", "1") };
-            let r = dev.dispatch(&words, &push, wave, [groups, 1, 1], 0, true, &before, None);
+            let r = dev.dispatch(&words, &gpu_push, wave, [groups, 1, 1], GPU_HEAP.wrapping_neg(), true, &before, None);
             unsafe { std::env::remove_var("RDC_GPU_ADDRESS_DRY") };
             println!("--dry: {}", r.err().unwrap_or_default());
         }
@@ -542,12 +589,12 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
     };
     println!("console code: ran");
 
-    // 3. the translation on the GPU, heap base 0 (console VAs are device addresses)
+    // 3. the translation on the GPU, heap base GPU_HEAP
     #[cfg(not(feature = "gpu"))]
     let translated: Option<BTreeMap<u64, Vec<u8>>> = None;
     #[cfg(feature = "gpu")]
     let translated: Option<BTreeMap<u64, Vec<u8>>> = Some(
-        dev.dispatch(&words, &push, wave, [groups, 1, 1], 0, true, &before, None)?
+        dev.dispatch(&words, &gpu_push, wave, [groups, 1, 1], GPU_HEAP.wrapping_neg(), true, &before, None)?
             .0,
     );
 
@@ -557,6 +604,11 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
     };
     let compare = |label: &str, other: &dyn Fn(u64, usize) -> u32| {
         let (mut written, mut differ, mut shown) = (0u64, 0u64, 0);
+        // of the differing dwords: only the console changed it, only the other side did, or both to different values
+        let (mut console_only, mut other_only, mut both) = (0u64, 0u64, 0u64);
+        // --diff-out <file>: every differing dword, for sorting offline (by resource, by float distance, extra/missing)
+        let mut diff_text = String::new();
+        let diff_out = opt("--diff-out");
         let mut pages_differ: BTreeSet<u64> = BTreeSet::new();
         for &p in before.keys() {
             for k in 0..(PAGE / 4) as usize {
@@ -567,6 +619,15 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
                 written += 1;
                 if c != o {
                     differ += 1;
+                    match (c != i, o != i) {
+                        (true, false) => console_only += 1,
+                        (false, true) => other_only += 1,
+                        _ => both += 1,
+                    }
+                    if diff_out.is_some() {
+                        let va = p + 4 * k as u64;
+                        diff_text += &format!("{va:x} {i:08x} {c:08x} {o:08x} {}\n", region(&cap, va));
+                    }
                     pages_differ.insert(p);
                     if shown < 8 {
                         shown += 1;
@@ -597,6 +658,15 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
             "{label}: {differ} of {written} written dwords differ from the console, in {} pages; {multiset_same} of those pages hold the same 16-byte records in another order",
             pages_differ.len()
         );
+        println!(
+            "{label}: of those, {console_only} only the console wrote, {other_only} only the {label} wrote, {both} both wrote differently"
+        );
+        if let Some(path) = &diff_out {
+            match std::fs::write(format!("{path}.{label}"), &diff_text) {
+                Ok(()) => println!("{label}: differing dwords in {path}.{label}"),
+                Err(e) => println!("{label}: {path}.{label}: {e}"),
+            }
+        }
     };
     compare("interpreter", &|p, k| {
         interp_written
