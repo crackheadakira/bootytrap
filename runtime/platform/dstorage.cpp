@@ -1216,8 +1216,6 @@ private:
             ds_census::note_run(kind, bootytrap::stats::now_ns() - started, e.request.DestinationSize);
         }
         set_pending(-1);
-        if (hr == E_NOTIMPL) bootytrap::stats::ds_unimplemented.hit();
-        else if (FAILED(hr)) bootytrap::stats::ds_failed.hit();
         if (FAILED(hr)) {  // DEBUG: which requests fail
             BT_DEBUG_FIRST(60, "dstorage", "request failed 0x%08lx: options 0x%016llx source %u bytes "
                                    "destination %u bytes intermediate %u\n", static_cast<unsigned long>(hr),
@@ -1430,11 +1428,12 @@ private:
     HRESULT execute_request(const Entry& e, Preread* pre = nullptr) {
         const DSTORAGE_REQUEST& r = e.request;
         const uint64_t o = r.Options.AsUINT64;
-        bootytrap::stats::dstorage_requests.hit();
-        std::int64_t unset = 0;
-        bootytrap::stats::dstorage_first_ns.compare_exchange_strong(unset, bootytrap::stats::now_ns(),
-                                                                    std::memory_order_relaxed);
-        if (e.file) bootytrap::stats::note_file_read(e.file->path().c_str());
+        bootytrap::stats::dstorage_requests.hit_timed();
+        if (!bootytrap::stats::dstorage_first_ns.load(std::memory_order_relaxed)) {
+            std::int64_t unset = 0;
+            bootytrap::stats::dstorage_first_ns.compare_exchange_strong(unset, bootytrap::stats::now_ns(),
+                                                                        std::memory_order_relaxed);
+        }
         bootytrap::stats::dstorage_bytes.hit(r.DestinationSize);
         if (bootytrap::dstorage_trace::on()) {
             bootytrap::dstorage_trace::Record t;
@@ -1451,10 +1450,6 @@ private:
         if (options::source_type(o) != desc_.SourceType) return E_DSTORAGE_INVALID_SOURCE_TYPE;
         if (options::bcpack(o) > DSTORAGE_BCPACK_MODE_BC7) return E_DSTORAGE_INVALID_BCPACK_MODE;
         if (options::swizzle(o) > DSTORAGE_SWIZZLE_MODE_4K_12K_4K_12K) return E_DSTORAGE_INVALID_SWIZZLE_MODE;
-        if (o & (options::kDestinationPages | options::kSourcePages)) bootytrap::stats::ds_pages.hit();
-        if (options::zlib(o)) bootytrap::stats::ds_zlib.hit();
-        else if (options::bcpack(o)) bootytrap::stats::ds_bcpack.hit();
-        else bootytrap::stats::ds_plain.hit();
         if (options::zlib(o) && options::bcpack(o) == 0 && options::swizzle(o) == 0) return execute_zlib_request(e,
                                                                                                                  pre);
         if (!options::zlib(o) && options::bcpack(o) != 0 && options::swizzle(o) == 0)
@@ -1668,7 +1663,6 @@ public:
         std::filesystem::path host;
         if (!rt::fs::resolve_read(path, host, error)) {
             bootytrap::diag::note_file("DStorage OpenFile", path, error, _ReturnAddress());
-            bootytrap::stats::note_file_open(path, error);
             return HRESULT_FROM_WIN32(error ? error : ERROR_FILE_NOT_FOUND);
         }
         File* f = new (std::nothrow) File(rt::os::wstring(path));
@@ -1676,11 +1670,9 @@ public:
         if (!f->open(host, error)) {
             f->Release();
             bootytrap::diag::note_file("DStorage OpenFile", path, error, _ReturnAddress());
-            bootytrap::stats::note_file_open(path, error);
             return HRESULT_FROM_WIN32(error ? error : ERROR_FILE_NOT_FOUND);
         }
         bootytrap::diag::note_file("DStorage OpenFile", path, 0, _ReturnAddress());
-        bootytrap::stats::note_file_open(path, 0);
         *ppv = static_cast<IDStorageFileX*>(f);
         return S_OK;
     }

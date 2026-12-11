@@ -292,7 +292,7 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
     if (SUCCEEDED(hr) && plane && count && plane->Token) device_pacer().note_present(plane->Token);
     {
         const std::int64_t before = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
-        bootytrap::stats::present_x.hit();
+        bootytrap::stats::present_x.hit_timed();
         const std::int64_t at = bootytrap::stats::present_x.last_ns.load(std::memory_order_relaxed);
         bootytrap::stats::frame_histogram().add(before ? at - before : 0, at);
         bootytrap::pe_sampler::note_frame(bootytrap::stats::present_x.count.load(std::memory_order_relaxed));
@@ -310,7 +310,6 @@ HRESULT queue_present_x(ChildProxy* self, std::uint64_t count, std::uint64_t pla
                     at(st::dstorage_requests.last_ns.load()));
         }
     }
-    bootytrap::stats::present_x_last_hr.store(static_cast<std::uint32_t>(hr), std::memory_order_relaxed);
     // A refused frame still shows something (and the debug overlay with it): a blank present.
     if (FAILED(hr)) presentation->PresentX(0, nullptr, reinterpret_cast<const d3d12::XboxPresentParameters*>(params));
     BT_INFO_FIRST(4, "d3d12_xs", "PresentX(%llu) token %llu resources %u first %p -> 0x%08lx\n",

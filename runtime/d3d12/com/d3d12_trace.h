@@ -10,7 +10,6 @@
 #include <utility>
 
 #include "core/log.h"
-#include "core/overlay_stats.h"
 
 namespace rt::d3d12_trace {
 
@@ -41,7 +40,6 @@ inline void note_failure(const char* method, const char* outcome) noexcept {
 
 // Callers supply fixed method names and outcomes only. Keep one ordered record per call across threads.
 inline void record(const char* method, const char* outcome = "called") noexcept {
-    bootytrap::stats::note_call(method, outcome);
     if (!std::strcmp(outcome, "failed") || !std::strcmp(outcome, "unsupported")) note_failure(method, outcome);
     if (!enabled()) return;
     static std::mutex mutex;

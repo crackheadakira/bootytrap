@@ -421,7 +421,8 @@ Mode mode() {
         const char* value = sw::get(sw::LIST_PROBE).c_str();
         if (rt::os::iequals(value, "stop")) return Mode::stop;
         if (rt::os::iequals(value, "off")) return Mode::off;
-        return Mode::log;
+        if (rt::os::iequals(value, "log")) return Mode::log;
+        return Mode::on;
     }();
     return m;
 }
@@ -483,6 +484,9 @@ bool in_trace_window(std::uint64_t total) {
 }
 
 void record(unsigned slot, const Probe* self, const std::uint64_t (&a)[8], const void* caller) {
+    // The default (on): no per-call bookkeeping on the title's recording threads, unless a trace window is set
+    static const bool quiet = mode() == Mode::on && sw::get(sw::LIST_TRACE).empty();
+    if (quiet) return;
     const std::uint64_t n = g_hits[slot].fetch_add(1, std::memory_order_relaxed) + 1;
     const std::uint64_t total = g_total.fetch_add(1, std::memory_order_relaxed) + 1;
     if (in_trace_window(total)) {
@@ -1625,7 +1629,7 @@ HRESULT create(const std::uint32_t* desc, REFIID iid, void** out, ID3D12Device* 
         if (FAILED(hr)) BT_WARN("console list", "%u: no PC list (0x%08lx)", probe->id, static_cast<unsigned long>(hr));
     }
     static std::atomic<bool> registered{false};
-    if (!registered.exchange(true)) std::atexit([] { print_summary("exit"); });
+    if (mode() != Mode::on && !registered.exchange(true)) std::atexit([] { print_summary("exit"); });
     BT_INFO("list-probe", "device slot 73 -> probe list %u (%s, desc %08x %08x %08x %08x)\n",
                  probe->id, iid == kConsoleListIid ? "console list IID" : "IID_ID3D12GraphicsCommandList",
                  probe->desc[0], probe->desc[1], probe->desc[2], probe->desc[3]);

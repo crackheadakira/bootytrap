@@ -24,10 +24,8 @@ inline void VulkanQueue::unheld(const Deferred& op) {
     context_.holds().held_changed(-1);
     if (op.label_wait) {
         context_.holds().label_holds_changed(-1);
-        stats::label_hold_end(op.seq);
     }
     if (!op.compiles.empty()) stats::compile_hold_end(op.seq);
-    --stats::label_holds().operations;
 }
 
 inline void VulkanQueue::retire_pins(std::vector<std::shared_ptr<void>>& pins, std::uint64_t ticket) {
@@ -78,7 +76,6 @@ inline void VulkanQueue::hold(Deferred&& op, bool front, bool counted) {
     if (op.label_wait) {
         label_trace_await(op.label_wait->address, true);
         context_.holds().label_holds_changed(1);
-        stats::label_hold_begin(op.seq, op.label_wait->address, op.label_wait->reference);
     }
     if (!op.compiles.empty() && !front) {
         std::string names;
@@ -89,7 +86,6 @@ inline void VulkanQueue::hold(Deferred&& op, bool front, bool counted) {
         }
         stats::compile_hold_begin(op.seq, std::uint32_t(op.compiles.size()), names);
     }
-    ++stats::label_holds().operations;
     if (front) {  // the rest of a released batch: ahead of what was held behind it, with the waits left to it
         held_.push_front(std::move(op));
         context_.holds().held_changed(1);
@@ -294,11 +290,9 @@ inline void VulkanQueue::report_held_at_teardown() {
         for (const Deferred& op : held_)
             if (op.kind == Deferred::Kind::signal) context_.cancel_fence_waits(op.fence);
         context_.holds().held_changed(-static_cast<std::int64_t>(held_.size()));
-        stats::label_holds().operations -= static_cast<std::int64_t>(held_.size());
         for (const Deferred& op : held_) {
             if (op.label_wait) {
                 context_.holds().label_holds_changed(-1);
-                stats::label_hold_end(op.seq);
             }
             if (!op.compiles.empty()) stats::compile_hold_end(op.seq);
         }

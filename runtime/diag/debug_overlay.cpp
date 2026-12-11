@@ -55,20 +55,6 @@ extern const unsigned int kOverlayFontSize;
 constexpr float kOverlayFontPx = 22.0f;  // the overlay font's size at 1440p
 
 namespace bootytrap {
-namespace {
-
-struct Rates {
-    std::int64_t at_ns = 0;
-    std::unordered_map<const char*, std::uint64_t> calls;
-};
-
-struct Row {
-    const char* method;
-    stats::MethodCount count;
-    double per_second;
-};
-
-}  // namespace
 
 struct DebugOverlay::State {
     bool ready = false;
@@ -88,19 +74,6 @@ struct DebugOverlay::State {
     std::size_t frame_slot = 0;
     std::uint64_t frames = 0;
 
-    // Per-frame deltas of the GPU work counters.
-    std::uint64_t prev_draws = 0, prev_mesh = 0, prev_indirect = 0, prev_dispatch = 0, prev_indirect_dispatch = 0,
-                  prev_lists = 0, prev_calls = 0;
-    std::uint64_t frame_draws = 0, frame_mesh = 0, frame_indirect = 0, frame_dispatch = 0,
-                  frame_indirect_dispatch = 0, frame_lists = 0, frame_calls = 0;
-
-    // Per-second method rates, refreshed twice a second.
-    Rates rates;
-    std::vector<Row> rows;
-    std::int64_t dstorage_prev_bytes = 0;
-    double dstorage_mb_s = 0.0;
-    std::uint64_t calls_prev_total = 0;
-    double calls_per_second = 0.0;
 };
 
 bool DebugOverlay::enabled() {
@@ -211,45 +184,6 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     s.last_ns = now;
     s.frame_ms[s.frame_slot++ % s.frame_ms.size()] = frame_time;
     ++s.frames;
-    auto delta = [](std::uint64_t value, std::uint64_t& prev, std::uint64_t& out) {
-        out = value - prev;
-        prev = value;
-    };
-    delta(stats::draws.count.load(), s.prev_draws, s.frame_draws);
-    delta(stats::mesh_draws.count.load(), s.prev_mesh, s.frame_mesh);
-    delta(stats::indirect_draws.count.load(), s.prev_indirect, s.frame_indirect);
-    delta(stats::dispatches.count.load(), s.prev_dispatch, s.frame_dispatch);
-    delta(stats::indirect_dispatches.count.load(), s.prev_indirect_dispatch, s.frame_indirect_dispatch);
-    delta(stats::execute_lists.count.load(), s.prev_lists, s.frame_lists);
-
-    std::uint64_t total_calls = 0;
-    {
-        stats::Calls& c = stats::calls();
-        std::lock_guard lock(c.mutex);
-        total_calls = c.total;
-        if (now - s.rates.at_ns >= 500'000'000) {
-            const double seconds = s.rates.at_ns ? ms(now - s.rates.at_ns) / 1000.0 : 0.0;
-            s.rows.clear();
-            for (const auto& [method, count] : c.methods) {
-                const auto it = s.rates.calls.find(method);
-                const std::uint64_t before = it == s.rates.calls.end() ? count.calls : it->second;
-                s.rows.push_back({method, count, seconds > 0 ? double(count.calls - before) / seconds : 0.0});
-                s.rates.calls[method] = count.calls;
-            }
-            std::sort(s.rows.begin(), s.rows.end(), [](const Row& a, const Row& b) {
-                return a.per_second != b.per_second ? a.per_second > b.per_second : a.count.calls > b.count.calls;
-            });
-            const std::int64_t bytes = static_cast<std::int64_t>(stats::dstorage_bytes.count.load());
-            if (seconds > 0) {
-                s.dstorage_mb_s = double(bytes - s.dstorage_prev_bytes) / (1024.0 * 1024.0) / seconds;
-                s.calls_per_second = double(total_calls - s.calls_prev_total) / seconds;
-            }
-            s.dstorage_prev_bytes = bytes;
-            s.calls_prev_total = total_calls;
-            s.rates.at_ns = now;
-        }
-    }
-    delta(total_calls, s.prev_calls, s.frame_calls);
 
     float lo = 1e9f, hi = 0;
     const std::size_t filled = static_cast<std::size_t>(std::min<std::uint64_t>(s.frames, s.frame_ms.size()));
@@ -301,21 +235,6 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
                  ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_HorizontalScrollbar);
-
-    const auto since = [&](const stats::Counter& counter) {
-        const std::int64_t last = counter.last_ns.load();
-        return last ? ms(now - last) / 1000.0 : -1.0;
-    };
-    const auto stall_text = [&](const char* label, const stats::Counter& counter) {
-        const double seconds = since(counter);
-        const ImVec4 colour = seconds < 0 ? ImVec4(0.6f, 0.6f, 0.6f, 1) : seconds > 1.0 ? ImVec4(1, 0.35f, 0.3f, 1)
-                                                                                         : ImVec4(0.5f, 1, 0.5f, 1);
-        if (seconds < 0)
-            ImGui::TextColored(colour, "%-18s never", label);
-        else
-            ImGui::TextColored(colour, "%-18s %8llu   %.2fs ago", label,
-                               static_cast<unsigned long long>(counter.count.load()), seconds);
-    };
 
     {  // time since the process started, which is when the title's own boot clock starts too
         const double seconds = rt::os::seconds_since_start();
@@ -377,21 +296,6 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
             ImGui::TextColored(rates[i].ms_per_s > 100 ? ImVec4(1, 0.6f, 0.3f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1),
                                "%7.1f  %s  (longest %.0f ms)", rates[i].ms_per_s, rates[i].name, rates[i].max_ms);
     }
-    if (ImGui::CollapsingHeader("Activity (count, last)", ImGuiTreeNodeFlags_DefaultOpen)) {
-        stall_text("PresentX", stats::present_x);
-        ImGui::SameLine();
-        ImGui::Text("  last 0x%08x", stats::present_x_last_hr.load());
-        stall_text("ExecuteCommandLists", stats::execute_lists);
-        stall_text("Draws", stats::draws);
-        stall_text("Dispatches", stats::dispatches);
-        ImGui::Text("this frame: draws %llu (mesh %llu, indirect %llu), dispatches %llu (indirect %llu), lists %llu",
-                    static_cast<unsigned long long>(s.frame_draws), static_cast<unsigned long long>(s.frame_mesh),
-                    static_cast<unsigned long long>(s.frame_indirect), static_cast<unsigned long long>(s.frame_dispatch),
-                    static_cast<unsigned long long>(s.frame_indirect_dispatch),
-                    static_cast<unsigned long long>(s.frame_lists));
-        ImGui::Text("D3D12 calls %llu total, %.0f/s, %llu this frame", static_cast<unsigned long long>(total_calls),
-                    s.calls_per_second, static_cast<unsigned long long>(s.frame_calls));
-    }
     if (ImGui::CollapsingHeader("Pipelines & compiles", ImGuiTreeNodeFlags_DefaultOpen)) {
         // Compute pipelines compile when a dispatch first needs them and go after minutes unused; the compiled count
         // is the last sweep's (every 30 s).
@@ -401,7 +305,8 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
                     static_cast<long long>(stats::compute_compiled.load()),
                     static_cast<unsigned long long>(stats::compute_evictions.count.load()));
         const double waited = double(stats::compile_wait_ns.load()) / 1e9;
-        const double last_wait = since(stats::compile_waits);
+        const std::int64_t wait_at = stats::compile_waits.last_ns.load();
+        const double last_wait = wait_at ? ms(now - wait_at) / 1000.0 : -1.0;
         const ImVec4 colour = last_wait >= 0 && last_wait < 2.0 ? ImVec4(1, 0.6f, 0.3f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1);
         ImGui::TextColored(colour, "compile waits %llu, %.1f s in all%s",
                            static_cast<unsigned long long>(stats::compile_waits.count.load()), waited,
@@ -454,58 +359,6 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         for (std::size_t i = 0; i < slow.size() && i < 5; ++i)
             ImGui::Text("  %5.1f s  %s  (%.0f s ago)", slow[i].ms / 1000.0, slow[i].name,
                         ms(now - slow[i].start_ns) / 1000.0 - slow[i].ms / 1000.0);
-    }
-    if (ImGui::CollapsingHeader("Queues", ImGuiTreeNodeFlags_DefaultOpen)) {
-        stall_text("Fence signals", stats::fence_signals);
-        ImGui::SameLine();
-        ImGui::Text("  value %llu", static_cast<unsigned long long>(stats::fence_last_value.load()));
-        // Queue work held on the CPU for a console label or a fence; a label hold that lasts is a write that never
-        // came (or one stuck behind a compile pass)
-        stats::LabelHolds& h = stats::label_holds();
-        std::vector<stats::LabelHold> held;
-        {
-            std::lock_guard lock(h.mutex);
-            held.assign(h.held.begin(), h.held.end());
-        }
-        std::sort(held.begin(), held.end(),
-                  [](const stats::LabelHold& a, const stats::LabelHold& b) { return a.since_ns < b.since_ns; });
-        const double oldest = held.empty() ? 0.0 : ms(now - held.front().since_ns) / 1000.0;
-        ImGui::TextColored(oldest > 1.0 ? ImVec4(1, 0.4f, 0.3f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1),
-                           "held operations %lld, on a label %zu%s", (long long)h.operations.load(), held.size(),
-                           held.empty() ? "" : "  (oldest below)");
-        for (std::size_t i = 0; i < held.size() && i < 4; ++i)
-            ImGui::Text("  %6.2f s  label 0x%llx >= 0x%llx", ms(now - held[i].since_ns) / 1000.0,
-                        (unsigned long long)held[i].address, (unsigned long long)held[i].reference);
-        // Batches waiting for their compute pipelines to compile (VulkanQueue::execute holds them instead of compiling
-        // on the title's submission thread); what queues behind them on the same queue waits too
-        stats::CompileHolds& ch = stats::compile_holds();
-        std::vector<stats::CompileHold> compiling;
-        {
-            std::lock_guard lock(ch.mutex);
-            compiling.assign(ch.held.begin(), ch.held.end());
-        }
-        std::sort(compiling.begin(), compiling.end(),
-                  [](const stats::CompileHold& a, const stats::CompileHold& b) { return a.since_ns < b.since_ns; });
-        const double oldest_compile = compiling.empty() ? 0.0 : ms(now - compiling.front().since_ns) / 1000.0;
-        ImGui::TextColored(oldest_compile > 1.0 ? ImVec4(1, 0.6f, 0.3f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1),
-                           "held on pipeline compiles %zu", compiling.size());
-        for (std::size_t i = 0; i < compiling.size() && i < 4; ++i)
-            ImGui::Text("  %6.2f s  %u pipeline(s): %s", ms(now - compiling[i].since_ns) / 1000.0,
-                        compiling[i].pipelines, compiling[i].names);
-    }
-    if (ImGui::CollapsingHeader("Streaming", ImGuiTreeNodeFlags_DefaultOpen)) {
-        stall_text("DirectStorage", stats::dstorage_requests);
-        ImGui::SameLine();
-        ImGui::Text("  %.1f MiB/s", s.dstorage_mb_s);
-        ImGui::Text("plain %llu   zlib %llu   BCPack %llu   into pages %llu",
-                    static_cast<unsigned long long>(stats::ds_plain.count.load()),
-                    static_cast<unsigned long long>(stats::ds_zlib.count.load()),
-                    static_cast<unsigned long long>(stats::ds_bcpack.count.load()),
-                    static_cast<unsigned long long>(stats::ds_pages.count.load()));
-        const std::uint64_t unimplemented = stats::ds_unimplemented.count.load(), failed = stats::ds_failed.count.load();
-        ImGui::TextColored(unimplemented || failed ? ImVec4(1, 0.5f, 0.35f, 1) : ImVec4(0.5f, 1, 0.5f, 1),
-                           "requests not implemented %llu   failed %llu", static_cast<unsigned long long>(unimplemented),
-                           static_cast<unsigned long long>(failed));
     }
     if (ImGui::CollapsingHeader("Memory", ImGuiTreeNodeFlags_DefaultOpen)) {
         // amdgpu's own counts once a second (sysfs through Z:), the layer's by tag every frame (memory_report.h).
@@ -575,80 +428,6 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
                 ImGui::TextUnformatted(text.c_str());
             }
             ImGui::TreePop();
-        }
-    }
-    {
-        stats::Files& files = stats::files();
-        std::array<stats::FileEvent, 16> recent{};
-        std::uint64_t total = 0, reads = 0;
-        {
-            std::lock_guard lock(files.mutex);
-            recent = files.recent;
-            total = files.total;
-            reads = files.reads;
-        }
-        char header[96];
-        std::snprintf(header, sizeof(header), "Files: %llu DirectStorage requests###files", (unsigned long long)reads);
-        if (ImGui::CollapsingHeader(header)) {
-            if (!total) ImGui::TextUnformatted("none yet");
-            for (std::uint64_t i = 0; i < recent.size() && i < total; ++i) {  // newest first
-                const stats::FileEvent& e = recent[(total - 1 - i) % recent.size()];
-                if (e.error)
-                    ImGui::TextColored(ImVec4(1, 0.45f, 0.35f, 1), "-%7.1fs  open  %s  (error %lu)", ms(now - e.ns) / 1000.0,
-                                       e.path, e.error);
-                else if (e.read)
-                    ImGui::Text("-%7.1fs  read  %s  x%llu", ms(now - e.ns) / 1000.0, e.path, (unsigned long long)e.reads);
-                else
-                    ImGui::Text("-%7.1fs  open  %s", ms(now - e.ns) / 1000.0, e.path);
-            }
-        }
-    }
-    if (const std::vector<errors::Kind> kinds = errors::snapshot();
-        ImGui::CollapsingHeader(("Errors: " + std::to_string(kinds.size()) + " kinds###errors").c_str(),
-                                ImGuiTreeNodeFlags_DefaultOpen)) {
-        // What errors.log holds: every kind of warning, refusal and unforwarded call, the newest kind first. Whole
-        // lines in a region of the window's width that scrolls sideways, so a long one does not widen the window.
-        if (kinds.empty()) ImGui::TextUnformatted("none");
-        const std::size_t shown = std::min<std::size_t>(kinds.size(), 20);
-        if (shown) {
-            const float height = ImGui::GetTextLineHeightWithSpacing() * float(shown) + ImGui::GetStyle().ScrollbarSize +
-                                 ImGui::GetStyle().WindowPadding.y;
-            ImGui::BeginChild("errors", ImVec2(0, height), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
-            for (std::size_t i = kinds.size(); i-- > 0 && kinds.size() - i <= 20;) {
-                std::string text = kinds[i].first;
-                if (text.rfind("[rt] ", 0) == 0) text.erase(0, 5);
-                ImGui::TextColored(ImVec4(1, 0.6f, 0.4f, 1), "%7llu  %6.1fs  %s",
-                                   static_cast<unsigned long long>(kinds[i].count), kinds[i].first_s, text.c_str());
-            }
-            ImGui::EndChild();
-        }
-        if (kinds.size() > 20) ImGui::TextDisabled("%zu older kinds in errors.log", kinds.size() - 20);
-    }
-    if (ImGui::CollapsingHeader("Failures", ImGuiTreeNodeFlags_DefaultOpen)) {
-        // Methods with failed or unsupported calls, most first, then the latest such calls.
-        std::vector<const Row*> bad;
-        for (const Row& r : s.rows)
-            if (r.count.failed || r.count.unsupported) bad.push_back(&r);
-        std::sort(bad.begin(), bad.end(), [](const Row* a, const Row* b) {
-            return a->count.failed + a->count.unsupported > b->count.failed + b->count.unsupported;
-        });
-        if (bad.empty()) ImGui::TextUnformatted("none");
-        for (const Row* r : bad)
-            ImGui::TextColored(ImVec4(1, 0.5f, 0.35f, 1), "%6llu failed  %6llu unsupported  %s",
-                               static_cast<unsigned long long>(r->count.failed),
-                               static_cast<unsigned long long>(r->count.unsupported), r->method);
-        std::array<stats::Call, 16> latest{};
-        std::uint64_t latest_total = 0;
-        {
-            stats::Calls& c = stats::calls();
-            std::lock_guard lock(c.mutex);
-            latest = c.failures;
-            latest_total = c.failure_total;
-        }
-        for (std::uint64_t i = 0; i < latest.size() && i < latest_total && i < 8; ++i) {
-            const stats::Call& call = latest[(latest_total - 1 - i) % latest.size()];
-            ImGui::TextColored(ImVec4(0.9f, 0.6f, 0.5f, 1), "  -%7.2fs  %s  %s", ms(now - call.ns) / 1000.0,
-                               call.method ? call.method : "?", call.outcome ? call.outcome : "");
         }
     }
     ImGui::End();

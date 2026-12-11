@@ -104,15 +104,6 @@ def main():
     names = list(dict.fromkeys(list(a.get("counters", {})) + (list(b.get("counters", {})) if two else [])))
     table([(n, get(a, "counters", n), get(b, "counters", n) if two else None) for n in names], two)
 
-    print("failed or unsupported D3D12 calls")
-    names = list(dict.fromkeys(list(a.get("failures", {})) + (list(b.get("failures", {})) if two else [])))
-    rows = []
-    for n in names:
-        fa, fb = get(a, "failures", n), get(b, "failures", n) if two else None
-        total = lambda f: (f["failed"] + f["unsupported"]) if f else None  # noqa: E731
-        rows.append((n, total(fa), total(fb) if two else None))
-    table(rows, two) if rows else print("  none")
-
     print("switches")
     names = list(dict.fromkeys(list(a.get("env", {})) + (list(b.get("env", {})) if two else [])))
     for n in names:

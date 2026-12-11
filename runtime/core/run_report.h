@@ -190,22 +190,6 @@ inline void write_summary(const std::string& path, const char* reason) {
                 first = false;
             }
     }
-    std::fprintf(f, "\n  },\n  \"failures\": {");
-    first = true;
-    {
-        st::Calls& c = st::calls();
-        std::unique_lock lock(c.mutex, std::try_to_lock);
-        if (lock)
-            for (const auto& [method, m] : c.methods) {
-                if (!m.failed && !m.unsupported) continue;
-                std::fprintf(f, "%s\n    ", first ? "" : ",");
-                json_string(f, method);
-                std::fprintf(f, ": {\"calls\": %llu, \"failed\": %llu, \"unsupported\": %llu}",
-                             (unsigned long long)m.calls, (unsigned long long)m.failed,
-                             (unsigned long long)m.unsupported);
-                first = false;
-            }
-    }
     std::fprintf(f, "\n  }\n}\n");
     std::fclose(f);
 }

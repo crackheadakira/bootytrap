@@ -6,7 +6,7 @@
 // capture
 SWITCH(CAPTURE_AT, f64, "", capture, "Seconds after the first present to take one capture, as if F11 were pressed")
 SWITCH(CAPTURE_BUFFERS_MB, u64, "256", capture, "MiB cap on the buffer bytes a capture's step inputs write to files")
-SWITCH(CAPTURE_DIR, str, "", capture, "Root folder for captures, run packages, errors.log, views.log and hang/stall dumps")
+SWITCH(CAPTURE_DIR, str, "", capture, "Root folder for captures, run packages, errors.log and hang/stall dumps")
 SWITCH(CAPTURE_DISPATCH, str, "", capture, "<pipeline prefix>[@N][,...]: Nth such dispatch not run, its inputs saved, then the run ends; a comma list takes each once (dispatch-capture-<k>) and ends after the last")
 SWITCH(CAPTURE_DISPATCH_KEY, flag, "0", capture, "CAPTURE_DISPATCH entries taken in list order, each armed by an F8 press (@N counts from the press)")
 SWITCH(CAPTURE_DRAW_MB, u64, "768", capture, "MiB of readback memory one capture's per-draw target snapshots may take (0 off)")
@@ -224,7 +224,7 @@ SWITCH(FILE_REPLACE, str, "", platform, "<game path>=<host file>[;...]: the game
 SWITCH(GAMERTAG, str, "Player", platform, "Offline user's gamertag (printable ASCII, at most 15 characters)")
 SWITCH(GAME_DIR, str, "", platform, "Game folder for MicrosoftGame.Config (default --game-dir)")
 SWITCH(HANG_WATCHDOG, flag, "0", platform, "Keep the title's hang watchdog (default: its two checks patched out)")
-SWITCH(LIST_PROBE, str, "log", platform, "Xbox command-list probe at slot 73: log, stop (exit at a new slot) or off")
+SWITCH(LIST_PROBE, str, "on", platform, "Xbox command-list probe at slot 73: on (no per-call logging), log (count and log calls), stop (exit at a new slot) or off")
 SWITCH(LOG_GAME_EVENTS, flag, "0", platform, "Log every XGameEventWrite")
 SWITCH(PAD_TEST, str, "", platform, "<type>,<target>,<byte>,...[;...]: pad output commands forwarded every frame (pad_output.h)")
 SWITCH(PACKAGED, flag, "1", platform, "XPackageIsPackagedProcess answer (0 = false)")

@@ -16,10 +16,12 @@ namespace xsd {
 // nothing drawn, which is what the measurement needs; a slot whose result the title uses (a pointer, a count) will
 // still stop it, at a place the log names.
 //
+//   BOOTYTRAP_LIST_PROBE=on     (default) the probe forwards and records nothing per call.
+//   BOOTYTRAP_LIST_PROBE=log    the per-slot counts and log lines below.
 //   BOOTYTRAP_LIST_PROBE=stop   end the process (exit code 0x4C495354, "LIST") at the first call of a slot not seen
 //                             before past IUnknown, after logging it: one new slot per run.
 //   BOOTYTRAP_LIST_PROBE=off    slot 73 goes to the PC method as before.
-// Logged per slot: the first 4 calls, then the 10th, 100th, 1000th, ... A summary of every slot's count is printed
+// Logged per slot (log, stop): the first 4 calls, then the 10th, 100th, 1000th, ... A summary of every slot's count is printed
 // at process exit and every 4096 probe calls. Queue slot 10 (ExecuteCommandLists) drops probes from its array and
 // logs them; with only probes in it, nothing reaches the real queue.
 // The input layout a console pipeline was made with (slot 57/55), for RECTLIST draws (list slot 12).
@@ -132,7 +134,7 @@ std::uint32_t table_count(ID3D12RootSignature* root, UINT parameter);
 
 ID3D12Resource* diag_target(std::uint64_t handle);
 
-enum class Mode { log, stop, off };
+enum class Mode { on, log, stop, off };
 Mode mode();
 bool is_probe(const void* object);
 void format_caller(const void* address, char* out, std::size_t size);

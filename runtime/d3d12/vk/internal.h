@@ -140,31 +140,6 @@ constexpr VkDeviceSize kArenaReserved = 64 * 1024;
 constexpr D3D_SHADER_MODEL kHighestShaderModel = D3D_SHADER_MODEL_6_0;
 constexpr D3D_ROOT_SIGNATURE_VERSION kHighestRootSignatureVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
 
-// DEBUG: every distinct kind of view the title makes (view kind, dimension and format; resource dimension, format,
-// flags and samples; no description), once, in <BOOTYTRAP_CAPTURE_DIR>/views.log; errors.log says which were refused
-template <typename Desc>
-void view_census(const char* kind, ID3D12Resource* resource, const Desc* desc) {
-    if (!resource) return;
-    const D3D12_RESOURCE_DESC rd = resource->GetDesc();
-    char key[200];
-    if (desc)
-        std::snprintf(key, sizeof(key), "%s dimension %d format %d | resource dimension %d format %d flags 0x%x samples %u",
-                      kind, int(desc->ViewDimension), int(desc->Format), int(rd.Dimension), int(rd.Format),
-                      unsigned(rd.Flags), unsigned(rd.SampleDesc.Count));
-    else
-        std::snprintf(key, sizeof(key), "%s no description | resource dimension %d format %d flags 0x%x samples %u",
-                      kind, int(rd.Dimension), int(rd.Format), unsigned(rd.Flags), unsigned(rd.SampleDesc.Count));
-    static std::mutex mutex;
-    static std::set<std::string> seen;
-    static std::FILE* file =
-        sw::is_set(sw::CAPTURE_DIR)
-            ? std::fopen((sw::get(sw::CAPTURE_DIR) + bootytrap::log::kSeparator + "views.log").c_str(), "a")
-            : nullptr;
-    std::lock_guard lock(mutex);
-    if (!file || !seen.insert(key).second) return;
-    std::fprintf(file, "%s\n", key);
-    std::fflush(file);
-}
 void log_once(const char* what, int value);
 void report_subgroup_unavailable(const bootytrap::ShaderEntry& entry, const bootytrap::SubgroupRequest& request,
                                  const bootytrap::SubgroupSizeCaps& caps);

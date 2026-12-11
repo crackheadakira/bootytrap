@@ -14,7 +14,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 |---|---|---|---|
 | `BOOTYTRAP_CAPTURE_AT` | f64 | unset | Seconds after the first present to take one capture, as if F11 were pressed |
 | `BOOTYTRAP_CAPTURE_BUFFERS_MB` | u64 | `256` | MiB cap on the buffer bytes a capture's step inputs write to files |
-| `BOOTYTRAP_CAPTURE_DIR` | str | unset | Root folder for captures, run packages, errors.log, views.log and hang/stall dumps |
+| `BOOTYTRAP_CAPTURE_DIR` | str | unset | Root folder for captures, run packages, errors.log and hang/stall dumps |
 | `BOOTYTRAP_CAPTURE_DISPATCH` | str | unset | <pipeline prefix>[@N][,...]: Nth such dispatch not run, its inputs saved, then the run ends; a comma list takes each once (dispatch-capture-<k>) and ends after the last |
 | `BOOTYTRAP_CAPTURE_DISPATCH_KEY` | flag | `0` | CAPTURE_DISPATCH entries taken in list order, each armed by an F8 press (@N counts from the press) |
 | `BOOTYTRAP_CAPTURE_DRAW_MB` | u64 | `768` | MiB of readback memory one capture's per-draw target snapshots may take (0 off) |
@@ -251,7 +251,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_GAMERTAG` | str | `Player` | Offline user's gamertag (printable ASCII, at most 15 characters) |
 | `BOOTYTRAP_GAME_DIR` | str | unset | Game folder for MicrosoftGame.Config (default --game-dir) |
 | `BOOTYTRAP_HANG_WATCHDOG` | flag | `0` | Keep the title's hang watchdog (default: its two checks patched out) |
-| `BOOTYTRAP_LIST_PROBE` | str | `log` | Xbox command-list probe at slot 73: log, stop (exit at a new slot) or off |
+| `BOOTYTRAP_LIST_PROBE` | str | `on` | Xbox command-list probe at slot 73: on (no per-call logging), log (count and log calls), stop (exit at a new slot) or off |
 | `BOOTYTRAP_LOG_GAME_EVENTS` | flag | `0` | Log every XGameEventWrite |
 | `BOOTYTRAP_PACKAGED` | flag | `1` | XPackageIsPackagedProcess answer (0 = false) |
 | `BOOTYTRAP_PACKAGE_ID` | str | unset | Package identifier of the running game (default the built-in one) |

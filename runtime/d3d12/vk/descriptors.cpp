@@ -1074,7 +1074,6 @@ bootytrap::gfx10::Sampler sampler_descriptor(const D3D12_SAMPLER_DESC& desc, Dev
 void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
                                                       D3D12_CPU_DESCRIPTOR_HANDLE destination) {
     d3d12_trace::record("ID3D12Device::CreateRenderTargetView");
-    view_census("RTV", resource, desc);
     if (!destination.ptr) return;
     bootytrap::TargetView view{};
     bootytrap::ResourceId rid = 0;
@@ -1207,7 +1206,6 @@ void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource* resource, 
 void STDMETHODCALLTYPE Device::CreateDepthStencilView(ID3D12Resource* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                                       D3D12_CPU_DESCRIPTOR_HANDLE destination) {
     d3d12_trace::record("ID3D12Device::CreateDepthStencilView");
-    view_census("DSV", resource, desc);
     if (!destination.ptr) return;
     bootytrap::TargetView view{};
     if (const Resource* r = Resource::from<Resource>(resource)) {
@@ -1287,7 +1285,6 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource* resource
                                                         const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                                         D3D12_CPU_DESCRIPTOR_HANDLE destination) {
     d3d12_trace::record("ID3D12Device::CreateShaderResourceView");
-    view_census("SRV", resource, desc);
     const PlacedWrite mirror{destination.ptr, kDescriptorSize};
     using bootytrap::gfx10::ImageType;
     if (!destination.ptr) return;
@@ -1607,7 +1604,6 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource* resourc
                                                          const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                                          D3D12_CPU_DESCRIPTOR_HANDLE destination) {
     d3d12_trace::record("ID3D12Device::CreateUnorderedAccessView");
-    view_census("UAV", resource, desc);
     const PlacedWrite mirror{destination.ptr, kDescriptorSize};
     if (!destination.ptr) return;
     std::memset(reinterpret_cast<void*>(destination.ptr), 0, kDescriptorSize);

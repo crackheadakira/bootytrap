@@ -156,7 +156,6 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
         d3d12_trace::record(child_trace_name<K>(Slot));  // "called": the real object's result is not inspected
         if constexpr (K == ChildKind::queue && Fwd == kQueueSignal) {
             bootytrap::stats::fence_signals.hit();
-            bootytrap::stats::fence_last_value.store(a2, std::memory_order_relaxed);
         }
         if constexpr (K == ChildKind::queue && Fwd == 10) bootytrap::stats::execute_lists.hit();
         if constexpr (K == ChildKind::queue && (Fwd == kQueueSignal || Fwd == kQueueWait)) a1 = unwrap_object(a1);

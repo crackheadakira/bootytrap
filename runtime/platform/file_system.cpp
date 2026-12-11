@@ -671,7 +671,6 @@ HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_
     if (t.error) {
         note_open_failure("CreateFileW", name, t.error, _ReturnAddress());
         bootytrap::diag::note_file("CreateFileW", name, t.error, _ReturnAddress());
-        bootytrap::stats::note_file_open(name, t.error);
         rt::os::set_last_error(t.error);
         return INVALID_HANDLE_VALUE;
     }
@@ -681,11 +680,9 @@ HANDLE WINAPI create_file_w(LPCWSTR name, DWORD access, DWORD share, LPSECURITY_
         const DWORD error = rt::os::last_error();
         note_open_failure("CreateFileW", name, error, _ReturnAddress());
         bootytrap::diag::note_file("CreateFileW", name, error, _ReturnAddress());
-        bootytrap::stats::note_file_open(name, error);
         rt::os::set_last_error(error);
     } else {
         bootytrap::diag::note_file("CreateFileW", name, 0, _ReturnAddress());
-        bootytrap::stats::note_file_open(name, 0);
     }
     return h;
 }

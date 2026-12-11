@@ -192,7 +192,7 @@ struct DeferredCompile {
         const auto ns = [](auto d) { return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()); };
         ++stats.waits;
         stats.waited_ns += ns(end - start);
-        bootytrap::stats::compile_waits.hit();
+        bootytrap::stats::compile_waits.hit_timed();
         bootytrap::stats::compile_wait_ns += ns(end - start);
         if (ran) {
             ++stats.inline_runs;
