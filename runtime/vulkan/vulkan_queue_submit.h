@@ -107,6 +107,7 @@ inline VulkanQueue::~VulkanQueue() {
         free_events_.insert(free_events_.end(), slot.events.begin(), slot.events.end());
         if (slot.timing) vk.vkDestroyQueryPool(context_.device(), slot.timing, nullptr);
         if (slot.boundary) vk.vkDestroyQueryPool(context_.device(), slot.boundary, nullptr);
+        if (slot.kind_times.pool) vk.vkDestroyQueryPool(context_.device(), slot.kind_times.pool, nullptr);
     }
     for (VkEvent event : free_events_) vk.vkDestroyEvent(context_.device(), event, nullptr);
 }
@@ -128,6 +129,14 @@ inline VulkanQueue::CommandSlot* VulkanQueue::recycle_finished() {
     for (auto& slot : buffers_) {
         if (slot.ticket > done) continue;
         read_timing(slot);
+        if (auto& kt = slot.kind_times; kt.pool && !kt.kinds.empty() && context_.vk.vkGetQueryPoolResults) {
+            std::vector<std::uint64_t> ticks(kt.kinds.size());
+            if (context_.vk.vkGetQueryPoolResults(context_.device(), kt.pool, 0, std::uint32_t(ticks.size()),
+                                                  ticks.size() * sizeof(ticks[0]), ticks.data(), sizeof(ticks[0]),
+                                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                gpu_kinds::note(kt, ticks, context_.timestamp_period());
+            kt.kinds.clear();
+        }
         slot.segments.clear();
         recycle_khr_stages(slot.khr_instances);
         for (VkEvent event : slot.events)

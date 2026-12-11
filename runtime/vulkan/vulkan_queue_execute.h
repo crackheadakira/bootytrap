@@ -798,6 +798,35 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
             gpu_markers::boundary_times = &bt;
         }
     }
+    // The performance overlay's GPU time by kind: a pool big enough for a timestamp at every command and the end
+    slot->kind_times.kinds.clear();
+    slot->kind_times.current = gpu_kinds::kNone;
+    if (gpu_kinds::on() && context_.timestamp_period() > 0) {
+        std::uint32_t need = 2;
+        for (const CommandList* list : lists) need += std::uint32_t(list->commands().size());
+        auto& kt = slot->kind_times;
+        if (need > kt.capacity && kt.pool) {
+            context_.vk.vkDestroyQueryPool(context_.device(), kt.pool, nullptr);
+            kt.pool = VK_NULL_HANDLE;
+            kt.capacity = 0;
+        }
+        if (!kt.pool) {
+            std::uint32_t capacity = 64;
+            while (capacity < need) capacity *= 2;
+            VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            info.queryCount = capacity;
+            if (context_.vk.vkCreateQueryPool(context_.device(), &info, nullptr, &kt.pool) == VK_SUCCESS)
+                kt.capacity = capacity;
+            else
+                kt.pool = VK_NULL_HANDLE;
+        }
+        if (kt.pool) {
+            context_.vk.vkCmdResetQueryPool(command_buffer, kt.pool, 0, kt.capacity);
+            kt.write = context_.vk.vkCmdWriteTimestamp;
+            gpu_kinds::times = &kt;
+        }
+    }
     std::vector<std::function<void()>> tree_completed;
     gpu_markers::tree_completed = &tree_completed;
     for (std::size_t i = 0; i < lists.size(); ++i) {
@@ -811,6 +840,10 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     gpu_markers::tree_completed = nullptr;
     gpu_markers::emitted = nullptr;
     gpu_markers::boundary_times = nullptr;
+    if (gpu_kinds::times) {
+        gpu_kinds::finish(command_buffer, *gpu_kinds::times);
+        gpu_kinds::times = nullptr;
+    }
     close_labels(command_buffer, replay, open_labels);
     // Only flush GPU writes to the host domain when this batch actually wrote to a readback buffer.
     if (wrote_readback) {

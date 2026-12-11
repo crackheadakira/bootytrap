@@ -1,6 +1,7 @@
 // emit(): writes a PreparedList into a command buffer, and replay(), prepare() and emit() together.
 #pragma once
 
+#include "diag/gpu_kinds.h"
 #include "vulkan/replay_barriers.h"
 #include "vulkan/replay_pipelines.h"
 #include "vulkan/replay_functions.h"
@@ -227,6 +228,21 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             (std::holds_alternative<TransitionBarrier>(command) && !p.binding.image);
         if (!memory_only) flush_barrier();
         gpu_markers::reached(command_buffer, marker_slot, std::uint32_t(i));
+        if (gpu_kinds::times) {  // the performance overlay's GPU time by kind: a timestamp where the kind changes
+            std::uint8_t kind = gpu_kinds::kNone;
+            if (std::holds_alternative<Dispatch>(command)) kind = p.pipeline.gpu_kind;
+            else if (const auto* e = std::get_if<ExecuteIndirect>(&command))
+                kind = e->kind == IndirectKind::dispatch ? p.pipeline.gpu_kind : gpu_kinds::raster;
+            else if (std::holds_alternative<Draw>(command)) kind = gpu_kinds::raster;
+            else if (std::holds_alternative<BuildAccelerationStructure>(command) ||
+                     std::holds_alternative<CopyAccelerationStructure>(command) ||
+                     std::holds_alternative<AccelerationStructurePostbuild>(command))
+                kind = gpu_kinds::ray_tracing;
+            else if (!memory_only && !std::holds_alternative<DebugMarker>(command) &&
+                     !std::holds_alternative<Predication>(command))
+                kind = gpu_kinds::other;
+            if (kind != gpu_kinds::kNone) gpu_kinds::mark(command_buffer, kind);
+        }
         if (next_query < prepared.queries.size() && prepared.queries[next_query].command == i) {
             emit_query(prepared, prepared.queries[next_query++], command_buffer, vk, predicate);
             continue;

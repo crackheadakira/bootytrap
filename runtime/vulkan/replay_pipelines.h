@@ -226,6 +226,7 @@ struct ComputePipeline {
     std::uint64_t code_base = 0;
     VkDescriptorSet bindless_set = VK_NULL_HANDLE;  // set 0 of the layout, bound at every dispatch; null: none
     std::uint32_t push_bytes = 144;                 // the layout's push-constant range (kUserDataBytes, ...)
+    std::uint8_t gpu_kind = 0;  // diag/gpu_kinds.h: compute or ray tracing, for the performance overlay
 };
 
 // A graphics pipeline as replay needs it: the formats its attachments must have and which vertex-input slots it

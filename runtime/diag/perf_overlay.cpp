@@ -5,6 +5,7 @@
 #include "core/overlay_stats.h"
 #include "core/switches.h"
 #include "core/title_settings.h"
+#include "diag/gpu_kinds.h"
 #include "memory/memory_report.h"
 #include "os/process.h"
 #include "os/window.h"
@@ -60,6 +61,10 @@ constexpr std::uint32_t kText = 0xe8eaed, kDim = 0x8b929c, kFaint = 0x5a616b;
 constexpr std::uint32_t kOk = 0x4dff9a, kWarn = 0xffb02e, kBad = 0xff4d5e;
 constexpr std::uint32_t kLine = 0x4dff9a, kCap = 0xf4f6f8, kColumn = 0x4a5a70;
 constexpr std::uint32_t kGameCpu = 0x7cc4ff, kSubmit = 0xffcf70, kJobs = 0x9bd8ff;
+// GPU work by kind (gpu_kinds.h order: compute, ray tracing, raster, copies and barriers), then idle
+constexpr std::uint32_t kKindColour[gpu_kinds::kCount] = {0x3d7bf2, 0x5f9cff, 0x2bb8c9, 0x5a7391};
+constexpr std::uint32_t kIdle = 0xff7a2e;
+constexpr int kSegments = gpu_kinds::kCount + 1;
 
 // Sizes at 1440p and 100% (the design's px); everything scales by the window height and PERF_OVERLAY_SCALE
 constexpr float kWidth = 300, kPad = 12, kBody = 11.5f, kSmall = 10.0f, kBig = 38.0f, kGraph = 84;
@@ -276,6 +281,11 @@ struct State {
     float avg_ms = 0, low_ms = 0;
     double submit_ms = 0, draws = 0, submits = 0, remaps_s = 0;
     Sample sample;
+    // each frame's column: GPU work by kind, then idle (ms, adding up to the frame)
+    std::array<std::array<float, kSegments>, kHistory> segments{};
+    std::int64_t kind_last[gpu_kinds::kCount]{}, kind_window[gpu_kinds::kCount]{};
+    double share[gpu_kinds::kCount]{0.45, 0.2, 0.25, 0.1};  // the latest shares of GPU work, kept when none finished
+    double rows[kSegments]{};  // ms per frame over the half second
 };
 State g;
 
@@ -378,7 +388,23 @@ void draw(const OverlayFrame& frame) {
     // ---- this present's frame time, and the numbers twice a second
     const std::int64_t now = stats::now_ns();
     if (g.last_ns) {
-        g.frames[g.slot] = float(double(now - g.last_ns) / 1e6);
+        const float ms = float(double(now - g.last_ns) / 1e6);
+        g.frames[g.slot] = ms;
+        // the GPU work finished since the last present, by kind: its shares split the part of the frame the GPU was
+        // busy (its own busy figure), the rest is idle
+        double delta[gpu_kinds::kCount], sum = 0;
+        for (int k = 0; k < gpu_kinds::kCount; ++k) {
+            const std::int64_t t = gpu_kinds::ns[k].load(std::memory_order_relaxed);
+            delta[k] = double(t - g.kind_last[k]);
+            g.kind_last[k] = t;
+            sum += delta[k];
+        }
+        if (sum > 0)
+            for (int k = 0; k < gpu_kinds::kCount; ++k) g.share[k] = delta[k] / sum;
+        const double busy = g.sample.gpu_busy >= 0 ? std::clamp(g.sample.gpu_busy / 100.0, 0.0, 1.0) : 1.0;
+        auto& seg = g.segments[g.slot];
+        for (int k = 0; k < gpu_kinds::kCount; ++k) seg[k] = float(double(ms) * busy * g.share[k]);
+        seg[gpu_kinds::kCount] = float(double(ms) * (1.0 - busy));
         g.slot = (g.slot + 1) % kHistory;
         g.filled = std::min(g.filled + 1, kHistory);
         ++g.frame_count;
@@ -407,6 +433,20 @@ void draw(const OverlayFrame& frame) {
             g.remaps_s = double(remaps - g.remaps_at) / seconds;
         }
         g.submit_at = submit, g.draws_at = draws, g.lists_at = lists, g.remaps_at = remaps;
+        // the GPU rows: the half second's work by kind, scaled to the busy part of the average frame
+        {
+            double delta[gpu_kinds::kCount], sum = 0;
+            for (int k = 0; k < gpu_kinds::kCount; ++k) {
+                const std::int64_t t = gpu_kinds::ns[k].load(std::memory_order_relaxed);
+                delta[k] = double(t - g.kind_window[k]);
+                g.kind_window[k] = t;
+                sum += delta[k];
+            }
+            const double busy = g.sample.gpu_busy >= 0 ? std::clamp(g.sample.gpu_busy / 100.0, 0.0, 1.0) : 1.0;
+            for (int k = 0; k < gpu_kinds::kCount; ++k)
+                g.rows[k] = double(g.avg_ms) * busy * (sum > 0 ? delta[k] / sum : g.share[k]);
+            g.rows[gpu_kinds::kCount] = double(g.avg_ms) * (1.0 - busy);
+        }
         g.frames_at_numbers = g.frame_count;
         g.numbers_at = now;
         std::lock_guard lock(g_sample_mutex);
@@ -482,7 +522,7 @@ void draw(const OverlayFrame& frame) {
 
     // the panel's height, from the rows it holds
     const float top_h = 30 * S, graph_h = kGraph * S;
-    const float gpu_h = small * 1.6f;
+    const float gpu_h = small * 1.6f + 3 * row;
     const float cpu_h = small * 1.6f + 3 * row;
     const float stats_h = 3 * row;
     const float foot_h = 2 * small * 1.35f;
@@ -530,8 +570,18 @@ void draw(const OverlayFrame& frame) {
         for (std::size_t i = 0; i < n; ++i) {
             const float ms = g.frames[(g.slot + kHistory - n + i) % kHistory];
             const float x = first + float(i) * (bw + gap);
-            // phase 2 splits each column into GPU work and idle; until then one colour
-            d->AddRectFilled(ImVec2(x, ypos(ms)), ImVec2(x + bw, gy + gh), rgb(kColumn, 0.85f));
+            // GPU work by kind from the bottom, idle on top, the parts adding up to the frame
+            const auto& seg = g.segments[(g.slot + kHistory - n + i) % kHistory];
+            float at = 0;
+            for (int k = 0; k < kSegments; ++k) {
+                if (seg[k] <= 0) continue;
+                const float y_low = ypos(at), y_high = ypos(at + seg[k]);
+                at += seg[k];
+                const bool idle = k == gpu_kinds::kCount;
+                d->AddRectFilled(ImVec2(x, y_high), ImVec2(x + bw, y_low),
+                                 rgb(idle ? kIdle : kKindColour[k], idle ? 0.85f : 0.75f));
+            }
+            if (at <= 0) d->AddRectFilled(ImVec2(x, ypos(ms)), ImVec2(x + bw, gy + gh), rgb(kColumn, 0.85f));
             line.push_back(ImVec2(x + bw / 2, ypos(ms)));
         }
         if (line.size() > 1) {
@@ -581,8 +631,27 @@ void draw(const OverlayFrame& frame) {
             x += text_width(g_body, fs, t);
             text(d, g_body, fs, ImVec2(x, y - S), rgb(kDim), w);
         }
-        y += gpu_h;
-        // phase 2/3: the GPU work and idle rows go here
+        y += small * 1.6f;
+        // two to a row: compute and ray tracing, raster and copies, idle
+        struct Item {
+            const char* name;
+            std::uint32_t colour;
+            double ms;
+        };
+        const Item items[] = {{"Compute", kKindColour[0], g.rows[0]}, {"RT", kKindColour[1], g.rows[1]},
+                              {"Raster", kKindColour[2], g.rows[2]},  {"Copies", kKindColour[3], g.rows[3]},
+                              {"Idle", kIdle, g.rows[4]}};
+        const float mid = L + (R - L) / 2, gapx = 10 * S, sq = 8 * S;
+        for (std::size_t i = 0; i < std::size(items); ++i) {
+            const float l = i % 2 ? mid + gapx : L, r = i % 2 ? R : mid - gapx;
+            const float yy = y + float(i / 2) * row;
+            d->AddRectFilled(ImVec2(l, yy + (body - sq) / 2 + S), ImVec2(l + sq, yy + (body + sq) / 2 + S),
+                             rgb(items[i].colour), 2 * S);
+            text(d, g_body, body, ImVec2(l + sq + 6 * S, yy), rgb(kDim), items[i].name);
+            std::snprintf(buf, sizeof(buf), "%.1f", items[i].ms);
+            right(d, g_body, body, r, yy, rgb(kText), buf);
+        }
+        y += 3 * row;
     }
     y += rule;
     d->AddLine(ImVec2(L, y), ImVec2(R, y), IM_COL32(255, 255, 255, 20), std::max(1.0f, S));

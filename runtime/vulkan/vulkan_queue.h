@@ -1,6 +1,7 @@
 // One D3D12 command queue on one VkQueue. Member functions are defined in the vulkan_queue_*.h headers.
 #pragma once
 
+#include "diag/gpu_kinds.h"
 #include "vulkan/vulkan_device_functions.h"
 #include "vulkan/occlusion_resolve.h"
 #include "vulkan/sparse_tiles.h"
@@ -458,6 +459,7 @@ private:
         std::uint32_t tl_lists = 0;
         VkQueryPool boundary = VK_NULL_HANDLE;  // BOOTYTRAP_GPU_TIME=draws: a timestamp per command boundary
         gpu_markers::BoundaryTimes boundary_times;
+        gpu_kinds::Times kind_times;  // the performance overlay's GPU time by kind (diag/gpu_kinds.h)
     };
 
     static bool gpu_time_on();

@@ -1,4 +1,5 @@
 // Pipeline state: D3D12 -> Vulkan state, cached PSO keys, stream parsing, the compile pool, compute pipelines.
+#include "diag/gpu_kinds.h"
 #include "d3d12/vk/device.h"
 #include "diag/pipeline_stats.h"
 #include "os/clock.h"
@@ -697,6 +698,7 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
         pipeline_.bindless_set = device_.bindless->set();
     }
     pipeline_.push_bytes = entry->thread_limit ? bootytrap::kThreadLimitUserDataBytes : bootytrap::kUserDataBytes;
+    pipeline_.gpu_kind = bootytrap::gpu_kinds::classify(entry->name, entry->label);
     pipeline_.layout = shared_pipeline_layout(dev, vk.vkCreatePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, set0_layout,
                                               pipeline_.push_bytes);
     if (!pipeline_.layout) return E_FAIL;
