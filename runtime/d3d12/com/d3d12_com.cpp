@@ -1,3 +1,5 @@
+#include "core/overlay_stats.h"
+#include "os/process.h"
 #include "os/handle.h"
 #include "d3d12/com/com_internal.h"
 #include "os/clock.h"
@@ -224,6 +226,8 @@ public:
 
     void STDMETHODCALLTYPE ExecuteCommandLists(UINT count, ID3D12CommandList* const* lists) override {
         constexpr auto method = "ID3D12CommandQueue::ExecuteCommandLists";
+        const bootytrap::stats::SubmitTimer timed;
+        bootytrap::stats::submit_thread.store(rt::os::thread_id(), std::memory_order_relaxed);
         std::lock_guard lock(mutex_);
         std::vector<const bootytrap::CommandList*> recorded;
         std::vector<const GraphicsCommandList*> graphics;

@@ -73,6 +73,13 @@ struct Override {
 };
 
 std::vector<Override> g_overrides;
+
+// The frame pacing settings as the game holds them, for the performance overlay's target (frame_rate_limit, vsync)
+std::atomic<std::uint32_t> g_frame_rate_limit{0}, g_vsync{0};
+void note_pacing(const Block& b) {
+    g_frame_rate_limit.store(b.system.video.frameRateLimit, std::memory_order_relaxed);
+    g_vsync.store(b.system.video.vSync, std::memory_order_relaxed);
+}
 using Apply = void(RT_CALLBACK*)(void* manager, void* block, std::uint32_t flag);
 Apply g_apply = nullptr;
 using Set = void(RT_CALLBACK*)(void* manager, void* block);
@@ -260,6 +267,7 @@ void RT_CALLBACK apply_hook(void* manager, void* block, std::uint32_t flag) {
     }
     ui_plane_policy(*static_cast<Block*>(block));
     g_apply(manager, block, flag);
+    note_pacing(*static_cast<const Block*>(block));
 }
 
 // The value as TOML text for settings.toml
@@ -296,11 +304,15 @@ void RT_CALLBACK set_hook(void* manager, void* block) {
     }
     if (!changed.empty()) bootytrap::settings_file::write_values("game", changed);
     g_set(manager, block);
+    note_pacing(*static_cast<const Block*>(block));
 }
 
 }  // namespace
 
 bool ui_plane() { return g_ui_plane.load(std::memory_order_relaxed); }
+
+std::uint32_t frame_rate_limit() { return g_frame_rate_limit.load(std::memory_order_relaxed); }
+std::uint32_t vsync() { return g_vsync.load(std::memory_order_relaxed); }
 
 void install(std::uint8_t* base) {
     load();

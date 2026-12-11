@@ -30,6 +30,7 @@
 #include "vulkan/vulkan_memory.h"
 #include "vulkan/vulkan_present_compose.h"
 #include "diag/debug_overlay.h"
+#include "diag/perf_overlay.h"
 
 // Use the original EXT spellings. They are aliases of the promoted KHR types and are available in older headers.
 #if defined(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) && defined(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
@@ -926,12 +927,15 @@ private:
     // the presentation engine.
     void finish_image(VkCommandBuffer commands, std::uint32_t image) {
 #ifdef BOOTYTRAP_DEBUG_OVERLAY
-        if (DebugOverlay::enabled() && DebugOverlay::shown()) {
+        // Both read their hotkeys every present (they take its latched presses), shown or not
+        const bool debug = DebugOverlay::enabled() && DebugOverlay::shown();
+        const bool perf = perf_overlay::enabled() && perf_overlay::shown();
+        if (debug || perf) {
             const OverlayDevice device{instance_, physical_, context_.device(), queue_family_, queue_,
                                        get_instance_, vkGetDeviceProcAddr_, &context_.submit_mutex()};
             const OverlayFrame frame{images_[image], format_, extent_, std::uint32_t(images_.size()),
                                      presented_.load(), hdr_active_, swapchains_made_};
-            overlay_.draw(device, commands, frame);
+            overlay_.draw(device, commands, frame, debug, perf);
         }
 #endif
         const ReplayFunctions& fn = context_.replay_;

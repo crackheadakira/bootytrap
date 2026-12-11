@@ -1,4 +1,5 @@
 #include "diag/debug_overlay.h"
+#include "diag/perf_overlay.h"
 #include "os/window.h"
 
 #include "core/overlay_stats.h"
@@ -70,9 +71,6 @@ struct DebugOverlay::State {
     std::uint64_t swapchain = 0;
 
     std::int64_t last_ns = 0;
-    std::array<float, 240> frame_ms{};
-    std::size_t frame_slot = 0;
-    std::uint64_t frames = 0;
 
 };
 
@@ -82,7 +80,7 @@ bool DebugOverlay::enabled() {
 }
 
 bool DebugOverlay::shown() {
-    static bool hidden = false;
+    static bool hidden = true;
     if (rt::keys::pressed(rt::keys::Hotkey::overlay)) {
         hidden = !hidden;
         BT_INFO("overlay", "%s (%s)\n", hidden ? "hidden" : "shown", rt::keys::name(rt::keys::Hotkey::overlay));
@@ -91,7 +89,8 @@ bool DebugOverlay::shown() {
     return !hidden;
 }
 
-void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, const OverlayFrame& frame) {
+void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, const OverlayFrame& frame, bool debug,
+                        bool perf) {
     if (!state_) state_ = new State;
     State& s = *state_;
     if (s.failed || !frame.image || frame.extent.width == 0 || frame.extent.height == 0) return;
@@ -124,7 +123,9 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
             if (!io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kOverlayFont), int(kOverlayFontSize),
                                                 kOverlayFontPx, &config))
                 io.Fonts->AddFontDefault();
+            perf_overlay::add_fonts(*io.Fonts);
         }
+        perf_overlay::set_device(device.instance, device.physical, device.get_instance_proc);
         if (!ImGui_ImplVulkan_LoadFunctions(load, const_cast<OverlayDevice*>(&device))) {
             BT_WARN("overlay", "ImGui could not load its Vulkan functions, overlay off\n");
             s.failed = true;
@@ -156,7 +157,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         }
         s.last_ns = stats::now_ns();
         s.ready = true;
-        BT_INFO("overlay", "on (BOOTYTRAP_OVERLAY=0 turns it off)\n");
+        BT_INFO("overlay", "on: performance overlay (F2), debug window (F1, hidden at boot)\n");
     }
     if (frame.format != s.format) return;  // the pipeline was made for the first swapchain's format
 
@@ -182,25 +183,6 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     const std::int64_t now = stats::now_ns();
     const float frame_time = static_cast<float>(ms(now - s.last_ns));
     s.last_ns = now;
-    s.frame_ms[s.frame_slot++ % s.frame_ms.size()] = frame_time;
-    ++s.frames;
-
-    float lo = 1e9f, hi = 0;
-    const std::size_t filled = static_cast<std::size_t>(std::min<std::uint64_t>(s.frames, s.frame_ms.size()));
-    for (std::size_t i = 0; i < filled; ++i) {
-        lo = std::min(lo, s.frame_ms[i]);
-        hi = std::max(hi, s.frame_ms[i]);
-    }
-    // FPS over the newest ~0.5 s of frames, not all 240: a 240-frame mean lagged MangoHud by seconds and one stall
-    // dragged it down for 240 frames after
-    float recent_ms = 0;
-    std::size_t recent = 0;
-    while (recent < filled && recent_ms < 500.0f) {
-        const std::size_t slot = (s.frame_slot - 1 - recent + s.frame_ms.size()) % s.frame_ms.size();
-        recent_ms += s.frame_ms[slot];
-        ++recent;
-    }
-    const float avg = recent ? recent_ms / float(recent) : 0;
 
     const rt::os::MemoryUse memory = rt::os::memory_use();
 
@@ -210,7 +192,7 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     // Text at a size proportional to the window: the 1440p size there, half of it at 720p
     io.FontGlobalScale = std::clamp(float(frame.extent.height) / 1440.0f, 0.45f, 2.0f);
     io.DeltaTime = std::max(frame_time / 1000.0f, 1e-4f);
-    {  // The mouse, while the game window has focus and the pointer is over it. The overlay keeps the pointer free
+    if (debug) {  // The mouse, while the game window has focus and the pointer is over it. The overlay keeps the pointer free
        // while it is shown (shown()), and the system cursor is drawn over the window, so ImGui draws none of its own.
         int x = 0, y = 0;
         std::uint32_t width = 0, height = 0;
@@ -227,6 +209,17 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
     }
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
+    if (perf) perf_overlay::draw(frame);
+    if (debug) draw_debug_window(frame, now, memory);
+    ImGui::Render();
+
+    // ---- Recording ---------------------------------------------------------------------------------------------
+    record(s, commands, frame, view);
+}
+
+// The debug window: time since launch, the swapchain, memory, the layer's CPU sections, pipelines, compiles
+void DebugOverlay::draw_debug_window(const OverlayFrame& frame, std::int64_t now, const rt::os::MemoryUse& memory) {
+    ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.78f);
     // At most 45% of the window's width and its height less the margins: wider content scrolls
@@ -241,12 +234,6 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         ImGui::Text("Time %d:%04.1f since launch   frame %llu", int(seconds / 60), seconds - 60.0 * int(seconds / 60),
                     static_cast<unsigned long long>(stats::present_x.count.load()));
     }
-    ImGui::Text("FPS %d   frame %.2f ms (min %.2f, max %.2f over %zu frames)", avg > 0 ? int(1000.0f / avg) : 0,
-                frame_time, lo, hi, filled);
-    char overlay_text[32];
-    std::snprintf(overlay_text, sizeof(overlay_text), "%.2f ms", frame_time);
-    ImGui::PlotLines("##frames", s.frame_ms.data(), int(s.frame_ms.size()), int(s.frame_slot % s.frame_ms.size()),
-                     overlay_text, 0.0f, std::max(33.4f, hi), ImVec2(420, 70));
     ImGui::Text("Swapchain %ux%u  format %d%s  images %u  presented %llu", frame.extent.width, frame.extent.height,
                 int(frame.format), frame.hdr ? " (HDR10)" : "", frame.image_count,
                 static_cast<unsigned long long>(frame.presented));
@@ -431,9 +418,9 @@ void DebugOverlay::draw(const OverlayDevice& device, VkCommandBuffer commands, c
         }
     }
     ImGui::End();
-    ImGui::Render();
+}
 
-    // ---- Recording ---------------------------------------------------------------------------------------------
+void DebugOverlay::record(State& s, VkCommandBuffer commands, const OverlayFrame& frame, VkImageView view) {
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageMemoryBarrier to_target{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     to_target.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

@@ -20,4 +20,9 @@ void install(std::uint8_t* base);
 // then stretches the present's second plane over the picture
 bool ui_plane();
 
+// The game's frame pacing settings as it holds them now: video.frameRateLimit (frames per second, 0 Auto) and
+// video.vSync (0 off, 1 on, 2 half refresh rate); 0 before the first settings apply
+std::uint32_t frame_rate_limit();
+std::uint32_t vsync();
+
 }  // namespace rt::title_settings

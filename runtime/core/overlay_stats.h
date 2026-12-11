@@ -109,6 +109,14 @@ inline FrameHistogram& frame_histogram() {
 inline Counter draws, mesh_draws, indirect_draws, dispatches, indirect_dispatches;
 inline Counter execute_lists, present_x, fence_signals, dstorage_requests, dstorage_bytes;
 inline std::atomic<std::uint32_t> present_x_thread{0};  // the thread that presented last (main.cpp's hitch watch)
+// Time inside the layer's ExecuteCommandLists (recording and submitting the title's lists), and the thread that
+// called it last, for the performance overlay's "our submission" row (diag/perf_overlay.cpp)
+inline std::atomic<std::int64_t> submit_ns{0};
+inline std::atomic<std::uint32_t> submit_thread{0};
+struct SubmitTimer {
+    std::int64_t start = now_ns();
+    ~SubmitTimer() { submit_ns.fetch_add(now_ns() - start, std::memory_order_relaxed); }
+};
 
 // Pipelines (d3d12_vulkan_device.cpp): pipeline state objects alive, the compute ones the last sweep saw described and
 // compiled, evictions, and the compiles a dispatch had to wait for (on first use or after an eviction).

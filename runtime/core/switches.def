@@ -211,7 +211,11 @@ SWITCH(VK_MAX_QUEUES_PER_FAMILY, u64, "16", queue, "Test: at most N Vulkan queue
 // present
 SWITCH(HDR, flag, "0", present, "Report HDR as enabled to the title")
 SWITCH(NO_FRAME_STATS, flag, "0", present, "GetFrameStatisticsX answers none (S_FALSE)")
-SWITCH(OVERLAY, flag, "1", present, "Debug overlay drawn into each presented image (0 off)")
+SWITCH(OVERLAY, flag, "1", present, "Debug overlay drawn into each presented image (0 off); hidden at boot, F1 shows it")
+SWITCH(PERF_OVERLAY, flag, "1", present, "Performance overlay drawn into each presented image (0 off); F2 hides and shows it")
+SWITCH(PERF_OVERLAY_POSITION, u64, "2", present, "Performance overlay corner or edge, 0-8 row by row: 0 top left, 2 top right, 6 bottom left, 8 bottom right")
+SWITCH(PERF_OVERLAY_SCALE, u64, "100", present, "Performance overlay size in percent of its 1440p size (it follows the window height)")
+SWITCH(PERF_OVERLAY_OPACITY, u64, "92", present, "Performance overlay background opacity in percent")
 SWITCH(PRESENT_NO_TEAR, flag, "0", present, "Keep the swapchain FIFO-only, no tearing")
 SWITCH(SDR_EOTF, str, "srgb", present, "SDR decode: srgb (piecewise) or gamma22 / 2.2 (pure power), any case")
 

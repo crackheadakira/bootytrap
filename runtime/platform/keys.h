@@ -7,7 +7,8 @@
 // Hotkeys are watched every 10 ms on a thread of their own, started by the first pressed() call, and a press is
 // latched until its reader takes it: readers run at presents, and a tap at 1-2 fps fell between two of them (sp323).
 // They count only while this process's window has focus, so the keys typed into another window do nothing here.
-//   F1  the debug overlay, hidden and shown again (diag/debug_overlay.cpp)
+//   F1  the debug overlay, shown and hidden again (diag/debug_overlay.cpp; hidden at boot)
+//   F2  the performance overlay, hidden and shown again (diag/perf_overlay.cpp)
 //   F8  arms the next entry of BOOTYTRAP_CAPTURE_DISPATCH with BOOTYTRAP_CAPTURE_DISPATCH_KEY=1 (vulkan_queue_capture.h)
 //   F9  a capture of the next two frames (d3d12/xs/list_capture.cpp)
 // F10 opens the window menu on Windows, F11 is for fullscreen and F12 is RenderDoc's capture key.
@@ -44,13 +45,13 @@ inline void set_source(KeyDownFn key_down, HasFocusFn has_focus) {
     g_has_focus = has_focus ? has_focus : window_has_focus;
 }
 
-enum class Hotkey { overlay, capture, dispatch_capture };
+enum class Hotkey { overlay, capture, dispatch_capture, perf_overlay };
 
 struct HotkeyDef {
     int virtual_key;
     const char* name;
 };
-inline constexpr std::array<HotkeyDef, 3> kHotkeys{{{VK_F1, "F1"}, {VK_F9, "F9"}, {VK_F8, "F8"}}};
+inline constexpr std::array<HotkeyDef, 4> kHotkeys{{{VK_F1, "F1"}, {VK_F9, "F9"}, {VK_F8, "F8"}, {VK_F2, "F2"}}};
 
 inline std::array<std::atomic<bool>, kHotkeys.size()> g_latched{};
 

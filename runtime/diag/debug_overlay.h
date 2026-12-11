@@ -1,6 +1,6 @@
-// A Dear ImGui window drawn into each presented swapchain image (vulkan_present.h, finish_image): frame timing, GPU
-// work, D3D12 calls by method and the most recent ones, from overlay_stats.h. Display only, no input.
-// BOOTYTRAP_OVERLAY=0 turns it off; F1 (platform/keys.h) hides it and shows it again.
+// Dear ImGui drawn into each presented swapchain image (vulkan_present.h, finish_image): the debug window (the
+// layer's CPU sections, pipelines and compiles, memory; hidden at boot, F1 shows it, BOOTYTRAP_OVERLAY=0 turns it
+// off) and the performance overlay (diag/perf_overlay.cpp), which share its ImGui context.
 #pragma once
 
 #ifndef VK_NO_PROTOTYPES
@@ -10,6 +10,8 @@
 
 #include <cstdint>
 #include <mutex>
+
+namespace rt::os { struct MemoryUse; }
 
 namespace bootytrap {
 
@@ -37,13 +39,16 @@ struct OverlayFrame {
 class DebugOverlay {
 public:
     static bool enabled();
-    // Not hidden with F1; call once a present, as it takes the key's latched presses
+    // Shown with F1 (hidden at boot); call once a present, as it takes the key's latched presses
     static bool shown();
-    void draw(const OverlayDevice& device, VkCommandBuffer commands, const OverlayFrame& frame);
+    // `debug`: the debug window; `perf`: the performance overlay
+    void draw(const OverlayDevice& device, VkCommandBuffer commands, const OverlayFrame& frame, bool debug, bool perf);
 
 private:
     struct State;
     State* state_ = nullptr;
+    static void draw_debug_window(const OverlayFrame& frame, std::int64_t now, const rt::os::MemoryUse& memory);
+    static void record(State& s, VkCommandBuffer commands, const OverlayFrame& frame, VkImageView view);
 };
 
 }  // namespace bootytrap
