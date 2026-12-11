@@ -806,7 +806,7 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                let mut w = self.branch(last);
+                let mut w = self.branch(b, last);
                 // A discard's "no lane is left" exit: no lane takes it (the
                 // live mask keeps every lane, see `kills`).
                 if let Some(live) = self.discards(last)
@@ -1394,7 +1394,15 @@ impl<'a> Lanes<'a> {
     }
 
     /// The per-lane condition under which a block's closing branch is taken.
-    fn branch(&mut self, inst: &Inst) -> Bool {
+    /// Whether block `b` lies in a loop: between a header and a block
+    /// that jumps back to it, in block order
+    fn in_loop(&self, b: usize) -> bool {
+        self.p.blocks.iter().enumerate().any(|(h, block)| {
+            h <= b && block.preds.iter().any(|&q| q >= h && q >= b)
+        })
+    }
+
+    fn branch(&mut self, b: usize, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {
             "s_cbranch_execz" => self.b.not(exec),
@@ -1415,11 +1423,15 @@ impl<'a> Lanes<'a> {
                 let Some(scc) = inst.read(Reg::Scc) else {
                     return Bool::FALSE;
                 };
-                // `s_andn2 X, X, exec`'s SCC: whether a lane outside EXEC is
-                // still in X. A running lane's own bit of that is always 0;
-                // the answer is in the lanes that are not here, the same for
-                // every lane (a pixel's discard exit is settled in `paths`)
-                let outside = self.discards(inst).is_some()
+                // `s_andn2 X, X, exec`'s SCC outside loops: whether a lane
+                // outside EXEC is still in X, leaving a region early. A
+                // running lane's own bit of that is always 0; the answer is
+                // in the lanes that are not here, the same for every lane. In
+                // a loop the lane's own bit is the right exit: the lanes still
+                // looping are the ones outside EXEC (a wave-wide test kept
+                // every lane in, GpuParticleSort test78). A pixel's discard
+                // exit is settled in `paths`
+                let outside = !self.in_loop(b) && self.discards(inst).is_some()
                     && !inst
                         .read(Reg::Scc)
                         .and_then(|v| self.defs.get(&v))
