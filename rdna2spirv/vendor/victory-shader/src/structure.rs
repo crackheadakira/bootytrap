@@ -1415,7 +1415,16 @@ impl<'a> Lanes<'a> {
                 let Some(scc) = inst.read(Reg::Scc) else {
                     return Bool::FALSE;
                 };
-                let set = match self.scc_lane.get(&scc) {
+                // `s_andn2 X, X, exec`'s SCC: whether a lane outside EXEC is
+                // still in X. A running lane's own bit of that is always 0;
+                // the answer is in the lanes that are not here, the same for
+                // every lane (a pixel's discard exit is settled in `paths`)
+                let outside = self.discards(inst).is_some()
+                    && !inst
+                        .read(Reg::Scc)
+                        .and_then(|v| self.defs.get(&v))
+                        .is_some_and(|d| self.kills.contains(d));
+                let set = match self.scc_lane.get(&scc).filter(|_| !outside) {
                     Some(&m) => m,
                     None => {
                         let born = self.born(scc);

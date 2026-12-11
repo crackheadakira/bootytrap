@@ -33,3 +33,7 @@ Kept as close to upstream as we can, so later upstream revisions can be merged i
   instead of being refused.
 - `src/ir.rs` (2026-11-27): `s_movrels_b32/b64` build: they read M0 and s0..s107 (the emitter selects SGPR[S0 + M0]);
   the unsupported-op test uses `s_movreld_b32` instead.
+- `src/structure.rs` (2026-12-11, correctness): a branch on the SCC of `s_andn2 X, X, exec` (whether a lane outside
+  EXEC is still in X) is a uniform condition, the SCC data, instead of the running lane's own bit (always 0), except
+  a pixel's discard exit. The lane's bit dropped the console wave's arm (lane_terms), so no lane followed its path
+  (GatherVBuffer_WithFar, the test73-76 GPU faults: 42,442 -> 21,493 differing dwords on the test76 dispatch).
