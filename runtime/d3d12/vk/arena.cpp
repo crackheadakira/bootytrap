@@ -384,6 +384,10 @@ std::uint64_t DeviceState::stage_window() {
 std::uint64_t DeviceState::flush_window(VkQueue queue) {
     auto& vk = context->vk;
     bool hazard = false;  // set below: the page changes include a slot-31 remap the console idles the GPU for
+    // The timelines of the queues those remaps came on (CopyPageMappingsBatchX is a queue method: the console idles
+    // that queue's work, not every queue's); every queue when one is unknown or with PAGE_HAZARD_ALL_QUEUES
+    std::vector<VkSemaphore> hazard_queues;
+    bool hazard_all = false;
     // `pages`: (VA, memory and offset) sorted by VA, one each (a map, or the vector below)
     const auto bind = [&](const auto& pages) {
         std::vector<std::vector<VkSparseMemoryBind>> per_buffer(window.buffers.size());
@@ -413,9 +417,11 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
             wait_semaphores.push_back(window.progress);
             wait_values.push_back(window.value);
         }
-        // CopyPageMappingsBatchX without NO_HAZARD: every queue's earlier work finishes on the old mapping first
+        // CopyPageMappingsBatchX without NO_HAZARD: the calling queue's earlier work finishes on the old mapping first
         if (hazard)
             for (const auto& [semaphore, value] : context->last_submitted_locked()) {
+                if (!hazard_all && std::find(hazard_queues.begin(), hazard_queues.end(), semaphore) == hazard_queues.end())
+                    continue;
                 wait_semaphores.push_back(semaphore);
                 wait_values.push_back(value);
                 ++window.hazard_waits;
@@ -501,7 +507,17 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
         }
         if (!limit) rt::d3d12_xs::take_gpu_page_events(window.events);
     }
-    for (const auto& e : window.events) hazard = hazard || e.hazard;
+    {
+        static const bool all_queues = sw::get(sw::PAGE_HAZARD_ALL_QUEUES);
+        for (const auto& e : window.events) {
+            if (!e.hazard) continue;
+            hazard = true;
+            const VkSemaphore q = all_queues || !e.hazard_queue ? VK_NULL_HANDLE : rt::d3d12::queue_progress(e.hazard_queue);
+            if (!q) hazard_all = true;
+            else if (std::find(hazard_queues.begin(), hazard_queues.end(), q) == hazard_queues.end())
+                hazard_queues.push_back(q);
+        }
+    }
     {  // the census line's window figures (vk_census.h)
         static auto& slab = bootytrap::stats::named("window.events_slab");
         static auto& written = bootytrap::stats::named("window.events_written");
@@ -516,7 +532,7 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
         remap.fetch_add(std::int64_t(window.events.size()) - n_slab - n_written, std::memory_order_relaxed);
     }
     if (hazard && (++window.hazard_binds & (window.hazard_binds - 1)) == 0)
-        BT_INFO("d3d12", "GPU window: %llu slot-31 remaps bound after all earlier GPU work (%llu queue waits)\n",
+        BT_INFO("d3d12", "GPU window: %llu slot-31 remaps bound after their queue's earlier GPU work (%llu queue waits)\n",
                 (unsigned long long)window.hazard_binds, (unsigned long long)window.hazard_waits);
     // Each page's changes in order; the last one per page is bound (a map here was a share of flush_window's own time)
     std::vector<std::pair<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>>> pages;

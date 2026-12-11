@@ -111,6 +111,8 @@ public:
     VulkanQueue& operator=(const VulkanQueue&) = delete;
 
     bool ok() const { return ok_; }
+    // The timeline this queue's submissions signal (record_submit_locked's key)
+    VkSemaphore progress() const { return progress_; }
 
     // Entries kept between executions. Execute only uses the first lists.size(); a larger count is retained storage,
     // not work the next submission will replay (vk_queue_test checks both halves of that contract).

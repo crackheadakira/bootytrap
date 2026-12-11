@@ -20,8 +20,10 @@ struct GpuPageEvent {
     std::uint32_t begin = 0;
     std::uint32_t end = 0x10000;
     // Queue slot 31 without D3D12XBOX_PAGE_MAPPING_FLAG_NO_HAZARD: the console idles the GPU before the mapping
-    // changes, so the bind waits for all work submitted before it
+    // changes, so the bind waits for the work submitted before it on `hazard_queue` (the ID3D12CommandQueue the
+    // call came on: CopyPageMappingsBatchX is a queue method; null: every queue)
     bool hazard = false;
+    const void* hazard_queue = nullptr;
 };
 
 // The title memory slabs (runtime/memory/title_memory.h) as XMem uses them, without Vulkan: `memory` is a VkDeviceMemory.

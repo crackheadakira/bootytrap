@@ -40,7 +40,7 @@ extern std::vector<rt::xmem::GpuPageEvent> g_written_for_window, g_written_for_t
 void pull_written_locked();
 extern std::vector<std::pair<std::uint64_t, std::uint64_t>> g_gpu_unbound_ranges;
 void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::uint64_t pool_va,
-                   std::uint32_t pool_pages, std::uint32_t flags);
+                   std::uint32_t pool_pages, std::uint32_t flags, const void* queue);
 
 using GpuBacking = std::pair<void*, std::uint64_t>;  // (section, offset) of a 64 KiB page
 bool gpu_view_backings(std::uint64_t va, std::uint64_t size, std::vector<GpuBacking>& out);
@@ -136,7 +136,7 @@ std::uint64_t WINAPI child_slot(ChildProxy* self, std::uint64_t a1, std::uint64_
             // The console's batched GPU page mapping (docs/sparse_gpu_va.md section 3): (batch count, batches, pool
             // VA, pool pages, flags), the pool being device slot 74's. The sparse GPU window binds the pages.
             map_gpu_pages(std::uint32_t(a1), reinterpret_cast<const GpuPageBatch*>(a2), a3, std::uint32_t(a4),
-                          std::uint32_t(a5));
+                          std::uint32_t(a5), self->real);
             d3d12_trace::record(child_trace_name<K>(Slot), "ok");
             return hr_to_u64(S_OK);
         }

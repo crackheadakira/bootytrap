@@ -368,6 +368,9 @@ HRESULT register_samplers(ID3D12Device* device, std::span<const bootytrap::gfx10
 // True when GetClockCalibration on `queue` reads calibrated timestamps, false when it submits a timestamp query
 // (or `queue` is not one of this module's queues). For tests.
 bool queue_uses_calibrated_timestamps(ID3D12CommandQueue* queue);
+// The Vulkan timeline `queue` (an ID3D12CommandQueue of this module, or its Xbox-ABI proxy) signals per submission;
+// null for anything else
+VkSemaphore queue_progress(const void* queue);
 
 // Creates a Vulkan-backed IDXGIFactory4 bound to `device`'s VulkanContext, instance, physical device, and queue.
 // Its CreateSwapChainForHwnd registers swapchain backbuffers directly with the device's VulkanContext.
