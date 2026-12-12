@@ -51,14 +51,57 @@ impl PlayPage {
         gib.set_title("Cap (GiB)");
         gib.set_value(f64::from(config.memory_limit_gib.unwrap_or(16)));
         gib.set_sensitive(config.memory_limit_gib.is_some());
-        let guard = adw::SwitchRow::builder()
-            .title("VRAM guard")
-            .subtitle("Stop the game before VRAM or GTT runs out, which stalls the whole desktop")
-            .active(config.vram_guard)
-            .build();
+        let guard = adw::SwitchRow::builder().title("VRAM guard").active(config.vram_guard).build();
+        let vram = adw::SpinRow::with_range(256.0, 4096.0, 128.0);
+        vram.set_title("VRAM headroom (MiB)");
+        vram.set_value(config.vram_headroom_mib as f64);
+        let gtt = adw::SpinRow::with_range(512.0, 8192.0, 256.0);
+        gtt.set_title("GTT headroom (MiB)");
+        gtt.set_subtitle("GTT is system memory the GPU maps; the desktop needs some of it too");
+        gtt.set_value(config.gtt_headroom_mib as f64);
+        for row in [&vram, &gtt] {
+            row.set_sensitive(config.vram_guard);
+        }
+        // The limits as this card has them: the headroom taken from its own totals
+        let explain = {
+            let (guard, state) = (guard.clone(), state.clone());
+            move || {
+                let gib = |mib: u64| mib as f64 / 1024.0;
+                let text = match launch::guard_limits(&state.config.borrow().launch) {
+                    Some(l) => format!(
+                        "Stops the game at {:.2} of the card's {:.2} GiB VRAM, or at {:.2} of its {:.2} GiB GTT, before the desktop stalls",
+                        gib(l.vram_limit),
+                        gib(l.vram_total),
+                        gib(l.gtt_limit),
+                        gib(l.gtt_total)
+                    ),
+                    None => "Stops the game before VRAM or GTT runs out (no AMD card found)".into(),
+                };
+                guard.set_subtitle(&text);
+            }
+        };
+        explain();
+        {
+            let (s, explain) = (state.clone(), explain.clone());
+            vram.connect_value_notify(move |r| {
+                let v = r.value() as u64;
+                s.update(|c| c.launch.vram_headroom_mib = v);
+                explain();
+            });
+        }
+        {
+            let (s, explain) = (state.clone(), explain.clone());
+            gtt.connect_value_notify(move |r| {
+                let v = r.value() as u64;
+                s.update(|c| c.launch.gtt_headroom_mib = v);
+                explain();
+            });
+        }
         options.add(&cap);
         options.add(&gib);
         options.add(&guard);
+        options.add(&vram);
+        options.add(&gtt);
         content.append(&options);
 
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -104,9 +147,11 @@ impl PlayPage {
             });
         }
         {
-            let s = state.clone();
+            let (s, vram, gtt) = (state.clone(), vram.clone(), gtt.clone());
             guard.connect_active_notify(move |row| {
                 let on = row.is_active();
+                vram.set_sensitive(on);
+                gtt.set_sensitive(on);
                 s.update(|c| c.launch.vram_guard = on);
             });
         }

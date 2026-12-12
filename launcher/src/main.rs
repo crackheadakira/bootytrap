@@ -44,6 +44,8 @@ enum Operation {
     Set { name: String, value: String },
     /// Remove a switch from the runtime's settings file (back to its default).
     Unset { name: String },
+    /// The title's own settings ([game] in the settings file): list them, or set KEY to VALUE ("preset": the game's).
+    Game { key: Option<String>, value: Option<String> },
     /// Run the game with the saved setup; the session log goes to <work>/runs/<session>.log.
     Play(PlayArgs),
     /// Compile every FSPX compute pipeline into the driver's cache, then end (play's environment).
@@ -327,6 +329,28 @@ fn run_other(operation: &Operation, config: &Config) -> Result<(), Box<dyn std::
             eprintln!("session log: {}", launch.log().display());
             let status = launch.play(&mut print_event)?;
             eprintln!("the warm-up ended: {status}; log {}", launch.log().display());
+        }
+        Operation::Game { key, value } => {
+            use launcher_core::game;
+            let file = settings_file(config)?;
+            match (key, value) {
+                (Some(key), Some(value)) => {
+                    let f = game::fields()
+                        .find(|f| f.key().eq_ignore_ascii_case(key))
+                        .ok_or_else(|| format!("no game setting {key}"))?;
+                    let value = (value != "preset").then_some(value.as_str());
+                    game::save_value(&file, f, value)?;
+                    println!("{} saved in {}", f.key(), file.display());
+                }
+                _ => {
+                    let saved = game::saved_values(&file)?;
+                    for f in game::fields().filter(|f| key.as_ref().is_none_or(|k| f.key().to_ascii_lowercase().contains(&k.to_ascii_lowercase()))) {
+                        let v = saved.get(&f.key().to_ascii_lowercase()).map_or("game's preset", String::as_str);
+                        let values: Vec<_> = f.values.iter().map(|(n, _)| *n).collect();
+                        println!("{:<52} {v}{}", f.key(), if values.is_empty() { String::new() } else { format!("  [{}]", values.join(" ")) });
+                    }
+                }
+            }
         }
         Operation::Play(args) => {
             let mut launch = config.launch(args.session.clone().unwrap_or_else(launch::session_name))?;

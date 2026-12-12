@@ -82,7 +82,7 @@ impl Switch {
     }
 }
 
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {
@@ -108,7 +108,7 @@ pub fn settings_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/bootytrap/settings.toml"))
 }
 
-// A top-level `key = value` line: its key and value text (comment removed), else None
+// A `key = value` line: its key and value text (comment removed), else None
 fn key_line(line: &str) -> Option<(&str, &str)> {
     let line = line.trim();
     if line.starts_with('#') || line.starts_with('[') {
@@ -117,71 +117,112 @@ fn key_line(line: &str) -> Option<(&str, &str)> {
     let (key, value) = line.split_once('=')?;
     let value = value.trim();
     let value = if value.starts_with('"') {
-        value
+        value.rsplit_once('"').map_or(value, |(v, _)| &value[..v.len() + 1])
     } else {
         value.split('#').next().unwrap_or("").trim()
     };
     Some((key.trim(), value))
 }
 
-/// The switch values the file sets (top-level keys only), as written.
-pub fn saved_values(path: &Path) -> io::Result<BTreeMap<String, String>> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(e),
-    };
+// A `[header]` line's table name
+fn header(line: &str) -> Option<&str> {
+    let line = line.trim();
+    line.strip_prefix('[')?.split(']').next().map(str::trim)
+}
+
+// For each line: the dotted prefix its keys have relative to `table` (None: a line outside the table). The top
+// level is table "". [game.graphics] gives the [game] table's keys "graphics.".
+fn prefixes(lines: &[String], table: &str) -> Vec<Option<String>> {
+    let mut current = (table.is_empty()).then(String::new);
+    lines
+        .iter()
+        .map(|line| {
+            if let Some(h) = header(line) {
+                current = if table.is_empty() {
+                    None
+                } else if h == table {
+                    Some(String::new())
+                } else {
+                    h.strip_prefix(table).and_then(|r| r.strip_prefix('.')).map(|r| format!("{r}."))
+                };
+                return None;
+            }
+            current.clone()
+        })
+        .collect()
+}
+
+fn read_lines(path: &Path) -> io::Result<Vec<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text.lines().map(str::to_string).collect()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The keys `table` sets ("" the top level), lower-cased, with their values as written.
+pub fn table_values(path: &Path, table: &str) -> io::Result<BTreeMap<String, String>> {
+    let lines = read_lines(path)?;
     let mut out = BTreeMap::new();
-    for line in text.lines() {
-        if line.trim_start().starts_with('[') {
-            break;
-        }
-        if let Some((key, value)) = key_line(line) {
-            out.insert(key.to_string(), value.to_string());
+    for (line, prefix) in lines.iter().zip(prefixes(&lines, table)) {
+        if let (Some(prefix), Some((key, value))) = (prefix, key_line(line)) {
+            out.insert(format!("{prefix}{key}").to_ascii_lowercase(), value.to_string());
         }
     }
     Ok(out)
 }
 
-/// Sets a switch in the file (`value` None removes it), leaving every other line, comment and table as it is. The
-/// file is replaced atomically.
-pub fn save_value(path: &Path, switch: &Switch, value: Option<&str>) -> io::Result<()> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
-    let key = switch.key();
-    let new_line = value.map(|v| switch.toml_value(v).map(|v| format!("{key} = {v}"))).transpose()?;
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let first_table = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
-    match lines[..first_table].iter().position(|l| key_line(l).is_some_and(|(k, _)| k == key)) {
-        Some(i) => match new_line {
-            Some(line) => lines[i] = line,
-            None => {
-                lines.remove(i);
-            }
-        },
-        None => {
-            if let Some(line) = new_line {
-                // after the last switch; with none yet, before the comments that introduce the first table
-                match lines[..first_table].iter().rposition(|l| key_line(l).is_some()) {
-                    Some(i) => lines.insert(i + 1, line),
-                    None => {
-                        let mut at = first_table;
-                        while at > 0 && lines[at - 1].trim_start().starts_with('#') {
-                            at -= 1;
-                        }
-                        let blank_before = at == 0 || lines[at - 1].trim().is_empty();
-                        lines.insert(at, line);
-                        if at < lines.len() - 1 {
-                            lines.insert(at + 1, String::new());
-                        }
-                        if !blank_before {
-                            lines.insert(at, String::new());
-                        }
-                    }
+/// The switch values the file sets (top-level keys only), as written.
+pub fn saved_values(path: &Path) -> io::Result<BTreeMap<String, String>> {
+    table_values(path, "")
+}
+
+/// Sets `key` in `table` ("" the top level) to `value` (TOML text), or removes it (None), keeping every other line;
+/// a key already in the file keeps its spelling and place. The file is replaced atomically.
+pub fn save_in_table(path: &Path, table: &str, key: &str, value: Option<&str>) -> io::Result<()> {
+    let mut lines = read_lines(path)?;
+    let prefixes = prefixes(&lines, table);
+    let wanted = key.to_ascii_lowercase();
+    let found = lines.iter().zip(&prefixes).position(|(line, prefix)| {
+        prefix.as_ref().zip(key_line(line)).is_some_and(|(p, (k, _))| format!("{p}{k}").to_ascii_lowercase() == wanted)
+    });
+    match (found, value) {
+        (Some(i), Some(v)) => {
+            let written = key_line(&lines[i]).map(|(k, _)| k.to_string()).unwrap_or_else(|| key.into());
+            lines[i] = format!("{written} = {v}");
+        }
+        (Some(i), None) => {
+            lines.remove(i);
+        }
+        (None, None) => return Ok(()),
+        (None, Some(v)) => {
+            let line = format!("{key} = {v}");
+            let last_key = lines.iter().zip(&prefixes).rposition(|(l, p)| p.as_deref() == Some("") && key_line(l).is_some());
+            if let Some(i) = last_key {
+                lines.insert(i + 1, line);
+            } else if table.is_empty() {
+                // no switch yet: before the comments that introduce the first table
+                let first_table = lines.iter().position(|l| header(l).is_some()).unwrap_or(lines.len());
+                let mut at = first_table;
+                while at > 0 && lines[at - 1].trim_start().starts_with('#') {
+                    at -= 1;
                 }
+                let blank_before = at == 0 || lines[at - 1].trim().is_empty();
+                lines.insert(at, line);
+                if at < lines.len() - 1 {
+                    lines.insert(at + 1, String::new());
+                }
+                if !blank_before {
+                    lines.insert(at, String::new());
+                }
+            } else if let Some(h) = lines.iter().position(|l| header(l) == Some(table)) {
+                lines.insert(h + 1, line);
+            } else {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{table}]"));
+                lines.push(line);
             }
         }
     }
@@ -194,6 +235,12 @@ pub fn save_value(path: &Path, switch: &Switch, value: Option<&str>) -> io::Resu
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
     Ok(())
+}
+
+/// Sets a switch in the file (`value` None removes it), leaving every other line, comment and table as it is.
+pub fn save_value(path: &Path, switch: &Switch, value: Option<&str>) -> io::Result<()> {
+    let value = value.map(|v| switch.toml_value(v)).transpose()?;
+    save_in_table(path, "", &switch.key(), value.as_deref())
 }
 
 /// The switches set in the environment now, by variable name: they win over the file.

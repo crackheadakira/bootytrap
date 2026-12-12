@@ -50,9 +50,9 @@ impl Ctx {
 
 fn row(ctx: &Rc<Ctx>, s: &'static Switch) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
-        .title(s.name)
-        .subtitle(glib::markup_escape_text(s.description))
-        .subtitle_lines(3)
+        .title(glib::markup_escape_text(s.description))
+        .title_lines(0)
+        .subtitle(format!("<tt>{}</tt>", s.name))
         .build();
     let saved = ctx.saved.borrow().get(&s.key()).map(|v| unquote(v));
     let tags = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -152,81 +152,81 @@ fn row(ctx: &Rc<Ctx>, s: &'static Switch) -> adw::ActionRow {
     row
 }
 
+/// Player-facing categories first, then the developer ones; any other after.
+const ORDER: [&str; 11] =
+    ["present", "input", "platform", "memory", "pipeline", "shaders", "queue", "capture", "diag", "probe", "internal"];
+
+fn title(category: &str) -> String {
+    let mut c = category.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 pub fn page(state: &Shared) -> gtk::Widget {
     let file = state.config.borrow().settings.clone().or_else(switches::settings_path);
     let saved = file.as_deref().map(switches::saved_values).and_then(Result::ok).unwrap_or_default();
-    let ctx = Rc::new(Ctx { state: state.clone(), file: file.clone(), saved: RefCell::new(saved), env: switches::environment_values() });
+    let ctx = Rc::new(Ctx { state: state.clone(), file, saved: RefCell::new(saved), env: switches::environment_values() });
 
-    let outer = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    let outer = gtk::Box::new(gtk::Orientation::Vertical, 18);
     outer.set_margin_top(18);
     outer.set_margin_bottom(18);
-    outer.set_margin_start(18);
-    outer.set_margin_end(18);
-
-    let info = gtk::Label::builder()
-        .label(format!(
-            "{} — changes apply at the next launch; an environment variable wins over the file.",
-            file.as_ref().map(|f| f.display().to_string()).unwrap_or_else(|| "no settings file".into())
-        ))
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["dim-label"])
-        .build();
-    outer.append(&info);
+    outer.set_margin_start(24);
+    outer.set_margin_end(24);
 
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     let search = gtk::SearchEntry::builder().placeholder_text("Search switches").hexpand(true).build();
-    let mut categories: Vec<&str> = SWITCHES.iter().map(|s| s.category).collect();
-    categories.sort();
-    categories.dedup();
-    let mut labels = vec!["All categories"];
-    labels.extend(categories.iter().copied());
-    let category = gtk::DropDown::from_strings(&labels);
     let advanced = gtk::CheckButton::with_label("Developer switches");
     bar.append(&search);
-    bar.append(&category);
     bar.append(&advanced);
-    outer.append(&bar);
 
-    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
-    let mut index: Vec<(gtk::ListBoxRow, &'static Switch)> = Vec::new();
-    for s in SWITCHES {
-        let r = row(&ctx, s);
-        list.append(&r);
-        index.push((r.upcast(), s));
+    let mut categories: Vec<&'static str> = SWITCHES.iter().map(|s| s.category).collect();
+    categories.sort_by_key(|c| (ORDER.iter().position(|o| o == c).unwrap_or(ORDER.len()), *c));
+    categories.dedup();
+    let groups = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    let mut entries: Vec<(adw::PreferencesGroup, Vec<(adw::ActionRow, &'static Switch)>, bool)> = Vec::new();
+    for category in categories {
+        let group = adw::PreferencesGroup::builder().title(title(category)).build();
+        let mut members: Vec<&'static Switch> = SWITCHES.iter().filter(|s| s.category == category).collect();
+        members.sort_by_key(|s| s.name);
+        let rows: Vec<_> = members
+            .into_iter()
+            .map(|s| {
+                let r = row(&ctx, s);
+                group.add(&r);
+                (r, s)
+            })
+            .collect();
+        groups.append(&group);
+        entries.push((group, rows, ADVANCED.contains(&category)));
     }
-    let index = Rc::new(index);
+    let entries = Rc::new(entries);
     let filter = {
-        let (search, category, advanced, index) = (search.clone(), category.clone(), advanced.clone(), index.clone());
-        move |row: &gtk::ListBoxRow| {
-            let Some((_, s)) = index.iter().find(|(r, _)| r == row) else { return true };
-            let chosen = category.selected() as usize;
-            if chosen > 0 && categories.get(chosen - 1) != Some(&s.category) {
-                return false;
-            }
-            if chosen == 0 && !advanced.is_active() && ADVANCED.contains(&s.category) {
-                return false;
-            }
+        let (search, advanced, entries) = (search.clone(), advanced.clone(), entries.clone());
+        move || {
             let q = search.text().to_ascii_lowercase();
-            q.is_empty() || s.name.to_ascii_lowercase().contains(&q) || s.description.to_ascii_lowercase().contains(&q)
+            for (group, rows, developer) in entries.iter() {
+                let mut any = false;
+                for (row, s) in rows {
+                    let shown = (!*developer || advanced.is_active())
+                        && (q.is_empty()
+                            || s.name.to_ascii_lowercase().contains(&q)
+                            || s.description.to_ascii_lowercase().contains(&q));
+                    row.set_visible(shown);
+                    any |= shown;
+                }
+                group.set_visible(any);
+            }
         }
     };
-    list.set_filter_func(filter);
+    filter();
     {
-        let list = list.clone();
-        search.connect_search_changed(move |_| list.invalidate_filter());
+        let filter = filter.clone();
+        search.connect_search_changed(move |_| filter());
     }
-    {
-        let list = list.clone();
-        category.connect_selected_notify(move |_| list.invalidate_filter());
-    }
-    {
-        let list = list.clone();
-        advanced.connect_toggled(move |_| list.invalidate_filter());
-    }
+    advanced.connect_toggled(move |_| filter());
 
-    let clamp = adw::Clamp::builder().maximum_size(1100).child(&list).build();
-    let scroll = gtk::ScrolledWindow::builder().child(&clamp).vexpand(true).build();
-    outer.append(&scroll);
-    outer.upcast()
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    column.append(&bar);
+    column.append(&groups);
+    outer.append(&column);
+    gtk::ScrolledWindow::builder().child(&outer).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build().upcast()
 }

@@ -1,10 +1,12 @@
-//! The GTK launcher: the same operations as the `launcher` CLI (launcher_core), as four pages.
+//! The GTK launcher: the same operations as the `launcher` CLI (launcher_core), as five pages.
 //! Play: start and stop the game, the player's protections, the session log.
 //! Setup: folders, build stages (runtime, shaders, patched driver) and the system check.
-//! Switches: the runtime's settings file, searchable, with defaults and environment overrides shown apart.
+//! Game settings: the title's own settings ([game] in the settings file), by section.
+//! Switches: the runtime's switches, by category, with defaults and environment overrides shown apart.
 //! Developer: profilers, RenderDoc, GPU debugging, extra environment, the pipeline warm-up.
 
 mod developer;
+mod game_page;
 mod log;
 mod play;
 mod setup;
@@ -61,6 +63,7 @@ fn build_ui(app: &adw::Application) {
     let play = play::PlayPage::new(&state);
     stack.add_titled_with_icon(&play.widget, Some("play"), "Play", "media-playback-start-symbolic");
     stack.add_titled_with_icon(&setup::page(&state), Some("setup"), "Setup", "folder-symbolic");
+    stack.add_titled_with_icon(&game_page::page(&state), Some("game"), "Game settings", "applications-games-symbolic");
     stack.add_titled_with_icon(&switches_page::page(&state), Some("switches"), "Switches", "preferences-system-symbolic");
     stack.add_titled_with_icon(&developer::page(&state, &play), Some("developer"), "Developer", "applications-engineering-symbolic");
 

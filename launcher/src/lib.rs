@@ -1,5 +1,6 @@
 //! Build operations shared by the terminal and GTK launcher.
 
+pub mod game;
 pub mod launch;
 pub mod preflight;
 pub mod radv;

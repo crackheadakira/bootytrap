@@ -33,14 +33,37 @@ pub struct LaunchOptions {
     pub memory_limit_gib: Option<u32>,
     /// Stop the game before VRAM or GTT runs out, which stalls the whole desktop.
     pub vram_guard: bool,
-    /// The guard's limits in MiB; None: from the card (VRAM less 768 MiB, GTT at 5/8).
-    pub vram_guard_vram_mib: Option<u64>,
-    pub vram_guard_gtt_mib: Option<u64>,
+    /// How far below the card's VRAM the guard stops the game (MiB).
+    pub vram_headroom_mib: u64,
+    /// How far below the card's GTT the guard stops it (MiB): what the desktop keeps.
+    pub gtt_headroom_mib: u64,
+}
+
+/// The guard's limits on this machine's card, in MiB.
+#[derive(Debug, Clone, Copy)]
+pub struct GuardLimits {
+    pub vram_total: u64,
+    pub vram_limit: u64,
+    pub gtt_total: u64,
+    pub gtt_limit: u64,
+}
+
+/// Where the guard stops the game with these options; None without an AMD card.
+pub fn guard_limits(o: &LaunchOptions) -> Option<GuardLimits> {
+    let card = AmdCard::find()?;
+    let vram_total = card.read_mib("mem_info_vram_total")?;
+    let gtt_total = card.read_mib("mem_info_gtt_total")?;
+    Some(GuardLimits {
+        vram_total,
+        vram_limit: vram_total.saturating_sub(o.vram_headroom_mib),
+        gtt_total,
+        gtt_limit: gtt_total.saturating_sub(o.gtt_headroom_mib),
+    })
 }
 
 impl Default for LaunchOptions {
     fn default() -> Self {
-        Self { memory_limit_gib: Some(16), vram_guard: true, vram_guard_vram_mib: None, vram_guard_gtt_mib: None }
+        Self { memory_limit_gib: Some(16), vram_guard: true, vram_headroom_mib: 768, gtt_headroom_mib: 1536 }
     }
 }
 
@@ -371,7 +394,7 @@ impl Launch {
         forward(child.stderr.take().expect("piped stderr"), true, tx.clone());
         let done = Arc::new(AtomicBool::new(false));
         let guard = self.options.vram_guard.then(|| {
-            let limits = guard_limits(&self.options, self.developer.renderdoc);
+            let limits = guard_limits(&self.options);
             let (done, tx, log_only) = (done.clone(), tx.clone(), self.developer.guard_log_only);
             thread::spawn(move || vram_guard(group, limits, log_only, &done, &tx))
         });
@@ -470,18 +493,6 @@ impl AmdCard {
     }
 }
 
-// RenderDoc stages each batch of initial states in GTT beside the game's: its GTT limit just under the card's, the
-// desktop keeping ~1.5 GiB
-fn guard_limits(o: &LaunchOptions, renderdoc: bool) -> (Option<u64>, Option<u64>) {
-    let card = AmdCard::find();
-    let total = |name| card.as_ref().and_then(|c| c.read_mib(name));
-    let gtt = |t: u64| if renderdoc { t.saturating_sub(1536) } else { t * 5 / 8 };
-    (
-        o.vram_guard_vram_mib.or_else(|| total("mem_info_vram_total").map(|t| t.saturating_sub(768))),
-        o.vram_guard_gtt_mib.or_else(|| total("mem_info_gtt_total").map(gtt)),
-    )
-}
-
 // The processes of `group` that are the runtime (not the wrappers: a killed samply writes no profile, sp485)
 fn game_processes(group: u32) -> Vec<u32> {
     let Ok(entries) = fs::read_dir("/proc") else { return Vec::new() };
@@ -500,12 +511,13 @@ fn game_processes(group: u32) -> Vec<u32> {
 
 fn vram_guard(
     group: u32,
-    (vram_max, gtt_max): (Option<u64>, Option<u64>),
+    limits: Option<GuardLimits>,
     log_only: bool,
     done: &AtomicBool,
     tx: &mpsc::SyncSender<io::Result<Event>>,
 ) {
     let Some(card) = AmdCard::find() else { return };
+    let (vram_max, gtt_max) = (limits.map(|l| l.vram_limit), limits.map(|l| l.gtt_limit));
     let say = |text: String| {
         let _ = tx.send(Ok(Event::Output { stderr: true, bytes: format!("launcher: {text}\n").into_bytes() }));
     };
