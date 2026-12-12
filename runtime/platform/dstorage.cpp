@@ -60,6 +60,7 @@
 #include "os/process.h"
 #include "platform/file_system.h"
 #include "os/thread.h"
+#include "diag/tracy.h"
 
 using namespace dsx;
 
@@ -1255,6 +1256,15 @@ private:
                     static auto& batch_ns = bootytrap::stats::named("ds.batch_ns");
                     static auto& batch_max = bootytrap::stats::named("ds.batch_max_ns");
                     const std::int64_t took = bootytrap::stats::now_ns() - e.enqueued_ns;
+#if defined(TRACY_ENABLE)
+                    // Tracy: what the title waits for at its IsComplete spin, plotted, and named past 50 ms
+                    TracyPlot("dstorage batch ms", double(took) / 1e6);
+                    if (took > 50'000'000) {
+                        char text[64];
+                        const int n = std::snprintf(text, sizeof(text), "dstorage batch %.0f ms", double(took) / 1e6);
+                        TracyMessage(text, std::size_t(n));
+                    }
+#endif
                     batches.fetch_add(1, std::memory_order_relaxed);
                     batch_ns.fetch_add(took, std::memory_order_relaxed);
                     std::int64_t seen = batch_max.load(std::memory_order_relaxed);
@@ -1365,6 +1375,7 @@ private:
     // A BCPack request (BC1, BC3, BC4, BC5, BC6H, BC7): the chunk is rebuilt into standard BCn blocks on the CPU
     // (platform/bcpack.h).
     HRESULT execute_bcpack_request(const Entry& e, Preread* pre) {
+        ZoneScopedN("dstorage bcpack");
         const DSTORAGE_REQUEST& r = e.request;
         const int codec = int(options::bcpack(r.Options.AsUINT64));
         if (codec != 1 && codec != 3 && codec != 4 && codec != 5 && codec != 6 && codec != 7) {
@@ -1395,6 +1406,7 @@ private:
     }
 
     HRESULT execute_zlib_request(const Entry& e, Preread* pre) {
+        ZoneScopedN("dstorage zlib");
         const DSTORAGE_REQUEST& r = e.request;
         const bool pages = (r.Options.AsUINT64 & options::kDestinationPages) != 0;
         if (r.IntermediateSize != 0) return E_DSTORAGE_INVALID_INTERMEDIATE_SIZE;
