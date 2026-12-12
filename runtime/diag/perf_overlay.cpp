@@ -76,6 +76,7 @@ ImFont* g_bold = nullptr;
 
 constexpr std::size_t kHistory = 1024;  // frame times for the 1% low
 constexpr std::size_t kGraphFrames = 72;
+constexpr float kGraphCeilingMs = 120.0f;
 
 // ---- Sampled from /proc and sysfs on a thread of its own (twice a second; GPU busy every 50 ms) ---------------------
 struct Sample {
@@ -570,7 +571,9 @@ void draw(const OverlayFrame& frame) {
         const std::size_t n = std::min(g.filled, kGraphFrames);
         float peak = 0;
         for (std::size_t i = 0; i < n; ++i) peak = std::max(peak, g.frames[(g.slot + kHistory - n + i) % kHistory]);
-        const float max_ms = std::max(cap * 2, peak * 1.08f);
+        // grows with the frames shown up to 120 ms, so one long spike does not flatten the rest (it is clipped at the
+        // top, its red dot on the edge); never below twice the cap, so the target line stays inside
+        const float max_ms = std::max(cap * 2, std::min(peak * 1.08f, kGraphCeilingMs));
         const float gap = std::max(1.0f, S), bw = (gw - gap * float(kGraphFrames - 1)) / float(kGraphFrames);
         const auto ypos = [&](float ms) { return gy + gh - std::min(ms, max_ms) / max_ms * gh; };
         const float first = gx + float(kGraphFrames - n) * (bw + gap);
