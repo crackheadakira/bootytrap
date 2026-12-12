@@ -709,6 +709,21 @@ void upload_title_texture(const TitleTexture& t) {
               t.desc.Height, unsigned(t.desc.DepthOrArraySize), unsigned(t.desc.Format), unsigned(t.desc.MipLevels),
               unsigned(t.swizzle), (unsigned long long)t.size,
               t.sparse && !t.gpu_pages.empty() ? "sparse sync" : !t.gpu_pages.empty() ? "GPU view" : "CPU pages");
+    // A fill over 50 ms in the log, with the texture and the way it was filled (aim spikes of ~410 ms, tracy122)
+    struct SlowFill {
+        const TitleTexture& t;
+        const char* path = "sparse sync";
+        const std::int64_t start = bootytrap::stats::now_ns();
+        ~SlowFill() {
+            const double ms = double(bootytrap::stats::now_ns() - start) / 1e6;
+            if (ms > 50.0)
+                BT_INFO_FIRST(64, "d3d12_xs", "slow title texture fill: %.1f ms, %s, %llux%ux%u format %u mips %u "
+                              "swizzle %u, %llu bytes, %s, va 0x%llx\n", ms, path, (unsigned long long)t.desc.Width,
+                              t.desc.Height, unsigned(t.desc.DepthOrArraySize), unsigned(t.desc.Format),
+                              unsigned(t.desc.MipLevels), unsigned(t.swizzle), (unsigned long long)t.size,
+                              !t.gpu_pages.empty() ? "GPU view" : "CPU pages", (unsigned long long)t.va);
+        }
+    } slow{t};
     if (t.sparse && !t.gpu_pages.empty()) {
         sync_sparse_texture(t, nullptr);
         return;
@@ -733,10 +748,12 @@ void upload_title_texture(const TitleTexture& t) {
                       "%llu bytes, %s, origin slot %u\n", (unsigned long long)t.va, (unsigned long long)t.desc.Width,
                       t.desc.Height, unsigned(t.desc.Format), t.desc.MipLevels, t.swizzle,
                       (unsigned long long)t.size, gpu_view ? "GPU view" : slab ? "slab" : "not slab", unsigned(t.origin));
+    slow.path = "GPU detile";
     if (gpu && (gpu_view ? bootytrap::pool_roles::on() : (t.swizzle != 0 || slab)) && gpu_detile_texture(t)) {
         ZoneTextF("GPU detile");
         return;
     }
+    slow.path = t.swizzle ? "CPU detile" : "CPU copy";
     ZoneTextF(t.swizzle ? "CPU detile" : "CPU copy");
     if (t.gpu_pages.empty()) ledger::unguard(reinterpret_cast<const void*>(t.va), t.size);
     std::vector<std::uint8_t> gathered;
