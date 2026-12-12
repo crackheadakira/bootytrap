@@ -215,9 +215,11 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         pending.dst_access |= dst_access;
         pending.any = true;
     };
+    tracy_cpu::Runs cpu_runs;  // Tracy: a CPU zone per run of one command type (diag/tracy.h)
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
         const auto& p = prepared.commands[i];
+        cpu_runs.at(command.index(), gpu_markers::kind_name(std::uint8_t(command.index())));
         // Commands that record nothing here (label waits and writes are cuts between submissions) keep the scope
         if (open.active && !detail::draw_state(command) && !std::holds_alternative<LabelWait>(command) &&
             !std::holds_alternative<LabelWrite>(command))
@@ -230,6 +232,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
         if (!memory_only) {
 #if defined(TRACY_ENABLE)
             if (pending.any && tracy_gpu::connected()) {
+                tracy_gpu::end_command();
                 BT_TRACY_GPU_ZONE("barriers");
                 flush_barrier();
             } else {
@@ -270,17 +273,18 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             }
         }
 #if defined(TRACY_ENABLE)
-        // Tracy's GPU zone for this command, named by its pipeline's shader or its type (diag/tracy_gpu.h)
-        std::optional<tracy::VkCtxScope> tracy_command;
+        // Tracy's GPU zone for this command, named by its pipeline's shader or its type; consecutive draws with one
+        // pipeline share one (diag/tracy_gpu.h)
         if (!memory_only && tracy_gpu::connected()) {
-            std::uintptr_t pipeline = 0;
+            std::uintptr_t pipeline = 0, merge = 0;
             if (const auto* d = std::get_if<Dispatch>(&command)) pipeline = d->pipeline;
-            else if (const auto* d = std::get_if<Draw>(&command)) pipeline = d->pipeline;
-            else if (const auto* d = std::get_if<ExecuteIndirect>(&command))
+            else if (const auto* d = std::get_if<Draw>(&command)) pipeline = merge = d->pipeline;
+            else if (const auto* d = std::get_if<ExecuteIndirect>(&command)) {
                 pipeline = d->draw ? std::uintptr_t(d->draw->pipeline) : std::uintptr_t(d->pipeline);
-            tracy_gpu::open(tracy_command,
-                            tracy_gpu::name_for(pipeline, gpu_markers::kind_name(std::uint8_t(command.index())),
-                                                &gpu_markers::pipeline_name));
+                if (d->draw) merge = pipeline;
+            }
+            tracy_gpu::command(merge, tracy_gpu::name_for(pipeline, gpu_markers::kind_name(std::uint8_t(command.index())),
+                                                          &gpu_markers::pipeline_name));
         }
 #endif
         if (next_query < prepared.queries.size() && prepared.queries[next_query].command == i) {

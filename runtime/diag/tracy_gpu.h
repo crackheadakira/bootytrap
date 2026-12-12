@@ -66,9 +66,19 @@ inline thread_local VkCommandBuffer cmd = VK_NULL_HANDLE;
 // The open zone of the current kind of work, ended where the kind changes and at the end of the command buffer
 inline thread_local std::optional<tracy::VkCtxScope> kind_zone;
 
+// The open zone of the current command; consecutive draws with one pipeline share it (merge key), so a frame's
+// thousands of draws stay within the context's query ring
+inline thread_local std::optional<tracy::VkCtxScope> command_zone;
+inline thread_local std::uintptr_t command_key = 0;
+inline void end_command() {
+    command_zone.reset();
+    command_key = 0;
+}
+
 // A run of one kind of work starts (gpu_kinds::Kind order: compute, ray tracing, raster, other)
 inline void kind(std::uint8_t k) {
     if (!ctx) return;
+    end_command();
     static constexpr const char* names[] = {"compute", "ray tracing", "raster", "other"};
     kind_zone.reset();
     if (k >= 4) return;
@@ -76,7 +86,10 @@ inline void kind(std::uint8_t k) {
     kind_zone.emplace(ctx, std::uint32_t(__LINE__), __FILE__, std::strlen(__FILE__), "kind", 4, n, std::strlen(n),
                       cmd, true);
 }
-inline void end_kinds() { kind_zone.reset(); }
+inline void end_kinds() {
+    end_command();
+    kind_zone.reset();
+}
 
 // Whether zones are being sent now (a profiler is connected and this thread records for a queue with a context)
 inline bool connected() { return ctx && tracy::GetProfiler().IsConnected(); }
@@ -93,9 +106,13 @@ inline const char* name_for(std::uintptr_t pipeline, const char* type, std::stri
     return it->second.c_str();
 }
 
-inline void open(std::optional<tracy::VkCtxScope>& zone, const char* name) {
-    zone.emplace(ctx, std::uint32_t(__LINE__), __FILE__, std::strlen(__FILE__), "command", 7, name, std::strlen(name),
-                 cmd, true);
+// A command's zone; merge_key 0: its own, else kept open for the next command with the same key
+inline void command(std::uintptr_t merge_key, const char* name) {
+    if (merge_key && command_zone && merge_key == command_key) return;
+    command_zone.reset();
+    command_key = merge_key;
+    command_zone.emplace(ctx, std::uint32_t(__LINE__), __FILE__, std::strlen(__FILE__), "command", 7, name,
+                         std::strlen(name), cmd, true);
 }
 
 #define BT_TRACY_GPU_ZONE(name)                                                                                     \
@@ -109,6 +126,7 @@ inline void open(std::optional<tracy::VkCtxScope>& zone, const char* name) {
 
 inline void kind(std::uint8_t) {}
 inline void end_kinds() {}
+inline void end_command() {}
 #define BT_TRACY_GPU_ZONE(name)
 
 #endif

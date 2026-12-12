@@ -10,6 +10,7 @@
 
 #include "shaders/spirv_words.h"
 
+#include <list>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -909,7 +910,10 @@ public:
     std::shared_ptr<const std::vector<std::uint32_t>> spirv_shared(const ShaderEntry& entry) const {
         {
             std::lock_guard lock(cache_mutex_);
-            if (const auto it = cache_.find(entry.name); it != cache_.end()) return it->second;
+            if (const auto it = cache_.find(entry.name); it != cache_.end()) {
+                lru_.splice(lru_.begin(), lru_, it->second.lru);
+                return it->second.words;
+            }
         }
         BT_SECTION("spirv load");
         auto path = dir_;
@@ -930,11 +934,19 @@ public:
         if (shared->empty()) return shared;
         std::lock_guard lock(cache_mutex_);
         const std::size_t bytes = shared->size() * 4;
-        if (const auto it = cache_.find(entry.name); it != cache_.end()) return it->second;  // read twice at once
-        if (cache_bytes_ + bytes <= kCacheLimit) {
-            cache_bytes_ += bytes;
-            cache_.emplace(entry.name, shared);
+        if (const auto it = cache_.find(entry.name); it != cache_.end()) return it->second.words;  // read twice at once
+        if (bytes > kCacheLimit) return shared;
+        // Least recently used out until it fits: a module a pipeline still holds keeps its memory (shared), it is only
+        // read again the next time one is made from it
+        while (cache_bytes_ + bytes > kCacheLimit && !lru_.empty()) {
+            const auto old = cache_.find(lru_.back());
+            cache_bytes_ -= old->second.words->size() * 4;
+            cache_.erase(old);
+            lru_.pop_back();
         }
+        cache_bytes_ += bytes;
+        lru_.push_front(entry.name);
+        cache_.emplace(entry.name, Cached{shared, lru_.begin()});
         return shared;
     }
 
@@ -1099,10 +1111,18 @@ private:
     static std::FILE* open_binary(const std::filesystem::path& path) {
         return rt::os::open_file(path, "rb");
     }
-    static constexpr std::size_t kCacheLimit = 512u << 20;
+    // Modules kept in memory, least recently used out first. The corpus is ~18 GB: at 512 MB without eviction, the
+    // modules past the first ones loaded were read from disk at every pipeline made from them (tracy101: ~53k reads,
+    // 4 ms a frame)
+    static constexpr std::size_t kCacheLimit = std::size_t(2048) << 20;
     mutable std::mutex cache_mutex_;
     mutable std::unordered_map<std::string, bool> present_;  // module_present, under cache_mutex_
-    mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<std::uint32_t>>> cache_;
+    struct Cached {
+        std::shared_ptr<const std::vector<std::uint32_t>> words;
+        std::list<std::string>::iterator lru;
+    };
+    mutable std::unordered_map<std::string, Cached> cache_;
+    mutable std::list<std::string> lru_;  // most recently used first, under cache_mutex_
     mutable std::size_t cache_bytes_ = 0;
     mutable std::once_flag facts_once_;
     std::unique_ptr<FactsStore> facts_ = std::make_unique<FactsStore>();

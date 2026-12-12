@@ -8,6 +8,8 @@
 #include "vulkan/replay_draws.h"
 #include "vulkan/command_list.h"
 #include "vulkan/label_wait.h"
+#include "diag/gpu_markers.h"
+#include "diag/tracy.h"
 #include "vulkan/depth24.h"
 #include "vulkan/uav_clear.h"
 #include "vulkan/resource_tiling.h"
@@ -376,9 +378,11 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
     out.wrote_readback = false;
     out.readback_src_stages = 0;
 
+    tracy_cpu::Runs cpu_runs;  // Tracy: a CPU zone per run of one command type (diag/tracy.h)
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
         auto& p = out.commands[i];
+        cpu_runs.at(command.index(), gpu_markers::kind_name(std::uint8_t(command.index())));
         replay_position() = {i, command.index()};
         const auto bind = [&](ResourceId id) {
             const ResourceBinding* binding = resolve(id);

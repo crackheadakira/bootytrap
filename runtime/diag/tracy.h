@@ -3,9 +3,43 @@
 // GPU zones: diag/tracy_gpu.h.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+
 #if defined(TRACY_ENABLE)
 #include <tracy/Tracy.hpp>
+
+namespace bootytrap::tracy_cpu {
+// A loop over a command list's commands: one zone per run of one command type, opened where the type changes
+// (named by it) and closed by end() or at the end of the scope
+struct Runs {
+    std::optional<tracy::ScopedZone> zone;
+    std::size_t type = SIZE_MAX;
+    void at(std::size_t t, const char* name) {
+        if (t == type) return;
+        zone.reset();
+        type = t;
+        if (tracy::GetProfiler().IsConnected())
+            zone.emplace(std::uint32_t(__LINE__), __FILE__, std::strlen(__FILE__), "commands", 8, name,
+                         std::strlen(name), -1, true);
+    }
+    void end() {
+        zone.reset();
+        type = SIZE_MAX;
+    }
+    ~Runs() { end(); }
+};
+}  // namespace bootytrap::tracy_cpu
 #else
+namespace bootytrap::tracy_cpu {
+struct Runs {
+    void at(std::size_t, const char*) {}
+    void end() {}
+};
+}  // namespace bootytrap::tracy_cpu
+
 #define ZoneScoped
 #define ZoneScopedN(name)
 #define ZoneText(text, size)
