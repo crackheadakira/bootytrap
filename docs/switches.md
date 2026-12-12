@@ -219,6 +219,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_BINDLESS_IDLE_WAIT` | flag | `0` | Restore the vkDeviceWaitIdle when the bindless set changes (comparison) |
 | `BOOTYTRAP_CPU_TEXTURE_LABEL_REFRESH` | flag | `1` | Refill CPU-written title textures written since ExecuteCommandLists where a batch's label wait is met, before the commands after it (0: only at ExecuteCommandLists) |
 | `BOOTYTRAP_DRIVER_SUBMIT_THREAD` | flag | `1` | Start Mesa's submit thread on every queue at creation (one wait on an unsignalled timeline value, then a host signal): vkQueueSubmit only queues the work, instead of making the kernel submission on the calling thread until some submit happens to wait before its signal |
+| `BOOTYTRAP_DSTORAGE_CACHE_MB` | u64 | `3072` | DirectStorage: inflated zlib requests kept in memory (MiB, least recently used out; 0: off). The title loads the same assets again and again (aiming: 98% repeats, test109); a repeat is copied instead of read and inflated |
 | `BOOTYTRAP_DSTORAGE_IO` | str | `pread` | Native only: how DirectStorage reads files: pread (on the reader threads) or uring (io_uring, reads in flight without a thread each; the threads only decode) |
 | `BOOTYTRAP_DSTORAGE_IO_DEPTH` | u64 | `256` | Native, DSTORAGE_IO=uring: reads in flight at most (16-4096) |
 | `BOOTYTRAP_DSTORAGE_RANDOM_READS` | flag | `0` | Native only: the title's archives are opened for scattered reads (posix_fadvise RANDOM: no readahead) |

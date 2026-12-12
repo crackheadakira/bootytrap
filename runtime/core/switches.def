@@ -118,6 +118,7 @@ SWITCH(RECOPY_CHECK, flag, "0", probe, "Hash every window page copy to tell GPU 
 SWITCH(SHARED_TARGET_ZERO, flag, "0", probe, "Zero shared render targets' memory at creation (may wipe aliased data)")
 SWITCH(SKIP_DISPATCH, str, "", probe, "Comma list of pipeline-name substrings: such dispatches are not recorded")
 SWITCH(CLEAR_ALPHA_REFLECTION_RADIANCE, flag, "0", probe, "Clear the alpha reflection radiance UAV before the sky fallback dispatch")
+SWITCH(DSTORAGE_CACHE_MB, u64, "3072", queue, "DirectStorage: inflated zlib requests kept in memory (MiB, least recently used out; 0: off). The title loads the same assets again and again (aiming: 98% repeats, test109); a repeat is copied instead of read and inflated")
 SWITCH(DSTORAGE_READERS, u64, "24", queue, "DirectStorage reader threads (1-64): they read and decode the title's requests (24: sp632 halved the title's batch waits against 8)")
 SWITCH(DSTORAGE_IO, str, "pread", queue, "Native only: how DirectStorage reads files: pread (on the reader threads) or uring (io_uring, reads in flight without a thread each; the threads only decode)")
 SWITCH(DSTORAGE_IO_DEPTH, u64, "256", queue, "Native, DSTORAGE_IO=uring: reads in flight at most (16-4096)")

@@ -158,10 +158,15 @@ inline void report_loop() {
                 const std::int64_t v[4] = {stats::named("ds.zlib.file_n").load(), stats::named("ds.zlib.repeat_n").load(),
                                            stats::named("ds.zlib.file_bytes").load(),
                                            stats::named("ds.zlib.repeat_bytes").load()};
-                BT_INFO("census", "dstorage zlib repeats over 10 s: %lld of %lld file requests, %.1f of %.1f MB inflated\n",
+                static std::int64_t was_hits = 0, was_hit_bytes = 0;
+                const std::int64_t hits = stats::named("ds.cache.hits").load(),
+                                   hit_bytes = stats::named("ds.cache.hit_bytes").load();
+                BT_INFO("census", "dstorage zlib repeats over 10 s: %lld of %lld file requests, %.1f of %.1f MB inflated; "
+                        "%lld served from the inflate cache (%.1f MB)\n",
                         (long long)(v[1] - was[1]), (long long)(v[0] - was[0]), double(v[3] - was[3]) / 1e6,
-                        double(v[2] - was[2]) / 1e6);
+                        double(v[2] - was[2]) / 1e6, (long long)(hits - was_hits), double(hit_bytes - was_hit_bytes) / 1e6);
                 for (int i = 0; i < 4; ++i) was[i] = v[i];
+                was_hits = hits, was_hit_bytes = hit_bytes;
             }
             // per queue priority (low, normal, high, realtime), and the queue workers' waits
             static const char* const kPrio[] = {"low", "normal", "high", "realtime"};

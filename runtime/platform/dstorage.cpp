@@ -15,6 +15,7 @@
 //     between execute_request's read and its destination write).
 // Nothing here goes online or touches the GPU.
 #include "os/win32_types.h"
+#include <list>
 #include <d3d12.h>
 
 #include <algorithm>
@@ -375,6 +376,74 @@ private:
 
 HANDLE open_for_title(const WCHAR* path);  // the title's own CreateFileW (the factory, below)
 
+// Inflated zlib requests (BOOTYTRAP_DSTORAGE_CACHE_MB): the title streams the same assets out and in again (aiming
+// at a weapon: 98% of the zlib requests repeats, test109), which the console inflates in hardware; here a repeat is a
+// copy. Keyed by the file's path, offset and both sizes; least recently used out past the budget.
+class InflateCache {
+public:
+    static constexpr std::uint32_t kMaxEntry = 16u << 20;
+    struct Key {
+        std::uint64_t file;
+        std::uint64_t offset;
+        std::uint32_t source, size;
+        bool operator==(const Key&) const = default;
+    };
+    using Data = std::shared_ptr<const std::vector<std::uint8_t>>;
+
+    static bool on() {
+        static const bool enabled = budget() > 0;
+        return enabled;
+    }
+    static InflateCache& get() {
+        static InflateCache* cache = new InflateCache;  // never destroyed: readers may run while the process exits
+        return *cache;
+    }
+    Data find(const Key& k) {
+        std::lock_guard lock(mutex_);
+        const auto it = map_.find(k);
+        if (it == map_.end()) return nullptr;
+        lru_.splice(lru_.begin(), lru_, it->second.lru);
+        static auto& hits = bootytrap::stats::named("ds.cache.hits");
+        static auto& hit_bytes = bootytrap::stats::named("ds.cache.hit_bytes");
+        hits.fetch_add(1, std::memory_order_relaxed);
+        hit_bytes.fetch_add(k.size, std::memory_order_relaxed);
+        return it->second.data;
+    }
+    void put(const Key& k, const std::uint8_t* bytes, std::uint32_t size) {
+        auto data = std::make_shared<const std::vector<std::uint8_t>>(bytes, bytes + size);
+        std::lock_guard lock(mutex_);
+        if (map_.count(k)) return;
+        while (bytes_ + size > budget() && !lru_.empty()) {
+            const auto old = map_.find(lru_.back());
+            bytes_ -= old->second.data->size();
+            map_.erase(old);
+            lru_.pop_back();
+        }
+        lru_.push_front(k);
+        map_.emplace(k, Entry{std::move(data), lru_.begin()});
+        bytes_ += size;
+    }
+
+private:
+    struct Hash {
+        std::size_t operator()(const Key& k) const {
+            return std::size_t(k.file ^ (k.offset * 0x9E3779B97F4A7C15ull) ^ (std::uint64_t(k.size) << 32 | k.source));
+        }
+    };
+    struct Entry {
+        Data data;
+        std::list<Key>::iterator lru;
+    };
+    static std::uint64_t budget() {
+        static const std::uint64_t b = std::uint64_t(bootytrap::sw::get(bootytrap::sw::DSTORAGE_CACHE_MB)) << 20;
+        return b;
+    }
+    std::mutex mutex_;
+    std::unordered_map<Key, Entry, Hash> map_;
+    std::list<Key> lru_;
+    std::uint64_t bytes_ = 0;
+};
+
 class File final : public IDStorageFileX {
 public:
     // `path` is the title's; the reader is open on the host file it names. The size is read once at open, not per
@@ -461,6 +530,8 @@ public:
     const rt::os::Reader& reader() const { return reader_; }
     uint64_t size() const { return reader_.size(); }  // UINT64_MAX when unknown
     const rt::os::wstring& path() const { return path_; }
+    // The path's hash: the inflate cache's file key (the archives do not change while the game runs)
+    std::uint64_t path_key() const { return path_key_; }
     std::atomic<ULONG>& refs() { return refs_; }
 
 private:
@@ -469,6 +540,11 @@ private:
     std::condition_variable idle_;
     rt::os::Reader reader_;
     const rt::os::wstring path_;
+    const std::uint64_t path_key_ = [this] {
+        std::uint64_t h = 0xcbf29ce484222325ull;
+        for (const auto c : path_) h = (h ^ std::uint64_t(c)) * 0x100000001b3ull;
+        return h;
+    }();
     uint32_t pending_ = 0;
     bool closed_ = false;
 };
@@ -1451,6 +1527,16 @@ private:
         if (pages ? !r.DestinationPageArray : !r.Destination) return E_INVALIDARG;
         if (r.DestinationSize == 0) return S_OK;
         if (desc_.SourceType == DSTORAGE_REQUEST_SOURCE_FILE && r.File) note_zlib_repeat(r);
+        // A request inflated before (same file, offset and sizes): its bytes again, with no read or inflate
+        const bool cacheable = desc_.SourceType == DSTORAGE_REQUEST_SOURCE_FILE && e.file && InflateCache::on() &&
+                               r.DestinationSize <= InflateCache::kMaxEntry;
+        const InflateCache::Key key{cacheable ? e.file->path_key() : 0, r.FileOffset, r.SourceSize, r.DestinationSize};
+        if (cacheable) {
+            if (const auto hit = InflateCache::get().find(key)) {
+                ZoneTextF("cached");
+                return write_destination(e, hit->data(), r.DestinationSize);
+            }
+        }
         Bytes packed;
         if (const HRESULT hr = read_source(e, packed, pre); FAILED(hr)) return hr;
         // A failed decode may write a partial result. Stage it so the title's destination
@@ -1470,6 +1556,7 @@ private:
             return E_FAIL;
         }
         log_once("zlib", "zlib requests are inflated on the CPU");
+        if (cacheable) InflateCache::get().put(key, plain.data(), r.DestinationSize);
         return write_destination(e, plain.data(), r.DestinationSize);
     }
 
