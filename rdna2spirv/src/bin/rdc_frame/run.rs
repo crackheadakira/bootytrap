@@ -575,22 +575,27 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
             let res = run.run();
             let reads: Vec<(u64, u8)> = run.reads.borrow().iter().map(|(&a, &f)| (a, f)).collect();
             let writes: Vec<u64> = run.writes.borrow().iter().copied().collect();
+            let used = std::mem::take(&mut *run.descriptors.borrow_mut());
             (
                 run.steps,
                 res.err(),
                 run.traced.borrow().clone(),
                 reads,
                 writes,
+                used,
             )
         });
         let mut steps = 0u64;
         let mut errors = Vec::new();
         let mut reads = std::collections::BTreeMap::new();
         let mut stores = std::collections::BTreeSet::new();
-        for (g, (st, err, traced, rd, wr)) in results {
+        // the raw T#s and V#s the shader's instructions used
+        let mut used = std::collections::BTreeSet::<Vec<u32>>::new();
+        for (g, (st, err, traced, rd, wr, ds)) in results {
             steps += st;
             reads.extend(rd);
             stores.extend(wr);
+            used.extend(ds);
             if let Some(e) = err {
                 errors.push((g, e));
             }
@@ -632,58 +637,82 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
                 "  GPU checks skipped: {unmapped} unmapped reads, {} group errors",
                 errors.len()
             );
+            // where they were, as console VAs (heap base taken off), page by page
+            let mut pages = std::collections::BTreeMap::<u64, usize>::new();
+            for (&a, &f) in reads.iter() {
+                if f == rdna2spirv::interp::READ_UNMAPPED {
+                    *pages
+                        .entry(a.wrapping_sub(heap_base) & !0xffff)
+                        .or_default() += 1;
+                }
+            }
+            for (page, n) in pages.iter().take(12) {
+                println!("    unmapped: console page 0x{page:x}, {n} dwords");
+            }
         }
         #[allow(unused_mut)]
         let mut translated: Option<std::collections::BTreeMap<u64, Vec<u8>>> = None;
         #[cfg(feature = "gpu")]
         if let Some(dev) = device.as_ref().filter(|_| gpu_ok) {
-            let pages: std::collections::BTreeSet<u64> = job_pages(&reads, &stores)
+            let touched: std::collections::BTreeSet<u64> = job_pages(&reads, &stores)
                 .into_iter()
                 .filter(|&p| p >= heap_base)
-                .chain(descriptor_backing_pages(heap_base, &reads, |a| {
-                    before_map
-                        .get(&a)
-                        .copied()
-                        .or_else(|| store.word(a))
-                        .unwrap_or(0)
-                }))
                 .collect();
-            let set = if uses_descriptors {
-                Some(gpu_set0(frame, &store, &images, set0, false))
+            let backing = descriptor_backing_pages(heap_base, &used);
+            let pages: std::collections::BTreeSet<u64> = touched
+                .iter()
+                .copied()
+                .chain(backing.iter().copied())
+                .collect();
+            // Every page is copied into host memory and mapped on the GPU. Data that only looks like descriptors
+            // (ScreenProbes_TraceRays' BVH nodes) once added ~400k pages and the host ran out of memory.
+            const JOB_LIMIT: usize = 4 << 30;
+            if pages.len() * 65536 > JOB_LIMIT {
+                println!(
+                    "  translated shader on the GPU skipped: {} MiB of pages ({} read or written, {} more from descriptor-like words), over the {} MiB limit",
+                    pages.len() * 64 / 1024,
+                    touched.len(),
+                    pages.len() - touched.len(),
+                    JOB_LIMIT >> 20
+                );
             } else {
-                None
-            };
-            match set {
-                Some(Err(e)) => println!("  translated shader on the GPU skipped: {e}"),
-                set => {
-                    let set = set.map(|s| s.unwrap());
-                    if (!images.read.lock().unwrap().is_empty()
-                        || !images.written.lock().unwrap().is_empty())
-                        && set.as_ref().is_none_or(|s| s.images.is_empty())
-                        && !uses_raw_image_descriptors(&spirv)
-                    {
-                        println!(
-                            "  translated shader on the GPU skipped: image accesses were not bound to Vulkan images"
-                        );
-                    } else {
-                        match compare_on_gpu(
-                            dev,
-                            &store,
-                            &gpu,
-                            &o,
-                            wave,
-                            &spirv,
-                            &words,
-                            heap_base,
-                            groups,
-                            &before_map,
-                            &now,
-                            &pages,
-                            set.as_ref(),
-                            &images,
-                        ) {
-                            Ok(t) => translated = Some(t),
-                            Err(e) => println!("  translated shader on the GPU: {e}"),
+                let set = if uses_descriptors {
+                    Some(gpu_set0(frame, &store, &images, set0, false))
+                } else {
+                    None
+                };
+                match set {
+                    Some(Err(e)) => println!("  translated shader on the GPU skipped: {e}"),
+                    set => {
+                        let set = set.map(|s| s.unwrap());
+                        if (!images.read.lock().unwrap().is_empty()
+                            || !images.written.lock().unwrap().is_empty())
+                            && set.as_ref().is_none_or(|s| s.images.is_empty())
+                            && !uses_raw_image_descriptors(&spirv)
+                        {
+                            println!(
+                                "  translated shader on the GPU skipped: image accesses were not bound to Vulkan images"
+                            );
+                        } else {
+                            match compare_on_gpu(
+                                dev,
+                                &store,
+                                &gpu,
+                                &o,
+                                wave,
+                                &spirv,
+                                &words,
+                                heap_base,
+                                groups,
+                                &before_map,
+                                &now,
+                                &pages,
+                                set.as_ref(),
+                                &images,
+                            ) {
+                                Ok(t) => translated = Some(t),
+                                Err(e) => println!("  translated shader on the GPU: {e}"),
+                            }
                         }
                     }
                 }
@@ -724,6 +753,7 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
                 shader_names.get(&at).map(String::as_str),
                 &images,
                 (!whole).then_some(&stores),
+                &used,
             ) {
                 Ok(result) => {
                     if o.sweep {
@@ -1035,6 +1065,21 @@ fn compare_on_gpu(
             .or_else(|| store.word(a))
             .unwrap_or(0)
     };
+    if std::env::var("RDC_GPU_DRY").is_ok_and(|v| v == "1") {
+        let below_heap: Vec<u64> = page_set
+            .iter()
+            .copied()
+            .filter(|&p| p < heap)
+            .take(4)
+            .collect();
+        println!(
+            "  translated GPU dry run: no dispatch submitted; {} pages (raw image descriptors: {}, below heap: {:x?})",
+            page_set.len(),
+            uses_raw_image_descriptors(spirv),
+            below_heap
+        );
+        return Err("RDC_GPU_DRY requested".into());
+    }
     let pages: std::collections::BTreeMap<u64, Vec<u8>> = page_set
         .iter()
         .map(|&p| {
@@ -1046,21 +1091,6 @@ fn compare_on_gpu(
             )
         })
         .collect();
-    if std::env::var("RDC_GPU_DRY").is_ok_and(|v| v == "1") {
-        let below_heap: Vec<u64> = pages
-            .keys()
-            .copied()
-            .filter(|&p| p < heap)
-            .take(4)
-            .collect();
-        println!(
-            "  translated GPU dry run: no dispatch submitted; {} pages (raw image descriptors: {}, below heap: {:x?})",
-            pages.len(),
-            uses_raw_image_descriptors(spirv),
-            below_heap
-        );
-        return Err("RDC_GPU_DRY requested".into());
-    }
     let t0 = std::time::Instant::now();
     let (out, image_out) = dev.dispatch(
         spirv,
@@ -1545,6 +1575,7 @@ fn compare_with_console(
     name_hint: Option<&str>,
     images: &Images,
     only: Option<&std::collections::BTreeSet<u64>>,
+    used: &std::collections::BTreeSet<Vec<u32>>,
 ) -> Result<ConsoleResult, String> {
     const PAGE: u64 = 65536;
     let name = name_hint
@@ -1583,50 +1614,11 @@ fn compare_with_console(
     // the translation's own descriptor-bound buffers (BOUND_BASE) are not console memory: the console code never sees them
     let mut want: std::collections::BTreeSet<u64> =
         page_set.iter().copied().filter(|&p| p >= heap).collect();
-    // the textures behind every T# the dispatch read: the console code samples them from memory
+    // the textures and the whole buffers behind every T# and V# the shader used: the console code samples them
+    // from memory, and its own control flow may reach further into a buffer than the interpreter did
     let read_words: std::collections::BTreeSet<u64> = reads.keys().copied().collect();
-    let mut textures = 0usize;
-    for &a in read_words.iter().filter(|&&a| a % 32 == 0 && a >= heap) {
-        if !(1..8).all(|k| read_words.contains(&(a + 4 * k))) {
-            continue;
-        }
-        let w: Vec<u32> = (0..8).map(|k| pre(a + 4 * k)).collect();
-        let Some((va, bytes)) = texture_extent(&w) else {
-            continue;
-        };
-        if bytes > 512 << 20 {
-            println!(
-                "    T# at {:#x} spans {} MiB; skipped as implausible",
-                a.wrapping_sub(heap),
-                bytes >> 20
-            );
-            continue;
-        }
-        let start = heap.wrapping_add(va);
-        let lo = start & !(PAGE - 1);
-        let hi = start.saturating_add(bytes);
-        for p in (lo..hi).step_by(PAGE as usize) {
-            want.insert(p);
-        }
-        textures += 1;
-    }
-    // the whole range behind every V# the dispatch read: the console code's own control flow may reach further
-    // into a bound buffer than the interpreter did
-    for &a in read_words.iter().filter(|&&a| a % 16 == 0 && a >= heap) {
-        if !(1..4).all(|k| read_words.contains(&(a + 4 * k))) {
-            continue;
-        }
-        let w: Vec<u32> = (0..4).map(|k| pre(a + 4 * k)).collect();
-        let Some((va, bytes)) = buffer_extent(&w) else {
-            continue;
-        };
-        let start = heap.wrapping_add(va);
-        let lo = start & !(PAGE - 1);
-        let hi = start.saturating_add(bytes);
-        for p in (lo..hi).step_by(PAGE as usize) {
-            want.insert(p);
-        }
-    }
+    let textures = used.iter().filter(|w| w.len() == 8).count();
+    want.extend(descriptor_backing_pages(heap, used));
     let mut pages: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
     for &p in &want {
         // replayed writes over the capture's page
@@ -1648,6 +1640,10 @@ fn compare_with_console(
             continue;
         }
         let w: Vec<u32> = (0..4).map(|k| pre(a + 4 * k)).collect();
+        // only a V# the shader used: other words that look like one are data (BVH nodes)
+        if !used.contains(&w) {
+            continue;
+        }
         let sel_ok = (0..4).all(|i| matches!((w[3] >> (3 * i)) & 7, 0 | 1 | 4 | 5 | 6 | 7))
             && w[3] & 0xFFF != 0;
         let plausible = w[3] >> 30 == 0
@@ -1910,36 +1906,28 @@ fn job_pages(
     pages
 }
 
-// Add complete T#/V# backing ranges so native descriptor accesses on RADV see the same pages as the console ISA.
+// Add complete T#/V# backing ranges so native descriptor accesses on RADV see the same pages as the console ISA: the
+// descriptors the shader's instructions used, never read words that merely look like one
 fn descriptor_backing_pages(
     heap: u64,
-    reads: &std::collections::BTreeMap<u64, u8>,
-    pre: impl Fn(u64) -> u32,
+    used: &std::collections::BTreeSet<Vec<u32>>,
 ) -> std::collections::BTreeSet<u64> {
     const PAGE: u64 = 65536;
-    let read_words: std::collections::BTreeSet<u64> = reads.keys().copied().collect();
     let mut pages = std::collections::BTreeSet::new();
-    for &a in read_words.iter().filter(|&&a| a % 32 == 0 && a >= heap) {
-        if !(1..8).all(|k| read_words.contains(&(a + 4 * k))) {
-            continue;
-        }
-        let words: Vec<u32> = (0..8).map(|k| pre(a + 4 * k)).collect();
-        if let Some((va, bytes)) = texture_extent(&words)
-            && bytes <= 512 << 20
-        {
-            let start = heap.wrapping_add(va);
-            let low = start & !(PAGE - 1);
-            let high = start.saturating_add(bytes);
-            pages.extend((low..high).step_by(PAGE as usize));
-        }
-    }
-    for &a in read_words.iter().filter(|&&a| a % 16 == 0 && a >= heap) {
-        if !(1..4).all(|k| read_words.contains(&(a + 4 * k))) {
-            continue;
-        }
-        let words: Vec<u32> = (0..4).map(|k| pre(a + 4 * k)).collect();
-        if let Some((va, bytes)) = buffer_extent(&words) {
-            let start = heap.wrapping_add(va);
+    for w in used {
+        let extent = match w.len() {
+            8 => texture_extent(w).filter(|&(_, bytes)| bytes <= 512 << 20),
+            4 => buffer_extent(w),
+            _ => None,
+        };
+        if let Some((va, bytes)) = extent {
+            // a full GPU VA (bit 47 set: the upper half, sign-extended as the hardware and the interpreter read it)
+            // is already a GPU address; a console VA is relative to the heap
+            let start = if va >> 47 & 1 == 1 {
+                rdna2spirv::interp::gpu_address(va)
+            } else {
+                heap.wrapping_add(va)
+            };
             let low = start & !(PAGE - 1);
             let high = start.saturating_add(bytes);
             pages.extend((low..high).step_by(PAGE as usize));

@@ -436,6 +436,13 @@ pub const READ_MEMORY: u8 = 0;
 pub const READ_PAGER: u8 = 1;
 pub const READ_UNMAPPED: u8 = 2;
 
+/// A memory address as the GPU decodes it: the low 48 bits, sign-extended from bit 47. A shader's 64-bit address add
+/// can carry past bit 47 (ScreenProbes_TraceRays: console VAs with bit 48 set); the hardware reads the same page as
+/// without the carry, and so does the interpreter.
+pub fn gpu_address(a: u64) -> u64 {
+    (((a << 16) as i64) >> 16) as u64
+}
+
 pub const BI_NUM_WORKGROUPS: u32 = 24;
 pub const BI_WORKGROUP_ID: u32 = 26;
 pub const BI_LOCAL_INVOCATION_ID: u32 = 27;
@@ -957,6 +964,9 @@ pub struct Run<'m> {
     pub reads: std::cell::RefCell<std::collections::BTreeMap<u64, u8>>,
     /// with Config::log_reads: PSB dwords stored to (whether or not the value changed)
     pub writes: std::cell::RefCell<std::collections::BTreeSet<u64>>,
+    /// with Config::log_reads: every raw T# (8 words) and V# (4 words) an instruction used. What the shader really
+    /// addressed through descriptors; aligned read words that only look like one (BVH nodes) are not in it.
+    pub descriptors: std::cell::RefCell<std::collections::BTreeSet<Vec<u32>>>,
     /// lane 0's values of Config::trace ids, in order
     pub traced: std::cell::RefCell<Vec<(u32, String)>>,
     /// indices into descriptor arrays (UniformConstant globals): binding -> (highest index, accesses)
@@ -1011,6 +1021,7 @@ impl<'m> Run<'m> {
             unmapped: Default::default(),
             found: Default::default(),
             reads: Default::default(),
+            descriptors: Default::default(),
             writes: Default::default(),
             traced: Default::default(),
             descriptor_indices: Default::default(),
@@ -1305,6 +1316,7 @@ impl<'m> Run<'m> {
                 Ok(v)
             }
             Ptr::Psb { addr, ty } => self.load_bytes(*addr, *ty, &|a| {
+                let a = gpu_address(a);
                 if a % 4 != 0 {
                     return Err(format!("unaligned PSB access at {a:#x}"));
                 }
@@ -1433,6 +1445,7 @@ impl<'m> Run<'m> {
     }
 
     fn store_bytes(&mut self, addr: u64, ty: u32, v: Val) -> Result<(), String> {
+        let addr = gpu_address(addr);
         if addr % 4 != 0 {
             return Err(format!("unaligned PSB store at {addr:#x}"));
         }
@@ -1954,6 +1967,9 @@ impl<'m> Run<'m> {
                 if w[3] == 2 {
                     raw.extend(words(self.get(l, w[5])?)?);
                 }
+                if self.cfg.log_reads && w[3] != 3 && raw.len() == 8 {
+                    self.descriptors.borrow_mut().insert(raw.clone());
+                }
                 let index = self
                     .cfg
                     .images
@@ -1964,6 +1980,9 @@ impl<'m> Run<'m> {
             8 => {
                 // SBufferLoad(V#, byte offset)
                 let d = words(self.get(l, w[4])?)?;
+                if self.cfg.log_reads {
+                    self.descriptors.borrow_mut().insert(d.to_vec());
+                }
                 let off = self.s(l, w[5])?;
                 let base = vsharp_base(&d);
                 // the range in bytes: num_records, times the stride when the V# has one
@@ -1986,6 +2005,9 @@ impl<'m> Run<'m> {
                 let store = w[3] == 7;
                 let a = if store { 5 } else { 4 };
                 let d = words(self.get(l, w[a])?)?;
+                if self.cfg.log_reads {
+                    self.descriptors.borrow_mut().insert(d.to_vec());
+                }
                 let voff = self.s(l, w[a + 1])?;
                 let soff = self.s(l, w[a + 2])?;
                 let vindex = self.s(l, w[a + 3])?;
