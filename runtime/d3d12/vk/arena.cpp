@@ -528,7 +528,15 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
         }
         if (!limit) rt::d3d12_xs::take_gpu_page_events(window.events);
     }
-    for (const auto& e : window.events) hazard = hazard || e.hazard;
+    // The pages whose own change replaces or removes a mapping (gpu_pages.cpp marks those): only they wait for the
+    // GPU work before them; the flush's other pages bind ahead of that wait, as in a flush without a hazard
+    std::vector<std::uint64_t> hazard_vas;
+    for (const auto& e : window.events)
+        if (e.hazard) {
+            hazard = true;
+            if (e.va != ~std::uint64_t(0)) hazard_vas.push_back(e.va);
+        }
+    std::sort(hazard_vas.begin(), hazard_vas.end());
     {  // the census line's window figures (vk_census.h)
         static auto& slab = bootytrap::stats::named("window.events_slab");
         static auto& written = bootytrap::stats::named("window.events_written");
@@ -735,7 +743,17 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
             pages[kept++] = pages[i];
         }
         pages.resize(kept);
-        bind(pages);
+        if (hazard) {
+            std::vector<std::pair<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>>> replaced, rest;
+            for (const auto& page : pages)
+                (std::binary_search(hazard_vas.begin(), hazard_vas.end(), page.first) ? replaced : rest).push_back(page);
+            hazard = false;
+            bind(rest);
+            hazard = true;
+            bind(replaced);
+        } else {
+            bind(pages);
+        }
     }
     flush_image_binds(queue);
     return window.value;
