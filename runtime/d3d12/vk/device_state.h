@@ -8,6 +8,7 @@
 #include <functional>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -569,7 +570,30 @@ struct DeviceState {
         bool storage;
     };
     std::unordered_map<std::uintptr_t, RawSlot> raw_slots;
-    std::unordered_multimap<std::uint64_t, std::uintptr_t> raw_slot_images;
+    // The slots that show each texture now (raw_rewrite's work list), kept exact by raw_slot_set/raw_slot_erase: an
+    // entry per copy made it a multimap of duplicates (CopyDescriptors every frame, ~5 M a run) whose rehash held
+    // descriptor_mutex 100+ ms and stalled the submission thread's bindless prepare (tracy119)
+    std::unordered_map<std::uint64_t, std::unordered_set<std::uintptr_t>> raw_slot_images;
+    void raw_slot_set(std::uintptr_t slot, const RawSlot& value) {  // descriptor_mutex held
+        auto [it, added] = raw_slots.try_emplace(slot, value);
+        if (!added) {
+            if (it->second.address != value.address) raw_slot_unindex(it->second.address, slot);
+            it->second = value;
+        }
+        raw_slot_images[value.address].insert(slot);
+    }
+    void raw_slot_erase(std::uintptr_t slot) {  // descriptor_mutex held
+        const auto it = raw_slots.find(slot);
+        if (it == raw_slots.end()) return;
+        raw_slot_unindex(it->second.address, slot);
+        raw_slots.erase(it);
+    }
+    void raw_slot_unindex(std::uint64_t address, std::uintptr_t slot) {
+        const auto images = raw_slot_images.find(address);
+        if (images == raw_slot_images.end()) return;
+        images->second.erase(slot);
+        if (images->second.empty()) raw_slot_images.erase(images);
+    }
     std::map<bootytrap::DescriptorKey, bootytrap::gfx10::SamplerWords> raw_samplers;  // synthetic S# -> RADV's
 
     // RADV's S# for a synthetic one bind_sampler registered

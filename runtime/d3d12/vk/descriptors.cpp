@@ -474,7 +474,7 @@ bool DeviceState::raw_write_image(std::uintptr_t slot, const bootytrap::gfx10::I
     const bool ok = e != image_entries.end() && raw_image_words(e->second, storage, real);
     std::memcpy(reinterpret_cast<void*>(slot), real.data(), sizeof(real));  // a null descriptor without a view
     if (!ok) {
-        raw_slots.erase(slot);
+        raw_slot_erase(slot);
         if (std::any_of(synthetic.begin(), synthetic.end(), [](std::uint32_t word) { return word != 0; })) {
             BT_WARN_FIRST(32, "raw image", "no RADV descriptor for T# %08x %08x %08x %08x %08x %08x %08x %08x "
                                             "at heap slot %p; null descriptor written\n",
@@ -531,8 +531,7 @@ bool DeviceState::raw_write_image(std::uintptr_t slot, const bootytrap::gfx10::I
             }
         }
     }
-    raw_slots[slot] = {synthetic, real, e->second.address, e->second.dimension, storage};
-    raw_slot_images.emplace(e->second.address, slot);
+    raw_slot_set(slot, {synthetic, real, e->second.address, e->second.dimension, storage});
     // No hash key for these bytes: synthetic T#s RADV encodes alike (an explicit identity swizzle and none, say)
     // would give one key two indices, and every such write replaced it and rebuilt the bindless set (sp545/sp546:
     // RAM, VRAM and GTT exhausted before the first menu). Raw-ABI shaders do not look keys up.
@@ -552,11 +551,10 @@ void DeviceState::raw_copy(std::uintptr_t to, std::uintptr_t from, std::size_t c
     for (std::size_t i = 0; i < count; ++i) {
         const std::uintptr_t slot = to + i * kDescriptorSize;
         if (!sources[i].first) {
-            raw_slots.erase(slot);
+            raw_slot_erase(slot);
             continue;
         }
-        raw_slots[slot] = sources[i].second;
-        raw_slot_images.emplace(sources[i].second.address, slot);
+        raw_slot_set(slot, sources[i].second);
     }
 }
 
@@ -574,10 +572,11 @@ bool DeviceState::raw_synthetic(std::uintptr_t slot, bootytrap::gfx10::ImageWord
 
 void DeviceState::raw_rewrite(std::uint64_t address,
                               const std::function<const ImageEntry*(bootytrap::ImageDimension)>& to) {
-    const auto [first, last] = raw_slot_images.equal_range(address);
-    std::vector<std::pair<std::uint64_t, std::uintptr_t>> moved;
-    for (auto it = first; it != last; ++it) {
-        const std::uintptr_t slot = it->second;
+    const auto images = raw_slot_images.find(address);
+    if (images == raw_slot_images.end()) return;
+    const std::vector<std::uintptr_t> slots(images->second.begin(), images->second.end());
+    raw_slot_images.erase(images);
+    for (const std::uintptr_t slot : slots) {
         const auto rs = raw_slots.find(slot);
         if (rs == raw_slots.end() || rs->second.address != address ||
             std::memcmp(reinterpret_cast<const void*>(slot), rs->second.real.data(), sizeof(rs->second.real)) != 0)
@@ -587,15 +586,13 @@ void DeviceState::raw_rewrite(std::uint64_t address,
         if (target && raw_image_words(*target, rs->second.storage, real)) {
             rs->second.real = real;
             rs->second.address = target->address;
-            moved.push_back({target->address, slot});
+            raw_slot_images[target->address].insert(slot);
         } else {
             raw_slots.erase(rs);
         }
         std::memcpy(reinterpret_cast<void*>(slot), real.data(), sizeof(real));
         mirror_placed(slot, kDescriptorSize);
     }
-    raw_slot_images.erase(address);
-    for (const auto& m : moved) raw_slot_images.emplace(m.first, m.second);
 }
 
 // The buffer ranges the first `count` buffer descriptors (V#) of a table name, appended to `ranges` (base, size capped
