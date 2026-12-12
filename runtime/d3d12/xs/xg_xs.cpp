@@ -584,9 +584,12 @@ std::uint64_t linear_extent(const D3D12_RESOURCE_DESC& desc) {
 // (4 KiB tiles) or 12 (64 KiB), share one tile at offset 0. Each mip is tiled with the RDNA2 patterns of
 // d3d12/xs/gfx10_tiling.h. The swizzle mode is the low byte of the title's layout word (0x100 | mode, FUN_144ecc940):
 // 5 SW_4KB_S, 9 and 10 the 64 KiB block (SW_64KB_D in addrlib's naming, the pattern the pools were validated with).
-// Arrays (docs/textures_arrays.md): 64 KiB ones are mip-major (the tail tile of every slice first, then each mip from
-// the smallest with its slices back to back), 4 KiB ones slice-major (each slice a whole chain, as the cubemaps).
-// One mip is the same either way. Volumes are volume_layout's.
+// Arrays: slice-major, each slice a whole chain (as the cubemaps), in both tile sizes. That is the tiling
+// GetResourceTiling reports (console_tiles), and the streamer places each mip of each slice where it says
+// (TexStream_RequestMips, test136: the tails of a 3-slice 512x512 BC5 array at pages 0, 6 and 12). The archive's TTPF
+// records are mip-major (docs/textures_arrays.md), but only the file is: reading memory mip-major put a slice's tail
+// and mip 1 into mip 0 of the slice before it (test129: the blocks on the jacket, its wrinkle-map array).
+// Volumes are volume_layout's.
 
 struct ConsoleMip {
     std::uint32_t blocks_w = 0, blocks_h = 0;  // elements (pixels, or 4x4 blocks)
@@ -670,18 +673,9 @@ bool console_layout(const D3D12_RESOURCE_DESC& desc, std::uint32_t swizzle, Cons
     }
     out.size = at;
     const std::uint64_t slices = desc.DepthOrArraySize;
-    if (slices > 1 && four_k) {
+    if (slices > 1) {
         for (auto& m : out.mips) m.slice_stride = at;
         out.size = at * slices;
-    } else if (slices > 1) {
-        at = tail < mips ? slices * out.tile_bytes : 0;
-        for (unsigned i = tail; i < mips; ++i) out.mips[i].slice_stride = out.tile_bytes;
-        for (unsigned i = tail; i-- > 0;) {
-            out.mips[i].offset = at;
-            out.mips[i].slice_stride = sizes[i];
-            at += slices * sizes[i];
-        }
-        out.size = at;
     }
     return true;
 }
