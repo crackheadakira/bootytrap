@@ -193,17 +193,8 @@ constexpr Choice kOverlayModeItems[] = {{0, "Off"}, {1, "Full"}, {2, "Compact"}}
 constexpr Choice kOverlayPositionItems[] = {{0, "Top Left"},    {1, "Top"},    {2, "Top Right"},
                                             {3, "Left"},        {4, "Center"}, {5, "Right"},
                                             {6, "Bottom Left"}, {7, "Bottom"}, {8, "Bottom Right"}};
-constexpr Choice kOverlayScaleItems[] = {{50, "50%", 50},   {60, "60%", 60},   {70, "70%", 70},   {80, "80%", 80},
-                                         {90, "90%", 90},   {100, "100%", 100}, {110, "110%", 110}, {120, "120%", 120},
-                                         {130, "130%", 130}, {140, "140%", 140}, {150, "150%", 150}, {175, "175%", 175},
-                                         {200, "200%", 200}};
-constexpr Choice kOverlayOpacityItems[] = {{0, "0%", 0},     {10, "10%", 10}, {20, "20%", 20}, {30, "30%", 30},
-                                           {40, "40%", 40},   {50, "50%", 50}, {60, "60%", 60}, {70, "70%", 70},
-                                           {80, "80%", 80},   {90, "90%", 90}, {92, "92%", 92}, {100, "100%", 100}};
 constexpr Choices kOverlayModeChoices{kOverlayModeItems, std::size(kOverlayModeItems)};
 constexpr Choices kOverlayPositionChoices{kOverlayPositionItems, std::size(kOverlayPositionItems)};
-constexpr Choices kOverlayScaleChoices{kOverlayScaleItems, std::size(kOverlayScaleItems), "%", false, 0, true, 100};
-constexpr Choices kOverlayOpacityChoices{kOverlayOpacityItems, std::size(kOverlayOpacityItems), "%", false, 0, true, 92};
 // their values (the "member" each row reads and writes), filled from bootytrap::perf_overlay::settings() at install
 std::int32_t g_overlay[4] = {1, 2, 100, 92};
 
@@ -346,10 +337,12 @@ const Place kPlaces[] = {
      "and GPU load. F2 switches between them and hides it.", 0, &g_overlay[0]},
     {0xF001, "overlay.position", kVideoTab, kOverlaySection, {}, "Position", false, &kOverlayPositionChoices, 0,
      "Where on the screen the overlay sits.", 0, &g_overlay[1]},
-    {0xF002, "overlay.scale", kVideoTab, kOverlaySection, {}, "Scale", false, &kOverlayScaleChoices, 0,
-     "The overlay's size; 100% is its size at 1440p, and it follows the window's height.", 1, &g_overlay[2]},
-    {0xF003, "overlay.opacity", kVideoTab, kOverlaySection, {}, "Background Opacity", false, &kOverlayOpacityChoices, 0,
-     "How opaque the overlay's background is.", 1, &g_overlay[3]},
+    // plain integer sliders, the row writing the percentage itself: a stepped slider's snap needs the page to refresh
+    // the row after it, which only the title's change handler does (test88: they flickered between two sizes)
+    {0xF002, "overlay.scale", kVideoTab, kOverlaySection, {true, 50, 200, 5}, "Scale (%)", false, nullptr, 0,
+     "The overlay's size in percent; 100 is its size at 1440p, and it follows the window's height.", 1, &g_overlay[2]},
+    {0xF003, "overlay.opacity", kVideoTab, kOverlaySection, {true, 0, 100, 5}, "Background Opacity (%)", false, nullptr,
+     0, "How opaque the overlay's background is, in percent.", 1, &g_overlay[3]},
 };
 constexpr std::uint16_t kFrameRateLimitOffset = SYS(video, frameRateLimit);  // inject_rows' anchor
 #undef SYS
