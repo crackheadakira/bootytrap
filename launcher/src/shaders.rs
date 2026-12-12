@@ -49,9 +49,10 @@ fn fingerprint(
     wave64: bool,
 ) -> io::Result<String> {
     let mut hash = Sha256::new();
-    hash.update(format!("launcher-shaders-v1 {profile} {wave64}"));
-    let mut paths = vec![std::env::current_exe()?];
-    paths.extend(["shaders.rpf", EXE, BVH, FSPX].map(|name| game.join(name)));
+    hash.update(format!("launcher-shaders-v2 {profile} {wave64}"));
+    // The pipeline's sources (build.rs), not this executable: another frontend over the same work folder agrees
+    hash.update(env!("SHADER_PIPELINE_FINGERPRINT"));
+    let mut paths: Vec<_> = ["shaders.rpf", EXE, BVH, FSPX].map(|name| game.join(name)).into();
 
     paths.sort();
     for path in paths {

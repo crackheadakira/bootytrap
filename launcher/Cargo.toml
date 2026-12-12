@@ -17,6 +17,9 @@ rdna2spirv = { path = "../rdna2spirv" }
 sha2 = "0.10"
 launcher-shader-tools = { path = "shader-tools" }
 
+[build-dependencies]
+sha2 = "0.10"
+
 [workspace]
 members = ["shader-tools"]
 resolver = "2"

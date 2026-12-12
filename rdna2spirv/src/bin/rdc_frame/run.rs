@@ -1072,6 +1072,10 @@ fn compare_on_gpu(
         &pages,
         set0,
     )?;
+    // the translated dispatch's GPU time, timestamps around it (the console's: hw_replay_drm's gpu_us, below)
+    if let Some(us) = dev.last_us.get() {
+        println!("  GPU time translated {us:.1} us");
+    }
     if let Some(s0) = set0
         && std::env::var("RDC_GPU_SLOTS").is_ok_and(|v| v == "1")
     {
@@ -1770,6 +1774,15 @@ fn compare_with_console(
             "{launcher} failed: {}",
             String::from_utf8_lossy(&run.stderr).trim()
         ));
+    }
+    // hw_replay_drm's "gpu_us": submit to fence of the IB that holds the dispatch alone
+    if let Some(us) = String::from_utf8_lossy(&run.stdout)
+        .split_whitespace()
+        .skip_while(|w| *w != "gpu_us")
+        .nth(1)
+        .and_then(|v| v.parse::<f64>().ok())
+    {
+        println!("  GPU time console {us:.1} us");
     }
     let out = std::fs::read(dir.join("pages_out.bin")).map_err(|e| e.to_string())?;
     // RDC_ORACLE_KEEP=1: the job folder stays (to run hw_replay_drm on it by hand)
