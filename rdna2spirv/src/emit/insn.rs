@@ -3002,13 +3002,24 @@ impl Lower<'_> {
     /// cross_read with the source lane a compile-time pattern too: `lanes` gives each lane of a 32-lane group its
     /// source (bit 5 kept), and a bitwise pattern reads through lane_pattern instead of a shuffle by index
     fn cross_read_lanes(&mut self, x: Id, src: Id, lanes: Option<[u32; 32]>, fi: bool, w: &V) -> (Id, Id) {
+        self.cross_read_lanes_guard(x, src, lanes, fi, w.guard)
+    }
+
+    pub(super) fn cross_read_lanes_guard(
+        &mut self,
+        x: Id,
+        src: Id,
+        lanes: Option<[u32; 32]>,
+        fi: bool,
+        guard: Option<Bool>,
+    ) -> (Id, Id) {
         let pattern = lanes.and_then(|t| bitwise_pattern(&t)).filter(|_| {
             self.emu.is_none() && super::native(super::Native::LanePattern)
         });
         let Some(p) = pattern else {
-            return self.cross_read(x, src, fi, w);
+            return self.cross_read_guard(x, src, fi, guard);
         };
-        let on = match w.guard {
+        let on = match guard {
             _ if fi => self.bk(true),
             Some(g) => self.guard_on(g),
             None => self.bk(true),

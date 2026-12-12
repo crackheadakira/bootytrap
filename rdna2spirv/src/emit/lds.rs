@@ -341,7 +341,16 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, guard: Option<Bool>) -> R {
                 }
                 _ => return Err(()),
             };
-            let (val, ok) = l.cross_read_guard(address, src, false, guard);
+            // the same lanes as a compile-time table, for lane_pattern
+            let lanes: [u32; 32] = std::array::from_fn(|i| {
+                let i = i as u32;
+                if off16 <= 0x7fff {
+                    ((i & (off16 & 0x1f)) | (off16 >> 5 & 0x1f)) ^ (off16 >> 10 & 0x1f)
+                } else {
+                    (i & !3) | (off16 >> (2 * (i & 3)) & 3)
+                }
+            });
+            let (val, ok) = l.cross_read_lanes_guard(address, src, Some(lanes), false, guard);
             let z = l.u(0);
             let r = l.select_u(ok, val, z);
             l.put_vgpr(d, guard, r);
