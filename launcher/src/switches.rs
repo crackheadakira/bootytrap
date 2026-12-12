@@ -164,9 +164,24 @@ pub fn save_value(path: &Path, switch: &Switch, value: Option<&str>) -> io::Resu
         },
         None => {
             if let Some(line) = new_line {
-                // after the last top-level line that is not blank, before any table
-                let at = lines[..first_table].iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
-                lines.insert(at, line);
+                // after the last switch; with none yet, before the comments that introduce the first table
+                match lines[..first_table].iter().rposition(|l| key_line(l).is_some()) {
+                    Some(i) => lines.insert(i + 1, line),
+                    None => {
+                        let mut at = first_table;
+                        while at > 0 && lines[at - 1].trim_start().starts_with('#') {
+                            at -= 1;
+                        }
+                        let blank_before = at == 0 || lines[at - 1].trim().is_empty();
+                        lines.insert(at, line);
+                        if at < lines.len() - 1 {
+                            lines.insert(at + 1, String::new());
+                        }
+                        if !blank_before {
+                            lines.insert(at, String::new());
+                        }
+                    }
+                }
             }
         }
     }

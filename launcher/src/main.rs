@@ -44,8 +44,55 @@ enum Operation {
     Set { name: String, value: String },
     /// Remove a switch from the runtime's settings file (back to its default).
     Unset { name: String },
-    /// Run the game with the saved setup; the session log goes to <work>/logs.
-    Play,
+    /// Run the game with the saved setup; the session log goes to <work>/runs/<session>.log.
+    Play(PlayArgs),
+}
+
+/// One run's options, over the saved ones.
+#[derive(clap::Args)]
+struct PlayArgs {
+    /// The session's name (its log and captures folder); default play-<date>-<time>.
+    #[arg(long)]
+    session: Option<String>,
+    /// Run without the memory cap.
+    #[arg(long)]
+    no_memory_limit: bool,
+    /// Run without the VRAM guard.
+    #[arg(long)]
+    no_vram_guard: bool,
+    /// Developer: profile the run.
+    #[arg(long, value_enum)]
+    profile: Option<launch::Profiler>,
+    /// Developer: through the patched RenderDoc (F12 captures).
+    #[arg(long)]
+    renderdoc: bool,
+    /// Developer: RenderDoc's soft memory limit in MiB.
+    #[arg(long)]
+    renderdoc_memory: Option<u32>,
+    /// Developer: GPU breadcrumb markers (and a umr dump on the first stall).
+    #[arg(long)]
+    markers: bool,
+    /// Developer: with --markers, no umr dump.
+    #[arg(long)]
+    no_umr: bool,
+    /// Developer: RADV_DEBUG=hang dumps.
+    #[arg(long)]
+    radv_hang: bool,
+    /// Developer: map and bind only, run nothing.
+    #[arg(long)]
+    bind_only: bool,
+    /// Developer: end the run with SIGABRT after this many seconds.
+    #[arg(long)]
+    time_limit: Option<u64>,
+    /// Developer: the VRAM guard only logs.
+    #[arg(long)]
+    guard_log_only: bool,
+    /// Developer: start from an empty overlay.
+    #[arg(long)]
+    clear_overlay: bool,
+    /// Developer: more environment, NAME=VALUE (wins over the settings file).
+    #[arg(value_name = "NAME=VALUE")]
+    environment: Vec<String>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -71,6 +118,12 @@ struct Overrides {
     jobs: Option<std::num::NonZeroUsize>,
     #[arg(long, value_enum)]
     shader_profile: Option<ShaderProfile>,
+    /// The save folder (default: the runtime's).
+    #[arg(long)]
+    saves: Option<PathBuf>,
+    /// The runtime's settings file (default: ~/.config/bootytrap/settings.toml).
+    #[arg(long)]
+    settings: Option<PathBuf>,
     /// runtime: build the Windows runtime run under Wine (runtime/build/windows) instead of the native one.
     #[arg(long)]
     wine: bool,
@@ -105,6 +158,12 @@ fn execute() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(profile) = overrides.shader_profile {
         config.profile = profile;
+    }
+    if let Some(path) = &overrides.saves {
+        config.saves = Some(std::path::absolute(path)?);
+    }
+    if let Some(path) = &overrides.settings {
+        config.settings = Some(std::path::absolute(path)?);
     }
 
     let emit = |event| match event {
@@ -254,8 +313,39 @@ fn run_other(operation: &Operation, config: &Config) -> Result<(), Box<dyn std::
             switches::save_value(&file, s, None)?;
             println!("{} removed from {}", s.key(), file.display());
         }
-        Operation::Play => {
-            let launch = config.launch(launch::session_name())?;
+        Operation::Play(args) => {
+            let mut launch = config.launch(args.session.clone().unwrap_or_else(launch::session_name))?;
+            if args.no_memory_limit {
+                launch.options.memory_limit_gib = None;
+            }
+            if args.no_vram_guard {
+                launch.options.vram_guard = false;
+            }
+            let d = &mut launch.developer;
+            if let Some(p) = args.profile {
+                d.profiler = p;
+            }
+            d.renderdoc |= args.renderdoc;
+            if args.renderdoc_memory.is_some() {
+                d.renderdoc_memory_mib = args.renderdoc_memory;
+            }
+            if args.markers {
+                d.gpu_markers = true;
+                d.umr_on_stall = !args.no_umr;
+            }
+            d.radv_hang |= args.radv_hang;
+            d.bind_only |= args.bind_only;
+            if args.time_limit.is_some() {
+                d.time_limit_s = args.time_limit;
+            }
+            d.guard_log_only |= args.guard_log_only;
+            d.clear_overlay |= args.clear_overlay;
+            for pair in &args.environment {
+                if !pair.contains('=') {
+                    return Err(format!("not NAME=VALUE: {pair}").into());
+                }
+                d.environment.push(pair.clone());
+            }
             eprintln!("session log: {}", launch.log().display());
             let status = launch.play(&mut print_event)?;
             eprintln!("the game ended: {status}; log {}", launch.log().display());

@@ -78,6 +78,13 @@ pub struct Config {
     /// The runtime's settings file, when not its default location (BOOTYTRAP_SETTINGS at launch).
     #[serde(default)]
     pub settings: Option<PathBuf>,
+    /// The save folder, when not the runtime's default.
+    #[serde(default)]
+    pub saves: Option<PathBuf>,
+    #[serde(default)]
+    pub launch: launch::LaunchOptions,
+    #[serde(default)]
+    pub developer: launch::Developer,
 }
 
 impl Default for Config {
@@ -90,6 +97,9 @@ impl Default for Config {
             jobs: thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
             profile: ShaderProfile::Auto,
             settings: None,
+            saves: None,
+            launch: launch::LaunchOptions::default(),
+            developer: launch::Developer::default(),
         }
     }
 }
@@ -177,10 +187,14 @@ impl Config {
         let shaders = self.shaders()?;
         Ok(launch::Launch {
             runtime: launch::runtime_binary(&self.runtime().build_dir),
+            repo: self.repo.clone(),
             game: shaders.game,
             work: shaders.work,
             settings: self.settings.clone(),
+            saves: self.saves.clone(),
             session,
+            options: self.launch.clone(),
+            developer: self.developer.clone(),
         })
     }
 
