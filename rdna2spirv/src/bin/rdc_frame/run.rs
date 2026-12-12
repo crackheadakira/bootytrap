@@ -658,6 +658,21 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
                 .into_iter()
                 .filter(|&p| p >= heap_base)
                 .collect();
+            {
+                // read pages below the heap base: the translated job does not map them
+                let mut below = std::collections::BTreeMap::<u64, (usize, u8)>::new();
+                for (&a, &f) in reads.iter().filter(|(a, _)| **a < heap_base) {
+                    let e = below.entry(a & !0xffff).or_default();
+                    e.0 += 1;
+                    e.1 |= 1 << f;
+                }
+                if !below.is_empty() {
+                    println!("  {} read pages below the heap base (not in the translated job):", below.len());
+                    for (p, (n, from)) in below.iter().take(8) {
+                        println!("    {p:#x}: {n} dwords, sources {from:#b}");
+                    }
+                }
+            }
             let backing = descriptor_backing_pages(heap_base, &used);
             let pages: std::collections::BTreeSet<u64> = touched
                 .iter()
