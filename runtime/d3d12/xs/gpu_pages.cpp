@@ -175,13 +175,6 @@ void bvh_watch_written(const rt::xmem::GpuPageEvent* events, std::size_t n) {
 std::map<std::pair<void*, std::uint64_t>, std::pair<void*, std::uint64_t>> g_gpu_view_imported;
 std::unordered_set<std::uint64_t> g_gpu_view_direct;
 // BOOTYTRAP_FILL_CHECK: any page of [va, va + size) mapped by slot 31 (a copied page or a slab page bound in place)
-bool gpu_view_mapped(std::uint64_t va, std::size_t size) {
-    constexpr std::uint64_t kPage = 0x10000;
-    std::lock_guard lock(g_gpu_pages_mutex);
-    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage)
-        if (g_gpu_view_pages.count(page) || g_gpu_view_direct.count(page)) return true;
-    return false;
-}
 
 std::string describe_bvh_page(std::uint64_t gpu_va) {
     constexpr std::uint64_t kPage = 0x10000;
@@ -327,6 +320,38 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> g_gpu_unbound_ranges;  // b
 // Slot 31's pages that are pool pages in slabs (BOOTYTRAP_POOL_SLABS), bound directly: page VA -> the pool page's
 // address at g_stream_pool_map, whose mapping count XMem keeps (its memory goes back when no view shows it)
 std::unordered_map<std::uint64_t, std::uint64_t> g_gpu_view_pool;
+
+// BOOTYTRAP_FILL_CHECK: the first page of [va, va + size) slot 31 maps to a different backing than XMem's own record of
+// the address (what a write through XMem's views reaches); 0 when they agree
+std::uint64_t gpu_view_backing_differs(std::uint64_t va, std::size_t size) {
+    constexpr std::uint64_t kPage = 0x10000;
+    std::lock_guard lock(g_gpu_pages_mutex);
+    if (!g_gpu_pages.backing) return 0;
+    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage) {
+        void* gpu_section = nullptr;
+        std::uint64_t gpu_offset = 0;
+        if (const auto it = g_gpu_view_pages.find(page); it != g_gpu_view_pages.end()) {
+            gpu_section = it->second.first;
+            gpu_offset = it->second.second;
+        } else if (const auto d = g_gpu_view_pool.find(page); d != g_gpu_view_pool.end()) {
+            if (!g_gpu_pages.backing(d->second, gpu_section, gpu_offset)) continue;
+        } else {
+            continue;
+        }
+        void* section = nullptr;
+        std::uint64_t offset = 0;
+        if (!g_gpu_pages.backing(page, section, offset) || section != gpu_section || offset != gpu_offset) return page;
+    }
+    return 0;
+}
+
+bool gpu_view_mapped(std::uint64_t va, std::size_t size) {
+    constexpr std::uint64_t kPage = 0x10000;
+    std::lock_guard lock(g_gpu_pages_mutex);
+    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage)
+        if (g_gpu_view_pages.count(page) || g_gpu_view_direct.count(page)) return true;
+    return false;
+}
 
 // Whether slot 31 shows stream pool slab pages (bound directly) at every page of [va, va + size)
 bool gpu_view_pool_backed(std::uint64_t va, std::uint64_t size) {
