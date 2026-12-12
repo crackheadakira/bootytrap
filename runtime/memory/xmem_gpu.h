@@ -72,6 +72,11 @@ void take_gpu_written(std::vector<GpuPageEvent>& out);
 // memory destination writes title VAs directly, and the window's copies of those pages must follow (crash A, sp126:
 // a BVH streamed into a pool page whose window copy still held an older, rehydrated structure)
 void note_va_written(std::uint64_t va, std::size_t size);
+// Writes title memory through XMem's own long-lived view of the pages behind `va` (a section's or slab's whole view)
+// and announces the written pages as note_va_written does: no fault in the title's views, which XMem maps and unmaps
+// as the title streams (each first touch of a fresh view faulted, ~200 us waiting on the kernel's mapping lock while
+// aiming, test113). False, with nothing written, when a page has no such backing.
+bool va_write(std::uint64_t va, const void* data, std::size_t size);
 bool slab_backed(std::uint64_t va, std::uint64_t size);
 // GPU-visible title memory was made outside the slabs (a slab was full: a section or a plain allocation instead), so the
 // copy paths have work to do; d3d12::title_sync_now keeps them on from then on

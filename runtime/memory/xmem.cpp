@@ -2001,6 +2001,47 @@ void note_va_written(std::uint64_t va, std::size_t size) {
     }
 }
 
+bool va_write(std::uint64_t va, const void* data, std::size_t size) {
+    if (!size) return true;
+    physical::State& s = physical::state();
+    struct Span {
+        std::uint8_t* at;
+        std::size_t n;
+    };
+    std::vector<Span> spans;
+    std::vector<GpuPageEvent> written;
+    {
+        const physical::Locked lock(s);
+        for (std::uint64_t at = va; at < va + size;) {
+            const uintptr_t page = uintptr_t(at) & ~(uintptr_t(physical::kPage) - 1);
+            const std::size_t n = std::min<std::uint64_t>(page + physical::kPage, va + size) - at;
+            const auto v = s.views.find(page);
+            const auto d = v == s.views.end() ? s.pool_dir.find(page) : s.pool_dir.end();
+            if (v == s.views.end() && d == s.pool_dir.end()) return false;
+            const physical::Frame* f = physical::view_frame(s, v != s.views.end() ? v->second : d->second);
+            if (!f || !f->section) return false;
+            const auto it = s.sections.find(static_cast<HANDLE>(f->section));
+            if (it == s.sections.end()) return false;
+            if (!it->second.view) it->second.view = rt::os::vm::map_view({it->first}, 0, 0);
+            if (!it->second.view) return false;
+            spans.push_back({static_cast<std::uint8_t*>(it->second.view) + f->offset + (at - page), n});
+            if (v != s.views.end() && !(f->slab && !f->pool))
+                written.push_back({0, f->section, f->offset, false, std::uint32_t(at - page), std::uint32_t(at - page + n)});
+            at += n;
+        }
+    }
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    for (const Span& span : spans) {
+        std::memcpy(span.at, bytes, span.n);
+        bytes += span.n;
+    }
+    if (!written.empty()) {
+        const physical::Locked lock(s);
+        if (s.gpu_listening) s.gpu_written.insert(s.gpu_written.end(), written.begin(), written.end());
+    }
+    return true;
+}
+
 void* section_view(void* section, std::uint64_t& size) {
     physical::State& s = physical::state();
     const physical::Locked lock(s);

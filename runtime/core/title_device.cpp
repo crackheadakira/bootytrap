@@ -15,12 +15,15 @@ int range_mapped(std::uint64_t va, std::uint64_t size);
 bool title_written(std::uint64_t va, std::uint64_t size);
 bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write);
 void note_va_written(std::uint64_t va, std::size_t size);
+bool va_write(std::uint64_t va, const void* data, std::size_t size);
 }  // namespace rt::xmem
 namespace rt::dstorage {
 using PagesIo = bool (*)(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write);
 void set_pages_io(PagesIo io);
 using VaWritten = void (*)(std::uint64_t va, std::size_t size);
 void set_va_written(VaWritten written);
+using VaWrite = bool (*)(std::uint64_t va, const void* data, std::size_t size);
+void set_va_write(VaWrite write);
 }  // namespace rt::dstorage
 
 namespace rt::title_device {
@@ -59,6 +62,7 @@ void connect_title_memory() {
     rt::d3d12::set_written_query(&rt::xmem::title_written);
     rt::dstorage::set_pages_io(&rt::xmem::pages_io);
     rt::dstorage::set_va_written(&rt::xmem::note_va_written);
+    rt::dstorage::set_va_write(&rt::xmem::va_write);
     rt::d3d12_xs::set_gpu_pages({&rt::xmem::take_gpu_events, &rt::xmem::section_view, &rt::xmem::backing,
                                  &rt::xmem::take_gpu_written, &rt::xmem::slab_backed, &rt::xmem::pool_gpu_map,
                                  &rt::xmem::pool_gpu_unmap, &rt::xmem::move_slab_run_to_gtt});

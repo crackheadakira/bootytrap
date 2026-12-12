@@ -73,6 +73,8 @@ using PagesIo = bool (*)(const ULONG_PTR* pages, std::size_t offset, void* data,
 void set_pages_io(PagesIo io);
 using VaWritten = void (*)(std::uint64_t va, std::size_t size);
 void set_va_written(VaWritten written);
+using VaWrite = bool (*)(std::uint64_t va, const void* data, std::size_t size);
+void set_va_write(VaWrite write);
 }  // namespace rt::dstorage
 
 namespace {
@@ -82,6 +84,8 @@ std::atomic<rt::dstorage::PagesIo> g_pages_io{nullptr};
 // Told about every memory-destination write (rt::xmem::note_va_written, set by main): the D3D12 layer's copies of the
 // pages written must follow
 std::atomic<rt::dstorage::VaWritten> g_va_written{nullptr};
+// Writes through XMem's own view of title pages, announcing them (rt::xmem::va_write, set by main)
+std::atomic<rt::dstorage::VaWrite> g_va_write{nullptr};
 
 // A request owns its title-memory ranges from EnqueueRequest until the worker has
 // finished accessing them. The pager consults this without taking a queue lock.
@@ -1450,12 +1454,21 @@ private:
         bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, size);
         const std::int64_t t0 = bootytrap::stats::now_ns();
         open_for_kernel_write(r.Destination, size);
+        const auto va = reinterpret_cast<std::uint64_t>(r.Destination);
+        // Through XMem's long-lived view of the pages: the title's own view is mapped afresh as it streams, and each
+        // first touch of it faulted on the kernel's mapping lock (test113). Else into the title's view.
+        static auto& through = bootytrap::stats::named("ds.write.through");
+        bool done = false;
         {
             const WriteUsage usage;
-            if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
+            if (const rt::dstorage::VaWrite write = g_va_write.load(std::memory_order_acquire))
+                done = write(va, data, size);
+            if (done) through.fetch_add(1, std::memory_order_relaxed);
+            else if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
         }
         n_copy.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
-        note_written(e, size);
+        if (done) bootytrap::bvh_probe::note(va, size, "dstorage");
+        else note_written(e, size);
         return S_OK;
     }
 
@@ -1603,37 +1616,6 @@ private:
         thread_local Decoder decoder(libdeflate_alloc_decompressor(), libdeflate_free_decompressor);
         if (!decoder) return E_OUTOFMEMORY;
         static auto& decode_ns = bootytrap::stats::named("ds.decode_ns");
-        if (!pages) {
-            // Straight into the title's destination: no staging buffer and no second pass over the bytes. A failed
-            // decode leaves the destination undefined, as DirectStorage's own does. Guarded: a page XMem is remapping
-            // faults into its handler, which waits for the remap; a page really not mapped fails the request.
-            static auto& n_writes = bootytrap::stats::named("ds.write.n");
-            n_writes.fetch_add(1, std::memory_order_relaxed);
-            bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, r.DestinationSize);
-            libdeflate_result result = LIBDEFLATE_BAD_DATA;
-            const std::int64_t t0 = bootytrap::stats::now_ns();
-            open_for_kernel_write(r.Destination, r.DestinationSize);
-            const WriteUsage usage;
-            const bool mapped = rt::os::fault::guarded([&] {
-                result = libdeflate_zlib_decompress(decoder.get(), packed.data(), r.SourceSize, r.Destination,
-                                                    r.DestinationSize, nullptr);
-            });
-            decode_ns.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
-            if (!mapped) return E_DSTORAGE_ACCESS_VIOLATION;
-            if (result != LIBDEFLATE_SUCCESS) {
-                log_once("zlib-error", "a zlib request did not inflate to its destination size (E_FAIL)");
-                return E_FAIL;
-            }
-            log_once("zlib", "zlib requests are inflated on the CPU, straight into their destination");
-            if (cacheable) {
-                std::vector<std::uint8_t> copy(r.DestinationSize);
-                if (guarded_move(copy.data(), r.Destination, r.DestinationSize))
-                    InflateCache::get().put(key, std::move(copy));
-            }
-            note_written(e, r.DestinationSize);
-            return S_OK;
-        }
-        // A physical-page destination: staged, then written through XMem's page sections
         Bytes plain(r.DestinationSize);
         if (!plain) return E_OUTOFMEMORY;
         const std::int64_t inflate_t0 = bootytrap::stats::now_ns();
@@ -2005,6 +1987,7 @@ bool rt::dstorage::memory_in_use(std::uint64_t va, std::size_t bytes) {
 }
 
 void rt::dstorage::set_va_written(VaWritten written) { g_va_written.store(written, std::memory_order_release); }
+void rt::dstorage::set_va_write(VaWrite write) { g_va_write.store(write, std::memory_order_release); }
 
 // The console module names; docs/directstorage.md has the evidence and the confidence for each.
 SHIM_TABLE(dstorage,
