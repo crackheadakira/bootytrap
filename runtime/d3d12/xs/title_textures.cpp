@@ -487,8 +487,13 @@ private:
             t.gpu_epoch = epoch;
             live = gpu_view_backings(t.va, t.size, t.gpu_pages);
         }
-        if (live) upload_title_texture(t);
-        else bootytrap::stats::named("title_fill.unmapped").fetch_add(1, std::memory_order_relaxed);
+        if (live) {
+            d3d12::begin_worker_uploads();
+            upload_title_texture(t);
+            d3d12::end_worker_uploads();
+        } else {
+            bootytrap::stats::named("title_fill.unmapped").fetch_add(1, std::memory_order_relaxed);
+        }
         ID3D12Resource* resource = t.resource;
         {
             std::lock_guard lock(mutex_);
@@ -864,6 +869,7 @@ static void refresh_cpu_textures_at_label(std::uint64_t label) {
 void refresh_title_textures() {
     // Outside the registry lock: a worker's last Release of a texture destroys it, and its watch takes the lock.
     TitleFillPool::get().drain();
+    d3d12::take_worker_uploads();
     BT_SECTION("title textures refresh");
     std::lock_guard lock(g_title_textures_mutex);
     // Textures still waiting for their pages are looked at every 250 ms, not at every submit.

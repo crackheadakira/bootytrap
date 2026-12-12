@@ -506,6 +506,13 @@ bool detile_texture_regions(ID3D12Resource* resource, const TextureDetile* detil
 const void* fence_semaphore_of(ID3D12Fence* fence);
 void begin_deferred_uploads();
 void end_deferred_uploads();
+// A title texture fill worker's uploads (title_textures.cpp TitleFillPool): collected instead of run and waited for
+// on the staging queue (each wait queued behind the GPU's frame, 56-106 ms while loading, test124, with the
+// submission thread waiting for the workers in its drain); the drain's take_worker_uploads puts them first in the
+// ExecuteCommandLists batch, as that batch's own fills are
+void begin_worker_uploads();
+void end_worker_uploads();
+void take_worker_uploads();
 // The diagnostic run (diag/diag_log.h): whether a T#'s words are registered as a bindless image (1, 0, -1 without a
 // device), and a texture's mip 0 written to `file` with a one-line summary.
 int diag_tsharp_status(const std::uint32_t words[8]);

@@ -855,6 +855,48 @@ void end_deferred_uploads() {
     reap_staging();
 }
 
+namespace {
+thread_local std::vector<bootytrap::PendingUpload> t_worker_uploads;
+std::mutex g_worker_uploads_mutex;
+std::vector<bootytrap::PendingUpload> g_worker_uploads;
+}  // namespace
+
+void begin_worker_uploads() { bootytrap::pending_uploads = &t_worker_uploads; }
+
+void end_worker_uploads() {
+    bootytrap::pending_uploads = nullptr;
+    if (t_worker_uploads.empty()) return;
+    std::lock_guard lock(g_worker_uploads_mutex);
+    for (auto& u : t_worker_uploads) g_worker_uploads.push_back(std::move(u));
+    t_worker_uploads.clear();
+}
+
+// Into this thread's ExecuteCommandLists batch (begin_deferred_uploads); without one (SYNC_UPLOADS), run as before
+void take_worker_uploads() {
+    std::vector<bootytrap::PendingUpload> taken;
+    {
+        std::lock_guard lock(g_worker_uploads_mutex);
+        taken.swap(g_worker_uploads);
+    }
+    if (taken.empty()) return;
+    if (bootytrap::pending_uploads) {
+        for (auto& u : taken) bootytrap::pending_uploads->push_back(std::move(u));
+        return;
+    }
+    DeviceState* state = g_arena_state;
+    if (!state) return;
+    std::vector<const bootytrap::CommandList*> lists;
+    for (const auto& u : taken) lists.push_back(&u.list);
+    std::lock_guard lock(state->staging_mutex);
+    if (!state->staging_queue)
+        state->staging_queue =
+            std::make_unique<bootytrap::VulkanQueue>(*state->context, state->info.queue, state->info.queue_family);
+    if (state->staging_queue->ok()) {
+        state->staging_queue->execute(lists);
+        state->staging_queue->idle();
+    }
+}
+
 void title_tile_pool_stats(std::uint64_t& allocated, std::uint64_t& free_tiles) {
     allocated = free_tiles = 0;
     DeviceState* state = g_arena_state;
