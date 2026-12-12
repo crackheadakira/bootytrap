@@ -258,7 +258,8 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 kind = gpu_kinds::other;
             if (kind != gpu_kinds::kNone) gpu_kinds::mark(command_buffer, kind);
         }
-        {  // Tracy's GPU zone per run of one kind of work (diag/tracy_gpu.h)
+#if defined(TRACY_ENABLE)
+        if (tracy_gpu::connected()) {  // Tracy's GPU zone per run of one kind of work (diag/tracy_gpu.h)
             static thread_local std::uint8_t tracy_kind = 0xff;
             static thread_local VkCommandBuffer tracy_cb = VK_NULL_HANDLE;
             std::uint8_t kind = 0xff;
@@ -272,7 +273,6 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 tracy_cb = command_buffer;
             }
         }
-#if defined(TRACY_ENABLE)
         // Tracy's GPU zone for this command, named by its pipeline's shader or its type; consecutive draws with one
         // pipeline share one (diag/tracy_gpu.h)
         if (!memory_only && tracy_gpu::connected()) {
