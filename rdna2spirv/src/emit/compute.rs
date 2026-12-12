@@ -53,6 +53,9 @@ pub struct Lower<'a> {
     local_id: Id,
     /// A group whose last wave is partial runs padded to whole waves (LocalSize linear): its real thread count
     pad: Option<u32>,
+    /// Lanes past a DispatchX's thread counts left at entry (thread_limit_exit): a partial group's wave lacks lanes
+    /// the console has
+    pub(super) limit_exit: bool,
     lane_id: Id,
     glsl: Option<Id>,
     bootytrap: Option<Id>,
@@ -377,6 +380,7 @@ pub fn compute_module(
         local_id,
         // the console runs every wave with all its lanes, the ones past the group's threads with EXEC clear, and
         // whole-wave code (s_or_saveexec -1, v_readlane 63) reads them
+        limit_exit: thread_limit,
         pad: cs.filter(|_| !emulate && src.ms.is_none()).and_then(|c| {
             let n: u32 = c.size.iter().product();
             let w = if src.wave64 { 64 } else { 32 };

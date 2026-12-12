@@ -913,7 +913,24 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
                 return l.write_dst_scalar(v.dst, r);
             }
             let k = l.u(if l.wave64 { 63 } else { 31 });
-            let lane_m = l.uop(Op::BitwiseAnd, &[lane, k]);
+            let mut lane_m = l.uop(Op::BitwiseAnd, &[lane, k]);
+            // A fixed lane a partial group lacks (it left at the DispatchX thread counts) is undefined to read. Code
+            // compiled for full waves reads lane 63 for a whole-wave total (s_mov exec, -1, a DPP scan, v_readlane
+            // 63: test129 DepthProcessingHBO, 1,230 groups); the highest lane here holds that total over the lanes
+            // there are. A full group reads the lane it names, as before.
+            if l.limit_exit && l.m.constant_value(lane).is_some() {
+                let on = l.bk(true);
+                let (lo, hi) = l.ballot(on);
+                let here = l.lane_bit_at(lo, hi, lane_m);
+                let zero = l.u(0);
+                let high_any = l.bop(Op::INotEqual, &[hi, zero]);
+                let msb_hi = l.ext(l.t.uint, Glsl::FindUMsb, &[hi]);
+                let k32 = l.u(32);
+                let msb_hi = l.uop(Op::IAdd, &[msb_hi, k32]);
+                let msb_lo = l.ext(l.t.uint, Glsl::FindUMsb, &[lo]);
+                let last = l.select_u(high_any, msb_hi, msb_lo);
+                lane_m = l.select_u(here, lane_m, last);
+            }
             let r = l.broadcast(x, lane_m);
             // a spill slot a v_writelane filled and nothing wrote over since: the wave's value, no cross-lane read
             let slot = match (v.src.first(), l.m.constant_value(lane)) {
