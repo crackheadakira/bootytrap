@@ -85,6 +85,8 @@ struct Outcome {
     // (interface label, element) -> words, elements up to the mesh counts
     outputs: BTreeMap<(String, usize), Vec<u32>>,
     writes: BTreeMap<u64, u32>,
+    // image stores: (binding, array index, coordinate) -> texel
+    texels: BTreeMap<(u32, u64, Vec<i64>), [u32; 4]>,
     steps: u64,
 }
 
@@ -139,7 +141,10 @@ fn run_one(
             u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
         })
     }));
-    cfg.images = Some(Box::new(images.clone()));
+    let stores: crate::synth::ImageStores = Default::default();
+    let mut own = images.clone();
+    own.stores = Some(stores.clone());
+    cfg.images = Some(Box::new(own));
     if let Some(li) = lane_inputs {
         for (&(lane, var), w) in li {
             let v = if w.len() == 1 {
@@ -195,10 +200,12 @@ fn run_one(
         .iter()
         .map(|&a| (a, mem.get(a).unwrap_or(0xdead_beef)))
         .collect();
+    let texels = stores.lock().unwrap().clone();
     Ok(Outcome {
         counts,
         outputs,
         writes,
+        texels,
         steps: run.steps,
     })
 }
@@ -345,12 +352,27 @@ pub fn lanediff(args: &[String]) -> Result<(), String> {
             if mem_diff > 0 {
                 lines.push(format!("memory: {mem_diff} of {} written words differ", addrs.len()));
             }
+            let keys: std::collections::BTreeSet<_> = ra.texels.keys().chain(rb.texels.keys()).cloned().collect();
+            let mut tex_diff = 0;
+            for k in &keys {
+                let (x, y) = (ra.texels.get(k), rb.texels.get(k));
+                if x != y {
+                    if tex_diff == 0 {
+                        lines.push(format!("image {:?}: A {x:08x?} B {y:08x?}", k));
+                    }
+                    tex_diff += 1;
+                }
+            }
+            if tex_diff > 0 {
+                lines.push(format!("images: {tex_diff} of {} stored texels differ", keys.len()));
+            }
             if lines.is_empty() {
                 println!(
-                    "seed {seed} group {g}: same (counts {:?}, {} outputs, {} writes; steps A {} B {})",
+                    "seed {seed} group {g}: same (counts {:?}, {} outputs, {} writes, {} texels; steps A {} B {})",
                     ra.counts,
                     ra.outputs.len(),
                     ra.writes.len(),
+                    ra.texels.len(),
                     ra.steps,
                     rb.steps
                 );

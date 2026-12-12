@@ -94,7 +94,12 @@ pub(crate) struct Env {
 pub(crate) struct SynthImages {
     by_base: victory_shader::hash::HashMap<u64, usize>,
     entries: Vec<([u32; 3], [u32; 4])>,
+    // lanediff: the texels a run stores, by (binding, array index, coordinate), the last store winning
+    pub(crate) stores: Option<ImageStores>,
 }
+
+pub(crate) type ImageStores =
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<(u32, u64, Vec<i64>), [u32; 4]>>>;
 
 impl SynthImages {
     fn entry(&self, h: &rdna2spirv::interp::Handle) -> ([u32; 3], [u32; 4]) {
@@ -115,7 +120,11 @@ impl rdna2spirv::interp::ImageAccess for SynthImages {
     fn fetch(&self, h: &rdna2spirv::interp::Handle, _: &[i64], _: u32) -> [u32; 4] {
         self.entry(h).1
     }
-    fn write(&self, _: &rdna2spirv::interp::Handle, _: &[i64], _: [u32; 4]) {}
+    fn write(&self, h: &rdna2spirv::interp::Handle, coord: &[i64], texel: [u32; 4]) {
+        if let Some(s) = &self.stores {
+            s.lock().unwrap().insert((h.binding, h.index, coord.to_vec()), texel);
+        }
+    }
     fn size(&self, h: &rdna2spirv::interp::Handle, _: u32) -> [u32; 3] {
         self.entry(h).0
     }
