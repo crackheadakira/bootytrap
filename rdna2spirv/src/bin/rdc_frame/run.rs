@@ -1107,12 +1107,19 @@ fn compare_on_gpu(
         })
         .collect();
     // the PRT window as GPU addresses, and 1 GiB below console 0 (an address the translation computes under the
-    // console's memory, as dispatch_oracle's GPU_BELOW)
+    // console's memory, as dispatch_oracle's GPU_BELOW); the same window in the bit-46-cleared form, where every page
+    // is bound a second time (test129 235918: a scalar load through that form faulted the translated side)
     let (lo, hi) = prt_window(heap, page_set.iter().copied());
-    dev.prt.set(Some((
+    let window = (
         heap.wrapping_add(lo).saturating_sub(1 << 30),
         heap.checked_add(hi).unwrap_or(0xffff_ffff_ffff_0000),
-    )));
+    );
+    let mut windows = vec![window];
+    if window.0 >> 46 & 3 == 3 && window.1 >> 46 & 3 == 3 {
+        windows.push((window.0 & !(1u64 << 46), window.1 & !(1u64 << 46)));
+    }
+    dev.prt.replace(windows);
+    dev.bit46_aliases.set(true);
     let t0 = std::time::Instant::now();
     let (out, image_out) = dev.dispatch(
         spirv,

@@ -64,10 +64,14 @@ pub struct Gpu {
     pool: vk::CommandPool,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub name: String,
-    /// [lo, hi) (GPU addresses) to cover around the pages with unbound sparse buffers, whose pages RADV maps as
-    /// PRT (reads 0, writes dropped), so a stray access cannot fault (rdc_frame synth: on RDNA2 a fault stalls the
+    /// Windows [lo, hi) (GPU addresses) to cover around the pages with unbound sparse buffers, whose pages RADV maps
+    /// as PRT (reads 0, writes dropped), so a stray access cannot fault (rdc_frame synth: on RDNA2 a fault stalls the
     /// wave, the ring times out, and a failed ring reset ends in a full GPU reset)
-    pub prt: std::cell::Cell<Option<(u64, u64)>>,
+    pub prt: std::cell::RefCell<Vec<(u64, u64)>>,
+    /// Without raw addresses: each page also bound at its bit-46-cleared address, to the same memory. The console
+    /// reaches the same memory through both forms, and its pointers and V#s can hold either (rdc_frame replay;
+    /// hw_replay_drm's `alias` lines on the console side)
+    pub bit46_aliases: std::cell::Cell<bool>,
     /// The last dispatch's GPU time in microseconds, from timestamps around it (rdc_frame synth's timing)
     pub last_us: std::cell::Cell<Option<f64>>,
     timestamp_ns: f32,
@@ -184,7 +188,8 @@ impl Gpu {
             pool,
             memory,
             name,
-            prt: std::cell::Cell::new(None),
+            prt: Default::default(),
+            bit46_aliases: std::cell::Cell::new(false),
             last_us: std::cell::Cell::new(None),
             timestamp_ns,
         })
@@ -230,17 +235,22 @@ impl Gpu {
             }
         };
         let mut chunks: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+        // the chunks' grid: raw addresses from 0, else from the heap base
+        let origin = if raw_addresses { 0 } else { heap % chunk_size };
         for &p in pages.keys() {
             if !raw_addresses && p < heap {
                 return Err(format!("page {p:#x} below the heap base {heap:#x}"));
             }
             let va = gpu_va(p);
-            let base = if raw_addresses {
-                va & !(chunk_size - 1)
-            } else {
-                heap + (p - heap) / chunk_size * chunk_size
-            };
-            chunks.entry(base).or_default().push((p, va));
+            let mut at = vec![va];
+            // the bit-46-cleared form of a high-half address, as the console has it
+            if !raw_addresses && self.bit46_aliases.get() && va >> 47 & 1 == 1 && va >> 46 & 1 == 1 {
+                at.push(va & !(1u64 << 46));
+            }
+            for va in at {
+                let base = origin + (va - origin) / chunk_size * chunk_size;
+                chunks.entry(base).or_default().push((p, va));
+            }
         }
         let mut cleanup: Vec<Box<dyn FnOnce(&ash::Device)>> = Vec::new();
         let mut timing: Option<vk::QueryPool> = None;
@@ -281,9 +291,7 @@ impl Gpu {
             }
             // the gaps between the chunks in the PRT range: unbound sparse buffers, at most 1 GiB each, chunk-aligned
             let mut prt_buffers = 0usize;
-            if let Some((lo, hi)) = self.prt.get() {
-                // on the chunks' grid: raw addresses from 0, else from the heap base (rdc_frame replay's jobs)
-                let origin = if raw_addresses { 0 } else { heap % chunk_size };
+            for &(lo, hi) in self.prt.borrow().iter() {
                 let (lo, hi) = (
                     origin + (lo - origin).div_ceil(chunk_size) * chunk_size,
                     origin + (hi - origin) / chunk_size * chunk_size,
@@ -370,15 +378,18 @@ impl Gpu {
             for (&base, list) in &chunks {
                 let mut v = Vec::new();
                 for &(p, va) in list {
+                    // a page and its alias share one slot of memory
+                    let offset = *where_.entry(p).or_insert_with(|| {
+                        slot += 1;
+                        (slot - 1) * PAGE
+                    });
                     v.push(
                         vk::SparseMemoryBind::default()
                             .resource_offset(va - base)
                             .size(PAGE)
                             .memory(mem)
-                            .memory_offset(slot * PAGE),
+                            .memory_offset(offset),
                     );
-                    where_.insert(p, slot * PAGE);
-                    slot += 1;
                 }
                 binds.push((buffers[&base], v));
             }

@@ -439,8 +439,11 @@ pub const READ_UNMAPPED: u8 = 2;
 /// A memory address as the GPU decodes it: the low 48 bits, sign-extended from bit 47. A shader's 64-bit address add
 /// can carry past bit 47 (ScreenProbes_TraceRays: console VAs with bit 48 set); the hardware reads the same page as
 /// without the carry, and so does the interpreter.
+/// In the high half the bit-46-cleared form reaches the same memory, as on the console (its pointers and V#s hold
+/// either form; hw_replay_drm maps both): it reads as the bit-46-set address.
 pub fn gpu_address(a: u64) -> u64 {
-    (((a << 16) as i64) >> 16) as u64
+    let a = (((a << 16) as i64) >> 16) as u64;
+    if a >> 63 == 1 { a | 1 << 46 } else { a }
 }
 
 pub const BI_NUM_WORKGROUPS: u32 = 24;

@@ -556,7 +556,7 @@ pub fn synth(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "gpu")]
     let dev = crate::gpu::Gpu::new()?;
     #[cfg(feature = "gpu")]
-    dev.prt.set(Some((PRT_LO, PRT_HI)));
+    dev.prt.replace(vec![(PRT_LO, PRT_HI)]);
     let mut matched = 0;
     // GPU page faults the kernel logged so far for one process (amdgpu prints "Process <name> pid <pid>" after each
     // fault): a seed during which its console or translated process faulted compared memory one side could not reach,

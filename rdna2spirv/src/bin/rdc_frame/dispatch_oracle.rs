@@ -506,7 +506,7 @@ pub fn dispatch_oracle(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "gpu")]
     let dev = crate::gpu::Gpu::new()?;
     #[cfg(feature = "gpu")]
-    dev.prt.set(Some((GPU_HEAP - GPU_BELOW, PRT_HI + GPU_HEAP)));
+    dev.prt.replace(vec![(GPU_HEAP - GPU_BELOW, PRT_HI + GPU_HEAP)]);
     #[cfg(feature = "gpu")]
     let gpu_push = {
         let mut p = push.clone();
