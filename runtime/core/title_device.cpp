@@ -24,15 +24,7 @@ using VaWritten = void (*)(std::uint64_t va, std::size_t size);
 void set_va_written(VaWritten written);
 using VaWrite = bool (*)(std::uint64_t va, const void* data, std::size_t size);
 void set_va_write(VaWrite write);
-using GpuViewMapped = bool (*)(std::uint64_t va, std::size_t size);
-void set_gpu_view_mapped(GpuViewMapped mapped);
-using GpuViewDiffers = std::uint64_t (*)(std::uint64_t va, std::size_t size);
-void set_gpu_view_differs(GpuViewDiffers differs);
 }  // namespace rt::dstorage
-namespace rt::d3d12_xs::xsd {
-bool gpu_view_mapped(std::uint64_t va, std::size_t size);
-std::uint64_t gpu_view_backing_differs(std::uint64_t va, std::size_t size);
-}
 
 namespace rt::title_device {
 namespace {
@@ -71,8 +63,6 @@ void connect_title_memory() {
     rt::dstorage::set_pages_io(&rt::xmem::pages_io);
     rt::dstorage::set_va_written(&rt::xmem::note_va_written);
     rt::dstorage::set_va_write(&rt::xmem::va_write);
-    rt::dstorage::set_gpu_view_mapped(&rt::d3d12_xs::xsd::gpu_view_mapped);
-    rt::dstorage::set_gpu_view_differs(&rt::d3d12_xs::xsd::gpu_view_backing_differs);
     rt::d3d12_xs::set_gpu_pages({&rt::xmem::take_gpu_events, &rt::xmem::section_view, &rt::xmem::backing,
                                  &rt::xmem::take_gpu_written, &rt::xmem::slab_backed, &rt::xmem::pool_gpu_map,
                                  &rt::xmem::pool_gpu_unmap, &rt::xmem::move_slab_run_to_gtt});

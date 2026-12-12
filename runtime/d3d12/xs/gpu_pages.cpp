@@ -174,7 +174,6 @@ void bvh_watch_written(const rt::xmem::GpuPageEvent* events, std::size_t n) {
 // (imported VkDeviceMemory, offset), and the VAs bound so
 std::map<std::pair<void*, std::uint64_t>, std::pair<void*, std::uint64_t>> g_gpu_view_imported;
 std::unordered_set<std::uint64_t> g_gpu_view_direct;
-// BOOTYTRAP_FILL_CHECK: any page of [va, va + size) mapped by slot 31 (a copied page or a slab page bound in place)
 
 std::string describe_bvh_page(std::uint64_t gpu_va) {
     constexpr std::uint64_t kPage = 0x10000;
@@ -321,86 +320,6 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> g_gpu_unbound_ranges;  // b
 // address at g_stream_pool_map, whose mapping count XMem keeps (its memory goes back when no view shows it)
 std::unordered_map<std::uint64_t, std::uint64_t> g_gpu_view_pool;
 
-// BOOTYTRAP_FILL_CHECK: the last slot 31 changes of each GPU page (test129: two pages of a texture array mapped to
-// other textures' pool pages while the title's data for them sat in other frames), for gpu_page_history
-struct MapNote {
-    ULONGLONG ms = 0;
-    char what = 0;               // 'm' mapped, 'u' unmapped, 'x' not resolved (kept the old mapping)
-    std::uint64_t pool_page = 0;
-    std::uint64_t dir_va = 0;
-    void* section = nullptr;
-    std::uint64_t offset = 0;
-};
-std::unordered_map<std::uint64_t, std::array<MapNote, 4>> g_map_history;  // under g_gpu_pages_mutex
-
-void note_map(std::uint64_t va, char what, std::uint64_t pool_page, std::uint64_t dir_va, void* section,
-              std::uint64_t offset) {
-    static const bool check = sw::get(sw::FILL_CHECK);
-    if (!check) return;
-    auto& h = g_map_history[va];
-    std::rotate(h.begin(), h.begin() + 3, h.end());
-    h[0] = {rt::os::tick_ms(), what, pool_page, dir_va, section, offset};
-}
-
-// The page's last slot 31 changes, newest first, and what the pool directory gives its last pool page now
-std::string gpu_page_history(std::uint64_t va) {
-    std::lock_guard lock(g_gpu_pages_mutex);
-    const auto it = g_map_history.find(va);
-    if (it == g_map_history.end()) return "no slot 31 history";
-    std::string out;
-    const ULONGLONG now = rt::os::tick_ms();
-    for (const MapNote& n : it->second) {
-        if (!n.what) break;
-        char one[200];
-        std::snprintf(one, sizeof(one), "[%.1f s ago %s pool page %llu -> %p+0x%llx] ", double(now - n.ms) / 1000.0,
-                      n.what == 'm' ? "mapped" : n.what == 'u' ? "unmapped" : "NOT RESOLVED",
-                      (unsigned long long)n.pool_page, n.section, (unsigned long long)n.offset);
-        out += one;
-    }
-    const MapNote& last = it->second[0];
-    void* section = nullptr;
-    std::uint64_t offset = 0;
-    if (last.what == 'm' && g_gpu_pages.backing && g_gpu_pages.backing(last.dir_va, section, offset)) {
-        char one[120];
-        std::snprintf(one, sizeof(one), "; the directory gives that pool page %p+0x%llx now", section,
-                      (unsigned long long)offset);
-        out += one;
-    }
-    return out;
-}
-
-// BOOTYTRAP_FILL_CHECK: the first page of [va, va + size) slot 31 maps to a different backing than XMem's own record of
-// the address (what a write through XMem's views reaches); 0 when they agree
-std::uint64_t gpu_view_backing_differs(std::uint64_t va, std::size_t size) {
-    constexpr std::uint64_t kPage = 0x10000;
-    std::lock_guard lock(g_gpu_pages_mutex);
-    if (!g_gpu_pages.backing) return 0;
-    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage) {
-        void* gpu_section = nullptr;
-        std::uint64_t gpu_offset = 0;
-        if (const auto it = g_gpu_view_pages.find(page); it != g_gpu_view_pages.end()) {
-            gpu_section = it->second.first;
-            gpu_offset = it->second.second;
-        } else if (const auto d = g_gpu_view_pool.find(page); d != g_gpu_view_pool.end()) {
-            if (!g_gpu_pages.backing(d->second, gpu_section, gpu_offset)) continue;
-        } else {
-            continue;
-        }
-        void* section = nullptr;
-        std::uint64_t offset = 0;
-        if (!g_gpu_pages.backing(page, section, offset) || section != gpu_section || offset != gpu_offset) return page;
-    }
-    return 0;
-}
-
-bool gpu_view_mapped(std::uint64_t va, std::size_t size) {
-    constexpr std::uint64_t kPage = 0x10000;
-    std::lock_guard lock(g_gpu_pages_mutex);
-    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage)
-        if (g_gpu_view_pages.count(page) || g_gpu_view_direct.count(page)) return true;
-    return false;
-}
-
 // Whether slot 31 shows stream pool slab pages (bound directly) at every page of [va, va + size)
 bool gpu_view_pool_backed(std::uint64_t va, std::uint64_t size) {
     constexpr std::uint64_t kPage = 0x10000;
@@ -453,7 +372,6 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                     g_gpu_view_events.push_back({va, nullptr, 0, g_gpu_view_direct.erase(va) != 0});
                     g_view_changed_for_textures.push_back(va);
                     g_gpu_view_pages.erase(va);
-                    note_map(va, 'u', 0, 0, nullptr, 0);
                     drop_pool_page(va);
                     bootytrap::pool_access::note(false, va, false);  // DEBUG: BOOTYTRAP_POOL_ACCESS
                     bootytrap::pool_writes::note(false, va, false);
@@ -472,10 +390,8 @@ void map_gpu_pages(std::uint32_t batch_count, const GpuPageBatch* batches, std::
                     !(g_gpu_pages.pool_gpu_map ? g_gpu_pages.pool_gpu_map(dir_va, va, section, offset, slab)
                                                : g_gpu_pages.backing(dir_va, section, offset))) {
                     ++missing;
-                    note_map(va, 'x', page, dir_va, nullptr, 0);
                     continue;
                 }
-                note_map(va, 'm', page, dir_va, section, offset);
                 drop_pool_page(va);  // what slot 31 showed there before
                 if (was_mapped) replacing.push_back(g_gpu_view_events.size());
                 if (slab) {  // the title's own memory: bound where slot 31 maps it
