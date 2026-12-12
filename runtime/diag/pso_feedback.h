@@ -1,7 +1,7 @@
 // Pipeline creation by cache outcome, for the performance log (diag/perf_overlay.cpp's "perf: pipelines" line): the
-// driver's VkPipelineCreationFeedback on every pipeline the runtime creates for the title, per kind. A hit is a
-// pipeline the cache gave back (RADV: its in-memory or disk cache), a miss one it compiled; each with the creation
-// time the driver measured.
+// driver's VkPipelineCreationFeedback on every pipeline the runtime creates for the title, per kind, with the creation
+// time the driver measured. RADV flags a hit only in the application cache (the runtime's VkPipelineCache): a pipeline
+// its disk cache gives back counts as not cached, so the time tells a disk load (well under a ms) from a compile.
 #pragma once
 
 #ifndef VK_NO_PROTOTYPES

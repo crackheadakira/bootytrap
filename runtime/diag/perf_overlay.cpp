@@ -543,7 +543,7 @@ void update() {
                 const pf::Totals& t = pf::totals[k];
                 const std::int64_t now_v[4] = {t.hit.load(), t.miss.load(), t.hit_ns.load(), t.miss_ns.load()};
                 char one[160];
-                std::snprintf(one, sizeof(one), "%s%s %lld hit (%.0f ms) %lld compiled (%.0f ms)", k ? " | " : "",
+                std::snprintf(one, sizeof(one), "%s%s %lld app-cached (%.0f ms) %lld not (%.0f ms)", k ? " | " : "",
                               pf::kNames[k], (long long)(now_v[0] - was[k][0]), double(now_v[2] - was[k][2]) / 1e6,
                               (long long)(now_v[1] - was[k][1]), double(now_v[3] - was[k][3]) / 1e6);
                 line += one;
