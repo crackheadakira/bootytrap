@@ -4,6 +4,7 @@
 // info, CPU texture copies (WriteToSubresource/ReadFromSubresource), query heaps, a few feature queries. Everything else is a
 // generated stub that reports itself once. See docs/d3d12_vulkan.md section 4.1/4.2 for what each answer means and
 // what is still open.
+#include "diag/tracy.h"
 #include "os/handle.h"
 #include "os/vm.h"
 #include "vulkan/host_time_domain.h"
@@ -433,7 +434,11 @@ bool Device::create_bindless(PFN_vkGetDeviceProcAddr get_device) {
         },
         &state_);
     state_.context->set_bindless_prepare([this](VkCommandBuffer command_buffer) {
-        std::unique_lock lock(state_.descriptor_mutex);
+        std::unique_lock lock(state_.descriptor_mutex, std::defer_lock);
+        {
+            ZoneScopedN("descriptor lock wait");
+            lock.lock();
+        }
         if (!state_.bindless->fallbacks_ready()) state_.bindless->record_fallback_init(command_buffer);
         auto& context = *state_.context;
         if (state_.bindless_legacy_idle && state_.bindless->flush_replaces_table()) {
@@ -469,7 +474,11 @@ bool Device::create_bindless(PFN_vkGetDeviceProcAddr get_device) {
         // Under tracker_mutex_ (held from here to the submit) no other ExecuteCommandLists has recorded work that
         // is not yet submitted, so every submission that can have bound the set being replaced has a ticket up to
         // the one read here.
-        const bool flushed = state_.bindless->flush(command_buffer, context.submitted_retire_ticket());
+        bool flushed;
+        {
+            ZoneScopedN("bindless flush");
+            flushed = state_.bindless->flush(command_buffer, context.submitted_retire_ticket());
+        }
         if (flushed && state_.bindless->last_flush_replaced()) context.note_bindless_upload();
         return flushed;
     });
