@@ -385,6 +385,24 @@ std::uint64_t DeviceState::stage_window() {
 
 std::uint64_t DeviceState::flush_window(VkQueue queue) {
     ZoneScopedN("flush_window");
+#if defined(TRACY_ENABLE)
+    // Tracy: what this flush did (the stutter hunt: flushes up to 196 ms, tracy102)
+    const std::uint64_t copied_before = window.pages_copied;
+    std::size_t tracy_pages = 0, tracy_events = 0;
+    struct TracyNote {
+        const std::uint64_t& copied;
+        std::uint64_t before;
+        std::size_t& pages;
+        std::size_t& events;
+        tracy::ScopedZone& zone;
+        ~TracyNote() {
+            char text[96];
+            const int n = std::snprintf(text, sizeof(text), "%zu page events, %zu pages bound, %llu pages copied", events,
+                                        pages, (unsigned long long)(copied - before));
+            zone.Text(text, std::size_t(n));
+        }
+    } tracy_note{window.pages_copied, copied_before, tracy_pages, tracy_events, ___tracy_scoped_zone};
+#endif
     auto& vk = context->vk;
     bool hazard = false;  // set below: the page changes include a slot-31 remap the console idles the GPU for
     // `pages`: (VA, memory and offset) sorted by VA, one each (a map, or the vector below)
@@ -539,6 +557,9 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
             if (e.va != ~std::uint64_t(0)) hazard_vas.push_back(e.va);
         }
     std::sort(hazard_vas.begin(), hazard_vas.end());
+#if defined(TRACY_ENABLE)
+    tracy_events = window.events.size();
+#endif
     {  // the census line's window figures (vk_census.h)
         static auto& slab = bootytrap::stats::named("window.events_slab");
         static auto& written = bootytrap::stats::named("window.events_written");
@@ -745,6 +766,9 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
             pages[kept++] = pages[i];
         }
         pages.resize(kept);
+#if defined(TRACY_ENABLE)
+        tracy_pages = pages.size();
+#endif
         if (hazard) {
             std::vector<std::pair<std::uint64_t, std::pair<VkDeviceMemory, VkDeviceSize>>> replaced, rest;
             for (const auto& page : pages)

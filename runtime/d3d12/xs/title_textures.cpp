@@ -703,6 +703,12 @@ bool gpu_detile_texture(const TitleTexture& t) {
 
 void upload_title_texture(const TitleTexture& t) {
     BT_SECTION("title texture fill (detile, upload)");
+    // Tracy: which texture, and which way it is filled (the stutter hunt: fills of 25-219 ms, tracy102)
+    ZoneScopedN("title texture");
+    ZoneTextF("%llux%ux%u format %u mips %u swizzle %u, %llu bytes, %s", (unsigned long long)t.desc.Width,
+              t.desc.Height, unsigned(t.desc.DepthOrArraySize), unsigned(t.desc.Format), unsigned(t.desc.MipLevels),
+              unsigned(t.swizzle), (unsigned long long)t.size,
+              t.sparse && !t.gpu_pages.empty() ? "sparse sync" : !t.gpu_pages.empty() ? "GPU view" : "CPU pages");
     if (t.sparse && !t.gpu_pages.empty()) {
         sync_sparse_texture(t, nullptr);
         return;
@@ -727,7 +733,11 @@ void upload_title_texture(const TitleTexture& t) {
                       "%llu bytes, %s, origin slot %u\n", (unsigned long long)t.va, (unsigned long long)t.desc.Width,
                       t.desc.Height, unsigned(t.desc.Format), t.desc.MipLevels, t.swizzle,
                       (unsigned long long)t.size, gpu_view ? "GPU view" : slab ? "slab" : "not slab", unsigned(t.origin));
-    if (gpu && (gpu_view ? bootytrap::pool_roles::on() : (t.swizzle != 0 || slab)) && gpu_detile_texture(t)) return;
+    if (gpu && (gpu_view ? bootytrap::pool_roles::on() : (t.swizzle != 0 || slab)) && gpu_detile_texture(t)) {
+        ZoneTextF("GPU detile");
+        return;
+    }
+    ZoneTextF(t.swizzle ? "CPU detile" : "CPU copy");
     if (t.gpu_pages.empty()) ledger::unguard(reinterpret_cast<const void*>(t.va), t.size);
     std::vector<std::uint8_t> gathered;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(t.va);
