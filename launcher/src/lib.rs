@@ -67,7 +67,7 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub repo: PathBuf,
     pub game: Option<PathBuf>,

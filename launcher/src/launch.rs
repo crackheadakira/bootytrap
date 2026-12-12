@@ -336,6 +336,15 @@ impl Launch {
 
     /// Runs the game to its end, passing its output on; returns its exit status (a failing game is no error here).
     pub fn play(&self, emit: &mut dyn FnMut(Event)) -> io::Result<ExitStatus> {
+        self.play_watched(emit, &std::sync::atomic::AtomicU32::new(0))
+    }
+
+    /// As `play`, publishing the run's process group in `group` while it runs (0 before and after) for `stop`.
+    pub fn play_watched(
+        &self,
+        emit: &mut dyn FnMut(Event),
+        group: &std::sync::atomic::AtomicU32,
+    ) -> io::Result<ExitStatus> {
         let problems = self.problems();
         if !problems.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, problems.join("; ")));
@@ -354,7 +363,9 @@ impl Launch {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| io::Error::new(e.kind(), format!("could not start {:?}: {e}", command.get_program())))?;
+        let published = group;
         let group = child.id();
+        published.store(group, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(256);
         forward(child.stdout.take().expect("piped stdout"), false, tx.clone());
         forward(child.stderr.take().expect("piped stderr"), true, tx.clone());
@@ -395,11 +406,32 @@ impl Launch {
             }
         };
         done.store(true, Ordering::Relaxed);
+        published.store(0, Ordering::Relaxed);
         if let Some(guard) = guard {
             let _ = guard.join();
         }
         Ok(status)
     }
+}
+
+/// Ends a running game (a process group `play_watched` published): SIGTERM to the runtime's processes only, so a
+/// wrapping profiler or RenderDoc still finishes its file; SIGKILL to them 5 s later if they are still there.
+pub fn stop(group: u32) {
+    if group == 0 {
+        return;
+    }
+    let signal = |sig: &str| {
+        for pid in game_processes(group) {
+            let _ = Command::new("kill").args([sig, &pid.to_string()]).status();
+        }
+    };
+    signal("-TERM");
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(5));
+        for pid in game_processes(group) {
+            let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+        }
+    });
 }
 
 fn on_path(tool: &str) -> bool {
