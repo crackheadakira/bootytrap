@@ -1,5 +1,5 @@
-// The movies the title opens, and BOOTYTRAP_INTRO_SKIP: one movie of the start-screen flow (the Rockstar stinger
-// after the A press) left out.
+// The movies the title opens, and BOOTYTRAP_INTRO_SKIP (on by default): the Rockstar stinger after the start screen's
+// A press left out, so the flow goes straight to the loading screen.
 //
 // game_scarlett_master 1.0.2.1. A movie of a flow is a task (two vtables, 0x1461b42b0 and 0x1461bd3c0, both with
 // MovieTask_update 0x142348ed0 at slot 7): +0x30 its owner node, +0x60 its movie key, +0x78.. its flags. When its
@@ -7,11 +7,9 @@
 // node, FUN_1405910f0 builds the message, FUN_140591110 sends it), and the flow moves on (the stinger's: the loading
 // screen).
 //
-// INTRO_SKIP=0x<key>: the task with that movie key posts that message on its first update, never asking for its
-// movie, so the flow goes straight on. INTRO_SKIP=<name part>: the title's own developer skip (-skipToIIS:
-// g_skipToIIS 0x1474fc238, read by MovieTask_update) while that movie is the one last opened, which ends it at its
-// last frame once it has started. The log names each movie as movie_open (0x14199ef20, descriptor: name at +0,
-// device at +0x100) opens it, with the key of the task updating when it did.
+// INTRO_SKIP: the stinger's task (movie key 0x540714f3, common:/movies/Stinger/RSG_STINGER.bk2; test124) posts that
+// message on its first update and never plays the movie. The log names each movie as movie_open (0x14199ef20,
+// descriptor: name at +0, device at +0x100) opens it, and each task's key on its first update.
 #pragma once
 
 #include <atomic>
@@ -29,7 +27,7 @@
 namespace bootytrap::intro_skip {
 
 inline constexpr std::uint32_t kMovieOpenRva = 0x199ef20;
-inline constexpr std::uint32_t kSkipFlagRva = 0x74fc238;
+inline constexpr std::uint32_t kStingerKey = 0x540714f3;
 inline constexpr std::uint32_t kPrefixOffset = 0x100;
 inline constexpr std::uint32_t kTaskVtableRvas[] = {0x61b42b0, 0x61bd3c0};
 inline constexpr std::uint32_t kUpdateSlot = 7;
@@ -38,7 +36,7 @@ inline constexpr std::uint32_t kOwnerNodeRva = 0x530dc70, kMessageInitRva = 0x59
 inline constexpr std::uint32_t kDoneMessageVtableRva = 0x61bb4a0;
 
 inline std::uint8_t* g_base = nullptr;
-inline std::uint32_t g_skip_key = 0;  // INTRO_SKIP=0x<key>
+inline std::uint32_t g_skip_key = 0;  // kStingerKey with INTRO_SKIP
 inline thread_local std::uintptr_t g_updating = 0;  // the task in MovieTask_update on this thread
 
 using UpdateFn = void(RT_CALLBACK*)(std::uintptr_t task);
@@ -87,19 +85,15 @@ inline void RT_CALLBACK on_movie_open(std::uint64_t, std::uint64_t descriptor) {
         !rt::os::fault::copy(prefix, reinterpret_cast<const void*>(descriptor + kPrefixOffset), sizeof(prefix) - 1))
         return;
     name[sizeof(name) - 1] = 0, prefix[sizeof(prefix) - 1] = 0;
-    static const std::string wanted = bootytrap::sw::get(bootytrap::sw::INTRO_SKIP);
-    const bool by_name = !wanted.empty() && !g_skip_key && std::strstr(name, wanted.c_str());
-    if (g_base && !g_skip_key) g_base[kSkipFlagRva] = by_name ? 1 : 0;
-    BT_INFO_FIRST(64, "movie", "the title opens movie \"%s%s\" (task %p, key 0x%08x)%s\n",
+    BT_INFO_FIRST(64, "movie", "the title opens movie \"%s%s\" (task %p, key 0x%08x)\n",
                   std::strchr(name, ':') ? "" : prefix, name, reinterpret_cast<void*>(g_updating),
-                  g_updating ? task_key(g_updating) : 0u, by_name ? ": skipped to its end (INTRO_SKIP)" : "");
+                  g_updating ? task_key(g_updating) : 0u);
 }
 
 // Before any image code runs
 inline void install(std::uint8_t* base) {
     g_base = base;
-    const std::string wanted = bootytrap::sw::get(bootytrap::sw::INTRO_SKIP);
-    if (wanted.rfind("0x", 0) == 0) g_skip_key = std::uint32_t(std::strtoul(wanted.c_str() + 2, nullptr, 16));
+    if (bootytrap::sw::get(bootytrap::sw::INTRO_SKIP)) g_skip_key = kStingerKey;
     const auto r = bootytrap::hooks::hook_image_observe(base, kMovieOpenRva, &on_movie_open);
     if (!r.ok) BT_WARN("movie", "movie_open at RVA 0x%X not observed: %s\n", kMovieOpenRva, r.error);
     const void* update = reinterpret_cast<const void*>(&on_update);
@@ -114,7 +108,7 @@ inline void install(std::uint8_t* base) {
         if (rt::os::vm::patch_code(slot, &update, sizeof(update))) ++slots;
     }
     BT_INFO("movie", "movie_open observed (%zu direct calls), movie task updates hooked in %u vtables%s\n",
-            r.redirected, slots, g_skip_key ? " (INTRO_SKIP by task key)" : "");
+            r.redirected, slots, g_skip_key ? ", the stinger skipped (INTRO_SKIP)" : "");
 }
 
 }  // namespace bootytrap::intro_skip
