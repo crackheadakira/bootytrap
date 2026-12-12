@@ -551,6 +551,19 @@ void update() {
             }
             BT_INFO("perf", "pipelines: %s\n", line.c_str());
         }
+        {  // our ExecuteCommandLists from the kernel's side (core/overlay_stats.h SubmitTimer), per frame
+            static std::int64_t was[5] = {}, frames_was = 0;
+            const std::int64_t v[5] = {stats::submit_cpu_ns.load(), stats::submit_minflt.load(),
+                                       stats::submit_majflt.load(), stats::submit_nvcsw.load(),
+                                       stats::submit_nivcsw.load()};
+            const double f = double(std::max<std::int64_t>(1, std::int64_t(g.frame_count) - frames_was));
+            BT_INFO("perf", "in submit: %.1f ms on CPU of %.1f ms; faults %.0f minor %.1f major; switches %.1f blocked "
+                    "%.1f preempted (per frame)\n",
+                    double(v[0] - was[0]) / 1e6 / f, submit_ms, double(v[1] - was[1]) / f, double(v[2] - was[2]) / f,
+                    double(v[3] - was[3]) / f, double(v[4] - was[4]) / f);
+            for (int i = 0; i < 5; ++i) was[i] = v[i];
+            frames_was = std::int64_t(g.frame_count);
+        }
         g.log_at = now, g.log_frames_from = g.frame_count, g.log_submit_from = submit;
     }
 }

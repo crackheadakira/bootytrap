@@ -2,6 +2,9 @@
 // update the same inline objects, and the overlay reads them once per present.
 #pragma once
 
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 #include <array>
 #include <cwchar>
 #include <atomic>
@@ -116,12 +119,35 @@ inline std::atomic<std::uint32_t> present_x_thread{0};  // the thread that prese
 // called it last, for the performance overlay's "our submission" row (diag/perf_overlay.cpp)
 inline std::atomic<std::int64_t> submit_ns{0};
 inline std::atomic<std::uint32_t> submit_thread{0};
+// Inside our ExecuteCommandLists, from the kernel's counters for the calling thread (the perf line's "in submit"):
+// CPU time, page faults (minor, major) and context switches (voluntary: it blocked; involuntary: preempted)
+inline std::atomic<std::int64_t> submit_cpu_ns{0}, submit_minflt{0}, submit_majflt{0}, submit_nvcsw{0},
+    submit_nivcsw{0};
+
 struct SubmitTimer {
     std::int64_t start = now_ns();
+#if !defined(_WIN32)
+    rusage before = usage();
+    static rusage usage() {
+        rusage r{};
+        getrusage(RUSAGE_THREAD, &r);
+        return r;
+    }
+#endif
     ~SubmitTimer() {
         const std::int64_t end = now_ns();
         submit_ns.fetch_add(end - start, std::memory_order_relaxed);
         if (gpu_idle::on()) gpu_idle::ecl(start, end);  // the idle causes' "ours" (diag/gpu_idle.h)
+#if !defined(_WIN32)
+        const rusage after = usage();
+        const auto us = [](const timeval& t) { return std::int64_t(t.tv_sec) * 1'000'000 + t.tv_usec; };
+        const std::int64_t cpu = (us(after.ru_utime) - us(before.ru_utime)) + (us(after.ru_stime) - us(before.ru_stime));
+        submit_cpu_ns.fetch_add(cpu * 1000, std::memory_order_relaxed);
+        submit_minflt.fetch_add(after.ru_minflt - before.ru_minflt, std::memory_order_relaxed);
+        submit_majflt.fetch_add(after.ru_majflt - before.ru_majflt, std::memory_order_relaxed);
+        submit_nvcsw.fetch_add(after.ru_nvcsw - before.ru_nvcsw, std::memory_order_relaxed);
+        submit_nivcsw.fetch_add(after.ru_nivcsw - before.ru_nivcsw, std::memory_order_relaxed);
+#endif
     }
 };
 
