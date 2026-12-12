@@ -19,6 +19,7 @@
 #include "os/win32_types.h"
 
 #include <atomic>
+#include <immintrin.h>
 #include <source_location>
 #include <chrono>
 #include <cstdint>
@@ -888,6 +889,120 @@ private:
     std::int64_t held_from_ = 0;
 };
 
+// Lock-free lookups for DirectStorage's writes (rt::xmem::va_write, pages_io), so they do not queue for the state
+// mutex behind the title's remaps (XMemMapPhysicalPagesScatter held it up to 80 ms; test117: 1.6 s of the writers'
+// time per 10 s went to waiting). Written only under the mutex; a reader finding nothing takes the locked path.
+//
+// fast_va: a title address (64 KiB page) -> its frame index + 1, with kFastAnnounce when it is a view (not the stream
+// pool's directory, whose writes are not announced). Two levels: 1 GiB pieces, allocated on first use, never freed.
+// fast_frames: a frame's backing as the writers need it, the host address of its bytes in the section's (or slab's)
+// view kept for the life of the process, and the section and offset for the written-page events. Published by the
+// locked path once it has resolved the frame, cleared wherever the backing changes; a sequence count (odd while it
+// changes) lets a reader take a consistent copy. A fresh slab page is never published: its memory may still be
+// swapped on its first mapping. The title does not remap a page while a DirectStorage request into it is in flight
+// (on the console that would be a DMA into an unmapped page), so a request's lookups stay true for it.
+inline constexpr std::uint32_t kFastAnnounce = 1u << 31;
+inline constexpr std::size_t kFastPieceShift = 30, kFastPieces = std::size_t(1) << (47 - kFastPieceShift),
+                             kFastPiecePages = std::size_t(1) << (kFastPieceShift - 16);
+inline std::atomic<std::atomic<std::uint32_t>*>* fast_va() {
+    static auto* top = new std::atomic<std::atomic<std::uint32_t>*>[kFastPieces]();  // never destroyed
+    return top;
+}
+inline void fast_va_set(uintptr_t va, ULONG_PTR page, bool announce) {
+    const std::size_t piece = va >> kFastPieceShift;
+    if (piece >= kFastPieces) return;
+    std::atomic<std::uint32_t>* leaf = fast_va()[piece].load(std::memory_order_acquire);
+    if (!leaf) {
+        leaf = new std::atomic<std::uint32_t>[kFastPiecePages]();
+        fast_va()[piece].store(leaf, std::memory_order_release);
+    }
+    const ULONG_PTR index = (page >> kFrameShift) - kFirstPageNumber;
+    leaf[(va >> 16) & (kFastPiecePages - 1)].store(
+        index + 1 < kFastAnnounce ? std::uint32_t(index + 1) | (announce ? kFastAnnounce : 0) : 0,
+        std::memory_order_release);
+}
+inline void fast_va_clear(uintptr_t va) {
+    const std::size_t piece = va >> kFastPieceShift;
+    if (piece >= kFastPieces) return;
+    if (std::atomic<std::uint32_t>* leaf = fast_va()[piece].load(std::memory_order_acquire))
+        leaf[(va >> 16) & (kFastPiecePages - 1)].store(0, std::memory_order_release);
+}
+// Frame index + 1 with kFastAnnounce, or 0
+inline std::uint32_t fast_va_get(uintptr_t va) {
+    const std::size_t piece = va >> kFastPieceShift;
+    if (piece >= kFastPieces) return 0;
+    const std::atomic<std::uint32_t>* leaf = fast_va()[piece].load(std::memory_order_acquire);
+    return leaf ? leaf[(va >> 16) & (kFastPiecePages - 1)].load(std::memory_order_acquire) : 0;
+}
+
+struct FastFrame {
+    std::atomic<std::uint32_t> seq{0};
+    std::atomic<bool> announce{false};  // its writes are announced (not a non-pool slab page)
+    std::atomic<std::uint8_t*> host{nullptr};
+    std::atomic<HANDLE> section{nullptr};
+    std::atomic<std::uint64_t> offset{0};
+};
+inline constexpr std::size_t kFastFrames = std::size_t(1) << 19;  // 32 GiB of 64 KiB pages
+inline FastFrame* fast_frames() {
+    static auto* frames = new FastFrame[kFastFrames];  // never destroyed
+    return frames;
+}
+inline void fast_frame_store(std::size_t index, std::uint8_t* host, HANDLE section, std::uint64_t offset, bool announce) {
+    if (index >= kFastFrames) return;
+    FastFrame& f = fast_frames()[index];
+    f.seq.fetch_add(1, std::memory_order_acq_rel);
+    std::atomic_thread_fence(std::memory_order_release);
+    f.host.store(host, std::memory_order_relaxed);
+    f.section.store(section, std::memory_order_relaxed);
+    f.offset.store(offset, std::memory_order_relaxed);
+    f.announce.store(announce, std::memory_order_relaxed);
+    f.seq.fetch_add(1, std::memory_order_release);
+}
+inline void fast_frame_clear(std::size_t index) { fast_frame_store(index, nullptr, nullptr, 0, false); }
+struct FastBacking {
+    std::uint8_t* host;
+    HANDLE section;
+    std::uint64_t offset;
+    bool announce;
+};
+inline bool fast_frame_get(std::size_t index, FastBacking& out) {
+    if (index >= kFastFrames) return false;
+    const FastFrame& f = fast_frames()[index];
+    const std::uint32_t before = f.seq.load(std::memory_order_acquire);
+    if (before & 1) return false;
+    out = {f.host.load(std::memory_order_relaxed), f.section.load(std::memory_order_relaxed),
+           f.offset.load(std::memory_order_relaxed), f.announce.load(std::memory_order_relaxed)};
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return out.host && f.seq.load(std::memory_order_relaxed) == before;
+}
+inline std::atomic<bool> g_gpu_listening{false};  // State::gpu_listening, for the lock-free writers
+
+// A grace period for the lock-free writers (RCU-like): each counts itself in the epoch it started in. Before memory
+// behind published frames is copied away or given back, the mutex holder clears their entries, moves the epoch on and
+// waits out the writers of the old one (a copy of at most a request each). Writers starting later find no entry and
+// take the locked path.
+inline std::atomic<std::uint32_t> g_fast_epoch{0};
+inline std::atomic<std::int32_t> g_fast_inflight[2];
+struct FastPin {
+    unsigned e;
+    FastPin() {
+        for (;;) {
+            e = g_fast_epoch.load() & 1;
+            g_fast_inflight[e].fetch_add(1);
+            if ((g_fast_epoch.load() & 1) == e) break;
+            g_fast_inflight[e].fetch_sub(1);
+        }
+    }
+    ~FastPin() { g_fast_inflight[e].fetch_sub(1); }
+    FastPin(const FastPin&) = delete;
+    FastPin& operator=(const FastPin&) = delete;
+};
+// After fast_frame_clear of the frames concerned; the caller holds the mutex
+inline void fast_quiesce() {
+    const unsigned old = g_fast_epoch.fetch_add(1) & 1;
+    while (g_fast_inflight[old].load() != 0) _mm_pause();
+}
+
 // Changing part of a run unmaps the run's whole view and maps the parts that stay again (unmap_range): a view cannot
 // be unmapped in part, and a view per page made Wine slow. For that moment pages whose mapping does not change are
 // gone, and another thread touching one (a DirectStorage worker inflating into its destination, run rd3) faults. On the
@@ -951,6 +1066,7 @@ bool pool_back(State& s, Frame& f, rt::xmem::SlabPlacement placement) {
     }
     f.section = reinterpret_cast<HANDLE>(run.memory);
     f.offset = run.offset;
+    fast_frame_clear(std::size_t(&f - s.frames.data()));
     f.vram = placement == rt::xmem::SlabPlacement::vram;
     ++s.pool_backed[f.vram ? 0 : 1];
     return true;
@@ -960,6 +1076,8 @@ bool pool_back(State& s, Frame& f, rt::xmem::SlabPlacement placement) {
 // list, and fills it again when it takes it
 void pool_release(State& s, Frame& f) {
     if (!f.pool || !f.section || f.mappings || f.gpu_maps) return;
+    fast_frame_clear(std::size_t(&f - s.frames.data()));
+    fast_quiesce();
     g_slabs.free({reinterpret_cast<std::uint64_t>(f.section), f.offset, kPage});
     --s.pool_backed[f.vram ? 0 : 1];
     f.section = nullptr;
@@ -1032,6 +1150,7 @@ bool unmap_page(State& s, uintptr_t va) {
         // A page freed while it was mapped becomes reusable when its last view goes.
         page_released(s, f, it->second);
     }
+    fast_va_clear(it->first);
     s.views.erase(it);
     return true;
 }
@@ -1063,6 +1182,7 @@ bool map_page(State& s, uintptr_t va, ULONG_PTR page) {
     }
     ++f->mappings;
     s.views[va] = page;
+    fast_va_set(va, page, true);
     return true;
 }
 
@@ -1302,6 +1422,7 @@ bool unmap_range(State& s, uintptr_t begin, uintptr_t end) {
                 if (f.mappings) --f.mappings;
                 page_released(s, f, v->second);
             }
+            fast_va_clear(v->first);
             s.views.erase(v);
         }
         s.runs.erase(it);
@@ -1353,6 +1474,7 @@ bool map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
         for (size_t i = 0; i < m; ++i) {
             ++frame(s, pages[done + i])->mappings;
             s.views[at + i * kPage] = pages[done + i];
+            fast_va_set(at + i * kPage, pages[done + i], true);
         }
         done += m;
     }
@@ -1489,6 +1611,7 @@ bool alias_unmap(State& s, uintptr_t begin, uintptr_t end) {
         for (; a < stop; a += kPage) {
             const auto w = s.views.find(a);
             const ULONG_PTR index = (w->second >> kFrameShift) - kFirstPageNumber;
+            fast_va_clear(w->first);
             s.views.erase(w);
             if (region && region->pages) --region->pages;
             if (index < s.frames.size()) {
@@ -1543,6 +1666,7 @@ bool rehome_fresh_pages(State& s, const uintptr_t* vas, const ULONG_PTR* pages, 
         g_slabs.free({reinterpret_cast<std::uint64_t>(move[k]->section), move[k]->offset, kPage});
         move[k]->section = reinterpret_cast<HANDLE>(run.memory);
         move[k]->offset = run.offset + k * kPage;
+        fast_frame_clear(std::size_t(move[k] - s.frames.data()));
     }
     static std::atomic<std::uint64_t> moved{0};
     const std::uint64_t total = moved.fetch_add(move.size(), std::memory_order_relaxed) + move.size();
@@ -1563,6 +1687,7 @@ bool alias_map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
         const auto v = s.views.find(va + i * kPage);
         if (v == s.views.end()) continue;
         const ULONG_PTR page = v->second;
+        fast_va_clear(v->first);
         s.views.erase(v);
         if (region->pages) --region->pages;
         const ULONG_PTR index = (page >> kFrameShift) - kFirstPageNumber;
@@ -1600,6 +1725,7 @@ bool alias_map_run(State& s, uintptr_t va, const ULONG_PTR* pages, size_t n) {
         for (size_t i = 0; i < m; ++i) {
             ++frame(s, pages[done + i])->mappings;
             s.views[at + i * kPage] = pages[done + i];
+            fast_va_set(at + i * kPage, pages[done + i], true);
             ++region->pages;
         }
         done += m;
@@ -1766,7 +1892,10 @@ PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, const ULONG_PT
         // maps them for use)
         const physical::Frame* first = physical::frame(s, pages[0]);
         if (first && first->pool) {
-            for (ULONG_PTR i = 0; i < count; ++i) s.pool_dir[base + i * physical::kPage] = pages[i];
+            for (ULONG_PTR i = 0; i < count; ++i) {
+                s.pool_dir[base + i * physical::kPage] = pages[i];
+                physical::fast_va_set(base + i * physical::kPage, pages[i], false);
+            }
             BT_INFO("xmem", "stream pool pages recorded at %p (%llu), not mapped there\n", address,
                     static_cast<unsigned long long>(count));
             return address;
@@ -1946,6 +2075,7 @@ void take_gpu_events(std::vector<GpuPageEvent>& out) {
     const physical::Locked lock(s);
     if (!s.gpu_listening) {
         s.gpu_listening = true;
+        physical::g_gpu_listening.store(true, std::memory_order_release);
         for (const auto& [va, page] : s.views) {
             const physical::Frame* f = physical::frame(s, page);
             if (!f) {
@@ -2007,6 +2137,13 @@ void set_title_slabs(const TitleSlabs& slabs) {
     BT_INFO("xmem", "title memory slabs %s\n", slabs_on() ? "on" : "off (BOOTYTRAP_TITLE_SLABS=0)");
 }
 
+namespace {
+// Written-page events from the lock-free writers (va_write_fast, pages_io_fast), merged by take_gpu_written: their own
+// lock, not the state mutex
+std::mutex g_fast_written_mutex;
+std::vector<GpuPageEvent> g_fast_written;
+}  // namespace
+
 // Every 10 s, from the GPU side's flush: the state mutex's busiest call sites (lines of this file) by time held, with
 // the time others waited at each. Each figure is since the last line; the longest hold is the site's longest so far.
 static void lock_census() {
@@ -2050,6 +2187,9 @@ void take_gpu_written(std::vector<GpuPageEvent>& out) {
     const physical::Locked lock(s);
     out.insert(out.end(), s.gpu_written.begin(), s.gpu_written.end());
     s.gpu_written.clear();
+    std::lock_guard fast(g_fast_written_mutex);
+    out.insert(out.end(), g_fast_written.begin(), g_fast_written.end());
+    g_fast_written.clear();
 }
 
 void note_va_written(std::uint64_t va, std::size_t size) {
@@ -2067,8 +2207,81 @@ void note_va_written(std::uint64_t va, std::size_t size) {
     }
 }
 
+namespace {
+struct FastSpan {
+    std::uint8_t* at;
+    std::size_t n;
+};
+
+void fast_announce(const std::vector<GpuPageEvent>& written) {
+    if (written.empty() || !physical::g_gpu_listening.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(g_fast_written_mutex);
+    g_fast_written.insert(g_fast_written.end(), written.begin(), written.end());
+}
+
+// The locked path's resolution of a frame, published for the lock-free one (never a fresh slab page)
+void fast_publish(physical::State& s, const physical::Frame* f, const std::uint8_t* view) {
+    if (!f || f->fresh || !f->section || !view) return;
+    physical::fast_frame_store(std::size_t(f - s.frames.data()), const_cast<std::uint8_t*>(view) + f->offset,
+                               f->section, f->offset, !(f->slab && !f->pool));
+}
+
+// va_write with no lock: every page's frame published; false when one is not (nothing written then)
+bool va_write_fast(std::uint64_t va, const void* data, std::size_t size) {
+    const physical::FastPin pin;
+    thread_local std::vector<FastSpan> spans;
+    thread_local std::vector<GpuPageEvent> written;
+    spans.clear(), written.clear();
+    for (std::uint64_t at = va; at < va + size;) {
+        const uintptr_t page = uintptr_t(at) & ~(uintptr_t(physical::kPage) - 1);
+        const std::size_t n = std::min<std::uint64_t>(page + physical::kPage, va + size) - at;
+        const std::uint32_t entry = physical::fast_va_get(page);
+        physical::FastBacking b;
+        if (!entry || !physical::fast_frame_get((entry & ~physical::kFastAnnounce) - 1, b)) return false;
+        spans.push_back({b.host + (at - page), n});
+        if ((entry & physical::kFastAnnounce) && b.announce)
+            written.push_back({0, b.section, b.offset, false, std::uint32_t(at - page), std::uint32_t(at - page + n)});
+        at += n;
+    }
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    for (const FastSpan& span : spans) {
+        std::memcpy(span.at, bytes, span.n);
+        bytes += span.n;
+    }
+    fast_announce(written);
+    return true;
+}
+
+// pages_io with no lock, as va_write_fast
+bool pages_io_fast(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write) {
+    const physical::FastPin pin;
+    thread_local std::vector<FastSpan> spans;
+    thread_local std::vector<GpuPageEvent> written;
+    spans.clear(), written.clear();
+    for (std::size_t i = offset / physical::kPage, at = offset % physical::kPage, done = 0; done < size; ++i, at = 0) {
+        if ((pages[i] >> physical::kFrameShift) < physical::kFirstPageNumber) return false;
+        physical::FastBacking b;
+        if (!physical::fast_frame_get((pages[i] >> physical::kFrameShift) - physical::kFirstPageNumber, b)) return false;
+        const std::size_t n = std::min<std::size_t>(physical::kPage - at, size - done);
+        spans.push_back({b.host + at, n});
+        if (write) bootytrap::bvh_probe::note_physical(b.section, b.offset + at, n, "dstorage physical pages");
+        if (write && b.announce) written.push_back({0, b.section, b.offset, false, std::uint32_t(at), std::uint32_t(at + n)});
+        done += n;
+    }
+    auto* bytes = static_cast<std::uint8_t*>(data);
+    for (const FastSpan& span : spans) {
+        if (write) std::memcpy(span.at, bytes, span.n);
+        else std::memcpy(bytes, span.at, span.n);
+        bytes += span.n;
+    }
+    fast_announce(written);
+    return true;
+}
+}  // namespace
+
 bool va_write(std::uint64_t va, const void* data, std::size_t size) {
     if (!size) return true;
+    if (va_write_fast(va, data, size)) return true;
     physical::State& s = physical::state();
     struct Span {
         std::uint8_t* at;
@@ -2091,6 +2304,7 @@ bool va_write(std::uint64_t va, const void* data, std::size_t size) {
             if (!it->second.view) it->second.view = rt::os::vm::map_view({it->first}, 0, 0);
             if (!it->second.view) return false;
             spans.push_back({static_cast<std::uint8_t*>(it->second.view) + f->offset + (at - page), n});
+            fast_publish(s, f, static_cast<const std::uint8_t*>(it->second.view));
             if (v != s.views.end() && !(f->slab && !f->pool))
                 written.push_back({0, f->section, f->offset, false, std::uint32_t(at - page), std::uint32_t(at - page + n)});
             at += n;
@@ -2202,6 +2416,8 @@ bool move_slab_frames_to_gtt(physical::State& s, std::uint64_t va, std::uint64_t
         g_slabs.free(run);
         return false;
     }
+    for (physical::Frame* f : frames) physical::fast_frame_clear(std::size_t(f - s.frames.data()));
+    physical::fast_quiesce();
     const auto start = rt::os::tick_ms();
     std::memcpy(to + run.offset, reinterpret_cast<const void*>(first), last - first);
     if (!g_slabs.map(run, reinterpret_cast<void*>(first))) {
@@ -2315,6 +2531,7 @@ void pool_backed_pages(std::uint64_t& vram, std::uint64_t& gtt) {
 // under the lock and copied outside it (sp51: eight DirectStorage workers queued on the lock while each mapped and
 // unmapped a view per 64 KiB page inside it, and the frame waited behind them for seconds).
 bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_t size, bool write) {
+    if (size && pages_io_fast(pages, offset, data, size, write)) return true;
     physical::State& s = physical::state();
     struct Span {
         std::uint8_t* at;
@@ -2338,6 +2555,7 @@ bool pages_io(const ULONG_PTR* pages, std::size_t offset, void* data, std::size_
             spans.push_back({static_cast<std::uint8_t*>(it->second.view) + f->offset + at, n});
             if (write) bootytrap::bvh_probe::note_physical(f->section, f->offset + at, n, "dstorage physical pages");
             if (write) f->fresh = false;
+            fast_publish(s, f, static_cast<const std::uint8_t*>(it->second.view));
             if (write && (!f->slab || f->pool))
                 written.push_back({0, f->section, f->offset, false, std::uint32_t(at), std::uint32_t(at + n)});
             done += n;
