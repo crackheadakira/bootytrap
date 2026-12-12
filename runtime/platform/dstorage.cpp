@@ -15,6 +15,9 @@
 //     between execute_request's read and its destination write).
 // Nothing here goes online or touches the GPU.
 #include "os/win32_types.h"
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 #include <list>
 #include <d3d12.h>
 
@@ -601,6 +604,31 @@ HRESULT read_file_range(const rt::os::Reader& file, uint64_t offset, void* desti
     return hr;
 }
 
+// A worker's write into title memory, for the census (vk_census.h): its page faults and user and kernel CPU time, to
+// tell slow memory from faults from waiting (the wall time is ds.write.copy_ns / ds.decode_ns)
+struct WriteUsage {
+#if !defined(_WIN32)
+    rusage before{};
+    WriteUsage() { getrusage(RUSAGE_THREAD, &before); }
+    ~WriteUsage() {
+        rusage after{};
+        getrusage(RUSAGE_THREAD, &after);
+        static auto& faults = bootytrap::stats::named("ds.write.minflt");
+        static auto& user = bootytrap::stats::named("ds.write.user_ns");
+        static auto& sys = bootytrap::stats::named("ds.write.sys_ns");
+        static auto& wall = bootytrap::stats::named("ds.write.wall_ns");
+        const auto ns = [](const timeval& a, const timeval& b) {
+            return (std::int64_t(b.tv_sec) - a.tv_sec) * 1'000'000'000 + (std::int64_t(b.tv_usec) - a.tv_usec) * 1000;
+        };
+        faults.fetch_add(after.ru_minflt - before.ru_minflt, std::memory_order_relaxed);
+        user.fetch_add(ns(before.ru_utime, after.ru_utime), std::memory_order_relaxed);
+        sys.fetch_add(ns(before.ru_stime, after.ru_stime), std::memory_order_relaxed);
+        wall.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
+    }
+#endif
+    const std::int64_t t0 = bootytrap::stats::now_ns();
+};
+
 // Opens the guards on a range before it is written: a read from the kernel, which a guarded page would refuse with no
 // fault the runtime sees (memory/write_tracker.h), and the workers' own copies and inflates, which would otherwise
 // fault once per guarded 4 KiB page (aiming: ~20 faults a request, most of a request's time, test111)
@@ -609,7 +637,9 @@ void open_for_kernel_write(void* destination, size_t size) {
     opened.fetch_add(std::int64_t(bootytrap::write_tracker::prepare_write(destination, size)), std::memory_order_relaxed);
     bootytrap::copy_ledger::unguard(destination, size);
     bootytrap::pool_access::unguard(destination, size);
-    bootytrap::pool_writes::open_for_write(destination, size);
+    static auto& pool_opened = bootytrap::stats::named("ds.write.pool_opened");
+    pool_opened.fetch_add(std::int64_t(bootytrap::pool_writes::open_for_write(destination, size)),
+                          std::memory_order_relaxed);
 }
 
 HRESULT read_file_range_untimed(const rt::os::Reader& file, uint64_t offset, void* destination, uint32_t size) {
@@ -1420,7 +1450,10 @@ private:
         bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, size);
         const std::int64_t t0 = bootytrap::stats::now_ns();
         open_for_kernel_write(r.Destination, size);
-        if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
+        {
+            const WriteUsage usage;
+            if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
+        }
         n_copy.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
         note_written(e, size);
         return S_OK;
@@ -1580,6 +1613,7 @@ private:
             libdeflate_result result = LIBDEFLATE_BAD_DATA;
             const std::int64_t t0 = bootytrap::stats::now_ns();
             open_for_kernel_write(r.Destination, r.DestinationSize);
+            const WriteUsage usage;
             const bool mapped = rt::os::fault::guarded([&] {
                 result = libdeflate_zlib_decompress(decoder.get(), packed.data(), r.SourceSize, r.Destination,
                                                     r.DestinationSize, nullptr);

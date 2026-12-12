@@ -195,13 +195,14 @@ inline void note(bool cpu_view, std::uintptr_t va, bool mapped) {
 }
 
 // Before a system call writes [address, address + size): its guarded pool pages opened and counted as written
-inline void open_for_write(const void* address, std::size_t bytes) {
-    if (!on() || !bytes) return;
+inline std::size_t open_for_write(const void* address, std::size_t bytes) {
+    if (!on() || !bytes) return 0;
+    std::size_t opened = 0;
     Pool& p = pool();
     std::uintptr_t cpu = 0, gpu = 0, size = 0;
-    if (!views(p, cpu, gpu, size)) return;
+    if (!views(p, cpu, gpu, size)) return 0;
     const auto begin = reinterpret_cast<std::uintptr_t>(address);
-    if (begin + bytes <= cpu || begin >= cpu + size) return;
+    if (begin + bytes <= cpu || begin >= cpu + size) return 0;
     const Locked lock(p);
     for (std::uintptr_t va = (begin > cpu ? begin : cpu) & ~(kPage - 1); va < begin + bytes && va < cpu + size;
          va += kPage) {
@@ -211,7 +212,9 @@ inline void open_for_write(const void* address, std::size_t bytes) {
         it->second.guarded = false;
         p.written.push_back(it->first);
         p.opened.fetch_add(1, std::memory_order_relaxed);
+        ++opened;
     }
+    return opened;
 }
 
 // Before the GPU side takes the written pages: the pages written since the last call announced, then guarded again

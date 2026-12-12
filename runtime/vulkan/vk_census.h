@@ -178,6 +178,17 @@ inline void report_loop() {
                         (long long)(w[0] - was_w[0]), double(w[1] - was_w[1]) / 1e3 / wn, double(w[2] - was_w[2]) / 1e3 / wn,
                         double(w[3] - was_w[3]) / 1e3 / wn, double(w[4] - was_w[4]) / 1e3 / wn, double(w[5] - was_w[5]) / wn);
                 for (int i = 0; i < 6; ++i) was_w[i] = w[i];
+                // the same writes by resource use (platform/dstorage.cpp WriteUsage): wall against CPU, and faults
+                static std::int64_t was_u[6] = {};
+                const std::int64_t u[6] = {stats::named("ds.write.wall_ns").load(), stats::named("ds.write.user_ns").load(),
+                                           stats::named("ds.write.sys_ns").load(), stats::named("ds.write.minflt").load(),
+                                           stats::named("ds.write.pool_opened").load(), w[0]};
+                const double un = double(std::max<std::int64_t>(1, u[5] - was_u[5]));
+                BT_INFO("census", "dstorage write use over 10 s: %.0f us wall, %.0f us user, %.0f us kernel, %.1f page "
+                        "faults, %.2f pool guards opened (average per write)\n",
+                        double(u[0] - was_u[0]) / 1e3 / un, double(u[1] - was_u[1]) / 1e3 / un,
+                        double(u[2] - was_u[2]) / 1e3 / un, double(u[3] - was_u[3]) / un, double(u[4] - was_u[4]) / un);
+                for (int i = 0; i < 6; ++i) was_u[i] = u[i];
             }
             // per queue priority (low, normal, high, realtime), and the queue workers' waits
             static const char* const kPrio[] = {"low", "normal", "high", "realtime"};
