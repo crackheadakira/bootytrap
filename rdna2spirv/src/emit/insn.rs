@@ -1240,6 +1240,17 @@ pub(super) fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
     let m = l.u(0xFFFF_FFFC);
     let lo4 = l.uop(Op::BitwiseAnd, &[lo, m]);
     let addr = join64(l, lo4, hi);
+    // A waterfall's per-lane address or descriptor (ir::waterfalls): the console wave loaded through it only for the
+    // lanes the loop served, those in EXEC (its v_cmpx is gone, so EXEC here is the loop's). Another lane holds a
+    // stale index, and the address or the V# it reads could be anywhere: it reads console VA 0, the sparse window, as
+    // a null descriptor does (test28: a vehicle resolve faulted through a V# based at 0xff_f8bb6000)
+    let addr = if lane_descriptor(&base) {
+        let on = l.exec_on();
+        let zero = l.ul(0);
+        l.op(Op::Select, wide, &[on, addr, zero])
+    } else {
+        addr
+    };
     if sbuf {
         s_buffer_load(l, &base, soffset, offset as u32, addr, word1, dcode, n)?;
         return l.desc_fill(dcode, n);
@@ -1261,6 +1272,13 @@ pub(super) fn smem(l: &mut Lower, inst: &Inst, name: &str) -> R {
         }
     };
     let full = l.op(Op::IAdd, wide, &[addr, off64]);
+    let full = if lane_descriptor(&base) {
+        let on = l.exec_on();
+        let zero = l.ul(0);
+        l.op(Op::Select, wide, &[on, full, zero])
+    } else {
+        full
+    };
     let (full, _) = l.addr_guard(full, 2);
     let hb = l.heap_base();
     let host = l.op(Op::IAdd, wide, &[hb, full]);
@@ -1386,6 +1404,14 @@ fn s_buffer_load(
     // Null descriptors read the sparse window at VA 0. Mask each out-of-range result.
     let zero = l.u(0);
     let null = l.bop(Op::IEqual, &[nr, zero]);
+    // a waterfall lane outside EXEC (smem): no descriptor at all, its words read as 0
+    let null = if lane_descriptor(base) {
+        let on = l.exec_on();
+        let off = l.bop(Op::LogicalNot, &[on]);
+        l.bop(Op::LogicalOr, &[null, off])
+    } else {
+        null
+    };
     let zero_addr = l.ul(0);
     let va = l.op(Op::Select, l.t.ulong, &[null, zero_addr, addr]);
     let ptr = l.psb_words(va);
