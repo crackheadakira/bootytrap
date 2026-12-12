@@ -222,6 +222,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_DSTORAGE_CACHE_MB` | u64 | `3072` | DirectStorage: inflated zlib requests kept in memory (MiB, least recently used out; 0: off). The title loads the same assets again and again (aiming: 98% repeats, test109); a repeat is copied instead of read and inflated |
 | `BOOTYTRAP_DSTORAGE_IO` | str | `pread` | Native only: how DirectStorage reads files: pread (on the reader threads) or uring (io_uring, reads in flight without a thread each; the threads only decode) |
 | `BOOTYTRAP_DSTORAGE_IO_DEPTH` | u64 | `256` | Native, DSTORAGE_IO=uring: reads in flight at most (16-4096) |
+| `BOOTYTRAP_DSTORAGE_NICE` | u64 | `0` | DirectStorage reader threads' nice value (0-19, native Linux; 0: as the title's threads). Their decode bursts then yield the cores to the title's threads, as the console's hardware decompression never competes with them |
 | `BOOTYTRAP_DSTORAGE_RANDOM_READS` | flag | `0` | Native only: the title's archives are opened for scattered reads (posix_fadvise RANDOM: no readahead) |
 | `BOOTYTRAP_DSTORAGE_READERS` | u64 | `24` | DirectStorage reader threads (1-64): they read and decode the title's requests (24: sp632 halved the title's batch waits against 8) |
 | `BOOTYTRAP_GPU_DETILE` | flag | `1` | Detile console-tiled 2D title textures on the GPU (vulkan_title_detile.h) instead of on the CPU; 0: the CPU detile |

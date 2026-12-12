@@ -4,6 +4,7 @@
 // info, CPU texture copies (WriteToSubresource/ReadFromSubresource), query heaps, a few feature queries. Everything else is a
 // generated stub that reports itself once. See docs/d3d12_vulkan.md section 4.1/4.2 for what each answer means and
 // what is still open.
+#include <cstring>
 #include "diag/tracy.h"
 #include "os/handle.h"
 #include "os/vm.h"
@@ -430,6 +431,8 @@ bool Device::create_bindless(PFN_vkGetDeviceProcAddr get_device) {
         [](void* user, std::uint32_t dim, std::uint32_t idx) {
             auto* st = static_cast<DeviceState*>(user);
             std::lock_guard lock(st->descriptor_mutex);
+            ZoneScopedN("descriptor lock held");
+            ZoneText(__func__, std::strlen(__func__));
             if (st->bindless) st->bindless->remove_image(static_cast<bootytrap::ImageDimension>(dim), idx);
         },
         &state_);
@@ -484,11 +487,15 @@ bool Device::create_bindless(PFN_vkGetDeviceProcAddr get_device) {
     });
     state_.context->set_bindless_current([this]() {
         std::lock_guard lock(state_.descriptor_mutex);
+        ZoneScopedN("descriptor lock held");
+        ZoneText(__func__, std::strlen(__func__));
         return state_.bindless ? state_.bindless->set() : VK_NULL_HANDLE;
     });
     state_.bindless_legacy_idle = sw::read(sw::BINDLESS_IDLE_WAIT);  // d3d12_bindless_churn_test sets it per device
     state_.context->set_bindless_commit([this](bool submitted) {
         std::lock_guard lock(state_.descriptor_mutex);
+        ZoneScopedN("descriptor lock held");
+        ZoneText(__func__, std::strlen(__func__));
         if (state_.bindless) state_.bindless->table_upload_result(submitted);
     });
     return true;
@@ -736,6 +743,8 @@ Device::~Device() {
     if (state_.context && state_.bindless) {
         // Every texture is gone by now (each held this device), and its views with it; samplers remain.
         std::lock_guard lock(state_.descriptor_mutex);
+        ZoneScopedN("descriptor lock held");
+        ZoneText(__func__, std::strlen(__func__));
         for (const auto& [key, sampler] : state_.sampler_entries)
             state_.context->vk.vkDestroySampler(state_.info.device, sampler, nullptr);
         state_.sampler_entries.clear();

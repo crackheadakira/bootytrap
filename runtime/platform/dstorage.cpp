@@ -17,6 +17,8 @@
 #include "os/win32_types.h"
 #if !defined(_WIN32)
 #include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #include <list>
 #include <d3d12.h>
@@ -772,7 +774,15 @@ inline unsigned reader_threads() {
 class ReaderPool {
 public:
     ReaderPool() {
-        for (unsigned i = 0; i < reader_threads(); ++i) threads_.emplace_back([this] { rt::os::name_this_thread("bt-ds-read"); loop(); });
+        for (unsigned i = 0; i < reader_threads(); ++i)
+            threads_.emplace_back([this] {
+                rt::os::name_this_thread("bt-ds-read");
+#if !defined(_WIN32)
+                static const int nice = int(std::min<std::uint64_t>(bootytrap::sw::get(bootytrap::sw::DSTORAGE_NICE), 19));
+                if (nice > 0) setpriority(PRIO_PROCESS, pid_t(syscall(SYS_gettid)), nice);
+#endif
+                loop();
+            });
     }
 
     // Runs `task` on a pool thread and returns at once (a queue's requests: see Queue::run). Tasks of a higher

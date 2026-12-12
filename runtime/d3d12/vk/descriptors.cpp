@@ -1,4 +1,6 @@
 // Descriptors: placed descriptor heaps, image and sampler descriptors, the bindless registry, view creation.
+#include <cstring>
+#include "diag/tracy.h"
 #include "os/fault.h"
 #include "d3d12/vk/device.h"
 #include "core/overlay_stats.h"
@@ -9,6 +11,8 @@ namespace rt::d3d12 {
 namespace vkd {
 std::uint32_t DeviceState::register_border_color(bool is_int, const void* components) {
     std::lock_guard lock(descriptor_mutex);
+    ZoneScopedN("descriptor lock held");
+    ZoneText(__func__, std::strlen(__func__));
     CustomBorderColor entry{};
     entry.is_int = is_int;
     std::memcpy(&entry.value, components, sizeof(entry.value));
@@ -119,6 +123,8 @@ bool DeviceState::bind_image(const bootytrap::gfx10::ImageWords& words, const bo
                              bool allow_channel_cast, bool r9g9b9e5_as_r32_uint, bool e5_views) {
     namespace g = bootytrap::gfx10;
     std::lock_guard lock(descriptor_mutex);
+    ZoneScopedN("descriptor lock held");
+    ZoneText(__func__, std::strlen(__func__));
     if (!bindless) return false;
     const auto existing = image_entries.find(words);
     if (existing != image_entries.end() && (existing->second.storage || !storage)) return true;
@@ -280,6 +286,8 @@ bool DeviceState::bind_image(const bootytrap::gfx10::ImageWords& words, const bo
 
 bool DeviceState::alias_image(std::uint64_t old_address, std::uint64_t new_address) {
     std::lock_guard lock(descriptor_mutex);
+    ZoneScopedN("descriptor lock held");
+    ZoneText(__func__, std::strlen(__func__));
     if (!bindless || old_address == new_address) return false;
     const auto target = [&](bootytrap::ImageDimension dimension) -> const ImageEntry* {
         const auto [first, last] = image_keys.equal_range(new_address);
@@ -325,6 +333,8 @@ bool DeviceState::alias_image(std::uint64_t old_address, std::uint64_t new_addre
 
 void DeviceState::forget_image(std::uint64_t address) {
     std::lock_guard lock(descriptor_mutex);
+    ZoneScopedN("descriptor lock held");
+    ZoneText(__func__, std::strlen(__func__));
     if (!bindless) return;
     // DEBUG (BOOTYTRAP_LOG_TITLE_TARGETS): which textures' T#s leave the hash table
     static const bool log_forget = sw::get(sw::LOG_TITLE_TARGETS);
@@ -355,6 +365,8 @@ void DeviceState::forget_image(std::uint64_t address) {
 bool DeviceState::bind_sampler(const bootytrap::gfx10::SamplerWords& words) {
     namespace g = bootytrap::gfx10;
     std::lock_guard lock(descriptor_mutex);
+    ZoneScopedN("descriptor lock held");
+    ZoneText(__func__, std::strlen(__func__));
     if (!bindless) return false;
     const bootytrap::DescriptorKey key = bootytrap::make_ssharp_key(words.data());
     if (sampler_entries.count(key)) return true;
@@ -428,6 +440,8 @@ bool DeviceState::bind_sampler(const bootytrap::gfx10::SamplerWords& words) {
 
 bool DeviceState::raw_sampler(const bootytrap::gfx10::SamplerWords& words, bootytrap::gfx10::SamplerWords& out) {
     std::lock_guard lock(descriptor_mutex);
+    ZoneScopedN("descriptor lock held");
+    ZoneText(__func__, std::strlen(__func__));
     const auto it = raw_samplers.find(bootytrap::make_ssharp_key(words.data()));
     if (it == raw_samplers.end()) return false;
     out = it->second;
@@ -453,6 +467,8 @@ bool DeviceState::raw_image_words(const ImageEntry& entry, bool storage, bootytr
 
 bool DeviceState::raw_write_image(std::uintptr_t slot, const bootytrap::gfx10::ImageWords& synthetic, bool storage) {
     std::lock_guard lock(descriptor_mutex);
+    ZoneScopedN("descriptor lock held");
+    ZoneText(__func__, std::strlen(__func__));
     const auto e = image_entries.find(synthetic);
     bootytrap::gfx10::ImageWords real{};
     const bool ok = e != image_entries.end() && raw_image_words(e->second, storage, real);
@@ -525,6 +541,8 @@ bool DeviceState::raw_write_image(std::uintptr_t slot, const bootytrap::gfx10::I
 
 void DeviceState::raw_copy(std::uintptr_t to, std::uintptr_t from, std::size_t count) {
     std::lock_guard lock(descriptor_mutex);
+    ZoneScopedN("descriptor lock held");
+    ZoneText(__func__, std::strlen(__func__));
     if (raw_slots.empty()) return;
     std::vector<std::pair<bool, RawSlot>> sources(count);
     for (std::size_t i = 0; i < count; ++i) {
@@ -544,6 +562,8 @@ void DeviceState::raw_copy(std::uintptr_t to, std::uintptr_t from, std::size_t c
 
 bool DeviceState::raw_synthetic(std::uintptr_t slot, bootytrap::gfx10::ImageWords& out) {
     std::lock_guard lock(descriptor_mutex);
+    ZoneScopedN("descriptor lock held");
+    ZoneText(__func__, std::strlen(__func__));
     const auto it = raw_slots.find(slot);
     if (it == raw_slots.end() ||
         std::memcmp(reinterpret_cast<const void*>(slot), it->second.real.data(), sizeof(it->second.real)) != 0)
