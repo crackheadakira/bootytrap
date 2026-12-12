@@ -1,0 +1,15 @@
+[package]
+name = "launcher-gtk"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "bootytrap-launcher"
+path = "src/main.rs"
+
+[dependencies]
+launcher = { path = ".." }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
+async-channel = "2"
