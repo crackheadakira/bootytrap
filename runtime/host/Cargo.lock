@@ -140,7 +140,6 @@ source = "git+https://github.com/UMCEKO/vesuvite?rev=efb6587c00a9f2727740abe9390
 [[package]]
 name = "larp-win32-linux"
 version = "0.1.0"
-source = "git+https://github.com/UMCEKO/vesuvite?rev=efb6587c00a9f2727740abe9390326bea870a4bd#efb6587c00a9f2727740abe9390326bea870a4bd"
 dependencies = [
  "larp-core",
  "larp-loader",

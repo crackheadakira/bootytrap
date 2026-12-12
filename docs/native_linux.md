@@ -99,7 +99,8 @@ the library loader, the process calls, `winhttp` (offline) and the guest file sy
 6. **Native target (A7 + B + C):** in progress. Decided 2026-12-08: larp-loader drives the process natively (maps the
    images, TEB/TLS, threads, signal dispatch, entry point); wide strings through an `os::wchar` alias (`wchar_t` on
    Windows, `char16_t` natively); DirectX-Headers plus our own `os/win32_types.h` for the headers.
-   - 6a, done 2026-12-09: `runtime/host` (Rust staticlib on vesuvite `efb6587`, pinned git dependency) and
+   - 6a, done 2026-12-09: `runtime/host` (Rust staticlib on vesuvite `efb6587`, pinned git dependency;
+     `larp-win32-linux` is carried in `runtime/host/larp-win32-linux` with our changes, its manifest lists them) and
      `core/main_native.cpp`; `launcher runtime --native` builds `runtime/build/linux/bootytrap`, run with
      `runs/run-native.sh`. The game's own `msvcp140`/`vcruntime140` copies are not mapped: larp serves them (its host
      allow list). Bind report with no Bootytrap shim yet: the executable 477 imports from larp, 72 from the game's

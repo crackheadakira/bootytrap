@@ -1,0 +1,25 @@
+# vesuvite's larp-win32-linux (github.com/UMCEKO/vesuvite, crates/larp-win32-linux, GPL-3.0-or-later) at the commit
+# runtime/host pins (efb6587c), carried here with Bootytrap's changes to it; the host's [patch] uses it in place of
+# the pinned one. Changes: kernel_mem/vma.rs update_vma_range visits only the entries over its range (test121/122:
+# the title's stream remaps held XMem's lock while it walked the whole table).
+[package]
+name = "larp-win32-linux"
+description = "Closed Win32/CRT/MSVC/WSI/Audio shim layer for native Linux ELF execution."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+larp-core = { git = "https://github.com/UMCEKO/vesuvite", rev = "efb6587c00a9f2727740abe9390326bea870a4bd" }
+larp-pe = { git = "https://github.com/UMCEKO/vesuvite", rev = "efb6587c00a9f2727740abe9390326bea870a4bd" }
+tracing = "0.1.44"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
+larp-loader = { git = "https://github.com/UMCEKO/vesuvite", rev = "efb6587c00a9f2727740abe9390326bea870a4bd" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
