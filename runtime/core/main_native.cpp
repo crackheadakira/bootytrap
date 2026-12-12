@@ -20,6 +20,7 @@
 #include <string>
 
 #include "core/shims.h"
+#include "core/switches.h"
 #include "d3d12/com/d3d12_com_object.h"
 #include "d3d12/com/root_signature.h"
 #include "d3d12/xs/d3d12_xs_rootsig.h"
@@ -368,8 +369,21 @@ int main(int argc, char** argv) {
     // GAME: reads come from the game folder, writes go to the overlay (platform/file_system.h), as under Wine
     overlay_dir = overlay_dir.empty() ? game_dir / "overlay" : std::filesystem::absolute(overlay_dir);
     rt::fs::configure(game_dir, overlay_dir);
-    // The title's argv and GetCommandLine (core/process.cpp): its own name, no arguments yet
-    rt::process::set_command_line(rt::os::wide(exe.filename().string()), {});
+    // The title's argv and GetCommandLine (core/process.cpp): its own name, then BOOTYTRAP_GAME_ARGS
+    std::vector<rt::os::wstring> title_args;
+    {
+        const std::string args = bootytrap::sw::get(bootytrap::sw::GAME_ARGS);
+        std::size_t at = 0;
+        while (at < args.size()) {
+            const std::size_t end = std::min(args.find(' ', at), args.size());
+            if (end > at) {
+                title_args.push_back(rt::os::wide(args.substr(at, end - at)));
+                BT_INFO("process", "title argument: %s\n", args.substr(at, end - at).c_str());
+            }
+            at = end + 1;
+        }
+    }
+    rt::process::set_command_line(rt::os::wide(exe.filename().string()), title_args);
     if (cache_dir.empty()) cache_dir = std::filesystem::temp_directory_path() / "bootytrap-native";
 
     rt::title_device::connect_title_memory();
