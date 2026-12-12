@@ -283,9 +283,9 @@ struct State {
     Sample sample;
     // each frame's column: GPU work by kind, then idle (ms, adding up to the frame)
     std::array<std::array<float, kSegments>, kHistory> segments{};
-    std::int64_t kind_last[gpu_kinds::kCount]{}, kind_window[gpu_kinds::kCount]{};
+    std::int64_t kind_last[gpu_kinds::kCount]{};
     double share[gpu_kinds::kCount]{0.45, 0.2, 0.25, 0.1};  // the latest shares of GPU work, kept when none finished
-    double rows[kSegments]{};  // ms per frame over the half second
+    double rows[kSegments]{};  // the columns' average over the half second (the GPU rows)
 };
 State g;
 
@@ -433,19 +433,11 @@ void draw(const OverlayFrame& frame) {
             g.remaps_s = double(remaps - g.remaps_at) / seconds;
         }
         g.submit_at = submit, g.draws_at = draws, g.lists_at = lists, g.remaps_at = remaps;
-        // the GPU rows: the half second's work by kind, scaled to the busy part of the average frame
-        {
-            double delta[gpu_kinds::kCount], sum = 0;
-            for (int k = 0; k < gpu_kinds::kCount; ++k) {
-                const std::int64_t t = gpu_kinds::ns[k].load(std::memory_order_relaxed);
-                delta[k] = double(t - g.kind_window[k]);
-                g.kind_window[k] = t;
-                sum += delta[k];
-            }
-            const double busy = g.sample.gpu_busy >= 0 ? std::clamp(g.sample.gpu_busy / 100.0, 0.0, 1.0) : 1.0;
-            for (int k = 0; k < gpu_kinds::kCount; ++k)
-                g.rows[k] = double(g.avg_ms) * busy * (sum > 0 ? delta[k] / sum : g.share[k]);
-            g.rows[gpu_kinds::kCount] = double(g.avg_ms) * (1.0 - busy);
+        // the GPU rows: the graph's own columns averaged over the frames of the frame rate (the newest half second)
+        for (int k = 0; k < kSegments; ++k) {
+            double total = 0;
+            for (std::size_t f = 0; f < n; ++f) total += g.segments[(g.slot + kHistory - 1 - f) % kHistory][k];
+            g.rows[k] = n ? total / double(n) : 0;
         }
         g.frames_at_numbers = g.frame_count;
         g.numbers_at = now;
