@@ -224,6 +224,9 @@ void STDMETHODCALLTYPE GraphicsCommandList::CopyTiles(ID3D12Resource* tiled, con
                                                       UINT64 linear_offset, D3D12_TILE_COPY_FLAGS flags) {
     d3d12_trace::record("ID3D12GraphicsCommandList::CopyTiles");
     const auto direction = flags & ~D3D12_TILE_COPY_FLAG_NO_HAZARD;
+    if (tiled && start && size && direction == D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE)
+        note_title_gpu_write("CopyTiles", tiled->GetGPUVirtualAddress(),
+                             std::uint64_t(size->NumTiles) * bootytrap::tile_size_in_bytes);
     const bool to_linear = direction == D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER;
     const auto grid = tile_grid(tiled);
     std::vector<bootytrap::TileRegion> regions;
@@ -272,6 +275,12 @@ void STDMETHODCALLTYPE GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTUR
     d3d12_trace::record("ID3D12GraphicsCommandList::CopyTextureRegion");
     if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
     if (!dst || !src) return check(false);
+    if (dst->pResource && dst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+        note_title_gpu_write("CopyTextureRegion", dst->pResource->GetGPUVirtualAddress() + dst->PlacedFootprint.Offset,
+                             std::uint64_t(dst->PlacedFootprint.Footprint.RowPitch) * dst->PlacedFootprint.Footprint.Height *
+                                 std::max<UINT>(dst->PlacedFootprint.Footprint.Depth, 1));
+    else if (dst->pResource)
+        note_title_gpu_write("CopyTextureRegion", dst->pResource->GetGPUVirtualAddress(), 1);
     bootytrap::CopyTexture copy{location(*dst), x, y, z, location(*src), box != nullptr, {}};
     if (box) copy.box = {box->left, box->top, box->front, box->right, box->bottom, box->back};
     check(list_->copy_texture(copy));
@@ -280,6 +289,11 @@ void STDMETHODCALLTYPE GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTUR
 void STDMETHODCALLTYPE GraphicsCommandList::CopyResource(ID3D12Resource* dst, ID3D12Resource* src) {
     d3d12_trace::record("ID3D12GraphicsCommandList::CopyResource");
     if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
+    if (dst) {
+        const D3D12_RESOURCE_DESC d = dst->GetDesc();
+        note_title_gpu_write("CopyResource", dst->GetGPUVirtualAddress(),
+                             d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? d.Width : 1);
+    }
     if (dst && dst == src) {
         // A self-copy on a DEFAULT heap is a no-op, but an UPLOAD/READBACK resource still cannot
         // be both source and destination: native D3D12 rejects it at Close. Check this before

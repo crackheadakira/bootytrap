@@ -412,6 +412,7 @@ public:
                                             UINT64 src_offset, UINT64 bytes) override {
         d3d12_trace::record("ID3D12GraphicsCommandList::CopyBufferRegion");
         if (type_ == D3D12_COMMAND_LIST_TYPE_BUNDLE) return check(false);
+        if (dst) note_title_gpu_write("CopyBufferRegion", dst->GetGPUVirtualAddress() + dst_offset, bytes);
         check(list_->copy_buffer({resource_id(dst), dst_offset, resource_id(src), src_offset, bytes}));
     }
 

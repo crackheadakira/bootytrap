@@ -7,6 +7,8 @@
 #include "diag/copy_ledger.h"
 #include "core/code_hooks.h"
 #include "vulkan/vulkan_queue.h"
+#include <array>
+#include <mutex>
 #include <cstring>
 #include <atomic>
 #include <unordered_set>
@@ -54,6 +56,11 @@ struct TitleTexture {
     std::vector<D3D12_SUBRESOURCE_TILING> tilings;
     std::uint32_t packed_start = 0, packed_tiles = 0;
     ULONGLONG made_ms = 0;      // DEBUG, uncommitted: when
+    // BOOTYTRAP_FILL_CHECK, arrays in the GPU view: 32 bytes of each page as the last fill read them (four words 16 KiB
+    // apart), when, and why it was filled
+    mutable std::vector<std::array<std::uint64_t, 4>> page_prints;
+    mutable ULONGLONG fill_ms = 0;
+    mutable const char* fill_reason = "";
     std::uint32_t block_bytes = 0;  // DEBUG: the viewed object's block size (+8, KiB) when its view was made
     std::uint64_t handle = 0;       // DEBUG: the descriptor slot slot 70 wrote its view into
     // Sampled where the title put it (BOOTYTRAP_TEXTURES_IN_PLACE): no fills, no refills, nothing to wait for
@@ -716,12 +723,33 @@ bool gpu_detile_texture(const TitleTexture& t) {
 // BOOTYTRAP_FILL_CHECK (test129: a wrinkle-map array with a 64 KiB tile of zeros and tiles of other mips in its mip 0,
 // an imposter's chroma texture reading zero): a fill of a GPU-view texture while some of its pages are not in slot 31's
 // view (they read as zero), and every fill of an array, logged
+// Four words of a page in the GPU view, 16 KiB apart (zero for a page not in the view)
+std::array<std::uint64_t, 4> page_print(const GpuBacking& page) {
+    std::array<std::uint64_t, 4> print{};
+    if (!page.first) return print;
+    std::uint64_t section_size = 0;
+    const auto* view = static_cast<const std::uint8_t*>(gpu_section_view(page.first, section_size));
+    if (!view || page.second + 0x10000 > section_size) return print;
+    for (int k = 0; k < 4; ++k) std::memcpy(&print[k], view + page.second + k * 0x4000, 8);
+    return print;
+}
+
+bool fill_check_array(const TitleTexture& t) {
+    return t.desc.DepthOrArraySize > 1 && t.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+}
+
 void note_fill(const TitleTexture& t) {
     static const bool check = sw::get(sw::FILL_CHECK);
     if (!check) return;
     std::uint32_t absent = 0;
     for (const GpuBacking& page : t.gpu_pages) absent += !page.first;
-    const bool array = t.desc.DepthOrArraySize > 1 && t.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const bool array = fill_check_array(t);
+    if (array && !t.gpu_pages.empty()) {
+        t.page_prints.resize(t.gpu_pages.size());
+        for (std::size_t i = 0; i < t.gpu_pages.size(); ++i) t.page_prints[i] = page_print(t.gpu_pages[i]);
+        t.fill_ms = rt::os::tick_ms();
+        t.fill_reason = t_fill_reason;
+    }
     if (absent || array)
         BT_INFO_FIRST(2000, "fill check", "fill %u of 0x%llx %llux%ux%u format %u mips %u swizzle %u, %llu bytes, "
                       "%s, origin slot %u, %s: %u of %zu pages not resident (read as zero)\n", t.uploads,
@@ -730,6 +758,50 @@ void note_fill(const TitleTexture& t) {
                       unsigned(t.swizzle), (unsigned long long)t.size,
                       t.gpu_pages.empty() ? "CPU pages" : "GPU view", unsigned(t.origin), t_fill_reason, absent,
                       t.gpu_pages.size());
+}
+
+// Every 250 ms: an array in the GPU view whose page changed since its last fill with no write event or remap that
+// refilled it (the writer we do not watch: test129's jacket tile), logged per page; the ranges of the live arrays kept
+// for the copy check below
+std::mutex g_array_ranges_mutex;
+std::vector<std::pair<std::uint64_t, std::uint64_t>> g_array_ranges;  // under g_array_ranges_mutex
+
+void check_array_pages(const std::unordered_map<TitleTexture*, TitleTextureList::iterator>& refilled) {
+    static const bool check = sw::get(sw::FILL_CHECK);
+    if (!check) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    const ULONGLONG now = rt::os::tick_ms();
+    for (TitleTexture& t : g_title_textures) {
+        if (!fill_check_array(t) || t.in_place) continue;
+        ranges.push_back({t.va, t.size});
+        if (t.page_prints.size() != t.gpu_pages.size() || refilled.count(&t)) continue;
+        for (std::size_t i = 0; i < t.gpu_pages.size(); ++i) {
+            const auto print = page_print(t.gpu_pages[i]);
+            if (print == t.page_prints[i]) continue;
+            BT_INFO_FIRST(2000, "fill check", "array 0x%llx %llux%ux%u format %u mips %u: page %zu of %zu (0x%llx) "
+                          "changed %.1f s after fill %u (%s) with no write event or remap; %s at that fill\n",
+                          (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
+                          unsigned(t.desc.DepthOrArraySize), unsigned(t.desc.Format), unsigned(t.desc.MipLevels), i,
+                          t.gpu_pages.size(), (unsigned long long)((t.va & ~0xFFFFull) + i * 0x10000),
+                          double(now - t.fill_ms) / 1000.0, t.uploads, t.fill_reason,
+                          t.page_prints[i] == std::array<std::uint64_t, 4>{} ? "zero or not resident" : "resident");
+            t.page_prints[i] = print;
+        }
+    }
+    std::lock_guard lock(g_array_ranges_mutex);
+    g_array_ranges.swap(ranges);
+}
+
+// A copy the title recorded whose destination overlaps a live array (FILL_CHECK): a GPU writer of its pages
+void fill_check_gpu_write(const char* what, std::uint64_t va, std::uint64_t size) {
+    static const bool check = sw::get(sw::FILL_CHECK);
+    if (!check || !va || !size) return;
+    std::lock_guard lock(g_array_ranges_mutex);
+    for (const auto& [at, bytes] : g_array_ranges)
+        if (va < at + bytes && at < va + size)
+            BT_INFO_FIRST(2000, "fill check", "%s writes 0x%llx+%llu, inside array 0x%llx (%llu bytes)\n", what,
+                          (unsigned long long)va, (unsigned long long)size, (unsigned long long)at,
+                          (unsigned long long)bytes);
 }
 
 void upload_title_texture(const TitleTexture& t) {
@@ -1001,6 +1073,11 @@ void refresh_title_textures() {
     for (auto& [ptr, it] : rewritten) {
         if (it->sparse) sync_sparse_texture(*it, &written);
         else refill_title_texture(*it, "DirectStorage write");
+    }
+    if (poll) {
+        std::unordered_map<TitleTexture*, TitleTextureList::iterator> refilled = rewritten;
+        refilled.insert(remapped.begin(), remapped.end());
+        check_array_pages(refilled);
     }
     if (poll)
         for (const TitleTextureList::iterator it : g_title_textures.waiting())
@@ -1732,3 +1809,9 @@ void install_streamer_hooks(std::uint8_t* base) {
     }
 }
 }  // namespace rt::d3d12_xs
+
+namespace rt::d3d12 {
+void note_title_gpu_write(const char* what, std::uint64_t va, std::uint64_t size) {
+    rt::d3d12_xs::xsd::fill_check_gpu_write(what, va, size);
+}
+}  // namespace rt::d3d12

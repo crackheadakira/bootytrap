@@ -513,6 +513,8 @@ void end_deferred_uploads();
 void begin_worker_uploads();
 void end_worker_uploads();
 void take_worker_uploads();
+// BOOTYTRAP_FILL_CHECK: a GPU copy the title recorded into [va, va + size), logged when it overlaps a live array texture
+void note_title_gpu_write(const char* what, std::uint64_t va, std::uint64_t size);
 // The diagnostic run (diag/diag_log.h): whether a T#'s words are registered as a bindless image (1, 0, -1 without a
 // device), and a texture's mip 0 written to `file` with a one-line summary.
 int diag_tsharp_status(const std::uint32_t words[8]);
