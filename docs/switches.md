@@ -66,7 +66,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_HITCH_MS` | u64 | `0` | Print thread stacks when no frame was presented for this many ms (0 off) |
 | `BOOTYTRAP_LABEL_TRACE` | str | unset | Label trace: 1 = every list's label writes and held batches, held = held batches only |
 | `BOOTYTRAP_LIST_TRACE` | str | unset | <first>,<count>: log every list call whose global sequence number is in that window |
-| `BOOTYTRAP_LOG` | str | `debug` | Runtime log floor: error, warn, info or debug |
+| `BOOTYTRAP_LOG` | one of `error`, `warn`, `info`, `debug` | `debug` | Runtime log floor: error, warn, info or debug |
 | `BOOTYTRAP_LOG_FILE` | str | unset | Also write every runtime log line to this file, flushed per line (the terminal keeps the live log) |
 | `BOOTYTRAP_LOG_NAN_SEEDS` | flag | `0` | Log each 3D float texture at creation: placement, zeroing and NaN values in its starting memory |
 | `BOOTYTRAP_LOG_TITLE_TARGETS` | flag | `0` | Log each GPU-written texture placed at title memory and whether it is shared |
@@ -179,7 +179,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_WINDOW_GB` | u64 | `72` | GPU window size in GiB |
 | `BOOTYTRAP_WRITE_TRACK` | flag | `1` | Track title writes so syncs copy only written pages (0: copy whole ranges) |
 | `BOOTYTRAP_XMEM_NO_VIRTUALALLOC2` | flag | `0` | Behave as if VirtualAlloc2 were missing (test the fallback path) |
-| `BOOTYTRAP_ZERO_RULES` | str | `d3d12` | Initial contents of new resources: d3d12 (heaps zeroed unless NOT_ZEROED, placed buffers keep aliased data, tails and arena chunks zeroed) or legacy |
+| `BOOTYTRAP_ZERO_RULES` | one of `d3d12`, `legacy` | `d3d12` | Initial contents of new resources: d3d12 (heaps zeroed unless NOT_ZEROED, placed buffers keep aliased data, tails and arena chunks zeroed) or legacy |
 
 ## pipeline
 
@@ -220,7 +220,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_CPU_TEXTURE_LABEL_REFRESH` | flag | `1` | Refill CPU-written title textures written since ExecuteCommandLists where a batch's label wait is met, before the commands after it (0: only at ExecuteCommandLists) |
 | `BOOTYTRAP_DRIVER_SUBMIT_THREAD` | flag | `1` | Start Mesa's submit thread on every queue at creation (one wait on an unsignalled timeline value, then a host signal): vkQueueSubmit only queues the work, instead of making the kernel submission on the calling thread until some submit happens to wait before its signal |
 | `BOOTYTRAP_DSTORAGE_CACHE_MB` | u64 | `3072` | DirectStorage: inflated zlib requests kept in memory (MiB, least recently used out; 0: off). The title loads the same assets again and again (aiming: 98% repeats, test109); a repeat is copied instead of read and inflated |
-| `BOOTYTRAP_DSTORAGE_IO` | str | `pread` | Native only: how DirectStorage reads files: pread (on the reader threads) or uring (io_uring, reads in flight without a thread each; the threads only decode) |
+| `BOOTYTRAP_DSTORAGE_IO` | one of `pread`, `uring` | `pread` | Native only: how DirectStorage reads files: pread (on the reader threads) or uring (io_uring, reads in flight without a thread each; the threads only decode) |
 | `BOOTYTRAP_DSTORAGE_IO_DEPTH` | u64 | `256` | Native, DSTORAGE_IO=uring: reads in flight at most (16-4096) |
 | `BOOTYTRAP_DSTORAGE_RANDOM_READS` | flag | `0` | Native only: the title's archives are opened for scattered reads (posix_fadvise RANDOM: no readahead) |
 | `BOOTYTRAP_DSTORAGE_READERS` | u64 | `24` | DirectStorage reader threads (1-64): they read and decode the title's requests (24: sp632 halved the title's batch waits against 8) |
@@ -241,13 +241,13 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_NO_FRAME_STATS` | flag | `0` | GetFrameStatisticsX answers none (S_FALSE) |
 | `BOOTYTRAP_OVERLAY` | flag | `1` | Debug overlay drawn into each presented image (0 off); hidden at boot, F1 shows it |
 | `BOOTYTRAP_PERF_OVERLAY` | flag | `1` | Performance overlay drawn into each presented image (0 off); F2 hides and shows it |
-| `BOOTYTRAP_PERF_OVERLAY_MODE` | str | `full` | Performance overlay at start: full, or compact (one row: frame rate, 1% low, CPU and GPU busy); F2 steps full, compact, hidden |
+| `BOOTYTRAP_PERF_OVERLAY_MODE` | one of `full`, `compact` | `full` | Performance overlay at start: full, or compact (one row: frame rate, 1% low, CPU and GPU busy); F2 steps full, compact, hidden |
 | `BOOTYTRAP_PERF_OVERLAY_OPACITY` | u64 | `92` | Performance overlay background opacity in percent |
 | `BOOTYTRAP_PERF_OVERLAY_POSITION` | u64 | `2` | Performance overlay corner or edge, 0-8 row by row: 0 top left, 2 top right, 6 bottom left, 8 bottom right |
 | `BOOTYTRAP_PERF_OVERLAY_SCALE` | u64 | `100` | Performance overlay size in percent of its 1440p size (it follows the window height) |
 | `BOOTYTRAP_PERF_STATS` | flag | `1` | Performance overlay numbers every frame and a 'perf' log line every 10 s, shown or not; 0: only while the overlay is drawn, no log line |
 | `BOOTYTRAP_PRESENT_NO_TEAR` | flag | `0` | Keep the swapchain FIFO-only, no tearing |
-| `BOOTYTRAP_SDR_EOTF` | str | `srgb` | SDR decode: srgb (piecewise) or gamma22 / 2.2 (pure power), any case |
+| `BOOTYTRAP_SDR_EOTF` | one of `srgb`, `gamma22` (`2.2`) | `srgb` | SDR decode: srgb (piecewise) or gamma22 / 2.2 (pure power), any case |
 
 ## platform
 
@@ -261,7 +261,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_GAMERTAG` | str | `Player` | Offline user's gamertag (printable ASCII, at most 15 characters) |
 | `BOOTYTRAP_GAME_DIR` | str | unset | Game folder for MicrosoftGame.Config (default --game-dir) |
 | `BOOTYTRAP_HANG_WATCHDOG` | flag | `0` | Keep the title's hang watchdog (default: its two checks patched out) |
-| `BOOTYTRAP_LIST_PROBE` | str | `on` | Xbox command-list probe at slot 73: on (no per-call logging), log (count and log calls), stop (exit at a new slot) or off |
+| `BOOTYTRAP_LIST_PROBE` | one of `on`, `log`, `stop`, `off` | `on` | Xbox command-list probe at slot 73: on (no per-call logging), log (count and log calls), stop (exit at a new slot) or off |
 | `BOOTYTRAP_LOG_GAME_EVENTS` | flag | `0` | Log every XGameEventWrite |
 | `BOOTYTRAP_PACKAGED` | flag | `1` | XPackageIsPackagedProcess answer (0 = false) |
 | `BOOTYTRAP_PACKAGE_ID` | str | unset | Package identifier of the running game (default the built-in one) |
@@ -269,7 +269,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_ROOTSIG_CHECK` | flag | `0` | Under Wine: serialize each root signature with Bootytrap's own writer as well and log where it differs from the host d3d12.dll's (the title still gets the host's) |
 | `BOOTYTRAP_RPF_REPLACE` | str | unset | <path hash>=<host file>[;...]: the host file replaces that RPF9 entry, any size |
 | `BOOTYTRAP_SAVE_DIR` | str | unset | Save folder (default %LOCALAPPDATA%/Bootytrap/saves) |
-| `BOOTYTRAP_UNIMPLEMENTED` | str | `log` | Unimplemented import policy: log, fail or stop |
+| `BOOTYTRAP_UNIMPLEMENTED` | one of `log`, `fail`, `stop` | `log` | Unimplemented import policy: log, fail or stop |
 | `BOOTYTRAP_VK_DEVICE` | str | unset | Part of the Vulkan device name to use, any case (no match fails) |
 | `BOOTYTRAP_VK_VALIDATION` | flag | `0` | Enable the Vulkan validation layer with sync validation |
 | `BOOTYTRAP_XSTORE_OWNED_DURABLES` | str | `9PN4LLBR8RCH,9PLVSSH8849X` | Offline durable-license product IDs (default: Ultimate Edition Upgrade and Vintage Vice City Pack) |
@@ -285,12 +285,12 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 |---|---|---|---|
 | `BOOTYTRAP_AUTO_PRESS` | str | unset | Scripted presses BUTTON@seconds (comma list; A B X Y START BACK), 200 ms each |
 | `BOOTYTRAP_DS_LIGHTBAR` | str | unset | DualSense light bar: RRGGBB or off (unset keeps SDL's player colour) |
-| `BOOTYTRAP_DS_TRIGGERS` | str | `game` | DualSense adaptive triggers: game (its own effects, else rumble), rumble, resistance or off (0) |
+| `BOOTYTRAP_DS_TRIGGERS` | one of `game`, `rumble`, `resistance`, `off` (`0`) | `game` | DualSense adaptive triggers: game (its own effects, else rumble), rumble, resistance or off (0) |
 | `BOOTYTRAP_DS_TRIGGER_FREQ` | u64 | `30` | DualSense trigger rumble frequency in Hz (1..255) |
 | `BOOTYTRAP_DS_TRIGGER_GAIN` | f64 | `1` | DualSense trigger effect strength scale (0..4) |
 | `BOOTYTRAP_GAMEINPUT_MERGE` | flag | `1` | Every controller and the keyboard pad as one gamepad for the game, so a pad connected later drives it too (0: each its own device) |
 | `BOOTYTRAP_GAMEINPUT_THREAD` | flag | `1` | Poll input on a background thread (0: only from poll()) |
-| `BOOTYTRAP_KEYBOARD_PAD` | str | unset | Keyboard as a pad: 1/on/focus (focused), always, or 0/off |
+| `BOOTYTRAP_KEYBOARD_PAD` | one of `focus` (`1`, `on`), `always`, `off` (`0`) | unset | Keyboard as a pad: 1/on/focus (focused), always, or 0/off |
 | `BOOTYTRAP_MOUSE_SENSITIVITY` | f64 | `1` | Mouse movement scale (0.1..10) |
 | `BOOTYTRAP_PROMPTS` | str | `auto` | Button prompts: auto, xbox, playstation/ps5, ps4, ps3, nintendo/switch, keyboard |
 | `BOOTYTRAP_PROMPTS_SWITCH_MS` | u64 | `300` | Shortest ms between two prompt-family changes (0..2000) |

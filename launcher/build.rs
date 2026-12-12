@@ -55,6 +55,26 @@ fn quoted(s: &str) -> Option<(String, &str)> {
     None
 }
 
+// SWITCH_CHOICE(NAME, "default", category, "a|b/alias", "description"): kind "Choice", the choices as Rust
+fn choice_line(line: &str) -> Option<(String, String, String, String, String, String)> {
+    let rest = line.trim().strip_prefix("SWITCH_CHOICE(")?;
+    let (name, rest) = rest.split_once(',')?;
+    let (default, rest) = quoted(rest)?;
+    let rest = rest.trim_start().strip_prefix(',')?;
+    let (category, rest) = rest.split_once(',')?;
+    let (choices, rest) = quoted(rest)?;
+    let rest = rest.trim_start().strip_prefix(',')?;
+    let (description, rest) = quoted(rest)?;
+    let list = choices
+        .split('|')
+        .map(|c| format!("&[{}]", c.split('/').map(|a| format!("{a:?}")).collect::<Vec<_>>().join(", ")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    rest.trim_start().starts_with(')').then(|| {
+        (name.trim().into(), "Choice".into(), default, category.trim().into(), description, list)
+    })
+}
+
 // SWITCH(NAME, type, "default", category, "description")
 fn switch_line(line: &str) -> Option<(String, String, String, String, String)> {
     let rest = line.trim().strip_prefix("SWITCH(")?;
@@ -73,6 +93,14 @@ fn switch_table() {
     println!("cargo:rerun-if-changed={SWITCHES_DEF}");
     let text = fs::read_to_string(SWITCHES_DEF).expect("runtime/core/switches.def");
     let mut out = String::from("pub static SWITCHES: &[Switch] = &[\n");
+    for line in text.lines().filter(|l| l.starts_with("SWITCH_CHOICE(")) {
+        let (name, kind, default, category, description, list) =
+            choice_line(line).unwrap_or_else(|| panic!("switches.def: not a SWITCH_CHOICE line: {line}"));
+        out += &format!(
+            "    Switch {{ name: {name:?}, kind: Kind::{kind}, default: {default:?}, category: {category:?}, \
+             description: {description:?}, choices: &[{list}] }},\n"
+        );
+    }
     for line in text.lines().filter(|l| l.starts_with("SWITCH(")) {
         let (name, kind, default, category, description) =
             switch_line(line).unwrap_or_else(|| panic!("switches.def: not a SWITCH line: {line}"));
@@ -86,7 +114,7 @@ fn switch_table() {
         };
         out += &format!(
             "    Switch {{ name: {name:?}, kind: Kind::{kind}, default: {default:?}, category: {category:?}, \
-             description: {description:?} }},\n"
+             description: {description:?}, choices: &[] }},\n"
         );
     }
     out += "];\n";

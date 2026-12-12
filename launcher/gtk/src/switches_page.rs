@@ -106,6 +106,28 @@ fn row(ctx: &Rc<Ctx>, s: &'static Switch) -> adw::ActionRow {
             row.add_suffix(&switch);
             row.set_activatable_widget(Some(&switch));
         }
+        Kind::Choice => {
+            let names: Vec<&str> = s.choices.iter().map(|c| c[0]).collect();
+            let default = if s.default.is_empty() { "unset".to_string() } else { s.default.to_string() };
+            let mut labels = vec![format!("Default ({default})")];
+            labels.extend(names.iter().map(|n| n.to_string()));
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let dropdown = gtk::DropDown::from_strings(&refs);
+            dropdown.set_valign(gtk::Align::Center);
+            // a saved alias shows as its choice
+            let at = saved.as_deref().and_then(|v| {
+                s.choices.iter().position(|c| c.iter().any(|a| a.eq_ignore_ascii_case(v)))
+            });
+            dropdown.set_selected(at.map_or(0, |i| i as u32 + 1));
+            let ctx2 = ctx.clone();
+            dropdown.connect_selected_notify(move |d| {
+                let i = d.selected() as usize;
+                ctx2.save(s, (i > 0).then(|| s.choices[i - 1][0]));
+            });
+            row.add_suffix(&dropdown);
+            // the dropdown's first entry is the reset
+            return row;
+        }
         _ => {
             let entry = gtk::Entry::builder()
                 .valign(gtk::Align::Center)

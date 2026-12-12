@@ -42,20 +42,28 @@ struct Def {
     const char* fallback;
     const char* category;
     const char* description;
+    // SWITCH_CHOICE: the values it takes, "a|b|c", each with any aliases after a slash ("off/0"); else nothing
+    const char* choices = nullptr;
 };
 
+// SWITCH_CHOICE(name, fallback, category, choices, description): a str switch that takes one of `choices`
 enum class Id : unsigned {
 #define SWITCH(name, type, fallback, category, description) name,
+#define SWITCH_CHOICE(name, fallback, category, choices, description) name,
 #include "core/switches.def"
 #undef SWITCH
+#undef SWITCH_CHOICE
     count
 };
 
 inline constexpr Def kDefs[] = {
 #define SWITCH(name, type, fallback, category, description) \
     {"BOOTYTRAP_" #name, Type::type, fallback, #category, description},
+#define SWITCH_CHOICE(name, fallback, category, choices, description) \
+    {"BOOTYTRAP_" #name, Type::str, fallback, #category, description, choices},
 #include "core/switches.def"
 #undef SWITCH
+#undef SWITCH_CHOICE
 };
 static_assert(std::size(kDefs) == std::size_t(Id::count));
 
@@ -65,8 +73,10 @@ struct Key {
 };
 
 #define SWITCH(name, type, fallback, category, description) inline constexpr Key<Type::type> name{Id::name};
+#define SWITCH_CHOICE(name, fallback, category, choices, description) inline constexpr Key<Type::str> name{Id::name};
 #include "core/switches.def"
 #undef SWITCH
+#undef SWITCH_CHOICE
 
 inline const Def& def(Id id) { return kDefs[std::size_t(id)]; }
 
@@ -121,6 +131,18 @@ inline bool iequal(std::string_view a, std::string_view b) {
     for (std::size_t i = 0; i < a.size(); ++i)
         if ((a[i] | 0x20) != (b[i] | 0x20)) return false;
     return true;
+}
+
+// A SWITCH_CHOICE value: one of its choices or their aliases, any case
+inline bool choice_ok(const char* choices, std::string_view v) {
+    std::string_view rest = choices;
+    while (!rest.empty()) {
+        const std::size_t end = rest.find_first_of("|/");
+        if (iequal(rest.substr(0, end), v)) return true;
+        if (end == std::string_view::npos) break;
+        rest.remove_prefix(end + 1);
+    }
+    return false;
 }
 
 inline bool flag_text(std::string_view v) {
@@ -186,7 +208,11 @@ inline Value& value(Id id) {
             case Type::u64: v.number = number_text(d, text, 10); break;
             case Type::hex: v.number = number_text(d, text, 16); break;
             case Type::f64: v.real = real_text(d, text); break;
-            case Type::str: break;
+            case Type::str:
+                if (d.choices && text && !text->empty() && !choice_ok(d.choices, *text))
+                    BT_WARN("switches", "%s=%s is not one of %s; the runtime may ignore it\n", d.name, text->c_str(),
+                            d.choices);
+                break;
         }
     });
     return v;

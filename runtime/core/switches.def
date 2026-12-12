@@ -1,5 +1,7 @@
 // Every BOOTYTRAP_* switch the runtime reads: SWITCH(NAME, type, "default", category, "description").
 // Types: flag (on unless "", 0, false or off), u64 (decimal, or hex with 0x), f64, hex (base 16), str.
+// SWITCH_CHOICE(NAME, "default", category, "a|b|c", "description"): a str switch that takes one of its choices, each with
+// any aliases after a slash ("off/0"); another value is warned about.
 // Read through core/switches.h. docs/switches.md is generated from this file: python -I tools/switches.py docs
 // Categories: capture, diag, probe, memory, pipeline, shaders, queue, present, platform, input, internal.
 
@@ -72,7 +74,7 @@ SWITCH(HEAP_DIFF, flag, "0", diag, "Every 300th submit, log the placed-heap desc
 SWITCH(HITCH_MS, u64, "0", diag, "Print thread stacks when no frame was presented for this many ms (0 off)")
 SWITCH(LABEL_TRACE, str, "", diag, "Label trace: 1 = every list's label writes and held batches, held = held batches only")
 SWITCH(LIST_TRACE, str, "", diag, "<first>,<count>: log every list call whose global sequence number is in that window")
-SWITCH(LOG, str, "debug", diag, "Runtime log floor: error, warn, info or debug")
+SWITCH_CHOICE(LOG, "debug", diag, "error|warn|info|debug", "Runtime log floor: error, warn, info or debug")
 SWITCH(SETTINGS, str, "", diag, "The settings file (default ~/.config/bootytrap/settings.toml; none: no file); read from the environment only")
 SWITCH(LOG_FILE, str, "", diag, "Also write every runtime log line to this file, flushed per line (the terminal keeps the live log)")
 SWITCH(LOG_TITLE_TARGETS, flag, "0", diag, "Log each GPU-written texture placed at title memory and whether it is shared")
@@ -123,7 +125,7 @@ SWITCH(INTRO_SKIP, flag, "1", queue, "Leave out the Rockstar stinger after the s
 SWITCH(GAME_ARGS, str, "", queue, "Arguments for the title's argv, space-separated (native build). -skipToIIS: the title's own developer skip, every movie its script marks skippable jumps to its last frame (INTRO_SKIP leaves out only the stinger) (game_scarlett_master 1.0.2.1: main FUN_14221edc0 -> FUN_142216220 sets 0x1474fc238; movie task FUN_142348ed0 seeks it to 100%)")
 SWITCH(SPIRV_CACHE_MB, u64, "0", queue, "SPIR-V modules kept in memory, MiB (0: follow the memory limit and what is available, shaders/shader_library.h cache_limit). launcher play --renderdoc sets 1024")
 SWITCH(DSTORAGE_READERS, u64, "24", queue, "DirectStorage reader threads (1-64): they read and decode the title's requests (24: sp632 halved the title's batch waits against 8)")
-SWITCH(DSTORAGE_IO, str, "pread", queue, "Native only: how DirectStorage reads files: pread (on the reader threads) or uring (io_uring, reads in flight without a thread each; the threads only decode)")
+SWITCH_CHOICE(DSTORAGE_IO, "pread", queue, "pread|uring", "Native only: how DirectStorage reads files: pread (on the reader threads) or uring (io_uring, reads in flight without a thread each; the threads only decode)")
 SWITCH(DSTORAGE_IO_DEPTH, u64, "256", queue, "Native, DSTORAGE_IO=uring: reads in flight at most (16-4096)")
 SWITCH(DSTORAGE_RANDOM_READS, flag, "0", queue, "Native only: the title's archives are opened for scattered reads (posix_fadvise RANDOM: no readahead)")
 SWITCH(WAIT_CENSUS, flag, "0", probe, "Time the title's waits by call site and log every 10 s which waited longest and which title code woke them, its contended locks with their last taker, and the scene draw-list builder's time per call")
@@ -174,7 +176,7 @@ SWITCH(WINDOW_BIND_ALL, flag, "0", memory, "GPU window binds every mapped page, 
 SWITCH(WINDOW_GB, u64, "72", memory, "GPU window size in GiB")
 SWITCH(WRITE_TRACK, flag, "1", memory, "Track title writes so syncs copy only written pages (0: copy whole ranges)")
 SWITCH(XMEM_NO_VIRTUALALLOC2, flag, "0", memory, "Behave as if VirtualAlloc2 were missing (test the fallback path)")
-SWITCH(ZERO_RULES, str, "d3d12", memory, "Initial contents of new resources: d3d12 (heaps zeroed unless NOT_ZEROED, placed buffers keep aliased data, tails and arena chunks zeroed) or legacy")
+SWITCH_CHOICE(ZERO_RULES, "d3d12", memory, "d3d12|legacy", "Initial contents of new resources: d3d12 (heaps zeroed unless NOT_ZEROED, placed buffers keep aliased data, tails and arena chunks zeroed) or legacy")
 
 // pipeline
 SWITCH(COMPILE_BUDGET_MB, u64, "0", pipeline, "MiB of SPIR-V compiled at once (0 no limit)")
@@ -217,12 +219,12 @@ SWITCH(NO_FRAME_STATS, flag, "0", present, "GetFrameStatisticsX answers none (S_
 SWITCH(OVERLAY, flag, "1", present, "Debug overlay drawn into each presented image (0 off); hidden at boot, F1 shows it")
 SWITCH(PERF_OVERLAY, flag, "1", present, "Performance overlay drawn into each presented image (0 off); F2 hides and shows it")
 SWITCH(PERF_STATS, flag, "1", present, "Performance overlay numbers every frame and a 'perf' log line every 10 s, shown or not; 0: only while the overlay is drawn, no log line")
-SWITCH(PERF_OVERLAY_MODE, str, "full", present, "Performance overlay at start: full, or compact (one row: frame rate, 1% low, CPU and GPU busy); F2 steps full, compact, hidden")
+SWITCH_CHOICE(PERF_OVERLAY_MODE, "full", present, "full|compact", "Performance overlay at start: full, or compact (one row: frame rate, 1% low, CPU and GPU busy); F2 steps full, compact, hidden")
 SWITCH(PERF_OVERLAY_POSITION, u64, "2", present, "Performance overlay corner or edge, 0-8 row by row: 0 top left, 2 top right, 6 bottom left, 8 bottom right")
 SWITCH(PERF_OVERLAY_SCALE, u64, "100", present, "Performance overlay size in percent of its 1440p size (it follows the window height)")
 SWITCH(PERF_OVERLAY_OPACITY, u64, "92", present, "Performance overlay background opacity in percent")
 SWITCH(PRESENT_NO_TEAR, flag, "0", present, "Keep the swapchain FIFO-only, no tearing")
-SWITCH(SDR_EOTF, str, "srgb", present, "SDR decode: srgb (piecewise) or gamma22 / 2.2 (pure power), any case")
+SWITCH_CHOICE(SDR_EOTF, "srgb", present, "srgb|gamma22/2.2", "SDR decode: srgb (piecewise) or gamma22 / 2.2 (pure power), any case")
 
 // platform
 SWITCH(ANALYTICS_FORM, str, "", platform, "Form factor string XSystemGetAnalyticsInfo reports (default Xbox Series X)")
@@ -234,14 +236,14 @@ SWITCH(FILE_REPLACE, str, "", platform, "<game path>=<host file>[;...]: the game
 SWITCH(GAMERTAG, str, "Player", platform, "Offline user's gamertag (printable ASCII, at most 15 characters)")
 SWITCH(GAME_DIR, str, "", platform, "Game folder for MicrosoftGame.Config (default --game-dir)")
 SWITCH(HANG_WATCHDOG, flag, "0", platform, "Keep the title's hang watchdog (default: its two checks patched out)")
-SWITCH(LIST_PROBE, str, "on", platform, "Xbox command-list probe at slot 73: on (no per-call logging), log (count and log calls), stop (exit at a new slot) or off")
+SWITCH_CHOICE(LIST_PROBE, "on", platform, "on|log|stop|off", "Xbox command-list probe at slot 73: on (no per-call logging), log (count and log calls), stop (exit at a new slot) or off")
 SWITCH(LOG_GAME_EVENTS, flag, "0", platform, "Log every XGameEventWrite")
 SWITCH(PAD_TEST, str, "", platform, "<type>,<target>,<byte>,...[;...]: pad output commands forwarded every frame (pad_output.h)")
 SWITCH(PACKAGED, flag, "1", platform, "XPackageIsPackagedProcess answer (0 = false)")
 SWITCH(PACKAGE_ID, str, "", platform, "Package identifier of the running game (default the built-in one)")
 SWITCH(RPF_REPLACE, str, "", platform, "<path hash>=<host file>[;...]: the host file replaces that RPF9 entry, any size")
 SWITCH(SAVE_DIR, str, "", platform, "Save folder (default %LOCALAPPDATA%/Bootytrap/saves)")
-SWITCH(UNIMPLEMENTED, str, "log", platform, "Unimplemented import policy: log, fail or stop")
+SWITCH_CHOICE(UNIMPLEMENTED, "log", platform, "log|fail|stop", "Unimplemented import policy: log, fail or stop")
 SWITCH(VK_DEVICE, str, "", platform, "Part of the Vulkan device name to use, any case (no match fails)")
 SWITCH(VK_VALIDATION, flag, "0", platform, "Enable the Vulkan validation layer with sync validation")
 SWITCH(XS_FRAME_INTERVAL_SLOT, u64, "78", platform, "Xbox device slot for SetFrameIntervalX (3..127)")
@@ -253,13 +255,13 @@ SWITCH(XS_WAIT_EVENT_SLOT, u64, "80", platform, "Xbox device slot for WaitFrameE
 // input
 SWITCH(AUTO_PRESS, str, "", input, "Scripted presses BUTTON@seconds (comma list; A B X Y START BACK), 200 ms each")
 SWITCH(DS_LIGHTBAR, str, "", input, "DualSense light bar: RRGGBB or off (unset keeps SDL's player colour)")
-SWITCH(DS_TRIGGERS, str, "game", input, "DualSense adaptive triggers: game (its own effects, else rumble), rumble, resistance or off (0)")
+SWITCH_CHOICE(DS_TRIGGERS, "game", input, "game|rumble|resistance|off/0", "DualSense adaptive triggers: game (its own effects, else rumble), rumble, resistance or off (0)")
 SWITCH(DS_TRIGGER_FREQ, u64, "30", input, "DualSense trigger rumble frequency in Hz (1..255)")
 SWITCH(DS_TRIGGER_GAIN, f64, "1", input, "DualSense trigger effect strength scale (0..4)")
 SWITCH(GAMEINPUT_MERGE, flag, "1", input, "Every controller and the keyboard pad as one gamepad for the game, so a pad connected later drives it too (0: each its own device)")
 SWITCH(GAMEINPUT_THREAD, flag, "1", input, "Poll input on a background thread (0: only from poll())")
 SWITCH(XSTORE_OWNED_DURABLES, str, "9PN4LLBR8RCH,9PLVSSH8849X", platform, "Offline durable-license product IDs (default: Ultimate Edition Upgrade and Vintage Vice City Pack)")
-SWITCH(KEYBOARD_PAD, str, "", input, "Keyboard as a pad: 1/on/focus (focused), always, or 0/off")
+SWITCH_CHOICE(KEYBOARD_PAD, "", input, "focus/1/on|always|off/0", "Keyboard as a pad: 1/on/focus (focused), always, or 0/off")
 SWITCH(MOUSE_SENSITIVITY, f64, "1", input, "Mouse movement scale (0.1..10)")
 SWITCH(PROMPTS, str, "auto", input, "Button prompts: auto, xbox, playstation/ps5, ps4, ps3, nintendo/switch, keyboard")
 SWITCH(PROMPTS_SWITCH_MS, u64, "300", input, "Shortest ms between two prompt-family changes (0..2000)")

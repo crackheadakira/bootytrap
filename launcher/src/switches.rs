@@ -19,6 +19,8 @@ pub enum Kind {
     /// Base 16.
     Hex,
     Str,
+    /// One of `choices`.
+    Choice,
 }
 
 #[derive(Debug)]
@@ -29,6 +31,8 @@ pub struct Switch {
     pub default: &'static str,
     pub category: &'static str,
     pub description: &'static str,
+    /// A Choice switch's values, each its name first and then any aliases the runtime also takes.
+    pub choices: &'static [&'static [&'static str]],
 }
 
 include!(concat!(env!("OUT_DIR"), "/switches.rs"));
@@ -78,6 +82,16 @@ impl Switch {
                 .map(|_| quote(text))
                 .map_err(|_| bad("expected a hexadecimal number")),
             Kind::Str => Ok(quote(text)),
+            // an alias is saved as its choice's name
+            Kind::Choice => self
+                .choices
+                .iter()
+                .find(|names| names.iter().any(|n| n.eq_ignore_ascii_case(text)))
+                .map(|names| quote(names[0]))
+                .ok_or_else(|| {
+                    let names: Vec<_> = self.choices.iter().map(|n| n[0]).collect();
+                    bad(&format!("expected one of {}", names.join(", ")))
+                }),
         }
     }
 }

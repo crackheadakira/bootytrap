@@ -19,6 +19,9 @@ CODE_DIRS = ("runtime/core", "runtime/memory", "runtime/d3d12", "runtime/vulkan"
              "runtime/platform")
 STRING = r'"((?:[^"\\]|\\.)*)"'
 ENTRY = re.compile(r"SWITCH\(\s*(\w+)\s*,\s*(\w+)\s*,\s*" + STRING + r"\s*,\s*(\w+)\s*,\s*" + STRING + r"\s*\)", re.S)
+# SWITCH_CHOICE(NAME, "default", category, "a|b/alias", "description")
+CHOICE = re.compile(r"SWITCH_CHOICE\(\s*(\w+)\s*,\s*" + STRING + r"\s*,\s*(\w+)\s*,\s*" + STRING + r"\s*,\s*" + STRING
+                    + r"\s*\)", re.S)
 CATEGORIES = ("capture", "diag", "probe", "memory", "pipeline", "shaders", "queue", "present", "platform", "input",
               "internal")
 TYPES = ("flag", "u64", "f64", "hex", "str")
@@ -47,9 +50,24 @@ def definitions(path=DEF):
     out = []
     for m in ENTRY.finditer(text):
         name, kind, default, category, description = m.groups()
-        out.append((name, kind, default.encode().decode("unicode_escape"), category,
+        out.append((m.start(), name, kind, default.encode().decode("unicode_escape"), category,
                     description.encode().decode("unicode_escape")))
-    return out
+    for m in CHOICE.finditer(text):
+        name, default, category, choices, description = m.groups()
+        out.append((m.start(), name, f"choice({choices})", default.encode().decode("unicode_escape"), category,
+                    description.encode().decode("unicode_escape")))
+    return [d[1:] for d in sorted(out)]
+
+
+def shown_type(kind):
+    """A choice switch's type cell: one of its values, aliases in parentheses."""
+    if not kind.startswith("choice("):
+        return kind
+    values = []
+    for choice in kind[len("choice("):-1].split("|"):
+        first, *aliases = choice.split("/")
+        values.append(f"`{first}`" + (f" ({', '.join(f'`{a}`' for a in aliases)})" if aliases else ""))
+    return "one of " + ", ".join(values)
 
 
 def render(defs):
@@ -73,7 +91,7 @@ def render(defs):
         lines += [f"## {category}", "", "| Switch | Type | Default | What it does |", "|---|---|---|---|"]
         for name, kind, default, _, description in sorted(rows):
             shown = f"`{default}`" if default != "" else "unset"
-            lines.append(f"| `BOOTYTRAP_{name}` | {kind} | {shown} | {description.replace('|', '\\|')} |")
+            lines.append(f"| `BOOTYTRAP_{name}` | {shown_type(kind)} | {shown} | {description.replace('|', '\\|')} |")
         lines.append("")
     return "\n".join(lines)
 
@@ -136,7 +154,7 @@ def problems(defs):
         if d[0] in seen:
             found.append(f"switches.def: {d[0]} is defined twice")
         seen.add(d[0])
-        if d[1] not in TYPES:
+        if d[1] not in TYPES and not d[1].startswith("choice("):
             found.append(f"switches.def: {d[0]} has unknown type {d[1]}")
         if d[3] not in CATEGORIES:
             found.append(f"switches.def: {d[0]} has unknown category {d[3]}")
