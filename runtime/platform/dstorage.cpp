@@ -601,10 +601,12 @@ HRESULT read_file_range(const rt::os::Reader& file, uint64_t offset, void* desti
     return hr;
 }
 
-// Opens the guards on a range a read writes from the kernel, which a guarded page would refuse with no fault the
-// runtime sees (memory/write_tracker.h).
+// Opens the guards on a range before it is written: a read from the kernel, which a guarded page would refuse with no
+// fault the runtime sees (memory/write_tracker.h), and the workers' own copies and inflates, which would otherwise
+// fault once per guarded 4 KiB page (aiming: ~20 faults a request, most of a request's time, test111)
 void open_for_kernel_write(void* destination, size_t size) {
-    bootytrap::write_tracker::prepare_write(destination, size);
+    static auto& opened = bootytrap::stats::named("ds.write.opened");
+    opened.fetch_add(std::int64_t(bootytrap::write_tracker::prepare_write(destination, size)), std::memory_order_relaxed);
     bootytrap::copy_ledger::unguard(destination, size);
     bootytrap::pool_access::unguard(destination, size);
     bootytrap::pool_writes::open_for_write(destination, size);
@@ -1417,6 +1419,7 @@ private:
         }
         bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, size);
         const std::int64_t t0 = bootytrap::stats::now_ns();
+        open_for_kernel_write(r.Destination, size);
         if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
         n_copy.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
         note_written(e, size);
@@ -1576,6 +1579,7 @@ private:
             bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, r.DestinationSize);
             libdeflate_result result = LIBDEFLATE_BAD_DATA;
             const std::int64_t t0 = bootytrap::stats::now_ns();
+            open_for_kernel_write(r.Destination, r.DestinationSize);
             const bool mapped = rt::os::fault::guarded([&] {
                 result = libdeflate_zlib_decompress(decoder.get(), packed.data(), r.SourceSize, r.Destination,
                                                     r.DestinationSize, nullptr);

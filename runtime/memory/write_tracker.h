@@ -241,7 +241,8 @@ inline bool excluded(std::uintptr_t address) {
 
 // Makes [address, address + size) writable before a write the fault cannot catch (a system call), counting it as
 // written.
-inline void prepare_write(const void* address, std::size_t size) {
+inline std::size_t prepare_write(const void* address, std::size_t size) {
+    std::size_t opened = 0;
     State& s = state();
     const std::uintptr_t begin = reinterpret_cast<std::uintptr_t>(address), end = begin + size;
     const int n = s.count.load(std::memory_order_acquire);
@@ -255,8 +256,10 @@ inline void prepare_write(const void* address, std::size_t size) {
             if (!g.guarded[p].exchange(0, std::memory_order_acq_rel)) continue;
             g.version[p].fetch_add(1, std::memory_order_acq_rel);
             rt::os::vm::protect(reinterpret_cast<void*>(g.base + p * kPage), kPage, rt::os::vm::kReadWrite);
+            ++opened;
         }
     }
+    return opened;
 }
 
 }  // namespace bootytrap::write_tracker
