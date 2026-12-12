@@ -410,7 +410,11 @@ public:
         return it->second.data;
     }
     void put(const Key& k, const std::uint8_t* bytes, std::uint32_t size) {
-        auto data = std::make_shared<const std::vector<std::uint8_t>>(bytes, bytes + size);
+        put(k, std::vector<std::uint8_t>(bytes, bytes + size));
+    }
+    void put(const Key& k, std::vector<std::uint8_t>&& bytes) {
+        const std::uint32_t size = std::uint32_t(bytes.size());
+        auto data = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
         std::lock_guard lock(mutex_);
         if (map_.count(k)) return;
         while (bytes_ + size > budget() && !lru_.empty()) {
@@ -1398,7 +1402,6 @@ private:
         // The census's write split (vk_census.h): physical-page writes, the copy, and XMem's written-page note
         static auto& n_pages = bootytrap::stats::named("ds.write.pages_ns");
         static auto& n_copy = bootytrap::stats::named("ds.write.copy_ns");
-        static auto& n_note = bootytrap::stats::named("ds.write.note_ns");
         static auto& n_writes = bootytrap::stats::named("ds.write.n");
         n_writes.fetch_add(1, std::memory_order_relaxed);
         const DSTORAGE_REQUEST& r = e.request;
@@ -1415,13 +1418,19 @@ private:
         bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, size);
         const std::int64_t t0 = bootytrap::stats::now_ns();
         if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
-        const std::int64_t t1 = bootytrap::stats::now_ns();
-        n_copy.fetch_add(t1 - t0, std::memory_order_relaxed);
-        bootytrap::bvh_probe::note(reinterpret_cast<std::uint64_t>(r.Destination), size, "dstorage");
-        if (const rt::dstorage::VaWritten written = g_va_written.load(std::memory_order_acquire))
-            written(reinterpret_cast<std::uint64_t>(r.Destination), size);
-        n_note.fetch_add(bootytrap::stats::now_ns() - t1, std::memory_order_relaxed);
+        n_copy.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
+        note_written(e, size);
         return S_OK;
+    }
+
+    // After a request's bytes are in its (virtual address) destination: the BVH probe and XMem's written pages
+    static void note_written(const Entry& e, std::size_t size) {
+        static auto& n_note = bootytrap::stats::named("ds.write.note_ns");
+        const std::int64_t t0 = bootytrap::stats::now_ns();
+        const auto va = reinterpret_cast<std::uint64_t>(e.request.Destination);
+        bootytrap::bvh_probe::note(va, size, "dstorage");
+        if (const rt::dstorage::VaWritten written = g_va_written.load(std::memory_order_acquire)) written(va, size);
+        n_note.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
     }
 
     // An uncompressed request with a physical-page source or destination, through a buffer.
@@ -1554,17 +1563,44 @@ private:
         }
         Bytes packed;
         if (const HRESULT hr = read_source(e, packed, pre); FAILED(hr)) return hr;
-        // A failed decode may write a partial result. Stage it so the title's destination
-        // changes only after the checksum and output size have been validated.
-        Bytes plain(r.DestinationSize);
-        if (!plain) return E_OUTOFMEMORY;
         using Decoder = std::unique_ptr<libdeflate_decompressor, decltype(&libdeflate_free_decompressor)>;
         thread_local Decoder decoder(libdeflate_alloc_decompressor(), libdeflate_free_decompressor);
         if (!decoder) return E_OUTOFMEMORY;
+        static auto& decode_ns = bootytrap::stats::named("ds.decode_ns");
+        if (!pages) {
+            // Straight into the title's destination: no staging buffer and no second pass over the bytes. A failed
+            // decode leaves the destination undefined, as DirectStorage's own does. Guarded: a page XMem is remapping
+            // faults into its handler, which waits for the remap; a page really not mapped fails the request.
+            static auto& n_writes = bootytrap::stats::named("ds.write.n");
+            n_writes.fetch_add(1, std::memory_order_relaxed);
+            bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, r.DestinationSize);
+            libdeflate_result result = LIBDEFLATE_BAD_DATA;
+            const std::int64_t t0 = bootytrap::stats::now_ns();
+            const bool mapped = rt::os::fault::guarded([&] {
+                result = libdeflate_zlib_decompress(decoder.get(), packed.data(), r.SourceSize, r.Destination,
+                                                    r.DestinationSize, nullptr);
+            });
+            decode_ns.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
+            if (!mapped) return E_DSTORAGE_ACCESS_VIOLATION;
+            if (result != LIBDEFLATE_SUCCESS) {
+                log_once("zlib-error", "a zlib request did not inflate to its destination size (E_FAIL)");
+                return E_FAIL;
+            }
+            log_once("zlib", "zlib requests are inflated on the CPU, straight into their destination");
+            if (cacheable) {
+                std::vector<std::uint8_t> copy(r.DestinationSize);
+                if (guarded_move(copy.data(), r.Destination, r.DestinationSize))
+                    InflateCache::get().put(key, std::move(copy));
+            }
+            note_written(e, r.DestinationSize);
+            return S_OK;
+        }
+        // A physical-page destination: staged, then written through XMem's page sections
+        Bytes plain(r.DestinationSize);
+        if (!plain) return E_OUTOFMEMORY;
         const std::int64_t inflate_t0 = bootytrap::stats::now_ns();
         const auto result = libdeflate_zlib_decompress(decoder.get(), packed.data(), r.SourceSize,
                                                        plain.data(), r.DestinationSize, nullptr);
-        static auto& decode_ns = bootytrap::stats::named("ds.decode_ns");
         decode_ns.fetch_add(bootytrap::stats::now_ns() - inflate_t0, std::memory_order_relaxed);
         if (result != LIBDEFLATE_SUCCESS) {
             log_once("zlib-error", "a zlib request did not inflate to its destination size (E_FAIL)");
