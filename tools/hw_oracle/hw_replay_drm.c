@@ -16,6 +16,8 @@
  *   pages.bin  the pages' contents before the dispatch, 64 KiB each
  * It writes pages_out.bin, the same pages after the dispatch. Exit 0 ok, 2 usage or job error, 3 failure (a dispatch
  * that does not finish before the fence timeout is one; the kernel driver may reset sooner on a fault), 77 no usable device.
+ * Its last line gives the dispatch's GPU time twice, from a second submit of the same IB: gpu_us from GPU timestamps
+ * around the dispatch, submit_us from submit to fence (with the kernel's submit and the wait).
  *
  * The command stream is hw_oracle_drm.c's (libdrm's gfx10 compute dispatch test), with the job's registers, user
  * data and group counts. The pages are mapped at their own addresses; the code and the command buffers go to the
@@ -40,6 +42,10 @@
 #define PACKET3_SET_SH_REG 0x76
 #define PACKET3_SET_UCONFIG_REG 0x79
 #define PACKET3_SET_SH_REG_INDEX 0x9B
+#define PACKET3_COPY_DATA 0x40
+#define PACKET3_RELEASE_MEM 0x49
+/* the two GPU timestamps around the dispatch, in the command buffer's tail (the IB itself stays far below) */
+#define STAMPS_AT 3584u
 
 #define PAGE 65536u
 #define MAX_PAGES 65536u
@@ -411,11 +417,29 @@ int main(int argc, char **argv) {
     p[i++] = PACKET3_COMPUTE(PACKET3_SET_SH_REG, 1);
     p[i++] = 0x215; /* COMPUTE_RESOURCE_LIMITS */
     p[i++] = 0;
+    /* GPU clock before the dispatch (COPY_DATA from the timestamp counter, 64-bit, write confirmed) */
+    const uint64_t stamps = cmd.address + STAMPS_AT;
+    p[i++] = PACKET3_COMPUTE(PACKET3_COPY_DATA, 4);
+    p[i++] = 9u | 5u << 8 | 1u << 16 | 1u << 20;
+    p[i++] = 0;
+    p[i++] = 0;
+    p[i++] = (uint32_t)stamps;
+    p[i++] = (uint32_t)(stamps >> 32);
     p[i++] = PACKET3_COMPUTE(PACKET3_DISPATCH_DIRECT, 3);
     p[i++] = groups[0];
     p[i++] = groups[1];
     p[i++] = groups[2];
     p[i++] = 1u | (wave == 32 ? 1u << 15 : 0);
+    /* and when it is done: a bottom-of-pipe timestamp (RELEASE_MEM BOTTOM_OF_PIPE_TS, event index 5, 64-bit counter) */
+    p[i++] = PACKET3_COMPUTE(PACKET3_RELEASE_MEM, 6);
+    p[i++] = 0x28u | 5u << 8;
+    p[i++] = 3u << 29;
+    p[i++] = (uint32_t)(stamps + 8);
+    p[i++] = (uint32_t)((stamps + 8) >> 32);
+    p[i++] = 0;
+    p[i++] = 0;
+    p[i++] = 0;
+    if (i * 4 > STAMPS_AT) { fprintf(stderr, "command stream reaches the timestamps\n"); return 3; }
     while (i & 7) p[i++] = 0xffff1000;
 
     struct amdgpu_cs_ib_info ib = {0};
@@ -458,7 +482,9 @@ int main(int argc, char **argv) {
     /* The time: the same IB again on the same input (the pages restored; the first submit's kernel work, the page
      * tables of every mapping, is done by then), submit to fence. The dispatch alone is in the IB, so this is its GPU
      * time plus the kernel's submit (tens of us). The first run's results are already written above. */
-    double gpu_us = -1;
+    double gpu_us = -1, submit_us = -1;
+    volatile uint64_t *stamp = (volatile uint64_t *)((char *)cmd.cpu + STAMPS_AT);
+    stamp[0] = stamp[1] = 0;
     for (unsigned k = 0; k < npages; k++) memcpy((char *)runs[run_of[k]].cpu + run_offset[k], page_data + (size_t)k * PAGE, PAGE);
     clock_gettime(CLOCK_MONOTONIC, &t_submit);
     if (!amdgpu_cs_submit(context, 0, &request, 1)) {
@@ -466,10 +492,13 @@ int main(int argc, char **argv) {
         expired = 0;
         if (!amdgpu_cs_query_fence_status(&fence, timeout_ms * 1000000ull, 0, &expired) && expired) {
             clock_gettime(CLOCK_MONOTONIC, &t_done);
-            gpu_us = (double)(t_done.tv_sec - t_submit.tv_sec) * 1e6 + (double)(t_done.tv_nsec - t_submit.tv_nsec) / 1e3;
+            submit_us = (double)(t_done.tv_sec - t_submit.tv_sec) * 1e6 + (double)(t_done.tv_nsec - t_submit.tv_nsec) / 1e3;
+            /* the counter runs at gpu_counter_freq kHz */
+            if (stamp[1] > stamp[0] && stamp[0] && dev_info.gpu_counter_freq)
+                gpu_us = (double)(stamp[1] - stamp[0]) * 1000.0 / (double)dev_info.gpu_counter_freq;
         }
     }
-    printf("ok %u pages in %u runs gpu_us %.1f\n", npages, nruns, gpu_us);
+    printf("ok %u pages in %u runs gpu_us %.1f submit_us %.1f\n", npages, nruns, gpu_us, submit_us);
     amdgpu_bo_list_destroy(list);
     amdgpu_cs_ctx_free(context);
     amdgpu_va_manager_deinit(replay_va);
