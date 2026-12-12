@@ -174,6 +174,14 @@ void bvh_watch_written(const rt::xmem::GpuPageEvent* events, std::size_t n) {
 // (imported VkDeviceMemory, offset), and the VAs bound so
 std::map<std::pair<void*, std::uint64_t>, std::pair<void*, std::uint64_t>> g_gpu_view_imported;
 std::unordered_set<std::uint64_t> g_gpu_view_direct;
+// BOOTYTRAP_FILL_CHECK: any page of [va, va + size) mapped by slot 31 (a copied page or a slab page bound in place)
+bool gpu_view_mapped(std::uint64_t va, std::size_t size) {
+    constexpr std::uint64_t kPage = 0x10000;
+    std::lock_guard lock(g_gpu_pages_mutex);
+    for (std::uint64_t page = va & ~(kPage - 1); page < va + size; page += kPage)
+        if (g_gpu_view_pages.count(page) || g_gpu_view_direct.count(page)) return true;
+    return false;
+}
 
 std::string describe_bvh_page(std::uint64_t gpu_va) {
     constexpr std::uint64_t kPage = 0x10000;

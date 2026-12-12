@@ -77,6 +77,9 @@ using VaWritten = void (*)(std::uint64_t va, std::size_t size);
 void set_va_written(VaWritten written);
 using VaWrite = bool (*)(std::uint64_t va, const void* data, std::size_t size);
 void set_va_write(VaWrite write);
+// BOOTYTRAP_FILL_CHECK: whether queue slot 31 maps any page of [va, va + size) for the GPU (set by main)
+using GpuViewMapped = bool (*)(std::uint64_t va, std::size_t size);
+void set_gpu_view_mapped(GpuViewMapped mapped);
 }  // namespace rt::dstorage
 
 namespace {
@@ -88,6 +91,7 @@ std::atomic<rt::dstorage::PagesIo> g_pages_io{nullptr};
 std::atomic<rt::dstorage::VaWritten> g_va_written{nullptr};
 // Writes through XMem's own view of title pages, announcing them (rt::xmem::va_write, set by main)
 std::atomic<rt::dstorage::VaWrite> g_va_write{nullptr};
+std::atomic<rt::dstorage::GpuViewMapped> g_gpu_view_mapped{nullptr};
 
 // A request owns its title-memory ranges from EnqueueRequest until the worker has
 // finished accessing them. The pager consults this without taking a queue lock.
@@ -1474,7 +1478,19 @@ private:
             if (const rt::dstorage::VaWrite write = g_va_write.load(std::memory_order_acquire))
                 done = write(va, data, size);
             if (done) through.fetch_add(1, std::memory_order_relaxed);
-            else if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
+            else {
+                // FILL_CHECK: a write XMem's views did not take, to an address slot 31 maps for the GPU, goes to the
+                // CPU's memory at that address, not the page the GPU reads there (texture mips streamed into
+                // GPU-only pages: TexStream_RequestMips)
+                static const bool check = bootytrap::sw::get(bootytrap::sw::FILL_CHECK);
+                if (check)
+                    if (const rt::dstorage::GpuViewMapped mapped = g_gpu_view_mapped.load(std::memory_order_acquire);
+                        mapped && mapped(va, size))
+                        BT_INFO_FIRST(500, "fill check", "DirectStorage writes 0x%llx+%zu through its CPU address, but "
+                                      "queue slot 31 maps it for the GPU: the GPU's page there does not get the data\n",
+                                      (unsigned long long)va, size);
+                if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
+            }
         }
         n_copy.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
         if (done) bootytrap::bvh_probe::note(va, size, "dstorage");
@@ -1998,6 +2014,9 @@ bool rt::dstorage::memory_in_use(std::uint64_t va, std::size_t bytes) {
 
 void rt::dstorage::set_va_written(VaWritten written) { g_va_written.store(written, std::memory_order_release); }
 void rt::dstorage::set_va_write(VaWrite write) { g_va_write.store(write, std::memory_order_release); }
+void rt::dstorage::set_gpu_view_mapped(GpuViewMapped mapped) {
+    g_gpu_view_mapped.store(mapped, std::memory_order_release);
+}
 
 // The console module names; docs/directstorage.md has the evidence and the confidence for each.
 SHIM_TABLE(dstorage,

@@ -46,6 +46,7 @@ using GpuBacking = std::pair<void*, std::uint64_t>;  // (section, offset) of a 6
 bool gpu_view_backings(std::uint64_t va, std::uint64_t size, std::vector<GpuBacking>& out);
 void take_view_changes(std::vector<std::uint64_t>& out);
 void take_streamed_writes(std::vector<rt::xmem::GpuPageEvent>& out);
+bool gpu_view_mapped(std::uint64_t va, std::size_t size);
 bool read_gpu_view(std::uint64_t va, std::uint64_t size, const std::vector<GpuBacking>& backings,
                    std::vector<std::uint8_t>& out);
 void gpu_view_bind_direct(std::uint64_t va, std::uint64_t size);
