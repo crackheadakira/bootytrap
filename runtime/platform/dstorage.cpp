@@ -777,10 +777,6 @@ public:
         for (unsigned i = 0; i < reader_threads(); ++i)
             threads_.emplace_back([this] {
                 rt::os::name_this_thread("bt-ds-read");
-#if !defined(_WIN32)
-                static const int nice = int(std::min<std::uint64_t>(bootytrap::sw::get(bootytrap::sw::DSTORAGE_NICE), 19));
-                if (nice > 0) setpriority(PRIO_PROCESS, pid_t(syscall(SYS_gettid)), nice);
-#endif
                 loop();
             });
     }
