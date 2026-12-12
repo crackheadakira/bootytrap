@@ -7,6 +7,7 @@
 #include "diag/pipeline_stats.h"
 #include "diag/pso_record.h"
 #include "os/clock.h"
+#include "diag/pso_feedback.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -940,8 +941,11 @@ VkPipeline PipelineState::link_formats(const std::vector<VkFormat>& colors, VkFo
         const DeviceState::PipelineCacheRef cache = device_.lease_pipeline_cache();
         const ULONGLONG start = rt::os::tick_ms();
         const std::uint64_t compile_id = bootytrap::stats::compile_started(name.c_str());
+        bootytrap::pso_feedback::Probe probe;
+        probe.chain(info);
         if (vk.vkCreateGraphicsPipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
             pipeline = VK_NULL_HANDLE;
+        probe.note(bootytrap::pso_feedback::library);
         bootytrap::stats::compile_finished(compile_id);
         if (const ULONGLONG took = rt::os::tick_ms() - start; took > 2000)
             BT_INFO("d3d12", "%s %s library compiled in %llu ms\n", name.c_str(), what, (unsigned long long)took);
@@ -1231,8 +1235,11 @@ VkPipeline PipelineState::link_formats(const std::vector<VkFormat>& colors, VkFo
     info.layout = graphics_.layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
     const DeviceState::PipelineCacheRef cache = device_.lease_pipeline_cache();
+    bootytrap::pso_feedback::Probe probe;
+    probe.chain(info);
     if (vk.vkCreateGraphicsPipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
         pipeline = VK_NULL_HANDLE;
+    probe.note(bootytrap::pso_feedback::link);
     bootytrap::stats::named("gpl.links").fetch_add(1, std::memory_order_relaxed);
     return pipeline;
 }
@@ -1393,8 +1400,11 @@ VkPipeline PipelineState::build_formats(const std::vector<VkFormat>& colors, VkF
         const ULONGLONG start = rt::os::tick_ms();
         const std::uint64_t compile_id = bootytrap::stats::compile_started(name.c_str());
         const bool stats = bootytrap::pipeline_stats::want(name, info.flags);
+        bootytrap::pso_feedback::Probe probe;
+        probe.chain(info);
         if (vk.vkCreateGraphicsPipelines(dev, cache.get(), 1, &info, nullptr, &pipeline) != VK_SUCCESS)
             pipeline = VK_NULL_HANDLE;
+        probe.note(bootytrap::pso_feedback::whole);
         if (stats) bootytrap::pipeline_stats::report(dev, pipeline, name);
         bootytrap::stats::compile_finished(compile_id);
         if (const ULONGLONG took = rt::os::tick_ms() - start; took > 2000)

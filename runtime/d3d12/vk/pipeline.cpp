@@ -4,6 +4,7 @@
 #include "diag/pipeline_stats.h"
 #include "os/clock.h"
 #include "os/thread.h"
+#include "diag/pso_feedback.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -745,7 +746,10 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
                 const CompileBudget::Hold hold(compile_budget(), module_info.codeSize);
                 const DeviceState::PipelineCacheRef cache = device_state->lease_pipeline_cache();
                 const bool stats = bootytrap::pipeline_stats::want(name + " " + shown, info.flags);
+                bootytrap::pso_feedback::Probe probe;
+                probe.chain(info);
                 if (create(dev, cache.get(), 1, &info, nullptr, &built) != VK_SUCCESS) built = VK_NULL_HANDLE;
+                probe.note(bootytrap::pso_feedback::compute);
                 if (stats) bootytrap::pipeline_stats::report(dev, built, shown);
                 destroy_module(dev, info.stage.module, nullptr);
             }

@@ -40,6 +40,7 @@
 
 #if __has_include("build_commit.h")
 #include "build_commit.h"
+#include "diag/pso_feedback.h"
 #else
 #define BOOTYTRAP_BUILD_COMMIT "unknown"
 #endif
@@ -534,6 +535,22 @@ void update() {
                 s.cpu_cores, s.main_cores * avg, submit_ms, s.job_cores * avg, s.job_tid,
                 s.own_name.empty() ? "-" : s.own_name.c_str(), s.own_cores * avg, s.gpu_ghz, s.gpu_temp, s.gpu_watts,
                 s.vram_used, s.vram_total, s.ram_used, s.ram_total, g.draws, g.remaps_s);
+        {  // pipelines the runtime created since the last line, by kind: cache hits and compiles, the driver's time
+            namespace pf = pso_feedback;
+            static std::int64_t was[pf::kCount][4] = {};
+            std::string line;
+            for (int k = 0; k < pf::kCount; ++k) {
+                const pf::Totals& t = pf::totals[k];
+                const std::int64_t now_v[4] = {t.hit.load(), t.miss.load(), t.hit_ns.load(), t.miss_ns.load()};
+                char one[160];
+                std::snprintf(one, sizeof(one), "%s%s %lld hit (%.0f ms) %lld compiled (%.0f ms)", k ? " | " : "",
+                              pf::kNames[k], (long long)(now_v[0] - was[k][0]), double(now_v[2] - was[k][2]) / 1e6,
+                              (long long)(now_v[1] - was[k][1]), double(now_v[3] - was[k][3]) / 1e6);
+                line += one;
+                for (int i = 0; i < 4; ++i) was[k][i] = now_v[i];
+            }
+            BT_INFO("perf", "pipelines: %s\n", line.c_str());
+        }
         g.log_at = now, g.log_frames_from = g.frame_count, g.log_submit_from = submit;
     }
 }
