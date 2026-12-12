@@ -31,6 +31,7 @@
 #include "vulkan/vulkan_present_compose.h"
 #include "diag/debug_overlay.h"
 #include "diag/perf_overlay.h"
+#include "diag/gpu_kinds.h"
 
 // Use the original EXT spellings. They are aliases of the promoted KHR types and are available in older headers.
 #if defined(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) && defined(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
@@ -930,6 +931,11 @@ private:
         // Both read their hotkeys every present (they take its latched presses), shown or not
         const bool debug = DebugOverlay::enabled() && DebugOverlay::shown();
         const bool perf = perf_overlay::enabled() && perf_overlay::shown();
+        // the performance numbers: every frame with BOOTYTRAP_PERF_STATS, else only while the overlay is drawn; the
+        // GPU-side collection (gpu_kinds.h, gpu_idle.h) follows
+        const bool counting = perf_overlay::enabled() && (perf || perf_overlay::stats_on());
+        gpu_kinds::active.store(counting, std::memory_order_relaxed);
+        if (counting) perf_overlay::update();
         if (debug || perf) {
             const OverlayDevice device{instance_, physical_, context_.device(), queue_family_, queue_,
                                        get_instance_, vkGetDeviceProcAddr_, &context_.submit_mutex()};

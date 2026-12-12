@@ -12,6 +12,7 @@
 #pragma once
 #include "core/log.h"
 #include "core/switches.h"
+#include "diag/gpu_kinds.h"
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -29,10 +30,7 @@ inline bool on() {
 }
 
 // The per-command-buffer times are kept for the timeline, or for the performance overlay's idle causes (gpu_idle.h)
-inline bool collect() {
-    static const bool v = on() || sw::get(sw::PERF_OVERLAY);
-    return v;
-}
+inline bool collect() { return on() || gpu_kinds::on(); }
 
 inline std::int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())

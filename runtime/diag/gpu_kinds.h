@@ -28,10 +28,11 @@ enum Kind : std::uint8_t { compute, ray_tracing, raster, other, kCount, kNone = 
 // nanoseconds per kind over the run (all queues)
 inline std::atomic<std::int64_t> ns[kCount]{};
 
-inline bool on() {
-    static const bool v = sw::get(sw::PERF_OVERLAY);
-    return v;
-}
+// Whether the performance overlay's numbers are collected now: set every present (vulkan_present.h), on with
+// BOOTYTRAP_PERF_STATS (the default) or while the overlay is drawn
+inline std::atomic<bool> active{false};
+
+inline bool on() { return active.load(std::memory_order_relaxed); }
 
 // A compute shader's kind from its names (the FSPX program's label, or a bvh/ builder entry): ray tracing when it
 // traces rays or builds acceleration structures

@@ -245,10 +245,10 @@ inline bool VulkanQueue::capture_dispatch(const Dispatch& d, int k) {
 inline bool VulkanQueue::gpu_time_on() {
     static const bool on = [] {
         const std::string& v = sw::get(sw::GPU_TIME);
-        // the performance overlay's GPU idle causes need each command buffer's GPU start and end too (gpu_idle.h)
-        return v.starts_with('1') || v == "draws" || v == "timeline" || sw::get(sw::PERF_OVERLAY);
+        return v.starts_with('1') || v == "draws" || v == "timeline";
     }();
-    return on;
+    // the performance overlay's GPU idle causes need each command buffer's GPU start and end too (gpu_idle.h)
+    return on || gpu_kinds::on();
 }
 
 inline void VulkanQueue::read_timing(CommandSlot& slot) {

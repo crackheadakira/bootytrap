@@ -292,6 +292,8 @@ struct State {
     std::int64_t idle_last[gpu_idle::kCount]{};
     double idle_share[gpu_idle::kCount]{0, 0, 0, 1};  // the latest shares of idle time by cause
     double rows[kSegments]{};  // the columns' average over the half second (the GPU rows)
+    std::int64_t log_at = 0, log_submit_from = 0;  // the 10 s log line's window
+    std::uint64_t log_frames_from = 0;
 };
 State g;
 
@@ -325,6 +327,26 @@ void right(ImDrawList* d, ImFont* font, float size, float x_right, float y, ImU3
 }
 
 }  // namespace
+
+// The /proc and sysfs sampler and the CPU's name, once: from the first update or the overlay's first draw
+void start_sampler() {
+#if !defined(_WIN32)
+    static std::once_flag started;
+    std::call_once(started, [] {
+        const std::string info = read_text("/proc/cpuinfo");
+        if (const std::size_t at = info.find("model name"); at != std::string::npos) {
+            const std::size_t colon = info.find(':', at), end = info.find('\n', at);
+            if (colon != std::string::npos) g_cpu_name = short_cpu(info.substr(colon + 2, end - colon - 2));
+        }
+        std::thread(sampler).detach();
+    });
+#endif
+}
+
+bool stats_on() {
+    static const bool on = sw::get(sw::PERF_STATS);
+    return on;
+}
 
 bool enabled() {
     static const bool on = sw::get(sw::PERF_OVERLAY);
@@ -378,17 +400,7 @@ void add_fonts(ImFontAtlas& atlas) {
     config.OversampleH = 2;
     g_bold = atlas.AddFontFromMemoryTTF(const_cast<unsigned char*>(kOverlayFontBold), int(kOverlayFontBoldSize),
                                         std::round(kBig * kBase), &config);
-#if !defined(_WIN32)
-    static std::once_flag started;
-    std::call_once(started, [] {
-        const std::string info = read_text("/proc/cpuinfo");
-        if (const std::size_t at = info.find("model name"); at != std::string::npos) {
-            const std::size_t colon = info.find(':', at), end = info.find('\n', at);
-            if (colon != std::string::npos) g_cpu_name = short_cpu(info.substr(colon + 2, end - colon - 2));
-        }
-        std::thread(sampler).detach();
-    });
-#endif
+    start_sampler();
     g_footer = footer_line();
 }
 
@@ -406,10 +418,10 @@ void set_device(VkInstance instance, VkPhysicalDevice physical, PFN_vkGetInstanc
     g_driver = info.empty() ? driver.driverName : info;
 }
 
-void draw(const OverlayFrame& frame) {
-    if (!g_body || !g_bold) return;
-    // ---- this present's frame time, and the numbers twice a second
+void update() {
+    start_sampler();
     const std::int64_t now = stats::now_ns();
+    // ---- this present's frame time, and the numbers twice a second
     if (g.last_ns) {
         const float ms = float(double(now - g.last_ns) / 1e6);
         g.frames[g.slot] = ms;
@@ -480,6 +492,44 @@ void draw(const OverlayFrame& frame) {
         g.sample = g_sample;
     }
 
+
+    // ---- every 10 s, with BOOTYTRAP_PERF_STATS: the same numbers into the log, averaged over the 10 s
+    if (!g.log_at) g.log_at = now, g.log_frames_from = g.frame_count, g.log_submit_from = stats::submit_ns.load();
+    if (stats_on() && now - g.log_at >= 10'000'000'000 && g.frame_count > g.log_frames_from) {
+        const std::uint64_t frames = std::min<std::uint64_t>(g.frame_count - g.log_frames_from, g.filled);
+        double ms = 0, seg[kSegments]{};
+        std::vector<float> window;
+        window.reserve(frames);
+        for (std::uint64_t f = 0; f < frames; ++f) {
+            const std::size_t at = (g.slot + kHistory - 1 - f) % kHistory;
+            ms += g.frames[at];
+            window.push_back(g.frames[at]);
+            for (int k = 0; k < kSegments; ++k) seg[k] += g.segments[at][k];
+        }
+        const double n = double(frames);
+        const double avg = ms / n;
+        const std::size_t k1 = std::max<std::size_t>(1, window.size() / 100);
+        std::nth_element(window.begin(), window.begin() + std::ptrdiff_t(k1 - 1), window.end(), std::greater<float>());
+        double work = 0;
+        for (int k = 0; k < gpu_kinds::kCount; ++k) work += seg[k] / n;
+        const std::int64_t submit = stats::submit_ns.load();
+        const double submit_ms = double(submit - g.log_submit_from) / 1e6 / double(g.frame_count - g.log_frames_from);
+        const Sample& s = g.sample;
+        const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+        BT_INFO("perf",
+                "%.1f fps (%.1f ms, 1%% low %.1f) | GPU %.0f%% busy: compute %.1f RT %.1f raster %.1f copies %.1f | idle "
+                "remap %.1f submit %.1f game %.1f other %.1f | CPU %.0f%% %.1f cores: main %.1f submit %.1f jobs %.1f | "
+                "GPU %.2f GHz %.0f C %.0f W | VRAM %.1f/%.1fG RAM %.1f/%.1fG | draws %.0f remaps %.0f/s\n",
+                1000.0 / avg, avg, double(window[k1 - 1]), avg > 0 ? work / avg * 100.0 : 0.0, seg[0] / n, seg[1] / n,
+                seg[2] / n, seg[3] / n, seg[4] / n, seg[5] / n, seg[6] / n, seg[7] / n, s.cpu_cores / threads * 100.0,
+                s.cpu_cores, s.main_cores * avg, submit_ms, s.job_cores * avg, s.gpu_ghz, s.gpu_temp, s.gpu_watts,
+                s.vram_used, s.vram_total, s.ram_used, s.ram_total, g.draws, g.remaps_s);
+        g.log_at = now, g.log_frames_from = g.frame_count, g.log_submit_from = submit;
+    }
+}
+
+void draw(const OverlayFrame& frame) {
+    if (!g_body || !g_bold) return;
     // ---- placement: a 3x3 grid of corners and edges, scaled with the window height
     const ImGuiIO& io = ImGui::GetIO();
     const float scale = kBase * float(frame.extent.height) / 1440.0f * float(g_scale.load()) / 100.0f;

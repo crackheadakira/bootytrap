@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "core/switches.h"
+#include "diag/gpu_kinds.h"
 
 namespace bootytrap::gpu_idle {
 
@@ -29,10 +30,7 @@ enum Cause { remap, submit, game, other, kCount };
 // idle nanoseconds per cause over the run
 inline std::atomic<std::int64_t> ns[kCount]{};
 
-inline bool on() {
-    static const bool v = sw::get(sw::PERF_OVERLAY);
-    return v;
-}
+inline bool on() { return gpu_kinds::on(); }
 
 namespace detail {
 struct Cb {

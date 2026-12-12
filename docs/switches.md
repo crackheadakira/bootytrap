@@ -241,6 +241,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_PERF_OVERLAY_OPACITY` | u64 | `92` | Performance overlay background opacity in percent |
 | `BOOTYTRAP_PERF_OVERLAY_POSITION` | u64 | `2` | Performance overlay corner or edge, 0-8 row by row: 0 top left, 2 top right, 6 bottom left, 8 bottom right |
 | `BOOTYTRAP_PERF_OVERLAY_SCALE` | u64 | `100` | Performance overlay size in percent of its 1440p size (it follows the window height) |
+| `BOOTYTRAP_PERF_STATS` | flag | `1` | Performance overlay numbers every frame and a 'perf' log line every 10 s, shown or not; 0: only while the overlay is drawn, no log line |
 | `BOOTYTRAP_PRESENT_NO_TEAR` | flag | `0` | Keep the swapchain FIFO-only, no tearing |
 | `BOOTYTRAP_SDR_EOTF` | str | `srgb` | SDR decode: srgb (piecewise) or gamma22 / 2.2 (pure power), any case |
 

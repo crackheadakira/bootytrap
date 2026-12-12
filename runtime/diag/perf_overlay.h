@@ -23,7 +23,12 @@ bool shown();
 void add_fonts(ImFontAtlas& atlas);
 // The GPU and driver names for the footer, once
 void set_device(VkInstance instance, VkPhysicalDevice physical, PFN_vkGetInstanceProcAddr get_instance_proc);
-// Inside the overlay's ImGui frame, once a present
+// BOOTYTRAP_PERF_STATS (on by default): its numbers every frame and a 'perf' log line every 10 s, drawn or not
+bool stats_on();
+// Once a present while the numbers are collected (stats_on, or the overlay is drawn): this frame into the graph
+// and the numbers, and the log line when one is due
+void update();
+// Inside the overlay's ImGui frame, once a present, after update
 void draw(const OverlayFrame& frame);
 
 // Its settings, as the Settings screen's Video tab shows them (core/settings_menu.cpp): mode 0 off, 1 full, 2 compact;
