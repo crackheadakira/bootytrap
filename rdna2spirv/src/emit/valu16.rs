@@ -698,6 +698,75 @@ pub fn lower(l: &mut Lower, inst: &Inst, name: &str, w: &V) -> Option<R> {
             let h = l.f16_res(r);
             l.write_half_at(w, h, Some(name == "v_fma_mixhi_f16"))
         })(),
+        // Native (--native-f16): one f16x2 operation, which RADV runs as the packed instruction itself, rounded once
+        // with f16 denormals kept as the hardware does. Each source's halves as op_sel / op_sel_hi pick them, neg and
+        // neg_hi per half; inline constants are an f16 low half over a zero high half
+        "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_fma_f16" | "v_pk_fmac_f16"
+            if super::native(super::Native::F16Fma) && !w.v.clamp && !l.round_mode =>
+        {
+            (|| {
+                let ns = if name == "v_pk_fma_f16" { 3 } else { 2 };
+                let opsel_hi = if name == "v_pk_fmac_f16" { 0b111 } else { v.opsel_hi };
+                let h = l.half_ty();
+                let h2 = l.m.vector(h, 2);
+                let as_pair = |l: &mut Lower, word: Id, k: usize| -> Id {
+                    let pair = l.m.value(Op::Bitcast, h2, &[word]);
+                    let (lo, hi) = (u32::from(v.opsel >> k & 1), u32::from(opsel_hi >> k & 1));
+                    let mut x = if (lo, hi) == (0, 1) {
+                        pair
+                    } else {
+                        l.m.value(Op::VectorShuffle, h2, &[pair, pair, lo, hi])
+                    };
+                    let (nl, nh) = (v.neg >> k & 1 != 0, v.neg_hi >> k & 1 != 0);
+                    if nl || nh {
+                        let negated = l.m.value(Op::FNegate, h2, &[x]);
+                        x = match (nl, nh) {
+                            (true, true) => negated,
+                            (true, false) => l.m.value(Op::VectorShuffle, h2, &[negated, x, 0, 3]),
+                            _ => l.m.value(Op::VectorShuffle, h2, &[x, negated, 0, 3]),
+                        };
+                    }
+                    x
+                };
+                let mut x = [0; 3];
+                for k in 0..ns {
+                    let o = *v.src.get(k).ok_or(())?;
+                    let word = match o {
+                        Operand::Const(c @ 240..=248) => l.u(F16_INLINE[usize::from(c - 240)]),
+                        o => l.word(&o, 0)?,
+                    };
+                    x[k] = as_pair(l, word, k);
+                }
+                if name == "v_pk_fmac_f16" {
+                    // the accumulator is the destination, its low half for the low result and high for high
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err(());
+                    };
+                    let d = l.get(Reg::V(reg));
+                    x[2] = l.m.value(Op::Bitcast, h2, &[d]);
+                }
+                let r = match name {
+                    "v_pk_add_f16" => l.op(Op::FAdd, h2, &[x[0], x[1]]),
+                    "v_pk_mul_f16" => l.op(Op::FMul, h2, &[x[0], x[1]]),
+                    _ => {
+                        l.need(crate::spirv::enums::Capability::FMAKHR);
+                        let f = l.op(Op::FmaKHR, h2, &[x[0], x[1], x[2]]);
+                        // FAdd and FMul get theirs from the builder
+                        l.m.decorate(f, crate::spirv::enums::Decoration::NoContraction, &[]);
+                        f
+                    }
+                };
+                let bits = l.m.value(Op::Bitcast, l.t.uint, &[r]);
+                let plain = V {
+                    v: &victory_shader::gfx10::Valu {
+                        dst: v.dst,
+                        ..Default::default()
+                    },
+                    guard: w.guard,
+                };
+                l.write_v(&plain, 0, bits)
+            })()
+        }
         // Packed f16x2: the low result takes each source's half op_sel picks, the high one op_sel_hi's, negated by
         // neg and neg_hi; inline constants are an f16 low half over a zero high half
         "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_fma_f16" | "v_pk_fmac_f16" => (|| {
