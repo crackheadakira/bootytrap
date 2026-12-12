@@ -552,6 +552,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
         replay.depth24_prepare = [this, &tracker_lock, &depth24_guard](Depth24Job& job,
                                                                        std::vector<Depth24Job>& parts) {
             if (!tracker_lock.owns_lock()) { ZoneScopedN("tracker lock wait"); tracker_lock.lock(); }
+            ZoneScopedN("depth24 prepare");
             if (!depth24_guard.active) {
                 context_.depth24_->collect();
                 depth24_guard.active = true;
@@ -641,12 +642,15 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     if (has_queries && !tracker_lock.owns_lock()) { ZoneScopedN("tracker lock wait"); tracker_lock.lock(); }
     QueryReplay queries;
     std::uint32_t base = 0, statistics_base = 0;
-    for (std::size_t i = 0; i < lists.size(); ++i) {
-        auto& list = prepared[i];
-        const auto result = queries.plan(list, physical, base, can_resolve_occlusion, statistics, statistics_base);
-        if (result != ReplayResult::success) return result;
-        base += list.segment_count;
-        statistics_base += list.statistics_segment_count;
+    {
+        ZoneScopedN("query plan");
+        for (std::size_t i = 0; i < lists.size(); ++i) {
+            auto& list = prepared[i];
+            const auto result = queries.plan(list, physical, base, can_resolve_occlusion, statistics, statistics_base);
+            if (result != ReplayResult::success) return result;
+            base += list.segment_count;
+            statistics_base += list.statistics_segment_count;
+        }
     }
     if (queries.needs_sum || queries.needs_binary || queries.needs_statistics_sum || queries.needs_sum_binary) {
         if (!occlusion_resolve_) {
@@ -659,7 +663,11 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
             return BOOTYTRAP_UNSUPPORTED();
     }
 
-    CommandSlot* slot = acquire();
+    CommandSlot* slot;
+    {
+        ZoneScopedN("acquire command buffer");
+        slot = acquire();
+    }
     if (!slot) return BOOTYTRAP_UNSUPPORTED();
     slot->khr_instances = std::move(khr_guard.stages);  // freed when this slot is reused
     khr_guard.stages.clear();
@@ -728,7 +736,12 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
         }
     }
     if (!tracker_lock.owns_lock()) { ZoneScopedN("tracker lock wait"); tracker_lock.lock(); }
-    if (!transfer_only && context_.bindless_prepare_ && !context_.bindless_prepare_(command_buffer)) {
+    bool bindless_ready = true;
+    if (!transfer_only && context_.bindless_prepare_) {
+        ZoneScopedN("bindless prepare");
+        bindless_ready = context_.bindless_prepare_(command_buffer);
+    }
+    if (!bindless_ready) {
         const bool ended = context_.vk.vkEndCommandBuffer(command_buffer) == VK_SUCCESS;
         resource_lock.unlock();
         const bool submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0);
@@ -750,7 +763,10 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     // The live tracker, rolled back if the submit fails: a copy per execute costs O(images) and title texture
     // refreshes execute once per texture (sp83: 9 s frames at ~14k images)
     LayoutTracker& next_tracker = context_.tracker_;
-    next_tracker.begin();
+    {
+        ZoneScopedN("tracker begin");
+        next_tracker.begin();
+    }
     // Bindless images that may already be visible to shaders are initialized on a submission that runs shaders.
     // initialize() zeroes committed storage images and only transitions sparse images.
     bool runs_shaders = false;
@@ -965,6 +981,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
         waits_.pop_back();
         wait_values_.pop_back();
     }
+    ZoneNamedN(after_submit_zone, "after submit (commits, retires)", true);
     if (submitted) {
         next_tracker.commit();
         slot->predicate = std::move(batch);

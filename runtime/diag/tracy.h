@@ -42,6 +42,7 @@ struct Runs {
 
 #define ZoneScoped
 #define ZoneScopedN(name)
+#define ZoneNamedN(var, name, active)
 #define ZoneTextF(...)
 #define ZoneText(text, size)
 #define ZoneName(text, size)
