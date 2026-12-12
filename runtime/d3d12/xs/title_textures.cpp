@@ -744,6 +744,26 @@ void note_fill(const TitleTexture& t) {
     std::uint32_t absent = 0;
     for (const GpuBacking& page : t.gpu_pages) absent += !page.first;
     const bool array = fill_check_array(t);
+    // An array whose resident pages come from more than one memory (test129: two pages in another slab than the rest,
+    // mapped to other textures' pool pages): each odd page's slot 31 history
+    if (array && !t.gpu_pages.empty()) {
+        std::map<void*, std::uint32_t> sections;
+        for (const GpuBacking& page : t.gpu_pages)
+            if (page.first) ++sections[page.first];
+        if (sections.size() > 1) {
+            void* most = std::max_element(sections.begin(), sections.end(), [](const auto& a, const auto& b) {
+                             return a.second < b.second;
+                         })->first;
+            for (std::size_t i = 0; i < t.gpu_pages.size(); ++i)
+                if (t.gpu_pages[i].first && t.gpu_pages[i].first != most) {
+                    const std::uint64_t va = (t.va & ~0xFFFFull) + i * 0x10000;
+                    BT_INFO_FIRST(1000, "fill check", "array 0x%llx %llux%ux%u format %u: page %zu (0x%llx) is in "
+                                  "another memory than its other pages: %s\n", (unsigned long long)t.va,
+                                  (unsigned long long)t.desc.Width, t.desc.Height, unsigned(t.desc.DepthOrArraySize),
+                                  unsigned(t.desc.Format), i, (unsigned long long)va, gpu_page_history(va).c_str());
+                }
+        }
+    }
     if (array && !t.gpu_pages.empty()) {
         t.page_prints.resize(t.gpu_pages.size());
         for (std::size_t i = 0; i < t.gpu_pages.size(); ++i) t.page_prints[i] = page_print(t.gpu_pages[i]);
