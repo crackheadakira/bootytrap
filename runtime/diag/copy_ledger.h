@@ -42,6 +42,7 @@
 #include "memory/write_tracker.h"
 #include "os/lock.h"
 #include "os/process.h"
+#include "os/thread.h"
 
 namespace bootytrap::copy_ledger {
 
@@ -510,7 +511,7 @@ inline void install(const std::uint8_t* game_base) {
         BT_INFO("copy ledger", "touch check on: copied title pages are guarded until the title touches them\n");
     }
     if (reports || owners_on())
-        std::thread([] {
+        std::thread([] { rt::os::name_this_thread("bt-copy-ledger");
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::seconds(10));
                 report();

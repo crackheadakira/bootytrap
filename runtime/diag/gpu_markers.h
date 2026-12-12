@@ -29,6 +29,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "core/overlay_stats.h"
+#include "os/thread.h"
 
 namespace bootytrap::gpu_markers {
 
@@ -414,7 +415,7 @@ inline void start_fault_watch() {
     if (!sw::is_set(sw::CAPTURE_DIR)) return;
     progress.assign(kProgress, Progress{});
     const std::string dir = sw::get(sw::CAPTURE_DIR);
-    std::thread([] {
+    std::thread([] { rt::os::name_this_thread("bt-markers");
         std::vector<std::uint32_t> last(kSlots, ~0u);
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -434,7 +435,7 @@ inline void start_fault_watch() {
             }
         }
     }).detach();
-    std::thread([dir] {
+    std::thread([dir] { rt::os::name_this_thread("bt-markers");
         const std::string trigger = dir + bootytrap::log::kSeparator + "ge1-trigger";
         unsigned n = 0;
         for (;;) {
@@ -457,7 +458,7 @@ inline void start_stall_watch() {
     // BOOTYTRAP_STALL_MS: how long the oldest unfinished list may stand still (default 2000). Below the kernel's
     // compute lockup timeout, or the reset ends the process first (h16: the ring was reset about 1 s in)
     const long stall_ms = long(std::max<std::uint64_t>(50, std::min<std::uint64_t>(sw::get(sw::STALL_MS), LONG_MAX)));
-    std::thread([dir = sw::get(sw::CAPTURE_DIR) + bootytrap::log::kSeparator + "stall", stall_ms] {
+    std::thread([dir = sw::get(sw::CAPTURE_DIR) + bootytrap::log::kSeparator + "stall", stall_ms] { rt::os::name_this_thread("bt-markers");
         std::uint64_t serial = 0;
         std::uint32_t done = 0;
         bool reported = false;  // for this (serial, done); a stall that moves on again was only a long command
@@ -532,7 +533,7 @@ inline void start_stall_watch() {
             if (stuck_pipeline && dump_inputs && !inputs_dumped.exchange(true)) {
                 dump_serial = stuck_serial;
                 dump_command = stuck_command;
-                std::thread([stuck_data, stuck_pipeline] { dump_inputs(stuck_data, stuck_pipeline); }).detach();
+                std::thread([stuck_data, stuck_pipeline] { rt::os::name_this_thread("bt-markers"); dump_inputs(stuck_data, stuck_pipeline); }).detach();
             }
             reported = true;
         }
@@ -673,7 +674,7 @@ inline std::vector<std::string> take_pipeline_times(double frames, std::size_t s
 
 inline void note_command_times(const BoundaryTimes& t, const std::vector<std::uint64_t>& ticks, double ns_per_tick) {
     static const bool reporter = [] {  // every 10 s: the top pipelines by GPU time since the last report
-        std::thread([] {
+        std::thread([] { rt::os::name_this_thread("bt-markers");
             std::uint64_t presents = stats::present_x.count.load();
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::seconds(10));
@@ -1077,7 +1078,7 @@ inline void report_once() {
             !inputs_dumped.exchange(true)) {
             dump_serial = r.serial;
             dump_command = open[0].done;
-            std::thread([data = r.user_data[open[0].done], p = r.pipelines[open[0].done]] { dump_inputs(data, p); })
+            std::thread([data = r.user_data[open[0].done], p = r.pipelines[open[0].done]] { rt::os::name_this_thread("bt-markers"); dump_inputs(data, p); })
                 .detach();
         }
     }

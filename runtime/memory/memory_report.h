@@ -18,6 +18,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "os/clock.h"
+#include "os/thread.h"
 
 namespace bootytrap::memory_report {
 
@@ -130,7 +131,7 @@ inline void start_gtt_watch() {
     if (!sw::get(sw::REPORTS)) return;
     static std::atomic<bool> started{false};
     if (started.exchange(true)) return;
-    std::thread([] {
+    std::thread([] { rt::os::name_this_thread("bt-mem-report");
         long long last_gtt = sysfs_mib("mem_info_gtt_used"), last_vram = sysfs_mib("mem_info_vram_used");
         if (last_gtt < 0) return;
         std::uint64_t last[kTags][2] = {};

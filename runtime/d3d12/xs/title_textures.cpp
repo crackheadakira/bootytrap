@@ -11,6 +11,7 @@
 #include <atomic>
 #include <unordered_set>
 #include "os/clock.h"
+#include "os/thread.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -459,7 +460,7 @@ public:
 
 private:
     TitleFillPool() {
-        for (int i = 0; i < kWorkers; ++i) std::thread([this] { work(); }).detach();
+        for (int i = 0; i < kWorkers; ++i) std::thread([this] { rt::os::name_this_thread("bt-title-tex"); work(); }).detach();
     }
 
     void work() {

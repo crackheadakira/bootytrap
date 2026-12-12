@@ -21,6 +21,7 @@
 
 #include "os/win32_types.h"
 #include "os/window.h"
+#include "os/thread.h"
 
 namespace rt::keys {
 
@@ -60,7 +61,7 @@ inline const char* name(Hotkey h) { return kHotkeys[std::size_t(h)].name; }
 // Whether `h` was pressed since the last call, which takes the press
 inline bool pressed(Hotkey h) {
     static const bool watcher = [] {
-        std::thread([] {
+        std::thread([] { rt::os::name_this_thread("bt-keys");
             std::array<bool, kHotkeys.size()> was{};
             for (;;) {
                 const bool active = focused();

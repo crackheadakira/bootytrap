@@ -36,6 +36,8 @@
 #include <thread>
 #include <vector>
 
+#include "os/thread.h"
+
 #if __has_include("build_commit.h")
 #include "build_commit.h"
 #else
@@ -85,6 +87,9 @@ struct Sample {
     double cpu_cores = 0;           // the process, in cores busy
     double main_cores = 0;          // the thread that presents (the title's main thread)
     double job_cores = 0;           // the busiest other title thread, not the submitting one
+    unsigned job_tid = 0;           // which one (the log line names it)
+    double own_cores = 0;           // the busiest thread that is not the title's (ours, the driver's, SDL's)
+    std::string own_name;
     double gpu_busy = -1;           // percent, averaged
     double gpu_ghz = -1, gpu_temp = -1, gpu_watts = -1;
     double vram_used = -1, vram_total = -1;  // GiB
@@ -192,7 +197,11 @@ void sampler() {
                 const double cores = double(t - before->second) / hz / seconds;
                 if (tid == main) s.main_cores = cores;
                 // the title's threads are all named after its main thread; ours have names of their own
-                else if (tid != submit && name.rfind("title", 0) == 0) s.job_cores = std::max(s.job_cores, cores);
+                else if (tid != submit && name.rfind("title", 0) == 0) {
+                    if (cores > s.job_cores) s.job_cores = cores, s.job_tid = tid;
+                } else if (tid != submit && cores > s.own_cores) {
+                    s.own_cores = cores, s.own_name = name;
+                }
             }
             closedir(dir);
         }
@@ -338,7 +347,7 @@ void start_sampler() {
             const std::size_t colon = info.find(':', at), end = info.find('\n', at);
             if (colon != std::string::npos) g_cpu_name = short_cpu(info.substr(colon + 2, end - colon - 2));
         }
-        std::thread(sampler).detach();
+        std::thread(rt::os::named("bt-perf", sampler)).detach();
     });
 #endif
 }
@@ -518,11 +527,12 @@ void update() {
         const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
         BT_INFO("perf",
                 "%.1f fps (%.1f ms, 1%% low %.1f) | GPU %.0f%% busy: compute %.1f RT %.1f raster %.1f copies %.1f | idle "
-                "remap %.1f submit %.1f game %.1f other %.1f | CPU %.0f%% %.1f cores: main %.1f submit %.1f jobs %.1f | "
+                "remap %.1f submit %.1f game %.1f other %.1f | CPU %.0f%% %.1f cores: main %.1f submit %.1f jobs %.1f (tid %u) %s %.1f | "
                 "GPU %.2f GHz %.0f C %.0f W | VRAM %.1f/%.1fG RAM %.1f/%.1fG | draws %.0f remaps %.0f/s\n",
                 1000.0 / avg, avg, double(window[k1 - 1]), avg > 0 ? work / avg * 100.0 : 0.0, seg[0] / n, seg[1] / n,
                 seg[2] / n, seg[3] / n, seg[4] / n, seg[5] / n, seg[6] / n, seg[7] / n, s.cpu_cores / threads * 100.0,
-                s.cpu_cores, s.main_cores * avg, submit_ms, s.job_cores * avg, s.gpu_ghz, s.gpu_temp, s.gpu_watts,
+                s.cpu_cores, s.main_cores * avg, submit_ms, s.job_cores * avg, s.job_tid,
+                s.own_name.empty() ? "-" : s.own_name.c_str(), s.own_cores * avg, s.gpu_ghz, s.gpu_temp, s.gpu_watts,
                 s.vram_used, s.vram_total, s.ram_used, s.ram_total, g.draws, g.remaps_s);
         g.log_at = now, g.log_frames_from = g.frame_count, g.log_submit_from = submit;
     }

@@ -21,6 +21,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "memory/xmem_gpu.h"
+#include "os/thread.h"
 
 namespace bootytrap::pool_roles {
 
@@ -112,7 +113,7 @@ inline void install(std::uint8_t* game_base) {
     State& s = state();
     s.image = game_base;
     // every 30 s while the pool is in slabs: one line, the memory split it is for
-    std::thread([] {
+    std::thread([] { rt::os::name_this_thread("bt-pool-roles");
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(30));
             std::uint64_t vram = 0, gtt = 0;

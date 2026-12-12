@@ -20,6 +20,7 @@
 
 #include "core/log.h"
 #include "core/overlay_stats.h"
+#include "os/thread.h"
 
 namespace bootytrap::census {
 
@@ -200,7 +201,7 @@ inline void report_loop() {
 inline VKAPI_ATTR VkResult VKAPI_CALL allocate(VkDevice device, const VkMemoryAllocateInfo* info,
                                                const VkAllocationCallbacks* callbacks, VkDeviceMemory* out) {
     static const bool reporter = [] {
-        std::thread(report_loop).detach();
+        std::thread(rt::os::named("bt-census", report_loop)).detach();
         return true;
     }();
     (void)reporter;

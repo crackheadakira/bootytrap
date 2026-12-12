@@ -26,6 +26,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "diag/gpu_markers.h"
+#include "os/thread.h"
 
 namespace bootytrap::submit_stall {
 
@@ -159,7 +160,7 @@ inline void note(VkDevice dev, PFN_vkGetSemaphoreCounterValue get, const void* q
     if (!counter) {
         device = dev;
         counter = get;
-        std::thread(watch).detach();
+        std::thread(rt::os::named("bt-submit-stall", watch)).detach();
         BT_INFO("submit stall", "on: a submission running %llu ms is reported\n",
                 (unsigned long long)sw::get(sw::SUBMIT_STALL_MS));
     }

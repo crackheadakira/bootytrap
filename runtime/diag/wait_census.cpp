@@ -38,6 +38,7 @@
 #include "core/log.h"
 #include "core/shims.h"
 #include "core/switches.h"
+#include "os/thread.h"
 
 namespace {
 
@@ -178,7 +179,7 @@ void report_loop() {
 
 void start_reporter() {
     static std::once_flag once;
-    std::call_once(once, [] { std::thread(report_loop).detach(); });
+    std::call_once(once, [] { std::thread(rt::os::named("bt-wait-census", report_loop)).detach(); });
 }
 
 std::int64_t now_ns() {

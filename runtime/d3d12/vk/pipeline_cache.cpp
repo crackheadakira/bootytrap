@@ -3,6 +3,7 @@
 #include "os/clock.h"
 #include "os/file.h"
 #include "os/process.h"
+#include "os/thread.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -82,7 +83,7 @@ void DeviceState::track_compute_pipeline(const std::shared_ptr<bootytrap::Deferr
     std::lock_guard lock(compute_tracked_mutex);
     compute_tracked.push_back(deferred);
     if (!compute_sweeper.joinable())
-        compute_sweeper = std::thread([this] {
+        compute_sweeper = std::thread([this] { rt::os::name_this_thread("bt-pso-sweep");
             while (!compute_sweeper_stop.load()) {
                 for (int i = 0; i < 300 && !compute_sweeper_stop.load(); ++i) rt::os::sleep_ms(100);
                 sweep_compute_pipelines();
@@ -138,7 +139,7 @@ DeviceState::PipelineCacheRef DeviceState::lease_pipeline_cache() {
 void DeviceState::start_cache_saver() {
     if (!sw::get(sw::PIPELINE_CACHE_SAVE) || !context->vk.vkGetPipelineCacheData || pipeline_cache_path().empty())
         return;
-    cache_saver = std::thread([this] {
+    cache_saver = std::thread([this] { rt::os::name_this_thread("bt-pso-save");
         std::size_t saved = 0;
         std::unique_lock lock(cache_saver_mutex);
         while (!cache_saver_wake.wait_for(lock, std::chrono::seconds(60), [this] { return cache_saver_stop; })) {

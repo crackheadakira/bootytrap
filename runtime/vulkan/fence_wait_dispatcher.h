@@ -16,6 +16,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include "os/thread.h"
 
 namespace bootytrap {
 
@@ -84,7 +85,7 @@ public:
                 immediate_fn = signal_event_;
             } else {
                 pending_.push_back({sem, value, event_handle, {}});
-                if (!thread_.joinable() && wakeup_sem_) thread_ = std::thread([this] { run(); });
+                if (!thread_.joinable() && wakeup_sem_) thread_ = std::thread([this] { rt::os::name_this_thread("bt-fence-wait"); run(); });
                 signal_wakeup_locked();
             }
         }
@@ -104,7 +105,7 @@ public:
                 immediate_cb = std::move(cb);
             } else {
                 pending_.push_back({sem, value, nullptr, std::move(cb)});
-                if (!thread_.joinable() && wakeup_sem_) thread_ = std::thread([this] { run(); });
+                if (!thread_.joinable() && wakeup_sem_) thread_ = std::thread([this] { rt::os::name_this_thread("bt-fence-wait"); run(); });
                 signal_wakeup_locked();
             }
         }

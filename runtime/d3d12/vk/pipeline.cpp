@@ -3,6 +3,7 @@
 #include "d3d12/vk/device.h"
 #include "diag/pipeline_stats.h"
 #include "os/clock.h"
+#include "os/thread.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -451,9 +452,9 @@ public:
         const unsigned asked = unsigned(sw::get(sw::COMPILE_THREADS));
         const unsigned n = asked ? asked : std::max(1u, std::thread::hardware_concurrency() / 4);
         BT_INFO("d3d12", "%u pipeline compile threads, and one more for held batches' compiles\n", n);
-        for (unsigned i = 0; i < n; ++i) threads_.emplace_back([this, i] { work(false, i == 0); });
+        for (unsigned i = 0; i < n; ++i) threads_.emplace_back([this, i] { rt::os::name_this_thread("bt-pso-compile"); work(false, i == 0); });
         // A batch held for its pipelines (VulkanQueue::execute) gets the width the submission's own compile pass had
-        threads_.emplace_back([this] { work(true, false); });
+        threads_.emplace_back([this] { rt::os::name_this_thread("bt-pso-compile"); work(true, false); });
     }
     // Work nothing waits for (a pipeline's shader parts ahead of its first draw): one worker, only when nothing else
     // is queued (sp461: posted with the rest, they kept three workers busy all game long)

@@ -11,6 +11,7 @@
 #include "core/log.h"
 #include "core/switches.h"
 #include "os/text.h"
+#include "os/thread.h"
 
 namespace rt::d3d12 {
 
@@ -43,7 +44,7 @@ XboxPresentation::XboxPresentation(std::unique_ptr<WindowPresenter> presenter, b
         sdr_eotf_ = bootytrap::PresentPlanes::SdrEotf::gamma22;
     else if (!rt::os::iequals(eotf, "srgb"))
         BT_INFO("present", "BOOTYTRAP_SDR_EOTF=%s is not srgb, gamma22 or 2.2: piecewise sRGB used\n", eotf);
-    display_white_thread_ = std::thread([this] { display_white_worker(); });
+    display_white_thread_ = std::thread([this] { rt::os::name_this_thread("bt-white"); display_white_worker(); });
 }
 
 XboxPresentation::~XboxPresentation() {

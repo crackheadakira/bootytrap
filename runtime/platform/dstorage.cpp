@@ -59,6 +59,7 @@
 #include "os/io_ring.h"
 #include "os/process.h"
 #include "platform/file_system.h"
+#include "os/thread.h"
 
 using namespace dsx;
 
@@ -654,7 +655,7 @@ inline unsigned reader_threads() {
 class ReaderPool {
 public:
     ReaderPool() {
-        for (unsigned i = 0; i < reader_threads(); ++i) threads_.emplace_back([this] { loop(); });
+        for (unsigned i = 0; i < reader_threads(); ++i) threads_.emplace_back([this] { rt::os::name_this_thread("bt-ds-read"); loop(); });
     }
 
     // Runs `task` on a pool thread and returns at once (a queue's requests: see Queue::run). Tasks of a higher
@@ -852,7 +853,7 @@ public:
     bool start() {
         if (!error_event_) return false;
         try {
-            worker_ = std::thread([this] { run(); });
+            worker_ = std::thread([this] { rt::os::name_this_thread("bt-dstorage"); run(); });
         } catch (...) {
             return false;
         }

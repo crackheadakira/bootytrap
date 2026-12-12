@@ -31,6 +31,7 @@
 #include "core/switches.h"
 #include "os/lock.h"
 #include "os/process.h"
+#include "os/thread.h"
 
 namespace bootytrap::pool_access {
 
@@ -301,7 +302,7 @@ inline void install(const std::uint8_t* game_base) {
     p.game_hi = image_end(p.game_lo);
     p.rt_lo = rt::os::own_code().begin;
     p.rt_hi = rt::os::own_code().end;
-    std::thread([] {
+    std::thread([] { rt::os::name_this_thread("bt-pool-access");
         for (unsigned tick = 1;; ++tick) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             sweep(pool());

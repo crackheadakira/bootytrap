@@ -247,7 +247,7 @@ inline void write_stacks_package(const char* sub, const char* reason) {
         }
         delete a;
     };
-    if (!rt::os::start_thread([run, args] { run(args); })) delete args;
+    if (!rt::os::start_thread([run, args] { rt::os::name_this_thread("bt-run-report"); run(args); })) delete args;
 }
 
 // summary.partial.json in the capture dir, for a run that ends without a package

@@ -46,6 +46,7 @@
 #include "core/switches.h"
 #include "os/clock.h"
 #include "os/process.h"
+#include "os/thread.h"
 
 namespace {
 
@@ -637,7 +638,7 @@ void budget_note_region(void* p, SIZE_T size, DWORD protect) {
         g_budget_regions.push_back({reinterpret_cast<uintptr_t>(p), size, protect});
     }
     std::call_once(started, [] {
-        std::thread([] {
+        std::thread([] { rt::os::name_this_thread("bt-xmem");
             for (;;) {
                 rt::os::sleep_ms(10000);
                 budget_report();

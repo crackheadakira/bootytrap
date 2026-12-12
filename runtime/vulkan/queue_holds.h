@@ -13,6 +13,7 @@
 
 #include "core/log.h"
 #include "core/run_report.h"
+#include "os/thread.h"
 
 namespace bootytrap {
 
@@ -80,7 +81,7 @@ public:
         async_ = on;
         if (!on) return;
         std::lock_guard lock(submit_mutex_);
-        if (!submitter_.joinable()) submitter_ = std::thread([this] { submit_loop(); });
+        if (!submitter_.joinable()) submitter_ = std::thread([this] { rt::os::name_this_thread("bt-holds-submit"); submit_loop(); });
     }
     bool async() const { return async_; }
 
@@ -101,7 +102,7 @@ public:
         if (label_holds_.fetch_add(delta, std::memory_order_acq_rel) + delta <= 0) return;
         std::lock_guard lock(poll_mutex_);
         if (!poller_.joinable() && !stop_poll_) {
-            poller_ = std::thread([this] { poll_labels(); });
+            poller_ = std::thread([this] { rt::os::name_this_thread("bt-holds-poll"); poll_labels(); });
             poller_started_.store(true);
         }
         poll_cv_.notify_one();
@@ -113,7 +114,7 @@ public:
         pump_requested_.store(true, std::memory_order_release);
         std::lock_guard lock(poll_mutex_);
         if (!poller_.joinable() && !stop_poll_) {
-            poller_ = std::thread([this] { poll_labels(); });
+            poller_ = std::thread([this] { rt::os::name_this_thread("bt-holds-poll"); poll_labels(); });
             poller_started_.store(true);
         }
         poll_cv_.notify_one();

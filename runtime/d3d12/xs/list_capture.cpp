@@ -6,6 +6,7 @@
 #include "platform/keys.h"
 #include "os/clock.h"
 #include "os/process.h"
+#include "os/thread.h"
 
 namespace rt::d3d12_xs {
 namespace xsd {
@@ -195,7 +196,7 @@ void diag_pool_submitted(ID3D12CommandQueue* queue, const std::vector<unsigned>&
         device->Release();
         if (FAILED(hr)) BT_WARN("capture", "pool fence not created (0x%08lx): snapshots wait for the dump queue\n", (unsigned long)hr);
         if (FAILED(hr)) return;
-        std::thread(diag_pool_writer).detach();
+        std::thread(rt::os::named("bt-pool-writer", diag_pool_writer)).detach();
     }
     const std::uint64_t value = ++g_diag_pool_value;
     if (FAILED(queue->Signal(g_diag_pool_fence, value))) {
@@ -638,7 +639,7 @@ void diag_after_present() {
     // title signals only after this present returns (a capture in play hung the title at the first render target).
     if (due.empty()) return;
     g_diag_dumps_pending += int(due.size());
-    std::thread([due = std::move(due), dir = dg::state().dir] {
+    std::thread([due = std::move(due), dir = dg::state().dir] { rt::os::name_this_thread("bt-list-capture");
         for (const DiagDump& d : due) {
             std::string summary;
             if (d.readback)

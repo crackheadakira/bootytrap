@@ -8,6 +8,7 @@
 #include "os/vm.h"
 #include "vulkan/host_time_domain.h"
 #include "d3d12/vk/device.h"
+#include "os/thread.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -114,7 +115,7 @@ Device::Device(const VulkanDeviceInfo& info) {
     rt::d3d12_xs::set_placed_at_va_handler(&create_buffer_at_host_address);
     rt::d3d12_xs::set_title_va_handler(&set_resource_title_va);
     state_.info = info;
-    library_preload_ = std::thread([this] { state_.library(); });
+    library_preload_ = std::thread([this] { rt::os::name_this_thread("bt-vk-preload"); state_.library(); });
     queue_users_.resize(info.command_queues.size(), 0);
     compute_users_.resize(info.compute_queues.size(), 0);
     copy_users_.resize(info.copy_queues.size(), 0);

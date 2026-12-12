@@ -31,6 +31,7 @@
 #include "core/switches.h"
 #include "memory/xmem_gpu.h"
 #include "os/lock.h"
+#include "os/thread.h"
 
 namespace bootytrap::pool_writes {
 
@@ -158,7 +159,7 @@ inline void install(const std::uint8_t* game_base) {
     pool().image = game_base;
     BT_INFO("pool writes", "on: CPU writes to stream pool pages the GPU reads are watched (read-only guards)\n");
     if (sw::get(sw::REPORTS))
-        std::thread([] {
+        std::thread([] { rt::os::name_this_thread("bt-pool-writes");
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::seconds(30));
                 report();

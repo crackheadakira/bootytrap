@@ -374,7 +374,7 @@ static DWORD WINAPI freeze_watch(void*) {
         std::snprintf(reason, sizeof(reason), "freeze: no present for %.1f s after frame %llu", double(now - last) / 1e9,
                       (unsigned long long)bootytrap::stats::present_x.count.load());
         // The reporters run on their own thread: one blocked on a stuck lock must not keep the run from ending
-        if (rt::os::run_with_timeout([] { write_freeze_state(reason); }, 5000) == rt::os::Waited::timed_out)
+        if (rt::os::run_with_timeout([] { rt::os::name_this_thread("bt-freeze-state"); write_freeze_state(reason); }, 5000) == rt::os::Waited::timed_out)
             BT_ERROR("freeze", "the state reporters did not finish in 5 s; state.txt is incomplete\n");
         BT_ERROR("freeze", "%s; package in %s%s\n", reason, dir.c_str(), exit_on_freeze ? "; ending the run" : "");
         if (exit_on_freeze) {
@@ -570,7 +570,7 @@ void install() {
         g_nan_end = g_nan_begin + ((c && *c == ':') ? std::strtoull(c + 1, nullptr, 16) : 0x10);
     }
     rt::os::fault::add_handler(&handler);
-    rt::os::start_thread([] { keeper(nullptr); });
+    rt::os::start_thread([] { rt::os::name_this_thread("bt-keeper"); keeper(nullptr); });
     BT_INFO("write watch", "%p..%p read-only, writes of 0x%llx logged\n",
                  reinterpret_cast<void*>(g_begin), reinterpret_cast<void*>(g_end), (unsigned long long)kPattern);
 }
@@ -784,12 +784,12 @@ int wmain(int argc, wchar_t** argv) {
     sw::report_environment();
     rt::title_device::connect_title_memory();
     if (sw::is_set(sw::STACKS))
-        rt::os::start_thread([] { debug_stacks(const_cast<char*>(sw::get(sw::STACKS).c_str())); });
+        rt::os::start_thread([] { rt::os::name_this_thread("bt-stacks"); debug_stacks(const_cast<char*>(sw::get(sw::STACKS).c_str())); });
     bootytrap::run_report::build_id() = BOOTYTRAP_BUILD_ID;
-    rt::os::start_thread([] { freeze_watch(nullptr); });
+    rt::os::start_thread([] { rt::os::name_this_thread("bt-freeze-watch"); freeze_watch(nullptr); });
     bootytrap::pe_sampler::start();
     if (const std::uint64_t hitch = std::min<std::uint64_t>(sw::get(sw::HITCH_MS), INT_MAX); hitch > 0)
-        rt::os::start_thread([hitch] { hitch_watch(reinterpret_cast<void*>(std::uintptr_t(hitch))); });
+        rt::os::start_thread([hitch] { rt::os::name_this_thread("bt-hitch-watch"); hitch_watch(reinterpret_cast<void*>(std::uintptr_t(hitch))); });
     std::filesystem::path image, game_dir, overlay_dir, mods_dir;
     uint32_t archetype_lookup_rva = 0;  // --archetype-lookup RVA[,ARG]: the game's archetype lookup by hash
     int archetype_lookup_arg = 0;

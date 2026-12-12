@@ -257,7 +257,7 @@ std::uint64_t* fence_value_address(ChildProxy* self) {
     m->fence = fence;
     m->value.store(fence->GetCompletedValue(), std::memory_order_relaxed);
     m->event = rt::os::handle::create_event(false, false);
-    rt::os::start_thread([m] { fence_mirror_thread(m); });
+    rt::os::start_thread([m] { rt::os::name_this_thread("bt-fence-mirror"); fence_mirror_thread(m); });
     mirrors.emplace(self, m);
     BT_INFO("d3d12_xs", "fence slot 12: value address %p for fence %p (mirror #%zu)\n",
                  static_cast<void*>(&m->value), static_cast<void*>(self), mirrors.size());

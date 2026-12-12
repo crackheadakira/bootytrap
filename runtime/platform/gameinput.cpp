@@ -2235,7 +2235,7 @@ void ensure_started() {
     }
     if (s.config.background_thread && !s.thread_started) {
         s.thread_started = true;
-        rt::os::start_title_thread(poll_thread);  // delivers the title's callbacks
+        rt::os::start_title_thread(rt::os::named("bt-gameinput", poll_thread));  // delivers the title's callbacks
     }
 }
 

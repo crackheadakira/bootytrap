@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "os/thread.h"
 
 namespace rt::os::window {
 namespace {
@@ -363,7 +364,7 @@ auto on_actor(Fn fn) -> decltype(fn()) {
         std::lock_guard lock(s.mutex);
         if (!s.started) {
             s.started = true;
-            s.actor = std::thread(actor_loop);
+            s.actor = std::thread(rt::os::named("bt-window", actor_loop));
             s.actor.detach();
         }
         s.commands.push_back([&task] { task(); });

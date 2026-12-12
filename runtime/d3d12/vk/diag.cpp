@@ -5,6 +5,7 @@
 #include "memory/descriptor_read.h"
 #include "os/file.h"
 #include "os/fault.h"
+#include "os/thread.h"
 
 namespace rt::d3d12 {
 // ---- the diagnostic run (diag/diag_log.h) ----
@@ -684,7 +685,7 @@ std::uint64_t draw_probe_record(VkCommandBuffer cb, std::uintptr_t pipeline, con
                         (unsigned long long)image.address);
                 continue;
             }
-            std::thread([res, file = std::string(nm)] {
+            std::thread([res, file = std::string(nm)] { rt::os::name_this_thread("bt-vk-diag");
                 std::this_thread::sleep_for(std::chrono::seconds(2));
                 std::string summary;
                 diag_dump_resource(res, file, summary);

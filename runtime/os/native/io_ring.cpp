@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "core/log.h"
+#include "os/thread.h"
 
 namespace rt::os::io_ring {
 namespace {
@@ -126,7 +127,7 @@ bool start(unsigned depth) {
             return;
         }
         g_ring = r;
-        std::thread(loop, r).detach();
+        std::thread(rt::os::named("bt-io-ring", loop), r).detach();
         g_ok = true;
         BT_INFO("io_ring", "io_uring on: up to %u reads in flight\n", r->depth);
     });
