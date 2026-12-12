@@ -149,7 +149,7 @@ SWITCH(ROOT_VIEW_CLIP, flag, "0", memory, "Copy for a root view or a table's buf
 SWITCH(GPU_VISIBLE_ONLY, flag, "1", memory, "Sync a guessed GPU read (table buffer, root view, referenced CPU page) only from memory the console GPU could see: XMEM_GRAPHICS reservations, graphics XMemAlloc types, the layer's own memory (GDK: VirtualAlloc, CPU heap and the image are not in the GPU page tables)")
 SWITCH(RAW_DESCRIPTORS, flag, "1", memory, "Write RADV's own hardware descriptors (VK_EXT_descriptor_buffer's vkGetDescriptorEXT) into the game's descriptor heap slots for image views and samplers, instead of synthetic T#/S# (old-ABI shaders then miss them in the hash table: use with a --shader-profile raw corpus); shaders translated with --raw-descriptors read them as the console does (needs the patched RADV, Bootytrap.AMD opcodes 2/3, and RADV_DEBUG=nofmask)")
 SWITCH(TABLE_BUFFERS_EXACT, flag, "1", memory, "With TABLE_EXTENTS_EXACT: decode a table's buffer descriptors only at the offsets its pipelines load as V#s (index table_buffers); every slot where that is unknown")
-SWITCH(ARENA_MB, u64, "256", memory, "GPU address arena size in MiB (16..4095, capped by device limits)")
+SWITCH(ARENA_MB, u64, "4095", memory, "GPU address arena size in MiB (16..4095, capped by device limits)")
 SWITCH(BVH_COHERENT, flag, "1", memory, "bvh/ root UAV pages over slot 31 bound to title memory, not copied (0 keeps copies)")
 SWITCH(HEAP_DIRECT, flag, "1", memory, "Bind placed heaps' arena pages to their title slab pages, nothing copied (0 off)")
 SWITCH(HEAP_SHADOW_TRACK, flag, "1", memory, "Direct heaps' shadows take the title's own descriptor writes (write tracker); 0: layer writes only")
@@ -169,7 +169,7 @@ SWITCH(SPARSE_TEXTURES, flag, "1", memory, "Make qualifying title textures spars
 SWITCH(TITLE_COPIES, flag, "0", memory, "Ignore title memory slabs for copies: keep every copy path as before the slabs")
 SWITCH(TITLE_SLABS, flag, "1", memory, "Put GPU-visible title memory in GPU memory slabs (0: sections and private pages)")
 SWITCH(UPLOAD_SYSMEM, flag, "0", memory, "Upload heaps in system memory even with Resizable BAR")
-SWITCH(WINDOW, flag, "0", memory, "Create the sparse GPU window covering the console's GPU address space")
+SWITCH(WINDOW, flag, "1", memory, "Create the sparse GPU window covering the console's GPU address space")
 SWITCH(WINDOW_BIND_ALL, flag, "0", memory, "GPU window binds every mapped page, not only pages a submission reads")
 SWITCH(WINDOW_GB, u64, "72", memory, "GPU window size in GiB")
 SWITCH(WRITE_TRACK, flag, "1", memory, "Track title writes so syncs copy only written pages (0: copy whole ranges)")
@@ -177,7 +177,7 @@ SWITCH(XMEM_NO_VIRTUALALLOC2, flag, "0", memory, "Behave as if VirtualAlloc2 wer
 SWITCH(ZERO_RULES, str, "d3d12", memory, "Initial contents of new resources: d3d12 (heaps zeroed unless NOT_ZEROED, placed buffers keep aliased data, tails and arena chunks zeroed) or legacy")
 
 // pipeline
-SWITCH(COMPILE_BUDGET_MB, u64, "6", pipeline, "MiB of SPIR-V compiled at once (0 no limit)")
+SWITCH(COMPILE_BUDGET_MB, u64, "0", pipeline, "MiB of SPIR-V compiled at once (0 no limit)")
 SWITCH(COMPILE_HOLD, flag, "1", pipeline, "Hold a batch on the compile pool until its pipelines compile (0: compile inline)")
 SWITCH(COMPILE_THREADS, u64, "0", pipeline, "Pipeline compile threads (0: a quarter of the hardware threads, at least 1)")
 SWITCH(COMPUTE_EAGER, flag, "0", pipeline, "Compile each compute pipeline in the background at creation, not on first use")

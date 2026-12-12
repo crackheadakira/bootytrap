@@ -139,7 +139,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 |---|---|---|---|
 | `BOOTYTRAP_ARENA_LAZY` | flag | `1` | Back the GPU address arena in 64 MiB chunks as it is used (0: all up front) |
 | `BOOTYTRAP_ARENA_LOG` | flag | `0` | Log one line per arena VA handed out |
-| `BOOTYTRAP_ARENA_MB` | u64 | `256` | GPU address arena size in MiB (16..4095, capped by device limits) |
+| `BOOTYTRAP_ARENA_MB` | u64 | `4095` | GPU address arena size in MiB (16..4095, capped by device limits) |
 | `BOOTYTRAP_BVH_COHERENT` | flag | `1` | bvh/ root UAV pages over slot 31 bound to title memory, not copied (0 keeps copies) |
 | `BOOTYTRAP_GPU_VISIBLE_ONLY` | flag | `1` | Sync a guessed GPU read (table buffer, root view, referenced CPU page) only from memory the console GPU could see: XMEM_GRAPHICS reservations, graphics XMemAlloc types, the layer's own memory (GDK: VirtualAlloc, CPU heap and the image are not in the GPU page tables) |
 | `BOOTYTRAP_HEAP_DIRECT` | flag | `1` | Bind placed heaps' arena pages to their title slab pages, nothing copied (0 off) |
@@ -174,7 +174,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_TITLE_VIEW_MIPS` | flag | `1` | A dense slot 70 title texture viewed from mip m > 0 gets an image of mips m.. only (the console holds only those), the view rebased |
 | `BOOTYTRAP_UPLOAD_SYSMEM` | flag | `0` | Upload heaps in system memory even with Resizable BAR |
 | `BOOTYTRAP_VIRTUALALLOC_SLABS` | flag | `0` | Memory the title VirtualAllocs for the GPU (MEM_GRAPHICS or PAGE_GRAPHICS_*) in title memory slabs, bound by the window with no copies; MEM_GRAPHICS alone goes to GTT |
-| `BOOTYTRAP_WINDOW` | flag | `0` | Create the sparse GPU window covering the console's GPU address space |
+| `BOOTYTRAP_WINDOW` | flag | `1` | Create the sparse GPU window covering the console's GPU address space |
 | `BOOTYTRAP_WINDOW_BIND_ALL` | flag | `0` | GPU window binds every mapped page, not only pages a submission reads |
 | `BOOTYTRAP_WINDOW_GB` | u64 | `72` | GPU window size in GiB |
 | `BOOTYTRAP_WRITE_TRACK` | flag | `1` | Track title writes so syncs copy only written pages (0: copy whole ranges) |
@@ -186,7 +186,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | Switch | Type | Default | What it does |
 |---|---|---|---|
 | `BOOTYTRAP_BARRIERS_PRECISE` | flag | `0` | Each title barrier (Barrier, ResourceBarrier, SyncTopOfPipeX/SyncBottomOfPipeX) as one global barrier with the title's own stages and accesses (0: each a full barrier, every write before every later access). Measured 12-09 (bar1/bar0): no frame-time difference |
-| `BOOTYTRAP_COMPILE_BUDGET_MB` | u64 | `6` | MiB of SPIR-V compiled at once (0 no limit) |
+| `BOOTYTRAP_COMPILE_BUDGET_MB` | u64 | `0` | MiB of SPIR-V compiled at once (0 no limit) |
 | `BOOTYTRAP_COMPILE_HOLD` | flag | `1` | Hold a batch on the compile pool until its pipelines compile (0: compile inline) |
 | `BOOTYTRAP_COMPILE_THREADS` | u64 | `0` | Pipeline compile threads (0: a quarter of the hardware threads, at least 1) |
 | `BOOTYTRAP_COMPUTE_EAGER` | flag | `0` | Compile each compute pipeline in the background at creation, not on first use |

@@ -661,7 +661,7 @@ HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, Pipe
 // Bounds the SPIR-V being compiled at once. The driver's memory during a compile grows with the module (RADV took
 // gigabytes over the 4-5 MiB translated modules: RaytracingResolve, the largest FSPX programs), and six of those at
 // once filled the process's memory during boot and sent it into swap. A compile always starts when none is running.
-// BOOTYTRAP_COMPILE_BUDGET_MB sets the budget (default 6 MiB of SPIR-V, 0 for no limit).
+// BOOTYTRAP_COMPILE_BUDGET_MB sets the budget (MiB of SPIR-V; default 0, no limit).
 class CompileBudget {
 public:
     class Hold {

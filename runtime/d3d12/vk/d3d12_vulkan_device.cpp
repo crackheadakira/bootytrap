@@ -601,8 +601,9 @@ bool Device::attach_window() {
 bool Device::create_arena() {
     auto& vk = state_.context->vk;
     if (!vk.vkGetBufferDeviceAddress) return false;
+    // The switch's default is the size runs use (switches.def), not decide_arena_size's fallback
     const std::string megabytes = std::to_string(sw::get(sw::ARENA_MB));
-    const char* const asked = sw::is_set(sw::ARENA_MB) ? megabytes.c_str() : nullptr;
+    const char* const asked = megabytes.c_str();
     bootytrap::ArenaLimits limits{state_.info.max_buffer_size, state_.info.max_memory_allocation_size};
     // With the window the arena's memory is bound in its first buffer, so it fits there.
     if (!state_.window.buffers.empty())

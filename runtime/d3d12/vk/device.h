@@ -20,7 +20,7 @@ public:
     // (docs section 3.4). Each ExecuteCommandLists brings it up to date before its commands are written.
     bool create_bindless(PFN_vkGetDeviceProcAddr get_device);
 
-    // BOOTYTRAP_ARENA_MB sets its size (default 256, at most 4095, and no more than the device's maxBufferSize and
+    // BOOTYTRAP_ARENA_MB sets its size (default 4095, at most 4095, and no more than the device's maxBufferSize and
     // maxMemoryAllocationSize allow: memory/arena_size.h): it holds every default-heap buffer, shader-visible
     // descriptor heap and shader program. M0-M3 keep it host-visible (section 3.3, memory type policy).
     bool create_window();
