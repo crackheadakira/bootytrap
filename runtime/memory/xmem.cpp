@@ -19,6 +19,8 @@
 #include "os/win32_types.h"
 
 #include <atomic>
+#include <source_location>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
@@ -842,14 +844,38 @@ State& state() {
     return *s;
 }
 
+// The state mutex's use per call site (its line in this file): acquisitions, time waited for it, time held and the
+// longest hold, for the census line every 10 s (lock_census)
+struct LockSite {
+    std::atomic<std::int64_t> n{0}, wait_ns{0}, hold_ns{0}, max_ns{0};
+};
+inline constexpr std::size_t kLockSites = 8192;
+inline LockSite* lock_sites() {
+    static LockSite* sites = new LockSite[kLockSites];  // never destroyed: locks may be taken during process exit
+    return sites;
+}
+inline std::int64_t lock_clock() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // The state mutex, with its owner recorded for remap_fault.
 class Locked {
 public:
-    explicit Locked(State& s) : s_(s) {
+    explicit Locked(State& s, std::source_location at = std::source_location::current())
+        : s_(s), site_(at.line() % kLockSites) {
+        const std::int64_t t0 = lock_clock();
         s_.mutex.lock();
+        held_from_ = lock_clock();
+        LockSite& site = lock_sites()[site_];
+        site.n.fetch_add(1, std::memory_order_relaxed);
+        site.wait_ns.fetch_add(held_from_ - t0, std::memory_order_relaxed);
         s_.owner.store(rt::os::thread_id(), std::memory_order_release);
     }
     ~Locked() {
+        const std::int64_t held = lock_clock() - held_from_;
+        LockSite& site = lock_sites()[site_];
+        site.hold_ns.fetch_add(held, std::memory_order_relaxed);
+        if (held > site.max_ns.load(std::memory_order_relaxed)) site.max_ns.store(held, std::memory_order_relaxed);
         s_.owner.store(0, std::memory_order_release);
         s_.mutex.unlock();
     }
@@ -858,6 +884,8 @@ public:
 
 private:
     State& s_;
+    std::size_t site_;
+    std::int64_t held_from_ = 0;
 };
 
 // Changing part of a run unmaps the run's whole view and maps the parts that stay again (unmap_range): a view cannot
@@ -1979,7 +2007,45 @@ void set_title_slabs(const TitleSlabs& slabs) {
     BT_INFO("xmem", "title memory slabs %s\n", slabs_on() ? "on" : "off (BOOTYTRAP_TITLE_SLABS=0)");
 }
 
+// Every 10 s, from the GPU side's flush: the state mutex's busiest call sites (lines of this file) by time held, with
+// the time others waited at each. Each figure is since the last line; the longest hold is the site's longest so far.
+static void lock_census() {
+    static std::atomic<std::int64_t> next{0};
+    const std::int64_t now = physical::lock_clock();
+    std::int64_t due = next.load(std::memory_order_relaxed);
+    if (now < due || !next.compare_exchange_strong(due, now + 10'000'000'000ll)) return;
+    if (due == 0) return;  // the first call only starts the clock
+    struct Row {
+        std::size_t line;
+        std::int64_t n, wait, hold, max;
+    };
+    static std::int64_t last[physical::kLockSites][3];
+    std::vector<Row> rows;
+    std::int64_t all_wait = 0, all_hold = 0;
+    for (std::size_t i = 0; i < physical::kLockSites; ++i) {
+        physical::LockSite& site = physical::lock_sites()[i];
+        const std::int64_t n = site.n.load(std::memory_order_relaxed), w = site.wait_ns.load(std::memory_order_relaxed),
+                           h = site.hold_ns.load(std::memory_order_relaxed);
+        const Row r{i, n - last[i][0], w - last[i][1], h - last[i][2], site.max_ns.load(std::memory_order_relaxed)};
+        last[i][0] = n, last[i][1] = w, last[i][2] = h;
+        if (r.n == 0) continue;
+        all_wait += r.wait, all_hold += r.hold;
+        rows.push_back(r);
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.hold + a.wait > b.hold + b.wait; });
+    std::string top;
+    for (std::size_t k = 0; k < rows.size() && k < 8; ++k) {
+        char one[160];
+        std::snprintf(one, sizeof(one), " line %zu: %lld times, held %.1f ms (longest %.2f ms), waited %.1f ms;", rows[k].line,
+                      (long long)rows[k].n, double(rows[k].hold) / 1e6, double(rows[k].max) / 1e6, double(rows[k].wait) / 1e6);
+        top += one;
+    }
+    BT_INFO("census", "xmem lock over 10 s: held %.1f ms, waited %.1f ms; by site (xmem.cpp line):%s\n",
+            double(all_hold) / 1e6, double(all_wait) / 1e6, top.c_str());
+}
+
 void take_gpu_written(std::vector<GpuPageEvent>& out) {
+    lock_census();
     physical::State& s = physical::state();
     const physical::Locked lock(s);
     out.insert(out.end(), s.gpu_written.begin(), s.gpu_written.end());
