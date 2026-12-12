@@ -632,6 +632,14 @@ pub fn replay(xml: PathBuf, o: Options) -> Result<(), String> {
             || reads.keys().any(|&a| a >= BOUND_BASE && a < heap_base);
         // the Vulkan runner binds set 0 read-only for buffers: a store to a set 0 buffer stays the interpreter's
         let gpu_ok = gpu_ok && !stores.iter().any(|&a| a < heap_base);
+        // Raw T#s and S# name the game session's own images (its RADV allocations, in either bit-46 form), which no
+        // job maps: test129 236186 (RTDistantShadowTrace32) faulted the translated side at one and hung the ring.
+        // Neither side goes to the GPU until those images are placed.
+        let raw_images = uses_raw_image_descriptors(&spirv);
+        if raw_images && gpu_ok && (o.gpu || o.oracle.is_some()) {
+            println!("  GPU checks skipped: raw image descriptors (game-session texture addresses are not mapped)");
+        }
+        let gpu_ok = gpu_ok && !raw_images;
         if (o.gpu || o.oracle.is_some()) && !gpu_ok {
             println!(
                 "  GPU checks skipped: {unmapped} unmapped reads, {} group errors",
