@@ -718,7 +718,6 @@ HRESULT PipelineState::create_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d
     // boot. A dispatch that needs the pipeline first waits for it (VulkanContext's compute_pipeline lookup).
     pipeline_.deferred = std::make_shared<bootytrap::DeferredCompile>();
     pipeline_.deferred->name = entry->name;
-    pipeline_.deferred->label = entry->label.empty() ? entry->name : entry->label.substr(0, entry->label.find('|'));
     {
         auto deferred = pipeline_.deferred;
         const std::weak_ptr<bootytrap::DeferredCompile> owner = deferred;  // the kept recipe must not keep it alive

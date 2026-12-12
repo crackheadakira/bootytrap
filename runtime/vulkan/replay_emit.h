@@ -227,7 +227,18 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             std::holds_alternative<GlobalBarrier>(command) || std::holds_alternative<BufferBarrier>(command) ||
             std::holds_alternative<LabelWait>(command) || std::holds_alternative<LabelWrite>(command) ||
             (std::holds_alternative<TransitionBarrier>(command) && !p.binding.image);
-        if (!memory_only) flush_barrier();
+        if (!memory_only) {
+#if defined(TRACY_ENABLE)
+            if (pending.any && tracy_gpu::connected()) {
+                BT_TRACY_GPU_ZONE("barriers");
+                flush_barrier();
+            } else {
+                flush_barrier();
+            }
+#else
+            flush_barrier();
+#endif
+        }
         gpu_markers::reached(command_buffer, marker_slot, std::uint32_t(i));
         if (gpu_kinds::times) {  // the performance overlay's GPU time by kind: a timestamp where the kind changes
             std::uint8_t kind = gpu_kinds::kNone;
@@ -258,6 +269,20 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 tracy_cb = command_buffer;
             }
         }
+#if defined(TRACY_ENABLE)
+        // Tracy's GPU zone for this command, named by its pipeline's shader or its type (diag/tracy_gpu.h)
+        std::optional<tracy::VkCtxScope> tracy_command;
+        if (!memory_only && tracy_gpu::connected()) {
+            std::uintptr_t pipeline = 0;
+            if (const auto* d = std::get_if<Dispatch>(&command)) pipeline = d->pipeline;
+            else if (const auto* d = std::get_if<Draw>(&command)) pipeline = d->pipeline;
+            else if (const auto* d = std::get_if<ExecuteIndirect>(&command))
+                pipeline = d->draw ? std::uintptr_t(d->draw->pipeline) : std::uintptr_t(d->pipeline);
+            tracy_gpu::open(tracy_command,
+                            tracy_gpu::name_for(pipeline, gpu_markers::kind_name(std::uint8_t(command.index())),
+                                                &gpu_markers::pipeline_name));
+        }
+#endif
         if (next_query < prepared.queries.size() && prepared.queries[next_query].command == i) {
             emit_query(prepared, prepared.queries[next_query++], command_buffer, vk, predicate);
             continue;
@@ -987,7 +1012,6 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 gpu_markers::table_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,
                                             std::uint32_t(i));
             if (!skip_dispatch(std::uintptr_t(dispatch->pipeline))) {
-                BT_TRACY_GPU_ZONE(p.pipeline.deferred ? p.pipeline.deferred->label.c_str() : "dispatch");
                 vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
                 if (gpu_markers::tree_readback)
                     gpu_markers::tree_readback(command_buffer, dispatch->pipeline, data.s);

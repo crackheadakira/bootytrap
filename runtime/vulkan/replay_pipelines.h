@@ -81,7 +81,6 @@ struct DeferredCompile {
     std::atomic<bool> queued{false};
     std::atomic<bool> urgent_queued{false};
     std::string name;  // the shader's, for the state report of a batch held for it
-    std::string label;  // the FSPX program's name where it has one (Tracy's dispatch zones, diag/tracy_gpu.h)
     // Set once at startup: the compile pool's front (d3d12_vulkan_device.cpp), and the queue holds' pump, called when a
     // compile finishes so a batch held for it runs (VulkanQueue::execute)
     static inline void (*post)(std::function<void()>, bool urgent) = nullptr;

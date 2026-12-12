@@ -154,6 +154,7 @@ inline void order_trace(const void* queue, std::span<const CommandList* const> l
 
 inline ReplayResult VulkanQueue::execute(std::span<const CommandList* const> lists, const PinFn& pin,
                                          const std::shared_ptr<const CommandList>* owners) {
+    ZoneScopedN("queue execute");
     order_trace(this, lists);
     if (submit_timeline::collect()) {
         submit_timeline::t_call_ns = submit_timeline::now_ns();
@@ -422,7 +423,10 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     BT_SECTION("queue.execute_now (replay, record, submit)");
     const std::int64_t record_ns = submit_timeline::on() ? submit_timeline::now_ns() : 0;
     if (context_.is_device_lost()) return unsupported_because("the device is lost");
-    if (!wait_for_room()) return BOOTYTRAP_UNSUPPORTED();
+    {
+        ZoneScopedN("wait for room");
+        if (!wait_for_room()) return BOOTYTRAP_UNSUPPORTED();
+    }
     if (kind_ != QueueKind::direct)
         for (const auto* list : lists)
             for (const auto& command : list->commands())
@@ -440,7 +444,11 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     // Shared read-lock allows concurrent prepare() across queues; tracker_mutex_ is acquired lazily during
     // prepare() only if a list actually converts a depth24_as_float copy, and otherwise right before
     // bindless_prepare_/emit() through submit() so bindless flushes, layout emits, and submissions stay in order.
-    std::shared_lock resource_lock(context_.resource_mutex_);
+    std::shared_lock resource_lock(context_.resource_mutex_, std::defer_lock);
+    {
+        ZoneScopedN("resource lock wait");
+        resource_lock.lock();
+    }
     std::unique_lock tracker_lock(context_.tracker_mutex_, std::defer_lock);
     // Declared after tracker_lock so any early return after depth24_->prepare() retires uncommitted scratch/pools
     // with ticket 0 while tracker_lock is still held.
@@ -489,7 +497,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
             return BOOTYTRAP_UNSUPPORTED();
         // The helper's lazy pipeline is shared by queues. Serialize preparation with the tracker lock,
         // retaining main's resource -> tracker -> submit lock order through emit and submission.
-        if (!tracker_lock.owns_lock()) tracker_lock.lock();
+        if (!tracker_lock.owns_lock()) { ZoneScopedN("tracker lock wait"); tracker_lock.lock(); }
         batch = context_.predicate_reducer_->batch(captures);
         if (!batch) return BOOTYTRAP_UNSUPPORTED();
         replay.prepare_predicate = [&](VkBuffer buffer, VkDeviceSize offset, PredicateCapture& out) {
@@ -513,7 +521,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     if (context_.scratch_) {
         replay.copy_scratch = [this, &tracker_lock, &scratch_guard](VkDeviceSize bytes, VkBuffer& buffer,
                                                                     VkDeviceSize& offset) {
-            if (!tracker_lock.owns_lock()) tracker_lock.lock();
+            if (!tracker_lock.owns_lock()) { ZoneScopedN("tracker lock wait"); tracker_lock.lock(); }
             if (!scratch_guard.active) {
                 context_.scratch_->collect();
                 scratch_guard.active = true;
@@ -526,7 +534,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
             VkBuffer args, VkDeviceSize args_offset, VkBuffer count, VkDeviceSize count_offset,
             std::uint32_t stride, std::uint32_t maximum, CountedDispatch& out) {
             // Pipeline creation is lazy and shared across queues; serialize it with other replay preparation.
-            if (!tracker_lock.owns_lock()) tracker_lock.lock();
+            if (!tracker_lock.owns_lock()) { ZoneScopedN("tracker lock wait"); tracker_lock.lock(); }
             if (!counted_batch) counted_batch = context_.counted_dispatch_->batch();
             return counted_batch->prepare(args, args_offset, count, count_offset, stride, maximum, out);
         };
@@ -543,7 +551,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     if (context_.depth24_ && !transfer_only) {
         replay.depth24_prepare = [this, &tracker_lock, &depth24_guard](Depth24Job& job,
                                                                        std::vector<Depth24Job>& parts) {
-            if (!tracker_lock.owns_lock()) tracker_lock.lock();
+            if (!tracker_lock.owns_lock()) { ZoneScopedN("tracker lock wait"); tracker_lock.lock(); }
             if (!depth24_guard.active) {
                 context_.depth24_->collect();
                 depth24_guard.active = true;
@@ -576,6 +584,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     std::uint32_t segments = 0, statistics_segments = 0;
     bool has_queries = false;
     for (std::size_t i = 0; i < lists.size(); ++i) {
+        ZoneScopedN("prepare list");
         const auto result = prepare(*lists[i], resolve, replay, prepared[i], can_resolve_occlusion);
         if (result != ReplayResult::success) return result;
         if (prepared[i].segment_count > UINT32_MAX - segments ||
@@ -629,7 +638,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     // QueryReplay::plan() reads QueryPool::ended / occlusion and QueryReplay::commit() writes them after
     // resource_lock is unlocked. Hold tracker_mutex_ across plan -> emit -> submit -> commit so concurrent queues
     // see submission-order query state and remove_query_pool() waits until commit finishes.
-    if (has_queries && !tracker_lock.owns_lock()) tracker_lock.lock();
+    if (has_queries && !tracker_lock.owns_lock()) { ZoneScopedN("tracker lock wait"); tracker_lock.lock(); }
     QueryReplay queries;
     std::uint32_t base = 0, statistics_base = 0;
     for (std::size_t i = 0; i < lists.size(); ++i) {
@@ -718,7 +727,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
             context_.vk.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot->timing, 0);
         }
     }
-    if (!tracker_lock.owns_lock()) tracker_lock.lock();
+    if (!tracker_lock.owns_lock()) { ZoneScopedN("tracker lock wait"); tracker_lock.lock(); }
     if (!transfer_only && context_.bindless_prepare_ && !context_.bindless_prepare_(command_buffer)) {
         const bool ended = context_.vk.vkEndCommandBuffer(command_buffer) == VK_SUCCESS;
         resource_lock.unlock();
@@ -856,6 +865,7 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
         const auto& list = prepared[i];
         gpu_markers::recording_queue = this;
         {
+            ZoneScopedN("record list");
             BT_TRACY_GPU_ZONE("command list");
             emit(list, command_buffer, replay, &next_tracker, &open_labels);
             tracy_gpu::end_kinds();
@@ -923,7 +933,11 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
         slot->tl_reason = submit_timeline::t_reason;
         slot->tl_lists = std::uint32_t(lists.size());
     }
-    const bool submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0);
+    bool submitted;
+    {
+        ZoneScopedN("submit");
+        submitted = ended && submit(command_buffer, VK_NULL_HANDLE, 0);
+    }
     label_writes_.clear();
     if (submitted)
         for (auto& completed : tree_completed) context_.defer_call(std::move(completed));

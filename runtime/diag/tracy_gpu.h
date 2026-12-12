@@ -11,6 +11,8 @@
 
 #include <cstring>
 #include <optional>
+#include <string>
+#include <unordered_map>
 
 #include "diag/tracy.h"
 
@@ -75,6 +77,26 @@ inline void kind(std::uint8_t k) {
                       cmd, true);
 }
 inline void end_kinds() { kind_zone.reset(); }
+
+// Whether zones are being sent now (a profiler is connected and this thread records for a queue with a context)
+inline bool connected() { return ctx && tracy::GetProfiler().IsConnected(); }
+
+// A command's zone name: its pipeline's shader, looked up once per pipeline, else the command's type
+inline const char* name_for(std::uintptr_t pipeline, const char* type, std::string (*lookup)(std::uintptr_t)) {
+    if (!pipeline) return type;
+    static thread_local std::unordered_map<std::uintptr_t, std::string> names;
+    auto it = names.find(pipeline);
+    if (it == names.end()) {
+        std::string n = lookup(pipeline);
+        it = names.emplace(pipeline, n.empty() ? std::string(type) : std::move(n)).first;
+    }
+    return it->second.c_str();
+}
+
+inline void open(std::optional<tracy::VkCtxScope>& zone, const char* name) {
+    zone.emplace(ctx, std::uint32_t(__LINE__), __FILE__, std::strlen(__FILE__), "command", 7, name, std::strlen(name),
+                 cmd, true);
+}
 
 #define BT_TRACY_GPU_ZONE(name)                                                                                     \
     std::optional<tracy::VkCtxScope> bt_tracy_gpu_zone_;                                                            \

@@ -4,6 +4,7 @@
 // named total (time and count), two clock reads per scope. Only around coarse work, tens of scopes per frame:
 // per-call detail belongs to a perf run of the frame pointer build (run-game.sh PROFILE=1).
 
+#include "diag/tracy.h"
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -62,6 +63,13 @@ private:
 
 #define BT_SECTION_CAT2(a, b) a##b
 #define BT_SECTION_CAT(a, b) BT_SECTION_CAT2(a, b)
+// Also a Tracy zone of the same name (diag/tracy.h), when Tracy is built in
+#if defined(TRACY_ENABLE)
+#define BT_SECTION_TRACY(name) ZoneNamedN(BT_SECTION_CAT(bt_tracy_, __LINE__), name, true)
+#else
+#define BT_SECTION_TRACY(name)
+#endif
 #define BT_SECTION(name)                                                                              \
+    BT_SECTION_TRACY(name);                                                                           \
     static ::bootytrap::prof::Section& BT_SECTION_CAT(bt_section_, __LINE__) = ::bootytrap::prof::section(name); \
     ::bootytrap::prof::Scope BT_SECTION_CAT(bt_scope_, __LINE__)(BT_SECTION_CAT(bt_section_, __LINE__))
