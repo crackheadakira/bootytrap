@@ -35,6 +35,7 @@
 
 #include "core/log.h"
 #include "core/prof.h"
+#include "core/switches.h"
 #include "os/file.h"
 
 namespace bootytrap {
@@ -1123,6 +1124,10 @@ private:
     // memory.max, run-game.sh's MemoryMax; 16 GiB without one) less what the rest of the process holds and 2 GiB of
     // room, and no more than leaves 4 GiB of the system's available memory free; at least kCacheFloor
     std::size_t cache_limit() const {
+        // BOOTYTRAP_SPIRV_CACHE_MB: a fixed budget (a RenderDoc capture's shadow copies grow faster than the dynamic
+        // one gives memory back: test128, the kernel's OOM killer while loading)
+        static const std::uint64_t fixed_mb = sw::get(sw::SPIRV_CACHE_MB);
+        if (fixed_mb) return std::max<std::size_t>(std::size_t(fixed_mb) << 20, kCacheFloor);
 #if defined(_WIN32)
         return kCacheLimit;
 #else
