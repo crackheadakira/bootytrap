@@ -167,6 +167,17 @@ inline void report_loop() {
                         double(v[2] - was[2]) / 1e6, (long long)(hits - was_hits), double(hit_bytes - was_hit_bytes) / 1e6);
                 for (int i = 0; i < 4; ++i) was[i] = v[i];
                 was_hits = hits, was_hit_bytes = hit_bytes;
+                // where a written request's time goes (platform/dstorage.cpp write_destination)
+                static std::int64_t was_w[5] = {};
+                const std::int64_t w[5] = {stats::named("ds.write.n").load(), stats::named("ds.write.copy_ns").load(),
+                                           stats::named("ds.write.note_ns").load(), stats::named("ds.write.pages_ns").load(),
+                                           stats::named("ds.cache.find_ns").load()};
+                const double wn = double(std::max<std::int64_t>(1, w[0] - was_w[0]));
+                BT_INFO("census", "dstorage writes over 10 s: %lld; copy %.0f us, XMem written note %.0f us, page writes "
+                        "%.0f us, cache lookup %.0f us (average per write)\n",
+                        (long long)(w[0] - was_w[0]), double(w[1] - was_w[1]) / 1e3 / wn, double(w[2] - was_w[2]) / 1e3 / wn,
+                        double(w[3] - was_w[3]) / 1e3 / wn, double(w[4] - was_w[4]) / 1e3 / wn);
+                for (int i = 0; i < 5; ++i) was_w[i] = w[i];
             }
             // per queue priority (low, normal, high, realtime), and the queue workers' waits
             static const char* const kPrio[] = {"low", "normal", "high", "realtime"};

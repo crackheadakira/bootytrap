@@ -1395,21 +1395,32 @@ private:
 
     // Stores the result in the request's destination: title memory or physical pages.
     HRESULT write_destination(const Entry& e, const uint8_t* data, std::size_t size) {
+        // The census's write split (vk_census.h): physical-page writes, the copy, and XMem's written-page note
+        static auto& n_pages = bootytrap::stats::named("ds.write.pages_ns");
+        static auto& n_copy = bootytrap::stats::named("ds.write.copy_ns");
+        static auto& n_note = bootytrap::stats::named("ds.write.note_ns");
+        static auto& n_writes = bootytrap::stats::named("ds.write.n");
+        n_writes.fetch_add(1, std::memory_order_relaxed);
         const DSTORAGE_REQUEST& r = e.request;
         if (r.Options.AsUINT64 & options::kDestinationPages) {
             const rt::dstorage::PagesIo io = g_pages_io.load(std::memory_order_acquire);
             if (!r.DestinationPageArray || !io) return E_INVALIDARG;
             log_once("pages", "physical-page destinations are written through XMem's page sections");
             bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, size);
-            return io(r.DestinationPageArray, r.DestinationPageOffset, const_cast<uint8_t*>(data), size, true)
-                       ? S_OK
-                       : E_DSTORAGE_ACCESS_VIOLATION;
+            const std::int64_t t0 = bootytrap::stats::now_ns();
+            const bool ok = io(r.DestinationPageArray, r.DestinationPageOffset, const_cast<uint8_t*>(data), size, true);
+            n_pages.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
+            return ok ? S_OK : E_DSTORAGE_ACCESS_VIOLATION;
         }
         bootytrap::copy_ledger::note(bootytrap::copy_ledger::kDStorage, size);
+        const std::int64_t t0 = bootytrap::stats::now_ns();
         if (!guarded_move(r.Destination, data, size)) return E_DSTORAGE_ACCESS_VIOLATION;
+        const std::int64_t t1 = bootytrap::stats::now_ns();
+        n_copy.fetch_add(t1 - t0, std::memory_order_relaxed);
         bootytrap::bvh_probe::note(reinterpret_cast<std::uint64_t>(r.Destination), size, "dstorage");
         if (const rt::dstorage::VaWritten written = g_va_written.load(std::memory_order_acquire))
             written(reinterpret_cast<std::uint64_t>(r.Destination), size);
+        n_note.fetch_add(bootytrap::stats::now_ns() - t1, std::memory_order_relaxed);
         return S_OK;
     }
 
@@ -1532,7 +1543,11 @@ private:
                                r.DestinationSize <= InflateCache::kMaxEntry;
         const InflateCache::Key key{cacheable ? e.file->path_key() : 0, r.FileOffset, r.SourceSize, r.DestinationSize};
         if (cacheable) {
-            if (const auto hit = InflateCache::get().find(key)) {
+            const std::int64_t t0 = bootytrap::stats::now_ns();
+            const auto hit = InflateCache::get().find(key);
+            static auto& n_find = bootytrap::stats::named("ds.cache.find_ns");
+            n_find.fetch_add(bootytrap::stats::now_ns() - t0, std::memory_order_relaxed);
+            if (hit) {
                 ZoneTextF("cached");
                 return write_destination(e, hit->data(), r.DestinationSize);
             }
