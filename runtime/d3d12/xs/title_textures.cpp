@@ -54,6 +54,10 @@ struct TitleTexture {
     std::vector<D3D12_SUBRESOURCE_TILING> tilings;
     std::uint32_t packed_start = 0, packed_tiles = 0;
     ULONGLONG made_ms = 0;      // DEBUG, uncommitted: when
+    // BOOTYTRAP_FILL_CHECK: a hash of the bytes the last fill read, when, and its pages not resident then
+    mutable std::uint64_t fill_hash = 0;
+    mutable ULONGLONG fill_ms = 0;
+    mutable std::uint32_t fill_absent = 0;
     std::uint32_t block_bytes = 0;  // DEBUG: the viewed object's block size (+8, KiB) when its view was made
     std::uint64_t handle = 0;       // DEBUG: the descriptor slot slot 70 wrote its view into
     // Sampled where the title put it (BOOTYTRAP_TEXTURES_IN_PLACE): no fills, no refills, nothing to wait for
@@ -706,6 +710,81 @@ bool gpu_detile_texture(const TitleTexture& t) {
     return d3d12::detile_texture_regions(t.resource, detiles.data(), detiles.size());
 }
 
+// BOOTYTRAP_FILL_CHECK (test129: a wrinkle-map array with a 64 KiB tile of zeros and tiles of other mips in its mip 0,
+// an imposter's chroma texture reading zero): a GPU-view texture's bytes as a fill reads them (a page not in slot 31's
+// view reads as zero), hashed, and how many of its pages were not resident. False for a texture in CPU pages.
+bool fill_source_hash(const TitleTexture& t, std::uint64_t& hash, std::uint32_t& absent) {
+    if (t.gpu_pages.empty()) return false;
+    absent = 0;
+    for (const GpuBacking& page : t.gpu_pages) absent += !page.first;
+    std::vector<std::uint8_t> bytes;
+    if (!read_gpu_view(t.va, t.size, t.gpu_pages, bytes)) return false;
+    std::uint64_t h = 0x9E3779B97F4A7C15ull ^ bytes.size();
+    std::size_t i = 0;
+    for (; i + 8 <= bytes.size(); i += 8) {
+        std::uint64_t w;
+        std::memcpy(&w, bytes.data() + i, 8);
+        h = (h ^ w) * 0x100000001B3ull;
+        h ^= h >> 29;
+    }
+    for (; i < bytes.size(); ++i) h = (h ^ bytes[i]) * 0x100000001B3ull;
+    hash = h;
+    return true;
+}
+
+void note_fill(const TitleTexture& t) {
+    static const bool check = sw::get(sw::FILL_CHECK);
+    if (!check) return;
+    std::uint64_t hash = 0;
+    std::uint32_t absent = 0;
+    const bool hashed = fill_source_hash(t, hash, absent);
+    t.fill_hash = hashed ? hash : 0;
+    t.fill_ms = rt::os::tick_ms();
+    t.fill_absent = absent;
+    const bool array = t.desc.DepthOrArraySize > 1 && t.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    if (absent || array)
+        BT_INFO_FIRST(2000, "fill check", "fill %u of 0x%llx %llux%ux%u format %u mips %u swizzle %u, %llu bytes, "
+                      "%s, origin slot %u: %u of %zu pages not resident (read as zero)\n", t.uploads,
+                      (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
+                      unsigned(t.desc.DepthOrArraySize), unsigned(t.desc.Format), unsigned(t.desc.MipLevels),
+                      unsigned(t.swizzle), (unsigned long long)t.size,
+                      t.gpu_pages.empty() ? "CPU pages" : "GPU view", unsigned(t.origin), absent, t.gpu_pages.size());
+}
+
+// A few GPU-view textures a refresh (up to 32 MiB of their bytes), round robin: one whose bytes are not what its last
+// fill read and which this refresh did not refill was missed (logged once per change)
+void check_fills(const std::unordered_map<TitleTexture*, TitleTextureList::iterator>& refilled) {
+    static const bool check = sw::get(sw::FILL_CHECK);
+    if (!check || !g_title_textures.size()) return;
+    static std::size_t cursor = 0;
+    std::uint64_t budget = std::uint64_t(32) << 20;
+    std::size_t index = 0, looked = 0;
+    const std::size_t count = g_title_textures.size();
+    cursor %= count;
+    for (TitleTexture& t : g_title_textures) {
+        if (index++ < cursor) continue;
+        ++looked;
+        if (!t.ready || t.in_place || t.sparse || t.gpu_pages.empty() || !t.fill_hash || refilled.count(&t)) continue;
+        if (t.size > budget) {
+            --looked;
+            break;
+        }
+        budget -= t.size;
+        std::uint64_t hash = 0;
+        std::uint32_t absent = 0;
+        if (!fill_source_hash(t, hash, absent) || hash == t.fill_hash) continue;
+        BT_INFO_FIRST(2000, "fill check", "0x%llx %llux%ux%u format %u mips %u swizzle %u, %llu bytes, origin slot %u: "
+                      "its bytes changed %.1f s after fill %u and it was not refilled; pages not resident %u at the "
+                      "fill, %u now\n", (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
+                      unsigned(t.desc.DepthOrArraySize), unsigned(t.desc.Format), unsigned(t.desc.MipLevels),
+                      unsigned(t.swizzle), (unsigned long long)t.size, unsigned(t.origin),
+                      double(rt::os::tick_ms() - t.fill_ms) / 1000.0, t.uploads, t.fill_absent, absent);
+        t.fill_hash = hash;
+        t.fill_absent = absent;
+    }
+    cursor = looked && cursor + looked < count ? cursor + looked : 0;
+}
+
 void upload_title_texture(const TitleTexture& t) {
     BT_SECTION("title texture fill (detile, upload)");
     // Tracy: which texture, and which way it is filled (the stutter hunt: fills of 25-219 ms, tracy102)
@@ -734,6 +813,7 @@ void upload_title_texture(const TitleTexture& t) {
         return;
     }
     ++t.uploads;
+    note_fill(t);
     namespace ledger = bootytrap::copy_ledger;
     // The title's bytes read for this fill, counted (and with the touch check guarded again) when it returns
     struct Counted {
@@ -975,6 +1055,8 @@ void refresh_title_textures() {
         if (it->sparse) sync_sparse_texture(*it, &written);
         else upload_title_texture(*it);
     }
+    rewritten.insert(remapped.begin(), remapped.end());
+    check_fills(rewritten);
     if (poll)
         for (const TitleTextureList::iterator it : g_title_textures.waiting())
             if (make_title_texture_ready(*it, &holes)) g_title_textures.became_ready(it);
