@@ -10,6 +10,7 @@
 
 #include "shaders/spirv_words.h"
 
+#include <chrono>
 #include <list>
 #include <algorithm>
 #include <array>
@@ -935,10 +936,11 @@ public:
         std::lock_guard lock(cache_mutex_);
         const std::size_t bytes = shared->size() * 4;
         if (const auto it = cache_.find(entry.name); it != cache_.end()) return it->second.words;  // read twice at once
-        if (bytes > kCacheLimit) return shared;
+        const std::size_t limit = cache_limit();
+        if (bytes > limit) return shared;
         // Least recently used out until it fits: a module a pipeline still holds keeps its memory (shared), it is only
         // read again the next time one is made from it
-        while (cache_bytes_ + bytes > kCacheLimit && !lru_.empty()) {
+        while (cache_bytes_ + bytes > limit && !lru_.empty()) {
             const auto old = cache_.find(lru_.back());
             cache_bytes_ -= old->second.words->size() * 4;
             cache_.erase(old);
@@ -1113,8 +1115,55 @@ private:
     }
     // Modules kept in memory, least recently used out first. The corpus is ~18 GB: at 512 MB without eviction, the
     // modules past the first ones loaded were read from disk at every pipeline made from them (tracy101: ~53k reads,
-    // 4 ms a frame)
+    // 4 ms a frame). The budget follows memory (cache_limit); kCacheLimit where it can't be read (the Windows build).
     static constexpr std::size_t kCacheLimit = std::size_t(2048) << 20;
+    static constexpr std::size_t kCacheFloor = std::size_t(256) << 20;
+
+    // What the cache may hold now (cache_mutex_ held), at most once a second: the process's memory limit (its cgroup's
+    // memory.max, run-game.sh's MemoryMax; 16 GiB without one) less what the rest of the process holds and 2 GiB of
+    // room, and no more than leaves 4 GiB of the system's available memory free; at least kCacheFloor
+    std::size_t cache_limit() const {
+#if defined(_WIN32)
+        return kCacheLimit;
+#else
+        const auto now = std::chrono::steady_clock::now();
+        if (limit_at_ != std::chrono::steady_clock::time_point{} && now - limit_at_ < std::chrono::seconds(1))
+            return limit_;
+        limit_at_ = now;
+        const auto read = [](const char* path) {
+            std::string text;
+            if (std::FILE* f = std::fopen(path, "r")) {
+                char buf[4096];
+                const std::size_t n = std::fread(buf, 1, sizeof(buf), f);
+                text.assign(buf, n);
+                std::fclose(f);
+            }
+            return text;
+        };
+        constexpr std::int64_t gib = std::int64_t(1) << 30;
+        std::int64_t cap = 16 * gib;
+        const std::string cgroup = read("/proc/self/cgroup");  // "0::/path"
+        if (const auto at = cgroup.find("::"); at != std::string::npos) {
+            std::string path = "/sys/fs/cgroup" + cgroup.substr(at + 2);
+            while (!path.empty() && (path.back() == '\n' || path.back() == ' ')) path.pop_back();
+            const std::string max = read((path + "/memory.max").c_str());
+            if (!max.empty() && max[0] >= '0' && max[0] <= '9') cap = std::stoll(max);
+        }
+        long long size = 0, resident = 0;
+        std::sscanf(read("/proc/self/statm").c_str(), "%lld %lld", &size, &resident);
+        const std::int64_t rest = std::int64_t(resident) * 4096 - std::int64_t(cache_bytes_);
+        std::int64_t available = 0;
+        const std::string meminfo = read("/proc/meminfo");
+        if (const auto at = meminfo.find("MemAvailable:"); at != std::string::npos)
+            available = std::stoll(meminfo.substr(at + 13)) * 1024;
+        std::int64_t budget = cap - 2 * gib - rest;
+        if (available) budget = std::min(budget, std::int64_t(cache_bytes_) + available - 4 * gib);
+        limit_ = std::size_t(std::max<std::int64_t>(budget, std::int64_t(kCacheFloor)));
+        return limit_;
+#endif
+    }
+    mutable std::size_t limit_ = kCacheLimit;
+    mutable std::chrono::steady_clock::time_point limit_at_{};
     mutable std::mutex cache_mutex_;
     mutable std::unordered_map<std::string, bool> present_;  // module_present, under cache_mutex_
     struct Cached {
