@@ -100,6 +100,25 @@ inline void report_loop() {
             last[i] = v;
         }
         BT_INFO("census", "per frame:%s\n", named.c_str());
+        // The GPU window's sparse binds (d3d12/vk/arena.cpp): per frame, and per bind for the hazard ones, which the
+        // GPU idles for. A range is one page-table operation in the kernel (two on RDNA2: RADV's null-PRT alias)
+        {
+            static const char* const kBind[] = {"window.bind.calls", "window.bind.ranges", "window.bind.pages",
+                                                "window.bind.hazard_calls", "window.bind.hazard_ranges",
+                                                "window.bind.hazard_pages", "window.bind.cpu_us"};
+            static std::int64_t was[std::size(kBind)] = {};
+            double d[std::size(kBind)];
+            for (std::size_t i = 0; i < std::size(kBind); ++i) {
+                const std::int64_t v = stats::named(kBind[i]).load();
+                d[i] = double(v - was[i]);
+                was[i] = v;
+            }
+            const double hz = d[3] > 0 ? d[3] : 1;
+            BT_INFO("census", "sparse binds per frame: %.2f (%.2f hazard), %.1f ranges, %.1f pages, %.3f ms in "
+                    "vkQueueBindSparse; per hazard bind: %.1f ranges, %.1f pages\n",
+                    d[0] / frames, d[3] / frames, d[1] / frames, d[2] / frames, d[6] / 1000.0 / frames, d[4] / hz,
+                    d[5] / hz);
+        }
         if (addr_check_report) addr_check_report("census");
         // DEBUG: live bindless image entries (with a set 0 index, and raw-only ones kept while it was full) and the
         // views that found it full; DirectStorage per request kind over the 10 s, and request latency

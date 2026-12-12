@@ -407,6 +407,26 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
             if (!per_buffer[k].empty())
                 infos.push_back({window.buffers[k], std::uint32_t(per_buffer[k].size()), per_buffer[k].data()});
         if (infos.empty()) return;
+        // the census' sparse bind figures (vk_census.h): each range is one page-table operation in the kernel (two on
+        // RDNA2, RADV's null-PRT alias), which the next submission waits for
+        std::int64_t ranges = 0;
+        for (const auto& b : per_buffer) ranges += std::int64_t(b.size());
+        {
+            static auto& n = bootytrap::stats::named("window.bind.calls");
+            static auto& r = bootytrap::stats::named("window.bind.ranges");
+            static auto& pg = bootytrap::stats::named("window.bind.pages");
+            static auto& hn = bootytrap::stats::named("window.bind.hazard_calls");
+            static auto& hr = bootytrap::stats::named("window.bind.hazard_ranges");
+            static auto& hp = bootytrap::stats::named("window.bind.hazard_pages");
+            n.fetch_add(1, std::memory_order_relaxed);
+            r.fetch_add(ranges, std::memory_order_relaxed);
+            pg.fetch_add(std::int64_t(pages.size()), std::memory_order_relaxed);
+            if (hazard) {
+                hn.fetch_add(1, std::memory_order_relaxed);
+                hr.fetch_add(ranges, std::memory_order_relaxed);
+                hp.fetch_add(std::int64_t(pages.size()), std::memory_order_relaxed);
+            }
+        }
         const std::uint64_t signal = window.value + 1;
         std::vector<VkSemaphore> wait_semaphores;
         std::vector<std::uint64_t> wait_values;
@@ -437,7 +457,12 @@ std::uint64_t DeviceState::flush_window(VkQueue queue) {
             bootytrap::submit_timeline::line("bind\t%lld\t%d\t%zu\t%zu\n", (long long)bootytrap::submit_timeline::now_ns(),
                                              int(hazard), wait_semaphores.size(), pages.size());
         if (hazard && bootytrap::gpu_idle::on()) bootytrap::gpu_idle::hazard_bind(bootytrap::submit_timeline::now_ns());
+        const std::int64_t bind_start = bootytrap::stats::now_ns();
         const VkResult result = vk.vkQueueBindSparse(queue, 1, &sparse, VK_NULL_HANDLE);
+        {
+            static auto& us = bootytrap::stats::named("window.bind.cpu_us");
+            us.fetch_add((bootytrap::stats::now_ns() - bind_start) / 1000, std::memory_order_relaxed);
+        }
         ++window.bind_calls;
         if (result == VK_SUCCESS) {
             window.value = signal;
