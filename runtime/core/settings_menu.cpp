@@ -1,3 +1,4 @@
+#include "diag/perf_overlay.h"
 #include "core/settings_menu.h"
 
 #include <algorithm>
@@ -60,6 +61,7 @@ constexpr std::uint32_t kVideoName = joaat("video");
 constexpr std::uint32_t kVideoPage = joaat("video");
 constexpr std::uint32_t kDefaultLayout = 0xE4DF46D5;
 constexpr std::uint32_t kAdvancedSection = joaat("advanced");
+constexpr std::uint32_t kOverlaySection = joaat("bootytrap.section.overlay");
 constexpr std::uint32_t kHidden = 0;  // no tab
 
 // RVAs, entry bytes checked by the host's detour
@@ -186,6 +188,24 @@ constexpr Choices kFrameRateChoices{kFrameRateItems, std::size(kFrameRateItems),
 constexpr Choices kVSyncChoices{kVSyncItems, std::size(kVSyncItems)};
 constexpr Choices kFsrChoices{kFsrItems, std::size(kFsrItems), "", true, 2};
 constexpr Choices kRenderScaleChoices{kRenderScaleItems, std::size(kRenderScaleItems), "", false, 0, true, 0};
+// The performance overlay (diag/perf_overlay.h): settings of ours, rows with no member of the title's block
+constexpr Choice kOverlayModeItems[] = {{0, "Off"}, {1, "Full"}, {2, "Compact"}};
+constexpr Choice kOverlayPositionItems[] = {{0, "Top Left"},    {1, "Top"},    {2, "Top Right"},
+                                            {3, "Left"},        {4, "Center"}, {5, "Right"},
+                                            {6, "Bottom Left"}, {7, "Bottom"}, {8, "Bottom Right"}};
+constexpr Choice kOverlayScaleItems[] = {{50, "50%", 50},   {60, "60%", 60},   {70, "70%", 70},   {80, "80%", 80},
+                                         {90, "90%", 90},   {100, "100%", 100}, {110, "110%", 110}, {120, "120%", 120},
+                                         {130, "130%", 130}, {140, "140%", 140}, {150, "150%", 150}, {175, "175%", 175},
+                                         {200, "200%", 200}};
+constexpr Choice kOverlayOpacityItems[] = {{0, "0%", 0},     {10, "10%", 10}, {20, "20%", 20}, {30, "30%", 30},
+                                           {40, "40%", 40},   {50, "50%", 50}, {60, "60%", 60}, {70, "70%", 70},
+                                           {80, "80%", 80},   {90, "90%", 90}, {92, "92%", 92}, {100, "100%", 100}};
+constexpr Choices kOverlayModeChoices{kOverlayModeItems, std::size(kOverlayModeItems)};
+constexpr Choices kOverlayPositionChoices{kOverlayPositionItems, std::size(kOverlayPositionItems)};
+constexpr Choices kOverlayScaleChoices{kOverlayScaleItems, std::size(kOverlayScaleItems), "%", false, 0, true, 100};
+constexpr Choices kOverlayOpacityChoices{kOverlayOpacityItems, std::size(kOverlayOpacityItems), "%", false, 0, true, 92};
+// their values (the "member" each row reads and writes), filled from bootytrap::perf_overlay::settings() at install
+std::int32_t g_overlay[4] = {1, 2, 100, 92};
 
 struct Place {
     std::uint16_t offset;  // in the block
@@ -200,6 +220,9 @@ struct Place {
                                // as an enum row shows only "n / count" and a row's kind follows its member's type
     const char* help = nullptr;
     std::uint8_t kind = 0;  // answers the kind attribute: 1 slider (integer members), 2 stepper
+    // a setting of ours: the row's value lives here, not in the title's block; `offset` is then only its key, past the
+    // block, and the row is made from a member of our own (walk_hook, inject_rows)
+    std::int32_t* store = nullptr;
 };
 
 #define SYS(part, member) \
@@ -316,7 +339,19 @@ const Place kPlaces[] = {
 #undef ADV_SLIDER
 #undef ADV_STEPPER
     {SYS(physics, quality), "physics.quality", kGraphicsTab, kAdvancedSection, {}, "Physics Quality"},
+    // The performance overlay's settings: rows of our own on the Video tab (inject_rows), saved in settings.toml's
+    // [overlay]; F2 still steps it Full, Compact, hidden for the session
+    {0xF000, "overlay.mode", kVideoTab, kOverlaySection, {}, "Performance Overlay", false, &kOverlayModeChoices, 0,
+     "Full: frame rate, frame times, GPU and CPU load, memory. Compact: one row with the frame rate, 1% low and CPU "
+     "and GPU load. F2 switches between them and hides it.", 0, &g_overlay[0]},
+    {0xF001, "overlay.position", kVideoTab, kOverlaySection, {}, "Position", false, &kOverlayPositionChoices, 0,
+     "Where on the screen the overlay sits.", 0, &g_overlay[1]},
+    {0xF002, "overlay.scale", kVideoTab, kOverlaySection, {}, "Scale", false, &kOverlayScaleChoices, 0,
+     "The overlay's size; 100% is its size at 1440p, and it follows the window's height.", 1, &g_overlay[2]},
+    {0xF003, "overlay.opacity", kVideoTab, kOverlaySection, {}, "Background Opacity", false, &kOverlayOpacityChoices, 0,
+     "How opaque the overlay's background is.", 1, &g_overlay[3]},
 };
+constexpr std::uint16_t kFrameRateLimitOffset = SYS(video, frameRateLimit);  // inject_rows' anchor
 #undef SYS
 #undef SYS2
 
@@ -525,6 +560,11 @@ std::int32_t& member_at(std::uint8_t* block, std::uint16_t offset) {
     return *reinterpret_cast<std::int32_t*>(block + offset);
 }
 
+// The value a place's row reads and writes: a setting of ours, or its member (or target) in the block
+std::int32_t& value_of(std::uint8_t* block, const Place& p) {
+    return p.store ? *p.store : member_at(block, p.target ? p.target : p.offset);
+}
+
 std::size_t choice_of(const Choices& c, const ChoiceRow& row, std::int32_t current) {
     for (std::size_t i = 0; i < row.values.size(); ++i)
         if (c.any_nonzero ? (row.values[i] != 0) == (current != 0) : row.values[i] == current) return i;
@@ -576,6 +616,79 @@ bool writable(void* at) {
     return true;
 }
 
+// A placed member's row: its value (ours for the picker and choice rows), and our attribute object on its description
+// while the title makes the row
+std::uint64_t place_row(void* context, void** reference, const Place* place, AttrObject** description,
+                        const std::uint8_t* block) {
+    void* walked[3] = {reference[0], reference[1], reference[2]};
+    if (place->picker) {
+        // the row steps through the modes in a value of ours; settings_page_value_changed writes the chosen mode
+        const auto& v = reinterpret_cast<const Block*>(block)->system.video.resolutionFullscreen;
+        build_modes(v.width, v.height);
+        std::size_t at = 0;
+        for (std::size_t i = 0; i < g_modes.size(); ++i)
+            if (g_modes[i].width == v.width && g_modes[i].height == v.height) at = i;
+        g_resolution_value = kResolutionBase + static_cast<std::uint32_t>(at);
+        keep_range(description, static_cast<std::int32_t>(kResolutionBase),
+                   static_cast<std::int32_t>(kResolutionBase + g_modes.size() - 1), 1);
+        walked[2] = &g_resolution_value;
+    } else if (place->choices && place->choices->slider) {
+        const Choices& c = *place->choices;
+        const std::uint16_t target = place->target ? place->target : place->offset;
+        ChoiceRow& row = g_choice_rows[static_cast<std::size_t>(place - kPlaces)];
+        row.value = row.last = static_cast<std::uint32_t>(
+            c.items[slider_choice(c, value_of(const_cast<std::uint8_t*>(block), *place))].position);
+        keep_range(description, c.items[0].position, c.items[c.count - 1].position, 1);
+        walked[2] = &row.value;
+    } else if (place->choices) {
+        // the row steps through the choices in a value of ours; settings_page_value_changed writes the chosen one
+        const auto i = static_cast<std::size_t>(place - kPlaces);
+        const std::uint16_t target = place->target ? place->target : place->offset;
+        const std::int32_t current = value_of(const_cast<std::uint8_t*>(block), *place);
+        build_choices(i, current);
+        ChoiceRow& row = g_choice_rows[i];
+        const auto base = kChoiceBase + static_cast<std::uint32_t>(i << 8);
+        row.value = base + static_cast<std::uint32_t>(choice_of(*place->choices, row, current));
+        keep_range(description, static_cast<std::int32_t>(base),
+                   static_cast<std::int32_t>(base + row.count.load(std::memory_order_relaxed) - 1), 1);
+        walked[2] = &row.value;
+    } else if (place->range.set) {
+        keep_range(description, place->range.min, place->range.max, place->range.step);
+    }
+    AttrObject object{&kAttrVtable, place, *description, {static_cast<std::int32_t>(place->tab),
+                                                          static_cast<std::int32_t>(place->tab)},
+                      place->section};
+    *description = &object;
+    const std::uint64_t r = g_walk(context, walked);
+    *description = object.original;
+    return r;
+}
+
+// Rows with no member of the title's block (a Place with a store): a member and description of our own, copied from
+// the frame rate limit's (an integer member: the same row kind), whose attribute object is ours while the title makes
+// the row; the row's value is ours, and value_changed_hook sends a change to the setting instead of the block
+void inject_rows(void* context, void** reference, AttrObject** description, const std::uint8_t* block) {
+    struct Synthetic {
+        alignas(16) std::uint8_t member[0x40];
+        alignas(16) std::uint8_t description[0x60];
+    };
+    static Synthetic synthetic[std::size(kPlaces)];
+    // the overlay's settings as they are now (F2 may have changed its mode since the last time)
+    const bootytrap::perf_overlay::Settings o = bootytrap::perf_overlay::settings();
+    g_overlay[0] = o.mode, g_overlay[1] = o.position, g_overlay[2] = o.scale, g_overlay[3] = o.opacity;
+    for (std::size_t i = 0; i < std::size(kPlaces); ++i) {
+        const Place& p = kPlaces[i];
+        if (!p.store || p.tab == kHidden) continue;
+        Synthetic& m = synthetic[i];
+        std::memcpy(m.member, reference[0], sizeof(m.member));
+        std::memcpy(m.description, description, sizeof(m.description));
+        // the description's first qword is its attribute object (the member's own, which place_row keeps behind ours)
+        *reinterpret_cast<void**>(m.member + 8) = m.description;
+        void* ref[3] = {m.member, reference[1], p.store};
+        place_row(context, ref, &p, reinterpret_cast<AttrObject**>(m.description), block);
+    }
+}
+
 // The walk's callback for one member reference {member, structure, value}: for a member placed here, its description
 // points at our attribute object while the title decides about it and makes its row, then back at its own
 std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
@@ -603,47 +716,9 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
                     place->name, static_cast<void*>(description));
         return g_walk(context, reference);
     }
-    void* walked[3] = {reference[0], reference[1], reference[2]};
-    if (place->picker) {
-        // the row steps through the modes in a value of ours; settings_page_value_changed writes the chosen mode
-        const auto& v = reinterpret_cast<const Block*>(block)->system.video.resolutionFullscreen;
-        build_modes(v.width, v.height);
-        std::size_t at = 0;
-        for (std::size_t i = 0; i < g_modes.size(); ++i)
-            if (g_modes[i].width == v.width && g_modes[i].height == v.height) at = i;
-        g_resolution_value = kResolutionBase + static_cast<std::uint32_t>(at);
-        keep_range(description, static_cast<std::int32_t>(kResolutionBase),
-                   static_cast<std::int32_t>(kResolutionBase + g_modes.size() - 1), 1);
-        walked[2] = &g_resolution_value;
-    } else if (place->choices && place->choices->slider) {
-        const Choices& c = *place->choices;
-        const std::uint16_t target = place->target ? place->target : place->offset;
-        ChoiceRow& row = g_choice_rows[static_cast<std::size_t>(place - kPlaces)];
-        row.value = row.last = static_cast<std::uint32_t>(
-            c.items[slider_choice(c, member_at(const_cast<std::uint8_t*>(block), target))].position);
-        keep_range(description, c.items[0].position, c.items[c.count - 1].position, 1);
-        walked[2] = &row.value;
-    } else if (place->choices) {
-        // the row steps through the choices in a value of ours; settings_page_value_changed writes the chosen one
-        const auto i = static_cast<std::size_t>(place - kPlaces);
-        const std::uint16_t target = place->target ? place->target : place->offset;
-        const std::int32_t current = member_at(const_cast<std::uint8_t*>(block), target);
-        build_choices(i, current);
-        ChoiceRow& row = g_choice_rows[i];
-        const auto base = kChoiceBase + static_cast<std::uint32_t>(i << 8);
-        row.value = base + static_cast<std::uint32_t>(choice_of(*place->choices, row, current));
-        keep_range(description, static_cast<std::int32_t>(base),
-                   static_cast<std::int32_t>(base + row.count.load(std::memory_order_relaxed) - 1), 1);
-        walked[2] = &row.value;
-    } else if (place->range.set) {
-        keep_range(description, place->range.min, place->range.max, place->range.step);
-    }
-    AttrObject object{&kAttrVtable, place, *description, {static_cast<std::int32_t>(place->tab),
-                                                          static_cast<std::int32_t>(place->tab)},
-                      place->section};
-    *description = &object;
-    const std::uint64_t r = g_walk(context, walked);
-    *description = object.original;
+    const std::uint64_t r = place_row(context, reference, place, description, block);
+    // the performance overlay's rows of our own follow the frame rate limit's (inject_rows)
+    if (place->offset == kFrameRateLimitOffset) inject_rows(context, reference, description, block);
     return r;
 }
 
@@ -684,7 +759,7 @@ void RT_CALLBACK value_changed_hook(std::uint8_t* page, void* value) {
                     if (c.items[k].position <= to) { at = k; break; }
                 if (c.items[0].position > to) at = 0;
             }
-            std::int32_t& member = member_at(page + kBlockInPage, place.target ? place.target : place.offset);
+            std::int32_t& member = value_of(page + kBlockInPage, place);
             BT_INFO("settings menu", "%s: %d -> %d (%s)\n", place.target ? "render scale" : place.name, member,
                     c.items[at].value, c.items[at].text);
             member = c.items[at].value;
@@ -695,8 +770,7 @@ void RT_CALLBACK value_changed_hook(std::uint8_t* page, void* value) {
         const std::size_t at = row.value - kChoiceBase - static_cast<std::uint32_t>(i << 8);
         if (at >= row.count.load(std::memory_order_relaxed)) break;
         std::uint8_t* block = page + kBlockInPage;
-        const std::uint16_t target = place.target ? place.target : place.offset;
-        std::int32_t& member = member_at(block, target);
+        std::int32_t& member = value_of(block, place);
         std::int32_t next = row.values[at];
         if (place.choices->any_nonzero && next != 0) next = member != 0 ? member : place.choices->on;
         BT_INFO("settings menu", "%s: %d -> %d (%s)\n", place.target ? "render scale" : place.name, member, next,
@@ -705,6 +779,12 @@ void RT_CALLBACK value_changed_hook(std::uint8_t* page, void* value) {
         value = &member;
         break;
     }
+    // a setting of ours: to the overlay at once (and settings.toml's [overlay]), nothing in the title's block
+    for (const Place& place : kPlaces)
+        if (place.store && value == place.store) {
+            bootytrap::perf_overlay::set_settings({g_overlay[0], g_overlay[1], g_overlay[2], g_overlay[3]});
+            return;
+        }
     g_value_changed(page, value);
 }
 
@@ -852,6 +932,7 @@ void build_texts() {
     g_texts[kVideoPage] = "Video";  // the Video tab's page id and its section
     g_texts[kGraphicsPage] = "Graphics";
     g_texts[kAdvancedSection] = "Advanced";
+    g_texts[kOverlaySection] = "Performance Overlay";
     g_texts[0x50A5E9C8] = "Ultra";  // quality value names the console's tables lack (see kTextRedirects)
     g_texts[0xC7506FEE] = "Custom";
     g_texts[0x1A2C3409] = "Special";

@@ -161,6 +161,15 @@ list's names (test70). The lists are `platform:/data/ui/loose/valueConversions.z
 three. The text find answers Ultra and Custom with the title's own texts of those words (0xA6D3122A, 0x4B6C82F5), and
 all three with English where those are missing.
 
+Rows can also have no member of the title's block at all: the walk's callback (0x14239DEB0) reads only the member's
+description (`**(member + 8)`, the attribute object; byte 0x1C, the type) and hands the row maker (0x1423A1050) a copy
+of the reference `{member, structure, value}`, so a member and description of our own make a real row. `inject_rows`
+copies the frame rate limit's (an integer member, so the same row kinds), puts our attribute object first in the copied
+description and points the value at our storage, right after the frame rate limit's row: the performance overlay's
+Mode, Position, Scale and Background Opacity in a "Performance Overlay" section of the Video tab. Their changes come back
+through `settings_page_value_changed` like the other rows of ours and go to the overlay (and `settings.toml`'s
+`[overlay]`), never to the block, so the title's commit, restart checks and save do not see them.
+
 Rows of ours also answer the help attribute (0x1498D534C, read by the row base 0x1423A4E10 into row +0x20) with a
 text of ours where the setting's effect is known from the code.
 

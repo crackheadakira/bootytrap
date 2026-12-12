@@ -26,5 +26,14 @@ void set_device(VkInstance instance, VkPhysicalDevice physical, PFN_vkGetInstanc
 // Inside the overlay's ImGui frame, once a present
 void draw(const OverlayFrame& frame);
 
+// Its settings, as the Settings screen's Video tab shows them (core/settings_menu.cpp): mode 0 off, 1 full, 2 compact;
+// position 0-8 row by row; scale and opacity in percent. Loaded from settings.toml's [overlay] table, else the
+// BOOTYTRAP_PERF_OVERLAY_* switches; set_settings applies a change at once and writes [overlay].
+struct Settings {
+    int mode = 1, position = 2, scale = 100, opacity = 92;
+};
+Settings settings();
+void set_settings(const Settings& s);
+
 }  // namespace perf_overlay
 }  // namespace bootytrap

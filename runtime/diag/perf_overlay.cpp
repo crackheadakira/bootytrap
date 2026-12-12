@@ -3,6 +3,7 @@
 
 #include "core/log.h"
 #include "core/overlay_stats.h"
+#include "core/settings_file.h"
 #include "core/switches.h"
 #include "core/title_settings.h"
 #include "diag/gpu_kinds.h"
@@ -327,14 +328,31 @@ bool enabled() {
 
 // Full, compact (the frame rate, 1% low and CPU and GPU busy) or hidden; F2 steps through them in that order
 enum class Mode { full, compact, hidden };
-Mode g_mode = Mode::full;
+std::atomic<Mode> g_mode{Mode::full};
+std::atomic<int> g_position{2}, g_scale{100}, g_opacity{92};
+
+// settings.toml's [overlay] (what the Settings screen saved), else the switches
+void load_settings() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const auto number = [](const char* key, std::uint64_t fallback) {
+            if (const auto v = bootytrap::settings_file::value(key)) return int(std::strtol(v->c_str(), nullptr, 10));
+            return int(fallback);
+        };
+        std::string mode = sw::get(sw::PERF_OVERLAY_MODE);
+        if (const auto v = bootytrap::settings_file::value("overlay.mode")) {
+            mode = *v;
+            mode.erase(std::remove(mode.begin(), mode.end(), '"'), mode.end());
+        }
+        g_mode = mode == "off" ? Mode::hidden : mode == "compact" ? Mode::compact : Mode::full;
+        g_position = std::clamp(number("overlay.position", sw::get(sw::PERF_OVERLAY_POSITION)), 0, 8);
+        g_scale = std::clamp(number("overlay.scale", sw::get(sw::PERF_OVERLAY_SCALE)), 25, 400);
+        g_opacity = std::clamp(number("overlay.opacity", sw::get(sw::PERF_OVERLAY_OPACITY)), 0, 100);
+    });
+}
 
 bool shown() {
-    static const bool initial = [] {
-        g_mode = sw::get(sw::PERF_OVERLAY_MODE) == "compact" ? Mode::compact : Mode::full;
-        return true;
-    }();
-    (void)initial;
+    load_settings();
     if (rt::keys::pressed(rt::keys::Hotkey::perf_overlay)) {
         g_mode = g_mode == Mode::full ? Mode::compact : g_mode == Mode::compact ? Mode::hidden : Mode::full;
         BT_INFO("overlay", "performance overlay %s (%s)\n",
@@ -447,10 +465,9 @@ void draw(const OverlayFrame& frame) {
 
     // ---- placement: a 3x3 grid of corners and edges, scaled with the window height
     const ImGuiIO& io = ImGui::GetIO();
-    const float scale = kBase * float(frame.extent.height) / 1440.0f *
-                        float(std::clamp<std::uint64_t>(sw::get(sw::PERF_OVERLAY_SCALE), 25, 400)) / 100.0f;
-    const float opacity = float(std::min<std::uint64_t>(sw::get(sw::PERF_OVERLAY_OPACITY), 100)) / 100.0f;
-    const unsigned position = unsigned(std::min<std::uint64_t>(sw::get(sw::PERF_OVERLAY_POSITION), 8));
+    const float scale = kBase * float(frame.extent.height) / 1440.0f * float(g_scale.load()) / 100.0f;
+    const float opacity = float(g_opacity.load()) / 100.0f;
+    const unsigned position = unsigned(g_position.load());
     const float S = scale, W = kWidth * S, pad = kPad * S, body = kBody * S, small = kSmall * S, big = kBig * S;
     const float row = body * 1.35f, rule = 7 * S;
     const float cap = frame_cap_ms();
@@ -724,6 +741,25 @@ void draw(const OverlayFrame& frame) {
         text(d, g_body, small * 1.05f, ImVec2(L, y), rgb(kFaint), hw.c_str());
         text(d, g_body, small * 1.05f, ImVec2(L, y + small * 1.35f), rgb(kFaint), g_footer.c_str());
     }
+}
+
+Settings settings() {
+    load_settings();
+    const Mode m = g_mode.load();
+    return {m == Mode::hidden ? 0 : m == Mode::compact ? 2 : 1, g_position.load(), g_scale.load(), g_opacity.load()};
+}
+
+void set_settings(const Settings& s) {
+    load_settings();
+    g_mode = s.mode == 0 ? Mode::hidden : s.mode == 2 ? Mode::compact : Mode::full;
+    g_position = std::clamp(s.position, 0, 8);
+    g_scale = std::clamp(s.scale, 25, 400);
+    g_opacity = std::clamp(s.opacity, 0, 100);
+    const char* mode = s.mode == 0 ? "\"off\"" : s.mode == 2 ? "\"compact\"" : "\"full\"";
+    bootytrap::settings_file::write_values("overlay", {{"mode", mode},
+                                                      {"position", std::to_string(g_position.load())},
+                                                      {"scale", std::to_string(g_scale.load())},
+                                                      {"opacity", std::to_string(g_opacity.load())}});
 }
 
 }  // namespace bootytrap::perf_overlay
