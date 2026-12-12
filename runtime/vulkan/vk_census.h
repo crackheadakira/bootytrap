@@ -153,6 +153,16 @@ inline void report_loop() {
                     done > last_done ? double(lat - last_lat) / 1e6 / double(done - last_done) : 0.0,
                     double(worst) / 1e6, (long long)(slow - last_slow));
             last_done = done, last_lat = lat, last_slow = slow;
+            {  // zlib file requests repeated (platform/dstorage.cpp note_zlib_repeat)
+                static std::int64_t was[4] = {};
+                const std::int64_t v[4] = {stats::named("ds.zlib.file_n").load(), stats::named("ds.zlib.repeat_n").load(),
+                                           stats::named("ds.zlib.file_bytes").load(),
+                                           stats::named("ds.zlib.repeat_bytes").load()};
+                BT_INFO("census", "dstorage zlib repeats over 10 s: %lld of %lld file requests, %.1f of %.1f MB inflated\n",
+                        (long long)(v[1] - was[1]), (long long)(v[0] - was[0]), double(v[3] - was[3]) / 1e6,
+                        double(v[2] - was[2]) / 1e6);
+                for (int i = 0; i < 4; ++i) was[i] = v[i];
+            }
             // per queue priority (low, normal, high, realtime), and the queue workers' waits
             static const char* const kPrio[] = {"low", "normal", "high", "realtime"};
             static std::int64_t last_pd[4] = {}, last_pl[4] = {}, last_drains = 0, last_dwait = 0, last_fwait = 0;

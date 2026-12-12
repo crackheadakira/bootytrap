@@ -1405,6 +1405,41 @@ private:
         return write_destination(e, blocks.data(), r.DestinationSize);
     }
 
+    // The census's zlib repeat figures: a file request whose (file, offset, size) came before, and its inflated bytes,
+    // to judge a cache of inflated results (aim hitches: bursts of zlib requests, tracy108)
+    static void note_zlib_repeat(const DSTORAGE_REQUEST& r) {
+        struct Key {
+            std::uintptr_t file;
+            std::uint64_t offset;
+            std::uint32_t size;
+            bool operator==(const Key&) const = default;
+        };
+        struct Hash {
+            std::size_t operator()(const Key& k) const {
+                return std::hash<std::uint64_t>()(k.offset * 0x9E3779B97F4A7C15ull ^ k.file ^ (std::uint64_t(k.size) << 40));
+            }
+        };
+        static std::mutex mutex;
+        static std::unordered_set<Key, Hash> seen;
+        static auto& n = bootytrap::stats::named("ds.zlib.file_n");
+        static auto& bytes = bootytrap::stats::named("ds.zlib.file_bytes");
+        static auto& rn = bootytrap::stats::named("ds.zlib.repeat_n");
+        static auto& rbytes = bootytrap::stats::named("ds.zlib.repeat_bytes");
+        n.fetch_add(1, std::memory_order_relaxed);
+        bytes.fetch_add(r.DestinationSize, std::memory_order_relaxed);
+        bool repeat = false;
+        {
+            std::lock_guard lock(mutex);
+            const Key k{reinterpret_cast<std::uintptr_t>(r.File), r.FileOffset, r.SourceSize};
+            if (seen.count(k)) repeat = true;
+            else if (seen.size() < 4'000'000) seen.insert(k);
+        }
+        if (repeat) {
+            rn.fetch_add(1, std::memory_order_relaxed);
+            rbytes.fetch_add(r.DestinationSize, std::memory_order_relaxed);
+        }
+    }
+
     HRESULT execute_zlib_request(const Entry& e, Preread* pre) {
         ZoneScopedN("dstorage zlib");
         const DSTORAGE_REQUEST& r = e.request;
@@ -1415,6 +1450,7 @@ private:
             return E_DSTORAGE_REQUEST_TOO_LARGE;
         if (pages ? !r.DestinationPageArray : !r.Destination) return E_INVALIDARG;
         if (r.DestinationSize == 0) return S_OK;
+        if (desc_.SourceType == DSTORAGE_REQUEST_SOURCE_FILE && r.File) note_zlib_repeat(r);
         Bytes packed;
         if (const HRESULT hr = read_source(e, packed, pre); FAILED(hr)) return hr;
         // A failed decode may write a partial result. Stage it so the title's destination
