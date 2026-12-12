@@ -5,6 +5,7 @@
 #include "diag/copy_ledger.h"
 #include "diag/submit_timeline.h"
 #include "diag/gpu_idle.h"
+#include "diag/tracy.h"
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -383,6 +384,7 @@ std::uint64_t DeviceState::stage_window() {
 }
 
 std::uint64_t DeviceState::flush_window(VkQueue queue) {
+    ZoneScopedN("flush_window");
     auto& vk = context->vk;
     bool hazard = false;  // set below: the page changes include a slot-31 remap the console idles the GPU for
     // `pages`: (VA, memory and offset) sorted by VA, one each (a map, or the vector below)

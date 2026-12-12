@@ -2,6 +2,7 @@
 #pragma once
 
 #include "diag/gpu_kinds.h"
+#include "diag/tracy_gpu.h"
 #include "vulkan/vulkan_device_functions.h"
 #include "vulkan/occlusion_resolve.h"
 #include "vulkan/sparse_tiles.h"
@@ -529,6 +530,12 @@ private:
     VulkanContext& context_;
     VkQueue queue_;
     QueueKind kind_ = QueueKind::direct;
+#if defined(TRACY_ENABLE)
+    // Tracy's GPU context for this queue (diag/tracy_gpu.h), made on its first recording; collects one at a time
+    tracy::VkCtx* tracy_ctx_ = nullptr;
+    bool tracy_tried_ = false;
+    std::mutex tracy_mutex_;
+#endif
     std::vector<LabelWrite> label_writes_;  // of the submission execute_now is making
     bool labels_signaled_ = false;          // a submission signalled labels: the holds are pumped (execute(), run())
     std::shared_ptr<LabelMemoryWrites> label_memory_ = std::make_shared<LabelMemoryWrites>();

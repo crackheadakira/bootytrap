@@ -111,6 +111,7 @@ struct VulkanDeviceInfo {
     bool sampler_filter_minmax = false;
     // VK_KHR_calibrated_timestamps or VK_EXT_calibrated_timestamps is enabled on `device` (QueueClock).
     bool calibrated_timestamps = false;
+    bool host_query_reset = false;  // hostQueryReset enabled: Tracy's host-calibrated GPU contexts (diag/tracy_gpu.h)
     // VK_EXT_conditional_rendering (with its conditionalRendering feature) is enabled: SetPredication works, and
     // buffers are created with VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT. Without it a predicated list is
     // rejected at ExecuteCommandLists.

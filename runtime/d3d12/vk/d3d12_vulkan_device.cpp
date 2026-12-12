@@ -9,6 +9,7 @@
 #include "vulkan/host_time_domain.h"
 #include "d3d12/vk/device.h"
 #include "os/thread.h"
+#include "diag/tracy_gpu.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -211,6 +212,10 @@ Device::Device(const VulkanDeviceInfo& info) {
                                                               info.conditional_rendering, info.ray_tracing,
                                                               info.xdxr_acceleration_structures &&
                                                                   info.buffer_device_address);
+#if defined(TRACY_ENABLE)
+    bootytrap::tracy_gpu::setup(info.instance, info.physical, info.device, info.get_instance_proc, get_device,
+                                info.host_query_reset, info.calibrated_timestamps);
+#endif
     bootytrap::memory_report::install(state_.context->vk.vkAllocateMemory, state_.context->vk.vkFreeMemory,
                                       state_.memory);
     if (sw::get(sw::ASYNC_SUBMIT)) {

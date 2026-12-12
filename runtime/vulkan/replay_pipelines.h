@@ -5,6 +5,7 @@
 #include "core/overlay_stats.h"
 #include "core/log.h"
 #include "core/switches.h"
+#include "diag/tracy.h"
 
 #include <atomic>
 #include <chrono>
@@ -80,6 +81,7 @@ struct DeferredCompile {
     std::atomic<bool> queued{false};
     std::atomic<bool> urgent_queued{false};
     std::string name;  // the shader's, for the state report of a batch held for it
+    std::string label;  // the FSPX program's name where it has one (Tracy's dispatch zones, diag/tracy_gpu.h)
     // Set once at startup: the compile pool's front (d3d12_vulkan_device.cpp), and the queue holds' pump, called when a
     // compile finishes so a batch held for it runs (VulkanQueue::execute)
     static inline void (*post)(std::function<void()>, bool urgent) = nullptr;
@@ -169,6 +171,7 @@ struct DeferredCompile {
         return pipeline;
     }
     VkPipeline wait() {
+        ZoneScopedN("compile wait");
         // DEBUG: how long replay waits for compiles (logged every 2 s while waits happen).
         struct WaitStats {
             std::atomic<std::uint64_t> waits{0}, waited_ns{0}, inline_runs{0}, inline_ns{0};

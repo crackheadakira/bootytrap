@@ -4,6 +4,7 @@
 #include "d3d12/com/com_internal.h"
 #include "os/clock.h"
 #include "vulkan/host_time_domain.h"
+#include "diag/tracy.h"
 
 namespace rt::d3d12 {
 
@@ -225,6 +226,7 @@ public:
     }
 
     void STDMETHODCALLTYPE ExecuteCommandLists(UINT count, ID3D12CommandList* const* lists) override {
+        ZoneScopedN("ExecuteCommandLists");
         constexpr auto method = "ID3D12CommandQueue::ExecuteCommandLists";
         const bootytrap::stats::SubmitTimer timed;
         bootytrap::stats::submit_thread.store(rt::os::thread_id(), std::memory_order_relaxed);

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "diag/gpu_kinds.h"
+#include "diag/tracy_gpu.h"
 #include "vulkan/replay_barriers.h"
 #include "vulkan/replay_pipelines.h"
 #include "vulkan/replay_functions.h"
@@ -242,6 +243,20 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                      !std::holds_alternative<Predication>(command))
                 kind = gpu_kinds::other;
             if (kind != gpu_kinds::kNone) gpu_kinds::mark(command_buffer, kind);
+        }
+        {  // Tracy's GPU zone per run of one kind of work (diag/tracy_gpu.h)
+            static thread_local std::uint8_t tracy_kind = 0xff;
+            static thread_local VkCommandBuffer tracy_cb = VK_NULL_HANDLE;
+            std::uint8_t kind = 0xff;
+            if (std::holds_alternative<Dispatch>(command)) kind = p.pipeline.gpu_kind;
+            else if (const auto* e = std::get_if<ExecuteIndirect>(&command))
+                kind = e->kind == IndirectKind::dispatch ? p.pipeline.gpu_kind : gpu_kinds::raster;
+            else if (std::holds_alternative<Draw>(command)) kind = gpu_kinds::raster;
+            if (kind != 0xff && (kind != tracy_kind || tracy_cb != command_buffer || i == 0)) {
+                tracy_gpu::kind(kind);
+                tracy_kind = kind;
+                tracy_cb = command_buffer;
+            }
         }
         if (next_query < prepared.queries.size() && prepared.queries[next_query].command == i) {
             emit_query(prepared, prepared.queries[next_query++], command_buffer, vk, predicate);
@@ -972,6 +987,7 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                 gpu_markers::table_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,
                                             std::uint32_t(i));
             if (!skip_dispatch(std::uintptr_t(dispatch->pipeline))) {
+                BT_TRACY_GPU_ZONE(p.pipeline.deferred ? p.pipeline.deferred->label.c_str() : "dispatch");
                 vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
                 if (gpu_markers::tree_readback)
                     gpu_markers::tree_readback(command_buffer, dispatch->pipeline, data.s);

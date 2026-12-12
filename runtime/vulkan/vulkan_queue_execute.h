@@ -418,6 +418,7 @@ inline ReplayResult VulkanQueue::stage_khr_instances(const ReplayFunctions& vk, 
 }
 
 inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const> lists) {
+    ZoneScopedN("execute_now");
     BT_SECTION("queue.execute_now (replay, record, submit)");
     const std::int64_t record_ns = submit_timeline::on() ? submit_timeline::now_ns() : 0;
     if (context_.is_device_lost()) return unsupported_because("the device is lost");
@@ -681,6 +682,28 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
         discard();
         return BOOTYTRAP_UNSUPPORTED();
     }
+#if defined(TRACY_ENABLE)
+    {  // Tracy's GPU zones for this command buffer (diag/tracy_gpu.h): earlier results in, this thread's context set
+        std::lock_guard lock(tracy_mutex_);
+        if (!tracy_tried_) {
+            tracy_tried_ = true;
+            static std::atomic<int> made{0};
+            const char* kinds[] = {"direct", "compute", "copy"};
+            char name[48];
+            std::snprintf(name, sizeof(name), "%s queue %d", kinds[int(kind_)], made.fetch_add(1));
+            tracy_ctx_ = tracy_gpu::make(name);
+        }
+        if (tracy_ctx_) TracyVkCollect(tracy_ctx_, command_buffer);
+    }
+    tracy_gpu::ctx = tracy_ctx_;
+    tracy_gpu::cmd = command_buffer;
+    struct TracyRecording {
+        ~TracyRecording() {
+            tracy_gpu::end_kinds();
+            tracy_gpu::ctx = nullptr;
+        }
+    } tracy_recording;
+#endif
     slot->timed = false;
     if (gpu_time_on() && context_.timestamp_period() > 0) {
         if (!slot->timing) {
@@ -832,7 +855,11 @@ inline ReplayResult VulkanQueue::execute_now(std::span<const CommandList* const>
     for (std::size_t i = 0; i < lists.size(); ++i) {
         const auto& list = prepared[i];
         gpu_markers::recording_queue = this;
-        emit(list, command_buffer, replay, &next_tracker, &open_labels);
+        {
+            BT_TRACY_GPU_ZONE("command list");
+            emit(list, command_buffer, replay, &next_tracker, &open_labels);
+            tracy_gpu::end_kinds();
+        }
         gpu_markers::recording_queue = nullptr;
         wrote_readback |= list.wrote_readback;
         readback_stages |= list.readback_src_stages;

@@ -54,6 +54,7 @@
 #include <thread>
 #include <vector>
 #include "core/log.h"
+#include "diag/tracy.h"
 
 namespace bootytrap {
 
@@ -935,6 +936,7 @@ private:
         // GPU-side collection (gpu_kinds.h, gpu_idle.h) follows
         const bool counting = perf_overlay::enabled() && (perf || perf_overlay::stats_on());
         gpu_kinds::active.store(counting, std::memory_order_relaxed);
+        FrameMark;
         if (counting) perf_overlay::update();
         if (debug || perf) {
             const OverlayDevice device{instance_, physical_, context_.device(), queue_family_, queue_,

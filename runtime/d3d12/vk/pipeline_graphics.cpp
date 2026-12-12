@@ -8,6 +8,7 @@
 #include "diag/pso_record.h"
 #include "os/clock.h"
 #include "diag/pso_feedback.h"
+#include "diag/tracy.h"
 
 namespace rt::d3d12 {
 namespace vkd {
@@ -1460,6 +1461,7 @@ VkPipeline PipelineState::format_variant(const std::vector<VkFormat>& colors, Vk
                       colours.empty() ? "-" : colours.c_str(), int(depth), unsigned(aspects), int(quad_mask), int(rect));
         bootytrap::pso_record::write(bootytrap::pso_record::File::variants, line);
     }
+    ZoneScopedN("format variant build");
     VkPipeline pipeline = build_formats(colors, depth, aspects, quad_mask, rect);
     if (!pipeline && rect) pipeline = build_formats(colors, depth, aspects, quad_mask);  // as triangles, noted
     if (!pipeline) log_once("a console pipeline could not be built for the bound formats; colour 0", int(colors.empty() ? 0 : colors[0]));

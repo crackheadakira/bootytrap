@@ -1895,6 +1895,30 @@ if(TARGET Vulkan::Headers)
     else()
       target_link_libraries(bootytrap_d3d12_com PUBLIC bootytrap_win32)
       target_link_libraries(bootytrap PRIVATE bootytrap_d3d12_com)
+      # Tracy (diag/tracy.h, diag/tracy_gpu.h): CPU and GPU zones, sent only while tracy-profiler is connected on
+      # localhost. The client release matches the profiler it talks to (protocol); its own sampling, context-switch
+      # tracing and code transfer stay off (no root, nothing in samply's way). The timer is CLOCK_MONOTONIC_RAW, the
+      # domain the GPU contexts calibrate against.
+      if(BOOTYTRAP_NATIVE)
+        option(BOOTYTRAP_TRACY "Tracy profiler zones (on demand: inert until tracy-profiler connects)" ON)
+        if(BOOTYTRAP_TRACY)
+          FetchContent_Declare(bootytrap_tracy
+            URL https://github.com/wolfpld/tracy/archive/refs/tags/v0.15.0.tar.gz
+            URL_HASH SHA256=3d57da54aa67d7875da1e8fecd0bd5957675cef73c27dd52bffb6ab8d290a5e6
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+            SOURCE_SUBDIR no-cmake)
+          FetchContent_MakeAvailable(bootytrap_tracy)
+          add_library(bootytrap_tracy STATIC ${bootytrap_tracy_SOURCE_DIR}/public/TracyClient.cpp)
+          target_include_directories(bootytrap_tracy SYSTEM PUBLIC ${bootytrap_tracy_SOURCE_DIR}/public)
+          target_compile_definitions(bootytrap_tracy PUBLIC TRACY_ENABLE TRACY_ON_DEMAND TRACY_ONLY_LOCALHOST
+                                     TRACY_NO_SAMPLING TRACY_NO_SYSTEM_TRACING TRACY_NO_CONTEXT_SWITCH
+                                     TRACY_NO_CODE_TRANSFER TRACY_NO_FRAME_IMAGE TRACY_TIMER_FALLBACK)
+          target_compile_options(bootytrap_tracy PRIVATE -w)
+          find_package(Threads REQUIRED)
+          target_link_libraries(bootytrap_tracy PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+          target_link_libraries(bootytrap_d3d12_com PUBLIC bootytrap_tracy)
+        endif()
+      endif()
       target_compile_definitions(bootytrap PRIVATE BOOTYTRAP_VULKAN_DEVICE)
       target_sources(bootytrap PRIVATE core/title_device.cpp)
       # The title hooks reach the layer's internals (diag/bvh_probe.h), which name the generated COM stubs
