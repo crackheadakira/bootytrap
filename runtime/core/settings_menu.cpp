@@ -725,6 +725,8 @@ std::uint64_t RT_CALLBACK walk_hook(void* context, void** reference) {
 }
 
 using ValueChanged = void(RT_CALLBACK*)(std::uint8_t* page, void* value);
+// settings_page_after_change_a(page): every row of the page refreshes (re-reads its value, index and count)
+constexpr std::uint32_t kPageRefreshRowsRva = 0x23ACC70;
 ValueChanged g_value_changed = nullptr;
 
 // The picker's value changed: its mode goes into the edited block's resolution, and the page goes on as for a change
@@ -781,10 +783,14 @@ void RT_CALLBACK value_changed_hook(std::uint8_t* page, void* value) {
         value = &member;
         break;
     }
-    // a setting of ours: to the overlay at once (and settings.toml's [overlay]), nothing in the title's block
+    // a setting of ours: to the overlay at once (and settings.toml's [overlay]), nothing in the title's block. The
+    // rows republish their value, index and count only when the page refreshes them, which the title's change handler
+    // ends with: settings_page_after_change_a (each row's refresh, vtable +0x48), not the handler's marking of a
+    // change (test88: the stepper kept "2 / 3" while its name changed)
     for (const Place& place : kPlaces)
-        if (place.store && value == place.store) {
+        if (place.store && (value == place.store || value == &g_choice_rows[std::size_t(&place - kPlaces)].value)) {
             bootytrap::perf_overlay::set_settings({g_overlay[0], g_overlay[1], g_overlay[2], g_overlay[3]});
+            reinterpret_cast<void(RT_CALLBACK*)(std::uint8_t*)>(g_base + kPageRefreshRowsRva)(page);
             return;
         }
     g_value_changed(page, value);
