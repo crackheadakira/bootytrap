@@ -671,6 +671,7 @@ void inject_rows(void* context, void** reference, AttrObject** description, cons
     struct Synthetic {
         alignas(16) std::uint8_t member[0x40];
         alignas(16) std::uint8_t description[0x60];
+        bool made = false;
     };
     static Synthetic synthetic[std::size(kPlaces)];
     // the overlay's settings as they are now (F2 may have changed its mode since the last time)
@@ -680,10 +681,18 @@ void inject_rows(void* context, void** reference, AttrObject** description, cons
         const Place& p = kPlaces[i];
         if (!p.store || p.tab == kHidden) continue;
         Synthetic& m = synthetic[i];
-        std::memcpy(m.member, reference[0], sizeof(m.member));
-        std::memcpy(m.description, description, sizeof(m.description));
-        // the description's first qword is its attribute object (the member's own, which place_row keeps behind ours)
-        *reinterpret_cast<void**>(m.member + 8) = m.description;
+        // made once and kept: keep_range finds a description's range object by its address and installs it only the
+        // first time, so a copy made again would lose ours (test87: the rows took the frame rate limit's range)
+        if (!m.made) {
+            m.made = true;
+            std::memcpy(m.member, reference[0], sizeof(m.member));
+            std::memcpy(m.description, description, sizeof(m.description));
+            // the description's first qword is its attribute object: the title's own, not a range object of ours
+            // that keep_range put in front of the frame rate limit's
+            auto*& first = *reinterpret_cast<AttrObject**>(m.description);
+            if (first && first->vtable == &kRangeVtable) first = reinterpret_cast<RangeObject*>(first)->original;
+            *reinterpret_cast<void**>(m.member + 8) = m.description;
+        }
         void* ref[3] = {m.member, reference[1], p.store};
         place_row(context, ref, &p, reinterpret_cast<AttrObject**>(m.description), block);
     }
