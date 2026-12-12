@@ -10,12 +10,9 @@ if ! command -v cargo >/dev/null 2>&1; then
     echo "launcher.sh: cargo is not installed (https://rustup.rs)" >&2
     exit 1
 fi
-# cargo checks what changed: a second or so when nothing did
-if [ ! -x "$bin" ]; then
-    echo "launcher.sh: building the launcher (first run: a few minutes)..." >&2
-fi
-if ! log=$(cargo build --release --quiet --manifest-path "$manifest" -p launcher-gtk 2>&1); then
-    printf '%s\n' "$log" >&2
+# cargo checks what changed: a second or so when nothing did. Its progress stays visible: a first build (or one after
+# the environment changed) compiles GTK's bindings for a few minutes, and with the output hidden that looked like a hang
+if ! cargo build --release --manifest-path "$manifest" -p launcher-gtk; then
     echo "launcher.sh: the launcher did not build" >&2
     exit 1
 fi
