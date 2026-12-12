@@ -335,7 +335,320 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             },
             command);
 
-        if (const auto* transition = std::get_if<TransitionBarrier>(&command)) {
+        // The common commands first: draws (direct and indirect), indirect dispatches and dispatches are most of a
+        // list, and each one used to fail every other type test below first (test104: ~20% of the submission thread)
+        if (const Draw* draw = detail::draw_state(command)) {
+            const detail::PreparedDraw& d = prepared.draws[p.draw];
+            constexpr VkAccessFlags color_access =
+                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            constexpr VkAccessFlags depth_access =
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            constexpr VkPipelineStageFlags depth_stages =
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            const GraphicsPipeline& graphics = *d.graphics;
+            // A console pipeline is built for the target it draws to (format_variant), so the target's aspects count:
+            // its description names a placeholder D32S8, and a D16 shadow map bound as a stencil attachment too was
+            // never written (sp275-sp279: shadow maps and depth passes kept their clear values)
+            const VkImageAspectFlags depth_aspects =
+                graphics.formats_from_targets ? d.depth.binding.aspects : graphics.depth_aspects;
+            const bool depth_on = d.depth.id && (depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT);
+            const bool stencil_on = d.depth.id && (depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
+            bool same_scope = batch_draws && open.active && open.color_count == d.colors.size() &&
+                              open.depth == (d.depth.id ? d.depth.view : VK_NULL_HANDLE) &&
+                              open.depth_on == depth_on && open.stencil_on == stencil_on &&
+                              open.area.width == d.area.width && open.area.height == d.area.height &&
+                              open.layers == d.layers;
+            for (std::size_t slot = 0; same_scope && slot < d.colors.size(); ++slot)
+                same_scope = open.colors[slot] == (d.colors[slot].id ? d.colors[slot].view : VK_NULL_HANDLE);
+            if (!same_scope) close_scope();
+            std::array<VkRenderingAttachmentInfo, detail::max_render_targets> colors;
+            colors.fill({VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO});
+            for (std::size_t slot = 0; slot < d.colors.size(); ++slot) {
+                const auto& a = d.colors[slot];
+                if (!a.id) continue;  // an unbound slot: no image view, writes are dropped
+                const VkImageLayout layout = image_layout(a.binding, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                if (!same_scope)
+                    detail::to_attachment(vk, command_buffer, a, layout, color_access,
+                                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, tracker, separate);
+                colors[slot].imageView = a.view;
+                colors[slot].imageLayout = layout;
+                colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                colors[slot].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            }
+            VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            if (d.depth.id) {
+                const VkImageLayout layout = image_layout(d.depth.binding, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+                if (!same_scope)
+                    detail::to_attachment(vk, command_buffer, d.depth, layout, depth_access, depth_stages, tracker,
+                                          separate);
+                depth.imageView = d.depth.view;
+                depth.imageLayout = layout;
+                depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            }
+            VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            rendering.renderArea = {{0, 0}, d.area};
+            rendering.layerCount = d.layers;  // array views: SV_RenderTargetArrayIndex picks the layer
+            rendering.colorAttachmentCount = std::uint32_t(d.colors.size());
+            rendering.pColorAttachments = colors.data();
+            if (depth_on) rendering.pDepthAttachment = &depth;
+            if (stencil_on) rendering.pStencilAttachment = &depth;
+            const std::uint64_t capture_address =
+                gpu_markers::draw_probe
+                    ? gpu_markers::draw_probe(command_buffer, std::uintptr_t(draw->pipeline), draw->user_data.data())
+                    : 0;
+            const auto* stat_indirect = std::get_if<ExecuteIndirect>(&command);
+            const std::uint32_t stat_slot =
+                gpu_markers::draw_stat_pool && !prepared.statistics_segment_count && vk.begin_query && vk.end_query
+                    ? gpu_markers::draw_stats_reset(command_buffer, vk.reset_query_pool, std::uintptr_t(draw->pipeline),
+                                                    stat_indirect ? stat_indirect->kind == IndirectKind::dispatch_mesh
+                                                                  : draw->mesh)
+                    : gpu_markers::kDrawStatSlots;
+            // An indirect mesh draw's group counts (its draw count when counted) for the hang report, copied before
+            // the render pass opens (no copies inside one)
+            if (!same_scope && stat_indirect && stat_indirect->kind == IndirectKind::dispatch_mesh)
+                gpu_markers::capture_args(
+                    command_buffer, stat_indirect->count_buffer ? p.source.buffer : p.binding.buffer,
+                    stat_indirect->count_buffer ? p.source.buffer_offset + stat_indirect->count_offset
+                                                : p.binding.buffer_offset + stat_indirect->argument_offset,
+                    marker_slot, std::uint32_t(i));
+            if (!same_scope) {
+                vk.begin_rendering(command_buffer, &rendering);
+                if (batch_draws) {
+                    open.active = true;
+                    open.color_count = d.colors.size();
+                    for (std::size_t slot = 0; slot < d.colors.size(); ++slot)
+                        open.colors[slot] = d.colors[slot].id ? d.colors[slot].view : VK_NULL_HANDLE;
+                    open.depth = d.depth.id ? d.depth.view : VK_NULL_HANDLE;
+                    open.depth_on = depth_on;
+                    open.stencil_on = stencil_on;
+                    open.area = d.area;
+                    open.layers = d.layers;
+                }
+            }
+            if (stat_slot < gpu_markers::kDrawStatSlots)
+                vk.begin_query(command_buffer, gpu_markers::draw_stat_pool, stat_slot, 0);
+
+            ShaderUserData data{};
+            std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
+            data.heap_base = vk.heap_base;
+            data.code_base = graphics.code_base;
+            // BOOTYTRAP_MESH_CAPTURE: the address in slots 30-31; other mesh draws get 0 there, so a capture-built mesh
+            // shader writes nothing (the slots also carry the quad sample mask, ~0 by default: sp300 faulted on it)
+            const bool mesh = stat_indirect ? stat_indirect->kind == IndirectKind::dispatch_mesh : draw->mesh;
+            if (capture_address || (mesh && gpu_markers::draw_probe)) {
+                data.s[30] = std::uint32_t(capture_address);
+                data.s[31] = std::uint32_t(capture_address >> 32);
+            }
+            vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
+            if (graphics.bindless_set) {
+                const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
+                vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.layout, 0, 1,
+                                        &set0, 0, nullptr);
+            }
+            vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, kUserDataBytes, &data);
+            // Translated vertex shaders write D3D clip coordinates (y up); a negative-height viewport keeps the
+            // image upright, and winding as D3D12 sees it.
+            const Viewport& v = draw->viewport;
+            const VkViewport viewport{v.x, v.y + v.height, v.width, -v.height, v.min_depth, v.max_depth};
+            if (dynamic.viewport(viewport)) vk.set_viewport(command_buffer, 0, 1, &viewport);
+            const Rect& s = draw->scissor;
+            const VkRect2D scissor{{std::max(0, s.left), std::max(0, s.top)},
+                                   {std::uint32_t(std::max(0, s.right - std::max(0, s.left))),
+                                    std::uint32_t(std::max(0, s.bottom - std::max(0, s.top)))}};
+            if (dynamic.scissor(scissor)) vk.set_scissor(command_buffer, 0, 1, &scissor);
+            // A mesh pipeline has no input assembly: its topology comes from the shader, and neither the topology
+            // nor primitive restart is dynamic state there (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065).
+            // Binding it leaves both undefined for the next draw.
+            if (!draw->mesh) {
+                const VkPrimitiveTopology topology = detail::vulkan_topology(draw->topology);
+                const bool restart = draw->indexed && detail::strip_topology(topology) &&
+                                     ((graphics.strip_cut == 1 && d.index_type == VK_INDEX_TYPE_UINT16) ||
+                                      (graphics.strip_cut == 2 && d.index_type == VK_INDEX_TYPE_UINT32));
+                if (dynamic.topology(topology)) vk.set_primitive_topology(command_buffer, topology);
+                if (dynamic.restart(restart)) vk.set_primitive_restart_enable(command_buffer, restart ? VK_TRUE : VK_FALSE);
+            } else {
+                dynamic.forget_input_assembly();
+            }
+            const std::uint32_t stencil_front = graphics.xbox_stencil_reference_override
+                                                     ? graphics.xbox_stencil_reference_front
+                                                     : draw->stencil_front;
+            const std::uint32_t stencil_back = graphics.xbox_stencil_reference_override
+                                                    ? graphics.xbox_stencil_reference_back
+                                                    : draw->stencil_back;
+            if (dynamic.stencil(stencil_front, stencil_back)) {
+                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_FRONT_BIT, stencil_front);
+                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_BACK_BIT, stencil_back);
+            }
+            // Depth bounds are dynamic only in pipelines that test them: any other pipeline leaves them undefined
+            if (graphics.depth_bounds && vk.set_depth_bounds) {
+                if (dynamic.depth_bounds(draw->depth_bounds[0], draw->depth_bounds[1]))
+                    vk.set_depth_bounds(command_buffer, draw->depth_bounds[0], draw->depth_bounds[1]);
+            } else {
+                dynamic.forget_depth_bounds();
+            }
+            if (dynamic.blend(draw->blend_factor.data())) vk.set_blend_constants(command_buffer, draw->blend_factor.data());
+            for (std::uint32_t slot = 0; slot < d.vertex_buffers.size(); ++slot) {
+                if (!d.vertex_buffers[slot]) continue;
+                vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
+                                        &d.vertex_sizes[slot], &d.vertex_strides[slot]);
+            }
+            if (const auto* ind = std::get_if<ExecuteIndirect>(&command)) {
+                const VkDeviceSize arguments = p.binding.buffer_offset + ind->argument_offset;
+                const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;
+                bootytrap::stats::indirect_draws.hit();
+                if (ind->kind == IndirectKind::draw_indexed)
+                    vk.bind_index_buffer(command_buffer, d.index_buffer, d.index_offset, d.index_type);
+                if (ind->count_buffer) {
+                    if (ind->kind == IndirectKind::draw)
+                        vk.draw_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer, count,
+                                               ind->max_count, ind->stride);
+                    else if (ind->kind == IndirectKind::draw_indexed)
+                        vk.draw_indexed_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
+                                                       count, ind->max_count, ind->stride);
+                    else
+                        vk.draw_mesh_tasks_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
+                                                          count, ind->max_count, ind->stride);
+                } else if (ind->kind == IndirectKind::draw) {
+                    vk.draw_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
+                } else if (ind->kind == IndirectKind::draw_indexed) {
+                    vk.draw_indexed_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
+                } else {
+                    vk.draw_mesh_tasks_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count,
+                                                ind->stride);
+                }
+            } else if (draw->mesh) {
+                bootytrap::stats::mesh_draws.hit();
+                vk.draw_mesh_tasks(command_buffer, draw->count, draw->instances, draw->first);
+            } else if (draw->indexed) {
+                vk.bind_index_buffer(command_buffer, d.index_buffer, d.index_offset, d.index_type);
+                bootytrap::stats::draws.hit();
+                vk.draw_indexed(command_buffer, draw->count, draw->instances, draw->first, draw->base_vertex,
+                                draw->first_instance);
+            } else {
+                bootytrap::stats::draws.hit();
+                vk.draw(command_buffer, draw->count, draw->instances, draw->first, draw->first_instance);
+            }
+            if (stat_slot < gpu_markers::kDrawStatSlots)
+                vk.end_query(command_buffer, gpu_markers::draw_stat_pool, stat_slot);
+            if (!batch_draws) vk.end_rendering(command_buffer);
+            if (const auto* ind = std::get_if<ExecuteIndirect>(&command); ind && gpu_markers::draw_arg_words)
+                gpu_markers::capture_draw_args(command_buffer, p.binding.buffer,
+                                               p.binding.buffer_offset + ind->argument_offset,
+                                               ind->count_buffer ? p.source.buffer : VK_NULL_HANDLE,
+                                               p.source.buffer_offset + ind->count_offset,
+                                               std::uintptr_t(draw->pipeline), ind->kind == IndirectKind::dispatch_mesh);
+        } else if (const auto* ind = std::get_if<ExecuteIndirect>(&command);
+                   ind && (ind->kind == IndirectKind::dispatch || !ind->draw)) {
+            const VkDeviceSize arguments = p.binding.buffer_offset + ind->argument_offset;
+            if (ind->count_buffer && ind->kind != IndirectKind::dispatch) {
+                const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;
+                if (ind->kind == IndirectKind::draw) {
+                    bootytrap::stats::indirect_draws.hit();
+                    vk.draw_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
+                                           count, ind->max_count, ind->stride);
+                } else if (ind->kind == IndirectKind::draw_indexed) {
+                    bootytrap::stats::indirect_draws.hit();
+                    vk.draw_indexed_indirect_count(command_buffer, p.binding.buffer, arguments,
+                                                   p.source.buffer, count, ind->max_count, ind->stride);
+                } else if (ind->kind == IndirectKind::dispatch_mesh) {
+                    bootytrap::stats::indirect_draws.hit();
+                    vk.draw_mesh_tasks_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
+                                                      count, ind->max_count, ind->stride);
+                }
+            } else {
+                if (ind->kind == IndirectKind::draw) {
+                    bootytrap::stats::indirect_draws.hit();
+                    vk.draw_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
+                } else if (ind->kind == IndirectKind::draw_indexed) {
+                    bootytrap::stats::indirect_draws.hit();
+                    vk.draw_indexed_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
+                } else if (ind->kind == IndirectKind::dispatch_mesh) {
+                    bootytrap::stats::indirect_draws.hit();
+                    vk.draw_mesh_tasks_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count,
+                                                ind->stride);
+                } else if (ind->kind == IndirectKind::dispatch) {
+                    if (ind->count_buffer) {
+                        // No D3D12 query must count this internal compute pass as an application dispatch.
+                        end_statistics();
+                        vk.emit_counted_dispatch(command_buffer, p.counted_dispatch);
+                        begin_statistics();
+                    }
+                    if (ind->pipeline) {
+                        ShaderUserData data{};
+                        std::copy(ind->user_data.begin(), ind->user_data.end(), data.s);
+                        data.heap_base = vk.heap_base;
+                        data.code_base = p.pipeline.code_base;
+                        vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.pipeline);
+                        if (p.pipeline.bindless_set) {
+                            const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
+                            vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0,
+                                                    1, &set0, 0, nullptr);
+                        }
+                        vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                          p.pipeline.push_bytes, &data);
+                        submit_stall::dispatched(std::uintptr_t(ind->pipeline), data.s);
+                        if (gpu_markers::bvh_snapshot)
+                            gpu_markers::bvh_snapshot(command_buffer, std::uintptr_t(ind->pipeline), data.s, marker_slot,
+                                                      std::uint32_t(i));
+                        if (gpu_markers::table_snapshot)
+                            gpu_markers::table_snapshot(command_buffer, std::uintptr_t(ind->pipeline), data.s,
+                                                        marker_slot, std::uint32_t(i));
+                    }
+                    const std::uint32_t copied = gpu_markers::capture_args(
+                        command_buffer, ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
+                        ind->count_buffer ? p.counted_dispatch.offset : arguments, marker_slot, std::uint32_t(i));
+                    static auto& via_copy = bootytrap::stats::named("indirect.dispatch_from_copy");
+                    static auto& counted = bootytrap::stats::named("indirect.dispatch_counted");
+                    static auto& several = bootytrap::stats::named("indirect.dispatch_several");
+                    if (ind->count_buffer) counted.fetch_add(1, std::memory_order_relaxed);
+                    else if (ind->max_count > 1) several.fetch_add(1, std::memory_order_relaxed);
+                    if (gpu_markers::args_copy_on() && copied < gpu_markers::kArgSlots && !ind->count_buffer &&
+                        ind->max_count == 1 && !skip_dispatch(std::uintptr_t(ind->pipeline))) {
+                        via_copy.fetch_add(1, std::memory_order_relaxed);
+                        bootytrap::stats::indirect_dispatches.hit();
+                        gpu_markers::args_ready(command_buffer);
+                        vk.dispatch_indirect(command_buffer, gpu_markers::arg_buffer, VkDeviceSize(copied) * 16);
+                    } else {
+                        for (std::uint32_t k = 0; k < ind->max_count && !skip_dispatch(std::uintptr_t(ind->pipeline));
+                             ++k) {
+                            bootytrap::stats::indirect_dispatches.hit();
+                            vk.dispatch_indirect(command_buffer,
+                                ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
+                                (ind->count_buffer ? p.counted_dispatch.offset + VkDeviceSize(k) * 12
+                                                   : arguments + VkDeviceSize(k) * ind->stride));
+                        }
+                    }
+                }
+            }
+        } else if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
+            ShaderUserData data{};
+            std::copy(dispatch->user_data.begin(), dispatch->user_data.end(), data.s);
+            data.heap_base = vk.heap_base;
+            data.code_base = p.pipeline.code_base;
+            std::copy(dispatch->thread_limit.begin(), dispatch->thread_limit.end(), data.thread_limit);
+            vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.pipeline);
+            if (p.pipeline.bindless_set) {
+                const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
+                vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0, 1,
+                                        &set0, 0, nullptr);
+            }
+            vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.pipeline.push_bytes,
+                              &data);
+            submit_stall::dispatched(std::uintptr_t(dispatch->pipeline), data.s);
+            bootytrap::stats::dispatches.hit();
+            if (gpu_markers::bvh_snapshot)
+                gpu_markers::bvh_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,
+                                          std::uint32_t(i));
+            if (gpu_markers::table_snapshot)
+                gpu_markers::table_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,
+                                            std::uint32_t(i));
+            if (!skip_dispatch(std::uintptr_t(dispatch->pipeline))) {
+                vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
+                if (gpu_markers::tree_readback)
+                    gpu_markers::tree_readback(command_buffer, dispatch->pipeline, data.s);
+            }
+        } else if (const auto* transition = std::get_if<TransitionBarrier>(&command)) {
             const VulkanAccess from = vulkan_access(transition->before, p.binding.presentable, predicates);
             const VulkanAccess to = vulkan_access(transition->after, p.binding.presentable, predicates);
             if (!p.binding.image) {
@@ -832,89 +1145,6 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                                    VK_PIPELINE_STAGE_TRANSFER_BIT);
             vk.copy_buffer(command_buffer, p.source.buffer, p.binding.buffer, 1, p.buffer_copies.data());
-        } else if (const auto* ind = std::get_if<ExecuteIndirect>(&command);
-                   ind && (ind->kind == IndirectKind::dispatch || !ind->draw)) {
-            const VkDeviceSize arguments = p.binding.buffer_offset + ind->argument_offset;
-            if (ind->count_buffer && ind->kind != IndirectKind::dispatch) {
-                const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;
-                if (ind->kind == IndirectKind::draw) {
-                    bootytrap::stats::indirect_draws.hit();
-                    vk.draw_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
-                                           count, ind->max_count, ind->stride);
-                } else if (ind->kind == IndirectKind::draw_indexed) {
-                    bootytrap::stats::indirect_draws.hit();
-                    vk.draw_indexed_indirect_count(command_buffer, p.binding.buffer, arguments,
-                                                   p.source.buffer, count, ind->max_count, ind->stride);
-                } else if (ind->kind == IndirectKind::dispatch_mesh) {
-                    bootytrap::stats::indirect_draws.hit();
-                    vk.draw_mesh_tasks_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
-                                                      count, ind->max_count, ind->stride);
-                }
-            } else {
-                if (ind->kind == IndirectKind::draw) {
-                    bootytrap::stats::indirect_draws.hit();
-                    vk.draw_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
-                } else if (ind->kind == IndirectKind::draw_indexed) {
-                    bootytrap::stats::indirect_draws.hit();
-                    vk.draw_indexed_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
-                } else if (ind->kind == IndirectKind::dispatch_mesh) {
-                    bootytrap::stats::indirect_draws.hit();
-                    vk.draw_mesh_tasks_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count,
-                                                ind->stride);
-                } else if (ind->kind == IndirectKind::dispatch) {
-                    if (ind->count_buffer) {
-                        // No D3D12 query must count this internal compute pass as an application dispatch.
-                        end_statistics();
-                        vk.emit_counted_dispatch(command_buffer, p.counted_dispatch);
-                        begin_statistics();
-                    }
-                    if (ind->pipeline) {
-                        ShaderUserData data{};
-                        std::copy(ind->user_data.begin(), ind->user_data.end(), data.s);
-                        data.heap_base = vk.heap_base;
-                        data.code_base = p.pipeline.code_base;
-                        vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.pipeline);
-                        if (p.pipeline.bindless_set) {
-                            const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
-                            vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0,
-                                                    1, &set0, 0, nullptr);
-                        }
-                        vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                          p.pipeline.push_bytes, &data);
-                        submit_stall::dispatched(std::uintptr_t(ind->pipeline), data.s);
-                        if (gpu_markers::bvh_snapshot)
-                            gpu_markers::bvh_snapshot(command_buffer, std::uintptr_t(ind->pipeline), data.s, marker_slot,
-                                                      std::uint32_t(i));
-                        if (gpu_markers::table_snapshot)
-                            gpu_markers::table_snapshot(command_buffer, std::uintptr_t(ind->pipeline), data.s,
-                                                        marker_slot, std::uint32_t(i));
-                    }
-                    const std::uint32_t copied = gpu_markers::capture_args(
-                        command_buffer, ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
-                        ind->count_buffer ? p.counted_dispatch.offset : arguments, marker_slot, std::uint32_t(i));
-                    static auto& via_copy = bootytrap::stats::named("indirect.dispatch_from_copy");
-                    static auto& counted = bootytrap::stats::named("indirect.dispatch_counted");
-                    static auto& several = bootytrap::stats::named("indirect.dispatch_several");
-                    if (ind->count_buffer) counted.fetch_add(1, std::memory_order_relaxed);
-                    else if (ind->max_count > 1) several.fetch_add(1, std::memory_order_relaxed);
-                    if (gpu_markers::args_copy_on() && copied < gpu_markers::kArgSlots && !ind->count_buffer &&
-                        ind->max_count == 1 && !skip_dispatch(std::uintptr_t(ind->pipeline))) {
-                        via_copy.fetch_add(1, std::memory_order_relaxed);
-                        bootytrap::stats::indirect_dispatches.hit();
-                        gpu_markers::args_ready(command_buffer);
-                        vk.dispatch_indirect(command_buffer, gpu_markers::arg_buffer, VkDeviceSize(copied) * 16);
-                    } else {
-                        for (std::uint32_t k = 0; k < ind->max_count && !skip_dispatch(std::uintptr_t(ind->pipeline));
-                             ++k) {
-                            bootytrap::stats::indirect_dispatches.hit();
-                            vk.dispatch_indirect(command_buffer,
-                                ind->count_buffer ? p.counted_dispatch.indirect : p.binding.buffer,
-                                (ind->count_buffer ? p.counted_dispatch.offset + VkDeviceSize(k) * 12
-                                                   : arguments + VkDeviceSize(k) * ind->stride));
-                        }
-                    }
-                }
-            }
         } else if (const auto* xdxr_build = std::get_if<BuildAccelerationStructure>(&command);
                    xdxr_build && vk.xdxr_record) {
             vk.xdxr_record(command_buffer, *xdxr_build);
@@ -993,234 +1223,6 @@ inline void emit(const PreparedList& prepared, VkCommandBuffer command_buffer, c
             info.scratchData.deviceAddress = addr(build->scratch_va);
             const VkAccelerationStructureBuildRangeInfoKHR* range_ptr = ranges.data();
             vk.build_acceleration_structures(command_buffer, 1, &info, &range_ptr);
-        } else if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
-            ShaderUserData data{};
-            std::copy(dispatch->user_data.begin(), dispatch->user_data.end(), data.s);
-            data.heap_base = vk.heap_base;
-            data.code_base = p.pipeline.code_base;
-            std::copy(dispatch->thread_limit.begin(), dispatch->thread_limit.end(), data.thread_limit);
-            vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.pipeline);
-            if (p.pipeline.bindless_set) {
-                const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : p.pipeline.bindless_set;
-                vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline.layout, 0, 1,
-                                        &set0, 0, nullptr);
-            }
-            vk.push_constants(command_buffer, p.pipeline.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.pipeline.push_bytes,
-                              &data);
-            submit_stall::dispatched(std::uintptr_t(dispatch->pipeline), data.s);
-            bootytrap::stats::dispatches.hit();
-            if (gpu_markers::bvh_snapshot)
-                gpu_markers::bvh_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,
-                                          std::uint32_t(i));
-            if (gpu_markers::table_snapshot)
-                gpu_markers::table_snapshot(command_buffer, std::uintptr_t(dispatch->pipeline), data.s, marker_slot,
-                                            std::uint32_t(i));
-            if (!skip_dispatch(std::uintptr_t(dispatch->pipeline))) {
-                vk.dispatch(command_buffer, dispatch->x, dispatch->y, dispatch->z);
-                if (gpu_markers::tree_readback)
-                    gpu_markers::tree_readback(command_buffer, dispatch->pipeline, data.s);
-            }
-        } else if (const Draw* draw = detail::draw_state(command)) {
-            const detail::PreparedDraw& d = prepared.draws[p.draw];
-            constexpr VkAccessFlags color_access =
-                VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            constexpr VkAccessFlags depth_access =
-                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            constexpr VkPipelineStageFlags depth_stages =
-                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-            const GraphicsPipeline& graphics = *d.graphics;
-            // A console pipeline is built for the target it draws to (format_variant), so the target's aspects count:
-            // its description names a placeholder D32S8, and a D16 shadow map bound as a stencil attachment too was
-            // never written (sp275-sp279: shadow maps and depth passes kept their clear values)
-            const VkImageAspectFlags depth_aspects =
-                graphics.formats_from_targets ? d.depth.binding.aspects : graphics.depth_aspects;
-            const bool depth_on = d.depth.id && (depth_aspects & VK_IMAGE_ASPECT_DEPTH_BIT);
-            const bool stencil_on = d.depth.id && (depth_aspects & VK_IMAGE_ASPECT_STENCIL_BIT);
-            bool same_scope = batch_draws && open.active && open.color_count == d.colors.size() &&
-                              open.depth == (d.depth.id ? d.depth.view : VK_NULL_HANDLE) &&
-                              open.depth_on == depth_on && open.stencil_on == stencil_on &&
-                              open.area.width == d.area.width && open.area.height == d.area.height &&
-                              open.layers == d.layers;
-            for (std::size_t slot = 0; same_scope && slot < d.colors.size(); ++slot)
-                same_scope = open.colors[slot] == (d.colors[slot].id ? d.colors[slot].view : VK_NULL_HANDLE);
-            if (!same_scope) close_scope();
-            std::array<VkRenderingAttachmentInfo, detail::max_render_targets> colors;
-            colors.fill({VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO});
-            for (std::size_t slot = 0; slot < d.colors.size(); ++slot) {
-                const auto& a = d.colors[slot];
-                if (!a.id) continue;  // an unbound slot: no image view, writes are dropped
-                const VkImageLayout layout = image_layout(a.binding, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-                if (!same_scope)
-                    detail::to_attachment(vk, command_buffer, a, layout, color_access,
-                                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, tracker, separate);
-                colors[slot].imageView = a.view;
-                colors[slot].imageLayout = layout;
-                colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                colors[slot].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            }
-            VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-            if (d.depth.id) {
-                const VkImageLayout layout = image_layout(d.depth.binding, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-                if (!same_scope)
-                    detail::to_attachment(vk, command_buffer, d.depth, layout, depth_access, depth_stages, tracker,
-                                          separate);
-                depth.imageView = d.depth.view;
-                depth.imageLayout = layout;
-                depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-                depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            }
-            VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-            rendering.renderArea = {{0, 0}, d.area};
-            rendering.layerCount = d.layers;  // array views: SV_RenderTargetArrayIndex picks the layer
-            rendering.colorAttachmentCount = std::uint32_t(d.colors.size());
-            rendering.pColorAttachments = colors.data();
-            if (depth_on) rendering.pDepthAttachment = &depth;
-            if (stencil_on) rendering.pStencilAttachment = &depth;
-            const std::uint64_t capture_address =
-                gpu_markers::draw_probe
-                    ? gpu_markers::draw_probe(command_buffer, std::uintptr_t(draw->pipeline), draw->user_data.data())
-                    : 0;
-            const auto* stat_indirect = std::get_if<ExecuteIndirect>(&command);
-            const std::uint32_t stat_slot =
-                gpu_markers::draw_stat_pool && !prepared.statistics_segment_count && vk.begin_query && vk.end_query
-                    ? gpu_markers::draw_stats_reset(command_buffer, vk.reset_query_pool, std::uintptr_t(draw->pipeline),
-                                                    stat_indirect ? stat_indirect->kind == IndirectKind::dispatch_mesh
-                                                                  : draw->mesh)
-                    : gpu_markers::kDrawStatSlots;
-            // An indirect mesh draw's group counts (its draw count when counted) for the hang report, copied before
-            // the render pass opens (no copies inside one)
-            if (!same_scope && stat_indirect && stat_indirect->kind == IndirectKind::dispatch_mesh)
-                gpu_markers::capture_args(
-                    command_buffer, stat_indirect->count_buffer ? p.source.buffer : p.binding.buffer,
-                    stat_indirect->count_buffer ? p.source.buffer_offset + stat_indirect->count_offset
-                                                : p.binding.buffer_offset + stat_indirect->argument_offset,
-                    marker_slot, std::uint32_t(i));
-            if (!same_scope) {
-                vk.begin_rendering(command_buffer, &rendering);
-                if (batch_draws) {
-                    open.active = true;
-                    open.color_count = d.colors.size();
-                    for (std::size_t slot = 0; slot < d.colors.size(); ++slot)
-                        open.colors[slot] = d.colors[slot].id ? d.colors[slot].view : VK_NULL_HANDLE;
-                    open.depth = d.depth.id ? d.depth.view : VK_NULL_HANDLE;
-                    open.depth_on = depth_on;
-                    open.stencil_on = stencil_on;
-                    open.area = d.area;
-                    open.layers = d.layers;
-                }
-            }
-            if (stat_slot < gpu_markers::kDrawStatSlots)
-                vk.begin_query(command_buffer, gpu_markers::draw_stat_pool, stat_slot, 0);
-
-            ShaderUserData data{};
-            std::copy(draw->user_data.begin(), draw->user_data.end(), data.s);
-            data.heap_base = vk.heap_base;
-            data.code_base = graphics.code_base;
-            // BOOTYTRAP_MESH_CAPTURE: the address in slots 30-31; other mesh draws get 0 there, so a capture-built mesh
-            // shader writes nothing (the slots also carry the quad sample mask, ~0 by default: sp300 faulted on it)
-            const bool mesh = stat_indirect ? stat_indirect->kind == IndirectKind::dispatch_mesh : draw->mesh;
-            if (capture_address || (mesh && gpu_markers::draw_probe)) {
-                data.s[30] = std::uint32_t(capture_address);
-                data.s[31] = std::uint32_t(capture_address >> 32);
-            }
-            vk.bind_pipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, d.pipeline);
-            if (graphics.bindless_set) {
-                const VkDescriptorSet set0 = vk.bindless_set ? vk.bindless_set : graphics.bindless_set;
-                vk.bind_descriptor_sets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics.layout, 0, 1,
-                                        &set0, 0, nullptr);
-            }
-            vk.push_constants(command_buffer, graphics.layout, graphics.push_stages, 0, kUserDataBytes, &data);
-            // Translated vertex shaders write D3D clip coordinates (y up); a negative-height viewport keeps the
-            // image upright, and winding as D3D12 sees it.
-            const Viewport& v = draw->viewport;
-            const VkViewport viewport{v.x, v.y + v.height, v.width, -v.height, v.min_depth, v.max_depth};
-            if (dynamic.viewport(viewport)) vk.set_viewport(command_buffer, 0, 1, &viewport);
-            const Rect& s = draw->scissor;
-            const VkRect2D scissor{{std::max(0, s.left), std::max(0, s.top)},
-                                   {std::uint32_t(std::max(0, s.right - std::max(0, s.left))),
-                                    std::uint32_t(std::max(0, s.bottom - std::max(0, s.top)))}};
-            if (dynamic.scissor(scissor)) vk.set_scissor(command_buffer, 0, 1, &scissor);
-            // A mesh pipeline has no input assembly: its topology comes from the shader, and neither the topology
-            // nor primitive restart is dynamic state there (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065).
-            // Binding it leaves both undefined for the next draw.
-            if (!draw->mesh) {
-                const VkPrimitiveTopology topology = detail::vulkan_topology(draw->topology);
-                const bool restart = draw->indexed && detail::strip_topology(topology) &&
-                                     ((graphics.strip_cut == 1 && d.index_type == VK_INDEX_TYPE_UINT16) ||
-                                      (graphics.strip_cut == 2 && d.index_type == VK_INDEX_TYPE_UINT32));
-                if (dynamic.topology(topology)) vk.set_primitive_topology(command_buffer, topology);
-                if (dynamic.restart(restart)) vk.set_primitive_restart_enable(command_buffer, restart ? VK_TRUE : VK_FALSE);
-            } else {
-                dynamic.forget_input_assembly();
-            }
-            const std::uint32_t stencil_front = graphics.xbox_stencil_reference_override
-                                                     ? graphics.xbox_stencil_reference_front
-                                                     : draw->stencil_front;
-            const std::uint32_t stencil_back = graphics.xbox_stencil_reference_override
-                                                    ? graphics.xbox_stencil_reference_back
-                                                    : draw->stencil_back;
-            if (dynamic.stencil(stencil_front, stencil_back)) {
-                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_FRONT_BIT, stencil_front);
-                vk.set_stencil_reference(command_buffer, VK_STENCIL_FACE_BACK_BIT, stencil_back);
-            }
-            // Depth bounds are dynamic only in pipelines that test them: any other pipeline leaves them undefined
-            if (graphics.depth_bounds && vk.set_depth_bounds) {
-                if (dynamic.depth_bounds(draw->depth_bounds[0], draw->depth_bounds[1]))
-                    vk.set_depth_bounds(command_buffer, draw->depth_bounds[0], draw->depth_bounds[1]);
-            } else {
-                dynamic.forget_depth_bounds();
-            }
-            if (dynamic.blend(draw->blend_factor.data())) vk.set_blend_constants(command_buffer, draw->blend_factor.data());
-            for (std::uint32_t slot = 0; slot < d.vertex_buffers.size(); ++slot) {
-                if (!d.vertex_buffers[slot]) continue;
-                vk.bind_vertex_buffers2(command_buffer, slot, 1, &d.vertex_buffers[slot], &d.vertex_offsets[slot],
-                                        &d.vertex_sizes[slot], &d.vertex_strides[slot]);
-            }
-            if (const auto* ind = std::get_if<ExecuteIndirect>(&command)) {
-                const VkDeviceSize arguments = p.binding.buffer_offset + ind->argument_offset;
-                const VkDeviceSize count = p.source.buffer_offset + ind->count_offset;
-                bootytrap::stats::indirect_draws.hit();
-                if (ind->kind == IndirectKind::draw_indexed)
-                    vk.bind_index_buffer(command_buffer, d.index_buffer, d.index_offset, d.index_type);
-                if (ind->count_buffer) {
-                    if (ind->kind == IndirectKind::draw)
-                        vk.draw_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer, count,
-                                               ind->max_count, ind->stride);
-                    else if (ind->kind == IndirectKind::draw_indexed)
-                        vk.draw_indexed_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
-                                                       count, ind->max_count, ind->stride);
-                    else
-                        vk.draw_mesh_tasks_indirect_count(command_buffer, p.binding.buffer, arguments, p.source.buffer,
-                                                          count, ind->max_count, ind->stride);
-                } else if (ind->kind == IndirectKind::draw) {
-                    vk.draw_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
-                } else if (ind->kind == IndirectKind::draw_indexed) {
-                    vk.draw_indexed_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count, ind->stride);
-                } else {
-                    vk.draw_mesh_tasks_indirect(command_buffer, p.binding.buffer, arguments, ind->max_count,
-                                                ind->stride);
-                }
-            } else if (draw->mesh) {
-                bootytrap::stats::mesh_draws.hit();
-                vk.draw_mesh_tasks(command_buffer, draw->count, draw->instances, draw->first);
-            } else if (draw->indexed) {
-                vk.bind_index_buffer(command_buffer, d.index_buffer, d.index_offset, d.index_type);
-                bootytrap::stats::draws.hit();
-                vk.draw_indexed(command_buffer, draw->count, draw->instances, draw->first, draw->base_vertex,
-                                draw->first_instance);
-            } else {
-                bootytrap::stats::draws.hit();
-                vk.draw(command_buffer, draw->count, draw->instances, draw->first, draw->first_instance);
-            }
-            if (stat_slot < gpu_markers::kDrawStatSlots)
-                vk.end_query(command_buffer, gpu_markers::draw_stat_pool, stat_slot);
-            if (!batch_draws) vk.end_rendering(command_buffer);
-            if (const auto* ind = std::get_if<ExecuteIndirect>(&command); ind && gpu_markers::draw_arg_words)
-                gpu_markers::capture_draw_args(command_buffer, p.binding.buffer,
-                                               p.binding.buffer_offset + ind->argument_offset,
-                                               ind->count_buffer ? p.source.buffer : VK_NULL_HANDLE,
-                                               p.source.buffer_offset + ind->count_offset,
-                                               std::uintptr_t(draw->pipeline), ind->kind == IndirectKind::dispatch_mesh);
         }
     }
     flush_barrier();

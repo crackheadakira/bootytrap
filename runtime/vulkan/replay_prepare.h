@@ -411,7 +411,78 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
             return p.view ? ReplayResult::success : ReplayResult::unsupported;
         };
 
-        if (const auto* transition = std::get_if<TransitionBarrier>(&command)) {
+        // The common commands first: draws, indirect commands and dispatches are most of a list, and each one used to
+        // fail every other type test below first (test104: ~20% of the submission thread)
+        if (const auto* draw = std::get_if<Draw>(&command)) {
+            if (out.draw_count == out.draws.size()) out.draws.emplace_back();
+            auto& prepared_draw = out.draws[out.draw_count];
+            prepared_draw.reset();
+            p.draw = std::uint32_t(out.draw_count++);
+            if (const auto r = detail::prepare_draw(*draw, resolve, vk, prepared_draw); r != ReplayResult::success)
+                return r;
+        } else if (const auto* ind = std::get_if<ExecuteIndirect>(&command)) {
+            if (!bind(ind->argument_buffer) || !p.binding.buffer) return ReplayResult::unresolved_resource;
+            const VkDeviceSize record_size = detail::indirect_record_size(ind->kind);
+            if (!record_size || ind->stride < record_size || ind->stride % sizeof(std::uint32_t))
+                return ReplayResult::invalid_indirect_arguments;
+            const VkDeviceSize bytes = VkDeviceSize(ind->max_count - 1) * ind->stride + record_size;
+            if (!detail::indirect_range(p.binding, ind->argument_offset, bytes))
+                return ReplayResult::invalid_indirect_arguments;
+            if (ind->count_buffer) {
+                const ResourceBinding* cnt = resolve(ind->count_buffer);
+                if (!cnt || !cnt->buffer) return ReplayResult::unresolved_resource;
+                if (!detail::indirect_range(*cnt, ind->count_offset, sizeof(std::uint32_t)))
+                    return ReplayResult::invalid_indirect_arguments;
+                p.source = *cnt;
+                if (ind->kind == IndirectKind::dispatch) {
+                    // Vulkan lacks vkCmdDispatchIndirectCount. Copy the GPU-visible commands to private scratch
+                    // and replace commands past min(count, max_count) with zero-group dispatches.
+                    if (!ind->pipeline || !vk.dispatch_indirect || !vk.prepare_counted_dispatch ||
+                        !vk.emit_counted_dispatch || (statistics_active && !statistics_helpers) ||
+                        !vk.prepare_counted_dispatch(p.binding.buffer, p.binding.buffer_offset + ind->argument_offset,
+                                                     p.source.buffer, p.source.buffer_offset + ind->count_offset,
+                                                     ind->stride, ind->max_count, p.counted_dispatch))
+                        return BOOTYTRAP_UNSUPPORTED();
+                } else if ((ind->kind == IndirectKind::draw && !vk.draw_indirect_count) ||
+                           (ind->kind == IndirectKind::draw_indexed && !vk.draw_indexed_indirect_count) ||
+                           (ind->kind == IndirectKind::dispatch_mesh && !vk.draw_mesh_tasks_indirect_count)) {
+                    return BOOTYTRAP_UNSUPPORTED();
+                }
+            } else {
+                if ((ind->kind == IndirectKind::draw && !vk.draw_indirect) ||
+                    (ind->kind == IndirectKind::draw_indexed && !vk.draw_indexed_indirect) ||
+                    (ind->kind == IndirectKind::dispatch && !vk.dispatch_indirect) ||
+                    (ind->kind == IndirectKind::dispatch_mesh && !vk.draw_mesh_tasks_indirect))
+                    return BOOTYTRAP_UNSUPPORTED();
+            }
+            if (ind->kind == IndirectKind::dispatch && ind->pipeline) {  // the pipeline and root arguments it was recorded
+                if (!vk.bind_pipeline || !vk.push_constants || !vk.compute_pipeline) return BOOTYTRAP_UNSUPPORTED();
+                const ComputePipeline* pipeline = vk.compute_pipeline(ind->pipeline);
+                if (!pipeline || !pipeline->pipeline) return ReplayResult::unresolved_resource;
+                if (pipeline->bindless_set && !vk.bind_descriptor_sets) return BOOTYTRAP_UNSUPPORTED();
+                p.pipeline = *pipeline;
+            }
+            if (ind->kind != IndirectKind::dispatch && ind->draw) {  // the draw state it was recorded with, as a Draw's
+                if (out.draw_count == out.draws.size()) out.draws.emplace_back();
+                auto& prepared_draw = out.draws[out.draw_count];
+                prepared_draw.reset();
+                p.draw = std::uint32_t(out.draw_count++);
+                if (const auto r = detail::prepare_draw(*ind->draw, resolve, vk, prepared_draw); r != ReplayResult::success)
+                    return r;
+            }
+        } else if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
+            if (!vk.bind_pipeline || !vk.push_constants || !vk.dispatch || !vk.compute_pipeline)
+                return unsupported_because("dispatch: the device lacks a dispatch entry point");
+            const ComputePipeline* pipeline = vk.compute_pipeline(dispatch->pipeline);
+            if (!pipeline || !pipeline->pipeline) {
+                unresolved_what() = pipeline ? "dispatch with a compute pipeline that was never built"
+                                             : "dispatch with an unknown compute pipeline";
+                return ReplayResult::unresolved_resource;
+            }
+            if (pipeline->bindless_set && !vk.bind_descriptor_sets)
+                return unsupported_because("dispatch: a bindless pipeline without vkCmdBindDescriptorSets");
+            p.pipeline = *pipeline;
+        } else if (const auto* transition = std::get_if<TransitionBarrier>(&command)) {
             if (!bind(transition->resource)) return ReplayResult::unresolved_resource;
             if (p.binding.image == VK_NULL_HANDLE) {
                 if (transition->subresource != 0 && transition->subresource != all_subresources)
@@ -799,56 +870,6 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 }
             }
             out.queries.push_back({i, heap, statistics_active});
-        } else if (const auto* ind = std::get_if<ExecuteIndirect>(&command)) {
-            if (!bind(ind->argument_buffer) || !p.binding.buffer) return ReplayResult::unresolved_resource;
-            const VkDeviceSize record_size = detail::indirect_record_size(ind->kind);
-            if (!record_size || ind->stride < record_size || ind->stride % sizeof(std::uint32_t))
-                return ReplayResult::invalid_indirect_arguments;
-            const VkDeviceSize bytes = VkDeviceSize(ind->max_count - 1) * ind->stride + record_size;
-            if (!detail::indirect_range(p.binding, ind->argument_offset, bytes))
-                return ReplayResult::invalid_indirect_arguments;
-            if (ind->count_buffer) {
-                const ResourceBinding* cnt = resolve(ind->count_buffer);
-                if (!cnt || !cnt->buffer) return ReplayResult::unresolved_resource;
-                if (!detail::indirect_range(*cnt, ind->count_offset, sizeof(std::uint32_t)))
-                    return ReplayResult::invalid_indirect_arguments;
-                p.source = *cnt;
-                if (ind->kind == IndirectKind::dispatch) {
-                    // Vulkan lacks vkCmdDispatchIndirectCount. Copy the GPU-visible commands to private scratch
-                    // and replace commands past min(count, max_count) with zero-group dispatches.
-                    if (!ind->pipeline || !vk.dispatch_indirect || !vk.prepare_counted_dispatch ||
-                        !vk.emit_counted_dispatch || (statistics_active && !statistics_helpers) ||
-                        !vk.prepare_counted_dispatch(p.binding.buffer, p.binding.buffer_offset + ind->argument_offset,
-                                                     p.source.buffer, p.source.buffer_offset + ind->count_offset,
-                                                     ind->stride, ind->max_count, p.counted_dispatch))
-                        return BOOTYTRAP_UNSUPPORTED();
-                } else if ((ind->kind == IndirectKind::draw && !vk.draw_indirect_count) ||
-                           (ind->kind == IndirectKind::draw_indexed && !vk.draw_indexed_indirect_count) ||
-                           (ind->kind == IndirectKind::dispatch_mesh && !vk.draw_mesh_tasks_indirect_count)) {
-                    return BOOTYTRAP_UNSUPPORTED();
-                }
-            } else {
-                if ((ind->kind == IndirectKind::draw && !vk.draw_indirect) ||
-                    (ind->kind == IndirectKind::draw_indexed && !vk.draw_indexed_indirect) ||
-                    (ind->kind == IndirectKind::dispatch && !vk.dispatch_indirect) ||
-                    (ind->kind == IndirectKind::dispatch_mesh && !vk.draw_mesh_tasks_indirect))
-                    return BOOTYTRAP_UNSUPPORTED();
-            }
-            if (ind->kind == IndirectKind::dispatch && ind->pipeline) {  // the pipeline and root arguments it was recorded
-                if (!vk.bind_pipeline || !vk.push_constants || !vk.compute_pipeline) return BOOTYTRAP_UNSUPPORTED();
-                const ComputePipeline* pipeline = vk.compute_pipeline(ind->pipeline);
-                if (!pipeline || !pipeline->pipeline) return ReplayResult::unresolved_resource;
-                if (pipeline->bindless_set && !vk.bind_descriptor_sets) return BOOTYTRAP_UNSUPPORTED();
-                p.pipeline = *pipeline;
-            }
-            if (ind->kind != IndirectKind::dispatch && ind->draw) {  // the draw state it was recorded with, as a Draw's
-                if (out.draw_count == out.draws.size()) out.draws.emplace_back();
-                auto& prepared_draw = out.draws[out.draw_count];
-                prepared_draw.reset();
-                p.draw = std::uint32_t(out.draw_count++);
-                if (const auto r = detail::prepare_draw(*ind->draw, resolve, vk, prepared_draw); r != ReplayResult::success)
-                    return r;
-            }
         } else if (const auto* build = std::get_if<BuildAccelerationStructure>(&command)) {
             p.khr_instances = 0;
             if (vk.xdxr_check) {
@@ -908,25 +929,6 @@ ReplayResult prepare(const CommandList& list, Resolve&& resolve, const ReplayFun
                 if (!vk.buffer_at(info->dest_va, room, buffer, offset)) return ReplayResult::unresolved_resource;
                 if (room < 8 * info->sources.size()) return ReplayResult::invalid_copy;
             }
-        } else if (const auto* dispatch = std::get_if<Dispatch>(&command)) {
-            if (!vk.bind_pipeline || !vk.push_constants || !vk.dispatch || !vk.compute_pipeline)
-                return unsupported_because("dispatch: the device lacks a dispatch entry point");
-            const ComputePipeline* pipeline = vk.compute_pipeline(dispatch->pipeline);
-            if (!pipeline || !pipeline->pipeline) {
-                unresolved_what() = pipeline ? "dispatch with a compute pipeline that was never built"
-                                             : "dispatch with an unknown compute pipeline";
-                return ReplayResult::unresolved_resource;
-            }
-            if (pipeline->bindless_set && !vk.bind_descriptor_sets)
-                return unsupported_because("dispatch: a bindless pipeline without vkCmdBindDescriptorSets");
-            p.pipeline = *pipeline;
-        } else if (const auto* draw = std::get_if<Draw>(&command)) {
-            if (out.draw_count == out.draws.size()) out.draws.emplace_back();
-            auto& prepared_draw = out.draws[out.draw_count];
-            prepared_draw.reset();
-            p.draw = std::uint32_t(out.draw_count++);
-            if (const auto r = detail::prepare_draw(*draw, resolve, vk, prepared_draw); r != ReplayResult::success)
-                return r;
         }
     }
     if (ordinary_active || binary_active) return ReplayResult::invalid_query;
