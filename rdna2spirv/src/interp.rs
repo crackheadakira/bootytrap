@@ -3615,41 +3615,29 @@ fn arith_exact(m: &Module, o: u16, ty: u32, opnd_ty: u32, args: &[Val]) -> Resul
 }
 
 fn bitcast(m: &Module, ty: u32, v: &Val) -> Val {
-    let flat = |v: &Val| -> Option<Vec<u64>> {
-        match v {
-            Val::S(x) => Some(vec![*x]),
-            Val::C(p) => p
-                .iter()
-                .map(|x| if let Val::S(y) = x { Some(*y) } else { None })
-                .collect(),
-            _ => None,
-        }
-    };
-    let Some(src) = flat(v) else {
-        return Val::Undef;
-    };
-    let total_bits = match v {
-        Val::C(p) => p.len() as u32 * 32,
-        _ => 0,
+    // Equal total widths: the source's components packed low first, split into the result's (16-bit halves of a
+    // word, words of a 64-bit value, or one for one)
+    let src: Vec<u64> = match v {
+        Val::S(x) => vec![*x],
+        Val::C(p) => match p.iter().map(|x| if let Val::S(y) = x { Some(*y) } else { None }).collect() {
+            Some(s) => s,
+            None => return Val::Undef,
+        },
+        _ => return Val::Undef,
     };
     let (rbits, _, _) = m.scalar(ty);
-    match m.types.get(&ty) {
-        Some(Ty::Vector(_, n)) if src.len() == 1 => {
-            // a 64-bit scalar into two words
-            Val::C(
-                (0..*n)
-                    .map(|k| Val::S((src[0] >> (32 * k)) & 0xffff_ffff))
-                    .collect(),
-            )
-        }
-        _ if src.len() > 1 && total_bits == 64 && rbits == 64 => {
-            Val::S(src[0] & 0xffff_ffff | src[1] << 32)
-        }
-        _ => match v {
-            Val::C(_) => v.clone(),
-            _ => Val::S(src[0] & mask(rbits)),
-        },
+    let rn = match m.types.get(&ty) {
+        Some(Ty::Vector(_, n)) => *n,
+        _ => 1,
+    };
+    let total = rbits * rn;
+    let sbits = total / src.len() as u32;
+    let mut acc: u128 = 0;
+    for (i, x) in src.iter().enumerate() {
+        acc |= u128::from(x & mask(sbits)) << (i as u32 * sbits);
     }
+    let part = |k: u32| Val::S((acc >> (k * rbits)) as u64 & mask(rbits));
+    if rn > 1 { Val::C((0..rn).map(part).collect()) } else { part(0) }
 }
 
 // A scalar or vector value's components as raw bits (undefined parts as 0)
