@@ -4,6 +4,7 @@
 #include <initializer_list>
 
 #include "core/game_patches.h"
+#include "core/intro_skip.h"
 #include "core/switches.h"
 #include "core/settings_menu.h"
 #include "core/title_settings.h"
@@ -62,6 +63,7 @@ bool install(std::uint8_t* base, std::size_t size) {
     bootytrap::pool_roles::install(base);
     rt::memory::note_title_allocation(base, size, rt::memory::Owner::image);
     bootytrap::game_patches::install(base);
+    bootytrap::intro_skip::install(base);
     rt::title_settings::install(base);
     rt::settings_menu::install(base);
     rt::d3d12_xs::install_streamer_hooks(base);

@@ -225,8 +225,9 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_DSTORAGE_NICE` | u64 | `0` | DirectStorage reader threads' nice value (0-19, native Linux; 0: as the title's threads). Their decode bursts then yield the cores to the title's threads, as the console's hardware decompression never competes with them |
 | `BOOTYTRAP_DSTORAGE_RANDOM_READS` | flag | `0` | Native only: the title's archives are opened for scattered reads (posix_fadvise RANDOM: no readahead) |
 | `BOOTYTRAP_DSTORAGE_READERS` | u64 | `24` | DirectStorage reader threads (1-64): they read and decode the title's requests (24: sp632 halved the title's batch waits against 8) |
-| `BOOTYTRAP_GAME_ARGS` | str | unset | Arguments for the title's argv, space-separated (native build). -skipToIIS: the title's own developer skip, each movie its script marks skippable (the intro after the start screen) jumps to its last frame (game_scarlett_master 1.0.2.1: main FUN_14221edc0 -> FUN_142216220 sets 0x1474fc238; movie task FUN_142348ed0 seeks it to 100%) |
+| `BOOTYTRAP_GAME_ARGS` | str | unset | Arguments for the title's argv, space-separated (native build). -skipToIIS: the title's own developer skip for every movie its script marks skippable, not one (INTRO_SKIP is that skip for one movie) (game_scarlett_master 1.0.2.1: main FUN_14221edc0 -> FUN_142216220 sets 0x1474fc238; movie task FUN_142348ed0 seeks it to 100%) |
 | `BOOTYTRAP_GPU_DETILE` | flag | `1` | Detile console-tiled 2D title textures on the GPU (vulkan_title_detile.h) instead of on the CPU; 0: the CPU detile |
+| `BOOTYTRAP_INTRO_SKIP` | str | unset | A movie name (or part of one) the title's own skip ends as it opens, no other movie (core/intro_skip.h); the log names each movie the title opens |
 | `BOOTYTRAP_SYNC_TEXTURE_FILL` | flag | `0` | Fill new title textures on the creating thread instead of workers |
 | `BOOTYTRAP_SYNC_UPLOADS` | flag | `0` | Run uploads in line instead of deferring them into the submission |
 | `BOOTYTRAP_VK_GRAPHICS_FAMILY_ONLY` | flag | `0` | Test: every D3D12 queue in the graphics family |
