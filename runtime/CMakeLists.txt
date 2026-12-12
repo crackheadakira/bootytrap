@@ -1912,7 +1912,10 @@ if(TARGET Vulkan::Headers)
           target_include_directories(bootytrap_tracy SYSTEM PUBLIC ${bootytrap_tracy_SOURCE_DIR}/public)
           target_compile_definitions(bootytrap_tracy PUBLIC TRACY_ENABLE TRACY_ON_DEMAND TRACY_ONLY_LOCALHOST
                                      TRACY_NO_SAMPLING TRACY_NO_SYSTEM_TRACING TRACY_NO_CONTEXT_SWITCH
-                                     TRACY_NO_CODE_TRANSFER TRACY_NO_FRAME_IMAGE TRACY_TIMER_FALLBACK)
+                                     TRACY_NO_CODE_TRANSFER TRACY_NO_FRAME_IMAGE TRACY_TIMER_FALLBACK
+                                     # its own SIGSEGV handler would take the faults the runtime expects (os/fault.h's
+                                     # guarded copies, larp's signal-to-exception dispatch) for crashes and abort
+                                     TRACY_NO_CRASH_HANDLER)
           target_compile_options(bootytrap_tracy PRIVATE -w)
           find_package(Threads REQUIRED)
           target_link_libraries(bootytrap_tracy PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
