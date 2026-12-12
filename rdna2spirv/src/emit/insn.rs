@@ -2818,7 +2818,16 @@ fn valu(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool>) -
             }
             let src = l.uop(Op::BitwiseOr, &[row, nib]);
             let (fi, bc) = (v.opsel & 1 != 0, v.opsel & 2 != 0);
-            let (val, ok) = l.cross_read(x, src, fi, &w);
+            let lanes = match (l.m.constant_value(s1), l.m.constant_value(s2)) {
+                (Some(a), Some(b)) => Some(std::array::from_fn(|i| {
+                    let i = i as u32;
+                    let sel = if i & 8 != 0 { b } else { a };
+                    let row = if name == "v_permlanex16_b32" { (i & 16) ^ 16 } else { i & 16 };
+                    row | ((sel >> ((i & 7) * 4)) & 15)
+                })),
+                _ => None,
+            };
+            let (val, ok) = l.cross_read_lanes(x, src, lanes, fi, &w);
             let z = l.u(0);
             let val = if bc { l.select_u(ok, val, z) } else { val };
             let wr = if bc { l.bk(true) } else { ok };
@@ -2964,6 +2973,26 @@ impl Lower<'_> {
         (val, ok)
     }
 
+    /// cross_read with the source lane a compile-time pattern too: `lanes` gives each lane of a 32-lane group its
+    /// source (bit 5 kept), and a bitwise pattern reads through lane_pattern instead of a shuffle by index
+    fn cross_read_lanes(&mut self, x: Id, src: Id, lanes: Option<[u32; 32]>, fi: bool, w: &V) -> (Id, Id) {
+        let pattern = lanes.and_then(|t| bitwise_pattern(&t)).filter(|_| {
+            self.emu.is_none() && super::native(super::Native::LanePattern)
+        });
+        let Some(p) = pattern else {
+            return self.cross_read(x, src, fi, w);
+        };
+        let on = match w.guard {
+            _ if fi => self.bk(true),
+            Some(g) => self.guard_on(g),
+            None => self.bk(true),
+        };
+        let (lo, hi) = self.ballot(on);
+        let ok = self.lane_bit_at(lo, hi, src);
+        let val = self.lane_pattern(x, p);
+        (val, ok)
+    }
+
     pub(super) fn lane_bit_at(&mut self, lo: Id, hi: Id, lane: Id) -> Id {
         let k32 = self.u(32);
         let low = self.bop(Op::ULessThan, &[lane, k32]);
@@ -2975,6 +3004,62 @@ impl Lower<'_> {
         let b = self.uop(Op::BitwiseAnd, &[t, one]);
         self.ne0(b)
     }
+}
+
+// The source of each lane of a 32-lane group under a DPP control, when every lane's source is in its row (the row
+// shifts, whose ends read nothing, are left to the shuffle)
+fn dpp_lanes(d: victory_shader::gfx10::Dpp) -> Option<[u32; 32]> {
+    use victory_shader::gfx10::Dpp;
+    let f = |i: u32| -> Option<u32> {
+        let (row, pos) = (i & !15, i & 15);
+        Some(match d {
+            Dpp::Lanes { sel, .. } => (i & !7) | ((sel >> ((i & 7) * 3)) & 7),
+            Dpp::Row { ctrl, .. } => {
+                let n = u32::from(ctrl & 15);
+                match ctrl {
+                    0..=0xFF => (i & !3) | ((u32::from(ctrl) >> ((i & 3) * 2)) & 3),
+                    0x121..=0x12F => row | (pos.wrapping_sub(n) & 15),
+                    0x140 => i ^ 15,
+                    0x141 => i ^ 7,
+                    0x150..=0x15F => row | n,
+                    0x160..=0x16F => i ^ n,
+                    _ => return None,
+                }
+            }
+        })
+    };
+    let mut t = [0u32; 32];
+    for (i, s) in t.iter_mut().enumerate() {
+        *s = f(i as u32)?;
+    }
+    Some(t)
+}
+
+// (and, or, xor) with ((i & and) | or) ^ xor == lanes[i] for every lane i of a 32-lane group: each bit of the source
+// a function of the same bit of the lane alone (kept, flipped or constant); None otherwise (a rotate)
+fn bitwise_pattern(lanes: &[u32; 32]) -> Option<(u32, u32, u32)> {
+    let (mut and, mut xor) = (0u32, 0u32);
+    for b in 0..5 {
+        let bit = |i: usize| (lanes[i] >> b) & 1;
+        let (mut from0, mut from1) = (None, None);
+        for i in 0..32 {
+            let slot = if (i >> b) & 1 == 0 { &mut from0 } else { &mut from1 };
+            match *slot {
+                None => *slot = Some(bit(i)),
+                Some(v) if v != bit(i) => return None,
+                _ => {}
+            }
+        }
+        match (from0?, from1?) {
+            (0, 1) => and |= 1 << b,
+            (1, 0) => {
+                and |= 1 << b;
+                xor |= 1 << b
+            }
+            (c, _) => xor |= c << b,
+        }
+    }
+    Some((and, 0, xor))
 }
 
 // DPP outside whole-wave sections: source 0 comes from the lane the control picks (VIctory wave.rs dpp_lane); a lane
@@ -3084,7 +3169,8 @@ fn valu_dpp(l: &mut Lower, inst: &Inst, name: &str, v: &Valu, guard: Option<Bool
     };
     let kmax = l.u(if l.wave64 { 63 } else { 31 });
     let src = l.uop(Op::BitwiseAnd, &[src, kmax]);
-    let (val, ok) = l.cross_read(x, src, fi, &w);
+    let lanes = dpp_lanes(v.dpp.ok_or(())?);
+    let (val, ok) = l.cross_read_lanes(x, src, lanes, fi, &w);
     let got = l.bop(Op::LogicalAnd, &[inside, ok]);
     let zero = l.u(0);
     let src0 = l.select_u(got, val, zero);

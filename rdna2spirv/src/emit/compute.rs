@@ -56,6 +56,7 @@ pub struct Lower<'a> {
     lane_id: Id,
     glsl: Option<Id>,
     bootytrap: Option<Id>,
+    amd_ballot: Option<Id>,
     heap_base: Option<Id>,
     regs: HashMap<Reg, Id>,
     rdna: Option<super::rdna::ScalarProof>,
@@ -354,7 +355,12 @@ pub fn compute_module(
     }
     // a compute program's constant LDS offset past its non-zero allocation (lds::lds_dwords): checked accesses
     let lds_checked = match (&src.ms, cs) {
-        (None, Some(c)) if c.lds_bytes != 0 && super::lds::lds_dwords(p, c.lds_bytes).is_none() => {
+        (None, Some(c))
+            if c.lds_bytes != 0
+                && (super::lds::lds_dwords(p, c.lds_bytes).is_none()
+                    // the power of two wasting 8 KiB or more of a group's LDS (occupancy), checked accesses instead
+                    || super::lds::lds_dwords(p, c.lds_bytes).is_some_and(|n| n * 4 >= c.lds_bytes + 8192)) =>
+        {
             Some(c.lds_bytes.div_ceil(4))
         }
         _ => None,
@@ -379,6 +385,7 @@ pub fn compute_module(
         lane_id,
         glsl: None,
         bootytrap: None,
+        amd_ballot: None,
         heap_base: None,
         regs: HashMap::default(),
         rdna: (cs.is_some() && !emulate && super::rdna_profile()).then(Default::default),
@@ -1076,6 +1083,33 @@ impl Lower<'_> {
         let scope = self.u(Scope::Subgroup.word());
         self.m
             .value(Op::GroupNonUniformShuffle, ty, &[scope, x, lane])
+    }
+
+    /// `x` from lane ((lane & and) | or) ^ xor of each 32-lane group (lane_pattern): ShuffleXor when only the xor is
+    /// set, else SPV_AMD_shader_ballot's SwizzleInvocationsMaskedAMD
+    pub fn lane_pattern(&mut self, x: Id, (and, or, xor): (u32, u32, u32)) -> Id {
+        let scope = self.u(Scope::Subgroup.word());
+        if and == 31 && or == 0 {
+            if xor == 0 {
+                return x;
+            }
+            self.need(Capability::GroupNonUniformShuffle);
+            let k = self.u(xor);
+            return self.m.value(Op::GroupNonUniformShuffleXor, self.t.uint, &[scope, x, k]);
+        }
+        let set = match self.amd_ballot {
+            Some(s) => s,
+            None => {
+                self.m.extension("SPV_AMD_shader_ballot");
+                let s = self.m.ext_inst_import("SPV_AMD_shader_ballot");
+                self.amd_ballot = Some(s);
+                s
+            }
+        };
+        let (a, o, k) = (self.u(and), self.u(or), self.u(xor));
+        let mask = self.m.constant_composite(self.t.v3uint, &[a, o, k]);
+        // SwizzleInvocationsMaskedAMD
+        self.op(Op::ExtInst, self.t.uint, &[set, 2, x, mask])
     }
 
     /// `x` from the lowest running lane of the program's wave
@@ -2161,7 +2195,13 @@ impl Lower<'_> {
                 self.t.uint
             };
             let x = self.get_raw(r);
-            let v = self.shuffle(ty, x, last);
+            // `last` is the same in every lane (a ballot's): a broadcast, one readlane, not a shuffle by index
+            let v = if self.half_wave || self.emu.is_some() {
+                self.shuffle(ty, x, last)
+            } else {
+                let scope = self.u(Scope::Subgroup.word());
+                self.m.value(Op::GroupNonUniformBroadcast, ty, &[scope, x, last])
+            };
             self.set(r, v);
         }
         let z = self.u(0);

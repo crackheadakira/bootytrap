@@ -237,6 +237,7 @@ pub(crate) fn configured<T>(options: &Options, f: impl FnOnce() -> T) -> Result<
     }
     if options.native_subgroup {
         set_native(Native::LaneCount, true);
+        set_native(Native::LanePattern, true);
     }
     if !options.native_ops.is_empty() {
         emit::set_native_ops(&options.native_ops.join(",")).map_err(Error::Option)?;

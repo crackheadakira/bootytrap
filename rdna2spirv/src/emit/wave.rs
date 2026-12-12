@@ -379,9 +379,138 @@ fn lane_sets(
         sets,
         wave_len: wave_len as u32,
     };
-    let acc = fold_sets(l, &info, set_lo, set_hi);
+    let acc = match reduce_shape(l, &info) {
+        Some(acc) => acc,
+        None => fold_sets(l, &info, set_lo, set_hi),
+    };
     l.lane_set_values.insert(acc, info);
     Ok(acc)
+}
+
+// lane_pattern: whether lane sets may fold as subgroup reductions (a wave whose subgroup is the console wave)
+fn reduces(l: &Lower, info: &LaneSets) -> bool {
+    l.emu.is_none()
+        && !l.half_wave
+        && info.op != wave::Op::AddH
+        && super::native(super::Native::LanePattern)
+}
+
+// The lane sets as one subgroup reduction when they have its shape: one set for every lane (a Reduce of the source
+// outside it as the identity), or each lane's aligned cluster of 2-32 lanes (a ClusteredReduce)
+fn reduce_shape(l: &mut Lower, info: &LaneSets) -> Option<Id> {
+    if !reduces(l, info) || info.sets.is_empty() {
+        return None;
+    }
+    let s0 = info.sets[0];
+    if s0 != 0 && info.sets.iter().all(|&s| s == s0) {
+        return Some(reduce_in(l, info, s0));
+    }
+    let n = info.sets.len();
+    for c in [2usize, 4, 8, 16, 32].into_iter().filter(|&c| c < n) {
+        let cluster = |k: usize| ((1u64 << c) - 1) << (k & !(c - 1));
+        if info.sets.iter().enumerate().all(|(k, &s)| s == cluster(k)) {
+            return Some(group_reduce(l, info.op, info.masked, Some(c as u32)));
+        }
+    }
+    block_reduce(l, info)
+}
+
+// Each lane's set as aligned power-of-two blocks, each distinct block one uniform reduction (reduce_in), and every
+// lane folding the blocks of its own set: for sets that are a few blocks (a row from the other half, the low half
+// in some lanes and the wave in others), not a scan's per-lane prefix
+fn block_reduce(l: &mut Lower, info: &LaneSets) -> Option<Id> {
+    const MOST: usize = 6;
+    let blocks_of = |set: u64| {
+        let mut out = Vec::new();
+        let mut rest = set;
+        while rest != 0 {
+            let i = rest.trailing_zeros();
+            let mut size = 1u32;
+            while size < 64 && i % (size * 2) == 0 && i + size * 2 <= 64 {
+                let m = if size * 2 == 64 { u64::MAX } else { ((1u64 << (size * 2)) - 1) << i };
+                if rest & m != m {
+                    break;
+                }
+                size *= 2;
+            }
+            let m = if size == 64 { u64::MAX } else { ((1u64 << size) - 1) << i };
+            out.push(m);
+            rest &= !m;
+        }
+        out
+    };
+    // distinct blocks and, for each, the lanes whose set holds it
+    let mut blocks: Vec<(u64, u64)> = Vec::new();
+    for (k, &s) in info.sets.iter().enumerate() {
+        for b in blocks_of(s) {
+            match blocks.iter_mut().find(|(m, _)| *m == b) {
+                Some((_, lanes)) => *lanes |= 1u64 << k,
+                None => blocks.push((b, 1u64 << k)),
+            }
+            if blocks.len() > MOST {
+                return None;
+            }
+        }
+    }
+    let mut acc = info.ident;
+    let me = l.lane_index();
+    for (b, lanes) in blocks {
+        let u = reduce_in(l, info, b);
+        let all = if info.wave_len >= 64 { u64::MAX } else { (1u64 << info.wave_len) - 1 };
+        acc = if lanes & all == all {
+            combine(l, info.op, acc, u)
+        } else {
+            let (lo, hi) = (l.u(lanes as u32), l.u((lanes >> 32) as u32));
+            let holds = l.lane_bit_at(lo, hi, me);
+            let next = combine(l, info.op, acc, u);
+            l.select_u(holds, next, acc)
+        };
+    }
+    Some(acc)
+}
+
+// The fold over the lanes of `set` alone, the same in every lane
+fn reduce_in(l: &mut Lower, info: &LaneSets, set: u64) -> Id {
+    let all = if info.wave_len >= 64 { u64::MAX } else { (1u64 << info.wave_len) - 1 };
+    let x = if set & all == all {
+        info.masked
+    } else {
+        let (lo, hi) = (l.u(set as u32), l.u((set >> 32) as u32));
+        let me = l.lane_index();
+        let inside = l.lane_bit_at(lo, hi, me);
+        l.select_u(inside, info.masked, info.ident)
+    };
+    group_reduce(l, info.op, x, None)
+}
+
+fn group_reduce(l: &mut Lower, op: wave::Op, x: Id, cluster: Option<u32>) -> Id {
+    use crate::spirv::enums::{Capability, Scope};
+    use wave::Op as W;
+    let (opc, float) = match op {
+        W::AddU => (Op::GroupNonUniformIAdd, false),
+        W::AddF => (Op::GroupNonUniformFAdd, true),
+        W::MinU => (Op::GroupNonUniformUMin, false),
+        W::MaxU => (Op::GroupNonUniformUMax, false),
+        W::MinI => (Op::GroupNonUniformSMin, false),
+        W::MaxI => (Op::GroupNonUniformSMax, false),
+        W::MinF => (Op::GroupNonUniformFMin, true),
+        W::MaxF => (Op::GroupNonUniformFMax, true),
+        W::Or | W::AddH => (Op::GroupNonUniformBitwiseOr, false),
+        W::And => (Op::GroupNonUniformBitwiseAnd, false),
+        W::Xor => (Op::GroupNonUniformBitwiseXor, false),
+    };
+    l.need(Capability::GroupNonUniformArithmetic);
+    let scope = l.u(Scope::Subgroup.word());
+    let (ty, v) = if float { (l.t.float, l.tof(x)) } else { (l.t.uint, x) };
+    let r = match cluster {
+        Some(c) => {
+            l.need(Capability::GroupNonUniformClustered);
+            let kc = l.u(c);
+            l.m.value(opc, ty, &[scope, 3, v, kc])
+        }
+        None => l.m.value(opc, ty, &[scope, 0, v]),
+    };
+    if float { l.tou(r) } else { r }
 }
 
 /// How a lane-sets value is made: each lane folds `op` over the masked source of the lanes in its set
@@ -399,6 +528,9 @@ pub struct LaneSets {
 /// What console lane `k` holds of a lane-sets value, folded by the lanes running here (every one gets the same)
 pub fn lane_set_at(l: &mut Lower, info: &LaneSets, k: u32) -> Id {
     let set = info.sets.get(k as usize).copied().unwrap_or(0);
+    if set != 0 && reduces(l, info) {
+        return reduce_in(l, info, set);
+    }
     let (lo, hi) = (l.u(set as u32), l.u((set >> 32) as u32));
     fold_sets(l, info, lo, hi)
 }

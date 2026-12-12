@@ -162,9 +162,13 @@ pub enum Native {
     /// v_mbcnt_lo / hi with a scalar mask as an exclusive ballot bit count (RADV's v_mbcnt), not a lane mask built
     /// from the lane index
     LaneCount = 64,
+    /// a cross-lane read whose source lane is a fixed bitwise pattern of the lane (DPP, v_permlane(x)16 with constant
+    /// selects) as ShuffleXor or SPV_AMD_shader_ballot's masked swizzle, which RADV runs as DPP or a swizzle instead
+    /// of a shuffle by index (a readlane loop on a wave64)
+    LanePattern = 128,
 }
 
-pub const NATIVE_NAMES: [(&str, Native); 7] = [
+pub const NATIVE_NAMES: [(&str, Native); 8] = [
     ("f16_fma", Native::F16Fma),
     ("f16_convert", Native::F16Convert),
     ("float_round", Native::FloatRound),
@@ -172,6 +176,7 @@ pub const NATIVE_NAMES: [(&str, Native); 7] = [
     ("float_minmax", Native::FloatMinmax),
     ("float_clamp", Native::FloatClamp),
     ("lane_count", Native::LaneCount),
+    ("lane_pattern", Native::LanePattern),
 ];
 
 static NATIVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

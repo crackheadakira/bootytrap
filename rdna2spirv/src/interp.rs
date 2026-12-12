@@ -188,6 +188,8 @@ pub struct Module {
     glsl: u32,
     // the Bootytrap.AMD set (emit/bvh.rs, buffer.rs, image.rs): the patched RADV's buffer and descriptor instructions
     bootytrap: u32,
+    // SPV_AMD_shader_ballot (emit lane_pattern): its masked swizzle runs over the wave like a subgroup operation
+    amd_ballot: u32,
     // an OpTypeInt 32 0, for dword loads and stores through memory
     uint32: u32,
     types_of: IdMap<u32, u32>,
@@ -467,6 +469,7 @@ impl Module {
             entry: 0,
             glsl: u32::MAX,
             bootytrap: u32::MAX,
+            amd_ballot: u32::MAX,
             uint32: u32::MAX,
             types_of: IdMap::default(),
         };
@@ -492,6 +495,8 @@ impl Module {
                         .collect();
                     if name == b"Bootytrap.AMD" {
                         m.bootytrap = w[0];
+                    } else if name == b"SPV_AMD_shader_ballot" {
+                        m.amd_ballot = w[0];
                     } else {
                         m.glsl = w[0];
                     }
@@ -1089,7 +1094,8 @@ impl<'m> Run<'m> {
                 let w = (self.lanes[l].index / self.cfg.subgroup.max(1)) as usize;
                 self.wave_steps[w] += 1;
             }
-            if is_sync(inst.op) {
+            let swizzle = inst.op == op::EXT_INST && inst.w[2] == self.m.amd_ballot;
+            if is_sync(inst.op) || swizzle {
                 self.sync(&at, &inst, live_n)?;
             } else {
                 for &l in &at {
@@ -2770,6 +2776,40 @@ impl<'m> Run<'m> {
             }
             return Ok(());
         }
+        // SwizzleInvocationsMaskedAMD (2): lane ((i & and) | or) ^ xor of each 32-lane group, 0 from a lane not here
+        if inst.op == op::EXT_INST {
+            let w = &inst.w;
+            if w[3] != 2 {
+                return Err(format!("SPV_AMD_shader_ballot instruction {}", w[3]));
+            }
+            let Val::C(mask) = self.get(at[0], w[5])? else {
+                return Err("a swizzle mask that is not a uvec3".into());
+            };
+            let k = |i: usize| match mask.get(i) {
+                Some(Val::S(x)) => Ok(*x as u32 & 31),
+                _ => Err("an undefined swizzle mask".to_string()),
+            };
+            let (and, or, xor) = (k(0)?, k(1)?, k(2)?);
+            let sub = self.cfg.subgroup;
+            let mut results = Vec::new();
+            for &l in at {
+                let me = self.lanes[l].index;
+                let src = (me & !31) | ((((me & 31) & and) | or) ^ xor);
+                let from = at
+                    .iter()
+                    .copied()
+                    .find(|&o| self.lanes[o].index / sub == me / sub && self.lanes[o].index == src);
+                results.push(match from {
+                    Some(o) => self.get(o, w[4])?,
+                    None => Val::S(0),
+                });
+            }
+            for (k, &l) in at.iter().enumerate() {
+                self.set(l, w[1], results[k].clone());
+                self.advance(l);
+            }
+            return Ok(());
+        }
         let w = &inst.w;
         let (ty, id) = (w[0], w[1]);
         if self.s(at[0], w[2])? != SCOPE_SUBGROUP {
@@ -2890,6 +2930,8 @@ impl<'m> Run<'m> {
                     let kind = w[3];
                     let v = vals(4)?;
                     let mine = lane_of(l);
+                    // ClusteredReduce: the lanes of this lane's aligned cluster
+                    let cluster = if kind == 3 { self.s(l, w[5])?.max(1) as u32 } else { 0 };
                     let (bits, signed, float) = m.scalar(ty);
                     let _ = signed;
                     let mut order: Vec<usize> = (0..lanes.len()).collect();
@@ -2900,6 +2942,7 @@ impl<'m> Run<'m> {
                             0 => true,
                             1 => lanes[k] <= mine,
                             2 => lanes[k] < mine,
+                            3 => lanes[k] / cluster == mine / cluster,
                             _ => true,
                         })
                         .map(|&k| &v[k])
