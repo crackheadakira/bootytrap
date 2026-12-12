@@ -39,7 +39,7 @@ class Profile:
             folder = os.path.join(folder, "profile")
         modules = [{"base": int(r[0], 16), "size": int(r[1], 16), "name": r[2], "path": r[3]}
                    for r in pm.read_tsv(os.path.join(folder, "modules.tsv")) if len(r) >= 4]
-        # The runtime the run used: run-game.sh keeps a copy next to a profiled run's capture; the build's current
+        # The runtime the run used: run-wine.sh keeps a copy next to a profiled run's capture; the build's current
         # binary names a later build's code wrongly
         runtime = args.runtime
         kept = os.path.join(os.path.dirname(os.path.abspath(folder)), "runtime", "bootytrap.exe")

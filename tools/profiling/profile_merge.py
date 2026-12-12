@@ -3,7 +3,7 @@
     python3 -I tools/profiling/profile_merge.py <samply profile.json.gz> <capture dir or its profile dir> -o <merged.json.gz>
                                       [--runtime bootytrap.exe] [--game exe] [--names names.tsv] [--prefix wineprefix]
 
-samply (run-game.sh PROFILE=1) records the Linux side of the run; bootytrap's PE sampler (diag/pe_sampler.h,
+samply (run-wine.sh PROFILE=1) records the Linux side of the run; bootytrap's PE sampler (diag/pe_sampler.h,
 BOOTYTRAP_PE_SAMPLE_HZ) records PE stacks that samply cannot unwind into. This adds:
 
 - one thread per sampled Windows thread, "<name> (PE tid N)", its frames already named: the game from its .pdata

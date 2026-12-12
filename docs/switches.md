@@ -227,7 +227,7 @@ Every switch can also be set in `~/.config/bootytrap/settings.toml` (`$XDG_CONFI
 | `BOOTYTRAP_GAME_ARGS` | str | unset | Arguments for the title's argv, space-separated (native build). -skipToIIS: the title's own developer skip, every movie its script marks skippable jumps to its last frame (INTRO_SKIP leaves out only the stinger) (game_scarlett_master 1.0.2.1: main FUN_14221edc0 -> FUN_142216220 sets 0x1474fc238; movie task FUN_142348ed0 seeks it to 100%) |
 | `BOOTYTRAP_GPU_DETILE` | flag | `1` | Detile console-tiled 2D title textures on the GPU (vulkan_title_detile.h) instead of on the CPU; 0: the CPU detile |
 | `BOOTYTRAP_INTRO_SKIP` | flag | `1` | Leave out the Rockstar stinger after the start screen's A press: its flow goes straight to the loading screen, the movie never plays (core/intro_skip.h) |
-| `BOOTYTRAP_SPIRV_CACHE_MB` | u64 | `0` | SPIR-V modules kept in memory, MiB (0: follow the memory limit and what is available, shaders/shader_library.h cache_limit). run-game.sh RENDERDOC=1 sets 1024 |
+| `BOOTYTRAP_SPIRV_CACHE_MB` | u64 | `0` | SPIR-V modules kept in memory, MiB (0: follow the memory limit and what is available, shaders/shader_library.h cache_limit). launcher play --renderdoc sets 1024 |
 | `BOOTYTRAP_SYNC_TEXTURE_FILL` | flag | `0` | Fill new title textures on the creating thread instead of workers |
 | `BOOTYTRAP_SYNC_UPLOADS` | flag | `0` | Run uploads in line instead of deferring them into the submission |
 | `BOOTYTRAP_VK_GRAPHICS_FAMILY_ONLY` | flag | `0` | Test: every D3D12 queue in the graphics family |

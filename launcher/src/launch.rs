@@ -125,6 +125,21 @@ impl Launch {
         Some(self.work.join("libdrm-userptr")).filter(|p| p.is_dir())
     }
 
+    /// The FSPX pipeline warm-up as its own process: every FSPX compute pipeline compiled once into the driver's
+    /// cache, then the process ends (BOOTYTRAP_WARM_EXIT). The same environment as play, so play finds what it filled.
+    pub fn warm_up(mut self, threads: Option<u64>) -> Self {
+        let d = &mut self.developer;
+        d.environment.extend(
+            ["BOOTYTRAP_WARM=fspx", "BOOTYTRAP_WARM_EXIT=1", "BOOTYTRAP_WARM_BUDGET_MB=0", "BOOTYTRAP_WARM_RESERVE_MB=1024"]
+                .map(String::from),
+        );
+        if let Some(n) = threads {
+            d.environment.push(format!("BOOTYTRAP_WARM_THREADS={n}"));
+        }
+        d.time_limit_s.get_or_insert(5400);
+        self
+    }
+
     fn renderdoc(&self) -> PathBuf {
         self.work.join("renderdoc")
     }

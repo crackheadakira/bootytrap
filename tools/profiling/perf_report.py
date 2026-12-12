@@ -1,4 +1,4 @@
-"""Report a perf recording of a bootytrap run (run-game.sh PROFILE=1).
+"""Report a perf recording of a bootytrap run (launcher play --profile perf, or run-wine.sh PROFILE=perf).
 
     python3 -I tools/profiling/perf_report.py <name.perf.data> [--top 40] [--thread TID] [--runtime bootytrap.exe] [--game exe]
 

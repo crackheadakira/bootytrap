@@ -46,6 +46,14 @@ enum Operation {
     Unset { name: String },
     /// Run the game with the saved setup; the session log goes to <work>/runs/<session>.log.
     Play(PlayArgs),
+    /// Compile every FSPX compute pipeline into the driver's cache, then end (play's environment).
+    Warm {
+        #[arg(long)]
+        session: Option<String>,
+        /// Compile workers (default: every hardware thread).
+        #[arg(long)]
+        threads: Option<u64>,
+    },
 }
 
 /// One run's options, over the saved ones.
@@ -312,6 +320,13 @@ fn run_other(operation: &Operation, config: &Config) -> Result<(), Box<dyn std::
             let file = settings_file(config)?;
             switches::save_value(&file, s, None)?;
             println!("{} removed from {}", s.key(), file.display());
+        }
+        Operation::Warm { session, threads } => {
+            let name = session.clone().unwrap_or_else(|| launch::session_name().replacen("play", "warm", 1));
+            let launch = config.launch(name)?.warm_up(*threads);
+            eprintln!("session log: {}", launch.log().display());
+            let status = launch.play(&mut print_event)?;
+            eprintln!("the warm-up ended: {status}; log {}", launch.log().display());
         }
         Operation::Play(args) => {
             let mut launch = config.launch(args.session.clone().unwrap_or_else(launch::session_name))?;

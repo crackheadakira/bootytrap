@@ -2,7 +2,7 @@
 
 // Coarse CPU sections for the run summary (run_report.h): BT_SECTION("name") times the rest of its scope into a
 // named total (time and count), two clock reads per scope. Only around coarse work, tens of scopes per frame:
-// per-call detail belongs to a perf run of the frame pointer build (run-game.sh PROFILE=1).
+// per-call detail belongs to a perf run of the frame pointer build (launcher play --profile perf).
 
 #include "diag/tracy.h"
 #include <atomic>

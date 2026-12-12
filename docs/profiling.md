@@ -30,7 +30,7 @@ Then:
 PROFILE=1 runs/run-wine.sh <name>
 ```
 
-`PROFILE=1` makes `runs/run-wine.sh` (the Wine build; natively `runs/run-game.sh` with `PROFILE=1` is plain samply,
+`PROFILE=1` makes `runs/run-wine.sh` (the Wine build; natively `launcher play --profile samply` is plain samply,
 which sees the title's frames directly):
 
 - run the game under `samply record` (1000 Hz);
@@ -39,10 +39,10 @@ which sees the title's frames directly):
 - set `BOOTYTRAP_PE_SAMPLE_HZ` to `PE_HZ` (default 100);
 - after the run, write `runs/<name>.profile.json.gz` with `profile_merge.py`.
 
-`PROFILE=perf` records with `perf record` instead; `tools/profiling/perf_report.py` reads that.
+`PROFILE=perf` (natively `launcher play --profile perf`) records with `perf record` instead; `tools/profiling/perf_report.py` reads that.
 
 The run must end with the game exiting or being killed, not samply: samply writes its file only when its child is gone.
-`runs/vram-guard.sh` and the no-window check in `run-wine.sh` kill only the game's processes for this reason (sp485: a
+The launcher's VRAM guard, `runs/vram-guard.sh` and the no-window check in `run-wine.sh` kill only the game's processes for this reason (sp485: a
 `pkill` of everything naming `bootytrap.exe` killed samply too, and the run left no profile).
 
 Warm the shader cache first (`runs/warm-fspx.sh`): pipeline compiles in the first minutes otherwise dominate what is
