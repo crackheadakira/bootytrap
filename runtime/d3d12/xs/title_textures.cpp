@@ -388,6 +388,13 @@ bool title_texture_written(TitleTexture& t) {
 }
 
 void upload_title_texture(const TitleTexture& t);
+// BOOTYTRAP_FILL_CHECK: why the fill on this thread happens (the refresh's refills name theirs; any other is the first)
+thread_local const char* t_fill_reason = "first fill";
+void refill_title_texture(const TitleTexture& t, const char* reason) {
+    t_fill_reason = reason;
+    upload_title_texture(t);
+    t_fill_reason = "first fill";
+}
 
 // Unmapped runs one refresh pass found (VirtualQuery's region for an uncommitted address): later textures in them are
 // not asked about again in that pass.
@@ -717,11 +724,12 @@ void note_fill(const TitleTexture& t) {
     const bool array = t.desc.DepthOrArraySize > 1 && t.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     if (absent || array)
         BT_INFO_FIRST(2000, "fill check", "fill %u of 0x%llx %llux%ux%u format %u mips %u swizzle %u, %llu bytes, "
-                      "%s, origin slot %u: %u of %zu pages not resident (read as zero)\n", t.uploads,
+                      "%s, origin slot %u, %s: %u of %zu pages not resident (read as zero)\n", t.uploads,
                       (unsigned long long)t.va, (unsigned long long)t.desc.Width, t.desc.Height,
                       unsigned(t.desc.DepthOrArraySize), unsigned(t.desc.Format), unsigned(t.desc.MipLevels),
                       unsigned(t.swizzle), (unsigned long long)t.size,
-                      t.gpu_pages.empty() ? "CPU pages" : "GPU view", unsigned(t.origin), absent, t.gpu_pages.size());
+                      t.gpu_pages.empty() ? "CPU pages" : "GPU view", unsigned(t.origin), t_fill_reason, absent,
+                      t.gpu_pages.size());
 }
 
 void upload_title_texture(const TitleTexture& t) {
@@ -874,7 +882,7 @@ static void refresh_cpu_textures_at_label(std::uint64_t label) {
         TitleTexture& t = *it;
         if (!t.written || t.written->region < 0 || t.sparse) continue;
         if (!title_texture_written(t)) continue;
-        upload_title_texture(t);
+        refill_title_texture(t, "CPU write");
         refills.fetch_add(1, std::memory_order_relaxed);
         BT_INFO_FIRST(40, "d3d12_xs", "title texture 0x%llx (%llux%u format %u) written after ExecuteCommandLists took "
                       "its fill: filled again at label wait 0x%llx\n", (unsigned long long)t.va,
@@ -988,17 +996,17 @@ void refresh_title_textures() {
         g_title_textures.set_gpu_pages(it, now_pages);
         rewritten.erase(ptr);
         if (t.sparse) sync_sparse_texture(t, &written);
-        else upload_title_texture(t);
+        else refill_title_texture(t, "pages remapped");
     }
     for (auto& [ptr, it] : rewritten) {
         if (it->sparse) sync_sparse_texture(*it, &written);
-        else upload_title_texture(*it);
+        else refill_title_texture(*it, "DirectStorage write");
     }
     if (poll)
         for (const TitleTextureList::iterator it : g_title_textures.waiting())
             if (make_title_texture_ready(*it, &holes)) g_title_textures.became_ready(it);
     for (const TitleTextureList::iterator it : g_title_textures.cpu())
-        if (title_texture_written(*it)) upload_title_texture(*it);
+        if (title_texture_written(*it)) refill_title_texture(*it, "CPU write");
     ready = std::int64_t(g_title_textures.size() - g_title_textures.waiting_count());
     if (!unmapped.empty()) {
         const std::uint64_t presents = bootytrap::stats::present_x.count.load(std::memory_order_relaxed);
